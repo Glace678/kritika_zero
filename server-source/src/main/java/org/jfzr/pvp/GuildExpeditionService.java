@@ -5,6 +5,7 @@
 package org.jfzr.pvp;
 
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -13,12 +14,16 @@ import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 
 public final class GuildExpeditionService {
@@ -29,15 +34,34 @@ public final class GuildExpeditionService {
   public static final int OP_STAGE_TOP_RECORDS = 0xD65A;
   public static final int OP_TOP_RANK_LIST = 0xD84B;
 
+  public static final int OP_GUILD_RECEIVE_SIEGE_REWARD = 0x021F;
   public static final int OP_GUILD_COMP_RECORD = 0x0DE3;
   public static final int OP_GUILD_WITHDRAW_SIEGE = 0x47C9;
+  public static final int OP_GUILD_BID_SIEGE = 0x5069;
+  public static final int OP_GUILD_GET_SIEGE_ENTRY = 0x5414;
   public static final int OP_GUILD_STAGE_CLEAR_RANK = 0x7C10;
+  public static final int OP_GUILD_DONATE_SIEGE_POINT = 0xC7BD;
   public static final int OP_GUILD_UPDATE_AUTH = 0xCA1A;
   public static final int OP_GUILD_DISTRIBUTE_DIA = 0xDABA;
+  public static final int OP_GUILD_BAN_SIEGE_SKILLS = 0xE0A1;
 
   public static final Set<Integer> SUPPORTED_OPCODES = Set.of(
       OP_MY_STAGE_RECORDS, OP_MY_RANK_LIST, OP_MY_RANK_INFO,
       OP_CLEAR_INFO, OP_STAGE_TOP_RECORDS, OP_TOP_RANK_LIST);
+
+  public static final Set<Integer> ADVANCED_GUILD_OPCODES = Set.of(
+      OP_GUILD_RECEIVE_SIEGE_REWARD,
+      OP_GUILD_WITHDRAW_SIEGE,
+      OP_GUILD_BID_SIEGE,
+      OP_GUILD_GET_SIEGE_ENTRY,
+      OP_GUILD_DONATE_SIEGE_POINT,
+      OP_GUILD_BAN_SIEGE_SKILLS);
+
+  public static final int DEFAULT_MIN_SIEGE_GUILD_LEVEL = 3;
+  public static final long SIEGE_REWARD_COINS = 100L;
+  private static final int MAX_SINGLE_DONATE_POINT = 1_000_000;
+  private static final int MAX_BANNED_SKILLS = 10;
+  private static final int SIEGE_AUTHORITY_BIT = 1;
 
   private static final String[] SCHEMA_DDL = {
     "CREATE TABLE IF NOT EXISTS guild_expedition_run ("
@@ -61,7 +85,35 @@ public final class GuildExpeditionService {
         + "guild_id INTEGER NOT NULL, claimed_at INTEGER NOT NULL, "
         + "PRIMARY KEY (character_id, stage_hash, week_key))",
     "CREATE UNIQUE INDEX IF NOT EXISTS ux_guild_expedition_active_stage "
-        + "ON guild_expedition_run(guild_id, stage_hash) WHERE settled = 0"
+        + "ON guild_expedition_run(guild_id, stage_hash) WHERE settled = 0",
+    "CREATE TABLE IF NOT EXISTS guild_siege_zone ("
+        + "zone_id INTEGER PRIMARY KEY, owner_guild_id INTEGER NOT NULL, "
+        + "occupied_at INTEGER NOT NULL, state TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS guild_siege_bid ("
+        + "cycle_key TEXT NOT NULL, zone_id INTEGER NOT NULL, "
+        + "guild_id INTEGER NOT NULL, bid_point INTEGER NOT NULL, "
+        + "updated_at INTEGER NOT NULL, PRIMARY KEY (cycle_key, zone_id, guild_id))",
+    "CREATE TABLE IF NOT EXISTS guild_siege_stats ("
+        + "guild_id INTEGER PRIMARY KEY, point INTEGER NOT NULL DEFAULT 0, "
+        + "attack_win_count INTEGER NOT NULL DEFAULT 0, "
+        + "defence_win_count INTEGER NOT NULL DEFAULT 0, "
+        + "weekly_donate_war_point INTEGER NOT NULL DEFAULT 0, "
+        + "weekly_donate_war_point_time INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS guild_siege_member_progress ("
+        + "guild_id INTEGER NOT NULL, character_id INTEGER NOT NULL, "
+        + "siege_coin INTEGER NOT NULL DEFAULT 0, "
+        + "total_siege_point INTEGER NOT NULL DEFAULT 0, "
+        + "weekly_siege_point INTEGER NOT NULL DEFAULT 0, "
+        + "weekly_donate_coin INTEGER NOT NULL DEFAULT 0, "
+        + "attended_zones TEXT NOT NULL DEFAULT '', PRIMARY KEY (guild_id, character_id))",
+    "CREATE TABLE IF NOT EXISTS guild_siege_ban_skill ("
+        + "guild_id INTEGER NOT NULL, cycle_key TEXT NOT NULL, "
+        + "skill_list TEXT NOT NULL, updated_at INTEGER NOT NULL, "
+        + "PRIMARY KEY (guild_id, cycle_key))",
+    "CREATE TABLE IF NOT EXISTS guild_siege_reward_claim ("
+        + "character_id INTEGER NOT NULL, cycle_key TEXT NOT NULL, "
+        + "zone_id INTEGER NOT NULL, guild_id INTEGER NOT NULL, "
+        + "claimed_at INTEGER NOT NULL, PRIMARY KEY (character_id, cycle_key, zone_id))"
   };
 
   private GuildExpeditionService() {}
@@ -76,7 +128,7 @@ public final class GuildExpeditionService {
       long bossMaxHp, long bossRemainingHp, String state, boolean settled) {}
 
   public static boolean supports(int opcode) {
-    return SUPPORTED_OPCODES.contains(opcode);
+    return SUPPORTED_OPCODES.contains(opcode) || ADVANCED_GUILD_OPCODES.contains(opcode);
   }
 
   public static void ensureSchema(Connection conn) throws SQLException {
@@ -396,7 +448,31 @@ public final class GuildExpeditionService {
       overrides.put("Result", "SUCCESS");
       return;
     }
-    if (op == OP_GUILD_WITHDRAW_SIEGE || op == OP_GUILD_DISTRIBUTE_DIA) {
+    if (op == OP_GUILD_WITHDRAW_SIEGE) {
+      handleWithdrawSiegeZone(dao, characterId, packet.body(), overrides);
+      return;
+    }
+    if (op == OP_GUILD_BID_SIEGE) {
+      handleBidSiege(dao, characterId, packet.body(), overrides);
+      return;
+    }
+    if (op == OP_GUILD_GET_SIEGE_ENTRY) {
+      handleGetSiegeEntry(dao, characterId, packet.body(), overrides);
+      return;
+    }
+    if (op == OP_GUILD_DONATE_SIEGE_POINT) {
+      handleDonateSiegePoint(dao, characterId, packet.body(), overrides);
+      return;
+    }
+    if (op == OP_GUILD_BAN_SIEGE_SKILLS) {
+      handleBanSiegeSkills(dao, characterId, packet.body(), overrides);
+      return;
+    }
+    if (op == OP_GUILD_RECEIVE_SIEGE_REWARD) {
+      handleReceiveSiegeReward(dao, characterId, packet.body(), overrides);
+      return;
+    }
+    if (op == OP_GUILD_DISTRIBUTE_DIA) {
       overrides.put("Result", "UNSUPPORTED");
       return;
     }
@@ -509,5 +585,627 @@ public final class GuildExpeditionService {
         return rs.next() ? rs.getLong(1) : 1L;
       }
     }
+  }
+
+  private record GuildMemberContext(int guildId, String grade, int level, boolean novice) {}
+
+  public static String siegeCycleKey(long nowMillis) {
+    return RaidInstanceService.weekKey(Instant.ofEpochMilli(nowMillis));
+  }
+
+  public static void occupySiegeZone(
+      P12WaveStateDao dao, int guildId, int zoneId, boolean isAttackWin) {
+    if (dao == null || guildId <= 0 || zoneId <= 0) {
+      throw new BusinessRejectionException("Invalid siege zone occupation request");
+    }
+    long nowSec = System.currentTimeMillis() / 1000L;
+    dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      String zoneSql = "INSERT INTO guild_siege_zone(zone_id,owner_guild_id,occupied_at,state) "
+          + "VALUES(?,?,?,'OCCUPIED') ON CONFLICT(zone_id) DO UPDATE SET "
+          + "owner_guild_id=excluded.owner_guild_id, occupied_at=excluded.occupied_at, state='OCCUPIED'";
+      try (PreparedStatement ps = conn.prepareStatement(zoneSql)) {
+        ps.setInt(1, zoneId);
+        ps.setInt(2, guildId);
+        ps.setLong(3, nowSec);
+        ps.executeUpdate();
+      }
+      String winCol = isAttackWin ? "attack_win_count" : "defence_win_count";
+      String statsSql = "INSERT INTO guild_siege_stats(guild_id," + winCol + ") VALUES(?,1) "
+          + "ON CONFLICT(guild_id) DO UPDATE SET " + winCol + "=" + winCol + "+1";
+      try (PreparedStatement ps = conn.prepareStatement(statsSql)) {
+        ps.setInt(1, guildId);
+        ps.executeUpdate();
+      }
+      return null;
+    });
+  }
+
+  public static void recordSiegeAttendance(
+      P12WaveStateDao dao, int guildId, int characterId, int zoneId) {
+    if (dao == null || guildId <= 0 || characterId <= 0 || zoneId <= 0) {
+      throw new BusinessRejectionException("Invalid siege attendance record");
+    }
+    long nowSec = System.currentTimeMillis() / 1000L;
+    dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      requireGuildMember(conn, guildId, characterId);
+      String existing = loadAttendedZones(conn, guildId, characterId);
+      String merged = mergeAttendedZone(existing, zoneId, nowSec);
+      String sql = "INSERT INTO guild_siege_member_progress(guild_id,character_id,attended_zones) "
+          + "VALUES(?,?,?) ON CONFLICT(guild_id,character_id) DO UPDATE SET attended_zones=excluded.attended_zones";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setInt(1, guildId);
+        ps.setInt(2, characterId);
+        ps.setString(3, merged);
+        ps.executeUpdate();
+      }
+      return null;
+    });
+  }
+
+  private static void handleWithdrawSiegeZone(
+      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
+    int zoneId = parseZoneId(body);
+    if (characterId <= 0 || zoneId <= 0) {
+      overrides.put("Result", "INVALID_PAYLOAD");
+      return;
+    }
+    try {
+      String outcome = dao.runAtomic(true, conn -> {
+        GuildMemberContext ctx = requireSiegeOfficer(conn, characterId);
+        ensureSchema(conn);
+        overrides.put("OidGuild", (long) ctx.guildId());
+        String sql = "UPDATE guild_siege_zone SET state='WITHDRAWN' "
+            + "WHERE zone_id=? AND owner_guild_id=? AND state='OCCUPIED'";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+          ps.setInt(1, zoneId);
+          ps.setInt(2, ctx.guildId());
+          if (ps.executeUpdate() == 0) {
+            throw new BusinessRejectionException("NOT_OCCUPIED");
+          }
+        }
+        return "OK";
+      });
+      overrides.put("Result", outcome);
+    } catch (BusinessRejectionException rejected) {
+      overrides.put("Result", rejected.getMessage());
+    }
+  }
+
+  private static void handleBidSiege(
+      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
+    if (characterId <= 0 || body == null || body.length < 8) {
+      overrides.put("Result", 1);
+      return;
+    }
+    int zoneId = readLeInt(body, 0);
+    int bidPoint = readLeInt(body, 4);
+    if (zoneId <= 0 || bidPoint <= 0) {
+      overrides.put("Result", 1);
+      return;
+    }
+    long now = System.currentTimeMillis();
+    String cycleKey = siegeCycleKey(now);
+    try {
+      dao.runAtomic(true, conn -> {
+        GuildMemberContext ctx = requireSiegeOfficer(conn, characterId);
+        ensureSchema(conn);
+        overrides.put("OidGuild", (long) ctx.guildId());
+        long prevBid = readExistingBid(conn, cycleKey, zoneId, ctx.guildId());
+        if (bidPoint <= prevBid) {
+          throw new BusinessRejectionException("BID_TOO_LOW");
+        }
+        String sql = "INSERT INTO guild_siege_bid(cycle_key,zone_id,guild_id,bid_point,updated_at) "
+            + "VALUES(?,?,?,?,?) ON CONFLICT(cycle_key,zone_id,guild_id) "
+            + "DO UPDATE SET bid_point=excluded.bid_point, updated_at=excluded.updated_at";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+          ps.setString(1, cycleKey);
+          ps.setInt(2, zoneId);
+          ps.setInt(3, ctx.guildId());
+          ps.setInt(4, bidPoint);
+          ps.setLong(5, now / 1000L);
+          ps.executeUpdate();
+        }
+        ensureGuildSiegeStatsRow(conn, ctx.guildId());
+        return null;
+      });
+      overrides.put("Result", 0);
+    } catch (BusinessRejectionException rejected) {
+      overrides.put("Result", "BID_TOO_LOW".equals(rejected.getMessage()) ? 3 : 2);
+    }
+  }
+
+  private static void handleGetSiegeEntry(
+      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
+    int zoneFilter = (body != null && body.length >= 4) ? readLeInt(body, 0) : 0;
+    long nowSec = System.currentTimeMillis() / 1000L;
+    String cycleKey = siegeCycleKey(nowSec * 1000L);
+    try (Connection conn = dao.database().open()) {
+      overrides.put("OidGuild", lookupReadOnlyGuildId(conn, characterId));
+      boolean hasZones = PvpMatchService.hasTable(conn, "guild_siege_zone");
+      boolean hasBids = PvpMatchService.hasTable(conn, "guild_siege_bid");
+      if (!hasZones && !hasBids) {
+        overrides.put("RedTeamList", ContainerPayload.mapOf(List.of()));
+        overrides.put("BlueTeamList", ContainerPayload.mapOf(List.of()));
+        overrides.put("History", ContainerPayload.mapOf(List.of()));
+        overrides.put("ElapsedCurrentStepSeconds", 0.0F);
+        return;
+      }
+      long[] earliestSec = {Long.MAX_VALUE};
+      List<Map.Entry<byte[], byte[]>> blue = hasZones
+          ? readZoneMapEntries(conn, zoneFilter, true, earliestSec) : List.of();
+      List<Map.Entry<byte[], byte[]>> history = hasZones
+          ? readZoneMapEntries(conn, zoneFilter, false, earliestSec) : List.of();
+      List<Map.Entry<byte[], byte[]>> red = hasBids
+          ? readTopBidEntries(conn, cycleKey, zoneFilter, earliestSec) : List.of();
+      float elapsed = earliestSec[0] == Long.MAX_VALUE
+          ? 0.0F : (float) Math.max(0L, nowSec - earliestSec[0]);
+      overrides.put("RedTeamList", ContainerPayload.mapOf(red));
+      overrides.put("BlueTeamList", ContainerPayload.mapOf(blue));
+      overrides.put("History", ContainerPayload.mapOf(history));
+      overrides.put("ElapsedCurrentStepSeconds", elapsed);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to read siege entry", failure);
+    }
+  }
+
+  private static void handleDonateSiegePoint(
+      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
+    if (characterId <= 0 || body == null || body.length < 4) {
+      overrides.put("Result", 1);
+      return;
+    }
+    int amount = readLeInt(body, 0);
+    if (amount <= 0 || amount > MAX_SINGLE_DONATE_POINT) {
+      overrides.put("Result", 1);
+      return;
+    }
+    long nowSec = System.currentTimeMillis() / 1000L;
+    try {
+      dao.runAtomic(true, conn -> {
+        GuildMemberContext ctx = requireSiegeMember(conn, characterId);
+        ensureSchema(conn);
+        overrides.put("OidGuild", (long) ctx.guildId());
+        String statsSql = "INSERT INTO guild_siege_stats("
+            + "guild_id,point,weekly_donate_war_point,weekly_donate_war_point_time) "
+            + "VALUES(?,?,?,?) ON CONFLICT(guild_id) DO UPDATE SET "
+            + "point=point+excluded.point, "
+            + "weekly_donate_war_point=weekly_donate_war_point+excluded.weekly_donate_war_point, "
+            + "weekly_donate_war_point_time=excluded.weekly_donate_war_point_time";
+        try (PreparedStatement ps = conn.prepareStatement(statsSql)) {
+          ps.setInt(1, ctx.guildId());
+          ps.setInt(2, amount);
+          ps.setInt(3, amount);
+          ps.setLong(4, nowSec);
+          ps.executeUpdate();
+        }
+        String memberSql = "INSERT INTO guild_siege_member_progress("
+            + "guild_id,character_id,total_siege_point,weekly_siege_point,weekly_donate_coin) "
+            + "VALUES(?,?,?,?,?) ON CONFLICT(guild_id,character_id) DO UPDATE SET "
+            + "total_siege_point=total_siege_point+excluded.total_siege_point, "
+            + "weekly_siege_point=weekly_siege_point+excluded.weekly_siege_point, "
+            + "weekly_donate_coin=weekly_donate_coin+excluded.weekly_donate_coin";
+        try (PreparedStatement ps = conn.prepareStatement(memberSql)) {
+          ps.setInt(1, ctx.guildId());
+          ps.setInt(2, characterId);
+          ps.setInt(3, amount);
+          ps.setInt(4, amount);
+          ps.setInt(5, amount);
+          ps.executeUpdate();
+        }
+        return null;
+      });
+      overrides.put("Result", 0);
+    } catch (BusinessRejectionException rejected) {
+      overrides.put("Result", 2);
+    }
+  }
+
+  private static void handleBanSiegeSkills(
+      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
+    List<Integer> skills = parseSkillIds(body);
+    if (characterId <= 0 || skills.isEmpty()) {
+      overrides.put("Result", 1);
+      return;
+    }
+    long now = System.currentTimeMillis();
+    String cycleKey = siegeCycleKey(now);
+    String csv = joinInts(skills);
+    try {
+      dao.runAtomic(true, conn -> {
+        GuildMemberContext ctx = requireSiegeOfficer(conn, characterId);
+        ensureSchema(conn);
+        overrides.put("OidGuild", (long) ctx.guildId());
+        String sql = "INSERT INTO guild_siege_ban_skill(guild_id,cycle_key,skill_list,updated_at) "
+            + "VALUES(?,?,?,?) ON CONFLICT(guild_id,cycle_key) DO UPDATE SET "
+            + "skill_list=excluded.skill_list, updated_at=excluded.updated_at";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+          ps.setInt(1, ctx.guildId());
+          ps.setString(2, cycleKey);
+          ps.setString(3, csv);
+          ps.setLong(4, now / 1000L);
+          ps.executeUpdate();
+        }
+        return null;
+      });
+      overrides.put("Result", 0);
+    } catch (BusinessRejectionException rejected) {
+      overrides.put("Result", 2);
+    }
+  }
+
+  private static void handleReceiveSiegeReward(
+      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
+    int zoneId = parseZoneId(body);
+    if (characterId <= 0 || zoneId <= 0) {
+      overrides.put("Result", 1);
+      return;
+    }
+    long now = System.currentTimeMillis();
+    long nowSec = now / 1000L;
+    String cycleKey = siegeCycleKey(now);
+    try {
+      dao.runAtomic(true, conn -> {
+        GuildMemberContext ctx = requireSiegeMember(conn, characterId);
+        ensureSchema(conn);
+        overrides.put("OidGuild", (long) ctx.guildId());
+        String attended = loadAttendedZones(conn, ctx.guildId(), characterId);
+        if (!hasAttendedZone(attended, zoneId)) {
+          throw new BusinessRejectionException("NOT_ATTENDED");
+        }
+        String lockSql = "INSERT OR IGNORE INTO guild_siege_reward_claim("
+            + "character_id,cycle_key,zone_id,guild_id,claimed_at) VALUES(?,?,?,?,?)";
+        try (PreparedStatement ps = conn.prepareStatement(lockSql)) {
+          ps.setInt(1, characterId);
+          ps.setString(2, cycleKey);
+          ps.setInt(3, zoneId);
+          ps.setInt(4, ctx.guildId());
+          ps.setLong(5, nowSec);
+          if (ps.executeUpdate() == 0) {
+            throw new BusinessRejectionException("ALREADY_CLAIMED");
+          }
+        }
+        String creditSql = "UPDATE guild_siege_member_progress "
+            + "SET siege_coin=siege_coin+? WHERE guild_id=? AND character_id=?";
+        try (PreparedStatement ps = conn.prepareStatement(creditSql)) {
+          ps.setLong(1, SIEGE_REWARD_COINS);
+          ps.setInt(2, ctx.guildId());
+          ps.setInt(3, characterId);
+          if (ps.executeUpdate() != 1) {
+            throw new BusinessRejectionException("NOT_ATTENDED");
+          }
+        }
+        return null;
+      });
+      overrides.put("Result", 0);
+    } catch (BusinessRejectionException rejected) {
+      String reason = rejected.getMessage();
+      if ("ALREADY_CLAIMED".equals(reason)) {
+        overrides.put("Result", 4);
+      } else if ("NOT_ATTENDED".equals(reason)) {
+        overrides.put("Result", 3);
+      } else {
+        overrides.put("Result", 2);
+      }
+    }
+  }
+
+  private static GuildMemberContext requireSiegeMember(Connection conn, int characterId)
+      throws SQLException {
+    GuildMemberContext ctx = loadGuildMemberContext(conn, characterId);
+    if (ctx == null || ctx.novice() || ctx.level() < minSiegeGuildLevel(conn)) {
+      throw new BusinessRejectionException("UNAUTHORIZED");
+    }
+    return ctx;
+  }
+
+  private static GuildMemberContext requireSiegeOfficer(Connection conn, int characterId)
+      throws SQLException {
+    GuildMemberContext ctx = requireSiegeMember(conn, characterId);
+    boolean isMaster = "MASTER".equalsIgnoreCase(ctx.grade());
+    boolean isManager = "MANAGER".equalsIgnoreCase(ctx.grade());
+    if (!isMaster && !isManager) {
+      throw new BusinessRejectionException("UNAUTHORIZED");
+    }
+    if (isManager && !hasManagerSiegeAuthority(conn, ctx.guildId())) {
+      throw new BusinessRejectionException("UNAUTHORIZED");
+    }
+    return ctx;
+  }
+
+  private static GuildMemberContext loadGuildMemberContext(Connection conn, int characterId)
+      throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "guild_member")
+        || !PvpMatchService.hasTable(conn, "game_guild")) {
+      return null;
+    }
+    String sql = "SELECT gm.guild_id, gm.grade, g.level, g.novice "
+        + "FROM guild_member gm JOIN game_guild g ON g.id = gm.guild_id "
+        + "WHERE gm.character_id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new GuildMemberContext(
+            rs.getInt(1), rs.getString(2), rs.getInt(3), rs.getInt(4) != 0);
+      }
+    }
+  }
+
+  private static int minSiegeGuildLevel(Connection conn) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "guild_rule")) {
+      return DEFAULT_MIN_SIEGE_GUILD_LEVEL;
+    }
+    String sql = "SELECT value FROM guild_rule "
+        + "WHERE key IN ('SiegeUnlockLevel','SiegeCreatableLevel','MinSiegeGuildLevel') LIMIT 1";
+    try (Statement stmt = conn.createStatement(); ResultSet rs = stmt.executeQuery(sql)) {
+      if (rs.next()) {
+        try {
+          return Math.max(1, Integer.parseInt(rs.getString(1).trim()));
+        } catch (NumberFormatException ignored) {
+          return DEFAULT_MIN_SIEGE_GUILD_LEVEL;
+        }
+      }
+    }
+    return DEFAULT_MIN_SIEGE_GUILD_LEVEL;
+  }
+
+  private static boolean hasManagerSiegeAuthority(Connection conn, int guildId)
+      throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "guild_management_authority")) {
+      return true;
+    }
+    String sql = "SELECT authority_mask FROM guild_management_authority "
+        + "WHERE guild_id=? AND grade='MANAGER' LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return !rs.next() || (rs.getInt(1) & SIEGE_AUTHORITY_BIT) != 0;
+      }
+    }
+  }
+
+  private static long lookupReadOnlyGuildId(Connection conn, int characterId) throws SQLException {
+    if (characterId <= 0 || !PvpMatchService.hasTable(conn, "guild_member")) {
+      return 0L;
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT guild_id FROM guild_member WHERE character_id=?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static long readExistingBid(
+      Connection conn, String cycleKey, int zoneId, int guildId) throws SQLException {
+    String sql = "SELECT bid_point FROM guild_siege_bid "
+        + "WHERE cycle_key=? AND zone_id=? AND guild_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, cycleKey);
+      ps.setInt(2, zoneId);
+      ps.setInt(3, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static void ensureGuildSiegeStatsRow(Connection conn, int guildId) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "INSERT OR IGNORE INTO guild_siege_stats(guild_id) VALUES(?)")) {
+      ps.setInt(1, guildId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static List<Map.Entry<byte[], byte[]>> readZoneMapEntries(
+      Connection conn, int zoneFilter, boolean occupiedOnly, long[] earliestSec)
+      throws SQLException {
+    String sql = occupiedOnly
+        ? "SELECT zone_id, owner_guild_id, occupied_at FROM guild_siege_zone "
+            + "WHERE state='OCCUPIED'" + (zoneFilter > 0 ? " AND zone_id=?" : "")
+            + " ORDER BY zone_id ASC"
+        : "SELECT zone_id, owner_guild_id, occupied_at FROM guild_siege_zone"
+            + (zoneFilter > 0 ? " WHERE zone_id=?" : "")
+            + " ORDER BY zone_id ASC";
+    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      if (zoneFilter > 0) {
+        ps.setInt(1, zoneFilter);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          int zId = rs.getInt(1);
+          int gId = rs.getInt(2);
+          long ts = rs.getLong(3);
+          if (ts > 0L && ts < earliestSec[0]) {
+            earliestSec[0] = ts;
+          }
+          entries.add(Map.entry(encodeU32(zId), encodeU32(gId)));
+        }
+      }
+    }
+    return entries;
+  }
+
+  private static List<Map.Entry<byte[], byte[]>> readTopBidEntries(
+      Connection conn, String cycleKey, int zoneFilter, long[] earliestSec) throws SQLException {
+    String sql = "SELECT zone_id, guild_id, updated_at FROM guild_siege_bid "
+        + "WHERE cycle_key=?" + (zoneFilter > 0 ? " AND zone_id=?" : "")
+        + " ORDER BY zone_id ASC, bid_point DESC, updated_at ASC";
+    Map<Integer, Integer> topByZone = new LinkedHashMap<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, cycleKey);
+      if (zoneFilter > 0) {
+        ps.setInt(2, zoneFilter);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          int zId = rs.getInt(1);
+          int gId = rs.getInt(2);
+          long ts = rs.getLong(3);
+          if (ts > 0L && ts < earliestSec[0]) {
+            earliestSec[0] = ts;
+          }
+          topByZone.putIfAbsent(zId, gId);
+        }
+      }
+    }
+    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(topByZone.size());
+    for (Map.Entry<Integer, Integer> e : topByZone.entrySet()) {
+      entries.add(Map.entry(encodeU32(e.getKey()), encodeU32(e.getValue())));
+    }
+    return entries;
+  }
+
+  private static String loadAttendedZones(Connection conn, int guildId, int characterId)
+      throws SQLException {
+    String sql = "SELECT attended_zones FROM guild_siege_member_progress "
+        + "WHERE guild_id=? AND character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, guildId);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : "";
+      }
+    }
+  }
+
+  private static String mergeAttendedZone(String existing, int zoneId, long nowSec) {
+    Map<Integer, Long> map = new LinkedHashMap<>();
+    if (existing != null && !existing.isBlank()) {
+      for (String token : existing.split(",")) {
+        String trimmed = token.trim();
+        if (trimmed.isEmpty()) {
+          continue;
+        }
+        String[] parts = trimmed.split(":", 2);
+        try {
+          int z = Integer.parseInt(parts[0].trim());
+          long ts = parts.length > 1 ? Long.parseLong(parts[1].trim()) : nowSec;
+          if (z > 0) {
+            map.put(z, ts);
+          }
+        } catch (NumberFormatException ignored) {
+          // ignore malformed historical token
+        }
+      }
+    }
+    map.put(zoneId, nowSec);
+    StringBuilder sb = new StringBuilder();
+    for (Map.Entry<Integer, Long> e : map.entrySet()) {
+      if (sb.length() > 0) {
+        sb.append(',');
+      }
+      sb.append(e.getKey()).append(':').append(e.getValue());
+    }
+    return sb.toString();
+  }
+
+  private static boolean hasAttendedZone(String attendedZones, int zoneId) {
+    if (attendedZones == null || attendedZones.isBlank() || zoneId <= 0) {
+      return false;
+    }
+    for (String token : attendedZones.split(",")) {
+      String trimmed = token.trim();
+      if (trimmed.isEmpty()) {
+        continue;
+      }
+      String idPart = trimmed.split(":", 2)[0].trim();
+      try {
+        if (Integer.parseInt(idPart) == zoneId) {
+          return true;
+        }
+      } catch (NumberFormatException ignored) {
+        // skip non-numeric token
+      }
+    }
+    return false;
+  }
+
+  private static int parseZoneId(byte[] body) {
+    if (body == null || body.length < 4) {
+      return 0;
+    }
+    if (body.length >= 6) {
+      int codeUnits = (body[0] & 0xFF) | ((body[1] & 0xFF) << 8);
+      if (codeUnits >= 2 && 2 + codeUnits * 2 == body.length
+          && body[body.length - 1] == 0 && body[body.length - 2] == 0) {
+        String text = new String(body, 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE).trim();
+        int parsed = parseTrailingPositiveInt(text);
+        if (parsed > 0) {
+          return parsed;
+        }
+      }
+    }
+    int raw = readLeInt(body, 0);
+    return raw > 0 ? raw : 0;
+  }
+
+  private static int parseTrailingPositiveInt(String text) {
+    if (text == null || text.isEmpty()) {
+      return 0;
+    }
+    int end = text.length();
+    int start = end;
+    while (start > 0 && Character.isDigit(text.charAt(start - 1))) {
+      start--;
+    }
+    if (start == end) {
+      return 0;
+    }
+    try {
+      int val = Integer.parseInt(text.substring(start, end));
+      return val > 0 ? val : 0;
+    } catch (NumberFormatException ignored) {
+      return 0;
+    }
+  }
+
+  private static List<Integer> parseSkillIds(byte[] body) {
+    if (body == null || body.length < 4) {
+      return List.of();
+    }
+    TreeSet<Integer> ids = new TreeSet<>();
+    int offset = 0;
+    int first = readLeInt(body, 0);
+    if (body.length >= 8 && first > 0 && 4 + first * 4 == body.length) {
+      offset = 4;
+    }
+    while (offset + 4 <= body.length && ids.size() < MAX_BANNED_SKILLS) {
+      int skillId = readLeInt(body, offset);
+      if (skillId > 0) {
+        ids.add(skillId);
+      }
+      offset += 4;
+    }
+    return new ArrayList<>(ids);
+  }
+
+  private static String joinInts(List<Integer> values) {
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < values.size(); i++) {
+      if (i > 0) {
+        sb.append(',');
+      }
+      sb.append(values.get(i));
+    }
+    return sb.toString();
+  }
+
+  private static int readLeInt(byte[] body, int offset) {
+    return (body[offset] & 0xFF)
+        | ((body[offset + 1] & 0xFF) << 8)
+        | ((body[offset + 2] & 0xFF) << 16)
+        | ((body[offset + 3] & 0xFF) << 24);
+  }
+
+  private static byte[] encodeU32(int value) {
+    return new PacketWriter().u32(Integer.toUnsignedLong(value)).toByteArray();
   }
 }
