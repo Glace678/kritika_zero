@@ -50,6 +50,8 @@ public final class StageClearRewardsRegression {
       }
     }
     verifyAuthorityGate();
+    verifyServerAuthoritativeClearTime();
+    verifyServerAuthoritativeClearTimeEdgeCases();
     if (args.length == 1) {
       dailySettlement(java.nio.file.Path.of(args[0]).toRealPath());
     }
@@ -58,7 +60,7 @@ public final class StageClearRewardsRegression {
     verifyJournalFailureRollback();
     verifyConcurrentClearSubmissions();
     System.out.println("PASS: credit, duplicate, XP rollback, missing receipt, failed license retry,"
-        + " unified ledger, 32-bit gold cap, journal rollback and concurrency; each award once");
+        + " unified ledger, 32-bit gold cap, journal rollback, concurrency and monotonic clear time; each award once");
   }
 
   private static void checkPostings(String mode) throws Exception {
@@ -808,38 +810,541 @@ public final class StageClearRewardsRegression {
     return scalar(db, "SELECT count(*) FROM " + table);
   }
 
-  private static void verifyAuthorityGate() {
-    var session = new org.jfzr.session.Session("clear-gate-test", null, org.jfzr.session.Stage.GAME);
-    var combat = session.stageRoom().combat();
-    session.currentStage("Ep01Stage01");
-    session.combatSector("Sector01");
-    session.combatBossSector(false);
-    session.dungeonRunId("run-gate-001");
-    if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
-      throw new AssertionError("Non-boss sector must be rejected by clear authority gate");
-    }
-    session.combatSector("Sector03");
-    session.combatBossSector(true);
-    if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
-      throw new AssertionError("Uncleared boss sector must be rejected by clear authority gate");
-    }
-    synchronized (combat) {
+  private static void verifyAuthorityGate() throws Exception {
+    var channel = new io.netty.channel.embedded.EmbeddedChannel();
+    var dir = java.nio.file.Files.createTempDirectory("clear-rewards-stage-");
+    try {
+      var dbDir = dir.resolve("Common/Database");
+      java.nio.file.Files.createDirectories(dbDir.resolve("Stage"));
+      java.nio.file.Files.writeString(
+          dbDir.resolve("Stage/Ep01Stage01.xml"),
+          "<allm><Stage><item type=\"Apple::Sdb::StageInfo\">"
+              + "<Id value=\"Ep01Stage01\"/><StageType value=\"Normal\"/>"
+              + "<StartingSectorId value=\"Sector01\"/><StartingPosition value=\"(0,0)\"/>"
+              + "<Level value=\"1\"/><Sectors>"
+              + "<item type=\"Apple::Sdb::Sector\"><Id value=\"Sector01\"/><SectorPath value=\"/Test/S1\"/>"
+              + "<SectorCenterPosition value=\"(0,0,0)\"/></item>"
+              + "<item type=\"Apple::Sdb::Sector\"><Id value=\"Sector03\"/><SectorPath value=\"/Test/S3\"/>"
+              + "<SectorCenterPosition value=\"(0,0,0)\"/><IsBossSector value=\"true\"/></item>"
+              + "</Sectors></item></Stage></allm>");
+      java.nio.file.Files.writeString(
+          dbDir.resolve("StageList.xml"),
+          "<allm><StageList><item type=\"resource\" value=\"/Database/Stage/Ep01Stage01.xml\"/></StageList></allm>");
+      var catalog = org.jfzr.world.stage.UniversalStageCatalog.load(dir);
+      var session = new org.jfzr.session.Session("clear-gate-test", channel, org.jfzr.session.Stage.GAME);
+      session.characterId(1);
+      session.playerSerial(1001);
+      var combat = session.stageRoom().combat();
+      session.currentStage("Ep01Stage01");
+      session.combatSector("Sector01");
+      session.combatBossSector(false);
+      session.dungeonRunId("run-gate-001");
+      if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
+        throw new AssertionError("Non-boss sector must be rejected by clear authority gate");
+      }
+      session.combatSector("Sector03");
+      session.combatBossSector(true);
+      if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
+        throw new AssertionError("Uncleared boss sector must be rejected by clear authority gate");
+      }
+      session.stageRoom().waves().bind(session, catalog, System.nanoTime());
       combat.setBossSerial(777);
       if (!combat.onMonsterDeath(session, 777) || !combat.settlementDone()) {
         throw new AssertionError("Authoritative boss death did not publish settlementDone");
       }
+      session.dungeonRunId(null);
+      if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01") || session.dungeonRunId() != null) {
+        throw new AssertionError("Null dungeonRunId must be rejected without synthetic fallback");
+      }
+      session.dungeonRunId("  ");
+      if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01") || !"  ".equals(session.dungeonRunId())) {
+        throw new AssertionError("Blank dungeonRunId must be rejected without synthetic fallback");
+      }
+      session.dungeonRunId("run-gate-001");
+      if (!StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
+        throw new AssertionError("Boss-cleared session with valid runId must pass clear authority gate");
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+      try (var walk = java.nio.file.Files.walk(dir)) {
+        walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+          try {
+            java.nio.file.Files.deleteIfExists(path);
+          } catch (Exception ignored) {
+          }
+        });
+      }
     }
-    session.dungeonRunId(null);
-    if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01") || session.dungeonRunId() != null) {
-      throw new AssertionError("Null dungeonRunId must be rejected without synthetic fallback");
+  }
+
+  private static void verifyServerAuthoritativeClearTime() throws Exception {
+    var root = java.nio.file.Files.createTempDirectory("stage-clear-monotonic-");
+    var dbPath = root.resolve("fixture.sqlite");
+    var channel = new io.netty.channel.embedded.EmbeddedChannel();
+    org.jfzr.game.GameContext ctx = null;
+    org.jfzr.data.Database db = null;
+    try {
+      db = new org.jfzr.data.Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+      seedAuthoritativeClearDb(db);
+      var config = new org.jfzr.config.ServerConfig(
+          "127.0.0.1", 23333, 23332, 23331,
+          dbPath.toString(), root.toString(), org.jfzr.config.ServerConfig.FrameMode.FRAMED, 4096,
+          "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+          false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "",
+          org.jfzr.balance.SoloBalance.VANILLA);
+      var ctor = org.jfzr.game.GameContext.class.getDeclaredConstructor(
+          org.jfzr.config.ServerConfig.class, org.jfzr.data.Database.class);
+      ctor.setAccessible(true);
+      ctx = ctor.newInstance(config, db);
+      var handler = new GameHandler(ctx);
+      var session = new org.jfzr.session.Session("monotonic-clear-test", channel, org.jfzr.session.Stage.GAME);
+      session.account("monoUser");
+      session.accountId(1L);
+      session.selectCharacter(ctx.characters().findById(7L));
+      session.villageEntry(false);
+      session.currentStage("MonoStage01");
+      session.dungeonDifficulty(1);
+
+      float[] forgedValues = {0.001F, -1.0F, Float.NaN};
+      String lastRunId = null;
+      float lastCommittedSec = 0.0F;
+      for (int i = 0; i < forgedValues.length; i++) {
+        String runId = "mono-run-" + i;
+        lastRunId = runId;
+        prepareClearedBossRun(session, runId, 8000 + i);
+        StageLifecycleRouter.recordRunStartNanos(session, runId, System.nanoTime() - 12_500_000_000L);
+        // 模拟墙钟回拨（开局墙钟在未来），验证单调时钟不受影响
+        session.dungeonRunStartedAtMillis(System.currentTimeMillis() + 60_000L);
+        byte[] forgedBody = buildClearBody(forgedValues[i], 0x11223344);
+        byte[] beforeSnapshot = forgedBody.clone();
+        StageClearRewards.handle(handler, session, new org.jfzr.protocol.Packet(OpcodeCatalog.OP_STAGE_CLEAR, forgedBody));
+        if (!java.util.Arrays.equals(beforeSnapshot, forgedBody)) {
+          throw new AssertionError("StageClearRewards mutated caller packet body in place");
+        }
+        byte[] ackBody = drainStageClearAck(channel);
+        lastCommittedSec = assertAuthoritativeAckAndRow(db, runId, ackBody, 12.0F, 20.0F, 0x11223344);
+      }
+
+      // 同一 runId 重复重放 0x3BBF（携带伪造 0.001f）：不得二次入账或改写落库耗时，且回执仍为服务端耗时
+      long goldBeforeReplay = queryScalar(db, "SELECT gold FROM game_character WHERE id=7");
+      byte[] replayForged = buildClearBody(0.001F, 0x55667788);
+      StageClearRewards.handle(handler, session, new org.jfzr.protocol.Packet(OpcodeCatalog.OP_STAGE_CLEAR, replayForged));
+      byte[] replayAck = drainStageClearAck(channel);
+      float replayAckSec = readLittleEndianFloat(replayAck);
+      if (!Float.isFinite(replayAckSec) || replayAckSec < 12.0F || replayAckSec > 20.0F) {
+        throw new AssertionError("Replay 0x2245 echoed forged or invalid clear time: " + replayAckSec);
+      }
+      if (queryScalar(db, "SELECT gold FROM game_character WHERE id=7") != goldBeforeReplay
+          || queryScalar(db, "SELECT COUNT(*) FROM stage_clear_commit WHERE character_id=7 AND run_id='" + lastRunId + "'") != 1L
+          || queryFloat(db, "SELECT clear_time_sec FROM stage_clear_commit WHERE character_id=7 AND run_id='" + lastRunId + "'") != lastCommittedSec) {
+        throw new AssertionError("Replay 0x3BBF altered gold or stage_clear_commit row");
+      }
+
+      // 跨图/未经过 StageLifecycleRouter 写入单调时钟（runId 不匹配）时，自动降级到 dungeonRunStartedAtMillis 墙钟差值
+      String crossRunId = "cross-stage-run";
+      prepareClearedBossRun(session, crossRunId, 9001);
+      session.dungeonRunStartedAtMillis(System.currentTimeMillis() - 7_500L);
+      StageClearRewards.handle(handler, session,
+          new org.jfzr.protocol.Packet(OpcodeCatalog.OP_STAGE_CLEAR, buildClearBody(0.001F, 0x22334455)));
+      byte[] crossAck = drainStageClearAck(channel);
+      assertAuthoritativeAckAndRow(db, crossRunId, crossAck, 7.0F, 15.0F, 0x22334455);
+
+      // 单调时钟与墙钟均未初始化时，回退至安全下限 0.0F，绝不读取客户端伪造浮点
+      StageLifecycleRouter.recordRunStartNanos(session, null, 0L);
+      session.dungeonRunStartedAtMillis(0L);
+      if (StageLifecycleRouter.runStartNanos(session, lastRunId) != null) {
+        throw new AssertionError("Clearing runStartNanos must remove previous run entry");
+      }
+      float fallback = StageClearRewards.resolveAuthoritativeClearTimeSec(session, "uninitialized-run");
+      if (fallback != 0.0F) {
+        throw new AssertionError("Uninitialized clocks must fall back to 0.0F, got " + fallback);
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else if (db != null) {
+        db.close();
+      }
+      for (String suffix : java.util.List.of("", "-wal", "-shm", "-journal")) {
+        java.nio.file.Files.deleteIfExists(root.resolve("fixture.sqlite" + suffix));
+      }
+      java.nio.file.Files.deleteIfExists(root);
     }
-    session.dungeonRunId("  ");
-    if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01") || !"  ".equals(session.dungeonRunId())) {
-      throw new AssertionError("Blank dungeonRunId must be rejected without synthetic fallback");
+  }
+
+  private static void seedAuthoritativeClearDb(org.jfzr.data.Database db) throws Exception {
+    db.applySchema();
+    try (Connection c = db.open(); var s = c.createStatement()) {
+      s.execute("ALTER TABLE account ADD COLUMN bound_cash_point INTEGER NOT NULL DEFAULT 0");
+      for (String col : java.util.List.of(
+          "revive_stone INTEGER NOT NULL DEFAULT 0",
+          "revive_stone_daily INTEGER NOT NULL DEFAULT 0",
+          "revive_daily_date TEXT",
+          "revive_stone_pccafe INTEGER NOT NULL DEFAULT 0",
+          "daily_time TEXT")) {
+        s.execute("ALTER TABLE game_character ADD COLUMN " + col);
+      }
+      s.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, StageType TEXT, ClearExp INTEGER, ClearGold INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS stage_difficulty_enum(name TEXT PRIMARY KEY, wire_value INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS stage_difficulty_rule(stage_id TEXT, difficulty TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS character_stage_clear(character_id INTEGER, run_id TEXT, stage_id TEXT, difficulty TEXT, next_difficulty TEXT, PRIMARY KEY(character_id, run_id))");
+      s.execute("CREATE TABLE IF NOT EXISTS character_stage_license(character_id INTEGER, stage_id TEXT, difficulty TEXT, oid INTEGER UNIQUE, license_type INTEGER, source TEXT, PRIMARY KEY(character_id, stage_id, difficulty))");
+      s.execute("INSERT INTO stage_difficulty_enum VALUES('NORMAL',1)");
+      s.execute("INSERT INTO StageInfo VALUES(1,'MonoStage01','STAGE',0,25)");
+      s.execute("INSERT INTO account(id,login,password_hash,cash_point,bound_cash_point) VALUES(1,'monoUser','x',0,0)");
+      s.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold) VALUES(7,1,0,'MonoHero',1,10,0,100)");
     }
-    session.dungeonRunId("run-gate-001");
-    if (!StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
-      throw new AssertionError("Boss-cleared session with valid runId must pass clear authority gate");
+  }
+
+  private static void prepareClearedBossRun(org.jfzr.session.Session session, String runId, int bossSerial)
+      throws Exception {
+    if (session.playerSerial() == 0) {
+      session.playerSerial(1007);
+    }
+    session.dungeonRunId(runId);
+    var combat = session.stageRoom().combat();
+    combat.resetSectorClear();
+    session.combatSector("SectorBoss");
+    session.combatBossSector(true);
+    var dir = java.nio.file.Files.createTempDirectory("clear-mono-stage-");
+    try {
+      var dbDir = dir.resolve("Common/Database");
+      java.nio.file.Files.createDirectories(dbDir.resolve("Stage"));
+      java.nio.file.Files.writeString(
+          dbDir.resolve("Stage/" + session.currentStage() + ".xml"),
+          "<allm><Stage><item type=\"Apple::Sdb::StageInfo\">"
+              + "<Id value=\"" + session.currentStage() + "\"/><StageType value=\"Normal\"/>"
+              + "<StartingSectorId value=\"SectorBoss\"/><StartingPosition value=\"(0,0)\"/>"
+              + "<Level value=\"1\"/><Sectors><item type=\"Apple::Sdb::Sector\">"
+              + "<Id value=\"SectorBoss\"/><SectorPath value=\"/Test/SB\"/>"
+              + "<SectorCenterPosition value=\"(0,0,0)\"/><IsBossSector value=\"true\"/>"
+              + "</item></Sectors></item></Stage></allm>");
+      java.nio.file.Files.writeString(
+          dbDir.resolve("StageList.xml"),
+          "<allm><StageList><item type=\"resource\" value=\"/Database/Stage/"
+              + session.currentStage() + ".xml\"/></StageList></allm>");
+      var catalog = org.jfzr.world.stage.UniversalStageCatalog.load(dir);
+      session.stageRoom().waves().bind(session, catalog, System.nanoTime());
+    } finally {
+      try (var walk = java.nio.file.Files.walk(dir)) {
+        walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+          try {
+            java.nio.file.Files.deleteIfExists(path);
+          } catch (Exception ignored) {
+          }
+        });
+      }
+    }
+    synchronized (combat) {
+      combat.setBossSerial(bossSerial);
+      if (!combat.onMonsterDeath(session, bossSerial) || !combat.settlementDone()) {
+        throw new AssertionError("Failed to mark boss cleared for " + runId);
+      }
+    }
+  }
+
+  private static byte[] buildClearBody(float clientClearSec, int marker) {
+    return java.nio.ByteBuffer.allocate(8)
+        .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        .putFloat(clientClearSec)
+        .putInt(marker)
+        .array();
+  }
+
+  private static float readLittleEndianFloat(byte[] body) {
+    return java.nio.ByteBuffer.wrap(body, 0, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).getFloat();
+  }
+
+  private static byte[] drainStageClearAck(io.netty.channel.embedded.EmbeddedChannel channel) {
+    byte[] ackBody = null;
+    for (Object raw = channel.readOutbound(); raw != null; raw = channel.readOutbound()) {
+      if (raw instanceof io.netty.buffer.ByteBuf buf) {
+        try {
+          byte[] bytes = new byte[buf.readableBytes()];
+          buf.readBytes(bytes);
+          for (int offset = 0; offset + 6 <= bytes.length; ) {
+            int length = (bytes[offset] & 255) | ((bytes[offset + 1] & 255) << 8);
+            if (length < 6 || length > bytes.length - offset) {
+              break;
+            }
+            int opcode = (bytes[offset + 4] & 255) | ((bytes[offset + 5] & 255) << 8);
+            if (opcode == OpcodeCatalog.F_STAGE_CLEAR) {
+              ackBody = java.util.Arrays.copyOfRange(bytes, offset + 6, offset + length);
+            }
+            offset += length;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    if (ackBody == null) {
+      throw new AssertionError("Expected 0x2245 F_STAGE_CLEAR acknowledgement packet");
+    }
+    return ackBody;
+  }
+
+  private static float assertAuthoritativeAckAndRow(
+      org.jfzr.data.Database db, String runId, byte[] ackBody,
+      float minSec, float maxSec, int expectedMarker) throws Exception {
+    if (ackBody.length != 8) {
+      throw new AssertionError("Unexpected 0x2245 ack length: " + ackBody.length);
+    }
+    float ackSec = readLittleEndianFloat(ackBody);
+    int marker = java.nio.ByteBuffer.wrap(ackBody, 4, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt();
+    if (marker != expectedMarker) {
+      throw new AssertionError("0x2245 ack corrupted trailing payload bytes");
+    }
+    if (!Float.isFinite(ackSec) || ackSec < minSec || ackSec > maxSec) {
+      throw new AssertionError("0x2245 ack clearTimeSec out of expected server range ["
+          + minSec + "," + maxSec + "]: " + ackSec);
+    }
+    float dbSec = queryFloat(db, "SELECT clear_time_sec FROM stage_clear_commit WHERE character_id=7 AND run_id='" + runId + "'");
+    if (dbSec != ackSec) {
+      throw new AssertionError("DB clear_time_sec=" + dbSec + " does not match 0x2245 ack=" + ackSec);
+    }
+    String expectedHash = java.util.HexFormat.of().formatHex(
+        java.security.MessageDigest.getInstance("SHA-256").digest(ackBody), 0, 8);
+    String dbHash = queryString(db, "SELECT body_hash FROM stage_clear_commit WHERE character_id=7 AND run_id='" + runId + "'");
+    if (!expectedHash.equals(dbHash)) {
+      throw new AssertionError("DB body_hash=" + dbHash + " does not match rewritten 0x2245 ack hash=" + expectedHash);
+    }
+    return dbSec;
+  }
+
+  private static long queryScalar(org.jfzr.data.Database db, String query) throws Exception {
+    try (Connection c = db.open()) {
+      return scalar(c, query);
+    }
+  }
+
+  private static float queryFloat(org.jfzr.data.Database db, String query) throws Exception {
+    try (Connection c = db.open(); var sql = c.createStatement(); var rows = sql.executeQuery(query)) {
+      if (!rows.next()) {
+        throw new AssertionError("Expected float result for: " + query);
+      }
+      return rows.getFloat(1);
+    }
+  }
+
+  private static String queryString(org.jfzr.data.Database db, String query) throws Exception {
+    try (Connection c = db.open(); var sql = c.createStatement(); var rows = sql.executeQuery(query)) {
+      if (!rows.next()) {
+        throw new AssertionError("Expected string result for: " + query);
+      }
+      return rows.getString(1);
+    }
+  }
+
+  private static void verifyServerAuthoritativeClearTimeEdgeCases() throws Exception {
+    var root = java.nio.file.Files.createTempDirectory("stage-clear-server-time-");
+    var resources = root.resolve("res");
+    var dbPath = root.resolve("fixture.sqlite");
+    java.nio.file.Files.createDirectories(resources);
+    var channel = new io.netty.channel.embedded.EmbeddedChannel();
+    org.jfzr.game.GameContext ctx = null;
+    org.jfzr.data.Database db = null;
+    try {
+      db = new org.jfzr.data.Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+      seedClearTimeDb(db);
+      var config = new org.jfzr.config.ServerConfig(
+          "127.0.0.1", 23333, 23332, 23331,
+          dbPath.toString(), resources.toString(), org.jfzr.config.ServerConfig.FrameMode.FRAMED, 4096,
+          "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+          false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "",
+          org.jfzr.balance.SoloBalance.VANILLA);
+      var ctor = org.jfzr.game.GameContext.class.getDeclaredConstructor(
+          org.jfzr.config.ServerConfig.class, org.jfzr.data.Database.class);
+      ctor.setAccessible(true);
+      ctx = ctor.newInstance(config, db);
+      var handler = new GameHandler(ctx);
+      var session = new org.jfzr.session.Session("clear-time-test", channel, org.jfzr.session.Stage.GAME);
+      session.account("timeUser");
+      session.accountId(1L);
+      ctx.sessions().claimAccountOwnership(session);
+      var role = ctx.characters().findById(7L);
+      if (role == null) {
+        throw new AssertionError("Seeded clear-time test character missing");
+      }
+      session.selectCharacter(role);
+      session.villageEntry(false);
+      session.currentStage("StClock");
+      session.dungeonDifficulty(1);
+      prepareClearedBossRun(session, "run-forged-fast", 888);
+      session.combatSector("Sector02");
+      session.combatBossSector(true);
+
+      // 1. Forged 0.001f with trailing bytes must be replaced by server elapsed time (~15s).
+      byte[] forgedFast = clearPayload(0.001F, (byte) 0x11, (byte) 0x22, (byte) 0x33, (byte) 0x44);
+      byte[] originalCopy = forgedFast.clone();
+      session.dungeonRunId("run-forged-fast");
+      session.dungeonRunStartedAtMillis(System.currentTimeMillis() - 15_000L);
+      byte[] ackFast = dispatchClearAndReadAck(handler, session, channel, forgedFast);
+      if (!java.util.Arrays.equals(forgedFast, originalCopy)) {
+        throw new AssertionError("Original incoming 0x3BBF payload was mutated in place");
+      }
+      if (ackFast.length != 8
+          || ackFast[4] != 0x11 || ackFast[5] != 0x22 || ackFast[6] != 0x33 || ackFast[7] != 0x44) {
+        throw new AssertionError("Trailing bytes of 0x2245 ack were altered");
+      }
+      assertPersistedAndAckTime(db, "run-forged-fast", ackFast, 14.0F, 30.0F);
+
+      // 2. Abnormal floats (NaN, negative, +Infinity) must all be replaced by server elapsed time (~12s).
+      float[] abnormal = new float[] {Float.NaN, -5.0F, Float.POSITIVE_INFINITY};
+      for (int i = 0; i < abnormal.length; i++) {
+        String runId = "run-forged-abnormal-" + i;
+        session.dungeonRunId(runId);
+        session.dungeonRunStartedAtMillis(System.currentTimeMillis() - 12_000L);
+        byte[] ack = dispatchClearAndReadAck(handler, session, channel, clearPayload(abnormal[i]));
+        assertPersistedAndAckTime(db, runId, ack, 11.0F, 25.0F);
+      }
+
+      // 3. Uninitialized dungeonRunStartedAtMillis (0L) must produce 0.0f without falling back to client float.
+      session.dungeonRunId("run-uninit-clock");
+      session.dungeonRunStartedAtMillis(0L);
+      byte[] ackUninit = dispatchClearAndReadAck(handler, session, channel, clearPayload(0.001F));
+      assertPersistedAndAckTime(db, "run-uninit-clock", ackUninit, 0.0F, 0.0F);
+
+      // 4. Future dungeonRunStartedAtMillis (clock rollback) must clamp to 0.0f without falling back to client float.
+      session.dungeonRunId("run-clock-rollback");
+      session.dungeonRunStartedAtMillis(System.currentTimeMillis() + 10_000L);
+      byte[] ackRollback = dispatchClearAndReadAck(handler, session, channel, clearPayload(0.001F));
+      assertPersistedAndAckTime(db, "run-clock-rollback", ackRollback, 0.0F, 0.0F);
+
+      // 5. Short body (< 4 bytes) must persist server elapsed time and echo the short body without error.
+      byte[] shortBody = new byte[] {0x55, 0x66};
+      session.dungeonRunId("run-short-body");
+      session.dungeonRunStartedAtMillis(System.currentTimeMillis() - 8_000L);
+      byte[] ackShort = dispatchClearAndReadAck(handler, session, channel, shortBody);
+      if (!java.util.Arrays.equals(ackShort, shortBody)) {
+        throw new AssertionError("Short 0x2245 body was unexpectedly modified");
+      }
+      assertPersistedTimeAndHash(db, "run-short-body", ackShort, 7.0F, 20.0F);
+    } finally {
+      channel.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else if (db != null) {
+        db.close();
+      }
+      try (var walk = java.nio.file.Files.walk(root)) {
+        walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+          try {
+            java.nio.file.Files.deleteIfExists(path);
+          } catch (Exception ignored) {
+          }
+        });
+      }
+    }
+  }
+
+  private static void seedClearTimeDb(org.jfzr.data.Database db) throws Exception {
+    db.applySchema();
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("ALTER TABLE account ADD COLUMN bound_cash_point INTEGER NOT NULL DEFAULT 0");
+      for (String col : java.util.List.of(
+          "revive_stone INTEGER NOT NULL DEFAULT 0",
+          "revive_stone_daily INTEGER NOT NULL DEFAULT 0",
+          "revive_daily_date TEXT",
+          "revive_stone_pccafe INTEGER NOT NULL DEFAULT 0",
+          "daily_time TEXT")) {
+        sql.execute("ALTER TABLE game_character ADD COLUMN " + col);
+      }
+      sql.execute("CREATE TABLE IF NOT EXISTS gameplay_setting(key TEXT PRIMARY KEY, value TEXT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, StageType TEXT, ClearExp INTEGER, ClearGold INTEGER)");
+      sql.execute("CREATE TABLE IF NOT EXISTS stage_difficulty_enum(name TEXT PRIMARY KEY, wire_value INTEGER)");
+      sql.execute("CREATE TABLE IF NOT EXISTS stage_difficulty_rule(stage_id TEXT, difficulty TEXT)");
+      sql.execute("CREATE TABLE IF NOT EXISTS character_stage_clear(character_id INTEGER, run_id TEXT, stage_id TEXT,"
+          + " difficulty TEXT, next_difficulty TEXT, PRIMARY KEY(character_id, run_id))");
+      sql.execute("CREATE TABLE IF NOT EXISTS character_stage_license(character_id INTEGER, stage_id TEXT, difficulty TEXT,"
+          + " oid INTEGER UNIQUE, license_type INTEGER, source TEXT, PRIMARY KEY(character_id, stage_id, difficulty))");
+      sql.execute("INSERT OR IGNORE INTO stage_difficulty_enum VALUES('NORMAL',1)");
+      sql.execute("INSERT OR IGNORE INTO StageInfo VALUES(1,'StClock','STAGE',0,7)");
+      sql.execute("INSERT OR IGNORE INTO account(id,login,password_hash,cash_point,bound_cash_point) VALUES(1,'timeUser','x',0,0)");
+      sql.execute("INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold) VALUES(7,1,0,'ClockHero',1,10,0,100)");
+      sql.execute("INSERT OR IGNORE INTO character_progress(character_id,tutorial_done,current_village) VALUES(7,1,'Ep01Village01')");
+    }
+  }
+
+  private static byte[] clearPayload(float seconds, byte... tail) {
+    byte[] payload = new byte[4 + tail.length];
+    java.nio.ByteBuffer.wrap(payload, 0, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).putFloat(seconds);
+    System.arraycopy(tail, 0, payload, 4, tail.length);
+    return payload;
+  }
+
+  private static byte[] dispatchClearAndReadAck(
+      GameHandler handler,
+      org.jfzr.session.Session session,
+      io.netty.channel.embedded.EmbeddedChannel channel,
+      byte[] body) {
+    channel.eventLoop().execute(
+        () -> StageClearRewards.handle(handler, session, new org.jfzr.protocol.Packet(OpcodeCatalog.OP_STAGE_CLEAR, body)));
+    channel.runPendingTasks();
+    byte[] ackBody = null;
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      if (msg instanceof io.netty.buffer.ByteBuf buf) {
+        try {
+          byte[] bytes = new byte[buf.readableBytes()];
+          buf.readBytes(bytes);
+          for (int offset = 0; offset + 6 <= bytes.length; ) {
+            int length = (bytes[offset] & 255) | ((bytes[offset + 1] & 255) << 8);
+            if (length < 6 || length > bytes.length - offset) {
+              break;
+            }
+            int opcode = (bytes[offset + 4] & 255) | ((bytes[offset + 5] & 255) << 8);
+            if (opcode == OpcodeCatalog.F_STAGE_CLEAR) {
+              ackBody = java.util.Arrays.copyOfRange(bytes, offset + 6, offset + length);
+            }
+            offset += length;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    if (ackBody == null) {
+      throw new AssertionError("Expected 0x2245 stage-clear ack packet");
+    }
+    return ackBody;
+  }
+
+  private static void assertPersistedAndAckTime(
+      org.jfzr.data.Database db, String runId, byte[] ackBody, float minSec, float maxSec) throws Exception {
+    if (ackBody.length < 4) {
+      throw new AssertionError("Expected >= 4-byte 0x2245 ack body for " + runId);
+    }
+    float ackSec = java.nio.ByteBuffer.wrap(ackBody, 0, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).getFloat();
+    float dbSec = assertPersistedTimeAndHash(db, runId, ackBody, minSec, maxSec);
+    if (Float.compare(ackSec, dbSec) != 0) {
+      throw new AssertionError("0x2245 ack float " + ackSec + " != persisted clear_time_sec " + dbSec + " for " + runId);
+    }
+  }
+
+  private static float assertPersistedTimeAndHash(
+      org.jfzr.data.Database db, String runId, byte[] ackBody, float minSec, float maxSec) throws Exception {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement(
+            "SELECT clear_time_sec, body_hash FROM stage_clear_commit WHERE character_id=7 AND run_id=?")) {
+      ps.setString(1, runId);
+      try (var rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new AssertionError("Missing stage_clear_commit row for " + runId);
+        }
+        float dbSec = rs.getFloat(1);
+        String dbHash = rs.getString(2);
+        if (!Float.isFinite(dbSec) || dbSec < minSec || dbSec > maxSec) {
+          throw new AssertionError("Unexpected clear_time_sec=" + dbSec + " for " + runId
+              + " expected in [" + minSec + ", " + maxSec + "]");
+        }
+        String expectedHash = java.util.HexFormat.of().formatHex(
+            java.security.MessageDigest.getInstance("SHA-256").digest(ackBody), 0, 8);
+        if (!expectedHash.equals(dbHash)) {
+          throw new AssertionError("body_hash mismatch for " + runId + ": db=" + dbHash + " expected=" + expectedHash);
+        }
+        return dbSec;
+      }
     }
   }
 

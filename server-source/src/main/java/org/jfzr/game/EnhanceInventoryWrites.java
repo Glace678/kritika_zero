@@ -26,6 +26,9 @@ final class EnhanceInventoryWrites {
 
   static void decrementStack(Connection conn, long owner, long id, int stack, int used)
       throws SQLException {
+    if (used < 1 || stack < used) {
+      throw new IllegalArgumentException("Invalid stack decrement: stack=" + stack + ", used=" + used);
+    }
     String sql = stack == used
         ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND stack_count=?"
         : "UPDATE character_inventory SET stack_count=stack_count-? WHERE id=? AND character_id=? AND stack_count=?";

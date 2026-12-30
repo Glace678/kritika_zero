@@ -186,8 +186,8 @@ public final class ZenithSocialLoopback {
     exchange(0xD2A3, wstr("South"), false);
     check(dao.loadFriendRelations(301).isEmpty(), "absent OID created relation");
     exchange(0xD2A3, new PacketWriter().bytes(wstr("South")).u64(TARGET).toByteArray(), true);
-    check(count("SELECT count(*) FROM p12_friend_relation WHERE character_id=301"
-        + " AND target_name='South' AND relation_type='BEST_FRIEND'") == 1, "missing relation");
+    check(count("SELECT count(*) FROM p12_best_friend_relation WHERE character_id=301"
+        + " AND target_login='South'") == 1, "missing relation");
     System.out.println("{\"op\":\"0xD2A3\",\"relations\":[0,0,1]}");
   }
 
@@ -293,6 +293,18 @@ public final class ZenithSocialLoopback {
   }
 
   public static void main(String[] args) throws Exception {
+    boolean setRoot = false;
+    if (System.getProperty("jfzr.resourceRoot") == null
+        && System.getProperty("jfzr.resource.root") == null
+        && !Files.isRegularFile(Path.of("../Resource/Common/Database/AutoBattleInfo.xml"))) {
+      for (Path cand : java.util.List.of(Path.of("../../Resource"), Path.of("Resource"))) {
+        if (Files.isRegularFile(cand.resolve("Common/Database/AutoBattleInfo.xml"))) {
+          System.setProperty("jfzr.resourceRoot", cand.toAbsolutePath().normalize().toString());
+          setRoot = true;
+          break;
+        }
+      }
+    }
     Path directory = Files.createTempDirectory("zenith-loopback-");
     Path path = directory.resolve("synthetic.db");
     try (Database database = new Database(path.toString())) {
@@ -303,6 +315,9 @@ public final class ZenithSocialLoopback {
         P12WaveRouter.shutdownBatchEngine(database);
       }
     } finally {
+      if (setRoot) {
+        System.clearProperty("jfzr.resourceRoot");
+      }
       Files.deleteIfExists(path);
       Files.deleteIfExists(Path.of(path + "-wal"));
       Files.deleteIfExists(Path.of(path + "-shm"));
