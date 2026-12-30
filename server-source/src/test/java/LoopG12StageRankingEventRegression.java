@@ -851,15 +851,16 @@ public final class LoopG12StageRankingEventRegression {
     check(P12CombatStageService.peakVillageDps(dao, 501) == 0L, "invalid/overflow village DPS rejected");
 
     host.currentStage("Ep01Village01");
-    dispatchAndDecode(db, host, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(50000L).toByteArray());
+    dao.upsertProgressionState(501, "village_dps_peak", "50000", 50000);
     dispatchAndDecode(db, host, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(30000L).toByteArray());
-    check(P12CombatStageService.peakVillageDps(dao, 501) == 50000L, "lower village DPS preserves peak");
+    check(P12CombatStageService.peakVillageDps(dao, 501) == 50000L, "lower/spoofed village DPS preserves peak");
     host.currentStage("Ep01Stage01");
     dispatchAndDecode(db, host, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(99999L).toByteArray());
     check(P12CombatStageService.peakVillageDps(dao, 501) == 50000L, "combat dungeon cannot update village DPS");
     host.currentStage("Ep01Village01");
     dispatchAndDecode(db, host, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(95000L).toByteArray());
-    check(P12CombatStageService.peakVillageDps(dao, 501) == 95000L, "higher village DPS updates peak");
+    check(P12CombatStageService.peakVillageDps(dao, 501) == 50000L,
+        "client-reported higher village DPS ignored when authoritative status unavailable");
   }
 
   private static void verifyLifecycleBridgeEndToEnd() throws Exception {
@@ -1121,39 +1122,41 @@ public final class LoopG12StageRankingEventRegression {
       check(asLong(hybridDungeonReply, "Value") == 0L && P12CombatStageService.peakVillageDps(dao, 602) == 0L,
           "online village-named stage dungeon rejected");
 
-      // Valid town scenes accepted monotonically for online session
+      // Valid town scenes ignore untrusted client-reported values and preserve existing peak
+      dao.upsertProgressionState(602, "village_dps_peak", "60000", 60000);
       online.currentStage("Ep01Village01");
       Map<String, Object> villageReply = dispatchAndDecode(
-          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(60000L).toByteArray());
+          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(999999L).toByteArray());
       check(asLong(villageReply, "Value") == 60000L && P12CombatStageService.peakVillageDps(dao, 602) == 60000L,
-          "online Ep01Village01 updates peak");
+          "online Ep01Village01 ignores client spoof and preserves peak");
       online.currentStage("TownA");
       Map<String, Object> townReply = dispatchAndDecode(
           db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(70000L).toByteArray());
-      check(asLong(townReply, "Value") == 70000L && P12CombatStageService.peakVillageDps(dao, 602) == 70000L,
-          "online TownA updates peak");
+      check(asLong(townReply, "Value") == 60000L && P12CombatStageService.peakVillageDps(dao, 602) == 60000L,
+          "online TownA ignores client spoof and preserves peak");
       online.currentStage("Lobby01");
       Map<String, Object> lobbyReply = dispatchAndDecode(
           db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(80000L).toByteArray());
-      check(asLong(lobbyReply, "Value") == 80000L && P12CombatStageService.peakVillageDps(dao, 602) == 80000L,
-          "online Lobby01 updates peak");
+      check(asLong(lobbyReply, "Value") == 60000L && P12CombatStageService.peakVillageDps(dao, 602) == 60000L,
+          "online Lobby01 ignores client spoof and preserves peak");
 
       // Leaving town to empty stage or dungeon returns existing peak without overwriting
       online.currentStage("");
       Map<String, Object> leftTownReply = dispatchAndDecode(
           db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(99999L).toByteArray());
-      check(asLong(leftTownReply, "Value") == 80000L && P12CombatStageService.peakVillageDps(dao, 602) == 80000L,
+      check(asLong(leftTownReply, "Value") == 60000L && P12CombatStageService.peakVillageDps(dao, 602) == 60000L,
           "online empty stage preserves existing peak");
     } finally {
       onlineChannel.finishAndReleaseAll();
     }
 
-    // 0x140C: offline session (channel == null) preserves compatibility with unset currentStage
+    // 0x140C: offline session (channel == null) also rejects untrusted client-reported values
     Session offline = makeSession(603, 603L, 6030, "OfflineDpsHero");
+    dao.upsertProgressionState(603, "village_dps_peak", "42000", 42000);
     Map<String, Object> offlineNoStage = dispatchAndDecode(
-        db, offline, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(42000L).toByteArray());
+        db, offline, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(99000L).toByteArray());
     check(asLong(offlineNoStage, "Value") == 42000L && P12CombatStageService.peakVillageDps(dao, 603) == 42000L,
-        "offline channel==null without currentStage remains compatible");
+        "offline channel==null preserves peak without accepting spoofed DPS");
     offline.currentStage("Ep01Stage01");
     Map<String, Object> offlineDungeon = dispatchAndDecode(
         db, offline, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(99000L).toByteArray());

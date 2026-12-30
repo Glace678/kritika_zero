@@ -1404,7 +1404,9 @@ public final class P12AllWavesRegression {
         new Packet(
             P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(88888L).toByteArray()),
         sink::add);
-    check(P12CombatStageService.peakVillageDps(characterId) == 88888L, "Wave 1 VillageDPS tracked");
+    check(
+        P12CombatStageService.peakVillageDps(characterId) == 0L,
+        "Wave 1 VillageDPS ignores spoofed client value when authoritative status unavailable");
 
     P12WaveRouter.dispatch(
         database,

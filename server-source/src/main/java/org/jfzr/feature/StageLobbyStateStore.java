@@ -19,17 +19,20 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.combat.ChaosTowerPlanFiles;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.data.dao.VipEffectsDao;
+import org.jfzr.game.GameContext;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.StageCombatState;
+import org.jfzr.protocol.TownCombatPowerSync;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,6 +46,9 @@ public final class StageLobbyStateStore {
   public static final String KEY_VILLAGE_DPS_SESSION = "village_dps_session";
   public static final long WATCHABLE_ROOM_TTL_MS = 30L * 60L * 1000L;
   public static final int DEFAULT_RECHALLENGE_FATIGUE_COST = 1;
+  private static final long VILLAGE_DPS_WARN_INTERVAL_MS = 30_000L;
+  private static final ConcurrentHashMap<Integer, Long> VILLAGE_DPS_WARN_AT =
+      new ConcurrentHashMap<>();
   private static final SecureRandom DICE_RNG = new SecureRandom();
   private static volatile Clock clock = Clock.systemUTC();
   private static final ConcurrentHashMap<Integer, Session> TRACKED_HOST_SESSIONS =
@@ -673,6 +679,17 @@ public final class StageLobbyStateStore {
       Packet packet,
       ConcurrentHashMap<Integer, Long> peakCache,
       Map<String, Object> overrides) {
+    handleChangeVillageDps(null, dao, characterId, clientSession, packet, peakCache, overrides);
+  }
+
+  static void handleChangeVillageDps(
+      GameContext context,
+      P12WaveStateDao dao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      ConcurrentHashMap<Integer, Long> peakCache,
+      Map<String, Object> overrides) {
     long existingPeak = loadPersistedVillageDps(dao, characterId, peakCache);
     if (dao == null || characterId <= 0 || packet == null || packet.bodyLength() < 8) {
       overrides.put("Value", existingPeak);
@@ -683,29 +700,53 @@ public final class StageLobbyStateStore {
       return;
     }
     long reported = new PacketReader(packet.body()).u64();
-    if (reported < 0L || reported > MAX_VALID_VILLAGE_DPS) {
+    OptionalLong authoritativeOpt =
+        context != null
+            ? TownCombatPowerSync.computeAuthoritativeCombatPower(
+                context, clientSession, context.characters().findById((long) characterId))
+            : TownCombatPowerSync.computeAuthoritativeCombatPower(
+                dao.database(), clientSession, characterId);
+    if (authoritativeOpt.isEmpty()) {
+      warnVillageDpsAnomaly(characterId, reported, existingPeak, -1L, "authoritative_unavailable");
       overrides.put("Value", existingPeak);
       return;
     }
-    if (reported == 0L) {
-      resetVillageDpsSession(dao, characterId);
-      overrides.put("Value", 0L);
+    long authoritativePower = authoritativeOpt.getAsLong();
+    if (authoritativePower < 0L || authoritativePower > MAX_VALID_VILLAGE_DPS) {
+      warnVillageDpsAnomaly(characterId, reported, existingPeak, authoritativePower, "out_of_range");
+      overrides.put("Value", existingPeak);
       return;
     }
-    if (isOnlineSession(clientSession)) {
-      long existingSession = loadCurrentVillageDps(dao, characterId);
-      if (reported - existingSession > MAX_ONLINE_VILLAGE_DPS_DELTA) {
-        overrides.put("Value", existingPeak);
-        return;
-      }
+    if (reported != authoritativePower) {
+      warnVillageDpsAnomaly(characterId, reported, existingPeak, authoritativePower, "client_mismatch");
     }
-    persistVillageDpsKey(dao, characterId, KEY_VILLAGE_DPS_SESSION, reported);
-    long newPeak = Math.max(existingPeak, reported);
+    persistVillageDpsKey(dao, characterId, KEY_VILLAGE_DPS_SESSION, authoritativePower);
+    long newPeak = Math.max(existingPeak, authoritativePower);
     if (peakCache != null) {
       peakCache.put(characterId, newPeak);
     }
     persistVillageDpsKey(dao, characterId, KEY_VILLAGE_DPS_PEAK, newPeak);
-    overrides.put("Value", reported);
+    overrides.put("Value", authoritativePower);
+  }
+
+  private static void warnVillageDpsAnomaly(
+      int characterId, long reported, long existingPeak, long authoritative, String reason) {
+    long now = System.currentTimeMillis();
+    Long last = VILLAGE_DPS_WARN_AT.get(characterId);
+    if (last != null && now - last < VILLAGE_DPS_WARN_INTERVAL_MS) {
+      return;
+    }
+    if (VILLAGE_DPS_WARN_AT.size() > 4096) {
+      VILLAGE_DPS_WARN_AT.clear();
+    }
+    VILLAGE_DPS_WARN_AT.put(characterId, now);
+    log.warn(
+        "[village-dps] ignored client-reported 0x140C value char={} reason={} reported={} authoritative={} existingPeak={}",
+        characterId,
+        reason,
+        reported,
+        authoritative,
+        existingPeak);
   }
 
   public static long loadPersistedVillageDps(

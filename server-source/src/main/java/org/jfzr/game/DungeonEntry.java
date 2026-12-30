@@ -421,15 +421,9 @@ public final class DungeonEntry {
   private static long serverCombatPower(
       GameContext game, Session session, CharacterDao.Character character) {
     try {
-      Map<String, Double> stats = session.actorStatusValues();
-      String classCode = game.classCodeOf(character.classId());
-      if (stats == null || stats.isEmpty()) {
-        var snapshot = game.equipment().snapshot(character.id());
-        stats = game.playerStatuses().calculate(classCode, character.level(), snapshot).values();
-      }
-      float power = new StageCombatPowerCalculator(game.database())
-          .calculateAuthoritative(classCode, character.level(), stats);
-      return Float.isFinite(power) && power >= 0.0F ? (long) power : 0L;
+      return org.jfzr.protocol.TownCombatPowerSync
+          .computeAuthoritativeCombatPower(game, session, character)
+          .orElse(0L);
     } catch (RuntimeException failure) {
       log.warn("[dungeon-entry] combat power calculation failed char={}: {}", character.id(), failure.getMessage());
       return 0L;

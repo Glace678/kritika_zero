@@ -15,6 +15,7 @@ import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.game.GameContext;
 import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -164,6 +165,17 @@ public final class P12CombatStageService {
       String systemName,
       Packet packet,
       Map<String, Object> overrides) {
+    handleWave1(null, stateDao, characterId, clientSession, systemName, packet, overrides);
+  }
+
+  public static void handleWave1(
+      GameContext context,
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      String systemName,
+      Packet packet,
+      Map<String, Object> overrides) {
     if ("ActionSystem".equals(systemName)) {
       if (packet.opcode() == OP_RESET_COOLDOWN) {
         practiceReset(stateDao, clientSession, packet);
@@ -177,7 +189,7 @@ public final class P12CombatStageService {
       return;
     }
     if ("StatusSystem".equals(systemName)) {
-      handleStatus(stateDao, characterId, clientSession, packet, overrides);
+      handleStatus(context, stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     handleStage(stateDao, characterId, clientSession, packet, overrides);
@@ -374,6 +386,7 @@ public final class P12CombatStageService {
   }
 
   private static void handleStatus(
+      GameContext context,
       P12WaveStateDao stateDao,
       int characterId,
       Session clientSession,
@@ -382,7 +395,7 @@ public final class P12CombatStageService {
     int opcode = packet.opcode();
     if (opcode == OP_CHANGE_VILLAGE_DPS) {
       StageLobbyStateStore.handleChangeVillageDps(
-          stateDao, characterId, clientSession, packet, villageDpsCacheFor(stateDao), overrides);
+          context, stateDao, characterId, clientSession, packet, villageDpsCacheFor(stateDao), overrides);
       return;
     }
     if (opcode == OP_APPLY_PRACTICE_STATUS) {
