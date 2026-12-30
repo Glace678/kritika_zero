@@ -104,12 +104,45 @@ public final class AdminControlPlane implements AutoCloseable {
     return pool;
   }
 
-  private static void configureHttpTimeouts() {
-    if (System.getProperty("sun.net.httpserver.maxReqTime") == null) {
-      System.setProperty("sun.net.httpserver.maxReqTime", "5");
+  private static boolean setDefaultHttpPropertyIfBlank(String key, String defaultValue) {
+    String current = System.getProperty(key);
+    if (current == null || current.isBlank()) {
+      System.setProperty(key, defaultValue);
+      return true;
     }
-    if (System.getProperty("sun.net.httpserver.maxRspTime") == null) {
-      System.setProperty("sun.net.httpserver.maxRspTime", "600");
+    return false;
+  }
+
+  private static void configureHttpTimeouts() {
+    List<String> fallbackKeys = new ArrayList<>(3);
+    if (setDefaultHttpPropertyIfBlank(
+        org.jfzr.config.ServerConfig.PROP_HTTP_MAX_REQ_TIME,
+        org.jfzr.config.ServerConfig.DEFAULT_HTTP_MAX_REQ_TIME)) {
+      fallbackKeys.add(org.jfzr.config.ServerConfig.PROP_HTTP_MAX_REQ_TIME);
+    }
+    if (setDefaultHttpPropertyIfBlank(
+        org.jfzr.config.ServerConfig.PROP_HTTP_MAX_RSP_TIME,
+        org.jfzr.config.ServerConfig.DEFAULT_HTTP_MAX_RSP_TIME)) {
+      fallbackKeys.add(org.jfzr.config.ServerConfig.PROP_HTTP_MAX_RSP_TIME);
+    }
+    if (setDefaultHttpPropertyIfBlank(
+        org.jfzr.config.ServerConfig.PROP_HTTP_MAX_CONNECTIONS,
+        org.jfzr.config.ServerConfig.DEFAULT_HTTP_MAX_CONNECTIONS)) {
+      fallbackKeys.add(org.jfzr.config.ServerConfig.PROP_HTTP_MAX_CONNECTIONS);
+    }
+    if (!fallbackKeys.isEmpty()) {
+      log.warn(
+          "[admin-http] ServerConfig 未预设 HttpServer 默认属性，已由 AdminControlPlane 兜底补齐 {}"
+              + " (maxReqTime={}, maxRspTime={}, maxConnections={})；"
+              + "若同 JVM 内已有 HttpServer 先初始化则 JDK 静态缓存可能已固化为默认值，"
+              + "建议先调用 ServerConfig.load() 或在 JVM 命令行显式配置 -D{}=5 -D{}=600 -D{}=128",
+          fallbackKeys,
+          System.getProperty(org.jfzr.config.ServerConfig.PROP_HTTP_MAX_REQ_TIME),
+          System.getProperty(org.jfzr.config.ServerConfig.PROP_HTTP_MAX_RSP_TIME),
+          System.getProperty(org.jfzr.config.ServerConfig.PROP_HTTP_MAX_CONNECTIONS),
+          org.jfzr.config.ServerConfig.PROP_HTTP_MAX_REQ_TIME,
+          org.jfzr.config.ServerConfig.PROP_HTTP_MAX_RSP_TIME,
+          org.jfzr.config.ServerConfig.PROP_HTTP_MAX_CONNECTIONS);
     }
   }
 
