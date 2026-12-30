@@ -1460,10 +1460,16 @@ public final class P12AllWavesRegression {
     int characterId = clientSession.characterId();
     List<Packet> sink = new ArrayList<>();
 
+    Session partnerSession = makeSession(8001, 48001, "PartnerB");
     P12WaveRouter.dispatch(
         database,
         clientSession,
         new Packet(P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("PartnerB")),
+        sink::add);
+    P12WaveRouter.dispatch(
+        database,
+        partnerSession,
+        new Packet(P12SocialService.OP_TRADE_ANSWER, new PacketWriter().u32(0).toByteArray()),
         sink::add);
     P12WaveRouter.dispatch(
         database,
@@ -1484,43 +1490,40 @@ public final class P12AllWavesRegression {
         P12SocialService.registerPartnerEscrow(stateDao, characterId, 8001, 2000L, Set.of(20001L)),
         "Disjoint partner UID accepted");
     String tradeId = P12SocialService.currentTrade(characterId).tradeId();
+    int ver = fallbackOfferVersion(tradeId);
     sink.clear();
     P12WaveRouter.dispatch(
         database,
         clientSession,
-        new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]),
+        new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new PacketWriter().u32(ver).toByteArray()),
         sink::add);
     Map<String, Object> earlyConfirm =
         P12BinaryWireCodec.decodeReply(
             P12BinaryWireCodec.route(P12SocialService.OP_TRADE_SECOND_CONFIRM), sink.get(0).body());
     check(((Number) earlyConfirm.get("Result")).intValue() == 1, "Unlocked SecondConfirm blocked");
 
-    System.setProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
-    try {
-      P12WaveRouter.dispatch(
-          database,
-          clientSession,
-          new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]),
-          sink::add);
-    } finally {
-      System.clearProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
-    }
+    rewindFallbackOfferUpdatedMs(tradeId, 5000L);
+    P12WaveRouter.dispatch(
+        database,
+        clientSession,
+        new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new PacketWriter().u32(ver).toByteArray()),
+        sink::add);
+    int lockedVer = fallbackOfferVersion(tradeId);
     sink.clear();
     P12WaveRouter.dispatch(
         database,
         clientSession,
-        new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]),
+        new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new PacketWriter().u32(lockedVer).toByteArray()),
         sink::add);
     Map<String, Object> selfSecondReply =
         P12BinaryWireCodec.decodeReply(
             P12BinaryWireCodec.route(P12SocialService.OP_TRADE_SECOND_CONFIRM), sink.get(0).body());
     check(((Number) selfSecondReply.get("Result")).intValue() == 1, "Same-party SecondConfirm rejected");
     sink.clear();
-    Session partnerSession = makeSession(8001, 48001, "PartnerB");
     P12WaveRouter.dispatch(
         database,
         partnerSession,
-        new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]),
+        new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new PacketWriter().u32(lockedVer).toByteArray()),
         sink::add);
     Map<String, Object> commitReply =
         P12BinaryWireCodec.decodeReply(
@@ -1572,16 +1575,20 @@ public final class P12AllWavesRegression {
         "Bilateral 16B PutItem non-colliding UIDs");
     check(sharedA.gold() == 5000L && sharedA.partnerGold() == 2500L, "Bilateral gold escrow tracked");
     String sharedId = sharedA.tradeId();
-    System.setProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
-    try {
-      P12WaveRouter.dispatch(
-          database, peerA, new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]), sink::add);
-    } finally {
-      System.clearProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
-    }
+    int sharedVer = fallbackOfferVersion(sharedId);
+    rewindFallbackOfferUpdatedMs(sharedId, 5000L);
+    P12WaveRouter.dispatch(
+        database,
+        peerA,
+        new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new PacketWriter().u32(sharedVer).toByteArray()),
+        sink::add);
+    int sharedLockedVer = fallbackOfferVersion(sharedId);
     sink.clear();
     P12WaveRouter.dispatch(
-        database, peerB, new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]), sink::add);
+        database,
+        peerB,
+        new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new PacketWriter().u32(sharedLockedVer).toByteArray()),
+        sink::add);
     Map<String, Object> commit =
         P12BinaryWireCodec.decodeReply(
             P12BinaryWireCodec.route(P12SocialService.OP_TRADE_SECOND_CONFIRM), sink.get(0).body());
@@ -1592,6 +1599,20 @@ public final class P12AllWavesRegression {
         P12SocialService.currentTrade(7101) == null && P12SocialService.currentTrade(7102) == null,
         "Both peers cleared");
     verifyAtomicProgressionIncrements(stateDao);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void rewindFallbackOfferUpdatedMs(String tradeId, long ageMs) throws Exception {
+    var field = Class.forName("org.jfzr.feature.TradeEscrowBook").getDeclaredField("OFFER_UPDATED_MS");
+    field.setAccessible(true);
+    ((Map<String, Long>) field.get(null)).put(tradeId, System.currentTimeMillis() - ageMs);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static int fallbackOfferVersion(String tradeId) throws Exception {
+    var field = Class.forName("org.jfzr.feature.TradeEscrowBook").getDeclaredField("OFFER_VERSION");
+    field.setAccessible(true);
+    return ((Map<String, Integer>) field.get(null)).getOrDefault(tradeId, 0);
   }
 
   private static void verifyAtomicProgressionIncrements(P12WaveStateDao stateDao) throws Exception {

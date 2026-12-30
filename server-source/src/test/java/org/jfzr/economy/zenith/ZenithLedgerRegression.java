@@ -218,17 +218,16 @@ public final class ZenithLedgerRegression {
     fx.dispatch(fx.bob, 0x7FAB, ints(1, 1, 0, 2));
     fx.dispatch(fx.alice, 0x410E, ints(90, 100));
     fx.dispatch(fx.bob, 0x410E, ints(40, 20));
-    System.setProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
-    try {
-      fx.dispatch(fx.alice, 0xD57C, ints());
-    } finally {
-      System.clearProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
-    }
+    String tradeId = P12SocialService.currentTrade(1).tradeId();
+    int ver = fallbackOfferVersion(tradeId);
+    rewindFallbackOfferUpdatedMs(tradeId, 5000L);
+    fx.dispatch(fx.alice, 0xD57C, ints(ver));
     var before = P12SocialService.currentTrade(1);
+    int lockedVer = fallbackOfferVersion(before.tradeId());
     fx.check(fx.value("SELECT count(*) FROM p12_trade_escrow WHERE trade_id=? AND state='LOCKED' "
         + "AND dia_a=100 AND dia_b=20", before.tradeId()) == 1, "locked dia persisted");
-    fx.check(fx.result(fx.alice, 0x5005, ints()) != 0, "same-party approval");
-    fx.check(fx.result(fx.bob, 0x5005, ints()) == 0, "valid second approval");
+    fx.check(fx.result(fx.alice, 0x5005, ints(lockedVer)) != 0, "same-party approval");
+    fx.check(fx.result(fx.bob, 0x5005, ints(lockedVer)) == 0, "valid second approval");
     fx.check(fx.value("SELECT count(*) FROM p12_trade_escrow WHERE trade_id=? AND state='COMMITTED' "
         + "AND dia_a=20 AND dia_b=100", before.tradeId()) == 1, "committed dia persisted");
     fx.wallet(1, 999950, 9919);
@@ -328,13 +327,12 @@ public final class ZenithLedgerRegression {
       fx.dispatch(fx.bob, 0xA631, ints(0));
       fx.dispatch(fx.alice, 0x7FAB, ints(0, 5, 2, 1));
       fx.dispatch(fx.bob, 0x410E, ints(250, 0));
-      System.setProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
-      try {
-        fx.dispatch(fx.alice, 0xD57C, ints());
-      } finally {
-        System.clearProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
-      }
-      fx.check(fx.result(fx.bob, 0x5005, ints()) == 0, "fallback metadata trade committed");
+      String metaTid = P12SocialService.currentTrade(1).tradeId();
+      int metaVer = fallbackOfferVersion(metaTid);
+      rewindFallbackOfferUpdatedMs(metaTid, 5000L);
+      fx.dispatch(fx.alice, 0xD57C, ints(metaVer));
+      int metaLockedVer = fallbackOfferVersion(metaTid);
+      fx.check(fx.result(fx.bob, 0x5005, ints(metaLockedVer)) == 0, "fallback metadata trade committed");
       fx.check(fx.value("SELECT character_id FROM character_inventory WHERE id=?", gearRow) == 2L,
           "gear row moved to buyer");
       fx.check(fx.value("SELECT count(*) FROM character_inventory") == invCount0, "inventory count conserved");
@@ -389,8 +387,11 @@ public final class ZenithLedgerRegression {
       fx.dispatch(fx.alice, 0x7FAB, ints(0, spec[0], spec[1], 1));
       fx.check(P12SocialService.currentTrade(1).itemsA().isEmpty(),
           "fallback putItem did not escrow prohibited uid=" + spec[2]);
-      fx.dispatch(fx.alice, 0xD57C, ints());
-      fx.check(fx.result(fx.bob, 0x5005, ints()) != 0,
+      String blockedTid = P12SocialService.currentTrade(1).tradeId();
+      int blockedVer = fallbackOfferVersion(blockedTid);
+      fx.dispatch(fx.alice, 0xD57C, ints(blockedVer));
+      int blockedLockedVer = fallbackOfferVersion(blockedTid);
+      fx.check(fx.result(fx.bob, 0x5005, ints(blockedLockedVer)) != 0,
           "fallback commit rejected empty trade after blocked uid=" + spec[2]);
       String directId = "direct-blocked-" + spec[2];
       var before = new P12SocialService.TradeEscrowState(directId, 1, 2, "LedgerBob",
@@ -425,6 +426,20 @@ public final class ZenithLedgerRegression {
     fx.wallet(1, goldA0, diaA0);
     fx.wallet(2, goldB0, diaB0);
     verifyLegacyEscrowMigration(fx);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void rewindFallbackOfferUpdatedMs(String tradeId, long ageMs) throws Exception {
+    var field = Class.forName("org.jfzr.feature.TradeEscrowBook").getDeclaredField("OFFER_UPDATED_MS");
+    field.setAccessible(true);
+    ((java.util.Map<String, Long>) field.get(null)).put(tradeId, System.currentTimeMillis() - ageMs);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static int fallbackOfferVersion(String tradeId) throws Exception {
+    var field = Class.forName("org.jfzr.feature.TradeEscrowBook").getDeclaredField("OFFER_VERSION");
+    field.setAccessible(true);
+    return ((java.util.Map<String, Integer>) field.get(null)).getOrDefault(tradeId, 0);
   }
 
   private static void verifyLegacyEscrowMigration(LedgerFixture fx) throws Exception {
