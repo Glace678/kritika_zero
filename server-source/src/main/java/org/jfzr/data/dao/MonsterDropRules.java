@@ -6,7 +6,6 @@ package org.jfzr.data.dao;
 
 import java.sql.Connection;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -45,10 +44,22 @@ final class MonsterDropRules {
     }
   }
 
+  private static boolean hasPositiveWeight(List<Double> weights) {
+    double total = 0.0;
+    for (double weight : weights) {
+      if (!Double.isFinite(weight) || weight < 0.0) {
+        return true;
+      }
+      total += weight;
+    }
+    return total > 0.0;
+  }
+
   static void randomDrops(MonsterLootDao owner, Connection db, QuestRulesDao.Value rule,
       List<MonsterLootDao.Item> drops, String stage, int level, String levelRange, QuestRulesDao.Value npc)
       throws Exception {
-    var choices = rule.child("DropInfos").children();
+    var choices = MonsterCategoryDrops.filterMatchingDropInfos(
+        rule.child("DropInfos").children(), stage, level);
     var gold = rule.child("Gold");
     var equipment = rule.child("Equipable");
     var weights = new ArrayList<Double>();
@@ -57,6 +68,9 @@ final class MonsterDropRules {
     weights.add(Math.max(0.0, MonsterCategoryDrops.parseLooseNumber(equipment.value("Probability"), 0.0)));
     addWeights(weights, choices);
     int rolls = drawCount(owner, MonsterCategoryDrops.parseLooseNumber(rule.value("DropCount"), 0.0));
+    if (rolls <= 0 || !hasPositiveWeight(weights)) {
+      return;
+    }
     for (int roll = 0; roll < rolls; roll++) {
       int index = MonsterCategoryDrops.chooseWeighted(owner.random, weights);
       if (index < 0) {
@@ -83,7 +97,8 @@ final class MonsterDropRules {
       addEquipment(owner, db, equipment, levelRange, drops);
     }
     var specific = rule.child("Specific");
-    var choices = specific.child("DropInfos").children();
+    var choices = MonsterCategoryDrops.filterMatchingDropInfos(
+        specific.child("DropInfos").children(), stage, level);
     if (choices.isEmpty()) {
       return;
     }
@@ -93,6 +108,9 @@ final class MonsterDropRules {
     }
     var weights = new ArrayList<Double>();
     addWeights(weights, choices);
+    if (!hasPositiveWeight(weights)) {
+      return;
+    }
     for (int roll = 0; roll < rolls; roll++) {
       int pick = MonsterCategoryDrops.chooseWeighted(owner.random, weights);
       if (pick < 0) {
@@ -104,21 +122,8 @@ final class MonsterDropRules {
 
   static void addSpecific(MonsterLootDao owner, Connection db, QuestRulesDao.Value rule,
       List<MonsterLootDao.Item> drops, String stage, int level) throws Exception {
-    var condition = rule.child("DropCondition");
-    var stages = condition.child("StageIds").strings();
-    String encodedStages = condition.value("StageIds");
-    if (!stages.isEmpty() && !stages.contains(stage)) {
+    if (!MonsterCategoryDrops.matchesDropCondition(rule, stage, level)) {
       return;
-    }
-    if (!encodedStages.isBlank() && !Arrays.asList(encodedStages.split("[|,]")).contains(stage)) {
-      return;
-    }
-    String bounds = condition.value("StageLevelRange");
-    if (!bounds.isBlank()) {
-      int[] range = MonsterLootDao.range(bounds);
-      if (level < range[0] || level > range[1]) {
-        return;
-      }
     }
     String id = rule.value("Id");
     if (id.isBlank()) {
