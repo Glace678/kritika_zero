@@ -15,13 +15,16 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.social.community.SocialBody;
 
 public final class AutoBattleForfeitAndReceiptRegression {
   private static final int POSITIONED = 0x2EC2;
@@ -29,6 +32,7 @@ public final class AutoBattleForfeitAndReceiptRegression {
   private static final String STAGE = "Stage_Alpha";
   private static final String CARD_A = "Card_Alpha";
   private static final String CARD_B = "Card_Beta";
+  private static final String CARD_SEVEN = "Card_Seven";
 
   private AutoBattleForfeitAndReceiptRegression() {}
 
@@ -41,7 +45,11 @@ public final class AutoBattleForfeitAndReceiptRegression {
       verifyAsymmetricLockDisconnectForfeits(work.resolve("asymmetric.db"));
       verifyGuestDisconnectPreservesOwnerPendingReceipt(work.resolve("guest-disconnect.db"));
       verifyGuestLeavePreservesOwnerPendingReceipt(work.resolve("guest-leave.db"));
-      System.out.println("PASS: AutoBattleForfeitAndReceiptRegression (3/3 passed)");
+      verifyPrematureEndBattleRejected(work.resolve("premature-end.db"));
+      verifyFullRoundStateAndRoomListIsPlaying(work.resolve("is-playing.db"));
+      verifyMultiRoundCostProgression(work.resolve("multi-round.db"), work.resolve("res-multi"));
+      verifyTeleportToVillageCleanup(work.resolve("teleport.db"));
+      System.out.println("PASS: AutoBattleForfeitAndReceiptRegression (7/7 passed)");
     } finally {
       if (prevRoot == null) {
         System.clearProperty("jfzr.resourceRoot");
@@ -133,18 +141,170 @@ public final class AutoBattleForfeitAndReceiptRegression {
   private static String settleAsGuestLeavingOwnerPending(
       Database db, P12WaveStateDao dao, Session owner, Session guest) throws Exception {
     createAndJoinReady(dao, owner, guest);
+    applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
     applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
     applyOk(dao, guest, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_B, true));
     applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
     applyOk(dao, guest, OP_AUTOBATTLE_FINISH, EMPTY);
     applyOk(dao, owner, POSITIONED, EMPTY);
     applyOk(dao, guest, POSITIONED, EMPTY);
+    applyOk(dao, owner, OP_AUTOBATTLE_BATTLE_COUNTDOWN_ENDED, EMPTY);
     Map<String, Object> guestEnd = applyOk(dao, guest, OP_AUTOBATTLE_END, EMPTY);
     check(Boolean.FALSE.equals(guestEnd.get("IsRoomOwner")), "guest settlement reply IsRoomOwner");
     String pendingState = scalar(db, "SELECT state FROM p14_auto_seat WHERE character_id=201");
     check(pendingState.startsWith("SETTLED_PENDING:"),
         "owner must enter SETTLED_PENDING after guest settles, got: " + pendingState);
     return pendingState;
+  }
+
+  private static void verifyPrematureEndBattleRejected(Path dbPath) throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session owner = actor(201, 2001L, "OwnerA");
+      Session guest = actor(202, 2002L, "GuestA");
+      createAndJoinReady(dao, owner, guest);
+      applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
+      applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
+      applyOk(dao, guest, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_B, true));
+      applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
+      applyOk(dao, guest, OP_AUTOBATTLE_FINISH, EMPTY);
+      applyOk(dao, owner, POSITIONED, EMPTY);
+      applyOk(dao, guest, POSITIONED, EMPTY);
+      applyRejected(dao, owner, OP_AUTOBATTLE_END, EMPTY);
+      check("0".equals(scalar(db,
+          "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p14_auto_battle_log'")),
+          "premature EndBattle before 0xD72B must not create or write p14_auto_battle_log");
+    }
+  }
+
+  private static void verifyFullRoundStateAndRoomListIsPlaying(Path dbPath) throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session owner = actor(201, 2001L, "OwnerA");
+      Session guest = actor(202, 2002L, "GuestA");
+      createAndJoinReady(dao, owner, guest);
+      check(!roomListIsPlaying(dao, owner), "lobby room must report IsPlaying=0");
+
+      applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
+      check(roomListIsPlaying(dao, owner), "room after 0xEB5B must report IsPlaying=1");
+
+      applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
+      applyOk(dao, guest, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_B, true));
+      applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
+      applyOk(dao, guest, OP_AUTOBATTLE_FINISH, EMPTY);
+      applyOk(dao, owner, POSITIONED, EMPTY);
+      applyOk(dao, guest, POSITIONED, EMPTY);
+      applyOk(dao, owner, OP_AUTOBATTLE_BATTLE_COUNTDOWN_ENDED, EMPTY);
+      check(roomListIsPlaying(dao, owner), "room in BATTLE_ACTIVE must report IsPlaying=1");
+
+      applyOk(dao, owner, OP_AUTOBATTLE_END, EMPTY);
+      check(!roomListIsPlaying(dao, owner), "room reset to LOBBY after settlement must report IsPlaying=0");
+      applyOk(dao, guest, OP_AUTOBATTLE_END, EMPTY);
+      check("1".equals(scalar(db, "SELECT count(*) FROM p14_auto_battle_log")),
+          "settled match must record 1 battle log");
+    }
+  }
+
+  private static void verifyMultiRoundCostProgression(Path dbPath, Path multiRoot) throws Exception {
+    String prev = System.getProperty("jfzr.resourceRoot");
+    try {
+      writeMultiRoundCatalog(multiRoot);
+      System.setProperty("jfzr.resourceRoot", multiRoot.toString());
+      try (Database db = openDatabase(dbPath)) {
+        P12WaveStateDao dao = new P12WaveStateDao(db);
+        Session owner = actor(201, 2001L, "OwnerA");
+        Session guest = actor(202, 2002L, "GuestA");
+        createAndJoinReady(dao, owner, guest);
+        applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
+        applyRejected(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_SEVEN, true));
+
+        applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
+        applyOk(dao, guest, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_B, true));
+        applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
+        applyOk(dao, guest, OP_AUTOBATTLE_FINISH, EMPTY);
+        applyOk(dao, owner, POSITIONED, EMPTY);
+        applyOk(dao, guest, POSITIONED, EMPTY);
+        applyOk(dao, owner, OP_AUTOBATTLE_BATTLE_COUNTDOWN_ENDED, EMPTY);
+        applyOk(dao, owner, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
+        check("2".equals(scalar(db, "SELECT round_no FROM p14_auto_room LIMIT 1")),
+            "StartNextRound must increment round_no to 2");
+
+        Map<String, Object> round2Select = applyOk(
+            dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_SEVEN, true));
+        check(Boolean.TRUE.equals(round2Select.get("Result")),
+            "round 2 must allow selecting 7-cost card");
+        applyOk(dao, guest, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_B, true));
+        applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
+        applyOk(dao, guest, OP_AUTOBATTLE_FINISH, EMPTY);
+        applyOk(dao, owner, POSITIONED, EMPTY);
+        applyOk(dao, guest, POSITIONED, EMPTY);
+        applyOk(dao, owner, OP_AUTOBATTLE_BATTLE_COUNTDOWN_ENDED, EMPTY);
+        applyOk(dao, owner, OP_AUTOBATTLE_END, EMPTY);
+        check("1".equals(scalar(db, "SELECT round_no FROM p14_auto_room LIMIT 1")),
+            "EndBattle must reset round_no to 1");
+      }
+    } finally {
+      System.setProperty("jfzr.resourceRoot", prev);
+    }
+  }
+
+  private static void verifyTeleportToVillageCleanup(Path dbPath) throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session owner = actor(201, 2001L, "OwnerA");
+      Session guest = actor(202, 2002L, "GuestA");
+      applyRejected(dao, owner, OP_AUTOBATTLE_TELEPORT_VILLAGE, EMPTY);
+      createAndJoinReady(dao, owner, guest);
+      Map<String, Object> teleported = applyOk(dao, owner, OP_AUTOBATTLE_TELEPORT_VILLAGE, EMPTY);
+      check(Integer.valueOf(0).equals(teleported.get("Result")),
+          "TeleportToVillage must return Result=0");
+      check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_room")),
+          "TeleportToVillage by owner must leave 0 rooms");
+      check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_seat")),
+          "TeleportToVillage by owner must leave 0 seats");
+    }
+  }
+
+  private static boolean roomListIsPlaying(P12WaveStateDao dao, Session session) {
+    byte[] req = new PacketWriter().u32(1).u32(10).u32(0).u8(1).toByteArray();
+    Map<String, Object> reply = applyOk(dao, session, OP_AUTOBATTLE_ROOM_LIST, req);
+    ContainerPayload payload = (ContainerPayload) reply.get("RoomInfos");
+    check(payload != null && payload.arrayItems().size() == 1, "expected 1 room in GetRoomList");
+    SocialBody body = new SocialBody(new Packet(0, payload.arrayItems().getFirst()));
+    body.bit();
+    return body.bit();
+  }
+
+  private static void applyRejected(P12WaveStateDao dao, Session session, int opcode, byte[] body) {
+    Map<String, Object> reply = new HashMap<>();
+    AutoBattleRooms.apply(dao, session.characterId(), session, new Packet(opcode, body), reply);
+    Object result = reply.get("Result");
+    boolean rejected = result instanceof Number n && n.intValue() != 0 || Boolean.FALSE.equals(result);
+    check(rejected, "expected rejection for opcode 0x" + Integer.toHexString(opcode) + ": " + reply);
+  }
+
+  private static void writeMultiRoundCatalog(Path root) throws Exception {
+    Path dir = root.resolve("Common/Database");
+    Files.createDirectories(dir);
+    String xml = """
+        <allm><AutoBattleInfo>
+          <Cards>
+            <item><key value='%s'/><value><NpcId value='NpcA'/><AttackType value='MELEE'/><BattleCost value='3'/></value></item>
+            <item><key value='%s'/><value><NpcId value='NpcB'/><AttackType value='RANGE'/><BattleCost value='3'/></value></item>
+            <item><key value='%s'/><value><NpcId value='NpcC'/><AttackType value='MELEE'/><BattleCost value='7'/></value></item>
+          </Cards>
+          <Stages>
+            <item><key value='%s'/><value><RedTeam/><BlueTeam/></value></item>
+          </Stages>
+          <MaxCardCostInRounds>
+            <item><key value='1'/><value value='5'/></item>
+            <item><key value='2'/><value value='9'/></item>
+          </MaxCardCostInRounds>
+          <PositionTableWidth value='8'/><PositionTableHeight value='3'/><MaxSelectableCardsCount value='5'/>
+          <StartingBattleCost value='15'/><RandomStageId value='Random'/>
+        </AutoBattleInfo></allm>
+        """.formatted(CARD_A, CARD_B, CARD_SEVEN, STAGE);
+    Files.writeString(dir.resolve("AutoBattleInfo.xml"), xml);
   }
 
   private static void assertOwnerReceiptClaimed(Database db, Map<String, Object> receipt) throws Exception {
