@@ -23,6 +23,7 @@ import org.jfzr.protocol.ServerFrameCatalog;
 import org.jfzr.protocol.StartStagePacket;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
+import org.jfzr.session.StageRoom;
 import org.jfzr.util.Hex;
 import static org.jfzr.handler.GameHandler.log;
 import static org.jfzr.handler.OpcodeCatalog.*;
@@ -47,7 +48,7 @@ final class StageLifecycleRouter {
     index.game("stage.destroy", CombatActionRouter::onDestroyActors, OP_STAGE_DESTROY);
     index.game(
         "stage.loaded", StageLoadRouter::onStageLoaded, OP_STAGE_LOAD_REPORT, OP_ACTORS_LOADED);
-    index.game("stage.return", TownServiceRouter::onReturnVillage, OP_RETURN_VILLAGE);
+    index.game("stage.return", StageLifecycleRouter::onReturnVillage, OP_RETURN_VILLAGE);
     index.game("stage.restart", StageLifecycleRouter::onStageEnterMid, OP_STAGE_ENTER_MID);
     index.game("stage.sector", StageSectorRouter::onChangeSector, OP_STAGE_SECTOR);
     index.game("stage.load", StageLoadRouter::onStageLoadRequest, OP_STAGE_LOAD_REQUEST);
@@ -110,15 +111,42 @@ final class StageLifecycleRouter {
         });
   }
 
+  static void onReturnVillage(GameHandler game, Session clientSession, Packet packet) {
+    StageRoom previousRoom = clientSession.stageRoom();
+    TownServiceRouter.onReturnVillage(game, clientSession, packet);
+    if (!clientSession.villageEntry()
+        || clientSession.dungeonRunId() != null
+        || clientSession.stageRoom() == previousRoom) {
+      return;
+    }
+    if (previousRoom != null) {
+      previousRoom.transfers().cancel();
+    }
+    clientSession.monsterDeathOpenedDoor(false);
+    clientSession.pendingSpawnBodies(null);
+    clientSession.loadRound(0);
+    clientSession.tutorialASent(false);
+    clientSession.round1TailSent(false);
+    clientSession.postEnterSent(false);
+    clientSession.nextStageEntry(false);
+    StageWarpPresence.clearCharacter(game.ctx.database(), clientSession);
+    DungeonEntry.clearReceipt(clientSession);
+    StageLoadRouter.clearLoadedMark(clientSession);
+  }
+
   private static void resetRunState(Session clientSession) {
     clientSession.stageRoom().transfers().resetRun(clientSession);
     clientSession.leaveStageRoom();
+    clientSession.pendingSpawnBodies(null);
+    clientSession.monsterDeathOpenedDoor(false);
+    StageLoadRouter.clearLoadedMark(clientSession);
     if (!clientSession.villageEntry()) {
       clientSession.dungeonRunId(UUID.randomUUID().toString());
       clientSession.dungeonRunStartedAtMillis(System.currentTimeMillis());
     } else {
       clientSession.dungeonRunId(null);
       clientSession.dungeonRunStartedAtMillis(0L);
+      DungeonEntry.clearReceipt(clientSession);
     }
     clientSession.sectorResetStage(clientSession.currentStage());
     clientSession.stageRoom().combat().resetSectorClear();

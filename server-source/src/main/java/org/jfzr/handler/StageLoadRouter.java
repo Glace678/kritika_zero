@@ -4,7 +4,9 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
 package org.jfzr.handler;
 
-import java.util.List;
+import java.util.Collections;
+import java.util.Map;
+import java.util.WeakHashMap;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.game.MonsterLootSync;
 import org.jfzr.game.StageBusinessFrames;
@@ -14,10 +16,64 @@ import org.jfzr.session.Session;
 import static org.jfzr.handler.GameHandler.log;
 
 final class StageLoadRouter {
+  private record LoadedMark(
+      int characterId, String runId, String stage, String sector, long sectorEntryGeneration) {}
+
+  private static final Map<Session, LoadedMark> LOADED_MARKS =
+      Collections.synchronizedMap(new WeakHashMap<>());
+
+  static void clearLoadedMark(Session clientSession) {
+    if (clientSession != null) {
+      LOADED_MARKS.remove(clientSession);
+    }
+  }
+
+  private static boolean hasPendingLoadRequest(Session clientSession) {
+    if (clientSession.pendingSectorTail() != null || clientSession.pendingLoadEndBody() != null) {
+      return true;
+    }
+    if (clientSession.villageEntry()) {
+      return !clientSession.villageASent();
+    }
+    return clientSession.loadRound() == 0;
+  }
+
+  private static boolean recordDungeonLoadIfNew(Session clientSession, int opcode) {
+    long generation =
+        clientSession.stageRoom() != null && clientSession.stageRoom().combat() != null
+            ? clientSession.stageRoom().combat().sectorEntryGeneration()
+            : 0L;
+    LoadedMark currentMark =
+        new LoadedMark(
+            clientSession.characterId(),
+            clientSession.dungeonRunId(),
+            clientSession.currentStage(),
+            clientSession.combatSector(),
+            generation);
+    if (currentMark.equals(LOADED_MARKS.get(clientSession))) {
+      log.info(
+          "[Game]   忽略重复 StageLoaded(0x{})：同扇区代次已完成加载 stage={} sector={} gen={}",
+          Integer.toHexString(opcode).toUpperCase(),
+          currentMark.stage(),
+          currentMark.sector(),
+          currentMark.sectorEntryGeneration());
+      return false;
+    }
+    LOADED_MARKS.put(clientSession, currentMark);
+    return true;
+  }
+
   static void onStageLoadRequest(GameHandler game, Session clientSession, Packet packet) {
     log.info(
         "[Game] \u2605StageLoadRequest(0xFE97) \u6536\u5230 \u2192"
             + " \u56de\u8fdb\u56fe\u52a0\u8f7d\u6bb5");
+    if (!hasPendingLoadRequest(clientSession)) {
+      log.warn(
+          "[Game]   忽略重复/非预期 0xFE97（无待发加载段，保持 LoadingGate 不变）village={} loadRound={}",
+          clientSession.villageEntry(),
+          clientSession.loadRound());
+      return;
+    }
     clientSession
         .gate()
         .close(
@@ -160,6 +216,9 @@ final class StageLoadRouter {
     log.info(
         "[Game] \u2605StageLoaded(0x{}) \u6536\u5230 \u2192 \u56de\u540e\u7eed\u6bb5",
         Integer.toHexString(packet.opcode()).toUpperCase());
+    if (!clientSession.villageEntry() && !recordDungeonLoadIfNew(clientSession, packet.opcode())) {
+      return;
+    }
     if (!clientSession.availableAllScanned()) {
       clientSession.availableAllScanned(true);
       FeatureCommandRouter.registerAvailableQuests(game, clientSession, true);
@@ -204,11 +263,9 @@ final class StageLoadRouter {
       log.info("[Game]   \u8f6e1 \u5c3e\u6bb5\u5df2\u53d1\u8fc7\uff0c\u8df3\u8fc7");
     }
 
-    Runnable startObjectTimeline = clientSession.stageRoom().waves().onAllLoaded(clientSession);
     clientSession.stageRoom().transfers().deferAllLoaded(clientSession, 50L, () -> {
       byte[] allLoadEndBody = buildAllLoadEndBody();
       game.ctx.sendPacket(clientSession, new Packet(0x15F7, allLoadEndBody));
-      startObjectTimeline.run();
       MonsterLootSync.restore(game.ctx, clientSession);
       log.info("[Game] 已回 0x15F7 AllLoadEnd ({}B)", allLoadEndBody.length);
     });
