@@ -402,6 +402,65 @@ public final class EnchantIsolationRegression {
     System.out.println("PASS market escrow guard + unequipped negative slot guard + UTC expiry check");
   }
 
+  private static void testSoftDeleteAndCatalogJoinMismatch(Path dir) throws Exception {
+    Path softDbPath = dir.resolve("soft-delete-catalog.db");
+    try (Database db = new Database(softDbPath.toString())) {
+      seedSchema(db);
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, delete_at TEXT)");
+      exec(db, "INSERT INTO game_character VALUES(1, NULL), (2, '2026-01-01 00:00:00')");
+      exec(db, "INSERT INTO character_inventory("
+          + "id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,"
+          + "grade,durability,stack_count,equipped,tab,enhance_level,expire_time) VALUES"
+          + "(501,1,15,15,9001,0,'Spoofed_Sword',1,'RARE',100.0,1,0,0,0,NULL),"
+          + "(502,1,16,16,9002,0,'Spoofed_Scroll',2,'RARE',0.0,3,0,1,0,NULL),"
+          + "(503,2,1,1,9003,0,'Enchant_Attack_Rare',2,'RARE',0.0,3,0,1,0,NULL)");
+      EnchantService svc = new EnchantService(db);
+      try (Connection conn = db.open()) {
+        EnchantService.ensureSchema(conn);
+      }
+      exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+          + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,applied_at) "
+          + "VALUES(2,50,0,'Enchant_Attack_Rare','Enchant_Attack_Rare','RARE','AttackPower','ADD',120.0,0.0,1)");
+
+      // item_row_id vs item_id mismatch must be rejected for both target and scroll.
+      assertApplyRejected(db, svc, 1L, 501L, 200L,
+          "readOwnedItem must reject target with mismatched item_row_id and item_id");
+      assertApplyRejected(db, svc, 1L, 100L, 502L,
+          "readOwnedItem must reject scroll with mismatched item_row_id and item_id");
+      check(svc.queryEnchants(1L, 100L).isEmpty() && svc.queryEnchants(1L, 501L).isEmpty(),
+          "mismatched item_row_id/item_id rejections must not persist enchants");
+
+      // Soft-deleted character (id=2) must be rejected on apply, replace, and remove.
+      assertApplyRejected(db, svc, 2L, 50L, 503L,
+          "soft-deleted character must be rejected by applyEnchant");
+      long char2ScrollBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=503");
+      boolean replaceRejected = false;
+      try {
+        svc.replaceEnchant(2L, 50L, 503L, 0, new Random(71));
+      } catch (IllegalArgumentException expected) {
+        replaceRejected = true;
+      }
+      boolean removeRejected = false;
+      try {
+        svc.removeEnchant(2L, 50L, 0);
+      } catch (IllegalArgumentException expected) {
+        removeRejected = true;
+      }
+      check(replaceRejected && removeRejected
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=503") == char2ScrollBefore
+          && svc.queryEnchants(2L, 50L).size() == 1,
+          "soft-deleted character replaceEnchant/removeEnchant must throw and preserve scroll and enchant");
+
+      // Active character (id=1, delete_at IS NULL) must still succeed on apply and remove.
+      var ok = svc.applyEnchant(1L, 100L, 200L, 0, new Random(72));
+      check(ok.entry().inventoryId() == 100L && svc.removeEnchant(1L, 100L, 0),
+          "active character with delete_at IS NULL must still apply and remove enchant");
+      System.out.println("PASS soft-deleted character block + item_row_id/item_id join mismatch rejection");
+    } finally {
+      Files.deleteIfExists(softDbPath);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("enchant-isolation-reg-");
     Path dbPath = dir.resolve("test.db");
@@ -414,6 +473,7 @@ public final class EnchantIsolationRegression {
       testAccessoriesExpiryTabsAndMarketBind(db, svc);
       testSdbPartValidationStatsAndReadOnlyAggregation(dir, db, svc);
       testMarketEscrowSlotAndUtcExpiry(db, svc);
+      testSoftDeleteAndCatalogJoinMismatch(dir);
       System.out.println("ALL ENCHANT ISOLATION REGRESSION CHECKS PASSED");
     } finally {
       EnchantService.clearDefaultDatabase();

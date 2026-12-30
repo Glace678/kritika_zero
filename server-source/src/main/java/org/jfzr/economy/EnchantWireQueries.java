@@ -232,6 +232,7 @@ final class EnchantWireQueries {
 
   static ItemSnap readOwnedItem(Connection conn, long characterId, long inventoryId)
       throws SQLException {
+    EconomyTransaction.requireActiveCharacter(conn, characterId);
     boolean hasExpire = TradeModels.columnExists(conn, "character_inventory", "expire_time");
     boolean hasTab = TradeModels.columnExists(conn, "character_inventory", "tab");
     boolean hasItemTab = TradeModels.columnExists(conn, "ItemInfo", "InventoryTab");
@@ -250,7 +251,7 @@ final class EnchantWireQueries {
             + (hasParamsVal ? "COALESCE(i.UsableInfo_Params_value,'')," : "'',")
             + (hasStatKey ? "COALESCE(i.EquipInfo_Status_key,'')," : "'',")
             + (hasStatVal ? "COALESCE(i.EquipInfo_Status_value,'') " : "'' ")
-            + "FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id "
+            + "FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id "
             + "WHERE v.id=? AND v.character_id=? AND (v.equipped!=0 OR v.slot_index>=0)";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, inventoryId);

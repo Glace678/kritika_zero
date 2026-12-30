@@ -179,6 +179,7 @@ public final class EnchantService {
         characterId, targetTab, targetSlot, worn, scrollTab, scrollSlot, enchantSlot, rng);
     try (Connection conn = db.open(); var tx = new WriteTxn(conn)) {
       ensureSchema(conn);
+      EconomyTransaction.requireActiveCharacter(conn, characterId);
       TargetRef target = resolveTargetRef(conn, characterId, targetTab, targetSlot, worn);
       long scrollId = resolveBagInventoryId(conn, characterId, scrollTab, scrollSlot, "Enchant scroll");
       if (target.inventoryId() == scrollId) {
@@ -460,6 +461,7 @@ public final class EnchantService {
 
   private static boolean deleteOwnedEnchant(Connection conn, long characterId, long inventoryId, int slotIndex)
       throws SQLException {
+    EconomyTransaction.requireActiveCharacter(conn, characterId);
     String sql =
         "DELETE FROM character_item_enchants "
             + "WHERE character_id=? AND inventory_id=? AND slot_index=? AND market_product_id=0";

@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.random.RandomGenerator;
 import org.jfzr.balance.EnhanceService;
 import org.jfzr.balance.SoloEconomy;
+import org.jfzr.economy.EconomyTransaction;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.EnhancementJournal;
 import org.jfzr.economy.zenith.EnhancementPrd;
@@ -142,7 +143,10 @@ final class RuneEnhancement {
       int fee, int next, int blessing, int legacyBlessing, EnhancementJournal journal)
       throws SQLException {
     EnhanceInventoryWrites.updateOne(
-        conn, "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?", fee, owner, fee);
+        conn,
+        "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?"
+            + EconomyTransaction.activeCharacterClause(conn, ""),
+        fee, owner, fee);
     EnhanceInventoryWrites.decrementStack(conn, owner, stone.id(), stone.count(), 1);
     for (ConsumedRune rune : runes) {
       EnhanceInventoryWrites.decrementStack(
@@ -181,8 +185,9 @@ final class RuneEnhancement {
             + "i.EquipInfo_EquipPart,i.EnhanceInfo_Enable,ch.gold,"
             + (worn ? "m.slot," : "NULL,")
             + EnhanceService.gradeColumnExpr(conn)
-            + " FROM character_inventory v JOIN game_character ch ON ch.id=v.character_id "
-            + "JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id"
+            + " FROM character_inventory v JOIN game_character ch ON ch.id=v.character_id"
+            + EconomyTransaction.activeCharacterClause(conn, "ch")
+            + " JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id"
             + targetClause
             + inventoryTabFilter
             + " AND v.stack_count=1"
