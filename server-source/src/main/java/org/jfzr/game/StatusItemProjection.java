@@ -4,6 +4,9 @@
 // 【复核】Phase19StatusProjectionProof，现有 WornOptionAudit 共享同一条装备贡献定义。
 package org.jfzr.game;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -12,6 +15,7 @@ import java.util.TreeSet;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.VipEffectsDao;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.game.PlayerStatusCalculator.Metadata;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -51,6 +55,9 @@ final class StatusItemProjection {
 
   void apply(Map<String, Double> stats, Map<String, Metadata> fields, Map<String, String> types,
       EquipmentSnapshot.Item item, int rank) {
+    if (item.maxDurability() > 0.0F && item.durability() <= 0.0F) {
+      return;
+    }
     for (var field : item.baseStatus().entrySet()) {
       String key = field.getKey();
       if (usable(key, field.getValue(), fields, types)) {
@@ -89,6 +96,32 @@ final class StatusItemProjection {
   static double effectiveItemStatus(
       Database db, EquipmentSnapshot.Item item, int primaryRank, String key, float input) {
     return db.solo().equipment(key, ZenithWeaponCurve.statRank(item, key, primaryRank), input);
+  }
+
+  long earliestEquipmentExpireMs(long characterId) throws Exception {
+    try (Connection connection = db.open()) {
+      if (!TradeModels.tableExists(connection, "character_equipment")
+          || !TradeModels.tableExists(connection, "character_inventory")
+          || !TradeModels.columnExists(connection, "character_inventory", "expire_time")) {
+        return Long.MAX_VALUE;
+      }
+      String sql =
+          "SELECT MIN(CAST((julianday(v.expire_time)-2440587.5)*86400000.0 AS INTEGER))"
+              + " FROM character_equipment e JOIN character_inventory v"
+              + " ON v.id=e.instance_id AND v.character_id=e.character_id AND v.equipped=1"
+              + " WHERE e.character_id=? AND coalesce(v.expire_time,'')<>''"
+              + " AND julianday(v.expire_time)>julianday('now')";
+      try (PreparedStatement statement = connection.prepareStatement(sql)) {
+        statement.setLong(1, characterId);
+        try (ResultSet rows = statement.executeQuery()) {
+          if (!rows.next()) {
+            return Long.MAX_VALUE;
+          }
+          long epochMs = rows.getLong(1);
+          return rows.wasNull() ? Long.MAX_VALUE : epochMs;
+        }
+      }
+    }
   }
 
 }
