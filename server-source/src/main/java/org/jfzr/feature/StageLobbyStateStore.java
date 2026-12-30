@@ -15,17 +15,26 @@ import java.util.Locale;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.game.GameContext;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.TownCombatPowerSync;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class StageLobbyStateStore {
+  private static final Logger log = LoggerFactory.getLogger(StageLobbyStateStore.class);
   public static final int MAX_CHAOS_DIFFICULTY = 10;
   public static final long MAX_VALID_VILLAGE_DPS = 10_000_000_000L;
+  private static final long VILLAGE_DPS_WARN_INTERVAL_MS = 30_000L;
+  private static final ConcurrentHashMap<Integer, Long> VILLAGE_DPS_WARN_AT =
+      new ConcurrentHashMap<>();
   private static final SecureRandom DICE_RNG = new SecureRandom();
 
   private static final String[] SCHEMA_DDL = {
@@ -314,6 +323,17 @@ public final class StageLobbyStateStore {
       Packet packet,
       ConcurrentHashMap<Integer, Long> peakCache,
       Map<String, Object> overrides) {
+    handleChangeVillageDps(null, dao, characterId, clientSession, packet, peakCache, overrides);
+  }
+
+  static void handleChangeVillageDps(
+      GameContext context,
+      P12WaveStateDao dao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      ConcurrentHashMap<Integer, Long> peakCache,
+      Map<String, Object> overrides) {
     long existingPeak = loadPersistedVillageDps(dao, characterId, peakCache);
     if (dao == null || characterId <= 0 || packet == null || packet.bodyLength() < 8) {
       overrides.put("Value", existingPeak);
@@ -324,18 +344,54 @@ public final class StageLobbyStateStore {
       return;
     }
     long reported = new PacketReader(packet.body()).u64();
-    if (reported < 0L || reported > MAX_VALID_VILLAGE_DPS) {
+    OptionalLong authoritativeOpt =
+        context != null
+            ? TownCombatPowerSync.computeAuthoritativeCombatPower(
+                context, clientSession, context.characters().findById((long) characterId))
+            : TownCombatPowerSync.computeAuthoritativeCombatPower(
+                dao.database(), clientSession, characterId);
+    if (authoritativeOpt.isEmpty()) {
+      warnVillageDpsAnomaly(characterId, reported, existingPeak, -1L, "authoritative_unavailable");
       overrides.put("Value", existingPeak);
       return;
     }
-    long newPeak = Math.max(existingPeak, reported);
+    long authoritativePower = authoritativeOpt.getAsLong();
+    if (authoritativePower < 0L || authoritativePower > MAX_VALID_VILLAGE_DPS) {
+      warnVillageDpsAnomaly(characterId, reported, existingPeak, authoritativePower, "out_of_range");
+      overrides.put("Value", existingPeak);
+      return;
+    }
+    if (reported != authoritativePower) {
+      warnVillageDpsAnomaly(characterId, reported, existingPeak, authoritativePower, "client_mismatch");
+    }
+    long newPeak = Math.max(existingPeak, authoritativePower);
     peakCache.put(characterId, newPeak);
     dao.upsertProgressionState(
         characterId,
         "village_dps_peak",
         Long.toString(newPeak),
         (int) Math.min(Integer.MAX_VALUE, newPeak));
-    overrides.put("Value", reported);
+    overrides.put("Value", authoritativePower);
+  }
+
+  private static void warnVillageDpsAnomaly(
+      int characterId, long reported, long existingPeak, long authoritative, String reason) {
+    long now = System.currentTimeMillis();
+    Long last = VILLAGE_DPS_WARN_AT.get(characterId);
+    if (last != null && now - last < VILLAGE_DPS_WARN_INTERVAL_MS) {
+      return;
+    }
+    if (VILLAGE_DPS_WARN_AT.size() > 4096) {
+      VILLAGE_DPS_WARN_AT.clear();
+    }
+    VILLAGE_DPS_WARN_AT.put(characterId, now);
+    log.warn(
+        "[village-dps] ignored client-reported 0x140C value char={} reason={} reported={} authoritative={} existingPeak={}",
+        characterId,
+        reason,
+        reported,
+        authoritative,
+        existingPeak);
   }
 
   public static long loadPersistedVillageDps(
