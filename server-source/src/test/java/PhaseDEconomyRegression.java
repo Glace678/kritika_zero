@@ -109,6 +109,7 @@ public final class PhaseDEconomyRegression {
       testWalletCapCurrencyRefundFallback();
       testTradeInstanceBoundGuardAndModifiedBoeSwitch();
       testEscrowGuardCoverage(db);
+      testMailReturnEscrowRolloverConservation();
     }
     testVanillaMailProtocolLoop();
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
@@ -2799,16 +2800,21 @@ public final class PhaseDEconomyRegression {
     check(scalar(db, "SELECT count(*) FROM economy_escrow_enchants WHERE item_uid=" + uid) == 1L,
         "escrow enchant snapshot intact after blocked delete");
 
-    // Explicit liquidation returns assets to sender, zeroes escrow:mail ledger, and allows delete.
+    // Explicit liquidation returns assets to sender, rolls over escrow:mail ledger, and allows delete.
+    long orphanBefore = tableExists(db, "economy_system_account")
+        ? scalar(db, "SELECT coalesce(sum(balance),0) FROM economy_system_account WHERE account='system:orphan_escrow' AND asset='GOLD'")
+        : 0L;
     int liquidated = TradeModels.runImmediate(
         db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 26L));
     check(liquidated == 1, "liquidated 1 unclaimed mail for Recip26");
     String escrowAcct = "escrow:mail:26:" + sent.mailId();
-    long escrowNet = scalar(db,
-        "SELECT coalesce(sum(CASE WHEN sink_account='" + escrowAcct + "' AND side=1 THEN delta_amount "
-            + "WHEN source_account='" + escrowAcct + "' AND side=-1 THEN delta_amount ELSE 0 END),0) "
-            + "FROM economy_double_entry_journal");
-    check(escrowNet == 0L, "escrow:mail ledger balance netted to zero after liquidation");
+    check(ledgerAccountNet(db, escrowAcct) == 0L,
+        "escrow:mail ledger balance netted to zero after liquidation");
+    long orphanAfter = tableExists(db, "economy_system_account")
+        ? scalar(db, "SELECT coalesce(sum(balance),0) FROM economy_system_account WHERE account='system:orphan_escrow' AND asset='GOLD'")
+        : 0L;
+    check(orphanAfter - orphanBefore == 0L,
+        "returned mail liquidation must not forfeit to system:orphan_escrow");
 
     exec(db, "DELETE FROM game_character WHERE id=26");
     check(scalar(db, "SELECT count(*) FROM game_character WHERE id=26") == 0L,
@@ -2819,9 +2825,17 @@ public final class PhaseDEconomyRegression {
         && returned.getFirst().dia() == 50L && returned.getFirst().quartz() == 25L
         && returned.getFirst().attachments().size() == 1,
         "sender received returned mail with gold, dia, quartz, and attachment");
-    mail.claimDetailed(25L, returned.getFirst().message().id());
+    long returnMailId = returned.getFirst().message().id();
+    String returnEscrowAcct = "escrow:mail:25:" + returnMailId;
+    check(ledgerAccountNet(db, returnEscrowAcct) == 1500L,
+        "return mail escrow holds 1500 gold prior to claim");
+    mail.claimDetailed(25L, returnMailId);
     check(gold(db, 25L) == 10000L && scalar(db, "SELECT dia FROM game_character WHERE id=25") == 500L
         && mail.getQuartz(25L) == 80L, "sender recovered all currencies");
+    check(ledgerAccountNet(db, returnEscrowAcct) == 0L,
+        "return mail escrow netted to zero after claim");
+    check(ledgerAccountNet(db, "character:25") == 0L,
+        "sender ledger net conserved at zero after claim");
     long restoredInvId = scalar(db, "SELECT id FROM character_inventory WHERE character_id=25 AND item_serial=" + uid);
     check(scalar(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=" + restoredInvId
         + " AND enchant_id='ENCH_DEL_1'") == 1L, "sender recovered enchant metadata");
@@ -3096,6 +3110,110 @@ public final class PhaseDEconomyRegression {
             "clearing rejectModifiedBoe allows enhanced BOE in StockTradeSettlement");
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static long ledgerAccountNet(Database db, String account) throws Exception {
+    return scalar(db,
+        "SELECT coalesce(sum(CASE WHEN sink_account='" + account + "' AND side=1 THEN delta_amount "
+            + "WHEN source_account='" + account + "' AND side=-1 THEN delta_amount ELSE 0 END),0) "
+            + "FROM economy_double_entry_journal");
+  }
+
+  private static long orphanEscrowGold(Database db) throws Exception {
+    return tableExists(db, "economy_system_account")
+        ? scalar(db,
+            "SELECT coalesce(sum(balance),0) FROM economy_system_account "
+                + "WHERE account='system:orphan_escrow' AND asset='GOLD'")
+        : 0L;
+  }
+
+  private static void testMailReturnEscrowRolloverConservation() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-mail-return-rollover-");
+    try (Database db = new Database(dir.resolve("rollover.db").toString(), SoloBalance.VANILLA)) {
+      initSchema(db);
+      exec(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) VALUES "
+          + "(101,'SenderA',10000,100,60),(102,'RecipB',2000,100,60),"
+          + "(103,'DeletedSender',10000,100,60),(104,'RecipC',2000,100,60),"
+          + "(105,'SecondLiqA',10000,100,60),(106,'SecondLiqB',2000,100,60),"
+          + "(107,'LegacySender',10000,100,60),(108,'LegacyRecip',2000,100,60)");
+      var mail = new MailService(db);
+
+      // Scenario A: Active sender -> B liquidated -> A claims returned mail.
+      long orphan0 = orphanEscrowGold(db);
+      var sentA = mail.sendMail(101L, "RecipB", "ReturnA", "1500g", 1500L, 0L, 0L, List.of());
+      int liqA = TradeModels.runImmediate(
+          db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 102L));
+      check(liqA == 1, "Scenario A liquidated 1 mail");
+      var inboxA = mail.listDetailed(101L);
+      check(inboxA.size() == 1 && inboxA.getFirst().message().gold() == 1500,
+          "Scenario A sender received return mail");
+      long returnIdA = inboxA.getFirst().message().id();
+      // Idempotency: re-invoking returned() with the same orig mail key must not duplicate or throw.
+      TradeModels.runImmediate(db, conn -> {
+        org.jfzr.economy.zenith.OrdinaryMailJournal.returned(
+            conn, 102L, sentA.mailId(), 101L, returnIdA, 1500);
+        return 0;
+      });
+      check(scalar(db, "SELECT count(*) FROM economy_ledger_tx WHERE request_key='ordinary-mail:return:102:"
+          + sentA.mailId() + "'") == 1L, "Scenario A rollover tx is idempotent");
+      mail.claimDetailed(101L, returnIdA);
+      check(gold(db, 101L) == 10000L, "Scenario A sender wallet restored");
+      check(ledgerAccountNet(db, "character:101") == 0L, "Scenario A sender ledger net is 0");
+      check(ledgerAccountNet(db, "escrow:mail:102:" + sentA.mailId()) == 0L,
+          "Scenario A orig escrow net is 0");
+      check(ledgerAccountNet(db, "escrow:mail:101:" + returnIdA) == 0L,
+          "Scenario A return escrow net is 0");
+      check(orphanEscrowGold(db) - orphan0 == 0L, "Scenario A orphan escrow delta is 0");
+
+      // Scenario B: Deleted sender -> B liquidated -> forfeited to system:orphan_escrow.
+      long orphan1 = orphanEscrowGold(db);
+      var sentB = mail.sendMail(103L, "RecipC", "OrphanB", "1500g", 1500L, 0L, 0L, List.of());
+      exec(db, "DELETE FROM game_character WHERE id=103");
+      int liqB = TradeModels.runImmediate(
+          db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 104L));
+      check(liqB == 1, "Scenario B liquidated 1 mail");
+      check(scalar(db, "SELECT count(*) FROM track2_mail WHERE owner=103") == 0L,
+          "Scenario B no return mail generated for deleted sender");
+      check(ledgerAccountNet(db, "escrow:mail:104:" + sentB.mailId()) == 0L,
+          "Scenario B orig escrow net is 0");
+      check(orphanEscrowGold(db) - orphan1 == 1500L, "Scenario B orphan escrow delta is +1500");
+
+      // Scenario C: Secondary liquidation of returned mail before sender claims.
+      long orphan2 = orphanEscrowGold(db);
+      var sentC = mail.sendMail(105L, "SecondLiqB", "SecondLiq", "1500g", 1500L, 0L, 0L, List.of());
+      TradeModels.runImmediate(db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 106L));
+      var inboxC = mail.listDetailed(105L);
+      check(inboxC.size() == 1, "Scenario C sender received return mail");
+      long returnIdC = inboxC.getFirst().message().id();
+      check(orphanEscrowGold(db) - orphan2 == 0L, "Scenario C first liquidation orphan delta is 0");
+      int liqC2 = TradeModels.runImmediate(
+          db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 105L));
+      check(liqC2 == 1, "Scenario C secondary liquidation processed return mail");
+      check(ledgerAccountNet(db, "escrow:mail:106:" + sentC.mailId()) == 0L,
+          "Scenario C orig escrow net is 0");
+      check(ledgerAccountNet(db, "escrow:mail:105:" + returnIdC) == 0L,
+          "Scenario C return escrow net is 0");
+      check(orphanEscrowGold(db) - orphan2 == 1500L,
+          "Scenario C secondary liquidation orphan escrow delta is +1500");
+
+      // Scenario D (Guardrail): Booked mail liquidated & claimed under jfzr.ledger.legacyFallback=true.
+      long orphan3 = orphanEscrowGold(db);
+      var sentD = mail.sendMail(107L, "LegacyRecip", "LegacyRollover", "700g", 700L, 0L, 0L, List.of());
+      System.setProperty("jfzr.ledger.legacyFallback", "true");
+      try {
+        TradeModels.runImmediate(db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 108L));
+        long returnIdD = mail.listDetailed(107L).getFirst().message().id();
+        mail.claimDetailed(107L, returnIdD);
+        check(ledgerAccountNet(db, "escrow:mail:108:" + sentD.mailId()) == 0L,
+            "LegacyFallback orig escrow net is 0");
+        check(ledgerAccountNet(db, "escrow:mail:107:" + returnIdD) == 0L,
+            "LegacyFallback return escrow net is 0");
+        check(ledgerAccountNet(db, "character:107") == 0L, "LegacyFallback sender ledger net is 0");
+        check(orphanEscrowGold(db) - orphan3 == 0L, "LegacyFallback orphan escrow delta is 0");
+      } finally {
+        System.clearProperty("jfzr.ledger.legacyFallback");
       }
     }
   }
