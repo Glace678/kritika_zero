@@ -20,6 +20,7 @@ import java.util.Properties;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
+import org.jfzr.feature.Phase3Gear;
 import org.jfzr.feature.TitleSelection;
 import org.jfzr.game.StageCombatPowerCalculator;
 import org.jfzr.protocol.OpcodeHash;
@@ -1009,6 +1010,65 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
     System.out.println("PASS daily todo achievement: 06:00 business-day cutoff, weekly rewards, reset counts, fallbacks");
   }
 
+  private static void testRenewAtAdvancesStatusRevision(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("title-renew-revision.db");
+    long now = 1_765_000_000L;
+    try (Database db = openSoloDb(dbPath)) {
+      seedTitleSchema(db);
+      exec(
+          db,
+          "CREATE TABLE p3_status_revision("
+              + "character_id INTEGER PRIMARY KEY REFERENCES game_character(id) ON DELETE CASCADE,"
+              + "revision INTEGER NOT NULL)");
+      exec(
+          db,
+          "CREATE TABLE account_vip("
+              + "account_id INTEGER PRIMARY KEY,"
+              + "vip_point INTEGER,"
+              + "membership_expire TEXT)");
+      exec(db, "ALTER TABLE game_character ADD COLUMN account_id INTEGER DEFAULT 1");
+      exec(
+          db,
+          "INSERT INTO character_quest_title_meta(character_id, title_id, event_options, expires_at)"
+              + " VALUES(1, 'Title_Timed', 'Rare_Drop_05', "
+              + (now + 1800L)
+              + ")");
+
+      Phase3Gear.Revision revBefore = Phase3Gear.revision(db, 1L);
+      check(revBefore != null && revBefore.sequence() == 0L, "initial revision must be 0");
+
+      long nextExpiry = TitleSelection.renewAt(db, 1L, "Title_Timed", 3600L, now);
+      check(nextExpiry == now + 5400L, "renewAt must stack expiry");
+      Phase3Gear.Revision revAfterFirst = Phase3Gear.revision(db, 1L);
+      check(
+          revAfterFirst != null
+              && revAfterFirst.sequence() == revBefore.sequence() + 1L
+              && !revAfterFirst.equals(revBefore),
+          "renewAt must strictly increment p3_status_revision and change Phase3Gear.revision()");
+
+      long secondExpiry = TitleSelection.renewAt(db, 1L, "Title_Timed", 600L, now);
+      check(secondExpiry == now + 6000L, "second renewAt must stack expiry");
+      Phase3Gear.Revision revAfterSecond = Phase3Gear.revision(db, 1L);
+      check(
+          revAfterSecond != null && revAfterSecond.sequence() == revAfterFirst.sequence() + 1L,
+          "consecutive renewAt must increment p3_status_revision by 1 each time");
+
+      // Rejected renewAt must not bump revision.
+      boolean rejected = false;
+      try {
+        TitleSelection.renewAt(db, 1L, "Title_Other", 600L, now);
+      } catch (IllegalArgumentException expected) {
+        rejected = true;
+      }
+      check(rejected, "renewAt on unowned title must be rejected");
+      Phase3Gear.Revision revAfterReject = Phase3Gear.revision(db, 1L);
+      check(
+          revAfterReject != null && revAfterReject.sequence() == revAfterSecond.sequence(),
+          "rejected renewAt must not bump p3_status_revision");
+    }
+    System.out.println("PASS title renew revision: renewAt strictly increments p3_status_revision and Phase3Gear.revision()");
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("loop-g09-reg-");
     try {
@@ -1018,6 +1078,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
       testSnapshotProjectionAndReloginParity(tempDir);
       testExpiryClampAndMissingMetaFallback(tempDir);
       testDailyTodoBusinessDayAndWeeklyRewardsProjection(tempDir);
+      testRenewAtAdvancesStatusRevision(tempDir);
       System.out.println("ALL LOOP G09 REGRESSION CHECKS PASSED");
     } finally {
       try (var stream = Files.walk(tempDir)) {
