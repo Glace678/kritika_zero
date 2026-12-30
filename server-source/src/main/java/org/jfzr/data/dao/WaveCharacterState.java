@@ -51,6 +51,77 @@ final class WaveCharacterState {
         });
   }
 
+  static String getPreferenceReadOnly(
+      P12WaveStateDao storage,
+      int characterId, String prefKey, String fallback) {
+    if (storage == null || storage.database() == null || characterId <= 0) {
+      return fallback;
+    }
+    String selectSql =
+        "SELECT pref_value FROM p12_player_preferences WHERE character_id = ? AND pref_key = ?";
+    try (var connection = storage.database().open()) {
+      if (!org.jfzr.economy.TradeModels.tableExists(connection, "p12_player_preferences")) {
+        return fallback;
+      }
+      try (PreparedStatement statement = connection.prepareStatement(selectSql)) {
+        statement.setInt(1, characterId);
+        statement.setString(2, prefKey);
+        try (ResultSet rows = statement.executeQuery()) {
+          return rows.next() ? rows.getString(1) : fallback;
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read-only session preference query failed", failure);
+    }
+  }
+
+  static boolean isAnonymity(org.jfzr.data.Database db, long accountId) {
+    if (db == null || accountId <= 0L) {
+      return false;
+    }
+    try (var connection = db.open()) {
+      if (!org.jfzr.economy.TradeModels.tableExists(connection, "account_login_profile")) {
+        return false;
+      }
+      try (PreparedStatement query =
+          connection.prepareStatement("SELECT is_anonymity FROM account_login_profile WHERE account_id=?")) {
+        query.setLong(1, accountId);
+        try (ResultSet rows = query.executeQuery()) {
+          return rows.next() && rows.getInt(1) != 0;
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read account anonymity failed", failure);
+    }
+  }
+
+  static boolean updateAnonymity(org.jfzr.data.Database db, long accountId, boolean anonymous) {
+    if (db == null || accountId <= 0L) {
+      return false;
+    }
+    try (var connection = db.open();
+        var write = org.jfzr.feature.WriteTxn.withFiveSecondWait(connection)) {
+      if (!org.jfzr.economy.TradeModels.tableExists(connection, "account_login_profile")) {
+        return false;
+      }
+      String sql =
+          "INSERT INTO account_login_profile(account_id,is_anonymity) SELECT ?,? WHERE "
+              + "(NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account') "
+              + "OR EXISTS(SELECT 1 FROM account WHERE id=?)) "
+              + "ON CONFLICT(account_id) DO UPDATE SET is_anonymity=excluded.is_anonymity";
+      try (PreparedStatement upsert = connection.prepareStatement(sql)) {
+        upsert.setLong(1, accountId);
+        upsert.setInt(2, anonymous ? 1 : 0);
+        upsert.setLong(3, accountId);
+        upsert.executeUpdate();
+      }
+      write.commit();
+      return true;
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Update account anonymity failed", failure);
+    }
+  }
+
   static int grantEntitlement(
       P12WaveStateDao storage,
       int characterId, String productKey, int quantityDelta, long expiresAt) {

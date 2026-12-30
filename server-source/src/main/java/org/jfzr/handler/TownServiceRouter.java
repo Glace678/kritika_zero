@@ -145,6 +145,8 @@ final class TownServiceRouter {
       clientSession.gate().discard("return village");
     }
     clientSession.leaveStageRoom();
+    clientSession.combatPlayerHp(-1.0);
+    clientSession.combatHits(0);
     clientSession.clearWaveAckCounts();
     clientSession.pendingSectorTail(null);
     clientSession.pendingSectorName(null);

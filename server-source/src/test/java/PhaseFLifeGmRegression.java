@@ -126,17 +126,36 @@ public final class PhaseFLifeGmRegression {
     ServerPhysicsWorld world =
         new ServerPhysicsWorld(true, List.of(), WaterZoneInteractionService.load(nav), true, e -> {});
     world.observe(7, "town", new Vec(3, 1, 3), 1L);
-    game.prepare(world, 7, 2L);
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      int consumeTab = org.jfzr.util.InventoryTabIndex.of("CONSUME_TAB");
+      st.executeUpdate(
+          "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab)"
+              + " VALUES(1,1,0,9001,0,'Consume_Fishing_Bait_01',0,'LOW',100,3,0,"
+              + consumeTab
+              + ")");
+    }
+    game.prepareWithAutoBait(world, 7, 2L);
     clock.sec += 5;
     Packet fishReq = requestPacket(0x1893, new byte[0]);
     Packet reply = Phase9GameplayRouter.dispatch(game, fishReq, world, 7, 5_000_000_000L);
-    check(reply.opcode() == 0x92AD && reply.bodyLength() == 17 && reply.body()[0] == 0, "0x92AD valid");
+    check(
+        reply.opcode() == 0x92AD
+            && reply.body()[0] == 0
+            && Phase9BinaryVerifier.verify(0x1893, reply.body()),
+        "0x92AD valid");
     var caught = game.lastFishCatch();
     check(caught != null && !caught.itemId().isBlank() && caught.gold() > 0, "real fish item caught");
     check(game.count(caught.itemId()) == 1, "fish item in p9_goods");
     check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id=?", caught.itemId()) == 1,
         "fish item in character_inventory");
-    check(reply.body()[4] != 0 || reply.body()[5] != 0, "0x92AD carries fish hash");
+    PacketReader fishReader = new PacketReader(reply.body());
+    check(fishReader.u32() == 0, "0x92AD result=0");
+    check(fishReader.u32() >= 0, "0x92AD feverPoint");
+    check(caught.itemId().equals(QuestCodec.readString(fishReader)), "0x92AD carries reward item id");
+    check(fishReader.u8() == 0, "0x92AD inventory not full");
+    float waitingSec = Float.intBitsToFloat((int) fishReader.u32());
+    check(Float.isFinite(waitingSec) && waitingSec >= 0.0f && fishReader.remaining() == 0, "0x92AD waitingSeconds f32");
 
     long goldStart = scalar(db, "SELECT gold FROM game_character WHERE id=1");
     game.sow("Plant_Low_Herb", 0);
@@ -174,8 +193,15 @@ public final class PhaseFLifeGmRegression {
 
   private static void testMentor(Database db) throws Exception {
     P12WaveStateDao dao = new P12WaveStateDao(db);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT OR IGNORE INTO account(id,login,password_hash) VALUES(5,'mentor_five','')");
+      st.execute("INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,class_id,level,gold) "
+          + "VALUES(5,5,0,'MentorFive',1,70,5000)");
+    }
+    rejects(() -> P12FriendMentorService.registerMentor(dao, 2, "player_two", 2, "Helper", "Hi"),
+        "low-level character rejected as mentor");
     long r1 = P12FriendMentorService.registerMentor(dao, 1, "gm_user", 1, "Pro", "Carry");
-    long r2 = P12FriendMentorService.registerMentor(dao, 2, "player_two", 2, "Helper", "Hi");
+    long r2 = P12FriendMentorService.registerMentor(dao, 5, "mentor_five", 2, "Helper", "Hi");
     check(r1 > 0 && r2 > 0, "mentor registrations persisted");
     var page1 =
         P12FriendMentorService.listIds(
@@ -190,8 +216,8 @@ public final class PhaseFLifeGmRegression {
     rejects(() -> P12FriendMentorService.applyMentor(dao, r1, 1, 4), "soft-deleted apprentice rejected");
     rejects(() -> P12FriendMentorService.applyMentor(dao, r1, 999, 2), "missing mentor rejected");
     rejects(() -> P12FriendMentorService.applyMentor(dao, r2, 1, 2), "mismatched registId rejected");
-    P12FriendMentorService.breakOrDeleteMentor(dao, 2, true);
-    rejects(() -> P12FriendMentorService.applyMentor(dao, 0, 2, 1), "inactive mentor registration rejected");
+    P12FriendMentorService.breakOrDeleteMentor(dao, 5, true);
+    rejects(() -> P12FriendMentorService.applyMentor(dao, 0, 5, 2), "inactive mentor registration rejected");
 
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
       st.executeUpdate(
@@ -275,7 +301,13 @@ public final class PhaseFLifeGmRegression {
     check(P12FriendMentorService.replyMentor(dao, 204, mb3, true), "mentor active apprentice 3");
     check(!P12FriendMentorService.replyMentor(dao, 204, mb4, true), "mentor 4th active apprentice rejected");
     P12FriendMentorService.breakOrDeleteMentor(dao, 205, false);
-    check(P12FriendMentorService.replyMentor(dao, 204, mb4, true), "mentor 4th apprentice accepted after BROKEN");
+    rejects(() -> P12FriendMentorService.replyMentor(dao, 204, mb4, true),
+        "unbind cooldown blocks immediate 4th apprentice accept");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate("UPDATE p12_mentor_cooldown SET cooldown_until=0 WHERE character_id IN (204,205)");
+    }
+    check(P12FriendMentorService.replyMentor(dao, 204, mb4, true),
+        "mentor 4th apprentice accepted after BROKEN and cooldown expiry");
   }
 
   private static void requireMentorGoldRoom(
@@ -349,7 +381,19 @@ public final class PhaseFLifeGmRegression {
       ps.setLong(1, goldBefore);
       check(ps.executeUpdate() == 1, "restore character gold below cap");
     }
-    AchievementAndPetitionService.recordProgress(db, 999999L, "ACH_FIRST_FISH", 1);
+    rejects(
+        () -> AchievementAndPetitionService.recordProgress(db, 999999L, "ACH_FIRST_FISH", 1),
+        "missing character progress rejected");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_achievement_progress WHERE character_id=999999") == 0,
+        "missing character wrote no progress row");
+    try (var conn = db.open();
+        var ps =
+            conn.prepareStatement(
+                "INSERT INTO p12_achievement_progress(character_id,achievement_id,progress,claimed,updated_at) "
+                    + "VALUES(999999,'ACH_FIRST_FISH',1,0,1)")) {
+      check(ps.executeUpdate() == 1, "seed legacy orphan progress row for missing character");
+    }
     check(!AchievementAndPetitionService.claimReward(db, 999999L, "ACH_FIRST_FISH"), "missing character claim rejected");
     check(scalar(db, "SELECT claimed FROM p12_achievement_progress WHERE character_id=999999 AND achievement_id='ACH_FIRST_FISH'") == 0,
         "missing character claim rolled back claimed flag");

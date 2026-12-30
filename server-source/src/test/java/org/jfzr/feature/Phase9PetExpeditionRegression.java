@@ -13,6 +13,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -23,6 +24,7 @@ import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.ItemHash;
+import org.jfzr.protocol.P12ItemWireHelper;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -48,7 +50,16 @@ public final class Phase9PetExpeditionRegression {
     }
   }
 
-  private record ExploreReply(int kind, int status, long serial, int petHash, int tier, boolean repeat) {}
+  private record ExploreReply(
+      int kind,
+      int status,
+      long serial,
+      int petHash,
+      int level,
+      long completeTimeMicros,
+      boolean repeat,
+      List<P12ItemWireHelper.ItemData> rewards,
+      List<P12ItemWireHelper.ItemData> specialRewards) {}
 
   @FunctionalInterface
   private interface Action {
@@ -128,6 +139,28 @@ public final class Phase9PetExpeditionRegression {
     return Phase9GameplayRouter.dispatch(game, envelope(op, body), null, 1, 1L);
   }
 
+  private static List<Packet> sendAll(Phase9Endgame game, int op, Object... fields)
+      throws Exception {
+    var shape =
+        Phase9Wire.shapes().stream()
+            .filter(candidate -> candidate.opcode() == op)
+            .findFirst()
+            .orElseThrow();
+    byte[] body = Phase9Wire.encode(new Phase9Wire.Request(shape, List.of(fields)));
+    return Phase9GameplayRouter.dispatchAll(game, envelope(op, body), null, 1, 1L);
+  }
+
+  private static List<P12ItemWireHelper.ItemData> readRewardArray(PacketReader reader) {
+    reader.u16();
+    reader.u16();
+    int count = (int) reader.u32();
+    var items = new ArrayList<P12ItemWireHelper.ItemData>(count);
+    for (int i = 0; i < count; i++) {
+      items.add(P12ItemWireHelper.readTaggedItem(reader, "item_" + i));
+    }
+    return List.copyOf(items);
+  }
+
   private static ExploreReply decodeExploreReply(Packet reply) {
     var reader = new PacketReader(reply.body());
     int kind = (int) reader.u32();
@@ -137,13 +170,17 @@ public final class Phase9PetExpeditionRegression {
     reader.u16();
     long serial = reader.u64();
     int petHash = (int) reader.u32();
-    int tier = (int) reader.u32();
+    int level = (int) reader.u32();
     // Phase9Payloads.time("CompleteTime", micros) -> two u16 field tags + u64 micros
     reader.u16();
     reader.u16();
-    reader.u64();
+    long completeTimeMicros = reader.u64();
     boolean repeat = reader.u8() == 1;
-    return new ExploreReply(kind, status, serial, petHash, tier, repeat);
+    var rewards = readRewardArray(reader);
+    var specialRewards = readRewardArray(reader);
+    check(reader.remaining() == 0, "0x9FD5 reply fully decoded");
+    return new ExploreReply(
+        kind, status, serial, petHash, level, completeTimeMicros, repeat, rewards, specialRewards);
   }
 
   private static long scalar(Database db, String sql) throws Exception {
@@ -395,6 +432,195 @@ public final class Phase9PetExpeditionRegression {
     }
   }
 
+  private static void testCrossPathOfflineAndOnline(
+      Database db, Phase9Endgame game, MutableClock clock) throws Exception {
+    // 1) Offline explore -> writes p9_explore_pet_binding -> online 0x54C1 claims cleanly.
+    game.explore(1, 0);
+    check(
+        scalar(db, "SELECT count(*) FROM p9_explore_pet_binding WHERE owner=1 AND slot=0") == 1,
+        "offline explore writes binding");
+    rejects(() -> game.explore(1, 1), "offline explore rejects when only pet is already bound");
+    clock.sec += 601;
+    ExploreReply onlineClaim = decodeExploreReply(send(game, 0x54C1, 1, Map.of(0, 1)));
+    check(
+        onlineClaim.status == 0 && onlineClaim.petHash == ItemHash.of("Pet_Legacy"),
+        "online 0x54C1 claims offline-dispatched pet");
+    check(scalar(db, "SELECT count(*) FROM p9_explore WHERE owner=1") == 0, "p9_explore cleared");
+    check(
+        scalar(db, "SELECT count(*) FROM p9_explore_pet_binding WHERE owner=1") == 0,
+        "binding cleared");
+
+    // 2) Legacy unbound p9_explore row -> online 0x54C1 gracefully cleans up without deadlocking.
+    try (var connection = db.open();
+        var statement = connection.createStatement()) {
+      statement.execute(
+          "INSERT INTO p9_explore VALUES(1, 0, 1, " + (clock.sec - 10) + ")");
+    }
+    long essenceBeforeLegacy = game.count("P9_Essence");
+    ExploreReply legacyClaim = decodeExploreReply(send(game, 0x54C1, 1, Map.of(0, 1)));
+    check(
+        legacyClaim.status == 0 && legacyClaim.serial == 0L && legacyClaim.petHash == 0,
+        "legacy unbound row gracefully claimed online");
+    check(
+        scalar(db, "SELECT count(*) FROM p9_explore WHERE owner=1") == 0,
+        "legacy unbound p9_explore cleaned");
+    check(game.count("P9_Essence") == essenceBeforeLegacy + 1, "legacy fallback essence granted");
+
+    // 3) Online 0xCCEF (repeat=1) -> offline returnPet clears explore, binding, and repeat flag.
+    ExploreReply onlineDispatch = decodeExploreReply(send(game, 0xCCEF, 1, 0, 1));
+    check(onlineDispatch.status == 0 && onlineDispatch.repeat, "online repeat dispatch succeeds");
+    check(
+        scalar(db, "SELECT count(*) FROM p9_pet_repeat WHERE owner=1 AND slot=0") == 1,
+        "repeat row present");
+    clock.sec += 601;
+    check(game.returnPet(0) == 1, "offline returnPet completes online-dispatched slot");
+    check(scalar(db, "SELECT count(*) FROM p9_explore WHERE owner=1") == 0, "explore cleared");
+    check(
+        scalar(db, "SELECT count(*) FROM p9_explore_pet_binding WHERE owner=1") == 0,
+        "binding cleared by offline returnPet");
+    check(
+        scalar(db, "SELECT count(*) FROM p9_pet_repeat WHERE owner=1") == 0,
+        "repeat flag cleared by offline returnPet");
+
+    // Pet can be immediately re-dispatched online after offline returnPet.
+    ExploreReply redispatch = decodeExploreReply(send(game, 0xCCEF, 1, 0, 0));
+    check(redispatch.status == 0, "pet immediately re-dispatchable after offline return");
+    clock.sec += 601;
+    send(game, 0x54C1, 1, Map.of(0, 1));
+  }
+
+  private static void testMultiSlotClaimAndRealPetLevel(
+      Database db, Phase9Endgame game, MutableClock clock) throws Exception {
+    try (var connection = db.open();
+        var statement = connection.createStatement()) {
+      PetAndServantLifecycleService.ensureSchema(connection);
+      statement.execute("DELETE FROM p4_account_collection WHERE account_id=10 AND category='PET'");
+      statement.execute("DELETE FROM character_inventory WHERE character_id=1");
+      statement.execute(
+          "INSERT INTO p4_account_collection VALUES"
+              + "(10,'PET','Pet_M1'),(10,'PET','Pet_M2'),(10,'PET','Pet_M3')");
+      statement.execute(
+          "INSERT INTO character_inventory(id,character_id,slot_index,item_serial,item_id,tab)"
+              + " VALUES(10,1,0,7001,'Pet_M1',6),(11,1,1,7002,'Pet_M2',6),(12,1,2,7003,'Pet_M3',6)");
+      statement.execute(
+          "INSERT INTO p19_pet_instance"
+              + "(pet_serial,character_id,pet_id,level,exp,satiety,max_satiety,evolve_stage,summoned,shape_id,updated_at)"
+              + " VALUES"
+              + "(7001,1,'Pet_M1',12,0,100,100,0,0,'',1),"
+              + "(7002,1,'Pet_M2',27,0,100,100,0,0,'',1),"
+              + "(7003,1,'Pet_M3',45,0,100,100,0,0,'',1)");
+    }
+
+    ExploreReply d0 = decodeExploreReply(send(game, 0xCCEF, 1, 0, 1));
+    ExploreReply d1 = decodeExploreReply(send(game, 0xCCEF, 2, 1, 0));
+    ExploreReply d2 = decodeExploreReply(send(game, 0xCCEF, 3, 2, 1));
+    check(d0.level == 12 && d0.serial == 7001L, "slot 0 Level is real pet level 12, not tier 1");
+    check(d1.level == 27 && d1.serial == 7002L, "slot 1 Level is real pet level 27, not tier 2");
+    check(d2.level == 45 && d2.serial == 7003L, "slot 2 Level is real pet level 45, not tier 3");
+
+    clock.sec += 1801;
+    Map<Integer, Integer> allThree = new LinkedHashMap<>();
+    allThree.put(0, 1);
+    allThree.put(1, 1);
+    allThree.put(2, 1);
+    List<Packet> replies = sendAll(game, 0x54C1, 1, allThree);
+    check(replies.size() == 3, "multi-slot 0x54C1 emits one 0x9FD5 packet per slot");
+
+    ExploreReply c0 = decodeExploreReply(replies.get(0));
+    ExploreReply c1 = decodeExploreReply(replies.get(1));
+    ExploreReply c2 = decodeExploreReply(replies.get(2));
+    check(
+        c0.status == 0
+            && c0.serial == 7001L
+            && c0.petHash == ItemHash.of("Pet_M1")
+            && c0.level == 12
+            && c0.repeat
+            && c0.completeTimeMicros > 0L,
+        "slot 0 repeat state and CompleteTime preserved");
+    check(
+        c1.status == 0
+            && c1.serial == 7002L
+            && c1.petHash == ItemHash.of("Pet_M2")
+            && c1.level == 27
+            && !c1.repeat
+            && c1.completeTimeMicros == 0L,
+        "slot 1 non-repeat state and zero CompleteTime preserved");
+    check(
+        c2.status == 0
+            && c2.serial == 7003L
+            && c2.petHash == ItemHash.of("Pet_M3")
+            && c2.level == 45
+            && c2.repeat
+            && c2.completeTimeMicros > 0L,
+        "slot 2 repeat state and CompleteTime preserved");
+
+    // Clean up repeating slots 0 and 2 via offline returnPet.
+    clock.sec += 1801;
+    check(game.returnPet(0) == 1 && game.returnPet(2) == 3, "cleanup repeating slots");
+  }
+
+  private static void testStockCharmAndCatalogRewards(
+      Path dir, Database db, Phase9Endgame game, MutableClock clock) throws Exception {
+    String digestPair = writeStockFixture(dir);
+    System.setProperty(StockPetExpeditions.CLOCK, digestPair);
+    try {
+      // Area 1 (NeedCharm=0) normal reward Reward_A1 x2.
+      long a1Before = game.count("Reward_A1");
+      ExploreReply d1 = decodeExploreReply(send(game, 0xCCEF, 1, 0, 0));
+      check(d1.status == 0, "area 1 dispatch succeeds at charm 0");
+      clock.sec += 7201L;
+      ExploreReply c1 = decodeExploreReply(send(game, 0x54C1, 1, Map.of(0, 1)));
+      check(c1.status == 0, "area 1 claim succeeds");
+      check(c1.rewards.size() == 1 && c1.specialRewards.isEmpty(), "area 1 emits 1 normal reward");
+      check(
+          c1.rewards.getFirst().itemHash() == ItemHash.of("Reward_A1")
+              && c1.rewards.getFirst().stackCount() == 2,
+          "area 1 0x9FD5 Rewards carries Reward_A1 x2");
+      check(game.count("Reward_A1") == a1Before + 2, "Reward_A1 x2 persisted in p9_goods");
+
+      // Area 2 (NeedCharm=50) rejects below charm 50 and accepts at charm 50.
+      rejectsDispatch(db, game, 0xCCEF, "area 2 rejected with charm 0", 2, 0, 0);
+      try (var connection = db.open();
+          var statement = connection.createStatement()) {
+        statement.execute(
+            "INSERT OR REPLACE INTO p9_traits(owner,k,v) VALUES(1,'pet_charm:Pet_M1',49)");
+      }
+      rejectsDispatch(db, game, 0xCCEF, "area 2 rejected with charm 49", 2, 0, 0);
+      try (var connection = db.open();
+          var statement = connection.createStatement()) {
+        statement.execute(
+            "INSERT OR REPLACE INTO p9_traits(owner,k,v) VALUES(1,'pet_charm:Pet_M1',50)");
+      }
+      ExploreReply d2 = decodeExploreReply(send(game, 0xCCEF, 2, 0, 0));
+      check(d2.status == 0, "area 2 dispatch succeeds with charm 50");
+
+      // Area 2 special reward requires 3 Item_Pet_Special_Ticket (specialClaimCost("HIGH")=3).
+      clock.sec += 14401L;
+      rejectsDispatch(
+          db, game, 0x54C1, "explicit special claim rejected without tickets", 1, Map.of(0, 2));
+      check(
+          scalar(db, "SELECT count(*) FROM p9_explore WHERE owner=1 AND slot=0") == 1,
+          "failed special claim rolls back p9_explore");
+
+      try (var connection = db.open();
+          var statement = connection.createStatement()) {
+        statement.execute(
+            "INSERT OR REPLACE INTO p9_goods(owner,item,n) VALUES(1,'Item_Pet_Special_Ticket',3)");
+      }
+      ExploreReply c2 = decodeExploreReply(send(game, 0x54C1, 1, Map.of(0, 2)));
+      check(c2.status == 0, "special claim succeeds with 3 tickets");
+      check(c2.rewards.isEmpty() && c2.specialRewards.size() == 1, "area 2 emits 1 special reward");
+      check(
+          c2.specialRewards.getFirst().itemHash() == ItemHash.of("Reward_A2")
+              && c2.specialRewards.getFirst().stackCount() == 1,
+          "area 2 0x9FD5 SpecialRewards carries Reward_A2 x1");
+      check(game.count("Item_Pet_Special_Ticket") == 0L, "3 special claim tickets consumed");
+      check(game.count("Reward_A2") == 1L, "Reward_A2 x1 persisted in p9_goods");
+    } finally {
+      System.clearProperty(StockPetExpeditions.CLOCK);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("p9-pet-expedition-regression-");
     Path dbFile = dir.resolve("pet.sqlite");
@@ -407,6 +633,9 @@ public final class Phase9PetExpeditionRegression {
       testCollectionReorderAndRollback(db, game, clock);
       testLegacyTabFallback(db, game, clock);
       testStockCatalogAndRepeatCap(dir, db, game, clock);
+      testCrossPathOfflineAndOnline(db, game, clock);
+      testMultiSlotClaimAndRealPetLevel(db, game, clock);
+      testStockCharmAndCatalogRewards(dir, db, game, clock);
     }
     System.out.println("Phase9PetExpeditionRegression PASS assertions=" + assertions);
   }

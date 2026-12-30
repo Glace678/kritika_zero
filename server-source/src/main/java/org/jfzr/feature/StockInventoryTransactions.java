@@ -189,13 +189,20 @@ final class StockInventoryTransactions {
       throw new BusinessRejectionException("Invalid sell slot request");
     }
     boolean filterTab = hasTab && req.tabCategory() >= 0;
+    boolean hasExpireTime = StockLedgerRows.hasColumn(connection, "character_inventory", "expire_time");
     String tabSelect = hasTab ? ", tab" : ", 0";
+    String expireFilter =
+        hasExpireTime
+            ? " AND (COALESCE(expire_time,'')='' OR julianday(expire_time)>julianday('now'))"
+            : "";
     String selectSql =
         filterTab
             ? "SELECT id, item_id, stack_count" + tabSelect + " FROM character_inventory "
-                + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0 LIMIT 2"
+                + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0"
+                + expireFilter + " LIMIT 2"
             : "SELECT id, item_id, stack_count" + tabSelect + " FROM character_inventory "
-                + "WHERE character_id = ? AND slot_index = ? AND equipped = 0 LIMIT 2";
+                + "WHERE character_id = ? AND slot_index = ? AND equipped = 0"
+                + expireFilter + " LIMIT 2";
     long rowId;
     String itemId;
     int stackCount;
@@ -257,6 +264,10 @@ final class StockInventoryTransactions {
     if (itemId != null && itemId.startsWith("Jewel_Tier_")
         && unitPrice > P12StockSaveBridge.JEWEL_UPGRADE_GOLD_COST) {
       throw new BusinessRejectionException("Synthetic jewel sell arbitrage blocked");
+    }
+    var minUnitBuy = P12ContentCatalogDao.findMinUnitBuyGoldInConnection(connection, itemId);
+    if (minUnitBuy.isPresent() && unitPrice > minUnitBuy.getAsLong()) {
+      throw new BusinessRejectionException("Sell price exceeds shop buy price: " + itemId);
     }
     return unitPrice;
   }
