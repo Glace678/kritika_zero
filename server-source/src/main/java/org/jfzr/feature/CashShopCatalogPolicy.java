@@ -278,6 +278,37 @@ final class CashShopCatalogPolicy {
     return offer.isBuyableVip() == 0 || hasActiveVip(connection, accountId, now);
   }
 
+  static boolean isCatalogProductVisible(
+      Connection connection,
+      FeatureDb.Product product,
+      long accountId,
+      int roleClass,
+      LocalDateTime now)
+      throws SQLException {
+    if (product == null
+        || product.onShelf() != 1
+        || product.isCashUsable() != 1
+        || product.price() <= 0) {
+      return false;
+    }
+    if (product.usableClass() != 0 && roleClass > 0 && product.usableClass() != roleClass) {
+      return false;
+    }
+    if (product.purchaseInterval() != 0) {
+      return false;
+    }
+    if (product.limitProductCount() > 0 && product.soldCount() >= product.limitProductCount()) {
+      return false;
+    }
+    if (!withinSalePeriod(product.salePeriodStart(), product.salePeriodEnd(), now)
+        || !withinLimitWeek(product.limitWeek(), now.getDayOfWeek())
+        || !withinLimitTime(product.limitTime(), now.toLocalTime())) {
+      return false;
+    }
+    return product.isBuyableVip() == 0
+        || (accountId > 0L && hasActiveVip(connection, accountId, now));
+  }
+
   private static boolean isValidItemOffer(Offer offer) {
     return offer.productType() == 1
         && offer.itemRowId() > 0

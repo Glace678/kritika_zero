@@ -35,6 +35,8 @@ import org.jfzr.protocol.RoleProtocolDefaults;
 
 final class P12EntitlementCatalogGuard {
   private static final int DEFAULT_INTRUSION_RENEW_LIMIT = 10;
+  static final long GACHA_RESET_TIER_1_OID = 104100901L;
+  static final long GACHA_RESET_TIER_2_OID = 104100902L;
   private static final long INTRUSION_RENEW_OID_BASE = 104100800L;
   private static final int INTRUSION_RENEW_MAX_INDEX = 10;
   private static final long SOUL_BASE_OID = 104000115L;
@@ -69,6 +71,32 @@ final class P12EntitlementCatalogGuard {
   static PeriodPackageSpec periodPackageSpec(long oidProduct) { return OFFICIAL_PERIOD_PACKAGES.get(oidProduct); }
 
   static boolean isOfficialPeriodPackage(long oidProduct) { return OFFICIAL_PERIOD_PACKAGES.containsKey(oidProduct); }
+
+  static EntitlementOffer lookupDirectPurchaseGachaResetOffer(
+      Connection connection, long oidProduct) throws SQLException {
+    if (oidProduct != GACHA_RESET_TIER_1_OID && oidProduct != GACHA_RESET_TIER_2_OID) {
+      return null;
+    }
+    if (!TradeModels.tableExists(connection, "direct_purchase_product")) {
+      return null;
+    }
+    String sql =
+        "SELECT price, COALESCE(discount_price, 0), COALESCE(is_cash_usable, 0)"
+            + " FROM direct_purchase_product WHERE oid_product = ? LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, oidProduct);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        long effective = CashShopCatalogPolicy.resolveEffectivePrice(rows.getLong(1), rows.getLong(2));
+        if (effective <= 0L || rows.getInt(3) != 1) {
+          return null;
+        }
+        return new EntitlementOffer("gacha_reset_" + oidProduct, effective, true);
+      }
+    }
+  }
 
   record BuyerIdentity(
       long accountId, int classId, boolean hasClassColumn, int level, boolean hasLevelColumn) {}

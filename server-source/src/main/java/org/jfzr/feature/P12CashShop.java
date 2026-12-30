@@ -34,18 +34,26 @@ import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import static org.jfzr.feature.P12EconomyService.CHARGED_INFO_ENTRY_TYPE16;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_ACTIVE_POPUP;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_AUTO_POST_REWARD_LIST;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_BANK_EXPAND;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_BOOKMARK_FONT;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_BUY_CUSTOM;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_CHARGE_CASH;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_CHECK_CONSTRAINT;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_COMBO_PACKAGE_LIST;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_DELETE_EXPIRED_EVENT;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_DISCOUNT_COUPON_LIST;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_EXPAND_AVATAR_QS;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_EXPAND_SOUL;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_FINALIZE_CHARGE_CASH;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_HOT_LIST;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_LIST_CUSTOM_PACKAGE;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_MAIN_HOT_LIST;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_MULTI_PET;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_PERIOD_PKG;
@@ -53,7 +61,13 @@ import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_PERIOD_PKG_REWARD;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_PLANT_SLOT;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_POINT_LIST;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_POPUP_CLOSE;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_POPUP_OPEN;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_POPUP_PRODUCT_LIST;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_PRODUCT_INFO;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_REALTIME_HOT_LIST;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_USE_COUPON;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_VIP_BOOST;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_VIP_STEP_UP;
@@ -156,8 +170,34 @@ final class P12CashShop {
       overrides.put("RenewalCount", purchased.progressedValue());
       return;
     }
-    if (opcode == OP_CASHSHOP_HOT_LIST || opcode == OP_CASHSHOP_MAIN_HOT_LIST) {
-      overrides.put("OnPageProductCount", 0);
+    if (opcode == OP_CASHSHOP_HOT_LIST
+        || opcode == OP_CASHSHOP_MAIN_HOT_LIST
+        || opcode == OP_CASHSHOP_REALTIME_HOT_LIST) {
+      handleHotList(stateDao, characterId, opcode, packet, overrides);
+      return;
+    }
+    if (opcode == OP_CASHSHOP_PRODUCT_INFO) {
+      handleProductInfo(stateDao, characterId, packet, overrides);
+      return;
+    }
+    if (opcode == OP_CASHSHOP_DISCOUNT_COUPON_LIST) {
+      handleDiscountCouponList(stateDao, characterId, packet, overrides);
+      return;
+    }
+    if (opcode == OP_CASHSHOP_CANCEL_PURCHASE) {
+      handleCancelPurchase(stateDao, characterId, packet, overrides);
+      return;
+    }
+    if (opcode == OP_CASHSHOP_DELETE_EXPIRED_EVENT) {
+      int deleted =
+          CashStorageStacks.deleteExpiredEventProducts(
+              stateDao, characterId, System.currentTimeMillis());
+      overrides.put("Result", 0);
+      overrides.put("_deletedExpiredEventCount", deleted);
+      return;
+    }
+    if (opcode == OP_CASHSHOP_RESET_GACHA_BOARD) {
+      handleResetGachaBoard(stateDao, characterId, packet, overrides);
       return;
     }
     if (opcode == OP_CASHSHOP_POINT_REFUND_LIST) {
@@ -169,25 +209,35 @@ final class P12CashShop {
       return;
     }
     if (opcode == OP_CASHSHOP_CHECK_BUYABLE) {
-      long oidProduct = 0L;
-      int targetOpcode = 0;
-      if (packet.bodyLength() >= 4) {
-        PacketReader reader = new PacketReader(packet.body());
-        oidProduct = reader.u32();
-        if (reader.remaining() >= 4) {
-          targetOpcode = (int) reader.u32();
-        }
-      }
-      var status =
-          P12EntitlementTransactions.checkBuyableStatus(
-              stateDao, characterId, targetOpcode, oidProduct, PERIOD_PKG_QUOTA);
-      overrides.put("Result", status.buyable() ? 0 : 1);
-      overrides.put("RemainDate", status.remainDays());
+      handleCheckBuyable(stateDao, characterId, packet, overrides);
       return;
     }
     if (opcode == OP_CASHSHOP_CHECK_CONSTRAINT) {
       handleCheckPurchaseConstraint(stateDao, characterId, packet, overrides);
+      return;
     }
+    if (handleFailClosedExtendedRoutes(opcode, overrides)) {
+      return;
+    }
+    overrides.put("Result", 1);
+  }
+
+  private static void handleCheckBuyable(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    long oidProduct = 0L;
+    int targetOpcode = 0;
+    if (packet.bodyLength() >= 4) {
+      PacketReader reader = new PacketReader(packet.body());
+      oidProduct = reader.u32();
+      if (reader.remaining() >= 4) {
+        targetOpcode = (int) reader.u32();
+      }
+    }
+    var status =
+        P12EntitlementTransactions.checkBuyableStatus(
+            stateDao, characterId, targetOpcode, oidProduct, PERIOD_PKG_QUOTA);
+    overrides.put("Result", status.buyable() ? 0 : 1);
+    overrides.put("RemainDate", status.remainDays());
   }
 
   private static void handleCheckPurchaseConstraint(
@@ -276,6 +326,177 @@ final class P12CashShop {
     return ContainerPayload.arrayOf(items, P12EconomyService.CASHSHOP_CONSTRAINT_ENTRY_TYPE16);
   }
 
+  private static void handleCancelPurchase(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    long storageId = 0L;
+    if (packet.bodyLength() >= 8) {
+      storageId = new PacketReader(packet.body()).u64();
+    } else if (packet.bodyLength() >= 4) {
+      storageId = new PacketReader(packet.body()).u32();
+    }
+    boolean refunded = CashShopStore.cancelPurchase(stateDao, 0L, characterId, storageId);
+    overrides.put("Result", refunded ? 0 : 1);
+  }
+
+  private static void handleHotList(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
+    int category = 0;
+    int limit = 12;
+    if (opcode == OP_CASHSHOP_HOT_LIST && packet.bodyLength() >= 4) {
+      PacketReader reader = new PacketReader(packet.body());
+      category = (int) reader.u32();
+      if (reader.remaining() >= 4) {
+        int requested = (int) reader.u32();
+        if (requested > 0 && requested <= 100) {
+          limit = requested;
+        }
+      }
+    }
+    final int queryCategory = category;
+    final int queryLimit = limit;
+    boolean realtime = opcode == OP_CASHSHOP_REALTIME_HOT_LIST;
+    if (stateDao == null) {
+      overrides.put("Result", 1);
+      return;
+    }
+    List<FeatureDb.Product> products =
+        stateDao.runRead(
+            connection -> {
+              if (!TradeModels.tableExists(connection, "cash_product")) {
+                return null;
+              }
+              long[] viewer = CashCatalogQueries.resolveViewerIdentity(connection, characterId);
+              return CashCatalogQueries.queryHotProducts(
+                  connection, viewer[0], (int) viewer[1], queryCategory, queryLimit, realtime);
+            });
+    if (products == null) {
+      overrides.put("Result", 1);
+      return;
+    }
+    overrides.put("Result", 0);
+    overrides.put("ProductList", CashCatalogQueries.encodeProducts(products));
+    if (opcode == OP_CASHSHOP_HOT_LIST) {
+      overrides.put("OnPageProductCount", (long) products.size());
+      overrides.put("Category", queryCategory);
+    } else if (opcode == OP_CASHSHOP_MAIN_HOT_LIST) {
+      overrides.put("OnPageProductCount", (long) products.size());
+    }
+  }
+
+  private static void handleProductInfo(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    long oidProduct = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
+    if (stateDao == null || oidProduct <= 0L) {
+      overrides.put("Result", 1);
+      overrides.put("Product", CashCatalogQueries.encodeProducts(List.of()));
+      overrides.put("IsPromotion", false);
+      return;
+    }
+    FeatureDb.Product product =
+        stateDao.runRead(
+            connection -> {
+              long[] viewer = CashCatalogQueries.resolveViewerIdentity(connection, characterId);
+              return CashCatalogQueries.queryProductDetail(
+                  connection, viewer[0], (int) viewer[1], oidProduct);
+            });
+    if (product == null) {
+      overrides.put("Result", 1);
+      overrides.put("Product", CashCatalogQueries.encodeProducts(List.of()));
+      overrides.put("IsPromotion", false);
+      return;
+    }
+    boolean promotion =
+        (product.discountPrice() > 0 && product.discountPrice() < product.price())
+            || product.featured() != 0
+            || product.productTag() != 0;
+    overrides.put("Result", 0);
+    overrides.put("Product", CashCatalogQueries.encodeProducts(List.of(product)));
+    overrides.put("IsPromotion", promotion);
+  }
+
+  private static void handleDiscountCouponList(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    if (stateDao == null) {
+      overrides.put("Result", 1);
+      overrides.put("TotalCount", 0L);
+      return;
+    }
+    List<FeatureDb.Product> all =
+        stateDao.runRead(
+            connection -> {
+              if (!TradeModels.tableExists(connection, "cash_product")) {
+                return null;
+              }
+              long[] viewer = CashCatalogQueries.resolveViewerIdentity(connection, characterId);
+              return CashCatalogQueries.queryDiscountCouponProducts(
+                  connection, viewer[0], (int) viewer[1]);
+            });
+    if (all == null) {
+      overrides.put("Result", 1);
+      overrides.put("TotalCount", 0L);
+      return;
+    }
+    int limit = 20;
+    if (packet.bodyLength() >= 4) {
+      int requested = (int) new PacketReader(packet.body()).u32();
+      if (requested > 0 && requested <= 100) {
+        limit = requested;
+      }
+    }
+    List<FeatureDb.Product> page = all.size() > limit ? all.subList(0, limit) : all;
+    overrides.put("Result", 0);
+    overrides.put("ProductList", CashCatalogQueries.encodeProducts(page));
+    overrides.put("TotalCount", (long) all.size());
+  }
+
+  private static void handleResetGachaBoard(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    long oidProduct = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
+    boolean ok =
+        P12EntitlementTransactions.resetGachaBoardAtomic(
+            stateDao, characterId, oidProduct, P12GachaBoardService.DEFAULT_EVENT_ID);
+    overrides.put("Result", ok ? 0 : 1);
+  }
+
+  private static boolean handleFailClosedExtendedRoutes(
+      int opcode, Map<String, Object> overrides) {
+    if (opcode == OP_CASHSHOP_FINALIZE_CHARGE_CASH) {
+      overrides.put("Result", 1);
+      overrides.put("_cashShopDisabledRoute", "d433");
+      return true;
+    }
+    if (opcode == OP_CASHSHOP_COMBO_PACKAGE_LIST) {
+      overrides.put("Result", 1);
+      overrides.put("ComboPackageInfos", ContainerPayload.arrayOf(List.of(), 0));
+      overrides.put("ComboProducts", ContainerPayload.mapOf(List.of()));
+      overrides.put("ComboPackagePurchaseInfos", ContainerPayload.arrayOf(List.of(), 0));
+      return true;
+    }
+    if (opcode == OP_CASHSHOP_AUTO_POST_REWARD_LIST) {
+      overrides.put("PurchaseCount", 0L);
+      overrides.put("TargetOidProduct", 0L);
+      overrides.put("ProductList", CashCatalogQueries.encodeProducts(List.of()));
+      return true;
+    }
+    if (opcode == OP_CASHSHOP_POPUP_PRODUCT_LIST) {
+      overrides.put("ProductList", CashCatalogQueries.encodeProducts(List.of()));
+      return true;
+    }
+    if (opcode == OP_CASHSHOP_LIST_CUSTOM_PACKAGE
+        || opcode == OP_CASHSHOP_POPUP_OPEN
+        || opcode == OP_CASHSHOP_POPUP_CLOSE
+        || opcode == OP_CASHSHOP_ACTIVE_POPUP) {
+      overrides.put("Result", 1);
+      overrides.put("_cashShopDisabledRoute", Integer.toHexString(opcode));
+      return true;
+    }
+    return false;
+  }
+
   private static boolean handleCashShopEntitlements(
       P12WaveStateDao stateDao,
       int characterId,
@@ -288,7 +509,23 @@ final class P12CashShop {
       return true;
     }
     if (opcode == OP_CASHSHOP_USE_COUPON) {
-      overrides.put("Result", 1);
+      long couponId = 0L;
+      long targetOid = 0L;
+      if (packet.bodyLength() >= 12) {
+        PacketReader reader = new PacketReader(packet.body());
+        couponId = reader.u64();
+        targetOid = reader.u32();
+      } else if (packet.bodyLength() >= 8) {
+        PacketReader reader = new PacketReader(packet.body());
+        couponId = reader.u32();
+        targetOid = reader.u32();
+      } else if (packet.bodyLength() >= 4) {
+        couponId = new PacketReader(packet.body()).u32();
+      }
+      boolean consumed =
+          P12EntitlementTransactions.useDiscountCouponAtomic(
+              stateDao, characterId, couponId, targetOid);
+      overrides.put("Result", consumed ? 0 : 1);
       return true;
     }
     if (opcode == OP_CASHSHOP_BUY_CUSTOM) {
