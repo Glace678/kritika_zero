@@ -285,6 +285,38 @@ public final class WaterPhysicsBoundaryRegressionTest {
     check(Double.isFinite(minWork) && minWork > 0.0, "minimum 1e-3m patch impulse finite");
   }
 
+  private static Zone rectAt(String map, double x0, double x1, double dz, double depth, double surfaceY) {
+    return new Zone(
+        map,
+        List.of(new Vec(x0, depth, 0.0), new Vec(x1, depth, 0.0), new Vec(x1, depth, dz), new Vec(x0, depth, dz)),
+        surfaceY,
+        1.2,
+        0.7);
+  }
+
+  private static void nonFiniteBedElevationRejectedAtLoad() {
+    Zone normalNeighbor = rectAt("bed-overflow", 0.0, 1.0, 1.0, 0.5, -1e308);
+    Zone overflowTile = rectAt("bed-overflow", 1.0, 2.0, 1.0, 1e308, -1e308);
+    expectIllegalArgument(
+        () -> NavTerrain.fromZones(List.of(normalNeighbor, overflowTile)),
+        "Malformed rectangular nav-v2 terrain tile",
+        "NavTerrain rejects non-finite bed elevation at load time");
+
+    NavTerrain validOnly = NavTerrain.fromZones(List.of(normalNeighbor));
+    check(
+        validOnly.locateZone(overflowTile, 64, 64).isEmpty(),
+        "NavTerrain.locateZone returns empty for non-finite bed overflow tile");
+    NavTerrain.Window window = validOnly.locate(new NavTerrain.LayerKey("bed-overflow", -1e308), 0.5, 0.5, 64, 64);
+    check(validOnly.open(window).activeCells() == 1, "valid neighbor opens cleanly");
+
+    Zone minTile = spacedRectZone("min-spacing", 1e-3, 1e-3);
+    Zone minMismatch = rectAt("min-spacing", 1e-3, 1e-3 + 0.001001, 1e-3, 0.5, 1.0);
+    expectIllegalArgument(
+        () -> NavTerrain.fromZones(List.of(minTile, minMismatch)),
+        "Inconsistent tile spacing within a water layer",
+        "relative spacing tolerance rejects 0.001001m mismatch on 1e-3m grid");
+  }
+
   public static void main(String[] args) throws Exception {
     microsecondBurstAndJitter();
     monotonicTimestampWraparound();
@@ -293,6 +325,7 @@ public final class WaterPhysicsBoundaryRegressionTest {
     zoneDepthValidation();
     deepJsonNestingValidation();
     degenerateGridSpacingValidation();
+    nonFiniteBedElevationRejectedAtLoad();
     multiWindowThrashingProtected();
     singleActorEdgeReentryThrottled();
     System.out.println("WaterPhysicsBoundaryRegressionTest PASS assertions=" + assertions);

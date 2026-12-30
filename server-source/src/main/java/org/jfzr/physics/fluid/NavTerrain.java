@@ -59,7 +59,7 @@ public final class NavTerrain {
         }
 
         void add(Rectangle tile) {
-            if (tile.dx() != dx || tile.dz() != dz) {
+            if (!sameSpacing(tile.dx(), dx) || !sameSpacing(tile.dz(), dz)) {
                 throw new IllegalArgumentException("Inconsistent tile spacing within a water layer");
             }
             Tile key = new Tile(alignedIndex(tile.x(), dx), alignedIndex(tile.z(), dz));
@@ -122,7 +122,7 @@ public final class NavTerrain {
         LayerKey key = new LayerKey(zone.map(), zone.y());
         Layer layer = layers.get(key);
         Rectangle tile = layer == null ? null : tryRectangle(zone);
-        if (tile == null || tile.dx() != layer.dx || tile.dz() != layer.dz) {
+        if (tile == null || !sameSpacing(tile.dx(), layer.dx) || !sameSpacing(tile.dz(), layer.dz)) {
             return Optional.empty();
         }
         Integer column = tryAlignedIndex(tile.x(), layer.dx);
@@ -232,7 +232,15 @@ public final class NavTerrain {
         // The legacy parser exposes depth as Vec.y; convert back to bed elevation after averaging.
         double meanDepth = 0.25 * southwest.y() + 0.25 * southeast.y()
                 + 0.25 * northeast.y() + 0.25 * northwest.y();
-        return new Rectangle(southwest.x(), southwest.z(), dx, dz, zone.y() - meanDepth);
+        double bed = zone.y() - meanDepth;
+        if (!Double.isFinite(meanDepth) || !Double.isFinite(bed) || !Double.isFinite(zone.y() - bed)) {
+            return null;
+        }
+        return new Rectangle(southwest.x(), southwest.z(), dx, dz, bed);
+    }
+
+    private static boolean sameSpacing(double actual, double expected) {
+        return Math.abs(actual - expected) <= GRID_ALIGNMENT_TOLERANCE * Math.abs(expected);
     }
 
     private static int alignedIndex(double world, double spacing) {

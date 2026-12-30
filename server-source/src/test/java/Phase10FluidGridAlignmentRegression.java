@@ -33,6 +33,7 @@ public final class Phase10FluidGridAlignmentRegression {
         testPowerOfTwoSpacingWithToleranceDrift();
         testUnregisteredAndNonRectangularZones();
         testPureCoordinateLocateTolerance();
+        testDecimalSpacingMultiTileLoadAndLocate();
         System.out.println("{\"case\":\"fluid_grid_alignment\",\"passed\":true}");
     }
 
@@ -182,6 +183,37 @@ public final class Phase10FluidGridAlignmentRegression {
 
         NavTerrain.Window insideCol64 = terrain.locate(key, 19.2 + 1e-8, 0.15, 64, 64);
         check(insideCol64.firstColumn() == 64, "normal point inside col=64 must remain in col=64");
+    }
+
+    private static void testDecimalSpacingMultiTileLoadAndLocate() {
+        Zone col0 = rectZone(MAP, 0.0, 0.0, 0.3, 0.3);
+        Zone col1 = rectZone(MAP, 0.3, 0.0, 0.6, 0.3);
+        Zone col2 = rectZone(MAP, 0.6, 0.0, 0.9, 0.3);
+        Zone col64 = rectZone(MAP, 19.2, 0.0, 19.5, 0.3);
+        Zone col65 = rectZone(MAP, 19.5, 0.0, 19.8, 0.3);
+        check((0.9 - 0.6) != (0.3 - 0.0), "expected 1 ULP spacing drift on 0.9 - 0.6");
+        check((19.8 - 19.5) != (0.3 - 0.0), "expected spacing drift between 19.8 - 19.5 and 0.3");
+
+        NavTerrain terrain = NavTerrain.fromZones(List.of(col0, col1, col2, col64, col65));
+        int[] expectedCols = {0, 1, 2, 64, 65};
+        List<Zone> zones = List.of(col0, col1, col2, col64, col65);
+        for (int i = 0; i < zones.size(); i++) {
+            int expectedCol = expectedCols[i];
+            NavTerrain.LocatedCell located = terrain.locateZone(zones.get(i), 64, 64)
+                    .orElseThrow(() -> new AssertionError("locateZone must find decimal tile col=" + expectedCol));
+            int actualCol = located.window().firstColumn() + located.localX();
+            check(actualCol == expectedCol && located.window().firstRow() == 0 && located.localY() == 0,
+                    "expected col=" + expectedCol + " row=0, got " + located);
+        }
+
+        Zone mismatched = rectZone(MAP, 0.9, 0.0, 1.25, 0.3);
+        try {
+            NavTerrain.fromZones(List.of(col0, mismatched));
+            throw new AssertionError("inconsistent 0.3m vs 0.35m spacing must fail");
+        } catch (IllegalArgumentException ex) {
+            check("Inconsistent tile spacing within a water layer".equals(ex.getMessage()),
+                    "unexpected spacing mismatch message: " + ex.getMessage());
+        }
     }
 
     private static Zone rectZone(String map, double x0, double z0, double x1, double z1) {
