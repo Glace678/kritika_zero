@@ -167,8 +167,16 @@ public final class GuildSync {
           "WeeklyContributionWarPoint",
           GuildRankStore.readMemberWeeklyWarPoint(
               context.database(), member.guild(), member.character()));
+      long bossPoint = new GuildDao(context.database()).bossPoint(member.guild(), member.character());
+      fields.put("BossPoint", bossPoint);
     }
     return fields;
+  }
+
+  public static void refreshAfterBossPointChange(GameContext gameContext, long guildId) {
+    if (gameContext != null && guildId > 0L) {
+      refreshGuild(gameContext, guildId);
+    }
   }
 
   public static Packet info(GameContext gameContext, Session clientSession) {

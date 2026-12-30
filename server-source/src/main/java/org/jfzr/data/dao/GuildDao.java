@@ -273,6 +273,38 @@ public final class GuildDao {
     }
   }
 
+  public long bossPoint(long guildId, long characterId) {
+    if (guildId <= 0L || characterId <= 0L) {
+      return 0L;
+    }
+    try (var connection = db.open()) {
+      if (!hasTable(connection, "guild_boss_member_progress")) {
+        return 0L;
+      }
+      String sql = "SELECT boss_point FROM guild_boss_member_progress WHERE guild_id=? AND character_id=?";
+      try (var query = connection.prepareStatement(sql)) {
+        query.setLong(1, guildId);
+        query.setLong(2, characterId);
+        try (var rows = query.executeQuery()) {
+          return rows.next() ? Math.max(0L, rows.getLong(1)) : 0L;
+        }
+      }
+    } catch (java.sql.SQLException failure) {
+      throw new IllegalStateException("Cannot read guild boss point", failure);
+    }
+  }
+
+  private static boolean hasTable(Connection connection, String tableName)
+      throws java.sql.SQLException {
+    String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setString(1, tableName);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
   public List<GuildDao.Member> members(long membersId) {
     try (Connection connection = db.open()) {
       String sql =
