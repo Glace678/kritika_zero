@@ -11,6 +11,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.SoloRaidDirector;
 
 final class RaidInstanceStore {
@@ -599,6 +600,80 @@ final class RaidInstanceStore {
   record RaidStateInfo(String state, int leaderId) {}
 
   record NextLeader(int characterId, long accountId) {}
+
+  record RaidSnapshot(
+      int raidSerial, String title, String regionId, int leaderId, long leaderAccountId,
+      String state, int currentPhase, int maxPhases, boolean isRecruit, int progressPoint,
+      List<Integer> memberIds) {}
+
+  record MemberProfile(
+      int characterId, long accountId, String playerName, int classType, int level) {}
+
+  static List<Integer> loadMemberIds(Connection conn, int raidSerial) throws SQLException {
+    List<Integer> ids = new ArrayList<>();
+    String sql = "SELECT character_id FROM raid_member WHERE raid_serial=? "
+        + "ORDER BY joined_at ASC, character_id ASC";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, raidSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          ids.add(rs.getInt(1));
+        }
+      }
+    }
+    return List.copyOf(ids);
+  }
+
+  static RaidSnapshot loadRaidSnapshot(Connection conn, int raidSerial) throws SQLException {
+    String sql = "SELECT title, region_id, leader_id, leader_account_id, state, "
+        + "current_phase, max_phases, is_recruit, progress_point "
+        + "FROM raid_instance WHERE raid_serial=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, raidSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        List<Integer> members = loadMemberIds(conn, raidSerial);
+        return new RaidSnapshot(
+            raidSerial, rs.getString(1), rs.getString(2), rs.getInt(3), rs.getLong(4),
+            rs.getString(5), rs.getInt(6), rs.getInt(7), rs.getInt(8) != 0, rs.getInt(9),
+            members);
+      }
+    }
+  }
+
+  static RaidSnapshot loadRaidSnapshotReadOnly(P12WaveStateDao dao, int raidSerial) {
+    if (dao == null || raidSerial <= 0) {
+      return null;
+    }
+    try (Connection conn = dao.database().open()) {
+      if (!PvpMatchService.hasTable(conn, "raid_instance")
+          || !PvpMatchService.hasTable(conn, "raid_member")) {
+        return null;
+      }
+      return loadRaidSnapshot(conn, raidSerial);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to load raid snapshot", failure);
+    }
+  }
+
+  static MemberProfile loadMemberProfile(Connection conn, int raidSerial, int characterId)
+      throws SQLException {
+    String sql = "SELECT account_id, player_name, class_type, level "
+        + "FROM raid_member WHERE raid_serial=? AND character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, raidSerial);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new MemberProfile(
+            characterId, rs.getLong(1), rs.getString(2), rs.getInt(3), rs.getInt(4));
+      }
+    }
+  }
 
   record RaidDetail(
       int raidSerial,
