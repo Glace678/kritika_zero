@@ -664,9 +664,11 @@ public final class PhaseDProgressionRegression {
     check(Integer.valueOf(17).equals(aux.unlocked(1L).get("IMPRINTING")),
         "extended equip slot unlocked without UOE");
     var ext = aux.extendedRewards(1L, "Q_EXT_01");
-    check(ext.containsKey("UnlockImprintingSlots") && ext.containsKey("ItemsToGiveMail")
-        && ext.containsKey("BuffsToGive") && ext.containsKey("RewarsdByCompleteCount"),
-        "extended >12 reward keys persisted");
+    var buffs = aux.activeBuffs(1L);
+    check(ext.containsKey("UnlockImprintingSlots") && ext.containsKey("RewarsdByCompleteCount")
+        && !ext.containsKey("ItemsToGiveMail") && !ext.containsKey("BuffsToGive")
+        && buffs.size() == 1 && "Buff_A".equals(buffs.getFirst().buffId()),
+        "extended >12 reward keys persisted and BuffsToGive stored in character_quest_buff");
     System.out.println("PASS extended quest rewards (>12 keys), event/timed titles, extended equip slots (0 UOE)");
   }
 

@@ -39,6 +39,24 @@ final class QuestEligibilityRules {
     return currentRole;
   }
 
+  static QuestRuntimeDao.Role roleForTargetClass(
+      Connection db, QuestRuntimeDao.Role currentRole, String targetClassCode) throws Exception {
+    if (targetClassCode == null || targetClassCode.isBlank()) {
+      return currentRole;
+    }
+    String sql = "SELECT Id,EquipCategories FROM ClassInfo WHERE Id=? ORDER BY row_id LIMIT 1";
+    try (PreparedStatement query = db.prepareStatement(sql)) {
+      query.setString(1, targetClassCode.trim());
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Unknown promotion target class: " + targetClassCode);
+        }
+        return new QuestRuntimeDao.Role(
+            currentRole.level(), rows.getString(1), rows.getString(2), currentRole.gold());
+      }
+    }
+  }
+
   static boolean hasHistory(
       Connection inputConnection, long hasHistoryId, String hasHistoryKey) throws Exception {
     String sql = "SELECT EXISTS(SELECT 1 FROM character_quest_history WHERE character_id=? AND quest_id=?)";
