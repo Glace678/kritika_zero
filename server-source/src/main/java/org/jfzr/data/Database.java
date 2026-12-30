@@ -56,10 +56,22 @@ public final class Database implements AutoCloseable {
         currentStatement.execute("PRAGMA foreign_keys=ON");
       }
 
+      this.initialized = true;
       log.info("SQLite \u5c31\u7eea: {}", this.file);
     } catch (Exception currentFailure) {
+      closeOnInitFailure(currentFailure);
       throw new IllegalStateException(
           "\u6253\u5f00\u6570\u636e\u5e93\u5931\u8d25: " + text, currentFailure);
+    }
+  }
+
+  private void closeOnInitFailure(Exception primary) {
+    try {
+      close();
+    } catch (Throwable closeFailure) {
+      if (closeFailure != primary) {
+        primary.addSuppressed(closeFailure);
+      }
     }
   }
 
@@ -142,6 +154,7 @@ public final class Database implements AutoCloseable {
   }
 
   private boolean closed;
+  private boolean initialized;
   private final java.util.Properties connectOptions;
 
   private static java.util.Properties options() {
@@ -174,14 +187,14 @@ public final class Database implements AutoCloseable {
   public Connection open() throws SQLException {
     io.netty.util.concurrent.EventExecutor executor =
         io.netty.util.internal.ThreadExecutorMap.currentExecutor();
-    ReadTurn turn;
+    ReadTurn turn = null;
     Connection physical = null;
     synchronized (this) {
       if (closed) {
         throw new SQLException("Database is closed");
       }
 
-      turn = readerTurn(executor);
+      turn = existingReaderTurn(executor);
       if (turn != null && turn.idle != null) {
         physical = turn.idle;
         turn.idle = null;
@@ -202,9 +215,17 @@ public final class Database implements AutoCloseable {
         closePhysical(physical);
         throw new SQLException("Database is closed");
       }
+      turn = readerTurn(executor);
       checkedOut.add(physical);
     }
     return new DatabaseLease(this, turn, physical).connection;
+  }
+
+  private ReadTurn existingReaderTurn(io.netty.util.concurrent.EventExecutor executor) {
+    if (executor == null || !executor.inEventLoop() || executor.isShuttingDown()) {
+      return null;
+    }
+    return turns.get(executor);
   }
 
   private static void verifyReadOnly(Connection physical) throws SQLException {
@@ -366,7 +387,7 @@ public final class Database implements AutoCloseable {
       }
       prepared.clear();
     }
-    if (!readOnlySnapshot) {
+    if (!readOnlySnapshot && initialized) {
       checkpoint();
     }
   }
@@ -387,7 +408,7 @@ public final class Database implements AutoCloseable {
 
   /** After Netty shutdown has drained our handles, request SQLite's own atomic WAL truncation. */
   private void checkpoint() {
-    if (!Files.isRegularFile(this.file)) {
+    if (this.file == null || !Files.isRegularFile(this.file)) {
       return;
     }
 
