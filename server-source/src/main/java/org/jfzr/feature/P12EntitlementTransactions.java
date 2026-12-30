@@ -255,7 +255,8 @@ final class P12EntitlementTransactions {
       QuotaRule defaultRule,
       long now)
       throws SQLException {
-    if (!TradeModels.tableExists(connection, "cash_product")
+    if ((!TradeModels.tableExists(connection, "cash_product")
+            && !TradeModels.tableExists(connection, "direct_purchase_product"))
         || !TradeModels.tableExists(connection, "game_character")) {
       return new BuyableStatus(false, 0L);
     }
@@ -266,7 +267,7 @@ final class P12EntitlementTransactions {
     }
     CatalogOffer offer =
         P12EntitlementCatalogGuard.lookupEntitlementOffer(
-            connection, target.opcode(), target.oidProduct());
+            connection, characterId, target.opcode(), target.oidProduct());
     if (offer == null || offer.base().price() <= 0L) {
       return new BuyableStatus(false, 0L);
     }
@@ -303,14 +304,26 @@ final class P12EntitlementTransactions {
 
   private static boolean isGlobalStockAvailable(Connection connection, CatalogOffer offer)
       throws SQLException {
+    if (offer.limitProductCount() < 0) {
+      return false;
+    }
+    if (offer.limitProductCount() > 0 && !offer.hasSoldCount()) {
+      return false;
+    }
     if (!offer.hasSoldCount() || !offer.hasLimitProductCount()) {
       return true;
     }
+    String table = offer.fromDirectCatalog() ? "direct_purchase_product" : "cash_product";
+    String keyCol = offer.fromDirectCatalog() ? "oid_product" : "product_id";
     String sql =
         "SELECT COALESCE(sold_count, 0), COALESCE(limit_product_count, 0)"
-            + " FROM cash_product WHERE product_id = ? LIMIT 1";
+            + " FROM " + table + " WHERE " + keyCol + " = ? LIMIT 1";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setString(1, offer.base().productId());
+      if (offer.fromDirectCatalog()) {
+        stmt.setLong(1, offer.oidProduct());
+      } else {
+        stmt.setString(1, offer.base().productId());
+      }
       try (ResultSet rows = stmt.executeQuery()) {
         if (!rows.next()) {
           return false;
@@ -346,26 +359,36 @@ final class P12EntitlementTransactions {
 
   private static BuyableTarget resolveTargetByOid(Connection connection, long oidProduct)
       throws SQLException {
-    boolean hasCategory = hasProductColumn(connection, "category");
-    String sql =
-        hasCategory
-            ? "SELECT product_id, COALESCE(category, '') FROM cash_product"
-                + " WHERE oid_product = ? AND on_shelf = 1 LIMIT 1"
-            : "SELECT product_id, '' FROM cash_product"
-                + " WHERE oid_product = ? AND on_shelf = 1 LIMIT 1";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, oidProduct);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (rows.next()) {
-          int inferred = inferOpcodeFromProduct(rows.getString(1), rows.getString(2));
-          if (inferred <= 0) {
-            return null;
+    int directOpcode = P12EntitlementCatalogGuard.inferOpcodeFromDirectOid(oidProduct);
+    if (directOpcode > 0 && TradeModels.tableExists(connection, "direct_purchase_product")) {
+      return new BuyableTarget(
+          directOpcode,
+          oidProduct,
+          P12CashShop.quotaRuleForOpcode(directOpcode),
+          P12CashShop.entitlementKeyForOpcode(directOpcode, oidProduct));
+    }
+    if (TradeModels.tableExists(connection, "cash_product")) {
+      boolean hasCategory = hasTableColumn(connection, "cash_product", "category");
+      String sql =
+          hasCategory
+              ? "SELECT product_id, COALESCE(category, '') FROM cash_product"
+                  + " WHERE oid_product = ? AND on_shelf = 1 LIMIT 1"
+              : "SELECT product_id, '' FROM cash_product"
+                  + " WHERE oid_product = ? AND on_shelf = 1 LIMIT 1";
+      try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+        stmt.setLong(1, oidProduct);
+        try (ResultSet rows = stmt.executeQuery()) {
+          if (rows.next()) {
+            int inferred = inferOpcodeFromProduct(rows.getString(1), rows.getString(2));
+            if (inferred <= 0) {
+              return null;
+            }
+            return new BuyableTarget(
+                inferred,
+                oidProduct,
+                P12CashShop.quotaRuleForOpcode(inferred),
+                P12CashShop.entitlementKeyForOpcode(inferred, oidProduct));
           }
-          return new BuyableTarget(
-              inferred,
-              oidProduct,
-              P12CashShop.quotaRuleForOpcode(inferred),
-              P12CashShop.entitlementKeyForOpcode(inferred, oidProduct));
         }
       }
     }
@@ -479,9 +502,10 @@ final class P12EntitlementTransactions {
     }
   }
 
-  private static boolean hasProductColumn(Connection connection, String columnName) throws SQLException {
+  private static boolean hasTableColumn(Connection connection, String tableName, String columnName)
+      throws SQLException {
     try (Statement st = connection.createStatement();
-        ResultSet rows = st.executeQuery("PRAGMA table_info(cash_product)")) {
+        ResultSet rows = st.executeQuery("PRAGMA table_info(" + tableName + ")")) {
       while (rows.next()) {
         if (columnName.equalsIgnoreCase(rows.getString("name"))) {
           return true;
@@ -489,6 +513,67 @@ final class P12EntitlementTransactions {
       }
     }
     return false;
+  }
+
+  static void syncSoulCapacityInTx(
+      Connection connection, int characterId, int baseCapacity, long blockExpiration)
+      throws SQLException {
+    int delta = readProgressionLevelInTx(connection, characterId, "soul_capacity_delta");
+    int finalCapacity = Math.max(baseCapacity, baseCapacity + delta);
+    long now = System.currentTimeMillis();
+    String upsertSync =
+        "INSERT INTO p12_progression_state(character_id, state_key, state_value, level_value, updated_at)"
+            + " VALUES(?, 'soul_capacity', 'SYNC', ?, ?) ON CONFLICT(character_id, state_key) DO UPDATE SET"
+            + " state_value = 'SYNC', level_value = excluded.level_value, updated_at = excluded.updated_at";
+    try (PreparedStatement stmt = connection.prepareStatement(upsertSync)) {
+      stmt.setInt(1, characterId);
+      stmt.setInt(2, finalCapacity);
+      stmt.setLong(3, now);
+      stmt.executeUpdate();
+    }
+    upsertPreferenceInTx(
+        connection, characterId, "soul_capacity_block_expiration", Long.toString(blockExpiration));
+    syncOptionalSoulCapacityColumnsInTx(connection, characterId, baseCapacity, finalCapacity);
+  }
+
+  private static int readProgressionLevelInTx(
+      Connection connection, int characterId, String stateKey) throws SQLException {
+    String sql =
+        "SELECT level_value FROM p12_progression_state WHERE character_id = ? AND state_key = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setInt(1, characterId);
+      stmt.setString(2, stateKey);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static void syncOptionalSoulCapacityColumnsInTx(
+      Connection connection, int characterId, int baseCapacity, int finalCapacity)
+      throws SQLException {
+    if (hasTableColumn(connection, "game_character", "soul_capacity")) {
+      String sql =
+          "UPDATE game_character SET soul_capacity = MAX(COALESCE(soul_capacity, ?), ?) WHERE id = ?";
+      try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+        stmt.setInt(1, baseCapacity);
+        stmt.setInt(2, finalCapacity);
+        stmt.setInt(3, characterId);
+        stmt.executeUpdate();
+      }
+    }
+    if (TradeModels.tableExists(connection, "character_inventory_expansion")
+        && hasTableColumn(connection, "character_inventory_expansion", "soul_capacity")) {
+      String sql =
+          "UPDATE character_inventory_expansion"
+              + " SET soul_capacity = MAX(COALESCE(soul_capacity, ?), ?) WHERE character_id = ?";
+      try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+        stmt.setInt(1, baseCapacity);
+        stmt.setInt(2, finalCapacity);
+        stmt.setInt(3, characterId);
+        stmt.executeUpdate();
+      }
+    }
   }
 
   private static long resolveEffectiveExpiresAt(
@@ -569,13 +654,15 @@ final class P12EntitlementTransactions {
       long now,
       P12WaveStateDao.SqlWriteWork<Void> postHook)
       throws SQLException {
-    if (!TradeModels.tableExists(connection, "cash_product")
+    if ((!TradeModels.tableExists(connection, "cash_product")
+            && !TradeModels.tableExists(connection, "direct_purchase_product"))
         || !TradeModels.tableExists(connection, "game_character")
         || !TradeModels.tableExists(connection, "account")) {
       throw new BusinessRejectionException("Economy tables unavailable");
     }
     CatalogOffer offer =
-        P12EntitlementCatalogGuard.lookupEntitlementOffer(connection, opcode, oidProduct);
+        P12EntitlementCatalogGuard.lookupEntitlementOffer(
+            connection, characterId, opcode, oidProduct);
     if (offer == null || offer.base().price() <= 0L) {
       throw new BusinessRejectionException("Unconfigured cash shop entitlement");
     }

@@ -54,10 +54,14 @@ final class CashShopCatalogPolicy {
       boolean allowBound) {}
 
   static int effectivePrice(int pricePoint, int discountPrice) {
-    if (discountPrice > 0 && discountPrice <= pricePoint) {
-      return discountPrice;
+    return (int) resolveEffectivePrice(pricePoint, discountPrice);
+  }
+
+  static long resolveEffectivePrice(long pricePoint, long discountPrice) {
+    if (pricePoint <= 0L || discountPrice < 0L || discountPrice > pricePoint) {
+      return 0L;
     }
-    return pricePoint;
+    return discountPrice > 0L ? discountPrice : pricePoint;
   }
 
   static Offer loadOffer(FeatureDb owner, Connection connection, String productId)
@@ -111,7 +115,7 @@ final class CashShopCatalogPolicy {
   static boolean isOfferAvailable(
       Connection connection, Offer offer, long accountId, int roleClass, LocalDateTime now)
       throws SQLException {
-    if (offer == null || offer.onShelf() != 1 || offer.isCashUsable() != 1) {
+    if (offer == null || offer.onShelf() != 1 || offer.isCashUsable() != 1 || offer.effectivePrice() <= 0) {
       return false;
     }
     if (!offer.membership() && !isValidItemOffer(offer)) {
