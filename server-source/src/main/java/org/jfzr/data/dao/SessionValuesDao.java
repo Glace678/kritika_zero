@@ -55,6 +55,10 @@ public final class SessionValuesDao {
   private static final SecureRandom SECURE_RANDOM = new SecureRandom();
   private static final DateTimeFormatter CLOCK_SEC = DateTimeFormatter.ofPattern("H:mm:ss");
   private static final DateTimeFormatter CLOCK_MIN = DateTimeFormatter.ofPattern("H:mm");
+  private static final LocalDateTime MAX_RESET_EFFECTIVE_UTC =
+      LocalDateTime.of(9999, 12, 31, 23, 59, 59);
+  private static final long MAX_RESET_EFFECTIVE_EPOCH_MS =
+      MAX_RESET_EFFECTIVE_UTC.toInstant(ZoneOffset.UTC).toEpochMilli();
   private final Database db;
 
   public SessionValuesDao(Database inputDb) {
@@ -77,7 +81,10 @@ public final class SessionValuesDao {
   public static boolean consumeFatigue(
       Connection connection, long character, VipEffectsDao.Active active, LocalDate day, int cost)
       throws SQLException {
-    if (cost <= 0) {
+    if (cost < 0) {
+      throw new IllegalArgumentException("Fatigue cost must not be negative: " + cost);
+    }
+    if (cost == 0) {
       return true;
     }
     resetFatigueDay(connection, character, day);
@@ -395,7 +402,10 @@ public final class SessionValuesDao {
           true, 0, 0, 1, SECOND_PASSWORD_STATE_CONFIGURED, resetMicros);
     }
     int nextFail = baseFailCount + 1;
-    long nextLock = nextFail >= SECOND_PASSWORD_MAX_FAILURES ? nowMs + lockoutMillis() : 0L;
+    long nextLock =
+        nextFail >= SECOND_PASSWORD_MAX_FAILURES
+            ? saturatingAddMillis(nowMs, lockoutMillis())
+            : 0L;
     updateFailState(connection, accountId, nextFail, nextLock);
     return new SecondPasswordOutcome(
         false, 1, nextFail, 0, SECOND_PASSWORD_STATE_CONFIGURED, resetMicros);
@@ -431,7 +441,10 @@ public final class SessionValuesDao {
     }
     if (!verifySecondPasswordHash(oldPassword, row.passwordHash())) {
       int nextFail = baseFailCount + 1;
-      long nextLock = nextFail >= SECOND_PASSWORD_MAX_FAILURES ? nowMs + lockoutMillis() : 0L;
+      long nextLock =
+          nextFail >= SECOND_PASSWORD_MAX_FAILURES
+              ? saturatingAddMillis(nowMs, lockoutMillis())
+              : 0L;
       updateFailState(connection, accountId, nextFail, nextLock);
       return new SecondPasswordOutcome(
           false, 1, nextFail, 0, SECOND_PASSWORD_STATE_CONFIGURED, resetMicros);
@@ -472,7 +485,10 @@ public final class SessionValuesDao {
         (row.lockedUntilMs() > 0L && row.lockedUntilMs() <= nowMs) ? 0 : row.failCount();
     if (!verifySecondPasswordHash(rawPassword, row.passwordHash())) {
       int nextFail = baseFailCount + 1;
-      long nextLock = nextFail >= SECOND_PASSWORD_MAX_FAILURES ? nowMs + lockoutMillis() : 0L;
+      long nextLock =
+          nextFail >= SECOND_PASSWORD_MAX_FAILURES
+              ? saturatingAddMillis(nowMs, lockoutMillis())
+              : 0L;
       updateFailState(connection, accountId, nextFail, nextLock);
       return new SecondPasswordOutcome(
           false, 1, nextFail, 0, SECOND_PASSWORD_STATE_CONFIGURED, resetMicros);
@@ -503,13 +519,7 @@ public final class SessionValuesDao {
           toAppleMicros(row.resetEffectiveAtMs()));
     }
     long cooldownMs = resetCooldownMillis();
-    LocalDateTime effectiveUtc =
-        LocalDateTime.ofInstant(Instant.ofEpochMilli(nowMs + cooldownMs), ZoneOffset.UTC);
-    if (cooldownMs > 0L && effectiveUtc.getNano() > 0) {
-      effectiveUtc = effectiveUtc.truncatedTo(ChronoUnit.SECONDS).plusSeconds(1);
-    } else {
-      effectiveUtc = effectiveUtc.truncatedTo(ChronoUnit.SECONDS);
-    }
+    LocalDateTime effectiveUtc = resolveResetEffectiveUtc(nowMs, cooldownMs);
     long effectiveMs = effectiveUtc.toInstant(ZoneOffset.UTC).toEpochMilli();
     String resetIso = effectiveUtc.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
     long resetMicros = LoginProtocolCodec.appleMicroseconds(effectiveUtc);
@@ -722,12 +732,36 @@ public final class SessionValuesDao {
     }
   }
 
+  private static long saturatingAddMillis(long baseMs, long durationMs) {
+    if (durationMs > 0L && baseMs > Long.MAX_VALUE - durationMs) {
+      return Long.MAX_VALUE;
+    }
+    if (durationMs < 0L && baseMs < Long.MIN_VALUE - durationMs) {
+      return Long.MIN_VALUE;
+    }
+    return baseMs + durationMs;
+  }
+
+  private static LocalDateTime resolveResetEffectiveUtc(long nowMs, long cooldownMs) {
+    long rawEffectiveMs = saturatingAddMillis(nowMs, cooldownMs);
+    long clampedMs = Math.min(rawEffectiveMs, MAX_RESET_EFFECTIVE_EPOCH_MS);
+    LocalDateTime effectiveUtc =
+        LocalDateTime.ofInstant(Instant.ofEpochMilli(clampedMs), ZoneOffset.UTC);
+    if (cooldownMs > 0L && effectiveUtc.getNano() > 0) {
+      effectiveUtc = effectiveUtc.truncatedTo(ChronoUnit.SECONDS).plusSeconds(1);
+    } else {
+      effectiveUtc = effectiveUtc.truncatedTo(ChronoUnit.SECONDS);
+    }
+    return effectiveUtc.isAfter(MAX_RESET_EFFECTIVE_UTC) ? MAX_RESET_EFFECTIVE_UTC : effectiveUtc;
+  }
+
   private static long toAppleMicros(long epochMillis) {
     if (epochMillis <= 0L) {
       return 0L;
     }
+    long safeEpochMillis = Math.min(epochMillis, MAX_RESET_EFFECTIVE_EPOCH_MS);
     LocalDateTime utc =
-        LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMillis), ZoneOffset.UTC)
+        LocalDateTime.ofInstant(Instant.ofEpochMilli(safeEpochMillis), ZoneOffset.UTC)
             .truncatedTo(ChronoUnit.SECONDS);
     return LoginProtocolCodec.appleMicroseconds(utc);
   }
