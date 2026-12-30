@@ -1,7 +1,7 @@
-// 【模块职责】管理分级奖励副本通关前置记录与单档一次性领奖防重逻辑。
-// 【上游入口与下游输出】StageVisitRequests 委派 0x7408，StageRankingStore 查已领档位；读写 g12_graded_* 表。
-// 【线程模型与不变量】所有通关记录与领奖均在 runAtomic 内原子执行；严禁无条件自增通关层数或重复领奖。
-// 【安全修改指南（供人类与轻量 AI 阅读）】变更分级领奖规则后运行 LoopG12StageRankingEventRegression 与 P12AllWavesRegression。
+// 【模块职责】管理分级奖励副本通关前置记录、真实 ItemInfo 评级发奖原子事务与单档防重。
+// 【上游入口与下游输出】StageVisitRequests 委派 0x7408，StageRankingStore 查已领档位；读写 g12_graded_*、背包与角色成长表。
+// 【线程模型与不变量】建表独立提交，发奖/扣重/入包/经验升级同事务原子提交或整单回滚；严禁伪造 ItemInfo 外物品或重复领奖。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更分级领奖规则后运行 StageGradedRewardAtomicityRegression、LoopG12StageRankingEventRegression 与 StageRankingHardeningRegression。
 
 package org.jfzr.feature;
 
@@ -12,8 +12,9 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
-import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -23,6 +24,15 @@ import org.jfzr.session.Session;
 public final class StageGradedRewardStore {
   public static final String DEFAULT_GRADED_STAGE = "ARENA_GRADED";
   public static final long BASE_TIER_EXP = 1000L;
+
+  public record OpcodeAliasCheckpoint(
+      String packetName, String direction, int wireSchemaOpcode, int formulaHashOpcode) {}
+
+  private static final List<OpcodeAliasCheckpoint> OPCODE_ALIAS_CHECKPOINTS =
+      List.of(
+          new OpcodeAliasCheckpoint("RequestGradedReward", "C2S", 0x7408, 0xA97D),
+          new OpcodeAliasCheckpoint("GradedRewardStageEnd", "S2C", 0x33B0, 0x8FF0),
+          new OpcodeAliasCheckpoint("ListAccountStageLimit", "S2C", 0x70C4, 0x6040));
 
   private static final String[] SCHEMA_DDL = {
     "CREATE TABLE IF NOT EXISTS g12_graded_stage_progress ("
@@ -47,12 +57,18 @@ public final class StageGradedRewardStore {
         + "item_id TEXT NOT NULL, "
         + "item_count INTEGER NOT NULL, "
         + "granted_at INTEGER NOT NULL, "
-        + "PRIMARY KEY (character_id, stage_id, reward_tier))"
+        + "PRIMARY KEY (character_id, stage_id, reward_tier))",
+    "CREATE TABLE IF NOT EXISTS g12_graded_reward_config ("
+        + "stage_id TEXT NOT NULL, "
+        + "reward_tier INTEGER NOT NULL, "
+        + "item_id TEXT NOT NULL DEFAULT '', "
+        + "item_count INTEGER NOT NULL DEFAULT 0, "
+        + "exp_granted INTEGER NOT NULL DEFAULT 0, "
+        + "updated_at INTEGER NOT NULL, "
+        + "PRIMARY KEY (stage_id, reward_tier))"
   };
 
   private StageGradedRewardStore() {}
-
-  private record TierReward(long expGranted, String itemId, int itemCount) {}
 
   private record GradedClaimOutcome(
       boolean granted,
@@ -60,10 +76,16 @@ public final class StageGradedRewardStore {
       int mvpClass,
       long expGranted,
       String itemId,
-      int itemCount) {
+      int itemCount,
+      List<FeatureDb.InventoryChange> inventoryChanges,
+      CharacterProgressionDao.Change progressionChange) {
     private static GradedClaimOutcome rejected() {
-      return new GradedClaimOutcome(false, 0, 0, 0L, "", 0);
+      return new GradedClaimOutcome(false, 0, 0, 0L, "", 0, List.of(), null);
     }
+  }
+
+  public static List<OpcodeAliasCheckpoint> opcodeAliasCheckpoints() {
+    return OPCODE_ALIAS_CHECKPOINTS;
   }
 
   public static void ensureSchema(Connection conn) throws SQLException {
@@ -72,6 +94,59 @@ public final class StageGradedRewardStore {
         stmt.execute(ddl);
       }
     }
+  }
+
+  private static void ensureSchemaCommitted(P12WaveStateDao dao) {
+    dao.runAtomic(
+        true,
+        conn -> {
+          ensureSchema(conn);
+          return null;
+        });
+  }
+
+  public static void configureTierReward(
+      P12WaveStateDao dao,
+      String stageId,
+      int tier,
+      String itemId,
+      int itemCount,
+      long expGranted) {
+    if (dao == null
+        || tier <= 0
+        || tier > StageRankingStore.MAX_CLEAR_SECTORS
+        || itemCount < 0
+        || expGranted < 0L) {
+      return;
+    }
+    String safeStage = normalizeStageId(stageId, DEFAULT_GRADED_STAGE);
+    String safeItem = itemId == null ? "" : itemId.trim();
+    int safeCount = safeItem.isEmpty() ? 0 : itemCount;
+    long now = StageEventLimitStore.currentMillis();
+    ensureSchemaCommitted(dao);
+    dao.runAtomic(
+        true,
+        conn -> {
+          String sql =
+              "INSERT INTO g12_graded_reward_config "
+                  + "(stage_id, reward_tier, item_id, item_count, exp_granted, updated_at) "
+                  + "VALUES (?, ?, ?, ?, ?, ?) "
+                  + "ON CONFLICT(stage_id, reward_tier) DO UPDATE SET "
+                  + "item_id = excluded.item_id, "
+                  + "item_count = excluded.item_count, "
+                  + "exp_granted = excluded.exp_granted, "
+                  + "updated_at = excluded.updated_at";
+          try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, safeStage);
+            ps.setInt(2, tier);
+            ps.setString(3, safeItem);
+            ps.setInt(4, safeCount);
+            ps.setLong(5, expGranted);
+            ps.setLong(6, now);
+            ps.executeUpdate();
+          }
+          return null;
+        });
   }
 
   public static void recordGradedClear(
@@ -91,28 +166,30 @@ public final class StageGradedRewardStore {
     String safeStage = normalizeStageId(stageId, DEFAULT_GRADED_STAGE);
     int safeClass = Math.max(1, mvpClassType);
     long now = StageEventLimitStore.currentMillis();
-    dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
-      String sql =
-          "INSERT INTO g12_graded_stage_progress "
-              + "(character_id, stage_id, cleared_sectors, mvp_class_type, last_clear_time_ms, updated_at) "
-              + "VALUES (?, ?, ?, ?, ?, ?) "
-              + "ON CONFLICT(character_id, stage_id) DO UPDATE SET "
-              + "cleared_sectors = MAX(g12_graded_stage_progress.cleared_sectors, excluded.cleared_sectors), "
-              + "mvp_class_type = excluded.mvp_class_type, "
-              + "last_clear_time_ms = excluded.last_clear_time_ms, "
-              + "updated_at = excluded.updated_at";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, characterId);
-        ps.setString(2, safeStage);
-        ps.setInt(3, clearedSectors);
-        ps.setInt(4, safeClass);
-        ps.setLong(5, clearTimeMs);
-        ps.setLong(6, now);
-        ps.executeUpdate();
-      }
-      return null;
-    });
+    ensureSchemaCommitted(dao);
+    dao.runAtomic(
+        true,
+        conn -> {
+          String sql =
+              "INSERT INTO g12_graded_stage_progress "
+                  + "(character_id, stage_id, cleared_sectors, mvp_class_type, last_clear_time_ms, updated_at) "
+                  + "VALUES (?, ?, ?, ?, ?, ?) "
+                  + "ON CONFLICT(character_id, stage_id) DO UPDATE SET "
+                  + "cleared_sectors = MAX(g12_graded_stage_progress.cleared_sectors, excluded.cleared_sectors), "
+                  + "mvp_class_type = excluded.mvp_class_type, "
+                  + "last_clear_time_ms = excluded.last_clear_time_ms, "
+                  + "updated_at = excluded.updated_at";
+          try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, characterId);
+            ps.setString(2, safeStage);
+            ps.setInt(3, clearedSectors);
+            ps.setInt(4, safeClass);
+            ps.setLong(5, clearTimeMs);
+            ps.setLong(6, now);
+            ps.executeUpdate();
+          }
+          return null;
+        });
   }
 
   public static int maxClaimedGradedTier(P12WaveStateDao dao, int characterId, String stageId) {
@@ -154,14 +231,30 @@ public final class StageGradedRewardStore {
     int requestedTier = parseGradedTier(body, parsedStage);
     String stageId = resolveGradedStageId(parsedStage, clientSession);
     long now = StageEventLimitStore.currentMillis();
-    GradedClaimOutcome outcome = dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
-      return claimGradedRewardAtomic(conn, characterId, stageId, requestedTier, now);
-    });
+    ensureSchemaCommitted(dao);
+    GradedClaimOutcome outcome;
+    try {
+      outcome =
+          dao.runAtomic(
+              true, conn -> claimGradedRewardAtomic(conn, characterId, stageId, requestedTier, now));
+    } catch (BusinessRejectionException rejected) {
+      rejectGradedReward(overrides);
+      return;
+    }
     if (!outcome.granted()) {
       rejectGradedReward(overrides);
       return;
     }
+    applyGrantedOverrides(dao, characterId, stageId, clientSession, outcome, overrides);
+  }
+
+  private static void applyGrantedOverrides(
+      P12WaveStateDao dao,
+      int characterId,
+      String stageId,
+      Session clientSession,
+      GradedClaimOutcome outcome,
+      Map<String, Object> overrides) {
     dao.upsertProgressionState(characterId, "graded_reward_last_tier", stageId, outcome.tier());
     String playerId = P12CombatStageService.safeAccount(clientSession);
     overrides.put("MvpPlayerId", playerId);
@@ -173,6 +266,12 @@ public final class StageGradedRewardStore {
     }
     if (!outcome.itemId().isEmpty() && outcome.itemCount() > 0) {
       overrides.put("SectorRewardItems", encodeSingleMap(outcome.itemId(), outcome.itemCount()));
+    }
+    if (!outcome.inventoryChanges().isEmpty()) {
+      overrides.put(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY, outcome.inventoryChanges());
+    }
+    if (outcome.progressionChange() != null && outcome.progressionChange().applied()) {
+      overrides.put(P12StockSaveBridge.PROGRESSION_SYNC_KEY, outcome.progressionChange());
     }
   }
 
@@ -193,12 +292,21 @@ public final class StageGradedRewardStore {
     if (!insertClaimRow(conn, characterId, stageId, targetTier, now)) {
       return GradedClaimOutcome.rejected();
     }
-    TierReward reward = resolveTierReward(targetTier);
-    insertRewardLedger(conn, characterId, stageId, targetTier, reward, now);
-    applyCharacterExpIfPresent(conn, characterId, reward.expGranted());
-    grantInventoryItemIfDefined(conn, characterId, reward.itemId(), reward.itemCount());
+    StageGradedRewardCatalog.TierReward reward =
+        StageGradedRewardCatalog.resolveTierReward(conn, stageId, targetTier);
+    List<FeatureDb.InventoryChange> changes =
+        StageGradedRewardCatalog.grantInventoryItemStrict(
+            conn, characterId, reward.itemId(), reward.itemCount());
+    CharacterProgressionDao.Change expChange =
+        StageGradedRewardExp.applyInTx(conn, characterId, stageId, targetTier, reward.expGranted());
+    long actualExp =
+        expChange != null && expChange.applied() ? expChange.amount() : reward.expGranted();
+    String actualItemId = changes.isEmpty() ? "" : reward.itemId();
+    int actualItemCount = changes.isEmpty() ? 0 : reward.itemCount();
+    insertRewardLedger(
+        conn, characterId, stageId, targetTier, actualExp, actualItemId, actualItemCount, now);
     return new GradedClaimOutcome(
-        true, targetTier, mvpClass, reward.expGranted(), reward.itemId(), reward.itemCount());
+        true, targetTier, mvpClass, actualExp, actualItemId, actualItemCount, changes, expChange);
   }
 
   private static int[] loadGradedProgress(Connection conn, int characterId, String stageId)
@@ -238,15 +346,15 @@ public final class StageGradedRewardStore {
     }
   }
 
-  private static TierReward resolveTierReward(int tier) {
-    long expGranted = Math.multiplyExact(BASE_TIER_EXP, tier);
-    String itemId = "GradedReward_Tier" + tier;
-    int itemCount = Math.max(1, tier);
-    return new TierReward(expGranted, itemId, itemCount);
-  }
-
   private static void insertRewardLedger(
-      Connection conn, int characterId, String stageId, int tier, TierReward reward, long now)
+      Connection conn,
+      int characterId,
+      String stageId,
+      int tier,
+      long expGranted,
+      String itemId,
+      int itemCount,
+      long now)
       throws SQLException {
     String sql =
         "INSERT INTO g12_graded_reward_ledger "
@@ -256,64 +364,11 @@ public final class StageGradedRewardStore {
       ps.setInt(1, characterId);
       ps.setString(2, stageId);
       ps.setInt(3, tier);
-      ps.setLong(4, reward.expGranted());
-      ps.setString(5, reward.itemId());
-      ps.setInt(6, reward.itemCount());
+      ps.setLong(4, expGranted);
+      ps.setString(5, itemId);
+      ps.setInt(6, itemCount);
       ps.setLong(7, now);
       ps.executeUpdate();
-    }
-  }
-
-  private static void applyCharacterExpIfPresent(Connection conn, int characterId, long expDelta)
-      throws SQLException {
-    if (expDelta <= 0L || !hasCharacterExpColumn(conn)) {
-      return;
-    }
-    String sql = "UPDATE game_character SET exp = exp + ? WHERE id = ?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, expDelta);
-      ps.setInt(2, characterId);
-      ps.executeUpdate();
-    }
-  }
-
-  private static boolean hasCharacterExpColumn(Connection conn) throws SQLException {
-    if (!StageEventLimitStore.tableExists(conn, "game_character")) {
-      return false;
-    }
-    try (Statement stmt = conn.createStatement();
-        ResultSet rs = stmt.executeQuery("PRAGMA table_info(game_character)")) {
-      while (rs.next()) {
-        if ("exp".equalsIgnoreCase(rs.getString(2))) {
-          return true;
-        }
-      }
-      return false;
-    }
-  }
-
-  private static void grantInventoryItemIfDefined(
-      Connection conn, int characterId, String itemId, int itemCount) throws SQLException {
-    if (itemCount <= 0
-        || !StageEventLimitStore.tableExists(conn, "character_inventory")
-        || !StageEventLimitStore.tableExists(conn, "ItemInfo")) {
-      return;
-    }
-    String checkSql = "SELECT 1 FROM ItemInfo WHERE Id = ? LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(checkSql)) {
-      ps.setString(1, itemId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return;
-        }
-      }
-    }
-    try {
-      RewardInventory.give(conn, characterId, itemId, itemCount);
-    } catch (SQLException sqlFailure) {
-      throw sqlFailure;
-    } catch (Exception failure) {
-      throw new SQLException("Failed to grant graded reward item " + itemId, failure);
     }
   }
 

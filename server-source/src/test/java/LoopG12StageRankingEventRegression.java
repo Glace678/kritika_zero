@@ -328,7 +328,32 @@ public final class LoopG12StageRankingEventRegression {
           "CREATE TABLE IF NOT EXISTS game_character ("
               + "id INTEGER PRIMARY KEY, account_id INTEGER, level INTEGER, exp INTEGER NOT NULL DEFAULT 0)");
       st.execute("INSERT OR REPLACE INTO game_character(id, account_id, level, exp) VALUES (301, 301, 50, 100)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion(character_id INT, paid_expand_level INT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+              + "ExpandLevel INT, SlotSize INT, CashInventoryNumber INT, src_file TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, tab_value INT, scope TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
+              + "MaxStackCount INT, MaxPossessionLimit INT, Grade TEXT, EquipInfo_MaxDurability REAL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, "
+              + "slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, "
+              + "item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, "
+              + "option_choice TEXT, UNIQUE(character_id, tab, slot_index))");
+      st.execute("INSERT OR IGNORE INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+      st.execute("INSERT OR IGNORE INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
+      st.execute(
+          "INSERT OR REPLACE INTO ItemInfo VALUES(3001, 'Arena_RewardBox_T3', 'CONSUME_TAB', 99, 0, 'MIDDLE', 0.0)");
+      st.execute(
+          "INSERT OR REPLACE INTO ItemInfo VALUES(3002, 'Arena_RewardBox_T5', 'CONSUME_TAB', 99, 0, 'HIGH', 0.0)");
     }
+    StageGradedRewardStore.configureTierReward(
+        dao, StageEventLimitStore.DEFAULT_GRADED_STAGE, 3, "Arena_RewardBox_T3", 3,
+        StageGradedRewardStore.BASE_TIER_EXP * 3L);
+    StageGradedRewardStore.configureTierReward(
+        dao, StageEventLimitStore.DEFAULT_GRADED_STAGE, 5, "Arena_RewardBox_T5", 5,
+        StageGradedRewardStore.BASE_TIER_EXP * 5L);
     Session hero = makeSession(301, 301L, 3010, "GradedHero");
     // Without clear -> rejected, no floor increment
     Map<String, Object> noClear =
@@ -356,8 +381,8 @@ public final class LoopG12StageRankingEventRegression {
     long expectedExp3 = StageGradedRewardStore.BASE_TIER_EXP * 3L;
     check(Long.valueOf(expectedExp3).equals(asLongMap(tier3, "Exps").get("GradedHero")),
         "0x7408 tier 3 Exps map encodes granted exp");
-    check(Long.valueOf(3L).equals(asLongMap(tier3, "SectorRewardItems").get("GradedReward_Tier3")),
-        "0x7408 tier 3 SectorRewardItems map encodes granted item");
+    check(Long.valueOf(3L).equals(asLongMap(tier3, "SectorRewardItems").get("Arena_RewardBox_T3")),
+        "0x7408 tier 3 SectorRewardItems map encodes real ItemInfo item");
     check(readCharacterExp(db, 301) == 100L + expectedExp3, "0x7408 tier 3 atomically updates game_character.exp");
     check(countGradedLedgerRows(db, 301) == 1, "0x7408 tier 3 inserts 1 reward ledger row");
 
@@ -377,8 +402,8 @@ public final class LoopG12StageRankingEventRegression {
     long expectedExp5 = StageGradedRewardStore.BASE_TIER_EXP * 5L;
     check(Long.valueOf(expectedExp5).equals(asLongMap(tier5, "Exps").get("GradedHero")),
         "0x7408 tier 5 Exps map encodes granted exp");
-    check(Long.valueOf(5L).equals(asLongMap(tier5, "SectorRewardItems").get("GradedReward_Tier5")),
-        "0x7408 tier 5 SectorRewardItems map encodes granted item");
+    check(Long.valueOf(5L).equals(asLongMap(tier5, "SectorRewardItems").get("Arena_RewardBox_T5")),
+        "0x7408 tier 5 SectorRewardItems map encodes real ItemInfo item");
     check(readCharacterExp(db, 301) == 100L + expectedExp3 + expectedExp5,
         "0x7408 tier 5 accumulates game_character.exp");
     check(countGradedLedgerRows(db, 301) == 2, "0x7408 tier 5 inserts 2nd ledger row");
