@@ -280,7 +280,17 @@ public final class LoopG11CashShopClosureRegression {
         "soul_capacity_expand quota max_count persisted as 8");
     long cashAtCap = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
     check(cashAtCap == cashStart - 800L, "8 soul expansions deducted 800 cash");
+    check(queryLong(db, "SELECT count(*) FROM economy_cash_double_entry_journal"
+            + " WHERE source_account='account:1' AND sink_account='system:p12_cashshop'"
+            + " AND asset_type='CASH' AND reason_opcode=?",
+            P12EconomyService.OP_CASHSHOP_EXPAND_SOUL) == 16L,
+        "8 soul expansions wrote 16 CASH double-entry rows");
+    check(queryLong(db, "SELECT coalesce(sum(delta_amount),0) FROM economy_cash_double_entry_journal"
+            + " WHERE source_account='account:1' AND asset_type='CASH' AND side=-1 AND reason_opcode=?",
+            P12EconomyService.OP_CASHSHOP_EXPAND_SOUL) == -800L,
+        "8 soul expansions net -800 CASH on account:1");
 
+    long cashJournalBeforeReject = queryLong(db, "SELECT count(*) FROM economy_cash_double_entry_journal");
     for (int i = 9; i <= 12; i++) {
       Map<String, Object> blocked =
           dispatch(db, alice, P12EconomyService.OP_CASHSHOP_EXPAND_SOUL, new byte[0]);
@@ -289,6 +299,8 @@ public final class LoopG11CashShopClosureRegression {
     }
     check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashAtCap,
         "rejected soul expansions did not deduct cash");
+    check(queryLong(db, "SELECT count(*) FROM economy_cash_double_entry_journal") == cashJournalBeforeReject,
+        "rejected soul expansions wrote 0 cash journal rows");
     check(P12EconomyService.loadCashShopQuotaUsed(dao, 101, "soul_capacity_expand") == 8,
         "soul quota used_count stays 8 after rejections");
 
@@ -489,6 +501,7 @@ public final class LoopG11CashShopClosureRegression {
     long beforePoorEntExp = queryLong(db,
         "SELECT expires_at FROM p12_cashshop_entitlement"
             + " WHERE character_id=102 AND product_key='entitlement_4977'");
+    long cashJournalBeforePoor = queryLong(db, "SELECT count(*) FROM economy_cash_double_entry_journal");
     exec(db, "UPDATE account SET cash_point=100 WHERE id=2");
     Map<String, Object> poor =
         dispatch(db, bob, P12EconomyService.OP_CASHSHOP_VIP_BOOST, new byte[0]);
@@ -498,6 +511,20 @@ public final class LoopG11CashShopClosureRegression {
     check(queryLong(db, "SELECT expires_at FROM p12_cashshop_entitlement"
             + " WHERE character_id=102 AND product_key='entitlement_4977'") == beforePoorEntExp,
         "rejected VIP boost leaves entitlement expires_at untouched");
+    check(queryLong(db, "SELECT count(*) FROM economy_cash_double_entry_journal") == cashJournalBeforePoor,
+        "rejected poor VIP boost wrote 0 cash journal rows");
+  }
+
+  private static void verifyCashJournalAudit(Database db) throws Exception {
+    check(queryLong(db, "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_cash_double_entry_journal"
+            + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
+        "cash double-entry journal pairs strictly balanced");
+    long systemCredit = queryLong(db, "SELECT coalesce(sum(delta_amount),0) FROM economy_cash_double_entry_journal"
+        + " WHERE sink_account='system:p12_cashshop' AND asset_type='CASH' AND side=1");
+    long systemAccount = queryLong(db, "SELECT balance FROM economy_cash_system_account"
+        + " WHERE account='system:p12_cashshop' AND asset='CASH'");
+    check(systemCredit == 2100L && systemAccount == systemCredit,
+        "p12_cashshop system account matches total cash debits (8*100 + 300 + 2*500 = 2100)");
   }
 
   private static List<String> queryShelfSnapshot(Database db, int characterId) throws Exception {
@@ -1945,8 +1972,9 @@ public final class LoopG11CashShopClosureRegression {
       P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
       verifySoulQuotaClosure(dbPath, db, dao);
       verifyCheckBuyableParity(db);
-      verifyOfficialPeriodPackageAndRewardClosure(dbPath, db);
       verifyVipBoostStacking(db);
+      verifyCashJournalAudit(db);
+      verifyOfficialPeriodPackageAndRewardClosure(dbPath, db);
       seedExtendedClosureSchema(db);
       verifyCancelPurchaseClosure(db);
       verifyCatalogAndProductInfoClosure(db);

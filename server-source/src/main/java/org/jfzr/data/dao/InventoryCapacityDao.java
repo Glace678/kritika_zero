@@ -219,12 +219,14 @@ public final class InventoryCapacityDao {
     if (!reserveDirectStock(connection, offer.productId(), offer.policy())) {
       return new Purchase("UNAVAILABLE", false, before, cash, 0);
     }
-    payAndUnlock(connection, role, account, offer);
+    payAndUnlock(connection, role, account, key, offer, cash - offer.price());
     writePurchaseReceipts(connection, role, key, offer);
     return new Purchase("OK", true, state(connection, role), cash - offer.price(), offer.type());
   }
 
-  private static void payAndUnlock(Connection connection, long role, long account, Offer offer) throws Exception {
+  private static void payAndUnlock(
+      Connection connection, long role, long account, String key, Offer offer, int cashAfter)
+      throws Exception {
     String debit = "UPDATE account SET cash_point=cash_point-? WHERE id=? AND cash_point>=?";
     try (var charge = connection.prepareStatement(debit)) {
       charge.setInt(1, offer.price());
@@ -234,6 +236,9 @@ public final class InventoryCapacityDao {
         throw new IllegalStateException("Expansion cash changed during purchase");
       }
     }
+    org.jfzr.economy.zenith.CashPointJournal.consume(
+        connection, 0x0591, "inventory-expand:" + role + ":" + key, account, "inventory_expand",
+        offer.price(), 0L, cashAfter, 0L);
     String grant = "INSERT INTO character_inventory_expansion(character_id,paid_expand_level) VALUES(?,?)"
         + " ON CONFLICT(character_id) DO UPDATE SET paid_expand_level="
         + "MAX(paid_expand_level,excluded.paid_expand_level),updated_at=CURRENT_TIMESTAMP";
