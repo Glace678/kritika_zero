@@ -5,17 +5,29 @@
 package org.jfzr.feature;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.pvp.RaidInstanceService;
 
 public final class P12RaidQueries {
   private static final int RAID_LIST = 0xA177;
+
+  public record JoinRequesterEntry(
+      int raidSerial, int characterId, long accountId, String playerName,
+      String regionId, int level, int classType, long requestedAt) {}
+
+  public record PagedRequesters(
+      boolean tablePresent, List<JoinRequesterEntry> items,
+      int currentPage, int totalPages, int totalCount) {}
 
   private P12RaidQueries() {}
 
@@ -48,6 +60,99 @@ public final class P12RaidQueries {
         "IsSuccess", true,
         "CurrentPage", 1L,
         "TotalPage", raids.isEmpty() ? 0 : 1)));
+  }
+
+  public static boolean hasJoinRequesterTable(P12WaveStateDao stateDao) {
+    if (stateDao == null) {
+      return false;
+    }
+    try (Connection conn = stateDao.database().open()) {
+      return PvpMatchService.hasTable(conn, "raid_join_requester");
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to inspect raid_join_requester table", failure);
+    }
+  }
+
+  public static PagedRequesters listJoinRequestersReadOnly(
+      P12WaveStateDao stateDao, int raidSerial, String regionId, int page, int pageSize) {
+    int safePage = Math.max(1, page);
+    int safeSize = Math.max(1, Math.min(50, pageSize));
+    if (stateDao == null) {
+      return new PagedRequesters(false, List.of(), safePage, 0, 0);
+    }
+    String cleanRegion = regionId == null ? "" : regionId.trim();
+    try (Connection conn = stateDao.database().open()) {
+      if (!PvpMatchService.hasTable(conn, "raid_join_requester")) {
+        return new PagedRequesters(false, List.of(), safePage, 0, 0);
+      }
+      int total = countRequesters(conn, raidSerial, cleanRegion);
+      int totalPages = total == 0 ? 0 : (total + safeSize - 1) / safeSize;
+      int offset = (safePage - 1) * safeSize;
+      List<JoinRequesterEntry> items = queryRequesters(conn, raidSerial, cleanRegion, safeSize, offset);
+      return new PagedRequesters(true, List.copyOf(items), safePage, totalPages, total);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to list raid join requesters", failure);
+    }
+  }
+
+  private static int countRequesters(Connection conn, int raidSerial, String regionId)
+      throws SQLException {
+    boolean bySerial = raidSerial > 0;
+    boolean byRegion = !bySerial && !regionId.isEmpty();
+    String sql;
+    if (bySerial) {
+      sql = "SELECT COUNT(*) FROM raid_join_requester WHERE raid_serial=?";
+    } else if (byRegion) {
+      sql = "SELECT COUNT(*) FROM raid_join_requester WHERE raid_serial=0 AND region_id=?";
+    } else {
+      sql = "SELECT COUNT(*) FROM raid_join_requester WHERE raid_serial=0";
+    }
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      if (bySerial) {
+        ps.setInt(1, raidSerial);
+      } else if (byRegion) {
+        ps.setString(1, regionId);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static List<JoinRequesterEntry> queryRequesters(
+      Connection conn, int raidSerial, String regionId, int limit, int offset) throws SQLException {
+    boolean bySerial = raidSerial > 0;
+    boolean byRegion = !bySerial && !regionId.isEmpty();
+    String where;
+    if (bySerial) {
+      where = "WHERE raid_serial=? ";
+    } else if (byRegion) {
+      where = "WHERE raid_serial=0 AND region_id=? ";
+    } else {
+      where = "WHERE raid_serial=0 ";
+    }
+    String sql = "SELECT raid_serial,character_id,account_id,player_name,region_id,level,"
+        + "class_type,requested_at FROM raid_join_requester " + where
+        + "ORDER BY requested_at ASC, character_id ASC LIMIT ? OFFSET ?";
+    List<JoinRequesterEntry> items = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      int idx = 1;
+      if (bySerial) {
+        ps.setInt(idx++, raidSerial);
+      } else if (byRegion) {
+        ps.setString(idx++, regionId);
+      }
+      ps.setInt(idx++, limit);
+      ps.setInt(idx, offset);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          items.add(new JoinRequesterEntry(
+              rs.getInt(1), rs.getInt(2), rs.getLong(3), rs.getString(4),
+              rs.getString(5), rs.getInt(6), rs.getInt(7), rs.getLong(8)));
+        }
+      }
+    }
+    return items;
   }
 
   private static boolean hasAuthoritativeRaidTable(P12WaveStateDao stateDao) {

@@ -53,6 +53,7 @@ public final class PhaseEPvpRaidRegression {
       testPvpStateMachineAndRewardHardening(dir);
 
       testDisconnectCleanupAndForfeit(dao);
+      org.jfzr.pvp.RaidManagementRegression.run(dao, dir);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
