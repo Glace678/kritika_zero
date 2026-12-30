@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Locale;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.world.quest.QuestNpcScope;
+import org.jfzr.world.quest.QuestSummonRequirement;
 
 final class QuestAvailabilityRegistrar {
   private static final String INSERT_AVAILABLE = """
@@ -65,6 +66,12 @@ final class QuestAvailabilityRegistrar {
     }
     var complete = rule.complete();
     insertNpcObjectives(db, owner, rule, complete);
+    var summon = QuestSummonRequirement.find(rule);
+    if (summon.isPresent()) {
+      QuestStageObjectives.counter(
+          db, owner, rule.id(), QuestStageObjectives.SUMMON,
+          summon.get().approvedStage(), summon.get().count());
+    }
     for (var stage : complete.child("StageConditions").children()) {
       insertStageObjectives(db, owner, rule.id(), stage);
     }

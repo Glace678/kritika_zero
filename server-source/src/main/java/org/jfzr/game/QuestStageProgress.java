@@ -110,28 +110,23 @@ final class QuestStageProgress {
 
   void drainDeaths(Session clientSession) {
     List<String> entries = clientSession.takeQuestDeaths();
+    List<String> summonedStages = clientSession.stageRoom().combat().takeSummonedDeaths();
     CharacterDao.Character currentCharacter = QuestSync.currentCharacter(context, clientSession);
-    if (currentCharacter == null || entries.isEmpty() || clientSession.villageEntry()) {
+    if (currentCharacter == null
+        || (entries.isEmpty() && summonedStages.isEmpty())
+        || clientSession.villageEntry()) {
       return;
     }
     Set<String> members = new LinkedHashSet<>();
     Map<String, List<QuestDao.Objective>> lookup = new HashMap<>();
 
-    for (QuestDao.Active active : context.quests().snapshot(currentCharacter.id()).active()) {
-      if ("ACCEPTED".equals(active.state())
-          && runtime.allowsDifficulty(active.questId(), clientSession.dungeonDifficulty())) {
-        lookup.put(active.questId(), active.objectives());
-        context.quests().initializeObjectives(currentCharacter.id(), active.questId());
-
-        for (String text : entries) {
-          if (this.context
-              .quests()
-              .recordKill(
-                  currentCharacter.id(), active.questId(), clientSession.currentStage(), text)) {
-            members.add(active.questId());
-          }
-        }
-      }
+    if (!entries.isEmpty()) {
+      recordOrdinaryDeaths(clientSession, currentCharacter, entries, lookup, members);
+    }
+    for (String summonStage : summonedStages) {
+      members.addAll(
+          context.quests().recordSummonKill(
+              currentCharacter.id(), summonStage, clientSession.dungeonDifficulty()));
     }
 
     runtime.refresh(currentCharacter.id());
@@ -148,6 +143,30 @@ final class QuestStageProgress {
       log.info(
           "[quest] kills character={} stage={} changed={}",
           new Object[] {currentCharacter.id(), clientSession.currentStage(), members});
+    }
+  }
+
+  private void recordOrdinaryDeaths(
+      Session clientSession,
+      CharacterDao.Character currentCharacter,
+      List<String> entries,
+      Map<String, List<QuestDao.Objective>> lookup,
+      Set<String> members) {
+    for (QuestDao.Active active : context.quests().snapshot(currentCharacter.id()).active()) {
+      if (!"ACCEPTED".equals(active.state())
+          || !runtime.allowsDifficulty(active.questId(), clientSession.dungeonDifficulty())) {
+        continue;
+      }
+      lookup.put(active.questId(), active.objectives());
+      context.quests().initializeObjectives(currentCharacter.id(), active.questId());
+      for (String text : entries) {
+        if (this.context
+            .quests()
+            .recordKill(
+                currentCharacter.id(), active.questId(), clientSession.currentStage(), text)) {
+          members.add(active.questId());
+        }
+      }
     }
   }
 
@@ -173,7 +192,7 @@ final class QuestStageProgress {
       messages.publishActive(clientSession, currentCharacter.name(), currentActive, true);
     } else {
       List<QuestDao.Objective> objectiveList =
-          lookup.get(currentActive.questId());
+          lookup.getOrDefault(currentActive.questId(), List.of());
       List<QuestDao.Objective> currentEntries =
           currentActive.objectives().stream()
               .filter(
@@ -185,12 +204,14 @@ final class QuestStageProgress {
                                       && candidate.key().equals(objective.key())
                                       && candidate.remaining() == objective.remaining()))
               .toList();
-      context.sendPacket(
-          clientSession,
-          new Packet(
-              59898,
-              QuestCodec.genericNpcProgress(
-                  currentCharacter.name(), currentActive, currentEntries)));
+      if (!currentEntries.isEmpty()) {
+        context.sendPacket(
+            clientSession,
+            new Packet(
+                59898,
+                QuestCodec.genericNpcProgress(
+                    currentCharacter.name(), currentActive, currentEntries)));
+      }
       if ("COMPLETABLE".equals(currentActive.state())) {
         context.sendPacket(
             clientSession,

@@ -185,11 +185,6 @@ public final class QuestDeadlockDoctor {
       inspectPrerequisites(node, state, findings);
       inspectRole(node, state, findings);
       inspectInventory(node, state, findings);
-      QuestSummonRequirement.find(node.rule()).ifPresent(target -> {
-        String detail = QuestSummonRequirement.FIELD + "=" + target.count()
-            + ";ApprovedStages=" + target.approvedStage();
-        findings.add(new Finding(Code.UNSUPPORTED_SUMMON_OBJECTIVE, id, detail, 0));
-      });
     }
     return new Report(state.active().size(), state.history().size(), findings);
   }

@@ -265,6 +265,11 @@ public final class QuestSceneDao {
 
   private static record Placement(String npc, String sector) {}
 
+  public List<QuestSceneDao.DynamicSpawn> dynamicSpawns(
+      long characterId, String stageId, String sectorId, int difficulty) {
+    return QuestDynamicSpawns.read(this.db, characterId, stageId, sectorId, difficulty);
+  }
+
   public static record Scenery(
       String npc,
       String team,
@@ -278,6 +283,21 @@ public final class QuestSceneDao {
       float sx,
       float sy,
       float sz) {}
+
+  public static record DynamicSpawn(
+      String npcId,
+      String teamId,
+      String defaultActionId,
+      String locationId,
+      float x,
+      float z,
+      float dx,
+      float dy,
+      float dz,
+      float sx,
+      float sy,
+      float sz,
+      boolean misc) {}
 
   private static void markConfiguredSectors(
       Connection connection,
