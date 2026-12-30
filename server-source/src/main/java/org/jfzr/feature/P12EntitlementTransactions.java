@@ -48,6 +48,11 @@ final class P12EntitlementTransactions {
     }
   }
 
+  @FunctionalInterface
+  interface PurchasePostHook {
+    void apply(Connection connection, long accountId, long effectiveExpiresAt) throws SQLException;
+  }
+
   private record BuyableTarget(int opcode, long oidProduct, QuotaRule quotaRule, String entitlementKey) {}
 
   record PreferenceWrite(String key, String fixedValue, int baseValue, int minDelta) {
@@ -147,8 +152,21 @@ final class P12EntitlementTransactions {
       String entitlementKey,
       long durationMs,
       QuotaRule quotaRule) {
+    return purchaseDurationEntitlementAtomic(
+        stateDao, characterId, opcode, oidProduct, entitlementKey, durationMs, quotaRule, null);
+  }
+
+  static EntitlementPurchase purchaseDurationEntitlementAtomic(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int opcode,
+      long oidProduct,
+      String entitlementKey,
+      long durationMs,
+      QuotaRule quotaRule,
+      PurchasePostHook postHook) {
     return runPurchaseAtomic(
-        stateDao, characterId, opcode, oidProduct, entitlementKey, 0L, durationMs, null, 0, null, quotaRule, null);
+        stateDao, characterId, opcode, oidProduct, entitlementKey, 0L, durationMs, null, 0, null, quotaRule, postHook);
   }
 
   static EntitlementPurchase purchaseEntitlementAtomic(
@@ -178,8 +196,10 @@ final class P12EntitlementTransactions {
       PreferenceWrite preference,
       QuotaRule quotaRule,
       P12WaveStateDao.SqlWriteWork<Void> postHook) {
+    PurchasePostHook adapted =
+        postHook == null ? null : (conn, accountId, effectiveExpiresAt) -> postHook.execute(conn);
     return runPurchaseAtomic(
-        stateDao, characterId, opcode, oidProduct, entitlementKey, expiresAt, 0L, progKey, progDelta, preference, quotaRule, postHook);
+        stateDao, characterId, opcode, oidProduct, entitlementKey, expiresAt, 0L, progKey, progDelta, preference, quotaRule, adapted);
   }
 
   private static EntitlementPurchase runPurchaseAtomic(
@@ -194,7 +214,7 @@ final class P12EntitlementTransactions {
       int progDelta,
       PreferenceWrite preference,
       QuotaRule quotaRule,
-      P12WaveStateDao.SqlWriteWork<Void> postHook) {
+      PurchasePostHook postHook) {
     if (stateDao == null
         || characterId <= 0
         || !P12MarketAudit.enforceRuntimeArbitrageGuard(stateDao)) {
@@ -567,9 +587,11 @@ final class P12EntitlementTransactions {
       PreferenceWrite preference,
       QuotaRule quotaRule,
       long now,
-      P12WaveStateDao.SqlWriteWork<Void> postHook)
+      PurchasePostHook postHook)
       throws SQLException {
-    if (!TradeModels.tableExists(connection, "cash_product")
+    boolean direct = P12EntitlementCatalogGuard.isDirectPurchaseRequest(opcode, oidProduct);
+    String catalogTable = direct ? "direct_purchase_product" : "cash_product";
+    if (!TradeModels.tableExists(connection, catalogTable)
         || !TradeModels.tableExists(connection, "game_character")
         || !TradeModels.tableExists(connection, "account")) {
       throw new BusinessRejectionException("Economy tables unavailable");
@@ -602,7 +624,7 @@ final class P12EntitlementTransactions {
           connection, characterId, preference.key(), preference.resolveValue(progressed));
     }
     if (postHook != null) {
-      postHook.execute(connection);
+      postHook.apply(connection, buyer.accountId(), effectiveExpiresAt);
     }
     long cashPointAfter =
         offer.base().cashCurrency()

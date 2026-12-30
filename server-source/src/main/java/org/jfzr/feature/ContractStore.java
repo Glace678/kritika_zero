@@ -41,6 +41,55 @@ final class ContractStore {
     }
   }
 
+  static long extend(Database db, long characterId, String contractId,
+      String kind, long durationSec, long nowEpoch) throws SQLException {
+    if (db == null || characterId <= 0L || contractId == null || contractId.isBlank() || durationSec <= 0L) {
+      return 0L;
+    }
+    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+      long expiresAt = extendInTx(conn, characterId, contractId, kind, durationSec, nowEpoch);
+      if (expiresAt <= 0L) {
+        return 0L;
+      }
+      tx.commit();
+      return expiresAt;
+    }
+  }
+
+  static long extendInTx(Connection conn, long characterId, String contractId,
+      String kind, long durationSec, long nowEpoch) throws SQLException {
+    if (conn == null || characterId <= 0L || contractId == null || contractId.isBlank() || durationSec <= 0L) {
+      return 0L;
+    }
+    ensureSchema(conn);
+    long baseEpoch = readActiveBaseEpoch(conn, characterId, contractId, nowEpoch);
+    long newExpiresAt = Math.addExact(baseEpoch, durationSec);
+    String safeKind = kind == null || kind.isBlank() ? "CONTRACT" : kind;
+    exec(conn, "INSERT INTO e2_contracts(character_id,contract_id,kind,status,expires_at,updated_at)"
+        + " VALUES(?,?,?,'ACTIVE',?,?) ON CONFLICT(character_id,contract_id) DO UPDATE SET"
+        + " kind=excluded.kind,status='ACTIVE',expires_at=excluded.expires_at,updated_at=excluded.updated_at",
+        characterId, contractId, safeKind, newExpiresAt, nowEpoch);
+    return newExpiresAt;
+  }
+
+  private static long readActiveBaseEpoch(
+      Connection conn, long characterId, String contractId, long nowEpoch) throws SQLException {
+    String sql = "SELECT status, expires_at FROM e2_contracts WHERE character_id=? AND contract_id=?";
+    try (var query = conn.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      query.setString(2, contractId);
+      try (var rows = query.executeQuery()) {
+        if (rows.next() && "ACTIVE".equals(rows.getString(1))) {
+          long existing = rows.getLong(2);
+          if (existing > nowEpoch) {
+            return existing;
+          }
+        }
+      }
+    }
+    return nowEpoch;
+  }
+
   static ActionResult transition(Database db, long characterId, int opcode, String contractId, long nowEpoch)
       throws SQLException {
     if (characterId <= 0L || contractId == null || contractId.isBlank()) {
@@ -56,15 +105,49 @@ final class ContractStore {
     }
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
       ensureSchema(conn);
-      String sql = "UPDATE e2_contracts SET status=?,updated_at=? WHERE character_id=? AND contract_id=?"
-          + " AND (status='ACTIVE' OR (status='EXPIRED' AND ?='REMOVED'))";
-      int updated = exec(conn, sql, requested, nowEpoch, characterId, contractId, requested);
-      String actual = updated == 1 ? requested : storedStatus(conn, characterId, contractId);
+      int updated = applyTransitionUpdate(conn, characterId, contractId, requested, nowEpoch);
+      if (updated == 1) {
+        revokeShopEntitlementsInTx(conn, characterId, contractId, nowEpoch);
+        tx.commit();
+        return new ActionResult(true, requested, Map.of("ContractId", contractId, "Status", requested));
+      }
+      String actual = storedStatus(conn, characterId, contractId);
       tx.commit();
       if (actual == null) {
         return new ActionResult(false, "not_found", Map.of("ContractId", contractId));
       }
+      if ("EXPIRED".equals(requested) && "ACTIVE".equals(actual)) {
+        return new ActionResult(false, "not_expired", Map.of("ContractId", contractId, "Status", actual));
+      }
       return new ActionResult(true, actual, Map.of("ContractId", contractId, "Status", actual));
+    }
+  }
+
+  private static int applyTransitionUpdate(
+      Connection conn, long characterId, String contractId, String requested, long nowEpoch)
+      throws SQLException {
+    if ("EXPIRED".equals(requested)) {
+      String sql = "UPDATE e2_contracts SET status=?,updated_at=? WHERE character_id=? AND contract_id=?"
+          + " AND status='ACTIVE' AND expires_at<=?";
+      return exec(conn, sql, requested, nowEpoch, characterId, contractId, nowEpoch);
+    }
+    String sql = "UPDATE e2_contracts SET status=?,updated_at=? WHERE character_id=? AND contract_id=?"
+        + " AND (status='ACTIVE' OR status='EXPIRED')";
+    return exec(conn, sql, requested, nowEpoch, characterId, contractId);
+  }
+
+  private static void revokeShopEntitlementsInTx(
+      Connection conn, long characterId, String contractId, long nowEpoch) throws SQLException {
+    long nowMs = Math.multiplyExact(nowEpoch, 1000L);
+    if (TradeModels.tableExists(conn, "p12_cashshop_entitlement")) {
+      String sql = "UPDATE p12_cashshop_entitlement SET expires_at = MIN(expires_at, ?), updated_at = ?"
+          + " WHERE character_id = ? AND product_key = ?";
+      exec(conn, sql, nowMs, nowMs, characterId, contractId);
+    }
+    if (TradeModels.tableExists(conn, "p12_cashshop_quota")) {
+      String sql = "UPDATE p12_cashshop_quota SET expires_at = MIN(expires_at, ?), updated_at = ?"
+          + " WHERE character_id = ? AND quota_key = ?";
+      exec(conn, sql, nowMs, nowMs, characterId, contractId);
     }
   }
 
