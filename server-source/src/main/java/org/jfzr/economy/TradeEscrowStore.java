@@ -54,6 +54,37 @@ final class TradeEscrowStore {
     return session;
   }
 
+  static TradeSession requireCancelParticipant(Connection conn, long actorId, String tradeId)
+      throws SQLException {
+    TradeSession session = loadSession(conn, tradeId);
+    if (session.initiatorId() == actorId || session.partnerId() == actorId) {
+      return session;
+    }
+    if ("PENDING".equals(session.status()) && isActivePendingTarget(conn, actorId, session)) {
+      return session;
+    }
+    throw new IllegalArgumentException("Caller is not a trade participant");
+  }
+
+  private static boolean isActivePendingTarget(
+      Connection conn, long actorId, TradeSession session) throws SQLException {
+    String expectedTarget = session.targetName() == null ? "" : session.targetName().trim();
+    if (expectedTarget.isEmpty()) {
+      return false;
+    }
+    String sql = "SELECT name FROM game_character WHERE id=? AND delete_at IS NULL LIMIT 1";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, actorId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return false;
+        }
+        String actorName = rows.getString(1);
+        return actorName != null && expectedTarget.equals(actorName.trim());
+      }
+    }
+  }
+
   static TradeSession requireOpenParticipant(Connection conn, long actorId, String tradeId)
       throws SQLException {
     TradeSession session = requireParticipant(conn, actorId, tradeId);
@@ -83,15 +114,21 @@ final class TradeEscrowStore {
   }
 
   static int updateFirstConfirm(
-      Connection conn, long actorId, String tradeId, long nowSec, Integer expectedVersion)
+      Connection conn, long actorId, String tradeId, long nowSec, int expectedVersion)
       throws SQLException {
-    if (expectedVersion != null) {
-      return EconomyTransaction.change(
-          conn,
-          "UPDATE trade_sessions SET status='FIRST_CONFIRMED',first_confirmer_id=?,"
-              + "version=version+1,updated_at=? "
-              + "WHERE trade_id=? AND status='OPEN' AND partner_id>0 AND version=?",
-          actorId, nowSec, tradeId, expectedVersion);
+    return EconomyTransaction.change(
+        conn,
+        "UPDATE trade_sessions SET status='FIRST_CONFIRMED',first_confirmer_id=?,"
+            + "version=version+1,updated_at=? "
+            + "WHERE trade_id=? AND status='OPEN' AND partner_id>0 AND version=?",
+        actorId, nowSec, tradeId, expectedVersion);
+  }
+
+  static int updateFirstConfirmLegacyUnversioned(
+      Connection conn, long actorId, String tradeId, long nowSec)
+      throws SQLException {
+    if (!TradeTransactionService.allowLegacyZeroByteConfirm()) {
+      throw new IllegalStateException("Legacy unversioned trade confirm is disabled");
     }
     return EconomyTransaction.change(
         conn,
@@ -101,14 +138,20 @@ final class TradeEscrowStore {
   }
 
   static int updateSecondConfirm(
-      Connection conn, long actorId, String tradeId, long nowSec, Integer expectedVersion)
+      Connection conn, long actorId, String tradeId, long nowSec, int expectedVersion)
       throws SQLException {
-    if (expectedVersion != null) {
-      return EconomyTransaction.change(
-          conn,
-          "UPDATE trade_sessions SET status='COMMITTED',version=version+1,updated_at=? "
-              + "WHERE trade_id=? AND status='FIRST_CONFIRMED' AND first_confirmer_id<>? AND version=?",
-          nowSec, tradeId, actorId, expectedVersion);
+    return EconomyTransaction.change(
+        conn,
+        "UPDATE trade_sessions SET status='COMMITTED',version=version+1,updated_at=? "
+            + "WHERE trade_id=? AND status='FIRST_CONFIRMED' AND first_confirmer_id<>? AND version=?",
+        nowSec, tradeId, actorId, expectedVersion);
+  }
+
+  static int updateSecondConfirmLegacyUnversioned(
+      Connection conn, long actorId, String tradeId, long nowSec)
+      throws SQLException {
+    if (!TradeTransactionService.allowLegacyZeroByteConfirm()) {
+      throw new IllegalStateException("Legacy unversioned trade confirm is disabled");
     }
     return EconomyTransaction.change(
         conn,

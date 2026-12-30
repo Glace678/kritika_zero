@@ -69,4 +69,13 @@ public final class QuestSceneSync {
       }
     }
   }
+
+  public static String moviePathForSectorClear(
+      GameContext gameContext, long characterId, String stageId, String sectorId, int difficulty) {
+    if (gameContext == null) {
+      return "";
+    }
+    return new org.jfzr.world.quest.QuestCinematicDispatcher(gameContext.database())
+        .moviePathForSectorClear(characterId, stageId, sectorId, difficulty);
+  }
 }

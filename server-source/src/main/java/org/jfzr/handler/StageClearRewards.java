@@ -45,36 +45,40 @@ final class StageClearRewards {
 
   static void handle(GameHandler game, Session clientSession, Packet packet) {
     byte[] currentBody = packet.body() == null ? new byte[0] : packet.body();
-    log.info(
-        "[Game] StageClear(0x3BBF) len={} body={}",
-        currentBody.length,
-        Hex.toHex(currentBody, 0, Math.min(currentBody.length, 60)));
+    log.info("[Game] StageClear(0x3BBF) len={} body={}",
+        currentBody.length, Hex.toHex(currentBody, 0, Math.min(currentBody.length, 60)));
     String stageId = clientSession.currentStage();
-    if (!clientSession.villageEntry() && stageId != null && !stageId.isBlank()
-        && !settleDungeonClear(game, clientSession, stageId, currentBody)) {
-      return;
+    byte[] ackBody = currentBody;
+    if (!clientSession.villageEntry() && stageId != null && !stageId.isBlank()) {
+      ackBody = settleDungeonClear(game, clientSession, stageId, currentBody);
+      if (ackBody == null) {
+        return;
+      }
     }
-    game.ctx.sendPacket(clientSession, new Packet(F_STAGE_CLEAR, currentBody));
-    log.info("[Game] StageClear -> 0x2245 ack ({}B)", currentBody.length);
+    game.ctx.sendPacket(clientSession, new Packet(F_STAGE_CLEAR, ackBody));
+    log.info("[Game] StageClear -> 0x2245 ack ({}B)", ackBody.length);
   }
 
   /** Only a committed reward or its already-committed replay can acknowledge a dungeon clear. */
-  private static boolean settleDungeonClear(
+  private static byte[] settleDungeonClear(
       GameHandler game, Session session, String stageId, byte[] body) {
     if (!hasClearAuthority(session, stageId)) {
-      return false;
+      return null;
     }
     CharacterDao.Character character = CombatActionRouter.charOf(game, session);
     if (character == null) {
-      return false;
+      return null;
     }
-    var result = commitStageClear(game, character.id(), session.dungeonRunId(),
-        stageId, resolveDifficultyName(game, session.dungeonDifficulty()), readClearPlayTime(body), body);
+    String runId = session.dungeonRunId();
+    float clearTimeSec = resolveAuthoritativeClearTimeSec(session, runId);
+    byte[] ackBody = rewriteClearPlayTime(body, clearTimeSec);
+    var result = commitStageClear(game, character.id(), runId, stageId,
+        resolveDifficultyName(game, session.dungeonDifficulty()), clearTimeSec, ackBody);
     if (result.committed()) {
       publishClearUpdates(game, session, character, stageId, result);
-      return true;
+      return ackBody;
     }
-    return result.alreadyCleared();
+    return result.alreadyCleared() ? ackBody : null;
   }
 
   static boolean hasClearAuthority(Session session, String stageId) {
@@ -97,12 +101,27 @@ final class StageClearRewards {
     return true;
   }
 
-  private static float readClearPlayTime(byte[] body) {
-    if (body == null || body.length < 4) {
-      return 0.0F;
+  static float resolveAuthoritativeClearTimeSec(Session session, String runId) {
+    Long startedAtNanos = StageLifecycleRouter.runStartNanos(session, runId);
+    if (startedAtNanos != null) {
+      return Math.max(0L, System.nanoTime() - startedAtNanos) / 1_000_000_000.0F;
     }
-    float value = ByteBuffer.wrap(body, 0, 4).order(ByteOrder.LITTLE_ENDIAN).getFloat();
-    return Float.isFinite(value) && value >= 0.0F ? value : 0.0F;
+    long startedAtMillis = session.dungeonRunStartedAtMillis();
+    if (startedAtMillis > 0L) {
+      return Math.max(0L, System.currentTimeMillis() - startedAtMillis) / 1000.0F;
+    }
+    log.warn("[Game] StageClear missing run start clock char={} stage={} run={}",
+        session.characterId(), session.currentStage(), runId);
+    return 0.0F;
+  }
+
+  static byte[] rewriteClearPlayTime(byte[] body, float clearTimeSec) {
+    if (body == null || body.length < 4) {
+      return body == null ? new byte[0] : body.clone();
+    }
+    byte[] rewritten = body.clone();
+    ByteBuffer.wrap(rewritten, 0, 4).order(ByteOrder.LITTLE_ENDIAN).putFloat(clearTimeSec);
+    return rewritten;
   }
 
   private static String resolveDifficultyName(GameHandler game, int wireValue) {
@@ -115,14 +134,8 @@ final class StageClearRewards {
     }
   }
 
-  private static ClearCommitResult commitStageClear(
-      GameHandler game,
-      long charId,
-      String runId,
-      String stageId,
-      String difficulty,
-      float clearTimeSec,
-      byte[] body) {
+  private static ClearCommitResult commitStageClear(GameHandler game, long charId, String runId,
+      String stageId, String difficulty, float clearTimeSec, byte[] body) {
     try (Connection conn = game.ctx.database().open()) {
       var daily = DailyMissionSync.forStageSettlement(game.ctx);
       return commit(conn, charId, runId, stageId, difficulty, clearTimeSec, body, daily);
@@ -220,15 +233,7 @@ final class StageClearRewards {
             == StageLicenseClear.Result.RECORDED;
     long goldDelta = goldAfter - goldBefore;
     insertClearCommit(
-        conn,
-        charId,
-        runId,
-        stageId,
-        difficulty,
-        clearTimeSec,
-        appliedExp,
-        goldDelta,
-        body);
+        conn, charId, runId, stageId, difficulty, clearTimeSec, appliedExp, goldDelta, body);
     if (UnifiedGameLedgerRepository.enabled() && goldDelta > 0L) {
       StageGoldJournal.recordClear(conn, charId, runId, goldBefore, goldAfter, goldDelta);
     }
@@ -236,17 +241,8 @@ final class StageClearRewards {
         true, false, licenseRecorded, goldBefore, goldAfter, appliedExp, prog, difficulty);
   }
 
-  private static void insertClearCommit(
-      Connection conn,
-      long charId,
-      String runId,
-      String stageId,
-      String difficulty,
-      float clearTimeSec,
-      long exp,
-      long gold,
-      byte[] body)
-      throws SQLException {
+  private static void insertClearCommit(Connection conn, long charId, String runId, String stageId,
+      String difficulty, float clearTimeSec, long exp, long gold, byte[] body) throws SQLException {
     String sql =
         "INSERT OR IGNORE INTO stage_clear_commit"
             + "(character_id,run_id,stage_id,difficulty,clear_time_sec,clear_exp,clear_gold,body_hash)"

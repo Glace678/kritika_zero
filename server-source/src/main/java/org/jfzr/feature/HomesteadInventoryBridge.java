@@ -54,17 +54,96 @@ final class HomesteadInventoryBridge {
 
   static boolean consumeItemById(Connection connection, long owner, String itemId, int count)
       throws SQLException {
+    return consumeItemById(connection, owner, itemId, count, -1L);
+  }
+
+  static boolean consumeItemById(
+      Connection connection, long owner, String itemId, int count, long nowEpochSeconds)
+      throws SQLException {
     Phase9Endgame.require(owner > 0 && itemId != null && !itemId.isBlank() && count > 0);
     Set<String> cols = inventoryColumns(connection);
     if (cols.isEmpty() || !cols.contains("character_id") || !cols.contains("item_id")) {
       return false;
     }
-    StackRow target = findConsumableRow(connection, cols, owner, itemId, count);
+    StackRow target = findConsumableRow(connection, cols, owner, itemId, count, -1, nowEpochSeconds);
     if (target == null) {
       return false;
     }
     deductRow(connection, target, count);
     return true;
+  }
+
+  static boolean consumeBaitById(
+      Connection connection, long owner, String itemId, int count, long nowEpochSeconds)
+      throws SQLException {
+    Phase9Endgame.require(owner > 0 && itemId != null && !itemId.isBlank() && count > 0);
+    Set<String> cols = inventoryColumns(connection);
+    if (cols.isEmpty() || !cols.contains("character_id") || !cols.contains("item_id")) {
+      return false;
+    }
+    int tabFilter = cols.contains("tab") ? resolveTabValue(connection, "CONSUME_TAB") : -1;
+    StackRow target =
+        findConsumableRow(connection, cols, owner, itemId, count, tabFilter, nowEpochSeconds);
+    if (target == null) {
+      return false;
+    }
+    deductRow(connection, target, count);
+    return true;
+  }
+
+  static String consumeDefaultBait(
+      Connection connection, long owner, String root, long nowEpochSeconds) throws SQLException {
+    Phase9Endgame.require(owner > 0);
+    Set<String> cols = inventoryColumns(connection);
+    Phase9Endgame.require(cols.contains("character_id") && cols.contains("item_id"));
+    int tabFilter = cols.contains("tab") ? resolveTabValue(connection, "CONSUME_TAB") : -1;
+    for (String baitId : HomesteadFishingCatalog.defaultBaitOrder(root)) {
+      StackRow row = findConsumableRow(connection, cols, owner, baitId, 1, tabFilter, nowEpochSeconds);
+      if (row != null) {
+        deductRow(connection, row, 1);
+        return baitId;
+      }
+    }
+    return consumeFirstValidCatalogBait(connection, cols, owner, tabFilter, root, nowEpochSeconds);
+  }
+
+  private static String consumeFirstValidCatalogBait(
+      Connection connection,
+      Set<String> cols,
+      long owner,
+      int tabFilter,
+      String root,
+      long nowEpochSeconds)
+      throws SQLException {
+    boolean useTab = tabFilter >= 0 && cols.contains("tab");
+    boolean useNow = cols.contains("expire_time") && nowEpochSeconds > 0L;
+    String sql =
+        "SELECT rowid,item_id,stack_count FROM character_inventory "
+            + "WHERE character_id=? AND item_id LIKE '%Bait%' AND stack_count>=1"
+            + (useTab ? " AND tab=?" : "")
+            + (cols.contains("equipped") ? " AND equipped=0" : "")
+            + expireClause(cols, useNow)
+            + (cols.contains("slot_index") ? " ORDER BY slot_index,rowid" : " ORDER BY rowid");
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      int idx = 1;
+      ps.setLong(idx++, owner);
+      if (useTab) {
+        ps.setInt(idx++, tabFilter);
+      }
+      if (useNow) {
+        ps.setLong(idx, nowEpochSeconds);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          String baitId = rs.getString(2);
+          if (HomesteadFishingCatalog.isValidBaitItem(root, baitId)) {
+            deductRow(connection, new StackRow(rs.getLong(1), rs.getInt(3)), 1);
+            return baitId;
+          }
+        }
+      }
+    }
+    throw new IllegalArgumentException("No valid fishing bait available");
   }
 
   static boolean consumeAnySeed(
@@ -77,32 +156,40 @@ final class HomesteadInventoryBridge {
 
   static String consumeBaitAtSlot(Connection connection, long owner, int slotIndex)
       throws SQLException {
-    Phase9Endgame.require(owner > 0 && slotIndex >= 0);
-    int tab = resolveTabValue(connection, "CONSUME_TAB");
-    return consumeBaitAtSlot(connection, owner, slotIndex, tab);
+    return consumeBaitAtSlot(connection, owner, slotIndex, resolveTabValue(connection, "CONSUME_TAB"), -1L);
   }
 
   static String consumeBaitAtSlot(Connection connection, long owner, int slotIndex, int tab)
+      throws SQLException {
+    return consumeBaitAtSlot(connection, owner, slotIndex, tab, -1L);
+  }
+
+  static String consumeBaitAtSlot(
+      Connection connection, long owner, int slotIndex, int tab, long nowEpochSeconds)
       throws SQLException {
     Phase9Endgame.require(owner > 0 && slotIndex >= 0 && tab >= 0);
     Set<String> cols = inventoryColumns(connection);
     Phase9Endgame.require(cols.contains("character_id") && cols.contains("item_id"));
     Phase9Endgame.require(cols.contains("slot_index"));
     boolean hasTab = cols.contains("tab");
-    String tabClause = hasTab ? " AND tab=?" : "";
-    String equipClause = cols.contains("equipped") ? " AND equipped=0" : "";
+    boolean useNow = cols.contains("expire_time") && nowEpochSeconds > 0L;
     String sql =
         "SELECT rowid,item_id,stack_count FROM character_inventory "
             + "WHERE character_id=? AND slot_index=?"
-            + tabClause
+            + (hasTab ? " AND tab=?" : "")
             + " AND item_id LIKE '%Bait%' AND stack_count>=1"
-            + equipClause
+            + (cols.contains("equipped") ? " AND equipped=0" : "")
+            + expireClause(cols, useNow)
             + " ORDER BY rowid LIMIT 1";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, owner);
-      ps.setInt(2, slotIndex);
+      int idx = 1;
+      ps.setLong(idx++, owner);
+      ps.setInt(idx++, slotIndex);
       if (hasTab) {
-        ps.setInt(3, tab);
+        ps.setInt(idx++, tab);
+      }
+      if (useNow) {
+        ps.setLong(idx, nowEpochSeconds);
       }
       try (ResultSet rs = ps.executeQuery()) {
         Phase9Endgame.require(rs.next());
@@ -110,6 +197,47 @@ final class HomesteadInventoryBridge {
         String baitId = rs.getString(2);
         deductRow(connection, row, 1);
         return baitId;
+      }
+    }
+  }
+
+  static boolean isSlotOccupiedByInvalidBait(
+      Connection connection, long owner, int slotIndex, String root, long nowEpochSeconds)
+      throws SQLException {
+    Set<String> cols = inventoryColumns(connection);
+    if (!cols.contains("character_id") || !cols.contains("item_id") || !cols.contains("slot_index")) {
+      return false;
+    }
+    boolean hasTab = cols.contains("tab");
+    int consumeTab = hasTab ? resolveTabValue(connection, "CONSUME_TAB") : -1;
+    boolean hasExpire = cols.contains("expire_time");
+    boolean useNow = hasExpire && nowEpochSeconds > 0L;
+    String expiredExpr = buildExpiredExpr(hasExpire, useNow);
+    String sql =
+        "SELECT item_id,stack_count,"
+            + expiredExpr
+            + " FROM character_inventory WHERE character_id=? AND slot_index=?"
+            + (hasTab ? " AND tab=?" : "")
+            + (cols.contains("equipped") ? " AND equipped=0" : "")
+            + " ORDER BY rowid LIMIT 1";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      int idx = 1;
+      if (useNow) {
+        ps.setLong(idx++, nowEpochSeconds);
+      }
+      ps.setLong(idx++, owner);
+      ps.setInt(idx++, slotIndex);
+      if (hasTab) {
+        ps.setInt(idx, consumeTab);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return false;
+        }
+        String itemId = rs.getString(1);
+        int stack = rs.getInt(2);
+        boolean expired = rs.getInt(3) != 0;
+        return stack < 1 || expired || !HomesteadFishingCatalog.isValidBaitItem(root, itemId);
       }
     }
   }
@@ -340,18 +468,57 @@ final class HomesteadInventoryBridge {
     }
   }
 
+  private static String buildExpiredExpr(boolean hasExpire, boolean useNow) {
+    if (!hasExpire) {
+      return "0";
+    }
+    String nowExpr = useNow ? "julianday(?,'unixepoch')" : "julianday('now')";
+    return "CASE WHEN trim(coalesce(expire_time,''))<>'' AND "
+        + "(julianday(expire_time) IS NULL OR julianday(expire_time)<="
+        + nowExpr
+        + ") THEN 1 ELSE 0 END";
+  }
+
+  private static String expireClause(Set<String> cols, boolean useNow) {
+    if (!cols.contains("expire_time")) {
+      return "";
+    }
+    String nowExpr = useNow ? "julianday(?,'unixepoch')" : "julianday('now')";
+    return " AND (trim(coalesce(expire_time,''))='' OR julianday(expire_time)>" + nowExpr + ")";
+  }
+
   private static StackRow findConsumableRow(
-      Connection connection, Set<String> cols, long owner, String itemId, int count)
+      Connection connection,
+      Set<String> cols,
+      long owner,
+      String itemId,
+      int count,
+      int tabFilter,
+      long nowEpochSeconds)
       throws SQLException {
+    boolean useTab = tabFilter >= 0 && cols.contains("tab");
+    boolean useNow = cols.contains("expire_time") && nowEpochSeconds > 0L;
     String equipClause = cols.contains("equipped") ? " AND equipped=0" : "";
     String orderClause = cols.contains("slot_index") ? " ORDER BY slot_index,rowid" : " ORDER BY rowid";
     String sql =
         "SELECT rowid,stack_count FROM character_inventory "
             + "WHERE character_id=? AND item_id=? AND stack_count>=?"
+            + (useTab ? " AND tab=?" : "")
             + equipClause
+            + expireClause(cols, useNow)
             + orderClause
             + " LIMIT 1";
-    List<StackRow> rows = queryStackRows(connection, sql, owner, itemId, count);
+    List<Object> params = new ArrayList<>(5);
+    params.add(owner);
+    params.add(itemId);
+    params.add(count);
+    if (useTab) {
+      params.add(tabFilter);
+    }
+    if (useNow) {
+      params.add(nowEpochSeconds);
+    }
+    List<StackRow> rows = queryStackRows(connection, sql, params.toArray());
     return rows.isEmpty() ? null : rows.getFirst();
   }
 

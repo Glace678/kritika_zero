@@ -6,6 +6,7 @@
 
 package org.jfzr.economy.zenith;
 
+import org.jfzr.economy.TradeTransactionService;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
@@ -15,12 +16,14 @@ public final class TradeWire {
 
   public static Packet decode(Session session, Packet packet) {
     int opcode = packet.opcode();
+    boolean allowLegacyConfirm = TradeTransactionService.allowLegacyZeroByteConfirm();
     int size = switch (opcode) {
       case 0xFDC8 -> 6;
       case 0xA631 -> 4;
       case 0x7FAB -> 16;
       case 0x410E -> 8;
-      case 0xD57C, 0x5005, 0x91E0 -> 0;
+      case 0xD57C, 0x5005 -> allowLegacyConfirm ? 0 : 4;
+      case 0x91E0 -> 0;
       default -> -1;
     };
     if (size < 0) {
@@ -37,7 +40,10 @@ public final class TradeWire {
     }
     var reader = new PacketReader(body);
     if (opcode == 0xD57C || opcode == 0x5005) {
-      if (body.length != 0 && body.length != 4) {
+      boolean validLen = allowLegacyConfirm
+          ? (body.length == 0 || body.length == 4)
+          : body.length == 4;
+      if (!validLen) {
         return null;
       }
       if (body.length == 4 && reader.u32() > Integer.MAX_VALUE) {

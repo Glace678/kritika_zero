@@ -43,7 +43,8 @@ public final class InventorySerialAllocationRegression {
     checks += scenarioBHighWordAntiOverflow();
     checks += scenarioCUpperBoundAndNoEscrowTable();
     checks += scenarioDTownShopBusinessRejectionPacket();
-    checks += scenarioESalvageOccupiedAndMerchantSaleFloor();
+    checks += scenarioECrossTableEscrowAndSalvageScan();
+    checks += scenarioFSalvageOccupiedAndMerchantSaleFloor();
     System.out.printf("PASS InventorySerialAllocationRegression checks=%d%n", checks);
   }
 
@@ -242,7 +243,18 @@ public final class InventorySerialAllocationRegression {
     return checks;
   }
 
-  private static int scenarioESalvageOccupiedAndMerchantSaleFloor() throws Exception {
+  private static int scenarioECrossTableEscrowAndSalvageScan() throws Exception {
+    int checks = 0;
+    try (var fx = new ShopFixture(false)) {
+      createCrossTableEscrowAndSalvageTables(fx);
+      checks += verifyPerTableLiveNextFloor(fx);
+      checks += assertCrossTableUidOccupancy(fx);
+    }
+    checks += verifyMinimalDbWithoutOptionalTables();
+    return checks;
+  }
+
+  private static int scenarioFSalvageOccupiedAndMerchantSaleFloor() throws Exception {
     int checks = 0;
     try (var fx = new ShopFixture(false)) {
       require(!StockIdentity.table(fx.observer, "economy_auction_escrow"),
@@ -283,6 +295,76 @@ public final class InventorySerialAllocationRegression {
       checks += 1;
     }
     return checks;
+  }
+
+  private static void createCrossTableEscrowAndSalvageTables(ShopFixture fx) throws SQLException {
+    fx.exec("CREATE TABLE mail_attachments(attach_id INTEGER PRIMARY KEY AUTOINCREMENT, item_uid INTEGER NOT NULL, state TEXT NOT NULL)");
+    fx.exec("CREATE TABLE trade_escrow_items(escrow_id INTEGER PRIMARY KEY AUTOINCREMENT, item_uid INTEGER NOT NULL, state TEXT NOT NULL)");
+    fx.exec("CREATE TABLE auction_listings(listing_id INTEGER PRIMARY KEY AUTOINCREMENT, item_uid INTEGER NOT NULL, status TEXT NOT NULL)");
+    fx.exec("CREATE TABLE p14_salvage_recovery(ticket INTEGER PRIMARY KEY AUTOINCREMENT, item_serial INTEGER NOT NULL, item_serial_hi INTEGER)");
+  }
+
+  private static int verifyPerTableLiveNextFloor(ShopFixture fx) throws Exception {
+    fx.exec("INSERT INTO mail_attachments(item_uid,state) VALUES(7001,'HELD'),(7000,'CLAIMED'),(?, 'HELD')", (1L << 32) | MAX_LOW);
+    require(allocateSerial(fx) == 7002L, "mail_attachments must advance floor to 7002 without high-word overflow");
+    fx.exec("INSERT INTO trade_escrow_items(item_uid,state) VALUES(7102,'HELD'),(7100,'SETTLED')");
+    require(allocateSerial(fx) == 7103L, "trade_escrow_items must advance floor to 7103");
+    fx.exec("INSERT INTO auction_listings(item_uid,status) VALUES(7203,'ACTIVE'),(7200,'CANCELLED')");
+    require(allocateSerial(fx) == 7204L, "auction_listings must advance floor to 7204");
+    fx.exec("INSERT INTO p14_salvage_recovery(item_serial,item_serial_hi) VALUES(7304,0),(?,2)", MAX_LOW);
+    require(allocateSerial(fx) == 7305L, "p14_salvage_recovery must advance floor to 7305");
+    fx.exec("""
+        INSERT INTO track2_merchant_sale(owner,vendor,sold_for,original_instance,was_full,
+          original_tab,original_slot,item_id,item_row_id,serial_lo,serial_hi,grade,durability,
+          enhance_level,amount,option_choice,expire_time,created_at,misses)
+        VALUES(2,?,100,91001,1,3,5,'Material_Accessory_01',1,7405,0,'MIDDLE',80.25,0,1,NULL,NULL,0,0),
+              (2,?,100,91002,0,3,6,'Material_Accessory_01',1,7999,0,'MIDDLE',80.25,0,1,NULL,NULL,0,0)
+        """, VENDOR, VENDOR);
+    require(allocateSerial(fx) == 7406L, "track2_merchant_sale was_full=1 must advance floor to 7406 (ignoring was_full=0)");
+    return 5;
+  }
+
+  private static long allocateSerial(ShopFixture fx) throws Exception {
+    try (var tx = new WriteTxn(fx.observer)) {
+      long serial = InventorySerialAllocator.nextLowSerial(fx.observer);
+      tx.commit();
+      return serial;
+    }
+  }
+
+  private static int assertCrossTableUidOccupancy(ShopFixture fx) throws SQLException {
+    require(InventorySerialAllocator.isUidOccupied(fx.observer, 0L, 7001L), "mail_attachments HELD UID must be occupied");
+    require(InventorySerialAllocator.isUidOccupied(fx.observer, 0L, 7102L), "trade_escrow_items HELD UID must be occupied");
+    require(InventorySerialAllocator.isUidOccupied(fx.observer, 0L, 7203L), "auction_listings ACTIVE UID must be occupied");
+    require(InventorySerialAllocator.isUidOccupied(fx.observer, 0L, 7304L), "p14_salvage_recovery UID must be occupied");
+    require(InventorySerialAllocator.isUidOccupied(fx.observer, 0L, 7405L), "track2_merchant_sale full UID must be occupied");
+    require(InventorySerialAllocator.isUidOccupied(fx.observer, 1L, MAX_LOW), "high-word mail HELD UID must be occupied");
+    require(InventorySerialAllocator.isUidOccupied(fx.observer, 2L, MAX_LOW), "high-word salvage UID must be occupied");
+    require(!InventorySerialAllocator.isUidOccupied(fx.observer, 0L, 7000L), "CLAIMED mail UID must not be occupied");
+    require(!InventorySerialAllocator.isUidOccupied(fx.observer, 0L, 7100L), "SETTLED trade UID must not be occupied");
+    require(!InventorySerialAllocator.isUidOccupied(fx.observer, 0L, 7200L), "CANCELLED auction UID must not be occupied");
+    require(!InventorySerialAllocator.isUidOccupied(fx.observer, 0L, 7999L), "partial merchant sale UID must not be occupied");
+    require(!InventorySerialAllocator.isUidOccupied(fx.observer, 0L, 8000L), "unused UID must not be occupied");
+    return 12;
+  }
+
+  private static int verifyMinimalDbWithoutOptionalTables() throws Exception {
+    Path dir = Files.createTempDirectory("serial-minimal-");
+    try (Database db = new Database(dir.resolve("minimal.db").toString(), SoloBalance.from(new Properties()));
+        Connection conn = db.open()) {
+      require(!StockIdentity.table(conn, "mail_attachments")
+          && !StockIdentity.table(conn, "trade_escrow_items")
+          && !StockIdentity.table(conn, "auction_listings")
+          && !StockIdentity.table(conn, "p14_salvage_recovery")
+          && !StockIdentity.table(conn, "track2_merchant_sale"), "minimal db must lack optional tables");
+      try (var tx = new WriteTxn(conn)) {
+        long first = InventorySerialAllocator.nextLowSerial(conn);
+        require(first == 1L, "minimal db first serial must be 1, got " + first);
+        require(!InventorySerialAllocator.isUidOccupied(conn, 0L, 1L), "minimal db uid 1 must not be occupied");
+        tx.commit();
+      }
+      return 3;
+    }
   }
 
   private static Packet buyPacket(int npcSerial, int offerId, int qty) {

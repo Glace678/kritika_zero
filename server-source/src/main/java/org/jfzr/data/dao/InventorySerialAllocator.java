@@ -32,18 +32,41 @@ public final class InventorySerialAllocator {
       """;
   private static final String MAX_AUCTION = """
       SELECT COALESCE(MAX(item_uid), 0) FROM economy_auction_escrow
-      WHERE item_uid BETWEEN 1 AND 4294967295
+      WHERE item_uid BETWEEN 0 AND 4294967295
+      """;
+  private static final String MAX_MAIL_ATTACHMENTS = """
+      SELECT COALESCE(MAX(item_uid), 0) FROM mail_attachments
+      WHERE item_uid BETWEEN 0 AND 4294967295
+      """;
+  private static final String MAX_TRADE_ESCROW = """
+      SELECT COALESCE(MAX(item_uid), 0) FROM trade_escrow_items
+      WHERE item_uid BETWEEN 0 AND 4294967295
+      """;
+  private static final String MAX_AUCTION_LISTINGS = """
+      SELECT COALESCE(MAX(item_uid), 0) FROM auction_listings
+      WHERE item_uid BETWEEN 0 AND 4294967295
       """;
   private static final String MAX_MERCHANT_SALE = """
       SELECT COALESCE(MAX(serial_lo), 0) FROM track2_merchant_sale
       WHERE was_full = 1 AND COALESCE(serial_hi, 0) = 0
+        AND serial_lo BETWEEN 0 AND 4294967295
       """;
   private static final String INVENTORY_UID_EXISTS_SQL =
       "SELECT EXISTS(SELECT 1 FROM character_inventory WHERE COALESCE(item_serial_hi,0)=? AND item_serial=?)";
   private static final String SALVAGE_UID_EXISTS_SQL =
       "SELECT EXISTS(SELECT 1 FROM p14_salvage_recovery WHERE COALESCE(item_serial_hi,0)=? AND item_serial=?)";
+  private static final String MERCHANT_SALE_UID_EXISTS_SQL =
+      "SELECT EXISTS(SELECT 1 FROM track2_merchant_sale WHERE was_full=1 AND COALESCE(serial_hi,0)=? AND serial_lo=?)";
+  private static final String MERCHANT_SALE_UID_EXISTS_EXCLUDING_SQL =
+      "SELECT EXISTS(SELECT 1 FROM track2_merchant_sale WHERE was_full=1 AND COALESCE(serial_hi,0)=? AND serial_lo=? AND id<>?)";
   private static final String ESCROW_UID_EXISTS_SQL =
       "SELECT EXISTS(SELECT 1 FROM economy_auction_escrow WHERE item_uid=?)";
+  private static final String MAIL_ATTACHMENT_UID_EXISTS_SQL =
+      "SELECT EXISTS(SELECT 1 FROM mail_attachments WHERE state='HELD' AND item_uid=?)";
+  private static final String TRADE_ESCROW_UID_EXISTS_SQL =
+      "SELECT EXISTS(SELECT 1 FROM trade_escrow_items WHERE state='HELD' AND item_uid=?)";
+  private static final String AUCTION_LISTING_UID_EXISTS_SQL =
+      "SELECT EXISTS(SELECT 1 FROM auction_listings WHERE status='ACTIVE' AND item_uid=?)";
 
   private InventorySerialAllocator() {}
 
@@ -86,19 +109,30 @@ public final class InventorySerialAllocator {
 
   public static boolean isUidOccupied(Connection connection, long serialHi, long serialLo)
       throws SQLException {
-    if (existsInSerialTable(connection, INVENTORY_UID_EXISTS_SQL, serialHi, serialLo)) {
-      return true;
-    }
-    if (StockIdentity.table(connection, "economy_auction_escrow")
-        && existsInEscrow(connection, serialHi, serialLo)) {
-      return true;
-    }
-    return StockIdentity.table(connection, "p14_salvage_recovery")
-        && existsInSerialTable(connection, SALVAGE_UID_EXISTS_SQL, serialHi, serialLo);
+    return isUidOccupied(connection, serialHi, serialLo, -1L);
   }
 
-  private static boolean existsInSerialTable(
-      Connection connection, String sql, long serialHi, long serialLo) throws SQLException {
+  public static boolean isUidOccupied(
+      Connection connection, long serialHi, long serialLo, long excludeMerchantSaleId)
+      throws SQLException {
+    if (existsByPair(connection, "character_inventory", INVENTORY_UID_EXISTS_SQL, serialHi, serialLo)
+        || existsByPair(connection, "p14_salvage_recovery", SALVAGE_UID_EXISTS_SQL, serialHi, serialLo)
+        || existsInMerchantSale(connection, serialHi, serialLo, excludeMerchantSaleId)) {
+      return true;
+    }
+    long uid = (serialHi << 32) | (serialLo & MAX_LOW_SERIAL);
+    return existsByUid(connection, "economy_auction_escrow", ESCROW_UID_EXISTS_SQL, uid)
+        || existsByUid(connection, "mail_attachments", MAIL_ATTACHMENT_UID_EXISTS_SQL, uid)
+        || existsByUid(connection, "trade_escrow_items", TRADE_ESCROW_UID_EXISTS_SQL, uid)
+        || existsByUid(connection, "auction_listings", AUCTION_LISTING_UID_EXISTS_SQL, uid);
+  }
+
+  private static boolean existsByPair(
+      Connection connection, String table, String sql, long serialHi, long serialLo)
+      throws SQLException {
+    if (!StockIdentity.table(connection, table)) {
+      return false;
+    }
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setLong(1, serialHi);
       statement.setLong(2, serialLo);
@@ -108,10 +142,32 @@ public final class InventorySerialAllocator {
     }
   }
 
-  private static boolean existsInEscrow(Connection connection, long serialHi, long serialLo)
+  private static boolean existsInMerchantSale(
+      Connection connection, long serialHi, long serialLo, long excludeMerchantSaleId)
       throws SQLException {
-    long uid = (serialHi << 32) | (serialLo & MAX_LOW_SERIAL);
-    try (PreparedStatement statement = connection.prepareStatement(ESCROW_UID_EXISTS_SQL)) {
+    if (!StockIdentity.table(connection, "track2_merchant_sale")) {
+      return false;
+    }
+    boolean exclude = excludeMerchantSaleId > 0L;
+    String sql = exclude ? MERCHANT_SALE_UID_EXISTS_EXCLUDING_SQL : MERCHANT_SALE_UID_EXISTS_SQL;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, serialHi);
+      statement.setLong(2, serialLo);
+      if (exclude) {
+        statement.setLong(3, excludeMerchantSaleId);
+      }
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next() && rows.getInt(1) != 0;
+      }
+    }
+  }
+
+  private static boolean existsByUid(Connection connection, String table, String sql, long uid)
+      throws SQLException {
+    if (!StockIdentity.table(connection, table)) {
+      return false;
+    }
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setLong(1, uid);
       try (ResultSet rows = statement.executeQuery()) {
         return rows.next() && rows.getInt(1) != 0;
@@ -132,22 +188,25 @@ public final class InventorySerialAllocator {
 
   private static long computeLiveNext(Connection connection) throws SQLException {
     long maxExisting = 0L;
-    if (StockIdentity.table(connection, "character_inventory")) {
-      maxExisting = Math.max(maxExisting, queryMax(connection, MAX_INVENTORY));
-    }
-    if (StockIdentity.table(connection, "p14_salvage_recovery")) {
-      maxExisting = Math.max(maxExisting, queryMax(connection, MAX_SALVAGE));
-    }
-    if (StockIdentity.table(connection, "economy_auction_escrow")) {
-      maxExisting = Math.max(maxExisting, queryMax(connection, MAX_AUCTION));
-    }
-    if (StockIdentity.table(connection, "track2_merchant_sale")) {
-      maxExisting = Math.max(maxExisting, queryMax(connection, MAX_MERCHANT_SALE));
-    }
+    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "character_inventory", MAX_INVENTORY));
+    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "p14_salvage_recovery", MAX_SALVAGE));
+    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "economy_auction_escrow", MAX_AUCTION));
+    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "mail_attachments", MAX_MAIL_ATTACHMENTS));
+    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "trade_escrow_items", MAX_TRADE_ESCROW));
+    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "auction_listings", MAX_AUCTION_LISTINGS));
+    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "track2_merchant_sale", MAX_MERCHANT_SALE));
     if (maxExisting < 0L || maxExisting >= MAX_LOW_SERIAL) {
       return MAX_LOW_SERIAL + 1L;
     }
     return maxExisting + 1L;
+  }
+
+  private static long maxIfTableExists(Connection connection, String table, String sql)
+      throws SQLException {
+    if (!StockIdentity.table(connection, table)) {
+      return 0L;
+    }
+    return queryMax(connection, sql);
   }
 
   private static long queryMax(Connection connection, String sql) throws SQLException {
