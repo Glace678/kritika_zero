@@ -411,6 +411,7 @@ public final class LoopG11CashExchangeClosureRegression {
       Session seller = makeSession(201, 1L, "Seller");
       Session buyer = makeSession(202, 2L, "BuyerA");
 
+      long sellerGoldInitial = wallet(db, 201)[0];
       Map<String, Object> reg = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
           new PacketWriter().u32(1000).u32(100).u32(1).toByteArray());
       long orderId = ((Number) reg.get("CashExchangeSerial")).longValue();
@@ -433,20 +434,68 @@ public final class LoopG11CashExchangeClosureRegression {
       check(buyerAfter[0] == buyerBefore[0] && buyerAfter[1] == buyerBefore[1],
           "buyer wallet unchanged after soft-deleted seller buy rejection");
 
-      // (a) Expiry sweep triggers CashEscrow.forfeitOrphan with no mail and no wallet credit
+      // (a) Expiry sweep delivers CASH_EXCHANGE refund mail for soft-deleted grace-period seller
+      long orphanBefore = queryLong(db,
+          "SELECT COALESCE(balance, 0) FROM economy_system_account"
+              + " WHERE account='system:orphan_escrow' AND asset='GOLD'");
       long futureMs = System.currentTimeMillis() + 100_000_000L;
       int swept = P12EconomyService.expireCashExchangeOrders(dao, futureMs);
       check(swept == 1, "expired soft-deleted seller order swept");
-      check(wallet(db, 201)[0] == sellerGoldBefore, "soft-deleted seller gold unchanged after expiry");
-      check(queryLong(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='track2_mail'") == 0L
-          || queryLong(db, "SELECT COUNT(*) FROM track2_mail WHERE owner=201") == 0L,
-          "no mail delivered to soft-deleted seller on expiry");
+      check("EXPIRED".equals(queryString(db,
+          "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", orderId)),
+          "soft-deleted seller order marked EXPIRED");
+      check("EXPIRED".equals(queryString(db,
+          "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", orderId)),
+          "soft-deleted seller meta marked EXPIRED");
+      check(wallet(db, 201)[0] == sellerGoldBefore, "soft-deleted seller gold frozen until mail claim");
       check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_escrow WHERE order_id=?", orderId) == 0L,
-          "escrow cleared after orphan forfeiture");
+          "escrow cleared after soft-deleted seller expiry mail refund");
+      long orphanAfterSoftDel = queryLong(db,
+          "SELECT COALESCE(balance, 0) FROM economy_system_account"
+              + " WHERE account='system:orphan_escrow' AND asset='GOLD'");
+      check(orphanAfterSoftDel == orphanBefore,
+          "system:orphan_escrow unchanged for soft-deleted seller expiry");
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM track2_mail WHERE owner=201 AND gold=1000 AND claimed=0 AND deleted=0") == 1L,
+          "track2_mail created 1 unclaimed 1000-gold refund mail for soft-deleted seller");
+      long mailId = queryLong(db,
+          "SELECT mail_id FROM p4_mail_delivery WHERE owner=201 AND source_key=?",
+          "cash_exchange:expire:" + orderId);
+      check(mailId > 0L, "p4_mail_delivery recorded idempotent cash_exchange:expire source_key");
+      String mailAcct = "escrow:mail:201:" + mailId;
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM economy_double_entry_journal"
+              + " WHERE source_account=? AND sink_account=? AND asset_type='GOLD' AND delta_amount=1000",
+          "exchange:" + orderId, mailAcct) == 1L,
+          "ledger recorded exchange:<orderId> -> escrow:mail:201:<mailId> GOLD transfer");
+      assertLedgerBalanced(db, "double-entry journal balanced after soft-deleted seller expiry mail refund");
+
+      // Restore character within grace period and claim refund mail -> zero gold lost
+      exec(db, "UPDATE game_character SET delete_at=NULL WHERE id=201");
+      new MailService(db).claim(201L, mailId);
+      check(wallet(db, 201)[0] == sellerGoldInitial,
+          "restored seller wallet matches pre-escrow total after claiming refund mail");
+      check(accountGoldNet(db, mailAcct) == 0L,
+          "escrow:mail:201:<mailId> net zeroed after restored seller claims mail");
+      assertLedgerBalanced(db, "double-entry journal balanced after restored seller claims refund mail");
+
+      // (c) Hard-deleted seller (row removed from game_character) still triggers CashEscrow.forfeitOrphan
+      Session hardDelSeller = makeSession(203, 3L, "BuyerB");
+      Map<String, Object> regHard = dispatch(db, hardDelSeller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+          new PacketWriter().u32(1000).u32(100).u32(1).toByteArray());
+      long hardOrderId = ((Number) regHard.get("CashExchangeSerial")).longValue();
+      check(hardOrderId > 0L, "order created before seller hard-delete");
+      exec(db, "DELETE FROM game_character WHERE id=203");
+      int sweptHard = P12EconomyService.expireCashExchangeOrders(dao, futureMs);
+      check(sweptHard == 1, "expired hard-deleted seller order swept");
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_escrow WHERE order_id=?", hardOrderId) == 0L,
+          "escrow cleared after hard-deleted seller orphan forfeiture");
+      check(queryLong(db, "SELECT COUNT(*) FROM track2_mail WHERE owner=203") == 0L,
+          "no refund mail delivered for hard-deleted seller");
       check(queryLong(db,
           "SELECT balance FROM economy_system_account WHERE account='system:orphan_escrow' AND asset='GOLD'")
-          == 1000L, "system:orphan_escrow credited 1000 GOLD for soft-deleted seller");
-      assertLedgerBalanced(db, "double-entry journal balanced after soft-deleted seller orphan forfeiture");
+          == orphanBefore + 1000L, "system:orphan_escrow credited 1000 GOLD for hard-deleted seller");
+      assertLedgerBalanced(db, "double-entry journal balanced after hard-deleted seller orphan forfeiture");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
       P12EconomyService.clearArbitrageCache(db);
