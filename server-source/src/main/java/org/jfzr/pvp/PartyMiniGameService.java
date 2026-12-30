@@ -13,9 +13,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.protocol.OpcodeHash;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 
 public final class PartyMiniGameService {
@@ -23,6 +29,10 @@ public final class PartyMiniGameService {
   public static final int DEFAULT_TIME_LIMIT_SEC = 180;
   public static final int MIN_PLAYERS = 2;
   public static final int MAX_PLAYERS = 4;
+  public static final int MIN_MODE_TYPE = 1;
+  public static final int MAX_MODE_TYPE = 1000;
+  public static final int RANK_ENTRY_TYPE16 =
+      OpcodeHash.hash16("Apple::Protocol::FromServer::PartyMiniGameSystem::EndEventStage::RankInfo");
   public static final int OP_START = 0x029F;
   public static final int OP_ACTION = 0x63BE;
   public static final int OP_GOAL_EVENT_STAGE = 0x7391;
@@ -34,6 +44,9 @@ public final class PartyMiniGameService {
   public static final Set<Integer> SUPPORTED_OPCODES = Set.of(
       OP_START, OP_ACTION, OP_GOAL_EVENT_STAGE, OP_AUTO_MATCHING,
       OP_READY, OP_SELECT_MODE, OP_END_EVENT_STAGE);
+
+  private static final ConcurrentHashMap<Long, ConcurrentHashMap<Integer, Integer>>
+      MATCH_PLAYER_SERIALS = new ConcurrentHashMap<>();
 
   private static final String[] SCHEMA_DDL = {
     "CREATE TABLE IF NOT EXISTS minigame_match (match_id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -59,6 +72,9 @@ public final class PartyMiniGameService {
 
   private PartyMiniGameService() {}
 
+  public record StartMatchResult(
+      boolean started, long matchId, int firstActorId, int firstPlayerIndex, int boardIndex) {}
+
   public record ActionResult(
       long matchId, int turnNumber, int diceRoll, int prevPos, int newPos,
       int deltaScore, int totalScore, int timeOverCount, int nextActorId) {}
@@ -67,6 +83,46 @@ public final class PartyMiniGameService {
       int rank, int characterId, String playerName, int score, long lapTimeMs, long rewardGold) {}
 
   public record EndStageResult(long matchId, boolean newlySettled, List<PlayerFinalRow> rankings) {}
+
+  public static int resolvePlayerSerial(long matchId, int characterId) {
+    if (matchId <= 0L || characterId <= 0) {
+      return characterId;
+    }
+    ConcurrentHashMap<Integer, Integer> roomSerials = MATCH_PLAYER_SERIALS.get(matchId);
+    if (roomSerials == null) {
+      return characterId;
+    }
+    return roomSerials.getOrDefault(characterId, characterId);
+  }
+
+  private static void registerPlayerSerial(long matchId, int characterId, Session session) {
+    if (matchId <= 0L || characterId <= 0 || session == null) {
+      return;
+    }
+    int serial = session.playerSerial();
+    if (serial > 0) {
+      MATCH_PLAYER_SERIALS
+          .computeIfAbsent(matchId, ignored -> new ConcurrentHashMap<>())
+          .put(characterId, serial);
+    }
+  }
+
+  private static void unregisterPlayerSerial(long matchId, int characterId, boolean closeMatch) {
+    if (matchId <= 0L) {
+      return;
+    }
+    if (closeMatch) {
+      MATCH_PLAYER_SERIALS.remove(matchId);
+      return;
+    }
+    ConcurrentHashMap<Integer, Integer> roomSerials = MATCH_PLAYER_SERIALS.get(matchId);
+    if (roomSerials != null) {
+      roomSerials.remove(characterId);
+      if (roomSerials.isEmpty()) {
+        MATCH_PLAYER_SERIALS.remove(matchId, roomSerials);
+      }
+    }
+  }
 
   public static boolean supports(int opcode) {
     return SUPPORTED_OPCODES.contains(opcode);
@@ -181,51 +237,59 @@ public final class PartyMiniGameService {
   }
 
   public static boolean startMatch(P12WaveStateDao dao, long matchId, int actorId, long nowMillis) {
+    return startMatchDetailed(dao, matchId, actorId, nowMillis).started();
+  }
+
+  public static StartMatchResult startMatchDetailed(
+      P12WaveStateDao dao, long matchId, int actorId, long nowMillis) {
     if (dao == null || matchId <= 0L || actorId <= 0) {
-      return false;
+      return new StartMatchResult(false, matchId, 0, 0, 0);
     }
     return dao.runAtomic(true, conn -> startMatchAtomic(conn, matchId, actorId, nowMillis));
   }
 
-  private static boolean startMatchAtomic(
+  private static StartMatchResult startMatchAtomic(
       Connection conn, long matchId, int actorId, long nowMillis) throws SQLException {
     ensureSchema(conn);
+    int boardIndex = 1;
     try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT state, host_id FROM minigame_match WHERE match_id=?")) {
+        "SELECT state, host_id, board_index FROM minigame_match WHERE match_id=?")) {
       ps.setLong(1, matchId);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next() || !"LOBBY".equals(rs.getString(1)) || rs.getInt(2) != actorId) {
-          return false;
+          return new StartMatchResult(false, matchId, 0, 0, 0);
         }
+        boardIndex = rs.getInt(3);
       }
     }
-    int firstActorId = 0;
-    int playerCount = 0;
+    List<Integer> orderedIds = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(
         "SELECT character_id, is_ready FROM minigame_player WHERE match_id=? ORDER BY character_id ASC")) {
       ps.setLong(1, matchId);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           if (rs.getInt(2) == 0) {
-            return false;
+            return new StartMatchResult(false, matchId, 0, 0, 0);
           }
-          if (firstActorId == 0) {
-            firstActorId = rs.getInt(1);
-          }
-          playerCount++;
+          orderedIds.add(rs.getInt(1));
         }
       }
     }
-    if (playerCount < MIN_PLAYERS) {
-      return false;
+    if (orderedIds.size() < MIN_PLAYERS) {
+      return new StartMatchResult(false, matchId, 0, 0, 0);
     }
+    int firstActorId = orderedIds.getFirst();
+    int firstPlayerIndex = orderedIds.indexOf(firstActorId);
     try (PreparedStatement ps = conn.prepareStatement(
         "UPDATE minigame_match SET state='PLAYING', active_actor_id=?, started_at=?, current_turn=0 "
             + "WHERE match_id=? AND state='LOBBY'")) {
       ps.setInt(1, firstActorId);
       ps.setLong(2, nowMillis);
       ps.setLong(3, matchId);
-      return ps.executeUpdate() == 1;
+      if (ps.executeUpdate() != 1) {
+        return new StartMatchResult(false, matchId, 0, 0, 0);
+      }
+      return new StartMatchResult(true, matchId, firstActorId, firstPlayerIndex, boardIndex);
     }
   }
 
@@ -568,10 +632,12 @@ public final class PartyMiniGameService {
     int op = packet.opcode();
     long now = System.currentTimeMillis();
     String name = session != null && session.account() != null ? session.account() : "";
-    int serial = session != null ? session.playerSerial() : characterId;
+    int serial = session != null && session.playerSerial() > 0
+        ? session.playerSerial()
+        : characterId;
     overrides.put("ActorSerial", serial);
     try {
-      dispatchPacket(dao, characterId, name, serial, op, now, overrides);
+      dispatchPacket(dao, characterId, session, name, op, packet.body(), now, overrides);
       overrides.put("Result", 0);
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", 1);
@@ -582,16 +648,22 @@ public final class PartyMiniGameService {
   }
 
   private static void dispatchPacket(
-      P12WaveStateDao dao, int characterId, String name, int serial, int op, long now,
-      Map<String, Object> overrides) {
+      P12WaveStateDao dao, int characterId, Session session, String name, int op,
+      byte[] body, long now, Map<String, Object> overrides) {
     if (op == OP_AUTO_MATCHING) {
-      if (autoMatch(dao, characterId, name, 1) <= 0L) {
+      int modeType = decodeModeType(body, "AutoMatching");
+      long matchedId = autoMatch(dao, characterId, name, modeType);
+      if (matchedId <= 0L) {
         throw new BusinessRejectionException("Auto match failed: " + characterId);
       }
+      registerPlayerSerial(matchedId, characterId, session);
       return;
     }
     if (op == OP_END_EVENT_STAGE) {
-      endActiveEventStage(dao, characterId, now);
+      validateEndEventStageBody(body);
+      EndStageResult result = endActiveEventStage(dao, characterId, now);
+      registerPlayerSerial(result.matchId(), characterId, session);
+      overrides.put("Rank", encodeRankPayload(result.matchId(), result.rankings()));
       overrides.put("IsFinalSector", true);
       return;
     }
@@ -599,34 +671,168 @@ public final class PartyMiniGameService {
     if (matchId <= 0L) {
       throw new BusinessRejectionException("No active minigame match: " + characterId);
     }
+    registerPlayerSerial(matchId, characterId, session);
+    dispatchActiveMatchPacket(dao, matchId, characterId, op, body, now, overrides);
+  }
+
+  private static void dispatchActiveMatchPacket(
+      P12WaveStateDao dao, long matchId, int characterId, int op,
+      byte[] body, long now, Map<String, Object> overrides) {
     if (op == OP_START) {
-      if (!startMatch(dao, matchId, characterId, now)) {
+      validateStartBody(body);
+      StartMatchResult started = startMatchDetailed(dao, matchId, characterId, now);
+      if (!started.started()) {
         throw new BusinessRejectionException("Start minigame rejected: " + matchId);
       }
-      overrides.put("FirstPlayerIndex", 0L);
-      overrides.put("MarbleBoardIndex", 1L);
+      overrides.put("FirstPlayerIndex", (long) started.firstPlayerIndex());
+      overrides.put("MarbleBoardIndex", (long) started.boardIndex());
+      overrides.put("ActorSerial", resolvePlayerSerial(matchId, started.firstActorId()));
     } else if (op == OP_READY) {
-      if (!setReady(dao, matchId, characterId, true)) {
+      boolean isReady = decodeReadyFlag(body);
+      if (!setReady(dao, matchId, characterId, isReady)) {
         throw new BusinessRejectionException("Ready rejected: " + matchId);
       }
-      overrides.put("IsReady", true);
+      overrides.put("IsReady", isReady);
     } else if (op == OP_SELECT_MODE) {
-      if (!selectMode(dao, matchId, characterId, 1)) {
+      int modeType = decodeModeType(body, "SelectMode");
+      if (!selectMode(dao, matchId, characterId, modeType)) {
         throw new BusinessRejectionException("Select mode rejected: " + matchId);
       }
-      overrides.put("Type", 1);
+      List<Integer> memberIds = loadOrderedMatchPlayers(dao, matchId);
+      overrides.put("Type", modeType);
+      overrides.put("PlayerSerialList", encodePlayerSerialList(matchId, memberIds));
     } else if (op == OP_ACTION) {
+      validateActionBody(body);
       ActionResult res = performAction(dao, matchId, characterId, 0, now);
       overrides.put("TotalTurnCount", (long) res.turnNumber());
       overrides.put("DiceNumber", (long) res.diceRoll());
       overrides.put("NewPosition", (long) res.newPos());
       overrides.put("TimeOverCount", (long) res.timeOverCount());
-      overrides.put("NextActorSerial", res.nextActorId());
+      overrides.put("NextActorSerial", resolvePlayerSerial(matchId, res.nextActorId()));
     } else if (op == OP_GOAL_EVENT_STAGE) {
+      validateGoalEventStageBody(body);
       long lapMs = goalEventStage(dao, matchId, characterId, now);
-      overrides.put("PlayerSerial", serial);
+      overrides.put("PlayerSerial", resolvePlayerSerial(matchId, characterId));
       overrides.put("LapTime", lapMs / 1000.0f);
     }
+  }
+
+  private static int decodeModeType(byte[] body, String opName) {
+    if (body == null || body.length == 0) {
+      return MIN_MODE_TYPE;
+    }
+    if (body.length != 4) {
+      throw new BusinessRejectionException(opName + " invalid payload length: " + body.length);
+    }
+    int modeType = (int) new PacketReader(body).u32();
+    if (modeType < MIN_MODE_TYPE || modeType > MAX_MODE_TYPE) {
+      throw new BusinessRejectionException(opName + " modeType out of range: " + modeType);
+    }
+    return modeType;
+  }
+
+  private static boolean decodeReadyFlag(byte[] body) {
+    if (body == null || body.length == 0) {
+      return true;
+    }
+    if (body.length != 1) {
+      throw new BusinessRejectionException("Ready invalid payload length: " + body.length);
+    }
+    int raw = new PacketReader(body).u8();
+    if (raw > 1) {
+      throw new BusinessRejectionException("Ready invalid bool byte: " + raw);
+    }
+    return raw == 1;
+  }
+
+  private static void validateActionBody(byte[] body) {
+    if (body == null || body.length == 0) {
+      return;
+    }
+    if (body.length != 4) {
+      throw new BusinessRejectionException("Action invalid payload length: " + body.length);
+    }
+    int actionParam = (int) new PacketReader(body).u32();
+    if (actionParam < 0) {
+      throw new BusinessRejectionException("Action invalid parameter: " + actionParam);
+    }
+  }
+
+  private static void validateStartBody(byte[] body) {
+    if (body == null || body.length == 0) {
+      return;
+    }
+    if (body.length != 4) {
+      throw new BusinessRejectionException("Start invalid payload length: " + body.length);
+    }
+    int startParam = (int) new PacketReader(body).u32();
+    if (startParam < 0) {
+      throw new BusinessRejectionException("Start invalid parameter: " + startParam);
+    }
+  }
+
+  private static void validateGoalEventStageBody(byte[] body) {
+    if (body == null || body.length == 0) {
+      return;
+    }
+    if (body.length != 4) {
+      throw new BusinessRejectionException("GoalEventStage invalid payload length: " + body.length);
+    }
+    float reportedLap = Float.intBitsToFloat((int) new PacketReader(body).u32());
+    if (!Float.isFinite(reportedLap) || reportedLap < 0.0f) {
+      throw new BusinessRejectionException("GoalEventStage invalid lap payload");
+    }
+  }
+
+  private static void validateEndEventStageBody(byte[] body) {
+    if (body == null || body.length == 0) {
+      return;
+    }
+    if (body.length != 1) {
+      throw new BusinessRejectionException("EndEventStage invalid payload length: " + body.length);
+    }
+    int raw = new PacketReader(body).u8();
+    if (raw > 1) {
+      throw new BusinessRejectionException("EndEventStage invalid bool byte: " + raw);
+    }
+  }
+
+  private static List<Integer> loadOrderedMatchPlayers(P12WaveStateDao dao, long matchId) {
+    return dao.runAtomic(false, conn -> {
+      ensureSchema(conn);
+      return loadRemainingPlayerIds(conn, matchId);
+    });
+  }
+
+  private static ContainerPayload encodePlayerSerialList(long matchId, List<Integer> characterIds) {
+    if (characterIds == null || characterIds.isEmpty()) {
+      return ContainerPayload.arrayOf(List.of(), 0);
+    }
+    List<byte[]> items = new ArrayList<>(characterIds.size());
+    for (int charId : characterIds) {
+      items.add(new PacketWriter().u32(resolvePlayerSerial(matchId, charId)).toByteArray());
+    }
+    return ContainerPayload.arrayOf(items, 0);
+  }
+
+  private static ContainerPayload encodeRankPayload(long matchId, List<PlayerFinalRow> rankings) {
+    if (rankings == null || rankings.isEmpty()) {
+      return ContainerPayload.arrayOf(List.of(), 0);
+    }
+    List<byte[]> items = new ArrayList<>(rankings.size());
+    for (PlayerFinalRow row : rankings) {
+      String playerName = row.playerName() == null ? "" : row.playerName();
+      byte[] encoded = new PacketWriter()
+          .u32(row.rank())
+          .u32(resolvePlayerSerial(matchId, row.characterId()))
+          .bytes(RoleListBuilder.wstr(playerName))
+          .u32(row.score())
+          .u64(row.lapTimeMs())
+          .u64(row.rewardGold())
+          .toByteArray();
+      items.add(encoded);
+    }
+    return ContainerPayload.arrayOf(items, RANK_ENTRY_TYPE16);
   }
 
   public static void onDisconnect(P12WaveStateDao dao, int characterId) {
@@ -674,21 +880,29 @@ public final class PartyMiniGameService {
     if ("LOBBY".equals(state)) {
       if (remaining.isEmpty()) {
         closeMatchWithoutReward(conn, matchId, now);
-      } else if (hostId == characterId) {
-        transferLobbyHost(conn, matchId, remaining.getFirst());
+        unregisterPlayerSerial(matchId, characterId, true);
+      } else {
+        unregisterPlayerSerial(matchId, characterId, false);
+        if (hostId == characterId) {
+          transferLobbyHost(conn, matchId, remaining.getFirst());
+        }
       }
       return;
     }
     if ("PLAYING".equals(state)) {
       if (remaining.size() < 2) {
         closeMatchWithoutReward(conn, matchId, now);
-      } else if (activeActorId == characterId) {
-        int nextActor = selectNextActor(remaining, characterId);
-        try (PreparedStatement up = conn.prepareStatement(
-            "UPDATE minigame_match SET active_actor_id=? WHERE match_id=?")) {
-          up.setInt(1, nextActor);
-          up.setLong(2, matchId);
-          up.executeUpdate();
+        unregisterPlayerSerial(matchId, characterId, true);
+      } else {
+        unregisterPlayerSerial(matchId, characterId, false);
+        if (activeActorId == characterId) {
+          int nextActor = selectNextActor(remaining, characterId);
+          try (PreparedStatement up = conn.prepareStatement(
+              "UPDATE minigame_match SET active_actor_id=? WHERE match_id=?")) {
+            up.setInt(1, nextActor);
+            up.setLong(2, matchId);
+            up.executeUpdate();
+          }
         }
       }
     }

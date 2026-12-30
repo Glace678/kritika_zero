@@ -2,6 +2,7 @@
 // 【上游入口与下游输出】使用 java.io.tmpdir 临时库，绝不触碰 ser/data/jfzr.db。
 // 【线程模型与不变量】单 JVM 串行断言每项守恒、幂等、空库零假值与锁定拒入规则。
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增 Phase E1 业务分支后在此补充正向与异常断言。
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -20,6 +21,8 @@ import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.P12RaidQueries;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.pvp.GuildExpeditionService;
 import org.jfzr.pvp.PartyMiniGameService;
@@ -748,6 +751,7 @@ public final class PhaseEPvpRaidRegression {
     check(overflowRoom > 0L && overflowRoom != capRoom, "5th player routed to new lobby");
 
     verifyMiniGameAfkAndAuthGuards(dao);
+    verifyMiniGameWireDecodeArraysAndSerials(dao);
   }
 
   private static void verifyMiniGameAfkAndAuthGuards(P12WaveStateDao dao) throws Exception {
@@ -832,6 +836,246 @@ public final class PhaseEPvpRaidRegression {
         "host can settle after goal");
     check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + goalMatch)),
         "match ENDED after host settlement");
+  }
+
+  private static void verifyMiniGameWireDecodeArraysAndSerials(P12WaveStateDao dao) throws Exception {
+    Session guest = new Session("mg-wire-501", null, null);
+    guest.characterId(501);
+    guest.playerSerial(11);
+    guest.account("Guest501");
+
+    Session host = new Session("mg-wire-502", null, null);
+    host.characterId(502);
+    host.playerSerial(27);
+    host.account("Host502");
+
+    // 1) Malformed payloads rejected without mutating state
+    Map<String, Object> badAuto = sendMiniGame(
+        dao, host, PartyMiniGameService.OP_AUTO_MATCHING, new byte[] {1, 2});
+    check(Integer.valueOf(1).equals(badAuto.get("Result")), "truncated AutoMatching rejected");
+    Map<String, Object> badMode = sendMiniGame(
+        dao, host, PartyMiniGameService.OP_AUTO_MATCHING, new PacketWriter().u32(0).toByteArray());
+    check(Integer.valueOf(1).equals(badMode.get("Result")), "modeType=0 AutoMatching rejected");
+
+    // 2) Host (charId=502, serial=27) creates room with modeType=2; Guest (charId=501, serial=11) joins
+    byte[] mode2Body = new PacketWriter().u32(2).toByteArray();
+    Map<String, Object> autoHostWire = sendMiniGameAndDecode(
+        dao, host, PartyMiniGameService.OP_AUTO_MATCHING, mode2Body);
+    check(((Number) autoHostWire.get("Result")).intValue() == 0, "host AutoMatching modeType=2 ok");
+    Map<String, Object> autoGuestWire = sendMiniGameAndDecode(
+        dao, guest, PartyMiniGameService.OP_AUTO_MATCHING, mode2Body);
+    check(((Number) autoGuestWire.get("Result")).intValue() == 0, "guest AutoMatching modeType=2 ok");
+
+    long matchId = queryLong(dao,
+        "SELECT match_id FROM minigame_match WHERE host_id=502 AND state='LOBBY' ORDER BY match_id DESC LIMIT 1");
+    check(matchId > 0L, "wire match created with host=502");
+    check(queryLong(dao, "SELECT mode_type FROM minigame_match WHERE match_id=" + matchId) == 2L,
+        "AutoMatching persisted mode_type=2");
+    check(PartyMiniGameService.resolvePlayerSerial(matchId, 501) == 11
+        && PartyMiniGameService.resolvePlayerSerial(matchId, 502) == 27,
+        "playerSerial mapping registered for both members");
+
+    // 3) SelectMode with modeType=2 (and test non-host/malformed rejection)
+    Map<String, Object> nonHostSel = sendMiniGame(
+        dao, guest, PartyMiniGameService.OP_SELECT_MODE, new PacketWriter().u32(3).toByteArray());
+    check(Integer.valueOf(1).equals(nonHostSel.get("Result")), "non-host SelectMode rejected");
+    Map<String, Object> badSel = sendMiniGame(
+        dao, host, PartyMiniGameService.OP_SELECT_MODE, new byte[] {2});
+    check(Integer.valueOf(1).equals(badSel.get("Result")), "truncated SelectMode rejected");
+
+    Packet selectModeReply = encodeMiniGameReply(
+        dao, host, PartyMiniGameService.OP_SELECT_MODE, mode2Body);
+    check(queryLong(dao, "SELECT mode_type FROM minigame_match WHERE match_id=" + matchId) == 2L,
+        "SelectMode kept mode_type=2");
+    Map<String, Object> selectDecoded = decodeSelectModeReply(selectModeReply.body());
+    check(((Number) selectDecoded.get("Result")).intValue() == 0, "SelectMode wire Result=0");
+    check(((Number) selectDecoded.get("ActorSerial")).intValue() == 27, "SelectMode wire ActorSerial=27");
+    check(((Number) selectDecoded.get("Type")).intValue() == 2, "SelectMode wire Type=2");
+    check(List.of(11, 27).equals(selectDecoded.get("PlayerSerialList")),
+        "SelectMode wire PlayerSerialList=[11, 27]");
+
+    // 4) Ready(true) -> Ready(false) cancels ready and blocks Start -> Ready(true) allows Start
+    Map<String, Object> badReady = sendMiniGame(
+        dao, guest, PartyMiniGameService.OP_READY, new byte[] {2});
+    check(Integer.valueOf(1).equals(badReady.get("Result")), "invalid bool byte Ready rejected");
+    Map<String, Object> hostReady = sendMiniGameAndDecode(
+        dao, host, PartyMiniGameService.OP_READY, new byte[] {1});
+    check(((Number) hostReady.get("Result")).intValue() == 0
+        && Boolean.TRUE.equals(hostReady.get("IsReady")), "host Ready(true) wire ok");
+    Map<String, Object> guestReadyTrue = sendMiniGameAndDecode(
+        dao, guest, PartyMiniGameService.OP_READY, new byte[] {1});
+    check(Boolean.TRUE.equals(guestReadyTrue.get("IsReady")), "guest Ready(true) wire ok");
+    Map<String, Object> guestReadyFalse = sendMiniGameAndDecode(
+        dao, guest, PartyMiniGameService.OP_READY, new byte[] {0});
+    check(((Number) guestReadyFalse.get("Result")).intValue() == 0
+        && Boolean.FALSE.equals(guestReadyFalse.get("IsReady")), "guest Ready(false) wire ok");
+    check(queryLong(dao,
+        "SELECT is_ready FROM minigame_player WHERE match_id=" + matchId + " AND character_id=501") == 0L,
+        "DB is_ready=0 after Ready(false)");
+    Map<String, Object> blockedStart = sendMiniGameAndDecode(
+        dao, host, PartyMiniGameService.OP_START, new byte[0]);
+    check(((Number) blockedStart.get("Result")).intValue() == 1, "Start rejected while guest unready");
+    Map<String, Object> guestReReady = sendMiniGameAndDecode(
+        dao, guest, PartyMiniGameService.OP_READY, new byte[] {1});
+    check(Boolean.TRUE.equals(guestReReady.get("IsReady")), "guest re-ready wire ok");
+
+    // 5) Set non-default board_index=3 in DB and verify Start wire reply aligns with first actor (501->11)
+    try (Connection conn = dao.database().open(); Statement stmt = conn.createStatement()) {
+      stmt.execute("UPDATE minigame_match SET board_index=3 WHERE match_id=" + matchId);
+    }
+    Map<String, Object> badStart = sendMiniGame(
+        dao, host, PartyMiniGameService.OP_START, new byte[] {1, 2});
+    check(Integer.valueOf(1).equals(badStart.get("Result")), "truncated Start rejected");
+    Map<String, Object> startWire = sendMiniGameAndDecode(
+        dao, host, PartyMiniGameService.OP_START, new byte[0]);
+    check(((Number) startWire.get("Result")).intValue() == 0, "Start wire Result=0");
+    check(((Number) startWire.get("FirstPlayerIndex")).longValue() == 0L,
+        "Start FirstPlayerIndex=0 for charId=501");
+    check(((Number) startWire.get("MarbleBoardIndex")).longValue() == 3L,
+        "Start MarbleBoardIndex matches DB board_index=3");
+    check(((Number) startWire.get("ActorSerial")).intValue() == 11,
+        "Start ActorSerial points to first actor serial=11 (not host 27)");
+    check(queryLong(dao, "SELECT active_actor_id FROM minigame_match WHERE match_id=" + matchId) == 501L,
+        "DB active_actor_id=501");
+
+    // 6) Action wire reply uses scene serials (11 -> 27, never DB id 502) and rejects malformed payloads
+    Map<String, Object> badAction = sendMiniGame(
+        dao, guest, PartyMiniGameService.OP_ACTION, new byte[] {1, 2, 3});
+    check(Integer.valueOf(1).equals(badAction.get("Result")), "truncated Action rejected");
+    Map<String, Object> act1 = sendMiniGameAndDecode(
+        dao, guest, PartyMiniGameService.OP_ACTION, new PacketWriter().u32(0).toByteArray());
+    check(((Number) act1.get("Result")).intValue() == 0, "Action 1 Result=0");
+    check(((Number) act1.get("ActorSerial")).intValue() == 11, "Action 1 ActorSerial=11");
+    check(((Number) act1.get("NextActorSerial")).intValue() == 27,
+        "Action 1 NextActorSerial=27 (not DB charId 502)");
+    long dice1 = ((Number) act1.get("DiceNumber")).longValue();
+    check(dice1 >= 1L && dice1 <= 6L, "Action 1 DiceNumber in 1..6");
+
+    Map<String, Object> act2 = sendMiniGameAndDecode(
+        dao, host, PartyMiniGameService.OP_ACTION, new byte[0]);
+    check(((Number) act2.get("Result")).intValue() == 0, "Action 2 Result=0");
+    check(((Number) act2.get("ActorSerial")).intValue() == 27, "Action 2 ActorSerial=27");
+    check(((Number) act2.get("NextActorSerial")).intValue() == 11,
+        "Action 2 NextActorSerial=11 (not DB charId 501)");
+
+    // 7) Complete a lap for guest (501), report GoalEventStage, then EndEventStage and decode Rank array
+    try (Connection conn = dao.database().open(); Statement stmt = conn.createStatement()) {
+      stmt.execute("UPDATE minigame_player SET laps_completed=1, score=320 WHERE match_id="
+          + matchId + " AND character_id=501");
+      stmt.execute("UPDATE minigame_player SET score=140 WHERE match_id="
+          + matchId + " AND character_id=502");
+    }
+    Map<String, Object> badGoal = sendMiniGame(
+        dao, guest, PartyMiniGameService.OP_GOAL_EVENT_STAGE, new byte[] {1});
+    check(Integer.valueOf(1).equals(badGoal.get("Result")), "truncated GoalEventStage rejected");
+    Map<String, Object> goalWire = sendMiniGameAndDecode(
+        dao, guest, PartyMiniGameService.OP_GOAL_EVENT_STAGE,
+        new PacketWriter().f32(999.0f).toByteArray());
+    check(((Number) goalWire.get("PlayerSerial")).intValue() == 11, "GoalEventStage PlayerSerial=11");
+    check(((Number) goalWire.get("LapTime")).floatValue() > 0.0f
+        && ((Number) goalWire.get("LapTime")).floatValue() < 900.0f,
+        "GoalEventStage uses server-authoritative LapTime");
+
+    Map<String, Object> badEnd = sendMiniGame(
+        dao, host, PartyMiniGameService.OP_END_EVENT_STAGE, new byte[] {1, 2});
+    check(Integer.valueOf(1).equals(badEnd.get("Result")), "oversized EndEventStage rejected");
+    Packet endReply = encodeMiniGameReply(
+        dao, host, PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]);
+    Map<String, Object> endDecoded = decodeEndEventStageReply(endReply.body());
+    check(Boolean.TRUE.equals(endDecoded.get("IsFinalSector")), "EndEventStage IsFinalSector=true");
+    @SuppressWarnings("unchecked")
+    List<Map<String, Object>> ranks = (List<Map<String, Object>>) endDecoded.get("Rank");
+    check(ranks.size() == 2, "EndEventStage Rank array size=2");
+    var expectedEnd = PartyMiniGameService.endEventStage(dao, matchId, System.currentTimeMillis());
+    check(expectedEnd.rankings().size() == 2, "expected rankings size=2");
+    for (int i = 0; i < 2; i++) {
+      var expectedRow = expectedEnd.rankings().get(i);
+      Map<String, Object> wireRow = ranks.get(i);
+      check(((Number) wireRow.get("Rank")).intValue() == expectedRow.rank(), "Rank order " + i);
+      check(((Number) wireRow.get("PlayerSerial")).intValue()
+          == PartyMiniGameService.resolvePlayerSerial(matchId, expectedRow.characterId()),
+          "Rank PlayerSerial " + i);
+      check(((Number) wireRow.get("Score")).intValue() == expectedRow.score(), "Rank Score " + i);
+      check(((Number) wireRow.get("RewardGold")).longValue() == expectedRow.rewardGold(),
+          "Rank RewardGold " + i);
+    }
+    check(((Number) ranks.get(0).get("PlayerSerial")).intValue() == 11
+        && ((Number) ranks.get(1).get("PlayerSerial")).intValue() == 27,
+        "Rank 1 is serial=11 (score=320+) and Rank 2 is serial=27 (score=140)");
+  }
+
+  private static Map<String, Object> sendMiniGame(
+      P12WaveStateDao dao, Session session, int opcode, byte[] body) {
+    Map<String, Object> ov = new LinkedHashMap<>();
+    PartyMiniGameService.handlePacket(dao, session.characterId(), session, new Packet(opcode, body), ov);
+    return ov;
+  }
+
+  private static Packet encodeMiniGameReply(
+      P12WaveStateDao dao, Session session, int opcode, byte[] body) {
+    Map<String, Object> ov = sendMiniGame(dao, session, opcode, body);
+    var route = P12BinaryWireCodec.route(opcode);
+    check(route != null && route.emitsReply(), "route exists for op=0x" + Integer.toHexString(opcode));
+    return P12BinaryWireCodec.encodeReply(route, ov);
+  }
+
+  private static Map<String, Object> sendMiniGameAndDecode(
+      P12WaveStateDao dao, Session session, int opcode, byte[] body) {
+    Packet reply = encodeMiniGameReply(dao, session, opcode, body);
+    return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), reply.body());
+  }
+
+  private static Map<String, Object> decodeSelectModeReply(byte[] body) {
+    var route = P12BinaryWireCodec.route(PartyMiniGameService.OP_SELECT_MODE);
+    PacketReader reader = new PacketReader(body);
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put("Result", (int) reader.u32());
+    out.put("ActorSerial", (int) reader.u32());
+    out.put("Type", (int) reader.u32());
+    var listField = route.fields().get(3);
+    check(reader.u16() == listField.tag16(), "PlayerSerialList tag16");
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "PlayerSerialList ARRAY_TYPE_TAG");
+    int count = (int) reader.u32();
+    List<Integer> serials = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      serials.add((int) reader.u32());
+    }
+    out.put("PlayerSerialList", serials);
+    check(reader.remaining() == 0, "SelectMode reply has no unread trailing bytes");
+    return out;
+  }
+
+  private static Map<String, Object> decodeEndEventStageReply(byte[] body) {
+    var route = P12BinaryWireCodec.route(PartyMiniGameService.OP_END_EVENT_STAGE);
+    PacketReader reader = new PacketReader(body);
+    Map<String, Object> out = new LinkedHashMap<>();
+    var rankField = route.fields().get(0);
+    check(reader.u16() == rankField.tag16(), "Rank tag16");
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "Rank ARRAY_TYPE_TAG");
+    int count = (int) reader.u32();
+    List<Map<String, Object>> ranks = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i), "Rank itemTag16 " + i);
+      check(reader.u16() == PartyMiniGameService.RANK_ENTRY_TYPE16, "Rank RANK_ENTRY_TYPE16 " + i);
+      Map<String, Object> row = new LinkedHashMap<>();
+      row.put("Rank", (int) reader.u32());
+      row.put("PlayerSerial", (int) reader.u32());
+      int codeUnits = reader.u16();
+      byte[] rawStr = reader.bytes(codeUnits * 2);
+      check(codeUnits >= 1 && rawStr[rawStr.length - 1] == 0 && rawStr[rawStr.length - 2] == 0,
+          "Rank PlayerName null-terminated wstring");
+      row.put("PlayerName", new String(rawStr, 0, rawStr.length - 2, StandardCharsets.UTF_16LE));
+      row.put("Score", (int) reader.u32());
+      row.put("LapTimeMs", reader.u64());
+      row.put("RewardGold", reader.u64());
+      ranks.add(row);
+    }
+    out.put("Rank", ranks);
+    int isFinal = reader.u8();
+    check(isFinal <= 1, "IsFinalSector valid bool");
+    out.put("IsFinalSector", isFinal == 1);
+    check(reader.remaining() == 0, "EndEventStage reply has no unread trailing bytes");
+    return out;
   }
 
   private static long queryLong(P12WaveStateDao dao, String sql) throws Exception {
