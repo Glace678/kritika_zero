@@ -48,7 +48,8 @@ final class PackageClaims {
       return reject(tx, "LEVEL_LIMIT");
     }
     PackagePlan plan = tier.recognized() ? tierPlan(tier.item(), opened, picks, pending)
-        : packageItems(rule, character.job(), character.level(), opened, picks, explicitItem != null, pending);
+        : packageItems(rule, character.job(), character.level(), opened, picks, explicitItem != null,
+            pending, keyId -> countKeyInTx(conn, owner, keyId));
     Outcome rejected = rejectInvalidPlan(tx, plan);
     if (rejected != null) {
       return rejected;
@@ -124,12 +125,26 @@ final class PackageClaims {
       }
     }
     for (Entry<String, Integer> req : plan.requiredKeys().entrySet()) {
-      int need = Math.multiplyExact(req.getValue(), openCount);
+      int need;
+      try {
+        need = Math.multiplyExact(req.getValue(), openCount);
+      } catch (ArithmeticException overflow) {
+        return reject(statement, "MISSING_KEY_ITEM");
+      }
       if (RewardInventory.count(conn, owner, req.getKey()) < need) {
         return reject(statement, "MISSING_KEY_ITEM");
       }
       RewardInventory.remove(conn, owner, req.getKey(), need);
     }
     return null;
+  }
+
+  private static int countKeyInTx(Connection conn, long owner, String keyId) {
+    try {
+      long count = RewardInventory.count(conn, owner, keyId);
+      return (int) Math.min(Integer.MAX_VALUE, Math.max(0L, count));
+    } catch (Exception failure) {
+      throw new IllegalStateException("Count package key failed: " + keyId, failure);
+    }
   }
 }
