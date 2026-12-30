@@ -127,10 +127,16 @@ public final class AutoBattleRooms {
 
   private void endBattle(SocialBody body) throws SQLException {
     body.done();
+    RoomSql.PendingReceipt pending = store.findPendingReceipt(actor.characterId());
+    if (pending != null) {
+      claimPendingReceipt(pending);
+      return;
+    }
     RoomSql.Room room = store.current(actor);
     RoomSql.Seat member = room.member(actor);
     if (isPendingState(member.state())) {
-      claimPendingReceipt(room, member);
+      claimPendingReceipt(new RoomSql.PendingReceipt(
+          actor.characterId(), parsePendingBattleId(member.state()), room.number(), member.owner()));
       return;
     }
     require(room.seats().size() == 2, "missing opponent");
@@ -156,6 +162,7 @@ public final class AutoBattleRooms {
     int battleId = store.persistOutcome(room, owner, guest, settled, now, true);
     RoomSql.Seat rival = member.owner() ? guest : owner;
     reset(room, member);
+    store.savePendingReceipt(rival.character(), battleId, room.number(), rival.owner(), now);
     store.update("DELETE FROM p14_auto_card WHERE character_id=?", rival.character());
     store.state(rival.character(), PENDING_PREFIX + battleId);
     boolean ownerWon = settled.winnerId() == owner.character();
@@ -166,10 +173,9 @@ public final class AutoBattleRooms {
     }
   }
 
-  private void claimPendingReceipt(RoomSql.Room room, RoomSql.Seat member) throws SQLException {
+  private void claimPendingReceipt(RoomSql.PendingReceipt pending) throws SQLException {
     ensureBattleSchema(connection);
-    int battleId = parsePendingBattleId(member.state());
-    RoomSql.Receipt receipt = store.loadReceipt(battleId, room.number(), actor.characterId());
+    RoomSql.Receipt receipt = store.loadReceipt(pending.battleId(), pending.roomId(), actor.characterId());
     String winnerName = store.characterName(receipt.winnerId());
     int wonTeamType = receipt.winnerId() == receipt.ownerId() ? 0 : 1;
     putEndReply(receipt.rounds(), wonTeamType, winnerName, actor.characterId() == receipt.ownerId());
@@ -178,7 +184,11 @@ public final class AutoBattleRooms {
     if (actorGold > 0) {
       fields.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
     }
-    reset(room, member);
+    store.deletePendingReceipt(actor.characterId());
+    RoomSql.Room liveRoom = store.findCurrent(actor);
+    if (liveRoom != null && liveRoom.number() == pending.roomId()) {
+      reset(liveRoom, liveRoom.member(actor));
+    }
   }
 
   private void putEndReply(int round, int wonTeamType, String winnerName, boolean isOwner) {
@@ -330,7 +340,7 @@ public final class AutoBattleRooms {
     RoomSql.Seat member = room.member(actor);
     require(room.seats().size() == 2, "missing opponent");
     if (value) {
-      require("WAITING".equals(member.state()) || isPendingState(member.state()),
+      require("WAITING".equals(member.state()) && !store.hasPendingReceipt(member.character()),
           "state already changed");
       store.state(member.character(), "READY");
       store.project(member.character(), room.stage(), "READY");
@@ -349,14 +359,21 @@ public final class AutoBattleRooms {
   private void leave(SocialBody body, boolean kick) throws SQLException {
     String requested = kick ? body.id() : null;
     body.done();
+    if (!kick && store.purgeDeletedOwnerRoomForCharacter(actor.characterId())) {
+      fields.put("Result", 0);
+      return;
+    }
     RoomSql.Room room = store.current(actor);
     RoomSql.Seat member = room.member(actor);
     boolean locked = room.seats().size() == 2
         && (isCombatLocked(room.seats().getFirst().state()) || isCombatLocked(room.guest().state()));
     if (kick) {
-      require(member.owner() && room.guest().name().equals(requested),
+      RoomSql.Seat guest = room.guest();
+      require(member.owner() && guest.name().equals(requested),
           "not the room owner or wrong target");
       require(!locked, "cannot kick after cards locked");
+      require(!isPendingState(guest.state()) && !store.hasPendingReceipt(guest.character()),
+          "cannot kick with pending settlement receipt");
     }
     if (!kick && locked) {
       settleForfeit(room, member);
@@ -417,7 +434,8 @@ public final class AutoBattleRooms {
   private void requireNoPendingReceipt() throws SQLException {
     RoomSql.Room room = store.current(actor);
     for (RoomSql.Seat seat : room.seats()) {
-      require(!isPendingState(seat.state()), "settlement receipt pending");
+      require(!isPendingState(seat.state()) && !store.hasPendingReceipt(seat.character()),
+          "settlement receipt pending");
     }
   }
 
