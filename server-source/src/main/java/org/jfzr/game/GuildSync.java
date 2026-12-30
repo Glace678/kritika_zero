@@ -48,6 +48,14 @@ public final class GuildSync {
       GuildDao guildDao = new GuildDao(gameContext.database());
       CharacterDao.Character character =
           inputGuild.master() > 0L ? gameContext.characters().findById(inputGuild.master()) : null;
+      String masterName;
+      if (character != null) {
+        masterName = character.name();
+      } else if (inputGuild.novice()) {
+        masterName = guildDao.rule("novice_master");
+      } else {
+        masterName = "";
+      }
       return m(
           "OidGuild",
           inputGuild.oid(),
@@ -56,7 +64,7 @@ public final class GuildSync {
           "Promotion",
           inputGuild.promotion(),
           "GuildMasterId",
-          character == null ? guildDao.rule("novice_master") : character.name(),
+          masterName,
           "NumberOfGuildMember",
           (long) guildDao.memberCount(inputGuild.oid()),
           "MaxNumberOfGuildMember",

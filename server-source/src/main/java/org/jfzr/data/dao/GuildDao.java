@@ -5,15 +5,106 @@
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import org.jfzr.data.Database;
 
 public final class GuildDao {
+  static final String ALIVE_CHARACTER_PREDICATE =
+      "(delete_at IS NULL OR trim(delete_at) = '')";
+
   final Database db;
 
   public GuildDao(Database inputDb) {
     this.db = inputDb;
+  }
+
+  static String alivePredicate(Connection connection, String alias) throws SQLException {
+    if (!hasDeleteAtColumn(connection)) {
+      return "1=1";
+    }
+    if (alias == null || alias.isEmpty()) {
+      return ALIVE_CHARACTER_PREDICATE;
+    }
+    return "(" + alias + ".delete_at IS NULL OR trim(" + alias + ".delete_at) = '')";
+  }
+
+  private static boolean hasDeleteAtColumn(Connection connection) throws SQLException {
+    try (PreparedStatement query = connection.prepareStatement("PRAGMA table_info(game_character)");
+        ResultSet rows = query.executeQuery()) {
+      while (rows.next()) {
+        if ("delete_at".equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  static boolean hasValidMaster(Connection connection, long guildId, long masterId)
+      throws SQLException {
+    if (masterId <= 0L) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM guild_member m JOIN game_character ch ON ch.id=m.character_id"
+        + " WHERE m.guild_id=? AND m.character_id=?";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, guildId);
+      query.setLong(2, masterId);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  static long findSuccessor(Connection connection, long guildId) throws SQLException {
+    String sql = "SELECT m.character_id FROM guild_member m JOIN game_character ch ON ch.id=m.character_id"
+        + " WHERE m.guild_id=? AND " + alivePredicate(connection, "ch")
+        + " ORDER BY CASE m.grade WHEN 'MANAGER' THEN 0 ELSE 1 END, m.joined_at ASC, m.character_id ASC LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, guildId);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
+  }
+
+  static void promoteSuccessor(
+      Connection connection, long guildId, long successorId, long oldMasterId) throws SQLException {
+    try (PreparedStatement memberUpdate = connection.prepareStatement(
+        "UPDATE guild_member SET grade='MASTER' WHERE guild_id=? AND character_id=?")) {
+      memberUpdate.setLong(1, guildId);
+      memberUpdate.setLong(2, successorId);
+      if (memberUpdate.executeUpdate() != 1) {
+        throw new SQLException("Failed to promote guild master successor");
+      }
+    }
+    try (PreparedStatement guildUpdate = connection.prepareStatement(
+        "UPDATE game_guild SET master_character_id=? WHERE id=?")) {
+      guildUpdate.setLong(1, successorId);
+      guildUpdate.setLong(2, guildId);
+      if (guildUpdate.executeUpdate() != 1) {
+        throw new SQLException("Failed to update guild master");
+      }
+    }
+    if (oldMasterId > 0L) {
+      GuildInvitations.revokeByInviter(connection, guildId, oldMasterId);
+    }
+  }
+
+  static boolean hasAnyMember(Connection connection, long guildId) throws SQLException {
+    try (PreparedStatement query = connection.prepareStatement(
+        "SELECT 1 FROM guild_member WHERE guild_id=? LIMIT 1")) {
+      query.setLong(1, guildId);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
   }
 
   <T> T transaction(GuildDao.Work<T> work) {
@@ -44,35 +135,183 @@ public final class GuildDao {
 
   public List<GuildDao.Guild> search(String searchKey, int searchIndex, int inputSearchIndex,
       int localSearchIndex, int searchIndex2) {
-    return GuildDirectory.search(
-        this, searchKey, searchIndex, inputSearchIndex, localSearchIndex, searchIndex2);
+    String searchColumn = switch (searchIndex) {
+      case 1 -> "g.promotion";
+      case 2 -> "COALESCE(ch.name,'')";
+      default -> "g.guild_id";
+    };
+    try (Connection connection = db.open()) {
+      String aliveCh = alivePredicate(connection, "ch");
+      String aliveMember = alivePredicate(connection, "gc");
+      String countSubquery =
+          "(SELECT count(*) FROM guild_member gm JOIN game_character gc ON gc.id=gm.character_id"
+              + " WHERE gm.guild_id=g.id AND " + aliveMember + ")";
+      String orderBy = switch (searchIndex2) {
+        case 1 -> "g.guild_id DESC";
+        case 2 -> "COALESCE(ch.name,'') ASC";
+        case 3 -> "COALESCE(ch.name,'') DESC";
+        case 4 -> "g.level ASC";
+        case 5 -> "g.level DESC";
+        case 6 -> countSubquery + " ASC";
+        case 7 -> countSubquery + " DESC";
+        default -> "g.guild_id ASC";
+      };
+      String sql =
+          "SELECT g.* FROM game_guild g LEFT JOIN game_character ch"
+              + " ON ch.id=g.master_character_id AND " + aliveCh
+              + " WHERE g.hidden=0 AND g.novice=0 AND g.level>=? AND (?<=0 OR g.level<=?) AND "
+              + searchColumn + " LIKE ? ORDER BY " + orderBy;
+      try (PreparedStatement findGameGuild = connection.prepareStatement(sql)) {
+        findGameGuild.setInt(1, Math.max(0, inputSearchIndex));
+        findGameGuild.setInt(2, localSearchIndex);
+        findGameGuild.setInt(3, localSearchIndex);
+        findGameGuild.setString(4, "%" + Objects.toString(searchKey, "") + "%");
+        var matches = new ArrayList<GuildDao.Guild>();
+        try (ResultSet rows = findGameGuild.executeQuery()) {
+          while (rows.next()) {
+            matches.add(GuildDirectory.read(rows));
+          }
+        }
+        return matches;
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException(failure);
+    }
   }
 
   public record FloatingLabel(String player, String guild, String nickname) {}
 
   public List<FloatingLabel> floatingLabels(List<String> names) {
-    return GuildDirectory.floatingLabels(this, names);
+    if (names.isEmpty()) {
+      return List.of();
+    }
+    try (var connection = db.open()) {
+      connection.setAutoCommit(false);
+      var labels = new ArrayList<FloatingLabel>();
+      for (int start = 0; start < names.size(); start += 200) {
+        int end = Math.min(names.size(), start + 200);
+        appendLabels(connection, names.subList(start, end), labels);
+      }
+      connection.commit();
+      return List.copyOf(labels);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Cannot read guild labels", failure);
+    }
+  }
+
+  private static void appendLabels(
+      Connection connection, List<String> names, List<FloatingLabel> labels) throws Exception {
+    var values = new java.util.StringJoiner(",");
+    for (int index = 0; index < names.size(); index++) {
+      values.add("(" + index + ",?)");
+    }
+    String alive = alivePredicate(connection, "");
+    String sql = "WITH requested(seq,name) AS (VALUES " + values + ") "
+        + "SELECT r.name, g.id, g.guild_id, g.novice, m.title "
+        + "FROM requested r JOIN game_character c ON c.id=("
+        + "SELECT id FROM game_character WHERE name=r.name AND " + alive + " ORDER BY id ASC LIMIT 1) "
+        + "LEFT JOIN guild_member m ON m.character_id=c.id "
+        + "LEFT JOIN game_guild g ON g.id=m.guild_id "
+        + "WHERE c.id>0 ORDER BY r.seq";
+    try (var query = connection.prepareStatement(sql)) {
+      for (int index = 0; index < names.size(); index++) {
+        query.setString(index + 1, names.get(index));
+      }
+      readLabels(connection, query, labels);
+    }
+  }
+
+  private static void readLabels(
+      Connection connection, PreparedStatement query, List<FloatingLabel> labels) throws Exception {
+    String noviceName = null;
+    try (var rows = query.executeQuery()) {
+      while (rows.next()) {
+        String player = rows.getString(1);
+        if (rows.getObject(2) == null) {
+          labels.add(new FloatingLabel(player, "", ""));
+          continue;
+        }
+        String guild = rows.getString(3);
+        if (rows.getInt(4) != 0) {
+          if (noviceName == null) {
+            noviceName = GuildDirectory.rule(connection, "novice_name");
+          }
+          guild = noviceName;
+        }
+        labels.add(new FloatingLabel(player, guild, rows.getString(5)));
+      }
+    }
   }
 
   public int memberCount(long guildId) {
-    String sql = "SELECT count(*) FROM guild_member m JOIN game_character c ON c.id=m.character_id WHERE m.guild_id=?";
-    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
-      query.setLong(1, guildId);
-      try (var rows = query.executeQuery()) {
-        rows.next();
-        return rows.getInt(1);
+    try (var connection = db.open()) {
+      String sql = "SELECT count(*) FROM guild_member m JOIN game_character c ON c.id=m.character_id"
+          + " WHERE m.guild_id=? AND " + alivePredicate(connection, "c");
+      try (var query = connection.prepareStatement(sql)) {
+        query.setLong(1, guildId);
+        try (var rows = query.executeQuery()) {
+          rows.next();
+          return rows.getInt(1);
+        }
       }
-    } catch (java.sql.SQLException failure) {
+    } catch (SQLException failure) {
       throw new IllegalStateException("Cannot count guild members", failure);
     }
   }
 
   public List<GuildDao.Member> members(long membersId) {
-    return GuildDirectory.members(this, membersId);
+    try (Connection connection = db.open()) {
+      String sql =
+          "SELECT m.*,ch.name,ch.level,ci.Id AS class_code,COALESCE(ri.player_serial,ch.id) AS oid_player"
+              + " FROM guild_member m JOIN game_character ch ON ch.id=m.character_id"
+              + " LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id"
+              + " LEFT JOIN character_protocol_identity ri ON ri.character_id=ch.id"
+              + " WHERE m.guild_id=? AND " + alivePredicate(connection, "ch")
+              + " GROUP BY ch.id ORDER BY CASE m.grade WHEN 'MASTER' THEN 0 WHEN 'MANAGER' THEN 1 ELSE 2 END,ch.id";
+      try (PreparedStatement findGuildMember = connection.prepareStatement(sql)) {
+        findGuildMember.setLong(1, membersId);
+        var matches = new ArrayList<GuildDao.Member>();
+        try (ResultSet rows = findGuildMember.executeQuery()) {
+          while (rows.next()) {
+            matches.add(new GuildDao.Member(
+                rows.getLong("character_id"), rows.getLong("guild_id"),
+                rows.getString("name"), rows.getInt("level"), rows.getString("class_code"),
+                rows.getString("grade"), rows.getString("title"), rows.getString("memo"),
+                rows.getLong("joined_at"), rows.getLong("contribution"),
+                rows.getLong("coin"), rows.getLong("oid_player")));
+          }
+        }
+        return matches;
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Guild members read failed", failure);
+    }
   }
 
   public List<GuildDao.Applicant> applicants(long applicantsId) {
-    return GuildDirectory.applicants(this, applicantsId);
+    try (Connection connection = db.open()) {
+      String sql =
+          "SELECT a.character_id,ch.name,ch.level,ci.Id AS class_code,a.memo,COALESCE(ri.player_serial,ch.id) AS oid_player"
+              + " FROM guild_application a JOIN game_character ch ON ch.id=a.character_id"
+              + " LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id"
+              + " LEFT JOIN character_protocol_identity ri ON ri.character_id=ch.id"
+              + " WHERE a.guild_id=? AND " + alivePredicate(connection, "ch")
+              + " GROUP BY ch.id ORDER BY a.created_at,ch.id";
+      try (PreparedStatement findGuildApplication = connection.prepareStatement(sql)) {
+        findGuildApplication.setLong(1, applicantsId);
+        var matches = new ArrayList<GuildDao.Applicant>();
+        try (ResultSet rows = findGuildApplication.executeQuery()) {
+          while (rows.next()) {
+            matches.add(new GuildDao.Applicant(
+                rows.getLong(1), rows.getString(2), rows.getString(4),
+                rows.getInt(3), rows.getString(5), rows.getLong(6)));
+          }
+        }
+        return matches;
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException(failure);
+    }
   }
 
   public GuildDao.Change create(long createId, String createKey, String inputCreateKey) {
@@ -120,7 +359,18 @@ public final class GuildDao {
   }
 
   public long character(String characterKey) {
-    return GuildDirectory.character(this, characterKey);
+    try (Connection connection = db.open()) {
+      String sql = "SELECT id FROM game_character WHERE name=? AND "
+          + alivePredicate(connection, "") + " ORDER BY id ASC LIMIT 1";
+      try (PreparedStatement findGameCharacter = connection.prepareStatement(sql)) {
+        findGameCharacter.setString(1, characterKey);
+        try (ResultSet rows = findGameCharacter.executeQuery()) {
+          return rows.next() ? rows.getLong(1) : 0L;
+        }
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException(failure);
+    }
   }
 
   public GuildDao.Change invite(
