@@ -11,9 +11,11 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.GuildDao;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.GuildCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
+import org.jfzr.pvp.GuildExpeditionService;
 import org.jfzr.session.Session;
 
 public final class GuildHandler {
@@ -194,7 +196,7 @@ public final class GuildHandler {
             "TargetOidPlayer",
             currentMember == null ? 0L : currentMember.oidPlayer(),
             "Memo",
-            text(lookup, "Memo"),
+            change3.result() == 0 && currentMember != null ? currentMember.memo() : "",
             "BlockExpiration",
             0L));
     if (change3.changed()) {
@@ -374,6 +376,71 @@ public final class GuildHandler {
                         GuildSync.m(
                             "Value", GuildSync.publicData(ctx, value)))
                 .toList()));
+  }
+
+  public GuildExpeditionService.ExpeditionActionResult enterExpeditionStage(
+      Session clientSession, int stageHash, long bossMaxHp) {
+    long characterId = clientSession == null ? 0L : clientSession.characterId();
+    if (characterId <= 0L) {
+      return new GuildExpeditionService.ExpeditionActionResult(
+          GuildExpeditionService.RESULT_INVALID_STATE, 0L, 0L, null, "No active character");
+    }
+    GuildDao.ExpeditionEligibility eligibility =
+        this.dao.expeditionEligibility(characterId, GuildExpeditionService.MIN_EXPEDITION_GUILD_LEVEL);
+    if (!eligibility.eligible()) {
+      return new GuildExpeditionService.ExpeditionActionResult(
+          eligibility.resultCode(), 0L, 0L, null, "Guild not eligible for expedition");
+    }
+    P12WaveStateDao p12Dao = new P12WaveStateDao(this.ctx.database());
+    var result = GuildExpeditionService.enterExpeditionStage(
+        p12Dao, Math.toIntExact(characterId), stageHash, bossMaxHp);
+    if (result.ok() && eligibility.guild() != null) {
+      GuildSync.syncExpeditionState(this.ctx, eligibility.guild().oid());
+    }
+    return result;
+  }
+
+  public GuildExpeditionService.ExpeditionActionResult reportExpeditionDamage(
+      Session clientSession, long runId, long damage) {
+    long characterId = clientSession == null ? 0L : clientSession.characterId();
+    if (characterId <= 0L) {
+      return new GuildExpeditionService.ExpeditionActionResult(
+          GuildExpeditionService.RESULT_INVALID_STATE, runId, -1L, null, "No active character");
+    }
+    var actor = this.ctx.characters().findById(characterId);
+    if (actor == null) {
+      return new GuildExpeditionService.ExpeditionActionResult(
+          GuildExpeditionService.RESULT_INVALID_STATE, runId, -1L, null, "Character not found");
+    }
+    P12WaveStateDao p12Dao = new P12WaveStateDao(this.ctx.database());
+    var result = GuildExpeditionService.reportExpeditionDamage(
+        p12Dao, runId, Math.toIntExact(characterId), actor.name(), damage);
+    if (result.ok() && result.remainingHp() == 0L) {
+      GuildDao.Guild guild = this.dao.current(characterId);
+      if (guild != null) {
+        GuildSync.syncExpeditionState(this.ctx, guild.oid());
+      }
+    }
+    return result;
+  }
+
+  public GuildExpeditionService.ExpeditionActionResult settleExpedition(
+      Session clientSession, long runId, long diamondPool) {
+    long characterId = clientSession == null ? 0L : clientSession.characterId();
+    if (characterId <= 0L) {
+      return new GuildExpeditionService.ExpeditionActionResult(
+          GuildExpeditionService.RESULT_INVALID_STATE, runId, -1L, null, "No active character");
+    }
+    P12WaveStateDao p12Dao = new P12WaveStateDao(this.ctx.database());
+    var result = GuildExpeditionService.settleExpeditionByOfficer(
+        p12Dao, runId, diamondPool, Math.toIntExact(characterId));
+    if (result.ok()) {
+      GuildDao.Guild guild = this.dao.current(characterId);
+      if (guild != null) {
+        GuildSync.syncExpeditionState(this.ctx, guild.oid());
+      }
+    }
+    return result;
   }
 
 }

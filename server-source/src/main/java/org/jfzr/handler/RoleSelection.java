@@ -9,10 +9,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.CharacterProgressDao;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.FeatureConfig;
 import org.jfzr.feature.GoldSender;
+import org.jfzr.feature.P12EventSessionService;
+import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.GameBatch;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ServerFrameCatalog;
@@ -278,10 +281,27 @@ final class RoleSelection {
       }
     }
 
+    sendSessionPreferenceRestoration(game, clientSession);
+
     clientSession.pendingInventoryRestore(clientSession.characterId());
     game.ctx.observeReturneeSelection(clientSession, observedOwner);
     if (clientSession.equipmentSnapshot() != null) {
       clientSession.equipmentPublishedRevision(clientSession.equipmentSnapshot().revision());
+    }
+  }
+
+  private static void sendSessionPreferenceRestoration(GameHandler game, Session clientSession) {
+    if (clientSession == null || clientSession.characterId() <= 0) {
+      return;
+    }
+    P12WaveStateDao prefDao =
+        new P12WaveStateDao(
+            game.ctx.database(), P12WaveRouter.batchEngineFor(game.ctx.database()));
+    String playerName = currentName(game, clientSession);
+    for (Packet prefPacket :
+        P12EventSessionService.buildEntryPreferencePackets(
+            prefDao, clientSession.characterId(), playerName)) {
+      StagePresentationFrames.sendCapturedPacket(game, clientSession, prefPacket);
     }
   }
 

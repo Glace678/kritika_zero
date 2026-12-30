@@ -54,7 +54,12 @@ final class SkillResetSync {
           new Packet(
               6821,
               ClassPromotionSync.skillLevel(
-                  entry.getKey(), entry.getValue(), clientSession.playerSerial(), 0)));
+                  ctx.database(),
+                  (long) clientSession.characterId(),
+                  entry.getKey(),
+                  entry.getValue(),
+                  clientSession.playerSerial(),
+                  0)));
     }
 
     for (int slot : result.cleared()) {
