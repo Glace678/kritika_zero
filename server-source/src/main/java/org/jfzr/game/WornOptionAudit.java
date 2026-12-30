@@ -125,7 +125,7 @@ public final class WornOptionAudit {
             metadata, formulaTypes, entries, anomalies);
       }
     }
-    auditSnapshotOnly(characterId, item, auditedKeys, metadata, formulaTypes, anomalies);
+    auditSnapshotOnly(db, characterId, item, rank, auditedKeys, metadata, formulaTypes, anomalies);
   }
 
   private static void auditDbRow(Database db, long characterId, EquipmentSnapshot.Item item,
@@ -162,26 +162,50 @@ public final class WornOptionAudit {
         key, input, contribution, panelVal, Status.OK));
   }
 
-  private static void auditSnapshotOnly(long characterId, EquipmentSnapshot.Item item,
-      Set<String> auditedKeys, Map<String, Metadata> metadata,
+  private static void auditSnapshotOnly(Database db, long characterId, EquipmentSnapshot.Item item,
+      int rank, Set<String> auditedKeys, Map<String, Metadata> metadata,
       Map<String, String> formulaTypes, List<Anomaly> anomalies) {
-    scanSnapshotMap(characterId, item, "STATUS", item.status(), auditedKeys, metadata, formulaTypes, anomalies);
-    scanSnapshotMap(characterId, item, "BASE", item.baseStatus(), auditedKeys, metadata, formulaTypes, anomalies);
-    scanSnapshotMap(characterId, item, "ENHANCE", item.enhanceFactors(), auditedKeys, metadata, formulaTypes, anomalies);
-    if (item.panelAttackPower() != null) {
-      double panelAtk = item.panelAttackPower();
-      StatusStatBounds.CheckResult check = StatusStatBounds.checkItemValue(
-          "AttackPower", panelAtk, metadata.get("AttackPower"), formulaTypes.get("AttackPower"), false);
-      if (!check.ok()) {
-        anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), "PANEL", "snapshot",
-            "AttackPower", panelAtk, mapStatus(check.disposition()), check.disposition().name()));
-      }
+    scanSnapshotMap(db, characterId, item, rank, "STATUS", item.status(), auditedKeys, metadata,
+        formulaTypes, anomalies);
+    scanSnapshotMap(db, characterId, item, rank, "BASE", item.baseStatus(), auditedKeys, metadata,
+        formulaTypes, anomalies);
+    scanSnapshotMap(db, characterId, item, rank, "ENHANCE", item.enhanceFactors(), auditedKeys,
+        metadata, formulaTypes, anomalies);
+    auditPanelAttackPower(db, characterId, item, rank, metadata, formulaTypes, anomalies);
+  }
+
+  private static void auditPanelAttackPower(Database db, long characterId,
+      EquipmentSnapshot.Item item, int rank, Map<String, Metadata> metadata,
+      Map<String, String> formulaTypes, List<Anomaly> anomalies) {
+    if (item.panelAttackPower() == null) {
+      return;
+    }
+    double panelAtk = item.panelAttackPower();
+    StatusStatBounds.CheckResult check = StatusStatBounds.checkItemValue(
+        "AttackPower", panelAtk, metadata.get("AttackPower"), formulaTypes.get("AttackPower"), false);
+    if (!check.ok()) {
+      anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), "PANEL", "snapshot",
+          "AttackPower", panelAtk, mapStatus(check.disposition()), check.disposition().name()));
+      return;
+    }
+    if (panelAtk < 0.0) {
+      anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), "PANEL", "snapshot",
+          "AttackPower", panelAtk, Status.OUT_OF_BOUNDS, "NEGATIVE_PANEL_ATTACK_POWER"));
+      return;
+    }
+    double scaled = db.solo().equipment("AttackPower", rank, panelAtk);
+    StatusStatBounds.CheckResult effCheck = StatusStatBounds.checkItemValue(
+        "AttackPower", scaled, metadata.get("AttackPower"), formulaTypes.get("AttackPower"), false);
+    if (!effCheck.ok()) {
+      anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), "PANEL", "snapshot",
+          "AttackPower", scaled, mapStatus(effCheck.disposition()),
+          "REJECTED_EFFECTIVE_" + effCheck.disposition().name()));
     }
   }
 
-  private static void scanSnapshotMap(long characterId, EquipmentSnapshot.Item item, String kind,
-      Map<String, Float> map, Set<String> auditedKeys, Map<String, Metadata> metadata,
-      Map<String, String> formulaTypes, List<Anomaly> anomalies) {
+  private static void scanSnapshotMap(Database db, long characterId, EquipmentSnapshot.Item item,
+      int rank, String kind, Map<String, Float> map, Set<String> auditedKeys,
+      Map<String, Metadata> metadata, Map<String, String> formulaTypes, List<Anomaly> anomalies) {
     for (var entry : map.entrySet()) {
       String key = entry.getKey();
       if (auditedKeys.contains(kind + "|" + key)) {
@@ -194,13 +218,26 @@ public final class WornOptionAudit {
       if (!check.ok()) {
         anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), kind, "snapshot",
             key, raw, mapStatus(check.disposition()), check.disposition().name()));
+        continue;
+      }
+      if ("ENHANCE".equals(kind)) {
+        continue;
+      }
+      double effective = resolveContribution(db, item, rank, kind, key, val);
+      StatusStatBounds.CheckResult effCheck = StatusStatBounds.checkItemValue(
+          key, effective, metadata.get(key), formulaTypes.get(key), false);
+      if (!effCheck.ok()) {
+        anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), kind, "snapshot",
+            key, effective, mapStatus(effCheck.disposition()),
+            "REJECTED_EFFECTIVE_" + effCheck.disposition().name()));
       }
     }
   }
 
   private static double resolveContribution(Database db, EquipmentSnapshot.Item item,
       int rank, String kind, String key, float input) {
-    if ("ENHANCE".equals(kind) || !StatusItemProjection.usesItemStatus(item, key)) {
+    if ("ENHANCE".equals(kind)
+        || ("STATUS".equals(kind) && !StatusItemProjection.usesItemStatus(item, key))) {
       return 0.0;
     }
     return StatusItemProjection.effectiveItemStatus(db, item, rank, key, input);
