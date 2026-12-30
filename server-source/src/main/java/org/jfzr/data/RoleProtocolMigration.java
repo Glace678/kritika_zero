@@ -14,10 +14,11 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Map.Entry;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jfzr.protocol.RoleProtocolDefaults;
@@ -81,7 +82,7 @@ public final class RoleProtocolMigration {
   }
 
   private static void importStatusScript(Connection connection, Path sourcePath) throws Exception {
-    String stampKey = "role-protocol-update-status-v1";
+    String stampKey = "role-protocol-update-status-v2";
     String stampVal =
         sourcePath.toAbsolutePath().normalize()
             + ":"
@@ -103,8 +104,8 @@ public final class RoleProtocolMigration {
     Matcher matcher =
         Pattern.compile("local\\s+(PlayerStatusList|hasFloatStatusList)\\s*=\\s*\\{([^}]+)}")
             .matcher(scriptSource);
-    LinkedHashSet statusKeys = new LinkedHashSet();
-    HashSet floatKeys = new HashSet();
+    var statusKeys = new LinkedHashSet<String>();
+    var floatKeys = new HashSet<String>();
 
     while (matcher.find()) {
       Matcher quotedKey = Pattern.compile("\"([^\"]+)\"").matcher(matcher.group(2));
@@ -123,43 +124,45 @@ public final class RoleProtocolMigration {
                   + " UPDATE SET stamp=excluded.stamp")) {
         ps.setString(1, stampKey);
         ps.setString(2, stampVal);
-        ps.executeUpdate();
+        if (ps.executeUpdate() != 1) {
+          throw new SQLException("Status script import did not persist its marker");
+        }
       }
     }
   }
 
   private static void seedBatch(
-      PreparedStatement ps, String statusKey, String statusGroup, Map<String, Object> values)
+      PreparedStatement statement, String scope, String group, Map<?, ?> values)
       throws SQLException {
-    for (Entry entry : values.entrySet()) {
-      String isEmpty =
-          statusGroup.isEmpty()
-              ? (String) entry.getKey()
-              : statusGroup + "." + (String) entry.getKey();
-      Object currentValue = entry.getValue();
-      if (currentValue instanceof Map lookup) {
-        seedBatch(ps, statusKey, isEmpty, lookup);
-      } else if (!(currentValue instanceof List)) {
-        ps.setString(1, statusKey);
-        ps.setString(2, isEmpty);
-        String wireType;
-        if (currentValue instanceof String) {
-          wireType = "string";
-        } else {
-          if (!(currentValue instanceof Float) && !(currentValue instanceof Double)) {
-            wireType = "integer";
-          } else {
-            wireType = "float";
-          }
-        }
-        ps.setString(3, wireType);
-        ps.setString(4, currentValue.toString());
-        ps.setString(
-            5,
-            "008DEF50 native ctor and nested ctors; empty absent-system business state, ISSUE-056");
-        ps.addBatch();
+    for (var entry : values.entrySet()) {
+      String key = (String) entry.getKey();
+      String path = group.isEmpty() ? key : group + "." + key;
+      Object value = entry.getValue();
+      if (value instanceof Map<?, ?> child) {
+        seedBatch(statement, scope, path, child);
+        continue;
       }
+      if (value instanceof List<?>) {
+        continue;
+      }
+      statement.setString(1, scope);
+      statement.setString(2, path);
+      statement.setString(3, defaultWireType(value));
+      statement.setString(4, value.toString());
+      statement.setString(
+          5, "008DEF50 native ctor and nested ctors; empty absent-system business state, ISSUE-056");
+      statement.addBatch();
     }
+  }
+
+  private static String defaultWireType(Object value) {
+    if (value instanceof String) {
+      return "string";
+    }
+    if (value instanceof Float || value instanceof Double) {
+      return "float";
+    }
+    return "integer";
   }
 
   private static void createRoleProtocolTables(Statement statement) throws Exception {
@@ -268,100 +271,114 @@ public final class RoleProtocolMigration {
     }
   }
 
-  private static void writeStatusDefinitions(
-      Connection connection, LinkedHashSet statusKeys, HashSet floatKeys, String scriptSource)
-      throws Exception {
-    try (PreparedStatement typePs =
-            connection.prepareStatement(
-                "INSERT OR IGNORE INTO role_protocol_status_type VALUES(?,?,?)");
-        PreparedStatement defPs =
-            connection.prepareStatement(
-                "INSERT OR IGNORE INTO role_protocol_actor_status_default VALUES(?,?,?,?)"); ) {
-      for (String attributeName : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (statusKeys)) {
-        typePs.setString(1, attributeName);
-        String wireType;
-        if (attributeName.equals("MaxHp")) {
-          wireType = "Int64";
-        } else {
-          if (floatKeys.contains(attributeName)) {
-            wireType = "Float";
-          } else {
-            wireType = "Int";
-          }
-        }
-        typePs.setString(2, wireType);
-        typePs.setString(3, "UpdateStatus.lua PlayerStatusList/hasFloatStatusList");
-        typePs.addBatch();
-      }
+  private record StatusDefinition(String type, String value, String source) {}
 
-      batchStatusInitializers(scriptSource, typePs, defPs);
-      typePs.executeBatch();
-      defPs.executeBatch();
+  private static void writeStatusDefinitions(Connection connection, Set<String> statusKeys,
+      Set<String> floatKeys, String scriptSource) throws Exception {
+    var types = new LinkedHashMap<String, StatusDefinition>();
+    var defaults = new LinkedHashMap<String, StatusDefinition>();
+    for (String name : statusKeys) {
+      String type = playerStatusType(name, floatKeys);
+      types.put(name, new StatusDefinition(type, "", "UpdateStatus.lua PlayerStatusList/hasFloatStatusList"));
+    }
+    for (String initializer : List.of("CalculatePlayerStatus", "CommonStatusInit")) {
+      collectStatusInitializers(scriptSource, initializer, types, defaults);
+    }
+    insertMissingStatuses(connection, "role_protocol_status_type", types, false);
+    insertMissingStatuses(connection, "role_protocol_actor_status_default", defaults, true);
+  }
+
+  private static String playerStatusType(String key, Set<String> floats) {
+    if (key.equals("MaxHp")) {
+      return "Int64";
+    }
+    return floats.contains(key) ? "Float" : "Int";
+  }
+
+  private static String initializerBody(String script, String initializer) {
+    int start = script.indexOf("function " + initializer + "(");
+    if (start < 0) {
+      throw new IllegalStateException("Missing status initializer " + initializer);
+    }
+    int end = script.indexOf("\nfunction ", start + 1);
+    return script.substring(start, end < 0 ? script.length() : end);
+  }
+
+  private static void collectStatusInitializers(String script, String initializer,
+      Map<String, StatusDefinition> types, Map<String, StatusDefinition> defaults) {
+    var setter = Pattern.compile(
+        "actor:Set(Int64|Int|Float|Boolean|String)\\(\\s*\"([^\"]+)\"\\s*,\\s*("
+            + "\"[^\"]*\"|true|false|[-+]?[0-9]+(?:\\.[0-9]+)?)\\s*\\)")
+        .matcher(initializerBody(script, initializer));
+    while (setter.find()) {
+      String type = setter.group(1).equals("Boolean") ? "Bool" : setter.group(1);
+      String key = setter.group(2);
+      String value = defaultValue(type, setter.group(3));
+      var definition = new StatusDefinition(type, value, "UpdateStatus.lua " + initializer);
+      // Persisted definitions and the first script occurrence retain their original precedence.
+      types.putIfAbsent(key, definition);
+      defaults.putIfAbsent(key, definition);
     }
   }
 
-  private static void batchStatusInitializers(
-      String scriptSource, PreparedStatement typePs, PreparedStatement defPs) throws Exception {
-    for (String initializerName : List.of("CalculatePlayerStatus", "CommonStatusInit")) {
-      int initializerStart = scriptSource.indexOf("function " + initializerName + "(");
-      if (initializerStart < 0) {
-        throw new IllegalStateException("Missing status initializer " + initializerName);
+  private static String defaultValue(String type, String value) {
+    if (type.equals("String")) {
+      return value.substring(1, value.length() - 1);
+    }
+    if (type.equals("Bool")) {
+      return value.equals("true") ? "1" : "0";
+    }
+    return value;
+  }
+
+  private static void insertMissingStatuses(Connection db, String table,
+      Map<String, StatusDefinition> expected, boolean hasValue) throws SQLException {
+    var existing = new HashSet<String>();
+    try (var query = db.createStatement();
+        var rows = query.executeQuery("SELECT status_key FROM " + table)) {
+      while (rows.next()) {
+        existing.add(rows.getString(1));
       }
-
-      int nextFunction = scriptSource.indexOf("\nfunction ", initializerStart + 1);
-      String initializerBody =
-          scriptSource.substring(
-              initializerStart, nextFunction < 0 ? scriptSource.length() : nextFunction);
-      Matcher setter =
-          Pattern.compile(
-                  ("actor:Set(Int64|Int|Float|Boolean|String)\\(\\s*\"([^\"]+)\"\\s*,\\s*("
-                      + "\"[^\"]*\"|true|false|[-+]?[0-9]+(?:\\.[0-9]+)?)\\s*\\)"))
-              .matcher(initializerBody);
-
-      while (setter.find()) {
-        String valueType = setter.group(1).equals("Boolean") ? "Bool" : setter.group(1);
-        String statusKey = setter.group(2);
-        String defaultValue = setter.group(3);
-        if (valueType.equals("String")) {
-          defaultValue = defaultValue.substring(1, defaultValue.length() - 1);
-        } else if (valueType.equals("Bool")) {
-          defaultValue = defaultValue.equals("true") ? "1" : "0";
+    }
+    String parameters = hasValue ? "?,?,?,?" : "?,?,?";
+    try (var insert = db.prepareStatement("INSERT INTO " + table + " VALUES(" + parameters + ")")) {
+      for (var entry : expected.entrySet()) {
+        if (existing.contains(entry.getKey())) {
+          continue;
         }
-
-        typePs.setString(1, statusKey);
-        typePs.setString(2, valueType);
-        typePs.setString(3, "UpdateStatus.lua " + initializerName);
-        typePs.addBatch();
-
-        defPs.setString(1, statusKey);
-        defPs.setString(2, valueType);
-        defPs.setString(3, defaultValue);
-        defPs.setString(4, "UpdateStatus.lua " + initializerName);
-        defPs.addBatch();
+        insertStatus(insert, table, entry.getKey(), entry.getValue(), hasValue);
       }
+    }
+  }
+
+  private static void insertStatus(PreparedStatement insert, String table, String key,
+      StatusDefinition definition, boolean hasValue) throws SQLException {
+    insert.setString(1, key);
+    insert.setString(2, definition.type());
+    int sourceIndex = 3;
+    if (hasValue) {
+      insert.setString(3, definition.value());
+      sourceIndex = 4;
+    }
+    insert.setString(sourceIndex, definition.source());
+    if (insert.executeUpdate() != 1) {
+      throw new SQLException("Status script import did not persist " + table + "/" + key);
     }
   }
 
   private static boolean matchingImportedStatus(
-      Connection connection, String stampKey, String stampVal) throws Exception {
-    boolean hasRows = false;
-    try (Statement currentStatement = connection.createStatement();
-        var rs =
-            currentStatement.executeQuery(
-                "SELECT 1 FROM role_protocol_actor_status_default LIMIT 1")) {
-      hasRows = rs.next();
-    }
-    if (hasRows) {
-      try (PreparedStatement ps =
-          connection.prepareStatement("SELECT stamp FROM gameplay_import_state WHERE source=?")) {
-        ps.setString(1, stampKey);
-        try (var rs = ps.executeQuery()) {
-          if (rs.next() && stampVal.equals(rs.getString(1))) {
-            return true;
-          }
-        }
+      Connection connection, String stampKey, String stampVal) throws SQLException {
+    try (var statement = connection.createStatement();
+        var rows = statement.executeQuery("SELECT 1 FROM role_protocol_actor_status_default LIMIT 1")) {
+      if (!rows.next()) {
+        return false;
       }
     }
-    return false;
+    try (var query = connection.prepareStatement("SELECT stamp FROM gameplay_import_state WHERE source=?")) {
+      query.setString(1, stampKey);
+      try (var rows = query.executeQuery()) {
+        return rows.next() && stampVal.equals(rows.getString(1));
+      }
+    }
   }
 }
