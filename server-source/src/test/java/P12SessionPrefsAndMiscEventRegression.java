@@ -5,6 +5,7 @@
  */
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -26,10 +27,15 @@ import org.jfzr.feature.P12EventSessionService;
 import org.jfzr.feature.P12SessionPreferenceStore;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.progression.social.EventRewardLedger;
+import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleCreatedProjection;
+import org.jfzr.protocol.RoleDynamicNativeCodec;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.protocol.RolePartialNativeCodec;
+import org.jfzr.protocol.RoleProtocolDefaults;
 import org.jfzr.session.Session;
 
 public final class P12SessionPrefsAndMiscEventRegression {
@@ -324,6 +330,255 @@ public final class P12SessionPrefsAndMiscEventRegression {
     check(
         P12EventSessionService.loadAnonymityState(sessionDao, dao, actor.accountId(), 301),
         "minimal DB loadAnonymityState falls back to role preference");
+  }
+
+  private static void testAllFivePreferencesReloginRestoration(Database db, Database cleanDb)
+      throws Exception {
+    // 0) Fresh DB read-only guarantee: reading all 5 prefs must not create p12_player_preferences.
+    P12WaveStateDao cleanDao = new P12WaveStateDao(cleanDb);
+    check(
+        P12EventSessionService.loadAllowDisplayPlayerInfo(cleanDao, 999),
+        "cleanDb default allowDisplayPlayerInfo=true");
+    check(
+        !P12EventSessionService.loadAnonymityState(cleanDao, 999),
+        "cleanDb default anonymityState=false");
+    check(
+        P12EventSessionService.loadCustomCutMenu(cleanDao, 999).isEmpty(),
+        "cleanDb default customCutMenu empty");
+    check(
+        P12EventSessionService.loadCustomHudOffset(cleanDao, 999).length == 0,
+        "cleanDb default customHudOffset empty");
+    check(
+        P12EventSessionService.loadPlayerOption(cleanDao, 999).length == 0,
+        "cleanDb default playerOption empty");
+    check(
+        P12EventSessionService.buildEntryPreferencePackets(cleanDao, 999, "CleanHero").isEmpty(),
+        "cleanDb emits zero entry preference S2C packets");
+    check(
+        queryLong(
+                cleanDb,
+                "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='p12_player_preferences'")
+            == 0,
+        "read-only preference loads must not create p12_player_preferences");
+
+    // 1) 64 KiB upper bound guard in P12SessionPreferenceStore.
+    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    byte[] maxAllowed = new byte[P12SessionPreferenceStore.MAX_PAYLOAD_BYTES];
+    Arrays.fill(maxAllowed, (byte) 0x5A);
+    byte[] oversized = new byte[P12SessionPreferenceStore.MAX_PAYLOAD_BYTES + 1];
+    Arrays.fill(oversized, (byte) 0x3C);
+    check(
+        P12SessionPreferenceStore.saveRawPayload(
+            dao, 250, P12EventSessionService.OP_UPDATE_PLAYER_OPTION, maxAllowed),
+        "65536-byte payload accepted");
+    check(
+        !P12SessionPreferenceStore.saveRawPayload(
+            dao, 250, P12EventSessionService.OP_UPDATE_PLAYER_OPTION, oversized),
+        "65537-byte oversized payload rejected");
+    check(
+        Arrays.equals(maxAllowed, P12EventSessionService.loadPlayerOption(dao, 250)),
+        "oversized rejection preserves previously saved 64KiB payload");
+
+    // 2) Seed account + account_login_profile for 0x7637 anonymity sync verification.
+    exec(db, "CREATE TABLE IF NOT EXISTS account(id INTEGER PRIMARY KEY, login TEXT)");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS account_login_profile("
+            + "account_id INTEGER PRIMARY KEY, is_anonymity INTEGER NOT NULL DEFAULT 0)");
+    Session hero = makeSession(260, "ReloginHero");
+    long heroAccountId = hero.accountId();
+    exec(db, "INSERT OR IGNORE INTO account(id, login) VALUES(" + heroAccountId + ", 'ReloginHero')");
+    exec(
+        db,
+        "INSERT OR IGNORE INTO account_login_profile(account_id, is_anonymity) VALUES("
+            + heroAccountId
+            + ", 0)");
+
+    // Write all 5 preferences via P12WaveRouter.
+    List<Packet> sink = new ArrayList<>();
+    byte[] allowOff = new byte[9];
+    allowOff[8] = 0;
+    check(
+        P12WaveRouter.dispatch(
+            db, hero, new Packet(P12EventSessionService.OP_SET_ALLOW_DISPLAY_INFO, allowOff), sink::add),
+        "0x4D1E allow=false dispatched");
+
+    check(
+        P12WaveRouter.dispatch(
+            db, hero, new Packet(P12EventSessionService.OP_SET_ANONYMITY_STATE, new byte[] {1}), sink::add),
+        "0x7637 anonymity=true dispatched");
+
+    byte[] cutMenuBody = RoleListBuilder.wstr("CutMenu_A|Slot1=SkillA");
+    check(
+        P12WaveRouter.dispatch(
+            db, hero, new Packet(P12EventSessionService.OP_UPDATE_CUSTOM_CUT_MENU, cutMenuBody), sink::add),
+        "0xC85B custom_cut_menu dispatched");
+    // Empty and malformed 0xC85B must NOT overwrite existing saved menu.
+    P12WaveRouter.dispatch(
+        db, hero, new Packet(P12EventSessionService.OP_UPDATE_CUSTOM_CUT_MENU, new byte[0]), sink::add);
+    P12WaveRouter.dispatch(
+        db,
+        hero,
+        new Packet(P12EventSessionService.OP_UPDATE_CUSTOM_CUT_MENU, new byte[] {0x01, 0x00}),
+        sink::add);
+
+    byte[] hudRawValue = new byte[] {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x08};
+    byte[] structuredHudPayload =
+        new PacketWriter()
+            .u16(OpcodeHash.hash16("CustomHudOffsets"))
+            .u16(52878)
+            .u32(1)
+            .bytes(RoleListBuilder.wstr("MiniMap"))
+            .u16(OpcodeHash.hash16("item_second_0"))
+            .u16(OpcodeHash.hash16("Apple::CustomHudOffset"))
+            .bytes(hudRawValue)
+            .toByteArray();
+    check(
+        P12WaveRouter.dispatch(
+            db,
+            hero,
+            new Packet(P12EventSessionService.OP_UPDATE_CUSTOM_HUD_OFFSET, structuredHudPayload),
+            sink::add),
+        "0xDEDD structured HUD offset dispatched");
+
+    byte[] optionBytes = new byte[] {0x78, (byte) 0x9C, 0x01, 0x02, 0x00, (byte) 0xFF, 0x41, 0x42};
+    check(
+        P12WaveRouter.dispatch(
+            db, hero, new Packet(P12EventSessionService.OP_UPDATE_PLAYER_OPTION, optionBytes), sink::add),
+        "0x5C9F player option dispatched");
+    P12WaveRouter.flushBatchEngine(db);
+
+    // Simulate relogin with fresh DAO instances and verify all 5 preferences restore accurately.
+    P12WaveStateDao freshDao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    SessionValuesDao sessionValuesDao = new SessionValuesDao(db);
+
+    // (1) 0x4D1E -> RoleProtocolDefaults.dynamic + RoleDynamicNativeCodec round-trip.
+    check(
+        !P12EventSessionService.loadAllowDisplayPlayerInfo(freshDao, 260),
+        "0x4D1E restored allowDisplayPlayerInfo=false");
+    Map<String, Object> dynamicMap = RoleProtocolDefaults.dynamic(freshDao, 260);
+    check(
+        Long.valueOf(0L).equals(dynamicMap.get("IsAllowDisplayPlayerInfo")),
+        "RoleProtocolDefaults.dynamic populates IsAllowDisplayPlayerInfo=0L");
+    byte[] encodedDynamic =
+        RoleDynamicNativeCodec.encode(
+            Map.of("AccountId", "ReloginHero", "PlayerId", "ReloginHero", "DynamicInfo", dynamicMap));
+    @SuppressWarnings("unchecked")
+    Map<String, Object> decodedDynamicInfo =
+        (Map<String, Object>) RoleDynamicNativeCodec.decode(encodedDynamic).values().get("DynamicInfo");
+    check(
+        Long.valueOf(0L).equals(decodedDynamicInfo.get("IsAllowDisplayPlayerInfo")),
+        "RoleDynamicNativeCodec round-trips IsAllowDisplayPlayerInfo=0L");
+
+    // (2) 0x7637 -> character preference + account_login_profile.is_anonymity synced.
+    check(
+        P12EventSessionService.loadAnonymityState(freshDao, 260),
+        "0x7637 restored anonymity_state=true");
+    check(
+        sessionValuesDao.isAnonymity(heroAccountId),
+        "0x7637 synced account_login_profile.is_anonymity=1");
+    check(
+        queryLong(
+                db,
+                "SELECT is_anonymity FROM account_login_profile WHERE account_id=" + heroAccountId)
+            == 1L,
+        "account_login_profile.is_anonymity persisted as 1");
+    // Toggle anonymity back to false and verify sync.
+    P12WaveRouter.dispatch(
+        db, hero, new Packet(P12EventSessionService.OP_SET_ANONYMITY_STATE, new byte[] {0}), sink::add);
+    P12WaveRouter.flushBatchEngine(db);
+    check(
+        !P12EventSessionService.loadAnonymityState(freshDao, 260)
+            && !sessionValuesDao.isAnonymity(heroAccountId),
+        "0x7637 toggle back to false synced to account_login_profile");
+
+    // (3) 0xDEDD -> RoleCreatedProjection.decodeCustomHudOffsets + RolePartialNativeCodec(8568).
+    List<Map<String, Object>> hudEntries =
+        RoleCreatedProjection.decodeCustomHudOffsets(
+            P12EventSessionService.loadCustomHudOffset(freshDao, 260));
+    check(hudEntries.size() == 1, "0xDEDD decoded 1 CustomHudOffsets entry");
+    check("MiniMap".equals(hudEntries.get(0).get("Key")), "0xDEDD Key=MiniMap restored");
+    check(
+        Arrays.equals(hudRawValue, (byte[]) hudEntries.get(0).get("RawValue")),
+        "0xDEDD RawValue restored losslessly");
+    byte[] partialHudBytes =
+        RolePartialNativeCodec.encode(
+            8568,
+            Map.of(
+                "AccountId",
+                "ReloginHero",
+                "PlayerId",
+                "ReloginHero",
+                "CustomHudOffsets",
+                hudEntries,
+                "Tolerances",
+                List.of(),
+                "ToleranceMaterials",
+                List.of()));
+    check(partialHudBytes.length > structuredHudPayload.length, "8568 encoded non-empty CustomHudOffsets");
+
+    // (4) & (5) Entry S2C 0xB554 PlayerOption + 0xE9D9 SyncCustomCutMenuInfo.
+    check(
+        "CutMenu_A|Slot1=SkillA".equals(P12EventSessionService.loadCustomCutMenu(freshDao, 260)),
+        "0xC85B preserved menu against empty/malformed overwrite");
+    List<Packet> entryPackets =
+        P12EventSessionService.buildEntryPreferencePackets(freshDao, 260, "ReloginHero");
+    check(entryPackets.size() == 2, "entry push emits both 0xB554 and 0xE9D9");
+    check(
+        entryPackets.get(0).opcode() == P12EventSessionService.S2C_PLAYER_OPTION,
+        "first entry packet is 0xB554 PlayerOption");
+    check(
+        entryPackets.get(1).opcode() == P12EventSessionService.S2C_SYNC_CUSTOM_CUT_MENU,
+        "second entry packet is 0xE9D9 SyncCustomCutMenuInfo");
+
+    Map<String, Object> decodedOpt =
+        P12BinaryWireCodec.decodeS2c(
+            P12EventSessionService.S2C_PLAYER_OPTION, entryPackets.get(0).body());
+    check(((Number) decodedOpt.get("OidPlayer")).longValue() == 260L, "0xB554 OidPlayer=260");
+    check("ReloginHero".equals(decodedOpt.get("PlayerId")), "0xB554 PlayerId=ReloginHero");
+    check(((Number) decodedOpt.get("Result")).intValue() == 0, "0xB554 Result=0");
+    byte[] decodedOptBytes =
+        ((String) decodedOpt.get("CompressedOption")).getBytes(StandardCharsets.ISO_8859_1);
+    check(
+        Arrays.equals(optionBytes, decodedOptBytes),
+        "0xB554 CompressedOption round-trips raw bytes losslessly");
+
+    Map<String, Object> decodedCut =
+        P12BinaryWireCodec.decodeS2c(
+            P12EventSessionService.S2C_SYNC_CUSTOM_CUT_MENU, entryPackets.get(1).body());
+    check(
+        "CutMenu_A|Slot1=SkillA".equals(decodedCut.get("CustomCutMenu")),
+        "0xE9D9 CustomCutMenu restored accurately");
+
+    // Legacy "SAVED" placeholder degradation across all 5 preferences.
+    freshDao.putPreference(261, "allow_display_info", "SAVED");
+    freshDao.putPreference(261, "anonymity_state", "SAVED");
+    freshDao.putPreference(261, "custom_cut_menu", "SAVED");
+    freshDao.putPreference(261, "session_pref_dedd", "SAVED");
+    freshDao.putPreference(261, "session_pref_5c9f", "SAVED");
+    check(
+        Long.valueOf(1L).equals(RoleProtocolDefaults.dynamic(freshDao, 261).get("IsAllowDisplayPlayerInfo")),
+        "SAVED allow_display_info degrades to 1L");
+    check(
+        !P12EventSessionService.loadAnonymityState(freshDao, 261),
+        "SAVED anonymity_state degrades to false");
+    check(
+        P12EventSessionService.loadCustomCutMenu(freshDao, 261).isEmpty(),
+        "SAVED custom_cut_menu degrades to empty string");
+    check(
+        RoleCreatedProjection.decodeCustomHudOffsets(
+                P12EventSessionService.loadCustomHudOffset(freshDao, 261))
+            .isEmpty(),
+        "SAVED CustomHudOffsets degrades to List.of()");
+    check(
+        P12EventSessionService.buildEntryPreferencePackets(freshDao, 261, "LegacyHero").isEmpty(),
+        "SAVED preferences emit zero entry S2C packets");
+    // Unparseable opaque bytes in 0xDEDD also degrade safely to List.of().
+    check(
+        RoleCreatedProjection.decodeCustomHudOffsets(
+                P12EventSessionService.loadCustomHudOffset(freshDao, 201))
+            .isEmpty(),
+        "arbitrary non-framed 0xDEDD bytes degrade safely to List.of()");
   }
 
   private static void testFatigueEventWindow(Database db) throws Exception {
@@ -806,11 +1061,15 @@ public final class P12SessionPrefsAndMiscEventRegression {
     Path fullDbPath = fullDir.resolve("full.db");
     Path minDir = Files.createTempDirectory("p12-prefs-min-");
     Path minDbPath = minDir.resolve("minimal.db");
+    Path cleanDir = Files.createTempDirectory("p12-prefs-clean-");
+    Path cleanDbPath = cleanDir.resolve("clean.db");
     try (Database fullDb = new Database(fullDbPath.toString());
-        Database minDb = new Database(minDbPath.toString())) {
+        Database minDb = new Database(minDbPath.toString());
+        Database cleanDb = new Database(cleanDbPath.toString())) {
       try {
         testSessionPreferenceRawPayloads(fullDb);
         testSessionPreferencesReadbackAndAnonymitySync(fullDb);
+        testAllFivePreferencesReloginRestoration(fullDb, cleanDb);
         testSessionBoundaryAndEventEnvelopes(fullDb);
         testCaptchaFailClosed(fullDb);
         testSecondPasswordFailClosed(fullDb);
@@ -834,6 +1093,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
     } finally {
       deleteTempDb(fullDir, fullDbPath);
       deleteTempDb(minDir, minDbPath);
+      deleteTempDb(cleanDir, cleanDbPath);
     }
     System.out.println("{\"p12SessionPrefsAndMiscEventAssertions\":" + CHECKS.get() + ",\"status\":\"PASS\"}");
   }
