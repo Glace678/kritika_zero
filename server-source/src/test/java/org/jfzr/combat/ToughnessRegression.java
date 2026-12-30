@@ -95,6 +95,173 @@ public final class ToughnessRegression {
         "multi-hit single-element toughness depletion unchanged");
   }
 
+  private static void immunityArmorAndDurationBounds() throws Exception {
+    var fireArmorCrash =
+        Map.of(
+            "TG_ElementalDmgRate_FIRE", "0.0",
+            "TG_SetArmor", "20",
+            "TG_SuperArmorCrashRate", "2.0");
+    var fireSkill =
+        new ToughnessEngine.Hit(11, 0, 1.0, 100, "FIRE", "NONE", ToughnessEngine.HitType.SKILL, false);
+    var fireCrash =
+        new ToughnessEngine.Hit(12, 0, 1.0, 100, "FIRE", "NONE", ToughnessEngine.HitType.CRASH, false);
+    check(
+        ToughnessDamageFormula.nativeLoss(fireArmorCrash, fireSkill) == 0.0,
+        "火属性免疫叠加护甲时 SKILL 扣韧应为 0");
+    check(
+        ToughnessDamageFormula.nativeLoss(fireArmorCrash, fireCrash) == 0.0,
+        "火属性免疫叠加护甲与破防倍率时 CRASH 扣韧应为 0");
+    var immuneEngine = ToughnessEngine.fixture(POLICY, 41, 500, true, fireArmorCrash);
+    check(!immuneEngine.hit(41, fireSkill, 100), "火属性免疫叠加护甲 SKILL 命中应返回 false");
+    check(!immuneEngine.hit(41, fireCrash, 110), "火属性免疫叠加护甲 CRASH 命中应返回 false");
+    check(immuneEngine.snapshot(41, 110).current() == 500.0, "火属性免疫叠加护甲韧性应保持 500.0");
+
+    var smashArmor = Map.of("TG_PhysicalDmgRate_SMASH", "0.0", "TG_SetArmor", "20");
+    var smashHit =
+        new ToughnessEngine.Hit(13, 0, 1.0, 100, "NONE", "SMASH", ToughnessEngine.HitType.SKILL, false);
+    check(ToughnessDamageFormula.nativeLoss(smashArmor, smashHit) == 0.0, "物理 SMASH 免疫叠加护甲扣韧应为 0");
+    var physEngine = ToughnessEngine.fixture(POLICY, 42, 500, true, smashArmor);
+    check(!physEngine.hit(42, smashHit, 100), "物理 SMASH 免疫叠加护甲命中应返回 false");
+    check(physEngine.snapshot(42, 100).current() == 500.0, "物理 SMASH 免疫叠加护甲韧性应保持 500.0");
+
+    var normalArmor = Map.of("TG_SetArmor", "20", "TG_SuperArmorCrashRate", "2.0");
+    var lowSkill =
+        new ToughnessEngine.Hit(14, 0, 0.1, 100, "FIRE", "SMASH", ToughnessEngine.HitType.SKILL, false);
+    var lowCrash =
+        new ToughnessEngine.Hit(15, 0, 0.1, 100, "FIRE", "SMASH", ToughnessEngine.HitType.CRASH, false);
+    check(
+        Math.abs(ToughnessDamageFormula.nativeLoss(normalArmor, lowSkill) - 0.1) < 1e-9,
+        "非免疫低伤叠加高护甲应保留 Math.max(.1, amount - armor) 契约");
+    check(
+        Math.abs(ToughnessDamageFormula.nativeLoss(normalArmor, lowCrash) - 0.2) < 1e-9,
+        "非免疫低伤叠加高护甲与 CRASH 倍率应保持原契约");
+
+    boolean subNanoRejected = false;
+    try {
+      ToughnessEngine.fixture(POLICY, 43, 500, true, Map.of("TG_Off_ResetTime", "1e-10"));
+    } catch (IllegalArgumentException expected) {
+      subNanoRejected = true;
+    }
+    check(subNanoRejected, "亚纳秒 TG_Off_ResetTime=1e-10 传入 fixture/add 必须显式拒绝");
+
+    var zeroImmunity =
+        ToughnessEngine.fixture(
+            POLICY, 44, 100, true, Map.of("TG_Off_ResetTime", "0.000001", "TG_UnhitableTime", "0"));
+    check(zeroImmunity.hit(44, hit(16, 0, 1, 5, ToughnessEngine.HitType.BASIC), 100), "零免疫期破韧命中");
+    check(zeroImmunity.snapshot(44, 100).broken(), "破韧瞬间应处于 broken 状态");
+    check(!zeroImmunity.snapshot(44, 1100).broken(), "到达 resetNanos 后应恢复");
+    check(
+        zeroImmunity.hit(44, hit(17, 0, 1, 5, ToughnessEngine.HitType.BASIC), 1100),
+        "TG_UnhitableTime=0 恢复后可立即再次受击");
+
+    registerBoundsFallback();
+  }
+
+  private static void registerBoundsFallback() throws Exception {
+    Path dir = Files.createTempDirectory("toughness-register-bounds-");
+    try {
+      Path dbDir = Files.createDirectories(dir.resolve("Common/Database"));
+      Files.writeString(
+          dbDir.resolve("NpcGaugeUnitValueByLevelInfo.xml"),
+          "<rows><item><key value=\"1\"/><value value=\"100\"/></item></rows>");
+      Files.writeString(dbDir.resolve("ArmorGaugeInfo.xml"), "<rows><Id value=\"A\"/></rows>");
+      Files.writeString(
+          dbDir.resolve("ToughnessGaugeInfo.xml"), "<rows><ToughnessGaugeInfo/></rows>");
+      Files.writeString(
+          dbDir.resolve("npcs.xml"),
+          """
+          <rows>
+            <item type="Fixture::Npc"><Id value="OverflowGauge"/><DefaultStatus>
+              <item><key value="UseThoughnessGauge"/><value value="true"/></item>
+              <item><key value="MaxToughnessGauge"/><value value="1e308"/></item>
+              <item><key value="Difficult_NORMAL_Tg_MaxGaugeRate"/><value value="10"/></item>
+            </DefaultStatus></item>
+            <item type="Fixture::Npc"><Id value="BadResetHigh"/><DefaultStatus>
+              <item><key value="UseThoughnessGauge"/><value value="true"/></item>
+              <item><key value="MaxToughnessGauge"/><value value="100"/></item>
+              <item><key value="TG_Off_ResetTime"/><value value="100"/></item>
+              <item><key value="Difficult_NORMAL_TgOff_ResetTimeRate"/><value value="2"/></item>
+              <item><key value="TG_UnhitableTime"/><value value="200"/></item>
+            </DefaultStatus></item>
+            <item type="Fixture::Npc"><Id value="BadResetSubNano"/><DefaultStatus>
+              <item><key value="UseThoughnessGauge"/><value value="true"/></item>
+              <item><key value="MaxToughnessGauge"/><value value="100"/></item>
+              <item><key value="TG_Off_ResetTime"/><value value="1e-10"/></item>
+              <item><key value="TG_UnhitableTime"/><value value="-5"/></item>
+            </DefaultStatus></item>
+            <item type="Fixture::Npc"><Id value="ZeroImmunityNpc"/><DefaultStatus>
+              <item><key value="UseThoughnessGauge"/><value value="true"/></item>
+              <item><key value="MaxToughnessGauge"/><value value="100"/></item>
+              <item><key value="TG_Off_ResetTime"/><value value="2"/></item>
+              <item><key value="TG_UnhitableTime"/><value value="0"/></item>
+            </DefaultStatus></item>
+          </rows>
+          """);
+      var solo = new org.jfzr.balance.SoloBalance(true, 0, 0, 0, 1, 150, 0);
+      var stats =
+          new NpcCombatStatsResolver.Stats(
+              3000, new DamageFormulaEngine.Actor(1, false, "NORMAL", Map.of()));
+      var profile = org.jfzr.balance.SingleplayerBalanceProfile.DEFAULT_PHASE4;
+      long expectedFallbackReset = profile.feedback().resetMs() * 1_000_000L;
+      long expectedFallbackImmunity = profile.feedback().immunityMs() * 1_000_000L;
+      try (var db = new Database(dir.resolve("bounds.db").toString(), solo)) {
+        try (var conn = db.open(); var stmt = conn.createStatement()) {
+          stmt.execute("CREATE TABLE Npc(Id TEXT, src_file TEXT, _parent_type TEXT)");
+          stmt.execute("CREATE TABLE NamedNpc(Id TEXT, src_file TEXT, BaseNpcId TEXT)");
+          for (String id : List.of("OverflowGauge", "BadResetHigh", "BadResetSubNano", "ZeroImmunityNpc")) {
+            stmt.execute("INSERT INTO Npc VALUES ('" + id + "', 'npcs.xml', '')");
+          }
+        }
+        var engine = new ToughnessEngine();
+        engine.configure(db, dir, "NORMAL", profile);
+
+        engine.register(101, "OverflowGauge", stats);
+        check(engine.snapshot(101, 1000L) == null, "上限溢出应跳过韧性注册且不抛异常");
+
+        engine.register(102, "BadResetHigh", stats);
+        check(engine.hit(102, hit(21, 0, 1, 5, ToughnessEngine.HitType.BASIC), 1000L), "越界时长回退后可正常破韧");
+        var snapHigh = engine.snapshot(102, 1000L);
+        check(
+            snapHigh != null
+                && snapHigh.broken()
+                && snapHigh.breakUntilNanos() == 1000L + expectedFallbackReset,
+            "TG_Off_ResetTime 缩放超界应回退默认破韧时长");
+        var recoveredHigh = engine.snapshot(102, 1000L + expectedFallbackReset);
+        check(
+            recoveredHigh != null
+                && !recoveredHigh.broken()
+                && recoveredHigh.immuneUntilNanos() == 1000L + expectedFallbackReset + expectedFallbackImmunity,
+            "TG_UnhitableTime 超界应回退默认免疫时长");
+
+        engine.register(103, "BadResetSubNano", stats);
+        check(engine.hit(103, hit(22, 0, 1, 5, ToughnessEngine.HitType.BASIC), 2000L), "亚纳秒/负免疫回退后可正常破韧");
+        var snapSub = engine.snapshot(103, 2000L);
+        check(
+            snapSub != null
+                && snapSub.broken()
+                && snapSub.breakUntilNanos() == 2000L + expectedFallbackReset,
+            "亚纳秒 TG_Off_ResetTime 在 register 中应回退默认破韧时长");
+        var recoveredSub = engine.snapshot(103, 2000L + expectedFallbackReset);
+        check(
+            recoveredSub != null
+                && recoveredSub.immuneUntilNanos() == 2000L + expectedFallbackReset + expectedFallbackImmunity,
+            "负值 TG_UnhitableTime 在 register 中应回退默认免疫时长");
+
+        engine.register(104, "ZeroImmunityNpc", stats);
+        check(engine.hit(104, hit(23, 0, 1, 5, ToughnessEngine.HitType.BASIC), 3000L), "零免疫配置破韧");
+        long recoverAt = 3000L + 2_000_000_000L;
+        check(!engine.snapshot(104, recoverAt).broken(), "合法 TG_Off_ResetTime=2s 恢复");
+        check(
+            engine.hit(104, hit(24, 0, 1, 5, ToughnessEngine.HitType.BASIC), recoverAt),
+            "合法 TG_UnhitableTime=0 在 register 中应保留零免疫期");
+      }
+    } finally {
+      try (var walk = Files.walk(dir)) {
+        walk.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+      }
+    }
+  }
+
   private static void batch() {
     var toughnessEngine = ToughnessEngine.fixture(POLICY, 1, 1e9, false, Map.of());
     for (int i = 2; i <= 128; i++) {
@@ -431,17 +598,26 @@ public final class ToughnessRegression {
   public static void main(String[] args) throws Exception {
     lifecycle();
     nativeElementalAndNullSafety();
+    immunityArmorAndDurationBounds();
     wraparound();
     batch();
     tuning();
     wire();
-    resources(Path.of(args[0]), Path.of(args[1]));
-    vectors(Path.of(args[2]));
-    System.out.println(
-        "toughness_checks="
-            + checks
-            + "; authenticated_skill_tags=99; native_wave_fixture=Ep05Stage05/Sector06; "
-            + "windows_visual_verified=false");
+    if (args.length >= 3) {
+      resources(Path.of(args[0]), Path.of(args[1]));
+      vectors(Path.of(args[2]));
+      System.out.println(
+          "toughness_checks="
+              + checks
+              + "; authenticated_skill_tags=99; native_wave_fixture=Ep05Stage05/Sector06; "
+              + "windows_visual_verified=false");
+    } else {
+      System.out.println(
+          "toughness_checks="
+              + checks
+              + "; authenticated_skill_tags=99; offline_mode=true; "
+              + "windows_visual_verified=false");
+    }
   }
 
   private static void verifyFeedbackGeometry() {
