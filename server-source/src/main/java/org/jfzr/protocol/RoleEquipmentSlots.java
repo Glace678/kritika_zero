@@ -6,7 +6,6 @@
 package org.jfzr.protocol;
 
 import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import org.slf4j.Logger;
@@ -164,55 +163,40 @@ final class RoleEquipmentSlots {
     return cursor <= inputPayload.length ? cursor : -1;
   }
 
-  static byte[] clearEquipSlotAsEmptyWString(byte[] inputPayload, int number) {
-    if (inputPayload == null || inputPayload.length < number + 56) {
+  static byte[] clearEquipSlotAsEmptyWString(byte[] inputPayload, int offset) {
+    if (inputPayload == null || inputPayload.length < offset + 56) {
       return null;
-    } else if (RoleTextFields.readU32(inputPayload, number) != -829493343) {
+    }
+    if (RoleTextFields.readU32(inputPayload, offset) != -829493343) {
       log.error("[0x4BE3] payload \u9996 tag \u975e EquipInfo/assoc\uff0c\u62d2\u7edd\u6539\u5199");
       return null;
-    } else if (RoleTextFields.readU32(inputPayload, number + 8) != -1281723469) {
-      log.error(
-          "[0x4BE3] \u69fd 0 \u5757\u7ed3\u6784\u975e\u9884\u671f\uff0c\u62d2\u7edd\u6539\u5199");
+    }
+    if (RoleTextFields.readU32(inputPayload, offset + 8) != -1281723469) {
+      log.error("[0x4BE3] \u69fd 0 \u5757\u7ed3\u6784\u975e\u9884\u671f\uff0c\u62d2\u7edd\u6539\u5199");
       return null;
-    } else {
-      int currentNumber = -1;
-
-      for (int index = number + 20; index + 4 <= inputPayload.length; index++) {
-        if (RoleTextFields.readU32(inputPayload, index) == -829490061) {
-          currentNumber = index;
-          break;
-        }
-      }
-
-      if (currentNumber < 0) {
-        log.error("[0x4BE3] \u672a\u627e\u5230 Status \u6807\u7b7e\uff0c\u62d2\u7edd\u6539\u5199");
-        return null;
-      } else {
-        byte[] copyOfRange = Arrays.copyOfRange(inputPayload, 0, number + 20);
-        RoleTextFields.writeU16LE(copyOfRange, number + 18, 30247);
-        ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(inputPayload.length);
-
-        try {
-          payloadStream.write(copyOfRange);
-          payloadStream.writeBytes(new byte[] {1, 0, 0, 0});
-          payloadStream.write(inputPayload, currentNumber, inputPayload.length - currentNumber);
-        } catch (IOException ioException) {
-          log.error("[0x4BE3] \u62fc\u63a5\u5931\u8d25: {}", ioException.toString());
-          return null;
-        }
-
-        byte[] toByteArray = payloadStream.toByteArray();
-        log.info(
-            "[0x4BE3] 槽 0 已改为空 wstring：{}B → {}B（缩 {}B，Status@0x{}）",
-            new Object[] {
-              inputPayload.length,
-              toByteArray.length,
-              inputPayload.length - toByteArray.length,
-              Integer.toHexString(currentNumber).toUpperCase()
-            });
-        return toByteArray;
+    }
+    int status = -1;
+    for (int index = offset + 20; index + 4 <= inputPayload.length; index++) {
+      if (RoleTextFields.readU32(inputPayload, index) == -829490061) {
+        status = index;
+        break;
       }
     }
+    if (status < 0) {
+      log.error("[0x4BE3] \u672a\u627e\u5230 Status \u6807\u7b7e\uff0c\u62d2\u7edd\u6539\u5199");
+      return null;
+    }
+    byte[] prefix = Arrays.copyOfRange(inputPayload, 0, offset + 20);
+    RoleTextFields.writeU16LE(prefix, offset + 18, 30247);
+    ByteArrayOutputStream stream = new ByteArrayOutputStream(inputPayload.length);
+    stream.writeBytes(prefix);
+    stream.writeBytes(new byte[] {1, 0, 0, 0});
+    stream.write(inputPayload, status, inputPayload.length - status);
+    byte[] result = stream.toByteArray();
+    log.info("[0x4BE3] 槽 0 已改为空 wstring：{}B → {}B（缩 {}B，Status@0x{}）",
+        inputPayload.length, result.length, inputPayload.length - result.length,
+        Integer.toHexString(status).toUpperCase());
+    return result;
   }
 
   static int findEquipmentClassOffset(

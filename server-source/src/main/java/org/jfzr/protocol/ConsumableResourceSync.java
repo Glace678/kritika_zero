@@ -6,9 +6,7 @@
 
 package org.jfzr.protocol;
 
-import java.util.Collections;
 import java.util.Map;
-import java.util.WeakHashMap;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.ConsumableUseDao$Resources;
 import org.jfzr.data.dao.EquipmentSnapshot;
@@ -22,55 +20,61 @@ public final class ConsumableResourceSync {
 
   private ConsumableResourceSync() {}
 
-  public static void afterPacket(GameContext gameContext, Session clientSession, Packet packet) {
-    if (clientSession.characterId() > 0 && clientSession.playerSerial() != 0) {
-      try {
-        if (packet.opcode() == 7641) {
-          CharacterDao.Character character =
-              gameContext.characters().findById((long) clientSession.characterId());
-          if (character == null) {
-            return;
-          }
-
-          int levelOffset =
-              ActorClassCodec.levelOffset(
-                  packet.body(), gameContext.classCodeOf(character.classId()));
-          long identifier = new PacketReader(packet.body(), levelOffset + 11).u64();
-          int number = (int) new PacketReader(packet.body(), levelOffset + 28).u32();
-          clientSession.combatPlayerHp((double) identifier);
-          clientSession.combatPlayerMp((double) number);
-        } else if (packet.opcode() == 8730) {
-          StatusBundleCodec.Bundle bundle = StatusBundleCodec.parse(packet.body());
-          if (bundle.serial() != clientSession.playerSerial()) {
-            return;
-          }
-
-          Double doubleValue = bundle.values().get(StatusBundleCodec.statusKey("Hp"));
-          Double currentDoubleValue = bundle.values().get(StatusBundleCodec.statusKey("Mp"));
-          if (doubleValue != null) {
-            clientSession.combatPlayerHp(doubleValue);
-          }
-
-          if (currentDoubleValue != null) {
-            clientSession.combatPlayerMp(currentDoubleValue);
-          }
-        } else if (packet.opcode() == 59254 && packet.body().length >= 12) {
-          PacketReader packetReader = new PacketReader(packet.body());
-          if (packetReader.u32() == Integer.toUnsignedLong(clientSession.playerSerial())) {
-            clientSession.combatPlayerHp((double) packetReader.u64());
-          }
-        }
-      } catch (RuntimeException runtimeException) {
-        if (packet.opcode() == 7641) {
-          clientSession.combatPlayerHp(-1.0);
-          clientSession.combatPlayerMp(-1.0);
-        }
-
-        log.warn(
-            "[consumable-resource] Unobserved resource layout opcode={}: {}",
-            Integer.toHexString(packet.opcode()),
-            runtimeException.getMessage());
+  public static void afterPacket(GameContext context, Session session, Packet packet) {
+    if (session.characterId() <= 0 || session.playerSerial() == 0) {
+      return;
+    }
+    try {
+      switch (packet.opcode()) {
+        case 7641 -> observeActor(context, session, packet);
+        case 8730 -> observeStatus(session, packet);
+        case 59254 -> observeHealth(session, packet);
+        default -> { return; }
       }
+    } catch (RuntimeException failure) {
+      if (packet.opcode() == 7641) {
+        session.combatPlayerHp(-1.0);
+        session.combatPlayerMp(-1.0);
+      }
+      log.warn("[consumable-resource] Unobserved resource layout opcode={}: {}",
+          Integer.toHexString(packet.opcode()), failure.getMessage());
+    }
+  }
+
+  private static void observeActor(GameContext context, Session session, Packet packet) {
+    CharacterDao.Character character = context.characters().findById(session.characterId());
+    if (character == null) {
+      return;
+    }
+    int offset = ActorClassCodec.levelOffset(packet.body(), context.classCodeOf(character.classId()));
+    long hp = new PacketReader(packet.body(), offset + 11).u64();
+    int mp = (int) new PacketReader(packet.body(), offset + 28).u32();
+    session.combatPlayerHp(hp);
+    session.combatPlayerMp(mp);
+  }
+
+  private static void observeStatus(Session session, Packet packet) {
+    var bundle = StatusBundleCodec.parse(packet.body());
+    if (bundle.serial() != session.playerSerial()) {
+      return;
+    }
+    Double hp = bundle.values().get(StatusBundleCodec.statusKey("Hp"));
+    Double mp = bundle.values().get(StatusBundleCodec.statusKey("Mp"));
+    if (hp != null) {
+      session.combatPlayerHp(hp);
+    }
+    if (mp != null) {
+      session.combatPlayerMp(mp);
+    }
+  }
+
+  private static void observeHealth(Session session, Packet packet) {
+    if (packet.body().length < 12) {
+      return;
+    }
+    PacketReader reader = new PacketReader(packet.body());
+    if (reader.u32() == Integer.toUnsignedLong(session.playerSerial())) {
+      session.combatPlayerHp(reader.u64());
     }
   }
 

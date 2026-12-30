@@ -31,53 +31,42 @@ public final class InventoryCapacitySync {
     }
   }
 
-  public static Packet rewrite(GameContext gameContext, Session clientSession, Packet packet) {
-    if (packet.opcode() != 15724) {
-      if (packet.opcode() == 9317 && clientSession.characterId() > 0) {
-        PacketReader packetReader = new PacketReader(packet.body());
-        String string = QuestCodec.readString(packetReader);
-        if (packetReader.u32() != 41L) {
-          return packet;
-        } else {
-          CharacterDao.Character character =
-              gameContext.characters().findById((long) clientSession.characterId());
-          if (character != null && character.name().equals(string)) {
-            InventoryCapacityDao.State state =
-                new InventoryCapacityDao(gameContext.database()).state(character.id());
-            return new Packet(
-                packet.opcode(),
-                ProgressionSync.playerInfo(
-                    string, 41, (long) state.wireLevel(), (long) state.wireLevel(), 0));
-          } else {
-            return packet;
-          }
-        }
-      } else {
-        return packet;
-      }
-    } else {
-      PacketReader currentPacketReader = new PacketReader(packet.body());
-      String currentString = QuestCodec.readString(currentPacketReader);
-      String localString = QuestCodec.readString(currentPacketReader);
-      CharacterDao.Character currentCharacter =
-          gameContext.characters().findByLoginAndName(currentString, localString);
-      if (currentCharacter == null) {
-        return packet;
-      } else {
-        int currentDynamicExpansionOffset = dynamicExpansionOffset(packet.body());
-        byte[] clone = (byte[]) packet.body().clone();
-        int number =
-            new InventoryCapacityDao(gameContext.database())
-                .state(currentCharacter.id())
-                .wireLevel();
-
-        for (int index = 0; index < 4; index++) {
-          clone[currentDynamicExpansionOffset + index] = (byte) (number >>> 8 * index);
-        }
-
-        return new Packet(packet.opcode(), clone);
-      }
+  public static Packet rewrite(GameContext context, Session session, Packet packet) {
+    if (packet.opcode() == 15724) {
+      return rewriteDynamic(context, packet);
     }
+    if (packet.opcode() != 9317 || session.characterId() <= 0) {
+      return packet;
+    }
+    PacketReader reader = new PacketReader(packet.body());
+    String player = QuestCodec.readString(reader);
+    if (reader.u32() != 41L) {
+      return packet;
+    }
+    CharacterDao.Character character = context.characters().findById(session.characterId());
+    if (character == null || !character.name().equals(player)) {
+      return packet;
+    }
+    var state = new InventoryCapacityDao(context.database()).state(character.id());
+    return new Packet(packet.opcode(),
+        ProgressionSync.playerInfo(player, 41, state.wireLevel(), state.wireLevel(), 0));
+  }
+
+  private static Packet rewriteDynamic(GameContext context, Packet packet) {
+    PacketReader reader = new PacketReader(packet.body());
+    String account = QuestCodec.readString(reader);
+    String player = QuestCodec.readString(reader);
+    CharacterDao.Character character = context.characters().findByLoginAndName(account, player);
+    if (character == null) {
+      return packet;
+    }
+    int offset = dynamicExpansionOffset(packet.body());
+    byte[] payload = packet.body().clone();
+    int level = new InventoryCapacityDao(context.database()).state(character.id()).wireLevel();
+    for (int index = 0; index < 4; index++) {
+      payload[offset + index] = (byte) (level >>> 8 * index);
+    }
+    return new Packet(packet.opcode(), payload);
   }
 
   public static int dynamicExpansionOffset(byte[] payload) {

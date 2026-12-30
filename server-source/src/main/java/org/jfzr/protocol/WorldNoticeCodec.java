@@ -30,61 +30,49 @@ public final class WorldNoticeCodec {
   }
 
   public static WorldNoticeCodec.Notice decode(byte[] payload) {
-    PacketReader packetReader = new PacketReader(payload);
-
+    PacketReader reader = new PacketReader(payload);
     try {
-      long u32 = packetReader.u32();
-      String currentWide = wide(packetReader);
-      int currentU32 = (int) packetReader.u32();
-      String localWide = wide(packetReader);
-      if (packetReader.u16() == OpcodeHash.hash16("ResultItemNames")
-          && packetReader.u16() == OpcodeHash.hash16("array")) {
-        long localU32 = packetReader.u32();
-        if (localU32 > (long) (packetReader.remaining() / 4)) {
-          throw new IllegalArgumentException("notice array size");
-        } else {
-          ArrayList entries = new ArrayList();
-
-          for (int index = 0; (long) index < localU32; index++) {
-            entries.add(wide(packetReader));
-          }
-
-          long u64 = packetReader.u64();
-          int u322 = (int) packetReader.u32();
-          if (packetReader.remaining() != 0) {
-            throw new IllegalArgumentException("unread notice bytes");
-          } else {
-            return new WorldNoticeCodec.Notice(
-                u32, currentWide, currentU32, localWide, entries, u64, u322);
-          }
-        }
-      } else {
+      long type = reader.u32();
+      String player = wide(reader);
+      int level = (int) reader.u32();
+      String item = wide(reader);
+      if (reader.u16() != OpcodeHash.hash16("ResultItemNames")
+          || reader.u16() != OpcodeHash.hash16("array")) {
         throw new IllegalArgumentException("notice array tags");
       }
-    } catch (IndexOutOfBoundsException indexOutOfBoundsException) {
-      throw new IllegalArgumentException("truncated notice", indexOutOfBoundsException);
+      long count = reader.u32();
+      if (count > reader.remaining() / 4) {
+        throw new IllegalArgumentException("notice array size");
+      }
+      var entries = new ArrayList<String>();
+      for (int index = 0; index < count; index++) {
+        entries.add(wide(reader));
+      }
+      long serial = reader.u64();
+      int gold = (int) reader.u32();
+      if (reader.remaining() != 0) {
+        throw new IllegalArgumentException("unread notice bytes");
+      }
+      return new WorldNoticeCodec.Notice(type, player, level, item, entries, serial, gold);
+    } catch (IndexOutOfBoundsException failure) {
+      throw new IllegalArgumentException("truncated notice", failure);
     }
   }
 
-  private static String wide(PacketReader packetReader) {
-    int u16 = packetReader.u16();
-    if (u16 >= 1 && u16 * 2 <= packetReader.remaining()) {
-      byte[] currentBytes = packetReader.bytes(u16 * 2);
-      if (currentBytes[currentBytes.length - 1] == 0
-          && currentBytes[currentBytes.length - 2] == 0) {
-        String text =
-            new String(currentBytes, 0, currentBytes.length - 2, StandardCharsets.UTF_16LE);
-        if (text.indexOf(0) >= 0) {
-          throw new IllegalArgumentException("notice embedded NUL");
-        } else {
-          return text;
-        }
-      } else {
-        throw new IllegalArgumentException("notice string terminator");
-      }
-    } else {
+  private static String wide(PacketReader reader) {
+    int units = reader.u16();
+    if (units < 1 || units * 2 > reader.remaining()) {
       throw new IllegalArgumentException("notice string length");
     }
+    byte[] bytes = reader.bytes(units * 2);
+    if (bytes[bytes.length - 1] != 0 || bytes[bytes.length - 2] != 0) {
+      throw new IllegalArgumentException("notice string terminator");
+    }
+    String text = new String(bytes, 0, bytes.length - 2, StandardCharsets.UTF_16LE);
+    if (text.indexOf(0) >= 0) {
+      throw new IllegalArgumentException("notice embedded NUL");
+    }
+    return text;
   }
 
   public static record Notice(
