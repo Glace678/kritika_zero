@@ -235,23 +235,30 @@ public final class TownShopSync {
 
   private record Sale(long gold, TownStackSaleJournal.Sale journal, long ticket) {}
 
+  private static boolean isUnsellableFlag(String flag) {
+    return flag != null
+        && Set.of("false", "no", "n", "0").contains(flag.trim().toLowerCase(Locale.ROOT));
+  }
+
   private static Sale sellInventorySlot(
       Connection connection, Database db, long id, String vendor, int a, int b, int n, long wallet)
       throws Exception {
+    String expireGuard =
+        org.jfzr.economy.TradeModels.columnExists(connection, "character_inventory", "expire_time")
+            ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
+            : "";
     try (var findCharacterInventory =
         connection.prepareStatement(
             "SELECT v.id,v.stack_count,i.SellPrice,i.PriceCategory,i.Grade,CAST(i.ItemLevel"
                 + " AS INTEGER),i.CanSellTotheShop,i.Id FROM character_inventory v JOIN ItemInfo i"
                 + " ON i.row_id=v.item_row_id WHERE v.character_id=? AND v.tab=? AND"
-                + " v.slot_index=? AND v.equipped=0")) {
+                + " v.slot_index=? AND v.equipped=0"
+                + expireGuard)) {
       findCharacterInventory.setLong(1, id);
       findCharacterInventory.setInt(2, a);
       findCharacterInventory.setInt(3, b);
       try (var rows2 = findCharacterInventory.executeQuery()) {
-        if (!rows2.next()
-            || rows2.getInt(2) < n
-            || Set.of("false", "no", "0")
-                .contains(String.valueOf(rows2.getString(7)).toLowerCase(Locale.ROOT))) {
+        if (!rows2.next() || rows2.getInt(2) < n || isUnsellableFlag(rows2.getString(7))) {
           throw new IllegalArgumentException("Item cannot be sold");
         }
 
