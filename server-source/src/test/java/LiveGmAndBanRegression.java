@@ -125,6 +125,7 @@ public final class LiveGmAndBanRegression {
         verifyFairPlayPolicyRateRbac(db, adminClient, base, aCookie, csrf);
         String charRb = verifyCharacterEdit(db, adminClient, base, aCookie, csrf);
         verifyCharacterRollback(db, adminClient, base, aCookie, csrf, charRb);
+        verifyCharacterLevelValidation(db, adminClient, base, aCookie, csrf);
 
         verifyMailLifecycle(db, adminClient, base, aCookie, csrf);
         verifyMuteAndBroadcast(db, adminClient, base, aCookie, csrf);
@@ -215,6 +216,25 @@ public final class LiveGmAndBanRegression {
               + " MaxPossessionLimit INTEGER DEFAULT 0, EquipInfo_MaxDurability REAL DEFAULT 100)");
       AdminSupport.update(
           connection, "INSERT OR IGNORE INTO ItemInfo(Id) VALUES('Event_Bind_EnhanceStone')");
+      AdminSupport.update(
+          connection,
+          "CREATE TABLE IF NOT EXISTS gameplay_setting("
+              + "key TEXT PRIMARY KEY,value TEXT NOT NULL,source TEXT NOT NULL)");
+      AdminSupport.update(
+          connection,
+          "INSERT OR REPLACE INTO gameplay_setting(key,value,source) VALUES('progression.max_level','70','test')");
+      AdminSupport.update(
+          connection,
+          "CREATE TABLE IF NOT EXISTS character_exp_curve("
+              + "level INTEGER PRIMARY KEY,required_exp INTEGER NOT NULL CHECK(required_exp>0),source TEXT NOT NULL)");
+      for (int lv = 1; lv <= 70; lv++) {
+        AdminSupport.update(
+            connection,
+            "INSERT OR REPLACE INTO character_exp_curve(level,required_exp,source) VALUES(?,?,?)",
+            lv,
+            lv * 1000L,
+            "test");
+      }
     }
   }
 
@@ -520,6 +540,9 @@ public final class LiveGmAndBanRegression {
                   currentConnection, "SELECT vip_step FROM character_vip WHERE character_id=10")
               == 9,
           "vip updated");
+      ok(
+          org.jfzr.data.dao.CharacterProgressionDao.required(currentConnection, 70) > 0L,
+          "downstream progression curve available for level 70");
     }
     return charRb;
   }
@@ -552,6 +575,174 @@ public final class LiveGmAndBanRegression {
                   localConnection, "SELECT vip_step FROM character_vip WHERE character_id=10")
               == 2,
           "vip rolled back");
+    }
+  }
+
+  private static void verifyCharacterLevelValidation(
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    long auditBefore = countRowsIfTableExists(db, "p9_admin_audit_log");
+    var overCapRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "edit_character", "id", "10", "level", "100"));
+    ok(overCapRes.statusCode() == 400, "level=100 over max_level=70 rejected 400");
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=10") == 30,
+          "over-cap level leaves game_character.level unchanged");
+      ok(
+          countRowsIfTableExists(db, "p9_admin_audit_log") == auditBefore,
+          "over-cap level writes no audit row");
+    }
+
+    try {
+      try (var conn = db.open()) {
+        AdminSupport.update(conn, "DELETE FROM character_exp_curve WHERE level=65");
+      }
+      var missingCurveRes =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form("action", "edit_character", "id", "10", "level", "65"));
+      ok(missingCurveRes.statusCode() == 400, "missing curve row rejected 400");
+      try (var conn = db.open()) {
+        ok(
+            AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=10") == 30,
+            "missing curve leaves game_character.level unchanged");
+        ok(
+            countRowsIfTableExists(db, "p9_admin_audit_log") == auditBefore,
+            "missing curve writes no audit row");
+      }
+    } finally {
+      try (var conn = db.open()) {
+        AdminSupport.update(
+            conn,
+            "INSERT OR REPLACE INTO character_exp_curve(level,required_exp,source) VALUES(65,65000,'test')");
+      }
+    }
+
+    try {
+      try (var conn = db.open()) {
+        AdminSupport.update(
+            conn, "DELETE FROM gameplay_setting WHERE key='progression.max_level'");
+      }
+      var missingMaxRes =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form("action", "edit_character", "id", "10", "level", "50"));
+      ok(missingMaxRes.statusCode() == 400, "missing progression.max_level rejected 400");
+      try (var conn = db.open()) {
+        AdminSupport.update(
+            conn,
+            "INSERT OR REPLACE INTO gameplay_setting(key,value,source) VALUES('progression.max_level','not_a_number','test')");
+      }
+      var invalidMaxRes =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form("action", "edit_character", "id", "10", "level", "50"));
+      ok(invalidMaxRes.statusCode() == 400, "non-numeric progression.max_level rejected 400");
+      try (var conn = db.open()) {
+        ok(
+            AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=10") == 30,
+            "missing/invalid max_level leaves game_character.level unchanged");
+        ok(
+            countRowsIfTableExists(db, "p9_admin_audit_log") == auditBefore,
+            "missing/invalid max_level writes no audit row");
+      }
+    } finally {
+      try (var conn = db.open()) {
+        AdminSupport.update(
+            conn,
+            "INSERT OR REPLACE INTO gameplay_setting(key,value,source) VALUES('progression.max_level','70','test')");
+      }
+    }
+
+    // Omitting level still allows editing gold without triggering level validation
+    var goldOnlyRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "edit_character", "id", "10", "gold", "5555"));
+    ok(
+        goldOnlyRes.statusCode() == 200 && goldOnlyRes.body().contains("\"ok\":true"),
+        "gold-only edit without level succeeds 200");
+    String goldOnlyRb = extractJsonString(goldOnlyRes.body(), "rollbackToken");
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=10") == 30
+              && AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=10") == 5555,
+          "gold-only edit updates gold and preserves level");
+    }
+    var rbGoldOnly =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "rollback", "token", goldOnlyRb));
+    ok(rbGoldOnly.statusCode() == 200, "gold-only edit rolled back");
+
+    // Pre-existing over-cap character can still be edited for gold-only or corrected down to level=70
+    try {
+      try (var conn = db.open()) {
+        AdminSupport.update(conn, "UPDATE game_character SET level=100 WHERE id=10");
+      }
+      var legacyGoldRes =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form("action", "edit_character", "id", "10", "gold", "5100"));
+      ok(
+          legacyGoldRes.statusCode() == 200,
+          "pre-existing level=100 character can still edit gold without level");
+      String legacyGoldRb = extractJsonString(legacyGoldRes.body(), "rollbackToken");
+      ok(
+          post(
+                      adminClient,
+                      base + "/api/gm",
+                      aCookie,
+                      csrf,
+                      form("action", "rollback", "token", legacyGoldRb))
+                  .statusCode()
+              == 200,
+          "legacy gold edit rolled back");
+
+      var repairLevelRes =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form("action", "edit_character", "id", "10", "level", "70"));
+      ok(repairLevelRes.statusCode() == 200, "repairing level=100 down to level=70 succeeds 200");
+      try (var conn = db.open()) {
+        ok(
+            AdminSupport.scalar(conn, "SELECT level FROM game_character WHERE id=10") == 70,
+            "repaired level persisted as 70");
+        ok(
+            org.jfzr.data.dao.CharacterProgressionDao.required(conn, 70) > 0L,
+            "CharacterProgressionDao.required succeeds for repaired level 70");
+      }
+    } finally {
+      try (var conn = db.open()) {
+        AdminSupport.update(conn, "UPDATE game_character SET level=30, gold=5000 WHERE id=10");
+      }
     }
   }
 

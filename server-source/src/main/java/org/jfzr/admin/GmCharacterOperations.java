@@ -172,8 +172,8 @@ final class GmCharacterOperations {
   private static CharacterFields requestedFields(
       Map<String, String> args, Map<String, Object> before, long vipBefore) {
     long level =
-        args.containsKey("level") && !args.get("level").isBlank()
-            ? number(args, "level", 1, 100)
+        args.get("level") != null && !args.get("level").isBlank()
+            ? number(args, "level", 1, Integer.MAX_VALUE)
             : ((Number) before.get("level")).longValue();
     long exp =
         args.containsKey("exp") && !args.get("exp").isBlank()
@@ -193,6 +193,40 @@ final class GmCharacterOperations {
             : vipBefore;
 
     return new CharacterFields(level, exp, gold, cash, vip);
+  }
+
+  private static void validateRequestedLevel(Connection connection, long level) throws Exception {
+    boolean hasSettingTable =
+        scalar(
+                connection,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='gameplay_setting'")
+            > 0;
+    check(hasSettingTable, "level_cap_unavailable");
+    var settingRows =
+        rows(connection, "SELECT value FROM gameplay_setting WHERE key='progression.max_level'");
+    check(
+        !settingRows.isEmpty() && settingRows.getFirst().get("value") != null,
+        "level_cap_unavailable");
+    int maxLevel;
+    try {
+      maxLevel = Integer.parseInt(String.valueOf(settingRows.getFirst().get("value")).strip());
+    } catch (NumberFormatException ex) {
+      throw new IllegalArgumentException("level_cap_unavailable", ex);
+    }
+    check(maxLevel > 0, "level_cap_unavailable");
+    check(level >= 1 && level <= maxLevel, "level_exceeds_max");
+    boolean hasCurveTable =
+        scalar(
+                connection,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='character_exp_curve'")
+            > 0;
+    check(hasCurveTable, "level_curve_missing");
+    long curveCount =
+        scalar(
+            connection,
+            "SELECT COUNT(*) FROM character_exp_curve WHERE level=? AND required_exp > 0",
+            level);
+    check(curveCount == 1, "level_curve_missing");
   }
 
   private static Map<String, Object> characterResponse(
@@ -224,6 +258,9 @@ final class GmCharacterOperations {
           long vipBefore = snapshot.vipBefore();
           var values = requestedFields(args, before, vipBefore);
           long level = values.level();
+          if (args.get("level") != null && !args.get("level").isBlank()) {
+            validateRequestedLevel(connection, level);
+          }
           long exp = values.exp();
           long gold = values.gold();
           long cash = values.cash();
