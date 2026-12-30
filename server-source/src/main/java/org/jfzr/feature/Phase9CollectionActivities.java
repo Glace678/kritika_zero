@@ -72,15 +72,20 @@ public final class Phase9CollectionActivities {
           long account =
               Phase9Endgame.one(
                   connection, "SELECT account_id FROM game_character WHERE id=?", ctx.who);
+          StringBuilder itemSql =
+              new StringBuilder(
+                  "SELECT count(*) FROM character_inventory WHERE character_id=? AND"
+                      + " item_id=? AND stack_count>0");
+          if (TradeModels.columnExists(connection, "character_inventory", "equipped")) {
+            itemSql.append(" AND equipped=0");
+          }
+          if (TradeModels.columnExists(connection, "character_inventory", "expire_time")) {
+            itemSql.append(
+                " AND (coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))");
+          }
+          String query = itemSql.toString();
           for (String item : currentEntry.targetItems()) {
-            Phase9Endgame.require(
-                one(
-                        connection,
-                        "SELECT count(*) FROM character_inventory WHERE character_id=? AND"
-                            + " item_id=? AND stack_count>0",
-                        ctx.who,
-                        item)
-                    > 0);
+            Phase9Endgame.require(one(connection, query, ctx.who, item) > 0);
           }
           return exec(
                   connection,
