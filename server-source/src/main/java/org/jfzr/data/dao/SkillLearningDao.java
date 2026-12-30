@@ -12,9 +12,11 @@ import java.sql.ResultSet;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.SdbSectorReader;
 import org.jfzr.protocol.SkillActionCodec;
@@ -253,11 +255,19 @@ public final class SkillLearningDao {
       Map<String, Integer> currentOrderedLookup)
       throws Exception {
     int totalAwakeningPoints = 0;
+    Set<Integer> seenHashes = new HashSet<>();
+    Set<String> seenSkillIds = new HashSet<>();
     for (SkillActionCodec.Target target : request.targets()) {
+      if (!seenHashes.add(target.hash())) {
+        throw new SkillLearningDao.Rejected("Duplicate skill target", 4);
+      }
       SkillLearningDao.Definition localDefinition =
           definitionByKey.get(target.hash());
       if (localDefinition == null) {
         throw new SkillLearningDao.Rejected("Unknown skill hash", 4);
+      }
+      if (!seenSkillIds.add(localDefinition.id())) {
+        throw new SkillLearningDao.Rejected("Duplicate skill target", 4);
       }
 
       if (!text.equals(localDefinition.owner())
