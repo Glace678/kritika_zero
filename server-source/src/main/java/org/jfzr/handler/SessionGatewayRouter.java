@@ -16,6 +16,7 @@ import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12CombatReports;
+import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.game.MonsterExperienceSync;
 import org.jfzr.game.SessionSelectionSync;
 import org.jfzr.game.StageBusinessFrames;
@@ -25,6 +26,7 @@ import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.LoginTailFrames;
 import org.jfzr.protocol.NativeScalarCodec;
 import org.jfzr.protocol.NativeStructuredCodec;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PlayerManagement;
 import org.jfzr.protocol.QuestStateNativeCodec;
@@ -52,6 +54,26 @@ final class SessionGatewayRouter {
     index.game("gateway.clock", SessionGatewayRouter::onRequestServerTime, OP_REQUEST_SERVER_TIME);
     index.game("gateway.confirm", SessionGatewayRouter::onSecondPassword, OP_SECOND_PASSWORD);
     index.game("gateway.command", (h, s, p) -> h.ctx.loginFrames().clearInputCommandReset(s, p), OP_GATEWAY_COMMAND);
+    index.game("gateway.logoff", SessionGatewayRouter::onLogOff, OP_LOGOFF);
+  }
+
+  static void onLogOff(GameHandler game, Session clientSession, Packet packet) {
+    if (clientSession == null || clientSession.shutdownRequested()) {
+      return;
+    }
+    clientSession.shutdownRequested(true);
+    P12WaveRouter.flushBatchEngine(game.ctx.database());
+    Packet reply = P12BinaryWireCodec.encodeS2c(F_LOGOFF, Map.of("Result", 0));
+    log.info(
+        "[Game] LogOff (0x7B9C) received session={} account={} char={} -> sending 0xD925 and closing",
+        clientSession.id(),
+        clientSession.account(),
+        clientSession.characterId());
+    if (clientSession.channel() != null) {
+      game.ctx.sendPacketAndClose(clientSession, reply);
+      return;
+    }
+    game.onDisconnect(clientSession);
   }
 
   static void onGatewaySelection(GameHandler game, Session clientSession, Packet packet) {
