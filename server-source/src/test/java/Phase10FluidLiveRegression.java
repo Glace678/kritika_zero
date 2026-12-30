@@ -21,6 +21,7 @@ public final class Phase10FluidLiveRegression {
         testContactAndSamples(live, zones);
         testCapacityAndClock(live, zones);
         testMinimumResidencyProtection(zones);
+        testExtremeFiniteVelocityClamping(zones);
         System.out.println("{\"case\":\"live_patch_adapter\",\"passed\":true,\"patch_cap\":2,"
                 + "\"max_substeps_per_patch_per_advance\":4,\"snapshot_sample_cap\":256}");
     }
@@ -135,6 +136,67 @@ public final class Phase10FluidLiveRegression {
                 .isPresent(), "new window admits immediately after idle expiry");
         check(guarded.stats().evictions() == 3 && guarded.stats().residentPatches() == 1,
                 "no eviction needed when capacity is available");
+    }
+
+    private static void testExtremeFiniteVelocityClamping(List<Zone> zones) {
+        LiveWaterPatches live = new LiveWaterPatches(NavTerrain.fromZones(zones), 2);
+        Zone zone = zones.get(0);
+        Vec p = point(zone);
+        live.advance(START);
+
+        LiveWaterPatches.ContactResult diagonal = live.contact(
+                zone, p, new Vec(Double.MAX_VALUE, 0.0, Double.MAX_VALUE),
+                WaterInteraction.Action.SLIDE, START).orElseThrow();
+        WaterInteraction.Splash diagSplash = diagonal.exchange().splash();
+        check(Math.abs(Math.hypot(diagSplash.vx(), diagSplash.vy()) - 6.0) < 1e-9,
+                "diagonal MAX_VALUE splash speed clamped to 6.0 m/s");
+        check(diagSplash.vx() > 0.0 && diagSplash.vy() > 0.0
+                && Math.abs(diagSplash.vx() - diagSplash.vy()) < 1e-9,
+                "diagonal MAX_VALUE splash preserves +x/+z direction");
+        check(diagonal.exchange().reactionX() < 0.0 && diagonal.exchange().reactionY() < 0.0,
+                "diagonal MAX_VALUE produces opposing negative reaction");
+
+        LiveWaterPatches.ContactResult negAxis = live.contact(
+                zone, p, new Vec(0.0, 0.0, -Double.MAX_VALUE),
+                WaterInteraction.Action.SLIDE, START).orElseThrow();
+        check(Math.abs(negAxis.exchange().splash().vx()) < 1e-9
+                && Math.abs(negAxis.exchange().splash().vy() + 6.0) < 1e-9,
+                "-z MAX_VALUE clamps to (0, -12.0) and splash (0, -6.0)");
+
+        LiveWaterPatches.ContactResult subnormal = live.contact(
+                zone, p, new Vec(Double.MIN_VALUE, 0.0, Double.MIN_VALUE),
+                WaterInteraction.Action.STEP, START).orElseThrow();
+        check(Double.isFinite(subnormal.exchange().reactionX())
+                && Double.isFinite(subnormal.exchange().splash().vx()),
+                "subnormal velocity remains finite without NaN");
+
+        testFlowingExtremeVelocityReaction(zones, zone, p);
+    }
+
+    private static void testFlowingExtremeVelocityReaction(List<Zone> zones, Zone zone, Vec p) {
+        LiveWaterPatches flowing = new LiveWaterPatches(NavTerrain.fromZones(zones), 2);
+        flowing.advance(START);
+        flowing.contact(zone, p, new Vec(6.0, 0.0, 0.0), WaterInteraction.Action.AREA_SKILL, START)
+                .orElseThrow();
+
+        LiveWaterPatches.ContactResult flowDiag = flowing.contact(
+                zone, p, new Vec(Double.MAX_VALUE, 0.0, Double.MAX_VALUE),
+                WaterInteraction.Action.SLIDE, START).orElseThrow();
+        check(Math.abs(Math.hypot(flowDiag.exchange().splash().vx(), flowDiag.exchange().splash().vy()) - 6.0) < 1e-9,
+                "flowing diagonal MAX_VALUE splash speed clamped to 6.0 m/s");
+        check(flowDiag.exchange().reactionX() < 0.0,
+                "flowing water diagonal MAX_VALUE yields negative reaction instead of reverse braking");
+
+        LiveWaterPatches.ContactResult flowAxis = flowing.contact(
+                zone, p, new Vec(Double.MAX_VALUE, 0.0, 0.0),
+                WaterInteraction.Action.SLIDE, START).orElseThrow();
+        WaterInteraction.Splash axisSplash = flowAxis.exchange().splash();
+        check(Math.abs(Math.hypot(axisSplash.vx(), axisSplash.vy()) - 6.0) < 1e-9,
+                "flowing +x MAX_VALUE splash speed clamped to 6.0 m/s");
+        check(axisSplash.vx() > 0.0 && Math.abs(axisSplash.vy()) < 1e-9,
+                "flowing +x MAX_VALUE splash preserves +x direction");
+        check(flowAxis.exchange().reactionX() < 0.0,
+                "flowing water +x MAX_VALUE yields negative reaction instead of reverse braking");
     }
 
     private static Vec point(Zone zone) {

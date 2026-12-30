@@ -150,6 +150,27 @@ public final class WaterPhysicsBoundaryRegressionTest {
         () -> FluidDragModel.energy(null, 0.5), "fluid input", "energy null velocity");
     double zeroDepthEnergy = FluidDragModel.energy(new Vec(2.0, 0.0, 0.0), 0.0);
     check(Double.isFinite(zeroDepthEnergy) && zeroDepthEnergy >= 0.0, "energy zero depth valid");
+
+    Vec heavyDrop = new Vec(0.0, -4.0, 0.0);
+    expectIllegalArgument(
+        () -> FluidDragModel.effect(heavyDrop, -5.0),
+        "fluid input",
+        "effect rejects negative depth even when vy < -3.5");
+    expectIllegalArgument(
+        () -> FluidDragModel.effect(heavyDrop, Double.NaN),
+        "fluid input",
+        "effect rejects NaN depth even when vy < -3.5");
+    expectIllegalArgument(
+        () -> FluidDragModel.effect(heavyDrop, Double.POSITIVE_INFINITY),
+        "fluid input",
+        "effect rejects infinite depth even when vy < -3.5");
+    expectIllegalArgument(
+        () -> FluidDragModel.effect(null, 0.5),
+        "fluid input",
+        "effect rejects null velocity with fluid input");
+    check(
+        "water_impact_heavy".equals(FluidDragModel.effect(heavyDrop, 0.0)),
+        "effect preserves water_impact_heavy for valid zero depth and vy < -3.5");
   }
 
   private static void zoneDepthValidation() {

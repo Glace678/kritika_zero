@@ -165,14 +165,21 @@ public final class LiveWaterPatches {
         }
         resident.lastContact = nowNanos;
         CellAddress address = new CellAddress(located.get().localX(), located.get().localY());
-        double speed = Math.hypot(velocity.x(), velocity.z());
-        if (speed == 0.0 || !wet(resident.patch.water(), address)) {
+        double vx = velocity.x();
+        double vz = velocity.z();
+        double maxAbs = Math.max(Math.abs(vx), Math.abs(vz));
+        if (maxAbs == 0.0 || !wet(resident.patch.water(), address)) {
             return Optional.empty();
         }
-        double motionScale = Math.min(1.0, MAX_CONTACT_SPEED / speed);
+        double nx = vx / maxAbs;
+        double nz = vz / maxAbs;
+        double unitNorm = Math.hypot(nx, nz);
+        if (maxAbs > MAX_CONTACT_SPEED / unitNorm) {
+            vx = (nx / unitNorm) * MAX_CONTACT_SPEED;
+            vz = (nz / unitNorm) * MAX_CONTACT_SPEED;
+        }
         WaterInteraction.Exchange exchange = WaterInteraction.contact(resident.patch.water(), address.x(),
-                address.y(), action, ESTIMATED_ACTOR_MASS, velocity.x() * motionScale,
-                velocity.z() * motionScale, PATCH_DENSITY);
+                address.y(), action, ESTIMATED_ACTOR_MASS, vx, vz, PATCH_DENSITY);
         WaterInteraction.Splash translated = translate(exchange.splash(), resident.patch);
         WaterInteraction.Exchange worldExchange = new WaterInteraction.Exchange(
                 exchange.reactionX(), exchange.reactionY(), exchange.fluidWorkJoules(), translated);

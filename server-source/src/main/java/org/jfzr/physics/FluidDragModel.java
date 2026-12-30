@@ -27,7 +27,8 @@ public final class FluidDragModel {
   }
 
   public static String effect(Vec v, double depth) {
-    if (v.y() < -3.5 || energy(v, depth) > .85) {
+    double impactEnergy = energy(v, depth);
+    if (v.y() < -3.5 || impactEnergy > .85) {
       return "water_impact_heavy";
     }
 
