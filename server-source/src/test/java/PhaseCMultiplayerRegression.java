@@ -2358,6 +2358,7 @@ public final class PhaseCMultiplayerRegression {
   private static void testPartyDungeonRuntimeSyncAndConcurrency() {
     testRuntimeLeaderTransferLeaveAndDropSync();
     testRuntimeCombatOutsiderAndDepartedGuard();
+    testRuntimeDropAndVitalsGuards();
     testRuntimeLootRuleAndConfigJoinGuards();
     testConcurrentEnterWaitingSingleRunId();
     testConcurrentMemberMutationWithDropsAndDamage();
@@ -2461,6 +2462,101 @@ public final class PhaseCMultiplayerRegression {
     var bobHit = ds.applyMonsterDamage(partySerial, 9001, 120L, bob.characterId());
     check(bobHit != null && bobHit.hp() == 380L && hpEvents.get() == 1,
         "syncB in-party Bob(102) damage succeeds with HP=380");
+  }
+
+  private static void testRuntimeDropAndVitalsGuards() {
+    SessionManager sessions = new SessionManager();
+    PartyRuntimeService parties =
+        new PartyRuntimeService(sessions, new RoomInviteLobbyService(), st -> true, (p, pk) -> {});
+    Session alice = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 102, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 103, "Carol", "TownA", "S1", 8f, 0f);
+    Session dave = makeSession(sessions, 104, "Dave", "TownA", "S1", 12f, 0f);
+    Session eve = makeSession(sessions, 105, "Eve", "TownA", "S1", 16f, 0f);
+    int partySerial =
+        parties.createParty(alice, "GuardRun", "TownA", 101, "TownA", 2, 4, "", false).party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    parties.invite(alice, "Carol");
+    parties.respondInvite(carol, 0);
+    parties.invite(alice, "Dave");
+    parties.respondInvite(dave, 0);
+    check(parties.setLootRule(alice, LootRule.ROUND_ROBIN).status() == PartyModels.Status.OK,
+        "guard set ROUND_ROBIN");
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    parties.setReady(carol, true);
+    parties.setReady(dave, true);
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.OK, "guard start run");
+
+    PartyDungeonSync ds = parties.dungeonSync();
+    AtomicInteger dropEvents = new AtomicInteger();
+    AtomicInteger vitalsEvents = new AtomicInteger();
+    ds.setListener(new PartyDungeonSync.DungeonEventListener() {
+      @Override public void onDropAssigned(
+          PartyDungeonSync.RunSnapshot run, PartyDungeonSync.DropAssignment drop) {
+        dropEvents.incrementAndGet();
+      }
+      @Override public void onMemberVitalsChanged(
+          PartyDungeonSync.RunSnapshot run, PartyDungeonSync.MemberVitals vitals) {
+        vitalsEvents.incrementAndGet();
+      }
+    });
+
+    check(parties.kick(alice, "Carol").status() == PartyModels.Status.OK, "guard kick Carol");
+    check(parties.leave(dave).status() == PartyModels.Status.OK, "guard Dave leaves");
+
+    var firstDrop = ds.assignDrop(partySerial, "guard-drop-1", "Sword_G", 1, alice.characterId());
+    var dupDrop = ds.assignDrop(partySerial, "guard-drop-1", "Sword_G", 1, bob.characterId());
+    check(firstDrop != null && firstDrop.ownerCharId() == 101 && dupDrop != null
+        && dupDrop.ownerCharId() == 101 && dropEvents.get() == 1,
+        "guard active drop and idempotent replay");
+
+    check(ds.assignDrop(partySerial, "guard-kick", "Gem", 1, carol.characterId()) == null,
+        "guard kicked Carol assignDrop rejected");
+    check(ds.assignDrop(partySerial, "guard-leave", "Gem", 1, dave.characterId()) == null,
+        "guard departed Dave assignDrop rejected");
+    check(ds.assignDrop(partySerial, "guard-outsider", "Gem", 1, eve.characterId()) == null,
+        "guard outsider Eve assignDrop rejected");
+    check(ds.assignDrop(partySerial, "guard-drop-1", "Sword_G", 1, eve.characterId()) == null,
+        "guard outsider replay of existing dropId rejected");
+    check(dropEvents.get() == 1 && ds.snapshot(partySerial).drops().size() == 1,
+        "guard rejected assignDrop writes no drop and fires 0 callbacks");
+
+    var secondDrop = ds.assignDrop(partySerial, "guard-drop-2", "Shield_G", 1, bob.characterId());
+    check(secondDrop != null && secondDrop.ownerCharId() == 102 && dropEvents.get() == 2,
+        "guard roundRobinCursor not advanced by rejected callers");
+
+    var activeVitals = ds.syncMemberVitals(partySerial, alice.characterId(), 800L, 1000L, 300, 500);
+    check(activeVitals != null && activeVitals.hp() == 800L && vitalsEvents.get() == 1,
+        "guard active syncMemberVitals succeeds");
+
+    check(ds.completeRun(partySerial).completed(), "guard completeRun");
+    var frozenSnap = ds.snapshot(partySerial);
+    int dropsAfterComplete = dropEvents.get();
+    int vitalsAfterComplete = vitalsEvents.get();
+
+    check(ds.assignDrop(partySerial, "guard-post-new", "Orb_G", 1, alice.characterId()) == null,
+        "guard post-complete new assignDrop rejected");
+    check(ds.assignDrop(partySerial, "guard-drop-1", "Sword_G", 1, alice.characterId()) == null,
+        "guard post-complete existing dropId assignDrop rejected");
+    check(ds.syncMemberVitals(partySerial, alice.characterId(), 120L, 1000L, 40, 500) == null,
+        "guard post-complete syncMemberVitals rejected");
+    var snapAfterRejected = ds.snapshot(partySerial);
+    check(dropEvents.get() == dropsAfterComplete && vitalsEvents.get() == vitalsAfterComplete
+        && snapAfterRejected.drops().equals(frozenSnap.drops())
+        && snapAfterRejected.memberVitals().equals(frozenSnap.memberVitals()),
+        "guard post-complete drops and vitals remain frozen with 0 callbacks");
+
+    var updatedParty = parties.syncMemberInfo(alice, 650L, 1000L, 210, 500, 35, 3);
+    var aliceMember = updatedParty.members().stream()
+        .filter(m -> m.characterId() == alice.characterId()).findFirst().orElse(null);
+    check(aliceMember != null && aliceMember.hp() == 650L && aliceMember.mp() == 210
+        && aliceMember.level() == 35 && aliceMember.classType() == 3,
+        "guard post-complete syncMemberInfo still updates PartySnapshot");
+    check(vitalsEvents.get() == vitalsAfterComplete
+        && ds.snapshot(partySerial).memberVitals().equals(frozenSnap.memberVitals()),
+        "guard post-complete syncMemberInfo does not mutate run vitals or fire callback");
   }
 
   private static void testRuntimeLootRuleAndConfigJoinGuards() {
