@@ -21,7 +21,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import org.w3c.dom.Element;
 
-final class RegisteredProjectileCatalog {
+public final class RegisteredProjectileCatalog {
   static final double MAX_PROJECTILE_RATE = 100_000.0;
 
   enum LegacyRatesStatus {
@@ -32,7 +32,11 @@ final class RegisteredProjectileCatalog {
 
   private RegisteredProjectileCatalog() {}
 
-  private record Catalog(Map<String, List<Double>> rates, Set<String> untrusted, boolean malformed) {}
+  private record Catalog(
+      Map<String, List<Double>> rates,
+      Map<String, Double> maxRanges,
+      Set<String> untrusted,
+      boolean malformed) {}
 
   private static final Map<Path, Catalog> PROJECTILES = new ConcurrentHashMap<>();
 
@@ -104,6 +108,19 @@ final class RegisteredProjectileCatalog {
     return catalog.malformed() || catalog.untrusted().contains(skillId);
   }
 
+  public static double maxRange(Path root, String skillId) {
+    if (root == null || skillId == null || skillId.isBlank() || !Files.isDirectory(root)) {
+      return Double.NaN;
+    }
+    try {
+      return load(root).maxRanges().getOrDefault(skillId, Double.NaN);
+    } catch (IllegalStateException failure) {
+      org.slf4j.LoggerFactory.getLogger(RegisteredProjectileCatalog.class)
+          .debug("Projectile range catalog unavailable for {}: {}", skillId, failure.getMessage());
+      return Double.NaN;
+    }
+  }
+
   private static Catalog load(Path root) {
     return PROJECTILES.computeIfAbsent(root.toAbsolutePath().normalize(),
         RegisteredProjectileCatalog::readProjectileCatalog);
@@ -111,11 +128,12 @@ final class RegisteredProjectileCatalog {
 
   private static Catalog readProjectileCatalog(Path inputPath) {
     Map<String, List<Double>> all = new HashMap<>();
+    Map<String, Double> maxRanges = new HashMap<>();
     Set<String> untrusted = new HashSet<>();
     boolean malformed = false;
     try {
       for (Path path : projectileFiles(inputPath)) {
-        if (!readProjectileFile(path, all, untrusted)) {
+        if (!readProjectileFile(path, all, maxRanges, untrusted)) {
           malformed = true;
         }
       }
@@ -123,11 +141,14 @@ final class RegisteredProjectileCatalog {
       throw new IllegalStateException("Cannot read configured projectiles", failure);
     }
     all.replaceAll((skillId, entries) -> List.copyOf(entries));
-    return new Catalog(Map.copyOf(all), Set.copyOf(untrusted), malformed);
+    return new Catalog(Map.copyOf(all), Map.copyOf(maxRanges), Set.copyOf(untrusted), malformed);
   }
 
   private static boolean readProjectileFile(
-      Path path, Map<String, List<Double>> all, Set<String> untrusted) {
+      Path path,
+      Map<String, List<Double>> all,
+      Map<String, Double> maxRanges,
+      Set<String> untrusted) {
     Element doc;
     try {
       doc = CombatXml.load(path);
@@ -141,13 +162,16 @@ final class RegisteredProjectileCatalog {
     }
     var items = doc.getElementsByTagName("item");
     for (int i = 0; i < items.getLength(); i++) {
-      addProjectile((Element) items.item(i), all, untrusted);
+      addProjectile((Element) items.item(i), all, maxRanges, untrusted);
     }
     return true;
   }
 
   private static void addProjectile(
-      Element currentElement, Map<String, List<Double>> all, Set<String> untrusted) {
+      Element currentElement,
+      Map<String, List<Double>> all,
+      Map<String, Double> maxRanges,
+      Set<String> untrusted) {
     String projectileId = CombatXml.val(currentElement, "Id");
     if (!currentElement.getAttribute("type").endsWith("::Projectile") || projectileId.isBlank()) {
       return;
@@ -179,13 +203,48 @@ final class RegisteredProjectileCatalog {
       rate = Double.NaN;
     }
     boolean invalidRate = !isValidRate(rate);
+    double configuredRange = parseProjectileRange(currentElement);
     for (String id : matched) {
       if (!id.isBlank()) {
         all.computeIfAbsent(id, unused -> new ArrayList<>()).add(rate);
+        if (Double.isFinite(configuredRange) && configuredRange > 0.0) {
+          maxRanges.merge(id, configuredRange, Math::max);
+        }
         if (invalidRate) {
           untrusted.add(id);
         }
       }
+    }
+  }
+
+  private static double parseProjectileRange(Element currentElement) {
+    double best = Math.max(
+        positiveNumber(CombatXml.val(currentElement, "MaxDistance")),
+        Math.max(
+            positiveNumber(CombatXml.val(currentElement, "Range")),
+            positiveNumber(CombatXml.val(currentElement, "AttackRange"))));
+    double speed = positiveNumber(CombatXml.val(currentElement, "Speed"));
+    double lifetime = Math.max(
+        positiveNumber(CombatXml.val(currentElement, "Duration")),
+        positiveNumber(CombatXml.val(currentElement, "TimeToLive")));
+    if (speed > 0.0 && lifetime > 0.0) {
+      double reach = speed * lifetime + Math.max(0.0, positiveNumber(CombatXml.val(currentElement, "Collision_Value")));
+      if (Double.isFinite(reach)) {
+        best = Math.max(best, reach);
+      }
+    }
+    return best > 0.0 ? best : Double.NaN;
+  }
+
+  private static double positiveNumber(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return 0.0;
+    }
+    try {
+      double value = Double.parseDouble(raw.trim());
+      return Double.isFinite(value) && value > 0.0 ? value : 0.0;
+    } catch (NumberFormatException invalid) {
+      return 0.0;
     }
   }
 
