@@ -25,18 +25,11 @@ final class GmEnforcementGuards {
     if (account == null || account.isBlank()) {
       return false;
     }
-    String normalized = account.trim();
-    if ("admin".equalsIgnoreCase(normalized)) {
+    String normalized = LiveGmOperator.normalizeGmAccount(account);
+    if ("admin".equals(normalized)) {
       return true;
     }
-    if (!tableExists(connection, "p9_gm_roles")) {
-      return false;
-    }
-    return scalar(
-            connection,
-            "SELECT COUNT(*) FROM p9_gm_roles WHERE LOWER(account)=LOWER(?) AND role='SUPER_ADMIN'",
-            normalized)
-        > 0;
+    return hasRoleAccount(connection, "SUPER_ADMIN", normalized);
   }
 
   static boolean isProtectedCharacter(
@@ -84,24 +77,17 @@ final class GmEnforcementGuards {
     if (issuer == null || issuer.isBlank()) {
       return false;
     }
-    String who = issuer.trim();
-    if ("fairplay-engine".equalsIgnoreCase(who) || "system".equalsIgnoreCase(who)) {
+    String who = LiveGmOperator.normalizeGmAccount(issuer);
+    if ("fairplay-engine".equals(who) || "system".equals(who)) {
       return false;
     }
     if (isProtectedAccount(connection, who)) {
       return false;
     }
-    if (who.equalsIgnoreCase(user.user()) || "operator".equalsIgnoreCase(who)) {
+    if (who.equals(LiveGmOperator.normalizeGmAccount(user.user())) || "operator".equals(who)) {
       return true;
     }
-    if (!tableExists(connection, "p9_gm_roles")) {
-      return false;
-    }
-    return scalar(
-            connection,
-            "SELECT COUNT(*) FROM p9_gm_roles WHERE LOWER(account)=LOWER(?) AND role='GM_OPERATOR'",
-            who)
-        > 0;
+    return hasRoleAccount(connection, "GM_OPERATOR", who);
   }
 
   static String validateBanIp(String targetValue, Set<String> adminBindHosts) {
@@ -229,6 +215,22 @@ final class GmEnforcementGuards {
     }
     return targetAddr != null
         && Arrays.equals(targetAddr.getAddress(), isa.getAddress().getAddress());
+  }
+
+  private static boolean hasRoleAccount(
+      Connection connection, String role, String normalizedAccount) throws SQLException {
+    if (normalizedAccount.isEmpty() || !tableExists(connection, "p9_gm_roles")) {
+      return false;
+    }
+    var found = rows(connection, "SELECT account FROM p9_gm_roles WHERE role=?", role);
+    for (var row : found) {
+      Object account = row.get("account");
+      if (account != null
+          && normalizedAccount.equals(LiveGmOperator.normalizeGmAccount(String.valueOf(account)))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static boolean tableExists(Connection connection, String tableName) throws SQLException {

@@ -2968,6 +2968,7 @@ public final class LiveGmAndBanRegression {
         db, sessions, adminClient, base, aCookie, aCsrf, opClient, opCookie, opCsrf);
     verifyReservedIpBanBlacklist(db, adminClient, base, aCookie, aCsrf, opClient, opCookie, opCsrf);
     verifyUnbanIssuerHierarchy(db, adminClient, base, aCookie, aCsrf, opClient, opCookie, opCsrf);
+    verifyUnicodeSuperAdminProtection(db, sessions, opClient, base, opCookie, opCsrf);
 
     try (var conn = db.open()) {
       ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after hierarchy/IP/unban guards");
@@ -3682,6 +3683,204 @@ public final class LiveGmAndBanRegression {
     ok(adminUnbanFp.statusCode() == 200, "SUPER_ADMIN unban fairplay-engine ban ok");
     ok(!FairPlayBanStore.isBanned(db, "player1", 0L, ""), "player1 unbanned by SUPER_ADMIN");
     ok(!FairPlayBanStore.isBanned(db, "fp_victim", 0L, ""), "fp_victim unbanned by SUPER_ADMIN");
+  }
+
+  private static void verifyUnicodeSuperAdminProtection(
+      Database db,
+      SessionManager sessions,
+      HttpClient opClient,
+      String base,
+      String opCookie,
+      String opCsrf)
+      throws Exception {
+    try (var conn = db.open()) {
+      AdminSupport.update(
+          conn, "INSERT OR IGNORE INTO account(id,login,cash_point) VALUES(5,'Üadmin',5000)");
+      AdminSupport.update(
+          conn,
+          "INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,level,class_id,exp,gold) "
+              + "VALUES(37,5,0,'UmlautHero',70,1,0,10000)");
+    }
+    LiveGmOperator.grantGmRole(db, "üadmin", "SUPER_ADMIN", "admin");
+    LiveGmOperator.grantGmRole(db, "üpeer", "GM_OPERATOR", "admin");
+
+    long banDeniedBefore = countAuditByAction(db, "ban_denied");
+    for (String[] target :
+        new String[][] {
+          {"ACCOUNT", "üadmin"},
+          {"ACCOUNT", "Üadmin"},
+          {"CHARACTER", "37"}
+        }) {
+      var res =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form(
+                  "action",
+                  "ban",
+                  "target_type",
+                  target[0],
+                  "target_value",
+                  target[1],
+                  "duration",
+                  "3600",
+                  "reason",
+                  "unicode_case_bypass"));
+      ok(
+          res.statusCode() == 403,
+          "GM_OPERATOR ban "
+              + target[0]
+              + ":"
+              + target[1]
+              + " rejected 403 got="
+              + res.statusCode());
+    }
+    ok(!FairPlayBanStore.isBanned(db, "üadmin", 0L, ""), "üadmin not banned after Unicode attempts");
+    ok(!FairPlayBanStore.isBanned(db, "Üadmin", 37L, ""), "Üadmin char 37 not banned");
+    ok(
+        countAuditByAction(db, "ban_denied") == banDeniedBefore + 3,
+        "3 Unicode protected ban attempts audited as ban_denied");
+
+    var umlautChannel = new EmbeddedChannel();
+    var umlautSession = new Session(sessions.nextId(), umlautChannel, Stage.GAME);
+    umlautSession.account("üadmin");
+    umlautSession.characterId(37);
+    sessions.add(umlautSession);
+    long kickDeniedBefore = countAuditByAction(db, "kick_denied");
+    try {
+      for (String[] target : new String[][] {{"ACCOUNT", "Üadmin"}, {"CHARACTER", "37"}}) {
+        var kickRes =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form("action", "kick", "target_type", target[0], "target_value", target[1]));
+        ok(
+            kickRes.statusCode() == 403,
+            "GM_OPERATOR kick " + target[0] + ":" + target[1] + " rejected 403");
+        ok(!umlautSession.isRevoked(), "üadmin session stays active after denied kick");
+      }
+      Session opGameSession = new Session(sessions.nextId(), null, Stage.GAME);
+      opGameSession.account("peer_gm");
+      opGameSession.characterId(20);
+      var inGameKick =
+          LiveGmOperator.dispatchInGameGmCommand(opGameSession, "/gm kick ACCOUNT Üadmin");
+      ok(
+          Boolean.FALSE.equals(inGameKick.get("ok"))
+              && "access_denied".equals(inGameKick.get("error"))
+              && !umlautSession.isRevoked(),
+          "in-game /gm kick ACCOUNT Üadmin denied cleanly");
+    } finally {
+      sessions.remove(umlautSession);
+      umlautChannel.finishAndReleaseAll();
+    }
+    ok(
+        countAuditByAction(db, "kick_denied") == kickDeniedBefore + 3,
+        "3 Unicode protected kick attempts audited as kick_denied");
+
+    long muteDeniedBefore = countAuditByAction(db, "mute_denied");
+    var muteRes =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form("action", "mute", "id", "37", "seconds", "600"));
+    ok(muteRes.statusCode() == 403, "GM_OPERATOR mute Üadmin char 37 rejected 403");
+    ok(!ServerTuning.silenced(db, 37L), "Üadmin char 37 not silenced");
+    ok(
+        countAuditByAction(db, "mute_denied") == muteDeniedBefore + 1,
+        "Unicode protected mute attempt audited as mute_denied");
+
+    long unicodeSuperBanId;
+    long unicodePeerBanId;
+    try (var conn = db.open()) {
+      unicodeSuperBanId =
+          FairPlayBanStore.ban(
+              conn, "ACCOUNT", "unicode_super_victim", 3600, "super_ban", "Üadmin");
+      unicodePeerBanId =
+          FairPlayBanStore.ban(
+              conn, "ACCOUNT", "unicode_peer_victim", 3600, "peer_ban", "Üpeer");
+    }
+    long unbanDeniedBefore = countAuditByAction(db, "unban_denied");
+    var opUnbanUnicodeSuper =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form("action", "unban", "ban_id", Long.toString(unicodeSuperBanId)));
+    ok(
+        opUnbanUnicodeSuper.statusCode() == 403,
+        "GM_OPERATOR unban Üadmin SUPER_ADMIN ban rejected 403");
+    ok(
+        FairPlayBanStore.isBanned(db, "unicode_super_victim", 0L, ""),
+        "Üadmin ban remains active after denied operator unban");
+    ok(
+        countAuditByAction(db, "unban_denied") == unbanDeniedBefore + 1,
+        "Unicode SUPER_ADMIN unban attempt audited as unban_denied");
+
+    var opUnbanUnicodePeer =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form("action", "unban", "ban_id", Long.toString(unicodePeerBanId)));
+    ok(
+        opUnbanUnicodePeer.statusCode() == 200,
+        "GM_OPERATOR can unban Üpeer GM_OPERATOR ban got=" + opUnbanUnicodePeer.statusCode());
+    ok(
+        !FairPlayBanStore.isBanned(db, "unicode_peer_victim", 0L, ""),
+        "Üpeer GM_OPERATOR ban lifted");
+
+    // Verify manually inserted unfolded uppercase row in p9_gm_roles is still protected
+    Class<?> guardsClass = Class.forName("org.jfzr.admin.GmEnforcementGuards");
+    var isProtectedMethod =
+        guardsClass.getDeclaredMethod("isProtectedAccount", java.sql.Connection.class, String.class);
+    isProtectedMethod.setAccessible(true);
+    try (var conn = db.open()) {
+      AdminSupport.update(
+          conn,
+          "INSERT OR REPLACE INTO p9_gm_roles(account,role,granted_at,granted_by) "
+              + "VALUES('Ülegacy','SUPER_ADMIN',1000,'admin')");
+      ok(
+          Boolean.TRUE.equals(isProtectedMethod.invoke(null, conn, "ülegacy")),
+          "manually inserted Ülegacy protected when queried as ülegacy");
+      ok(
+          Boolean.TRUE.equals(isProtectedMethod.invoke(null, conn, "Ülegacy")),
+          "manually inserted Ülegacy protected when queried as Ülegacy");
+      ok(
+          Boolean.FALSE.equals(isProtectedMethod.invoke(null, conn, (String) null)),
+          "isProtectedAccount returns false for null");
+      ok(
+          Boolean.FALSE.equals(isProtectedMethod.invoke(null, conn, "   ")),
+          "isProtectedAccount returns false for blank");
+    }
+    var legacyBanRes =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form(
+                "action",
+                "ban",
+                "target_type",
+                "ACCOUNT",
+                "target_value",
+                "ülegacy",
+                "duration",
+                "3600",
+                "reason",
+                "legacy_unfolded_row"));
+    ok(
+        legacyBanRes.statusCode() == 403,
+        "GM_OPERATOR ban manually inserted Ülegacy via ülegacy rejected 403");
+    ok(!FairPlayBanStore.isBanned(db, "ülegacy", 0L, ""), "ülegacy remains unbanned");
   }
 
   private static long countAuditByAction(Database db, String action) throws Exception {
