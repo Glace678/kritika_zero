@@ -6,27 +6,53 @@
 
 package org.jfzr.world.zenithboss;
 
+import io.netty.channel.Channel;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.net.WriteBatchScope;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase8EconomyCodec;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.session.Session;
 import org.slf4j.LoggerFactory;
 
 public final class WorldBossQueries {
   public static final int INFO = 0xc356;
   public static final int REWARD = 0x4bb9;
+  public static final int OP_WB_INDIV_RANK = 0x0547;
+  public static final int OP_WB_GUILD_RANK = 0x0806;
+  public static final int OP_WB_INDIV_MY = 0x1032;
+  public static final int OP_WB_DMG_REWARD = 0x7C2B;
+  public static final int OP_WB_CONTRIB = 0x8C25;
+  public static final int OP_WB_RESULT = 0xB010;
+  public static final Set<Integer> RANK_SYSTEM_OPCODES = Set.of(
+      OP_WB_INDIV_RANK, OP_WB_GUILD_RANK, OP_WB_INDIV_MY,
+      OP_WB_DMG_REWARD, OP_WB_CONTRIB, OP_WB_RESULT);
+  public static final int RESULT_OK = 0;
+  public static final int ERR_INVALID_CHARACTER = 1;
+  public static final int ERR_NOT_FOUND = 2;
+  public static final int ERR_NOT_FINISHED = 3;
+  public static final int ERR_NO_CONTRIBUTION = 4;
+  public static final int ERR_ALREADY_CLAIMED = 5;
+  public static final int ERR_INVENTORY_FULL = 6;
+  public static final int ERR_WINDOW_SUPERSEDED = 7;
+  public static final int ERR_CATALOG_UNAVAILABLE = 8;
+  public static final int ERR_INTERNAL = 9;
   private static final long DOTNET_EPOCH_OFFSET_SECONDS = 62_135_596_800L;
   private static final ZoneOffset SERVER_CALENDAR = ZoneOffset.ofHours(8);
   private static final WeakHashMap<GameContext, Source> SOURCES = new WeakHashMap<>();
@@ -153,7 +179,148 @@ public final class WorldBossQueries {
     return WorldBossService.spawnForWindow(db, catalog, now, bossIndex, bossLevel);
   }
 
-  private static long toDotNetTicks(long epochSeconds) {
+  /**
+   * Handles {@code RaidSystem::RefreshWorldBoss (0x1ABF)}: lazily expires overdue active instances
+   * without touching empty databases, populates refresh snapshot overrides, and pushes {@code 0xD479}
+   * and {@code 0x9ED3} frames onto active Netty sessions.
+   */
+  public static void refreshWorldBoss(
+      P12WaveStateDao dao, int characterId, Session session,
+      Map<String, Object> overrides, Instant now) {
+    if (dao == null || overrides == null) {
+      return;
+    }
+    Instant clock = now == null ? Instant.now() : now;
+    Database db = dao.database();
+    Optional<WorldBossService.BossInstance> opt = loadLatestWithLazyExpire(db, clock);
+    if (opt.isEmpty()) {
+      overrides.put("Result", RESULT_OK);
+      overrides.put("BossIndex", 0);
+      overrides.put("BossLevel", 0);
+      overrides.put("Hp", 0L);
+      overrides.put("RemainingSeconds", 0L);
+      overrides.put("WindowStatus", "INACTIVE");
+    } else {
+      WorldBossService.BossInstance inst = opt.get();
+      String effective = inst.effectiveStatus(clock);
+      long remaining = "ACTIVE".equals(effective)
+          ? Math.max(0L, inst.windowEndEpoch() - clock.getEpochSecond())
+          : 0L;
+      overrides.put("Result", RESULT_OK);
+      overrides.put("BossIndex", inst.bossIndex());
+      overrides.put("BossLevel", inst.bossLevel());
+      overrides.put("Hp", inst.currentHp());
+      overrides.put("RemainingSeconds", remaining);
+      overrides.put("WindowStatus", effective);
+    }
+    Packet infoPkt = infoPacket(db, characterId, clock);
+    Packet rewardPkt = rewardPacket(db, characterId, clock);
+    pushRefreshFrames(session, infoPkt, rewardPkt);
+  }
+
+  public static boolean supportsRankSystemOpcode(int opcode) {
+    return RANK_SYSTEM_OPCODES.contains(opcode);
+  }
+
+  /**
+   * Thin-delegation target for {@code RankingPersistenceService.handlePacket} (after L315):
+   * <pre>{@code
+   * if (WorldBossQueries.supportsRankSystemOpcode(op)) {
+   *   WorldBossQueries.handleRankSystemPacket(dao, characterId, session, packet, overrides);
+   *   return;
+   * }
+   * }</pre>
+   */
+  public static void handleRankSystemPacket(
+      P12WaveStateDao dao, int characterId, Session session,
+      Packet packet, Map<String, Object> overrides) {
+    WorldBossCatalog catalog = loadDefaultCatalog();
+    handleRankSystemPacket(dao, characterId, session, packet, overrides, catalog, Instant.now());
+  }
+
+  public static void handleRankSystemPacket(
+      P12WaveStateDao dao, int characterId, Session session, Packet packet,
+      Map<String, Object> overrides, WorldBossCatalog catalog, Instant now) {
+    if (dao == null || packet == null || overrides == null) {
+      return;
+    }
+    Instant clock = now == null ? Instant.now() : now;
+    int op = packet.opcode();
+    if (op == OP_WB_INDIV_RANK) {
+      WorldBossRankAssembly.fillIndividualRankPage(dao.database(), packet, overrides, clock);
+    } else if (op == OP_WB_GUILD_RANK) {
+      WorldBossRankAssembly.fillGuildRankPage(dao.database(), packet, overrides, clock);
+    } else if (op == OP_WB_INDIV_MY) {
+      WorldBossRankAssembly.fillIndividualMyRank(dao.database(), characterId, overrides, clock);
+    } else if (op == OP_WB_DMG_REWARD) {
+      WorldBossRankAssembly.fillDamageRewardClaim(
+          dao.database(), characterId, overrides, catalog, clock);
+    } else if (op == OP_WB_CONTRIB) {
+      WorldBossRankAssembly.fillContributionList(packet, overrides);
+    } else if (op == OP_WB_RESULT) {
+      WorldBossRankAssembly.fillWorldBossResult(dao.database(), characterId, overrides, clock);
+    }
+  }
+
+  private static Optional<WorldBossService.BossInstance> loadLatestWithLazyExpire(
+      Database db, Instant now) {
+    try {
+      boolean needsExpire;
+      try (Connection conn = db.open()) {
+        if (!WorldBossService.hasSchema(conn)) {
+          return Optional.empty();
+        }
+        needsExpire = WorldBossService.hasOverdueActive(conn, now.getEpochSecond());
+      }
+      if (needsExpire) {
+        WorldBossService.expireOverdue(db, now);
+      }
+      try (Connection conn = db.open()) {
+        return WorldBossService.latestInstance(conn, now);
+      }
+    } catch (SQLException failure) {
+      LoggerFactory.getLogger(WorldBossQueries.class).warn("WorldBoss refresh failed", failure);
+      return Optional.empty();
+    }
+  }
+
+  private static void pushRefreshFrames(Session session, Packet infoPkt, Packet rewardPkt) {
+    if (session == null || session.channel() == null || !session.channel().isActive()) {
+      return;
+    }
+    Channel channel = session.channel();
+    Runnable task = () -> {
+      if (!channel.isActive()) {
+        return;
+      }
+      writeFrameOnLoop(session, channel, infoPkt);
+      writeFrameOnLoop(session, channel, rewardPkt);
+    };
+    if (channel.eventLoop().inEventLoop()) {
+      task.run();
+    } else {
+      channel.eventLoop().execute(task);
+    }
+  }
+
+  private static void writeFrameOnLoop(Session session, Channel channel, Packet pkt) {
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, pkt.opcode(), pkt.body());
+    if (session.cryptEnabled()) {
+      session.enc().encodeInPlace(
+          frame, FrameCodec.CRYPT_OFFSET, frame.length - FrameCodec.CRYPT_OFFSET);
+    }
+    session.countTx(frame.length);
+    session.countTxFrame();
+    WriteBatchScope.write(channel, frame);
+  }
+
+  private static WorldBossCatalog loadDefaultCatalog() {
+    Path root = Path.of(System.getProperty("jfzr.resourceRoot", "resource-minimal"))
+        .toAbsolutePath().normalize();
+    return read(root).orElse(null);
+  }
+
+  static long toDotNetTicks(long epochSeconds) {
     return (epochSeconds + DOTNET_EPOCH_OFFSET_SECONDS) * 10_000_000L;
   }
 

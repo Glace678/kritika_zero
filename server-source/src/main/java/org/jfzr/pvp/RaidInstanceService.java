@@ -29,6 +29,7 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.world.zenithboss.WorldBossQueries;
 
 public final class RaidInstanceService {
   public static final int OP_REFRESH_WORLD_BOSS = 0x1ABF;
@@ -605,12 +606,13 @@ public final class RaidInstanceService {
       return;
     }
     int op = packet.opcode();
+    if (op == OP_REFRESH_WORLD_BOSS) {
+      WorldBossQueries.refreshWorldBoss(dao, characterId, session, overrides, Instant.now());
+      return;
+    }
     byte[] body = packet.body();
     String account = session != null && session.account() != null ? session.account() : "";
     long accountId = resolveAccountId(session, characterId);
-    if (op == OP_REFRESH_WORLD_BOSS) {
-      return;
-    }
     if (op == OP_REQ_RAID_LIST) {
       overrides.putAll(queryRaidListOverridesReadOnly(dao, body));
       return;
