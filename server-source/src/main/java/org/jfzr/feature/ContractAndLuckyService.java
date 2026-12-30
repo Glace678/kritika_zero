@@ -7,14 +7,10 @@
 package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -123,83 +119,12 @@ public final class ContractAndLuckyService {
 
   public static ActionResult handleLuckyOp(
       Database db, long characterId, int opcode, int arg, long nowEpoch) throws SQLException {
-    if (opcode == OP_LUCKY_RANK_INFO || opcode == OP_LUCKY_LANTERN_RANK) {
-      List<LuckyRankRow> board = luckyLeaderboard(db, opcode == OP_LUCKY_LANTERN_RANK, 20);
-      return new ActionResult(true, "rank", Map.of("Rows", board, "Count", board.size()));
-    }
-    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
-      ensureSchema(conn);
-      exec(conn, "INSERT OR IGNORE INTO e2_lucky_state(character_id,updated_at) VALUES(?,?)",
-          characterId, nowEpoch);
-      Map<String, Object> fields = applyLuckyTx(conn, characterId, opcode, arg, nowEpoch);
-      tx.commit();
-      return new ActionResult(true, "ok", fields);
-    }
-  }
-
-  private static Map<String, Object> applyLuckyTx(
-      Connection conn, long characterId, int op, int arg, long nowEpoch) throws SQLException {
-    Map<String, Object> out = new LinkedHashMap<>();
-    if (op == OP_LUCKY_CHANGE_NUMBER) {
-      int num = Math.max(1, Math.min(99, arg));
-      exec(conn, "UPDATE e2_lucky_state SET lucky_number=?,updated_at=? WHERE character_id=?",
-          num, nowEpoch, characterId);
-      out.put("Number", num);
-      return out;
-    }
-    if (op == OP_LUCKY_DRAW || op == OP_LUCKY_DRAW_LANTERN) {
-      int seed = readInt(conn, "SELECT draw_count + lantern_draws FROM e2_lucky_state WHERE character_id=?", characterId);
-      int gain = 10 + deterministicRoll(characterId, seed, op) % 90;
-      String sql = op == OP_LUCKY_DRAW
-          ? "UPDATE e2_lucky_state SET draw_count=draw_count+1,score=score+?,updated_at=? WHERE character_id=?"
-          : "UPDATE e2_lucky_state SET lantern_draws=lantern_draws+1,lantern_score=lantern_score+?,updated_at=? WHERE character_id=?";
-      exec(conn, sql, gain, nowEpoch, characterId);
-      out.put("Gain", gain);
-      out.put("Score", readInt(conn, op == OP_LUCKY_DRAW
-          ? "SELECT score FROM e2_lucky_state WHERE character_id=?"
-          : "SELECT lantern_score FROM e2_lucky_state WHERE character_id=?", characterId));
-      return out;
-    }
-    if (op == OP_LUCKY_FIX_AFFIX || op == OP_LUCKY_REROLL_AFFIX) {
-      int fixed = op == OP_LUCKY_FIX_AFFIX ? 1 : 0;
-      int nextSeed = op == OP_LUCKY_REROLL_AFFIX ? deterministicRoll(characterId, arg, op) : arg;
-      exec(conn, "UPDATE e2_lucky_state SET affix_fixed=?,affix_seed=?,updated_at=? WHERE character_id=?",
-          fixed, nextSeed, nowEpoch, characterId);
-      out.put("IsFixed", fixed == 1);
-      out.put("AffixSeed", nextSeed);
-      return out;
-    }
-    exec(conn, "UPDATE e2_lucky_state SET event_active=0,updated_at=? WHERE character_id=?", nowEpoch, characterId);
-    out.put("EventActive", false);
-    return out;
+    return LuckyStateStore.apply(db, characterId, opcode, arg, nowEpoch);
   }
 
   public static List<LuckyRankRow> luckyLeaderboard(Database db, boolean lantern, int limit)
       throws SQLException {
-    try (Connection conn = db.open()) {
-      if (limit <= 0 || !tableExists(conn, "e2_lucky_state")) {
-        return List.of();
-      }
-      String scoreCol = lantern ? "lantern_score" : "score";
-      String drawCol = lantern ? "lantern_draws" : "draw_count";
-      String sql = "SELECT character_id," + scoreCol + "," + drawCol + ",lucky_number FROM e2_lucky_state"
-          + " WHERE " + drawCol + ">0 ORDER BY " + scoreCol + " DESC, updated_at ASC, character_id ASC LIMIT ?";
-      try (var query = conn.prepareStatement(sql)) {
-        query.setInt(1, limit);
-        return rankedRows(query);
-      }
-    }
-  }
-
-  private static List<LuckyRankRow> rankedRows(PreparedStatement query) throws SQLException {
-    var leaderboard = new ArrayList<LuckyRankRow>();
-    try (var rows = query.executeQuery()) {
-      while (rows.next()) {
-        leaderboard.add(new LuckyRankRow(leaderboard.size() + 1, rows.getLong(1),
-            rows.getInt(2), rows.getInt(3), rows.getInt(4)));
-      }
-    }
-    return List.copyOf(leaderboard);
+    return LuckyStateStore.leaderboard(db, lantern, limit);
   }
 
   public static ActionResult handleDeadlyOp(
@@ -235,13 +160,29 @@ public final class ContractAndLuckyService {
       ensureSchema(conn);
       int mounted = mount ? 1 : 0;
       int storedHash = mount ? vehicleHash : 0;
-      exec(conn, "INSERT INTO e2_servant_state(character_id,mounted,vehicle_hash,updated_at) VALUES(?,?,?,?)"
-          + " ON CONFLICT(character_id) DO UPDATE SET mounted=excluded.mounted,"
-          + "vehicle_hash=excluded.vehicle_hash,updated_at=excluded.updated_at",
+      requireWrite(conn, "persist ride state",
+          "INSERT INTO e2_servant_state(character_id,mounted,vehicle_hash,updated_at) VALUES(?,?,?,?)"
+              + " ON CONFLICT(character_id) DO UPDATE SET mounted=excluded.mounted,"
+              + "vehicle_hash=excluded.vehicle_hash,updated_at=excluded.updated_at",
           characterId, mounted, storedHash, nowEpoch);
+      verifyRide(conn, characterId, mounted, storedHash, nowEpoch);
       tx.commit();
       return new ActionResult(true, opcode == OP_SERVANT_RIDE_VEHICLE ? "vehicle" : "ride",
           Map.of("Mounted", mounted == 1, "VehicleHash", storedHash));
+    }
+  }
+
+  private static void verifyRide(Connection conn, long characterId, int mounted, int vehicleHash,
+      long nowEpoch) throws SQLException {
+    try (var query = conn.prepareStatement(
+        "SELECT mounted,vehicle_hash,updated_at FROM e2_servant_state WHERE character_id=?")) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next() || rows.getInt(1) != mounted || rows.getInt(2) != vehicleHash
+            || rows.getLong(3) != nowEpoch) {
+          throw new SQLException("Ride state was not saved exactly");
+        }
+      }
     }
   }
 
@@ -324,6 +265,13 @@ public final class ContractAndLuckyService {
     }
   }
 
+  static void requireWrite(Connection conn, String action, String sql, Object... args)
+      throws SQLException {
+    if (exec(conn, sql, args) != 1) {
+      throw new SQLException(action + ": expected one persisted row");
+    }
+  }
+
   private static int readInt(Connection conn, String sql, Object... args) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       for (int index = 0; index < args.length; index++) {
@@ -337,16 +285,6 @@ public final class ContractAndLuckyService {
 
   static boolean tableExists(Connection conn, String table) throws SQLException {
     return readInt(conn, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?", table) == 1;
-  }
-
-  private static int deterministicRoll(long characterId, int seed, int op) {
-    try {
-      byte[] in = (characterId + ":" + seed + ":" + op).getBytes(StandardCharsets.UTF_8);
-      byte[] d = MessageDigest.getInstance("SHA-256").digest(in);
-      return ((d[0] & 0x7F) << 24) | ((d[1] & 0xFF) << 16) | ((d[2] & 0xFF) << 8) | (d[3] & 0xFF);
-    } catch (NoSuchAlgorithmException unreachable) {
-      throw new IllegalStateException("SHA-256 unavailable", unreachable);
-    }
   }
 
   private static String readBoundedText(PacketReader r) {
