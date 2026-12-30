@@ -36,21 +36,33 @@ final class ConsumableEffects {
     }
     Map<String, Integer> pending = new LinkedHashMap<>();
     Map<String, String> params = usable.child("Params").pairs();
-    ItemTitle title = effect.equals("ACTIVE_TITLE")
-        ? validateConsumableTitle(conn, tx, owner, explicitItem, opened, params)
-        : new ItemTitle(null, readConsumablePackage(conn, tx, owner, explicitItem, opened, picks,
-            source, effect, params, pending));
-    if (title.failure() != null) {
-      return title.failure();
+    String title = null;
+    List<RewardInventory.Removed> consumedItems = List.of();
+    Long walletGoldAfter = null;
+    if (effect.equals("ACTIVE_TITLE")) {
+      ItemTitle validated = validateConsumableTitle(conn, tx, owner, explicitItem, opened, params);
+      if (validated.failure() != null) {
+        return validated.failure();
+      }
+      title = validated.value();
+    } else {
+      PackageClaims.DebitResult claim = readConsumablePackage(conn, tx, owner, explicitItem, opened,
+          picks, source, effect, params, pending);
+      if (claim.failure() != null) {
+        return claim.failure();
+      }
+      consumedItems = claim.consumedItems();
+      walletGoldAfter = claim.walletGoldAfter();
     }
     List<FeatureDb.InventoryChange> granted = new ArrayList<>();
     int remaining = source.count() - opened;
     debitConsumableStack(conn, owner, source, remaining);
-    String detail = grantContents(conn, owner, source, title.value(), pending, granted);
+    String detail = grantContents(conn, owner, source, title, pending, granted);
     recordConsumableUsage(conn, owner, source, cooldown.duration(), category,
         cooldown.startedAt(), effect, detail);
     tx.execute("COMMIT");
-    return new Outcome("OK", effect, source, remaining, List.copyOf(granted), detail);
+    return new Outcome("OK", effect, source, remaining, List.copyOf(granted), detail,
+        ConsumableUseDao.SelectionIssue.NONE, consumedItems, walletGoldAfter);
   }
 
   static Outcome rejectOutsideItemLevel(Connection conn, Statement tx, long owner,
