@@ -7,7 +7,6 @@
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
-import java.sql.SQLException;
 import java.sql.Statement;
 
 /** Reuses the active SQLite statement and preserves a failed rollback as a suppressed cause. */
@@ -18,8 +17,10 @@ public final class TransactionRollback {
   public static void connection(Connection transaction, Exception failure) {
     try {
       transaction.rollback();
-    } catch (SQLException rollbackFailure) {
-      failure.addSuppressed(rollbackFailure);
+    } catch (Exception rollbackFailure) {
+      if (rollbackFailure != failure) {
+        failure.addSuppressed(rollbackFailure);
+      }
     }
   }
 
@@ -27,7 +28,9 @@ public final class TransactionRollback {
     try {
       transaction.execute("ROLLBACK");
     } catch (Exception suppressed) {
-      failure.addSuppressed(suppressed);
+      if (suppressed != failure) {
+        failure.addSuppressed(suppressed);
+      }
     }
   }
 }

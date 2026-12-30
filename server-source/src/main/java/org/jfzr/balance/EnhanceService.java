@@ -16,6 +16,7 @@ import org.jfzr.economy.zenith.EnhancementJournal;
 import org.jfzr.economy.zenith.EnhancementPrd;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.feature.WriteTxn;
 
 /**
  * Solo normal weapon/armor only; no destruction, hidden level loss, or cash catalysts. A complete
@@ -89,22 +90,17 @@ public final class EnhanceService {
     }
 
     try (var connection = db.open();
-        var tx = connection.createStatement()) {
-      tx.execute("BEGIN IMMEDIATE");
-      try {
-        return applyLocked(connection, tx, id, tab, slot, stoneSlot, worn);
-      } catch (Exception ex) {
-        tx.execute("ROLLBACK");
-        if (ex instanceof BusinessRejectionException) {
-          throw new IllegalArgumentException("Stock identity rejected", ex);
-        }
-        throw ex;
-      }
+        var tx = new WriteTxn(connection)) {
+      Attempt attempt = applyLocked(connection, id, tab, slot, stoneSlot, worn);
+      tx.commit();
+      return attempt;
+    } catch (BusinessRejectionException ex) {
+      throw new IllegalArgumentException("Stock identity rejected", ex);
     }
   }
 
   private Attempt applyLocked(
-      Connection connection, Statement tx, long id, int tab, int slot, int stoneSlot, boolean worn)
+      Connection connection, long id, int tab, int slot, int stoneSlot, boolean worn)
       throws SQLException {
     UpgradeTarget target = readTarget(connection, id, tab, slot, worn);
     EarnedMaterial material = readMaterial(connection, id, stoneSlot, target.item());
@@ -140,7 +136,6 @@ public final class EnhanceService {
     }
     var changedQuests = org.jfzr.data.dao.QuestRuntimeDao.recordSuccessfulEnhancement(
         connection, id, target.item(), target.enhancement(), next, questGrades);
-    tx.execute("COMMIT");
     return new Attempt(
         target.item(),
         next,
