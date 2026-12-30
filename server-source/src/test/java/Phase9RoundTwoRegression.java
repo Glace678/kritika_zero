@@ -246,11 +246,15 @@ public final class Phase9RoundTwoRegression {
     send(0x3894);
     check(scalar("SELECT qty FROM p9_trades WHERE owner=1") == 2, "offer");
     check(
-        scalar("SELECT stack_count FROM character_inventory WHERE id=8") == 4,
+        scalar("SELECT stack_count FROM character_inventory WHERE id=8") == 6,
         "quantity, not slot");
     send(0x9E6C, -1L);
     check(scalar("SELECT count(*) FROM p9_trades") == 0, "escrow return");
-    check(game.count("Material_A") == 5, "escrow count");
+    check(
+        scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Material_A'")
+            == 8,
+        "real inventory count after buy and cancel");
+    check(game.count("Material_A") == 1, "p9_goods only from pet storage");
   }
 
   private Packet submit(Phase9Endgame as, int op, Object... values) throws Exception {
@@ -292,14 +296,23 @@ public final class Phase9RoundTwoRegression {
     check(submit(second, 0x3356, lot, 1).body()[0] == 0, "buyer success");
     check(scalar("SELECT gold FROM game_character WHERE id=2") == 75, "buyer debit once");
     check(scalar("SELECT gold FROM game_character WHERE id=1") == gold + 25, "seller credit once");
-    check(second.count("Material_A") == 1, "exactly one buyer unit");
+    check(
+        scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=2 AND item_id='Material_A'")
+            == 1,
+        "exactly one buyer unit in real inventory");
+    check(second.count("Material_A") == 0, "no buyer p9_goods sink");
     check(scalar("SELECT qty FROM p9_trades WHERE owner=1") == 1, "one unit left");
     timer.sec += 86400;
     check(submit(second, 0x3356, lot, 1).body()[0] == 1, "expired listing");
     check(submit(game, 0x9E6C, lot).body()[0] == 0, "seller can recover expired unit");
     check(submit(game, 0x9E6C, lot).body()[0] == 1, "no duplicate recovery");
     check(
-        game.count("Material_A") == 6 && second.count("Material_A") == 1,
+        scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Material_A'")
+                == 7
+            && scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=2 AND item_id='Material_A'")
+                == 1
+            && game.count("Material_A") == 1
+            && second.count("Material_A") == 0,
         "no lost or duplicated goods");
   }
 

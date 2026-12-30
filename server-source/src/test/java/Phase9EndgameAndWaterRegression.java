@@ -195,7 +195,7 @@ public final class Phase9EndgameAndWaterRegression {
     check(game.count("P9_Essence") == 3);
     System.out.println(
         "PASS collection passive, force, garden, pet ownership and read-after-commit");
-    marketAndRaid(game, other, clock, dir);
+    marketAndRaid(db, game, other, clock, dir);
   }
 
   private static int query(Path file) throws Exception {
@@ -269,7 +269,8 @@ public final class Phase9EndgameAndWaterRegression {
   }
 
   private static void marketAndRaid(
-      Phase9Endgame game, Phase9Endgame other, TestClock clock, Path dir) throws Exception {
+      Database db, Phase9Endgame game, Phase9Endgame other, TestClock clock, Path dir)
+      throws Exception {
     var market = game.market();
     check(market.size() == 3 && market.equals(game.market()));
     var offer =
@@ -281,7 +282,17 @@ public final class Phase9EndgameAndWaterRegression {
     rejects(() -> other.buy(offer.id(), 1, receipt));
     game.buy(offer.id(), 2, receipt);
     rejects(() -> game.buy(offer.id(), 2, receipt));
-    check(game.count(offer.item()) == 2);
+    check(game.count(offer.item()) == 0);
+    try (var conn = db.open();
+        var ps =
+            conn.prepareStatement(
+                "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                    + " WHERE character_id=1 AND item_id=?")) {
+      ps.setString(1, offer.item());
+      try (var rs = ps.executeQuery()) {
+        check(rs.next() && rs.getLong(1) == 2);
+      }
+    }
     check(
         game.market().stream()
             .anyMatch(localOffer -> localOffer.id() == offer.id() && localOffer.remaining() == 10));

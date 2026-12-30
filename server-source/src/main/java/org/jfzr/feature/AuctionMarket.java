@@ -104,6 +104,75 @@ final class AuctionMarket {
     }
   }
 
+  int settleLegacyTrade(Connection connection, Request request) throws Exception {
+    requireEnabled();
+    int opcode = request.shape().opcode();
+    long rawOid = request.oid(0);
+    require(rawOid < 0 && rawOid != Long.MIN_VALUE && (opcode == 0x9E6C || opcode == 0x3356));
+    long oid = -rawOid;
+    String item =
+        Phase9Expansion.text(connection, "SELECT item FROM p9_trades WHERE oid=? AND qty>0", oid);
+    long seller = one(connection, "SELECT owner FROM p9_trades WHERE oid=?", oid);
+    if (opcode == 0x9E6C) {
+      return settleLegacyCancel(connection, oid, seller, item);
+    }
+    return settleLegacyBuy(connection, oid, seller, item, request.i(1));
+  }
+
+  private int settleLegacyCancel(Connection connection, long oid, long seller, String item)
+      throws Exception {
+    require(seller == owner);
+    int n = (int) one(connection, "SELECT qty FROM p9_trades WHERE oid=?", oid);
+    require(n > 0);
+    require(exec(connection, "DELETE FROM p9_trades WHERE oid=? AND owner=?", oid, owner) == 1);
+    Phase9MarketActivities.deliverPurchasedItem(
+        connection,
+        owner,
+        "auction:legacy-cancel:" + oid,
+        item,
+        n,
+        "拍卖取消退回",
+        "背包已满，已将取消挂牌的物品退回至邮件。");
+    return n;
+  }
+
+  private int settleLegacyBuy(Connection connection, long oid, long seller, String item, int n)
+      throws Exception {
+    require(seller != owner && n > 0 && n <= 12);
+    long unitPrice = one(connection, "SELECT price FROM p9_trades WHERE oid=?", oid);
+    require(unitPrice > 0 && unitPrice <= Integer.MAX_VALUE / n);
+    long cost = Math.multiplyExact(unitPrice, (long) n);
+    int beforeQty = (int) one(connection, "SELECT qty FROM p9_trades WHERE oid=?", oid);
+    require(
+        exec(
+                connection,
+                "UPDATE p9_trades SET qty=qty-? WHERE oid=? AND qty>=? AND expires>?",
+                n,
+                oid,
+                n,
+                now)
+            == 1);
+    game.gold(connection, -cost);
+    require(
+        exec(
+                connection,
+                "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
+                cost,
+                seller,
+                cost)
+            == 1);
+    String sourceKey = "auction:legacy-buy:" + oid + ":" + beforeQty + ":" + n;
+    Phase9MarketActivities.deliverPurchasedItem(
+        connection,
+        owner,
+        sourceKey,
+        item,
+        n,
+        "拍卖购买到货",
+        "背包已满，您在拍卖行购买的物品已通过系统邮件寄出，请及时查收。");
+    return n;
+  }
+
   int register(Connection connection, Request request) throws Exception {
     requireEnabled();
     int n = request.i(5), period = request.i(4);
