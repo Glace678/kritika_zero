@@ -6,6 +6,7 @@
 
 package org.jfzr.economy.zenith;
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -13,15 +14,19 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 
@@ -67,13 +72,86 @@ public final class LoopG11BettingClosureRegression {
     return queryLong(db, "SELECT gold FROM game_character WHERE id = ?", charId);
   }
 
-  private static Map<String, Object> dispatch(Database db, Session actor, int opcode, byte[] body) {
+  private static Packet dispatchRaw(Database db, Session actor, int opcode, byte[] body) {
     List<Packet> sink = new ArrayList<>();
     P12WaveRouter.dispatch(db, actor, new Packet(opcode, body), sink::add);
-    if (sink.isEmpty()) {
+    return sink.isEmpty() ? null : sink.get(0);
+  }
+
+  private static Map<String, Object> dispatch(Database db, Session actor, int opcode, byte[] body) {
+    Packet reply = dispatchRaw(db, actor, opcode, body);
+    if (reply == null) {
       return Map.of();
     }
-    return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), sink.get(0).body());
+    return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), reply.body());
+  }
+
+  private static String readWideString(PacketReader reader) {
+    int codeUnits = reader.u16();
+    byte[] raw = reader.bytes(codeUnits * 2);
+    return new String(raw, 0, raw.length - 2, java.nio.charset.StandardCharsets.UTF_16LE);
+  }
+
+  private static Map<String, Object> decodeBettingInfoReply(byte[] body) {
+    PacketReader r = new PacketReader(body);
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put("Type", (int) r.u32());
+    out.put("TotalTicketCount", r.u32());
+    out.put("MyBettedTicketCount", r.u32());
+    out.put("MyBettableTicketCount", r.u32());
+    out.put("BettingState", (int) r.u32());
+    int caseTag = r.u16();
+    int caseType = r.u16();
+    check(caseTag == 38225 && caseType == P12BinaryWireCodec.ARRAY_TYPE_TAG, "BettingCaseList array header valid");
+    int count = (int) r.u32();
+    List<long[]> cases = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      int itemTag = r.u16();
+      int elemType = r.u16();
+      check(itemTag == P12BinaryWireCodec.itemTag16(i) && elemType == P12EconomyService.BETTING_CASE_ENTRY_TYPE16,
+          "BettingCaseList item#" + i + " tag/type valid");
+      cases.add(new long[] {r.u32(), r.u32(), r.u64(), r.u32()});
+    }
+    out.put("BettingCaseList", cases);
+    out.put("WinCaseIndex", r.u64());
+    out.put("WinCasePlayerId", readWideString(r));
+    out.put("ShowWinPlayerId", readWideString(r));
+    out.put("IsWin", r.u8() == 1);
+    out.put("MyBettingTicketCount", r.u32());
+    out.put("RewardRate", Double.longBitsToDouble(r.u64()));
+    out.put("RewardTicketCount", r.u32());
+    out.put("ReturnTicketCount", r.u32());
+    out.put("RewardTicketFeeCount", r.u32());
+    check(r.remaining() == 0, "0xBCE9 reply fully consumed with 0 trailing bytes");
+    return out;
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int seq) {
+    byte[] out = new byte[payload.length + 3];
+    System.arraycopy(payload, 0, out, 0, payload.length);
+    out[payload.length] = (byte) (seq & 0xFF);
+    int total = FrameCodec.HEADER_LEN + out.length;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int crc = crc16Step(0, total);
+    crc = crc16Step(crc, total >>> 8);
+    crc = crc16Step(crc, stream);
+    crc = crc16Step(crc, stream >>> 8);
+    crc = crc16Step(crc, opcode);
+    crc = crc16Step(crc, opcode >>> 8);
+    for (int i = 0; i < out.length - 2; i++) {
+      crc = crc16Step(crc, out[i]);
+    }
+    out[out.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    out[out.length - 1] = (byte) (crc & 0xFF);
+    return out;
+  }
+
+  private static int crc16Step(int value, int input) {
+    int x = ((value >>> 8) ^ (input & 0xFF)) << 8;
+    for (int bit = 0; bit < 8; bit++) {
+      x = ((x << 1) ^ ((x & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+    }
+    return ((value << 8) & 0xFFFF) ^ x;
   }
 
   private static int resultCode(Map<String, Object> reply) {
@@ -86,6 +164,17 @@ public final class LoopG11BettingClosureRegression {
     exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
         + " name TEXT, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
         + " delete_at TEXT, updated_at TEXT)");
+    exec(db, "CREATE TABLE track2_mail ("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        + " owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+        + " milestone INTEGER NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL,"
+        + " sent_at INTEGER NOT NULL, gold INTEGER NOT NULL CHECK(gold>=0),"
+        + " item TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity>=0),"
+        + " is_read INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 0,"
+        + " deleted INTEGER NOT NULL DEFAULT 0, UNIQUE(owner,milestone))");
+    exec(db, "CREATE TABLE p4_mail_delivery ("
+        + "owner INTEGER NOT NULL, source_key TEXT NOT NULL,"
+        + " mail_id INTEGER NOT NULL UNIQUE, PRIMARY KEY(owner,source_key))");
     exec(db, "INSERT INTO account VALUES(1,'Alice',5000,0),(2,'Bob',5000,0),(3,'Carol',5000,0)");
     exec(db, "INSERT INTO game_character VALUES"
         + "(101,1,'Alice',100000,1000,NULL,''),"
@@ -181,7 +270,8 @@ public final class LoopG11BettingClosureRegression {
     check(goldOf(db, 101) == startGold - 1000L, "11th ticket did not deduct gold");
     check(queryLong(db, "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = 102 AND character_id = 101") == 10L,
         "exactly 10 tickets persisted for round 102");
-    Map<String, Object> info = dispatch(db, alice, P12EconomyService.OP_BETTING_INFO, new byte[0]);
+    Packet infoPkt = dispatchRaw(db, alice, P12EconomyService.OP_BETTING_INFO, new byte[0]);
+    Map<String, Object> info = decodeBettingInfoReply(infoPkt.body());
     check(((Number) info.get("MyBettedTicketCount")).longValue() == 10L
         && ((Number) info.get("MyBettableTicketCount")).longValue() == 0L,
         "0xBCE9 reports 10 betted and 0 bettable tickets");
@@ -261,6 +351,206 @@ public final class LoopG11BettingClosureRegression {
     check(unbalanced == 0L, "every double-entry journal pair is strictly balanced");
   }
 
+  private static void verifyUninitializedRoundRejected(Database db) throws Exception {
+    Session alice = makeSession(101, 1L, "Alice");
+    long before = goldOf(db, 101);
+    check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(500).toByteArray())) == 1,
+        "uninitialized round rejects 0x30A2 bet");
+    check(goldOf(db, 101) == before, "uninitialized round bet leaves wallet untouched");
+    check(Boolean.FALSE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "uninitialized round rejects 0xAB57 reward");
+    Packet infoPkt = dispatchRaw(db, alice, P12EconomyService.OP_BETTING_INFO, new byte[0]);
+    Map<String, Object> info = decodeBettingInfoReply(infoPkt.body());
+    check(((Number) info.get("WinCaseIndex")).longValue() == -1L
+        && ((Number) info.get("BettingState")).intValue() == 0,
+        "0xBCE9 reports WinCaseIndex=-1 and state=0 before any round opens");
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void verifyBettingInfoAndGuildCompWire(Database db, P12WaveStateDao dao) throws Exception {
+    Session alice = makeSession(101, 1L, "Alice");
+    Session bob = makeSession(102, 2L, "Bob");
+    P12EconomyService.openBettingRound(dao, 105, System.currentTimeMillis() + 60_000L, 500);
+    check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(1000).toByteArray())) == 0, "Alice bets 1000 on opt1 in round 105");
+    check(resultCode(dispatch(db, bob, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(2).u32(3000).toByteArray())) == 0, "Bob bets 3000 on opt2 in round 105");
+
+    // Unsettled 0xBCE9 full 15-field check
+    Map<String, Object> openInfo = decodeBettingInfoReply(
+        dispatchRaw(db, alice, P12EconomyService.OP_BETTING_INFO, new byte[0]).body());
+    List<long[]> openCases = (List<long[]>) openInfo.get("BettingCaseList");
+    check(((Number) openInfo.get("Type")).intValue() == 1, "0xBCE9 Type=1 on active round");
+    check(((Number) openInfo.get("BettingState")).intValue() == 1, "0xBCE9 BettingState=1 (OPEN)");
+    check(((Number) openInfo.get("WinCaseIndex")).longValue() == -1L, "0xBCE9 unsettled WinCaseIndex == -1");
+    check("".equals(openInfo.get("ShowWinPlayerId")), "0xBCE9 unsettled ShowWinPlayerId empty");
+    check(Boolean.FALSE.equals(openInfo.get("IsWin")), "0xBCE9 unsettled IsWin false");
+    check(openCases.size() == 2 && openCases.get(0)[0] == 1L && openCases.get(0)[2] == 1000L
+        && openCases.get(1)[0] == 2L && openCases.get(1)[2] == 3000L,
+        "0xBCE9 BettingCaseList contains accurate per-option pool stats");
+
+    // 0xD133 independent Infos array check
+    Packet guildCompPkt = dispatchRaw(db, alice, P12EconomyService.OP_BETTING_GUILD_COMP_INFO, new byte[0]);
+    List<byte[]> infos = P12BinaryWireCodec.decodeFixedArrayS2c(64971, guildCompPkt.body(), 40, true);
+    check(!infos.isEmpty(), "0xD133 Infos array is non-empty");
+    PacketReader topInfo = new PacketReader(infos.get(0));
+    check(topInfo.u32() == 105L && topInfo.u32() == 1L && topInfo.u64() == 4000L
+        && topInfo.u32() == 2L && topInfo.u64() == -1L && topInfo.u32() == 500L,
+        "0xD133 top Infos entry matches active round 105");
+
+    // Settle round 105: total=4000, fee=200 (5%), distributable=3800, winPool=1000 -> rate=3.8, reward=3800, fee=200
+    P12EconomyService.settleBettingRound(dao, 105, 1, "HeroAlice");
+    Map<String, Object> winInfo = decodeBettingInfoReply(
+        dispatchRaw(db, alice, P12EconomyService.OP_BETTING_INFO, new byte[0]).body());
+    check(((Number) winInfo.get("WinCaseIndex")).longValue() == 1L
+        && "HeroAlice".equals(winInfo.get("ShowWinPlayerId"))
+        && Boolean.TRUE.equals(winInfo.get("IsWin"))
+        && ((Number) winInfo.get("RewardTicketCount")).longValue() == 3800L
+        && ((Number) winInfo.get("RewardTicketFeeCount")).longValue() == 200L
+        && Math.abs(((Number) winInfo.get("RewardRate")).doubleValue() - 3.8) < 1e-6,
+        "0xBCE9 settled winner fields and net RewardRate accurate");
+    Map<String, Object> loseInfo = decodeBettingInfoReply(
+        dispatchRaw(db, bob, P12EconomyService.OP_BETTING_INFO, new byte[0]).body());
+    check(Boolean.FALSE.equals(loseInfo.get("IsWin"))
+        && ((Number) loseInfo.get("RewardTicketCount")).longValue() == 0L,
+        "0xBCE9 settled loser IsWin=false and RewardTicketCount=0");
+    check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "Alice claims round 105 reward cleanly");
+  }
+
+  private static void verifyOnlineEnvelopeValidation(Database db, P12WaveStateDao dao) throws Exception {
+    P12EconomyService.openBettingRound(dao, 106, System.currentTimeMillis() + 60_000L, 0);
+    EmbeddedChannel ch = new EmbeddedChannel();
+    try {
+      Session onlineAlice = new Session("g11-online-101", ch, null);
+      onlineAlice.characterId(101);
+      onlineAlice.accountId(1L);
+      onlineAlice.playerSerial(1010);
+      onlineAlice.account("Alice");
+      byte[] p8 = new PacketWriter().u32(1).u32(100).toByteArray();
+      byte[] p12 = new PacketWriter().u32(1).u32(0).u32(200).toByteArray();
+      byte[] p16 = new PacketWriter().u32(1).u32(0).u64(300L).toByteArray();
+      byte[] pArr = new PacketWriter().u32(2).u16(1).u16(14652).u32(4).toByteArray();
+
+      check(resultCode(dispatch(db, onlineAlice, P12EconomyService.OP_BETTING_REQUEST,
+          wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, p8, 1))) == 0,
+          "online 8B+3B scalar packet accepted");
+      check(resultCode(dispatch(db, onlineAlice, P12EconomyService.OP_BETTING_REQUEST,
+          wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, p12, 2))) == 0,
+          "online 12B+3B scalar packet accepted");
+      check(resultCode(dispatch(db, onlineAlice, P12EconomyService.OP_BETTING_REQUEST,
+          wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, p16, 3))) == 0,
+          "online 16B+3B scalar packet accepted");
+      check(resultCode(dispatch(db, onlineAlice, P12EconomyService.OP_BETTING_REQUEST,
+          wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, pArr, 4))) == 0,
+          "online 12B+3B array packet accepted");
+
+      byte[] tampered = wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, p8, 5);
+      tampered[tampered.length - 1] ^= 0x01;
+      check(resultCode(dispatch(db, onlineAlice, P12EconomyService.OP_BETTING_REQUEST, tampered)) == 1,
+          "tampered 3B envelope trailer rejected");
+      check(resultCode(dispatch(db, onlineAlice, P12EconomyService.OP_BETTING_REQUEST, pArr)) == 1,
+          "bare array packet without 3B envelope rejected on online session");
+    } finally {
+      ch.finishAndReleaseAll();
+    }
+    P12EconomyService.settleBettingRound(dao, 106, 1, "EnvChamp");
+    check(Boolean.TRUE.equals(dispatch(db, makeSession(101, 1L, "Alice"),
+        P12EconomyService.OP_BETTING_REWARD, new byte[0]).get("IsSucceeded")),
+        "round 106 claimed cleanly");
+  }
+
+  private static void verifyFullWalletMailFallbackAndBigIntegerPayout(Database db, P12WaveStateDao dao)
+      throws Exception {
+    long hugeDist = Long.MAX_VALUE / 2L;
+    long exact = P12EconomyService.computeTicketPayout(1_000_000_000L, hugeDist, 1_000_000_000L);
+    check(exact == hugeDist, "computeTicketPayout handles stake*distributable > Long.MAX_VALUE without overflow");
+
+    // Case 1: Full wallet fallback (gold = Integer.MAX_VALUE - 10)
+    Session alice = makeSession(101, 1L, "Alice");
+    Session bob = makeSession(102, 2L, "Bob");
+    P12EconomyService.openBettingRound(dao, 107, System.currentTimeMillis() + 60_000L, 0);
+    check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(1000).toByteArray())) == 0, "Alice bets 1000 in round 107");
+    check(resultCode(dispatch(db, bob, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(2).u32(2000).toByteArray())) == 0, "Bob bets 2000 in round 107");
+    P12EconomyService.settleBettingRound(dao, 107, 1, "FullWalletChamp");
+    long savedAliceGold = goldOf(db, 101);
+    long nearCap = (long) Integer.MAX_VALUE - 10L;
+    exec(db, "UPDATE game_character SET gold = " + nearCap + " WHERE id = 101");
+    check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "full-wallet winner claim succeeds via mail fallback");
+    check(goldOf(db, 101) == nearCap, "full-wallet winner wallet unchanged");
+    long mailId = queryLong(db, "SELECT mail_id FROM p4_mail_delivery WHERE owner = 101 AND source_key = ?",
+        "betting:payout:107:101:1");
+    check(mailId > 0L, "mail delivery receipt recorded for round 107");
+    check(queryLong(db, "SELECT gold FROM track2_mail WHERE id = ?", mailId) == 3000L,
+        "track2_mail received exact 3000 gold payout");
+    long round107Net = queryLong(db,
+        "SELECT COALESCE(SUM(CASE WHEN sink_account = ? AND side = 1 THEN delta_amount"
+            + " WHEN source_account = ? AND side = -1 THEN delta_amount ELSE 0 END), 0)"
+            + " FROM economy_double_entry_journal",
+        "betting:round:107", "betting:round:107");
+    long mailEscrowNet = queryLong(db,
+        "SELECT COALESCE(SUM(CASE WHEN sink_account = ? AND side = 1 THEN delta_amount"
+            + " WHEN source_account = ? AND side = -1 THEN delta_amount ELSE 0 END), 0)"
+            + " FROM economy_double_entry_journal",
+        "escrow:mail:101:" + mailId, "escrow:mail:101:" + mailId);
+    check(round107Net == 0L && mailEscrowNet == 3000L,
+        "betting:round:107 cleared to 0 and escrow:mail:101:<mailId> holds exact 3000");
+    exec(db, "UPDATE game_character SET gold = " + savedAliceGold + " WHERE id = 101");
+
+    // Case 2: Single payout > Integer.MAX_VALUE split into multiple currency mails
+    P12EconomyService.openBettingRound(dao, 108, System.currentTimeMillis() + 60_000L, 0);
+    exec(db, "INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
+        + " VALUES(103, 108, 2, 3000000000, 'PLACED', 1),(102, 108, 1, 1000, 'PLACED', 1)");
+    P12EconomyService.settleBettingRound(dao, 108, 1, "MegaChamp");
+    long bobBeforeMega = goldOf(db, 102);
+    check(Boolean.TRUE.equals(dispatch(db, bob, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "payout > Integer.MAX_VALUE succeeds via chunked mail delivery");
+    check(goldOf(db, 102) == bobBeforeMega, "mega payout does not overflow wallet");
+    long part1Id = queryLong(db, "SELECT mail_id FROM p4_mail_delivery WHERE owner = 102 AND source_key = ?",
+        "betting:payout:108:102:1");
+    long part2Id = queryLong(db, "SELECT mail_id FROM p4_mail_delivery WHERE owner = 102 AND source_key = ?",
+        "betting:payout:108:102:2");
+    long part1Gold = queryLong(db, "SELECT gold FROM track2_mail WHERE id = ?", part1Id);
+    long part2Gold = queryLong(db, "SELECT gold FROM track2_mail WHERE id = ?", part2Id);
+    check(part1Id > 0L && part2Id > 0L && part1Gold == Integer.MAX_VALUE
+        && part1Gold + part2Gold == 3_000_001_000L,
+        "mega payout split into 2 mails summing to exact 3000001000");
+    verifyJournalBalanced(db);
+  }
+
+  private static void verifyRoundImmutabilityAndSoftDeleteGuard(Database db, P12WaveStateDao dao)
+      throws Exception {
+    boolean reopenRejected = false;
+    try {
+      P12EconomyService.openBettingRound(dao, 101, System.currentTimeMillis() + 60_000L, 0);
+    } catch (BusinessRejectionException expected) {
+      reopenRejected = true;
+    }
+    check(reopenRejected, "reopening SETTLED round 101 throws BusinessRejectionException");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_betting_round WHERE round_id = 101 AND state = 'SETTLED'") == 1L,
+        "round 101 remains SETTLED after rejected reopen");
+
+    // Soft-deleted character cannot bet or claim
+    P12EconomyService.openBettingRound(dao, 109, System.currentTimeMillis() + 60_000L, 0);
+    Session carol = makeSession(103, 3L, "Carol");
+    check(resultCode(dispatch(db, carol, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(500).toByteArray())) == 0, "active Carol places bet before soft-delete");
+    exec(db, "UPDATE game_character SET delete_at = '2026-12-29T00:00:00Z' WHERE id = 103");
+    long carolGoldDeleted = goldOf(db, 103);
+    check(resultCode(dispatch(db, carol, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(500).toByteArray())) == 1, "soft-deleted Carol cannot place bet");
+    check(goldOf(db, 103) == carolGoldDeleted, "soft-deleted Carol wallet untouched on rejected bet");
+    P12EconomyService.settleBettingRound(dao, 109, 1, "DeletedWinner");
+    check(Boolean.FALSE.equals(dispatch(db, carol, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "soft-deleted Carol cannot claim betting reward");
+    check(goldOf(db, 103) == carolGoldDeleted, "soft-deleted Carol wallet untouched on rejected reward");
+    verifyJournalBalanced(db);
+  }
+
   public static void main(String[] args) throws Exception {
     String prevStockSync = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
     System.clearProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
@@ -270,10 +560,15 @@ public final class LoopG11BettingClosureRegression {
       try {
         seedSchema(db);
         P12WaveStateDao dao = new P12WaveStateDao(db);
+        verifyUninitializedRoundRejected(db);
         verifyDefaultFlagAndPayoutLedger(db, dao);
         verifyTicketCapAndInvalidPayloads(db, dao);
         verifyZeroWinnerRefundConservation(db, dao);
         verifyStockSyncFalseRollback(db, dao);
+        verifyBettingInfoAndGuildCompWire(db, dao);
+        verifyOnlineEnvelopeValidation(db, dao);
+        verifyFullWalletMailFallbackAndBigIntegerPayout(db, dao);
+        verifyRoundImmutabilityAndSoftDeleteGuard(db, dao);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }
