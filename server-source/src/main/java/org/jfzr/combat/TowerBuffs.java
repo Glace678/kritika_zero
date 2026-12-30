@@ -117,12 +117,19 @@ final class TowerBuffs {
       CombatModifiers mods,
       long now,
       java.util.random.RandomGenerator rng) {
+    if (claimed.contains(floor) || mods == null) {
+      return false;
+    }
     var choices = pools.get(floor);
-    if (choices == null || !claimed.add(floor)) {
+    if (choices == null || choices.isEmpty()) {
+      return false;
+    }
+    List<String> eligible = choices.stream().filter(effects::containsKey).toList();
+    if (eligible.isEmpty()) {
       return false;
     }
 
-    String id = choices.get(rng.nextInt(choices.size()));
+    String id = eligible.get(rng.nextInt(eligible.size()));
     var effect = effects.get(id);
     if (effect == null) {
       return false;
@@ -133,6 +140,7 @@ final class TowerBuffs {
     } else {
       mods.put(id, effect.values, now + Math.round(effect.seconds * 1e9));
     }
+    claimed.add(floor);
     return true;
   }
 }

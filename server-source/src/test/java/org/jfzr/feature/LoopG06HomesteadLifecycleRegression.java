@@ -15,9 +15,11 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.CyclicBarrier;
@@ -30,6 +32,13 @@ import org.jfzr.data.Database;
 import org.jfzr.physics.ServerPhysicsWorld;
 import org.jfzr.physics.Vec;
 import org.jfzr.physics.WaterZoneInteractionService;
+import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.ItemHash;
+import org.jfzr.protocol.NativeStructuredCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.Phase9Wire;
 import org.jfzr.util.InventoryTabIndex;
 import org.jfzr.util.SlotKey;
 
@@ -409,7 +418,11 @@ public final class LoopG06HomesteadLifecycleRegression {
     }
     for (int s = 0; s < cap; s++) {
       insertInv(db, 1, matTab, s, "Dummy_Mat_" + s, 1);
-      insertInv(db, 1, consumeTab, s, "Dummy_Con_" + s, 1);
+      if (s == 0) {
+        insertInv(db, 1, consumeTab, 0, "Consume_Fishing_Bait_01", 2);
+      } else {
+        insertInv(db, 1, consumeTab, s, "Dummy_Con_" + s, 1);
+      }
     }
 
     // 1. Harvest rollback on full inventory
@@ -860,6 +873,7 @@ public final class LoopG06HomesteadLifecycleRegression {
       testFishingHardening(dir, db);
       testBridgeCapacityTabAndMultiStack(dir);
       testSlotUnlockAccelerationAndMultiSlot(dir, db);
+      testOnlinePlantRouterLifecycle(dir, db);
     }
     testOfflineMaturityReopen(dir, dbFile, props);
     try (Database _noop = null) {
@@ -1065,6 +1079,218 @@ public final class LoopG06HomesteadLifecycleRegression {
           game.count("Plant_Harvest_Plant_Low_Herb") == rewardBefore + 1,
           "offline harvest granted reward once");
       check(game.activeGardenSlots().isEmpty(), "garden empty after offline harvest");
+    }
+  }
+
+  private static Packet wireEnvelope(int op, Object... fields) {
+    Phase9Wire.Shape shape =
+        Phase9Wire.shapes().stream().filter(s -> s.opcode() == op).findFirst().orElseThrow();
+    byte[] payload = Phase9Wire.encode(new Phase9Wire.Request(shape, List.of(fields)));
+    byte[] framed = Arrays.copyOf(payload, payload.length + 3);
+    int crc = 0;
+    PacketWriter header =
+        new PacketWriter()
+            .u16(FrameCodec.HEADER_LEN + framed.length)
+            .u16(FrameCodec.HASH_NETSTREAM)
+            .u16(op);
+    for (byte v : header.bytes(payload).u8(0).toByteArray()) {
+      crc ^= (v & 255) << 8;
+      for (int i = 0; i < 8; i++) {
+        crc = ((crc << 1) ^ ((crc & 32768) != 0 ? 0x8005 : 0)) & 65535;
+      }
+    }
+    framed[framed.length - 2] = (byte) (crc >>> 8);
+    framed[framed.length - 1] = (byte) crc;
+    return new Packet(op, framed);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void verifySyncPacket(
+      Packet syncPacket, long expectedPlantHash, int expectedHarvestCount, List<Integer> expectedRewards) {
+    check(syncPacket.opcode() == 0xC911, "0xC911 SyncAccountInfo opcode");
+    var decoded = NativeStructuredCodec.decode(0xC911, syncPacket.body());
+    List<Map<String, Object>> harvested =
+        (List<Map<String, Object>>) decoded.values().get("HarvestedPlants");
+    List<Map<String, Object>> rewarded =
+        (List<Map<String, Object>>) decoded.values().get("RewardedPlantCollectionIndices");
+    boolean matchedPlant = false;
+    for (Map<String, Object> entry : harvested) {
+      long key = ((Number) entry.get("Key")).longValue();
+      int count = ((Number) entry.get("Value")).intValue();
+      if (key == expectedPlantHash && count == expectedHarvestCount) {
+        matchedPlant = true;
+      }
+    }
+    check(matchedPlant, "0xC911 HarvestedPlants contains expected hash and count");
+    List<Integer> actualRewards = new ArrayList<>();
+    for (Map<String, Object> entry : rewarded) {
+      actualRewards.add(((Number) entry.get("Value")).intValue());
+    }
+    check(actualRewards.equals(expectedRewards), "0xC911 RewardedPlantCollectionIndices matches");
+  }
+
+  private static void testOnlinePlantRouterLifecycle(Path dir, Database db) throws Exception {
+    Path routerDir = Files.createDirectories(dir.resolve("online-router"));
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database routerDb =
+        new Database(routerDir.resolve("router.db").toString(), SoloBalance.from(props))) {
+      seed(routerDir, routerDb);
+      TestClock clock = new TestClock();
+      PlantViewSession view = new PlantViewSession(1);
+      Phase9Endgame game = new Phase9Endgame(routerDb, 1, routerDir.toString(), clock, null, view);
+      int matTab = InventoryTabIndex.of("MATERIAL_TAB");
+      int consumeTab = InventoryTabIndex.of("CONSUME_TAB");
+      check(Phase9HomesteadActivities.initGardenSlots(game) == 1, "router starts with 1 free slot");
+
+      // 1. Missing seed on 0x848B must atomically reject without changing gold/garden
+      long goldStart = scalar(routerDb, "SELECT gold FROM game_character WHERE id=1");
+      Packet noSeed =
+          Phase9GameplayRouter.dispatch(game, wireEnvelope(0x848B, "Plant_Low_Herb"), null, 1, 1L);
+      PacketReader noSeedReader = new PacketReader(noSeed.body());
+      check(
+          noSeed.opcode() == 0x9EDB && noSeedReader.u32() == 1 && noSeedReader.u32() == 0,
+          "0x848B rejects missing seed with Result=1 NpcSerial=0");
+      check(
+          scalar(routerDb, "SELECT gold FROM game_character WHERE id=1") == goldStart,
+          "missing seed preserves gold");
+      check(game.activeGardenSlots().isEmpty(), "missing seed leaves garden empty");
+
+      // 2. Online sow via 0x848B with valid seed -> non-zero NpcSerial + seed/gold deduction
+      insertInv(routerDb, 1, matTab, 0, "Plant_Seed_Plant_Low_Herb", 2);
+      insertInv(routerDb, 1, matTab, 1, "Plant_Seed_Plant_Rare_Orchid", 1);
+      insertInv(routerDb, 1, consumeTab, 0, "cn_lowercase_plant_food_01", 3);
+      Packet sowed =
+          Phase9GameplayRouter.dispatch(game, wireEnvelope(0x848B, "Plant_Low_Herb"), null, 1, 2L);
+      PacketReader sowedReader = new PacketReader(sowed.body());
+      long sowResult = sowedReader.u32();
+      int sowNpcSerial = (int) sowedReader.u32();
+      check(
+          sowed.opcode() == 0x9EDB && sowResult == 0 && sowNpcSerial > 0,
+          "0x848B online sow returns Result=0 and non-zero NpcSerial");
+      check(view.displayedSlot() == 0 && view.displayedNpcSerial() == sowNpcSerial, "PlantViewSession tracks summoned slot");
+      check(
+          scalar(routerDb, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='Plant_Seed_Plant_Low_Herb'")
+              == 1,
+          "0x848B online sow deducted 1 seed");
+
+      // Locked slot 1 rejects second species without consuming orchid seed
+      Packet lockedSow =
+          Phase9GameplayRouter.dispatch(game, wireEnvelope(0x848B, "Plant_Rare_Orchid"), null, 1, 3L);
+      check(lockedSow.opcode() == 0x9EDB && lockedSow.body()[0] == 1, "locked slot rejects 0x848B sow");
+      check(
+          scalar(routerDb, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='Plant_Seed_Plant_Rare_Orchid'")
+              == 1,
+          "locked slot preserves orchid seed");
+
+      // 3. 0xB4D4 case-insensitive plant food acceleration + out-of-bounds slot guard
+      long readyBefore = scalar(routerDb, "SELECT ready FROM p9_garden WHERE owner=1 AND slot=0");
+      Packet badFoodSlot =
+          Phase9GameplayRouter.dispatch(
+              game,
+              wireEnvelope(0xB4D4, List.of(new Phase9Wire.Trace(consumeTab, 0, 1)), 6),
+              null,
+              1,
+              4L);
+      check(badFoodSlot.opcode() == 0xAC03 && badFoodSlot.body()[0] == 1, "0xB4D4 rejects slot=6");
+      Packet okFood =
+          Phase9GameplayRouter.dispatch(
+              game,
+              wireEnvelope(0xB4D4, List.of(new Phase9Wire.Trace(consumeTab, 0, 2)), 0),
+              null,
+              1,
+              5L);
+      check(okFood.opcode() == 0xAC03 && okFood.body()[0] == 0, "0xB4D4 accepts lowercase plant food");
+      check(
+          scalar(routerDb, "SELECT ready FROM p9_garden WHERE owner=1 AND slot=0")
+              == readyBefore - 30L,
+          "0xB4D4 accelerated growth by 30s");
+      check(
+          scalar(routerDb, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='cn_lowercase_plant_food_01'")
+              == 1,
+          "0xB4D4 deducted 2 food");
+
+      // 4. 0xF077 out-of-bounds slot guard
+      Packet badRevive =
+          Phase9GameplayRouter.dispatch(game, wireEnvelope(0xF077, 6, 0, 0), null, 1, 6L);
+      check(badRevive.opcode() == 0xB928 && badRevive.body()[0] == 1, "0xF077 rejects slot=6");
+
+      // 5. 0x848B re-summon existing plant + 0x0C24 unsummon (no 0x4D7B emitted)
+      Packet resummon =
+          Phase9GameplayRouter.dispatch(game, wireEnvelope(0x848B, "Plant_Low_Herb"), null, 1, 7L);
+      PacketReader resummonReader = new PacketReader(resummon.body());
+      check(
+          resummon.opcode() == 0x9EDB
+              && resummonReader.u32() == 0
+              && (int) resummonReader.u32() == sowNpcSerial,
+          "0x848B re-summon keeps non-zero NpcSerial");
+      List<Packet> unsummonFrames =
+          Phase9GameplayRouter.dispatchFrames(game, wireEnvelope(0x0C24, 0), null, 1, 8L);
+      check(unsummonFrames.isEmpty(), "0x0C24 emits no 0x4D7B Remove packet");
+      check(view.displayedSlot() == -1 && view.displayedNpcSerial() == 0, "0x0C24 clears PlantViewSession");
+      check(
+          scalar(routerDb, "SELECT count(*) FROM p9_garden WHERE owner=1 AND slot=0") == 1,
+          "0x0C24 preserves planted crop");
+
+      // 6. 0x4C03 first harvest -> IsFirst=1 + 0xC911 SyncAccountInfo push
+      clock.sec += 95;
+      List<Packet> firstHarvestFrames =
+          Phase9GameplayRouter.dispatchFrames(game, wireEnvelope(0x4C03, 0), null, 1, 9L);
+      check(firstHarvestFrames.size() == 2, "0x4C03 emits 0x044B reply + 0xC911 sync");
+      PacketReader h1 = new PacketReader(firstHarvestFrames.get(0).body());
+      check(
+          firstHarvestFrames.get(0).opcode() == 0x044B
+              && h1.u32() == 0
+              && h1.u8() == 1
+              && h1.u32() == 0,
+          "first harvest sets IsFirst=1");
+      long herbHash = Integer.toUnsignedLong(ItemHash.of("Plant_Low_Herb"));
+      verifySyncPacket(firstHarvestFrames.get(1), herbHash, 1, List.of());
+
+      // 7. Second harvest of same species -> IsFirst=0 + 0xC911 count=2
+      Packet sowAgain =
+          Phase9GameplayRouter.dispatch(game, wireEnvelope(0x848B, "Plant_Low_Herb"), null, 1, 10L);
+      check(sowAgain.opcode() == 0x9EDB && sowAgain.body()[0] == 0, "second online sow succeeds");
+      clock.sec += 125;
+      List<Packet> secondHarvestFrames =
+          Phase9GameplayRouter.dispatchFrames(game, wireEnvelope(0x4C03, 0), null, 1, 11L);
+      check(secondHarvestFrames.size() == 2, "second harvest emits 0x044B + 0xC911");
+      PacketReader h2 = new PacketReader(secondHarvestFrames.get(0).body());
+      check(
+          secondHarvestFrames.get(0).opcode() == 0x044B
+              && h2.u32() == 0
+              && h2.u8() == 0
+              && h2.u32() == 0,
+          "second harvest of same species sets IsFirst=0");
+      verifySyncPacket(secondHarvestFrames.get(1), herbHash, 2, List.of());
+
+      // 8. 0xFCA0 milestone gated by distinct species count + 0xC911 push
+      List<Packet> milestone2Denied =
+          Phase9GameplayRouter.dispatchFrames(game, wireEnvelope(0xFCA0, 2), null, 1, 12L);
+      check(
+          milestone2Denied.size() == 1
+              && milestone2Denied.getFirst().opcode() == 0xBBD2
+              && milestone2Denied.getFirst().body()[0] == 1,
+          "0xFCA0(2) rejected with only 1 distinct harvested species");
+      List<Packet> milestone1Ok =
+          Phase9GameplayRouter.dispatchFrames(game, wireEnvelope(0xFCA0, 1), null, 1, 13L);
+      check(
+          milestone1Ok.size() == 2
+              && milestone1Ok.get(0).opcode() == 0xBBD2
+              && milestone1Ok.get(0).body()[0] == 0,
+          "0xFCA0(1) succeeds and pushes 0xC911");
+      verifySyncPacket(milestone1Ok.get(1), herbHash, 2, List.of(1));
+      List<Packet> milestone1Dup =
+          Phase9GameplayRouter.dispatchFrames(game, wireEnvelope(0xFCA0, 1), null, 1, 14L);
+      check(
+          milestone1Dup.size() == 1 && milestone1Dup.getFirst().body()[0] == 1,
+          "duplicate 0xFCA0(1) rejected without 0xC911");
+
+      // 9. Phase9Offline sow/harvest CLI compatibility preserved
+      Phase9Offline.dispatch(game, new String[] {"1", "sow", "Plant_Low_Herb"});
+      clock.sec += 125;
+      Phase9Offline.dispatch(game, new String[] {"1", "harvest", "0"});
+      check(game.activeGardenSlots().isEmpty(), "Phase9Offline sow/harvest CLI compatibility preserved");
     }
   }
 }

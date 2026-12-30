@@ -378,11 +378,14 @@ public final class LoopG08ForceSystemRegression {
     Phase9ForceActivities.change(game, f2, (int) OpcodeHash.hash("Force02_MIDDLE"));
     Phase9ForceActivities.save(game, f2);
 
-    // 双激活聚合：Force01(10, 0.50) + Force02(20, 1.00) + tolerance.0(15)。
+    // 双激活聚合：Force01(10, 0.50) + Force02(20, 1.00) + 耐受 0（Resist_Fire=15）。
     Map<String, Double> both = Phase9ForceActivities.aggregateActiveStats(db, 1L, root);
     check(Math.abs(both.getOrDefault("AttackPower", 0.0) - 30.0) < 1e-6, "双激活 AttackPower=30");
     check(Math.abs(both.getOrDefault("CritRate", 0.0) - 1.50) < 1e-6, "双激活 CritRate=1.50");
-    check(Math.abs(both.getOrDefault("tolerance.0", 0.0) - 15.0) < 1e-6, "强化等级 tolerance.0=15");
+    check(Math.abs(both.getOrDefault("Resist_Fire", 0.0) - 15.0) < 1e-6, "强化等级标准键 Resist_Fire=15");
+    check(!both.containsKey("tolerance.0"), "标准聚合不输出非标准 tolerance.0 键");
+    Map<String, Double> legacyBoth = Phase9ForceActivities.aggregateActiveStatsLegacy(db, 1L, root);
+    check(Math.abs(legacyBoth.getOrDefault("tolerance.0", 0.0) - 15.0) < 1e-6, "旧键兼容方法保留 tolerance.0=15");
 
     // 将 Force02 切换到槽位 0（顶替 Force01）：Force01 变为 cube=-1，聚合结果仅含 Force02。
     Phase9ForceActivities.activate(game, f2, 0);
@@ -475,8 +478,12 @@ public final class LoopG08ForceSystemRegression {
     check(Phase9BinaryVerifier.verify(0xD652, slot1Ok.body()), "槽位 1 激活回包格式有效");
     check(scalar(db, "SELECT cube FROM p9_force WHERE owner=2 AND k=" + f2) == 1, "Force02 绑定槽位 1");
     Map<String, Double> stats = Phase9ForceActivities.aggregateActiveStats(db, 2L, root);
-    check(Math.abs(stats.getOrDefault("cube.CubeAttack_1", 0.0) - 10.0) < 1e-6, "聚合包含 cube.CubeAttack_1");
-    check(Math.abs(stats.getOrDefault("cube.CubeAttack_2", 0.0) - 10.0) < 1e-6, "聚合包含 cube.CubeAttack_2");
+    check(Math.abs(stats.getOrDefault("CubeAttack_1", 0.0) - 10.0) < 1e-6, "标准聚合包含原生键 CubeAttack_1");
+    check(Math.abs(stats.getOrDefault("CubeAttack_2", 0.0) - 10.0) < 1e-6, "标准聚合包含原生键 CubeAttack_2");
+    check(!stats.containsKey("cube.CubeAttack_1"), "标准聚合不带 cube. 前缀");
+    Map<String, Double> legacyStats = Phase9ForceActivities.aggregateActiveStatsLegacy(db, 2L, root);
+    check(Math.abs(legacyStats.getOrDefault("cube.CubeAttack_1", 0.0) - 10.0) < 1e-6, "旧键兼容方法保留 cube.CubeAttack_1");
+    check(Math.abs(legacyStats.getOrDefault("cube.CubeAttack_2", 0.0) - 10.0) < 1e-6, "旧键兼容方法保留 cube.CubeAttack_2");
   }
 
   private static void testDisplacedDeactivateClearsPendingState(Path tmp) throws Exception {

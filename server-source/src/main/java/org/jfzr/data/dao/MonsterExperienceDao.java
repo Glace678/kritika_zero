@@ -24,16 +24,23 @@ public final class MonsterExperienceDao {
   public record Reward(boolean applied, long amount, String reason, CharacterProgressionDao.Change progression) {}
 
   private record Death(long character, String run, String stage, String sector, int serial, String npc) {
-    void bind(PreparedStatement query) throws SQLException {
+    void bindKey(PreparedStatement query) throws SQLException {
       query.setLong(1, character);
       query.setString(2, run);
       query.setString(3, stage);
-      query.setString(4, sector);
-      query.setInt(5, serial);
+      query.setInt(4, serial);
+    }
+
+    void bindRecord(PreparedStatement insert) throws SQLException {
+      insert.setLong(1, character);
+      insert.setString(2, run);
+      insert.setString(3, stage);
+      insert.setString(4, sector);
+      insert.setInt(5, serial);
     }
 
     String eventKey() {
-      return "monster:" + run + ":" + stage + ":" + sector + ":" + serial;
+      return "monster:" + run + ":" + stage + ":" + serial;
     }
   }
 
@@ -51,6 +58,8 @@ public final class MonsterExperienceDao {
       Reward result = grantDeath(connection, kill, bonus, playerDead);
       txn.commit();
       return result;
+    } catch (IllegalArgumentException invalid) {
+      throw invalid;
     } catch (Exception failure) {
       throw new IllegalStateException("Grant configured monster experience failed: " + stage + "/" + npc, failure);
     }
@@ -89,9 +98,9 @@ public final class MonsterExperienceDao {
 
   private static boolean alreadyGranted(Connection connection, Death kill) throws SQLException {
     String sql = "SELECT 1 FROM monster_exp_death WHERE character_id=? AND run_id=?"
-        + " AND stage_id=? AND sector_id=? AND npc_serial=?";
+        + " AND stage_id=? AND npc_serial=?";
     try (var query = connection.prepareStatement(sql)) {
-      kill.bind(query);
+      kill.bindKey(query);
       try (var rows = query.executeQuery()) {
         return rows.next();
       }
@@ -137,7 +146,7 @@ public final class MonsterExperienceDao {
     String sql = "INSERT INTO monster_exp_death(character_id,run_id,stage_id,sector_id,npc_serial,"
         + "npc_id,npc_level,amount,reason) VALUES(?,?,?,?,?,?,?,?,?)";
     try (var insert = connection.prepareStatement(sql)) {
-      kill.bind(insert);
+      kill.bindRecord(insert);
       insert.setString(6, kill.npc());
       insert.setInt(7, npcLevel);
       insert.setLong(8, amount);

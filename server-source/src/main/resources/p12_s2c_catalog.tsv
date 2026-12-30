@@ -275,7 +275,7 @@
 15646	5	EventSystem	MiniGamePlayResult	c2s_direct_reply	0x0158E5F0	0x01b1b6a0	Result|i32|0|0
 16714	5	EventSystem	CompleteAttend	combat_event	0x0158F580	0x01b185d0	IsSuccess|bool|0|0;AttendCount|u32|0|0;ContinueAttendCount|u32|0|0;AccountAttendTime|date_time|13176|30425
 16771	5	EventSystem	SyncPaperAirplaneInfo	aoi_broadcast	0x0158FB40	0x01ac9b50	PaperAirplaneInfo|struct_hdr|12144|25556;Season|u32|0|0;CurrentDistance|u32|0|0;MaxDistance|u32|0|0
-16800	5	EventSystem	StartKeypushMiniGame	c2s_direct_reply	0x0158E870	0x01b1cad0	Result|i32|0|0;PlayCount|u32|0|0
+16800	5	EventSystem	StartKeypushMiniGame	c2s_direct_reply	0x0158E870	0x01b1cad0	Result|i32|0|0;PlayCount|u32|0|0;ChallengeSeed|u64|0|0;ExpiresAt|u64|0|0;SequenceLength|u32|0|0
 17681	5	EventSystem	ResetGachaBoard	c2s_direct_reply	0x01590E80	0x01b3cf50	Result|i32|0|0;Cells|array|21171|14652;RewardInfos|array|54071|14652;GachaBoardResetCount|u32|0|0
 18999	5	EventSystem	GetGachaBoard	c2s_direct_reply	0x01590D50	0x01b3c050	Result|i32|0|0;Cells|array|21171|14652;RewardInfos|array|54071|14652
 19724	5	EventSystem	RewardSpecialPopUp	server_state_push	0x01590B00	0x01b373f0	EventId|wstring|0|0;RewardItems|array|35186|14652;Type|i32|0|0;Value|u32|0|0
