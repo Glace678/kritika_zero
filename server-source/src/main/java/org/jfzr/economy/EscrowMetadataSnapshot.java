@@ -82,7 +82,7 @@ final class EscrowMetadataSnapshot {
         return true;
       }
     }
-    return false;
+    return EscrowExtendedMetadataSnapshot.hasSnapshot(connection, itemUid);
   }
 
   static void rekey(Connection connection, long oldUid, long newUid) throws SQLException {
@@ -98,6 +98,7 @@ final class EscrowMetadataSnapshot {
             connection, "UPDATE " + table + " SET item_uid=? WHERE item_uid=?", newUid, oldUid);
       }
     }
+    EscrowExtendedMetadataSnapshot.rekey(connection, oldUid, newUid);
   }
 
   static void discard(Connection connection, long itemUid) throws SQLException {
@@ -109,6 +110,7 @@ final class EscrowMetadataSnapshot {
       EconomyTransaction.change(
           connection, "DELETE FROM economy_escrow_pity WHERE item_uid=?", itemUid);
     }
+    EscrowExtendedMetadataSnapshot.discard(connection, itemUid);
   }
 
   private static void rejectExistingSnapshot(Connection connection, long itemUid)
@@ -116,7 +118,6 @@ final class EscrowMetadataSnapshot {
     if (hasSnapshot(connection, itemUid)) {
       throw new IllegalStateException("Escrow metadata snapshot already exists for UID: " + itemUid);
     }
-    EscrowExtendedMetadataSnapshot.rejectExistingSnapshots(connection, itemUid);
   }
 
   private static void captureEnchants(Connection connection, long rowId, long escrowUid)

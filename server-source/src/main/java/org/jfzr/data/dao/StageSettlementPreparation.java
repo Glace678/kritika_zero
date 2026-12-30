@@ -8,6 +8,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import org.jfzr.feature.DailyMissionRules;
+import org.jfzr.feature.DailyMissionService;
 
 final class StageSettlementPreparation {
   static StageSettlementDao.Run prepare(StageSettlementDao owner, long role, String run, String stage,
@@ -17,24 +19,12 @@ final class StageSettlementPreparation {
 
   static StageSettlementDao.Run prepare(StageSettlementDao owner, long role, String run, String stage,
       String difficulty, String rank, int cards, org.jfzr.balance.RunMetrics.Snapshot stats) {
-    if (run == null || run.isBlank() || cards < 1 || cards > 16) {
-      throw new IllegalArgumentException("Invalid settlement run/card identity");
-    }
+    validateRunIdentity(run, cards);
     try (var db = owner.db.open(); var tx = db.createStatement()) {
       tx.execute("PRAGMA busy_timeout=5000");
       tx.execute("BEGIN IMMEDIATE");
       try {
-        var board = StageSettlementHistory.load(db, role, run);
-        if (board == null) {
-          prepareNewSettlement(owner, db, role, run, stage, difficulty, rank, cards, stats);
-          board = StageSettlementHistory.load(db, role, run);
-        } else if (!board.stageId().equals(stage) || !board.difficulty().equals(difficulty)
-            || !board.rank().equals(rank) || board.cards().size() != cards) {
-          throw new IllegalArgumentException("Dungeon run identity reused for another settlement");
-        }
-        if (board == null) {
-          throw new SQLException("Missing settlement board after preparation");
-        }
+        var board = loadOrCreateBoard(owner, db, role, run, stage, difficulty, rank, cards, stats, false);
         tx.execute("COMMIT");
         return board;
       } catch (Exception failure) {
@@ -43,6 +33,73 @@ final class StageSettlementPreparation {
       }
     } catch (Exception failure) {
       throw new IllegalStateException("Prepare stage settlement failed", failure);
+    }
+  }
+
+  static StageSettlementDao.PreparedOpen prepareOpen(StageSettlementDao owner, long role, String run,
+      String stage, String difficulty, String rank, int cards,
+      org.jfzr.balance.RunMetrics.Snapshot stats, DailyMissionService daily) {
+    validateRunIdentity(run, cards);
+    try (var db = owner.db.open(); var tx = db.createStatement()) {
+      tx.execute("PRAGMA busy_timeout=5000");
+      tx.execute("BEGIN IMMEDIATE");
+      try {
+        var board = loadOrCreateBoard(owner, db, role, run, stage, difficulty, rank, cards, stats, true);
+        var outcome = StageLicenseClear.record(db, role, run, stage, difficulty);
+        if (outcome == StageLicenseClear.Result.UNCONFIGURED) {
+          throw new IllegalArgumentException("Unconfigured cleared difficulty: " + stage + "/" + difficulty);
+        }
+        if (daily != null) {
+          daily.record(db, role, "clear:" + run, DailyMissionRules.Event.STAGE_CLEAR, stage);
+        }
+        tx.execute("COMMIT");
+        return new StageSettlementDao.PreparedOpen(board, outcome == StageLicenseClear.Result.RECORDED);
+      } catch (Exception failure) {
+        TransactionRollback.statement(tx, failure);
+        throw failure;
+      }
+    } catch (StageSettlementDao.RewardConfigurationException configFailure) {
+      throw configFailure;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Prepare stage settlement failed", failure);
+    }
+  }
+
+  private static void validateRunIdentity(String run, int cards) {
+    if (run == null || run.isBlank() || cards < 1 || cards > 16) {
+      throw new IllegalArgumentException("Invalid settlement run/card identity");
+    }
+  }
+
+  private static StageSettlementDao.Run loadOrCreateBoard(StageSettlementDao owner, Connection db,
+      long role, String run, String stage, String difficulty, String rank, int cards,
+      org.jfzr.balance.RunMetrics.Snapshot stats, boolean classifyConfigErrors) throws Exception {
+    var board = StageSettlementHistory.load(db, role, run);
+    if (board == null) {
+      createBoard(owner, db, role, run, stage, difficulty, rank, cards, stats, classifyConfigErrors);
+      board = StageSettlementHistory.load(db, role, run);
+    } else if (!board.stageId().equals(stage) || !board.difficulty().equals(difficulty)
+        || !board.rank().equals(rank) || board.cards().size() != cards) {
+      throw new IllegalArgumentException("Dungeon run identity reused for another settlement");
+    }
+    if (board == null) {
+      throw new SQLException("Missing settlement board after preparation");
+    }
+    return board;
+  }
+
+  private static void createBoard(StageSettlementDao owner, Connection db, long role, String run,
+      String stage, String difficulty, String rank, int cards,
+      org.jfzr.balance.RunMetrics.Snapshot stats, boolean classifyConfigErrors) throws Exception {
+    if (!classifyConfigErrors) {
+      prepareNewSettlement(owner, db, role, run, stage, difficulty, rank, cards, stats);
+      return;
+    }
+    try {
+      prepareNewSettlement(owner, db, role, run, stage, difficulty, rank, cards, stats);
+    } catch (IllegalArgumentException | IllegalStateException configFailure) {
+      throw new StageSettlementDao.RewardConfigurationException(
+          configFailure.getMessage(), configFailure);
     }
   }
 

@@ -6,7 +6,11 @@
 package org.jfzr.feature;
 
 import java.time.Clock;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.stream.Collectors;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.game.GameContext;
@@ -23,11 +27,33 @@ public final class Phase9GameplayRouter {
       Set.of(
           0x12A6, 0xE990, 0x1259, 0xE6AA, 0x389B, 0x5A69, 0x1893, 0x402B, 0xCB98, 0x848B, 0x4C03,
           0xC84E);
+  private static final Set<Integer> STATUS_SYNC_OPCODES =
+      Set.of(0x5B01, 0xE990, 0x1259, 0xD652, 0x1192, 0xE6AA, 0x389B, 0x0BA8, 0x4C4B, 0x9D6A);
   private static final boolean SAMPLE = Boolean.getBoolean("jfzr.p9.dispatchTiming");
   private static final org.slf4j.Logger LOG =
       org.slf4j.LoggerFactory.getLogger(Phase9GameplayRouter.class);
+  private static final Map<Session, SessionOfflineState> SESSION_SETTLEMENT = new WeakHashMap<>();
+
+  private record SessionOfflineState(long owner, Phase9Offline.SessionActiveSummary summary) {}
+
+  private record DispatchOutcome(List<Packet> replies, boolean succeeded) {
+    Packet reply() {
+      return replies.isEmpty() ? null : replies.getFirst();
+    }
+  }
 
   private Phase9GameplayRouter() {}
+
+  public static Phase9Offline.SessionActiveSummary sessionActiveSummary(
+      Session clientSession, long owner) {
+    if (clientSession == null || owner <= 0) {
+      return null;
+    }
+    synchronized (SESSION_SETTLEMENT) {
+      SessionOfflineState state = SESSION_SETTLEMENT.get(clientSession);
+      return state != null && state.owner() == owner ? state.summary() : null;
+    }
+  }
 
   public static boolean isEnabled() {
     String raw = System.getProperty("jfzr.p9.endgame");
@@ -41,7 +67,7 @@ public final class Phase9GameplayRouter {
   }
 
   public static boolean handle(GameContext ctx, Session clientSession, Packet inputPacket) {
-    return handle(ctx, clientSession, inputPacket, null);
+    return handle(ctx, clientSession, inputPacket, null, Clock.systemUTC());
   }
 
   public static boolean handle(
@@ -49,6 +75,15 @@ public final class Phase9GameplayRouter {
       Session clientSession,
       Packet inputPacket,
       org.jfzr.admin.SqliteWriteBatchEngine lane) {
+    return handle(ctx, clientSession, inputPacket, lane, Clock.systemUTC());
+  }
+
+  static boolean handle(
+      GameContext ctx,
+      Session clientSession,
+      Packet inputPacket,
+      org.jfzr.admin.SqliteWriteBatchEngine lane,
+      Clock clock) {
     if (ctx == null
         || clientSession == null
         || inputPacket == null
@@ -68,24 +103,29 @@ public final class Phase9GameplayRouter {
               ctx.database(),
               clientSession.characterId(),
               ctx.config().resourceRoot(),
-              Clock.systemUTC(),
+              clock == null ? Clock.systemUTC() : clock,
               lane,
               PlantViewSession.forSession(clientSession, clientSession.characterId()));
+      settleSessionIfNeeded(clientSession, game);
       var world =
           clientSession.stageRoom() == null ? null : clientSession.stageRoom().combat().physics();
       long started = System.nanoTime();
-      Packet reply = dispatch(game, inputPacket, world, clientSession.playerSerial(), started);
+      DispatchOutcome outcome =
+          dispatchOutcome(game, inputPacket, world, clientSession.playerSerial(), started);
       // Disabled by default. Measure decode + business + commit + encode, no identifiers or packet
       // bytes.
       if (SAMPLE) {
         LOG.info("P9_DISPATCH op={} nanos={}", inputPacket.opcode(), System.nanoTime() - started);
       }
 
-      if (reply != null) {
-        ctx.sendPacket(clientSession, reply);
-        if (inputPacket.opcode() == 0x5B01 && isSuccessReply(reply)) {
-          refreshCrest(ctx, clientSession, inputPacket, game.who);
+      for (Packet out : outcome.replies()) {
+        ctx.sendPacket(clientSession, out);
+      }
+      if (clientSession.characterId() == game.who) {
+        if (inputPacket.opcode() == 0x5B01 && outcome.succeeded()) {
+          sendCrestSlot(ctx, clientSession, inputPacket, game.who);
         }
+        publishStatusIfNeeded(ctx, clientSession, inputPacket.opcode(), outcome.succeeded());
       }
 
     } catch (IllegalArgumentException
@@ -99,17 +139,47 @@ public final class Phase9GameplayRouter {
     return true;
   }
 
+  private static void settleSessionIfNeeded(Session clientSession, Phase9Endgame game) {
+    synchronized (SESSION_SETTLEMENT) {
+      SessionOfflineState existing = SESSION_SETTLEMENT.get(clientSession);
+      if (existing != null && existing.owner() == game.who) {
+        return;
+      }
+    }
+    try {
+      Phase9Offline.SessionActiveSummary summary =
+          Phase9Offline.touchAndSettleOnSessionActive(game);
+      synchronized (SESSION_SETTLEMENT) {
+        SESSION_SETTLEMENT.put(clientSession, new SessionOfflineState(game.who, summary));
+      }
+    } catch (IllegalArgumentException | ArithmeticException rejected) {
+      LOG.debug("Skipped P9 session offline settlement for owner={}: {}", game.who, rejected.getMessage());
+    } catch (Exception internal) {
+      LOG.error("P9 session offline settlement failed for owner={}", game.who, internal);
+    }
+  }
+
   private static boolean isSuccessReply(Packet reply) {
     return reply == null || (reply.bodyLength() > 0 && reply.body()[0] == 0);
   }
 
-  private static void refreshCrest(GameContext ctx, Session session, Packet input, long owner)
+  private static void sendCrestSlot(GameContext ctx, Session session, Packet input, long owner)
       throws java.sql.SQLException {
-    if (session.characterId() != owner || !WearSync.selected(ctx, session)) {
+    if (!WearSync.selected(ctx, session)) {
       return;
     }
     int slot = Phase9Wire.decode(input).i(0);
     ctx.sendPacket(session, CrestRegistration.currentSlot(ctx.database(), owner, slot));
+  }
+
+  static void publishStatusIfNeeded(
+      GameContext ctx, Session session, int opcode, boolean succeeded) {
+    if (!succeeded || !STATUS_SYNC_OPCODES.contains(opcode)) {
+      return;
+    }
+    if (ctx == null || session == null || !WearSync.selected(ctx, session)) {
+      return;
+    }
     ActorEquipmentStatusSync.publish(ctx, session);
   }
 
@@ -122,7 +192,25 @@ public final class Phase9GameplayRouter {
     return new Packet(op, packetWriter.toByteArray());
   }
 
+  static List<Packet> dispatchFrames(
+      Phase9Endgame game, Packet inputPacket, ServerPhysicsWorld world, int actor, long nanos)
+      throws Exception {
+    return dispatchOutcome(game, inputPacket, world, actor, nanos).replies();
+  }
+
   public static Packet dispatch(
+      Phase9Endgame game, Packet inputPacket, ServerPhysicsWorld world, int actor, long nanos)
+      throws Exception {
+    return dispatchOutcome(game, inputPacket, world, actor, nanos).reply();
+  }
+
+  public static List<Packet> dispatchAll(
+      Phase9Endgame game, Packet inputPacket, ServerPhysicsWorld world, int actor, long nanos)
+      throws Exception {
+    return dispatchOutcome(game, inputPacket, world, actor, nanos).replies();
+  }
+
+  private static DispatchOutcome dispatchOutcome(
       Phase9Endgame game, Packet inputPacket, ServerPhysicsWorld world, int actor, long nanos)
       throws Exception {
     if (game == null || inputPacket == null) {
@@ -136,14 +224,22 @@ public final class Phase9GameplayRouter {
       } catch (IllegalArgumentException | ArithmeticException | P12WaveStateDao.BusinessRejectionException rejected) {
         Phase9Expansion.observe(game, inputPacket.opcode(), false);
         if (inputPacket.opcode() == 0xE6AA) {
-          return null;
+          return new DispatchOutcome(List.of(), false);
         }
         // No response exists, including on a refused save.
         throw rejected;
       }
       boolean accepted = isSuccessReply(reply);
       Phase9Expansion.observe(game, inputPacket.opcode(), accepted);
-      return reply;
+      List<Packet> frames = reply == null ? List.of() : List.of(reply);
+      int op = inputPacket.opcode();
+      if (accepted && (op == 0x4C03 || op == 0xFCA0) && !frames.isEmpty()) {
+        var combined = new ArrayList<Packet>(frames.size() + 1);
+        combined.addAll(frames);
+        combined.add(Phase9Replies.plantAccountSync(game));
+        frames = List.copyOf(combined);
+      }
+      return new DispatchOutcome(frames, accepted);
     }
     int status = 0, value = 0;
     var handler = new Phase9Expansion(game);
@@ -161,8 +257,17 @@ public final class Phase9GameplayRouter {
       }
     }
     Phase9Expansion.observe(game, inputPacket.opcode(), status == 0);
-    return Phase9Replies.encode(
-        game, request, actor, status, value, status == 0 ? handler.data : new Phase9ResponseData());
+    List<Packet> frames =
+        Phase9Replies.encodeAll(
+            game, request, actor, status, value, status == 0 ? handler.data : new Phase9ResponseData());
+    int op = inputPacket.opcode();
+    if (status == 0 && (op == 0x4C03 || op == 0xFCA0) && !frames.isEmpty()) {
+      var combined = new ArrayList<Packet>(frames.size() + 1);
+      combined.addAll(frames);
+      combined.add(Phase9Replies.plantAccountSync(game));
+      frames = List.copyOf(combined);
+    }
+    return new DispatchOutcome(frames, status == 0);
   }
 
   private static Packet original(
@@ -197,8 +302,8 @@ public final class Phase9GameplayRouter {
           // slot.
           try {
             Phase9Endgame.require(tab >= 0 && slot >= 0);
-            game.collect(name);
-            return result(0x39E2, 0, 0, OpcodeHash.hash(name));
+            boolean registered = game.collect(name);
+            return result(0x39E2, registered ? 0 : 1, 0, OpcodeHash.hash(name));
           } catch (IllegalArgumentException
               | ArithmeticException
               | P12WaveStateDao.BusinessRejectionException rejected) {
@@ -220,8 +325,8 @@ public final class Phase9GameplayRouter {
           String name = QuestCodec.readString(packetReader);
           Phase9Endgame.require(packetReader.remaining() == 0);
           try {
-            PlantPresentation.summon(game, name);
-            return result(0x9EDB, 0, 0);
+            int npcSerial = PlantPresentation.summonOrSow(game, name);
+            return result(0x9EDB, 0, npcSerial);
           } catch (IllegalArgumentException
               | ArithmeticException
               | P12WaveStateDao.BusinessRejectionException rejected) {
@@ -251,10 +356,11 @@ public final class Phase9GameplayRouter {
           game.save(v);
           return null;
         case 0x389B:
-          return result(0xAE3A, 0, v, game.enhance(v));
+          Phase9ForceActivities.EnhanceOutcome enhanced = game.enhanceDetail(v);
+          return result(0xAE3A, enhanced.upgraded() ? 0 : 2, v, enhanced.level());
         case 0x4C03:
-          game.harvest(v);
-          return harvest(0, v);
+          boolean isFirst = game.harvestReturningFirst(v);
+          return harvest(0, isFirst, v);
         case 0xC84E:
           game.uproot(v);
           return result(0x4D7B, 0, v);
@@ -267,15 +373,16 @@ public final class Phase9GameplayRouter {
       return switch (opcode) {
         case 0x1259 -> result(0xA342, 1, v);
         case 0x389B -> result(0xAE3A, 1, v, 0);
-        case 0x4C03 -> harvest(1, v);
+        case 0x4C03 -> harvest(1, false, v);
         case 0xC84E -> result(0x4D7B, 1, v);
         default -> throw rejected;
       };
     }
   }
 
-  private static Packet harvest(int status, int slot) {
-    return new Packet(0x044B, new PacketWriter().u32(status).u8(0).u32(slot).toByteArray());
+  private static Packet harvest(int status, boolean isFirst, int slot) {
+    return new Packet(
+        0x044B, new PacketWriter().u32(status).u8(isFirst ? 1 : 0).u32(slot).toByteArray());
   }
 
   private static Packet fish(
@@ -284,7 +391,11 @@ public final class Phase9GameplayRouter {
     if (op == 0x402B || op == 0xCB98) {
       int replyOp = op == 0x402B ? 0x4F35 : 0x5D21;
       try {
-        game.cancel();
+        if (op == 0x402B) {
+          game.cancel();
+        } else {
+          Phase9HomesteadActivities.cancelPrepare(game);
+        }
         return result(replyOp, 0);
       } catch (IllegalArgumentException
           | ArithmeticException
@@ -294,7 +405,7 @@ public final class Phase9GameplayRouter {
     }
     if (op == 0x5A69) {
       try {
-        game.prepare(world, actor, nanos);
+        game.prepareWithAutoBait(world, actor, nanos);
         return result(0x99D6, 0, 3);
       } catch (IllegalArgumentException
           | ArithmeticException
@@ -302,28 +413,17 @@ public final class Phase9GameplayRouter {
         return result(0x99D6, 1, 0);
       }
     }
-    int gold = 0;
-    int fishHash = 0;
-    int quantity = 0;
-    try {
-      Phase9Endgame.FishCatch caught = game.catchFishDetail(world, actor, nanos);
-      gold = caught.gold();
-      quantity = caught.quantity();
-      fishHash = (int) OpcodeHash.hash(caught.itemId());
-    } catch (IllegalArgumentException
-        | ArithmeticException
-        | P12WaveStateDao.BusinessRejectionException invalid) {
-      LOG.debug("Fishing catch rejected: {}", invalid.getMessage());
+    Phase9HomesteadActivities.FishCatchSessionResult outcome =
+        Phase9HomesteadActivities.catchFishForSession(game, world, actor, nanos);
+    if (!outcome.success()) {
+      LOG.debug("Fishing catch rejected: inventoryFull={}", outcome.inventoryFull());
     }
-    return new Packet(
-        0x92AD,
-        new PacketWriter()
-            .u32(gold > 0 ? 0 : 1)
-            .u32(fishHash)
-            .u16(Math.max(1, quantity))
-            .u16(0)
-            .u8(0)
-            .u32(gold)
-            .toByteArray());
+    PacketWriter writer = new PacketWriter();
+    writer.u32(outcome.success() ? 0 : 1).u32(outcome.feverPoint());
+    Phase9Wire.wide(writer, outcome.rewardItemId());
+    writer
+        .u8(outcome.inventoryFull() ? 1 : 0)
+        .u32(Float.floatToIntBits(outcome.waitingSeconds()));
+    return new Packet(0x92AD, writer.toByteArray());
   }
 }

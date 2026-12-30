@@ -65,7 +65,41 @@ public final class CharacterAppearanceService {
       String petInfoId,
       String setId,
       Map<Integer, Integer> dyeChannels,
-      List<RgbaColor> channelColors) {
+      List<RgbaColor> channelColors,
+      String givenName) {
+    public DisplayedPart(
+        int tab,
+        int slot,
+        String equipPart,
+        long instanceId,
+        String itemId,
+        String gradeId,
+        int enhanceLevel,
+        float durability,
+        boolean visible,
+        boolean broken,
+        String petInfoId,
+        String setId,
+        Map<Integer, Integer> dyeChannels,
+        List<RgbaColor> channelColors) {
+      this(
+          tab,
+          slot,
+          equipPart,
+          instanceId,
+          itemId,
+          gradeId,
+          enhanceLevel,
+          durability,
+          visible,
+          broken,
+          petInfoId,
+          setId,
+          dyeChannels,
+          channelColors,
+          "");
+    }
+
     public DisplayedPart {
       equipPart = Objects.requireNonNull(equipPart, "equipPart");
       itemId = Objects.requireNonNull(itemId, "itemId");
@@ -74,6 +108,7 @@ public final class CharacterAppearanceService {
       setId = Objects.toString(setId, "");
       dyeChannels = Map.copyOf(new TreeMap<>(dyeChannels));
       channelColors = List.copyOf(channelColors);
+      givenName = Objects.toString(givenName, "");
     }
 
     public Map<String, Object> toRenderInfoEntry() {
@@ -85,7 +120,7 @@ public final class CharacterAppearanceService {
       value.put("IsVisible", visible ? 1 : 0);
       value.put("IsBroken", broken ? 1 : 0);
       value.put("GradeId", gradeId);
-      value.put("GivenName", "");
+      value.put("GivenName", givenName);
       value.put("PetInfoId", petInfoId);
       value.put("PetExp", 0);
       value.put("ChannelColors", channelColors.stream().map(RgbaColor::toWireMap).toList());
@@ -166,7 +201,8 @@ public final class CharacterAppearanceService {
         var worn = readWorn(connection, characterId);
         var instanceIds = worn.stream().map(Phase3Gear.Worn::instance).toList();
         var palettes = readPalettes(connection, instanceIds);
-        var parts = buildDisplayedParts(worn, palettes, catalog);
+        var givenNames = P12TownConvenienceService.loadEquipGivenNames(connection, characterId);
+        var parts = buildDisplayedParts(worn, palettes, givenNames, catalog);
         var visibility = readAvatarVisibility(connection, characterId, worn);
         var hidden = readHiddenEquipments(connection, characterId);
         long revision = readRevision(connection, characterId);
@@ -589,6 +625,7 @@ public final class CharacterAppearanceService {
   private static List<DisplayedPart> buildDisplayedParts(
       List<Phase3Gear.Worn> worn,
       Map<Long, Map<Integer, Integer>> palettes,
+      Map<Long, String> givenNames,
       AppearanceCatalog catalog) {
     var result = new ArrayList<DisplayedPart>(worn.size());
     for (var item : worn) {
@@ -597,6 +634,7 @@ public final class CharacterAppearanceService {
       }
       var channels = palettes.getOrDefault(item.instance(), Map.of());
       var rgbaColors = resolveChannelColors(channels, catalog);
+      String givenName = givenNames.getOrDefault(item.serial(), "");
       result.add(
           new DisplayedPart(
               item.tab(),
@@ -612,7 +650,8 @@ public final class CharacterAppearanceService {
               item.pet(),
               item.set(),
               channels,
-              rgbaColors));
+              rgbaColors,
+              givenName));
     }
     result.sort(
         Comparator.comparingInt(DisplayedPart::tab).thenComparingInt(DisplayedPart::slot));

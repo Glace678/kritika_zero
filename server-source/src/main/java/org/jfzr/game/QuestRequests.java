@@ -73,6 +73,9 @@ final class QuestRequests {
     // A notification failure cannot undo a committed reward or be announced as rejection.
     QuestSync.afterCommit(quest, "accept reward", () -> messages.publishReward(session, result));
     QuestSync.afterCommit(quest, "accept state", () -> publishAcceptedQuest(session, owner, quest, result));
+    QuestSync.afterCommit(quest, "accept cinematic cue", () ->
+        org.jfzr.world.quest.QuestCinematicDispatcher.shared().dispatchAccepted(
+            context, session, owner, quest, result.changed()));
   }
 
   private void publishAcceptedQuest(
@@ -239,7 +242,7 @@ final class QuestRequests {
     }
     deliverCompletion(session, quest, outcome, false);
     QuestSync.afterCommit(quest, "local cinematic cue", () ->
-        org.jfzr.world.quest.QuestCinematicRecording.completed(
+        org.jfzr.world.quest.QuestCinematicDispatcher.shared().dispatchCompleted(
             context, session, character, quest, outcome.freshCompletionReceipt()));
     log.info("[quest] submitted character={} quest={}", character.id(), quest);
   }
@@ -332,23 +335,32 @@ final class QuestRequests {
 
   void giveUp(Session clientSession, byte[] payload) {
     CharacterDao.Character currentCharacter = QuestSync.currentCharacter(context, clientSession);
-    if (currentCharacter != null) {
-      String requestedQuestId;
-      try {
-        requestedQuestId = this.requestId(payload);
-      } catch (RuntimeException runtimeException) {
-        log.warn("[quest] Invalid give-up", runtimeException);
-        return;
-      }
-
-      if (runtime.giveUp(currentCharacter.id(), requestedQuestId)) {
-        context.sendPacket(
-            clientSession,
-            new Packet(
-                59898, QuestCodec.removed(currentCharacter.name(), requestedQuestId, false, Instant.EPOCH)));
-        restore.accept(clientSession);
-      }
+    if (currentCharacter == null) {
+      return;
     }
+    String requestedQuestId;
+    try {
+      requestedQuestId = this.requestId(payload);
+    } catch (RuntimeException runtimeException) {
+      log.warn("[quest] Invalid give-up", runtimeException);
+      return;
+    }
+
+    QuestRuntimeDao.GiveUpOutcome outcome =
+        runtime.giveUpWithOutcome(currentCharacter.id(), requestedQuestId);
+    if (!outcome.changed()) {
+      return;
+    }
+    if (!outcome.removed().isEmpty()) {
+      messages.publishRemoved(clientSession, outcome.removed());
+    }
+    context.sendPacket(
+        clientSession,
+        new Packet(
+            59898,
+            QuestCodec.removed(
+                currentCharacter.name(), requestedQuestId, false, Instant.EPOCH)));
+    restore.accept(clientSession);
   }
 
   private void refreshSuccessors(Session clientSession, String refreshSuccessorsKey) {

@@ -16,6 +16,7 @@ import org.slf4j.LoggerFactory;
 final class CombatFloorEffects {
   private static final Logger log = LoggerFactory.getLogger(CombatFloorEffects.class);
   private static final int MAX_FLOOR_ID_LENGTH = 128;
+  private static final int ADD_FLOOR_TAIL_BYTES_EMPTY_POINTS = 77;
   private static final long OWNERSHIP_WARN_INTERVAL_MS = 5_000L;
   private static final AtomicLong LAST_OWNERSHIP_WARN_MS = new AtomicLong(0L);
 
@@ -42,7 +43,10 @@ final class CombatFloorEffects {
       warnOwnershipMismatch(P12CombatReports.OP_DETACH_BY_ID, ownerSerial, target);
       return;
     }
-    String id = CombatReportValues.readWstr(r);
+    String id = CombatReportValues.readWstrStrict(r);
+    if (id == null) {
+      return;
+    }
     int count = r.remaining() >= 2 ? r.u16() : 1;
     state.buffDetachCount += buffs.detachById(ownerSerial, id, Math.max(1, count), nowMs);
   }
@@ -57,19 +61,23 @@ final class CombatFloorEffects {
       warnOwnershipMismatch(P12CombatReports.OP_DETACH_BY_CAT, ownerSerial, target);
       return;
     }
-    String cat = CombatReportValues.readWstr(r);
+    String cat = CombatReportValues.readWstrStrict(r);
+    if (cat == null) {
+      return;
+    }
     state.buffDetachCount += buffs.detachByCategory(ownerSerial, cat, nowMs);
   }
 
   static void applyRemoveFloor(
       PacketReader r, int ownerSerial, ActorReportState state, BuffTickScheduler buffs) {
-    if (r.remaining() < 8) {
+    if (r.remaining() < 12) {
       return;
     }
-    int owner = (int) r.u32();
+    r.u32();
+    int creator = (int) r.u32();
     int floorSerial = (int) r.u32();
-    if (owner != ownerSerial) {
-      warnOwnershipMismatch(P12CombatReports.OP_REMOVE_FLOOR, ownerSerial, owner);
+    if (creator != ownerSerial) {
+      warnOwnershipMismatch(P12CombatReports.OP_REMOVE_FLOOR, ownerSerial, creator);
       return;
     }
     if (buffs.removeFloor(ownerSerial, floorSerial)) {
@@ -79,21 +87,40 @@ final class CombatFloorEffects {
 
   static void applyAddFloor(
       PacketReader r, int ownerSerial, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
-    if (r.remaining() < 12) {
+    if (r.remaining() < 18) {
       return;
     }
-    int owner = (int) r.u32();
+    r.u32();
+    int creator = (int) r.u32();
     int serial = (int) r.u32();
-    if (owner != ownerSerial) {
-      warnOwnershipMismatch(P12CombatReports.OP_ADD_FLOOR, ownerSerial, owner);
+    if (creator != ownerSerial) {
+      warnOwnershipMismatch(P12CombatReports.OP_ADD_FLOOR, ownerSerial, creator);
       return;
     }
-    String floorId = readBoundedFloorId(r);
-    if (floorId == null) {
+    r.u32();
+    String infoId = readBoundedFloorId(r);
+    if (infoId == null || r.remaining() < ADD_FLOOR_TAIL_BYTES_EMPTY_POINTS) {
       return;
     }
-    float dur = r.remaining() >= 4 ? CombatReportValues.readF32(r) : 10.0F;
-    if (!Float.isFinite(dur) || dur <= 0.0F) {
+    r.u32();
+    r.u32();
+    long floorPointCount = r.u32();
+    if (floorPointCount != 0L) {
+      log.warn(
+          "[combat] Rejected OP_ADD_FLOOR with unsupported non-empty FloorPoints count={} for creator={}",
+          floorPointCount,
+          creator);
+      return;
+    }
+    r.bytes(24);
+    float[] pos = P12CombatReports.readVec3(r);
+    float[] dir = P12CombatReports.readVec3(r);
+    r.bytes(13);
+    float dur = CombatReportValues.readFiniteF32(r);
+    if (!CombatReportValues.isFiniteVec3(pos)
+        || !CombatReportValues.isFiniteVec3(dir)
+        || !Float.isFinite(dur)
+        || dur <= 0.0F) {
       return;
     }
     long durationMs = (long) (dur * 1000.0F);
@@ -101,26 +128,41 @@ final class CombatFloorEffects {
       return;
     }
     long endMs = saturatingAdd(nowMs, durationMs);
-    if (buffs.tryAddFloor(new BuffTickScheduler.FloorEffect(
-        ownerSerial, serial, floorId, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, endMs, true))) {
+    if (buffs.tryAddFloor(
+        new BuffTickScheduler.FloorEffect(
+            ownerSerial,
+            serial,
+            infoId,
+            pos[0],
+            pos[1],
+            pos[2],
+            dir[0],
+            dir[1],
+            dir[2],
+            endMs,
+            true))) {
       state.floorOpCount++;
     }
   }
 
   static void applyChangeFloor(
       PacketReader r, int ownerSerial, ActorReportState state, BuffTickScheduler buffs) {
-    if (r.remaining() < 32) {
+    if (r.remaining() < 36) {
       return;
     }
-    int owner = (int) r.u32();
+    r.u32();
+    int creator = (int) r.u32();
     int serial = (int) r.u32();
-    if (owner != ownerSerial) {
-      warnOwnershipMismatch(P12CombatReports.OP_CHANGE_FLOOR, ownerSerial, owner);
+    if (creator != ownerSerial) {
+      warnOwnershipMismatch(P12CombatReports.OP_CHANGE_FLOOR, ownerSerial, creator);
       return;
     }
-    float px = CombatReportValues.readF32(r), py = CombatReportValues.readF32(r), pz = CombatReportValues.readF32(r);
-    float dx = CombatReportValues.readF32(r), dy = CombatReportValues.readF32(r), dz = CombatReportValues.readF32(r);
-    if (buffs.updateFloor(ownerSerial, serial, px, py, pz, dx, dy, dz)) {
+    float[] pos = P12CombatReports.readVec3(r);
+    float[] dir = P12CombatReports.readVec3(r);
+    if (!CombatReportValues.isFiniteVec3(pos) || !CombatReportValues.isFiniteVec3(dir)) {
+      return;
+    }
+    if (buffs.updateFloor(ownerSerial, serial, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2])) {
       state.floorOpCount++;
     }
   }
