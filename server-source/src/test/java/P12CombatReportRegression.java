@@ -1601,6 +1601,11 @@ public final class P12CombatReportRegression {
           !SessionObservations.list(db).isEmpty(),
           "recordIntegrityViolation fell back to SessionObservations without throwing on faulty combatDb");
     } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
   private static byte[] addFloorNativeBody(
       int creator, int serial, String infoId, int floorPointCount,
       float px, float py, float pz, float dx, float dy, float dz, float duration) {
@@ -1859,6 +1864,11 @@ public final class P12CombatReportRegression {
           "readWstrStrict returns null on overlong string");
       check("".equals(CombatReportValues.readWstrStrict(new PacketReader(new PacketWriter().u16(0).toByteArray()))),
           "readWstrStrict returns empty string when units==0");
+    } finally {
+      P12CombatReports.clearState(session);
+    }
+  }
+
   private static byte[] projectileSerialListBody(int... serials) {
     PacketWriter w = new PacketWriter().u32(0x12340001L).u32(serials.length);
     for (int serial : serials) {
@@ -2258,6 +2268,8 @@ public final class P12CombatReportRegression {
     } finally {
       P12CombatReports.clearState(session);
     }
+  }
+
   private static void configureFixtureToughnessTarget(
       ToughnessEngine engine, int serial, double maxGauge, Map<String, String> fields, long now)
       throws Exception {
@@ -2601,6 +2613,8 @@ public final class P12CombatReportRegression {
     check(room.wavePlayerSerial() == 0, "resetSectorClear clears detachedWaveReplies.owner to 0");
     check(room.takeWaveBodies().isEmpty(), "resetSectorClear clears detachedWaveReplies.bodies");
     check(room.takeF8ec() == null, "resetSectorClear clears detachedWaveReplies.ack");
+  }
+
   private static void verifyCatalogWireFormatContracts() throws Exception {
     // 1. Verify p12_s2c_catalog.tsv schema presence and real wire round-trip for catalog-backed combat opcodes
     int[] catalogOpcodes = {
