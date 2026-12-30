@@ -133,6 +133,22 @@ public final class FairPlayEnforcementEngine {
     return evaluateValidated(owner, effectiveNow, inputSignal);
   }
 
+  synchronized double currentScoreSnapshot(long nowMs) {
+    if (at < 0 || score <= 0.0) {
+      return 0.0;
+    }
+    long elapsed = Math.max(0L, nowMs - at);
+    if (elapsed == 0L) {
+      return score;
+    }
+    return score * Math.pow(0.5, elapsed / policy.halfLifeMs);
+  }
+
+  synchronized boolean hasActiveViolations(long nowMs) {
+    Long latest = violationWindow.peekLast();
+    return latest != null && nowMs - latest <= policy.windowMs;
+  }
+
   private Decision evaluateValidated(long owner, long now, Signal inputSignal) {
     Policy currentPolicy = policy;
     if (at >= 0) {
