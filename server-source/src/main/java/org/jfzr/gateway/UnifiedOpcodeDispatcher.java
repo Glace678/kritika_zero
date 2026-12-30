@@ -166,31 +166,33 @@ public final class UnifiedOpcodeDispatcher<T> {
         Slot<T> fallback = binary.test(op) ? schema : vacant;
         boolean requiresCharacter = !preCharacterAllowed.test(op);
         boolean allowDuringLoading = loadingAllowed.test(op);
-        frozen[op] = finalizeSlot(op, fallback, requiresCharacter, allowDuringLoading);
+        frozen[op] = finalizeSlot(op, fallback, vacant, requiresCharacter, allowDuringLoading);
       }
       return new UnifiedOpcodeDispatcher<>(frozen);
     }
 
     private Slot<T> finalizeSlot(
-        int op, Slot<T> fallback, boolean requiresCharacter, boolean allowDuringLoading) {
-      if (vanilla[op] == null
-          && solo[op] == null
-          && endgame[op] == null
-          && requiresCharacter
-          && !allowDuringLoading) {
+        int op,
+        Slot<T> fallback,
+        Slot<T> vacant,
+        boolean requiresCharacter,
+        boolean allowDuringLoading) {
+      boolean scoped = vanilla[op] != null || solo[op] != null || endgame[op] != null;
+      if (!scoped && requiresCharacter && !allowDuringLoading) {
         return fallback;
       }
+      Slot<T> emptySlot = scoped ? vacant : fallback;
       return new Slot<>(
           applyGate(
-              Objects.requireNonNullElse(vanilla[op], fallback.vanilla()),
+              Objects.requireNonNullElse(vanilla[op], emptySlot.vanilla()),
               requiresCharacter,
               allowDuringLoading),
           applyGate(
-              Objects.requireNonNullElse(solo[op], fallback.solo()),
+              Objects.requireNonNullElse(solo[op], emptySlot.solo()),
               requiresCharacter,
               allowDuringLoading),
           applyGate(
-              Objects.requireNonNullElse(endgame[op], fallback.endgame()),
+              Objects.requireNonNullElse(endgame[op], emptySlot.endgame()),
               requiresCharacter,
               allowDuringLoading));
     }
