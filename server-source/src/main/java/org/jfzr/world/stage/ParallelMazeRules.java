@@ -138,6 +138,48 @@ public record ParallelMazeRules(
     return List.copyOf(result);
   }
 
+  /** Resolves the unique {@link Kind} whose step range contains {@code step}. */
+  public Kind kindForStep(int step) {
+    List<Kind> matched = kinds.values().stream()
+        .filter(kind -> kind.steps().contains(step))
+        .toList();
+    if (matched.size() != 1) {
+      throw new IllegalArgumentException("Missing or ambiguous maze type: " + step);
+    }
+    return matched.getFirst();
+  }
+
+  /**
+   * Computes the maximum unlocked step within the {@link Kind} range containing
+   * {@code requestedStep} given the character's {@code highestClearedStep}.
+   */
+  public int maxUnlockedStep(int requestedStep, int highestClearedStep) {
+    if (highestClearedStep < 0) {
+      throw new IllegalArgumentException("Negative highest cleared step: " + highestClearedStep);
+    }
+    Range range = kindForStep(requestedStep).steps();
+    int baseLimit = range.contains(baseClearStep) ? baseClearStep : range.minimum();
+    if (highestClearedStep < range.minimum()) {
+      return baseLimit;
+    }
+    if (highestClearedStep >= range.maximum()) {
+      return range.maximum();
+    }
+    int candidate = saturatedAdd(highestClearedStep, bonusSteps);
+    return Math.min(range.maximum(), Math.max(baseLimit, candidate));
+  }
+
+  private static int saturatedAdd(int left, int right) {
+    long sum = (long) left + (long) right;
+    if (sum >= Integer.MAX_VALUE) {
+      return Integer.MAX_VALUE;
+    }
+    if (sum <= Integer.MIN_VALUE) {
+      return Integer.MIN_VALUE;
+    }
+    return (int) sum;
+  }
+
   public record EntryCheck(
       boolean allowed,
       String reason,
@@ -146,7 +188,14 @@ public record ParallelMazeRules(
       int verifiedAffixLevel,
       boolean verifiedIntrusionItem) {}
 
-  /** Read-only server verification of parallel-maze step, DPS gate, and client entry parameters. */
+  /**
+   * Backward-compatible 6-argument entry verification delegating to the 8-argument overload with
+   * {@code knownMazeStage = false} and conservative {@code highestClearedStep = 0}.
+   *
+   * <p>Upstream callers (such as {@code DungeonEntry.java:L163,L400}) should migrate to the
+   * 8-argument overload to pass the character's persisted highest cleared step and explicit
+   * maze-stage flag so missing maze rules fail closed.
+   */
   public static EntryCheck verifyEntry(
       StageReferences.Maze maze,
       String stageId,
@@ -154,22 +203,76 @@ public record ParallelMazeRules(
       int requestedAffixLevel,
       boolean requestedIntrusionItem,
       long combatPower) {
+    return verifyEntry(
+        maze,
+        stageId,
+        false,
+        requestedStep,
+        0,
+        requestedAffixLevel,
+        requestedIntrusionItem,
+        combatPower);
+  }
+
+  /**
+   * Authoritative read-only server verification of parallel-maze stage identity, step unlock
+   * limits, DPS gate, and client entry parameters, failing closed when maze rules are unavailable.
+   */
+  public static EntryCheck verifyEntry(
+      StageReferences.Maze maze,
+      String stageId,
+      boolean knownMazeStage,
+      int requestedStep,
+      int highestClearedStep,
+      int requestedAffixLevel,
+      boolean requestedIntrusionItem,
+      long combatPower) {
+    if (stageId == null || stageId.isBlank()) {
+      return new EntryCheck(false, "invalid stage id", null, 0, 0, false);
+    }
     if (requestedAffixLevel < 0) {
       return new EntryCheck(false, "negative affix level", null, 0, 0, false);
     }
-    boolean isMazeStage = maze != null && maze.id().equals(stageId);
-    if (!isMazeStage) {
-      if (requestedStep != 0) {
-        return new EntryCheck(false, "parallel maze step on non-maze stage", null, 0, 0, false);
-      }
-      return new EntryCheck(true, "non-maze", null, 0, 0, false);
+    if (highestClearedStep < 0) {
+      return new EntryCheck(false, "negative highest cleared step", null, 0, 0, false);
     }
+    if (maze == null) {
+      if (knownMazeStage) {
+        return new EntryCheck(false, "parallel maze rules unavailable", null, 0, 0, false);
+      }
+      return verifyNonMazeStep(requestedStep);
+    }
+    boolean isMazeStage = knownMazeStage || maze.id().equals(stageId);
+    if (!isMazeStage) {
+      return verifyNonMazeStep(requestedStep);
+    }
+    if (!maze.id().equals(stageId)) {
+      return new EntryCheck(false, "parallel maze stage mismatch", null, 0, 0, false);
+    }
+    return verifyMazeStep(maze, requestedStep, highestClearedStep, combatPower);
+  }
+
+  private static EntryCheck verifyNonMazeStep(int requestedStep) {
+    if (requestedStep != 0) {
+      return new EntryCheck(false, "parallel maze step on non-maze stage", null, 0, 0, false);
+    }
+    return new EntryCheck(true, "non-maze", null, 0, 0, false);
+  }
+
+  private static EntryCheck verifyMazeStep(
+      StageReferences.Maze maze,
+      int requestedStep,
+      int highestClearedStep,
+      long combatPower) {
     if (requestedStep <= 0 || !maze.steps().contains(requestedStep)) {
       return new EntryCheck(false, "unconfigured parallel maze step", null, 0, 0, false);
     }
     Step step = maze.rules().levels().get(requestedStep);
     if (step == null) {
       return new EntryCheck(false, "missing parallel maze step rules", null, 0, 0, false);
+    }
+    if (requestedStep > maze.rules().maxUnlockedStep(requestedStep, highestClearedStep)) {
+      return new EntryCheck(false, "parallel maze step not unlocked", null, 0, 0, false);
     }
     if (combatPower < step.requiredDps()) {
       return new EntryCheck(false, "insufficient combat power for maze step", null, 0, 0, false);
