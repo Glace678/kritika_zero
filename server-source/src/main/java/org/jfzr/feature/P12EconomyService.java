@@ -7,7 +7,6 @@
 package org.jfzr.feature;
 
 import java.math.BigInteger;
-import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -19,21 +18,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
-import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
-import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
-import org.jfzr.protocol.OpcodeHash;
-import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
-import org.jfzr.protocol.PacketWriter;
-import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 
 public final class P12EconomyService {
@@ -47,13 +40,14 @@ public final class P12EconomyService {
   public static final int OP_BETTING_REWARD = 0xAB57;
   public static final int OP_BETTING_INFO = 0xBCE9;
   public static final int OP_BETTING_GUILD_COMP_INFO = 0xD133;
-  public static final int OP_LUCKY_CHANGE_NUMBER = 0x1D57;
-  public static final int OP_LUCKY_DRAW = 0x244C;
-  public static final int OP_LUCKY_DRAW_LANTERN = 0x42CB;
-  public static final int OP_LUCKY_RANK_INFO = 0x59DC;
-  public static final int OP_LUCKY_FIX_AFFIX = 0xC15E;
-  public static final int OP_LUCKY_LANTERN_RANK = 0xCA27;
-  public static final int OP_LUCKY_REROLL_AFFIX = 0xCD42;
+  public static final int OP_LUCKY_CHANGE_NUMBER = ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER;
+  public static final int OP_LUCKY_DRAW = ContractAndLuckyService.OP_LUCKY_DRAW;
+  public static final int OP_LUCKY_DRAW_LANTERN = ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN;
+  public static final int OP_LUCKY_EVENT_EXPIRED = ContractAndLuckyService.OP_LUCKY_EVENT_EXPIRED;
+  public static final int OP_LUCKY_RANK_INFO = ContractAndLuckyService.OP_LUCKY_RANK_INFO;
+  public static final int OP_LUCKY_FIX_AFFIX = ContractAndLuckyService.OP_LUCKY_FIX_AFFIX;
+  public static final int OP_LUCKY_LANTERN_RANK = ContractAndLuckyService.OP_LUCKY_LANTERN_RANK;
+  public static final int OP_LUCKY_REROLL_AFFIX = ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX;
 
   public static final int OP_CASHSHOP_PERIOD_PKG = 0x0040;
   public static final int OP_CASHSHOP_CHECK_BUYABLE = 0x0353;
@@ -75,18 +69,14 @@ public final class P12EconomyService {
 
   private static final int MAX_BET_TICKETS_PER_ROUND = 10;
   private static final long MAX_BET_STAKE = 10_000_000L;
-  public static final int LUCKY_RANK_ENTRY_TYPE16 = OpcodeHash.hash16("Apple::LuckyNumbersRankInfo");
-  public static final int LUCKY_LANTERN_RANK_ENTRY_TYPE16 = OpcodeHash.hash16("Apple::LuckyLanternRankInfo");
+  public static final int LUCKY_RANK_ENTRY_TYPE16 = ContractLuckyEngine.LUCKY_RANK_ENTRY_TYPE16;
+  public static final int LUCKY_LANTERN_RANK_ENTRY_TYPE16 =
+      ContractLuckyEngine.LUCKY_LANTERN_RANK_ENTRY_TYPE16;
 
-  private static final String LUCKY_LEDGER_SINK = "sink:lucky";
-  private static final AtomicLong LUCKY_LEDGER_SEQ = new AtomicLong();
-  private static final SecureRandom LUCKY_RNG = new SecureRandom();
   private static final BigInteger FEE_BPS_DENOMINATOR = BigInteger.valueOf(10000L);
   private static final BigInteger MAX_WALLET_GOLD = BigInteger.valueOf(Integer.MAX_VALUE);
   private static final Map<Database, Boolean> BETTING_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
-
-  private record LuckyConfig(int roundId, long minNumber, long maxNumber, long drawCostGold, long fixCostGold) {}
 
   private record BettingRound(int roundId, String state, int winningOption, String winPlayer, int feeBps, long closeAt) {}
 
@@ -275,7 +265,8 @@ public final class P12EconomyService {
       overrides.put("RewardRate", pool.rewardRate());
       return true;
     }
-    return handleLuckyNumbers(stateDao, characterId, opcode, packet, overrides);
+    return ContractAndLuckyService.handleWave2Lucky(
+        stateDao == null ? null : stateDao.database(), characterId, packet, overrides);
   }
 
   private static boolean handleBettingRequest(
@@ -628,106 +619,14 @@ public final class P12EconomyService {
         myStake, myCount, round == null ? -1 : round.winningOption(), round == null ? "" : round.winPlayer(), rate);
   }
 
-  private static boolean handleLuckyNumbers(
-      P12WaveStateDao stateDao, int characterId, int opcode, Packet packet, Map<String, Object> overrides) {
-    if (!isLuckyOpcode(opcode)) {
-      return false;
-    }
-    try {
-      return executeLuckyOperation(stateDao, characterId, opcode, packet, overrides);
-    } catch (BusinessRejectionException rejected) {
-      overrides.put("Result", 1);
-      if (opcode == OP_LUCKY_RANK_INFO || opcode == OP_LUCKY_LANTERN_RANK) {
-        overrides.put("SyncUI", false);
-      }
-      return true;
-    }
-  }
-
-  private static boolean isLuckyOpcode(int opcode) {
-    return opcode == OP_LUCKY_CHANGE_NUMBER || opcode == OP_LUCKY_DRAW || opcode == OP_LUCKY_DRAW_LANTERN
-        || opcode == OP_LUCKY_FIX_AFFIX || opcode == OP_LUCKY_REROLL_AFFIX
-        || opcode == OP_LUCKY_RANK_INFO || opcode == OP_LUCKY_LANTERN_RANK;
-  }
-
-  private static boolean executeLuckyOperation(
-      P12WaveStateDao stateDao, int characterId, int opcode, Packet packet, Map<String, Object> overrides) {
-    if (opcode == OP_LUCKY_RANK_INFO || opcode == OP_LUCKY_LANTERN_RANK) {
-      LuckyConfig cfg = stateDao.runAtomic(false, P12EconomyService::loadActiveLuckyConfig);
-      boolean lantern = opcode == OP_LUCKY_LANTERN_RANK;
-      List<LuckyRankEntry> ranks = cfg == null ? List.of() : loadLuckyLeaderboard(stateDao, lantern, 20);
-      overrides.put("SyncUI", cfg != null);
-      overrides.put("Result", cfg == null ? 1 : 0);
-      overrides.put("_luckyRankCount", ranks.size());
-      overrides.put("_luckyRankEntries", ranks);
-      overrides.put(lantern ? "LuckyLanternRanks" : "LuckyNumbersRanks", encodeLuckyRankPayload(ranks, lantern));
-      return true;
-    }
-    return stateDao.runAtomic(true, connection -> {
-      LuckyConfig cfg = loadActiveLuckyConfig(connection);
-      if (cfg == null) {
-        throw new BusinessRejectionException("Lucky numbers unconfigured");
-      }
-      if (opcode == OP_LUCKY_CHANGE_NUMBER) {
-        return applyLuckyNumberChoice(connection, characterId, cfg, packet, overrides);
-      }
-      if (opcode == OP_LUCKY_DRAW || opcode == OP_LUCKY_DRAW_LANTERN) {
-        return applyLuckyDraw(connection, characterId, cfg, opcode, overrides);
-      }
-      return applyLuckyAffixUpdate(connection, characterId, cfg, opcode, packet, overrides);
-    });
-  }
-
   public static List<LuckyRankEntry> loadLuckyLeaderboard(P12WaveStateDao stateDao, boolean lantern, int limit) {
     if (stateDao == null || limit <= 0) {
       return List.of();
     }
-    return stateDao.runAtomic(false, conn -> {
-      LuckyConfig cfg = loadActiveLuckyConfig(conn);
-      if (cfg == null) {
-        return List.of();
-      }
-      String prefix = lantern ? "LANTERN:%" : "DRAW:%";
-      boolean hasChar = TradeModels.tableExists(conn, "game_character");
-      String nameCol = hasChar ? "COALESCE(c.name, '')" : "''";
-      String join = hasChar ? " LEFT JOIN game_character c ON c.id = l.character_id" : "";
-      String sql = "SELECT l.character_id, " + nameCol + ", COUNT(*),"
-          + " MAX(CAST(SUBSTR(l.numbers_csv, INSTR(l.numbers_csv, ':') + 1) AS INTEGER)) AS best_num,"
-          + " MIN(l.updated_at) AS first_ts FROM p12_lucky_numbers l" + join
-          + " WHERE l.round_id = ? AND l.numbers_csv LIKE ?"
-          + " GROUP BY l.character_id ORDER BY best_num DESC, COUNT(*) DESC, first_ts ASC, l.character_id ASC LIMIT ?";
-      List<LuckyRankEntry> out = new ArrayList<>();
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, cfg.roundId());
-        ps.setString(2, prefix);
-        ps.setInt(3, limit);
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            out.add(new LuckyRankEntry(out.size() + 1, rs.getInt(1), rs.getString(2), rs.getInt(3), rs.getLong(4)));
-          }
-        }
-      }
-      return List.copyOf(out);
-    });
-  }
-
-  private static LuckyConfig loadActiveLuckyConfig(Connection connection) throws SQLException {
-    if (!TradeModels.tableExists(connection, "p12_lucky_config")) {
-      return null;
-    }
-    boolean hasFixCost = hasColumn(connection, "p12_lucky_config", "fix_cost_gold");
-    String sql = "SELECT round_id, min_number, max_number, draw_cost_gold"
-        + (hasFixCost ? ", COALESCE(fix_cost_gold, 0)" : ", 0")
-        + " FROM p12_lucky_config WHERE active = 1 ORDER BY round_id DESC LIMIT 1";
-    try (PreparedStatement stmt = connection.prepareStatement(sql); ResultSet rows = stmt.executeQuery()) {
-      if (!rows.next()) {
-        return null;
-      }
-      long min = rows.getLong(2);
-      long max = rows.getLong(3);
-      long cost = rows.getLong(4);
-      long fixCost = Math.max(0L, rows.getLong(5));
-      return min >= max || cost <= 0L ? null : new LuckyConfig(rows.getInt(1), min, max, cost, fixCost);
+    try {
+      return ContractAndLuckyService.loadLuckyLeaderboard(stateDao.database(), lantern, limit);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to load lucky leaderboard", failure);
     }
   }
 
@@ -740,167 +639,6 @@ public final class P12EconomyService {
       }
     }
     return false;
-  }
-
-  private static boolean applyLuckyNumberChoice(
-      Connection connection, int characterId, LuckyConfig cfg, Packet packet, Map<String, Object> overrides)
-      throws SQLException {
-    if (packet.bodyLength() < 4) {
-      throw new BusinessRejectionException("Missing lucky number");
-    }
-    long number = new PacketReader(packet.body()).u32();
-    if (number < cfg.minNumber() || number > cfg.maxNumber()) {
-      throw new BusinessRejectionException("Lucky number out of range");
-    }
-    insertLuckyRowInTx(connection, characterId, cfg.roundId(), Long.toString(number));
-    overrides.put("Number", number);
-    return true;
-  }
-
-  private static boolean applyLuckyDraw(
-      Connection connection, int characterId, LuckyConfig cfg, int opcode, Map<String, Object> overrides)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, "game_character")) {
-      throw new BusinessRejectionException("Character table unavailable");
-    }
-    var fee = new P12EntitlementTransactions.EntitlementOffer("lucky_draw", cfg.drawCostGold(), false);
-    long goldAfter = P12EntitlementTransactions.deductCurrency(connection, 0L, characterId, fee);
-    long span = cfg.maxNumber() - cfg.minNumber() + 1L;
-    long drawn = cfg.minNumber() + Math.floorMod(LUCKY_RNG.nextLong(), span);
-    String prefix = opcode == OP_LUCKY_DRAW ? "DRAW:" : "LANTERN:";
-    insertLuckyRowInTx(connection, characterId, cfg.roundId(), prefix + drawn);
-    int draws = P12EntitlementTransactions.incrementProgressionInTx(connection, characterId, "lucky_draw_count", 1);
-    recordLuckyGoldConsumeInTx(
-        connection, characterId, opcode, cfg.roundId(), "draw", draws, cfg.drawCostGold(), goldAfter);
-    overrides.put("LuckyCount", (long) draws);
-    overrides.put("Number", drawn);
-    return true;
-  }
-
-  private static boolean applyLuckyAffixUpdate(
-      Connection connection, int characterId, LuckyConfig cfg, int opcode, Packet packet, Map<String, Object> overrides)
-      throws SQLException {
-    if (!hasLuckyBoardRow(connection, characterId, cfg.roundId(), null)) {
-      throw new BusinessRejectionException("No active lucky board");
-    }
-    boolean fixed = opcode == OP_LUCKY_FIX_AFFIX;
-    int rerolls = 0;
-    if (!fixed) {
-      var fee = new P12EntitlementTransactions.EntitlementOffer("lucky_reroll", cfg.drawCostGold(), false);
-      long goldAfter = P12EntitlementTransactions.deductCurrency(connection, 0L, characterId, fee);
-      rerolls = P12EntitlementTransactions.incrementProgressionInTx(connection, characterId, "lucky_reroll_count", 1);
-      recordLuckyGoldConsumeInTx(
-          connection, characterId, opcode, cfg.roundId(), "reroll", rerolls, cfg.drawCostGold(), goldAfter);
-    } else {
-      if (isAffixBoardFixedInTx(connection, characterId)) {
-        throw new BusinessRejectionException("Affix board already fixed");
-      }
-      boolean lanternLock = cfg.fixCostGold() > 0L || packet.bodyLength() >= 4
-          || hasLuckyBoardRow(connection, characterId, cfg.roundId(), "LANTERN:%");
-      if (lanternLock) {
-        long lockCost = cfg.fixCostGold() > 0L ? cfg.fixCostGold() : cfg.drawCostGold();
-        var fee = new P12EntitlementTransactions.EntitlementOffer("lucky_fix_affix", lockCost, false);
-        long goldAfter = P12EntitlementTransactions.deductCurrency(connection, 0L, characterId, fee);
-        int locks = P12EntitlementTransactions.incrementProgressionInTx(
-            connection, characterId, "lucky_affix_lock_count", 1);
-        recordLuckyGoldConsumeInTx(
-            connection, characterId, opcode, cfg.roundId(), "fix", locks, lockCost, goldAfter);
-      }
-    }
-    long now = System.currentTimeMillis();
-    try (PreparedStatement stmt = connection.prepareStatement(
-        "INSERT INTO p12_progression_state(character_id, state_key, state_value, level_value, updated_at)"
-            + " VALUES(?, 'affix_board_fixed', ?, ?, ?) ON CONFLICT(character_id, state_key) DO UPDATE SET"
-            + " state_value = excluded.state_value, level_value = excluded.level_value, updated_at = excluded.updated_at")) {
-      stmt.setInt(1, characterId);
-      stmt.setString(2, Boolean.toString(fixed));
-      stmt.setInt(3, fixed ? 1 : 0);
-      stmt.setLong(4, now);
-      stmt.executeUpdate();
-    }
-    overrides.put("IsFixed", fixed);
-    overrides.put("RerollCount", (long) rerolls);
-    overrides.put("Type", 1L);
-    return true;
-  }
-
-  private static boolean isAffixBoardFixedInTx(Connection connection, int characterId) throws SQLException {
-    if (!TradeModels.tableExists(connection, "p12_progression_state")) {
-      return false;
-    }
-    String sql = "SELECT level_value, state_value FROM p12_progression_state"
-        + " WHERE character_id = ? AND state_key = 'affix_board_fixed' LIMIT 1";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setInt(1, characterId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (!rows.next()) {
-          return false;
-        }
-        return rows.getInt(1) != 0 || "true".equalsIgnoreCase(rows.getString(2));
-      }
-    }
-  }
-
-  private static void recordLuckyGoldConsumeInTx(
-      Connection connection, int characterId, int opcode, int roundId, String action,
-      int seqCount, long amount, long goldAfter) throws SQLException {
-    if (amount <= 0L || !UnifiedGameLedgerRepository.enabled()) {
-      return;
-    }
-    String requestKey = "lucky:" + action + ":" + characterId + ":" + roundId + ":"
-        + seqCount + ":" + LUCKY_LEDGER_SEQ.incrementAndGet();
-    var ledger = new UnifiedGameLedgerRepository(connection, opcode, requestKey);
-    ledger.consume(characterId, LUCKY_LEDGER_SINK, "GOLD", 0L, amount, goldAfter);
-  }
-
-  private static ContainerPayload encodeLuckyRankPayload(List<LuckyRankEntry> ranks, boolean lantern) {
-    if (ranks.isEmpty()) {
-      return ContainerPayload.arrayOf(List.of(), 0);
-    }
-    int elemType16 = lantern ? LUCKY_LANTERN_RANK_ENTRY_TYPE16 : LUCKY_RANK_ENTRY_TYPE16;
-    List<byte[]> items = new ArrayList<>(ranks.size());
-    for (LuckyRankEntry entry : ranks) {
-      String name = entry.characterName() == null ? "" : entry.characterName();
-      byte[] encoded = new PacketWriter()
-          .u32(entry.rank())
-          .u64(entry.characterId())
-          .bytes(RoleListBuilder.wstr(name))
-          .u32(entry.drawCount())
-          .u32(entry.bestNumber())
-          .toByteArray();
-      items.add(encoded);
-    }
-    return ContainerPayload.arrayOf(items, elemType16);
-  }
-
-  private static void insertLuckyRowInTx(
-      Connection connection, int characterId, int roundId, String numbersCsv) throws SQLException {
-    try (PreparedStatement stmt = connection.prepareStatement(
-        "INSERT INTO p12_lucky_numbers(character_id, round_id, numbers_csv, status, updated_at)"
-            + " VALUES(?, ?, ?, 'PICKED', ?)")) {
-      stmt.setInt(1, characterId);
-      stmt.setInt(2, roundId);
-      stmt.setString(3, numbersCsv);
-      stmt.setLong(4, System.currentTimeMillis());
-      stmt.executeUpdate();
-    }
-  }
-
-  private static boolean hasLuckyBoardRow(Connection connection, int characterId, int roundId, String prefixLike)
-      throws SQLException {
-    String sql = prefixLike == null
-        ? "SELECT 1 FROM p12_lucky_numbers WHERE character_id = ? AND round_id = ? LIMIT 1"
-        : "SELECT 1 FROM p12_lucky_numbers WHERE character_id = ? AND round_id = ? AND numbers_csv LIKE ? LIMIT 1";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setInt(1, characterId);
-      stmt.setInt(2, roundId);
-      if (prefixLike != null) {
-        stmt.setString(3, prefixLike);
-      }
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next();
-      }
-    }
   }
 
   private static long readBettingStake(byte[] body) {

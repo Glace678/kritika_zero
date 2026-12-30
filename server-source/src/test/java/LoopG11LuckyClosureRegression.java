@@ -34,6 +34,103 @@ public final class LoopG11LuckyClosureRegression {
 
   private record WireRankReply(boolean syncUi, List<WireRankRow> rows) {}
 
+  private static Map<String, Object> decodeDrawWireReply(Packet reply) {
+    PacketReader reader = new PacketReader(reply.body());
+    int result = (int) reader.u32();
+    List<Long> numbers = readU32Array(reader, 24972);
+    List<Long> history = readU32Array(reader, 732);
+    List<WireRankRow> ranks = readRankArray(reader, TAG_LUCKY_NUMBERS_RANKS, P12EconomyService.LUCKY_RANK_ENTRY_TYPE16);
+    check(reader.remaining() == 0, "0x244C draw reply has 0 unread wire bytes");
+    return Map.of("Result", result, "Numbers", numbers, "History", history, "Ranks", ranks);
+  }
+
+  private static Map<String, Object> decodeLanternDrawWireReply(Packet reply) {
+    PacketReader reader = new PacketReader(reply.body());
+    int result = (int) reader.u32();
+    long luckyCount = reader.u32();
+    List<Long> successCounts = readU32Array(reader, 51530);
+    List<Long> drawResults = readU32Array(reader, 20979);
+    List<WireRankRow> ranks = readRankArray(reader, 59689, P12EconomyService.LUCKY_LANTERN_RANK_ENTRY_TYPE16);
+    check(reader.remaining() == 0, "0x42CB lantern draw reply has 0 unread wire bytes");
+    return Map.of(
+        "Result", result,
+        "LuckyCount", luckyCount,
+        "SuccessCounts", successCounts,
+        "DrawResults", drawResults,
+        "Ranks", ranks);
+  }
+
+  private static Map<String, Object> decodeRerollWireReply(Packet reply) {
+    PacketReader reader = new PacketReader(reply.body());
+    int result = (int) reader.u32();
+    long type = reader.u32();
+    int boardEntries = readU32MapSize(reader, 50771);
+    check(reader.u16() == 15191 && reader.u16() == 63617, "0xCD42 BoardInfo struct_hdr");
+    boolean isFixed = reader.u8() == 1;
+    boolean recvBoth = reader.u8() == 1;
+    boolean recvStage = reader.u8() == 1;
+    boolean recvLevel = reader.u8() == 1;
+    long rerollCount = reader.u32();
+    long rewardRerollCount = reader.u32();
+    check(reader.u16() == 61304 && reader.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "0xCD42 UpdateTime hdr");
+    long updateTime = reader.u64();
+    int rewardEntries = readU32MapSize(reader, 53179);
+    check(reader.remaining() == 0, "0xCD42 reroll reply has 0 unread wire bytes");
+    check(boardEntries > 0 && rewardEntries > 0 && updateTime > 0L,
+        "0xCD42 populates BoardData, RewardData, and UpdateTime");
+    return Map.of(
+        "Result", result,
+        "Type", type,
+        "IsFixed", isFixed,
+        "IsReceiveBothJackpot", recvBoth,
+        "IsReceiveStageJackpot", recvStage,
+        "IsReceiveLevelJackpot", recvLevel,
+        "RerollCount", rerollCount,
+        "RewardRerollCount", rewardRerollCount,
+        "UpdateTime", updateTime);
+  }
+
+  private static List<Long> readU32Array(PacketReader reader, int expectedFieldTag) {
+    check(reader.u16() == expectedFieldTag, "u32 array field tag " + expectedFieldTag);
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "u32 array container type tag");
+    int count = (int) reader.u32();
+    List<Long> values = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      values.add(reader.u32());
+    }
+    return values;
+  }
+
+  private static int readU32MapSize(PacketReader reader, int expectedFieldTag) {
+    check(reader.u16() == expectedFieldTag, "u32 map field tag " + expectedFieldTag);
+    check(reader.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "u32 map container type tag");
+    int count = (int) reader.u32();
+    for (int i = 0; i < count; i++) {
+      reader.u32();
+      reader.u32();
+    }
+    return count;
+  }
+
+  private static List<WireRankRow> readRankArray(
+      PacketReader reader, int expectedFieldTag, int expectedElemType) {
+    check(reader.u16() == expectedFieldTag, "rank array field tag matches schema");
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "rank array container type tag");
+    int count = (int) reader.u32();
+    List<WireRankRow> rows = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i), "rank item tag " + i);
+      check(reader.u16() == expectedElemType, "rank item type16 " + i);
+      int rank = (int) reader.u32();
+      long charId = reader.u64();
+      String name = readWstr(reader);
+      int drawCount = (int) reader.u32();
+      long bestNumber = reader.u32();
+      rows.add(new WireRankRow(rank, charId, name, drawCount, bestNumber));
+    }
+    return rows;
+  }
+
   private static void check(boolean cond, String label) {
     assertions++;
     if (!cond) {
@@ -79,6 +176,15 @@ public final class LoopG11LuckyClosureRegression {
 
   private static Map<String, Object> dispatchDecoded(Database db, Session actor, int opcode, byte[] body) {
     Packet reply = dispatchPacket(db, actor, opcode, body);
+    if (opcode == P12EconomyService.OP_LUCKY_DRAW) {
+      return decodeDrawWireReply(reply);
+    }
+    if (opcode == P12EconomyService.OP_LUCKY_DRAW_LANTERN) {
+      return decodeLanternDrawWireReply(reply);
+    }
+    if (opcode == P12EconomyService.OP_LUCKY_REROLL_AFFIX) {
+      return decodeRerollWireReply(reply);
+    }
     return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), reply.body());
   }
 

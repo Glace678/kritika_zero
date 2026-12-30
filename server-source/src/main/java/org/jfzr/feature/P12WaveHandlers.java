@@ -87,15 +87,7 @@ public final class P12WaveHandlers {
     if (!ContractAndLuckyService.supports(opcode)
         || opcode == ContractAndLuckyService.OP_DEADLY_MODE_CHANGE
         || opcode == ContractAndLuckyService.OP_SERVANT_RIDE_VEHICLE
-        || opcode == ContractAndLuckyService.OP_DEADLY_FULL_GAUGE
-        || opcode == ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER
-        || opcode == ContractAndLuckyService.OP_LUCKY_DRAW
-        || opcode == ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN
-        || opcode == ContractAndLuckyService.OP_LUCKY_EVENT_EXPIRED
-        || opcode == ContractAndLuckyService.OP_LUCKY_RANK_INFO
-        || opcode == ContractAndLuckyService.OP_LUCKY_FIX_AFFIX
-        || opcode == ContractAndLuckyService.OP_LUCKY_LANTERN_RANK
-        || opcode == ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX) {
+        || opcode == ContractAndLuckyService.OP_DEADLY_FULL_GAUGE) {
       return false;
     }
     if (characterId <= 0 || stateDao == null) {

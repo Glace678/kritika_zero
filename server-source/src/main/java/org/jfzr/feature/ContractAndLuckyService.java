@@ -65,6 +65,40 @@ public final class ContractAndLuckyService {
   private ContractAndLuckyService() {}
 
   public static boolean supports(int opcode) { return SUPPORTED_OPCODES.contains(opcode); }
+
+  public static boolean isLuckyOpcode(int opcode) {
+    return ContractLuckyEngine.isLuckyOpcode(opcode);
+  }
+
+  public static List<P12EconomyService.LuckyRankEntry> loadLuckyLeaderboard(
+      Database db, boolean lantern, int limit) throws SQLException {
+    return ContractLuckyEngine.loadLeaderboard(db, lantern, limit);
+  }
+
+  static boolean handleWave2Lucky(
+      Database db, int characterId, Packet packet, Map<String, Object> overrides) {
+    if (packet == null || !isLuckyOpcode(packet.opcode())) {
+      return false;
+    }
+    if (db == null || characterId <= 0) {
+      overrides.put("Result", 1);
+      return true;
+    }
+    try {
+      ActionResult res =
+          ContractLuckyEngine.handleWave2Packet(
+              db, characterId, packet, System.currentTimeMillis() / 1000L);
+      overrides.put("Result", res.accepted() ? 0 : 1);
+      overrides.putAll(res.fields());
+      return true;
+    } catch (SQLException failure) {
+      throw new IllegalStateException(
+          "ContractAndLuckyService failed for lucky opcode=0x"
+              + Integer.toHexString(packet.opcode()),
+          failure);
+    }
+  }
+
   public static void ensureSchema(Database db) throws SQLException {
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
       ensureSchema(conn);
@@ -81,18 +115,15 @@ public final class ContractAndLuckyService {
     if (characterId <= 0L || packet == null || !supports(packet.opcode())) {
       return new ActionResult(false, "unsupported", Map.of());
     }
-    PacketReader r = new PacketReader(packet.body() == null ? new byte[0] : packet.body());
     int op = packet.opcode();
+    if (ContractLuckyEngine.isLuckyOpcode(op)) {
+      return ContractLuckyEngine.handleWave2Packet(db, characterId, packet, nowEpoch);
+    }
+    PacketReader r = new PacketReader(packet.body() == null ? new byte[0] : packet.body());
     if (op == OP_CONTRACT_EXPIRED || op == OP_CONTRACT_REMOVE
         || op == OP_ITEM_PERIOD_EXPIRED || op == OP_ITEM_PERIOD_REMOVE) {
       String id = r.remaining() > 0 ? readBoundedText(r) : "default";
       return handleContractOp(db, characterId, op, id, nowEpoch);
-    }
-    if (op == OP_LUCKY_CHANGE_NUMBER || op == OP_LUCKY_DRAW || op == OP_LUCKY_DRAW_LANTERN
-        || op == OP_LUCKY_EVENT_EXPIRED || op == OP_LUCKY_RANK_INFO || op == OP_LUCKY_FIX_AFFIX
-        || op == OP_LUCKY_LANTERN_RANK || op == OP_LUCKY_REROLL_AFFIX) {
-      int arg = r.remaining() >= 4 ? (int) r.u32() : 0;
-      return handleLuckyOp(db, characterId, op, arg, nowEpoch);
     }
     if (op == OP_DEADLY_FULL_GAUGE || op == OP_DEADLY_MODE_CHANGE) {
       int v1 = r.remaining() >= 4 ? (int) r.u32() : 0;
