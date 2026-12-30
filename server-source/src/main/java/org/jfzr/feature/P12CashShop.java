@@ -5,10 +5,15 @@
 
 package org.jfzr.feature;
 
+import io.netty.channel.Channel;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.net.WriteBatchScope;
+import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.session.Session;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_BANK_EXPAND;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_BOOKMARK_FONT;
@@ -22,6 +27,7 @@ import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_HOT_LIST;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_MAIN_HOT_LIST;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_MULTI_PET;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_PERIOD_PKG;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_PERIOD_PKG_REWARD;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_PLANT_SLOT;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_USE_COUPON;
@@ -30,7 +36,9 @@ import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_VIP_BOOST;
 final class P12CashShop {
   private P12CashShop() {}
 
-  private static final long THIRTY_DAYS_MS = 30L * 86400_000L;
+  private static final long DAY_MS = 86_400_000L;
+  private static final long THIRTY_DAYS_MS = 30L * DAY_MS;
+  private static final int S2C_PERIOD_PKG_REWARD_RESULT = 0x7E09;
   private static final P12EntitlementTransactions.QuotaRule PLAYER_SLOT_QUOTA =
       new P12EntitlementTransactions.QuotaRule("premium_player_slot", 8, false);
   private static final P12EntitlementTransactions.QuotaRule BANK_EXPAND_QUOTA =
@@ -62,6 +70,10 @@ final class P12CashShop {
     };
   }
 
+  static P12EntitlementTransactions.QuotaRule periodPackageQuotaRule(long oidProduct) {
+    return new P12EntitlementTransactions.QuotaRule("period_package:" + oidProduct, 0, true);
+  }
+
   static String entitlementKeyForOpcode(int opcode, long oidProduct) {
     return switch (opcode) {
       case OP_CASHSHOP_ADD_PLAYER_SLOT -> "premium_player_slot";
@@ -69,6 +81,7 @@ final class P12CashShop {
       case OP_CASHSHOP_EXPAND_SOUL -> "soul_capacity_expand";
       case OP_CASHSHOP_BUY_CUSTOM -> "custom_package";
       case OP_CASHSHOP_BUY_BATTLE_PASS -> "battle_pass:" + oidProduct;
+      case OP_CASHSHOP_PERIOD_PKG -> "period_package:" + oidProduct;
       default -> "entitlement_" + Integer.toHexString(opcode);
     };
   }
@@ -76,9 +89,14 @@ final class P12CashShop {
   static void handleCashShop(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
+    if (opcode == OP_CASHSHOP_PERIOD_PKG_REWARD) {
+      claimPeriodPackageReward(stateDao, characterId, clientSession, packet, overrides);
+      return;
+    }
     if (handleCashShopEntitlements(stateDao, characterId, opcode, packet, overrides)) {
       return;
     }
@@ -217,11 +235,76 @@ final class P12CashShop {
       return purchaseVipBoost(stateDao, characterId, overrides);
     }
     if (opcode == OP_CASHSHOP_PERIOD_PKG) {
-      long expiresAt = System.currentTimeMillis() + THIRTY_DAYS_MS;
-      return purchaseSimpleQuotaEntitlement(
-          stateDao, characterId, opcode, expiresAt, null, 0, PERIOD_PKG_QUOTA, overrides);
+      return purchasePeriodPackage(stateDao, characterId, packet, overrides);
     }
     return false;
+  }
+
+  private static boolean purchasePeriodPackage(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    long oidProduct = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
+    var spec = P12EntitlementCatalogGuard.periodPackageSpec(oidProduct);
+    if (spec == null) {
+      overrides.put("Result", 1);
+      return true;
+    }
+    long now = System.currentTimeMillis();
+    long expiresAt = now + spec.periodDays() * DAY_MS;
+    P12EntitlementTransactions.EntitlementPurchase purchased =
+        P12EntitlementTransactions.purchaseEntitlementAtomic(
+            stateDao, characterId, OP_CASHSHOP_PERIOD_PKG, oidProduct,
+            entitlementKeyForOpcode(OP_CASHSHOP_PERIOD_PKG, oidProduct), expiresAt,
+            null, 0, null, periodPackageQuotaRule(oidProduct),
+            connection -> {
+              P12EntitlementTransactions.insertPeriodPackageScheduleInTx(
+                  connection, characterId, oidProduct, spec, now);
+              return null;
+            });
+    overrides.put("Result", purchased == null ? 1 : 0);
+    return true;
+  }
+
+  private static void claimPeriodPackageReward(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    long oidProduct = 0L;
+    int requestedPeriod = 0;
+    if (packet.bodyLength() >= 4) {
+      PacketReader reader = new PacketReader(packet.body());
+      oidProduct = reader.u32();
+      if (reader.remaining() >= 4) {
+        requestedPeriod = (int) reader.u32();
+      }
+    }
+    int result = P12EntitlementTransactions.claimPeriodPackageRewardAtomic(
+        stateDao, characterId, oidProduct, requestedPeriod);
+    overrides.put("Result", result);
+    Packet reply = P12BinaryWireCodec.encodeS2c(S2C_PERIOD_PKG_REWARD_RESULT, Map.of("Result", result));
+    sendDirectS2c(clientSession, reply);
+  }
+
+  private static void sendDirectS2c(Session clientSession, Packet packet) {
+    if (clientSession == null || clientSession.channel() == null || !clientSession.channel().isActive()) {
+      return;
+    }
+    Channel channel = clientSession.channel();
+    Runnable sendTask = () -> {
+      if (!channel.isActive()) {
+        return;
+      }
+      byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, packet.opcode(), packet.body());
+      if (clientSession.cryptEnabled()) {
+        clientSession.enc().encodeInPlace(frame, FrameCodec.CRYPT_OFFSET, frame.length - FrameCodec.CRYPT_OFFSET);
+      }
+      clientSession.countTx(frame.length);
+      clientSession.countTxFrame();
+      WriteBatchScope.write(channel, frame);
+    };
+    if (channel.eventLoop() == null || channel.eventLoop().inEventLoop()) {
+      sendTask.run();
+    } else {
+      channel.eventLoop().execute(sendTask);
+    }
   }
 
   private static boolean purchaseVipBoost(

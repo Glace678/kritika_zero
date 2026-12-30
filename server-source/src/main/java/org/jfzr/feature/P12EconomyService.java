@@ -56,6 +56,7 @@ public final class P12EconomyService {
   public static final int OP_LUCKY_REROLL_AFFIX = 0xCD42;
 
   public static final int OP_CASHSHOP_PERIOD_PKG = 0x0040;
+  public static final int OP_CASHSHOP_PERIOD_PKG_REWARD = 0x3287;
   public static final int OP_CASHSHOP_CHECK_BUYABLE = 0x0353;
   public static final int OP_CASHSHOP_EXPAND_SOUL = 0x05D2;
   public static final int OP_CASHSHOP_RENEW_INTRUSION = 0x2184;
@@ -117,7 +118,7 @@ public final class P12EconomyService {
     if (handleBettingAndLucky(stateDao, characterId, packet, overrides)) {
       return;
     }
-    P12CashShop.handleCashShop(stateDao, characterId, packet.opcode(), packet, overrides);
+    P12CashShop.handleCashShop(stateDao, characterId, clientSession, packet.opcode(), packet, overrides);
   }
 
   public static void clearArbitrageCache(Database database) { P12MarketAudit.clearArbitrageCache(database); }

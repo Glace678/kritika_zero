@@ -6,11 +6,80 @@ package org.jfzr.feature;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.TradeModels;
 
 final class CashShopStore {
   // Embedded single-player currency only. Read ownership, price and delivery capacity inside one
   // lock.
   record PurchaseOwner(int cash, int roleClass, int bound, int level) {}
+
+  static void grantStorageRewardInTx(
+      Connection connection,
+      long characterId,
+      long fallbackItemRowId,
+      String itemId,
+      String productId,
+      int quantity)
+      throws SQLException {
+    if (characterId <= 0L || itemId == null || itemId.isBlank() || quantity <= 0) {
+      throw new BusinessRejectionException("Invalid cash storage reward");
+    }
+    if (!TradeModels.tableExists(connection, "character_cash_storage")) {
+      throw new BusinessRejectionException("Cash storage table unavailable");
+    }
+    int level = readCharacterLevelSafe(connection, characterId);
+    if (storageFull(connection, characterId, level)) {
+      throw new BusinessRejectionException("Cash storage full");
+    }
+    long itemRowId = resolveItemRowId(connection, itemId, fallbackItemRowId);
+    int slot = InventoryStorageStore.nextSlotIndex(connection, characterId, "PURCHASE");
+    String sql =
+        "INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,"
+            + "status,tab,slot_index,stack_count) VALUES(?,?,?,?,'STORED','PURCHASE',?,?)";
+    try (PreparedStatement insertStorage = connection.prepareStatement(sql)) {
+      insertStorage.setLong(1, characterId);
+      insertStorage.setLong(2, itemRowId);
+      insertStorage.setString(3, itemId);
+      insertStorage.setString(4, productId);
+      insertStorage.setInt(5, slot);
+      insertStorage.setInt(6, quantity);
+      insertStorage.executeUpdate();
+    }
+  }
+
+  private static int readCharacterLevelSafe(Connection connection, long characterId)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "game_character")
+        || !TradeModels.columnExists(connection, "game_character", "level")) {
+      return 1;
+    }
+    try (PreparedStatement ps =
+        connection.prepareStatement("SELECT COALESCE(level, 1) FROM game_character WHERE id=?")) {
+      ps.setLong(1, characterId);
+      try (ResultSet rows = ps.executeQuery()) {
+        return rows.next() ? Math.max(1, rows.getInt(1)) : 1;
+      }
+    }
+  }
+
+  private static long resolveItemRowId(
+      Connection connection, String itemId, long fallbackItemRowId) throws SQLException {
+    if (TradeModels.tableExists(connection, "ItemInfo")) {
+      try (PreparedStatement ps =
+          connection.prepareStatement("SELECT row_id FROM ItemInfo WHERE Id=? LIMIT 1")) {
+        ps.setString(1, itemId);
+        try (ResultSet rows = ps.executeQuery()) {
+          if (rows.next() && rows.getLong(1) > 0L) {
+            return rows.getLong(1);
+          }
+        }
+      }
+    }
+    return Math.max(1L, fallbackItemRowId);
+  }
 
   static PurchaseOwner loadPurchaseOwner(Connection connection, long account, long character)
       throws java.sql.SQLException {

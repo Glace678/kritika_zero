@@ -10,6 +10,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.LocalDate;
 import java.util.Collections;
 import java.util.Locale;
 import java.util.Map;
@@ -21,6 +22,7 @@ import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.P12EntitlementCatalogGuard.BuyerIdentity;
 import org.jfzr.feature.P12EntitlementCatalogGuard.CatalogOffer;
+import org.jfzr.feature.P12EntitlementCatalogGuard.PeriodPackageSpec;
 
 final class P12EntitlementTransactions {
   private static final long DAY_MS = 86_400_000L;
@@ -70,6 +72,14 @@ final class P12EntitlementTransactions {
   }
 
 
+  static final int CLAIM_OK = 0;
+  static final int CLAIM_ERR_NOT_OWNED = 1;
+  static final int CLAIM_ERR_NO_PENDING_PERIOD = 2;
+  static final int CLAIM_ERR_EXPIRED = 3;
+  static final int CLAIM_ERR_DELIVERY_FAILED = 4;
+
+  private record PendingScheduleRow(long id, long oidProduct, int periodIndex, String rewardSpec) {}
+
   static void ensureQuotaSchema(P12WaveStateDao stateDao) {
     if (stateDao == null || stateDao.database() == null) {
       return;
@@ -92,6 +102,23 @@ final class P12EntitlementTransactions {
                     + "expires_at INTEGER NOT NULL DEFAULT 0,"
                     + "updated_at INTEGER NOT NULL,"
                     + "PRIMARY KEY (character_id, quota_key))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p12_period_package_schedule ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                    + "purchase_id TEXT NOT NULL,"
+                    + "account_id INTEGER NOT NULL,"
+                    + "character_id INTEGER NOT NULL,"
+                    + "oid_product INTEGER NOT NULL,"
+                    + "period_index INTEGER NOT NULL,"
+                    + "unlock_day TEXT NOT NULL,"
+                    + "reward_spec TEXT NOT NULL,"
+                    + "claimed_at INTEGER,"
+                    + "created_at INTEGER NOT NULL,"
+                    + "UNIQUE (purchase_id, period_index))");
+            st.execute(
+                "CREATE INDEX IF NOT EXISTS idx_p12_period_pkg_char_claim"
+                    + " ON p12_period_package_schedule"
+                    + " (character_id, oid_product, claimed_at, unlock_day)");
           }
           return null;
         });
@@ -255,8 +282,7 @@ final class P12EntitlementTransactions {
       QuotaRule defaultRule,
       long now)
       throws SQLException {
-    if (!TradeModels.tableExists(connection, "cash_product")
-        || !TradeModels.tableExists(connection, "game_character")) {
+    if (!TradeModels.tableExists(connection, "game_character")) {
       return new BuyableStatus(false, 0L);
     }
     BuyableTarget target =
@@ -306,11 +332,17 @@ final class P12EntitlementTransactions {
     if (!offer.hasSoldCount() || !offer.hasLimitProductCount()) {
       return true;
     }
+    String table = offer.fromDirectPurchase() ? "direct_purchase_product" : "cash_product";
+    String keyCol = offer.fromDirectPurchase() ? "oid_product" : "product_id";
     String sql =
         "SELECT COALESCE(sold_count, 0), COALESCE(limit_product_count, 0)"
-            + " FROM cash_product WHERE product_id = ? LIMIT 1";
+            + " FROM " + table + " WHERE " + keyCol + " = ? LIMIT 1";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setString(1, offer.base().productId());
+      if (offer.fromDirectPurchase()) {
+        stmt.setLong(1, offer.oidProduct());
+      } else {
+        stmt.setString(1, offer.base().productId());
+      }
       try (ResultSet rows = stmt.executeQuery()) {
         if (!rows.next()) {
           return false;
@@ -326,7 +358,10 @@ final class P12EntitlementTransactions {
       Connection connection, int requestedOpcode, long oidProduct, QuotaRule defaultRule)
       throws SQLException {
     if (requestedOpcode > 0) {
-      QuotaRule rule = P12CashShop.quotaRuleForOpcode(requestedOpcode);
+      QuotaRule rule =
+          requestedOpcode == P12EconomyService.OP_CASHSHOP_PERIOD_PKG && oidProduct > 0L
+              ? P12CashShop.periodPackageQuotaRule(oidProduct)
+              : P12CashShop.quotaRuleForOpcode(requestedOpcode);
       if (rule == null && requestedOpcode == P12EconomyService.OP_CASHSHOP_PERIOD_PKG) {
         rule = defaultRule;
       }
@@ -346,26 +381,36 @@ final class P12EntitlementTransactions {
 
   private static BuyableTarget resolveTargetByOid(Connection connection, long oidProduct)
       throws SQLException {
-    boolean hasCategory = hasProductColumn(connection, "category");
-    String sql =
-        hasCategory
-            ? "SELECT product_id, COALESCE(category, '') FROM cash_product"
-                + " WHERE oid_product = ? AND on_shelf = 1 LIMIT 1"
-            : "SELECT product_id, '' FROM cash_product"
-                + " WHERE oid_product = ? AND on_shelf = 1 LIMIT 1";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, oidProduct);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (rows.next()) {
-          int inferred = inferOpcodeFromProduct(rows.getString(1), rows.getString(2));
-          if (inferred <= 0) {
-            return null;
+    if (P12EntitlementCatalogGuard.isOfficialPeriodPackage(oidProduct)) {
+      int op = P12EconomyService.OP_CASHSHOP_PERIOD_PKG;
+      return new BuyableTarget(
+          op,
+          oidProduct,
+          P12CashShop.periodPackageQuotaRule(oidProduct),
+          P12CashShop.entitlementKeyForOpcode(op, oidProduct));
+    }
+    if (TradeModels.tableExists(connection, "cash_product")) {
+      boolean hasCategory = hasProductColumn(connection, "category");
+      String sql =
+          hasCategory
+              ? "SELECT product_id, COALESCE(category, '') FROM cash_product"
+                  + " WHERE oid_product = ? AND on_shelf = 1 LIMIT 1"
+              : "SELECT product_id, '' FROM cash_product"
+                  + " WHERE oid_product = ? AND on_shelf = 1 LIMIT 1";
+      try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+        stmt.setLong(1, oidProduct);
+        try (ResultSet rows = stmt.executeQuery()) {
+          if (rows.next()) {
+            int inferred = inferOpcodeFromProduct(rows.getString(1), rows.getString(2));
+            if (inferred <= 0) {
+              return null;
+            }
+            return new BuyableTarget(
+                inferred,
+                oidProduct,
+                P12CashShop.quotaRuleForOpcode(inferred),
+                P12CashShop.entitlementKeyForOpcode(inferred, oidProduct));
           }
-          return new BuyableTarget(
-              inferred,
-              oidProduct,
-              P12CashShop.quotaRuleForOpcode(inferred),
-              P12CashShop.entitlementKeyForOpcode(inferred, oidProduct));
         }
       }
     }
@@ -569,7 +614,11 @@ final class P12EntitlementTransactions {
       long now,
       P12WaveStateDao.SqlWriteWork<Void> postHook)
       throws SQLException {
-    if (!TradeModels.tableExists(connection, "cash_product")
+    boolean catalogReady =
+        opcode == P12EconomyService.OP_CASHSHOP_PERIOD_PKG
+            ? TradeModels.tableExists(connection, "direct_purchase_product")
+            : TradeModels.tableExists(connection, "cash_product");
+    if (!catalogReady
         || !TradeModels.tableExists(connection, "game_character")
         || !TradeModels.tableExists(connection, "account")) {
       throw new BusinessRejectionException("Economy tables unavailable");
@@ -733,6 +782,191 @@ final class P12EntitlementTransactions {
       stmt.setLong(4, now);
       stmt.executeUpdate();
     }
+  }
+
+  static void insertPeriodPackageScheduleInTx(
+      Connection connection,
+      int characterId,
+      long oidProduct,
+      PeriodPackageSpec spec,
+      long now)
+      throws SQLException {
+    BuyerIdentity buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
+    String purchaseId = characterId + ":" + oidProduct + ":" + now;
+    LocalDate startDay = DailyGrants.businessDay();
+    String sql =
+        "INSERT INTO p12_period_package_schedule"
+            + "(purchase_id, account_id, character_id, oid_product, period_index,"
+            + " unlock_day, reward_spec, claimed_at, created_at)"
+            + " VALUES(?, ?, ?, ?, ?, ?, ?, NULL, ?)";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      for (int period = 1; period <= spec.periodDays(); period++) {
+        stmt.setString(1, purchaseId);
+        stmt.setLong(2, buyer.accountId());
+        stmt.setInt(3, characterId);
+        stmt.setLong(4, oidProduct);
+        stmt.setInt(5, period);
+        stmt.setString(6, startDay.plusDays(period - 1L).toString());
+        stmt.setString(7, spec.rewardSpec());
+        stmt.setLong(8, now);
+        stmt.executeUpdate();
+      }
+    }
+  }
+
+  static int claimPeriodPackageRewardAtomic(
+      P12WaveStateDao stateDao, int characterId, long oidProduct, int requestedPeriod) {
+    if (stateDao == null || characterId <= 0) {
+      return CLAIM_ERR_NOT_OWNED;
+    }
+    ensureQuotaSchema(stateDao);
+    long now = System.currentTimeMillis();
+    String today = DailyGrants.businessDay().toString();
+    try {
+      return stateDao.runAtomic(
+          true,
+          connection ->
+              claimPeriodPackageRewardInTx(
+                  connection, characterId, oidProduct, requestedPeriod, today, now));
+    } catch (BusinessRejectionException rejected) {
+      return CLAIM_ERR_DELIVERY_FAILED;
+    }
+  }
+
+  private static int claimPeriodPackageRewardInTx(
+      Connection connection,
+      int characterId,
+      long oidProduct,
+      int requestedPeriod,
+      String today,
+      long now)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "game_character")) {
+      return CLAIM_ERR_NOT_OWNED;
+    }
+    BuyerIdentity buyer;
+    try {
+      buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
+    } catch (BusinessRejectionException missing) {
+      return CLAIM_ERR_NOT_OWNED;
+    }
+    if (!hasAnyScheduleRow(connection, buyer.accountId(), characterId, oidProduct)) {
+      return CLAIM_ERR_NOT_OWNED;
+    }
+    PendingScheduleRow row =
+        findNextClaimablePeriod(
+            connection, buyer.accountId(), characterId, oidProduct, requestedPeriod, today);
+    if (row == null) {
+      return CLAIM_ERR_NO_PENDING_PERIOD;
+    }
+    long expiresAt =
+        readEntitlementExpiresAt(connection, characterId, "period_package:" + row.oidProduct());
+    if (expiresAt <= 0L || expiresAt <= now) {
+      return CLAIM_ERR_EXPIRED;
+    }
+    if (!markPeriodClaimedInTx(connection, row.id(), buyer.accountId(), characterId, now)) {
+      return CLAIM_ERR_NO_PENDING_PERIOD;
+    }
+    deliverPeriodRewardInTx(connection, characterId, row);
+    return CLAIM_OK;
+  }
+
+  private static boolean hasAnyScheduleRow(
+      Connection connection, long accountId, int characterId, long oidProduct) throws SQLException {
+    String sql =
+        oidProduct > 0L
+            ? "SELECT 1 FROM p12_period_package_schedule"
+                + " WHERE account_id = ? AND character_id = ? AND oid_product = ? LIMIT 1"
+            : "SELECT 1 FROM p12_period_package_schedule"
+                + " WHERE account_id = ? AND character_id = ? LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, accountId);
+      stmt.setInt(2, characterId);
+      if (oidProduct > 0L) {
+        stmt.setLong(3, oidProduct);
+      }
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static PendingScheduleRow findNextClaimablePeriod(
+      Connection connection,
+      long accountId,
+      int characterId,
+      long oidProduct,
+      int requestedPeriod,
+      String today)
+      throws SQLException {
+    StringBuilder sql =
+        new StringBuilder(
+            "SELECT id, oid_product, period_index, reward_spec FROM p12_period_package_schedule"
+                + " WHERE account_id = ? AND character_id = ? AND claimed_at IS NULL"
+                + " AND unlock_day <= ?");
+    if (oidProduct > 0L) {
+      sql.append(" AND oid_product = ?");
+    }
+    if (requestedPeriod > 0) {
+      sql.append(" AND period_index = ?");
+    }
+    sql.append(" ORDER BY period_index ASC, id ASC LIMIT 1");
+    try (PreparedStatement stmt = connection.prepareStatement(sql.toString())) {
+      int idx = 1;
+      stmt.setLong(idx++, accountId);
+      stmt.setInt(idx++, characterId);
+      stmt.setString(idx++, today);
+      if (oidProduct > 0L) {
+        stmt.setLong(idx++, oidProduct);
+      }
+      if (requestedPeriod > 0) {
+        stmt.setInt(idx, requestedPeriod);
+      }
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        return new PendingScheduleRow(
+            rows.getLong(1), rows.getLong(2), rows.getInt(3), rows.getString(4));
+      }
+    }
+  }
+
+  private static boolean markPeriodClaimedInTx(
+      Connection connection, long scheduleId, long accountId, int characterId, long now)
+      throws SQLException {
+    String sql =
+        "UPDATE p12_period_package_schedule SET claimed_at = ?"
+            + " WHERE id = ? AND account_id = ? AND character_id = ? AND claimed_at IS NULL";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, now);
+      stmt.setLong(2, scheduleId);
+      stmt.setLong(3, accountId);
+      stmt.setInt(4, characterId);
+      return stmt.executeUpdate() == 1;
+    }
+  }
+
+  private static void deliverPeriodRewardInTx(
+      Connection connection, int characterId, PendingScheduleRow row) throws SQLException {
+    String spec = row.rewardSpec() == null ? "" : row.rewardSpec().trim();
+    String[] parts = spec.split(":");
+    if (parts.length != 3 || !"CASH_STORAGE".equals(parts[0])) {
+      throw new BusinessRejectionException("Unsupported period package reward spec");
+    }
+    int qty;
+    try {
+      qty = Integer.parseInt(parts[2]);
+    } catch (NumberFormatException invalid) {
+      throw new BusinessRejectionException("Invalid period package reward quantity");
+    }
+    CashShopStore.grantStorageRewardInTx(
+        connection,
+        characterId,
+        row.oidProduct(),
+        parts[1],
+        "period_package:" + row.oidProduct(),
+        qty);
   }
 
   private static void logCashPurchaseInTx(
