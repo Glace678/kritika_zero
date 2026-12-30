@@ -13,10 +13,13 @@ import java.sql.Statement;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import org.jfzr.data.Database;
 
 /**
@@ -120,7 +123,25 @@ public final class PetAndServantLifecycleService {
       int defaultMaxSatiety,
       int defaultInitialSatiety,
       int maxEvolveStage,
-      Map<Integer, EvolveRule> evolveRules) {
+      Map<Integer, EvolveRule> evolveRules,
+      Set<String> jackpotGrades) {
+    public LifecycleRules(
+        int maxLevel,
+        List<Long> levelExpThresholds,
+        int defaultMaxSatiety,
+        int defaultInitialSatiety,
+        int maxEvolveStage,
+        Map<Integer, EvolveRule> evolveRules) {
+      this(
+          maxLevel,
+          levelExpThresholds,
+          defaultMaxSatiety,
+          defaultInitialSatiety,
+          maxEvolveStage,
+          evolveRules,
+          Set.of());
+    }
+
     public LifecycleRules {
       if (maxLevel < 1) {
         throw new IllegalArgumentException("maxLevel must be at least 1");
@@ -136,6 +157,7 @@ public final class PetAndServantLifecycleService {
       }
       Objects.requireNonNull(levelExpThresholds, "levelExpThresholds");
       Objects.requireNonNull(evolveRules, "evolveRules");
+      Objects.requireNonNull(jackpotGrades, "jackpotGrades");
       if (maxLevel > 1 && levelExpThresholds.size() < maxLevel - 1) {
         throw new IllegalArgumentException(
             "levelExpThresholds must have at least maxLevel - 1 entries");
@@ -157,8 +179,23 @@ public final class PetAndServantLifecycleService {
         }
         validatedRules.put(stage, rule);
       }
+      Set<String> normalizedJackpotGrades = new LinkedHashSet<>();
+      for (String grade : jackpotGrades) {
+        if (grade == null || grade.isBlank()) {
+          throw new IllegalArgumentException("jackpotGrades must not contain blank entries");
+        }
+        normalizedJackpotGrades.add(grade.trim().toUpperCase(Locale.ROOT));
+      }
       levelExpThresholds = List.copyOf(levelExpThresholds);
       evolveRules = Map.copyOf(validatedRules);
+      jackpotGrades = Set.copyOf(normalizedJackpotGrades);
+    }
+
+    public boolean isJackpotGrade(String grade) {
+      if (grade == null || grade.isBlank() || jackpotGrades.isEmpty()) {
+        return false;
+      }
+      return jackpotGrades.contains(grade.trim().toUpperCase(Locale.ROOT));
     }
 
     public long expRequiredForNextLevel(int currentLevel) {
@@ -175,14 +212,16 @@ public final class PetAndServantLifecycleService {
     /**
      * Explicit default rules used when no external static XML configuration is supplied.
      *
-     * <p>Repository {@code resource-minimal/} has no static XML evidence for these thresholds.
+     * <p>Repository {@code resource-minimal/} has no static XML evidence for pet experience curves,
+     * satiety caps, evolution costs, or pet shop jackpot grades; {@code jackpotGrades} therefore
+     * defaults to an empty set ({@code IsJackpot = false}) until explicitly configured.
      */
     public static LifecycleRules defaultRules() {
       List<Long> thresholds = List.of(100L, 250L, 500L, 900L, 1400L, 2000L, 2700L, 3500L, 4500L);
       Map<Integer, EvolveRule> stages = new LinkedHashMap<>();
       stages.put(1, new EvolveRule(1, 5, "Pet_Evolve_Stone_T1", 1));
       stages.put(2, new EvolveRule(2, 10, "Pet_Evolve_Stone_T2", 2));
-      return new LifecycleRules(10, thresholds, 100, 100, 2, stages);
+      return new LifecycleRules(10, thresholds, 100, 100, 2, stages, Set.of());
     }
   }
 
@@ -223,6 +262,10 @@ public final class PetAndServantLifecycleService {
       throw new LifecycleException(
           Reason.DATABASE_ERROR, "Failed to ensure pet and servant schema", ex);
     }
+  }
+
+  public static void ensureSchemaInTx(Connection connection) throws SQLException {
+    ensureSchema(connection);
   }
 
   public static void ensureSchema(Connection connection) throws SQLException {
@@ -267,6 +310,87 @@ public final class PetAndServantLifecycleService {
     }
   }
 
+  public static PetInstance hatchOrAdoptPetInTx(
+      Connection connection,
+      long characterId,
+      long petSerial,
+      String petId,
+      LifecycleRules rules,
+      long nowEpochSeconds)
+      throws SQLException {
+    Objects.requireNonNull(rules, "rules");
+    return hatchOrAdoptPetInTx(
+        connection,
+        characterId,
+        petSerial,
+        petId,
+        rules.defaultInitialSatiety(),
+        rules.defaultMaxSatiety(),
+        "",
+        nowEpochSeconds);
+  }
+
+  public static PetInstance hatchOrAdoptPetInTx(
+      Connection connection,
+      long characterId,
+      long petSerial,
+      String petId,
+      int initialSatiety,
+      int maxSatiety,
+      String shapeId,
+      long nowEpochSeconds)
+      throws SQLException {
+    Objects.requireNonNull(connection, "connection");
+    requirePositive(characterId, "characterId");
+    requirePositive(petSerial, "petSerial");
+    requireNonBlank(petId, "petId");
+    if (maxSatiety <= 0) {
+      throw new LifecycleException(Reason.INVALID_ARGUMENT, "maxSatiety must be positive");
+    }
+    if (initialSatiety < 0 || initialSatiety > maxSatiety) {
+      throw new LifecycleException(
+          Reason.INVALID_ARGUMENT, "initialSatiety must be between 0 and maxSatiety");
+    }
+    String normalizedShape = shapeId == null ? "" : shapeId;
+    if (petSerialExists(connection, petSerial)) {
+      throw new LifecycleException(
+          Reason.DUPLICATE_PET_SERIAL, "Duplicate pet_serial: " + petSerial);
+    }
+    String sql =
+        """
+        INSERT INTO p19_pet_instance (
+          pet_serial, character_id, pet_id, level, exp, satiety, max_satiety,
+          evolve_stage, summoned, shape_id, updated_at
+        ) VALUES (?, ?, ?, 1, 0, ?, ?, 0, 0, ?, ?)
+        """;
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, petSerial);
+      ps.setLong(2, characterId);
+      ps.setString(3, petId);
+      ps.setInt(4, initialSatiety);
+      ps.setInt(5, maxSatiety);
+      ps.setString(6, normalizedShape);
+      ps.setLong(7, nowEpochSeconds);
+      int inserted = ps.executeUpdate();
+      if (inserted != 1) {
+        throw new LifecycleException(
+            Reason.DATABASE_ERROR, "Failed to insert pet_serial: " + petSerial);
+      }
+    }
+    return new PetInstance(
+        petSerial,
+        characterId,
+        petId,
+        1,
+        0L,
+        initialSatiety,
+        maxSatiety,
+        0,
+        false,
+        normalizedShape,
+        nowEpochSeconds);
+  }
+
   public PetInstance hatchOrAdoptPet(long characterId, long petSerial, String petId) {
     return hatchOrAdoptPet(
         characterId,
@@ -294,48 +418,18 @@ public final class PetAndServantLifecycleService {
       throw new LifecycleException(
           Reason.INVALID_ARGUMENT, "initialSatiety must be between 0 and maxSatiety");
     }
-    String normalizedShape = shapeId == null ? "" : shapeId;
     long now = nowEpochSeconds();
     return inWriteTxn(
-        connection -> {
-          if (petSerialExists(connection, petSerial)) {
-            throw new LifecycleException(
-                Reason.DUPLICATE_PET_SERIAL, "Duplicate pet_serial: " + petSerial);
-          }
-          String sql =
-              """
-              INSERT INTO p19_pet_instance (
-                pet_serial, character_id, pet_id, level, exp, satiety, max_satiety,
-                evolve_stage, summoned, shape_id, updated_at
-              ) VALUES (?, ?, ?, 1, 0, ?, ?, 0, 0, ?, ?)
-              """;
-          try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setLong(1, petSerial);
-            ps.setLong(2, characterId);
-            ps.setString(3, petId);
-            ps.setInt(4, initialSatiety);
-            ps.setInt(5, maxSatiety);
-            ps.setString(6, normalizedShape);
-            ps.setLong(7, now);
-            int inserted = ps.executeUpdate();
-            if (inserted != 1) {
-              throw new LifecycleException(
-                  Reason.DATABASE_ERROR, "Failed to insert pet_serial: " + petSerial);
-            }
-          }
-          return new PetInstance(
-              petSerial,
-              characterId,
-              petId,
-              1,
-              0L,
-              initialSatiety,
-              maxSatiety,
-              0,
-              false,
-              normalizedShape,
-              now);
-        });
+        connection ->
+            hatchOrAdoptPetInTx(
+                connection,
+                characterId,
+                petSerial,
+                petId,
+                initialSatiety,
+                maxSatiety,
+                shapeId,
+                now));
   }
 
   public PetInstance feedPet(
