@@ -95,7 +95,7 @@
 12867	0	5	EventSystem	StartKeepConnectionEvent	NONE	stateful_ack	none	none	NONE
 13400	47620	5	EventSystem	RequestMiniGameReward	MiniGameRewardResult	reply	0x0158E670	0x01b1c4b0	Result|i32|0|0
 18541	0	5	EventSystem	AddOnTimeEvent	NONE	stateful_ack	none	none	NONE
-19283	16800	5	EventSystem	StartKeypushMiniGame	StartKeypushMiniGame	reply	0x0158E870	0x01b1cad0	Result|i32|0|0;PlayCount|u32|0|0
+19283	16800	5	EventSystem	StartKeypushMiniGame	StartKeypushMiniGame	reply	0x0158E870	0x01b1cad0	Result|i32|0|0;PlayCount|u32|0|0;ChallengeSeed|u64|0|0;ExpiresAt|u64|0|0;SequenceLength|u32|0|0
 19753	0	5	EventSystem	RequestAttendance	NONE	stateful_ack	none	none	NONE
 22126	0	5	EventSystem	RequestPeriodEventsReward	NONE	stateful_ack	none	none	NONE
 22716	0	5	EventSystem	AddEffectiveEvent	NONE	stateful_ack	none	none	NONE

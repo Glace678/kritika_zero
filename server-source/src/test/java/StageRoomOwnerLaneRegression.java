@@ -44,7 +44,51 @@ public final class StageRoomOwnerLaneRegression {
         .handler(new ChannelInboundHandlerAdapter()).connect(address).syncUninterruptibly().channel();
   }
 
+  private static void bindOwnerBossSector(Session owner) {
+    if (owner.characterId() <= 0) {
+      owner.characterId(1);
+    }
+    owner.playerSerial(1001);
+    owner.dungeonRunId("owner-lane-run");
+    owner.currentStage("OwnerLaneStage");
+    owner.combatSector("Sector01");
+    owner.combatBossSector(true);
+    try {
+      var dir = java.nio.file.Files.createTempDirectory("owner-lane-stage-");
+      try {
+        var dbDir = dir.resolve("Common/Database");
+        java.nio.file.Files.createDirectories(dbDir.resolve("Stage"));
+        java.nio.file.Files.writeString(
+            dbDir.resolve("Stage/OwnerLaneStage.xml"),
+            "<allm><Stage><item type=\"Apple::Sdb::StageInfo\">"
+                + "<Id value=\"OwnerLaneStage\"/><StageType value=\"Normal\"/>"
+                + "<StartingSectorId value=\"Sector01\"/><StartingPosition value=\"(0,0)\"/>"
+                + "<Level value=\"1\"/><Sectors><item type=\"Apple::Sdb::Sector\">"
+                + "<Id value=\"Sector01\"/><SectorPath value=\"/Test/S1\"/>"
+                + "<SectorCenterPosition value=\"(0,0,0)\"/><IsBossSector value=\"true\"/>"
+                + "</item></Sectors></item></Stage></allm>");
+        java.nio.file.Files.writeString(
+            dbDir.resolve("StageList.xml"),
+            "<allm><StageList><item type=\"resource\" value=\"/Database/Stage/OwnerLaneStage.xml\"/></StageList></allm>");
+        var catalog = org.jfzr.world.stage.UniversalStageCatalog.load(dir);
+        owner.stageRoom().waves().bind(owner, catalog, System.nanoTime());
+      } finally {
+        try (var walk = java.nio.file.Files.walk(dir)) {
+          walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+            try {
+              java.nio.file.Files.deleteIfExists(path);
+            } catch (Exception ignored) {
+            }
+          });
+        }
+      }
+    } catch (Exception failure) {
+      throw new AssertionError("Failed to bind minimal owner-lane catalog", failure);
+    }
+  }
+
   private static void oldRoom(Session owner, Channel observer) {
+    owner.channel().eventLoop().submit(() -> owner.characterId(1)).syncUninterruptibly();
     var room = owner.stageRoom();
     var combat = room.combat();
     var settled = new CountDownLatch(1);
@@ -52,7 +96,7 @@ public final class StageRoomOwnerLaneRegression {
     owner.channel().eventLoop().submit(() -> {
       room.runOnOwner(() -> {
         need(owner.channel().eventLoop().inEventLoop(), "start not inline on owner");
-        owner.combatBossSector(true);
+        bindOwnerBossSector(owner);
         combat.setBossSerial(505701);
         need(combat.onMonsterDeath(owner, 505701), "normal boss clear did not publish");
       });
@@ -119,13 +163,14 @@ public final class StageRoomOwnerLaneRegression {
     var ready = new CountDownLatch(1);
     var stale = new AtomicLong(Long.MIN_VALUE);
     var switchSector = owner.channel().eventLoop().submit(() -> {
-      owner.combatBossSector(true);
+      bindOwnerBossSector(owner);
       combat.setBossSerial(505701);
       need(combat.onMonsterDeath(owner, 505701), "first sector did not complete");
       firstSector.set(combat.settlementEpoch());
       ready.countDown();
       await(queued);
       combat.resetSectorClear();
+      bindOwnerBossSector(owner);
       combat.setBossSerial(505702);
       need(combat.onMonsterDeath(owner, 505702), "second sector did not complete");
     });

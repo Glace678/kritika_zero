@@ -64,7 +64,11 @@ public final class RolePartialNativeCodec {
   private static void schema(int schemaIndex, NativeWireCodec.Wire wire) {
     wire.string("AccountId");
     wire.string("PlayerId");
-    if (EMPTY_FIELDS.containsKey(schemaIndex)) {
+    if (schemaIndex == 8568) {
+      RolePlayerInfoNativeCodec.customHudOffsets(wire);
+      NativeItemCodec.empty(wire, "Tolerances", 52878);
+      NativeItemCodec.empty(wire, "ToleranceMaterials", 52878);
+    } else if (EMPTY_FIELDS.containsKey(schemaIndex)) {
       for (String text : EMPTY_FIELDS.get(schemaIndex)) {
         String[] split = text.split(":");
         NativeItemCodec.empty(wire, split[0], hash(split[1]));

@@ -5,6 +5,7 @@
 
 package org.jfzr.game;
 
+import java.util.List;
 import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.data.dao.QuestDao;
 import org.jfzr.data.dao.QuestRuntimeDao;
@@ -31,13 +32,7 @@ final class QuestMessages {
   void publishReward(Session clientSession, QuestRuntimeDao.Outcome inputOutcome) {
     ClassPromotionSync.publish(this.context, clientSession, inputOutcome.promotion());
 
-    for (RewardInventory.Removed removed : inputOutcome.removed()) {
-      byte[] after =
-          removed.after() == null
-              ? BackpackSender.buildDelete(removed.before(), removed.before().count())
-              : BackpackSender.buildDefinition(removed.after(), removed.after().count());
-      context.sendPacket(clientSession, new Packet(60812, after));
-    }
+    publishRemoved(clientSession, inputOutcome.removed());
 
     for (FeatureDb.InventoryChange inventoryChange : inputOutcome.items()) {
       context.sendPacket(
@@ -74,6 +69,16 @@ final class QuestMessages {
     }
 
     QuestAuxiliarySync.publish(this.context, clientSession);
+  }
+
+  void publishRemoved(Session clientSession, List<RewardInventory.Removed> removedItems) {
+    for (RewardInventory.Removed removed : removedItems) {
+      byte[] after =
+          removed.after() == null
+              ? BackpackSender.buildDelete(removed.before(), removed.before().count())
+              : BackpackSender.buildDefinition(removed.after(), removed.after().count());
+      context.sendPacket(clientSession, new Packet(60812, after));
+    }
   }
 
   void publishAcceptedState(

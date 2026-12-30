@@ -8,9 +8,16 @@ package org.jfzr.game;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.sql.Connection;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.WeakHashMap;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.MonsterLootDao;
+import org.jfzr.fairplay.FairPlayReportBridge;
+import org.jfzr.fairplay.Signal;
 import org.jfzr.feature.BackpackSender;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.protocol.GroundLootCodec;
@@ -28,45 +35,66 @@ import org.slf4j.LoggerFactory;
 
 public final class MonsterLootSync {
   private static final Logger log = LoggerFactory.getLogger(MonsterLootSync.class);
+  private static final double MAX_MONSTER_STEP_HORIZONTAL = 350.0;
+  private static final double MAX_MONSTER_STEP_VERTICAL = 250.0;
+  private static final double MAX_MONSTER_ANCHOR_DRIFT_HORIZONTAL = 1200.0;
+  private static final double MAX_MONSTER_ANCHOR_DRIFT_VERTICAL = 300.0;
+  private static final double MAX_PLAYER_BURST_HORIZONTAL = 450.0;
+  private static final double MAX_PLAYER_SPEED_HORIZONTAL = 1280.0;
+  private static final double MAX_PLAYER_BURST_VERTICAL = 300.0;
+  private static final double MAX_PLAYER_SPEED_VERTICAL = 600.0;
+  private static final double MAX_MOTION_DT_SECONDS = 2.0;
+
+  private static final Map<Session, SessionGuard> GUARDS =
+      Collections.synchronizedMap(new WeakHashMap<>());
+
+  private static final class SessionGuard {
+    int characterId;
+    String runId;
+    String sectorId;
+    final Map<Integer, float[]> spawnAnchors = new HashMap<>();
+    float[] lastPlayerPos;
+    long lastPlayerMs;
+  }
 
   private MonsterLootSync() {}
 
   public static void notePosition(Session clientSession, Packet packet) {
-    if (clientSession != null
-        && !clientSession.villageEntry()
-        && LootPositionCodec.supports(packet.opcode())) {
-      try {
-        for (LootPositionCodec.Position currentPosition :
-            LootPositionCodec.read(packet.opcode(), packet.body())) {
-          if (clientSession.questNpcId(currentPosition.serial()) != null) {
-            clientSession.lootPosition(currentPosition.serial(), currentPosition.vector());
-          }
+    if (clientSession == null || clientSession.villageEntry()
+        || packet == null || !LootPositionCodec.supports(packet.opcode())) {
+      return;
+    }
+    SessionGuard guard = guardFor(clientSession);
+    long nowMs = System.currentTimeMillis();
+    seedPlayerBaselineIfMissing(guard, clientSession, nowMs);
+    try {
+      for (LootPositionCodec.Position current : LootPositionCodec.read(packet.opcode(), packet.body())) {
+        if (clientSession.playerSerial() > 0 && current.serial() == clientSession.playerSerial()) {
+          observePlayerPosition(guard, clientSession, current.vector(), nowMs);
+        } else if (clientSession.questNpcId(current.serial()) != null) {
+          observeMonsterPosition(guard, clientSession, current.serial(), current.vector());
         }
-      } catch (IllegalArgumentException illegalArgumentException) {
-        log.warn(
-                "[loot-position] Ignored invalid native report op={} length={}: {}",
-                new Object[] {
-                  Integer.toHexString(packet.opcode()),
-                  packet.bodyLength(),
-                  illegalArgumentException.getMessage()
-                });
       }
+    } catch (IllegalArgumentException ex) {
+      log.warn("[loot-position] Ignored invalid native report op={} length={}: {}",
+          Integer.toHexString(packet.opcode()), packet.bodyLength(), ex.getMessage());
     }
   }
 
   public static void noteSpawn(GameContext gameContext, Session clientSession, Packet packet) {
-    if (clientSession != null
-        && !clientSession.villageEntry()
-        && (packet.opcode() == 63236 || packet.opcode() == 27988)) {
-      try {
-        if (packet.opcode() == 27988) {
-          noteWaveLootPosition(gameContext, clientSession, packet);
-        } else {
-          notePopLootPosition(gameContext, clientSession, packet);
-        }
-      } catch (Exception failure) {
-        log.warn("[loot] Missing actor geometry serial/scene: {}", failure.toString());
+    if (clientSession == null || clientSession.villageEntry()
+        || packet == null || (packet.opcode() != 63236 && packet.opcode() != 27988)) {
+      return;
+    }
+    seedPlayerBaselineIfMissing(guardFor(clientSession), clientSession, System.currentTimeMillis());
+    try {
+      if (packet.opcode() == 27988) {
+        noteWaveLootPosition(gameContext, clientSession, packet);
+      } else {
+        notePopLootPosition(gameContext, clientSession, packet);
       }
+    } catch (Exception failure) {
+      log.warn("[loot] Missing actor geometry serial/scene: {}", failure.toString());
     }
   }
 
@@ -95,101 +123,60 @@ public final class MonsterLootSync {
   private static void noteWaveLootPosition(
       GameContext gameContext, Session clientSession, Packet packet) throws Exception {
     PacketReader packetReader = new PacketReader(packet.body());
-
     for (int index = 0; index < 4; index++) {
       QuestCodec.readString(packetReader);
     }
-
-    int currentPosition = packetReader.position();
+    int pos = packetReader.position();
     ByteBuffer buffer = ByteBuffer.wrap(packet.body()).order(ByteOrder.LITTLE_ENDIAN);
-    clientSession.lootPosition(
-        buffer.getInt(currentPosition),
-        new float[] {
-          buffer.getFloat(currentPosition + 52),
-          height(gameContext, clientSession),
-          buffer.getFloat(currentPosition + 56)
-        });
+    recordSpawnAnchor(clientSession, buffer.getInt(pos),
+        new float[] {buffer.getFloat(pos + 52), height(gameContext, clientSession), buffer.getFloat(pos + 56)});
   }
 
   private static void notePopLootPosition(
       GameContext gameContext, Session clientSession, Packet packet) throws Exception {
-    PacketReader currentPacketReader = new PacketReader(packet.body());
-    int u32 = (int) currentPacketReader.u32();
-    int currentU32 = (int) currentPacketReader.u32();
-
+    PacketReader reader = new PacketReader(packet.body());
+    int ordinal = (int) reader.u32();
+    int serial = (int) reader.u32();
     try (Connection connection = gameContext.database().open()) {
-      List<SdbSectorReader.Pop> popList =
-          SdbSectorReader.popInfos(
-              connection,
-              SdbSectorReader.sectorRowId(
-                  connection, clientSession.currentStage(), clientSession.combatSector()));
-      SdbSectorReader.Pop pop =
-          popList.stream().filter(inputPop -> inputPop.ordinal() == u32).findFirst().orElse(null);
+      long sectorRow = SdbSectorReader.sectorRowId(
+          connection, clientSession.currentStage(), clientSession.combatSector());
+      SdbSectorReader.Pop pop = SdbSectorReader.popInfos(connection, sectorRow).stream()
+          .filter(inputPop -> inputPop.ordinal() == ordinal).findFirst().orElse(null);
       String text = pop == null ? null : pop.position();
       if (text == null) {
-        SdbSectorReader.WaveEntry waveEntry =
-            SdbSectorReader.waveGroups(
-                    connection, clientSession.currentStage(), clientSession.combatSector())
-                .stream()
-                .flatMap(waveGroup -> waveGroup.entries().stream())
-                .filter(inputWaveEntry -> inputWaveEntry.registryIndex() == u32)
-                .findFirst()
-                .orElse(null);
+        SdbSectorReader.WaveEntry waveEntry = SdbSectorReader
+            .waveGroups(connection, clientSession.currentStage(), clientSession.combatSector())
+            .stream().flatMap(group -> group.entries().stream())
+            .filter(entry -> entry.registryIndex() == ordinal).findFirst().orElse(null);
         if (waveEntry == null) {
           return;
         }
-
         text = waveEntry.position();
-        clientSession.questNpc(currentU32, waveEntry.npcId());
+        clientSession.questNpc(serial, waveEntry.npcId());
       }
-
       double[] amounts = SdbSectorReader.parseVec(text);
       if (amounts != null && amounts.length == 2) {
-        clientSession.lootPosition(
-            currentU32,
-            new float[] {
-              (float) amounts[0], height(gameContext, clientSession), (float) amounts[1]
-            });
+        recordSpawnAnchor(clientSession, serial,
+            new float[] {(float) amounts[0], height(gameContext, clientSession), (float) amounts[1]});
       }
-
-      return;
     }
   }
 
-  private static void publishLootDeath(
-      GameContext gameContext,
-      Session clientSession,
-      MonsterLootDao monsterLootDao,
-      int number,
-      String questNpcId,
-      float[] floatArray) {
+  private static void publishLootDeath(GameContext gameContext, Session clientSession,
+      MonsterLootDao monsterLootDao, int number, String questNpcId, float[] floatArray) {
     try {
-      List currentEntries =
-          monsterLootDao.death(
-              (long) clientSession.characterId(),
-              clientSession.dungeonRunId(),
-              clientSession.currentStage(),
-              gameContext.stageLicenses().difficulty(clientSession.dungeonDifficulty()),
-              clientSession.combatSector(),
-              number,
-              questNpcId,
-              floatArray[0],
-              floatArray[1],
-              floatArray[2]);
+      List currentEntries = monsterLootDao.death((long) clientSession.characterId(),
+          clientSession.dungeonRunId(), clientSession.currentStage(),
+          gameContext.stageLicenses().difficulty(clientSession.dungeonDifficulty()),
+          clientSession.combatSector(), number, questNpcId,
+          floatArray[0], floatArray[1], floatArray[2]);
       emit(gameContext, clientSession, currentEntries);
-      log.info(
-              "[loot] CN death run={} sector={} npc={} serial={} drops={}",
-              new Object[] {
-                clientSession.dungeonRunId(),
-                clientSession.combatSector(),
-                questNpcId,
-                number,
-                currentEntries.size()
-              });
+      log.info("[loot] CN death run={} sector={} npc={} serial={} drops={}",
+          clientSession.dungeonRunId(), clientSession.combatSector(),
+          questNpcId, number, currentEntries.size());
     } catch (Exception failure) {
-      log.error(
-              "[loot] CN drop configuration failed stage={} npc={}",
-              new Object[] {clientSession.currentStage(), questNpcId, failure});
+      log.error("[loot] CN drop configuration failed stage={} npc={}",
+          clientSession.currentStage(), questNpcId, failure);
       gameContext.sendPacket(
           clientSession, new Packet(3695, RoleListBuilder.wstr("当前怪物掉落配置不完整，请联系管理员核对中国版掉落表")));
     }
@@ -283,8 +270,14 @@ public final class MonsterLootSync {
       return;
     }
     float[] position = clientSession.scenePosition();
-    if (!hasValidScenePosition(position)) {
+    if (!FairPlayReportBridge.isWithinBounds(position)) {
       log.warn("[loot] pickup rejected invalid scene position character={} serial={}", owner, number);
+      rejectPickup(gameContext, clientSession, number, 2);
+      return;
+    }
+    SessionGuard guard = guardFor(clientSession);
+    long nowMs = System.currentTimeMillis();
+    if (!isPickupMotionAuthorized(guard, clientSession, owner, number, position, nowMs)) {
       rejectPickup(gameContext, clientSession, number, 2);
       return;
     }
@@ -296,59 +289,181 @@ public final class MonsterLootSync {
               position[0], position[1], position[2]);
     } catch (IllegalStateException failure) {
       log.warn("[loot] pickup failed character={} serial={} cause={}",
-          new Object[] {clientSession.characterId(), number, failure.getMessage()});
+          clientSession.characterId(), number, failure.getMessage());
       rejectPickup(gameContext, clientSession, number, 2);
       return;
     }
 
+    if (claim.result() == 0) {
+      synchronized (guard) {
+        guard.lastPlayerPos = position.clone();
+        guard.lastPlayerMs = nowMs;
+      }
+    }
     publishPickupResult(gameContext, quests, clientSession, owner, number, claim);
   }
 
-  private static boolean hasValidScenePosition(float[] position) {
-    return position != null
-        && position.length >= 3
-        && Float.isFinite(position[0])
-        && Float.isFinite(position[1])
-        && Float.isFinite(position[2]);
+  private static SessionGuard guardFor(Session session) {
+    SessionGuard guard = GUARDS.computeIfAbsent(session, ignored -> new SessionGuard());
+    int characterId = session.characterId();
+    String runId = session.dungeonRunId();
+    String sectorId = session.combatSector();
+    synchronized (guard) {
+      if (guard.characterId != characterId || !Objects.equals(guard.runId, runId)
+          || !Objects.equals(guard.sectorId, sectorId)) {
+        guard.characterId = characterId;
+        guard.runId = runId;
+        guard.sectorId = sectorId;
+        guard.spawnAnchors.clear();
+        guard.lastPlayerPos = null;
+        guard.lastPlayerMs = 0L;
+      }
+    }
+    return guard;
+  }
+
+  private static void recordSpawnAnchor(Session session, int serial, float[] position) {
+    if (!FairPlayReportBridge.isWithinBounds(position)) {
+      log.warn("[loot-position] Ignored invalid spawn anchor serial={} char={}",
+          serial, session.characterId());
+      return;
+    }
+    SessionGuard guard = guardFor(session);
+    synchronized (guard) {
+      guard.spawnAnchors.put(serial, position.clone());
+    }
+    session.lootPosition(serial, position);
+  }
+
+  private static void seedPlayerBaselineIfMissing(SessionGuard guard, Session session, long nowMs) {
+    float[] current = session.scenePosition();
+    if (!FairPlayReportBridge.isWithinBounds(current) || hasMovementViolation(session)) {
+      return;
+    }
+    synchronized (guard) {
+      if (guard.lastPlayerPos == null) {
+        guard.lastPlayerPos = current.clone();
+        guard.lastPlayerMs = nowMs;
+      }
+    }
+  }
+
+  private static void observePlayerPosition(
+      SessionGuard guard, Session session, float[] candidate, long nowMs) {
+    if (!FairPlayReportBridge.isWithinBounds(candidate) || hasMovementViolation(session)) {
+      return;
+    }
+    synchronized (guard) {
+      if (guard.lastPlayerPos != null
+          && !isPlayerStepPlausible(guard.lastPlayerPos, guard.lastPlayerMs, candidate, nowMs)) {
+        log.warn("[loot-position] Rejected player teleport observation char={} dist={}",
+            session.characterId(), planarDistance(guard.lastPlayerPos, candidate));
+        return;
+      }
+      guard.lastPlayerPos = candidate.clone();
+      guard.lastPlayerMs = nowMs;
+    }
+  }
+
+  private static void observeMonsterPosition(
+      SessionGuard guard, Session session, int serial, float[] candidate) {
+    if (!FairPlayReportBridge.isWithinBounds(candidate)) {
+      log.warn("[loot-position] Rejected non-finite/out-of-bounds monster position serial={}", serial);
+      return;
+    }
+    float[] previous = session.lootPosition(serial);
+    float[] anchor;
+    synchronized (guard) {
+      anchor = guard.spawnAnchors.get(serial);
+      if (anchor == null && FairPlayReportBridge.isWithinBounds(previous)) {
+        anchor = previous.clone();
+        guard.spawnAnchors.put(serial, anchor);
+      }
+    }
+    if (anchor == null) {
+      log.warn("[loot-position] Rejected unanchored monster position serial={} char={}",
+          serial, session.characterId());
+      return;
+    }
+    float[] base = FairPlayReportBridge.isWithinBounds(previous) ? previous : anchor;
+    double stepH = planarDistance(base, candidate);
+    double stepV = Math.abs((double) candidate[1] - base[1]);
+    double driftH = planarDistance(anchor, candidate);
+    double driftV = Math.abs((double) candidate[1] - anchor[1]);
+    if (stepH > MAX_MONSTER_STEP_HORIZONTAL || stepV > MAX_MONSTER_STEP_VERTICAL
+        || driftH > MAX_MONSTER_ANCHOR_DRIFT_HORIZONTAL || driftV > MAX_MONSTER_ANCHOR_DRIFT_VERTICAL) {
+      log.warn("[loot-position] Rejected abnormal monster move serial={} stepH={} stepV={} driftH={} driftV={}",
+          serial, stepH, stepV, driftH, driftV);
+      return;
+    }
+    session.lootPosition(serial, candidate);
+  }
+
+  private static boolean isPickupMotionAuthorized(
+      SessionGuard guard, Session session, int owner, int serial, float[] position, long nowMs) {
+    if (hasMovementViolation(session)) {
+      log.warn("[loot] pickup rejected fairplay movement violation character={} serial={} signal={}",
+          owner, serial, FairPlayReportBridge.lastSignal(session).kind());
+      return false;
+    }
+    synchronized (guard) {
+      if (guard.lastPlayerPos != null
+          && !isPlayerStepPlausible(guard.lastPlayerPos, guard.lastPlayerMs, position, nowMs)) {
+        log.warn("[loot] pickup rejected teleport displacement character={} serial={} dist={}",
+            owner, serial, planarDistance(guard.lastPlayerPos, position));
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean hasMovementViolation(Session session) {
+    Signal signal = FairPlayReportBridge.lastSignal(session);
+    if (signal == null || signal.allowedEvent()) {
+      return false;
+    }
+    Signal.Kind kind = signal.kind();
+    return kind == Signal.Kind.DISCONTINUITY || kind == Signal.Kind.SPEED
+        || kind == Signal.Kind.GEOMETRY || kind == Signal.Kind.FLIGHT;
+  }
+
+  private static boolean isPlayerStepPlausible(
+      float[] previous, long previousMs, float[] current, long nowMs) {
+    double dtSec = Math.min(MAX_MOTION_DT_SECONDS, Math.max(0.0, (nowMs - previousMs) / 1000.0));
+    double maxHorizontal = MAX_PLAYER_BURST_HORIZONTAL + MAX_PLAYER_SPEED_HORIZONTAL * dtSec;
+    double maxVertical = MAX_PLAYER_BURST_VERTICAL + MAX_PLAYER_SPEED_VERTICAL * dtSec;
+    double horizontal = planarDistance(previous, current);
+    double vertical = Math.abs((double) current[1] - previous[1]);
+    return Double.isFinite(horizontal) && Double.isFinite(vertical)
+        && horizontal <= maxHorizontal && vertical <= maxVertical;
+  }
+
+  private static double planarDistance(float[] a, float[] b) {
+    return Math.hypot((double) b[0] - a[0], (double) b[2] - a[2]);
   }
 
   private static void rejectPickup(GameContext gameContext, Session clientSession, int number, int code) {
     gameContext.sendPacket(clientSession, new Packet(51373, GroundLootCodec.result(number, code)));
   }
 
-  private static void publishPickupResult(
-      GameContext gameContext,
-      QuestSync quests,
-      Session clientSession,
-      int owner,
-      int number,
-      MonsterLootDao.Claim claim) {
+  private static void publishPickupResult(GameContext gameContext, QuestSync quests,
+      Session clientSession, int owner, int number, MonsterLootDao.Claim claim) {
     for (FeatureDb.InventoryChange inventoryChange : claim.changes()) {
-      gameContext.sendPacket(
-          clientSession, new Packet(60812, BackpackSender.buildAcquired(inventoryChange)));
+      gameContext.sendPacket(clientSession, new Packet(60812, BackpackSender.buildAcquired(inventoryChange)));
     }
-
     if (claim.afterGold() != claim.beforeGold()) {
       CharacterDao.Character currentCharacter =
           gameContext.characters().findById((long) clientSession.characterId());
-      gameContext.sendRaw(
-          clientSession,
-          new Packet(
-              9317,
-              ProgressionSync.playerInfo(
-                  currentCharacter.name(), 3, claim.afterGold(), claim.beforeGold(), 1)));
+      gameContext.sendRaw(clientSession, new Packet(9317, ProgressionSync.playerInfo(
+          currentCharacter.name(), 3, claim.afterGold(), claim.beforeGold(), 1)));
     }
-
-    gameContext.sendPacket(
-        clientSession, new Packet(51373, GroundLootCodec.result(number, claim.result())));
+    gameContext.sendPacket(clientSession, new Packet(51373, GroundLootCodec.result(number, claim.result())));
     if (claim.result() == 0) {
       gameContext.sendPacket(clientSession, new Packet(63424, GroundLootCodec.remove(number)));
       quests.publishCommittedQuestChanges(clientSession, owner, claim.changedQuests());
     }
-
-    log.info(
-        "[loot] pickup character={} serial={} result={} replay={}",
-        new Object[] {clientSession.characterId(), number, claim.result(), claim.replay()});
+    log.info("[loot] pickup character={} serial={} result={} replay={}",
+        clientSession.characterId(), number, claim.result(), claim.replay());
   }
 
   private static float height(GameContext context, Session session) throws java.sql.SQLException {

@@ -6,11 +6,27 @@ package org.jfzr.feature;
 
 import static org.jfzr.feature.Phase9Endgame.*;
 
+import java.nio.charset.StandardCharsets;
 import java.sql.*;
 import java.util.*;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.economy.MailService;
+import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.TradeModels.EscrowedItemSpec;
+import org.jfzr.util.InventoryTabIndex;
 
 final class Phase9MarketActivities {
+  static final long ONLINE_IDEMPOTENCY_BUCKET_SECONDS = 5L;
+  private static final String MARKET_MAIL_SENDER = "拍卖行";
+  private static final String MARKET_MAIL_KIND = "AUCTION";
+  private static final String BUY_MAIL_TITLE = "市场购买到货";
+  private static final String BUY_MAIL_CONTENT =
+      "背包已满，您在市场购买的物品已通过系统邮件寄出，请及时查收。";
+
+  private record MailItemMeta(
+      long rowId, String grade, double durability, int maxStack, int tab) {}
+
   private Phase9MarketActivities() {}
 
   /** A deterministic 30-minute bot auction. Only validated existing ItemInfo rows can be listed. */
@@ -82,46 +98,277 @@ final class Phase9MarketActivities {
         });
   }
 
+  static UUID deterministicNonce(long charId, long oid, int qty, long nowSec) {
+    long bucket = Math.max(0L, nowSec) / ONLINE_IDEMPOTENCY_BUCKET_SECONDS;
+    String key = "p9:market:buy:" + charId + ":" + oid + ":" + qty + ":" + bucket;
+    return UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8));
+  }
+
+  static void buyOnline(Phase9Endgame ctx, long id, int n) throws Exception {
+    Phase9Endgame.require(ctx != null && id > 0 && n >= 1 && n <= 12);
+    buy(ctx, id, n, deterministicNonce(ctx.who, id, n, ctx.now()));
+  }
+
   static void buy(Phase9Endgame ctx, long id, int n, UUID nonce) throws Exception {
     Phase9Endgame.require(id > 0 && n >= 1 && n <= 12 && nonce != null);
     ctx.write(
         connection -> {
-          long epoch = Math.max(0L, ctx.now()) / 1800L;
-          try (var findP =
-              connection.prepareStatement(
-                  "SELECT item,price FROM p9_market WHERE oid=? AND epoch=? AND stock>=?")) {
-            findP.setLong(1, id);
-            findP.setLong(2, epoch);
-            findP.setInt(3, n);
-            try (var row = findP.executeQuery()) {
-              Phase9Endgame.require(row.next());
-              long unitPrice = row.getLong(2);
-              Phase9Endgame.require(unitPrice > 0 && unitPrice <= Integer.MAX_VALUE / n);
-              long price = unitPrice * n;
-              String item = row.getString(1);
-              Phase9Endgame.require(
-                  exec(
-                          connection,
-                          "INSERT OR IGNORE INTO p9_orders VALUES(?,?,?,?)",
-                          ctx.who,
-                          nonce.toString(),
-                          id,
-                          n)
-                      == 1);
-              Phase9Endgame.require(
-                  exec(
-                          connection,
-                          "UPDATE p9_market SET stock=stock-? WHERE oid=? AND stock>=?",
-                          n,
-                          id,
-                          n)
-                      == 1);
-              ctx.gold(connection, -price);
-              ctx.credit(connection, item, n);
-            }
-          }
+          Phase9Endgame.require(
+              exec(
+                      connection,
+                      "INSERT OR IGNORE INTO p9_orders VALUES(?,?,?,?)",
+                      ctx.who,
+                      nonce.toString(),
+                      id,
+                      n)
+                  == 1);
+          Offer offer = loadActiveOffer(connection, id, Math.max(0L, ctx.now()) / 1800L, n);
+          long unitPrice = offer.price();
+          Phase9Endgame.require(unitPrice > 0 && unitPrice <= Integer.MAX_VALUE / n);
+          long price = Math.multiplyExact(unitPrice, (long) n);
+          Phase9Endgame.require(price > 0 && price <= Integer.MAX_VALUE);
+          Phase9Endgame.require(
+              exec(
+                      connection,
+                      "UPDATE p9_market SET stock=stock-? WHERE oid=? AND stock>=?",
+                      n,
+                      id,
+                      n)
+                  == 1);
+          ctx.gold(connection, -price);
+          deliverPurchasedItem(
+              connection,
+              ctx.who,
+              "market:buy:" + id + ":" + nonce,
+              offer.item(),
+              n,
+              BUY_MAIL_TITLE,
+              BUY_MAIL_CONTENT);
           return true;
         });
+  }
+
+  /** 在线 0x3356 原子购买兼容入口。 */
+  static void buyDirect(Phase9Endgame ctx, long id, int n, UUID nonce) throws Exception {
+    buy(ctx, id, n, nonce);
+  }
+
+  /** 在当前事务内直接入包；背包满或超过持有上限时抛出受控异常触发外层事务回滚。 */
+  static void giveDirect(Connection connection, long owner, String item, int n) throws Exception {
+    try {
+      RewardInventory.give(connection, owner, item, n);
+    } catch (RewardInventory.Full full) {
+      throw new P12WaveStateDao.BusinessRejectionException(full.getMessage());
+    }
+  }
+
+  private static Offer loadActiveOffer(Connection connection, long id, long epoch, int n)
+      throws SQLException {
+    try (var findP =
+        connection.prepareStatement(
+            "SELECT item,price,stock FROM p9_market WHERE oid=? AND epoch=? AND stock>=?")) {
+      findP.setLong(1, id);
+      findP.setLong(2, epoch);
+      findP.setInt(3, n);
+      try (var row = findP.executeQuery()) {
+        Phase9Endgame.require(row.next());
+        String item = row.getString(1);
+        Phase9Endgame.require(item != null && !item.isBlank());
+        return new Offer(id, item, row.getLong(2), row.getInt(3));
+      }
+    }
+  }
+
+  static void deliverPurchasedItem(
+      Connection connection,
+      long owner,
+      String sourceKey,
+      String item,
+      int n,
+      String mailTitle,
+      String mailContent)
+      throws Exception {
+    Phase9Endgame.require(owner > 0 && item != null && !item.isBlank() && n > 0);
+    if (hasRewardInventorySchema(connection)) {
+      if (!tryGiveRewardInventory(connection, owner, item, n)) {
+        deliverItemByMail(connection, owner, sourceKey, item, n, mailTitle, mailContent);
+      }
+      return;
+    }
+    if (TradeModels.tableExists(connection, "character_inventory")) {
+      if (!tryGiveBridgeInventory(connection, owner, item, n)) {
+        deliverItemByMail(connection, owner, sourceKey, item, n, mailTitle, mailContent);
+      }
+      return;
+    }
+    deliverItemByMail(connection, owner, sourceKey, item, n, mailTitle, mailContent);
+  }
+
+  private static boolean tryGiveRewardInventory(
+      Connection connection, long owner, String item, int n) throws Exception {
+    Savepoint sp = connection.setSavepoint("p9_mkt_inv");
+    try {
+      RewardInventory.give(connection, owner, item, n);
+      connection.releaseSavepoint(sp);
+      return true;
+    } catch (RewardInventory.Full full) {
+      connection.rollback(sp);
+      connection.releaseSavepoint(sp);
+      return false;
+    }
+  }
+
+  private static boolean tryGiveBridgeInventory(
+      Connection connection, long owner, String item, int n) throws Exception {
+    Savepoint sp = connection.setSavepoint("p9_mkt_bridge");
+    try {
+      HomesteadInventoryBridge.grantItem(connection, owner, item, defaultTabCode(item), "LOW", n);
+      connection.releaseSavepoint(sp);
+      return true;
+    } catch (IllegalArgumentException full) {
+      if (full.getMessage() == null || !full.getMessage().startsWith("INVENTORY_FULL")) {
+        throw full;
+      }
+      connection.rollback(sp);
+      connection.releaseSavepoint(sp);
+      return false;
+    }
+  }
+
+  private static void deliverItemByMail(
+      Connection connection,
+      long owner,
+      String sourceKey,
+      String item,
+      int n,
+      String mailTitle,
+      String mailContent)
+      throws SQLException {
+    Phase9Endgame.require(TradeModels.tableExists(connection, "track2_mail"));
+    ensureMailDeliveryTable(connection);
+    MailItemMeta meta = readMailItemMeta(connection, item);
+    int remaining = n;
+    int part = 0;
+    while (remaining > 0) {
+      int chunk = Math.min(remaining, meta.maxStack());
+      long uid = TradeModels.allocateSplitUid(connection);
+      EscrowedItemSpec spec =
+          new EscrowedItemSpec(
+              uid,
+              uid,
+              item,
+              meta.rowId(),
+              meta.grade(),
+              meta.durability(),
+              chunk,
+              0,
+              null,
+              meta.tab(),
+              0);
+      String key = part == 0 ? sourceKey : sourceKey + ":" + part;
+      MailService.deliverEscrowedItem(
+          connection,
+          owner,
+          key,
+          mailTitle,
+          mailContent,
+          0,
+          0L,
+          0L,
+          MARKET_MAIL_SENDER,
+          MARKET_MAIL_KIND,
+          spec);
+      remaining -= chunk;
+      part++;
+    }
+  }
+
+  private static void ensureMailDeliveryTable(Connection connection) throws SQLException {
+    try (Statement st = connection.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p4_mail_delivery("
+              + "owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+              + "source_key TEXT NOT NULL,"
+              + "mail_id INTEGER NOT NULL UNIQUE REFERENCES track2_mail(id) ON DELETE CASCADE,"
+              + "PRIMARY KEY(owner,source_key))");
+    }
+  }
+
+  private static boolean hasRewardInventorySchema(Connection connection) throws SQLException {
+    return TradeModels.tableExists(connection, "character_inventory")
+        && TradeModels.tableExists(connection, "inventory_tab_map")
+        && TradeModels.tableExists(connection, "ItemInfo")
+        && TradeModels.columnExists(connection, "character_inventory", "slot_key")
+        && TradeModels.columnExists(connection, "character_inventory", "item_serial")
+        && TradeModels.columnExists(connection, "ItemInfo", "row_id")
+        && TradeModels.columnExists(connection, "ItemInfo", "InventoryTab")
+        && TradeModels.columnExists(connection, "ItemInfo", "MaxStackCount")
+        && TradeModels.columnExists(connection, "ItemInfo", "MaxPossessionLimit")
+        && TradeModels.columnExists(connection, "ItemInfo", "Grade")
+        && TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_MaxDurability");
+  }
+
+  private static MailItemMeta readMailItemMeta(Connection connection, String item)
+      throws SQLException {
+    String tabCode = defaultTabCode(item);
+    int fallbackTab = HomesteadInventoryBridge.resolveTabValue(connection, tabCode);
+    if (!TradeModels.tableExists(connection, "ItemInfo")) {
+      return new MailItemMeta(0L, "LOW", 0.0, 9999, fallbackTab);
+    }
+    try (PreparedStatement ps = connection.prepareStatement(mailItemMetaQuery(connection))) {
+      ps.setString(1, item);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return new MailItemMeta(0L, "LOW", 0.0, 9999, fallbackTab);
+        }
+        String rawGrade = rs.getString(2);
+        String grade = rawGrade == null || rawGrade.isBlank() ? "LOW" : rawGrade;
+        int maxStack = Math.max(1, rs.getInt(4));
+        String rawTab = rs.getString(5);
+        String resolvedCode = rawTab == null || rawTab.isBlank() ? tabCode : rawTab;
+        int tab = HomesteadInventoryBridge.resolveTabValue(connection, resolvedCode);
+        if (tab < 0) {
+          tab = InventoryTabIndex.of(tabCode);
+        }
+        return new MailItemMeta(rs.getLong(1), grade, rs.getDouble(3), maxStack, tab);
+      }
+    }
+  }
+
+  private static String mailItemMetaQuery(Connection connection) throws SQLException {
+    String rowExpr = TradeModels.columnExists(connection, "ItemInfo", "row_id") ? "row_id" : "0";
+    String gradeExpr = TradeModels.columnExists(connection, "ItemInfo", "Grade") ? "Grade" : "'LOW'";
+    String durExpr =
+        TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_MaxDurability")
+            ? "EquipInfo_MaxDurability"
+            : "0.0";
+    String stackExpr =
+        TradeModels.columnExists(connection, "ItemInfo", "MaxStackCount")
+            ? "MaxStackCount"
+            : "9999";
+    String tabExpr =
+        TradeModels.columnExists(connection, "ItemInfo", "InventoryTab") ? "InventoryTab" : "''";
+    return "SELECT "
+        + rowExpr
+        + ","
+        + gradeExpr
+        + ","
+        + durExpr
+        + ","
+        + stackExpr
+        + ","
+        + tabExpr
+        + " FROM ItemInfo WHERE Id=? LIMIT 1";
+  }
+
+  private static String defaultTabCode(String item) {
+    if (item.startsWith("Avatar_")) {
+      return "AVATAR_TAB";
+    }
+    if (item.startsWith("Material_")) {
+      return "MATERIAL_TAB";
+    }
+    return "CONSUME_TAB";
   }
 
   /** Transfer from offline escrow only through the normal full-bag/ownership-aware grant. */

@@ -209,6 +209,10 @@ public final class P12WaveStateDao {
     return WaveCharacterState.getPreference(this, characterId, prefKey, fallback);
   }
 
+  public String getPreferenceReadOnly(int characterId, String prefKey, String fallback) {
+    return WaveCharacterState.getPreferenceReadOnly(this, characterId, prefKey, fallback);
+  }
+
   public int grantEntitlement(
       int characterId, String productKey, int quantityDelta, long expiresAt) {
     return WaveCharacterState.grantEntitlement(
@@ -286,29 +290,6 @@ public final class P12WaveStateDao {
 
   public boolean updateCashExchangeStatus(long orderId, int characterId, String newStatus) {
     return WaveMarketOrders.updateCashExchangeStatus(this, orderId, characterId, newStatus);
-  }
-
-  /**
-   * Atomically transitions a LISTED exchange order to MATCHED regardless of buyer characterId.
-   *
-   * @return {@code 1} if matched, {@code -1} if the order exists but is no longer LISTED, or
-   *     {@code 0} if no row exists with {@code orderId}.
-   */
-  public int tryMatchExistingCashExchangeOrder(long orderId) {
-    return WaveMarketOrders.tryMatchExistingCashExchangeOrder(this, orderId);
-  }
-
-  /** Atomically transitions a LISTED exchange order to MATCHED regardless of buyer characterId. */
-  public CashExchangeOrderRow matchCashExchangeOrder(long orderId) {
-    return WaveMarketOrders.matchCashExchangeOrder(this, orderId);
-  }
-
-  public long insertBettingTicket(int characterId, int roundId, int optionId, long stake) {
-    return WaveMarketOrders.insertBettingTicket(this, characterId, roundId, optionId, stake);
-  }
-
-  public long insertLuckyNumbers(int characterId, int roundId, String numbersCsv) {
-    return WaveMarketOrders.insertLuckyNumbers(this, characterId, roundId, numbersCsv);
   }
 
   public void upsertTradeEscrow(

@@ -9,7 +9,6 @@ import static org.jfzr.economy.EquipmentIdentificationValues.SOURCE;
 import java.nio.file.Path;
 import java.sql.*;
 import java.util.*;
-import org.jfzr.economy.zenith.ReforgeCatalystJournal;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -40,6 +39,20 @@ public final class RepairAndOptionService {
       String worn,
       Map<String, Double> rolls,
       List<RewardInventory.Removed> consumed) {}
+
+  public record ReidentifyModifiers(
+      String protectorItemId, String evaluationItemId, Map<Integer, String> changeOptions) {}
+
+  public record PendingReidentify(
+      long wallet,
+      long instance,
+      String worn,
+      Map<String, Double> candidateOptions,
+      List<Integer> lockedIndices,
+      List<RewardInventory.Removed> consumed) {}
+
+  public record PendingConfirm(
+      long instance, String worn, boolean confirmed, Map<String, Double> appliedOptions) {}
 
   private final Database db;
   private final SalvageFormulas prices;
@@ -111,8 +124,15 @@ public final class RepairAndOptionService {
         rows.getString(8));
   }
 
+  private static String expireFilter(Connection connection) throws SQLException {
+    return TradeModels.columnExists(connection, "character_inventory", "expire_time")
+        ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
+        : "";
+  }
+
   private static Gear one(Connection connection, long owner, long instance) throws SQLException {
-    try (var statement = connection.prepareStatement(GEAR + " AND v.id=?")) {
+    try (var statement =
+        connection.prepareStatement(GEAR + expireFilter(connection) + " AND v.id=?")) {
       statement.setLong(1, owner);
       statement.setLong(2, instance);
       try (var rows = statement.executeQuery()) {
@@ -226,7 +246,7 @@ public final class RepairAndOptionService {
         ? " AND CAST(i.EquipInfo_MaxDurability AS REAL)>0 ORDER BY v.id"
         : " AND e.slot IS NOT NULL AND CAST(i.EquipInfo_MaxDurability AS REAL)>0 ORDER BY v.id";
     var items = new ArrayList<Gear>();
-    try (var statement = connection.prepareStatement(GEAR + filter)) {
+    try (var statement = connection.prepareStatement(GEAR + expireFilter(connection) + filter)) {
       statement.setLong(1, owner);
       try (var rows = statement.executeQuery()) {
         while (rows.next()) {
@@ -247,11 +267,20 @@ public final class RepairAndOptionService {
 
   public Identification identify(long owner, long instance, Long catalyst, long seed)
       throws Exception {
-    return identify(owner, instance, null, null, catalyst, seed, false);
+    return identify(owner, instance, null, null, catalyst, null, seed, false);
   }
 
-  public Identification reassignNative(long owner, long instance, long catalyst, long seed) throws Exception {
-    return identify(owner, instance, null, null, catalyst, seed, true);
+  public Identification identify(long owner, long instance, String catalystItemId, long seed)
+      throws Exception {
+    if (catalystItemId == null || catalystItemId.isBlank()) {
+      throw new IllegalArgumentException("Missing reforge catalyst itemId");
+    }
+    return identify(owner, instance, null, null, null, catalystItemId, seed, false);
+  }
+
+  public Identification reassignNative(long owner, long instance, long catalyst, long seed)
+      throws Exception {
+    return identify(owner, instance, null, null, catalyst, null, seed, true);
   }
 
   public Identification identifyBag(long owner, int tab, int slot, long seed) throws Exception {
@@ -259,47 +288,176 @@ public final class RepairAndOptionService {
       throw new IllegalArgumentException("Invalid bag location");
     }
 
-    return identify(owner, 0L, tab, slot, null, seed, false);
+    return identify(owner, 0L, tab, slot, null, null, seed, false);
+  }
+
+  public Identification reidentifyBag(
+      long owner, int tab, int slot, String catalystItemId, long seed) throws Exception {
+    if (tab < 0 || slot < 0 || catalystItemId == null || catalystItemId.isBlank()) {
+      throw new IllegalArgumentException("Invalid reidentify bag request");
+    }
+
+    return identify(owner, 0L, tab, slot, null, catalystItemId, seed, false);
+  }
+
+  public PendingReidentify reidentifyWithModifiers(
+      long owner, int tab, int slot, String catalystItemId, ReidentifyModifiers modifiers, long seed)
+      throws Exception {
+    if (tab < 0 || slot < 0 || catalystItemId == null || catalystItemId.isBlank()) {
+      throw new IllegalArgumentException("Invalid reidentify target or catalyst");
+    }
+    var mods = modifiers != null ? modifiers : new ReidentifyModifiers("", "", Map.of());
+    String protectorId = mods.protectorItemId() == null ? "" : mods.protectorItemId().trim();
+    String evaluationId = mods.evaluationItemId() == null ? "" : mods.evaluationItemId().trim();
+    return EconomyTransaction.write(
+        db,
+        connection ->
+            stageReidentifyTx(
+                connection, owner, tab, slot, catalystItemId, protectorId, evaluationId, mods.changeOptions(), seed));
+  }
+
+  private PendingReidentify stageReidentifyTx(
+      Connection connection, long owner, int tab, int slot, String catalystItemId,
+      String protectorId, String evaluationId, Map<Integer, String> changeOptions, long seed)
+      throws SQLException {
+    Gear gear = one(connection, owner, equipmentInstance(connection, owner, 0L, tab, slot));
+    var details = EquipmentIdentificationValues.read(connection, owner, gear.id);
+    assertIdentifiedState(details, true);
+    var existing = EquipmentIdentificationValues.readIdentifiedOptions(connection, gear.id);
+    var consumed = new ArrayList<RewardInventory.Removed>();
+    var lockedIndices = new ArrayList<Integer>();
+    boolean journal = db.solo().enabled() && UnifiedGameLedgerRepository.enabled();
+    try {
+      var locked = EquipmentIdentificationValues.consumeReidentifyBundle(
+          connection, owner, catalystItemId, protectorId, evaluationId,
+          existing, changeOptions, journal, lockedIndices, consumed);
+      var rolledUnlocked = options.rollWithLocks(
+          gear.part, gear.grade, gear.level, details.equipCategory(), details.specificTableId(),
+          true, seed, locked.keySet());
+      var candidate = new LinkedHashMap<String, Double>(locked);
+      candidate.putAll(EquipmentIdentificationValues.resolveValues(connection, gear, rolledUnlocked, details.stats()));
+      long wallet = EconomyTransaction.gold(connection, owner, 0L);
+      EquipmentIdentificationValues.savePending(
+          connection, owner,
+          new EquipmentIdentificationValues.PendingRecord(
+              gear.id, candidate, lockedIndices, protectorId, evaluationId, catalystItemId, System.currentTimeMillis()));
+      return new PendingReidentify(
+          wallet, gear.id, gear.worn, Collections.unmodifiableMap(candidate),
+          List.copyOf(lockedIndices), List.copyOf(consumed));
+    } catch (P12WaveStateDao.BusinessRejectionException rejected) {
+      throw new IllegalArgumentException(rejected.getMessage(), rejected);
+    }
+  }
+
+  public PendingConfirm confirmPendingReidentify(long owner, Long instanceId, boolean confirm)
+      throws Exception {
+    return EconomyTransaction.write(
+        db,
+        connection -> {
+          var pending = EquipmentIdentificationValues.loadPending(connection, owner, instanceId);
+          if (pending == null) {
+            return null;
+          }
+          Gear gear = one(connection, owner, pending.instanceId());
+          if (confirm) {
+            EquipmentIdentificationValues.writeResolved(connection, gear.id, pending.candidateOptions());
+            if (EconomyTransaction.change(
+                    connection,
+                    "UPDATE character_inventory SET option_choice=? WHERE id=? AND character_id=?",
+                    SOURCE, gear.id, owner) != 1) {
+              throw new SQLException("Identification state not persisted");
+            }
+          }
+          if (EquipmentIdentificationValues.deletePending(connection, owner, gear.id) != 1) {
+            throw new SQLException("Pending reidentify record not removed");
+          }
+          return new PendingConfirm(
+              gear.id, gear.worn, confirm,
+              confirm ? Collections.unmodifiableMap(pending.candidateOptions()) : Map.of());
+        });
+  }
+
+  public void clearPendingIfExists(long owner, long instanceId) throws Exception {
+    EconomyTransaction.write(
+        db,
+        connection -> {
+          EquipmentIdentificationValues.deletePending(connection, owner, instanceId);
+          return null;
+        });
+  }
+
+  private static void assertIdentifiedState(EquipmentIdentificationValues.Base details, boolean good) {
+    String known = details.known();
+    boolean marked = SOURCE.equals(known) || "true".equalsIgnoreCase(details.flag());
+    if ((known != null && !known.isBlank() && !SOURCE.equals(known)) || marked != good) {
+      throw new IllegalArgumentException("Wrong identify state");
+    }
   }
 
   private Identification identify(
-      long owner, long instance, Integer tab, Integer slot, Long catalyst, long seed, boolean reassign)
-      throws Exception {
+      long owner, long instance, Integer tab, Integer slot, Long catalyst,
+      String catalystItemId, long seed, boolean reassign) throws Exception {
     return EconomyTransaction.write(
         db,
         connection -> {
           long target = equipmentInstance(connection, owner, instance, tab, slot);
           Gear currentGear = one(connection, owner, target);
-          boolean good = catalyst != null;
+          boolean reforge = catalyst != null || catalystItemId != null;
           var details = EquipmentIdentificationValues.read(connection, owner, currentGear.id);
-          var rolled = rollOptions(currentGear, details, good, seed);
+          checkIdentifyState(details, reforge);
+          var selected = reforge
+              ? EquipmentIdentificationValues.findCatalyst(
+                  connection, owner, currentGear, details, catalyst, catalystItemId)
+              : null;
+          var rolled = options.roll(
+              currentGear.part, currentGear.grade, currentGear.level,
+              details.equipCategory(), details.specificTableId(),
+              selected != null && selected.goodPool(), seed);
           var consumed = new ArrayList<RewardInventory.Removed>();
-          int fee = 0;
-          if (good) {
-            boolean journal = db.solo().enabled() && UnifiedGameLedgerRepository.enabled();
-            int opcode = reassign ? 0xCA0C : 0xDAFF;
-            try {
-              consumed.add(useCatalyst(connection, owner, catalyst, journal, opcode));
-            } catch (P12WaveStateDao.BusinessRejectionException rejected) {
-              throw new IllegalArgumentException(rejected.getMessage(), rejected);
-            }
-          } else {
-            fee = chargeIdentifyMaterials(connection, owner, currentGear, consumed);
-          }
+          int fee = selected != null
+              ? consumeReforgeCatalyst(connection, owner, selected.before(), reassign, consumed)
+              : chargeIdentifyMaterials(connection, owner, currentGear, consumed);
           long wallet = EconomyTransaction.gold(connection, owner, -(long) fee);
           EquipmentIdentificationValues.replace(connection, currentGear, rolled, details.stats());
-          if (EconomyTransaction.change(
-                  connection,
-                  "UPDATE character_inventory SET option_choice=? WHERE id=? AND character_id=?",
-                  SOURCE, currentGear.id, owner) != 1) {
-            throw new SQLException("Identification state not persisted");
-          }
-          if (tab != null) {
+          persistIdentifyFlag(connection, owner, currentGear.id);
+          if (!reforge && tab != null) {
             recordIdentifyGold(connection, owner, fee, wallet);
           }
           return new Identification(
-              wallet, currentGear.id, currentGear.worn, rolled, List.copyOf(consumed));
+              wallet, currentGear.id, currentGear.worn, toRollMap(rolled), List.copyOf(consumed));
         });
+  }
+
+  private int consumeReforgeCatalyst(
+      Connection connection, long owner, org.jfzr.feature.FeatureDb.InvRow before,
+      boolean reassign, List<RewardInventory.Removed> consumed) throws SQLException {
+    boolean journal = db.solo().enabled() && UnifiedGameLedgerRepository.enabled();
+    int opcode = reassign ? 0xCA0C : 0xDAFF;
+    try {
+      consumed.add(
+          EquipmentIdentificationValues.decrementRow(connection, owner, before, journal, opcode));
+    } catch (P12WaveStateDao.BusinessRejectionException rejected) {
+      throw new IllegalArgumentException(rejected.getMessage(), rejected);
+    }
+    return 0;
+  }
+
+  private static void persistIdentifyFlag(Connection connection, long owner, long gearId)
+      throws SQLException {
+    if (EconomyTransaction.change(
+            connection,
+            "UPDATE character_inventory SET option_choice=? WHERE id=? AND character_id=?",
+            SOURCE, gearId, owner) != 1) {
+      throw new SQLException("Identification state not persisted");
+    }
+  }
+
+  private static Map<String, Double> toRollMap(List<NativeEquipmentOptions.RolledOption> rolled) {
+    var out = new LinkedHashMap<String, Double>(rolled.size());
+    for (var option : rolled) {
+      out.put(option.id(), option.value());
+    }
+    return Collections.unmodifiableMap(out);
   }
 
   private void recordIdentifyGold(Connection connection, long owner, int fee, long wallet)
@@ -335,84 +493,12 @@ public final class RepairAndOptionService {
     }
   }
 
-  private Map<String, Double> rollOptions(
-      Gear currentGear, EquipmentIdentificationValues.Base details, boolean good, long seed) {
+  private static void checkIdentifyState(EquipmentIdentificationValues.Base details, boolean reforge) {
     String known = details.known();
     boolean marked = SOURCE.equals(known) || "true".equalsIgnoreCase(details.flag());
-    if ((known != null && !known.isBlank() && !SOURCE.equals(known)) || marked != good) {
+    if ((known != null && !known.isBlank() && !SOURCE.equals(known)) || marked != reforge) {
       throw new IllegalArgumentException("Wrong identify state");
     }
-
-    return options.roll(currentGear.part, currentGear.grade, currentGear.level, good, seed);
-  }
-
-  private static RewardInventory.Removed useCatalyst(
-      Connection connection, long owner, long catalyst, boolean journal, int opcode)
-      throws SQLException {
-    // Only the unrestricted single consumable family: no paid locks, choices, pet tables,
-    // or level-restricted variants.
-    String expireFilter = TradeModels.columnExists(connection, "character_inventory", "expire_time")
-        ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
-        : "";
-    try (var localFindCharacterInventory =
-        connection.prepareStatement(
-            """
-          SELECT v.id,v.stack_count,v.item_id,v.slot_index,v.tab,v.item_row_id,v.option_choice FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
-          WHERE v.id=? AND v.character_id=? AND v.equipped=0 AND v.slot_index>=0 AND v.stack_count>0 AND i.UsableInfo_UseEffect='REIDENTIFY_ALL_GOOD'
-            AND i.UsableInfo_Params_key='TargetItemType' AND i.UsableInfo_Params_value='ALL'
-            AND replace(i.UsableInfo_TargetLimitGrade,' ','')='(0,0)' AND replace(i.UsableInfo_TargetLimitItemLevel,' ','')='(0,0)'
-            AND replace(i.UsableInfo_LimitLevel,' ','')='(0,0)'""" + expireFilter)) {
-      localFindCharacterInventory.setLong(1, catalyst);
-      localFindCharacterInventory.setLong(2, owner);
-      try (var localRows = localFindCharacterInventory.executeQuery()) {
-        if (!localRows.next()) {
-          throw new IllegalArgumentException("Missing eligible reforge catalyst");
-        }
-
-        var before =
-            new org.jfzr.feature.FeatureDb.InvRow(
-                localRows.getLong(1),
-                localRows.getInt(4),
-                localRows.getInt(5),
-                localRows.getLong(6),
-                localRows.getString(3),
-                localRows.getInt(2),
-                false,
-                localRows.getString(7));
-        var after =
-            before.count() == 1
-                ? null
-                : new org.jfzr.feature.FeatureDb.InvRow(
-                    before.id(),
-                    before.slot(),
-                    before.tab(),
-                    before.itemRowId(),
-                    before.itemId(),
-                    before.count() - 1,
-                    false,
-                    before.optionChoice());
-        return consumeCatalyst(connection, owner, before, after, journal, opcode);
-      }
-    }
-  }
-
-  private static RewardInventory.Removed consumeCatalyst(
-      Connection db, long owner, org.jfzr.feature.FeatureDb.InvRow before,
-      org.jfzr.feature.FeatureDb.InvRow after, boolean journal, int opcode) throws SQLException {
-    ReforgeCatalystJournal proof = null;
-    if (journal) {
-      proof = ReforgeCatalystJournal.begin(db, owner, before, opcode);
-    }
-    String sql = after == null
-        ? "DELETE FROM character_inventory WHERE id=? AND character_id=?"
-        : "UPDATE character_inventory SET stack_count=stack_count-1 WHERE id=? AND character_id=?";
-    if (EconomyTransaction.change(db, sql, before.id(), owner) != 1) {
-      throw new SQLException("Reforge catalyst was not consumed");
-    }
-    if (proof != null) {
-      proof.consumed(db, after == null ? 0 : after.count());
-    }
-    return new RewardInventory.Removed(before, after);
   }
 
   private int chargeIdentifyMaterials(

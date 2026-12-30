@@ -6,18 +6,31 @@ package org.jfzr.feature;
 
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.session.Session;
 
 final class PlantViewSession {
   private static final Map<Session, PlantViewSession> SCENES = new WeakHashMap<>();
+  private static final AtomicInteger NEXT_NPC_SERIAL = new AtomicInteger(0x4000_0000);
   private final long owner;
   private long lastShowMs;
   private boolean hasShown;
   private int activeSlot = -1;
   private String activeKind = "";
+  private int activeNpcSerial;
 
   PlantViewSession(long owner) {
     this.owner = owner;
+  }
+
+  private static int nextNpcSerial() {
+    while (true) {
+      int current = NEXT_NPC_SERIAL.get();
+      int next = current >= 0x7FFF_FFFE ? 0x4000_0001 : current + 1;
+      if (NEXT_NPC_SERIAL.compareAndSet(current, next)) {
+        return next;
+      }
+    }
   }
 
   static synchronized PlantViewSession forSession(Session session, long owner) {
@@ -29,23 +42,32 @@ final class PlantViewSession {
     return current;
   }
 
-  synchronized void show(int slot, String kind, long nowMs, long cooldownMs) {
+  synchronized void requireCanShow(int slot, String kind, long nowMs, long cooldownMs) {
     Phase9Endgame.require(
         slot >= 0
             && slot < Phase9HomesteadActivities.MAX_GARDEN_SLOTS
             && kind != null
             && !kind.isBlank()
             && cooldownMs >= 0);
-    if (activeSlot == slot && activeKind.equals(kind)) {
+    if (activeSlot == slot && activeKind.equals(kind) && activeNpcSerial > 0) {
       return;
     }
     if (hasShown && (nowMs < lastShowMs || nowMs - lastShowMs < cooldownMs)) {
       throw new IllegalArgumentException("plant summon is on cooldown");
     }
+  }
+
+  synchronized int show(int slot, String kind, long nowMs, long cooldownMs) {
+    requireCanShow(slot, kind, nowMs, cooldownMs);
+    if (activeSlot == slot && activeKind.equals(kind) && activeNpcSerial > 0) {
+      return activeNpcSerial;
+    }
     activeSlot = slot;
     activeKind = kind;
+    activeNpcSerial = nextNpcSerial();
     lastShowMs = nowMs;
     hasShown = true;
+    return activeNpcSerial;
   }
 
   synchronized void dismiss(int slot) {
@@ -55,10 +77,15 @@ final class PlantViewSession {
     if (activeSlot == slot) {
       activeSlot = -1;
       activeKind = "";
+      activeNpcSerial = 0;
     }
   }
 
   synchronized int displayedSlot() {
     return activeSlot;
+  }
+
+  synchronized int displayedNpcSerial() {
+    return activeNpcSerial;
   }
 }
