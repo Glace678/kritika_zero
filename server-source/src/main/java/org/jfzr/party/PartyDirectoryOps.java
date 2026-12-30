@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.party.PartyModels.ActionResult;
 import org.jfzr.party.PartyModels.JoinRequestRecord;
+import org.jfzr.party.PartyModels.MemberProfile;
 import org.jfzr.party.PartyModels.MemberSnapshot;
 import org.jfzr.party.PartyModels.PartySnapshot;
 import org.jfzr.party.PartyModels.Status;
@@ -34,9 +35,10 @@ final class PartyDirectoryOps {
     if (target == null) {
       return rejectJoin(state, requester, Status.TARGET_OFFLINE, 2, "TARGET_OFFLINE");
     }
+    MemberProfile requesterProfile = state.resolveProfile(requester);
     JoinAttempt attempt;
     synchronized (state) {
-      attempt = requestJoinLocked(state, requester, target, password);
+      attempt = requestJoinLocked(state, requester, requesterProfile, target, password);
     }
     state.broadcastLeaderReconcile(attempt.reconcile());
     if (attempt.rejected() != null) {
@@ -56,7 +58,11 @@ final class PartyDirectoryOps {
   }
 
   private static JoinAttempt requestJoinLocked(
-      PartyState state, Session requester, Session target, String password) {
+      PartyState state,
+      Session requester,
+      MemberProfile requesterProfile,
+      Session target,
+      String password) {
     MutableParty p = state.byMember.get(target.characterId());
     if (p == null || state.byMember.containsKey(requester.characterId())) {
       int code = p == null ? 1 : 5;
@@ -82,7 +88,7 @@ final class PartyDirectoryOps {
       var rej = new ActionResult(Status.PARTY_FULL, 4, "PARTY_FULL", null);
       return new JoinAttempt(rej, null, null, null, false, reconcile);
     }
-    MutableMember m = state.memberFromSession(requester);
+    MutableMember m = state.memberFromProfile(requester, requesterProfile);
     MemberSnapshot joinerSnap = m.snapshot();
     boolean autoJoined = false;
     if (p.autoAccept) {
@@ -108,9 +114,13 @@ final class PartyDirectoryOps {
 
   static ActionResult acceptJoin(
       PartyState state, Session leader, String requesterName, boolean accepted) {
+    Session candidate = accepted ? state.findSessionByName(requesterName) : null;
+    int candidateCharId = candidate == null ? -1 : candidate.characterId();
+    MemberProfile candidateProfile = candidate == null ? null : state.resolveProfile(candidate);
     AcceptAttempt attempt;
     synchronized (state) {
-      attempt = acceptJoinLocked(state, leader, requesterName, accepted);
+      attempt =
+          acceptJoinLocked(state, leader, requesterName, accepted, candidateCharId, candidateProfile);
     }
     if (attempt.rejected() != null) {
       state.sink.accept(
@@ -123,7 +133,12 @@ final class PartyDirectoryOps {
   }
 
   private static AcceptAttempt acceptJoinLocked(
-      PartyState state, Session leader, String requesterName, boolean accepted) {
+      PartyState state,
+      Session leader,
+      String requesterName,
+      boolean accepted,
+      int candidateCharId,
+      MemberProfile candidateProfile) {
     MutableParty p = state.byMember.get(leader.characterId());
     if (p == null || p.leaderCharId != leader.characterId()) {
       var rej = new ActionResult(p == null ? Status.NOT_IN_PARTY : Status.LEADER_ONLY, 3, "DENIED", null);
@@ -143,7 +158,9 @@ final class PartyDirectoryOps {
     Session joiner = state.findSessionByCharId(req.requesterCharId());
     if (accepted && joiner != null && p.members.size() < p.maxMemberCount
         && !state.byMember.containsKey(req.requesterCharId())) {
-      MutableMember m = state.memberFromSession(joiner);
+      MemberProfile profile =
+          joiner.characterId() == candidateCharId ? candidateProfile : null;
+      MutableMember m = state.memberFromProfile(joiner, profile);
       p.members.put(m.charId, m);
       state.byMember.put(m.charId, p);
       state.clearPendingInvitesForChar(m.charId);
@@ -216,16 +233,21 @@ final class PartyDirectoryOps {
   }
 
   static List<MemberSnapshot> listPlayersForInvite(PartyState state, int requesterCharId) {
-    List<MemberSnapshot> out = new ArrayList<>();
+    List<Session> candidates = new ArrayList<>();
     synchronized (state) {
       for (Session candidate : state.sessions.byStage(Stage.GAME)) {
         if (!PartyState.isActiveGameSession(candidate) || candidate.characterId() == requesterCharId) {
           continue;
         }
         if (!state.byMember.containsKey(candidate.characterId())) {
-          out.add(state.memberFromSession(candidate).snapshot());
+          candidates.add(candidate);
         }
       }
+    }
+    List<MemberSnapshot> out = new ArrayList<>(candidates.size());
+    for (Session candidate : candidates) {
+      MemberProfile profile = state.resolveProfile(candidate);
+      out.add(state.memberFromProfile(candidate, profile).snapshot());
     }
     return List.copyOf(out);
   }
@@ -253,6 +275,7 @@ final class PartyDirectoryOps {
 
   static PartySnapshot syncMemberInfo(
       PartyState state, Session member, long hp, long maxHp, int mp, int maxMp, int level, int classType) {
+    MemberProfile profile = state.hasProfileResolver() ? state.resolveProfile(member) : null;
     PartySnapshot snap;
     synchronized (state) {
       MutableParty p = state.byMember.get(member.characterId());
@@ -260,6 +283,9 @@ final class PartyDirectoryOps {
         return null;
       }
       MutableMember m = p.members.get(member.characterId());
+      if (profile != null) {
+        m.applyProfile(profile, member.currentStage());
+      }
       m.maxHp = Math.max(1L, maxHp);
       m.hp = Math.max(0L, Math.min(hp, m.maxHp));
       m.maxMp = Math.max(0, maxMp);

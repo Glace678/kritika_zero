@@ -51,8 +51,10 @@ import org.jfzr.net.aoi.VillagePositionStream.ActionSync;
 import org.jfzr.party.PartyDungeonSync;
 import org.jfzr.party.PartyModels;
 import org.jfzr.party.PartyModels.LootRule;
+import org.jfzr.party.PartyModels.MemberProfile;
 import org.jfzr.party.PartyRuntimeService;
 import org.jfzr.protocol.InventoryItemBusiness;
+import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -149,6 +151,7 @@ public final class PhaseCMultiplayerRegression {
   public static void main(String[] args) throws Exception {
     if (args.length == 1 && "--party-only".equals(args[0])) {
       testParty17OpcodesAndDungeonSync();
+      testPartyWireEncodingAndRealCharacterSnapshots();
       System.out.println("PASS 17 owned party operations, dungeon sync, leader notice and directory pages");
       return;
     }
@@ -164,6 +167,7 @@ public final class PhaseCMultiplayerRegression {
       testChatAccountRateLimitAndLruAntiDos(db, tmpDir);
       testAccountMuteEnforcement(db);
       testParty17OpcodesAndDungeonSync();
+      testPartyWireEncodingAndRealCharacterSnapshots();
       testAoiDefaultsAndMovementBroadcast();
       System.out.println("PASS: PhaseCMultiplayerRegression (chat + megaphone + rate-limit + audit + party 17-op + dungeon sync + AOI 0x66DC/0xA8B2/0x1379)");
     } finally {
@@ -2671,5 +2675,321 @@ public final class PhaseCMultiplayerRegression {
     check("v".equals(VillagePositionStream.decodeActionSync(bobPkts.get(2).body()).params().get("k")),
         "0x66DC params roundtrip");
     check(far.characterId() == 3 && otherTown.characterId() == 4, "far and otherTown untouched");
+  }
+
+  private static void testPartyWireEncodingAndRealCharacterSnapshots() {
+    SessionManager sm = new SessionManager();
+    Session alpha = makeSession(sm, 501, "acc_alpha", "TownA", "S1", 0f, 0f);
+    Session beta = makeSession(sm, 502, "acc_beta", "TownA", "S1", 5f, 0f);
+    Session gamma = makeSession(sm, 503, "acc_gamma", "TownB", "S1", 10f, 0f);
+
+    Map<Integer, MemberProfile> profiles = Map.of(
+        501, new MemberProfile("BladeMaster", 4, 65, 18500L, 22000L, 3100, 4000, 950000L, 18500, 420, 88, 3, true),
+        502, new MemberProfile("ShadowMage", 7, 58, 14200L, 16000L, 2900, 3500, 720000L, 14100, 310, 64, 2, false),
+        503, new MemberProfile("FrostArcher", 9, 60, 15100L, 17500L, 2500, 3000, 810000L, 16200, 355, 72, 1, true));
+
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sm, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        s -> profiles.get(s.characterId()));
+
+    var created = parties.createParty(alpha, "AbyssRun", "TownA", 77, "TownA", 3, 4, "sec", false);
+    check(created.status() == PartyModels.Status.OK, "real profile createParty ok");
+    int partySerial = created.party().partySerial();
+    parties.setLootRule(alpha, LootRule.ROUND_ROBIN);
+
+    // 1. Verify 0x901F (PartyInfoResult) byte-for-byte decode
+    Packet infoPkt = lastPacketOf(rx.get(501), PartyModels.OP_S2C_PARTY_INFO_RESULT);
+    decodeAndVerifyPartyInfoResult(infoPkt, partySerial, "AbyssRun", "TownA", "TownA", "3",
+        1, 4, true, true, "", false, List.of("BladeMaster"), List.of(4), List.of(65),
+        List.of(18500L), List.of(22000L), List.of(3100), List.of(4000));
+
+    // 2. Verify 0xFE29 (PlayerListForInviteResult) byte-for-byte decode
+    parties.handle(alpha, new Packet(PartyModels.OP_C2S_REQUEST_PLAYER_LIST_FOR_INVITE, new byte[0]));
+    Packet playerListPkt = lastPacketOf(rx.get(501), PartyModels.OP_S2C_PLAYER_LIST_FOR_INVITE_RESULT);
+    decodeAndVerifyPlayerListForInvite(playerListPkt, Map.of(
+        "ShadowMage", new int[] {7, 58},
+        "FrostArcher", new int[] {9, 60}));
+
+    // 3. Invite by real character name & verify 0xE1DD (Invite) byte-for-byte decode
+    check(parties.invite(alpha, "acc_beta").status() == PartyModels.Status.TARGET_OFFLINE,
+        "invite by raw account name must fail when character name differs");
+    check(parties.invite(alpha, "ShadowMage").status() == PartyModels.Status.OK,
+        "invite by real character name succeeds");
+    Packet invitePkt = lastPacketOf(rx.get(502), PartyModels.OP_S2C_INVITE);
+    decodeAndVerifyInvite(invitePkt, 0, "BladeMaster", "ShadowMage", "AbyssRun",
+        3, true, "TownA", 3, 4, 18500, 950000L, 420, 88, 65, true);
+
+    // 4. Accept invite & verify 0xF224 (Add) byte-for-byte decode
+    check(parties.respondInvite(beta, 0).status() == PartyModels.Status.OK, "ShadowMage accepts invite");
+    Packet addPkt = lastPacketOf(rx.get(501), PartyModels.OP_S2C_ADD);
+    decodeAndVerifyAdd(addPkt, beta.playerSerial(), "ShadowMage", 58, 14200L, 16000L,
+        2900, 3500, "TownA", 7, 2, false, 720000L, 310, 64);
+
+    // 5. Verify 0x1691 (PartyInfoListResult) byte-for-byte decode (no duplicate 4-byte struct header)
+    PacketWriter listW = new PacketWriter().u32(10).u32(0).u8(0);
+    PartyModels.writeWString(listW, "");
+    listW.u32(0);
+    PartyModels.writeWString(listW, "");
+    listW.u32(0);
+    parties.handle(gamma, new Packet(PartyModels.OP_C2S_REQUEST_PARTY_INFO_LIST, listW.toByteArray()));
+    Packet listPkt = lastPacketOf(rx.get(503), PartyModels.OP_S2C_PARTY_INFO_LIST_RESULT);
+    decodeAndVerifyPartyInfoList(listPkt, partySerial, "AbyssRun", 1,
+        List.of("BladeMaster", "ShadowMage"), List.of(4, 7), List.of(65, 58));
+
+    // 6. Verify join request, accept join, transfer leader, and kick by real character names
+    check(parties.requestJoinParty(gamma, "BladeMaster", "sec").status() == PartyModels.Status.OK,
+        "requestJoinParty matches leader by real character name");
+    check(parties.acceptJoinParty(alpha, "FrostArcher", true).status() == PartyModels.Status.OK,
+        "acceptJoinParty matches requester by real character name");
+    check(parties.transferLeader(alpha, "ShadowMage").status() == PartyModels.Status.OK,
+        "transferLeader matches member by real character name");
+    check(parties.kick(beta, "FrostArcher").status() == PartyModels.Status.OK,
+        "kick matches member by real character name");
+
+    // 7. Verify explicit PartySnapshot.benefitType string round-trip in 0x901F
+    var snapWithBenefit = new PartyModels.PartySnapshot(
+        partySerial, "", "BenefitParty", "TownA", 77, "TownA", 2, 4, false, true,
+        LootRule.ROUND_ROBIN, 501, "BladeMaster", false, 0,
+        created.party().members(), "PC_CAFE_BUFF");
+    decodeAndVerifyPartyInfoResult(
+        PartyModels.encodePartyInfoResult(snapWithBenefit, true),
+        partySerial, "BenefitParty", "TownA", "TownA", "2", 1, 4, true, false,
+        "PC_CAFE_BUFF", true, List.of("BladeMaster"), List.of(4), List.of(65),
+        List.of(18500L), List.of(22000L), List.of(3100), List.of(4000));
+
+    // 8. Verify GameContext production constructor reads CharacterDao + Session live status/vitals
+    verifyGameContextCharacterProfileResolution();
+  }
+
+  private static void verifyGameContextCharacterProfileResolution() {
+    Path dir = null;
+    try {
+      dir = Files.createTempDirectory("jfzr-party-ctx-");
+      Path dbPath = dir.resolve("party-ctx.db");
+      Path emptyRes = Files.createDirectories(dir.resolve("res"));
+      try (Database ctxDb = new Database(dbPath.toString())) {
+        ctxDb.applySchema();
+        try (Connection conn = ctxDb.open(); Statement st = conn.createStatement()) {
+          st.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT)");
+          st.execute("CREATE TABLE IF NOT EXISTS Sector(row_id INTEGER PRIMARY KEY, Id TEXT,"
+              + " _parent_table TEXT, _parent_row_id TEXT, _ordinal INTEGER)");
+          st.executeUpdate("INSERT INTO account(id,login,password_hash,publisher) VALUES(701,'login_user_1','h','t')");
+          st.executeUpdate("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold,dia,"
+              + "created_at,updated_at) VALUES(701,701,0,'CrimsonBlade',6,70,0,0,0,'2026-01-01','2026-01-01')");
+        }
+        try (GameContext ctx = openSlashContext(ctxDb, emptyRes)) {
+          PartyRuntimeService liveParties = new PartyRuntimeService(ctx);
+          Session s = makeSession(ctx.sessions(), 701, "login_user_1", "TownA", "S1", 0f, 0f);
+          s.actorStatusValues(Map.of(
+              "MaxHp", 32000.0,
+              "MaxMp", 4500.0,
+              "TierAttackPower", 21000.0,
+              "VillageDps", 1250000.0,
+              "OverPower", 510.0,
+              "Fatigue", 95.0,
+              "BenefitType", 2.0,
+              "IsOvercome", 1.0));
+          s.combatPlayerHp(29000.0);
+          s.combatPlayerMp(3800.0);
+          var res = liveParties.createParty(s, "LiveRun", "TownA", 1, "TownA", 1, 4, "", false);
+          check(res.status() == PartyModels.Status.OK, "GameContext createParty ok");
+          var member = res.party().members().get(0);
+          check("CrimsonBlade".equals(member.name())
+              && !"login_user_1".equals(member.name()),
+              "GameContext resolver uses real CharacterDao name, got " + member.name());
+          check(member.classType() == 6 && member.level() == 70,
+              "GameContext resolver uses real classId=6 level=70");
+          check(member.hp() == 29000L && member.maxHp() == 32000L
+              && member.mp() == 3800 && member.maxMp() == 4500,
+              "GameContext resolver uses real session HP/MP vitals");
+          check(member.tierAttackPower() == 21000 && member.overPower() == 510
+              && member.dps() == 1250000L && member.fatigue() == 95
+              && member.benefitType() == 2 && member.isOvercome(),
+              "GameContext resolver uses real combat status metrics");
+        }
+      }
+    } catch (Exception ex) {
+      throw new AssertionError("verifyGameContextCharacterProfileResolution failed", ex);
+    } finally {
+      if (dir != null) {
+        try {
+          Files.deleteIfExists(dir.resolve("party-ctx.db"));
+          Files.deleteIfExists(dir.resolve("res"));
+          Files.deleteIfExists(dir);
+        } catch (Exception ignored) {
+          // Best-effort cleanup of temp directory.
+        }
+      }
+    }
+  }
+
+  private static Packet lastPacketOf(List<Packet> packets, int opcode) {
+    check(packets != null, "packet list missing for opcode 0x" + Integer.toHexString(opcode));
+    for (int i = packets.size() - 1; i >= 0; i--) {
+      if (packets.get(i).opcode() == opcode) {
+        return packets.get(i);
+      }
+    }
+    throw new AssertionError("missing packet opcode 0x" + Integer.toHexString(opcode));
+  }
+
+  private static void decodeAndVerifyPartyInfoResult(
+      Packet pkt, int expectedSerial, String expectedTitle, String expectedRegion,
+      String expectedStage, String expectedDiff, int expectedMembers, int expectedMaxMembers,
+      boolean expectedMine, boolean expectedHasPw, String expectedBenefit, boolean expectedAuto,
+      List<String> names, List<Integer> classes, List<Integer> levels,
+      List<Long> hps, List<Long> maxHps, List<Integer> mps, List<Integer> maxMps) {
+    PacketReader r = new PacketReader(pkt.body());
+    check(r.u16() == PartyModels.TAG_PARTY_INFO_FIELD, "0x901F top field tag");
+    check(r.u16() == PartyModels.TAG_PARTY_INFO_TYPE, "0x901F top type tag");
+    verifyPartyInfoBody(r, expectedSerial, expectedTitle, expectedRegion, expectedStage,
+        expectedDiff, expectedMembers, expectedMaxMembers, expectedMine, expectedHasPw,
+        expectedBenefit, expectedAuto, names, classes, levels, hps, maxHps, mps, maxMps);
+    check(r.remaining() == 0, "0x901F remaining bytes must be 0, got " + r.remaining());
+  }
+
+  private static void verifyPartyInfoBody(
+      PacketReader r, int expectedSerial, String expectedTitle, String expectedRegion,
+      String expectedStage, String expectedDiff, int expectedMembers, int expectedMaxMembers,
+      boolean expectedMine, boolean expectedHasPw, String expectedBenefit, boolean expectedAuto,
+      List<String> names, List<Integer> classes, List<Integer> levels,
+      List<Long> hps, List<Long> maxHps, List<Integer> mps, List<Integer> maxMps) {
+    check((int) r.u32() == expectedSerial, "PartySerial match");
+    check(expectedTitle.equals(PartyModels.readWString(r)), "Title match");
+    check(expectedRegion.equals(PartyModels.readWString(r)), "Region match");
+    check(expectedStage.equals(PartyModels.readWString(r)), "Stage match");
+    check(expectedDiff.equals(PartyModels.readWString(r)), "Difficulty match");
+    int memberCount = (int) r.u32();
+    check(memberCount == expectedMembers, "MemberCount match");
+    check((int) r.u32() == expectedMaxMembers, "MaxMemberCount match");
+    check((r.u8() != 0) == expectedMine, "IsMyParty match");
+    check(r.u16() == PartyModels.TAG_PARTY_MEMBERS_FIELD, "PartyMembers field tag");
+    check(r.u16() == PartyModels.TAG_ARRAY_TYPE, "PartyMembers array type tag");
+    check((int) r.u32() == memberCount, "PartyMembers array length");
+    for (int i = 0; i < memberCount; i++) {
+      check(r.u16() == OpcodeHash.hash16("item_" + i), "PartyMembers item_" + i + " tag");
+      int elemType = r.u16();
+      check(elemType == PartyModels.TAG_PARTY_MEMBER_TYPE
+          && elemType != PartyModels.TAG_PARTY_INFO_TYPE,
+          "PartyMembers elemType16 must not reuse TAG_PARTY_INFO_TYPE");
+      r.u32(); // actorSerial
+      check(names.get(i).equals(PartyModels.readWString(r)), "member name match");
+      check((int) r.u32() == classes.get(i), "member classType match");
+      check((int) r.u32() == levels.get(i), "member level match");
+      long hp = r.u64();
+      long maxHp = r.u64();
+      int mp = (int) r.u32();
+      int maxMp = (int) r.u32();
+      if (hps != null) {
+        check(hp == hps.get(i) && maxHp == maxHps.get(i)
+            && mp == mps.get(i) && maxMp == maxMps.get(i), "member hp/mp match");
+      }
+      r.u8(); // isLeader
+      r.u8(); // isReady
+      PartyModels.readWString(r); // villageId
+    }
+    check((r.u8() != 0) == expectedHasPw, "HasPassword match");
+    String benefit = PartyModels.readWString(r);
+    check(expectedBenefit.equals(benefit)
+        && !"FREE_FOR_ALL".equals(benefit) && !"ROUND_ROBIN".equals(benefit),
+        "BenefitType must not be LootRule enum, got " + benefit);
+    check((r.u8() != 0) == expectedAuto, "IsAutoAccept match");
+  }
+
+  private static void decodeAndVerifyPartyInfoList(
+      Packet pkt, int expectedSerial, String expectedTitle, int expectedTotal,
+      List<String> names, List<Integer> classes, List<Integer> levels) {
+    PacketReader r = new PacketReader(pkt.body());
+    check(r.u16() == PartyModels.TAG_PARTY_LIST_FIELD, "0x1691 PartyList field tag");
+    check(r.u16() == PartyModels.TAG_ARRAY_TYPE, "0x1691 PartyList array type tag");
+    int count = (int) r.u32();
+    check(count == 1, "0x1691 page size");
+    check(r.u16() == OpcodeHash.hash16("item_0"), "0x1691 item_0 tag");
+    check(r.u16() == PartyModels.TAG_PARTY_INFO_TYPE, "0x1691 item_0 elemType16");
+    // Must immediately read PartySerial, NOT a nested TAG_PARTY_INFO_FIELD (38743)
+    verifyPartyInfoBody(r, expectedSerial, expectedTitle, "TownA", "TownA", "3",
+        names.size(), 4, false, true, "", false, names, classes, levels, null, null, null, null);
+    check((int) r.u32() == expectedTotal, "0x1691 TotalCount match");
+    check(r.remaining() == 0, "0x1691 remaining bytes must be 0, got " + r.remaining());
+  }
+
+  private static void decodeAndVerifyInvite(
+      Packet pkt, int expectedResult, String expectedInviter, String expectedInvitee,
+      String expectedTitle, int expectedBenefit, boolean expectedHasPw, String expectedStage,
+      int expectedDiff, int expectedClass, int expectedTierAp, long expectedDps,
+      int expectedOverPower, int expectedFatigue, int expectedLevel, boolean expectedOvercome) {
+    PacketReader r = new PacketReader(pkt.body());
+    check((int) r.u32() == expectedResult, "0xE1DD Result");
+    check(expectedInviter.equals(PartyModels.readWString(r)), "0xE1DD Inviter");
+    check(expectedInvitee.equals(PartyModels.readWString(r)), "0xE1DD Invitee");
+    check(expectedTitle.equals(PartyModels.readWString(r)), "0xE1DD Title");
+    check((int) r.u32() == expectedBenefit, "0xE1DD InviterBenefitType");
+    check((r.u8() != 0) == expectedHasPw, "0xE1DD HasPassword");
+    check(expectedStage.equals(PartyModels.readWString(r)), "0xE1DD StageId");
+    check((int) r.u32() == expectedDiff, "0xE1DD Difficulty");
+    check((int) r.u32() == expectedClass, "0xE1DD InviterClassType");
+    int tierAp = (int) r.u32();
+    long dps = r.u64();
+    int overPower = (int) r.u32();
+    check(tierAp == expectedTierAp && overPower == expectedOverPower && tierAp != overPower,
+        "0xE1DD InviterTierAttackPower vs InviterOverPower distinct");
+    check(dps == expectedDps, "0xE1DD InviterDps");
+    check((int) r.u32() == expectedFatigue, "0xE1DD InviterFatigue");
+    check((int) r.u32() == expectedLevel, "0xE1DD InviterLevel");
+    check((r.u8() != 0) == expectedOvercome, "0xE1DD InviterIsOvercome");
+    check(r.remaining() == 0, "0xE1DD remaining bytes must be 0, got " + r.remaining());
+  }
+
+  private static void decodeAndVerifyPlayerListForInvite(
+      Packet pkt, Map<String, int[]> expectedByName) {
+    PacketReader r = new PacketReader(pkt.body());
+    check(r.u16() == PartyModels.TAG_PLAYER_LIST_FIELD, "0xFE29 PlayerList field tag");
+    check(r.u16() == PartyModels.TAG_ARRAY_TYPE, "0xFE29 PlayerList array type tag");
+    int count = (int) r.u32();
+    check(count == expectedByName.size(), "0xFE29 candidate count");
+    Set<String> seen = new HashSet<>();
+    for (int i = 0; i < count; i++) {
+      check(r.u16() == OpcodeHash.hash16("item_" + i), "0xFE29 item_" + i + " tag");
+      int elemType = r.u16();
+      check(elemType == PartyModels.TAG_PLAYER_INFO_FOR_INVITE_TYPE
+          && elemType != PartyModels.TAG_PARTY_INFO_TYPE,
+          "0xFE29 elemType16 must not reuse TAG_PARTY_INFO_TYPE");
+      String name = PartyModels.readWString(r);
+      int cls = (int) r.u32();
+      int lvl = (int) r.u32();
+      PartyModels.readWString(r); // villageId
+      int[] exp = expectedByName.get(name);
+      check(exp != null && exp[0] == cls && exp[1] == lvl, "0xFE29 real character entry " + name);
+      seen.add(name);
+    }
+    check(seen.equals(expectedByName.keySet()), "0xFE29 all real character names present");
+    check(r.remaining() == 0, "0xFE29 remaining bytes must be 0, got " + r.remaining());
+  }
+
+  private static void decodeAndVerifyAdd(
+      Packet pkt, int expectedSerial, String expectedName, int expectedLevel,
+      long expectedHp, long expectedMaxHp, int expectedMp, int expectedMaxMp,
+      String expectedVillage, int expectedClass, int expectedBenefit, boolean expectedOvercome,
+      long expectedDps, int expectedOverPower, int expectedFatigue) {
+    PacketReader r = new PacketReader(pkt.body());
+    check((int) r.u32() == expectedSerial, "0xF224 NewMemberSerial");
+    check(expectedName.equals(PartyModels.readWString(r)), "0xF224 NewMember");
+    check((int) r.u32() == expectedLevel, "0xF224 NewMemberLevel");
+    check(r.u64() == expectedHp && r.u64() == expectedMaxHp, "0xF224 Hp/MaxHp");
+    check((int) r.u32() == expectedMp && (int) r.u32() == expectedMaxMp, "0xF224 Mp/MaxMp");
+    check(expectedVillage.equals(PartyModels.readWString(r)), "0xF224 VillageId");
+    check((int) r.u32() == expectedClass, "0xF224 ClassType");
+    check(r.u16() == PartyModels.TAG_BUFFS_FIELD && r.u16() == PartyModels.TAG_ARRAY_TYPE
+        && r.u32() == 0L, "0xF224 Buffs empty array");
+    check((int) r.u32() == expectedBenefit, "0xF224 BenefitType");
+    r.u32(); // VipPoint
+    r.u32(); // CurrentVipStep
+    check((r.u8() != 0) == expectedOvercome, "0xF224 IsOvercome");
+    check(r.u64() == expectedDps, "0xF224 Dps");
+    check((int) r.u32() == expectedOverPower, "0xF224 OverPower");
+    check((int) r.u32() == expectedFatigue, "0xF224 Fatigue");
+    check(r.remaining() == 0, "0xF224 remaining bytes must be 0, got " + r.remaining());
   }
 }

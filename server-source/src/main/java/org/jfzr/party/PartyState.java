@@ -10,6 +10,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import org.jfzr.feature.room.RoomInviteLobbyService;
@@ -17,6 +18,7 @@ import org.jfzr.party.PartyModels.ActionResult;
 import org.jfzr.party.PartyModels.InviteRecord;
 import org.jfzr.party.PartyModels.JoinRequestRecord;
 import org.jfzr.party.PartyModels.LootRule;
+import org.jfzr.party.PartyModels.MemberProfile;
 import org.jfzr.party.PartyModels.MemberSnapshot;
 import org.jfzr.party.PartyModels.PartySnapshot;
 import org.jfzr.party.PartyModels.Status;
@@ -29,7 +31,7 @@ final class PartyState {
   static final class MutableMember {
     final int charId;
     final int actorSerial;
-    final String name;
+    String name;
     int classType;
     int level;
     long hp = 1000L;
@@ -41,8 +43,11 @@ final class PartyState {
     boolean inWarpGate;
     String warpGateId = "";
     long dps;
+    int tierAttackPower;
     int overPower;
     int fatigue;
+    int benefitType;
+    boolean isOvercome;
 
     MutableMember(int charId, int actorSerial, String name, int classType, int level, String village) {
       this.charId = charId;
@@ -53,10 +58,35 @@ final class PartyState {
       this.villageId = village == null ? "" : village;
     }
 
+    void applyProfile(MemberProfile profile, String village) {
+      if (profile == null) {
+        return;
+      }
+      if (profile.name() != null && !profile.name().isBlank()) {
+        this.name = profile.name();
+      }
+      this.classType = profile.classType();
+      this.level = Math.max(1, profile.level());
+      this.maxHp = Math.max(1L, profile.maxHp());
+      this.hp = Math.max(0L, Math.min(profile.hp(), this.maxHp));
+      this.maxMp = Math.max(0, profile.maxMp());
+      this.mp = Math.max(0, Math.min(profile.mp(), this.maxMp));
+      this.dps = Math.max(0L, profile.dps());
+      this.tierAttackPower = Math.max(0, profile.tierAttackPower());
+      this.overPower = Math.max(0, profile.overPower());
+      this.fatigue = Math.max(0, profile.fatigue());
+      this.benefitType = Math.max(0, profile.benefitType());
+      this.isOvercome = profile.isOvercome();
+      if (village != null) {
+        this.villageId = village;
+      }
+    }
+
     MemberSnapshot snapshot() {
       return new MemberSnapshot(
           charId, actorSerial, name, classType, level, hp, maxHp, mp, maxMp,
-          villageId, ready, inWarpGate, warpGateId, dps, overPower, fatigue);
+          villageId, ready, inWarpGate, warpGateId, dps, overPower, fatigue,
+          tierAttackPower, benefitType, isOvercome);
     }
   }
 
@@ -75,6 +105,7 @@ final class PartyState {
     int leaderCharId;
     boolean enterWaiting;
     int parallelMazeStep;
+    String benefitType = "";
     final LinkedHashMap<Integer, MutableMember> members = new LinkedHashMap<>();
 
     MutableParty(int serial, String title, String region, int stageHash, String stageId,
@@ -104,7 +135,7 @@ final class PartyState {
       return new PartySnapshot(
           serial, roomCode, title, region, stageHash, stageId, difficulty, maxMemberCount,
           !password.isEmpty(), autoAccept, lootRule, leaderCharId, leaderName,
-          enterWaiting, parallelMazeStep, List.copyOf(list));
+          enterWaiting, parallelMazeStep, List.copyOf(list), benefitType);
     }
   }
 
@@ -113,6 +144,7 @@ final class PartyState {
   final Predicate<String> knownStage;
   final BiConsumer<Session, Packet> sink;
   final LongSupplier clockNs;
+  final Function<Session, MemberProfile> profileResolver;
   final PartyDungeonSync dungeonSync = new PartyDungeonSync();
   final Map<Integer, MutableParty> parties = new LinkedHashMap<>();
   final Map<Integer, MutableParty> byMember = new LinkedHashMap<>();
@@ -126,11 +158,26 @@ final class PartyState {
       Predicate<String> knownStage,
       BiConsumer<Session, Packet> sink,
       LongSupplier clockNs) {
+    this(sessions, roomInvites, knownStage, sink, clockNs, null);
+  }
+
+  PartyState(
+      SessionManager sessions,
+      RoomInviteLobbyService roomInvites,
+      Predicate<String> knownStage,
+      BiConsumer<Session, Packet> sink,
+      LongSupplier clockNs,
+      Function<Session, MemberProfile> profileResolver) {
     this.sessions = sessions;
     this.roomInvites = roomInvites;
     this.knownStage = knownStage;
     this.sink = sink;
     this.clockNs = clockNs == null ? System::nanoTime : clockNs;
+    this.profileResolver = profileResolver;
+  }
+
+  boolean hasProfileResolver() {
+    return profileResolver != null;
   }
 
   long nowNs() {
@@ -248,12 +295,70 @@ final class PartyState {
     }
   }
 
-  MutableMember memberFromSession(Session memberSession) {
-    String stage = memberSession.currentStage() == null ? "" : memberSession.currentStage();
-    return new MutableMember(memberSession.characterId(), memberSession.playerSerial(), displayName(memberSession), 1, 1, stage);
+  /** Must be called outside synchronized(state) because profileResolver may query CharacterDao. */
+  MemberProfile resolveProfile(Session memberSession) {
+    if (memberSession == null) {
+      return null;
+    }
+    MemberProfile resolved = profileResolver == null ? null : profileResolver.apply(memberSession);
+    if (resolved == null) {
+      return defaultProfile(memberSession);
+    }
+    String fallback = fallbackDisplayName(memberSession);
+    String name = resolved.name() == null || resolved.name().isBlank() ? fallback : resolved.name();
+    long maxHp = Math.max(1L, resolved.maxHp());
+    long hp = Math.max(0L, Math.min(resolved.hp(), maxHp));
+    int maxMp = Math.max(0, resolved.maxMp());
+    int mp = Math.max(0, Math.min(resolved.mp(), maxMp));
+    return new MemberProfile(
+        name,
+        resolved.classType(),
+        Math.max(1, resolved.level()),
+        hp,
+        maxHp,
+        mp,
+        maxMp,
+        Math.max(0L, resolved.dps()),
+        Math.max(0, resolved.tierAttackPower()),
+        Math.max(0, resolved.overPower()),
+        Math.max(0, resolved.fatigue()),
+        Math.max(0, resolved.benefitType()),
+        resolved.isOvercome());
   }
 
-  static String displayName(Session memberSession) {
+  static MemberProfile defaultProfile(Session memberSession) {
+    return new MemberProfile(
+        fallbackDisplayName(memberSession), 1, 1, 1000L, 1000L, 500, 500, 0L, 0, 0, 0, 0, false);
+  }
+
+  MutableMember memberFromSession(Session memberSession) {
+    return memberFromProfile(memberSession, resolveProfile(memberSession));
+  }
+
+  MutableMember memberFromProfile(Session memberSession, MemberProfile profile) {
+    MemberProfile effective = profile == null ? defaultProfile(memberSession) : profile;
+    String stage = memberSession.currentStage() == null ? "" : memberSession.currentStage();
+    MutableMember member =
+        new MutableMember(
+            memberSession.characterId(),
+            memberSession.playerSerial(),
+            effective.name(),
+            effective.classType(),
+            effective.level(),
+            stage);
+    member.applyProfile(effective, stage);
+    return member;
+  }
+
+  /** Must be called outside synchronized(state) when a custom profileResolver is configured. */
+  String displayName(Session memberSession) {
+    if (profileResolver == null) {
+      return fallbackDisplayName(memberSession);
+    }
+    return resolveProfile(memberSession).name();
+  }
+
+  static String fallbackDisplayName(Session memberSession) {
     String acc = memberSession.account() == null ? "" : memberSession.account();
     return acc.isEmpty() ? "Player" + memberSession.characterId() : acc;
   }
