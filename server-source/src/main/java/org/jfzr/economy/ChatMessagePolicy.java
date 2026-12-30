@@ -20,10 +20,18 @@ import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.regex.Pattern;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class ChatMessagePolicy {
+  private static final Logger log = LoggerFactory.getLogger(ChatMessagePolicy.class);
   private static final int MAX_ACCOUNT_BUCKETS = 4096;
-  private static final int MAX_DESIGN_CODE_POINTS = 32;
+  private static final Set<String> ALLOWED_MEGAPHONE_DESIGNS = Set.of("", "standard");
+  static final int MAX_SENDER_NAME_CODE_POINTS = 32;
+  private static final Set<String> RESERVED_SENDER_TITLES =
+      Set.of("system", "guide", "perf", "room", "gm", "admin", "notice");
+  private static final String DECORATIVE_PREFIX_CHARS =
+      " \t[]【】()（）{}<>《》「」『』〈〉［］:：-_—·•*|/!！";
   private static final long NORMAL_WINDOW = Duration.ofSeconds(5).toNanos();
   private static final long MEGAPHONE_WINDOW = Duration.ofSeconds(10).toNanos();
   private static final long MEGAPHONE_REJECT_WINDOW = Duration.ofSeconds(5).toNanos();
@@ -145,31 +153,99 @@ final class ChatMessagePolicy {
     if (hasControlOrFormat(designType)) {
       throw new IllegalArgumentException("Invalid design type");
     }
-    String value = designType.strip();
-    if (value.isEmpty()) {
+    String normalized = designType.strip().toLowerCase(Locale.ROOT);
+    if (!ALLOWED_MEGAPHONE_DESIGNS.contains(normalized)) {
+      throw new IllegalArgumentException("Unsupported megaphone design type");
+    }
+    return normalized;
+  }
+
+  static String sanitizeSenderName(String rawName, int characterId) {
+    String stripped = stripDisallowedCodePoints(rawName).strip();
+    if (stripped.isEmpty()) {
+      String fallback = "Player#" + characterId;
+      log.warn(
+          "[Chat] Sender name empty after sanitization; fallback applied (characterId={}, fallback={})",
+          characterId,
+          fallback);
+      return fallback;
+    }
+    boolean truncated = false;
+    if (stripped.codePointCount(0, stripped.length()) > MAX_SENDER_NAME_CODE_POINTS) {
+      int endIndex = stripped.offsetByCodePoints(0, MAX_SENDER_NAME_CODE_POINTS);
+      stripped = stripped.substring(0, endIndex).strip();
+      truncated = true;
+    }
+    String escaped = escapeMarkup(stripped);
+    if (isReservedSenderTitle(stripped)) {
+      String rewritten = "Player:" + escaped;
+      log.warn(
+          "[Chat] Reserved sender title isolated (characterId={}, sanitized={})",
+          characterId,
+          rewritten);
+      return rewritten;
+    }
+    if (truncated || !stripped.equals(rawName) || !escaped.equals(stripped)) {
+      log.warn(
+          "[Chat] Sender name sanitized (characterId={}, truncated={}, sanitized={})",
+          characterId,
+          truncated,
+          escaped);
+    }
+    return escaped;
+  }
+
+  private static String stripDisallowedCodePoints(String rawName) {
+    if (rawName == null || rawName.isEmpty()) {
       return "";
     }
-    if (value.codePointCount(0, value.length()) > MAX_DESIGN_CODE_POINTS) {
-      int endIndex = value.offsetByCodePoints(0, MAX_DESIGN_CODE_POINTS);
-      value = value.substring(0, endIndex);
+    StringBuilder out = new StringBuilder(rawName.length());
+    for (int i = 0; i < rawName.length(); ) {
+      int cp = rawName.codePointAt(i);
+      i += Character.charCount(cp);
+      if (!isDisallowedCodePoint(cp)) {
+        out.appendCodePoint(cp);
+      }
     }
-    return escapeMarkup(value);
+    return out.toString();
+  }
+
+  private static boolean isReservedSenderTitle(String value) {
+    String folded = value.toLowerCase(Locale.ROOT);
+    int start = 0;
+    while (start < folded.length() && DECORATIVE_PREFIX_CHARS.indexOf(folded.charAt(start)) >= 0) {
+      start++;
+    }
+    String core = folded.substring(start);
+    for (String reserved : RESERVED_SENDER_TITLES) {
+      if (core.startsWith(reserved)) {
+        int nextIdx = reserved.length();
+        if (nextIdx == core.length()) {
+          return true;
+        }
+        char next = core.charAt(nextIdx);
+        if (next < 'a' || next > 'z') {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   static String escapeMarkup(String value) {
     return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
   }
 
+  private static boolean isDisallowedCodePoint(int cp) {
+    return Character.isISOControl(cp)
+        || Character.getType(cp) == Character.FORMAT
+        || Character.getType(cp) == Character.SURROGATE
+        || cp == 0x2028
+        || cp == 0x2029;
+  }
+
   private static boolean hasControlOrFormat(String value) {
-    return value
-        .codePoints()
-        .anyMatch(
-            c ->
-                Character.isISOControl(c)
-                    || Character.getType(c) == Character.FORMAT
-                    || Character.getType(c) == Character.SURROGATE
-                    || c == 0x2028
-                    || c == 0x2029);
+    return value.codePoints().anyMatch(ChatMessagePolicy::isDisallowedCodePoint);
   }
 
   private static String maskProfanity(String value) {

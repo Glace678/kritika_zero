@@ -16,11 +16,15 @@ import java.util.List;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.CombatActionRouter;
 import org.jfzr.handler.GameHandler;
+import org.jfzr.protocol.ActorEquipmentStatusSync;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -66,6 +70,7 @@ public final class PhaseBStageReplayRegression {
       testCrossMapWarpGate(handler, session, channel, db);
       StageClearPublicationCases.verify(handler, session, channel, db);
       testCombatReportListener(handler, session, channel);
+      testDeathHpResetAndTownSelfHeal(ctx, handler, session, channel, db);
       System.out.println("PASS PhaseBStageReplayRegression checks=" + checks);
     } finally {
       CombatActionRouter.clearCombatReportListener();
@@ -110,6 +115,11 @@ public final class PhaseBStageReplayRegression {
       System.out.println("PASS ordinary warp state checks=" + checks);
       return true;
     }
+    if ("--ordinary-combat-hp-reset".equals(mode)) {
+      testDeathHpResetAndTownSelfHeal(ctx, handler, session, channel, db);
+      System.out.println("PASS ordinary combat HP reset & town self-heal checks=" + checks);
+      return true;
+    }
     return false;
   }
 
@@ -122,7 +132,15 @@ public final class PhaseBStageReplayRegression {
     if (explicit != null) {
       throw new IllegalArgumentException("Missing stage resources: " + candidate);
     }
-    return Path.of("..", "..", "Resource").toAbsolutePath().normalize().toString();
+    Path fallback = Path.of("..", "..", "Resource").toAbsolutePath().normalize();
+    if (Files.isDirectory(fallback.resolve("Common/Script/Formula"))) {
+      return fallback.toString();
+    }
+    Path minimal = Path.of("resource-minimal").toAbsolutePath().normalize();
+    if (Files.isDirectory(minimal.resolve("Common/Script/Formula"))) {
+      return minimal.toString();
+    }
+    return fallback.toString();
   }
 
   private static ServerConfig buildConfig(Path dbPath, String resourceRoot) {
@@ -237,9 +255,13 @@ public final class PhaseBStageReplayRegression {
         "character_inventory_expansion", "inventory_expansion_product", "quest_rule_definition",
         "equipment_slot_map", "p4_account_collection"), false);
     try (Connection c = db.open(); Statement s = c.createStatement()) {
-      s.execute("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, BaseClass TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, BaseClass TEXT, BaseStatusId TEXT)");
       try {
         s.execute("ALTER TABLE ClassInfo ADD COLUMN BaseClass TEXT");
+      } catch (java.sql.SQLException ignored) {
+      }
+      try {
+        s.execute("ALTER TABLE ClassInfo ADD COLUMN BaseStatusId TEXT");
       } catch (java.sql.SQLException ignored) {
       }
       s.execute("CREATE TABLE IF NOT EXISTS stage_default_license(class_code TEXT, stage_id TEXT, difficulty TEXT, source TEXT)");
@@ -248,8 +270,15 @@ public final class PhaseBStageReplayRegression {
       s.execute("CREATE TABLE IF NOT EXISTS character_quest_history(character_id INTEGER, quest_id TEXT, completed_at INTEGER, submitted_at INTEGER, archived_at INTEGER, PRIMARY KEY(character_id, quest_id))");
       s.execute("CREATE TABLE IF NOT EXISTS character_dungeon_entry(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER, stage_id TEXT, difficulty TEXT, origin_village TEXT, origin_sector TEXT, origin_x REAL, origin_y REAL, origin_z REAL, entered_at INTEGER)");
       s.execute("CREATE TABLE IF NOT EXISTS equipment_slot_map(slot_name TEXT, group_name TEXT, slot_index INTEGER, equip_part INTEGER, tab_name TEXT, enabled INTEGER, note TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS DefaultStatusData(row_id INTEGER PRIMARY KEY, Key TEXT, StatusType TEXT, Range TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS vip_effect_status(vip_step TEXT, step_level INTEGER, status_key TEXT, status_value REAL)");
+      s.execute("CREATE TABLE IF NOT EXISTS vip_level_rule(level INTEGER, min_point INTEGER, tier TEXT, sub INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS account_vip(account_id INTEGER PRIMARY KEY, membership_expire TEXT, vip_point INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INTEGER, status_key TEXT, value REAL)");
+      s.execute("CREATE TABLE IF NOT EXISTS PopInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _parent_type TEXT, _ordinal TEXT, NpcId TEXT, Position TEXT, Direction TEXT, LocationId TEXT, TeamId TEXT, DefaultActionId TEXT)");
       s.execute("INSERT OR IGNORE INTO ClassInfo(row_id, Id, ClassType, BaseClass) VALUES(1,'WARRIOR','1','')");
       s.execute("INSERT OR IGNORE INTO equipment_slot_map VALUES('MAIN_WEAPON','BASIC',0,0,'EQUIPMENT_TAB',1,NULL)");
+      s.execute("INSERT OR IGNORE INTO PopInfo(row_id,_parent_table,_parent_row_id,_parent_type,_ordinal,NpcId,Position,Direction,LocationId,TeamId,DefaultActionId) VALUES(1,'Sector','3','Apple::Sdb::Sector','0','TestMob','(10,0)','(0,0,1)','','NPC','')");
       seedWorldAndAccountRows(s);
     }
   }
@@ -452,6 +481,144 @@ public final class PhaseBStageReplayRegression {
     dispatch(handler, session, 18750, new byte[18]);
     drainOpcodes(channel);
     check(seen.equals(List.of(2522, 16108, 18750)), "CombatReportListener received forwarded reports: " + seen);
+  }
+
+  private static void testDeathHpResetAndTownSelfHeal(
+      GameContext ctx, GameHandler handler, Session session, EmbeddedChannel channel, Database db)
+      throws Exception {
+    var ep01Graph = ctx.stageInfos().catalog().stage("Ep01Stage01");
+    if (ep01Graph != null && !ep01Graph.sectors().isEmpty()) {
+      try (Connection c = db.open()) {
+        int nextRowId = 100;
+        int ordinal = 0;
+        for (var entry : ep01Graph.sectors().entrySet()) {
+          String sectorId = entry.getKey();
+          var area = entry.getValue();
+          int rowId = "Sector01".equals(sectorId) ? 3 : ++nextRowId;
+          try (var upsert = c.prepareStatement(
+              "INSERT OR REPLACE INTO Sector(row_id,_parent_table,_parent_row_id,_ordinal,Id,"
+                  + "SectorCenterPosition,SectorPath,IsBossSector) "
+                  + "VALUES(?,'StageInfo','3',?,?,'(0,0,0)',?,?)")) {
+            upsert.setInt(1, rowId);
+            upsert.setString(2, Integer.toString(ordinal++));
+            upsert.setString(3, sectorId);
+            upsert.setString(4, area.map());
+            upsert.setString(5, Boolean.toString(area.boss()));
+            upsert.executeUpdate();
+          }
+          try (var del = c.prepareStatement(
+              "DELETE FROM PopInfo WHERE _parent_table='Sector' AND _parent_row_id=?")) {
+            del.setString(1, Integer.toString(rowId));
+            del.executeUpdate();
+          }
+          try (var ins = c.prepareStatement(
+              "INSERT INTO PopInfo(_parent_table,_parent_row_id,_parent_type,_ordinal,NpcId,"
+                  + "Position,Direction,LocationId,TeamId,DefaultActionId) "
+                  + "VALUES('Sector',?,'Apple::Sdb::Sector',?,?,?,?,?,?,?)")) {
+            for (var actor : area.initial()) {
+              ins.setString(1, Integer.toString(rowId));
+              ins.setString(2, Integer.toString(actor.ordinal()));
+              ins.setString(3, actor.npc());
+              ins.setString(4, actor.sourcePosition());
+              ins.setString(5, actor.sourceDirection());
+              ins.setString(6, actor.location());
+              ins.setString(7, actor.team());
+              ins.setString(8, actor.action());
+              ins.addBatch();
+            }
+            ins.executeBatch();
+          }
+        }
+      }
+    }
+    session.equipmentSnapshot(new EquipmentSnapshot(1L, List.of(), "rev-b2-hp-test"));
+    session.villageEntry(true);
+    session.currentStage("Ep01Village01");
+    session.combatSector("Sector01");
+
+    // Enter dungeon Ep01Stage01, complete stage load (0x9033), and simulate death.
+    dispatch(handler, session, 0xD20F, buildStartStageBody("Ep01Stage01", 1, true, false));
+    drainOpcodes(channel);
+    check(!session.villageEntry(), "entered dungeon sets villageEntry=false");
+    dispatch(handler, session, 0x9033, new byte[0]);
+    drainOpcodes(channel);
+    session.combatPlayerHp(0.0);
+    session.combatHits(21);
+
+    // 1) In-dungeon 0.0 HP must NOT be silently healed by ActorEquipmentStatusSync.publish.
+    session.actorStatusPublishedRevision(null);
+    ActorEquipmentStatusSync.publish(ctx, session);
+    drainOpcodes(channel);
+    Double maxHp = session.actorStatusValues().get("MaxHp");
+    check(maxHp != null && Double.isFinite(maxHp) && maxHp > 0.0, "MaxHp published > 0: " + maxHp);
+    check(session.combatPlayerHp() == 0.0, "in-dungeon 0.0 HP preserved after status publish");
+
+    // 2) Death restart via 0xD20F resets combatPlayerHp(-1.0) & combatHits(0), then publish refills MaxHp.
+    dispatch(handler, session, 0xD20F, buildStartStageBody("Ep01Stage01", 1, false, true));
+    drainOpcodes(channel);
+    check(session.combatPlayerHp() == -1.0, "death restart resets combatPlayerHp to -1.0");
+    check(session.combatHits() == 0, "death restart resets combatHits to 0");
+    dispatch(handler, session, 0x9033, new byte[0]);
+    drainOpcodes(channel);
+    session.actorStatusPublishedRevision(null);
+    ActorEquipmentStatusSync.publish(ctx, session);
+    drainOpcodes(channel);
+    check(session.combatPlayerHp() == maxHp, "publish after death restart refills MaxHp");
+
+    // 3) Rejected 0x943F ReturnVillage preserves 0.0 HP and combatHits.
+    session.combatPlayerHp(0.0);
+    session.combatHits(9);
+    try (Connection c = db.open(); Statement s = c.createStatement()) {
+      s.execute("DELETE FROM character_stage_clear WHERE character_id=1 AND stage_id='Ep01Stage01'");
+      s.execute("UPDATE character_progress SET tutorial_done=0, tutorial_stage='Ep01Stage01' WHERE character_id=1");
+    }
+    try {
+      dispatch(handler, session, 0x943F, new byte[0]);
+      List<Integer> rejectedOps = drainOpcodes(channel);
+      check(rejectedOps.contains(3695) && !rejectedOps.contains(11111),
+          "rejected ReturnVillage emits notice without ack: " + rejectedOps);
+      check(!session.villageEntry(), "rejected ReturnVillage keeps villageEntry=false");
+      check(session.combatPlayerHp() == 0.0, "rejected ReturnVillage preserves 0.0 HP");
+      check(session.combatHits() == 9, "rejected ReturnVillage preserves combatHits");
+    } finally {
+      try (Connection c = db.open(); Statement s = c.createStatement()) {
+        s.execute("UPDATE character_progress SET tutorial_done=1, tutorial_stage=NULL WHERE character_id=1");
+      }
+    }
+
+    // 4) Allowed 0x943F ReturnVillage resets HP/hits; legacy village 0.0 HP self-heals on publish.
+    dispatch(handler, session, 0x943F, new byte[0]);
+    List<Integer> returnOps = drainOpcodes(channel);
+    check(returnOps.contains(11111), "allowed ReturnVillage emits 0x2B67 ack: " + returnOps);
+    check(session.villageEntry(), "allowed ReturnVillage sets villageEntry=true");
+    check(session.combatPlayerHp() == -1.0, "allowed ReturnVillage resets combatPlayerHp to -1.0");
+    check(session.combatHits() == 0, "allowed ReturnVillage resets combatHits to 0");
+    session.actorStatusPublishedRevision(null);
+    ActorEquipmentStatusSync.publish(ctx, session);
+    drainOpcodes(channel);
+    check(session.combatPlayerHp() == maxHp, "publish after death return-village refills MaxHp");
+
+    session.combatPlayerHp(0.0);
+    session.actorStatusPublishedRevision(null);
+    ActorEquipmentStatusSync.publish(ctx, session);
+    drainOpcodes(channel);
+    check(session.combatPlayerHp() == maxHp, "village 0.0 HP self-heals to MaxHp on publish");
+  }
+
+  private static byte[] buildStartStageBody(
+      String stageId, int difficulty, boolean firstEntry, boolean restart) {
+    return new PacketWriter()
+        .u32(ItemHash.of(stageId))
+        .u32(difficulty)
+        .u8(firstEntry ? 1 : 0)
+        .bytes(RoleListBuilder.wstr(""))
+        .u8(restart ? 1 : 0)
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .u32(0)
+        .u32(0)
+        .toByteArray();
   }
 
   static void dispatch(GameHandler handler, Session session, int opcode, byte[] body) {

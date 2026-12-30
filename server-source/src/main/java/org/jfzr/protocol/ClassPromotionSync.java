@@ -7,8 +7,11 @@
 package org.jfzr.protocol;
 
 import java.util.List;
+import java.util.Map;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.CharacterPromotionDao;
+import org.jfzr.data.dao.SkillInstanceDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.session.Session;
 
@@ -39,7 +42,15 @@ public final class ClassPromotionSync {
           if (clientSession.playerSerial() != 0) {
             gameContext.sendPacket(
                 clientSession,
-                new Packet(6821, skillLevel(text, 0, clientSession.playerSerial(), number)));
+                new Packet(
+                    6821,
+                    skillLevel(
+                        gameContext.database(),
+                        character.id(),
+                        text,
+                        0,
+                        clientSession.playerSerial(),
+                        number)));
           }
         }
 
@@ -52,7 +63,13 @@ public final class ClassPromotionSync {
                 (java.lang.Iterable<?>)
                     (clientSession.playerSerial() == 0 ? List.of() : change.grantedSkills())) {
           byte[] currentSkillLevel =
-              skillLevel(currentText, 1, clientSession.playerSerial(), number);
+              skillLevel(
+                  gameContext.database(),
+                  character.id(),
+                  currentText,
+                  1,
+                  clientSession.playerSerial(),
+                  number);
           gameContext.sendPacket(clientSession, new Packet(6821, currentSkillLevel));
         }
 
@@ -82,6 +99,47 @@ public final class ClassPromotionSync {
         ActorEquipmentStatusSync.publish(gameContext, clientSession);
       }
     }
+  }
+
+  public static byte[] skillLevel(
+      Map<String, Object> skillInstance, int actorSerial, int skillTabIndex) {
+    if (skillInstance == null || skillTabIndex < 0 || skillTabIndex > 65535) {
+      throw new IllegalArgumentException("Invalid skill state");
+    }
+    return ActorInventoryNativeCodec.encode(
+        6821,
+        Map.of(
+            "ActorSerial",
+            Integer.toUnsignedLong(actorSerial),
+            "Skills",
+            List.of(Map.of("Value", skillInstance)),
+            "RemovedEventOptionSerials",
+            List.of(),
+            "IsLearnSkill",
+            0L,
+            "SkillTabIndex",
+            (long) skillTabIndex));
+  }
+
+  public static byte[] skillLevel(
+      Database database,
+      long characterId,
+      String skillId,
+      int level,
+      int actorSerial,
+      int skillTabIndex) {
+    if (database != null && characterId > 0) {
+      try {
+        Map<String, Object> instance =
+            new SkillInstanceDao(database).value(characterId, skillId, level);
+        return skillLevel(instance, actorSerial, skillTabIndex);
+      } catch (IllegalStateException fallback) {
+        if (level > 0) {
+          throw fallback;
+        }
+      }
+    }
+    return skillLevel(skillId, level, actorSerial, skillTabIndex);
   }
 
   public static byte[] skillLevel(

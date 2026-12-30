@@ -6,17 +6,17 @@ package org.jfzr.protocol;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 /** Legacy offline replies, isolated from the production wave engine. The battle monitor owns this holder. */
 final class StageWaveReplies {
-    final Map<Integer, byte[]> bodies = new ConcurrentHashMap<>();
+    final Map<Integer, byte[]> bodies = new LinkedHashMap<>();
     byte[] ack;
     int owner;
 
     void reset() {
       bodies.clear();
       ack = null;
+      owner = 0;
     }
 
     Map<Integer, byte[]> takeBodies() {

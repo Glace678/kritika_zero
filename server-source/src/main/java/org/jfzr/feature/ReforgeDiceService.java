@@ -190,9 +190,13 @@ public final class ReforgeDiceService {
 
   private static TargetDice resolveTargetDice(
       Connection connection, int characterId, ReforgeRequest request) throws SQLException {
+    String expireClause = unexpiredClause(connection);
     if (request.instanceId() > 0L) {
       String sql =
-          "SELECT id, item_id FROM character_inventory WHERE id = ? AND character_id = ? LIMIT 1";
+          "SELECT id, item_id FROM character_inventory "
+              + "WHERE id = ? AND character_id = ? AND stack_count > 0"
+              + expireClause
+              + " LIMIT 1";
       try (PreparedStatement query = connection.prepareStatement(sql)) {
         query.setLong(1, request.instanceId());
         query.setInt(2, characterId);
@@ -204,9 +208,13 @@ public final class ReforgeDiceService {
     String sql =
         hasTab
             ? "SELECT id, item_id FROM character_inventory "
-                + "WHERE character_id = ? AND tab = ? AND slot_index = ? LIMIT 2"
+                + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND stack_count > 0"
+                + expireClause
+                + " LIMIT 2"
             : "SELECT id, item_id FROM character_inventory "
-                + "WHERE character_id = ? AND slot_index = ? LIMIT 2";
+                + "WHERE character_id = ? AND slot_index = ? AND stack_count > 0"
+                + expireClause
+                + " LIMIT 2";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setInt(1, characterId);
       if (hasTab) {
@@ -217,6 +225,13 @@ public final class ReforgeDiceService {
       }
       return readSingleTargetDice(query);
     }
+  }
+
+  private static String unexpiredClause(Connection connection) throws SQLException {
+    if (!StockLedgerRows.hasColumn(connection, "character_inventory", "expire_time")) {
+      return "";
+    }
+    return " AND (expire_time IS NULL OR trim(expire_time) = '' OR datetime(expire_time) > datetime('now'))";
   }
 
   private static TargetDice readSingleTargetDice(PreparedStatement query) throws SQLException {
@@ -293,8 +308,9 @@ public final class ReforgeDiceService {
       throws SQLException {
     String sql =
         "SELECT id, stack_count FROM character_inventory "
-            + "WHERE character_id = ? AND item_id = ? AND equipped = 0 AND id != ? AND stack_count > 0 "
-            + "ORDER BY slot_index ASC, id ASC";
+            + "WHERE character_id = ? AND item_id = ? AND equipped = 0 AND id != ? AND stack_count > 0"
+            + unexpiredClause(connection)
+            + " ORDER BY slot_index ASC, id ASC";
     List<MaterialStack> stacks = new ArrayList<>();
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setInt(1, characterId);
