@@ -53,8 +53,9 @@ public final class CharacterDeleteGuardsRegression {
       verifyCreateClassValidation(ctx, game);
       verifyCrossAccountActiveNameUniqueness(ctx, game);
       verifyConcurrentCrossAccountCreationRace(ctx);
+      verifySameAccountCooldownRejectionAndShadowingHandlers(ctx, game);
       System.out.println(
-          "CHARACTER_DELETE_GUARDS_OK: select-pending, select-expired, delete-expired, restore-expired, create-purge, rolelist-purge, create-class-validation, cross-account-unique-name, concurrent-create-race");
+          "CHARACTER_DELETE_GUARDS_OK: select-pending, select-expired, delete-expired, restore-expired, create-purge, rolelist-purge, create-class-validation, cross-account-unique-name, concurrent-create-race, same-account-cooldown-shadowing");
     } finally {
       restoreProp("jfzr.db.path", prevDb);
       restoreProp("jfzr.resource.root", prevRes);
@@ -194,6 +195,26 @@ public final class CharacterDeleteGuardsRegression {
     schema.executeUpdate(
         "CREATE TABLE IF NOT EXISTS ClassInfo("
             + "row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, IsCreateableClass TEXT)");
+    schema.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS Skill("
+            + "Id TEXT, OwnerClassType TEXT, UsableClassTypeList TEXT, SkillType TEXT,"
+            + " SkillDetailInfo_MinLevelToLearn TEXT, SkillDetailInfo_LearnInterval TEXT,"
+            + " SkillDetailInfo_MaxLevel TEXT, SkillDetailInfo_AutoLearnSkillLevel TEXT,"
+            + " SkillDetailInfo_LimitedLevel TEXT, SkillDetailInfo_SpToLearn TEXT)");
+    schema.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS promotion_default_quick_slot("
+            + "class_id TEXT, slot INTEGER, skill_id TEXT)");
+    schema.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS skill_level_growth_rule(skill_id TEXT, enabled INTEGER)");
+    schema.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS character_item_quick_slot("
+            + "character_id INTEGER NOT NULL, skill_tab INTEGER NOT NULL DEFAULT 0,"
+            + " slot INTEGER NOT NULL, item_id TEXT NOT NULL,"
+            + " PRIMARY KEY(character_id, skill_tab, slot))");
+    schema.executeUpdate(
+        "CREATE TABLE IF NOT EXISTS character_quick_slot_state("
+            + "character_id INTEGER PRIMARY KEY, initialized INTEGER NOT NULL DEFAULT 1,"
+            + " manually_changed INTEGER NOT NULL DEFAULT 0)");
     schema.executeUpdate(
         "INSERT OR IGNORE INTO ClassInfo(row_id, Id, ClassType, IsCreateableClass) VALUES "
             + "(1, 'WARRIOR', '1', 'true'),"
@@ -477,6 +498,107 @@ public final class CharacterDeleteGuardsRegression {
     require(
         countActiveByName(ctx.database(), "RaceHero") == 1,
         "concurrent creation must leave exactly 1 active RaceHero row");
+  }
+
+  private static void verifySameAccountCooldownRejectionAndShadowingHandlers(
+      GameContext ctx, GameHandler game) throws Exception {
+    String login = "same_acc_shadow";
+    long accountId = ctx.accounts().findOrCreate(login, "").id();
+    CharacterDao dao = ctx.characters();
+    CharacterDao.Character oldHero = dao.create(accountId, 0, "Hero", 1);
+    require(oldHero != null, "seed Hero failed");
+    require(dao.markDeleted(login, "Hero"), "markDeleted Hero must succeed");
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = new Session("same-acc-shadow-session", channel, Stage.GAME);
+      session.account(login);
+      session.accountId(accountId);
+      ctx.sessions().add(session);
+      ctx.sessions().claimAccountOwnership(session);
+
+      // 1. 同一账号在冷静期内重建同名角色必须被 CharacterLifecycle 明确拒绝
+      drainPackets(channel);
+      int slot = CharacterLifecycle.availableCreationSlot(game, session, login, "Hero", 1);
+      require(slot == -1, "同账号软删冷静期内 availableCreationSlot 必须拒绝重名 Hero");
+      require(
+          hasExactPayload(drainPackets(channel), OP_CREATE_REPLY, CreateReplyBuilder.buildNg(6)),
+          "同账号软删冷静期重名建角必须返回 buildNg(6)");
+      require(dao.listByLogin(login).size() == 1, "拒绝重名建角后不得产生第二行记录");
+
+      // 2. 手工构造历史同账号同名（slot=0 软删 Hero + slot=1 活跃 Hero），验证选角/恢复/pushRoleList 消歧
+      long activeId = insertRawActiveCharacter(ctx.database(), accountId, 1, "Hero");
+      game.onPacket(session, new Packet(OpcodeCatalog.OP_SELECT_PLAYER, wstrPacket("Hero")));
+      require(
+          session.characterId() == activeId,
+          "历史同名数据下 SelectPlayer 必须选中活跃角色 id=" + activeId + "，实际=" + session.characterId());
+
+      // 恢复请求在活跃同名存在时必须针对待删行校验并拒绝，避免破坏活跃行
+      drainPackets(channel);
+      CharacterLifecycle.onRestorePlayer(game, session, new Packet(0, wstrPacket("Hero")));
+      List<Packet> restoreReplies = drainPackets(channel);
+      require(
+          hasReplyCode(restoreReplies, OP_RESTORE_REPLY, 1),
+          "历史同名数据下 RestorePlayer 在活跃行存在时必须返回 NG (1)");
+
+      // 旧软删行跨过到期时间后，按 ID 判定仅旧行过期，pushRoleList 仅清理旧软删行而不误清理新活跃角色
+      String past = LocalDateTime.now().minusMinutes(5).toString();
+      setDeleteAtById(ctx.database(), oldHero.id(), past);
+      require(dao.isDeleteExpiredById(oldHero.id()), "旧软删行到期后按 ID 判定必须为已过期");
+      require(!dao.isDeleteExpiredById(activeId), "旧软删行到期时新活跃角色按 ID 判定不得为已过期");
+      drainPackets(channel);
+      game.onPacket(session, new Packet(OpcodeCatalog.OP_LIST_PLAYERS, new byte[0]));
+      require(dao.findById(oldHero.id()) == null, "旧软删行到期后应被 pushRoleList 清理");
+      CharacterDao.Character remainingActive = dao.findById(activeId);
+      require(
+          remainingActive != null && "Hero".equals(remainingActive.name()),
+          "旧软删行到期后新活跃角色必须完整保留");
+      require(
+          !dao.isDeletePendingById(activeId) && !dao.isDeleteExpiredById(activeId),
+          "新活跃角色状态必须保持活跃");
+
+      // 3. 历史同名数据下 DeletePlayer 必须定位并软删活跃行，而非命中旧软删行走幂等跳过
+      CharacterDao.Character oldHero2 = dao.create(accountId, 2, "HeroDel", 1);
+      require(oldHero2 != null && dao.markDeletedById(oldHero2.id()), "seed HeroDel pending failed");
+      long activeId2 = insertRawActiveCharacter(ctx.database(), accountId, 3, "HeroDel");
+      drainPackets(channel);
+      game.onPacket(session, new Packet(OpcodeCatalog.OP_DELETE_PLAYER, wstrPacket("HeroDel")));
+      require(
+          hasReplyCode(drainPackets(channel), OP_DELETE_REPLY, 0),
+          "历史同名数据下 DeletePlayer 必须返回 OK (0)");
+      require(
+          dao.isDeletePendingById(activeId2),
+          "历史同名数据下 DeletePlayer 必须将活跃角色 id=" + activeId2 + " 标记为待删");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static long insertRawActiveCharacter(
+      Database db, long accountId, int slot, String name) throws SQLException {
+    String sql =
+        "INSERT INTO game_character(account_id, slot_index, name, class_id, level, exp, gold, dia)"
+            + " VALUES (?, ?, ?, 1, 1, 0, 0, 0) RETURNING id";
+    try (var conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, accountId);
+      ps.setInt(2, slot);
+      ps.setString(3, name);
+      try (var rs = ps.executeQuery()) {
+        require(rs.next(), "insertRawActiveCharacter failed");
+        return rs.getLong(1);
+      }
+    }
+  }
+
+  private static void setDeleteAtById(Database db, long characterId, String value)
+      throws SQLException {
+    try (var conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement("UPDATE game_character SET delete_at = ? WHERE id = ?")) {
+      ps.setString(1, value);
+      ps.setLong(2, characterId);
+      ps.executeUpdate();
+    }
   }
 
   private static boolean hasExactPayload(List<Packet> packets, int opcode, byte[] expected) {

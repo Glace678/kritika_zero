@@ -235,17 +235,17 @@ final class RoleSelection {
 
   private static boolean rejectDeletedCharacter(
       GameHandler game, Session clientSession, CharacterDao.Character currentCharacter) {
-    String account = clientSession.account();
-    String name = currentCharacter.name();
-    boolean pending = game.ctx.characters().isDeletePending(account, name);
-    boolean expired = !pending && game.ctx.characters().isDeleteExpired(account, name);
+    long characterId = currentCharacter.id();
+    boolean pending = game.ctx.characters().isDeletePendingById(characterId);
+    boolean expired = !pending && game.ctx.characters().isDeleteExpiredById(characterId);
     if (!pending && !expired) {
       return false;
     }
     log.warn(
-        "[Game] 拒绝选角：角色 '{}'（账号={}）处于{}",
-        name,
-        account,
+        "[Game] 拒绝选角：角色 '{}'（账号={}，id={}）处于{}",
+        currentCharacter.name(),
+        clientSession.account(),
+        characterId,
         expired ? "已到期删除状态" : "删除冷静期");
     return true;
   }
