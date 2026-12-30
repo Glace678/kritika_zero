@@ -855,7 +855,8 @@ public final class LoopG12StageRankingEventRegression {
                 + "(701, 'run-a1', 'Arena_Stage01', 'INFINITE_5', 24.5, 4000, 3000, 'h1'), "
                 + "(702, 'run-a2', 'Arena_Stage01', 'MASTER', 31.0, 2000, 1500, 'h2'), "
                 + "(701, 'run-mw1', 'MonsterWave_Stage01', 'INFINITE_8', 48.0, 6000, 5000, 'h3'), "
-                + "(702, 'run-mw2', 'MonsterWave_Stage01', 'INFINITE_8', 42.0, 6000, 5000, 'h4')");
+                + "(702, 'run-mw2', 'MonsterWave_Stage01', 'INFINITE_8', 42.0, 6000, 5000, 'h4'), "
+                + "(701, 'run-n1', 'Ep01Stage01', 'HERO', 18.0, 1200, 800, 'h5')");
       }
 
       Session alpha = makeSession(701, 9701L, 7010, "SyncAlpha");
@@ -894,7 +895,7 @@ public final class LoopG12StageRankingEventRegression {
       check(asLong(betaWaveSearch, "RankNumber") == 1L && "SyncBeta".equals(betaWaveSearch.get("PlayerId")),
           "bridge monster wave search finds SyncBeta at rank 1");
 
-      // Graded reward unlocked by synced clear, then duplicate blocked
+      // Graded reward unlocked by synced clear, then duplicate, alias double-dip, and normal stage blocked
       Map<String, Object> gradedClaim = dispatchAndDecode(
           bridgeDb, alpha, P12CombatStageService.OP_REQUEST_GRADED_REWARD, new PacketWriter().u32(5).toByteArray());
       check(asLong(gradedClaim, "ClearedSectorCount") == 5L && asInt(gradedClaim, "MvpPlayerClass") == 2,
@@ -902,6 +903,27 @@ public final class LoopG12StageRankingEventRegression {
       Map<String, Object> gradedDup = dispatchAndDecode(
           bridgeDb, alpha, P12CombatStageService.OP_REQUEST_GRADED_REWARD, new PacketWriter().u32(5).toByteArray());
       check(asLong(gradedDup, "ClearedSectorCount") == 0L, "bridge graded reward duplicate rejected");
+      Map<String, Object> gradedAliasDup = dispatchAndDecode(
+          bridgeDb, alpha, P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+          new PacketWriter().bytes(RoleListBuilder.wstr("Arena_Stage01")).u32(5).toByteArray());
+      check(asLong(gradedAliasDup, "ClearedSectorCount") == 0L,
+          "bridge graded reward Arena_Stage01 alias double-dip rejected");
+      Map<String, Object> gradedNormalStage = dispatchAndDecode(
+          bridgeDb, alpha, P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+          new PacketWriter().bytes(RoleListBuilder.wstr("Ep01Stage01")).u32(9).toByteArray());
+      check(asLong(gradedNormalStage, "ClearedSectorCount") == 0L,
+          "bridge graded reward Ep01Stage01 normal stage rejected");
+      check(countGradedLedgerRows(bridgeDb, 701) == 1,
+          "bridge graded reward ledger keeps only 1 legitimate grant for SyncAlpha");
+      try (Connection conn = bridgeDb.open();
+          PreparedStatement ps = conn.prepareStatement(
+              "SELECT COUNT(*) FROM g12_graded_stage_progress "
+                  + "WHERE character_id = 701 AND stage_id IN ('Arena_Stage01', 'Ep01Stage01')")) {
+        try (ResultSet rs = ps.executeQuery()) {
+          check(rs.next() && rs.getInt(1) == 0,
+              "g12_graded_stage_progress contains no Arena_Stage01 or Ep01Stage01 dirty keys");
+        }
+      }
 
       // Watchable room auto-registration on OP_RENEW_SECTOR and auto-close on OP_STAGE_FAIL & town return
       alpha.currentStage("Ep03Stage02");

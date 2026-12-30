@@ -17,6 +17,7 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.feature.StageGradedRewardStore;
 import org.jfzr.feature.StageRankingStore;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -54,7 +55,8 @@ public final class StageRankingHardeningRegression {
     P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(opcode);
     check(sink.size() == 1, "single reply for op=0x" + Integer.toHexString(opcode));
     byte[] replyBody = sink.get(0).body();
-    if (!StageRankingStore.supportsStageRank(opcode)) {
+    if (!StageRankingStore.supportsStageRank(opcode)
+        && opcode != P12CombatStageService.OP_REQUEST_GRADED_REWARD) {
       return P12BinaryWireCodec.decodeReply(schema, replyBody);
     }
     var reader = new org.jfzr.protocol.PacketReader(replyBody);
@@ -84,6 +86,20 @@ public final class StageRankingHardeningRegression {
               int units = reader.u16();
               byte[] raw = reader.bytes(units * 2);
               yield new String(raw, 0, Math.max(0, raw.length - 2), java.nio.charset.StandardCharsets.UTF_16LE);
+            }
+            case "map" -> {
+              reader.u16();
+              reader.u16();
+              int count = (int) reader.u32();
+              var map = new java.util.LinkedHashMap<String, Long>();
+              for (int i = 0; i < count; i++) {
+                int units = reader.u16();
+                byte[] raw = reader.bytes(units * 2);
+                String k = new String(
+                    raw, 0, Math.max(0, raw.length - 2), java.nio.charset.StandardCharsets.UTF_16LE);
+                map.put(k, reader.u32());
+              }
+              yield map;
             }
             case "array" -> {
               reader.u16();
@@ -348,6 +364,78 @@ public final class StageRankingHardeningRegression {
         "dirty overbound arena sectors rejected on explicit overbound tier claim");
   }
 
+  private static void verifyGradedRewardBlocksLegacyDirtyRowsAndAllowsTownFallback(
+      Database db, P12WaveStateDao dao) throws Exception {
+    int charId = 40_002;
+    long now = System.currentTimeMillis();
+    try (Connection conn = db.open()) {
+      StageGradedRewardStore.ensureSchema(conn);
+      try (PreparedStatement ps = conn.prepareStatement(
+          "INSERT OR REPLACE INTO g12_graded_stage_progress "
+              + "(character_id, stage_id, cleared_sectors, mvp_class_type, last_clear_time_ms, updated_at) "
+              + "VALUES (?, ?, ?, 2, 15000, ?)")) {
+        ps.setInt(1, charId);
+        ps.setString(2, "Ep01Stage01");
+        ps.setInt(3, 9);
+        ps.setLong(4, now);
+        ps.executeUpdate();
+        ps.setString(2, "Arena_Stage01");
+        ps.setInt(3, 5);
+        ps.executeUpdate();
+        ps.setString(2, StageGradedRewardStore.DEFAULT_GRADED_STAGE);
+        ps.setInt(3, 5);
+        ps.executeUpdate();
+      }
+    }
+
+    Session session = makeSession(charId, "LegacyDirtyHero");
+    Map<String, Object> dirtyNormalClaim = dispatchAndDecode(
+        db, session, P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+        new PacketWriter().bytes(RoleListBuilder.wstr("Ep01Stage01")).u32(9).toByteArray());
+    check(asLong(dirtyNormalClaim, "ClearedSectorCount") == 0L,
+        "legacy dirty Ep01Stage01 row rejected on 0x7408");
+
+    Map<String, Object> canonicalClaim = dispatchAndDecode(
+        db, session, P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+        new PacketWriter().bytes(RoleListBuilder.wstr(StageGradedRewardStore.DEFAULT_GRADED_STAGE))
+            .u32(5).toByteArray());
+    check(asLong(canonicalClaim, "ClearedSectorCount") == 5L,
+        "canonical ARENA_GRADED tier 5 granted once");
+
+    Map<String, Object> aliasClaim = dispatchAndDecode(
+        db, session, P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+        new PacketWriter().bytes(RoleListBuilder.wstr("Arena_Stage01")).u32(5).toByteArray());
+    check(asLong(aliasClaim, "ClearedSectorCount") == 0L,
+        "legacy dirty Arena_Stage01 row blocked after canonical tier 5 claim");
+
+    Map<String, Object> variantClaim = dispatchAndDecode(
+        db, session, P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+        new PacketWriter().bytes(RoleListBuilder.wstr(" arena_stage01 ")).u32(5).toByteArray());
+    check(asLong(variantClaim, "ClearedSectorCount") == 0L,
+        "whitespace/case variant arena_stage01 blocked after canonical tier 5 claim");
+
+    // Town return with empty stageId falls back to DEFAULT_GRADED_STAGE, while explicit village is rejected
+    session.currentStage("Ep01Village01");
+    Map<String, Object> explicitVillageClaim = dispatchAndDecode(
+        db, session, P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+        new PacketWriter().bytes(RoleListBuilder.wstr("Ep01Village01")).u32(3).toByteArray());
+    check(asLong(explicitVillageClaim, "ClearedSectorCount") == 0L,
+        "explicit Ep01Village01 stage rejected on 0x7408");
+
+    Map<String, Object> townEmptyStageClaim = dispatchAndDecode(
+        db, session, P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+        new PacketWriter().u32(3).toByteArray());
+    check(asLong(townEmptyStageClaim, "ClearedSectorCount") == 3L,
+        "empty stageId from Ep01Village01 falls back to ARENA_GRADED and grants tier 3");
+
+    check(StageGradedRewardStore.maxClaimedGradedTier(dao, charId, "") == 5,
+        "maxClaimedGradedTier empty stageId returns canonical tier 5");
+    check(StageGradedRewardStore.maxClaimedGradedTier(dao, charId, "Arena_Stage01") == 5,
+        "maxClaimedGradedTier Arena_Stage01 alias returns canonical tier 5");
+    check(StageGradedRewardStore.maxClaimedGradedTier(dao, charId, "Ep01Stage01") == 0,
+        "maxClaimedGradedTier invalid stage Ep01Stage01 returns 0");
+  }
+
   private static void verifyGuildLeaderboardModesSeasonsAndOver100(Database db, P12WaveStateDao dao)
       throws Exception {
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
@@ -455,6 +543,7 @@ public final class StageRankingHardeningRegression {
       verifyCaseInsensitiveSearchAndWirePackets(db, dao);
       verifyRecordClearBoundsAndClearTimeSemantics(dao);
       verifyGradedRewardBlocksDirtyOverboundSectors(db);
+      verifyGradedRewardBlocksLegacyDirtyRowsAndAllowsTownFallback(db, dao);
       verifyGuildLeaderboardModesSeasonsAndOver100(db, dao);
       verifyLegacyGuildCompetitionSchemaMigration(dir);
     } finally {
