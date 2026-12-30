@@ -58,7 +58,7 @@ public interface Convex {
             if (end.minus(start).dot(direction) > 0) {
                 endpoint = end;
             }
-            if (thickness == 0 || direction.normSquared() == 0) {
+            if (thickness == 0 || direction.maxAbsComponent() == 0) {
                 return endpoint;
             }
             return endpoint.plus(direction.normalized().times(thickness));
