@@ -70,11 +70,14 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   private final AtomicLong isolatedOpcodeHits = new AtomicLong();
   private final AtomicLong unregisteredOpcodeHits = new AtomicLong();
   private final AtomicLong loadingGateBlockedHits = new AtomicLong();
+  private final AtomicLong loadingGateViolations = new AtomicLong();
   private final OpcodeRateLimiter isolatedLogLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   private final OpcodeRateLimiter unregisteredLogLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   private final OpcodeRateLimiter loadingGateLogLimiter =
+      new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
+  private final OpcodeRateLimiter loadingGateViolationLogLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   private final OpcodeRateLimiter unroutedDetailLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
@@ -540,8 +543,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           session.account());
       return;
     }
-    if (session.gate() != null && session.gate().isOpen() && !target.allowDuringLoading()) {
-      recordLoadingGateBlocked(session, packet, target);
+    if (blockOrDisconnectLoadingGate(session, packet, target)) {
       return;
     }
     try {
@@ -586,6 +588,46 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   long loadingGateBlockedHits() {
     return this.loadingGateBlockedHits.get();
+  }
+
+  long loadingGateViolations() {
+    return this.loadingGateViolations.get();
+  }
+
+  private boolean blockOrDisconnectLoadingGate(
+      Session session, Packet packet, Target<GameHandler> target) {
+    var gate = session.gate();
+    if (gate == null) {
+      return false;
+    }
+    boolean gateOpen = gate.isOpen();
+    if (gate.expired() || gate.overflowed()) {
+      closeLoadingGateViolation(session, packet, target, gate.overflowed() ? "overflow" : "timeout");
+      return true;
+    }
+    if (gateOpen && !target.allowDuringLoading()) {
+      recordLoadingGateBlocked(session, packet, target);
+      return true;
+    }
+    return false;
+  }
+
+  private void closeLoadingGateViolation(
+      Session session, Packet packet, Target<GameHandler> target, String reason) {
+    long hits = this.loadingGateViolations.incrementAndGet();
+    if (this.loadingGateViolationLogLimiter.tryAcquire(
+        packet.opcode(), System.currentTimeMillis(), AUDIT_LOG_WINDOW_MS)) {
+      log.warn(
+          "[Game] closing session due to loading gate {} route={} op={} session={} account={} hits={}",
+          reason,
+          target.name(),
+          packet.opcodeHex(),
+          sessionId(session),
+          sessionAccount(session),
+          hits);
+    }
+    session.revoke();
+    closeChannelQuietly(session);
   }
 
   private void recordLoadingGateBlocked(
