@@ -197,7 +197,7 @@ public final class PromotionOptionalActionRegression {
     migrate(fixture, true);
   }
 
-  private static void abilitySchema(Statement sql) throws Exception {
+  static void abilitySchema(Statement sql) throws Exception {
     String tables = """
         CREATE TABLE game_character(id INTEGER PRIMARY KEY,level INT,class_id INT,updated_at TEXT);
         CREATE TABLE character_progression(character_id INTEGER PRIMARY KEY,exp INT DEFAULT 0,skill_points INT,updated_at TEXT);
@@ -290,7 +290,7 @@ public final class PromotionOptionalActionRegression {
     return original;
   }
 
-  private static void promotionSchema(Statement sql) throws Exception {
+  static void promotionSchema(Statement sql) throws Exception {
     String setup = """
         ALTER TABLE Skill ADD COLUMN SkillDetailInfo_AutoLearnSkillLevel INT;
         ALTER TABLE Skill ADD COLUMN SkillType TEXT;
@@ -311,7 +311,7 @@ public final class PromotionOptionalActionRegression {
     }
   }
 
-  private static void promotionRule(java.sql.Connection connection, String id, List<String> classes)
+  static void promotionRule(java.sql.Connection connection, String id, List<String> classes)
       throws Exception {
     var xml = new StringBuilder("<item><AcceptCondition><Classes>");
     for (String name : classes) {
@@ -414,6 +414,10 @@ public final class PromotionOptionalActionRegression {
 
   public static void main(String[] args) throws Exception {
     Path root = Files.createTempDirectory(Path.of(args[0]).toRealPath(), "promotion-action-test-");
+    if (args.length == 3 && "--grant-receipt".equals(args[1])) {
+      PromotionGrantReceiptCases.run(root, args[2]);
+      return;
+    }
     if (args.length == 2 && "--ability-edits".equals(args[1])) {
       ordinaryAbilities(root);
       return;

@@ -9,6 +9,7 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -37,8 +38,7 @@ public final class CharacterPromotionDao {
     capturePromotionSkillBackup(db, characterId, rule, state, skillPoints, removedSkills, oldSlots);
     var grantedSkills = new ArrayList<String>();
     insertConfiguredPromotionSkills(db, characterId, rule, transition.defaultSkills(), grantedSkills);
-    commitPromotionState(db, characterId, rule, nextClass, transition.previousId(),
-        transition.previousType(), transition.nextType(), skillPoints);
+    commitPromotionState(db, characterId, rule, nextClass, transition, skillPoints);
     removeOldClassOffers(db, characterId, transition.previousId(), nextClass);
     return new Change(transition.previousId(), nextClass, transition.previousType(), transition.nextType(),
         List.copyOf(grantedSkills), List.copyOf(removedSkills), List.copyOf(oldSlots),
@@ -70,7 +70,7 @@ public final class CharacterPromotionDao {
         }
         remove.setLong(1, characterId);
         remove.setString(2, questId);
-        remove.executeUpdate();
+        requireWritten(remove, 1, "remove old class offer");
       }
     }
   }
@@ -190,58 +190,71 @@ public final class CharacterPromotionDao {
     }
   }
 
-  private static void capturePromotionSkillBackup(
-      Connection connection,
-      long grantId,
-      QuestRulesDao.Rule rule,
-      CharacterProgressionDao.State currentState,
-      int localNumber,
-      List<String> entries,
-      List<Integer> currentEntries)
-      throws java.sql.SQLException {
-    try (PreparedStatement findCharacterSkill =
-        connection.prepareStatement(
-            "SELECT skill_id,slot_order FROM character_skill WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%'")) {
-      findCharacterSkill.setLong(1, grantId);
-
-      try (ResultSet currentRows = findCharacterSkill.executeQuery()) {
-        collectPreviousSkills(currentRows, entries, currentEntries);
+  private static void capturePromotionSkillBackup(Connection db, long characterId,
+      QuestRulesDao.Rule rule, CharacterProgressionDao.State state, int skillPoints,
+      List<String> removedSkills, List<Integer> oldSlots) throws SQLException {
+    try (var query = db.prepareStatement(
+        "SELECT skill_id,slot_order FROM character_skill WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%'")) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
+        collectPreviousSkills(rows, removedSkills, oldSlots);
       }
     }
-
-    try (PreparedStatement insertCharacterPromotionSkillBackup =
-        connection.prepareStatement(
-            "INSERT INTO character_promotion_skill_backup SELECT character_id,?,skill_id,level,source,slot_order FROM character_skill WHERE character_id=?")) {
-      insertCharacterPromotionSkillBackup.setString(1, rule.id());
-      insertCharacterPromotionSkillBackup.setLong(2, grantId);
-      insertCharacterPromotionSkillBackup.executeUpdate();
+    int totalSkills = countSkills(db, characterId, null);
+    try (var backup = db.prepareStatement(
+        "INSERT INTO character_promotion_skill_backup SELECT character_id,?,skill_id,level,source,slot_order"
+            + " FROM character_skill WHERE character_id=?")) {
+      backup.setString(1, rule.id());
+      backup.setLong(2, characterId);
+      requireWritten(backup, totalSkills, "back up pre-promotion skills");
     }
-
-    try (PreparedStatement insertCharacterPromotionSpBackup =
-        connection.prepareStatement("INSERT INTO character_promotion_sp_backup VALUES(?,?,?,?)")) {
-      insertCharacterPromotionSpBackup.setLong(1, grantId);
-      insertCharacterPromotionSpBackup.setString(2, rule.id());
-      insertCharacterPromotionSpBackup.setInt(3, currentState.skillPoints());
-      insertCharacterPromotionSpBackup.setInt(4, localNumber);
-      insertCharacterPromotionSpBackup.executeUpdate();
+    try (var backup = db.prepareStatement("INSERT INTO character_promotion_sp_backup VALUES(?,?,?,?)")) {
+      backup.setLong(1, characterId);
+      backup.setString(2, rule.id());
+      backup.setInt(3, state.skillPoints());
+      backup.setInt(4, skillPoints);
+      requireWritten(backup, 1, "back up pre-promotion SP");
     }
-
-    try (PreparedStatement deleteCharacterSkill =
-        connection.prepareStatement(
-            "DELETE FROM character_skill WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%'")) {
-      deleteCharacterSkill.setLong(1, grantId);
-      deleteCharacterSkill.executeUpdate();
+    try (var delete = db.prepareStatement(
+        "DELETE FROM character_skill WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%'")) {
+      delete.setLong(1, characterId);
+      requireWritten(delete, removedSkills.size(), "remove pre-promotion skills");
     }
   }
 
   private static void collectPreviousSkills(ResultSet rows, List<String> skills, List<Integer> slots)
-      throws java.sql.SQLException {
+      throws SQLException {
     while (rows.next()) {
       skills.add(rows.getString(1));
       int slot = rows.getInt(2);
       if (!rows.wasNull()) {
         slots.add(slot);
       }
+    }
+  }
+
+  private static int countSkills(Connection db, long characterId, String source) throws SQLException {
+    String query = "SELECT count(*) FROM character_skill WHERE character_id=?";
+    if (source != null) {
+      query += " AND source=?";
+    }
+    try (var select = db.prepareStatement(query)) {
+      select.setLong(1, characterId);
+      if (source != null) {
+        select.setString(2, source);
+      }
+      try (var rows = select.executeQuery()) {
+        rows.next();
+        return rows.getInt(1);
+      }
+    }
+  }
+
+  private static void requireWritten(PreparedStatement statement, int expected, String action)
+      throws SQLException {
+    int written = statement.executeUpdate();
+    if (written != expected) {
+      throw new SQLException(action + ": expected " + expected + " rows, wrote " + written);
     }
   }
 
@@ -284,6 +297,7 @@ public final class CharacterPromotionDao {
       return;
     }
     try (var exists = db.prepareStatement("SELECT 1 FROM Skill WHERE Id=? LIMIT 1");
+        var owned = db.prepareStatement("SELECT 1 FROM character_skill WHERE character_id=? AND skill_id=?");
         var insert = db.prepareStatement(
             "INSERT OR IGNORE INTO character_skill(character_id,skill_id,level,source,slot_order,"
                 + "created_at,updated_at)"
@@ -296,8 +310,10 @@ public final class CharacterPromotionDao {
         insert.setLong(1, characterId);
         insert.setString(2, id);
         insert.setString(3, "promotion:" + rule.id());
-        if (insert.executeUpdate() > 0) {
+        if (insert.executeUpdate() == 1) {
           granted.add(id);
+        } else {
+          requireOwnedSkill(owned, characterId, id);
         }
       }
     }
@@ -312,54 +328,58 @@ public final class CharacterPromotionDao {
     }
   }
 
-  private static void commitPromotionState(
-      Connection connection,
-      long grantId,
-      QuestRulesDao.Rule rule,
-      String currentValue,
-      String text,
-      int number,
-      int currentNumber,
-      int localNumber)
-      throws Exception {
-    try (PreparedStatement updateCharacterSkill =
-        connection.prepareStatement(
-            "UPDATE character_skill SET slot_order=(SELECT slot FROM promotion_default_quick_slot WHERE class_id=? AND skill_id=character_skill.skill_id) WHERE character_id=? AND source=?")) {
-      updateCharacterSkill.setString(1, currentValue);
-      updateCharacterSkill.setLong(2, grantId);
-      updateCharacterSkill.setString(3, "promotion:" + rule.id());
-      updateCharacterSkill.executeUpdate();
+  private static void requireOwnedSkill(PreparedStatement owned, long characterId, String id)
+      throws SQLException {
+    owned.setLong(1, characterId);
+    owned.setString(2, id);
+    try (var rows = owned.executeQuery()) {
+      if (!rows.next()) {
+        throw new SQLException("Missing granted promotion skill: " + id);
+      }
     }
+  }
 
-    try (PreparedStatement insertCharacterProgression =
-        connection.prepareStatement(
-            "INSERT INTO character_progression(character_id,skill_points) VALUES(?,?) ON CONFLICT(character_id) DO UPDATE SET skill_points=excluded.skill_points,updated_at=CURRENT_TIMESTAMP")) {
-      insertCharacterProgression.setLong(1, grantId);
-      insertCharacterProgression.setInt(2, localNumber);
-      insertCharacterProgression.executeUpdate();
+  private static void assignPromotionSlots(Connection db, long characterId, String nextClass,
+      String source) throws SQLException {
+    int expected = countSkills(db, characterId, source);
+    try (var slots = db.prepareStatement(
+        "UPDATE character_skill SET slot_order=(SELECT slot FROM promotion_default_quick_slot"
+            + " WHERE class_id=? AND skill_id=character_skill.skill_id) WHERE character_id=? AND source=?")) {
+      slots.setString(1, nextClass);
+      slots.setLong(2, characterId);
+      slots.setString(3, source);
+      requireWritten(slots, expected, "assign promotion skill slots");
     }
+  }
 
-    try (PreparedStatement updateGameCharacter =
-        connection.prepareStatement(
-            "UPDATE game_character SET class_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND class_id=?")) {
-      updateGameCharacter.setInt(1, currentNumber);
-      updateGameCharacter.setLong(2, grantId);
-      updateGameCharacter.setInt(3, number);
-      if (updateGameCharacter.executeUpdate() != 1) {
+  private static void commitPromotionState(Connection db, long characterId, QuestRulesDao.Rule rule,
+      String nextClass, PromotionTransition transition, int skillPoints) throws Exception {
+    assignPromotionSlots(db, characterId, nextClass, "promotion:" + rule.id());
+    try (var progression = db.prepareStatement(
+        "INSERT INTO character_progression(character_id,skill_points) VALUES(?,?)"
+            + " ON CONFLICT(character_id) DO UPDATE SET skill_points=excluded.skill_points,"
+            + "updated_at=CURRENT_TIMESTAMP")) {
+      progression.setLong(1, characterId);
+      progression.setInt(2, skillPoints);
+      requireWritten(progression, 1, "persist promotion SP");
+    }
+    try (var update = db.prepareStatement(
+        "UPDATE game_character SET class_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND class_id=?")) {
+      update.setInt(1, transition.nextType());
+      update.setLong(2, characterId);
+      update.setInt(3, transition.previousType());
+      if (update.executeUpdate() != 1) {
         throw new IllegalStateException("Promotion source class changed");
       }
     }
-
-    SkillGrowthDao.synchronize(connection, grantId);
-
-    try (PreparedStatement insertCharacterClassChange =
-        connection.prepareStatement(
-            "INSERT INTO character_class_change(character_id,quest_id,old_class,new_class) VALUES(?,?,?,?)")) {
-      insertCharacterClassChange.setLong(1, grantId);
-      insertCharacterClassChange.setString(2, rule.id());
-      insertCharacterClassChange.setString(3, text);
-      insertCharacterClassChange.setString(4, currentValue);
-      insertCharacterClassChange.executeUpdate();
+    SkillGrowthDao.synchronize(db, characterId);
+    try (var history = db.prepareStatement(
+        "INSERT INTO character_class_change(character_id,quest_id,old_class,new_class) VALUES(?,?,?,?)")) {
+      history.setLong(1, characterId);
+      history.setString(2, rule.id());
+      history.setString(3, transition.previousId());
+      history.setString(4, nextClass);
+      requireWritten(history, 1, "persist class change history");
     }
   }
 }
