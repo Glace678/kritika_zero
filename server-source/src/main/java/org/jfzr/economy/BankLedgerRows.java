@@ -34,7 +34,7 @@ final class BankLedgerRows {
                 CREATE TABLE IF NOT EXISTS p8_bank_account (
                     owner_id INTEGER NOT NULL,
                     category INTEGER NOT NULL,
-                    gold INTEGER NOT NULL DEFAULT 0 CHECK(gold >= 0),
+                    gold INTEGER NOT NULL DEFAULT 0 CHECK(gold >= 0 AND gold <= 2147483647),
                     capacity INTEGER NOT NULL DEFAULT 48 CHECK(capacity BETWEEN 48 AND 288),
                     PRIMARY KEY (owner_id, category)
                 )
