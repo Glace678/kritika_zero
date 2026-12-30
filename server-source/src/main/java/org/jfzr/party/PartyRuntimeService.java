@@ -443,7 +443,7 @@ public final class PartyRuntimeService {
             timedOutWaiting = reconcileEnterWaitingTimeoutLocked(state, p, nowNs);
             staleRun = state.dungeonSync.reconcileRunIfStaleLocked(
                 p.serial, nowNs, PartyModels.RUN_MAX_IDLE_TTL_NS);
-            error = validateInviteTargetLocked(p, target);
+            error = validateInviteTargetLocked(p, target, nowNs);
           }
           if (error == null) {
             MutableMember inviterMember = p.members.get(inviter.characterId());
@@ -477,7 +477,7 @@ public final class PartyRuntimeService {
     return new ActionResult(Status.OK, 0, "INVITED", snap);
   }
 
-  private ActionResult validateInviteTargetLocked(MutableParty p, Session target) {
+  private ActionResult validateInviteTargetLocked(MutableParty p, Session target, long nowNs) {
     if (state.dungeonSync.hasActiveRun(p.serial)) {
       return new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
     }
@@ -488,9 +488,10 @@ public final class PartyRuntimeService {
       return new ActionResult(Status.ALREADY_IN_PARTY, 5, "TARGET_IN_PARTY", p.snapshot());
     }
     String targetKey = PartyState.inviteKey(target);
+    state.pruneExpiredPendingLocked(nowNs);
     InviteRecord existing = state.pendingInvites.get(targetKey);
     if (existing != null) {
-      if (state.isInviteActiveLocked(existing, state.nowNs()) && existing.partySerial() != p.serial) {
+      if (state.isInviteActiveLocked(existing, nowNs)) {
         return new ActionResult(Status.INVALID_STATE, 9, "INVITE_PENDING", p.snapshot());
       }
       state.pendingInvites.remove(targetKey);

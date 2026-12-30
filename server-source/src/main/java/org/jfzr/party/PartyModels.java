@@ -28,6 +28,8 @@ public final class PartyModels {
   public static final long JOIN_REQUEST_TTL_NS = 60_000_000_000L;
   public static final long ENTER_WAITING_TTL_NS = 60_000_000_000L;
   public static final long RUN_MAX_IDLE_TTL_NS = 30L * 60_000_000_000L;
+  public static final int MAX_PENDING_JOINS_PER_CHAR = 5;
+  public static final int MAX_PENDING_JOINS_PER_PARTY = 20;
   public static final int TAG_DATETIME_FIELD = 38047;
   public static final int TAG_DATETIME_TYPE = 30425;
   public static final int TAG_ARRAY_TYPE = 14652;

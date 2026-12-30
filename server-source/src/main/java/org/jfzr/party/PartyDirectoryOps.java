@@ -121,11 +121,30 @@ final class PartyDirectoryOps {
       state.bridgeJoinRoom(p, m.charId);
       autoJoined = true;
     } else {
-      var request = new JoinRequestRecord(p.serial, m.charId, m.name, nowNs);
-      state.pendingJoins.put(p.serial + "#" + m.name, request);
+      ActionResult queueReject = enqueueJoinRequestLocked(state, p, m, nowNs);
+      if (queueReject != null) {
+        return new JoinAttempt(
+            queueReject, null, null, null, false, reconcile, timedOut, staleRun);
+      }
     }
     return new JoinAttempt(
         null, p.snapshot(), leader, joinerSnap, autoJoined, reconcile, timedOut, staleRun);
+  }
+
+  private static ActionResult enqueueJoinRequestLocked(
+      PartyState state, MutableParty p, MutableMember m, long nowNs) {
+    state.pruneExpiredPendingLocked(nowNs);
+    String joinKey = p.serial + "#" + m.name;
+    if (state.pendingJoins.containsKey(joinKey)) {
+      return new ActionResult(Status.INVALID_STATE, 9, "JOIN_ALREADY_PENDING", p.snapshot());
+    }
+    if (state.countPendingJoinsByCharLocked(m.charId) >= PartyModels.MAX_PENDING_JOINS_PER_CHAR
+        || state.countPendingJoinsForPartyLocked(p.serial)
+            >= PartyModels.MAX_PENDING_JOINS_PER_PARTY) {
+      return new ActionResult(Status.INVALID_STATE, 9, "JOIN_QUEUE_FULL", p.snapshot());
+    }
+    state.pendingJoins.put(joinKey, new JoinRequestRecord(p.serial, m.charId, m.name, nowNs));
+    return null;
   }
 
   private static ActionResult rejectJoin(
