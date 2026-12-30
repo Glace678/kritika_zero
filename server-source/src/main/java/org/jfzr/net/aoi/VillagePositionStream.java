@@ -23,12 +23,17 @@ import org.jfzr.protocol.StageLifecycleNativeCodec;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class VillagePositionStream {
+  private static final Logger log = LoggerFactory.getLogger(VillagePositionStream.class);
   public static final int OP_ACTION_SYNC = 0x66DC;
   public static final int OP_POSITION_SYNC = 0xA8B2;
   public static final int OP_DIRECTION_SYNC = 0x1379;
+  private static final int MIN_CAPACITY = 2;
   private static final int CAPACITY = 512;
+  private static final long OVERFLOW_LOG_INTERVAL_NANOS = 10_000_000_000L;
   private static final double OUTER_METRES = 90.0;
   private static final double FANOUT_CELL_METRES = 30.0;
   private static final int FANOUT_CELL_SPAN = (int) Math.ceil(OUTER_METRES / FANOUT_CELL_METRES);
@@ -48,19 +53,20 @@ public final class VillagePositionStream {
   private final int maxFanoutPeers;
   private final long fanoutMinIntervalNanos;
   private final long actionMinIntervalNanos;
-  private final TieredInterestGrid grid = new TieredInterestGrid(CAPACITY);
+  private final TieredInterestGrid grid;
   private final SpatialAoiGrid<Session> movementGrid = new SpatialAoiGrid<>(FANOUT_CELL_METRES);
   private final IdentityHashMap<Session, long[]> fanoutTimestamps = new IdentityHashMap<>();
-  private final SpatialAoiGrid.Scenes spatial;
   private final IdentityHashMap<Session, Seat> active = new IdentityHashMap<>();
   private final IdentityHashMap<Session, MotionState> motionStates = new IdentityHashMap<>();
-  private final Seat[] members = new Seat[CAPACITY];
-  private final int[] selected = new int[CAPACITY];
+  private final Seat[] members;
+  private final int[] selected;
   private final ArrayList<Session> pendingGameSessions = new ArrayList<>();
   private long lastPendingCheckNanos = Long.MIN_VALUE;
   private int lastSyncedSessionCount = -1;
   private boolean allGameSessionsIndexed;
   private int coldSyncCount;
+  private long seatOverflowDrops;
+  private long lastOverflowLogNanos = Long.MIN_VALUE;
 
   private static final class Seat {
     final Session session;
@@ -130,7 +136,10 @@ public final class VillagePositionStream {
     send = sink;
     this.clock = clock;
     unitsPerMetre = scale;
-    this.spatial = new SpatialAoiGrid.Scenes(scale);
+    int seatCapacity = configuredSeatCapacity();
+    this.grid = new TieredInterestGrid(seatCapacity);
+    this.members = new Seat[seatCapacity];
+    this.selected = new int[seatCapacity];
     limits = VillageMotionFields.MotionLimits.fromProperties(scale);
     origin = clock.getAsLong();
     maxFanoutPeers = readIntProp("jfzr.p14.aoi.fanout.maxPeers", DEFAULT_MAX_FANOUT_PEERS, 1);
@@ -140,6 +149,27 @@ public final class VillagePositionStream {
     actionMinIntervalNanos =
         readLongProp("jfzr.p14.aoi.fanout.actionMinIntervalMs", DEFAULT_ACTION_MIN_INTERVAL_MS, 0L)
             * MILLIS_TO_NANOS;
+  }
+
+  private static int configuredSeatCapacity() {
+    String raw = System.getProperty("jfzr.aoi.maxVillageSeats");
+    if (raw == null || raw.isBlank()) {
+      return CAPACITY;
+    }
+    int parsed = Integer.parseInt(raw.trim());
+    return Math.max(MIN_CAPACITY, Math.min(parsed, CAPACITY));
+  }
+
+  public int seatCapacity() {
+    return members.length;
+  }
+
+  public synchronized int activeSeatCount() {
+    return active.size();
+  }
+
+  public synchronized long seatOverflowDrops() {
+    return seatOverflowDrops;
   }
 
   private static int readIntProp(String key, int fallback, int min) {
@@ -181,7 +211,6 @@ public final class VillagePositionStream {
     pendingGameSessions.remove(session);
     fanoutTimestamps.remove(session);
     motionStates.remove(session);
-    spatial.forget(session);
     allGameSessionsIndexed = false;
     Seat seat = active.remove(session);
     if (seat != null) {
@@ -200,6 +229,9 @@ public final class VillagePositionStream {
   }
 
   private Seat ensure(Session session) {
+    if (session == null) {
+      return null;
+    }
     Seat seat = existing(session);
     if (seat != null) {
       return seat;
@@ -213,14 +245,38 @@ public final class VillagePositionStream {
     if (reclaimed >= 0) {
       return register(session, reclaimed);
     }
+    recordSeatOverflow(session);
     return null;
+  }
+
+  private void recordSeatOverflow(Session session) {
+    seatOverflowDrops++;
+    long now = clock.getAsLong();
+    if (lastOverflowLogNanos != Long.MIN_VALUE
+        && now - lastOverflowLogNanos < OVERFLOW_LOG_INTERVAL_NANOS) {
+      return;
+    }
+    lastOverflowLogNanos = now;
+    log.warn(
+        "村庄位置流槽位已满 ({}/{}), 拒绝入座 session={}, 累计溢出={}",
+        active.size(),
+        members.length,
+        session.id(),
+        seatOverflowDrops);
   }
 
   private int reclaimStaleSeats() {
     int firstFree = -1;
     for (int slot = 0; slot < members.length; slot++) {
       Seat candidate = members[slot];
-      if (candidate != null && !candidate.current(sessions)) {
+      if (candidate == null) {
+        continue;
+      }
+      boolean stale =
+          !candidate.current(sessions)
+              || candidate.session.scenePosition() == null
+              || candidate.session.sceneDirection() == null;
+      if (stale) {
         forget(candidate.session);
         if (firstFree < 0) {
           firstFree = slot;
@@ -266,25 +322,26 @@ public final class VillagePositionStream {
     return true;
   }
 
-  public synchronized void introduced(Session viewer, Session peer, RoleBusinessFrames.Scene published,
+  public synchronized boolean introduced(Session viewer, Session peer, RoleBusinessFrames.Scene published,
       float[] publishedPosition, float[] publishedDirection) {
     indexMovementPeer(peer);
     indexMovementPeer(viewer);
     Seat actor = ensure(peer);
     Seat receiver = ensure(viewer);
     if (actor == null || receiver == null || actor.identity != published) {
-      return;
+      return false;
     }
     seedAnchorFromPublished(peer, publishedPosition);
     long now = tick(clock.getAsLong() - origin);
     if (!grid.introduce(receiver.slot, actor.slot, now)) {
-      return;
+      return false;
     }
     if (!Arrays.equals(publishedPosition, actor.position)
         || !Arrays.equals(publishedDirection, actor.direction)) {
       grid.invalidate(receiver.slot, actor.slot);
       wake(receiver);
     }
+    return true;
   }
 
   public synchronized void changed(Session session) {
