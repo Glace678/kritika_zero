@@ -6,13 +6,19 @@ package org.jfzr.feature.dojo;
 
 import java.io.*;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.*;
+import java.sql.SQLException;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.zip.CRC32;
 import org.jfzr.feature.replay.MatchReplayArchiveService;
+import org.jfzr.pvp.arena.DuelTimeline;
+import org.jfzr.pvp.arena.PracticeDlrTape;
+import org.jfzr.pvp.arena.PracticeTimebox;
 
 public final class Phase18ReplayProof {
   private Phase18ReplayProof() {}
@@ -208,6 +214,129 @@ public final class Phase18ReplayProof {
     }
   }
 
+  private static void insertRawGhost(
+      PracticeGhostStore store, String label, int first, int last, byte[] dlr, byte[] xy)
+      throws Exception {
+    try (var s =
+        store.db.prepareStatement(
+            "INSERT INTO"
+                + " p18_ghost_tapes(label,first_tick,last_tick,dlr,projection,sha256,projection_sha256)"
+                + " VALUES(?,?,?,?,?,?,?)")) {
+      s.setString(1, label);
+      s.setInt(2, first);
+      s.setInt(3, last);
+      s.setBytes(4, dlr);
+      s.setBytes(5, xy);
+      s.setString(6, PracticeGhostStore.hash(dlr));
+      s.setString(7, PracticeGhostStore.hash(xy));
+      s.executeUpdate();
+    }
+  }
+
+  private static void expectLoadRejected(PracticeGhostStore store, String label) {
+    try {
+      store.load(label);
+    } catch (SQLException expected) {
+      return;
+    }
+    throw new AssertionError("expected SQLException loading malformed ghost: " + label);
+  }
+
+  private static void expectSaveRejected(
+      PracticeGhostStore store, String label, PracticeDlrTape tape) {
+    try {
+      store.save(label, tape);
+    } catch (SQLException expected) {
+      return;
+    }
+    throw new AssertionError("expected SQLException saving malformed ghost: " + label);
+  }
+
+  private static byte[] frameBytes(
+      double lx, double lz, double rx, double rz, int lhp, int rhp) {
+    return ByteBuffer.allocate(PracticeDlrTape.TRACK_BYTES)
+        .order(ByteOrder.LITTLE_ENDIAN)
+        .putDouble(lx)
+        .putDouble(lz)
+        .putDouble(rx)
+        .putDouble(rz)
+        .putInt(lhp)
+        .putInt(rhp)
+        .array();
+  }
+
+  private static byte[] patchDlrHeader(byte[] validDlr, int offset, int value, boolean fixCrc) {
+    byte[] copy = validDlr.clone();
+    ByteBuffer.wrap(copy).order(ByteOrder.LITTLE_ENDIAN).putInt(offset, value);
+    if (fixCrc) {
+      var crc = new CRC32();
+      crc.update(copy, 0, 28);
+      crc.update(copy, 32, copy.length - 32);
+      ByteBuffer.wrap(copy).order(ByteOrder.LITTLE_ENDIAN).putInt(28, (int) crc.getValue());
+    }
+    return copy;
+  }
+
+  private static void verifyGhostStoreValidation(PracticeGhostStore store) throws Exception {
+    var box = new PracticeTimebox();
+    for (int i = 0; i < 5; i++) {
+      box.step(DuelTimeline.input(1, 0, 0, 0, 0), 0);
+    }
+    PracticeDlrTape multi = box.save(5);
+    store.save("valid_multi", multi);
+    PracticeDlrTape loaded = store.load("valid_multi");
+    if (loaded.first() != multi.first()
+        || loaded.last() != multi.last()
+        || !Arrays.equals(loaded.dlr(), multi.dlr())
+        || !Arrays.equals(loaded.projection(), multi.projection())) {
+      throw new AssertionError("valid ghost round-trip mismatch");
+    }
+    PracticeDlrTape one = box.save(1);
+    byte[] zeroDlr = new byte[one.dlr().length];
+    byte[] badMagic = patchDlrHeader(one.dlr(), 0, 0x12345678, true);
+    byte[] badLen = patchDlrHeader(one.dlr(), 4, one.dlr().length + 4, true);
+    byte[] badCrc = patchDlrHeader(one.dlr(), 28, ~ByteBuffer.wrap(one.dlr()).order(ByteOrder.LITTLE_ENDIAN).getInt(28), false);
+    byte[] nanProj = frameBytes(Double.NaN, 0.0, 1.0, 1.0, 100, 100);
+    byte[] posInfProj = frameBytes(0.0, Double.POSITIVE_INFINITY, 1.0, 1.0, 100, 100);
+    byte[] negInfProj = frameBytes(0.0, 0.0, Double.NEGATIVE_INFINITY, 1.0, 100, 100);
+    byte[] negHpProj = frameBytes(0.0, 0.0, 1.0, 1.0, -999, -1);
+    byte[] badProbeProj = frameBytes(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, 1.5, -999, -1);
+    expectSaveRejected(store, "save_null", null);
+    expectSaveRejected(store, "save_zero", new PracticeDlrTape(one.first(), one.last(), zeroDlr, one.projection()));
+    expectSaveRejected(store, "save_nan", new PracticeDlrTape(one.first(), one.last(), one.dlr(), nanProj));
+    expectSaveRejected(store, "save_neghp", new PracticeDlrTape(one.first(), one.last(), one.dlr(), negHpProj));
+    insertRawGhost(store, "zero_dlr", one.first(), one.last(), zeroDlr, one.projection());
+    insertRawGhost(store, "bad_magic", one.first(), one.last(), badMagic, one.projection());
+    insertRawGhost(store, "bad_len", one.first(), one.last(), badLen, one.projection());
+    insertRawGhost(store, "bad_crc", one.first(), one.last(), badCrc, one.projection());
+    insertRawGhost(store, "nan_proj", one.first(), one.last(), one.dlr(), nanProj);
+    insertRawGhost(store, "pos_inf_proj", one.first(), one.last(), one.dlr(), posInfProj);
+    insertRawGhost(store, "neg_inf_proj", one.first(), one.last(), one.dlr(), negInfProj);
+    insertRawGhost(store, "neg_hp_proj", one.first(), one.last(), one.dlr(), negHpProj);
+    insertRawGhost(store, "bad_ghost", one.first(), one.last(), zeroDlr, badProbeProj);
+    for (String bad : List.of("zero_dlr", "bad_magic", "bad_len", "bad_crc", "nan_proj", "pos_inf_proj", "neg_inf_proj", "neg_hp_proj", "bad_ghost")) {
+      expectLoadRejected(store, bad);
+    }
+  }
+
+  private static void verifyGhostConsoleRejectsBadRecord(Path dir) throws Exception {
+    InputStream prevIn = System.in;
+    PrintStream prevOut = System.out;
+    ByteArrayOutputStream captured = new ByteArrayOutputStream();
+    System.setIn(new ByteArrayInputStream("ghost play bad_ghost\n".getBytes(StandardCharsets.UTF_8)));
+    System.setOut(new PrintStream(captured, true, StandardCharsets.UTF_8));
+    try {
+      PracticeTimeConsole.main(new String[] {dir.toString()});
+    } finally {
+      System.setIn(prevIn);
+      System.setOut(prevOut);
+    }
+    String out = captured.toString(StandardCharsets.UTF_8).trim();
+    if (!out.contains("\"ok\":false") || out.contains("NaN") || out.contains("Infinity")) {
+      throw new AssertionError("bad_ghost must fail cleanly without non-finite JSON: " + out);
+    }
+  }
+
   private static void verifyGhostStoreBoundaries(Path root) throws Exception {
     Path trickyDir = Files.createDirectory(root.resolve("ghost?dir#1"));
     try (var created = new PracticeGhostStore(trickyDir)) {
@@ -222,7 +351,9 @@ public final class Phase18ReplayProof {
       if (readTrustedSchema(reopened) != 0) {
         throw new AssertionError("trusted_schema must be OFF on reopen");
       }
+      verifyGhostStoreValidation(reopened);
     }
+    verifyGhostConsoleRejectsBadRecord(trickyDir);
   }
 
   private static void verifyPracticeConsoleBoundaries(Path root) throws Exception {
