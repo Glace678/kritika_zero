@@ -156,6 +156,7 @@ public final class LiveGmAndBanRegression {
       verifyLoginAuditFailureRollsBackSessionAndOmitsCookie(dir, sessions);
       verifyConcurrentMuteAndReloadConsistency(dir, sessions);
       verifyMailQuotaRestartAndRollbackConsistency(dir, sessions);
+      verifyDualChainIntegrityAuditAndFailFast(dir, sessions);
     } finally {
       cleanFixture(dir);
     }
@@ -1667,6 +1668,17 @@ public final class LiveGmAndBanRegression {
       long autoBanId =
           FairPlayBanStore.enforceDecision(db, null, dec, "player2", "10.0.0.5", true);
       ok(autoBanId > 0, "auto-suspend persisted ban");
+      try (var conn = db.open()) {
+        var ev =
+            AdminSupport.rows(
+                    conn,
+                    "SELECT account,ip,ban_id,digest_ver FROM p9_fairplay_evidence ORDER BY id DESC LIMIT 1")
+                .getFirst();
+        ok("player2".equals(ev.get("account")), "evidence row binds account");
+        ok("10.0.0.5".equals(ev.get("ip")), "evidence row binds ip");
+        ok(((Number) ev.get("ban_id")).longValue() == autoBanId, "evidence row binds ban_id");
+        ok(((Number) ev.get("digest_ver")).intValue() == 2, "evidence row uses digest_ver=2");
+      }
       ok(p2SessionA.isRevoked(), "sibling game session revoked when enforceDecision receives sessions=null");
       ok(p2SessionB.isRevoked(), "sibling gateway session revoked when enforceDecision receives sessions=null");
       ok(
@@ -2273,8 +2285,11 @@ public final class LiveGmAndBanRegression {
     ok(Boolean.TRUE.equals(unbannedRes.get("ok")), "unbanned GM account restored on /gm status");
     var auditRes = LiveGmOperator.dispatchInGameGmCommand(activeGm, "/gm audit");
     ok(
-        Boolean.TRUE.equals(auditRes.get("ok")) && "audit".equals(auditRes.get("action")),
-        "authorized GM can invoke read-only /gm audit");
+        Boolean.TRUE.equals(auditRes.get("ok"))
+            && "audit".equals(auditRes.get("action"))
+            && Boolean.TRUE.equals(auditRes.get("evidenceChainOk"))
+            && Boolean.TRUE.equals(auditRes.get("auditChainOk")),
+        "authorized GM can invoke read-only /gm audit with healthy dual-chain status");
 
     // Real rates mutation followed by 205 unauthorized /gm notice spam attempts
     var rateRes =
@@ -4807,6 +4822,89 @@ public final class LiveGmAndBanRegression {
                 csrf,
                 form("action", "send_mail", "owner", "10", "title", "满额超限", "gold", "10"));
         ok(eleventhRes.statusCode() == 400, "11th send_mail rejected 400 after full 10 succeeded");
+      }
+    }
+  }
+
+  private static void verifyDualChainIntegrityAuditAndFailFast(Path dir, SessionManager sessions)
+      throws Exception {
+    Path integrityDbFile = dir.resolve("dual-chain-integrity.db");
+    java.util.function.Supplier<Map<String, char[]>> freshSecrets =
+        () -> Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray());
+    try (Database idb = new Database(integrityDbFile.toString())) {
+      idb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(idb);
+      seedFixture(idb);
+      LiveGmOperator.grantGmRole(idb, "player1", "GM_OPERATOR", "admin");
+
+      Session gmSession = new Session(sessions.nextId(), null, Stage.GAME);
+      gmSession.account("player1");
+      gmSession.characterId(10);
+
+      try (var plane = new AdminControlPlane(idb, sessions, 0, freshSecrets.get(), true)) {
+        var fp = new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
+        var dec = fp.assess(20L, 8_000_000L, CombatConsistencyValidator.damage(50_000, 1_000));
+        long banId =
+            FairPlayBanStore.enforceDecision(
+                idb, sessions, dec, "Player2 ", "::ffff:10.0.9.8", true);
+        ok(banId > 0, "integrity test enforceDecision persisted ban");
+        try (var conn = idb.open()) {
+          var row =
+              AdminSupport.rows(
+                      conn,
+                      "SELECT account,ip,ban_id,digest_ver FROM p9_fairplay_evidence ORDER BY id DESC LIMIT 1")
+                  .getFirst();
+          ok("player2".equals(row.get("account")), "enforceDecision normalizes evidence account");
+          ok("10.0.9.8".equals(row.get("ip")), "enforceDecision normalizes IPv4-mapped IPv6");
+          ok(((Number) row.get("ban_id")).longValue() == banId, "enforceDecision binds ban_id");
+          ok(((Number) row.get("digest_ver")).intValue() == 2, "enforceDecision writes digest_ver=2");
+        }
+        var okAudit = LiveGmOperator.dispatchInGameGmCommand(gmSession, "/gm audit");
+        ok(
+            Boolean.TRUE.equals(okAudit.get("evidenceChainOk"))
+                && Boolean.TRUE.equals(okAudit.get("auditChainOk")),
+            "healthy DB /gm audit reports both chains ok");
+      }
+
+      // Offline tamper evidence chain
+      try (var conn = idb.open()) {
+        AdminSupport.update(conn, "DROP TRIGGER p9_evidence_no_UPDATE");
+        AdminSupport.update(conn, "UPDATE p9_fairplay_evidence SET ip='9.9.9.9' WHERE id=1");
+      }
+
+      // Default mode starts up (non-blocking) and /gm audit detects tampered evidence chain
+      try (var plane = new AdminControlPlane(idb, sessions, 0, freshSecrets.get(), true)) {
+        var tamperedAudit = LiveGmOperator.dispatchInGameGmCommand(gmSession, "/gm audit");
+        ok(
+            Boolean.FALSE.equals(tamperedAudit.get("evidenceChainOk"))
+                && Boolean.TRUE.equals(tamperedAudit.get("auditChainOk")),
+            "/gm audit detects offline evidence chain tamper");
+      }
+
+      // Fail-fast mode blocks startup when integrity check fails
+      System.setProperty("jfzr.p9.integrityFailFast", "true");
+      boolean blocked = false;
+      try (var ignored = new AdminControlPlane(idb, sessions, 0, freshSecrets.get(), true)) {
+        ok(false, "integrityFailFast should block startup on tampered DB");
+      } catch (IllegalStateException expected) {
+        blocked = true;
+      } finally {
+        System.clearProperty("jfzr.p9.integrityFailFast");
+      }
+      ok(blocked, "integrityFailFast=true blocks startup on tampered evidence chain");
+
+      // Offline tamper audit chain with backdated timestamp
+      try (var conn = idb.open()) {
+        AdminSupport.update(conn, "DROP TRIGGER p9_gm_audit_no_UPDATE");
+        AdminSupport.update(conn, "UPDATE p9_admin_audit_log SET at=1 WHERE id=1");
+        ok(!LiveGmOperator.verifyAuditChain(conn), "offline tampered audit chain fails verifyAuditChain");
+      }
+      try (var plane = new AdminControlPlane(idb, sessions, 0, freshSecrets.get(), true)) {
+        var bothTampered = LiveGmOperator.dispatchInGameGmCommand(gmSession, "/gm audit");
+        ok(
+            Boolean.FALSE.equals(bothTampered.get("evidenceChainOk"))
+                && Boolean.FALSE.equals(bothTampered.get("auditChainOk")),
+            "/gm audit detects both tampered chains");
       }
     }
   }

@@ -11,13 +11,20 @@ import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.*;
 import org.jfzr.data.Database;
+import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.session.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** This surface reads bounded projections only. No selectable SQL, secrets, or raw packet data. */
 final class ConsoleData {
+  private static final Logger log = LoggerFactory.getLogger(ConsoleData.class);
   private static final long BACKUPS_TTL_NANOS = 5_000_000_000L;
+  private static final long INTEGRITY_TTL_NANOS = 30_000_000_000L;
 
   private record BackupsSnapshot(long atNanos, List<Map<String, Object>> rows) {}
+
+  private record IntegritySnapshot(long atNanos, boolean evidenceChainOk, boolean auditChainOk) {}
 
   private final Database db;
   private final SessionManager sessions;
@@ -28,6 +35,8 @@ final class ConsoleData {
   private final Semaphore verifying = new Semaphore(1);
   private final Object backupsLock = new Object();
   private volatile BackupsSnapshot backupsCache;
+  private final Object integrityLock = new Object();
+  private volatile IntegritySnapshot integrityCache;
   private final Deque<Map<String, Object>> history = new ArrayDeque<>();
   private final Map<Session, long[]> prior = new IdentityHashMap<>();
   private long sequence, lastTime;
@@ -175,9 +184,47 @@ final class ConsoleData {
     var payload = new LinkedHashMap<>(sample());
     if (role != AdminAuth.Role.VIEWER) {
       payload.put("signalRevision", org.jfzr.fairplay.SessionObservations.revision(db));
+      if (gm != null) {
+        payload.put("evidenceChainOk", gm.lastEvidenceChainOk());
+        payload.put("auditChainOk", gm.lastAuditChainOk());
+      } else {
+        IntegritySnapshot snap = readOnlyIntegrity();
+        payload.put("evidenceChainOk", snap.evidenceChainOk());
+        payload.put("auditChainOk", snap.auditChainOk());
+      }
     }
 
     return payload;
+  }
+
+  private IntegritySnapshot readOnlyIntegrity() {
+    long now = System.nanoTime();
+    IntegritySnapshot cached = integrityCache;
+    if (cached != null && now - cached.atNanos() < INTEGRITY_TTL_NANOS) {
+      return cached;
+    }
+    synchronized (integrityLock) {
+      now = System.nanoTime();
+      cached = integrityCache;
+      if (cached != null && now - cached.atNanos() < INTEGRITY_TTL_NANOS) {
+        return cached;
+      }
+      IntegritySnapshot fresh;
+      try {
+        fresh =
+            sql.read(
+                conn ->
+                    new IntegritySnapshot(
+                        System.nanoTime(),
+                        FairPlayEnforcementEngine.verifyJournal(conn),
+                        LiveGmOperator.verifyAuditChain(conn)));
+      } catch (Exception err) {
+        log.error("[Console] read-only integrity check failed", err);
+        fresh = new IntegritySnapshot(System.nanoTime(), false, false);
+      }
+      integrityCache = fresh;
+      return fresh;
+    }
   }
 
   private List<Map<String, Object>> online(boolean world) throws Exception {
@@ -394,17 +441,31 @@ final class ConsoleData {
     }
 
     return sql.read(
-        connection2 ->
-            scalar(
-                        connection2,
-                        "SELECT COUNT(*) FROM sqlite_master "
-                            + "WHERE type='table' AND name='p9_fairplay_evidence'")
-                    == 0
-                ? List.of()
-                : rows(
-                    connection2,
-                    "SELECT id,at,owner,category,score,verdict,detail,digest FROM p9_fairplay_evidence "
-                        + "ORDER BY id DESC LIMIT 100"));
+        connection2 -> {
+          if (scalar(
+                  connection2,
+                  "SELECT COUNT(*) FROM sqlite_master "
+                      + "WHERE type='table' AND name='p9_fairplay_evidence'")
+              == 0) {
+            return List.of();
+          }
+          Set<String> cols = new HashSet<>();
+          for (var col : rows(connection2, "PRAGMA table_info(p9_fairplay_evidence)")) {
+            Object name = col.get("name");
+            if (name != null) {
+              cols.add(String.valueOf(name).toLowerCase(Locale.ROOT));
+            }
+          }
+          boolean hasV2 =
+              cols.contains("account") && cols.contains("ip") && cols.contains("ban_id");
+          String query =
+              hasV2
+                  ? "SELECT id,at,owner,account,ip,ban_id,category,score,verdict,detail,digest "
+                      + "FROM p9_fairplay_evidence ORDER BY id DESC LIMIT 100"
+                  : "SELECT id,at,owner,category,score,verdict,detail,digest "
+                      + "FROM p9_fairplay_evidence ORDER BY id DESC LIMIT 100";
+          return rows(connection2, query);
+        });
   }
 
   private List<?> patchSummary() throws Exception {

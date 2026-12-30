@@ -291,6 +291,7 @@ public final class FairPlayValidatorRegression {
     verifyNullSignalAtomicity();
     verifyCadenceWindowCap();
     verifyMonotonicEpochAndJournal();
+    verifyV1MigrationAndTamperDetection();
     int[] values = normal(damageFormulaEngine, actor, npc, atk, cap);
     verifyBridgeAndNoCeilingSelfCheck();
     var out = new LinkedHashMap<String, Object>();
@@ -510,6 +511,113 @@ public final class FairPlayValidatorRegression {
       journal(conn, first);
       journal(conn, rolledBack);
       check(verifyJournal(conn), "epoch journal hash chain valid");
+    }
+  }
+
+  private static void verifyV1MigrationAndTamperDetection() throws Exception {
+    Path dir = Files.createTempDirectory("p9-v1-v2-journal-");
+    try {
+      // 1. Legacy v1 table: verify before migration, migrate idempotently, append v2 row
+      Path dbPath = dir.resolve("mixed.sqlite");
+      try (var db = new Database(dbPath.toString());
+          var conn = db.open()) {
+        AdminSupport.update(
+            conn,
+            "CREATE TABLE p9_fairplay_evidence(id INTEGER PRIMARY KEY,at INTEGER NOT NULL,"
+                + "owner INTEGER NOT NULL,category TEXT NOT NULL,score REAL NOT NULL,"
+                + "verdict TEXT NOT NULL,detail TEXT NOT NULL,previous TEXT NOT NULL,"
+                + "digest TEXT UNIQUE NOT NULL)");
+        String prev = "0".repeat(64);
+        String detail = AdminSupport.json(List.of(50000.0, 1000.0, true));
+        String v1Digest =
+            AdminSupport.sha(
+                AdminSupport.json(
+                    List.of(2_000_000L, 42L, "DAMAGE", 100.0, "AUTO_SUSPEND", detail, prev)));
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_fairplay_evidence(at,owner,category,score,verdict,detail,previous,digest)"
+                + " VALUES(?,?,?,?,?,?,?,?)",
+            2_000_000L,
+            42L,
+            "DAMAGE",
+            100.0,
+            "AUTO_SUSPEND",
+            detail,
+            prev,
+            v1Digest);
+        check(verifyJournal(conn), "unmigrated v1 table verifies read-only");
+        createJournal(conn);
+        createJournal(conn); // idempotent second call
+        var decision = fresh().assess(43L, 1_500_000L, damage(50_000, 1_000));
+        journal(conn, decision);
+        check(verifyJournal(conn), "mixed v1+v2 chain verifies after migration");
+        var v2Row =
+            AdminSupport.rows(conn, "SELECT at, digest_ver FROM p9_fairplay_evidence WHERE id=2")
+                .getFirst();
+        check(((Number) v2Row.get("at")).longValue() == 2_000_000L, "v2 write clamps monotonic at");
+        check(((Number) v2Row.get("digest_ver")).intValue() == 2, "v2 row records digest_ver=2");
+      }
+
+      // 2. Backdated timestamp row (even with valid digest) must fail verifyJournal
+      Path backdatePath = dir.resolve("backdate.sqlite");
+      try (var db = new Database(backdatePath.toString());
+          var conn = db.open()) {
+        createJournal(conn);
+        journal(conn, fresh().assess(1L, 2_000_000L, damage(50_000, 1_000)));
+        String prev =
+            String.valueOf(
+                AdminSupport.rows(conn, "SELECT digest FROM p9_fairplay_evidence WHERE id=1")
+                    .getFirst()
+                    .get("digest"));
+        String detail = AdminSupport.json(List.of(50000.0, 1000.0, true));
+        String backdatedDigest =
+            AdminSupport.sha(
+                AdminSupport.json(
+                    List.of(
+                        2, 1_000_000L, 2L, "DAMAGE", 100.0, "AUTO_SUSPEND", detail, "", "", 0L,
+                        prev)));
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_fairplay_evidence(at,owner,category,score,verdict,detail,previous,digest,"
+                + "account,ip,ban_id,digest_ver) VALUES(?,?,?,?,?,?,?,?,?,?,?,2)",
+            1_000_000L,
+            2L,
+            "DAMAGE",
+            100.0,
+            "AUTO_SUSPEND",
+            detail,
+            prev,
+            backdatedDigest,
+            "",
+            "",
+            0L);
+        check(!verifyJournal(conn), "backdated timestamp row rejected");
+      }
+
+      // 3. Dropped-trigger tampering on verdict/account/ip/ban_id/digest_ver must fail verifyJournal
+      String[] tamperSqls = {
+        "UPDATE p9_fairplay_evidence SET verdict='PASS' WHERE id=1",
+        "UPDATE p9_fairplay_evidence SET account='tampered' WHERE id=1",
+        "UPDATE p9_fairplay_evidence SET ip='1.2.3.4' WHERE id=1",
+        "UPDATE p9_fairplay_evidence SET ban_id=999 WHERE id=1",
+        "UPDATE p9_fairplay_evidence SET digest_ver=1 WHERE id=1"
+      };
+      for (int i = 0; i < tamperSqls.length; i++) {
+        Path tamperPath = dir.resolve("tamper-" + i + ".sqlite");
+        try (var db = new Database(tamperPath.toString());
+            var conn = db.open()) {
+          createJournal(conn);
+          journal(conn, fresh().assess(10L + i, 3_000_000L, damage(50_000, 1_000)));
+          check(verifyJournal(conn), "clean journal before tamper #" + i);
+          AdminSupport.update(conn, "DROP TRIGGER p9_evidence_no_UPDATE");
+          AdminSupport.update(conn, tamperSqls[i]);
+          check(!verifyJournal(conn), "tampered journal rejected #" + i);
+        }
+      }
+    } finally {
+      try (var stream = Files.walk(dir)) {
+        stream.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+      }
     }
   }
 

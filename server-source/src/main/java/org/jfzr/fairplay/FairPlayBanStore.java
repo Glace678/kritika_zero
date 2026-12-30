@@ -412,12 +412,13 @@ public final class FairPlayBanStore {
         (account != null && !account.isBlank())
             ? account.trim()
             : Long.toString(decision.owner());
+    String safeAccount = account == null ? "" : account.trim().toLowerCase(Locale.ROOT);
+    String safeIp = normalizeIp(ip);
     long banId = 0;
     synchronized (writeLock(db)) {
       initOnce(db);
       try (var connection = db.open();
           var txn = WriteTxn.withFiveSecondWait(connection)) {
-        FairPlayEnforcementEngine.journalInTxn(connection, decision);
         if (shouldBan) {
           long duration =
               decision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND ? 0L : 1800L;
@@ -428,6 +429,7 @@ public final class FairPlayBanStore {
                   + String.format(Locale.ROOT, "%.1f", decision.score());
           banId = banInTxn(connection, targetType, targetVal, duration, reason, "fairplay-engine");
         }
+        FairPlayEnforcementEngine.journalInTxn(connection, decision, safeAccount, safeIp, banId);
         txn.commit();
       }
     }
