@@ -1065,6 +1065,7 @@ public final class P12CombatReportRegression {
     verifyRebirthGateFlightPhysicsAndClockJitter();
     verifyTelemetryBudgetAndEconomyProtocolHooks();
     verifyProjectileHitDropAudit();
+    verifyHitRateLimitEvictionAndRangeFailClosed();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }
@@ -1405,6 +1406,169 @@ public final class P12CombatReportRegression {
       }
     } finally {
       P12CombatReports.clearState(session);
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifyHitRateLimitEvictionAndRangeFailClosed() throws Exception {
+    // 1. HitFeedbackValidator.claimPair rejects non-positive & self-attack serials
+    var validator = new HitFeedbackValidator();
+    long t0 = 10_000_000_000L;
+    check(!validator.claimPair(0, 2001, t0), "claimPair rejects attacker == 0");
+    check(!validator.claimPair(-1, 2001, t0), "claimPair rejects attacker < 0");
+    check(!validator.claimPair(1001, 0, t0), "claimPair rejects target == 0");
+    check(!validator.claimPair(1001, -5, t0), "claimPair rejects target < 0");
+    check(!validator.claimPair(1001, 1001, t0), "claimPair rejects self-attack attacker == target");
+    check(!validator.claimPair(1001, 2001, t0, 0L), "claimPair rejects non-positive window");
+
+    // 2. Active-window full-capacity protection for claimPair (8192 limit)
+    check(validator.claimPair(1001, 2001, t0), "real pair (1001, 2001) claimed");
+    long withinWindow = t0 + 50_000_000L;
+    for (int i = 0; i < 8191; i++) {
+      check(
+          validator.claimPair(5000 + i, 90000 + i, withinWindow),
+          "fill pair capacity slot " + i);
+    }
+    check(
+        !validator.claimPair(99999, 88888, withinWindow),
+        "8193rd pair within active window rejected fail-closed");
+    check(
+        !validator.claimPair(1001, 2001, withinWindow),
+        "real pair (1001, 2001) not evicted and still rate-limited within 100ms");
+    long afterRealWindow = t0 + HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS;
+    check(
+        validator.claimPair(99999, 88888, afterRealWindow),
+        "after oldest entry expires, new pair can evict oldest and succeed");
+    check(
+        validator.claimPair(1001, 2001, afterRealWindow + 50_000_000L),
+        "real pair can be claimed again after window expires");
+
+    // 2b. Same active-window full-capacity protection for claimBasic
+    var basicValidator = new HitFeedbackValidator();
+    check(basicValidator.claimBasic(2001, t0), "real basic target 2001 claimed");
+    for (int i = 0; i < 8191; i++) {
+      check(
+          basicValidator.claimBasic(10000 + i, withinWindow),
+          "fill basic capacity slot " + i);
+    }
+    check(
+        !basicValidator.claimBasic(99999, withinWindow),
+        "8193rd basic target within active window rejected fail-closed");
+    check(
+        !basicValidator.claimBasic(2001, withinWindow),
+        "real basic target 2001 not evicted within 100ms");
+    check(
+        basicValidator.claimBasic(99999, afterRealWindow),
+        "after oldest basic entry expires, new target can evict and succeed");
+
+    // 3. StageProjectileContact.projectileContactAllowed & verifyHitRange fail-closed checks
+    StageCombatState room = new StageCombatState();
+    check(!room.verifyHitRange(null, new Vec(0, 0, 0), 250.0, 100L), "verifyHitRange null origin fails closed");
+    check(!room.verifyHitRange(new Vec(0, 0, 0), null, 250.0, 100L), "verifyHitRange null target fails closed");
+
+    Field geometryField = StageCombatState.class.getDeclaredField("geometry");
+    geometryField.setAccessible(true);
+    EncounterGeometry geometry = (EncounterGeometry) geometryField.get(room);
+    Method contactAllowed =
+        Class.forName("org.jfzr.protocol.StageProjectileContact")
+            .getDeclaredMethod(
+                "projectileContactAllowed",
+                StageCombatState.class,
+                Session.class,
+                boolean.class,
+                int.class,
+                double.class,
+                long.class);
+    contactAllowed.setAccessible(true);
+
+    String prevReportEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    try {
+      System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "false");
+      check(!FairPlayReportBridge.enforceReportsEnabled(), "enforceReports is false for range fail-closed check");
+
+      Session session = new Session("p12-range-fc", null, Stage.GAME);
+      session.villageEntry(false);
+      session.identityFrameSent(true);
+      session.playerSerial(707);
+      // Even if client scenePosition is set, unanchored EncounterGeometry must fail closed
+      session.scenePosition(new float[] {0f, 0f, 0f});
+      session.sceneDirection(new float[] {1f, 0f, 0f});
+      session.lootPosition(9001, new float[] {50f, 0f, 0f});
+      check(
+          !(boolean) contactAllowed.invoke(null, room, session, true, 9001, 100.0, t0),
+          "unanchored player position fails closed");
+
+      // Anchor and move to exact world origin (0, 0, 0)
+      geometry.observe(
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(707, 0f, 0f, 0f, 1000)), t0);
+      long t1 = t0 + 100_000_000L;
+      geometry.observe(
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(707, 0f, 0f, 0f, 1100)), t1);
+      check(
+          geometry.latestAcceptedPosition(t1, 2_000_000_000L) != null,
+          "player anchored at world origin (0, 0, 0)");
+
+      // Target at world origin (0, 0, 0) is valid (not treated as null)
+      session.lootPosition(9001, new float[] {0f, 0f, 0f});
+      check(
+          (boolean) contactAllowed.invoke(null, room, session, true, 9001, 100.0, t1),
+          "world origin (0, 0, 0) target allowed in range");
+
+      // Out-of-range target from world origin (0, 0, 0) blocked even when enforceReports=false
+      session.lootPosition(9002, new float[] {5000f, 0f, 0f});
+      check(
+          !(boolean) contactAllowed.invoke(null, room, session, true, 9002, 100.0, t1),
+          "out-of-range from origin rejected even when enforceReports=false");
+
+      // Missing / non-finite target coordinates fail closed
+      check(
+          !(boolean) contactAllowed.invoke(null, room, session, true, 9999, 100.0, t1),
+          "missing npc lootPosition fails closed");
+      session.lootPosition(9003, new float[] {Float.NaN, 0f, 0f});
+      check(
+          !(boolean) contactAllowed.invoke(null, room, session, true, 9003, 100.0, t1),
+          "NaN npc lootPosition fails closed");
+    } finally {
+      if (prevReportEnforce == null) {
+        System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevReportEnforce);
+      }
+    }
+
+    // 4. recordIntegrityViolation isolates fallback DB write failure without throwing
+    Path dir = Files.createTempDirectory("p12-faulty-db-");
+    Path dbPath = dir.resolve("faulty.sqlite");
+    Session faultySession = new Session("p12-faulty-db-session", null, Stage.GAME);
+    faultySession.account("faulty_db_acct");
+    faultySession.characterId(777);
+    try {
+      Database db = new Database(dbPath.toString());
+      // Pre-warm scorer cache so decision != null before closing DB
+      var warmupPolicy = new org.jfzr.fairplay.FairPlayEnforcementEngine.Policy(10, 30, 60, 100, 30000);
+      FairPlayRiskRegistry.engineFor(db, faultySession.account(), faultySession.characterId(), warmupPolicy);
+      // Drop both ban and observation tables so both enforceDecision and fallback SessionObservations.add fail
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.execute("DROP TABLE IF EXISTS p9_fairplay_bans");
+        st.execute("DROP TABLE IF EXISTS p9_fairplay_evidence");
+        st.execute("DROP TABLE IF EXISTS p9_fairplay_observations");
+      }
+      db.close();
+
+      Field combatDbField = StageCombatState.class.getDeclaredField("combatDb");
+      combatDbField.setAccessible(true);
+      combatDbField.set(room, db);
+      Method recordViolation =
+          Class.forName("org.jfzr.protocol.StageProjectileContact")
+              .getDeclaredMethod(
+                  "recordIntegrityViolation", StageCombatState.class, Session.class, Signal.class);
+      recordViolation.setAccessible(true);
+      recordViolation.invoke(null, room, faultySession, new Signal(Signal.Kind.RANGE, 50, 9000, 4000, false));
+      check(
+          !SessionObservations.list(db).isEmpty(),
+          "recordIntegrityViolation fell back to SessionObservations without throwing on faulty combatDb");
+    } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }

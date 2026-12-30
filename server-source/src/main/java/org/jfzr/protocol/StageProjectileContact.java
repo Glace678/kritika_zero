@@ -169,7 +169,8 @@ final class StageProjectileContact {
       authoritativeDamage *= bonus;
       adjustment *= bonus;
     }
-    if (!projectileContactAllowed(room, clientSession, fromPlayer, npcSerial, authoritativeDamage)) {
+    if (!projectileContactAllowed(
+        room, clientSession, fromPlayer, npcSerial, authoritativeDamage, now)) {
       emitCorrectiveHp(room, clientSession, targetSerial, attackerSerial, sendPacket);
       return false;
     }
@@ -216,24 +217,25 @@ final class StageProjectileContact {
       Session clientSession,
       boolean fromPlayer,
       int npcSerial,
-      double authoritativeDamage) {
+      double authoritativeDamage,
+      long now) {
     if (!Double.isFinite(authoritativeDamage) || authoritativeDamage < 0.0) {
       return false;
     }
     if (!StageCombatState.CHECK_DAMAGE || !fromPlayer || clientSession == null) {
       return true;
     }
-    org.jfzr.physics.Vec origin = finitePosition(clientSession.scenePosition());
+    org.jfzr.physics.Vec origin = room.geometry.latestAcceptedPosition(now, 2_000_000_000L);
     org.jfzr.physics.Vec targetPos = finitePosition(clientSession.lootPosition(npcSerial));
     if (origin == null || targetPos == null) {
-      return true;
+      return false;
     }
     var rangeSignal =
         org.jfzr.fairplay.CombatConsistencyValidator.range(
             origin, targetPos, 0, 0, MAX_PROJECTILE_RANGE, 1200.0, 300L);
     if (!rangeSignal.allowedEvent()) {
       recordIntegrityViolation(room, clientSession, rangeSignal);
-      return !org.jfzr.fairplay.FairPlayReportBridge.enforceReportsEnabled();
+      return false;
     }
     return true;
   }
@@ -241,9 +243,6 @@ final class StageProjectileContact {
   private static org.jfzr.physics.Vec finitePosition(float[] pos) {
     if (pos == null || pos.length < 3
         || !Float.isFinite(pos[0]) || !Float.isFinite(pos[1]) || !Float.isFinite(pos[2])) {
-      return null;
-    }
-    if (pos[0] == 0.0f && pos[1] == 0.0f && pos[2] == 0.0f) {
       return null;
     }
     return new org.jfzr.physics.Vec(pos[0], pos[1], pos[2]);
@@ -284,7 +283,13 @@ final class StageProjectileContact {
       // fallback branch is the sole observation writer on persistence failure (no double-write).
       log.warn("[fairplay] Ban store failed, recording observation: {}", failure.getMessage());
       if (decision != null) {
-        org.jfzr.fairplay.SessionObservations.add(room.combatDb, decision);
+        try {
+          org.jfzr.fairplay.SessionObservations.add(room.combatDb, decision);
+        } catch (Exception fallbackFailure) {
+          log.warn(
+              "[fairplay] Fallback observation write failed: {}",
+              fallbackFailure.getMessage());
+        }
       }
     }
   }
@@ -434,13 +439,16 @@ final class StageProjectileContact {
 
   /**
    * 归口说明：生产投射物命中距离校验已在 {@link #projectileContactAllowed} 中通过
-   * {@code CombatConsistencyValidator.range}（受 {@code FairPlayReportBridge.enforceReportsEnabled()} 门控）接入；
+   * {@code CombatConsistencyValidator.range}（Fail-Closed 拦截超距与缺失坐标）接入；
    * 本方法仅作为 {@link StageCombatState#verifyHitRange} 无副作用布尔封装保留。
    */
   static boolean verifyHitRange(
       org.jfzr.physics.Vec origin, org.jfzr.physics.Vec target, double maxRange, long latencyMs) {
-    if (!StageCombatState.CHECK_DAMAGE || origin == null || target == null) {
+    if (!StageCombatState.CHECK_DAMAGE) {
       return true;
+    }
+    if (origin == null || target == null) {
+      return false;
     }
     return org.jfzr.fairplay.CombatConsistencyValidator.range(
             origin, target, 0, 0, Math.max(0.0, maxRange), 1200.0, Math.max(0L, latencyMs))
