@@ -14,7 +14,6 @@ import java.util.List;
 import org.jfzr.world.quest.QuestCompletionSupport;
 import org.jfzr.world.quest.QuestDeadlockDoctor;
 import org.jfzr.world.quest.QuestNpcScope;
-import org.jfzr.world.quest.QuestSummonRequirement;
 
 final class QuestActionCoordinator {
   static QuestRuntimeDao.Outcome accept(QuestRuntimeDao owner, long acceptId, String acceptKey) {
@@ -142,9 +141,6 @@ final class QuestActionCoordinator {
 
   private static String completionObstacle(
       Connection connection, long characterId, QuestRulesDao.Rule rule) throws SQLException {
-    if (QuestSummonRequirement.unresolved(rule)) {
-      return QuestSummonRequirement.FIELD;
-    }
     String scopeProblem = QuestNpcScope.problem(connection, characterId, rule);
     if (!scopeProblem.isEmpty()) {
       return scopeProblem;

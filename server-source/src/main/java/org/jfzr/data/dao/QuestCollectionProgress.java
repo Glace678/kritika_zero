@@ -23,8 +23,7 @@ final class QuestCollectionProgress {
       + " WHERE character_id=? AND quest_id=? AND remaining_count>0)";
 
   static boolean ready(Connection db, long role, QuestRulesDao.Rule rule) throws Exception {
-    if (QuestSummonRequirement.unresolved(rule)
-        || !QuestNpcScope.problem(db, role, rule).isEmpty()
+    if (!QuestNpcScope.problem(db, role, rule).isEmpty()
         || hasUnsupportedHitCondition(rule.complete())
         || !QuestCompletionSupport.unsupportedField(rule).isEmpty()) {
       return false;
@@ -37,6 +36,11 @@ final class QuestCollectionProgress {
     // Keep the objective-before-counter short circuit; an unfinished objective settles this question.
     if (QuestEligibilityRules.number(db, PENDING_OBJECTIVE, role, rule.id()) != 0
         || QuestEligibilityRules.number(db, PENDING_COUNTER, role, rule.id()) != 0) {
+      return false;
+    }
+    var summon = QuestSummonRequirement.find(rule);
+    if (summon.isPresent()
+        && !QuestStageObjectives.summonCounterCompleted(db, role, rule.id(), summon.get())) {
       return false;
     }
     return ownsCollectedItems(db, role, complete)

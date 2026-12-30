@@ -27,6 +27,9 @@ final class StageMonsterRoster {
    * phase.
    */
   final java.util.Set<Integer> phaseStarted = new java.util.HashSet<>();
+  final Map<Integer, String> summonedStages = new ConcurrentHashMap<>();
+  final java.util.Set<Integer> summonedDeadSerials = new java.util.HashSet<>();
+  final java.util.List<String> summonedDeaths = new java.util.ArrayList<>();
 
   StageMonsterRoster(StageCombatState room) {
     this.room = room;
@@ -386,5 +389,55 @@ final class StageMonsterRoster {
         return;
       }
     }
+  }
+
+  void registerSummonedNpc(int serial, String stageId) {
+    if (serial == 0 || stageId == null || stageId.isBlank()) {
+      return;
+    }
+    if (!room.detached) {
+      room.monsterHealth.requireOwner();
+      summonedStages.put(serial, stageId);
+      return;
+    }
+    synchronized (room) {
+      summonedStages.put(serial, stageId);
+    }
+  }
+
+  boolean isSummonedNpc(int serial) {
+    if (!room.detached) {
+      room.monsterHealth.requireOwner();
+      return summonedStages.containsKey(serial);
+    }
+    synchronized (room) {
+      return summonedStages.containsKey(serial);
+    }
+  }
+
+  void noteSummonedDeath(int serial) {
+    String stageId = summonedStages.remove(serial);
+    if (stageId != null && summonedDeadSerials.add(serial)) {
+      summonedDeaths.add(stageId);
+    }
+  }
+
+  List<String> takeSummonedDeaths() {
+    if (!room.detached) {
+      room.monsterHealth.requireOwner();
+      return drainSummonedDeaths();
+    }
+    synchronized (room) {
+      return drainSummonedDeaths();
+    }
+  }
+
+  private List<String> drainSummonedDeaths() {
+    if (summonedDeaths.isEmpty()) {
+      return List.of();
+    }
+    var batch = List.copyOf(summonedDeaths);
+    summonedDeaths.clear();
+    return batch;
   }
 }
