@@ -4,12 +4,43 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更须核对房间所有权、重复帧与重置代次，不能预判玩家输入。
 package org.jfzr.protocol;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.WeakHashMap;
+import java.util.function.LongSupplier;
+import org.jfzr.combat.HitFeedbackValidator;
 import org.jfzr.session.Session;
 import static org.jfzr.protocol.CombatHandler.log;
 
 final class StageTargetDamage {
+  static final long MIN_INTERVAL_NANOS = HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS;
+  static final int MAX_ENTRIES_PER_ROOM = 1024;
+  private static final long RETENTION_NANOS = 8_000_000_000L;
+  private static final Map<StageCombatState, RoomHitRateGuard> ROOM_GUARDS =
+      Collections.synchronizedMap(new WeakHashMap<>());
+  private static volatile LongSupplier nanoClock = System::nanoTime;
+
+  static void setNanoClockForTest(LongSupplier clock) {
+    nanoClock = clock == null ? System::nanoTime : clock;
+  }
+
+  static void resetNanoClockForTest() {
+    nanoClock = System::nanoTime;
+  }
+
   static double damageTarget(
       StageCombatState room, Session session, int targetSerial, int attackerSerial, double damage) {
+    return damageTarget(room, session, targetSerial, attackerSerial, damage, nanoClock.getAsLong());
+  }
+
+  static double damageTarget(
+      StageCombatState room,
+      Session session,
+      int targetSerial,
+      int attackerSerial,
+      double damage,
+      long nowNanos) {
     if (targetSerial == 0 || !Double.isFinite(damage) || damage <= 0) {
       return -1.0;
     }
@@ -18,17 +49,25 @@ final class StageTargetDamage {
       return -1.0;
     }
     if (targetSerial == session.playerSerial()) {
-      return damagePlayer(room, session, targetSerial, attackerSerial, damage);
+      return damagePlayer(room, session, targetSerial, attackerSerial, damage, nowNanos);
     }
-    return damageMonster(room, session, targetSerial, attackerSerial, damage);
+    return damageMonster(room, session, targetSerial, attackerSerial, damage, nowNanos);
   }
 
   private static double damagePlayer(
-      StageCombatState room, Session session, int target, int attacker, double damage) {
+      StageCombatState room,
+      Session session,
+      int target,
+      int attacker,
+      double damage,
+      long nowNanos) {
     double current = session.combatPlayerHp();
     double maximum = session.actorStatusValues().getOrDefault("MaxHp", 0.0);
     if (!Double.isFinite(maximum) || maximum <= 0.0) {
       log.warn("[combat] Player HP pending authoritative MaxHp serial={}", target);
+      return -1.0;
+    }
+    if (!allowValidatedHit(room, attacker, target, nowNanos)) {
       return -1.0;
     }
     double previous = current < 0.0 ? maximum : Math.min(current, maximum);
@@ -46,13 +85,21 @@ final class StageTargetDamage {
   }
 
   private static double damageMonster(
-      StageCombatState room, Session session, int target, int attacker, double damage) {
+      StageCombatState room,
+      Session session,
+      int target,
+      int attacker,
+      double damage,
+      long nowNanos) {
     double previous = room.roster.monsterHp(target);
     if (previous < 0.0) {
       previous = room.roster.monsterMaxHp(target);
     }
     if (previous <= 0.0) {
       log.info("[combat] target={} 血量已为 0，忽略本次命中（不重复下发）", target);
+      return -1.0;
+    }
+    if (!allowValidatedHit(room, attacker, target, nowNanos)) {
       return -1.0;
     }
     double remaining = Math.max(0.0, previous - damage);
@@ -67,5 +114,92 @@ final class StageTargetDamage {
       session.monsterDeathOpenedDoor(true);
     }
     return remaining;
+  }
+
+  private static boolean allowValidatedHit(
+      StageCombatState room, int attackerSerial, int targetSerial, long nowNanos) {
+    if (room == null || !StageCombatState.checkDamageEnabled()) {
+      return true;
+    }
+    RoomHitRateGuard guard = guardFor(room);
+    long pairKey = pairKey(attackerSerial, targetSerial);
+    if (guard.claim(pairKey, nowNanos)) {
+      return true;
+    }
+    log.warn(
+        "[combat] 二次权威频控拦截 target={} attacker={} interval<{}ms",
+        targetSerial,
+        attackerSerial,
+        MIN_INTERVAL_NANOS / 1_000_000L);
+    return false;
+  }
+
+  private static RoomHitRateGuard guardFor(StageCombatState room) {
+    synchronized (ROOM_GUARDS) {
+      return ROOM_GUARDS.computeIfAbsent(room, ignored -> new RoomHitRateGuard());
+    }
+  }
+
+  static long pairKey(int attackerSerial, int targetSerial) {
+    return (((long) attackerSerial) << 32) | (targetSerial & 0xFFFFFFFFL);
+  }
+
+  static int trackedPairCountForTest(StageCombatState room) {
+    if (room == null) {
+      return 0;
+    }
+    RoomHitRateGuard guard;
+    synchronized (ROOM_GUARDS) {
+      guard = ROOM_GUARDS.get(room);
+    }
+    return guard == null ? 0 : guard.size();
+  }
+
+  private static final class RoomHitRateGuard {
+    private final LinkedHashMap<Long, Long> lastHitByPair = new LinkedHashMap<>();
+
+    synchronized boolean claim(long pairKey, long nowNanos) {
+      Long last = lastHitByPair.get(pairKey);
+      if (last != null && nowNanos - last < MIN_INTERVAL_NANOS) {
+        return false;
+      }
+      evictExpired(nowNanos);
+      if (!lastHitByPair.containsKey(pairKey) && lastHitByPair.size() >= MAX_ENTRIES_PER_ROOM) {
+        if (!evictOneCooledDown(nowNanos)) {
+          return false;
+        }
+      }
+      lastHitByPair.remove(pairKey);
+      lastHitByPair.put(pairKey, nowNanos);
+      return true;
+    }
+
+    synchronized int size() {
+      return lastHitByPair.size();
+    }
+
+    private void evictExpired(long nowNanos) {
+      var iterator = lastHitByPair.entrySet().iterator();
+      while (iterator.hasNext()) {
+        if (nowNanos - iterator.next().getValue() >= RETENTION_NANOS) {
+          iterator.remove();
+        } else {
+          break;
+        }
+      }
+    }
+
+    private boolean evictOneCooledDown(long nowNanos) {
+      var iterator = lastHitByPair.entrySet().iterator();
+      if (!iterator.hasNext()) {
+        return true;
+      }
+      var oldest = iterator.next();
+      if (nowNanos - oldest.getValue() < MIN_INTERVAL_NANOS) {
+        return false;
+      }
+      iterator.remove();
+      return true;
+    }
   }
 }
