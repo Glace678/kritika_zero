@@ -53,6 +53,7 @@ public final class P12InventoryTransformService {
   public static final int OP_REGIST_AVATAR_QUICKSLOT = 0x2483;
   public static final int OP_INCREASE_BASE_STATUS = 0x3028;
   public static final int OP_OVERRIDE_BASE_STATUS = 0x3161;
+  public static final int OP_SUMMON_NPC_BY_ITEM = 0x5018;
   public static final int OP_UNLOCK_EQUIP_SLOT = 0x5722;
   public static final int OP_PLAY_MINI_SLOT_GAME = 0x5D04;
   public static final int OP_ANSWER_QUIZ = 0x6DC1;
@@ -408,11 +409,24 @@ public final class P12InventoryTransformService {
       selectAutoPetFood(stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
-    if (opcode == OP_SEND_PARCEL_BOX || opcode == OP_SUMMON_NPC_PREPARE || opcode == OP_EXP_SUPPORT_ITEM) {
-      int count = stateDao.incrementProgressionLevel(characterId, "exp_support_claims", "CLAIM", 1);
-      overrides.put("PlayerId", account);
-      overrides.put("RewardReceivedCount", count);
-      overrides.put("RewardReceivableCount", Math.max(0, 10 - count));
+    if (opcode == OP_SEND_PARCEL_BOX) {
+      P12TownConvenienceService.handleSendParcelBox(
+          stateDao, characterId, clientSession, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_EXP_SUPPORT_ITEM) {
+      P12TownConvenienceService.handleRequestExpSupportItem(
+          stateDao, characterId, clientSession, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_SUMMON_NPC_PREPARE) {
+      P12TownConvenienceService.handleSummonNpcPrepare(
+          stateDao, characterId, clientSession, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_SUMMON_NPC_BY_ITEM) {
+      P12TownConvenienceService.handleSummonNpcByItem(
+          stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     return false;
