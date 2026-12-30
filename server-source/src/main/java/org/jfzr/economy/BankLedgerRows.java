@@ -54,6 +54,7 @@ final class BankLedgerRows {
                     grade TEXT NOT NULL DEFAULT '',
                     durability REAL NOT NULL DEFAULT 0,
                     option_choice TEXT NOT NULL DEFAULT '',
+                    is_bound INTEGER NOT NULL DEFAULT 0,
                     UNIQUE (owner_id, category, page, slot)
                 )
                 """);
@@ -78,6 +79,21 @@ final class BankLedgerRows {
                     PRIMARY KEY (bank_item_id, attr_table, row_seq)
                 )
                 """);
+    }
+    ensureBankItemBoundColumn(connection);
+  }
+
+  private static void ensureBankItemBoundColumn(Connection connection) throws SQLException {
+    try (var st = connection.createStatement();
+        var rs = st.executeQuery("PRAGMA table_info(p8_bank_item)")) {
+      while (rs.next()) {
+        if ("is_bound".equalsIgnoreCase(rs.getString(2))) {
+          return;
+        }
+      }
+    }
+    try (var st = connection.createStatement()) {
+      st.execute("ALTER TABLE p8_bank_item ADD COLUMN is_bound INTEGER NOT NULL DEFAULT 0");
     }
   }
 
@@ -154,7 +170,7 @@ final class BankLedgerRows {
     var out = new ArrayList<BankItem>();
     try (var findP =
         connection.prepareStatement(
-            "SELECT id,page,slot,item_row_id,item_id,stack_count,enhance_level,grade,durability,option_choice "
+            "SELECT id,page,slot,item_row_id,item_id,stack_count,enhance_level,grade,durability,option_choice,COALESCE(is_bound,0) "
                 + "FROM p8_bank_item WHERE owner_id=? AND category=? AND page=? ORDER BY slot")) {
       findP.setLong(1, ownerId);
       findP.setInt(2, category);
@@ -172,7 +188,7 @@ final class BankLedgerRows {
       Connection connection, long ownerId, int category, int page, int slot) throws SQLException {
     try (var findP =
         connection.prepareStatement(
-            "SELECT id,page,slot,item_row_id,item_id,stack_count,enhance_level,grade,durability,option_choice "
+            "SELECT id,page,slot,item_row_id,item_id,stack_count,enhance_level,grade,durability,option_choice,COALESCE(is_bound,0) "
                 + "FROM p8_bank_item WHERE owner_id=? AND category=? AND page=? AND slot=?")) {
       findP.setLong(1, ownerId);
       findP.setInt(2, category);
@@ -195,7 +211,8 @@ final class BankLedgerRows {
         rows.getInt(7),
         rows.getString(8),
         rows.getDouble(9),
-        rows.getString(10));
+        rows.getString(10),
+        rows.getInt(11));
   }
 
   static void compactSlot(Connection connection, long owner, int category, BankItem item, int nextSlot)
