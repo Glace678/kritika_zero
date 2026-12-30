@@ -13,15 +13,24 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.protocol.OpcodeHash;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 
 public final class ContractAndLuckyService {
   public static final int OP_CONTRACT_EXPIRED = 0x29DA;
@@ -37,6 +46,22 @@ public final class ContractAndLuckyService {
   public static final int OP_LUCKY_FIX_AFFIX = 0xC15E;
   public static final int OP_LUCKY_LANTERN_RANK = 0xCA27;
   public static final int OP_LUCKY_REROLL_AFFIX = 0xCD42;
+
+  public static final String EVENT_KEY_LUCKY_NUMBERS = "lucky_numbers";
+  public static final String DEFAULT_DRAW_TOKEN_ID = "Event_LuckyNumbers_Token";
+  public static final String DEFAULT_LANTERN_TOKEN_ID = "Event_LuckyLantern_Token";
+  public static final String DEFAULT_FIX_AFFIX_TOKEN_ID = "Event_LuckyAffix_LockToken";
+  public static final String DEFAULT_REROLL_AFFIX_TOKEN_ID = "Event_LuckyAffix_RerollToken";
+  public static final String DEFAULT_DRAW_REWARD_ITEM_ID = "Event_LuckyNumbers_Reward_Box";
+  public static final String DEFAULT_LANTERN_REWARD_ITEM_ID = "Event_LuckyLantern_Reward_Box";
+  public static final int AFFIX_SLOT_COUNT = 4;
+  private static final int AFFIX_ALL_MASK = (1 << AFFIX_SLOT_COUNT) - 1;
+  private static final int LUCKY_RANK_TYPE16 = OpcodeHash.hash16("Apple::LuckyNumbersRankInfo");
+  private static final int LUCKY_LANTERN_RANK_TYPE16 = OpcodeHash.hash16("Apple::LuckyLanternRankInfo");
+  private static final int LUCKY_HISTORY_TYPE16 = OpcodeHash.hash16("Apple::LuckyNumbersHistoryInfo");
+  private static final int LUCKY_LANTERN_RESULT_TYPE16 = OpcodeHash.hash16("Apple::LuckyLanternDrawResult");
+  private static final Map<Database, Boolean> SCHEMA_READY =
+      Collections.synchronizedMap(new WeakHashMap<>());
 
   public static final int OP_DEADLY_FULL_GAUGE = 0x7F54;
   public static final int OP_DEADLY_MODE_CHANGE = 0x4DF6;
@@ -66,14 +91,53 @@ public final class ContractAndLuckyService {
 
   public static boolean supports(int opcode) { return SUPPORTED_OPCODES.contains(opcode); }
   public static void ensureSchema(Database db) throws SQLException {
-    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
-      ensureSchema(conn);
-      tx.commit();
+    if (Boolean.TRUE.equals(SCHEMA_READY.get(db))) {
+      return;
+    }
+    synchronized (SCHEMA_READY) {
+      if (Boolean.TRUE.equals(SCHEMA_READY.get(db))) {
+        return;
+      }
+      try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+        ensureSchema(conn);
+        tx.commit();
+      }
+      SCHEMA_READY.put(db, Boolean.TRUE);
     }
   }
 
   public static void ensureSchema(Connection conn) throws SQLException {
     ContractAndLuckySchema.ensure(conn);
+    ensureLuckyExtensions(conn);
+  }
+
+  private static void ensureLuckyExtensions(Connection conn) throws SQLException {
+    addColumnIfMissing(conn, "e2_lucky_state", "affix_lock_mask", "INTEGER NOT NULL DEFAULT 0");
+    addColumnIfMissing(conn, "e2_lucky_state", "affix_slots", "TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing(conn, "e2_lucky_state", "reroll_count", "INTEGER NOT NULL DEFAULT 0");
+    addColumnIfMissing(conn, "e2_lucky_state", "reward_reroll_count", "INTEGER NOT NULL DEFAULT 0");
+    addColumnIfMissing(conn, "e2_lucky_state", "jackpot_flags", "INTEGER NOT NULL DEFAULT 0");
+    addColumnIfMissing(conn, "e2_lucky_state", "lantern_success_counts", "TEXT NOT NULL DEFAULT '0,0,0,0'");
+    try (Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS e2_lucky_history ("
+          + "history_id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + " kind TEXT NOT NULL, drawn_number INTEGER NOT NULL, success_tier INTEGER NOT NULL DEFAULT 0,"
+          + " reward_item_id TEXT NOT NULL DEFAULT '', reward_qty INTEGER NOT NULL DEFAULT 0,"
+          + " reward_gold INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS e2_lucky_config ("
+          + "config_key TEXT PRIMARY KEY, token_item_id TEXT NOT NULL, token_cost INTEGER NOT NULL DEFAULT 1,"
+          + " reward_item_id TEXT NOT NULL DEFAULT '', reward_qty INTEGER NOT NULL DEFAULT 1,"
+          + " reward_gold INTEGER NOT NULL DEFAULT 0)");
+    }
+  }
+
+  private static void addColumnIfMissing(Connection conn, String table, String column, String def)
+      throws SQLException {
+    if (!TradeModels.columnExists(conn, table, column)) {
+      try (Statement st = conn.createStatement()) {
+        st.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + def);
+      }
+    }
   }
 
   public static ActionResult handlePacket(Database db, long characterId, Packet packet, long nowEpoch)
@@ -122,73 +186,468 @@ public final class ContractAndLuckyService {
     return ContractStore.list(db, characterId, nowEpoch);
   }
 
+  private record LuckyActionCfg(
+      String tokenItemId, int tokenCost, String rewardItemId, int rewardQty, long rewardGold) {}
+
+  private record AffixState(
+      int[] slots, int lockMask, int rerollCount, int rewardRerollCount, int jackpotFlags) {}
+
   public static ActionResult handleLuckyOp(
       Database db, long characterId, int opcode, int arg, long nowEpoch) throws SQLException {
+    long nowMillis = toEpochMillis(nowEpoch);
     if (opcode == OP_LUCKY_RANK_INFO || opcode == OP_LUCKY_LANTERN_RANK) {
-      List<LuckyRankRow> board = luckyLeaderboard(db, opcode == OP_LUCKY_LANTERN_RANK, 20);
-      return new ActionResult(true, "rank", Map.of("Rows", board, "Count", board.size()));
+      return queryLuckyRank(db, opcode == OP_LUCKY_LANTERN_RANK, nowMillis);
+    }
+    ensureSchema(db);
+    if (opcode != OP_LUCKY_EVENT_EXPIRED
+        && !P12EventConfigStore.isEventActive(new P12WaveStateDao(db), EVENT_KEY_LUCKY_NUMBERS, nowMillis)) {
+      return new ActionResult(false, "event_expired", Map.of("Result", 1, "EventActive", false));
     }
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
-      ensureSchema(conn);
       exec(conn, "INSERT OR IGNORE INTO e2_lucky_state(character_id,updated_at) VALUES(?,?)",
           characterId, nowEpoch);
-      Map<String, Object> fields = applyLuckyTx(conn, characterId, opcode, arg, nowEpoch);
-      tx.commit();
-      return new ActionResult(true, "ok", fields);
+      if (opcode == OP_LUCKY_EVENT_EXPIRED) {
+        exec(conn, "UPDATE e2_lucky_state SET event_active=0,updated_at=? WHERE character_id=?",
+            nowEpoch, characterId);
+        tx.commit();
+        return new ActionResult(true, "expired", Map.of("Result", 0, "EventActive", false));
+      }
+      if (readInt(conn, "SELECT event_active FROM e2_lucky_state WHERE character_id=?", characterId) != 1) {
+        return new ActionResult(false, "event_expired", Map.of("Result", 1, "EventActive", false));
+      }
+      ActionResult result = applyLuckyTx(conn, characterId, opcode, arg, nowEpoch);
+      if (result.accepted()) {
+        tx.commit();
+      }
+      return result;
     }
   }
 
-  private static Map<String, Object> applyLuckyTx(
-      Connection conn, long characterId, int op, int arg, long nowEpoch) throws SQLException {
+  private static ActionResult queryLuckyRank(Database db, boolean lantern, long nowMillis)
+      throws SQLException {
+    boolean active = P12EventConfigStore.isEventActive(
+        new P12WaveStateDao(db), EVENT_KEY_LUCKY_NUMBERS, nowMillis);
+    List<LuckyRankRow> board = luckyLeaderboard(db, lantern, 20);
     Map<String, Object> out = new LinkedHashMap<>();
+    out.put("Result", 0);
+    out.put("SyncUI", active);
+    out.put(lantern ? "LuckyLanternRanks" : "LuckyNumbersRanks", encodeRankPayload(db, board, lantern));
+    out.put("Rows", board);
+    out.put("Count", board.size());
+    return new ActionResult(true, "rank", out);
+  }
+
+  private static ActionResult applyLuckyTx(
+      Connection conn, long characterId, int op, int arg, long nowEpoch) throws SQLException {
     if (op == OP_LUCKY_CHANGE_NUMBER) {
       int num = Math.max(1, Math.min(99, arg));
       exec(conn, "UPDATE e2_lucky_state SET lucky_number=?,updated_at=? WHERE character_id=?",
           num, nowEpoch, characterId);
+      Map<String, Object> out = new LinkedHashMap<>();
+      out.put("Result", 0);
       out.put("Number", num);
-      return out;
+      out.put("LuckyNumbersRanks", encodeRankPayloadInTx(conn, false, 20));
+      return new ActionResult(true, "ok", out);
     }
     if (op == OP_LUCKY_DRAW || op == OP_LUCKY_DRAW_LANTERN) {
-      int seed = readInt(conn, "SELECT draw_count + lantern_draws FROM e2_lucky_state WHERE character_id=?", characterId);
-      int gain = 10 + deterministicRoll(characterId, seed, op) % 90;
-      String sql = op == OP_LUCKY_DRAW
-          ? "UPDATE e2_lucky_state SET draw_count=draw_count+1,score=score+?,updated_at=? WHERE character_id=?"
-          : "UPDATE e2_lucky_state SET lantern_draws=lantern_draws+1,lantern_score=lantern_score+?,updated_at=? WHERE character_id=?";
-      exec(conn, sql, gain, nowEpoch, characterId);
-      out.put("Gain", gain);
-      out.put("Score", readInt(conn, op == OP_LUCKY_DRAW
-          ? "SELECT score FROM e2_lucky_state WHERE character_id=?"
-          : "SELECT lantern_score FROM e2_lucky_state WHERE character_id=?", characterId));
-      return out;
+      return applyLuckyDrawTx(conn, characterId, op, nowEpoch);
     }
-    if (op == OP_LUCKY_FIX_AFFIX || op == OP_LUCKY_REROLL_AFFIX) {
-      int fixed = op == OP_LUCKY_FIX_AFFIX ? 1 : 0;
-      int nextSeed = op == OP_LUCKY_REROLL_AFFIX ? deterministicRoll(characterId, arg, op) : arg;
-      exec(conn, "UPDATE e2_lucky_state SET affix_fixed=?,affix_seed=?,updated_at=? WHERE character_id=?",
-          fixed, nextSeed, nowEpoch, characterId);
-      out.put("IsFixed", fixed == 1);
-      out.put("AffixSeed", nextSeed);
-      return out;
+    return applyAffixTx(conn, characterId, op, arg, nowEpoch);
+  }
+
+  private static ActionResult applyLuckyDrawTx(
+      Connection conn, long characterId, int op, long nowEpoch) throws SQLException {
+    boolean lantern = op == OP_LUCKY_DRAW_LANTERN;
+    LuckyActionCfg cfg = loadLuckyConfig(conn, lantern ? "LANTERN" : "DRAW");
+    if (!consumeTokenInTx(conn, characterId, cfg)) {
+      return new ActionResult(false, "insufficient_token", Map.of("Result", 1));
     }
-    exec(conn, "UPDATE e2_lucky_state SET event_active=0,updated_at=? WHERE character_id=?", nowEpoch, characterId);
-    out.put("EventActive", false);
-    return out;
+    int seed = readInt(conn, "SELECT draw_count + lantern_draws FROM e2_lucky_state WHERE character_id=?", characterId);
+    int roll = deterministicRoll(characterId, seed, op);
+    int drawn = (roll % 99) + 1;
+    int myNum = readInt(conn, "SELECT lucky_number FROM e2_lucky_state WHERE character_id=?", characterId);
+    int tier;
+    if (lantern) {
+      tier = (roll % 4) + 1;
+    } else {
+      tier = drawn == myNum ? 2 : 1;
+    }
+    int gain = 10 + (roll % 90) + (drawn == myNum ? 100 : 0);
+    String sql = lantern
+        ? "UPDATE e2_lucky_state SET lantern_draws=lantern_draws+1,lantern_score=lantern_score+?,updated_at=? WHERE character_id=?"
+        : "UPDATE e2_lucky_state SET draw_count=draw_count+1,score=score+?,updated_at=? WHERE character_id=?";
+    exec(conn, sql, gain, nowEpoch, characterId);
+    int[] lanternCounts = lantern ? incrementLanternCounts(conn, characterId, tier - 1, nowEpoch) : new int[4];
+    long goldReward = cfg.rewardGold() * tier;
+    exec(conn, "INSERT INTO e2_lucky_history(character_id,kind,drawn_number,success_tier,"
+        + "reward_item_id,reward_qty,reward_gold,created_at) VALUES(?,?,?,?,?,?,?,?)",
+        characterId, lantern ? "LANTERN" : "DRAW", drawn, tier, cfg.rewardItemId(),
+        cfg.rewardQty(), goldReward, nowEpoch);
+    Map<String, Object> out = new LinkedHashMap<>();
+    if (!grantRewardInTx(conn, characterId, cfg.rewardItemId(), cfg.rewardQty(), goldReward, out)) {
+      return new ActionResult(false, "inventory_full", Map.of("Result", 1));
+    }
+    populateDrawReply(conn, characterId, lantern, drawn, gain, lanternCounts, out);
+    return new ActionResult(true, "ok", out);
+  }
+
+  private static void populateDrawReply(Connection conn, long characterId, boolean lantern,
+      int drawn, int gain, int[] lanternCounts, Map<String, Object> out) throws SQLException {
+    out.put("Result", 0);
+    out.put("Gain", gain);
+    out.put("DrawnNumber", drawn);
+    if (lantern) {
+      int draws = readInt(conn, "SELECT lantern_draws FROM e2_lucky_state WHERE character_id=?", characterId);
+      int score = readInt(conn, "SELECT lantern_score FROM e2_lucky_state WHERE character_id=?", characterId);
+      out.put("Score", score);
+      out.put("LuckyCount", draws);
+      out.put("SuccessCounts", encodeU32Array(lanternCounts));
+      out.put("DrawResults", encodeHistoryPayload(conn, characterId, "LANTERN", LUCKY_LANTERN_RESULT_TYPE16));
+      out.put("Ranks", encodeRankPayloadInTx(conn, true, 20));
+      return;
+    }
+    int score = readInt(conn, "SELECT score FROM e2_lucky_state WHERE character_id=?", characterId);
+    out.put("Score", score);
+    out.put("Numbers", encodeU32Array(new int[] {drawn}));
+    out.put("LuckyNumbersHistroys", encodeHistoryPayload(conn, characterId, "DRAW", LUCKY_HISTORY_TYPE16));
+    out.put("LuckyNumbersRanks", encodeRankPayloadInTx(conn, false, 20));
+  }
+
+  private static ActionResult applyAffixTx(
+      Connection conn, long characterId, int op, int arg, long nowEpoch) throws SQLException {
+    AffixState state = loadAffixState(conn, characterId);
+    if (op == OP_LUCKY_FIX_AFFIX) {
+      int nextMask = arg == 0 ? 0 : resolveLockMask(arg);
+      if (nextMask != 0 && !consumeTokenInTx(conn, characterId, loadLuckyConfig(conn, "FIX_AFFIX"))) {
+        return new ActionResult(false, "insufficient_token", Map.of("Result", 1));
+      }
+      saveAffixState(conn, characterId, state.slots(), nextMask, state.rerollCount(),
+          state.rewardRerollCount(), state.jackpotFlags(), nowEpoch);
+      return buildAffixReply(false, arg, state.slots(), nextMask, state.rerollCount(),
+          state.rewardRerollCount(), state.jackpotFlags(), nowEpoch);
+    }
+    if ((state.lockMask() & AFFIX_ALL_MASK) == AFFIX_ALL_MASK) {
+      return new ActionResult(false, "all_slots_locked", Map.of("Result", 1));
+    }
+    if (!consumeTokenInTx(conn, characterId, loadLuckyConfig(conn, "REROLL_AFFIX"))) {
+      return new ActionResult(false, "insufficient_token", Map.of("Result", 1));
+    }
+    int nextReroll = state.rerollCount() + 1;
+    int nextRewardReroll = state.rewardRerollCount() + (nextReroll % 3 == 0 ? 1 : 0);
+    int nextJackpot = state.jackpotFlags() | (nextReroll >= 3 ? 2 : 0);
+    int[] nextSlots = rerollUnlockedSlots(characterId, state.slots(), state.lockMask(), nextReroll, arg);
+    saveAffixState(conn, characterId, nextSlots, state.lockMask(), nextReroll,
+        nextRewardReroll, nextJackpot, nowEpoch);
+    return buildAffixReply(true, arg, nextSlots, state.lockMask(), nextReroll,
+        nextRewardReroll, nextJackpot, nowEpoch);
+  }
+
+  private static ActionResult buildAffixReply(boolean reroll, int arg, int[] slots, int lockMask,
+      int rerollCount, int rewardRerollCount, int jackpotFlags, long nowEpoch) {
+    long updateTime = toEpochMillis(nowEpoch) * 1000L;
+    boolean isFixed = lockMask != 0;
+    Map<String, Object> boardInfo = new LinkedHashMap<>();
+    boardInfo.put("IsFixed", isFixed);
+    boardInfo.put("RerollCount", rerollCount);
+    boardInfo.put("RewardRerollCount", rewardRerollCount);
+    boardInfo.put("LockMask", lockMask);
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put("Result", 0);
+    out.put("BoardInfo", boardInfo);
+    out.put("IsFixed", isFixed);
+    out.put("IsReceiveBothJackpot", (jackpotFlags & 1) != 0);
+    out.put("IsReceiveStageJackpot", (jackpotFlags & 2) != 0);
+    out.put("IsReceiveLevelJackpot", (jackpotFlags & 4) != 0);
+    out.put("RerollCount", rerollCount);
+    out.put("RewardRerollCount", rewardRerollCount);
+    out.put("UpdateTime", updateTime);
+    out.put("AffixLockMask", lockMask);
+    out.put("AffixSlots", List.of(slots[0], slots[1], slots[2], slots[3]));
+    if (reroll) {
+      out.put("Type", arg > 0 ? arg : 1);
+      out.put("BoardData", encodeAffixBoardMap(slots, lockMask));
+      out.put("RewardData", encodeAffixRewardMap(rerollCount, rewardRerollCount, jackpotFlags));
+    }
+    return new ActionResult(true, "ok", out);
+  }
+
+  private static LuckyActionCfg loadLuckyConfig(Connection conn, String key) throws SQLException {
+    String sql = "SELECT token_item_id,token_cost,reward_item_id,reward_qty,reward_gold"
+        + " FROM e2_lucky_config WHERE config_key=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, key);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          return new LuckyActionCfg(rs.getString(1), Math.max(1, rs.getInt(2)),
+              rs.getString(3), Math.max(0, rs.getInt(4)), Math.max(0L, rs.getLong(5)));
+        }
+      }
+    }
+    return switch (key) {
+      case "LANTERN" -> new LuckyActionCfg(DEFAULT_LANTERN_TOKEN_ID, 1, DEFAULT_LANTERN_REWARD_ITEM_ID, 1, 1500L);
+      case "FIX_AFFIX" -> new LuckyActionCfg(DEFAULT_FIX_AFFIX_TOKEN_ID, 1, "", 0, 0L);
+      case "REROLL_AFFIX" -> new LuckyActionCfg(DEFAULT_REROLL_AFFIX_TOKEN_ID, 1, "", 0, 0L);
+      default -> new LuckyActionCfg(DEFAULT_DRAW_TOKEN_ID, 1, DEFAULT_DRAW_REWARD_ITEM_ID, 1, 1000L);
+    };
+  }
+
+  private static boolean consumeTokenInTx(Connection conn, long characterId, LuckyActionCfg cfg)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "character_inventory")) {
+      return false;
+    }
+    try {
+      if (RewardInventory.count(conn, characterId, cfg.tokenItemId()) < cfg.tokenCost()) {
+        return false;
+      }
+      RewardInventory.remove(conn, characterId, cfg.tokenItemId(), cfg.tokenCost());
+      return true;
+    } catch (IllegalArgumentException missing) {
+      return false;
+    } catch (SQLException failure) {
+      throw failure;
+    } catch (Exception failure) {
+      throw new SQLException("Lucky token consumption failed: " + cfg.tokenItemId(), failure);
+    }
+  }
+
+  private static boolean grantRewardInTx(Connection conn, long characterId, String itemId, int qty,
+      long gold, Map<String, Object> out) throws SQLException {
+    if (itemId != null && !itemId.isBlank() && qty > 0 && hasItemInfo(conn, itemId)) {
+      try {
+        List<FeatureDb.InventoryChange> changes = RewardInventory.give(conn, characterId, itemId, qty);
+        out.put(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY, changes);
+        out.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, Boolean.TRUE);
+      } catch (RewardInventory.Full full) {
+        return false;
+      } catch (SQLException failure) {
+        throw failure;
+      } catch (Exception failure) {
+        throw new SQLException("Lucky reward grant failed: " + itemId, failure);
+      }
+    }
+    if (gold > 0L && TradeModels.columnExists(conn, "game_character", "gold")) {
+      exec(conn, "UPDATE game_character SET gold = gold + ? WHERE id = ?", gold, characterId);
+      out.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+    }
+    return true;
+  }
+
+  private static boolean hasItemInfo(Connection conn, String itemId) throws SQLException {
+    if (!TradeModels.tableExists(conn, "ItemInfo") || !TradeModels.tableExists(conn, "inventory_tab_map")) {
+      return false;
+    }
+    try (PreparedStatement ps = conn.prepareStatement("SELECT 1 FROM ItemInfo WHERE Id=? LIMIT 1")) {
+      ps.setString(1, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static AffixState loadAffixState(Connection conn, long characterId) throws SQLException {
+    String sql = "SELECT affix_slots,affix_lock_mask,reroll_count,reward_reroll_count,jackpot_flags"
+        + " FROM e2_lucky_state WHERE character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return new AffixState(defaultAffixSlots(characterId), 0, 0, 0, 0);
+        }
+        int[] slots = parseSlotCsv(rs.getString(1), characterId);
+        return new AffixState(slots, rs.getInt(2) & AFFIX_ALL_MASK, rs.getInt(3), rs.getInt(4), rs.getInt(5));
+      }
+    }
+  }
+
+  private static void saveAffixState(Connection conn, long characterId, int[] slots, int lockMask,
+      int rerollCount, int rewardRerollCount, int jackpotFlags, long nowEpoch) throws SQLException {
+    int fixed = lockMask != 0 ? 1 : 0;
+    exec(conn, "UPDATE e2_lucky_state SET affix_fixed=?,affix_lock_mask=?,affix_slots=?,"
+        + "affix_seed=?,reroll_count=?,reward_reroll_count=?,jackpot_flags=?,updated_at=?"
+        + " WHERE character_id=?",
+        fixed, lockMask, joinInts(slots), slots[0], rerollCount, rewardRerollCount,
+        jackpotFlags, nowEpoch, characterId);
+  }
+
+  private static int[] rerollUnlockedSlots(
+      long characterId, int[] current, int lockMask, int rerollCount, int arg) {
+    int[] next = current.clone();
+    for (int i = 0; i < AFFIX_SLOT_COUNT; i++) {
+      if ((lockMask & (1 << i)) != 0) {
+        continue;
+      }
+      int candidate = 1001 + (deterministicRoll(characterId, rerollCount * 37 + i * 13 + arg, OP_LUCKY_REROLL_AFFIX) % 90);
+      next[i] = candidate == current[i] ? candidate + 1 : candidate;
+    }
+    return next;
+  }
+
+  private static int resolveLockMask(int arg) {
+    int mask = arg & AFFIX_ALL_MASK;
+    return mask == 0 ? 1 : mask;
+  }
+
+  private static int[] defaultAffixSlots(long characterId) {
+    int[] slots = new int[AFFIX_SLOT_COUNT];
+    for (int i = 0; i < AFFIX_SLOT_COUNT; i++) {
+      slots[i] = 1001 + (deterministicRoll(characterId, i + 1, OP_LUCKY_FIX_AFFIX) % 90);
+    }
+    return slots;
+  }
+
+  private static int[] parseSlotCsv(String csv, long characterId) {
+    if (csv == null || csv.isBlank()) {
+      return defaultAffixSlots(characterId);
+    }
+    String[] parts = csv.split(",");
+    if (parts.length != AFFIX_SLOT_COUNT) {
+      return defaultAffixSlots(characterId);
+    }
+    int[] slots = new int[AFFIX_SLOT_COUNT];
+    for (int i = 0; i < AFFIX_SLOT_COUNT; i++) {
+      slots[i] = Integer.parseInt(parts[i].trim());
+    }
+    return slots;
+  }
+
+  private static int[] incrementLanternCounts(Connection conn, long characterId, int idx, long nowEpoch)
+      throws SQLException {
+    int[] counts = new int[4];
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT lantern_success_counts FROM e2_lucky_state WHERE character_id=?")) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next() && rs.getString(1) != null && !rs.getString(1).isBlank()) {
+          String[] parts = rs.getString(1).split(",");
+          for (int i = 0; i < Math.min(4, parts.length); i++) {
+            counts[i] = Integer.parseInt(parts[i].trim());
+          }
+        }
+      }
+    }
+    counts[Math.max(0, Math.min(3, idx))]++;
+    exec(conn, "UPDATE e2_lucky_state SET lantern_success_counts=?,updated_at=? WHERE character_id=?",
+        joinInts(counts), nowEpoch, characterId);
+    return counts;
+  }
+
+  private static String joinInts(int[] values) {
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < values.length; i++) {
+      if (i > 0) {
+        sb.append(',');
+      }
+      sb.append(values[i]);
+    }
+    return sb.toString();
+  }
+
+  private static long toEpochMillis(long epoch) {
+    return epoch > 100_000_000_000L ? epoch : epoch * 1000L;
+  }
+
+  private static ContainerPayload encodeU32Array(int[] values) {
+    List<byte[]> items = new ArrayList<>(values.length);
+    for (int v : values) {
+      items.add(new PacketWriter().u32(v).toByteArray());
+    }
+    return ContainerPayload.arrayOf(items, 0);
+  }
+
+  private static ContainerPayload encodeHistoryPayload(
+      Connection conn, long characterId, String kind, int elemType16) throws SQLException {
+    List<byte[]> items = new ArrayList<>();
+    String sql = "SELECT history_id,drawn_number,success_tier,created_at FROM e2_lucky_history"
+        + " WHERE character_id=? AND kind=? ORDER BY history_id DESC LIMIT 20";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setString(2, kind);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          items.add(new PacketWriter().u64(rs.getLong(1)).u32(rs.getInt(2))
+              .u32(rs.getInt(3)).u64(rs.getLong(4)).toByteArray());
+        }
+      }
+    }
+    return ContainerPayload.arrayOf(items, elemType16);
+  }
+
+  private static ContainerPayload encodeAffixBoardMap(int[] slots, int lockMask) {
+    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(AFFIX_SLOT_COUNT);
+    for (int i = 0; i < AFFIX_SLOT_COUNT; i++) {
+      byte[] k = new PacketWriter().u32(i).toByteArray();
+      byte[] v = new PacketWriter().u32(slots[i]).u8((lockMask & (1 << i)) != 0 ? 1 : 0).toByteArray();
+      entries.add(Map.entry(k, v));
+    }
+    return ContainerPayload.mapOf(entries);
+  }
+
+  private static ContainerPayload encodeAffixRewardMap(int rerollCount, int rewardRerollCount, int jackpotFlags) {
+    List<Map.Entry<byte[], byte[]>> entries = List.of(
+        Map.entry(new PacketWriter().u32(1).toByteArray(), new PacketWriter().u32(rerollCount).toByteArray()),
+        Map.entry(new PacketWriter().u32(2).toByteArray(), new PacketWriter().u32(rewardRerollCount).toByteArray()),
+        Map.entry(new PacketWriter().u32(3).toByteArray(), new PacketWriter().u32(jackpotFlags).toByteArray()));
+    return ContainerPayload.mapOf(entries);
+  }
+
+  private static ContainerPayload encodeRankPayload(Database db, List<LuckyRankRow> board, boolean lantern)
+      throws SQLException {
+    if (board.isEmpty()) {
+      return ContainerPayload.arrayOf(List.of(), 0);
+    }
+    try (Connection conn = db.open()) {
+      return encodeRankEntries(conn, board, lantern);
+    }
+  }
+
+  private static ContainerPayload encodeRankPayloadInTx(Connection conn, boolean lantern, int limit)
+      throws SQLException {
+    List<LuckyRankRow> board = queryLeaderboard(conn, lantern, limit);
+    return board.isEmpty() ? ContainerPayload.arrayOf(List.of(), 0) : encodeRankEntries(conn, board, lantern);
+  }
+
+  private static ContainerPayload encodeRankEntries(Connection conn, List<LuckyRankRow> board, boolean lantern)
+      throws SQLException {
+    boolean hasChar = TradeModels.tableExists(conn, "game_character");
+    int type16 = lantern ? LUCKY_LANTERN_RANK_TYPE16 : LUCKY_RANK_TYPE16;
+    List<byte[]> items = new ArrayList<>(board.size());
+    for (LuckyRankRow row : board) {
+      String name = hasChar ? readCharacterName(conn, row.characterId()) : "";
+      items.add(new PacketWriter().u32(row.rank()).u64(row.characterId())
+          .bytes(RoleListBuilder.wstr(name)).u32(row.drawCount()).u32(row.score()).toByteArray());
+    }
+    return ContainerPayload.arrayOf(items, type16);
+  }
+
+  private static String readCharacterName(Connection conn, long characterId) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement("SELECT name FROM game_character WHERE id=? LIMIT 1")) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() && rs.getString(1) != null ? rs.getString(1) : "";
+      }
+    }
   }
 
   public static List<LuckyRankRow> luckyLeaderboard(Database db, boolean lantern, int limit)
       throws SQLException {
     try (Connection conn = db.open()) {
-      if (limit <= 0 || !TradeModels.tableExists(conn, "e2_lucky_state")) {
-        return List.of();
-      }
-      String scoreCol = lantern ? "lantern_score" : "score";
-      String drawCol = lantern ? "lantern_draws" : "draw_count";
-      String sql = "SELECT character_id," + scoreCol + "," + drawCol + ",lucky_number FROM e2_lucky_state"
-          + " WHERE " + drawCol + ">0 ORDER BY " + scoreCol + " DESC, updated_at ASC, character_id ASC LIMIT ?";
-      try (var query = conn.prepareStatement(sql)) {
-        query.setInt(1, limit);
-        return rankedRows(query);
-      }
+      return queryLeaderboard(conn, lantern, limit);
+    }
+  }
+
+  private static List<LuckyRankRow> queryLeaderboard(Connection conn, boolean lantern, int limit)
+      throws SQLException {
+    if (limit <= 0 || !TradeModels.tableExists(conn, "e2_lucky_state")) {
+      return List.of();
+    }
+    String scoreCol = lantern ? "lantern_score" : "score";
+    String drawCol = lantern ? "lantern_draws" : "draw_count";
+    String sql = "SELECT character_id," + scoreCol + "," + drawCol + ",lucky_number FROM e2_lucky_state"
+        + " WHERE " + drawCol + ">0 ORDER BY " + scoreCol + " DESC, updated_at ASC, character_id ASC LIMIT ?";
+    try (var query = conn.prepareStatement(sql)) {
+      query.setInt(1, limit);
+      return rankedRows(query);
     }
   }
 
