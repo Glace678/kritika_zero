@@ -14,6 +14,7 @@ import org.jfzr.data.Database;
 
 public final class TownStackSaleJournal {
   private static final int SELL = 0xBE87;
+  private static final int BATCH_SELL = 0xFA1F;
   private static final int REBUY = 0xBF00;
   private static final String SHOP = "shop";
   private static final String SHOP_ACCOUNT = "system:shop";
@@ -70,9 +71,11 @@ public final class TownStackSaleJournal {
 
   public static Sale capture(Connection db, Database database, long owner, long row,
       int count, int units, long unitGold) throws SQLException {
-    if (units <= 0 || units > count
-        || !UnifiedGameLedgerRepository.enabled() || !StockIdentity.hasIdentityColumns(db)) {
+    if (!UnifiedGameLedgerRepository.enabled() || !StockIdentity.hasIdentityColumns(db)) {
       return null;
+    }
+    if (units <= 0 || units > count || unitGold < 0L) {
+      throw new IllegalArgumentException("Invalid merchant sale units or unitGold");
     }
     var before = stock(db, owner, row);
     if (before == null || before.uid() == 0 || before.count() != count) {
@@ -129,10 +132,15 @@ public final class TownStackSaleJournal {
     }
     long tx = scalar(connection, "SELECT coalesce((SELECT tx_id FROM economy_ledger_tx"
         + " WHERE request_key=? AND reason_opcode=?),0)", lot.key("sell"), SELL);
-    if (tx == 0) {
-      return null;
+    if (tx != 0) {
+      verifySale(connection, lot, tx);
+    } else {
+      long batchTx = findBatchSaleTx(connection, lot);
+      if (batchTx == 0) {
+        return null;
+      }
+      verifyBatchSale(connection, lot, batchTx);
     }
-    verifySale(connection, lot, tx);
     long gold = scalar(connection, "SELECT gold FROM game_character WHERE id=?", lot.owner());
     long dia = scalar(connection, "SELECT dia FROM game_character WHERE id=?", lot.owner());
     return new Repurchase(lot, gold, dia);
@@ -163,6 +171,48 @@ public final class TownStackSaleJournal {
         || scalar(db, "SELECT count(*) FROM economy_double_entry_journal WHERE tx_id=?", tx) != 4
         || scalar(db, entry, tx, 1, owner, SHOP_ACCOUNT, asset, lot.parent(), lot.count()) != 2
         || scalar(db, entry, tx, 2, SHOP_ACCOUNT, owner, "GOLD", 0, lot.price()) != 2) {
+      throw new SQLException("Merchant repurchase has a mismatched sale journal");
+    }
+  }
+
+  private static long findBatchSaleTx(Connection db, Lot lot) throws SQLException {
+    if (lot.owner() <= 0 || lot.parent() == 0 || lot.count() <= 0 || lot.price() <= 0
+        || lot.item() == null || lot.item().isBlank()) {
+      return 0L;
+    }
+    String owner = UnifiedGameLedgerRepository.player(lot.owner());
+    String asset = UnifiedGameLedgerRepository.item(lot.item());
+    return scalar(db, """
+        SELECT coalesce((
+          SELECT t.tx_id
+          FROM economy_ledger_tx t
+          JOIN economy_double_entry_journal j ON j.tx_id = t.tx_id
+          WHERE t.reason_opcode = ?
+            AND j.source_account = ?
+            AND j.sink_account = ?
+            AND j.asset_type = ?
+            AND j.item_uid = ?
+            AND j.side = 1
+            AND j.delta_amount = ?
+          ORDER BY t.tx_id DESC
+          LIMIT 1
+        ), 0)
+        """, BATCH_SELL, owner, SHOP_ACCOUNT, asset, lot.parent(), lot.count());
+  }
+
+  private static void verifyBatchSale(Connection db, Lot lot, long tx) throws SQLException {
+    String owner = UnifiedGameLedgerRepository.player(lot.owner());
+    long goldMatched = scalar(db, """
+        SELECT count(*) FROM economy_double_entry_journal
+        WHERE tx_id = ?
+          AND source_account = ?
+          AND sink_account = ?
+          AND asset_type = 'GOLD'
+          AND item_uid = 0
+          AND side = 1
+          AND delta_amount >= ?
+        """, tx, SHOP_ACCOUNT, owner, lot.price());
+    if (!canonical(db, lot.vendor()) || goldMatched < 1) {
       throw new SQLException("Merchant repurchase has a mismatched sale journal");
     }
   }
