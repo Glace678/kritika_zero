@@ -25,10 +25,25 @@ final class CardSelection {
 
   CardSelection(RoomSql store, CommunityIdentity actor) throws SQLException {
     this.store = store;
-    this.room = store.current(actor);
-    this.player = room.member(actor);
-    this.opponent = player.owner() ? room.guest() : room.seats().getFirst();
+    RoomSql.Room current = store.current(actor);
+    this.player = current.member(actor);
+    this.opponent = player.owner() ? current.guest() : current.seats().getFirst();
     require(!"WAITING".equals(player.state()) && !"WAITING".equals(opponent.state()), "not both ready");
+    if (RoomSql.PHASE_LOBBY.equals(current.phase())) {
+      require("READY".equals(player.state()) && "READY".equals(opponent.state()),
+          "invalid phase transition");
+      long deadline = System.currentTimeMillis() + RoomSql.cardSelectTimeoutMs();
+      store.updatePhase(current.number(), RoomSql.PHASE_CARD_SELECT, deadline);
+      current = store.current(actor);
+    } else {
+      require(RoomSql.PHASE_CARD_SELECT.equals(current.phase()), "card selection not allowed in phase");
+      if (current.phaseDeadlineAt() <= 0L) {
+        long deadline = System.currentTimeMillis() + RoomSql.cardSelectTimeoutMs();
+        store.updatePhaseDeadline(current.number(), deadline);
+        current = store.current(actor);
+      }
+    }
+    this.room = current;
     this.rules = AutoBattleRules.configured();
     require(rules.stages().contains(room.stage()), "stage is no longer active");
   }
@@ -109,6 +124,13 @@ final class CardSelection {
     require(!otherLocked || cost(enemy) > 0, "missing rival deck");
     store.state(player.character(), "LOCKED");
     store.project(player.character(), room.stage(), "LOCKED");
+    long now = System.currentTimeMillis();
+    if (otherLocked) {
+      store.updatePhaseDeadline(room.number(), now + RoomSql.positionTimeoutMs());
+    } else if (room.phaseDeadlineAt() <= 0L
+        || room.phaseDeadlineAt() < now + RoomSql.positionTimeoutMs()) {
+      store.updatePhaseDeadline(room.number(), now + RoomSql.cardSelectTimeoutMs());
+    }
     reply.put("MyNewCardsPositions", RoomWire.positions(mine));
     reply.put("EnemyNewCardsPositions", RoomWire.positions(enemy));
     reply.put("IsRoomOwner", player.owner());
