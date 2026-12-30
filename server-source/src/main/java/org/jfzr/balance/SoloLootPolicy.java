@@ -66,13 +66,15 @@ public final class SoloLootPolicy {
   public static Ticket ticket(
       RandomGenerator rng, WorldTuning worldTuning, int d, int score, int misses, boolean boss) {
     boolean force = boss && misses >= worldTuning.pityLimit() - 1;
-    int high = 140 + 90 * d + 45 * score;
+    long highLong = 140L + 90L * d + 45L * score;
     if (boss) {
-      high = 550 + 210 * d + 85 * score + Math.max(0, misses - worldTuning.pityLimit() / 3) * 450;
+      long delta = Math.max(0L, (long) misses - worldTuning.pityLimit() / 3);
+      highLong = 550L + 210L * d + 85L * score + Math.min(delta, 100L) * 450L;
     }
+    int high = (int) Math.clamp(highLong, 0L, 7500L);
     int roll = rng.nextInt(10000);
     String grade;
-    if (force || roll < Math.min(high, 7500)) {
+    if (force || roll < high) {
       grade = rng.nextInt(100) < 6 + d * 3 + score ? "MYTH" : "LEGENDARY";
     } else if (roll < Math.min(9600, 4300 + 600 * d + 300 * score + (boss ? 900 : 0))) {
       grade = "RARE";
@@ -255,11 +257,23 @@ public final class SoloLootPolicy {
     var stats = new TreeMap<String, Double>();
     try (var rows = lookup.executeQuery()) {
       while (rows.next()) {
-        double weighted = rows.getDouble(2) * rows.getDouble(3);
-        if (rows.wasNull() || !Double.isFinite(weighted)) {
+        String key = rows.getString(1);
+        if (key == null || key.isBlank()) {
           return Map.of();
         }
-        stats.put(rows.getString(1), weighted);
+        double weight = rows.getDouble(2);
+        if (rows.wasNull() || !Double.isFinite(weight) || weight < 0.0) {
+          return Map.of();
+        }
+        double factor = rows.getDouble(3);
+        if (rows.wasNull() || !Double.isFinite(factor) || factor < 0.0) {
+          return Map.of();
+        }
+        double weighted = weight * factor;
+        if (!Double.isFinite(weighted) || weighted < 0.0) {
+          return Map.of();
+        }
+        stats.put(key, weighted);
       }
     }
     return Map.copyOf(stats);
@@ -351,7 +365,11 @@ public final class SoloLootPolicy {
 
   public static void record(Connection connection, long role, int old, boolean success, int ceiling)
       throws SQLException {
-    int next = success ? 0 : Math.min(ceiling - 1, old + 1);
+    if (ceiling < 1) {
+      throw new IllegalArgumentException("Pity ceiling must be positive");
+    }
+    long nextLong = success ? 0L : Math.min((long) ceiling - 1L, Math.max(0L, (long) old) + 1L);
+    int next = (int) nextLong;
     String sql = """
         INSERT INTO solo_loot_pity(character_id,misses) VALUES(?,?)
         ON CONFLICT(character_id) DO UPDATE SET misses=excluded.misses

@@ -5,17 +5,27 @@
 package org.jfzr.data.dao;
 
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class MonsterDropRules {
+  private static final Logger log = LoggerFactory.getLogger(MonsterDropRules.class);
+
   private static void addWeights(List<Double> weights, List<QuestRulesDao.Value> rows) {
     for (var row : rows) {
-      weights.add(RewardInputs.number(row.value("Probability"), 0.0));
+      weights.add(Math.max(0.0, MonsterCategoryDrops.parseLooseNumber(row.value("Probability"), 0.0)));
+    }
+  }
+
+  private static void addEquipment(MonsterLootDao owner, Connection db,
+      QuestRulesDao.Value equipment, String levelRange, List<MonsterLootDao.Item> drops)
+      throws Exception {
+    MonsterLootDao.Item rolled = MonsterLootEquipment.equipment(owner, db, equipment, levelRange);
+    if (rolled != null) {
+      drops.add(rolled);
     }
   }
 
@@ -34,26 +44,44 @@ final class MonsterDropRules {
     }
   }
 
+  private static boolean hasPositiveWeight(List<Double> weights) {
+    double total = 0.0;
+    for (double weight : weights) {
+      if (!Double.isFinite(weight) || weight < 0.0) {
+        return true;
+      }
+      total += weight;
+    }
+    return total > 0.0;
+  }
+
   static void randomDrops(MonsterLootDao owner, Connection db, QuestRulesDao.Value rule,
       List<MonsterLootDao.Item> drops, String stage, int level, String levelRange, QuestRulesDao.Value npc)
       throws Exception {
-    var choices = rule.child("DropInfos").children();
+    var choices = MonsterCategoryDrops.filterMatchingDropInfos(
+        rule.child("DropInfos").children(), stage, level);
     var gold = rule.child("Gold");
     var equipment = rule.child("Equipable");
     var weights = new ArrayList<Double>();
-    weights.add(RewardInputs.number(rule.value("DropNothingProbability"), 0.0));
-    weights.add(RewardInputs.number(gold.value("Probability"), 0.0));
-    weights.add(RewardInputs.number(equipment.value("Probability"), 0.0));
+    weights.add(Math.max(0.0, MonsterCategoryDrops.parseLooseNumber(rule.value("DropNothingProbability"), 0.0)));
+    weights.add(Math.max(0.0, MonsterCategoryDrops.parseLooseNumber(gold.value("Probability"), 0.0)));
+    weights.add(Math.max(0.0, MonsterCategoryDrops.parseLooseNumber(equipment.value("Probability"), 0.0)));
     addWeights(weights, choices);
-    int rolls = drawCount(owner, RewardInputs.number(rule.value("DropCount"), 0.0));
+    int rolls = drawCount(owner, MonsterCategoryDrops.parseLooseNumber(rule.value("DropCount"), 0.0));
+    if (rolls <= 0 || !hasPositiveWeight(weights)) {
+      return;
+    }
     for (int roll = 0; roll < rolls; roll++) {
-      int index = owner.choose(weights);
+      int index = MonsterCategoryDrops.chooseWeighted(owner.random, weights);
+      if (index < 0) {
+        return;
+      }
       if (index == 0) {
         continue;
       }
       switch (index) {
         case 1 -> addGold(owner, db, gold, drops, level, npc, 1);
-        case 2 -> drops.add(MonsterLootEquipment.equipment(owner, db, equipment, levelRange));
+        case 2 -> addEquipment(owner, db, equipment, levelRange, drops);
         default -> addSpecific(owner, db, choices.get(index - 3), drops, stage, level);
       }
     }
@@ -66,10 +94,11 @@ final class MonsterDropRules {
     var equipment = rule.child("Equipable");
     int count = between(owner, equipment.value("DropCount"), 0);
     for (int index = 0; index < count; index++) {
-      drops.add(MonsterLootEquipment.equipment(owner, db, equipment, levelRange));
+      addEquipment(owner, db, equipment, levelRange, drops);
     }
     var specific = rule.child("Specific");
-    var choices = specific.child("DropInfos").children();
+    var choices = MonsterCategoryDrops.filterMatchingDropInfos(
+        specific.child("DropInfos").children(), stage, level);
     if (choices.isEmpty()) {
       return;
     }
@@ -79,36 +108,35 @@ final class MonsterDropRules {
     }
     var weights = new ArrayList<Double>();
     addWeights(weights, choices);
+    if (!hasPositiveWeight(weights)) {
+      return;
+    }
     for (int roll = 0; roll < rolls; roll++) {
-      addSpecific(owner, db, choices.get(owner.choose(weights)), drops, stage, level);
+      int pick = MonsterCategoryDrops.chooseWeighted(owner.random, weights);
+      if (pick < 0) {
+        return;
+      }
+      addSpecific(owner, db, choices.get(pick), drops, stage, level);
     }
   }
 
   static void addSpecific(MonsterLootDao owner, Connection db, QuestRulesDao.Value rule,
       List<MonsterLootDao.Item> drops, String stage, int level) throws Exception {
-    var condition = rule.child("DropCondition");
-    var stages = condition.child("StageIds").strings();
-    String encodedStages = condition.value("StageIds");
-    if (!stages.isEmpty() && !stages.contains(stage)) {
+    if (!MonsterCategoryDrops.matchesDropCondition(rule, stage, level)) {
       return;
-    }
-    if (!encodedStages.isBlank() && !Arrays.asList(encodedStages.split("[|,]")).contains(stage)) {
-      return;
-    }
-    String bounds = condition.value("StageLevelRange");
-    if (!bounds.isBlank()) {
-      int[] range = MonsterLootDao.range(bounds);
-      if (level < range[0] || level > range[1]) {
-        return;
-      }
     }
     String id = rule.value("Id");
     if (id.isBlank()) {
       id = rule.value("ItemId");
     }
-    if (!"DropNothing".equals(id)) {
-      drops.add(specificItem(owner, db, rule, id));
+    if (id.isBlank() || "DropNothing".equals(id)) {
+      return;
     }
+    if (!MonsterCategoryDrops.itemExists(db, id)) {
+      log.warn("[monster-loot] skipping missing ItemInfo in drop rule: {}", id);
+      return;
+    }
+    drops.add(specificItem(owner, db, rule, id));
   }
 
   static int drawCount(MonsterLootDao owner, double amount) {
@@ -132,29 +160,5 @@ final class MonsterDropRules {
       throw new IllegalArgumentException("Missing NPC Gold scalar: " + requiredKey);
     }
     return doubleValue;
-  }
-
-  static QuestRulesDao.Value readConfiguredDropRule(
-      Connection connection, String text, String localDeathKey, String localValue)
-      throws Exception {
-    QuestRulesDao.Value value5;
-    try (PreparedStatement findMonsterLootRule =
-        connection.prepareStatement(
-            "SELECT definition_xml FROM monster_loot_rule WHERE rule_id=? AND difficulty=? AND rank=?")) {
-      findMonsterLootRule.setString(1, text);
-      findMonsterLootRule.setString(2, localDeathKey);
-      findMonsterLootRule.setString(3, localValue);
-
-      try (ResultSet rows2 = findMonsterLootRule.executeQuery()) {
-        if (!rows2.next()) {
-          throw new IllegalArgumentException(
-              "Missing enabled CN loot rule: " + text + "/" + localDeathKey + "/" + localValue);
-        }
-
-        value5 = QuestRulesDao.parse(rows2.getString(1));
-      }
-    }
-
-    return value5;
   }
 }

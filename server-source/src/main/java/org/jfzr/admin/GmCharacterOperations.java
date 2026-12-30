@@ -13,6 +13,7 @@ final class GmCharacterOperations {
   private static final org.slf4j.Logger log =
       org.slf4j.LoggerFactory.getLogger(GmCharacterOperations.class);
   private final GmOperationServices services;
+  private final GmCharacterEditQuota editQuota = new GmCharacterEditQuota();
 
   GmCharacterOperations(GmOperationServices services) { this.services = services; }
 
@@ -20,6 +21,8 @@ final class GmCharacterOperations {
       Map<String, Object> fields, boolean hasVipTable, long vipBefore) {}
 
   private record CharacterFields(long level, long exp, long gold, long cash, long vip) {}
+
+  private record EditOutcome(Map<String, Object> response, int deniedStatus, String errorCode) {}
 
   List<Map<String, Object>> searchCatalog(String query) throws Exception {
     String currentText = query == null ? "" : query.strip();
@@ -172,8 +175,8 @@ final class GmCharacterOperations {
   private static CharacterFields requestedFields(
       Map<String, String> args, Map<String, Object> before, long vipBefore) {
     long level =
-        args.containsKey("level") && !args.get("level").isBlank()
-            ? number(args, "level", 1, 100)
+        args.get("level") != null && !args.get("level").isBlank()
+            ? number(args, "level", 1, Integer.MAX_VALUE)
             : ((Number) before.get("level")).longValue();
     long exp =
         args.containsKey("exp") && !args.get("exp").isBlank()
@@ -195,6 +198,40 @@ final class GmCharacterOperations {
     return new CharacterFields(level, exp, gold, cash, vip);
   }
 
+  private static void validateRequestedLevel(Connection connection, long level) throws Exception {
+    boolean hasSettingTable =
+        scalar(
+                connection,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='gameplay_setting'")
+            > 0;
+    check(hasSettingTable, "level_cap_unavailable");
+    var settingRows =
+        rows(connection, "SELECT value FROM gameplay_setting WHERE key='progression.max_level'");
+    check(
+        !settingRows.isEmpty() && settingRows.getFirst().get("value") != null,
+        "level_cap_unavailable");
+    int maxLevel;
+    try {
+      maxLevel = Integer.parseInt(String.valueOf(settingRows.getFirst().get("value")).strip());
+    } catch (NumberFormatException ex) {
+      throw new IllegalArgumentException("level_cap_unavailable", ex);
+    }
+    check(maxLevel > 0, "level_cap_unavailable");
+    check(level >= 1 && level <= maxLevel, "level_exceeds_max");
+    boolean hasCurveTable =
+        scalar(
+                connection,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='character_exp_curve'")
+            > 0;
+    check(hasCurveTable, "level_curve_missing");
+    long curveCount =
+        scalar(
+            connection,
+            "SELECT COUNT(*) FROM character_exp_curve WHERE level=? AND required_exp > 0",
+            level);
+    check(curveCount == 1, "level_curve_missing");
+  }
+
   private static Map<String, Object> characterResponse(
       Map<String, Object> after, long auditId, String tok) {
     return Map.of(
@@ -210,64 +247,130 @@ final class GmCharacterOperations {
         tok);
   }
 
+  private static Map<String, Object> applyCharacterUpdates(
+      Connection connection,
+      Map<String, String> args,
+      long charId,
+      long accId,
+      boolean hasVipTable,
+      CharacterFields values)
+      throws SQLException {
+    check(
+        update(
+                connection,
+                "UPDATE game_character SET level=?,exp=?,gold=? WHERE id=?",
+                values.level(),
+                values.exp(),
+                values.gold(),
+                charId)
+            == 1,
+        "character_update_failed");
+    update(connection, "UPDATE account SET cash_point=? WHERE id=?", values.cash(), accId);
+    if (hasVipTable && args.containsKey("vip_step") && !args.get("vip_step").isBlank()) {
+      int updatedVip =
+          update(
+              connection,
+              "UPDATE character_vip SET vip_step=? WHERE character_id=?",
+              values.vip(),
+              charId);
+      if (updatedVip == 0) {
+        update(
+            connection,
+            "INSERT INTO character_vip(character_id,vip_step) VALUES(?,?)",
+            charId,
+            values.vip());
+      }
+    }
+    var after = new LinkedHashMap<String, Object>();
+    after.put("id", charId);
+    after.put("account_id", accId);
+    after.put("level", values.level());
+    after.put("exp", values.exp());
+    after.put("gold", values.gold());
+    after.put("cash_point", values.cash());
+    if (hasVipTable) {
+      after.put("vip_step", values.vip());
+    }
+    return after;
+  }
+
+  private EditOutcome denyEditCharacter(
+      Connection connection,
+      AdminAuth.Login user,
+      long charId,
+      int status,
+      String errorCode,
+      Map<String, Object> after)
+      throws Exception {
+    services.audit().append(
+        connection, user, "edit_character_denied", "char:" + charId, Map.of(), after, null);
+    return new EditOutcome(null, status, errorCode);
+  }
+
+  private EditOutcome commitEditCharacter(
+      Connection connection,
+      AdminAuth.Login user,
+      Map<String, String> args,
+      long charId,
+      String tok)
+      throws Exception {
+    GmDataOperations.ensureSchema(connection);
+    if (user.role() != AdminAuth.Role.SUPER_ADMIN
+        && GmEnforcementGuards.isProtectedCharacter(connection, services.sessions(), charId)) {
+      return denyEditCharacter(
+          connection,
+          user,
+          charId,
+          403,
+          "protected_super_admin_target",
+          Map.of("denied", true, "reason", "protected_super_admin_target"));
+    }
+    var snapshot = characterSnapshot(connection, charId);
+    var before = snapshot.fields();
+    var values = requestedFields(args, before, snapshot.vipBefore());
+    if (args.get("level") != null && !args.get("level").isBlank()) {
+      validateRequestedLevel(connection, values.level());
+    }
+    long goldDelta = Math.abs(values.gold() - ((Number) before.get("gold")).longValue());
+    long cashDelta = Math.abs(values.cash() - ((Number) before.get("cash_point")).longValue());
+    long nowNs = System.nanoTime();
+    String quotaReason = editQuota.checkRejection(user, goldDelta, cashDelta, nowNs);
+    if (quotaReason != null) {
+      return denyEditCharacter(
+          connection,
+          user,
+          charId,
+          400,
+          "edit_quota_exceeded",
+          Map.of(
+              "error", "edit_quota_exceeded",
+              "reason", quotaReason,
+              "goldDelta", goldDelta,
+              "cashDelta", cashDelta));
+    }
+    long accId = ((Number) before.get("account_id")).longValue();
+    var after =
+        applyCharacterUpdates(connection, args, charId, accId, snapshot.hasVipTable(), values);
+    long auditId =
+        services.audit().append(
+            connection, user, "edit_character", "char:" + charId, before, after, tok);
+    editQuota.record(user, goldDelta, cashDelta, nowNs);
+    return new EditOutcome(characterResponse(after, auditId, tok), 0, null);
+  }
+
   Map<String, Object> editCharacter(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
     long charId = number(args, "id", 1, Integer.MAX_VALUE);
     String tok = "rb_char_" + AdminAuth.random(12);
-    return services.sql().write(
-        true,
-        connection -> {
-          GmDataOperations.ensureSchema(connection);
-          var snapshot = characterSnapshot(connection, charId);
-          var before = snapshot.fields();
-          boolean hasVipTable = snapshot.hasVipTable();
-          long vipBefore = snapshot.vipBefore();
-          var values = requestedFields(args, before, vipBefore);
-          long level = values.level();
-          long exp = values.exp();
-          long gold = values.gold();
-          long cash = values.cash();
-          long vip = values.vip();
-          check(
-              update(
-                      connection,
-                      "UPDATE game_character SET level=?,exp=?,gold=? WHERE id=?",
-                      level,
-                      exp,
-                      gold,
-                      charId)
-                  == 1,
-              "character_update_failed");
-          long accId = ((Number) before.get("account_id")).longValue();
-          update(connection, "UPDATE account SET cash_point=? WHERE id=?", cash, accId);
-          if (hasVipTable && args.containsKey("vip_step") && !args.get("vip_step").isBlank()) {
-            if (update(
-                    connection,
-                    "UPDATE character_vip SET vip_step=? WHERE character_id=?",
-                    vip,
-                    charId)
-                == 0) {
-              update(
-                  connection,
-                  "INSERT INTO character_vip(character_id,vip_step) VALUES(?,?)",
-                  charId,
-                  vip);
-            }
-          }
-          var after = new LinkedHashMap<String, Object>();
-          after.put("id", charId);
-          after.put("account_id", accId);
-          after.put("level", level);
-          after.put("exp", exp);
-          after.put("gold", gold);
-          after.put("cash_point", cash);
-          if (hasVipTable) {
-            after.put("vip_step", vip);
-          }
-
-          long auditId =
-              services.audit().append(connection, user, "edit_character", "char:" + charId, before, after, tok);
-          return characterResponse(after, auditId, tok);
-        });
+    EditOutcome outcome =
+        services.sql().write(
+            true, connection -> commitEditCharacter(connection, user, args, charId, tok));
+    if (outcome.deniedStatus() == 403) {
+      throw new AdminAuth.Denied(403);
+    }
+    if (outcome.errorCode() != null) {
+      throw new IllegalArgumentException(outcome.errorCode());
+    }
+    return outcome.response();
   }
 }

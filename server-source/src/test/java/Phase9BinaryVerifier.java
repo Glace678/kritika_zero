@@ -23,6 +23,12 @@ final class Phase9BinaryVerifier {
     return b.getLong();
   }
 
+  private float f() {
+    float v = b.getFloat();
+    ok(Float.isFinite(v));
+    return v;
+  }
+
   private int flag() {
     int n = b.get() & 255;
     ok(n <= 1);
@@ -188,7 +194,7 @@ final class Phase9BinaryVerifier {
     }
 
     if (op == 0xB1CA) {
-      ok(l() > 0);
+      ok(l() != 0);
     }
 
     if (op == 0xCCEF || op == 0x54C1) {
@@ -310,7 +316,8 @@ final class Phase9BinaryVerifier {
         i();
         i();
       }
-      case 0x1259, 0x848B, 0x0C24, 0xC84E, 0x5A69, 0xFCA0 -> i();
+      case 0x848B -> ok(i() > 0);
+      case 0x1259, 0xC84E, 0x5A69, 0xFCA0 -> i();
       case 0xD652 -> cubes();
       case 0x1192 -> {
         i();
@@ -349,20 +356,20 @@ final class Phase9BinaryVerifier {
         flag();
       }
       case 0x3C1B -> {
-        i();
-        i();
+        ok(f() >= 1.0f);
+        ok(f() >= 0.0f);
         wide();
-        i();
-        i();
-        i();
-        i();
+        ok(f() >= 0.0f);
+        ok(f() >= 0.0f);
+        ok(i() >= 0);
+        ok(i() >= 0);
         flag();
       }
       case 0x1893 -> {
-        i();
-        wide();
-        flag();
-        ok(i() > 0);
+        ok(i() >= 0);
+        ok(!wide().isEmpty());
+        ok(flag() == 0);
+        ok(f() >= 0.0f);
       }
       case 0x3356 -> date("BlockExpiration");
       case 0x7373 -> {

@@ -25,7 +25,12 @@ public final class SkillGrowthSync {
                       new Packet(
                           6821,
                           ClassPromotionSync.skillLevel(
-                              publishKey, inputNumber, clientSession.playerSerial(), number))));
+                              gameContext.database(),
+                              (long) clientSession.characterId(),
+                              publishKey,
+                              inputNumber,
+                              clientSession.playerSerial(),
+                              number))));
     }
   }
 }

@@ -1,70 +1,232 @@
-/* 【模块职责】只读说明已经进入正常角色面板的静态普通鉴定词条。
- * 【上游入口与下游输出】正常 0x221A 完成后可选调用；核对同一装备快照的输入与已发布面板。
- * 【线程模型与不变量】只处理已穿戴实例和单一原版鉴定来源；不写数据库、技能、角色或协议。
- * 【安全修改指南（供人类与轻量 AI 阅读）】持久值包含鉴定与底值，不重造随机词条或把它称为独立增量。
+/* 【模块职责】只读审计已穿戴装备多来源词条（STATUS/ENHANCE）与面板上下界一致性，显式产出合法条目与异常记录。
+ * 【上游入口与下游输出】ActorEquipmentStatusSync 在 0x221A 发包前默认调用；与 StatusItemProjection 共享上下界口径。
+ * 【线程模型与不变量】只读查询已穿戴实例并带 LIMIT 防护；不写数据库、技能、角色或协议，绝不静默跳过非有限或超界词条。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】调整审计来源或异常口径后运行 WornOptionAuditRegression 与 Phase19StatusProjectionProof。
  */
 
 package org.jfzr.game;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentSnapshot;
+import org.jfzr.game.PlayerStatusCalculator.Metadata;
 
 public final class WornOptionAudit {
   private static final String QUERY = """
-      SELECT s.status_key,s.value
+      SELECT s.kind, COALESCE(s.source, ''), s.status_key, s.value
         FROM equipment_instance_status AS s
         JOIN character_inventory AS i ON i.id=s.instance_id
        WHERE i.character_id=? AND i.id=? AND i.equipped=1
-         AND s.kind='STATUS' AND s.source='p3:SDB-identify'
-       ORDER BY s.status_key LIMIT 257
+         AND s.kind IN ('STATUS', 'ENHANCE')
+       ORDER BY s.kind, s.status_key LIMIT 257
       """;
 
-  public record Entry(String slot, String stat, float resolvedItemValue, double panelContribution,
-                      double finalPanelValue) {}
+  public enum Status {
+    OK,
+    NON_FINITE,
+    OUT_OF_BOUNDS,
+    SNAPSHOT_MISMATCH,
+    UNSUPPORTED_TYPE
+  }
+
+  public record Entry(
+      long characterId,
+      long instanceId,
+      String slot,
+      String kind,
+      String source,
+      String stat,
+      float resolvedItemValue,
+      double panelContribution,
+      double finalPanelValue,
+      Status status) {}
+
+  public record Anomaly(
+      long characterId,
+      long instanceId,
+      String slot,
+      String kind,
+      String source,
+      String stat,
+      double rawValue,
+      Status status,
+      String disposition) {}
+
+  public record AuditReport(long characterId, List<Entry> entries, List<Anomaly> anomalies) {
+    public AuditReport {
+      entries = List.copyOf(entries);
+      anomalies = List.copyOf(anomalies);
+    }
+
+    public boolean hasAnomalies() {
+      return !anomalies.isEmpty();
+    }
+  }
 
   private WornOptionAudit() {}
 
   public static List<Entry> inspect(Database db, EquipmentSnapshot equipment,
       PlayerStatusCalculator.Result published) throws SQLException {
+    return audit(db, equipment, published).entries();
+  }
+
+  public static AuditReport audit(Database db, EquipmentSnapshot equipment,
+      PlayerStatusCalculator.Result published) throws SQLException {
+    Map<String, Metadata> metadata = StatusStatBounds.loadDefaultStatusMetadata(db);
+    return audit(db, equipment, published, metadata, Map.of());
+  }
+
+  public static AuditReport audit(Database db, EquipmentSnapshot equipment,
+      PlayerStatusCalculator.Result published, Map<String, Metadata> metadata,
+      Map<String, String> formulaTypes) throws SQLException {
+    Map<String, Metadata> safeMeta = metadata == null ? Map.of() : metadata;
+    Map<String, String> safeTypes = formulaTypes == null ? Map.of() : formulaTypes;
+    List<Entry> entries = new ArrayList<>();
+    List<Anomaly> anomalies = new ArrayList<>();
+    int steps = ZenithWeaponCurve.steps(db.solo(), equipment);
     try (Connection connection = db.open();
         PreparedStatement select = connection.prepareStatement(QUERY)) {
-      List<Entry> result = new ArrayList<>();
-      int steps = ZenithWeaponCurve.steps(db.solo(), equipment);
       select.setLong(1, equipment.characterId());
       for (var item : equipment.items()) {
         select.setLong(2, item.inventoryId());
-        visit(db, select, item, steps, published, result);
+        visit(db, select, equipment.characterId(), item, steps, published, safeMeta, safeTypes,
+            entries, anomalies);
       }
-      return List.copyOf(result);
     }
+    return new AuditReport(equipment.characterId(), entries, anomalies);
   }
 
-  private static void visit(Database db, PreparedStatement select, EquipmentSnapshot.Item item,
-      int steps, PlayerStatusCalculator.Result published, List<Entry> result) throws SQLException {
+  private static void visit(Database db, PreparedStatement select, long characterId,
+      EquipmentSnapshot.Item item, int steps, PlayerStatusCalculator.Result published,
+      Map<String, Metadata> metadata, Map<String, String> formulaTypes,
+      List<Entry> entries, List<Anomaly> anomalies) throws SQLException {
     int fields = 0;
     int rank = ZenithWeaponCurve.primaryRank(item, steps);
-    try (var rows = select.executeQuery()) {
+    Set<String> auditedKeys = new HashSet<>();
+    try (ResultSet rows = select.executeQuery()) {
       while (rows.next()) {
         if (++fields > 256) {
           throw new SQLException("Invalid count of resolved item statuses");
         }
-        String key = rows.getString(1);
-        float input = rows.getFloat(2);
-        Float snapshot = item.status().get(key);
-        Double panel = published.values().get(key);
-        if (snapshot == null || panel == null || !Float.isFinite(input)
-            || Float.floatToRawIntBits(input) != Float.floatToRawIntBits(snapshot)
-            || !StatusItemProjection.usesItemStatus(item, key)) {
-          continue;
-        }
-        double contribution = StatusItemProjection.effectiveItemStatus(db, item, rank, key, input);
-        result.add(new Entry(item.slot(), key, input, contribution, panel));
+        String kind = rows.getString(1);
+        String source = rows.getString(2);
+        String key = rows.getString(3);
+        double rawValue = readRawDouble(rows, 4);
+        auditedKeys.add(kind + "|" + key);
+        auditDbRow(db, characterId, item, rank, kind, source, key, rawValue, published,
+            metadata, formulaTypes, entries, anomalies);
       }
     }
+    auditSnapshotOnly(characterId, item, auditedKeys, metadata, formulaTypes, anomalies);
+  }
+
+  private static void auditDbRow(Database db, long characterId, EquipmentSnapshot.Item item,
+      int rank, String kind, String source, String key, double rawValue,
+      PlayerStatusCalculator.Result published, Map<String, Metadata> metadata,
+      Map<String, String> formulaTypes, List<Entry> entries, List<Anomaly> anomalies) {
+    StatusStatBounds.CheckResult check = StatusStatBounds.checkItemValue(
+        key, rawValue, metadata.get(key), formulaTypes.get(key), false);
+    if (!check.ok()) {
+      Status status = mapStatus(check.disposition());
+      anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), kind, source,
+          key, rawValue, status, check.disposition().name()));
+      return;
+    }
+    float input = (float) rawValue;
+    Float snapshot = "ENHANCE".equals(kind) ? item.enhanceFactors().get(key) : item.status().get(key);
+    if (snapshot == null || !Float.isFinite(snapshot)
+        || Float.floatToRawIntBits(input) != Float.floatToRawIntBits(snapshot)) {
+      anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), kind, source,
+          key, rawValue, Status.SNAPSHOT_MISMATCH, "SNAPSHOT_MISMATCH"));
+      return;
+    }
+    double contribution = resolveContribution(db, item, rank, kind, key, input);
+    StatusStatBounds.CheckResult effCheck = StatusStatBounds.checkItemValue(
+        key, contribution, metadata.get(key), formulaTypes.get(key), false);
+    if (!effCheck.ok()) {
+      anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), kind, source,
+          key, contribution, mapStatus(effCheck.disposition()), "REJECTED_EFFECTIVE_" + effCheck.disposition().name()));
+      return;
+    }
+    double panelVal = published != null && published.values().containsKey(key)
+        ? published.values().get(key) : 0.0;
+    entries.add(new Entry(characterId, item.inventoryId(), item.slot(), kind, source,
+        key, input, contribution, panelVal, Status.OK));
+  }
+
+  private static void auditSnapshotOnly(long characterId, EquipmentSnapshot.Item item,
+      Set<String> auditedKeys, Map<String, Metadata> metadata,
+      Map<String, String> formulaTypes, List<Anomaly> anomalies) {
+    scanSnapshotMap(characterId, item, "STATUS", item.status(), auditedKeys, metadata, formulaTypes, anomalies);
+    scanSnapshotMap(characterId, item, "BASE", item.baseStatus(), auditedKeys, metadata, formulaTypes, anomalies);
+    scanSnapshotMap(characterId, item, "ENHANCE", item.enhanceFactors(), auditedKeys, metadata, formulaTypes, anomalies);
+    if (item.panelAttackPower() != null) {
+      double panelAtk = item.panelAttackPower();
+      StatusStatBounds.CheckResult check = StatusStatBounds.checkItemValue(
+          "AttackPower", panelAtk, metadata.get("AttackPower"), formulaTypes.get("AttackPower"), false);
+      if (!check.ok()) {
+        anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), "PANEL", "snapshot",
+            "AttackPower", panelAtk, mapStatus(check.disposition()), check.disposition().name()));
+      }
+    }
+  }
+
+  private static void scanSnapshotMap(long characterId, EquipmentSnapshot.Item item, String kind,
+      Map<String, Float> map, Set<String> auditedKeys, Map<String, Metadata> metadata,
+      Map<String, String> formulaTypes, List<Anomaly> anomalies) {
+    for (var entry : map.entrySet()) {
+      String key = entry.getKey();
+      if (auditedKeys.contains(kind + "|" + key)) {
+        continue;
+      }
+      Float val = entry.getValue();
+      double raw = val == null ? Double.NaN : val.doubleValue();
+      StatusStatBounds.CheckResult check = StatusStatBounds.checkItemValue(
+          key, raw, metadata.get(key), formulaTypes.get(key), false);
+      if (!check.ok()) {
+        anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), kind, "snapshot",
+            key, raw, mapStatus(check.disposition()), check.disposition().name()));
+      }
+    }
+  }
+
+  private static double resolveContribution(Database db, EquipmentSnapshot.Item item,
+      int rank, String kind, String key, float input) {
+    if ("ENHANCE".equals(kind) || !StatusItemProjection.usesItemStatus(item, key)) {
+      return 0.0;
+    }
+    return StatusItemProjection.effectiveItemStatus(db, item, rank, key, input);
+  }
+
+  private static double readRawDouble(ResultSet rows, int columnIndex) throws SQLException {
+    Object raw = rows.getObject(columnIndex);
+    if (raw == null) {
+      return Double.NaN;
+    }
+    if (raw instanceof Number number) {
+      return number.doubleValue();
+    }
+    try {
+      return Double.parseDouble(raw.toString().trim());
+    } catch (NumberFormatException ignored) {
+      return Double.NaN;
+    }
+  }
+
+  private static Status mapStatus(StatusStatBounds.Disposition disposition) {
+    return switch (disposition) {
+      case REJECTED_NON_FINITE -> Status.NON_FINITE;
+      case REJECTED_OUT_OF_BOUNDS, CLAMPED_OUT_OF_BOUNDS -> Status.OUT_OF_BOUNDS;
+      case REJECTED_UNSUPPORTED_TYPE -> Status.UNSUPPORTED_TYPE;
+      case OK -> Status.OK;
+    };
   }
 }
