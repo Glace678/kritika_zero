@@ -43,6 +43,8 @@ import org.jfzr.economy.ChatSync;
 import org.jfzr.economy.ChatSync.Channel;
 import org.jfzr.economy.ChatSync.ChatRequest;
 import org.jfzr.economy.ChatSync.Status;
+import org.jfzr.fairplay.FairPlayReportBridge;
+import org.jfzr.fairplay.Signal;
 import org.jfzr.feature.room.RoomInviteLobbyService;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.game.GameContext;
@@ -580,6 +582,12 @@ public final class PhaseCMultiplayerRegression {
     check(last == Status.RATE_LIMITED, "normal rate limit enforced at 5th msg in 5s");
     check(ChatSync.sendChat(db, sm, carol, new ChatRequest(Channel.GLOBAL, "", "x".repeat(500), ""),
         sink).status() == Status.INVALID_TEXT, "length guard");
+    Signal carolOverlong = FairPlayReportBridge.lastSignal(carol);
+    check(carolOverlong.kind() == Signal.Kind.PHASE
+        && carolOverlong.observed() == 500.0
+        && carolOverlong.allowed() == ChatSync.MAX_RAW_LENGTH,
+        "overlong raw chat must trigger FairPlay PHASE signal: " + carolOverlong);
+    testChatProtocolRawLengthFairPlay(db, sm, alice, bob, carol, dave, sink);
 
     List<Packet> worldPackets = new ArrayList<>();
     Packet megaPkt = ChatSync.encodeUseMegaphone(1, 0, "LFG Boss!", "gold");
@@ -601,6 +609,79 @@ public final class PhaseCMultiplayerRegression {
         "0x4E4A emitted to all 4 peers x2");
 
     testMegaphonePrecheckConsumableAndGpGuard(db, sm, alice, bob, carol, dave, sink);
+  }
+
+  private static void testChatProtocolRawLengthFairPlay(
+      Database db, SessionManager sm, Session alice, Session bob, Session carol, Session dave,
+      ChatSync.ChannelDelivery sink) {
+    FairPlayReportBridge.clear(dave);
+    try {
+      var amp97 = ChatSync.sendChat(db, sm, dave,
+          new ChatRequest(Channel.GLOBAL, "", "&".repeat(97), ""), sink);
+      drain(alice, bob, carol, dave);
+      check(amp97.status() == Status.OK
+          && amp97.safeText().equals("&amp;".repeat(97))
+          && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
+          "97 ampersands escaped to 485 chars must succeed with Signal.OK");
+
+      var amp120 = ChatSync.sendChat(db, sm, dave,
+          new ChatRequest(Channel.GLOBAL, "", "&".repeat(120), ""), sink);
+      drain(alice, bob, carol, dave);
+      check(amp120.status() == Status.OK
+          && amp120.safeText().equals("&amp;".repeat(120))
+          && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
+          "120 ampersands escaped to 600 chars must succeed with Signal.OK");
+
+      var angles = ChatSync.sendChat(db, sm, dave,
+          new ChatRequest(Channel.GLOBAL, "", "<>".repeat(60), ""), sink);
+      drain(alice, bob, carol, dave);
+      check(angles.status() == Status.OK
+          && angles.safeText().equals("&lt;&gt;".repeat(60))
+          && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
+          "120 angle brackets escaped to 480 chars must succeed with Signal.OK");
+
+      var mixed = ChatSync.sendChat(db, sm, dave,
+          new ChatRequest(Channel.GLOBAL, "", "&<>".repeat(40), ""), sink);
+      drain(alice, bob, carol, dave);
+      check(mixed.status() == Status.OK
+          && mixed.safeText().equals("&amp;&lt;&gt;".repeat(40))
+          && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
+          "mixed markup escaped to 520 chars must succeed with Signal.OK");
+
+      // Non-overlong invalid inputs must be rejected without triggering PHASE.
+      check(ChatSync.sendChat(db, sm, dave, new ChatRequest(Channel.GLOBAL, "", "", ""), sink)
+          .status() == Status.INVALID_TEXT && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
+          "empty chat rejected without PHASE");
+      check(ChatSync.sendChat(db, sm, dave,
+          new ChatRequest(Channel.GLOBAL, "", "a".repeat(121), ""), sink)
+          .status() == Status.INVALID_TEXT && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
+          "codepoint-overlong but raw<=480 chat rejected without PHASE");
+      check(ChatSync.sendChat(db, sm, dave,
+          new ChatRequest(Channel.GLOBAL, "", "ok", "d".repeat(500)), sink)
+          .status() == Status.INVALID_TEXT && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
+          "overlong designType with short rawText rejected without PHASE");
+
+      // Genuine overlong raw inputs (> 480) must be rejected and observed as PHASE.
+      var over500 = ChatSync.sendChat(db, sm, dave,
+          new ChatRequest(Channel.GLOBAL, "", "x".repeat(500), ""), sink);
+      Signal sig500 = FairPlayReportBridge.lastSignal(dave);
+      check(over500.status() == Status.INVALID_TEXT
+          && sig500.kind() == Signal.Kind.PHASE
+          && sig500.observed() == 500.0
+          && sig500.allowed() == ChatSync.MAX_RAW_LENGTH,
+          "500-char raw chat must return INVALID_TEXT and PHASE(500/480): " + sig500);
+
+      var over481Pad = ChatSync.sendChat(db, sm, dave,
+          new ChatRequest(Channel.GLOBAL, "", " " + "x".repeat(480), ""), sink);
+      Signal sig481 = FairPlayReportBridge.lastSignal(dave);
+      check(over481Pad.status() == Status.INVALID_TEXT
+          && sig481.kind() == Signal.Kind.PHASE
+          && sig481.observed() == 481.0
+          && sig481.allowed() == ChatSync.MAX_RAW_LENGTH,
+          "481-char padded raw chat must return INVALID_TEXT and PHASE(481/480): " + sig481);
+    } finally {
+      FairPlayReportBridge.clear(dave);
+    }
   }
 
   private static void testMegaphonePrecheckConsumableAndGpGuard(

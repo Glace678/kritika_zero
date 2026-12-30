@@ -13,6 +13,8 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import org.jfzr.data.Database;
+import org.jfzr.fairplay.EconomyAndProtocolValidator.Scene;
+import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -270,12 +272,17 @@ public final class ChatSync {
     if (expected == null) {
       return new Result(Status.INVALID_SENDER, 0, "", "");
     }
+    String rawText = req.rawText();
+    int rawLength = rawText == null ? 0 : rawText.length();
     String message;
     String design;
     try {
-      message = plain(req.rawText());
+      message = plain(rawText);
       design = ChatMessagePolicy.plainDesignType(req.designType());
     } catch (IllegalArgumentException badText) {
+      if (rawLength > MAX_RAW_LENGTH) {
+        observeProtocolMessage(db, sender, rawLength);
+      }
       return new Result(Status.INVALID_TEXT, 0, "", "");
     }
     int owner = sender.characterId();
@@ -286,22 +293,18 @@ public final class ChatSync {
     if (isAccountSilenced(db, owner)) {
       return new Result(Status.MUTED, 0, senderName, "");
     }
-    org.jfzr.fairplay.EconomyAndProtocolValidator.Scene scene =
-        sender.stageRoom() != null
-            ? org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.STAGE
-            : org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.TOWN;
-    org.jfzr.fairplay.FairPlayReportBridge.checkProtocolMessage(
-        db,
-        sender,
-        scene,
-        org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.ANY,
-        message.length(),
-        MAX_RAW_LENGTH);
+    observeProtocolMessage(db, sender, rawLength);
     if (!ChatMessagePolicy.allow(sessions, rateAccount(sender, owner), req.channel(), System.nanoTime())) {
       return new Result(Status.RATE_LIMITED, 0, "", message);
     }
     return dispatchToAudience(
         db, sessions, sender, expected, owner, senderName, req, message, design, out);
+  }
+
+  private static void observeProtocolMessage(Database db, Session sender, int rawLength) {
+    Scene scene = sender.stageRoom() != null ? Scene.STAGE : Scene.TOWN;
+    FairPlayReportBridge.checkProtocolMessage(
+        db, sender, scene, Scene.ANY, rawLength, MAX_RAW_LENGTH);
   }
 
   public static MegaphoneRequest decodeUseMegaphone(byte[] body) {
