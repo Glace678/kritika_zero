@@ -23,12 +23,17 @@ public final class SaveGuardianCanonicalChunksRegression {
   }
 
   public static void runAll() throws Exception {
-    for (String mode : List.of("short_middle", "trailing_empty", "trailing_line", "canonical")) {
+    for (String mode : List.of("short_middle", "trailing_empty", "trailing_line", "canonical",
+        "rotation-missing", "rotation-corrupt", "rotation-normal", "rotation-heals")) {
       run(mode);
     }
   }
 
   private static void run(String mode) throws Exception {
+    if (mode.startsWith("rotation-")) {
+      rotation(mode);
+      return;
+    }
     Path root = Files.createTempDirectory("owned-guardian-chunks-");
     Path save = root.resolve("owned.sqlite");
     makeDatabase(save, "older");
@@ -54,6 +59,72 @@ public final class SaveGuardianCanonicalChunksRegression {
       require(damagedOriginalPreserved(canonical.getParent(), save.getFileName()),
           "synthetic damaged source missing");
       System.out.println("PASS ordinary guardian canonical chunks " + mode);
+    }
+  }
+
+  private static void rotation(String mode) throws Exception {
+    Path root = Files.createTempDirectory("owned-guardian-rotation-");
+    Path save = root.resolve("owned.sqlite");
+    makeDatabase(save, "first");
+    try (var guardian = new SaveGuardianService(save, 2)) {
+      Path first = guardian.snapshot();
+      updateDatabase(save, "second");
+      Path second = guardian.snapshot();
+      boolean intact = mode.equals("rotation-normal");
+      Path broken = uniqueChunk(second, first);
+      if (!intact) {
+        breakChunk(broken, mode.equals("rotation-missing"));
+      }
+      updateDatabase(save, "third");
+      Path third = guardian.snapshot();
+      SaveGuardianService.inspect(save, third.getFileName().toString());
+      require(!Files.readAllLines(third).contains(broken.getFileName().toString().replace(".blk", "")),
+          "a later snapshot reused the deliberately broken block");
+      if (intact) {
+        require(Files.notExists(first), "ordinary complete retention did not prune the oldest");
+        SaveGuardianService.inspect(save, second.getFileName().toString());
+      } else if (mode.equals("rotation-heals")) {
+        require(Files.isRegularFile(first), "incomplete retained set pruned the oldest recovery");
+        updateDatabase(save, "fourth");
+        Path fourth = guardian.snapshot();
+        require(Files.notExists(first) && Files.notExists(second), "complete later pair did not rotate");
+        SaveGuardianService.inspect(save, third.getFileName().toString());
+        SaveGuardianService.inspect(save, fourth.getFileName().toString());
+      } else {
+        verifyFallbackAfterRotation(guardian, save, first, second, third);
+      }
+      System.out.println("PASS ordinary guardian retention " + mode);
+    }
+  }
+
+  private static void verifyFallbackAfterRotation(SaveGuardianService guardian, Path save, Path first,
+      Path second, Path third) throws Exception {
+    Path latest = uniqueChunk(third, first, second);
+    breakChunk(latest, false);
+    Files.write(save, DAMAGED);
+    require(guardian.recoverIfNeeded(), "oldest verified snapshot could not restore");
+    require(readMarker(save).equals("first"), "incomplete retained set lost the last valid fallback");
+    require(Files.isRegularFile(first), "older verified manifest was deleted");
+    require(damagedOriginalPreserved(first.getParent(), save.getFileName()), "original damaged file lost");
+  }
+
+  private static Path uniqueChunk(Path manifest, Path... earlier) throws Exception {
+    var others = new java.util.HashSet<String>();
+    for (Path path : earlier) {
+      if (Files.isRegularFile(path)) {
+        others.addAll(Files.readAllLines(path));
+      }
+    }
+    String id = Files.readAllLines(manifest).stream().filter(value -> !others.contains(value))
+        .findFirst().orElseThrow();
+    return manifest.getParent().resolve(id + ".blk");
+  }
+
+  private static void breakChunk(Path block, boolean missing) throws Exception {
+    if (missing) {
+      Files.delete(block);
+    } else {
+      Files.write(block, DAMAGED);
     }
   }
 

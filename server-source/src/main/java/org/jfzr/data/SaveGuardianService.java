@@ -196,7 +196,7 @@ public final class SaveGuardianService implements AutoCloseable {
     Path manifest =
         dir.resolve(String.format(java.util.Locale.ROOT, "%016d-%s.idx", next, hash(body)));
     store(manifest, body);
-    rotate();
+    rotate(manifest, index);
     return manifest;
   }
 
@@ -282,15 +282,15 @@ public final class SaveGuardianService implements AutoCloseable {
     return ids;
   }
 
-  private void rotate() throws Exception {
+private void rotate(Path newest, List<String> sealed) throws Exception {
     var all = indexes();
     if (all.size() <= retain) {
       return;
     }
 
-    Set<String> keep = new HashSet<>();
-    for (Path currentPath : all.subList(0, retain)) {
-      keep.addAll(verifyIndex(currentPath));
+    Set<String> keep = retainedBlocks(all.subList(0, retain), newest, sealed);
+    if (keep == null) {
+      return;
     }
 
     for (Path localPath : all.subList(retain, all.size())) {
@@ -305,6 +305,25 @@ public final class SaveGuardianService implements AutoCloseable {
         }
       }
     }
+  }
+
+  private Set<String> retainedBlocks(List<Path> snapshots, Path newest, List<String> sealed) throws Exception {
+    Set<String> keep = new HashSet<>(sealed);
+    try {
+      for (Path manifest : snapshots) {
+        if (manifest.equals(newest)) {
+          continue;
+        }
+        // A well-formed index is not proof that its blocks can restore a save.
+        inspect(db, manifest.getFileName().toString());
+        keep.addAll(verifyIndex(manifest));
+      }
+    } catch (java.io.IOException | IllegalArgumentException incomplete) {
+      LoggerFactory.getLogger(getClass())
+          .warn("Keeping older save snapshots until the retained set is complete", incomplete);
+      return null;
+    }
+    return keep;
   }
 
   private boolean rebuild(Path manifest, Path candidate) throws Exception {
