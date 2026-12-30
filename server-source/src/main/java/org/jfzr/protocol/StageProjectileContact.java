@@ -337,15 +337,23 @@ final class StageProjectileContact {
       long now,
       double authoritativeDamage) {
     double hpBefore = clientSession.combatPlayerHp();
+    boolean applyToughness =
+        fromPlayer
+            && willApplyMonsterDamage(
+                room, clientSession, targetSerial, attackerSerial, authoritativeDamage);
+    org.jfzr.combat.ToughnessEngine.Snapshot toughnessBefore = null;
+    org.jfzr.combat.ToughnessEngine.Snapshot toughnessAfter = null;
+    if (applyToughness) {
+      toughnessBefore = room.toughness.snapshot(npcSerial, now);
+      room.toughness.accepted(npcSerial, skill, authoritativeDamage, back, now);
+      toughnessAfter = room.toughness.snapshot(npcSerial, now);
+    }
     double remainingHealth =
         StageTargetDamage.damageTarget(room, clientSession, targetSerial, attackerSerial, authoritativeDamage);
     if (!(remainingHealth < 0.0)) {
       if (fromPlayer) {
-        room.toughness.accepted(npcSerial, skill, authoritativeDamage, back, now);
-      }
-
-      if (fromPlayer && remainingHealth == 0) {
-        room.toughness.remove(npcSerial);
+        emitToughnessEdgeAndCleanup(
+            room, npcSerial, toughnessBefore, toughnessAfter, remainingHealth, sendPacket);
       }
 
       byte[] healthReply =
@@ -371,6 +379,48 @@ final class StageProjectileContact {
       return true;
     }
     return false;
+  }
+
+  private static boolean willApplyMonsterDamage(
+      StageCombatState room,
+      Session clientSession,
+      int targetSerial,
+      int attackerSerial,
+      double damage) {
+    if (targetSerial == 0
+        || targetSerial == clientSession.playerSerial()
+        || !Double.isFinite(damage)
+        || damage <= 0.0) {
+      return false;
+    }
+    if (clientSession.isTrialMentor(targetSerial)
+        || (clientSession.isTrialMentor(attackerSerial)
+            && clientSession.questNpcId(targetSerial) == null)) {
+      return false;
+    }
+    double previous = room.roster.monsterHp(targetSerial);
+    if (previous < 0.0) {
+      previous = room.roster.monsterMaxHp(targetSerial);
+    }
+    return previous > 0.0;
+  }
+
+  private static void emitToughnessEdgeAndCleanup(
+      StageCombatState room,
+      int npcSerial,
+      org.jfzr.combat.ToughnessEngine.Snapshot before,
+      org.jfzr.combat.ToughnessEngine.Snapshot after,
+      double remainingHealth,
+      BiConsumer<Integer, byte[]> sendPacket) {
+    boolean breakEdge = (before == null || !before.broken()) && after != null && after.broken();
+    if (sendPacket != null && after != null && (breakEdge || remainingHealth == 0.0)) {
+      for (Packet frame : org.jfzr.combat.CombatFeedbackSync.frames(after)) {
+        sendPacket.accept(frame.opcode(), frame.body());
+      }
+    }
+    if (remainingHealth == 0.0) {
+      room.toughness.remove(npcSerial);
+    }
   }
 
   static int onPlayerStatusDelta(StageCombatState room,
