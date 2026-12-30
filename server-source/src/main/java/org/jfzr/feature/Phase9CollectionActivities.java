@@ -72,15 +72,9 @@ public final class Phase9CollectionActivities {
           long account =
               Phase9Endgame.one(
                   connection, "SELECT account_id FROM game_character WHERE id=?", ctx.who);
+          String eligibilitySql = inventoryEligibilitySql(connection);
           for (String item : currentEntry.targetItems()) {
-            Phase9Endgame.require(
-                one(
-                        connection,
-                        "SELECT count(*) FROM character_inventory WHERE character_id=? AND"
-                            + " item_id=? AND stack_count>0",
-                        ctx.who,
-                        item)
-                    > 0);
+            Phase9Endgame.require(one(connection, eligibilitySql, ctx.who, item) > 0);
           }
           return exec(
                   connection,
@@ -91,6 +85,24 @@ public final class Phase9CollectionActivities {
                   id)
               > 0;
         });
+  }
+
+  private static String inventoryEligibilitySql(Connection connection) throws SQLException {
+    StringBuilder sql =
+        new StringBuilder(
+            "SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id=?"
+                + " AND stack_count>0");
+    if (TradeModels.columnExists(connection, "character_inventory", "equipped")) {
+      sql.append(" AND equipped = 0");
+    }
+    if (TradeModels.columnExists(connection, "character_inventory", "slot_index")) {
+      sql.append(" AND coalesce(slot_index, 0) >= 0");
+    }
+    if (TradeModels.columnExists(connection, "character_inventory", "expire_time")) {
+      sql.append(
+          " AND (coalesce(expire_time, '') = '' OR julianday(expire_time) > julianday('now'))");
+    }
+    return sql.toString();
   }
 
   public static int dispatchOp(Phase9Endgame ctx, Phase9Wire.Request request) throws Exception {
