@@ -72,7 +72,20 @@ public final class CombatHandler {
       Session clientSession, byte[] payload, BiConsumer<Integer, byte[]> emit) {
     StageCombatState combat = state(clientSession);
     long exBefore = combat.casts.exContactsTaken();
-    int appliedHits = combat.onHitReport(clientSession, payload, emit);
+    int appliedHits;
+    try {
+      appliedHits = combat.onHitReport(clientSession, payload, emit);
+    } catch (ArithmeticException ex) {
+      long characterId = clientSession == null ? 0L : clientSession.characterId();
+      int payloadLength = payload == null ? -1 : payload.length;
+      log.warn(
+          "[combat] 0xA6B8 onHitReport arithmetic failure isolated: characterId={} payloadLen={} error={}",
+          characterId,
+          payloadLength,
+          ex.getMessage(),
+          ex);
+      return 0;
+    }
     if (appliedHits > 0 && clientSession != null && clientSession.characterId() > 0) {
       long exHits = Math.max(0L, combat.casts.exContactsTaken() - exBefore);
       int nonExHits = (int) Math.max(0L, appliedHits - exHits);
