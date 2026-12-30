@@ -12,10 +12,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Random;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.economy.CraftingService;
+import org.jfzr.economy.DisassembleService;
 import org.jfzr.economy.EconomyPacketRouter;
+import org.jfzr.economy.RepairAndOptionService;
+import org.jfzr.economy.SalvageFormulas;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
@@ -110,7 +115,13 @@ public final class ReidentifyPendingConfirmRegression {
       verifyLockCancelAndAtomicRollback(dbPath);
       verifyReconnectConfirmAndOverwrite(dbPath);
       verifyAllInOneAnd328C(dbPath);
-      System.out.println("ALL REIDENTIFY PENDING CONFIRM REGRESSION CHECKS PASSED (4/4)!");
+      verifyCaseAReassignInvalidatesPending(dbPath, resDir);
+      verifyCaseBUnmodifiedDaffAtomicClear(dbPath, resDir);
+      verifyCaseCOrphanHeadSelfHeal(dbPath);
+      verifyCaseDBaselineDriftRejected(dbPath);
+      verifyCaseEDisassembleAndCraftCleanup(dbPath, resDir);
+      verifyCaseFLegacySchemaUpgrade(tmpDir.resolve("legacy.db"), resDir);
+      System.out.println("ALL REIDENTIFY PENDING CONFIRM REGRESSION CHECKS PASSED (10/10)!");
     } finally {
       if (prevRoot == null) {
         System.clearProperty("jfzr.resourceRoot");
@@ -309,6 +320,373 @@ public final class ReidentifyPendingConfirmRegression {
     System.out.println("PASS [4/4]: 0xD73C ReidentifyAllInOne + 0x328C confirm compatibility");
   }
 
+  private static void verifyCaseAReassignInvalidatesPending(Path dbPath, Path resDir)
+      throws Exception {
+    try (Database db = openDb(dbPath);
+        GameContext ctx = newContext(db)) {
+      resetWeapon5101(db, 123.5, 45.0);
+      var channel = new EmbeddedChannel();
+      try {
+        Session session = loginSession(ctx, channel);
+        var staged =
+            dispatchAndDrain(
+                ctx,
+                session,
+                channel,
+                nativePacket(
+                    0xDAFF,
+                    buildReidentifyPayload(
+                        "Reidentify_AllGood_01",
+                        "Reidentify_Protect_01",
+                        0L,
+                        0,
+                        "",
+                        List.of(Map.entry(0L, "AttackPower")))));
+        req(findReidentifyResult(staged) == 0, "Case A: stage 0xDAFF must succeed");
+        req(pendingCount(db, 101L, 5101L) == 1, "Case A: pending bookmark must exist before 0xCA0C");
+
+        var svc = new RepairAndOptionService(db, resDir);
+        svc.reassignNative(101L, 5101L, 5106L, 42L);
+        String afterReassign = queryStats(db, 5101L);
+        req(afterReassign.equals("AttackPower=7.0;Defense=12.0;"),
+            "Case A: 0xCA0C must write normal pool stats, got: " + afterReassign);
+        req(pendingCount(db, 101L, 5101L) == 0,
+            "Case A: 0xCA0C must atomically clear pending_reidentify_options in same txn");
+        req(svc.confirmPendingReidentify(101L, null, true) == null,
+            "Case A: confirm=true after 0xCA0C must return null");
+        req(queryStats(db, 5101L).equals(afterReassign),
+            "Case A: stats must not roll back to old bookmark");
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    }
+    System.out.println("PASS [5/10]: Case A 0xCA0C atomically invalidates pending bookmark");
+  }
+
+  private static void verifyCaseBUnmodifiedDaffAtomicClear(Path dbPath, Path resDir)
+      throws Exception {
+    try (Database db = openDb(dbPath);
+        GameContext ctx = newContext(db)) {
+      resetWeapon5101(db, 123.5, 45.0);
+      var channel = new EmbeddedChannel();
+      try {
+        Session session = loginSession(ctx, channel);
+        var staged =
+            dispatchAndDrain(
+                ctx,
+                session,
+                channel,
+                nativePacket(
+                    0xDAFF,
+                    buildReidentifyPayload(
+                        "Reidentify_AllGood_01",
+                        "Reidentify_Protect_01",
+                        0L,
+                        0,
+                        "",
+                        List.of(Map.entry(0L, "AttackPower")))));
+        req(findReidentifyResult(staged) == 0, "Case B: stage 0xDAFF must succeed");
+        req(pendingCount(db, 101L, 5101L) == 1, "Case B: pending row must exist");
+
+        var svc = new RepairAndOptionService(db, resDir);
+        svc.reidentifyBag(101L, 0, 0, "Reidentify_Normal_01", 99L);
+        req(pendingCount(db, 101L, 5101L) == 0,
+            "Case B: unmodified reidentifyBag must clear pending in single txn without clearPendingIfExists");
+        req(svc.confirmPendingReidentify(101L, null, true) == null,
+            "Case B: confirm=true after unmodified 0xDAFF must return null");
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    }
+    System.out.println("PASS [6/10]: Case B unmodified 0xDAFF clears pending in same transaction");
+  }
+
+  private static void verifyCaseCOrphanHeadSelfHeal(Path dbPath) throws Exception {
+    verifyOrphanHeadBranch(dbPath, true);
+    verifyOrphanHeadBranch(dbPath, false);
+    System.out.println("PASS [7/10]: Case C orphan head self-heals on confirm=true/false without overwriting gear A");
+  }
+
+  private static void verifyOrphanHeadBranch(Path dbPath, boolean confirmFlag) throws Exception {
+    try (Database db = openDb(dbPath);
+        GameContext ctx = newContext(db)) {
+      resetWeapon5101(db, 123.5, 45.0);
+      insertWeapon5201(db, 200.0, 30.0);
+      var channel = new EmbeddedChannel();
+      try {
+        Session session = loginSession(ctx, channel);
+        var stageA =
+            dispatchAndDrain(
+                ctx,
+                session,
+                channel,
+                nativePacket(
+                    0xDAFF,
+                    buildReidentifyPayload(
+                        "Reidentify_AllGood_01",
+                        "Reidentify_Protect_01",
+                        0L,
+                        0,
+                        "",
+                        List.of(Map.entry(0L, "AttackPower")))));
+        req(findReidentifyResult(stageA) == 0, "Case C: stage gear A must succeed");
+        Thread.sleep(5L);
+        var stageB =
+            dispatchAndDrain(
+                ctx,
+                session,
+                channel,
+                nativePacket(
+                    0xDAFF,
+                    buildReidentifyPayload(
+                        "Reidentify_AllGood_01",
+                        "Reidentify_Protect_01",
+                        0L,
+                        1,
+                        "",
+                        List.of(Map.entry(0L, "AttackPower")))));
+        req(findReidentifyResult(stageB) == 0, "Case C: stage gear B must succeed");
+        req(pendingCount(db, 101L, 5101L) == 1 && pendingCount(db, 101L, 5201L) == 1,
+            "Case C: both gear A and gear B must have pending rows");
+
+        // 模拟边界外离包（如丢弃/存仓/寄售）：直接从 character_inventory 删除装备 B
+        execSql(db, "DELETE FROM character_inventory WHERE id=5201 AND character_id=101");
+
+        byte flagByte = confirmFlag ? (byte) 1 : (byte) 0;
+        var healReplies =
+            dispatchAndDrain(ctx, session, channel, nativePacket(0x9F4C, new byte[] {flagByte}));
+        req(healReplies.stream().anyMatch(p -> p.opcode() == 3695),
+            "Case C (confirm=" + confirmFlag + "): must send 3695 stale notice");
+        req(healReplies.stream().noneMatch(p -> p.opcode() == 60812),
+            "Case C (confirm=" + confirmFlag + "): must not push 60812 when clearing orphan head");
+        req(pendingCount(db, 101L, 5201L) == 0,
+            "Case C (confirm=" + confirmFlag + "): orphan 5201 must be deleted and committed");
+        req(pendingCount(db, 101L, 5101L) == 1,
+            "Case C (confirm=" + confirmFlag + "): gear A pending row must stay intact");
+        req(queryStats(db, 5101L).equals("AttackPower=123.5;CriticalRating=45.0;"),
+            "Case C (confirm=" + confirmFlag + "): gear A stats must not be silently overwritten");
+
+        // 第二次 confirm=true 应正常应用装备 A 的候选词条并清零队列
+        var applyA =
+            dispatchAndDrain(ctx, session, channel, nativePacket(0x9F4C, new byte[] {1}));
+        req(applyA.stream().anyMatch(p -> p.opcode() == 60812),
+            "Case C: second 0x9F4C confirm=true must apply gear A and push 60812");
+        req(pendingCount(db, 101L, 5101L) == 0, "Case C: gear A pending row must be cleared");
+        req(queryStats(db, 5101L).equals("AttackPower=123.5;CriticalDamage=88.0;"),
+            "Case C: gear A candidate options must be applied, got: " + queryStats(db, 5101L));
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    }
+  }
+
+  private static void verifyCaseDBaselineDriftRejected(Path dbPath) throws Exception {
+    try (Database db = openDb(dbPath);
+        GameContext ctx = newContext(db)) {
+      resetWeapon5101(db, 123.5, 45.0);
+      var channel = new EmbeddedChannel();
+      try {
+        Session session = loginSession(ctx, channel);
+        var staged =
+            dispatchAndDrain(
+                ctx,
+                session,
+                channel,
+                nativePacket(
+                    0xDAFF,
+                    buildReidentifyPayload(
+                        "Reidentify_AllGood_01",
+                        "Reidentify_Protect_01",
+                        0L,
+                        0,
+                        "",
+                        List.of(Map.entry(0L, "AttackPower")))));
+        req(findReidentifyResult(staged) == 0, "Case D: stage 0xDAFF must succeed");
+        req(pendingCount(db, 101L, 5101L) == 1, "Case D: pending row must exist");
+
+        // 模拟暂存后原词条被外部途径修改
+        execSql(
+            db,
+            "UPDATE equipment_instance_status SET value=999.0 "
+                + "WHERE instance_id=5101 AND status_key='AttackPower' AND source='p3:SDB-identify'");
+
+        var replies =
+            dispatchAndDrain(ctx, session, channel, nativePacket(0x9F4C, new byte[] {1}));
+        req(replies.stream().anyMatch(p -> p.opcode() == 3695),
+            "Case D: baseline drift must send 3695 notice");
+        req(replies.stream().noneMatch(p -> p.opcode() == 60812),
+            "Case D: baseline drift must not push 60812");
+        req(pendingCount(db, 101L, 5101L) == 0,
+            "Case D: drifted pending row must be deleted and committed");
+        req(queryStats(db, 5101L).equals("AttackPower=999.0;CriticalRating=45.0;"),
+            "Case D: active stats must remain 999.0 and not be overwritten by stale candidate");
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    }
+    System.out.println("PASS [8/10]: Case D baseline drift rejects overwrite and clears stale pending");
+  }
+
+  private static void verifyCaseEDisassembleAndCraftCleanup(Path dbPath, Path resDir)
+      throws Exception {
+    try (Database db = openDb(dbPath);
+        GameContext ctx = newContext(db)) {
+      insertWeapon5201(db, 200.0, 30.0);
+      var channel = new EmbeddedChannel();
+      try {
+        Session session = loginSession(ctx, channel);
+        var stageDis =
+            dispatchAndDrain(
+                ctx,
+                session,
+                channel,
+                nativePacket(
+                    0xDAFF,
+                    buildReidentifyPayload(
+                        "Reidentify_AllGood_01",
+                        "Reidentify_Protect_01",
+                        0L,
+                        1,
+                        "",
+                        List.of(Map.entry(0L, "AttackPower")))));
+        req(findReidentifyResult(stageDis) == 0, "Case E: stage gear for disassemble must succeed");
+        req(pendingCount(db, 101L, 5201L) == 1, "Case E: pending row must exist before disassemble");
+
+        var disassemble = new DisassembleService(db, new SalvageFormulas(resDir), new Random(1L));
+        disassemble.execute(101L, List.of(new DisassembleService.Slot(0, 1)));
+        req(pendingCount(db, 101L, 5201L) == 0,
+            "Case E: DisassembleService.execute must delete pending_reidentify_options");
+
+        // 合成消耗装备清理验证
+        insertWeapon5201(db, 210.0, 35.0);
+        var stageCraft =
+            dispatchAndDrain(
+                ctx,
+                session,
+                channel,
+                nativePacket(
+                    0xDAFF,
+                    buildReidentifyPayload(
+                        "Reidentify_AllGood_01",
+                        "Reidentify_Protect_01",
+                        0L,
+                        1,
+                        "",
+                        List.of(Map.entry(0L, "AttackPower")))));
+        req(findReidentifyResult(stageCraft) == 0, "Case E: stage gear for craft must succeed");
+        req(pendingCount(db, 101L, 5201L) == 1, "Case E: pending row must exist before craft");
+
+        var crafting = new CraftingService(db, resDir);
+        crafting.craft(101L, "Test_Craft_Npc", 1, 1, 0.0);
+        req(pendingCount(db, 101L, 5201L) == 0,
+            "Case E: CraftingService.craft consuming gear must delete pending_reidentify_options");
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    }
+    System.out.println("PASS [9/10]: Case E DisassembleService and CraftingService clean pending rows");
+  }
+
+  private static void verifyCaseFLegacySchemaUpgrade(Path legacyDbPath, Path resDir)
+      throws Exception {
+    try (Database db = openDb(legacyDbPath)) {
+      db.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(db);
+      seedDb(db);
+      // 模拟不含 baseline_options_json 列的旧结构表与历史暂存行
+      execSql(
+          db,
+          "CREATE TABLE pending_reidentify_options("
+              + "character_id INTEGER NOT NULL,"
+              + "instance_id INTEGER NOT NULL,"
+              + "candidate_options_json TEXT NOT NULL,"
+              + "locked_indices_json TEXT NOT NULL,"
+              + "protector_item_id TEXT NOT NULL DEFAULT '',"
+              + "evaluation_item_id TEXT NOT NULL DEFAULT '',"
+              + "catalyst_item_id TEXT NOT NULL DEFAULT '',"
+              + "created_at_ms INTEGER NOT NULL,"
+              + "PRIMARY KEY(character_id, instance_id))");
+      execSql(
+          db,
+          "INSERT INTO pending_reidentify_options VALUES("
+              + "101, 5101, '{\"AttackPower\":123.5,\"CriticalDamage\":88.0}', '[0]', "
+              + "'Reidentify_Protect_01', '', 'Reidentify_AllGood_01', 1000)");
+
+      var svc = new RepairAndOptionService(db, resDir);
+      var confirmed = svc.confirmPendingReidentify(101L, null, true);
+      req(confirmed != null
+              && confirmed.status() == RepairAndOptionService.PendingConfirmStatus.APPLIED,
+          "Case F: legacy row without baseline_options_json must confirm cleanly");
+      try (Connection conn = db.open()) {
+        req(org.jfzr.economy.TradeModels.columnExists(
+                conn, "pending_reidentify_options", "baseline_options_json"),
+            "Case F: baseline_options_json column must be auto-added");
+      }
+      req(queryStats(db, 5101L).equals("AttackPower=123.5;CriticalDamage=88.0;"),
+          "Case F: legacy row candidate options must be applied");
+
+      // 升级后的表再次 savePending 应写入非空 baseline_options_json
+      svc.reidentifyWithModifiers(
+          101L,
+          0,
+          0,
+          "Reidentify_AllGood_01",
+          new RepairAndOptionService.ReidentifyModifiers("Reidentify_Protect_01", "", Map.of(0, "AttackPower")),
+          77L);
+      String baselineJson =
+          queryString(
+              db,
+              "SELECT baseline_options_json FROM pending_reidentify_options "
+                  + "WHERE character_id=101 AND instance_id=5101");
+      req(baselineJson.contains("\"AttackPower\":123.5")
+              && baselineJson.contains("\"CriticalDamage\":88.0"),
+          "Case F: newly staged row must persist baseline_options_json, got: " + baselineJson);
+      var cancelled = svc.confirmPendingReidentify(101L, null, false);
+      req(cancelled != null
+              && cancelled.status() == RepairAndOptionService.PendingConfirmStatus.CANCELLED,
+          "Case F: upgraded row cancel must return CANCELLED");
+    }
+    System.out.println("PASS [10/10]: Case F legacy pending_reidentify_options schema auto-upgrades cleanly");
+  }
+
+  private static void execSql(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        var st = conn.createStatement()) {
+      st.execute(sql);
+    }
+  }
+
+  private static void resetWeapon5101(Database db, double atk, double crit) throws Exception {
+    execSql(db, "DELETE FROM pending_reidentify_options");
+    execSql(
+        db,
+        "DELETE FROM equipment_instance_status WHERE instance_id=5101 AND source='p3:SDB-identify'");
+    execSql(
+        db,
+        "INSERT INTO equipment_instance_status VALUES"
+            + "(5101,'STATUS','AttackPower'," + atk + ",'p3:SDB-identify'),"
+            + "(5101,'STATUS','CriticalRating'," + crit + ",'p3:SDB-identify')");
+    execSql(db, "UPDATE character_inventory SET stack_count=20 WHERE id IN (5102,5103,5104,5105,5106)");
+  }
+
+  private static void insertWeapon5201(Database db, double atk, double crit) throws Exception {
+    execSql(db, "DELETE FROM character_inventory WHERE id=5201");
+    execSql(db, "DELETE FROM equipment_instance_status WHERE instance_id=5201");
+    execSql(db, "DELETE FROM pending_reidentify_options WHERE instance_id=5201");
+    execSql(
+        db,
+        "INSERT INTO character_inventory("
+            + "id,character_id,slot_key,item_serial,item_row_id,item_id,tab,slot_index,"
+            + "stack_count,equipped,enhance_level,grade,durability,option_choice) VALUES"
+            + "(5201,101,1,95201,107,'Weapon_CraftMat_01',0,1,1,0,0,'RARE',100.0,'p3:SDB-identify')");
+    execSql(
+        db,
+        "INSERT INTO equipment_instance_status VALUES"
+            + "(5201,'STATUS','AttackPower'," + atk + ",'p3:SDB-identify'),"
+            + "(5201,'STATUS','CriticalRating'," + crit + ",'p3:SDB-identify')");
+    execSql(db, "UPDATE character_inventory SET stack_count=20 WHERE id IN (5102,5103,5104,5105,5106)");
+  }
+
   private static GameContext newContext(Database db) throws Exception {
     var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
     ctor.setAccessible(true);
@@ -423,24 +801,60 @@ public final class ReidentifyPendingConfirmRegression {
               + "UsableInfo_TargetLimitGrade TEXT, UsableInfo_TargetLimitItemLevel TEXT, "
               + "UsableInfo_LimitLevel TEXT, Grade TEXT, MaxStackCount INTEGER DEFAULT 1, "
               + "MaxPossessionLimit INTEGER DEFAULT 0, src_file TEXT DEFAULT '', "
-              + "EquipInfo_BaseStatusId TEXT DEFAULT '')");
+              + "EquipInfo_BaseStatusId TEXT DEFAULT '', Disassemblable TEXT DEFAULT 'false', "
+              + "EquipInfo_InitialEnhanceLevel TEXT DEFAULT '0', "
+              + "EnhanceInfo_InitialEnhanceLevel TEXT DEFAULT '0')");
       st.execute("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL)");
       st.execute("CREATE TABLE IF NOT EXISTS equipment_level_status(level INTEGER, status_key TEXT, factor REAL)");
       st.execute("CREATE TABLE IF NOT EXISTS item_status_by_level(level INTEGER, attack_power REAL)");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, scope TEXT, tab_value INTEGER)");
+      st.execute("DELETE FROM inventory_tab_map");
+      st.execute(
+          "INSERT INTO inventory_tab_map VALUES"
+              + "('EQUIPMENT_TAB','ROLE',0),('CONSUME_TAB','ROLE',1),('MATERIAL_TAB','ROLE',2)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+              + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+              + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute("DELETE FROM InventoryExtendLevelInfo");
+      st.execute(
+          "INSERT INTO InventoryExtendLevelInfo VALUES(1, 48, 0, 'GeneralInfo_CN.xml')");
+      st.execute("CREATE TABLE IF NOT EXISTS ItemDisassemblyInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT)");
+      st.execute("DELETE FROM ItemDisassemblyInfo");
+      st.execute("INSERT INTO ItemDisassemblyInfo VALUES(1,'Mat','')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS DisassemblyOutput("
+              + "row_id INTEGER PRIMARY KEY, _parent_row_id TEXT, _parent_table TEXT, "
+              + "_ordinal TEXT, ItemId TEXT, QuantityRange TEXT)");
+      st.execute("DELETE FROM DisassemblyOutput");
+      st.execute("INSERT INTO DisassemblyOutput VALUES(1,'1','ItemDisassemblyInfo','0','Mat_Crafted_01','(1,1)')");
+      st.execute("CREATE TABLE IF NOT EXISTS FixedNpcInfo(Id TEXT, Shop_table TEXT, Shop_row_id INTEGER)");
+      st.execute("DELETE FROM FixedNpcInfo");
+      st.execute("INSERT INTO FixedNpcInfo VALUES('Test_Craft_Npc','ShopInfo',1)");
+      st.execute("CREATE TABLE IF NOT EXISTS ShopInfo(row_id INTEGER PRIMARY KEY, Id TEXT, IsCanonical INTEGER)");
+      st.execute("DELETE FROM ShopInfo");
+      st.execute("INSERT INTO ShopInfo VALUES(1,'Test_Craft_Shop',1)");
       st.execute(
           "INSERT INTO ItemInfo VALUES"
-              + "(101,'Weapon_Reid_01','EQUIPMENT_TAB','MAIN_WEAPON','60',100.0,'true',NULL,NULL,'','','','','','','','RARE',1,0,'',''),"
-              + "(102,'Reidentify_AllGood_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(103,'Reidentify_Lock_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_LOCK','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(104,'Reidentify_Protect_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(105,'Reidentify_Eval_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_EVALUATION','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'','')");
+              + "(101,'Weapon_Reid_01','EQUIPMENT_TAB','MAIN_WEAPON','60',100.0,'true',NULL,NULL,'','','','','','','','RARE',1,0,'','','true','0','0'),"
+              + "(102,'Reidentify_AllGood_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','false','0','0'),"
+              + "(103,'Reidentify_Lock_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_LOCK','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','false','0','0'),"
+              + "(104,'Reidentify_Protect_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','false','0','0'),"
+              + "(105,'Reidentify_Eval_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_EVALUATION','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','false','0','0'),"
+              + "(106,'Reidentify_Normal_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','false','0','0'),"
+              + "(107,'Weapon_CraftMat_01','EQUIPMENT_TAB','MAIN_WEAPON','60',100.0,'true',NULL,NULL,'','','','','','','','RARE',1,0,'','','true','0','0'),"
+              + "(108,'Mat_Crafted_01','MATERIAL_TAB','','1',0.0,'',NULL,NULL,'','','','','','','','RARE',99,0,'','','false','0','0'),"
+              + "(109,'Event_Bind_EnhanceStone','MATERIAL_TAB','','1',0.0,'',NULL,NULL,'','','','','','','','RARE',99,0,'','','false','0','0')");
       st.execute(
           "INSERT INTO character_inventory(id,character_id,slot_key,item_serial,item_row_id,item_id,tab,slot_index,stack_count,equipped,enhance_level,grade,durability,option_choice) VALUES"
               + "(5101,101,0,95101,101,'Weapon_Reid_01',0,0,1,0,0,'RARE',100.0,'p3:SDB-identify'),"
               + "(5102,101,0,95102,102,'Reidentify_AllGood_01',1,0,5,0,0,'RARE',0,''),"
               + "(5103,101,1,95103,103,'Reidentify_Lock_01',1,1,4,0,0,'RARE',0,''),"
               + "(5104,101,2,95104,104,'Reidentify_Protect_01',1,2,3,0,0,'RARE',0,''),"
-              + "(5105,101,3,95105,105,'Reidentify_Eval_01',1,3,3,0,0,'RARE',0,'')");
+              + "(5105,101,3,95105,105,'Reidentify_Eval_01',1,3,3,0,0,'RARE',0,''),"
+              + "(5106,101,4,95106,106,'Reidentify_Normal_01',1,4,5,0,0,'RARE',0,'')");
       st.execute(
           "INSERT INTO equipment_instance_status VALUES"
               + "(5101,'STATUS','AttackPower',123.5,'p3:SDB-identify'),"
@@ -459,7 +873,21 @@ public final class ReidentifyPendingConfirmRegression {
         "<root><item><RepairFeeRateOfEquipmentPrice value=\"0.1\"/>"
             + "<WeaponDurabilityDecreasePerHit value=\"0.1\"/>"
             + "<ArmorDurabilityDecreasePerHit value=\"0.1\"/>"
-            + "<AccessoryDurabilityDecreasePerHit value=\"0.1\"/></item></root>");
+            + "<AccessoryDurabilityDecreasePerHit value=\"0.1\"/>"
+            + "<MaxCraftAndBuyCount value=\"10\"/></item></root>");
+    Files.writeString(
+        dbDir.resolve("ShopInfoList.xml"),
+        "<root><item><item value=\"/Database/TestCraftShop.xml\"/></item></root>");
+    Files.writeString(
+        dbDir.resolve("TestCraftShop.xml"),
+        "<root><item><item><Id value=\"Test_Craft_Shop\"/><CraftItems><item>"
+            + "<key value=\"1\"/><value type=\"Apple::Sdb::ShopInfo::CraftItem\">"
+            + "<OutputItemId value=\"Mat_Crafted_01\"/><OutputItemStackCount value=\"1\"/>"
+            + "<Order value=\"1\"/><RequiredGold value=\"0\"/>"
+            + "<RequiredLevelRange value=\"(1, 100)\"/>"
+            + "<RequiredTierAttackPowerRange value=\"(0, 999999)\"/>"
+            + "<RequiredItems><item><key value=\"Weapon_CraftMat_01\"/><value value=\"1\"/></item></RequiredItems>"
+            + "</value></item></CraftItems></item></item></root>");
     Files.writeString(
         dbDir.resolve("IdentifyOptionList.xml"),
         "<root><item><item value=\"/Database/IdentifyTest.xml\"/></item></root>");
@@ -467,7 +895,16 @@ public final class ReidentifyPendingConfirmRegression {
         dbDir.resolve("IdentifyTest.xml"),
         "<root><item><item><EquipPart value=\"MAIN_WEAPON\"/><Grade value=\"RARE\"/>"
             + "<EquipCategory value=\"\"/><Id value=\"\"/>"
-            + "<OptionDetails/><GoodOptionDetails><item>"
+            + "<OptionDetails><item>"
+            + "<LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(2, 2)\"/>"
+            + "<EventOptionCountRange value=\"(0, 0)\"/><MasteryStatusCountRange value=\"(0, 0)\"/>"
+            + "<Statuses>"
+            + "<item><IncreaseType value=\"ADD\"/><Id value=\"AttackPower\"/>"
+            + "<ValueRange value=\"(7, 7)\"/><Probability value=\"1.0\"/></item>"
+            + "<item><IncreaseType value=\"ADD\"/><Id value=\"Defense\"/>"
+            + "<ValueRange value=\"(12, 12)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses>"
+            + "</item></OptionDetails><GoodOptionDetails><item>"
             + "<LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(2, 2)\"/>"
             + "<EventOptionCountRange value=\"(0, 0)\"/><MasteryStatusCountRange value=\"(0, 0)\"/>"
             + "<Statuses>"
