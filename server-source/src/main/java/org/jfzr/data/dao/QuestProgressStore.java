@@ -11,6 +11,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import org.jfzr.data.Database;
 import org.jfzr.feature.WriteTxn;
 
 final class QuestProgressStore {
@@ -99,24 +100,7 @@ final class QuestProgressStore {
   }
 
   static boolean giveUp(QuestDao owner, long character, String quest) {
-    String sql = "UPDATE character_quest SET state='AVAILABLE',on_notice=0,notice_order=NULL,"
-        + " updated_at=CURRENT_TIMESTAMP WHERE character_id=? AND quest_id=?"
-        + " AND state IN ('ACCEPTED','COMPLETABLE')";
-    try (var connection = owner.db.open();
-        var tx = new WriteTxn(connection);
-        var update = connection.prepareStatement(sql)) {
-      update.setLong(1, character);
-      update.setString(2, quest);
-      boolean changed = update.executeUpdate() > 0;
-      if (changed) {
-        clearAbandonedRows(connection, "character_quest_objective", character, quest);
-      }
-      tx.commit();
-      return changed;
-    } catch (Exception failure) {
-      throw new IllegalStateException(
-          "\u653e\u5f03\u4efb\u52a1\u5931\u8d25: " + character + "/" + quest, failure);
-    }
+    return giveUpWithOutcome(owner.db, character, quest).changed();
   }
 
   static void archiveCompleted(QuestDao owner,
@@ -282,20 +266,68 @@ final class QuestProgressStore {
   }
 
   static boolean giveUp(QuestRuntimeDao owner, long character, String quest) {
-    try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
+    return giveUpWithOutcome(owner.db, character, quest).changed();
+  }
+
+  static QuestRuntimeDao.GiveUpOutcome giveUpWithOutcome(
+      QuestRuntimeDao owner, long character, String quest) {
+    return giveUpWithOutcome(owner.db, character, quest);
+  }
+
+  private static QuestRuntimeDao.GiveUpOutcome giveUpWithOutcome(
+      Database db, long character, String quest) {
+    try (var connection = db.open(); var tx = new WriteTxn(connection)) {
       QuestRulesDao.Rule rule = QuestRulesDao.find(connection, quest);
       if (rule == null || QuestEligibilityRules.truth(rule.root().value("CannotGiveUp"))
           || QuestEligibilityRules.truth(rule.root().value("UnableToGiveUp"))) {
-        return false;
+        return new QuestRuntimeDao.GiveUpOutcome(false, List.of());
       }
       boolean changed = QuestActionCoordinator.resetAbandonedQuest(connection, character, quest) > 0;
+      List<RewardInventory.Removed> removed = List.of();
       if (changed) {
+        removed = reclaimAcceptRewardItems(connection, character, rule);
+        clearAcceptRewardEvent(connection, character, rule);
         clearQuestProgressForAbandon(connection, character, quest);
       }
       tx.commit();
-      return changed;
+      return new QuestRuntimeDao.GiveUpOutcome(changed, removed);
     } catch (Exception failure) {
       throw new IllegalStateException("Give up quest failed", failure);
+    }
+  }
+
+  private static List<RewardInventory.Removed> reclaimAcceptRewardItems(
+      Connection connection, long character, QuestRulesDao.Rule rule) throws Exception {
+    var items = rule.reward("ACCEPT").child("ItemsToGive").pairs();
+    if (items.isEmpty()) {
+      return List.of();
+    }
+    var removed = new ArrayList<RewardInventory.Removed>();
+    for (var entry : items.entrySet()) {
+      int qty = Integer.parseInt(entry.getValue());
+      if (qty <= 0) {
+        continue;
+      }
+      long held = RewardInventory.count(connection, character, entry.getKey(), true);
+      int reclaim = (int) Math.min(qty, held);
+      if (reclaim > 0) {
+        removed.addAll(
+            RewardInventory.remove(connection, character, entry.getKey(), reclaim, true));
+      }
+    }
+    return List.copyOf(removed);
+  }
+
+  private static void clearAcceptRewardEvent(
+      Connection connection, long character, QuestRulesDao.Rule rule) throws Exception {
+    String cycle = QuestEligibilityRules.cycle(connection, character, rule);
+    try (var delete = connection.prepareStatement(
+        "DELETE FROM character_quest_reward_event"
+            + " WHERE character_id=? AND quest_id=? AND event='ACCEPT' AND cycle=?")) {
+      delete.setLong(1, character);
+      delete.setString(2, rule.id());
+      delete.setString(3, cycle);
+      delete.executeUpdate();
     }
   }
 
@@ -316,6 +348,19 @@ final class QuestProgressStore {
       throws SQLException {
     for (String table : List.of("character_quest_objective", "character_quest_counter")) {
       clearAbandonedRows(connection, table, character, quest);
+    }
+    if (tableExists(connection, "p3_quest_stage_event")) {
+      clearAbandonedRows(connection, "p3_quest_stage_event", character, quest);
+    }
+  }
+
+  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
+    try (var find = connection.prepareStatement(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
+      find.setString(1, tableName);
+      try (var rows = find.executeQuery()) {
+        return rows.next();
+      }
     }
   }
 
