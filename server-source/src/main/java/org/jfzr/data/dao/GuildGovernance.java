@@ -10,8 +10,51 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 final class GuildGovernance {
+  static final int MAX_MEMBER_MEMO_CODE_POINTS = 64;
+  static final int MAX_MEMBER_TITLE_CODE_POINTS = 16;
+  static final int MAX_APPLICATION_MEMO_CODE_POINTS = 120;
+
+  static String sanitizeText(String raw, int maxCodePoints, boolean allowNewline) {
+    String text = raw == null ? "" : raw;
+    if (maxCodePoints < 0 || text.length() > (long) maxCodePoints * 2L) {
+      return null;
+    }
+    if (allowNewline) {
+      text = text.replace("\r\n", "\n").replace('\r', '\n');
+    }
+    if (text.codePointCount(0, text.length()) > maxCodePoints
+        || hasInvalidCodePoint(text, allowNewline)) {
+      return null;
+    }
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+  }
+
+  private static boolean hasInvalidCodePoint(String value, boolean allowNewline) {
+    return value.codePoints().anyMatch(c -> {
+      if (allowNewline && c == '\n') {
+        return false;
+      }
+      return Character.isISOControl(c)
+          || Character.getType(c) == Character.FORMAT
+          || Character.getType(c) == Character.SURROGATE
+          || c == 0x2028
+          || c == 0x2029;
+    });
+  }
+
+  private static boolean canEditMemo(
+      long editId, long targetId, String targetGrade, boolean isMaster, boolean isOfficer) {
+    if (targetId == editId) {
+      return true;
+    }
+    if (!isOfficer || "MASTER".equals(targetGrade)) {
+      return false;
+    }
+    return isMaster || !"MANAGER".equals(targetGrade);
+  }
   static GuildDao.Change leave(GuildDao owner, long leaveId, String leaveKey) {
     return owner.transaction(
         connection -> {
@@ -307,25 +350,28 @@ final class GuildGovernance {
       String localEditKey,
       String editKey2)
       throws Exception {
-    if (currentEnabled
-        && localEditKey.length() <= GuildDirectory.number(connection, "MaxNoticeTitle")
-        && editKey2.length() <= GuildDirectory.number(connection, "MaxNoticeContent")) {
-      try (PreparedStatement updateGameGuild =
-          connection.prepareStatement(
-              "UPDATE game_guild SET notice_title=?,notice_content=?,notice_time=?,notice_writer=(SELECT name FROM game_character WHERE id=?) WHERE id=?")) {
-        updateGameGuild.setString(1, localEditKey);
-        updateGameGuild.setString(2, editKey2);
-        updateGameGuild.setLong(3, GuildMembership.now());
-        updateGameGuild.setLong(4, editId);
-        updateGameGuild.setLong(5, currentGuild.oid());
-        updateGameGuild.executeUpdate();
-      }
-
-      return new GuildDao.Change(
-          0, GuildDirectory.find(connection, currentGuild.oid(), ""), editId, true);
-    } else {
+    if (!currentEnabled) {
       return new GuildDao.Change(3, currentGuild, 0L, false);
     }
+    String title =
+        sanitizeText(localEditKey, GuildDirectory.number(connection, "MaxNoticeTitle"), false);
+    String content =
+        sanitizeText(editKey2, GuildDirectory.number(connection, "MaxNoticeContent"), true);
+    if (title == null || content == null) {
+      return new GuildDao.Change(3, currentGuild, 0L, false);
+    }
+    try (PreparedStatement updateGameGuild =
+        connection.prepareStatement(
+            "UPDATE game_guild SET notice_title=?,notice_content=?,notice_time=?,notice_writer=(SELECT name FROM game_character WHERE id=?) WHERE id=?")) {
+      updateGameGuild.setString(1, title);
+      updateGameGuild.setString(2, content);
+      updateGameGuild.setLong(3, GuildMembership.now());
+      updateGameGuild.setLong(4, editId);
+      updateGameGuild.setLong(5, currentGuild.oid());
+      updateGameGuild.executeUpdate();
+    }
+    return new GuildDao.Change(
+        0, GuildDirectory.find(connection, currentGuild.oid(), ""), editId, true);
   }
 
   static GuildDao.Change editGuildPromotion(
@@ -335,20 +381,22 @@ final class GuildGovernance {
       boolean currentEnabled,
       String localEditKey)
       throws Exception {
-    if (currentEnabled
-        && localEditKey.length() <= GuildDirectory.number(connection, "MaxPromotion")) {
-      try (PreparedStatement currentUpdateGameGuild =
-          connection.prepareStatement("UPDATE game_guild SET promotion=? WHERE id=?")) {
-        currentUpdateGameGuild.setString(1, localEditKey);
-        currentUpdateGameGuild.setLong(2, currentGuild.oid());
-        currentUpdateGameGuild.executeUpdate();
-      }
-
-      return new GuildDao.Change(
-          0, GuildDirectory.find(connection, currentGuild.oid(), ""), editId, true);
-    } else {
+    if (!currentEnabled) {
       return new GuildDao.Change(3, currentGuild, 0L, false);
     }
+    String promotion =
+        sanitizeText(localEditKey, GuildDirectory.number(connection, "MaxPromotion"), false);
+    if (promotion == null) {
+      return new GuildDao.Change(3, currentGuild, 0L, false);
+    }
+    try (PreparedStatement currentUpdateGameGuild =
+        connection.prepareStatement("UPDATE game_guild SET promotion=? WHERE id=?")) {
+      currentUpdateGameGuild.setString(1, promotion);
+      currentUpdateGameGuild.setLong(2, currentGuild.oid());
+      currentUpdateGameGuild.executeUpdate();
+    }
+    return new GuildDao.Change(
+        0, GuildDirectory.find(connection, currentGuild.oid(), ""), editId, true);
   }
 
   static GuildDao.Change editGuildMember(
@@ -364,10 +412,11 @@ final class GuildGovernance {
       throws Exception {
     long identifier = 0L;
     String currentKey = "";
+    String currentMemo = "";
 
     try (PreparedStatement findGuildMember =
         connection.prepareStatement(
-            "SELECT ch.id,m.grade FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=?")) {
+            "SELECT ch.id,m.grade,m.memo FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=?")) {
       findGuildMember.setLong(1, currentGuild.oid());
       findGuildMember.setString(2, inputEditKey);
 
@@ -375,50 +424,87 @@ final class GuildGovernance {
         if (rows.next()) {
           identifier = rows.getLong(1);
           currentKey = rows.getString(2);
+          currentMemo = Objects.toString(rows.getString(3), "");
         }
       }
     }
 
     if (identifier == 0L) {
       return new GuildDao.Change(2, currentGuild, 0L, false);
-    } else {
-      if (inputKey.equals("memo")) {
-        if (identifier != editId && !currentEnabled) {
-          return new GuildDao.Change(3, currentGuild, identifier, false);
-        }
-
-        try (PreparedStatement updateGuildMember =
-            connection.prepareStatement("UPDATE guild_member SET memo=? WHERE character_id=?")) {
-          updateGuildMember.setString(1, localEditKey);
-          updateGuildMember.setLong(2, identifier);
-          updateGuildMember.executeUpdate();
-        }
-      } else {
-        if (!inputKey.equals("grade")) {
-          throw new IllegalArgumentException("Unknown guild edit");
-        }
-
-        if (!enabled
-            || identifier == editId
-            || currentKey.equals("MASTER")
-            || !List.of("NORMAL", "MANAGER").contains(localEditKey)) {
-          return new GuildDao.Change(3, currentGuild, identifier, false);
-        }
-
-        try (PreparedStatement currentUpdateGuildMember =
-            connection.prepareStatement(
-                "UPDATE guild_member SET grade=?,title=? WHERE character_id=?")) {
-          currentUpdateGuildMember.setString(1, localEditKey);
-          currentUpdateGuildMember.setString(2, editKey2);
-          currentUpdateGuildMember.setLong(3, identifier);
-          currentUpdateGuildMember.executeUpdate();
-        }
-        if (localEditKey.equals("NORMAL")) {
-          GuildInvitations.revokeByInviter(connection, currentGuild.oid(), identifier);
-        }
-      }
-
-      return new GuildDao.Change(0, currentGuild, identifier, true);
     }
+    if (inputKey.equals("memo")) {
+      return editMemberMemo(
+          connection, editId, identifier, currentKey, currentMemo, localEditKey,
+          currentGuild, enabled, currentEnabled);
+    }
+    if (!inputKey.equals("grade")) {
+      throw new IllegalArgumentException("Unknown guild edit");
+    }
+    return editMemberGrade(
+        connection, editId, identifier, currentKey, localEditKey, editKey2, currentGuild, enabled);
+  }
+
+  private static GuildDao.Change editMemberMemo(
+      Connection connection,
+      long editId,
+      long identifier,
+      String targetGrade,
+      String currentMemo,
+      String rawMemo,
+      GuildDao.Guild currentGuild,
+      boolean isMaster,
+      boolean isOfficer)
+      throws SQLException {
+    if (!canEditMemo(editId, identifier, targetGrade, isMaster, isOfficer)) {
+      return new GuildDao.Change(3, currentGuild, identifier, false);
+    }
+    String sanitizedMemo = sanitizeText(rawMemo, MAX_MEMBER_MEMO_CODE_POINTS, false);
+    if (sanitizedMemo == null) {
+      return new GuildDao.Change(3, currentGuild, identifier, false);
+    }
+    if (sanitizedMemo.equals(currentMemo)) {
+      return new GuildDao.Change(0, currentGuild, identifier, false);
+    }
+    try (PreparedStatement updateGuildMember =
+        connection.prepareStatement("UPDATE guild_member SET memo=? WHERE character_id=?")) {
+      updateGuildMember.setString(1, sanitizedMemo);
+      updateGuildMember.setLong(2, identifier);
+      updateGuildMember.executeUpdate();
+    }
+    return new GuildDao.Change(0, currentGuild, identifier, true);
+  }
+
+  private static GuildDao.Change editMemberGrade(
+      Connection connection,
+      long editId,
+      long identifier,
+      String targetGrade,
+      String nextGrade,
+      String rawTitle,
+      GuildDao.Guild currentGuild,
+      boolean isMaster)
+      throws Exception {
+    if (!isMaster
+        || identifier == editId
+        || targetGrade.equals("MASTER")
+        || !List.of("NORMAL", "MANAGER").contains(nextGrade)) {
+      return new GuildDao.Change(3, currentGuild, identifier, false);
+    }
+    String sanitizedTitle = sanitizeText(rawTitle, MAX_MEMBER_TITLE_CODE_POINTS, false);
+    if (sanitizedTitle == null) {
+      return new GuildDao.Change(3, currentGuild, identifier, false);
+    }
+    try (PreparedStatement currentUpdateGuildMember =
+        connection.prepareStatement(
+            "UPDATE guild_member SET grade=?,title=? WHERE character_id=?")) {
+      currentUpdateGuildMember.setString(1, nextGrade);
+      currentUpdateGuildMember.setString(2, sanitizedTitle);
+      currentUpdateGuildMember.setLong(3, identifier);
+      currentUpdateGuildMember.executeUpdate();
+    }
+    if (nextGrade.equals("NORMAL")) {
+      GuildInvitations.revokeByInviter(connection, currentGuild.oid(), identifier);
+    }
+    return new GuildDao.Change(0, currentGuild, identifier, true);
   }
 }

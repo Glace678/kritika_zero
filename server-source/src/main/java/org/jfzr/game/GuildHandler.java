@@ -194,7 +194,7 @@ public final class GuildHandler {
             "TargetOidPlayer",
             currentMember == null ? 0L : currentMember.oidPlayer(),
             "Memo",
-            text(lookup, "Memo"),
+            change3.result() == 0 && currentMember != null ? currentMember.memo() : "",
             "BlockExpiration",
             0L));
     if (change3.changed()) {
