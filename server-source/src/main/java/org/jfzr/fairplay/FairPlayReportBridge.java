@@ -405,31 +405,71 @@ public final class FairPlayReportBridge {
       return List.of();
     }
     Collection<EconomyAndProtocolValidator.Entry> extra = other == null ? List.of() : other;
-    try (Connection conn = db.open()) {
-      List<EconomyAndProtocolValidator.Collision> collisions =
-          EconomyAndProtocolValidator.inventory(conn, extra);
-      if (collisions.isEmpty()) {
-        return List.of();
-      }
-      SessionState state = session == null ? null : stateOf(session);
-      for (EconomyAndProtocolValidator.Collision collision : collisions) {
-        Signal signal = collision.signal();
-        long owner =
-            session != null && session.characterId() > 0
-                ? session.characterId()
-                : collision.first().owner();
-        String account = session != null ? accountOf(session) : "";
-        if (state != null) {
-          state.lastSignal = signal;
-          state.highRisk = true;
-        }
-        recordReadOnlyRiskSignal(db, session, state, owner, account, signal);
-      }
-      return collisions;
-    } catch (Exception ex) {
-      log.debug("[fairplay] inventory snapshot audit skipped: {}", ex.getMessage());
+    if (session != null && session.characterId() <= 0) {
+      log.warn(
+          "[fairplay] inventory snapshot audit skipped for session {} without bound characterId={}",
+          sessionKey(session),
+          session.characterId());
       return List.of();
     }
+    try (Connection conn = db.open()) {
+      if (session != null) {
+        return auditCharacterInventory(db, conn, session, extra);
+      }
+      return auditGlobalInventory(db, conn, extra);
+    } catch (Exception ex) {
+      String scope = session == null ? "global" : "characterId=" + session.characterId();
+      log.warn("[fairplay] inventory snapshot audit failed (scope={}): {}", scope, ex.getMessage());
+      return List.of();
+    }
+  }
+
+  private static List<EconomyAndProtocolValidator.Collision> auditCharacterInventory(
+      Database db,
+      Connection conn,
+      Session session,
+      Collection<EconomyAndProtocolValidator.Entry> extra)
+      throws Exception {
+    long targetCharId = session.characterId();
+    List<EconomyAndProtocolValidator.Collision> collisions =
+        EconomyAndProtocolValidator.inventoryForCharacter(conn, targetCharId, extra);
+    if (collisions.isEmpty()) {
+      return List.of();
+    }
+    SessionState state = stateOf(session);
+    String account = accountOf(session);
+    List<EconomyAndProtocolValidator.Collision> matched = new ArrayList<>(collisions.size());
+    for (EconomyAndProtocolValidator.Collision collision : collisions) {
+      if (collision.first().owner() != targetCharId && collision.second().owner() != targetCharId) {
+        continue;
+      }
+      Signal signal = collision.signal();
+      state.lastSignal = signal;
+      state.highRisk = true;
+      recordReadOnlyRiskSignal(db, session, state, targetCharId, account, signal);
+      matched.add(collision);
+    }
+    return List.copyOf(matched);
+  }
+
+  private static List<EconomyAndProtocolValidator.Collision> auditGlobalInventory(
+      Database db, Connection conn, Collection<EconomyAndProtocolValidator.Entry> extra)
+      throws Exception {
+    List<EconomyAndProtocolValidator.Collision> collisions =
+        EconomyAndProtocolValidator.inventory(conn, extra);
+    if (collisions.isEmpty()) {
+      return List.of();
+    }
+    for (EconomyAndProtocolValidator.Collision collision : collisions) {
+      Signal signal = collision.signal();
+      long firstOwner = collision.first().owner();
+      long secondOwner = collision.second().owner();
+      recordReadOnlyRiskSignal(db, null, null, firstOwner, "", signal);
+      if (secondOwner != firstOwner) {
+        recordReadOnlyRiskSignal(db, null, null, secondOwner, "", signal);
+      }
+    }
+    return collisions;
   }
 
   /**
