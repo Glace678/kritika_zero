@@ -11,6 +11,7 @@ import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.util.List;
 import org.jfzr.feature.DailyGrants;
+import org.jfzr.world.quest.QuestNpcScope;
 
 final class QuestEligibilityRules {
   static QuestRuntimeDao.Role role(Connection inputConnection, long roleId)
@@ -111,6 +112,9 @@ final class QuestEligibilityRules {
 
   static String roleConditionFailure(Connection db, long owner, QuestRulesDao.Rule rule,
       boolean allowAboveMaximum) throws Exception {
+    if (rule == null) {
+      return "UNKNOWN_QUEST";
+    }
     var actor = role(db, owner);
     var accept = rule.accept();
     var classes = accept.child("Classes").strings();
@@ -153,6 +157,13 @@ final class QuestEligibilityRules {
       boolean allowAboveMaximum, String cycle, LocalDate day) throws Exception {
     if (rule == null) {
       return "UNKNOWN_QUEST";
+    }
+    String npcProblem = QuestNpcScope.problem(db, owner, rule);
+    if (!npcProblem.isEmpty()) {
+      return "ACCEPT_CONDITION_UNSUPPORTED|" + npcProblem;
+    }
+    if (QuestCollectionProgress.hasUnsupportedHitCondition(rule.complete())) {
+      return "ACCEPT_CONDITION_UNSUPPORTED|GotHitBySpecificNpcs";
     }
     String roleFailure = roleConditionFailure(db, owner, rule, allowAboveMaximum);
     if (!roleFailure.isEmpty()) {

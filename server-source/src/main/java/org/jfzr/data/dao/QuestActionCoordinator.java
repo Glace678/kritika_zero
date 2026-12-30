@@ -149,6 +149,9 @@ final class QuestActionCoordinator {
     if (!scopeProblem.isEmpty()) {
       return scopeProblem;
     }
+    if (QuestCollectionProgress.hasUnsupportedHitCondition(rule.complete())) {
+      return "GotHitBySpecificNpcs";
+    }
     return QuestCompletionSupport.unsupportedField(rule);
   }
 
