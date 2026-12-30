@@ -9,6 +9,11 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
@@ -35,10 +40,13 @@ public final class BaseStatusProgressionRegression {
         seedStockSchema(db);
         Session session = makeSession(CHAR_ID, "tester");
 
+        verifyCatalogTierIsolation(db, session);
         verifyIndependentDdlAndInsufficientRollback(db, session);
         verifyIncreaseClosedLoopAndCap(db, session, resourceRoot);
         verifyOverrideClosedLoopAndConflictGuard(db, session, resourceRoot);
         verifyChangeCooldownAndWhitelist(db, session);
+        verifyEquipmentTierBindingAndRejections(db, session);
+        verifyConcurrentIncreaseCap(db, session);
         verifyNonOwnerAndMalformedRejected(db, session);
         verifyNonEquipmentEquippedAndExpiredRejected(db, session);
         verifyMissingXmlFailClosed(db, session, tempRoot.resolve("EmptyResource"));
@@ -52,6 +60,136 @@ public final class BaseStatusProgressionRegression {
         System.setProperty("jfzr.resourceRoot", prevResourceRoot);
       }
     }
+  }
+
+  private static void verifyCatalogTierIsolation(Database db, Session session) throws Exception {
+    Map<String, Map<String, BaseStatusXmlCatalog.BaseStatusRule>> catalog =
+        BaseStatusXmlCatalog.loadBaseStatusRules(db);
+    Map<String, BaseStatusXmlCatalog.BaseStatusRule> lowTier = catalog.get("TIER_LOW");
+    Map<String, BaseStatusXmlCatalog.BaseStatusRule> highTier = catalog.get("TIER_HIGH");
+    check(lowTier != null && highTier != null, "Both TIER_LOW and TIER_HIGH must exist in catalog");
+    BaseStatusXmlCatalog.BaseStatusRule lowStr = lowTier.get("STR");
+    BaseStatusXmlCatalog.BaseStatusRule highStr = highTier.get("STR");
+    check(lowStr != null && highStr != null, "Both tiers must keep independent STR rules");
+    check(Math.abs(lowStr.initialValue() - 10.0f) < 0.001f && Math.abs(lowStr.maxValue() - 20.0f) < 0.001f,
+        "TIER_LOW STR must not be overwritten by TIER_HIGH: " + lowStr);
+    check(Math.abs(highStr.initialValue() - 100.0f) < 0.001f && Math.abs(highStr.maxValue() - 500.0f) < 0.001f,
+        "TIER_HIGH STR must retain (100,500): " + highStr);
+    check(!catalog.containsKey(""), "Blank outer Id must be rejected fail-closed");
+
+    Map<String, Object> lowInc =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 20));
+    check(asInt(lowInc.get("Result")) == 0, "TIER_LOW 0x3028 must succeed");
+    check(Math.abs(((Number) lowInc.get("Value")).floatValue() - 15.0f) < 0.001f,
+        "TIER_LOW first increase must be 15.0, got " + lowInc.get("Value"));
+
+    Map<String, Object> highInc =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 21));
+    check(asInt(highInc.get("Result")) == 0, "TIER_HIGH 0x3028 must succeed");
+    check(Math.abs(((Number) highInc.get("Value")).floatValue() - 150.0f) < 0.001f,
+        "TIER_HIGH first increase must be 150.0, got " + highInc.get("Value"));
+
+    exec(db, "DELETE FROM p12_base_status_state WHERE instance_id IN (5020, 5021)");
+    exec(db, "DELETE FROM equipment_instance_status WHERE instance_id IN (5020, 5021)");
+    exec(db, "UPDATE game_character SET gold = 50000 WHERE id = " + CHAR_ID);
+    exec(db, "UPDATE character_inventory SET stack_count = 5 WHERE id = 5002");
+  }
+
+  private static void verifyEquipmentTierBindingAndRejections(Database db, Session session)
+      throws Exception {
+    exec(db, "UPDATE game_character SET gold = 50000 WHERE id = " + CHAR_ID);
+    exec(db, "UPDATE character_inventory SET stack_count = 5 WHERE id = 5002");
+    exec(db, "UPDATE character_inventory SET stack_count = 3 WHERE id = 5003");
+    exec(db, "UPDATE character_inventory SET stack_count = 2 WHERE id = 5004");
+
+    assertTargetRejectedAllOps(db, session, 5022L, 0, 22, "Plain equipment with NULL BaseStatusId");
+    assertTargetRejectedAllOps(db, session, 5023L, 0, 23, "Plain equipment with blank BaseStatusId");
+
+    long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID);
+    long chgMatBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003");
+    long highStrStoneBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5025");
+    long highDexStoneBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5026");
+
+    Map<String, Object> crossTierChange =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 20, "DEX"));
+    check(asInt(crossTierChange.get("Result")) != 0,
+        "TIER_LOW 0xEF6B targeting TIER_HIGH-only DEX must fail-closed");
+
+    Map<String, Object> highValStone =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideSlotBody(0, 20, 1, 25));
+    check(asInt(highValStone.get("Result")) != 0,
+        "TIER_LOW 0x3161 with high-tier STR stone (min=100 > tier max=20) must fail-closed");
+
+    Map<String, Object> highStatStone =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideSlotBody(0, 20, 1, 26));
+    check(asInt(highStatStone.get("Result")) != 0,
+        "TIER_LOW 0x3161 with TIER_HIGH-only DEX stone must fail-closed");
+
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == goldBefore,
+        "Cross-tier rejections must not deduct gold");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003") == chgMatBefore,
+        "Cross-tier change rejection must not consume change material");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5025") == highStrStoneBefore,
+        "High-tier STR stone rejection must not consume stone");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5026") == highDexStoneBefore,
+        "High-tier DEX stone rejection must not consume stone");
+  }
+
+  private static void verifyConcurrentIncreaseCap(Database db, Session session) throws Exception {
+    exec(db, "UPDATE game_character SET gold = 50000 WHERE id = " + CHAR_ID);
+    exec(db, "UPDATE character_inventory SET stack_count = 10 WHERE id = 5002");
+
+    int threads = 8;
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    CountDownLatch ready = new CountDownLatch(threads);
+    CountDownLatch start = new CountDownLatch(1);
+    AtomicInteger okCount = new AtomicInteger();
+    AtomicInteger failCount = new AtomicInteger();
+    List<Future<?>> futures = new ArrayList<>();
+    try {
+      for (int i = 0; i < threads; i++) {
+        futures.add(
+            pool.submit(
+                () -> {
+                  ready.countDown();
+                  try {
+                    start.await();
+                  } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return;
+                  }
+                  Map<String, Object> reply =
+                      dispatchDecode(
+                          db,
+                          session,
+                          P12InventoryTransformService.OP_INCREASE_BASE_STATUS,
+                          increaseBody(0, 24));
+                  if (asInt(reply.get("Result")) == 0) {
+                    okCount.incrementAndGet();
+                  } else {
+                    failCount.incrementAndGet();
+                  }
+                }));
+      }
+      ready.await();
+      start.countDown();
+      for (Future<?> future : futures) {
+        future.get();
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+
+    check(okCount.get() == 2 && failCount.get() == threads - 2,
+        "Concurrent 0x3028 must allow exactly maxSteps=2 successes, got ok=" + okCount.get());
+    check(queryLong(db, "SELECT increase_steps FROM p12_base_status_state WHERE instance_id = 5024") == 2L,
+        "Concurrent 0x3028 must record increase_steps=2");
+    check(queryLong(db, "SELECT CAST(current_value AS INTEGER) FROM p12_base_status_state WHERE instance_id = 5024") == 20L,
+        "Concurrent 0x3028 final value must not exceed TIER_LOW maxValue=20");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == 48000L,
+        "Concurrent 0x3028 must deduct gold for exactly 2 successes");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5002") == 8L,
+        "Concurrent 0x3028 must deduct material for exactly 2 successes");
   }
 
   private static void verifyIndependentDdlAndInsufficientRollback(Database db, Session session)
@@ -306,9 +444,12 @@ public final class BaseStatusProgressionRegression {
         <?xml version="1.0" encoding="UTF-8"?>
         <allm>
           <item type="Apple::Sdb::BaseStatusOptionDetail">
-            <Id value="BASE_OPT_STR"/>
+            <Id value="BASE_OPT_MAIN"/>
             <Statuses>
               <item><Id value="STR"/><ValueRange value="(10,50)"/></item>
+              <item><Id value="AGI"/><ValueRange value="(12,60)"/></item>
+              <item><Id value="INT"/><ValueRange value="(12,60)"/></item>
+              <item><Id value="VIT"/><ValueRange value="(12,60)"/></item>
             </Statuses>
             <IncreaseStep value="5"/>
             <MaxValue value="50"/>
@@ -322,14 +463,29 @@ public final class BaseStatusProgressionRegression {
             <CooldownSeconds value="3600"/>
           </item>
           <item type="Apple::Sdb::BaseStatusOptionDetail">
-            <Id value="BASE_OPT_AGI"/>
+            <Id value="TIER_LOW"/>
             <Statuses>
-              <item><Id value="AGI"/><ValueRange value="(12,60)"/></item>
-              <item><Id value="INT"/><ValueRange value="(12,60)"/></item>
-              <item><Id value="VIT"/><ValueRange value="(12,60)"/></item>
+              <item><Id value="STR"/><ValueRange value="(10,20)"/></item>
             </Statuses>
-            <IncreaseStep value="4"/>
-            <MaxValue value="60"/>
+            <IncreaseStep value="5"/>
+            <MaxValue value="20"/>
+            <MaxSteps value="2"/>
+            <IncreaseGoldCost value="1000"/>
+            <IncreaseMaterialItemId value="MAT_BASE_UP"/>
+            <IncreaseMaterialCount value="1"/>
+            <ChangeGoldCost value="2000"/>
+            <ChangeMaterialItemId value="MAT_BASE_CHG"/>
+            <ChangeMaterialCount value="1"/>
+            <CooldownSeconds value="3600"/>
+          </item>
+          <item type="Apple::Sdb::BaseStatusOptionDetail">
+            <Id value="TIER_HIGH"/>
+            <Statuses>
+              <item><Id value="STR"/><ValueRange value="(100,500)"/></item>
+              <item><Id value="DEX"/><ValueRange value="(120,600)"/></item>
+            </Statuses>
+            <IncreaseStep value="50"/>
+            <MaxValue value="500"/>
             <MaxSteps value="3"/>
             <IncreaseGoldCost value="1000"/>
             <IncreaseMaterialItemId value="MAT_BASE_UP"/>
@@ -338,6 +494,14 @@ public final class BaseStatusProgressionRegression {
             <ChangeMaterialItemId value="MAT_BASE_CHG"/>
             <ChangeMaterialCount value="1"/>
             <CooldownSeconds value="3600"/>
+          </item>
+          <item type="Apple::Sdb::BaseStatusOptionDetail">
+            <Statuses>
+              <item><Id value="STR"/><ValueRange value="(999,9999)"/></item>
+            </Statuses>
+            <IncreaseStep value="100"/>
+            <MaxValue value="9999"/>
+            <MaxSteps value="1"/>
           </item>
         </allm>
         """;
@@ -360,6 +524,22 @@ public final class BaseStatusProgressionRegression {
             <StatusId value="VIT"/>
             <ValueRange value="(20,40)"/>
             <Value value="35"/>
+            <GoldCost value="1500"/>
+            <MaterialCount value="1"/>
+          </item>
+          <item type="Apple::Sdb::OverrideItemBaseStatusInfo">
+            <ItemId value="STONE_STR_HIGH"/>
+            <StatusId value="STR"/>
+            <ValueRange value="(100,200)"/>
+            <Value value="150"/>
+            <GoldCost value="1500"/>
+            <MaterialCount value="1"/>
+          </item>
+          <item type="Apple::Sdb::OverrideItemBaseStatusInfo">
+            <ItemId value="STONE_DEX_HIGH"/>
+            <StatusId value="DEX"/>
+            <ValueRange value="(120,300)"/>
+            <Value value="200"/>
             <GoldCost value="1500"/>
             <MaterialCount value="1"/>
           </item>
@@ -418,20 +598,32 @@ public final class BaseStatusProgressionRegression {
       st.execute("INSERT INTO game_character(id, gold, dia) VALUES (1001, 50000, 100)");
       st.execute("INSERT INTO game_character(id, gold, dia) VALUES (2002, 50000, 100)");
       st.execute(
-          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_MaxDurability) "
-              + "VALUES (1, 'WEAPON_TEST_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', '100')");
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (1, 'WEAPON_TEST_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'BASE_OPT_MAIN', '100')");
       st.execute(
           "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart) "
               + "VALUES (2, 'HP_Potion', 'CONSUME_TAB', '')");
       st.execute(
-          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_MaxDurability) "
-              + "VALUES (3, 'WEAPON_EQUIPPED_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', '100')");
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (3, 'WEAPON_EQUIPPED_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'BASE_OPT_MAIN', '100')");
       st.execute(
-          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_MaxDurability) "
-              + "VALUES (4, 'WEAPON_EXPIRED_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', '100')");
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (4, 'WEAPON_EXPIRED_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'BASE_OPT_MAIN', '100')");
       st.execute(
-          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_MaxDurability) "
-              + "VALUES (5, 'WEAPON_FUTURE_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', '100')");
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (5, 'WEAPON_FUTURE_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'BASE_OPT_MAIN', '100')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (6, 'WEAPON_TIER_LOW_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'TIER_LOW', '100')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (7, 'WEAPON_TIER_HIGH_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'TIER_HIGH', '100')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (8, 'WEAPON_NO_BASE_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', NULL, '100')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (9, 'WEAPON_EMPTY_BASE_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', '', '100')");
       st.execute("INSERT INTO item_detail(equip_id, item_def_id, item_level, grade) VALUES (1, 'WEAPON_TEST_01', 60, 'RARE')");
       st.execute(
           "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
@@ -452,6 +644,21 @@ public final class BaseStatusProgressionRegression {
           "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, expire_time, tab) "
               + "VALUES (5014, 1001, 4, 10014, 'WEAPON_FUTURE_01', 5, 1, 0, '2099-01-01 00:00:00', 0)");
       st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES (5020, 1001, 20, 10020, 'WEAPON_TIER_LOW_01', 6, 1, 0, 0)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES (5021, 1001, 21, 10021, 'WEAPON_TIER_HIGH_01', 7, 1, 0, 0)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES (5022, 1001, 22, 10022, 'WEAPON_NO_BASE_01', 8, 1, 0, 0)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES (5023, 1001, 23, 10023, 'WEAPON_EMPTY_BASE_01', 9, 1, 0, 0)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES (5024, 1001, 24, 10024, 'WEAPON_TIER_LOW_01', 6, 1, 0, 0)");
+      st.execute(
           "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
               + "VALUES (5002, 1001, 0, 10002, 'MAT_BASE_UP', 5, 0, 1)");
       st.execute(
@@ -463,6 +670,12 @@ public final class BaseStatusProgressionRegression {
       st.execute(
           "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
               + "VALUES (5005, 1001, 3, 10005, 'STONE_VIT_35', 1, 0, 1)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
+              + "VALUES (5025, 1001, 25, 10025, 'STONE_STR_HIGH', 2, 0, 1)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
+              + "VALUES (5026, 1001, 26, 10026, 'STONE_DEX_HIGH', 2, 0, 1)");
     }
   }
 

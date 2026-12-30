@@ -52,11 +52,11 @@ final class BaseStatusXmlCatalog {
       long goldCost,
       int materialCount) {}
 
-  private record CachedBaseRules(String stamp, Map<String, BaseStatusRule> rules) {}
+  private record CachedBaseRules(String stamp, Map<String, Map<String, BaseStatusRule>> rules) {}
 
   private record CachedOverrideRules(String stamp, Map<String, OverrideRule> rules) {}
 
-  static Map<String, BaseStatusRule> loadBaseStatusRules(Database database) {
+  static Map<String, Map<String, BaseStatusRule>> loadBaseStatusRules(Database database) {
     Path file =
         resolveXmlFile(database, "Item/BaseStatusOptionInfo.xml", "item/BaseStatusOptionInfo.xml");
     if (file == null) {
@@ -69,7 +69,7 @@ final class BaseStatusXmlCatalog {
       if (cached != null && cached.stamp().equals(stamp)) {
         return cached.rules();
       }
-      Map<String, BaseStatusRule> parsed = parseBaseStatusFile(file);
+      Map<String, Map<String, BaseStatusRule>> parsed = parseBaseStatusFile(file);
       BASE_CACHE.put(key, new CachedBaseRules(stamp, parsed));
       return parsed;
     } catch (Exception failure) {
@@ -154,24 +154,32 @@ final class BaseStatusXmlCatalog {
     return factory;
   }
 
-  private static Map<String, BaseStatusRule> parseBaseStatusFile(Path file) throws Exception {
-    Map<String, BaseStatusRule> rules = new LinkedHashMap<>();
+  private static Map<String, Map<String, BaseStatusRule>> parseBaseStatusFile(Path file)
+      throws Exception {
+    Map<String, Map<String, BaseStatusRule>> mutableGroups = new LinkedHashMap<>();
     try (InputStream input = Files.newInputStream(file)) {
       XMLStreamReader xml = secureFactory().createXMLStreamReader(input);
       try {
         while (xml.hasNext()) {
           if (xml.next() == XMLStreamReader.START_ELEMENT && "item".equals(xml.getLocalName())) {
-            readBaseStatusItem(xml, rules);
+            readBaseStatusItem(xml, mutableGroups);
           }
         }
       } finally {
         xml.close();
       }
     }
-    return Collections.unmodifiableMap(rules);
+    Map<String, Map<String, BaseStatusRule>> frozen = new LinkedHashMap<>();
+    for (Map.Entry<String, Map<String, BaseStatusRule>> entry : mutableGroups.entrySet()) {
+      if (!entry.getValue().isEmpty()) {
+        frozen.put(entry.getKey(), Collections.unmodifiableMap(entry.getValue()));
+      }
+    }
+    return Collections.unmodifiableMap(frozen);
   }
 
-  private static void readBaseStatusItem(XMLStreamReader xml, Map<String, BaseStatusRule> rules)
+  private static void readBaseStatusItem(
+      XMLStreamReader xml, Map<String, Map<String, BaseStatusRule>> groups)
       throws XMLStreamException {
     String type = xml.getAttributeValue(null, "type");
     if (type != null && !type.isBlank() && !"Apple::Sdb::BaseStatusOptionDetail".equals(type)) {
@@ -191,7 +199,7 @@ final class BaseStatusXmlCatalog {
         }
       }
     }
-    registerBaseRules(fields, statusRanges, rules);
+    registerBaseRules(fields, statusRanges, groups);
   }
 
   private static void readStatusEntries(XMLStreamReader xml, Map<String, float[]> statusRanges)
@@ -218,30 +226,50 @@ final class BaseStatusXmlCatalog {
         range = value;
       }
     }
-    if (id != null && !id.isBlank() && range != null) {
-      float[] bounds = parseRange(range);
-      if (bounds != null) {
-        statusRanges.put(id.trim(), bounds);
-      }
+    if (id == null || id.isBlank() || range == null) {
+      return;
     }
+    float[] bounds = parseRange(range);
+    String trimmedId = id.trim();
+    if (bounds == null) {
+      return;
+    }
+    if (statusRanges.containsKey(trimmedId)) {
+      LOG.warn("Duplicate statusId '{}' within BaseStatusOptionDetail; refusing overwrite", trimmedId);
+      return;
+    }
+    statusRanges.put(trimmedId, bounds);
   }
 
   private static void registerBaseRules(
       Map<String, String> fields,
       Map<String, float[]> statusRanges,
-      Map<String, BaseStatusRule> out) {
+      Map<String, Map<String, BaseStatusRule>> out) {
+    String groupId = firstField(fields, "", "Id");
+    if (groupId.isBlank()) {
+      LOG.warn("Ignoring BaseStatusOptionDetail without outer Id");
+      return;
+    }
     if (statusRanges.isEmpty()) {
-      String directId = firstField(fields, "", "Id", "StatusId", "BaseStatusId");
+      String directStatusId = firstField(fields, "", "StatusId", "BaseStatusId");
       float[] bounds = parseRange(firstField(fields, "", "ValueRange"));
-      if (!directId.isBlank() && bounds != null) {
-        statusRanges.put(directId, bounds);
+      if (!directStatusId.isBlank() && bounds != null) {
+        statusRanges.put(directStatusId, bounds);
       }
     }
+    Map<String, BaseStatusRule> tierRules = out.computeIfAbsent(groupId, ignored -> new LinkedHashMap<>());
     for (Map.Entry<String, float[]> entry : statusRanges.entrySet()) {
       BaseStatusRule rule = buildBaseRule(entry.getKey(), entry.getValue(), fields);
-      if (rule != null) {
-        out.put(rule.statusId(), rule);
+      if (rule == null) {
+        continue;
       }
+      if (tierRules.containsKey(rule.statusId())) {
+        LOG.warn(
+            "Duplicate base status rule conflict for group={} statusId={}; refusing overwrite",
+            groupId, rule.statusId());
+        continue;
+      }
+      tierRules.put(rule.statusId(), rule);
     }
   }
 
