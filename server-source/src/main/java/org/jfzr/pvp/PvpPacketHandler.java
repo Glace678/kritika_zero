@@ -8,6 +8,7 @@ import java.sql.PreparedStatement;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.RoleListBuilder;
@@ -30,7 +31,7 @@ final class PvpPacketHandler {
     if (handleMatchOps(dao, characterId, name, op, overrides)) {
       return;
     }
-    if (handleTournamentOps(dao, characterId, name, op, overrides)) {
+    if (handleTournamentOps(dao, characterId, name, op, packet, overrides)) {
       return;
     }
     handleChannelAndSiegeOps(dao, characterId, name, op, packet, overrides);
@@ -118,33 +119,138 @@ final class PvpPacketHandler {
   }
 
   private static boolean handleTournamentOps(
-      P12WaveStateDao dao, int characterId, String name, int op, Map<String, Object> overrides) {
-    if (op == PvpMatchService.OP_APPLY_TOURN || op == PvpMatchService.OP_JOIN_PRELIM
-        || op == PvpMatchService.OP_JOIN_FINALS_ROOM) {
-      upsertTournamentState(dao, characterId, name, "REGISTERED");
-      overrides.put("Result", 0);
+      P12WaveStateDao dao, int characterId, String name, int op, Packet packet,
+      Map<String, Object> overrides) {
+    int seasonId = PvpMatchService.DEFAULT_SEASON_ID;
+    if (handleTournamentWriteOps(dao, characterId, name, op, seasonId, overrides)) {
       return true;
     }
-    if (op == PvpMatchService.OP_CANCEL_APPLY_TOURN || op == PvpMatchService.OP_CANCEL_PRELIM
-        || op == PvpMatchService.OP_TOURN_UPDATE_CANCEL) {
-      upsertTournamentState(dao, characterId, name, "CANCELLED");
-      overrides.put("Result", 0);
+    return handleTournamentQueryOps(dao, characterId, op, packet, seasonId, overrides);
+  }
+
+  private static boolean handleTournamentWriteOps(
+      P12WaveStateDao dao, int characterId, String name, int op, int seasonId,
+      Map<String, Object> overrides) {
+    if (op == PvpMatchService.OP_APPLY_TOURN) {
+      boolean ok = PvpMatchService.applyTournament(dao, characterId, name, seasonId);
+      overrides.put("Result", ok ? 0 : 1);
+      return true;
+    }
+    if (op == PvpMatchService.OP_CANCEL_APPLY_TOURN) {
+      boolean ok = PvpMatchService.cancelApplyTournament(dao, characterId, seasonId);
+      overrides.put("Result", ok ? 0 : 1);
+      return true;
+    }
+    if (op == PvpMatchService.OP_JOIN_PRELIM) {
+      boolean ok = PvpMatchService.joinTournamentPrelim(dao, characterId, name, seasonId);
+      overrides.put("Result", ok ? 0 : 1);
+      return true;
+    }
+    if (op == PvpMatchService.OP_CANCEL_PRELIM) {
+      boolean ok = PvpMatchService.cancelTournamentPrelim(dao, characterId, seasonId);
+      overrides.put("Result", ok ? 0 : 1);
+      return true;
+    }
+    if (op == PvpMatchService.OP_TOURN_UPDATE_CANCEL) {
+      boolean ok = PvpMatchService.cancelTournamentUpdate(dao, characterId, seasonId);
+      overrides.put("Result", ok ? 0 : 1);
+      return true;
+    }
+    if (op == PvpMatchService.OP_JOIN_FINALS_ROOM) {
+      fillFinalsRoomJoin(
+          PvpMatchService.joinTournamentFinalsRoom(dao, characterId, name, seasonId),
+          name, overrides);
       return true;
     }
     if (op == PvpMatchService.OP_TOURN_PART_REWARD) {
-      boolean claimed = claimTournamentPartReward(dao, characterId);
+      boolean claimed = PvpMatchService.claimTournamentParticipationReward(dao, characterId, seasonId);
       overrides.put("Result", claimed ? 0 : 1);
       return true;
     }
-    if (op == PvpMatchService.OP_TOURN_PART_INFO || op == PvpMatchService.OP_TOURN_RANK_INFO
-        || op == PvpMatchService.OP_TOURN_RANK_LIST || op == PvpMatchService.OP_TOURN_FINALS_INFO
-        || op == PvpMatchService.OP_TOURN_MATCH_LIST || op == PvpMatchService.OP_TOURN_FINAL_IDS
-        || op == PvpMatchService.OP_TOURN_WINNER || op == PvpMatchService.OP_TOURN_FINALS_ROOM) {
-      overrides.put("TotalCount", 0L);
-      overrides.put("Result", 0);
+    return false;
+  }
+
+  private static boolean handleTournamentQueryOps(
+      P12WaveStateDao dao, int characterId, int op, Packet packet, int seasonId,
+      Map<String, Object> overrides) {
+    if (op == PvpMatchService.OP_TOURN_PART_INFO) {
+      PvpMatchViews.fillTournamentParticipation(dao, seasonId, characterId, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_TOURN_RANK_INFO) {
+      PvpMatchViews.fillTournamentRankingInfo(dao, seasonId, characterId, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_TOURN_RANK_LIST) {
+      int listType = packet != null && packet.bodyLength() >= 4
+          ? (int) new PacketReader(packet.body()).u32() : 0;
+      PvpMatchViews.fillTournamentRankingList(dao, seasonId, listType, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_TOURN_FINALS_INFO) {
+      PvpMatchViews.fillTournamentFinalsInfo(dao, seasonId, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_TOURN_MATCH_LIST) {
+      PvpMatchViews.fillTournamentMatchList(dao, seasonId, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_TOURN_FINALS_ROOM) {
+      PvpMatchViews.fillTournamentFinalsRoomInfo(dao, seasonId, characterId, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_TOURN_FINAL_IDS) {
+      PvpMatchViews.fillTournamentFinalPlayerIds(dao, seasonId, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_TOURN_WINNER) {
+      PvpMatchViews.fillTournamentWinner(dao, seasonId, overrides);
       return true;
     }
     return false;
+  }
+
+  private static void fillFinalsRoomJoin(
+      PvpMatchService.FinalsRoomJoinResult join, String name, Map<String, Object> overrides) {
+    if (!join.admitted() || join.room() == null) {
+      overrides.put("Result", 1);
+      overrides.put("RoomSerial", 0);
+      overrides.put("RoomNumber", 0L);
+      overrides.put("IsCreate", false);
+      return;
+    }
+    PvpMatchStore.RoomSnapshot room = join.room();
+    overrides.put("Result", 0);
+    overrides.put("RoomSerial", room.roomSerial());
+    overrides.put("RoomNumber", (long) room.roomSerial());
+    overrides.put("RoomName", room.roomName());
+    overrides.put("IsSecret", false);
+    overrides.put("IsPlaying", room.playing());
+    overrides.put("RequestEntry", false);
+    overrides.put("RedTeamScore", (long) room.redScore());
+    overrides.put("BlueTeamScore", (long) room.blueScore());
+    overrides.put("BattleType", room.battleType());
+    overrides.put("FightEndScore", (long) room.fightEndScore());
+    overrides.put("RoomMaxPlayerCount", (long) room.maxPlayers());
+    overrides.put("RoomMaxTeamPlayerCount", (long) Math.max(1, room.maxPlayers() / 2));
+    overrides.put("JoinPlayerCount", (long) room.members().size());
+    overrides.put("TotalPlayerCount", (long) room.members().size());
+    overrides.put("IsRankGame", room.ranked());
+    overrides.put("RankLimitLow", 0L);
+    overrides.put("RankLimitHigh", 0L);
+    overrides.put("MapId", room.mapId());
+    overrides.put("RealMapId", room.mapId());
+    overrides.put("PlayerList", PvpMatchViews.encodeRoomMembers(room.members()));
+    overrides.put("PlayerId", name == null ? "" : name);
+    overrides.put("WinCount", (long) Math.max(join.redWins(), join.blueWins()));
+    overrides.put("Type", 0);
+    overrides.put("StaticEntryList", ContainerPayload.mapOf(List.of()));
+    overrides.put("TimeAttackSeconds", 0L);
+    overrides.put("RedTeamTournamentWinCount", (long) join.redWins());
+    overrides.put("BlueTeamTournamentWinCount", (long) join.blueWins());
+    overrides.put("GuildSiegeZoneIndex", 0L);
+    overrides.put("GuildSiegePvpType", 0);
+    overrides.put("IsCreate", join.created());
   }
 
   private static void handleChannelAndSiegeOps(
@@ -260,37 +366,6 @@ final class PvpPacketHandler {
       PvpMatchService.recordResult(
           conn, room, meta.ranked(), winner, loserId, false, System.currentTimeMillis());
       return true;
-    });
-  }
-
-  private static boolean claimTournamentPartReward(P12WaveStateDao dao, int characterId) {
-    boolean eligible = dao.runAtomic(true, conn -> {
-      PvpMatchService.ensureSchema(conn);
-      return PvpMatchStore.hasTournamentOrRankedEntry(
-          conn, characterId, PvpMatchService.DEFAULT_SEASON_ID);
-    });
-    if (!eligible) {
-      return false;
-    }
-    return PvpMatchService.claimSeasonReward(
-        dao, characterId, PvpMatchService.DEFAULT_SEASON_ID).claimed();
-  }
-
-  private static void upsertTournamentState(
-      P12WaveStateDao dao, int characterId, String name, String state) {
-    dao.runAtomic(true, conn -> {
-      PvpMatchService.ensureSchema(conn);
-      String sql = "INSERT INTO pvp_tournament_entry(season_id,character_id,player_name,state,updated_at) "
-          + "VALUES(?,?,?,?,?) ON CONFLICT(season_id,character_id) DO UPDATE SET state=excluded.state,updated_at=excluded.updated_at";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, PvpMatchService.DEFAULT_SEASON_ID);
-        ps.setInt(2, characterId);
-        ps.setString(3, name == null ? "" : name);
-        ps.setString(4, state);
-        ps.setLong(5, System.currentTimeMillis());
-        ps.executeUpdate();
-      }
-      return null;
     });
   }
 
