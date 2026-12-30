@@ -114,18 +114,33 @@ final class RoomSql {
   }
 
   void requireFree(int character) throws SQLException {
+    purgeDeletedOwnerRoomForCharacter(character);
     String sql = "SELECT count(*) FROM p14_auto_seat WHERE character_id=?";
     require(scalar(sql, character) == 0, "already seated");
   }
 
   Room current(CommunityIdentity player) throws SQLException {
+    purgeDeletedOwnerRoomForCharacter(player.characterId());
     String sql = "SELECT room_id FROM p14_auto_seat WHERE character_id=? AND account_id=?";
     Room room = room(scalar(sql, player.characterId(), player.accountId()));
     room.member(player);
     return room;
   }
 
+  Room findCurrent(CommunityIdentity player) throws SQLException {
+    purgeDeletedOwnerRoomForCharacter(player.characterId());
+    String sql = "SELECT room_id FROM p14_auto_seat WHERE character_id=? AND account_id=?";
+    List<Integer> roomIds = read(sql, rows -> rows.getInt(1), player.characterId(), player.accountId());
+    if (roomIds.isEmpty()) {
+      return null;
+    }
+    Room room = room(roomIds.getFirst());
+    room.member(player);
+    return room;
+  }
+
   Room room(int number) throws SQLException {
+    purgeDeletedOwnerRoom(number);
     purgeDeletedGuests(number);
     String members = """
         SELECT s.character_id,s.account_id,ch.name,ch.level,s.state,s.seat FROM p14_auto_seat s
@@ -140,6 +155,38 @@ final class RoomSql {
         rows.getInt(3), seats), number, seats.getFirst().character);
     require(rooms.size() == 1, "room identity mismatch");
     return rooms.getFirst();
+  }
+
+  boolean purgeDeletedOwnerRoomForCharacter(int characterId) throws SQLException {
+    List<Integer> roomIds = read(
+        "SELECT room_id FROM p14_auto_seat WHERE character_id=?",
+        rows -> rows.getInt(1), characterId);
+    if (roomIds.isEmpty()) {
+      return false;
+    }
+    return purgeDeletedOwnerRoom(roomIds.getFirst());
+  }
+
+  boolean purgeDeletedOwnerRoom(int roomId) throws SQLException {
+    String checkSql = """
+        SELECT r.stage_id
+        FROM p14_auto_room r
+        LEFT JOIN game_character ch ON ch.id = r.owner_id
+        WHERE r.id = ? AND (ch.id IS NULL OR ch.delete_at IS NOT NULL)
+        """;
+    List<String> deadStages = read(checkSql, rows -> rows.getString(1), roomId);
+    if (deadStages.isEmpty()) {
+      return false;
+    }
+    String stageId = deadStages.getFirst();
+    List<Integer> seats = read(
+        "SELECT character_id FROM p14_auto_seat WHERE room_id=?",
+        rows -> rows.getInt(1), roomId);
+    for (int seatCharId : seats) {
+      project(seatCharId, stageId, "LEFT");
+    }
+    update("DELETE FROM p14_auto_room WHERE id=?", roomId);
+    return true;
   }
 
   private void purgeDeletedGuests(int roomId) throws SQLException {
@@ -166,6 +213,8 @@ final class RoomSql {
 
   record Receipt(int rounds, int ownerId, int winnerId, int winnerGold, int loserGold) {}
 
+  record PendingReceipt(int characterId, int battleId, int roomId, boolean owner) {}
+
   private static final int BASE_RATING = 1000;
   private static final long GOLD_COOLDOWN_MS = 60_000L;
   private static final int DAILY_GOLD_MATCH_LIMIT = 10;
@@ -187,7 +236,53 @@ final class RoomSql {
               + "owner_rating_delta INTEGER NOT NULL, guest_rating_delta INTEGER NOT NULL,"
               + "winner_reward_gold INTEGER NOT NULL, loser_reward_gold INTEGER NOT NULL,"
               + "settled_at INTEGER NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p14_auto_pending_receipt ("
+              + "character_id INTEGER PRIMARY KEY, battle_id INTEGER NOT NULL,"
+              + "room_id INTEGER NOT NULL, is_owner INTEGER NOT NULL, created_at INTEGER NOT NULL)");
     }
+  }
+
+  private boolean hasTable(String tableName) throws SQLException {
+    return !read("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        rs -> rs.getInt(1), tableName).isEmpty();
+  }
+
+  void savePendingReceipt(int characterId, int battleId, int roomId, boolean owner, long now)
+      throws SQLException {
+    ensureBattleSchema(connection);
+    String sql = """
+        INSERT INTO p14_auto_pending_receipt(character_id,battle_id,room_id,is_owner,created_at)
+        VALUES(?,?,?,?,?)
+        ON CONFLICT(character_id) DO UPDATE SET
+          battle_id=excluded.battle_id,
+          room_id=excluded.room_id,
+          is_owner=excluded.is_owner,
+          created_at=excluded.created_at
+        """;
+    update(sql, characterId, battleId, roomId, owner ? 1 : 0, now);
+  }
+
+  PendingReceipt findPendingReceipt(int characterId) throws SQLException {
+    if (!hasTable("p14_auto_pending_receipt")) {
+      return null;
+    }
+    String sql = "SELECT battle_id,room_id,is_owner FROM p14_auto_pending_receipt WHERE character_id=?";
+    List<PendingReceipt> rows = read(sql,
+        rs -> new PendingReceipt(characterId, rs.getInt(1), rs.getInt(2), rs.getInt(3) != 0),
+        characterId);
+    return rows.isEmpty() ? null : rows.getFirst();
+  }
+
+  boolean hasPendingReceipt(int characterId) throws SQLException {
+    return findPendingReceipt(characterId) != null;
+  }
+
+  void deletePendingReceipt(int characterId) throws SQLException {
+    if (!hasTable("p14_auto_pending_receipt")) {
+      return;
+    }
+    update("DELETE FROM p14_auto_pending_receipt WHERE character_id=?", characterId);
   }
 
   static int loadRating(Connection conn, int characterId) throws SQLException {

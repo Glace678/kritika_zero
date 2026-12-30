@@ -188,7 +188,15 @@ public final class P12ProgressionMiscService {
     try {
       Packet decoded = SocialBody.businessPacket(clientSession, packet);
       // 兼容旧诊断查询；所有可变状态与判定只读取当前 DAO 的事务快照。
-      AUTOBATTLE_STATE.putAll(AutoBattleRooms.apply(stateDao, characterId, clientSession, decoded, overrides));
+      Map<Integer, String> changes =
+          AutoBattleRooms.apply(stateDao, characterId, clientSession, decoded, overrides);
+      for (Map.Entry<Integer, String> entry : changes.entrySet()) {
+        if ("LEFT".equals(entry.getValue())) {
+          clearAutoBattleState(entry.getKey());
+        } else {
+          AUTOBATTLE_STATE.put(entry.getKey(), entry.getValue());
+        }
+      }
     } catch (BusinessRejectionException rejected) {
       SocialBody.reject(packet, overrides);
     }
