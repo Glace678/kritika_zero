@@ -66,7 +66,7 @@ public final class BattlePassRoyalAndReturnRegression {
       st.execute(
           "INSERT OR IGNORE INTO ItemInfo VALUES("
               + "1,'Event_Bind_EnhanceStone','MATERIAL_TAB',999,999,'NORMAL',0,'','1','','','')");
-      for (int id = 101; id <= 109; id++) {
+      for (int id = 101; id <= 115; id++) {
         st.execute(
             "INSERT INTO account(id,login,cash_point) VALUES(" + id + ",'bp_user_" + id + "',2000)");
         st.execute(
@@ -108,6 +108,10 @@ public final class BattlePassRoyalAndReturnRegression {
     testExpireReturnDueTransitionAndIdempotency();
     testExpireReturnMalformedAndMismatchRejected();
     testEmptyProbeNoSideEffects();
+    testExpiredOrDepletedEntitlementBlocksPaidClaim();
+    testExpiredEntitlementBlocksPreferenceFallback();
+    testRoyalNotUnlockedBlocksPaidClaim();
+    testRoyalActivationBindsActiveSeasonAndRejectsNoActiveSeason();
   }
 
   private void testUnpaidRoyalRejected() throws Exception {
@@ -417,6 +421,181 @@ public final class BattlePassRoyalAndReturnRegression {
     check(
         countRows("SELECT count(*) FROM p12_progression_state WHERE character_id=108") == 0,
         "empty probe writes zero progression_state rows");
+  }
+
+  private void testExpiredOrDepletedEntitlementBlocksPaidClaim() throws Exception {
+    long now = System.currentTimeMillis();
+    Session expiredUser = offlineSession(110, 1010);
+    dao.grantEntitlement(110, "battle_pass:4001", 1, now + 3_600_000L);
+    Map<String, Object> royalReply = decodeSingleReply(expiredUser, OP_ROYAL, EMPTY);
+    check(intVal(royalReply, "Result") == 0, "timed entitlement activates royal before expiry");
+    BattlePassRewardService.advanceProgress(dao, 110, BattlePassRewardService.DEFAULT_SEASON, 5);
+    execUpdate(
+        "UPDATE p12_cashshop_entitlement SET expires_at=? "
+            + "WHERE character_id=110 AND product_key='battle_pass:4001'",
+        now - 60_000L);
+
+    long goldBefore = queryGold(110);
+    byte[] paidReq = new PacketWriter().u32(2).u32(5).toByteArray();
+    Map<String, Object> expiredPaid = invokeDirect(expiredUser, 110, OP_REWARD, paidReq);
+    check(
+        intVal(expiredPaid, "Result") == BattlePassRewardService.RESULT_GRADE_LOCKED
+            && Boolean.FALSE.equals(expiredPaid.get("RewardGranted")),
+        "expired entitlement blocks 0x9ECF grade=2 with RESULT_GRADE_LOCKED");
+    check(queryGold(110) == goldBefore, "expired entitlement leaves gold unchanged");
+    check(
+        countRows(
+                "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+                    + "WHERE character_id=110")
+            == 0,
+        "expired entitlement leaves inventory unchanged");
+    check(
+        countRows(
+                "SELECT count(*) FROM progression_reward_claim "
+                    + "WHERE character_id=110 AND reward_key='S1_g2_s5'")
+            == 0,
+        "expired entitlement writes no progression_reward_claim row");
+
+    byte[] freeReq = new PacketWriter().u32(1).u32(1).toByteArray();
+    Map<String, Object> freeAfterExpiry = invokeDirect(expiredUser, 110, OP_REWARD, freeReq);
+    check(
+        intVal(freeAfterExpiry, "Result") == 0
+            && Boolean.TRUE.equals(freeAfterExpiry.get("RewardGranted")),
+        "expired entitlement still allows free grade=1 claim");
+    check(queryGold(110) > goldBefore, "free grade=1 after expiry credits gold");
+
+    Session depletedUser = offlineSession(111, 1011);
+    dao.grantEntitlement(111, "battle_pass:4002", 1, 0L);
+    Map<String, Object> depletedRoyal = decodeSingleReply(depletedUser, OP_ROYAL, EMPTY);
+    check(intVal(depletedRoyal, "Result") == 0, "entitlement activates royal before quantity=0");
+    BattlePassRewardService.advanceProgress(dao, 111, BattlePassRewardService.DEFAULT_SEASON, 5);
+    execUpdate(
+        "UPDATE p12_cashshop_entitlement SET quantity=0 "
+            + "WHERE character_id=111 AND product_key='battle_pass:4002'",
+        null);
+    long gold111Before = queryGold(111);
+    Map<String, Object> depletedPaid = invokeDirect(depletedUser, 111, OP_REWARD, paidReq);
+    check(
+        intVal(depletedPaid, "Result") == BattlePassRewardService.RESULT_GRADE_LOCKED
+            && Boolean.FALSE.equals(depletedPaid.get("RewardGranted")),
+        "quantity=0 entitlement blocks 0x9ECF grade=2 with RESULT_GRADE_LOCKED");
+    check(queryGold(111) == gold111Before, "quantity=0 entitlement leaves gold unchanged");
+    check(
+        countRows(
+                "SELECT count(*) FROM progression_reward_claim "
+                    + "WHERE character_id=111 AND reward_key='S1_g2_s5'")
+            == 0,
+        "quantity=0 entitlement writes no progression_reward_claim row");
+  }
+
+  private void testExpiredEntitlementBlocksPreferenceFallback() throws Exception {
+    Session user = offlineSession(112, 1012);
+    dao.grantEntitlement(112, "battle_pass:4003", 1, System.currentTimeMillis() - 60_000L);
+    dao.putPreference(112, "battle_pass_purchased", "true");
+    Map<String, Object> reply = decodeSingleReply(user, OP_ROYAL, EMPTY);
+    check(
+        intVal(reply, "Result") == 1,
+        "expired entitlement must not fall back to battle_pass_purchased preference");
+    check(longVal(reply, "RoyalPlayerSerial") == 0L, "blocked fallback RoyalPlayerSerial=0");
+    check(
+        countRows(
+                "SELECT count(*) FROM p12_progression_state "
+                    + "WHERE character_id=112 AND state_key='battle_pass_royal'")
+            == 0,
+        "blocked fallback writes no battle_pass_royal row");
+    check(
+        countRows("SELECT count(*) FROM battle_pass_progress WHERE character_id=112") == 0,
+        "blocked fallback writes no battle_pass_progress row");
+  }
+
+  private void testRoyalNotUnlockedBlocksPaidClaim() throws Exception {
+    Session user = offlineSession(113, 1013);
+    BattlePassRewardService.unlockGrade(dao, 113, BattlePassRewardService.DEFAULT_SEASON, 2, false);
+    BattlePassRewardService.advanceProgress(dao, 113, BattlePassRewardService.DEFAULT_SEASON, 5);
+    long goldBefore = queryGold(113);
+    byte[] paidReq = new PacketWriter().u32(2).u32(5).toByteArray();
+    Map<String, Object> claim = invokeDirect(user, 113, OP_REWARD, paidReq);
+    check(
+        intVal(claim, "Result") == BattlePassRewardService.RESULT_GRADE_LOCKED
+            && Boolean.FALSE.equals(claim.get("RewardGranted")),
+        "royal_unlocked=0 blocks 0x9ECF grade=2 with RESULT_GRADE_LOCKED");
+    check(queryGold(113) == goldBefore, "royal_unlocked=0 leaves gold unchanged");
+    check(
+        countRows(
+                "SELECT count(*) FROM progression_reward_claim "
+                    + "WHERE character_id=113 AND reward_key='S1_g2_s5'")
+            == 0,
+        "royal_unlocked=0 writes no progression_reward_claim row");
+  }
+
+  private void testRoyalActivationBindsActiveSeasonAndRejectsNoActiveSeason() throws Exception {
+    BattlePassRewardService.configureSeason(dao, "S1", false, 100, 2);
+    BattlePassRewardService.configureSeason(dao, "S2", true, 100, 2);
+
+    Session season2User = offlineSession(114, 1014);
+    dao.grantEntitlement(114, "battle_pass:5001", 1, 0L);
+    Map<String, Object> s2Royal = decodeSingleReply(season2User, OP_ROYAL, EMPTY);
+    check(intVal(s2Royal, "Result") == 0, "0xF250 succeeds when S2 is active");
+    check(longVal(s2Royal, "RoyalPlayerSerial") == 1014L, "S2 0xF250 RoyalPlayerSerial");
+    check(
+        countRows(
+                "SELECT royal_unlocked FROM battle_pass_progress "
+                    + "WHERE character_id=114 AND season_id='S2'")
+            == 1,
+        "0xF250 writes royal_unlocked=1 for active season S2");
+    check(
+        countRows(
+                "SELECT max_unlocked_grade FROM battle_pass_progress "
+                    + "WHERE character_id=114 AND season_id='S2'")
+            == BattlePassRewardService.PAID_GRADE,
+        "0xF250 writes max_unlocked_grade=2 for active season S2");
+    check(
+        countRows(
+                "SELECT count(*) FROM battle_pass_progress "
+                    + "WHERE character_id=114 AND season_id='S1'")
+            == 0,
+        "0xF250 must not write inactive season S1");
+
+    BattlePassRewardService.advanceProgress(dao, 114, "S2", 5);
+    long gold114Before = queryGold(114);
+    byte[] paidReq = new PacketWriter().u32(2).u32(5).toByteArray();
+    Map<String, Object> s2Claim = invokeDirect(season2User, 114, OP_REWARD, paidReq);
+    check(
+        intVal(s2Claim, "Result") == 0 && Boolean.TRUE.equals(s2Claim.get("RewardGranted")),
+        "0x9ECF grade=2 succeeds on active season S2");
+    check(queryGold(114) > gold114Before, "S2 paid claim credits gold");
+    check(
+        countRows(
+                "SELECT count(*) FROM progression_reward_claim "
+                    + "WHERE character_id=114 AND reward_key='S2_g2_s5'")
+            == 1,
+        "S2 paid claim records S2_g2_s5");
+
+    BattlePassRewardService.configureSeason(dao, "S2", false, 100, 2);
+    Session noSeasonUser = offlineSession(115, 1015);
+    dao.grantEntitlement(115, "battle_pass:5002", 1, 0L);
+    Map<String, Object> inactiveReply = decodeSingleReply(noSeasonUser, OP_ROYAL, EMPTY);
+    check(intVal(inactiveReply, "Result") == 1, "0xF250 rejected when no season is active");
+    check(longVal(inactiveReply, "RoyalPlayerSerial") == 0L, "inactive season RoyalPlayerSerial=0");
+    check(
+        countRows(
+                "SELECT count(*) FROM p12_progression_state "
+                    + "WHERE character_id=115 AND state_key='battle_pass_royal'")
+            == 0,
+        "inactive season writes no battle_pass_royal row");
+    check(
+        countRows("SELECT count(*) FROM battle_pass_progress WHERE character_id=115") == 0,
+        "inactive season writes no battle_pass_progress row");
+  }
+
+  private void execUpdate(String sql, Long longParam) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      if (longParam != null) {
+        ps.setLong(1, longParam);
+      }
+      ps.executeUpdate();
+    }
   }
 
   private Session offlineSession(int characterId, int serial) {

@@ -181,6 +181,10 @@ public final class BattlePassRewardService {
     if (grade > season.maxGrade() || grade > progress.maxUnlockedGrade()) {
       return new ClaimOutcome(RESULT_GRADE_LOCKED, null);
     }
+    if (grade >= PAID_GRADE
+        && !hasPaidClaimAccess(conn, characterId, progress, System.currentTimeMillis())) {
+      return new ClaimOutcome(RESULT_GRADE_LOCKED, null);
+    }
     if (step > season.maxStep() || step > progress.unlockedStep()) {
       return new ClaimOutcome(RESULT_STEP_LOCKED, null);
     }
@@ -202,7 +206,41 @@ public final class BattlePassRewardService {
     }
   }
 
+  static String resolveActiveSeasonId(Connection conn) throws SQLException {
+    SeasonConfig season = resolveActiveSeason(conn);
+    return season == null ? null : season.seasonId();
+  }
+
+  private static boolean hasPaidClaimAccess(
+      Connection conn, int characterId, ProgressRow progress, long nowMillis) throws SQLException {
+    if (!progress.royalUnlocked()) {
+      return false;
+    }
+    if (!TradeModels.tableExists(conn, "p12_cashshop_entitlement")) {
+      return true;
+    }
+    String sql =
+        "SELECT COUNT(*), "
+            + "COALESCE(SUM(CASE WHEN quantity > 0 AND (expires_at = 0 OR expires_at > ?) "
+            + "THEN 1 ELSE 0 END), 0) "
+            + "FROM p12_cashshop_entitlement "
+            + "WHERE character_id = ? AND product_key LIKE 'battle_pass:%'";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, nowMillis);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next() || rs.getInt(1) == 0) {
+          return true;
+        }
+        return rs.getInt(2) > 0;
+      }
+    }
+  }
+
   private static SeasonConfig resolveActiveSeason(Connection conn) throws SQLException {
+    if (!TradeModels.tableExists(conn, "battle_pass_season")) {
+      return new SeasonConfig(DEFAULT_SEASON, MAX_STEP, MAX_GRADE);
+    }
     try (PreparedStatement countStmt = conn.prepareStatement("SELECT COUNT(*) FROM battle_pass_season");
         ResultSet countRs = countStmt.executeQuery()) {
       if (countRs.next() && countRs.getInt(1) == 0) {
