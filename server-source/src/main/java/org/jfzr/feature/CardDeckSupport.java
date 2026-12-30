@@ -22,6 +22,7 @@ import org.jfzr.data.Database;
 public final class CardDeckSupport {
   public static final int MAX_DECK_SLOTS = 5;
   public static final int MAX_CARD_LEVEL = 15;
+  private static final String REV_TRIGGER_PREFIX = "p9_rev_card_deck_summary_";
 
   public enum BattleOutcome {
     WIN,
@@ -62,6 +63,42 @@ public final class CardDeckSupport {
             + "stat_value REAL NOT NULL,"
             + "is_static_stat INTEGER NOT NULL DEFAULT 0 CHECK(is_static_stat IN (0,1)),"
             + "PRIMARY KEY(account_id,stat_key))");
+    ensureRevisionTriggers(connection);
+  }
+
+  private static void ensureRevisionTriggers(Connection connection) throws SQLException {
+    if (!tableExists(connection, "p3_status_revision")
+        || !tableExists(connection, "game_character")) {
+      return;
+    }
+    for (String operation : List.of("INSERT", "UPDATE", "DELETE")) {
+      String subject = "DELETE".equals(operation) ? "OLD" : "NEW";
+      exec(
+          connection,
+          "CREATE TRIGGER IF NOT EXISTS "
+              + REV_TRIGGER_PREFIX
+              + operation
+              + " AFTER "
+              + operation
+              + " ON p9_card_deck_summary BEGIN "
+              + "INSERT INTO p3_status_revision(character_id,revision) "
+              + "SELECT ch.id,1 FROM game_character ch WHERE ch.account_id="
+              + subject
+              + ".account_id "
+              + "ON CONFLICT(character_id) DO UPDATE SET revision=revision+1; END");
+    }
+  }
+
+  private static boolean triggerExists(Connection connection, String triggerName)
+      throws SQLException {
+    try (PreparedStatement ps =
+        connection.prepareStatement(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=? LIMIT 1")) {
+      ps.setString(1, triggerName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
   }
 
   static boolean tableExists(Connection connection, String tableName) throws SQLException {
@@ -232,6 +269,22 @@ public final class CardDeckSupport {
     for (var entry : passiveTotals.entrySet()) {
       writeMetric(connection, accountId, entry.getKey(), entry.getValue(), 1);
     }
+    bumpStatusRevisionIfNoTrigger(connection, accountId);
+  }
+
+  private static void bumpStatusRevisionIfNoTrigger(Connection connection, long accountId)
+      throws SQLException {
+    if (!tableExists(connection, "p3_status_revision")
+        || !tableExists(connection, "game_character")
+        || triggerExists(connection, REV_TRIGGER_PREFIX + "INSERT")) {
+      return;
+    }
+    exec(
+        connection,
+        "INSERT INTO p3_status_revision(character_id,revision) "
+            + "SELECT ch.id,1 FROM game_character ch WHERE ch.account_id=? "
+            + "ON CONFLICT(character_id) DO UPDATE SET revision=revision+1",
+        accountId);
   }
 
   private static void mergeFinite(Map<String, Double> target, Map<String, Double> delta) {

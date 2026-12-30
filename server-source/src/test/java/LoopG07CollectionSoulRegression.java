@@ -19,6 +19,7 @@ import org.jfzr.feature.CollectionPassiveService;
 import org.jfzr.feature.CollectionPassiveService.Category;
 import org.jfzr.feature.EquipmentCollectionSupport;
 import org.jfzr.feature.EquipmentCollectionSupport.MilestoneRule;
+import org.jfzr.feature.Phase3Gear;
 import org.jfzr.feature.Phase9Endgame;
 import org.jfzr.feature.Phase9GameplayRouter;
 import org.jfzr.feature.Phase9WireCardCollection;
@@ -107,6 +108,7 @@ public final class LoopG07CollectionSoulRegression {
         testCardCollectionAndDeck(db, resRoot.toString());
         testEquipmentCollectionsAndMilestones(db, resRoot.toString());
         testPassiveCacheAndInvalidation(db, resRoot.toString());
+        testCardDeckStatusRevisionAndGearInvalidation(db, resRoot.toString());
         testSoulSlotBackfillEnhanceAndSynthesis(db, resRoot.toString());
         testSoulInventoryCapacitySlotsAndRollback(db, resRoot.toString());
       }
@@ -466,6 +468,84 @@ public final class LoopG07CollectionSoulRegression {
 
     // Clean up synthetic deck summary rows so downstream tests see clean state
     execSql(db, "DELETE FROM p9_card_deck_summary WHERE account_id=1 AND is_static_stat=1");
+  }
+
+  private static void testCardDeckStatusRevisionAndGearInvalidation(Database db, String root)
+      throws Exception {
+    execSql(
+        db,
+        "CREATE TABLE IF NOT EXISTS account_vip"
+            + " (account_id INTEGER PRIMARY KEY, vip_point INTEGER NOT NULL DEFAULT 0,"
+            + " membership_expire TEXT)");
+    execSql(db, "INSERT OR REPLACE INTO p3_status_revision VALUES (101, 10), (102, 5), (103, 20)");
+    Phase3Gear.Revision r101Before = Phase3Gear.revision(db, 101L);
+    Phase3Gear.Revision r102Before = Phase3Gear.revision(db, 102L);
+    Phase3Gear.Revision r103Before = Phase3Gear.revision(db, 103L);
+    check(
+        r101Before.sequence() == 10 && r102Before.sequence() == 5 && r103Before.sequence() == 20,
+        "baseline Phase3Gear revisions loaded");
+
+    // Equip card: triggers installed in ensureSchema and all characters on account 1 advance
+    Phase9WireCardCollection.equipDeckSlot(db, 1L, 0, "Card_Alpha", root, 3000L);
+    Phase3Gear.Revision r101Equipped = Phase3Gear.revision(db, 101L);
+    Phase3Gear.Revision r102Equipped = Phase3Gear.revision(db, 102L);
+    Phase3Gear.Revision r103Equipped = Phase3Gear.revision(db, 103L);
+    check(
+        r101Equipped.sequence() > r101Before.sequence()
+            && r103Equipped.sequence() > r103Before.sequence()
+            && !r101Equipped.equals(r101Before)
+            && !r103Equipped.equals(r103Before),
+        "equipDeckSlot advances p3_status_revision and Phase3Gear.revision for all account characters");
+    check(
+        r102Equipped.equals(r102Before),
+        "equipDeckSlot does not mutate other account character revision");
+    check(
+        Double.valueOf(37.0).equals(CollectionPassiveService.bonuses(db, root, 101L).get("AttackPower"))
+            && Double.valueOf(37.0)
+                .equals(CollectionPassiveService.bonuses(db, root, 103L).get("AttackPower")),
+        "equipped card static bonus visible for all characters on account");
+
+    // Unequip card: revision advances again and static passive bonus no longer remains
+    Phase9WireCardCollection.unequipDeckSlot(db, 1L, 0, root);
+    Phase3Gear.Revision r101Unequipped = Phase3Gear.revision(db, 101L);
+    Phase3Gear.Revision r103Unequipped = Phase3Gear.revision(db, 103L);
+    check(
+        r101Unequipped.sequence() > r101Equipped.sequence()
+            && r103Unequipped.sequence() > r103Equipped.sequence()
+            && !r101Unequipped.equals(r101Equipped)
+            && !r103Unequipped.equals(r103Equipped),
+        "unequipDeckSlot advances p3_status_revision and Phase3Gear.revision for all account characters");
+    check(
+        Double.valueOf(25.0).equals(CollectionPassiveService.bonuses(db, root, 101L).get("AttackPower"))
+            && Double.valueOf(25.0)
+                .equals(CollectionPassiveService.bonuses(db, root, 103L).get("AttackPower")),
+        "unequipped card static bonus cleared without stale passive stat");
+
+    // Direct SQL UPDATE on p9_card_deck_summary also fires AFTER UPDATE trigger
+    long seqBeforeUpdate = Phase3Gear.revision(db, 101L).sequence();
+    execSql(
+        db,
+        "UPDATE p9_card_deck_summary SET stat_value=stat_value"
+            + " WHERE account_id=1 AND stat_key='equipped_count'");
+    check(
+        Phase3Gear.revision(db, 101L).sequence() == seqBeforeUpdate + 1,
+        "AFTER UPDATE trigger advances p3_status_revision");
+
+    // Legacy DB fallback without triggers: recordBattleOutcome via persistSummary still advances revision
+    execSql(db, "DROP TRIGGER IF EXISTS p9_rev_card_deck_summary_INSERT");
+    execSql(db, "DROP TRIGGER IF EXISTS p9_rev_card_deck_summary_UPDATE");
+    execSql(db, "DROP TRIGGER IF EXISTS p9_rev_card_deck_summary_DELETE");
+    long seqBeforeFallback = Phase3Gear.revision(db, 101L).sequence();
+    long seq103BeforeFallback = Phase3Gear.revision(db, 103L).sequence();
+    Phase9WireCardCollection.recordBattleOutcome(
+        db, 1L, "Card_Alpha", CardDeckSupport.BattleOutcome.WIN, root);
+    check(
+        Phase3Gear.revision(db, 101L).sequence() == seqBeforeFallback + 1
+            && Phase3Gear.revision(db, 103L).sequence() == seq103BeforeFallback + 1,
+        "persistSummary fallback advances p3_status_revision once when triggers are absent");
+    check(
+        Phase3Gear.revision(db, 102L).equals(r102Before),
+        "fallback bump keeps other account character revision isolated");
   }
 
   private static void testCacheSqlExceptionContract(String root) throws Exception {
