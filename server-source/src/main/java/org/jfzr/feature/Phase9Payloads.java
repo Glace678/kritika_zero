@@ -210,17 +210,39 @@ final class Phase9Payloads {
   }
 
   static void explore(PacketWriter packetWriter, int op, int status, Phase9ResponseData data) {
-    var pet = data.pet;
+    explore(packetWriter, op, status, data == null ? null : data.pet);
+  }
+
+  static void explore(
+      PacketWriter packetWriter, int op, int status, Phase9ResponseData.Pet pet) {
+    int petHash = pet == null || pet.id() == null || pet.id().isEmpty() ? 0 : ItemHash.of(pet.id());
     object(packetWriter.u32(op == 0xCCEF ? 0 : 1).u32(status), "Info", "PetExplorationInfo");
     packetWriter
         .u64(pet == null ? 0 : pet.serial())
-        .u32(pet == null ? 0 : ItemHash.of(pet.id()))
+        .u32(petHash)
         .u32(pet == null ? 0 : pet.level());
     time(packetWriter, "CompleteTime", pet == null ? 0 : micros(pet.ready()))
         .u8(pet != null && pet.repeat() ? 1 : 0);
-    // The solo ledger grants essence and gold, not inventory instances. Do not emit phantom
-    // Apple::Items.
-    group(packetWriter, "Rewards", false, 0);
-    group(packetWriter, "SpecialRewards", false, 0);
+    writeRewardItems(packetWriter, "Rewards", pet == null ? List.of() : pet.rewards());
+    writeRewardItems(
+        packetWriter, "SpecialRewards", pet == null ? List.of() : pet.specialRewards());
+  }
+
+  private static void writeRewardItems(
+      PacketWriter packetWriter, String key, List<Phase9ResponseData.RewardItem> items) {
+    group(packetWriter, key, false, items.size());
+    for (int i = 0; i < items.size(); i++) {
+      Phase9ResponseData.RewardItem reward = items.get(i);
+      P12ItemWireHelper.writeTaggedItem(
+          packetWriter,
+          "item_" + i,
+          P12ItemWireHelper.ItemData.basic(
+              ItemHash.of(reward.itemId()),
+              reward.serial(),
+              reward.quantity(),
+              reward.grade(),
+              100.0F,
+              100.0F));
+    }
   }
 }

@@ -5,14 +5,17 @@
 
 package org.jfzr.feature;
 
+import java.lang.ref.WeakReference;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.game.GameContext;
 import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -77,20 +80,96 @@ public final class P12CombatStageService {
   public static final String GM_ACCOUNTS_PROP = "jfzr.gm.accounts";
   private static final Logger log = LoggerFactory.getLogger(P12CombatStageService.class);
 
-  private static final ConcurrentHashMap<Integer, Long> VILLAGE_DPS_PEAK =
-      new ConcurrentHashMap<>();
+  private static final Map<Database, ConcurrentHashMap<Integer, Long>> VILLAGE_DPS_PEAK_BY_DB =
+      new WeakHashMap<>();
+  private static volatile WeakReference<Database> lastActiveVillageDpsDb =
+      new WeakReference<>(null);
 
   private P12CombatStageService() {}
 
   public static long peakVillageDps(int characterId) {
-    return VILLAGE_DPS_PEAK.getOrDefault(characterId, 0L);
+    if (characterId <= 0) {
+      return 0L;
+    }
+    Database activeDb = lastActiveVillageDpsDb.get();
+    if (activeDb == null) {
+      return 0L;
+    }
+    ConcurrentHashMap<Integer, Long> cache;
+    synchronized (VILLAGE_DPS_PEAK_BY_DB) {
+      cache = VILLAGE_DPS_PEAK_BY_DB.get(activeDb);
+    }
+    return cache == null ? 0L : cache.getOrDefault(characterId, 0L);
   }
 
   public static long peakVillageDps(P12WaveStateDao stateDao, int characterId) {
-    return StageLobbyStateStore.loadPersistedVillageDps(stateDao, characterId, VILLAGE_DPS_PEAK);
+    return StageLobbyStateStore.loadPersistedVillageDps(
+        stateDao, characterId, villageDpsCacheFor(stateDao));
+  }
+
+  public static long currentVillageDps(P12WaveStateDao stateDao, int characterId) {
+    return StageLobbyStateStore.loadCurrentVillageDps(stateDao, characterId);
+  }
+
+  public static void resetVillageDpsSession(P12WaveStateDao stateDao, int characterId) {
+    StageLobbyStateStore.resetVillageDpsSession(stateDao, characterId);
+  }
+
+  public static void resetVillageDpsPeak(P12WaveStateDao stateDao, int characterId) {
+    if (characterId <= 0) {
+      return;
+    }
+    ConcurrentHashMap<Integer, Long> cache = villageDpsCacheFor(stateDao);
+    if (cache != null) {
+      cache.remove(characterId);
+    }
+    StageLobbyStateStore.resetVillageDpsAll(stateDao, characterId);
+  }
+
+  public static void resetVillageDpsPeak(Database database) {
+    if (database == null) {
+      return;
+    }
+    synchronized (VILLAGE_DPS_PEAK_BY_DB) {
+      VILLAGE_DPS_PEAK_BY_DB.remove(database);
+      if (lastActiveVillageDpsDb.get() == database) {
+        lastActiveVillageDpsDb = new WeakReference<>(null);
+      }
+    }
+  }
+
+  public static void resetVillageDpsPeak() {
+    synchronized (VILLAGE_DPS_PEAK_BY_DB) {
+      VILLAGE_DPS_PEAK_BY_DB.clear();
+      lastActiveVillageDpsDb = new WeakReference<>(null);
+    }
+  }
+
+  private static ConcurrentHashMap<Integer, Long> villageDpsCacheFor(P12WaveStateDao stateDao) {
+    if (stateDao == null || stateDao.database() == null) {
+      return null;
+    }
+    Database db = stateDao.database();
+    synchronized (VILLAGE_DPS_PEAK_BY_DB) {
+      ConcurrentHashMap<Integer, Long> cache =
+          VILLAGE_DPS_PEAK_BY_DB.computeIfAbsent(db, ignored -> new ConcurrentHashMap<>());
+      lastActiveVillageDpsDb = new WeakReference<>(db);
+      return cache;
+    }
   }
 
   public static void handleWave1(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      String systemName,
+      Packet packet,
+      Map<String, Object> overrides) {
+    handleWave1(null, stateDao, characterId, clientSession, systemName, packet, overrides);
+  }
+
+  public static void handleWave1(
+      GameContext context,
       P12WaveStateDao stateDao,
       int characterId,
       Session clientSession,
@@ -110,7 +189,7 @@ public final class P12CombatStageService {
       return;
     }
     if ("StatusSystem".equals(systemName)) {
-      handleStatus(stateDao, characterId, clientSession, packet, overrides);
+      handleStatus(context, stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     handleStage(stateDao, characterId, clientSession, packet, overrides);
@@ -120,6 +199,10 @@ public final class P12CombatStageService {
     try {
       NativeRequestEnvelope.payload(packet, 0, 0);
     } catch (IllegalArgumentException malformed) {
+      log.debug(
+          "[Practice] ignored malformed OP_RESET_COOLDOWN account='{}': {}",
+          safeAccount(session),
+          malformed.getMessage());
       return;
     }
     // The route is one-way. The shared P12 audit counts arrivals, not successful resets.
@@ -146,7 +229,8 @@ public final class P12CombatStageService {
       return;
     }
     if (opcode == OP_VERIFY_EVENT_OPTION) {
-      stateDao.incrementProgressionLevel(characterId, "action_verify_options", "OK", 1);
+      StagePracticeHandlers.handleVerifyEventOption(
+          stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     handleCooldownControls(stateDao, characterId, clientSession, opcode, packet, overrides);
@@ -160,7 +244,7 @@ public final class P12CombatStageService {
       Packet packet,
       Map<String, Object> overrides) {
     if (opcode == OP_REDUCE_COOLDOWNS) {
-      stateDao.incrementProgressionLevel(characterId, "cooldown_reduces", "REDUCED", 1);
+      StagePracticeHandlers.handleReduceCooldowns(stateDao, clientSession, packet);
       return;
     }
     if (opcode != OP_SET_SKILL_INFINITE && opcode != OP_IGNORE_COOLDOWN) {
@@ -267,24 +351,12 @@ public final class P12CombatStageService {
       Packet packet,
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
-    byte[] body = packet.body();
-    int playerSerial = clientSession.playerSerial();
     if (opcode == OP_BUFF_ADD) {
       processBadge(stateDao, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_BUFF_IMMUNE) {
-      int target = body.length >= 4 ? P12WireDecoders.readIntAt(body, 0) : playerSerial;
-      int caster = body.length >= 8 ? P12WireDecoders.readIntAt(body, 4) : playerSerial;
-      int hash = body.length >= 12 ? P12WireDecoders.readIntAt(body, 8) : 1;
-      int level = body.length >= 16 ? P12WireDecoders.readIntAt(body, 12) : 1;
-      int dupCount = body.length >= 20 ? P12WireDecoders.readIntAt(body, 16) : 1;
-      overrides.put("TargetSerial", target);
-      overrides.put("CasterSerial", caster);
-      overrides.put("Hash", hash);
-      overrides.put("Level", level);
-      overrides.put("DuplicationCount", dupCount);
-      stateDao.incrementProgressionLevel(characterId, "buff_immune_hits", Integer.toString(hash), 1);
+      StagePracticeHandlers.handleBuffImmune(clientSession, packet, overrides);
     }
   }
 
@@ -314,6 +386,7 @@ public final class P12CombatStageService {
   }
 
   private static void handleStatus(
+      GameContext context,
       P12WaveStateDao stateDao,
       int characterId,
       Session clientSession,
@@ -322,16 +395,15 @@ public final class P12CombatStageService {
     int opcode = packet.opcode();
     if (opcode == OP_CHANGE_VILLAGE_DPS) {
       StageLobbyStateStore.handleChangeVillageDps(
-          stateDao, characterId, clientSession, packet, VILLAGE_DPS_PEAK, overrides);
+          context, stateDao, characterId, clientSession, packet, villageDpsCacheFor(stateDao), overrides);
       return;
     }
     if (opcode == OP_APPLY_PRACTICE_STATUS) {
-      stateDao.incrementProgressionLevel(characterId, "practice_status_applies", "APPLIED", 1);
+      StagePracticeHandlers.handleApplyPracticeStatus(stateDao, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_REQUEST_CHANGE_MP) {
-      overrides.put("ShowUi", true);
-      stateDao.incrementProgressionLevel(characterId, "mp_delta_requests", "OK", 1);
+      StagePracticeHandlers.handleRequestChangeMp(stateDao, clientSession, packet, overrides);
     }
   }
 
