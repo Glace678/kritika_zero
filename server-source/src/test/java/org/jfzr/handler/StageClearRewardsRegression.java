@@ -809,38 +809,70 @@ public final class StageClearRewardsRegression {
     return scalar(db, "SELECT count(*) FROM " + table);
   }
 
-  private static void verifyAuthorityGate() {
-    var session = new org.jfzr.session.Session("clear-gate-test", null, org.jfzr.session.Stage.GAME);
-    var combat = session.stageRoom().combat();
-    session.currentStage("Ep01Stage01");
-    session.combatSector("Sector01");
-    session.combatBossSector(false);
-    session.dungeonRunId("run-gate-001");
-    if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
-      throw new AssertionError("Non-boss sector must be rejected by clear authority gate");
-    }
-    session.combatSector("Sector03");
-    session.combatBossSector(true);
-    if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
-      throw new AssertionError("Uncleared boss sector must be rejected by clear authority gate");
-    }
-    synchronized (combat) {
+  private static void verifyAuthorityGate() throws Exception {
+    var channel = new io.netty.channel.embedded.EmbeddedChannel();
+    var dir = java.nio.file.Files.createTempDirectory("clear-rewards-stage-");
+    try {
+      var dbDir = dir.resolve("Common/Database");
+      java.nio.file.Files.createDirectories(dbDir.resolve("Stage"));
+      java.nio.file.Files.writeString(
+          dbDir.resolve("Stage/Ep01Stage01.xml"),
+          "<allm><Stage><item type=\"Apple::Sdb::StageInfo\">"
+              + "<Id value=\"Ep01Stage01\"/><StageType value=\"Normal\"/>"
+              + "<StartingSectorId value=\"Sector01\"/><StartingPosition value=\"(0,0)\"/>"
+              + "<Level value=\"1\"/><Sectors>"
+              + "<item type=\"Apple::Sdb::Sector\"><Id value=\"Sector01\"/><SectorPath value=\"/Test/S1\"/>"
+              + "<SectorCenterPosition value=\"(0,0,0)\"/></item>"
+              + "<item type=\"Apple::Sdb::Sector\"><Id value=\"Sector03\"/><SectorPath value=\"/Test/S3\"/>"
+              + "<SectorCenterPosition value=\"(0,0,0)\"/><IsBossSector value=\"true\"/></item>"
+              + "</Sectors></item></Stage></allm>");
+      java.nio.file.Files.writeString(
+          dbDir.resolve("StageList.xml"),
+          "<allm><StageList><item type=\"resource\" value=\"/Database/Stage/Ep01Stage01.xml\"/></StageList></allm>");
+      var catalog = org.jfzr.world.stage.UniversalStageCatalog.load(dir);
+      var session = new org.jfzr.session.Session("clear-gate-test", channel, org.jfzr.session.Stage.GAME);
+      session.characterId(1);
+      session.playerSerial(1001);
+      var combat = session.stageRoom().combat();
+      session.currentStage("Ep01Stage01");
+      session.combatSector("Sector01");
+      session.combatBossSector(false);
+      session.dungeonRunId("run-gate-001");
+      if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
+        throw new AssertionError("Non-boss sector must be rejected by clear authority gate");
+      }
+      session.combatSector("Sector03");
+      session.combatBossSector(true);
+      if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
+        throw new AssertionError("Uncleared boss sector must be rejected by clear authority gate");
+      }
+      session.stageRoom().waves().bind(session, catalog, System.nanoTime());
       combat.setBossSerial(777);
       if (!combat.onMonsterDeath(session, 777) || !combat.settlementDone()) {
         throw new AssertionError("Authoritative boss death did not publish settlementDone");
       }
-    }
-    session.dungeonRunId(null);
-    if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01") || session.dungeonRunId() != null) {
-      throw new AssertionError("Null dungeonRunId must be rejected without synthetic fallback");
-    }
-    session.dungeonRunId("  ");
-    if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01") || !"  ".equals(session.dungeonRunId())) {
-      throw new AssertionError("Blank dungeonRunId must be rejected without synthetic fallback");
-    }
-    session.dungeonRunId("run-gate-001");
-    if (!StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
-      throw new AssertionError("Boss-cleared session with valid runId must pass clear authority gate");
+      session.dungeonRunId(null);
+      if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01") || session.dungeonRunId() != null) {
+        throw new AssertionError("Null dungeonRunId must be rejected without synthetic fallback");
+      }
+      session.dungeonRunId("  ");
+      if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01") || !"  ".equals(session.dungeonRunId())) {
+        throw new AssertionError("Blank dungeonRunId must be rejected without synthetic fallback");
+      }
+      session.dungeonRunId("run-gate-001");
+      if (!StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
+        throw new AssertionError("Boss-cleared session with valid runId must pass clear authority gate");
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+      try (var walk = java.nio.file.Files.walk(dir)) {
+        walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+          try {
+            java.nio.file.Files.deleteIfExists(path);
+          } catch (Exception ignored) {
+          }
+        });
+      }
     }
   }
 
