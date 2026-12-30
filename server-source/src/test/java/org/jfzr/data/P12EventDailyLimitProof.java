@@ -21,6 +21,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.DailyGrants;
+import org.jfzr.feature.P12AttendanceRouletteService;
 import org.jfzr.feature.P12EventSessionService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -140,6 +141,8 @@ final class P12EventDailyLimitProof {
   }
 
   private static void verifyConcurrentAttendRoulette(Database db) throws Exception {
+    P12AttendanceRouletteService.configureEventWindow(
+        new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db)), true, 0L, 0L);
     Session heroC = actor(603, 502L, "RaceTester");
     int threads = 12;
     CountDownLatch ready = new CountDownLatch(threads);

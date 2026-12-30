@@ -12,6 +12,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
 import java.util.Map;
@@ -27,6 +28,7 @@ import org.jfzr.social.community.SocialBody;
 
 /** Natural-day deduplicated attendance roulette state machine and atomic reward grantor. */
 public final class P12AttendanceRouletteService {
+  public static final String EVENT_KEY_PREFIX = "attendance_roulette:";
   public static final String DEFAULT_EVENT_ID = "DEFAULT";
   public static final String REGULAR_EVENT_ID = "REGULAR_ATTENDANCE";
   public static final int ROULETTE_SLOTS = 12;
@@ -169,6 +171,21 @@ public final class P12AttendanceRouletteService {
     }
   }
 
+  public static String eventKey(String eventId) {
+    String normalized = eventId == null || eventId.isBlank() ? DEFAULT_EVENT_ID : eventId.trim();
+    return EVENT_KEY_PREFIX + normalized;
+  }
+
+  public static void configureEventWindow(
+      P12WaveStateDao dao, boolean enabled, long startAtMillis, long endAtMillis) {
+    configureEventWindow(dao, DEFAULT_EVENT_ID, enabled, startAtMillis, endAtMillis);
+  }
+
+  public static void configureEventWindow(
+      P12WaveStateDao dao, String eventId, boolean enabled, long startAtMillis, long endAtMillis) {
+    P12EventConfigStore.configureWindow(dao, eventKey(eventId), enabled, startAtMillis, endAtMillis);
+  }
+
   public static RouletteReward rewardForPosition(int position) {
     return SLOT_REWARDS[Math.floorMod(position, ROULETTE_SLOTS)];
   }
@@ -229,9 +246,13 @@ public final class P12AttendanceRouletteService {
   public void playRoulette(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
     validateRequest(stateDao, characterId, packet);
+    Instant now = clock.instant();
+    long nowMillis = now.toEpochMilli();
+    if (!P12EventConfigStore.isEventActive(stateDao, eventKey(DEFAULT_EVENT_ID), nowMillis)) {
+      throw new BusinessRejectionException("attendance roulette event is not active");
+    }
     ensureSchema(stateDao);
-    LocalDate today = DailyGrants.businessDay(clock.instant());
-    long nowMillis = clock.millis();
+    LocalDate today = DailyGrants.businessDay(now);
     SpinOutcome outcome = stateDao.runAtomic(true, connection ->
         executeSpinInTx(connection, characterId, DEFAULT_EVENT_ID, today, nowMillis));
     if (outcome.duplicate()) {
@@ -287,6 +308,9 @@ public final class P12AttendanceRouletteService {
       LocalDate today,
       long nowMillis)
       throws SQLException {
+    if (!P12EventConfigStore.isEventActiveInTx(connection, eventKey(eventId), nowMillis)) {
+      throw new BusinessRejectionException("attendance roulette event is not active");
+    }
     AttendanceState existing = selectState(connection, characterId, eventId);
     if (existing != null) {
       LocalDate lastAttendDate = parseAttendDateStrict(existing.lastAttendDate());
