@@ -119,6 +119,10 @@ public final class PartyRuntimeService {
   public ActionResult createParty(
       Session leader, String title, String region, int stageHash, String stageId,
       int difficulty, int maxMembers, String password, boolean autoAccept) {
+    if (!PartyModels.isValidPartyInfo(title, region, password, difficulty)) {
+      state.emitBlock(leader, PartyModels.OP_S2C_CREATE_PARTY_RESULT, 9, "INVALID_PARTY_INFO");
+      return new ActionResult(Status.INVALID_STATE, 9, "INVALID_PARTY_INFO", null);
+    }
     PartySnapshot snap;
     synchronized (state) {
       var existing = state.byMember.get(leader.characterId());
@@ -628,6 +632,10 @@ public final class PartyRuntimeService {
   public ActionResult changePartyInfo(
       Session leader, int partySerial, String title, String region,
       int stageHash, int difficulty, int maxMembers, String password, boolean autoAccept) {
+    if (!PartyModels.isValidPartyInfo(title, region, password, difficulty)) {
+      state.emitBlock(leader, PartyModels.OP_S2C_CHANGE_PARTY_INFO_RESULT, 9, "INVALID_PARTY_INFO");
+      return new ActionResult(Status.INVALID_STATE, 9, "INVALID_PARTY_INFO", null);
+    }
     PartySnapshot snap = null;
     LeaderReconcile reconcile = LeaderReconcile.NONE;
     ActionResult error = null;

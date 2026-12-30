@@ -175,10 +175,14 @@ final class PartyDirectoryOps {
 
   static List<PartySnapshot> listParties(
       PartyState state, String region, int stageHash, int pageIndex, int perPage) {
-    int limit = Math.max(1, perPage);
-    long skip = (long) Math.max(0, pageIndex) * limit;
+    int limit = PartyModels.clampListPerPage(perPage);
+    int safePageIndex = Math.max(0, pageIndex);
+    long skip = (long) safePageIndex * (long) limit;
     var page = new ArrayList<PartySnapshot>();
     synchronized (state) {
+      if (skip >= state.parties.size()) {
+        return List.of();
+      }
       for (MutableParty party : state.parties.values()) {
         if (!matches(party, region, stageHash)) {
           continue;
