@@ -263,7 +263,8 @@ public final class EnchantIsolationRegression {
         + "(401,1,11,11,8002,0,'Orb_WeaponFire',21,'RARE',0.0,3,0,1,0,NULL),"
         + "(402,1,12,12,8003,0,'Orb_MissingSdb',22,'RARE',0.0,2,0,1,0,NULL),"
         + "(403,1,13,13,8004,0,'Orb_BootSpeedRate',23,'RARE',0.0,2,0,1,0,NULL),"
-        + "(404,1,14,14,8005,0,'Orb_XmlTailFire',24,'RARE',0.0,2,0,1,0,NULL)");
+        + "(404,1,14,14,8005,0,'Orb_XmlTailFire',24,'RARE',0.0,2,0,1,0,NULL),"
+        + "(405,1,15,15,8006,0,'Sword_A',1,'RARE',100.0,1,0,0,0,NULL)");
 
     // Weapon-only fire orb must be strictly rejected on FOOT without consuming scroll.
     assertApplyRejected(db, svc, 1L, 400L, 401L,
@@ -271,11 +272,11 @@ public final class EnchantIsolationRegression {
     check(svc.queryEnchants(1L, 400L).isEmpty(), "rejected FOOT target must have 0 enchants");
 
     // Missing SDB definition scroll must be strictly rejected (no AttackPower fallback).
-    assertApplyRejected(db, svc, 1L, 100L, 402L,
+    assertApplyRejected(db, svc, 1L, 405L, 402L,
         "scroll missing SDB enchant definition must be rejected without AttackPower fallback");
 
     // Weapon-only fire orb succeeds on MAIN_WEAPON with exact SDB fields.
-    var fireRes = svc.applyEnchant(1L, 100L, 401L, 1, new Random(77));
+    var fireRes = svc.applyEnchant(1L, 405L, 401L, 1, new Random(77));
     check("Elemental_SoulFire".equals(fireRes.entry().enchantId())
         && "WeaponElemental_Fire".equals(fireRes.entry().statKey())
         && "ADD".equals(fireRes.entry().increaseType())
@@ -311,7 +312,7 @@ public final class EnchantIsolationRegression {
     EnchantService xmlSvc = new EnchantService(db, xmlRoot);
     assertApplyRejected(db, xmlSvc, 1L, 400L, 404L,
         "XML weapon-only fire orb must be rejected on FOOT");
-    var xmlRes = xmlSvc.applyEnchant(1L, 100L, 404L, 2, new Random(99));
+    var xmlRes = xmlSvc.applyEnchant(1L, 405L, 404L, 2, new Random(99));
     check("XmlTail_Fire".equals(xmlRes.entry().enchantId())
         && "ElementalEnchantFire".equals(xmlRes.entry().statKey())
         && "ADD".equals(xmlRes.entry().increaseType())
@@ -343,13 +344,26 @@ public final class EnchantIsolationRegression {
     boolean replaceEscrowRejected = false;
     try {
       svc.replaceEnchant(1L, 100L, 200L, 0, new Random(66));
-    } catch (SQLException expected) {
+    } catch (IllegalStateException expected) {
       replaceEscrowRejected = true;
     }
     check(replaceEscrowRejected
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=200") == scrollBefore
         && "Enchant_Attack_Rare".equals(EnchantService.loadMarketEnchantIds(-88L).get(0)),
-        "replaceEnchant on market-escrowed row must fail and roll back scroll");
+        "replaceEnchant on market-escrowed row must fail with IllegalStateException and roll back scroll");
+
+    // Escrowed item (slot 0 market_product_id = -88) must also reject enchanting empty slot 1.
+    long critScrollBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=201");
+    boolean emptySlotEscrowRejected = false;
+    try {
+      svc.applyEnchant(1L, 100L, 201L, 1, new Random(70));
+    } catch (IllegalStateException expected) {
+      emptySlotEscrowRejected = true;
+    }
+    check(emptySlotEscrowRejected
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=201") == critScrollBefore
+        && queryLong(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=100") == 1,
+        "applyEnchant on empty slot 1 of escrowed item must fail with IllegalStateException and keep total rows at 1");
 
     exec(db, "DELETE FROM character_inventory WHERE id=100");
     boolean removeMissingRejected = false;
@@ -402,6 +416,66 @@ public final class EnchantIsolationRegression {
     System.out.println("PASS market escrow guard + unequipped negative slot guard + UTC expiry check");
   }
 
+  private static void testCrossSlotDedupAndSameSlotOverwrite(Database db, EnchantService svc)
+      throws Exception {
+    exec(db, "INSERT INTO ItemInfo(row_id,Id,InventoryTab,MaxStackCount,Grade,"
+        + "EquipInfo_MaxDurability,EquipInfo_EquipPart,ItemLevel,UsableInfo_UseEffect,"
+        + "EquipInfo_Status_key,EquipInfo_Status_value,UsableInfo_Params_key,UsableInfo_Params_value) VALUES"
+        + "(25,'Ench_Atk_1','CONSUME_TAB',10,'RARE',0.0,'','40','ENCHANT',"
+        + "'AttackPower','150.0','TargetEquipPart|IncreaseType','MAIN_WEAPON|ADD'),"
+        + "(26,'Ench_Atk_Lower','CONSUME_TAB',10,'RARE',0.0,'','40','ENCHANT',"
+        + "'attackpower','160.0','TargetEquipPart|IncreaseType','MAIN_WEAPON|ADD')");
+    exec(db, "INSERT INTO character_inventory("
+        + "id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,"
+        + "grade,durability,stack_count,equipped,tab,enhance_level,expire_time) VALUES"
+        + "(410,1,16,16,8101,0,'Sword_A',1,'RARE',100.0,1,0,0,0,NULL),"
+        + "(411,1,17,17,8102,0,'Ench_Atk_1',25,'RARE',0.0,5,0,1,0,NULL),"
+        + "(412,1,18,18,8103,0,'Ench_Atk_Lower',26,'RARE',0.0,3,0,1,0,NULL)");
+
+    // Slot 0 with Ench_Atk_1 succeeds.
+    var slot0 = svc.applyEnchant(1L, 410L, 411L, 0, new Random(71));
+    check("Ench_Atk_1".equals(slot0.entry().enchantId()) && slot0.remainingScrolls() == 4,
+        "slot 0 Ench_Atk_1 enchant must succeed");
+
+    // Same Ench_Atk_1 on slot 1 must be rejected without consuming scroll.
+    long atkBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=411");
+    boolean dupIdRejected = false;
+    try {
+      svc.applyEnchant(1L, 410L, 411L, 1, new Random(72));
+    } catch (IllegalArgumentException expected) {
+      dupIdRejected = true;
+    }
+    check(dupIdRejected
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=411") == atkBefore
+        && queryLong(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=410") == 1,
+        "duplicate Ench_Atk_1 across slots 0 and 1 must be rejected without consuming scroll");
+
+    // Different enchant_id with same stat_key (case-insensitive) on slot 1 must also be rejected.
+    long lowerBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=412");
+    boolean dupStatRejected = false;
+    try {
+      svc.applyEnchant(1L, 410L, 412L, 1, new Random(73));
+    } catch (IllegalArgumentException expected) {
+      dupStatRejected = true;
+    }
+    check(dupStatRejected
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=412") == lowerBefore
+        && queryLong(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=410") == 1,
+        "duplicate stat_key (case-insensitive) across slots must be rejected without consuming scroll");
+
+    // Overwriting slot 0 itself with Ench_Atk_1 remains allowed.
+    var overwrite0 = svc.applyEnchant(1L, 410L, 411L, 0, new Random(74));
+    check("Ench_Atk_1".equals(overwrite0.replacedEnchantId()) && overwrite0.remainingScrolls() == 3,
+        "same-slot overwrite with Ench_Atk_1 must remain allowed");
+
+    // Distinct stat_key (CriticalRating) on slot 1 remains allowed.
+    var slot1Crit = svc.applyEnchant(1L, 410L, 201L, 1, new Random(75));
+    check(slot1Crit.entry().slotIndex() == 1
+        && queryLong(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=410") == 2,
+        "distinct stat_key on slot 1 must remain allowed");
+    System.out.println("PASS cross-slot dedup (enchant_id + case-insensitive stat_key) + same-slot overwrite");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("enchant-isolation-reg-");
     Path dbPath = dir.resolve("test.db");
@@ -414,6 +488,7 @@ public final class EnchantIsolationRegression {
       testAccessoriesExpiryTabsAndMarketBind(db, svc);
       testSdbPartValidationStatsAndReadOnlyAggregation(dir, db, svc);
       testMarketEscrowSlotAndUtcExpiry(db, svc);
+      testCrossSlotDedupAndSameSlotOverwrite(db, svc);
       System.out.println("ALL ENCHANT ISOLATION REGRESSION CHECKS PASSED");
     } finally {
       EnchantService.clearDefaultDatabase();
