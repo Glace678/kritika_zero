@@ -57,6 +57,9 @@ public final class SoloProgressionPolicy {
     if (worldTuning == null) {
       throw new IllegalArgumentException("World tuning must not be null");
     }
+    if (needed <= 0) {
+      throw new IllegalArgumentException("Required XP must be positive");
+    }
     if (nativeBase <= 0 || level < 4 || level >= cap || stage < level - 4) {
       return nativeBase;
     }

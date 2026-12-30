@@ -29,7 +29,8 @@ public final class SoloLootPolicy {
   private volatile Book book;
 
   public static int difficulty(String difficultyKey) {
-    return switch (String.valueOf(difficultyKey).toUpperCase(Locale.ROOT)) {
+    String upper = String.valueOf(difficultyKey).trim().toUpperCase(Locale.ROOT);
+    return switch (upper) {
       case "CHALLENGE", "HARD" -> 1;
       case "MASTER", "VERY_HARD", "VERYHARD", "VHARD" -> 2;
       case "EXPERT",
@@ -42,7 +43,7 @@ public final class SoloLootPolicy {
           "UBERMASTER",
           "UBERHELL" ->
           3;
-      default -> String.valueOf(difficultyKey).startsWith("INFINITE_") ? 3 : 0;
+      default -> upper.startsWith("INFINITE_") ? 3 : 0;
     };
   }
 
@@ -57,9 +58,13 @@ public final class SoloLootPolicy {
   }
 
   public static boolean premium(String premiumKey) {
-    return "LEGENDARY".equals(premiumKey)
-        || "MYTH".equals(premiumKey)
-        || "HEAVEN".equals(premiumKey);
+    if (premiumKey == null) {
+      return false;
+    }
+    String upper = premiumKey.trim().toUpperCase(Locale.ROOT);
+    return "LEGENDARY".equals(upper)
+        || "MYTH".equals(upper)
+        || "HEAVEN".equals(upper);
   }
 
   /** A guaranteed result requires both a high grade and an actual wearable item. */
@@ -72,11 +77,13 @@ public final class SoloLootPolicy {
       highLong = 550L + 210L * d + 85L * score + Math.min(delta, 100L) * 450L;
     }
     int high = (int) Math.clamp(highLong, 0L, 7500L);
+    long rareLong = 4300L + 600L * d + 300L * score + (boss ? 900L : 0L);
+    int rare = (int) Math.clamp(rareLong, 0L, 9600L);
     int roll = rng.nextInt(10000);
     String grade;
     if (force || roll < high) {
-      grade = rng.nextInt(100) < 6 + d * 3 + score ? "MYTH" : "LEGENDARY";
-    } else if (roll < Math.min(9600, 4300 + 600 * d + 300 * score + (boss ? 900 : 0))) {
+      grade = rng.nextInt(100) < 6L + 3L * d + score ? "MYTH" : "LEGENDARY";
+    } else if (roll < rare) {
       grade = "RARE";
     } else {
       grade = "HIGH";
