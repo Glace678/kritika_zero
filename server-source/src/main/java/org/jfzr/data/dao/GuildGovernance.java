@@ -386,6 +386,9 @@ final class GuildGovernance {
         if (identifier != editId && !currentEnabled) {
           return new GuildDao.Change(3, currentGuild, identifier, false);
         }
+        if (!GuildTextPolicy.isValid(localEditKey, GuildTextPolicy.maxMemberMemo(connection))) {
+          return new GuildDao.Change(3, currentGuild, identifier, false);
+        }
 
         try (PreparedStatement updateGuildMember =
             connection.prepareStatement("UPDATE guild_member SET memo=? WHERE character_id=?")) {
@@ -401,7 +404,8 @@ final class GuildGovernance {
         if (!enabled
             || identifier == editId
             || currentKey.equals("MASTER")
-            || !List.of("NORMAL", "MANAGER").contains(localEditKey)) {
+            || !List.of("NORMAL", "MANAGER").contains(localEditKey)
+            || !GuildTextPolicy.isValid(editKey2, GuildTextPolicy.maxMemberTitle(connection))) {
           return new GuildDao.Change(3, currentGuild, identifier, false);
         }
 

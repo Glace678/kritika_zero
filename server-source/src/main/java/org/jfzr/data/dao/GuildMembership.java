@@ -274,6 +274,10 @@ final class GuildMembership {
               >= GuildDirectory.number(connection, "MaxApplicantCount")) {
             return new GuildDao.Change(4, currentGuild, applyId, false);
           }
+          if (!GuildTextPolicy.isValid(
+              inputApplyKey, GuildTextPolicy.maxApplicationMemo(connection))) {
+            return new GuildDao.Change(1, currentGuild, applyId, false);
+          }
           try (PreparedStatement insertGuildApplication =
               connection.prepareStatement(
                   "INSERT INTO guild_application VALUES(?,?,?,?) ON CONFLICT(guild_id,character_id) DO UPDATE SET memo=excluded.memo")) {

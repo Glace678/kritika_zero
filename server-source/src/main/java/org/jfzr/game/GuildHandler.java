@@ -183,6 +183,12 @@ public final class GuildHandler {
                 .filter(localMember -> localMember.character() == change3.target())
                 .findFirst()
                 .orElse(null);
+    String replyMemo = "";
+    if (change3.changed()) {
+      replyMemo = text(lookup, "Memo");
+    } else if (currentMember != null) {
+      replyMemo = currentMember.memo();
+    }
     GuildSync.send(ctx,
         clientSession,
         38447,
@@ -194,7 +200,7 @@ public final class GuildHandler {
             "TargetOidPlayer",
             currentMember == null ? 0L : currentMember.oidPlayer(),
             "Memo",
-            text(lookup, "Memo"),
+            replyMemo,
             "BlockExpiration",
             0L));
     if (change3.changed()) {
