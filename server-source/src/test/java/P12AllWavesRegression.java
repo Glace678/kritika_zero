@@ -543,6 +543,17 @@ public final class P12AllWavesRegression {
         "blocked user cannot send best present");
     check(!isAccepted(dispatchAndDecode(database, blocked, P12FriendMentorService.OP_APPLY_MENTOR, applyMentorBody)),
         "blocked user cannot apply mentor");
+    byte[] hostAddFriendBody =
+        new PacketWriter()
+            .bytes(RoleListBuilder.wstr("BlockChar"))
+            .bytes(RoleListBuilder.wstr("HostChar"))
+            .toByteArray();
+    byte[] hostAddBestBody =
+        new PacketWriter().bytes(RoleListBuilder.wstr("BlockLogin")).u64(998881L).toByteArray();
+    check(!isAccepted(dispatchAndDecode(database, host, P12FriendMentorService.OP_ADD_FRIEND, hostAddFriendBody)),
+        "blocker cannot add blocked user as friend");
+    check(!isAccepted(dispatchAndDecode(database, host, P12FriendMentorService.OP_ADD_BEST_FRIEND, hostAddBestBody)),
+        "blocker cannot add blocked user as best friend");
     check(P12FriendMentorService.listBindings(stateDao, 7007).isEmpty(),
         "blocked mentor apply created no binding");
 

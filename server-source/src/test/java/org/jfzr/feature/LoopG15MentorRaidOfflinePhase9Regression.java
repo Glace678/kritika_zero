@@ -978,6 +978,28 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE mentor_id IN (101,104)") == bindingsBefore,
         "blocked applyMentor inserted no binding");
 
+    // 1b. Soft-deleting blocked(102) or blocker(101) keeps applyMentor & replyMentor blocked
+    for (int deletedId : new int[] {102, 101}) {
+      exec(db, "UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=" + deletedId);
+      try {
+        expectBlockedByMentor(
+            () -> P12FriendMentorService.applyMentor(dao, aliceAltReg, 104, 105),
+            "BobAlt applyMentor to AliceAlt rejected after soft-delete id=" + deletedId);
+        exec(
+            db,
+            "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) "
+                + "VALUES(" + aliceAltReg + ",104,105,'PENDING',0,0,1)");
+        long softDelPendingId =
+            scalar(db, "SELECT id FROM p12_mentor_binding WHERE mentor_id=104 AND apprentice_id=105 AND status='PENDING'");
+        check(
+            !P12FriendMentorService.replyMentor(dao, 104, softDelPendingId, true),
+            "replyMentor rejected while blocked after soft-delete id=" + deletedId);
+        exec(db, "UPDATE p12_mentor_binding SET status='BROKEN' WHERE id=" + softDelPendingId);
+      } finally {
+        exec(db, "UPDATE game_character SET delete_at=NULL WHERE id=" + deletedId);
+      }
+    }
+
     // Unblock Alice -> Bob so Bob can submit a PENDING application
     callFriendSystem(dao, alice, P12FriendMentorService.OP_DELETE_BLOCKING, RoleListBuilder.wstr("Bob"), true);
 
