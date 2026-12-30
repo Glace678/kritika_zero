@@ -20,10 +20,13 @@ import org.jfzr.util.SlotKey;
  */
 public final class BuyBackService {
   public static final int LIMIT = 16;
-  private static final String UNEXPIRED_INVENTORY =
-      " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))";
-  private static final String UNEXPIRED_SALE =
-      " AND (COALESCE(expire_time,'')='' OR julianday(expire_time)>julianday('now'))";
+  private static final String UNEXPIRED_INVENTORY = unexpiredPredicate("v.expire_time");
+  private static final String UNEXPIRED_SALE = unexpiredPredicate("expire_time");
+  static final String UNEXPIRED_SALE_S = unexpiredPredicate("s.expire_time");
+
+  private static String unexpiredPredicate(String column) {
+    return " AND (COALESCE(" + column + ",'')='' OR julianday(" + column + ")>julianday('now'))";
+  }
 
   public record Offer(long ticket, String item, int count, int plus, long total) {}
 
