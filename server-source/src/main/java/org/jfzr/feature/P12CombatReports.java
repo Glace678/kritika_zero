@@ -108,6 +108,7 @@ public final class P12CombatReports {
     public volatile boolean airActive;
     public volatile boolean airReserved;
     public volatile boolean stageFailed;
+    public volatile String activeDungeonRunId;
     public volatile boolean popupScoreActive = true;
     public volatile boolean popupSwitchOn;
     public volatile int sectorRenewals;
@@ -306,20 +307,8 @@ public final class P12CombatReports {
           buffs.detachAll(session.playerSerial(), false, nowMs);
         }
       }
-      case OP_RENEW_SECTOR -> {
-        state.sectorRenewals++;
-        state.activeProjectiles.clear();
-        buffs.activeFloors(Long.MAX_VALUE);
-        if (db != null) {
-          StageG12LifecycleBridge.onSectorRenewed(db, session, state.sectorRenewals);
-        }
-      }
-      case OP_STAGE_FAIL -> {
-        state.stageFailed = true;
-        if (db != null) {
-          StageG12LifecycleBridge.onStageEnded(db, session);
-        }
-      }
+      case OP_RENEW_SECTOR -> applyRenewSector(db, session, state, buffs);
+      case OP_STAGE_FAIL -> applyStageFail(db, session, state);
       case OP_UPDATE_DPS -> state.dpsUpdates++;
       case OP_STOP_POPUP_SCORE -> state.popupScoreActive = false;
       case OP_SWITCH_POPUP -> state.popupSwitchOn = true;
@@ -328,6 +317,56 @@ public final class P12CombatReports {
       }
     }
     return true;
+  }
+
+  private static boolean isInActiveDungeon(Session session) {
+    return session != null
+        && !session.villageEntry()
+        && session.dungeonRunId() != null
+        && !session.dungeonRunId().isBlank();
+  }
+
+  private static boolean isAuthoritativelyDead(Session session) {
+    return session != null && !session.villageEntry() && session.combatPlayerHp() == 0.0;
+  }
+
+  private static void syncDungeonRunState(Session session, ActorReportState state) {
+    String runId = session.dungeonRunId();
+    if (state.activeDungeonRunId != null && !state.activeDungeonRunId.equals(runId)) {
+      state.stageFailed = false;
+    }
+    state.activeDungeonRunId = runId;
+  }
+
+  private static void applyRenewSector(
+      Database db, Session session, ActorReportState state, BuffTickScheduler buffs) {
+    if (!isInActiveDungeon(session)) {
+      return;
+    }
+    syncDungeonRunState(session, state);
+    if (isAuthoritativelyDead(session) || state.stageFailed) {
+      return;
+    }
+    state.sectorRenewals++;
+    state.activeProjectiles.clear();
+    buffs.activeFloors(Long.MAX_VALUE);
+    if (db != null) {
+      StageG12LifecycleBridge.onSectorRenewed(db, session, state.sectorRenewals);
+    }
+  }
+
+  private static void applyStageFail(Database db, Session session, ActorReportState state) {
+    if (!isInActiveDungeon(session)) {
+      return;
+    }
+    syncDungeonRunState(session, state);
+    if (state.stageFailed) {
+      return;
+    }
+    state.stageFailed = true;
+    if (db != null) {
+      StageG12LifecycleBridge.onStageEnded(db, session);
+    }
   }
 
   private static boolean handleBuffUplink(
