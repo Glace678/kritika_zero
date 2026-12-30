@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeSet;
+import org.jfzr.data.dao.AwakeningProgressionDao;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.CharacterProgressDao;
 import org.jfzr.data.dao.CharacterProgressionDao;
@@ -181,6 +182,18 @@ final class RoleSaveProjection {
     CharacterProgressionDao.State state = this.ctx.progression().state(inputCharacter.id());
     lookup2.put("GameSps", List.of(
         RoleAppearanceValues.m("Value", (long) state.skillPoints()), RoleAppearanceValues.m("Value", 0L)));
+    long tierAttackPower =
+        AwakeningProgressionDao.readTierAttackPower(connection, inputCharacter.id());
+    AwakeningProgressionDao.State awakening =
+        AwakeningProgressionDao.read(connection, inputCharacter.id());
+    lookup2.put("TierAttackPower", tierAttackPower);
+    lookup2.put("IsAwaken", awakening.awakened() ? 1L : 0L);
+    lookup2.put("IsOvercome", awakening.overcome() ? 1L : 0L);
+    lookup2.put(
+        "AwakeningPoints",
+        List.of(
+            RoleAppearanceValues.m("Value", (long) awakening.awakeningPoints()),
+            RoleAppearanceValues.m("Value", 0L)));
     long identifier =
         (long)
             new StageCombatPowerCalculator(this.ctx.database())

@@ -26,7 +26,8 @@ public final class QuestAuxiliaryDao {
       Set.of(
           "ItemsToGive", "ItemsToRemove", "SelectableItems", "LicensesToGive", "LicensesToRemove",
           "BonusExp", "Gold", "ExpRate", "Title", "TierAttackPower", "UnlockBasicEquipSlots",
-          "ChangeClass");
+          "ChangeClass", "Awaken", "IsAwaken", "BeAwaken", "Overcome", "IsOvercome",
+          "AwakeningPoint", "AwakeningPoints");
   private static final Map<String, Integer> EXTENDED_EQUIP_PARTS =
       Map.ofEntries(
           Map.entry("MAIN_WEAPON", 1),
@@ -83,6 +84,7 @@ public final class QuestAuxiliaryDao {
     ensureExtSchema(connection);
     grantTitle(connection, grantId, grantKey, inputValue.value("Title"));
     grantTierAttackPower(connection, grantId, inputValue.number("TierAttackPower", 0L));
+    AwakeningProgressionDao.grantQuestRewards(connection, grantId, inputValue);
     grantEquipUnlocks(connection, grantId, grantKey, inputValue.child("UnlockBasicEquipSlots").strings());
     grantExtendedRewards(connection, grantId, grantKey, inputValue);
   }
