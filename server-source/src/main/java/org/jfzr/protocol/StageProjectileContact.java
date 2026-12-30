@@ -142,15 +142,15 @@ final class StageProjectileContact {
     var skill = fromPlayer ? room.casts.take(now) : null;
     boolean back = fromPlayer && room.geometry.behind(npcSerial, now);
     var attack = projectileAttack(room, npcSerial, npc, skill, back, now);
-    double authoritativeDamage =
-        room.damageEngine
-            .roll(
-                fromPlayer ? player : npc.actor(),
-                fromPlayer ? npc.actor() : player,
-                attack,
-                rng.nextDouble(),
-                rng.nextDouble())
-            .amount();
+    DamageFormulaEngine.Damage rolled =
+        room.damageEngine.roll(
+            fromPlayer ? player : npc.actor(),
+            fromPlayer ? npc.actor() : player,
+            attack,
+            rng.nextDouble(),
+            rng.nextDouble());
+    double authoritativeDamage = rolled.amount();
+    boolean critical = rolled.critical();
     // 新公式已把破韧并入战术区，绝不再乘一次老脆弱系数。
     double adjustment = 1;
     if (fromPlayer && !room.damageEngine.usesZenith()) {
@@ -182,6 +182,7 @@ final class StageProjectileContact {
         fromPlayer,
         npcSerial,
         skill,
+        critical,
         back,
         now,
         authoritativeDamage);
@@ -333,6 +334,7 @@ final class StageProjectileContact {
       boolean fromPlayer,
       int npcSerial,
       org.jfzr.combat.SkillCast.Contact skill,
+      boolean critical,
       boolean back,
       long now,
       double authoritativeDamage) {
@@ -366,7 +368,7 @@ final class StageProjectileContact {
                     java.util.List.of(
                         new P12ConditionalS2cCodec.HitInfoEntry(
                             targetSerial, attackerSerial,
-                            Math.max(0L, Math.round(authoritativeDamage)), false, back,
+                            Math.max(0L, Math.round(authoritativeDamage)), critical, back,
                             remainingHealth == 0.0 ? 1 : 0))));
         sendPacket.accept(hitPacket.opcode(), hitPacket.body());
       }
