@@ -20,6 +20,10 @@ import org.jfzr.util.SlotKey;
  */
 public final class BuyBackService {
   public static final int LIMIT = 16;
+  private static final String UNEXPIRED_INVENTORY =
+      " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))";
+  private static final String UNEXPIRED_SALE =
+      " AND (COALESCE(expire_time,'')='' OR julianday(expire_time)>julianday('now'))";
 
   public record Offer(long ticket, String item, int count, int plus, long total) {}
 
@@ -42,16 +46,11 @@ public final class BuyBackService {
     }
 
     long total = Math.multiplyExact(n, unit);
+    boolean hasExpire = hasExpireColumn(connection);
     int changed =
         EconomyTransaction.change(
             connection,
-            """
-            INSERT INTO track2_merchant_sale(owner,vendor,sold_for,original_instance,was_full,original_tab,original_slot,item_id,item_row_id,
-               serial_lo,serial_hi,grade,durability,enhance_level,amount,option_choice,expire_time,created_at,misses)
-            SELECT v.character_id,?,?,v.id,v.stack_count=?,v.tab,v.slot_index,v.item_id,v.item_row_id,v.item_serial,COALESCE(v.item_serial_hi,0),
-               v.grade,v.durability,v.enhance_level,?,v.option_choice,v.expire_time,v.created_at,COALESCE(b.misses,0)
-            FROM character_inventory v LEFT JOIN solo_enhance_blessing b ON b.character_id=v.character_id AND b.instance_id=v.id
-            WHERE v.character_id=? AND v.id=? AND v.equipped=0 AND v.stack_count>=? AND v.slot_index>=0""",
+            rememberSql(hasExpire),
             vendor,
             total,
             n,
@@ -60,7 +59,8 @@ public final class BuyBackService {
             instance,
             n);
     if (changed != 1) {
-      throw new IllegalArgumentException("Sale item disappeared");
+      throw new IllegalArgumentException(
+          hasExpire ? "Cannot sell or record expired item" : "Sale item disappeared");
     }
 
     long ticket = EconomyTransaction.lastId(connection);
@@ -86,7 +86,10 @@ public final class BuyBackService {
     try (var connection = db.open();
         var findTrack =
             connection.prepareStatement(
-                "SELECT id,item_id,amount,enhance_level,sold_for FROM track2_merchant_sale WHERE owner=? AND vendor=? ORDER BY id DESC LIMIT 16")) {
+                "SELECT id,item_id,amount,enhance_level,sold_for FROM track2_merchant_sale "
+                    + "WHERE owner=? AND vendor=?"
+                    + UNEXPIRED_SALE
+                    + " ORDER BY id DESC LIMIT 16")) {
       findTrack.setLong(1, owner);
       findTrack.setString(2, vendor);
       try (var rows = findTrack.executeQuery()) {
@@ -170,7 +173,8 @@ public final class BuyBackService {
         connection.prepareStatement(
             "SELECT original_instance,original_tab,original_slot,serial_hi,serial_lo,amount,"
                 + "sold_for,was_full,item_id,misses FROM track2_merchant_sale "
-                + "WHERE owner=? AND vendor=? AND id=?")) {
+                + "WHERE owner=? AND vendor=? AND id=?"
+                + UNEXPIRED_SALE)) {
       findTrack.setLong(1, owner);
       findTrack.setString(2, vendor);
       findTrack.setLong(3, ticket);
@@ -275,17 +279,50 @@ public final class BuyBackService {
 
   
 
+  private static boolean hasExpireColumn(Connection connection) throws SQLException {
+    try (var statement = connection.createStatement();
+        var rows = statement.executeQuery("PRAGMA table_info(character_inventory)")) {
+      while (rows.next()) {
+        if ("expire_time".equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  private static String rememberSql(boolean hasExpire) {
+    String expireExpr = hasExpire ? "v.expire_time" : "''";
+    String expireFilter = hasExpire ? UNEXPIRED_INVENTORY : "";
+    return """
+        INSERT INTO track2_merchant_sale(owner,vendor,sold_for,original_instance,was_full,original_tab,original_slot,item_id,item_row_id,
+           serial_lo,serial_hi,grade,durability,enhance_level,amount,option_choice,expire_time,created_at,misses)
+        SELECT v.character_id,?,?,v.id,v.stack_count=?,v.tab,v.slot_index,v.item_id,v.item_row_id,v.item_serial,COALESCE(v.item_serial_hi,0),
+           v.grade,v.durability,v.enhance_level,?,v.option_choice,%s,v.created_at,COALESCE(b.misses,0)
+        FROM character_inventory v LEFT JOIN solo_enhance_blessing b ON b.character_id=v.character_id AND b.instance_id=v.id
+        WHERE v.character_id=? AND v.id=? AND v.equipped=0 AND v.stack_count>=? AND v.slot_index>=0%s"""
+        .formatted(expireExpr, expireFilter);
+  }
+
   private static void restoreInventory(
       Connection connection, long owner, long ticket, Sale sale, int slot, Serial serial)
       throws SQLException {
+    String sql =
+        hasExpireColumn(connection)
+            ? """
+              INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,
+                   stack_count,equipped,created_at,enhance_level,option_choice,expire_time,tab)
+              SELECT ?,owner,?,?,?,?,item_id,item_row_id,grade,durability,amount,0,created_at,enhance_level,option_choice,expire_time,original_tab
+              FROM track2_merchant_sale WHERE id=? AND owner=?"""
+            : """
+              INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,
+                   stack_count,equipped,created_at,enhance_level,option_choice,tab)
+              SELECT ?,owner,?,?,?,?,item_id,item_row_id,grade,durability,amount,0,created_at,enhance_level,option_choice,original_tab
+              FROM track2_merchant_sale WHERE id=? AND owner=?""";
     int changes =
         EconomyTransaction.change(
             connection,
-            """
-         INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,
-              stack_count,equipped,created_at,enhance_level,option_choice,expire_time,tab)
-         SELECT ?,owner,?,?,?,?,item_id,item_row_id,grade,durability,amount,0,created_at,enhance_level,option_choice,expire_time,original_tab
-         FROM track2_merchant_sale WHERE id=? AND owner=?""",
+            sql,
             sale.full() ? sale.original() : null,
             SlotKey.of(slot),
             slot,
