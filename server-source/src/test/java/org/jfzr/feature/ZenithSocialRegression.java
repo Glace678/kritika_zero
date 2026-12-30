@@ -191,6 +191,7 @@ public final class ZenithSocialRegression {
     check("你好🌙".equals(scalar("SELECT memo FROM p12_friend_relation WHERE target_name='Bob'")), "memo");
     expect(alice, 0xC172, wide("Bob"), false);
     check("你好🌙".equals(scalar("SELECT memo FROM p12_friend_relation WHERE target_name='Bob'")), "memo loss");
+    memoSanitization();
     check(number(expect(alice, 0x5CC9, EMPTY, true), "GiftCount") == 1, "outgoing count");
     expect(bob, 0x4FB4, wide("Alice"), true);
     expect(bob, 0x4FB4, wide("Alice"), false);
@@ -253,6 +254,64 @@ public final class ZenithSocialRegression {
 
   private static byte[] bestResp(int accept, long peerAccountId, String peerLogin) {
     return new PacketWriter().u32(accept).u64(peerAccountId).bytes(wide(peerLogin)).toByteArray();
+  }
+
+  private void memoSanitization() throws Exception {
+    expect(alice, P12FriendMentorService.OP_ADD_BLOCKING, wide("Rain"), true);
+    try {
+      verifyMemoKind(P12FriendMentorService.OP_CHANGE_MEMO, "Snow", "FRIEND");
+      verifyMemoKind(P12FriendMentorService.OP_UPDATE_BEST_MEMO, "Bob", "BEST_FRIEND");
+      verifyMemoKind(P12FriendMentorService.OP_CHANGE_BLOCKING, "Rain", "BLOCKED");
+      expect(alice, P12FriendMentorService.OP_UPDATE_BEST_MEMO, pair("Bob", "你好🌙"), true);
+    } finally {
+      expect(alice, P12FriendMentorService.OP_DELETE_BLOCKING, wide("Rain"), true);
+    }
+    check(
+        "&lt;b&gt;a &amp; b&lt;/b&gt;".equals(SocialBody.sanitizeMemo("<b>a & b</b>")),
+        "sanitizeMemo escapes GFx markup");
+    for (String bad : Arrays.asList(null, "a".repeat(121), "hi\u202E", "hi\uD800", "hi\u2028")) {
+      boolean threw = false;
+      try {
+        SocialBody.sanitizeMemo(bad);
+      } catch (P12WaveStateDao.BusinessRejectionException expected) {
+        threw = true;
+      }
+      check(threw, "sanitizeMemo rejected invalid direct input");
+    }
+  }
+
+  private void verifyMemoKind(int opcode, String target, String kind) throws Exception {
+    String sql =
+        "SELECT memo FROM p12_friend_relation WHERE character_id=101 AND target_name='"
+            + target
+            + "' AND relation_type='"
+            + kind
+            + "'";
+    String rawMarkup = "<font color='#ff0000'>hi & ok</font>";
+    String escaped = "&lt;font color='#ff0000'&gt;hi &amp; ok&lt;/font&gt;";
+    var ok = expect(alice, opcode, memoBody(opcode, target, rawMarkup), true);
+    check(escaped.equals(ok.get("Memo")) && escaped.equals(scalar(sql)), kind + " escaped memo");
+    for (String bad :
+        List.of(
+            "X".repeat(10_000),
+            "x".repeat(121),
+            "🌙".repeat(121),
+            "bidi\u202Etest",
+            "ctrl\ntest",
+            "sep\u2029test")) {
+      expect(alice, opcode, memoBody(opcode, target, bad), false);
+      check(escaped.equals(scalar(sql)), kind + " rejected bad memo preserved DB");
+    }
+    var cleared = expect(alice, opcode, memoBody(opcode, target, ""), true);
+    check("".equals(cleared.get("Memo")) && "".equals(scalar(sql)), kind + " empty memo clear");
+  }
+
+  private static byte[] memoBody(int opcode, String target, String memo) {
+    PacketWriter writer = new PacketWriter().bytes(wide(target));
+    if (opcode == P12FriendMentorService.OP_CHANGE_BLOCKING) {
+      writer.bytes(wide("Memo"));
+    }
+    return writer.bytes(wide(memo)).toByteArray();
   }
 
   private void friendResponseGuards() throws Exception {

@@ -119,7 +119,7 @@ public final class FriendRequests {
     String target = opcode == OP_SEND_BEST_PRESENT ? ledger.uniqueBest() : body.id();
     long account = accountFields(target);
     if (opcode == OP_UPDATE_BEST_MEMO) {
-      String memo = body.text();
+      String memo = body.memo();
       body.done();
       ledger.memo(target, BEST, memo);
       fields.put("Memo", memo);
@@ -160,7 +160,7 @@ public final class FriendRequests {
     }
     boolean memo = opcode == OP_CHANGE_MEMO || opcode == OP_CHANGE_BLOCKING;
     if (memo) {
-      fields.put("Memo", body.text());
+      fields.put("Memo", body.memo());
     } else if (opcode != OP_ADD_BLOCKING && opcode != OP_DELETE_BLOCKING) {
       require(actor.name().equals(body.id()), "not the requesting character");
     }

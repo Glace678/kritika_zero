@@ -365,6 +365,7 @@ public final class FriendLedger {
   }
 
   long memo(String name, String kind, String value) throws SQLException {
+    SocialBody.validateStoredMemo(value);
     String sql = """
         UPDATE p12_friend_relation SET memo=?,updated_at=?
         WHERE character_id=? AND target_name=? AND relation_type=? RETURNING rowid
