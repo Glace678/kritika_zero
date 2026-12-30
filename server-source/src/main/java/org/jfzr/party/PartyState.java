@@ -206,6 +206,33 @@ final class PartyState {
     pendingJoins.values().removeIf(req -> req.requesterCharId() == charId);
   }
 
+  void pruneExpiredPendingLocked(long nowNs) {
+    pendingJoins.values().removeIf(
+        req -> isExpired(req.createdAtNs(), nowNs, PartyModels.JOIN_REQUEST_TTL_NS));
+    pendingInvites.values().removeIf(
+        inv -> isExpired(inv.createdAtNs(), nowNs, PartyModels.INVITE_TTL_NS));
+  }
+
+  int countPendingJoinsByCharLocked(int charId) {
+    int count = 0;
+    for (JoinRequestRecord req : pendingJoins.values()) {
+      if (req.requesterCharId() == charId) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  int countPendingJoinsForPartyLocked(int partySerial) {
+    int count = 0;
+    for (JoinRequestRecord req : pendingJoins.values()) {
+      if (req.partySerial() == partySerial) {
+        count++;
+      }
+    }
+    return count;
+  }
+
   void bridgeCreateRoom(MutableParty p, int leaderCharId) {
     String stage = p.stageId == null || p.stageId.isBlank() ? "Village" : p.stageId;
     var view = roomInvites.act(leaderCharId, "/room create " + stage, knownStage, System.nanoTime());

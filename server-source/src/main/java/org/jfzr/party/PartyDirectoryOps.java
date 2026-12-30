@@ -74,6 +74,10 @@ final class PartyDirectoryOps {
       var rej = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
       return new JoinAttempt(rej, null, null, null, false, reconcile);
     }
+    if (p.enterWaiting) {
+      var rej = new ActionResult(Status.INVALID_STATE, 9, "ENTER_WAITING", p.snapshot());
+      return new JoinAttempt(rej, null, null, null, false, reconcile);
+    }
     if (!p.password.isEmpty() && !p.password.equals(password == null ? "" : password)) {
       var rej = new ActionResult(Status.WRONG_PASSWORD, 8, "WRONG_PASSWORD", null);
       return new JoinAttempt(rej, null, null, null, false, reconcile);
@@ -93,10 +97,29 @@ final class PartyDirectoryOps {
       state.bridgeJoinRoom(p, m.charId);
       autoJoined = true;
     } else {
-      var request = new JoinRequestRecord(p.serial, m.charId, m.name, state.nowNs());
-      state.pendingJoins.put(p.serial + "#" + m.name, request);
+      ActionResult queueReject = enqueueJoinRequestLocked(state, p, m);
+      if (queueReject != null) {
+        return new JoinAttempt(queueReject, null, null, null, false, reconcile);
+      }
     }
     return new JoinAttempt(null, p.snapshot(), leader, joinerSnap, autoJoined, reconcile);
+  }
+
+  private static ActionResult enqueueJoinRequestLocked(
+      PartyState state, MutableParty p, MutableMember m) {
+    long nowNs = state.nowNs();
+    state.pruneExpiredPendingLocked(nowNs);
+    String joinKey = p.serial + "#" + m.name;
+    if (state.pendingJoins.containsKey(joinKey)) {
+      return new ActionResult(Status.INVALID_STATE, 9, "JOIN_ALREADY_PENDING", p.snapshot());
+    }
+    if (state.countPendingJoinsByCharLocked(m.charId) >= PartyModels.MAX_PENDING_JOINS_PER_CHAR
+        || state.countPendingJoinsForPartyLocked(p.serial)
+            >= PartyModels.MAX_PENDING_JOINS_PER_PARTY) {
+      return new ActionResult(Status.INVALID_STATE, 9, "JOIN_QUEUE_FULL", p.snapshot());
+    }
+    state.pendingJoins.put(joinKey, new JoinRequestRecord(p.serial, m.charId, m.name, nowNs));
+    return null;
   }
 
   private static ActionResult rejectJoin(
@@ -137,6 +160,10 @@ final class PartyDirectoryOps {
     }
     if (accepted && state.dungeonSync.hasActiveRun(p.serial)) {
       var rej = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
+      return new AcceptAttempt(rej, null, null, null);
+    }
+    if (accepted && p.enterWaiting) {
+      var rej = new ActionResult(Status.INVALID_STATE, 9, "ENTER_WAITING", p.snapshot());
       return new AcceptAttempt(rej, null, null, null);
     }
     MemberSnapshot added = null;

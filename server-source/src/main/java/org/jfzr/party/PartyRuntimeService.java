@@ -169,15 +169,12 @@ public final class PartyRuntimeService {
       } else if (error == null) {
         String targetKey = PartyState.inviteKey(target);
         long nowNs = state.nowNs();
+        state.pruneExpiredPendingLocked(nowNs);
         InviteRecord existing = state.pendingInvites.get(targetKey);
-        if (existing != null) {
-          if (state.isInviteActiveLocked(existing, nowNs) && existing.partySerial() != p.serial) {
-            error = new ActionResult(Status.INVALID_STATE, 9, "INVITE_PENDING", p.snapshot());
-          } else {
-            state.pendingInvites.remove(targetKey);
-          }
-        }
-        if (error == null) {
+        if (existing != null && state.isInviteActiveLocked(existing, nowNs)) {
+          error = new ActionResult(Status.INVALID_STATE, 9, "INVITE_PENDING", p.snapshot());
+        } else {
+          state.pendingInvites.remove(targetKey);
           inviterSnap = p.members.get(inviter.characterId()).snapshot();
           targetName = PartyState.displayName(target);
           state.pendingInvites.put(
@@ -217,6 +214,8 @@ public final class PartyRuntimeService {
           MutableParty p = state.parties.get(inv.partySerial());
           if (state.dungeonSync.hasActiveRun(p.serial)) {
             failure = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
+          } else if (p.enterWaiting) {
+            failure = new ActionResult(Status.INVALID_STATE, 9, "ENTER_WAITING", p.snapshot());
           }
         }
         if (failure == null) {
