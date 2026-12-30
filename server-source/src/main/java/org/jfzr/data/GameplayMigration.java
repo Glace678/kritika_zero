@@ -131,27 +131,84 @@ public final class GameplayMigration {
     }
   }
 
+  private record HotIndex(boolean unique, boolean partial, java.util.List<String> columns) {}
+
+  private static HotIndex namedIndex(Statement statement, String table, String index)
+      throws SQLException {
+    String sql = "SELECT listed.[unique],listed.partial,entry.name "
+        + "FROM pragma_index_list('" + table + "') listed JOIN pragma_index_info(listed.name) entry "
+        + "WHERE listed.name='" + index + "' COLLATE NOCASE ORDER BY entry.seqno";
+    try (var rows = statement.executeQuery(sql)) {
+      if (!rows.next()) {
+        return null;
+      }
+      boolean unique = rows.getBoolean(1);
+      boolean partial = rows.getBoolean(2);
+      var columns = new java.util.ArrayList<String>();
+      do {
+        String name = rows.getString(3);
+        columns.add(name == null ? null : name.toLowerCase(java.util.Locale.ROOT));
+      } while (rows.next());
+      return new HotIndex(unique, partial, columns);
+    }
+  }
+
   private static void ensureIndex(Statement statement, String table, String index, String columns)
       throws SQLException {
-    // Inputs are internal constants. Ignore missing tables and partial test schemas.
-    try (var row = statement.executeQuery(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='" + table + "' COLLATE NOCASE")) {
-      if (!row.next()) {
-        return;
-      }
+    // All names are internal. Correct warm indexes skip table and CREATE probes.
+    var wanted = java.util.Arrays.stream(columns.split(","))
+        .map(name -> name.toLowerCase(java.util.Locale.ROOT)).toList();
+    HotIndex existing = namedIndex(statement, table, index);
+    if (existing != null && !existing.partial() && existing.columns().equals(wanted)) {
+      return;
     }
+    if (!hasIndexColumns(statement, table, wanted)) {
+      return;
+    }
+    String create = "CREATE INDEX " + index + " ON \"" + table + "\"(" + columns + ")";
+    if (existing == null) {
+      // A foreign table or index with this name must not be silently treated as a successful index.
+      statement.execute(create);
+      return;
+    }
+    if (existing.unique()) {
+      throw new SQLException("Incompatible unique index " + index + " left unchanged");
+    }
+    replaceOwnedIndex(statement, index, create);
+  }
+
+  private static boolean hasIndexColumns(Statement statement, String table, java.util.List<String> wanted)
+      throws SQLException {
     var actual = new java.util.HashSet<String>();
     try (var rows = statement.executeQuery("PRAGMA table_info(\"" + table + "\")")) {
       while (rows.next()) {
         actual.add(rows.getString("name").toLowerCase(java.util.Locale.ROOT));
       }
     }
-    for (String name : columns.split(",")) {
-      if (!actual.contains(name.toLowerCase(java.util.Locale.ROOT))) {
-        return;
-      }
+    return actual.containsAll(wanted);
+  }
+
+  private static void replaceOwnedIndex(Statement statement, String index, String create)
+      throws SQLException {
+    // Repair only the named nonunique index on its expected table; preserve the old index if DDL fails.
+    statement.execute("SAVEPOINT hot_index_repair");
+    try {
+      statement.execute("DROP INDEX " + index);
+      statement.execute(create);
+      statement.execute("RELEASE hot_index_repair");
+    } catch (SQLException failure) {
+      rollbackIndexRepair(statement, failure);
+      throw failure;
     }
-    statement.execute("CREATE INDEX IF NOT EXISTS " + index + " ON \"" + table + "\"(" + columns + ")");
+  }
+
+  private static void rollbackIndexRepair(Statement statement, SQLException failure) {
+    try {
+      statement.execute("ROLLBACK TO hot_index_repair");
+      statement.execute("RELEASE hot_index_repair");
+    } catch (SQLException rollback) {
+      failure.addSuppressed(rollback);
+    }
   }
 
   private static void registerSector01ReturnSegments(Connection connection) {

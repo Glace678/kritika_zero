@@ -334,6 +334,7 @@ public final class ZenithEquipmentProjectionCheck {
         verifyReloadedFactor(database, work.resolve(mode), mode);
       }
     }
+    GameplayHotIndexRegression.runAll();
     System.out.println("level factors: same-size/same-time reload; retired row pruned;"
         + " rollback; custom preserved");
     System.out.println("projection: 2 keyed schemas; 2 transaction failures; 2 slot upgrades;"
