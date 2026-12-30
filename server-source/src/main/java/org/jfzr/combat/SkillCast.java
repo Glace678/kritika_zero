@@ -212,6 +212,36 @@ public final class SkillCast {
     return true;
   }
 
+  public boolean permitsPractice(Database db, Session actor) {
+    return practice != null && practice.permits(db, actor);
+  }
+
+  public boolean reduceCooldowns(long reduceNanos) {
+    if (reduceNanos <= 0L) {
+      ready.clear();
+      globalReadyUntil = 0L;
+      return true;
+    }
+    long now = System.nanoTime();
+    ready.entrySet().removeIf(entry -> (entry.getValue() - reduceNanos) - now <= 0L);
+    ready.replaceAll((skillId, deadline) -> deadline - reduceNanos);
+    if (globalReadyUntil != 0L && (globalReadyUntil - reduceNanos) - now <= 0L) {
+      globalReadyUntil = 0L;
+    } else if (globalReadyUntil != 0L) {
+      globalReadyUntil -= reduceNanos;
+    }
+    return true;
+  }
+
+  public void syncAuthoritativeMp(Session actor, double newMp) {
+    if (actor == null || !Double.isFinite(newMp)) {
+      return;
+    }
+    manaOwner = actor.characterId();
+    lastMp = newMp;
+    actor.combatPlayerMp(newMp);
+  }
+
   public Contact take(long now) {
     if (practicePlan != null) {
       return takePractice(now);

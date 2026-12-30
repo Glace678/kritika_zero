@@ -2,6 +2,7 @@
 // 【上游入口与下游输出】使用 java.io.tmpdir 临时库，绝不触碰 ser/data/jfzr.db。
 // 【线程模型与不变量】单 JVM 串行断言每项守恒、幂等、空库零假值与锁定拒入规则。
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增 Phase E1 业务分支后在此补充正向与异常断言。
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -10,23 +11,35 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.P12RaidQueries;
+import org.jfzr.feature.P12StockSaveBridge;
+import org.jfzr.feature.PartyAndRankActivity;
 import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.pvp.GuildExpeditionService;
+import org.jfzr.pvp.PartyMiniGameBroadcaster;
 import org.jfzr.pvp.PartyMiniGameService;
 import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.pvp.RaidInstanceService;
 import org.jfzr.pvp.RankingPersistenceService;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 import org.jfzr.pvp.arena.autobattle.AutoBattleRooms;
 
 public final class PhaseEPvpRaidRegression {
@@ -40,19 +53,56 @@ public final class PhaseEPvpRaidRegression {
       testEmptyLeaderboardsAndReadOnlyRaid(dao);
       testDisconnectEmptyDbNoTables(dao);
       testPvpLifecycleAndElo(dao);
+      seedRaidInventoryFixture(dao);
       testRaidLockoutAndLoot(dao);
+      testRaidRewardInventoryAndSavepointIsolation(dao);
       raidMemberReplayAndFinishOrder(dao);
       testRaidAuthStageContributionAndLifecycle(dao);
+      testRaidWireCodecAndSchemaAlignment(dao);
       testPopulatedLeaderboards(dao);
       testRankingBoundsSeasonAndSelfRank(dao);
       testGuildExpeditionDiamondConservation(dao);
       testGuildExpeditionSettlementGuards(dir);
       testPartyMiniGameRealScoring(dao);
+      testPartyMiniGameSettlementSyncActivityAndLifecycle(dao);
       testOpcodeCoverageCounts();
       org.jfzr.pvp.arena.RoomSeatRegression.run(dao);
       testPvpStateMachineAndRewardHardening(dir);
 
       testDisconnectCleanupAndForfeit(dao);
+      Path mgmtDbPath = dir.resolve("raid_mgmt.db");
+      try (Database mgmtDb = new Database(mgmtDbPath.toString())) {
+        try (Connection c = mgmtDb.open(); Statement st = c.createStatement()) {
+          st.execute("CREATE TABLE IF NOT EXISTS game_character("
+              + "id INTEGER PRIMARY KEY, level INTEGER NOT NULL DEFAULT 70,"
+              + " gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+          st.execute("INSERT OR IGNORE INTO game_character(id, level, gold, dia) VALUES"
+              + "(7001,70,0,0),(7101,70,0,0),(7201,70,0,0),(7202,70,0,0),(7203,70,0,0),(7204,70,0,0),(7205,70,0,0),"
+              + "(7301,70,0,0),(7302,70,0,0),(7303,70,0,0),(7304,70,0,0),(7305,70,0,0),(7399,70,0,0),"
+              + "(7401,70,0,0),(7402,70,0,0),(7403,70,0,0),(7501,70,0,0),(7502,70,0,0),(7601,70,0,0),(7602,70,0,0)");
+          st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+              + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+          st.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+              + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+          st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+          st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, tab_value INTEGER, scope TEXT)");
+          st.execute("INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
+          st.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
+              + " MaxStackCount INTEGER, MaxPossessionLimit INTEGER, Grade TEXT, EquipInfo_MaxDurability REAL)");
+          st.execute("INSERT OR REPLACE INTO ItemInfo VALUES(701,'RgRd02Core','CONSUME_TAB',99,0,'HIGH',0)");
+          st.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+              + " slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, item_serial INTEGER NOT NULL,"
+              + " item_serial_hi INTEGER NOT NULL DEFAULT 0, item_id TEXT NOT NULL,"
+              + " item_row_id INTEGER NOT NULL DEFAULT 0, grade TEXT DEFAULT 'LOW',"
+              + " durability REAL NOT NULL DEFAULT 0, stack_count INTEGER DEFAULT 1,"
+              + " equipped INTEGER DEFAULT 0, tab INTEGER NOT NULL DEFAULT 0, option_choice TEXT)");
+        }
+        org.jfzr.pvp.RaidManagementRegression.run(new P12WaveStateDao(mgmtDb), dir);
+      } finally {
+        Files.deleteIfExists(mgmtDbPath);
+      }
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
@@ -103,7 +153,46 @@ public final class PhaseEPvpRaidRegression {
     check(r1.claimed() && r1.goldReward() > 0 && !r2.claimed(), "season reward idempotent");
   }
 
-  private static void testRaidLockoutAndLoot(P12WaveStateDao dao) {
+  private static void seedRaidInventoryFixture(P12WaveStateDao dao) throws Exception {
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS game_character("
+          + "id INTEGER PRIMARY KEY, level INTEGER NOT NULL DEFAULT 60,"
+          + " gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+      st.execute("INSERT OR IGNORE INTO game_character(id, level, gold, dia) VALUES"
+          + "(201,60,0,0),(202,60,0,0),(203,60,0,0),(207,60,0,0),(208,60,0,0),"
+          + "(611,60,0,0),(612,60,0,0),(613,60,0,0),(614,60,0,0),(615,60,0,0),"
+          + "(651,60,0,0),(652,60,0,0),"
+          + "(681,60,0,0),(682,60,0,0),(683,60,0,0),(684,60,0,0),(685,60,0,0),(686,60,0,0)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+          + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+          + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map("
+          + "code TEXT, tab_value INTEGER, scope TEXT)");
+      st.execute("INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
+      st.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
+          + "row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
+          + " MaxStackCount INTEGER, MaxPossessionLimit INTEGER, Grade TEXT,"
+          + " EquipInfo_MaxDurability REAL)");
+      st.execute("INSERT OR REPLACE INTO ItemInfo VALUES"
+          + "(201,'BossCore','CONSUME_TAB',99,0,'HIGH',0),"
+          + "(202,'Core','CONSUME_TAB',99,0,'HIGH',0),"
+          + "(203,'Badge','CONSUME_TAB',99,0,'HIGH',0),"
+          + "(204,'RaidCapItem','CONSUME_TAB',1,1,'HIGH',0),"
+          + "(205,'FillerItem','CONSUME_TAB',1,0,'LOW',0),"
+          + "(206,'NormCore','CONSUME_TAB',99,0,'HIGH',0)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + " slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, item_serial INTEGER NOT NULL,"
+          + " item_serial_hi INTEGER NOT NULL DEFAULT 0, item_id TEXT NOT NULL,"
+          + " item_row_id INTEGER NOT NULL DEFAULT 0, grade TEXT DEFAULT 'LOW',"
+          + " durability REAL NOT NULL DEFAULT 0, stack_count INTEGER DEFAULT 1,"
+          + " equipped INTEGER DEFAULT 0, tab INTEGER NOT NULL DEFAULT 0, option_choice TEXT)");
+    }
+  }
+
+  private static void testRaidLockoutAndLoot(P12WaveStateDao dao) throws Exception {
     String wk = RaidInstanceService.weekKey(Instant.parse("2026-12-22T12:00:00Z"));
     int raid = RaidInstanceService.createRaid(dao, 201, 201L, "Lead", "SkyFort", "SKY_RAID", 3);
     check(raid > 0, "raid created");
@@ -123,7 +212,11 @@ public final class PhaseEPvpRaidRegression {
     var clear = RaidInstanceService.completeRaidClear(dao, raid, wk, 1001L, 101L, "BossCore");
     long goldSum = clear.grants().stream().mapToLong(RaidInstanceService.RaidLootGrant::goldReward).sum();
     long diaSum = clear.grants().stream().mapToLong(RaidInstanceService.RaidLootGrant::diaReward).sum();
-    check(clear.grants().size() == 2 && goldSum == 1001L && diaSum == 101L, "raid loot exact conservation");
+    check(clear.grants().size() == 2 && goldSum == 1001L && diaSum == 101L
+        && clear.inventoryFullMembers().isEmpty(), "raid loot exact conservation");
+    check(countInventoryItem(dao, 201, "BossCore") == 1L
+        && countInventoryItem(dao, 202, "BossCore") == 1L,
+        "boss item persisted into character_inventory for all eligible members");
     check(RaidInstanceService.isLockedOut(dao, 201, "SKY_RAID", wk), "leader locked");
     expectReject(() -> RaidInstanceService.completeRaidClear(dao, raid, wk, 500L, 50L, "BossCore"),
         "double clear");
@@ -132,8 +225,149 @@ public final class PhaseEPvpRaidRegression {
     List<Packet> replies = new ArrayList<>();
     var schema = P12BinaryWireCodec.route(RaidInstanceService.OP_REQ_RAID_LIST);
     P12RaidQueries.respond(dao, schema, replies::add);
-    var decoded = P12BinaryWireCodec.decodeReply(schema, replies.get(0).body());
-    check(Boolean.TRUE.equals(decoded.get("IsSuccess")), "authoritative table -> IsSuccess=true");
+    check(replies.size() == 1, "authoritative raid list reply emitted");
+    var decodedList = decodeRaidListReply(replies.get(0).body());
+    check(decodedList.isSuccess(), "authoritative table -> IsSuccess=true");
+    check(decodedList.items().size() >= 2, "non-empty RaidListInfo encoded");
+    check(decodedList.currentPage() == 1L && decodedList.totalPage() >= 1, "raid list pagination valid");
+    check(decodedList.items().stream().anyMatch(e -> "SkyFort2".equals(e.title()) && "SKY_RAID".equals(e.regionId())),
+        "RaidListInfo contains real SkyFort2 entry");
+  }
+
+  private static void testRaidRewardInventoryAndSavepointIsolation(P12WaveStateDao dao) throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.parse("2026-12-22T12:00:00Z"));
+    // 1. Multi-member clear with explicit bossItemQty > 1
+    int qtyRaid = prepareTwoMemberRaid(dao, 681, 682, "QTY_RAID", wk);
+    var qtyClear = RaidInstanceService.completeRaidClear(dao, qtyRaid, wk, 400L, 40L, "BossCore", 3);
+    check(qtyClear.grants().size() == 2 && qtyClear.inventoryFullMembers().isEmpty(),
+        "qty clear grants both members");
+    check(countInventoryItem(dao, 681, "BossCore") == 3L
+        && countInventoryItem(dao, 682, "BossCore") == 3L,
+        "explicit bossItemQty=3 persisted to character_inventory");
+    check(queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + qtyRaid) == 2,
+        "loot log matches granted members");
+
+    // 2. Partial inventory full: 683 has free slots, 684 has full bag -> SAVEPOINT isolates 684
+    fillConsumeTab(dao, 684);
+    int partialRaid = prepareTwoMemberRaid(dao, 683, 684, "PARTIAL_FULL_RAID", wk);
+    var partial = RaidInstanceService.completeRaidClear(dao, partialRaid, wk, 1001L, 101L, "BossCore", 2);
+    check(partial.grants().size() == 1 && partial.grants().get(0).characterId() == 683,
+        "only non-full member 683 granted");
+    check(partial.grants().get(0).goldReward() == 501L && partial.grants().get(0).diaReward() == 51L,
+        "fixed quota preserved without transferring full member share");
+    check(partial.inventoryFullMembers().equals(List.of(684)),
+        "full member 684 reported in inventoryFullMembers");
+    check(countInventoryItem(dao, 683, "BossCore") == 2L
+        && RaidInstanceService.isLockedOut(dao, 683, "PARTIAL_FULL_RAID", wk),
+        "683 received item and weekly lock");
+    check(countInventoryItem(dao, 684, "BossCore") == 0L
+        && !RaidInstanceService.isLockedOut(dao, 684, "PARTIAL_FULL_RAID", wk)
+        && queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + partialRaid
+            + " AND character_id=684") == 0
+        && queryLong(dao, "SELECT gold + dia FROM game_character WHERE id=684") == 0L,
+        "684 rolled back cleanly without lockout, loot log, wallet credit, or item");
+    verifyRaidPhaseAndProgress(dao, partialRaid, "CLEARED", 2, 100);
+
+    // 3. All members full: 684 still full slots, 685 at MaxPossessionLimit -> whole tx rolls back
+    dao.runAtomic(true, conn -> {
+      try {
+        RewardInventory.give(conn, 685, "RaidCapItem", 1);
+      } catch (Exception ex) {
+        throw new IllegalStateException(ex);
+      }
+      return null;
+    });
+    int allFullRaid = prepareTwoMemberRaid(dao, 684, 685, "ALL_FULL_RAID", wk);
+    expectRejectCode(
+        () -> RaidInstanceService.completeRaidClear(dao, allFullRaid, wk, 200L, 20L, "RaidCapItem", 1),
+        "raid_inventory_full", "all members full throws raid_inventory_full");
+    verifyRaidPhaseAndProgress(dao, allFullRaid, "IN_PROGRESS", 2, 100);
+    check(!RaidInstanceService.isLockedOut(dao, 684, "ALL_FULL_RAID", wk)
+        && !RaidInstanceService.isLockedOut(dao, 685, "ALL_FULL_RAID", wk)
+        && queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + allFullRaid) == 0,
+        "all-full rollback leaves no lockout or loot log");
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM character_inventory WHERE character_id IN (684, 685)");
+    }
+    var retried = RaidInstanceService.completeRaidClear(dao, allFullRaid, wk, 200L, 20L, "RaidCapItem", 1);
+    check(retried.grants().size() == 2 && retried.inventoryFullMembers().isEmpty()
+        && countInventoryItem(dao, 684, "RaidCapItem") == 1L
+        && countInventoryItem(dao, 685, "RaidCapItem") == 1L,
+        "retry succeeds after clearing inventory");
+
+    // 4. Unknown bossItemId throws and rolls back entire transaction
+    int unknownRaid = prepareSingleMemberRaid(dao, 686, "UNKNOWN_ITEM_RAID", wk);
+    boolean unknownThrew = false;
+    try {
+      RaidInstanceService.completeRaidClear(dao, unknownRaid, wk, 300L, 30L, "NoSuchBossItem", 1);
+    } catch (IllegalArgumentException | IllegalStateException expected) {
+      unknownThrew = true;
+    }
+    check(unknownThrew, "unknown bossItemId must not be swallowed");
+    verifyRaidPhaseAndProgress(dao, unknownRaid, "IN_PROGRESS", 2, 100);
+    check(!RaidInstanceService.isLockedOut(dao, 686, "UNKNOWN_ITEM_RAID", wk)
+        && queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + unknownRaid) == 0
+        && queryLong(dao, "SELECT gold + dia FROM game_character WHERE id=686") == 0L,
+        "unknown bossItemId rolls back lockout, loot log, and wallet");
+
+    // 5. Blank bossItemId grants gold/dia only without calling RewardInventory.give
+    var currencyOnly = RaidInstanceService.completeRaidClear(dao, unknownRaid, wk, 300L, 30L, "");
+    check(currencyOnly.grants().size() == 1 && "".equals(currencyOnly.grants().get(0).itemId())
+        && queryLong(dao, "SELECT gold FROM game_character WHERE id=686") == 300L
+        && queryLong(dao, "SELECT dia FROM game_character WHERE id=686") == 30L
+        && queryInt(dao, "SELECT COUNT(*) FROM character_inventory WHERE character_id=686") == 0
+        && "".equals(queryStr(dao, "SELECT item_id FROM raid_loot_log WHERE raid_serial=" + unknownRaid)),
+        "blank bossItemId grants gold/dia only with empty item_id log");
+  }
+
+  private static int prepareTwoMemberRaid(
+      P12WaveStateDao dao, int leaderId, int mateId, String region, String wk) {
+    int raid = RaidInstanceService.createRaid(dao, leaderId, leaderId, "L" + leaderId, region, region, 2);
+    check(raid > 0, "created raid " + region);
+    check(RaidInstanceService.joinRaid(dao, raid, mateId, mateId, "M" + mateId, 2, wk),
+        "mate joined " + region);
+    check(RaidInstanceService.startRaid(dao, raid, leaderId, wk), "started " + region);
+    check(RaidInstanceService.advancePhase(dao, raid, 100) == 2, "advanced " + region);
+    check(RaidInstanceService.recordMemberDamage(dao, raid, leaderId, 1000L), "leader dmg " + region);
+    check(RaidInstanceService.recordMemberDamage(dao, raid, mateId, 1000L), "mate dmg " + region);
+    return raid;
+  }
+
+  private static int prepareSingleMemberRaid(P12WaveStateDao dao, int leaderId, String region, String wk) {
+    int raid = RaidInstanceService.createRaid(dao, leaderId, leaderId, "L" + leaderId, region, region, 2);
+    check(raid > 0, "created raid " + region);
+    check(RaidInstanceService.startRaid(dao, raid, leaderId, wk), "started " + region);
+    check(RaidInstanceService.advancePhase(dao, raid, 100) == 2, "advanced " + region);
+    check(RaidInstanceService.recordMemberDamage(dao, raid, leaderId, 1000L), "leader dmg " + region);
+    return raid;
+  }
+
+  private static void fillConsumeTab(P12WaveStateDao dao, int characterId) throws Exception {
+    dao.runAtomic(true, conn -> {
+      try {
+        int cap = InventoryCapacityDao.capacity(conn, characterId, 1);
+        RewardInventory.give(conn, characterId, "FillerItem", cap);
+      } catch (Exception ex) {
+        throw new IllegalStateException(ex);
+      }
+      return null;
+    });
+  }
+
+  private static long countInventoryItem(P12WaveStateDao dao, int characterId, String itemId) throws Exception {
+    try (Connection conn = dao.database().open()) {
+      return RewardInventory.count(conn, characterId, itemId);
+    }
+  }
+
+  private static void expectRejectCode(Runnable action, String expectedCode, String label) {
+    try {
+      action.run();
+      throw new AssertionError("Expected rejection(" + expectedCode + ") for: " + label);
+    } catch (BusinessRejectionException expected) {
+      check(expectedCode.equals(expected.getMessage()),
+          label + " (expected=" + expectedCode + ", actual=" + expected.getMessage() + ")");
+    }
   }
 
   private static void raidMemberReplayAndFinishOrder(P12WaveStateDao dao) throws Exception {
@@ -191,6 +425,38 @@ public final class PhaseEPvpRaidRegression {
     verifySingleActiveRaidAndCreateLockoutGuard(dao);
     verifyUnimplementedMemberOpcodeReturnsFailure(dao);
     verifyUpdateStageStateFailureSuppressesReply(dao, wk);
+    verifyRaidKeyNormalizationAndInvalidWeeks(dao);
+  }
+
+  private static void verifyRaidKeyNormalizationAndInvalidWeeks(P12WaveStateDao dao) throws Exception {
+    int raid = RaidInstanceService.createRaid(dao, 651, 651L, "NormLead", "NormTitle", "  NORM_RAID  ", 1);
+    check(raid > 0, "padded regionId creates raid");
+    check("NORM_RAID".equals(queryStr(dao, "SELECT region_id FROM raid_instance WHERE raid_serial=" + raid)),
+        "createRaid stores trimmed region_id");
+    for (String badWeek : new String[] {"2025-W53", "not-a-week", "2026-W00", "2026-W54", "   "}) {
+      check(!RaidInstanceService.joinRaid(dao, raid, 652, 652L, "NormMate", 2, badWeek),
+          "joinRaid rejects invalid week " + badWeek);
+      check(!RaidInstanceService.startRaid(dao, raid, 651, badWeek),
+          "startRaid rejects invalid week " + badWeek);
+      check(!RaidInstanceService.isLockedOut(dao, 651, "NORM_RAID", badWeek),
+          "isLockedOut returns false for invalid week " + badWeek);
+    }
+    check(RaidInstanceService.joinRaid(dao, raid, 652, 652L, "NormMate", 2, " 2026-W30 "),
+        "joinRaid accepts padded valid ISO week");
+    check(RaidInstanceService.startRaid(dao, raid, 651, "\t2026-W30\n"),
+        "startRaid accepts padded valid ISO week");
+    check(RaidInstanceService.recordMemberDamage(dao, raid, 651, 800L), "norm lead damage");
+    for (String badWeek : new String[] {"2025-W53", "not-a-week", "   "}) {
+      expectReject(() -> RaidInstanceService.completeRaidClear(dao, raid, badWeek, 100L, 10L, "NormCore"),
+          "completeRaidClear rejects invalid week " + badWeek);
+    }
+    var outcome = RaidInstanceService.completeRaidClear(dao, raid, " 2026-W30 ", 100L, 10L, "NormCore");
+    check("NORM_RAID".equals(outcome.regionId()) && "2026-W30".equals(outcome.weekKey()),
+        "completeRaidClear returns normalized regionId and weekKey");
+    check(RaidInstanceService.isLockedOut(dao, 651, "NORM_RAID", "2026-W30"),
+        "unpadded isLockedOut sees normalized lockout");
+    check(RaidInstanceService.isLockedOut(dao, 651, "\tNORM_RAID ", " 2026-W30\n"),
+        "padded isLockedOut sees normalized lockout");
   }
 
   private static void verifyRaidAuthAndStageGating(P12WaveStateDao dao, String wk) throws Exception {
@@ -200,21 +466,30 @@ public final class PhaseEPvpRaidRegression {
     check(Boolean.FALSE.equals(sendMemberAction(dao, 602, RaidInstanceService.OP_RAID_FAIL).get("IsSuccess")),
         "non-leader OP_RAID_FAIL rejected");
     check(!RaidInstanceService.failRaid(dao, raid, 602), "non-leader failRaid rejected");
-    check(Integer.valueOf(1).equals(
-        sendMemberAction(dao, 602, RaidInstanceService.OP_UPDATE_STAGE_STATE).get("Result")),
-        "non-leader OP_UPDATE_STAGE_STATE rejected");
-    check(Integer.valueOf(1).equals(
-        sendMemberAction(dao, 601, RaidInstanceService.OP_UPDATE_STAGE_STATE).get("Result")),
+    Map<String, Object> nonLeaderStage = sendMemberAction(dao, 602, RaidInstanceService.OP_UPDATE_STAGE_STATE);
+    check(!nonLeaderStage.containsKey("Result")
+        && Long.valueOf(0L).equals(nonLeaderStage.get("StageStateStartTime"))
+        && Boolean.TRUE.equals(nonLeaderStage.get("zenith.suppressUnresolvedReply")),
+        "non-leader OP_UPDATE_STAGE_STATE rejected without Result key");
+    Map<String, Object> earlyLeaderStage = sendMemberAction(dao, 601, RaidInstanceService.OP_UPDATE_STAGE_STATE);
+    check(!earlyLeaderStage.containsKey("Result")
+        && Long.valueOf(0L).equals(earlyLeaderStage.get("StageStateStartTime"))
+        && Boolean.TRUE.equals(earlyLeaderStage.get("zenith.suppressUnresolvedReply")),
         "leader OP_UPDATE_STAGE_STATE rejected before server completion");
     verifyRaidPhaseAndProgress(dao, raid, "IN_PROGRESS", 1, 0);
     check(RaidInstanceService.advancePhase(dao, raid, 40) == 2, "server phase 2");
     check(RaidInstanceService.advancePhase(dao, raid, 60) == 3, "server phase 3");
-    check(Integer.valueOf(1).equals(
-        sendMemberAction(dao, 602, RaidInstanceService.OP_UPDATE_STAGE_STATE).get("Result")),
+    Map<String, Object> nonLeaderAfter = sendMemberAction(dao, 602, RaidInstanceService.OP_UPDATE_STAGE_STATE);
+    check(!nonLeaderAfter.containsKey("Result")
+        && Long.valueOf(0L).equals(nonLeaderAfter.get("StageStateStartTime"))
+        && Boolean.TRUE.equals(nonLeaderAfter.get("zenith.suppressUnresolvedReply")),
         "non-leader OP_UPDATE_STAGE_STATE still rejected after server completion");
-    check(Integer.valueOf(0).equals(
-        sendMemberAction(dao, 601, RaidInstanceService.OP_UPDATE_STAGE_STATE).get("Result")),
-        "leader OP_UPDATE_STAGE_STATE accepted after server completion");
+    Map<String, Object> leaderAfter = sendMemberAction(dao, 601, RaidInstanceService.OP_UPDATE_STAGE_STATE);
+    check(!Boolean.TRUE.equals(leaderAfter.get("zenith.suppressUnresolvedReply"))
+        && leaderAfter.get("StageStateStartTime") instanceof Long ts && ts > 0L
+        && leaderAfter.get("ChangeStateStageList") instanceof ContainerPayload stagePayload
+        && stagePayload.arrayItems().size() == 3,
+        "leader OP_UPDATE_STAGE_STATE accepted after server completion with ChangeStateStageList and timestamp");
     verifyRaidPhaseAndProgress(dao, raid, "IN_PROGRESS", 3, 100);
     check(Boolean.TRUE.equals(sendMemberAction(dao, 601, RaidInstanceService.OP_RAID_FAIL).get("IsSuccess")),
         "leader OP_RAID_FAIL accepted");
@@ -365,19 +640,23 @@ public final class PhaseEPvpRaidRegression {
     check(RaidInstanceService.joinRaid(dao, raid, 672, 6720L, "M672", 2, wk), "672 joined");
     check(RaidInstanceService.startRaid(dao, raid, 671, wk), "stage suppress raid started");
     Map<String, Object> nonLeaderOv = sendMemberAction(dao, 672, RaidInstanceService.OP_UPDATE_STAGE_STATE);
-    check(Integer.valueOf(1).equals(nonLeaderOv.get("Result")),
-        "non-leader OP_UPDATE_STAGE_STATE returns Result=1");
+    check(!nonLeaderOv.containsKey("Result")
+        && Long.valueOf(0L).equals(nonLeaderOv.get("StageStateStartTime")),
+        "non-leader OP_UPDATE_STAGE_STATE returns StageStateStartTime=0 without Result");
     check(Boolean.TRUE.equals(nonLeaderOv.get("zenith.suppressUnresolvedReply")),
         "non-leader OP_UPDATE_STAGE_STATE sets zenith.suppressUnresolvedReply=true");
     Map<String, Object> noRaidOv = sendMemberAction(dao, 679, RaidInstanceService.OP_UPDATE_STAGE_STATE);
-    check(Integer.valueOf(1).equals(noRaidOv.get("Result"))
+    check(!noRaidOv.containsKey("Result")
+        && Long.valueOf(0L).equals(noRaidOv.get("StageStateStartTime"))
         && Boolean.TRUE.equals(noRaidOv.get("zenith.suppressUnresolvedReply")),
         "no-active-raid OP_UPDATE_STAGE_STATE suppresses reply");
     check(RaidInstanceService.advancePhase(dao, raid, 100) == 2, "stage suppress phase 2");
     Map<String, Object> leaderOkOv = sendMemberAction(dao, 671, RaidInstanceService.OP_UPDATE_STAGE_STATE);
-    check(Integer.valueOf(0).equals(leaderOkOv.get("Result"))
+    check(leaderOkOv.get("StageStateStartTime") instanceof Long ts && ts > 0L
+        && leaderOkOv.get("ChangeStateStageList") instanceof ContainerPayload stagePayload
+        && stagePayload.arrayItems().size() == 2
         && !Boolean.TRUE.equals(leaderOkOv.get("zenith.suppressUnresolvedReply")),
-        "valid leader OP_UPDATE_STAGE_STATE returns Result=0 without suppression");
+        "valid leader OP_UPDATE_STAGE_STATE returns non-zero timestamp and stages without suppression");
     RaidInstanceService.onDisconnect(dao, 671);
     RaidInstanceService.onDisconnect(dao, 672);
   }
@@ -748,6 +1027,8 @@ public final class PhaseEPvpRaidRegression {
     check(overflowRoom > 0L && overflowRoom != capRoom, "5th player routed to new lobby");
 
     verifyMiniGameAfkAndAuthGuards(dao);
+    verifyMiniGameWireDecodeArraysAndSerials(dao);
+    verifyMiniGameBroadcastAndFivePushes(dao);
   }
 
   private static void verifyMiniGameAfkAndAuthGuards(P12WaveStateDao dao) throws Exception {
@@ -834,6 +1115,495 @@ public final class PhaseEPvpRaidRegression {
         "match ENDED after host settlement");
   }
 
+  private static void verifyMiniGameWireDecodeArraysAndSerials(P12WaveStateDao dao) throws Exception {
+    Session guest = new Session("mg-wire-501", null, null);
+    guest.characterId(501);
+    guest.playerSerial(11);
+    guest.account("Guest501");
+
+    Session host = new Session("mg-wire-502", null, null);
+    host.characterId(502);
+    host.playerSerial(27);
+    host.account("Host502");
+
+    // 1) Malformed payloads rejected without mutating state
+    Map<String, Object> badAuto = sendMiniGame(
+        dao, host, PartyMiniGameService.OP_AUTO_MATCHING, new byte[] {1, 2});
+    check(Integer.valueOf(1).equals(badAuto.get("Result")), "truncated AutoMatching rejected");
+    Map<String, Object> badMode = sendMiniGame(
+        dao, host, PartyMiniGameService.OP_AUTO_MATCHING, new PacketWriter().u32(0).toByteArray());
+    check(Integer.valueOf(1).equals(badMode.get("Result")), "modeType=0 AutoMatching rejected");
+
+    // 2) Host (charId=502, serial=27) creates room with modeType=2; Guest (charId=501, serial=11) joins
+    byte[] mode2Body = new PacketWriter().u32(2).toByteArray();
+    Map<String, Object> autoHostWire = sendMiniGameAndDecode(
+        dao, host, PartyMiniGameService.OP_AUTO_MATCHING, mode2Body);
+    check(((Number) autoHostWire.get("Result")).intValue() == 0, "host AutoMatching modeType=2 ok");
+    Map<String, Object> autoGuestWire = sendMiniGameAndDecode(
+        dao, guest, PartyMiniGameService.OP_AUTO_MATCHING, mode2Body);
+    check(((Number) autoGuestWire.get("Result")).intValue() == 0, "guest AutoMatching modeType=2 ok");
+
+    long matchId = queryLong(dao,
+        "SELECT match_id FROM minigame_match WHERE host_id=502 AND state='LOBBY' ORDER BY match_id DESC LIMIT 1");
+    check(matchId > 0L, "wire match created with host=502");
+    check(queryLong(dao, "SELECT mode_type FROM minigame_match WHERE match_id=" + matchId) == 2L,
+        "AutoMatching persisted mode_type=2");
+    check(PartyMiniGameService.resolvePlayerSerial(matchId, 501) == 11
+        && PartyMiniGameService.resolvePlayerSerial(matchId, 502) == 27,
+        "playerSerial mapping registered for both members");
+
+    // 3) SelectMode with modeType=2 (and test non-host/malformed rejection)
+    Map<String, Object> nonHostSel = sendMiniGame(
+        dao, guest, PartyMiniGameService.OP_SELECT_MODE, new PacketWriter().u32(3).toByteArray());
+    check(Integer.valueOf(1).equals(nonHostSel.get("Result")), "non-host SelectMode rejected");
+    Map<String, Object> badSel = sendMiniGame(
+        dao, host, PartyMiniGameService.OP_SELECT_MODE, new byte[] {2});
+    check(Integer.valueOf(1).equals(badSel.get("Result")), "truncated SelectMode rejected");
+
+    Packet selectModeReply = encodeMiniGameReply(
+        dao, host, PartyMiniGameService.OP_SELECT_MODE, mode2Body);
+    check(queryLong(dao, "SELECT mode_type FROM minigame_match WHERE match_id=" + matchId) == 2L,
+        "SelectMode kept mode_type=2");
+    Map<String, Object> selectDecoded = decodeSelectModeReply(selectModeReply.body());
+    check(((Number) selectDecoded.get("Result")).intValue() == 0, "SelectMode wire Result=0");
+    check(((Number) selectDecoded.get("ActorSerial")).intValue() == 27, "SelectMode wire ActorSerial=27");
+    check(((Number) selectDecoded.get("Type")).intValue() == 2, "SelectMode wire Type=2");
+    check(List.of(11, 27).equals(selectDecoded.get("PlayerSerialList")),
+        "SelectMode wire PlayerSerialList=[11, 27]");
+
+    // 4) Ready(true) -> Ready(false) cancels ready and blocks Start -> Ready(true) allows Start
+    Map<String, Object> badReady = sendMiniGame(
+        dao, guest, PartyMiniGameService.OP_READY, new byte[] {2});
+    check(Integer.valueOf(1).equals(badReady.get("Result")), "invalid bool byte Ready rejected");
+    Map<String, Object> hostReady = sendMiniGameAndDecode(
+        dao, host, PartyMiniGameService.OP_READY, new byte[] {1});
+    check(((Number) hostReady.get("Result")).intValue() == 0
+        && Boolean.TRUE.equals(hostReady.get("IsReady")), "host Ready(true) wire ok");
+    Map<String, Object> guestReadyTrue = sendMiniGameAndDecode(
+        dao, guest, PartyMiniGameService.OP_READY, new byte[] {1});
+    check(Boolean.TRUE.equals(guestReadyTrue.get("IsReady")), "guest Ready(true) wire ok");
+    Map<String, Object> guestReadyFalse = sendMiniGameAndDecode(
+        dao, guest, PartyMiniGameService.OP_READY, new byte[] {0});
+    check(((Number) guestReadyFalse.get("Result")).intValue() == 0
+        && Boolean.FALSE.equals(guestReadyFalse.get("IsReady")), "guest Ready(false) wire ok");
+    check(queryLong(dao,
+        "SELECT is_ready FROM minigame_player WHERE match_id=" + matchId + " AND character_id=501") == 0L,
+        "DB is_ready=0 after Ready(false)");
+    Map<String, Object> blockedStart = sendMiniGameAndDecode(
+        dao, host, PartyMiniGameService.OP_START, new byte[0]);
+    check(((Number) blockedStart.get("Result")).intValue() == 1, "Start rejected while guest unready");
+    Map<String, Object> guestReReady = sendMiniGameAndDecode(
+        dao, guest, PartyMiniGameService.OP_READY, new byte[] {1});
+    check(Boolean.TRUE.equals(guestReReady.get("IsReady")), "guest re-ready wire ok");
+
+    // 5) Set non-default board_index=3 in DB and verify Start wire reply aligns with first actor (501->11)
+    try (Connection conn = dao.database().open(); Statement stmt = conn.createStatement()) {
+      stmt.execute("UPDATE minigame_match SET board_index=3 WHERE match_id=" + matchId);
+    }
+    Map<String, Object> badStart = sendMiniGame(
+        dao, host, PartyMiniGameService.OP_START, new byte[] {1, 2});
+    check(Integer.valueOf(1).equals(badStart.get("Result")), "truncated Start rejected");
+    Map<String, Object> startWire = sendMiniGameAndDecode(
+        dao, host, PartyMiniGameService.OP_START, new byte[0]);
+    check(((Number) startWire.get("Result")).intValue() == 0, "Start wire Result=0");
+    check(((Number) startWire.get("FirstPlayerIndex")).longValue() == 0L,
+        "Start FirstPlayerIndex=0 for charId=501");
+    check(((Number) startWire.get("MarbleBoardIndex")).longValue() == 3L,
+        "Start MarbleBoardIndex matches DB board_index=3");
+    check(((Number) startWire.get("ActorSerial")).intValue() == 11,
+        "Start ActorSerial points to first actor serial=11 (not host 27)");
+    check(queryLong(dao, "SELECT active_actor_id FROM minigame_match WHERE match_id=" + matchId) == 501L,
+        "DB active_actor_id=501");
+
+    // 6) Action wire reply uses scene serials (11 -> 27, never DB id 502) and rejects malformed payloads
+    Map<String, Object> badAction = sendMiniGame(
+        dao, guest, PartyMiniGameService.OP_ACTION, new byte[] {1, 2, 3});
+    check(Integer.valueOf(1).equals(badAction.get("Result")), "truncated Action rejected");
+    Map<String, Object> act1 = sendMiniGameAndDecode(
+        dao, guest, PartyMiniGameService.OP_ACTION, new PacketWriter().u32(0).toByteArray());
+    check(((Number) act1.get("Result")).intValue() == 0, "Action 1 Result=0");
+    check(((Number) act1.get("ActorSerial")).intValue() == 11, "Action 1 ActorSerial=11");
+    check(((Number) act1.get("NextActorSerial")).intValue() == 27,
+        "Action 1 NextActorSerial=27 (not DB charId 502)");
+    long dice1 = ((Number) act1.get("DiceNumber")).longValue();
+    check(dice1 >= 1L && dice1 <= 6L, "Action 1 DiceNumber in 1..6");
+
+    Map<String, Object> act2 = sendMiniGameAndDecode(
+        dao, host, PartyMiniGameService.OP_ACTION, new byte[0]);
+    check(((Number) act2.get("Result")).intValue() == 0, "Action 2 Result=0");
+    check(((Number) act2.get("ActorSerial")).intValue() == 27, "Action 2 ActorSerial=27");
+    check(((Number) act2.get("NextActorSerial")).intValue() == 11,
+        "Action 2 NextActorSerial=11 (not DB charId 501)");
+
+    // 7) Complete a lap for guest (501), report GoalEventStage, then EndEventStage and decode Rank array
+    try (Connection conn = dao.database().open(); Statement stmt = conn.createStatement()) {
+      stmt.execute("UPDATE minigame_player SET laps_completed=1, score=320 WHERE match_id="
+          + matchId + " AND character_id=501");
+      stmt.execute("UPDATE minigame_player SET score=140 WHERE match_id="
+          + matchId + " AND character_id=502");
+    }
+    Map<String, Object> badGoal = sendMiniGame(
+        dao, guest, PartyMiniGameService.OP_GOAL_EVENT_STAGE, new byte[] {1});
+    check(Integer.valueOf(1).equals(badGoal.get("Result")), "truncated GoalEventStage rejected");
+    Map<String, Object> goalWire = sendMiniGameAndDecode(
+        dao, guest, PartyMiniGameService.OP_GOAL_EVENT_STAGE,
+        new PacketWriter().f32(999.0f).toByteArray());
+    check(((Number) goalWire.get("PlayerSerial")).intValue() == 11, "GoalEventStage PlayerSerial=11");
+    check(((Number) goalWire.get("LapTime")).floatValue() > 0.0f
+        && ((Number) goalWire.get("LapTime")).floatValue() < 900.0f,
+        "GoalEventStage uses server-authoritative LapTime");
+
+    Map<String, Object> badEnd = sendMiniGame(
+        dao, host, PartyMiniGameService.OP_END_EVENT_STAGE, new byte[] {1, 2});
+    check(Integer.valueOf(1).equals(badEnd.get("Result")), "oversized EndEventStage rejected");
+    Packet endReply = encodeMiniGameReply(
+        dao, host, PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]);
+    Map<String, Object> endDecoded = decodeEndEventStageReply(endReply.body());
+    check(Boolean.TRUE.equals(endDecoded.get("IsFinalSector")), "EndEventStage IsFinalSector=true");
+    @SuppressWarnings("unchecked")
+    List<Map<String, Object>> ranks = (List<Map<String, Object>>) endDecoded.get("Rank");
+    check(ranks.size() == 2, "EndEventStage Rank array size=2");
+    var expectedEnd = PartyMiniGameService.endEventStage(dao, matchId, System.currentTimeMillis());
+    check(expectedEnd.rankings().size() == 2, "expected rankings size=2");
+    for (int i = 0; i < 2; i++) {
+      var expectedRow = expectedEnd.rankings().get(i);
+      Map<String, Object> wireRow = ranks.get(i);
+      check(((Number) wireRow.get("Rank")).intValue() == expectedRow.rank(), "Rank order " + i);
+      check(((Number) wireRow.get("PlayerSerial")).intValue()
+          == PartyMiniGameService.resolvePlayerSerial(matchId, expectedRow.characterId()),
+          "Rank PlayerSerial " + i);
+      check(((Number) wireRow.get("Score")).intValue() == expectedRow.score(), "Rank Score " + i);
+      check(((Number) wireRow.get("RewardGold")).longValue() == expectedRow.rewardGold(),
+          "Rank RewardGold " + i);
+    }
+    check(((Number) ranks.get(0).get("PlayerSerial")).intValue() == 11
+        && ((Number) ranks.get(1).get("PlayerSerial")).intValue() == 27,
+        "Rank 1 is serial=11 (score=320+) and Rank 2 is serial=27 (score=140)");
+  }
+
+  private static Map<String, Object> sendMiniGame(
+      P12WaveStateDao dao, Session session, int opcode, byte[] body) {
+    Map<String, Object> ov = new LinkedHashMap<>();
+    PartyMiniGameService.handlePacket(dao, session.characterId(), session, new Packet(opcode, body), ov);
+    return ov;
+  }
+
+  private static Packet encodeMiniGameReply(
+      P12WaveStateDao dao, Session session, int opcode, byte[] body) {
+    Map<String, Object> ov = sendMiniGame(dao, session, opcode, body);
+    var route = P12BinaryWireCodec.route(opcode);
+    check(route != null && route.emitsReply(), "route exists for op=0x" + Integer.toHexString(opcode));
+    return P12BinaryWireCodec.encodeReply(route, ov);
+  }
+
+  private static Map<String, Object> sendMiniGameAndDecode(
+      P12WaveStateDao dao, Session session, int opcode, byte[] body) {
+    Packet reply = encodeMiniGameReply(dao, session, opcode, body);
+    return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), reply.body());
+  }
+
+  private static Map<String, Object> decodeSelectModeReply(byte[] body) {
+    var route = P12BinaryWireCodec.route(PartyMiniGameService.OP_SELECT_MODE);
+    PacketReader reader = new PacketReader(body);
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put("Result", (int) reader.u32());
+    out.put("ActorSerial", (int) reader.u32());
+    out.put("Type", (int) reader.u32());
+    var listField = route.fields().get(3);
+    check(reader.u16() == listField.tag16(), "PlayerSerialList tag16");
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "PlayerSerialList ARRAY_TYPE_TAG");
+    int count = (int) reader.u32();
+    List<Integer> serials = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      serials.add((int) reader.u32());
+    }
+    out.put("PlayerSerialList", serials);
+    check(reader.remaining() == 0, "SelectMode reply has no unread trailing bytes");
+    return out;
+  }
+
+  private static Map<String, Object> decodeEndEventStageReply(byte[] body) {
+    var route = P12BinaryWireCodec.route(PartyMiniGameService.OP_END_EVENT_STAGE);
+    PacketReader reader = new PacketReader(body);
+    Map<String, Object> out = new LinkedHashMap<>();
+    var rankField = route.fields().get(0);
+    check(reader.u16() == rankField.tag16(), "Rank tag16");
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "Rank ARRAY_TYPE_TAG");
+    int count = (int) reader.u32();
+    List<Map<String, Object>> ranks = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i), "Rank itemTag16 " + i);
+      check(reader.u16() == PartyMiniGameService.RANK_ENTRY_TYPE16, "Rank RANK_ENTRY_TYPE16 " + i);
+      Map<String, Object> row = new LinkedHashMap<>();
+      row.put("Rank", (int) reader.u32());
+      row.put("PlayerSerial", (int) reader.u32());
+      int codeUnits = reader.u16();
+      byte[] rawStr = reader.bytes(codeUnits * 2);
+      check(codeUnits >= 1 && rawStr[rawStr.length - 1] == 0 && rawStr[rawStr.length - 2] == 0,
+          "Rank PlayerName null-terminated wstring");
+      row.put("PlayerName", new String(rawStr, 0, rawStr.length - 2, StandardCharsets.UTF_16LE));
+      row.put("Score", (int) reader.u32());
+      row.put("LapTimeMs", reader.u64());
+      row.put("RewardGold", reader.u64());
+      ranks.add(row);
+    }
+    out.put("Rank", ranks);
+    int isFinal = reader.u8();
+    check(isFinal <= 1, "IsFinalSector valid bool");
+    out.put("IsFinalSector", isFinal == 1);
+    check(reader.remaining() == 0, "EndEventStage reply has no unread trailing bytes");
+    return out;
+  }
+
+  private static void verifyMiniGameBroadcastAndFivePushes(P12WaveStateDao dao) throws Exception {
+    try (Connection conn = dao.database().open(); Statement stmt = conn.createStatement()) {
+      stmt.execute("INSERT OR IGNORE INTO game_character(id, gold, dia) VALUES"
+          + "(601, 0, 0),(602, 0, 0),(603, 0, 0),(604, 0, 0),(611, 0, 0),(612, 0, 0),(613, 0, 0)");
+    }
+    Session s1 = createMiniGameSession("mg-s1", 601, 6001, "Hero1");
+    Session s2 = createMiniGameSession("mg-s2", 602, 6002, "Hero2");
+    Session s3 = createMiniGameSession("mg-s3", 603, 6003, "Hero3");
+    Session s4 = createMiniGameSession("mg-s4", 604, 6004, "Outsider");
+    Map<String, List<Packet>> inbox = new LinkedHashMap<>();
+    inbox.put(s1.id(), new ArrayList<>());
+    inbox.put(s2.id(), new ArrayList<>());
+    inbox.put(s3.id(), new ArrayList<>());
+    inbox.put(s4.id(), new ArrayList<>());
+    PartyMiniGameService.setPacketSender(
+        (sess, pkt) -> inbox.computeIfAbsent(sess.id(), ignored -> new ArrayList<>()).add(pkt));
+    try {
+      long outsiderMatch = PartyMiniGameService.autoMatch(dao, 604, "Outsider", 99);
+      PartyMiniGameBroadcaster.register(outsiderMatch, 604, s4);
+
+      Map<String, Object> ov = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(dao, 601, s1, new Packet(PartyMiniGameService.OP_AUTO_MATCHING, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "s1 auto match ok");
+      ov.clear();
+      PartyMiniGameService.handlePacket(dao, 602, s2, new Packet(PartyMiniGameService.OP_AUTO_MATCHING, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "s2 auto match ok");
+      ov.clear();
+      PartyMiniGameService.handlePacket(dao, 603, s3, new Packet(PartyMiniGameService.OP_AUTO_MATCHING, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "s3 auto match ok");
+      long matchId = queryLong(dao, "SELECT match_id FROM minigame_player WHERE character_id=601");
+      check(PartyMiniGameService.roomSessionCount(matchId) == 3, "3 sessions registered in room");
+      check(inbox.values().stream().allMatch(List::isEmpty), "auto matching emits 0 broadcasts");
+
+      // SelectMode broadcast to teammates only
+      ov.clear();
+      PartyMiniGameService.handlePacket(dao, 601, s1, new Packet(PartyMiniGameService.OP_SELECT_MODE, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "select mode ok");
+      check(inbox.get(s1.id()).isEmpty(), "select mode not echoed to requester");
+      check(inbox.get(s2.id()).size() == 1 && inbox.get(s3.id()).size() == 1, "teammates receive SelectMode");
+      Map<String, Object> decMode = decodeSelectModeReply(inbox.get(s2.id()).get(0).body());
+      check(((Number) decMode.get("ActorSerial")).intValue() == 6001
+          && ((Number) decMode.get("Type")).intValue() == 1, "SelectMode fields decoded");
+      check(inbox.get(s4.id()).isEmpty(), "outsider gets 0 SelectMode frames");
+      inbox.values().forEach(List::clear);
+
+      // Ready broadcast for all 3 players
+      for (Session readySess : List.of(s1, s2, s3)) {
+        ov.clear();
+        PartyMiniGameService.handlePacket(dao, readySess.characterId(), readySess,
+            new Packet(PartyMiniGameService.OP_READY, new byte[0]), ov);
+        check(Integer.valueOf(0).equals(ov.get("Result")), "ready ok");
+        check(inbox.get(readySess.id()).isEmpty(), "ready not echoed to requester");
+        for (Session peer : List.of(s1, s2, s3)) {
+          if (peer == readySess) {
+            continue;
+          }
+          check(inbox.get(peer.id()).size() == 1, "peer receives Ready");
+          Map<String, Object> decReady = P12BinaryWireCodec.decodeS2c(
+              PartyMiniGameBroadcaster.S2C_READY, inbox.get(peer.id()).get(0).body());
+          check(Boolean.TRUE.equals(decReady.get("IsReady"))
+              && ((Number) decReady.get("ActorSerial")).intValue() == readySess.playerSerial(),
+              "Ready fields decoded");
+        }
+        check(inbox.get(s4.id()).isEmpty(), "outsider gets 0 Ready frames");
+        inbox.values().forEach(List::clear);
+      }
+
+      // Rejected non-host Start -> 0 broadcasts
+      ov.clear();
+      PartyMiniGameService.handlePacket(dao, 602, s2, new Packet(PartyMiniGameService.OP_START, new byte[0]), ov);
+      check(Integer.valueOf(1).equals(ov.get("Result")), "non-host start rejected");
+      check(inbox.values().stream().allMatch(List::isEmpty), "rejected start emits 0 broadcasts");
+
+      // Host Start -> teammates receive Start
+      ov.clear();
+      PartyMiniGameService.handlePacket(dao, 601, s1, new Packet(PartyMiniGameService.OP_START, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "host start ok");
+      check(inbox.get(s1.id()).isEmpty(), "start not echoed to requester");
+      check(inbox.get(s2.id()).size() == 1 && inbox.get(s3.id()).size() == 1, "teammates receive Start");
+      Map<String, Object> decStart = P12BinaryWireCodec.decodeS2c(
+          PartyMiniGameBroadcaster.S2C_START, inbox.get(s2.id()).get(0).body());
+      check(((Number) decStart.get("MarbleBoardIndex")).longValue() == 1L
+          && ((Number) decStart.get("ActorSerial")).intValue() == 6001, "Start fields decoded");
+      check(inbox.get(s4.id()).isEmpty(), "outsider gets 0 Start frames");
+      inbox.values().forEach(List::clear);
+
+      // Rejected out-of-turn Action -> 0 broadcasts
+      ov.clear();
+      PartyMiniGameService.handlePacket(dao, 602, s2, new Packet(PartyMiniGameService.OP_ACTION, new byte[0]), ov);
+      check(Integer.valueOf(1).equals(ov.get("Result")), "out-of-turn action rejected");
+      check(inbox.values().stream().allMatch(List::isEmpty), "rejected action emits 0 broadcasts");
+
+      // Valid Action by s1 -> teammates get Action(55283), all get ChangedEventPoint(39165), plus TileReward(30382) if tile%3==0
+      ov.clear();
+      PartyMiniGameService.handlePacket(dao, 601, s1, new Packet(PartyMiniGameService.OP_ACTION, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "s1 action ok");
+      check(inbox.get(s1.id()).stream().noneMatch(p -> p.opcode() == PartyMiniGameBroadcaster.S2C_ACTION),
+          "requester does not get duplicate Action broadcast");
+      for (Session peer : List.of(s2, s3)) {
+        List<Packet> actPkts = inbox.get(peer.id()).stream()
+            .filter(p -> p.opcode() == PartyMiniGameBroadcaster.S2C_ACTION).toList();
+        check(actPkts.size() == 1, "teammate receives 1 Action broadcast");
+        Map<String, Object> decAct = P12BinaryWireCodec.decodeS2c(
+            PartyMiniGameBroadcaster.S2C_ACTION, actPkts.get(0).body());
+        check(((Number) decAct.get("ActorSerial")).intValue() == 6001
+            && ((Number) decAct.get("NextActorSerial")).intValue() == 6002,
+            "Action broadcast fields match");
+      }
+      for (Session member : List.of(s1, s2, s3)) {
+        List<Packet> ptPkts = inbox.get(member.id()).stream()
+            .filter(p -> p.opcode() == PartyMiniGameBroadcaster.S2C_CHANGED_EVENT_POINT).toList();
+        check(ptPkts.size() == 1, "member receives ChangedEventPoint push");
+        List<Map.Entry<byte[], byte[]>> entries = P12BinaryWireCodec.decodeFixedMapS2c(
+            PartyMiniGameBroadcaster.S2C_CHANGED_EVENT_POINT, ptPkts.get(0).body(), 4, 4);
+        check(entries.size() == 3, "ChangedEventPoint contains all 3 room players");
+        PacketReader kr = new PacketReader(entries.get(0).getKey());
+        PacketReader vr = new PacketReader(entries.get(0).getValue());
+        check(kr.u32() == 6001L && vr.u32() > 0L, "ChangedEventPoint entry matches s1 score");
+      }
+      check(inbox.get(s4.id()).isEmpty(), "outsider gets 0 Action/Point frames");
+      inbox.values().forEach(List::clear);
+
+      // Verify TileReward(30382) wire round-trip and live trigger when landing on bonus tile
+      Packet tilePkt = PartyMiniGameBroadcaster.encodeTileReward(6001, "Gold", 45L, 6L);
+      Map<String, Object> decTile = P12BinaryWireCodec.decodeS2c(
+          PartyMiniGameBroadcaster.S2C_TILE_REWARD, tilePkt.body());
+      check(((Number) decTile.get("ActorSerial")).intValue() == 6001
+          && "Gold".equals(decTile.get("ItemId"))
+          && ((Number) decTile.get("Count")).longValue() == 45L
+          && ((Number) decTile.get("TilePosition")).longValue() == 6L,
+          "TileReward 30382 decodeS2c exact match");
+      Packet emptyPoints = PartyMiniGameBroadcaster.encodeChangedEventPoint(matchId, Map.of());
+      Map<String, Object> decEmptyPts = P12BinaryWireCodec.decodeS2c(
+          PartyMiniGameBroadcaster.S2C_CHANGED_EVENT_POINT, emptyPoints.body());
+      check(((Number) decEmptyPts.get("EventPoints")).longValue() == 0L,
+          "ChangedEventPoint empty decodeS2c succeeds");
+
+      // Advance s1 to complete a lap so GoalEventStage and EndEventStage succeed
+      dao.runAtomic(true, conn -> {
+        try (PreparedStatement ps = conn.prepareStatement(
+            "UPDATE minigame_player SET laps_completed=1 WHERE match_id=? AND character_id=601")) {
+          ps.setLong(1, matchId);
+          ps.executeUpdate();
+        }
+        return null;
+      });
+      ov.clear();
+      PartyMiniGameService.handlePacket(dao, 601, s1,
+          new Packet(PartyMiniGameService.OP_GOAL_EVENT_STAGE, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "goal event stage ok");
+      check(inbox.get(s1.id()).stream().noneMatch(p -> p.opcode() == PartyMiniGameBroadcaster.S2C_GOAL_EVENT_STAGE),
+          "goal not echoed to requester");
+      for (Session peer : List.of(s2, s3)) {
+        List<Packet> goalPkts = inbox.get(peer.id()).stream()
+            .filter(p -> p.opcode() == PartyMiniGameBroadcaster.S2C_GOAL_EVENT_STAGE).toList();
+        check(goalPkts.size() == 1, "teammate receives GoalEventStage");
+        Map<String, Object> decGoal = P12BinaryWireCodec.decodeS2c(
+            PartyMiniGameBroadcaster.S2C_GOAL_EVENT_STAGE, goalPkts.get(0).body());
+        check(((Number) decGoal.get("PlayerSerial")).intValue() == 6001
+            && ((Number) decGoal.get("LapTime")).floatValue() > 0.0f, "GoalEventStage fields decoded");
+      }
+      for (Session member : List.of(s1, s2, s3)) {
+        check(inbox.get(member.id()).stream()
+            .anyMatch(p -> p.opcode() == PartyMiniGameBroadcaster.S2C_CHANGED_EVENT_POINT),
+            "all members receive ChangedEventPoint after GoalEventStage");
+      }
+      check(inbox.get(s4.id()).isEmpty(), "outsider gets 0 Goal frames");
+      inbox.values().forEach(List::clear);
+
+      // EndEventStage -> teammates get EndEventStage(19732), ALL get End(21176), room registry cleared
+      ov.clear();
+      PartyMiniGameService.handlePacket(dao, 601, s1,
+          new Packet(PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "end event stage ok");
+      check(inbox.get(s1.id()).stream().noneMatch(p -> p.opcode() == PartyMiniGameBroadcaster.S2C_END_EVENT_STAGE),
+          "EndEventStage not echoed to requester");
+      for (Session peer : List.of(s2, s3)) {
+        List<Packet> endStagePkts = inbox.get(peer.id()).stream()
+            .filter(p -> p.opcode() == PartyMiniGameBroadcaster.S2C_END_EVENT_STAGE).toList();
+        check(endStagePkts.size() == 1, "teammate receives EndEventStage");
+        Map<String, Object> decEndStage = decodeEndEventStageReply(endStagePkts.get(0).body());
+        check(Boolean.TRUE.equals(decEndStage.get("IsFinalSector")), "EndEventStage decoded");
+      }
+      for (Session member : List.of(s1, s2, s3)) {
+        List<Packet> endPkts = inbox.get(member.id()).stream()
+            .filter(p -> p.opcode() == PartyMiniGameBroadcaster.S2C_END).toList();
+        check(endPkts.size() == 1, "all room members receive 21176 End");
+        Map<String, Object> decEnd = P12BinaryWireCodec.decodeS2c(
+            PartyMiniGameBroadcaster.S2C_END, endPkts.get(0).body());
+        check(((Number) decEnd.get("EndType")).intValue() == PartyMiniGameBroadcaster.END_TYPE_NORMAL
+            && ((Number) decEnd.get("PlayerEndRewardInfoList")).longValue() == 0L,
+            "21176 End decodeS2c exact match");
+      }
+      check(!PartyMiniGameService.hasRoom(matchId) && PartyMiniGameService.roomSessionCount(matchId) == 0,
+          "room session index cleared after EndEventStage");
+      check(inbox.get(s4.id()).isEmpty(), "outsider received 0 frames across entire match");
+      PartyMiniGameService.onDisconnect(dao, 604);
+
+      // Kick(25149) + per-session error isolation
+      Session k1 = createMiniGameSession("mg-k1", 611, 6111, "K1");
+      Session k2 = createMiniGameSession("mg-k2", 612, 6112, "K2");
+      Session k3 = createMiniGameSession("mg-k3", 613, 6113, "K3");
+      long kickMatch = PartyMiniGameService.autoMatch(dao, 611, "K1", 98);
+      PartyMiniGameService.autoMatch(dao, 612, "K2", 98);
+      PartyMiniGameService.autoMatch(dao, 613, "K3", 98);
+      PartyMiniGameBroadcaster.register(kickMatch, 611, k1);
+      PartyMiniGameBroadcaster.register(kickMatch, 612, k2);
+      PartyMiniGameBroadcaster.register(kickMatch, 613, k3);
+      List<Packet> k1Inbox = new ArrayList<>();
+      List<Packet> k3Inbox = new ArrayList<>();
+      PartyMiniGameService.setPacketSender((sess, pkt) -> {
+        if (sess == k2) {
+          throw new IllegalStateException("simulated broken channel");
+        }
+        if (sess == k1) {
+          k1Inbox.add(pkt);
+        } else if (sess == k3) {
+          k3Inbox.add(pkt);
+        }
+      });
+      check(PartyMiniGameService.kickPlayer(dao, kickMatch, 611), "kickPlayer succeeded");
+      check(k1Inbox.size() == 1 && k1Inbox.get(0).opcode() == PartyMiniGameBroadcaster.S2C_KICK,
+          "kicked session receives 25149 Kick");
+      Map<String, Object> decKick = P12BinaryWireCodec.decodeS2c(
+          PartyMiniGameBroadcaster.S2C_KICK, k1Inbox.get(0).body());
+      check(decKick.isEmpty(), "25149 Kick decodeS2c succeeds with 0 unread bytes");
+      check(k3Inbox.size() == 1 && k3Inbox.get(0).opcode() == PartyMiniGameBroadcaster.S2C_LEAVE,
+          "healthy teammate still receives 55158 Leave despite broken peer");
+      Map<String, Object> decLeave = P12BinaryWireCodec.decodeS2c(
+          PartyMiniGameBroadcaster.S2C_LEAVE, k3Inbox.get(0).body());
+      check("K1".equals(decLeave.get("PlayerId"))
+          && ((Number) decLeave.get("ActorSerial")).intValue() == 6111
+          && ((Number) decLeave.get("NextActorSerial")).intValue() == 0,
+          "55158 Leave decodeS2c fields match");
+      PartyMiniGameService.onDisconnect(dao, 612);
+      PartyMiniGameService.onDisconnect(dao, 613);
+    } finally {
+      PartyMiniGameService.resetPacketSender();
+    }
+  }
+
+  private static Session createMiniGameSession(String id, int charId, int serial, String account) {
+    Session s = new Session(id, null, Stage.GAME);
+    s.characterId(charId);
+    s.playerSerial(serial);
+    s.account(account);
+    return s;
+  }
+
   private static long queryLong(P12WaveStateDao dao, String sql) throws Exception {
     try (Connection conn = dao.database().open();
         Statement stmt = conn.createStatement();
@@ -845,7 +1615,10 @@ public final class PhaseEPvpRaidRegression {
   private static void testOpcodeCoverageCounts() {
     check(PvpMatchService.SUPPORTED_OPCODES.size() == 57, "57 unique PvpSystem ops (62 wire rows)");
     check(RaidInstanceService.SUPPORTED_OPCODES.size() == 28, "28 RaidSystem ops");
-    check(RankingPersistenceService.SUPPORTED_OPCODES.size() == 25, "25 RankSystem ops");
+    check(RankingPersistenceService.SUPPORTED_OPCODES.size() == 22, "22 RankSystem ops (3 owned by P4ReadOnlyQueries)");
+    check(!RankingPersistenceService.supports(0x4BB9), "0x4BB9 owned by P4ReadOnlyQueries");
+    check(!RankingPersistenceService.supports(0xC356), "0xC356 owned by P4ReadOnlyQueries");
+    check(!RankingPersistenceService.supports(0xA135), "0xA135 owned by P4ReadOnlyQueries");
     check(GuildExpeditionService.SUPPORTED_OPCODES.size() == 6, "6 GuildExpeditionSystem ops");
     check(PartyMiniGameService.SUPPORTED_OPCODES.size() == 7, "7 PartyMiniGameSystem ops");
   }
@@ -1126,6 +1899,8 @@ public final class PhaseEPvpRaidRegression {
     PartyMiniGameService.onDisconnect(dao, 822);
     check("PLAYING".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + play)),
         "minigame continues with 2 players");
+    check(queryInt(dao, "SELECT host_id FROM minigame_match WHERE match_id=" + play) == 823,
+        "PLAYING host_id transferred to 823 after host 822 disconnect");
     check(queryInt(dao, "SELECT active_actor_id FROM minigame_match WHERE match_id=" + play) == 823,
         "turn advanced to next player");
 
@@ -1169,6 +1944,194 @@ public final class PhaseEPvpRaidRegression {
         "new host B can startMatch");
     check("PLAYING".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + handover)),
         "transferred lobby transitioned to PLAYING");
+  }
+
+  private static void testPartyMiniGameSettlementSyncActivityAndLifecycle(P12WaveStateDao dao)
+      throws Exception {
+    try (Connection conn = dao.database().open(); Statement stmt = conn.createStatement()) {
+      stmt.execute("INSERT OR IGNORE INTO game_character(id, gold, dia) VALUES"
+          + "(901, 0, 0),(902, 0, 0),(903, 0, 0),(904, 0, 0),(905, 0, 0),"
+          + "(911, 0, 0),(912, 0, 0),(913, 0, 0),(921, 0, 0),(922, 0, 0)");
+    }
+    AtomicLong fakeNow = new AtomicLong(1_000_000L);
+    List<String> walletSyncEvents = new ArrayList<>();
+    try {
+      PartyMiniGameService.setClock(fakeNow::get);
+      PartyMiniGameService.setRoomWalletSyncHook(
+          (matchId, charId, rewardGold) -> walletSyncEvents.add(matchId + ":" + charId + ":" + rewardGold));
+
+      // 1) Wallet sync key, room-wide callback (1x per rewarded online member), activity rank, and idempotency
+      long syncMatch = PartyMiniGameService.autoMatch(dao, 901, "SyncHost", 31);
+      check(PartyMiniGameService.autoMatch(dao, 902, "SyncGuest", 31) == syncMatch, "sync pair matched");
+      check(PartyMiniGameService.autoMatch(dao, 903, "SyncAfk", 31) == syncMatch, "sync afk joined");
+      check(PartyMiniGameService.setReady(dao, syncMatch, 901, true), "901 ready");
+      check(PartyMiniGameService.setReady(dao, syncMatch, 902, true), "902 ready");
+      check(PartyMiniGameService.setReady(dao, syncMatch, 903, true), "903 ready");
+      check(PartyMiniGameService.startMatch(dao, syncMatch, 901, fakeNow.get()), "sync match started");
+
+      // 901 & 902 play; 903 stays at 0 actions (AFK)
+      PartyMiniGameService.performAction(dao, syncMatch, 901, 6, fakeNow.addAndGet(1_000L));
+      PartyMiniGameService.performAction(dao, syncMatch, 902, 2, fakeNow.addAndGet(1_000L));
+      fakeNow.addAndGet(185_000L);
+
+      Map<String, Object> endOv = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(dao, 901, null,
+          new Packet(PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]), endOv);
+      check(Integer.valueOf(0).equals(endOv.get("Result")), "sync match end accepted");
+      check(Boolean.TRUE.equals(endOv.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+          "first EndEventStage sets STOCK_GOLD_SYNC_KEY=true");
+      check(walletSyncEvents.size() == 2,
+          "room wallet sync fires once per rewarded online member (901 & 902, excluding 0-gold AFK 903)");
+      check(walletSyncEvents.stream().anyMatch(e -> e.startsWith(syncMatch + ":901:")), "wallet sync for 901");
+      check(walletSyncEvents.stream().anyMatch(e -> e.startsWith(syncMatch + ":902:")), "wallet sync for 902");
+
+      var rank901 = PartyAndRankActivity.queryMyActivityRank(dao, PartyMiniGameService.ACTIVITY_RANK_ID, 901);
+      var rank902 = PartyAndRankActivity.queryMyActivityRank(dao, PartyMiniGameService.ACTIVITY_RANK_ID, 902);
+      var rank903 = PartyAndRankActivity.queryMyActivityRank(dao, PartyMiniGameService.ACTIVITY_RANK_ID, 903);
+      check(rank901 != null && rank901.score() > 0L, "active player 901 recorded in activity rank");
+      check(rank902 != null && rank902.score() > 0L, "active player 902 recorded in activity rank");
+      check(rank903 == null, "0-action AFK player 903 excluded from activity rank");
+      check(queryLong(dao, "SELECT gold FROM game_character WHERE id=903") == 0L, "AFK 903 gets 0 gold");
+
+      // Duplicate EndEventStage must be idempotent: newlySettled=false, no second wallet sync, no double score
+      long score901Before = rank901.score();
+      var dupEnd = PartyMiniGameService.endEventStage(dao, syncMatch, 901, fakeNow.get());
+      check(!dupEnd.newlySettled(), "duplicate endEventStage newlySettled=false");
+      check(walletSyncEvents.size() == 2, "duplicate endEventStage does not re-trigger wallet sync");
+      check(PartyAndRankActivity.queryMyActivityRank(dao, PartyMiniGameService.ACTIVITY_RANK_ID, 901).score()
+          == score901Before, "duplicate endEventStage does not double-count activity score");
+
+      Map<String, Object> dupPktOv = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(dao, 901, null,
+          new Packet(PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]), dupPktOv);
+      check(!Boolean.TRUE.equals(dupPktOv.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+          "duplicate EndEventStage packet does not set STOCK_GOLD_SYNC_KEY");
+
+      // 2) PLAYING 3-player host disconnect handover -> new host settles after teammate goals
+      long hoMatch = PartyMiniGameService.autoMatch(dao, 911, "HO1", 32);
+      PartyMiniGameService.autoMatch(dao, 912, "HO2", 32);
+      PartyMiniGameService.autoMatch(dao, 913, "HO3", 32);
+      PartyMiniGameService.setReady(dao, hoMatch, 911, true);
+      PartyMiniGameService.setReady(dao, hoMatch, 912, true);
+      PartyMiniGameService.setReady(dao, hoMatch, 913, true);
+      long hoStart = fakeNow.addAndGet(10_000L);
+      check(PartyMiniGameService.startMatch(dao, hoMatch, 911, hoStart), "3p handover match started");
+      PartyMiniGameService.onDisconnect(dao, 911);
+      check(queryInt(dao, "SELECT host_id FROM minigame_match WHERE match_id=" + hoMatch) == 912,
+          "PLAYING host_id handed over from 911 to 912");
+      check(queryInt(dao, "SELECT active_actor_id FROM minigame_match WHERE match_id=" + hoMatch) == 912,
+          "PLAYING active_actor_id handed over from 911 to 912");
+
+      // 913 completes a full lap (4 rolls of 6 = 24 tiles)
+      PartyMiniGameService.performAction(dao, hoMatch, 912, 1, fakeNow.addAndGet(1_000L));
+      PartyMiniGameService.performAction(dao, hoMatch, 913, 6, fakeNow.addAndGet(1_000L));
+      PartyMiniGameService.performAction(dao, hoMatch, 912, 1, fakeNow.addAndGet(1_000L));
+      PartyMiniGameService.performAction(dao, hoMatch, 913, 6, fakeNow.addAndGet(1_000L));
+      PartyMiniGameService.performAction(dao, hoMatch, 912, 1, fakeNow.addAndGet(1_000L));
+      PartyMiniGameService.performAction(dao, hoMatch, 913, 6, fakeNow.addAndGet(1_000L));
+      PartyMiniGameService.performAction(dao, hoMatch, 912, 1, fakeNow.addAndGet(1_000L));
+      PartyMiniGameService.performAction(dao, hoMatch, 913, 6, fakeNow.addAndGet(1_000L));
+      check(PartyMiniGameService.goalEventStage(dao, hoMatch, 913, fakeNow.addAndGet(1_000L)) > 0L,
+          "913 goal recorded");
+      var hoEnd = PartyMiniGameService.endEventStage(dao, hoMatch, 912, fakeNow.addAndGet(1_000L));
+      check(hoEnd.newlySettled(), "new host 912 settles early after 913 goal");
+      check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + hoMatch)),
+          "handover match ENDED");
+
+      // 3) Single-turn timeout auto-advance + startup stale cleanup + online lobby filter
+      long toMatch = PartyMiniGameService.autoMatch(dao, 921, "TO1", 33);
+      PartyMiniGameService.autoMatch(dao, 922, "TO2", 33);
+      PartyMiniGameService.setReady(dao, toMatch, 921, true);
+      PartyMiniGameService.setReady(dao, toMatch, 922, true);
+      long toStart = fakeNow.addAndGet(10_000L);
+      check(PartyMiniGameService.startMatch(dao, toMatch, 921, toStart), "timeout match started");
+      fakeNow.addAndGet((PartyMiniGameService.DEFAULT_TURN_TIMEOUT_SEC + 1) * 1000L);
+      var sweep = PartyMiniGameService.processTimeouts(dao);
+      check(sweep.turnsAdvanced() >= 1, "turn timeout sweep advanced stalled turn");
+      check(queryInt(dao, "SELECT time_over_count FROM minigame_player WHERE match_id=" + toMatch
+          + " AND character_id=921") == 1, "921 time_over_count incremented to 1");
+      check(queryInt(dao, "SELECT active_actor_id FROM minigame_match WHERE match_id=" + toMatch) == 922,
+          "active_actor_id rotated to 922 after 921 turn timeout");
+
+      // Online session filter skips zombie lobby
+      long zombieLobby = PartyMiniGameService.autoMatch(dao, 904, "ZOMBIE", 34);
+      PartyMiniGameService.setOnlineSessionChecker(id -> Set.of(905).contains(id));
+      long healthyLobby = PartyMiniGameService.autoMatch(dao, 905, "LIVE", 34);
+      check(healthyLobby > 0L && healthyLobby != zombieLobby,
+          "onlineSessionChecker skips zombie lobby and creates healthy lobby");
+      PartyMiniGameService.setOnlineSessionChecker(null);
+
+      // Startup stale cleanup closes leftover LOBBY & PLAYING matches
+      int cleaned = PartyMiniGameService.cleanupStaleMatchesOnStartup(dao, fakeNow.addAndGet(1_000L));
+      check(cleaned >= 3, "cleanupStaleMatchesOnStartup closed residual LOBBY/PLAYING matches");
+      check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + zombieLobby)),
+          "zombie lobby ENDED after startup cleanup");
+      check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + toMatch)),
+          "stalled PLAYING match ENDED after startup cleanup");
+      long postRestartLobby = PartyMiniGameService.autoMatch(dao, 905, "LIVE", 34);
+      check(postRestartLobby > 0L && postRestartLobby != zombieLobby && postRestartLobby != healthyLobby,
+          "post-restart autoMatch creates brand new lobby");
+
+      // 4) Lobby ready timeout evicts unready players and closes empty lobby
+      long lobbyTimeoutRoom = PartyMiniGameService.autoMatch(dao, 904, "IDLE_HOST", 35);
+      fakeNow.addAndGet((PartyMiniGameService.DEFAULT_LOBBY_READY_TIMEOUT_SEC + 1) * 1000L);
+      var lobbySweep = PartyMiniGameService.processTimeouts(dao);
+      check(lobbySweep.lobbiesCleaned() >= 1, "lobby ready timeout sweep cleaned expired lobby");
+      check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + lobbyTimeoutRoom)),
+          "expired unready lobby closed");
+
+      // 5) TileReward inventory grant, STOCK_INVENTORY_SYNC_KEY, and 30382 packet push
+      try (Connection conn = dao.database().open(); Statement stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
+            + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
+            + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
+        stmt.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map("
+            + "code TEXT PRIMARY KEY, tab_value INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'ACCOUNT')");
+        stmt.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+            + "slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+            + "item_serial INTEGER NOT NULL, item_serial_hi INTEGER NOT NULL, "
+            + "item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL, "
+            + "grade TEXT NOT NULL, durability REAL NOT NULL, "
+            + "stack_count INTEGER NOT NULL, equipped INTEGER NOT NULL, tab INTEGER NOT NULL, "
+            + "option_choice TEXT NOT NULL DEFAULT '')");
+        stmt.execute("INSERT OR IGNORE INTO inventory_tab_map(code, tab_value, scope) VALUES('CONSUME', 2, 'ACCOUNT')");
+        stmt.execute("INSERT OR IGNORE INTO ItemInfo(row_id, Id, InventoryTab, MaxStackCount, "
+            + "MaxPossessionLimit, Grade, EquipInfo_MaxDurability) "
+            + "VALUES(7001, 'Event_Bind_EnhanceStone', 'CONSUME', 999, 999, 'COMMON', 0.0)");
+      }
+      List<Packet> tilePackets = new ArrayList<>();
+      PartyMiniGameService.setTileRewardPushHook((mid, cid, grant, pkt) -> {
+        if (pkt != null) {
+          tilePackets.add(pkt);
+        }
+      });
+      long tileMatch = PartyMiniGameService.autoMatch(dao, 921, "TR1", 36);
+      PartyMiniGameService.autoMatch(dao, 922, "TR2", 36);
+      PartyMiniGameService.setReady(dao, tileMatch, 921, true);
+      PartyMiniGameService.setReady(dao, tileMatch, 922, true);
+      long tileStart = fakeNow.addAndGet(1_000L);
+      check(PartyMiniGameService.startMatch(dao, tileMatch, 921, tileStart), "tile reward match started");
+      var tileRes = PartyMiniGameService.performAction(dao, tileMatch, 921, 6, fakeNow.addAndGet(1_000L));
+      check(tileRes.newPos() == 6 && tileRes.tileReward() != null
+          && "Event_Bind_EnhanceStone".equals(tileRes.tileReward().itemId())
+          && !tileRes.syncedSlots().isEmpty(),
+          "landing on tile 6 grants Event_Bind_EnhanceStone and returns synced inventory slots");
+      check(queryLong(dao, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+          + "WHERE character_id=921 AND item_id='Event_Bind_EnhanceStone'") == 1L,
+          "tile reward item persisted in character_inventory");
+      Packet tilePkt = PartyMiniGameService.buildTileRewardPacket(tileRes.tileReward());
+      check(tilePkt != null && tilePkt.opcode() == PartyMiniGameService.S2C_TILE_REWARD,
+          "30382 TileReward packet encodes cleanly");
+      PartyMiniGameService.cleanupStaleMatchesOnStartup(dao, fakeNow.addAndGet(1_000L));
+    } finally {
+      PartyMiniGameService.stopTimeoutScheduler();
+      PartyMiniGameService.setRoomWalletSyncHook(null);
+      PartyMiniGameService.setTileRewardPushHook(null);
+      PartyMiniGameService.setOnlineSessionChecker(null);
+      PartyMiniGameService.resetClock();
+    }
   }
 
   private static void testAutoBattleDisconnect(P12WaveStateDao dao) throws Exception {
@@ -1226,6 +2189,250 @@ public final class PhaseEPvpRaidRegression {
         "owner session LEFT");
     check("LEFT".equals(queryStr(dao, "SELECT status FROM p12_autobattle_session WHERE character_id=832")),
         "disbanded guest session LEFT");
+  }
+
+  private record DecodedRaidListItem(
+      int raidSerial, String title, String regionId, long leaderAccountId,
+      int stateCode, int currentPhase, int maxPhases, int memberCount, boolean isRecruit) {}
+
+  private record DecodedRaidListReply(
+      boolean isSuccess, List<DecodedRaidListItem> items, long currentPage, int totalPage) {}
+
+  private static DecodedRaidListReply decodeRaidListReply(byte[] body) {
+    PacketReader reader = new PacketReader(body);
+    boolean isSuccess = reader.u8() == 1;
+    check(reader.u16() == 37753 && reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG,
+        "RaidListInfo array header mismatch");
+    int count = (int) reader.u32();
+    List<DecodedRaidListItem> items = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i), "RaidListInfo item tag mismatch");
+      check(reader.u16() == RaidInstanceService.RaidWire.RAID_LIST_ELEM_TYPE16,
+          "RaidListInfo elemType16 mismatch");
+      int serial = (int) reader.u32();
+      String title = RaidInstanceService.RaidWire.readWideStringSafe(reader);
+      String region = RaidInstanceService.RaidWire.readWideStringSafe(reader);
+      long leaderAcc = reader.u64();
+      int stateCode = (int) reader.u32();
+      int curPhase = (int) reader.u32();
+      int maxPhases = (int) reader.u32();
+      int memberCount = (int) reader.u32();
+      boolean isRecruit = reader.u8() == 1;
+      items.add(new DecodedRaidListItem(
+          serial, title, region, leaderAcc, stateCode, curPhase, maxPhases, memberCount, isRecruit));
+    }
+    long currentPage = reader.u32();
+    int totalPage = (int) reader.u32();
+    check(reader.remaining() == 0, "Unread bytes in RequestRaidList reply: " + reader.remaining());
+    return new DecodedRaidListReply(isSuccess, items, currentPage, totalPage);
+  }
+
+  private static void assertSchemaAlignedKeys(int c2sOpcode, Map<String, Object> overrides) {
+    var schema = P12BinaryWireCodec.route(c2sOpcode);
+    check(schema != null, "missing schema for opcode 0x" + Integer.toHexString(c2sOpcode));
+    Set<String> allowed = new HashSet<>();
+    for (var field : schema.fields()) {
+      allowed.add(field.name());
+      allowed.add(field.indexedKey());
+    }
+    for (String key : overrides.keySet()) {
+      if ("zenith.suppressUnresolvedReply".equals(key)
+          || "RequesterCount".equals(key)
+          || "MemberCount".equals(key)
+          || (c2sOpcode == RaidInstanceService.OP_UPDATE_MEMBER_INFO
+              && ("Result".equals(key) || "RaidSerial".equals(key)))) {
+        continue;
+      }
+      check(allowed.contains(key),
+          "Dirty non-schema key '" + key + "' for opcode 0x" + Integer.toHexString(c2sOpcode));
+    }
+  }
+
+  private static Map<String, Object> sendRaidPacket(
+      P12WaveStateDao dao, int actorId, Session session, int opcode, byte[] body) {
+    Map<String, Object> ov = new LinkedHashMap<>();
+    RaidInstanceService.handlePacket(dao, actorId, session, new Packet(opcode, body), ov);
+    assertSchemaAlignedKeys(opcode, ov);
+    return ov;
+  }
+
+  private static void testRaidWireCodecAndSchemaAlignment(P12WaveStateDao dao) throws Exception {
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT OR REPLACE INTO game_character(id, level, gold, dia) VALUES"
+          + "(901,70,0,0),(902,70,0,0),(903,70,0,0)");
+    }
+    Session leaderSession = new Session("raid-wire-lead", new io.netty.channel.embedded.EmbeddedChannel(),
+        org.jfzr.session.Stage.GAME);
+    leaderSession.account("LeadAccount901");
+    leaderSession.accountId(901000L);
+    Session mateSession = new Session("raid-wire-mate", new io.netty.channel.embedded.EmbeddedChannel(),
+        org.jfzr.session.Stage.GAME);
+    mateSession.account("MateAccount902");
+    mateSession.accountId(902000L);
+
+    // 1. CreateRaid C2S decoding + S2C exact schema & containers (Serial, LeaderOidAccount, Members, StageInfos)
+    byte[] createBody = new PacketWriter()
+        .bytes(RoleListBuilder.wstr("WireAlpha"))
+        .bytes(RoleListBuilder.wstr("RgRd03"))
+        .u8(0)
+        .toByteArray();
+    Map<String, Object> createOv = sendRaidPacket(
+        dao, 901, leaderSession, RaidInstanceService.OP_CREATE_RAID, createBody);
+    check(Integer.valueOf(0).equals(createOv.get("Result")), "CreateRaid Result=0");
+    check(!createOv.containsKey("RaidSerial"), "CreateRaid must not contain dirty RaidSerial key");
+    int serial = ((Number) createOv.get("Serial")).intValue();
+    check(serial > 0, "CreateRaid returns non-zero Serial");
+    check(Long.valueOf(901000L).equals(createOv.get("LeaderOidAccount")),
+        "CreateRaid uses real Session.accountId()");
+    check("WireAlpha".equals(createOv.get("Title"))
+        && "RgRd03".equals(createOv.get("RegionId"))
+        && "RgRd03_WaitingVillage".equals(createOv.get("WaitingVillageId"))
+        && Boolean.FALSE.equals(createOv.get("IsRecruit"))
+        && "LeadAccount901".equals(createOv.get("AccountId")),
+        "CreateRaid S2C fields decoded from C2S and SoloRaidDirector");
+    check(createOv.get("Members") instanceof ContainerPayload membersPayload
+        && membersPayload.arrayItems().size() == 1, "CreateRaid Members container has leader");
+    check(createOv.get("StageInfos") instanceof ContainerPayload stageMapPayload
+        && stageMapPayload.mapEntries().size() == 4, "CreateRaid RgRd03 StageInfos map has 4 phases");
+    Packet createWire = P12BinaryWireCodec.encodeReply(
+        P12BinaryWireCodec.route(RaidInstanceService.OP_CREATE_RAID), createOv);
+    check(createWire.opcode() == 0xB6A8 && createWire.body().length > 40, "CreateRaid wire encoded");
+
+    // 2. RequestRaidList with RegionId filter & page clamping (page=0 -> 1)
+    byte[] listQueryBody = new PacketWriter()
+        .bytes(RoleListBuilder.wstr("RgRd03"))
+        .u32(0)
+        .toByteArray();
+    List<Packet> listReplies = new ArrayList<>();
+    P12RaidQueries.respond(dao, P12BinaryWireCodec.route(RaidInstanceService.OP_REQ_RAID_LIST),
+        new Packet(RaidInstanceService.OP_REQ_RAID_LIST, listQueryBody), listReplies::add);
+    check(listReplies.size() == 1, "filtered RequestRaidList emitted");
+    DecodedRaidListReply filteredList = decodeRaidListReply(listReplies.get(0).body());
+    check(filteredList.isSuccess() && filteredList.currentPage() == 1L && filteredList.totalPage() == 1
+        && filteredList.items().size() == 1
+        && filteredList.items().get(0).raidSerial() == serial
+        && "WireAlpha".equals(filteredList.items().get(0).title())
+        && !filteredList.items().get(0).isRecruit()
+        && filteredList.items().get(0).maxPhases() == 4,
+        "RequestRaidList filtered and clamped page decoded accurately");
+
+    // 3. EditRaid C2S decoding & S2C alignment
+    byte[] editBody = new PacketWriter()
+        .bytes(RoleListBuilder.wstr("WireAlphaEdited"))
+        .u8(1)
+        .toByteArray();
+    Map<String, Object> editOv = sendRaidPacket(
+        dao, 901, leaderSession, RaidInstanceService.OP_EDIT_RAID, editBody);
+    check(Integer.valueOf(0).equals(editOv.get("Result"))
+        && "WireAlphaEdited".equals(editOv.get("Title"))
+        && Boolean.TRUE.equals(editOv.get("IsRecruit")), "EditRaid updated title and recruit flag");
+
+    // 4. RequestJoinRaid -> RequestJoinRaidList / RegisterJoinRaidList -> AnswerJoinRaid -> RequestRaidSimpleInfo
+    Map<String, Object> reqJoinOv = sendRaidPacket(
+        dao, 902, mateSession, RaidInstanceService.OP_REQ_JOIN_RAID,
+        new PacketWriter().u32(serial).toByteArray());
+    check(Integer.valueOf(0).equals(reqJoinOv.get("Result"))
+        && Integer.valueOf(serial).equals(reqJoinOv.get("RaidSerial"))
+        && Long.valueOf(902000L).equals(reqJoinOv.get("OidAccount")),
+        "RequestJoinRaid registered requester");
+
+    Map<String, Object> joinListOv = sendRaidPacket(
+        dao, 901, leaderSession, RaidInstanceService.OP_REQ_JOIN_LIST,
+        new PacketWriter().u32(serial).toByteArray());
+    check(Integer.valueOf(0).equals(joinListOv.get("Result"))
+        && !joinListOv.containsKey("IsSuccess")
+        && !joinListOv.containsKey("CurrentPage")
+        && !joinListOv.containsKey("TotalPage")
+        && joinListOv.get("Requesters") instanceof ContainerPayload reqPayload
+        && reqPayload.arrayItems().size() == 1,
+        "RequestJoinRaidList aligns exact schema (Result + Requesters only)");
+
+    Map<String, Object> regJoinListOv = sendRaidPacket(
+        dao, 901, leaderSession, RaidInstanceService.OP_REG_JOIN_LIST,
+        new PacketWriter().bytes(RoleListBuilder.wstr("RgRd03")).u32(1).toByteArray());
+    check(Boolean.TRUE.equals(regJoinListOv.get("IsSuccess"))
+        && Long.valueOf(1L).equals(regJoinListOv.get("CurrentPage"))
+        && Integer.valueOf(1).equals(regJoinListOv.get("TotalPage"))
+        && regJoinListOv.get("Requesters") instanceof ContainerPayload regReqPayload
+        && regReqPayload.arrayItems().size() == 1,
+        "RegisterJoinRaidList encodes Requesters and pagination");
+
+    byte[] answerBody = new PacketWriter().u32(serial).u64(902L).u32(1).toByteArray();
+    Map<String, Object> answerOv = sendRaidPacket(
+        dao, 901, leaderSession, RaidInstanceService.OP_ANSWER_JOIN, answerBody);
+    check(Integer.valueOf(0).equals(answerOv.get("Result"))
+        && Long.valueOf(902L).equals(answerOv.get("AcceptedOidPlayer"))
+        && Long.valueOf(902000L).equals(answerOv.get("OidAccount")),
+        "AnswerJoinRaid accepted requester into raid");
+
+    Map<String, Object> simpleOv = sendRaidPacket(
+        dao, 901, leaderSession, RaidInstanceService.OP_REQ_SIMPLE_INFO,
+        new PacketWriter().u32(serial).toByteArray());
+    check(Integer.valueOf(0).equals(simpleOv.get("Result"))
+        && Integer.valueOf(serial).equals(simpleOv.get("Serial"))
+        && "WireAlphaEdited".equals(simpleOv.get("Title"))
+        && simpleOv.get("Members") instanceof ContainerPayload simpleMembers
+        && simpleMembers.arrayItems().size() == 2,
+        "RequestRaidSimpleInfo encodes both members");
+
+    // 5. ChangeRaidReadyState bidirectional (ready=1 -> MemberState=2, ready=0 -> MemberState=1)
+    Map<String, Object> readyOn = sendRaidPacket(
+        dao, 902, mateSession, RaidInstanceService.OP_CHANGE_READY, new byte[] {1});
+    check(Integer.valueOf(0).equals(readyOn.get("Result"))
+        && Integer.valueOf(2).equals(readyOn.get("MemberState"))
+        && Long.valueOf(902L).equals(readyOn.get("OidPlayer")),
+        "ChangeRaidReadyState ready=1 -> MemberState=2");
+    Map<String, Object> readyOff = sendRaidPacket(
+        dao, 902, mateSession, RaidInstanceService.OP_CHANGE_READY, new byte[] {0});
+    check(Integer.valueOf(0).equals(readyOff.get("Result"))
+        && Integer.valueOf(1).equals(readyOff.get("MemberState"))
+        && Long.valueOf(902L).equals(readyOff.get("OidPlayer")),
+        "ChangeRaidReadyState ready=0 -> MemberState=1");
+
+    // 6. SetRaidParty + UpdateRaidMemberInfo
+    Map<String, Object> setPartyOv = sendRaidPacket(
+        dao, 901, leaderSession, RaidInstanceService.OP_SET_RAID_PARTY,
+        new PacketWriter().u64(902L).u32(2).toByteArray());
+    check(Integer.valueOf(0).equals(setPartyOv.get("Result"))
+        && Long.valueOf(2L).equals(setPartyOv.get("NewPartyType")),
+        "SetRaidParty moved member to party 2");
+    Map<String, Object> updateMembersOv = sendRaidPacket(
+        dao, 901, leaderSession, RaidInstanceService.OP_UPDATE_MEMBER_INFO, new byte[0]);
+    check(updateMembersOv.get("UpdateMemberInfos") instanceof ContainerPayload updMembers
+        && updMembers.arrayItems().size() == 2,
+        "UpdateRaidMemberInfo encodes 2 members");
+
+    // 7. LeaveRaid leader handoff (AccountId + ChangeLeaderOidAccount, no PlayerId)
+    Map<String, Object> leaveOv = sendRaidPacket(
+        dao, 901, leaderSession, RaidInstanceService.OP_LEAVE_RAID, new byte[0]);
+    check(Integer.valueOf(0).equals(leaveOv.get("Result"))
+        && !leaveOv.containsKey("PlayerId")
+        && "LeadAccount901".equals(leaveOv.get("AccountId"))
+        && Long.valueOf(902000L).equals(leaveOv.get("ChangeLeaderOidAccount"))
+        && Long.valueOf(901L).equals(leaveOv.get("OidPlayer")),
+        "LeaveRaid returns AccountId and transferred ChangeLeaderOidAccount without PlayerId");
+
+    // 8. Negative tests: truncated / malformed C2S bodies must fail cleanly without throwing
+    Map<String, Object> badCreate = sendRaidPacket(
+        dao, 903, null, RaidInstanceService.OP_CREATE_RAID, new byte[] {0x05, 0x00, 0x41, 0x00});
+    check(Integer.valueOf(1).equals(badCreate.get("Result"))
+        && Integer.valueOf(0).equals(badCreate.get("Serial")),
+        "truncated CreateRaid body rejected safely");
+    Map<String, Object> badReady = sendRaidPacket(
+        dao, 902, mateSession, RaidInstanceService.OP_CHANGE_READY, new byte[] {0x02});
+    check(Integer.valueOf(1).equals(badReady.get("Result")),
+        "invalid bool byte in ChangeRaidReadyState rejected");
+    Map<String, Object> badList = sendRaidPacket(
+        dao, 902, mateSession, RaidInstanceService.OP_REQ_RAID_LIST, new byte[] {0x04, 0x00});
+    check(Boolean.FALSE.equals(badList.get("IsSuccess")),
+        "truncated RequestRaidList body returns IsSuccess=false");
+    Map<String, Object> badSimple = sendRaidPacket(
+        dao, 902, mateSession, RaidInstanceService.OP_REQ_SIMPLE_INFO, new byte[0]);
+    check(Integer.valueOf(1).equals(badSimple.get("Result")),
+        "empty RequestRaidSimpleInfo rejected");
+
+    // Cleanup
+    RaidInstanceService.onDisconnect(dao, 902);
   }
 
   private static int queryInt(P12WaveStateDao dao, String sql) throws Exception {

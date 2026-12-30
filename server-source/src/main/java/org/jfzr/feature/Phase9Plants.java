@@ -7,9 +7,15 @@ package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.*;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
+import org.jfzr.protocol.ItemHash;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.xml.sax.InputSource;
@@ -17,6 +23,20 @@ import org.xml.sax.InputSource;
 final class Phase9Plants {
   private static final int DEFAULT_FREE_SLOTS = 1;
   private static final int DEFAULT_PREMIUM_SLOTS = 2;
+  static final String HARVEST_TABLE_DDL =
+      "CREATE TABLE IF NOT EXISTS p9_plant_harvest("
+          + "account_id INTEGER NOT NULL,"
+          + "plant_id TEXT NOT NULL,"
+          + "harvest_count INTEGER NOT NULL CHECK(harvest_count>=1),"
+          + "PRIMARY KEY(account_id,plant_id))";
+  static final String COLLECTION_REWARD_TABLE_DDL =
+      "CREATE TABLE IF NOT EXISTS p9_plant_collection_reward("
+          + "account_id INTEGER NOT NULL,"
+          + "collection_index INTEGER NOT NULL CHECK(collection_index>=1),"
+          + "PRIMARY KEY(account_id,collection_index))";
+
+  record AccountPlantSync(
+      Map<Long, Integer> harvestedPlants, List<Integer> rewardedCollectionIndices) {}
 
   enum GrowthStage {
     SEED,
@@ -153,5 +173,139 @@ final class Phase9Plants {
     } catch (Exception ex) {
       throw new IllegalArgumentException("Invalid plant catalog", ex);
     }
+  }
+
+  static void ensureAccountTables(Connection connection) throws SQLException {
+    try (Statement st = connection.createStatement()) {
+      st.execute(HARVEST_TABLE_DDL);
+      st.execute(COLLECTION_REWARD_TABLE_DDL);
+    }
+  }
+
+  static long resolveAccountId(Connection connection, long owner) throws SQLException {
+    if (!hasAccountIdColumn(connection)) {
+      return owner;
+    }
+    return Phase9Endgame.one(connection, "SELECT account_id FROM game_character WHERE id=?", owner);
+  }
+
+  private static boolean hasAccountIdColumn(Connection connection) throws SQLException {
+    try (Statement st = connection.createStatement();
+        ResultSet rs = st.executeQuery("PRAGMA table_info('game_character')")) {
+      while (rs.next()) {
+        if ("account_id".equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  static boolean recordHarvest(Connection connection, long owner, String plantId)
+      throws SQLException {
+    Phase9Endgame.require(plantId != null && !plantId.isBlank());
+    ensureAccountTables(connection);
+    long accountId = resolveAccountId(connection, owner);
+    int inserted =
+        Phase9Endgame.exec(
+            connection,
+            "INSERT OR IGNORE INTO p9_plant_harvest(account_id,plant_id,harvest_count)"
+                + " VALUES(?,?,1)",
+            accountId,
+            plantId);
+    if (inserted == 1) {
+      return true;
+    }
+    Phase9Endgame.require(
+        Phase9Endgame.exec(
+                connection,
+                "UPDATE p9_plant_harvest SET harvest_count=harvest_count+1"
+                    + " WHERE account_id=? AND plant_id=?",
+                accountId,
+                plantId)
+            == 1);
+    return false;
+  }
+
+  static long harvestedSpeciesCount(Connection connection, long owner) throws SQLException {
+    ensureAccountTables(connection);
+    long accountId = resolveAccountId(connection, owner);
+    return Phase9Endgame.one(
+        connection,
+        "SELECT count(*) FROM p9_plant_harvest WHERE account_id=? AND harvest_count>0",
+        accountId);
+  }
+
+  static void recordCollectionReward(Connection connection, long owner, int index)
+      throws SQLException {
+    Phase9Endgame.require(index >= 1);
+    ensureAccountTables(connection);
+    long accountId = resolveAccountId(connection, owner);
+    Phase9Endgame.require(
+        Phase9Endgame.exec(
+                connection,
+                "INSERT OR IGNORE INTO p9_plant_collection_reward(account_id,collection_index)"
+                    + " VALUES(?,?)",
+                accountId,
+                index)
+            == 1);
+  }
+
+  static AccountPlantSync loadAccountSync(Phase9Endgame game) throws Exception {
+    return game.read(
+        connection -> {
+          long accountId = resolveAccountId(connection, game.who);
+          Map<Long, Integer> harvested = loadHarvestedPlants(connection, accountId);
+          List<Integer> rewarded = loadRewardedIndices(connection, accountId);
+          return new AccountPlantSync(Collections.unmodifiableMap(harvested), List.copyOf(rewarded));
+        });
+  }
+
+  private static Map<Long, Integer> loadHarvestedPlants(Connection connection, long accountId)
+      throws SQLException {
+    Map<Long, Integer> harvested = new TreeMap<>();
+    if (Phase9Endgame.one(
+            connection,
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p9_plant_harvest'")
+        == 0) {
+      return harvested;
+    }
+    try (PreparedStatement ps =
+        connection.prepareStatement(
+            "SELECT plant_id,harvest_count FROM p9_plant_harvest"
+                + " WHERE account_id=? AND harvest_count>0 ORDER BY plant_id")) {
+      ps.setLong(1, accountId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          long hashKey = Integer.toUnsignedLong(ItemHash.of(rs.getString(1)));
+          harvested.merge(hashKey, rs.getInt(2), Integer::sum);
+        }
+      }
+    }
+    return harvested;
+  }
+
+  private static List<Integer> loadRewardedIndices(Connection connection, long accountId)
+      throws SQLException {
+    List<Integer> indices = new ArrayList<>();
+    if (Phase9Endgame.one(
+            connection,
+            "SELECT count(*) FROM sqlite_master WHERE type='table'"
+                + " AND name='p9_plant_collection_reward'")
+        == 0) {
+      return indices;
+    }
+    try (PreparedStatement ps =
+        connection.prepareStatement(
+            "SELECT collection_index FROM p9_plant_collection_reward"
+                + " WHERE account_id=? ORDER BY collection_index")) {
+      ps.setLong(1, accountId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          indices.add(rs.getInt(1));
+        }
+      }
+    }
+    return indices;
   }
 }

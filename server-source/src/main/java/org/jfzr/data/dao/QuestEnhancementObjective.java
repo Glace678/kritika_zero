@@ -11,32 +11,55 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-final class QuestEnhancementObjective {
+public final class QuestEnhancementObjective {
   private static final String KIND = "ENHANCE";
   static final String TARGET = "authored_item_grade";
 
-  record Spec(String minimum, String maximum, int level) {}
+  public record Spec(String itemId, String minimum, String maximum, int level) {}
+
+  private record EnhancedItem(String itemId, int gradeIndex) {}
 
   private QuestEnhancementObjective() {}
 
-  static Spec read(QuestRulesDao.Rule rule) {
+  public static List<Spec> read(QuestRulesDao.Rule rule) {
     var field = rule.complete().child("EnhanceItems");
-    if (!"LEARNING".equals(rule.category()) || !field.text().isBlank() || field.children().size() != 1) {
+    if (!field.text().isBlank()) {
       return null;
     }
-    var row = field.children().getFirst();
+    if (field.children().isEmpty()) {
+      return List.of();
+    }
+    var specs = new ArrayList<Spec>(field.children().size());
+    for (var row : field.children()) {
+      Spec spec = parseSpec(row);
+      if (spec == null) {
+        return null;
+      }
+      specs.add(spec);
+    }
+    return List.copyOf(specs);
+  }
+
+  private static Spec parseSpec(QuestRulesDao.Value row) {
     if (!"item".equals(row.name()) || !"Apple::Condition::EnhanceItemInfo".equals(row.type())
         || row.children().size() != 4 || !scalar(row.child("ItemId"), "wstring")
         || !scalar(row.child("MinGradeId"), "wstring") || !scalar(row.child("MaxGradeId"), "wstring")
-        || !scalar(row.child("EnhanceLevel"), "uint32") || !"ALL".equals(row.value("ItemId"))) {
+        || !scalar(row.child("EnhanceLevel"), "uint32")) {
       return null;
     }
-    String minimum = row.value("MinGradeId"), maximum = row.value("MaxGradeId"), level = row.value("EnhanceLevel");
-    if (!minimum.matches("[A-Z][A-Z0-9_]{0,23}") || !maximum.matches("[A-Z][A-Z0-9_]{0,23}")
-        || !level.matches("[1-9][0-9]?") || Integer.parseInt(level) > 15) {
+    String itemId = row.value("ItemId");
+    String minimum = row.value("MinGradeId");
+    String maximum = row.value("MaxGradeId");
+    String level = row.value("EnhanceLevel");
+    if (!itemId.matches("[A-Za-z0-9_.-]+") || !minimum.matches("[A-Z][A-Z0-9_]{0,23}")
+        || !maximum.matches("[A-Z][A-Z0-9_]{0,23}") || !level.matches("[1-9][0-9]{0,2}")) {
       return null;
     }
-    return new Spec(minimum, maximum, Integer.parseInt(level));
+    return new Spec(itemId, minimum, maximum, Integer.parseInt(level));
+  }
+
+  static String targetFor(List<Spec> specs, int index) {
+    return specs.size() == 1 ? TARGET : TARGET + "#" + index;
   }
 
   private static boolean scalar(QuestRulesDao.Value field, String type) {
@@ -48,35 +71,56 @@ final class QuestEnhancementObjective {
     if (grades.isEmpty() || current != previous + 1) {
       return Set.of();
     }
-    int grade = grade(db, owner, instance, current, grades);
-    if (grade < 0) {
+    EnhancedItem item = readEnhancedItem(db, owner, instance, current, grades);
+    if (item == null) {
       return Set.of();
     }
     var changes = new HashSet<String>();
     for (String quest : accepted(db, owner)) {
       var rule = QuestRulesDao.find(db, quest);
-      Spec spec = read(rule);
-      if (matches(spec, grades, grade, current) && recordCounter(db, owner, quest)) {
-        if (QuestRuntimeDao.refresh(db, owner, rule)) {
-          changes.add(quest);
-        }
+      if (rule == null) {
+        continue;
+      }
+      List<Spec> specs = read(rule);
+      if (specs == null || specs.isEmpty()) {
+        continue;
+      }
+      if (recordMatchingSpecs(db, owner, quest, specs, item, grades, current)
+          && QuestRuntimeDao.refresh(db, owner, rule)) {
+        changes.add(quest);
       }
     }
     return Set.copyOf(changes);
   }
 
-  private static boolean matches(Spec spec, List<String> grades, int grade, int current) {
-    if (spec == null || current != spec.level()) {
-      return false;
+  private static boolean recordMatchingSpecs(Connection db, long owner, String quest,
+      List<Spec> specs, EnhancedItem item, List<String> grades, int current) throws Exception {
+    boolean updated = false;
+    for (int i = 0; i < specs.size(); i++) {
+      if (matches(specs.get(i), item, grades, current)
+          && recordCounter(db, owner, quest, targetFor(specs, i))) {
+        updated = true;
+      }
     }
-    int min = grades.indexOf(spec.minimum()), max = grades.indexOf(spec.maximum());
-    return min >= 0 && grade >= min && grade <= max;
+    return updated;
   }
 
-  private static int grade(Connection db, long owner, long instance, int level, List<String> grades)
-      throws Exception {
+  private static boolean matches(Spec spec, EnhancedItem item, List<String> grades, int current) {
+    if (spec == null || current < spec.level()) {
+      return false;
+    }
+    if (!"ALL".equals(spec.itemId()) && !spec.itemId().equals(item.itemId())) {
+      return false;
+    }
+    int min = grades.indexOf(spec.minimum());
+    int max = grades.indexOf(spec.maximum());
+    return min >= 0 && max >= min && item.gradeIndex() >= min && item.gradeIndex() <= max;
+  }
+
+  private static EnhancedItem readEnhancedItem(Connection db, long owner, long instance, int level,
+      List<String> grades) throws Exception {
     String sql = """
-        SELECT i.Grade FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id
+        SELECT v.item_id, i.Grade FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id
         WHERE v.id=? AND v.character_id=? AND v.enhance_level=? AND v.stack_count=1
         """;
     try (var find = db.prepareStatement(sql)) {
@@ -85,10 +129,15 @@ final class QuestEnhancementObjective {
       find.setInt(3, level);
       try (var rows = find.executeQuery()) {
         if (!rows.next()) {
-          return -1;
+          return null;
         }
-        String grade = rows.getString(1);
-        return grade == null || rows.next() ? -1 : grades.indexOf(grade);
+        String itemId = rows.getString(1);
+        String grade = rows.getString(2);
+        if (itemId == null || itemId.isBlank() || grade == null || rows.next()) {
+          return null;
+        }
+        int gradeIndex = grades.indexOf(grade);
+        return gradeIndex < 0 ? null : new EnhancedItem(itemId, gradeIndex);
       }
     }
   }
@@ -96,7 +145,7 @@ final class QuestEnhancementObjective {
   private static List<String> accepted(Connection db, long owner) throws Exception {
     String sql = """
         SELECT q.quest_id FROM character_quest q JOIN quest_rule_definition r ON r.quest_id=q.quest_id
-        WHERE q.character_id=? AND q.state='ACCEPTED' AND r.category='LEARNING'
+        WHERE q.character_id=? AND q.state='ACCEPTED'
           AND instr(r.definition_xml,'<EnhanceItems')>0
         ORDER BY q.quest_id
         """;
@@ -113,7 +162,8 @@ final class QuestEnhancementObjective {
   }
 
   static boolean recorded(Connection db, long owner, QuestRulesDao.Rule rule) throws Exception {
-    if (read(rule) == null) {
+    List<Spec> specs = read(rule);
+    if (specs == null || specs.isEmpty()) {
       return false;
     }
     String sql = """
@@ -124,14 +174,20 @@ final class QuestEnhancementObjective {
       find.setLong(1, owner);
       find.setString(2, rule.id());
       find.setString(3, KIND);
-      find.setString(4, TARGET);
-      try (var rows = find.executeQuery()) {
-        return rows.next();
+      for (int i = 0; i < specs.size(); i++) {
+        find.setString(4, targetFor(specs, i));
+        try (var rows = find.executeQuery()) {
+          if (!rows.next()) {
+            return false;
+          }
+        }
       }
     }
+    return true;
   }
 
-  private static boolean recordCounter(Connection db, long owner, String quest) throws Exception {
+  private static boolean recordCounter(Connection db, long owner, String quest, String target)
+      throws Exception {
     String sql = """
         INSERT INTO character_quest_counter(character_id,quest_id,kind,target,required_count,remaining_count)
         VALUES(?,?,?,?,1,0)
@@ -142,7 +198,7 @@ final class QuestEnhancementObjective {
       write.setLong(1, owner);
       write.setString(2, quest);
       write.setString(3, KIND);
-      write.setString(4, TARGET);
+      write.setString(4, target);
       return write.executeUpdate() == 1;
     }
   }

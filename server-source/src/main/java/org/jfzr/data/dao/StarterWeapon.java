@@ -7,6 +7,7 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.regex.Pattern;
 
 public record StarterWeapon(int itemRow, String itemId) {
@@ -91,12 +92,19 @@ public record StarterWeapon(int itemRow, String itemId) {
         if (item == null || !item.equals(rows.getString(1)) || promotions == null || rows.next()) {
           return null;
         }
-        if (!Arrays.asList(promotions.split(";")).contains(row.code)) {
+        String expected = normalizeClassCode(row.code);
+        boolean matched = !expected.isEmpty() && Arrays.stream(promotions.split(";"))
+            .anyMatch(entry -> normalizeClassCode(entry).equals(expected));
+        if (!matched) {
           return null;
         }
         return lookup(connection, item);
       }
     }
+  }
+
+  private static String normalizeClassCode(String code) {
+    return code.replace("_", "").toUpperCase(Locale.ROOT);
   }
 
   private static StarterWeapon lookup(Connection connection, String id) throws SQLException {

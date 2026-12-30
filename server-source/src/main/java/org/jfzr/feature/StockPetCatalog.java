@@ -46,6 +46,27 @@ final class StockPetCatalog {
       long tierAttackPower,
       boolean online)
       throws SQLException {
+    return adoptPetInTx(
+        connection,
+        characterId,
+        itemHash,
+        nowMillis,
+        allowedShopRowIds,
+        tierAttackPower,
+        online,
+        PetAndServantLifecycleService.LifecycleRules.defaultRules());
+  }
+
+  static StockActionResult adoptPetInTx(
+      Connection connection,
+      int characterId,
+      int itemHash,
+      long nowMillis,
+      List<Integer> allowedShopRowIds,
+      long tierAttackPower,
+      boolean online,
+      PetAndServantLifecycleService.LifecycleRules lifecycleRules)
+      throws SQLException {
     PetOffer offer =
         resolvePetOfferInTx(
             connection, characterId, itemHash, allowedShopRowIds, tierAttackPower, online);
@@ -60,9 +81,14 @@ final class StockPetCatalog {
             1,
             offer.inventoryTab(),
             offer.maxPossessionLimit());
-    int adopted =
-        StockLedgerRows.incrementProgressionInTx(
-            connection, characterId, "pets_adopted", "ADOPTED", 1, nowMillis);
+    PetAndServantLifecycleService.ensureSchemaInTx(connection);
+    PetAndServantLifecycleService.hatchOrAdoptPetInTx(
+        connection,
+        characterId,
+        granted.uid(),
+        offer.itemId(),
+        lifecycleRules,
+        Math.max(0L, nowMillis / 1000L));
     if (UnifiedGameLedgerRepository.enabled() && StockIdentity.hasIdentityColumns(connection)) {
       var journal =
           new UnifiedGameLedgerRepository(
@@ -78,10 +104,11 @@ final class StockPetCatalog {
           1,
           1);
     }
+    boolean isJackpot = lifecycleRules.isJackpotGrade(offer.grade());
     return new StockActionResult(
         Outcome.COMMITTED,
         granted.uid(),
-        adopted,
+        isJackpot ? 1L : 0L,
         List.of(new InventorySlotSync(granted.tab(), granted.slot(), 1)));
   }
 
