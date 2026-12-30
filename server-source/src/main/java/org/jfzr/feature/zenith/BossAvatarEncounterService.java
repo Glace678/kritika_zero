@@ -29,6 +29,9 @@ public final class BossAvatarEncounterService {
   public static final int MAX_DAILY_ATTEMPTS = 3;
   public static final double PHASE_2_THRESHOLD = 0.70;
   public static final double PHASE_3_ENRAGED_THRESHOLD = 0.40;
+  public static final long MIN_AUTHORITATIVE_COOLDOWN_MS = 1500L;
+  public static final long DEFAULT_AUTHORITATIVE_COOLDOWN_MS = 3000L;
+  public static final long GLOBAL_CAST_LOCK_MS = 500L;
 
   public enum BossPhase {
     PHASE_1_NORMAL,
@@ -74,9 +77,29 @@ public final class BossAvatarEncounterService {
       boolean active,
       Map<String, Long> skillReadyAtMs,
       BossPhase phase,
-      PhaseMechanic mechanic) {}
+      PhaseMechanic mechanic,
+      long lastEventMs,
+      long globalCastReadyAtMs) {
+    public AvatarSession(
+        String sessionId,
+        String encounterId,
+        long avatarPlayerId,
+        int challengerCount,
+        double maxHp,
+        double currentHp,
+        double superArmor,
+        boolean enraged,
+        boolean active,
+        Map<String, Long> skillReadyAtMs,
+        BossPhase phase,
+        PhaseMechanic mechanic) {
+      this(sessionId, encounterId, avatarPlayerId, challengerCount, maxHp, currentHp,
+          superArmor, enraged, active, skillReadyAtMs, phase, mechanic, 0L, 0L);
+    }
+  }
 
   private final Map<String, RoleCombatDefinition> definitions;
+  private final long clockOriginNanos = System.nanoTime();
   private final Map<String, Integer> attemptCounts = new ConcurrentHashMap<>();
   private final Map<String, Set<Long>> sessionRewardClaims = new ConcurrentHashMap<>();
 
@@ -227,29 +250,103 @@ public final class BossAvatarEncounterService {
     }
   }
 
+  public long currentMonotonicMs() {
+    return Math.max(0L, (System.nanoTime() - clockOriginNanos) / 1_000_000L);
+  }
+
   public AvatarSession castAvatarSkill(
       AvatarSession session, String roleKey, long nowMs, long cooldownMs) {
+    return castAvatarSkillInternal(session, roleKey, null, false, nowMs, cooldownMs);
+  }
+
+  public AvatarSession castAvatarSkill(
+      AvatarSession session, String roleKey, String expectedSkillId, long nowMs) {
+    return castAvatarSkillInternal(
+        session, roleKey, expectedSkillId, true, nowMs, DEFAULT_AUTHORITATIVE_COOLDOWN_MS);
+  }
+
+  public AvatarSession castAvatarSkill(
+      AvatarSession session, String roleKey, String expectedSkillId) {
+    return castAvatarSkill(session, roleKey, expectedSkillId, currentMonotonicMs());
+  }
+
+  private AvatarSession castAvatarSkillInternal(
+      AvatarSession session,
+      String roleKey,
+      String expectedSkillId,
+      boolean verifySkillId,
+      long nowMs,
+      long requestedCooldownMs) {
+    if (session == null) {
+      throw new IllegalArgumentException("Boss avatar session must not be null");
+    }
     if (!session.active()) {
       throw new IllegalStateException("Boss avatar session is not active");
     }
-    RoleCombatDefinition def = definition(session.encounterId());
-    String skillName = def.roleSkillMap().get(roleKey);
-    if (skillName == null || cooldownMs <= 0) {
-      throw new IllegalArgumentException("Unsupported boss avatar role or cooldown: " + roleKey);
+    String skillName = resolveAuthorizedSkill(session, roleKey, expectedSkillId, verifySkillId);
+    if (requestedCooldownMs <= 0L) {
+      throw new IllegalArgumentException("Boss avatar cooldown must be positive: " + requestedCooldownMs);
+    }
+    validateMonotonicClock(session, nowMs);
+    if (nowMs < session.globalCastReadyAtMs()) {
+      throw new IllegalStateException(
+          "Boss avatar global cast lock active until " + session.globalCastReadyAtMs());
     }
     long readyAt = session.skillReadyAtMs().getOrDefault(skillName, 0L);
     if (nowMs < readyAt) {
       throw new IllegalStateException("Boss avatar skill on cooldown: " + skillName);
     }
-    Map<String, Long> nextCd = new LinkedHashMap<>(session.skillReadyAtMs());
     double cdFactor = cooldownFactor(session.phase(), session.enraged());
-    long effectiveCd = Math.max(500L, (long) (cooldownMs * cdFactor));
-    nextCd.put(skillName, nowMs + effectiveCd);
+    long scaledCd = (long) (requestedCooldownMs * cdFactor);
+    long effectiveCd = Math.max(MIN_AUTHORITATIVE_COOLDOWN_MS, scaledCd);
+    long nextReadyAt = checkedAddTimestamp(nowMs, effectiveCd);
+    long nextGlobalCastReadyAt = checkedAddTimestamp(nowMs, GLOBAL_CAST_LOCK_MS);
+    Map<String, Long> nextCd = new LinkedHashMap<>(session.skillReadyAtMs());
+    nextCd.put(skillName, nextReadyAt);
     return new AvatarSession(
         session.sessionId(), session.encounterId(), session.avatarPlayerId(),
         session.challengerCount(), session.maxHp(), session.currentHp(),
         session.superArmor(), session.enraged(), true, Collections.unmodifiableMap(nextCd),
-        session.phase(), session.mechanic());
+        session.phase(), session.mechanic(), nowMs, nextGlobalCastReadyAt);
+  }
+
+  private String resolveAuthorizedSkill(
+      AvatarSession session, String roleKey, String expectedSkillId, boolean verifySkillId) {
+    if (roleKey == null || roleKey.isBlank()) {
+      throw new IllegalArgumentException("Boss avatar roleKey must not be blank");
+    }
+    RoleCombatDefinition def = definition(session.encounterId());
+    String skillName = def.roleSkillMap().get(roleKey);
+    if (skillName == null || skillName.isBlank()) {
+      throw new IllegalArgumentException("Unsupported boss avatar role: " + roleKey);
+    }
+    if (verifySkillId) {
+      if (expectedSkillId == null || expectedSkillId.isBlank() || !skillName.equals(expectedSkillId)) {
+        throw new IllegalArgumentException(
+            "Skill " + expectedSkillId + " is not authorized for encounter "
+                + session.encounterId() + " role " + roleKey);
+      }
+    }
+    return skillName;
+  }
+
+  private static void validateMonotonicClock(AvatarSession session, long nowMs) {
+    if (nowMs < 0L) {
+      throw new IllegalArgumentException("Boss avatar timestamp must be non-negative: " + nowMs);
+    }
+    if (nowMs < session.lastEventMs()) {
+      throw new IllegalArgumentException(
+          "Boss avatar clock rollback detected: nowMs=" + nowMs
+              + " < lastEventMs=" + session.lastEventMs());
+    }
+  }
+
+  private static long checkedAddTimestamp(long baseMs, long deltaMs) {
+    if (baseMs > Long.MAX_VALUE - deltaMs) {
+      throw new IllegalArgumentException(
+          "Boss avatar timestamp overflow: baseMs=" + baseMs + ", deltaMs=" + deltaMs);
+    }
+    return baseMs + deltaMs;
   }
 
   public AvatarSession applyDamage(AvatarSession session, double damage, double armorBreak) {
@@ -267,7 +364,8 @@ public final class BossAvatarEncounterService {
     return new AvatarSession(
         session.sessionId(), session.encounterId(), session.avatarPlayerId(),
         session.challengerCount(), session.maxHp(), nextHp, nextArmor,
-        enraged, active, session.skillReadyAtMs(), nextPhase, nextMechanic);
+        enraged, active, session.skillReadyAtMs(), nextPhase, nextMechanic,
+        session.lastEventMs(), session.globalCastReadyAtMs());
   }
 
   public AvatarSession transitionMechanic(AvatarSession session, PhaseMechanic targetMechanic) {
@@ -285,7 +383,7 @@ public final class BossAvatarEncounterService {
         session.sessionId(), session.encounterId(), session.avatarPlayerId(),
         session.challengerCount(), session.maxHp(), session.currentHp(),
         session.superArmor(), session.enraged(), true, session.skillReadyAtMs(),
-        session.phase(), targetMechanic);
+        session.phase(), targetMechanic, session.lastEventMs(), session.globalCastReadyAtMs());
   }
 
   public AvatarSession endEncounter(AvatarSession session) {
