@@ -229,6 +229,89 @@ public final class Phase18StoreParity {
 
   private record PriceKey(int level, String grade) {}
 
+  private static void verifyPurchaseReceipt(String mode, Path path) throws Exception {
+    if (Files.exists(path)) {
+      throw new IllegalArgumentException("new test DB required");
+    }
+    try (var db = new Database(path.toString(), SoloBalance.from(new Properties()))) {
+      try (var conn = db.open(); var sql = conn.createStatement()) {
+        schema(sql);
+        offer(conn, 1, "fixture", 3);
+        sql.execute("CREATE TRIGGER failed_purchase " + purchaseFault(mode));
+      }
+      var shop = new FeatureDb(db);
+      rejectPurchaseFault(shop);
+      state(db, 12, 0);
+      try (var conn = db.open(); var sql = conn.createStatement()) {
+        sql.execute("DROP TRIGGER failed_purchase");
+      }
+      if (!shop.soloPurchase(1, 7, "fixture").code().equals("OK")) {
+        throw new AssertionError("valid purchase retry was not accepted");
+      }
+      state(db, 9, 1);
+      checkExactPurchaseRows(db);
+      if (!shop.soloPurchase(1, 7, "fixture").code().equals("LIMIT")) {
+        throw new AssertionError("ordinary purchase limit failed after retry");
+      }
+      state(db, 9, 1);
+      System.out.println("PASS ordinary purchase receipt rollback, retry and limit " + mode);
+    }
+  }
+
+  private static void rejectPurchaseFault(FeatureDb shop) throws Exception {
+    try {
+      shop.soloPurchase(1, 7, "fixture");
+      throw new AssertionError("Ordinary purchase receipt fault returned success");
+    } catch (IllegalStateException expected) {
+      if (!(expected.getCause() instanceof java.sql.SQLException failure)
+          || !failure.getMessage().startsWith("Purchase ")) {
+        throw expected;
+      }
+    }
+  }
+
+  private static String purchaseFault(String mode) {
+    return switch (mode) {
+      case "storage-ignore" -> "BEFORE INSERT ON character_cash_storage BEGIN SELECT RAISE(IGNORE); END";
+      case "storage-delete" -> "AFTER INSERT ON character_cash_storage BEGIN DELETE FROM character_cash_storage"
+          + " WHERE rowid=NEW.rowid; END";
+      case "storage-rewrite" -> "AFTER INSERT ON character_cash_storage BEGIN UPDATE character_cash_storage"
+          + " SET stack_count=NEW.stack_count+1 WHERE rowid=NEW.rowid; END";
+      case "wallet-rewrite" -> "AFTER UPDATE ON account BEGIN UPDATE account SET cash_point=NEW.cash_point+1"
+          + " WHERE id=NEW.id; END";
+      case "wallet-delete" -> "AFTER UPDATE ON account BEGIN DELETE FROM account WHERE id=NEW.id; END";
+      case "history-ignore" -> "BEFORE INSERT ON cash_purchase_log BEGIN SELECT RAISE(IGNORE); END";
+      case "history-delete" -> "AFTER INSERT ON cash_purchase_log BEGIN DELETE FROM cash_purchase_log"
+          + " WHERE rowid=NEW.rowid; END";
+      case "history-rewrite" -> "AFTER INSERT ON cash_purchase_log BEGIN UPDATE cash_purchase_log"
+          + " SET cash_point_after=NEW.cash_point_after+1 WHERE rowid=NEW.rowid; END";
+      case "history-storage-change" -> "AFTER INSERT ON cash_purchase_log BEGIN UPDATE character_cash_storage"
+          + " SET stack_count=7 WHERE character_id=NEW.character_id; END";
+      case "history-wallet-change" -> "AFTER INSERT ON cash_purchase_log BEGIN UPDATE account"
+          + " SET cash_point=NEW.cash_point_after+1 WHERE id=NEW.account_id; END";
+      case "wallet-storage-change" -> "AFTER UPDATE ON account BEGIN UPDATE character_cash_storage"
+          + " SET stack_count=7; END";
+      default -> throw new IllegalArgumentException(mode);
+    };
+  }
+
+  private static void checkExactPurchaseRows(Database db) throws Exception {
+    String query = """
+        SELECT (SELECT count(*) FROM character_cash_storage WHERE character_id=7 AND item_row_id=1
+          AND item_id='fixture-gear' AND product_id='fixture' AND status='STORED'
+          AND tab='PURCHASE' AND stack_count=2),
+          (SELECT count(*) FROM cash_purchase_log WHERE account_id=1 AND character_id=7
+          AND product_id='fixture' AND price_point=3 AND cash_point_after=9 AND result='OK')
+        """;
+    try (var conn = db.open();
+        var sql = conn.createStatement();
+        var row = sql.executeQuery(query)) {
+      if (!row.next() || row.getInt(1) != 1 || row.getInt(2) != 1) {
+        throw new AssertionError("valid purchase did not persist an exact delivery and receipt");
+      }
+    }
+  }
+
   private static void injectedStoreFailure(FeatureDb shop) throws Exception {
     try {
       shop.soloPurchase(1, 7, "fixture-fail");
@@ -247,6 +330,10 @@ public final class Phase18StoreParity {
     }
     if (args.length == 5 && "--classic-salvage-oracle".equals(args[0])) {
       writeSalvageOracle(Path.of(args[1]), Path.of(args[2]), Path.of(args[3]), Path.of(args[4]));
+      return;
+    }
+    if (args.length == 2 && args[0].startsWith("--purchase-receipt-")) {
+      verifyPurchaseReceipt(args[0].substring("--purchase-receipt-".length()), Path.of(args[1]));
       return;
     }
     if (args.length != 1 || Files.exists(Path.of(args[0]))) {

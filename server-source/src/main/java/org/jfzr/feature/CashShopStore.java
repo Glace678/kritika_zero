@@ -6,6 +6,7 @@ package org.jfzr.feature;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.SQLException;
 
 final class CashShopStore {
   // Embedded single-player currency only. Read ownership, price and delivery capacity inside one
@@ -127,7 +128,6 @@ final class CashShopStore {
       return new FeatureService.Result(false, "UNAVAILABLE", "此商品不适用于当前角色或活动。", cash);
     }
     long row = offer.row();
-    String item = offer.item();
     int units = offer.units(),
         price = offer.price(),
         limit = offer.limit(),
@@ -142,46 +142,120 @@ final class CashShopStore {
       return new FeatureService.Result(false, "LIMIT", "保存箱已满或超出购买限额。", cash);
     }
     int slot = InventoryStorageStore.nextSlotIndex(connection, character, "PURCHASE");
-    try (var insertCharacterCashStorage =
-        connection.prepareStatement(
-            "INSERT INTO"
-                + " character_cash_storage(character_id,item_row_id,item_id,product_id,"
-                + "status,tab,slot_index,stack_count)"
-                + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?)")) {
-      insertCharacterCashStorage.setLong(1, character);
-      insertCharacterCashStorage.setLong(2, row);
-      insertCharacterCashStorage.setString(3, item);
-      insertCharacterCashStorage.setString(4, id);
-      insertCharacterCashStorage.setInt(5, slot);
-      insertCharacterCashStorage.setInt(6, units);
-      insertCharacterCashStorage.executeUpdate();
+    long storageId = storeDelivery(connection, character, id, offer, slot);
+    int cashAfter = cash - cashCost;
+    debitWallet(connection, account, cashCost, boundCost);
+    long receiptId = storeReceipt(connection, account, character, id, price, cashAfter);
+    requireDelivery(connection, storageId, character, id, offer, slot);
+    requireWallet(connection, account, character, cashAfter, bound - boundCost);
+    requireReceipt(connection, receiptId, account, character, id, price, cashAfter);
+    return new FeatureService.Result(true, "OK", "购买成功", cashAfter);
+  }
+
+  private static long storeDelivery(Connection conn, long character, String product,
+      PurchaseOffer offer, int slot) throws SQLException {
+    String insert = """
+        INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,
+          status,tab,slot_index,stack_count)
+        VALUES(?,?,?,?,'STORED','PURCHASE',?,?) RETURNING rowid
+        """;
+    try (var statement = conn.prepareStatement(insert)) {
+      statement.setLong(1, character);
+      statement.setLong(2, offer.row());
+      statement.setString(3, offer.item());
+      statement.setString(4, product);
+      statement.setInt(5, slot);
+      statement.setInt(6, offer.units());
+      return insertedId(statement, "Purchase delivery was not stored");
     }
-    try (var updateAccount =
-        connection.prepareStatement(
-            "UPDATE account SET cash_point=cash_point-?,bound_cash_point=bound_cash_point-? WHERE"
-                + " id=? AND cash_point>=? AND bound_cash_point>=?")) {
-      updateAccount.setInt(1, cashCost);
-      updateAccount.setInt(2, boundCost);
-      updateAccount.setLong(3, account);
-      updateAccount.setInt(4, cashCost);
-      updateAccount.setInt(5, boundCost);
-      if (updateAccount.executeUpdate() != 1) {
+  }
+
+  private static void requireDelivery(Connection conn, long id, long character, String product,
+      PurchaseOffer offer, int slot) throws SQLException {
+    String exact = """
+        SELECT 1 FROM character_cash_storage WHERE rowid=? AND character_id=? AND item_row_id=?
+          AND item_id IS ? AND product_id=? AND status='STORED' AND tab='PURCHASE'
+          AND slot_index=? AND stack_count=?
+        """;
+    requireRow(conn, exact, "Purchase delivery differs from its offer",
+        id, character, offer.row(), offer.item(), product, slot, offer.units());
+  }
+
+  private static void debitWallet(Connection conn, long account, int cashCost,
+      int boundCost) throws SQLException {
+    String debit = """
+        UPDATE account SET cash_point=cash_point-?,bound_cash_point=bound_cash_point-?
+        WHERE id=? AND cash_point>=? AND bound_cash_point>=?
+        """;
+    try (var statement = conn.prepareStatement(debit)) {
+      statement.setInt(1, cashCost);
+      statement.setInt(2, boundCost);
+      statement.setLong(3, account);
+      statement.setInt(4, cashCost);
+      statement.setInt(5, boundCost);
+      if (statement.executeUpdate() != 1) {
         throw new IllegalStateException("Wallet changed while checking out");
       }
     }
-    try (var insertCashPurchaseLog =
-        connection.prepareStatement(
-            "INSERT INTO"
-                + " cash_purchase_log(account_id,character_id,product_id,price_point,cash_point_after,result)"
-                + " VALUES(?,?,?,?,?,'OK')")) {
-      insertCashPurchaseLog.setLong(1, account);
-      insertCashPurchaseLog.setLong(2, character);
-      insertCashPurchaseLog.setString(3, id);
-      insertCashPurchaseLog.setInt(4, price);
-      insertCashPurchaseLog.setInt(5, cash - cashCost);
-      insertCashPurchaseLog.executeUpdate();
+  }
+
+  private static void requireWallet(Connection conn, long account, long character,
+      int cashAfter, int boundAfter) throws SQLException {
+    String exact = """
+        SELECT 1 FROM account a JOIN game_character ch ON ch.account_id=a.id
+        WHERE a.id=? AND ch.id=? AND a.cash_point=? AND a.bound_cash_point=?
+        """;
+    requireRow(conn, exact, "Purchase wallet does not match its debit",
+        account, character, cashAfter, boundAfter);
+  }
+
+  private static long storeReceipt(Connection conn, long account, long character, String product,
+      int price, int cashAfter) throws SQLException {
+    String insert = """
+        INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,
+          cash_point_after,result) VALUES(?,?,?,?,?,'OK') RETURNING rowid
+        """;
+    try (var statement = conn.prepareStatement(insert)) {
+      statement.setLong(1, account);
+      statement.setLong(2, character);
+      statement.setString(3, product);
+      statement.setInt(4, price);
+      statement.setInt(5, cashAfter);
+      return insertedId(statement, "Purchase history was not stored");
     }
-    return new FeatureService.Result(true, "OK", "购买成功", cash - cashCost);
+  }
+
+  private static void requireReceipt(Connection conn, long id, long account, long character,
+      String product, int price, int cashAfter) throws SQLException {
+    String exact = """
+        SELECT 1 FROM cash_purchase_log WHERE rowid=? AND account_id=? AND character_id=?
+          AND product_id=? AND price_point=? AND cash_point_after=? AND result='OK'
+        """;
+    requireRow(conn, exact, "Purchase history differs from its receipt",
+        id, account, character, product, price, cashAfter);
+  }
+
+  private static long insertedId(PreparedStatement statement, String detail) throws SQLException {
+    try (var row = statement.executeQuery()) {
+      if (!row.next()) {
+        throw new SQLException(detail);
+      }
+      return row.getLong(1);
+    }
+  }
+
+  private static void requireRow(Connection conn, String sql, String detail, Object... fields)
+      throws SQLException {
+    try (var statement = conn.prepareStatement(sql)) {
+      for (int index = 0; index < fields.length; index++) {
+        statement.setObject(index + 1, fields[index]);
+      }
+      try (var row = statement.executeQuery()) {
+        if (!row.next()) {
+          throw new SQLException(detail);
+        }
+      }
+    }
   }
 
   static FeatureService.Result soloPurchase(
