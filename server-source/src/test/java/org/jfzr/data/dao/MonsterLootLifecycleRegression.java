@@ -41,6 +41,9 @@ public final class MonsterLootLifecycleRegression {
       verifyOverflowAndFullBagRollbackRetry(tempDir.resolve("case8_rollback.db"));
       verifyPickupEntryVisibilityAndPosition(tempDir.resolve("case9_entry"));
       verifyPersonalBankPossessionLimitBlocksGroundClaim(tempDir.resolve("case5_bank_limit.db"));
+      verifyForgedMonsterPositionAndAnchorDriftBlocked(tempDir.resolve("case10_forged_monster"));
+      verifyPlayerTeleportPickupBlocked(tempDir.resolve("case11_player_teleport"));
+      verifyLegitimateComboPushAndWalkPickup(tempDir.resolve("case12_legit_flow"));
       System.out.println("PASS: MonsterLootLifecycleRegression all checks passed");
     } finally {
       NpcClassifier.bindDatabase(null);
@@ -615,5 +618,325 @@ public final class MonsterLootLifecycleRegression {
           "rejected ground claim must not mutate gold");
       System.out.println("  [OK] Case 5: personal bank stock blocks ground loot claim via MaxPossessionLimit");
     }
+  }
+
+  private static void verifyForgedMonsterPositionAndAnchorDriftBlocked(Path dir) throws Exception {
+    Files.createDirectories(dir);
+    Path dbPath = dir.resolve("forged_monster.db");
+    Path resDir = Files.createDirectories(dir.resolve("res"));
+    var db = new Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+    var channel = new io.netty.channel.embedded.EmbeddedChannel();
+    org.jfzr.game.GameContext ctx = null;
+    try {
+      seedEntryContextSchema(db);
+      NpcClassifier.bindDatabase(db);
+      ctx = newGameContext(dbPath, resDir, db);
+      var quests = new org.jfzr.game.QuestSync(ctx);
+      var session = newCombatSession("adv-monster", channel, 11, 1001, "run-adv-m", "St1", "sec1");
+      session.scenePosition(new float[] {100f, 5f, 100f});
+      session.questNpc(5001, "Mob1");
+
+      org.jfzr.game.MonsterLootSync.noteSpawn(ctx, session, waveSpawnPacket(5001, 5000f, 5000f));
+      float[] anchored = session.lootPosition(5001);
+      check(anchored != null && anchored[0] == 5000f && anchored[1] == 5f && anchored[2] == 5000f,
+          "spawn anchor should be (5000, 5, 5000)");
+
+      org.jfzr.game.MonsterLootSync.notePosition(session, positionPacketA8B2(5001, 100f, 5f, 100f));
+      checkPositionEquals(session.lootPosition(5001), 5000f, 5f, 5000f, "forged 0xA8B2 must be rejected");
+
+      org.jfzr.game.MonsterLootSync.notePosition(session, positionPacket1E82(5001, 100f, 5f, 100f));
+      checkPositionEquals(session.lootPosition(5001), 5000f, 5f, 5000f, "forged 0x1E82 must be rejected");
+
+      org.jfzr.game.MonsterLootSync.notePosition(session, positionPacketA8B2(5001, Float.NaN, 5f, 100f));
+      org.jfzr.game.MonsterLootSync.notePosition(
+          session, positionPacketA8B2(5001, 100f, Float.POSITIVE_INFINITY, 100f));
+      checkPositionEquals(session.lootPosition(5001), 5000f, 5f, 5000f, "non-finite 0xA8B2 must be rejected");
+
+      for (int step = 1; step <= 10; step++) {
+        float nextX = 5000f - step * 300f;
+        org.jfzr.game.MonsterLootSync.notePosition(session, positionPacketA8B2(5001, nextX, 5f, 5000f));
+      }
+      float[] afterDrift = session.lootPosition(5001);
+      double driftFromAnchor = Math.hypot((double) afterDrift[0] - 5000.0, (double) afterDrift[2] - 5000.0);
+      check(driftFromAnchor <= 1200.01, "multi-step drag exceeded anchor drift cap: " + driftFromAnchor);
+
+      session.noteQuestDeath(5001);
+      org.jfzr.game.MonsterLootSync.drain(ctx, session);
+      drainOpcodes(channel);
+      var drops = new MonsterLootDao(db).ground(11L, "run-adv-m", "sec1");
+      check(!drops.isEmpty(), "expected drops after monster death");
+      for (var drop : drops) {
+        byte[] req = new PacketWriter().u32(drop.serial()).toByteArray();
+        org.jfzr.game.MonsterLootSync.pickup(ctx, quests, session, req);
+        checkRejectedFrame(channel, drop.serial(), "remote pickup after forged monster move");
+      }
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 100L,
+          "gold must remain unchanged after rejected remote pickup");
+      check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=11") == 0L,
+          "inventory must remain empty after rejected remote pickup");
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE state='GROUND'") == drops.size(),
+          "all drops must remain GROUND");
+      System.out.println("  [OK] Case 10: forged 0xA8B2/0x1E82, non-finite & multi-step monster drag blocked");
+    } finally {
+      channel.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        db.close();
+      }
+    }
+  }
+
+  private static void verifyPlayerTeleportPickupBlocked(Path dir) throws Exception {
+    Files.createDirectories(dir);
+    Path dbPath = dir.resolve("player_teleport.db");
+    Path resDir = Files.createDirectories(dir.resolve("res"));
+    var db = new Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+    var channelA = new io.netty.channel.embedded.EmbeddedChannel();
+    var channelB = new io.netty.channel.embedded.EmbeddedChannel();
+    org.jfzr.game.GameContext ctx = null;
+    org.jfzr.session.Session sessionA = null;
+    try {
+      check(!org.jfzr.fairplay.FairPlayReportBridge.enforceReportsEnabled(),
+          "default jfzr.p9.enforceReports should be false");
+      seedEntryContextSchema(db);
+      var goldItem = new MonsterLootDao.Item("Gold", 1, 500L, "LOW", Map.of(), 0);
+      var drops = persistDropsAt(db, 11L, "run-adv-tp", "sec1", 5002, 5000f, 5f, 5000f, List.of(goldItem));
+      int serial = drops.get(0).serial();
+      byte[] request = new PacketWriter().u32(serial).toByteArray();
+
+      ctx = newGameContext(dbPath, resDir, db);
+      var quests = new org.jfzr.game.QuestSync(ctx);
+
+      sessionA = newCombatSession("adv-tp-fp", channelA, 11, 2001, "run-adv-tp", "St1", "sec1");
+      sessionA.markLootActorSent(serial);
+      sessionA.scenePosition(new float[] {100f, 5f, 100f});
+      org.jfzr.fairplay.FairPlayReportBridge.checkPosition(db, sessionA, new float[] {100f, 5f, 100f}, 1000L);
+      org.jfzr.fairplay.FairPlayReportBridge.checkPosition(db, sessionA, new float[] {5000f, 5f, 5000f}, 1050L);
+      sessionA.scenePosition(new float[] {5000f, 5f, 5000f});
+      org.jfzr.game.MonsterLootSync.pickup(ctx, quests, sessionA, request);
+      checkRejectedFrame(channelA, serial, "fairplay teleport pickup");
+
+      var sessionB = newCombatSession("adv-tp-guard", channelB, 11, 2002, "run-adv-tp", "St1", "sec1");
+      sessionB.markLootActorSent(serial);
+      sessionB.scenePosition(new float[] {100f, 5f, 100f});
+      org.jfzr.game.MonsterLootSync.notePosition(sessionB, positionPacketA8B2(2002, 100f, 5f, 100f));
+      org.jfzr.game.MonsterLootSync.notePosition(sessionB, positionPacketA8B2(2002, 5000f, 5f, 5000f));
+      sessionB.scenePosition(new float[] {5000f, 5f, 5000f});
+      org.jfzr.game.MonsterLootSync.pickup(ctx, quests, sessionB, request);
+      checkRejectedFrame(channelB, serial, "session guard teleport pickup");
+
+      sessionB.scenePosition(new float[] {200_000f, 5f, 5000f});
+      org.jfzr.game.MonsterLootSync.pickup(ctx, quests, sessionB, request);
+      checkRejectedFrame(channelB, serial, "out-of-bounds pickup scenePosition");
+
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 100L,
+          "teleport pickup must not grant gold");
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE state='GROUND'") == 1L,
+          "teleport pickup must preserve GROUND state");
+      System.out.println("  [OK] Case 11: player teleport pickup blocked under default enforceReports=false");
+    } finally {
+      if (sessionA != null) {
+        org.jfzr.fairplay.FairPlayReportBridge.clear(sessionA);
+      }
+      channelA.finishAndReleaseAll();
+      channelB.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        db.close();
+      }
+    }
+  }
+
+  private static void verifyLegitimateComboPushAndWalkPickup(Path dir) throws Exception {
+    Files.createDirectories(dir);
+    Path dbPath = dir.resolve("legit_flow.db");
+    Path resDir = Files.createDirectories(dir.resolve("res"));
+    var db = new Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+    var channel = new io.netty.channel.embedded.EmbeddedChannel();
+    org.jfzr.game.GameContext ctx = null;
+    try {
+      seedEntryContextSchema(db);
+      NpcClassifier.bindDatabase(db);
+      ctx = newGameContext(dbPath, resDir, db);
+      var quests = new org.jfzr.game.QuestSync(ctx);
+      var session = newCombatSession("legit-flow", channel, 11, 3003, "run-legit", "St1", "sec1");
+      session.scenePosition(new float[] {100f, 5f, 100f});
+      session.questNpc(6001, "Mob1");
+
+      org.jfzr.game.MonsterLootSync.noteSpawn(ctx, session, waveSpawnPacket(6001, 300f, 300f));
+      org.jfzr.game.MonsterLootSync.notePosition(session, positionPacketA8B2(6001, 450f, 5f, 320f));
+      checkPositionEquals(session.lootPosition(6001), 450f, 5f, 320f, "legit monster push must update position");
+
+      session.noteQuestDeath(6001);
+      org.jfzr.game.MonsterLootSync.drain(ctx, session);
+      drainOpcodes(channel);
+      var drops = new MonsterLootDao(db).ground(11L, "run-legit", "sec1");
+      check(!drops.isEmpty(), "expected drops after legit kill");
+
+      org.jfzr.game.MonsterLootSync.notePosition(session, positionPacketA8B2(3003, 420f, 5f, 320f));
+      session.scenePosition(new float[] {420f, 5f, 320f});
+      for (var drop : drops) {
+        byte[] req = new PacketWriter().u32(drop.serial()).toByteArray();
+        org.jfzr.game.MonsterLootSync.pickup(ctx, quests, session, req);
+        var opcodes = drainOpcodes(channel);
+        check(opcodes.contains(51373) && opcodes.contains(63424),
+            "legit pickup must emit 51373 and 63424, got " + opcodes);
+      }
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE state='PICKED'") == drops.size(),
+          "all legit drops must be PICKED");
+      check(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=11") >= 1L,
+          "legit pickup must grant item");
+      System.out.println("  [OK] Case 12: legitimate combo push kill & walk-up pickup succeeds");
+    } finally {
+      channel.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        db.close();
+      }
+    }
+  }
+
+  private static org.jfzr.game.GameContext newGameContext(Path dbPath, Path resDir, Database db)
+      throws Exception {
+    var config = new org.jfzr.config.ServerConfig(
+        "127.0.0.1", 23333, 23332, 23331,
+        dbPath.toString(), resDir.toString(), org.jfzr.config.ServerConfig.FrameMode.FRAMED, 4096,
+        "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+        false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "",
+        org.jfzr.balance.SoloBalance.VANILLA);
+    var ctor = org.jfzr.game.GameContext.class.getDeclaredConstructor(
+        org.jfzr.config.ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, db);
+  }
+
+  private static org.jfzr.session.Session newCombatSession(
+      String id, io.netty.channel.embedded.EmbeddedChannel channel, int charId,
+      int playerSerial, String runId, String stage, String sector) {
+    var session = new org.jfzr.session.Session(id, channel, org.jfzr.session.Stage.GAME);
+    session.characterId(charId);
+    session.playerSerial(playerSerial);
+    session.villageEntry(false);
+    session.dungeonRunId(runId);
+    session.currentStage(stage);
+    session.combatSector(sector);
+    session.combatPlayerHp(100.0);
+    return session;
+  }
+
+  private static void seedEntryContextSchema(Database db) throws Exception {
+    String npcXml = "<item><Rank value=\"NORMAL\"/><ClassType value=\"WARRIOR\"/><Level value=\"10\"/>"
+        + "<DropItemWhenDie value=\"true\"/><ItemDropInfo><DropByType value=\"BY_NPC_ITEM_LIST\"/>"
+        + "<ItemDropCount value=\"1\"/><DropNothingProbability value=\"0\"/><Items>"
+        + "<item><Id value=\"TestGem\"/><Probability value=\"100\"/></item></Items></ItemDropInfo></item>";
+    db.applySchema();
+    exec(db,
+        "INSERT INTO account(id,login,password_hash) VALUES(1,'loot_adv','x')",
+        "INSERT INTO game_character(id,account_id,slot_index,name,gold) VALUES(11,1,0,'loot_adv',100)",
+        "CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,MaxStackCount INTEGER,"
+            + "MaxPossessionLimit INTEGER,Grade TEXT,InventoryTab TEXT,EquipInfo_MaxDurability INTEGER,"
+            + "ItemLevel INTEGER DEFAULT 1,EquipInfo_EquipPart TEXT DEFAULT '',src_file TEXT DEFAULT '',"
+            + "EquipInfo_Status_key TEXT DEFAULT '',EquipInfo_Status_value TEXT DEFAULT '')",
+        "INSERT OR REPLACE INTO ItemInfo(row_id,Id,MaxStackCount,MaxPossessionLimit,Grade,InventoryTab,"
+            + "EquipInfo_MaxDurability) VALUES(1,'TestGem',10,0,'HIGH','BAG',100)",
+        "CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY,attack_power REAL)",
+        "CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT,tab_value INTEGER,scope TEXT)",
+        "INSERT INTO inventory_tab_map VALUES('BAG',1,'ACCOUNT')",
+        "CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            + "character_id INTEGER,slot_key INTEGER,slot_index INTEGER,item_serial INTEGER,"
+            + "item_serial_hi INTEGER,item_id TEXT,item_row_id INTEGER,grade TEXT,durability INTEGER,"
+            + "stack_count INTEGER,equipped INTEGER,tab INTEGER,option_choice TEXT,"
+            + "enhance_level INTEGER DEFAULT 0,expire_time TEXT DEFAULT '')",
+        "CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER,kind TEXT,"
+            + "status_key TEXT,value REAL,source TEXT,PRIMARY KEY(instance_id,kind,status_key))",
+        "CREATE TABLE IF NOT EXISTS character_quest(character_id INTEGER,quest_id TEXT,state TEXT)",
+        "CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY,Id TEXT,Level INTEGER,"
+            + "ItemDropRule_Id TEXT,ItemDropRule_EquipableItemLevelRange TEXT)",
+        "INSERT OR REPLACE INTO StageInfo VALUES(1,'St1',10,'R1','(1,10)')",
+        "CREATE TABLE IF NOT EXISTS stage_difficulty_enum(wire_value INTEGER PRIMARY KEY,name TEXT)",
+        "INSERT OR REPLACE INTO stage_difficulty_enum VALUES(0,'NORMAL')",
+        "CREATE TABLE IF NOT EXISTS quest_rule_definition(quest_id TEXT,category TEXT,level INTEGER,definition_xml TEXT)",
+        "CREATE TABLE IF NOT EXISTS Sector(row_id INTEGER PRIMARY KEY,_parent_table TEXT,"
+            + "_parent_row_id TEXT,Id TEXT,SectorCenterPosition TEXT)",
+        "INSERT OR REPLACE INTO Sector VALUES(1,'StageInfo','1','sec1','(0, 5, 0)')",
+        "CREATE TABLE IF NOT EXISTS Npc(row_id INTEGER PRIMARY KEY,Id TEXT,RaceId TEXT,Ignorable TEXT,"
+            + "AiScript TEXT,HpGaugeLine TEXT)",
+        "INSERT OR REPLACE INTO Npc VALUES(1,'Mob1','Goblin','false','AI_Normal','1')",
+        "CREATE TABLE IF NOT EXISTS monster_loot_rank(rank TEXT PRIMARY KEY,wire_rank INTEGER)",
+        "INSERT OR REPLACE INTO monster_loot_rank VALUES('NORMAL',0)",
+        "CREATE TABLE IF NOT EXISTS monster_loot_gold(key TEXT PRIMARY KEY,value REAL)",
+        "INSERT OR REPLACE INTO monster_loot_gold VALUES('Basis',10),('Increment',5),('WARRIOR',1)",
+        "CREATE TABLE IF NOT EXISTS monster_loot_rule(rule_id TEXT,difficulty TEXT,rank TEXT,definition_xml TEXT)",
+        "CREATE TABLE IF NOT EXISTS monster_loot_npc_definition(npc_id TEXT PRIMARY KEY,definition_xml TEXT)",
+        "CREATE TABLE IF NOT EXISTS monster_loot_npc(npc_id TEXT PRIMARY KEY,definition_xml TEXT)",
+        "INSERT OR REPLACE INTO monster_loot_npc_definition VALUES('Mob1','" + npcXml + "')",
+        "INSERT OR REPLACE INTO monster_loot_npc VALUES('Mob1','" + npcXml + "')",
+        "CREATE TABLE IF NOT EXISTS monster_loot_death(character_id INTEGER NOT NULL,run_id TEXT NOT NULL,"
+            + "sector_id TEXT NOT NULL,npc_serial INTEGER NOT NULL,npc_id TEXT NOT NULL,"
+            + "PRIMARY KEY(character_id,run_id,sector_id,npc_serial))",
+        "CREATE TABLE IF NOT EXISTS monster_ground_loot(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            + "character_id INTEGER NOT NULL,run_id TEXT NOT NULL,sector_id TEXT NOT NULL,"
+            + "npc_serial INTEGER NOT NULL,ordinal INTEGER NOT NULL,run_serial INTEGER,"
+            + "item_id TEXT NOT NULL,quantity INTEGER NOT NULL,gold INTEGER NOT NULL,"
+            + "grade TEXT NOT NULL,status_xml TEXT NOT NULL,x REAL NOT NULL,y REAL NOT NULL,"
+            + "z REAL NOT NULL,npc_rank INTEGER NOT NULL,enhance_level INTEGER NOT NULL DEFAULT 0,"
+            + "state TEXT NOT NULL DEFAULT 'GROUND',inventory_id INTEGER,"
+            + "UNIQUE(character_id,run_id,sector_id,npc_serial,ordinal),"
+            + "UNIQUE(character_id,run_id,run_serial))",
+        "CREATE TABLE IF NOT EXISTS monster_ground_status(loot_id INTEGER NOT NULL REFERENCES"
+            + " monster_ground_loot(id) ON DELETE CASCADE,status_key TEXT NOT NULL,"
+            + "value REAL NOT NULL,PRIMARY KEY(loot_id,status_key))");
+  }
+
+  private static org.jfzr.protocol.Packet waveSpawnPacket(int serial, float x, float z) {
+    PacketWriter w = new PacketWriter();
+    for (int i = 0; i < 4; i++) {
+      w.bytes(org.jfzr.protocol.RoleListBuilder.wstr("Mob1"));
+    }
+    w.u32(serial);
+    for (int i = 0; i < 12; i++) {
+      w.u32(0);
+    }
+    w.u32(Float.floatToRawIntBits(x));
+    w.u32(Float.floatToRawIntBits(z));
+    return new org.jfzr.protocol.Packet(27988, w.toByteArray());
+  }
+
+  private static org.jfzr.protocol.Packet positionPacketA8B2(int serial, float x, float y, float z) {
+    PacketWriter w = new PacketWriter();
+    w.u32(serial)
+        .u32(Float.floatToRawIntBits(x))
+        .u32(Float.floatToRawIntBits(y))
+        .u32(Float.floatToRawIntBits(z))
+        .u32(0);
+    return new org.jfzr.protocol.Packet(43186, w.toByteArray());
+  }
+
+  private static org.jfzr.protocol.Packet positionPacket1E82(int serial, float x, float y, float z) {
+    PacketWriter w = new PacketWriter();
+    w.u16(org.jfzr.protocol.OpcodeHash.hash16("SyncList"))
+        .u16(52878)
+        .u32(1)
+        .u32(serial)
+        .u16(org.jfzr.protocol.OpcodeHash.hash16("item_second_0"))
+        .u16(5073)
+        .u32(Float.floatToRawIntBits(x))
+        .u32(Float.floatToRawIntBits(y))
+        .u32(Float.floatToRawIntBits(z));
+    for (int i = 0; i < 5; i++) {
+      w.u32(Float.floatToRawIntBits(0f));
+    }
+    w.u8(0).u8(0);
+    return new org.jfzr.protocol.Packet(7810, w.toByteArray());
+  }
+
+  private static void checkPositionEquals(
+      float[] actual, float x, float y, float z, String message) {
+    check(actual != null && actual.length >= 3
+        && actual[0] == x && actual[1] == y && actual[2] == z,
+        message + " (got " + Arrays.toString(actual) + ")");
   }
 }
