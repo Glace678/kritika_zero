@@ -9,18 +9,41 @@ import java.util.*;
 
 final class EquipmentIdentificationValues {
   static final String SOURCE = "p3:SDB-identify";
-  record Base(String flag, String known, Map<String, Double> stats) {}
+  private static final Set<String> WEAPON_PARTS = Set.of("MAIN_WEAPON", "SUB_WEAPON");
+  private static final Set<String> ARMOR_PARTS =
+      Set.of("HEAD", "UPPER", "LOWER", "HAND", "FOOT", "BACK", "WAIST", "SHOULDER");
+  private static final Set<String> ACCESSORY_PARTS =
+      Set.of("NECKLACE", "EARRING", "RING", "BRACELET", "BELT");
+  private static final Set<String> AVATAR_EXTRA_PARTS =
+      Set.of("WING", "BADGE", "WAPPEN", "EYE", "FACE", "HAIR");
+
+  record Base(
+      String flag,
+      String known,
+      Map<String, Double> stats,
+      String specificTableId,
+      String equipCategory) {}
+
+  record CatalystSpec(
+      String useEffect,
+      String paramKeys,
+      String paramValues,
+      String targetLimitGrade,
+      String targetLimitItemLevel,
+      String limitLevel) {}
 
   private EquipmentIdentificationValues() {}
 
   static Base read(Connection connection, long owner, long instance) throws SQLException {
-    String sql = """
-        SELECT i.EquipInfo_Identified,v.option_choice,i.EquipInfo_Status_key,i.EquipInfo_Status_value,
-               d.attack_power,i.EquipInfo_SpecificIdentifyTableId
-        FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id
-        LEFT JOIN item_detail d ON d.equip_id=i.row_id
-        WHERE v.character_id=? AND v.id=?
-        """;
+    boolean hasCategory = TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_EquipCategory");
+    String categoryCol = hasCategory ? ",i.EquipInfo_EquipCategory" : ",''";
+    String sql =
+        "SELECT i.EquipInfo_Identified,v.option_choice,i.EquipInfo_Status_key,"
+            + "i.EquipInfo_Status_value,d.attack_power,i.EquipInfo_SpecificIdentifyTableId"
+            + categoryCol
+            + " FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id"
+            + " LEFT JOIN item_detail d ON d.equip_id=i.row_id"
+            + " WHERE v.character_id=? AND v.id=?";
     try (var find = connection.prepareStatement(sql)) {
       find.setLong(1, owner);
       find.setLong(2, instance);
@@ -28,19 +51,201 @@ final class EquipmentIdentificationValues {
         if (!rows.next()) {
           throw new SQLException("Missing equipment identification source");
         }
-        String specialized = rows.getString(6);
-        if (specialized != null && !specialized.isBlank()) {
-          throw new IllegalArgumentException("Special identify table");
-        }
         var stats = baseStats(rows.getString(3), rows.getString(4));
         if (rows.getObject(5) instanceof Number attack) {
           stats.put("AttackPower", attack.doubleValue());
         }
-        var first = new Base(rows.getString(1), rows.getString(2), stats);
+        String specificId = trimOrEmpty(rows.getString(6));
+        String equipCategory = trimOrEmpty(rows.getString(7));
+        var first = new Base(rows.getString(1), rows.getString(2), stats, specificId, equipCategory);
         if (rows.next()) {
           throw new SQLException("Ambiguous equipment identification source");
         }
         return first;
+      }
+    }
+  }
+
+  private static String trimOrEmpty(String text) {
+    return text == null ? "" : text.trim();
+  }
+
+  record CatalystSelection(
+      org.jfzr.feature.FeatureDb.InvRow before, boolean goodPool) {}
+
+  static CatalystSelection findCatalyst(
+      Connection connection,
+      long owner,
+      RepairAndOptionService.Gear gear,
+      Base details,
+      Long catalyst,
+      String catalystItemId)
+      throws SQLException {
+    String expireFilter = TradeModels.columnExists(connection, "character_inventory", "expire_time")
+        ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
+        : "";
+    String selector = catalyst != null
+        ? " AND v.id=?"
+        : " AND v.item_id=? ORDER BY v.tab,v.slot_index,v.id LIMIT 1";
+    String sql =
+        "SELECT v.id,v.stack_count,v.item_id,v.slot_index,v.tab,v.item_row_id,v.option_choice,"
+            + "i.UsableInfo_UseEffect,i.UsableInfo_Params_key,i.UsableInfo_Params_value,"
+            + "i.UsableInfo_TargetLimitGrade,i.UsableInfo_TargetLimitItemLevel,i.UsableInfo_LimitLevel"
+            + " FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id"
+            + " WHERE v.character_id=? AND v.equipped=0 AND v.slot_index>=0 AND v.stack_count>0"
+            + expireFilter + selector;
+    try (var find = connection.prepareStatement(sql)) {
+      find.setLong(1, owner);
+      if (catalyst != null) {
+        find.setLong(2, catalyst);
+      } else {
+        find.setString(2, catalystItemId);
+      }
+      try (var rows = find.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Missing eligible reforge catalyst");
+        }
+        var spec = new CatalystSpec(
+            rows.getString(8), rows.getString(9), rows.getString(10),
+            rows.getString(11), rows.getString(12), rows.getString(13));
+        boolean goodPool = validateCatalyst(connection, owner, gear, details, spec);
+        var before = new org.jfzr.feature.FeatureDb.InvRow(
+            rows.getLong(1), rows.getInt(4), rows.getInt(5), rows.getLong(6),
+            rows.getString(3), rows.getInt(2), false, rows.getString(7));
+        return new CatalystSelection(before, goodPool);
+      }
+    }
+  }
+
+  static boolean validateCatalyst(
+      Connection connection,
+      long owner,
+      RepairAndOptionService.Gear gear,
+      Base details,
+      CatalystSpec spec)
+      throws SQLException {
+    boolean goodPool = parseCatalystPoolMode(spec.useEffect());
+    if (!matchesTargetItemType(spec.paramKeys(), spec.paramValues(), gear.part(), details.equipCategory())) {
+      throw new IllegalArgumentException("Catalyst target item type mismatch");
+    }
+    var gradeRange = parseLimitRange(spec.targetLimitGrade());
+    if (!isUnlimited(gradeRange) && !gradeRange.has(gradeRank(gear.grade()))) {
+      throw new IllegalArgumentException("Catalyst target grade out of range");
+    }
+    var itemLevelRange = parseLimitRange(spec.targetLimitItemLevel());
+    if (!isUnlimited(itemLevelRange) && !itemLevelRange.has(gear.level())) {
+      throw new IllegalArgumentException("Catalyst target item level out of range");
+    }
+    var charLevelRange = parseLimitRange(spec.limitLevel());
+    if (!isUnlimited(charLevelRange) && !charLevelRange.has(readCharacterLevel(connection, owner))) {
+      throw new IllegalArgumentException("Character level out of catalyst limit");
+    }
+    return goodPool;
+  }
+
+  private static boolean parseCatalystPoolMode(String useEffect) {
+    return switch (trimOrEmpty(useEffect).toUpperCase(Locale.ROOT)) {
+      case "REIDENTIFY_ALL_GOOD", "REIDENTIFY_GOOD" -> true;
+      case "REIDENTIFY_ALL", "REIDENTIFY" -> false;
+      default -> throw new IllegalArgumentException("Missing eligible reforge catalyst");
+    };
+  }
+
+  private static SdbEconomyXml.Range parseLimitRange(String text) {
+    String trimmed = trimOrEmpty(text);
+    if (trimmed.isEmpty()) {
+      return new SdbEconomyXml.Range(0, 0);
+    }
+    return SdbEconomyXml.ints(trimmed);
+  }
+
+  private static boolean isUnlimited(SdbEconomyXml.Range range) {
+    return range.lo() == 0 && range.hi() == 0;
+  }
+
+  private static int gradeRank(String grade) {
+    String norm = trimOrEmpty(grade).toUpperCase(Locale.ROOT);
+    return switch (norm) {
+      case "LOW" -> 1;
+      case "MIDDLE" -> 2;
+      case "HIGH" -> 3;
+      case "RARE", "RARE1", "RARE2", "RARE3" -> 4;
+      case "LEGENDARY", "LEGEND" -> 5;
+      case "MYTH", "MYTHIC" -> 6;
+      case "HEAVEN" -> 7;
+      default -> parsePositiveIntOrInvalid(norm);
+    };
+  }
+
+  private static int parsePositiveIntOrInvalid(String text) {
+    if (text.matches("[1-9][0-9]*")) {
+      return Integer.parseInt(text);
+    }
+    return -1;
+  }
+
+  private static boolean matchesTargetItemType(
+      String keyList, String valueList, String part, String equipCategory) {
+    String keysText = trimOrEmpty(keyList);
+    String valsText = trimOrEmpty(valueList);
+    if (keysText.isEmpty() && valsText.isEmpty()) {
+      return true;
+    }
+    if (keysText.isEmpty() || valsText.isEmpty()) {
+      return false;
+    }
+    String[] keys = keysText.split("\\|", -1);
+    String[] vals = valsText.split("\\|", -1);
+    if (keys.length != vals.length) {
+      return false;
+    }
+    for (int index = 0; index < keys.length; index++) {
+      if ("TargetItemType".equalsIgnoreCase(keys[index].trim())) {
+        return matchesTypeTokens(vals[index], part, equipCategory);
+      }
+    }
+    return true;
+  }
+
+  private static boolean matchesTypeTokens(String rawValue, String part, String equipCategory) {
+    String normPart = trimOrEmpty(part).toUpperCase(Locale.ROOT);
+    String normCat = trimOrEmpty(equipCategory).toUpperCase(Locale.ROOT);
+    for (String token : rawValue.split(",")) {
+      String type = token.trim().toUpperCase(Locale.ROOT);
+      if (matchesSingleType(type, normPart, normCat)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean matchesSingleType(String type, String normPart, String normCat) {
+    if (type.isEmpty()) {
+      return false;
+    }
+    if ("ALL".equals(type) || type.equals(normPart) || (!normCat.isEmpty() && type.equals(normCat))) {
+      return true;
+    }
+    return switch (type) {
+      case "WEAPON" -> WEAPON_PARTS.contains(normPart);
+      case "ARMOR" -> ARMOR_PARTS.contains(normPart);
+      case "ACCESSORY" -> ACCESSORY_PARTS.contains(normPart);
+      case "AVATAR" -> normPart.startsWith("AVATAR_") || AVATAR_EXTRA_PARTS.contains(normPart);
+      default -> false;
+    };
+  }
+
+  private static int readCharacterLevel(Connection connection, long owner) throws SQLException {
+    if (!TradeModels.columnExists(connection, "game_character", "level")) {
+      throw new IllegalArgumentException("Character level unavailable for catalyst limit");
+    }
+    try (var find = connection.prepareStatement("SELECT level FROM game_character WHERE id=?")) {
+      find.setLong(1, owner);
+      try (var rows = find.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Character not found for catalyst limit");
+        }
+        return rows.getInt(1);
       }
     }
   }
@@ -65,12 +270,13 @@ final class EquipmentIdentificationValues {
 
   static void replace(
       Connection connection, RepairAndOptionService.Gear currentGear,
-      Map<String, Double> rolled, Map<String, Double> base) throws SQLException {
+      List<NativeEquipmentOptions.RolledOption> rolled, Map<String, Double> base)
+      throws SQLException {
     clearOldValues(connection, currentGear.id());
-    for (var currentEntry : rolled.entrySet()) {
-      double factor = statusFactor(connection, currentGear.level(), currentEntry.getKey());
-      double finalValue =
-          (base.getOrDefault(currentEntry.getKey(), 0d) + currentEntry.getValue()) * factor;
+    for (var option : rolled) {
+      double factor = statusFactor(connection, currentGear.level(), option.id());
+      double baseVal = base.getOrDefault(option.id(), 0d);
+      double finalValue = resolveFinalValue(baseVal, option, factor);
       if (!Double.isFinite(finalValue)) {
         throw new IllegalArgumentException("Invalid resolved status");
       }
@@ -80,10 +286,19 @@ final class EquipmentIdentificationValues {
       if (EconomyTransaction.change(
               connection,
               "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) VALUES(?,'STATUS',?,?,?)",
-              currentGear.id(), currentEntry.getKey(), finalValue, SOURCE) != 1) {
+              currentGear.id(), option.id(), finalValue, SOURCE) != 1) {
         throw new SQLException("Identification status not persisted");
       }
     }
+  }
+
+  private static double resolveFinalValue(
+      double baseVal, NativeEquipmentOptions.RolledOption option, double factor) {
+    return switch (option.increaseType()) {
+      case "ADD", "PLUS" -> (baseVal + option.value()) * factor;
+      case "MULTIPLY", "MULT" -> baseVal != 0d ? baseVal * option.value() * factor : option.value();
+      default -> baseVal != 0d ? baseVal * (1.0 + option.value()) * factor : option.value();
+    };
   }
 
   private static void clearOldValues(Connection connection, long instance) throws SQLException {
