@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.feature.SoloRaidDirector;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 
@@ -88,15 +89,16 @@ public final class RaidInstanceService {
   public static int createRaid(
       P12WaveStateDao dao, int leaderId, long leaderAccountId, String leaderName,
       String title, String regionId, int maxPhases) {
-    if (dao == null || leaderId <= 0 || regionId == null || regionId.isBlank()) {
+    String normalizedRegion = SoloRaidDirector.normalizeRegionId(regionId);
+    if (dao == null || leaderId <= 0 || normalizedRegion == null) {
       return 0;
     }
-    String safeTitle = title == null || title.isBlank() ? regionId + "-Raid" : title;
+    String safeTitle = title == null || title.isBlank() ? normalizedRegion + "-Raid" : title;
     int phases = Math.max(1, maxPhases);
     return dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
       if (RaidInstanceStore.findActiveRaid(conn, leaderId) > 0
-          || RaidInstanceStore.isLockedOut(conn, leaderId, regionId, weekKey(Instant.now()))) {
+          || RaidInstanceStore.isLockedOut(conn, leaderId, normalizedRegion, weekKey(Instant.now()))) {
         return 0;
       }
       long now = System.currentTimeMillis();
@@ -106,7 +108,7 @@ public final class RaidInstanceService {
       int serial = 0;
       try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
         ps.setString(1, safeTitle);
-        ps.setString(2, regionId);
+        ps.setString(2, normalizedRegion);
         ps.setInt(3, leaderId);
         ps.setLong(4, leaderAccountId);
         ps.setInt(5, phases);
@@ -126,13 +128,15 @@ public final class RaidInstanceService {
   public static boolean joinRaid(
       P12WaveStateDao dao, int raidSerial, int characterId, long accountId,
       String playerName, int classType, String weekKey) {
-    if (dao == null || raidSerial <= 0 || characterId <= 0) {
+    String normalizedWeek = SoloRaidDirector.normalizeWeekKey(weekKey);
+    if (dao == null || raidSerial <= 0 || characterId <= 0 || normalizedWeek == null) {
       return false;
     }
     return dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
-      String region = RaidInstanceStore.loadRecruitingRegion(conn, raidSerial);
-      if (region.isEmpty() || RaidInstanceStore.isLockedOut(conn, characterId, region, weekKey)) {
+      String region = SoloRaidDirector.normalizeRegionId(
+          RaidInstanceStore.loadRecruitingRegion(conn, raidSerial));
+      if (region == null || RaidInstanceStore.isLockedOut(conn, characterId, region, normalizedWeek)) {
         return false;
       }
       if (RaidInstanceStore.isMember(conn, raidSerial, characterId)) {
@@ -153,12 +157,13 @@ public final class RaidInstanceService {
 
   public static boolean startRaid(
       P12WaveStateDao dao, int raidSerial, int actorId, String weekKey) {
-    if (dao == null || raidSerial <= 0 || actorId <= 0) {
+    String normalizedWeek = SoloRaidDirector.normalizeWeekKey(weekKey);
+    if (dao == null || raidSerial <= 0 || actorId <= 0 || normalizedWeek == null) {
       return false;
     }
     return dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
-      return RaidInstanceStore.startRaid(conn, raidSerial, actorId, weekKey, System.currentTimeMillis());
+      return RaidInstanceStore.startRaid(conn, raidSerial, actorId, normalizedWeek, System.currentTimeMillis());
     });
   }
 
@@ -214,11 +219,12 @@ public final class RaidInstanceService {
   public static RaidClearOutcome completeRaidClear(
       P12WaveStateDao dao, int raidSerial, String weekKey,
       long goldPool, long diaPool, String bossItemId) {
-    if (dao == null || raidSerial <= 0 || goldPool < 0L || diaPool < 0L) {
+    String normalizedWeek = SoloRaidDirector.normalizeWeekKey(weekKey);
+    if (dao == null || raidSerial <= 0 || normalizedWeek == null || goldPool < 0L || diaPool < 0L) {
       throw new BusinessRejectionException("Invalid raid clear parameters");
     }
     return dao.runAtomic(true,
-        conn -> completeClearAtomic(conn, raidSerial, weekKey, goldPool, diaPool, bossItemId));
+        conn -> completeClearAtomic(conn, raidSerial, normalizedWeek, goldPool, diaPool, bossItemId));
   }
 
   private static RaidClearOutcome completeClearAtomic(
@@ -242,6 +248,10 @@ public final class RaidInstanceService {
         maxPhases = rs.getInt(4);
       }
     }
+    String normalizedRegion = SoloRaidDirector.normalizeRegionId(region);
+    if (normalizedRegion == null) {
+      throw new BusinessRejectionException("Invalid raid clear parameters");
+    }
     if (!"IN_PROGRESS".equals(state)) {
       throw new BusinessRejectionException("Raid cannot settle while " + state + ": " + raidSerial);
     }
@@ -249,7 +259,7 @@ public final class RaidInstanceService {
       throw new BusinessRejectionException(
           "Raid phases incomplete (" + currentPhase + "/" + maxPhases + "): " + raidSerial);
     }
-    return distributeLootAndLock(conn, raidSerial, region, weekKey, goldPool, diaPool, bossItemId);
+    return distributeLootAndLock(conn, raidSerial, normalizedRegion, weekKey, goldPool, diaPool, bossItemId);
   }
 
   private static RaidClearOutcome distributeLootAndLock(
@@ -322,14 +332,13 @@ public final class RaidInstanceService {
 
   public static boolean isLockedOut(
       P12WaveStateDao dao, int characterId, String regionId, String weekKey) {
-    if (dao == null || characterId <= 0 || regionId == null || regionId.isBlank()) {
+    String normalizedRegion = SoloRaidDirector.normalizeRegionId(regionId);
+    String normalizedWeek = SoloRaidDirector.normalizeWeekKey(weekKey);
+    if (dao == null || characterId <= 0 || normalizedRegion == null || normalizedWeek == null) {
       return false;
     }
     try (Connection conn = dao.database().open()) {
-      if (!PvpMatchService.hasTable(conn, "raid_weekly_lockout")) {
-        return false;
-      }
-      return RaidInstanceStore.isLockedOut(conn, characterId, regionId, weekKey);
+      return RaidInstanceStore.isLockedOut(conn, characterId, normalizedRegion, normalizedWeek);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query raid lockout", failure);
     }

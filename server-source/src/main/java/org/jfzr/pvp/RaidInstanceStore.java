@@ -11,6 +11,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import org.jfzr.feature.SoloRaidDirector;
 
 final class RaidInstanceStore {
   static final String[] SCHEMA_DDL = {
@@ -57,14 +58,31 @@ final class RaidInstanceStore {
 
   static boolean isLockedOut(Connection conn, int characterId, String regionId, String weekKey)
       throws SQLException {
-    String sql = "SELECT clear_count FROM raid_weekly_lockout "
+    if (PvpMatchService.hasTable(conn, "raid_weekly_lockout")) {
+      String sql = "SELECT clear_count FROM raid_weekly_lockout "
+          + "WHERE character_id=? AND region_id=? AND week_key=?";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setInt(1, characterId);
+        ps.setString(2, regionId);
+        ps.setString(3, weekKey);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next() && rs.getInt(1) > 0) {
+            return true;
+          }
+        }
+      }
+    }
+    if (!PvpMatchService.hasTable(conn, "p9_solo_raid_weekly_lock")) {
+      return false;
+    }
+    String soloSql = "SELECT 1 FROM p9_solo_raid_weekly_lock "
         + "WHERE character_id=? AND region_id=? AND week_key=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+    try (PreparedStatement ps = conn.prepareStatement(soloSql)) {
       ps.setInt(1, characterId);
       ps.setString(2, regionId);
       ps.setString(3, weekKey);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() && rs.getInt(1) > 0;
+        return rs.next();
       }
     }
   }
@@ -167,8 +185,9 @@ final class RaidInstanceStore {
         state = rs.getString(3);
       }
     }
-    if (leaderId != actorId || !"RECRUITING".equals(state)
-        || isLockedOut(conn, actorId, region, weekKey)) {
+    String normalizedRegion = SoloRaidDirector.normalizeRegionId(region);
+    if (leaderId != actorId || !"RECRUITING".equals(state) || normalizedRegion == null
+        || isLockedOut(conn, actorId, normalizedRegion, weekKey)) {
       return false;
     }
     try (PreparedStatement up = conn.prepareStatement(
@@ -241,6 +260,21 @@ final class RaidInstanceStore {
       ps.setString(3, weekKey);
       ps.setInt(4, raidSerial);
       ps.setLong(5, now);
+      ps.executeUpdate();
+    }
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS p9_solo_raid_weekly_lock ("
+              + "character_id INTEGER NOT NULL, region_id TEXT NOT NULL, week_key TEXT NOT NULL, "
+              + "cleared_at INTEGER NOT NULL, PRIMARY KEY (character_id, region_id, week_key))");
+    }
+    String soloSql = "INSERT OR IGNORE INTO p9_solo_raid_weekly_lock("
+        + "character_id,region_id,week_key,cleared_at) VALUES(?,?,?,?)";
+    try (PreparedStatement ps = conn.prepareStatement(soloSql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, regionId);
+      ps.setString(3, weekKey);
+      ps.setLong(4, now / 1000L);
       ps.executeUpdate();
     }
   }

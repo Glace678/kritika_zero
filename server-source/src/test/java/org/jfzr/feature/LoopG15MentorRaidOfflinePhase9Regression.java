@@ -32,6 +32,7 @@ import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase9Wire;
+import org.jfzr.pvp.RaidInstanceService;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.jfzr.protocol.RoleListBuilder;
@@ -419,6 +420,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     var nextWeek = SoloRaidDirector.startRun(dao, 1, "RgRd01", 3, wk2);
     check(nextWeek.currentPhase() == 1 && !nextWeek.weeklyLocked(), "next week unlocked");
     testSoloRaidKeyNormalizationAndRestart(dao, db, wk1);
+    testSoloMultiWeeklyLockXmlAndReadOnly(dao, db);
 
     // Activity ranking accumulation & consistency
     check(PartyAndRankActivity.topActivityRanks(dao, "EVENT_WINTER", 10).isEmpty(), "empty rank list");
@@ -574,6 +576,118 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         + "VALUES(6,'RgRd06','2026-W11',1740000000)");
     expectRejectCode(() -> SoloRaidDirector.failPhase(dao, 6, "RgRd06", "2026-W11"),
         "solo_raid_weekly_locked", "failPhase enforces weekly lock before IN_PROGRESS transition");
+  }
+
+  private static void testSoloMultiWeeklyLockXmlAndReadOnly(P12WaveStateDao dao, Database db)
+      throws Exception {
+    // 1. Cross-mode lock (solo -> multi)
+    String currentWeek = SoloRaidDirector.weekKey(Instant.now());
+    SoloRaidDirector.startRun(dao, 11, "RgRd01", 1, currentWeek);
+    SoloRaidDirector.advancePhase(dao, 11, "RgRd01", 1, currentWeek);
+    check(RaidInstanceService.isLockedOut(dao, 11, "RgRd01", currentWeek),
+        "solo clear locks multiplayer isLockedOut");
+    check(RaidInstanceService.isLockedOut(dao, 11, " RgRd01 ", " " + currentWeek + " "),
+        "solo clear locks multiplayer padded isLockedOut");
+    check(RaidInstanceService.createRaid(dao, 11, 11L, "SoloClearer", "Blocked", "RgRd01", 2) == 0,
+        "solo clear blocks multiplayer createRaid");
+    int openRaid = RaidInstanceService.createRaid(dao, 12, 12L, "Host12", "OpenRgRd01", "RgRd01", 2);
+    check(openRaid > 0, "fresh host can create RgRd01 raid");
+    check(!RaidInstanceService.joinRaid(dao, openRaid, 11, 11L, "SoloClearer", 1, currentWeek),
+        "solo clear blocks multiplayer joinRaid");
+
+    // 2. Cross-mode lock (multi -> solo)
+    String multiWeek = "2026-W20";
+    int multiRaid = RaidInstanceService.createRaid(dao, 13, 13L, "MultiLead", "RgRd02Run", "RgRd02", 1);
+    check(multiRaid > 0, "multi RgRd02 raid created");
+    check(RaidInstanceService.startRaid(dao, multiRaid, 13, multiWeek), "multi RgRd02 started");
+    check(RaidInstanceService.recordMemberDamage(dao, multiRaid, 13, 1000L), "multi RgRd02 damage");
+    RaidInstanceService.completeRaidClear(dao, multiRaid, multiWeek, 100L, 10L, "Core02");
+    check(SoloRaidDirector.isWeeklyLocked(dao, 13, "RgRd02", multiWeek),
+        "multi clear locks solo isWeeklyLocked");
+    expectRejectCode(() -> SoloRaidDirector.startRun(dao, 13, "RgRd02", 2, multiWeek),
+        "solo_raid_weekly_locked", "multi clear blocks solo startRun");
+
+    // 3. Legacy single-table compatibility
+    exec(db, "INSERT INTO raid_weekly_lockout(character_id,region_id,week_key,clear_count,"
+        + "last_raid_serial,cleared_at) VALUES(14,'RgRd03','2026-W21',1,99,1740000000000)");
+    check(SoloRaidDirector.isWeeklyLocked(dao, 14, "RgRd03", "2026-W21"),
+        "legacy raid_weekly_lockout row locks SoloRaidDirector");
+
+    Path legacyDir = Files.createTempDirectory("solo-legacy-lock-");
+    Path legacyDbPath = legacyDir.resolve("legacy.db");
+    try (Database legacyDb = new Database(legacyDbPath.toString())) {
+      P12WaveStateDao legacyDao = new P12WaveStateDao(legacyDb);
+      exec(legacyDb, "CREATE TABLE p9_solo_raid_weekly_lock ("
+          + "character_id INTEGER NOT NULL, region_id TEXT NOT NULL, week_key TEXT NOT NULL, "
+          + "cleared_at INTEGER NOT NULL, PRIMARY KEY (character_id, region_id, week_key))");
+      exec(legacyDb, "INSERT INTO p9_solo_raid_weekly_lock(character_id,region_id,week_key,cleared_at) "
+          + "VALUES(15,'RgRd04','2026-W22',1740000000)");
+      check(RaidInstanceService.isLockedOut(legacyDao, 15, "RgRd04", "2026-W22"),
+          "legacy p9_solo_raid_weekly_lock row locks RaidInstanceService without raid_weekly_lockout table");
+      check(!RaidInstanceService.isLockedOut(legacyDao, 15, "RgRd04", "2026-W23"),
+          "legacy p9_solo_raid_weekly_lock does not lock other week");
+    } finally {
+      Files.deleteIfExists(legacyDbPath);
+      Files.deleteIfExists(legacyDir);
+    }
+
+    // 4. XML authoritative region & phase validation
+    Path xmlRoot = Files.createTempDirectory("solo-raid-xml-");
+    try {
+      Path sdb = Files.createDirectories(xmlRoot.resolve("Common/Database"));
+      Files.writeString(sdb.resolve("RaidInfo_CN.xml"), """
+          <allm><RaidInfo><RegionInfos><item><key value="RgRd01"/><value><MaxMemberSize value="8"/>
+          <StepInfos>
+            <item><key value="1"/><value><ClearLimitSeconds value="600"/><StageInfos>
+              <item><key value="RgRd01_St01"/></item></StageInfos></value></item>
+            <item><key value="2"/><value><ClearLimitSeconds value="600"/><StageInfos>
+              <item><key value="RgRd01_St02"/></item></StageInfos></value></item>
+          </StepInfos></value></item></RegionInfos></RaidInfo></allm>""");
+      var xmlRun = SoloRaidDirector.startRun(dao, 16, "RgRd01", "2026-W24", xmlRoot);
+      check(xmlRun.maxPhases() == 2 && xmlRun.currentPhase() == 1,
+          "XML authoritative startRun derives maxPhases=2 from RaidInfo_CN.xml");
+      expectRejectCode(() -> SoloRaidDirector.startRun(dao, 16, "RgRd99", "2026-W24", xmlRoot),
+          "unknown_solo_raid_region", "XML startRun rejects undefined region RgRd99");
+      expectRejectCode(() -> SoloRaidDirector.startRun(dao, 16, "RgRd01", 1, "2026-W25", xmlRoot),
+          "solo_raid_phases_mismatch", "XML startRun rejects mismatched maxPhases");
+      expectReject(() -> SoloRaidDirector.regionMaxPhases(null),
+          "regionMaxPhases rejects null root");
+    } finally {
+      Files.deleteIfExists(xmlRoot.resolve("Common/Database/RaidInfo_CN.xml"));
+      Files.deleteIfExists(xmlRoot.resolve("Common/Database"));
+      Files.deleteIfExists(xmlRoot.resolve("Common"));
+      Files.deleteIfExists(xmlRoot);
+    }
+
+    // 5. FAILED restart forbids tampering with max_phases
+    SoloRaidDirector.startRun(dao, 17, "RgRd05", 3, "2026-W26");
+    SoloRaidDirector.failPhase(dao, 17, "RgRd05", "2026-W26");
+    expectRejectCode(() -> SoloRaidDirector.startRun(dao, 17, "RgRd05", 1, "2026-W26"),
+        "solo_raid_phases_mismatch", "FAILED restart rejects altered maxPhases=1");
+    check(scalar(db, "SELECT max_phases FROM p9_solo_raid_progress "
+            + "WHERE character_id=17 AND region_id='RgRd05' AND week_key='2026-W26'") == 3L,
+        "FAILED rejected restart preserves DB max_phases=3");
+    var sameRestart = SoloRaidDirector.startRun(dao, 17, "RgRd05", 3, "2026-W26");
+    check("IN_PROGRESS".equals(sameRestart.status()) && sameRestart.maxPhases() == 3
+            && sameRestart.currentPhase() == 1,
+        "FAILED restart succeeds with matching maxPhases=3");
+
+    // 6. Read-only queries have zero DDL side effects on empty DB
+    Path emptyDir = Files.createTempDirectory("solo-readonly-empty-");
+    Path emptyDbPath = emptyDir.resolve("empty.db");
+    try (Database emptyDb = new Database(emptyDbPath.toString())) {
+      P12WaveStateDao emptyDao = new P12WaveStateDao(emptyDb);
+      check(!SoloRaidDirector.isWeeklyLocked(emptyDao, 1, "RgRd01", "2026-W27"),
+          "empty DB isWeeklyLocked returns false");
+      check(SoloRaidDirector.queryRunState(emptyDao, 1, "RgRd01", "2026-W27") == null,
+          "empty DB queryRunState returns null");
+      check(scalar(emptyDb, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN "
+              + "('p9_solo_raid_progress','p9_solo_raid_weekly_lock','raid_weekly_lockout')") == 0L,
+          "read-only queries create zero raid tables on empty DB");
+    } finally {
+      Files.deleteIfExists(emptyDbPath);
+      Files.deleteIfExists(emptyDir);
+    }
   }
 
   private static void testOfflineAndPhase9Wiring(Path dir, Database db) throws Exception {
