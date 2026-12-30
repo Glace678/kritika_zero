@@ -59,17 +59,25 @@ public final class EquilibriumNanGuardRegression {
         EconomyPlan.Band healthyBand = new EconomyPlan.Band(anchor, 1000.0, 300.0, 500.0, 160.0, 0.20, 6);
         EconomyPlan.checkBand(healthyBand);
 
-        EconomyPlan.Band nanInflow = new EconomyPlan.Band(anchor, Double.NaN, 300.0, 500.0, 160.0, 0.20, 6);
-        EconomyPlan.Band zeroInflow = new EconomyPlan.Band(anchor, 0.0, 300.0, 500.0, 160.0, 0.20, 6);
-        EconomyPlan.Band nanDrop = new EconomyPlan.Band(anchor, 1000.0, 300.0, 500.0, 160.0, Double.NaN, 6);
-        EconomyPlan.Band nanShop = new EconomyPlan.Band(anchor, 1000.0, Double.NaN, 500.0, 160.0, 0.20, 6);
-        EconomyPlan.Band infEnhance = new EconomyPlan.Band(
-            anchor, 1000.0, 300.0, Double.POSITIVE_INFINITY, 160.0, 0.20, 6);
-        fails(ArithmeticException.class, () -> EconomyPlan.checkBand(nanInflow), "checkBand 拒绝 NaN inflow");
-        fails(ArithmeticException.class, () -> EconomyPlan.checkBand(zeroInflow), "checkBand 拒绝 0 inflow");
-        fails(ArithmeticException.class, () -> EconomyPlan.checkBand(nanDrop), "checkBand 拒绝 NaN dropRate");
-        fails(ArithmeticException.class, () -> EconomyPlan.checkBand(nanShop), "checkBand 拒绝 NaN shop");
-        fails(ArithmeticException.class, () -> EconomyPlan.checkBand(infEnhance), "checkBand 拒绝 Infinity enhance");
+        fails(IllegalArgumentException.class,
+            () -> new EconomyPlan.Band(anchor, Double.NaN, 300.0, 500.0, 160.0, 0.20, 6),
+            "Band 构造器拒绝 NaN inflow");
+        fails(IllegalArgumentException.class,
+            () -> new EconomyPlan.Band(anchor, 0.0, 300.0, 500.0, 160.0, 0.20, 6),
+            "Band 构造器拒绝 0 inflow");
+        fails(IllegalArgumentException.class,
+            () -> new EconomyPlan.Band(anchor, 1000.0, 300.0, 500.0, 160.0, Double.NaN, 6),
+            "Band 构造器拒绝 NaN dropRate");
+        fails(IllegalArgumentException.class,
+            () -> new EconomyPlan.Band(anchor, 1000.0, Double.NaN, 500.0, 160.0, 0.20, 6),
+            "Band 构造器拒绝 NaN shop");
+        fails(IllegalArgumentException.class,
+            () -> new EconomyPlan.Band(anchor, 1000.0, 300.0, Double.POSITIVE_INFINITY, 160.0, 0.20, 6),
+            "Band 构造器拒绝 Infinity enhance");
+
+        EconomyPlan.Band lowDropBand = new EconomyPlan.Band(anchor, 1000.0, 300.0, 500.0, 160.0, 0.01, 6);
+        fails(ArithmeticException.class, () -> EconomyPlan.checkBand(lowDropBand),
+            "checkBand 拒绝低于保底前自然掉落阈值的解");
 
         EconomyPlan.Band decoded = EconomyPlan.decode(anchor, validDecisionVector());
         EconomyPlan.checkBand(decoded);
@@ -96,7 +104,6 @@ public final class EquilibriumNanGuardRegression {
     }
 
     private static void testEconomyPlanCertificateAndTailGates() {
-        EconomyPlan.Anchor anchor = sampleAnchor();
         check(!EconomyPlan.requiresTailCut(0.03), "良态尾部净流入占比应通过门禁");
 
         RevisedSimplex.Solution nanKktSolution = new RevisedSimplex.Solution(
@@ -110,10 +117,8 @@ public final class EquilibriumNanGuardRegression {
         fails(ArithmeticException.class, () -> EconomyPlan.verifyCertifiedSolution(infKktSolution),
             "certifiedSolution 拒绝 kkt=Infinity 的伪 OPTIMAL");
 
-        EconomyPlan.Band nanInflow = new EconomyPlan.Band(anchor, Double.NaN, 300.0, 500.0, 160.0, 0.20, 6);
-        double propagatedTail = EconomyPlan.upperExpectedNetShare(nanInflow, new double[]{1.0});
-        fails(ArithmeticException.class, () -> EconomyPlan.requiresTailCut(propagatedTail),
-            "optimizeWithTailCuts 尾部检查拒绝传播的 NaN");
+        fails(ArithmeticException.class, () -> EconomyPlan.requiresTailCut(Double.NaN),
+            "optimizeWithTailCuts 尾部检查拒绝 NaN");
         fails(ArithmeticException.class, () -> EconomyPlan.requiresTailCut(Double.POSITIVE_INFINITY),
             "optimizeWithTailCuts 尾部检查拒绝 Infinity");
     }
