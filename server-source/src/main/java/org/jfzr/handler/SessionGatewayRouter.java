@@ -361,26 +361,52 @@ final class SessionGatewayRouter {
     }
     synchronized (session.detachLock()) {
       if (persistSharedState && session.tryClaimCharacterDetach()) {
-        MonsterExperienceSync.drain(game.ctx, session);
-        persistVillageOnExit(game, session);
-        game.partyService.onDisconnect(session);
-        P12SocialService.onCharacterDisconnect(game.ctx.database(), session.characterId());
-        game.cleanupOnlineModesOnDisconnect(session);
-        org.jfzr.game.MonsterLootSync.purgeRunIfChanged(
-            game.ctx, session.characterId(), session.dungeonRunId(), null);
+        runDetachStep("experience_drain", session, () -> MonsterExperienceSync.drain(game.ctx, session));
+        runDetachStep("persist_village", session, () -> persistVillageOnExit(game, session));
+        runDetachStep("party_disconnect", session, () -> game.partyService.onDisconnect(session));
+        runDetachStep(
+            "social_disconnect",
+            session,
+            () -> P12SocialService.onCharacterDisconnect(game.ctx.database(), session.characterId()));
+        runDetachStep("online_modes", session, () -> game.cleanupOnlineModesOnDisconnect(session));
+        runDetachStep(
+            "loot_purge",
+            session,
+            () -> org.jfzr.game.MonsterLootSync.purgeRunIfChanged(
+                game.ctx, session.characterId(), session.dungeonRunId(), null));
       } else if (!persistSharedState && session.characterId() > 0) {
-        game.partyService.onDisconnect(session);
+        runDetachStep("party_disconnect", session, () -> game.partyService.onDisconnect(session));
       }
-      StageWarpPresence.forget(session);
+      runDetachStep("warp_presence", session, () -> StageWarpPresence.forget(session));
       if (game.villagePositions != null) {
-        game.villagePositions.forget(session);
+        runDetachStep("village_positions", session, () -> game.villagePositions.forget(session));
       }
       if (game.aoi != null) {
-        game.aoi.forget(session);
+        runDetachStep("aoi", session, () -> game.aoi.forget(session));
       }
-      session.leaveStageRoom();
-      P12CombatReports.clearState(session);
-      Phase8GameplayRouter.clearAwakeningState(session.characterId());
+      runDetachStep("leave_stage_room", session, session::leaveStageRoom);
+      runDetachStep("combat_reports", session, () -> P12CombatReports.clearState(session));
+      runDetachStep(
+          "awakening_state",
+          session,
+          () -> Phase8GameplayRouter.clearAwakeningState(session.characterId()));
+      runDetachStep(
+          "stage_entry_state",
+          session,
+          () -> StageLifecycleRouter.clearSessionEntryState(session));
+    }
+  }
+
+  private static void runDetachStep(String step, Session session, Runnable action) {
+    try {
+      action.run();
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[Game] detach step failed step={} session={} characterId={} error={}",
+          step,
+          session.id(),
+          session.characterId(),
+          failure.getMessage());
     }
   }
 
