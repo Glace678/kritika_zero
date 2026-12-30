@@ -51,7 +51,27 @@ final class PvpMatchStore {
         + "season_id INTEGER NOT NULL, character_id INTEGER NOT NULL, player_name TEXT NOT NULL, "
         + "state TEXT NOT NULL, prelim_wins INTEGER NOT NULL DEFAULT 0, "
         + "prelim_losses INTEGER NOT NULL DEFAULT 0, reward_claimed INTEGER NOT NULL DEFAULT 0, "
-        + "updated_at INTEGER NOT NULL, PRIMARY KEY (season_id, character_id))",
+        + "finals_round INTEGER NOT NULL DEFAULT 0, finals_rank INTEGER NOT NULL DEFAULT 0, "
+        + "room_serial INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, "
+        + "PRIMARY KEY (season_id, character_id))",
+    "CREATE TABLE IF NOT EXISTS pvp_tournament_schedule ("
+        + "season_id INTEGER PRIMARY KEY, phase TEXT NOT NULL DEFAULT 'REGISTRATION', "
+        + "reg_start_at INTEGER NOT NULL DEFAULT 0, reg_end_at INTEGER NOT NULL DEFAULT 0, "
+        + "prelim_start_at INTEGER NOT NULL DEFAULT 0, prelim_end_at INTEGER NOT NULL DEFAULT 0, "
+        + "finals_start_at INTEGER NOT NULL DEFAULT 0, finals_end_at INTEGER NOT NULL DEFAULT 0, "
+        + "qualify_win_threshold INTEGER NOT NULL DEFAULT 2, current_round INTEGER NOT NULL DEFAULT 0, "
+        + "winner_character_id INTEGER NOT NULL DEFAULT 0, winner_player_name TEXT NOT NULL DEFAULT '', "
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS pvp_tournament_match ("
+        + "match_id INTEGER PRIMARY KEY AUTOINCREMENT, season_id INTEGER NOT NULL, "
+        + "round_number INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+        + "red_character_id INTEGER NOT NULL, red_player_name TEXT NOT NULL DEFAULT '', "
+        + "blue_character_id INTEGER NOT NULL, blue_player_name TEXT NOT NULL DEFAULT '', "
+        + "winner_character_id INTEGER NOT NULL DEFAULT 0, winner_player_name TEXT NOT NULL DEFAULT '', "
+        + "red_wins INTEGER NOT NULL DEFAULT 0, blue_wins INTEGER NOT NULL DEFAULT 0, "
+        + "room_serial INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'SCHEDULED', "
+        + "started_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, "
+        + "UNIQUE (season_id, round_number, slot_index))",
     "CREATE TABLE IF NOT EXISTS pvp_guild_siege_entry ("
         + "zone_index INTEGER NOT NULL, guild_id INTEGER NOT NULL, character_id INTEGER NOT NULL, "
         + "player_name TEXT NOT NULL, state TEXT NOT NULL, updated_at INTEGER NOT NULL, "
@@ -61,7 +81,31 @@ final class PvpMatchStore {
         + "ended_at INTEGER NOT NULL DEFAULT 0)"
   };
 
-  record RoomMeta(int hostId, String state, boolean ranked) {}
+  record RoomMeta(int hostId, String state, boolean ranked, String mode) {}
+
+  record TournamentEntry(
+      int seasonId, int characterId, String playerName, String state,
+      int prelimWins, int prelimLosses, boolean rewardClaimed,
+      int finalsRound, int finalsRank, int roomSerial, long updatedAt) {}
+
+  record TournamentSchedule(
+      int seasonId, String phase, long regStartAt, long regEndAt,
+      long prelimStartAt, long prelimEndAt, long finalsStartAt, long finalsEndAt,
+      int qualifyWinThreshold, int currentRound, int winnerCharacterId,
+      String winnerPlayerName, long updatedAt) {}
+
+  record TournamentMatch(
+      long matchId, int seasonId, int roundNumber, int slotIndex,
+      int redCharacterId, String redPlayerName, int blueCharacterId, String bluePlayerName,
+      int winnerCharacterId, String winnerPlayerName, int redWins, int blueWins,
+      int roomSerial, String state, long startedAt, long updatedAt) {}
+
+  record RoomMemberRow(int characterId, String playerName, int team, int slotIndex, boolean ready) {}
+
+  record RoomSnapshot(
+      int roomSerial, String roomName, int hostId, String mode, String battleType,
+      String mapId, int maxPlayers, int fightEndScore, boolean ranked, boolean playing,
+      int redScore, int blueScore, String state, List<RoomMemberRow> members) {}
 
   private PvpMatchStore() {}
 
@@ -243,14 +287,14 @@ final class PvpMatchStore {
   }
 
   static RoomMeta loadRoomMeta(Connection conn, int roomSerial) throws SQLException {
-    String sql = "SELECT host_id, state, is_ranked FROM pvp_room WHERE room_serial=?";
+    String sql = "SELECT host_id, state, is_ranked, mode FROM pvp_room WHERE room_serial=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           return null;
         }
-        return new RoomMeta(rs.getInt(1), rs.getString(2), rs.getInt(3) != 0);
+        return new RoomMeta(rs.getInt(1), rs.getString(2), rs.getInt(3) != 0, rs.getString(4));
       }
     }
   }
@@ -378,17 +422,18 @@ final class PvpMatchStore {
     }
   }
 
-  record ActiveRoomInfo(int roomSerial, String state, int hostId, boolean ranked) {}
+  record ActiveRoomInfo(int roomSerial, String state, int hostId, boolean ranked, String mode) {}
 
   static ActiveRoomInfo loadActiveRoomInfo(Connection conn, int roomSerial) throws SQLException {
-    String sql = "SELECT state, host_id, is_ranked FROM pvp_room WHERE room_serial=?";
+    String sql = "SELECT state, host_id, is_ranked, mode FROM pvp_room WHERE room_serial=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           return null;
         }
-        return new ActiveRoomInfo(roomSerial, rs.getString(1), rs.getInt(2), rs.getInt(3) != 0);
+        return new ActiveRoomInfo(
+            roomSerial, rs.getString(1), rs.getInt(2), rs.getInt(3) != 0, rs.getString(4));
       }
     }
   }
@@ -546,6 +591,337 @@ final class PvpMatchStore {
       }
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? new QueuedOpponent(rs.getInt(1), rs.getString(2)) : null;
+      }
+    }
+  }
+
+  static void ensureTournamentColumns(Connection conn) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "pvp_tournament_entry")) {
+      return;
+    }
+    ensureColumn(conn, "pvp_tournament_entry", "finals_round", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(conn, "pvp_tournament_entry", "finals_rank", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(conn, "pvp_tournament_entry", "room_serial", "INTEGER NOT NULL DEFAULT 0");
+  }
+
+  static boolean hasColumn(Connection conn, String table, String column) throws SQLException {
+    try (Statement stmt = conn.createStatement();
+        ResultSet rs = stmt.executeQuery("PRAGMA table_info(" + table + ")")) {
+      while (rs.next()) {
+        if (column.equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  private static void ensureColumn(Connection conn, String table, String column, String def)
+      throws SQLException {
+    if (hasColumn(conn, table, column)) {
+      return;
+    }
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + def);
+    }
+  }
+
+  static TournamentSchedule loadTournamentSchedule(Connection conn, int seasonId) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "pvp_tournament_schedule")) {
+      return null;
+    }
+    String sql = "SELECT season_id,phase,reg_start_at,reg_end_at,prelim_start_at,prelim_end_at,"
+        + "finals_start_at,finals_end_at,qualify_win_threshold,current_round,"
+        + "winner_character_id,winner_player_name,updated_at "
+        + "FROM pvp_tournament_schedule WHERE season_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new TournamentSchedule(
+            rs.getInt(1), rs.getString(2), rs.getLong(3), rs.getLong(4),
+            rs.getLong(5), rs.getLong(6), rs.getLong(7), rs.getLong(8),
+            rs.getInt(9), rs.getInt(10), rs.getInt(11), rs.getString(12), rs.getLong(13));
+      }
+    }
+  }
+
+  static void upsertTournamentSchedule(
+      Connection conn, int seasonId, String phase, long regStart, long regEnd,
+      int qualifyWins, long now) throws SQLException {
+    String sql = "INSERT INTO pvp_tournament_schedule("
+        + "season_id,phase,reg_start_at,reg_end_at,qualify_win_threshold,updated_at) "
+        + "VALUES(?,?,?,?,?,?) ON CONFLICT(season_id) DO UPDATE SET "
+        + "phase=excluded.phase, reg_start_at=excluded.reg_start_at, reg_end_at=excluded.reg_end_at, "
+        + "qualify_win_threshold=excluded.qualify_win_threshold, updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      ps.setString(2, phase);
+      ps.setLong(3, regStart);
+      ps.setLong(4, regEnd);
+      ps.setInt(5, Math.max(1, qualifyWins));
+      ps.setLong(6, now);
+      ps.executeUpdate();
+    }
+  }
+
+  static void recordScheduleRoundAndWinner(
+      Connection conn, int seasonId, int round, int winnerId, String winnerName, long now)
+      throws SQLException {
+    String sql = "INSERT INTO pvp_tournament_schedule("
+        + "season_id,phase,current_round,winner_character_id,winner_player_name,updated_at) "
+        + "VALUES(?,?,?,?,?,?) ON CONFLICT(season_id) DO UPDATE SET "
+        + "current_round=MAX(current_round, excluded.current_round), "
+        + "winner_character_id=CASE WHEN excluded.winner_character_id>0 THEN excluded.winner_character_id ELSE winner_character_id END, "
+        + "winner_player_name=CASE WHEN excluded.winner_character_id>0 THEN excluded.winner_player_name ELSE winner_player_name END, "
+        + "phase=CASE WHEN excluded.winner_character_id>0 THEN 'ENDED' ELSE phase END, "
+        + "updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      ps.setString(2, winnerId > 0 ? "ENDED" : "FINALS");
+      ps.setInt(3, round);
+      ps.setInt(4, winnerId);
+      ps.setString(5, winnerName == null ? "" : winnerName);
+      ps.setLong(6, now);
+      ps.executeUpdate();
+    }
+  }
+
+  static TournamentEntry loadTournamentEntry(Connection conn, int seasonId, int characterId)
+      throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "pvp_tournament_entry")) {
+      return null;
+    }
+    String sql = "SELECT season_id,character_id,player_name,state,prelim_wins,prelim_losses,"
+        + "reward_claimed,finals_round,finals_rank,room_serial,updated_at "
+        + "FROM pvp_tournament_entry WHERE season_id=? AND character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? readTournamentEntry(rs) : null;
+      }
+    }
+  }
+
+  static TournamentEntry readTournamentEntry(ResultSet rs) throws SQLException {
+    return new TournamentEntry(
+        rs.getInt(1), rs.getInt(2), rs.getString(3), rs.getString(4),
+        rs.getInt(5), rs.getInt(6), rs.getInt(7) != 0,
+        rs.getInt(8), rs.getInt(9), rs.getInt(10), rs.getLong(11));
+  }
+
+  static void upsertTournamentEntry(
+      Connection conn, int seasonId, int characterId, String name, String state, long now)
+      throws SQLException {
+    String sql = "INSERT INTO pvp_tournament_entry("
+        + "season_id,character_id,player_name,state,updated_at) VALUES(?,?,?,?,?) "
+        + "ON CONFLICT(season_id,character_id) DO UPDATE SET "
+        + "player_name=CASE WHEN excluded.player_name<>'' THEN excluded.player_name ELSE player_name END, "
+        + "state=excluded.state, updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      ps.setInt(2, characterId);
+      ps.setString(3, name == null ? "" : name);
+      ps.setString(4, state);
+      ps.setLong(5, now);
+      ps.executeUpdate();
+    }
+  }
+
+  static boolean updateTournamentState(
+      Connection conn, int seasonId, int characterId, String expectedState, String nextState,
+      int roomSerial, long now) throws SQLException {
+    String sql = "UPDATE pvp_tournament_entry SET state=?, room_serial=?, updated_at=? "
+        + "WHERE season_id=? AND character_id=? AND state=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, nextState);
+      ps.setInt(2, roomSerial);
+      ps.setLong(3, now);
+      ps.setInt(4, seasonId);
+      ps.setInt(5, characterId);
+      ps.setString(6, expectedState);
+      return ps.executeUpdate() > 0;
+    }
+  }
+
+  static TournamentEntry findPrelimOpponent(
+      Connection conn, int seasonId, int characterId, long accountId) throws SQLException {
+    boolean filterAccount = accountId > 0L;
+    String sql = filterAccount
+        ? "SELECT season_id,character_id,player_name,state,prelim_wins,prelim_losses,"
+            + "reward_claimed,finals_round,finals_rank,room_serial,updated_at "
+            + "FROM pvp_tournament_entry WHERE season_id=? AND state='PRELIM_MATCHING' "
+            + "AND room_serial=0 AND character_id<>? "
+            + "AND NOT EXISTS (SELECT 1 FROM game_character gc "
+            + "WHERE gc.id=pvp_tournament_entry.character_id AND gc.account_id=?) "
+            + "ORDER BY updated_at ASC, character_id ASC LIMIT 1"
+        : "SELECT season_id,character_id,player_name,state,prelim_wins,prelim_losses,"
+            + "reward_claimed,finals_round,finals_rank,room_serial,updated_at "
+            + "FROM pvp_tournament_entry WHERE season_id=? AND state='PRELIM_MATCHING' "
+            + "AND room_serial=0 AND character_id<>? "
+            + "ORDER BY updated_at ASC, character_id ASC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      ps.setInt(2, characterId);
+      if (filterAccount) {
+        ps.setLong(3, accountId);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? readTournamentEntry(rs) : null;
+      }
+    }
+  }
+
+  static void setTournamentRoomSerial(
+      Connection conn, int seasonId, int characterId, int roomSerial, long now) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE pvp_tournament_entry SET room_serial=?, updated_at=? "
+            + "WHERE season_id=? AND character_id=?")) {
+      ps.setInt(1, roomSerial);
+      ps.setLong(2, now);
+      ps.setInt(3, seasonId);
+      ps.setInt(4, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  static List<TournamentEntry> findUnpairedFinalists(Connection conn, int seasonId, int round)
+      throws SQLException {
+    String sql = "SELECT e.season_id,e.character_id,e.player_name,e.state,e.prelim_wins,"
+        + "e.prelim_losses,e.reward_claimed,e.finals_round,e.finals_rank,e.room_serial,e.updated_at "
+        + "FROM pvp_tournament_entry e WHERE e.season_id=? AND e.state='QUALIFIED_FINALS' "
+        + "AND e.finals_round=? AND NOT EXISTS ("
+        + "SELECT 1 FROM pvp_tournament_match m WHERE m.season_id=e.season_id AND m.round_number=? "
+        + "AND (m.red_character_id=e.character_id OR m.blue_character_id=e.character_id)) "
+        + "ORDER BY e.prelim_wins DESC, e.prelim_losses ASC, e.updated_at ASC, e.character_id ASC";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      ps.setInt(2, round);
+      ps.setInt(3, round);
+      return OrderedResults.read(ps, (row, pos) -> readTournamentEntry(row));
+    }
+  }
+
+  static int nextTournamentSlotIndex(Connection conn, int seasonId, int round) throws SQLException {
+    String sql = "SELECT COALESCE(MAX(slot_index), -1) + 1 FROM pvp_tournament_match "
+        + "WHERE season_id=? AND round_number=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      ps.setInt(2, round);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  static long insertTournamentMatch(
+      Connection conn, int seasonId, int round, int slot, int redId, String redName,
+      int blueId, String blueName, long now) throws SQLException {
+    String sql = "INSERT INTO pvp_tournament_match("
+        + "season_id,round_number,slot_index,red_character_id,red_player_name,"
+        + "blue_character_id,blue_player_name,state,updated_at) "
+        + "VALUES(?,?,?,?,?,?,?,'SCHEDULED',?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+      ps.setInt(1, seasonId);
+      ps.setInt(2, round);
+      ps.setInt(3, slot);
+      ps.setInt(4, redId);
+      ps.setString(5, redName == null ? "" : redName);
+      ps.setInt(6, blueId);
+      ps.setString(7, blueName == null ? "" : blueName);
+      ps.setLong(8, now);
+      ps.executeUpdate();
+      try (ResultSet keys = ps.getGeneratedKeys()) {
+        return keys.next() ? keys.getLong(1) : 0L;
+      }
+    }
+  }
+
+  static TournamentMatch findActiveFinalsMatchForPlayer(
+      Connection conn, int seasonId, int characterId) throws SQLException {
+    String sql = "SELECT match_id,season_id,round_number,slot_index,red_character_id,red_player_name,"
+        + "blue_character_id,blue_player_name,winner_character_id,winner_player_name,"
+        + "red_wins,blue_wins,room_serial,state,started_at,updated_at "
+        + "FROM pvp_tournament_match WHERE season_id=? AND state IN ('SCHEDULED','IN_ROOM') "
+        + "AND (red_character_id=? OR blue_character_id=?) "
+        + "ORDER BY round_number DESC, match_id DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      ps.setInt(2, characterId);
+      ps.setInt(3, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? readTournamentMatch(rs) : null;
+      }
+    }
+  }
+
+  static TournamentMatch findFinalsMatchByRoom(Connection conn, int roomSerial) throws SQLException {
+    String sql = "SELECT match_id,season_id,round_number,slot_index,red_character_id,red_player_name,"
+        + "blue_character_id,blue_player_name,winner_character_id,winner_player_name,"
+        + "red_wins,blue_wins,room_serial,state,started_at,updated_at "
+        + "FROM pvp_tournament_match WHERE room_serial=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? readTournamentMatch(rs) : null;
+      }
+    }
+  }
+
+  static TournamentMatch readTournamentMatch(ResultSet rs) throws SQLException {
+    return new TournamentMatch(
+        rs.getLong(1), rs.getInt(2), rs.getInt(3), rs.getInt(4),
+        rs.getInt(5), rs.getString(6), rs.getInt(7), rs.getString(8),
+        rs.getInt(9), rs.getString(10), rs.getInt(11), rs.getInt(12),
+        rs.getInt(13), rs.getString(14), rs.getLong(15), rs.getLong(16));
+  }
+
+  static RoomSnapshot loadRoomSnapshot(Connection conn, int roomSerial) throws SQLException {
+    String sql = "SELECT room_serial,room_name,host_id,mode,battle_type,map_id,max_players,"
+        + "fight_end_score,is_ranked,is_playing,red_score,blue_score,state "
+        + "FROM pvp_room WHERE room_serial=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        List<RoomMemberRow> members = loadRoomMembers(conn, roomSerial);
+        return new RoomSnapshot(
+            rs.getInt(1), rs.getString(2), rs.getInt(3), rs.getString(4), rs.getString(5),
+            rs.getString(6), rs.getInt(7), rs.getInt(8), rs.getInt(9) != 0, rs.getInt(10) != 0,
+            rs.getInt(11), rs.getInt(12), rs.getString(13), members);
+      }
+    }
+  }
+
+  static List<RoomMemberRow> loadRoomMembers(Connection conn, int roomSerial) throws SQLException {
+    String sql = "SELECT character_id,player_name,team,slot_index,is_ready "
+        + "FROM pvp_room_member WHERE room_serial=? ORDER BY team ASC, slot_index ASC, character_id ASC";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      return OrderedResults.read(ps, (row, pos) -> new RoomMemberRow(
+          row.getInt(1), row.getString(2), row.getInt(3), row.getInt(4), row.getInt(5) != 0));
+    }
+  }
+
+  static boolean hasCompletedTournamentMatch(Connection conn, int seasonId, int characterId)
+      throws SQLException {
+    String sql = "SELECT 1 FROM pvp_tournament_entry WHERE season_id=? AND character_id=? "
+        + "AND state<>'CANCELLED' AND (prelim_wins + prelim_losses) > 0 "
+        + "UNION ALL SELECT 1 FROM pvp_tournament_match WHERE season_id=? AND state='SETTLED' "
+        + "AND (red_character_id=? OR blue_character_id=?) LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      ps.setInt(2, characterId);
+      ps.setInt(3, seasonId);
+      ps.setInt(4, characterId);
+      ps.setInt(5, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
       }
     }
   }
