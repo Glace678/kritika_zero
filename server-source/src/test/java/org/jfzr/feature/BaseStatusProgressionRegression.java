@@ -1,5 +1,6 @@
 package org.jfzr.feature;
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -7,11 +8,13 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -41,6 +44,9 @@ public final class BaseStatusProgressionRegression {
         verifyChangeCooldownAndWhitelist(db, session);
         verifyNonOwnerAndMalformedRejected(db, session);
         verifyNonEquipmentEquippedAndExpiredRejected(db, session);
+        verifyOnlineEnvelopeRoundTripAndRejection(db);
+        verifyMultiRuleInitialBaseStatusResolution(
+            db, session, resourceRoot, tempRoot.resolve("SingleRuleResource"));
         verifyMissingXmlFailClosed(db, session, tempRoot.resolve("EmptyResource"));
         P12WaveRouter.shutdownBatchEngine(db);
       }
@@ -295,6 +301,177 @@ public final class BaseStatusProgressionRegression {
         "Missing XML must not deduct gold");
   }
 
+  private static void verifyOnlineEnvelopeRoundTripAndRejection(Database db) throws Exception {
+    exec(db, "UPDATE game_character SET gold = 50000 WHERE id = " + CHAR_ID);
+    exec(db, "UPDATE character_inventory SET stack_count = 10 WHERE id = 5002");
+    exec(db, "UPDATE character_inventory SET stack_count = 10 WHERE id = 5003");
+    exec(db, "UPDATE character_inventory SET stack_count = 10 WHERE id = 5004");
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session online = makeOnlineSession(CHAR_ID, "tester", channel);
+
+      byte[] incRaw = increaseBody(0, 5);
+      byte[] incSigned = signedBody(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, incRaw);
+      check(incSigned.length == 15, "Signed 0x3028 packet must be 15 bytes");
+      Map<String, Object> incOk =
+          dispatchDecode(db, online, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, incSigned);
+      check(asInt(incOk.get("Result")) == 0, "Online signed 0x3028 must succeed");
+      check(Math.abs(((Number) incOk.get("Value")).floatValue() - 15.0f) < 0.001f,
+          "Online 0x3028 Value expected 15.0, got " + incOk.get("Value"));
+      check("STR".equals(queryString(db, "SELECT base_status_id FROM p12_base_status_state WHERE instance_id = 5020")),
+          "Online 0x3028 must persist STR state");
+      check(queryLong(db, "SELECT COUNT(*) FROM equipment_instance_status WHERE instance_id = 5020 AND kind = 'BASE'") == 0L,
+          "Online 0x3028 must never write kind='BASE'");
+
+      byte[] ovrSlotRaw = overrideSlotBody(0, 5, 1, 2);
+      byte[] ovrSlotSigned = signedBody(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrSlotRaw);
+      check(ovrSlotSigned.length == 21, "Signed slot 0x3161 packet must be 21 bytes");
+      Map<String, Object> ovrSlotOk =
+          dispatchDecode(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrSlotSigned);
+      check(asInt(ovrSlotOk.get("Result")) == 0, "Online signed slot 0x3161 must succeed");
+      check("INT".equals(ovrSlotOk.get("StatusId")), "Online slot 0x3161 StatusId expected INT");
+
+      byte[] ovrWideRaw = overrideWideStringBody(0, 5, "STONE_INT_40");
+      byte[] ovrWideSigned = signedBody(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrWideRaw);
+      Map<String, Object> ovrWideOk =
+          dispatchDecode(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrWideSigned);
+      check(asInt(ovrWideOk.get("Result")) == 0, "Online signed wide-string 0x3161 must succeed");
+      check("INT".equals(ovrWideOk.get("StatusId")), "Online wide-string 0x3161 StatusId expected INT");
+
+      byte[] chgRaw = changeBody(0, 5, "AGI");
+      byte[] chgSigned = signedBody(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, chgRaw);
+      Map<String, Object> chgOk =
+          dispatchDecode(db, online, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, chgSigned);
+      check(asInt(chgOk.get("Result")) == 0, "Online signed 0xEF6B must succeed");
+      check("AGI".equals(chgOk.get("ChangedBaseStatusId")), "Online 0xEF6B ChangedBaseStatusId expected AGI");
+
+      exec(db, "UPDATE p12_base_status_state SET increase_steps = 0, block_expiration_ms = 0 WHERE instance_id = 5020");
+      long goldSnap = queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID);
+      long upMatSnap = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5002");
+      long chgMatSnap = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003");
+      long stoneSnap = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5004");
+      long updatedAtSnap = queryLong(db, "SELECT updated_at FROM p12_base_status_state WHERE instance_id = 5020");
+
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, incRaw, "Bare 0x3028");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, tamperLastByte(incSigned), "Tampered 0x3028");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrSlotRaw, "Bare slot 0x3161");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, tamperLastByte(ovrSlotSigned), "Tampered slot 0x3161");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrWideRaw, "Bare wide 0x3161");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, tamperLastByte(ovrWideSigned), "Tampered wide 0x3161");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, chgRaw, "Bare 0xEF6B");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, tamperLastByte(chgSigned), "Tampered 0xEF6B");
+
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == goldSnap,
+          "Rejected online envelope must not mutate gold");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5002") == upMatSnap,
+          "Rejected online envelope must not mutate increase material");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003") == chgMatSnap,
+          "Rejected online envelope must not mutate change material");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5004") == stoneSnap,
+          "Rejected online envelope must not mutate override stone");
+      check(queryLong(db, "SELECT updated_at FROM p12_base_status_state WHERE instance_id = 5020") == updatedAtSnap,
+          "Rejected online envelope must not mutate p12_base_status_state");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void assertOnlineEnvelopeRejected(
+      Database db, Session online, int opcode, byte[] body, String label) {
+    Map<String, Object> reply = dispatchDecode(db, online, opcode, body);
+    check(asInt(reply.get("Result")) == 1, label + " must fail-closed with Result=1");
+  }
+
+  private static void verifyMultiRuleInitialBaseStatusResolution(
+      Database db, Session session, Path multiRuleResourceRoot, Path singleRuleResourceRoot)
+      throws Exception {
+    exec(db, "UPDATE game_character SET gold = 50000 WHERE id = " + CHAR_ID);
+    exec(db, "UPDATE character_inventory SET stack_count = 10 WHERE id = 5002");
+
+    Map<String, Object> directInt =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 6));
+    check(asInt(directInt.get("Result")) == 0, "First 0x3028 with EquipInfo_BaseStatusId='INT' must succeed");
+    check(Math.abs(((Number) directInt.get("Value")).floatValue() - 16.0f) < 0.001f,
+        "INT initial 12 + step 4 expected 16.0, got " + directInt.get("Value"));
+    check("INT".equals(queryString(db, "SELECT base_status_id FROM p12_base_status_state WHERE instance_id = 5021")),
+        "Weapon with EquipInfo_BaseStatusId='INT' must bind INT, not first rule STR");
+    check("INT".equals(queryString(db, "SELECT status_key FROM equipment_instance_status WHERE instance_id = 5021 AND kind = 'STATUS' AND source = 'P12_BASE_STATUS'")),
+        "Resolved STATUS row must use INT");
+
+    Map<String, Object> detailAgi =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 7));
+    check(asInt(detailAgi.get("Result")) == 0, "First 0x3028 with EquipInfo_BaseStatusId='BASE_OPT_AGI' must succeed");
+    check(Math.abs(((Number) detailAgi.get("Value")).floatValue() - 16.0f) < 0.001f,
+        "AGI initial 12 + step 4 expected 16.0, got " + detailAgi.get("Value"));
+    check("AGI".equals(queryString(db, "SELECT base_status_id FROM p12_base_status_state WHERE instance_id = 5022")),
+        "Weapon with BaseStatusOptionDetail.Id='BASE_OPT_AGI' must resolve to AGI");
+
+    long goldBeforeFail = queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID);
+    long matBeforeFail = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5002");
+
+    Map<String, Object> missingInMulti =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 8));
+    check(asInt(missingInMulti.get("Result")) == 1,
+        "Missing EquipInfo_BaseStatusId under multi-rule XML must fail-closed");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_base_status_state WHERE instance_id = 5023") == 0L,
+        "Missing EquipInfo_BaseStatusId must not persist state");
+
+    Map<String, Object> unknownInMulti =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 9));
+    check(asInt(unknownInMulti.get("Result")) == 1,
+        "Unknown EquipInfo_BaseStatusId must fail-closed");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_base_status_state WHERE instance_id = 5024") == 0L,
+        "Unknown EquipInfo_BaseStatusId must not persist state");
+
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == goldBeforeFail,
+        "Multi-rule fail-closed rejections must not deduct gold");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5002") == matBeforeFail,
+        "Multi-rule fail-closed rejections must not consume material");
+
+    writeSingleRuleXmlFixture(singleRuleResourceRoot);
+    System.setProperty("jfzr.resourceRoot", singleRuleResourceRoot.toString());
+    try {
+      Map<String, Object> unknownInSingle =
+          dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 9));
+      check(asInt(unknownInSingle.get("Result")) == 1,
+          "Unknown EquipInfo_BaseStatusId must still fail-closed even under single-rule XML");
+
+      Map<String, Object> missingInSingle =
+          dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 8));
+      check(asInt(missingInSingle.get("Result")) == 0,
+          "Missing EquipInfo_BaseStatusId under single-rule XML should deterministically bind sole rule");
+      check("STR".equals(queryString(db, "SELECT base_status_id FROM p12_base_status_state WHERE instance_id = 5023")),
+          "Single-rule fallback must bind STR");
+    } finally {
+      System.setProperty("jfzr.resourceRoot", multiRuleResourceRoot.toString());
+    }
+  }
+
+  private static void writeSingleRuleXmlFixture(Path resourceRoot) throws Exception {
+    Path itemUpper = resourceRoot.resolve("Common/Database/Item");
+    Files.createDirectories(itemUpper);
+    String singleXml =
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <allm>
+          <item type="Apple::Sdb::BaseStatusOptionDetail">
+            <Id value="BASE_OPT_STR"/>
+            <Statuses>
+              <item><Id value="STR"/><ValueRange value="(10,50)"/></item>
+            </Statuses>
+            <IncreaseStep value="5"/>
+            <MaxValue value="50"/>
+            <MaxSteps value="2"/>
+            <IncreaseGoldCost value="1000"/>
+            <IncreaseMaterialItemId value="MAT_BASE_UP"/>
+            <IncreaseMaterialCount value="1"/>
+          </item>
+        </allm>
+        """;
+    Files.writeString(itemUpper.resolve("BaseStatusOptionInfo.xml"), singleXml);
+  }
+
   private static void writeXmlFixtures(Path resourceRoot) throws Exception {
     Path itemUpper = resourceRoot.resolve("Common/Database/Item");
     Path itemLower = resourceRoot.resolve("Common/Database/item");
@@ -418,20 +595,35 @@ public final class BaseStatusProgressionRegression {
       st.execute("INSERT INTO game_character(id, gold, dia) VALUES (1001, 50000, 100)");
       st.execute("INSERT INTO game_character(id, gold, dia) VALUES (2002, 50000, 100)");
       st.execute(
-          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_MaxDurability) "
-              + "VALUES (1, 'WEAPON_TEST_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', '100')");
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (1, 'WEAPON_TEST_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'STR', '100')");
       st.execute(
           "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart) "
               + "VALUES (2, 'HP_Potion', 'CONSUME_TAB', '')");
       st.execute(
-          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_MaxDurability) "
-              + "VALUES (3, 'WEAPON_EQUIPPED_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', '100')");
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (3, 'WEAPON_EQUIPPED_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'STR', '100')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (4, 'WEAPON_EXPIRED_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'STR', '100')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (5, 'WEAPON_FUTURE_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'STR', '100')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (6, 'WEAPON_ONLINE_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'STR', '100')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (7, 'WEAPON_INT_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'INT', '100')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (8, 'WEAPON_DETAIL_AGI_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'BASE_OPT_AGI', '100')");
       st.execute(
           "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_MaxDurability) "
-              + "VALUES (4, 'WEAPON_EXPIRED_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', '100')");
+              + "VALUES (9, 'WEAPON_NULL_BASE_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', '100')");
       st.execute(
-          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_MaxDurability) "
-              + "VALUES (5, 'WEAPON_FUTURE_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', '100')");
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (10, 'WEAPON_UNKNOWN_BASE_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'UNKNOWN_BASE_OPT', '100')");
       st.execute("INSERT INTO item_detail(equip_id, item_def_id, item_level, grade) VALUES (1, 'WEAPON_TEST_01', 60, 'RARE')");
       st.execute(
           "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
@@ -451,6 +643,21 @@ public final class BaseStatusProgressionRegression {
       st.execute(
           "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, expire_time, tab) "
               + "VALUES (5014, 1001, 4, 10014, 'WEAPON_FUTURE_01', 5, 1, 0, '2099-01-01 00:00:00', 0)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES (5020, 1001, 5, 10020, 'WEAPON_ONLINE_01', 6, 1, 0, 0)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES (5021, 1001, 6, 10021, 'WEAPON_INT_01', 7, 1, 0, 0)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES (5022, 1001, 7, 10022, 'WEAPON_DETAIL_AGI_01', 8, 1, 0, 0)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES (5023, 1001, 8, 10023, 'WEAPON_NULL_BASE_01', 9, 1, 0, 0)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES (5024, 1001, 9, 10024, 'WEAPON_UNKNOWN_BASE_01', 10, 1, 0, 0)");
       st.execute(
           "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
               + "VALUES (5002, 1001, 0, 10002, 'MAT_BASE_UP', 5, 0, 1)");
@@ -472,6 +679,54 @@ public final class BaseStatusProgressionRegression {
     session.playerSerial(characterId);
     session.account(account);
     return session;
+  }
+
+  private static Session makeOnlineSession(
+      int characterId, String account, EmbeddedChannel channel) {
+    Session session = new Session("base-status-online-" + characterId, channel, null);
+    session.characterId(characterId);
+    session.playerSerial(characterId);
+    session.account(account);
+    return session;
+  }
+
+  private static byte[] overrideWideStringBody(int targetTab, int targetSlot, String stoneItemId) {
+    return new PacketWriter()
+        .u32(0)
+        .u16(1)
+        .u32(targetTab)
+        .u16(targetSlot)
+        .bytes(RoleListBuilder.wstr(stoneItemId))
+        .toByteArray();
+  }
+
+  private static byte[] signedBody(int opcode, byte[] payload) {
+    byte[] wire = Arrays.copyOf(payload, payload.length + 3);
+    byte[] frame =
+        new PacketWriter()
+            .u16(FrameCodec.HEADER_LEN + wire.length)
+            .u16(FrameCodec.HASH_NETSTREAM)
+            .u16(opcode)
+            .bytes(payload)
+            .u8(0)
+            .toByteArray();
+    int crc = 0;
+    for (byte part : frame) {
+      crc ^= (part & 0xFF) << 8;
+      for (int i = 0; i < 8; i++) {
+        int poly = (crc & 0x8000) != 0 ? 0x8005 : 0;
+        crc = ((crc << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    wire[wire.length - 2] = (byte) (crc >>> 8);
+    wire[wire.length - 1] = (byte) crc;
+    return wire;
+  }
+
+  private static byte[] tamperLastByte(byte[] signed) {
+    byte[] bad = Arrays.copyOf(signed, signed.length);
+    bad[bad.length - 1] ^= (byte) 0xFF;
+    return bad;
   }
 
   private static byte[] increaseBody(int tab, int slot) {
@@ -518,6 +773,14 @@ public final class BaseStatusProgressionRegression {
         PreparedStatement ps = conn.prepareStatement(sql);
         ResultSet rs = ps.executeQuery()) {
       return rs.next() ? rs.getLong(1) : -1L;
+    }
+  }
+
+  private static String queryString(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getString(1) : null;
     }
   }
 

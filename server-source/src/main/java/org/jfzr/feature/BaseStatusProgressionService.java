@@ -14,7 +14,10 @@ import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.EconomyEnvelope;
 import org.jfzr.feature.BaseStatusPersistence.BaseStatusState;
+import org.jfzr.feature.BaseStatusPersistence.OwnedEquipment;
+import org.jfzr.feature.BaseStatusXmlCatalog.BaseStatusCatalog;
 import org.jfzr.feature.BaseStatusXmlCatalog.BaseStatusRule;
 import org.jfzr.feature.BaseStatusXmlCatalog.OverrideRule;
 import org.jfzr.protocol.LoginProtocolCodec;
@@ -46,10 +49,10 @@ final class BaseStatusProgressionService {
       overrides.put("Result", 1);
       return;
     }
-    TargetSlot req = decodeIncreaseRequest(packet.body());
-    Map<String, BaseStatusRule> baseRules =
-        BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
-    if (req == null || baseRules.isEmpty() || characterId <= 0) {
+    byte[] body = EconomyEnvelope.body(clientSession, packet, 12, 12);
+    TargetSlot req = decodeIncreaseRequest(body);
+    BaseStatusCatalog baseCatalog = BaseStatusXmlCatalog.loadBaseStatusCatalog(stateDao.database());
+    if (req == null || baseCatalog.isEmpty() || characterId <= 0) {
       overrides.put("Result", 1);
       return;
     }
@@ -58,7 +61,7 @@ final class BaseStatusProgressionService {
     try {
       MutationResult result =
           stateDao.runAtomic(
-              true, conn -> executeIncreaseTx(conn, characterId, req, baseRules, nowMs));
+              true, conn -> executeIncreaseTx(conn, characterId, req, baseCatalog, nowMs));
       overrides.put("Result", 0);
       overrides.put("Value", result.value());
       if (result.goldSpent()) {
@@ -79,9 +82,10 @@ final class BaseStatusProgressionService {
       overrides.put("Result", 1);
       return;
     }
-    OverrideRequest req = decodeOverrideRequest(packet.body());
+    byte[] body = EconomyEnvelope.body(clientSession, packet, 16, 512);
+    OverrideRequest req = decodeOverrideRequest(body);
     Map<String, BaseStatusRule> baseRules =
-        BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
+        BaseStatusXmlCatalog.loadBaseStatusCatalog(stateDao.database()).rules();
     Map<String, OverrideRule> overrideRules =
         BaseStatusXmlCatalog.loadOverrideRules(stateDao.database());
     if (req == null || baseRules.isEmpty() || overrideRules.isEmpty() || characterId <= 0) {
@@ -119,9 +123,10 @@ final class BaseStatusProgressionService {
       stateDao.upsertProgressionState(characterId, "base_status_id", safeId, 1);
       return;
     }
-    ChangeRequest req = decodeChangeRequest(packet.body());
+    byte[] body = EconomyEnvelope.body(clientSession, packet, 16, 512);
+    ChangeRequest req = decodeChangeRequest(body);
     Map<String, BaseStatusRule> baseRules =
-        BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
+        BaseStatusXmlCatalog.loadBaseStatusCatalog(stateDao.database()).rules();
     if (req == null || baseRules.isEmpty() || characterId <= 0) {
       overrides.put("Result", 1);
       return;
@@ -167,15 +172,16 @@ final class BaseStatusProgressionService {
       Connection conn,
       int characterId,
       TargetSlot req,
-      Map<String, BaseStatusRule> baseRules,
+      BaseStatusCatalog baseCatalog,
       long nowMs)
       throws SQLException {
     BaseStatusPersistence.requireStockTables(conn);
-    long instanceId =
+    OwnedEquipment owned =
         BaseStatusPersistence.resolveOwnedEquipmentInstance(conn, characterId, req.tab(), req.slot());
+    long instanceId = owned.instanceId();
     BaseStatusState current = BaseStatusPersistence.loadState(conn, characterId, instanceId);
-    String statusId = resolveCurrentStatusId(current, baseRules);
-    BaseStatusRule rule = baseRules.get(statusId);
+    String statusId = resolveCurrentStatusId(current, owned.baseStatusId(), baseCatalog);
+    BaseStatusRule rule = baseCatalog.rules().get(statusId);
     if (rule == null) {
       throw new BusinessRejectionException("Base status rule not configured: " + statusId);
     }
@@ -213,7 +219,8 @@ final class BaseStatusProgressionService {
     BaseStatusPersistence.requireStockTables(conn);
     long instanceId =
         BaseStatusPersistence.resolveOwnedEquipmentInstance(
-            conn, characterId, req.targetTab(), req.targetSlot());
+                conn, characterId, req.targetTab(), req.targetSlot())
+            .instanceId();
     String stoneItemId =
         req.stoneItemId() != null && !req.stoneItemId().isBlank()
             ? req.stoneItemId()
@@ -261,7 +268,8 @@ final class BaseStatusProgressionService {
     BaseStatusPersistence.requireStockTables(conn);
     long instanceId =
         BaseStatusPersistence.resolveOwnedEquipmentInstance(
-            conn, characterId, req.targetTab(), req.targetSlot());
+                conn, characterId, req.targetTab(), req.targetSlot())
+            .instanceId();
     BaseStatusState current = BaseStatusPersistence.loadState(conn, characterId, instanceId);
     if (current != null && nowMs < current.blockExpirationMs()) {
       throw new BusinessRejectionException("Base status change cooldown active");
@@ -284,11 +292,26 @@ final class BaseStatusProgressionService {
   }
 
   private static String resolveCurrentStatusId(
-      BaseStatusState current, Map<String, BaseStatusRule> baseRules) {
+      BaseStatusState current, String itemBaseStatusId, BaseStatusCatalog baseCatalog) {
     if (current != null && current.baseStatusId() != null && !current.baseStatusId().isBlank()) {
       return current.baseStatusId();
     }
-    return baseRules.keySet().iterator().next();
+    Map<String, BaseStatusRule> baseRules = baseCatalog.rules();
+    String normalized = itemBaseStatusId != null ? itemBaseStatusId.trim() : "";
+    if (!normalized.isEmpty()) {
+      if (baseRules.containsKey(normalized)) {
+        return normalized;
+      }
+      String mapped = baseCatalog.detailStatusIds().get(normalized);
+      if (mapped != null && baseRules.containsKey(mapped)) {
+        return mapped;
+      }
+      throw new BusinessRejectionException("Unknown equipment base status id: " + normalized);
+    }
+    if (baseRules.size() == 1) {
+      return baseRules.keySet().iterator().next();
+    }
+    throw new BusinessRejectionException("Missing EquipInfo_BaseStatusId in multi-rule catalog");
   }
 
   private static long toAppleMicros(long epochMs) {

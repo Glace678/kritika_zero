@@ -22,10 +22,10 @@ import org.slf4j.LoggerFactory;
 
 final class BaseStatusXmlCatalog {
   private static final Logger LOG = LoggerFactory.getLogger(BaseStatusXmlCatalog.class);
-  private static final ConcurrentHashMap<String, CachedBaseRules> BASE_CACHE =
+  private static final ConcurrentHashMap<String, CachedEntry<BaseStatusCatalog>> BASE_CACHE =
       new ConcurrentHashMap<>();
-  private static final ConcurrentHashMap<String, CachedOverrideRules> OVERRIDE_CACHE =
-      new ConcurrentHashMap<>();
+  private static final ConcurrentHashMap<String, CachedEntry<Map<String, OverrideRule>>>
+      OVERRIDE_CACHE = new ConcurrentHashMap<>();
 
   private BaseStatusXmlCatalog() {}
 
@@ -52,54 +52,58 @@ final class BaseStatusXmlCatalog {
       long goldCost,
       int materialCount) {}
 
-  private record CachedBaseRules(String stamp, Map<String, BaseStatusRule> rules) {}
+  record BaseStatusCatalog(
+      Map<String, BaseStatusRule> rules, Map<String, String> detailStatusIds) {
+    static final BaseStatusCatalog EMPTY = new BaseStatusCatalog(Map.of(), Map.of());
 
-  private record CachedOverrideRules(String stamp, Map<String, OverrideRule> rules) {}
+    boolean isEmpty() {
+      return rules.isEmpty();
+    }
+  }
 
-  static Map<String, BaseStatusRule> loadBaseStatusRules(Database database) {
+  private record CachedEntry<T>(String stamp, T value) {}
+
+  @FunctionalInterface
+  private interface FileParser<T> {
+    T parse(Path file) throws Exception;
+  }
+
+  static BaseStatusCatalog loadBaseStatusCatalog(Database database) {
     Path file =
         resolveXmlFile(database, "Item/BaseStatusOptionInfo.xml", "item/BaseStatusOptionInfo.xml");
-    if (file == null) {
-      return Map.of();
-    }
-    String key = file.toString();
-    try {
-      String stamp = Files.getLastModifiedTime(file).toMillis() + ":" + Files.size(file);
-      CachedBaseRules cached = BASE_CACHE.get(key);
-      if (cached != null && cached.stamp().equals(stamp)) {
-        return cached.rules();
-      }
-      Map<String, BaseStatusRule> parsed = parseBaseStatusFile(file);
-      BASE_CACHE.put(key, new CachedBaseRules(stamp, parsed));
-      return parsed;
-    } catch (Exception failure) {
-      LOG.warn("Failed to load BaseStatusOptionInfo.xml from {}: {}", file, failure.getMessage());
-      BASE_CACHE.remove(key);
-      return Map.of();
-    }
+    return loadCached(
+        file, BASE_CACHE, BaseStatusXmlCatalog::parseBaseStatusFile, BaseStatusCatalog.EMPTY);
   }
 
   static Map<String, OverrideRule> loadOverrideRules(Database database) {
     Path file =
         resolveXmlFile(
             database, "item/OverrideItemBaseStatusInfo.xml", "Item/OverrideItemBaseStatusInfo.xml");
+    return loadCached(file, OVERRIDE_CACHE, BaseStatusXmlCatalog::parseOverrideFile, Map.of());
+  }
+
+  private static <T> T loadCached(
+      Path file,
+      ConcurrentHashMap<String, CachedEntry<T>> cache,
+      FileParser<T> parser,
+      T emptyValue) {
     if (file == null) {
-      return Map.of();
+      return emptyValue;
     }
     String key = file.toString();
     try {
       String stamp = Files.getLastModifiedTime(file).toMillis() + ":" + Files.size(file);
-      CachedOverrideRules cached = OVERRIDE_CACHE.get(key);
+      CachedEntry<T> cached = cache.get(key);
       if (cached != null && cached.stamp().equals(stamp)) {
-        return cached.rules();
+        return cached.value();
       }
-      Map<String, OverrideRule> parsed = parseOverrideFile(file);
-      OVERRIDE_CACHE.put(key, new CachedOverrideRules(stamp, parsed));
+      T parsed = parser.parse(file);
+      cache.put(key, new CachedEntry<>(stamp, parsed));
       return parsed;
     } catch (Exception failure) {
-      LOG.warn("Failed to load OverrideItemBaseStatusInfo.xml from {}: {}", file, failure.getMessage());
-      OVERRIDE_CACHE.remove(key);
-      return Map.of();
+      LOG.warn("Failed to load {} : {}", file, failure.getMessage());
+      cache.remove(key);
+      return emptyValue;
     }
   }
 
@@ -154,24 +158,29 @@ final class BaseStatusXmlCatalog {
     return factory;
   }
 
-  private static Map<String, BaseStatusRule> parseBaseStatusFile(Path file) throws Exception {
+  private static BaseStatusCatalog parseBaseStatusFile(Path file) throws Exception {
     Map<String, BaseStatusRule> rules = new LinkedHashMap<>();
+    Map<String, String> detailStatusIds = new LinkedHashMap<>();
     try (InputStream input = Files.newInputStream(file)) {
       XMLStreamReader xml = secureFactory().createXMLStreamReader(input);
       try {
         while (xml.hasNext()) {
           if (xml.next() == XMLStreamReader.START_ELEMENT && "item".equals(xml.getLocalName())) {
-            readBaseStatusItem(xml, rules);
+            readBaseStatusItem(xml, rules, detailStatusIds);
           }
         }
       } finally {
         xml.close();
       }
     }
-    return Collections.unmodifiableMap(rules);
+    return new BaseStatusCatalog(
+        Collections.unmodifiableMap(rules), Collections.unmodifiableMap(detailStatusIds));
   }
 
-  private static void readBaseStatusItem(XMLStreamReader xml, Map<String, BaseStatusRule> rules)
+  private static void readBaseStatusItem(
+      XMLStreamReader xml,
+      Map<String, BaseStatusRule> rules,
+      Map<String, String> detailStatusIds)
       throws XMLStreamException {
     String type = xml.getAttributeValue(null, "type");
     if (type != null && !type.isBlank() && !"Apple::Sdb::BaseStatusOptionDetail".equals(type)) {
@@ -191,7 +200,7 @@ final class BaseStatusXmlCatalog {
         }
       }
     }
-    registerBaseRules(fields, statusRanges, rules);
+    registerBaseRules(fields, statusRanges, rules, detailStatusIds);
   }
 
   private static void readStatusEntries(XMLStreamReader xml, Map<String, float[]> statusRanges)
@@ -229,7 +238,8 @@ final class BaseStatusXmlCatalog {
   private static void registerBaseRules(
       Map<String, String> fields,
       Map<String, float[]> statusRanges,
-      Map<String, BaseStatusRule> out) {
+      Map<String, BaseStatusRule> out,
+      Map<String, String> detailStatusIds) {
     if (statusRanges.isEmpty()) {
       String directId = firstField(fields, "", "Id", "StatusId", "BaseStatusId");
       float[] bounds = parseRange(firstField(fields, "", "ValueRange"));
@@ -237,11 +247,19 @@ final class BaseStatusXmlCatalog {
         statusRanges.put(directId, bounds);
       }
     }
+    String detailId = firstField(fields, "", "Id");
+    String primaryStatusId = null;
     for (Map.Entry<String, float[]> entry : statusRanges.entrySet()) {
       BaseStatusRule rule = buildBaseRule(entry.getKey(), entry.getValue(), fields);
       if (rule != null) {
         out.put(rule.statusId(), rule);
+        if (primaryStatusId == null) {
+          primaryStatusId = rule.statusId();
+        }
       }
+    }
+    if (!detailId.isBlank() && primaryStatusId != null) {
+      detailStatusIds.put(detailId, primaryStatusId);
     }
   }
 
