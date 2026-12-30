@@ -188,7 +188,7 @@ final class Phase9BinaryVerifier {
     }
 
     if (op == 0xB1CA) {
-      ok(l() > 0);
+      ok(l() < 0);
     }
 
     if (op == 0xCCEF || op == 0x54C1) {

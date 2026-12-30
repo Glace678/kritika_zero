@@ -233,6 +233,14 @@ public final class Phase9RoundTwoRegression {
     send(0xC50F, "help", "location", 0);
     check(scalar("SELECT count(*) FROM p9_explore") == 0, "pet return");
     check(scalar("SELECT count(*) FROM p9_tickets") == 1, "ticket");
+    try (var connection = db.open();
+        var statement = connection.createStatement()) {
+      statement.executeUpdate(
+          "INSERT INTO p9_trades(owner,item,qty,price,expires) VALUES(2,'Material_A',2,10,"
+              + (timer.sec + 86400)
+              + ")");
+    }
+    long peerLot = -scalar("SELECT oid FROM p9_trades WHERE owner=2");
     send(0x4498, 12, 1, "", 0, 0, 0, 0, 0, "", 0, Map.of(), 0);
     send(0x5D37, 3, 8);
     var offer =
@@ -240,16 +248,23 @@ public final class Phase9RoundTwoRegression {
             .filter(inputOffer -> inputOffer.item().equals("Material_A"))
             .findFirst()
             .orElseThrow();
-    send(0xB1CA, Math.toIntExact(offer.id()));
-    send(0x3356, offer.id(), 2);
+    long goldBeforeBotBuy = scalar("SELECT gold FROM game_character WHERE id=1");
+    long goodsBeforeBotBuy = game.count("Material_A");
+    check(submit(game, 0xB1CA, Math.toIntExact(offer.id())).body()[8] == 1, "p9_market hidden from 0xB1CA");
+    check(submit(game, 0x3356, offer.id(), 2).body()[0] == 1, "p9_market buy rejected online");
+    check(scalar("SELECT gold FROM game_character WHERE id=1") == goldBeforeBotBuy, "no gold charged on p9_market reject");
+    check(game.count("Material_A") == goodsBeforeBotBuy, "no p9_goods added on p9_market reject");
+    send(0xB1CA, Math.toIntExact(peerLot));
+    send(0x3356, peerLot, 2);
     send(0x7373, "DisplayName", 3, 8, 25L, 0, 2);
     send(0x3894);
+    long ownLot = -scalar("SELECT oid FROM p9_trades WHERE owner=1");
     check(scalar("SELECT qty FROM p9_trades WHERE owner=1") == 2, "offer");
     check(
         scalar("SELECT stack_count FROM character_inventory WHERE id=8") == 4,
         "quantity, not slot");
-    send(0x9E6C, -1L);
-    check(scalar("SELECT count(*) FROM p9_trades") == 0, "escrow return");
+    send(0x9E6C, ownLot);
+    check(scalar("SELECT count(*) FROM p9_trades WHERE owner=1") == 0, "escrow return");
     check(game.count("Material_A") == 5, "escrow count");
   }
 

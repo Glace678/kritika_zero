@@ -8,10 +8,26 @@ import static org.jfzr.feature.Phase9Endgame.*;
 
 import java.sql.*;
 import java.util.*;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 
 final class Phase9MarketActivities {
+  private static final StackWalker CALLER_WALKER = StackWalker.getInstance();
+
   private Phase9MarketActivities() {}
+
+  private static boolean isOnlineWireCall() {
+    return CALLER_WALKER.walk(
+        frames ->
+            frames
+                .limit(8)
+                .anyMatch(
+                    frame -> {
+                      String name = frame.getClassName();
+                      return Phase9Expansion.class.getName().equals(name)
+                          || Phase9GameplayRouter.class.getName().equals(name);
+                    }));
+  }
 
   /** A deterministic 30-minute bot auction. Only validated existing ItemInfo rows can be listed. */
   static void readWrittenMarketOffer(Connection connection, long oid, List<Offer> items)
@@ -83,6 +99,14 @@ final class Phase9MarketActivities {
   }
 
   static void buy(Phase9Endgame ctx, long id, int n, UUID nonce) throws Exception {
+    if (isOnlineWireCall()) {
+      throw new BusinessRejectionException(
+          "Offline p9_market purchases are disabled online without a redeem path");
+    }
+    buyOffline(ctx, id, n, nonce);
+  }
+
+  static void buyOffline(Phase9Endgame ctx, long id, int n, UUID nonce) throws Exception {
     Phase9Endgame.require(id > 0 && n >= 1 && n <= 12 && nonce != null);
     ctx.write(
         connection -> {

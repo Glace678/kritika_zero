@@ -225,14 +225,17 @@ public final class Phase9AuctionDisabledRegression {
 
     Packet r3356Pos =
         Phase9GameplayRouter.dispatch(buyerGame, wirePacket(0x3356, 101L, 1), null, 2, 17L);
-    check(r3356Pos != null && r3356Pos.opcode() == 0x5380 && statusAt(r3356Pos, 0) == 0L,
-        "positive OID 0x3356 bot market buy still succeeds when auction disabled");
+    check(r3356Pos != null && r3356Pos.opcode() == 0x5380 && statusAt(r3356Pos, 0) == 1L,
+        "positive OID 0x3356 bot market buy is rejected online without redeem path");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=2") == buyerGoldBefore - 50L,
-        "buyer gold deducted for bot market buy");
+        scalar(db, "SELECT gold FROM game_character WHERE id=2") == buyerGoldBefore,
+        "buyer gold unchanged on rejected online bot market buy");
     check(
-        scalar(db, "SELECT stock FROM p9_market WHERE oid=101") == 4L,
-        "bot market stock decremented");
+        scalar(db, "SELECT stock FROM p9_market WHERE oid=101") == 5L,
+        "bot market stock unchanged on rejected online buy");
+    check(
+        scalar(db, "SELECT count(*) FROM p9_goods WHERE owner=2") == 0L,
+        "no p9_goods created on rejected online bot market buy");
   }
 
   private static void verifyReenabledWorks(Phase9Endgame sellerGame) throws Exception {

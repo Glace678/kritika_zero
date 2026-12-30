@@ -148,13 +148,12 @@ final class AuctionMarket {
 
   private List<Product> products(Connection connection, boolean mine) throws SQLException {
     String sql =
-        "WITH offers AS (SELECT -t.oid AS id,g.name AS seller,t.item,t.price,t.qty AS stock,t.expires"
+        "SELECT -t.oid AS id,g.name AS seller,t.item,t.price,t.qty AS stock,t.expires,"
+            + "coalesce(i.MarketCategory,''),coalesce(i.ItemLevel,0),i.Grade"
             + " FROM p9_trades t JOIN game_character g ON t.owner=g.id"
-            + " WHERE (?=1 AND t.owner=?) OR (?=0 AND t.expires>?)"
-            + " UNION ALL SELECT oid,'P9',item,price,stock,(epoch+1)*1800 FROM p9_market WHERE epoch=? AND ?=0)"
-            + " SELECT o.id,o.seller,o.item,o.price,o.stock,o.expires,coalesce(i.MarketCategory,''),coalesce(i.ItemLevel,0),i.Grade"
-            + " FROM offers o JOIN ItemInfo i ON i.rowid=(SELECT min(rowid) FROM ItemInfo WHERE Id=o.item)"
-            + " WHERE o.stock>0 ORDER BY o.id LIMIT 256";
+            + " JOIN ItemInfo i ON i.rowid=(SELECT min(rowid) FROM ItemInfo WHERE Id=t.item)"
+            + " WHERE ((?=1 AND t.owner=?) OR (?=0 AND t.expires>?)) AND t.qty>0"
+            + " ORDER BY -t.oid LIMIT 256";
     var out = new ArrayList<Product>();
     try (var statement = connection.prepareStatement(sql)) {
       int own = mine ? 1 : 0;
@@ -162,8 +161,6 @@ final class AuctionMarket {
       statement.setLong(2, owner);
       statement.setInt(3, own);
       statement.setLong(4, now);
-      statement.setLong(5, now / 1800);
-      statement.setInt(6, own);
       try (var currentRows = statement.executeQuery()) {
         while (currentRows.next()) {
           int grade =
@@ -252,9 +249,6 @@ final class AuctionMarket {
   View lookup(Request request) throws Exception {
     requireEnabled();
     int op = request.shape().opcode();
-    if (op != 0x3894) {
-      game.market();
-    }
 
     return game.read(
         connection -> {
