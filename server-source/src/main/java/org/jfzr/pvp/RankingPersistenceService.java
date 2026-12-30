@@ -25,6 +25,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12FriendMentorService;
 import org.jfzr.feature.P12FriendMentorService.MentorRankEntry;
+import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.StageRankingStore;
 import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.OpcodeHash;
@@ -111,6 +112,13 @@ public final class RankingPersistenceService {
   private static final int DEFAULT_WB_PAGE_SIZE = 10;
   private static final int MAX_WB_PAGE_SIZE = 100;
   private static final long DOTNET_EPOCH_OFFSET_SECONDS = 62_135_596_800L;
+
+  // 骑士团赛季归档名次默认分档金币奖励（无外部配表前的单一权威入口）
+  public static final long KIRENOS_REWARD_GOLD_RANK_1 = 500_000L;
+  public static final long KIRENOS_REWARD_GOLD_TOP_3 = 300_000L;
+  public static final long KIRENOS_REWARD_GOLD_TOP_10 = 150_000L;
+  public static final long KIRENOS_REWARD_GOLD_TOP_100 = 80_000L;
+  public static final long KIRENOS_REWARD_GOLD_PARTICIPATION = 30_000L;
 
   private static final String KIRENOS_CLAIM_DDL =
       "CREATE TABLE IF NOT EXISTS rank_kirenos_reward_claim ("
@@ -1815,6 +1823,25 @@ public final class RankingPersistenceService {
     overrides.put("Rank", encodeMentorRanks(rows));
   }
 
+  public static long resolveKirenosRewardGold(int rank) {
+    if (rank <= 0) {
+      return 0L;
+    }
+    if (rank == 1) {
+      return KIRENOS_REWARD_GOLD_RANK_1;
+    }
+    if (rank <= 3) {
+      return KIRENOS_REWARD_GOLD_TOP_3;
+    }
+    if (rank <= 10) {
+      return KIRENOS_REWARD_GOLD_TOP_10;
+    }
+    if (rank <= 100) {
+      return KIRENOS_REWARD_GOLD_TOP_100;
+    }
+    return KIRENOS_REWARD_GOLD_PARTICIPATION;
+  }
+
   private static void handleKirenosReward(
       P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
     overrides.put("Result", 1);
@@ -1826,55 +1853,101 @@ public final class RankingPersistenceService {
       overrides.put("Result", 2);
       return;
     }
-    String targetSeason;
+    String latestSeason;
     try (Connection conn = dao.database().open()) {
       if (!PvpMatchService.hasTable(conn, "rank_dps_record")) {
         return;
       }
-      targetSeason = requestedSeason != null ? requestedSeason : queryLatestArchivedSeason(conn);
-      if (targetSeason == null || !isValidArchivedSeasonKey(targetSeason)) {
+      latestSeason = queryLatestArchivedSeason(conn);
+      if (latestSeason == null || !isValidArchivedSeasonKey(latestSeason)) {
         overrides.put("Result", 2);
         return;
       }
-      if (queryArchivedKirenosRank(conn, targetSeason, characterId) <= 0) {
+      if (requestedSeason != null && !requestedSeason.equals(latestSeason)) {
+        overrides.put("Result", 2);
+        return;
+      }
+      if (queryArchivedKirenosRank(conn, latestSeason, characterId) <= 0) {
         overrides.put("Result", 3);
         return;
       }
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to validate kirenos reward eligibility", failure);
     }
-    int resultCode = claimKirenosRewardAtomic(dao, targetSeason, characterId);
+    int resultCode = claimKirenosRewardAtomic(dao, latestSeason, characterId);
     overrides.put("Result", resultCode);
+    if (resultCode == 0) {
+      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+    }
   }
 
   private static int claimKirenosRewardAtomic(
       P12WaveStateDao dao, String seasonKey, int characterId) {
-    return dao.runAtomic(true, conn -> {
-      try (Statement stmt = conn.createStatement()) {
-        stmt.execute(KIRENOS_CLAIM_DDL);
+    try {
+      return dao.runAtomic(true, conn -> {
+        try (Statement stmt = conn.createStatement()) {
+          stmt.execute(KIRENOS_CLAIM_DDL);
+        }
+        String latestSeason = queryLatestArchivedSeason(conn);
+        if (latestSeason == null || !latestSeason.equals(seasonKey)) {
+          return 2;
+        }
+        int rank = queryArchivedKirenosRank(conn, seasonKey, characterId);
+        if (rank <= 0) {
+          return 3;
+        }
+        long rewardGold = resolveKirenosRewardGold(rank);
+        if (rewardGold <= 0L || !hasCharacterWalletRow(conn, characterId)) {
+          throw new P12WaveStateDao.BusinessRejectionException(
+              "Kirenos reward target character missing: " + characterId);
+        }
+        if (!insertKirenosClaimReceipt(conn, seasonKey, characterId, rank)) {
+          return 4;
+        }
+        PvpMatchStore.creditWalletIfPresent(conn, characterId, rewardGold, 0L);
+        return 0;
+      });
+    } catch (P12WaveStateDao.BusinessRejectionException rejected) {
+      return 5;
+    }
+  }
+
+  private static boolean hasCharacterWalletRow(Connection conn, int characterId)
+      throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "game_character")) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM game_character WHERE id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
       }
-      int rank = queryArchivedKirenosRank(conn, seasonKey, characterId);
-      if (rank <= 0) {
-        return 3;
-      }
-      String sql = "INSERT OR IGNORE INTO rank_kirenos_reward_claim("
-          + "season_key, character_id, claimed_rank, claimed_at) VALUES(?,?,?,?)";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setString(1, seasonKey);
-        ps.setInt(2, characterId);
-        ps.setInt(3, rank);
-        ps.setLong(4, System.currentTimeMillis());
-        return ps.executeUpdate() == 1 ? 0 : 4;
-      }
-    });
+    }
+  }
+
+  private static boolean insertKirenosClaimReceipt(
+      Connection conn, String seasonKey, int characterId, int rank) throws SQLException {
+    String sql = "INSERT OR IGNORE INTO rank_kirenos_reward_claim("
+        + "season_key, character_id, claimed_rank, claimed_at) VALUES(?,?,?,?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, seasonKey);
+      ps.setInt(2, characterId);
+      ps.setInt(3, rank);
+      ps.setLong(4, System.currentTimeMillis());
+      return ps.executeUpdate() == 1;
+    }
   }
 
   private static String queryLatestArchivedSeason(Connection conn) throws SQLException {
     String sql = "SELECT season_key FROM rank_dps_record "
-        + "WHERE season_key <> 'CURRENT' AND season_key <> '' AND dps > 0 "
+        + "WHERE stage_group_id=? AND season_key <> 'CURRENT' AND season_key <> '' AND dps > 0 "
         + "GROUP BY season_key ORDER BY MAX(updated_at) DESC, season_key DESC LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
-      return rs.next() ? rs.getString(1) : null;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, STAGE_GROUP_KIRENOS);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
+      }
     }
   }
 
@@ -1888,11 +1961,13 @@ public final class RankingPersistenceService {
         + "OR (o.dps=r.dps AND (CASE WHEN o.clear_time_ms>0 THEN o.clear_time_ms ELSE 999999999 END)"
         + "=(CASE WHEN r.clear_time_ms>0 THEN r.clear_time_ms ELSE 999999999 END) "
         + "AND o.character_id<r.character_id))) "
-        + "FROM rank_dps_record r WHERE r.season_key=? AND r.character_id=? AND r.dps>0 "
-        + "ORDER BY CASE WHEN r.stage_group_id='GLOBAL' THEN 0 ELSE 1 END, r.dps DESC LIMIT 1";
+        + "FROM rank_dps_record r "
+        + "WHERE r.stage_group_id=? AND r.season_key=? AND r.character_id=? AND r.dps>0 "
+        + "LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, seasonKey);
-      ps.setInt(2, characterId);
+      ps.setString(1, STAGE_GROUP_KIRENOS);
+      ps.setString(2, seasonKey);
+      ps.setInt(3, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
       }
