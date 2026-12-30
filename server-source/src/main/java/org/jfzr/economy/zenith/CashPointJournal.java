@@ -12,9 +12,13 @@ import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.update;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 
 public final class CashPointJournal {
+  public static final long DEFAULT_REPLAY_WINDOW_MS = 3_000L;
+  private static final int MAX_REPLAY_ENTRIES = 1024;
   private static final String CREATE_TX = """
       CREATE TABLE IF NOT EXISTS economy_cash_ledger_tx (
         tx_id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp_ms INTEGER NOT NULL,
@@ -110,6 +114,58 @@ public final class CashPointJournal {
     }
   }
 
+  public static void credit(
+      Connection connection,
+      int opcode,
+      String requestKey,
+      long accountId,
+      String sourceSystem,
+      long cashCredit,
+      long boundCredit,
+      long cashAfter,
+      long boundAfter)
+      throws SQLException {
+    if (!UnifiedGameLedgerRepository.enabled()) {
+      return;
+    }
+    validateCreditArgs(opcode, accountId, sourceSystem, cashCredit, boundCredit, cashAfter, boundAfter);
+    assertAccountBalances(connection, accountId, cashCredit, boundCredit, cashAfter, boundAfter);
+    install(connection);
+    long timestamp = System.currentTimeMillis();
+    long txId = openTx(connection, timestamp, opcode, requestKey);
+    String source = "system:" + sourceSystem;
+    String target = "account:" + accountId;
+    int pair = 0;
+    if (cashCredit > 0) {
+      postCreditLeg(connection, txId, timestamp, opcode, source, target, "CASH", cashCredit, cashAfter, ++pair);
+    }
+    if (boundCredit > 0) {
+      postCreditLeg(
+          connection, txId, timestamp, opcode, source, target, "BOUND_CASH", boundCredit, boundAfter, ++pair);
+    }
+  }
+
+  private static void validateCreditArgs(
+      int opcode,
+      long accountId,
+      String sourceSystem,
+      long cashCredit,
+      long boundCredit,
+      long cashAfter,
+      long boundAfter) {
+    if (opcode < 1 || opcode > 65535 || accountId <= 0 || sourceSystem == null || sourceSystem.isBlank()) {
+      throw new BusinessRejectionException("Invalid cash journal metadata");
+    }
+    if (cashCredit < 0 || boundCredit < 0 || (cashCredit == 0 && boundCredit == 0)
+        || cashCredit > Integer.MAX_VALUE || boundCredit > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("Invalid cash journal credit amount");
+    }
+    if ((cashCredit > 0 && (cashAfter < 0 || cashAfter > Integer.MAX_VALUE))
+        || (boundCredit > 0 && (boundAfter < 0 || boundAfter > Integer.MAX_VALUE))) {
+      throw new BusinessRejectionException("Cash balance out of range after credit");
+    }
+  }
+
   private static void validateArgs(
       int opcode, long accountId, String sink, long cashCost, long boundCost, long cashAfter, long boundAfter) {
     if (opcode < 1 || opcode > 65535 || accountId <= 0 || sink == null || sink.isBlank()) {
@@ -171,6 +227,69 @@ public final class CashPointJournal {
         txId, timestamp, source, sink, asset, amount, opcode, sourceAfter, pair, sinkAfter);
     if (written != 2) {
       throw new SQLException("Incomplete cash credit/debit pair");
+    }
+  }
+
+  private static void postCreditLeg(
+      Connection connection,
+      long txId,
+      long timestamp,
+      int opcode,
+      String source,
+      String sink,
+      String asset,
+      long amount,
+      long sinkAfter,
+      int pair)
+      throws SQLException {
+    long sourceAfter = scalar(connection, SYSTEM_BALANCE, source, asset, -amount);
+    int written = update(connection, INSERT_PAIR,
+        txId, timestamp, source, sink, asset, amount, opcode, sourceAfter, pair, sinkAfter);
+    if (written != 2) {
+      throw new SQLException("Incomplete cash credit/debit pair");
+    }
+  }
+
+  public static final class ReplayKeyWindow {
+    private record Entry(String scope, String fingerprint, String requestKey, long expiresAtMs) {}
+
+    private final long windowMs;
+    private final LongSupplier clockMs;
+    private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
+
+    public ReplayKeyWindow() {
+      this(DEFAULT_REPLAY_WINDOW_MS, System::currentTimeMillis);
+    }
+
+    public ReplayKeyWindow(long windowMs, LongSupplier clockMs) {
+      this.windowMs = Math.max(1L, windowMs);
+      this.clockMs = clockMs == null ? System::currentTimeMillis : clockMs;
+    }
+
+    public String resolve(String prefix, String actorKey, String scope, String fingerprint) {
+      long nowMs = this.clockMs.getAsLong();
+      if (this.entries.size() > MAX_REPLAY_ENTRIES) {
+        this.entries.entrySet().removeIf(entry -> nowMs >= entry.getValue().expiresAtMs());
+      }
+      String safeScope = scope == null ? "" : scope;
+      String safeFingerprint = fingerprint == null ? "" : fingerprint;
+      String mapKey = prefix + ":" + actorKey;
+      long bucket = Math.floorDiv(nowMs, this.windowMs);
+      Entry active =
+          this.entries.compute(
+              mapKey,
+              (id, previous) -> {
+                if (previous != null
+                    && nowMs < previous.expiresAtMs()
+                    && previous.scope().equals(safeScope)
+                    && previous.fingerprint().equals(safeFingerprint)) {
+                  return previous;
+                }
+                String key =
+                    prefix + ":" + safeScope + ":" + actorKey + ":" + safeFingerprint + ":" + bucket;
+                return new Entry(safeScope, safeFingerprint, key, nowMs + this.windowMs);
+              });
+      return active.requestKey();
     }
   }
 

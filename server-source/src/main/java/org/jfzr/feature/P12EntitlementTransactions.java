@@ -311,6 +311,20 @@ final class P12EntitlementTransactions {
         stateDao, characterId, opcode, oidProduct, entitlementKey, expiresAt, 0L, progKey, progDelta, preference, quotaRule, adapted);
   }
 
+  static String resolvePurchaseRequestKey(
+      org.jfzr.economy.zenith.CashPointJournal.ReplayKeyWindow window,
+      long accountId,
+      int characterId,
+      int opcode,
+      long oidProduct) {
+    if (window == null) {
+      return null;
+    }
+    String actorKey = accountId + ":" + characterId;
+    String fingerprint = Integer.toHexString(opcode) + ":" + oidProduct;
+    return window.resolve("p12-cashshop", actorKey, Long.toString(accountId), fingerprint);
+  }
+
   private static EntitlementPurchase runPurchaseAtomic(
       P12WaveStateDao stateDao,
       int characterId,
@@ -324,6 +338,36 @@ final class P12EntitlementTransactions {
       PreferenceWrite preference,
       QuotaRule quotaRule,
       PurchasePostHook postHook) {
+    return runPurchaseAtomic(
+        stateDao,
+        characterId,
+        opcode,
+        oidProduct,
+        entitlementKey,
+        expiresAt,
+        durationMs,
+        progKey,
+        progDelta,
+        preference,
+        quotaRule,
+        postHook,
+        null);
+  }
+
+  static EntitlementPurchase runPurchaseAtomic(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int opcode,
+      long oidProduct,
+      String entitlementKey,
+      long expiresAt,
+      long durationMs,
+      String progKey,
+      int progDelta,
+      PreferenceWrite preference,
+      QuotaRule quotaRule,
+      PurchasePostHook postHook,
+      String requestKey) {
     if (stateDao == null
         || characterId <= 0
         || !P12MarketAudit.enforceRuntimeArbitrageGuard(stateDao)) {
@@ -349,7 +393,8 @@ final class P12EntitlementTransactions {
                   preference,
                   quotaRule,
                   now,
-                  postHook));
+                  postHook,
+                  requestKey));
     } catch (BusinessRejectionException rejected) {
       return null;
     }
@@ -357,6 +402,11 @@ final class P12EntitlementTransactions {
 
   static EntitlementPurchase renewIntrusionShopAtomic(
       P12WaveStateDao stateDao, int characterId, QuotaRule quotaRule) {
+    return renewIntrusionShopAtomic(stateDao, characterId, quotaRule, null);
+  }
+
+  static EntitlementPurchase renewIntrusionShopAtomic(
+      P12WaveStateDao stateDao, int characterId, QuotaRule quotaRule, String requestKey) {
     if (stateDao == null
         || characterId <= 0
         || quotaRule == null
@@ -367,14 +417,17 @@ final class P12EntitlementTransactions {
     long now = System.currentTimeMillis();
     try {
       return stateDao.runAtomic(
-          true, connection -> executeIntrusionRenewInTx(connection, characterId, quotaRule, now));
+          true,
+          connection ->
+              executeIntrusionRenewInTx(connection, characterId, quotaRule, now, requestKey));
     } catch (BusinessRejectionException rejected) {
       return null;
     }
   }
 
   private static EntitlementPurchase executeIntrusionRenewInTx(
-      Connection connection, int characterId, QuotaRule quotaRule, long now) throws SQLException {
+      Connection connection, int characterId, QuotaRule quotaRule, long now, String requestKey)
+      throws SQLException {
     if (!TradeModels.tableExists(connection, "cash_product")
         || !TradeModels.tableExists(connection, "game_character")
         || !TradeModels.tableExists(connection, "account")) {
@@ -410,7 +463,8 @@ final class P12EntitlementTransactions {
       throw new BusinessRejectionException("No intrusion shop candidates available");
     }
     P12EntitlementCatalogGuard.consumeGlobalStockInTx(connection, offer);
-    long balanceAfter = settleIntrusionRenewPayment(connection, buyer, characterId, offer);
+    long balanceAfter =
+        settleIntrusionRenewPayment(connection, buyer, characterId, offer, requestKey);
     long cycleExpiresAt =
         !expired && current.expiresAt() > now ? current.expiresAt() : nextMidnightEpochMs(now);
     int quantity = upsertEntitlementInTx(connection, characterId, "entitlement_2184", 0L);
@@ -433,7 +487,11 @@ final class P12EntitlementTransactions {
   }
 
   private static long settleIntrusionRenewPayment(
-      Connection connection, BuyerIdentity buyer, int characterId, CatalogOffer offer)
+      Connection connection,
+      BuyerIdentity buyer,
+      int characterId,
+      CatalogOffer offer,
+      String requestKey)
       throws SQLException {
     if (offer.base().price() <= 0L) {
       return readAccountCashPoint(connection, buyer.accountId());
@@ -445,7 +503,8 @@ final class P12EntitlementTransactions {
         characterId,
         P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION,
         offer.base(),
-        balanceAfter);
+        balanceAfter,
+        requestKey);
     return balanceAfter;
   }
 
@@ -1442,6 +1501,39 @@ final class P12EntitlementTransactions {
       long now,
       PurchasePostHook postHook)
       throws SQLException {
+    return executePurchaseInTx(
+        connection,
+        characterId,
+        opcode,
+        oidProduct,
+        entitlementKey,
+        expiresAt,
+        durationMs,
+        progKey,
+        progDelta,
+        preference,
+        quotaRule,
+        now,
+        postHook,
+        null);
+  }
+
+  static EntitlementPurchase executePurchaseInTx(
+      Connection connection,
+      int characterId,
+      int opcode,
+      long oidProduct,
+      String entitlementKey,
+      long expiresAt,
+      long durationMs,
+      String progKey,
+      int progDelta,
+      PreferenceWrite preference,
+      QuotaRule quotaRule,
+      long now,
+      PurchasePostHook postHook,
+      String requestKey)
+      throws SQLException {
     if ((!TradeModels.tableExists(connection, "cash_product")
             && !TradeModels.tableExists(connection, "direct_purchase_product"))
         || !TradeModels.tableExists(connection, "game_character")
@@ -1460,7 +1552,8 @@ final class P12EntitlementTransactions {
     enforceQuotaInTx(connection, characterId, offer, quotaRule, now);
     P12EntitlementCatalogGuard.consumeGlobalStockInTx(connection, offer);
     long balanceAfter = deductCurrency(connection, buyer.accountId(), characterId, offer.base());
-    recordGoldLedgerInTx(connection, buyer.accountId(), characterId, opcode, offer.base(), balanceAfter);
+    recordGoldLedgerInTx(
+        connection, buyer.accountId(), characterId, opcode, offer.base(), balanceAfter, requestKey);
     long effectiveExpiresAt =
         resolveEffectiveExpiresAt(
             connection, characterId, entitlementKey, quotaRule, expiresAt, durationMs, now);
@@ -1512,17 +1605,26 @@ final class P12EntitlementTransactions {
       int characterId,
       int opcode,
       EntitlementOffer offer,
-      long balanceAfter)
+      long balanceAfter,
+      String requestKey)
       throws SQLException {
     if (!UnifiedGameLedgerRepository.enabled()) {
       return;
     }
     if (offer.cashCurrency()) {
       org.jfzr.economy.zenith.CashPointJournal.consume(
-          connection, opcode, null, accountId, "p12_cashshop", offer.price(), 0L, balanceAfter, 0L);
+          connection,
+          opcode,
+          requestKey,
+          accountId,
+          "p12_cashshop",
+          offer.price(),
+          0L,
+          balanceAfter,
+          0L);
       return;
     }
-    UnifiedGameLedgerRepository ledger = new UnifiedGameLedgerRepository(connection, opcode, null);
+    UnifiedGameLedgerRepository ledger = new UnifiedGameLedgerRepository(connection, opcode, requestKey);
     ledger.consume(characterId, "p12_cashshop", "GOLD", 0L, offer.price(), balanceAfter);
   }
 
@@ -2232,10 +2334,23 @@ final class P12EntitlementTransactions {
     long[] claimed = markPendingRowsClaimedInTx(connection, accountId, pending, now);
     int claimedCount = (int) claimed[0];
     long claimedPoints = claimed[1];
+    long maxLedgerId = claimed[2];
     if (claimedCount <= 0 || claimedPoints <= 0L) {
       return new P12EconomyService.RebateClaimResult(false, 1, 0, 0L, currentBalance);
     }
     long balanceAfter = creditAccountCashPointInTx(connection, accountId, claimedPoints);
+    String requestKey =
+        "cashshop-rebate:" + accountId + ":" + maxLedgerId + ":" + claimedCount;
+    org.jfzr.economy.zenith.CashPointJournal.credit(
+        connection,
+        P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST,
+        requestKey,
+        accountId,
+        "cash_shop_rebate",
+        claimedPoints,
+        0L,
+        balanceAfter,
+        0L);
     insertClaimHistoryInTx(connection, accountId, characterId, claimedPoints, balanceAfter, claimedCount, now);
     return new P12EconomyService.RebateClaimResult(true, 0, claimedCount, claimedPoints, balanceAfter);
   }
@@ -2272,6 +2387,7 @@ final class P12EntitlementTransactions {
       throws SQLException {
     int count = 0;
     long totalPoints = 0L;
+    long maxLedgerId = 0L;
     String sql =
         "UPDATE p12_cashshop_point_ledger SET status = 'CLAIMED', claimed_at = ?"
             + " WHERE ledger_id = ? AND account_id = ? AND status = 'PENDING'";
@@ -2283,23 +2399,34 @@ final class P12EntitlementTransactions {
         if (stmt.executeUpdate() == 1) {
           count++;
           totalPoints = Math.addExact(totalPoints, target.rebatePoints());
+          maxLedgerId = Math.max(maxLedgerId, target.ledgerId());
         }
       }
     }
-    return new long[] {count, totalPoints};
+    return new long[] {count, totalPoints, maxLedgerId};
   }
 
   private static long creditAccountCashPointInTx(
       Connection connection, long accountId, long deltaPoints) throws SQLException {
-    try (PreparedStatement stmt =
-        connection.prepareStatement("UPDATE account SET cash_point = cash_point + ? WHERE id = ?")) {
+    if (deltaPoints <= 0L || deltaPoints > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("Rebate credit amount out of range");
+    }
+    String sql =
+        "UPDATE account SET cash_point = cash_point + ? WHERE id = ? AND cash_point <= ? - ?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, deltaPoints);
       stmt.setLong(2, accountId);
+      stmt.setLong(3, Integer.MAX_VALUE);
+      stmt.setLong(4, deltaPoints);
       if (stmt.executeUpdate() != 1) {
-        throw new BusinessRejectionException("Account not found for rebate credit");
+        throw new BusinessRejectionException("Account rebate credit failed or exceeds cap");
       }
     }
-    return readAccountCashPoint(connection, accountId);
+    long balanceAfter = readAccountCashPoint(connection, accountId);
+    if (balanceAfter < 0L || balanceAfter > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("Account rebate balance exceeds cap");
+    }
+    return balanceAfter;
   }
 
   private static void insertClaimHistoryInTx(
