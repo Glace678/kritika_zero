@@ -442,6 +442,16 @@ public final class CharacterAppearanceRegression {
           "overlong preset name throws IllegalArgumentException");
       expectThrows(IllegalArgumentException.class, () -> service1.savePreset(db, 2L, 0, "Ghost"),
           "soft-deleted character rejected on savePreset");
+      try (var conn = db.open();
+          var ps =
+              conn.prepareStatement(
+                  "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p5_appearance_preset'");
+          var rows = ps.executeQuery()) {
+        require(!rows.next(),
+            "soft-deleted character savePreset must not create p5_appearance_preset table");
+      }
+      require(service1.listPresets(db, 2L).isEmpty(),
+          "soft-deleted character has no persisted presets after rejected savePreset");
       expectThrows(IllegalArgumentException.class, () -> service1.applyPreset(db, 2L, 0),
           "soft-deleted character rejected on applyPreset");
 
@@ -450,6 +460,12 @@ public final class CharacterAppearanceRegression {
       require(defaultSnap.hiddenEquipments().isEmpty(), "default hidden equipments empty");
       var saved = service1.savePreset(db, 1L, 0, " DefaultClean ");
       require("DefaultClean".equals(saved.name()), "preset name trimmed");
+      require(saved.capturedParts().equals(defaultSnap.displayedParts()),
+          "savePreset capturedParts matches snapshot displayedParts");
+      require(saved.avatarVisibility().equals(defaultSnap.avatarVisibility()),
+          "savePreset avatarVisibility matches snapshot");
+      require(saved.hiddenEquipments().equals(defaultSnap.hiddenEquipments()),
+          "savePreset hiddenEquipments matches snapshot");
 
       // Mutate avatar visibility and hidden equipment
       Phase3Gear.visibility(db, 1L, Map.of(1, Map.of(1, false, 4, false), 2, Map.of(1, false)));
@@ -463,8 +479,10 @@ public final class CharacterAppearanceRegression {
       var listed = service2.listPresets(db, 1L);
       require(listed.size() == 1 && listed.get(0).presetId() == 0
           && "DefaultClean".equals(listed.get(0).name())
+          && listed.get(0).avatarVisibility().equals(saved.avatarVisibility())
+          && listed.get(0).hiddenEquipments().equals(saved.hiddenEquipments())
           && listed.get(0).capturedParts().isEmpty(),
-          "cross-instance listPresets reads from SQLite with empty capturedParts");
+          "cross-instance listPresets reads from SQLite matching saved preset with empty capturedParts");
 
       var restored = service2.applyPreset(db, 1L, 0);
       require(restored.hiddenEquipments().isEmpty(), "empty hiddenEquipments fully restored");
