@@ -76,7 +76,8 @@ public final class P12InventoryTransformService {
       Packet packet,
       Map<String, Object> overrides) {
     if ("BankSystem".equals(systemName)) {
-      stateDao.upsertProgressionState(characterId, "bank_lock_expired_cleared", "CLEARED", 1);
+      P12TownConvenienceService.handleUnlockBankExpired(
+          stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if ("ShopSystem".equals(systemName)) {
@@ -112,7 +113,8 @@ public final class P12InventoryTransformService {
       return;
     }
     if (opcode == OP_SHOP_TELEPORT_VILLAGE) {
-      stateDao.upsertProgressionState(characterId, "shop_last_teleport", "VILLAGE", 1);
+      P12TownConvenienceService.handleShopTeleportVillage(
+          stateDao, characterId, clientSession, packet, overrides);
     }
   }
 
@@ -278,6 +280,11 @@ public final class P12InventoryTransformService {
       overrides.put("InvenTab", 0);
       overrides.put("SlotIndex", 0);
       stateDao.incrementProgressionLevel(characterId, "pet_talent_transfers", "TRANSFERRED", 1);
+      return;
+    }
+    if (opcode == OP_APPLY_CASH_OPTION) {
+      P12TownConvenienceService.handleApplyCashOption(
+          stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     String key = "item_transform_" + Integer.toHexString(opcode);
