@@ -11,6 +11,7 @@ import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
@@ -22,6 +23,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.QuestCodec;
 import org.jfzr.protocol.RoleBusinessFrames;
+import org.jfzr.pvp.GuildRankStore;
 import org.jfzr.session.Session;
 
 public final class GuildSync {
@@ -113,7 +115,8 @@ public final class GuildSync {
         "MemberList",
         rows,
         "StageClearRecords",
-        List.of(),
+        GuildRankStore.readStageClearRecords(
+            gameContext.database(), inputGuild == null ? 0L : inputGuild.oid()),
         "Skills",
         snapshot.skills(),
         "UsedSp",
@@ -130,7 +133,8 @@ public final class GuildSync {
         "IsNoviceGuild",
         inputGuild != null && inputGuild.novice() ? 1L : 0L,
         "GuildCompetition",
-        m("RatingPoint", 0L, "WarPoint", 0L),
+        GuildRankStore.readGuildCompetitionPoints(
+            gameContext.database(), inputGuild == null ? 0L : inputGuild.oid()),
         "Siege",
         siege.stats(),
         "GuildManagementAuthorityList",
@@ -153,12 +157,16 @@ public final class GuildSync {
   }
 
   public static Map<String, Object> member(GameContext context, GuildDao.Member member) {
-    Map<String, Object> fields = GuildMemberProjection.fields(context, member);
+    Map<String, Object> fields = new LinkedHashMap<>(GuildMemberProjection.fields(context, member));
     if (context != null && member != null) {
       long receivedDia = org.jfzr.pvp.GuildExpeditionService.readMemberReceivedDia(
           context.database(), member.guild(), member.character());
       fields.put("ReceivedDia", receivedDia);
       overlayMemberSiege(context.database(), member.guild(), member.character(), fields);
+      fields.put(
+          "WeeklyContributionWarPoint",
+          GuildRankStore.readMemberWeeklyWarPoint(
+              context.database(), member.guild(), member.character()));
     }
     return fields;
   }

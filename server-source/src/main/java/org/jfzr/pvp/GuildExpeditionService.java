@@ -46,13 +46,20 @@ public final class GuildExpeditionService {
 
   public static final int OP_GUILD_RECEIVE_SIEGE_REWARD = 0x021F;
   public static final int OP_GUILD_COMP_RECORD = 0x0DE3;
+  public static final int OP_GUILD_COMP_STAGE_INFO = 0x2C44;
+  public static final int OP_GUILD_COMP_BAN_SKILL = 0x3502;
   public static final int OP_GUILD_WITHDRAW_SIEGE = 0x47C9;
   public static final int OP_GUILD_BID_SIEGE = 0x5069;
+  public static final int OP_GUILD_STAGE_CLEAR_TOPS = 0x512F;
   public static final int OP_GUILD_GET_SIEGE_ENTRY = 0x5414;
+  public static final int OP_GUILD_COMP_APPLY = 0x5FFD;
   public static final int OP_GUILD_STAGE_CLEAR_RANK = 0x7C10;
+  public static final int OP_GUILD_CONTRIB_RANK = 0xB263;
   public static final int OP_GUILD_DONATE_SIEGE_POINT = 0xC7BD;
   public static final int OP_GUILD_UPDATE_AUTH = 0xCA1A;
+  public static final int OP_GUILD_COMP_MATCH_INFO = 0xCEF5;
   public static final int OP_GUILD_DISTRIBUTE_DIA = 0xDABA;
+  public static final int OP_GUILD_COMP_START_STAGE = 0xDE09;
   public static final int OP_GUILD_BAN_SIEGE_SKILLS = 0xE0A1;
 
   public static final int OP_LEARN_GUILD_SKILL = 0x3C2D;
@@ -65,13 +72,25 @@ public final class GuildExpeditionService {
       OP_MY_STAGE_RECORDS, OP_MY_RANK_LIST, OP_MY_RANK_INFO,
       OP_CLEAR_INFO, OP_STAGE_TOP_RECORDS, OP_TOP_RANK_LIST);
 
+  private static final Set<Integer> COMPETITION_OPCODES = Set.of(
+      OP_GUILD_COMP_RECORD, OP_GUILD_COMP_STAGE_INFO, OP_GUILD_COMP_BAN_SKILL,
+      OP_GUILD_COMP_APPLY, OP_GUILD_COMP_MATCH_INFO, OP_GUILD_COMP_START_STAGE,
+      OP_GUILD_STAGE_CLEAR_TOPS, OP_GUILD_STAGE_CLEAR_RANK, OP_GUILD_CONTRIB_RANK);
+
+  private static final Set<Integer> SKILL_LIFECYCLE_OPCODES = Set.of(
+      OP_LEARN_GUILD_SKILL, OP_EXTEND_GUILD_SKILL_EXPIRATION,
+      OP_EXPIRE_GUILD_SKILL, OP_RESET_GUILD_SKILL, OP_CHANGE_GUILD_ID);
+
   public static final Set<Integer> ADVANCED_GUILD_OPCODES = Set.of(
       OP_LEARN_GUILD_SKILL, OP_EXTEND_GUILD_SKILL_EXPIRATION,
       OP_EXPIRE_GUILD_SKILL, OP_RESET_GUILD_SKILL, OP_CHANGE_GUILD_ID,
       OP_GUILD_DISTRIBUTE_DIA, OP_GUILD_UPDATE_AUTH,
       OP_GUILD_RECEIVE_SIEGE_REWARD, OP_GUILD_WITHDRAW_SIEGE,
       OP_GUILD_BID_SIEGE, OP_GUILD_GET_SIEGE_ENTRY,
-      OP_GUILD_DONATE_SIEGE_POINT, OP_GUILD_BAN_SIEGE_SKILLS);
+      OP_GUILD_DONATE_SIEGE_POINT, OP_GUILD_BAN_SIEGE_SKILLS,
+      OP_GUILD_COMP_RECORD, OP_GUILD_COMP_STAGE_INFO, OP_GUILD_COMP_BAN_SKILL,
+      OP_GUILD_COMP_APPLY, OP_GUILD_COMP_MATCH_INFO, OP_GUILD_COMP_START_STAGE,
+      OP_GUILD_STAGE_CLEAR_TOPS, OP_GUILD_STAGE_CLEAR_RANK, OP_GUILD_CONTRIB_RANK);
 
   public static final int DEFAULT_MIN_SIEGE_GUILD_LEVEL = 3;
   public static final long SIEGE_REWARD_COINS = 100L;
@@ -487,8 +506,8 @@ public final class GuildExpeditionService {
       fillReadOnlyExpedition(dao, characterId, overrides);
       return;
     }
-    if (op == OP_GUILD_STAGE_CLEAR_RANK) {
-      overrides.put("Result", "SUCCESS");
+    if (COMPETITION_OPCODES.contains(op)) {
+      GuildCompetitionService.handlePacket(dao, characterId, session, packet, overrides);
       return;
     }
     if (op == OP_GUILD_WITHDRAW_SIEGE) {
@@ -523,7 +542,7 @@ public final class GuildExpeditionService {
       handleUpdateManagementAuthority(dao, characterId, packet.body(), overrides);
       return;
     }
-    if (ADVANCED_GUILD_OPCODES.contains(op)) {
+    if (SKILL_LIFECYCLE_OPCODES.contains(op)) {
       handleAdvancedGuildPacket(dao, characterId, account, op, packet.body(), overrides);
     }
   }
