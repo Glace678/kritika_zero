@@ -28,6 +28,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 import org.jfzr.social.community.SocialBody;
 
 /**
@@ -58,6 +59,7 @@ public final class SpecialAttackStateMachineRegression {
       verifyLiveRouterLifecycleAndCooldown(db, stateDao);
       verifyOfflineEmptyProbeViaRouter(db);
       verifyLegacyContractDirectCallCompat(db);
+      verifyEndToEndViaWaveRouter(db, stateDao);
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
     }
@@ -328,6 +330,196 @@ public final class SpecialAttackStateMachineRegression {
             "empty probe sets Result=1 for stateful_ack 0x" + Integer.toHexString(opcode));
       }
     }
+  }
+
+  private static void verifyEndToEndViaWaveRouter(Database db, P12WaveStateDao stateDao)
+      throws Exception {
+    for (int op :
+        new int[] {
+          P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE,
+          P12ProgressionMiscService.OP_SPECIAL_ATTACK_START,
+          P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE
+        }) {
+      check(
+          !ContractAndLuckyService.supports(op),
+          "ContractAndLuckyService.supports(0x" + Integer.toHexString(op) + ") is false");
+      check(
+          !ContractAndLuckyService.handlePacket(
+                  db, 104L, new Packet(op, u32(MONSTER_SERIAL)), System.currentTimeMillis() / 1000L)
+              .accepted(),
+          "ContractAndLuckyService.handlePacket rejects 0x" + Integer.toHexString(op));
+    }
+
+    verifyOnlineRouterHappyPath(db, stateDao);
+    verifyOnlineRouterRejectionPaths(db, stateDao);
+    verifyOfflineRouterEmptyProbe(db);
+  }
+
+  private static void verifyOnlineRouterHappyPath(Database db, P12WaveStateDao stateDao) {
+    int charId = 104;
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session online = boundOnlineSession(channel, charId, PLAYER_SERIAL, MONSTER_SERIAL);
+      SpecialAttackStateService.setAwakened(stateDao, charId, true);
+      SpecialAttackStateService.chargeGauge(stateDao, charId, 200, System.currentTimeMillis());
+
+      List<Packet> actReplies = new ArrayList<>();
+      check(
+          P12WaveRouter.dispatch(
+              db,
+              online,
+              nativeEnvelope(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+              actReplies::add),
+          "router handled online 0x6AB1");
+      check(actReplies.size() == 1, "online 0x6AB1 emits 0xDF38");
+      Map<String, Object> actDecoded =
+          decodeCheckedReply(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, actReplies.get(0));
+      check(
+          ((Number) actDecoded.get("Serial")).intValue() == PLAYER_SERIAL
+              && ((Number) actDecoded.get("TargetSerial")).intValue() == MONSTER_SERIAL,
+          "online 0xDF38 Serial and TargetSerial match");
+
+      List<Packet> startReplies = new ArrayList<>();
+      check(
+          P12WaveRouter.dispatch(
+              db,
+              online,
+              nativeEnvelope(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+              startReplies::add),
+          "router handled online 0x1B23");
+      check(startReplies.isEmpty(), "online 0x1B23 emits no reply");
+      SessionSnapshot afterStart = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+      check(
+          afterStart.state() == State.STARTED
+              && afterStart.triggerCount() == 1
+              && afterStart.gaugeValue() == 100,
+          "online 0x1B23 transitioned to STARTED and consumed gauge");
+
+      List<Packet> inactReplies = new ArrayList<>();
+      check(
+          P12WaveRouter.dispatch(
+              db,
+              online,
+              nativeEnvelope(P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE, u32(MONSTER_SERIAL)),
+              inactReplies::add),
+          "router handled online 0x421F");
+      check(inactReplies.size() == 1, "online 0x421F emits 0xACEE");
+      Map<String, Object> inactDecoded =
+          decodeCheckedReply(P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE, inactReplies.get(0));
+      check(
+          ((Number) inactDecoded.get("Serial")).intValue() == PLAYER_SERIAL
+              && ((Number) inactDecoded.get("TargetSerial")).intValue() == MONSTER_SERIAL,
+          "online 0xACEE Serial and TargetSerial match");
+      SessionSnapshot afterInact = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+      check(
+          afterInact.state() == State.IDLE
+              && afterInact.targetSerial() == 0
+              && afterInact.triggerCount() == 1,
+          "online 0x421F returned state to IDLE");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyOnlineRouterRejectionPaths(Database db, P12WaveStateDao stateDao) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      int unawakenedId = 105;
+      Session unawakened = boundOnlineSession(channel, unawakenedId, PLAYER_SERIAL, MONSTER_SERIAL);
+      List<Packet> suppressed = new ArrayList<>();
+      check(
+          P12WaveRouter.dispatch(
+              db,
+              unawakened,
+              nativeEnvelope(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+              suppressed::add),
+          "router handled unawakened online 0x6AB1");
+      check(suppressed.isEmpty(), "unawakened online 0x6AB1 suppresses reply");
+
+      int forgedId = 106;
+      Session forgedSession = boundOnlineSession(channel, forgedId, PLAYER_SERIAL, MONSTER_SERIAL);
+      SpecialAttackStateService.setAwakened(stateDao, forgedId, true);
+      SpecialAttackStateService.chargeGauge(stateDao, forgedId, 200, System.currentTimeMillis());
+      List<Packet> forgedReplies = new ArrayList<>();
+      P12WaveRouter.dispatch(
+          db,
+          forgedSession,
+          nativeEnvelope(
+              P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(FORGED_MONSTER_SERIAL)),
+          forgedReplies::add);
+      check(forgedReplies.isEmpty(), "forged target online 0x6AB1 suppresses reply");
+      P12WaveRouter.dispatch(
+          db,
+          forgedSession,
+          nativeEnvelope(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+          forgedReplies::add);
+      check(forgedReplies.isEmpty(), "start without activate online 0x1B23 emits no reply");
+      SessionSnapshot snap = SpecialAttackStateService.loadSnapshot(stateDao, forgedId);
+      check(
+          snap.state() == State.IDLE && snap.triggerCount() == 0 && snap.gaugeValue() == 200,
+          "rejected online requests leave state and gauge untouched");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyOfflineRouterEmptyProbe(Database db) {
+    Session offline = new Session("offline-special-attack-probe", null, null);
+    offline.characterId(107);
+    offline.account("OfflineProbe");
+    offline.playerSerial(PLAYER_SERIAL);
+    for (int op :
+        new int[] {
+          P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE,
+          P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE,
+          P12ProgressionMiscService.OP_SPECIAL_ATTACK_START
+        }) {
+      List<Packet> emitted = new ArrayList<>();
+      check(
+          P12WaveRouter.dispatch(db, offline, new Packet(op, new byte[0]), emitted::add),
+          "offline empty probe handled for 0x" + Integer.toHexString(op));
+      P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(op);
+      if (schema.emitsReply()) {
+        check(emitted.size() == 1, "offline empty probe emits reply for 0x" + Integer.toHexString(op));
+        decodeCheckedReply(op, emitted.get(0));
+      } else {
+        check(emitted.isEmpty(), "offline empty probe emits no reply for 0x" + Integer.toHexString(op));
+      }
+    }
+  }
+
+  private static Map<String, Object> decodeCheckedReply(int c2sOpcode, Packet reply) {
+    P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(c2sOpcode);
+    check(schema != null && reply.opcode() == schema.s2cOpcode(), "reply opcode matches schema");
+    Map<String, Object> decoded = P12BinaryWireCodec.decodeReply(schema, reply.body());
+    check(decoded != null, "reply decoded with 0 unread bytes");
+    return decoded;
+  }
+
+  private static Session boundOnlineSession(
+      EmbeddedChannel channel, int characterId, int playerSerial, int monsterSerial) {
+    Session session = new Session("special-attack-online-" + characterId, channel, Stage.GAME);
+    session.characterId(characterId);
+    session.account("TestPlayer" + characterId);
+    session.playerSerial(playerSerial);
+    bindCombatRoom(session, playerSerial, monsterSerial);
+    return session;
+  }
+
+  private static Packet nativeEnvelope(int opcode, byte[] payload) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return new Packet(opcode, body);
   }
 
   private static void expectRejected(

@@ -1,4 +1,4 @@
-/* 【模块职责】提供契约、幸运数字、必杀技、侍从、特殊攻击及未覆盖 UI2 面板的 SQLite 持久化服务。
+/* 【模块职责】提供契约、幸运数字、必杀技、侍从及未覆盖 UI2 面板的 SQLite 持久化服务。
  * 【上游入口与下游输出】供路由层调用 handlePacket 或直接调用各子域方法，输出结构化回执与查询快照。
  * 【线程模型与不变量】所有写操作走 WriteTxn(BEGIN IMMEDIATE)；榜单实时聚合自 SQLite，杜绝硬编码假值。
  * 【安全修改指南（供人类与轻量 AI 阅读）】勿采信客户端越界量表或重复举报；新增动作须维护幂等与上限校验。
@@ -67,16 +67,12 @@ public final class ContractAndLuckyService {
   public static final int OP_DEADLY_MODE_CHANGE = 0x4DF6;
   public static final int OP_SERVANT_RIDE = 0xA027;
   public static final int OP_SERVANT_RIDE_VEHICLE = 0x1089;
-  public static final int OP_SPECIAL_ACTIVATE = 0x6AB1;
-  public static final int OP_SPECIAL_INACTIVATE = 0x421F;
-  public static final int OP_SPECIAL_START = 0x1B23;
 
   public static final Set<Integer> SUPPORTED_OPCODES = Set.of(
       OP_CONTRACT_EXPIRED, OP_CONTRACT_REMOVE, OP_ITEM_PERIOD_EXPIRED, OP_ITEM_PERIOD_REMOVE,
       OP_LUCKY_CHANGE_NUMBER, OP_LUCKY_DRAW, OP_LUCKY_DRAW_LANTERN, OP_LUCKY_EVENT_EXPIRED,
       OP_LUCKY_RANK_INFO, OP_LUCKY_FIX_AFFIX, OP_LUCKY_LANTERN_RANK, OP_LUCKY_REROLL_AFFIX,
-      OP_DEADLY_FULL_GAUGE, OP_DEADLY_MODE_CHANGE, OP_SERVANT_RIDE, OP_SERVANT_RIDE_VEHICLE,
-      OP_SPECIAL_ACTIVATE, OP_SPECIAL_INACTIVATE, OP_SPECIAL_START);
+      OP_DEADLY_FULL_GAUGE, OP_DEADLY_MODE_CHANGE, OP_SERVANT_RIDE, OP_SERVANT_RIDE_VEHICLE);
 
   public record ActionResult(boolean accepted, String reason, Map<String, Object> fields) {}
   public record ContractRow(String contractId, String kind, String status, long expiresAt) {}
@@ -174,8 +170,7 @@ public final class ContractAndLuckyService {
       boolean mount = r.remaining() >= 1 ? r.u8() != 0 : vehicleHash != 0;
       return handleServantOp(db, characterId, op, vehicleHash, mount, nowEpoch);
     }
-    int targetSerial = r.remaining() >= 4 ? (int) r.u32() : 0;
-    return handleSpecialAttackOp(db, characterId, op, targetSerial, nowEpoch);
+    return new ActionResult(false, "unsupported", Map.of());
   }
 
   public static boolean createContract(Database db, long characterId, String contractId,
@@ -711,43 +706,6 @@ public final class ContractAndLuckyService {
       tx.commit();
       return new ActionResult(true, opcode == OP_SERVANT_RIDE_VEHICLE ? "vehicle" : "ride",
           Map.of("Mounted", mounted == 1, "VehicleHash", storedHash));
-    }
-  }
-
-  public static ActionResult handleSpecialAttackOp(
-      Database db, long characterId, int opcode, int targetSerial, long nowEpoch)
-      throws SQLException {
-    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
-      ensureSchema(conn);
-      exec(conn, "INSERT OR IGNORE INTO e2_special_attack_state(character_id,updated_at) VALUES(?,?)",
-          characterId, nowEpoch);
-      if (opcode == OP_SPECIAL_ACTIVATE) {
-        exec(conn, "UPDATE e2_special_attack_state SET active=1,updated_at=? WHERE character_id=?",
-            nowEpoch, characterId);
-      } else if (opcode == OP_SPECIAL_INACTIVATE) {
-        exec(conn, "UPDATE e2_special_attack_state SET active=0,target_serial=0,updated_at=? WHERE character_id=?",
-            nowEpoch, characterId);
-      } else {
-        exec(conn, "UPDATE e2_special_attack_state SET active=1,target_serial=?,trigger_count=trigger_count+1,"
-            + "updated_at=? WHERE character_id=?", targetSerial, nowEpoch, characterId);
-      }
-      ActionResult result = specialAttackState(conn, characterId);
-      tx.commit();
-      return result;
-    }
-  }
-
-  private static ActionResult specialAttackState(Connection conn, long characterId) throws SQLException {
-    String sql = "SELECT target_serial,trigger_count FROM e2_special_attack_state WHERE character_id=?";
-    try (PreparedStatement query = conn.prepareStatement(sql)) {
-      query.setLong(1, characterId);
-      try (ResultSet state = query.executeQuery()) {
-        if (!state.next()) {
-          throw new SQLException("Special attack state missing after update");
-        }
-        return new ActionResult(true, "ok",
-            Map.of("TargetSerial", state.getInt(1), "TriggerCount", state.getInt(2)));
-      }
     }
   }
 
