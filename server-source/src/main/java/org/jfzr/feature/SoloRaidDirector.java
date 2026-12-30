@@ -17,6 +17,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.temporal.WeekFields;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -138,12 +139,23 @@ public final class SoloRaidDirector {
     }
   }
 
+  public record RegionMetadata(
+      String regionId, int maxPhases, int maxMembers, int clearLimitSeconds, List<String> stageIds) {}
+
   private static final Map<Path, Map<String, Rule>> CACHE =
       new java.util.concurrent.ConcurrentHashMap<>();
 
   private static final Map<Path, Map<String, Integer>> REGION_PHASES_CACHE =
       new java.util.concurrent.ConcurrentHashMap<>();
 
+  private static final Map<Path, Map<String, RegionMetadata>> REGION_CACHE =
+      new java.util.concurrent.ConcurrentHashMap<>();
+
+  private static volatile Path defaultResourceRoot;
+
+  public static void setDefaultResourceRoot(Path root) {
+    defaultResourceRoot = root == null ? null : root.toAbsolutePath().normalize();
+  }
   public static Map<String, Rule> catalog(Path root) {
     return CACHE.computeIfAbsent(root.toAbsolutePath().normalize(), SoloRaidDirector::parse);
   }
@@ -156,6 +168,60 @@ public final class SoloRaidDirector {
         root.toAbsolutePath().normalize(), SoloRaidDirector::parseRegionMaxPhases);
   }
 
+  public static Map<String, RegionMetadata> regionCatalog(Path root) {
+    if (root == null) {
+      return Map.of();
+    }
+    Path normalized = root.toAbsolutePath().normalize();
+    return REGION_CACHE.computeIfAbsent(normalized, SoloRaidDirector::buildRegionCatalog);
+  }
+
+  public static RegionMetadata regionMetadata(Path root, String regionId) {
+    String normalized = normalizeRegionId(regionId);
+    if (normalized == null || root == null) {
+      return null;
+    }
+    return regionCatalog(root).get(normalized);
+  }
+
+  public static RegionMetadata resolveRegionMetadata(String regionId) {
+    String normalized = normalizeRegionId(regionId);
+    String safeRegion = normalized == null ? "RgRd01" : normalized;
+    Path root = defaultResourceRoot;
+    if (root != null) {
+      RegionMetadata configured = regionCatalog(root).get(safeRegion);
+      if (configured != null) {
+        return configured;
+      }
+    }
+    return new RegionMetadata(safeRegion, 3, 8, 1800, List.of());
+  }
+
+  private static Map<String, RegionMetadata> buildRegionCatalog(Path root) {
+    Map<String, Rule> stageRules = catalog(root);
+    if (stageRules.isEmpty()) {
+      return Map.of();
+    }
+    Map<String, Integer> maxPhases = new LinkedHashMap<>();
+    Map<String, Integer> maxMembers = new LinkedHashMap<>();
+    Map<String, Integer> clearLimits = new LinkedHashMap<>();
+    Map<String, List<String>> stagesByRegion = new LinkedHashMap<>();
+    for (var entry : stageRules.entrySet()) {
+      Rule rule = entry.getValue();
+      String region = rule.region();
+      maxPhases.merge(region, rule.step(), Math::max);
+      maxMembers.merge(region, rule.members(), Math::max);
+      clearLimits.merge(region, rule.seconds(), Math::max);
+      stagesByRegion.computeIfAbsent(region, ignored -> new ArrayList<>()).add(entry.getKey());
+    }
+    Map<String, RegionMetadata> result = new LinkedHashMap<>();
+    for (String region : stagesByRegion.keySet()) {
+      result.put(region, new RegionMetadata(
+          region, maxPhases.get(region), maxMembers.get(region),
+          clearLimits.get(region), List.copyOf(stagesByRegion.get(region))));
+    }
+    return Map.copyOf(result);
+  }
   private static String field(Element element, String name) {
     for (var node = element.getFirstChild(); node != null; node = node.getNextSibling()) {
       if (node instanceof Element currentElement && name.equals(currentElement.getTagName())) {
