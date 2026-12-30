@@ -5,12 +5,27 @@
 
 package org.jfzr.feature;
 
+import java.security.SecureRandom;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.QuestRulesDao;
 import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.w3c.dom.Element;
+import org.w3c.dom.NodeList;
 import static org.jfzr.feature.P12CombatStageService.OP_ADD_ACTION_COMMAND;
 import static org.jfzr.feature.P12CombatStageService.OP_AVAILABLE_START_STAGE;
 import static org.jfzr.feature.P12CombatStageService.OP_INTRUSION_NPC_POP;
@@ -42,6 +57,12 @@ import static org.jfzr.feature.P12WireDecoders.tryReadWideString;
 import static org.jfzr.feature.P12WireDecoders.tryReadWideStringAt;
 
 final class StageVisitRequests {
+  private static final Logger log = LoggerFactory.getLogger(StageVisitRequests.class);
+  private static final SecureRandom INTRUSION_RNG = new SecureRandom();
+  private static final String[] INTRUSION_CONFIG_TABLES = {"IntrusionInfo", "EventIntrusion"};
+
+  private record IntrusionRule(String npcId, String dropId, double probability) {}
+
   private StageVisitRequests() {}
 
   static boolean handleStageArenaAndRank(
@@ -281,12 +302,245 @@ final class StageVisitRequests {
       StageG12LifecycleBridge.closeWatchableRoom(stateDao, clientSession, characterId);
       return;
     }
-    if (opcode == OP_INTRUSION_NPC_POP
-        || opcode == OP_RENEW_NPC_SUMMON
-        || opcode == OP_RENEW_PRACTICE) {
+    if (opcode == OP_INTRUSION_NPC_POP) {
+      handleIntrusionNpcPop(stateDao, characterId, clientSession, packet, overrides);
+      return;
+    }
+    if (opcode == OP_RENEW_NPC_SUMMON) {
+      handleRenewNpcSummon(clientSession, overrides);
+      return;
+    }
+    if (opcode == OP_RENEW_PRACTICE) {
       stateDao.incrementProgressionLevel(
           characterId, "stage_event_" + Integer.toHexString(opcode), "OK", 1);
     }
+  }
+
+  private static void handleIntrusionNpcPop(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
+    if (stateDao == null
+        || stateDao.database() == null
+        || characterId <= 0
+        || !StageLobbyStateStore.isInCombatDungeon(clientSession)) {
+      overrides.put("Result", 1);
+      return;
+    }
+    String stageId = clientSession.currentStage().trim();
+    String requestedId = packet == null ? "" : tryReadWideString(packet.body()).trim();
+    IntrusionRule rule = loadIntrusionRule(stateDao, stageId, requestedId);
+    if (rule == null || rule.npcId().isBlank() || !Double.isFinite(rule.probability()) || rule.probability() <= 0.0) {
+      overrides.put("Result", 1);
+      return;
+    }
+    if (rule.probability() < 1.0 && INTRUSION_RNG.nextDouble() >= rule.probability()) {
+      overrides.put("Result", 1);
+      return;
+    }
+    String runKey = StageLobbyStateStore.resolveStageRunKey(clientSession);
+    boolean recorded = StageLobbyStateStore.recordRunIntrusion(
+        stateDao, characterId, runKey, stageId, rule.npcId(), rule.dropId());
+    overrides.put("Result", recorded ? 0 : 1);
+  }
+
+  private static void handleRenewNpcSummon(Session clientSession, Map<String, Object> overrides) {
+    if (!StageLobbyStateStore.isInCombatDungeon(clientSession)) {
+      overrides.put("ReviveActorIds", ContainerPayload.arrayOf(List.of(), 0));
+      return;
+    }
+    List<Integer> actorSerials = StageLobbyStateStore.collectAliveCombatSerials(clientSession);
+    if (actorSerials.isEmpty()) {
+      overrides.put("ReviveActorIds", ContainerPayload.arrayOf(List.of(), 0));
+      return;
+    }
+    List<byte[]> items = new ArrayList<>(actorSerials.size());
+    for (int actorSerial : actorSerials) {
+      items.add(new PacketWriter().u32(actorSerial).toByteArray());
+    }
+    overrides.put("ReviveActorIds", ContainerPayload.arrayOf(items, 0));
+  }
+
+  private static IntrusionRule loadIntrusionRule(
+      P12WaveStateDao stateDao, String stageId, String requestedId) {
+    try (Connection conn = stateDao.database().open()) {
+      for (String table : INTRUSION_CONFIG_TABLES) {
+        if (!StageLobbyStateStore.tableExists(conn, table)) {
+          continue;
+        }
+        IntrusionRule fromTable = queryIntrusionTable(conn, table, stageId, requestedId);
+        if (fromTable != null) {
+          return fromTable;
+        }
+      }
+      if (StageLobbyStateStore.tableExists(conn, "login_configuration_definition")) {
+        return queryLoginEventIntrusion(conn, requestedId);
+      }
+      return null;
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to load intrusion configuration for " + stageId, failure);
+    }
+  }
+
+  private static IntrusionRule queryIntrusionTable(
+      Connection conn, String table, String stageId, String requestedId) throws SQLException {
+    Set<String> cols = StageLobbyStateStore.tableColumns(conn, table);
+    String npcCol = firstColumn(cols, "npcid", "npc_id", "intrusionnpcid");
+    String probCol = firstColumn(cols, "probability", "ratevalue", "rate", "poprate", "triggerprobability");
+    if (npcCol.isEmpty() || probCol.isEmpty()) {
+      return null;
+    }
+    String dropCol = firstColumn(cols, "dropid", "droptableid", "itemdropid", "drop_id");
+    String stageCol = firstColumn(cols, "stageid", "stage_id");
+    String idCol = firstColumn(cols, "id", "eventintrusionid");
+    String dropExpr = dropCol.isEmpty() ? "''" : "COALESCE(" + dropCol + ", '')";
+    StringBuilder sql = new StringBuilder();
+    sql.append("SELECT ").append(npcCol).append(", ").append(dropExpr).append(", ").append(probCol)
+        .append(" FROM ").append(table).append(" WHERE 1=1");
+    List<String> params = new ArrayList<>();
+    if (!stageCol.isEmpty()) {
+      sql.append(" AND (").append(stageCol).append(" = ? OR COALESCE(").append(stageCol).append(", '') = '')");
+      params.add(stageId);
+    }
+    if (!requestedId.isEmpty() && !idCol.isEmpty()) {
+      sql.append(" AND ").append(idCol).append(" = ?");
+      params.add(requestedId);
+    }
+    sql.append(" LIMIT 1");
+    try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+      for (int i = 0; i < params.size(); i++) {
+        ps.setString(i + 1, params.get(i));
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        String npcId = rs.getString(1) == null ? "" : rs.getString(1).trim();
+        String dropId = rs.getString(2) == null ? "" : rs.getString(2).trim();
+        if (dropId.isEmpty()) {
+          dropId = lookupStageIntrusionDrop(conn, stageId, npcId);
+        }
+        return new IntrusionRule(npcId, dropId, rs.getDouble(3));
+      }
+    }
+  }
+
+  private static String lookupStageIntrusionDrop(Connection conn, String stageId, String npcId)
+      throws SQLException {
+    if (!StageLobbyStateStore.tableExists(conn, "IntrusionStageDropInfo")) {
+      return "";
+    }
+    Set<String> cols = StageLobbyStateStore.tableColumns(conn, "IntrusionStageDropInfo");
+    String dropCol = firstColumn(cols, "dropid", "droptableid", "itemdropid", "drop_id", "id");
+    String stageCol = firstColumn(cols, "stageid", "stage_id");
+    if (dropCol.isEmpty() || stageCol.isEmpty()) {
+      return "";
+    }
+    String sql = "SELECT " + dropCol + " FROM IntrusionStageDropInfo WHERE " + stageCol + " = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, stageId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next() || rs.getString(1) == null) {
+          return "";
+        }
+        return rs.getString(1).trim();
+      }
+    }
+  }
+
+  private static IntrusionRule queryLoginEventIntrusion(Connection conn, String requestedId)
+      throws SQLException {
+    String sql =
+        "SELECT definition_xml FROM login_configuration_definition "
+            + "WHERE definition_xml LIKE '%EventIntrusion%' ORDER BY ordinal";
+    try (PreparedStatement ps = conn.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        IntrusionRule parsed = parseEventIntrusionXml(rs.getString(1), requestedId);
+        if (parsed != null) {
+          return parsed;
+        }
+      }
+      return null;
+    }
+  }
+
+  private static IntrusionRule parseEventIntrusionXml(String xml, String requestedId) {
+    if (xml == null || xml.isBlank()) {
+      return null;
+    }
+    Element root;
+    try {
+      root = QuestRulesDao.documentText(xml).getDocumentElement();
+    } catch (Exception failure) {
+      log.warn("[intrusion] failed to parse EventIntrusion XML: {}", failure.getMessage());
+      return null;
+    }
+    NodeList infos = root.getElementsByTagName("EventIntrusionInfos");
+    for (int i = 0; i < infos.getLength(); i++) {
+      if (!(infos.item(i) instanceof Element container)) {
+        continue;
+      }
+      IntrusionRule rule = extractIntrusionFromContainer(container, requestedId);
+      if (rule != null) {
+        return rule;
+      }
+    }
+    return null;
+  }
+
+  private static IntrusionRule extractIntrusionFromContainer(Element container, String requestedId) {
+    String groupId = readXmlTagValue(container, "EventIntrusionId");
+    if (!requestedId.isEmpty() && !requestedId.equals(groupId)) {
+      return null;
+    }
+    double groupProb = parseDoubleOrZero(readXmlTagValue(container, "EventIntrusionGroupProbability"));
+    String npcId = readXmlTagValue(container, "NpcId");
+    if (npcId.isEmpty()) {
+      return null;
+    }
+    double rateValue = parseDoubleOrZero(readXmlTagValue(container, "RateValue"));
+    double effectiveProb = rateValue > 0.0 ? groupProb * rateValue : groupProb;
+    return new IntrusionRule(npcId, groupId, effectiveProb);
+  }
+
+  private static String readXmlTagValue(Element parent, String tagName) {
+    NodeList nodes = parent.getElementsByTagName(tagName);
+    for (int i = 0; i < nodes.getLength(); i++) {
+      if (!(nodes.item(i) instanceof Element elem)) {
+        continue;
+      }
+      String attr = elem.getAttribute("value");
+      if (attr != null && !attr.isBlank()) {
+        return attr.trim();
+      }
+      String text = elem.getTextContent();
+      if (text != null && !text.isBlank()) {
+        return text.trim();
+      }
+    }
+    return "";
+  }
+
+  private static double parseDoubleOrZero(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return 0.0;
+    }
+    try {
+      return Double.parseDouble(raw.trim());
+    } catch (NumberFormatException ignored) {
+      return 0.0;
+    }
+  }
+
+  private static String firstColumn(Set<String> cols, String... candidates) {
+    for (String candidate : candidates) {
+      if (cols.contains(candidate)) {
+        return candidate;
+      }
+    }
+    return "";
   }
 
   static Packet buildSectorEventPush(int eventHash, int state) {
