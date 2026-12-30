@@ -9,6 +9,7 @@ import static org.jfzr.feature.Phase9Auction.*;
 import static org.jfzr.feature.AuctionListingStore.ensureSchema;
 import java.sql.*;
 import java.util.*;
+import org.jfzr.economy.EnchantService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.AuctionEscrow;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -124,7 +125,13 @@ final class AuctionMarket {
     }
     if (!legacyMaterial) {
       ensureSchema(connection);
-      insertFullListing(connection, owner, currentEntry.tab(), request.i(2), n, price, 0L, duration, now);
+      long listingId =
+          insertFullListing(
+              connection, owner, currentEntry.tab(), request.i(2), n, price, 0L, duration, now);
+      long marketProductId = -FULL_LISTING_OFFSET - listingId;
+      long itemUid = one(connection, "SELECT item_uid FROM auction_listings WHERE listing_id=?", listingId);
+      long inventoryId = n == currentEntry.qty() ? currentEntry.row() : 0L;
+      EnchantService.bindMarketProductEnchants(connection, owner, marketProductId, inventoryId, itemUid);
       return 1;
     }
     deductLegacyRow(connection, currentEntry, n);
@@ -146,44 +153,66 @@ final class AuctionMarket {
         n, currentEntry.row(), owner, currentEntry.qty()) == 1);
   }
 
-  private List<Product> products(Connection connection, boolean mine) throws SQLException {
+  private PreparedStatement prepareMarketQuery(
+      Connection connection, boolean auctionEnabled, boolean mine) throws SQLException {
     String sql =
-        "WITH offers AS (SELECT -t.oid AS id,g.name AS seller,t.item,t.price,t.qty AS stock,t.expires"
-            + " FROM p9_trades t JOIN game_character g ON t.owner=g.id"
-            + " WHERE (?=1 AND t.owner=?) OR (?=0 AND t.expires>?)"
-            + " UNION ALL SELECT oid,'P9',item,price,stock,(epoch+1)*1800 FROM p9_market WHERE epoch=? AND ?=0)"
-            + " SELECT o.id,o.seller,o.item,o.price,o.stock,o.expires,coalesce(i.MarketCategory,''),coalesce(i.ItemLevel,0),i.Grade"
-            + " FROM offers o JOIN ItemInfo i ON i.rowid=(SELECT min(rowid) FROM ItemInfo WHERE Id=o.item)"
-            + " WHERE o.stock>0 ORDER BY o.id LIMIT 256";
-    var out = new ArrayList<Product>();
-    try (var statement = connection.prepareStatement(sql)) {
-      int own = mine ? 1 : 0;
+        auctionEnabled
+            ? "WITH offers AS (SELECT -t.oid AS id,g.name AS seller,t.item,t.price,t.qty AS stock,t.expires"
+                + " FROM p9_trades t JOIN game_character g ON t.owner=g.id"
+                + " WHERE (?=1 AND t.owner=?) OR (?=0 AND t.expires>?)"
+                + " UNION ALL SELECT oid,'P9',item,price,stock,(epoch+1)*1800 FROM p9_market WHERE epoch=? AND ?=0)"
+                + " SELECT o.id,o.seller,o.item,o.price,o.stock,o.expires,coalesce(i.MarketCategory,''),coalesce(i.ItemLevel,0),i.Grade"
+                + " FROM offers o JOIN ItemInfo i ON i.rowid=(SELECT min(rowid) FROM ItemInfo WHERE Id=o.item)"
+                + " WHERE o.stock>0 ORDER BY o.id LIMIT 256"
+            : "SELECT o.oid,'P9',o.item,o.price,o.stock,(o.epoch+1)*1800,"
+                + "coalesce(i.MarketCategory,''),coalesce(i.ItemLevel,0),i.Grade"
+                + " FROM p9_market o JOIN ItemInfo i ON i.rowid=(SELECT min(rowid) FROM ItemInfo WHERE Id=o.item)"
+                + " WHERE o.epoch=? AND ?=0 AND o.stock>0 ORDER BY o.oid LIMIT 256";
+    var statement = connection.prepareStatement(sql);
+    int own = mine ? 1 : 0;
+    if (auctionEnabled) {
       statement.setInt(1, own);
       statement.setLong(2, owner);
       statement.setInt(3, own);
       statement.setLong(4, now);
       statement.setLong(5, now / 1800);
       statement.setInt(6, own);
-      try (var currentRows = statement.executeQuery()) {
-        while (currentRows.next()) {
-          int grade =
-              List.of("LOW", "MIDDLE", "HIGH", "RARE", "LEGENDARY", "MYTH")
-                  .indexOf(Objects.toString(currentRows.getString(9), "LOW"));
-          out.add(
-              new Product(
-                  currentRows.getLong(1),
-                  currentRows.getString(2),
-                  currentRows.getString(7),
-                  currentRows.getString(3),
-                  currentRows.getInt(8),
-                  Math.max(0, grade),
-                  currentRows.getLong(4),
-                  currentRows.getInt(5),
-                  currentRows.getLong(6)));
-        }
+    } else {
+      statement.setLong(1, now / 1800);
+      statement.setInt(2, own);
+    }
+    return statement;
+  }
+
+  private List<Product> products(Connection connection, boolean mine) throws SQLException {
+    boolean auctionEnabled = isEnabled();
+    var out = new ArrayList<Product>();
+    try (var statement = prepareMarketQuery(connection, auctionEnabled, mine);
+        var currentRows = statement.executeQuery()) {
+      while (currentRows.next()) {
+        int grade =
+            List.of("LOW", "MIDDLE", "HIGH", "RARE", "LEGENDARY", "MYTH")
+                .indexOf(Objects.toString(currentRows.getString(9), "LOW"));
+        out.add(
+            new Product(
+                currentRows.getLong(1),
+                currentRows.getString(2),
+                currentRows.getString(7),
+                currentRows.getString(3),
+                currentRows.getInt(8),
+                Math.max(0, grade),
+                currentRows.getLong(4),
+                currentRows.getInt(5),
+                currentRows.getLong(6),
+                0,
+                0.0,
+                "",
+                Map.of()));
       }
     }
-    appendFullAuctionProducts(connection, mine, out);
+    if (auctionEnabled) {
+      appendFullAuctionProducts(connection, mine, out);
+    }
     return out;
   }
 
@@ -194,7 +223,8 @@ final class AuctionMarket {
     }
     String sql = "SELECT -" + FULL_LISTING_OFFSET + " - a.listing_id, COALESCE(g.name,''), a.category, a.item_id,"
         + " a.item_level, a.grade, CASE WHEN a.buyout_price>0 THEN a.buyout_price ELSE a.start_bid END,"
-        + " a.stack_count, a.expires_at FROM auction_listings a"
+        + " a.stack_count, a.expires_at, COALESCE(a.enhance_level,0), COALESCE(a.durability,0),"
+        + " COALESCE(a.option_choice,'') FROM auction_listings a"
         + " JOIN game_character g ON g.id=a.seller_id WHERE a.status='ACTIVE'"
         + " AND ((?=1 AND a.seller_id=?) OR (?=0 AND a.expires_at>?)) ORDER BY a.listing_id LIMIT 128";
     try (PreparedStatement stmt = conn.prepareStatement(sql)) {
@@ -205,11 +235,14 @@ final class AuctionMarket {
       stmt.setLong(4, now);
       try (ResultSet rows = stmt.executeQuery()) {
         while (rows.next()) {
+          long displayedId = rows.getLong(1);
           int grade = List.of("LOW", "MIDDLE", "HIGH", "RARE", "LEGENDARY", "MYTH")
               .indexOf(Objects.toString(rows.getString(6), "LOW"));
-          out.add(new Product(rows.getLong(1), rows.getString(2), rows.getString(3),
+          Map<Integer, String> enchants = EnchantService.loadMarketEnchantIds(conn, displayedId);
+          out.add(new Product(displayedId, rows.getString(2), rows.getString(3),
               rows.getString(4), rows.getInt(5), Math.max(0, grade),
-              rows.getLong(7), rows.getInt(8), rows.getLong(9)));
+              rows.getLong(7), rows.getInt(8), rows.getLong(9),
+              rows.getInt(10), rows.getDouble(11), rows.getString(12), enchants));
         }
       }
     }
@@ -235,12 +268,83 @@ final class AuctionMarket {
   private static boolean visible(Product inputProduct, Request request) {
     String term = request.text(8).trim().toLowerCase(Locale.ROOT);
     String key = inputProduct.item().toLowerCase(Locale.ROOT);
+    boolean termOk = term.isEmpty() || (request.i(11) != 0 ? key.contains(term) : term.equals(key));
     return (request.text(2).isEmpty() || inputProduct.category().startsWith(request.text(2)))
         && (request.i(3) <= 0 || inputProduct.grade() == request.i(3))
         && (request.i(4) <= 0 || inputProduct.level() >= request.i(4))
         && (request.i(5) <= 0 || inputProduct.level() <= request.i(5))
-        && (request.i(6) <= 0 && request.map(10).isEmpty())
-        && (term.isEmpty() || (request.i(11) != 0 ? key.contains(term) : term.equals(key)));
+        && (request.i(6) <= 0 || inputProduct.enhanceLevel() >= request.i(6))
+        && matchesOptionList(inputProduct, request.map(10))
+        && termOk;
+  }
+
+  private static boolean matchesOptionList(Product product, Map<String, Float> options) {
+    if (options == null || options.isEmpty()) {
+      return true;
+    }
+    List<String> tokens = parseOptionTokens(product.optionChoice());
+    for (Map.Entry<String, Float> entry : options.entrySet()) {
+      String needle = entry.getKey() == null ? "" : entry.getKey().trim();
+      if (needle.isEmpty()) {
+        continue;
+      }
+      float minVal = entry.getValue() == null ? 0f : entry.getValue();
+      if (!matchesOptionCriterion(tokens, product.enchants(), needle, minVal)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean matchesOptionCriterion(
+      List<String> tokens, Map<Integer, String> enchants, String needle, float minVal) {
+    for (String token : tokens) {
+      if (matchesOptionToken(token, needle, minVal)) {
+        return true;
+      }
+    }
+    for (String enchantId : enchants.values()) {
+      if (enchantId != null && enchantId.trim().equalsIgnoreCase(needle)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean matchesOptionToken(String token, String needle, float minVal) {
+    if (token.equalsIgnoreCase(needle)) {
+      return true;
+    }
+    int sep = Math.max(token.indexOf('='), token.indexOf(':'));
+    if (sep <= 0 || sep >= token.length() - 1) {
+      return false;
+    }
+    String keyPart = token.substring(0, sep).trim();
+    if (!keyPart.equalsIgnoreCase(needle)) {
+      return false;
+    }
+    String valPart = token.substring(sep + 1).trim();
+    try {
+      float parsed = Float.parseFloat(valPart);
+      return Float.isFinite(parsed) && parsed >= minVal;
+    } catch (NumberFormatException ignored) {
+      return minVal <= 0f;
+    }
+  }
+
+  private static List<String> parseOptionTokens(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return List.of();
+    }
+    String[] parts = raw.split("[|,;]");
+    var tokens = new ArrayList<String>(parts.length);
+    for (String part : parts) {
+      String trimmed = part.trim();
+      if (!trimmed.isEmpty()) {
+        tokens.add(trimmed);
+      }
+    }
+    return tokens;
   }
 
   private static View page(List<Product> list, int page, int size) {
@@ -250,9 +354,10 @@ final class AuctionMarket {
   }
 
   View lookup(Request request) throws Exception {
-    requireEnabled();
     int op = request.shape().opcode();
-    if (op != 0x3894) {
+    if (op == 0x3894) {
+      requireEnabled();
+    } else {
       game.market();
     }
 
