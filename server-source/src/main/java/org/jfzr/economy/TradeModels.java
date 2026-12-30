@@ -231,11 +231,44 @@ public final class TradeModels {
     }
   }
 
+  public static boolean mailHasHeldUid(Connection connection, long uid) throws SQLException {
+    return queryUidExists(
+        connection,
+        "mail_attachments",
+        "SELECT 1 FROM mail_attachments WHERE item_uid=? AND state='HELD' LIMIT 1",
+        uid);
+  }
+
   public static EscrowedItemSpec reallocateUidIfColliding(
       Connection connection, EscrowedItemSpec spec) throws SQLException {
     if (!inventoryHasUid(connection, spec.itemUid())) {
       return spec;
     }
+    return allocateAndRekeyUid(connection, spec);
+  }
+
+  public static EscrowedItemSpec resolveNonCollidingUid(
+      Connection connection, long escrowId, EscrowedItemSpec spec) throws SQLException {
+    EscrowedItemSpec resolved = reallocateUidIfColliding(connection, spec);
+    if (resolved.itemUid() == spec.itemUid()) {
+      return resolved;
+    }
+    return persistReallocatedEscrowUid(
+        connection, escrowId, spec.itemUid(), resolved, "inventory");
+  }
+
+  public static EscrowedItemSpec resolveNonCollidingUidForMail(
+      Connection connection, long escrowId, EscrowedItemSpec spec) throws SQLException {
+    if (!mailHasHeldUid(connection, spec.itemUid())) {
+      return spec;
+    }
+    EscrowedItemSpec resolved = allocateAndRekeyUid(connection, spec);
+    return persistReallocatedEscrowUid(
+        connection, escrowId, spec.itemUid(), resolved, "mail_attachments");
+  }
+
+  private static EscrowedItemSpec allocateAndRekeyUid(
+      Connection connection, EscrowedItemSpec spec) throws SQLException {
     long nextUid;
     do {
       nextUid = allocateSplitUid(connection);
@@ -247,12 +280,9 @@ public final class TradeModels {
         spec.tab(), spec.originSlot());
   }
 
-  public static EscrowedItemSpec resolveNonCollidingUid(
-      Connection connection, long escrowId, EscrowedItemSpec spec) throws SQLException {
-    EscrowedItemSpec resolved = reallocateUidIfColliding(connection, spec);
-    if (resolved.itemUid() == spec.itemUid()) {
-      return resolved;
-    }
+  private static EscrowedItemSpec persistReallocatedEscrowUid(
+      Connection connection, long escrowId, long oldUid, EscrowedItemSpec resolved, String reason)
+      throws SQLException {
     int updated =
         EconomyTransaction.change(
             connection,
@@ -262,8 +292,8 @@ public final class TradeModels {
       throw new IllegalStateException("Failed to reallocate colliding escrow UID: " + escrowId);
     }
     log.warn(
-        "Reallocated colliding trade escrow UID: escrowId={} oldUid={} newUid={}",
-        escrowId, spec.itemUid(), resolved.itemUid());
+        "Reallocated colliding trade escrow UID: escrowId={} oldUid={} newUid={} conflict={}",
+        escrowId, oldUid, resolved.itemUid(), reason);
     return resolved;
   }
 
@@ -273,11 +303,7 @@ public final class TradeModels {
             "trade_escrow_items",
             "SELECT 1 FROM trade_escrow_items WHERE item_uid=? AND state='HELD' LIMIT 1",
             uid)
-        || queryUidExists(
-            connection,
-            "mail_attachments",
-            "SELECT 1 FROM mail_attachments WHERE item_uid=? AND state='HELD' LIMIT 1",
-            uid)
+        || mailHasHeldUid(connection, uid)
         || queryUidExists(
             connection,
             "auction_listings",
