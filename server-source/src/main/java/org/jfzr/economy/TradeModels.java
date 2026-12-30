@@ -25,6 +25,7 @@ import org.slf4j.LoggerFactory;
 
 public final class TradeModels {
   private static final Logger log = LoggerFactory.getLogger(TradeModels.class);
+  public static final String REJECT_MODIFIED_BOE_PROP = "jfzr.trade.rejectModifiedBoe";
   private static final Set<String> TRADABLE_BINDS = Set.of("NONE", "BIND_ON_EQUIP");
   private static final long SPLIT_UID_BASE = 0x5000000000000001L;
   private static final int BUSY_RETRY_LIMIT = 25;
@@ -115,7 +116,11 @@ public final class TradeModels {
   private TradeModels() {}
 
   public static boolean isTradable(String bindType, String inventoryTab) {
-    if (inventoryTab == null || inventoryTab.isBlank()) {
+    return isTradable(bindType, inventoryTab, false);
+  }
+
+  public static boolean isTradable(String bindType, String inventoryTab, boolean instanceBound) {
+    if (instanceBound || inventoryTab == null || inventoryTab.isBlank()) {
       return false;
     }
     String tab = inventoryTab.trim().toUpperCase(Locale.ROOT);
@@ -126,6 +131,17 @@ public final class TradeModels {
       return false;
     }
     return TRADABLE_BINDS.contains(bindType.trim().toUpperCase(Locale.ROOT));
+  }
+
+  public static boolean isInstanceBoundForTrade(
+      String bindType, int isBoundFlag, int enhanceLevel) {
+    if (isBoundFlag != 0) {
+      return true;
+    }
+    return enhanceLevel > 0
+        && bindType != null
+        && "BIND_ON_EQUIP".equalsIgnoreCase(bindType.trim())
+        && "true".equalsIgnoreCase(System.getProperty(REJECT_MODIFIED_BOE_PROP));
   }
 
   public static long canonicalUid(long rowId, long itemSerial, long itemSerialHi) {
@@ -426,12 +442,15 @@ public final class TradeModels {
     if (ownerId <= 0 || tab < 0 || slotIndex < 0 || count <= 0) {
       throw new IllegalArgumentException("Invalid escrow item coordinates");
     }
+    boolean hasIsBound = columnExists(connection, "character_inventory", "is_bound");
+    String isBoundCol = hasIsBound ? "COALESCE(v.is_bound,0)" : "0";
     String sql =
         "SELECT v.id,v.item_serial,COALESCE(v.item_serial_hi,0),v.item_id,v.item_row_id,"
             + "COALESCE(v.grade,'LOW'),COALESCE(v.durability,0),v.stack_count,"
             + "COALESCE(v.enhance_level,0),v.option_choice,v.tab,v.slot_index,"
-            + "v.expire_time,i.BindType,i.InventoryTab "
-            + "FROM character_inventory v "
+            + "v.expire_time,i.BindType,i.InventoryTab,"
+            + isBoundCol
+            + " FROM character_inventory v "
             + "JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id "
             + "WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0 LIMIT 2";
     InventoryRow row = querySingleInventoryRow(connection, sql, ownerId, tab, slotIndex);
@@ -439,7 +458,8 @@ public final class TradeModels {
     if (expectedUid > 0L && expectedUid != uid) {
       throw new IllegalArgumentException("Forged or mismatched item UID");
     }
-    if (row.expireTime() != null || !isTradable(row.bindType(), row.inventoryTab())) {
+    boolean instanceBound = isInstanceBoundForTrade(row.bindType(), row.isBound(), row.enhance());
+    if (row.expireTime() != null || !isTradable(row.bindType(), row.inventoryTab(), instanceBound)) {
       throw new IllegalArgumentException("Bound or non-tradable item");
     }
     if (count > row.held()) {
@@ -458,7 +478,7 @@ public final class TradeModels {
   private record InventoryRow(
       long rowId, long serial, long serialHi, String itemId, long itemRowId, String grade,
       double durability, int held, int enhance, String opt, int tab, int slot,
-      String expireTime, String bindType, String inventoryTab) {}
+      String expireTime, String bindType, String inventoryTab, int isBound) {}
 
   private static InventoryRow querySingleInventoryRow(
       Connection connection, String sql, long ownerId, int tab, int slotIndex) throws SQLException {
@@ -474,7 +494,7 @@ public final class TradeModels {
             rows.getLong(1), rows.getLong(2), rows.getLong(3), rows.getString(4),
             rows.getLong(5), rows.getString(6), rows.getDouble(7), rows.getInt(8),
             rows.getInt(9), rows.getString(10), rows.getInt(11), rows.getInt(12),
-            rows.getString(13), rows.getString(14), rows.getString(15));
+            rows.getString(13), rows.getString(14), rows.getString(15), rows.getInt(16));
         if (rows.next()) {
           throw new IllegalArgumentException("Ambiguous inventory slot");
         }

@@ -104,6 +104,7 @@ public final class PhaseDEconomyRegression {
       testCrossChannelUidCollisionSnapshotRekey();
       testEscrowExtendedMetadataRoundTrip();
       testWalletCapCurrencyRefundFallback();
+      testTradeInstanceBoundGuardAndModifiedBoeSwitch();
     }
     testVanillaMailProtocolLoop();
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
@@ -2594,6 +2595,153 @@ public final class PhaseDEconomyRegression {
   private static boolean tableExists(Database db, String table) throws Exception {
     try (Connection conn = db.open()) {
       return TradeModels.tableExists(conn, table);
+    }
+  }
+
+  private static void expectIllegalArgMessage(
+      ThrowingRunnable task, String expectedMessage, String label) {
+    try {
+      task.run();
+    } catch (IllegalArgumentException ex) {
+      check(expectedMessage.equals(ex.getMessage()),
+          label + " message=" + ex.getMessage());
+      return;
+    } catch (Exception other) {
+      throw new AssertionError("UNEXPECTED EXCEPTION for " + label + ": " + other, other);
+    }
+    throw new AssertionError("EXPECTED IllegalArgumentException: " + label);
+  }
+
+  private static P12StockSaveBridge.Outcome commitSingleStockTrade(
+      P12WaveStateDao dao, String tradeId, long uid, long goldA, long goldB) {
+    var before = new P12SocialService.TradeEscrowState(
+        tradeId, 1, 2, "Bob", goldA, 0, goldB, 0, Set.of(uid), Set.of(), "LOCKED");
+    var after = new P12SocialService.TradeEscrowState(
+        tradeId, 1, 2, "Bob", goldB, 0, goldA, 0, Set.of(), Set.of(uid), "COMMITTED");
+    dao.upsertTradeEscrow(tradeId, 1, 2, goldA, goldB, 0, 0, String.valueOf(uid), "", "LOCKED");
+    return P12StockSaveBridge.commitBilateralTradeAtomic(dao, before, after, "", String.valueOf(uid));
+  }
+
+  private static void testTradeInstanceBoundGuardAndModifiedBoeSwitch() throws Exception {
+    check(TradeModels.isTradable("BIND_ON_EQUIP", "EQUIPMENT_TAB"),
+        "2-arg isTradable preserves BIND_ON_EQUIP compatibility");
+    check(!TradeModels.isTradable("BIND_ON_EQUIP", "EQUIPMENT_TAB", true),
+        "3-arg isTradable rejects instanceBound=true");
+    check(!TradeModels.isTradable("NONE", "EQUIPMENT_TAB", true),
+        "3-arg isTradable rejects NONE when instanceBound=true");
+    testTradeInstanceBoundColumnGuard();
+    testTradeRejectModifiedBoeSwitchWithoutColumn();
+  }
+
+  private static void testTradeInstanceBoundColumnGuard() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-trade-instance-bound-");
+    try (Database db = new Database(dir.resolve("bound.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initSchema(db);
+        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        exec(db, "ALTER TABLE character_inventory ADD COLUMN is_bound INTEGER NOT NULL DEFAULT 0");
+        exec(db, "INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MarketCategory,ItemLevel,Grade,MaxStackCount) "
+            + "VALUES (17,'Boe_Blade_01','BIND_ON_EQUIP','EQUIPMENT_TAB','010101',60,'RARE',1)");
+        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+            + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,is_bound) VALUES "
+            + "(1,301,10,3001,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,0,0),"
+            + "(1,302,11,3002,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,0,1),"
+            + "(1,303,12,3003,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0,0,1),"
+            + "(1,304,13,3004,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,0,0)");
+        var svc = new TradeTransactionService(db, java.time.Clock.systemUTC(), 0L);
+        String tid = svc.beginOpenTrade(1L, 2L, "Bob").tradeId();
+        expectIllegalArgMessage(
+            () -> svc.putItem(1L, tid, 0, 11, 1, 3002L),
+            "Bound or non-tradable item",
+            "putItem rejects is_bound=1 BOE");
+        expectIllegalArgMessage(
+            () -> svc.putItem(1L, tid, 0, 12, 1, 3003L),
+            "Bound or non-tradable item",
+            "putItem rejects is_bound=1 NONE");
+        var esc = svc.putItem(1L, tid, 0, 10, 1, 3001L);
+        check(esc.itemUid() == 3001L, "putItem allows is_bound=0 BOE");
+        svc.firstConfirm(1L, tid);
+        var settled = svc.secondConfirmAndSettle(2L, tid);
+        check("COMMITTED".equals(settled.status()) && settled.itemsMovedToPartner() == 1,
+            "is_bound=0 BOE settles in TradeTransactionService");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=3001") == 2L,
+            "3001 moved to Bob");
+
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        long g1 = gold(db, 1L);
+        long g2 = gold(db, 2L);
+        check(commitSingleStockTrade(dao, "bound-boe-reject", 3002L, 100L, 50L)
+            == P12StockSaveBridge.Outcome.REJECTED,
+            "StockTradeSettlement rejects is_bound=1 BOE");
+        check(commitSingleStockTrade(dao, "bound-none-reject", 3003L, 100L, 50L)
+            == P12StockSaveBridge.Outcome.REJECTED,
+            "StockTradeSettlement rejects is_bound=1 NONE");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=3002") == 1L
+            && scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=3003") == 1L,
+            "rejected bound items keep original owner");
+        check(gold(db, 1L) == g1 && gold(db, 2L) == g2, "rejected bound trades preserve balances");
+        check(commitSingleStockTrade(dao, "unbound-boe-commit", 3004L, 100L, 50L)
+            == P12StockSaveBridge.Outcome.COMMITTED,
+            "StockTradeSettlement commits is_bound=0 BOE");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=3004") == 2L,
+            "3004 moved to Bob in StockTradeSettlement");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void testTradeRejectModifiedBoeSwitchWithoutColumn() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-trade-modified-boe-");
+    try (Database db = new Database(dir.resolve("modified-boe.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initSchema(db);
+        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        exec(db, "INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MarketCategory,ItemLevel,Grade,MaxStackCount) "
+            + "VALUES (17,'Boe_Blade_01','BIND_ON_EQUIP','EQUIPMENT_TAB','010101',60,'RARE',1)");
+        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+            + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES "
+            + "(1,401,10,4001,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,5),"
+            + "(1,402,11,4002,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,0),"
+            + "(1,403,12,4003,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0,5),"
+            + "(1,404,13,4004,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,5)");
+        var svc = new TradeTransactionService(db, java.time.Clock.systemUTC(), 0L);
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        long g1 = gold(db, 1L);
+        long g2 = gold(db, 2L);
+        System.setProperty(TradeModels.REJECT_MODIFIED_BOE_PROP, "true");
+        try {
+          String tid = svc.beginOpenTrade(1L, 2L, "Bob").tradeId();
+          expectIllegalArgMessage(
+              () -> svc.putItem(1L, tid, 0, 10, 1, 4001L),
+              "Bound or non-tradable item",
+              "rejectModifiedBoe=true blocks enhanced BOE in putItem");
+          check(commitSingleStockTrade(dao, "mod-boe-reject", 4001L, 100L, 50L)
+              == P12StockSaveBridge.Outcome.REJECTED,
+              "rejectModifiedBoe=true blocks enhanced BOE in StockTradeSettlement");
+          check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=4001") == 1L
+              && gold(db, 1L) == g1 && gold(db, 2L) == g2,
+              "blocked enhanced BOE preserves owner and balances");
+          check(svc.putItem(1L, tid, 0, 11, 1, 4002L).itemUid() == 4002L,
+              "rejectModifiedBoe=true still allows unenhanced BOE");
+          check(svc.putItem(1L, tid, 0, 12, 1, 4003L).itemUid() == 4003L,
+              "rejectModifiedBoe=true still allows enhanced NONE");
+          svc.cancelTrade(1L, tid);
+        } finally {
+          System.clearProperty(TradeModels.REJECT_MODIFIED_BOE_PROP);
+        }
+        String tidAfter = svc.beginOpenTrade(1L, 2L, "Bob").tradeId();
+        check(svc.putItem(1L, tidAfter, 0, 10, 1, 4001L).itemUid() == 4001L,
+            "clearing rejectModifiedBoe allows enhanced BOE in putItem");
+        svc.firstConfirm(1L, tidAfter);
+        check("COMMITTED".equals(svc.secondConfirmAndSettle(2L, tidAfter).status()),
+            "clearing rejectModifiedBoe settles enhanced BOE");
+        check(commitSingleStockTrade(dao, "mod-boe-allow", 4004L, 100L, 50L)
+            == P12StockSaveBridge.Outcome.COMMITTED,
+            "clearing rejectModifiedBoe allows enhanced BOE in StockTradeSettlement");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
     }
   }
 }
