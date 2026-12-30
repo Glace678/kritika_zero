@@ -300,7 +300,8 @@ public final class P12PuzzleEventService {
   private static UseOutcome executeUseInTx(
       Connection connection, int characterId, UseRequest request) throws SQLException {
     long nowMillis = P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis());
-    if (!P12EventConfigStore.isEventActiveInTx(connection, request.eventId(), nowMillis)) {
+    if (!P12EventConfigStore.isEventActiveInTx(
+        connection, eventConfigKey(request.eventId()), nowMillis)) {
       throw new BusinessRejectionException("inactive puzzle event: " + request.eventId());
     }
     BoardState current = loadSingleBoardInTx(connection, characterId, request);

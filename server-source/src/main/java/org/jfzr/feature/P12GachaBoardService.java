@@ -269,7 +269,7 @@ public final class P12GachaBoardService {
 
   private static void requireActiveEventInTx(
       Connection conn, String eventId, long nowMillis, int[] rejection) throws SQLException {
-    if (!P12EventConfigStore.isEventActiveInTx(conn, eventId, nowMillis)) {
+    if (!P12EventConfigStore.isEventActiveInTx(conn, eventConfigKey(eventId), nowMillis)) {
       rejection[0] = ERR_INVALID_REQUEST;
       throw new BusinessRejectionException("inactive gacha event: " + eventId);
     }
