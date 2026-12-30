@@ -26,6 +26,9 @@ import org.jfzr.session.Session;
 public final class StageLobbyStateStore {
   public static final int MAX_CHAOS_DIFFICULTY = 10;
   public static final long MAX_VALID_VILLAGE_DPS = 10_000_000_000L;
+  public static final long MAX_ONLINE_VILLAGE_DPS_DELTA = 100_000_000L;
+  public static final String KEY_VILLAGE_DPS_PEAK = "village_dps_peak";
+  public static final String KEY_VILLAGE_DPS_SESSION = "village_dps_session";
   private static final SecureRandom DICE_RNG = new SecureRandom();
 
   private static final String[] SCHEMA_DDL = {
@@ -328,13 +331,24 @@ public final class StageLobbyStateStore {
       overrides.put("Value", existingPeak);
       return;
     }
+    if (reported == 0L) {
+      resetVillageDpsSession(dao, characterId);
+      overrides.put("Value", 0L);
+      return;
+    }
+    if (isOnlineSession(clientSession)) {
+      long existingSession = loadCurrentVillageDps(dao, characterId);
+      if (reported - existingSession > MAX_ONLINE_VILLAGE_DPS_DELTA) {
+        overrides.put("Value", existingPeak);
+        return;
+      }
+    }
+    persistVillageDpsKey(dao, characterId, KEY_VILLAGE_DPS_SESSION, reported);
     long newPeak = Math.max(existingPeak, reported);
-    peakCache.put(characterId, newPeak);
-    dao.upsertProgressionState(
-        characterId,
-        "village_dps_peak",
-        Long.toString(newPeak),
-        (int) Math.min(Integer.MAX_VALUE, newPeak));
+    if (peakCache != null) {
+      peakCache.put(characterId, newPeak);
+    }
+    persistVillageDpsKey(dao, characterId, KEY_VILLAGE_DPS_PEAK, newPeak);
     overrides.put("Value", reported);
   }
 
@@ -343,15 +357,54 @@ public final class StageLobbyStateStore {
     if (characterId <= 0) {
       return 0L;
     }
-    long persisted = 0L;
-    if (dao != null) {
-      String raw = dao.loadProgressionValue(characterId, "village_dps_peak", "0");
-      persisted = parseNonNegativeLong(raw);
-    }
-    if (persisted > 0L) {
-      peakCache.merge(characterId, persisted, Math::max);
+    long persisted = loadVillageDpsKey(dao, characterId, KEY_VILLAGE_DPS_PEAK);
+    if (peakCache != null) {
+      if (persisted > 0L) {
+        peakCache.put(characterId, persisted);
+      } else {
+        peakCache.remove(characterId);
+      }
     }
     return persisted;
+  }
+
+  public static long loadCurrentVillageDps(P12WaveStateDao dao, int characterId) {
+    if (characterId <= 0) {
+      return 0L;
+    }
+    return loadVillageDpsKey(dao, characterId, KEY_VILLAGE_DPS_SESSION);
+  }
+
+  public static void resetVillageDpsSession(P12WaveStateDao dao, int characterId) {
+    if (dao == null || characterId <= 0) {
+      return;
+    }
+    persistVillageDpsKey(dao, characterId, KEY_VILLAGE_DPS_SESSION, 0L);
+  }
+
+  public static void resetVillageDpsAll(P12WaveStateDao dao, int characterId) {
+    if (dao == null || characterId <= 0) {
+      return;
+    }
+    persistVillageDpsKey(dao, characterId, KEY_VILLAGE_DPS_SESSION, 0L);
+    persistVillageDpsKey(dao, characterId, KEY_VILLAGE_DPS_PEAK, 0L);
+  }
+
+  private static long loadVillageDpsKey(P12WaveStateDao dao, int characterId, String key) {
+    if (dao == null) {
+      return 0L;
+    }
+    return parseNonNegativeLong(dao.loadProgressionValue(characterId, key, "0"));
+  }
+
+  private static void persistVillageDpsKey(
+      P12WaveStateDao dao, int characterId, String key, long value) {
+    dao.upsertProgressionState(
+        characterId, key, Long.toString(value), (int) Math.min(Integer.MAX_VALUE, value));
+  }
+
+  private static boolean isOnlineSession(Session session) {
+    return session != null && session.channel() != null;
   }
 
   public static boolean isValidStageDifficulty(int difficulty) {
@@ -483,11 +536,29 @@ public final class StageLobbyStateStore {
     if (stage == null || stage.isBlank()) {
       return false;
     }
-    String lower = stage.trim().toLowerCase(Locale.ROOT);
-    if (lower.contains("stage") || lower.contains("dungeon")) {
+    String trimmed = stage.trim();
+    if (!isValidStageId(trimmed)) {
+      return false;
+    }
+    String lower = trimmed.toLowerCase(Locale.ROOT);
+    if (hasNonTownStageKeyword(lower)) {
       return false;
     }
     return lower.contains("village") || lower.contains("town") || lower.contains("lobby");
+  }
+
+  private static boolean hasNonTownStageKeyword(String lowerStage) {
+    return lowerStage.contains("stage")
+        || lowerStage.contains("dungeon")
+        || lowerStage.contains("arena")
+        || lowerStage.contains("raid")
+        || lowerStage.contains("wave")
+        || lowerStage.contains("boss")
+        || lowerStage.contains("pvp")
+        || lowerStage.contains("tower")
+        || lowerStage.contains("chaos")
+        || lowerStage.contains("event")
+        || lowerStage.contains("sector");
   }
 
   private static boolean isInCombatDungeon(Session session) {

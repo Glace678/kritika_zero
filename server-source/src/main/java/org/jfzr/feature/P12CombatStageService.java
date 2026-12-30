@@ -5,13 +5,15 @@
 
 package org.jfzr.feature;
 
+import java.lang.ref.WeakReference;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -77,17 +79,82 @@ public final class P12CombatStageService {
   public static final String GM_ACCOUNTS_PROP = "jfzr.gm.accounts";
   private static final Logger log = LoggerFactory.getLogger(P12CombatStageService.class);
 
-  private static final ConcurrentHashMap<Integer, Long> VILLAGE_DPS_PEAK =
-      new ConcurrentHashMap<>();
+  private static final Map<Database, ConcurrentHashMap<Integer, Long>> VILLAGE_DPS_PEAK_BY_DB =
+      new WeakHashMap<>();
+  private static volatile WeakReference<Database> lastActiveVillageDpsDb =
+      new WeakReference<>(null);
 
   private P12CombatStageService() {}
 
   public static long peakVillageDps(int characterId) {
-    return VILLAGE_DPS_PEAK.getOrDefault(characterId, 0L);
+    if (characterId <= 0) {
+      return 0L;
+    }
+    Database activeDb = lastActiveVillageDpsDb.get();
+    if (activeDb == null) {
+      return 0L;
+    }
+    ConcurrentHashMap<Integer, Long> cache;
+    synchronized (VILLAGE_DPS_PEAK_BY_DB) {
+      cache = VILLAGE_DPS_PEAK_BY_DB.get(activeDb);
+    }
+    return cache == null ? 0L : cache.getOrDefault(characterId, 0L);
   }
 
   public static long peakVillageDps(P12WaveStateDao stateDao, int characterId) {
-    return StageLobbyStateStore.loadPersistedVillageDps(stateDao, characterId, VILLAGE_DPS_PEAK);
+    return StageLobbyStateStore.loadPersistedVillageDps(
+        stateDao, characterId, villageDpsCacheFor(stateDao));
+  }
+
+  public static long currentVillageDps(P12WaveStateDao stateDao, int characterId) {
+    return StageLobbyStateStore.loadCurrentVillageDps(stateDao, characterId);
+  }
+
+  public static void resetVillageDpsSession(P12WaveStateDao stateDao, int characterId) {
+    StageLobbyStateStore.resetVillageDpsSession(stateDao, characterId);
+  }
+
+  public static void resetVillageDpsPeak(P12WaveStateDao stateDao, int characterId) {
+    if (characterId <= 0) {
+      return;
+    }
+    ConcurrentHashMap<Integer, Long> cache = villageDpsCacheFor(stateDao);
+    if (cache != null) {
+      cache.remove(characterId);
+    }
+    StageLobbyStateStore.resetVillageDpsAll(stateDao, characterId);
+  }
+
+  public static void resetVillageDpsPeak(Database database) {
+    if (database == null) {
+      return;
+    }
+    synchronized (VILLAGE_DPS_PEAK_BY_DB) {
+      VILLAGE_DPS_PEAK_BY_DB.remove(database);
+      if (lastActiveVillageDpsDb.get() == database) {
+        lastActiveVillageDpsDb = new WeakReference<>(null);
+      }
+    }
+  }
+
+  public static void resetVillageDpsPeak() {
+    synchronized (VILLAGE_DPS_PEAK_BY_DB) {
+      VILLAGE_DPS_PEAK_BY_DB.clear();
+      lastActiveVillageDpsDb = new WeakReference<>(null);
+    }
+  }
+
+  private static ConcurrentHashMap<Integer, Long> villageDpsCacheFor(P12WaveStateDao stateDao) {
+    if (stateDao == null || stateDao.database() == null) {
+      return null;
+    }
+    Database db = stateDao.database();
+    synchronized (VILLAGE_DPS_PEAK_BY_DB) {
+      ConcurrentHashMap<Integer, Long> cache =
+          VILLAGE_DPS_PEAK_BY_DB.computeIfAbsent(db, ignored -> new ConcurrentHashMap<>());
+      lastActiveVillageDpsDb = new WeakReference<>(db);
+      return cache;
+    }
   }
 
   public static void handleWave1(
@@ -322,7 +389,7 @@ public final class P12CombatStageService {
     int opcode = packet.opcode();
     if (opcode == OP_CHANGE_VILLAGE_DPS) {
       StageLobbyStateStore.handleChangeVillageDps(
-          stateDao, characterId, clientSession, packet, VILLAGE_DPS_PEAK, overrides);
+          stateDao, characterId, clientSession, packet, villageDpsCacheFor(stateDao), overrides);
       return;
     }
     if (opcode == OP_APPLY_PRACTICE_STATUS) {
