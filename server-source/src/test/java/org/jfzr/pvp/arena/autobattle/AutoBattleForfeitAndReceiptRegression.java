@@ -385,6 +385,7 @@ public final class AutoBattleForfeitAndReceiptRegression {
         applyOk(dao, guest, POSITIONED, EMPTY);
         applyOk(dao, owner, OP_AUTOBATTLE_BATTLE_COUNTDOWN_ENDED, EMPTY);
         applyOk(dao, owner, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
+        applyOk(dao, guest, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
         check("2".equals(scalar(db, "SELECT round_no FROM p14_auto_room LIMIT 1")),
             "StartNextRound must increment round_no to 2");
 
