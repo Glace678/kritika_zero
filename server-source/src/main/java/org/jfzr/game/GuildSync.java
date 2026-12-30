@@ -104,7 +104,10 @@ public final class GuildSync {
         "Xp",
         progress.xp(),
         "Dia",
-        0L,
+        inputGuild == null
+            ? 0L
+            : org.jfzr.pvp.GuildExpeditionService.readTreasuryBalance(
+                gameContext.database(), inputGuild.oid()),
         "SkillExpirationTime",
         0L,
         "IsNoviceGuild",
@@ -124,7 +127,10 @@ public final class GuildSync {
             "WeeklyDonateWarPointTime",
             0L),
         "GuildManagementAuthorityList",
-        List.of(),
+        inputGuild == null
+            ? List.of()
+            : org.jfzr.pvp.GuildExpeditionService.readAuthoritySnapshotList(
+                gameContext.database(), inputGuild.oid()),
         "Buffs",
         List.of(),
         "HasSiegeZones",
@@ -140,7 +146,12 @@ public final class GuildSync {
   }
 
   public static Map<String, Object> member(GameContext context, GuildDao.Member member) {
-    return GuildMemberProjection.fields(context, member);
+    Map<String, Object> fields = GuildMemberProjection.fields(context, member);
+    fields.put(
+        "ReceivedDia",
+        org.jfzr.pvp.GuildExpeditionService.readMemberReceivedDia(
+            context.database(), member.guild(), member.character()));
+    return fields;
   }
 
   public static Packet info(GameContext gameContext, Session clientSession) {
