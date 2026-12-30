@@ -50,6 +50,9 @@ public final class P12TownConvenienceService {
   public static final String EXP_SUPPORT_SYNC_PUSH_KEY = P12TownParcelSupportService.EXP_SUPPORT_SYNC_PUSH_KEY;
   public static final int DEFAULT_CAPACITY = P12TownAvatarQuickSlotService.DEFAULT_CAPACITY;
   public static final int MAX_CAPACITY = P12TownAvatarQuickSlotService.MAX_CAPACITY;
+  public static final String RENAME_TICKET_BIND = P12TownRenameGivenNameService.RENAME_TICKET_BIND;
+  public static final String RENAME_TICKET_UNBIND = P12TownRenameGivenNameService.RENAME_TICKET_UNBIND;
+  public static final String EQUIP_GIVEN_NAME_TABLE = P12TownRenameGivenNameService.EQUIP_GIVEN_NAME_TABLE;
   private static final int MAX_SELL_BATCH = 256;
 
   private P12TownConvenienceService() {}
@@ -143,6 +146,29 @@ public final class P12TownConvenienceService {
       Map<String, Object> overrides) {
     P12TownAvatarQuickSlotService.handleEquipAvatarQuickSlot(
         stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  public static void handleCharacterRename(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownRenameGivenNameService.handleCharacterRename(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  public static void handleChangeEquipGivenName(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownRenameGivenNameService.handleChangeEquipGivenName(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  public static Map<Long, String> loadEquipGivenNames(Connection connection, long characterId)
+      throws SQLException {
+    return P12TownRenameGivenNameService.loadEquipGivenNames(connection, characterId);
+  }
+
+  public static void ensureEquipGivenNameSchema(P12WaveStateDao stateDao) {
+    P12TownRenameGivenNameService.ensureEquipGivenNameSchema(stateDao);
   }
 
   public static StockActionResult sellInventoryItemsAtomic(
