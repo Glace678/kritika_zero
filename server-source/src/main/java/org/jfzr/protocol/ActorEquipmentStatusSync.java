@@ -6,13 +6,10 @@
 
 package org.jfzr.protocol;
 
-import java.net.InetSocketAddress;
-import java.net.SocketAddress;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.TreeMap;
 import org.jfzr.data.dao.CharacterDao;
-import org.jfzr.feature.WearSync;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.PlayerStatusCalculator;
 import org.jfzr.game.WornOptionAudit;
@@ -22,6 +19,7 @@ import org.slf4j.LoggerFactory;
 
 public final class ActorEquipmentStatusSync {
   private static final Logger log = LoggerFactory.getLogger(ActorEquipmentStatusSync.class);
+  public static final String WORN_OPTION_AUDIT_PROP = "jfzr.zenith.wornOptionAudit";
 
   private ActorEquipmentStatusSync() {}
 
@@ -71,6 +69,8 @@ public final class ActorEquipmentStatusSync {
       sortedLookup.putIfAbsent(text, 0.0);
     }
 
+    auditWornOptionsBeforePublish(gameContext, clientSession, result);
+
     Map lookup = clientSession.actorStatusValues();
     clientSession.actorStatusValues(Map.copyOf(sortedLookup));
 
@@ -84,7 +84,6 @@ public final class ActorEquipmentStatusSync {
     }
 
     clientSession.actorStatusPublishedRevision(result.revision());
-    reportWornOptions(gameContext, clientSession, result);
     Double maxHp = (Double) sortedLookup.get("MaxHp");
     if (maxHp != null && Double.isFinite(maxHp) && maxHp > 0.0) {
       boolean refillMaxHp =
@@ -130,29 +129,46 @@ public final class ActorEquipmentStatusSync {
     }
   }
 
-  private static boolean loopback(SocketAddress endpoint) {
-    return endpoint instanceof InetSocketAddress inet
-        && inet.getAddress() != null && inet.getAddress().isLoopbackAddress();
+  public static boolean wornOptionAuditEnabled() {
+    return Boolean.parseBoolean(System.getProperty(WORN_OPTION_AUDIT_PROP, "true"));
   }
 
-  private static void reportWornOptions(
-      GameContext context, Session owner, PlayerStatusCalculator.Result published) {
-    if (!Boolean.getBoolean("jfzr.zenith.wornOptionAudit") || !context.database().solo().enabled()) {
-      return;
-    }
-    var console = System.console();
-    var channel = owner.channel();
-    if (console == null || channel == null
-        || !loopback(channel.localAddress()) || !loopback(channel.remoteAddress())) {
+  private static void auditWornOptionsBeforePublish(
+      GameContext context, Session owner, PlayerStatusCalculator.Result calculated) {
+    if (!wornOptionAuditEnabled()) {
       return;
     }
     try {
-      if (WearSync.selected(context, owner)) {
-        var rows = WornOptionAudit.inspect(context.database(), owner.equipmentSnapshot(), published);
-        console.printf("[WornOptionAudit] source=p3:SDB-identify contributions=%s%n", rows);
+      WornOptionAudit.AuditReport report =
+          WornOptionAudit.audit(context.database(), owner.equipmentSnapshot(), calculated);
+      if (report.hasAnomalies()) {
+        for (WornOptionAudit.Anomaly anomaly : report.anomalies()) {
+          log.warn(
+              "[WornOptionAudit] characterId={} instanceId={} slot={} kind={} source={} stat={} rawValue={} status={} disposition={}",
+              anomaly.characterId(),
+              anomaly.instanceId(),
+              anomaly.slot(),
+              anomaly.kind(),
+              anomaly.source(),
+              anomaly.stat(),
+              anomaly.rawValue(),
+              anomaly.status(),
+              anomaly.disposition());
+        }
+      }
+      if (log.isDebugEnabled()) {
+        log.debug(
+            "[WornOptionAudit] characterId={} entries={} anomalies={} details={}",
+            report.characterId(),
+            report.entries().size(),
+            report.anomalies().size(),
+            report.entries());
       }
     } catch (java.sql.SQLException | RuntimeException invalid) {
-      console.printf("[WornOptionAudit] unavailable; published panel unchanged%n");
+      log.warn(
+          "[WornOptionAudit] audit_error characterId={} reason={}",
+          owner.characterId(),
+          invalid.getMessage());
     }
   }
 }

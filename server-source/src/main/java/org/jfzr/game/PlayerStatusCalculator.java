@@ -179,7 +179,8 @@ public final class PlayerStatusCalculator {
         continue;
       }
       int primaryRank = ZenithWeaponCurve.primaryRank(currentItem, honorSteps);
-      gear.apply(sortedLookup, lookup, localLookup, currentItem, primaryRank);
+      gear.apply(
+          equipmentSnapshot.characterId(), sortedLookup, lookup, localLookup, currentItem, primaryRank);
     }
 
     applyCharacterBonuses(sortedLookup, lookup, localLookup, members, equipmentSnapshot,
@@ -238,7 +239,7 @@ public final class PlayerStatusCalculator {
     }
     double power = stats.getOrDefault("AttackPower", 0.0);
     var projection = ZenithWeaponCurve.promote(power, steps);
-    double published = metadata.convert(projection.attack());
+    double published = metadata.convert("AttackPower", projection.attack());
     stats.put("AttackPower", published);
     if (published >= projection.exact() || published != projection.attack()) {
       return;
@@ -251,7 +252,7 @@ public final class PlayerStatusCalculator {
       throw new IllegalStateException("Expected native DamagePlusRate for fractional attack");
     }
     double prior = stats.getOrDefault("DamagePlusRate", 0.0);
-    stats.put("DamagePlusRate", percentage.convert(projection.correctedRate(prior)));
+    stats.put("DamagePlusRate", percentage.convert("DamagePlusRate", projection.correctedRate(prior)));
   }
 
   private Map resolveClassGrowth(
@@ -361,8 +362,8 @@ public final class PlayerStatusCalculator {
       }
 
       if (metadata2.numeric()) {
-        currentSortedLookup.put(
-            (String) entry3.getKey(), metadata2.convert((Double) entry3.getValue()));
+        String statKey = (String) entry3.getKey();
+        currentSortedLookup.put(statKey, metadata2.convert(statKey, (Double) entry3.getValue()));
       }
     }
     return currentSortedLookup;
@@ -414,23 +415,11 @@ public final class PlayerStatusCalculator {
     }
 
     double convert(double amount) {
-      if (!Double.isFinite(amount)) {
-        throw new IllegalArgumentException("Non-finite actor status");
-      } else {
-        if (this.min != null) {
-          amount = Math.max(this.min, amount);
-        }
+      return this.convert("<unnamed>", amount);
+    }
 
-        if (this.max != null) {
-          amount = Math.min(this.max, amount);
-        }
-
-        if ("Int64".equalsIgnoreCase(this.type)) {
-          return (double) ((long) amount);
-        } else {
-          return "Int".equalsIgnoreCase(this.type) ? (double) ((int) amount) : amount;
-        }
-      }
+    double convert(String statKey, double amount) {
+      return StatusStatBounds.convertPanelValue(statKey, amount, this);
     }
   }
 
