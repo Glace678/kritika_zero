@@ -62,6 +62,7 @@ public final class BaseStatusProgressionRegression {
         verifyInventorySyncOverridesAnd60812Push(tempRoot.resolve("SyncRun"), resourceRoot);
         verifyLegacySchemaWithoutExpireOrTab(tempRoot.resolve("LegacyRun"), resourceRoot);
         verifyConcurrentIncreaseNoOverDeduction(db, session);
+        verifyCrossStatusResetCapAndSameStatusRejection(db, session);
         verifyMissingXmlFailClosed(db, session, tempRoot.resolve("EmptyResource"));
         P12WaveRouter.shutdownBatchEngine(db);
       }
@@ -322,6 +323,92 @@ public final class BaseStatusProgressionRegression {
         "Cooldown rejection must not deduct gold");
     check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003") == 2L,
         "Cooldown rejection must not deduct material");
+  }
+
+  private static void verifyCrossStatusResetCapAndSameStatusRejection(Database db, Session session)
+      throws Exception {
+    // 场景 A：跨量纲目录上界收紧与高量纲切低量纲重置初始值及步数
+    Map<String, BaseStatusXmlCatalog.BaseStatusRule> mixedTier =
+        BaseStatusXmlCatalog.loadBaseStatusRules(db).get("TIER_MIXED_SCALE");
+    check(mixedTier != null, "TIER_MIXED_SCALE must exist in catalog");
+    BaseStatusXmlCatalog.BaseStatusRule critRule = mixedTier.get("CRIT_RATE");
+    BaseStatusXmlCatalog.BaseStatusRule atkRule = mixedTier.get("ATK");
+    check(critRule != null && atkRule != null, "TIER_MIXED_SCALE must contain ATK and CRIT_RATE");
+    check(Math.abs(critRule.maxValue() - 50.0f) < 0.001f,
+        "Outer MaxValue=1000 must not widen CRIT_RATE maxValue beyond 50.0, got " + critRule.maxValue());
+    check(Math.abs(atkRule.maxValue() - 1000.0f) < 0.001f,
+        "ATK maxValue expected 1000.0, got " + atkRule.maxValue());
+
+    exec(db, "UPDATE game_character SET gold = 100000 WHERE id = " + CHAR_ID);
+    exec(
+        db,
+        "INSERT OR REPLACE INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
+            + "VALUES (5002, 1001, 0, 10002, 'MAT_BASE_UP', 30, 0, 1)");
+    exec(
+        db,
+        "INSERT OR REPLACE INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
+            + "VALUES (5003, 1001, 1, 10003, 'MAT_BASE_CHG', 10, 0, 1)");
+
+    Map<String, Object> toAtk =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 27, "ATK"));
+    check(asInt(toAtk.get("Result")) == 0, "Initial 0xEF6B to ATK must succeed");
+    check(Math.abs(queryDouble(db, "SELECT current_value FROM p12_base_status_state WHERE instance_id = 5027") - 500.0) < 0.001,
+        "ATK initial current_value expected 500.0");
+
+    // 清除冷却后由高量纲 ATK 切向低量纲 CRIT_RATE
+    exec(db, "UPDATE p12_base_status_state SET block_expiration_ms = 0 WHERE instance_id = 5027");
+    Map<String, Object> toCrit =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 27, "CRIT_RATE"));
+    check(asInt(toCrit.get("Result")) == 0, "Cross-status 0xEF6B ATK -> CRIT_RATE must succeed");
+    check(Math.abs(queryDouble(db, "SELECT current_value FROM p12_base_status_state WHERE instance_id = 5027") - 10.0) < 0.001,
+        "ATK -> CRIT_RATE must reset current_value to 10.0");
+    check(queryLong(db, "SELECT increase_steps FROM p12_base_status_state WHERE instance_id = 5027") == 0L,
+        "ATK -> CRIT_RATE must reset increase_steps to 0");
+    check(Math.abs(queryDouble(db, "SELECT value FROM equipment_instance_status WHERE instance_id = 5027 AND kind = 'STATUS' AND status_key = 'CRIT_RATE'") - 10.0) < 0.001,
+        "ATK -> CRIT_RATE must sync equipment_instance_status.value to 10.0");
+
+    // 场景 B：低量纲升满 maxSteps 后反向切换不锁死，后续 0x3028 正常推进
+    for (int i = 0; i < 8; i++) {
+      Map<String, Object> inc =
+          dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 27));
+      check(asInt(inc.get("Result")) == 0, "CRIT_RATE 0x3028 step " + (i + 1) + " must succeed");
+    }
+    check(queryLong(db, "SELECT increase_steps FROM p12_base_status_state WHERE instance_id = 5027") == 8L,
+        "CRIT_RATE must reach maxSteps=8");
+    Map<String, Object> capReject =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 27));
+    check(asInt(capReject.get("Result")) != 0, "CRIT_RATE 0x3028 beyond maxSteps=8 must fail-closed");
+
+    exec(db, "UPDATE p12_base_status_state SET block_expiration_ms = 0 WHERE instance_id = 5027");
+    Map<String, Object> backToAtk =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 27, "ATK"));
+    check(asInt(backToAtk.get("Result")) == 0, "Reverse 0xEF6B CRIT_RATE -> ATK must succeed");
+    check(Math.abs(queryDouble(db, "SELECT current_value FROM p12_base_status_state WHERE instance_id = 5027") - 500.0) < 0.001,
+        "Reverse CRIT_RATE -> ATK must reset current_value to 500.0");
+    check(queryLong(db, "SELECT increase_steps FROM p12_base_status_state WHERE instance_id = 5027") == 0L,
+        "Reverse CRIT_RATE -> ATK must reset increase_steps to 0");
+
+    Map<String, Object> atkInc =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 27));
+    check(asInt(atkInc.get("Result")) == 0, "0x3028 after reverse switch to ATK must succeed without step lock");
+    check(Math.abs(((Number) atkInc.get("Value")).floatValue() - 505.0f) < 0.001f,
+        "ATK first 0x3028 Value expected 505.0, got " + atkInc.get("Value"));
+    check(queryLong(db, "SELECT increase_steps FROM p12_base_status_state WHERE instance_id = 5027") == 1L,
+        "ATK increase_steps after first 0x3028 expected 1");
+
+    // 场景 C：冷却结束后同词条重复切换被拒绝，且不扣金币/材料、不刷新冷却
+    exec(db, "UPDATE p12_base_status_state SET block_expiration_ms = 0 WHERE instance_id = 5027");
+    long goldBeforeSame = queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID);
+    long matBeforeSame = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003");
+    Map<String, Object> sameReject =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 27, "ATK"));
+    check(asInt(sameReject.get("Result")) == 1, "Same-status 0xEF6B ATK -> ATK must return Result=1");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == goldBeforeSame,
+        "Same-status rejection must not deduct gold");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003") == matBeforeSame,
+        "Same-status rejection must not deduct material");
+    check(queryLong(db, "SELECT block_expiration_ms FROM p12_base_status_state WHERE instance_id = 5027") == 0L,
+        "Same-status rejection must not refresh cooldown");
   }
 
   private static void verifyNonOwnerAndMalformedRejected(Database db, Session session)
@@ -965,6 +1052,23 @@ public final class BaseStatusProgressionRegression {
             <CooldownSeconds value="3600"/>
           </item>
           <item type="Apple::Sdb::BaseStatusOptionDetail">
+            <Id value="TIER_MIXED_SCALE"/>
+            <Statuses>
+              <item><Id value="ATK"/><ValueRange value="(500,1000)"/></item>
+              <item><Id value="CRIT_RATE"/><ValueRange value="(10,50)"/></item>
+            </Statuses>
+            <IncreaseStep value="5"/>
+            <MaxValue value="1000"/>
+            <MaxSteps value="8"/>
+            <IncreaseGoldCost value="1000"/>
+            <IncreaseMaterialItemId value="MAT_BASE_UP"/>
+            <IncreaseMaterialCount value="1"/>
+            <ChangeGoldCost value="2000"/>
+            <ChangeMaterialItemId value="MAT_BASE_CHG"/>
+            <ChangeMaterialCount value="1"/>
+            <CooldownSeconds value="3600"/>
+          </item>
+          <item type="Apple::Sdb::BaseStatusOptionDetail">
             <Statuses>
               <item><Id value="STR"/><ValueRange value="(999,9999)"/></item>
             </Statuses>
@@ -1093,6 +1197,9 @@ public final class BaseStatusProgressionRegression {
       st.execute(
           "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
               + "VALUES (9, 'WEAPON_EMPTY_BASE_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', '', '100')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (10, 'WEAPON_MIXED_SCALE_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'TIER_MIXED_SCALE', '100')");
       st.execute("INSERT INTO item_detail(equip_id, item_def_id, item_level, grade) VALUES (1, 'WEAPON_TEST_01', 60, 'RARE')");
       st.execute(
           "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
@@ -1127,6 +1234,9 @@ public final class BaseStatusProgressionRegression {
       st.execute(
           "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
               + "VALUES (5024, 1001, 24, 10024, 'WEAPON_TIER_LOW_01', 6, 1, 0, 0)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES (5027, 1001, 27, 10027, 'WEAPON_MIXED_SCALE_01', 10, 1, 0, 0)");
       st.execute(
           "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
               + "VALUES (5002, 1001, 0, 10002, 'MAT_BASE_UP', 5, 0, 1)");
@@ -1200,6 +1310,14 @@ public final class BaseStatusProgressionRegression {
         PreparedStatement ps = conn.prepareStatement(sql);
         ResultSet rs = ps.executeQuery()) {
       return rs.next() ? rs.getLong(1) : -1L;
+    }
+  }
+
+  private static double queryDouble(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getDouble(1) : Double.NaN;
     }
   }
 

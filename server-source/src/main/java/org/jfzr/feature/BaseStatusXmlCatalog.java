@@ -291,7 +291,7 @@ final class BaseStatusXmlCatalog {
       return null;
     }
     float initial = bounds[0];
-    float maxVal = explicitMax;
+    float maxVal = Math.min(bounds[1], explicitMax);
     float step = resolveStep(hasExplicitStep, explicitStep, maxSteps, initial, maxVal);
     boolean badVal = !Float.isFinite(initial) || !Float.isFinite(maxVal) || !Float.isFinite(step)
         || initial < 0f || maxVal < initial || step <= 0f;
