@@ -49,6 +49,7 @@ final class BankItemTransfers {
   record DepositSource(
       FeatureDb.InvRow bag,
       long resolvedItemRowId,
+      long itemSerial,
       int enhancement,
       String grade,
       double durability,
@@ -123,11 +124,13 @@ final class BankItemTransfers {
   private static DepositSource readBagSlot(
       Connection connection, long characterId, int tab, int slot) throws SQLException {
     boolean hasExpire = hasTableColumn(connection, "character_inventory", "expire_time");
+    boolean hasSerial = hasTableColumn(connection, "character_inventory", "item_serial");
     String expireCol = hasExpire ? "expire_time" : "NULL";
+    String serialCol = hasSerial ? "COALESCE(item_serial,0)" : "0";
     String sql =
         "SELECT id,slot_index,tab,item_row_id,item_id,stack_count,equipped,"
             + "COALESCE(option_choice,''),COALESCE(enhance_level,0),COALESCE(grade,''),"
-            + "COALESCE(durability,0)," + expireCol + " "
+            + "COALESCE(durability,0)," + expireCol + "," + serialCol + " "
             + "FROM character_inventory WHERE character_id=? AND equipped=0 AND tab=? AND slot_index=?";
     try (var findCharacterInventory = connection.prepareStatement(sql)) {
       findCharacterInventory.setLong(1, characterId);
@@ -152,6 +155,7 @@ final class BankItemTransfers {
         return buildDepositSource(
             connection,
             bag,
+            rows.getLong(13),
             rows.getInt(9),
             rows.getString(10),
             rows.getDouble(11),
@@ -163,6 +167,7 @@ final class BankItemTransfers {
   private static DepositSource buildDepositSource(
       Connection connection,
       FeatureDb.InvRow bag,
+      long itemSerial,
       int enhancement,
       String grade,
       double durability,
@@ -171,12 +176,30 @@ final class BankItemTransfers {
     long resolvedRowId = bag.itemRowId();
     if (!hasItemInfoMetadataColumns(connection)) {
       return new DepositSource(
-          bag, resolvedRowId, enhancement, grade, durability, expireTime, null, null, false);
+          bag,
+          resolvedRowId,
+          itemSerial,
+          enhancement,
+          grade,
+          durability,
+          expireTime,
+          null,
+          null,
+          false);
     }
     ItemMetadata metadata = resolveItemMetadata(connection, bag.itemRowId(), bag.itemId());
     if (metadata == null) {
       return new DepositSource(
-          bag, resolvedRowId, enhancement, grade, durability, expireTime, null, null, true);
+          bag,
+          resolvedRowId,
+          itemSerial,
+          enhancement,
+          grade,
+          durability,
+          expireTime,
+          null,
+          null,
+          true);
     }
     if (bag.itemRowId() <= 0 && metadata.rowId() > 0) {
       resolvedRowId = metadata.rowId();
@@ -184,6 +207,7 @@ final class BankItemTransfers {
     return new DepositSource(
         bag,
         resolvedRowId,
+        itemSerial,
         enhancement,
         grade,
         durability,
@@ -322,7 +346,8 @@ final class BankItemTransfers {
     FeatureDb.InvRow bagBefore = deposit.bag();
     int enh = deposit.enhancement();
     boolean hasStatus = hasEquipmentStatus(connection, bagBefore.id());
-    List<ExtAttrRow> extAttrs = readEquipmentExtAttrs(connection, characterId, bagBefore.id());
+    List<ExtAttrRow> extAttrs =
+        readEquipmentExtAttrs(connection, characterId, bagBefore.id(), deposit.itemSerial());
     boolean hasExtAttrs = !extAttrs.isEmpty();
     if (existing == null) {
       if (count < bagBefore.count() && (hasStatus || hasExtAttrs)) {
@@ -379,6 +404,7 @@ final class BankItemTransfers {
       throws SQLException {
     FeatureDb.InvRow bagAfter = null;
     if (count == bagBefore.count()) {
+      long itemSerial = readInventoryItemSerial(connection, characterId, bagBefore.id());
       requireAffected(
           EconomyTransaction.change(
               connection,
@@ -392,7 +418,7 @@ final class BankItemTransfers {
             "DELETE FROM equipment_instance_status WHERE instance_id=?",
             bagBefore.id());
       }
-      deleteEquipmentExtAttrs(connection, characterId, bagBefore.id());
+      deleteEquipmentExtAttrs(connection, characterId, bagBefore.id(), itemSerial);
     } else {
       int left = bagBefore.count() - count;
       requireAffected(
@@ -503,7 +529,8 @@ final class BankItemTransfers {
     FeatureDb.InvRow destBag = destExisting.bag();
     if (srcCustomized
         || hasEquipmentStatus(connection, destBag.id())
-        || !readEquipmentExtAttrs(connection, characterId, destBag.id()).isEmpty()) {
+        || !readEquipmentExtAttrs(connection, characterId, destBag.id(), destExisting.itemSerial())
+            .isEmpty()) {
       throw new IllegalArgumentException("Destination bag slot occupied");
     }
     int merged =
@@ -544,8 +571,9 @@ final class BankItemTransfers {
     boolean hasSerialCols =
         TradeModels.columnExists(connection, "character_inventory", "item_serial")
             && TradeModels.columnExists(connection, "character_inventory", "slot_key");
+    long serial = 0L;
     if (hasSerialCols) {
-      long serial = InventorySerialAllocator.nextLowSerial(connection);
+      serial = InventorySerialAllocator.nextLowSerial(connection);
       requireAffected(
           EconomyTransaction.change(
               connection,
@@ -586,7 +614,7 @@ final class BankItemTransfers {
     }
     long insertedId = EconomyTransaction.lastId(connection);
     restoreBankStatusToEquipment(connection, src.id(), insertedId);
-    restoreBankExtAttrsToEquipment(connection, src.id(), characterId, insertedId);
+    restoreBankExtAttrsToEquipment(connection, src.id(), characterId, insertedId, serial);
     return new FeatureDb.InvRow(
         insertedId,
         toSlot,
@@ -743,6 +771,21 @@ final class BankItemTransfers {
   static void requireAffected(int actual, int expected) throws SQLException {
     if (actual != expected) {
       throw new SQLException("Bank item move did not store every row");
+    }
+  }
+
+  private static long readInventoryItemSerial(
+      Connection connection, long characterId, long instanceId) throws SQLException {
+    if (!hasTableColumn(connection, "character_inventory", "item_serial")) {
+      return 0L;
+    }
+    try (var query = connection.prepareStatement(
+        "SELECT COALESCE(item_serial,0) FROM character_inventory WHERE id=? AND character_id=?")) {
+      query.setLong(1, instanceId);
+      query.setLong(2, characterId);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
     }
   }
 
