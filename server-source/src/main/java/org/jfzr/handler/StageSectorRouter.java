@@ -276,6 +276,16 @@ public final class StageSectorRouter {
     if (!GameHandler.SECTOR_SWITCH_ENABLED) {
       return;
     }
+    if (StageLifecycleRouter.isEntryInProgress(session)) {
+      log.warn("[Game] Ignoring sector change while entry is in progress: char={} stage={}",
+          session.characterId(), session.currentStage());
+      return;
+    }
+    if (!session.villageEntry() && session.combatPlayerHp() == 0.0) {
+      log.warn("[Game] Denying sector change in dead state: char={} stage={} sector={}",
+          session.characterId(), session.currentStage(), session.combatSector());
+      return;
+    }
     String stage = session.currentStage();
     String sector = session.combatSector();
     String gate = org.jfzr.world.stage.StagePortals.requestedGate(packet);

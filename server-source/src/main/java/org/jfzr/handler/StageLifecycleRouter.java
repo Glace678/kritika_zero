@@ -125,13 +125,21 @@ final class StageLifecycleRouter {
     }
   }
 
+  static boolean tryBeginEntry(Session clientSession) {
+    return clientSession != null && ENTRY_IN_PROGRESS.add(clientSession);
+  }
+
+  static boolean isEntryInProgress(Session clientSession) {
+    return clientSession != null && ENTRY_IN_PROGRESS.contains(clientSession);
+  }
+
   static void clearEntryInProgress(Session clientSession) {
     if (clientSession != null) {
       ENTRY_IN_PROGRESS.remove(clientSession);
     }
   }
 
-  private static boolean isSessionChannelActive(Session clientSession) {
+  static boolean isSessionChannelActive(Session clientSession) {
     return clientSession != null
         && !clientSession.isRevoked()
         && clientSession.channel() != null
@@ -347,7 +355,7 @@ final class StageLifecycleRouter {
     }
   }
 
-  private static void cleanupAfterSendFailure(Session clientSession) {
+  static void cleanupAfterSendFailure(Session clientSession) {
     clientSession.leaveStageRoom();
     if (clientSession.channel() != null && clientSession.channel().isOpen()) {
       clientSession.channel().close();

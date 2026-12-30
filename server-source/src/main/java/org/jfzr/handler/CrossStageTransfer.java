@@ -12,6 +12,7 @@ import java.sql.Statement;
 import java.util.UUID;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.economy.EconomyPacketRouter;
 import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.feature.VehicleValidationService;
 import org.jfzr.game.DungeonEntry;
@@ -71,15 +72,38 @@ final class CrossStageTransfer {
   static void useCrossStageLink(
       GameHandler game, Session session, String fromStage, String fromSector,
       String fromGate, StageInfoDao.Destination destination) {
+    if (!StageLifecycleRouter.isSessionChannelActive(session)) {
+      log.warn("[Game] Cross-stage warp denied (inactive channel): char={} target={}",
+          session == null ? -1 : session.characterId(), destination.stageId());
+      return;
+    }
     if (session.characterId() <= 0) {
       log.warn("[Game] Cross-stage warp denied (no character): target={}", destination.stageId());
       return;
     }
+    if (!StageLifecycleRouter.tryBeginEntry(session)) {
+      log.warn("[Game] Cross-stage warp denied (entry in progress): char={} target={}",
+          session.characterId(), destination.stageId());
+      return;
+    }
+    boolean entered = false;
+    try {
+      entered = executeCrossStageTransfer(game, session, fromStage, fromSector, fromGate, destination);
+    } finally {
+      if (!entered) {
+        StageLifecycleRouter.clearEntryInProgress(session);
+      }
+    }
+  }
+
+  private static boolean executeCrossStageTransfer(
+      GameHandler game, Session session, String fromStage, String fromSector,
+      String fromGate, StageInfoDao.Destination destination) {
     CrossStageTarget target = resolveCrossStageTarget(game, destination);
     if (target == null) {
       log.warn("[Game] Invalid cross-stage target: {}/{}/{}",
           destination.stageId(), destination.sectorId(), destination.gateId());
-      return;
+      return false;
     }
     boolean toVillage = "VILLAGE".equalsIgnoreCase(target.stageType());
     String difficulty = game.ctx.stageLicenses().difficulty(session.dungeonDifficulty());
@@ -88,23 +112,48 @@ final class CrossStageTransfer {
     }
     if (!DungeonEntry.allowCrossStage(
         game.ctx, session, destination.stageId(), session.dungeonDifficulty(), difficulty, toVillage)) {
-      return;
+      return false;
     }
     if (!toVillage && !new StageBusinessFrames(game.ctx).supportsStageRoute(destination.stageId())) {
       log.warn("[Game] Cross-stage warp denied (unsupported route): char={} target={}",
           session.characterId(), destination.stageId());
-      return;
+      return false;
     }
-    if (toVillage) {
-      if (!persistCrossStageTransition(game, session, fromStage, fromSector, fromGate, destination)) {
-        return;
-      }
-    } else if (!authorizeAndPersistStageCrossStage(
-        game, session, fromStage, fromSector, fromGate, destination, difficulty)) {
-      return;
+    if (!commitCrossStagePersistence(game, session, fromStage, fromSector, fromGate, destination, toVillage, difficulty)) {
+      return false;
+    }
+    if (!StageLifecycleRouter.isSessionChannelActive(session)) {
+      log.error("[Game] Cross-stage channel inactive after commit char={} target={}",
+          session.characterId(), destination.stageId());
+      StageLifecycleRouter.cleanupAfterSendFailure(session);
+      return false;
     }
     applyCrossStageSessionState(game, session, destination, target, toVillage);
-    emitCrossStagePackets(game, session, destination, target, toVillage);
+    emitCrossStagePacketsOrCleanup(game, session, destination, target, toVillage);
+    return true;
+  }
+
+  private static boolean commitCrossStagePersistence(
+      GameHandler game, Session session, String fromStage, String fromSector,
+      String fromGate, StageInfoDao.Destination destination, boolean toVillage, String difficulty) {
+    if (toVillage) {
+      return persistCrossStageTransition(game, session, fromStage, fromSector, fromGate, destination);
+    }
+    return authorizeAndPersistStageCrossStage(
+        game, session, fromStage, fromSector, fromGate, destination, difficulty);
+  }
+
+  private static void emitCrossStagePacketsOrCleanup(
+      GameHandler game, Session session, StageInfoDao.Destination destination,
+      CrossStageTarget target, boolean toVillage) {
+    try {
+      emitCrossStagePackets(game, session, destination, target, toVillage);
+    } catch (RuntimeException failure) {
+      log.error("[Game] Cross-stage packet delivery failed char={} target={}: {}",
+          session.characterId(), destination.stageId(), failure.getMessage(), failure);
+      StageLifecycleRouter.cleanupAfterSendFailure(session);
+      throw failure;
+    }
   }
 
   private static boolean authorizeAndPersistStageCrossStage(
@@ -193,21 +242,62 @@ final class CrossStageTransfer {
     if (charId <= 0L) {
       return false;
     }
-    try {
-      try (Connection conn = game.ctx.database().open()) {
-        upsertWarpTransition(conn, charId, fromStage, fromSector, fromGate, dest, true);
-      }
-      game.ctx.progress().recordVillageEnter(charId, dest.stageId(), false);
-      return true;
+    try (Connection conn = game.ctx.database().open()) {
+      ensureWarpTransitionTable(conn);
+      return commitVillageTransition(conn, charId, fromStage, fromSector, fromGate, dest);
     } catch (SQLException | RuntimeException ex) {
       log.warn("[Game] persist cross-stage warp failed char={} -> {}: {}", charId, dest.stageId(), ex.getMessage());
       return false;
     }
   }
 
-  private static void upsertWarpTransition(
+  private static boolean commitVillageTransition(
       Connection conn, long charId, String fromStage, String fromSector,
-      String fromGate, StageInfoDao.Destination dest, boolean toVillage) throws SQLException {
+      String fromGate, StageInfoDao.Destination dest) throws SQLException {
+    conn.setAutoCommit(false);
+    try {
+      upsertWarpTransitionRow(conn, charId, fromStage, fromSector, fromGate, dest, true);
+      recordVillageEnterInTxn(conn, charId, dest.stageId());
+      conn.commit();
+      return true;
+    } catch (SQLException | RuntimeException ex) {
+      rollbackQuietly(conn, charId, ex);
+      log.warn("[Game] persist cross-stage warp failed char={} -> {}: {}", charId, dest.stageId(), ex.getMessage());
+      return false;
+    } finally {
+      conn.setAutoCommit(true);
+    }
+  }
+
+  private static void rollbackQuietly(Connection conn, long charId, Throwable primary) {
+    try {
+      conn.rollback();
+    } catch (SQLException rollbackEx) {
+      primary.addSuppressed(rollbackEx);
+      log.warn("[Game] rollback cross-stage warp failed char={}: {}", charId, rollbackEx.getMessage());
+    }
+  }
+
+  private static void recordVillageEnterInTxn(Connection conn, long charId, String village) throws SQLException {
+    String sql =
+        "INSERT INTO character_progress"
+            + " (character_id, enter_count, current_village, last_enter_at, tutorial_done, tutorial_end_at)"
+            + " VALUES (?, 1, ?, datetime('now'), 0, NULL)"
+            + " ON CONFLICT(character_id) DO UPDATE SET"
+            + " enter_count = character_progress.enter_count + 1,"
+            + " current_village = excluded.current_village,"
+            + " last_enter_at = excluded.last_enter_at";
+    String resolvedVillage = village == null || village.isBlank() ? "Ep01Village01" : village;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, charId);
+      ps.setString(2, resolvedVillage);
+      if (ps.executeUpdate() != 1) {
+        throw new IllegalStateException("Village visit not recorded: " + charId);
+      }
+    }
+  }
+
+  private static void ensureWarpTransitionTable(Connection conn) throws SQLException {
     try (Statement stmt = conn.createStatement()) {
       stmt.execute(
           "CREATE TABLE IF NOT EXISTS character_warp_transition("
@@ -215,6 +305,18 @@ final class CrossStageTransfer {
               + "from_gate TEXT NOT NULL, to_stage TEXT NOT NULL, to_sector TEXT NOT NULL,"
               + "to_gate TEXT NOT NULL, transition_type TEXT NOT NULL, transitioned_at INTEGER NOT NULL)");
     }
+  }
+
+  private static void upsertWarpTransition(
+      Connection conn, long charId, String fromStage, String fromSector,
+      String fromGate, StageInfoDao.Destination dest, boolean toVillage) throws SQLException {
+    ensureWarpTransitionTable(conn);
+    upsertWarpTransitionRow(conn, charId, fromStage, fromSector, fromGate, dest, toVillage);
+  }
+
+  private static void upsertWarpTransitionRow(
+      Connection conn, long charId, String fromStage, String fromSector,
+      String fromGate, StageInfoDao.Destination dest, boolean toVillage) throws SQLException {
     String sql =
         "INSERT INTO character_warp_transition VALUES(?,?,?,?,?,?,?,?,?)"
             + " ON CONFLICT(character_id) DO UPDATE SET"
@@ -235,6 +337,21 @@ final class CrossStageTransfer {
     }
   }
 
+  private static void resetCrossStageSessionFields(Session session) {
+    session.combatPlayerHp(-1.0);
+    session.combatHits(0);
+    session.clearWaveAckCounts();
+    session.monsterDeathOpenedDoor(false);
+    session.pendingSpawnBodies(null);
+    session.pendingReopenGate(null);
+    session.changeSectorLoadEndSent(false);
+    session.clearedSectors().clear();
+    session.nextStageEntry(false);
+    DungeonEntry.clearReceipt(session);
+    StageLoadRouter.clearLoadedMark(session);
+    EconomyPacketRouter.beforeStage(session);
+  }
+
   private static void applyCrossStageSessionState(
       GameHandler game, Session session, StageInfoDao.Destination dest,
       CrossStageTarget target, boolean toVillage) {
@@ -245,6 +362,7 @@ final class CrossStageTransfer {
         (sender, reply) -> Phase8GameplayRouter.broadcastToSameStage(game.ctx, sender, reply));
     StageWarpPresence.clearCharacter(game.ctx.database(), session);
     session.stageRoom().transfers().resetRun(session);
+    resetCrossStageSessionFields(session);
     session.identityFrameSent(false);
     session.currentStage(dest.stageId());
     session.villageEntry(toVillage);
@@ -254,6 +372,7 @@ final class CrossStageTransfer {
     String previousRunId = session.dungeonRunId();
     long previousCharacterId = session.characterId();
     String nextRunId = toVillage ? null : UUID.randomUUID().toString();
+    StageLifecycleRouter.recordRunStartNanos(session, nextRunId, System.nanoTime());
     if (toVillage) {
       session.leaveStageRoom();
       session.combatSector(dest.sectorId());
