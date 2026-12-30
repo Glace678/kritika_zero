@@ -1035,6 +1035,24 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     check(
         scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", restoredApplyId) == 1,
         "unblocking restores normal mentor apply and accept");
+
+    // 5. Blocking breaks ACTIVE mentor binding while preserving historical GRADUATED binding
+    exec(
+        db,
+        "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) "
+            + "VALUES(" + aliceAltReg + ",104,105,'GRADUATED',100,1,1)");
+    long graduatedId =
+        scalar(
+            db,
+            "SELECT id FROM p12_mentor_binding WHERE mentor_id=104 AND apprentice_id=105 AND status='GRADUATED' ORDER BY id DESC LIMIT 1");
+    callFriendSystem(dao, alice, P12FriendMentorService.OP_ADD_BLOCKING, RoleListBuilder.wstr("Bob"), true);
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='BROKEN'", restoredApplyId) == 1,
+        "OP_ADD_BLOCKING broke ACTIVE mentor binding");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED'", graduatedId) == 1,
+        "OP_ADD_BLOCKING preserved historical GRADUATED mentor binding");
+    callFriendSystem(dao, alice, P12FriendMentorService.OP_DELETE_BLOCKING, RoleListBuilder.wstr("Bob"), true);
   }
 
   public static void main(String[] args) throws Exception {

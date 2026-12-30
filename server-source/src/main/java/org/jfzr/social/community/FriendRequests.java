@@ -98,7 +98,7 @@ public final class FriendRequests {
         return;
       }
       ledger.requireIncomingInvite(BEST, accountId, 0);
-      ledger.requireNotMutuallyBlocked(BEST, accountId, 0);
+      ledger.requireNotMutuallyBlocked(accountId);
     } else if (opcode == OP_ADD_BEST_FRIEND) {
       ledger.requireInvitationsAllowed(accountId, 0);
     }
@@ -188,14 +188,14 @@ public final class FriendRequests {
           ledger.declineIncomingInvite(FRIEND, name, target.accountId(), target.characterId());
         } else {
           ledger.requireIncomingInvite(FRIEND, target.accountId(), target.characterId());
-          ledger.requireNotMutuallyBlocked(FRIEND, target.accountId(), target.characterId());
+          ledger.requireNotMutuallyBlocked(target.accountId());
           ledger.save(name, FRIEND);
         }
       }
       case OP_ADD_BLOCKING -> {
         fields.put("OidFriend_Block", ledger.save(name, BLOCKED));
         ledger.clearFriendlyRelationsOnBlock(target);
-        ledger.breakPendingMentorApplications(target.accountId());
+        ledger.breakMentorBindings(target.accountId());
       }
       case OP_DELETE_FRIEND -> ledger.removeFriend(target);
       case OP_CANCEL_ADD_FRIEND -> ledger.cancelPendingFriend(target);
