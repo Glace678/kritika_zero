@@ -10,10 +10,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
 public final class BuildcraftSynergyService {
+  public static final int MAX_ACTIVE_ARCHETYPES = 1;
   public enum Dimension {
     EQUIPMENT(true),
     ENHANCE(true),
@@ -82,7 +84,29 @@ public final class BuildcraftSynergyService {
       int requiredItems,
       int matchedSkills,
       int requiredSkills,
-      StatDelta appliedBonus) {}
+      StatDelta appliedBonus) {
+    public ArchetypeActivation {
+      if (archetypeId == null || archetypeId.isBlank()) {
+        throw new IllegalArgumentException("ArchetypeActivation archetypeId must be non-blank");
+      }
+      archetypeId = archetypeId.strip();
+      if (matchedItems < 0 || requiredItems < 0 || matchedSkills < 0 || requiredSkills < 0) {
+        throw new IllegalArgumentException("ArchetypeActivation counts must be >= 0");
+      }
+      if (activated
+          && ((requiredItems == 0 && requiredSkills == 0)
+              || matchedItems < requiredItems
+              || matchedSkills < requiredSkills)) {
+        throw new IllegalArgumentException("Inconsistent ArchetypeActivation state");
+      }
+      if (appliedBonus != null && !isFiniteNonNegative(appliedBonus)) {
+        throw new IllegalArgumentException("ArchetypeActivation appliedBonus must be finite and >= 0");
+      }
+      if (!activated || appliedBonus == null) {
+        appliedBonus = StatDelta.ZERO;
+      }
+    }
+  }
 
   public record BuildSnapshot(
       double totalAttackPower,
@@ -121,6 +145,17 @@ public final class BuildcraftSynergyService {
           matchedItems, reqItems, matchedSkills, reqSkills, bonus));
     }
     return List.copyOf(out);
+  }
+
+  public BuildSnapshot evaluateWithRules(
+      Map<Dimension, StatDelta> inputs,
+      AppearanceSpec appearance,
+      Set<String> equippedItemIds,
+      Set<String> equippedSkillIds,
+      List<ArchetypeRule> rules) {
+    List<ArchetypeActivation> activations =
+        evaluateArchetypes(equippedItemIds, equippedSkillIds, rules);
+    return evaluateWithArchetypes(inputs, appearance, activations);
   }
 
   public BuildSnapshot evaluateWithArchetypes(
@@ -176,11 +211,13 @@ public final class BuildcraftSynergyService {
       if (act == null || !act.activated() || act.appliedBonus() == null) {
         continue;
       }
-      if (act.archetypeId() == null || act.archetypeId().isBlank()) {
-        throw new IllegalArgumentException("ArchetypeActivation archetypeId must be non-blank");
-      }
-      if (!appliedArchetypeIds.add(act.archetypeId().strip())) {
+      String key = act.archetypeId().strip().toUpperCase(Locale.ROOT);
+      if (!appliedArchetypeIds.add(key)) {
         continue;
+      }
+      if (appliedArchetypeIds.size() > MAX_ACTIVE_ARCHETYPES) {
+        throw new IllegalArgumentException(
+            "Active archetypes exceed limit " + MAX_ACTIVE_ARCHETYPES + ": " + key);
       }
       StatDelta b = sanitizeDelta(act.appliedBonus());
       atk += b.attackPower();
@@ -234,6 +271,17 @@ public final class BuildcraftSynergyService {
         nonNegativeFinite(d.critRate()),
         nonNegativeFinite(d.critDamage()),
         nonNegativeFinite(d.hp()));
+  }
+
+  private static boolean isFiniteNonNegative(StatDelta d) {
+    return isFiniteNonNegative(d.attackPower())
+        && isFiniteNonNegative(d.critRate())
+        && isFiniteNonNegative(d.critDamage())
+        && isFiniteNonNegative(d.hp());
+  }
+
+  private static boolean isFiniteNonNegative(double value) {
+    return Double.isFinite(value) && value >= 0.0;
   }
 
   private static double nonNegativeFinite(double value) {
