@@ -126,7 +126,16 @@ public final class PhaseFLifeGmRegression {
     ServerPhysicsWorld world =
         new ServerPhysicsWorld(true, List.of(), WaterZoneInteractionService.load(nav), true, e -> {});
     world.observe(7, "town", new Vec(3, 1, 3), 1L);
-    game.prepare(world, 7, 2L);
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      int consumeTab = org.jfzr.util.InventoryTabIndex.of("CONSUME_TAB");
+      st.executeUpdate(
+          "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab)"
+              + " VALUES(1,1,0,9001,0,'Consume_Fishing_Bait_01',0,'LOW',100,3,0,"
+              + consumeTab
+              + ")");
+    }
+    game.prepareWithAutoBait(world, 7, 2L);
     clock.sec += 5;
     Packet fishReq = requestPacket(0x1893, new byte[0]);
     Packet reply = Phase9GameplayRouter.dispatch(game, fishReq, world, 7, 5_000_000_000L);

@@ -57,23 +57,46 @@ final class Phase9HomesteadActivities {
     return HomesteadFishingCatalog.pickLoot(root, seed);
   }
 
-  static void prepare(Phase9Endgame ctx, ServerPhysicsWorld world, int actor, long nanos)
-      throws Exception {
-    Phase9Endgame.require(world != null && world.canFish(actor, nanos));
-    synchronized (ownerLock(ctx.who)) {
-      ctx.write(
-          connection ->
-              exec(
-                  connection,
-                  "INSERT INTO p9_fishing VALUES(?,?,?) ON CONFLICT(owner) DO UPDATE SET"
-                      + " at=excluded.at,actor=excluded.actor",
-                  ctx.who,
-                  ctx.now(),
-                  actor));
+  private record CastRow(long at, int actor, String baitItemId) {}
+
+  static void ensureFishingBaitColumn(Connection connection) throws SQLException {
+    if (hasFishingBaitColumn(connection)) {
+      return;
+    }
+    try (Statement st = connection.createStatement()) {
+      st.execute("ALTER TABLE p9_fishing ADD COLUMN bait_item_id TEXT NOT NULL DEFAULT ''");
     }
   }
 
-  private record CastRow(long at, int actor) {}
+  private static boolean hasFishingBaitColumn(Connection connection) throws SQLException {
+    try (Statement st = connection.createStatement();
+        ResultSet rs = st.executeQuery("PRAGMA table_info('p9_fishing')")) {
+      while (rs.next()) {
+        if ("bait_item_id".equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  static String prepareWithAutoBait(
+      Phase9Endgame ctx, ServerPhysicsWorld world, int actor, long nanos) throws Exception {
+    Phase9Endgame.require(world != null && world.canFish(actor, nanos));
+    synchronized (ownerLock(ctx.who)) {
+      return ctx.write(
+          connection -> {
+            ensureFishingBaitColumn(connection);
+            long now = ctx.now();
+            ensureNoActiveCast(connection, ctx.who, now);
+            String baitId =
+                HomesteadInventoryBridge.consumeDefaultBait(connection, ctx.who, ctx.root, now);
+            Phase9Endgame.require(HomesteadFishingCatalog.isValidBaitItem(ctx.root, baitId));
+            recordPreparedCast(connection, ctx.who, now, actor, baitId);
+            return baitId;
+          });
+    }
+  }
 
   static String prepareWithBait(
       Phase9Endgame ctx, ServerPhysicsWorld world, int actor, long nanos, int baitSlot)
@@ -83,8 +106,16 @@ final class Phase9HomesteadActivities {
     synchronized (ownerLock(ctx.who)) {
       return ctx.write(
           connection -> {
-            beginExclusiveCast(connection, ctx.who, ctx.now(), actor);
-            return HomesteadInventoryBridge.consumeBaitAtSlot(connection, ctx.who, baitSlot);
+            ensureFishingBaitColumn(connection);
+            long now = ctx.now();
+            ensureNoActiveCast(connection, ctx.who, now);
+            int consumeTab = HomesteadInventoryBridge.resolveTabValue(connection, "CONSUME_TAB");
+            String baitId =
+                HomesteadInventoryBridge.consumeBaitAtSlot(
+                    connection, ctx.who, baitSlot, consumeTab, now);
+            Phase9Endgame.require(HomesteadFishingCatalog.isValidBaitItem(ctx.root, baitId));
+            recordPreparedCast(connection, ctx.who, now, actor, baitId);
+            return baitId;
           });
     }
   }
@@ -93,32 +124,106 @@ final class Phase9HomesteadActivities {
       Phase9Endgame ctx, ServerPhysicsWorld world, int actor, long nanos, String baitItemId)
       throws Exception {
     Phase9Endgame.require(world != null && world.canFish(actor, nanos));
-    Phase9Endgame.require(
-        baitItemId != null
-            && !baitItemId.isBlank()
-            && baitItemId.toLowerCase(Locale.ROOT).contains("bait"));
+    Phase9Endgame.require(HomesteadFishingCatalog.isValidBaitItem(ctx.root, baitItemId));
+    String normalizedBait = baitItemId.trim();
     synchronized (ownerLock(ctx.who)) {
       ctx.write(
           connection -> {
-            beginExclusiveCast(connection, ctx.who, ctx.now(), actor);
+            ensureFishingBaitColumn(connection);
+            long now = ctx.now();
+            ensureNoActiveCast(connection, ctx.who, now);
             Phase9Endgame.require(
-                HomesteadInventoryBridge.consumeItemById(connection, ctx.who, baitItemId, 1));
+                HomesteadInventoryBridge.consumeBaitById(
+                    connection, ctx.who, normalizedBait, 1, now));
+            recordPreparedCast(connection, ctx.who, now, actor, normalizedBait);
             return true;
           });
     }
   }
 
-  private static void beginExclusiveCast(
-      Connection connection, long owner, long now, int actor) throws SQLException {
+  static int startFishingWithBait(
+      Phase9Endgame ctx,
+      ServerPhysicsWorld world,
+      int actor,
+      long nanos,
+      List<Integer> baitSlots,
+      int countParam)
+      throws Exception {
+    Phase9Endgame.require(world != null && world.canFish(actor, nanos));
+    Phase9Endgame.require(countParam >= 0);
+    synchronized (ownerLock(ctx.who)) {
+      return ctx.write(
+          connection -> {
+            ensureFishingBaitColumn(connection);
+            long now = ctx.now();
+            purgeExpiredCastInTx(connection, ctx.who, now);
+            CastRow existing = readCastOptional(connection, ctx.who);
+            if (existing != null) {
+              return confirmPreparedCast(ctx, connection, existing, actor, now, baitSlots);
+            }
+            Phase9Endgame.require(baitSlots != null && !baitSlots.isEmpty());
+            int primarySlot = baitSlots.getFirst();
+            Phase9Endgame.require(primarySlot >= 0);
+            int consumeTab = HomesteadInventoryBridge.resolveTabValue(connection, "CONSUME_TAB");
+            String baitId =
+                HomesteadInventoryBridge.consumeBaitAtSlot(
+                    connection, ctx.who, primarySlot, consumeTab, now);
+            Phase9Endgame.require(HomesteadFishingCatalog.isValidBaitItem(ctx.root, baitId));
+            recordPreparedCast(connection, ctx.who, now, actor, baitId);
+            return 1;
+          });
+    }
+  }
+
+  private static int confirmPreparedCast(
+      Phase9Endgame ctx,
+      Connection connection,
+      CastRow existing,
+      int actor,
+      long now,
+      List<Integer> baitSlots)
+      throws SQLException {
+    Phase9Endgame.require(
+        existing.actor() == actor
+            && now >= existing.at()
+            && now - existing.at() <= FISHING_MAX_SECONDS
+            && HomesteadFishingCatalog.isValidBaitItem(ctx.root, existing.baitItemId()));
+    if (baitSlots != null) {
+      for (int slot : baitSlots) {
+        Phase9Endgame.require(
+            slot >= 0
+                && !HomesteadInventoryBridge.isSlotOccupiedByInvalidBait(
+                    connection, ctx.who, slot, ctx.root, now));
+      }
+    }
+    return 1;
+  }
+
+  private static void purgeExpiredCastInTx(Connection connection, long owner, long now)
+      throws SQLException {
     long cutoff = now - FISHING_MAX_SECONDS;
     exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at<?", owner, cutoff);
+  }
+
+  private static void ensureNoActiveCast(Connection connection, long owner, long now)
+      throws SQLException {
+    purgeExpiredCastInTx(connection, owner, now);
+    if (one(connection, "SELECT count(*) FROM p9_fishing WHERE owner=?", owner) > 0) {
+      throw new IllegalArgumentException("Active fishing cast already exists");
+    }
+  }
+
+  private static void recordPreparedCast(
+      Connection connection, long owner, long now, int actor, String baitItemId)
+      throws SQLException {
     int inserted =
         exec(
             connection,
-            "INSERT OR IGNORE INTO p9_fishing(owner,at,actor) VALUES(?,?,?)",
+            "INSERT OR IGNORE INTO p9_fishing(owner,at,actor,bait_item_id) VALUES(?,?,?,?)",
             owner,
             now,
-            actor);
+            actor,
+            baitItemId);
     if (inserted != 1) {
       throw new IllegalArgumentException("Active fishing cast already exists");
     }
@@ -168,21 +273,30 @@ final class Phase9HomesteadActivities {
     return caught;
   }
 
-  private static CastRow readCast(Connection connection, long owner) throws SQLException {
-    String sql = "SELECT at,actor FROM p9_fishing WHERE owner=?";
+  private static CastRow readCastOptional(Connection connection, long owner) throws SQLException {
+    String sql = "SELECT at,actor,bait_item_id FROM p9_fishing WHERE owner=?";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setLong(1, owner);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
-          throw new IllegalArgumentException("No matching record");
+          return null;
         }
-        return new CastRow(rs.getLong(1), rs.getInt(2));
+        return new CastRow(rs.getLong(1), rs.getInt(2), rs.getString(3));
       }
     }
   }
 
+  private static CastRow readCast(Connection connection, long owner) throws SQLException {
+    CastRow cast = readCastOptional(connection, owner);
+    if (cast == null) {
+      throw new IllegalArgumentException("No matching record");
+    }
+    return cast;
+  }
+
   private static FishCatch settleCatch(
       Phase9Endgame ctx, Connection connection, int actor, long nanos) throws Exception {
+    ensureFishingBaitColumn(connection);
     CastRow cast = readCast(connection, ctx.who);
     long now = ctx.now();
     long elapsed = now - cast.at();
@@ -190,14 +304,18 @@ final class Phase9HomesteadActivities {
       exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at=?", ctx.who, cast.at());
       return null;
     }
-    Phase9Endgame.require(cast.actor() == actor && elapsed >= FISHING_MIN_SECONDS);
+    Phase9Endgame.require(
+        cast.actor() == actor
+            && elapsed >= FISHING_MIN_SECONDS
+            && HomesteadFishingCatalog.isValidBaitItem(ctx.root, cast.baitItemId()));
     Phase9Endgame.require(
         exec(
                 connection,
-                "DELETE FROM p9_fishing WHERE owner=? AND at=? AND actor=?",
+                "DELETE FROM p9_fishing WHERE owner=? AND at=? AND actor=? AND bait_item_id=?",
                 ctx.who,
                 cast.at(),
-                actor)
+                actor,
+                cast.baitItemId())
             == 1);
     long seed = cast.at() * 31L + ctx.who * 17L + Math.abs(nanos % 997L);
     FishLoot loot = pickFishLoot(ctx.root, seed);

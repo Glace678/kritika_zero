@@ -418,7 +418,11 @@ public final class LoopG06HomesteadLifecycleRegression {
     }
     for (int s = 0; s < cap; s++) {
       insertInv(db, 1, matTab, s, "Dummy_Mat_" + s, 1);
-      insertInv(db, 1, consumeTab, s, "Dummy_Con_" + s, 1);
+      if (s == 0) {
+        insertInv(db, 1, consumeTab, 0, "Consume_Fishing_Bait_01", 2);
+      } else {
+        insertInv(db, 1, consumeTab, s, "Dummy_Con_" + s, 1);
+      }
     }
 
     // 1. Harvest rollback on full inventory

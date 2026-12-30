@@ -100,6 +100,7 @@ public final class Phase9RoundTwoRegression {
                 + ")");
       }
 
+      int consumeTab = org.jfzr.util.InventoryTabIndex.of("CONSUME_TAB");
       statement.executeUpdate(
           "INSERT INTO character_inventory(character_id,item_id,stack_count,id,slot_index,tab) VALUES"
               + "(1,'Card_A',6,1,1,1),(1,'Rg09_Soul_Blaze_MIDDLE_Bind',8,2,2,1),"
@@ -107,7 +108,10 @@ public final class Phase9RoundTwoRegression {
               + "(1,'Material_Crest_NormalGrowth',1,4,4,3),"
               + "(1,'Material_Crest_AdvancedGrowth',3,5,5,3),"
               + "(1,'Transform_A',2,6,6,1),(1,'Plant_Food',2,7,7,3),"
-              + "(1,'Material_A',6,8,8,3)");
+              + "(1,'Material_A',6,8,8,3),"
+              + "(1,'Consume_Fishing_Bait_01',10,9,9,"
+              + consumeTab
+              + ")");
     }
   }
 
