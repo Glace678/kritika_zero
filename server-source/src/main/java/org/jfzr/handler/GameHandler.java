@@ -526,6 +526,21 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       closeChannelQuietly(session);
       return;
     }
+    var activeBan =
+        org.jfzr.fairplay.FairPlayBanStore.checkLiveSessionBan(this.ctx.database(), session);
+    if (activeBan != null) {
+      log.warn(
+          "[FairPlay] disconnected banned game session account={} charId={} route={} op={} banId={} reason={}",
+          session.account(),
+          session.characterId(),
+          target.name(),
+          packet.opcodeHex(),
+          activeBan.get("id"),
+          activeBan.get("reason"));
+      session.revoke();
+      closeChannelQuietly(session);
+      return;
+    }
     if (target.requiresCharacter() && session.characterId() <= 0) {
       log.warn(
           "[Game] blocked pre-character packet route={} op={} session={} account={}",
@@ -539,6 +554,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       recordLoadingGateBlocked(session, packet, target);
       return;
     }
+    checkRouteProtocolMessage(session, packet, target.name());
     try {
       if (target.preparation() != Preparation.IMMEDIATE) {
         TownServiceRouter.notePosition(this, session, packet);
@@ -556,6 +572,26 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         closeChannelQuietly(session);
       }
     }
+  }
+
+  private void checkRouteProtocolMessage(Session session, Packet packet, String routeName) {
+    org.jfzr.fairplay.EconomyAndProtocolValidator.Scene required =
+        switch (routeName) {
+          case "economy.order", "character.bank" ->
+              org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.TOWN;
+          case "combat.statusBuffAction", "endgame.rift" ->
+              org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.STAGE;
+          default -> null;
+        };
+    if (required == null) {
+      return;
+    }
+    org.jfzr.fairplay.EconomyAndProtocolValidator.Scene actual =
+        (session.villageEntry() || session.stageRoom() == null)
+            ? org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.TOWN
+            : org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.STAGE;
+    org.jfzr.fairplay.FairPlayReportBridge.checkProtocolMessage(
+        this.ctx.database(), session, actual, required, packet.bodyLength(), 4096L);
   }
 
   private void logRouteFailure(
@@ -676,6 +712,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   @Override
   public void onDisconnect(Session session) {
+    org.jfzr.fairplay.FairPlayBanStore.clearSessionRecheck(session);
     if (session == null) {
       SessionGatewayRouter.onDisconnect(this, null, false);
       return;

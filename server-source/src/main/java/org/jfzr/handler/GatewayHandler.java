@@ -55,6 +55,7 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
     this.ctx = inputCtx;
     this.loginFrames = inputCtx.loginFrames();
     this.requests = new GatewayBusinessRequests(inputCtx, loginFrames);
+    org.jfzr.fairplay.FairPlayBanStore.bindSessions(inputCtx.database(), inputCtx.sessions());
   }
 
   @Override
@@ -100,6 +101,22 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
       clientSession.revoke();
       closeChannelQuietly(clientSession);
       return;
+    }
+    if (!clientSession.account().isEmpty() && packet.opcode() != OP_LOGON) {
+      var activeBan =
+          org.jfzr.fairplay.FairPlayBanStore.checkLiveSessionBan(
+              this.ctx.database(), clientSession);
+      if (activeBan != null) {
+        log.warn(
+            "[FairPlay] disconnected banned gateway session account={} op=0x{} banId={} reason={}",
+            clientSession.account(),
+            Integer.toHexString(packet.opcode()).toUpperCase(),
+            activeBan.get("id"),
+            activeBan.get("reason"));
+        clientSession.revoke();
+        closeChannelQuietly(clientSession);
+        return;
+      }
     }
     this.requests.beginPacket(clientSession, packet);
     switch (packet.opcode()) {
@@ -469,6 +486,7 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
 
   @Override
   public void onDisconnect(Session clientSession) {
+    org.jfzr.fairplay.FairPlayBanStore.clearSessionRecheck(clientSession);
     log.info("[Gateway] \u65ad\u5f00 account='{}'", clientSession.account());
   }
 }

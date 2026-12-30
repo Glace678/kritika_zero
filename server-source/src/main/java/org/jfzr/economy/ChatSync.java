@@ -286,8 +286,9 @@ public final class ChatSync {
     if (isAccountSilenced(db, owner)) {
       return new Result(Status.MUTED, 0, senderName, "");
     }
+    // Chat is allowed in all scenes (Scene.ANY checks length/rate only; scene-restricted routes check PHASE in GameHandler).
     org.jfzr.fairplay.EconomyAndProtocolValidator.Scene scene =
-        sender.stageRoom() != null
+        (!sender.villageEntry() && sender.stageRoom() != null)
             ? org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.STAGE
             : org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.TOWN;
     org.jfzr.fairplay.FairPlayReportBridge.checkProtocolMessage(

@@ -18,12 +18,14 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.StringJoiner;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.game.GameContext;
 import org.slf4j.LoggerFactory;
 
@@ -70,8 +72,13 @@ public final class LauncherApi implements AutoCloseable {
         launcherApi.localLaunches.remove(acceptKey, key);
 
         try {
-          return launcherApi.accountsEnabled(acceptKey);
+          boolean enabled = launcherApi.accountsEnabled(acceptKey);
+          if (!enabled) {
+            launcherApi.revokeAccountCredentials(acceptKey);
+          }
+          return enabled;
         } catch (Exception failure) {
+          launcherApi.revokeAccountCredentials(acceptKey);
           return false;
         }
       } else {
@@ -241,9 +248,12 @@ public final class LauncherApi implements AutoCloseable {
   private void replyWithTicket(HttpExchange httpExchange, HashMap<String, String> lookup)
       throws Exception {
     LauncherApi.Credential credential = this.sessions.get(lookup.getOrDefault("session", ""));
-    if (credential != null
-        && credential.expires() >= System.currentTimeMillis()
-        && this.accountsEnabled(credential.account())) {
+    if (credential != null && credential.expires() >= System.currentTimeMillis()) {
+      if (!this.accountsEnabled(credential.account())) {
+        this.revokeAccountCredentials(credential.account());
+        reply(httpExchange, 401, "error", "登录已过期，请重新登录");
+        return;
+      }
       String currentIssue = this.issue(this.tickets, credential.account(), 300000L);
       this.localLaunches.entrySet().removeIf(entry -> !this.tickets.containsKey(entry.getValue()));
       String currentText = this.localLaunches.put(credential.account(), currentIssue);
@@ -259,12 +269,27 @@ public final class LauncherApi implements AutoCloseable {
     return;
   }
 
+  private void revokeAccountCredentials(String account) {
+    if (account == null || account.isBlank()) {
+      return;
+    }
+    this.sessions.entrySet().removeIf(entry -> entry.getValue().account().equalsIgnoreCase(account));
+    this.tickets.entrySet().removeIf(entry -> entry.getValue().account().equalsIgnoreCase(account));
+    this.localLaunches.keySet().removeIf(key -> key.equalsIgnoreCase(account));
+  }
+
   private boolean accountsEnabled(String accountsEnabledKey) throws Exception {
+    if (accountsEnabledKey == null || accountsEnabledKey.isBlank()) {
+      return false;
+    }
+    if (FairPlayBanStore.activeBan(this.ctx.database(), accountsEnabledKey, 0L, "") != null) {
+      return false;
+    }
     boolean enabled;
     try (Connection connection = this.ctx.database().open();
         PreparedStatement findAccount =
-            connection.prepareStatement("SELECT banned FROM account WHERE login=?"); ) {
-      findAccount.setString(1, accountsEnabledKey);
+            connection.prepareStatement("SELECT banned FROM account WHERE LOWER(login)=?"); ) {
+      findAccount.setString(1, accountsEnabledKey.toLowerCase(Locale.ROOT));
 
       try (ResultSet rows = findAccount.executeQuery()) {
         enabled = rows.next() && rows.getInt(1) == 0;
