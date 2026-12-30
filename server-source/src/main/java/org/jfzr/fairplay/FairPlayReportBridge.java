@@ -7,10 +7,17 @@ package org.jfzr.fairplay;
 
 import java.net.InetSocketAddress;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.admin.ServerTuning;
 import org.jfzr.data.Database;
@@ -323,7 +330,8 @@ public final class FairPlayReportBridge {
         }
       }
       if (!signal.allowedEvent()) {
-        recordReadOnlyRiskSignal(db, session, state, ownerOf(session), accountOf(session), signal);
+        recordReadOnlyRiskSignal(
+            db, session, state, ownerOf(session), accountOf(session), signal, false);
       }
       return signal;
     } catch (Exception ex) {
@@ -376,7 +384,8 @@ public final class FairPlayReportBridge {
         }
       }
       if (!signal.allowedEvent()) {
-        recordReadOnlyRiskSignal(db, session, state, ownerOf(session), accountOf(session), signal);
+        recordReadOnlyRiskSignal(
+            db, session, state, ownerOf(session), accountOf(session), signal, false);
       }
       return signal;
     } catch (Exception ex) {
@@ -405,31 +414,102 @@ public final class FairPlayReportBridge {
       return List.of();
     }
     Collection<EconomyAndProtocolValidator.Entry> extra = other == null ? List.of() : other;
+    List<EconomyAndProtocolValidator.Collision> collisions;
+    Map<Long, String> resolvedAccounts;
     try (Connection conn = db.open()) {
-      List<EconomyAndProtocolValidator.Collision> collisions =
-          EconomyAndProtocolValidator.inventory(conn, extra);
+      boolean scopedToSession = session != null && session.characterId() > 0;
+      collisions =
+          scopedToSession
+              ? EconomyAndProtocolValidator.inventoryForCharacter(
+                  conn, session.characterId(), extra)
+              : EconomyAndProtocolValidator.inventory(conn, extra);
       if (collisions.isEmpty()) {
         return List.of();
       }
-      SessionState state = session == null ? null : stateOf(session);
-      for (EconomyAndProtocolValidator.Collision collision : collisions) {
-        Signal signal = collision.signal();
-        long owner =
-            session != null && session.characterId() > 0
-                ? session.characterId()
-                : collision.first().owner();
-        String account = session != null ? accountOf(session) : "";
-        if (state != null) {
-          state.lastSignal = signal;
-          state.highRisk = true;
-        }
-        recordReadOnlyRiskSignal(db, session, state, owner, account, signal);
-      }
-      return collisions;
+      resolvedAccounts = resolveAccountsForCollisions(conn, collisions, session);
     } catch (Exception ex) {
       log.debug("[fairplay] inventory snapshot audit skipped: {}", ex.getMessage());
       return List.of();
     }
+    boolean allowEnforcement = shouldEnforceBan(db);
+    SessionState state = session == null ? null : stateOf(session);
+    for (EconomyAndProtocolValidator.Collision collision : collisions) {
+      recordInventoryCollision(db, session, state, collision, resolvedAccounts, allowEnforcement);
+    }
+    return collisions;
+  }
+
+  private static Map<Long, String> resolveAccountsForCollisions(
+      Connection conn,
+      List<EconomyAndProtocolValidator.Collision> collisions,
+      Session session) {
+    long sessionCharId = session != null ? session.characterId() : 0L;
+    Map<Long, String> accounts = new HashMap<>();
+    for (EconomyAndProtocolValidator.Collision collision : collisions) {
+      for (long owner : collisionOwners(collision)) {
+        if (owner != sessionCharId && !accounts.containsKey(owner)) {
+          accounts.put(owner, resolveAccountLogin(conn, owner));
+        }
+      }
+    }
+    return accounts;
+  }
+
+  private static void recordInventoryCollision(
+      Database db,
+      Session session,
+      SessionState state,
+      EconomyAndProtocolValidator.Collision collision,
+      Map<Long, String> resolvedAccounts,
+      boolean allowEnforcement) {
+    Signal signal = collision.signal();
+    for (long targetOwner : collisionOwners(collision)) {
+      boolean isCurrentSession = session != null && session.characterId() == targetOwner;
+      if (isCurrentSession && state != null) {
+        state.lastSignal = signal;
+        state.highRisk = true;
+      }
+      Session targetSession = isCurrentSession ? session : null;
+      SessionState targetState = isCurrentSession ? state : null;
+      String targetAccount =
+          isCurrentSession
+              ? accountOf(session)
+              : resolvedAccounts.getOrDefault(targetOwner, "");
+      recordReadOnlyRiskSignal(
+          db, targetSession, targetState, targetOwner, targetAccount, signal, allowEnforcement);
+    }
+  }
+
+  private static Set<Long> collisionOwners(EconomyAndProtocolValidator.Collision collision) {
+    Set<Long> owners = new LinkedHashSet<>(2);
+    if (collision.first() != null && collision.first().owner() > 0) {
+      owners.add(collision.first().owner());
+    }
+    if (collision.second() != null && collision.second().owner() > 0) {
+      owners.add(collision.second().owner());
+    }
+    return owners;
+  }
+
+  private static String resolveAccountLogin(Connection conn, long characterId) {
+    if (conn == null || characterId <= 0) {
+      return "";
+    }
+    String sql =
+        "SELECT a.login FROM game_character ch "
+            + "JOIN account a ON a.id = ch.account_id WHERE ch.id = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          String login = rs.getString(1);
+          return login == null ? "" : login.trim();
+        }
+      }
+    } catch (SQLException ex) {
+      log.debug("[fairplay] account lookup fallback for char {}: {}", characterId, ex.getMessage());
+    }
+    return "";
   }
 
   /**
@@ -542,9 +622,7 @@ public final class FairPlayReportBridge {
     }
     var engine = FairPlayRiskRegistry.engineFor(db, session.account(), owner, policyFor(db));
     FairPlayEnforcementEngine.Decision decision = engine.assessMonotonic(owner, nowMs, signal);
-    boolean enforceBan =
-        Boolean.getBoolean("jfzr.p9.fairplayEnforce")
-            && ServerTuning.factor(db, "enforce") >= 0.5;
+    boolean enforceBan = shouldEnforceBan(db);
     String remoteIp = extractRemoteIp(session);
     try {
       long banId =
@@ -573,25 +651,46 @@ public final class FairPlayReportBridge {
     return "";
   }
 
+  private static boolean shouldEnforceBan(Database db) {
+    return db != null
+        && Boolean.getBoolean("jfzr.p9.fairplayEnforce")
+        && ServerTuning.factor(db, "enforce") >= 0.5;
+  }
+
   private static void recordReadOnlyRiskSignal(
       Database db,
       Session session,
       SessionState state,
       long owner,
       String account,
-      Signal signal) {
+      Signal signal,
+      boolean allowEnforcement) {
     if (signal == null || signal.allowedEvent()) {
       return;
     }
-    long safeOwner = owner > 0 ? owner : 1L;
+    if (owner <= 0) {
+      log.warn(
+          "[fairplay] ignoring read-only risk signal {} with non-positive owner={}",
+          signal.kind(),
+          owner);
+      return;
+    }
     String safeAccount = account == null ? "" : account;
     FairPlayEnforcementEngine.Decision decision;
     if (db != null) {
-      var engine =
-          FairPlayRiskRegistry.engineFor(db, safeAccount, safeOwner, policyFor(db));
-      decision = engine.assessMonotonic(safeOwner, System.currentTimeMillis(), signal);
+      var engine = FairPlayRiskRegistry.engineFor(db, safeAccount, owner, policyFor(db));
+      decision = engine.assessMonotonic(owner, System.currentTimeMillis(), signal);
+      String remoteIp = allowEnforcement ? extractRemoteIp(session) : "";
       try {
-        FairPlayBanStore.enforceDecision(db, null, decision, safeAccount, "", false);
+        long banId =
+            FairPlayBanStore.enforceDecision(
+                db, null, decision, safeAccount, remoteIp, allowEnforcement);
+        if (allowEnforcement && banId > 0 && session != null && session.characterId() == owner) {
+          session.revoke();
+          if (session.channel() != null) {
+            session.channel().close();
+          }
+        }
       } catch (Exception failure) {
         log.warn("[fairplay] read-only evidence fallback to observation: {}", failure.getMessage());
         SessionObservations.add(db, decision);
@@ -600,12 +699,12 @@ public final class FairPlayReportBridge {
     }
     if (state != null) {
       synchronized (state) {
-        decision = state.scorer.assessMonotonic(safeOwner, nextDecisionMs(state), signal);
+        decision = state.scorer.assessMonotonic(owner, nextDecisionMs(state), signal);
       }
     } else {
       decision =
           new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard())
-              .assessMonotonic(safeOwner, System.currentTimeMillis(), signal);
+              .assessMonotonic(owner, System.currentTimeMillis(), signal);
     }
     SessionObservations.add(null, decision);
   }

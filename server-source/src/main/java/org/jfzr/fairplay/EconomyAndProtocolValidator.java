@@ -82,6 +82,52 @@ public final class EconomyAndProtocolValidator {
     return consistency(entries);
   }
 
+  /**
+   * Read-only inventory OID conflict query scoped to non-zero OIDs held by {@code characterId}.
+   * Returns both same-character duplicates and cross-character collisions sharing those OIDs
+   * without scanning unrelated characters.
+   */
+  public static List<Collision> inventoryForCharacter(
+      Connection connection, long characterId, Collection<Entry> other) throws SQLException {
+    if (characterId <= 0) {
+      return List.of();
+    }
+    var entries = new ArrayList<Entry>();
+    var targetOids = new HashSet<Long>();
+    String sql =
+        "SELECT ci.id, ci.character_id, ci.item_serial, ci.item_serial_hi "
+            + "FROM character_inventory ci "
+            + "WHERE (ci.item_serial != 0 OR ci.item_serial_hi != 0) "
+            + "AND EXISTS ("
+            + "SELECT 1 FROM character_inventory mine "
+            + "WHERE mine.character_id = ? "
+            + "AND mine.item_serial = ci.item_serial "
+            + "AND mine.item_serial_hi = ci.item_serial_hi)";
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, characterId);
+      try (var rows = statement.executeQuery()) {
+        while (rows.next()) {
+          long oid = Integer.toUnsignedLong(rows.getInt(3)) | ((long) rows.getInt(4) << 32);
+          if (oid != 0) {
+            targetOids.add(oid);
+            entries.add(
+                new Entry(oid, new Position(rows.getLong(2), Container.BAG, rows.getLong(1))));
+          }
+        }
+      }
+    }
+    if (other != null) {
+      for (Entry entry : other) {
+        if (entry != null
+            && entry.held() != null
+            && (entry.held().owner() == characterId || targetOids.contains(entry.oid()))) {
+          entries.add(entry);
+        }
+      }
+    }
+    return consistency(entries);
+  }
+
   private long last = -1, sequence = -1, lastBusiness = -1;
   private double credits = 80, business = 30;
 
