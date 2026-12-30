@@ -23,6 +23,8 @@ import org.jfzr.session.SessionManager;
 public final class AdminControlPlane implements AutoCloseable {
   private static final int MAX_UNAUTH_PER_IP = 4;
   private static final int MAX_UNAUTH_TOTAL = 12;
+  private static final int MAX_STATIC_PER_IP = 4;
+  private static final int MAX_STATIC_TOTAL = 8;
   private static final long BODY_READ_TIMEOUT_MS = 2000L;
   private static final org.slf4j.Logger log =
       org.slf4j.LoggerFactory.getLogger(AdminControlPlane.class);
@@ -39,6 +41,12 @@ public final class AdminControlPlane implements AutoCloseable {
           "/mark.svg", "image/svg+xml");
 
   private static final class ReadTimeoutException extends IOException {}
+
+  private enum QuotaBucket {
+    NONE,
+    UNAUTH,
+    STATIC
+  }
 
   // Only the test source set implements this extension, with its own new isolated SQLite store.
   interface Rehearsal {
@@ -63,10 +71,13 @@ public final class AdminControlPlane implements AutoCloseable {
   private static final int MAX_USER_STREAMS = 2;
   private final Semaphore inFlight = new Semaphore(48);
   private final Semaphore unauthInFlight = new Semaphore(MAX_UNAUTH_TOTAL);
+  private final Semaphore staticInFlight = new Semaphore(MAX_STATIC_TOTAL);
   private final Semaphore streams = new Semaphore(12);
   private final Semaphore generalStreams = new Semaphore(10);
   private final ConcurrentHashMap<String, Integer> unauthByIp = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, Integer> staticByIp = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, AtomicInteger> userStreams = new ConcurrentHashMap<>();
+  private final Map<String, byte[]> staticAssets;
   private final ExecutorService tasks = newWorkerPool();
   private final ScheduledExecutorService readWatchdog =
       Executors.newSingleThreadScheduledExecutor(r -> daemonThread("admin-read-timeout", r));
@@ -211,8 +222,9 @@ public final class AdminControlPlane implements AutoCloseable {
     gm = writes ? new LiveGmOperator(db, sessions, engine, bindHost, adminHost) : null;
     data = new ConsoleData(db, sessions, engine, observed, gm);
     try {
+      staticAssets = loadStaticAssets();
       configureHttpTimeouts();
-      server = HttpServer.create(new InetSocketAddress(bind, port), 24);
+      server = HttpServer.create(new InetSocketAddress(bind, port), 128);
       server.setExecutor(tasks);
       server.createContext("/", this::handle);
       server.start();
@@ -309,47 +321,85 @@ public final class AdminControlPlane implements AutoCloseable {
     reply(httpExchange, 429, Map.of("error", "busy"));
   }
 
-  private boolean requiresUnauthQuota(HttpExchange httpExchange, String addr) throws Exception {
-    String path = httpExchange.getRequestURI().getRawPath();
-    if ("GET".equals(httpExchange.getRequestMethod()) && CONTENT.containsKey(path)) {
-      return false;
+  private static Map<String, byte[]> loadStaticAssets() throws IOException {
+    var cache = new HashMap<String, byte[]>(CONTENT.size());
+    for (String path : CONTENT.keySet()) {
+      String name = path.equals("/") ? "/index.html" : path;
+      try (var in = AdminControlPlane.class.getResourceAsStream("/admin-console" + name)) {
+        if (in != null) {
+          cache.put(path, in.readAllBytes());
+        }
+      }
     }
+    return Map.copyOf(cache);
+  }
+
+  private boolean hasValidSession(HttpExchange httpExchange, String addr) throws Exception {
     String token = cookie(httpExchange);
     if (token == null) {
-      return true;
+      return false;
     }
     try {
       auth.validate(token, addr, null, false);
-      return false;
-    } catch (AdminAuth.Denied ex) {
       return true;
+    } catch (AdminAuth.Denied ex) {
+      return false;
     }
   }
 
-  private boolean tryAcquireUnauth(String addr) {
-    if (!unauthInFlight.tryAcquire()) {
+  private QuotaBucket classifyQuota(HttpExchange httpExchange, String addr) throws Exception {
+    if (hasValidSession(httpExchange, addr)) {
+      return QuotaBucket.NONE;
+    }
+    String path = httpExchange.getRequestURI().getRawPath();
+    if ("GET".equals(httpExchange.getRequestMethod()) && CONTENT.containsKey(path)) {
+      return QuotaBucket.STATIC;
+    }
+    return QuotaBucket.UNAUTH;
+  }
+
+  private static boolean tryAcquireQuota(
+      Semaphore total, ConcurrentHashMap<String, Integer> byIp, int maxPerIp, String addr) {
+    if (!total.tryAcquire()) {
       return false;
     }
     var acquired = new boolean[1];
-    unauthByIp.compute(
+    byIp.compute(
         addr,
         (key, count) -> {
           int current = count == null ? 0 : count;
-          if (current >= MAX_UNAUTH_PER_IP) {
+          if (current >= maxPerIp) {
             return count;
           }
           acquired[0] = true;
           return current + 1;
         });
     if (!acquired[0]) {
-      unauthInFlight.release();
+      total.release();
     }
     return acquired[0];
   }
 
-  private void releaseUnauth(String addr) {
-    unauthByIp.computeIfPresent(addr, (key, count) -> count <= 1 ? null : count - 1);
-    unauthInFlight.release();
+  private static void releaseQuota(
+      Semaphore total, ConcurrentHashMap<String, Integer> byIp, String addr) {
+    byIp.computeIfPresent(addr, (key, count) -> count <= 1 ? null : count - 1);
+    total.release();
+  }
+
+  private boolean tryAcquireBucket(QuotaBucket bucket, String addr) {
+    return switch (bucket) {
+      case NONE -> true;
+      case UNAUTH -> tryAcquireQuota(unauthInFlight, unauthByIp, MAX_UNAUTH_PER_IP, addr);
+      case STATIC -> tryAcquireQuota(staticInFlight, staticByIp, MAX_STATIC_PER_IP, addr);
+    };
+  }
+
+  private void releaseBucket(QuotaBucket bucket, String addr) {
+    switch (bucket) {
+      case UNAUTH -> releaseQuota(unauthInFlight, unauthByIp, addr);
+      case STATIC -> releaseQuota(staticInFlight, staticByIp, addr);
+      case NONE -> {}
+    }
   }
 
   private void handle(HttpExchange httpExchange) throws IOException {
@@ -364,21 +414,25 @@ public final class AdminControlPlane implements AutoCloseable {
           "default-src 'self'; frame-ancestors 'none'; "
               + "base-uri 'none'; object-src 'none'; form-action 'self'");
       String addr = httpExchange.getRemoteAddress().getAddress().getHostAddress();
-      boolean unauth = false;
+      if (!allowed.contains(addr)) {
+        currentHeaders.set("Connection", "close");
+        recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, "cidr_denied", 403);
+        reply(httpExchange, 403, Map.of("error", "access_denied"));
+        return;
+      }
+      QuotaBucket bucket;
       try {
-        unauth = requiresUnauthQuota(httpExchange, addr);
+        bucket = classifyQuota(httpExchange, addr);
       } catch (Exception ex) {
         reply(httpExchange, 500, Map.of("error", "unavailable"));
         return;
       }
-      if (unauth && !tryAcquireUnauth(addr)) {
+      if (!tryAcquireBucket(bucket, addr)) {
         rejectBusy(httpExchange);
         return;
       }
       if (!inFlight.tryAcquire()) {
-        if (unauth) {
-          releaseUnauth(addr);
-        }
+        releaseBucket(bucket, addr);
         rejectBusy(httpExchange);
         return;
       }
@@ -392,28 +446,23 @@ public final class AdminControlPlane implements AutoCloseable {
         reply(httpExchange, 400, Map.of("error", "invalid_request"));
       } catch (Exception ex) {
         log.warn("[admin-http] internal request failure path={}", httpExchange.getRequestURI().getRawPath(), ex);
+        httpExchange.getResponseHeaders().remove("Set-Cookie");
         reply(httpExchange, 500, Map.of("error", "unavailable"));
       } finally {
         inFlight.release();
-        if (unauth) {
-          releaseUnauth(addr);
-        }
+        releaseBucket(bucket, addr);
       }
     }
   }
 
   private void serveContent(HttpExchange httpExchange, String path) throws Exception {
-    String name = path.equals("/") ? "/index.html" : path;
-    try (var in = getClass().getResourceAsStream("/admin-console" + name)) {
-      if (in == null) {
-        throw new AdminAuth.Denied(404);
-      }
-
-      byte[] bytes = in.readAllBytes();
-      httpExchange.getResponseHeaders().set("Content-Type", CONTENT.get(path));
-      httpExchange.sendResponseHeaders(200, bytes.length);
-      httpExchange.getResponseBody().write(bytes);
+    byte[] bytes = staticAssets.get(path);
+    if (bytes == null) {
+      throw new AdminAuth.Denied(404);
     }
+    httpExchange.getResponseHeaders().set("Content-Type", CONTENT.get(path));
+    httpExchange.sendResponseHeaders(200, bytes.length);
+    httpExchange.getResponseBody().write(bytes);
   }
 
   private boolean isAllowedHost(String host) {
@@ -430,6 +479,17 @@ public final class AdminControlPlane implements AutoCloseable {
     return host.equals(bindHost + suffix);
   }
 
+  private boolean isAllowedOrigin(String origin, String host) {
+    if (origin == null) {
+      return true;
+    }
+    if (host == null) {
+      return false;
+    }
+    String expectedScheme = secureCookie ? "https://" : "http://";
+    return origin.equals(expectedScheme + host);
+  }
+
   private String sessionCookie(String value, int maxAge) {
     String base = "P9=" + value + "; Path=/; SameSite=Strict; HttpOnly; Max-Age=" + maxAge;
     if (secureCookie) {
@@ -444,9 +504,7 @@ public final class AdminControlPlane implements AutoCloseable {
     String host = headers.getFirst("Host");
     String origin = headers.getFirst("Origin");
     boolean hostOk = isAllowedHost(host);
-    if (!allowed.contains(addr)
-        || !hostOk
-        || (origin != null && !origin.equals("http://" + host))) {
+    if (!hostOk || !isAllowedOrigin(origin, host)) {
       recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, "origin_or_host", 403);
       throw new AdminAuth.Denied(403);
     }

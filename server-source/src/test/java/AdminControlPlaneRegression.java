@@ -5,6 +5,7 @@ import java.net.http.*;
 import java.nio.file.*;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.regex.*;
 import org.jfzr.admin.*;
 import org.jfzr.admin.AdminConsoleLab;
@@ -55,10 +56,18 @@ public final class AdminControlPlaneRegression {
 
   private static HttpResponse<String> post(String path, Account account, String body, int status)
       throws Exception {
+    return post(path, account, body, null, status);
+  }
+
+  private static HttpResponse<String> post(
+      String path, Account account, String body, String origin, int status) throws Exception {
     var builder =
         request(path, account).header("Content-Type", "application/x-www-form-urlencoded");
     if (account != null) {
       builder.header("X-P9-CSRF", account.csrf);
+    }
+    if (origin != null) {
+      builder.header("Origin", origin);
     }
 
     var resp =
@@ -235,6 +244,10 @@ public final class AdminControlPlaneRegression {
       verifyNonLoopbackConfiguredChild();
       return;
     }
+    if (args.length > 0 && args[0].equals("--cidr-denied-child")) {
+      verifyEntryCidrRejectionChild();
+      return;
+    }
     var dir = Files.createTempDirectory("p9-console-");
     try (var db = new Database(dir.resolve("fixture.db").toString())) {
       try (var connection = db.open();
@@ -291,6 +304,8 @@ public final class AdminControlPlaneRegression {
           verifyFailClosedConfig(db, sessions);
           verifyNonLoopbackChildProcess();
           verifySlowPostAndUnauthIpLimits(db, sessions);
+          verifyEntryCidrRejectionChildProcess();
+          verifyStaticQuotaIsolationAndCache(db, sessions);
           verifyLoginAuditFailureDoesNotLeakCookieOrSession(sessions);
         }
         try (var currentConnection = db.open()) {
@@ -596,11 +611,31 @@ public final class AdminControlPlaneRegression {
     System.clearProperty("jfzr.p9.adminSecureCookie");
     try (var plain = new AdminControlPlane(db, sessions, 0, copy)) {
       URI savedBase = base;
-      base = URI.create("http://127.0.0.1:" + plain.port());
+      int port = plain.port();
+      base = URI.create("http://127.0.0.1:" + port);
       try {
         var res = post("/api/login", null, "user=admin&password=" + TEST_PASSWORD, 200);
         String cookie = res.headers().firstValue("Set-Cookie").orElseThrow();
         check(!cookie.contains("Secure"), "default login cookie omits Secure");
+
+        String httpOrigin = "http://127.0.0.1:" + port;
+        String httpsOrigin = "https://127.0.0.1:" + port;
+        var httpOriginLogin =
+            post("/api/login", null, "user=admin&password=" + TEST_PASSWORD, httpOrigin, 200);
+        String httpOriginCookie = httpOriginLogin.headers().firstValue("Set-Cookie").orElseThrow();
+        check(!httpOriginCookie.contains("Secure"), "http origin login cookie omits Secure");
+        Matcher csrf = Pattern.compile("\"csrf\":\"([^\"]+)\"").matcher(httpOriginLogin.body());
+        check(csrf.find(), "default http origin csrf");
+        post(
+            "/api/logout",
+            new Account(httpOriginCookie.split(";")[0], csrf.group(1)),
+            "",
+            httpOrigin,
+            200);
+
+        post("/api/login", null, "user=admin&password=" + TEST_PASSWORD, httpsOrigin, 403);
+        String httpsGet = rawHttpGet(port, "127.0.0.1:" + port, httpsOrigin);
+        check(httpsGet.startsWith("HTTP/1.1 403"), "default secureCookie=false rejects https origin");
       } finally {
         base = savedBase;
       }
@@ -741,6 +776,256 @@ public final class AdminControlPlaneRegression {
     }
   }
 
+  private static String rawHttpPost(int port, String hostHeader, String path, String body)
+      throws Exception {
+    byte[] payload = body.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    try (var sock = new Socket("127.0.0.1", port)) {
+      sock.setSoTimeout(3000);
+      var req = new StringBuilder();
+      req.append("POST ").append(path).append(" HTTP/1.1\r\n");
+      req.append("Host: ").append(hostHeader).append("\r\n");
+      req.append("Content-Type: application/x-www-form-urlencoded\r\n");
+      req.append("Content-Length: ").append(payload.length).append("\r\n");
+      req.append("Connection: close\r\n\r\n");
+      sock.getOutputStream().write(req.toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+      sock.getOutputStream().write(payload);
+      sock.getOutputStream().flush();
+      return new String(sock.getInputStream().readAllBytes());
+    }
+  }
+
+  private static boolean hasHeaderIgnoreCase(String rawResponse, String headerLine) {
+    return rawResponse.toLowerCase(Locale.ROOT).contains(headerLine.toLowerCase(Locale.ROOT));
+  }
+
+  private static void verifyEntryCidrRejectionChildProcess() throws Exception {
+    String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+    var pb =
+        new ProcessBuilder(
+            javaBin,
+            "-Xmx256m",
+            "-cp",
+            System.getProperty("java.class.path"),
+            "AdminControlPlaneRegression",
+            "--cidr-denied-child");
+    pb.environment().put("P9_ADMIN_PASSWORD", TEST_PASSWORD);
+    pb.redirectErrorStream(true);
+    Process child = pb.start();
+    String output = new String(child.getInputStream().readAllBytes());
+    int code = child.waitFor();
+    check(code == 0, "cidr-denied child failed (" + code + "): " + output);
+  }
+
+  private static void verifyEntryCidrRejectionChild() throws Exception {
+    String password = System.getenv("P9_ADMIN_PASSWORD");
+    check(password != null && password.length() >= 18, "cidr child password env");
+    int port;
+    try (var probe = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      port = probe.getLocalPort();
+    }
+    System.setProperty("jfzr.p9.adminPort", Integer.toString(port));
+    System.setProperty("jfzr.p9.adminBind", "0.0.0.0");
+    System.setProperty("jfzr.p9.adminAllow", "10.254.0.0/24");
+    System.setProperty("jfzr.p9.adminHost", "127.0.0.1");
+    var dir = Files.createTempDirectory("p9-cidr-denied-");
+    try (var db = new Database(dir.resolve("fixture.db").toString());
+        var api = AdminControlPlane.configured(db, new SessionManager())) {
+      check(api != null, "cidr child control plane started");
+      int boundPort = api.port();
+      Field inFlightField = AdminControlPlane.class.getDeclaredField("inFlight");
+      inFlightField.setAccessible(true);
+      Semaphore inFlight = (Semaphore) inFlightField.get(api);
+      String host = "127.0.0.1:" + boundPort;
+
+      // Even with all 48 inFlight permits exhausted, non-whitelisted IP must get 403 (not 429).
+      inFlight.acquire(48);
+      try {
+        String getDenied = rawHttpGet(boundPort, host, null);
+        check(
+            getDenied.startsWith("HTTP/1.1 403")
+                && getDenied.contains("access_denied")
+                && hasHeaderIgnoreCase(getDenied, "connection: close")
+                && hasHeaderIgnoreCase(getDenied, "x-frame-options: deny"),
+            "non-whitelisted GET / rejected at entry with 403 + Connection: close");
+        String postDenied =
+            rawHttpPost(boundPort, host, "/api/login", "user=admin&password=" + password);
+        check(
+            postDenied.startsWith("HTTP/1.1 403")
+                && postDenied.contains("access_denied")
+                && hasHeaderIgnoreCase(postDenied, "connection: close"),
+            "non-whitelisted POST /api/login rejected at entry with 403 + Connection: close");
+      } finally {
+        inFlight.release(48);
+      }
+
+      ExecutorService pool = Executors.newFixedThreadPool(8);
+      try {
+        List<Future<String>> futures = new ArrayList<>();
+        for (int i = 0; i < 16; i++) {
+          final int idx = i;
+          futures.add(
+              pool.submit(
+                  () -> {
+                    check(
+                        inFlight.availablePermits() == 48,
+                        "inFlight permits unconsumed during non-whitelisted traffic");
+                    return (idx % 2 == 0)
+                        ? rawHttpGet(boundPort, host, null)
+                        : rawHttpPost(
+                            boundPort, host, "/api/login", "user=admin&password=" + password);
+                  }));
+        }
+        for (Future<String> future : futures) {
+          String resp = future.get(5, TimeUnit.SECONDS);
+          check(
+              resp.startsWith("HTTP/1.1 403")
+                  && resp.contains("access_denied")
+                  && hasHeaderIgnoreCase(resp, "connection: close"),
+              "concurrent non-whitelisted request returns 403 + Connection: close");
+        }
+        check(inFlight.availablePermits() == 48, "inFlight permits remain 48 after burst");
+      } finally {
+        pool.shutdownNow();
+      }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void verifyStaticQuotaIsolationAndCache(Database db, SessionManager sessions)
+      throws Exception {
+    var secrets = new HashMap<String, char[]>();
+    secrets.put("admin", TEST_PASSWORD.toCharArray());
+    URI savedBase = base;
+    try (var plane = new AdminControlPlane(db, sessions, 0, secrets)) {
+      int port = plane.port();
+      String host = "127.0.0.1:" + port;
+      base = URI.create("http://" + host);
+
+      Field contentField = AdminControlPlane.class.getDeclaredField("CONTENT");
+      contentField.setAccessible(true);
+      Map<String, String> contentMap = (Map<String, String>) contentField.get(null);
+
+      Field assetsField = AdminControlPlane.class.getDeclaredField("staticAssets");
+      assetsField.setAccessible(true);
+      Map<String, byte[]> staticAssets = (Map<String, byte[]>) assetsField.get(plane);
+      check(staticAssets.size() == 9, "startup static cache holds all 9 assets");
+      check(staticAssets.keySet().equals(contentMap.keySet()), "static cache keys match CONTENT");
+      for (var entry : staticAssets.entrySet()) {
+        check(entry.getValue() != null && entry.getValue().length > 0, "cached asset non-empty: " + entry.getKey());
+      }
+      boolean unmodifiable = false;
+      try {
+        staticAssets.put("/evil", new byte[1]);
+      } catch (UnsupportedOperationException expected) {
+        unmodifiable = true;
+      }
+      check(unmodifiable, "static asset cache is immutable");
+      for (String path : contentMap.keySet()) {
+        var res = get(path, null, 200);
+        check(!res.body().isEmpty(), "cached static HTTP GET 200: " + path);
+      }
+
+      Field inFlightField = AdminControlPlane.class.getDeclaredField("inFlight");
+      inFlightField.setAccessible(true);
+      Semaphore inFlight = (Semaphore) inFlightField.get(plane);
+
+      Field unauthField = AdminControlPlane.class.getDeclaredField("unauthInFlight");
+      unauthField.setAccessible(true);
+      Semaphore unauthInFlight = (Semaphore) unauthField.get(plane);
+
+      Field staticField = AdminControlPlane.class.getDeclaredField("staticInFlight");
+      staticField.setAccessible(true);
+      Semaphore staticInFlight = (Semaphore) staticField.get(plane);
+
+      Field staticByIpField = AdminControlPlane.class.getDeclaredField("staticByIp");
+      staticByIpField.setAccessible(true);
+      ConcurrentHashMap<String, Integer> staticByIp =
+          (ConcurrentHashMap<String, Integer>) staticByIpField.get(plane);
+
+      var admin = login("admin", "SUPER_ADMIN");
+
+      // 1. Per-IP static limit (MAX_STATIC_PER_IP = 4): unauth GET / returns 429, admin still 200.
+      staticInFlight.acquire(4);
+      inFlight.acquire(4);
+      staticByIp.put("127.0.0.1", 4);
+      try {
+        String busyPerIp = rawHttpGet(port, host, null);
+        check(
+            busyPerIp.startsWith("HTTP/1.1 429")
+                && busyPerIp.contains("\"error\":\"busy\"")
+                && hasHeaderIgnoreCase(busyPerIp, "connection: close"),
+            "unauth static GET over per-IP limit returns 429 busy");
+        get("/api/session", admin, 200);
+        get("/", admin, 200);
+      } finally {
+        staticByIp.remove("127.0.0.1");
+        inFlight.release(4);
+        staticInFlight.release(4);
+      }
+      check(rawHttpGet(port, host, null).startsWith("HTTP/1.1 200"), "unauth GET / recovers to 200");
+      check(staticByIp.isEmpty(), "staticByIp cleaned up after static GET completes");
+
+      // 2. Global static limit (8) + unauth dynamic limit (12) still leaves 28 inFlight slots for admin.
+      staticInFlight.acquire(8);
+      unauthInFlight.acquire(12);
+      inFlight.acquire(20);
+      try {
+        check(inFlight.availablePermits() == 28, "admin retains 28 inFlight permits");
+        String busyGlobal = rawHttpGet(port, host, null);
+        check(
+            busyGlobal.startsWith("HTTP/1.1 429")
+                && busyGlobal.contains("\"error\":\"busy\"")
+                && hasHeaderIgnoreCase(busyGlobal, "connection: close"),
+            "unauth static GET over global limit returns 429 busy");
+        get("/api/session", admin, 200);
+      } finally {
+        inFlight.release(20);
+        unauthInFlight.release(12);
+        staticInFlight.release(8);
+      }
+
+      // 3. Concurrent burst of unauth static GETs alongside authenticated admin API calls.
+      ExecutorService pool = Executors.newFixedThreadPool(12);
+      try {
+        List<Future<Integer>> staticFutures = new ArrayList<>();
+        List<Future<Integer>> adminFutures = new ArrayList<>();
+        for (int i = 0; i < 16; i++) {
+          staticFutures.add(
+              pool.submit(
+                  () ->
+                      CLIENT
+                          .send(request("/", null).GET().build(), HttpResponse.BodyHandlers.ofString())
+                          .statusCode()));
+        }
+        for (int i = 0; i < 4; i++) {
+          adminFutures.add(
+              pool.submit(
+                  () ->
+                      CLIENT
+                          .send(
+                              request("/api/session", admin).GET().build(),
+                              HttpResponse.BodyHandlers.ofString())
+                          .statusCode()));
+        }
+        for (Future<Integer> future : staticFutures) {
+          int code = future.get(5, TimeUnit.SECONDS);
+          check(code == 200 || code == 429, "concurrent static GET status 200 or 429: " + code);
+        }
+        for (Future<Integer> future : adminFutures) {
+          int code = future.get(5, TimeUnit.SECONDS);
+          check(code == 200, "concurrent admin /api/session stays 200: " + code);
+        }
+      } finally {
+        pool.shutdownNow();
+      }
+      check(staticInFlight.availablePermits() == 8, "staticInFlight permits fully released");
+      check(inFlight.availablePermits() == 48, "inFlight permits fully released");
+      check(staticByIp.isEmpty(), "staticByIp empty after concurrent burst");
+    } finally {
+      base = savedBase;
+    }
+  }
+
   private static void verifyNonLoopbackConfiguredChild() throws Exception {
     String password = System.getenv("P9_ADMIN_PASSWORD");
     check(password != null && password.length() >= 18, "child password env");
@@ -764,10 +1049,35 @@ public final class AdminControlPlaneRegression {
           rawHttpGet(
               boundPort, "127.0.0.1:" + boundPort, "http://evil.attacker.example:" + boundPort);
       check(badOrigin.startsWith("HTTP/1.1 403"), "spoofed origin 403");
+      String httpsOrigin = "https://127.0.0.1:" + boundPort;
+      String httpOrigin = "http://127.0.0.1:" + boundPort;
+      String evilHttpsOrigin = "https://evil.attacker.example:" + boundPort;
+      String badHttpOrigin = rawHttpGet(boundPort, "127.0.0.1:" + boundPort, httpOrigin);
+      check(badHttpOrigin.startsWith("HTTP/1.1 403"), "secureCookie rejects http origin GET");
+      String badEvilHttpsOrigin = rawHttpGet(boundPort, "127.0.0.1:" + boundPort, evilHttpsOrigin);
+      check(badEvilHttpsOrigin.startsWith("HTTP/1.1 403"), "secureCookie rejects evil https origin");
       String valid = rawHttpGet(boundPort, "127.0.0.1:" + boundPort, null);
       check(valid.startsWith("HTTP/1.1 200"), "valid host 200");
 
       base = URI.create("http://127.0.0.1:" + boundPort);
+      post("/api/login", null, "user=admin&password=" + password, httpOrigin, 403);
+      post("/api/login", null, "user=admin&password=" + password, evilHttpsOrigin, 403);
+      var httpsLoginResp =
+          post("/api/login", null, "user=admin&password=" + password, httpsOrigin, 200);
+      String httpsLoginCookie = httpsLoginResp.headers().firstValue("Set-Cookie").orElseThrow();
+      check(httpsLoginCookie.contains("; Secure"), "secure cookie on https origin login");
+      Matcher httpsCsrf = Pattern.compile("\"csrf\":\"([^\"]+)\"").matcher(httpsLoginResp.body());
+      check(httpsCsrf.find(), "child https origin csrf");
+      var httpsLogoutResp =
+          post(
+              "/api/logout",
+              new Account(httpsLoginCookie.split(";")[0], httpsCsrf.group(1)),
+              "",
+              httpsOrigin,
+              200);
+      String httpsLogoutCookie = httpsLogoutResp.headers().firstValue("Set-Cookie").orElseThrow();
+      check(httpsLogoutCookie.contains("; Secure"), "secure cookie on https origin logout");
+
       var loginResp = post("/api/login", null, "user=admin&password=" + password, 200);
       String loginCookie = loginResp.headers().firstValue("Set-Cookie").orElseThrow();
       check(loginCookie.contains("; Secure"), "secure cookie on login");

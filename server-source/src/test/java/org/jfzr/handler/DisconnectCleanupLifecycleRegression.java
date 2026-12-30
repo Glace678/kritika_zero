@@ -25,9 +25,11 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.game.GameContext;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.pvp.PartyMiniGameBroadcaster;
 import org.jfzr.pvp.PartyMiniGameService;
 import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.pvp.RaidInstanceService;
@@ -55,6 +57,8 @@ public final class DisconnectCleanupLifecycleRegression {
       testSwitchChannelTakeoverCleansOldSession(ctx, handler, dao);
       testLateDisconnectDoesNotAffectNewSession(ctx, handler, dao);
       testConcurrentDisconnectVsTakeoverRace(ctx, handler, dao);
+      testMiniGameThreePlayerDisconnectBroadcasts(dao);
+      testThreePlayerMiniGameHostDisconnectHandover(ctx, handler, dao);
       System.out.println("PASS DisconnectCleanupLifecycleRegression checks=" + checks);
     } finally {
       if (ctx != null) {
@@ -265,6 +269,55 @@ public final class DisconnectCleanupLifecycleRegression {
     }
   }
 
+  private static void testThreePlayerMiniGameHostDisconnectHandover(
+      GameContext ctx, GameHandler handler, P12WaveStateDao dao) throws Exception {
+    String account = "acct_mg_3p_host_dc";
+    var ch = new EmbeddedChannel();
+    Session hostSession = registerGameSession(ctx, "mg3p", ch);
+    try {
+      handler.onPacket(hostSession, issueSwitchPacket(ctx, account));
+      int hostId = 1501;
+      int memberB = 1502;
+      int memberC = 1503;
+      hostSession.characterId(hostId);
+
+      long matchId = PartyMiniGameService.autoMatch(dao, hostId, "MGHost", 41);
+      PartyMiniGameService.autoMatch(dao, memberB, "MGB", 41);
+      PartyMiniGameService.autoMatch(dao, memberC, "MGC", 41);
+      PartyMiniGameService.setReady(dao, matchId, hostId, true);
+      PartyMiniGameService.setReady(dao, matchId, memberB, true);
+      PartyMiniGameService.setReady(dao, matchId, memberC, true);
+      long startAt = 50_000L;
+      check(PartyMiniGameService.startMatch(dao, matchId, hostId, startAt), "3p minigame started");
+
+      handler.onDisconnect(hostSession);
+      check("PLAYING".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + matchId)),
+          "3p minigame stays PLAYING after host disconnect");
+      check(queryInt(dao, "SELECT host_id FROM minigame_match WHERE match_id=" + matchId) == memberB,
+          "3p minigame host_id transferred to memberB on disconnect");
+      check(queryInt(dao, "SELECT active_actor_id FROM minigame_match WHERE match_id=" + matchId) == memberB,
+          "3p minigame active_actor_id transferred to memberB on disconnect");
+
+      PartyMiniGameService.performAction(dao, matchId, memberB, 1, startAt + 1_000L);
+      PartyMiniGameService.performAction(dao, matchId, memberC, 6, startAt + 2_000L);
+      PartyMiniGameService.performAction(dao, matchId, memberB, 1, startAt + 3_000L);
+      PartyMiniGameService.performAction(dao, matchId, memberC, 6, startAt + 4_000L);
+      PartyMiniGameService.performAction(dao, matchId, memberB, 1, startAt + 5_000L);
+      PartyMiniGameService.performAction(dao, matchId, memberC, 6, startAt + 6_000L);
+      PartyMiniGameService.performAction(dao, matchId, memberB, 1, startAt + 7_000L);
+      PartyMiniGameService.performAction(dao, matchId, memberC, 6, startAt + 8_000L);
+      check(PartyMiniGameService.goalEventStage(dao, matchId, memberC, startAt + 9_000L) > 0L,
+          "memberC goal recorded after host handover");
+      var settled = PartyMiniGameService.endEventStage(dao, matchId, memberB, startAt + 10_000L);
+      check(settled.newlySettled(), "new host memberB settles 3p match early");
+      check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + matchId)),
+          "3p minigame ENDED after new host settlement");
+    } finally {
+      ctx.sessions().remove(hostSession);
+      ch.finishAndReleaseAll();
+    }
+  }
+
   private static Thread runAtBarrier(
       CyclicBarrier barrier, AtomicReference<Throwable> failure, Runnable action) {
     Thread thread = new Thread(() -> {
@@ -307,6 +360,90 @@ public final class DisconnectCleanupLifecycleRegression {
     PartyMiniGameService.setReady(dao, matchId, charB, true);
     check(PartyMiniGameService.startMatch(dao, matchId, charA, 1000L), "minigame started");
     return matchId;
+  }
+
+  private static void testMiniGameThreePlayerDisconnectBroadcasts(P12WaveStateDao dao)
+      throws Exception {
+    Session s1 = new Session("dc-mg-1", null, Stage.GAME);
+    s1.characterId(1601);
+    s1.playerSerial(16001);
+    s1.account("MG1");
+    Session s2 = new Session("dc-mg-2", null, Stage.GAME);
+    s2.characterId(1602);
+    s2.playerSerial(16002);
+    s2.account("MG2");
+    Session s3 = new Session("dc-mg-3", null, Stage.GAME);
+    s3.characterId(1603);
+    s3.playerSerial(16003);
+    s3.account("MG3");
+    LinkedHashMap<String, List<Packet>> inbox = new LinkedHashMap<>();
+    inbox.put(s1.id(), new ArrayList<>());
+    inbox.put(s2.id(), new ArrayList<>());
+    inbox.put(s3.id(), new ArrayList<>());
+    PartyMiniGameService.setPacketSender(
+        (sess, pkt) -> inbox.computeIfAbsent(sess.id(), ignored -> new ArrayList<>()).add(pkt));
+    try {
+      for (Session s : List.of(s1, s2, s3)) {
+        LinkedHashMap<String, Object> ov = new LinkedHashMap<>();
+        PartyMiniGameService.handlePacket(
+            dao, s.characterId(), s, new Packet(PartyMiniGameService.OP_AUTO_MATCHING, new byte[0]), ov);
+        check(Integer.valueOf(0).equals(ov.get("Result")), "3p minigame auto match ok");
+      }
+      long matchId = queryInt(dao, "SELECT match_id FROM minigame_player WHERE character_id=1601");
+      for (Session s : List.of(s1, s2, s3)) {
+        LinkedHashMap<String, Object> ov = new LinkedHashMap<>();
+        PartyMiniGameService.handlePacket(
+            dao, s.characterId(), s, new Packet(PartyMiniGameService.OP_READY, new byte[0]), ov);
+        check(Integer.valueOf(0).equals(ov.get("Result")), "3p minigame ready ok");
+      }
+      LinkedHashMap<String, Object> startOv = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(
+          dao, 1601, s1, new Packet(PartyMiniGameService.OP_START, new byte[0]), startOv);
+      check(Integer.valueOf(0).equals(startOv.get("Result")), "3p minigame start ok");
+      inbox.values().forEach(List::clear);
+
+      // First disconnect (active actor 1601): remaining 2 players receive 55158 Leave with NextActorSerial=16002
+      PartyMiniGameService.onDisconnect(dao, 1601);
+      check(inbox.get(s1.id()).isEmpty(), "disconnected actor receives 0 Leave frames");
+      check(inbox.get(s2.id()).size() == 1 && inbox.get(s3.id()).size() == 1,
+          "remaining 2 players receive 55158 Leave");
+      for (Session peer : List.of(s2, s3)) {
+        Packet pkt = inbox.get(peer.id()).get(0);
+        check(pkt.opcode() == PartyMiniGameBroadcaster.S2C_LEAVE, "first disconnect emits 55158 Leave");
+        var dec = P12BinaryWireCodec.decodeS2c(PartyMiniGameBroadcaster.S2C_LEAVE, pkt.body());
+        check("MG1".equals(dec.get("PlayerId"))
+            && ((Number) dec.get("ActorSerial")).intValue() == 16001
+            && ((Number) dec.get("NextActorSerial")).intValue() == 16002,
+            "Leave NextActorSerial matches handed-over actor 16002");
+      }
+      check(queryInt(dao, "SELECT active_actor_id FROM minigame_match WHERE match_id=" + matchId) == 1602,
+          "DB active_actor_id handed over to 1602");
+      check(PartyMiniGameService.roomSessionCount(matchId) == 2, "room session count is 2");
+      inbox.values().forEach(List::clear);
+
+      // Second disconnect (1602): remaining < 2 triggers early close -> s3 receives Leave(55158) + End(21176)
+      PartyMiniGameService.onDisconnect(dao, 1602);
+      check(inbox.get(s3.id()).size() == 2, "last online player receives Leave + End");
+      Packet leavePkt = inbox.get(s3.id()).get(0);
+      Packet endPkt = inbox.get(s3.id()).get(1);
+      check(leavePkt.opcode() == PartyMiniGameBroadcaster.S2C_LEAVE, "second disconnect emits Leave first");
+      check(endPkt.opcode() == PartyMiniGameBroadcaster.S2C_END, "early close emits 21176 End");
+      var decLeave2 = P12BinaryWireCodec.decodeS2c(PartyMiniGameBroadcaster.S2C_LEAVE, leavePkt.body());
+      check("MG2".equals(decLeave2.get("PlayerId"))
+          && ((Number) decLeave2.get("ActorSerial")).intValue() == 16002
+          && ((Number) decLeave2.get("NextActorSerial")).intValue() == 0,
+          "second Leave NextActorSerial is 0 on close");
+      var decEnd = P12BinaryWireCodec.decodeS2c(PartyMiniGameBroadcaster.S2C_END, endPkt.body());
+      check(((Number) decEnd.get("EndType")).intValue() == PartyMiniGameBroadcaster.END_TYPE_EARLY_CLOSE
+          && ((Number) decEnd.get("PlayerEndRewardInfoList")).longValue() == 0L,
+          "early close 21176 End decoded cleanly");
+      check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + matchId)),
+          "match marked ENDED in SQLite");
+      check(!PartyMiniGameService.hasRoom(matchId) && PartyMiniGameService.roomSessionCount(matchId) == 0,
+          "room session index cleaned up on early close");
+    } finally {
+      PartyMiniGameService.resetPacketSender();
+    }
   }
 
   private static void seedAutoBattleRoom(

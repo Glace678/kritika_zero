@@ -1,0 +1,272 @@
+/* 【模块职责】验证材料托管拍卖 5% 扣税、满钱包货币邮件兜底、满包撤单物品邮件兜底及并发抢拍/撤单互斥。
+ * 【上游入口与下游输出】通过 LedgerFixture 驱动 0x7373/0x3356/0x9E6C 协议与 MailService，核对主表、邮箱与复式账。
+ * 【线程模型与不变量】并发抢拍与抢拍/撤单互斥仅允许单方胜出；所有资金、手续费与物品 UID 在单事务内守恒。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】修改 AuctionEscrow 或 AuctionMarket 后使用 javac+java 运行本回归验证。
+ */
+
+package org.jfzr.economy.zenith;
+
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import org.jfzr.data.dao.InventoryDao;
+import org.jfzr.economy.MailService;
+
+public final class AuctionEscrowTaxAndMailFallbackRegression {
+  private static final String FEE_SQL =
+      "SELECT coalesce(sum(balance),0) FROM economy_system_account "
+          + "WHERE account='system:auction_fee' AND asset='GOLD'";
+
+  private AuctionEscrowTaxAndMailFallbackRegression() {}
+
+  public static void main(String[] args) throws Exception {
+    int total = 0;
+    total += testFivePercentTaxAndRounding();
+    total += testFullWalletCurrencyMailFallback();
+    total += testFullBagCancelItemMailFallback();
+    total += testConcurrentBuyAndCancelMutex();
+    System.out.printf("PASS AuctionEscrowTaxAndMailFallbackRegression checks=%d%n", total);
+  }
+
+  private static void installMailTables(LedgerFixture fx) throws SQLException {
+    fx.exec("""
+        CREATE TABLE IF NOT EXISTS track2_mail (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,
+          milestone INTEGER NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL,
+          sent_at INTEGER NOT NULL, gold INTEGER NOT NULL CHECK(gold>=0),
+          item TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity>=0),
+          is_read INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 0,
+          deleted INTEGER NOT NULL DEFAULT 0, UNIQUE(owner,milestone)
+        )
+        """);
+    fx.exec("""
+        CREATE TABLE IF NOT EXISTS p4_mail_delivery (
+          owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,
+          source_key TEXT NOT NULL,
+          mail_id INTEGER NOT NULL UNIQUE REFERENCES track2_mail(id) ON DELETE CASCADE,
+          PRIMARY KEY(owner,source_key)
+        )
+        """);
+    fx.exec("CREATE TABLE IF NOT EXISTS p4_character_level (character_id INTEGER PRIMARY KEY, level INTEGER NOT NULL)");
+    fx.exec("""
+        CREATE TABLE IF NOT EXISTS p12_cash_exchange_order (
+          order_id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL,
+          status TEXT NOT NULL, gold_amount INTEGER NOT NULL
+        )
+        """);
+  }
+
+  private static int testFivePercentTaxAndRounding() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      installMailTables(fx);
+      fx.insert(1, 3, 0, 71001L, 1, 5);
+      fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 0, 500L, 0, 2) == 0, "挂牌 2 个单价 500 材料成功");
+      long oid = fx.value("SELECT oid FROM p9_trades");
+      fx.check(fx.market(fx.marketB, 0x3356, -oid, 2) == 0, "买家 1000 金币成交成功");
+      fx.wallet(1, 1_000_950L, 10_000L);
+      fx.wallet(2, 999_000L, 10_000L);
+      fx.check(fx.value(FEE_SQL) == 50L, "1000 金币成交手续费账本应增加 50");
+      fx.check(fx.value("""
+          SELECT count(*) FROM economy_double_entry_journal
+          WHERE sink_account='system:auction_fee' AND asset_type='GOLD' AND delta_amount=50 AND side=1
+          """) == 1L, "复式账本应记录 +50 手续费贷方分录");
+
+      // 低额取整验证：19 金币 -> floor(19 * 5%) = 0；39 金币 -> floor(39 * 5%) = 1
+      fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 0, 19L, 0, 1) == 0, "挂牌 19 金币材料成功");
+      long oidLow = fx.value("SELECT oid FROM p9_trades");
+      fx.check(fx.market(fx.marketB, 0x3356, -oidLow, 1) == 0, "19 金币零税边界成交成功");
+      fx.wallet(1, 1_000_969L, 10_000L);
+      fx.wallet(2, 998_981L, 10_000L);
+      fx.check(fx.value(FEE_SQL) == 50L, "19 金币按 floor 取整手续费为 0");
+
+      fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 0, 39L, 0, 1) == 0, "挂牌 39 金币材料成功");
+      long oidFloor = fx.value("SELECT oid FROM p9_trades");
+      fx.check(fx.market(fx.marketB, 0x3356, -oidFloor, 1) == 0, "39 金币成交成功");
+      fx.wallet(1, 1_001_007L, 10_000L);
+      fx.wallet(2, 998_942L, 10_000L);
+      fx.check(fx.value(FEE_SQL) == 51L, "39 金币按 floor 取整手续费应为 1");
+      fx.audit();
+      return fx.checks();
+    }
+  }
+
+  private static int testFullWalletCurrencyMailFallback() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      installMailTables(fx);
+      fx.exec("UPDATE game_character SET gold=? WHERE id=1", (long) Integer.MAX_VALUE);
+      fx.insert(1, 3, 0, 72001L, 1, 2);
+      fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 0, 1000L, 0, 1) == 0, "满钱包卖家挂牌成功");
+      long oid = fx.value("SELECT oid FROM p9_trades");
+
+      fx.check(fx.market(fx.marketB, 0x3356, -oid, 1) == 0, "卖家满钱包时买家仍可正常成交");
+      fx.wallet(1, Integer.MAX_VALUE, 10_000L);
+      fx.wallet(2, 999_000L, 10_000L);
+      fx.check(fx.value(FEE_SQL) == 50L, "满钱包成交仍准确计提 50 手续费");
+      long mailId = fx.value("SELECT id FROM track2_mail WHERE owner=1 AND gold=950 AND claimed=0");
+      fx.check(fx.value("SELECT count(*) FROM mail_currency_meta WHERE mail_id=? AND mail_kind='AUCTION'", mailId) == 1L,
+          "货币兜底邮件类型应为 AUCTION");
+      fx.check(fx.value("""
+          SELECT count(*) FROM economy_double_entry_journal
+          WHERE sink_account=? AND asset_type='GOLD' AND delta_amount=950 AND side=1
+          """, "escrow:mail:1:" + mailId) == 1L, "满钱包收益应记入邮件托管复式分录");
+
+      // 卖家腾出钱包空间后可正常领取邮件净收益
+      fx.exec("UPDATE game_character SET gold=? WHERE id=1", (long) Integer.MAX_VALUE - 1000L);
+      var claim = new MailService(fx.db).claim(1L, mailId);
+      fx.check(claim.wallet() == (long) Integer.MAX_VALUE - 50L, "领取货币邮件后钱包应精准增加 950");
+      fx.wallet(1, (long) Integer.MAX_VALUE - 50L, 10_000L);
+
+      // 接近上限（剩余 10 金币，不足容纳 950 净收益）同样走邮件兜底
+      fx.exec("UPDATE game_character SET gold=? WHERE id=1", (long) Integer.MAX_VALUE - 10L);
+      fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 0, 1000L, 0, 1) == 0, "近上限卖家挂牌成功");
+      long oidNear = fx.value("SELECT oid FROM p9_trades");
+      fx.check(fx.market(fx.marketB, 0x3356, -oidNear, 1) == 0, "近上限卖家成交走邮件兜底");
+      fx.wallet(1, (long) Integer.MAX_VALUE - 10L, 10_000L);
+      fx.check(fx.value(FEE_SQL) == 100L, "累计手续费账本应为 100");
+      fx.check(fx.value("SELECT count(*) FROM track2_mail WHERE owner=1 AND gold=950 AND claimed=0") == 1L,
+          "近上限卖家收到新的未领取 950 货币邮件");
+      fx.audit();
+      return fx.checks();
+    }
+  }
+
+  private static int testFullBagCancelItemMailFallback() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      installMailTables(fx);
+      fx.insert(1, 3, 0, 73001L, 1, 5);
+      fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 0, 200L, 0, 5) == 0, "挂牌整堆材料成功");
+      long oid = fx.value("SELECT oid FROM p9_trades");
+
+      // 将卖家材料页签全部 32 格填满
+      for (int slot = 0; slot < InventoryDao.SLOT_COUNT; slot++) {
+        fx.insert(1, 3, slot, 74000L + slot, 1, 1);
+      }
+
+      // 同时验证：买家满包时拍单仍应被拒并回滚
+      for (int slot = 0; slot < InventoryDao.SLOT_COUNT; slot++) {
+        fx.insert(2, 3, slot, 75000L + slot, 1, 1);
+      }
+      fx.check(fx.market(fx.marketB, 0x3356, -oid, 1) != 0, "买家满包购买应拒单回滚");
+      fx.wallet(2, 1_000_000L, 10_000L);
+      fx.check(fx.value("SELECT qty FROM p9_trades WHERE oid=?", oid) == 5L, "拒单后挂单数量不变");
+
+      // 卖家满包撤单：成功、释放挂单配额、材料转入系统物品邮件
+      fx.check(fx.market(fx.marketA, 0x9E6C, -oid) == 0, "卖家满包撤单应成功并走邮件兜底");
+      fx.check(fx.value("SELECT count(*) FROM p9_trades") == 0L, "p9_trades 挂单配额立即释放");
+      fx.check(fx.value("SELECT count(*) FROM economy_auction_escrow") == 0L, "托管记录立即清空");
+      long mailId = fx.value("SELECT mail_id FROM mail_attachments WHERE item_uid=73001 AND state='HELD'");
+      fx.check(fx.value("SELECT stack_count FROM mail_attachments WHERE mail_id=? AND item_uid=73001", mailId) == 5L,
+          "邮件附件应保留原 UID 与数量 5");
+      fx.check(fx.value("SELECT count(*) FROM mail_currency_meta WHERE mail_id=? AND mail_kind='AUCTION'", mailId) == 1L,
+          "撤单邮件类型应为 AUCTION");
+      fx.check(fx.value("""
+          SELECT count(*) FROM economy_double_entry_journal
+          WHERE sink_account=? AND asset_type='ITEM:Material_Accessory_01' AND item_uid=73001 AND delta_amount=5 AND side=1
+          """, "escrow:mail:1:" + mailId) == 1L, "撤单转邮件应记录完整复式分录");
+
+      // 腾出一个材料格后领取邮件，原 UID 完整恢复回背包
+      fx.exec("DELETE FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=0");
+      var claim = new MailService(fx.db).claim(1L, mailId);
+      fx.check(claim.grants().size() == 1 && claim.grants().getFirst().added() == 5, "领取撤单邮件应恢复 5 个材料");
+      StockIdentity.assertStack(fx.observer, 1L, 73001L, LedgerFixture.MATERIAL, 5);
+      fx.check(fx.value("SELECT count(*) FROM mail_attachments WHERE mail_id=? AND state='CLAIMED'", mailId) == 1L,
+          "附件状态应更新为 CLAIMED");
+      fx.audit();
+      return fx.checks();
+    }
+  }
+
+  private static int testConcurrentBuyAndCancelMutex() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      installMailTables(fx);
+      // 1) 4 线程并发抢拍同一单件材料挂单，仅 1 线程成功
+      fx.insert(1, 3, 0, 76001L, 1, 1);
+      fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 0, 1000L, 0, 1) == 0, "并发抢拍挂单成功");
+      long oidRace = fx.value("SELECT oid FROM p9_trades");
+      int buyWins = runParallel(4, () -> fx.market(fx.marketB, 0x3356, -oidRace, 1) == 0);
+      fx.check(buyWins == 1, "并发抢拍只允许 1 名买家胜出");
+      fx.wallet(1, 1_000_950L, 10_000L);
+      fx.wallet(2, 999_000L, 10_000L);
+      fx.check(fx.value(FEE_SQL) == 50L, "并发抢拍手续费只计提一次");
+      StockIdentity.assertStack(fx.observer, 2L, 76001L, LedgerFixture.MATERIAL, 1);
+
+      // 2) 多轮并发抢拍 vs 卖家撤单互斥，每轮严格仅一方成功且资产守恒
+      for (int round = 0; round < 6; round++) {
+        long uid = 76100L + round;
+        fx.insert(1, 3, 1 + round, uid, 1, 1);
+        fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 1 + round, 1000L, 0, 1) == 0, "互斥轮次挂单成功");
+        long oid = fx.value("SELECT oid FROM p9_trades");
+        long sellerGoldBefore = fx.value("SELECT gold FROM game_character WHERE id=1");
+        long buyerGoldBefore = fx.value("SELECT gold FROM game_character WHERE id=2");
+        long feeBefore = fx.value(FEE_SQL);
+        boolean[] outcome = runBuyVsCancel(fx, oid);
+        fx.check(outcome[0] ^ outcome[1], "抢拍与撤单必须严格互斥，仅一方成功");
+        if (outcome[0]) {
+          fx.wallet(1, sellerGoldBefore + 950L, 10_000L);
+          fx.wallet(2, buyerGoldBefore - 1000L, 10_000L);
+          fx.check(fx.value(FEE_SQL) == feeBefore + 50L, "抢拍胜出时扣税 50");
+          StockIdentity.assertStack(fx.observer, 2L, uid, LedgerFixture.MATERIAL, 1);
+        } else {
+          fx.wallet(1, sellerGoldBefore, 10_000L);
+          fx.wallet(2, buyerGoldBefore, 10_000L);
+          fx.check(fx.value(FEE_SQL) == feeBefore, "撤单胜出时无扣税");
+          StockIdentity.assertStack(fx.observer, 1L, uid, LedgerFixture.MATERIAL, 1);
+        }
+        fx.check(fx.value("SELECT count(*) FROM p9_trades") == 0L, "每轮结束后无残留挂单");
+      }
+      fx.audit();
+      return fx.checks();
+    }
+  }
+
+  private interface BoolTask {
+    boolean call() throws Exception;
+  }
+
+  private static int runParallel(int threads, BoolTask task) throws Exception {
+    var ready = new CountDownLatch(threads);
+    var start = new CountDownLatch(1);
+    try (var pool = Executors.newFixedThreadPool(threads)) {
+      var futures = new ArrayList<Future<Boolean>>(threads);
+      for (int i = 0; i < threads; i++) {
+        futures.add(pool.submit(() -> {
+          ready.countDown();
+          start.await();
+          return task.call();
+        }));
+      }
+      ready.await();
+      start.countDown();
+      int wins = 0;
+      for (var f : futures) {
+        if (f.get()) {
+          wins++;
+        }
+      }
+      return wins;
+    }
+  }
+
+  private static boolean[] runBuyVsCancel(LedgerFixture fx, long oid) throws Exception {
+    var ready = new CountDownLatch(2);
+    var start = new CountDownLatch(1);
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      Future<Boolean> buy = pool.submit(() -> {
+        ready.countDown();
+        start.await();
+        return fx.market(fx.marketB, 0x3356, -oid, 1) == 0;
+      });
+      Future<Boolean> cancel = pool.submit(() -> {
+        ready.countDown();
+        start.await();
+        return fx.market(fx.marketA, 0x9E6C, -oid) == 0;
+      });
+      ready.await();
+      start.countDown();
+      return new boolean[] {buy.get(), cancel.get()};
+    }
+  }
+}
