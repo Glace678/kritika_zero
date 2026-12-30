@@ -440,9 +440,29 @@ final class GmDataOperations {
   }
 
   Map<String, Object> triggerBackup(AdminAuth.Login user) throws Exception {
+    long startedAt = now();
+    String intentId = "backup:" + startedAt + ":" + UUID.randomUUID().toString().substring(0, 8);
+    long startAuditId =
+        services.sql().write(
+            true,
+            connection -> {
+              ensureSchema(connection);
+              return services.audit().append(
+                  connection,
+                  user,
+                  "backup_start",
+                  intentId,
+                  Map.of(),
+                  Map.of("intent", intentId, "operator", user.user(), "at", startedAt),
+                  null);
+            });
     String manifest;
-    try (var guard = new SaveGuardianService(services.db().file(), Integer.getInteger("jfzr.p9.keep", 5))) {
+    try (var guard =
+        new SaveGuardianService(services.db().file(), Integer.getInteger("jfzr.p9.keep", 5))) {
       manifest = guard.snapshot().getFileName().toString();
+    } catch (Exception snapshotFailure) {
+      recordBackupFailure(user, intentId, startAuditId, snapshotFailure);
+      throw snapshotFailure;
     }
     long auditId =
         services.sql().write(
@@ -455,10 +475,35 @@ final class GmDataOperations {
                   "backup",
                   manifest,
                   Map.of(),
-                  Map.of("manifest", manifest),
+                  Map.of("manifest", manifest, "intent", intentId, "startAuditId", startAuditId),
                   null);
             });
     return Map.of("ok", true, "action", "backup", "manifest", manifest, "auditId", auditId);
+  }
+
+  private void recordBackupFailure(
+      AdminAuth.Login user, String intentId, long startAuditId, Exception failure) {
+    try {
+      services.sql().write(
+          true,
+          connection -> {
+            ensureSchema(connection);
+            return services.audit().append(
+                connection,
+                user,
+                "backup_failed",
+                intentId,
+                Map.of("startAuditId", startAuditId),
+                Map.of(
+                    "intent", intentId,
+                    "startAuditId", startAuditId,
+                    "error", failure.getClass().getName()),
+                null);
+          });
+    } catch (Exception auditFailure) {
+      failure.addSuppressed(auditFailure);
+      log.warn("Best-effort backup_failed audit write failed for intent={}", intentId, auditFailure);
+    }
   }
 
   /** Parses our own flat JSON object strings emitted by AdminSupport.json(Map). */
