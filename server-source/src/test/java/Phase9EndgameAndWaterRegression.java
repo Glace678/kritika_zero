@@ -109,6 +109,8 @@ public final class Phase9EndgameAndWaterRegression {
           "CREATE TABLE IF NOT EXISTS character_inventory(character_id,item_id,stack_count)");
       statement.execute(
           "INSERT INTO character_inventory(character_id,item_id,stack_count) VALUES(1,'Pup',1)");
+      statement.execute(
+          "INSERT INTO character_inventory(character_id,item_id,stack_count) VALUES(1,'Consume_Fishing_Bait_01',5)");
       statement.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT)");
       statement.execute(
           "INSERT INTO ItemInfo(Id) VALUES('Avatar_Green'),('Material_A'),('Event_Bind_EnhanceStone')");

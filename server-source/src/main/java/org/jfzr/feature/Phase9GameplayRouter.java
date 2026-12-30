@@ -294,7 +294,7 @@ public final class Phase9GameplayRouter {
     }
     if (op == 0x5A69) {
       try {
-        game.prepare(world, actor, nanos);
+        game.prepareWithAutoBait(world, actor, nanos);
         return result(0x99D6, 0, 3);
       } catch (IllegalArgumentException
           | ArithmeticException

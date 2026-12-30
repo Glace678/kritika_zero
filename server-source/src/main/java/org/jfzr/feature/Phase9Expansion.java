@@ -175,25 +175,8 @@ final class Phase9Expansion {
 
   private int fishBait(Phase9Wire.Request request, ServerPhysicsWorld world, int actor, long nanos)
       throws Exception {
-    require(world != null && world.canFish(actor, nanos));
-    return game.write(
-        connection -> {
-          long t =
-              one(connection, "SELECT at FROM p9_fishing WHERE owner=? AND actor=?", owner, actor);
-          require(now >= t && now - t <= 20 && request.i(1) >= 0);
-          for (int slot : request.<Integer>list(0)) {
-            require(
-                one(
-                        connection,
-                        "SELECT count(*) FROM character_inventory WHERE character_id=?"
-                            + " AND slot_index=? AND item_id LIKE '%Bait%' AND stack_count>0",
-                        owner,
-                        slot)
-                    > 0);
-          }
-
-          return 1;
-        });
+    return Phase9HomesteadActivities.startFishingWithBait(
+        game, world, actor, nanos, request.list(0), request.i(1));
   }
 
   int execute(Phase9Wire.Request request, ServerPhysicsWorld world, int actor, long nanos)

@@ -157,7 +157,7 @@ public final class Phase9Endgame {
               "CREATE TABLE IF NOT EXISTS p9_tolerance(owner INTEGER,k INTEGER,lvl INTEGER,PRIMARY"
                   + " KEY(owner,k))",
               "CREATE TABLE IF NOT EXISTS p9_fishing(owner INTEGER PRIMARY KEY,at INTEGER,actor"
-                  + " INTEGER)",
+                  + " INTEGER,bait_item_id TEXT NOT NULL DEFAULT '')",
               "CREATE TABLE IF NOT EXISTS p9_garden(owner INTEGER,slot INTEGER,kind TEXT,ready"
                   + " INTEGER,PRIMARY KEY(owner,slot))",
               "CREATE TABLE IF NOT EXISTS p9_explore(owner INTEGER,slot INTEGER,tier INTEGER,ready"
@@ -171,6 +171,7 @@ public final class Phase9Endgame {
         statement.execute(sql);
       }
 
+      Phase9HomesteadActivities.ensureFishingBaitColumn(connection);
       Phase9Expansion.install(statement);
       tx.commit();
     }
@@ -272,8 +273,25 @@ public final class Phase9Endgame {
     return clock.instant().getEpochSecond();
   }
 
+  /** @deprecated Use {@link #prepareWithAutoBait}, {@link #prepareWithBait}, or {@link #prepareWithBaitItem}. */
+  @Deprecated
   public void prepare(ServerPhysicsWorld world, int actor, long nanos) throws Exception {
-    Phase9HomesteadActivities.prepare(this, world, actor, nanos);
+    Phase9HomesteadActivities.prepareWithAutoBait(this, world, actor, nanos);
+  }
+
+  public String prepareWithAutoBait(ServerPhysicsWorld world, int actor, long nanos)
+      throws Exception {
+    return Phase9HomesteadActivities.prepareWithAutoBait(this, world, actor, nanos);
+  }
+
+  public String prepareWithBait(ServerPhysicsWorld world, int actor, long nanos, int baitSlot)
+      throws Exception {
+    return Phase9HomesteadActivities.prepareWithBait(this, world, actor, nanos, baitSlot);
+  }
+
+  public void prepareWithBaitItem(
+      ServerPhysicsWorld world, int actor, long nanos, String baitItemId) throws Exception {
+    Phase9HomesteadActivities.prepareWithBaitItem(this, world, actor, nanos, baitItemId);
   }
 
   public void cancel() throws Exception {
