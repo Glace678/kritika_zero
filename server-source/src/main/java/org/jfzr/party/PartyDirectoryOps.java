@@ -29,7 +29,8 @@ final class PartyDirectoryOps {
 
   private record AcceptAttempt(
       ActionResult rejected, PartySnapshot snap, JoinRequestRecord req, MemberSnapshot added,
-      PartySnapshot timedOutWaiting, PartyDungeonSync.RunTermination staleRun) {}
+      PartySnapshot timedOutWaiting, PartyDungeonSync.RunTermination staleRun,
+      LeaderReconcile reconcile) {}
 
   static ActionResult requestJoin(
       PartyState state, Session requester, String targetLeaderName, String password) {
@@ -138,6 +139,7 @@ final class PartyDirectoryOps {
     if (attempt.timedOutWaiting() != null) {
       state.broadcast(attempt.timedOutWaiting(), PartyModels.encodeCancelWaiting(), -1);
     }
+    state.broadcastLeaderReconcile(attempt.reconcile());
     if (attempt.rejected() != null) {
       state.sink.accept(
           leader,
@@ -156,9 +158,16 @@ final class PartyDirectoryOps {
       int candidateCharId,
       MemberProfile candidateProfile) {
     MutableParty p = state.byMember.get(leader.characterId());
-    if (p == null || p.leaderCharId != leader.characterId()) {
-      var rej = new ActionResult(p == null ? Status.NOT_IN_PARTY : Status.LEADER_ONLY, 3, "DENIED", null);
-      return new AcceptAttempt(rej, null, null, null, null, null);
+    if (p == null) {
+      var rej = new ActionResult(Status.NOT_IN_PARTY, 3, "DENIED", null);
+      return new AcceptAttempt(rej, null, null, null, null, null, LeaderReconcile.NONE);
+    }
+    LeaderReconcile reconcile = state.purgeExpiredDisconnectedLocked(p, state.nowMs());
+    if (!p.members.containsKey(leader.characterId()) || p.leaderCharId != leader.characterId()) {
+      var rej = new ActionResult(
+          !p.members.containsKey(leader.characterId()) ? Status.NOT_IN_PARTY : Status.LEADER_ONLY,
+          3, "DENIED", null);
+      return new AcceptAttempt(rej, null, null, null, null, null, reconcile);
     }
     long nowNs = state.nowNs();
     PartySnapshot timedOut = PartyRuntimeService.reconcileEnterWaitingTimeoutLocked(state, p, nowNs);
@@ -168,11 +177,11 @@ final class PartyDirectoryOps {
     if (req == null
         || PartyState.isExpired(req.createdAtNs(), nowNs, PartyModels.JOIN_REQUEST_TTL_NS)) {
       var rej = new ActionResult(Status.NO_PENDING_JOIN, 1, "NO_PENDING_JOIN", p.snapshot());
-      return new AcceptAttempt(rej, null, null, null, timedOut, staleRun);
+      return new AcceptAttempt(rej, null, null, null, timedOut, staleRun, reconcile);
     }
     if (accepted && state.dungeonSync.hasActiveRun(p.serial)) {
       var rej = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
-      return new AcceptAttempt(rej, null, null, null, timedOut, staleRun);
+      return new AcceptAttempt(rej, null, null, null, timedOut, staleRun, reconcile);
     }
     MemberSnapshot added = null;
     Session joiner = state.findSessionByCharId(req.requesterCharId());
@@ -188,7 +197,7 @@ final class PartyDirectoryOps {
       state.bridgeJoinRoom(p, m.charId);
       added = m.snapshot();
     }
-    return new AcceptAttempt(null, p.snapshot(), req, added, timedOut, staleRun);
+    return new AcceptAttempt(null, p.snapshot(), req, added, timedOut, staleRun, reconcile);
   }
 
   private static ActionResult finishAcceptJoin(
