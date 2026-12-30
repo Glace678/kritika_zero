@@ -167,8 +167,9 @@ public final class GameContext implements AutoCloseable {
     return GameMessageDelivery.enqueueIfOffLoop(session, task);
   }
   private static Packet detached(Packet packet) { return GameMessageDelivery.detached(packet); }
-  public void sendPacket(Session clientSession, Packet inputPacket) {
-    delivery.sendPacket(clientSession, inputPacket);
+  public void sendPacket(Session clientSession, Packet inputPacket) { delivery.sendPacket(clientSession, inputPacket); }
+  public io.netty.channel.ChannelFuture sendPacketAndClose(Session clientSession, Packet inputPacket) {
+    return delivery.sendPacketAndClose(clientSession, inputPacket);
   }
   public void sendInventoryDefinition(Session clientSession, byte[] payload) {
     delivery.sendInventoryDefinition(clientSession, payload);

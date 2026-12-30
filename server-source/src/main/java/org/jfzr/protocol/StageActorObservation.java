@@ -93,13 +93,24 @@ final class StageActorObservation {
     }
 
     if (clientSession != null) {
+      float posX = StageCombatWire.readF32(frameBody, npcOffset + 52);
+      float posZ = StageCombatWire.readF32(frameBody, npcOffset + 56);
+      float dirX = StageCombatWire.readF32(frameBody, npcOffset + 60);
+      float dirZ = StageCombatWire.readF32(frameBody, npcOffset + 68);
+      double knownY = StageCombatCoordinator.knownSessionHeight(clientSession, currentNpcSerial);
+      float posY = Double.isFinite(knownY) ? (float) knownY : 0.0f;
       room.geometry.npc(
           currentNpcSerial,
-          new org.jfzr.combat.EncounterGeometry.Pose(
-              StageCombatWire.readF32(frameBody, npcOffset + 52),
-              StageCombatWire.readF32(frameBody, npcOffset + 56),
-              StageCombatWire.readF32(frameBody, npcOffset + 60),
-              StageCombatWire.readF32(frameBody, npcOffset + 68)));
+          new org.jfzr.combat.EncounterGeometry.Pose(posX, posZ, dirX, dirZ));
+      room.roster.recordValidPosition(currentNpcSerial, new float[] {posX, posY, posZ});
+      StageCombatCoordinator.registerNpcPose(
+          room,
+          currentNpcSerial,
+          posX,
+          knownY,
+          posZ,
+          dirX,
+          dirZ);
     }
 
     StageCombatLoadout.bindSpawn(room,
@@ -179,6 +190,7 @@ final class StageActorObservation {
 
     if (clientSession != null) {
       room.geometry.base(room.combatDb, clientSession, spawnSerial, regionIndex);
+      StageCombatCoordinator.registerNpcBase(room, clientSession, spawnSerial);
     }
 
     StageCombatLoadout.bindSpawn(room, clientSession, spawnSerial, npcIdentity, frameBody, 28, 20, -1);

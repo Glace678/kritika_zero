@@ -135,8 +135,15 @@ public final class SdbScalarOverrides {
       String provenance,
       String note) {}
 
+  private static float requireFiniteF32(float value, String source) {
+    if (!Float.isFinite(value)) {
+      throw new IllegalArgumentException("Non-finite f32 value from " + source + ": " + value);
+    }
+    return value;
+  }
+
   public static float intBitsToF32(int rawBits) {
-    return Float.intBitsToFloat(rawBits);
+    return requireFiniteF32(Float.intBitsToFloat(rawBits), "0x" + Integer.toHexString(rawBits));
   }
 
   public static float decodeF32FromIntBits(String raw) {
@@ -147,11 +154,11 @@ public final class SdbScalarOverrides {
     if (parsed < Integer.MIN_VALUE || parsed > 0xFFFFFFFFL) {
       throw new IllegalArgumentException("Out-of-range 32-bit float bits: " + raw);
     }
-    return Float.intBitsToFloat((int) parsed);
+    return intBitsToF32((int) parsed);
   }
 
   public static float decodeSkillOverrideExtra0(int rawBits) {
-    return Float.intBitsToFloat(rawBits);
+    return intBitsToF32(rawBits);
   }
 
   public static float decodeSkillOverrideExtra0(String raw) {
@@ -174,7 +181,7 @@ public final class SdbScalarOverrides {
   }
 
   public static float decodeBloodDeltaValue(int rawBits) {
-    return Float.intBitsToFloat(rawBits);
+    return intBitsToF32(rawBits);
   }
 
   public static float decodeBloodDeltaValue(String raw) {
@@ -246,7 +253,7 @@ public final class SdbScalarOverrides {
     String trimmed = raw.trim();
     if (trimmed.indexOf('.') >= 0 || trimmed.endsWith("f") || trimmed.endsWith("F")) {
       String numeric = trimmed.replaceAll("[fF]$", "");
-      return Float.parseFloat(numeric);
+      return requireFiniteF32(Float.parseFloat(numeric), raw);
     }
     long parsed = Long.parseLong(trimmed);
     if (parsed < Integer.MIN_VALUE || parsed > 0xFFFFFFFFL) {
@@ -260,7 +267,7 @@ public final class SdbScalarOverrides {
     if (keepSmallXmlInt && exponent == 0) {
       return (float) bits;
     }
-    return Float.intBitsToFloat(bits);
+    return intBitsToF32(bits);
   }
 
   public static String evidenceTierOf(String sdbOrTable) {

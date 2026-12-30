@@ -35,6 +35,7 @@ import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -58,6 +59,8 @@ public final class P12ShopHardeningRegression {
     total += verifyScenarioDEnvelopeShortPacketAndNonCanonicalNpc();
     total += verifyScenarioESellItemFiltersAndPetTabMapping();
     total += verifyScenarioFMaxPossessionLimitAndConcurrency();
+    total += verifyScenarioGExpiredBatchSaleRejection();
+    total += verifyScenarioGMultiSourceArbitrageAndHotReload();
     total += verifyScenarioGUnimplementedCashShopFailClosed();
     return total;
   }
@@ -498,10 +501,203 @@ public final class P12ShopHardeningRegression {
     return total;
   }
 
+  private static int verifyScenarioGExpiredBatchSaleRejection() throws Exception {
+    int total = 0;
+    try (var fx = new LedgerFixture()) {
+      prepareOnlineSchema(fx);
+      seedCanonicalShopCatalog(fx);
+      try (var tx = new WriteTxn(fx.observer)) {
+        LedgerSchema.install(fx.observer);
+        tx.commit();
+      }
+      long permanentId = fx.insert(1, 1, 0, 6101L, 2, 2);
+      long expiredId = fx.insert(1, 1, 1, 6102L, 2, 2);
+      long malformedId = fx.insert(1, 1, 2, 6103L, 2, 1);
+      long futureId = fx.insert(1, 1, 3, 6104L, 2, 2);
+      fx.exec("UPDATE character_inventory SET expire_time='2020-01-01 00:00:00' WHERE id=?", expiredId);
+      fx.exec("UPDATE character_inventory SET expire_time='invalid-date' WHERE id=?", malformedId);
+      fx.exec("UPDATE character_inventory SET expire_time='2099-01-01 00:00:00' WHERE id=?", futureId);
+      int vendorHash = ItemHash.of(VENDOR);
+
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        Session online = new Session("online-g", ch, Stage.GAME);
+        online.account("LedgerAlice");
+        online.accountId(101L);
+        online.characterId(1);
+        online.playerSerial(501);
+        online.villageEntry(true);
+        online.combatPlayerHp(100.0);
+        online.questNpc(10, VENDOR);
+
+        // 1. Expired single slot in 0xFA1F -> rejected
+        assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_SELL_ITEMS,
+            buildBatchSell(vendorHash, new int[][] {{1, 1, 2}}));
+        // 2. Malformed expire_time in 0xFA1F -> rejected fail-closed
+        assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_SELL_ITEMS,
+            buildBatchSell(vendorHash, new int[][] {{1, 2, 1}}));
+        // 3. Mixed batch (valid permanent + expired) -> entire batch rejected and rolled back
+        assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_SELL_ITEMS,
+            buildBatchSell(vendorHash, new int[][] {{1, 0, 2}, {1, 1, 2}}));
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1") == 4,
+            "rejected expired 0xFA1F batches must not mutate inventory");
+        fx.check(fx.value("SELECT stack_count FROM character_inventory WHERE id=?", permanentId) == 2,
+            "rolled-back valid slot in mixed expired batch must retain stack_count=2");
+        fx.check(fx.value(JOURNAL) == 0, "rejected expired 0xFA1F batches must not write journal");
+
+        // 4. Permanent + unexpired future timed item -> succeeds
+        drainPackets(ch);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx,
+                online,
+                LedgerFixture.signed(
+                    P12InventoryTransformService.OP_SHOP_SELL_ITEMS,
+                    buildBatchSell(vendorHash, new int[][] {{1, 0, 2}, {1, 3, 2}}))),
+            "valid permanent + future timed batch sell handled");
+        drainPackets(ch);
+        fx.wallet(1, 1_001_000L, 10_000L);
+        fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE id IN (?,?)", permanentId, futureId) == 0,
+            "sold permanent and unexpired timed slots must be deleted");
+        fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE id IN (?,?)", expiredId, malformedId) == 2,
+            "expired and malformed slots must remain untouched");
+        fx.check(fx.value(JOURNAL + " WHERE reason_opcode=0xFA1F") == 6,
+            "valid batch sell must write 6 balanced journal rows");
+        fx.audit();
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
+      }
+      total += fx.checks();
+    }
+    return total;
+  }
+
+  private static int verifyScenarioGMultiSourceArbitrageAndHotReload() throws Exception {
+    int total = 0;
+    int vendorHash = ItemHash.of(VENDOR);
+    byte[] sellOnePotion = buildBatchSell(vendorHash, new int[][] {{1, 0, 1}});
+
+    // Scenario A: non-inverted p12_content_* + inverted stock SellItem/ItemInfo
+    try (var fx = new LedgerFixture()) {
+      prepareOnlineSchema(fx);
+      seedCanonicalShopCatalog(fx);
+      try (var tx = new WriteTxn(fx.observer)) {
+        LedgerSchema.install(fx.observer);
+        tx.commit();
+      }
+      fx.exec("INSERT INTO ItemInfo(row_id, Id, InventoryTab, Grade, MaxStackCount, SellPrice, CanSellTotheShop) "
+          + "VALUES (301, 'Stock_Arb_Mat', 'MATERIAL_TAB', 'COMMON', 99, 300, 'true')");
+      fx.exec("CREATE TABLE SellItem(row_id INTEGER PRIMARY KEY, RowKind TEXT, OutputItemId TEXT, Price_Gold INTEGER, OutputItemStackCount INTEGER)");
+      fx.exec("INSERT INTO SellItem(row_id, RowKind, OutputItemId, Price_Gold, OutputItemStackCount) "
+          + "VALUES (1, 'GOODS', 'Stock_Arb_Mat', 100, 1)");
+      fx.insert(1, 1, 0, 7101L, 2, 3);
+      var stateDao = new P12WaveStateDao(fx.db);
+      fx.check(!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao),
+          "Scenario A: guard must detect stock SellItem/ItemInfo inversion when p12_content_* is non-empty");
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        Session online = onlineVillageSession(ch, "online-g-a");
+        assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_SELL_ITEMS, sellOnePotion);
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(fx.value("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0") == 3,
+            "Scenario A: rejected 0xFA1F must not mutate inventory");
+        fx.check(fx.value(JOURNAL) == 0, "Scenario A: rejected 0xFA1F must not write journal");
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
+      }
+      total += fx.checks();
+    }
+
+    // Scenario B: cross-table inversion (p12_content_* safe: 250 <= 1000; SellItem/ItemInfo safe: 50 <= 100;
+    // cross-table SellItem buy 100 < p12_content_item_price sell 250)
+    try (var fx = new LedgerFixture()) {
+      prepareOnlineSchema(fx);
+      seedCanonicalShopCatalog(fx);
+      try (var tx = new WriteTxn(fx.observer)) {
+        LedgerSchema.install(fx.observer);
+        tx.commit();
+      }
+      fx.exec("UPDATE ItemInfo SET SellPrice=50, CanSellTotheShop='true' WHERE Id='Potion'");
+      fx.exec("CREATE TABLE SellItem(row_id INTEGER PRIMARY KEY, RowKind TEXT, OutputItemId TEXT, Price_Gold INTEGER, OutputItemStackCount INTEGER)");
+      fx.exec("INSERT INTO SellItem(row_id, RowKind, OutputItemId, Price_Gold, OutputItemStackCount) "
+          + "VALUES (1, 'GOODS', 'Potion', 100, 1)");
+      fx.insert(1, 1, 0, 7201L, 2, 3);
+      var stateDao = new P12WaveStateDao(fx.db);
+      fx.check(!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao),
+          "Scenario B: guard must detect cross-table SellItem buy < p12_content_item_price sell");
+      var direct =
+          P12StockSaveBridge.sellInventoryItemsAtomic(
+              stateDao, 1, List.of(new P12StockSaveBridge.SellItemRequest(1, 0, 1)));
+      fx.check(direct.rejected(), "Scenario B: direct 0xFA1F bridge must reject cross-table arbitrage");
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        Session online = onlineVillageSession(ch, "online-g-b");
+        assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_SELL_ITEMS, sellOnePotion);
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(fx.value("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0") == 3,
+            "Scenario B: rejected 0xFA1F must not mutate inventory");
+        fx.check(fx.value(JOURNAL) == 0, "Scenario B: rejected 0xFA1F must not write journal");
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
+      }
+      total += fx.checks();
+    }
+
+    // Scenario C: normal pricing succeeds (with Price_Gold=0 non-gold row) + hot-insert invalidates cache
+    try (var fx = new LedgerFixture()) {
+      prepareOnlineSchema(fx);
+      seedCanonicalShopCatalog(fx);
+      fx.exec("UPDATE ItemInfo SET SellPrice=50, CanSellTotheShop='true' WHERE Id='Potion'");
+      fx.exec("CREATE TABLE SellItem(row_id INTEGER PRIMARY KEY, RowKind TEXT, OutputItemId TEXT, Price_Gold INTEGER, OutputItemStackCount INTEGER, Price_GuildCoin INTEGER)");
+      fx.exec("INSERT INTO SellItem(row_id, RowKind, OutputItemId, Price_Gold, OutputItemStackCount, Price_GuildCoin) "
+          + "VALUES (1, 'GOODS', 'Potion', 400, 1, 0), (2, 'GOODS', 'Potion', 0, 1, 10)");
+      fx.insert(1, 1, 0, 7301L, 2, 3);
+      var stateDao = new P12WaveStateDao(fx.db);
+      fx.check(P12EconomyService.enforceRuntimeArbitrageGuard(stateDao),
+          "Scenario C: guard must allow legitimate pricing with non-gold Price_Gold=0 row");
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        Session online = onlineVillageSession(ch, "online-g-c");
+        drainPackets(ch);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx, online, LedgerFixture.signed(P12InventoryTransformService.OP_SHOP_SELL_ITEMS, sellOnePotion)),
+            "Scenario C: legitimate 0xFA1F batch sell handled");
+        drainPackets(ch);
+        fx.wallet(1, 1_000_050L, 10_000L);
+        fx.check(fx.value("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0") == 2,
+            "Scenario C: legitimate 0xFA1F decremented stack");
+
+        // Hot-insert inverted SellItem row WITHOUT calling clearArbitrageCache
+        fx.exec("INSERT INTO SellItem(row_id, RowKind, OutputItemId, Price_Gold, OutputItemStackCount, Price_GuildCoin) "
+            + "VALUES (3, 'GOODS', 'Potion', 100, 1, 0)");
+        fx.check(!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao),
+            "Scenario C: hot-inserted inverted row must invalidate cache immediately");
+        assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_SELL_ITEMS, sellOnePotion);
+        fx.wallet(1, 1_000_050L, 10_000L);
+        fx.check(fx.value("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0") == 2,
+            "Scenario C: post-hot-update rejected 0xFA1F must not mutate inventory");
+        fx.audit();
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
+      }
+      total += fx.checks();
+    }
+    return total;
+  }
+
   private static int verifyScenarioGUnimplementedCashShopFailClosed() throws Exception {
     try (var fx = new LedgerFixture()) {
       prepareOnlineSchema(fx);
-      fx.exec("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
       fx.exec("INSERT OR IGNORE INTO account(id, login, cash_point) VALUES (101, 'LedgerAlice', 5000)");
       fx.exec(
           "CREATE TABLE IF NOT EXISTS cash_product("
@@ -512,17 +708,15 @@ public final class P12ShopHardeningRegression {
           "INSERT OR REPLACE INTO cash_product"
               + "(product_id, oid_product, price_point, discount_price, on_shelf, is_cash_usable, is_gold_usable)"
               + " VALUES ('entitlement_40', 4001, 200, 0, 1, 1, 0)");
-      int[] unimplementedOps = {
-        0x5706, // RequestCancelPurchase
-        0x279C, // CheckPurchaseConstraint
-        0x1BAD, // RequestPointRefundList
-        0x40FF, // RequestProductInfo
-        0x4B54, // RequestDiscountCouponProductList
-        0xFA3F, // RequestComboPackageList
+      int[] failClosedOps = {
+        P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+        P12EconomyService.OP_CASHSHOP_CHECK_CONSTRAINT,
+        P12EconomyService.OP_CASHSHOP_PRODUCT_INFO,
+        P12EconomyService.OP_CASHSHOP_COMBO_PACKAGE_LIST,
       };
       var ch = new EmbeddedChannel();
       try (var ctx = openGameContext(fx.directory, fx.db)) {
-        Session online = new Session("online-g", ch, Stage.GAME);
+        Session online = new Session("online-g-cashshop", ch, Stage.GAME);
         online.account("LedgerAlice");
         online.accountId(101L);
         online.characterId(1);
@@ -530,19 +724,19 @@ public final class P12ShopHardeningRegression {
         online.villageEntry(true);
         online.combatPlayerHp(100.0);
 
-        for (int op : unimplementedOps) {
+        for (int op : failClosedOps) {
           assertOnlineRejected(fx, ctx, ch, online, op, new byte[0]);
         }
         fx.wallet(1, 1_000_000L, 10_000L);
         fx.check(
             fx.value("SELECT cash_point FROM account WHERE id=101") == 5000L,
-            "unimplemented CashShop opcodes must not mutate cash_point");
+            "fail-closed CashShop opcodes must not mutate cash_point");
         fx.check(
             fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1") == 0,
-            "unimplemented CashShop opcodes must not mutate inventory");
+            "fail-closed CashShop opcodes must not mutate inventory");
         fx.check(
             new P12WaveStateDao(fx.db).countTableRows("p12_cashshop_entitlement", 1) == 0,
-            "unimplemented CashShop opcodes must not grant entitlements");
+            "fail-closed CashShop opcodes must not grant entitlements");
 
         // Implemented CashShop opcodes continue returning Result=0 normally
         for (int op : new int[] {
@@ -556,12 +750,30 @@ public final class P12ShopHardeningRegression {
               "implemented CashShop op handled 0x" + Integer.toHexString(op));
           List<Packet> frames = drainPackets(ch);
           fx.check(frames.size() == 1, "implemented CashShop op sends 1 reply 0x" + Integer.toHexString(op));
-          Map<String, Object> decoded =
-              P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(op), frames.getFirst().body());
+          int result;
+          if (op == P12EconomyService.OP_CASHSHOP_HOT_LIST
+              || op == P12EconomyService.OP_CASHSHOP_MAIN_HOT_LIST) {
+            PacketReader reader = new PacketReader(frames.getFirst().body());
+            reader.u32(); // OnPageProductCount
+            result = (int) reader.u32(); // Result
+          } else {
+            Map<String, Object> decoded =
+                P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(op), frames.getFirst().body());
+            result = ((Number) decoded.get("Result")).intValue();
+          }
           fx.check(
-              ((Number) decoded.get("Result")).intValue() == 0,
+              result == 0,
               "implemented CashShop op returns Result=0 for 0x" + Integer.toHexString(op));
         }
+
+        // Unimplemented CashShopSystem opcode fails closed with Result=1
+        Map<String, Object> unimplOverrides = new LinkedHashMap<>();
+        unimplOverrides.put("Result", 0);
+        P12EconomyService.handleWave2(
+            new P12WaveStateDao(fx.db), 1, online, "CashShopSystem", new Packet(0xFFFF, new byte[0]), unimplOverrides);
+        fx.check(
+            Integer.valueOf(1).equals(unimplOverrides.get("Result")),
+            "unimplemented CashShopSystem opcode must fail closed with Result=1");
 
         // Non-CashShopSystem Wave 2 route must not fall into P12CashShop fallback
         Map<String, Object> nonCashOverrides = new LinkedHashMap<>();
@@ -579,6 +791,18 @@ public final class P12ShopHardeningRegression {
       }
       return fx.checks();
     }
+  }
+
+  private static Session onlineVillageSession(EmbeddedChannel ch, String sessionId) {
+    Session online = new Session(sessionId, ch, Stage.GAME);
+    online.account("LedgerAlice");
+    online.accountId(101L);
+    online.characterId(1);
+    online.playerSerial(501);
+    online.villageEntry(true);
+    online.combatPlayerHp(100.0);
+    online.questNpc(10, VENDOR);
+    return online;
   }
 
   private static void prepareOnlineSchema(LedgerFixture fx) throws Exception {

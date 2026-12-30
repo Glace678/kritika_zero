@@ -70,9 +70,11 @@ public final class EconomyWorkbench {
         return Integer.parseInt(value.trim());
     }
 
-    private static void checkPrimaryRun(CareerMonteCarlo.Report report) {
+    static void checkPrimaryRun(CareerMonteCarlo.Report report) {
         if (report.completed() != report.careers() || report.independentCompleted() != report.careers()
-            || report.insolvencies() != 0 || Math.abs(report.netShare()) > EconomyPlan.INFLATION_LIMIT) {
+            || report.insolvencies() != 0
+            || !Double.isFinite(report.netShare())
+            || !(Math.abs(report.netShare()) <= EconomyPlan.INFLATION_LIMIT)) {
             throw new ArithmeticException("Primary career benchmark did not pass solvency or completion");
         }
         for (CareerMonteCarlo.BandMetrics band : report.bands()) {
@@ -81,7 +83,8 @@ public final class EconomyWorkbench {
                 throw new ArithmeticException("Primary Markov moment comparison missed the 0.15% / 4x gate");
             }
             for (CareerMonteCarlo.Quantile quantile : band.quantiles()) {
-                if (quantile.relativeQuantileError() >= ERROR_LIMIT) {
+                if (!Double.isFinite(quantile.relativeQuantileError())
+                    || !(quantile.relativeQuantileError() < ERROR_LIMIT)) {
                     throw new ArithmeticException("Primary discrete quantile comparison missed the 0.15% gate");
                 }
             }

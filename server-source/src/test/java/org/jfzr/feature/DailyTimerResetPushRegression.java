@@ -23,6 +23,7 @@ import java.util.Map;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.QuestAuxiliaryDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.NativeScalarCodec;
 import org.jfzr.protocol.Packet;
@@ -61,6 +62,8 @@ public final class DailyTimerResetPushRegression {
         ctx = constructContext(config, db);
         verifySessionIsolationAndBoundaryPushes(ctx, resourceDir);
         verifyLoginAchievementPush(ctx, resourceDir);
+        verifyOnlineExpiredTitleSweep(ctx);
+        verifySchedulerShutdownStopsSweep();
       } finally {
         if (ctx != null) {
           ctx.close();
@@ -69,7 +72,7 @@ public final class DailyTimerResetPushRegression {
         }
       }
       System.out.println(
-          "PASS DailyTimerResetPushRegression: isolation, weekday/thursday 0xBB7E+0x0069, login 0x0069");
+          "PASS DailyTimerResetPushRegression: isolation, weekday/thursday 0xBB7E+0x0069, login 0x0069, expired title sweep");
     } finally {
       removeDir(home);
     }
@@ -186,6 +189,178 @@ public final class DailyTimerResetPushRegression {
     }
   }
 
+  private static void verifyOnlineExpiredTitleSweep(GameContext ctx) throws Exception {
+    var brokenChannel = new FaultyChannel();
+    var healthyChannel = new EmbeddedChannel();
+    try {
+      Session broken = registerSession(ctx, brokenChannel, "title-sweep-broken", "巡检故障角色");
+      Session healthy = registerSession(ctx, healthyChannel, "title-sweep-healthy", "巡检正常角色");
+      long brokenId = broken.characterId();
+      long healthyId = healthy.characterId();
+      long baseNow = Instant.now().getEpochSecond();
+      long timedExpiry = baseNow + 3600L;
+
+      seedTitleDataForSweep(ctx.database(), brokenId, healthyId, timedExpiry);
+      TitleSelection.setAt(ctx.database(), brokenId, 0, "Sweep_Timed", baseNow);
+      TitleSelection.setAt(ctx.database(), healthyId, 0, "Sweep_Perm", baseNow);
+      TitleSelection.setAt(ctx.database(), healthyId, 1, "Sweep_Timed", baseNow);
+
+      Phase3Gear.Revision revBeforeSweep = Phase3Gear.revision(ctx.database(), healthyId);
+      expect(revBeforeSweep != null && revBeforeSweep.sequence() > 0L, "revision must advance after equipping titles");
+      Map<String, Double> bonusBefore = TitleSelection.bonusesAt(ctx.database(), healthyId, baseNow + 10L);
+      expect(
+          Double.compare(bonusBefore.getOrDefault("AttackPower", 0.0), 200.0) == 0
+              && Double.compare(bonusBefore.getOrDefault("CriticalRating", 0.0), 50.0) == 0,
+          "before expiry bonuses must include both permanent and timed titles: " + bonusBefore);
+
+      // 1) Before expiry: sweep is read-only no-op (no packets, no revision bump, no slot deletion).
+      drainPackets(healthyChannel);
+      int beforeCount = DailyTimer.sweepExpiredTitles(ctx, Instant.ofEpochSecond(baseNow + 10L));
+      expect(beforeCount == 0, "sweep before expiry must refresh 0 sessions, got " + beforeCount);
+      expect(drainPackets(healthyChannel).isEmpty(), "sweep before expiry must not send any packets");
+      Phase3Gear.Revision revAfterNoOp = Phase3Gear.revision(ctx.database(), healthyId);
+      expect(
+          revAfterNoOp != null && revAfterNoOp.sequence() == revBeforeSweep.sequence(),
+          "sweep before expiry must not increment p3_status_revision");
+
+      // 2) After expiry: faulty session fails cleanly while healthy session prunes expired slot,
+      //    increments p3_status_revision, pushes 8002 selected titles, and drops expired bonuses.
+      var equipBefore = new org.jfzr.data.dao.EquipmentSnapshot(healthyId, List.of(), "rev-0");
+      var statusBefore = ctx.playerStatuses().calculate("WARRIOR", 1, equipBefore);
+      double attackBefore = statusBefore.values().getOrDefault("AttackPower", 0.0);
+
+      int afterCount = DailyTimer.sweepExpiredTitles(ctx, Instant.ofEpochSecond(timedExpiry + 10L));
+      expect(afterCount == 1, "sweep after expiry must refresh exactly 1 healthy session, got " + afterCount);
+
+      List<Packet> sweepPackets = drainPackets(healthyChannel);
+      expect(
+          findLastByOpcode(sweepPackets, 8002) != null,
+          "healthy session must receive 8002 SelectedTitles update after expired title prune");
+
+      var remainingSlots = TitleSelection.selectedAt(ctx.database(), healthyId, timedExpiry + 10L);
+      expect(
+          remainingSlots.size() == 1 && "Sweep_Perm".equals(remainingSlots.get(0).id()),
+          "expired timed title slot must be removed while permanent title stays equipped: " + remainingSlots);
+
+      Phase3Gear.Revision revAfterSweep = Phase3Gear.revision(ctx.database(), healthyId);
+      expect(
+          revAfterSweep != null
+              && revAfterSweep.sequence() == revBeforeSweep.sequence() + 1L
+              && !revAfterSweep.equals(revBeforeSweep),
+          "p3_status_revision must increment after expired title is pruned");
+
+      Map<String, Double> bonusAfter = TitleSelection.bonusesAt(ctx.database(), healthyId, timedExpiry + 10L);
+      expect(
+          Double.compare(bonusAfter.getOrDefault("AttackPower", 0.0), 100.0) == 0
+              && !bonusAfter.containsKey("CriticalRating"),
+          "after sweep bonuses must exclude expired timed title: " + bonusAfter);
+
+      var statusAfter = ctx.playerStatuses().calculate("WARRIOR", 1, equipBefore);
+      double attackAfter = statusAfter.values().getOrDefault("AttackPower", 0.0);
+      expect(
+          attackBefore - attackAfter > 99.0 && attackBefore - attackAfter < 101.0,
+          "PlayerStatusCalculator AttackPower must drop by expired timed title bonus (100), before="
+              + attackBefore
+              + " after="
+              + attackAfter);
+
+      // 3) Second sweep after cleanup is idempotent no-op.
+      int repeatCount = DailyTimer.sweepExpiredTitles(ctx, Instant.ofEpochSecond(timedExpiry + 60L));
+      expect(repeatCount == 0, "repeat sweep after expiry cleanup must be no-op, got " + repeatCount);
+      expect(drainPackets(healthyChannel).isEmpty(), "repeat sweep must not resend packets");
+
+      ctx.sessions().remove(broken);
+      ctx.sessions().remove(healthy);
+    } finally {
+      healthyChannel.finishAndReleaseAll();
+      brokenChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifySchedulerShutdownStopsSweep() {
+    Runnable stop = DailyTimer.schedule(() -> {}, () -> {});
+    stop.run();
+  }
+
+  private static void seedTitleDataForSweep(
+      Database db, long brokenId, long healthyId, long timedExpiry) throws Exception {
+    try (Connection conn = db.open(); Statement sql = conn.createStatement()) {
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS ClassInfo("
+              + "ClassType INTEGER, Id TEXT, BaseStatusId TEXT)");
+      sql.execute(
+          "INSERT OR IGNORE INTO ClassInfo(ClassType, Id, BaseStatusId) VALUES(1, 'WARRIOR', 'Strength')");
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS DefaultStatusData("
+              + "row_id INTEGER, Key TEXT, StatusType TEXT, Range TEXT)");
+      sql.execute(
+          "INSERT OR IGNORE INTO DefaultStatusData(row_id, Key, StatusType, Range) VALUES"
+              + "(1, 'AttackPower', 'FLOAT', ''),"
+              + "(2, 'CriticalRating', 'FLOAT', '')");
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS vip_effect_status("
+              + "vip_step TEXT NOT NULL, step_level INTEGER NOT NULL,"
+              + "source_min_point INTEGER NOT NULL, status_key TEXT NOT NULL,"
+              + "status_value REAL NOT NULL, source TEXT NOT NULL,"
+              + "PRIMARY KEY(vip_step, step_level, status_key))");
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS character_quest_permanent_stat("
+              + "character_id INTEGER NOT NULL, status_key TEXT NOT NULL,"
+              + "value INTEGER NOT NULL DEFAULT 0,"
+              + "PRIMARY KEY(character_id, status_key))");
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS character_equipment("
+              + "character_id INTEGER NOT NULL,"
+              + "slot_index INTEGER NOT NULL,"
+              + "equip_id INTEGER NOT NULL DEFAULT 0,"
+              + "instance_id INTEGER,"
+              + "PRIMARY KEY(character_id, slot_index))");
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+              + "character_id INTEGER NOT NULL,"
+              + "equipped INTEGER NOT NULL DEFAULT 0,"
+              + "item_row_id INTEGER NOT NULL DEFAULT 0,"
+              + "item_serial INTEGER NOT NULL DEFAULT 0,"
+              + "item_serial_hi INTEGER NOT NULL DEFAULT 0)");
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS quest_title_definition("
+              + "title_id TEXT PRIMARY KEY, definition_xml TEXT NOT NULL)");
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS character_quest_title("
+              + "oid INTEGER PRIMARY KEY AUTOINCREMENT,"
+              + "character_id INTEGER NOT NULL,"
+              + "title_id TEXT NOT NULL,"
+              + "source_quest TEXT NOT NULL,"
+              + "UNIQUE(character_id, title_id))");
+      QuestAuxiliaryDao.ensureExtSchema(conn);
+      sql.execute(
+          "INSERT OR REPLACE INTO quest_title_definition VALUES('Sweep_Perm',"
+              + "'<item><Status type=\"associative_array\">"
+              + "<item type=\"pair\"><key value=\"AttackPower\"/><value value=\"100\"/></item>"
+              + "</Status></item>')");
+      sql.execute(
+          "INSERT OR REPLACE INTO quest_title_definition VALUES('Sweep_Timed',"
+              + "'<item><PeriodOption><Days value=\"1\"/>"
+              + "<Status type=\"associative_array\">"
+              + "<item type=\"pair\"><key value=\"AttackPower\"/><value value=\"80\"/></item>"
+              + "<item type=\"pair\"><key value=\"CriticalRating\"/><value value=\"50\"/></item>"
+              + "</Status></PeriodOption>"
+              + "<Status type=\"associative_array\">"
+              + "<item type=\"pair\"><key value=\"AttackPower\"/><value value=\"20\"/></item>"
+              + "</Status></item>')");
+      sql.execute(
+          "INSERT OR IGNORE INTO character_quest_title(character_id, title_id, source_quest) VALUES"
+              + "(" + brokenId + ", 'Sweep_Timed', 'Q1'),"
+              + "(" + healthyId + ", 'Sweep_Perm', 'Q2'),"
+              + "(" + healthyId + ", 'Sweep_Timed', 'Q3')");
+      sql.execute(
+          "INSERT OR REPLACE INTO character_quest_title_meta(character_id, title_id, event_options, expires_at) VALUES"
+              + "(" + brokenId + ", 'Sweep_Timed', '', " + timedExpiry + "),"
+              + "(" + healthyId + ", 'Sweep_Timed', '', " + timedExpiry + ")");
+    }
+  }
+
   private static Session registerSession(
       GameContext ctx, EmbeddedChannel channel, String accountName, String charName) {
     Session session = new Session(ctx.sessions().nextId(), channel, Stage.GAME);
@@ -261,6 +436,10 @@ public final class DailyTimerResetPushRegression {
       sql.execute(
           "CREATE TABLE IF NOT EXISTS character_vip_reward("
               + "character_id INTEGER, step INTEGER, PRIMARY KEY(character_id, step))");
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS p3_status_revision("
+              + "character_id INTEGER PRIMARY KEY REFERENCES game_character(id) ON DELETE CASCADE,"
+              + "revision INTEGER NOT NULL)");
       Phase4FeatureSchema.apply(conn);
     }
   }
@@ -269,6 +448,18 @@ public final class DailyTimerResetPushRegression {
     Path dbDir = resourceDir.resolve("Common/Database");
     Path dir = dbDir.resolve("DailyTodo");
     Files.createDirectories(dir);
+    Path srcFormula = Path.of("resource-minimal/Common/Script/Formula").toAbsolutePath().normalize();
+    if (Files.isDirectory(srcFormula)) {
+      Path dstFormula = resourceDir.resolve("Common/Script/Formula");
+      Files.createDirectories(dstFormula);
+      try (var files = Files.list(srcFormula)) {
+        for (Path file : files.toList()) {
+          if (Files.isRegularFile(file)) {
+            Files.copy(file, dstFormula.resolve(file.getFileName()));
+          }
+        }
+      }
+    }
     Files.writeString(dbDir.resolve("FontConfig_zh-Hans.txt"), "tr \"daily_timer_test\" = \"测试词条\"\n");
     Files.writeString(
         dir.resolve("DailyTodoInfo.xml"),

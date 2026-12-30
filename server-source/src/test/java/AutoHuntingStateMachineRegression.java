@@ -12,13 +12,16 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.AutoHuntingService;
+import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.P12ProgressionMiscService;
+import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -57,6 +60,7 @@ public final class AutoHuntingStateMachineRegression {
     verifyAdmissionAndCancelFlow(db);
     verifyDurationCapAndClockRollback(db);
     verifyDdlPrecommitSurvivesRollback(tempDir);
+    verifyStageWhitelistAndItemSyncAndProjection(tempDir);
   }
 
   private void seedCharacters(Database db) throws Exception {
@@ -238,6 +242,91 @@ public final class AutoHuntingStateMachineRegression {
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p12_auto_hunting_session'");
         ResultSet rs = ps.executeQuery()) {
       check(rs.next(), "p12_auto_hunting_session DDL survived business rollback");
+    }
+  }
+
+  private void verifyStageWhitelistAndItemSyncAndProjection(Path tempDir) throws Exception {
+    Database wlDb = new Database(tempDir.resolve("whitelist-sync.db").toString());
+    try {
+      wlDb.applySchema();
+      try (Connection conn = wlDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO account(id, login) VALUES (10, 'SyncHunter')");
+        st.execute(
+            "INSERT INTO game_character(id, account_id, slot_index, name, level, gold) VALUES "
+                + "(301, 10, 0, 'SyncBlade', 50, 1000)");
+        st.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT)");
+        st.execute("INSERT INTO StageInfo(row_id, Id) VALUES (1, 'Ep01Stage01')");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, "
+                + "InventoryTab TEXT, MaxStackCount INTEGER, MaxPossessionLimit INTEGER, "
+                + "Grade TEXT, EquipInfo_MaxDurability REAL)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS inventory_tab_map("
+                + "tab_value INTEGER PRIMARY KEY, scope TEXT NOT NULL, code TEXT NOT NULL, "
+                + "name_cn TEXT NOT NULL, evidence TEXT)");
+        st.execute(
+            "INSERT OR REPLACE INTO inventory_tab_map(tab_value, scope, code, name_cn, evidence) "
+                + "VALUES (2, 'BAG', 'CONSUME', '消耗', 'test')");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS character_inventory("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+                + "slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL,"
+                + "item_serial INTEGER NOT NULL, item_serial_hi INTEGER DEFAULT 0,"
+                + "item_id TEXT NOT NULL, item_row_id INTEGER DEFAULT 0,"
+                + "grade TEXT DEFAULT 'LOW', durability REAL DEFAULT 100,"
+                + "stack_count INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0,"
+                + "enhance_level INTEGER NOT NULL DEFAULT 0,"
+                + "created_at TEXT DEFAULT CURRENT_TIMESTAMP,"
+                + "option_choice TEXT, expire_time TEXT, tab INTEGER NOT NULL DEFAULT 0)");
+        st.execute(
+            "INSERT OR REPLACE INTO ItemInfo VALUES "
+                + "(5001, 'Event_Bind_EnhanceStone', 'CONSUME', 999, 9999, 'RARE', 0.0)");
+      }
+
+      Session hunter = offlineSession(301, 10L, "SyncHunter");
+      Map<String, Object> forged = decodeReply(wlDb, hunter, OP_ENTER, encodeEnter("Forged_Region_999", 5));
+      check(((Number) forged.get("Result")).intValue() == 1, "forged regionId rejected when StageInfo exists");
+      try (Connection conn = wlDb.open();
+          Statement st = conn.createStatement();
+          ResultSet rs = st.executeQuery(
+              "SELECT COUNT(*) FROM p12_auto_hunting_session WHERE character_id=301")) {
+        check(rs.next() && rs.getInt(1) == 0, "forged regionId must not write session row");
+      }
+
+      Map<String, Object> badChars = decodeReply(wlDb, hunter, OP_ENTER, encodeEnter("Ep01 Stage!", 5));
+      check(((Number) badChars.get("Result")).intValue() == 1, "invalid char regionId rejected");
+
+      List<Packet> validEnter = dispatch(wlDb, hunter, OP_ENTER, encodeEnter("Ep01Stage01", 5));
+      decodeEnterSuccess(validEnter.get(0).body(), 301L);
+
+      try (Connection conn = wlDb.open()) {
+        AutoHuntingService.AutoHuntingSnapshot activeSnap = AutoHuntingService.loadSnapshot(conn, 301);
+        Map<String, Object> dyn = AutoHuntingService.toDynamicAutoHunting(activeSnap);
+        check("Ep01Stage01".equals(dyn.get("RegionId")), "dynamic RegionId matches");
+        check(Long.valueOf(5L).equals(dyn.get("StepLevel")), "dynamic StepLevel matches");
+        check(((Number) dyn.get("StartTime")).longValue() > 0L, "dynamic StartTime > 0");
+        check(AutoHuntingService.toIsTodayAutoHuntingFlag(activeSnap) == 1L, "isToday flag == 1");
+        check(AutoHuntingService.toIsTodayAutoHuntingFlag(null) == 0L, "null snapshot isToday == 0");
+      }
+
+      shiftStartedAt(wlDb, 301, -90L * 60L);
+      P12WaveStateDao dao = new P12WaveStateDao(wlDb, P12WaveRouter.batchEngineFor(wlDb));
+      Map<String, Object> overrides = new LinkedHashMap<>();
+      AutoHuntingService.reward(dao, 301, hunter, new Packet(OP_REWARD, EMPTY), overrides);
+      check(Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+          "reward sets STOCK_GOLD_SYNC_KEY=true");
+      Object rawItems = overrides.get(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY);
+      check(rawItems instanceof List<?> list && !list.isEmpty(),
+          "reward sets non-empty STOCK_ITEMS_SYNC_KEY");
+      List<?> syncList = (List<?>) rawItems;
+      check(syncList.get(0) instanceof FeatureDb.InventoryChange change
+          && "Event_Bind_EnhanceStone".equals(change.item().itemId())
+          && change.added() == 3,
+          "STOCK_ITEMS_SYNC_KEY contains real Event_Bind_EnhanceStone InventoryChange");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(wlDb);
+      wlDb.close();
     }
   }
 
