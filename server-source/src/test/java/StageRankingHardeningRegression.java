@@ -446,6 +446,361 @@ public final class StageRankingHardeningRegression {
     }
   }
 
+  private static String readWstr(org.jfzr.protocol.PacketReader reader) {
+    int units = reader.u16();
+    byte[] raw = reader.bytes(units * 2);
+    return new String(raw, 0, Math.max(0, raw.length - 2), java.nio.charset.StandardCharsets.UTF_16LE);
+  }
+
+  private static byte[] dispatchRawReply(Database db, Session session, int opcode) {
+    List<Packet> sink = new ArrayList<>();
+    boolean handled = P12WaveRouter.dispatch(db, session, new Packet(opcode, new byte[0]), sink::add);
+    check(handled, "dispatched op=0x" + Integer.toHexString(opcode));
+    check(sink.size() == 1, "single reply for op=0x" + Integer.toHexString(opcode));
+    return sink.get(0).body();
+  }
+
+  private static boolean tableExists(Database db, String tableName) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
+      ps.setString(1, tableName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static void verifyRankWireAndPersistence(Path dir) throws Exception {
+    Path emptyDbPath = dir.resolve("rank_empty_wire.db");
+    try (Database emptyDb = new Database(emptyDbPath.toString())) {
+      Session solo = makeSession(77_001, "SoloPlayer");
+      verifyEmptyGuildCompWire(emptyDb, solo);
+      verifyEmptyGuildBossWire(emptyDb, solo);
+      verifyEmptyChaosTowerWire(emptyDb, solo);
+      verifyEmptyVipWire(emptyDb, solo);
+      check(!tableExists(emptyDb, "rank_vip_cash_record"), "empty 0x3E93 is strictly read-only");
+      check(!tableExists(emptyDb, "g12_stage_wave_rank"), "empty 0x5E0B/0x86CA is strictly read-only");
+
+      P12WaveStateDao dao = new P12WaveStateDao(emptyDb);
+      verifyPopulatedGuildCompAndBossWire(emptyDb, dao);
+      verifyPopulatedChaosTowerWire(emptyDb, dao);
+      verifyPopulatedVipWire(emptyDb, dao);
+    } finally {
+      Files.deleteIfExists(emptyDbPath);
+    }
+  }
+
+  private static void verifyEmptyGuildCompWire(Database db, Session session) {
+    var reader = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, session, RankingPersistenceService.OP_GUILD_COMP_RANK));
+    check(reader.u32() == 0L, "empty 0x5D80 Result == 0");
+    reader.u16();
+    reader.u16();
+    check(reader.u32() == 0L, "empty 0x5D80 Infos count == 0");
+    check(reader.u32() == 0L, "empty 0x5D80 RankListCount == 0");
+    reader.u16();
+    reader.u16();
+    check(reader.u32() == 0L && reader.u32() == 0L && "".equals(readWstr(reader))
+        && "".equals(readWstr(reader)) && reader.u32() == 0L && reader.u32() == 0L,
+        "empty 0x5D80 MyRank all zeros/empty");
+    check(reader.remaining() == 0, "empty 0x5D80 no trailing bytes");
+  }
+
+  private static void verifyEmptyGuildBossWire(Database db, Session session) {
+    var reader = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, session, RankingPersistenceService.OP_GUILD_BOSS_RANK));
+    check(reader.u32() == 0L, "empty 0xBFF5 Result == 0");
+    reader.u16();
+    reader.u16();
+    check(reader.u32() == 0L, "empty 0xBFF5 GuildRanks count == 0");
+    reader.u16();
+    reader.u16();
+    check(reader.u32() == 0L, "empty 0xBFF5 MemberRanks count == 0");
+    check(reader.remaining() == 0, "empty 0xBFF5 no trailing bytes");
+  }
+
+  private static void verifyEmptyChaosTowerWire(Database db, Session session) {
+    var topReader = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, session, RankingPersistenceService.OP_CHAOS_TOP100));
+    topReader.u16();
+    topReader.u16();
+    check(topReader.u32() == 0L && topReader.u32() == 0L && topReader.remaining() == 0,
+        "empty 0x5E0B Ranks empty and Result == 0");
+
+    var myReader = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, session, RankingPersistenceService.OP_CHAOS_MY));
+    myReader.u16();
+    myReader.u16();
+    check(myReader.u32() == 0L && myReader.u32() == 0L && myReader.remaining() == 0,
+        "empty 0x86CA Rank empty and Result == 0");
+  }
+
+  private static void verifyEmptyVipWire(Database db, Session session) {
+    var reader = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, session, RankingPersistenceService.OP_VIP_RANK));
+    check(reader.u32() == 0L, "empty 0x3E93 Result == 0");
+    reader.u16();
+    reader.u16();
+    check(reader.u32() == 0L, "empty 0x3E93 TopRanks count == 0");
+    reader.u16();
+    reader.u16();
+    check(reader.u32() == 0L && "".equals(readWstr(reader)) && reader.u32() == 0L,
+        "empty 0x3E93 MyRank zeros");
+    reader.u16();
+    reader.u16();
+    check(reader.u64() > 0L && reader.remaining() == 0,
+        "empty 0x3E93 RequestTime > 0 and no trailing bytes");
+  }
+
+  private static void verifyPopulatedGuildCompAndBossWire(Database db, P12WaveStateDao dao)
+      throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, name TEXT)");
+      st.execute("CREATE TABLE game_guild(id INTEGER PRIMARY KEY, guild_id TEXT, level INTEGER, notice_writer TEXT)");
+      st.execute("CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY, guild_id INTEGER)");
+      st.execute("INSERT INTO game_character VALUES(801,'AlphaLead'),(802,'AlphaMate'),(803,'BetaLead'),(899,'LoneWolf')");
+      st.execute("INSERT INTO game_guild VALUES(1,'AlphaGuild',12,'AlphaLead'),(2,'BetaGuild',9,'BetaLead')");
+      st.execute("INSERT INTO guild_member VALUES(801,1),(802,1),(803,2)");
+    }
+    dao.upsertGuildCompetition(801, RankingPersistenceService.MODE_GUILD_COMPETITION, 1500, 3);
+    dao.upsertGuildCompetition(803, RankingPersistenceService.MODE_GUILD_COMPETITION, 900, 2);
+    dao.upsertGuildCompetition(803, RankingPersistenceService.MODE_GUILD_WAR_POINT, 350, 1);
+    dao.upsertGuildCompetition(801, RankingPersistenceService.MODE_GUILD_BOSS, 4000, 4);
+    dao.upsertGuildCompetition(802, RankingPersistenceService.MODE_GUILD_BOSS, 2500, 2);
+    dao.upsertGuildCompetition(803, RankingPersistenceService.MODE_GUILD_BOSS, 8000, 5);
+
+    // 0x5D80: Guildless player sees full Infos list but strictly zeroed MyRank
+    var loneComp = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, makeSession(899, "LoneWolf"), RankingPersistenceService.OP_GUILD_COMP_RANK));
+    check(loneComp.u32() == 0L, "0x5D80 guildless Result == 0");
+    loneComp.u16();
+    loneComp.u16();
+    int infoCount = (int) loneComp.u32();
+    check(infoCount == 2, "0x5D80 guildless Infos has 2 guilds");
+    String firstGuildName = "";
+    long firstRating = 0L;
+    long firstWar = 0L;
+    for (int i = 0; i < infoCount; i++) {
+      loneComp.u16();
+      check(loneComp.u16() == RankingPersistenceService.GUILD_COMP_RANK_ELEM_TYPE16,
+          "0x5D80 elemType16 == 5252");
+      long rank = loneComp.u32();
+      loneComp.u32();
+      String gName = readWstr(loneComp);
+      readWstr(loneComp);
+      long rating = loneComp.u32();
+      long war = loneComp.u32();
+      if (i == 0) {
+        firstGuildName = gName;
+        firstRating = rating;
+        firstWar = war;
+        check(rank == 1L, "0x5D80 first guild rank == 1");
+      }
+    }
+    check("AlphaGuild".equals(firstGuildName) && firstRating == 1500L && firstWar == 0L,
+        "0x5D80 top guild RatingPoint=1500 WarPoint=0 (no blind copy)");
+    check(loneComp.u32() == infoCount, "0x5D80 RankListCount == Infos.size()");
+    loneComp.u16();
+    loneComp.u16();
+    check(loneComp.u32() == 0L && loneComp.u32() == 0L && "".equals(readWstr(loneComp))
+        && "".equals(readWstr(loneComp)) && loneComp.u32() == 0L && loneComp.u32() == 0L,
+        "0x5D80 guildless player MyRank strictly zero/empty without #1 fallback");
+    check(loneComp.remaining() == 0, "0x5D80 guildless no trailing bytes");
+
+    // 0x5D80: Member of BetaGuild receives own rank=2, RatingPoint=900, WarPoint=350
+    var betaComp = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, makeSession(803, "BetaLead"), RankingPersistenceService.OP_GUILD_COMP_RANK));
+    betaComp.u32();
+    betaComp.u16();
+    betaComp.u16();
+    int betaInfoCount = (int) betaComp.u32();
+    for (int i = 0; i < betaInfoCount; i++) {
+      betaComp.u16();
+      betaComp.u16();
+      betaComp.u32();
+      betaComp.u32();
+      readWstr(betaComp);
+      readWstr(betaComp);
+      betaComp.u32();
+      betaComp.u32();
+    }
+    check(betaComp.u32() == 2L, "0x5D80 member RankListCount == 2");
+    betaComp.u16();
+    betaComp.u16();
+    check(betaComp.u32() == 2L && betaComp.u32() == 9L && "BetaGuild".equals(readWstr(betaComp))
+        && "BetaLead".equals(readWstr(betaComp)) && betaComp.u32() == 900L && betaComp.u32() == 350L,
+        "0x5D80 BetaGuild member MyRank exact with distinct RatingPoint/WarPoint");
+    check(betaComp.remaining() == 0, "0x5D80 member no trailing bytes");
+
+    // 0xBFF5: Member of AlphaGuild sees both GuildRanks (2 guilds) and MemberRanks (2 Alpha members)
+    var alphaBoss = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, makeSession(801, "AlphaLead"), RankingPersistenceService.OP_GUILD_BOSS_RANK));
+    check(alphaBoss.u32() == 0L, "0xBFF5 member Result == 0");
+    alphaBoss.u16();
+    alphaBoss.u16();
+    int gCount = (int) alphaBoss.u32();
+    check(gCount == 2, "0xBFF5 GuildRanks has 2 guilds");
+    for (int i = 0; i < gCount; i++) {
+      alphaBoss.u16();
+      check(alphaBoss.u16() == RankingPersistenceService.GUILD_BOSS_GUILD_RANK_ELEM_TYPE16,
+          "0xBFF5 guild elemType16");
+      long rank = alphaBoss.u32();
+      alphaBoss.u32();
+      String gName = readWstr(alphaBoss);
+      readWstr(alphaBoss);
+      long score = alphaBoss.u64();
+      alphaBoss.u32();
+      if (i == 0) {
+        check(rank == 1L && "BetaGuild".equals(gName) && score == 8000L,
+            "0xBFF5 #1 guild is BetaGuild with 8000");
+      } else {
+        check(rank == 2L && "AlphaGuild".equals(gName) && score == 6500L,
+            "0xBFF5 #2 guild is AlphaGuild with 6500");
+      }
+    }
+    alphaBoss.u16();
+    alphaBoss.u16();
+    int mCount = (int) alphaBoss.u32();
+    check(mCount == 2, "0xBFF5 MemberRanks has 2 AlphaGuild members only");
+    for (int i = 0; i < mCount; i++) {
+      alphaBoss.u16();
+      check(alphaBoss.u16() == RankingPersistenceService.GUILD_BOSS_MEMBER_RANK_ELEM_TYPE16,
+          "0xBFF5 member elemType16");
+      long rank = alphaBoss.u32();
+      long cid = alphaBoss.u64();
+      String mName = readWstr(alphaBoss);
+      long score = alphaBoss.u64();
+      long stages = alphaBoss.u32();
+      if (i == 0) {
+        check(rank == 1L && cid == 801L && "AlphaLead".equals(mName) && score == 4000L && stages == 4L,
+            "0xBFF5 #1 member AlphaLead");
+      } else {
+        check(rank == 2L && cid == 802L && "AlphaMate".equals(mName) && score == 2500L && stages == 2L,
+            "0xBFF5 #2 member AlphaMate");
+      }
+    }
+    check(alphaBoss.remaining() == 0, "0xBFF5 member no trailing bytes");
+
+    // 0xBFF5: Guildless player sees GuildRanks (2) and empty MemberRanks (0)
+    var loneBoss = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, makeSession(899, "LoneWolf"), RankingPersistenceService.OP_GUILD_BOSS_RANK));
+    check(loneBoss.u32() == 0L, "0xBFF5 guildless Result == 0");
+    loneBoss.u16();
+    loneBoss.u16();
+    int loneGCount = (int) loneBoss.u32();
+    check(loneGCount == 2, "0xBFF5 guildless GuildRanks == 2");
+    for (int i = 0; i < loneGCount; i++) {
+      loneBoss.u16();
+      loneBoss.u16();
+      loneBoss.u32();
+      loneBoss.u32();
+      readWstr(loneBoss);
+      readWstr(loneBoss);
+      loneBoss.u64();
+      loneBoss.u32();
+    }
+    loneBoss.u16();
+    loneBoss.u16();
+    check(loneBoss.u32() == 0L && loneBoss.remaining() == 0,
+        "0xBFF5 guildless MemberRanks == 0 and no trailing bytes");
+  }
+
+  private static void verifyPopulatedChaosTowerWire(Database db, P12WaveStateDao dao) {
+    check(StageRankingStore.recordChaosTowerClear(dao, 901, "TowerSlow", 1, 70, 50, 0, 45_000L, 10_000L, false),
+        "seed chaos 901");
+    check(StageRankingStore.recordChaosTowerClear(dao, 902, "TowerFast", 2, 70, 50, 0, 30_000L, 10_000L, false),
+        "seed chaos 902");
+    check(StageRankingStore.recordChaosTowerClear(dao, 903, "TowerKing", 3, 70, 80, 0, 60_000L, 15_000L, true),
+        "seed chaos 903");
+    check(!StageRankingStore.recordChaosTowerClear(dao, 901, "TowerSlow", 1, 70, 40, 0, 10_000L, 10_000L, false),
+        "worse chaos floor rejected");
+
+    var topReader = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, makeSession(901, "TowerSlow"), RankingPersistenceService.OP_CHAOS_TOP100));
+    topReader.u16();
+    topReader.u16();
+    int count = (int) topReader.u32();
+    check(count == 3, "0x5E0B Ranks count == 3");
+    long[] expectedCids = {903L, 902L, 901L};
+    long[] expectedFloors = {80L, 50L, 50L};
+    for (int i = 0; i < count; i++) {
+      topReader.u16();
+      check(topReader.u16() == StageRankingStore.CHAOS_TOWER_RANK_ELEM_TYPE16, "0x5E0B elemType16");
+      long rank = topReader.u32();
+      long cid = topReader.u64();
+      readWstr(topReader);
+      topReader.u32();
+      topReader.u32();
+      long floor = topReader.u32();
+      topReader.u64();
+      check(rank == i + 1L && cid == expectedCids[i] && floor == expectedFloors[i],
+          "0x5E0B entry order idx=" + i);
+    }
+    check(topReader.u32() == 0L && topReader.remaining() == 0, "0x5E0B Result == 0 no trailing bytes");
+
+    var myReader = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, makeSession(901, "TowerSlow"), RankingPersistenceService.OP_CHAOS_MY));
+    myReader.u16();
+    myReader.u16();
+    check(myReader.u32() == 1L, "0x86CA ranked player Rank count == 1");
+    myReader.u16();
+    check(myReader.u16() == StageRankingStore.CHAOS_TOWER_RANK_ELEM_TYPE16, "0x86CA elemType16");
+    check(myReader.u32() == 3L && myReader.u64() == 901L && "TowerSlow".equals(readWstr(myReader))
+        && myReader.u32() == 1L && myReader.u32() == 70L && myReader.u32() == 50L
+        && myReader.u64() == 45_000L, "0x86CA self entry exact");
+    check(myReader.u32() == 0L && myReader.remaining() == 0, "0x86CA Result == 0 no trailing bytes");
+
+    var unrankedReader = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, makeSession(999, "NoTower"), RankingPersistenceService.OP_CHAOS_MY));
+    unrankedReader.u16();
+    unrankedReader.u16();
+    check(unrankedReader.u32() == 0L && unrankedReader.u32() == 0L && unrankedReader.remaining() == 0,
+        "0x86CA unranked player returns empty Rank");
+  }
+
+  private static void verifyPopulatedVipWire(Database db, P12WaveStateDao dao) {
+    check(!RankingPersistenceService.recordVipCashUsage(dao, 0, "BadId", 100L), "reject charId=0");
+    check(!RankingPersistenceService.recordVipCashUsage(dao, 951, "ZeroAmt", 0L), "reject amount=0");
+    check(RankingPersistenceService.recordVipCashUsage(dao, 951, "WhaleA", 5_000L, "vip-tx-1"),
+        "vip tx-1 accepted");
+    check(!RankingPersistenceService.recordVipCashUsage(dao, 951, "WhaleA", 5_000L, "vip-tx-1"),
+        "vip duplicate tx-1 idempotently ignored");
+    check(RankingPersistenceService.recordVipCashUsage(dao, 951, "WhaleA", 3_000L, "vip-tx-2"),
+        "vip tx-2 cumulative");
+    check(RankingPersistenceService.recordVipCashUsage(dao, 952, "WhaleB", 12_000L),
+        "vip WhaleB");
+    check(RankingPersistenceService.recordVipCashUsage(dao, 953, "WhaleC", 8_000L),
+        "vip WhaleC tie with WhaleA");
+
+    var reader = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, makeSession(951, "WhaleA"), RankingPersistenceService.OP_VIP_RANK));
+    check(reader.u32() == 0L, "0x3E93 Result == 0");
+    reader.u16();
+    reader.u16();
+    int count = (int) reader.u32();
+    check(count == 3, "0x3E93 TopRanks count == 3");
+    String[] expectedNames = {"WhaleB", "WhaleA", "WhaleC"};
+    long[] expectedCash = {12_000L, 8_000L, 8_000L};
+    for (int i = 0; i < count; i++) {
+      reader.u16();
+      check(reader.u16() == RankingPersistenceService.VIP_RANK_ELEM_TYPE16, "0x3E93 elemType16 == 18207");
+      long rank = reader.u32();
+      String name = readWstr(reader);
+      long cash = reader.u32();
+      check(rank == i + 1L && expectedNames[i].equals(name) && cash == expectedCash[i],
+          "0x3E93 entry order idx=" + i);
+    }
+    reader.u16();
+    reader.u16();
+    check(reader.u32() == 2L && "WhaleA".equals(readWstr(reader)) && reader.u32() == 8_000L,
+        "0x3E93 WhaleA MyRank exact");
+    reader.u16();
+    reader.u16();
+    check(reader.u64() > 0L && reader.remaining() == 0,
+        "0x3E93 RequestTime > 0 and no trailing bytes");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("stage-ranking-hardening-");
     Path dbPath = dir.resolve("hardening.db");
@@ -457,6 +812,7 @@ public final class StageRankingHardeningRegression {
       verifyGradedRewardBlocksDirtyOverboundSectors(db);
       verifyGuildLeaderboardModesSeasonsAndOver100(db, dao);
       verifyLegacyGuildCompetitionSchemaMigration(dir);
+      verifyRankWireAndPersistence(dir);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
