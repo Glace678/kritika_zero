@@ -465,9 +465,99 @@ public final class DatabaseLeaseLifecycleRegression {
       runOnLoop(loop, () -> assertSnapshotBlocksSetAutoCommit(snapshot));
       expectCounts(
           snapshot, 0, 0, 0, "blocked setAutoCommit(false) must retire lease and leave zero counts");
+      verifySnapshotBypassVectorsBlocked(loop, snapshot);
+      runOnLoop(loop, () -> assertSnapshotPragmasAndReads(snapshot));
+      expectCounts(
+          snapshot, 0, 1, 1, "read-only SELECT must remain reusable after blocked attempts");
+      long beforeHits = snapshot.statementCacheHits();
+      runOnLoop(loop, () -> runSelectQuery(snapshot));
+      expect(
+          snapshot.statementCacheHits() > beforeHits,
+          "expected statement cache hit on read-only snapshot after blocked attempts");
+      expectCounts(snapshot, 0, 1, 1, "read-only snapshot cache should stay warm");
+      runOnLoop(loop, () -> assertSnapshotEdgeReads(snapshot));
+      expectCounts(snapshot, 0, 1, 1, "read-only snapshot SELECT should warm cache again");
     } finally {
       loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
     }
+  }
+
+  private static void verifySnapshotBypassVectorsBlocked(EventExecutor loop, Database snapshot)
+      throws Exception {
+    String[] blockedExecSql = {
+      "PRAGMA query_only = OFF",
+      "PRAGMA query_only(0)",
+      "PRAGMA trusted_schema = ON",
+      "PRAGMA main.query_only = 0",
+      "PRAGMA temp.query_only(0)",
+      "/* comment */ BEGIN",
+      "/* a */ -- b\nBEGIN",
+      "/* comment */ SAVEPOINT sp1",
+      "SELECT 1; PRAGMA query_only = OFF",
+      "/* unclosed comment"
+    };
+    for (String sql : blockedExecSql) {
+      runOnLoop(loop, () -> assertSnapshotBlocksStatementSql(snapshot, sql));
+      expectCounts(snapshot, 0, 0, 0, "blocked SQL must retire lease: " + sql);
+    }
+    runOnLoop(loop, () -> assertSnapshotBlocksPreparedSql(snapshot, "-- comment\nBEGIN"));
+    expectCounts(snapshot, 0, 0, 0, "blocked PreparedStatement comment BEGIN must retire lease");
+    runOnLoop(
+        loop, () -> assertSnapshotBlocksConnectionCall(snapshot, conn -> conn.setSavepoint("sp")));
+    expectCounts(snapshot, 0, 0, 0, "blocked setSavepoint must retire lease");
+    runOnLoop(
+        loop,
+        () ->
+            assertSnapshotBlocksConnectionCall(
+                snapshot, conn -> conn.unwrap(Connection.class)));
+    expectCounts(snapshot, 0, 0, 0, "blocked unwrap must retire lease");
+    runOnLoop(
+        loop, () -> assertSnapshotBlocksConnectionCall(snapshot, conn -> conn.setReadOnly(false)));
+    expectCounts(snapshot, 0, 0, 0, "blocked setReadOnly(false) must retire lease");
+    runOnLoop(
+        loop,
+        () -> assertSnapshotBlocksConnectionCall(snapshot, conn -> conn.prepareCall("SELECT 1")));
+    expectCounts(snapshot, 0, 0, 0, "blocked prepareCall must retire lease");
+  }
+
+  private static void assertSnapshotBlocksStatementSql(Database snapshot, String sql)
+      throws SQLException {
+    try (Connection roConn = snapshot.open();
+        Statement stmt = roConn.createStatement()) {
+      expectThrows(SQLException.class, () -> stmt.execute(sql));
+    }
+  }
+
+  private static void assertSnapshotBlocksPreparedSql(Database snapshot, String sql)
+      throws SQLException {
+    try (Connection roConn = snapshot.open()) {
+      expectThrows(SQLException.class, () -> roConn.prepareStatement(sql));
+    }
+  }
+
+  private static void assertSnapshotBlocksConnectionCall(
+      Database snapshot, ConnectionAction action) throws SQLException {
+    try (Connection roConn = snapshot.open()) {
+      expectThrows(SQLException.class, () -> action.run(roConn));
+    }
+  }
+
+  private static void assertSnapshotEdgeReads(Database snapshot) throws SQLException {
+    try (Connection roConn = snapshot.open();
+        Statement stmt = roConn.createStatement()) {
+      try (ResultSet rs = stmt.executeQuery("SELECT 'a;b'")) {
+        expect(rs.next() && "a;b".equals(rs.getString(1)), "string literal semicolon must succeed");
+      }
+      try (ResultSet rs = stmt.executeQuery("SELECT 1;")) {
+        expect(rs.next() && rs.getInt(1) == 1, "single trailing semicolon SELECT must succeed");
+      }
+    }
+    runSelectQuery(snapshot);
+  }
+
+  @FunctionalInterface
+  private interface ConnectionAction {
+    void run(Connection conn) throws Throwable;
   }
 
   private static void assertSnapshotPragmasAndReads(Database snapshot) throws SQLException {
