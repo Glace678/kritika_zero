@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -42,6 +43,9 @@ public final class PartyMiniGameAntiFarmRegression {
       testCooldownAndRecovery(dao);
       testSameAccountAltSharesCooldownAndDailyCap(dao);
       testIdempotencyAfkTimeoutAndRandomRoll(dao);
+      testTileRewardEarlyDisconnectZeroGrant(dao);
+      testTileRewardBlockedByAntiFarmCaps(dao);
+      testTileRewardNormalSettlementCapSyncAndIdempotency(dao);
       System.out.println(
           "PASS: PartyMiniGameAntiFarmRegression (" + assertions + " assertions passed)");
     } finally {
@@ -61,7 +65,28 @@ public final class PartyMiniGameAntiFarmRegression {
           + "(201, 2001, 0, 0), (202, 2002, 0, 0), "
           + "(301, 3001, 0, 0), (302, 3002, 0, 0), "
           + "(401, 4001, 0, 0), (402, 4001, 0, 0), (403, 4002, 0, 0), "
-          + "(501, 5001, 0, 0), (502, 5002, 0, 0), (503, 5003, 0, 0), (504, 5004, 0, 0)");
+          + "(501, 5001, 0, 0), (502, 5002, 0, 0), (503, 5003, 0, 0), (504, 5004, 0, 0), "
+          + "(601, 6001, 0, 0), (602, 6002, 0, 0), (603, 6003, 0, 0), (604, 6004, 0, 0), "
+          + "(605, 6005, 0, 0), (606, 6005, 0, 0), (607, 6007, 0, 0), (608, 6008, 0, 0), "
+          + "(609, 6009, 0, 0), (610, 6010, 0, 0)");
+      st.execute("CREATE TABLE ItemInfo("
+          + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
+          + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
+          + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
+      st.execute("CREATE TABLE inventory_tab_map("
+          + "code TEXT PRIMARY KEY, tab_value INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'ACCOUNT')");
+      st.execute("CREATE TABLE character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+          + "slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+          + "item_serial INTEGER NOT NULL, item_serial_hi INTEGER NOT NULL, "
+          + "item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL, "
+          + "grade TEXT NOT NULL, durability REAL NOT NULL, "
+          + "stack_count INTEGER NOT NULL, equipped INTEGER NOT NULL, tab INTEGER NOT NULL, "
+          + "option_choice TEXT NOT NULL DEFAULT '')");
+      st.execute("INSERT INTO inventory_tab_map(code, tab_value, scope) VALUES('CONSUME', 2, 'ACCOUNT')");
+      st.execute("INSERT INTO ItemInfo(row_id, Id, InventoryTab, MaxStackCount, "
+          + "MaxPossessionLimit, Grade, EquipInfo_MaxDurability) "
+          + "VALUES(7001, 'Event_Bind_EnhanceStone', 'CONSUME', 999, 999, 'COMMON', 0.0)");
     }
   }
 
@@ -263,6 +288,145 @@ public final class PartyMiniGameAntiFarmRegression {
     check(goldOf(dao, 503) == 0L && goldOf(dao, 504) == 0L, "zero-action timeout credits 0 gold");
   }
 
+  private static void testTileRewardEarlyDisconnectZeroGrant(P12WaveStateDao dao) throws Exception {
+    long matchId = PartyMiniGameService.autoMatch(dao, 601, "DC1", 6);
+    check(PartyMiniGameService.autoMatch(dao, 602, "DC2", 6) == matchId, "601/602 matched");
+    check(PartyMiniGameService.setReady(dao, matchId, 601, true), "601 ready");
+    check(PartyMiniGameService.setReady(dao, matchId, 602, true), "602 ready");
+    long startMs = UTC_DAY_BASE + 6_000_000L;
+    check(PartyMiniGameService.startMatch(dao, matchId, 601, startMs), "disconnect match started");
+
+    var action = PartyMiniGameService.performAction(dao, matchId, 601, 6, startMs + 500L);
+    check(action.newPos() == 6 && action.syncedSlots().isEmpty(),
+        "landing on tile 6 does not immediately sync inventory slots");
+    check(stoneCountOf(dao, 601) == 0L,
+        "early roll on tile 6 persists 0 Event_Bind_EnhanceStone in character_inventory");
+    check(queryLong(dao, "SELECT pending_tile_stones FROM minigame_player "
+        + "WHERE match_id=" + matchId + " AND character_id=601") == 1L,
+        "pending_tile_stones recorded as 1 before disconnect");
+
+    PartyMiniGameService.onDisconnect(dao, 602);
+    check("ENDED".equals(matchState(dao, matchId)), "disconnect closes match as ENDED");
+    check(queryLong(dao, "SELECT pending_tile_stones FROM minigame_player "
+        + "WHERE match_id=" + matchId + " AND character_id=601") == 0L,
+        "disconnect clears remaining player pending_tile_stones");
+    check(stoneCountOf(dao, 601) == 0L && stoneCountOf(dao, 602) == 0L,
+        "early disconnect yields 0 Event_Bind_EnhanceStone for both players");
+  }
+
+  private static void testTileRewardBlockedByAntiFarmCaps(P12WaveStateDao dao) throws Exception {
+    long base = UTC_DAY_BASE + 7_000_000L;
+
+    // 1) Short duration (< 10s) with tile 6 landing -> 0 stones
+    var shortEnd = playAndSettleMatch(dao, 603, 604, 7, base, base + 5_000L);
+    check(shortEnd.newlySettled() && "ENDED".equals(matchState(dao, shortEnd.matchId())),
+        "short tile match settled as ENDED");
+    check(stoneCountOf(dao, 603) == 0L && stoneCountOf(dao, 604) == 0L,
+        "short duration (<10s) blocks Event_Bind_EnhanceStone grant");
+
+    // 2) Same-account injection with tile 6 landing -> 0 stones
+    long sameAccMatch = PartyMiniGameService.autoMatch(dao, 605, "SA1", 11);
+    dao.runAtomic(true, conn -> {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "INSERT INTO minigame_player(match_id,character_id,player_name,is_ready,updated_at) "
+              + "VALUES(?,606,'SA2',1,?)")) {
+        ps.setLong(1, sameAccMatch);
+        ps.setLong(2, base);
+        ps.executeUpdate();
+      }
+      return null;
+    });
+    check(PartyMiniGameService.setReady(dao, sameAccMatch, 605, true), "605 ready");
+    check(PartyMiniGameService.startMatch(dao, sameAccMatch, 605, base), "same-acc tile match started");
+    playToLapGoal(dao, sameAccMatch, 605, 606, base + 1_000L);
+    var sameAccEnd = PartyMiniGameService.endEventStage(dao, sameAccMatch, 605, base + 20_000L);
+    check(sameAccEnd.newlySettled() && "ENDED".equals(matchState(dao, sameAccMatch)),
+        "same-account tile match settled as ENDED");
+    check(stoneCountOf(dao, 605) == 0L && stoneCountOf(dao, 606) == 0L,
+        "same-account injection blocks Event_Bind_EnhanceStone grant");
+
+    // 3) Cooldown window (< 60s) and 11th UTC daily match -> 0 stones
+    long cursor = base + 200_000L;
+    var first = playAndSettleMatch(dao, 607, 608, 12, cursor, cursor + 15_000L);
+    check(first.newlySettled(), "tile cap match 1 settled");
+    long stonesAfter1 = stoneCountOf(dao, 607);
+    check(stonesAfter1 == PartyMiniGameService.MAX_TILE_STONES_PER_MATCH,
+        "normal match 1 grants capped Event_Bind_EnhanceStone (" + stonesAfter1 + ")");
+
+    long firstEnd = cursor + 15_000L;
+    var cooldownRes = playAndSettleMatch(dao, 607, 608, 12, firstEnd + 5_000L, firstEnd + 25_000L);
+    check(cooldownRes.newlySettled() && "ENDED".equals(matchState(dao, cooldownRes.matchId())),
+        "cooldown tile match settled as ENDED");
+    check(stoneCountOf(dao, 607) == stonesAfter1,
+        "60s cooldown blocks Event_Bind_EnhanceStone grant");
+
+    cursor = firstEnd + 120_000L;
+    for (int i = 2; i <= PartyMiniGameService.DAILY_REWARD_MATCH_LIMIT; i++) {
+      long prevStones = stoneCountOf(dao, 607);
+      var res = playAndSettleMatch(dao, 607, 608, 12, cursor, cursor + 15_000L);
+      check(res.newlySettled() && stoneCountOf(dao, 607) > prevStones,
+          "daily tile match " + i + " grants stones");
+      cursor += 120_000L;
+    }
+
+    long stonesBefore11 = stoneCountOf(dao, 607);
+    var match11 = playAndSettleMatch(dao, 607, 608, 12, cursor, cursor + 15_000L);
+    check(match11.newlySettled() && "ENDED".equals(matchState(dao, match11.matchId())),
+        "11th daily tile match settled as ENDED");
+    check(stoneCountOf(dao, 607) == stonesBefore11,
+        "11th UTC daily match blocks Event_Bind_EnhanceStone grant");
+  }
+
+  private static void testTileRewardNormalSettlementCapSyncAndIdempotency(P12WaveStateDao dao)
+      throws Exception {
+    long startMs = UTC_DAY_BASE + 12_000_000L;
+    long endMs = startMs + 20_000L;
+    long matchId = PartyMiniGameService.autoMatch(dao, 609, "OK1", 13);
+    check(PartyMiniGameService.autoMatch(dao, 610, "OK2", 13) == matchId, "609/610 matched");
+    check(PartyMiniGameService.setReady(dao, matchId, 609, true), "609 ready");
+    check(PartyMiniGameService.setReady(dao, matchId, 610, true), "610 ready");
+    check(PartyMiniGameService.startMatch(dao, matchId, 609, startMs), "normal tile match started");
+
+    // 609 lands on tiles 6, 12, 18, 0 (4 reward tiles) -> staged count capped at MAX_TILE_STONES_PER_MATCH (2)
+    playToLapGoal(dao, matchId, 609, 610, startMs + 1_000L);
+    check(stoneCountOf(dao, 609) == 0L,
+        "normal match keeps 0 Event_Bind_EnhanceStone in inventory before OP_END_EVENT_STAGE");
+    check(queryLong(dao, "SELECT pending_tile_stones FROM minigame_player "
+        + "WHERE match_id=" + matchId + " AND character_id=609")
+            == PartyMiniGameService.MAX_TILE_STONES_PER_MATCH,
+        "pending_tile_stones capped at MAX_TILE_STONES_PER_MATCH");
+
+    Session s609 = makeSession(609, 6009L, "acc6009");
+    Map<String, Object> ov = new LinkedHashMap<>();
+    PartyMiniGameService.setClock(() -> endMs);
+    try {
+      PartyMiniGameService.handlePacket(dao, 609, s609,
+          new Packet(PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]), ov);
+    } finally {
+      PartyMiniGameService.resetClock();
+    }
+    check(Integer.valueOf(0).equals(ov.get("Result")),
+        "normal OP_END_EVENT_STAGE returns Result=0");
+    Object syncObj = ov.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY);
+    check(syncObj instanceof List<?> list && !list.isEmpty(),
+        "normal OP_END_EVENT_STAGE populates STOCK_INVENTORY_SYNC_KEY");
+    check(stoneCountOf(dao, 609) == PartyMiniGameService.MAX_TILE_STONES_PER_MATCH,
+        "normal settlement grants exact capped Event_Bind_EnhanceStone count");
+    check(queryLong(dao, "SELECT pending_tile_stones FROM minigame_player "
+        + "WHERE match_id=" + matchId + " AND character_id=609") == 0L,
+        "normal settlement clears pending_tile_stones");
+    check(queryLong(dao, "SELECT granted_tile_stones FROM minigame_player "
+        + "WHERE match_id=" + matchId + " AND character_id=609")
+            == PartyMiniGameService.MAX_TILE_STONES_PER_MATCH,
+        "normal settlement records granted_tile_stones");
+
+    // Duplicate OP_END_EVENT_STAGE must be idempotent and grant 0 extra stones
+    var dupEnd = PartyMiniGameService.endEventStage(dao, matchId, 609, endMs + 1_000L);
+    check(!dupEnd.newlySettled()
+        && stoneCountOf(dao, 609) == PartyMiniGameService.MAX_TILE_STONES_PER_MATCH,
+        "duplicate endEventStage does not grant additional Event_Bind_EnhanceStone");
+  }
+
   private static PartyMiniGameService.EndStageResult playAndSettleMatch(
       P12WaveStateDao dao, int charA, int charB, int modeType, long startMs, long endMs) {
     long matchId = PartyMiniGameService.autoMatch(dao, charA, "P" + charA, modeType);
@@ -349,6 +513,11 @@ public final class PartyMiniGameAntiFarmRegression {
 
   private static long goldOf(P12WaveStateDao dao, int characterId) throws Exception {
     return queryLong(dao, "SELECT gold FROM game_character WHERE id=" + characterId);
+  }
+
+  private static long stoneCountOf(P12WaveStateDao dao, int characterId) throws Exception {
+    return queryLong(dao, "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory "
+        + "WHERE character_id=" + characterId + " AND item_id='Event_Bind_EnhanceStone'");
   }
 
   private static String matchState(P12WaveStateDao dao, long matchId) throws Exception {
