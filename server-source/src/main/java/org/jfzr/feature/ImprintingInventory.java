@@ -126,7 +126,8 @@ final class ImprintingInventory {
     String selectSql =
         "SELECT id, stack_count FROM character_inventory"
             + " WHERE character_id=? AND item_id=? AND tab=? AND enhance_level=? AND equipped=0"
-            + " AND stack_count>0" + stockFilter(connection, permanentOnly) + " ORDER BY id ASC";
+            + " AND stack_count>0" + unequippedBagGuard(connection)
+            + stockFilter(connection, permanentOnly) + " ORDER BY id ASC";
     try (PreparedStatement stmt = connection.prepareStatement(selectSql)) {
       stmt.setLong(1, owner);
       stmt.setString(2, id);
@@ -198,7 +199,8 @@ final class ImprintingInventory {
         "SELECT id, stack_count, item_row_id, grade, durability"
             + (hasExpire ? ", expire_time" : "") + " FROM character_inventory"
             + " WHERE character_id=? AND item_id=? AND enhance_level=? AND tab=?"
-            + " AND equipped=0 AND stack_count>=1" + expireFilter(connection) + " ORDER BY id ASC LIMIT 1";
+            + " AND equipped=0 AND stack_count>=1" + unequippedBagGuard(connection)
+            + expireFilter(connection) + " ORDER BY id ASC LIMIT 1";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, owner);
       stmt.setString(2, id);
@@ -317,7 +319,8 @@ final class ImprintingInventory {
     String sql =
         "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory"
             + " WHERE character_id=? AND item_id=? AND enhance_level=? AND tab=? AND equipped=0"
-            + " AND stack_count>0" + stockFilter(connection, permanentOnly);
+            + " AND stack_count>0" + unequippedBagGuard(connection)
+            + stockFilter(connection, permanentOnly);
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, owner);
       stmt.setString(2, id);
@@ -331,17 +334,19 @@ final class ImprintingInventory {
 
   private static void consumeStack(
       Connection connection, long owner, long rowId, int stack, int take) throws SQLException {
+    String guard = unequippedBagGuard(connection);
     int changed = take >= stack
         ? ProgressionSchema.exec(
             connection,
-            "DELETE FROM character_inventory WHERE id=? AND character_id=? AND tab=? AND equipped=0",
+            "DELETE FROM character_inventory"
+                + " WHERE id=? AND character_id=? AND tab=? AND equipped=0" + guard,
             rowId,
             owner,
             IMPRINTING_TAB)
         : ProgressionSchema.exec(
             connection,
             "UPDATE character_inventory SET stack_count=stack_count-?"
-                + " WHERE id=? AND character_id=? AND tab=? AND equipped=0",
+                + " WHERE id=? AND character_id=? AND tab=? AND equipped=0" + guard,
             take,
             rowId,
             owner,
@@ -518,6 +523,15 @@ final class ImprintingInventory {
 
   private static boolean hasExpireColumn(Connection connection) throws SQLException {
     return TradeModels.columnExists(connection, "character_inventory", "expire_time");
+  }
+
+  private static String unequippedBagGuard(Connection connection) throws SQLException {
+    String unboundFilter = TradeModels.tableExists(connection, "p8_imprinting_slot")
+        ? " AND NOT EXISTS (SELECT 1 FROM p8_imprinting_slot p"
+            + " WHERE p.character_id=character_inventory.character_id"
+            + " AND p.instance_id=character_inventory.id)"
+        : "";
+    return " AND slot_index>=0" + unboundFilter;
   }
 
   private static String stockFilter(Connection connection, boolean permanentOnly)

@@ -13,14 +13,20 @@ import java.util.ArrayList;
 final class EquipmentInstances {
   static long replacementInstance(Connection connection, long owner, String item, String slot)
       throws Exception {
+    String p3WornFilter = EquipmentDefinitionStatus.hasTable(connection, "p3_worn")
+        ? " AND NOT EXISTS(SELECT 1 FROM p3_worn w WHERE w.character_id=i.character_id AND"
+            + " w.instance=i.id)"
+        : "";
+    String imprintingFilter = EquipmentDefinitionStatus.hasTable(connection, "p8_imprinting_slot")
+        ? " AND NOT EXISTS (SELECT 1 FROM p8_imprinting_slot p"
+            + " WHERE p.character_id=i.character_id AND p.instance_id=i.id)"
+        : "";
     String sql =
         "SELECT i.id FROM character_inventory i WHERE i.character_id=? AND i.item_id=? AND i.id NOT"
             + " IN (SELECT instance_id FROM character_equipment WHERE instance_id IS NOT NULL AND"
             + " NOT(character_id=? AND slot=?))"
-            + (EquipmentDefinitionStatus.hasTable(connection, "p3_worn")
-                ? " AND NOT EXISTS(SELECT 1 FROM p3_worn w WHERE w.character_id=i.character_id AND"
-                    + " w.instance=i.id)"
-                : "")
+            + p3WornFilter
+            + imprintingFilter
             + " ORDER BY i.equipped DESC,i.id LIMIT 1";
     try (var statement = connection.prepareStatement(sql)) {
       statement.setLong(1, owner);
@@ -74,14 +80,22 @@ final class EquipmentInstances {
       throws Exception {
     ArrayList currentEntries = new ArrayList();
 
+    String p3WornFilter = EquipmentDefinitionStatus.hasTable(connection, "p3_worn")
+        ? " AND id NOT IN (SELECT instance FROM p3_worn)"
+        : "";
+    String imprintingFilter = EquipmentDefinitionStatus.hasTable(connection, "p8_imprinting_slot")
+        ? " AND NOT EXISTS (SELECT 1 FROM p8_imprinting_slot p"
+            + " WHERE p.character_id=character_inventory.character_id"
+            + " AND p.instance_id=character_inventory.id)"
+        : "";
+
     try (PreparedStatement findCharacterInventory =
         connection.prepareStatement(
             "SELECT id FROM character_inventory WHERE character_id=? AND equipped<>0 AND id NOT IN"
                 + " (SELECT instance_id FROM character_equipment WHERE character_id=? AND"
                 + " instance_id IS NOT NULL)"
-                + (EquipmentDefinitionStatus.hasTable(connection, "p3_worn")
-                    ? " AND id NOT IN (SELECT instance FROM p3_worn)"
-                    : ""))) {
+                + p3WornFilter
+                + imprintingFilter)) {
       findCharacterInventory.setLong(1, clearStaleEquippedId);
       findCharacterInventory.setLong(2, clearStaleEquippedId);
 
