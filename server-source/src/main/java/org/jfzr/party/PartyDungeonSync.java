@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiConsumer;
+import java.util.function.LongSupplier;
 import org.jfzr.party.PartyModels.LootRule;
 import org.jfzr.party.PartyModels.MemberSnapshot;
 import org.jfzr.party.PartyModels.PartySnapshot;
@@ -79,11 +80,16 @@ public final class PartyDungeonSync {
     int waveIndex = 1;
     int roundRobinCursor;
     boolean completed;
+    final String launchVillage;
+    final long createdAtNs;
+    long lastActivityNs;
+    boolean observedInDungeon;
     final Map<Integer, MonsterHpSnapshot> monsters = new LinkedHashMap<>();
     final Map<Integer, MemberVitals> vitals = new LinkedHashMap<>();
     final Map<String, DropAssignment> drops = new LinkedHashMap<>();
 
-    MutableRun(PartySnapshot party, String stageId, String sectorId, int difficulty, int step) {
+    MutableRun(
+        PartySnapshot party, String stageId, String sectorId, int difficulty, int step, long nowNs) {
       this.runId = UUID.randomUUID().toString();
       this.partySerial = party.partySerial();
       this.stageId = stageId == null ? party.stageId() : stageId;
@@ -92,13 +98,20 @@ public final class PartyDungeonSync {
       this.parallelMazeStep = step;
       this.lootRule = party.lootRule();
       this.leaderCharId = party.leaderCharId();
+      this.createdAtNs = nowNs;
+      this.lastActivityNs = nowNs;
+      String origin = this.stageId == null ? "" : this.stageId;
       this.memberOrder = new ArrayList<>();
       for (MemberSnapshot m : party.members()) {
         this.memberOrder.add(m.characterId());
         this.vitals.put(
             m.characterId(),
             new MemberVitals(m.characterId(), m.hp(), m.maxHp(), m.mp(), m.maxMp()));
+        if (m.characterId() == this.leaderCharId && m.villageId() != null && !m.villageId().isBlank()) {
+          origin = m.villageId();
+        }
       }
+      this.launchVillage = origin;
     }
 
     RunSnapshot snapshot() {
@@ -120,7 +133,16 @@ public final class PartyDungeonSync {
 
   private final Map<Integer, MutableRun> runs = new LinkedHashMap<>();
   private final SecureRandom random = new SecureRandom();
+  private final LongSupplier clockNs;
   private volatile DungeonEventListener listener;
+
+  public PartyDungeonSync() {
+    this(System::nanoTime);
+  }
+
+  PartyDungeonSync(LongSupplier clockNs) {
+    this.clockNs = clockNs == null ? System::nanoTime : clockNs;
+  }
 
   public void setListener(DungeonEventListener eventListener) {
     this.listener = eventListener;
@@ -149,9 +171,49 @@ public final class PartyDungeonSync {
       if (existing != null && !existing.completed) {
         return null;
       }
-      MutableRun run = new MutableRun(party, stageId, sectorId, difficulty, parallelMazeStep);
+      MutableRun run =
+          new MutableRun(party, stageId, sectorId, difficulty, parallelMazeStep, clockNs.getAsLong());
       runs.put(party.partySerial(), run);
       return run.snapshot();
+    }
+  }
+
+  synchronized String launchVillage(int partySerial) {
+    MutableRun run = runs.get(partySerial);
+    return run == null || run.completed ? "" : run.launchVillage;
+  }
+
+  synchronized RunSnapshot reconcileRun(
+      int partySerial, int onlineMemberCount, boolean anyInDungeon, boolean anyHasDungeonRunId) {
+    MutableRun run = runs.get(partySerial);
+    if (run == null || run.completed) {
+      return null;
+    }
+    long nowNs = clockNs.getAsLong();
+    if (onlineMemberCount <= 0) {
+      run.completed = true;
+      return run.snapshot();
+    }
+    if (anyInDungeon) {
+      run.observedInDungeon = true;
+      run.lastActivityNs = nowNs;
+      return null;
+    }
+    if (run.observedInDungeon
+        || (!anyHasDungeonRunId && nowNs - run.lastActivityNs >= PartyModels.STALE_RUN_TTL_NS)) {
+      run.completed = true;
+      return run.snapshot();
+    }
+    return null;
+  }
+
+  void notifyRunCompleted(RunSnapshot snap) {
+    if (snap == null) {
+      return;
+    }
+    DungeonEventListener cb = listener;
+    if (cb != null) {
+      cb.onRunCompleted(snap);
     }
   }
 
@@ -208,6 +270,7 @@ public final class PartyDungeonSync {
         return null;
       }
       run.waveIndex = newWaveIndex;
+      run.lastActivityNs = clockNs.getAsLong();
       run.monsters.clear();
       if (monsterMaxHp != null) {
         for (var e : monsterMaxHp.entrySet()) {
@@ -243,6 +306,7 @@ public final class PartyDungeonSync {
       long nextHp = Math.max(0L, prev.hp() - rawDamage);
       updated = new MonsterHpSnapshot(monsterSerial, nextHp, prev.maxHp(), nextHp == 0L);
       run.monsters.put(monsterSerial, updated);
+      run.lastActivityNs = clockNs.getAsLong();
       snap = run.snapshot();
     }
     DungeonEventListener cb = listener;
@@ -267,6 +331,7 @@ public final class PartyDungeonSync {
       int safeMp = Math.max(0, Math.min(mp, safeMaxMp));
       updated = new MemberVitals(characterId, safeHp, safeMaxHp, safeMp, safeMaxMp);
       run.vitals.put(characterId, updated);
+      run.lastActivityNs = clockNs.getAsLong();
       snap = run.snapshot();
     }
     DungeonEventListener cb = listener;
@@ -297,6 +362,7 @@ public final class PartyDungeonSync {
       boolean ffa = run.lootRule == LootRule.FREE_FOR_ALL;
       assignment = new DropAssignment(dropId, itemId, quantity, owner, run.lootRule, ffa);
       run.drops.put(dropId, assignment);
+      run.lastActivityNs = clockNs.getAsLong();
       snap = run.snapshot();
       fresh = true;
     }
@@ -330,10 +396,7 @@ public final class PartyDungeonSync {
       run.completed = true;
       snap = run.snapshot();
     }
-    DungeonEventListener cb = listener;
-    if (cb != null) {
-      cb.onRunCompleted(snap);
-    }
+    notifyRunCompleted(snap);
     return snap;
   }
 

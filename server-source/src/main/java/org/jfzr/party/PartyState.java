@@ -113,7 +113,7 @@ final class PartyState {
   final Predicate<String> knownStage;
   final BiConsumer<Session, Packet> sink;
   final LongSupplier clockNs;
-  final PartyDungeonSync dungeonSync = new PartyDungeonSync();
+  final PartyDungeonSync dungeonSync;
   final Map<Integer, MutableParty> parties = new LinkedHashMap<>();
   final Map<Integer, MutableParty> byMember = new LinkedHashMap<>();
   final Map<String, InviteRecord> pendingInvites = new LinkedHashMap<>();
@@ -131,6 +131,7 @@ final class PartyState {
     this.knownStage = knownStage;
     this.sink = sink;
     this.clockNs = clockNs == null ? System::nanoTime : clockNs;
+    this.dungeonSync = new PartyDungeonSync(this.clockNs);
   }
 
   long nowNs() {

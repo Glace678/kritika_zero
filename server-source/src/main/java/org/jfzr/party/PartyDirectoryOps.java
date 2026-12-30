@@ -23,10 +23,12 @@ final class PartyDirectoryOps {
 
   private record JoinAttempt(
       ActionResult rejected, PartySnapshot snap, Session leader,
-      MemberSnapshot joinerSnap, boolean autoJoined, LeaderReconcile reconcile) {}
+      MemberSnapshot joinerSnap, boolean autoJoined, LeaderReconcile reconcile,
+      PartyDungeonSync.RunSnapshot completedRun) {}
 
   private record AcceptAttempt(
-      ActionResult rejected, PartySnapshot snap, JoinRequestRecord req, MemberSnapshot added) {}
+      ActionResult rejected, PartySnapshot snap, JoinRequestRecord req, MemberSnapshot added,
+      LeaderReconcile reconcile, PartyDungeonSync.RunSnapshot completedRun) {}
 
   static ActionResult requestJoin(
       PartyState state, Session requester, String targetLeaderName, String password) {
@@ -39,6 +41,7 @@ final class PartyDirectoryOps {
       attempt = requestJoinLocked(state, requester, target, password);
     }
     state.broadcastLeaderReconcile(attempt.reconcile());
+    state.dungeonSync.notifyRunCompleted(attempt.completedRun());
     if (attempt.rejected() != null) {
       state.sink.accept(
           requester,
@@ -62,25 +65,27 @@ final class PartyDirectoryOps {
       int code = p == null ? 1 : 5;
       var reason = p == null ? Status.PARTY_NOT_FOUND : Status.ALREADY_IN_PARTY;
       return new JoinAttempt(
-          new ActionResult(reason, code, "REJECTED", null), null, null, null, false, LeaderReconcile.NONE);
+          new ActionResult(reason, code, "REJECTED", null), null, null, null, false,
+          LeaderReconcile.NONE, null);
     }
     LeaderReconcile reconcile = PartyRuntimeService.reconcileLeaderIfOfflineLocked(state, p);
     Session leader = p.members.isEmpty() ? null : state.findSessionByCharId(p.leaderCharId);
     if (leader == null) {
       var rej = new ActionResult(Status.TARGET_OFFLINE, 2, "TARGET_OFFLINE", null);
-      return new JoinAttempt(rej, null, null, null, false, reconcile);
+      return new JoinAttempt(rej, null, null, null, false, reconcile, null);
     }
+    PartyDungeonSync.RunSnapshot completedRun = PartyRuntimeService.reconcileActiveRunLocked(state, p);
     if (state.dungeonSync.hasActiveRun(p.serial)) {
       var rej = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
-      return new JoinAttempt(rej, null, null, null, false, reconcile);
+      return new JoinAttempt(rej, null, null, null, false, reconcile, completedRun);
     }
     if (!p.password.isEmpty() && !p.password.equals(password == null ? "" : password)) {
       var rej = new ActionResult(Status.WRONG_PASSWORD, 8, "WRONG_PASSWORD", null);
-      return new JoinAttempt(rej, null, null, null, false, reconcile);
+      return new JoinAttempt(rej, null, null, null, false, reconcile, completedRun);
     }
     if (p.members.size() >= p.maxMemberCount) {
       var rej = new ActionResult(Status.PARTY_FULL, 4, "PARTY_FULL", null);
-      return new JoinAttempt(rej, null, null, null, false, reconcile);
+      return new JoinAttempt(rej, null, null, null, false, reconcile, completedRun);
     }
     MutableMember m = state.memberFromSession(requester);
     MemberSnapshot joinerSnap = m.snapshot();
@@ -96,7 +101,7 @@ final class PartyDirectoryOps {
       var request = new JoinRequestRecord(p.serial, m.charId, m.name, state.nowNs());
       state.pendingJoins.put(p.serial + "#" + m.name, request);
     }
-    return new JoinAttempt(null, p.snapshot(), leader, joinerSnap, autoJoined, reconcile);
+    return new JoinAttempt(null, p.snapshot(), leader, joinerSnap, autoJoined, reconcile, completedRun);
   }
 
   private static ActionResult rejectJoin(
@@ -112,6 +117,8 @@ final class PartyDirectoryOps {
     synchronized (state) {
       attempt = acceptJoinLocked(state, leader, requesterName, accepted);
     }
+    state.broadcastLeaderReconcile(attempt.reconcile());
+    state.dungeonSync.notifyRunCompleted(attempt.completedRun());
     if (attempt.rejected() != null) {
       state.sink.accept(
           leader,
@@ -125,19 +132,30 @@ final class PartyDirectoryOps {
   private static AcceptAttempt acceptJoinLocked(
       PartyState state, Session leader, String requesterName, boolean accepted) {
     MutableParty p = state.byMember.get(leader.characterId());
-    if (p == null || p.leaderCharId != leader.characterId()) {
-      var rej = new ActionResult(p == null ? Status.NOT_IN_PARTY : Status.LEADER_ONLY, 3, "DENIED", null);
-      return new AcceptAttempt(rej, null, null, null);
+    if (p == null) {
+      var rej = new ActionResult(Status.NOT_IN_PARTY, 3, "DENIED", null);
+      return new AcceptAttempt(rej, null, null, null, LeaderReconcile.NONE, null);
+    }
+    LeaderReconcile reconcile = PartyRuntimeService.reconcileLeaderIfOfflineLocked(state, p);
+    if (!p.members.containsKey(leader.characterId()) || p.leaderCharId != leader.characterId()) {
+      Status status = p.members.containsKey(leader.characterId())
+          ? Status.LEADER_ONLY : Status.NOT_IN_PARTY;
+      var rej = new ActionResult(status, 3, "DENIED", null);
+      return new AcceptAttempt(rej, null, null, null, reconcile, null);
     }
     JoinRequestRecord req = state.pendingJoins.remove(p.serial + "#" + requesterName);
     if (req == null
         || PartyState.isExpired(req.createdAtNs(), state.nowNs(), PartyModels.JOIN_REQUEST_TTL_NS)) {
       var rej = new ActionResult(Status.NO_PENDING_JOIN, 1, "NO_PENDING_JOIN", p.snapshot());
-      return new AcceptAttempt(rej, null, null, null);
+      return new AcceptAttempt(rej, null, null, null, reconcile, null);
     }
-    if (accepted && state.dungeonSync.hasActiveRun(p.serial)) {
-      var rej = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
-      return new AcceptAttempt(rej, null, null, null);
+    PartyDungeonSync.RunSnapshot completedRun = null;
+    if (accepted) {
+      completedRun = PartyRuntimeService.reconcileActiveRunLocked(state, p);
+      if (state.dungeonSync.hasActiveRun(p.serial)) {
+        var rej = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
+        return new AcceptAttempt(rej, null, null, null, reconcile, completedRun);
+      }
     }
     MemberSnapshot added = null;
     Session joiner = state.findSessionByCharId(req.requesterCharId());
@@ -151,7 +169,7 @@ final class PartyDirectoryOps {
       state.bridgeJoinRoom(p, m.charId);
       added = m.snapshot();
     }
-    return new AcceptAttempt(null, p.snapshot(), req, added);
+    return new AcceptAttempt(null, p.snapshot(), req, added, reconcile, completedRun);
   }
 
   private static ActionResult finishAcceptJoin(
@@ -234,18 +252,28 @@ final class PartyDirectoryOps {
     if (rule == null) {
       return new ActionResult(Status.INVALID_STATE, 1, "INVALID_RULE", null);
     }
-    PartySnapshot snap;
+    PartySnapshot snap = null;
+    LeaderReconcile reconcile = LeaderReconcile.NONE;
+    ActionResult error = null;
     synchronized (state) {
       MutableParty p = state.byMember.get(leader.characterId());
       if (p == null) {
         return new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null);
       }
-      if (p.leaderCharId != leader.characterId()) {
-        return new ActionResult(Status.LEADER_ONLY, 3, "LEADER_ONLY", p.snapshot());
+      reconcile = PartyRuntimeService.reconcileLeaderIfOfflineLocked(state, p);
+      if (!p.members.containsKey(leader.characterId())) {
+        error = new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null);
+      } else if (p.leaderCharId != leader.characterId()) {
+        error = new ActionResult(Status.LEADER_ONLY, 3, "LEADER_ONLY", p.snapshot());
+      } else {
+        p.lootRule = rule;
+        snap = p.snapshot();
+        state.dungeonSync.syncPartyState(p.serial, snap);
       }
-      p.lootRule = rule;
-      snap = p.snapshot();
-      state.dungeonSync.syncPartyState(p.serial, snap);
+    }
+    state.broadcastLeaderReconcile(reconcile);
+    if (error != null) {
+      return error;
     }
     state.broadcast(snap, PartyModels.encodePartyInfoResult(snap, true), -1);
     return new ActionResult(Status.OK, 0, "LOOT_RULE_UPDATED", snap);
@@ -254,6 +282,7 @@ final class PartyDirectoryOps {
   static PartySnapshot syncMemberInfo(
       PartyState state, Session member, long hp, long maxHp, int mp, int maxMp, int level, int classType) {
     PartySnapshot snap;
+    PartyDungeonSync.RunSnapshot completedRun;
     synchronized (state) {
       MutableParty p = state.byMember.get(member.characterId());
       if (p == null) {
@@ -267,8 +296,10 @@ final class PartyDirectoryOps {
       m.level = Math.max(1, level);
       m.classType = classType;
       m.villageId = member.currentStage() == null ? "" : member.currentStage();
+      completedRun = PartyRuntimeService.reconcileActiveRunLocked(state, p);
       snap = p.snapshot();
     }
+    state.dungeonSync.notifyRunCompleted(completedRun);
     state.dungeonSync.syncMemberVitals(snap.partySerial(), member.characterId(), hp, maxHp, mp, maxMp);
     state.broadcast(snap, PartyModels.encodePartyInfoResult(snap, true), -1);
     return snap;
