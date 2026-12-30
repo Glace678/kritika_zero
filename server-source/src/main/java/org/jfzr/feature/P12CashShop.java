@@ -29,6 +29,7 @@ import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleProtocolDefaults;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -281,18 +282,7 @@ final class P12CashShop {
       return purchaseCustomPackage(stateDao, characterId, packet, overrides);
     }
     if (opcode == OP_CASHSHOP_EXPAND_SOUL) {
-      return purchaseProgressionEntitlement(
-          stateDao,
-          characterId,
-          opcode,
-          "soul_capacity_expand",
-          "soul_capacity_delta",
-          8,
-          "SoulCapacity",
-          16,
-          "soul_capacity",
-          SOUL_SLOT_QUOTA,
-          overrides);
+      return purchaseSoulExpansion(stateDao, characterId, overrides);
     }
     if (opcode == OP_CASHSHOP_BUY_BATTLE_PASS) {
       long productId = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
@@ -319,18 +309,7 @@ final class P12CashShop {
       return true;
     }
     if (opcode == OP_CASHSHOP_EXPAND_AVATAR_QS) {
-      return purchaseProgressionEntitlement(
-          stateDao,
-          characterId,
-          opcode,
-          "avatar_quickslot_expand",
-          "avatar_quickslot_capacity",
-          8,
-          "Capacity",
-          0,
-          null,
-          AVATAR_QS_QUOTA,
-          overrides);
+      return purchaseAvatarQuickSlotExpand(stateDao, characterId, overrides);
     }
     if (opcode == OP_CASHSHOP_BANK_EXPAND) {
       return purchaseSimpleQuotaEntitlement(
@@ -685,34 +664,65 @@ final class P12CashShop {
     return true;
   }
 
-  private static boolean purchaseProgressionEntitlement(
-      P12WaveStateDao stateDao,
-      int characterId,
-      int opcode,
-      String entitlementKey,
-      String progKey,
-      int delta,
-      String replyField,
-      int baseValue,
-      String prefKey,
-      P12EntitlementTransactions.QuotaRule quotaRule,
-      Map<String, Object> overrides) {
+  private static long currentBlockExpiration() {
+    return RoleProtocolDefaults.micros(DailyGrants.now());
+  }
+
+  private static boolean purchaseSoulExpansion(
+      P12WaveStateDao stateDao, int characterId, Map<String, Object> overrides) {
+    long blockExpiration = currentBlockExpiration();
     P12EntitlementTransactions.PreferenceWrite preference =
-        prefKey == null
-            ? null
-            : P12EntitlementTransactions.PreferenceWrite.fromProgress(prefKey, baseValue, delta);
+        P12EntitlementTransactions.PreferenceWrite.fromProgress("soul_capacity", 16, 8);
     P12EntitlementTransactions.EntitlementPurchase purchased =
         P12EntitlementTransactions.purchaseEntitlementAtomic(
-            stateDao, characterId, opcode, 0L, entitlementKey, 0L, progKey, delta, preference, quotaRule);
+            stateDao,
+            characterId,
+            OP_CASHSHOP_EXPAND_SOUL,
+            0L,
+            "soul_capacity_expand",
+            0L,
+            "soul_capacity_delta",
+            8,
+            preference,
+            SOUL_SLOT_QUOTA,
+            connection -> {
+              P12EntitlementTransactions.syncSoulCapacityInTx(
+                  connection, characterId, 16, blockExpiration);
+              return null;
+            });
     if (purchased == null) {
       overrides.put("Result", 1);
+      overrides.put("BlockExpiration", 0L);
       return true;
     }
-    int finalVal =
-        baseValue > 0
-            ? baseValue + purchased.progressedValue()
-            : Math.max(delta, purchased.progressedValue());
-    overrides.put(replyField, (long) finalVal);
+    overrides.put("Result", 0);
+    overrides.put("SoulCapacity", (long) (16 + purchased.progressedValue()));
+    overrides.put("BlockExpiration", blockExpiration);
+    return true;
+  }
+
+  private static boolean purchaseAvatarQuickSlotExpand(
+      P12WaveStateDao stateDao, int characterId, Map<String, Object> overrides) {
+    long blockExpiration = currentBlockExpiration();
+    P12EntitlementTransactions.EntitlementPurchase purchased =
+        P12EntitlementTransactions.purchaseEntitlementAtomic(
+            stateDao,
+            characterId,
+            OP_CASHSHOP_EXPAND_AVATAR_QS,
+            0L,
+            "avatar_quickslot_expand",
+            0L,
+            "avatar_quickslot_capacity",
+            8,
+            null,
+            AVATAR_QS_QUOTA);
+    if (purchased == null) {
+      overrides.put("Result", 1);
+      overrides.put("BlockExpiration", 0L);
+      return true;
+    }
+    overrides.put("Result", 0);
+    overrides.put("BlockExpiration", blockExpiration);
     return true;
   }
 }
