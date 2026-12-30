@@ -59,6 +59,7 @@ public final class PhaseCCombatAiRegression {
     verifyUnavailableObserver();
     verifyBoundaryAndOutboxRecovery();
     verifyAttackHitWindowSignals();
+    verifyDamagedPursuitAndHomeLeash();
     if (args.length == 1 && "--ordinary-ai".equals(args[0])) {
       System.out.println("PASS ordinary tiered AI, lifecycle and event order: " + assertions);
       return;
@@ -457,6 +458,111 @@ public final class PhaseCCombatAiRegression {
     }
     check(MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial).hitWindowCount() == 0L,
         "stop/close clears attack windows and detaches scheduler");
+  }
+
+  private static void verifyDamagedPursuitAndHomeLeash() {
+    // Case 1: Reproduce and verify fix for L14-PROBE-02-AI-LEASH-LOOP (NORMAL mob, target at 750)
+    MonsterAiBrain normal = new MonsterAiBrain(960, MonsterAiBrain.Tier.NORMAL, 0, 0, 500.0, 0);
+    int bounces = 0;
+    long t = 100L;
+    for (int round = 0; round < 5; round++) {
+      normal.applyDamage(20.0, t);
+      MonsterAiBrain.AiEvent e1 = normal.tick(t + 250L, 750.0, 0.0, true);
+      if (e1 != null && e1.fromState() == MonsterAiBrain.State.APPROACH
+          && e1.toState() == MonsterAiBrain.State.IDLE) {
+        bounces++;
+      }
+      MonsterAiBrain.AiEvent e2 = normal.tick(t + 350L, 750.0, 0.0, true);
+      if (e2 != null && e2.fromState() == MonsterAiBrain.State.APPROACH
+          && e2.toState() == MonsterAiBrain.State.IDLE) {
+        bounces++;
+      }
+      check(normal.state() != MonsterAiBrain.State.IDLE,
+          "ranged damaged pursuit does not bounce to IDLE on round " + round);
+      t += 500L;
+    }
+    check(bounces == 0, "zero APPROACH->IDLE bounces during 5 ranged damage rounds");
+    check(normal.posX() > 0.0 && Math.abs(normal.hp() - 400.0) < 1e-6,
+        "normal mob advances toward ranged attacker while taking damage");
+    boolean reachedTelegraph = false;
+    for (int step = 0; step < 60; step++) {
+      t += 100L;
+      normal.tick(t, 750.0, 0.0, true);
+      if (normal.state() == MonsterAiBrain.State.TELEGRAPH) {
+        reachedTelegraph = true;
+        break;
+      }
+    }
+    check(reachedTelegraph && Math.hypot(750.0 - normal.posX(), normal.posZ()) <= 150.0 + 1e-6,
+        "normal mob closes within attackRange and enters TELEGRAPH");
+
+    // Case 2: Home leash cap (maxHomeLeash = 800), smooth return home, and cooldown anti-oscillation
+    List<Packet> packets = new ArrayList<>();
+    try (MonsterAiScheduler scheduler = new MonsterAiScheduler(
+        () -> new MonsterAiScheduler.TargetSnapshot(88, 1500.0, 0.0, true), null, packets::add)) {
+      MonsterAiBrain leashed = new MonsterAiBrain(961, MonsterAiBrain.Tier.NORMAL, 0, 0, 1000.0, 0);
+      scheduler.register(leashed);
+      long now = 100L;
+      scheduler.applyDamage(961, 20.0, now);
+      now += 250L;
+      scheduler.tickOnce(now); // APPROACH
+      double maxHomeDist = 0.0;
+      boolean disengaged = false;
+      for (int step = 0; step < 50; step++) {
+        now += 200L;
+        if (step % 5 == 0) {
+          scheduler.applyDamage(961, 10.0, now);
+        }
+        scheduler.tickOnce(now);
+        double hd = Math.hypot(leashed.posX(), leashed.posZ());
+        maxHomeDist = Math.max(maxHomeDist, hd);
+        if (leashed.state() == MonsterAiBrain.State.IDLE) {
+          disengaged = true;
+          break;
+        }
+      }
+      check(disengaged, "mob disengages to IDLE upon reaching home leash cap");
+      check(maxHomeDist > 500.0 && maxHomeDist <= 800.0 + 1e-6,
+          "mob pursuit stays within maxHomeLeash (maxHomeDist=" + maxHomeDist + ")");
+
+      int packetsAtDisengage = packets.size();
+      double posAtDisengage = leashed.posX();
+      double hpAtDisengage = leashed.hp();
+      for (int hit = 0; hit < 4; hit++) {
+        now += 250L;
+        scheduler.applyDamage(961, 10.0, now);
+        scheduler.tickOnce(now);
+      }
+      check(Math.abs(leashed.hp() - (hpAtDisengage - 40.0)) < 1e-6,
+          "damage still applies during leash disengage cooldown");
+      check(leashed.state() == MonsterAiBrain.State.IDLE && packets.size() == packetsAtDisengage,
+          "cooldown suppresses IDLE->AGGRO->APPROACH->IDLE 0x66DC oscillation");
+      check(leashed.posX() < posAtDisengage,
+          "mob smoothly moves back toward home during IDLE return");
+
+      for (int step = 0; step < 80 && Math.hypot(leashed.posX(), leashed.posZ()) > 10.0; step++) {
+        now += 100L;
+        scheduler.tickOnce(now);
+      }
+      check(Math.hypot(leashed.posX(), leashed.posZ()) <= 10.0,
+          "mob completes smooth return to home anchor");
+    }
+
+    // Case 3: All tiers ranged damaged pursuit + immediate target-death disengage
+    double[] rangedTargets = {750.0, 1050.0, 1350.0};
+    MonsterAiBrain.Tier[] tiers = {
+        MonsterAiBrain.Tier.NORMAL, MonsterAiBrain.Tier.ELITE, MonsterAiBrain.Tier.BOSS};
+    for (int i = 0; i < tiers.length; i++) {
+      MonsterAiBrain mob = new MonsterAiBrain(970 + i, tiers[i], 0, 0, 2000.0, 0);
+      mob.applyDamage(20.0, 100L);
+      mob.tick(350L, rangedTargets[i], 0.0, true);
+      MonsterAiBrain.AiEvent pursueEvt = mob.tick(550L, rangedTargets[i], 0.0, true);
+      check(pursueEvt == null && mob.state() == MonsterAiBrain.State.APPROACH && mob.posX() > 0.0,
+          tiers[i] + " pursues ranged attacker beyond 1.4x aggroRange");
+      MonsterAiBrain.AiEvent deadTargetEvt = mob.tick(650L, rangedTargets[i], 0.0, false);
+      check(deadTargetEvt != null && deadTargetEvt.toState() == MonsterAiBrain.State.IDLE,
+          tiers[i] + " immediately disengages to IDLE when target dies");
+    }
   }
 
   private static void await(java.util.concurrent.CountDownLatch gate) {

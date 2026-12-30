@@ -81,8 +81,13 @@ public final class MonsterAiBrain {
   private static final long ENRAGE_HOLD_MS = 600L;
   private static final long PATROL_WAIT_MS = 2000L;
   private static final long PATROL_STEP_MS = 1800L;
+  private static final long NO_TIMESTAMP_MS = Long.MIN_VALUE / 4;
+  private static final long DAMAGED_PURSUIT_GRACE_MS = 4000L;
+  private static final long LEASH_DISENGAGE_COOLDOWN_MS = 1500L;
   private static final double PATROL_RADIUS = 120.0;
   private static final double ATTACK_HIT_WINDOW_FACTOR = 1.15;
+  private static final double MAX_HOME_LEASH_FACTOR = 1.6;
+  private static final double HOME_ARRIVAL_RADIUS = 10.0;
 
   private final int serial;
   private final TierProfile profile;
@@ -97,7 +102,10 @@ public final class MonsterAiBrain {
   private State state = State.IDLE;
   private long stateEnteredMs;
   private long lastTickMs;
-  private long lastSkillMs = Long.MIN_VALUE / 4;
+  private long lastSkillMs = NO_TIMESTAMP_MS;
+  private long lastDamagedMs = NO_TIMESTAMP_MS;
+  private long lastLeashDisengageMs = NO_TIMESTAMP_MS;
+  private boolean returningHome;
   private int phase = 1;
   private int comboStep;
   private int patrolStep;
@@ -173,11 +181,20 @@ public final class MonsterAiBrain {
     if (hp <= 0.0) {
       return transition(State.DEAD, nowMs);
     }
+    long effectiveNowMs = Math.max(nowMs, Math.max(lastTickMs, stateEnteredMs));
     AiEvent enrageEvent = checkBossEnrage(nowMs);
     if (enrageEvent != null) {
+      lastDamagedMs = Math.max(lastDamagedMs, effectiveNowMs);
+      returningHome = false;
       return enrageEvent;
     }
-    if (state == State.IDLE || state == State.PATROL) {
+    boolean passiveState = state == State.IDLE || state == State.PATROL;
+    if (passiveState && isInLeashCooldown(effectiveNowMs)) {
+      return null;
+    }
+    lastDamagedMs = Math.max(lastDamagedMs, effectiveNowMs);
+    if (passiveState) {
+      returningHome = false;
       return transition(State.AGGRO, nowMs);
     }
     return null;
@@ -213,7 +230,7 @@ public final class MonsterAiBrain {
     double dist = Math.hypot(dx, dz);
     boolean hasTarget = targetAlive && Double.isFinite(dist);
     return switch (state) {
-      case IDLE -> tickIdle(nowMs, elapsed, dist, hasTarget);
+      case IDLE -> tickIdle(nowMs, elapsed, dtSec, dist, hasTarget);
       case PATROL -> tickPatrol(nowMs, elapsed, dtSec, dist, hasTarget);
       case AGGRO -> tickAggro(nowMs, elapsed, hasTarget);
       case APPROACH -> tickApproach(nowMs, dtSec, dx, dz, dist, hasTarget, reserveWindup);
@@ -226,9 +243,16 @@ public final class MonsterAiBrain {
     };
   }
 
-  private AiEvent tickIdle(long nowMs, long elapsed, double dist, boolean hasTarget) {
-    if (hasTarget && dist <= profile.aggroRange()) {
+  private AiEvent tickIdle(long nowMs, long elapsed, double dtSec, double dist, boolean hasTarget) {
+    if (returningHome) {
+      stepReturnHome(dtSec);
+    }
+    if (hasTarget && dist <= profile.aggroRange() && !isInLeashCooldown(nowMs)) {
+      returningHome = false;
       return transition(State.AGGRO, nowMs);
+    }
+    if (returningHome) {
+      return null;
     }
     if (elapsed >= PATROL_WAIT_MS) {
       patrolStep = (patrolStep + 1) & 3;
@@ -239,13 +263,19 @@ public final class MonsterAiBrain {
 
   private AiEvent tickPatrol(
       long nowMs, long elapsed, double dtSec, double dist, boolean hasTarget) {
-    if (hasTarget && dist <= profile.aggroRange()) {
+    if (returningHome) {
+      stepReturnHome(dtSec);
+    }
+    if (hasTarget && dist <= profile.aggroRange() && !isInLeashCooldown(nowMs)) {
+      returningHome = false;
       return transition(State.AGGRO, nowMs);
     }
-    double angle = patrolStep * (Math.PI / 2.0);
-    double destX = homeX + Math.cos(angle) * PATROL_RADIUS;
-    double destZ = homeZ + Math.sin(angle) * PATROL_RADIUS;
-    moveToward(destX - posX, destZ - posZ, profile.moveSpeed() * 0.45, dtSec);
+    if (!returningHome) {
+      double angle = patrolStep * (Math.PI / 2.0);
+      double destX = homeX + Math.cos(angle) * PATROL_RADIUS;
+      double destZ = homeZ + Math.sin(angle) * PATROL_RADIUS;
+      moveToward(destX - posX, destZ - posZ, profile.moveSpeed() * 0.45, dtSec);
+    }
     if (elapsed >= PATROL_STEP_MS) {
       return transition(State.IDLE, nowMs);
     }
@@ -265,8 +295,16 @@ public final class MonsterAiBrain {
   private AiEvent tickApproach(
       long nowMs, double dtSec, double dx, double dz, double dist, boolean hasTarget,
       Predicate<MonsterAiBrain> reserveWindup) {
-    if (!hasTarget || dist > profile.aggroRange() * 1.4) {
-      return transition(State.IDLE, nowMs);
+    if (!hasTarget) {
+      return disengageToIdle(nowMs, false);
+    }
+    double homeDist = Math.hypot(posX - homeX, posZ - homeZ);
+    double maxHomeLeash = profile.aggroRange() * MAX_HOME_LEASH_FACTOR;
+    boolean inDamagedPursuit = lastDamagedMs > NO_TIMESTAMP_MS
+        && (nowMs - lastDamagedMs) <= DAMAGED_PURSUIT_GRACE_MS
+        && homeDist <= maxHomeLeash;
+    if (homeDist > maxHomeLeash || (!inDamagedPursuit && dist > profile.aggroRange() * 1.4)) {
+      return disengageToIdle(nowMs, true);
     }
     face(dx, dz);
     if (profile.tier() != Tier.NORMAL && dist < profile.preferredRange() * 0.55) {
@@ -278,6 +316,11 @@ public final class MonsterAiBrain {
       return reserveWindup.test(this) ? startTelegraph(nowMs) : null;
     }
     moveToward(dx, dz, profile.moveSpeed(), dtSec);
+    double newHomeDist = Math.hypot(posX - homeX, posZ - homeZ);
+    if (newHomeDist > maxHomeLeash) {
+      clampToHomeLeash(maxHomeLeash, newHomeDist);
+      return disengageToIdle(nowMs, true);
+    }
     return null;
   }
 
@@ -409,6 +452,9 @@ public final class MonsterAiBrain {
       aoeTelegraph = false;
       interruptWindow = false;
       counterWindow = false;
+      returningHome = false;
+      lastDamagedMs = NO_TIMESTAMP_MS;
+      lastLeashDisengageMs = NO_TIMESTAMP_MS;
       currentSkillId = "";
       comboStep = 0;
     }
@@ -443,9 +489,47 @@ public final class MonsterAiBrain {
 
   long stateEnteredMs() { return stateEnteredMs; }
 
+  private boolean isInLeashCooldown(long nowMs) {
+    return lastLeashDisengageMs > NO_TIMESTAMP_MS
+        && (nowMs - lastLeashDisengageMs) <= LEASH_DISENGAGE_COOLDOWN_MS;
+  }
+
+  private AiEvent disengageToIdle(long nowMs, boolean leashBreak) {
+    lastDamagedMs = NO_TIMESTAMP_MS;
+    returningHome = Math.hypot(posX - homeX, posZ - homeZ) > HOME_ARRIVAL_RADIUS;
+    if (leashBreak) {
+      lastLeashDisengageMs = nowMs;
+    }
+    return transition(State.IDLE, nowMs);
+  }
+
+  private void clampToHomeLeash(double maxHomeLeash, double currentHomeDist) {
+    if (currentHomeDist <= 1e-4) {
+      return;
+    }
+    double scale = maxHomeLeash / currentHomeDist;
+    posX = homeX + (posX - homeX) * scale;
+    posZ = homeZ + (posZ - homeZ) * scale;
+  }
+
+  private void stepReturnHome(double dtSec) {
+    double homeDx = homeX - posX;
+    double homeDz = homeZ - posZ;
+    if (Math.hypot(homeDx, homeDz) <= HOME_ARRIVAL_RADIUS) {
+      returningHome = false;
+      return;
+    }
+    moveToward(homeDx, homeDz, profile.moveSpeed(), dtSec);
+    if (Math.hypot(homeX - posX, homeZ - posZ) <= HOME_ARRIVAL_RADIUS) {
+      returningHome = false;
+    }
+  }
+
   void rebaseClock(long normalizedNowMs) {
     this.stateEnteredMs = normalizedNowMs;
     this.lastTickMs = normalizedNowMs;
+    this.lastDamagedMs = NO_TIMESTAMP_MS;
+    this.lastLeashDisengageMs = NO_TIMESTAMP_MS;
   }
 
   public int serial() { return serial; }
