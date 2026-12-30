@@ -15,8 +15,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.jfzr.feature.WriteTxn;
@@ -25,6 +27,7 @@ import org.w3c.dom.Node;
 
 public final class ReturneeWishlistService {
   public static final int DEFAULT_PITY_THRESHOLD = 10;
+  private static final AtomicLong SAVEPOINT_SEQ = new AtomicLong();
 
   public record ReturneeGrade(
       int gradeId, int absentDays, int benefitDays, String giftItemId, int giftCount) {}
@@ -128,10 +131,65 @@ public final class ReturneeWishlistService {
     if (!conn.getAutoCommit()) {
       return action.run();
     }
-    try (WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
+    WriteTxn tx = tryBeginWriteTxn(conn);
+    if (tx == null) {
+      return runInSavepoint(conn, action);
+    }
+    try (tx) {
       T result = action.run();
       tx.commit();
       return result;
+    }
+  }
+
+  private static WriteTxn tryBeginWriteTxn(Connection conn) throws SQLException {
+    try {
+      return WriteTxn.withFiveSecondWait(conn);
+    } catch (SQLException e) {
+      if (isAlreadyInTransaction(e)) {
+        return null;
+      }
+      throw e;
+    }
+  }
+
+  private static boolean isAlreadyInTransaction(SQLException e) {
+    String message = e.getMessage();
+    return message != null
+        && message.toLowerCase(Locale.ROOT)
+            .contains("cannot start a transaction within a transaction");
+  }
+
+  private static <T> T runInSavepoint(Connection conn, SqlAction<T> action) throws SQLException {
+    String savepoint = "rw_sp_" + SAVEPOINT_SEQ.incrementAndGet();
+    execSql(conn, "SAVEPOINT " + savepoint);
+    boolean committed = false;
+    try {
+      T result = action.run();
+      execSql(conn, "RELEASE SAVEPOINT " + savepoint);
+      committed = true;
+      return result;
+    } catch (Throwable t) {
+      if (!committed) {
+        rollbackAndReleaseSavepoint(conn, savepoint, t);
+      }
+      throw t;
+    }
+  }
+
+  private static void rollbackAndReleaseSavepoint(
+      Connection conn, String savepoint, Throwable primary) {
+    try {
+      execSql(conn, "ROLLBACK TO SAVEPOINT " + savepoint);
+      execSql(conn, "RELEASE SAVEPOINT " + savepoint);
+    } catch (SQLException rollbackError) {
+      primary.addSuppressed(rollbackError);
+    }
+  }
+
+  private static void execSql(Connection conn, String sql) throws SQLException {
+    try (var st = conn.createStatement()) {
+      st.execute(sql);
     }
   }
 
