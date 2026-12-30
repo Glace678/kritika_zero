@@ -389,32 +389,36 @@ public final class Phase3Gear {
             connection.prepareStatement(
                 "UPDATE p3_worn SET visible=? WHERE character_id=? AND tab=? AND slot=?")) {
       for (var group : request.entrySet()) {
-        int tab = group.getKey();
-        if ((tab != 1 && tab != 2) || group.getValue().isEmpty() || group.getValue().size() > 15) {
-          throw new IllegalArgumentException("Invalid avatar preference tab");
-        }
-        for (var entry : group.getValue().entrySet()) {
-          int slot = entry.getKey();
-          part(tab, slot);
-          boolean visible = entry.getValue();
-          save.setInt(1, tab);
-          save.setInt(2, slot);
-          save.setBoolean(3, visible);
-          save.setLong(4, cid);
-          if (save.executeUpdate() != 1) {
-            throw new IllegalArgumentException("No owned character");
-          }
-
-          wear.setBoolean(1, visible);
-          wear.setLong(2, cid);
-          wear.setInt(3, tab);
-          wear.setInt(4, slot);
-          wear.executeUpdate();
-        }
+        saveVisibilityTab(save, wear, cid, group.getKey(), group.getValue());
       }
       tx.commit();
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Avatar visibility", sqlFailure);
+    }
+  }
+
+  private static void saveVisibilityTab(
+      PreparedStatement save, PreparedStatement wear, long cid, int tab,
+      Map<Integer, Boolean> slots) throws SQLException {
+    if ((tab != 1 && tab != 2) || slots.isEmpty() || slots.size() > 15) {
+      throw new IllegalArgumentException("Invalid avatar preference tab");
+    }
+    for (var entry : slots.entrySet()) {
+      int slot = entry.getKey();
+      part(tab, slot);
+      boolean visible = entry.getValue();
+      save.setInt(1, tab);
+      save.setInt(2, slot);
+      save.setBoolean(3, visible);
+      save.setLong(4, cid);
+      if (save.executeUpdate() != 1) {
+        throw new IllegalArgumentException("No owned character");
+      }
+      wear.setBoolean(1, visible);
+      wear.setLong(2, cid);
+      wear.setInt(3, tab);
+      wear.setInt(4, slot);
+      wear.executeUpdate();
     }
   }
 

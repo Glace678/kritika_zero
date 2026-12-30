@@ -32,6 +32,22 @@ final class PhaseBOrdinaryCases {
           ctx, handler, session, db, () -> PhaseBStageReplayRegression.drainOpcodes(channel));
       return true;
     }
+    if ("--ordinary-roster-wardrobe-views".equals(mode)) {
+      PhaseBOrdinaryBusinessViews.rosterAndWardrobe(ctx, db);
+      return true;
+    }
+    if ("--ordinary-guild-disband-views".equals(mode)) {
+      PhaseBOrdinaryBusinessViews.guild(ctx, handler, session, channel, db);
+      return true;
+    }
+    if ("--ordinary-quest-restored-views".equals(mode)) {
+      PhaseBOrdinaryBusinessViews.quests(ctx, session, channel, db);
+      return true;
+    }
+    if ("--ordinary-village-projection".equals(mode)) {
+      org.jfzr.handler.TownVillageProjectionCases.run(ctx, handler, session, channel, db);
+      return true;
+    }
     if ("--ordinary-clear-read-retry".equals(mode)) {
       StageClearPublicationCases.verify(handler, session, channel, db);
       System.out.println("PASS ordinary role-read failure, credit, and replay; checks="

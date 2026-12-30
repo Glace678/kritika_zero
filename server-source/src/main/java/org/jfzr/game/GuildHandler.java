@@ -277,19 +277,18 @@ public final class GuildHandler {
   }
 
   private void disbandGuild(Session clientSession, long characterId, Map<String, Object> lookup) {
-    GuildDao.Guild guild2 = this.dao.current(characterId);
-    List entries = guild2 == null ? List.of() : this.dao.members(guild2.oid());
-    GuildDao.Change change8 = this.dao.breakup(characterId, text(lookup, "GuildId"));
-    GuildSync.send(ctx, clientSession, 12395, GuildSync.m("Result", (long) change8.result()));
-    if (change8.changed()) {
-      for (GuildDao.Member member5 :
-          (java.lang.Iterable<GuildDao.Member>) (java.lang.Iterable<?>) (entries)) {
-        GuildSync.removed(this.ctx, guild2, member5.name(), member5.character(), false);
-
-        for (Session clientSession4 : this.ctx.sessions().all()) {
-          if ((long) clientSession4.characterId() == member5.character()) {
-            GuildSync.snapshot(this.ctx, clientSession4, true);
-          }
+    GuildDao.Guild guild = this.dao.current(characterId);
+    List<GuildDao.Member> members = guild == null ? List.of() : this.dao.members(guild.oid());
+    GuildDao.Change change = this.dao.breakup(characterId, text(lookup, "GuildId"));
+    GuildSync.send(ctx, clientSession, 12395, GuildSync.m("Result", (long) change.result()));
+    if (!change.changed()) {
+      return;
+    }
+    for (GuildDao.Member member : members) {
+      GuildSync.removed(this.ctx, guild, member.name(), member.character(), false);
+      for (Session session : this.ctx.sessions().all()) {
+        if ((long) session.characterId() == member.character()) {
+          GuildSync.snapshot(this.ctx, session, true);
         }
       }
     }
