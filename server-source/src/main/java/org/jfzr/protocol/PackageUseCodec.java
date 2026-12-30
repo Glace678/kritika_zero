@@ -19,44 +19,35 @@ public final class PackageUseCodec {
   private PackageUseCodec() {}
 
   public static PackageUseCodec.Request request(byte[] payload) {
-    PacketReader packetReader = new PacketReader(payload);
-    String string = QuestCodec.readString(packetReader);
-    String currentString = QuestCodec.readString(packetReader);
-    if (packetReader.u16() == OpcodeHash.hash16("SelectItemIds")
-        && packetReader.u16() == OpcodeHash.hash16("associative_array")) {
-      long u32 = packetReader.u32();
-      if (u32 <= 1024L && u32 * 6L <= (long) packetReader.remaining()) {
-        LinkedHashMap orderedLookup = new LinkedHashMap();
-
-        for (int index = 0; (long) index < u32; index++) {
-          String localString = QuestCodec.readString(packetReader);
-          int currentU32 = (int) packetReader.u32();
-          if (localString.isBlank()
-              || currentU32 < 1
-              || orderedLookup.putIfAbsent(localString, currentU32) != null) {
-            throw new IllegalArgumentException("Invalid package item selection");
-          }
-        }
-
-        int localU32 = (int) packetReader.u32();
-        int u322 = (int) packetReader.u32();
-        int u16 = packetReader.u16();
-        int number = packetReader.u8();
-        if (!string.isBlank()
-            && localU32 >= 1
-            && number <= 1
-            && (packetReader.remaining() == 0 || packetReader.remaining() == 3)) {
-          return new PackageUseCodec.Request(
-              string, currentString, Map.copyOf(orderedLookup), localU32, u322, u16, number == 1);
-        } else {
-          throw new IllegalArgumentException("Invalid package request tail");
-        }
-      } else {
-        throw new IllegalArgumentException("Invalid package selection count");
-      }
-    } else {
+    PacketReader reader = new PacketReader(payload);
+    String item = QuestCodec.readString(reader);
+    String requirement = QuestCodec.readString(reader);
+    if (reader.u16() != OpcodeHash.hash16("SelectItemIds")
+        || reader.u16() != OpcodeHash.hash16("associative_array")) {
       throw new IllegalArgumentException("Invalid package selection map");
     }
+    long selectionCount = reader.u32();
+    if (selectionCount > 1024L || selectionCount * 6L > reader.remaining()) {
+      throw new IllegalArgumentException("Invalid package selection count");
+    }
+    var selections = new LinkedHashMap<String, Integer>();
+    for (int index = 0; index < selectionCount; index++) {
+      String key = QuestCodec.readString(reader);
+      int amount = (int) reader.u32();
+      if (key.isBlank() || amount < 1 || selections.putIfAbsent(key, amount) != null) {
+        throw new IllegalArgumentException("Invalid package item selection");
+      }
+    }
+    int count = (int) reader.u32();
+    int tab = (int) reader.u32();
+    int slot = reader.u16();
+    int cash = reader.u8();
+    if (item.isBlank() || count < 1 || cash > 1
+        || (reader.remaining() != 0 && reader.remaining() != 3)) {
+      throw new IllegalArgumentException("Invalid package request tail");
+    }
+    return new PackageUseCodec.Request(
+        item, requirement, Map.copyOf(selections), count, tab, slot, cash == 1);
   }
 
   public static int result(String resultKey) {
@@ -83,11 +74,11 @@ public final class PackageUseCodec {
             .u32((long) result(outcome.code()))
             .u32((long) clientSession.playerSerial())
             .u32(inputRequest == null ? 0L : (long) ItemHash.of(inputRequest.item()));
-    List entries = outcome.rewards();
+    List<FeatureDb.InventoryChange> entries = outcome.rewards();
     packetWriter.fieldTag("OutputItems").fieldTag("array").u32((long) entries.size());
 
     for (int index = 0; index < entries.size(); index++) {
-      FeatureDb.InventoryChange inventoryChange = (FeatureDb.InventoryChange) entries.get(index);
+      FeatureDb.InventoryChange inventoryChange = entries.get(index);
       FeatureDb.InvRow invRow = inventoryChange.item();
       packetWriter
           .fieldTag("item_" + index)
@@ -135,8 +126,7 @@ public final class PackageUseCodec {
         .u32((long) increaseStatusList.size());
 
     for (int index = 0; index < increaseStatusList.size(); index++) {
-      EquipmentDao.IncreaseStatus increaseStatus =
-          (EquipmentDao.IncreaseStatus) increaseStatusList.get(index);
+      EquipmentDao.IncreaseStatus increaseStatus = increaseStatusList.get(index);
       if (increaseStatus.id() == null
           || increaseStatus.id().isBlank()
           || increaseStatus.increaseType() == null

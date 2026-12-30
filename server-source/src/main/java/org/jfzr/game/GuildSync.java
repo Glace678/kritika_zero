@@ -112,23 +112,18 @@ public final class GuildSync {
         "GuildCompetition",
         m("RatingPoint", 0L, "WarPoint", 0L),
         "Siege",
-        m(
-            "Point",
-            0L,
-            "AttackWinCount",
-            0L,
-            "DefenceWinCount",
-            0L,
-            "WeeklyDonateWarPoint",
-            0L,
-            "WeeklyDonateWarPointTime",
-            0L),
+        siegeDefaults(),
         "GuildManagementAuthorityList",
         List.of(),
         "Buffs",
         List.of(),
         "HasSiegeZones",
         List.of());
+  }
+
+  private static Map<String, Object> siegeDefaults() {
+    return m("Point", 0L, "AttackWinCount", 0L, "DefenceWinCount", 0L,
+        "WeeklyDonateWarPoint", 0L, "WeeklyDonateWarPointTime", 0L);
   }
 
   static String memberStage(Session clientSession) {
