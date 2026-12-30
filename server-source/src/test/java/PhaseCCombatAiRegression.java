@@ -43,6 +43,11 @@ public final class PhaseCCombatAiRegression {
     }
     if (args.length == 1 && "--ordinary-clock".equals(args[0])) {
       AiRoomDrainRegression.preservesLatestObservation();
+      AiRoomDrainRegression.wallClockEventsDoNotFreezeMonotonicTicks();
+      AiRoomDrainRegression.forwardSkewExternalEventsDoNotFreezeManualTicks();
+      AiRoomDrainRegression.scheduledTicksAlignToMonotonicHighWaterMark();
+      AiRoomDrainRegression.rollbackEventTimestampsPreserveHoldAndCounterWindows();
+      System.out.println("PASS ordinary AI monotonic clock and rollback guards");
       return;
     }
     if (args.length == 1 && "--ordinary-terminal-room".equals(args[0])) {
@@ -59,6 +64,7 @@ public final class PhaseCCombatAiRegression {
     verifyUnavailableObserver();
     verifyBoundaryAndOutboxRecovery();
     verifyAttackHitWindowSignals();
+    verifyDamagedPursuitAndHomeLeash();
     if (args.length == 1 && "--ordinary-ai".equals(args[0])) {
       System.out.println("PASS ordinary tiered AI, lifecycle and event order: " + assertions);
       return;
@@ -459,6 +465,111 @@ public final class PhaseCCombatAiRegression {
         "stop/close clears attack windows and detaches scheduler");
   }
 
+  private static void verifyDamagedPursuitAndHomeLeash() {
+    // Case 1: Reproduce and verify fix for L14-PROBE-02-AI-LEASH-LOOP (NORMAL mob, target at 750)
+    MonsterAiBrain normal = new MonsterAiBrain(960, MonsterAiBrain.Tier.NORMAL, 0, 0, 500.0, 0);
+    int bounces = 0;
+    long t = 100L;
+    for (int round = 0; round < 5; round++) {
+      normal.applyDamage(20.0, t);
+      MonsterAiBrain.AiEvent e1 = normal.tick(t + 250L, 750.0, 0.0, true);
+      if (e1 != null && e1.fromState() == MonsterAiBrain.State.APPROACH
+          && e1.toState() == MonsterAiBrain.State.IDLE) {
+        bounces++;
+      }
+      MonsterAiBrain.AiEvent e2 = normal.tick(t + 350L, 750.0, 0.0, true);
+      if (e2 != null && e2.fromState() == MonsterAiBrain.State.APPROACH
+          && e2.toState() == MonsterAiBrain.State.IDLE) {
+        bounces++;
+      }
+      check(normal.state() != MonsterAiBrain.State.IDLE,
+          "ranged damaged pursuit does not bounce to IDLE on round " + round);
+      t += 500L;
+    }
+    check(bounces == 0, "zero APPROACH->IDLE bounces during 5 ranged damage rounds");
+    check(normal.posX() > 0.0 && Math.abs(normal.hp() - 400.0) < 1e-6,
+        "normal mob advances toward ranged attacker while taking damage");
+    boolean reachedTelegraph = false;
+    for (int step = 0; step < 60; step++) {
+      t += 100L;
+      normal.tick(t, 750.0, 0.0, true);
+      if (normal.state() == MonsterAiBrain.State.TELEGRAPH) {
+        reachedTelegraph = true;
+        break;
+      }
+    }
+    check(reachedTelegraph && Math.hypot(750.0 - normal.posX(), normal.posZ()) <= 150.0 + 1e-6,
+        "normal mob closes within attackRange and enters TELEGRAPH");
+
+    // Case 2: Home leash cap (maxHomeLeash = 800), smooth return home, and cooldown anti-oscillation
+    List<Packet> packets = new ArrayList<>();
+    try (MonsterAiScheduler scheduler = new MonsterAiScheduler(
+        () -> new MonsterAiScheduler.TargetSnapshot(88, 1500.0, 0.0, true), null, packets::add)) {
+      MonsterAiBrain leashed = new MonsterAiBrain(961, MonsterAiBrain.Tier.NORMAL, 0, 0, 1000.0, 0);
+      scheduler.register(leashed);
+      long now = 100L;
+      scheduler.applyDamage(961, 20.0, now);
+      now += 250L;
+      scheduler.tickOnce(now); // APPROACH
+      double maxHomeDist = 0.0;
+      boolean disengaged = false;
+      for (int step = 0; step < 50; step++) {
+        now += 200L;
+        if (step % 5 == 0) {
+          scheduler.applyDamage(961, 10.0, now);
+        }
+        scheduler.tickOnce(now);
+        double hd = Math.hypot(leashed.posX(), leashed.posZ());
+        maxHomeDist = Math.max(maxHomeDist, hd);
+        if (leashed.state() == MonsterAiBrain.State.IDLE) {
+          disengaged = true;
+          break;
+        }
+      }
+      check(disengaged, "mob disengages to IDLE upon reaching home leash cap");
+      check(maxHomeDist > 500.0 && maxHomeDist <= 800.0 + 1e-6,
+          "mob pursuit stays within maxHomeLeash (maxHomeDist=" + maxHomeDist + ")");
+
+      int packetsAtDisengage = packets.size();
+      double posAtDisengage = leashed.posX();
+      double hpAtDisengage = leashed.hp();
+      for (int hit = 0; hit < 4; hit++) {
+        now += 250L;
+        scheduler.applyDamage(961, 10.0, now);
+        scheduler.tickOnce(now);
+      }
+      check(Math.abs(leashed.hp() - (hpAtDisengage - 40.0)) < 1e-6,
+          "damage still applies during leash disengage cooldown");
+      check(leashed.state() == MonsterAiBrain.State.IDLE && packets.size() == packetsAtDisengage,
+          "cooldown suppresses IDLE->AGGRO->APPROACH->IDLE 0x66DC oscillation");
+      check(leashed.posX() < posAtDisengage,
+          "mob smoothly moves back toward home during IDLE return");
+
+      for (int step = 0; step < 80 && Math.hypot(leashed.posX(), leashed.posZ()) > 10.0; step++) {
+        now += 100L;
+        scheduler.tickOnce(now);
+      }
+      check(Math.hypot(leashed.posX(), leashed.posZ()) <= 10.0,
+          "mob completes smooth return to home anchor");
+    }
+
+    // Case 3: All tiers ranged damaged pursuit + immediate target-death disengage
+    double[] rangedTargets = {750.0, 1050.0, 1350.0};
+    MonsterAiBrain.Tier[] tiers = {
+        MonsterAiBrain.Tier.NORMAL, MonsterAiBrain.Tier.ELITE, MonsterAiBrain.Tier.BOSS};
+    for (int i = 0; i < tiers.length; i++) {
+      MonsterAiBrain mob = new MonsterAiBrain(970 + i, tiers[i], 0, 0, 2000.0, 0);
+      mob.applyDamage(20.0, 100L);
+      mob.tick(350L, rangedTargets[i], 0.0, true);
+      MonsterAiBrain.AiEvent pursueEvt = mob.tick(550L, rangedTargets[i], 0.0, true);
+      check(pursueEvt == null && mob.state() == MonsterAiBrain.State.APPROACH && mob.posX() > 0.0,
+          tiers[i] + " pursues ranged attacker beyond 1.4x aggroRange");
+      MonsterAiBrain.AiEvent deadTargetEvt = mob.tick(650L, rangedTargets[i], 0.0, false);
+      check(deadTargetEvt != null && deadTargetEvt.toState() == MonsterAiBrain.State.IDLE,
+          tiers[i] + " immediately disengages to IDLE when target dies");
+    }
+  }
+
   private static void await(java.util.concurrent.CountDownLatch gate) {
     try {
       if (!gate.await(4, java.util.concurrent.TimeUnit.SECONDS)) {
@@ -803,16 +914,33 @@ public final class PhaseCCombatAiRegression {
           new PacketWriter().u32(700).bytes(RoleListBuilder.wstr("B_Shield")).u16(1).toByteArray()),
           buffs, (op, b) -> emitted.add(new Packet(op, b)));
       check(buffs.activeBuffs(700, 30L).get(0).stacks() == 1, "DetachById reduced stack");
-      P12CombatReports.handle(s, new Packet(P12CombatReports.OP_ADD_FLOOR,
-          new PacketWriter().u32(700).u32(55).bytes(RoleListBuilder.wstr("Floor_Fire")).f32(10.0F).toByteArray()),
+      PacketWriter addFloor = new PacketWriter()
+          .u16(12769).u16(54659) // Key struct_hdr
+          .u32(700).u32(55) // Creator, Serial
+          .u16(54126).u16(28574) // Floor struct_hdr
+          .bytes(RoleListBuilder.wstr("Floor_Fire"))
+          .u32(0) // InfoHash
+          .u16(29266).u16(14652).u32(0) // FloorPoints empty array
+          .f32(0.0F).f32(10.0F) // HeightRange
+          .f32(10.0F).f32(20.0F) // Center
+          .f32(5.0F) // Radius
+          .u16(17938).u16(7199) // Effect struct_hdr
+          .f32(12.5F).f32(3.0F).f32(45.5F) // Position
+          .f32(0.0F).f32(1.0F).f32(0.0F) // Direction
+          .f32(1.0F).f32(1.0F).f32(1.0F) // Scale
+          .u8(0) // Following
+          .f32(10.0F); // Duration
+      P12CombatReports.handle(s, new Packet(P12CombatReports.OP_ADD_FLOOR, addFloor.toByteArray()),
           buffs, null);
       check(buffs.activeFloors(100L).size() == 1, "_AddBuffFloor added floor");
+      check(buffs.activeFloors(100L).get(0).posX() == 12.5F, "_AddBuffFloor stored real posX");
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_CHANGE_FLOOR,
-          new PacketWriter().u32(700).u32(55).f32(1).f32(2).f32(3).f32(0).f32(0).f32(1).toByteArray()),
+          new PacketWriter().u16(12769).u16(54659).u32(700).u32(55)
+              .f32(1).f32(2).f32(3).f32(0).f32(0).f32(1).toByteArray()),
           buffs, null);
       check(buffs.activeFloors(100L).get(0).posX() == 1.0F, "ChangeBuffFloorEffect updated pos");
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_REMOVE_FLOOR,
-          new PacketWriter().u32(700).u32(55).toByteArray()), buffs, null);
+          new PacketWriter().u16(12769).u16(54659).u32(700).u32(55).toByteArray()), buffs, null);
       check(buffs.activeFloors(100L).isEmpty(), "RemoveBuffFloor removed floor");
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_DEADLY_GAUGE,
           new PacketWriter().u32(700).u32(0).u32(999).toByteArray()), buffs, null);
@@ -823,6 +951,10 @@ public final class PhaseCCombatAiRegression {
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_HEAL,
           new PacketWriter().u32(700).u64(250).u8(1).toByteArray()), buffs, null);
       check(s.combatPlayerHp() == 750.0, "heal updated player HP");
+      P12CombatReports.handle(s, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+      check(!P12CombatReports.stateOf(s).dead, "alive LocalPlayerDead rejected");
+      check(buffs.activeBuffs(700, 100L).size() == 2, "alive LocalPlayerDead preserves buffs");
+      s.combatPlayerHp(0.0);
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
       check(P12CombatReports.stateOf(s).dead, "LocalPlayerDead marks dead");
       check(buffs.activeBuffs(700, 100L).size() == 1, "death detached non-global buffs only");
@@ -836,7 +968,9 @@ public final class PhaseCCombatAiRegression {
     }
   }
 
+  @SuppressWarnings("deprecation")
   private static void verifyLiveConditionalS2cEncoding() {
+    // 22 字节私服自定义 0xCC65 HitInfoEntry 测试边界（严禁直接向原版 109 字节客户端下发）
     Packet hitPkt = P12CombatReports.encodeProjectileHitPacket(
         new P12ConditionalS2cCodec.ProjectileHitData(
             List.of(new P12ConditionalS2cCodec.HitInfoEntry(9001, 700, 1234L, true, false, 1))));
@@ -846,9 +980,23 @@ public final class PhaseCCombatAiRegression {
     check(hitDec.hits().size() == 1 && hitDec.hits().get(0).damage() == 1234L, "0xCC65 round-trip");
 
     P12ItemWireHelper.ItemData dropItem = P12ItemWireHelper.ItemData.empty();
-    Packet dropPkt = P12CombatReports.encodeDropItemPacket(333, 700, dropItem, 2);
+    Packet dropPkt =
+        P12CombatReports.encodeDropItemPacket(
+            333, 700, dropItem, 2, 120.5F, 0.0F, -45.25F, 0.0F, 0.0F, 1.0F);
     check(dropPkt.opcode() == P12ConditionalS2cCodec.OP_DROP_ITEM, "0x927A opcode");
-    check(P12ConditionalS2cCodec.decodeDropItem(dropPkt.body()).ownerSerial() == 700, "0x927A round-trip");
+    P12ConditionalS2cCodec.DropItemData dropDec =
+        P12ConditionalS2cCodec.decodeDropItem(dropPkt.body());
+    check(dropDec.actor().actorId().isEmpty(), "0x927A actorId empty matching GroundLootCodec");
+    check(dropDec.actor().posX() == 120.5F, "0x927A posX preserved");
+    check(dropDec.actor().posY() == 0.0F, "0x927A posY preserved");
+    check(dropDec.actor().posZ() == -45.25F, "0x927A posZ preserved");
+    check(
+        dropDec.actor().dirX() == 0.0F
+            && dropDec.actor().dirY() == 0.0F
+            && dropDec.actor().dirZ() == 1.0F,
+        "0x927A direction preserved");
+    check(dropDec.ownerSerial() == 700, "0x927A round-trip ownerSerial");
+    check(dropDec.dropNpcRankType() == 2 && dropDec.itemExists(), "0x927A rank and itemExists");
 
     Packet viaWire = P12BinaryWireCodec.encodeConditionalS2c(
         P12ConditionalS2cCodec.OP_PROJECTILE_HIT,

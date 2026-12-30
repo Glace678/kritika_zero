@@ -270,4 +270,303 @@ public final class SoloGuildProgress {
       throw new IllegalStateException("Guild panel", sqlFailure);
     }
   }
+
+  public record SkillSnapshot(
+      int xp, List<Map<String, Object>> skills, int usedSp,
+      long skillExpirationTimeMs, List<Map<String, Object>> buffs) {}
+
+  private record SkillSpec(int maxLevel, int spToLearn, int minGuildLevel, int learnInterval) {}
+
+  public static SkillSnapshot skillSnapshot(Database database, long oid, long nowMs) {
+    Progress fallback = get(database, oid);
+    if (oid <= 0L) {
+      return new SkillSnapshot(fallback.xp(), List.of(), 0, 0L, List.of());
+    }
+    try (Connection conn = database.open()) {
+      List<org.jfzr.data.dao.GuildDao.SkillStateRow> rows =
+          org.jfzr.data.dao.GuildDao.readSkillStates(conn, oid);
+      if (rows == null) {
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> wire = (List<Map<String, Object>>) fallback.wire();
+        return new SkillSnapshot(fallback.xp(), wire, fallback.spent(), 0L, List.of());
+      }
+      return buildSkillSnapshot(fallback.xp(), rows, nowMs);
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Guild skill snapshot", sqlFailure);
+    }
+  }
+
+  private static SkillSnapshot buildSkillSnapshot(
+      int xp, List<org.jfzr.data.dao.GuildDao.SkillStateRow> rows, long nowMs) {
+    List<Map<String, Object>> skills = new ArrayList<>();
+    List<Map<String, Object>> buffs = new ArrayList<>();
+    int usedSp = 0;
+    long maxExpMs = 0L;
+    for (var row : rows) {
+      if (row.level() <= 0) {
+        continue;
+      }
+      skills.add(Map.of("Value", Map.of("Id", row.skillId(), "Level", row.level())));
+      usedSp += Math.max(0, row.spCost());
+      if (row.buffActive() && row.expirationTimeMs() > nowMs) {
+        maxExpMs = Math.max(maxExpMs, row.expirationTimeMs());
+        long appleMicros = toAppleMicros(row.expirationTimeMs());
+        buffs.add(Map.of(
+            "Key", org.jfzr.protocol.OpcodeHash.hash(row.skillId()),
+            "Value", Map.of("Level", (long) row.level(), "ExpirationDate", appleMicros)));
+      }
+    }
+    return new SkillSnapshot(xp, List.copyOf(skills), usedSp, maxExpMs, List.copyOf(buffs));
+  }
+
+  public static long toAppleMicros(long epochMs) {
+    if (epochMs <= 0L) {
+      return 0L;
+    }
+    var utc = java.time.LocalDateTime.ofInstant(
+        java.time.Instant.ofEpochMilli(epochMs), java.time.ZoneOffset.UTC);
+    return org.jfzr.protocol.LoginProtocolCodec.appleMicroseconds(utc);
+  }
+
+  public static org.jfzr.data.dao.GuildDao.SkillLifecycleResult learnSkill(
+      Connection conn, long characterId, String requestedGuildId, String skillId, long nowMs)
+      throws SQLException {
+    var actor = org.jfzr.data.dao.GuildDao.loadOfficerGuild(conn, characterId, requestedGuildId);
+    if (actor == null || skillId == null || skillId.isBlank()) {
+      return failLifecycle(actor);
+    }
+    SkillSpec spec = loadSkillSpec(conn, skillId);
+    if (spec == null) {
+      return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(2, actor.id(), actor.playerName(), 0L);
+    }
+    var current = loadSingleSkill(conn, actor.oid(), skillId);
+    int nextLevel = (current == null ? 0 : current.level()) + 1;
+    int reqGuildLv = Math.max(1, spec.minGuildLevel()) + (nextLevel - 1) * Math.max(0, spec.learnInterval());
+    if (nextLevel > spec.maxLevel() || actor.level() < reqGuildLv) {
+      return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(3, actor.id(), actor.playerName(), 0L);
+    }
+    int stepCost = Math.max(1, spec.spToLearn());
+    if (sumUsedSp(conn, actor.oid()) + stepCost > totalGuildSp(conn, actor.level())) {
+      return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(4, actor.id(), actor.playerName(), 0L);
+    }
+    long baseExp = current == null ? 0L : current.expirationTimeMs();
+    long nextExp = baseExp > nowMs ? baseExp : nowMs + org.jfzr.data.dao.GuildDao.skillDurationMs(conn);
+    int nextSpCost = (current == null ? 0 : current.spCost()) + stepCost;
+    upsertSkillState(conn, actor.oid(), skillId, nextLevel, nextSpCost, nextExp, 1, nowMs);
+    return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(0, actor.id(), actor.playerName(), nextExp);
+  }
+
+  public static org.jfzr.data.dao.GuildDao.SkillLifecycleResult extendSkillExpiration(
+      Connection conn, long characterId, String requestedGuildId, String skillId, long nowMs)
+      throws SQLException {
+    var actor = org.jfzr.data.dao.GuildDao.loadOfficerGuild(conn, characterId, requestedGuildId);
+    if (actor == null) {
+      return failLifecycle(org.jfzr.data.dao.GuildDao.loadActorGuild(conn, characterId));
+    }
+    String targetSkill = resolveTargetSkill(actor.id(), requestedGuildId, skillId);
+    var targets = loadExtendTargets(conn, actor.oid(), targetSkill);
+    if (targets.isEmpty()) {
+      return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(
+          2, actor.id(), actor.playerName(), maxActiveExpiration(conn, actor.oid(), nowMs));
+    }
+    long extendMs = org.jfzr.data.dao.GuildDao.skillDurationMs(conn);
+    long maxNewExp = 0L;
+    for (var row : targets) {
+      long newExp = Math.max(nowMs, row.expirationTimeMs()) + extendMs;
+      upsertSkillState(conn, actor.oid(), row.skillId(), row.level(), row.spCost(), newExp, 1, nowMs);
+      maxNewExp = Math.max(maxNewExp, newExp);
+    }
+    return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(0, actor.id(), actor.playerName(), maxNewExp);
+  }
+
+  public static org.jfzr.data.dao.GuildDao.SkillLifecycleResult expireGuildSkills(
+      Connection conn, long characterId, String requestedGuildId, String skillId, long nowMs)
+      throws SQLException {
+    var actor = org.jfzr.data.dao.GuildDao.loadOfficerGuild(conn, characterId, requestedGuildId);
+    if (actor == null) {
+      return failLifecycle(null);
+    }
+    String targetSkill = resolveTargetSkill(actor.id(), requestedGuildId, skillId);
+    boolean filterSkill = targetSkill != null && !targetSkill.isBlank();
+    String sql = filterSkill
+        ? "UPDATE guild_skill_state SET buff_active=0, updated_at=? "
+            + "WHERE guild_id=? AND skill_id=? AND buff_active=1 AND expiration_time_ms>0 AND expiration_time_ms<=?"
+        : "UPDATE guild_skill_state SET buff_active=0, updated_at=? "
+            + "WHERE guild_id=? AND buff_active=1 AND expiration_time_ms>0 AND expiration_time_ms<=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, nowMs);
+      ps.setLong(2, actor.oid());
+      if (filterSkill) {
+        ps.setString(3, targetSkill);
+        ps.setLong(4, nowMs);
+      } else {
+        ps.setLong(3, nowMs);
+      }
+      ps.executeUpdate();
+    }
+    return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(
+        0, actor.id(), actor.playerName(), maxActiveExpiration(conn, actor.oid(), nowMs));
+  }
+
+  private static String resolveTargetSkill(String guildId, String requestedGuildId, String skillId) {
+    if ((requestedGuildId == null || requestedGuildId.isBlank()) && guildId.equals(skillId)) {
+      return "";
+    }
+    return skillId;
+  }
+
+  public static org.jfzr.data.dao.GuildDao.SkillLifecycleResult resetGuildSkills(
+      Connection conn, long characterId, String requestedGuildId, long nowMs) throws SQLException {
+    var actor = org.jfzr.data.dao.GuildDao.loadOfficerGuild(conn, characterId, requestedGuildId);
+    if (actor == null) {
+      return failLifecycle(null);
+    }
+    String sql = "UPDATE guild_skill_state SET level=0, sp_cost=0, expiration_time_ms=0, "
+        + "buff_active=0, updated_at=? WHERE guild_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, nowMs);
+      ps.setLong(2, actor.oid());
+      ps.executeUpdate();
+    }
+    return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(0, actor.id(), actor.playerName(), 0L);
+  }
+
+  private static org.jfzr.data.dao.GuildDao.SkillLifecycleResult failLifecycle(
+      org.jfzr.data.dao.GuildDao.ActorGuild actor) {
+    String guildId = actor == null ? "" : actor.id();
+    String player = actor == null ? "" : actor.playerName();
+    return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(1, guildId, player, 0L);
+  }
+
+  private static SkillSpec loadSkillSpec(Connection conn, String skillId) throws SQLException {
+    if (!org.jfzr.data.dao.GuildDao.hasTable(conn, "Skill")) {
+      return null;
+    }
+    String minExpr = hasSkillColumn(conn, "SkillDetailInfo_MinLevelToLearn")
+        ? "COALESCE(CAST(SkillDetailInfo_MinLevelToLearn AS INTEGER),1)" : "1";
+    String intExpr = hasSkillColumn(conn, "SkillDetailInfo_LearnInterval")
+        ? "COALESCE(CAST(SkillDetailInfo_LearnInterval AS INTEGER),0)" : "0";
+    String sql = "SELECT COALESCE(CAST(SkillDetailInfo_MaxLevel AS INTEGER),0), "
+        + "COALESCE(CAST(SkillDetailInfo_SpToLearn AS INTEGER),0), " + minExpr + ", " + intExpr
+        + " FROM Skill WHERE src_file='Skill/Guild.xml' AND Id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, skillId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next() || rs.getInt(1) <= 0) {
+          return null;
+        }
+        return new SkillSpec(rs.getInt(1), rs.getInt(2), rs.getInt(3), rs.getInt(4));
+      }
+    }
+  }
+
+  private static boolean hasSkillColumn(Connection conn, String column) throws SQLException {
+    try (Statement stmt = conn.createStatement();
+        ResultSet rs = stmt.executeQuery("PRAGMA table_info(Skill)")) {
+      while (rs.next()) {
+        if (column.equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private static org.jfzr.data.dao.GuildDao.SkillStateRow loadSingleSkill(
+      Connection conn, long guildId, String skillId) throws SQLException {
+    String sql = "SELECT skill_id, level, sp_cost, expiration_time_ms, buff_active "
+        + "FROM guild_skill_state WHERE guild_id=? AND skill_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, guildId);
+      ps.setString(2, skillId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new org.jfzr.data.dao.GuildDao.SkillStateRow(
+            rs.getString(1), rs.getInt(2), rs.getInt(3), rs.getLong(4), rs.getInt(5) != 0);
+      }
+    }
+  }
+
+  private static List<org.jfzr.data.dao.GuildDao.SkillStateRow> loadExtendTargets(
+      Connection conn, long guildId, String skillId) throws SQLException {
+    boolean filter = skillId != null && !skillId.isBlank();
+    String sql = filter
+        ? "SELECT skill_id, level, sp_cost, expiration_time_ms, buff_active "
+            + "FROM guild_skill_state WHERE guild_id=? AND skill_id=? AND level>0"
+        : "SELECT skill_id, level, sp_cost, expiration_time_ms, buff_active "
+            + "FROM guild_skill_state WHERE guild_id=? AND level>0 ORDER BY skill_id ASC";
+    List<org.jfzr.data.dao.GuildDao.SkillStateRow> list = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, guildId);
+      if (filter) {
+        ps.setString(2, skillId);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          list.add(new org.jfzr.data.dao.GuildDao.SkillStateRow(
+              rs.getString(1), rs.getInt(2), rs.getInt(3), rs.getLong(4), rs.getInt(5) != 0));
+        }
+      }
+    }
+    return list;
+  }
+
+  private static int sumUsedSp(Connection conn, long guildId) throws SQLException {
+    String sql = "SELECT COALESCE(SUM(sp_cost),0) FROM guild_skill_state WHERE guild_id=? AND level>0";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static int totalGuildSp(Connection conn, int guildLevel) throws SQLException {
+    int spPerLevel = 1;
+    if (org.jfzr.data.dao.GuildDao.hasTable(conn, "p3_guild_rule")) {
+      try (Statement st = conn.createStatement();
+          ResultSet rs = st.executeQuery("SELECT sp FROM p3_guild_rule WHERE id=1")) {
+        if (rs.next()) {
+          spPerLevel = Math.max(0, rs.getInt(1));
+        }
+      }
+    }
+    return Math.multiplyExact(Math.max(0, guildLevel - 1), spPerLevel);
+  }
+
+  private static void upsertSkillState(
+      Connection conn, long guildId, String skillId, int level, int spCost,
+      long expirationTimeMs, int buffActive, long updatedAt) throws SQLException {
+    String sql = "INSERT INTO guild_skill_state("
+        + "guild_id,skill_id,level,sp_cost,expiration_time_ms,buff_active,updated_at) "
+        + "VALUES(?,?,?,?,?,?,?) ON CONFLICT(guild_id,skill_id) DO UPDATE SET "
+        + "level=excluded.level, sp_cost=excluded.sp_cost, "
+        + "expiration_time_ms=excluded.expiration_time_ms, buff_active=excluded.buff_active, "
+        + "updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, guildId);
+      ps.setString(2, skillId);
+      ps.setInt(3, level);
+      ps.setInt(4, spCost);
+      ps.setLong(5, expirationTimeMs);
+      ps.setInt(6, buffActive);
+      ps.setLong(7, updatedAt);
+      ps.executeUpdate();
+    }
+  }
+
+  private static long maxActiveExpiration(Connection conn, long guildId, long nowMs)
+      throws SQLException {
+    String sql = "SELECT COALESCE(MAX(expiration_time_ms),0) FROM guild_skill_state "
+        + "WHERE guild_id=? AND level>0 AND buff_active=1 AND expiration_time_ms>?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, guildId);
+      ps.setLong(2, nowMs);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
 }

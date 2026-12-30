@@ -16,6 +16,9 @@ final class ImprintingCoins {
 
   static int deductImprintingCoinsInTx(Connection connection, long owner, int cost)
       throws SQLException {
+    if (cost <= 0) {
+      throw new IllegalArgumentException("Imprinting coin deduct cost must be positive");
+    }
     ProgressionSchema.exec(
         connection,
         "INSERT INTO p8_imprinting_wallet(character_id,coin_count) VALUES(?,0) ON CONFLICT DO NOTHING",

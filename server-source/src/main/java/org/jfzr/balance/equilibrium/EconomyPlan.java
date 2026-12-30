@@ -154,7 +154,7 @@ public final class EconomyPlan {
                 checkBand(band);
                 bands.add(band);
                 Tail tail = evaluateTail(band, goldLaws.get(anchor.band()));
-                if (tail.expectedNetShare() > INFLATION_LIMIT + 2e-12) {
+                if (requiresTailCut(tail.expectedNetShare())) {
                     addTailCut(program, band, tail);
                     activeCuts++;
                 }
@@ -167,10 +167,21 @@ public final class EconomyPlan {
         throw new ArithmeticException("Economy risk cut guard reached");
     }
 
+    static boolean requiresTailCut(double expectedNetShare) {
+        if (!Double.isFinite(expectedNetShare)) {
+            throw new ArithmeticException("Non-finite tail net share");
+        }
+        return expectedNetShare > INFLATION_LIMIT + 2e-12;
+    }
+
     private static RevisedSimplex.Solution certifiedSolution(Program program) {
-        RevisedSimplex.Solution solution = program.optimize();
+        return verifyCertifiedSolution(program.optimize());
+    }
+
+    static RevisedSimplex.Solution verifyCertifiedSolution(RevisedSimplex.Solution solution) {
         if (solution.status() != RevisedSimplex.Status.OPTIMAL
-            || solution.kkt() >= PRIMAL_CERTIFICATE_LIMIT) {
+            || !Double.isFinite(solution.kkt())
+            || !(solution.kkt() < PRIMAL_CERTIFICATE_LIMIT)) {
             String diagnostic = "Economy optimization failed: " + solution.status() + ", KKT=" + solution.kkt();
             throw new ArithmeticException(diagnostic);
         }
@@ -333,26 +344,39 @@ public final class EconomyPlan {
         program.absoluteDeviation(index, index + Decision.values().length, target, weight);
     }
 
-    private static Band decode(Anchor anchor, double[] values) {
+    static Band decode(Anchor anchor, double[] values) {
         int band = anchor.band();
         double source = anchor.sourceGold();
         double pity = values[index(band, Decision.LOOT_PITY)];
         int wholePity = (int) Math.rint(pity);
-        if (Math.abs(pity - wholePity) > PRIMAL_CERTIFICATE_LIMIT) {
+        if (!Double.isFinite(pity) || !(Math.abs(pity - wholePity) <= PRIMAL_CERTIFICATE_LIMIT)) {
             throw new ArithmeticException("Nonintegral loot pity cannot be emitted");
         }
         double inflow = source * values[index(band, Decision.INFLOW)];
         double shop = source * values[index(band, Decision.SHOP)];
         double enhance = source * values[index(band, Decision.ENHANCE)];
         double repair = source * values[index(band, Decision.REPAIR)];
-        return new Band(anchor, inflow, shop, enhance, repair, values[index(band, Decision.DROP_RATE)], wholePity);
+        double dropRate = values[index(band, Decision.DROP_RATE)];
+        if (!Double.isFinite(inflow) || !Double.isFinite(shop) || !Double.isFinite(enhance)
+            || !Double.isFinite(repair) || !Double.isFinite(dropRate)) {
+            throw new ArithmeticException("Decoded solution contains non-finite decision values");
+        }
+        return new Band(anchor, inflow, shop, enhance, repair, dropRate, wholePity);
     }
 
-    private static void checkBand(Band band) {
-        double residual = Math.abs(band.inflow() - band.plannedSink()) / band.inflow();
+    static void checkBand(Band band) {
+        double inflow = band.inflow();
+        if (!Double.isFinite(inflow) || !(inflow > 0.0)) {
+            throw new ArithmeticException("Decoded solution has non-positive or non-finite inflow");
+        }
+        double residual = Math.abs(inflow - band.plannedSink()) / inflow;
+        double guaranteedNetMandatory = band.guaranteedNetMandatory();
         double naturalChance = 1.0 - Math.pow(1.0 - band.dropRate(), band.lootPity() - 1);
-        if (residual > INFLATION_LIMIT + PRIMAL_CERTIFICATE_LIMIT || band.guaranteedNetMandatory() < -1e-7
-            || naturalChance < NATURAL_HIT_QUOTA - PRIMAL_CERTIFICATE_LIMIT) {
+        if (!Double.isFinite(residual) || !Double.isFinite(guaranteedNetMandatory)
+            || !Double.isFinite(naturalChance)
+            || !(residual <= INFLATION_LIMIT + PRIMAL_CERTIFICATE_LIMIT)
+            || !(guaranteedNetMandatory >= -1e-7)
+            || !(naturalChance >= NATURAL_HIT_QUOTA - PRIMAL_CERTIFICATE_LIMIT)) {
             throw new ArithmeticException("Decoded solution violates budget, risk, or natural gear chance");
         }
     }

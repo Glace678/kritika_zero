@@ -6,6 +6,7 @@ package org.jfzr.feature;
 
 import java.sql.*;
 import java.util.*;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
 import org.jfzr.feature.Phase9Auction.Listing;
 
@@ -140,6 +141,18 @@ final class AuctionListingStore {
     }
   }
 
+  private static final String[] ESCROW_METADATA_TABLES = {
+      "economy_escrow_enchants",
+      "economy_escrow_pity",
+      "economy_escrow_dye",
+      "economy_escrow_instance_status",
+      "economy_escrow_jewel_sockets",
+      "economy_escrow_star_engrave",
+      "economy_escrow_star_engrave_pieces",
+      "economy_escrow_base_status"
+  };
+
+  /** Returns true only when the character row exists and is not soft-deleted. */
   static boolean isCharacterActive(Connection conn, long characterId) throws SQLException {
     if (characterId <= 0L) {
       return false;
@@ -153,6 +166,7 @@ final class AuctionListingStore {
     }
   }
 
+  /** Returns true when the character row exists (including soft-deleted grace period), false if hard-deleted. */
   static boolean characterExists(Connection conn, long characterId) throws SQLException {
     if (characterId <= 0L) {
       return false;
@@ -165,6 +179,25 @@ final class AuctionListingStore {
     }
   }
 
+  static void discardEscrowMetadata(Connection conn, long itemUid) throws SQLException {
+    if (itemUid <= 0L) {
+      return;
+    }
+    for (String table : ESCROW_METADATA_TABLES) {
+      if (!TradeModels.tableExists(conn, table)) {
+        continue;
+      }
+      try (PreparedStatement stmt =
+          conn.prepareStatement("DELETE FROM " + table + " WHERE item_uid=?")) {
+        stmt.setLong(1, itemUid);
+        stmt.executeUpdate();
+      }
+    }
+  }
+
+  static boolean isSameAccount(Connection conn, long sellerId, long buyerId) throws SQLException {
+    return P12MarketAudit.isSameAccount(conn, sellerId, buyerId);
+  }
   private static void ensureAuctionBidsAllowsExpired(Connection conn, Statement stmt)
       throws SQLException {
     String ddl = null;

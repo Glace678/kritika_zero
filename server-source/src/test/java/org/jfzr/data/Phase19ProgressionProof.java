@@ -100,7 +100,7 @@ public final class Phase19ProgressionProof {
         "CREATE TABLE monster_exp_level_diff(min_difference,max_difference,slope,intercept)",
         "INSERT INTO monster_exp_level_diff VALUES(-200,200,0,1)",
         "CREATE TABLE monster_exp_death(character_id,run_id,stage_id,sector_id,npc_serial,npc_id,npc_level,"
-            + "amount,reason,PRIMARY KEY(character_id,run_id,stage_id,sector_id,npc_serial))",
+            + "amount,reason,PRIMARY KEY(character_id,run_id,stage_id,npc_serial))",
         "CREATE TABLE monster_loot_npc_definition(npc_id PRIMARY KEY,definition_xml)",
         "CREATE TABLE Npc(row_id INTEGER PRIMARY KEY,Id,RaceId,Ignorable,AiScript,HpGaugeLine)");
     try (var statement = db.createStatement()) {
@@ -536,19 +536,24 @@ public final class Phase19ProgressionProof {
           && count(store, "SELECT gold FROM game_character WHERE id=7") == 1000
           && count(store, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=7") == 0,
           "rejected claims mutated DB");
-      org.jfzr.feature.BattlePassRewardService.configureSeason(dao, "S1", false, 100, 2);
+      org.jfzr.feature.BattlePassRewardService.configureSeason(
+          dao, "S1", false, org.jfzr.feature.BattlePassRewardService.MAX_STEP, 2);
       need(Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_SEASON_INACTIVE)
           .equals(claimBp(dao, 7, 1, 1).get("Result")), "inactive season must fail");
-      org.jfzr.feature.BattlePassRewardService.configureSeason(dao, "S1", true, 100, 2);
+      org.jfzr.feature.BattlePassRewardService.configureSeason(
+          dao, "S1", true, org.jfzr.feature.BattlePassRewardService.MAX_STEP, 2);
       var ok = claimBp(dao, 7, 1, 2);
       need(Integer.valueOf(0).equals(ok.get("Result")) && Boolean.TRUE.equals(ok.get("RewardGranted"))
           && Boolean.TRUE.equals(ok.get(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY))
           && ok.get(org.jfzr.feature.P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY) instanceof List<?> items && !items.isEmpty(),
           "valid claim must grant and mark gold+item sync");
-      need(count(store, "SELECT gold FROM game_character WHERE id=7") == 2500
+      need(count(store, "SELECT gold FROM game_character WHERE id=7") == 1500
           && count(store, "SELECT SUM(stack_count) FROM character_inventory WHERE character_id=7") == 1,
           "valid claim DB balances mismatch");
       org.jfzr.feature.BattlePassRewardService.unlockGrade(dao, 7, "S1", 2, true);
+      setSql(store, "INSERT INTO p12_cashshop_entitlement"
+          + "(character_id,product_key,quantity,expires_at,updated_at) "
+          + "VALUES(7,'battle_pass:S1',1,0,unixepoch())");
       verifyBattlePassConcurrencyAndRollback(store, dao);
     }
     System.out.println("PASS battle-pass auth, step=0 block, season gate, concurrent dedup, rollback, and asset sync");
@@ -584,26 +589,120 @@ public final class Phase19ProgressionProof {
     } finally {
       pool.shutdownNow();
     }
-    need(count(store, "SELECT gold FROM game_character WHERE id=7") == 5250, "concurrent gold mismatch");
+    need(count(store, "SELECT gold FROM game_character WHERE id=7") == 3000, "concurrent gold mismatch");
     setSql(store, "UPDATE game_character SET gold=" + (Integer.MAX_VALUE - 10) + " WHERE id=7");
     var overflow = claimBp(dao, 7, 1, 3);
     need(Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_DELIVERY_FAILED).equals(overflow.get("Result"))
         && !overflow.containsKey(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)
         && count(store, "SELECT COUNT(*) FROM progression_reward_claim WHERE reward_key='S1_g1_s3'") == 0,
         "gold overflow must roll back claim and item");
-    setSql(store, "UPDATE game_character SET gold=5250 WHERE id=7");
+    setSql(store, "UPDATE game_character SET gold=3000 WHERE id=7");
     setSql(store, "UPDATE ItemInfo SET MaxPossessionLimit=3 WHERE Id='Event_Bind_EnhanceStone'");
     var bagFull = claimBp(dao, 7, 1, 3);
     need(Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_DELIVERY_FAILED).equals(bagFull.get("Result"))
         && !bagFull.containsKey(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)
         && count(store, "SELECT COUNT(*) FROM progression_reward_claim WHERE reward_key='S1_g1_s3'") == 0
-        && count(store, "SELECT gold FROM game_character WHERE id=7") == 5250,
+        && count(store, "SELECT gold FROM game_character WHERE id=7") == 3000,
         "full inventory must roll back claim and gold");
     setSql(store, "UPDATE ItemInfo SET MaxPossessionLimit=10 WHERE Id='Event_Bind_EnhanceStone'");
     setSql(store, "CREATE TRIGGER bp_fault BEFORE INSERT ON progression_reward_claim "
         + "BEGIN SELECT RAISE(ROLLBACK,'bp-db-fault'); END");
     dbRejected(() -> claimBp(dao, 7, 1, 3), "bp-db-fault");
     setSql(store, "DROP TRIGGER bp_fault");
+  }
+
+  private static void verifyCrossSectorIdempotencyAndMigration() throws Exception {
+    Path dir = Files.createTempDirectory("p19-poc2-xp-");
+    Path dbFile = dir.resolve("poc2.db");
+    Path legacyFile = dir.resolve("legacy.db");
+    try {
+      verifyPoc2CrossSectorReplay(dir, dbFile);
+      verifyLegacyDuplicateMigration(dir, legacyFile);
+    } finally {
+      for (Path p : List.of(dbFile, legacyFile)) {
+        Files.deleteIfExists(p);
+        Files.deleteIfExists(p.resolveSibling(p.getFileName() + "-wal"));
+        Files.deleteIfExists(p.resolveSibling(p.getFileName() + "-shm"));
+      }
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifyPoc2CrossSectorReplay(Path dir, Path dbFile) throws Exception {
+    try (var store = new Database(dbFile.toString())) {
+      try (var connection = store.open(); var st = connection.createStatement()) {
+        schema(connection);
+        monsterRows(connection);
+        st.execute("UPDATE gameplay_setting SET value='1' WHERE key='progression.experience_multiplier'");
+        st.execute("UPDATE character_exp_curve SET required_exp=1000 WHERE level=1");
+        st.execute("CREATE TABLE IF NOT EXISTS NamedNpc(row_id INTEGER PRIMARY KEY, Id TEXT, BaseNpcId TEXT, Rank TEXT, Ignorable TEXT)");
+        try (var insert = connection.prepareStatement("INSERT INTO monster_loot_npc_definition VALUES(?,?)")) {
+          insert.setString(1, "poc2");
+          insert.setString(2, "<item><Level value='1'/><ClassType value='basic'/>" + explicitExperience("100") + "</item>");
+          insert.executeUpdate();
+        }
+        st.execute("INSERT INTO Npc(Id,RaceId,Ignorable,AiScript) VALUES('poc2','actor','false','walk')");
+      }
+      NpcClassifier.bindSources(dir.toString(), store);
+      var dao = new MonsterExperienceDao(store);
+      var first = dao.death(7, "run-poc2", "on", "sec1", 5001, "poc2", 0.0, false);
+      need(first.applied() && first.amount() == 100 && "GRANTED".equals(first.reason()),
+          "PoC-2 first grant mismatch: " + first);
+      var replay = dao.death(7, "run-poc2", "on", "sec2", 5001, "poc2", 0.0, false);
+      need(!replay.applied() && replay.amount() == 0 && "REPLAY".equals(replay.reason()),
+          "PoC-2 cross-sector replay must return REPLAY: " + replay);
+      need(count(store, "SELECT exp FROM game_character WHERE id=7") == 100, "PoC-2 exp inflated");
+      need(count(store, "SELECT COUNT(*) FROM monster_exp_death") == 1, "PoC-2 duplicate death row");
+      need(count(store, "SELECT COUNT(*) FROM character_exp_event") == 1, "PoC-2 duplicate exp event");
+      var otherMonster = dao.death(7, "run-poc2", "on", "sec2", 5002, "poc2", 0.0, false);
+      need(otherMonster.applied() && otherMonster.amount() == 100, "different serial in sec2 must grant");
+      var nextRun = dao.death(7, "run-poc2-next", "on", "sec1", 5001, "poc2", 0.0, false);
+      need(nextRun.applied() && nextRun.amount() == 100, "same serial in new run must grant");
+      expectIllegalArg(() -> dao.death(7, "run-poc2", "on", "sec1", 6001, "missing_npc", 0.0, false),
+          "Missing XP NPC definition passthrough");
+      expectIllegalArg(() -> dao.death(7, "run-poc2", "unknown_stage", "sec1", 6002, "poc2", 0.0, false),
+          "Unknown XP stage passthrough");
+    } finally {
+      NpcClassifier.bindSources(dir.toString(), null);
+    }
+    System.out.println("PASS PoC-2 cross-sector replay blocked, eventKey narrowed, IllegalArgumentException passthrough");
+  }
+
+  private static void verifyLegacyDuplicateMigration(Path dir, Path legacyFile) throws Exception {
+    try (var store = new Database(legacyFile.toString())) {
+      try (var conn = store.open(); var st = conn.createStatement()) {
+        st.execute("CREATE TABLE monster_exp_curve(level INTEGER PRIMARY KEY,base_exp INTEGER NOT NULL,source TEXT NOT NULL)");
+        st.execute("CREATE TABLE monster_exp_multiplier(kind TEXT NOT NULL,name TEXT NOT NULL,multiplier REAL NOT NULL,source TEXT NOT NULL,PRIMARY KEY(kind,name))");
+        st.execute("CREATE TABLE monster_exp_level_diff(min_difference INTEGER NOT NULL,max_difference INTEGER NOT NULL,slope REAL NOT NULL,intercept REAL NOT NULL,source TEXT NOT NULL,PRIMARY KEY(min_difference,max_difference))");
+        st.execute("CREATE TABLE monster_exp_setting(key TEXT PRIMARY KEY,value TEXT NOT NULL,source TEXT NOT NULL)");
+        st.execute("CREATE TABLE monster_exp_import(source TEXT PRIMARY KEY,imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+        st.execute("INSERT INTO monster_exp_import(source) VALUES('NpcStatus.lua + GeneralInfo_CN.xml v1')");
+        st.execute("CREATE TABLE monster_exp_death(character_id INTEGER NOT NULL,run_id TEXT NOT NULL,"
+            + "stage_id TEXT NOT NULL,sector_id TEXT NOT NULL,npc_serial INTEGER NOT NULL,npc_id TEXT NOT NULL,"
+            + "npc_level INTEGER NOT NULL,amount INTEGER NOT NULL,reason TEXT NOT NULL,"
+            + "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+            + "PRIMARY KEY(character_id,run_id,stage_id,sector_id,npc_serial))");
+        st.execute("INSERT INTO monster_exp_death(character_id,run_id,stage_id,sector_id,npc_serial,npc_id,npc_level,amount,reason) "
+            + "VALUES(7,'legacy-run','on','sec1',5001,'poc2',1,100,'GRANTED'),"
+            + "(7,'legacy-run','on','sec2',5001,'poc2',1,100,'GRANTED'),"
+            + "(7,'legacy-run','on','sec2',5002,'poc2',1,100,'GRANTED')");
+      }
+      MonsterExperienceMigration.apply(store, dir.toString());
+      MonsterExperienceMigration.apply(store, dir.toString());
+      need(count(store, "SELECT COUNT(*) FROM monster_exp_death") == 2, "legacy duplicates not deduplicated");
+      need(count(store, "SELECT COUNT(*) FROM monster_exp_death WHERE npc_serial=5001 AND sector_id='sec1'") == 1,
+          "earliest rowid for serial 5001 must be retained");
+      need(count(store, "SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND name='idx_monster_exp_death_run_serial'") == 1,
+          "unique index missing after migration");
+      try (var conn = store.open(); var st = conn.createStatement()) {
+        st.executeUpdate("INSERT INTO monster_exp_death(character_id,run_id,stage_id,sector_id,npc_serial,npc_id,npc_level,amount,reason) "
+            + "VALUES(7,'legacy-run','on','sec3',5001,'poc2',1,100,'GRANTED')");
+        throw new AssertionError("unique index failed to reject cross-sector duplicate");
+      } catch (SQLException expected) {
+        need(expected.getMessage().contains("UNIQUE"), "expected UNIQUE constraint failure: " + expected);
+      }
+    }
+    System.out.println("PASS legacy monster_exp_death duplicate cleanup and idempotent unique index migration");
   }
 
   public static void main(String[] args) throws Exception {
@@ -621,6 +720,7 @@ public final class Phase19ProgressionProof {
       growthRules(db);
     }
     verifyLevelRewardEndpoints();
+    verifyCrossSectorIdempotencyAndMigration();
     P12EventDailyLimitProof.verify();
     if (args.length == 1) {
       Path file = Path.of(args[0]);

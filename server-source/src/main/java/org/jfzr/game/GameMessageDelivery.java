@@ -5,6 +5,10 @@
 // Game-event-loop publication, batching, ordinary balances and status.
 package org.jfzr.game;
 
+import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelPromise;
 import java.util.concurrent.RejectedExecutionException;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
@@ -12,6 +16,7 @@ import org.jfzr.net.KeepAliveScheduler;
 import org.jfzr.net.WireDiagnostics;
 import org.jfzr.net.WriteBatchScope;
 import org.jfzr.protocol.EquipmentSync;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.InventoryCapacitySync;
 import org.jfzr.protocol.InventoryItemMetadataSync;
 import org.jfzr.protocol.NpcVitalSync;
@@ -81,6 +86,59 @@ final class GameMessageDelivery {
 
   void sendPacket(Session clientSession, Packet inputPacket) {
     this.sendPacket(clientSession, inputPacket, false);
+  }
+
+  ChannelFuture sendPacketAndClose(Session clientSession, Packet inputPacket) {
+    if (clientSession == null || clientSession.channel() == null || inputPacket == null) {
+      return null;
+    }
+    var channel = clientSession.channel();
+    if (!channel.eventLoop().inEventLoop()) {
+      Packet copy = detached(inputPacket);
+      ChannelPromise promise = channel.newPromise();
+      try {
+        channel
+            .eventLoop()
+            .execute(
+                () -> {
+                  ChannelFuture written = writeFrameAndCloseOnLoop(clientSession, copy);
+                  if (written == null) {
+                    promise.trySuccess();
+                  } else {
+                    written.addListener(
+                        future -> {
+                          if (future.isSuccess()) {
+                            promise.trySuccess();
+                          } else {
+                            promise.tryFailure(future.cause());
+                          }
+                        });
+                  }
+                });
+      } catch (RejectedExecutionException stopped) {
+        channel.close();
+        promise.tryFailure(stopped);
+      }
+      return promise;
+    }
+    return writeFrameAndCloseOnLoop(clientSession, inputPacket);
+  }
+
+  private ChannelFuture writeFrameAndCloseOnLoop(Session clientSession, Packet inputPacket) {
+    var channel = clientSession.channel();
+    if (!channel.isActive()) {
+      return channel.close();
+    }
+    byte[] currentBody = inputPacket.body();
+    byte[] packetBuffer = FrameCodec.packetBuffer(21984, inputPacket.opcode(), currentBody);
+    if (clientSession.cryptEnabled()) {
+      clientSession.enc().encodeInPlace(packetBuffer, 4, packetBuffer.length - 4);
+    }
+    clientSession.countTx(packetBuffer.length);
+    clientSession.countTxFrame();
+    return channel
+        .writeAndFlush(Unpooled.wrappedBuffer(packetBuffer))
+        .addListener(ChannelFutureListener.CLOSE);
   }
 
   void sendInventoryDefinition(Session clientSession, byte[] payload) {

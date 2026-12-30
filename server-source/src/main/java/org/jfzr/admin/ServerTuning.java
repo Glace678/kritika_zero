@@ -32,7 +32,7 @@ public final class ServerTuning {
   static final Set<String> TOGGLE_KEYS = Set.of("water", "fishing", "fatigue", "enforce");
   static final Set<String> THRESHOLD_KEYS = Set.of("observe", "correct", "quarantine", "suspend");
   private volatile Map<String, Double> values = DEFAULT;
-  final Map<Long, Long> mutes = new ConcurrentHashMap<>();
+  private final Map<Long, Long> mutes = new ConcurrentHashMap<>();
 
   public static boolean isSecurityPolicyKey(String key) {
     return key != null && SECURITY_POLICY_KEYS.contains(key);
@@ -41,6 +41,26 @@ public final class ServerTuning {
   public static boolean silenced(Database db, long role) {
     var serverTuning = ACTIVE.get(db);
     return serverTuning != null && serverTuning.mutes.getOrDefault(role, 0L) > AdminSupport.now();
+  }
+
+  void applyMute(long charId, long until) {
+    if (until <= 0L) {
+      mutes.remove(charId);
+    } else {
+      mutes.put(charId, until);
+    }
+  }
+
+  void replaceMutes(Map<Long, Long> activeMutes) {
+    if (activeMutes == null || activeMutes.isEmpty()) {
+      mutes.clear();
+      return;
+    }
+    for (var entry : activeMutes.entrySet()) {
+      Long until = entry.getValue();
+      applyMute(entry.getKey(), until == null ? 0L : until);
+    }
+    mutes.keySet().removeIf(id -> !activeMutes.containsKey(id));
   }
 
   public static double factor(Database db, String name) {
