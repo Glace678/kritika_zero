@@ -12,6 +12,7 @@ import java.util.Optional;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.EconomyEnvelope;
 import org.jfzr.feature.JewelSocketSchema.InventoryItemRow;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -82,8 +83,13 @@ public final class JewelSocketService {
     if (handleNonStockMode(stateDao, clientSession, packet, overrides, false)) {
       return;
     }
+    byte[] payload = packet == null ? null : EconomyEnvelope.body(clientSession, packet, 12, 20);
+    if (payload == null) {
+      overrides.put("Result", 1);
+      return;
+    }
     JewelSocketSchema.ensureJewelSchema(stateDao);
-    SocketOpRequest req = decodeSocketRequest(packet.body());
+    SocketOpRequest req = decodeSocketRequest(payload);
     JewelRuleCatalog.Rules rules = JewelRuleCatalog.current();
     if (req == null || rules.socketRules().isEmpty()) {
       overrides.put("Result", 1);
@@ -98,8 +104,13 @@ public final class JewelSocketService {
     if (handleNonStockMode(stateDao, clientSession, packet, overrides, false)) {
       return;
     }
+    byte[] payload = packet == null ? null : EconomyEnvelope.body(clientSession, packet, 12, 20);
+    if (payload == null) {
+      overrides.put("Result", 1);
+      return;
+    }
     JewelSocketSchema.ensureJewelSchema(stateDao);
-    SocketOpRequest req = decodeSocketRequest(packet.body());
+    SocketOpRequest req = decodeSocketRequest(payload);
     JewelRuleCatalog.Rules rules = JewelRuleCatalog.current();
     if (req == null || rules.upgradeRules().isEmpty()) {
       overrides.put("Result", 1);
@@ -114,8 +125,13 @@ public final class JewelSocketService {
     if (handleNonStockMode(stateDao, clientSession, packet, overrides, false)) {
       return;
     }
+    byte[] payload = packet == null ? null : EconomyEnvelope.body(clientSession, packet, 20, 20);
+    if (payload == null) {
+      overrides.put("Result", 1);
+      return;
+    }
     JewelSocketSchema.ensureJewelSchema(stateDao);
-    InsertJewelRequest req = decodeInsertRequest(packet.body());
+    InsertJewelRequest req = decodeInsertRequest(payload);
     JewelRuleCatalog.Rules rules = JewelRuleCatalog.current();
     if (req == null || rules.jewels().isEmpty()) {
       overrides.put("Result", 1);
@@ -130,8 +146,13 @@ public final class JewelSocketService {
     if (handleNonStockMode(stateDao, clientSession, packet, overrides, true)) {
       return;
     }
+    byte[] payload = packet == null ? null : EconomyEnvelope.body(clientSession, packet, 8, 16);
+    if (payload == null) {
+      rejectCombine(overrides);
+      return;
+    }
     JewelSocketSchema.ensureJewelSchema(stateDao);
-    CombineJewelRequest req = decodeCombineRequest(packet.body());
+    CombineJewelRequest req = decodeCombineRequest(payload);
     JewelRuleCatalog.Rules rules = JewelRuleCatalog.current();
     if (req == null || rules.combineRecipes().isEmpty()) {
       rejectCombine(overrides);

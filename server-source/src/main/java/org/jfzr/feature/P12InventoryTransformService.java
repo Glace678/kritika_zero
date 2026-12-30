@@ -247,7 +247,7 @@ public final class P12InventoryTransformService {
       return;
     }
     if (opcode == OP_UPGRADE_JEWEL_ITEM) {
-      if (packet.bodyLength() > 0) {
+      if (packet.bodyLength() > 0 || (clientSession != null && clientSession.channel() != null)) {
         JewelSocketService.upgradeJewelItem(stateDao, characterId, clientSession, packet, overrides);
         return;
       }
