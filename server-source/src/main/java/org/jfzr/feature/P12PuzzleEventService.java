@@ -38,6 +38,7 @@ public final class P12PuzzleEventService {
   public static final int PIECE_COUNT = 9;
   public static final int FULL_BOARD_MASK = 0x1FF;
   public static final int MAX_BOARD_NUMBER = 10;
+  public static final String EVENT_CONFIG_KEY_PREFIX = "puzzle:";
   public static final String DEFAULT_EVENT_ID = "P12_PUZZLE_DEFAULT";
   public static final Set<String> ALLOWED_PUZZLE_ITEM_IDS = Set.of("Event_Puzzle_Piece");
   public static final String PIECE_REWARD_ITEM_ID = "P12_PUZZLE_PIECE_REWARD";
@@ -59,6 +60,26 @@ public final class P12PuzzleEventService {
   private static final WeakHashMap<Database, Boolean> SCHEMA_READY = new WeakHashMap<>();
 
   private P12PuzzleEventService() {}
+
+  public static String eventConfigKey(String eventId) {
+    if (eventId == null || eventId.isBlank()) {
+      throw new IllegalArgumentException("Invalid puzzle eventId");
+    }
+    return EVENT_CONFIG_KEY_PREFIX + eventId.trim();
+  }
+
+  public static void configureEventWindow(
+      P12WaveStateDao stateDao,
+      String eventId,
+      boolean enabled,
+      long startEpochMillis,
+      long endEpochMillis) {
+    if (startEpochMillis > 0L && endEpochMillis > 0L && endEpochMillis < startEpochMillis) {
+      throw new IllegalArgumentException("Invalid puzzle event window");
+    }
+    P12EventConfigStore.configureWindow(
+        stateDao, eventConfigKey(eventId), enabled, startEpochMillis, endEpochMillis);
+  }
 
   public record BoardState(
       int boardNumber, int pieceMask, boolean completionRewarded, long lastUpdateEpoch) {}
@@ -110,12 +131,13 @@ public final class P12PuzzleEventService {
     List<BoardState> boards;
     if (emptyProbe) {
       boards =
-          P12EventConfigStore.isEventActive(stateDao, eventId)
+          P12EventConfigStore.isEventActive(stateDao, eventConfigKey(eventId))
               ? loadBoardsReadOnly(stateDao.database(), characterId, eventId)
               : List.of();
     } else {
       SocialBody.require(
-          P12EventConfigStore.isEventActive(stateDao, eventId), "inactive puzzle event: " + eventId);
+          P12EventConfigStore.isEventActive(stateDao, eventConfigKey(eventId)),
+          "inactive puzzle event: " + eventId);
       boards = loadBoardsReadOnly(stateDao.database(), characterId, eventId);
     }
     List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(boards.size());
@@ -144,7 +166,7 @@ public final class P12PuzzleEventService {
     SocialBody.require(characterId > 0, "missing character");
     UseRequest request = parseUseRequest(packet);
     SocialBody.require(
-        P12EventConfigStore.isEventActive(stateDao, request.eventId()),
+        P12EventConfigStore.isEventActive(stateDao, eventConfigKey(request.eventId())),
         "inactive puzzle event: " + request.eventId());
     ensureSchema(stateDao);
     UseOutcome outcome =

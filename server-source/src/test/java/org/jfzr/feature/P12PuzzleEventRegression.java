@@ -13,6 +13,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -26,6 +27,7 @@ import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -60,6 +62,7 @@ public final class P12PuzzleEventRegression {
       verifySecurityAndBoundaryRejections(dbPath);
       verifyConcurrencyIdempotency(dbPath);
       verifyExpiredWindowRejection(dbPath);
+      verifyCrossNamespaceIsolation();
       verifyAtomicRollbacks(dbPath);
       verifyMalformedRejection(dbPath);
       System.out.println("{\"p12PuzzleAssertions\":" + assertions + ",\"status\":\"PASS\"}");
@@ -395,8 +398,93 @@ public final class P12PuzzleEventRegression {
       Database database, String eventKey, boolean enabled, long startOffsetMs, long endOffsetMs) {
     long now = System.currentTimeMillis();
     P12WaveStateDao dao = new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
-    P12EventConfigStore.configureWindow(
+    P12PuzzleEventService.configureEventWindow(
         dao, eventKey, enabled, now + startOffsetMs, now + endOffsetMs);
+  }
+
+  private static void verifyCrossNamespaceIsolation() throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-p12-puzzle-ns-");
+    Path dbPath = tempDir.resolve("puzzle-ns.db");
+    try (Database database = new Database(dbPath.toString())) {
+      try {
+        seedInventorySchema(database);
+        int actorId = 9199;
+        seedItem(database, actorId, 0, PUZZLE_ITEM_ID, 5);
+        Session session = makeSession(actorId, 5999, "PuzzleNsTester");
+        P12WaveStateDao dao = new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
+        check(
+            "puzzle:fatigue_event".equals(P12PuzzleEventService.eventConfigKey("fatigue_event")),
+            "puzzle eventConfigKey prefixes fatigue_event");
+        check(
+            "puzzle:bingo:EVT_1".equals(P12PuzzleEventService.eventConfigKey("bingo:EVT_1")),
+            "puzzle eventConfigKey does not bypass existing prefix");
+        String[] foreignKeys = {
+          P12EventConfigStore.EVENT_KEY_FATIGUE,
+          "minigame:paper_airplane",
+          "bingo:EVT_1",
+          "EVT_BARE_PUZZLE",
+          P12PuzzleEventService.DEFAULT_EVENT_ID
+        };
+        for (String key : foreignKeys) {
+          P12EventConfigStore.configureWindow(dao, key, true, 0L, 0L);
+        }
+        for (String key : foreignKeys) {
+          assertCrossNamespaceRejected(database, dao, session, actorId, key);
+        }
+        Packet emptyProbe =
+            dispatchSingle(database, session, P12EventSessionService.OP_EVENT_PUZZLE_INFO, new byte[0]);
+        DecodedPuzzleInfo probeInfo = decodePuzzleEventInfo(emptyProbe.body());
+        check(probeInfo.result() == 0 && probeInfo.boards().isEmpty(), "bare default empty probe empty");
+        check(itemCount(database, actorId, PUZZLE_ITEM_ID) == 5, "cross-ns never consumes puzzle item");
+        check(
+            itemCount(database, actorId, P12PuzzleEventService.PIECE_REWARD_ITEM_ID) == 0,
+            "cross-ns never grants piece reward");
+        try (Connection conn = database.open()) {
+          check(!TradeModels.tableExists(conn, "p12_puzzle_board"), "cross-ns never creates board table");
+        }
+        verifyZeroBatchErrors(database);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(database);
+      }
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
+  private static void assertCrossNamespaceRejected(
+      Database database, P12WaveStateDao dao, Session session, int actorId, String key) {
+    byte[] infoBody = RoleListBuilder.wstr(key);
+    boolean infoRejected = false;
+    try {
+      P12PuzzleEventService.handlePuzzleInfo(
+          dao, actorId, new Packet(P12EventSessionService.OP_EVENT_PUZZLE_INFO, infoBody), new HashMap<>());
+    } catch (BusinessRejectionException expected) {
+      infoRejected = true;
+    }
+    check(infoRejected, "direct handlePuzzleInfo throws BusinessRejectionException for " + key);
+    Packet infoReply =
+        dispatchSingle(database, session, P12EventSessionService.OP_EVENT_PUZZLE_INFO, infoBody);
+    check(decodePuzzleEventInfo(infoReply.body()).result() == 1, "0xF069 rejected for " + key);
+
+    byte[] useBody =
+        new PacketWriter()
+            .bytes(infoBody)
+            .u32(1)
+            .bytes(RoleListBuilder.wstr(PUZZLE_ITEM_ID))
+            .toByteArray();
+    boolean useRejected = false;
+    try {
+      P12PuzzleEventService.handleUsePuzzleItem(
+          dao, actorId, new Packet(P12EventSessionService.OP_EVENT_PUZZLE_USE, useBody), new HashMap<>());
+    } catch (BusinessRejectionException expected) {
+      useRejected = true;
+    }
+    check(useRejected, "direct handleUsePuzzleItem throws BusinessRejectionException for " + key);
+    Map<String, Object> useReply = usePuzzle(database, session, key, 1, PUZZLE_ITEM_ID);
+    check(asInt(useReply.get("Result")) == 1, "0xFC22 rejected for " + key);
   }
 
   private static void verifyAtomicRollbacks(Path dbPath) throws Exception {
