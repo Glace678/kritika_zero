@@ -1,0 +1,399 @@
+/* 【模块职责】专项回归验证强化策略统一、跨页签同槽位定位、穿戴装备 0x4BE3 同步与原版模式 0x18AE 回退。
+ * 【上游入口与下游输出】独立临时 SQLite 库与 EmbeddedChannel 驱动 EnhanceService/EnhanceSync/RuneEnhancement。
+ * 【线程模型与不变量】仅触碰临时目录数据库，测试结束后关闭上下文并清理临时文件。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】变更强化规则、0xE61E 解析或原版费用后全量运行本套回归。
+ */
+
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+import org.jfzr.balance.EnhanceService;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
+import org.jfzr.data.Database;
+import org.jfzr.game.EnhanceSync;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
+
+public final class EnhancePolicyTabsEquippedVanillaRegression {
+  private static final int OP_ENHANCE_REQ = 0xE61E;
+  private static final int OP_ENHANCE_RES = 0x18AE;
+  private static final int OP_EQUIP_DELTA = 0x4BE3;
+  private static final int OP_ACTOR_STATUS = 0x221A;
+  private static final int OP_BAG_SLOT = 60812;
+
+  private static final class FixedRng implements java.util.random.RandomGenerator {
+    private final int value;
+    FixedRng(int value) { this.value = value; }
+    @Override public long nextLong() { return value; }
+    @Override public int nextInt(int bound) { return Math.min(value, bound - 1); }
+    @Override public double nextDouble() { return Math.min(value, 9999) / 10000.0; }
+  }
+
+  private static void check(boolean ok, String msg) {
+    if (!ok) {
+      throw new AssertionError("FAIL: " + msg);
+    }
+  }
+
+  private static void exec(Database db, String sql) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(sql);
+    }
+  }
+
+  private static long queryLong(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement();
+        var rs = st.executeQuery(sql)) {
+      rs.next();
+      return rs.getLong(1);
+    }
+  }
+
+  public static void main(String[] args) throws Exception {
+    Path tempDir = Files.createTempDirectory("enhance-policy-reg-");
+    try {
+      testPlus10BareVsLuckyConsistency(tempDir);
+      testProtectionFusePreventsDowngrade(tempDir);
+      testCrossTabSameSlotResolution(tempDir);
+      testEquippedEnhancePushes4BE3(tempDir);
+      testVanillaModeNonSilent18AE(tempDir);
+      System.out.println("ALL ENHANCE POLICY/TABS/EQUIPPED/VANILLA REGRESSION CHECKS PASSED");
+    } finally {
+      try (var walk = Files.walk(tempDir)) {
+        walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+      }
+    }
+  }
+
+  private static void seedMinimalDb(Database db, int initialEnh, String grade, int itemLevel) throws Exception {
+    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INTEGER NOT NULL)");
+    exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, Grade TEXT, EquipInfo_EquipPart TEXT, EnhanceInfo_Enable TEXT, ItemLevel TEXT)");
+    exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, enhance_level INT DEFAULT 0)");
+    exec(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
+    exec(db, "INSERT INTO game_character VALUES(1, 5000000)");
+    exec(db, "INSERT INTO ItemInfo VALUES"
+        + "(1,'Sword_A','" + grade + "','MAIN_WEAPON','true','" + itemLevel + "'),"
+        + "(2,'Sword_B','" + grade + "','MAIN_WEAPON','true','" + itemLevel + "'),"
+        + "(5,'Event_Bind_EnhanceStone','MIDDLE','','','18'),"
+        + "(6,'Event_Bind_GoldRune','LEGENDARY','','','49'),"
+        + "(7,'Event_Bind_ProtectScroll','RARE','','','40')");
+    exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
+        + "(10,1,0,0,7001,0,'Sword_A',1,'" + grade + "',100.0,1,0,0," + initialEnh + "),"
+        + "(11,1,1,1,7002,0,'Sword_B',2,'" + grade + "',100.0,1,0,0," + initialEnh + "),"
+        + "(14,1,4,4,7005,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,50,0,1,0),"
+        + "(15,1,5,5,7006,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,10,0,1,0),"
+        + "(16,1,6,6,7007,0,'Event_Bind_ProtectScroll',7,'RARE',0.0,10,0,1,0)");
+  }
+
+  private static void testPlus10BareVsLuckyConsistency(Path tempDir) throws Exception {
+    // 1a. Solo mode: +10 bare fail vs +10 lucky rune fail must BOTH keep +10 and advance pity to 1
+    Path soloPath = tempDir.resolve("solo-plus10.db");
+    try (Database soloDb = new Database(soloPath.toString(), SoloBalance.from(new Properties()))) {
+      seedMinimalDb(soloDb, 10, "LEGENDARY", 70);
+      var bare = new EnhanceService(soloDb, new FixedRng(9999))
+          .apply(1, 0, 0, 1, 4, EnhanceService.MATERIAL);
+      var rune = EnhanceSync.applyWithRunes(
+          soloDb, 1, 0, 1, false, 1, 4, EnhanceService.MATERIAL,
+          Map.of(5, 1), false, new FixedRng(9999), List.of());
+      check(!bare.improved() && !bare.downgraded() && bare.level() == 10 && bare.losses() == 1,
+          "solo +10 bare fail keeps +10 and pity=1");
+      check(!rune.attempt().improved() && !rune.downgraded() && rune.attempt().level() == 10
+          && rune.attempt().losses() == 1 && rune.bonusBps() == 2500,
+          "solo +10 lucky rune fail must match bare fail (no downgrade, pity=1)");
+      check(rune.attempt().forecast() != null && bare.forecast() != null,
+          "both solo +10 failures emit PRD forecast");
+    }
+
+    // 1b. Vanilla mode: +10 bare fail vs +10 lucky rune fail must BOTH downgrade to +9 with losses=0
+    Path vanPath = tempDir.resolve("vanilla-plus10.db");
+    try (Database vanDb = new Database(vanPath.toString(), SoloBalance.VANILLA)) {
+      seedMinimalDb(vanDb, 10, "LEGENDARY", 70);
+      var bare = new EnhanceService(vanDb, new FixedRng(9999))
+          .apply(1, 0, 0, 1, 4, EnhanceService.MATERIAL);
+      var rune = EnhanceSync.applyWithRunes(
+          vanDb, 1, 0, 1, false, 1, 4, EnhanceService.MATERIAL,
+          Map.of(5, 1), false, new FixedRng(9999), List.of());
+      check(!bare.improved() && bare.downgraded() && bare.level() == 9 && bare.losses() == 0,
+          "vanilla +10 bare fail downgrades to +9 with losses=0");
+      check(!rune.attempt().improved() && rune.downgraded() && rune.attempt().level() == 9
+          && rune.attempt().losses() == 0 && rune.bonusBps() == 2500,
+          "vanilla +10 lucky rune fail matches bare downgrade semantics");
+      check(rune.chanceBps() > 2000, "vanilla lucky rune chance strictly exceeds bare +10 rate (2000 bps)");
+    }
+    System.out.println("PASS [1/5]: +10 bare vs lucky rune consistency (solo & vanilla)");
+  }
+
+  private static void testProtectionFusePreventsDowngrade(Path tempDir) throws Exception {
+    for (boolean solo : new boolean[] {true, false}) {
+      Path dbPath = tempDir.resolve("protect-" + solo + ".db");
+      SoloBalance mode = solo ? SoloBalance.from(new Properties()) : SoloBalance.VANILLA;
+      try (Database db = new Database(dbPath.toString(), mode)) {
+        seedMinimalDb(db, 15, "LEGENDARY", 70);
+        var res = EnhanceSync.applyWithRunes(
+            db, 1, 0, 0, false, 1, 4, EnhanceService.MATERIAL,
+            Map.of(6, 1), true, new FixedRng(9999), List.of());
+        check(!res.attempt().improved() && res.protectedApplied() && !res.downgraded()
+            && res.attempt().level() == 15
+            && queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=10") == 15
+            && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=16") == 9,
+            "protection fuse must 100% prevent downgrade/destruction in solo=" + solo);
+      }
+    }
+    System.out.println("PASS [2/5]: protection fuse 100% prevents downgrade and destruction");
+  }
+
+  private static void testCrossTabSameSlotResolution(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("cross-tab.db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+      seedMinimalDb(db, 5, "RARE", 40);
+      // Add a second stone stack at SAME slot_index=4 in MATERIAL_TAB (tab=3)
+      // and a lucky rune at slot_index=8 in MATERIAL_TAB (tab=3).
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
+          + "(20,1,4,4,7020,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,7,0,3,0),"
+          + "(21,1,8,8,7021,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,4,0,3,0)");
+
+      var svc = new EnhanceService(db, new FixedRng(0));
+      var tab1Res = svc.apply(1, 0, 0, 1, 4, EnhanceService.MATERIAL);
+      check(tab1Res.materialTab() == 1
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14") == 49
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=20") == 7,
+          "explicit materialTab=1 consumes only CONSUME_TAB stone");
+
+      var tab3Res = svc.apply(1, 0, 0, 3, 4, EnhanceService.MATERIAL);
+      check(tab3Res.materialTab() == 3
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14") == 49
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=20") == 6,
+          "explicit materialTab=3 consumes only MATERIAL_TAB stone");
+
+      var runeTab3 = EnhanceSync.applyWithRunes(
+          db, 1, 0, 0, false, 3, 4, EnhanceService.MATERIAL,
+          Map.of(8, 1), false, new FixedRng(0), List.of());
+      check(runeTab3.attempt().materialTab() == 3
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14") == 49
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=20") == 5
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=21") == 3,
+          "rune enhance with materialTab=3 and MATERIAL_TAB rune consumes exact tab stacks");
+
+      boolean ambiguousRejected = false;
+      try {
+        svc.apply(1, 0, 0, -1, 4, EnhanceService.MATERIAL);
+      } catch (IllegalArgumentException expected) {
+        ambiguousRejected = true;
+      }
+      check(ambiguousRejected, "unspecified materialTab with duplicate slot stones across tabs must reject");
+    }
+    System.out.println("PASS [3/5]: cross-tab same-slot stone & MATERIAL_TAB rune resolution");
+  }
+
+  private static void seedOnlineDb(Database db, int initialEnh) throws Exception {
+    db.applySchema();
+    exec(db, "CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType INT, BaseStatusId TEXT)");
+    exec(db, "CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, MaxStackCount INT, MaxPossessionLimit INT, Grade TEXT, EquipInfo_MaxDurability REAL, EquipInfo_EquipPart TEXT, ItemLevel TEXT, EnhanceInfo_Enable TEXT, src_file TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, EquipInfo_BaseStatusId TEXT)");
+    exec(db, "CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, item_def_id TEXT, item_level INT, grade TEXT, attack_power REAL, src_file TEXT)");
+    exec(db, "CREATE TABLE IF NOT EXISTS weapon_display_config(equip_id INTEGER PRIMARY KEY, panel_attack_power REAL)");
+    exec(db, "CREATE TABLE IF NOT EXISTS equipment_level_status(level INT, status_key TEXT, factor REAL)");
+    exec(db, "CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INT, kind TEXT, status_key TEXT, value REAL)");
+    exec(db, "CREATE TABLE IF NOT EXISTS DefaultStatusData(row_id INTEGER PRIMARY KEY, Key TEXT, StatusType TEXT, Range TEXT)");
+    exec(db, "CREATE TABLE IF NOT EXISTS vip_effect_status(vip_step INT, step_level INT, status_key TEXT, status_value REAL)");
+    exec(db, "CREATE TABLE IF NOT EXISTS vip_level_rule(level INT PRIMARY KEY, tier INT, sub INT, min_point INT)");
+    exec(db, "CREATE TABLE IF NOT EXISTS account_vip(account_id INT PRIMARY KEY, vip_point INT, membership_expire INT)");
+    exec(db, "CREATE TABLE IF NOT EXISTS p4_selected_title(character_id INT, slot INT, oid INT)");
+    exec(db, "CREATE TABLE IF NOT EXISTS character_quest_title(character_id INT, oid INT, title_id TEXT)");
+    exec(db, "CREATE TABLE IF NOT EXISTS quest_title_definition(title_id TEXT PRIMARY KEY, definition_xml TEXT)");
+    exec(db, "CREATE TABLE IF NOT EXISTS p4_account_collection(account_id INT, category TEXT, collection_id TEXT)");
+    exec(db, "CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INT, status_key TEXT, value REAL)");
+    exec(db, "INSERT INTO equipment_level_status VALUES(70, 'AttackPower', 1.0)");
+    exec(db, "CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT PRIMARY KEY, value REAL)");
+    exec(db, "INSERT OR REPLACE INTO stage_combat_power_setting VALUES"
+        + "('percent',100.0),('primary_step',20.0),('primary_linear',0.0005),('primary_step_bonus',0.03),"
+        + "('attack_factor',1.0),('critical_BaseProbability',1.0),('critical_DeltaPerValueDiff',1.0),"
+        + "('critical_Min',0.0),('critical_Max',6.0)");
+    exec(db, "CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement(level INT PRIMARY KEY, required_rating REAL)");
+    exec(db, "INSERT OR REPLACE INTO stage_combat_power_critical_requirement VALUES(70, 2000.0)");
+    exec(db, "CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, enhance_level INT DEFAULT 0, option_choice TEXT, expire_time TEXT DEFAULT '')");
+    exec(db, "CREATE TABLE IF NOT EXISTS equipment_slot_map(slot TEXT PRIMARY KEY, equip_tab TEXT, tab_index INT, slot_index INT, enabled INT)");
+    exec(db, "CREATE TABLE IF NOT EXISTS character_equipment(character_id INT, slot TEXT, equip_id INT, instance_id INT, PRIMARY KEY(character_id, slot))");
+    exec(db, "INSERT OR REPLACE INTO ClassInfo VALUES(1,'WARRIOR',1,'AttackPower')");
+    exec(db, "INSERT OR REPLACE INTO equipment_slot_map VALUES('MAIN_WEAPON','BASIC',0,0,1)");
+    exec(db, "INSERT OR REPLACE INTO account(id, login, password_hash) VALUES(101, 'TestUser', 'hash')");
+    exec(db, "INSERT OR REPLACE INTO game_character(id, account_id, slot_index, name, class_id, level, gold) VALUES(1, 101, 0, 'HeroOne', 1, 70, 5000000)");
+    exec(db, "INSERT OR REPLACE INTO ItemInfo VALUES"
+        + "(1,'Sword_Online','EQUIPMENT_TAB',1,0,'LEGENDARY',100.0,'MAIN_WEAPON','70','true','','AttackPower','1000',''),"
+        + "(5,'Event_Bind_EnhanceStone','CONSUME_TAB',99,0,'MIDDLE',0.0,'','18','','','','',''),"
+        + "(6,'Event_Bind_GoldRune','CONSUME_TAB',99,0,'LEGENDARY',0.0,'','49','','','','','')");
+    exec(db, "INSERT OR REPLACE INTO item_detail VALUES(1,'Sword_Online',70,'LEGENDARY',1000.0,'')");
+    exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
+        + "(10,1,0,0,8001,0,'Sword_Online',1,'LEGENDARY',100.0,1,1,0," + initialEnh + "),"
+        + "(11,1,1,1,8002,0,'Sword_Online',1,'LEGENDARY',100.0,1,0,0," + initialEnh + "),"
+        + "(14,1,4,4,8005,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,20,0,1,0),"
+        + "(15,1,5,5,8006,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,5,0,3,0)");
+    exec(db, "INSERT OR REPLACE INTO character_equipment(character_id, slot, equip_id, instance_id) VALUES(1, 'MAIN_WEAPON', 1, 10)");
+  }
+
+  private static void testEquippedEnhancePushes4BE3(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("equipped-online.db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+      seedOnlineDb(db, 0);
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(dbPath, db)) {
+        Session session = onlineSession(ch);
+        // Bare enhance of equipped weapon (+0 -> +1 is 100% in solo mode)
+        byte[] bareWornReq = buildEnhancePacket(0, 0, Map.of(), 4, 1, 1, false, EnhanceService.MATERIAL);
+        check(EnhanceSync.handle(ctx, session, new Packet(OP_ENHANCE_REQ, bareWornReq)), "handle bare worn 0xE61E");
+        List<Packet> barePkts = drainPackets(ch);
+        check(hasOpcode(barePkts, OP_EQUIP_DELTA), "bare worn enhance must push 0x4BE3");
+        check(hasOpcode(barePkts, OP_ACTOR_STATUS), "0x4BE3 must trigger ActorEquipmentStatusSync 0x221A");
+        check(hasOpcode(barePkts, OP_ENHANCE_RES), "bare worn enhance must push 0x18AE");
+        check(hasOpcode(barePkts, OP_BAG_SLOT), "bare worn enhance must push 60812 for stone");
+        check(queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=10") == 1,
+            "equipped weapon upgraded from +0 to +1");
+
+        // Rune enhance of equipped weapon with MATERIAL_TAB rune
+        byte[] runeWornReq = buildEnhancePacket(0, 0, Map.of(5, 1), 4, 1, 1, false, EnhanceService.MATERIAL);
+        check(EnhanceSync.handle(ctx, session, new Packet(OP_ENHANCE_REQ, runeWornReq)), "handle rune worn 0xE61E");
+        List<Packet> runePkts = drainPackets(ch);
+        check(hasOpcode(runePkts, OP_EQUIP_DELTA), "rune worn enhance must push 0x4BE3");
+        check(hasOpcode(runePkts, OP_ENHANCE_RES), "rune worn enhance must push 0x18AE");
+        check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=15") == 4,
+            "MATERIAL_TAB rune consumed during worn rune enhance");
+        check(session.equipmentSnapshot() != null, "session equipment snapshot refreshed after 0x4BE3");
+      } finally {
+        ch.finishAndReleaseAll();
+      }
+    }
+    System.out.println("PASS [4/5]: equipped target bare & rune enhance push 0x4BE3 + 0x18AE");
+  }
+
+  private static void testVanillaModeNonSilent18AE(Path tempDir) throws Exception {
+    // Exact Enhance.lua fee formula verification
+    check(EnhanceService.vanillaEnhanceFee(70, "LEGENDARY", 0) == 10108, "Enhance.lua Lv70 LEGENDARY +0 == 10108");
+    check(EnhanceService.vanillaEnhanceFee(70, "LEGENDARY", 14) == 564835, "Enhance.lua Lv70 LEGENDARY +14 == 564835");
+    check(EnhanceService.vanillaEnhanceFee(40, "RARE", 10) == 42, "Enhance.lua Lv40 RARE +10 == 42");
+
+    Path dbPath = tempDir.resolve("vanilla-online.db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      seedOnlineDb(db, 0);
+      long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(dbPath, db)) {
+        Session session = onlineSession(ch);
+        // Enhance bag weapon (slot=1) at +0 -> +1 (100% vanilla rate)
+        byte[] req = buildEnhancePacket(0, 1, Map.of(), 4, 1, 0, false, EnhanceService.MATERIAL);
+        check(EnhanceSync.handle(ctx, session, new Packet(OP_ENHANCE_REQ, req)), "vanilla handle 0xE61E");
+        List<Packet> pkts = drainPackets(ch);
+        check(hasOpcode(pkts, OP_ENHANCE_RES), "vanilla mode must emit 0x18AE and never silently swallow");
+        check(hasOpcode(pkts, OP_BAG_SLOT), "vanilla mode must emit 60812 updates");
+        long goldAfter = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+        check(goldBefore - goldAfter == 10108,
+            "vanilla mode must deduct exact Enhance.lua fee (10108), got " + (goldBefore - goldAfter));
+        check(queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=11") == 1,
+            "vanilla mode +0 -> +1 upgraded");
+        check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14") == 19,
+            "vanilla mode consumed 1 enhance stone");
+      } finally {
+        ch.finishAndReleaseAll();
+      }
+    }
+    System.out.println("PASS [5/5]: vanilla mode Enhance.lua fee + non-silent 0x18AE response");
+  }
+
+  private static byte[] buildEnhancePacket(
+      int tab, int slot, Map<Integer, Integer> runes, int stoneSlot, int materialTab,
+      int targetScope, boolean protectFlag, String stoneId) {
+    var w = new PacketWriter()
+        .u32(tab)
+        .u32(slot)
+        .fieldTag("RuneIndexes")
+        .u16(52878)
+        .u32(runes.size());
+    for (var entry : runes.entrySet()) {
+      w.u32(entry.getKey()).u32(entry.getValue());
+    }
+    return w.u32(stoneSlot)
+        .u32(Integer.toUnsignedLong(materialTab))
+        .u32(Integer.toUnsignedLong(targetScope))
+        .u8(protectFlag ? 1 : 0)
+        .bytes(RoleListBuilder.wstr(stoneId))
+        .u8(0)
+        .toByteArray();
+  }
+
+  private static Session onlineSession(EmbeddedChannel ch) {
+    Session s = new Session("enhance-online", ch, Stage.GAME);
+    s.account("TestUser");
+    s.accountId(101L);
+    s.characterId(1);
+    s.playerSerial(501);
+    s.villageEntry(true);
+    s.combatPlayerHp(100.0);
+    return s;
+  }
+
+  private static boolean hasOpcode(List<Packet> packets, int opcode) {
+    return packets.stream().anyMatch(p -> p.opcode() == opcode);
+  }
+
+  private static GameContext openGameContext(Path dbFile, Database db) throws Exception {
+    String prevDb = System.getProperty("jfzr.db.path");
+    String prevRes = System.getProperty("jfzr.resource.root");
+    System.setProperty("jfzr.db.path", dbFile.toString());
+    System.setProperty("jfzr.resource.root", Path.of("resource-minimal").toAbsolutePath().toString());
+    try {
+      ServerConfig config = ServerConfig.load();
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      return ctor.newInstance(config, db);
+    } finally {
+      if (prevDb == null) {
+        System.clearProperty("jfzr.db.path");
+      } else {
+        System.setProperty("jfzr.db.path", prevDb);
+      }
+      if (prevRes == null) {
+        System.clearProperty("jfzr.resource.root");
+      } else {
+        System.setProperty("jfzr.resource.root", prevRes);
+      }
+    }
+  }
+
+  private static List<Packet> drainPackets(EmbeddedChannel ch) {
+    ch.runPendingTasks();
+    List<Packet> out = new ArrayList<>();
+    Object msg;
+    while ((msg = ch.readOutbound()) != null) {
+      if (msg instanceof ByteBuf buf) {
+        try {
+          byte[] raw = new byte[buf.readableBytes()];
+          buf.readBytes(raw);
+          int pos = 0;
+          while (pos + FrameCodec.HEADER_LEN <= raw.length) {
+            int len = (raw[pos] & 0xFF) | ((raw[pos + 1] & 0xFF) << 8);
+            int op = (raw[pos + 4] & 0xFF) | ((raw[pos + 5] & 0xFF) << 8);
+            byte[] body = Arrays.copyOfRange(raw, pos + FrameCodec.HEADER_LEN, pos + len);
+            out.add(new Packet(op, body));
+            pos += len;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    return out;
+  }
+}

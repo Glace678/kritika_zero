@@ -131,6 +131,8 @@ public final class CombatFeedbackSync {
     schedule(loop, active, publish, stopped, 100);
   }
 
+  private static final int MAX_CONSECUTIVE_FAILURES = 5;
+
   static void schedule(
       io.netty.util.concurrent.EventExecutor loop,
       java.util.function.BooleanSupplier active,
@@ -141,18 +143,15 @@ public final class CombatFeedbackSync {
         new java.util.concurrent.atomic.AtomicReference<
             io.netty.util.concurrent.ScheduledFuture<?>>();
     var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+    var consecutiveFailures = new java.util.concurrent.atomic.AtomicInteger();
     var task =
         loop.scheduleAtFixedRate(
             () -> {
-              if (active.getAsBoolean()) {
-                publish.run();
+              if (!active.getAsBoolean()) {
+                cancelScheduled(holder, cancelled);
                 return;
               }
-              cancelled.set(true);
-              var future = holder.get();
-              if (future != null) {
-                future.cancel(false);
-              }
+              runScheduledPublish(active, publish, holder, cancelled, consecutiveFailures);
             },
             0,
             millis,
@@ -168,6 +167,41 @@ public final class CombatFeedbackSync {
         });
     if (cancelled.get()) {
       task.cancel(false);
+    }
+  }
+
+  private static void runScheduledPublish(
+      java.util.function.BooleanSupplier active,
+      Runnable publish,
+      java.util.concurrent.atomic.AtomicReference<io.netty.util.concurrent.ScheduledFuture<?>>
+          holder,
+      java.util.concurrent.atomic.AtomicBoolean cancelled,
+      java.util.concurrent.atomic.AtomicInteger consecutiveFailures) {
+    try {
+      publish.run();
+      consecutiveFailures.set(0);
+    } catch (VirtualMachineError fatal) {
+      org.slf4j.LoggerFactory.getLogger(CombatFeedbackSync.class)
+          .error("Combat feedback fatal VM error", fatal);
+      throw fatal;
+    } catch (RuntimeException failure) {
+      int failures = consecutiveFailures.incrementAndGet();
+      org.slf4j.LoggerFactory.getLogger(CombatFeedbackSync.class)
+          .warn("Combat feedback flush failed (consecutive={})", failures, failure);
+      if (!active.getAsBoolean() || failures >= MAX_CONSECUTIVE_FAILURES) {
+        cancelScheduled(holder, cancelled);
+      }
+    }
+  }
+
+  private static void cancelScheduled(
+      java.util.concurrent.atomic.AtomicReference<io.netty.util.concurrent.ScheduledFuture<?>>
+          holder,
+      java.util.concurrent.atomic.AtomicBoolean cancelled) {
+    cancelled.set(true);
+    var future = holder.get();
+    if (future != null) {
+      future.cancel(false);
     }
   }
 }

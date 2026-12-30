@@ -54,9 +54,42 @@ final class HomesteadFishingCatalog {
           + "first_caught_at INTEGER NOT NULL,last_caught_at INTEGER NOT NULL,"
           + "PRIMARY KEY(owner,item_id))";
 
+  static final List<String> DEFAULT_BAIT_IDS =
+      List.of(
+          "Consume_Fishing_Bait_01",
+          "Consume_Fishing_Bait_02",
+          "Consume_Fishing_Bait_03",
+          "Consume_Fishing_Bait_04",
+          "Consume_Fishing_Bait_05",
+          "Consume_Event_Fishing_Bait_01");
+
+  private static final List<String> BAIT_INFO_RELATIVE_PATHS =
+      List.of("Common/Database/FishingInfo.xml");
+
   private static final Map<Path, List<FishLoot>> CACHE = new ConcurrentHashMap<>();
+  private static final Map<Path, List<String>> BAIT_CACHE = new ConcurrentHashMap<>();
 
   private HomesteadFishingCatalog() {}
+
+  static List<String> defaultBaitOrder(String root) {
+    if (root == null || root.isBlank()) {
+      return DEFAULT_BAIT_IDS;
+    }
+    Path key = Path.of(root).toAbsolutePath().normalize();
+    return BAIT_CACHE.computeIfAbsent(key, HomesteadFishingCatalog::loadBaitOrderOrDefault);
+  }
+
+  static boolean isValidBaitItem(String root, String itemId) {
+    if (itemId == null || itemId.isBlank()) {
+      return false;
+    }
+    String trimmed = itemId.trim();
+    if (defaultBaitOrder(root).contains(trimmed)) {
+      return true;
+    }
+    String lower = trimmed.toLowerCase(Locale.ROOT);
+    return lower.contains("bait") && !lower.startsWith("equip_");
+  }
 
   static List<FishLoot> lootTable(String root) {
     if (root == null || root.isBlank()) {
@@ -206,8 +239,43 @@ final class HomesteadFishingCatalog {
     }
   }
 
-  private static Path resolveDropRuleFile(Path root) {
-    for (String relativePath : DROP_RULE_RELATIVE_PATHS) {
+  private static List<String> loadBaitOrderOrDefault(Path root) {
+    Path file = resolveRelativeFile(root, BAIT_INFO_RELATIVE_PATHS);
+    if (file == null) {
+      return DEFAULT_BAIT_IDS;
+    }
+    try {
+      List<String> parsed = parseBaitIdsXml(file);
+      if (parsed.isEmpty()) {
+        return DEFAULT_BAIT_IDS;
+      }
+      java.util.LinkedHashSet<String> merged = new java.util.LinkedHashSet<>(parsed);
+      merged.addAll(DEFAULT_BAIT_IDS);
+      return List.copyOf(merged);
+    } catch (Exception ex) {
+      throw new IllegalArgumentException("Invalid fishing info: " + file, ex);
+    }
+  }
+
+  private static List<String> parseBaitIdsXml(Path file) throws Exception {
+    Document doc = parseDocument(file);
+    if (doc == null) {
+      return List.of();
+    }
+    NodeList items = doc.getElementsByTagName("item");
+    java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();
+    for (int i = 0; i < items.getLength(); i++) {
+      Element el = (Element) items.item(i);
+      String baitId = firstValue(el, "BaitItemId", "BaitId");
+      if (!baitId.isBlank()) {
+        out.add(baitId);
+      }
+    }
+    return List.copyOf(out);
+  }
+
+  private static Path resolveRelativeFile(Path root, List<String> relativePaths) {
+    for (String relativePath : relativePaths) {
       Path candidate = root.resolve(relativePath);
       if (Files.isRegularFile(candidate)) {
         return candidate;
@@ -216,7 +284,11 @@ final class HomesteadFishingCatalog {
     return null;
   }
 
-  private static List<FishLoot> parseXml(Path file) throws Exception {
+  private static Path resolveDropRuleFile(Path root) {
+    return resolveRelativeFile(root, DROP_RULE_RELATIVE_PATHS);
+  }
+
+  private static Document parseDocument(Path file) throws Exception {
     DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
     factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
     factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
@@ -229,10 +301,18 @@ final class HomesteadFishingCatalog {
     String text = new String(bytes, charset);
     int xmlStart = text.indexOf('<');
     if (xmlStart < 0) {
+      return null;
+    }
+    return factory
+        .newDocumentBuilder()
+        .parse(new InputSource(new java.io.StringReader(text.substring(xmlStart))));
+  }
+
+  private static List<FishLoot> parseXml(Path file) throws Exception {
+    Document doc = parseDocument(file);
+    if (doc == null) {
       return List.of();
     }
-    Document doc =
-        factory.newDocumentBuilder().parse(new InputSource(new java.io.StringReader(text.substring(xmlStart))));
     NodeList items = doc.getElementsByTagName("item");
     List<FishLoot> out = new ArrayList<>();
     for (int i = 0; i < items.getLength(); i++) {

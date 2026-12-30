@@ -25,7 +25,10 @@ import org.slf4j.LoggerFactory;
 public final class TradeTransactionService {
   private static final Logger log = LoggerFactory.getLogger(TradeTransactionService.class);
   public static final String CONFIRM_COOLDOWN_MS_PROP = "jfzr.trade.confirmCooldownMs";
+  public static final String ALLOW_LEGACY_ZERO_BYTE_CONFIRM_PROP =
+      "jfzr.trade.allowLegacyZeroByteConfirm";
   public static final long DEFAULT_CONFIRM_COOLDOWN_MS = 3000L;
+  public static final long MIN_CONFIRM_COOLDOWN_MS = 1000L;
   private static final int DIA_FEE_DIVISOR = 20;
   public static final long DEFAULT_PENDING_TTL_SEC = 60L;
   public static final long DEFAULT_OPEN_TTL_SEC = 300L;
@@ -58,13 +61,17 @@ public final class TradeTransactionService {
     return clock.millis();
   }
 
+  public static boolean allowLegacyZeroByteConfirm() {
+    return "true".equals(System.getProperty(ALLOW_LEGACY_ZERO_BYTE_CONFIRM_PROP));
+  }
+
   private static long resolveConfirmCooldownMs() {
     String raw = System.getProperty(CONFIRM_COOLDOWN_MS_PROP);
     if (raw == null || raw.isBlank()) {
       return DEFAULT_CONFIRM_COOLDOWN_MS;
     }
     try {
-      return Math.max(0L, Long.parseLong(raw.trim()));
+      return Math.max(MIN_CONFIRM_COOLDOWN_MS, Long.parseLong(raw.trim()));
     } catch (NumberFormatException ignored) {
       return DEFAULT_CONFIRM_COOLDOWN_MS;
     }
@@ -147,7 +154,7 @@ public final class TradeTransactionService {
           long now = nowMillis() / 1000L;
           expireStalePendingInTx(connection, now - pendingTtlSec());
           requireNoActiveTrade(connection, initiatorId);
-          requireTargetAvailable(connection, safeTarget);
+          requireTargetAvailable(connection, initiatorId, safeTarget);
           String tradeId = "tr-" + initiatorId + "-" + UUID.randomUUID();
           EconomyTransaction.change(
               connection,
@@ -165,20 +172,30 @@ public final class TradeTransactionService {
     }
   }
 
-  private static void requireTargetAvailable(Connection conn, String safeTarget)
+  private static void requireTargetAvailable(Connection conn, long initiatorId, String safeTarget)
       throws SQLException {
+    long targetId = resolveActiveTargetId(conn, safeTarget);
+    if (targetId == initiatorId) {
+      throw new IllegalArgumentException("Cannot initiate trade with self");
+    }
     String pendingSql =
         "SELECT trade_id FROM trade_sessions WHERE target_name=? AND status='PENDING' LIMIT 1";
     if (!queryStringColumn(conn, pendingSql, safeTarget).isEmpty()) {
       throw new IllegalArgumentException("Target already has pending trade invite: " + safeTarget);
     }
+    requireNoActiveTrade(conn, targetId);
+  }
+
+  private static long resolveActiveTargetId(Connection conn, String safeTarget)
+      throws SQLException {
     String targetSql = "SELECT id FROM game_character WHERE name=? AND delete_at IS NULL LIMIT 1";
     try (PreparedStatement stmt = conn.prepareStatement(targetSql)) {
       stmt.setString(1, safeTarget);
       try (ResultSet rows = stmt.executeQuery()) {
-        if (rows.next()) {
-          requireNoActiveTrade(conn, rows.getLong(1));
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Inactive or unknown target character: " + safeTarget);
         }
+        return rows.getLong(1);
       }
     }
   }
@@ -347,6 +364,9 @@ public final class TradeTransactionService {
   }
 
   public TradeSession firstConfirm(long actorId, String tradeId) throws Exception {
+    if (!allowLegacyZeroByteConfirm()) {
+      throw new IllegalArgumentException("Expected trade version is required");
+    }
     return firstConfirmInternal(actorId, tradeId, null);
   }
 
@@ -363,6 +383,7 @@ public final class TradeTransactionService {
     if (actorId <= 0L || tradeId == null || tradeId.isBlank()) {
       throw new IllegalArgumentException("Invalid first confirmation");
     }
+    boolean legacyUnversioned = expectedVersion == null;
     return TradeModels.runImmediate(
         db,
         connection -> {
@@ -372,20 +393,28 @@ public final class TradeTransactionService {
             throw new IllegalArgumentException("Trade is not open for confirmation");
           }
           long nowMs = nowMillis();
-          requireCooldownElapsed(session, nowMs);
-          int updated =
-              updateFirstConfirm(connection, actorId, tradeId, nowMs / 1000L, expectedVersion);
+          requireCooldownElapsed(session, nowMs, legacyUnversioned);
+          int updated = legacyUnversioned
+              ? updateFirstConfirmLegacyUnversioned(connection, actorId, tradeId, nowMs / 1000L)
+              : updateFirstConfirm(connection, actorId, tradeId, nowMs / 1000L, expectedVersion);
           if (updated != 1) {
             throw new IllegalStateException(
-                expectedVersion != null
-                    ? "Trade version mismatch"
-                    : "Trade confirmation raced concurrently");
+                legacyUnversioned
+                    ? "Trade confirmation raced concurrently"
+                    : "Trade version mismatch");
+          }
+          if (legacyUnversioned) {
+            log.warn("[trade] legacy unversioned confirm used: tradeId={} actorId={}",
+                tradeId, actorId);
           }
           return loadSession(connection, tradeId);
         });
   }
 
   public SettlementResult secondConfirmAndSettle(long actorId, String tradeId) throws Exception {
+    if (!allowLegacyZeroByteConfirm()) {
+      throw new IllegalArgumentException("Expected trade version is required");
+    }
     return secondConfirmInternal(actorId, tradeId, null);
   }
 
@@ -402,6 +431,7 @@ public final class TradeTransactionService {
     if (actorId <= 0L || tradeId == null || tradeId.isBlank()) {
       throw new IllegalArgumentException("Invalid final confirmation");
     }
+    boolean legacyUnversioned = expectedVersion == null;
     return TradeModels.runImmediate(
         db,
         connection -> {
@@ -413,21 +443,29 @@ public final class TradeTransactionService {
             throw new IllegalArgumentException("Trade requires counterparty confirmation");
           }
           long nowMs = nowMillis();
-          requireCooldownElapsed(session, nowMs);
-          int claimed =
-              updateSecondConfirm(connection, actorId, tradeId, nowMs / 1000L, expectedVersion);
+          requireCooldownElapsed(session, nowMs, legacyUnversioned);
+          int claimed = legacyUnversioned
+              ? updateSecondConfirmLegacyUnversioned(connection, actorId, tradeId, nowMs / 1000L)
+              : updateSecondConfirm(connection, actorId, tradeId, nowMs / 1000L, expectedVersion);
           if (claimed != 1) {
             throw new IllegalStateException(
-                expectedVersion != null
-                    ? "Trade version mismatch"
-                    : "Trade settlement already claimed");
+                legacyUnversioned
+                    ? "Trade settlement already claimed"
+                    : "Trade version mismatch");
+          }
+          if (legacyUnversioned) {
+            log.warn("[trade] legacy unversioned confirm used: tradeId={} actorId={}",
+                tradeId, actorId);
           }
           return TradeSettlement.commit(connection, session);
         });
   }
 
-  private void requireCooldownElapsed(TradeSession session, long nowMs) {
-    long cooldownMs = confirmCooldownMs();
+  private void requireCooldownElapsed(
+      TradeSession session, long nowMs, boolean legacyUnversioned) {
+    long cooldownMs = legacyUnversioned
+        ? Math.max(confirmCooldownMs(), DEFAULT_CONFIRM_COOLDOWN_MS)
+        : confirmCooldownMs();
     if (cooldownMs <= 0L || session.offerUpdatedMs() <= 0L) {
       return;
     }
@@ -444,7 +482,7 @@ public final class TradeTransactionService {
         db,
         connection -> {
           ensureSchema(connection);
-          TradeSession session = requireParticipant(connection, actorId, tradeId);
+          TradeSession session = requireCancelParticipant(connection, actorId, tradeId);
           if ("COMMITTED".equals(session.status()) || "ROLLED_BACK".equals(session.status())) {
             throw new IllegalArgumentException("Trade already finalized");
           }
@@ -595,7 +633,23 @@ public final class TradeTransactionService {
     String sql = "SELECT trade_id FROM trade_sessions WHERE (initiator_id=? OR partner_id=?) "
         + "AND status IN ('PENDING','OPEN','FIRST_CONFIRMED') LIMIT 1";
     List<String> ids = queryStringColumn(conn, sql, characterId, characterId);
-    return ids.isEmpty() ? null : ids.getFirst();
+    if (!ids.isEmpty()) {
+      return ids.getFirst();
+    }
+    return findPendingInviteIdForCharacter(conn, characterId);
+  }
+
+  private static String findPendingInviteIdForCharacter(Connection conn, long characterId)
+      throws SQLException {
+    String nameSql = "SELECT name FROM game_character WHERE id=? AND delete_at IS NULL LIMIT 1";
+    List<String> names = queryStringColumn(conn, nameSql, characterId);
+    if (names.isEmpty() || names.getFirst() == null || names.getFirst().isBlank()) {
+      return null;
+    }
+    String pendingSql = "SELECT trade_id FROM trade_sessions WHERE target_name=? "
+        + "AND status='PENDING' ORDER BY created_at DESC LIMIT 1";
+    List<String> pending = queryStringColumn(conn, pendingSql, names.getFirst().trim());
+    return pending.isEmpty() ? null : pending.getFirst();
   }
 
   public List<EscrowedItem> listEscrowedItems(String tradeId) throws Exception {

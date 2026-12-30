@@ -105,28 +105,18 @@ final class GmCommunityOperations {
         actor);
   }
 
-  private record MuteOutcome(long auditId, long until) {}
+  private record MuteResult(long auditId, long charId, long until, boolean denied) {}
 
-  private static long readMuteUntil(Connection connection, long charId) throws SQLException {
-    try (var statement =
-            prepare(
-                connection,
-                "SELECT mute_until FROM p9_character_mutes WHERE character_id=?",
-                charId);
-        var rs = statement.executeQuery()) {
-      return rs.next() ? rs.getLong(1) : 0L;
+  private static long loadMuteUntil(Connection connection, long charId) throws SQLException {
+    var existing =
+        rows(
+            connection,
+            "SELECT mute_until FROM p9_character_mutes WHERE character_id=?",
+            charId);
+    if (existing.isEmpty()) {
+      return 0L;
     }
-  }
-
-  private void applyMuteCache(long charId, MuteOutcome committed) {
-    if (committed.auditId() < 0L) {
-      return;
-    }
-    if (committed.until() == 0L) {
-      services.tuning().mutes.remove(charId);
-    } else {
-      services.tuning().mutes.put(charId, committed.until());
-    }
+    return ((Number) existing.getFirst().get("mute_until")).longValue();
   }
 
   Map<String, Object> muteCharacter(AdminAuth.Login user, Map<String, String> args)
@@ -134,12 +124,12 @@ final class GmCommunityOperations {
     long charId = number(args, "id", 1, Integer.MAX_VALUE);
     long seconds = number(args, "seconds", 0, 86400 * 30);
 
-    MuteOutcome outcome =
+    MuteResult result =
         services.sql().write(
             true,
             connection -> {
               GmDataOperations.ensureSchema(connection);
-              long prev = readMuteUntil(connection, charId);
+              long prev = loadMuteUntil(connection, charId);
               if (user.role() != AdminAuth.Role.SUPER_ADMIN
                   && GmEnforcementGuards.isProtectedCharacter(
                       connection, services.sessions(), charId)) {
@@ -151,7 +141,7 @@ final class GmCommunityOperations {
                     Map.of("mute_until", prev),
                     Map.of("denied", true, "reason", "protected_super_admin_target"),
                     null);
-                return new MuteOutcome(-1L, 0L);
+                return new MuteResult(-1L, charId, prev, true);
               }
               long nowTs = now();
               long until = seconds == 0 ? 0L : nowTs + seconds;
@@ -165,10 +155,14 @@ final class GmCommunityOperations {
                       Map.of("mute_until", prev),
                       Map.of("mute_until", until),
                       null);
-              return new MuteOutcome(auditId, until);
+              return new MuteResult(auditId, charId, until, false);
             },
-            committed -> applyMuteCache(charId, committed));
-    if (outcome.auditId() < 0) {
+            res -> {
+              if (!res.denied()) {
+                services.tuning().applyMute(res.charId(), res.until());
+              }
+            });
+    if (result.denied()) {
       throw new AdminAuth.Denied(403);
     }
     return Map.of(
@@ -177,11 +171,11 @@ final class GmCommunityOperations {
         "action",
         "mute",
         "characterId",
-        charId,
+        result.charId(),
         "muteUntil",
-        outcome.until(),
+        result.until(),
         "auditId",
-        outcome.auditId());
+        result.auditId());
   }
 
   static Packet buildNoticePacket(String actor, String message) {
@@ -304,7 +298,11 @@ final class GmCommunityOperations {
         auditId);
   }
 
-  private record ReloadResult(Map<String, Double> snapshot, int loadedCount, long auditId) {}
+  private record ReloadResult(
+      Map<String, Double> snapshot,
+      Map<Long, Long> activeMutes,
+      int loadedCount,
+      long auditId) {}
 
   Map<String, Object> handleGmReload(AdminAuth.Login login) throws Exception {
     ReloadResult result =
@@ -313,6 +311,7 @@ final class GmCommunityOperations {
             conn -> {
               GmDataOperations.ensureSchema(conn);
               GmDataOperations.LoadedConfig loaded = loadReloadSnapshot(conn);
+              Map<Long, Long> activeMutes = GmDataOperations.loadActiveMutes(conn);
               long auditId =
                   services.audit().append(
                       conn,
@@ -322,9 +321,13 @@ final class GmCommunityOperations {
                       Map.of(),
                       Map.of("reloaded", loaded.loadedCount()),
                       null);
-              return new ReloadResult(loaded.snapshot(), loaded.loadedCount(), auditId);
+              return new ReloadResult(
+                  loaded.snapshot(), activeMutes, loaded.loadedCount(), auditId);
             },
-            reloaded -> services.tuning().replaceSnapshot(reloaded.snapshot()));
+            reloaded -> {
+              services.tuning().replaceSnapshot(reloaded.snapshot());
+              services.tuning().replaceMutes(reloaded.activeMutes());
+            });
     return Map.of(
         "ok",
         true,
