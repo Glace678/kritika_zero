@@ -1150,6 +1150,7 @@ public final class PhaseCMultiplayerRegression {
     testPartyInviteLifecycleTtlAndGating();
     testPartyDungeonRuntimeSyncAndConcurrency();
     testPartyBoundaryDefectFixes();
+    testPartyEntryReconnectAndDropGuards();
   }
 
   private static void testPartyCharacterUnbindAndSessionGuards() {
@@ -3971,5 +3972,190 @@ public final class PhaseCMultiplayerRegression {
     int pageCount = (int) lr.u32();
     check(pageCount == 1 && pFull.party().members().size() == 1 && pRunning.status() == PartyModels.Status.OK,
         "defect7 filtered 0xC01A returned exactly 1 matching party, got " + pageCount);
+  }
+
+  private static void testPartyEntryReconnectAndDropGuards() {
+    testCrossStageAndInDungeonEntryGuards();
+    testReconnectKeepAliveRefreshesMemberAndEvictsFromRun();
+    testOutsiderKillerAndCompletedRunDropGuards();
+    testRevokedAndNullChannelBroadcastFiltering();
+  }
+
+  private static void testCrossStageAndInDungeonEntryGuards() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    PartyRuntimeService parties =
+        new PartyRuntimeService(sessions, new RoomInviteLobbyService(), st -> true, (peer, pkt) ->
+            rxOps.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice = makeSession(sessions, 1, "Alice", "Town_Alpha", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "Dungeon_FarAway", "S1", 5f, 0f);
+    int partySerial = parties.createParty(alice, "CrossStage", "Town_Alpha", 101, "Dungeon_Stage1",
+        1, 4, "", false).party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    rxOps.values().forEach(List::clear);
+
+    var crossStart = parties.startEnterWaiting(alice, 1);
+    check(crossStart.status() == PartyModels.Status.INVALID_STATE && crossStart.code() == 9
+        && "STAGE_MISMATCH".equals(crossStart.message()),
+        "cross-stage startEnterWaiting rejected with STAGE_MISMATCH, got " + crossStart);
+    check(!parties.getPartyInfo(partySerial).enterWaiting()
+        && parties.dungeonSync().snapshot(partySerial) == null
+        && rxOps.values().stream().allMatch(List::isEmpty),
+        "cross-stage startEnterWaiting does not enter waiting, start run, or broadcast");
+
+    bob.currentStage("Town_Alpha");
+    bob.dungeonRunId("other-active-run");
+    var inRunStart = parties.startEnterWaiting(alice, 1);
+    check(inRunStart.status() == PartyModels.Status.INVALID_STATE
+        && "STAGE_MISMATCH".equals(inRunStart.message()),
+        "member with active dungeonRunId rejected by startEnterWaiting");
+    bob.dungeonRunId(null);
+
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.NOT_READY,
+        "same-stage town startEnterWaiting enters waiting");
+    rxOps.values().forEach(List::clear);
+    bob.currentStage("Dungeon_FarAway");
+    var remoteReady = parties.setReady(bob, true);
+    check(remoteReady.status() == PartyModels.Status.INVALID_STATE && remoteReady.code() == 9
+        && "STAGE_MISMATCH".equals(remoteReady.message()),
+        "remote member setReady(true) during enterWaiting rejected with STAGE_MISMATCH");
+    check(!findMemberSnap(parties.getPartyInfo(partySerial), 2).ready()
+        && rxOps.values().stream().allMatch(List::isEmpty),
+        "rejected remote setReady does not mutate ready or broadcast");
+
+    // 3-member drift: Bob moves away after marking ready, Carol readies -> completion cancelled.
+    var f = makeThreeMemberParty();
+    f.parties().setReady(f.alice(), true);
+    f.parties().setReady(f.bob(), true);
+    check(f.parties().startEnterWaiting(f.alice(), 1).status() == PartyModels.Status.NOT_READY,
+        "3-member waiting started");
+    f.rxOps().values().forEach(List::clear);
+    f.bob().currentStage("Dungeon_FarAway");
+    f.parties().setReady(f.carol(), true);
+    check(f.parties().dungeonSync().snapshot(f.partySerial()) == null,
+        "mid-waiting stage drift prevents dungeon run registration");
+    checkWaitingReset(f.parties(), f.partySerial(), "mid-waiting stage drift");
+    check(cancelWaitingNotices(f.rxOps(), 1) == 1,
+        "mid-waiting stage drift broadcasts 0x79B2 cancel waiting");
+  }
+
+  private static void testReconnectKeepAliveRefreshesMemberAndEvictsFromRun() {
+    SessionManager sessions = new SessionManager();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true, (peer, pkt) -> {});
+    Session alice = makeSession(sessions, 1, "Alice", "Town_Alpha", "S1", 0f, 0f);
+    Session bobOld = makeSession(sessions, 2, "Bob", "Town_Alpha", "S1", 5f, 0f);
+    int partySerial = parties.createParty(alice, "ReconRun", "Town_Alpha", 101, "Dungeon_Stage1",
+        1, 4, "", false).party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bobOld, 0);
+    parties.setLootRule(alice, LootRule.ROUND_ROBIN);
+    parties.setReady(alice, true);
+    parties.setReady(bobOld, true);
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.OK,
+        "reconnect test run started");
+
+    PartyDungeonSync ds = parties.dungeonSync();
+    var run = ds.snapshot(partySerial);
+    check(run != null && run.memberVitals().containsKey(2), "Bob initially in active run");
+    alice.currentStage("Dungeon_Stage1");
+    alice.dungeonRunId(run.runId());
+    bobOld.currentStage("Dungeon_Stage1");
+    bobOld.dungeonRunId(run.runId());
+
+    Session bobNew = makeSession(sessions, 2, "Bob", "Town_Alpha", "S1", 0f, 0f);
+    bobNew.playerSerial(9999);
+    bobOld.revoke();
+    parties.onDisconnect(bobOld);
+
+    var snapAfter = parties.getPartyInfo(partySerial);
+    check(snapAfter != null && parties.memberIdsOf(1).equals(Set.of(1, 2)),
+        "Bob kept in party on reconnect");
+    var bobSnap = findMemberSnap(snapAfter, 2);
+    check(bobSnap.actorSerial() == 9999 && "Town_Alpha".equals(bobSnap.villageId())
+        && !bobSnap.ready() && !bobSnap.inWarpGate(),
+        "reconnected Bob actorSerial/villageId refreshed and ready/warp reset");
+    check(!ds.snapshot(partySerial).memberVitals().containsKey(2),
+        "reconnected town Bob evicted from active dungeon run");
+    check(ds.assignDrop(partySerial, "recon-bob-kill", "Ring", 1, 2) == null,
+        "evicted Bob cannot trigger assignDrop");
+    var d1 = ds.assignDrop(partySerial, "recon-a1", "Gem1", 1, 1);
+    var d2 = ds.assignDrop(partySerial, "recon-a2", "Gem2", 1, 1);
+    check(d1 != null && d1.ownerCharId() == 1 && d2 != null && d2.ownerCharId() == 1,
+        "only remaining dungeon member Alice receives drops after Bob reconnects to town");
+  }
+
+  private static void testOutsiderKillerAndCompletedRunDropGuards() {
+    var f = makeThreeMemberParty();
+    f.parties().setLootRule(f.alice(), LootRule.ROUND_ROBIN);
+    f.parties().setReady(f.alice(), true);
+    f.parties().setReady(f.bob(), true);
+    f.parties().setReady(f.carol(), true);
+    check(f.parties().startEnterWaiting(f.alice(), 1).status() == PartyModels.Status.OK,
+        "drop guard run started");
+    PartyDungeonSync ds = f.parties().dungeonSync();
+    AtomicInteger dropCallbacks = new AtomicInteger();
+    ds.setListener(new PartyDungeonSync.DungeonEventListener() {
+      @Override public void onDropAssigned(
+          PartyDungeonSync.RunSnapshot run, PartyDungeonSync.DropAssignment drop) {
+        dropCallbacks.incrementAndGet();
+      }
+    });
+
+    check(ds.assignDrop(f.partySerial(), "outsider-1", "Relic", 1, 999) == null,
+        "outsider killerCharId=999 rejected by assignDrop");
+    check(dropCallbacks.get() == 0 && ds.snapshot(f.partySerial()).drops().isEmpty(),
+        "outsider killer did not record drop or fire onDropAssigned");
+
+    var valid = ds.assignDrop(f.partySerial(), "valid-1", "Sword", 1, 1);
+    var dup = ds.assignDrop(f.partySerial(), "valid-1", "Sword", 1, 999);
+    check(valid != null && valid.ownerCharId() == 1 && dup != null && dup.equals(valid)
+        && dropCallbacks.get() == 1, "active run valid drop and idempotent lookup preserved");
+
+    check(ds.completeRun(f.partySerial()).completed(), "run completed");
+    check(f.parties().kick(f.alice(), "Bob").status() == PartyModels.Status.OK, "Bob kicked");
+    check(ds.assignDrop(f.partySerial(), "post-complete-1", "Crown", 1, 1) == null,
+        "completed run rejects new drop from remaining leader");
+    check(ds.assignDrop(f.partySerial(), "post-complete-2", "Crown", 1, 2) == null,
+        "completed run rejects new drop from kicked Bob");
+    check(dropCallbacks.get() == 1 && ds.snapshot(f.partySerial()).drops().size() == 1,
+        "completed run neither records new drops nor fires onDropAssigned");
+  }
+
+  private static void testRevokedAndNullChannelBroadcastFiltering() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    BiConsumer<Session, Packet> sink = (peer, pkt) ->
+        rxOps.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode());
+    PartyRuntimeService parties =
+        new PartyRuntimeService(sessions, new RoomInviteLobbyService(), st -> true, sink);
+    Session alice = makeSession(sessions, 1, "Alice", "Town_Alpha", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "Town_Alpha", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 3, "Carol", "Town_Alpha", "S1", 8f, 0f);
+    int partySerial = parties.createParty(alice, "BcastFilter", "Town_Alpha", 101, "Town_Alpha",
+        1, 4, "", false).party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    parties.invite(alice, "Carol");
+    parties.respondInvite(carol, 0);
+
+    Session nullChanDave = new Session("s-null-4", null, Stage.GAME);
+    nullChanDave.account("Dave");
+    nullChanDave.characterId(4);
+    sessions.add(nullChanDave);
+
+    bob.revoke();
+    rxOps.values().forEach(List::clear);
+    var pSnap = parties.getPartyInfo(partySerial);
+    PartyDungeonSync ds = parties.dungeonSync();
+    check(ds.broadcastMemberPosition(sessions, pSnap, alice, 1f, 2f, 3f, sink) == 1,
+        "broadcastMemberPosition skips revoked Bob and null-channel peer");
+    check(ds.broadcastMemberVillage(sessions, pSnap, alice, "Town_Alpha", sink) == 1,
+        "broadcastMemberVillage skips revoked Bob and null-channel peer");
+    check(!rxOps.containsKey(2) || rxOps.get(2).isEmpty(), "revoked Bob received no sync frames");
+    check(rxOps.get(3).contains(PartyModels.OP_S2C_MEMBER_SYNC_POSITION)
+        && rxOps.get(3).contains(PartyModels.OP_S2C_MEMBER_CHANGE_VILLAGE),
+        "active Carol received both sync frames");
   }
 }

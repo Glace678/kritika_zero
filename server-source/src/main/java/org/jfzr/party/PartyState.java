@@ -32,7 +32,7 @@ import org.jfzr.world.stage.StageReferences;
 final class PartyState {
   static final class MutableMember {
     final int charId;
-    final int actorSerial;
+    int actorSerial;
     String name;
     int classType;
     int level;
@@ -82,6 +82,14 @@ final class PartyState {
       if (village != null) {
         this.villageId = village;
       }
+    }
+
+    void syncFromSession(Session session) {
+      if (session == null) {
+        return;
+      }
+      this.actorSerial = session.playerSerial();
+      this.villageId = session.currentStage() == null ? "" : session.currentStage();
     }
 
     MemberSnapshot snapshot() {
@@ -443,16 +451,20 @@ final class PartyState {
         && !session.isRevoked();
   }
 
-  boolean hasOtherActiveSessionForChar(Session excluded, int charId) {
+  Session findOtherActiveSessionForChar(Session excluded, int charId) {
     if (charId <= 0) {
-      return false;
+      return null;
     }
     for (Session other : sessions.byStage(Stage.GAME)) {
       if (other != excluded && other.characterId() == charId && isActiveGameSession(other)) {
-        return true;
+        return other;
       }
     }
-    return false;
+    return null;
+  }
+
+  boolean hasOtherActiveSessionForChar(Session excluded, int charId) {
+    return findOtherActiveSessionForChar(excluded, charId) != null;
   }
 
   Session findSessionByName(String name) {
