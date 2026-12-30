@@ -233,6 +233,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         displaced.revoke();
         cleanEvictedSharedState(displaced);
       }
+      this.ctx.loginFrames().revokeSwitchTickets(account);
     }
     for (Session oldSession : evicted) {
       log.info(
@@ -692,9 +693,12 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       return;
     }
     synchronized (accountLock(account)) {
-      this.activeGameSessions.remove(account, session);
+      boolean removedActive = this.activeGameSessions.remove(account, session);
       boolean owned = this.ctx.sessions().releaseAccountOwnership(session);
       boolean shouldCleanSharedState = owned && session.tryMarkSharedStateCleaned();
+      if ((removedActive || owned) && !session.switchPending()) {
+        this.ctx.loginFrames().revokeSwitchTickets(account);
+      }
       if (shouldCleanSharedState) {
         cleanupOnlineModesOnDisconnect(session);
       }

@@ -10,11 +10,13 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -31,14 +33,17 @@ import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.feature.P12EventSessionService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.game.GameContext;
+import org.jfzr.game.SessionSelectionSync;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.net.ConnectionHandler;
 import org.jfzr.party.PartyRuntimeService;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.session.AccountRegistry;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -416,6 +421,170 @@ public final class P12SessionSecurityAndLogoffRegression {
     }
   }
 
+  private static byte[] extractSwitchBody(Packet allowPacket) {
+    PacketReader reader = new PacketReader(allowPacket.body());
+    reader.u32(); // result
+    String channelId = readWideString(reader);
+    String accountId = readWideString(reader);
+    String sessionKey = readWideString(reader);
+    PacketWriter writer = new PacketWriter();
+    writeWideString(writer, channelId);
+    writeWideString(writer, accountId);
+    writeWideString(writer, sessionKey);
+    return writer.toByteArray();
+  }
+
+  private static String readWideString(PacketReader reader) {
+    int count = reader.u16();
+    byte[] raw = reader.bytes(count * 2);
+    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+  }
+
+  private static void writeWideString(PacketWriter writer, String text) {
+    byte[] utf16 = text.getBytes(StandardCharsets.UTF_16LE);
+    writer.u16(text.length() + 1);
+    writer.bytes(utf16);
+    writer.u16(0);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void testAccountRegistryRevokeByAccount() throws Exception {
+    AtomicLong fakeNanos = new AtomicLong(1_000_000_000L);
+    AccountRegistry registry = new AccountRegistry(Duration.ofMinutes(2), 16, fakeNanos::get);
+    Field outstandingField = AccountRegistry.class.getDeclaredField("outstanding");
+    outstandingField.setAccessible(true);
+    Map<String, Integer> outstanding = (Map<String, Integer>) outstandingField.get(registry);
+
+    String aliceToken = registry.issue("local-game", "alice");
+    String bobToken = registry.issue("local-game", "bob");
+    check(outstanding.getOrDefault("alice", 0) == 1, "alice 签发票据后 outstanding=1");
+
+    int revoked = registry.revokeByAccount("  Alice  ");
+    check(revoked == 1, "revokeByAccount(\"Alice\") 应作废 \"alice\" 的 1 张票据");
+    check(!outstanding.containsKey("alice"), "作废后 alice 的 outstanding 应归零并移除");
+    check(!registry.claim("local-game", "alice", aliceToken), "作废后原票据 claim 必须返回 false");
+    check(registry.revokeByAccount("alice") == 0, "重复作废应返回 0");
+    check(registry.revokeByAccount(null) == 0 && registry.revokeByAccount("   ") == 0, "空账号作废返回 0");
+
+    // 其他账号不受影响，且 alice 配额释放后可重新签发并正常认领。
+    check(registry.claim("local-game", "bob", bobToken), "作废 alice 不应影响 bob 票据");
+    String freshAlice = registry.issue("local-game", "alice");
+    check(registry.claim("local-game", "alice", freshAlice), "作废后 alice 重新签发的票据可正常 claim");
+  }
+
+  private static void testLogoffAndDisconnectSwitchTicketRevocation(Path dir) throws Exception {
+    Path dbPath = dir.resolve("switch-revoke.db");
+    Path resDir = Files.isDirectory(Path.of("resource-minimal"))
+        ? Path.of("resource-minimal")
+        : Path.of("../resource-minimal");
+    ServerConfig base = ServerConfig.load();
+    ServerConfig config =
+        new ServerConfig(
+            base.bindAddress(), base.worldStatusPort(), base.gatewayPort(), base.gamePort(),
+            dbPath.toString(), resDir.toAbsolutePath().toString(), base.frameMode(), base.frameDumpLimit(),
+            base.worldName(), base.worldStatusText(), base.advertiseHost(), base.logLevel(),
+            base.worldStatusReplyEnabled(), base.worldStatusReplyOp(), base.handshakeReplyEnabled(),
+            base.loginBatchReplayEnabled(), base.loginBatchReplyIndices(), base.autoAdvanceEnabled(),
+            base.autoAdvanceSec(), base.roleListFrom(), base.roleListTo(), base.keepAliveSec(),
+            false, base.worldStatusPushHex(), base.soloBalance());
+
+    try (Database gameDb = new Database(dbPath.toString(), config.soloBalance())) {
+      gameDb.applySchema();
+      try (Connection conn = gameDb.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE IF NOT EXISTS login_channel(number INTEGER, id TEXT PRIMARY KEY, title TEXT, enabled INTEGER, capacity INTEGER, min_pvp_point INTEGER, max_pvp_point INTEGER, property_id TEXT, crowded_low INTEGER, crowded_high INTEGER)");
+        st.execute("CREATE TABLE IF NOT EXISTS login_protocol_config(key TEXT PRIMARY KEY, value TEXT NOT NULL, evidence TEXT NOT NULL)");
+        st.execute("INSERT OR IGNORE INTO login_channel VALUES(1,'local-game','LocalGame',1,1000,0,0,'prop',100,800)");
+        st.execute("INSERT OR IGNORE INTO login_protocol_config VALUES('default.channel.id','local-game','test'),('gateway.channel.id','local-login','test')");
+      }
+      Constructor<GameContext> ctor =
+          GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      try (GameContext ctx = ctor.newInstance(config, gameDb)) {
+        GameHandler handler = new GameHandler(ctx);
+        try {
+          // 场景 1：会话 A 预囤切频票据后发送 OP_LOGOFF，票据立即失效。
+          long logoffAccId = ctx.accounts().findOrCreate("logoffTicketUser", "").id();
+          EmbeddedChannel chA = new EmbeddedChannel();
+          try {
+            Session sA = new Session("logoff-ticket-a", chA, Stage.GAME);
+            sA.account("logoffTicketUser");
+            sA.accountId(logoffAccId);
+            sA.identityFrameSent(true);
+            ctx.sessions().add(sA);
+            ctx.sessions().claimAccountOwnership(sA);
+
+            Packet allowA = ctx.loginFrames().allowSwitchChannel(sA);
+            sA.switchPending(true);
+            byte[] switchBodyA = extractSwitchBody(allowA);
+
+            handler.onPacket(sA, new Packet(OP_LOGOFF, new byte[0]));
+            check(!sA.switchPending(), "OP_LOGOFF 应清除 switchPending 标记");
+            Session probeA = new Session("probe-a", null, Stage.GAME);
+            check(
+                !ctx.loginFrames().claimSwitch(probeA, switchBodyA),
+                "OP_LOGOFF 后预囤的切频票据必须立即无法 claim");
+          } finally {
+            chA.finishAndReleaseAll();
+          }
+
+          // 场景 2：正常切频（通过 OP_REQUEST_SWITCH_CHANNEL 标记 switchPending=true）后断开旧连接，票据仍可正常 claim。
+          long switchAccId = ctx.accounts().findOrCreate("normalSwitchUser", "").id();
+          EmbeddedChannel chB = new EmbeddedChannel();
+          try {
+            Session sB = new Session("normal-switch-b", chB, Stage.GAME);
+            sB.account("normalSwitchUser");
+            sB.accountId(switchAccId);
+            sB.identityFrameSent(true);
+            ctx.sessions().add(sB);
+            ctx.sessions().claimAccountOwnership(sB);
+
+            check(
+                SessionSelectionSync.onPacket(ctx, sB, new Packet(4761, new byte[0])),
+                "OP_REQUEST_SWITCH_CHANNEL 应由 SessionSelectionSync 处理");
+            check(sB.switchPending(), "签发切频票据后 session.switchPending() 必须为 true");
+            Packet allowB = readNextServerPacket(chB, ctx.frameCodec(), null);
+            byte[] switchBodyB = extractSwitchBody(allowB);
+
+            handler.onDisconnect(sB);
+            ctx.sessions().remove(sB);
+            Session probeB = new Session("probe-b", null, Stage.GAME);
+            check(
+                ctx.loginFrames().claimSwitch(probeB, switchBodyB),
+                "正常切频断开旧连接后，新签发的切频票据必须仍可正常 claim");
+          } finally {
+            chB.finishAndReleaseAll();
+          }
+
+          // 场景 3：非切频异常断连（switchPending=false）应立即吊销残留票据。
+          long dropAccId = ctx.accounts().findOrCreate("abnormalDropUser", "").id();
+          EmbeddedChannel chC = new EmbeddedChannel();
+          try {
+            Session sC = new Session("abnormal-drop-c", chC, Stage.GAME);
+            sC.account("abnormalDropUser");
+            sC.accountId(dropAccId);
+            ctx.sessions().add(sC);
+            ctx.sessions().claimAccountOwnership(sC);
+
+            Packet allowC = ctx.loginFrames().allowSwitchChannel(sC);
+            byte[] switchBodyC = extractSwitchBody(allowC);
+            check(!sC.switchPending(), "未进入切频等待时 switchPending 应为 false");
+
+            handler.onDisconnect(sC);
+            ctx.sessions().remove(sC);
+            Session probeC = new Session("probe-c", null, Stage.GAME);
+            check(
+                !ctx.loginFrames().claimSwitch(probeC, switchBodyC),
+                "非切频异常断连后残留票据必须立即无法 claim");
+          } finally {
+            chC.finishAndReleaseAll();
+          }
+        } finally {
+          P12WaveRouter.shutdownBatchEngine(ctx.database());
+        }
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("p12-sec-logoff-");
     Path unitDbPath = dir.resolve("unit.db");
@@ -424,6 +593,7 @@ public final class P12SessionSecurityAndLogoffRegression {
         testSecurityKeyboardLosslessSeed(unitDb);
         testCaptchaStatefulLifecycle(unitDb);
         testRefreshLicenseDeadStubCleaned(unitDb);
+        testAccountRegistryRevokeByAccount();
         P12WaveRouter.flushBatchEngine(unitDb);
         check(
             P12WaveRouter.batchEngineFor(unitDb).errors() == 0L,
@@ -432,6 +602,7 @@ public final class P12SessionSecurityAndLogoffRegression {
         P12WaveRouter.shutdownBatchEngine(unitDb);
       }
       testGatewayLogoffAndFairPlayCaptchaLoop(dir);
+      testLogoffAndDisconnectSwitchTicketRevocation(dir);
     } finally {
       deleteTree(dir);
     }

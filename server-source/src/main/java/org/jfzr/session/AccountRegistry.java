@@ -6,6 +6,7 @@ package org.jfzr.session;
 
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.LongSupplier;
@@ -107,5 +108,30 @@ public final class AccountRegistry {
     awaiting.remove(token);
     release(grant.account());
     return true;
+  }
+
+  private static String normalizeAccount(String account) {
+    return account == null ? "" : account.trim().toLowerCase(Locale.ROOT);
+  }
+
+  public synchronized int revokeByAccount(String account) {
+    String normalized = normalizeAccount(account);
+    if (normalized.isEmpty()) {
+      return 0;
+    }
+
+    expire(clock.getAsLong());
+    int revoked = 0;
+    var it = awaiting.entrySet().iterator();
+    while (it.hasNext()) {
+      var entry = it.next();
+      if (normalizeAccount(entry.getValue().account()).equals(normalized)) {
+        release(entry.getValue().account());
+        it.remove();
+        revoked++;
+      }
+    }
+    outstanding.keySet().removeIf(key -> normalizeAccount(key).equals(normalized));
+    return revoked;
   }
 }

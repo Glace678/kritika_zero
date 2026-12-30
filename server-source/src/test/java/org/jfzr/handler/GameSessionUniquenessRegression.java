@@ -25,6 +25,8 @@ import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.game.GameContext;
+import org.jfzr.game.SessionSelectionSync;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -61,6 +63,8 @@ public final class GameSessionUniquenessRegression {
       testMultiEventLoopConcurrentSwitchRace(ctx, handler);
       testTakeoverCleansPvpQueueAndSharedState(ctx, handler);
       testDispatchTargetOwnershipGate(ctx, handler);
+      testNormalSwitchDisconnectKeepsTicketValid(ctx, handler);
+      testTakeoverRevokesPreIssuedSwitchTicket(dir);
       System.out.println("PASS GameSessionUniquenessRegression checks=" + checks);
     } finally {
       if (ctx != null) {
@@ -555,6 +559,154 @@ public final class GameSessionUniquenessRegression {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getString(1) : "";
       }
+    }
+  }
+
+  private static Packet extractSwitchPacket(Packet allowPacket) {
+    PacketReader reader = new PacketReader(allowPacket.body());
+    reader.u32(); // result
+    String channelId = readWide(reader);
+    String accountId = readWide(reader);
+    String sessionKey = readWide(reader);
+    PacketWriter writer = new PacketWriter();
+    writeWide(writer, channelId);
+    writeWide(writer, accountId);
+    writeWide(writer, sessionKey);
+    return new Packet(OpcodeCatalog.OP_SWITCH_CHANNEL, writer.toByteArray());
+  }
+
+  private static Packet readOutboundPacket(EmbeddedChannel channel, FrameCodec codec) {
+    channel.runPendingTasks();
+    ByteBuf out = channel.readOutbound();
+    check(out != null, "expected outbound frame on EmbeddedChannel");
+    try {
+      byte[] raw = new byte[out.readableBytes()];
+      out.readBytes(raw);
+      Packet inner = FrameCodec.unwrapContainer(raw);
+      if (inner != null) {
+        return inner;
+      }
+      FrameCodec.Decoded decoded = codec.tryDecode(raw, raw.length);
+      check(decoded.frame() != null, "outbound frame must decode cleanly");
+      return decoded.frame();
+    } finally {
+      out.release();
+    }
+  }
+
+  private static void testNormalSwitchDisconnectKeepsTicketValid(
+      GameContext ctx, GameHandler handler) {
+    String account = "acct_normal_switch_ok";
+    var ch1 = new EmbeddedChannel();
+    var ch2 = new EmbeddedChannel();
+    try {
+      Session s1 = registerGameSession(ctx, "sw-1", ch1);
+      handler.onPacket(s1, issueSwitchPacket(ctx, account));
+      drainOutbound(ch1);
+
+      s1.identityFrameSent(true);
+      check(
+          SessionSelectionSync.onPacket(
+              ctx, s1, new Packet(OpcodeCatalog.OP_REQUEST_SWITCH_CHANNEL, new byte[0])),
+          "OP_REQUEST_SWITCH_CHANNEL 签发切频票据");
+      check(s1.switchPending(), "正常切频请求必须设置 switchPending=true");
+      Packet allowPacket = readOutboundPacket(ch1, ctx.frameCodec());
+      Packet reconnectPacket = extractSwitchPacket(allowPacket);
+
+      ctx.sessions().remove(s1);
+      handler.onDisconnect(s1);
+
+      Session s2 = registerGameSession(ctx, "sw-2", ch2);
+      handler.onPacket(s2, reconnectPacket);
+      check(!s2.isRevoked() && ch2.isOpen(), "正常切频断开旧连接后，新连接使用该票据必须成功");
+      check(ctx.sessions().isActiveAccountOwner(s2), "新连接应获得账号所有权");
+
+      ctx.sessions().remove(s2);
+      handler.onDisconnect(s2);
+    } finally {
+      ch1.finishAndReleaseAll();
+      ch2.finishAndReleaseAll();
+    }
+  }
+
+  private static void testTakeoverRevokesPreIssuedSwitchTicket(Path parentDir) throws Exception {
+    String prevProp = System.getProperty("jfzr.gateway.pendingPerAccount");
+    System.setProperty("jfzr.gateway.pendingPerAccount", "4");
+    Path subDir = Files.createTempDirectory(parentDir, "takeover-ticket-");
+    var config = buildConfig(subDir.resolve("test.db"), subDir.toString());
+    var db = new Database(config.databasePath(), SoloBalance.VANILLA);
+    GameContext ctx = null;
+    var chA = new EmbeddedChannel();
+    var chB = new EmbeddedChannel();
+    var chReplay = new EmbeddedChannel();
+    var chBNext = new EmbeddedChannel();
+    try {
+      seedTempDb(db);
+      ctx = constructContext(config, db);
+      var handler = new GameHandler(ctx);
+      String account = "acct_takeover_revoke_ticket";
+
+      Session sA = registerGameSession(ctx, "tk-a", chA);
+      handler.onPacket(sA, issueSwitchPacket(ctx, account));
+      drainOutbound(chA);
+
+      // 会话 B 先从网关拿到合法登录票据，同时在线旧会话 A 预囤切频票据。
+      Packet packetB = issueSwitchPacket(ctx, account);
+      sA.identityFrameSent(true);
+      check(
+          SessionSelectionSync.onPacket(
+              ctx, sA, new Packet(OpcodeCatalog.OP_REQUEST_SWITCH_CHANNEL, new byte[0])),
+          "旧会话 A 预囤切频票据成功");
+      Packet hoardedByA = extractSwitchPacket(readOutboundPacket(chA, ctx.frameCodec()));
+
+      // 会话 B 使用网关票据顶号接管，必须在接管瞬间作废 A 预囤的旧票据。
+      Session sB = registerGameSession(ctx, "tk-b", chB);
+      handler.onPacket(sB, packetB);
+      check(sA.isRevoked() && !chA.isOpen(), "顶号后旧会话 A 被撤销并关闭");
+      check(!sB.isRevoked() && chB.isOpen(), "顶号后合法新会话 B 保持活跃");
+      drainOutbound(chB);
+
+      Session replayA = registerGameSession(ctx, "tk-replay-a", chReplay);
+      handler.onPacket(replayA, hoardedByA);
+      check(replayA.isRevoked() && !chReplay.isOpen(), "旧会话 A 预囤票据已被即时作废，无法反踢 B");
+      check(!sB.isRevoked() && chB.isOpen(), "合法新会话 B 不受作废票据重放影响");
+      check(ctx.sessions().isActiveAccountOwner(sB), "账号所有权仍归属会话 B");
+
+      // 合法会话 B 申请正常切频后，被驱逐旧会话 A 的延迟 onDisconnect 不得误删 B 的新票据。
+      sB.identityFrameSent(true);
+      check(
+          SessionSelectionSync.onPacket(
+              ctx, sB, new Packet(OpcodeCatalog.OP_REQUEST_SWITCH_CHANNEL, new byte[0])),
+          "会话 B 正常申请切频票据");
+      Packet nextForB = extractSwitchPacket(readOutboundPacket(chB, ctx.frameCodec()));
+
+      ctx.sessions().remove(sA);
+      handler.onDisconnect(sA);
+
+      Session sBNext = registerGameSession(ctx, "tk-b-next", chBNext);
+      handler.onPacket(sBNext, nextForB);
+      check(!sBNext.isRevoked() && chBNext.isOpen(), "旧会话 A 延迟断连不得误吊销会话 B 的新切频票据");
+
+      ctx.sessions().remove(replayA);
+      ctx.sessions().remove(sB);
+      ctx.sessions().remove(sBNext);
+      handler.onDisconnect(sBNext);
+    } finally {
+      if (prevProp == null) {
+        System.clearProperty("jfzr.gateway.pendingPerAccount");
+      } else {
+        System.setProperty("jfzr.gateway.pendingPerAccount", prevProp);
+      }
+      chA.finishAndReleaseAll();
+      chB.finishAndReleaseAll();
+      chReplay.finishAndReleaseAll();
+      chBNext.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        db.close();
+      }
+      deleteTempDb(subDir);
     }
   }
 }

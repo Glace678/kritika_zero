@@ -26,8 +26,9 @@ public final class SessionSelectionSync {
           return false;
         }
 
-        gameContext.sendPacket(
-            clientSession, gameContext.loginFrames().allowSwitchChannel(clientSession));
+        Packet allow = gameContext.loginFrames().allowSwitchChannel(clientSession);
+        clientSession.switchPending(true);
+        gameContext.sendPacket(clientSession, allow);
         return true;
       case 53506:
         requireEmpty(packet.body());

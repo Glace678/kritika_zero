@@ -17,6 +17,7 @@ final class SessionConnectionActivity {
   private volatile boolean keepAliveStarted;
   private volatile boolean accountOptionSent;
   private volatile boolean switchChannelRequested;
+  private volatile boolean switchPending;
   private volatile boolean vipFrameSent;
   private volatile boolean membershipSent;
 
@@ -26,6 +27,14 @@ final class SessionConnectionActivity {
 
   void switchChannelRequested(boolean inputSwitchChannelRequested) {
     this.switchChannelRequested = inputSwitchChannelRequested;
+  }
+
+  boolean switchPending() {
+    return this.switchPending;
+  }
+
+  void switchPending(boolean inputSwitchPending) {
+    this.switchPending = inputSwitchPending;
   }
 
   boolean accountOptionSent() {

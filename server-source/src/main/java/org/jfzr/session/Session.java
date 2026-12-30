@@ -230,6 +230,10 @@ public final class Session {
   public void switchChannelRequested(boolean inputSwitchChannelRequested) {
     activity.switchChannelRequested(inputSwitchChannelRequested);
   }
+  public boolean switchPending() { return activity.switchPending(); }
+  public void switchPending(boolean inputSwitchPending) {
+    activity.switchPending(inputSwitchPending);
+  }
   public boolean accountOptionSent() { return activity.accountOptionSent(); }
   public void accountOptionSent(boolean inputAccountOptionSent) {
     activity.accountOptionSent(inputAccountOptionSent);
@@ -309,6 +313,7 @@ public final class Session {
     if (!this.account.equals(next)) {
       discardAccountMana();
       this.secondPasswordAuthenticated = false;
+      activity.switchPending(false);
       if (!this.account.isEmpty() || next.isEmpty()) {
         this.accountId = -1L;
       }
@@ -442,6 +447,7 @@ public final class Session {
   public void revoke() {
     this.revoked = true;
     this.secondPasswordAuthenticated = false;
+    activity.switchPending(false);
   }
 
   public boolean isRevoked() {
