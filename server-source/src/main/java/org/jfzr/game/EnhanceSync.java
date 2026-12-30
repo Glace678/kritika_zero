@@ -35,16 +35,28 @@ public final class EnhanceSync {
       List<ConsumedRune> consumedRunes) {}
 
   private record ParsedRequest(
-      int tab, int slot, int stone, String material, Map<Integer, Integer> runeIndexes, boolean protectFlag) {}
+      int tab,
+      int slot,
+      int stoneTab,
+      int stone,
+      String material,
+      Map<Integer, Integer> runeIndexes,
+      boolean protectFlag) {}
 
   public static boolean handle(GameContext ctx, Session clientSession, Packet packet) {
     if (packet.opcode() != 0xE61E) {
       return false;
     }
-    if (!ctx.database().solo().enabled()
-        || !clientSession.villageEntry()
+    if (!clientSession.villageEntry()
         || clientSession.characterId() <= 0
         || clientSession.combatPlayerHp() == 0) {
+      return true;
+    }
+    if (!ctx.database().solo().enabled()) {
+      sendEnhanceResult(ctx, clientSession, 1, 0, 0);
+      ctx.sendPacket(
+          clientSession,
+          new Packet(3695, RoleListBuilder.wstr("当前为原版模式，未开启单机强化服务。")));
       return true;
     }
     ParsedRequest req = parseRequest(packet.body());
@@ -68,7 +80,7 @@ public final class EnhanceSync {
         return null;
       }
       int stone = (int) reader.u32();
-      reader.u32();
+      int stoneTab = (int) reader.u32();
       reader.u32();
       int protectByte = reader.u8();
       if (protectByte > 1) {
@@ -78,7 +90,7 @@ public final class EnhanceSync {
       if (reader.u8() != 0 || (reader.remaining() != 0 && reader.remaining() != 3)) {
         return null;
       }
-      return new ParsedRequest(tab, slot, stone, material, runes, protectByte == 1);
+      return new ParsedRequest(tab, slot, stoneTab, stone, material, runes, protectByte == 1);
     } catch (IndexOutOfBoundsException | IllegalArgumentException ex) {
       return null;
     }
@@ -124,10 +136,10 @@ public final class EnhanceSync {
       boolean downgraded = false;
       if (req.runeIndexes().isEmpty() && !req.protectFlag()) {
         attempt = new EnhanceService(ctx.database(), ThreadLocalRandom.current(), grades)
-            .apply(owner, req.tab(), req.slot(), req.stone(), req.material());
+            .apply(owner, req.tab(), req.slot(), req.stoneTab(), req.stone(), req.material());
       } else {
         RuneEnhanceResult res = applyWithRunes(
-            ctx.database(), owner, req.tab(), req.slot(), req.stone(), req.material(),
+            ctx.database(), owner, req.tab(), req.slot(), req.stoneTab(), req.stone(), req.material(),
             req.runeIndexes(), req.protectFlag(), ThreadLocalRandom.current(), grades);
         attempt = res.attempt();
         consumedRunes = res.consumedRunes();
@@ -165,24 +177,30 @@ public final class EnhanceSync {
     ctx.sendPacket(session, new Packet(60812, payload));
   }
 
-  private static void publishMaterialAndResult(
-      GameContext ctx, Session clientSession, EnhanceService.Attempt attempt,
-      List<FeatureDb.InvRow> inv, boolean downgraded) {
-    publishBagSlot(ctx, clientSession, inv, attempt.materialTab(), attempt.materialSlot());
-    GoldSender.send(ctx, clientSession, attempt.gold());
+  private static void sendEnhanceResult(
+      GameContext ctx, Session clientSession, int resultCode, int losses, int level) {
     // Dated client enum registration: SUCCESS=0, FAILED=1, DESTROYED=2. Never send DESTROYED.
     var packetWriter =
         new PacketWriter()
-            .u32(attempt.improved() ? 0 : 1)
+            .u32(resultCode)
             .fieldTag("RewardItems")
             .u16(14652)
             .u32(0)
             .fieldTag("BlockExpiration")
             .u16(30425)
             .u64(0)
-            .u32(attempt.losses())
-            .u32(attempt.level());
+            .u32(losses)
+            .u32(level);
     ctx.sendPacket(clientSession, new Packet(0x18AE, packetWriter.toByteArray()));
+  }
+
+  private static void publishMaterialAndResult(
+      GameContext ctx, Session clientSession, EnhanceService.Attempt attempt,
+      List<FeatureDb.InvRow> inv, boolean downgraded) {
+    publishBagSlot(ctx, clientSession, inv, attempt.materialTab(), attempt.materialSlot());
+    GoldSender.send(ctx, clientSession, attempt.gold());
+    sendEnhanceResult(
+        ctx, clientSession, attempt.improved() ? 0 : 1, attempt.losses(), attempt.level());
     if (!attempt.improved()) {
       ctx.sendPacket(
           clientSession,
@@ -265,18 +283,46 @@ public final class EnhanceSync {
       RandomGenerator rng,
       List<String> questGrades)
       throws SQLException {
+    return applyWithRunes(
+        db,
+        characterId,
+        tab,
+        slot,
+        EnhanceService.UNSPECIFIED_TAB,
+        stoneSlot,
+        stoneId,
+        runeIndexes,
+        protectFlag,
+        rng,
+        questGrades);
+  }
+
+  public static RuneEnhanceResult applyWithRunes(
+      Database db,
+      long characterId,
+      int tab,
+      int slot,
+      int stoneTab,
+      int stoneSlot,
+      String stoneId,
+      Map<Integer, Integer> runeIndexes,
+      boolean protectFlag,
+      RandomGenerator rng,
+      List<String> questGrades)
+      throws SQLException {
     if (db == null
         || !db.solo().enabled()
         || characterId <= 0
         || tab < 0
         || slot < 0
         || stoneSlot < 0
+        || !EnhanceService.isValidStoneTab(stoneTab)
         || !EnhanceService.MATERIAL.equals(stoneId)) {
       throw new IllegalArgumentException("Invalid rune enhance parameters");
     }
     try (Connection conn = db.open();
         var tx = new WriteTxn(conn)) {
-      var result = RuneEnhancement.apply(conn, characterId, tab, slot, stoneSlot, stoneId,
+      var result = RuneEnhancement.apply(conn, characterId, tab, slot, stoneTab, stoneSlot, stoneId,
           runeIndexes, protectFlag, rng, questGrades);
       tx.commit();
       return result;

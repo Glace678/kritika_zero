@@ -16,6 +16,7 @@ import org.jfzr.economy.zenith.EnhancementJournal;
 import org.jfzr.economy.zenith.EnhancementPrd;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.util.InventoryTabIndex;
 
 /**
  * Solo normal weapon/armor only; no destruction, hidden level loss, or cash catalysts. A complete
@@ -24,6 +25,9 @@ import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
  */
 public final class EnhanceService {
   public static final String MATERIAL = "Event_Bind_EnhanceStone";
+  public static final int UNSPECIFIED_TAB = -1;
+  private static final int CONSUME_TAB = InventoryTabIndex.of("CONSUME_TAB");
+  private static final int MATERIAL_TAB = InventoryTabIndex.of("MATERIAL_TAB");
 
   public record Attempt(
       long item,
@@ -63,9 +67,18 @@ public final class EnhanceService {
     this.questGrades = java.util.List.copyOf(authoredQuestGrades);
   }
 
+  public static boolean isValidStoneTab(int stoneTab) {
+    return stoneTab == UNSPECIFIED_TAB || stoneTab == CONSUME_TAB || stoneTab == MATERIAL_TAB;
+  }
+
   public Attempt apply(long id, int tab, int slot, int stoneSlot, String stoneId)
       throws SQLException {
-    return apply(id, tab, slot, stoneSlot, stoneId, false);
+    return apply(id, tab, slot, UNSPECIFIED_TAB, stoneSlot, stoneId, false);
+  }
+
+  public Attempt apply(long id, int tab, int slot, int stoneTab, int stoneSlot, String stoneId)
+      throws SQLException {
+    return apply(id, tab, slot, stoneTab, stoneSlot, stoneId, false);
   }
 
   /**
@@ -74,16 +87,24 @@ public final class EnhanceService {
    */
   public Attempt applyWorn(long id, int equipTab, int slot, int stoneSlot, String stoneId)
       throws SQLException {
-    return apply(id, equipTab, slot, stoneSlot, stoneId, true);
+    return apply(id, equipTab, slot, UNSPECIFIED_TAB, stoneSlot, stoneId, true);
   }
 
-  private Attempt apply(long id, int tab, int slot, int stoneSlot, String stoneId, boolean worn)
+  public Attempt applyWorn(
+      long id, int equipTab, int slot, int stoneTab, int stoneSlot, String stoneId)
+      throws SQLException {
+    return apply(id, equipTab, slot, stoneTab, stoneSlot, stoneId, true);
+  }
+
+  private Attempt apply(
+      long id, int tab, int slot, int stoneTab, int stoneSlot, String stoneId, boolean worn)
       throws SQLException {
     if (!db.solo().enabled()
         || id < 1
         || tab < 0
         || slot < 0
         || stoneSlot < 0
+        || !isValidStoneTab(stoneTab)
         || !MATERIAL.equals(stoneId)) {
       throw new IllegalArgumentException("Unsupported local enhancement selection");
     }
@@ -92,7 +113,7 @@ public final class EnhanceService {
         var tx = connection.createStatement()) {
       tx.execute("BEGIN IMMEDIATE");
       try {
-        return applyLocked(connection, tx, id, tab, slot, stoneSlot, worn);
+        return applyLocked(connection, tx, id, tab, slot, stoneTab, stoneSlot, worn);
       } catch (Exception ex) {
         tx.execute("ROLLBACK");
         if (ex instanceof BusinessRejectionException) {
@@ -104,10 +125,17 @@ public final class EnhanceService {
   }
 
   private Attempt applyLocked(
-      Connection connection, Statement tx, long id, int tab, int slot, int stoneSlot, boolean worn)
+      Connection connection,
+      Statement tx,
+      long id,
+      int tab,
+      int slot,
+      int stoneTab,
+      int stoneSlot,
+      boolean worn)
       throws SQLException {
     UpgradeTarget target = readTarget(connection, id, tab, slot, worn);
-    EarnedMaterial material = readMaterial(connection, id, stoneSlot, target.item());
+    EarnedMaterial material = readMaterial(connection, id, stoneTab, stoneSlot, target.item());
     int misses = misses(connection, target.item(), id);
     int fee = SoloEconomy.enhanceFee(target.level(), target.enhancement());
     if (target.gold() < fee) {
@@ -232,15 +260,26 @@ public final class EnhanceService {
   }
 
   private static EarnedMaterial readMaterial(
-      Connection connection, long id, int stoneSlot, long item) throws SQLException {
+      Connection connection, long id, int stoneTab, int stoneSlot, long item) throws SQLException {
     String expireFilter = expireFilter(connection, "");
-    try (var currentFindCharacterInventory =
-        connection.prepareStatement(
-            "SELECT id,stack_count,tab FROM character_inventory WHERE character_id=? AND item_id=? AND slot_index=? AND equipped=0"
-                + expireFilter)) {
+    boolean unspecified = stoneTab == UNSPECIFIED_TAB;
+    String tabPredicate = unspecified ? "tab IN (?,?)" : "tab=?";
+    String sql =
+        "SELECT id,stack_count,tab FROM character_inventory WHERE character_id=? AND "
+            + tabPredicate
+            + " AND item_id=? AND slot_index=? AND equipped=0"
+            + expireFilter;
+    try (var currentFindCharacterInventory = connection.prepareStatement(sql)) {
       currentFindCharacterInventory.setLong(1, id);
-      currentFindCharacterInventory.setString(2, MATERIAL);
-      currentFindCharacterInventory.setInt(3, stoneSlot);
+      int param = 2;
+      if (unspecified) {
+        currentFindCharacterInventory.setInt(param++, CONSUME_TAB);
+        currentFindCharacterInventory.setInt(param++, MATERIAL_TAB);
+      } else {
+        currentFindCharacterInventory.setInt(param++, stoneTab);
+      }
+      currentFindCharacterInventory.setString(param++, MATERIAL);
+      currentFindCharacterInventory.setInt(param, stoneSlot);
       try (var currentRows = currentFindCharacterInventory.executeQuery()) {
         if (!currentRows.next()) {
           throw new IllegalArgumentException("No earned material");
@@ -248,11 +287,11 @@ public final class EnhanceService {
 
         long stone = currentRows.getLong(1);
         int qty = currentRows.getInt(2);
-        int stoneTab = currentRows.getInt(3);
+        int actualTab = currentRows.getInt(3);
         if (currentRows.next() || stone == item || qty < 1) {
           throw new IllegalArgumentException("Invalid material");
         }
-        return new EarnedMaterial(stone, qty, stoneTab);
+        return new EarnedMaterial(stone, qty, actualTab);
       }
     }
   }

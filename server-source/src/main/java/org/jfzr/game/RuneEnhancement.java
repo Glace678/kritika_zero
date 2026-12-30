@@ -40,7 +40,7 @@ final class RuneEnhancement {
   private RuneEnhancement() {}
 
   static RuneEnhanceResult apply(
-      Connection conn, long owner, int tab, int slot, int stoneSlot, String stoneId,
+      Connection conn, long owner, int tab, int slot, int stoneTab, int stoneSlot, String stoneId,
       Map<Integer, Integer> runeIndexes, boolean protectFlag, RandomGenerator rng, List<String> grades)
       throws SQLException {
     Target target = readEnhanceTarget(conn, owner, tab, slot);
@@ -52,7 +52,7 @@ final class RuneEnhancement {
     if (target.gold() < fee) {
       throw new IllegalArgumentException("Insufficient gold");
     }
-    Stone stone = readSlotItem(conn, owner, stoneSlot, stoneId);
+    Stone stone = readSlotItem(conn, owner, stoneTab, stoneSlot, stoneId);
     if (stone.id() == target.id() || stone.count() < 1) {
       throw new IllegalArgumentException("Invalid enhance stone");
     }
@@ -66,13 +66,13 @@ final class RuneEnhancement {
       misses = journal.prior(curEnh, misses);
     }
     Roll roll = rollOutcome(journal != null, curEnh, misses, selection.bonusBps(), rng);
-    boolean downgraded = !roll.improved() && !selection.hasProtection() && curEnh >= 10;
-    int next = nextLevel(curEnh, roll.improved(), downgraded);
-    int blessing = next != curEnh ? 0 : misses + 1;
+    boolean downgraded = false;
+    int next = roll.improved() ? curEnh + 1 : curEnh;
+    int blessing = roll.improved() ? 0 : misses + 1;
     int legacyBlessing = Math.min(10, blessing);
     commitWrites(conn, owner, target, stone, selection.runes(), fee, next, blessing, legacyBlessing, journal);
     EnhancementPrd.Forecast forecast =
-        journal != null && !roll.improved() && !downgraded && next < 15
+        journal != null && !roll.improved() && next < 15
             ? EnhancementPrd.profile(next).forecast(blessing)
             : null;
     var changed = org.jfzr.data.dao.QuestRuntimeDao.recordSuccessfulEnhancement(
@@ -114,16 +114,6 @@ final class RuneEnhancement {
     }
     int chanceBps = Math.min(10000, SoloEconomy.enhanceChance(curEnh, misses) + bonusBps);
     return new Roll(rng.nextInt(10000) < chanceBps, chanceBps);
-  }
-
-  private static int nextLevel(int curEnh, boolean improved, boolean downgraded) {
-    if (improved) {
-      return curEnh + 1;
-    }
-    if (downgraded) {
-      return curEnh - 1;
-    }
-    return curEnh;
   }
 
   private static void commitWrites(
@@ -181,20 +171,30 @@ final class RuneEnhancement {
     }
   }
 
-  private static Stone readSlotItem(Connection conn, long owner, int slot, String itemId) throws SQLException {
-    if (!EnhanceService.MATERIAL.equals(itemId)) {
+  private static Stone readSlotItem(
+      Connection conn, long owner, int stoneTab, int slot, String itemId) throws SQLException {
+    if (!EnhanceService.MATERIAL.equals(itemId) || !EnhanceService.isValidStoneTab(stoneTab)) {
       throw new IllegalArgumentException("Unsupported enhance stone: " + itemId);
     }
+    boolean unspecified = stoneTab == EnhanceService.UNSPECIFIED_TAB;
+    String tabPredicate = unspecified ? "tab IN (?,?)" : "tab=?";
     String sql =
         "SELECT id,stack_count,tab FROM character_inventory "
-            + "WHERE character_id=? AND tab IN (?,?) AND item_id=? AND slot_index=? AND equipped=0"
+            + "WHERE character_id=? AND "
+            + tabPredicate
+            + " AND item_id=? AND slot_index=? AND equipped=0"
             + expireFilter(conn, "");
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, owner);
-      ps.setInt(2, CONSUME_TAB);
-      ps.setInt(3, MATERIAL_TAB);
-      ps.setString(4, EnhanceService.MATERIAL);
-      ps.setInt(5, slot);
+      int param = 2;
+      if (unspecified) {
+        ps.setInt(param++, CONSUME_TAB);
+        ps.setInt(param++, MATERIAL_TAB);
+      } else {
+        ps.setInt(param++, stoneTab);
+      }
+      ps.setString(param++, EnhanceService.MATERIAL);
+      ps.setInt(param, slot);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           throw new IllegalArgumentException("Missing material: " + EnhanceService.MATERIAL);
@@ -221,7 +221,7 @@ final class RuneEnhancement {
     Set<Long> consumedIds = new HashSet<>();
     String sql =
         "SELECT id,item_id,stack_count,tab FROM character_inventory "
-            + "WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0"
+            + "WHERE character_id=? AND tab IN (?,?) AND slot_index=? AND equipped=0"
             + expireFilter(conn, "");
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       for (Map.Entry<Integer, Integer> entry : runeIndexes.entrySet()) {
@@ -269,7 +269,8 @@ final class RuneEnhancement {
     }
     ps.setLong(1, owner);
     ps.setInt(2, CONSUME_TAB);
-    ps.setInt(3, slot);
+    ps.setInt(3, MATERIAL_TAB);
+    ps.setInt(4, slot);
     return readRune(targetId, stoneId, consumedIds, slot, used, ps);
   }
 
@@ -292,26 +293,37 @@ final class RuneEnhancement {
   private static ConsumedRune readRune(
       long targetId, long stoneId, Set<Long> consumedIds, int slot, int used, PreparedStatement ps)
       throws SQLException {
+    ConsumedRune matched = null;
+    String rejectedItem = null;
     try (ResultSet rs = ps.executeQuery()) {
-      if (!rs.next()) {
-        throw new IllegalArgumentException("Missing enhance rune at slot " + slot);
+      while (rs.next()) {
+        long id = rs.getLong(1);
+        String itemId = rs.getString(2);
+        int stack = rs.getInt(3);
+        int tab = rs.getInt(4);
+        if (runeBonusBps(itemId) == 0 && !isProtectionItem(itemId)) {
+          rejectedItem = itemId;
+          continue;
+        }
+        if (matched != null) {
+          throw new IllegalArgumentException("Ambiguous enhance rune at slot " + slot);
+        }
+        if (id == targetId || id == stoneId || !consumedIds.add(id)) {
+          throw new IllegalArgumentException("Rune slot conflicts with enhance material");
+        }
+        if (used < 1 || stack < used) {
+          throw new IllegalArgumentException("Invalid enhance rune item: " + itemId);
+        }
+        matched = new ConsumedRune(id, tab, slot, itemId, used, stack - used);
       }
-      long id = rs.getLong(1);
-      String itemId = rs.getString(2);
-      int stack = rs.getInt(3);
-      int tab = rs.getInt(4);
-      if (rs.next()) {
-        throw new IllegalArgumentException("Ambiguous enhance rune at slot " + slot);
-      }
-      if (id == targetId || id == stoneId || !consumedIds.add(id)) {
-        throw new IllegalArgumentException("Rune slot conflicts with enhance material");
-      }
-      boolean isRune = runeBonusBps(itemId) != 0 || isProtectionItem(itemId);
-      if (used < 1 || stack < used || !isRune) {
-        throw new IllegalArgumentException("Invalid enhance rune item: " + itemId);
-      }
-      return new ConsumedRune(id, tab, slot, itemId, used, stack - used);
     }
+    if (matched != null) {
+      return matched;
+    }
+    if (rejectedItem != null) {
+      throw new IllegalArgumentException("Invalid enhance rune item: " + rejectedItem);
+    }
+    throw new IllegalArgumentException("Missing enhance rune at slot " + slot);
   }
 
   private static String expireFilter(Connection conn, String prefix) throws SQLException {

@@ -190,22 +190,40 @@ public final class PhaseDProgressionRegression {
     check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=15") == 1, "gold rune consumed");
     var unprotFail = EnhanceSync.applyWithRunes(
         db, 1, 0, 0, 4, "Event_Bind_EnhanceStone", Map.of(5, 1), false, new FixedRng(9999), List.of());
-    check(unprotFail.downgraded() && unprotFail.attempt().level() == 11
-        && unprotFail.attempt().forecast() == null,
-        "unprotected +12 failure downgrades to +11 without kept-level forecast");
-    check(queryLong(db, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 0
-        && queryLong(db, "SELECT misses FROM economy_enhance_pity WHERE instance_id=10 AND level=11") == 0,
-        "downgrade must reset both pity tables to (level=11, misses=0)");
+    check(!unprotFail.downgraded() && unprotFail.attempt().level() == 12
+        && unprotFail.attempt().losses() == 1 && unprotFail.attempt().forecast() != null,
+        "solo unprotected +12 lucky-rune failure keeps +12, increments pity, and emits PRD forecast");
+    check(queryLong(db, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 1
+        && queryLong(db, "SELECT misses FROM economy_enhance_pity WHERE instance_id=10 AND level=12") == 1,
+        "solo unprotected +12 lucky-rune failure increments both pity tables to (level=12, misses=1)");
     String notice = EnhanceSync.failureNotice(unprotFail.attempt(), unprotFail.downgraded());
     long savedLevel = queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id="
         + unprotFail.attempt().item());
-    check(savedLevel == 11 && unprotFail.consumedRunes().size() == 1
-        && notice.contains("降至 +" + savedLevel) && !notice.contains("原等级保留"),
-        "failed golden-rune attempt must show the level actually saved");
+    check(savedLevel == 12 && unprotFail.consumedRunes().size() == 1
+        && notice.contains("装备和原等级保留") && notice.contains("匠神充能") && !notice.contains("降至"),
+        "failed golden-rune attempt in solo mode must keep level and report pity charge");
+    // Explicit +10 boundary: lucky rune failure keeps +10 and increments pity.
+    exec(db, "UPDATE character_inventory SET enhance_level=10 WHERE id=10");
+    exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) "
+        + "VALUES(15,1,5,5,5006,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,2,0,1,0)");
+    exec(db, "UPDATE solo_enhance_blessing SET misses=0 WHERE instance_id=10");
+    exec(db, "UPDATE economy_enhance_pity SET level=10, misses=0 WHERE instance_id=10");
+    var plus10Fail = EnhanceSync.applyWithRunes(
+        db, 1, 0, 0, 4, "Event_Bind_EnhanceStone", Map.of(5, 1), false, new FixedRng(9999), List.of());
+    check(!plus10Fail.attempt().improved() && !plus10Fail.downgraded()
+        && plus10Fail.attempt().level() == 10 && plus10Fail.attempt().losses() == 1
+        && plus10Fail.attempt().forecast() != null && plus10Fail.bonusBps() == 2500
+        && queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=10") == 10
+        && queryLong(db, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 1
+        && queryLong(db, "SELECT misses FROM economy_enhance_pity WHERE instance_id=10 AND level=10") == 1,
+        "solo +10 lucky-rune failure must keep +10 and advance both pity tables");
+    exec(db, "UPDATE character_inventory SET enhance_level=11 WHERE id=10");
+    exec(db, "UPDATE solo_enhance_blessing SET misses=0 WHERE instance_id=10");
+    exec(db, "UPDATE economy_enhance_pity SET level=11, misses=0 WHERE instance_id=10");
     testEnhanceWhitelistClassification();
     testEnhanceTabAndSlotSafety(db);
     testRuneCapAndProtectLimit(db);
-    System.out.println("PASS enhance protection scroll, gold rune bonus, downgrade prevention, atomic reject");
+    System.out.println("PASS enhance protection scroll, gold rune bonus, solo no-downgrade, atomic reject");
   }
 
   private static void testEnhanceWhitelistClassification() {
@@ -242,7 +260,7 @@ public final class PhaseDProgressionRegression {
 
   private static void testEnhanceTabAndSlotSafety(Database db) throws Exception {
     exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
-        + "(118,1,7,7,5021,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,3,0,3,0),"
+        + "(118,1,7,7,5021,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,3,0,4,0),"
         + "(119,1,8,8,5022,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,3,0),"
         + "(120,1,9,9,5023,0,'Cash_Enhance_DestroyShiled_Rune',7,'RARE',0.0,2,0,1,0),"
         + "(121,1,9,9,5024,0,'Material_Ore',8,'LOW',0.0,4,0,3,0),"
@@ -251,9 +269,9 @@ public final class PhaseDProgressionRegression {
     long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
     long stonesBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14");
     expectIllegalArg(() -> applyUnchecked(db, 4, "Event_Bind_EnhanceStone", Map.of(7, 1), false),
-        "rune lookup must not match items in non-consume tab");
+        "rune lookup must not match items outside consume/material tabs");
     check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=118") == 3,
-        "cross-tab rune decoy must remain untouched");
+        "quest-tab rune decoy must remain untouched");
     expectIllegalArg(() -> applyUnchecked(db, 10, "Event_Bind_EnhanceStone", Map.of(), false),
         "stone lookup must not match items outside consume/material tabs");
     check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=122") == 5,
@@ -265,6 +283,45 @@ public final class PhaseDProgressionRegression {
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=119") == 4
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=120") == 1,
         "stone in MATERIAL_TAB (tab=3) must work in rune enhance consistently with EnhanceService");
+    // Cross-tab same-slot stones (CONSUME_TAB slot 8 vs MATERIAL_TAB slot 8) + MATERIAL_TAB rune at slot 7.
+    exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
+        + "(123,1,8,8,5026,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,1,0),"
+        + "(124,1,7,7,5027,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,3,0,3,0)");
+    var normalSvc = new org.jfzr.balance.EnhanceService(db, new FixedRng(9999));
+    expectIllegalArg(() -> {
+      try { normalSvc.apply(1, 0, 0, 8, org.jfzr.balance.EnhanceService.MATERIAL); }
+      catch (java.sql.SQLException ex) { throw new AssertionError(ex); }
+    }, "unspecified stoneTab with duplicate slot 8 across tabs must reject in EnhanceService");
+    expectIllegalArg(() -> applyUnchecked(db, 8, "Event_Bind_EnhanceStone", Map.of(7, 1), false),
+        "unspecified stoneTab with duplicate slot 8 across tabs must reject in RuneEnhancement");
+    var svcConsume = normalSvc.apply(1, 0, 0, 1, 8, org.jfzr.balance.EnhanceService.MATERIAL);
+    check(svcConsume.materialTab() == 1
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=123") == 4
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=119") == 4,
+        "explicit stoneTab=1 consumes only CONSUME_TAB stone in EnhanceService");
+    var svcMaterial = normalSvc.apply(1, 0, 0, 3, 8, org.jfzr.balance.EnhanceService.MATERIAL);
+    check(svcMaterial.materialTab() == 3
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=123") == 4
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=119") == 3,
+        "explicit stoneTab=3 consumes only MATERIAL_TAB stone in EnhanceService");
+    var runeCrossTab = EnhanceSync.applyWithRunes(
+        db, 1, 0, 0, 3, 8, "Event_Bind_EnhanceStone", Map.of(7, 1), false, new FixedRng(9999), List.of());
+    check(!runeCrossTab.downgraded() && runeCrossTab.attempt().materialTab() == 3
+        && runeCrossTab.consumedRunes().size() == 1 && runeCrossTab.consumedRunes().get(0).tab() == 3
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=119") == 2
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=123") == 4
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=124") == 2
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=19") == 5,
+        "explicit stoneTab=3 + MATERIAL_TAB rune at slot 7 succeeds without touching CONSUME_TAB potion");
+    exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
+        + "(125,1,5,5,5028,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,2,0,3,0)");
+    expectIllegalArg(() -> {
+      try {
+        EnhanceSync.applyWithRunes(
+            db, 1, 0, 0, 1, 4, "Event_Bind_EnhanceStone", Map.of(5, 1), false, new FixedRng(9999), List.of());
+      } catch (java.sql.SQLException ex) { throw new AssertionError(ex); }
+    }, "ambiguous valid runes at slot 5 across CONSUME_TAB and MATERIAL_TAB must reject");
+    exec(db, "DELETE FROM character_inventory WHERE id IN (123,124,125)");
     exec(db, "UPDATE character_inventory SET stack_count=2 WHERE id=120");
     goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
     expectIllegalArg(() -> applyUnchecked(db, 4, "Event_Bind_EnhanceStone", Map.of(4, 1), false),
@@ -398,24 +455,25 @@ public final class PhaseDProgressionRegression {
       check(!n2.improved() && n2.level() == 11 && n2.losses() == 3,
           "subsequent normal enhance does not lock and advances pity to 3");
 
-      // Upgrade to +12, fail once normally, then unprotected rune fail downgrades to +11 and resets both tables.
+      // Upgrade to +12, fail once normally, then unprotected lucky-rune fail keeps +12 and advances pity.
       var up = EnhanceSync.applyWithRunes(
           altDb, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
           Map.of(5, 1), false, new FixedRng(0), List.of());
       check(up.attempt().improved() && up.attempt().level() == 12, "rune upgrade to +12");
       var n12 = normalFailSvc.apply(1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL);
       check(!n12.improved() && n12.level() == 12 && n12.losses() == 1, "normal +12 fail");
-      var down = EnhanceSync.applyWithRunes(
+      var keep12 = EnhanceSync.applyWithRunes(
           altDb, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
           Map.of(5, 1), false, new FixedRng(9999), List.of());
-      check(down.downgraded() && down.attempt().level() == 11 && down.attempt().losses() == 0,
-          "unprotected +12 rune fail downgrades to +11");
-      check(queryLong(altDb, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 0
-          && queryLong(altDb, "SELECT misses FROM economy_enhance_pity WHERE instance_id=10 AND level=11") == 0,
-          "both pity tables reset to (11,0) on downgrade");
-      var afterDown = normalFailSvc.apply(1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL);
-      check(!afterDown.improved() && afterDown.level() == 11 && afterDown.losses() == 1,
-          "normal enhance succeeds immediately after downgrade");
+      check(!keep12.downgraded() && keep12.attempt().level() == 12 && keep12.attempt().losses() == 2
+          && keep12.attempt().forecast() != null,
+          "solo unprotected +12 rune fail keeps +12 and advances pity to 2");
+      check(queryLong(altDb, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 2
+          && queryLong(altDb, "SELECT misses FROM economy_enhance_pity WHERE instance_id=10 AND level=12") == 2,
+          "both pity tables stay at (12,2) on solo lucky-rune failure");
+      var afterKeep = normalFailSvc.apply(1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL);
+      check(!afterKeep.improved() && afterKeep.level() == 12 && afterKeep.losses() == 3,
+          "normal enhance seamlessly continues pity to 3 after lucky-rune failure");
 
       // High-pity (>10 failures) at +14 alternating normal and protected rune enhancements.
       exec(altDb, "UPDATE character_inventory SET enhance_level=14 WHERE id=10");
@@ -529,6 +587,7 @@ public final class PhaseDProgressionRegression {
       check(queryLong(vanillaDb, "SELECT gold FROM game_character WHERE id=1") == goldBefore
           && queryLong(vanillaDb, "SELECT stack_count FROM character_inventory WHERE id=16") == 5,
           "disabled solo balance rejection must not consume gold or scrolls");
+      verifyVanillaEnhanceReply(tempDir);
     } finally {
       vanillaDb.close();
     }
@@ -550,6 +609,77 @@ public final class PhaseDProgressionRegression {
       System.clearProperty("jfzr.ledger.legacyFallback");
       legacyDb.close();
       Files.deleteIfExists(legacyPath);
+    }
+  }
+
+  private static void verifyVanillaEnhanceReply(Path tempDir) throws Exception {
+    Path emptyRes = tempDir.resolve("vanilla-enhance-res");
+    Path replyDbPath = tempDir.resolve("vanilla-enhance-reply.db");
+    Files.createDirectories(emptyRes);
+    String prevRoot = System.getProperty("jfzr.resourceRoot");
+    System.setProperty("jfzr.resourceRoot", emptyRes.toString());
+    var channel = new io.netty.channel.embedded.EmbeddedChannel();
+    try (Database replyDb = new Database(replyDbPath.toString())) {
+      replyDb.applySchema();
+      var cfg = org.jfzr.config.ServerConfig.load();
+      var ctor = org.jfzr.game.GameContext.class.getDeclaredConstructor(
+          org.jfzr.config.ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      try (var ctx = ctor.newInstance(cfg, replyDb)) {
+        Session session = new Session("vanilla-enhance-test", channel, Stage.GAME);
+        session.characterId(1);
+        session.villageEntry(true);
+        session.combatPlayerHp(100);
+        byte[] body = new PacketWriter()
+            .u32(0)
+            .u32(0)
+            .fieldTag("RuneIndexes")
+            .u16(52878)
+            .u32(0)
+            .u32(4)
+            .u32(1)
+            .u32(0xFFFFFFFFL)
+            .u8(0)
+            .bytes(org.jfzr.protocol.RoleListBuilder.wstr(org.jfzr.balance.EnhanceService.MATERIAL))
+            .u8(0)
+            .toByteArray();
+        boolean handled = EnhanceSync.handle(ctx, session, new Packet(0xE61E, body));
+        channel.runPendingTasks();
+        check(handled, "vanilla mode 0xE61E must be handled");
+        byte[] enhanceReplyBody = null;
+        Object out;
+        while ((out = channel.readOutbound()) != null) {
+          if (out instanceof io.netty.buffer.ByteBuf buf) {
+            try {
+              if (buf.readableBytes() >= 6) {
+                int total = buf.getUnsignedShortLE(buf.readerIndex());
+                int opcode = buf.getUnsignedShortLE(buf.readerIndex() + 4);
+                if (opcode == 0x18AE && total >= 6 && buf.readableBytes() >= total) {
+                  enhanceReplyBody = new byte[total - 6];
+                  buf.getBytes(buf.readerIndex() + 6, enhanceReplyBody);
+                }
+              }
+            } finally {
+              buf.release();
+            }
+          } else if (out instanceof Packet pkt && pkt.opcode() == 0x18AE) {
+            enhanceReplyBody = pkt.body();
+          }
+        }
+        check(enhanceReplyBody != null && enhanceReplyBody.length == 32,
+            "vanilla mode 0xE61E must emit 32-byte 0x18AE reply");
+        var reader = new org.jfzr.protocol.PacketReader(enhanceReplyBody);
+        long resultCode = reader.u32();
+        check(resultCode == 1L, "vanilla mode 0x18AE result code must be non-zero (FAILED=1)");
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+      Files.deleteIfExists(replyDbPath);
+      if (prevRoot == null) {
+        System.clearProperty("jfzr.resourceRoot");
+      } else {
+        System.setProperty("jfzr.resourceRoot", prevRoot);
+      }
     }
   }
 
