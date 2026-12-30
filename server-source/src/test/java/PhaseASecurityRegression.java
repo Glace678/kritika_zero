@@ -3,6 +3,8 @@
 // 【线程模型与不变量】所有测试在隔离临时目录执行，绝不读取或修改真实存档数据库。
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增安全修复时补充正反两例并保持临时库清理完整。
 
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import io.netty.channel.embedded.EmbeddedChannel;
@@ -16,6 +18,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.stream.Stream;
 import java.security.MessageDigest;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -63,6 +66,9 @@ import org.jfzr.session.AccountRegistry;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.jfzr.session.SessionManager;
+import org.slf4j.LoggerFactory;
+import org.sqlite.SQLiteErrorCode;
+import org.sqlite.SQLiteException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -870,26 +876,116 @@ public final class PhaseASecurityRegression {
         check(!AdminDbConsole.processCommandFile(db, cmd, linkedDirOut), "symlink parent OUT rejected");
         check(Files.notExists(realSubdir.resolve("admin_out.txt"), LinkOption.NOFOLLOW_LINKS),
             "symlink parent OUT target not created");
+
+        // 6b. Symlink ancestor directory with regular direct parent is rejected, while regular multi-level path succeeds.
+        Path nestedReal = Files.createDirectory(realSubdir.resolve("nested"));
+        Path nestedRegularCmd = nestedReal.resolve("regular_cmd.txt");
+        Path nestedRegularOut = nestedReal.resolve("regular_out.txt");
+        Files.writeString(nestedRegularCmd, baseQuery, StandardCharsets.UTF_8);
+        check(AdminDbConsole.processCommandFile(db, nestedRegularCmd, nestedRegularOut),
+            "nested regular multi-level path succeeds");
+        check(Files.readString(nestedRegularOut, StandardCharsets.UTF_8).contains("OK rows=1"),
+            "nested regular multi-level path produced expected output");
+
+        Path ancestorCmdTarget = nestedReal.resolve("ancestor_cmd.txt");
+        Path ancestorOutTarget = nestedReal.resolve("ancestor_out.txt");
+        Files.writeString(ancestorCmdTarget, baseQuery, StandardCharsets.UTF_8);
+        Path ancestorLinkedCmd = linkSubdir.resolve("nested").resolve("ancestor_cmd.txt");
+        Path ancestorLinkedOut = linkSubdir.resolve("nested").resolve("ancestor_out.txt");
+        Files.deleteIfExists(out);
+        check(!AdminDbConsole.processCommandFile(db, ancestorLinkedCmd, out),
+            "symlink ancestor CMD rejected even when direct parent is regular dir");
+        check(Files.exists(ancestorCmdTarget, LinkOption.NOFOLLOW_LINKS),
+            "symlink ancestor CMD target left untouched");
+        check(Files.notExists(out, LinkOption.NOFOLLOW_LINKS),
+            "OUT not created for symlink ancestor CMD");
+
+        Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
+        check(!AdminDbConsole.processCommandFile(db, cmd, ancestorLinkedOut),
+            "symlink ancestor OUT rejected even when direct parent is regular dir");
+        check(Files.notExists(ancestorOutTarget, LinkOption.NOFOLLOW_LINKS),
+            "symlink ancestor OUT target not created");
       }
 
-      // 7. Closed database failure writes sanitized error code without leaking exception details or paths.
-      Path closedDbPath = workDir.resolve("closed-secret-path.db");
-      Database closedDb = new Database(closedDbPath.toString());
-      closedDb.close();
-      Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
-      Exception caughtClosed = null;
+      // 7. Closed database failure writes sanitized error code and emits [admin-audit] status=ERROR.
+      ch.qos.logback.classic.Logger auditLogger =
+          (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(AdminDbConsole.class);
+      ListAppender<ILoggingEvent> auditAppender = new ListAppender<>();
+      auditAppender.start();
+      auditLogger.addAppender(auditAppender);
       try {
-        AdminDbConsole.processCommandFile(closedDb, cmd, out);
-      } catch (Exception ex) {
-        caughtClosed = ex;
+        Path closedDbPath = workDir.resolve("closed-secret-path.db");
+        Database closedDb = new Database(closedDbPath.toString());
+        closedDb.close();
+        Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
+        Exception caughtClosed = null;
+        try {
+          AdminDbConsole.processCommandFile(closedDb, cmd, out);
+        } catch (Exception ex) {
+          caughtClosed = ex;
+        }
+        check(caughtClosed instanceof SQLException, "closed DB throws SQLException");
+        check(hasAdminAuditError(auditAppender.list, "local-file", "account", "query_failed"),
+            "closed DB processCommandFile emits [admin-audit] status=ERROR code=query_failed");
+        AdminDbConsole.recordFailedCommand(out, caughtClosed);
+        String errOut = Files.readString(out, StandardCharsets.UTF_8);
+        check("ERROR query_failed\n".equals(errOut), "closed DB writes sanitized ERROR query_failed, got: " + errOut);
+        check(!errOut.contains("SQLException") && !errOut.contains("Database is closed")
+            && !errOut.contains(closedDbPath.toString()),
+            "error output does not leak exception class, message, or file path");
+
+        auditAppender.list.clear();
+        Exception caughtDirect = null;
+        try {
+          AdminDbConsole.execute(closedDb, baseQuery);
+        } catch (Exception ex) {
+          caughtDirect = ex;
+        }
+        check(caughtDirect instanceof SQLException, "closed DB direct execute throws SQLException");
+        check(hasAdminAuditError(auditAppender.list, "direct", "account", "query_failed"),
+            "closed DB direct execute emits [admin-audit] status=ERROR code=query_failed");
+
+        // 7b. SQLite busy/lock timeout maps to query_timeout and emits [admin-audit] status=ERROR code=query_timeout.
+        AdminDbConsole.recordFailedCommand(
+            out,
+            new SQLiteException("[SQLITE_BUSY] The database file is locked (database is locked)",
+                SQLiteErrorCode.SQLITE_BUSY));
+        check("ERROR query_timeout\n".equals(Files.readString(out, StandardCharsets.UTF_8)),
+            "SQLiteException(SQLITE_BUSY) writes ERROR query_timeout");
+        AdminDbConsole.recordFailedCommand(
+            out,
+            new SQLiteException("[SQLITE_BUSY_TIMEOUT] busy timeout", SQLiteErrorCode.SQLITE_BUSY_TIMEOUT));
+        check("ERROR query_timeout\n".equals(Files.readString(out, StandardCharsets.UTF_8)),
+            "SQLiteException(SQLITE_BUSY_TIMEOUT) writes ERROR query_timeout");
+
+        auditAppender.list.clear();
+        Path lockedDbPath = workDir.resolve("locked-timeout.db");
+        try (Database lockedDb = new Database(lockedDbPath.toString())) {
+          seedSchema(lockedDb);
+          try (Connection locker = DriverManager.getConnection("jdbc:sqlite:" + lockedDbPath);
+              Statement lockStmt = locker.createStatement()) {
+            lockStmt.execute("PRAGMA locking_mode = EXCLUSIVE");
+            lockStmt.execute("BEGIN EXCLUSIVE");
+            Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
+            Exception caughtLocked = null;
+            try {
+              AdminDbConsole.processCommandFile(lockedDb, cmd, out);
+            } catch (Exception ex) {
+              caughtLocked = ex;
+            }
+            lockStmt.execute("ROLLBACK");
+            check(caughtLocked instanceof SQLException, "locked SQLite DB throws SQLException");
+            check(hasAdminAuditError(auditAppender.list, "local-file", "account", "query_timeout"),
+                "locked SQLite DB emits [admin-audit] status=ERROR table=account code=query_timeout");
+            AdminDbConsole.recordFailedCommand(out, caughtLocked);
+            check("ERROR query_timeout\n".equals(Files.readString(out, StandardCharsets.UTF_8)),
+                "locked SQLite DB recordFailedCommand writes ERROR query_timeout");
+          }
+        }
+      } finally {
+        auditLogger.detachAppender(auditAppender);
+        auditAppender.stop();
       }
-      check(caughtClosed instanceof SQLException, "closed DB throws SQLException");
-      AdminDbConsole.recordFailedCommand(out, caughtClosed);
-      String errOut = Files.readString(out, StandardCharsets.UTF_8);
-      check("ERROR query_failed\n".equals(errOut), "closed DB writes sanitized ERROR query_failed, got: " + errOut);
-      check(!errOut.contains("SQLException") && !errOut.contains("Database is closed")
-          && !errOut.contains(closedDbPath.toString()),
-          "error output does not leak exception class, message, or file path");
 
       AdminDbConsole.recordFailedCommand(out, new SQLTimeoutException("slow query on /secret/path.db"));
       check("ERROR query_timeout\n".equals(Files.readString(out, StandardCharsets.UTF_8)),
@@ -914,6 +1010,23 @@ public final class PhaseASecurityRegression {
         }
       }
     }
+  }
+
+  private static boolean hasAdminAuditError(
+      List<ILoggingEvent> events, String source, String table, String code) {
+    for (ILoggingEvent event : events) {
+      String msg = event.getFormattedMessage();
+      if (msg != null
+          && msg.contains("[admin-audit]")
+          && msg.contains("source=" + source)
+          && msg.contains("operator=")
+          && msg.contains("status=ERROR")
+          && msg.contains("table=" + table)
+          && msg.contains("code=" + code)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static void testP12EntitlementSecurity() throws Exception {
