@@ -443,25 +443,41 @@ public final class FairPlayReportBridge {
       if (collisions.isEmpty()) {
         return List.of();
       }
-      SessionState state = session == null ? null : stateOf(session);
+      long sessionCharId = session != null && session.characterId() > 0 ? session.characterId() : 0L;
       for (EconomyAndProtocolValidator.Collision collision : collisions) {
-        Signal signal = collision.signal();
-        long owner =
-            session != null && session.characterId() > 0
-                ? session.characterId()
-                : collision.first().owner();
-        String account = session != null ? accountOf(session) : "";
-        if (state != null) {
-          state.lastSignal = signal;
-          state.highRisk = true;
-        }
-        recordReadOnlyRiskSignal(db, session, state, owner, account, signal);
+        attributeInventoryCollision(db, session, sessionCharId, collision);
       }
       return collisions;
     } catch (Exception ex) {
-      log.debug("[fairplay] inventory snapshot audit skipped: {}", ex.getMessage());
+      log.warn("[fairplay] inventory snapshot audit failed: {}", ex.getMessage());
       return List.of();
     }
+  }
+
+  private static void attributeInventoryCollision(
+      Database db,
+      Session session,
+      long sessionCharId,
+      EconomyAndProtocolValidator.Collision collision) {
+    Signal signal = collision.signal();
+    long firstOwner = collision.first().owner();
+    long secondOwner = collision.second().owner();
+    attributeCollisionOwner(db, session, sessionCharId, firstOwner, signal);
+    if (secondOwner != firstOwner) {
+      attributeCollisionOwner(db, session, sessionCharId, secondOwner, signal);
+    }
+  }
+
+  private static void attributeCollisionOwner(
+      Database db, Session session, long sessionCharId, long owner, Signal signal) {
+    if (sessionCharId > 0 && owner == sessionCharId) {
+      SessionState state = stateOf(session);
+      state.lastSignal = signal;
+      state.highRisk = true;
+      recordReadOnlyRiskSignal(db, session, state, sessionCharId, accountOf(session), signal);
+      return;
+    }
+    recordReadOnlyRiskSignal(db, null, null, owner, "", signal);
   }
 
   /**

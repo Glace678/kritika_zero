@@ -156,6 +156,7 @@ public final class LiveGmAndBanRegression {
       verifyLoginAuditFailureRollsBackSessionAndOmitsCookie(dir, sessions);
       verifyConcurrentMuteAndReloadConsistency(dir, sessions);
       verifyMailQuotaRestartAndRollbackConsistency(dir, sessions);
+      verifyInventoryAuditAttributionAndDirtyRowIsolation(dir);
     } finally {
       cleanFixture(dir);
     }
@@ -4808,6 +4809,110 @@ public final class LiveGmAndBanRegression {
                 form("action", "send_mail", "owner", "10", "title", "满额超限", "gold", "10"));
         ok(eleventhRes.statusCode() == 400, "11th send_mail rejected 400 after full 10 succeeded");
       }
+    }
+  }
+
+  private static void verifyInventoryAuditAttributionAndDirtyRowIsolation(Path dir)
+      throws Exception {
+    Path dbPath = dir.resolve("fairplay-inventory-attribution.db");
+    Session innocent = new Session("fp-innocent-9001", null, Stage.GAME);
+    innocent.characterId(9001);
+    innocent.account("innocent_player");
+    Session guilty = new Session("fp-guilty-101", null, Stage.GAME);
+    guilty.characterId(101);
+    guilty.account("cheater_101");
+    try (Database auditDb = new Database(dbPath.toString())) {
+      FairPlayReportBridge.clear(innocent);
+      FairPlayReportBridge.clear(guilty);
+      List<String> captchaTargets = new ArrayList<>();
+      FairPlayReportBridge.bindCaptchaIssuer(auditDb, s -> captchaTargets.add(s.id()));
+      try (var conn = auditDb.open()) {
+        AdminSupport.update(
+            conn,
+            "CREATE TABLE IF NOT EXISTS character_inventory("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "character_id INTEGER NOT NULL,"
+                + "item_serial INTEGER NOT NULL,"
+                + "item_serial_hi INTEGER NOT NULL)");
+        AdminSupport.update(
+            conn,
+            "INSERT INTO character_inventory(character_id,item_serial,item_serial_hi) "
+                + "VALUES(101,777001,9),(102,777001,9),(0,888001,1)");
+      }
+
+      var collisions = FairPlayReportBridge.auditInventorySnapshot(auditDb, innocent);
+      ok(collisions.size() == 1, "脏行存在时仍应检出 1 条重复 OID 冲突");
+      var collision = collisions.getFirst();
+      ok(
+          collision.first().owner() == 101L && collision.second().owner() == 102L,
+          "冲突归属应严格为角色 101 与 102");
+      ok(!FairPlayReportBridge.isHighRisk(innocent), "无辜选角会话不应被标记高风险");
+      ok(FairPlayReportBridge.lastSignal(innocent) == Signal.OK, "无辜选角会话 lastSignal 应保持 OK");
+      ok(captchaTargets.isEmpty(), "无辜选角会话不应触发验证码");
+      ok(FairPlayRiskRegistry.size(auditDb) == 2, "风控表应仅包含 char:101 与 char:102 两个条目");
+
+      long nowMs = System.currentTimeMillis();
+      var policy = FairPlayEnforcementEngine.Policy.standard();
+      double innocentScore =
+          FairPlayRiskRegistry.engineFor(auditDb, "innocent_player", 9001L, policy)
+              .assessMonotonic(9001L, nowMs, Signal.OK)
+              .score();
+      ok(innocentScore == 0.0, "无辜玩家风控分应保持 0.0，实际=" + innocentScore);
+      double owner101Score =
+          FairPlayRiskRegistry.engineFor(auditDb, "", 101L, policy)
+              .assessMonotonic(101L, nowMs, Signal.OK)
+              .score();
+      double owner102Score =
+          FairPlayRiskRegistry.engineFor(auditDb, "", 102L, policy)
+              .assessMonotonic(102L, nowMs, Signal.OK)
+              .score();
+      ok(owner101Score >= 99.0 && owner102Score >= 99.0, "真实冲突角色 101/102 均应累计 DUPLICATE_OID 风险分");
+
+      var obs = SessionObservations.list(auditDb);
+      ok(
+          obs.stream().anyMatch(r -> Long.valueOf(101L).equals(r.get("owner")) && Signal.Kind.DUPLICATE_OID.equals(r.get("category"))),
+          "char:101 应收到 DUPLICATE_OID 观察证据");
+      ok(
+          obs.stream().anyMatch(r -> Long.valueOf(102L).equals(r.get("owner")) && Signal.Kind.DUPLICATE_OID.equals(r.get("category"))),
+          "char:102 应收到 DUPLICATE_OID 观察证据");
+      ok(
+          obs.stream().noneMatch(r -> Long.valueOf(9001L).equals(r.get("owner"))),
+          "无辜角色 9001 不应出现在 DUPLICATE_OID 观察证据中");
+
+      try (var conn = auditDb.open()) {
+        ok(
+            AdminSupport.scalar(conn, "SELECT COUNT(*) FROM character_inventory") == 3,
+            "只读库存审计不得修改或删除 character_inventory 任何行");
+      }
+
+      boolean threwOnInvalidConsistency = false;
+      try {
+        EconomyAndProtocolValidator.consistency(
+            List.of(
+                new EconomyAndProtocolValidator.Entry(
+                    1L,
+                    new EconomyAndProtocolValidator.Position(
+                        0L, EconomyAndProtocolValidator.Container.BAG, 1L))));
+      } catch (IllegalArgumentException expected) {
+        threwOnInvalidConsistency = "missing identity".equals(expected.getMessage());
+      }
+      ok(threwOnInvalidConsistency, "consistency() 对显式无效输入仍须抛出 IllegalArgumentException");
+
+      var guiltyCollisions = FairPlayReportBridge.auditInventorySnapshot(auditDb, guilty);
+      ok(guiltyCollisions.size() == 1, "涉事角色 101 选角审计仍检出 1 条冲突");
+      ok(FairPlayReportBridge.isHighRisk(guilty), "涉事角色 101 选角应标记高风险");
+      ok(
+          FairPlayReportBridge.lastSignal(guilty).kind() == Signal.Kind.DUPLICATE_OID,
+          "涉事角色 101 lastSignal 应为 DUPLICATE_OID");
+      double guiltyScore =
+          FairPlayRiskRegistry.engineFor(auditDb, "cheater_101", 101L, policy)
+              .assessMonotonic(101L, System.currentTimeMillis(), Signal.OK)
+              .score();
+      ok(guiltyScore >= 99.0, "涉事角色 101 账号应累计 DUPLICATE_OID 风险分");
+    } finally {
+      FairPlayReportBridge.clear(innocent);
+      FairPlayReportBridge.clear(guilty);
+      Files.deleteIfExists(dbPath);
     }
   }
 }

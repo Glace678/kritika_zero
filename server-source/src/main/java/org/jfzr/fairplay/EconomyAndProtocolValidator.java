@@ -7,6 +7,8 @@ package org.jfzr.fairplay;
 
 import java.util.*;
 import java.sql.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import static org.jfzr.fairplay.Signal.issue;
 import static org.jfzr.fairplay.Signal.Kind.*;
 
@@ -15,6 +17,7 @@ import static org.jfzr.fairplay.Signal.Kind.*;
  * snapshot.
  */
 public final class EconomyAndProtocolValidator {
+  private static final Logger log = LoggerFactory.getLogger(EconomyAndProtocolValidator.class);
   public enum Source {
     LOOT,
     QUEST,
@@ -67,17 +70,27 @@ public final class EconomyAndProtocolValidator {
   public static List<Collision> inventory(Connection connection, Collection<Entry> other)
       throws SQLException {
     var entries = new ArrayList<>(other);
+    int skippedInvalidOwnerRows = 0;
     try (var statement = connection.createStatement();
         var rows =
             statement.executeQuery(
                 "SELECT id,character_id,item_serial,item_serial_hi FROM character_inventory")) {
       while (rows.next()) {
+        long owner = rows.getLong(2);
+        if (owner <= 0) {
+          skippedInvalidOwnerRows++;
+          continue;
+        }
         long oid = Integer.toUnsignedLong(rows.getInt(3)) | ((long) rows.getInt(4) << 32);
         if (oid != 0) {
-          entries.add(
-              new Entry(oid, new Position(rows.getLong(2), Container.BAG, rows.getLong(1))));
+          entries.add(new Entry(oid, new Position(owner, Container.BAG, rows.getLong(1))));
         }
       }
+    }
+    if (skippedInvalidOwnerRows > 0) {
+      log.warn(
+          "[fairplay] skipped {} character_inventory rows with invalid character_id <= 0",
+          skippedInvalidOwnerRows);
     }
     return consistency(entries);
   }
