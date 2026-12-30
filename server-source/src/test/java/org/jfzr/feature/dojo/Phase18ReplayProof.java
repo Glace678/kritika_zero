@@ -199,6 +199,57 @@ public final class Phase18ReplayProof {
     if (countTempRecordDirs(archiveDir) != 0) {
       throw new AssertionError("leaked .p18-record-* directory after RuntimeException");
     }
+    verifyArchiveFailureState(root, archiveDir);
+  }
+
+  private static void verifyArchiveFailureState(Path root, Path archiveDir) throws Exception {
+    Path marker = root.resolve("flaky-zstd.once");
+    Path flakyZstd = root.resolve("flaky-zstd.sh");
+    String script =
+        "#!/bin/sh\n"
+            + "if [ ! -e \"" + marker + "\" ]; then\n"
+            + "  : > \"" + marker + "\"\n"
+            + "  exit 1\n"
+            + "fi\n"
+            + "printf 'ZSTD'\n";
+    Files.writeString(flakyZstd, script, StandardCharsets.UTF_8);
+    Files.setPosixFilePermissions(flakyZstd, PosixFilePermissions.fromString("rwxr-xr-x"));
+    Path failedTarget = archiveDir.resolve("failed.kd2");
+    int[][] sample = new int[1][11];
+    try (var archive =
+        new MatchReplayArchiveService(
+            failedTarget, flakyZstd, MatchReplayArchiveService.Source.OBSERVED_DOJO, 20, 1)) {
+      for (int i = 0; i < 99; i++) {
+        archive.append(sample);
+      }
+      boolean failedOnSpan = false;
+      try {
+        archive.append(sample);
+      } catch (IOException expected) {
+        failedOnSpan = true;
+      }
+      if (!failedOnSpan) {
+        throw new AssertionError("100th frame append must fail when first Zstd run fails");
+      }
+      try {
+        archive.append(sample);
+        throw new AssertionError("append after failure must throw IllegalStateException");
+      } catch (IllegalStateException expected) {
+        // expected IllegalStateException after writeBlock failure
+      }
+      try {
+        archive.seal();
+        throw new AssertionError("seal after failure must throw IllegalStateException");
+      } catch (IllegalStateException expected) {
+        // expected IllegalStateException after writeBlock failure
+      }
+    }
+    if (Files.exists(failedTarget)) {
+      throw new AssertionError("failed replay must not publish target .kd2");
+    }
+    if (countTempRecordDirs(archiveDir) != 0) {
+      throw new AssertionError("leaked .p18-record-* directory after writeBlock failure");
+    }
   }
 
   private static int readTrustedSchema(PracticeGhostStore store) throws Exception {
