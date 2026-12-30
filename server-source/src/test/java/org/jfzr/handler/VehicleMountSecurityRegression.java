@@ -239,6 +239,7 @@ public final class VehicleMountSecurityRegression {
     check(("1:" + bikeHash + ":" + BIKE_ID).equals(readRideState(db, 1L)), "village warp keeps mount");
     check(drainRidePackets(riderCh).isEmpty(), "village warp emits no dismount packet");
     drainAll(riderCh);
+    StageLifecycleRouter.clearEntryInProgress(rider);
 
     // 跨图切入副本 DUNGEON -> 自动下马并通知 VILLAGE_B 同城玩家
     CrossStageTransfer.useCrossStageLink(
@@ -256,6 +257,7 @@ public final class VehicleMountSecurityRegression {
     check(peerDismounts.size() == 1, "CrossStageTransfer broadcast dismount to village B peer");
     checkRidePacket(riderDismounts.get(0), VehicleValidationService.RESULT_OK, 1001, 0, "cross-stage rider dismount");
     checkRidePacket(peerDismounts.get(0), VehicleValidationService.RESULT_OK, 1001, 0, "cross-stage peer dismount");
+    StageLifecycleRouter.clearEntryInProgress(rider);
 
     // 未骑乘态再次跨图切副本 -> 幂等无写库无广播
     long updatedBefore = readUpdatedAt(db, 1L);

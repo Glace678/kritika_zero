@@ -125,13 +125,17 @@ final class StageLifecycleRouter {
     }
   }
 
+  static boolean tryAcquireEntry(Session clientSession) {
+    return clientSession != null && ENTRY_IN_PROGRESS.add(clientSession);
+  }
+
   static void clearEntryInProgress(Session clientSession) {
     if (clientSession != null) {
       ENTRY_IN_PROGRESS.remove(clientSession);
     }
   }
 
-  private static boolean isSessionChannelActive(Session clientSession) {
+  static boolean isSessionChannelActive(Session clientSession) {
     return clientSession != null
         && !clientSession.isRevoked()
         && clientSession.channel() != null
@@ -188,7 +192,7 @@ final class StageLifecycleRouter {
       rejectEntry(game, clientSession, "session channel inactive");
       return;
     }
-    if (!ENTRY_IN_PROGRESS.add(clientSession)) {
+    if (!tryAcquireEntry(clientSession)) {
       rejectEntry(game, clientSession, "stage entry already in progress");
       return;
     }
@@ -347,7 +351,7 @@ final class StageLifecycleRouter {
     }
   }
 
-  private static void cleanupAfterSendFailure(Session clientSession) {
+  static void cleanupAfterSendFailure(Session clientSession) {
     clientSession.leaveStageRoom();
     if (clientSession.channel() != null && clientSession.channel().isOpen()) {
       clientSession.channel().close();
@@ -385,25 +389,33 @@ final class StageLifecycleRouter {
     StageLoadRouter.clearLoadedMark(clientSession);
     clearEntryInProgress(clientSession);
   }
-  private static void resetRunState(Session clientSession) {
+  static void resetRunCombatState(Session clientSession, boolean toVillage, String nextRunId) {
+    clientSession.resetQuestActors();
     clientSession.stageRoom().transfers().resetRun(clientSession);
     clientSession.leaveStageRoom();
     clientSession.pendingSpawnBodies(null);
     clientSession.monsterDeathOpenedDoor(false);
     StageLoadRouter.clearLoadedMark(clientSession);
-    if (!clientSession.villageEntry()) {
-      String runId = UUID.randomUUID().toString();
-      clientSession.dungeonRunId(runId);
+    clientSession.combatPlayerHp(-1.0);
+    clientSession.combatPlayerMp(-1.0);
+    clientSession.combatHits(0);
+    if (!toVillage) {
+      clientSession.pendingVillageReturn(null);
+      clientSession.dungeonRunId(nextRunId);
       clientSession.dungeonRunStartedAtMillis(System.currentTimeMillis());
-      recordRunStartNanos(clientSession, runId, System.nanoTime());
+      recordRunStartNanos(clientSession, nextRunId, System.nanoTime());
     } else {
       clientSession.dungeonRunId(null);
       clientSession.dungeonRunStartedAtMillis(0L);
-      RUN_START_NANOS.remove(clientSession);
+      recordRunStartNanos(clientSession, null, 0L);
       DungeonEntry.clearReceipt(clientSession);
     }
-    clientSession.combatPlayerHp(-1.0);
-    clientSession.combatHits(0);
+  }
+
+  private static void resetRunState(Session clientSession) {
+    boolean toVillage = clientSession.villageEntry();
+    String nextRunId = toVillage ? null : UUID.randomUUID().toString();
+    resetRunCombatState(clientSession, toVillage, nextRunId);
     clientSession.sectorResetStage(clientSession.currentStage());
     clientSession.stageRoom().combat().resetSectorClear();
     log.info("[Game]   ★进入关卡 {} ⇒ 已重置清场/怪物 Serial 状态（段下发前）", clientSession.currentStage());
