@@ -1,7 +1,7 @@
-/* 【模块职责】维护战令权威赛季、步数进度与档位解锁资格，并在单事务内校验和发放 0x9ECF 奖励。
- * 【上游入口与下游输出】P12ProgressionMiscService 与 P12CashShop 调用；读写 battle_pass_* 及 progression_reward_claim。
- * 【线程模型与不变量】0x9ECF 禁止推进进度或自动递增步数；校验、去重与发奖同属单次 BEGIN IMMEDIATE 事务，失败全量回滚。
- * 【安全修改指南（供人类与轻量 AI 阅读）】改动校验或同步键后运行 Phase19ProgressionProof 与 PhaseDProgressionRegression。
+/* 【模块职责】维护战令权威赛季、日常点数步数对账、档位解锁资格、0x9ECF 领奖与 0xF95E 同步构包。
+ * 【上游入口与下游输出】P12ProgressionMiscService、BattlePassRoyalAndReturnService 与 P12CashShop 调用；只读 p4_daily_mission，读写 battle_pass_* 及 progression_reward_claim。
+ * 【线程模型与不变量】0x9ECF 与 0xF250 在同一 BEGIN IMMEDIATE 事务内基于 p4_daily_mission 单调推进 unlocked_step，绝不松动付费档位门禁；校验、去重与发奖失败全量回滚。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改动校验、同步键或 0xF95E 构包后运行 BattlePassRoyalAndReturnRegression、PhaseDProgressionRegression 与 P12AllWavesRegression。
  */
 
 package org.jfzr.feature;
@@ -10,13 +10,20 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
 
 /** Server-authoritative battle-pass progress, tier entitlement, and 0x9ECF reward claim service. */
 public final class BattlePassRewardService {
@@ -25,6 +32,14 @@ public final class BattlePassRewardService {
   public static final int PAID_GRADE = 2;
   public static final int MAX_GRADE = 10;
   public static final int MAX_STEP = 1000;
+  public static final int POINTS_PER_STEP = 100;
+  public static final int S2C_SYNC_BATTLE_PASS = 0xF95E;
+  public static final long DEFAULT_SEASON_DURATION_SECONDS = 30L * 86400L;
+
+  public static final String OVERRIDE_SYNC_BP_OPCODE = "syncBattlePassOpcode";
+  public static final String OVERRIDE_SYNC_BP_POINTS = "syncBattlePassBp";
+  public static final String OVERRIDE_SYNC_BP_STEP = "syncBattlePassStep";
+  public static final String OVERRIDE_SYNC_BP_PUSH_HEX = "syncBattlePassPushHex";
 
   public static final int RESULT_OK = 0;
   public static final int RESULT_INVALID_REQUEST = 1;
@@ -34,11 +49,18 @@ public final class BattlePassRewardService {
   public static final int RESULT_STEP_LOCKED = 5;
   public static final int RESULT_DELIVERY_FAILED = 6;
 
-  private record SeasonConfig(String seasonId, int maxStep, int maxGrade) {}
+  public record SeasonConfig(String seasonId, int maxStep, int maxGrade) {}
+
+  public record DailySyncResult(int bpPoints, int unlockedStep) {}
 
   private record ProgressRow(int unlockedStep, int maxUnlockedGrade, boolean royalUnlocked) {}
 
-  private record ClaimOutcome(int resultCode, ProgressionRewardGrantor.GrantResult grant) {}
+  private record ClaimOutcome(
+      int resultCode,
+      ProgressionRewardGrantor.GrantResult grant,
+      int bpPoints,
+      int unlockedStep,
+      Packet syncPush) {}
 
   private BattlePassRewardService() {}
 
@@ -138,6 +160,71 @@ public final class BattlePassRewardService {
     }
   }
 
+  public static DailySyncResult syncProgressFromDailyTodo(
+      P12WaveStateDao stateDao, long characterId, SeasonConfig season) {
+    return stateDao.runAtomic(true, conn -> syncProgressFromDailyTodo(conn, characterId, season));
+  }
+
+  public static DailySyncResult syncProgressFromDailyTodo(
+      Connection conn, long characterId, SeasonConfig season) throws SQLException {
+    if (characterId <= 0L || characterId > Integer.MAX_VALUE) {
+      return new DailySyncResult(0, 0);
+    }
+    SeasonConfig active = season == null ? resolveActiveSeason(conn) : season;
+    if (active == null) {
+      return new DailySyncResult(0, 0);
+    }
+    int totalPoints = readClaimedDailyPoints(conn, characterId);
+    int derivedStep = Math.min(active.maxStep(), totalPoints / POINTS_PER_STEP);
+    if (derivedStep > 0 && TradeModels.tableExists(conn, "battle_pass_progress")) {
+      advanceProgress(conn, (int) characterId, active.seasonId(), derivedStep);
+    }
+    return new DailySyncResult(totalPoints, readProgress(conn, (int) characterId, active.seasonId()).unlockedStep());
+  }
+
+  public static Packet buildSyncBattlePassPush(P12WaveStateDao stateDao, long characterId) {
+    return stateDao.runAtomic(
+        false,
+        conn -> buildSyncBattlePassPush(
+            conn, characterId, resolveActiveSeason(conn), readClaimedDailyPoints(conn, characterId)));
+  }
+
+  public static Packet buildSyncBattlePassPush(
+      P12WaveStateDao stateDao, long characterId, SeasonConfig season, int bpPoints) {
+    return stateDao.runAtomic(false, conn -> buildSyncBattlePassPush(conn, characterId, season, bpPoints));
+  }
+
+  public static Packet buildSyncBattlePassPush(
+      Connection conn, long characterId, SeasonConfig season, int bpPoints) throws SQLException {
+    SeasonConfig active = season == null ? resolveActiveSeason(conn) : season;
+    String seasonId = active == null ? DEFAULT_SEASON : active.seasonId();
+    ProgressRow progress =
+        characterId > 0L && characterId <= Integer.MAX_VALUE
+            ? readProgress(conn, (int) characterId, seasonId)
+            : new ProgressRow(0, FREE_GRADE, false);
+    long royalOid = progress.royalUnlocked() && characterId > 0L ? characterId : 0L;
+    long expiryMicros = Phase9Payloads.micros(resolveSeasonExpiryEpochSeconds(conn, seasonId));
+    Map<String, Object> fields = new LinkedHashMap<>();
+    fields.put("Info", "16655:17110");
+    fields.put("Bp", Integer.toUnsignedLong(Math.max(0, bpPoints)));
+    fields.put("Grade", (long) progress.maxUnlockedGrade());
+    fields.put("RewardedLevel", buildRewardedLevelMap(conn, characterId, seasonId));
+    fields.put("RoyalOidPlayer", royalOid);
+    fields.put("SeasonExpiry", expiryMicros);
+    return P12BinaryWireCodec.encodeS2c(S2C_SYNC_BATTLE_PASS, fields);
+  }
+
+  static void putSyncBattlePassOverrides(
+      Map<String, Object> overrides, int bpPoints, int unlockedStep, Packet syncPush) {
+    if (syncPush == null) {
+      return;
+    }
+    overrides.put(OVERRIDE_SYNC_BP_OPCODE, S2C_SYNC_BATTLE_PASS);
+    overrides.put(OVERRIDE_SYNC_BP_POINTS, Math.max(0, bpPoints));
+    overrides.put(OVERRIDE_SYNC_BP_STEP, Math.max(0, unlockedStep));
+    overrides.put(OVERRIDE_SYNC_BP_PUSH_HEX, HexFormat.of().formatHex(syncPush.body()));
+  }
+
   static void handleRewardRequest(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
     int[] parsed = parseGradeAndStep(packet.body());
@@ -171,22 +258,26 @@ public final class BattlePassRewardService {
   private static ClaimOutcome claimAtomic(
       Connection conn, int characterId, int grade, int step) throws SQLException {
     if (!hasCharacterRow(conn, characterId)) {
-      return new ClaimOutcome(RESULT_INVALID_REQUEST, null);
+      return new ClaimOutcome(RESULT_INVALID_REQUEST, null, 0, 0, null);
     }
     SeasonConfig season = resolveActiveSeason(conn);
     if (season == null) {
-      return new ClaimOutcome(RESULT_SEASON_INACTIVE, null);
+      return new ClaimOutcome(RESULT_SEASON_INACTIVE, null, 0, 0, null);
     }
+    DailySyncResult synced = syncProgressFromDailyTodo(conn, characterId, season);
     ProgressRow progress = readProgress(conn, characterId, season.seasonId());
+    int code;
+    ProgressionRewardGrantor.GrantResult grant = null;
     if (grade > season.maxGrade() || grade > progress.maxUnlockedGrade()) {
-      return new ClaimOutcome(RESULT_GRADE_LOCKED, null);
+      code = RESULT_GRADE_LOCKED;
+    } else if (step > season.maxStep() || step > progress.unlockedStep()) {
+      code = RESULT_STEP_LOCKED;
+    } else {
+      grant = executeGrant(conn, characterId, season.seasonId(), grade, step);
+      code = grant.newlyClaimed() ? RESULT_OK : RESULT_ALREADY_CLAIMED;
     }
-    if (step > season.maxStep() || step > progress.unlockedStep()) {
-      return new ClaimOutcome(RESULT_STEP_LOCKED, null);
-    }
-    ProgressionRewardGrantor.GrantResult grant = executeGrant(conn, characterId, season.seasonId(), grade, step);
-    int code = grant.newlyClaimed() ? RESULT_OK : RESULT_ALREADY_CLAIMED;
-    return new ClaimOutcome(code, grant);
+    Packet push = buildSyncBattlePassPush(conn, characterId, season, synced.bpPoints());
+    return new ClaimOutcome(code, grant, synced.bpPoints(), progress.unlockedStep(), push);
   }
 
   private static ProgressionRewardGrantor.GrantResult executeGrant(
@@ -202,7 +293,10 @@ public final class BattlePassRewardService {
     }
   }
 
-  private static SeasonConfig resolveActiveSeason(Connection conn) throws SQLException {
+  static SeasonConfig resolveActiveSeason(Connection conn) throws SQLException {
+    if (!TradeModels.tableExists(conn, "battle_pass_season")) {
+      return new SeasonConfig(DEFAULT_SEASON, MAX_STEP, MAX_GRADE);
+    }
     try (PreparedStatement countStmt = conn.prepareStatement("SELECT COUNT(*) FROM battle_pass_season");
         ResultSet countRs = countStmt.executeQuery()) {
       if (countRs.next() && countRs.getInt(1) == 0) {
@@ -221,8 +315,104 @@ public final class BattlePassRewardService {
     }
   }
 
+  private static int readClaimedDailyPoints(Connection conn, long characterId) throws SQLException {
+    if (characterId <= 0L || !TradeModels.tableExists(conn, "p4_daily_mission")) {
+      return 0;
+    }
+    String sql =
+        "SELECT COALESCE(SUM(points), 0) FROM p4_daily_mission "
+            + "WHERE owner = ? AND claimed_at > 0";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        long total = rs.next() ? rs.getLong(1) : 0L;
+        return (int) Math.max(0L, Math.min(Integer.MAX_VALUE, total));
+      }
+    }
+  }
+
+  private static P12BinaryWireCodec.ContainerPayload buildRewardedLevelMap(
+      Connection conn, long characterId, String seasonId) throws SQLException {
+    if (characterId <= 0L || !TradeModels.tableExists(conn, "progression_reward_claim")) {
+      return P12BinaryWireCodec.ContainerPayload.mapOf(List.of());
+    }
+    Map<Integer, Integer> maxStepByGrade = new TreeMap<>();
+    String prefix = seasonId + "_g";
+    String sql =
+        "SELECT reward_key FROM progression_reward_claim "
+            + "WHERE character_id = ? AND reward_scope = ? AND reward_key LIKE ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setString(2, ProgressionRewardGrantor.SCOPE_BATTLE_PASS);
+      ps.setString(3, prefix + "%");
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          parseClaimKey(rs.getString(1), prefix, maxStepByGrade);
+        }
+      }
+    }
+    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(maxStepByGrade.size());
+    for (Map.Entry<Integer, Integer> entry : maxStepByGrade.entrySet()) {
+      entries.add(
+          Map.entry(
+              new PacketWriter().u32(entry.getKey()).toByteArray(),
+              new PacketWriter().u32(entry.getValue()).toByteArray()));
+    }
+    return P12BinaryWireCodec.ContainerPayload.mapOf(entries);
+  }
+
+  private static void parseClaimKey(
+      String key, String prefix, Map<Integer, Integer> maxStepByGrade) {
+    if (key == null || !key.startsWith(prefix)) {
+      return;
+    }
+    int stepSep = key.indexOf("_s", prefix.length());
+    if (stepSep <= prefix.length() || stepSep + 2 >= key.length()) {
+      return;
+    }
+    int grade = parsePositiveInt(key.substring(prefix.length(), stepSep));
+    int step = parsePositiveInt(key.substring(stepSep + 2));
+    if (grade >= FREE_GRADE && step >= 1) {
+      maxStepByGrade.merge(grade, step, Math::max);
+    }
+  }
+
+  private static int parsePositiveInt(String text) {
+    if (text.isEmpty() || text.length() > 9) {
+      return -1;
+    }
+    for (int i = 0; i < text.length(); i++) {
+      char ch = text.charAt(i);
+      if (ch < '0' || ch > '9') {
+        return -1;
+      }
+    }
+    return Integer.parseInt(text);
+  }
+
+  private static long resolveSeasonExpiryEpochSeconds(Connection conn, String seasonId)
+      throws SQLException {
+    long baseEpoch = System.currentTimeMillis() / 1000L;
+    if (!TradeModels.tableExists(conn, "battle_pass_season")) {
+      return baseEpoch + DEFAULT_SEASON_DURATION_SECONDS;
+    }
+    String sql = "SELECT updated_at FROM battle_pass_season WHERE season_id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, seasonId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next() && rs.getLong(1) > 0L) {
+          baseEpoch = rs.getLong(1);
+        }
+      }
+    }
+    return baseEpoch + DEFAULT_SEASON_DURATION_SECONDS;
+  }
+
   private static ProgressRow readProgress(Connection conn, int characterId, String seasonId)
       throws SQLException {
+    if (!TradeModels.tableExists(conn, "battle_pass_progress")) {
+      return new ProgressRow(0, FREE_GRADE, false);
+    }
     String sql =
         "SELECT unlocked_step, max_unlocked_grade, royal_unlocked "
             + "FROM battle_pass_progress WHERE character_id = ? AND season_id = ?";
@@ -252,6 +442,8 @@ public final class BattlePassRewardService {
 
   private static void applyOutcome(
       Map<String, Object> overrides, int grade, int step, ClaimOutcome outcome) {
+    putSyncBattlePassOverrides(
+        overrides, outcome.bpPoints(), outcome.unlockedStep(), outcome.syncPush());
     if (outcome.resultCode() == RESULT_OK && outcome.grant() != null) {
       ProgressionRewardGrantor.GrantResult grant = outcome.grant();
       overrides.put("Result", RESULT_OK);

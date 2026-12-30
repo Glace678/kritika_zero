@@ -82,6 +82,7 @@ public final class P12ProgressionMiscService {
   public static final int S2C_AAS_NOTIFY_STATE = 0x1B4D;
   public static final int S2C_CUSTOMIZING_CHANGE = 0x66AA;
   public static final int S2C_SUBMISSION_COMPLETE = 0x85F5;
+  public static final int S2C_SYNC_BATTLE_PASS = BattlePassRewardService.S2C_SYNC_BATTLE_PASS;
 
   private static final ConcurrentHashMap<Integer, String> AUTOBATTLE_STATE =
       new ConcurrentHashMap<>();
@@ -325,6 +326,18 @@ public final class P12ProgressionMiscService {
     values.put("TotalPoint", Math.max(0L, totalPoint));
     values.put("CompleteMissionId", missionId == null ? "" : missionId);
     return P12BinaryWireCodec.encodeS2c(S2C_SUBMISSION_COMPLETE, values);
+  }
+
+  public static Packet buildSyncBattlePassPush(P12WaveStateDao stateDao, long characterId) {
+    return BattlePassRewardService.buildSyncBattlePassPush(stateDao, characterId);
+  }
+
+  public static Packet buildSyncBattlePassPush(
+      P12WaveStateDao stateDao,
+      long characterId,
+      BattlePassRewardService.SeasonConfig season,
+      int bpPoints) {
+    return BattlePassRewardService.buildSyncBattlePassPush(stateDao, characterId, season, bpPoints);
   }
 
 }
