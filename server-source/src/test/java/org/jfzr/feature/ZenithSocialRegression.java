@@ -432,13 +432,20 @@ public final class ZenithSocialRegression {
     }
   }
 
+  private static byte[] mentorRegist(int timeType, String title, String message) {
+    return new PacketWriter().u16(timeType).bytes(wide(title)).bytes(wide(message)).toByteArray();
+  }
+
   private void mentors() throws Exception {
     Session alt = actor(104, FIRST, "Alice");
     Session unselected = actor(0, FIRST, "Alice");
-    var bobReg = expect(bob, P12FriendMentorService.OP_REGIST_MENTOR, EMPTY, true);
+    byte[] bobRegBody = mentorRegist(1, "Snow Mentor", "Welcome");
+    var bobReg = expect(bob, P12FriendMentorService.OP_REGIST_MENTOR, bobRegBody, true);
     long bobRegistId = number(bobReg, "OidRegist");
     check(bobRegistId > 0 && "Snow".equals(bobReg.get("CharacterName")), "mentor regist name");
-    var altReg = expect(alt, P12FriendMentorService.OP_REGIST_MENTOR, EMPTY, true);
+    check("Snow Mentor".equals(bobReg.get("Title")) && !((String) bobReg.get("ClassType")).isBlank(),
+        "mentor regist fields and ClassType");
+    var altReg = expect(alt, P12FriendMentorService.OP_REGIST_MENTOR, mentorRegist(0, "Alt", "Hi"), true);
     long altRegistId = number(altReg, "OidRegist");
 
     // Unselected session rejected across mentor read/write opcodes
@@ -459,7 +466,7 @@ public final class ZenithSocialRegression {
       online.account("Alice");
       List<Packet> frames = new ArrayList<>();
       check(P12WaveRouter.dispatch(db, P12WaveRouter.batchEngineFor(db), online,
-          new Packet(P12FriendMentorService.OP_REGIST_MENTOR, EMPTY), frames::add), "mentor net routed");
+          new Packet(P12FriendMentorService.OP_REGIST_MENTOR, bobRegBody), frames::add), "mentor net routed");
       check(frames.size() == 1, "mentor net reply count");
       Map<String, Object> denied = P12BinaryWireCodec.decodeReply(
           P12BinaryWireCodec.route(P12FriendMentorService.OP_REGIST_MENTOR), frames.getFirst().body());
@@ -475,10 +482,11 @@ public final class ZenithSocialRegression {
     expect(alice, P12FriendMentorService.OP_APPLY_MENTOR, new PacketWriter().u64(altRegistId).u64(104L).toByteArray(), false);
     expect(alice, P12FriendMentorService.OP_APPLY_MENTOR, new PacketWriter().u64(0L).u64(103L).toByteArray(), false);
 
-    // Valid apply, unauthorized reply rejected, valid reply accepted, duplicate reply rejected
+    // Valid apply, short/unauthorized reply rejected, valid reply accepted, duplicate reply rejected
     byte[] applyBob = new PacketWriter().u64(bobRegistId).u64(102L).toByteArray();
     long applyId = number(expect(alice, P12FriendMentorService.OP_APPLY_MENTOR, applyBob, true), "OidApply");
-    byte[] replyBob = new PacketWriter().u64(applyId).toByteArray();
+    expect(bob, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(applyId).toByteArray(), false);
+    byte[] replyBob = new PacketWriter().u64(applyId).u8(1).toByteArray();
     expect(casey, P12FriendMentorService.OP_REPLY_MENTOR, replyBob, false);
     expect(bob, P12FriendMentorService.OP_REPLY_MENTOR, replyBob, true);
     expect(bob, P12FriendMentorService.OP_REPLY_MENTOR, replyBob, false);
@@ -500,8 +508,13 @@ public final class ZenithSocialRegression {
     check(applyList.oid() > 0L, "mentor apply expired time");
     check(applyList.u16() == 1 && applyList.u16() == 10 && applyList.number() == 1, "mentor apply page");
     applyList.done();
-    expect(alice, P12FriendMentorService.OP_BREAK_MENTOR, EMPTY, true);
-    expect(bob, P12FriendMentorService.OP_DELETE_MENTOR, EMPTY, true);
+    // Negotiated break + agree (no penalty) & delete own registration
+    expect(alice, P12FriendMentorService.OP_BREAK_MENTOR,
+        new PacketWriter().u32(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE).u64(applyId).toByteArray(), true);
+    expect(bob, P12FriendMentorService.OP_BREAK_MENTOR_AGREE,
+        new PacketWriter().u64(applyId).u8(1).toByteArray(), true);
+    expect(bob, P12FriendMentorService.OP_DELETE_MENTOR,
+        new PacketWriter().u64(bobRegistId).u64(0L).toByteArray(), true);
     check("BROKEN".equals(scalar("SELECT status FROM p12_mentor_binding WHERE id=" + applyId)), "mentor broken");
   }
 
@@ -547,8 +560,8 @@ public final class ZenithSocialRegression {
     }
     Session aliceAlt = actor(104, FIRST, "Alice");
     Session bobAlt = actor(105, SECOND, "Bob");
-    long aliceReg = number(expect(alice, P12FriendMentorService.OP_REGIST_MENTOR, EMPTY, true), "OidRegist");
-    long aliceAltReg = number(expect(aliceAlt, P12FriendMentorService.OP_REGIST_MENTOR, EMPTY, true), "OidRegist");
+    long aliceReg = number(expect(alice, P12FriendMentorService.OP_REGIST_MENTOR, mentorRegist(1, "AliceM", "Hi"), true), "OidRegist");
+    long aliceAltReg = number(expect(aliceAlt, P12FriendMentorService.OP_REGIST_MENTOR, mentorRegist(1, "AltM", "Hi"), true), "OidRegist");
 
     // 1. Alice(101) blocks Bob(102) -> Bob(102) and BobAlt(105) blocked from applying to AliceAlt(104)
     expect(alice, P12FriendMentorService.OP_ADD_BLOCKING, wide("Snow"), true);
@@ -576,7 +589,7 @@ public final class ZenithSocialRegression {
         "blocking updated pending mentor application to BROKEN");
     check(!P12FriendMentorService.replyMentor(dao, 101L, pendingId, true),
         "replyMentor denied after pending broken by block");
-    expect(alice, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(pendingId).toByteArray(), false);
+    expect(alice, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(pendingId).u8(1).toByteArray(), false);
 
     // 3. Legacy pre-existing PENDING row while blocked -> replyMentor returns false
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
@@ -597,11 +610,13 @@ public final class ZenithSocialRegression {
     // 4. Positive control: unblock restores mentor apply + reply
     expect(bob, P12FriendMentorService.OP_DELETE_BLOCKING, wide("Wind"), true);
     long restoredId = number(expect(bob, P12FriendMentorService.OP_APPLY_MENTOR, applyAlice, true), "OidApply");
-    expect(alice, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(restoredId).toByteArray(), true);
+    expect(alice, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(restoredId).u8(1).toByteArray(), true);
     check("ACTIVE".equals(scalar("SELECT status FROM p12_mentor_binding WHERE id=" + restoredId)),
         "unblocking restored mentor apply and reply");
-    expect(alice, P12FriendMentorService.OP_DELETE_MENTOR, EMPTY, true);
-    expect(aliceAlt, P12FriendMentorService.OP_DELETE_MENTOR, EMPTY, true);
+    expect(alice, P12FriendMentorService.OP_DELETE_MENTOR,
+        new PacketWriter().u64(aliceReg).u64(0L).toByteArray(), true);
+    expect(aliceAlt, P12FriendMentorService.OP_DELETE_MENTOR,
+        new PacketWriter().u64(aliceAltReg).u64(0L).toByteArray(), true);
   }
 
   private List<Packet> embeddedTutorial(Session online, byte[] body) {

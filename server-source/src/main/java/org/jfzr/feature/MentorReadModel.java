@@ -404,6 +404,101 @@ final class MentorReadModel {
     }
   }
 
+  record CharacterMentorProfile(String classType, int level, long villageDps, boolean isOvercome) {}
+
+  static CharacterMentorProfile queryCharacterProfile(Connection conn, long characterId)
+      throws SQLException {
+    int classId = 0;
+    int level = 1;
+    try (PreparedStatement ps =
+        conn.prepareStatement(
+            "SELECT class_id, level FROM game_character WHERE id=? AND delete_at IS NULL")) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new BusinessRejectionException("mentor_character_not_found");
+        }
+        classId = rs.getInt(1);
+        level = rs.getInt(2);
+      }
+    }
+    String classType = resolveClassType(conn, classId);
+    boolean isOvercome = level >= 70;
+    return new CharacterMentorProfile(classType, level, 0L, isOvercome);
+  }
+
+  static String resolveClassType(Connection conn, int classId) throws SQLException {
+    if (tableExists(conn, "ClassInfo")) {
+      try (PreparedStatement ps =
+          conn.prepareStatement(
+              "SELECT Id FROM ClassInfo WHERE CAST(ClassType AS INTEGER)=? ORDER BY rowid LIMIT 1")) {
+        ps.setInt(1, classId);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next()) {
+            String id = rs.getString(1);
+            if (id != null && !id.isBlank()) {
+              return id;
+            }
+          }
+        }
+      }
+    }
+    if (tableExists(conn, "p12_content_class_growth")) {
+      try (PreparedStatement ps =
+          conn.prepareStatement(
+              "SELECT class_id FROM p12_content_class_growth WHERE class_type=? LIMIT 1")) {
+        ps.setInt(1, classId);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next()) {
+            String id = rs.getString(1);
+            if (id != null && !id.isBlank()) {
+              return id;
+            }
+          }
+        }
+      }
+    }
+    return switch (classId) {
+      case 0 -> "UNKNOWN";
+      case 1 -> "WARRIOR";
+      case 2 -> "ROGUE";
+      case 3 -> "MAGE";
+      case 4 -> "SCYTHER";
+      case 5 -> "ECLAIR";
+      case 6 -> "NOBLIA";
+      case 7 -> "LINA";
+      case 8 -> "MONK";
+      default -> "CLASS_" + classId;
+    };
+  }
+
+  static long queryPenaltyExpireAt(Connection conn, long characterId) throws SQLException {
+    try (PreparedStatement ps =
+        conn.prepareStatement(
+            "SELECT penalty_expire_at FROM p12_mentor_penalty WHERE character_id=?")) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  static long queryActiveRegistrationId(Connection conn, long characterId) throws SQLException {
+    try (PreparedStatement ps =
+        conn.prepareStatement(
+            "SELECT id FROM p12_mentor_registration WHERE character_id=? AND active=1 "
+                + "ORDER BY id DESC LIMIT 1")) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static boolean tableExists(Connection conn, String tableName) throws SQLException {
+    return hasTable(conn, tableName);
+  }
+
   private static MentorBinding readBinding(ResultSet rs) throws SQLException {
     return new MentorBinding(
         rs.getLong(1),
