@@ -8,6 +8,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.time.DayOfWeek;
+import java.time.LocalDate;
 import java.util.List;
 import org.jfzr.feature.DailyGrants;
 
@@ -44,13 +45,29 @@ final class QuestEligibilityRules {
     return number(inputConnection, sql, hasHistoryId, hasHistoryKey) != 0;
   }
 
+  static String weeklyCycle(LocalDate day) {
+    return DailyGrants.businessWeek(day).toString();
+  }
+
+  static String legacyWeeklyCycle(LocalDate day) {
+    LocalDate officialWeekStart = DailyGrants.businessWeek(day);
+    LocalDate legacyMonday = officialWeekStart.plusDays(4);
+    return day.isBefore(legacyMonday) ? null : day.with(DayOfWeek.MONDAY).toString();
+  }
+
   static String cycle(
       Connection inputConnection, long cycleId, QuestRulesDao.Rule inputRule) throws Exception {
+    return cycle(inputConnection, cycleId, inputRule, DailyGrants.businessDay());
+  }
+
+  static String cycle(
+      Connection inputConnection, long cycleId, QuestRulesDao.Rule inputRule, LocalDate day)
+      throws Exception {
     String currentCategory = inputRule.category();
 
     return switch (currentCategory) {
-      case "DAILY", "LIMIT_DAILY" -> DailyGrants.businessDay().toString();
-      case "WEEKLY" -> DailyGrants.businessDay().with(DayOfWeek.MONDAY).toString();
+      case "DAILY", "LIMIT_DAILY" -> day.toString();
+      case "WEEKLY" -> weeklyCycle(day);
       case "REPEAT" ->
           Long.toString(
               number(
@@ -71,6 +88,11 @@ final class QuestEligibilityRules {
 
   static String eligibilityFailure(Connection db, long owner, QuestRulesDao.Rule rule,
       boolean allowAboveMaximum) throws Exception {
+    return eligibilityFailure(db, owner, rule, allowAboveMaximum, DailyGrants.businessDay());
+  }
+
+  static String eligibilityFailure(Connection db, long owner, QuestRulesDao.Rule rule,
+      boolean allowAboveMaximum, LocalDate day) throws Exception {
     if (rule == null) {
       return "UNKNOWN_QUEST";
     }
@@ -90,8 +112,8 @@ final class QuestEligibilityRules {
         return "ACCEPT_LEVEL_REQUIRED|" + actor.level() + "|" + range;
       }
     }
-    String cycle = cycle(db, owner, rule);
-    String cycleFailure = cycleHistoryFailure(db, owner, rule, cycle);
+    String cycle = cycle(db, owner, rule, day);
+    String cycleFailure = cycleHistoryFailure(db, owner, rule, cycle, day);
     if (!cycleFailure.isEmpty()) {
       return cycleFailure;
     }
@@ -101,7 +123,13 @@ final class QuestEligibilityRules {
 
   static String completionHistoryFailure(
       Connection db, long owner, QuestRulesDao.Rule rule, String cycle) throws Exception {
-    String cycleFailure = cycleHistoryFailure(db, owner, rule, cycle);
+    return completionHistoryFailure(db, owner, rule, cycle, DailyGrants.businessDay());
+  }
+
+  static String completionHistoryFailure(
+      Connection db, long owner, QuestRulesDao.Rule rule, String cycle, LocalDate day)
+      throws Exception {
+    String cycleFailure = cycleHistoryFailure(db, owner, rule, cycle, day);
     if (!cycleFailure.isEmpty()) {
       return cycleFailure;
     }
@@ -114,7 +142,8 @@ final class QuestEligibilityRules {
   }
 
   private static String cycleHistoryFailure(
-      Connection db, long owner, QuestRulesDao.Rule rule, String cycle) throws Exception {
+      Connection db, long owner, QuestRulesDao.Rule rule, String cycle, LocalDate day)
+      throws Exception {
     boolean blockAfterComplete =
         "once".equals(cycle) || truth(rule.accept().value("InacceptableWhenCompleted"));
     if (blockAfterComplete && hasHistory(db, owner, rule.id())) {
@@ -123,12 +152,27 @@ final class QuestEligibilityRules {
     if ("REPEAT".equals(rule.category()) && repeatLimitReached(rule, cycle)) {
       return "QUEST_REPEAT_LIMIT";
     }
-    String completed = "SELECT COUNT(*) FROM character_quest_reward_event WHERE character_id=?"
-        + " AND quest_id=? AND event='COMPLETE' AND cycle=?";
-    if (number(db, completed, owner, rule.id(), cycle) > 0) {
+    if (hasCompletedCycle(db, owner, rule, cycle, day)) {
       return "QUEST_CYCLE_COMPLETED";
     }
     return "";
+  }
+
+  private static boolean hasCompletedCycle(
+      Connection db, long owner, QuestRulesDao.Rule rule, String cycle, LocalDate day)
+      throws Exception {
+    String completed = "SELECT COUNT(*) FROM character_quest_reward_event WHERE character_id=?"
+        + " AND quest_id=? AND event='COMPLETE' AND cycle=?";
+    if (number(db, completed, owner, rule.id(), cycle) > 0) {
+      return true;
+    }
+    if (!"WEEKLY".equals(rule.category())) {
+      return false;
+    }
+    String legacyCycle = legacyWeeklyCycle(day);
+    return legacyCycle != null
+        && !legacyCycle.equals(cycle)
+        && number(db, completed, owner, rule.id(), legacyCycle) > 0;
   }
 
   private static boolean repeatLimitReached(QuestRulesDao.Rule rule, String cycle) {
