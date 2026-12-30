@@ -11,6 +11,8 @@ import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.feature.Phase8GameplayRouter;
+import org.jfzr.feature.VehicleValidationService;
 import org.jfzr.game.DungeonEntry;
 import org.jfzr.game.MonsterLootSync;
 import org.jfzr.game.StageBusinessFrames;
@@ -162,6 +164,11 @@ final class StageLifecycleRouter {
     StageLicenseDao.ReturnPoint returnPoint =
         leavingVillage ? VillageReturnSync.departure(clientSession) : null;
     boolean targetVillage = "VILLAGE".equals(currentStage.type());
+    VehicleValidationService.dismountOnSceneChange(
+        game.ctx,
+        clientSession,
+        targetVillage,
+        (sender, reply) -> Phase8GameplayRouter.broadcastToSameStage(game.ctx, sender, reply));
     resetEntryFlags(clientSession, currentStage, targetVillage);
 
     clientSession.dungeonDifficulty(request.difficulty());
@@ -341,6 +348,8 @@ final class StageLifecycleRouter {
     String currentSector = entryRoute.sector();
     if (entryRoute.village()) {
       recordInitialVillageEnter(game, clientSession, currentCharacter, currentStage);
+    } else {
+      VehicleValidationService.dismountOnSceneChange(game.ctx, clientSession, false, null);
     }
 
     clientSession.villageEntry(entryRoute.village());
