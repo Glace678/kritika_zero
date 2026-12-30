@@ -344,7 +344,9 @@ public final class Phase4TransportRegression {
     var pipe = openFrozen(45, now, conn);
     try {
       require(sessions.size() == 1 && probe.connects.get() == 1, "session did not activate");
-      require(conn.accCapacity() == 16_384, "unexpected initial acc capacity: " + conn.accCapacity());
+      require(
+          conn.accCapacity() == ConnectionHandler.PRE_AUTH_MAX_ACC_BYTES,
+          "unexpected initial pre-auth acc capacity: " + conn.accCapacity());
       advance(pipe, now, 20);
       WriteBatchScope.write(pipe, FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, FrameCodec.OP_HEARTBEAT, new byte[0]));
       advance(pipe, now, 24);
@@ -390,7 +392,7 @@ public final class Phase4TransportRegression {
   private static void halfPacketIdleAndBufferShrink() throws Exception {
     var sessions = new SessionManager();
     var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
-    var probe = new CountingStageHandler(Stage.GATEWAY);
+    var probe = new CountingStageHandler(Stage.GATEWAY, "player1");
     var now = new AtomicLong();
     var conn = new ConnectionHandler(sessions, codec, null, Stage.GATEWAY, probe);
     var pipe = openFrozen(45, now, conn);
@@ -411,7 +413,7 @@ public final class Phase4TransportRegression {
       pipe.finishAndReleaseAll();
     }
 
-    var shrinkProbe = new CountingStageHandler(Stage.GAME);
+    var shrinkProbe = new CountingStageHandler(Stage.GAME, "player1");
     var shrinkConn = new ConnectionHandler(sessions, codec, null, Stage.GAME, shrinkProbe);
     var shrinkPipe = new EmbeddedChannel(shrinkConn);
     try {
@@ -574,12 +576,13 @@ public final class Phase4TransportRegression {
     var wsConn = new ConnectionHandler(wsSessions, wsCodec, null, Stage.WORLD_STATUS, wsProbe, wsNow::get);
     var wsPipe = openFrozen(15, wsNow, wsConn);
     try {
-      for (int i = 0; i < 3; i++) {
-        advance(wsPipe, wsNow, 10);
-        wsPipe.writeInbound(Unpooled.wrappedBuffer(hb));
-        require(wsPipe.isActive() && wsSessions.size() == 1, "WORLD_STATUS heartbeat closed at step " + i);
-      }
-      System.out.println("probe2_unauth_heartbeat_blocked=true world_status_hb_kept=true");
+      advance(wsPipe, wsNow, 10);
+      wsPipe.writeInbound(Unpooled.wrappedBuffer(hb));
+      require(wsPipe.isActive() && wsSessions.size() == 1, "WORLD_STATUS closed before 15s idle");
+      advance(wsPipe, wsNow, 5);
+      wsPipe.runPendingTasks();
+      require(!wsPipe.isActive() && wsSessions.size() == 0, "WORLD_STATUS heartbeat kept connection alive past 15s");
+      System.out.println("probe2_unauth_heartbeat_blocked=true world_status_hb_blocked=true");
     } finally {
       wsPipe.finishAndReleaseAll();
     }
@@ -855,8 +858,9 @@ public final class Phase4TransportRegression {
       accChannel.finishAndReleaseAll();
     }
 
-    // 2) BPS cap: 3 * 100 KiB > 256 KiB/s within one second.
-    var bpsInbound = new ConnectionHandler(sessions, codec, opcodes, Stage.GAME, handler, now::get);
+    // 2) BPS cap: 3 * 100 KiB > 256 KiB/s within one second (authenticated session).
+    var bpsHandler = new CountingStageHandler(Stage.GAME, "player1");
+    var bpsInbound = new ConnectionHandler(sessions, codec, opcodes, Stage.GAME, bpsHandler, now::get);
     var bpsChannel = new EmbeddedChannel(bpsInbound);
     try {
       for (int i = 0; i < 3; i++) {
