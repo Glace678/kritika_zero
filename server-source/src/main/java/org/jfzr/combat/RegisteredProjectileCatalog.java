@@ -21,8 +21,29 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import org.w3c.dom.Element;
 
-final class RegisteredProjectileCatalog {
+public final class RegisteredProjectileCatalog {
   static final double MAX_PROJECTILE_RATE = 100_000.0;
+  public static final double DEFAULT_SPEED = 0.0;
+  public static final double DEFAULT_LIFE_TIME = 5.0;
+  public static final int DEFAULT_MAX_PIERCE = 8;
+  public static final int MAX_ALLOWED_PIERCE = 64;
+  public static final double DEFAULT_MAX_RANGE = 4000.0;
+  private static final double MAX_ALLOWED_SPEED = 50_000.0;
+  private static final double MAX_ALLOWED_LIFE_TIME = 60.0;
+  private static final double MAX_ALLOWED_RANGE = 10_000.0;
+
+  public record ProjectileSpec(double speed, double lifeTime, int maxPierce, double maxRange) {
+    public static final ProjectileSpec DEFAULT =
+        new ProjectileSpec(DEFAULT_SPEED, DEFAULT_LIFE_TIME, DEFAULT_MAX_PIERCE, DEFAULT_MAX_RANGE);
+
+    ProjectileSpec merge(ProjectileSpec other) {
+      return new ProjectileSpec(
+          Math.max(speed, other.speed),
+          Math.max(lifeTime, other.lifeTime),
+          Math.max(maxPierce, other.maxPierce),
+          Math.max(maxRange, other.maxRange));
+    }
+  }
 
   enum LegacyRatesStatus {
     MISSING,
@@ -32,7 +53,11 @@ final class RegisteredProjectileCatalog {
 
   private RegisteredProjectileCatalog() {}
 
-  private record Catalog(Map<String, List<Double>> rates, Set<String> untrusted, boolean malformed) {}
+  private record Catalog(
+      Map<String, List<Double>> rates,
+      Map<String, ProjectileSpec> specs,
+      Set<String> untrusted,
+      boolean malformed) {}
 
   private static final Map<Path, Catalog> PROJECTILES = new ConcurrentHashMap<>();
 
@@ -99,6 +124,13 @@ final class RegisteredProjectileCatalog {
     return load(root).rates();
   }
 
+  public static ProjectileSpec spec(Path root, String skillId) {
+    if (root == null || skillId == null || skillId.isBlank()) {
+      return ProjectileSpec.DEFAULT;
+    }
+    return load(root).specs().getOrDefault(skillId, ProjectileSpec.DEFAULT);
+  }
+
   static boolean isUntrusted(Path root, String skillId) {
     Catalog catalog = load(root);
     return catalog.malformed() || catalog.untrusted().contains(skillId);
@@ -111,11 +143,12 @@ final class RegisteredProjectileCatalog {
 
   private static Catalog readProjectileCatalog(Path inputPath) {
     Map<String, List<Double>> all = new HashMap<>();
+    Map<String, ProjectileSpec> specs = new HashMap<>();
     Set<String> untrusted = new HashSet<>();
     boolean malformed = false;
     try {
       for (Path path : projectileFiles(inputPath)) {
-        if (!readProjectileFile(path, all, untrusted)) {
+        if (!readProjectileFile(path, all, specs, untrusted)) {
           malformed = true;
         }
       }
@@ -123,11 +156,14 @@ final class RegisteredProjectileCatalog {
       throw new IllegalStateException("Cannot read configured projectiles", failure);
     }
     all.replaceAll((skillId, entries) -> List.copyOf(entries));
-    return new Catalog(Map.copyOf(all), Set.copyOf(untrusted), malformed);
+    return new Catalog(Map.copyOf(all), Map.copyOf(specs), Set.copyOf(untrusted), malformed);
   }
 
   private static boolean readProjectileFile(
-      Path path, Map<String, List<Double>> all, Set<String> untrusted) {
+      Path path,
+      Map<String, List<Double>> all,
+      Map<String, ProjectileSpec> specs,
+      Set<String> untrusted) {
     Element doc;
     try {
       doc = CombatXml.load(path);
@@ -141,13 +177,16 @@ final class RegisteredProjectileCatalog {
     }
     var items = doc.getElementsByTagName("item");
     for (int i = 0; i < items.getLength(); i++) {
-      addProjectile((Element) items.item(i), all, untrusted);
+      addProjectile((Element) items.item(i), all, specs, untrusted);
     }
     return true;
   }
 
   private static void addProjectile(
-      Element currentElement, Map<String, List<Double>> all, Set<String> untrusted) {
+      Element currentElement,
+      Map<String, List<Double>> all,
+      Map<String, ProjectileSpec> specs,
+      Set<String> untrusted) {
     String projectileId = CombatXml.val(currentElement, "Id");
     if (!currentElement.getAttribute("type").endsWith("::Projectile") || projectileId.isBlank()) {
       return;
@@ -172,20 +211,56 @@ final class RegisteredProjectileCatalog {
       matched.add(skill.getAttribute("value"));
     }
 
-    double rate;
-    try {
-      rate = Double.parseDouble(CombatXml.val(currentElement, "AttackPowerRate"));
-    } catch (NumberFormatException unknown) {
-      rate = Double.NaN;
-    }
+    double rate = parseDoubleOrNaN(CombatXml.val(currentElement, "AttackPowerRate"));
     boolean invalidRate = !isValidRate(rate);
+    ProjectileSpec parsedSpec = parseSpec(currentElement);
     for (String id : matched) {
       if (!id.isBlank()) {
         all.computeIfAbsent(id, unused -> new ArrayList<>()).add(rate);
+        specs.merge(id, parsedSpec, ProjectileSpec::merge);
         if (invalidRate) {
           untrusted.add(id);
         }
       }
+    }
+  }
+
+  private static ProjectileSpec parseSpec(Element element) {
+    double speed = parsePositiveBound(element, MAX_ALLOWED_SPEED, DEFAULT_SPEED, "Speed");
+    double lifeTime =
+        parsePositiveBound(element, MAX_ALLOWED_LIFE_TIME, DEFAULT_LIFE_TIME, "LifeTime", "Duration");
+    double rawPierce =
+        parsePositiveBound(
+            element, MAX_ALLOWED_PIERCE, DEFAULT_MAX_PIERCE, "MaxHitCount", "PierceCount", "PenetrateCount");
+    int maxPierce = (int) Math.clamp(Math.round(rawPierce), 1L, MAX_ALLOWED_PIERCE);
+    double maxRange =
+        parsePositiveBound(element, MAX_ALLOWED_RANGE, DEFAULT_MAX_RANGE, "Range", "MaxRange");
+    return new ProjectileSpec(speed, lifeTime, maxPierce, maxRange);
+  }
+
+  private static double parsePositiveBound(
+      Element element, double upperBound, double fallback, String... keys) {
+    for (String key : keys) {
+      String raw = CombatXml.val(element, key);
+      if (raw == null || raw.isBlank()) {
+        continue;
+      }
+      double value = parseDoubleOrNaN(raw);
+      if (Double.isFinite(value) && value > 0.0) {
+        return Math.min(value, upperBound);
+      }
+    }
+    return fallback;
+  }
+
+  private static double parseDoubleOrNaN(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return Double.NaN;
+    }
+    try {
+      return Double.parseDouble(raw.trim());
+    } catch (NumberFormatException unknown) {
+      return Double.NaN;
     }
   }
 

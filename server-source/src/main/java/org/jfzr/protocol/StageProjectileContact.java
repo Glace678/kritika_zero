@@ -4,16 +4,63 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更须核对房间所有权、重复帧与重置代次，不能预判玩家输入。
 package org.jfzr.protocol;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.BiConsumer;
 import org.jfzr.combat.DamageFormulaEngine;
+import org.jfzr.combat.NativeShotProfile;
 import org.jfzr.combat.NpcCombatStatsResolver;
+import org.jfzr.combat.RegisteredProjectileCatalog;
+import org.jfzr.combat.SkillCast;
+import org.jfzr.fairplay.Signal;
+import org.jfzr.physics.Vec;
 import org.jfzr.session.Session;
 import static org.jfzr.protocol.CombatHandler.log;
 
 final class StageProjectileContact {
   private static final java.util.concurrent.atomic.AtomicBoolean ENFORCE_FLAG_WARNED =
       new java.util.concurrent.atomic.AtomicBoolean();
+  static final double MAX_UNREGISTERED_MELEE_RANGE = 350.0;
+  static final int MAX_UNREGISTERED_MELEE_HITS_PER_WINDOW = 3;
+  static final long UNREGISTERED_MELEE_WINDOW_NANOS = 100_000_000L;
+  static final long FLIGHT_LATENCY_TOLERANCE_NANOS = 150_000_000L;
+  private static final int MAX_TRACKED_CASTS = 64;
+  private static final long CAST_LEDGER_TTL_NANOS = 30_000_000_000L;
+  private static final Map<StageCombatState, ContactLedger> LEDGERS = new WeakHashMap<>();
+
+  private record CastKey(int playerSerial, long castId) {}
+
+  private static final class CastRecord {
+    final int maxPierce;
+    final double speed;
+    final long firstObservedNanos;
+    final Vec launchOrigin;
+    final double firstHitDistance;
+    int consumedHits;
+
+    CastRecord(int maxPierce, double speed, long firstObservedNanos, Vec launchOrigin, double firstHitDistance) {
+      this.maxPierce = maxPierce;
+      this.speed = speed;
+      this.firstObservedNanos = firstObservedNanos;
+      this.launchOrigin = launchOrigin;
+      this.firstHitDistance = firstHitDistance;
+    }
+  }
+
+  private static final class ContactLedger {
+    final Map<CastKey, CastRecord> casts =
+        new LinkedHashMap<>(16, 0.75f, true) {
+          @Override
+          protected boolean removeEldestEntry(Map.Entry<CastKey, CastRecord> eldest) {
+            return size() > MAX_TRACKED_CASTS;
+          }
+        };
+    int meleePlayerSerial;
+    long meleeWindowStartNanos;
+    int meleeWindowHits;
+  }
 
   static int onHitReport(StageCombatState room,
       Session clientSession, byte[] payload, BiConsumer<Integer, byte[]> sendPacket) {
@@ -169,7 +216,8 @@ final class StageProjectileContact {
       authoritativeDamage *= bonus;
       adjustment *= bonus;
     }
-    if (!projectileContactAllowed(room, clientSession, fromPlayer, npcSerial, authoritativeDamage)) {
+    if (!projectileContactAllowed(room, clientSession, fromPlayer, npcSerial, authoritativeDamage)
+        || !verifyProjectileAuthority(room, clientSession, fromPlayer, targetSerial, npcSerial, skill, now)) {
       emitCorrectiveHp(room, clientSession, targetSerial, attackerSerial, sendPacket);
       return false;
     }
@@ -236,6 +284,162 @@ final class StageProjectileContact {
       return !org.jfzr.fairplay.FairPlayReportBridge.enforceReportsEnabled();
     }
     return true;
+  }
+
+  private static boolean projectileAuthorityEnabled() {
+    return !"false".equalsIgnoreCase(System.getProperty("jfzr.p14.projectileAuthority"));
+  }
+
+  private static ContactLedger ledgerFor(StageCombatState room) {
+    synchronized (LEDGERS) {
+      return LEDGERS.computeIfAbsent(room, unused -> new ContactLedger());
+    }
+  }
+
+  private static boolean verifyProjectileAuthority(
+      StageCombatState room,
+      Session clientSession,
+      boolean fromPlayer,
+      int targetSerial,
+      int npcSerial,
+      SkillCast.Contact skill,
+      long now) {
+    if (!StageCombatState.CHECK_DAMAGE || !fromPlayer || clientSession == null || !projectileAuthorityEnabled()) {
+      return true;
+    }
+    Vec origin = rawPosition(clientSession.scenePosition());
+    Vec targetPos = rawPosition(clientSession.lootPosition(npcSerial));
+    ContactLedger ledger = ledgerFor(room);
+    synchronized (ledger) {
+      if (skill == null) {
+        return verifyUnregisteredMelee(room, clientSession, targetSerial, origin, targetPos, ledger, now);
+      }
+      return verifyRegisteredCast(room, clientSession, targetSerial, skill, origin, targetPos, ledger, now);
+    }
+  }
+
+  private static boolean verifyUnregisteredMelee(
+      StageCombatState room,
+      Session clientSession,
+      int targetSerial,
+      Vec origin,
+      Vec targetPos,
+      ContactLedger ledger,
+      long now) {
+    if (origin != null && targetPos != null) {
+      double dist = distance(origin, targetPos);
+      if (dist > MAX_UNREGISTERED_MELEE_RANGE) {
+        rejectTamper(
+            room,
+            clientSession,
+            targetSerial,
+            new Signal(Signal.Kind.RANGE, 60, dist, MAX_UNREGISTERED_MELEE_RANGE, false));
+        return false;
+      }
+    }
+    int playerSerial = clientSession.playerSerial();
+    if (ledger.meleePlayerSerial != playerSerial
+        || now - ledger.meleeWindowStartNanos >= UNREGISTERED_MELEE_WINDOW_NANOS
+        || now < ledger.meleeWindowStartNanos) {
+      ledger.meleePlayerSerial = playerSerial;
+      ledger.meleeWindowStartNanos = now;
+      ledger.meleeWindowHits = 0;
+    }
+    if (ledger.meleeWindowHits >= MAX_UNREGISTERED_MELEE_HITS_PER_WINDOW) {
+      rejectTamper(
+          room,
+          clientSession,
+          targetSerial,
+          new Signal(
+              Signal.Kind.RATE, 60, ledger.meleeWindowHits + 1, MAX_UNREGISTERED_MELEE_HITS_PER_WINDOW, false));
+      return false;
+    }
+    ledger.meleeWindowHits++;
+    return true;
+  }
+
+  private static boolean verifyRegisteredCast(
+      StageCombatState room,
+      Session clientSession,
+      int targetSerial,
+      SkillCast.Contact skill,
+      Vec origin,
+      Vec targetPos,
+      ContactLedger ledger,
+      long now) {
+    evictExpiredCasts(ledger, now);
+    CastKey key = new CastKey(clientSession.playerSerial(), skill.castId());
+    CastRecord record = ledger.casts.get(key);
+    if (record == null) {
+      RegisteredProjectileCatalog.ProjectileSpec spec =
+          RegisteredProjectileCatalog.spec(room.combatResources, skill.skillId());
+      double firstDist = (origin != null && targetPos != null) ? distance(origin, targetPos) : 0.0;
+      record = new CastRecord(spec.maxPierce(), spec.speed(), now, origin, firstDist);
+      ledger.casts.put(key, record);
+    }
+    if (record.consumedHits >= record.maxPierce) {
+      rejectTamper(
+          room,
+          clientSession,
+          targetSerial,
+          new Signal(Signal.Kind.RATE, 60, record.consumedHits + 1, record.maxPierce, false));
+      return false;
+    }
+    if (!verifyFlightTime(room, clientSession, targetSerial, record, targetPos, now)) {
+      return false;
+    }
+    record.consumedHits++;
+    return true;
+  }
+
+  private static boolean verifyFlightTime(
+      StageCombatState room,
+      Session clientSession,
+      int targetSerial,
+      CastRecord record,
+      Vec targetPos,
+      long now) {
+    if (record.consumedHits <= 0 || record.speed <= 0.0 || record.launchOrigin == null || targetPos == null) {
+      return true;
+    }
+    double deltaDistance = distance(record.launchOrigin, targetPos) - record.firstHitDistance;
+    long minDeltaFlightNanos =
+        NativeShotProfile.minFlightTimeNanos(deltaDistance, record.speed, FLIGHT_LATENCY_TOLERANCE_NANOS);
+    long elapsedNanos = Math.max(0L, now - record.firstObservedNanos);
+    if (elapsedNanos < minDeltaFlightNanos) {
+      rejectTamper(
+          room,
+          clientSession,
+          targetSerial,
+          new Signal(Signal.Kind.FLIGHT, 60, elapsedNanos / 1_000_000.0, minDeltaFlightNanos / 1_000_000.0, false));
+      return false;
+    }
+    return true;
+  }
+
+  private static void evictExpiredCasts(ContactLedger ledger, long now) {
+    ledger.casts.entrySet().removeIf(entry -> now - entry.getValue().firstObservedNanos > CAST_LEDGER_TTL_NANOS);
+  }
+
+  private static void rejectTamper(
+      StageCombatState room, Session clientSession, int targetSerial, Signal signal) {
+    room.rejectedTamperCount.merge(targetSerial, 1L, Long::sum);
+    recordIntegrityViolation(room, clientSession, signal);
+  }
+
+  private static Vec rawPosition(float[] pos) {
+    if (pos == null || pos.length < 3
+        || !Float.isFinite(pos[0]) || !Float.isFinite(pos[1]) || !Float.isFinite(pos[2])) {
+      return null;
+    }
+    return new Vec(pos[0], pos[1], pos[2]);
+  }
+
+  private static double distance(Vec a, Vec b) {
+    double dx = a.x() - b.x();
+    double dy = a.y() - b.y();
+    double dz = a.z() - b.z();
+    return Math.sqrt(dx * dx + dy * dy + dz * dz);
   }
 
   private static org.jfzr.physics.Vec finitePosition(float[] pos) {
