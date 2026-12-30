@@ -8,7 +8,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -21,6 +22,12 @@ import org.jfzr.session.Session;
 
 public final class PvpMatchService {
   public static final int DEFAULT_SEASON_ID = 1;
+  public static final int SOFT_RESET_ANCHOR = 1000;
+  public static final double SOFT_RESET_KEEP_RATIO = 0.5;
+  public static final long DAILY_PARTICIPATION_GOLD = 500L;
+  public static final int DAILY_PARTICIPATION_POINTS = 50;
+  public static final long DAILY_FIRST_WIN_GOLD = 1000L;
+  public static final int DAILY_FIRST_WIN_POINTS = 100;
   public static final int OP_CANCEL_PRELIM = 0x035B;
   public static final int OP_ENTRY_SELECT = 0x059E;
   public static final int OP_ENTRY_TIMEOUT = 0x081C;
@@ -125,6 +132,18 @@ public final class PvpMatchService {
       float[] redTeamPosition, float[] blueTeamPosition,
       float[] redTeamDirection, float[] blueTeamDirection) {}
 
+  public record SeasonRotationResult(
+      boolean rotated, int previousSeasonId, int newSeasonId, int carriedOverPlayers) {}
+
+  public record SeasonRatingSnapshot(
+      int seasonId, int characterId, String playerName, int rating, int peakRating,
+      double deviation, double volatility, int wins, int losses, int draws,
+      int streak, int maxStreak, String tier, boolean seasonRewardClaimed, long updatedAt) {}
+
+  public record DailyPvpRewardResult(
+      boolean claimed, String dayKey, int matchesPlayed, int wins,
+      boolean participationClaimed, boolean firstWinClaimed,
+      long grantedGold, int grantedPoints, long totalRewardGold, int totalRewardPoints) {}
   public static boolean supports(int opcode) {
     return SUPPORTED_OPCODES.contains(opcode);
   }
@@ -173,13 +192,42 @@ public final class PvpMatchService {
     return 7;
   }
 
-  public static void ensureSchema(Connection connection) throws SQLException {
-    try (Statement stmt = connection.createStatement()) {
-      for (String ddl : PvpMatchStore.SCHEMA_DDL) {
-        stmt.execute(ddl);
-      }
+  public static int softResetRating(int previousRating) {
+    int clamped = Math.max(0, previousRating);
+    int compressed = (int) Math.round(
+        SOFT_RESET_ANCHOR + (clamped - SOFT_RESET_ANCHOR) * SOFT_RESET_KEEP_RATIO);
+    int floor = softResetTierFloor(clamped);
+    return Math.max(0, Math.max(compressed, floor));
+  }
+
+  private static int softResetTierFloor(int rating) {
+    if (rating >= 2200) {
+      return 1600;
     }
-    PvpMatchStore.ensureLegacyColumns(connection);
+    if (rating >= 2000) {
+      return 1500;
+    }
+    if (rating >= 1800) {
+      return 1400;
+    }
+    if (rating >= 1600) {
+      return 1300;
+    }
+    if (rating >= 1400) {
+      return 1200;
+    }
+    if (rating >= 1200) {
+      return 1000;
+    }
+    return 0;
+  }
+
+  public static String dayKey(long nowMs) {
+    return Instant.ofEpochMilli(nowMs).atZone(ZoneOffset.UTC).toLocalDate().toString();
+  }
+
+  public static void ensureSchema(Connection connection) throws SQLException {
+    PvpMatchStore.ensureSchema(connection);
   }
 
   public static boolean hasTable(Connection connection, String tableName) throws SQLException {
@@ -425,14 +473,21 @@ public final class PvpMatchService {
 
   public static MatchSettlement settleMatch(
       P12WaveStateDao dao, int roomSerial, int winnerId, int loserId, boolean draw) {
+    return settleMatch(dao, roomSerial, winnerId, loserId, draw, System.currentTimeMillis());
+  }
+
+  public static MatchSettlement settleMatch(
+      P12WaveStateDao dao, int roomSerial, int winnerId, int loserId, boolean draw, long nowMs) {
     if (dao == null || roomSerial <= 0 || winnerId <= 0 || loserId <= 0 || winnerId == loserId) {
       throw new BusinessRejectionException("Invalid match settlement participants");
     }
-    return dao.runAtomic(true, conn -> settleMatchAtomic(conn, roomSerial, winnerId, loserId, draw));
+    return dao.runAtomic(true,
+        conn -> settleMatchAtomic(conn, roomSerial, winnerId, loserId, draw, nowMs));
   }
 
   private static MatchSettlement settleMatchAtomic(
-      Connection conn, int roomSerial, int winnerId, int loserId, boolean draw) throws SQLException {
+      Connection conn, int roomSerial, int winnerId, int loserId, boolean draw, long nowMs)
+      throws SQLException {
     ensureSchema(conn);
     PvpMatchStore.RoomMeta meta = PvpMatchStore.loadRoomMeta(conn, roomSerial);
     if (meta == null || !"PLAYING".equals(meta.state())) {
@@ -444,15 +499,17 @@ public final class PvpMatchService {
     if (meta.ranked() && PvpMatchStore.sameAccount(conn, winnerId, loserId)) {
       throw new BusinessRejectionException("Same-account ranked settlement rejected");
     }
-    return recordResult(conn, roomSerial, meta.ranked(), winnerId, loserId, draw, System.currentTimeMillis());
+    return recordResult(conn, roomSerial, meta.ranked(), winnerId, loserId, draw, nowMs);
   }
 
   static MatchSettlement recordResult(
       Connection conn, int roomSerial, boolean ranked, int winnerId, int loserId,
       boolean draw, long now) throws SQLException {
-    if (ranked && PvpMatchStore.sameAccount(conn, winnerId, loserId)) {
-      int wRating = PvpMatchStore.readRatingPoints(conn, winnerId);
-      int lRating = PvpMatchStore.readRatingPoints(conn, loserId);
+    int seasonId = PvpMatchStore.activeSeasonId(conn);
+    boolean sameAccount = PvpMatchStore.sameAccount(conn, winnerId, loserId);
+    if (ranked && sameAccount) {
+      int wRating = PvpMatchStore.readRatingPoints(conn, seasonId, winnerId);
+      int lRating = PvpMatchStore.readRatingPoints(conn, seasonId, loserId);
       PvpMatchStore.markRoomSettled(conn, roomSerial, now);
       return new MatchSettlement(0L, roomSerial, winnerId, loserId, draw,
           wRating, wRating, lRating, lRating, tierForRating(wRating), tierForRating(lRating));
@@ -462,8 +519,8 @@ public final class PvpMatchService {
     int lBefore;
     int lAfter;
     if (ranked) {
-      PracticeRating wOld = PvpMatchStore.loadPracticeRating(conn, winnerId, now);
-      PracticeRating lOld = PvpMatchStore.loadPracticeRating(conn, loserId, now);
+      PracticeRating wOld = PvpMatchStore.loadPracticeRating(conn, seasonId, winnerId, now);
+      PracticeRating lOld = PvpMatchStore.loadPracticeRating(conn, seasonId, loserId, now);
       PracticeRating.Result wRes = draw ? PracticeRating.Result.DRAW : PracticeRating.Result.WIN;
       PracticeRating.Result lRes = draw ? PracticeRating.Result.DRAW : PracticeRating.Result.LOSS;
       PracticeRating wNew = wOld.period(List.of(new PracticeRating.Game(lOld, wRes)));
@@ -474,19 +531,66 @@ public final class PvpMatchService {
       lAfter = Math.max(0, (int) Math.round(lNew.points()));
       int decisive = draw ? 0 : 1;
       int tied = 1 - decisive;
-      PvpMatchStore.applyRatingUpdate(conn, winnerId, wNew, wAfter, decisive, 0, tied, now);
-      PvpMatchStore.applyRatingUpdate(conn, loserId, lNew, lAfter, 0, decisive, tied, now);
+      PvpMatchStore.applyRatingUpdate(conn, seasonId, winnerId, wNew, wAfter, decisive, 0, tied, now);
+      PvpMatchStore.applyRatingUpdate(conn, seasonId, loserId, lNew, lAfter, 0, decisive, tied, now);
     } else {
-      wBefore = Math.max(0, PvpMatchStore.readRatingPoints(conn, winnerId));
+      wBefore = Math.max(0, PvpMatchStore.readRatingPoints(conn, seasonId, winnerId));
       wAfter = wBefore;
-      lBefore = Math.max(0, PvpMatchStore.readRatingPoints(conn, loserId));
+      lBefore = Math.max(0, PvpMatchStore.readRatingPoints(conn, seasonId, loserId));
       lAfter = lBefore;
     }
     long matchId = PvpMatchStore.insertMatchHistory(
-        conn, roomSerial, winnerId, loserId, draw, wBefore, wAfter, lBefore, lAfter, now);
+        conn, roomSerial, seasonId, winnerId, loserId, draw, wBefore, wAfter, lBefore, lAfter, now);
+    if (winnerId > 0 && loserId > 0 && winnerId != loserId && !sameAccount) {
+      String day = dayKey(now);
+      PvpMatchStore.recordDailyMatchProgress(conn, day, winnerId, !draw, now);
+      PvpMatchStore.recordDailyMatchProgress(conn, day, loserId, false, now);
+    }
     PvpMatchStore.markRoomSettled(conn, roomSerial, now);
     return new MatchSettlement(matchId, roomSerial, winnerId, loserId, draw,
         wBefore, wAfter, lBefore, lAfter, tierForRating(wAfter), tierForRating(lAfter));
+  }
+
+  public static int activeSeasonId(P12WaveStateDao dao) {
+    return PvpMatchViews.activeSeasonId(dao);
+  }
+
+  public static SeasonRotationResult rotateSeason(P12WaveStateDao dao) {
+    return rotateSeason(dao, System.currentTimeMillis());
+  }
+
+  public static SeasonRotationResult rotateSeason(P12WaveStateDao dao, long nowMs) {
+    if (dao == null) {
+      return new SeasonRotationResult(false, DEFAULT_SEASON_ID, DEFAULT_SEASON_ID, 0);
+    }
+    return dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      return PvpMatchStore.rotateSeason(conn, nowMs);
+    });
+  }
+
+  /**
+   * 幂等领取当日 PVP 参战/首胜奖励（UTC 自然日）。
+   * 跨模块接线契约：上层 {@code QuestSystem::RequestDailyPvpReward (0xB46D)} 收到请求后，
+   * 应传入当前 {@code P12WaveStateDao}、{@code characterId} 与服务器时间戳 {@code nowMs} 调用本方法；
+   * 若本场结算已在 {@code recordResult} 同事务内完成发放，本方法幂等返回已持久化的当日台账且不重复发奖；
+   * 若存在尚未入账的有效对局进度，则原位更新 {@code pvp_daily_reward_progress} 并安全入账钱包一次。
+   */
+  public static DailyPvpRewardResult claimDailyPvpReward(
+      P12WaveStateDao dao, int characterId, long nowMs) {
+    String day = dayKey(nowMs);
+    if (dao == null || characterId <= 0) {
+      return new DailyPvpRewardResult(false, day, 0, 0, false, false, 0L, 0, 0L, 0);
+    }
+    return dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      return PvpMatchStore.claimDailyPvpReward(conn, day, characterId, nowMs);
+    });
+  }
+
+  public static DailyPvpRewardResult dailyPvpProgress(
+      P12WaveStateDao dao, int characterId, long nowMs) {
+    return PvpMatchViews.dailyPvpProgress(dao, characterId, dayKey(nowMs));
   }
 
   public static boolean closeSeason(P12WaveStateDao dao, int seasonId) {
@@ -495,8 +599,9 @@ public final class PvpMatchService {
     }
     return dao.runAtomic(true, conn -> {
       ensureSchema(conn);
-      String sql = "INSERT INTO pvp_season_state(season_id,is_ended,ended_at) VALUES(?,1,?) "
-          + "ON CONFLICT(season_id) DO UPDATE SET is_ended=1, ended_at=excluded.ended_at";
+      String sql = "INSERT INTO pvp_season_state(season_id,is_ended,ended_at,is_active,started_at) "
+          + "VALUES(?,1,?,0,0) ON CONFLICT(season_id) DO UPDATE SET "
+          + "is_ended=1, ended_at=excluded.ended_at";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setInt(1, seasonId);
         ps.setLong(2, System.currentTimeMillis());
@@ -559,6 +664,15 @@ public final class PvpMatchService {
 
   public static List<PvpRankRow> leaderboard(P12WaveStateDao dao, int limit) {
     return PvpMatchViews.leaderboard(dao, limit);
+  }
+
+  public static List<PvpRankRow> leaderboard(P12WaveStateDao dao, int seasonId, int limit) {
+    return PvpMatchViews.leaderboard(dao, seasonId, limit);
+  }
+
+  public static SeasonRatingSnapshot playerSeasonRating(
+      P12WaveStateDao dao, int characterId, int seasonId) {
+    return PvpMatchViews.playerSeasonRating(dao, characterId, seasonId);
   }
 
   public static boolean dequeue(P12WaveStateDao dao, int characterId) {
