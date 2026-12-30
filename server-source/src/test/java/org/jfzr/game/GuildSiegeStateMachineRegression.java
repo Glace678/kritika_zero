@@ -140,13 +140,34 @@ public final class GuildSiegeStateMachineRegression {
       // 2. Officer BidSiege (0x5069 -> 0x7413) & BanSiegeSkills (0xE0A1 -> stateful_ack)
       session.selectCharacter(master);
       check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
+          encodePair(101, 500)) == 4, "zero-point guild rejected on BidSiege");
+      check(countRowsOrZero(db, "guild_siege_bid") == 0L,
+          "insufficient-point BidSiege writes 0 rows");
+      check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
+          encodePair(101, Integer.MAX_VALUE)) == 1, "Integer.MAX_VALUE BidSiege rejected");
+      check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
+          encodePair(GuildExpeditionService.DEFAULT_MAX_SIEGE_ZONE_ID + 1, 500)) == 1,
+          "out-of-range zoneId BidSiege rejected");
+
+      setGuildSiegePoint(db, guildId, 1000L);
+      check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
           encodePair(101, 500)) == 0, "MASTER BidSiege succeeds");
+      check(queryLong(db, "SELECT point FROM guild_siege_stats WHERE guild_id=" + guildId) == 500L,
+          "first bid debits 500 point (remaining 500)");
       check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
           encodePair(101, 400)) == 3, "lower re-bid rejected");
+      check(queryLong(db, "SELECT point FROM guild_siege_stats WHERE guild_id=" + guildId) == 500L,
+          "rejected lower re-bid does not debit point");
       check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
           encodePair(101, 800)) == 0, "higher re-bid succeeds");
+      check(queryLong(db, "SELECT point FROM guild_siege_stats WHERE guild_id=" + guildId) == 200L,
+          "higher re-bid debits only delta 300 (remaining 200)");
+      check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
+          encodePair(101, 1200)) == 4, "re-bid exceeding remaining point rejected");
       check(queryLong(db, "SELECT bid_point FROM guild_siege_bid WHERE zone_id=101 AND guild_id=" + guildId) == 800L,
-          "persisted bid_point == 800");
+          "persisted bid_point remains 800");
+      check(queryLong(db, "SELECT point FROM guild_siege_stats WHERE guild_id=" + guildId) == 200L,
+          "failed re-bid keeps remaining point 200");
 
       session.selectCharacter(manager);
       List<Packet> banReplies = new ArrayList<>();
@@ -186,14 +207,43 @@ public final class GuildSiegeStateMachineRegression {
       check(((Float) entryOv.get("ElapsedCurrentStepSeconds")) >= 0.0F,
           "ElapsedCurrentStepSeconds >= 0");
 
-      // 4. DonateSiegePoint_ (0xC7BD -> 0x4BEA)
+      // 4. DonateSiegePoint_ (0xC7BD -> 0x4BEA): gold debit & weekly cap
       session.selectCharacter(member);
+      setCharacterGold(db, memberId, 100L);
       check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_DONATE_SIEGE_POINT,
-          encodeU32(250)) == 0, "member DonateSiegePoint_ succeeds");
+          encodeU32(250)) == 4, "insufficient-gold member rejected on DonateSiegePoint_");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=" + memberId) == 100L,
+          "rejected donate does not debit gold");
+      check(queryLong(db, "SELECT point FROM guild_siege_stats WHERE guild_id=" + guildId) == 200L,
+          "rejected donate does not credit guild point");
+      check(queryLong(db, "SELECT weekly_donate_war_point FROM guild_siege_stats WHERE guild_id=" + guildId) == 0L,
+          "rejected donate keeps weekly_donate_war_point == 0");
+      check(countRowsOrZero(db, "guild_siege_member_progress") == 0L,
+          "rejected donate writes 0 member progress rows");
+
+      long initialGold = 20_000_000L;
+      long expectedCost = 250L * GuildExpeditionService.DEFAULT_DONATE_GOLD_PER_POINT;
+      setCharacterGold(db, memberId, initialGold);
+      check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_DONATE_SIEGE_POINT,
+          encodeU32(250)) == 0, "funded member DonateSiegePoint_ succeeds");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=" + memberId)
+          == initialGold - expectedCost, "donate debits exact gold amount");
+      check(queryLong(db, "SELECT point FROM guild_siege_stats WHERE guild_id=" + guildId) == 450L,
+          "guild siege point increased by 250 to 450");
       check(queryLong(db, "SELECT weekly_donate_war_point FROM guild_siege_stats WHERE guild_id=" + guildId) == 250L,
           "guild weekly_donate_war_point == 250");
       check(queryLong(db, "SELECT weekly_donate_coin FROM guild_siege_member_progress WHERE character_id=" + memberId) == 250L,
           "member weekly_donate_coin == 250");
+
+      check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_DONATE_SIEGE_POINT,
+          encodeU32(GuildExpeditionService.DEFAULT_MAX_WEEKLY_DONATE_POINT)) == 5,
+          "over-cap DonateSiegePoint_ rejected with Result=5");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=" + memberId)
+          == initialGold - expectedCost, "over-cap donate does not debit gold");
+      check(queryLong(db, "SELECT point FROM guild_siege_stats WHERE guild_id=" + guildId) == 450L,
+          "over-cap donate does not credit guild point");
+      check(queryLong(db, "SELECT weekly_donate_coin FROM guild_siege_member_progress WHERE character_id=" + memberId) == 250L,
+          "over-cap donate keeps member weekly_donate_coin == 250");
 
       // 5. ReceiveSiegeReward (0x021F -> 0xFE2F): attendance check + idempotency lock
       check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_RECEIVE_SIEGE_REWARD,
@@ -397,6 +447,29 @@ public final class GuildSiegeStateMachineRegression {
       ps.setString(3, grade);
       ps.setLong(4, System.currentTimeMillis() / 1000L);
       ps.executeUpdate();
+    }
+  }
+
+  private static void setCharacterGold(Database db, int characterId, long gold) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "UPDATE game_character SET gold=? WHERE id=?")) {
+      ps.setLong(1, gold);
+      ps.setInt(2, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void setGuildSiegePoint(Database db, int guildId, long point) throws Exception {
+    try (Connection conn = db.open()) {
+      GuildExpeditionService.ensureSchema(conn);
+      try (PreparedStatement ps = conn.prepareStatement(
+          "INSERT INTO guild_siege_stats(guild_id,point) VALUES(?,?) "
+              + "ON CONFLICT(guild_id) DO UPDATE SET point=excluded.point")) {
+        ps.setInt(1, guildId);
+        ps.setLong(2, point);
+        ps.executeUpdate();
+      }
     }
   }
 
