@@ -103,6 +103,8 @@ public final class FairPlayEnforcementEngine {
   public record Decision(
       long at, long owner, Signal signal, double score, Grade grade, boolean accept) {}
 
+  record RiskSnapshot(long at, double score, List<Long> violationTimestamps) {}
+
   private long at = -1;
   private double score;
   private final ArrayDeque<Long> violationWindow = new ArrayDeque<>();
@@ -114,6 +116,55 @@ public final class FairPlayEnforcementEngine {
 
   public void configure(Policy inputPolicy) {
     policy = Objects.requireNonNull(inputPolicy);
+  }
+
+  synchronized RiskSnapshot snapshot() {
+    return new RiskSnapshot(at, score, List.copyOf(violationWindow));
+  }
+
+  synchronized boolean isLowRisk() {
+    return score <= 0.0 && violationWindow.isEmpty();
+  }
+
+  synchronized void resetState() {
+    at = -1;
+    score = 0.0;
+    violationWindow.clear();
+  }
+
+  synchronized void restore(long restoredAt, double restoredScore, List<Long> violationTimestamps) {
+    if (restoredAt < -1L || (this.at >= 0L && restoredAt < this.at)) {
+      throw new IllegalArgumentException("clock");
+    }
+    if (!Double.isFinite(restoredScore) || restoredScore < 0.0 || restoredScore > 1000.0) {
+      throw new IllegalArgumentException("score");
+    }
+    Policy currentPolicy = policy;
+    List<Long> cleaned = sanitizeViolationTimestamps(restoredAt, violationTimestamps, currentPolicy);
+    this.at = restoredAt;
+    this.score = restoredScore;
+    this.violationWindow.clear();
+    this.violationWindow.addAll(cleaned);
+  }
+
+  private static List<Long> sanitizeViolationTimestamps(
+      long restoredAt, List<Long> rawTimestamps, Policy currentPolicy) {
+    if (restoredAt < 0L || rawTimestamps == null || rawTimestamps.isEmpty()) {
+      return List.of();
+    }
+    List<Long> filtered = new ArrayList<>(rawTimestamps.size());
+    for (Long ts : rawTimestamps) {
+      if (ts != null && ts >= 0L && ts <= restoredAt && restoredAt - ts <= currentPolicy.windowMs) {
+        filtered.add(ts);
+      }
+    }
+    if (filtered.isEmpty()) {
+      return List.of();
+    }
+    filtered.sort(Long::compareTo);
+    int maxHistory = Math.max(currentPolicy.suspendViolationCap, MIN_WINDOW_HISTORY_CAPACITY);
+    int fromIndex = Math.max(0, filtered.size() - maxHistory);
+    return filtered.subList(fromIndex, filtered.size());
   }
 
   public synchronized Decision assess(long owner, long now, Signal inputSignal) {
