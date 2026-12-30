@@ -42,6 +42,9 @@ import static org.jfzr.feature.P12WireDecoders.tryReadWideString;
 import static org.jfzr.feature.P12WireDecoders.tryReadWideStringAt;
 
 final class StageVisitRequests {
+  static final String ALLOW_TEST_STAGE_COMMANDS_PROP = "jfzr.stage.allowTestCommands";
+  private static final int MAX_ACTION_COMMAND_LEN = 64;
+
   private StageVisitRequests() {}
 
   static boolean handleStageArenaAndRank(
@@ -79,11 +82,11 @@ final class StageVisitRequests {
       Map<String, Object> overrides) {
     int serial = clientSession.playerSerial();
     if (opcode == OP_AVAILABLE_START_STAGE) {
-      handleAvailableStartStage(stateDao, characterId, clientSession, overrides);
+      handleAvailableStartStage(stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_ROLE_CHANGE_READY) {
-      handleRoleChangeReady(stateDao, characterId, serial, packet, overrides);
+      handleRoleChangeReady(stateDao, characterId, clientSession, serial, packet, overrides);
       return true;
     }
     if (opcode == OP_STAGE_RESTART_READY) {
@@ -94,15 +97,17 @@ final class StageVisitRequests {
       return true;
     }
     if (opcode == OP_ROLE_COMBAT_SELECT) {
-      StageLobbyStateStore.handleRoleCombatSelect(stateDao, characterId, packet, overrides);
+      StageLobbyStateStore.handleRoleCombatSelect(
+          stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_ROLE_COMBAT_CANCEL) {
-      StageLobbyStateStore.handleRoleCombatCancel(stateDao, characterId, overrides);
+      StageLobbyStateStore.handleRoleCombatCancel(
+          stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_REQUEST_ROLE_SELECT) {
-      handleRequestRoleSelect(stateDao, characterId, serial, packet, overrides);
+      handleRequestRoleSelect(stateDao, characterId, clientSession, serial, packet, overrides);
       return true;
     }
     return false;
@@ -112,35 +117,54 @@ final class StageVisitRequests {
       P12WaveStateDao stateDao,
       int characterId,
       Session clientSession,
+      Packet packet,
       Map<String, Object> overrides) {
-    String stageContext = StageLobbyStateStore.resolveStageContext(stateDao, characterId, clientSession);
     overrides.put("PlayerId", safeAccount(clientSession));
+    if (StageLobbyStateStore.unwrapBusinessPacket(clientSession, characterId, packet) == null) {
+      overrides.put("Result", 1);
+      return;
+    }
+    String stageContext = StageLobbyStateStore.resolveStageContext(stateDao, characterId, clientSession);
     overrides.put("Result", stageContext.isEmpty() ? 1 : 0);
   }
 
   private static void handleRoleChangeReady(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       int serial,
       Packet packet,
       Map<String, Object> overrides) {
-    byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
-    boolean ready = body.length < 1 || (body[0] & 0xFF) != 0;
     overrides.put("ActorSerial", serial);
-    if (!ready) {
-      stateDao.upsertProgressionState(characterId, "role_change_ready", "false", 0);
-      overrides.put("Result", 0);
-      overrides.put("IsReady", false);
-      return;
-    }
-    if (!StageLobbyStateStore.hasSelectedCombatStage(stateDao, characterId)) {
+    Packet decoded = StageLobbyStateStore.unwrapBusinessPacket(clientSession, characterId, packet);
+    if (stateDao == null || characterId <= 0 || decoded == null) {
       overrides.put("Result", 1);
       overrides.put("IsReady", false);
       return;
     }
-    stateDao.upsertProgressionState(characterId, "role_change_ready", "true", 1);
+    byte[] body = decoded.body() == null ? new byte[0] : decoded.body();
+    boolean ready = body.length < 1 || (body[0] & 0xFF) != 0;
+    Boolean outcome = stateDao.runAtomic(true, conn -> {
+      long now = System.currentTimeMillis();
+      if (!ready) {
+        StageLobbyStateStore.upsertProgressionState(
+            conn, characterId, "role_change_ready", "false", 0, now);
+        return Boolean.FALSE;
+      }
+      if (!StageLobbyStateStore.hasSelectedCombatStage(conn, characterId)) {
+        return null;
+      }
+      StageLobbyStateStore.upsertProgressionState(
+          conn, characterId, "role_change_ready", "true", 1, now);
+      return Boolean.TRUE;
+    });
+    if (outcome == null) {
+      overrides.put("Result", 1);
+      overrides.put("IsReady", false);
+      return;
+    }
     overrides.put("Result", 0);
-    overrides.put("IsReady", true);
+    overrides.put("IsReady", outcome);
   }
 
   private static void handleStageRestartReady(
@@ -150,10 +174,15 @@ final class StageVisitRequests {
       int serial,
       Packet packet,
       Map<String, Object> overrides) {
-    byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
     overrides.put("ReadyPlayerSerial", serial);
-    String stageContext = StageLobbyStateStore.resolveStageContext(stateDao, characterId, clientSession);
-    if (body.length < 4 || stageContext.isEmpty()) {
+    Packet decoded = StageLobbyStateStore.unwrapBusinessPacket(clientSession, characterId, packet);
+    if (stateDao == null || characterId <= 0 || decoded == null) {
+      overrides.put("Result", 1);
+      overrides.put("ReadyState", 0);
+      return;
+    }
+    byte[] body = decoded.body() == null ? new byte[0] : decoded.body();
+    if (body.length < 4) {
       overrides.put("Result", 1);
       overrides.put("ReadyState", 0);
       return;
@@ -164,8 +193,21 @@ final class StageVisitRequests {
       overrides.put("ReadyState", 0);
       return;
     }
-    String label = state == 0 ? "CANCEL" : "READY";
-    stateDao.upsertProgressionState(characterId, "stage_restart_ready", label, state);
+    boolean accepted = stateDao.runAtomic(true, conn -> {
+      String stageContext = StageLobbyStateStore.resolveStageContext(conn, characterId, clientSession);
+      if (stageContext.isEmpty()) {
+        return false;
+      }
+      String label = state == 0 ? "CANCEL" : "READY";
+      StageLobbyStateStore.upsertProgressionState(
+          conn, characterId, "stage_restart_ready", label, state, System.currentTimeMillis());
+      return true;
+    });
+    if (!accepted) {
+      overrides.put("Result", 1);
+      overrides.put("ReadyState", 0);
+      return;
+    }
     overrides.put("Result", 0);
     overrides.put("ReadyState", state);
   }
@@ -173,22 +215,33 @@ final class StageVisitRequests {
   private static void handleRequestRoleSelect(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       int serial,
       Packet packet,
       Map<String, Object> overrides) {
-    byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
-    int roleType = body.length >= 4 ? readIntAt(body, 0) : 0;
-    boolean readyLocked = stateDao.loadProgressionLevel(characterId, "role_change_ready", 0) != 0;
     overrides.put("ActorSerial", serial);
-    if (roleType <= 0 || readyLocked) {
-      int currentRole = stateDao.loadProgressionLevel(characterId, "selected_role_type", 0);
+    Packet decoded = StageLobbyStateStore.unwrapBusinessPacket(clientSession, characterId, packet);
+    if (stateDao == null || characterId <= 0 || decoded == null) {
       overrides.put("Result", 1);
-      overrides.put("RoleType", currentRole);
+      overrides.put("RoleType", 0);
       return;
     }
-    stateDao.upsertProgressionState(characterId, "selected_role_type", "SELECTED", roleType);
-    overrides.put("Result", 0);
-    overrides.put("RoleType", roleType);
+    byte[] body = decoded.body() == null ? new byte[0] : decoded.body();
+    int roleType = body.length >= 4 ? readIntAt(body, 0) : 0;
+    int[] outcome = stateDao.runAtomic(true, conn -> {
+      boolean readyLocked =
+          StageLobbyStateStore.loadProgressionLevel(conn, characterId, "role_change_ready", 0) != 0;
+      if (roleType <= 0 || readyLocked) {
+        int currentRole =
+            StageLobbyStateStore.loadProgressionLevel(conn, characterId, "selected_role_type", 0);
+        return new int[] {1, currentRole};
+      }
+      StageLobbyStateStore.upsertProgressionState(
+          conn, characterId, "selected_role_type", "SELECTED", roleType, System.currentTimeMillis());
+      return new int[] {0, roleType};
+    });
+    overrides.put("Result", outcome[0]);
+    overrides.put("RoleType", outcome[1]);
   }
 
   static void handleStageMisc(
@@ -199,7 +252,7 @@ final class StageVisitRequests {
       Packet packet,
       Map<String, Object> overrides) {
     if (opcode == OP_SELECT_CHAOS_DIFFICULTY) {
-      StageLobbyStateStore.handleSelectChaosDifficulty(stateDao, characterId, packet);
+      StageLobbyStateStore.handleSelectChaosDifficulty(stateDao, characterId, clientSession, packet);
       return;
     }
     if (opcode == OP_START_EVENT_STAGE) {
@@ -215,13 +268,11 @@ final class StageVisitRequests {
       return;
     }
     if (opcode == OP_ADD_ACTION_COMMAND) {
-      String command = tryReadWideString(packet.body());
-      overrides.put("ActorSerial", clientSession.playerSerial());
-      overrides.put("CommandId", command.isEmpty() ? "DEFAULT_CMD" : command);
+      handleAddActionCommand(characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_WATCH_STAGE) {
-      StageLobbyStateStore.handleWatchStage(stateDao, characterId, packet, overrides);
+      StageLobbyStateStore.handleWatchStage(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_TRANSFORM_MONSTER) {
@@ -233,6 +284,46 @@ final class StageVisitRequests {
         stateDao, characterId, clientSession, opcode, packet, overrides);
   }
 
+  private static void handleAddActionCommand(
+      int characterId, Session clientSession, Packet packet, Map<String, Object> overrides) {
+    overrides.put("ActorSerial", clientSession.playerSerial());
+    Packet decoded = StageLobbyStateStore.unwrapBusinessPacket(clientSession, characterId, packet);
+    if (decoded == null) {
+      rejectActionCommand(overrides);
+      return;
+    }
+    byte[] body = decoded.body() == null ? new byte[0] : decoded.body();
+    String command = tryReadWideString(body);
+    if (command.isEmpty()) {
+      overrides.put("CommandId", "DEFAULT_CMD");
+      return;
+    }
+    if (!isSafeActionCommand(command)) {
+      rejectActionCommand(overrides);
+      return;
+    }
+    overrides.put("CommandId", command);
+  }
+
+  private static void rejectActionCommand(Map<String, Object> overrides) {
+    overrides.put("CommandId", "");
+    overrides.put("Result", 1);
+    overrides.put("zenith.suppressUnresolvedReply", true);
+  }
+
+  private static boolean isSafeActionCommand(String command) {
+    if (command.length() > MAX_ACTION_COMMAND_LEN || command.isBlank()) {
+      return false;
+    }
+    for (int i = 0; i < command.length(); i++) {
+      char ch = command.charAt(i);
+      if (Character.isISOControl(ch) || ch == '\r' || ch == '\n') {
+        return false;
+      }
+    }
+    return true;
+  }
+
   static void handleStageNavigationAndCounters(
       P12WaveStateDao stateDao,
       int characterId,
@@ -241,30 +332,20 @@ final class StageVisitRequests {
       Packet packet,
       Map<String, Object> overrides) {
     if (opcode == OP_JOIN_TEST_VILLAGE) {
-      String target = tryReadWideStringAt(packet.body(), 0);
-      stateDao.upsertProgressionState(
-          characterId, "last_test_village", target.isEmpty() ? "Village01" : target, 1);
-      StageG12LifecycleBridge.closeWatchableRoom(stateDao, clientSession, characterId);
+      handleJoinTestVillage(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_JOIN_TEST_STAGE) {
-      byte[] body = packet.body();
-      int stageHash = body.length >= 4 ? readIntAt(body, 0) : 0;
-      String sectorId = tryReadWideStringAt(body, 4);
-      int diffOff = nextWideStringOffset(body, 4);
-      int difficulty = diffOff > 0 && diffOff + 4 <= body.length ? readIntAt(body, diffOff) : 1;
-      String label = sectorId.isEmpty() ? "Stage_" + stageHash : sectorId;
-      stateDao.upsertProgressionState(characterId, "last_test_stage", label, difficulty);
+      handleJoinTestStage(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_TELEPORT_GUIDE_POPUP) {
-      stateDao.incrementProgressionLevel(characterId, "teleport_guide_popups", "OK", 1);
-      overrides.put("Result", 0);
+      handleTeleportGuidePopup(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_REQUEST_RECHALLENGE) {
       StageLobbyStateStore.handleRequestRechallenge(
-          stateDao, characterId, clientSession, overrides);
+          stateDao, characterId, clientSession, packet, overrides);
       if (Integer.valueOf(0).equals(overrides.get("Result"))) {
         StageG12LifecycleBridge.closeWatchableRoom(stateDao, clientSession, characterId);
       }
@@ -284,9 +365,117 @@ final class StageVisitRequests {
     if (opcode == OP_INTRUSION_NPC_POP
         || opcode == OP_RENEW_NPC_SUMMON
         || opcode == OP_RENEW_PRACTICE) {
-      stateDao.incrementProgressionLevel(
-          characterId, "stage_event_" + Integer.toHexString(opcode), "OK", 1);
+      handleRateLimitedStageEventCounter(
+          stateDao, characterId, clientSession, opcode, packet, overrides);
     }
+  }
+
+  private static boolean hasTestCommandPrivilege(P12WaveStateDao stateDao, Session clientSession) {
+    if (clientSession == null) {
+      return false;
+    }
+    return Boolean.getBoolean(ALLOW_TEST_STAGE_COMMANDS_PROP)
+        || P12CombatStageService.hasGmPrivilege(stateDao, clientSession);
+  }
+
+  private static void handleJoinTestVillage(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
+    Packet decoded = StageLobbyStateStore.unwrapBusinessPacket(clientSession, characterId, packet);
+    if (stateDao == null
+        || characterId <= 0
+        || decoded == null
+        || !hasTestCommandPrivilege(stateDao, clientSession)) {
+      overrides.put("Result", 1);
+      return;
+    }
+    byte[] body = decoded.body() == null ? new byte[0] : decoded.body();
+    String target = tryReadWideStringAt(body, 0).trim();
+    if (!StageLobbyStateStore.isValidStageId(target)) {
+      overrides.put("Result", 1);
+      return;
+    }
+    stateDao.upsertProgressionState(characterId, "last_test_village", target, 1);
+    StageG12LifecycleBridge.closeWatchableRoom(stateDao, clientSession, characterId);
+  }
+
+  private static void handleJoinTestStage(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
+    Packet decoded = StageLobbyStateStore.unwrapBusinessPacket(clientSession, characterId, packet);
+    if (stateDao == null
+        || characterId <= 0
+        || decoded == null
+        || !hasTestCommandPrivilege(stateDao, clientSession)) {
+      overrides.put("Result", 1);
+      return;
+    }
+    byte[] body = decoded.body() == null ? new byte[0] : decoded.body();
+    if (body.length < 4) {
+      overrides.put("Result", 1);
+      return;
+    }
+    String sectorId = tryReadWideStringAt(body, 4).trim();
+    int diffOff = nextWideStringOffset(body, 4);
+    int difficulty = diffOff > 0 && diffOff + 4 <= body.length ? readIntAt(body, diffOff) : 1;
+    if (!StageLobbyStateStore.isValidStageId(sectorId)
+        || !StageLobbyStateStore.isValidStageDifficulty(difficulty)) {
+      overrides.put("Result", 1);
+      return;
+    }
+    stateDao.upsertProgressionState(characterId, "last_test_stage", sectorId, difficulty);
+  }
+
+  private static void handleTeleportGuidePopup(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
+    if (stateDao == null
+        || characterId <= 0
+        || StageLobbyStateStore.unwrapBusinessPacket(clientSession, characterId, packet) == null
+        || !StageLobbyStateStore.allowRateLimited(
+            characterId,
+            OP_TELEPORT_GUIDE_POPUP,
+            StageLobbyStateStore.MAX_COUNTER_PER_WINDOW,
+            StageLobbyStateStore.RATE_LIMIT_WINDOW_MS)) {
+      overrides.put("Result", 1);
+      return;
+    }
+    stateDao.incrementProgressionLevel(characterId, "teleport_guide_popups", "OK", 1);
+    overrides.put("Result", 0);
+  }
+
+  private static void handleRateLimitedStageEventCounter(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
+    if (stateDao == null
+        || characterId <= 0
+        || StageLobbyStateStore.unwrapBusinessPacket(clientSession, characterId, packet) == null
+        || !StageLobbyStateStore.allowRateLimited(
+            characterId,
+            opcode,
+            StageLobbyStateStore.MAX_COUNTER_PER_WINDOW,
+            StageLobbyStateStore.RATE_LIMIT_WINDOW_MS)) {
+      overrides.put("Result", 1);
+      if (opcode != OP_INTRUSION_NPC_POP) {
+        overrides.put("zenith.suppressUnresolvedReply", true);
+      }
+      return;
+    }
+    stateDao.incrementProgressionLevel(
+        characterId, "stage_event_" + Integer.toHexString(opcode), "OK", 1);
   }
 
   static Packet buildSectorEventPush(int eventHash, int state) {

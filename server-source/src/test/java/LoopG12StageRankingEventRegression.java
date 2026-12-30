@@ -15,9 +15,14 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12CombatReports;
@@ -28,6 +33,7 @@ import org.jfzr.feature.StageG12LifecycleBridge;
 import org.jfzr.feature.StageGradedRewardStore;
 import org.jfzr.feature.StageLobbyStateStore;
 import org.jfzr.feature.StageRankingStore;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -45,6 +51,23 @@ public final class LoopG12StageRankingEventRegression {
     if (!condition) {
       throw new AssertionError("Loop G12 regression failed: " + label);
     }
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
   }
 
   private static Session makeSession(int charId, long accountId, int serial, String accountName) {
@@ -922,15 +945,26 @@ public final class LoopG12StageRankingEventRegression {
           dispatchAndDecode(bridgeDb, beta, P12CombatStageService.OP_WATCH_STAGE, watchBody);
       check(asLong(watchAfterFail, "RoomNumber") == 0L, "OP_STAGE_FAIL closes watchable room");
 
-      // Re-register and verify OP_JOIN_TEST_VILLAGE closes watchable room too
+      // Re-register and verify unauthorized OP_JOIN_TEST_VILLAGE does NOT close watchable room,
+      // while authorized OP_JOIN_TEST_VILLAGE closes it
       P12CombatReports.handle(bridgeDb, alpha, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), null, null);
       Map<String, Object> watchReopened =
           dispatchAndDecode(bridgeDb, beta, P12CombatStageService.OP_WATCH_STAGE, watchBody);
       check(asLong(watchReopened, "RoomNumber") == hostRoom, "watchable room reopened on next sector renew");
       dispatchAndDecode(bridgeDb, alpha, P12CombatStageService.OP_JOIN_TEST_VILLAGE, RoleListBuilder.wstr("Ep01Village01"));
+      Map<String, Object> watchAfterDeniedTown =
+          dispatchAndDecode(bridgeDb, beta, P12CombatStageService.OP_WATCH_STAGE, watchBody);
+      check(asLong(watchAfterDeniedTown, "RoomNumber") == hostRoom,
+          "unauthorized OP_JOIN_TEST_VILLAGE must not close watchable room");
+      System.setProperty("jfzr.stage.allowTestCommands", "true");
+      try {
+        dispatchAndDecode(bridgeDb, alpha, P12CombatStageService.OP_JOIN_TEST_VILLAGE, RoleListBuilder.wstr("Ep01Village01"));
+      } finally {
+        System.clearProperty("jfzr.stage.allowTestCommands");
+      }
       Map<String, Object> watchAfterTown =
           dispatchAndDecode(bridgeDb, beta, P12CombatStageService.OP_WATCH_STAGE, watchBody);
-      check(asLong(watchAfterTown, "RoomNumber") == 0L, "return to village closes watchable room");
+      check(asLong(watchAfterTown, "RoomNumber") == 0L, "authorized return to village closes watchable room");
 
       // Default event stage rules auto-loaded without manual configureStageLimitRule:
       // Event_ChaosTrial has dailyLimit=1, weeklyLimit=3, minLevel=60
@@ -1007,50 +1041,66 @@ public final class LoopG12StageRankingEventRegression {
       online.playerSerial(6020);
       online.account("OnlineDpsHero");
 
+      // Bare unwrapped packet rejected on online channel
+      online.currentStage("Ep01Village01");
+      Map<String, Object> bareOnlineReply = dispatchAndDecode(
+          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(59000L).toByteArray());
+      check(asLong(bareOnlineReply, "Value") == 0L && P12CombatStageService.peakVillageDps(dao, 602) == 0L,
+          "online bare OP_CHANGE_VILLAGE_DPS rejected");
+      online.currentStage(null);
+
       // Null and blank currentStage rejected for online session
       Map<String, Object> nullStageReply = dispatchAndDecode(
-          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(40000L).toByteArray());
+          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS,
+          wrapNativeEnvelope(P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(40000L).toByteArray(), 1));
       check(asLong(nullStageReply, "Value") == 0L && P12CombatStageService.peakVillageDps(dao, 602) == 0L,
           "online null currentStage rejected");
       online.currentStage("   ");
       Map<String, Object> blankStageReply = dispatchAndDecode(
-          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(45000L).toByteArray());
+          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS,
+          wrapNativeEnvelope(P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(45000L).toByteArray(), 2));
       check(asLong(blankStageReply, "Value") == 0L && P12CombatStageService.peakVillageDps(dao, 602) == 0L,
           "online blank currentStage rejected");
 
       // Combat dungeon stages rejected for online session
       online.currentStage("Ep01Stage01");
       Map<String, Object> dungeonReply = dispatchAndDecode(
-          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(50000L).toByteArray());
+          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS,
+          wrapNativeEnvelope(P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(50000L).toByteArray(), 3));
       check(asLong(dungeonReply, "Value") == 0L && P12CombatStageService.peakVillageDps(dao, 602) == 0L,
           "online combat dungeon rejected");
       online.currentStage("Ep01VillageStage01");
       Map<String, Object> hybridDungeonReply = dispatchAndDecode(
-          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(55000L).toByteArray());
+          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS,
+          wrapNativeEnvelope(P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(55000L).toByteArray(), 4));
       check(asLong(hybridDungeonReply, "Value") == 0L && P12CombatStageService.peakVillageDps(dao, 602) == 0L,
           "online village-named stage dungeon rejected");
 
       // Valid town scenes accepted monotonically for online session
       online.currentStage("Ep01Village01");
       Map<String, Object> villageReply = dispatchAndDecode(
-          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(60000L).toByteArray());
+          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS,
+          wrapNativeEnvelope(P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(60000L).toByteArray(), 5));
       check(asLong(villageReply, "Value") == 60000L && P12CombatStageService.peakVillageDps(dao, 602) == 60000L,
           "online Ep01Village01 updates peak");
       online.currentStage("TownA");
       Map<String, Object> townReply = dispatchAndDecode(
-          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(70000L).toByteArray());
+          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS,
+          wrapNativeEnvelope(P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(70000L).toByteArray(), 6));
       check(asLong(townReply, "Value") == 70000L && P12CombatStageService.peakVillageDps(dao, 602) == 70000L,
           "online TownA updates peak");
       online.currentStage("Lobby01");
       Map<String, Object> lobbyReply = dispatchAndDecode(
-          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(80000L).toByteArray());
+          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS,
+          wrapNativeEnvelope(P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(80000L).toByteArray(), 7));
       check(asLong(lobbyReply, "Value") == 80000L && P12CombatStageService.peakVillageDps(dao, 602) == 80000L,
           "online Lobby01 updates peak");
 
       // Leaving town to empty stage or dungeon returns existing peak without overwriting
       online.currentStage("");
       Map<String, Object> leftTownReply = dispatchAndDecode(
-          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(99999L).toByteArray());
+          db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS,
+          wrapNativeEnvelope(P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(99999L).toByteArray(), 8));
       check(asLong(leftTownReply, "Value") == 80000L && P12CombatStageService.peakVillageDps(dao, 602) == 80000L,
           "online empty stage preserves existing peak");
     } finally {
@@ -1237,6 +1287,275 @@ public final class LoopG12StageRankingEventRegression {
         "0xBDD4 increments stage_rechallenges in active dungeon");
   }
 
+  private static void verifyConcurrentLobbyReadyAndDpsAtomicity(Database db, P12WaveStateDao dao)
+      throws Exception {
+    Session racer = makeSession(8101, 8101L, 81010, "AtomicRacer");
+    ExecutorService pool = Executors.newFixedThreadPool(8);
+    try {
+      byte[] selectA = new PacketWriter().bytes(RoleListBuilder.wstr("Ep04Stage01")).u32(2).toByteArray();
+      byte[] selectB = new PacketWriter().bytes(RoleListBuilder.wstr("Ep04Stage02")).u32(3).toByteArray();
+      byte[] rolePick = new PacketWriter().u32(4).toByteArray();
+
+      for (int round = 0; round < 40; round++) {
+        dispatchAndDecode(db, racer, P12CombatStageService.OP_ROLE_CHANGE_READY, new byte[] {0});
+        dispatchAndDecode(db, racer, P12CombatStageService.OP_ROLE_COMBAT_SELECT, selectA);
+
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<?>> futures = List.of(
+            pool.submit(() -> {
+              awaitLatch(start);
+              P12WaveRouter.dispatch(
+                  db, racer, new Packet(P12CombatStageService.OP_ROLE_CHANGE_READY, new byte[] {1}), p -> {});
+            }),
+            pool.submit(() -> {
+              awaitLatch(start);
+              P12WaveRouter.dispatch(
+                  db, racer, new Packet(P12CombatStageService.OP_ROLE_COMBAT_CANCEL, new byte[0]), p -> {});
+            }),
+            pool.submit(() -> {
+              awaitLatch(start);
+              P12WaveRouter.dispatch(
+                  db, racer, new Packet(P12CombatStageService.OP_ROLE_COMBAT_SELECT, selectB), p -> {});
+            }),
+            pool.submit(() -> {
+              awaitLatch(start);
+              P12WaveRouter.dispatch(
+                  db, racer, new Packet(P12CombatStageService.OP_REQUEST_ROLE_SELECT, rolePick), p -> {});
+            }));
+        start.countDown();
+        for (Future<?> f : futures) {
+          f.get();
+        }
+        dao.flush();
+        int ready = dao.loadProgressionLevel(8101, "role_change_ready", 0);
+        String stage = dao.loadProgressionValue(8101, "role_combat_stage", "");
+        check(!(ready != 0 && (stage == null || stage.isBlank())),
+            "atomic invariant holds on round " + round + " (ready=" + ready + ", stage='" + stage + "')");
+      }
+
+      // Concurrent high/low DPS updates must preserve monotonic maximum across DB and peakCache
+      Session dpsRacer = makeSession(8102, 8102L, 81020, "AtomicDpsRacer");
+      dpsRacer.currentStage("Ep01Village01");
+      long[] reports = {12000L, 950000L, 45000L, 880000L, 15000L, 999999L, 22000L, 500000L};
+      CountDownLatch dpsStart = new CountDownLatch(1);
+      List<Future<?>> dpsFutures = new ArrayList<>();
+      for (long value : reports) {
+        dpsFutures.add(pool.submit(() -> {
+          awaitLatch(dpsStart);
+          P12WaveRouter.dispatch(
+              db,
+              dpsRacer,
+              new Packet(
+                  P12CombatStageService.OP_CHANGE_VILLAGE_DPS,
+                  new PacketWriter().u64(value).toByteArray()),
+              p -> {});
+        }));
+      }
+      dpsStart.countDown();
+      for (Future<?> f : dpsFutures) {
+        f.get();
+      }
+      dao.flush();
+      long persistedPeak = Long.parseLong(dao.loadProgressionValue(8102, "village_dps_peak", "0"));
+      check(persistedPeak == 999999L, "concurrent DPS DB peak equals 999999");
+      check(P12CombatStageService.peakVillageDps(8102) == 999999L, "concurrent DPS peakCache equals 999999");
+      check(P12CombatStageService.peakVillageDps(dao, 8102) == 999999L, "concurrent DPS synced peak equals 999999");
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static void awaitLatch(CountDownLatch latch) {
+    try {
+      latch.await();
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  private static void verifyTestCommandPermissionAndInputSanitization(Database db, P12WaveStateDao dao) {
+    Session normal = makeSession(8201, 8201L, 82010, "NormalPlayer");
+    Session watcher = makeSession(8202, 8202L, 82020, "RoomWatcher");
+    long roomId = StageG12LifecycleBridge.resolveWatchableRoomNumber(normal, 8201);
+    StageLobbyStateStore.registerWatchableRoom(dao, roomId, 8201, 0x2222, "BossSec01", 3, 0, false);
+
+    // 1. Unprivileged OP_JOIN_TEST_VILLAGE and OP_JOIN_TEST_STAGE must be hard-rejected
+    dispatchAndDecode(db, normal, P12CombatStageService.OP_JOIN_TEST_VILLAGE, RoleListBuilder.wstr("Ep01Village01"));
+    byte[] validTestStage = new PacketWriter().u32(101).bytes(RoleListBuilder.wstr("Sector02")).u32(2).toByteArray();
+    dispatchAndDecode(db, normal, P12CombatStageService.OP_JOIN_TEST_STAGE, validTestStage);
+    check("".equals(dao.loadProgressionValue(8201, "last_test_village", "")),
+        "unprivileged OP_JOIN_TEST_VILLAGE does not persist");
+    check("".equals(dao.loadProgressionValue(8201, "last_test_stage", "")),
+        "unprivileged OP_JOIN_TEST_STAGE does not persist");
+    Map<String, Object> stillOpen = dispatchAndDecode(
+        db, watcher, P12CombatStageService.OP_WATCH_STAGE, new PacketWriter().u32((int) roomId).toByteArray());
+    check(asLong(stillOpen, "RoomNumber") == roomId,
+        "unprivileged OP_JOIN_TEST_VILLAGE does not close watchable room");
+
+    // 2. Even with explicit test permission flag, invalid/empty/oversized/control-char fields are rejected
+    String oversized = "A".repeat(65);
+    System.setProperty("jfzr.stage.allowTestCommands", "true");
+    try {
+      dispatchAndDecode(db, normal, P12CombatStageService.OP_JOIN_TEST_VILLAGE, new byte[0]);
+      dispatchAndDecode(db, normal, P12CombatStageService.OP_JOIN_TEST_VILLAGE, RoleListBuilder.wstr(oversized));
+      dispatchAndDecode(db, normal, P12CombatStageService.OP_JOIN_TEST_VILLAGE, RoleListBuilder.wstr("Vil\n01"));
+      check("".equals(dao.loadProgressionValue(8201, "last_test_village", "")),
+          "invalid OP_JOIN_TEST_VILLAGE target rejected");
+      Map<String, Object> stillOpenAfterBadTarget = dispatchAndDecode(
+          db, watcher, P12CombatStageService.OP_WATCH_STAGE, new PacketWriter().u32((int) roomId).toByteArray());
+      check(asLong(stillOpenAfterBadTarget, "RoomNumber") == roomId,
+          "invalid OP_JOIN_TEST_VILLAGE target does not close watchable room");
+
+      byte[] emptySector = new PacketWriter().u32(101).toByteArray();
+      byte[] oversizedSector = new PacketWriter().u32(101).bytes(RoleListBuilder.wstr(oversized)).u32(2).toByteArray();
+      byte[] ctrlSector = new PacketWriter().u32(101).bytes(RoleListBuilder.wstr("Sec\r\n01")).u32(2).toByteArray();
+      byte[] badDiffStage = new PacketWriter().u32(101).bytes(RoleListBuilder.wstr("Sector02")).u32(999).toByteArray();
+      dispatchAndDecode(db, normal, P12CombatStageService.OP_JOIN_TEST_STAGE, emptySector);
+      dispatchAndDecode(db, normal, P12CombatStageService.OP_JOIN_TEST_STAGE, oversizedSector);
+      dispatchAndDecode(db, normal, P12CombatStageService.OP_JOIN_TEST_STAGE, ctrlSector);
+      dispatchAndDecode(db, normal, P12CombatStageService.OP_JOIN_TEST_STAGE, badDiffStage);
+      check("".equals(dao.loadProgressionValue(8201, "last_test_stage", "")),
+          "invalid OP_JOIN_TEST_STAGE sectorId/difficulty rejected");
+
+      // Valid authorized test commands succeed
+      dispatchAndDecode(db, normal, P12CombatStageService.OP_JOIN_TEST_STAGE, validTestStage);
+      check("Sector02".equals(dao.loadProgressionValue(8201, "last_test_stage", ""))
+          && dao.loadProgressionLevel(8201, "last_test_stage", 0) == 2,
+          "authorized valid OP_JOIN_TEST_STAGE persists");
+      dispatchAndDecode(db, normal, P12CombatStageService.OP_JOIN_TEST_VILLAGE, RoleListBuilder.wstr("Ep01Village01"));
+      check("Ep01Village01".equals(dao.loadProgressionValue(8201, "last_test_village", "")),
+          "authorized valid OP_JOIN_TEST_VILLAGE persists");
+      Map<String, Object> closedAfterAuth = dispatchAndDecode(
+          db, watcher, P12CombatStageService.OP_WATCH_STAGE, new PacketWriter().u32((int) roomId).toByteArray());
+      check(asLong(closedAfterAuth, "RoomNumber") == 0L,
+          "authorized valid OP_JOIN_TEST_VILLAGE closes watchable room");
+    } finally {
+      System.clearProperty("jfzr.stage.allowTestCommands");
+    }
+
+    // 3. OP_ADD_ACTION_COMMAND rejects oversized and control-char commands
+    Map<String, Object> okCmd = dispatchAndDecode(
+        db, normal, P12CombatStageService.OP_ADD_ACTION_COMMAND, RoleListBuilder.wstr("CMD_WAVE_01"));
+    check("CMD_WAVE_01".equals(okCmd.get("CommandId")), "valid OP_ADD_ACTION_COMMAND accepted");
+    Map<String, Object> longCmd = dispatchAndDecode(
+        db, normal, P12CombatStageService.OP_ADD_ACTION_COMMAND, RoleListBuilder.wstr(oversized));
+    check("".equals(longCmd.get("CommandId")), "oversized OP_ADD_ACTION_COMMAND rejected");
+    Map<String, Object> newlineCmd = dispatchAndDecode(
+        db, normal, P12CombatStageService.OP_ADD_ACTION_COMMAND, RoleListBuilder.wstr("CMD\nINJECT"));
+    check("".equals(newlineCmd.get("CommandId")), "newline OP_ADD_ACTION_COMMAND rejected");
+  }
+
+  private static void verifyRateLimitingAndOnlineEnvelopeGuards(Database db, P12WaveStateDao dao) {
+    Session spammer = makeSession(8301, 8301L, 83010, "RateLimitHero");
+    spammer.currentStage("Ep01Village01");
+
+    // 1. OP_TELEPORT_GUIDE_POPUP burst throttled after 3
+    int guideOk = 0;
+    int guideRejected = 0;
+    for (int i = 0; i < 10; i++) {
+      Map<String, Object> rep =
+          dispatchAndDecode(db, spammer, P12CombatStageService.OP_TELEPORT_GUIDE_POPUP, new byte[0]);
+      if (asInt(rep, "Result") == 0) {
+        guideOk++;
+      } else {
+        guideRejected++;
+      }
+    }
+    check(guideOk == 3 && guideRejected == 7
+        && dao.loadProgressionLevel(8301, "teleport_guide_popups", 0) == 3,
+        "OP_TELEPORT_GUIDE_POPUP throttled after 3 per window");
+
+    // 2. OP_REQUEST_RECHALLENGE burst throttled after 4
+    byte[] stageSel = new PacketWriter().bytes(RoleListBuilder.wstr("Ep05Stage01")).u32(2).toByteArray();
+    dispatchAndDecode(db, spammer, P12CombatStageService.OP_ROLE_COMBAT_SELECT, stageSel);
+    int rechallengeOk = 0;
+    int rechallengeRejected = 0;
+    for (int i = 0; i < 10; i++) {
+      Map<String, Object> rep =
+          dispatchAndDecode(db, spammer, P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0]);
+      if (asInt(rep, "Result") == 0) {
+        rechallengeOk++;
+      } else {
+        rechallengeRejected++;
+      }
+    }
+    check(rechallengeOk == 4 && rechallengeRejected == 6
+        && dao.loadProgressionLevel(8301, "stage_rechallenges", 0) == 4,
+        "OP_REQUEST_RECHALLENGE throttled after 4 per window");
+
+    // 3. OP_INTRUSION_NPC_POP, OP_RENEW_NPC_SUMMON, OP_RENEW_PRACTICE throttled after 3
+    int[] counterOps = {
+      P12CombatStageService.OP_INTRUSION_NPC_POP,
+      P12CombatStageService.OP_RENEW_NPC_SUMMON,
+      P12CombatStageService.OP_RENEW_PRACTICE
+    };
+    for (int op : counterOps) {
+      for (int i = 0; i < 8; i++) {
+        P12WaveRouter.dispatch(db, spammer, new Packet(op, new byte[0]), p -> {});
+      }
+      int persisted = dao.loadProgressionLevel(8301, "stage_event_" + Integer.toHexString(op), 0);
+      check(persisted == 3, "counter op=0x" + Integer.toHexString(op) + " throttled at 3");
+    }
+
+    // 4. OP_CHANGE_VILLAGE_DPS burst throttled after 10
+    for (int i = 1; i <= 15; i++) {
+      dispatchAndDecode(
+          db, spammer, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(i * 1000L).toByteArray());
+    }
+    check(P12CombatStageService.peakVillageDps(dao, 8301) == 10000L,
+        "OP_CHANGE_VILLAGE_DPS burst throttled after 10 per window");
+
+    // 5. Online channel NativeRequestEnvelope validation on OP_WATCH_STAGE, OP_ROLE_COMBAT_SELECT, OP_ADD_ACTION_COMMAND
+    StageLobbyStateStore.registerWatchableRoom(dao, 888L, 8301, 0x3333, "WatchSec01", 2, 0, false);
+    EmbeddedChannel onlineChannel = new EmbeddedChannel();
+    try {
+      Session onlineWatcher = new Session("g12-online-8302", onlineChannel, null);
+      onlineWatcher.characterId(8302);
+      onlineWatcher.accountId(8302L);
+      onlineWatcher.playerSerial(83020);
+      onlineWatcher.account("OnlineWatcher");
+
+      List<Packet> bareWatchSink = new ArrayList<>();
+      P12WaveRouter.dispatch(
+          db,
+          onlineWatcher,
+          new Packet(P12CombatStageService.OP_WATCH_STAGE, new PacketWriter().u32(888).toByteArray()),
+          bareWatchSink::add);
+      check(bareWatchSink.isEmpty() && "".equals(dao.loadProgressionValue(8302, "watching_room_number", "")),
+          "online bare OP_WATCH_STAGE suppressed without writing state");
+
+      byte[] wrappedWatch = wrapNativeEnvelope(
+          P12CombatStageService.OP_WATCH_STAGE, new PacketWriter().u32(888).toByteArray(), 1);
+      Map<String, Object> envWatch =
+          dispatchAndDecode(db, onlineWatcher, P12CombatStageService.OP_WATCH_STAGE, wrappedWatch);
+      check(asLong(envWatch, "RoomNumber") == 888L && "WatchSec01".equals(envWatch.get("SectorId")),
+          "online enveloped OP_WATCH_STAGE accepted");
+
+      Map<String, Object> bareSelect =
+          dispatchAndDecode(db, onlineWatcher, P12CombatStageService.OP_ROLE_COMBAT_SELECT, stageSel);
+      check(asInt(bareSelect, "Result") == 1, "online bare OP_ROLE_COMBAT_SELECT rejected");
+      Map<String, Object> envSelect = dispatchAndDecode(
+          db,
+          onlineWatcher,
+          P12CombatStageService.OP_ROLE_COMBAT_SELECT,
+          wrapNativeEnvelope(P12CombatStageService.OP_ROLE_COMBAT_SELECT, stageSel, 2));
+      check(asInt(envSelect, "Result") == 0, "online enveloped OP_ROLE_COMBAT_SELECT accepted");
+
+      List<Packet> badCmdSink = new ArrayList<>();
+      P12WaveRouter.dispatch(
+          db,
+          onlineWatcher,
+          new Packet(
+              P12CombatStageService.OP_ADD_ACTION_COMMAND,
+              wrapNativeEnvelope(
+                  P12CombatStageService.OP_ADD_ACTION_COMMAND, RoleListBuilder.wstr("BAD\nCMD"), 3)),
+          badCmdSink::add);
+      check(badCmdSink.isEmpty(), "online control-char OP_ADD_ACTION_COMMAND reply suppressed");
+    } finally {
+      onlineChannel.finishAndReleaseAll();
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-loop-g12-");
     Path dbPath = dir.resolve("g12.db");
@@ -1251,6 +1570,9 @@ public final class LoopG12StageRankingEventRegression {
       verifyLifecycleBridgeEndToEnd();
       verifyDiceRoundAndVillageDpsGuards(db, dao);
       verifyTransformRechallengeAndLobbyReady(db, dao);
+      verifyConcurrentLobbyReadyAndDpsAtomicity(db, dao);
+      verifyTestCommandPermissionAndInputSanitization(db, dao);
+      verifyRateLimitingAndOnlineEnvelopeGuards(db, dao);
       System.out.println("{\"loopG12Assertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);

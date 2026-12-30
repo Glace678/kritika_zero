@@ -1422,8 +1422,13 @@ public final class P12AllWavesRegression {
         "0x1E9B EventPresentReady i64+u32 decoded");
 
     byte[] stageBody = new PacketWriter().u32(101).bytes(RoleListBuilder.wstr("Sector02")).u32(2).toByteArray();
-    P12WaveRouter.dispatch(
-        database, clientSession, new Packet(P12CombatStageService.OP_JOIN_TEST_STAGE, stageBody), p -> {});
+    System.setProperty("jfzr.stage.allowTestCommands", "true");
+    try {
+      P12WaveRouter.dispatch(
+          database, clientSession, new Packet(P12CombatStageService.OP_JOIN_TEST_STAGE, stageBody), p -> {});
+    } finally {
+      System.clearProperty("jfzr.stage.allowTestCommands");
+    }
     check(
         "Sector02".equals(stateDao.loadProgressionValue(clientSession.characterId(), "last_test_stage", "")),
         "0xACDF JoinTestStage offset-4 SectorId decoded");
