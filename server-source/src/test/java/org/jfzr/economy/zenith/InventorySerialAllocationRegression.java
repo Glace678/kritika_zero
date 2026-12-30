@@ -43,6 +43,7 @@ public final class InventorySerialAllocationRegression {
     checks += scenarioBHighWordAntiOverflow();
     checks += scenarioCUpperBoundAndNoEscrowTable();
     checks += scenarioDTownShopBusinessRejectionPacket();
+    checks += scenarioESalvageOccupiedAndMerchantSaleFloor();
     System.out.printf("PASS InventorySerialAllocationRegression checks=%d%n", checks);
   }
 
@@ -237,6 +238,49 @@ public final class InventorySerialAllocationRegression {
       int opcode = readOutboundOpcode((EmbeddedChannel) session.channel());
       require(opcode == 3695, "expected business notice packet 3695, got " + opcode);
       checks += 4;
+    }
+    return checks;
+  }
+
+  private static int scenarioESalvageOccupiedAndMerchantSaleFloor() throws Exception {
+    int checks = 0;
+    try (var fx = new ShopFixture(false)) {
+      require(!StockIdentity.table(fx.observer, "economy_auction_escrow"),
+          "fixture must start without escrow table");
+      fx.exec("""
+          CREATE TABLE p14_salvage_recovery(
+            ticket INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_serial INTEGER NOT NULL,
+            item_serial_hi INTEGER DEFAULT 0
+          )
+          """);
+      fx.exec("INSERT INTO p14_salvage_recovery(item_serial,item_serial_hi) VALUES(7777,0),(8888,1)");
+      require(InventorySerialAllocator.isUidOccupied(fx.observer, 0L, 7777L),
+          "isUidOccupied must detect low-word UID in p14_salvage_recovery");
+      require(InventorySerialAllocator.isUidOccupied(fx.observer, 1L, 8888L),
+          "isUidOccupied must detect high-word UID in p14_salvage_recovery");
+      require(!InventorySerialAllocator.isUidOccupied(fx.observer, 0L, 8888L),
+          "isUidOccupied must distinguish serial_hi in p14_salvage_recovery");
+      require(!InventorySerialAllocator.isUidOccupied(fx.observer, 0L, 7778L),
+          "isUidOccupied must return false for free UID");
+      checks += 4;
+
+      fx.exec("""
+          INSERT INTO track2_merchant_sale(owner,vendor,sold_for,original_instance,was_full,
+            original_tab,original_slot,item_id,item_row_id,serial_lo,serial_hi,grade,durability,
+            enhance_level,amount,option_choice,expire_time,created_at,misses)
+          VALUES
+            (2,?,100,90001,1,3,0,'Material_Accessory_01',1,9000,0,'MIDDLE',80.25,0,1,NULL,NULL,0,0),
+            (2,?,100,90002,0,3,1,'Material_Accessory_01',1,9500,0,'MIDDLE',80.25,0,1,NULL,NULL,0,0),
+            (2,?,100,90003,1,3,2,'Material_Accessory_01',1,9900,1,'MIDDLE',80.25,0,1,NULL,NULL,0,0)
+          """, VENDOR, VENDOR, VENDOR);
+      try (var tx = new WriteTxn(fx.observer)) {
+        long allocated = InventorySerialAllocator.nextLowSerial(fx.observer);
+        require(allocated == 9001L,
+            "computeLiveNext must return serial_lo + 1 (9001) from track2_merchant_sale, got " + allocated);
+        tx.commit();
+      }
+      checks += 1;
     }
     return checks;
   }

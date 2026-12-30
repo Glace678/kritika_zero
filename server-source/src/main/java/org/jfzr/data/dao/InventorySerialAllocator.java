@@ -34,8 +34,14 @@ public final class InventorySerialAllocator {
       SELECT COALESCE(MAX(item_uid), 0) FROM economy_auction_escrow
       WHERE item_uid BETWEEN 1 AND 4294967295
       """;
+  private static final String MAX_MERCHANT_SALE = """
+      SELECT COALESCE(MAX(serial_lo), 0) FROM track2_merchant_sale
+      WHERE was_full = 1 AND COALESCE(serial_hi, 0) = 0
+      """;
   private static final String INVENTORY_UID_EXISTS_SQL =
       "SELECT EXISTS(SELECT 1 FROM character_inventory WHERE COALESCE(item_serial_hi,0)=? AND item_serial=?)";
+  private static final String SALVAGE_UID_EXISTS_SQL =
+      "SELECT EXISTS(SELECT 1 FROM p14_salvage_recovery WHERE COALESCE(item_serial_hi,0)=? AND item_serial=?)";
   private static final String ESCROW_UID_EXISTS_SQL =
       "SELECT EXISTS(SELECT 1 FROM economy_auction_escrow WHERE item_uid=?)";
 
@@ -80,26 +86,33 @@ public final class InventorySerialAllocator {
 
   public static boolean isUidOccupied(Connection connection, long serialHi, long serialLo)
       throws SQLException {
-    if (existsInInventory(connection, serialHi, serialLo)) {
+    if (existsInSerialTable(connection, INVENTORY_UID_EXISTS_SQL, serialHi, serialLo)) {
       return true;
     }
-    if (!StockIdentity.table(connection, "economy_auction_escrow")) {
-      return false;
+    if (StockIdentity.table(connection, "economy_auction_escrow")
+        && existsInEscrow(connection, serialHi, serialLo)) {
+      return true;
     }
-    long uid = (serialHi << 32) | (serialLo & MAX_LOW_SERIAL);
-    try (PreparedStatement statement = connection.prepareStatement(ESCROW_UID_EXISTS_SQL)) {
-      statement.setLong(1, uid);
+    return StockIdentity.table(connection, "p14_salvage_recovery")
+        && existsInSerialTable(connection, SALVAGE_UID_EXISTS_SQL, serialHi, serialLo);
+  }
+
+  private static boolean existsInSerialTable(
+      Connection connection, String sql, long serialHi, long serialLo) throws SQLException {
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, serialHi);
+      statement.setLong(2, serialLo);
       try (ResultSet rows = statement.executeQuery()) {
         return rows.next() && rows.getInt(1) != 0;
       }
     }
   }
 
-  private static boolean existsInInventory(Connection connection, long serialHi, long serialLo)
+  private static boolean existsInEscrow(Connection connection, long serialHi, long serialLo)
       throws SQLException {
-    try (PreparedStatement statement = connection.prepareStatement(INVENTORY_UID_EXISTS_SQL)) {
-      statement.setLong(1, serialHi);
-      statement.setLong(2, serialLo);
+    long uid = (serialHi << 32) | (serialLo & MAX_LOW_SERIAL);
+    try (PreparedStatement statement = connection.prepareStatement(ESCROW_UID_EXISTS_SQL)) {
+      statement.setLong(1, uid);
       try (ResultSet rows = statement.executeQuery()) {
         return rows.next() && rows.getInt(1) != 0;
       }
@@ -127,6 +140,9 @@ public final class InventorySerialAllocator {
     }
     if (StockIdentity.table(connection, "economy_auction_escrow")) {
       maxExisting = Math.max(maxExisting, queryMax(connection, MAX_AUCTION));
+    }
+    if (StockIdentity.table(connection, "track2_merchant_sale")) {
+      maxExisting = Math.max(maxExisting, queryMax(connection, MAX_MERCHANT_SALE));
     }
     if (maxExisting < 0L || maxExisting >= MAX_LOW_SERIAL) {
       return MAX_LOW_SERIAL + 1L;
