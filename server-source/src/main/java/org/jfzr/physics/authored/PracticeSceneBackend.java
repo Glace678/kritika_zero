@@ -12,6 +12,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -42,10 +43,31 @@ public final class PracticeSceneBackend implements AutoCloseable {
         throw new IOException("Missing explicit authored practice deployment");
       }
       ScenePhysics provider = ScenePhysicsFactory.open(true, Path.of(directory));
-      return new PracticeSceneBackend(provider);
+      return assemble(provider, PracticeSceneBackend::new);
     } catch (IOException | IllegalArgumentException refused) {
       LOG.warn("Authored practice scene disabled during preflight: {}", refused.getMessage());
       return null;
+    }
+  }
+
+  private static PracticeSceneBackend assemble(
+      ScenePhysics provider, Function<ScenePhysics, PracticeSceneBackend> constructor) {
+    try {
+      return constructor.apply(provider);
+    } catch (RuntimeException | Error failure) {
+      closeWithSuppressed(provider, failure);
+      throw failure;
+    }
+  }
+
+  private static void closeWithSuppressed(ScenePhysics provider, Throwable primary) {
+    if (provider == null) {
+      return;
+    }
+    try {
+      provider.close();
+    } catch (Throwable closeFailure) {
+      primary.addSuppressed(closeFailure);
     }
   }
 
