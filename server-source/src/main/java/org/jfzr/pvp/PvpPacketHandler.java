@@ -264,26 +264,26 @@ final class PvpPacketHandler {
   }
 
   private static boolean claimTournamentPartReward(P12WaveStateDao dao, int characterId) {
-    boolean eligible = dao.runAtomic(true, conn -> {
+    int eligibleSeason = dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
-      return PvpMatchStore.hasTournamentOrRankedEntry(
-          conn, characterId, PvpMatchService.DEFAULT_SEASON_ID);
+      int seasonId = PvpMatchStore.activeSeasonId(conn);
+      return PvpMatchStore.hasTournamentOrRankedEntry(conn, characterId, seasonId) ? seasonId : 0;
     });
-    if (!eligible) {
+    if (eligibleSeason <= 0) {
       return false;
     }
-    return PvpMatchService.claimSeasonReward(
-        dao, characterId, PvpMatchService.DEFAULT_SEASON_ID).claimed();
+    return PvpMatchService.claimSeasonReward(dao, characterId, eligibleSeason).claimed();
   }
 
   private static void upsertTournamentState(
       P12WaveStateDao dao, int characterId, String name, String state) {
     dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
+      int seasonId = PvpMatchStore.activeSeasonId(conn);
       String sql = "INSERT INTO pvp_tournament_entry(season_id,character_id,player_name,state,updated_at) "
           + "VALUES(?,?,?,?,?) ON CONFLICT(season_id,character_id) DO UPDATE SET state=excluded.state,updated_at=excluded.updated_at";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, PvpMatchService.DEFAULT_SEASON_ID);
+        ps.setInt(1, seasonId);
         ps.setInt(2, characterId);
         ps.setString(3, name == null ? "" : name);
         ps.setString(4, state);
