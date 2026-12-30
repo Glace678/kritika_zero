@@ -11,8 +11,13 @@ import org.jfzr.party.PartyModels.PartySnapshot;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class PartyWireDispatcher {
+  private static final Logger LOG = LoggerFactory.getLogger(PartyWireDispatcher.class);
+  private static final int MAX_WSTRING_UNITS = 4096;
+
   private PartyWireDispatcher() {}
 
   static void dispatch(
@@ -22,16 +27,16 @@ final class PartyWireDispatcher {
       PacketReader r,
       BiConsumer<Session, Packet> sink) {
     switch (opcode) {
-      case PartyModels.OP_C2S_REQUEST_CREATE_PARTY -> onCreate(service, sender, r);
+      case PartyModels.OP_C2S_REQUEST_CREATE_PARTY -> onCreate(service, sender, r, sink);
       case PartyModels.OP_C2S_CHANGE_ENTER_WAITING_STATE ->
           service.setReady(sender, r.remaining() > 0 && r.u8() != 0);
       case PartyModels.OP_C2S_INVITE -> service.invite(sender, readOptStr(r));
       case PartyModels.OP_C2S_REQUEST_MY_PARTY_INFO -> onMyParty(service, sender, sink);
       case PartyModels.OP_C2S_START_ENTER_WAITING -> service.startEnterWaiting(sender, readOptI32(r));
       case PartyModels.OP_C2S_ACCEPT -> service.respondInvite(sender, readOptI32(r));
-      case PartyModels.OP_C2S_REQUEST_CHANGE_PARTY_INFO -> onChangeInfo(service, sender, r);
-      case PartyModels.OP_C2S_REQUEST_JOIN_PARTY -> onJoin(service, sender, r);
-      case PartyModels.OP_C2S_ACCEPT_JOIN_PARTY -> onAcceptJoin(service, sender, r);
+      case PartyModels.OP_C2S_REQUEST_CHANGE_PARTY_INFO -> onChangeInfo(service, sender, r, sink);
+      case PartyModels.OP_C2S_REQUEST_JOIN_PARTY -> onJoin(service, sender, r, sink);
+      case PartyModels.OP_C2S_ACCEPT_JOIN_PARTY -> onAcceptJoin(service, sender, r, sink);
       case PartyModels.OP_C2S_REQUEST_PLAYER_LIST_FOR_INVITE -> onPlayerList(service, sender, sink);
       case PartyModels.OP_C2S_KICK -> service.kick(sender, readOptStr(r));
       case PartyModels.OP_C2S_CHANGE_LEADER -> service.transferLeader(sender, readOptStr(r));
@@ -44,48 +49,122 @@ final class PartyWireDispatcher {
     }
   }
 
+  private static String tryReadWString(PacketReader r) {
+    if (r.remaining() < 2) {
+      return null;
+    }
+    int count = r.u16();
+    if (count == 0 || count > MAX_WSTRING_UNITS || r.remaining() < count * 2) {
+      return null;
+    }
+    byte[] raw = r.bytes(count * 2);
+    if (raw[raw.length - 2] != 0 || raw[raw.length - 1] != 0) {
+      return null;
+    }
+    return new String(raw, 0, raw.length - 2, java.nio.charset.StandardCharsets.UTF_16LE);
+  }
+
+  private static Integer tryReadI32(PacketReader r) {
+    return r.remaining() >= 4 ? (int) r.u32() : null;
+  }
+
+  private static Boolean tryReadBool(PacketReader r) {
+    return r.remaining() >= 1 ? (r.u8() != 0) : null;
+  }
+
   private static String readOptStr(PacketReader r) {
-    return r.remaining() >= 2 ? PartyModels.readWString(r) : "";
+    if (r.remaining() < 2) {
+      return "";
+    }
+    String parsed = tryReadWString(r);
+    return parsed == null ? "" : parsed;
   }
 
   private static int readOptI32(PacketReader r) {
     return r.remaining() >= 4 ? (int) r.u32() : 0;
   }
 
-  private static void onCreate(PartyRuntimeService service, Session sender, PacketReader r) {
-    String title = PartyModels.readWString(r);
-    String region = PartyModels.readWString(r);
-    int stageHash = (int) r.u32();
-    int difficulty = (int) r.u32();
-    int maxMembers = (int) r.u32();
-    String password = PartyModels.readWString(r);
-    boolean autoAccept = r.u8() != 0;
+  private static void rejectMalformedBlock(
+      Session sender, int reqOpcode, int respOpcode, BiConsumer<Session, Packet> sink) {
+    LOG.warn("[party-wire] malformed/truncated payload opcode=0x{} charId={}",
+        Integer.toHexString(reqOpcode), sender.characterId());
+    sink.accept(sender, PartyModels.encodePartyResultWithBlock(respOpcode, 1, "INVALID_PACKET", 0L));
+  }
+
+  private static void rejectMalformedInt(
+      Session sender, int reqOpcode, int respOpcode, BiConsumer<Session, Packet> sink) {
+    LOG.warn("[party-wire] malformed/truncated payload opcode=0x{} charId={}",
+        Integer.toHexString(reqOpcode), sender.characterId());
+    sink.accept(sender, PartyModels.encodeIntResult(respOpcode, 1));
+  }
+
+  private static void onCreate(
+      PartyRuntimeService service, Session sender, PacketReader r, BiConsumer<Session, Packet> sink) {
+    String title = tryReadWString(r);
+    String region = title == null ? null : tryReadWString(r);
+    Integer stageHash = region == null ? null : tryReadI32(r);
+    Integer difficulty = stageHash == null ? null : tryReadI32(r);
+    Integer maxMembers = difficulty == null ? null : tryReadI32(r);
+    String password = maxMembers == null ? null : tryReadWString(r);
+    Boolean autoAccept = password == null ? null : tryReadBool(r);
+    if (autoAccept == null) {
+      rejectMalformedBlock(
+          sender, PartyModels.OP_C2S_REQUEST_CREATE_PARTY, PartyModels.OP_S2C_CREATE_PARTY_RESULT, sink);
+      return;
+    }
     service.createParty(sender, title, region, stageHash, sender.currentStage(),
         difficulty, maxMembers, password, autoAccept);
   }
 
-  private static void onChangeInfo(PartyRuntimeService service, Session sender, PacketReader r) {
-    int partySerial = (int) r.u32();
-    String title = PartyModels.readWString(r);
-    String region = PartyModels.readWString(r);
-    int stageHash = (int) r.u32();
-    int difficulty = (int) r.u32();
-    int maxMembers = (int) r.u32();
-    String password = PartyModels.readWString(r);
-    boolean autoAccept = r.u8() != 0;
+  private static void onChangeInfo(
+      PartyRuntimeService service, Session sender, PacketReader r, BiConsumer<Session, Packet> sink) {
+    Integer partySerial = tryReadI32(r);
+    String title = partySerial == null ? null : tryReadWString(r);
+    String region = title == null ? null : tryReadWString(r);
+    Integer stageHash = region == null ? null : tryReadI32(r);
+    Integer difficulty = stageHash == null ? null : tryReadI32(r);
+    Integer maxMembers = difficulty == null ? null : tryReadI32(r);
+    String password = maxMembers == null ? null : tryReadWString(r);
+    Boolean autoAccept = password == null ? null : tryReadBool(r);
+    if (autoAccept == null) {
+      rejectMalformedBlock(
+          sender, PartyModels.OP_C2S_REQUEST_CHANGE_PARTY_INFO,
+          PartyModels.OP_S2C_CHANGE_PARTY_INFO_RESULT, sink);
+      return;
+    }
     service.changePartyInfo(sender, partySerial, title, region, stageHash, difficulty,
         maxMembers, password, autoAccept);
   }
 
-  private static void onJoin(PartyRuntimeService service, Session sender, PacketReader r) {
-    String playerId = PartyModels.readWString(r);
-    String password = readOptStr(r);
+  private static void onJoin(
+      PartyRuntimeService service, Session sender, PacketReader r, BiConsumer<Session, Packet> sink) {
+    String playerId = tryReadWString(r);
+    if (playerId == null) {
+      rejectMalformedInt(
+          sender, PartyModels.OP_C2S_REQUEST_JOIN_PARTY, PartyModels.OP_S2C_JOIN_PARTY_RESULT, sink);
+      return;
+    }
+    String password = "";
+    if (r.remaining() > 0) {
+      password = tryReadWString(r);
+      if (password == null) {
+        rejectMalformedInt(
+            sender, PartyModels.OP_C2S_REQUEST_JOIN_PARTY, PartyModels.OP_S2C_JOIN_PARTY_RESULT, sink);
+        return;
+      }
+    }
     service.requestJoinParty(sender, playerId, password);
   }
 
-  private static void onAcceptJoin(PartyRuntimeService service, Session sender, PacketReader r) {
-    int result = (int) r.u32();
-    String playerId = PartyModels.readWString(r);
+  private static void onAcceptJoin(
+      PartyRuntimeService service, Session sender, PacketReader r, BiConsumer<Session, Packet> sink) {
+    Integer result = tryReadI32(r);
+    String playerId = result == null ? null : tryReadWString(r);
+    if (playerId == null) {
+      rejectMalformedInt(
+          sender, PartyModels.OP_C2S_ACCEPT_JOIN_PARTY, PartyModels.OP_S2C_ACCEPT_JOIN_PARTY_RESULT, sink);
+      return;
+    }
     service.acceptJoinParty(sender, playerId, result == 0);
   }
 
@@ -93,19 +172,14 @@ final class PartyWireDispatcher {
       PartyRuntimeService service, Session sender, PacketReader r, BiConsumer<Session, Packet> sink) {
     int perPage = r.remaining() >= 4 ? Math.max(1, (int) r.u32()) : 10;
     int pageIdx = r.remaining() >= 4 ? Math.max(0, (int) r.u32()) : 0;
-    if (r.remaining() >= 1) {
-      r.u8();
-    }
-    if (r.remaining() >= 2) {
-      PartyModels.readWString(r);
-    }
-    if (r.remaining() >= 4) {
-      r.u32();
-    }
+    boolean onlyNoPassword = r.remaining() >= 1 && r.u8() != 0;
+    String keyword = readOptStr(r);
+    int difficulty = readOptI32(r);
     String region = readOptStr(r);
     int stageHash = readOptI32(r);
-    List<PartySnapshot> found = service.listParties(region, stageHash, pageIdx, perPage);
-    int total = service.countParties(region, stageHash);
+    List<PartySnapshot> found = service.listParties(
+        region, stageHash, onlyNoPassword, keyword, difficulty, pageIdx, perPage);
+    int total = service.countParties(region, stageHash, onlyNoPassword, keyword, difficulty);
     sink.accept(sender, PartyModels.encodePartyInfoListResult(found, total, sender.characterId()));
   }
 

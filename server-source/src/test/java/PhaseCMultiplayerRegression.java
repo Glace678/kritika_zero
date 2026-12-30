@@ -1104,6 +1104,7 @@ public final class PhaseCMultiplayerRegression {
     testPartyWarpGateValidationAndConcurrency();
     testPartyInviteLifecycleTtlAndGating();
     testPartyDungeonRuntimeSyncAndConcurrency();
+    testPartyApprovalQueueSyncWireGuards();
   }
 
   private static void testPartyCharacterUnbindAndSessionGuards() {
@@ -1515,8 +1516,13 @@ public final class PhaseCMultiplayerRegression {
       Session leader, Session applicant, int partySerial) {
     int atLeader = joinNotices(received, leader.characterId());
     int atMember = joinNotices(received, 2);
-    var result = parties.requestJoinParty(applicant, "Bob", "pw");
-    check(result.code() == 0, "member reference did not resolve an existing party");
+    var nonLeaderRes = parties.requestJoinParty(applicant, "Bob", "pw");
+    check(nonLeaderRes.status() == PartyModels.Status.INVALID_TARGET && nonLeaderRes.code() == 6,
+        "non-leader member reference must be rejected, got " + nonLeaderRes);
+    check(joinNotices(received, leader.characterId()) == atLeader && joinNotices(received, 2) == atMember,
+        "rejected non-leader join must not emit 0x860F");
+    var result = parties.requestJoinParty(applicant, "Alice", "pw");
+    check(result.code() == 0, "leader reference did not resolve an existing party");
     check(joinNotices(received, leader.characterId()) == atLeader + 1 && joinNotices(received,
         2) == atMember,
         "ordinary join notice did not reach the current leader");
@@ -2624,6 +2630,341 @@ public final class PhaseCMultiplayerRegression {
     } finally {
       pool.shutdownNow();
     }
+  }
+
+  private static void testPartyApprovalQueueSyncWireGuards() {
+    testC08AutoAcceptSkipsApprovalPopupAndRejectsNonLeaderTarget();
+    testC08AcceptJoinFailureCodesDistinctFromDeclined();
+    testC08EnterWaitingBlocksJoinAndDefersRoomLaunch();
+    testC08FourLeaderOpsReconcileOfflineLeader();
+    testC08DungeonSyncCompletedAndRevokedNullChannelGuards();
+    testC08WireShortPacketsListFiltersAndErrorReplies();
+  }
+
+  private static void testC08AutoAcceptSkipsApprovalPopupAndRejectsNonLeaderTarget() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt));
+    Session alice = makeSession(sessions, 201, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 202, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 203, "Carol", "TownA", "S1", 8f, 0f);
+    check(parties.createParty(alice, "AutoRun", "TownA", 101, "Stage1", 1, 4, "", true).status()
+        == PartyModels.Status.OK, "C08-1 create autoAccept party");
+    rx.values().forEach(List::clear);
+
+    var autoJoin = parties.requestJoinParty(bob, "Alice", "");
+    check(autoJoin.status() == PartyModels.Status.OK && "AUTO_JOINED".equals(autoJoin.message()),
+        "C08-1 Bob auto-joined");
+    check(rx.getOrDefault(201, List.of()).stream()
+            .noneMatch(p -> p.opcode() == PartyModels.OP_S2C_ON_JOIN_PARTY),
+        "C08-1 autoAccept must not send 0x860F approval popup to leader");
+    check(rx.getOrDefault(202, List.of()).stream()
+            .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_PARTY_INFO_RESULT),
+        "C08-1 auto-joined Bob received party info");
+
+    rx.values().forEach(List::clear);
+    var nonLeaderJoin = parties.requestJoinParty(carol, "Bob", "");
+    check(nonLeaderJoin.status() == PartyModels.Status.INVALID_TARGET && nonLeaderJoin.code() == 6
+            && "TARGET_NOT_LEADER".equals(nonLeaderJoin.message()),
+        "C08-2 join targeting non-leader member must fail with INVALID_TARGET, got " + nonLeaderJoin);
+    check(rx.getOrDefault(201, List.of()).stream()
+            .noneMatch(p -> p.opcode() == PartyModels.OP_S2C_ON_JOIN_PARTY),
+        "C08-2 non-leader join must not notify leader");
+    check(parties.getMyPartyInfo(203) == null, "C08-2 Carol not added to party");
+  }
+
+  private static void testC08AcceptJoinFailureCodesDistinctFromDeclined() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt));
+    Session alice = makeSession(sessions, 211, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 212, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 213, "Carol", "TownA", "S1", 8f, 0f);
+    Session dave = makeSession(sessions, 214, "Dave", "TownA", "S1", 12f, 0f);
+    Session eve = makeSession(sessions, 215, "Eve", "TownA", "S1", 15f, 0f);
+    parties.createParty(alice, "ManualRun", "TownA", 101, "Stage1", 1, 2, "", false);
+
+    // 1. Explicit leader decline -> code=1, DECLINED.
+    check(parties.requestJoinParty(bob, "Alice", "").status() == PartyModels.Status.OK, "C08-3 req Bob");
+    var declined = parties.acceptJoinParty(alice, "Bob", false);
+    check(declined.status() == PartyModels.Status.OK && declined.code() == 1
+        && "DECLINED".equals(declined.message()), "C08-3 leader decline returns code=1 DECLINED");
+
+    // 2. Applicant offline when leader accepts -> TARGET_OFFLINE, code=2, OFFLINE.
+    check(parties.requestJoinParty(carol, "Alice", "").status() == PartyModels.Status.OK, "C08-3 req Carol");
+    carol.revoke();
+    rx.values().forEach(List::clear);
+    var offlineRes = parties.acceptJoinParty(alice, "Carol", true);
+    check(offlineRes.status() == PartyModels.Status.TARGET_OFFLINE && offlineRes.code() == 2
+        && "OFFLINE".equals(offlineRes.message()), "C08-3 offline accept returns TARGET_OFFLINE(2)");
+    Packet leaderOffPkt = rx.getOrDefault(211, List.of()).stream()
+        .filter(p -> p.opcode() == PartyModels.OP_S2C_ACCEPT_JOIN_PARTY_RESULT).findFirst().orElse(null);
+    check(leaderOffPkt != null && new PacketReader(leaderOffPkt.body()).u32() == 2,
+        "C08-3 leader received 0x519F(2) for offline applicant");
+
+    // 3. Applicant creates own party -> pending join cleared (NO_PENDING_JOIN), not silently added.
+    check(parties.requestJoinParty(dave, "Alice", "").status() == PartyModels.Status.OK, "C08-3 req Dave");
+    parties.createParty(dave, "DaveSolo", "TownA", 101, "Stage1", 1, 2, "", false);
+    rx.values().forEach(List::clear);
+    var inPartyRes = parties.acceptJoinParty(alice, "Dave", true);
+    check(inPartyRes.status() == PartyModels.Status.NO_PENDING_JOIN
+        && parties.getMyPartyInfo(214).partySerial() != parties.getMyPartyInfo(211).partySerial(),
+        "C08-3 Dave already in own party cannot be pulled into Alice party, got " + inPartyRes);
+
+    // 4. Party full when leader accepts -> PARTY_FULL, code=4, FULL.
+    check(parties.requestJoinParty(bob, "Alice", "").status() == PartyModels.Status.OK, "C08-3 req Bob 2");
+    check(parties.requestJoinParty(eve, "Alice", "").status() == PartyModels.Status.OK, "C08-3 req Eve");
+    check(parties.acceptJoinParty(alice, "Bob", true).status() == PartyModels.Status.OK,
+        "C08-3 Bob fills 2/2 slot");
+    rx.values().forEach(List::clear);
+    var fullRes = parties.acceptJoinParty(alice, "Eve", true);
+    check(fullRes.status() == PartyModels.Status.PARTY_FULL && fullRes.code() == 4
+        && "FULL".equals(fullRes.message()), "C08-3 full accept returns PARTY_FULL(4), got " + fullRes);
+    Packet evePkt = rx.getOrDefault(215, List.of()).stream()
+        .filter(p -> p.opcode() == PartyModels.OP_S2C_ON_ACCEPT_JOIN_PARTY).findFirst().orElse(null);
+    check(evePkt != null, "C08-3 Eve notified with 0xC167");
+    PacketReader eveR = new PacketReader(evePkt.body());
+    PartyModels.readWString(eveR);
+    check(eveR.u32() == 4, "C08-3 Eve 0xC167 carries code=4");
+  }
+
+  private static void testC08EnterWaitingBlocksJoinAndDefersRoomLaunch() {
+    SessionManager sessions = new SessionManager();
+    RoomInviteLobbyService roomLobby = new RoomInviteLobbyService();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, roomLobby, st -> true, (peer, pkt) -> {});
+    Session alice = makeSession(sessions, 221, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 222, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 223, "Carol", "TownA", "S1", 8f, 0f);
+    Session dave = makeSession(sessions, 224, "Dave", "TownA", "S1", 12f, 0f);
+    int serial = parties.createParty(alice, "WaitGuard", "TownA", 101, "Stage1", 1, 4, "", false)
+        .party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    // Prepare pending invite (Carol) and pending join (Dave) before enterWaiting.
+    check(parties.invite(alice, "Carol").status() == PartyModels.Status.OK, "C08-4 invite Carol");
+    check(parties.requestJoinParty(dave, "Alice", "").status() == PartyModels.Status.OK, "C08-4 req Dave");
+
+    parties.setReady(alice, true);
+    var waiting = parties.startEnterWaiting(alice, 2);
+    check(waiting.status() == PartyModels.Status.NOT_READY, "C08-4 enters waiting state");
+    check(parties.dungeonSync().snapshot(serial) == null,
+        "C08-4 dungeon run not created before all members ready");
+    var roomBeforeReady = roomLobby.act(221, "/room status", st -> true, System.nanoTime());
+    check(roomBeforeReady.seats().stream().anyMatch(s -> !s.ready()),
+        "C08-4 room lobby still waiting for unready member");
+
+    var invBlock = parties.respondInvite(carol, 0);
+    check(invBlock.status() == PartyModels.Status.INVALID_STATE
+        && "ENTER_WAITING".equals(invBlock.message()), "C08-4 respondInvite blocked during enterWaiting");
+    var reqBlock = parties.requestJoinParty(carol, "Alice", "");
+    check(reqBlock.status() == PartyModels.Status.INVALID_STATE
+        && "ENTER_WAITING".equals(reqBlock.message()), "C08-4 requestJoin blocked during enterWaiting");
+    var accBlock = parties.acceptJoinParty(alice, "Dave", true);
+    check(accBlock.status() == PartyModels.Status.INVALID_STATE
+        && "ENTER_WAITING".equals(accBlock.message()), "C08-4 acceptJoin blocked during enterWaiting");
+
+    parties.setReady(bob, true);
+    check(parties.dungeonSync().snapshot(serial) != null && !parties.getPartyInfo(serial).enterWaiting(),
+        "C08-4 enterWaiting completes and launches once all members ready");
+  }
+
+  private static void testC08FourLeaderOpsReconcileOfflineLeader() {
+    // 1. acceptJoinParty reconciles offline leader.
+    SessionManager sm1 = new SessionManager();
+    Map<Integer, List<Integer>> rx1 = new HashMap<>();
+    PartyRuntimeService p1 = new PartyRuntimeService(sm1, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rx1.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()));
+    Session a1 = makeSession(sm1, 231, "Alice", "TownA", "S1", 0f, 0f);
+    Session b1 = makeSession(sm1, 232, "Bob", "TownA", "S1", 5f, 0f);
+    Session c1 = makeSession(sm1, 233, "Carol", "TownA", "S1", 8f, 0f);
+    p1.createParty(a1, "R1", "TownA", 101, "Stage1", 1, 4, "", false);
+    p1.invite(a1, "Bob");
+    p1.respondInvite(b1, 0);
+    p1.requestJoinParty(c1, "Alice", "");
+    a1.revoke();
+    rx1.clear();
+    check(p1.acceptJoinParty(b1, "Carol", true).status() == PartyModels.Status.OK,
+        "C08-5 acceptJoinParty self-heals offline leader");
+    check(rx1.getOrDefault(232, List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "C08-5 acceptJoinParty broadcast SET_LEADER");
+
+    // 2. setLootRule reconciles offline leader.
+    SessionManager sm2 = new SessionManager();
+    Map<Integer, List<Integer>> rx2 = new HashMap<>();
+    PartyRuntimeService p2 = new PartyRuntimeService(sm2, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rx2.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()));
+    Session a2 = makeSession(sm2, 241, "Alice", "TownA", "S1", 0f, 0f);
+    Session b2 = makeSession(sm2, 242, "Bob", "TownA", "S1", 5f, 0f);
+    p2.createParty(a2, "R2", "TownA", 101, "Stage1", 1, 4, "", false);
+    p2.invite(a2, "Bob");
+    p2.respondInvite(b2, 0);
+    a2.revoke();
+    rx2.clear();
+    check(p2.setLootRule(b2, LootRule.ROUND_ROBIN).status() == PartyModels.Status.OK,
+        "C08-5 setLootRule self-heals offline leader");
+    check(rx2.getOrDefault(242, List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "C08-5 setLootRule broadcast SET_LEADER");
+
+    // 3. cancelEnterWaiting reconciles offline leader and cancels waiting.
+    SessionManager sm3 = new SessionManager();
+    Map<Integer, List<Integer>> rx3 = new HashMap<>();
+    PartyRuntimeService p3 = new PartyRuntimeService(sm3, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rx3.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()));
+    Session a3 = makeSession(sm3, 251, "Alice", "TownA", "S1", 0f, 0f);
+    Session b3 = makeSession(sm3, 252, "Bob", "TownA", "S1", 5f, 0f);
+    p3.createParty(a3, "R3", "TownA", 101, "Stage1", 1, 4, "", false);
+    p3.invite(a3, "Bob");
+    p3.respondInvite(b3, 0);
+    p3.setReady(a3, true);
+    p3.startEnterWaiting(a3, 1);
+    a3.revoke();
+    rx3.clear();
+    check(p3.cancelEnterWaiting(b3).status() == PartyModels.Status.OK,
+        "C08-5 cancelEnterWaiting self-heals offline leader");
+    check(rx3.getOrDefault(252, List.of()).contains(PartyModels.OP_S2C_SET_LEADER)
+        && rx3.getOrDefault(252, List.of()).contains(PartyModels.OP_S2C_CANCEL_ENTER_WAITING),
+        "C08-5 cancelEnterWaiting broadcast SET_LEADER and CANCEL_ENTER_WAITING");
+
+    // 4. disbandParty reconciles offline leader and disbands party.
+    SessionManager sm4 = new SessionManager();
+    Map<Integer, List<Integer>> rx4 = new HashMap<>();
+    PartyRuntimeService p4 = new PartyRuntimeService(sm4, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rx4.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()));
+    Session a4 = makeSession(sm4, 261, "Alice", "TownA", "S1", 0f, 0f);
+    Session b4 = makeSession(sm4, 262, "Bob", "TownA", "S1", 5f, 0f);
+    int s4 = p4.createParty(a4, "R4", "TownA", 101, "Stage1", 1, 4, "", false).party().partySerial();
+    p4.invite(a4, "Bob");
+    p4.respondInvite(b4, 0);
+    a4.revoke();
+    rx4.clear();
+    check(p4.disbandParty(b4).status() == PartyModels.Status.OK && p4.getPartyInfo(s4) == null,
+        "C08-5 disbandParty self-heals offline leader and disbands");
+    check(rx4.getOrDefault(262, List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "C08-5 disbandParty broadcast SET_LEADER");
+  }
+
+  private static void testC08DungeonSyncCompletedAndRevokedNullChannelGuards() {
+    SessionManager sessions = new SessionManager();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true, (peer, pkt) -> {});
+    Session alice = makeSession(sessions, 271, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 272, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 273, "Carol", "TownA", "S1", 8f, 0f);
+    Session ghostNullCh = new Session("s-null-ch", null, Stage.GAME);
+    ghostNullCh.account("Dave");
+    ghostNullCh.characterId(274);
+    ghostNullCh.playerSerial(374);
+    sessions.add(ghostNullCh);
+
+    int serial = parties.createParty(alice, "SyncGuard", "TownA", 101, "Stage1", 1, 4, "", false)
+        .party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    parties.invite(alice, "Carol");
+    parties.respondInvite(carol, 0);
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    parties.setReady(carol, true);
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.OK, "C08-6 start run");
+
+    PartyDungeonSync ds = parties.dungeonSync();
+    check(ds.assignDrop(serial, "illegal-killer", "Ring", 1, 9999) == null,
+        "C08-6 assignDrop rejects non-member killerCharId");
+    check(ds.completeRun(serial).completed(), "C08-6 complete run");
+    check(ds.syncMemberVitals(serial, 271, 500L, 1000L, 100, 500) == null,
+        "C08-6 syncMemberVitals ignores completed run");
+    check(ds.assignDrop(serial, "post-complete", "Sword", 1, 271) == null,
+        "C08-6 assignDrop ignores completed run");
+
+    carol.revoke();
+    List<Integer> delivered = new ArrayList<>();
+    var snap = parties.getPartyInfo(serial);
+    int sent = ds.broadcastMemberPosition(
+        sessions, snap, alice, 1f, 2f, 3f, (peer, pkt) -> delivered.add(peer.characterId()));
+    check(sent == 1 && delivered.equals(List.of(272)),
+        "C08-6 sendToPeers skips null channel & revoked peer without NPE, got " + delivered);
+  }
+
+  private static void testC08WireShortPacketsListFiltersAndErrorReplies() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt));
+    Session alice = makeSession(sessions, 281, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 282, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 283, "Carol", "TownA", "S1", 8f, 0f);
+    Session dave = makeSession(sessions, 284, "Dave", "TownA", "S1", 12f, 0f);
+
+    // 1. Truncated/malformed wire payloads do not throw and return failure S2C replies.
+    check(parties.handle(alice, new Packet(PartyModels.OP_C2S_REQUEST_CREATE_PARTY, new byte[] {1})),
+        "C08-7 short onCreate safe");
+    check(parties.handle(alice, new Packet(PartyModels.OP_C2S_REQUEST_CHANGE_PARTY_INFO, new byte[] {1, 2})),
+        "C08-7 short onChangeInfo safe");
+    check(parties.handle(alice, new Packet(PartyModels.OP_C2S_REQUEST_JOIN_PARTY, new byte[] {5, 0})),
+        "C08-7 short onJoin safe");
+    check(parties.handle(alice, new Packet(PartyModels.OP_C2S_ACCEPT_JOIN_PARTY, new byte[] {0, 0, 0, 0, 3, 0})),
+        "C08-7 short onAcceptJoin safe");
+    List<Integer> errOps = rx.getOrDefault(281, List.of()).stream().map(Packet::opcode).toList();
+    check(errOps.contains(PartyModels.OP_S2C_CREATE_PARTY_RESULT)
+        && errOps.contains(PartyModels.OP_S2C_CHANGE_PARTY_INFO_RESULT)
+        && errOps.contains(PartyModels.OP_S2C_JOIN_PARTY_RESULT)
+        && errOps.contains(PartyModels.OP_S2C_ACCEPT_JOIN_PARTY_RESULT),
+        "C08-7 malformed wire payloads emitted failure S2C replies, got " + errOps);
+
+    // 2. invite & respondInvite failure paths emit non-zero S2C replies instead of silence.
+    rx.values().forEach(List::clear);
+    check(parties.invite(alice, "NoSuchPlayer").status() == PartyModels.Status.TARGET_OFFLINE,
+        "C08-7 offline invite fails");
+    Packet invErr = rx.getOrDefault(281, List.of()).stream()
+        .filter(p -> p.opcode() == PartyModels.OP_S2C_INVITE).findFirst().orElse(null);
+    check(invErr != null && new PacketReader(invErr.body()).u32() == 2,
+        "C08-7 offline invite emitted OP_S2C_INVITE(2)");
+
+    check(parties.respondInvite(bob, 0).status() == PartyModels.Status.NO_PENDING_INVITE,
+        "C08-7 respondInvite without invite fails");
+    Packet accErr = rx.getOrDefault(282, List.of()).stream()
+        .filter(p -> p.opcode() == PartyModels.OP_S2C_ACCEPT).findFirst().orElse(null);
+    check(accErr != null && new PacketReader(accErr.body()).u32() == 1,
+        "C08-7 respondInvite without invite emitted OP_S2C_ACCEPT(1)");
+
+    // 3. onPartyList forwards 3 filter fields and excludes full + RUN_IN_PROGRESS parties.
+    parties.createParty(alice, "DragonHard", "TownA", 101, "Stage1", 3, 2, "", true);
+    parties.createParty(bob, "DragonLocked", "TownA", 101, "Stage1", 3, 4, "secret", false);
+    parties.createParty(carol, "GoblinEasy", "TownA", 101, "Stage1", 1, 2, "", true);
+    // Make Carol's party full (2/2) by having Dave join it, and check default list excludes full.
+    parties.requestJoinParty(dave, "Carol", "");
+    check(parties.listParties("", 0, 0, 10).size() == 2,
+        "C08-7 default list excludes full party");
+
+    // Wire query: onlyNoPassword=1, keyword="Dragon", difficulty=3 -> matches only Alice's DragonHard.
+    rx.values().forEach(List::clear);
+    PacketWriter filterW = new PacketWriter().u32(10).u32(0).u8(1);
+    PartyModels.writeWString(filterW, "Dragon");
+    filterW.u32(3);
+    PartyModels.writeWString(filterW, "");
+    filterW.u32(0);
+    check(parties.handle(dave, new Packet(PartyModels.OP_C2S_REQUEST_PARTY_INFO_LIST, filterW.toByteArray())),
+        "C08-7 filtered onPartyList handled");
+    Packet listPkt = rx.getOrDefault(284, List.of()).stream()
+        .filter(p -> p.opcode() == PartyModels.OP_S2C_PARTY_INFO_LIST_RESULT).findFirst().orElse(null);
+    check(listPkt != null, "C08-7 list reply received");
+    PacketReader lr = new PacketReader(listPkt.body());
+    lr.u16();
+    lr.u16();
+    check(lr.u32() == 1, "C08-7 filtered list returned exactly 1 matching party");
+
+    // Start dungeon run on Alice's party -> excluded from default list as RUN_IN_PROGRESS.
+    parties.setReady(alice, true);
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.OK, "C08-7 Alice starts run");
+    var remaining = parties.listParties("", 0, 0, 10);
+    check(remaining.size() == 1 && "DragonLocked".equals(remaining.get(0).title()),
+        "C08-7 default list excludes both full and RUN_IN_PROGRESS parties");
   }
 
   private static void waitFuture(Future<?> future, String label) {

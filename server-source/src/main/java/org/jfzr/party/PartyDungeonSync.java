@@ -258,7 +258,7 @@ public final class PartyDungeonSync {
     MemberVitals updated;
     synchronized (this) {
       MutableRun run = runs.get(partySerial);
-      if (run == null || !run.memberOrder.contains(characterId)) {
+      if (run == null || run.completed || !run.memberOrder.contains(characterId)) {
         return null;
       }
       long safeMaxHp = Math.max(1L, maxHp);
@@ -286,7 +286,8 @@ public final class PartyDungeonSync {
     boolean fresh;
     synchronized (this) {
       MutableRun run = runs.get(partySerial);
-      if (run == null || run.memberOrder.isEmpty()) {
+      if (run == null || run.completed || run.memberOrder.isEmpty()
+          || !run.memberOrder.contains(killerCharId)) {
         return null;
       }
       DropAssignment existing = run.drops.get(dropId);
@@ -400,7 +401,7 @@ public final class PartyDungeonSync {
       BiConsumer<Session, Packet> sink) {
     int count = 0;
     for (Session peer : sessions.byStage(Stage.GAME)) {
-      if (peer.characterId() == excludeCharId || !peer.channel().isActive()) {
+      if (!PartyState.isActiveGameSession(peer) || peer.characterId() == excludeCharId) {
         continue;
       }
       if (memberName(party, peer.characterId()) != null) {
