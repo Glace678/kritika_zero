@@ -79,6 +79,7 @@ public final class P12ShopHardeningRegression {
       fx.exec("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL DEFAULT 0)");
       fx.exec("CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER, kind TEXT, status_key TEXT, value REAL, source TEXT)");
       seedCanonicalShopCatalog(fx);
+      fx.exec("UPDATE p12_content_shop_item SET shop_id='CanonPetShop' WHERE shop_entry_id='pet:47'");
       fx.insert(1, 1, 0, 5001L, 2, 3);
       fx.insert(1, 1, 1, 5002L, 2, 5);
       int vendorHash = ItemHash.of(VENDOR);
