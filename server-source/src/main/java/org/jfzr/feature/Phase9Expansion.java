@@ -48,7 +48,12 @@ final class Phase9Expansion {
             "p9_selection(owner INTEGER PRIMARY KEY,kind INTEGER,id TEXT,active INTEGER,expires"
                 + " INTEGER)",
             "p9_wire_statistics(owner INTEGER,op INTEGER,accepted INTEGER,denied INTEGER,last_at"
-                + " INTEGER,PRIMARY KEY(owner,op))")) {
+                + " INTEGER,PRIMARY KEY(owner,op))",
+            "p9_collection_milestone_claim(account_id INTEGER NOT NULL,category TEXT NOT NULL,"
+                + "milestone_key TEXT NOT NULL,threshold_percent INTEGER NOT NULL"
+                + " CHECK(threshold_percent BETWEEN 1 AND 100),reward_item TEXT NOT NULL,"
+                + "reward_count INTEGER NOT NULL CHECK(reward_count>0),claimed_at INTEGER NOT NULL"
+                + " DEFAULT 0,PRIMARY KEY(account_id,category,milestone_key))")) {
       statement.execute("CREATE TABLE IF NOT EXISTS " + sql);
     }
 
@@ -234,8 +239,8 @@ final class Phase9Expansion {
       case 0x4498, 0x5D37, 0xB1CA, 0x3894:
         data.market = new AuctionMarket(game).lookup(request);
         return data.market.rows().size();
-      default:
-        break;
+      case 0x38E8:
+        return claimNpcSummonReward(request);
     }
     return game.write(
         connection2 ->
@@ -321,20 +326,64 @@ final class Phase9Expansion {
           Phase9WireEquipmentCollections.crest(this, connection, request);
       case 0xE292, 0x70F6, 0xE9F1, 0x31E4, 0x9631 ->
           Phase9WireEquipmentCollections.appearance(this, connection, request, acct);
-      case 0x38E8 -> {
-        require(
-            one(
-                    connection,
-                    "SELECT count(*) FROM p4_account_collection WHERE account_id=? AND"
-                        + " collection_id=? AND category='NPC_SUMMON'",
-                    acct,
-                    request.text(1))
-                == 1);
-        Phase9WirePetGarden.claim(this, connection, "npc:" + request.text(1));
-        yield 1;
-      }
       default -> Phase9WireCardCollection.cards(this, connection, request, acct);
     };
+  }
+
+  private int claimNpcSummonReward(Phase9Wire.Request request) throws Exception {
+    String collectionId = request.text(1);
+    require(collectionId != null && !collectionId.isBlank());
+    String milestoneKey = "npc:" + collectionId;
+    String legacyKey = "claim:" + milestoneKey;
+    boolean granted =
+        game.write(
+            connection -> {
+              long acct = one(connection, "SELECT account_id FROM game_character WHERE id=?", owner);
+              require(
+                  one(
+                          connection,
+                          "SELECT count(*) FROM p4_account_collection WHERE account_id=? AND"
+                              + " collection_id=? AND category='NPC_SUMMON'",
+                          acct,
+                          collectionId)
+                      == 1);
+              EquipmentCollectionSupport.ensureMilestoneSchema(connection);
+              if (hasLegacyNpcClaim(connection, acct, legacyKey)) {
+                insertNpcClaim(connection, acct, milestoneKey);
+                return false;
+              }
+              if (insertNpcClaim(connection, acct, milestoneKey) != 1) {
+                return false;
+              }
+              game.credit(connection, "P9_Essence", 1);
+              return true;
+            });
+    require(granted);
+    return 1;
+  }
+
+  private static boolean hasLegacyNpcClaim(Connection connection, long acct, String legacyKey)
+      throws SQLException {
+    return one(
+            connection,
+            "SELECT count(*) FROM p9_traits t JOIN game_character c ON c.id=t.owner"
+                + " WHERE c.account_id=? AND t.k=? AND t.v>0",
+            acct,
+            legacyKey)
+        > 0;
+  }
+
+  private int insertNpcClaim(Connection connection, long acct, String milestoneKey)
+      throws SQLException {
+    return exec(
+        connection,
+        "INSERT OR IGNORE INTO p9_collection_milestone_claim("
+            + "account_id,category,milestone_key,threshold_percent,"
+            + "reward_item,reward_count,claimed_at)"
+            + " VALUES(?,'NPC_SUMMON',?,100,'P9_Essence',1,?)",
+        acct,
+        milestoneKey,
+        now);
   }
 
   String fromItem(Connection connection, String item, String key) throws SQLException {
