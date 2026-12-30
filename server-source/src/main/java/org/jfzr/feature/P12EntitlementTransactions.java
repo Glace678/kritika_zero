@@ -26,6 +26,8 @@ final class P12EntitlementTransactions {
   private static final long DAY_MS = 86_400_000L;
   private static final Map<Database, Boolean> QUOTA_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
+  private static final Map<Database, Boolean> COUPON_SCHEMA_READY =
+      Collections.synchronizedMap(new WeakHashMap<>());
 
   private P12EntitlementTransactions() {}
 
@@ -755,6 +757,188 @@ final class P12EntitlementTransactions {
       stmt.setString(3, productId);
       stmt.setLong(4, price);
       stmt.setLong(5, cashPointAfter);
+      stmt.executeUpdate();
+    }
+  }
+
+  static void ensureCouponSchema(P12WaveStateDao stateDao) {
+    if (stateDao == null || stateDao.database() == null) {
+      return;
+    }
+    Database db = stateDao.database();
+    if (Boolean.TRUE.equals(COUPON_SCHEMA_READY.get(db))) {
+      return;
+    }
+    stateDao.runAtomic(
+        true,
+        connection -> {
+          try (Statement st = connection.createStatement()) {
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p12_cashshop_coupon ("
+                    + "coupon_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                    + "character_id INTEGER NOT NULL,"
+                    + "target_oid_product INTEGER NOT NULL DEFAULT 0,"
+                    + "discount_rate INTEGER NOT NULL DEFAULT 0,"
+                    + "expires_at INTEGER NOT NULL DEFAULT 0,"
+                    + "status TEXT NOT NULL DEFAULT 'AVAILABLE',"
+                    + "used_at INTEGER NOT NULL DEFAULT 0,"
+                    + "used_oid_product INTEGER NOT NULL DEFAULT 0)");
+          }
+          return null;
+        });
+    COUPON_SCHEMA_READY.put(db, Boolean.TRUE);
+  }
+
+  static boolean useDiscountCouponAtomic(
+      P12WaveStateDao stateDao, int characterId, long couponId, long targetOidProduct) {
+    if (stateDao == null || characterId <= 0 || couponId <= 0L) {
+      return false;
+    }
+    ensureCouponSchema(stateDao);
+    long now = System.currentTimeMillis();
+    try {
+      return stateDao.runAtomic(
+          true,
+          connection ->
+              useDiscountCouponInTx(connection, characterId, couponId, targetOidProduct, now));
+    } catch (BusinessRejectionException rejected) {
+      return false;
+    }
+  }
+
+  private static boolean useDiscountCouponInTx(
+      Connection connection, int characterId, long couponId, long targetOidProduct, long now)
+      throws SQLException {
+    long allowedOid;
+    long expiresAt;
+    String status;
+    String selectSql =
+        "SELECT target_oid_product, expires_at, status FROM p12_cashshop_coupon"
+            + " WHERE coupon_id = ? AND character_id = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(selectSql)) {
+      stmt.setLong(1, couponId);
+      stmt.setInt(2, characterId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Discount coupon not found");
+        }
+        allowedOid = rows.getLong(1);
+        expiresAt = rows.getLong(2);
+        status = rows.getString(3);
+      }
+    }
+    if (!"AVAILABLE".equals(status) || (expiresAt > 0L && expiresAt <= now)) {
+      throw new BusinessRejectionException("Discount coupon unavailable or expired");
+    }
+    if (allowedOid > 0L && targetOidProduct > 0L && allowedOid != targetOidProduct) {
+      throw new BusinessRejectionException("Discount coupon not applicable to product");
+    }
+    long effectiveOid = targetOidProduct > 0L ? targetOidProduct : allowedOid;
+    if (effectiveOid > 0L) {
+      long[] viewer = CashCatalogQueries.resolveViewerIdentity(connection, characterId);
+      if (CashCatalogQueries.queryProductDetail(connection, viewer[0], (int) viewer[1], effectiveOid)
+          == null) {
+        throw new BusinessRejectionException("Discount coupon target product unavailable");
+      }
+    }
+    String updateSql =
+        "UPDATE p12_cashshop_coupon SET status = 'USED', used_at = ?, used_oid_product = ?"
+            + " WHERE coupon_id = ? AND character_id = ? AND status = 'AVAILABLE'";
+    try (PreparedStatement stmt = connection.prepareStatement(updateSql)) {
+      stmt.setLong(1, now);
+      stmt.setLong(2, effectiveOid);
+      stmt.setLong(3, couponId);
+      stmt.setInt(4, characterId);
+      if (stmt.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Discount coupon already consumed");
+      }
+    }
+    return true;
+  }
+
+  static boolean resetGachaBoardAtomic(
+      P12WaveStateDao stateDao, int characterId, long oidProduct, String eventId) {
+    if (stateDao == null
+        || characterId <= 0
+        || oidProduct <= 0L
+        || !P12MarketAudit.enforceRuntimeArbitrageGuard(stateDao)) {
+      return false;
+    }
+    P12GachaBoardService.ensureSchema(stateDao);
+    String safeEventId =
+        eventId == null || eventId.isBlank() ? P12GachaBoardService.DEFAULT_EVENT_ID : eventId.trim();
+    long now = System.currentTimeMillis();
+    try {
+      return stateDao.runAtomic(
+          true,
+          connection ->
+              resetGachaBoardInTx(connection, characterId, oidProduct, safeEventId, now));
+    } catch (BusinessRejectionException rejected) {
+      return false;
+    }
+  }
+
+  private static boolean resetGachaBoardInTx(
+      Connection connection, int characterId, long oidProduct, String eventId, long now)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "account")
+        || !TradeModels.tableExists(connection, "game_character")) {
+      throw new BusinessRejectionException("Economy tables unavailable");
+    }
+    EntitlementOffer offer =
+        P12EntitlementCatalogGuard.lookupDirectPurchaseGachaResetOffer(connection, oidProduct);
+    if (offer == null || offer.price() <= 0L) {
+      throw new BusinessRejectionException("Unknown or unconfigured gacha reset tier");
+    }
+    BuyerIdentity buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
+    long cashAfter = deductCurrency(connection, buyer.accountId(), characterId, offer);
+    logCashPurchaseInTx(
+        connection, buyer.accountId(), characterId, offer.productId(), offer.price(), cashAfter);
+    incrementProgressionInTx(connection, characterId, "gacha_board_cash_reset", 1);
+    refreshGachaBoardRowInTx(connection, characterId, eventId, now);
+    return true;
+  }
+
+  private static void refreshGachaBoardRowInTx(
+      Connection connection, int characterId, String eventId, long now) throws SQLException {
+    int boardSize = P12GachaBoardService.DEFAULT_BOARD_SIZE;
+    int resetCount = 0;
+    int maxReset = P12GachaBoardService.DEFAULT_MAX_RESET_COUNT;
+    String readSql =
+        "SELECT board_size, reset_count, max_reset_count FROM p12_gacha_board"
+            + " WHERE character_id = ? AND event_id = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(readSql)) {
+      stmt.setInt(1, characterId);
+      stmt.setString(2, eventId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (rows.next()) {
+          boardSize = Math.max(1, rows.getInt(1));
+          resetCount = rows.getInt(2);
+          maxReset = Math.max(rows.getInt(3), resetCount + 1);
+        }
+      }
+    }
+    int nextReset = resetCount + 1;
+    P12GachaBoardService.BoardState fresh =
+        P12GachaBoardCodec.buildShuffledBoard(
+            characterId, eventId, boardSize, nextReset, Math.max(maxReset, nextReset));
+    String upsertSql =
+        "INSERT INTO p12_gacha_board(character_id, event_id, board_size, opened_mask,"
+            + " grand_prize_mask, reset_count, max_reset_count, cell_rewards_json, updated_at)"
+            + " VALUES(?, ?, ?, 0, ?, ?, ?, ?, ?)"
+            + " ON CONFLICT(character_id, event_id) DO UPDATE SET"
+            + " opened_mask = 0, grand_prize_mask = excluded.grand_prize_mask,"
+            + " reset_count = excluded.reset_count, max_reset_count = excluded.max_reset_count,"
+            + " cell_rewards_json = excluded.cell_rewards_json, updated_at = excluded.updated_at";
+    try (PreparedStatement stmt = connection.prepareStatement(upsertSql)) {
+      stmt.setInt(1, characterId);
+      stmt.setString(2, eventId);
+      stmt.setInt(3, fresh.boardSize());
+      stmt.setInt(4, fresh.grandPrizeMask());
+      stmt.setInt(5, fresh.resetCount());
+      stmt.setInt(6, fresh.maxResetCount());
+      stmt.setString(7, P12GachaBoardCodec.encodeCellsJson(fresh.cells()));
+      stmt.setLong(8, now);
       stmt.executeUpdate();
     }
   }

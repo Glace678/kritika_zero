@@ -6,6 +6,14 @@ package org.jfzr.feature;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.TradeModels;
 
 final class CashShopStore {
   // Embedded single-player currency only. Read ownership, price and delivery capacity inside one
@@ -141,6 +149,226 @@ final class CashShopStore {
     } catch (Exception failure) {
       throw new IllegalStateException("Local-currency checkout failed", failure);
     }
+  }
+
+  static boolean cancelPurchase(
+      P12WaveStateDao stateDao, long accountId, int characterId, long storageIdOrOrderId) {
+    if (stateDao == null || characterId <= 0 || storageIdOrOrderId <= 0L) {
+      return false;
+    }
+    try {
+      return stateDao.runAtomic(
+          true,
+          connection -> cancelPurchaseInTx(connection, accountId, characterId, storageIdOrOrderId));
+    } catch (BusinessRejectionException rejected) {
+      return false;
+    }
+  }
+
+  static boolean cancelPurchaseInTx(
+      Connection connection, long accountId, int characterId, long storageIdOrOrderId)
+      throws SQLException {
+    if (!hasCancelTables(connection)) {
+      throw new BusinessRejectionException("Cancel tables unavailable");
+    }
+    long resolvedAccount = resolveCancelAccount(connection, accountId, characterId);
+    StorageCancelRow row = loadStoredCancelRow(connection, characterId, storageIdOrOrderId);
+    ProductRefundMeta meta = loadRefundableProduct(connection, row.productId());
+    if (meta.itemCount() > 1 && row.stackCount() > 0 && row.stackCount() < meta.itemCount()) {
+      throw new BusinessRejectionException("Partially split storage item cannot be refunded");
+    }
+    int refundAmount = loadRefundablePaidAmount(connection, resolvedAccount, characterId, row.productId());
+    markStorageRefunded(connection, row.storageId(), characterId);
+    int cashAfter = creditRefundCash(connection, resolvedAccount, refundAmount);
+    if (meta.hasSoldCount()) {
+      decrementSoldCount(connection, row.productId());
+    }
+    insertRefundLog(connection, resolvedAccount, characterId, row.productId(), refundAmount, cashAfter);
+    return true;
+  }
+
+  private record StorageCancelRow(long storageId, String productId, int stackCount) {}
+
+  private record ProductRefundMeta(int itemCount, boolean hasSoldCount) {}
+
+  private static boolean hasCancelTables(Connection connection) throws SQLException {
+    return TradeModels.tableExists(connection, "character_cash_storage")
+        && TradeModels.tableExists(connection, "cash_product")
+        && TradeModels.tableExists(connection, "account")
+        && TradeModels.tableExists(connection, "game_character")
+        && TradeModels.tableExists(connection, "cash_purchase_log");
+  }
+
+  private static long resolveCancelAccount(Connection connection, long accountId, int characterId)
+      throws SQLException {
+    String sql = "SELECT account_id FROM game_character WHERE id = ? AND delete_at IS NULL";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setInt(1, characterId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Character not found");
+        }
+        long ownerAccount = rows.getLong(1);
+        if (accountId > 0L && ownerAccount != accountId) {
+          throw new BusinessRejectionException("Account ownership mismatch");
+        }
+        return ownerAccount;
+      }
+    }
+  }
+
+  private static StorageCancelRow loadStoredCancelRow(
+      Connection connection, int characterId, long storageId) throws SQLException {
+    Set<String> cols = loadTableColumns(connection, "character_cash_storage");
+    String stackExpr = cols.contains("stack_count") ? "COALESCE(stack_count, 1)" : "1";
+    String sql =
+        "SELECT id, product_id, status, " + stackExpr
+            + " FROM character_cash_storage WHERE id = ? AND character_id = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, storageId);
+      stmt.setInt(2, characterId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Storage entry not found");
+        }
+        String productId = rows.getString(2);
+        String status = rows.getString(3);
+        if (!"STORED".equals(status) || productId == null || productId.isBlank()) {
+          throw new BusinessRejectionException("Storage entry not refundable");
+        }
+        return new StorageCancelRow(rows.getLong(1), productId, rows.getInt(4));
+      }
+    }
+  }
+
+  private static ProductRefundMeta loadRefundableProduct(Connection connection, String productId)
+      throws SQLException {
+    Set<String> cols = loadTableColumns(connection, "cash_product");
+    if (!cols.contains("is_refundable")) {
+      throw new BusinessRejectionException("Refundable flag unavailable");
+    }
+    String countExpr = cols.contains("item_count") ? "COALESCE(item_count, 1)" : "1";
+    String sql =
+        "SELECT COALESCE(is_refundable, 0), " + countExpr + " FROM cash_product WHERE product_id = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setString(1, productId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next() || rows.getInt(1) != 1) {
+          throw new BusinessRejectionException("Product is not refundable");
+        }
+        return new ProductRefundMeta(Math.max(1, rows.getInt(2)), cols.contains("sold_count"));
+      }
+    }
+  }
+
+  private static int loadRefundablePaidAmount(
+      Connection connection, long accountId, int characterId, String productId) throws SQLException {
+    String countSql =
+        "SELECT SUM(CASE WHEN result = 'OK' THEN 1 ELSE 0 END),"
+            + " SUM(CASE WHEN result = 'REFUND' THEN 1 ELSE 0 END)"
+            + " FROM cash_purchase_log WHERE account_id = ? AND character_id = ? AND product_id = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(countSql)) {
+      stmt.setLong(1, accountId);
+      stmt.setInt(2, characterId);
+      stmt.setString(3, productId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next() || rows.getInt(1) <= rows.getInt(2)) {
+          throw new BusinessRejectionException("No refundable purchase log");
+        }
+      }
+    }
+    String paidSql =
+        "SELECT price_point FROM cash_purchase_log"
+            + " WHERE account_id = ? AND character_id = ? AND product_id = ? AND result = 'OK'"
+            + " ORDER BY id DESC LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(paidSql)) {
+      stmt.setLong(1, accountId);
+      stmt.setInt(2, characterId);
+      stmt.setString(3, productId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next() || rows.getInt(1) <= 0) {
+          throw new BusinessRejectionException("Invalid original payment amount");
+        }
+        return rows.getInt(1);
+      }
+    }
+  }
+
+  private static void markStorageRefunded(Connection connection, long storageId, int characterId)
+      throws SQLException {
+    String sql =
+        "UPDATE character_cash_storage SET status = 'REFUNDED'"
+            + " WHERE id = ? AND character_id = ? AND status = 'STORED'";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, storageId);
+      stmt.setInt(2, characterId);
+      if (stmt.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Storage status changed concurrently");
+      }
+    }
+  }
+
+  private static int creditRefundCash(Connection connection, long accountId, int refundAmount)
+      throws SQLException {
+    String updateSql = "UPDATE account SET cash_point = cash_point + ? WHERE id = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(updateSql)) {
+      stmt.setInt(1, refundAmount);
+      stmt.setLong(2, accountId);
+      if (stmt.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Account refund update failed");
+      }
+    }
+    try (PreparedStatement read =
+        connection.prepareStatement("SELECT cash_point FROM account WHERE id = ?")) {
+      read.setLong(1, accountId);
+      try (ResultSet rows = read.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : refundAmount;
+      }
+    }
+  }
+
+  private static void decrementSoldCount(Connection connection, String productId)
+      throws SQLException {
+    String sql =
+        "UPDATE cash_product SET sold_count = MAX(0, COALESCE(sold_count, 0) - 1)"
+            + " WHERE product_id = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setString(1, productId);
+      stmt.executeUpdate();
+    }
+  }
+
+  private static void insertRefundLog(
+      Connection connection,
+      long accountId,
+      int characterId,
+      String productId,
+      int refundAmount,
+      int cashAfter)
+      throws SQLException {
+    String sql =
+        "INSERT INTO cash_purchase_log(account_id, character_id, product_id, price_point,"
+            + " cash_point_after, result) VALUES(?, ?, ?, ?, ?, 'REFUND')";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, accountId);
+      stmt.setInt(2, characterId);
+      stmt.setString(3, productId);
+      stmt.setInt(4, -refundAmount);
+      stmt.setInt(5, cashAfter);
+      stmt.executeUpdate();
+    }
+  }
+
+  private static Set<String> loadTableColumns(Connection connection, String table)
+      throws SQLException {
+    Set<String> cols = new HashSet<>();
+    try (PreparedStatement stmt = connection.prepareStatement("PRAGMA table_info(" + table + ")");
+        ResultSet rows = stmt.executeQuery()) {
+      while (rows.next()) {
+        cols.add(rows.getString("name").toLowerCase(Locale.ROOT));
+      }
+    }
+    return cols;
   }
 
   static void logPurchase(
