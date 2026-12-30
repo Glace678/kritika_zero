@@ -12,10 +12,13 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
@@ -57,7 +60,7 @@ public final class PlayerStatusCalculator {
       boolean zenithGrowth,
       org.jfzr.feature.Phase3Gear.Revision state) {}
 
-  private record Cached(CacheKey key, Result result) {}
+  private record Cached(CacheKey key, Result result, long expiresAtEpochMs) {}
 
   private final java.util.LinkedHashMap<Long, Cached> cached =
       new java.util.LinkedHashMap<>(32, .75f, true);
@@ -110,32 +113,26 @@ public final class PlayerStatusCalculator {
     try {
       Formula currentFormula = formulas.load();
       boolean available = org.jfzr.feature.SoloGuildProgress.catalog(db) != null;
-      var rev =
-          available
-              ? org.jfzr.feature.Phase3Gear.revision(db, equipmentSnapshot.characterId())
-              : null;
+      var rev = available
+          ? org.jfzr.feature.Phase3Gear.revision(db, equipmentSnapshot.characterId())
+          : null;
       int honorSteps = ZenithWeaponCurve.steps(db.solo(), equipmentSnapshot);
       boolean growth = ZenithGrowth.enabled(db.solo());
-      var ck =
-          new CacheKey(
-              calculateKey,
-              calculateIndex,
-              equipmentSnapshot.revision(),
-              currentFormula.version(),
-              honorSteps,
-              growth,
-              rev);
+      var ck = new CacheKey(calculateKey, calculateIndex, equipmentSnapshot.revision(),
+          currentFormula.version(), honorSteps, growth, rev);
+      long nowMs = System.currentTimeMillis();
       var last = cached.get(equipmentSnapshot.characterId());
-      if (rev != null && last != null && last.key.equals(ck)) {
+      if (rev != null && last != null && last.key.equals(ck) && nowMs < last.expiresAtEpochMs()) {
         return last.result;
       }
-      var answer =
-          assembleStatus(
-              calculateKey, calculateIndex, equipmentSnapshot, currentFormula, available, honorSteps, growth);
-      if (rev != null
-          && rev.equals(
-              org.jfzr.feature.Phase3Gear.revision(db, equipmentSnapshot.characterId()))) {
-        cached.put(equipmentSnapshot.characterId(), new Cached(ck, answer));
+      var activeTitles = new ArrayList<org.jfzr.feature.TitleSelection.SelectedDetail>();
+      var answer = assembleStatus(calculateKey, calculateIndex, equipmentSnapshot,
+          currentFormula, available, honorSteps, growth, activeTitles);
+      if (rev != null && rev.equals(
+          org.jfzr.feature.Phase3Gear.revision(db, equipmentSnapshot.characterId()))) {
+        long expiresAt = StatusItemProjection.nextExpiryEpochMs(
+            db, equipmentSnapshot.characterId(), rev, activeTitles);
+        cached.put(equipmentSnapshot.characterId(), new Cached(ck, answer, expiresAt));
         if (cached.size() > 256) {
           cached.remove(cached.keySet().iterator().next());
         }
@@ -148,15 +145,10 @@ public final class PlayerStatusCalculator {
     }
   }
 
-  private Result assembleStatus(
-      String calculateKey,
-      int calculateIndex,
-      EquipmentSnapshot equipmentSnapshot,
-      Formula currentFormula,
-      boolean available,
-      int honorSteps,
-      boolean zenithGrowth)
-      throws Exception {
+  private Result assembleStatus(String calculateKey, int calculateIndex,
+      EquipmentSnapshot equipmentSnapshot, Formula currentFormula, boolean available,
+      int honorSteps, boolean zenithGrowth,
+      List<org.jfzr.feature.TitleSelection.SelectedDetail> activeTitles) throws Exception {
     if (catalogMetadata == null) {
       catalogMetadata = java.util.Collections.unmodifiableMap(this.readMetadata());
     }
@@ -181,13 +173,17 @@ public final class PlayerStatusCalculator {
       applyZenithBase(sortedLookup, currentFormula, calculateIndex);
     }
 
+    Set<Long> seenInstanceIds = new HashSet<>();
     for (EquipmentSnapshot.Item currentItem : equipmentSnapshot.items()) {
+      if (currentItem.inventoryId() > 0L && !seenInstanceIds.add(currentItem.inventoryId())) {
+        continue;
+      }
       int primaryRank = ZenithWeaponCurve.primaryRank(currentItem, honorSteps);
       gear.apply(sortedLookup, lookup, localLookup, currentItem, primaryRank);
     }
 
-    applyCharacterBonuses(
-        sortedLookup, lookup, localLookup, members, equipmentSnapshot, vipEffectsDao, available);
+    applyCharacterBonuses(sortedLookup, lookup, localLookup, members, equipmentSnapshot,
+        vipEffectsDao, available, activeTitles);
     TreeMap currentSortedLookup = convertStatusWireTypes(sortedLookup, lookup, localLookup);
     applyHonorBand(currentSortedLookup, honorSteps);
 
@@ -307,14 +303,10 @@ public final class PlayerStatusCalculator {
             });
   }
 
-  private void applyCharacterBonuses(
-      Map<String, Double> sortedLookup,
-      Map lookup,
-      Map localLookup,
-      Set members,
-      EquipmentSnapshot equipmentSnapshot,
-      VipEffectsDao vipEffectsDao,
-      boolean available) {
+  private void applyCharacterBonuses(Map<String, Double> sortedLookup, Map lookup,
+      Map localLookup, Set members, EquipmentSnapshot equipmentSnapshot,
+      VipEffectsDao vipEffectsDao, boolean available,
+      List<org.jfzr.feature.TitleSelection.SelectedDetail> activeTitles) {
     if (available || db.solo().enabled()) {
       var extra = new java.util.HashMap<String, Double>();
       if (available) {
@@ -322,7 +314,10 @@ public final class PlayerStatusCalculator {
         org.jfzr.feature.SoloGuildProgress.bonuses(db, equipmentSnapshot.characterId())
             .forEach((calculateKey2, v) -> extra.merge(calculateKey2, v, Double::sum));
       }
-      org.jfzr.feature.TitleSelection.bonuses(db, equipmentSnapshot.characterId())
+      var titleSummary = org.jfzr.feature.TitleSelection.bonusSummary(
+          db, equipmentSnapshot.characterId(), Instant.now().getEpochSecond());
+      activeTitles.addAll(titleSummary.equipped());
+      titleSummary.totalBonuses()
           .forEach((calculateKey3, v) -> extra.merge(calculateKey3, v, Double::sum));
       org.jfzr.feature.CollectionPassiveService.bonuses(
               db, resourceRoot, equipmentSnapshot.characterId())
