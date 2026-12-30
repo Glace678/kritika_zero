@@ -1,30 +1,58 @@
-// 【职责】在录制开始时一次分配有限的匿名帧缓冲。归还后可由另一帧重用。
-// 【上下游】权威道场所有者以 tryBorrow 取空块；单独的编码线程写完后归还。
-// 【不变量】不等待队列可用，不临时分配替代块；池满不拖慢/重放战斗。
-// 【修改指南】不要把密码、原始网络消息或角色身份放入用于匿名回放的缓冲。
+// 【职责】在录制开始时一次分配有限的匿名帧缓冲；以代次戳租约防 ABA 双重释放、归还清零并追踪超时泄漏。
+// 【上下游】权威道场所有者以 tryBorrow/tryBorrowToken 取空块；编码线程写完后归还；RuntimeTelemetry 读取有界计数。
+// 【不变量】不等待队列可用，不临时分配替代块；稳态借还 0 字节堆分配；超时扫描只计数不强行抢占。
+// 【修改指南】不要把密码、原始网络消息或角色身份放入缓冲；验证入口为 RuntimePoolWitness 与 L049P18ArenaPoolSafetyTest。
 package org.jfzr.runtime.p18;
 
+import java.util.Arrays;
 import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 public final class ArenaPacketPool {
+  private static final int SLOT_BITS = 16;
+  private static final long SLOT_MASK = (1L << SLOT_BITS) - 1L;
+  private static final long GENERATION_MASK = (1L << (63 - SLOT_BITS)) - 1L;
+
   private final ArrayBlockingQueue<int[][]> free;
   private final int[][][] ownedSlots;
-  private final AtomicBoolean[] borrowed;
-  private static final AtomicLong borrows = new AtomicLong(), misses = new AtomicLong();
+  private final AtomicLong[] slotState;
+  private final long[] leaseStartNanos;
+  private final AtomicLong[] reportedTimeoutState;
+  private final LongSupplier nanoClock;
+  private final AtomicInteger instanceActiveBorrowed = new AtomicInteger();
+  private final AtomicLong instanceDoubleReleaseRejected = new AtomicLong();
+  private final AtomicLong instanceLeaseTimeouts = new AtomicLong();
+
+  private static final AtomicLong borrows = new AtomicLong();
+  private static final AtomicLong misses = new AtomicLong();
+  private static final AtomicLong activeBorrowed = new AtomicLong();
+  private static final AtomicLong doubleReleaseRejected = new AtomicLong();
+  private static final AtomicLong leaseTimeouts = new AtomicLong();
 
   public ArenaPacketPool(int slots, int tracks, int fields) {
+    this(slots, tracks, fields, System::nanoTime);
+  }
+
+  public ArenaPacketPool(int slots, int tracks, int fields, LongSupplier nanoClock) {
     if (slots < 1 || slots > 512 || tracks < 1 || tracks > 16 || fields != 11) {
       throw new IllegalArgumentException("bounded replay layout required");
     }
-    free = new ArrayBlockingQueue<>(slots);
-    ownedSlots = new int[slots][][];
-    borrowed = new AtomicBoolean[slots];
+    if (nanoClock == null) {
+      throw new IllegalArgumentException("nanoClock must not be null");
+    }
+    this.nanoClock = nanoClock;
+    this.free = new ArrayBlockingQueue<>(slots);
+    this.ownedSlots = new int[slots][][];
+    this.slotState = new AtomicLong[slots];
+    this.leaseStartNanos = new long[slots];
+    this.reportedTimeoutState = new AtomicLong[slots];
     for (int j = 0; j < slots; j++) {
       int[][] slot = new int[tracks][fields];
       ownedSlots[j] = slot;
-      borrowed[j] = new AtomicBoolean(false);
+      slotState[j] = new AtomicLong(0L);
+      reportedTimeoutState[j] = new AtomicLong(-1L);
       free.add(slot);
     }
   }
@@ -38,18 +66,108 @@ public final class ArenaPacketPool {
     return -1;
   }
 
-  public int[][] tryBorrow() {
-    var block = free.poll();
+  private static long encodeToken(int slotIndex, long generation) {
+    return ((generation & GENERATION_MASK) << SLOT_BITS) | (slotIndex & SLOT_MASK);
+  }
+
+  private static int slotIndexOf(long token) {
+    return (int) (token & SLOT_MASK);
+  }
+
+  private static long generationOf(long token) {
+    return token >>> SLOT_BITS;
+  }
+
+  private static long nextFreeState(long generation) {
+    return ((generation + 1L) & GENERATION_MASK) << 1;
+  }
+
+  private static void clearBlock(int[][] block) {
+    for (int[] track : block) {
+      Arrays.fill(track, 0);
+    }
+  }
+
+  private void recordRejectedDoubleRelease() {
+    instanceDoubleReleaseRejected.incrementAndGet();
+    doubleReleaseRejected.incrementAndGet();
+  }
+
+  private void completeRelease(int idx, int[][] block) {
+    clearBlock(block);
+    leaseStartNanos[idx] = 0L;
+    instanceActiveBorrowed.decrementAndGet();
+    activeBorrowed.decrementAndGet();
+    if (!free.offer(block)) {
+      throw new IllegalStateException("anonymous replay buffer queue overflow");
+    }
+  }
+
+  public long tryBorrowToken() {
+    int[][] block = free.poll();
     if (block == null) {
       misses.incrementAndGet();
-      return null;
+      return -1L;
     }
     int idx = indexOf(block);
-    if (idx < 0 || !borrowed[idx].compareAndSet(false, true)) {
+    if (idx < 0) {
+      throw new IllegalStateException("anonymous replay buffer not owned by pool");
+    }
+    long state = slotState[idx].get();
+    if ((state & 1L) != 0L) {
+      throw new IllegalStateException("anonymous replay buffer already borrowed");
+    }
+    leaseStartNanos[idx] = nanoClock.getAsLong();
+    if (!slotState[idx].compareAndSet(state, state | 1L)) {
       throw new IllegalStateException("anonymous replay buffer already borrowed");
     }
     borrows.incrementAndGet();
-    return block;
+    instanceActiveBorrowed.incrementAndGet();
+    activeBorrowed.incrementAndGet();
+    return encodeToken(idx, state >>> 1);
+  }
+
+  public int[][] bufferOf(long token) {
+    if (token < 0L) {
+      throw new IllegalArgumentException("invalid arena lease token");
+    }
+    int idx = slotIndexOf(token);
+    if (idx < 0 || idx >= ownedSlots.length) {
+      throw new IllegalArgumentException("invalid arena lease token");
+    }
+    long expectedState = (generationOf(token) << 1) | 1L;
+    if (slotState[idx].get() != expectedState) {
+      throw new IllegalStateException("arena lease token expired or released");
+    }
+    return ownedSlots[idx];
+  }
+
+  public boolean releaseToken(long token) {
+    if (token < 0L) {
+      recordRejectedDoubleRelease();
+      return false;
+    }
+    int idx = slotIndexOf(token);
+    if (idx < 0 || idx >= ownedSlots.length) {
+      recordRejectedDoubleRelease();
+      return false;
+    }
+    long generation = generationOf(token);
+    long expectedState = (generation << 1) | 1L;
+    if (!slotState[idx].compareAndSet(expectedState, nextFreeState(generation))) {
+      recordRejectedDoubleRelease();
+      return false;
+    }
+    completeRelease(idx, ownedSlots[idx]);
+    return true;
+  }
+
+  public int[][] tryBorrow() {
+    long token = tryBorrowToken();
+    if (token < 0L) {
+      return null;
+    }
+    return ownedSlots[slotIndexOf(token)];
   }
 
   public void release(int[][] block) {
@@ -60,13 +178,58 @@ public final class ArenaPacketPool {
     if (idx < 0) {
       throw new IllegalArgumentException("anonymous replay buffer not owned by pool");
     }
-    if (!borrowed[idx].compareAndSet(true, false)) {
+    long state = slotState[idx].get();
+    if ((state & 1L) == 0L) {
+      recordRejectedDoubleRelease();
       throw new IllegalStateException("anonymous replay buffer returned twice");
     }
-    if (!free.offer(block)) {
-      borrowed[idx].set(true);
+    long nextState = nextFreeState(state >>> 1);
+    if (!slotState[idx].compareAndSet(state, nextState)) {
+      recordRejectedDoubleRelease();
       throw new IllegalStateException("anonymous replay buffer returned twice");
     }
+    completeRelease(idx, block);
+  }
+
+  public int scanExpiredLeases(long timeoutNanos) {
+    if (timeoutNanos < 0L) {
+      throw new IllegalArgumentException("timeoutNanos must be non-negative");
+    }
+    long now = nanoClock.getAsLong();
+    int expired = 0;
+    for (int i = 0; i < slotState.length; i++) {
+      long state = slotState[i].get();
+      if ((state & 1L) == 0L) {
+        continue;
+      }
+      long start = leaseStartNanos[i];
+      if (slotState[i].get() != state || now - start <= timeoutNanos) {
+        continue;
+      }
+      expired++;
+      long reported = reportedTimeoutState[i].get();
+      if (reported != state && reportedTimeoutState[i].compareAndSet(reported, state)) {
+        instanceLeaseTimeouts.incrementAndGet();
+        leaseTimeouts.incrementAndGet();
+      }
+    }
+    return expired;
+  }
+
+  public int capacity() {
+    return ownedSlots.length;
+  }
+
+  public int activeLeases() {
+    return instanceActiveBorrowed.get();
+  }
+
+  public long rejectedDoubleReleases() {
+    return instanceDoubleReleaseRejected.get();
+  }
+
+  public long expiredLeaseCount() {
+    return instanceLeaseTimeouts.get();
   }
 
   public static long borrows() {
@@ -75,5 +238,17 @@ public final class ArenaPacketPool {
 
   public static long misses() {
     return misses.get();
+  }
+
+  public static long activeBorrowed() {
+    return activeBorrowed.get();
+  }
+
+  public static long doubleReleaseRejected() {
+    return doubleReleaseRejected.get();
+  }
+
+  public static long leaseTimeouts() {
+    return leaseTimeouts.get();
   }
 }
