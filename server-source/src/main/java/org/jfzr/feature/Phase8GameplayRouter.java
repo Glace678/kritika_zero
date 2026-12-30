@@ -95,17 +95,50 @@ public final class Phase8GameplayRouter {
         ctx,
         clientSession,
         packet,
+        clientSession.villageEntry(),
+        VehicleValidationService.isSessionAlive(clientSession),
         (sender, reply) -> broadcastToSameStage(ctx, sender, reply));
   }
 
-  private static void broadcastToSameStage(GameContext ctx, Session sender, Packet reply) {
-    String stage = sender.currentStage();
+  public static void broadcastToSameStage(GameContext ctx, Session sender, Packet reply) {
+    if (ctx == null || sender == null || reply == null) {
+      return;
+    }
+    boolean deliveredToSender = false;
     for (Session peer : ctx.sessions().byStage(org.jfzr.session.Stage.GAME)) {
-      if (peer.channel() != null && peer.channel().isActive()
-          && (peer == sender || (stage != null && stage.equals(peer.currentStage())))) {
+      if (peer.channel() != null
+          && peer.channel().isActive()
+          && shouldReceiveVehicleBroadcast(sender, peer)) {
         ctx.sendPacket(peer, reply);
+        if (peer == sender) {
+          deliveredToSender = true;
+        }
       }
     }
+    if (!deliveredToSender && sender.channel() != null && sender.channel().isActive()) {
+      ctx.sendPacket(sender, reply);
+    }
+  }
+
+  public static boolean shouldReceiveVehicleBroadcast(Session sender, Session peer) {
+    if (sender == null || peer == null) {
+      return false;
+    }
+    if (peer == sender) {
+      return true;
+    }
+    if (sender.villageEntry() != peer.villageEntry()) {
+      return false;
+    }
+    String stage = sender.currentStage();
+    if (stage == null || stage.isBlank() || !stage.equals(peer.currentStage())) {
+      return false;
+    }
+    if (sender.villageEntry()) {
+      return true;
+    }
+    String runId = sender.dungeonRunId();
+    return runId != null && !runId.isBlank() && runId.equals(peer.dungeonRunId());
   }
 
   public static Packet rideVehicleReply(int result, int playerSerial, int vehicleHash) {
