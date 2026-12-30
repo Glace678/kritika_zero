@@ -55,6 +55,8 @@ final class GmDataOperations {
     }
   }
 
+  private record StartupState(Map<String, Double> snapshot, Map<Long, Long> activeMutes) {}
+
   void initSchemaAndLoadRates() throws Exception {
     services.sql().write(
         true,
@@ -62,13 +64,14 @@ final class GmDataOperations {
           ensureSchema(connection);
           FairPlayBanStore.ensureSchema(connection);
           Map<String, Double> snapshot = loadStartupSnapshot(connection);
-          loadActiveMutes(connection);
-          return snapshot;
+          Map<Long, Long> activeMutes = loadActiveMutes(connection);
+          return new StartupState(snapshot, activeMutes);
         },
-        snapshot -> {
-          if (snapshot != null) {
-            services.tuning().replaceSnapshot(snapshot);
+        state -> {
+          if (state.snapshot() != null) {
+            services.tuning().replaceSnapshot(state.snapshot());
           }
+          services.tuning().replaceMutes(state.activeMutes());
         });
   }
 
@@ -90,7 +93,8 @@ final class GmDataOperations {
     }
   }
 
-  private void loadActiveMutes(Connection connection) throws SQLException {
+  static Map<Long, Long> loadActiveMutes(Connection connection) throws SQLException {
+    Map<Long, Long> activeMutes = new HashMap<>();
     for (var row :
         rows(
             connection,
@@ -98,8 +102,9 @@ final class GmDataOperations {
             now())) {
       long charId = ((Number) row.get("character_id")).longValue();
       long muteUntil = ((Number) row.get("mute_until")).longValue();
-      services.tuning().mutes.put(charId, muteUntil);
+      activeMutes.put(charId, muteUntil);
     }
+    return activeMutes;
   }
 
   static void ensureSchema(Connection connection) throws SQLException {
@@ -145,6 +150,10 @@ final class GmDataOperations {
         "CREATE TABLE IF NOT EXISTS p9_gm_mail_dispatches("
             + "mail_id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, actor TEXT NOT NULL, "
             + "batch_milestone INTEGER NOT NULL, sent_at INTEGER NOT NULL, recalled_at INTEGER)");
+    update(
+        connection,
+        "CREATE INDEX IF NOT EXISTS idx_p9_gm_mail_dispatches_actor_sent "
+            + "ON p9_gm_mail_dispatches(lower(actor), sent_at)");
     update(
         connection,
         "CREATE TABLE IF NOT EXISTS p9_character_mutes("
