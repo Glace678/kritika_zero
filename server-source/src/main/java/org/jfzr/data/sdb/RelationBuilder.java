@@ -238,7 +238,7 @@ public final class RelationBuilder {
   }
 
   private static boolean addParentColumn(Connection connection, String table) throws SQLException {
-    if (columnsOf(connection, table).contains("_parent_table")) {
+    if (hasColumn(connection, table, "_parent_table")) {
       return false;
     }
     try (var ddl = connection.createStatement()) {
