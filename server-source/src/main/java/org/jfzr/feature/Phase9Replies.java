@@ -95,6 +95,9 @@ final class Phase9Replies {
       Phase9ResponseData data)
       throws Exception {
     Phase9Endgame.require(request != null && request.shape() != null && data != null && status >= 0);
+    if (request.shape().response() == 0) {
+      return List.of();
+    }
     if (request.shape().opcode() == 0x54C1 && status == 0 && data.petSlots().size() > 1) {
       var packets = new ArrayList<Packet>(data.petSlots().size());
       for (Phase9ResponseData.Pet slotState : data.petSlots()) {

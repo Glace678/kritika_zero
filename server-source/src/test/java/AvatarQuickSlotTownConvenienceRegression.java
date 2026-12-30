@@ -530,8 +530,9 @@ public final class AvatarQuickSlotTownConvenienceRegression {
         P12BinaryWireCodec.decodeReply(
             P12BinaryWireCodec.route(P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT),
             petPct.body());
-    check(((Number) petPctDec.get("NewPercentage")).intValue() == 100,
-        "adjacent pet stat pct branch unaffected");
+    check(((Number) petPctDec.get("Result")).intValue() == 1
+            && ((Number) petPctDec.get("NewPercentage")).intValue() == 0,
+        "adjacent pet stat pct branch routes to P12PetTransformBridge unaffected");
   }
 
   public static void main(String[] args) throws Exception {

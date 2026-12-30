@@ -218,6 +218,13 @@ public final class EnhancePolicyTabsEquippedVanillaRegression {
     exec(db, "CREATE TABLE IF NOT EXISTS p4_account_collection(account_id INT, category TEXT, collection_id TEXT)");
     exec(db, "CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INT, status_key TEXT, value REAL)");
     exec(db, "INSERT INTO equipment_level_status VALUES(70, 'AttackPower', 1.0)");
+    exec(db, "CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT PRIMARY KEY, value REAL)");
+    exec(db, "INSERT OR REPLACE INTO stage_combat_power_setting VALUES"
+        + "('percent',100.0),('primary_step',20.0),('primary_linear',0.0005),('primary_step_bonus',0.03),"
+        + "('attack_factor',1.0),('critical_BaseProbability',1.0),('critical_DeltaPerValueDiff',1.0),"
+        + "('critical_Min',0.0),('critical_Max',6.0)");
+    exec(db, "CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement(level INT PRIMARY KEY, required_rating REAL)");
+    exec(db, "INSERT OR REPLACE INTO stage_combat_power_critical_requirement VALUES(70, 2000.0)");
     exec(db, "CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, enhance_level INT DEFAULT 0, option_choice TEXT, expire_time TEXT DEFAULT '')");
     exec(db, "CREATE TABLE IF NOT EXISTS equipment_slot_map(slot TEXT PRIMARY KEY, equip_tab TEXT, tab_index INT, slot_index INT, enabled INT)");
     exec(db, "CREATE TABLE IF NOT EXISTS character_equipment(character_id INT, slot TEXT, equip_id INT, instance_id INT, PRIMARY KEY(character_id, slot))");

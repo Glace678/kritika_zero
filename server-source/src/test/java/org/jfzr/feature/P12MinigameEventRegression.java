@@ -914,12 +914,16 @@ public final class P12MinigameEventRegression {
     long goldAfterStart1 = readGold(database, CHAR_KEYPUSH_GUARD);
 
     // Submitting after KEYPUSH_MAX_SESSION_MS (60_001 ms) is rejected with zero reward.
+    long seed1 = longField(start1, "ChallengeSeed");
+    int seqLen1 = intField(start1, "SequenceLength");
     boolean expiredRejected = false;
     try {
       P12MinigameEventService.handleKeypushReward(
           dao,
           CHAR_KEYPUSH_GUARD,
-          new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, u32Body(1000)),
+          new Packet(
+              P12EventSessionService.OP_EVENT_KEYPUSH_REWARD,
+              keypushPayloadForHits(seed1, seqLen1, 10, 100L)),
           new LinkedHashMap<>(),
           t0 + P12MinigameEventService.KEYPUSH_MAX_SESSION_MS + 1L);
     } catch (BusinessRejectionException expected) {
@@ -954,32 +958,38 @@ public final class P12MinigameEventRegression {
             == 2,
         "zombie session overwrite consumes new daily quota");
 
-    // Tightened rate limit: at 10_000 ms, max score is 2_500; 2_501 and 5_000 must be rejected.
+    // Tightened challenge rate/window check at 10_000 ms: sub-50ms spam and beyond-window samples rejected.
+    long seed2 = longField(start2, "ChallengeSeed");
+    int seqLen2 = intField(start2, "SequenceLength");
     long goldBeforeRate = readGold(database, CHAR_KEYPUSH_GUARD);
-    for (int forgedScore : new int[] {2_501, 5_000}) {
+    for (byte[] forgedPayload : new byte[][] {
+        keypushPayloadForHits(seed2, seqLen2, 30, 40L),
+        keypushPayloadForHits(seed2, seqLen2, 26, 400L)}) {
       boolean rateRejected = false;
       try {
         P12MinigameEventService.handleKeypushReward(
             dao,
             CHAR_KEYPUSH_GUARD,
-            new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, u32Body(forgedScore)),
+            new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, forgedPayload),
             new LinkedHashMap<>(),
             t1 + 10_000L);
       } catch (BusinessRejectionException expected) {
         rateRejected = true;
       }
-      check(rateRejected, "0x9734 forged score " + forgedScore + " at 10s rejected");
+      check(rateRejected, "0x9734 invalid rate/window payload at 10s rejected");
     }
     check(
         readGold(database, CHAR_KEYPUSH_GUARD) == goldBeforeRate,
         "rate-rejected 0x9734 grants no gold");
 
-    // Exact boundary score 2_500 at 10_000 ms succeeds.
+    // Exact boundary 25 hits (score 2_500, last sample at 10_000 ms) succeeds.
     Map<String, Object> validClaim = new LinkedHashMap<>();
     P12MinigameEventService.handleKeypushReward(
         dao,
         CHAR_KEYPUSH_GUARD,
-        new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, u32Body(2_500)),
+        new Packet(
+            P12EventSessionService.OP_EVENT_KEYPUSH_REWARD,
+            keypushPayloadForHits(seed2, seqLen2, 25, 400L)),
         validClaim,
         t1 + 10_000L);
     check(
@@ -1004,11 +1014,15 @@ public final class P12MinigameEventRegression {
         "0x4B53 immediately claims start-day daily quota before reward");
 
     // Claim across business-day rollover within 60s: succeeds without consuming next-day quota.
+    long crossSeed = longField(start, "ChallengeSeed");
+    int crossSeqLen = intField(start, "SequenceLength");
     Map<String, Object> claim = new LinkedHashMap<>();
     P12MinigameEventService.handleKeypushReward(
         dao,
         CHAR_KEYPUSH_DAY,
-        new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, u32Body(2_000)),
+        new Packet(
+            P12EventSessionService.OP_EVENT_KEYPUSH_REWARD,
+            keypushPayloadForHits(crossSeed, crossSeqLen, 20, 100L)),
         claim,
         afterCut);
     check(
@@ -1108,11 +1122,15 @@ public final class P12MinigameEventRegression {
             !startTicketOv.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
             "ticket 0x4B53 must not emit STOCK_GOLD_SYNC_KEY");
 
+        long syncSeed = longField(startTicketOv, "ChallengeSeed");
+        int syncSeqLen = intField(startTicketOv, "SequenceLength");
         Map<String, Object> rewardOv = new LinkedHashMap<>();
         P12MinigameEventService.handleKeypushReward(
             dao,
             charId,
-            new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, u32Body(2_000)),
+            new Packet(
+                P12EventSessionService.OP_EVENT_KEYPUSH_REWARD,
+                keypushPayloadForHits(syncSeed, syncSeqLen, 20, 100L)),
             rewardOv,
             t0 + 5_000L);
         check(

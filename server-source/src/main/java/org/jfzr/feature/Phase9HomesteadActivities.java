@@ -206,12 +206,13 @@ final class Phase9HomesteadActivities {
             && now >= existing.at()
             && now - existing.at() <= FISHING_MAX_SECONDS
             && HomesteadFishingCatalog.isValidBaitItem(ctx.root, existing.baitItemId()));
-    Phase9Endgame.require(baitSlots != null && !baitSlots.isEmpty());
-    for (int slot : baitSlots) {
-      Phase9Endgame.require(
-          slot >= 0
-              && !HomesteadInventoryBridge.isSlotOccupiedByInvalidBait(
-                  connection, ctx.who, slot, ctx.root, now));
+    if (baitSlots != null) {
+      for (int slot : baitSlots) {
+        Phase9Endgame.require(
+            slot >= 0
+                && !HomesteadInventoryBridge.isSlotOccupiedByInvalidBait(
+                    connection, ctx.who, slot, ctx.root, now));
+      }
     }
     markFishingBaitStarted(connection, ctx.who, now, actor);
     return (int) FISHING_MIN_SECONDS;

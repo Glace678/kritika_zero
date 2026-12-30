@@ -231,7 +231,7 @@ public final class Phase9FishingBinaryLoopRegression {
     insertInv(db, 1, consumeTab, 2, "Consume_HP_Potion", 3);
 
     Packet prep1 = Phase9GameplayRouter.dispatch(game, wireReq(0x5A69), world, 7, ++nanos);
-    check(prep1.opcode() == 0x99D6 && prep1.body()[0] == 0, "0x5A69 prepare succeeds");
+    check(prep1.opcode() == 0x99D6 && prep1.body()[0] == 1, "0x5A69 prepare rejects when no valid bait exists");
 
     DecodedStartFishing emptySlots =
         decode7899(

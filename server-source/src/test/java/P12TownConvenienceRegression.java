@@ -428,7 +428,7 @@ public final class P12TownConvenienceRegression {
       Session session = makeSession(201, 904, "pet_acc");
       Map<String, Object> pct =
           dispatchAndDecode(db, session, P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT, new byte[0]);
-      check(((Number) pct.get("NewPercentage")).longValue() == 100L, "case4 0xB1D5 intact");
+      check(((Number) pct.get("Result")).intValue() == 1, "case4 0xB1D5 routes to P12PetTransformBridge and rejects empty payload");
 
       Map<String, Object> food =
           dispatchAndDecode(db, session, P12InventoryTransformService.OP_SET_AUTO_PET_FOOD, new byte[0]);
@@ -436,11 +436,11 @@ public final class P12TownConvenienceRegression {
 
       Map<String, Object> evolve =
           dispatchAndDecode(db, session, P12InventoryTransformService.OP_EVOLVE_PET, new byte[0]);
-      check(((Number) evolve.get("EvolveType")).intValue() == 1, "case4 0xF6D6 intact");
+      check(((Number) evolve.get("Result")).intValue() == 1, "case4 0xF6D6 routes to P12PetTransformBridge and rejects empty payload");
 
       Map<String, Object> talent =
           dispatchAndDecode(db, session, P12InventoryTransformService.OP_TRANSFER_PET_TALENT, new byte[0]);
-      check(((Number) talent.get("InvenTab")).intValue() == 0, "case4 0xF92D intact");
+      check(((Number) talent.get("Result")).intValue() == 1 && ((Number) talent.get("InvenTab")).intValue() == 0, "case4 0xF92D intact");
 
       P12WaveRouter.flushBatchEngine(db);
       SqliteWriteBatchEngine shared = P12WaveRouter.batchEngineFor(db);
