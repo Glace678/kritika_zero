@@ -31,6 +31,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.CommunityIdentity;
 import org.jfzr.social.community.FriendLedger;
+import org.jfzr.social.community.FriendPushBridge;
 import org.jfzr.social.community.FriendRequests;
 import org.jfzr.social.community.SocialBody;
 import org.slf4j.Logger;
@@ -54,6 +55,9 @@ public final class P12FriendMentorService {
   public static final int OP_UPDATE_FRIEND_OPTION = 0x72DA;
   public static final int OP_SEND_PRESENT = 0xEDB6;
   public static final int OP_RECEIVE_PRESENT = 0xD10F;
+  public static final int OP_REQ_FRIEND_APPLY_INFOS = 6147;
+  public static final int OP_REQ_BLOCKING_LIST = 9255;
+  public static final int OP_REQ_FRIEND_INFOS = 42678;
 
   public static final int OP_ADD_BEST_FRIEND = 0xD2A3;
   public static final int OP_RESP_ADD_BEST_FRIEND = 0xA682;
@@ -268,6 +272,10 @@ public final class P12FriendMentorService {
       Map<String, Object> overrides) {
     try {
       Packet decoded = SocialBody.businessPacket(clientSession, packet);
+      if (FriendPushBridge.handleReadList(
+          stateDao, characterId, clientSession, decoded, overrides)) {
+        return;
+      }
       if (!handleMentor(stateDao, characterId, clientSession, decoded, overrides)) {
         FriendRequests.apply(stateDao, characterId, clientSession, decoded, overrides);
       }
