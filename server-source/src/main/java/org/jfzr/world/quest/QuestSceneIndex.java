@@ -95,7 +95,7 @@ public final class QuestSceneIndex {
     return List.of();
   }
 
-  private static Status status(List<Line> xml, List<Line> binary) {
+  public static Status status(List<Line> xml, List<Line> binary) {
     if (xml == null && binary == null) {
       return Status.MISSING;
     }
@@ -105,7 +105,23 @@ public final class QuestSceneIndex {
     return xml.equals(binary) ? Status.MATCHED : Status.DISAGREEMENT;
   }
 
-  private record Binding(Event event, String script) {}
+  public record Binding(Event event, String script) {}
+
+  public static List<Binding> bindings(org.jfzr.data.dao.QuestRulesDao.Rule rule) {
+    if (rule == null || rule.id() == null || rule.id().isBlank()) {
+      return List.of();
+    }
+    var dialog = rule.root().child("CinematicDialogInfo");
+    var result = new ArrayList<Binding>();
+    for (var key : dialog.children()) {
+      try {
+        result.addAll(bindings(rule.id(), key));
+      } catch (IllegalArgumentException ignored) {
+        // Online resolution skips malformed or unknown cinematic trigger nodes.
+      }
+    }
+    return List.copyOf(result);
+  }
 
   private static List<Binding> bindings(String quest, Value condition) {
     var triggers = new ArrayList<Binding>();

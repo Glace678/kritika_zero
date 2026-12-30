@@ -40,8 +40,11 @@ public final class HitFeedbackValidator {
     }
     evictExpired(lastBasicByTarget, now, windowNanos);
     if (lastBasicByTarget.size() >= LIMIT && !lastBasicByTarget.containsKey(target)) {
-      var oldest = lastBasicByTarget.keySet().iterator().next();
-      lastBasicByTarget.remove(oldest);
+      var oldestEntry = lastBasicByTarget.entrySet().iterator().next();
+      if (now - oldestEntry.getValue() < windowNanos) {
+        return false;
+      }
+      lastBasicByTarget.remove(oldestEntry.getKey());
     }
     lastBasicByTarget.remove(target);
     lastBasicByTarget.put(target, now);
@@ -53,7 +56,7 @@ public final class HitFeedbackValidator {
   }
 
   public synchronized boolean claimPair(int attacker, int target, long now, long windowNanos) {
-    if ((attacker == 0 && target == 0) || windowNanos <= 0) {
+    if (attacker <= 0 || target <= 0 || attacker == target || windowNanos <= 0) {
       return false;
     }
     long key = (((long) attacker) << 32) | (target & 0xFFFFFFFFL);
@@ -63,8 +66,11 @@ public final class HitFeedbackValidator {
     }
     evictExpired(lastPairContact, now, windowNanos);
     if (lastPairContact.size() >= LIMIT && !lastPairContact.containsKey(key)) {
-      var oldest = lastPairContact.keySet().iterator().next();
-      lastPairContact.remove(oldest);
+      var oldestEntry = lastPairContact.entrySet().iterator().next();
+      if (now - oldestEntry.getValue() < windowNanos) {
+        return false;
+      }
+      lastPairContact.remove(oldestEntry.getKey());
     }
     lastPairContact.remove(key);
     lastPairContact.put(key, now);
@@ -181,5 +187,24 @@ public final class HitFeedbackValidator {
     return Double.isFinite(playerY + targetY + reach)
         && reach >= 0
         && Math.abs(playerY - targetY) <= reach;
+  }
+
+  public static boolean airborneAboveGround(
+      double playerY, double targetY, double groundY, double minLift, double reach) {
+    if (!Double.isFinite(playerY)
+        || !Double.isFinite(targetY)
+        || !Double.isFinite(groundY)
+        || !Double.isFinite(minLift)
+        || !Double.isFinite(reach)) {
+      return false;
+    }
+    double lift = targetY - groundY;
+    double verticalGap = Math.abs(playerY - targetY);
+    return Double.isFinite(lift)
+        && Double.isFinite(verticalGap)
+        && minLift > 0
+        && reach >= 0
+        && lift >= minLift
+        && verticalGap <= reach;
   }
 }

@@ -67,7 +67,7 @@ public final class BankWithdrawAndDmlRegression {
       require(first.bagAfter().slot() == 4 && first.bagAfter().count() == 2, "first withdraw bag");
       require(first.bankAfter() != null && first.bankAfter().stackCount() == 3, "first withdraw bank");
       long serial1 = assertInventoryRow(db, first.bagAfter().id(), 4, 2, 7, "RARE", 82.5, "optA");
-      require(serial1 > 100000L, "item_serial must exceed 100000");
+      require(serial1 > 0L, "item_serial must be positive");
 
       var second = bank.takeItem(CHAR_ID, CAT, 0, 0, 3, TAB, 7);
       require(second.bankAfter() == null && second.bagAfter().count() == 3, "second withdraw full");

@@ -54,10 +54,24 @@ public final class SkillLearningDao {
     String characterClass = readSkillClass(db, characterId);
     var known = readLearnedSkills(db, characterId);
     var definitions = loadSkillDefinitions(db);
+    long tierAttackPower = AwakeningProgressionDao.readTierAttackPower(db, characterId);
+    var awakening = AwakeningProgressionDao.read(db, characterId);
     var requested = new LinkedHashMap<String, Integer>();
     var costs = new LinkedHashMap<String, Integer>();
     var result = new HashMap<>(known);
-    planSkillTargets(db, request, state, characterClass, definitions, known, result, requested, costs);
+    int spentAwakening =
+        planSkillTargets(
+            db,
+            request,
+            state,
+            characterClass,
+            tierAttackPower,
+            awakening,
+            definitions,
+            known,
+            result,
+            requested,
+            costs);
     validateSkillDependencies(db, request, definitions, result);
     int spent = 0;
     for (int cost : costs.values()) {
@@ -65,6 +79,9 @@ public final class SkillLearningDao {
     }
     if (spent > state.skillPoints()) {
       throw new Rejected("Not enough SP", 1);
+    }
+    if (spentAwakening > awakening.awakeningPoints()) {
+      throw new Rejected("Not enough awakening points", 1);
     }
     persistLearnedSkillChanges(db, characterId, requested, costs, known);
     int remaining = state.skillPoints() - spent;
@@ -74,6 +91,10 @@ public final class SkillLearningDao {
       write.setLong(1, characterId);
       write.setInt(2, remaining);
       write.executeUpdate();
+    }
+    if (spentAwakening > 0) {
+      AwakeningProgressionDao.setAwakeningPoints(
+          db, characterId, awakening.awakeningPoints() - spentAwakening);
     }
     return new Change(Collections.unmodifiableMap(requested), state.skillPoints(), remaining, request.tab());
   }
@@ -120,7 +141,12 @@ public final class SkillLearningDao {
       int limited,
       int cost,
       String incompatible,
-      boolean gated) {}
+      boolean beAwakenToLearn,
+      boolean isAwakeningSkill,
+      boolean isDeadlySkill,
+      boolean isOvercome,
+      int awakeningPointToLearn,
+      int tierAttackPowerToLearn) {}
 
   public static final class Rejected extends IllegalArgumentException {
     public final int result;
@@ -183,13 +209,6 @@ public final class SkillLearningDao {
           continue;
         }
 
-        boolean currentEnabled = false;
-
-        for (int index = 11; index <= 14; index++) {
-          currentEnabled |= "true".equalsIgnoreCase(localRows.getString(index));
-        }
-
-        currentEnabled |= localRows.getInt(15) > 0 || localRows.getInt(16) > 0;
         int number = SkillInstanceDao.hash(currentText);
         SkillLearningDao.Definition definition =
             new SkillLearningDao.Definition(
@@ -203,7 +222,12 @@ public final class SkillLearningDao {
                 localRows.getInt(8),
                 localRows.getInt(9),
                 localRows.getString(10),
-                currentEnabled);
+                "true".equalsIgnoreCase(localRows.getString(11)),
+                "true".equalsIgnoreCase(localRows.getString(12)),
+                "true".equalsIgnoreCase(localRows.getString(13)),
+                "true".equalsIgnoreCase(localRows.getString(14)),
+                localRows.getInt(15),
+                localRows.getInt(16));
         SkillLearningDao.Definition currentDefinition =
             definitionByKey.putIfAbsent(number, definition);
         if (currentDefinition != null && !currentDefinition.id().equals(currentText)) {
@@ -215,17 +239,20 @@ public final class SkillLearningDao {
     return definitionByKey;
   }
 
-  private static void planSkillTargets(
+  private static int planSkillTargets(
       Connection connection,
       SkillActionCodec.Request request,
       CharacterProgressionDao.State state,
       String text,
+      long tierAttackPower,
+      AwakeningProgressionDao.State awakening,
       Map<Integer, SkillLearningDao.Definition> definitionByKey,
       Map<String, Integer> lookup,
       Map<String, Integer> currentLookup,
       Map<String, Integer> orderedLookup,
       Map<String, Integer> currentOrderedLookup)
       throws Exception {
+    int totalAwakeningPoints = 0;
     for (SkillActionCodec.Target target : request.targets()) {
       SkillLearningDao.Definition localDefinition =
           definitionByKey.get(target.hash());
@@ -256,14 +283,13 @@ public final class SkillLearningDao {
         throw new SkillLearningDao.Rejected("Character level is too low", 4);
       }
 
-      if (localDefinition.gated()) {
-        throw new SkillLearningDao.Rejected("Special skill requires its own unlock and points", 4);
-      }
+      validateSpecialSkillRequirements(localDefinition, tierAttackPower, awakening);
 
       int localNumber = 0;
-
       for (int currentIndex = currentNumber + 1; currentIndex <= currentLevel; currentIndex++) {
         localNumber = Math.addExact(localNumber, cost(connection, localDefinition, currentIndex));
+        totalAwakeningPoints =
+            Math.addExact(totalAwakeningPoints, awakeningPointCost(localDefinition));
       }
 
       currentLookup.put(localDefinition.id(), currentLevel);
@@ -272,6 +298,28 @@ public final class SkillLearningDao {
         currentOrderedLookup.put(localDefinition.id(), Integer.valueOf(localNumber));
       }
     }
+    return totalAwakeningPoints;
+  }
+
+  private static void validateSpecialSkillRequirements(
+      Definition definition, long tierAttackPower, AwakeningProgressionDao.State awakening) {
+    if (definition.tierAttackPowerToLearn() > 0
+        && tierAttackPower < definition.tierAttackPowerToLearn()) {
+      throw new Rejected("Tier attack power is too low", 4);
+    }
+    if ((definition.beAwakenToLearn() || definition.isAwakeningSkill()) && !awakening.awakened()) {
+      throw new Rejected("Awakening required to learn skill", 4);
+    }
+    if (definition.isOvercome() && !awakening.overcome()) {
+      throw new Rejected("Overcome required to learn skill", 4);
+    }
+  }
+
+  private static int awakeningPointCost(Definition definition) {
+    if (definition.awakeningPointToLearn() < 0) {
+      throw new IllegalStateException("Negative configured awakening point cost");
+    }
+    return definition.awakeningPointToLearn();
   }
 
   private static void validateSkillDependencies(

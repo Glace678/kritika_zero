@@ -72,7 +72,7 @@ public final class StarEngraveService {
   public static void makePiece(
       P12WaveStateDao stateDao, int characterId, Session clientSession,
       Packet packet, Map<String, Object> overrides) {
-    if (stateDao == null || characterId <= 0 || clientSession == null || packet == null) {
+    if (!isEntryAllowed(stateDao, characterId, clientSession, packet)) {
       rejectMakePiece(overrides);
       return;
     }
@@ -93,7 +93,7 @@ public final class StarEngraveService {
   public static void levelUp(
       P12WaveStateDao stateDao, int characterId, Session clientSession,
       Packet packet, Map<String, Object> overrides) {
-    if (stateDao == null || characterId <= 0 || clientSession == null || packet == null) {
+    if (!isEntryAllowed(stateDao, characterId, clientSession, packet)) {
       overrides.put("Result", 1);
       return;
     }
@@ -108,6 +108,16 @@ public final class StarEngraveService {
     if (outcome.goldDeducted()) {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
     }
+  }
+
+  private static boolean isEntryAllowed(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet) {
+    return stateDao != null
+        && characterId > 0
+        && clientSession != null
+        && packet != null
+        && P12StockSaveBridge.isEnabled()
+        && clientSession.characterId() == characterId;
   }
 
   public static P12ItemWireHelper.StarEngraveData loadStarEngraveData(
@@ -148,6 +158,9 @@ public final class StarEngraveService {
     if (!hasStockTables(conn)) {
       return new MakePieceOutcome(1, false, false);
     }
+    if (!StockLedgerRows.hasStockCharacter(conn, characterId)) {
+      throw new BusinessRejectionException("Unknown stock character");
+    }
     StarEngraveRuleCatalog.RuleSet ruleSet = requireRuleSet();
     assertOwnsItemInTx(conn, characterId, request.itemRowId());
     int currentLevel = loadStarLevelInTx(conn, characterId, request.itemRowId());
@@ -184,6 +197,9 @@ public final class StarEngraveService {
       Connection conn, int characterId, LevelUpRequest request, long nowMillis) throws SQLException {
     if (!hasStockTables(conn)) {
       return new LevelUpOutcome(1, false);
+    }
+    if (!StockLedgerRows.hasStockCharacter(conn, characterId)) {
+      throw new BusinessRejectionException("Unknown stock character");
     }
     StarEngraveRuleCatalog.RuleSet ruleSet = requireRuleSet();
     assertOwnsItemInTx(conn, characterId, request.itemRowId());
@@ -243,16 +259,65 @@ public final class StarEngraveService {
 
   private static void assertOwnsItemInTx(Connection conn, int characterId, long itemRowId)
       throws SQLException {
-    String sql = "SELECT 1 FROM character_inventory WHERE id = ? AND character_id = ? LIMIT 1";
+    String tabClause =
+        StockLedgerRows.hasColumn(conn, "character_inventory", "tab")
+            ? " AND (tab = 0 OR equipped = 1)"
+            : "";
+    String sql =
+        "SELECT item_id FROM character_inventory "
+            + "WHERE id = ? AND character_id = ? AND stack_count = 1"
+            + tabClause
+            + unexpiredClause(conn)
+            + " LIMIT 1";
+    String itemId;
     try (PreparedStatement query = conn.prepareStatement(sql)) {
       query.setLong(1, itemRowId);
       query.setInt(2, characterId);
       try (ResultSet rows = query.executeQuery()) {
         if (!rows.next()) {
-          throw new BusinessRejectionException("Target item not owned by character");
+          throw new BusinessRejectionException("Target item not eligible for StarEngrave");
+        }
+        itemId = rows.getString(1);
+      }
+    }
+    if (itemId == null || itemId.isBlank()) {
+      throw new BusinessRejectionException("Target item id is blank");
+    }
+    assertEquipmentInItemInfo(conn, itemId);
+  }
+
+  private static void assertEquipmentInItemInfo(Connection conn, String itemId) throws SQLException {
+    if (!TradeModels.tableExists(conn, "ItemInfo")) {
+      return;
+    }
+    boolean hasTab = TradeModels.columnExists(conn, "ItemInfo", "InventoryTab");
+    boolean hasEquipPart = TradeModels.columnExists(conn, "ItemInfo", "EquipInfo_EquipPart");
+    String predicate;
+    if (hasTab && hasEquipPart) {
+      predicate = "(InventoryTab = 'EQUIPMENT_TAB' OR COALESCE(trim(EquipInfo_EquipPart), '') <> '')";
+    } else if (hasTab) {
+      predicate = "InventoryTab = 'EQUIPMENT_TAB'";
+    } else if (hasEquipPart) {
+      predicate = "COALESCE(trim(EquipInfo_EquipPart), '') <> ''";
+    } else {
+      return;
+    }
+    String sql = "SELECT 1 FROM ItemInfo WHERE Id = ? AND " + predicate + " LIMIT 1";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setString(1, itemId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Target item is not equipment: " + itemId);
         }
       }
     }
+  }
+
+  private static String unexpiredClause(Connection conn) throws SQLException {
+    if (!StockLedgerRows.hasColumn(conn, "character_inventory", "expire_time")) {
+      return "";
+    }
+    return " AND (expire_time IS NULL OR trim(expire_time) = '' OR datetime(expire_time) > datetime('now'))";
   }
 
   private static int loadStarLevelInTx(Connection conn, int characterId, long itemRowId)
@@ -350,8 +415,9 @@ public final class StarEngraveService {
       Connection conn, int characterId, long targetItemRowId, String itemId) throws SQLException {
     String sql =
         "SELECT id, stack_count FROM character_inventory "
-            + "WHERE character_id = ? AND item_id = ? AND id <> ? AND equipped = 0 AND stack_count > 0 "
-            + "ORDER BY slot_index ASC, id ASC";
+            + "WHERE character_id = ? AND item_id = ? AND id <> ? AND equipped = 0 AND stack_count > 0"
+            + unexpiredClause(conn)
+            + " ORDER BY slot_index ASC, id ASC";
     List<MaterialRow> result = new ArrayList<>();
     try (PreparedStatement query = conn.prepareStatement(sql)) {
       query.setInt(1, characterId);

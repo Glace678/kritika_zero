@@ -355,6 +355,10 @@ public final class SingleplayerBalanceProfile {
    * - knee))} after native [1, 25] clamp.
    */
   public double effectiveCriticalRate(double rawCriticalRate) {
+    if (!Double.isFinite(rawCriticalRate)) {
+      return 1.0;
+    }
+
     double clamped = Math.clamp(rawCriticalRate, 1.0, 25.0);
     if (!active) {
       return clamped;
@@ -367,6 +371,10 @@ public final class SingleplayerBalanceProfile {
 
   /** Bounded back-attack damage multiplier in Phase 4 mode. */
   public double effectiveBackAttackRate(double rawBackRate) {
+    if (!Double.isFinite(rawBackRate)) {
+      return backAttackMin;
+    }
+
     if (!active) {
       return rawBackRate;
     }
@@ -381,6 +389,10 @@ public final class SingleplayerBalanceProfile {
     }
 
     if (!active || autoGoldVariance <= 0.0) {
+      return nativeNpcGold;
+    }
+
+    if (!Double.isFinite(unitDraw)) {
       return nativeNpcGold;
     }
 

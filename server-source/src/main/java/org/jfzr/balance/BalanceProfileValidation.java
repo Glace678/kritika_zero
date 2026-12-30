@@ -7,6 +7,8 @@ package org.jfzr.balance;
 
 
 final class BalanceProfileValidation {
+  private static final double MAX_CRIT_MULTIPLIER = 10.0;
+
   private BalanceProfileValidation() {}
 
   static void validateCombatTuning(
@@ -30,15 +32,20 @@ final class BalanceProfileValidation {
       throw new IllegalArgumentException("armorKMultiplier");
     }
 
-    if (!Double.isFinite(critKnee + critTailSlope + critHardCap)
+    if (!Double.isFinite(critKnee)
+        || !Double.isFinite(critTailSlope)
+        || !Double.isFinite(critHardCap)
         || critKnee < 1.0
+        || critKnee > MAX_CRIT_MULTIPLIER
         || critHardCap < critKnee
+        || critHardCap > MAX_CRIT_MULTIPLIER
         || critTailSlope < 0
         || critTailSlope > 1.0) {
       throw new IllegalArgumentException("crit bounds");
     }
 
-    if (!Double.isFinite(backAttackMin + backAttackMax)
+    if (!Double.isFinite(backAttackMin)
+        || !Double.isFinite(backAttackMax)
         || backAttackMin < 1.0
         || backAttackMax < backAttackMin
         || backAttackMax > 5.0) {

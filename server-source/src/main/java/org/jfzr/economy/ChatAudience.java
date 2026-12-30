@@ -50,7 +50,7 @@ final class ChatAudience {
 
   static String resolveSenderName(GameContext ctx, Database db, Session sender, int owner) {
     var character = selectedCharacter(ctx, db, sender, owner);
-    return character == null ? null : plain(character.name());
+    return character == null ? null : ChatMessagePolicy.sanitizeSenderName(character.name(), owner);
   }
 
   static CharacterDao.Character selectedCharacter(GameContext ctx, Database db, Session sender, int owner) {

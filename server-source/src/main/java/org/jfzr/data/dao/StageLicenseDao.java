@@ -1,6 +1,6 @@
 /* 【模块职责】管理副本执照、难度和入场返回地点。
  * 【上游入口与下游输出】DungeonEntry 检查 allowed，StageLicenseSync 刷新名单，VillageReturnSync 读取落点。
- * 【线程模型与不变量】refresh 在同一事务应用默认执照与查询；碰撞的关卡哈希不默选。
+ * 【线程模型与不变量】refresh 先只读比对、仅缺执照时以 5 秒忙等写事务补授；碰撞的关卡哈希不默选。
  * 【安全修改指南（供人类与轻量 AI 阅读）】测无执照、含糊哈希及空返回点，不启动真实账号关卡。
  */
 
@@ -11,11 +11,11 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.ArrayList;
-import org.jfzr.feature.WriteTxn;
 import java.util.List;
+import java.util.Set;
 import java.util.TreeMap;
 import org.jfzr.data.Database;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.ItemHash;
 
 public final class StageLicenseDao {
@@ -28,7 +28,8 @@ public final class StageLicenseDao {
   }
 
   public List<License> refresh(long characterId) {
-    try (var connection = database.open(); var tx = new WriteTxn(connection)) {
+    try (var connection = database.open()) {
+      enableFiveSecondBusyTimeout(connection);
       LicenseCharacter character = readLicenseCharacter(connection, characterId);
       if (character == null) {
         return List.of();
@@ -36,16 +37,44 @@ public final class StageLicenseDao {
       var candidates = StageLicenseGrants.forCharacter(
           connection, characterId, character.classCode(), character.level());
       var known = StageLicenseGrants.existing(connection, characterId);
+      if (!hasMissingCandidates(candidates, known)) {
+        return list(connection, characterId);
+      }
+      return grantMissingLicenses(connection, characterId, candidates);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Refresh stage licenses failed", failure);
+    }
+  }
+
+  private static void enableFiveSecondBusyTimeout(Connection connection) throws SQLException {
+    try (Statement settings = connection.createStatement()) {
+      settings.execute("PRAGMA busy_timeout=5000");
+    }
+  }
+
+  private static boolean hasMissingCandidates(
+      List<StageLicenseGrants.Grant> candidates, Set<StageLicenseGrants.Key> known) {
+    for (var candidate : candidates) {
+      if (!known.contains(candidate.key())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static List<License> grantMissingLicenses(
+      Connection connection, long characterId, List<StageLicenseGrants.Grant> candidates)
+      throws Exception {
+    try (var tx = WriteTxn.withFiveSecondWait(connection)) {
+      var currentKnown = StageLicenseGrants.existing(connection, characterId);
       for (var candidate : candidates) {
-        if (known.add(candidate.key())) {
+        if (currentKnown.add(candidate.key())) {
           grant(connection, characterId, candidate.stage(), candidate.difficulty(), candidate.source());
         }
       }
       var licenses = list(connection, characterId);
       tx.commit();
       return licenses;
-    } catch (Exception failure) {
-      throw new IllegalStateException("Refresh stage licenses failed", failure);
     }
   }
 
@@ -156,7 +185,7 @@ public final class StageLicenseDao {
   }
 
   public boolean recordClear(long character, String run, String stage, String difficulty) {
-    try (Connection connection = database.open(); var tx = new org.jfzr.feature.WriteTxn(connection)) {
+    try (Connection connection = database.open(); var tx = WriteTxn.withFiveSecondWait(connection)) {
       StageLicenseClear.Result outcome = StageLicenseClear.record(connection, character, run, stage, difficulty);
       if (outcome == StageLicenseClear.Result.UNCONFIGURED) {
         throw new IllegalArgumentException("Unconfigured cleared difficulty");

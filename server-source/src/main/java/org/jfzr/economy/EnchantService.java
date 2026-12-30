@@ -6,21 +6,20 @@
 
 package org.jfzr.economy;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.LocalDateTime;
-import java.time.format.DateTimeParseException;
+import java.util.Collection;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.random.RandomGenerator;
 import org.jfzr.data.Database;
-import org.jfzr.feature.FeaturePackets;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.util.InventoryTabIndex;
 
@@ -28,15 +27,14 @@ import org.jfzr.util.InventoryTabIndex;
 public final class EnchantService {
   public static final int MAX_ENCHANT_SLOTS = 4;
 
-  private static final Set<String> AVATAR_PARTS =
+  private static final Set<String> AVATAR_ONLY_PARTS =
       Set.of("AVATAR", "COSTUME", "AVATAR_WEAPON", "AVATAR_HEAD", "AVATAR_UPPER",
-          "AVATAR_LOWER", "AVATAR_HAND", "AVATAR_FOOT", "WING", "BADGE", "WAPPEN");
+          "AVATAR_LOWER", "AVATAR_HAND", "AVATAR_FOOT", "BACK", "FACE", "UPPERACC", "LOWERACC",
+          "WING", "BADGE", "WAPPEN", "EVENT", "EVENT_WEAPON", "FOOTPRINT");
   private static final Set<String> EQUIP_PARTS =
       Set.of("MAIN_WEAPON", "SUB_WEAPON", "HEAD", "UPPER", "LOWER", "HAND", "FOOT",
-          "SHOULDER", "BELT", "EAR", "EARRING", "NECK", "NECKLACE", "FINGER", "RING",
-          "BRACELET", "DICE", "BELTACC");
-  private static final Map<String, Float> GRADE_MULT =
-      Map.of("LOW", 1.0f, "MIDDLE", 1.4f, "HIGH", 1.9f, "RARE", 2.6f, "LEGENDARY", 3.5f, "MYTH", 4.5f);
+          "SHOULDER", "BELT", "EAR", "NECK", "FINGER", "BRACELET", "DICE", "BELTACC",
+          "AETHERARTIFACT", "CATALAPIS", "TALISMAN");
   private static final String SCHEMA_SQL =
       "CREATE TABLE IF NOT EXISTS character_item_enchants ("
           + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -55,20 +53,42 @@ public final class EnchantService {
           + "UNIQUE(inventory_id, slot_index))";
 
   private static volatile Database defaultDatabase;
+  private static volatile Path defaultResourceRoot;
   private final Database db;
+  private final Path resourceRoot;
 
   public record EnchantEntry(
       long inventoryId, int slotIndex, String enchantId, String scrollItemId, String grade,
       String statKey, String increaseType, float statValue, float relativeRate, long appliedAt) {}
 
   public record ApplyResult(
-      EnchantEntry entry, String replacedEnchantId, long scrollInventoryId, int remainingScrolls) {}
+      EnchantEntry entry, String replacedEnchantId, long scrollInventoryId, int remainingScrolls,
+      boolean targetEquipped) {
+    public ApplyResult(
+        EnchantEntry entry, String replacedEnchantId, long scrollInventoryId, int remainingScrolls) {
+      this(entry, replacedEnchantId, scrollInventoryId, remainingScrolls, false);
+    }
+  }
+
+  public record SlotApplyResult(
+      ApplyResult applyResult,
+      long targetInventoryId,
+      String wornSlot,
+      int scrollTab,
+      int scrollSlot) {}
+
+  private record TargetRef(long inventoryId, String wornSlot) {}
 
   public EnchantService(Database db) {
+    this(db, resolveDefaultResourceRoot());
+  }
+
+  public EnchantService(Database db, Path resourceRoot) {
     if (db == null) {
       throw new IllegalArgumentException("Database must not be null");
     }
     this.db = db;
+    this.resourceRoot = resourceRoot;
   }
 
   public static void installDefaultDatabase(Database db) {
@@ -77,6 +97,30 @@ public final class EnchantService {
 
   public static void clearDefaultDatabase() {
     defaultDatabase = null;
+  }
+
+  public static void installDefaultResourceRoot(Path resourceRoot) {
+    defaultResourceRoot = resourceRoot;
+  }
+
+  public static void clearDefaultResourceRoot() {
+    defaultResourceRoot = null;
+  }
+
+  private static Path resolveDefaultResourceRoot() {
+    Path installed = defaultResourceRoot;
+    if (installed != null) {
+      return installed;
+    }
+    String prop = System.getProperty("jfzr.test.resources");
+    if (prop != null && !prop.isBlank()) {
+      Path fromProp = Path.of(prop);
+      if (Files.isDirectory(fromProp)) {
+        return fromProp;
+      }
+    }
+    Path local = Path.of("Resource");
+    return Files.isRegularFile(local.resolve("Common/Database/EnchantInfoList.xml")) ? local : null;
   }
   public static void ensureSchema(Connection conn) throws SQLException {
     try (Statement st = conn.createStatement()) {
@@ -101,6 +145,132 @@ public final class EnchantService {
     return applyInternal(characterId, targetInventoryId, scrollInventoryId, slotIndex, true, rng);
   }
 
+  public SlotApplyResult applyEnchantAtSlot(
+      long characterId,
+      int targetTab,
+      int targetSlot,
+      boolean worn,
+      int scrollTab,
+      int scrollSlot,
+      int enchantSlot)
+      throws SQLException {
+    return applyEnchantAtSlot(
+        characterId,
+        targetTab,
+        targetSlot,
+        worn,
+        scrollTab,
+        scrollSlot,
+        enchantSlot,
+        ThreadLocalRandom.current());
+  }
+
+  public SlotApplyResult applyEnchantAtSlot(
+      long characterId,
+      int targetTab,
+      int targetSlot,
+      boolean worn,
+      int scrollTab,
+      int scrollSlot,
+      int enchantSlot,
+      RandomGenerator rng)
+      throws SQLException {
+    validateSlotApplyArgs(
+        characterId, targetTab, targetSlot, worn, scrollTab, scrollSlot, enchantSlot, rng);
+    try (Connection conn = db.open(); var tx = new WriteTxn(conn)) {
+      ensureSchema(conn);
+      TargetRef target = resolveTargetRef(conn, characterId, targetTab, targetSlot, worn);
+      long scrollId = resolveBagInventoryId(conn, characterId, scrollTab, scrollSlot, "Enchant scroll");
+      if (target.inventoryId() == scrollId) {
+        throw new IllegalArgumentException("Enchant target and scroll cannot be the same item");
+      }
+      ApplyResult applied =
+          commitEnchant(
+              conn, characterId, target.inventoryId(), scrollId, enchantSlot, false, rng, resourceRoot);
+      tx.commit();
+      return new SlotApplyResult(applied, target.inventoryId(), target.wornSlot(), scrollTab, scrollSlot);
+    }
+  }
+
+  private static void validateSlotApplyArgs(
+      long characterId,
+      int targetTab,
+      int targetSlot,
+      boolean worn,
+      int scrollTab,
+      int scrollSlot,
+      int enchantSlot,
+      RandomGenerator rng) {
+    if (characterId <= 0 || targetSlot < 0 || scrollSlot < 0 || rng == null) {
+      throw new IllegalArgumentException("Invalid enchant slot request parameters");
+    }
+    if (targetTab < 0 || targetTab >= InventoryTabIndex.TAB_COUNT
+        || scrollTab < 0 || scrollTab >= InventoryTabIndex.TAB_COUNT) {
+      throw new IllegalArgumentException("Invalid enchant inventory tab");
+    }
+    if (enchantSlot < 0 || enchantSlot >= MAX_ENCHANT_SLOTS) {
+      throw new IllegalArgumentException("Invalid enchant slot index: " + enchantSlot);
+    }
+    if (!worn && targetTab == scrollTab && targetSlot == scrollSlot) {
+      throw new IllegalArgumentException("Enchant target and scroll share the same bag slot");
+    }
+  }
+
+  private static TargetRef resolveTargetRef(
+      Connection conn, long characterId, int targetTab, int targetSlot, boolean worn)
+      throws SQLException {
+    if (!worn) {
+      return new TargetRef(
+          resolveBagInventoryId(conn, characterId, targetTab, targetSlot, "Enchant target"), null);
+    }
+    if (!TradeModels.tableExists(conn, "character_equipment")
+        || !TradeModels.tableExists(conn, "equipment_slot_map")) {
+      throw new IllegalArgumentException("Equipped slot map unavailable");
+    }
+    String sql =
+        "SELECT v.id, m.slot FROM character_inventory v "
+            + "JOIN character_equipment e ON e.character_id=v.character_id AND e.instance_id=v.id "
+            + "JOIN equipment_slot_map m ON m.slot=e.slot AND m.enabled=1 AND m.equip_tab='BASIC' "
+            + "WHERE v.character_id=? AND m.tab_index=? AND m.slot_index=? AND v.equipped=1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setInt(2, targetTab);
+      ps.setInt(3, targetSlot);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new IllegalArgumentException("Equipped enchant target not found");
+        }
+        TargetRef ref = new TargetRef(rs.getLong(1), rs.getString(2));
+        if (rs.next()) {
+          throw new IllegalArgumentException("Ambiguous equipped enchant target");
+        }
+        return ref;
+      }
+    }
+  }
+
+  private static long resolveBagInventoryId(
+      Connection conn, long characterId, int tab, int slot, String label) throws SQLException {
+    String sql =
+        "SELECT id FROM character_inventory "
+            + "WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setInt(2, tab);
+      ps.setInt(3, slot);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new IllegalArgumentException(label + " not found");
+        }
+        long id = rs.getLong(1);
+        if (rs.next()) {
+          throw new IllegalArgumentException("Ambiguous " + label);
+        }
+        return id;
+      }
+    }
+  }
+
   public boolean removeEnchant(long characterId, long targetInventoryId, int slotIndex)
       throws SQLException {
     if (characterId <= 0 || targetInventoryId <= 0 || slotIndex < 0 || slotIndex >= MAX_ENCHANT_SLOTS) {
@@ -108,6 +278,7 @@ public final class EnchantService {
     }
     try (Connection conn = db.open(); var tx = new WriteTxn(conn)) {
       ensureSchema(conn);
+      EnchantWireQueries.readOwnedItem(conn, characterId, targetInventoryId);
       boolean removed = deleteOwnedEnchant(conn, characterId, targetInventoryId, slotIndex);
       tx.commit();
       return removed;
@@ -127,9 +298,22 @@ public final class EnchantService {
     }
   }
 
-  private record ItemSnap(
-      long id, String itemId, int stackCount, boolean equipped, String equipPart,
-      String grade, int level, String useEffect) {}
+  /** Read-only batch aggregation by equipment instance_id for status calculation callers. */
+  public Map<Long, List<EnchantEntry>> queryEnchantsByInstanceIds(
+      long characterId, Collection<Long> instanceIds) throws SQLException {
+    if (characterId <= 0L || instanceIds == null || instanceIds.isEmpty()) {
+      return Map.of();
+    }
+    try (Connection conn = db.open()) {
+      return EnchantWireQueries.loadEnchantsByInstanceIds(conn, characterId, instanceIds);
+    }
+  }
+
+  /** Read-only batch aggregation on an existing Connection (no DDL/writes). */
+  public static Map<Long, List<EnchantEntry>> loadEnchantsByInstanceIds(
+      Connection conn, long characterId, Collection<Long> instanceIds) throws SQLException {
+    return EnchantWireQueries.loadEnchantsByInstanceIds(conn, characterId, instanceIds);
+  }
 
   private ApplyResult applyInternal(
       long characterId, long targetId, long scrollId, int slotIndex,
@@ -144,7 +328,7 @@ public final class EnchantService {
     try (Connection conn = db.open(); var tx = new WriteTxn(conn)) {
       ensureSchema(conn);
       ApplyResult result = commitEnchant(
-          conn, characterId, targetId, scrollId, slotIndex, requireExisting, rng);
+          conn, characterId, targetId, scrollId, slotIndex, requireExisting, rng, resourceRoot);
       tx.commit();
       return result;
     }
@@ -152,86 +336,36 @@ public final class EnchantService {
 
   private static ApplyResult commitEnchant(
       Connection conn, long characterId, long targetId, long scrollId, int slotIndex,
-      boolean requireExisting, RandomGenerator rng)
+      boolean requireExisting, RandomGenerator rng, Path resourceRoot)
       throws SQLException {
-    ItemSnap target = readOwnedItem(conn, characterId, targetId);
-    ItemSnap scroll = readOwnedItem(conn, characterId, scrollId);
-    validateCompatibility(target, scroll);
+    EnchantWireQueries.ItemSnap target = EnchantWireQueries.readOwnedItem(conn, characterId, targetId);
+    EnchantWireQueries.ItemSnap scroll = EnchantWireQueries.readOwnedItem(conn, characterId, scrollId);
+    EnchantSdbResolver.EnchantSpec spec =
+        EnchantSdbResolver.resolve(
+            conn, scroll.itemId(), scroll.paramsKey(), scroll.paramsVal(),
+            scroll.statusKey(), scroll.statusVal(), resourceRoot);
+    validateCompatibility(target, scroll, spec);
     String previous = findExistingEnchantId(conn, target.id(), slotIndex);
     if (requireExisting && previous == null) {
       throw new IllegalArgumentException("No existing enchant to replace at slot " + slotIndex);
     }
-    String statKey = deriveStatKey(scroll.itemId());
-    float statVal = rollStatValue(scroll.grade(), scroll.level(), statKey, rng);
-    if (!Float.isFinite(statVal) || statVal <= 0.0f) {
+    float statVal = spec.rollValue(rng);
+    if (!Float.isFinite(statVal) || statVal == 0.0f) {
       throw new IllegalStateException("Rolled invalid enchant stat value: " + statVal);
     }
     int remaining = consumeScroll(conn, characterId, scroll.id(), scroll.stackCount());
     long now = System.currentTimeMillis() / 1000L;
     EnchantEntry entry =
-        new EnchantEntry(target.id(), slotIndex, scroll.itemId(), scroll.itemId(), scroll.grade(),
-            statKey, "PLUS", statVal, 0.0f, now);
+        new EnchantEntry(target.id(), slotIndex, spec.enchantId(), scroll.itemId(), scroll.grade(),
+            spec.statKey(), spec.increaseType(), statVal, spec.relativeRate(), now);
     upsertEnchant(conn, characterId, entry);
-    return new ApplyResult(entry, previous, scroll.id(), remaining);
+    return new ApplyResult(entry, previous, scroll.id(), remaining, target.equipped());
   }
 
-  private static ItemSnap readOwnedItem(Connection conn, long characterId, long inventoryId)
-      throws SQLException {
-    boolean hasExpire = TradeModels.columnExists(conn, "character_inventory", "expire_time");
-    boolean hasTab = TradeModels.columnExists(conn, "character_inventory", "tab");
-    boolean hasItemTab = TradeModels.columnExists(conn, "ItemInfo", "InventoryTab");
-    String sql =
-        "SELECT v.id,v.item_id,v.stack_count,v.equipped,COALESCE(i.EquipInfo_EquipPart,''),"
-            + "COALESCE(i.Grade,'LOW'),CAST(COALESCE(NULLIF(i.ItemLevel,''),'1') AS INTEGER),"
-            + "COALESCE(i.UsableInfo_UseEffect,''),"
-            + (hasExpire ? "COALESCE(v.expire_time,'')," : "'',")
-            + (hasTab ? "COALESCE(v.tab,0)," : "0,")
-            + (hasItemTab ? "COALESCE(i.InventoryTab,'') " : "'' ")
-            + "FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id "
-            + "WHERE v.id=? AND v.character_id=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, inventoryId);
-      ps.setLong(2, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          throw new IllegalArgumentException("Item not owned by character: " + inventoryId);
-        }
-        validateItemState(conn, inventoryId, rs.getString(9), rs.getInt(10), rs.getString(11));
-        return new ItemSnap(
-            rs.getLong(1), rs.getString(2), rs.getInt(3), rs.getInt(4) != 0,
-            rs.getString(5).toUpperCase(Locale.ROOT), rs.getString(6).toUpperCase(Locale.ROOT),
-            Math.max(1, rs.getInt(7)), rs.getString(8).toUpperCase(Locale.ROOT));
-      }
-    }
-  }
-
-  private static void validateItemState(
-      Connection conn, long inventoryId, String expireTime, int tab, String inventoryTab)
-      throws SQLException {
-    if (expireTime != null && !expireTime.isBlank()) {
-      LocalDateTime parsed;
-      try {
-        parsed = FeaturePackets.parseExpire(expireTime);
-      } catch (DateTimeParseException ex) {
-        throw new IllegalArgumentException("Invalid item expiration: " + inventoryId, ex);
-      }
-      if (parsed == null || !parsed.isAfter(LocalDateTime.now())) {
-        throw new IllegalArgumentException("Item has expired: " + inventoryId);
-      }
-    }
-    if (tab < 0 || tab >= InventoryTabIndex.TAB_COUNT) {
-      throw new IllegalArgumentException("Invalid inventory tab: " + tab);
-    }
-    String normTab = inventoryTab == null ? "" : inventoryTab.trim().toUpperCase(Locale.ROOT);
-    if ("QUEST_TAB".equals(normTab) || "PENDING".equals(normTab)) {
-      throw new IllegalArgumentException("Unsupported inventory tab: " + normTab);
-    }
-    if (!normTab.isEmpty() && TradeModels.tableExists(conn, "inventory_tab_map")) {
-      EnchantWireQueries.verifyMappedTab(conn, normTab, tab);
-    }
-  }
-
-  private static void validateCompatibility(ItemSnap target, ItemSnap scroll) {
+  private static void validateCompatibility(
+      EnchantWireQueries.ItemSnap target,
+      EnchantWireQueries.ItemSnap scroll,
+      EnchantSdbResolver.EnchantSpec spec) {
     if (target.stackCount() != 1) {
       throw new IllegalArgumentException("Enchant target must be a single equipment instance");
     }
@@ -243,48 +377,27 @@ public final class EnchantService {
     if (!isAvatarScroll && !isEquipScroll) {
       throw new IllegalArgumentException("Item is not an enchant scroll: " + scroll.itemId());
     }
-    if (isAvatarScroll && !AVATAR_PARTS.contains(target.equipPart())) {
+    String targetPart = EnchantSdbResolver.canonicalPart(target.equipPart());
+    boolean targetIsAvatar =
+        "AVATAR_TAB".equals(target.inventoryTab()) || AVATAR_ONLY_PARTS.contains(targetPart);
+    boolean targetIsEquip =
+        !"AVATAR_TAB".equals(target.inventoryTab()) && EQUIP_PARTS.contains(targetPart);
+    if (isAvatarScroll && !targetIsAvatar) {
       throw new IllegalArgumentException(
           "Avatar enchant scroll incompatible with part: " + target.equipPart());
     }
-    if (isEquipScroll && !EQUIP_PARTS.contains(target.equipPart())) {
+    if (isEquipScroll && !targetIsEquip) {
       throw new IllegalArgumentException(
           "Equipment enchant scroll incompatible with part: " + target.equipPart());
     }
-  }
-
-  private static String deriveStatKey(String scrollItemId) {
-    String lower = scrollItemId.toLowerCase(Locale.ROOT);
-    if (lower.contains("critical") || lower.contains("crit")) {
-      return "CriticalRate";
+    if (spec == null || spec.allowedParts().isEmpty()) {
+      throw new IllegalArgumentException(
+          "Missing valid SDB enchant definition for scroll: " + scroll.itemId());
     }
-    if (lower.contains("armor") || lower.contains("def")) {
-      return "DefensePower";
+    if (!spec.allowedParts().contains(targetPart)) {
+      throw new IllegalArgumentException(
+          "Enchant scroll " + scroll.itemId() + " incompatible with part: " + target.equipPart());
     }
-    if (lower.contains("hp") || lower.contains("vital")) {
-      return "MaxHp";
-    }
-    if (lower.contains("mp")) {
-      return "MaxMp";
-    }
-    if (lower.contains("speed") || lower.contains("haste")) {
-      return "AttackSpeed";
-    }
-    return "AttackPower";
-  }
-
-  private static float rollStatValue(String grade, int itemLevel, String statKey, RandomGenerator rng) {
-    float mult = GRADE_MULT.getOrDefault(grade, 1.0f);
-    float base = 12.0f;
-    float levelFactor = 1.0f + itemLevel * 0.08f;
-    if ("MaxHp".equals(statKey)) {
-      base = 60.0f;
-    } else if ("AttackSpeed".equals(statKey)) {
-      base = 0.02f;
-      levelFactor = 1.0f + itemLevel * 0.005f;
-    }
-    float variance = 0.85f + (rng.nextFloat() * 0.30f);
-    return Math.round(base * mult * levelFactor * variance * 100.0f) / 100.0f;
   }
 
   private static String findExistingEnchantId(Connection conn, long inventoryId, int slotIndex)
@@ -327,7 +440,8 @@ public final class EnchantService {
             + "scroll_item_id=excluded.scroll_item_id,grade=excluded.grade,"
             + "stat_key=excluded.stat_key,increase_type=excluded.increase_type,"
             + "stat_value=excluded.stat_value,relative_rate=excluded.relative_rate,"
-            + "applied_at=excluded.applied_at";
+            + "applied_at=excluded.applied_at"
+            + " WHERE character_item_enchants.market_product_id=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setLong(2, entry.inventoryId());
@@ -348,7 +462,9 @@ public final class EnchantService {
 
   private static boolean deleteOwnedEnchant(Connection conn, long characterId, long inventoryId, int slotIndex)
       throws SQLException {
-    String sql = "DELETE FROM character_item_enchants WHERE character_id=? AND inventory_id=? AND slot_index=?";
+    String sql =
+        "DELETE FROM character_item_enchants "
+            + "WHERE character_id=? AND inventory_id=? AND slot_index=? AND market_product_id=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setLong(2, inventoryId);
@@ -390,15 +506,24 @@ public final class EnchantService {
     bindMarketProductEnchants(conn, ownerId, marketProductId, inventoryId);
   }
 
+  public static int bindMarketProductEnchants(
+      Connection conn, long characterId, long marketProductId, long inventoryId, long escrowedItemUid)
+      throws SQLException {
+    return EnchantWireQueries.bindMarketProductEnchants(
+        conn, characterId, marketProductId, inventoryId, escrowedItemUid);
+  }
+
+  public static Map<Integer, String> loadMarketEnchantIds(Connection conn, long marketProductId)
+      throws SQLException {
+    return EnchantWireQueries.queryMarketEnchantIds(conn, marketProductId);
+  }
+
   public static Map<Integer, String> loadMarketEnchantIds(long marketProductId) {
     Database current = defaultDatabase;
     if (current == null || marketProductId == 0L) {
       return Map.of();
     }
     try (Connection conn = current.open()) {
-      if (!TradeModels.tableExists(conn, "character_item_enchants")) {
-        return Map.of();
-      }
       return EnchantWireQueries.queryMarketEnchantIds(conn, marketProductId);
     } catch (SQLException ex) {
       throw new IllegalStateException(
