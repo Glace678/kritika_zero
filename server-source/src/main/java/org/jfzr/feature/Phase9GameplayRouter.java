@@ -6,6 +6,7 @@
 package org.jfzr.feature;
 
 import java.time.Clock;
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -74,18 +75,21 @@ public final class Phase9GameplayRouter {
       var world =
           clientSession.stageRoom() == null ? null : clientSession.stageRoom().combat().physics();
       long started = System.nanoTime();
-      Packet reply = dispatch(game, inputPacket, world, clientSession.playerSerial(), started);
+      List<Packet> replies =
+          dispatchAll(game, inputPacket, world, clientSession.playerSerial(), started);
       // Disabled by default. Measure decode + business + commit + encode, no identifiers or packet
       // bytes.
       if (SAMPLE) {
         LOG.info("P9_DISPATCH op={} nanos={}", inputPacket.opcode(), System.nanoTime() - started);
       }
 
-      if (reply != null) {
+      for (Packet reply : replies) {
         ctx.sendPacket(clientSession, reply);
-        if (inputPacket.opcode() == 0x5B01 && isSuccessReply(reply)) {
-          refreshCrest(ctx, clientSession, inputPacket, game.who);
-        }
+      }
+      if (!replies.isEmpty()
+          && inputPacket.opcode() == 0x5B01
+          && isSuccessReply(replies.getFirst())) {
+        refreshCrest(ctx, clientSession, inputPacket, game.who);
       }
 
     } catch (IllegalArgumentException
@@ -125,6 +129,13 @@ public final class Phase9GameplayRouter {
   public static Packet dispatch(
       Phase9Endgame game, Packet inputPacket, ServerPhysicsWorld world, int actor, long nanos)
       throws Exception {
+    List<Packet> replies = dispatchAll(game, inputPacket, world, actor, nanos);
+    return replies.isEmpty() ? null : replies.getFirst();
+  }
+
+  public static List<Packet> dispatchAll(
+      Phase9Endgame game, Packet inputPacket, ServerPhysicsWorld world, int actor, long nanos)
+      throws Exception {
     if (game == null || inputPacket == null) {
       throw new IllegalArgumentException("Missing P9 dispatch context");
     }
@@ -136,14 +147,14 @@ public final class Phase9GameplayRouter {
       } catch (IllegalArgumentException | ArithmeticException | P12WaveStateDao.BusinessRejectionException rejected) {
         Phase9Expansion.observe(game, inputPacket.opcode(), false);
         if (inputPacket.opcode() == 0xE6AA) {
-          return null;
+          return List.of();
         }
         // No response exists, including on a refused save.
         throw rejected;
       }
       boolean accepted = isSuccessReply(reply);
       Phase9Expansion.observe(game, inputPacket.opcode(), accepted);
-      return reply;
+      return reply == null ? List.of() : List.of(reply);
     }
     int status = 0, value = 0;
     var handler = new Phase9Expansion(game);
@@ -161,7 +172,7 @@ public final class Phase9GameplayRouter {
       }
     }
     Phase9Expansion.observe(game, inputPacket.opcode(), status == 0);
-    return Phase9Replies.encode(
+    return Phase9Replies.encodeAll(
         game, request, actor, status, value, status == 0 ? handler.data : new Phase9ResponseData());
   }
 

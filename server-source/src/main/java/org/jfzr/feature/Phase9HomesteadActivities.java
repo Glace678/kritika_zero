@@ -510,50 +510,16 @@ final class Phase9HomesteadActivities {
 
   static void explore(Phase9Endgame ctx, int tier, int slot) throws Exception {
     Phase9Endgame.require(tier >= 1 && tier <= 5 && slot >= 0 && slot < 3);
-    long duration = ctx.expeditionSeconds(tier);
     ctx.write(
         connection -> {
-          Phase9Endgame.require(
-              one(connection, "SELECT level FROM game_character WHERE id=?", ctx.who) >= tier * 5);
-          long acct =
-              one(connection, "SELECT account_id FROM game_character WHERE id=?", ctx.who);
-          Phase9Endgame.require(
-              one(
-                      connection,
-                      "SELECT count(*) FROM p4_account_collection WHERE account_id=? AND"
-                          + " category='PET'",
-                      acct)
-                  > slot);
-          Phase9Endgame.require(
-              exec(
-                      connection,
-                      "INSERT OR IGNORE INTO p9_explore VALUES(?,?,?,?)",
-                      ctx.who,
-                      slot,
-                      tier,
-                      Math.addExact(ctx.now(), duration))
-                  == 1);
+          Phase9WirePetGarden.dispatchExplore(connection, ctx, ctx.who, ctx.now(), tier, slot, false);
           return true;
         });
   }
 
   static int returnPet(Phase9Endgame ctx, int slot) throws Exception {
     return ctx.write(
-        connection -> {
-          int tier =
-              (int)
-                  one(
-                      connection,
-                      "SELECT tier FROM p9_explore WHERE owner=? AND slot=? AND ready<=?",
-                      ctx.who,
-                      slot,
-                      ctx.now());
-          Phase9Endgame.require(
-              exec(connection, "DELETE FROM p9_explore WHERE owner=? AND slot=?", ctx.who, slot)
-                  == 1);
-          ctx.credit(connection, "P9_Essence", tier);
-          ctx.gold(connection, 25L * tier);
-          return tier;
-        });
+        connection ->
+            Phase9WirePetGarden.returnSlotOffline(connection, ctx, ctx.who, ctx.now(), slot));
   }
 }
