@@ -163,7 +163,10 @@ public final class TutorialProgressSync {
     if (session.villageEntry()) {
       return new ReturnGate(true, false, "already-in-village");
     }
-    if (!inTutorialStage && character.level() > 1) {
+    if (progress != null
+        && progress.enterCount() > 0
+        && !inTutorialStage
+        && character.level() > 1) {
       return new ReturnGate(true, false, "legacy-non-tutorial");
     }
     return new ReturnGate(false, false, "tutorial-incomplete");

@@ -94,16 +94,23 @@ public final class PhaseDEconomyRegression {
       testEscrowEnchantAndPityPreservation(db);
       testFallbackTradeTradabilityAndEscrowDia();
       testFallbackAuthCooldownLockAndDisconnect();
+      testFallbackTradeStateMachineHardening();
       AuctionExpiryAndPriceRegression.wireStackAndUnifiedLimit();
       testTradeDisconnectAutoCancel(db);
       testTradeConcurrentInviteAntiOverwrite(db);
+      testTradeTargetValidationAndPendingTargetCancel(db);
       testTradeTimeoutAutoSweep(db);
       testFullBagPartialStackTradeRefund(db);
       testFullBagEquipmentRefundToMail(db);
       testRecoveryIsolatesSingleCorruptSession(db);
       testCrossChannelUidCollisionSnapshotRekey();
+      org.jfzr.economy.TradeFullBagMailUidCollisionRegression.runAll();
       testEscrowExtendedMetadataRoundTrip();
       testWalletCapCurrencyRefundFallback();
+      testTradeInstanceBoundGuardAndModifiedBoeSwitch();
+      testEscrowGuardCoverage(db);
+      testMailReturnEscrowRolloverConservation();
+      testOrdinaryMailMultiAssetDiaAndItemLedger();
     }
     testVanillaMailProtocolLoop();
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
@@ -123,8 +130,8 @@ public final class PhaseDEconomyRegression {
     service.putCurrency(2L, tradeId, "DIA", 40L);
     service.putCurrency(2L, tradeId, "GOLD", 125L);
     check(service.listEscrowedCurrency(tradeId).size() == 4, "editing an offer replaces its amount");
-    service.firstConfirm(1L, tradeId);
-    var result = service.secondConfirmAndSettle(2L, tradeId);
+    var confirmed = service.firstConfirm(1L, tradeId, service.getSession(tradeId).version());
+    var result = service.secondConfirmAndSettle(2L, tradeId, confirmed.version());
     check(result.itemsMovedToInitiator() == 1 && result.itemsMovedToPartner() == 1, "both items moved");
     check(result.initiatorGoldAfter() == 4825 && result.partnerGoldAfter() == 5175, "cash balances");
     check(result.initiatorDiaAfter() == 838 && result.partnerDiaAfter() == 1150, "diamond balances");
@@ -303,10 +310,11 @@ public final class PhaseDEconomyRegression {
     svc.putCurrency(1L, tid, "GOLD", 300L);
     svc.putCurrency(1L, tid, "DIA", 200L);
     svc.putCurrency(2L, tid, "GOLD", 100L);
-    s = svc.firstConfirm(1L, tid);
+    s = svc.firstConfirm(1L, tid, svc.getSession(tid).version());
     check("FIRST_CONFIRMED".equals(s.status()), "first confirm");
-    expectFail(() -> svc.secondConfirmAndSettle(1L, tid), "same party double confirm rejected");
-    var res = svc.secondConfirmAndSettle(2L, tid);
+    int confirmedVersion = s.version();
+    expectFail(() -> svc.secondConfirmAndSettle(1L, tid, confirmedVersion), "same party double confirm rejected");
+    var res = svc.secondConfirmAndSettle(2L, tid, confirmedVersion);
     check("COMMITTED".equals(res.status()) && res.itemsMovedToInitiator() == 1
         && res.itemsMovedToPartner() == 1, "settled");
     check(res.diaFee() == 10L && res.initiatorGoldAfter() == 4800L
@@ -365,8 +373,8 @@ public final class PhaseDEconomyRegression {
       svc.putItem(2L, tid, 0, 0, 1, 2001L);
       svc.putCurrencyOffer(1L, tid, 200L, 40L);
       svc.putCurrencyOffer(2L, tid, 50L, 20L);
-      svc.firstConfirm(1L, tid);
-      var res = svc.secondConfirmAndSettle(2L, tid);
+      var confirmed = svc.firstConfirm(1L, tid, svc.getSession(tid).version());
+      var res = svc.secondConfirmAndSettle(2L, tid, confirmed.version());
       check("COMMITTED".equals(res.status()) && res.itemsMovedToInitiator() == 1
           && res.itemsMovedToPartner() == 1, "authorized trade settled");
       check(res.diaFee() == 3L, "authorized trade dia fee=3");
@@ -394,14 +402,15 @@ public final class PhaseDEconomyRegression {
     var s = svc.beginOpenTrade(1L, 2L, "Bob");
     svc.putItem(1L, s.tradeId(), 3, 0, 3, 0L);
     svc.putCurrency(1L, s.tradeId(), "GOLD", 200L);
-    svc.firstConfirm(1L, s.tradeId());
+    var confirmed = svc.firstConfirm(1L, s.tradeId(), svc.getSession(s.tradeId()).version());
     var gate = new CountDownLatch(1);
     var wins = new AtomicInteger();
     var losses = new AtomicInteger();
     try (var pool = Executors.newFixedThreadPool(2)) {
       String tid = s.tradeId();
-      var f1 = pool.submit(() -> raceSettle(svc, tid, gate, wins, losses));
-      var f2 = pool.submit(() -> raceSettle(svc, tid, gate, wins, losses));
+      int confirmedVer = confirmed.version();
+      var f1 = pool.submit(() -> raceSettle(svc, tid, confirmedVer, gate, wins, losses));
+      var f2 = pool.submit(() -> raceSettle(svc, tid, confirmedVer, gate, wins, losses));
       gate.countDown();
       f1.get();
       f2.get();
@@ -425,10 +434,11 @@ public final class PhaseDEconomyRegression {
   }
 
   private static void raceSettle(
-      TradeTransactionService svc, String tid, CountDownLatch gate, AtomicInteger wins, AtomicInteger losses) {
+      TradeTransactionService svc, String tid, int expectedVersion,
+      CountDownLatch gate, AtomicInteger wins, AtomicInteger losses) {
     try {
       gate.await();
-      svc.secondConfirmAndSettle(2L, tid);
+      svc.secondConfirmAndSettle(2L, tid, expectedVersion);
       wins.incrementAndGet();
     } catch (Exception ex) {
       losses.incrementAndGet();
@@ -467,14 +477,14 @@ public final class PhaseDEconomyRegression {
     expectFail(() -> mail.claimDetailed(2L, mailId), "full bag rolls back claim");
     check(scalar(db, "SELECT claimed FROM track2_mail WHERE id=" + mailId) == 0L, "mail still unclaimed");
     check(mailLedgerTxCount(db, 2L, mailId) == 1L, "full-bag rollback keeps only send tx");
-    check(mailEscrowNet(db, 2L, mailId) == 250L, "full-bag rollback keeps escrow open");
+    check(mailEscrowNet(db, 2L, mailId) == 371L, "full-bag rollback keeps gold+dia+item escrow open");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == bobG0, "Bob gold unchanged after rollback");
     check(scalar(db, "SELECT dia FROM game_character WHERE id=2") == bobD0, "Bob dia unchanged after rollback");
     check(mail.getQuartz(2L) == 0L, "Bob quartz unchanged after rollback");
     exec(db, "DELETE FROM character_inventory WHERE character_id=2 AND item_serial=9031");
     var claimed = mail.claimDetailed(2L, mailId);
     check(mailLedgerTxCount(db, 2L, mailId) == 2L, "retry claim records settlement tx");
-    check(mailJournalRowCount(db, 2L, mailId) == 4L, "retry claim completes four journal legs");
+    check(mailJournalRowCount(db, 2L, mailId) == 12L, "retry claim completes 12 gold+dia+item journal legs");
     check(mailEscrowNet(db, 2L, mailId) == 0L, "retry claim zeros escrow balance");
     check(claimed.gold() == bobG0 + 250L && claimed.dia() == bobD0 + 120L
         && claimed.quartz() == 80L, "claimed all currencies");
@@ -643,8 +653,8 @@ public final class PhaseDEconomyRegression {
       var svc = new TradeTransactionService(db);
       String tradeId = setupProbe2Collision(db, svc);
       exec(db, "UPDATE trade_sessions SET offer_updated_ms = 0 WHERE trade_id='" + tradeId + "'");
-      svc.firstConfirm(1L, tradeId);
-      var res = svc.secondConfirmAndSettle(2L, tradeId);
+      var confirmed = svc.firstConfirm(1L, tradeId, svc.getSession(tradeId).version());
+      var res = svc.secondConfirmAndSettle(2L, tradeId, confirmed.version());
       check("COMMITTED".equals(res.status()) && res.itemsMovedToPartner() == 1, "probe2 collision settle committed");
       check(res.initiatorGoldAfter() == 4500L && res.partnerGoldAfter() == 5500L, "probe2 settle gold moved");
       check(scalar(db, "SELECT item_serial_hi FROM character_inventory WHERE character_id=2 AND item_id='Equip_Blade_01'") == 0x50000000L,
@@ -731,15 +741,22 @@ public final class PhaseDEconomyRegression {
     long goldCurrId = mail.sendMail(1L, "Bob", "GoldCurr", "400g+50d+30q", 400L, 50L, 30L, List.of()).mailId();
     long pureItemId = mail.sendMail(1L, "Bob", "PureItem", "0g+1i", 0L, 0L, 0L,
         List.of(new AttachmentSpec(1, 11, 1))).mailId();
-    for (long id : new long[] {pureGoldId, goldItemId, goldCurrId}) {
-      mail.claimDetailed(2L, id);
-      check(mailLedgerTxCount(db, 2L, id) == 2L, "gold mail tx count=2 for " + id);
-      check(mailJournalRowCount(db, 2L, id) == 4L, "gold mail journal rows=4 for " + id);
-      check(mailEscrowNet(db, 2L, id) == 0L, "gold mail escrow zeroed for " + id);
-    }
+    mail.claimDetailed(2L, pureGoldId);
+    check(mailLedgerTxCount(db, 2L, pureGoldId) == 2L, "pure gold mail tx count=2");
+    check(mailJournalRowCount(db, 2L, pureGoldId) == 4L, "pure gold mail journal rows=4");
+    check(mailEscrowNet(db, 2L, pureGoldId) == 0L, "pure gold mail escrow zeroed");
+    mail.claimDetailed(2L, goldItemId);
+    check(mailLedgerTxCount(db, 2L, goldItemId) == 2L, "gold+item mail tx count=2");
+    check(mailJournalRowCount(db, 2L, goldItemId) == 8L, "gold+item mail journal rows=8");
+    check(mailEscrowNet(db, 2L, goldItemId) == 0L, "gold+item mail escrow zeroed");
+    mail.claimDetailed(2L, goldCurrId);
+    check(mailLedgerTxCount(db, 2L, goldCurrId) == 2L, "gold+dia mail tx count=2");
+    check(mailJournalRowCount(db, 2L, goldCurrId) == 8L, "gold+dia mail journal rows=8");
+    check(mailEscrowNet(db, 2L, goldCurrId) == 0L, "gold+dia mail escrow zeroed");
     mail.claimDetailed(2L, pureItemId);
-    check(mailLedgerTxCount(db, 2L, pureItemId) == 0L, "zero-gold mail writes no gold tx");
-    check(mailJournalRowCount(db, 2L, pureItemId) == 0L, "zero-gold mail writes no gold journal");
+    check(mailLedgerTxCount(db, 2L, pureItemId) == 2L, "pure-item mail writes send+claim tx");
+    check(mailJournalRowCount(db, 2L, pureItemId) == 4L, "pure-item mail writes 4 journal legs");
+    check(mailEscrowNet(db, 2L, pureItemId) == 0L, "pure-item mail escrow zeroed");
     testMixedMailLegacyCompatibility(db, mail);
     check(scalar(db, "SELECT sum(gold) FROM game_character WHERE id IN (1,2)") == totalGold0, "gold conserved");
     check(scalar(db, "SELECT sum(dia) FROM game_character WHERE id IN (1,2)") == totalDia0, "dia conserved");
@@ -768,7 +785,7 @@ public final class PhaseDEconomyRegression {
       System.clearProperty("jfzr.ledger.legacyFallback");
     }
     check(mailLedgerTxCount(db, 2L, bookedId) == 2L, "booked mixed mail settles under legacyFallback");
-    check(mailJournalRowCount(db, 2L, bookedId) == 4L, "booked mixed mail has 4 legs under legacyFallback");
+    check(mailJournalRowCount(db, 2L, bookedId) == 12L, "booked mixed mail has 12 legs under legacyFallback");
     check(mailEscrowNet(db, 2L, bookedId) == 0L, "booked mixed mail escrow zeroed under legacyFallback");
   }
 
@@ -856,8 +873,9 @@ public final class PhaseDEconomyRegression {
     trade.putCurrency(1L, settleSession.tradeId(), "GOLD", 50L);
     assertSnapshotHeld(db, uid, "trade settle escrow");
     exec(db, "UPDATE trade_sessions SET offer_updated_ms = 0 WHERE trade_id='" + settleSession.tradeId() + "'");
-    trade.firstConfirm(2L, settleSession.tradeId());
-    trade.secondConfirmAndSettle(1L, settleSession.tradeId());
+    var confirmed = trade.firstConfirm(2L, settleSession.tradeId(),
+        trade.getSession(settleSession.tradeId()).version());
+    trade.secondConfirmAndSettle(1L, settleSession.tradeId(), confirmed.version());
     long aliceInvId = assertEquipmentPreserved(db, uid, 1L, bobReturnedId, "trade settle");
     check(totalGold(db) == goldBeforeTrade, "trade settle gold conserved");
 
@@ -1151,6 +1169,204 @@ public final class PhaseDEconomyRegression {
     }
   }
 
+  @SuppressWarnings("unchecked")
+  private static void testFallbackTradeStateMachineHardening() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-phase-d-fallback-harden-");
+    try (Database db = new Database(dir.resolve("harden.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initSchema(db);
+        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        Session alice = fallbackSession(1, "Alice");
+        Session bob = fallbackSession(2, "Bob");
+        Session carol = fallbackSession(3, "Carol");
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        var pendingField = Class.forName("org.jfzr.feature.TradeEscrowBook")
+            .getDeclaredField("PENDING_BY_TARGET");
+        pendingField.setAccessible(true);
+        Map<String, String> pendingByTarget = (Map<String, String>) pendingField.get(null);
+
+        // 1. Self-trade rejected; invite enters PENDING; concurrent invite does not overwrite; disconnect persists ROLLED_BACK.
+        Map<String, Object> selfBeginOut = new HashMap<>();
+        P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
+            new Packet(P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Alice")), selfBeginOut);
+        check(Integer.valueOf(1).equals(selfBeginOut.get("Result")), "回退发起拒绝自交易");
+        check(P12SocialService.currentTrade(1) == null, "自交易拒绝后不建单");
+
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Dave"));
+        String replacedTradeId = P12SocialService.currentTrade(1).tradeId();
+        check("PENDING".equals(P12SocialService.currentTrade(1).status()), "新建回退交易初始状态为 PENDING");
+
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+        String aliceTradeId = P12SocialService.currentTrade(1).tradeId();
+        check("ROLLED_BACK".equals(dao.loadTradeEscrowState(replacedTradeId)),
+            "发起方重发交易时旧单在 p12_trade_escrow 落库 ROLLED_BACK");
+        check("PENDING".equals(P12SocialService.currentTrade(1).status())
+            && aliceTradeId.equals(pendingByTarget.get("Bob")),
+            "Alice 建单为 PENDING 且占用 PENDING_BY_TARGET");
+
+        Map<String, Object> carolBeginOut = new HashMap<>();
+        P12SocialService.handleWave3(dao, 3, carol, "TradeSystem",
+            new Packet(P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob")), carolBeginOut);
+        check(Integer.valueOf(1).equals(carolBeginOut.get("Result")), "Carol 并发邀请 Bob 被拒绝");
+        check(aliceTradeId.equals(pendingByTarget.get("Bob")) && P12SocialService.currentTrade(3) == null,
+            "Carol 并发邀请未覆盖 Alice 的 PENDING_BY_TARGET");
+
+        P12SocialService.onCharacterDisconnect(db, 1L);
+        check(P12SocialService.currentTrade(1) == null && pendingByTarget.get("Bob") == null,
+            "断线清空内存交易与 PENDING_BY_TARGET");
+        check("ROLLED_BACK".equals(dao.loadTradeEscrowState(aliceTradeId)),
+            "断线清理同步将 p12_trade_escrow 落库为 ROLLED_BACK");
+
+        // 2. No solo trade fabrication; PENDING rejects putGold/confirm; ESCROW ignores ANSWER; strict=false forbids solo confirm.
+        check(dispatchResult(db, carol, P12SocialService.OP_TRADE_PUT_GOLD, u32s(50, 0)) == 1
+            && P12SocialService.currentTrade(3) == null,
+            "无活跃会话直接放币返回 Result=1 且不凭空构造单人交易");
+        check(dispatchResult(db, carol, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]) == 1
+            && P12SocialService.currentTrade(3) == null,
+            "无活跃会话直接一确返回 Result=1 且不凭空构造单人交易");
+
+        check(dispatchResult(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob")) == 0,
+            "Alice 再次发起向 Bob 的邀请");
+        String pendingTid = P12SocialService.currentTrade(1).tradeId();
+        check(dispatchResult(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(10, 0)) == 1
+            && "PENDING".equals(P12SocialService.currentTrade(1).status()),
+            "PENDING 未应答前拒绝放币");
+        check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]) == 1
+            && "PENDING".equals(P12SocialService.currentTrade(1).status()),
+            "PENDING 未应答前拒绝一确");
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        check("PENDING".equals(P12SocialService.currentTrade(1).status()),
+            "无被邀方绑定时发起方自应答不会打开交易");
+
+        // Non-strict mode (strict=false) must reject solo first confirm when partnerId == 0.
+        Class<?> settlementsClass = Class.forName("org.jfzr.feature.TradeSettlements");
+        Method confirmOrCancel = settlementsClass.getDeclaredMethod("handleTradeConfirmOrCancel",
+            P12WaveStateDao.class, String.class, String.class, int.class, int.class, boolean.class, Map.class);
+        confirmOrCancel.setAccessible(true);
+        Map<String, Object> nonStrictSoloFirst = new HashMap<>();
+        confirmOrCancel.invoke(null, dao, "Alice", pendingTid,
+            P12SocialService.OP_TRADE_FIRST_CONFIRM, 1, false, nonStrictSoloFirst);
+        check(Integer.valueOf(1).equals(nonStrictSoloFirst.get("Result"))
+            && "PENDING".equals(P12SocialService.currentTrade(1).status()),
+            "非严格模式 partnerId=0 时拒绝单人一确");
+
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        check("OPEN".equals(P12SocialService.currentTrade(1).status()), "Bob 应答后状态转为 OPEN");
+        check(dispatchResult(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(100, 0)) == 0
+            && "ESCROW".equals(P12SocialService.currentTrade(1).status()),
+            "Alice 放币后状态转为 ESCROW");
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        check("ESCROW".equals(P12SocialService.currentTrade(1).status()),
+            "ESCROW 状态收到 OP_TRADE_ANSWER(0) 不会回退为 OPEN");
+
+        // Non-strict mode (strict=false) must reject same-party second confirm and LOCKED re-begin.
+        System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
+        try {
+          check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]) == 0
+              && "LOCKED".equals(P12SocialService.currentTrade(1).status()),
+              "Alice 完成一确进入 LOCKED");
+        } finally {
+          System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+        }
+        Map<String, Object> lockedRebeginOut = new HashMap<>();
+        P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
+            new Packet(P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Carol")), lockedRebeginOut);
+        check(Integer.valueOf(1).equals(lockedRebeginOut.get("Result"))
+            && "LOCKED".equals(P12SocialService.currentTrade(1).status()),
+            "LOCKED 状态下重发 OP_TRADE_BEGIN 被拒绝且原会话保持 LOCKED");
+        Map<String, Object> nonStrictSoloSecond = new HashMap<>();
+        confirmOrCancel.invoke(null, dao, "Alice", pendingTid,
+            P12SocialService.OP_TRADE_SECOND_CONFIRM, 1, false, nonStrictSoloSecond);
+        check(Integer.valueOf(1).equals(nonStrictSoloSecond.get("Result"))
+            && "LOCKED".equals(P12SocialService.currentTrade(1).status())
+            && "LOCKED".equals(dao.loadTradeEscrowState(pendingTid)),
+            "非严格模式同一人发二确被拒绝且不写 COMMITTED");
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_CANCEL, new byte[0]);
+        check(P12SocialService.currentTrade(1) == null, "清理测试会话完成");
+
+        // 3. Cooldown atomicity under concurrent handleTradePutGold and handleFirstConfirm.
+        Class<?> editsClass = Class.forName("org.jfzr.feature.TradeOfferEdits");
+        Method putGoldMethod = editsClass.getDeclaredMethod("handleTradePutGold",
+            P12WaveStateDao.class, int.class, String.class, byte[].class, Map.class);
+        putGoldMethod.setAccessible(true);
+        var pool = Executors.newFixedThreadPool(2);
+        System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "5000");
+        try {
+          for (int round = 0; round < 30; round++) {
+            dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+            dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+            String raceTid = P12SocialService.currentTrade(1).tradeId();
+            long targetGold = 200L + round;
+            byte[] goldBody = u32s((int) targetGold, 0);
+            CountDownLatch ready = new CountDownLatch(2);
+            CountDownLatch go = new CountDownLatch(1);
+            var fPut = pool.submit(() -> {
+              ready.countDown();
+              go.await();
+              putGoldMethod.invoke(null, dao, 1, raceTid, goldBody, new HashMap<>());
+              return null;
+            });
+            var fConfirm = pool.submit(() -> {
+              ready.countDown();
+              go.await();
+              Map<String, Object> out = new HashMap<>();
+              confirmOrCancel.invoke(null, dao, "Alice", raceTid,
+                  P12SocialService.OP_TRADE_FIRST_CONFIRM, 1, true, out);
+              return out;
+            });
+            ready.await();
+            go.countDown();
+            fPut.get();
+            Map<String, Object> confirmOut = fConfirm.get();
+            var cur = P12SocialService.currentTrade(1);
+            if ("LOCKED".equals(cur.status())) {
+              check(cur.gold() == 0L,
+                  "并发锁单仅允许发生在 putGold 改价之前，禁止改价后冷却时间戳未写入间隙锁单");
+            } else {
+              check(Integer.valueOf(1).equals(confirmOut.get("Result")),
+                  "并发改价后一确必须被冷却窗口拒绝");
+            }
+            dispatchFallback(db, alice, P12SocialService.OP_TRADE_CANCEL, new byte[0]);
+          }
+        } finally {
+          System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+          pool.shutdownNow();
+        }
+
+        // 4. Bilateral diamond tax echo matches StockTradeSettlement (diaA=200, diaB=40 -> DiaFee=12, DiaToGive=228).
+        long dA0 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+        long dB0 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        check(dispatchResult(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(0, 200)) == 0,
+            "Alice 放入 200 钻石");
+        check(dispatchResult(db, bob, P12SocialService.OP_TRADE_PUT_GOLD, u32s(0, 40)) == 0,
+            "Bob 放入 40 钻石");
+        System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
+        try {
+          check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]) == 0,
+              "双边放钻后 Alice 一确成功");
+        } finally {
+          System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+        }
+        Map<String, Object> commitReply = dispatchFallback(
+            db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]);
+        check(((Number) commitReply.get("Result")).intValue() == 0, "双边放钻二确结算成功");
+        check(((Number) commitReply.get("DiaFee")).intValue() == 12,
+            "双边放钻回显 DiaFee == 12 (200/20 + 40/20)");
+        check(((Number) commitReply.get("DiaToGive")).intValue() == 228,
+            "双边放钻回显 DiaToGive == 228 (240 - 12)");
+        long dA1 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+        long dB1 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+        check(dA1 == dA0 - 200L + 38L && dB1 == dB0 - 40L + 190L
+            && (dA0 + dB0) - (dA1 + dB1) == 12L,
+            "回显 DiaFee 与 StockTradeSettlement 数据库实际双边扣税完全一致");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
   private static void testLegacyEscrowSchemaMigration(Path dir) throws Exception {
     try (Database legacy = new Database(dir.resolve("legacy-escrow.db").toString(), SoloBalance.VANILLA)) {
       exec(legacy, "CREATE TABLE p12_trade_escrow (trade_id TEXT PRIMARY KEY, initiator_id INTEGER NOT NULL,"
@@ -1302,8 +1518,61 @@ public final class PhaseDEconomyRegression {
     svc.cancelTrade(2L, opened.tradeId());
   }
 
+  private static void testTradeTargetValidationAndPendingTargetCancel(Database db) throws Exception {
+    exec(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level,delete_at) "
+        + "VALUES (29,'SoftDeletedChar',5000,1000,60,'2026-01-01')");
+    var svc = new TradeTransactionService(db);
+
+    expectIllegalArg(() -> svc.beginTrade(1L, "Alice"), "self trade rejected");
+    expectIllegalArg(() -> svc.beginTrade(1L, "NoSuchPlayer_999"), "ghost target rejected");
+    expectIllegalArg(() -> svc.beginTrade(1L, "SoftDeletedChar"), "soft-deleted target rejected");
+    check(scalar(db, "SELECT count(*) FROM trade_sessions WHERE initiator_id=1 AND status='PENDING'") == 0L,
+        "invalid beginTrade writes no pending session");
+
+    var pending = svc.beginTrade(1L, "Bob");
+    String tid = pending.tradeId();
+    check("PENDING".equals(pending.status()) && "Bob".equals(pending.targetName()),
+        "valid invite to active target Bob created");
+
+    // Invited target cannot mutate escrow or confirm before accepting.
+    expectIllegalArg(() -> svc.putItem(2L, tid, 0, 0, 1, 2001L), "pending target putItem rejected");
+    expectIllegalArg(() -> svc.putCurrency(2L, tid, "GOLD", 10L), "pending target putCurrency rejected");
+    expectIllegalArg(() -> svc.putCurrencyOffer(2L, tid, 10L, 0L), "pending target putCurrencyOffer rejected");
+    expectIllegalArg(() -> svc.firstConfirm(2L, tid), "pending target firstConfirm rejected");
+
+    // Unrelated third-party Carol cannot cancel Bob's pending invite.
+    expectIllegalArg(() -> svc.cancelTrade(3L, tid), "third-party cancel of pending invite rejected");
+    check("PENDING".equals(svc.getSession(tid).status()), "pending invite unchanged after third-party cancel");
+
+    // Invited target Bob cancels PENDING invite and immediately unblocks Carol.
+    var cancelled = svc.cancelTrade(2L, tid);
+    check("ROLLED_BACK".equals(cancelled.status()), "pending target cancel rolls back session");
+    var carolInvite = svc.beginTrade(3L, "Bob");
+    check("PENDING".equals(carolInvite.status()) && carolInvite.initiatorId() == 3L,
+        "third-party Carol immediately unblocked after Bob cancels pending invite");
+
+    // Invited target disconnect clears pending invite and unblocks subsequent invites.
+    P12SocialService.onCharacterDisconnect(db, 2L);
+    check("ROLLED_BACK".equals(svc.getSession(carolInvite.tradeId()).status()),
+        "pending target disconnect rolls back pending invite");
+    var aliceRetry = svc.beginTrade(1L, "Bob");
+    check("PENDING".equals(aliceRetry.status()), "target unblocked after pending target disconnect");
+    svc.cancelTrade(2L, aliceRetry.tradeId());
+  }
+
+  private static void expectIllegalArg(ThrowingRunnable action, String label) throws Exception {
+    try {
+      action.run();
+    } catch (IllegalArgumentException expected) {
+      checks++;
+      return;
+    }
+    throw new AssertionError("Expected IllegalArgumentException: " + label);
+  }
+
   private static void testTradeTimeoutAutoSweep(Database db) throws Exception {
-    exec(db, "INSERT INTO game_character(id,name,gold,dia,level) VALUES (4,'Dave',5000,1000,60)");
+    exec(db, "INSERT INTO game_character(id,name,gold,dia,level) VALUES "
+        + "(4,'Dave',5000,1000,60),(5,'Eve',5000,1000,60)");
     var svc = new TradeTransactionService(db);
     AssetTotals initial = snapshotAssets(db);
     long now = Instant.now().getEpochSecond();
@@ -1852,8 +2121,8 @@ public final class PhaseDEconomyRegression {
           + ",'Equip_Blade_01',10,'010101','RARE',100.0,60,1,0,NULL,0,0,500,0,0,0,500,1000,99999,'ACTIVE')");
       exec(db, "INSERT INTO economy_escrow_pity(item_uid,old_misses,ledger_level,ledger_misses) "
           + "VALUES(" + (seqBase + 2L) + ",1,1,1)");
-      trade.firstConfirm(1L, t1.tradeId());
-      trade.secondConfirmAndSettle(2L, t1.tradeId());
+      var confirmed1 = trade.firstConfirm(1L, t1.tradeId(), trade.getSession(t1.tradeId()).version());
+      trade.secondConfirmAndSettle(2L, t1.tradeId(), confirmed1.version());
       long newUid1 = assertRekeyedEquipIntact(db, 2L, uid1, 3L, "CAROL_T1", "trade commit collision");
       check(newUid1 == seqBase + 3L, "reallocation skipped held mail/auction/snapshot UIDs");
       exec(db, "DELETE FROM economy_escrow_pity WHERE item_uid=" + (seqBase + 2L));
@@ -2183,8 +2452,9 @@ public final class PhaseDEconomyRegression {
       var settleSess = trade.beginOpenTrade(1L, 2L, "Bob");
       trade.putItem(1L, settleSess.tradeId(), 0, slot1, 1, tradeUid);
       assertExtendedSnapshotHeld(db, tradeUid, tradeRow1, "trade settle escrow");
-      trade.firstConfirm(1L, settleSess.tradeId());
-      trade.secondConfirmAndSettle(2L, settleSess.tradeId());
+      var confirmedSettle = trade.firstConfirm(1L, settleSess.tradeId(),
+          trade.getSession(settleSess.tradeId()).version());
+      trade.secondConfirmAndSettle(2L, settleSess.tradeId(), confirmedSettle.version());
       assertExtendedMetadataRestored(db, tradeUid, 2L, tradeRow1, "trade settle");
 
       // 2. Ordinary mail: send & claim (Alice -> Bob).
@@ -2193,7 +2463,7 @@ public final class PhaseDEconomyRegression {
       int mailSlot = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE id=" + mailRow0);
       var mail = new MailService(db);
       var sent = mail.sendMail(
-          1L, "Bob", "ExtMeta", "All 6 tables", 0L, 0L, 0L,
+          1L, "Bob", "ExtMeta", "All 7 tables", 0L, 0L, 0L,
           List.of(new AttachmentSpec(0, mailSlot, 1)));
       assertExtendedSnapshotHeld(db, mailUid, mailRow0, "mail escrow");
       mail.claimDetailed(2L, sent.mailId());
@@ -2253,6 +2523,11 @@ public final class PhaseDEconomyRegression {
           + "increase_steps INTEGER NOT NULL DEFAULT 0, override_count INTEGER NOT NULL DEFAULT 0,"
           + "block_expiration_ms INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,"
           + "PRIMARY KEY(character_id,instance_id))");
+      st.execute("CREATE TABLE IF NOT EXISTS p12_dice_reforge_state("
+          + "character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL,"
+          + "option_slot INTEGER NOT NULL, event_option_id TEXT NOT NULL,"
+          + "reforge_count INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL,"
+          + "PRIMARY KEY(character_id,instance_id,option_slot))");
     }
   }
 
@@ -2280,6 +2555,10 @@ public final class PhaseDEconomyRegression {
     exec(db, "INSERT INTO p12_base_status_state(character_id,instance_id,base_status_id,"
         + "current_value,increase_steps,override_count,block_expiration_ms,updated_at) "
         + "VALUES(" + ownerId + "," + rowId + ",'BASE_ATK_TIER1',210.75,4,2,1700099999000,1700001005)");
+    exec(db, "INSERT INTO p12_dice_reforge_state(character_id,instance_id,option_slot,"
+        + "event_option_id,reforge_count,updated_at) VALUES"
+        + "(" + ownerId + "," + rowId + ",0,'EVT_OPT_CRIT_DMG',3,1700001006),"
+        + "(" + ownerId + "," + rowId + ",1,'EVT_OPT_ATK_SPEED',5,1700001007)");
     return rowId;
   }
 
@@ -2299,6 +2578,8 @@ public final class PhaseDEconomyRegression {
         phase + ": star engrave pieces snapshot held");
     check(scalar(db, "SELECT count(*) FROM economy_escrow_base_status WHERE item_uid=" + uid) == 1L,
         phase + ": base status snapshot held");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_dice_reforge WHERE item_uid=" + uid) == 2L,
+        phase + ": dice reforge snapshot held");
     assertZeroSourceRowsForId(db, oldRowId, phase);
   }
 
@@ -2335,6 +2616,11 @@ public final class PhaseDEconomyRegression {
         + " AND current_value=210.75 AND increase_steps=4 AND override_count=2"
         + " AND block_expiration_ms=1700099999000 AND updated_at=1700001005") == 1L,
         phase + ": p12_base_status_state restored");
+    check(scalar(db, "SELECT count(*) FROM p12_dice_reforge_state WHERE character_id=" + ownerId
+        + " AND instance_id=" + newRowId
+        + " AND ((option_slot=0 AND event_option_id='EVT_OPT_CRIT_DMG' AND reforge_count=3 AND updated_at=1700001006)"
+        + " OR (option_slot=1 AND event_option_id='EVT_OPT_ATK_SPEED' AND reforge_count=5 AND updated_at=1700001007))") == 2L,
+        phase + ": p12_dice_reforge_state restored");
     assertZeroSourceRowsForId(db, oldRowId, phase);
     assertZeroExtendedSnapshots(db, uid, phase);
     return newRowId;
@@ -2354,6 +2640,8 @@ public final class PhaseDEconomyRegression {
         phase + ": zero old p12_item_star_engrave_pieces rows");
     check(scalar(db, "SELECT count(*) FROM p12_base_status_state WHERE instance_id=" + rowId) == 0L,
         phase + ": zero old p12_base_status_state rows");
+    check(scalar(db, "SELECT count(*) FROM p12_dice_reforge_state WHERE instance_id=" + rowId) == 0L,
+        phase + ": zero old p12_dice_reforge_state rows");
   }
 
   private static void assertZeroExtendedSnapshots(Database db, long uid, String phase)
@@ -2370,6 +2658,8 @@ public final class PhaseDEconomyRegression {
         phase + ": star engrave pieces snapshot cleared");
     check(scalar(db, "SELECT count(*) FROM economy_escrow_base_status WHERE item_uid=" + uid) == 0L,
         phase + ": base status snapshot cleared");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_dice_reforge WHERE item_uid=" + uid) == 0L,
+        phase + ": dice reforge snapshot cleared");
   }
 
   private static void testExtendedMetadataGuardrails(Database db, MailService mail)
@@ -2385,11 +2675,28 @@ public final class PhaseDEconomyRegression {
     check(scalar(db, "SELECT count(*) FROM p3_dye WHERE instance=" + rowId) == 2L,
         "snapshot collision rollback preserves p3_dye");
 
-    // B. Mismatched character_id in P12 table must reject capture instead of silently skipping.
+    // B. Mismatched character_id in P12 tables must reject capture instead of silently skipping.
     exec(db, "UPDATE p12_item_jewel_sockets SET character_id=2 WHERE item_row_id=" + rowId);
     expectFail(() -> Phase9Auction.listItem(db, 1L, 0, slot, 1, 500L, 0L, 1, 4010L),
         "mismatched P12 owner rejected on capture");
     exec(db, "UPDATE p12_item_jewel_sockets SET character_id=1 WHERE item_row_id=" + rowId);
+
+    var trade = new TradeTransactionService(db, java.time.Clock.systemUTC(), 0L);
+    var badOwnerSess = trade.beginOpenTrade(1L, 2L, "Bob");
+    exec(db, "UPDATE p12_dice_reforge_state SET character_id=2 WHERE instance_id=" + rowId + " AND option_slot=1");
+    boolean rejectedDiceOwner = false;
+    try {
+      trade.putItem(1L, badOwnerSess.tradeId(), 0, slot, 1, uid);
+    } catch (IllegalStateException expected) {
+      rejectedDiceOwner = true;
+    }
+    check(rejectedDiceOwner, "mismatched p12_dice_reforge_state owner throws IllegalStateException on trade escrow");
+    check(scalar(db, "SELECT count(*) FROM character_inventory WHERE id=" + rowId) == 1L,
+        "mismatched dice reforge owner rollback keeps item in inventory");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_dice_reforge WHERE item_uid=" + uid) == 0L,
+        "mismatched dice reforge owner rollback leaves zero snapshot rows");
+    exec(db, "UPDATE p12_dice_reforge_state SET character_id=1 WHERE instance_id=" + rowId + " AND option_slot=1");
+    trade.cancelTrade(1L, badOwnerSess.tradeId());
 
     // C. Missing target source table on restore must fail and keep snapshot intact.
     var sent = mail.sendMail(
@@ -2400,6 +2707,8 @@ public final class PhaseDEconomyRegression {
         "missing target table rejects restore without dropping snapshot");
     check(scalar(db, "SELECT count(*) FROM economy_escrow_base_status WHERE item_uid=" + uid) == 1L,
         "failed restore preserves economy_escrow_base_status snapshot");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_dice_reforge WHERE item_uid=" + uid) == 2L,
+        "failed restore preserves economy_escrow_dice_reforge snapshot");
     createExtendedMetadataTables(db);
     mail.claimDetailed(2L, sent.mailId());
     assertExtendedMetadataRestored(db, uid, 2L, rowId, "recovered after table recreated");
@@ -2467,6 +2776,9 @@ public final class PhaseDEconomyRegression {
 
   private static void testUnclaimedMailCascadeProtectionAndReturnLiquidation(Database db)
       throws Exception {
+    try (Connection conn = db.open()) {
+      EnchantService.ensureSchema(conn);
+    }
     exec(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) VALUES "
         + "(25,'Sender25',10000,500,60),(26,'Recip26',2000,100,60)");
     var mail = new MailService(db);
@@ -2496,16 +2808,21 @@ public final class PhaseDEconomyRegression {
     check(scalar(db, "SELECT count(*) FROM economy_escrow_enchants WHERE item_uid=" + uid) == 1L,
         "escrow enchant snapshot intact after blocked delete");
 
-    // Explicit liquidation returns assets to sender, zeroes escrow:mail ledger, and allows delete.
+    // Explicit liquidation returns assets to sender, rolls over escrow:mail ledger, and allows delete.
+    long orphanBefore = tableExists(db, "economy_system_account")
+        ? scalar(db, "SELECT coalesce(sum(balance),0) FROM economy_system_account WHERE account='system:orphan_escrow' AND asset='GOLD'")
+        : 0L;
     int liquidated = TradeModels.runImmediate(
         db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 26L));
     check(liquidated == 1, "liquidated 1 unclaimed mail for Recip26");
     String escrowAcct = "escrow:mail:26:" + sent.mailId();
-    long escrowNet = scalar(db,
-        "SELECT coalesce(sum(CASE WHEN sink_account='" + escrowAcct + "' AND side=1 THEN delta_amount "
-            + "WHEN source_account='" + escrowAcct + "' AND side=-1 THEN delta_amount ELSE 0 END),0) "
-            + "FROM economy_double_entry_journal");
-    check(escrowNet == 0L, "escrow:mail ledger balance netted to zero after liquidation");
+    check(ledgerAccountNet(db, escrowAcct) == 0L,
+        "escrow:mail ledger balance netted to zero after liquidation");
+    long orphanAfter = tableExists(db, "economy_system_account")
+        ? scalar(db, "SELECT coalesce(sum(balance),0) FROM economy_system_account WHERE account='system:orphan_escrow' AND asset='GOLD'")
+        : 0L;
+    check(orphanAfter - orphanBefore == 0L,
+        "returned mail liquidation must not forfeit to system:orphan_escrow");
 
     exec(db, "DELETE FROM game_character WHERE id=26");
     check(scalar(db, "SELECT count(*) FROM game_character WHERE id=26") == 0L,
@@ -2516,9 +2833,17 @@ public final class PhaseDEconomyRegression {
         && returned.getFirst().dia() == 50L && returned.getFirst().quartz() == 25L
         && returned.getFirst().attachments().size() == 1,
         "sender received returned mail with gold, dia, quartz, and attachment");
-    mail.claimDetailed(25L, returned.getFirst().message().id());
+    long returnMailId = returned.getFirst().message().id();
+    String returnEscrowAcct = "escrow:mail:25:" + returnMailId;
+    check(ledgerAccountNet(db, returnEscrowAcct) == 1500L,
+        "return mail escrow holds 1500 gold prior to claim");
+    mail.claimDetailed(25L, returnMailId);
     check(gold(db, 25L) == 10000L && scalar(db, "SELECT dia FROM game_character WHERE id=25") == 500L
         && mail.getQuartz(25L) == 80L, "sender recovered all currencies");
+    check(ledgerAccountNet(db, returnEscrowAcct) == 0L,
+        "return mail escrow netted to zero after claim");
+    check(ledgerAccountNet(db, "character:25") == 0L,
+        "sender ledger net conserved at zero after claim");
     long restoredInvId = scalar(db, "SELECT id FROM character_inventory WHERE character_id=25 AND item_serial=" + uid);
     check(scalar(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=" + restoredInvId
         + " AND enchant_id='ENCH_DEL_1'") == 1L, "sender recovered enchant metadata");
@@ -2577,6 +2902,59 @@ public final class PhaseDEconomyRegression {
       check(!EscrowGuard.hasActiveEscrow(conn, 27L), "EscrowGuard clears after trade cancel");
     }
 
+    // 3b. PENDING trade invitee detection (partner_id=0, matched by target_name)
+    var pendingSession = tradeSvc.beginTrade(27L, "Guard28");
+    try (Connection conn = db.open()) {
+      check(EscrowGuard.hasActiveEscrow(conn, 27L)
+          && EscrowGuard.listActiveEscrowSources(conn, 27L).contains("trade_sessions"),
+          "EscrowGuard detects PENDING trade initiator");
+      check(EscrowGuard.hasActiveEscrow(conn, 28L)
+          && EscrowGuard.listActiveEscrowSources(conn, 28L).contains("trade_sessions"),
+          "EscrowGuard detects PENDING trade invitee");
+    }
+    tradeSvc.cancelTrade(27L, pendingSession.tradeId());
+    try (Connection conn = db.open()) {
+      check(!EscrowGuard.hasActiveEscrow(conn, 27L)
+          && EscrowGuard.listActiveEscrowSources(conn, 27L).isEmpty(),
+          "EscrowGuard clears initiator after PENDING trade cancel");
+      check(!EscrowGuard.hasActiveEscrow(conn, 28L)
+          && EscrowGuard.listActiveEscrowSources(conn, 28L).isEmpty(),
+          "EscrowGuard clears invitee after PENDING trade cancel");
+    }
+
+    // 3c. Orphaned HELD record in trade_escrow_items under terminal ROLLED_BACK session
+    exec(db, "INSERT INTO trade_escrow_items(trade_id,owner_id,item_uid,origin_uid,item_id,"
+        + "item_row_id,grade,durability,stack_count,enhance_level,tab,origin_slot,state) VALUES('"
+        + pendingSession.tradeId() + "',27,27999,27999,'Equip_Blade_01',10,'RARE',95.0,1,0,0,0,'HELD')");
+    try (Connection conn = db.open()) {
+      var sources = EscrowGuard.listActiveEscrowSources(conn, 27L);
+      check(EscrowGuard.hasActiveEscrow(conn, 27L) && sources.contains("trade_escrow_items"),
+          "EscrowGuard detects orphaned HELD trade_escrow_items");
+    }
+    exec(db, "UPDATE trade_escrow_items SET state='RETURNED' WHERE trade_id='"
+        + pendingSession.tradeId() + "' AND owner_id=27");
+    try (Connection conn = db.open()) {
+      check(!EscrowGuard.hasActiveEscrow(conn, 27L)
+          && EscrowGuard.listActiveEscrowSources(conn, 27L).isEmpty(),
+          "EscrowGuard clears after trade_escrow_items marked RETURNED");
+    }
+
+    // 3d. Orphaned HELD record in trade_escrow_currency under terminal ROLLED_BACK session
+    exec(db, "INSERT INTO trade_escrow_currency(trade_id,owner_id,asset,amount,state) VALUES('"
+        + pendingSession.tradeId() + "',27,'GOLD',250,'HELD')");
+    try (Connection conn = db.open()) {
+      var sources = EscrowGuard.listActiveEscrowSources(conn, 27L);
+      check(EscrowGuard.hasActiveEscrow(conn, 27L) && sources.contains("trade_escrow_currency"),
+          "EscrowGuard detects orphaned HELD trade_escrow_currency");
+    }
+    exec(db, "UPDATE trade_escrow_currency SET state='RETURNED' WHERE trade_id='"
+        + pendingSession.tradeId() + "' AND owner_id=27");
+    try (Connection conn = db.open()) {
+      check(!EscrowGuard.hasActiveEscrow(conn, 27L)
+          && EscrowGuard.listActiveEscrowSources(conn, 27L).isEmpty(),
+          "EscrowGuard clears after trade_escrow_currency marked RETURNED");
+    }
+
     // 4. Unclaimed asset mail
     var mailSvc = new MailService(db);
     mailSvc.sendMail(28L, "Guard27", "GuardMail", "gold", 100L, 0L, 0L, List.of());
@@ -2591,9 +2969,391 @@ public final class PhaseDEconomyRegression {
     }
   }
 
+  private static void testOrdinaryMailMultiAssetDiaAndItemLedger() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-mail-dia-item-ledger-");
+    try (Database db = new Database(dir.resolve("mail-ledger.db").toString(), SoloBalance.VANILLA)) {
+      initSchema(db);
+      var mail = new MailService(db);
+      exec(db, "DELETE FROM character_inventory");
+      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) VALUES "
+          + "(1,1,0,51001,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,7,'CRIT+5'),"
+          + "(1,2,1,51002,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,5,'ATK+5'),"
+          + "(1,3,2,51003,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,6,'STR+5'),"
+          + "(1,4,0,51004,0,'Consume_Potion_01',12,'MIDDLE',0.0,3,0,1,0,NULL),"
+          + "(3,1,0,51005,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,4,'AGI+5'),"
+          + "(1,5,3,51006,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,2,NULL)");
+
+      // Scenario A: pure DIA (500) + 1 enhanced item send & claim (gold=0)
+      var sentA = mail.sendMail(1L, "Bob", "PureDiaEquip", "500 dia + blade", 0L, 500L, 0L,
+          List.of(new AttachmentSpec(0, 0, 1)));
+      String escrowA = "escrow:mail:2:" + sentA.mailId();
+      check(accountAssetNet(db, escrowA, "DIA") == 500L, "Scenario A send escrows 500 DIA");
+      check(accountAssetNet(db, escrowA, "ITEM:Equip_Blade_01") == 1L, "Scenario A send escrows 1 blade");
+      mail.claimDetailed(2L, sentA.mailId());
+      check(accountAssetNet(db, "character:1", "DIA") == -500L, "Scenario A sender DIA net=-500");
+      check(accountAssetNet(db, "character:2", "DIA") == 500L, "Scenario A recipient DIA net=+500");
+      check(accountAssetNet(db, "character:1", "ITEM:Equip_Blade_01") == -1L, "Scenario A sender item net=-1");
+      check(accountAssetNet(db, "character:2", "ITEM:Equip_Blade_01") == 1L, "Scenario A recipient item net=+1");
+      check(accountAssetNet(db, escrowA, "DIA") == 0L, "Scenario A escrow DIA zeroed");
+      check(accountAssetNet(db, escrowA, "ITEM:Equip_Blade_01") == 0L, "Scenario A escrow item zeroed");
+
+      // Scenario A2: UID collision reallocation during claim still zeroes original escrowed UID
+      var sentA2 = mail.sendMail(1L, "Bob", "CollideEquip", "100 dia + colliding blade", 0L, 100L, 0L,
+          List.of(new AttachmentSpec(0, 1, 1)));
+      String escrowA2 = "escrow:mail:2:" + sentA2.mailId();
+      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) VALUES "
+          + "(3,99,5,51002,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
+      mail.claimDetailed(2L, sentA2.mailId());
+      check(accountAssetNet(db, escrowA2, "DIA") == 0L, "Scenario A2 escrow DIA zeroed");
+      check(accountAssetNet(db, escrowA2, "ITEM:Equip_Blade_01") == 0L, "Scenario A2 escrow item zeroed after UID reallocation");
+      check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=2 AND item_id='Equip_Blade_01'") == 2L,
+          "Scenario A2 Bob holds both claimed blades");
+
+      // Scenario B: mixed GOLD + DIA + 2 items return liquidation and sender claim
+      long orphanGoldBeforeB = accountAssetNet(db, "system:orphan_escrow", "GOLD");
+      long orphanDiaBeforeB = accountAssetNet(db, "system:orphan_escrow", "DIA");
+      long orphanBladeBeforeB = accountAssetNet(db, "system:orphan_escrow", "ITEM:Equip_Blade_01");
+      long orphanPotionBeforeB = accountAssetNet(db, "system:orphan_escrow", "ITEM:Consume_Potion_01");
+      var sentB = mail.sendMail(1L, "Bob", "MixedReturn", "gold+dia+2items", 300L, 200L, 0L,
+          List.of(new AttachmentSpec(0, 2, 1), new AttachmentSpec(1, 0, 3)));
+      String escrowBOrig = "escrow:mail:2:" + sentB.mailId();
+      int liquidatedB = TradeModels.runImmediate(
+          db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 2L));
+      check(liquidatedB == 1, "Scenario B liquidated 1 unclaimed mail");
+      var returnedB = mail.listDetailed(1L);
+      check(returnedB.size() == 1 && returnedB.getFirst().attachments().size() == 2,
+          "Scenario B sender received returned mail with 2 attachments");
+      long returnMailId = returnedB.getFirst().message().id();
+      String escrowBRet = "escrow:mail:1:" + returnMailId;
+      check(accountAssetNet(db, escrowBOrig, "GOLD") == 0L
+          && accountAssetNet(db, escrowBOrig, "DIA") == 0L
+          && accountAssetNet(db, escrowBOrig, "ITEM:Equip_Blade_01") == 0L
+          && accountAssetNet(db, escrowBOrig, "ITEM:Consume_Potion_01") == 0L,
+          "Scenario B original escrow netted to zero for all assets");
+      check(accountAssetNet(db, escrowBRet, "GOLD") == 300L
+          && accountAssetNet(db, escrowBRet, "DIA") == 200L
+          && accountAssetNet(db, escrowBRet, "ITEM:Equip_Blade_01") == 1L
+          && accountAssetNet(db, escrowBRet, "ITEM:Consume_Potion_01") == 3L,
+          "Scenario B return escrow holds all transferred assets");
+      mail.claimDetailed(1L, returnMailId);
+      check(accountAssetNet(db, escrowBRet, "GOLD") == 0L
+          && accountAssetNet(db, escrowBRet, "DIA") == 0L
+          && accountAssetNet(db, escrowBRet, "ITEM:Equip_Blade_01") == 0L
+          && accountAssetNet(db, escrowBRet, "ITEM:Consume_Potion_01") == 0L,
+          "Scenario B return escrow netted to zero after sender claim");
+      check(accountAssetNet(db, "system:orphan_escrow", "GOLD") == orphanGoldBeforeB
+          && accountAssetNet(db, "system:orphan_escrow", "DIA") == orphanDiaBeforeB
+          && accountAssetNet(db, "system:orphan_escrow", "ITEM:Equip_Blade_01") == orphanBladeBeforeB
+          && accountAssetNet(db, "system:orphan_escrow", "ITEM:Consume_Potion_01") == orphanPotionBeforeB,
+          "Scenario B system:orphan_escrow delta is 0");
+
+      // Scenario C: sender deleted -> orphan forfeiture of GOLD + DIA + ITEM
+      var sentC = mail.sendMail(3L, "Bob", "OrphanForfeit", "carol dia+item", 150L, 250L, 0L,
+          List.of(new AttachmentSpec(0, 0, 1)));
+      String escrowC = "escrow:mail:2:" + sentC.mailId();
+      exec(db, "DELETE FROM character_inventory WHERE character_id=3");
+      exec(db, "DELETE FROM game_character WHERE id=3");
+      int liquidatedC = TradeModels.runImmediate(
+          db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 2L));
+      check(liquidatedC == 1, "Scenario C liquidated 1 orphan mail");
+      check(accountAssetNet(db, escrowC, "GOLD") == 0L
+          && accountAssetNet(db, escrowC, "DIA") == 0L
+          && accountAssetNet(db, escrowC, "ITEM:Equip_Blade_01") == 0L,
+          "Scenario C escrow netted to zero for all assets");
+      check(accountAssetNet(db, "system:orphan_escrow", "GOLD") == 150L
+          && accountAssetNet(db, "system:orphan_escrow", "DIA") == 250L
+          && accountAssetNet(db, "system:orphan_escrow", "ITEM:Equip_Blade_01") == 1L,
+          "Scenario C system:orphan_escrow received GOLD, DIA, and ITEM");
+      check(scalar(db, "SELECT count(*) FROM economy_double_entry_journal "
+          + "WHERE sink_account='system:orphan_escrow' AND asset_type='ITEM:Equip_Blade_01' "
+          + "AND item_uid=51005 AND side=1 AND delta_amount=1") == 1L,
+          "Scenario C orphan item journal entry preserves non-zero item_uid=51005");
+
+      // Scenario D: legacy gold-only booked mixed mail remains 100% compatible on claim
+      MailService.SendResult legacySent;
+      System.setProperty("jfzr.ledger.legacyFallback", "true");
+      try {
+        legacySent = mail.sendMail(1L, "Bob", "LegacyGoldOnly", "gold+dia+item", 100L, 50L, 0L,
+            List.of(new AttachmentSpec(0, 3, 1)));
+      } finally {
+        System.clearProperty("jfzr.ledger.legacyFallback");
+      }
+      TradeModels.runImmediate(db, conn -> {
+        org.jfzr.economy.zenith.OrdinaryMailJournal.sent(
+            conn, 1L, 2L, legacySent.mailId(), 100, legacySent.goldAfter());
+        return null;
+      });
+      mail.claimDetailed(2L, legacySent.mailId());
+      check(accountAssetNet(db, "escrow:mail:2:" + legacySent.mailId(), "GOLD") == 0L,
+          "Scenario D legacy gold-only booked mail settles GOLD cleanly");
+      check(scalar(db, "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal "
+          + "GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
+          "all multi-asset mail journal pairs strictly balanced");
+    }
+  }
+
+  private static long accountAssetNet(Database db, String account, String asset) throws Exception {
+    return scalar(db, "SELECT coalesce(sum(CASE WHEN sink_account='" + account + "' AND side=1 THEN delta_amount "
+        + "WHEN source_account='" + account + "' AND side=-1 THEN delta_amount ELSE 0 END),0) "
+        + "FROM economy_double_entry_journal WHERE asset_type='" + asset + "'");
+  }
+
   private static boolean tableExists(Database db, String table) throws Exception {
     try (Connection conn = db.open()) {
       return TradeModels.tableExists(conn, table);
+    }
+  }
+
+  private static void expectIllegalArgMessage(
+      ThrowingRunnable task, String expectedMessage, String label) {
+    try {
+      task.run();
+    } catch (IllegalArgumentException ex) {
+      check(expectedMessage.equals(ex.getMessage()),
+          label + " message=" + ex.getMessage());
+      return;
+    } catch (Exception other) {
+      throw new AssertionError("UNEXPECTED EXCEPTION for " + label + ": " + other, other);
+    }
+    throw new AssertionError("EXPECTED IllegalArgumentException: " + label);
+  }
+
+  private static P12StockSaveBridge.Outcome commitSingleStockTrade(
+      P12WaveStateDao dao, String tradeId, long uid, long goldA, long goldB) {
+    var before = new P12SocialService.TradeEscrowState(
+        tradeId, 1, 2, "Bob", goldA, 0, goldB, 0, Set.of(uid), Set.of(), "LOCKED");
+    var after = new P12SocialService.TradeEscrowState(
+        tradeId, 1, 2, "Bob", goldB, 0, goldA, 0, Set.of(), Set.of(uid), "COMMITTED");
+    dao.upsertTradeEscrow(tradeId, 1, 2, goldA, goldB, 0, 0, String.valueOf(uid), "", "LOCKED");
+    return P12StockSaveBridge.commitBilateralTradeAtomic(dao, before, after, "", String.valueOf(uid));
+  }
+
+  private static void testTradeInstanceBoundGuardAndModifiedBoeSwitch() throws Exception {
+    check(TradeModels.isTradable("BIND_ON_EQUIP", "EQUIPMENT_TAB"),
+        "2-arg isTradable preserves BIND_ON_EQUIP compatibility");
+    check(!TradeModels.isTradable("BIND_ON_EQUIP", "EQUIPMENT_TAB", true),
+        "3-arg isTradable rejects instanceBound=true");
+    check(!TradeModels.isTradable("NONE", "EQUIPMENT_TAB", true),
+        "3-arg isTradable rejects NONE when instanceBound=true");
+    testTradeInstanceBoundColumnGuard();
+    testTradeRejectModifiedBoeSwitchWithoutColumn();
+  }
+
+  private static void testTradeInstanceBoundColumnGuard() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-trade-instance-bound-");
+    try (Database db = new Database(dir.resolve("bound.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initSchema(db);
+        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        exec(db, "ALTER TABLE character_inventory ADD COLUMN is_bound INTEGER NOT NULL DEFAULT 0");
+        exec(db, "INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MarketCategory,ItemLevel,Grade,MaxStackCount) "
+            + "VALUES (17,'Boe_Blade_01','BIND_ON_EQUIP','EQUIPMENT_TAB','010101',60,'RARE',1)");
+        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+            + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,is_bound) VALUES "
+            + "(1,301,10,3001,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,0,0),"
+            + "(1,302,11,3002,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,0,1),"
+            + "(1,303,12,3003,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0,0,1),"
+            + "(1,304,13,3004,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,0,0)");
+        var svc = new TradeTransactionService(db, java.time.Clock.systemUTC(), 0L);
+        String tid = svc.beginOpenTrade(1L, 2L, "Bob").tradeId();
+        expectIllegalArgMessage(
+            () -> svc.putItem(1L, tid, 0, 11, 1, 3002L),
+            "Bound or non-tradable item",
+            "putItem rejects is_bound=1 BOE");
+        expectIllegalArgMessage(
+            () -> svc.putItem(1L, tid, 0, 12, 1, 3003L),
+            "Bound or non-tradable item",
+            "putItem rejects is_bound=1 NONE");
+        var esc = svc.putItem(1L, tid, 0, 10, 1, 3001L);
+        check(esc.itemUid() == 3001L, "putItem allows is_bound=0 BOE");
+        var confirmed = svc.firstConfirm(1L, tid, svc.getSession(tid).version());
+        var settled = svc.secondConfirmAndSettle(2L, tid, confirmed.version());
+        check("COMMITTED".equals(settled.status()) && settled.itemsMovedToPartner() == 1,
+            "is_bound=0 BOE settles in TradeTransactionService");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=3001") == 2L,
+            "3001 moved to Bob");
+
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        long g1 = gold(db, 1L);
+        long g2 = gold(db, 2L);
+        check(commitSingleStockTrade(dao, "bound-boe-reject", 3002L, 100L, 50L)
+            == P12StockSaveBridge.Outcome.REJECTED,
+            "StockTradeSettlement rejects is_bound=1 BOE");
+        check(commitSingleStockTrade(dao, "bound-none-reject", 3003L, 100L, 50L)
+            == P12StockSaveBridge.Outcome.REJECTED,
+            "StockTradeSettlement rejects is_bound=1 NONE");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=3002") == 1L
+            && scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=3003") == 1L,
+            "rejected bound items keep original owner");
+        check(gold(db, 1L) == g1 && gold(db, 2L) == g2, "rejected bound trades preserve balances");
+        check(commitSingleStockTrade(dao, "unbound-boe-commit", 3004L, 100L, 50L)
+            == P12StockSaveBridge.Outcome.COMMITTED,
+            "StockTradeSettlement commits is_bound=0 BOE");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=3004") == 2L,
+            "3004 moved to Bob in StockTradeSettlement");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void testTradeRejectModifiedBoeSwitchWithoutColumn() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-trade-modified-boe-");
+    try (Database db = new Database(dir.resolve("modified-boe.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initSchema(db);
+        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        exec(db, "INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MarketCategory,ItemLevel,Grade,MaxStackCount) "
+            + "VALUES (17,'Boe_Blade_01','BIND_ON_EQUIP','EQUIPMENT_TAB','010101',60,'RARE',1)");
+        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+            + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES "
+            + "(1,401,10,4001,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,5),"
+            + "(1,402,11,4002,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,0),"
+            + "(1,403,12,4003,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0,5),"
+            + "(1,404,13,4004,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,5)");
+        var svc = new TradeTransactionService(db, java.time.Clock.systemUTC(), 0L);
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        long g1 = gold(db, 1L);
+        long g2 = gold(db, 2L);
+        System.setProperty(TradeModels.REJECT_MODIFIED_BOE_PROP, "true");
+        try {
+          String tid = svc.beginOpenTrade(1L, 2L, "Bob").tradeId();
+          expectIllegalArgMessage(
+              () -> svc.putItem(1L, tid, 0, 10, 1, 4001L),
+              "Bound or non-tradable item",
+              "rejectModifiedBoe=true blocks enhanced BOE in putItem");
+          check(commitSingleStockTrade(dao, "mod-boe-reject", 4001L, 100L, 50L)
+              == P12StockSaveBridge.Outcome.REJECTED,
+              "rejectModifiedBoe=true blocks enhanced BOE in StockTradeSettlement");
+          check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=4001") == 1L
+              && gold(db, 1L) == g1 && gold(db, 2L) == g2,
+              "blocked enhanced BOE preserves owner and balances");
+          check(svc.putItem(1L, tid, 0, 11, 1, 4002L).itemUid() == 4002L,
+              "rejectModifiedBoe=true still allows unenhanced BOE");
+          check(svc.putItem(1L, tid, 0, 12, 1, 4003L).itemUid() == 4003L,
+              "rejectModifiedBoe=true still allows enhanced NONE");
+          svc.cancelTrade(1L, tid);
+        } finally {
+          System.clearProperty(TradeModels.REJECT_MODIFIED_BOE_PROP);
+        }
+        String tidAfter = svc.beginOpenTrade(1L, 2L, "Bob").tradeId();
+        check(svc.putItem(1L, tidAfter, 0, 10, 1, 4001L).itemUid() == 4001L,
+            "clearing rejectModifiedBoe allows enhanced BOE in putItem");
+        var confirmedAfter = svc.firstConfirm(1L, tidAfter, svc.getSession(tidAfter).version());
+        check("COMMITTED".equals(svc.secondConfirmAndSettle(2L, tidAfter, confirmedAfter.version()).status()),
+            "clearing rejectModifiedBoe settles enhanced BOE");
+        check(commitSingleStockTrade(dao, "mod-boe-allow", 4004L, 100L, 50L)
+            == P12StockSaveBridge.Outcome.COMMITTED,
+            "clearing rejectModifiedBoe allows enhanced BOE in StockTradeSettlement");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static long ledgerAccountNet(Database db, String account) throws Exception {
+    return scalar(db,
+        "SELECT coalesce(sum(CASE WHEN sink_account='" + account + "' AND side=1 THEN delta_amount "
+            + "WHEN source_account='" + account + "' AND side=-1 THEN delta_amount ELSE 0 END),0) "
+            + "FROM economy_double_entry_journal");
+  }
+
+  private static long orphanEscrowGold(Database db) throws Exception {
+    return tableExists(db, "economy_system_account")
+        ? scalar(db,
+            "SELECT coalesce(sum(balance),0) FROM economy_system_account "
+                + "WHERE account='system:orphan_escrow' AND asset='GOLD'")
+        : 0L;
+  }
+
+  private static void testMailReturnEscrowRolloverConservation() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-mail-return-rollover-");
+    try (Database db = new Database(dir.resolve("rollover.db").toString(), SoloBalance.VANILLA)) {
+      initSchema(db);
+      exec(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level) VALUES "
+          + "(101,'SenderA',10000,100,60),(102,'RecipB',2000,100,60),"
+          + "(103,'DeletedSender',10000,100,60),(104,'RecipC',2000,100,60),"
+          + "(105,'SecondLiqA',10000,100,60),(106,'SecondLiqB',2000,100,60),"
+          + "(107,'LegacySender',10000,100,60),(108,'LegacyRecip',2000,100,60)");
+      var mail = new MailService(db);
+
+      // Scenario A: Active sender -> B liquidated -> A claims returned mail.
+      long orphan0 = orphanEscrowGold(db);
+      var sentA = mail.sendMail(101L, "RecipB", "ReturnA", "1500g", 1500L, 0L, 0L, List.of());
+      int liqA = TradeModels.runImmediate(
+          db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 102L));
+      check(liqA == 1, "Scenario A liquidated 1 mail");
+      var inboxA = mail.listDetailed(101L);
+      check(inboxA.size() == 1 && inboxA.getFirst().message().gold() == 1500,
+          "Scenario A sender received return mail");
+      long returnIdA = inboxA.getFirst().message().id();
+      // Idempotency: re-invoking returned() with the same orig mail key must not duplicate or throw.
+      TradeModels.runImmediate(db, conn -> {
+        org.jfzr.economy.zenith.OrdinaryMailJournal.returned(
+            conn, 102L, sentA.mailId(), 101L, returnIdA, 1500);
+        return 0;
+      });
+      check(scalar(db, "SELECT count(*) FROM economy_ledger_tx WHERE request_key='ordinary-mail:return:102:"
+          + sentA.mailId() + "'") == 1L, "Scenario A rollover tx is idempotent");
+      mail.claimDetailed(101L, returnIdA);
+      check(gold(db, 101L) == 10000L, "Scenario A sender wallet restored");
+      check(ledgerAccountNet(db, "character:101") == 0L, "Scenario A sender ledger net is 0");
+      check(ledgerAccountNet(db, "escrow:mail:102:" + sentA.mailId()) == 0L,
+          "Scenario A orig escrow net is 0");
+      check(ledgerAccountNet(db, "escrow:mail:101:" + returnIdA) == 0L,
+          "Scenario A return escrow net is 0");
+      check(orphanEscrowGold(db) - orphan0 == 0L, "Scenario A orphan escrow delta is 0");
+
+      // Scenario B: Deleted sender -> B liquidated -> forfeited to system:orphan_escrow.
+      long orphan1 = orphanEscrowGold(db);
+      var sentB = mail.sendMail(103L, "RecipC", "OrphanB", "1500g", 1500L, 0L, 0L, List.of());
+      exec(db, "DELETE FROM game_character WHERE id=103");
+      int liqB = TradeModels.runImmediate(
+          db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 104L));
+      check(liqB == 1, "Scenario B liquidated 1 mail");
+      check(scalar(db, "SELECT count(*) FROM track2_mail WHERE owner=103") == 0L,
+          "Scenario B no return mail generated for deleted sender");
+      check(ledgerAccountNet(db, "escrow:mail:104:" + sentB.mailId()) == 0L,
+          "Scenario B orig escrow net is 0");
+      check(orphanEscrowGold(db) - orphan1 == 1500L, "Scenario B orphan escrow delta is +1500");
+
+      // Scenario C: Secondary liquidation of returned mail before sender claims.
+      long orphan2 = orphanEscrowGold(db);
+      var sentC = mail.sendMail(105L, "SecondLiqB", "SecondLiq", "1500g", 1500L, 0L, 0L, List.of());
+      TradeModels.runImmediate(db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 106L));
+      var inboxC = mail.listDetailed(105L);
+      check(inboxC.size() == 1, "Scenario C sender received return mail");
+      long returnIdC = inboxC.getFirst().message().id();
+      check(orphanEscrowGold(db) - orphan2 == 0L, "Scenario C first liquidation orphan delta is 0");
+      int liqC2 = TradeModels.runImmediate(
+          db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 105L));
+      check(liqC2 == 1, "Scenario C secondary liquidation processed return mail");
+      check(ledgerAccountNet(db, "escrow:mail:106:" + sentC.mailId()) == 0L,
+          "Scenario C orig escrow net is 0");
+      check(ledgerAccountNet(db, "escrow:mail:105:" + returnIdC) == 0L,
+          "Scenario C return escrow net is 0");
+      check(orphanEscrowGold(db) - orphan2 == 1500L,
+          "Scenario C secondary liquidation orphan escrow delta is +1500");
+
+      // Scenario D (Guardrail): Booked mail liquidated & claimed under jfzr.ledger.legacyFallback=true.
+      long orphan3 = orphanEscrowGold(db);
+      var sentD = mail.sendMail(107L, "LegacyRecip", "LegacyRollover", "700g", 700L, 0L, 0L, List.of());
+      System.setProperty("jfzr.ledger.legacyFallback", "true");
+      try {
+        TradeModels.runImmediate(db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 108L));
+        long returnIdD = mail.listDetailed(107L).getFirst().message().id();
+        mail.claimDetailed(107L, returnIdD);
+        check(ledgerAccountNet(db, "escrow:mail:108:" + sentD.mailId()) == 0L,
+            "LegacyFallback orig escrow net is 0");
+        check(ledgerAccountNet(db, "escrow:mail:107:" + returnIdD) == 0L,
+            "LegacyFallback return escrow net is 0");
+        check(ledgerAccountNet(db, "character:107") == 0L, "LegacyFallback sender ledger net is 0");
+        check(orphanEscrowGold(db) - orphan3 == 0L, "LegacyFallback orphan escrow delta is 0");
+      } finally {
+        System.clearProperty("jfzr.ledger.legacyFallback");
+      }
     }
   }
 }

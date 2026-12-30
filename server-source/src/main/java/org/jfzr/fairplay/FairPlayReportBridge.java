@@ -18,6 +18,7 @@ import java.util.Optional;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import org.jfzr.admin.ServerTuning;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.telemetry.MotionFilter;
@@ -53,6 +54,8 @@ public final class FairPlayReportBridge {
   private static final ServerPhysicsWorld FALLBACK_WORLD =
       new ServerPhysicsWorld(false, List.of(), List.of(), false, ignored -> {});
   private static final ConcurrentHashMap<String, SessionState> STATES = new ConcurrentHashMap<>();
+  private static final ConcurrentHashMap<Database, Consumer<Session>> CAPTCHA_ISSUERS =
+      new ConcurrentHashMap<>();
   private static final Map<Database, FairPlayEnforcementEngine.Policy> LAST_VALID_POLICIES =
       Collections.synchronizedMap(new WeakHashMap<>());
   private static final int POLICY_READ_MAX_ATTEMPTS = 3;
@@ -125,6 +128,35 @@ public final class FairPlayReportBridge {
 
   public static void clear(Session session) {
     STATES.remove(sessionKey(session));
+  }
+
+  public static void bindCaptchaIssuer(Database db, Consumer<Session> issuer) {
+    if (db == null) {
+      return;
+    }
+    if (issuer == null) {
+      CAPTCHA_ISSUERS.remove(db);
+      return;
+    }
+    CAPTCHA_ISSUERS.put(db, issuer);
+  }
+
+  public static boolean isHighRisk(Session session) {
+    if (session == null) {
+      return false;
+    }
+    SessionState state = STATES.get(sessionKey(session));
+    return state != null && state.highRisk;
+  }
+
+  public static void clearHighRisk(Session session) {
+    if (session == null) {
+      return;
+    }
+    SessionState state = STATES.get(sessionKey(session));
+    if (state != null) {
+      state.highRisk = false;
+    }
   }
 
   public static Signal lastSignal(Session session) {
@@ -613,6 +645,8 @@ public final class FairPlayReportBridge {
               db, null, decision, session.account(), remoteIp, enforceBan);
       if (banId > 0) {
         kickSession(session);
+      } else {
+        maybeIssueCaptcha(db, session, decision);
       }
     } catch (Exception failure) {
       long count = SIGNAL_RECORD_FAILURES.incrementAndGet();
@@ -691,6 +725,7 @@ public final class FairPlayReportBridge {
               failure.getMessage());
           SessionObservations.add(db, decision);
         }
+        maybeIssueCaptcha(db, session, decision);
         return;
       }
       if (state != null) {
@@ -707,6 +742,25 @@ public final class FairPlayReportBridge {
       long count = SIGNAL_RECORD_FAILURES.incrementAndGet();
       log.warn(
           "[fairplay] read-only signal recording error (count={}): {}", count, ex.getMessage());
+    }
+  }
+
+  private static void maybeIssueCaptcha(
+      Database db, Session session, FairPlayEnforcementEngine.Decision decision) {
+    if (db == null || session == null || decision == null) {
+      return;
+    }
+    if (decision.grade().ordinal() < FairPlayEnforcementEngine.Grade.CORRECT.ordinal()) {
+      return;
+    }
+    Consumer<Session> issuer = CAPTCHA_ISSUERS.get(db);
+    if (issuer == null) {
+      return;
+    }
+    try {
+      issuer.accept(session);
+    } catch (RuntimeException failure) {
+      log.warn("[fairplay] captcha challenge issuance failed: {}", failure.getMessage());
     }
   }
 

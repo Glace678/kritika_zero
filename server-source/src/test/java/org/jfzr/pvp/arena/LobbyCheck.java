@@ -80,7 +80,10 @@ public final class LobbyCheck {
       return Map.of();
     }
     check(replies.size() == 1, "expected one response");
-    return P12BinaryWireCodec.decodeReply(route, replies.getFirst().body());
+    if (operation == PvpMatchService.OP_RANK_LIST) {
+      return PvpWirePayloads.decodeRankListReply(replies.getFirst().body());
+    }
+    return PvpMatchService.decodeRoomReply(route, replies.getFirst().body());
   }
 
   private static void observe(Database db, Session session, int rating) throws Exception {

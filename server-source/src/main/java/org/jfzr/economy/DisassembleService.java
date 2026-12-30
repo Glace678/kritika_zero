@@ -178,17 +178,33 @@ public final class DisassembleService {
           "DELETE FROM solo_enhance_blessing WHERE instance_id=? AND character_id=?",
           currentInput.id,
           owner);
-      if (TradeModels.tableExists(connection, "character_item_enchants")) {
-        EconomyTransaction.change(
-            connection, "DELETE FROM character_item_enchants WHERE inventory_id=?", currentInput.id);
-      }
-      if (TradeModels.tableExists(connection, "p12_item_jewel_sockets")) {
-        EconomyTransaction.change(
-            connection,
-            "DELETE FROM p12_item_jewel_sockets WHERE character_id=? AND item_row_id=?",
-            owner,
-            currentInput.id);
-      }
+      cleanupExtendedAttributes(connection, owner, currentInput.id);
+    }
+  }
+
+  private static void cleanupExtendedAttributes(Connection connection, long owner, long instanceId)
+      throws SQLException {
+    if (TradeModels.tableExists(connection, "character_item_enchants")) {
+      EconomyTransaction.change(
+          connection, "DELETE FROM character_item_enchants WHERE inventory_id=?", instanceId);
+    }
+    deleteOwnedIfPresent(connection, "p12_item_jewel_sockets", "item_row_id", owner, instanceId);
+    deleteOwnedIfPresent(connection, "p12_item_star_engrave", "item_row_id", owner, instanceId);
+    deleteOwnedIfPresent(
+        connection, "p12_item_star_engrave_pieces", "item_row_id", owner, instanceId);
+    deleteOwnedIfPresent(connection, "p12_base_status_state", "instance_id", owner, instanceId);
+    deleteOwnedIfPresent(connection, "p12_dice_reforge_state", "instance_id", owner, instanceId);
+  }
+
+  private static void deleteOwnedIfPresent(
+      Connection connection, String table, String idColumn, long owner, long instanceId)
+      throws SQLException {
+    if (TradeModels.tableExists(connection, table)) {
+      EconomyTransaction.change(
+          connection,
+          "DELETE FROM " + table + " WHERE character_id=? AND " + idColumn + "=?",
+          owner,
+          instanceId);
     }
   }
 
@@ -309,19 +325,22 @@ public final class DisassembleService {
   }
 
   private Input readPet(Connection db, long owner, Slot slot) throws SQLException {
-    try (var query = db.prepareStatement("""
+    StringBuilder sql = new StringBuilder("""
         SELECT v.id,v.item_id,i.ItemLevel,i.Grade
         FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
         JOIN inventory_tab_map m ON m.tab_value=v.tab AND m.code='PET_TAB' AND m.scope='PET'
         WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.tab=6
-          AND v.equipped=0 AND v.stack_count=1 AND coalesce(v.expire_time,'')=''
+          AND v.equipped=0 AND v.stack_count=1
           AND ((coalesce(v.item_serial_hi,0)<<32)|(v.item_serial&4294967295))<>0
           AND i.Id='CN_PET_Nor_WarriorBaby_01_Bind' AND i.src_file='Item/CN_Pet.xml'
           AND i.InventoryTab='PET_TAB' AND i.EquipInfo_EquipPart='PET'
           AND lower(i.Disassemblable)='true'
           AND NOT EXISTS(SELECT 1 FROM character_equipment e WHERE e.instance_id=v.id)
-          AND NOT EXISTS(SELECT 1 FROM p3_worn w WHERE w.instance=v.id)
-        """)) {
+          AND NOT EXISTS(SELECT 1 FROM p3_worn w WHERE w.instance=v.id)""");
+    if (hasExpireTime(db)) {
+      sql.append(" AND coalesce(v.expire_time,'')=''");
+    }
+    try (var query = db.prepareStatement(sql.toString())) {
       query.setLong(1, owner);
       query.setInt(2, slot.tab());
       query.setInt(3, slot.index());
@@ -339,6 +358,18 @@ public final class DisassembleService {
         return new Input(id, item, quote.outputKey(), quote.fee(), slot, recipe);
       }
     }
+  }
+
+  private static boolean hasExpireTime(Connection db) throws SQLException {
+    try (var statement = db.createStatement();
+        var rows = statement.executeQuery("PRAGMA table_info(character_inventory)")) {
+      while (rows.next()) {
+        if ("expire_time".equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private long selectPetRecipe(Connection db, String key) throws SQLException {
