@@ -81,8 +81,9 @@ public final class ZenithLedgerRegression {
       int metadataChecks = fallbackMetadataMigration();
       int exchangeChecks = cashExchangePartialExpiryAndAtomicity();
       int hardeningChecks = P12ShopHardeningRegression.verifyAll();
+      int nonSoloChecks = nonSoloFourModulesAndLedgerGaps();
       System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
-          fx.checks() + metadataChecks + exchangeChecks + hardeningChecks, fx.value(JOURNAL));
+          fx.checks() + metadataChecks + exchangeChecks + hardeningChecks + nonSoloChecks, fx.value(JOURNAL));
     }
   }
 
@@ -1524,5 +1525,256 @@ public final class ZenithLedgerRegression {
         "cash escrow rolled back on meta failure");
     iso.check(iso.value("SELECT count(*) FROM p12_cash_exchange_meta") == metaBefore,
         "exchange meta rolled back on meta failure");
+  }
+
+  private static int nonSoloFourModulesAndLedgerGaps() throws Exception {
+    int checks = 0;
+    Path dir = Files.createTempDirectory("zenith-nonsolo-ledger-");
+    try {
+      Path resource = writeNonSoloEconomyResources(dir.resolve("res"));
+      checks += runNonSoloLedgerSuite(dir.resolve("nonsolo-enabled.db"), resource, false);
+      System.setProperty("jfzr.ledger.legacyFallback", "true");
+      try {
+        checks += runNonSoloLedgerSuite(dir.resolve("nonsolo-fallback.db"), resource, true);
+      } finally {
+        System.clearProperty("jfzr.ledger.legacyFallback");
+      }
+      return checks;
+    } finally {
+      try (var stream = Files.walk(dir)) {
+        for (Path p : stream.sorted(java.util.Comparator.reverseOrder()).toList()) {
+          Files.deleteIfExists(p);
+        }
+      }
+    }
+  }
+
+  private static Path writeNonSoloEconomyResources(Path res) throws Exception {
+    Path formulaDir = res.resolve("Common/Script/Formula");
+    Path dbDir = res.resolve("Common/Database");
+    Path itemDir = dbDir.resolve("Item");
+    Files.createDirectories(formulaDir);
+    Files.createDirectories(itemDir);
+    Files.writeString(formulaDir.resolve("PriceTable.lua"), "-- empty\n");
+    Files.writeString(formulaDir.resolve("GetPrice.lua"), "function GetSellPrice(l, g) return 1000 end\n");
+    Files.writeString(formulaDir.resolve("GetDisassembleFee.lua"), "function GetDisassembleFee(l, g) return 0 end\n");
+    Files.writeString(formulaDir.resolve("GetDisassembleOutputId.lua"), "function GetDisassembleOutputId(l, g) return '' end\n");
+    Files.writeString(dbDir.resolve("GeneralInfo_CN.xml"),
+        "<root><item><MaxCraftAndBuyCount value=\"10\"/>"
+            + "<RepairFeeRateOfEquipmentPrice value=\"0.1\"/>"
+            + "<WeaponDurabilityDecreasePerHit value=\"0.1\"/>"
+            + "<ArmorDurabilityDecreasePerHit value=\"0.1\"/>"
+            + "<AccessoryDurabilityDecreasePerHit value=\"0.1\"/></item></root>");
+    Files.writeString(dbDir.resolve("ShopInfoList.xml"),
+        "<root><list><item value=\"/Database/ShopTest.xml\"/></list></root>");
+    Files.writeString(dbDir.resolve("ShopTest.xml"),
+        "<root><list><item><Id type=\"wstring\" value=\"SHOP_NONSOLO\"/><CraftItems type=\"array\">"
+            + "<item><key type=\"int\" value=\"1\"/><value type=\"Apple::Sdb::ShopInfo::CraftItem\">"
+            + "<OutputItemId value=\"Craft_Result_01\"/><OutputItemStackCount value=\"1\"/>"
+            + "<RequiredGold value=\"500\"/><RequiredLevelRange value=\"(0, 100)\"/>"
+            + "<RequiredTierAttackPowerRange value=\"(0, 1000)\"/>"
+            + "<RequiredItems type=\"associative_array\"><item>"
+            + "<key value=\"Material_Ore\"/><value value=\"2\"/></item></RequiredItems>"
+            + "</value></item></CraftItems></item></list></root>");
+    Files.writeString(dbDir.resolve("IdentifyOptionList.xml"),
+        "<root><list><item value=\"/Database/IdentifyOptionTest.xml\"/></list></root>");
+    Files.writeString(dbDir.resolve("IdentifyOptionTest.xml"),
+        "<root><list><item><EquipPart value=\"MAIN_WEAPON\"/><Grade value=\"RARE\"/>"
+            + "<EquipCategory value=\"\"/><Id value=\"\"/>"
+            + "<OptionDetails type=\"array\"><item><LevelRange value=\"(1, 100)\"/>"
+            + "<StatusCountRange value=\"(1, 1)\"/><EventOptionCountRange value=\"(0, 0)\"/>"
+            + "<MasteryStatusCountRange value=\"(0, 0)\"/><Statuses type=\"array\">"
+            + "<item><Id value=\"AttackPower\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(10, 50)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses></item></OptionDetails>"
+            + "<GoodOptionDetails type=\"array\"><item><LevelRange value=\"(1, 100)\"/>"
+            + "<StatusCountRange value=\"(1, 1)\"/><EventOptionCountRange value=\"(0, 0)\"/>"
+            + "<MasteryStatusCountRange value=\"(0, 0)\"/><Statuses type=\"array\">"
+            + "<item><Id value=\"AttackPower\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(20, 80)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses></item></GoodOptionDetails></item></list></root>");
+    Files.writeString(itemDir.resolve("IdentifyUnsealCostInfo.xml"),
+        "<root><item><IdentifyCost type=\"array\"><item><CostType value=\"IDENTIFY\"/>"
+            + "<Grade value=\"RARE\"/><LevelRange value=\"(1, 100)\"/><Gold value=\"100\"/>"
+            + "<Materials type=\"associative_array\"/></item></IdentifyCost></item></root>");
+    return res;
+  }
+
+  private static int runNonSoloLedgerSuite(Path dbPath, Path resource, boolean legacyFallback) throws Exception {
+    int checks = 0;
+    try (var db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      if (db.solo().enabled()) {
+        throw new AssertionError("expected solo=false");
+      }
+      checks++;
+      db.applySchema();
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.execute("INSERT INTO account(id,login,password_hash) VALUES(1,'nonsolo','x')");
+        st.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold)"
+            + " VALUES(1,1,0,'NonSoloHero',1,60,0,6000000000)");
+        st.execute("CREATE TABLE IF NOT EXISTS guild_rule(key TEXT PRIMARY KEY,value TEXT NOT NULL,source TEXT NOT NULL)");
+        st.execute("CREATE TABLE IF NOT EXISTS game_guild(id INTEGER PRIMARY KEY AUTOINCREMENT,guild_id TEXT NOT NULL UNIQUE,"
+            + "promotion TEXT NOT NULL DEFAULT '',master_character_id INTEGER,level INTEGER NOT NULL DEFAULT 1,"
+            + "capacity INTEGER NOT NULL,novice INTEGER NOT NULL DEFAULT 0,hidden INTEGER NOT NULL DEFAULT 0,"
+            + "notice_title TEXT NOT NULL DEFAULT '',notice_content TEXT NOT NULL DEFAULT '',"
+            + "notice_writer TEXT NOT NULL DEFAULT '',notice_time INTEGER NOT NULL DEFAULT 0,"
+            + "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+        st.execute("CREATE TABLE IF NOT EXISTS guild_member(character_id INTEGER PRIMARY KEY,guild_id INTEGER NOT NULL,"
+            + "grade TEXT NOT NULL,memo TEXT NOT NULL DEFAULT '',title TEXT NOT NULL DEFAULT '',"
+            + "contribution INTEGER NOT NULL DEFAULT 0,coin INTEGER NOT NULL DEFAULT 0,joined_at INTEGER NOT NULL)");
+        st.execute("CREATE TABLE IF NOT EXISTS guild_application(guild_id INTEGER NOT NULL,character_id INTEGER NOT NULL,"
+            + "memo TEXT NOT NULL DEFAULT '',created_at INTEGER NOT NULL,PRIMARY KEY(guild_id,character_id))");
+        st.execute("CREATE TABLE IF NOT EXISTS guild_invitation(guild_id INTEGER NOT NULL,character_id INTEGER NOT NULL,"
+            + "inviter_id INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,PRIMARY KEY(guild_id,character_id))");
+        st.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER NOT NULL,"
+            + "kind TEXT NOT NULL CHECK(kind IN ('STATUS','BASE','ENHANCE')),status_key TEXT NOT NULL,"
+            + "value REAL NOT NULL,source TEXT NOT NULL,PRIMARY KEY(instance_id,kind,status_key))");
+        st.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,slot_key INTEGER NOT NULL,"
+            + "slot_index INTEGER NOT NULL,item_serial INTEGER NOT NULL,item_serial_hi INTEGER NOT NULL DEFAULT 0,"
+            + "item_id TEXT NOT NULL,item_row_id INTEGER,grade TEXT NOT NULL DEFAULT 'MIDDLE',"
+            + "durability REAL NOT NULL DEFAULT 100,stack_count INTEGER NOT NULL,equipped INTEGER NOT NULL DEFAULT 0,"
+            + "tab INTEGER NOT NULL,enhance_level INTEGER NOT NULL DEFAULT 0,expire_time TEXT,option_choice TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS character_equipment("
+            + "character_id INTEGER NOT NULL,slot TEXT NOT NULL,instance_id INTEGER NOT NULL,"
+            + "PRIMARY KEY(character_id,slot))");
+        st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+            + "character_id INTEGER PRIMARY KEY,paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+        st.execute("INSERT OR REPLACE INTO guild_rule(key,value,source) VALUES"
+            + "('GuildCreatableLevel','10','test'),('CostToCreateGuild','10000','test'),"
+            + "('MaxGuildIdLength','20','test'),('MaxPromotion','60','test'),('DefaultMaxGuildMember','20','test')");
+        st.execute("CREATE TABLE FixedNpcInfo(Id TEXT, Shop_table TEXT, Shop_row_id INT)");
+        st.execute("CREATE TABLE ShopInfo(row_id INT, Id TEXT, IsCanonical INT)");
+        st.execute("INSERT INTO FixedNpcInfo VALUES('NPC_Smith','ShopInfo',1)");
+        st.execute("INSERT INTO ShopInfo VALUES(1,'SHOP_NONSOLO',1)");
+        st.execute("CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+        st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,32,0,'GeneralInfo_CN.xml')");
+        st.execute("CREATE TABLE inventory_tab_map(code TEXT PRIMARY KEY, tab_value INTEGER NOT NULL, scope TEXT NOT NULL)");
+        st.execute("INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE'),('MATERIAL_TAB',3,'ROLE')");
+        st.execute("CREATE TABLE item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL)");
+        st.execute("CREATE TABLE equipment_level_status(level INTEGER NOT NULL, status_key TEXT NOT NULL, factor REAL NOT NULL, PRIMARY KEY(level, status_key))");
+        st.execute("CREATE TABLE item_status_by_level(level INTEGER PRIMARY KEY, attack_power REAL NOT NULL)");
+        st.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, BindType TEXT DEFAULT 'NONE',"
+            + " MaxStackCount INTEGER DEFAULT 999, MaxPossessionLimit INTEGER DEFAULT 9999, Grade TEXT DEFAULT 'RARE',"
+            + " ItemLevel INTEGER DEFAULT 50, EquipInfo_EquipPart TEXT, EquipInfo_MaxDurability REAL DEFAULT 100,"
+            + " EquipInfo_InitialEnhanceLevel TEXT DEFAULT '0', EnhanceInfo_InitialEnhanceLevel TEXT DEFAULT '0',"
+            + " EquipInfo_Identified TEXT DEFAULT 'false', EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT,"
+            + " EquipInfo_SpecificIdentifyTableId TEXT,"
+            + " UsableInfo_UseEffect TEXT, UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT,"
+            + " UsableInfo_TargetLimitGrade TEXT, UsableInfo_TargetLimitItemLevel TEXT, UsableInfo_LimitLevel TEXT)");
+        st.execute("INSERT INTO ItemInfo(row_id,Id,InventoryTab,Grade,ItemLevel,EquipInfo_EquipPart,EquipInfo_MaxDurability) VALUES"
+            + "(1,'Material_Ore','MATERIAL_TAB','COMMON',1,'',0),"
+            + "(2,'Craft_Result_01','CONSUME_TAB','COMMON',1,'',0),"
+            + "(3,'Rare_Blade_01','EQUIPMENT_TAB','RARE',50,'MAIN_WEAPON',100)");
+        st.execute("INSERT INTO ItemInfo(row_id,Id,InventoryTab,UsableInfo_UseEffect,UsableInfo_Params_key,"
+            + "UsableInfo_Params_value,UsableInfo_TargetLimitGrade,UsableInfo_TargetLimitItemLevel,UsableInfo_LimitLevel) VALUES"
+            + "(4,'Reforge_Stone_01','CONSUME_TAB','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)')");
+        st.execute("INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+            + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) VALUES"
+            + "(10,1,0,0,70001,0,'Material_Ore',1,'COMMON',0,10,0,3),"
+            + "(11,1,0,0,70002,0,'Rare_Blade_01',3,'RARE',50,1,0,0),"
+            + "(12,1,1,1,70003,0,'Rare_Blade_01',3,'RARE',40,1,0,0),"
+            + "(13,1,2,2,70004,0,'Rare_Blade_01',3,'RARE',60,1,0,0),"
+            + "(14,1,0,0,70005,0,'Reforge_Stone_01',4,'COMMON',0,2,0,1)");
+      }
+
+      // 1. Guild creation (solo=false)
+      var guildChange = new org.jfzr.data.dao.GuildDao(db).create(1L, "NonSoloGuild", "Hello");
+      if (guildChange.result() != 0 || !guildChange.changed()) {
+        throw new AssertionError("non-solo guild creation failed: " + guildChange.result());
+      }
+      checks++;
+
+      // 2. Bank deposit (> 0xFFFFFFFFL), withdraw, and expand (solo=false)
+      var bank = new org.jfzr.economy.BankService(db);
+      long bigTransfer = 5_000_000_000L;
+      long withdrawAmount = 1_000_000_000L;
+      var deposited = bank.putGold(1L, 0, bigTransfer);
+      var withdrawn = bank.takeGold(1L, 0, withdrawAmount);
+      var expanded = bank.expand(1L, 0);
+      if (deposited.bankGold() != bigTransfer || withdrawn.bankGold() != bigTransfer - withdrawAmount
+          || expanded.capacity() <= 0) {
+        throw new AssertionError("non-solo bank operations failed");
+      }
+      checks++;
+
+      // 3. Crafting (solo=false)
+      var crafted = new org.jfzr.economy.CraftingService(db, resource).craft(1L, "NPC_Smith", 1, 1, 0.0);
+      if (crafted.fee() != 500) {
+        throw new AssertionError("non-solo craft fee mismatch: " + crafted.fee());
+      }
+      checks++;
+
+      // 4. Repair (single-item repairOne, full-durability zero-fee repair, batch repairAll) and Identify (direct instance + bag + catalyst)
+      var repairAndOption = new org.jfzr.economy.RepairAndOptionService(db, resource);
+      var singleRepair = repairAndOption.repair(1L, 11L);
+      var zeroRepair = repairAndOption.repair(1L, 11L);
+      var allRepair = repairAndOption.repairAll(1L);
+      if (singleRepair.fee() <= 0 || zeroRepair.fee() != 0 || allRepair.fee() <= 0) {
+        throw new AssertionError("non-solo repair fees unexpected");
+      }
+      checks++;
+
+      var directIdentify = repairAndOption.identify(1L, 11L, null, 11L);
+      var bagIdentify = repairAndOption.identifyBag(1L, 0, 1, 12L);
+      var catalystReforge = repairAndOption.identify(1L, 11L, 14L, 13L);
+      if (directIdentify.rolls().isEmpty() || bagIdentify.rolls().isEmpty() || catalystReforge.rolls().isEmpty()) {
+        throw new AssertionError("non-solo identify results empty");
+      }
+      checks++;
+
+      try (var obs = db.open()) {
+        long finalGold = UnifiedGameLedgerRepository.scalar(obs, "SELECT gold FROM game_character WHERE id=1");
+        if (legacyFallback) {
+          if (StockIdentity.table(obs, "economy_double_entry_journal")) {
+            throw new AssertionError("legacyFallback=true must skip creating/writing ledger journal");
+          }
+          checks++;
+          return checks;
+        }
+        // Verify all pairs balanced and no empty settlements
+        long unbalanced = UnifiedGameLedgerRepository.scalar(obs, """
+            SELECT count(*) FROM (
+              SELECT tx_id,pair_no FROM economy_double_entry_journal GROUP BY tx_id,pair_no
+              HAVING count(*)<>2 OR sum(delta_amount)<>0 OR sum(side)<>0
+            )
+            """);
+        if (unbalanced != 0) {
+          throw new AssertionError("unbalanced non-solo double-entry journal: " + unbalanced);
+        }
+        checks++;
+        // Verify each opcode row count
+        long guildRows = UnifiedGameLedgerRepository.scalar(obs, JOURNAL + " WHERE reason_opcode=0x1080 AND sink_account='system:guild_creation'");
+        long bankDepRows = UnifiedGameLedgerRepository.scalar(obs, JOURNAL + " WHERE reason_opcode=0xA1F5");
+        long bankDepTotal = UnifiedGameLedgerRepository.scalar(obs, "SELECT coalesce(sum(delta_amount),0) FROM economy_double_entry_journal WHERE reason_opcode=0xA1F5 AND side=1");
+        long bankWdrRows = UnifiedGameLedgerRepository.scalar(obs, JOURNAL + " WHERE reason_opcode=0xBD4D");
+        long bankWdrTotal = UnifiedGameLedgerRepository.scalar(obs, "SELECT coalesce(sum(delta_amount),0) FROM economy_double_entry_journal WHERE reason_opcode=0xBD4D AND side=1");
+        long bankExpRows = UnifiedGameLedgerRepository.scalar(obs, JOURNAL + " WHERE reason_opcode=0xE060 AND sink_account='system:bank_expansion'");
+        long craftRows = UnifiedGameLedgerRepository.scalar(obs, JOURNAL + " WHERE reason_opcode=0xE4E4 AND sink_account='system:craft'");
+        long repairRows = UnifiedGameLedgerRepository.scalar(obs, JOURNAL + " WHERE reason_opcode=0xD1E1 AND sink_account='system:repair'");
+        long identifyRows = UnifiedGameLedgerRepository.scalar(obs, JOURNAL + " WHERE reason_opcode=0x2845 AND sink_account='system:identify'");
+        long catalystRows = UnifiedGameLedgerRepository.scalar(obs, JOURNAL + " WHERE reason_opcode=0xDAFF AND sink_account='system:reforge'");
+        if (guildRows != 2 || bankDepRows != 6 || bankDepTotal != bigTransfer
+            || bankWdrRows != 2 || bankWdrTotal != withdrawAmount || bankExpRows != 2
+            || craftRows != 2 || repairRows != 4 || identifyRows != 4 || catalystRows != 2) {
+          throw new AssertionError("non-solo ledger row counts mismatch: guild=" + guildRows
+              + " dep=" + bankDepRows + "(" + bankDepTotal + ") wdr=" + bankWdrRows + "(" + bankWdrTotal + ")"
+              + " exp=" + bankExpRows + " craft=" + craftRows + " repair=" + repairRows
+              + " identify=" + identifyRows + " catalyst=" + catalystRows);
+        }
+        checks++;
+        // Verify last GOLD balance_after on character:1 matches game_character.gold
+        long lastLedgerGold = UnifiedGameLedgerRepository.scalar(obs, """
+            SELECT balance_after FROM economy_double_entry_journal
+            WHERE asset_type='GOLD' AND ((source_account='character:1' AND side=-1) OR (sink_account='character:1' AND side=1))
+            ORDER BY tx_id DESC, pair_no DESC LIMIT 1
+            """);
+        if (lastLedgerGold != finalGold) {
+          throw new AssertionError("ledger gold mismatch: ledger=" + lastLedgerGold + " wallet=" + finalGold);
+        }
+        checks++;
+      }
+    }
+    return checks;
   }
 }

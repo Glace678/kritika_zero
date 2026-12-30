@@ -212,7 +212,7 @@ public final class RepairAndOptionService {
             }
           }
 
-          recordOrdinaryRepair(connection, owner, fee, wallet, selected);
+          recordOrdinaryRepair(connection, owner, fee, wallet);
           return new Repair(wallet, fee, List.copyOf(changed));
         });
   }
@@ -238,8 +238,8 @@ public final class RepairAndOptionService {
   }
 
   private void recordOrdinaryRepair(
-      Connection connection, long owner, int fee, long wallet, Long selected) throws SQLException {
-    if (selected == null && fee > 0 && db.solo().enabled() && UnifiedGameLedgerRepository.enabled()) {
+      Connection connection, long owner, int fee, long wallet) throws SQLException {
+    if (fee > 0 && UnifiedGameLedgerRepository.enabled()) {
       var journal = new UnifiedGameLedgerRepository(connection, 0xD1E1, null);
       journal.consume(owner, "repair", "GOLD", 0, fee, wallet);
     }
@@ -276,7 +276,7 @@ public final class RepairAndOptionService {
           var consumed = new ArrayList<RewardInventory.Removed>();
           int fee = 0;
           if (good) {
-            boolean journal = db.solo().enabled() && UnifiedGameLedgerRepository.enabled();
+            boolean journal = UnifiedGameLedgerRepository.enabled();
             int opcode = reassign ? 0xCA0C : 0xDAFF;
             try {
               consumed.add(useCatalyst(connection, owner, catalyst, journal, opcode));
@@ -294,9 +294,7 @@ public final class RepairAndOptionService {
                   SOURCE, currentGear.id, owner) != 1) {
             throw new SQLException("Identification state not persisted");
           }
-          if (tab != null) {
-            recordIdentifyGold(connection, owner, fee, wallet);
-          }
+          recordIdentifyGold(connection, owner, fee, wallet);
           return new Identification(
               wallet, currentGear.id, currentGear.worn, rolled, List.copyOf(consumed));
         });
@@ -304,7 +302,7 @@ public final class RepairAndOptionService {
 
   private void recordIdentifyGold(Connection connection, long owner, int fee, long wallet)
       throws SQLException {
-    if (fee > 0 && db.solo().enabled() && UnifiedGameLedgerRepository.enabled()) {
+    if (fee > 0 && UnifiedGameLedgerRepository.enabled()) {
       var journal = new UnifiedGameLedgerRepository(connection, 0x2845, null);
       journal.consume(owner, "identify", "GOLD", 0, fee, wallet);
     }
