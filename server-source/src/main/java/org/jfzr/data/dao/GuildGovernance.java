@@ -98,9 +98,9 @@ final class GuildGovernance {
             return new GuildDao.Change(1, currentGuild, 0L, false);
           }
 
+          String actorGrade = GuildMembership.grade(connection, kickId, currentGuild.oid());
           if (!currentGuild.novice()
-              && List.of("MASTER", "MANAGER")
-                  .contains(GuildMembership.grade(connection, kickId, currentGuild.oid()))) {
+              && hasAuthority(connection, currentGuild.oid(), actorGrade, "KICK", true)) {
             long identifier = 0L;
             String currentKey = "";
 
@@ -122,8 +122,7 @@ final class GuildGovernance {
               return new GuildDao.Change(2, currentGuild, 0L, false);
             } else if (identifier != kickId
                 && !currentKey.equals("MASTER")
-                && (!GuildMembership.grade(connection, kickId, currentGuild.oid()).equals("MANAGER")
-                    || !currentKey.equals("MANAGER"))) {
+                && ("MASTER".equals(actorGrade) || !currentKey.equals("MANAGER"))) {
               GuildMembership.remove(connection, identifier);
               GuildInvitations.revokeByInviter(connection, currentGuild.oid(), identifier);
               return new GuildDao.Change(0, currentGuild, identifier, true);
@@ -207,15 +206,20 @@ final class GuildGovernance {
 
           String currentGrade = GuildMembership.grade(connection, editId, currentGuild.oid());
           boolean enabled = currentGrade.equals("MASTER");
-          boolean currentEnabled = enabled || currentGrade.equals("MANAGER");
           if (inputKey.equals("notice")) {
+            boolean canNotice =
+                hasAuthority(connection, currentGuild.oid(), currentGrade, "NOTICE", true);
             return editGuildNotice(
-                connection, editId, currentGuild, currentEnabled, localEditKey, editKey2);
+                connection, editId, currentGuild, canNotice, localEditKey, editKey2);
           }
           if (inputKey.equals("promotion")) {
+            boolean canPromotion =
+                hasAuthority(connection, currentGuild.oid(), currentGrade, "PROMOTION", true);
             return editGuildPromotion(
-                connection, editId, currentGuild, currentEnabled, localEditKey);
+                connection, editId, currentGuild, canPromotion, localEditKey);
           }
+          boolean canMemo =
+              hasAuthority(connection, currentGuild.oid(), currentGrade, "MEMO", true);
           return editGuildMember(
               connection,
               editId,
@@ -225,7 +229,7 @@ final class GuildGovernance {
               editKey2,
               currentGuild,
               enabled,
-              currentEnabled);
+              canMemo);
         });
   }
 
@@ -420,5 +424,53 @@ final class GuildGovernance {
 
       return new GuildDao.Change(0, currentGuild, identifier, true);
     }
+  }
+
+  static boolean hasAuthority(
+      Connection connection,
+      long guildId,
+      String grade,
+      String authorityKey,
+      boolean defaultManagerAllowed)
+      throws SQLException {
+    if ("MASTER".equals(grade)) {
+      return true;
+    }
+    if (!hasAuthorityTable(connection)) {
+      return defaultManagerAllowed && "MANAGER".equals(grade);
+    }
+    String sql =
+        "SELECT granted_mask FROM guild_management_authority WHERE guild_id=? AND authority_key=?";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, guildId);
+      query.setString(2, authorityKey);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return defaultManagerAllowed && "MANAGER".equals(grade);
+        }
+        int mask = rows.getInt(1);
+        int bit = gradeBit(grade);
+        return bit != 0 && (mask & bit) != 0;
+      }
+    }
+  }
+
+  private static boolean hasAuthorityTable(Connection connection) throws SQLException {
+    String sql =
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='guild_management_authority'";
+    try (PreparedStatement query = connection.prepareStatement(sql);
+        ResultSet rows = query.executeQuery()) {
+      return rows.next();
+    }
+  }
+
+  private static int gradeBit(String grade) {
+    if ("MANAGER".equals(grade)) {
+      return 2;
+    }
+    if ("NORMAL".equals(grade)) {
+      return 4;
+    }
+    return 0;
   }
 }

@@ -5,20 +5,31 @@
 package org.jfzr.pvp;
 
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.UUID;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 
 public final class GuildExpeditionService {
@@ -38,6 +49,24 @@ public final class GuildExpeditionService {
   public static final Set<Integer> SUPPORTED_OPCODES = Set.of(
       OP_MY_STAGE_RECORDS, OP_MY_RANK_LIST, OP_MY_RANK_INFO,
       OP_CLEAR_INFO, OP_STAGE_TOP_RECORDS, OP_TOP_RANK_LIST);
+
+  public static final Set<Integer> ADVANCED_GUILD_OPCODES = Set.of(
+      OP_GUILD_DISTRIBUTE_DIA, OP_GUILD_UPDATE_AUTH);
+
+  public static final int AUTH_MASK_MASTER = 1;
+  public static final int AUTH_MASK_MANAGER = 2;
+  public static final int AUTH_MASK_NORMAL = 4;
+
+  public static final int AUTH_KEY_KICK = 1;
+  public static final int AUTH_KEY_NOTICE = 2;
+  public static final int AUTH_KEY_PROMOTION = 3;
+  public static final int AUTH_KEY_RECRUIT = 4;
+  public static final int AUTH_KEY_SIEGE = 5;
+  public static final int AUTH_KEY_DISTRIBUTE_DIA = 6;
+  public static final int AUTH_KEY_MEMO = 7;
+
+  private static final int AUTH_MAP_FIELD_TAG = 53856;
+  private static final int MAX_AUTH_ENTRIES = 64;
 
   private static final String[] SCHEMA_DDL = {
     "CREATE TABLE IF NOT EXISTS guild_expedition_run ("
@@ -61,7 +90,19 @@ public final class GuildExpeditionService {
         + "guild_id INTEGER NOT NULL, claimed_at INTEGER NOT NULL, "
         + "PRIMARY KEY (character_id, stage_hash, week_key))",
     "CREATE UNIQUE INDEX IF NOT EXISTS ux_guild_expedition_active_stage "
-        + "ON guild_expedition_run(guild_id, stage_hash) WHERE settled = 0"
+        + "ON guild_expedition_run(guild_id, stage_hash) WHERE settled = 0",
+    "CREATE TABLE IF NOT EXISTS guild_treasury_dia ("
+        + "guild_id INTEGER PRIMARY KEY, balance INTEGER NOT NULL DEFAULT 0 CHECK(balance >= 0), "
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS guild_dia_distribution ("
+        + "dist_id INTEGER PRIMARY KEY AUTOINCREMENT, request_key TEXT NOT NULL UNIQUE, "
+        + "guild_id INTEGER NOT NULL, actor_character_id INTEGER NOT NULL, "
+        + "target_character_id INTEGER NOT NULL, amount INTEGER NOT NULL CHECK(amount > 0), "
+        + "created_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS guild_management_authority ("
+        + "guild_id INTEGER NOT NULL, authority_key TEXT NOT NULL, "
+        + "granted_mask INTEGER NOT NULL, updated_at INTEGER NOT NULL, "
+        + "PRIMARY KEY(guild_id, authority_key))"
   };
 
   private GuildExpeditionService() {}
@@ -76,7 +117,7 @@ public final class GuildExpeditionService {
       long bossMaxHp, long bossRemainingHp, String state, boolean settled) {}
 
   public static boolean supports(int opcode) {
-    return SUPPORTED_OPCODES.contains(opcode);
+    return SUPPORTED_OPCODES.contains(opcode) || ADVANCED_GUILD_OPCODES.contains(opcode);
   }
 
   public static void ensureSchema(Connection conn) throws SQLException {
@@ -396,13 +437,16 @@ public final class GuildExpeditionService {
       overrides.put("Result", "SUCCESS");
       return;
     }
-    if (op == OP_GUILD_WITHDRAW_SIEGE || op == OP_GUILD_DISTRIBUTE_DIA) {
+    if (op == OP_GUILD_WITHDRAW_SIEGE) {
       overrides.put("Result", "UNSUPPORTED");
       return;
     }
+    if (op == OP_GUILD_DISTRIBUTE_DIA) {
+      handleDistributeDia(dao, characterId, packet.body(), overrides);
+      return;
+    }
     if (op == OP_GUILD_UPDATE_AUTH) {
-      overrides.put("Result", 1);
-      overrides.put("zenith.suppressUnresolvedReply", true);
+      handleUpdateManagementAuthority(dao, characterId, packet.body(), overrides);
     }
   }
 
@@ -508,6 +552,507 @@ public final class GuildExpeditionService {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getLong(1) : 1L;
       }
+    }
+  }
+
+  public static byte[] encodeDistributeDiaRequest(
+      int targetCharacterId, long amount, String requestKey) {
+    PacketWriter writer = new PacketWriter();
+    writer.u32(Integer.toUnsignedLong(targetCharacterId));
+    writer.u64(amount);
+    if (requestKey != null && !requestKey.isBlank()) {
+      writer.bytes(RoleListBuilder.wstr(requestKey));
+    }
+    return writer.toByteArray();
+  }
+
+  public static byte[] encodeUpdateAuthorityRequest(Map<Integer, Integer> authorities) {
+    PacketWriter writer = new PacketWriter();
+    writer.u16(AUTH_MAP_FIELD_TAG).u16(P12BinaryWireCodec.MAP_TYPE_TAG);
+    if (authorities == null || authorities.isEmpty()) {
+      writer.u32(0L);
+      return writer.toByteArray();
+    }
+    TreeMap<Integer, Integer> ordered = new TreeMap<>(authorities);
+    writer.u32(ordered.size());
+    for (Map.Entry<Integer, Integer> entry : ordered.entrySet()) {
+      writer.u32(Integer.toUnsignedLong(entry.getKey()));
+      writer.u32(Integer.toUnsignedLong(entry.getValue()));
+    }
+    return writer.toByteArray();
+  }
+
+  public static long depositGuildTreasuryDia(P12WaveStateDao dao, int guildId, long amount) {
+    if (dao == null || guildId <= 0 || amount <= 0L) {
+      throw new BusinessRejectionException("Invalid treasury deposit");
+    }
+    return dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      long now = System.currentTimeMillis();
+      String sql = "INSERT INTO guild_treasury_dia(guild_id,balance,updated_at) VALUES(?,?,?) "
+          + "ON CONFLICT(guild_id) DO UPDATE SET balance=balance+excluded.balance, "
+          + "updated_at=excluded.updated_at";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setInt(1, guildId);
+        ps.setLong(2, amount);
+        ps.setLong(3, now);
+        ps.executeUpdate();
+      }
+      return readTreasuryBalance(conn, guildId);
+    });
+  }
+
+  public static long readGuildTreasuryDia(Database db, long guildId) {
+    if (db == null || guildId <= 0L) {
+      return 0L;
+    }
+    try (Connection conn = db.open()) {
+      if (!PvpMatchService.hasTable(conn, "guild_treasury_dia")) {
+        return 0L;
+      }
+      return readTreasuryBalance(conn, guildId);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to read guild treasury dia", failure);
+    }
+  }
+
+  public static long readMemberReceivedDia(Database db, long guildId, long characterId) {
+    if (db == null || guildId <= 0L || characterId <= 0L) {
+      return 0L;
+    }
+    try (Connection conn = db.open()) {
+      if (!PvpMatchService.hasTable(conn, "guild_dia_distribution")) {
+        return 0L;
+      }
+      String sql = "SELECT COALESCE(SUM(amount),0) FROM guild_dia_distribution "
+          + "WHERE guild_id=? AND target_character_id=?";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, guildId);
+        ps.setLong(2, characterId);
+        try (ResultSet rs = ps.executeQuery()) {
+          return rs.next() ? rs.getLong(1) : 0L;
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to read member received dia", failure);
+    }
+  }
+
+  public static List<Map<String, Object>> readGuildManagementAuthorityWire(
+      Database db, long guildId) {
+    if (db == null || guildId <= 0L) {
+      return List.of();
+    }
+    try (Connection conn = db.open()) {
+      if (!PvpMatchService.hasTable(conn, "guild_management_authority")) {
+        return List.of();
+      }
+      Map<Integer, Integer> persisted = loadAuthorityMap(conn, guildId);
+      List<Map<String, Object>> wire = new ArrayList<>(persisted.size());
+      for (Map.Entry<Integer, Integer> entry : persisted.entrySet()) {
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("Key", (long) entry.getKey());
+        item.put("Value", (long) entry.getValue());
+        wire.add(item);
+      }
+      return wire;
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to read guild management authority", failure);
+    }
+  }
+
+  private record DistributeDiaRequest(int targetCharacterId, long amount, String requestKey) {}
+
+  private record ActorGuild(int guildId, String grade) {}
+
+  private static void handleDistributeDia(
+      P12WaveStateDao dao, int actorCharacterId, byte[] body, Map<String, Object> overrides) {
+    DistributeDiaRequest req = parseDistributeDiaRequest(body);
+    if (req == null) {
+      overrides.put("Result", "INVALID_PAYLOAD");
+      return;
+    }
+    if (req.amount() <= 0L || req.amount() > Integer.MAX_VALUE) {
+      overrides.put("Result", "INVALID_AMOUNT");
+      return;
+    }
+    if (actorCharacterId <= 0) {
+      overrides.put("Result", "UNAUTHORIZED");
+      return;
+    }
+    try {
+      dao.runAtomic(true, conn -> {
+        distributeDiaAtomic(conn, actorCharacterId, req);
+        return null;
+      });
+      overrides.put("Result", "OK");
+    } catch (BusinessRejectionException rejected) {
+      overrides.put("Result", rejected.getMessage());
+    }
+  }
+
+  private static void distributeDiaAtomic(
+      Connection conn, int actorCharacterId, DistributeDiaRequest req) throws SQLException {
+    ensureSchema(conn);
+    ActorGuild actor = loadAuthorizedActor(conn, actorCharacterId, false);
+    if (!canDistributeDia(conn, actor)) {
+      throw new BusinessRejectionException("UNAUTHORIZED");
+    }
+    if (!isGuildMember(conn, actor.guildId(), req.targetCharacterId())) {
+      throw new BusinessRejectionException("TARGET_NOT_IN_GUILD");
+    }
+    if (hasDistributionKey(conn, req.requestKey())) {
+      throw new BusinessRejectionException("DUPLICATE_REQUEST");
+    }
+    long now = System.currentTimeMillis();
+    deductTreasuryDia(conn, actor.guildId(), req.amount(), now);
+    long treasuryAfter = readTreasuryBalance(conn, actor.guildId());
+    long targetDiaAfter = creditCharacterDia(conn, req.targetCharacterId(), req.amount());
+    recordDiaDistribution(conn, req.requestKey(), actor.guildId(), actorCharacterId,
+        req.targetCharacterId(), req.amount(), now);
+    var ledger = new UnifiedGameLedgerRepository(
+        conn, OP_GUILD_DISTRIBUTE_DIA, "guild:dia:dist:" + req.requestKey());
+    ledger.transfer(
+        "guild:" + actor.guildId(),
+        UnifiedGameLedgerRepository.player(req.targetCharacterId()),
+        "DIA",
+        0L,
+        req.amount(),
+        treasuryAfter,
+        targetDiaAfter);
+  }
+
+  private static DistributeDiaRequest parseDistributeDiaRequest(byte[] body) {
+    if (body == null || body.length < 12) {
+      return null;
+    }
+    PacketReader reader = new PacketReader(body);
+    int targetCharacterId = (int) reader.u32();
+    long amount = reader.u64();
+    if (targetCharacterId <= 0) {
+      return null;
+    }
+    String requestKey;
+    if (reader.remaining() == 0) {
+      requestKey = "auto:" + targetCharacterId + ":" + amount + ":" + UUID.randomUUID();
+    } else {
+      requestKey = readStrictWideString(reader);
+      if (requestKey == null || requestKey.isBlank() || reader.remaining() != 0) {
+        return null;
+      }
+    }
+    return new DistributeDiaRequest(targetCharacterId, amount, requestKey);
+  }
+
+  private static String readStrictWideString(PacketReader reader) {
+    if (reader.remaining() < 2) {
+      return null;
+    }
+    int codeUnits = reader.u16();
+    if (codeUnits < 1 || codeUnits * 2 > reader.remaining()) {
+      return null;
+    }
+    byte[] raw = reader.bytes(codeUnits * 2);
+    if (raw[raw.length - 1] != 0 || raw[raw.length - 2] != 0) {
+      return null;
+    }
+    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+  }
+
+  private static ActorGuild loadAuthorizedActor(
+      Connection conn, int actorCharacterId, boolean masterOnly) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "guild_member") || !hasGuildMemberGradeColumn(conn)) {
+      throw new BusinessRejectionException("UNAUTHORIZED");
+    }
+    int guildId = 0;
+    String grade = "";
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT guild_id, grade FROM guild_member WHERE character_id=?")) {
+      ps.setInt(1, actorCharacterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          guildId = rs.getInt(1);
+          grade = rs.getString(2);
+        }
+      }
+    }
+    if (guildId <= 0 || isNoviceGuild(conn, guildId)) {
+      throw new BusinessRejectionException("UNAUTHORIZED");
+    }
+    if (masterOnly && !"MASTER".equals(grade)) {
+      throw new BusinessRejectionException("UNAUTHORIZED");
+    }
+    return new ActorGuild(guildId, grade == null ? "" : grade);
+  }
+
+  private static boolean isNoviceGuild(Connection conn, int guildId) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "game_guild")) {
+      return false;
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT novice FROM game_guild WHERE id=?")) {
+      ps.setInt(1, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return !rs.next() || rs.getInt(1) != 0;
+      }
+    }
+  }
+
+  private static boolean canDistributeDia(Connection conn, ActorGuild actor) throws SQLException {
+    if ("MASTER".equals(actor.grade())) {
+      return true;
+    }
+    if (!"MANAGER".equals(actor.grade())) {
+      return false;
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT granted_mask FROM guild_management_authority WHERE guild_id=? AND authority_key=?")) {
+      ps.setInt(1, actor.guildId());
+      ps.setString(2, authorityKeyName(AUTH_KEY_DISTRIBUTE_DIA));
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() && (rs.getInt(1) & AUTH_MASK_MANAGER) != 0;
+      }
+    }
+  }
+
+  private static boolean isGuildMember(Connection conn, int guildId, int targetCharacterId)
+      throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT 1 FROM guild_member WHERE character_id=? AND guild_id=?")) {
+      ps.setInt(1, targetCharacterId);
+      ps.setInt(2, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean hasDistributionKey(Connection conn, String requestKey) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT 1 FROM guild_dia_distribution WHERE request_key=?")) {
+      ps.setString(1, requestKey);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static void deductTreasuryDia(Connection conn, int guildId, long amount, long now)
+      throws SQLException {
+    String sql = "UPDATE guild_treasury_dia SET balance = balance - ?, updated_at = ? "
+        + "WHERE guild_id = ? AND balance >= ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, amount);
+      ps.setLong(2, now);
+      ps.setInt(3, guildId);
+      ps.setLong(4, amount);
+      if (ps.executeUpdate() != 1) {
+        throw new BusinessRejectionException("INSUFFICIENT_DIA");
+      }
+    }
+  }
+
+  private static long readTreasuryBalance(Connection conn, long guildId) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT balance FROM guild_treasury_dia WHERE guild_id=?")) {
+      ps.setLong(1, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static long creditCharacterDia(Connection conn, int targetCharacterId, long amount)
+      throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "game_character")) {
+      throw new BusinessRejectionException("TARGET_NOT_FOUND");
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE game_character SET dia = dia + ? WHERE id = ?")) {
+      ps.setLong(1, amount);
+      ps.setInt(2, targetCharacterId);
+      if (ps.executeUpdate() != 1) {
+        throw new BusinessRejectionException("TARGET_NOT_FOUND");
+      }
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT dia FROM game_character WHERE id = ?")) {
+      ps.setInt(1, targetCharacterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new BusinessRejectionException("TARGET_NOT_FOUND");
+        }
+        return rs.getLong(1);
+      }
+    }
+  }
+
+  private static void recordDiaDistribution(
+      Connection conn, String requestKey, int guildId, int actorCharacterId,
+      int targetCharacterId, long amount, long now) throws SQLException {
+    String sql = "INSERT INTO guild_dia_distribution("
+        + "request_key,guild_id,actor_character_id,target_character_id,amount,created_at) "
+        + "VALUES(?,?,?,?,?,?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, requestKey);
+      ps.setInt(2, guildId);
+      ps.setInt(3, actorCharacterId);
+      ps.setInt(4, targetCharacterId);
+      ps.setLong(5, amount);
+      ps.setLong(6, now);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void handleUpdateManagementAuthority(
+      P12WaveStateDao dao, int actorCharacterId, byte[] body, Map<String, Object> overrides) {
+    Map<Integer, Integer> requested = parseUpdateAuthorityRequest(body);
+    if (requested == null || requested.isEmpty() || actorCharacterId <= 0) {
+      rejectAuthorityUpdate(overrides);
+      return;
+    }
+    try {
+      Map<Integer, Integer> persisted = dao.runAtomic(true, conn -> {
+        ensureSchema(conn);
+        ActorGuild actor = loadAuthorizedActor(conn, actorCharacterId, true);
+        upsertAuthorityEntries(conn, actor.guildId(), requested, System.currentTimeMillis());
+        return loadAuthorityMap(conn, actor.guildId());
+      });
+      overrides.put("Result", 0);
+      overrides.put("ManagementAuthorityList", toAuthorityContainerPayload(persisted));
+      overrides.remove("zenith.suppressUnresolvedReply");
+    } catch (BusinessRejectionException rejected) {
+      rejectAuthorityUpdate(overrides);
+    }
+  }
+
+  private static void rejectAuthorityUpdate(Map<String, Object> overrides) {
+    overrides.put("Result", 1);
+    overrides.put("zenith.suppressUnresolvedReply", true);
+  }
+
+  private static Map<Integer, Integer> parseUpdateAuthorityRequest(byte[] body) {
+    if (body == null || body.length < 8) {
+      return null;
+    }
+    PacketReader reader = new PacketReader(body);
+    int firstWord = reader.u16();
+    int secondWord = reader.u16();
+    long count;
+    if (secondWord == P12BinaryWireCodec.MAP_TYPE_TAG && body.length >= 8) {
+      count = reader.u32();
+    } else {
+      reader = new PacketReader(body);
+      count = reader.u32();
+    }
+    if (count <= 0L || count > MAX_AUTH_ENTRIES || reader.remaining() != count * 8L) {
+      return null;
+    }
+    TreeMap<Integer, Integer> result = new TreeMap<>();
+    for (int i = 0; i < count; i++) {
+      int keyId = (int) reader.u32();
+      int mask = (int) reader.u32();
+      if (keyId <= 0 || mask < 0) {
+        return null;
+      }
+      result.put(keyId, mask);
+    }
+    return result;
+  }
+
+  private static void upsertAuthorityEntries(
+      Connection conn, int guildId, Map<Integer, Integer> entries, long now) throws SQLException {
+    String sql = "INSERT INTO guild_management_authority("
+        + "guild_id,authority_key,granted_mask,updated_at) VALUES(?,?,?,?) "
+        + "ON CONFLICT(guild_id,authority_key) DO UPDATE SET "
+        + "granted_mask=excluded.granted_mask, updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (Map.Entry<Integer, Integer> entry : entries.entrySet()) {
+        ps.setInt(1, guildId);
+        ps.setString(2, authorityKeyName(entry.getKey()));
+        ps.setInt(3, entry.getValue());
+        ps.setLong(4, now);
+        ps.executeUpdate();
+      }
+    }
+  }
+
+  private static Map<Integer, Integer> loadAuthorityMap(Connection conn, long guildId)
+      throws SQLException {
+    TreeMap<Integer, Integer> map = new TreeMap<>();
+    String sql = "SELECT authority_key, granted_mask FROM guild_management_authority "
+        + "WHERE guild_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          int keyId = authorityKeyId(rs.getString(1));
+          if (keyId > 0) {
+            map.put(keyId, rs.getInt(2));
+          }
+        }
+      }
+    }
+    return map;
+  }
+
+  private static P12BinaryWireCodec.ContainerPayload toAuthorityContainerPayload(
+      Map<Integer, Integer> persisted) {
+    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(persisted.size());
+    for (Map.Entry<Integer, Integer> entry : persisted.entrySet()) {
+      entries.add(new AbstractMap.SimpleImmutableEntry<>(
+          int32Le(entry.getKey()), int32Le(entry.getValue())));
+    }
+    return P12BinaryWireCodec.ContainerPayload.mapOf(entries);
+  }
+
+  private static byte[] int32Le(int value) {
+    return new byte[] {
+      (byte) (value & 0xFF),
+      (byte) ((value >>> 8) & 0xFF),
+      (byte) ((value >>> 16) & 0xFF),
+      (byte) ((value >>> 24) & 0xFF)
+    };
+  }
+
+  public static String authorityKeyName(int keyId) {
+    return switch (keyId) {
+      case AUTH_KEY_KICK -> "KICK";
+      case AUTH_KEY_NOTICE -> "NOTICE";
+      case AUTH_KEY_PROMOTION -> "PROMOTION";
+      case AUTH_KEY_RECRUIT -> "RECRUIT";
+      case AUTH_KEY_SIEGE -> "SIEGE";
+      case AUTH_KEY_DISTRIBUTE_DIA -> "DISTRIBUTE_DIA";
+      case AUTH_KEY_MEMO -> "MEMO";
+      default -> "AUTH_" + keyId;
+    };
+  }
+
+  public static int authorityKeyId(String keyName) {
+    if (keyName == null || keyName.isBlank()) {
+      return 0;
+    }
+    return switch (keyName) {
+      case "KICK" -> AUTH_KEY_KICK;
+      case "NOTICE" -> AUTH_KEY_NOTICE;
+      case "PROMOTION" -> AUTH_KEY_PROMOTION;
+      case "RECRUIT" -> AUTH_KEY_RECRUIT;
+      case "SIEGE" -> AUTH_KEY_SIEGE;
+      case "DISTRIBUTE_DIA" -> AUTH_KEY_DISTRIBUTE_DIA;
+      case "MEMO" -> AUTH_KEY_MEMO;
+      default -> parseGenericAuthorityId(keyName);
+    };
+  }
+
+  private static int parseGenericAuthorityId(String keyName) {
+    if (!keyName.startsWith("AUTH_")) {
+      return 0;
+    }
+    try {
+      int parsed = Integer.parseInt(keyName.substring(5));
+      return Math.max(0, parsed);
+    } catch (NumberFormatException ignored) {
+      return 0;
     }
   }
 }
