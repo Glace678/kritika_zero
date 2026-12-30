@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -320,6 +321,27 @@ public final class P12EconomyService {
   public static BettingPoolSummary loadBettingPoolSummary(P12WaveStateDao stateDao, int roundId, int characterId) {
     ensureBettingSchema(stateDao);
     return stateDao.runAtomic(false, conn -> readBettingPoolInTx(conn, roundId, characterId));
+  }
+
+  public static boolean hasPendingBettingTickets(P12WaveStateDao stateDao, long charId) {
+    if (stateDao == null || charId <= 0L) {
+      return false;
+    }
+    return stateDao.runAtomic(false, conn -> hasPendingBettingTickets(conn, charId));
+  }
+
+  public static boolean hasPendingBettingTickets(Connection conn, long charId) throws SQLException {
+    Objects.requireNonNull(conn, "connection");
+    if (charId <= 0L || !TradeModels.tableExists(conn, "p12_betting_ticket")) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM p12_betting_ticket WHERE character_id = ? AND status = 'PLACED' LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, charId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
   }
 
   private static boolean handleBettingAndLucky(
@@ -755,17 +777,7 @@ public final class P12EconomyService {
       int chunk = (int) Math.min(remaining, (long) Integer.MAX_VALUE);
       partIndex++;
       String sourceKey = "betting:payout:" + roundId + ":" + characterId + ":" + partIndex;
-      long mailId = MailService.deliverCurrencyMail(
-          conn,
-          characterId,
-          sourceKey,
-          "竞猜奖金发放",
-          "您的竞猜奖金因钱包余额接近上限已通过系统邮件发放。",
-          chunk,
-          0L,
-          0L,
-          "竞猜系统",
-          "BETTING");
+      long mailId = deliverBettingPayoutMailInTx(conn, characterId, sourceKey, chunk);
       poolBalance = Math.max(0L, poolBalance - chunk);
       ledger.transfer(
           poolAccount, "escrow:mail:" + characterId + ":" + mailId, "GOLD", 0L, chunk, poolBalance, chunk);
@@ -773,6 +785,28 @@ public final class P12EconomyService {
     }
   }
 
+  private static long deliverBettingPayoutMailInTx(
+      Connection conn, int characterId, String sourceKey, int payoutGold) {
+    try {
+      long mailId = MailService.deliverCurrencyMail(
+          conn,
+          characterId,
+          sourceKey,
+          "竞猜奖金发放",
+          "您的竞猜奖金因钱包余额接近上限已通过系统邮件发放。",
+          payoutGold,
+          0L,
+          0L,
+          "竞猜系统",
+          "BETTING");
+      if (mailId <= 0L) {
+        throw new BusinessRejectionException("Invalid betting payout mail id");
+      }
+      return mailId;
+    } catch (IllegalArgumentException | SQLException failure) {
+      throw new BusinessRejectionException("Failed to deliver betting payout mail: " + failure.getMessage());
+    }
+  }
   public static long computeDistributablePool(long totalPool, int feeBps) {
     if (totalPool <= 0L) {
       return 0L;
@@ -797,7 +831,6 @@ public final class P12EconomyService {
       throw new BusinessRejectionException("Betting ticket payout exceeds 64-bit range");
     }
   }
-
   private static int findClaimableSettledRound(Connection conn, int characterId) throws SQLException {
     String sql = "SELECT t.round_id FROM p12_betting_ticket t JOIN p12_betting_round r ON r.round_id = t.round_id"
         + " WHERE t.character_id = ? AND t.status = 'PLACED' AND r.state = 'SETTLED'"
@@ -829,8 +862,12 @@ public final class P12EconomyService {
       }
     }
     for (long[] t : tickets) {
-      totalPayout = Math.addExact(
-          totalPayout, settleSingleTicketInTx(conn, t, winOpt, refundAll, distributable, winPool, now));
+      long ticketPayout = settleSingleTicketInTx(conn, t, winOpt, refundAll, distributable, winPool, now);
+      try {
+        totalPayout = Math.addExact(totalPayout, ticketPayout);
+      } catch (ArithmeticException overflow) {
+        throw new BusinessRejectionException("Betting total payout overflow");
+      }
     }
     return totalPayout;
   }

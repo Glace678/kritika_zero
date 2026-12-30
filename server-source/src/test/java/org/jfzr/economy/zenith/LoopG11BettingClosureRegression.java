@@ -7,6 +7,7 @@
 package org.jfzr.economy.zenith;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.math.BigInteger;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -180,6 +181,17 @@ public final class LoopG11BettingClosureRegression {
         + "(101,1,'Alice',100000,1000,NULL,''),"
         + "(102,2,'Bob',100000,1000,NULL,''),"
         + "(103,3,'Carol',100000,1000,NULL,'')");
+    exec(db, "CREATE TABLE IF NOT EXISTS track2_mail ("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        + "owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+        + "milestone INTEGER NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL,"
+        + "sent_at INTEGER NOT NULL, gold INTEGER NOT NULL CHECK(gold>=0),"
+        + "item TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity>=0),"
+        + "is_read INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 0,"
+        + "deleted INTEGER NOT NULL DEFAULT 0, UNIQUE(owner,milestone))");
+    exec(db, "CREATE TABLE IF NOT EXISTS p4_mail_delivery ("
+        + "owner INTEGER NOT NULL, source_key TEXT NOT NULL,"
+        + "mail_id INTEGER NOT NULL UNIQUE, PRIMARY KEY(owner,source_key))");
   }
 
   private static void verifyDefaultFlagAndPayoutLedger(Database db, P12WaveStateDao dao) throws Exception {
@@ -340,6 +352,127 @@ public final class LoopG11BettingClosureRegression {
         System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, prev);
       }
     }
+  }
+
+  private static void verifyFullWalletMailFallbackAndPendingGuard(Database db, P12WaveStateDao dao) throws Exception {
+    Session alice = makeSession(101, 1L, "Alice");
+    Session bob = makeSession(102, 2L, "Bob");
+    check(!P12EconomyService.hasPendingBettingTickets(dao, 101L),
+        "Alice has no pending betting tickets before round 105");
+
+    long savedAliceGold = goldOf(db, 101);
+    long aliceMailBefore = queryLong(db, "SELECT COUNT(*) FROM track2_mail WHERE owner = 101");
+    P12EconomyService.openBettingRound(dao, 110, System.currentTimeMillis() + 60_000L, 500);
+    check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(1000).toByteArray())) == 0, "Alice bets 1000 on opt1 in round 110");
+    check(resultCode(dispatch(db, bob, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(2).u32(3000).toByteArray())) == 0, "Bob bets 3000 on opt2 in round 110");
+    check(P12EconomyService.hasPendingBettingTickets(dao, 101L),
+        "Alice has pending betting ticket while round 110 is OPEN");
+    try (Connection conn = db.open()) {
+      check(P12EconomyService.hasPendingBettingTickets(conn, 101L),
+          "Connection overload reports pending betting ticket for Alice");
+    }
+
+    // PROBE8: Winner wallet at MAX_GOLD (Integer.MAX_VALUE) -> payout 3800 must fall back to currency mail.
+    P12EconomyService.settleBettingRound(dao, 110, 1, "Probe8Winner");
+    check(P12EconomyService.hasPendingBettingTickets(dao, 101L),
+        "Alice still has pending betting ticket after settle before claim");
+    exec(db, "UPDATE game_character SET gold = " + Integer.MAX_VALUE + " WHERE id = 101");
+
+    // Verify atomic rollback when mail delivery fails.
+    long journalBeforeFail = queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal");
+    exec(db, "CREATE TRIGGER fail_bet_mail BEFORE INSERT ON track2_mail"
+        + " BEGIN SELECT RAISE(ABORT, 'mail_delivery_failed'); END");
+    Map<String, Object> failedReward = dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0]);
+    exec(db, "DROP TRIGGER fail_bet_mail");
+    check(Boolean.FALSE.equals(failedReward.get("IsSucceeded")),
+        "mail delivery failure rejects betting reward");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = 110 AND character_id = 101"
+        + " AND status = 'PLACED'") == 1L, "mail failure rolled back ticket status to PLACED");
+    check(P12EconomyService.hasPendingBettingTickets(dao, 101L),
+        "pending ticket guard remains true after mail failure rollback");
+    check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal") == journalBeforeFail,
+        "mail failure rolled back double-entry journal");
+    check(queryLong(db, "SELECT COUNT(*) FROM track2_mail WHERE owner = 101") == aliceMailBefore,
+        "mail failure created zero new mail rows");
+
+    // Now claim succeeds via system currency mail.
+    Map<String, Object> reward = dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0]);
+    check(Boolean.TRUE.equals(reward.get("IsSucceeded")), "PROBE8 full-wallet winner claim succeeds");
+    check(goldOf(db, 101) == Integer.MAX_VALUE, "PROBE8 full-wallet stays at MAX_GOLD");
+    check(queryLong(db, "SELECT COUNT(*) FROM track2_mail WHERE owner = 101 AND gold = 3800 AND claimed = 0") == 1L,
+        "PROBE8 winner received unclaimed 3800 Gold system mail");
+    check(queryLong(db, "SELECT COUNT(*) FROM mail_currency_meta m JOIN track2_mail t ON t.id = m.mail_id"
+        + " WHERE t.owner = 101 AND m.mail_kind = 'BETTING'") >= 1L,
+        "PROBE8 payout mail tagged with BETTING mail_kind");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = 110 AND character_id = 101"
+        + " AND status = 'CLAIMED'") == 1L, "PROBE8 ticket marked CLAIMED");
+    check(!P12EconomyService.hasPendingBettingTickets(dao, 101L),
+        "pending ticket guard returns false after full-wallet claim");
+
+    // Repeat claim must be blocked idempotently with no duplicate mail.
+    Map<String, Object> dupReward = dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0]);
+    check(Boolean.FALSE.equals(dupReward.get("IsSucceeded")),
+        "PROBE8 repeat claim blocked idempotently");
+    check(queryLong(db, "SELECT COUNT(*) FROM track2_mail WHERE owner = 101") == aliceMailBefore + 1L,
+        "PROBE8 repeat claim did not create duplicate mail");
+    long round110Net = queryLong(db,
+        "SELECT COALESCE(SUM(CASE WHEN sink_account = ? AND side = 1 THEN delta_amount"
+            + " WHEN source_account = ? AND side = -1 THEN delta_amount ELSE 0 END), 0)"
+            + " FROM economy_double_entry_journal",
+        "betting:round:110", "betting:round:110");
+    check(round110Net == 200L, "betting:round:110 retains exact 200 fee after 3800 mail payout");
+    exec(db, "UPDATE game_character SET gold = " + savedAliceGold + " WHERE id = 101");
+    verifyJournalBalanced(db);
+  }
+
+  private static void verifyBigIntegerFullWalletAndCeilingBoundary(Database db, P12WaveStateDao dao) throws Exception {
+    Session alice = makeSession(101, 1L, "Alice");
+    Session carol = makeSession(103, 3L, "Carol");
+
+    // Huge pool where stake * distributable >> Long.MAX_VALUE and Alice wallet is MAX_GOLD -> mail fallback.
+    long savedAliceGold = goldOf(db, 101);
+    P12EconomyService.openBettingRound(dao, 111, System.currentTimeMillis() + 60_000L, 500);
+    long chunk = Long.MAX_VALUE / 1000L;
+    for (int i = 0; i < 10; i++) {
+      exec(db, "INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
+          + " VALUES(102, 111, 1, " + chunk + ", 'PLACED', 1)");
+    }
+    long aliceStake = 1_000_000_000L;
+    exec(db, "INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
+        + " VALUES(101, 111, 1, " + aliceStake + ", 'PLACED', 1)");
+    P12EconomyService.settleBettingRound(dao, 111, 1, "BigIntFullWallet");
+    long totalPool = chunk * 10L + aliceStake;
+    long expectedPayout = BigInteger.valueOf(aliceStake)
+        .multiply(BigInteger.valueOf(P12EconomyService.computeDistributablePool(totalPool, 500)))
+        .divide(BigInteger.valueOf(totalPool))
+        .longValueExact();
+    exec(db, "UPDATE game_character SET gold = " + Integer.MAX_VALUE + " WHERE id = 101");
+    Map<String, Object> bigReward = dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0]);
+    check(Boolean.TRUE.equals(bigReward.get("IsSucceeded")),
+        "BigInteger huge pool full-wallet claim succeeds via mail");
+    check(queryLong(db, "SELECT COUNT(*) FROM track2_mail WHERE owner = 101 AND gold = ? AND claimed = 0",
+        expectedPayout) == 1L, "BigInteger exact floor payout delivered to mail");
+    check(!P12EconomyService.hasPendingBettingTickets(dao, 101L),
+        "Alice has no pending tickets after BigInteger full-wallet claim");
+    exec(db, "UPDATE game_character SET gold = " + savedAliceGold + " WHERE id = 101");
+
+    // Multi-ticket combined payout exceeding Integer.MAX_VALUE delivered cleanly via chunked currency mails.
+    P12EconomyService.openBettingRound(dao, 112, System.currentTimeMillis() + 60_000L, 0);
+    exec(db, "INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
+        + " VALUES(103, 112, 1, 1500000000, 'PLACED', 1)");
+    exec(db, "INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
+        + " VALUES(103, 112, 1, 1500000000, 'PLACED', 1)");
+    P12EconomyService.settleBettingRound(dao, 112, 1, "MultiTicketChunked");
+    Map<String, Object> chunkedReward = dispatch(db, carol, P12EconomyService.OP_BETTING_REWARD, new byte[0]);
+    check(Boolean.TRUE.equals(chunkedReward.get("IsSucceeded")),
+        "combined payout exceeding Integer.MAX_VALUE succeeds via chunked mail delivery");
+    check(!P12EconomyService.hasPendingBettingTickets(dao, 103L),
+        "Carol tickets cleared after chunked payout delivery");
+    check(queryLong(db, "SELECT COALESCE(SUM(gold), 0) FROM track2_mail WHERE owner = 103") == 3_000_000_000L,
+        "chunked payout mails sum to exact 3000000000");
+    verifyJournalBalanced(db);
   }
 
   private static void verifyJournalBalanced(Database db) throws Exception {
@@ -568,6 +701,8 @@ public final class LoopG11BettingClosureRegression {
         verifyBettingInfoAndGuildCompWire(db, dao);
         verifyOnlineEnvelopeValidation(db, dao);
         verifyFullWalletMailFallbackAndBigIntegerPayout(db, dao);
+        verifyFullWalletMailFallbackAndPendingGuard(db, dao);
+        verifyBigIntegerFullWalletAndCeilingBoundary(db, dao);
         verifyRoundImmutabilityAndSoftDeleteGuard(db, dao);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
