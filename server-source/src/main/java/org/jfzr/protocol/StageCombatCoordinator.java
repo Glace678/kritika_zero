@@ -8,11 +8,308 @@ import org.jfzr.combat.NativeLaunchBook;
 import org.jfzr.combat.SkillBlessingBook;
 import org.jfzr.combat.SkillCast;
 
+import java.util.HashMap;
 import java.util.Map;
+import java.util.WeakHashMap;
+import org.jfzr.combat.EncounterGeometry;
 import org.jfzr.data.Database;
 import org.jfzr.session.Session;
 
-final class StageCombatCoordinator {
+public final class StageCombatCoordinator {
+  public static final long COMBO_DECAY_NANOS = 4_000_000_000L;
+  private static final int OP_REBIRTH_POS = 0x0968;
+  private static final WeakHashMap<StageCombatState, RoomFeedbackState> FEEDBACK_STATES =
+      new WeakHashMap<>();
+
+  public record ComboSnapshot(int comboCount, int maxCombo, long lastHitNanos) {}
+
+  record NpcHeight(double currentY, double groundY) {}
+
+  private static final class NpcPoseState {
+    double x;
+    double z;
+    double faceX;
+    double faceZ;
+    double currentY;
+    double groundY;
+    long updatedAtNanos;
+
+    NpcPoseState(double x, double y, double z, double faceX, double faceZ) {
+      this.x = x;
+      this.z = z;
+      this.faceX = faceX;
+      this.faceZ = faceZ;
+      this.currentY = y;
+      this.groundY = y;
+    }
+  }
+
+  private static final class RoomFeedbackState {
+    long entryGeneration;
+    final Map<Integer, NpcPoseState> npcPoses = new HashMap<>();
+    final Map<Integer, Long> counterWindows = new HashMap<>();
+    int comboCount;
+    int maxCombo;
+    long lastHitNanos;
+
+    RoomFeedbackState(long entryGeneration) {
+      this.entryGeneration = entryGeneration;
+    }
+
+    void resetSector(long nextGeneration) {
+      entryGeneration = nextGeneration;
+      npcPoses.clear();
+      counterWindows.clear();
+      comboCount = 0;
+      lastHitNanos = 0L;
+    }
+  }
+
+  private static RoomFeedbackState feedbackState(StageCombatState room) {
+    if (room == null) {
+      return null;
+    }
+    RoomFeedbackState state;
+    synchronized (FEEDBACK_STATES) {
+      state = FEEDBACK_STATES.computeIfAbsent(
+          room, r -> new RoomFeedbackState(r.sectors.entryGeneration));
+    }
+    synchronized (state) {
+      long generation = room.sectors.entryGeneration;
+      if (state.entryGeneration != generation) {
+        state.resetSector(generation);
+      }
+    }
+    return state;
+  }
+
+  static void registerNpcPose(
+      StageCombatState room, int npcSerial, double x, double y, double z, double dx, double dz) {
+    if (room == null || npcSerial == 0) {
+      return;
+    }
+    RoomFeedbackState state = feedbackState(room);
+    double safeX = Double.isFinite(x) ? x : Double.NaN;
+    double safeY = Double.isFinite(y) ? y : Double.NaN;
+    double safeZ = Double.isFinite(z) ? z : Double.NaN;
+    double safeDx = Double.isFinite(dx) ? dx : Double.NaN;
+    double safeDz = Double.isFinite(dz) ? dz : Double.NaN;
+    synchronized (state) {
+      state.npcPoses.put(npcSerial, new NpcPoseState(safeX, safeY, safeZ, safeDx, safeDz));
+    }
+  }
+
+  static void registerNpcBase(StageCombatState room, Session clientSession, int npcSerial) {
+    if (room == null || npcSerial == 0) {
+      return;
+    }
+    double x = Double.NaN;
+    double y = Double.NaN;
+    double z = Double.NaN;
+    if (clientSession != null) {
+      float[] npcPos = clientSession.lootPosition(npcSerial);
+      if (npcPos != null && npcPos.length >= 3
+          && Float.isFinite(npcPos[0]) && Float.isFinite(npcPos[1]) && Float.isFinite(npcPos[2])) {
+        x = npcPos[0];
+        y = npcPos[1];
+        z = npcPos[2];
+      } else {
+        y = knownSessionHeight(clientSession, npcSerial);
+      }
+    }
+    registerNpcPose(room, npcSerial, x, y, z, Double.NaN, Double.NaN);
+  }
+
+  static double knownSessionHeight(Session clientSession, int npcSerial) {
+    if (clientSession == null) {
+      return Double.NaN;
+    }
+    float[] npcPos = clientSession.lootPosition(npcSerial);
+    if (npcPos != null && npcPos.length >= 3 && Float.isFinite(npcPos[1])) {
+      return npcPos[1];
+    }
+    float[] scenePos = clientSession.scenePosition();
+    if (scenePos != null && scenePos.length >= 3 && Float.isFinite(scenePos[1])) {
+      return scenePos[1];
+    }
+    return Double.NaN;
+  }
+
+  static NpcHeight npcHeight(StageCombatState room, int npcSerial, long now, long maxAgeNanos) {
+    RoomFeedbackState state = feedbackState(room);
+    if (state == null || npcSerial == 0) {
+      return null;
+    }
+    synchronized (state) {
+      NpcPoseState pose = state.npcPoses.get(npcSerial);
+      if (pose == null || !Double.isFinite(pose.currentY) || !Double.isFinite(pose.groundY)) {
+        return null;
+      }
+      if (pose.updatedAtNanos != 0L && maxAgeNanos > 0L) {
+        long age = now - pose.updatedAtNanos;
+        if (age < 0L || age >= maxAgeNanos) {
+          return null;
+        }
+      }
+      return new NpcHeight(pose.currentY, pose.groundY);
+    }
+  }
+
+  public static void updateNpcCounterWindow(
+      StageCombatState room, int npcSerial, boolean active, long expiresAtNanos) {
+    RoomFeedbackState state = feedbackState(room);
+    if (state == null || npcSerial == 0) {
+      return;
+    }
+    synchronized (state) {
+      if (!active
+          || room.roster.destroyed.containsKey(npcSerial)
+          || room.roster.monsterHp(npcSerial) == 0) {
+        state.counterWindows.remove(npcSerial);
+        return;
+      }
+      state.counterWindows.put(npcSerial, expiresAtNanos);
+    }
+  }
+
+  public static boolean isNpcCounterWindowActive(
+      StageCombatState room, int npcSerial, long now) {
+    RoomFeedbackState state = feedbackState(room);
+    if (state == null || npcSerial == 0) {
+      return false;
+    }
+    synchronized (state) {
+      if (room.roster.destroyed.containsKey(npcSerial)
+          || room.roster.monsterHp(npcSerial) == 0) {
+        state.counterWindows.remove(npcSerial);
+        return false;
+      }
+      Long expiresAt = state.counterWindows.get(npcSerial);
+      if (expiresAt == null) {
+        return false;
+      }
+      if (now - expiresAt >= 0L) {
+        state.counterWindows.remove(npcSerial);
+        return false;
+      }
+      return true;
+    }
+  }
+
+  static ComboSnapshot recordPlayerHit(StageCombatState room, long now) {
+    RoomFeedbackState state = feedbackState(room);
+    if (state == null) {
+      return new ComboSnapshot(0, 0, 0L);
+    }
+    synchronized (state) {
+      if (state.comboCount > 0 && now - state.lastHitNanos >= COMBO_DECAY_NANOS) {
+        state.comboCount = 0;
+      }
+      state.comboCount++;
+      if (state.comboCount > state.maxCombo) {
+        state.maxCombo = state.comboCount;
+      }
+      state.lastHitNanos = now;
+      return new ComboSnapshot(state.comboCount, state.maxCombo, state.lastHitNanos);
+    }
+  }
+
+  static void recordPlayerDamaged(StageCombatState room) {
+    RoomFeedbackState state = feedbackState(room);
+    if (state == null) {
+      return;
+    }
+    synchronized (state) {
+      state.comboCount = 0;
+      state.lastHitNanos = 0L;
+    }
+  }
+
+  public static ComboSnapshot comboSnapshot(StageCombatState room, long now) {
+    RoomFeedbackState state = feedbackState(room);
+    if (state == null) {
+      return new ComboSnapshot(0, 0, 0L);
+    }
+    synchronized (state) {
+      if (state.comboCount > 0 && now - state.lastHitNanos >= COMBO_DECAY_NANOS) {
+        state.comboCount = 0;
+      }
+      return new ComboSnapshot(state.comboCount, state.maxCombo, state.lastHitNanos);
+    }
+  }
+
+  private static void observeNpcMotion(
+      StageCombatState room, Session clientSession, Packet packet, long now) {
+    if (clientSession == null
+        || clientSession.villageEntry()
+        || packet == null
+        || packet.opcode() == OP_REBIRTH_POS
+        || !LootPositionCodec.supports(packet.opcode())) {
+      return;
+    }
+    java.util.List<LootPositionCodec.Position> positions;
+    try {
+      positions = LootPositionCodec.read(packet.opcode(), packet.body());
+    } catch (IllegalArgumentException ignored) {
+      // Malformed position frame is ignored without mutating authoritative NPC pose.
+      return;
+    }
+    RoomFeedbackState state = feedbackState(room);
+    if (state == null || positions.isEmpty()) {
+      return;
+    }
+    int playerSerial = clientSession.playerSerial();
+    for (LootPositionCodec.Position pt : positions) {
+      if (pt.serial() == playerSerial
+          || !room.roster.opponents.containsKey(pt.serial())
+          || !Double.isFinite(pt.x())
+          || !Double.isFinite(pt.y())
+          || !Double.isFinite(pt.z())) {
+        continue;
+      }
+      applyNpcPositionSample(room, state, pt, now);
+    }
+  }
+
+  private static void applyNpcPositionSample(
+      StageCombatState room,
+      RoomFeedbackState state,
+      LootPositionCodec.Position pt,
+      long now) {
+    EncounterGeometry.Pose updatedPose = null;
+    synchronized (state) {
+      NpcPoseState pose = state.npcPoses.get(pt.serial());
+      if (pose == null) {
+        pose = new NpcPoseState(pt.x(), pt.y(), pt.z(), Double.NaN, Double.NaN);
+        pose.updatedAtNanos = now;
+        state.npcPoses.put(pt.serial(), pose);
+        return;
+      }
+      if (Double.isFinite(pose.x) && Double.isFinite(pose.z)) {
+        double dx = pt.x() - pose.x;
+        double dz = pt.z() - pose.z;
+        double norm = Math.hypot(dx, dz);
+        if (norm > 0.5) {
+          pose.faceX = dx / norm;
+          pose.faceZ = dz / norm;
+        }
+      }
+      pose.x = pt.x();
+      pose.z = pt.z();
+      pose.currentY = pt.y();
+      pose.groundY = Double.isFinite(pose.groundY) ? Math.min(pose.groundY, pt.y()) : pt.y();
+      pose.updatedAtNanos = now;
+      if (Double.isFinite(pose.faceX)
+          && Double.isFinite(pose.faceZ)
+          && Math.hypot(pose.faceX, pose.faceZ) > 0.01) {
+        updatedPose = new EncounterGeometry.Pose(pt.x(), pt.z(), pose.faceX, pose.faceZ);
+      }
+    }
+    if (updatedPose != null) {
+      room.geometry.npc(pt.serial(), updatedPose);
+    }
+  }
+
   static Runnable writerFor(StageCombatState room, Runnable liveWriter) {
     if (liveWriter != null) {
       return liveWriter;
@@ -46,6 +343,7 @@ final class StageCombatCoordinator {
   static org.jfzr.physics.Vec recordMotion(StageCombatState room, Session clientSession, Packet packet) {
     long now = System.nanoTime();
     room.geometry.observe(clientSession, packet, now);
+    observeNpcMotion(room, clientSession, packet, now);
     var point = room.geometry.acceptedPosition(now);
     if (room.physics.enabled() && point != null && room.activePreload != null) {
       var sector = room.activePreload.get(clientSession.currentStage(),

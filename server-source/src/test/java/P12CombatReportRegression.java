@@ -1065,6 +1065,7 @@ public final class P12CombatReportRegression {
     verifyRebirthGateFlightPhysicsAndClockJitter();
     verifyTelemetryBudgetAndEconomyProtocolHooks();
     verifyProjectileHitDropAudit();
+    verifyCombatFeedbackCritPoseAirborneCombo();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }
@@ -1407,6 +1408,292 @@ public final class P12CombatReportRegression {
       P12CombatReports.clearState(session);
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
+    }
+  }
+
+  private static byte[] buildSingleHitReport(int targetSerial, int attackerSerial) {
+    byte[] payload = new byte[8 + 109 + 3];
+    put32(payload, 0, StageCombatState.HIT_MAGIC);
+    put32(payload, 4, 1);
+    put32(payload, 8 + 8, targetSerial);
+    put32(payload, 8 + 12, attackerSerial);
+    return payload;
+  }
+
+  private static Path writeMinimalFormulaFixture() throws Exception {
+    Path root = Files.createTempDirectory("p12-combat-feedback-formula-");
+    Path formulaDir = root.resolve("Common/Script/Formula");
+    Path stageDir = root.resolve("Common/Database/Stage");
+    Files.createDirectories(formulaDir);
+    Files.createDirectories(stageDir);
+    Files.writeString(
+        formulaDir.resolve("NpcStatus.lua"),
+        "NpcStatus[\"MaxHp\"][1].Basis = 1000;\n");
+    Files.writeString(
+        formulaDir.resolve("RequiredValueTable.lua"),
+        String.join(
+            "\n",
+            "RequiredArmorList[1] = 100;",
+            "Armor_BaseProbability = 0.0;",
+            "Armor_DeltaPerValueDiff = 0.0;",
+            "Armor_Min = 0.0;",
+            "Armor_Max = 0.75;",
+            "RequiredCriticalRatingList[1] = 100;",
+            "CriticalRating_BaseProbability = 0.0;",
+            "CriticalRating_DeltaPerValueDiff = 0.5;",
+            "CriticalRating_Min = 0.0;",
+            "CriticalRating_Max = 1.0;",
+            "RequiredHitRatingList[1] = 100;",
+            "HitRating_BaseProbability = 1.0;",
+            "HitRating_DeltaPerValueDiff = 0.0;",
+            "HitRating_Min = 0.0;",
+            "HitRating_Max = 1.0;",
+            "RequiredEvadeRatingList[1] = 100;",
+            "EvadeRating_BaseProbability = 0.0;",
+            "EvadeRating_DeltaPerValueDiff = 0.0;",
+            "EvadeRating_Min = 0.0;",
+            "EvadeRating_Max = 1.0;",
+            "RequiredEvadeCriticalRatingList[1] = 100;",
+            "EvadeCriticalRating_BaseProbability = 0.0;",
+            "EvadeCriticalRating_DeltaPerValueDiff = 0.0;",
+            "EvadeCriticalRating_Min = 0.0;",
+            "EvadeCriticalRating_Max = 1.0;\n"));
+    Files.writeString(
+        stageDir.resolve("StageDifficultySettings.xml"),
+        "<Root><StageDifficultySettings><item><Id value=\"NORMAL\"/>"
+            + "<StatusIncreaseRate/></item></StageDifficultySettings></Root>");
+    return root;
+  }
+
+  private static void deleteTree(Path root) throws Exception {
+    if (root == null || !Files.exists(root)) {
+      return;
+    }
+    try (var walk = Files.walk(root)) {
+      List<Path> paths = walk.sorted(java.util.Comparator.reverseOrder()).toList();
+      for (Path p : paths) {
+        Files.deleteIfExists(p);
+      }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void bindTestOpponent(
+      StageCombatState room, int npcSerial, String npcId, long maxHp, Map<String, Double> stats)
+      throws Exception {
+    Field rosterField = StageCombatState.class.getDeclaredField("roster");
+    rosterField.setAccessible(true);
+    Object roster = rosterField.get(room);
+    Field opponentsField = roster.getClass().getDeclaredField("opponents");
+    opponentsField.setAccessible(true);
+    Map<Integer, Object> opponents = (Map<Integer, Object>) opponentsField.get(roster);
+    Class<?> opponentClass = Class.forName("org.jfzr.protocol.StageMonsterRoster$Opponent");
+    var opponentCtor =
+        opponentClass.getDeclaredConstructor(
+            String.class, org.jfzr.combat.NpcCombatStatsResolver.Stats.class);
+    opponentCtor.setAccessible(true);
+    var actor = new org.jfzr.combat.DamageFormulaEngine.Actor(1, false, "NORMAL", stats);
+    var npcStats = new org.jfzr.combat.NpcCombatStatsResolver.Stats(maxHp, actor);
+    opponents.put(npcSerial, opponentCtor.newInstance(npcId, npcStats));
+    room.monsterHp(npcSerial, (double) maxHp);
+  }
+
+  private static org.jfzr.protocol.P12ConditionalS2cCodec.HitInfoEntry dispatchAndDecodeHit(
+      StageCombatState room, Session session, int targetSerial, int attackerSerial) {
+    List<Packet> sent = new ArrayList<>();
+    int applied =
+        room.onHitReport(
+            session,
+            buildSingleHitReport(targetSerial, attackerSerial),
+            (op, body) -> sent.add(new Packet(op, body)));
+    check(applied == 1, "hit report applies single contact");
+    Packet hitPacket = null;
+    for (Packet pkt : sent) {
+      if (pkt.opcode() == org.jfzr.protocol.P12ConditionalS2cCodec.OP_PROJECTILE_HIT) {
+        hitPacket = pkt;
+      }
+    }
+    check(hitPacket != null, "0xCC65 ProjectileHit emitted");
+    var decoded = org.jfzr.protocol.P12ConditionalS2cCodec.decodeProjectileHit(hitPacket.body());
+    check(decoded.hits().size() == 1, "0xCC65 contains single HitInfoEntry");
+    return decoded.hits().get(0);
+  }
+
+  private static void verifyCombatFeedbackCritPoseAirborneCombo() throws Exception {
+    // 1. HitFeedbackValidator.airborneAboveGround & legacy airborne contract
+    check(HitFeedbackValidator.airborne(1, 1.5, 1), "legacy airborne preserved for valid reach");
+    check(!HitFeedbackValidator.airborne(Double.NaN, 1, 2), "legacy airborne rejects NaN");
+    check(
+        !HitFeedbackValidator.airborneAboveGround(0, 0, 0, 20, 400),
+        "target at groundY is not airborne");
+    check(
+        !HitFeedbackValidator.airborneAboveGround(0, 19.9, 0, 20, 400),
+        "target below minLift is not airborne");
+    check(
+        !HitFeedbackValidator.airborneAboveGround(0, 100, 0, 20, 50),
+        "target beyond vertical reach is not airborne");
+    check(
+        !HitFeedbackValidator.airborneAboveGround(Double.NaN, 100, 0, 20, 400),
+        "NaN playerY rejected fail-closed");
+    check(
+        !HitFeedbackValidator.airborneAboveGround(0, Double.NaN, 0, 20, 400),
+        "NaN targetY rejected fail-closed");
+    check(
+        !HitFeedbackValidator.airborneAboveGround(0, 100, Double.NaN, 20, 400),
+        "NaN groundY rejected fail-closed");
+    check(
+        !HitFeedbackValidator.airborneAboveGround(0, 100, 0, 0, 400),
+        "non-positive minLift rejected fail-closed");
+    check(
+        !HitFeedbackValidator.airborneAboveGround(0, 100, 0, 20, -1),
+        "negative reach rejected fail-closed");
+    check(
+        HitFeedbackValidator.airborneAboveGround(0, 120, 0, 20, 400),
+        "valid lifted target within reach is airborne");
+
+    Path formulaRoot = writeMinimalFormulaFixture();
+    try {
+      var tables = org.jfzr.combat.FormulaTables.load(formulaRoot);
+      var engine = new org.jfzr.combat.DamageFormulaEngine(tables);
+      StageCombatState room = new StageCombatState();
+      Field engineField = StageCombatState.class.getDeclaredField("damageEngine");
+      engineField.setAccessible(true);
+      engineField.set(room, engine);
+      Field levelField = StageCombatState.class.getDeclaredField("roleLevel");
+      levelField.setAccessible(true);
+      levelField.setInt(room, 1);
+
+      int playerSerial = 700;
+      int npcSerial = 800;
+      Session session = new Session("p12-feedback-session", null, Stage.GAME);
+      session.playerSerial(playerSerial);
+      session.identityFrameSent(true);
+      session.villageEntry(false);
+      session.scenePosition(new float[] {0f, 0f, 30f});
+      session.sceneDirection(new float[] {0f, 0f, -1f});
+      session.actorStatusValues(
+          Map.of(
+              "MaxHp", 10000.0,
+              "AttackPower", 1000.0,
+              "CriticalBonusRate", 2.0,
+              "CriticalDamageRate", 2.0));
+      session.combatPlayerHp(10000.0);
+
+      // Register named NPC facing +Z at (0, 0)
+      byte[] spawnFrame =
+          org.jfzr.protocol.NpcSpawnCodec.encode(
+              org.jfzr.protocol.NpcSpawnCodec.wave(
+                  "TestGoblin", "", npcSerial, 0, 0f, 0f, 0f, 0f, 1f, 10000L, 1f, 1f, 1f));
+      room.noteFrame(session, 1, org.jfzr.protocol.NpcSpawnCodec.CREATE_NPC, spawnFrame);
+      bindTestOpponent(room, npcSerial, "TestGoblin", 10000L, Map.of("AttackPower", 100.0, "Armor", 0.0));
+
+      // Anchor and accept player pose at (0, 0, 30) -> (0, 0, 25) facing -Z (in front of NPC facing +Z)
+      room.observeMotion(
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 0f, 0f, 30f, 100)));
+      room.observeMotion(
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 0f, 0f, 25f, 150)));
+
+      // 2. Authoritative critical passthrough (guaranteed crit) + front hit (not backAttack)
+      var critHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check(critHit.critical(), "authoritative critical=true propagated to 0xCC65");
+      check(!critHit.backAttack(), "front attack against +Z NPC is not backAttack");
+      check((critHit.hitFlags() & 1) == 0, "non-kill hit has bit0=0");
+      check((critHit.hitFlags() & (1 << 2)) == 0, "grounded NPC has FLAG_AIRBORNE=0");
+
+      // Non-crit scenario
+      session.actorStatusValues(
+          Map.of(
+              "MaxHp", 10000.0,
+              "AttackPower", 1000.0,
+              "CriticalBonusRate", -10.0,
+              "CriticalDamageRate", 2.0));
+      var nonCritHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check(!nonCritHit.critical(), "authoritative critical=false propagated to 0xCC65");
+
+      // 3. Real-time NPC motion turns NPC from +Z to -Z -> player at z=25 becomes backAttack
+      room.observeMotion(
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 0f, 0f, -20f, 200)));
+      var turnedBackHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check(turnedBackHit.backAttack(), "NPC turning to -Z makes z=25 player hit a backAttack");
+
+      // Move player within credit budget to front of -Z NPC (z=-45 -> z=-40 facing +Z) -> no longer backAttack
+      room.observeMotion(
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 0f, 0f, -45f, 250)));
+      room.observeMotion(
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 0f, 0f, -40f, 300)));
+      var turnedFrontHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check(!turnedFrontHit.backAttack(), "former rear side is no longer backAttack after NPC turns");
+
+      // 4. Real-time airborne detection through StageProjectileContact
+      room.observeMotion(
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 0f, 120f, -20f, 350)));
+      var airHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check((airHit.hitFlags() & (1 << 2)) != 0, "lifted NPC sets FLAG_AIRBORNE in 0xCC65");
+
+      room.observeMotion(
+          session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 0f, 0f, -20f, 400)));
+      var landedHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check((landedHit.hitFlags() & (1 << 2)) == 0, "landed NPC clears FLAG_AIRBORNE in 0xCC65");
+
+      // 5. Dynamic counter window active -> FLAG_COUNTER set, then expired -> cleared
+      long now = System.nanoTime();
+      org.jfzr.protocol.StageCombatCoordinator.updateNpcCounterWindow(
+          room, npcSerial, true, now + 5_000_000_000L);
+      check(
+          org.jfzr.protocol.StageCombatCoordinator.isNpcCounterWindowActive(room, npcSerial, now),
+          "active counter window queries true");
+      var counterHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check((counterHit.hitFlags() & (1 << 1)) != 0, "active counter window sets FLAG_COUNTER");
+
+      org.jfzr.protocol.StageCombatCoordinator.updateNpcCounterWindow(room, npcSerial, true, now - 1L);
+      check(
+          !org.jfzr.protocol.StageCombatCoordinator.isNpcCounterWindowActive(room, npcSerial, System.nanoTime()),
+          "expired counter window queries false");
+      var nonCounterHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check((nonCounterHit.hitFlags() & (1 << 1)) == 0, "expired counter window clears FLAG_COUNTER");
+
+      // 6. Server-authoritative combo count, timeout decay, player-damaged reset, and kill bit0
+      var snapAfterHits =
+          org.jfzr.protocol.StageCombatCoordinator.comboSnapshot(room, System.nanoTime());
+      check(snapAfterHits.comboCount() == 8, "8 consecutive player hits yield comboCount=8");
+      check(snapAfterHits.maxCombo() == 8, "maxCombo tracks peak 8");
+
+      // Timeout decay
+      var decayedSnap =
+          org.jfzr.protocol.StageCombatCoordinator.comboSnapshot(
+              room, snapAfterHits.lastHitNanos() + org.jfzr.protocol.StageCombatCoordinator.COMBO_DECAY_NANOS);
+      check(decayedSnap.comboCount() == 0, "comboCount decays to 0 after COMBO_DECAY_NANOS");
+      check(decayedSnap.maxCombo() == 8, "maxCombo preserved after decay");
+
+      // Rebuild combo then player takes hit -> combo resets to 0
+      room.monsterHp(npcSerial, 10000.0);
+      dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check(
+          org.jfzr.protocol.StageCombatCoordinator.comboSnapshot(room, System.nanoTime()).comboCount() == 1,
+          "combo rebuilds to 1 after decay");
+      dispatchAndDecodeHit(room, session, playerSerial, npcSerial);
+      check(
+          org.jfzr.protocol.StageCombatCoordinator.comboSnapshot(room, System.nanoTime()).comboCount() == 0,
+          "player taking hit resets comboCount to 0");
+
+      // Kill blow sets FLAG_KILL (bit 0) and clears active counter window
+      org.jfzr.protocol.StageCombatCoordinator.updateNpcCounterWindow(
+          room, npcSerial, true, System.nanoTime() + 5_000_000_000L);
+      room.monsterHp(npcSerial, 1.0);
+      var killHit = dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      check((killHit.hitFlags() & 1) != 0, "killing blow preserves bit0 FLAG_KILL");
+      check((killHit.hitFlags() & (1 << 1)) != 0, "killing blow during counter window preserves FLAG_COUNTER");
+      check(
+          !org.jfzr.protocol.StageCombatCoordinator.isNpcCounterWindowActive(room, npcSerial, System.nanoTime()),
+          "dead NPC counter window auto-clears");
+
+      // Sector reset clears comboCount
+      room.resetSectorClear();
+      check(
+          org.jfzr.protocol.StageCombatCoordinator.comboSnapshot(room, System.nanoTime()).comboCount() == 0,
+          "sector reset clears comboCount");
+    } finally {
+      deleteTree(formulaRoot);
     }
   }
 }

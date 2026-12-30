@@ -182,4 +182,23 @@ public final class HitFeedbackValidator {
         && reach >= 0
         && Math.abs(playerY - targetY) <= reach;
   }
+
+  public static boolean airborneAboveGround(
+      double playerY, double targetY, double groundY, double minLift, double reach) {
+    if (!Double.isFinite(playerY)
+        || !Double.isFinite(targetY)
+        || !Double.isFinite(groundY)
+        || !Double.isFinite(minLift)
+        || !Double.isFinite(reach)) {
+      return false;
+    }
+    double lift = targetY - groundY;
+    double verticalGap = Math.abs(playerY - targetY);
+    return Double.isFinite(lift)
+        && Double.isFinite(verticalGap)
+        && minLift > 0
+        && reach >= 0
+        && lift >= minLift
+        && verticalGap <= reach;
+  }
 }

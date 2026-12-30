@@ -12,6 +12,13 @@ import org.jfzr.session.Session;
 import static org.jfzr.protocol.CombatHandler.log;
 
 final class StageProjectileContact {
+  static final int FLAG_KILL = 1 << 0;
+  static final int FLAG_COUNTER = 1 << 1;
+  static final int FLAG_AIRBORNE = 1 << 2;
+  static final int FLAG_TOUGHNESS_BROKEN = 1 << 3;
+  private static final long POSITION_MAX_AGE_NANOS = 2_000_000_000L;
+  private static final double AIRBORNE_MIN_LIFT = 20.0;
+  private static final double AIRBORNE_VERTICAL_REACH = 400.0;
   private static final java.util.concurrent.atomic.AtomicBoolean ENFORCE_FLAG_WARNED =
       new java.util.concurrent.atomic.AtomicBoolean();
 
@@ -104,53 +111,58 @@ final class StageProjectileContact {
     var player = new DamageFormulaEngine.Actor(room.roleLevel, true, "PLAYER", stats);
     var rng = ThreadLocalRandom.current();
     var target = fromPlayer ? npc.actor() : player;
+    boolean airborne = isTargetAirborne(room, fromPlayer, npcSerial, target, now);
     if (!room.damageEngine.canContact(
         target.stats().getOrDefault("Unhitable", 0d) > 0 ? "UNHITABLE" : "",
-        target.stats().getOrDefault("Airborne", 0d) > 0 ? "AIR" : "STAND",
+        airborne ? "AIR" : "STAND",
         "",
         "ALL",
         "")) {
       return false;
     }
 
-    return applyValidatedProjectileContact(room,
-        clientSession,
-        sendPacket,
-        targetSerial,
-        attackerSerial,
-        fromPlayer,
-        npcSerial,
-        npc,
-        player,
-        target,
-        rng,
-        now);
+    return applyValidatedProjectileContact(room, clientSession, sendPacket, targetSerial,
+        attackerSerial, fromPlayer, npcSerial, npc, player, airborne, rng, now);
   }
 
-  static boolean applyValidatedProjectileContact(StageCombatState room,
-      Session clientSession,
-      BiConsumer<Integer, byte[]> sendPacket,
-      int targetSerial,
-      int attackerSerial,
-      boolean fromPlayer,
-      int npcSerial,
-      NpcCombatStatsResolver.Stats npc,
-      DamageFormulaEngine.Actor player,
-      DamageFormulaEngine.Actor target,
-      ThreadLocalRandom rng,
-      long now) {
+  private static boolean isTargetAirborne(
+      StageCombatState room, boolean fromPlayer, int npcSerial,
+      DamageFormulaEngine.Actor target, long now) {
+    if (target.stats().getOrDefault("Airborne", 0d) > 0) {
+      return true;
+    }
+    if (!fromPlayer) {
+      return false;
+    }
+    org.jfzr.physics.Vec playerPos =
+        room.geometry.latestAcceptedPosition(now, POSITION_MAX_AGE_NANOS);
+    StageCombatCoordinator.NpcHeight height =
+        StageCombatCoordinator.npcHeight(room, npcSerial, now, POSITION_MAX_AGE_NANOS);
+    if (playerPos == null || height == null) {
+      return false;
+    }
+    return org.jfzr.combat.HitFeedbackValidator.airborneAboveGround(
+        playerPos.y(), height.currentY(), height.groundY(),
+        AIRBORNE_MIN_LIFT, AIRBORNE_VERTICAL_REACH);
+  }
+
+  static boolean applyValidatedProjectileContact(StageCombatState room, Session clientSession,
+      BiConsumer<Integer, byte[]> sendPacket, int targetSerial, int attackerSerial,
+      boolean fromPlayer, int npcSerial, NpcCombatStatsResolver.Stats npc,
+      DamageFormulaEngine.Actor player, boolean airborne, ThreadLocalRandom rng, long now) {
     var skill = fromPlayer ? room.casts.take(now) : null;
     boolean back = fromPlayer && room.geometry.behind(npcSerial, now);
     var attack = projectileAttack(room, npcSerial, npc, skill, back, now);
-    double authoritativeDamage =
-        room.damageEngine
-            .roll(
-                fromPlayer ? player : npc.actor(),
-                fromPlayer ? npc.actor() : player,
-                attack,
-                rng.nextDouble(),
-                rng.nextDouble())
-            .amount();
+    DamageFormulaEngine.Damage rolled =
+        room.damageEngine.roll(
+            fromPlayer ? player : npc.actor(),
+            fromPlayer ? npc.actor() : player,
+            attack,
+            rng.nextDouble(),
+            rng.nextDouble());
+    double authoritativeDamage = rolled.amount();
+    boolean critical = rolled.critical();
+    boolean counter = fromPlayer && attack.counter();
     // 新公式已把破韧并入战术区，绝不再乘一次老脆弱系数。
     double adjustment = 1;
     if (fromPlayer && !room.damageEngine.usesZenith()) {
@@ -173,25 +185,16 @@ final class StageProjectileContact {
       emitCorrectiveHp(room, clientSession, targetSerial, attackerSerial, sendPacket);
       return false;
     }
-    return finishProjectileContact(room,
-        clientSession,
-        sendPacket,
-        targetSerial,
-        attackerSerial,
-        fromPlayer,
-        npcSerial,
-        skill,
-        back,
-        now,
-        authoritativeDamage);
+    return finishProjectileContact(room, clientSession, sendPacket, targetSerial, attackerSerial,
+        fromPlayer, npcSerial, skill, critical, back, counter, airborne, now, authoritativeDamage);
   }
 
-  static DamageFormulaEngine.Attack projectileAttack(StageCombatState room,
-      int npcSerial,
-      NpcCombatStatsResolver.Stats npc,
-      org.jfzr.combat.SkillCast.Contact skill,
-      boolean back,
-      long now) {
+  static DamageFormulaEngine.Attack projectileAttack(StageCombatState room, int npcSerial,
+      NpcCombatStatsResolver.Stats npc, org.jfzr.combat.SkillCast.Contact skill,
+      boolean back, long now) {
+    boolean counter =
+        StageCombatCoordinator.isNpcCounterWindowActive(room, npcSerial, now)
+            || npc.actor().stats().getOrDefault("CounterWindow", 0d) > 0;
     return new DamageFormulaEngine.Attack(
         skill == null ? 1 : skill.rate(),
         back,
@@ -199,7 +202,7 @@ final class StageProjectileContact {
         skill == null ? "" : skill.element(),
         skill == null ? "" : skill.physical(),
         room.toughness.armored(npcSerial, now, npc.actor().stats().getOrDefault("SuperArmor", 0d) > 0),
-        npc.actor().stats().getOrDefault("CounterWindow", 0d) > 0,
+        counter,
         false,
         room.damageEngine.usesZenith() && isBroken(room, npcSerial, now));
   }
@@ -320,52 +323,67 @@ final class StageProjectileContact {
     return "";
   }
 
-  static boolean finishProjectileContact(StageCombatState room,
-      Session clientSession,
-      BiConsumer<Integer, byte[]> sendPacket,
-      int targetSerial,
-      int attackerSerial,
-      boolean fromPlayer,
-      int npcSerial,
-      org.jfzr.combat.SkillCast.Contact skill,
-      boolean back,
-      long now,
-      double authoritativeDamage) {
+  static boolean finishProjectileContact(StageCombatState room, Session clientSession,
+      BiConsumer<Integer, byte[]> sendPacket, int targetSerial, int attackerSerial,
+      boolean fromPlayer, int npcSerial, org.jfzr.combat.SkillCast.Contact skill,
+      boolean critical, boolean back, boolean counter, boolean airborne,
+      long now, double authoritativeDamage) {
     double hpBefore = clientSession.combatPlayerHp();
     double remainingHealth =
         StageTargetDamage.damageTarget(room, clientSession, targetSerial, attackerSerial, authoritativeDamage);
-    if (!(remainingHealth < 0.0)) {
-      if (fromPlayer) {
-        room.toughness.accepted(npcSerial, skill, authoritativeDamage, back, now);
-      }
-
-      if (fromPlayer && remainingHealth == 0) {
-        room.toughness.remove(npcSerial);
-      }
-
-      byte[] healthReply =
-          StageCombatWire.buildChangeHpResult(targetSerial, remainingHealth, true, StageCombatState.OUTPUT.showUi(), attackerSerial);
-      sendPacket.accept(59254, healthReply);
-      if (StageCombatState.OUTPUT.projectileHit()) {
-        Packet hitPacket =
-            P12ConditionalS2cCodec.encodeProjectileHit(
-                new P12ConditionalS2cCodec.ProjectileHitData(
-                    java.util.List.of(
-                        new P12ConditionalS2cCodec.HitInfoEntry(
-                            targetSerial, attackerSerial,
-                            Math.max(0L, Math.round(authoritativeDamage)), false, back,
-                            remainingHealth == 0.0 ? 1 : 0))));
-        sendPacket.accept(hitPacket.opcode(), hitPacket.body());
-      }
-      org.jfzr.practice.zenith.PracticeContacts.delivered(
-          clientSession, fromPlayer, skill, now, authoritativeDamage, remainingHealth);
-      if (targetSerial == clientSession.playerSerial() && hpBefore != 0 && remainingHealth == 0.0) {
-        sendPacket.accept(ReviveCodec.PLAYER_DEAD, ReviveCodec.dead(targetSerial));
-      }
-
-      return true;
+    if (remainingHealth < 0.0) {
+      return false;
     }
-    return false;
+    boolean toughnessBroken = false;
+    if (fromPlayer) {
+      room.toughness.accepted(npcSerial, skill, authoritativeDamage, back, now);
+      toughnessBroken = isBroken(room, npcSerial, now);
+      StageCombatCoordinator.recordPlayerHit(room, now);
+    } else if (targetSerial == clientSession.playerSerial()
+        && (hpBefore < 0.0 || remainingHealth < hpBefore)) {
+      StageCombatCoordinator.recordPlayerDamaged(room);
+    }
+    if (fromPlayer && remainingHealth == 0) {
+      room.toughness.remove(npcSerial);
+      StageCombatCoordinator.updateNpcCounterWindow(room, npcSerial, false, 0L);
+    }
+
+    byte[] healthReply = StageCombatWire.buildChangeHpResult(
+        targetSerial, remainingHealth, true, StageCombatState.OUTPUT.showUi(), attackerSerial);
+    sendPacket.accept(59254, healthReply);
+    if (StageCombatState.OUTPUT.projectileHit()) {
+      int hitFlags = encodeHitFlags(remainingHealth == 0.0, counter, airborne, toughnessBroken);
+      Packet hitPacket = P12ConditionalS2cCodec.encodeProjectileHit(
+          new P12ConditionalS2cCodec.ProjectileHitData(java.util.List.of(
+              new P12ConditionalS2cCodec.HitInfoEntry(
+                  targetSerial, attackerSerial,
+                  Math.max(0L, Math.round(authoritativeDamage)), critical, back, hitFlags))));
+      sendPacket.accept(hitPacket.opcode(), hitPacket.body());
+    }
+    org.jfzr.practice.zenith.PracticeContacts.delivered(
+        clientSession, fromPlayer, skill, now, authoritativeDamage, remainingHealth);
+    if (targetSerial == clientSession.playerSerial() && hpBefore != 0 && remainingHealth == 0.0) {
+      sendPacket.accept(ReviveCodec.PLAYER_DEAD, ReviveCodec.dead(targetSerial));
+    }
+    return true;
+  }
+
+  private static int encodeHitFlags(
+      boolean kill, boolean counter, boolean airborne, boolean toughnessBroken) {
+    int flags = 0;
+    if (kill) {
+      flags |= FLAG_KILL;
+    }
+    if (counter) {
+      flags |= FLAG_COUNTER;
+    }
+    if (airborne) {
+      flags |= FLAG_AIRBORNE;
+    }
+    if (toughnessBroken) {
+      flags |= FLAG_TOUGHNESS_BROKEN;
+    }
+    return flags;
   }
 
   static int onPlayerStatusDelta(StageCombatState room,
