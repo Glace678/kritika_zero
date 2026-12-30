@@ -13,6 +13,7 @@ final class GmMailOperations {
   static final int MAX_BROADCAST_RECIPIENTS = 1000;
   static final long MAX_BATCH_GOLD = 10_000_000_000L;
   static final long MAX_BATCH_ITEM_QTY = 100_000L;
+  private static final int RECALL_CHUNK_SIZE = 500;
   private static final String BATCH_ID_PREFIX = "mail_batch_";
   private static final String IDEMPOTENCY_KEY_PATTERN = "^[A-Za-z0-9_.:-]{1,64}$";
   private static final String REQUIRE_IDEMPOTENCY_KEY_PROP = "jfzr.p9.requireMailIdempotencyKey";
@@ -502,6 +503,75 @@ final class GmMailOperations {
     return -positive;
   }
 
+  private static List<Long> loadRecallableBatchMailIds(Connection connection, long milestone)
+      throws SQLException {
+    List<Long> mailIds = new ArrayList<>();
+    for (var row :
+        rows(
+            connection,
+            "SELECT m.id FROM track2_mail m "
+                + "INNER JOIN p9_gm_mail_dispatches d ON d.mail_id = m.id "
+                + "WHERE m.milestone=? AND m.claimed=0 AND m.deleted=0 AND m.milestone<0 "
+                + "AND d.batch_milestone=? AND d.recalled_at IS NULL ORDER BY m.id",
+            milestone,
+            milestone)) {
+      mailIds.add(((Number) row.get("id")).longValue());
+    }
+    return mailIds;
+  }
+
+  private static int markBatchMailsDeleted(
+      Connection connection, long milestone, List<Long> mailIds) throws SQLException {
+    int updated = 0;
+    for (int start = 0; start < mailIds.size(); start += RECALL_CHUNK_SIZE) {
+      List<Long> chunk =
+          mailIds.subList(start, Math.min(start + RECALL_CHUNK_SIZE, mailIds.size()));
+      String placeholders = String.join(",", Collections.nCopies(chunk.size(), "?"));
+      Object[] params = new Object[chunk.size() + 1];
+      params[0] = milestone;
+      for (int i = 0; i < chunk.size(); i++) {
+        params[i + 1] = chunk.get(i);
+      }
+      updated +=
+          update(
+              connection,
+              "UPDATE track2_mail SET deleted=1 "
+                  + "WHERE milestone=? AND claimed=0 AND deleted=0 AND milestone<0 "
+                  + "AND id IN ("
+                  + placeholders
+                  + ")",
+              params);
+    }
+    return updated;
+  }
+
+  private static int markBatchDispatchesRecalled(
+      Connection connection, long milestone, long recalledAt, List<Long> mailIds)
+      throws SQLException {
+    int updated = 0;
+    for (int start = 0; start < mailIds.size(); start += RECALL_CHUNK_SIZE) {
+      List<Long> chunk =
+          mailIds.subList(start, Math.min(start + RECALL_CHUNK_SIZE, mailIds.size()));
+      String placeholders = String.join(",", Collections.nCopies(chunk.size(), "?"));
+      Object[] params = new Object[chunk.size() + 2];
+      params[0] = recalledAt;
+      params[1] = milestone;
+      for (int i = 0; i < chunk.size(); i++) {
+        params[i + 2] = chunk.get(i);
+      }
+      updated +=
+          update(
+              connection,
+              "UPDATE p9_gm_mail_dispatches SET recalled_at=? "
+                  + "WHERE batch_milestone=? AND recalled_at IS NULL "
+                  + "AND mail_id IN ("
+                  + placeholders
+                  + ")",
+              params);
+    }
+    return updated;
+  }
+
   private Map<String, Object> recallMailBatch(AdminAuth.Login user, String rawBatchId)
       throws Exception {
     String batchId = rawBatchId == null ? "" : rawBatchId.strip();
@@ -510,22 +580,14 @@ final class GmMailOperations {
         true,
         connection -> {
           GmDataOperations.ensureSchema(connection);
-          int recalledCount =
-              update(
-                  connection,
-                  "UPDATE track2_mail SET deleted=1 "
-                      + "WHERE milestone=? AND claimed=0 AND deleted=0 AND milestone<0 "
-                      + "AND id IN (SELECT mail_id FROM p9_gm_mail_dispatches WHERE recalled_at IS NULL)",
-                  milestone);
-          check(recalledCount >= 1, "mail_not_recallable");
-          update(
-              connection,
-              "UPDATE p9_gm_mail_dispatches SET recalled_at=? "
-                  + "WHERE batch_milestone=? AND recalled_at IS NULL "
-                  + "AND mail_id IN (SELECT id FROM track2_mail WHERE milestone=? AND deleted=1)",
-              now(),
-              milestone,
-              milestone);
+          check(tableExists(connection, "track2_mail"), "mail_not_recallable");
+          List<Long> recallableMailIds = loadRecallableBatchMailIds(connection, milestone);
+          check(!recallableMailIds.isEmpty(), "mail_not_recallable");
+          int recalledCount = markBatchMailsDeleted(connection, milestone, recallableMailIds);
+          check(recalledCount == recallableMailIds.size(), "mail_not_recallable");
+          int dispatchUpdated =
+              markBatchDispatchesRecalled(connection, milestone, now(), recallableMailIds);
+          check(dispatchUpdated == recalledCount, "mail_not_recallable");
           long auditId =
               services.audit().append(
                   connection,

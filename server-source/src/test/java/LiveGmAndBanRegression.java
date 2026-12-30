@@ -156,6 +156,7 @@ public final class LiveGmAndBanRegression {
       verifyLoginAuditFailureRollsBackSessionAndOmitsCookie(dir, sessions);
       verifyConcurrentMuteAndReloadConsistency(dir, sessions);
       verifyMailQuotaRestartAndRollbackConsistency(dir, sessions);
+      verifyBatchMailRecallLedgerAndEmptyDb(dir, sessions);
     } finally {
       cleanFixture(dir);
     }
@@ -4807,6 +4808,243 @@ public final class LiveGmAndBanRegression {
                 csrf,
                 form("action", "send_mail", "owner", "10", "title", "满额超限", "gold", "10"));
         ok(eleventhRes.statusCode() == 400, "11th send_mail rejected 400 after full 10 succeeded");
+      }
+    }
+  }
+
+  private static void verifyBatchMailRecallLedgerAndEmptyDb(Path dir, SessionManager sessions)
+      throws Exception {
+    var client = HttpClient.newHttpClient();
+
+    // (a) 3-character broadcast: 1 character claims & deletes (claimed=1, deleted=1);
+    // batch recall must only soft-delete and stamp recalled_at on the 2 unclaimed mails.
+    Path ledgerDbFile = dir.resolve("batch-recall-ledger.db");
+    try (Database ledgerDb = new Database(ledgerDbFile.toString())) {
+      ledgerDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(ledgerDb);
+      seedFixture(ledgerDb);
+      try (var conn = ledgerDb.open()) {
+        AdminSupport.update(
+            conn, "INSERT INTO account(id,login,cash_point) VALUES(3,'player3',100)");
+        AdminSupport.update(
+            conn,
+            "INSERT INTO game_character(id,account_id,slot_index,name,level,class_id,exp,gold) "
+                + "VALUES(30,3,0,'HeroC',25,3,500,2000)");
+      }
+
+      try (var plane =
+          new AdminControlPlane(
+              ledgerDb,
+              sessions,
+              0,
+              Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+              true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "batch recall ledger admin login 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+
+        var sendRes =
+            post(
+                client,
+                base + "/api/gm",
+                cookie,
+                csrf,
+                form("action", "send_mail", "owner", "0", "title", "三人批量发信", "gold", "500"));
+        ok(
+            sendRes.statusCode() == 200 && sendRes.body().contains("\"sentCount\":3"),
+            "broadcast mail sent to 3 characters got=" + sendRes.body());
+        String batchId = extractJsonString(sendRes.body(), "batchId");
+        ok(batchId != null && batchId.startsWith("mail_batch_"), "3-char batchId returned");
+        long batchMilestone = -Long.parseLong(batchId.substring("mail_batch_".length()));
+
+        long mailId10;
+        try (var conn = ledgerDb.open()) {
+          mailId10 =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT id FROM track2_mail WHERE milestone=? AND owner=10",
+                  batchMilestone);
+        }
+        var mailService = new MailService(ledgerDb);
+        mailService.read(10L, mailId10);
+        mailService.claim(10L, mailId10);
+        mailService.remove(10L, mailId10);
+        try (var conn = ledgerDb.open()) {
+          ok(
+              AdminSupport.scalar(
+                      conn,
+                      "SELECT COUNT(*) FROM track2_mail WHERE id=? AND claimed=1 AND deleted=1",
+                      mailId10)
+                  == 1,
+              "owner=10 mail is claimed=1 and deleted=1 before batch recall");
+        }
+
+        var recallRes =
+            post(
+                client,
+                base + "/api/gm",
+                cookie,
+                csrf,
+                form("action", "recall_mail", "batch_id", batchId));
+        ok(
+            recallRes.statusCode() == 200
+                && extractJsonLong(recallRes.body(), "recalledCount") == 2
+                && batchId.equals(extractJsonString(recallRes.body(), "batchId")),
+            "batch recall recalled 2 unclaimed mails got=" + recallRes.body());
+
+        long recalledAt20;
+        long recalledAt30;
+        try (var conn = ledgerDb.open()) {
+          ok(
+              AdminSupport.scalar(
+                      conn,
+                      "SELECT COUNT(*) FROM p9_gm_mail_dispatches "
+                          + "WHERE batch_milestone=? AND owner=10 AND recalled_at IS NULL",
+                      batchMilestone)
+                  == 1,
+              "claimed+deleted owner=10 dispatch keeps recalled_at IS NULL");
+          ok(
+              AdminSupport.scalar(
+                      conn,
+                      "SELECT COUNT(*) FROM p9_gm_mail_dispatches "
+                          + "WHERE batch_milestone=? AND owner IN (20, 30) AND recalled_at IS NOT NULL",
+                      batchMilestone)
+                  == 2,
+              "unclaimed owner=20 and owner=30 dispatches stamped with recalled_at");
+          recalledAt20 =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT recalled_at FROM p9_gm_mail_dispatches "
+                      + "WHERE batch_milestone=? AND owner=20",
+                  batchMilestone);
+          recalledAt30 =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT recalled_at FROM p9_gm_mail_dispatches "
+                      + "WHERE batch_milestone=? AND owner=30",
+                  batchMilestone);
+          ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after 3-char batch recall");
+        }
+
+        var repeatRes =
+            post(
+                client,
+                base + "/api/gm",
+                cookie,
+                csrf,
+                form("action", "recall_mail", "batch_id", batchId));
+        ok(
+            repeatRes.statusCode() == 400 && repeatRes.body().contains("invalid_request"),
+            "repeat 3-char batch recall rejected 400 got=" + repeatRes.statusCode());
+        try (var conn = ledgerDb.open()) {
+          ok(
+              AdminSupport.scalar(
+                      conn,
+                      "SELECT recalled_at FROM p9_gm_mail_dispatches "
+                          + "WHERE batch_milestone=? AND owner=20",
+                      batchMilestone)
+                  == recalledAt20
+                  && AdminSupport.scalar(
+                          conn,
+                          "SELECT recalled_at FROM p9_gm_mail_dispatches "
+                              + "WHERE batch_milestone=? AND owner=30",
+                          batchMilestone)
+                      == recalledAt30
+                  && AdminSupport.scalar(
+                          conn,
+                          "SELECT COUNT(*) FROM p9_gm_mail_dispatches "
+                              + "WHERE batch_milestone=? AND owner=10 AND recalled_at IS NULL",
+                          batchMilestone)
+                      == 1,
+              "repeat batch recall leaves all recalled_at timestamps unchanged");
+        }
+      }
+    }
+
+    // (b) Fresh empty DB without track2_mail table must return HTTP 400 (mail_not_recallable), not 500
+    Path emptyDbFile = dir.resolve("batch-recall-empty.db");
+    try (Database emptyDb = new Database(emptyDbFile.toString())) {
+      try (var conn = emptyDb.open()) {
+        ok(
+            AdminSupport.scalar(
+                    conn,
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='track2_mail'")
+                == 0,
+            "fresh empty DB has no track2_mail table");
+      }
+
+      try (var plane =
+          new AdminControlPlane(
+              emptyDb,
+              sessions,
+              0,
+              Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+              true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "empty DB admin login 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+
+        var emptyRecallRes =
+            post(
+                client,
+                base + "/api/gm",
+                cookie,
+                csrf,
+                form("action", "recall_mail", "batch_id", "mail_batch_1"));
+        ok(
+            emptyRecallRes.statusCode() == 400
+                && emptyRecallRes.body().contains("invalid_request"),
+            "empty DB batch recall returns 400 instead of 500 got="
+                + emptyRecallRes.statusCode()
+                + " body="
+                + emptyRecallRes.body());
+
+        // Also assert the underlying error code is mail_not_recallable
+        Class<?> loginClass = Class.forName("org.jfzr.admin.AdminAuth$Login");
+        Class<?> roleClass = Class.forName("org.jfzr.admin.AdminAuth$Role");
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        Object superAdminRole = Enum.valueOf((Class<Enum>) roleClass, "SUPER_ADMIN");
+        Constructor<?> loginCtor =
+            loginClass.getDeclaredConstructor(
+                String.class, roleClass, String.class, long.class, String.class);
+        loginCtor.setAccessible(true);
+        Object adminLogin =
+            loginCtor.newInstance("admin", superAdminRole, csrf, AdminSupport.now() + 60, "127.0.0.1");
+        var execMethod =
+            LiveGmOperator.class.getDeclaredMethod("execute", loginClass, Map.class);
+        execMethod.setAccessible(true);
+        String errorCode = null;
+        try {
+          execMethod.invoke(
+              LiveGmOperator.activeInstance(),
+              adminLogin,
+              Map.of("action", "recall_mail", "batch_id", "mail_batch_1"));
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+          if (ite.getCause() instanceof IllegalArgumentException iae) {
+            errorCode = iae.getMessage();
+          } else {
+            throw ite;
+          }
+        }
+        ok(
+            "mail_not_recallable".equals(errorCode),
+            "empty DB batch recall throws mail_not_recallable got=" + errorCode);
       }
     }
   }
