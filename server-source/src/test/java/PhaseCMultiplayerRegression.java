@@ -582,7 +582,7 @@ public final class PhaseCMultiplayerRegression {
         sink).status() == Status.INVALID_TEXT, "length guard");
 
     List<Packet> worldPackets = new ArrayList<>();
-    Packet megaPkt = ChatSync.encodeUseMegaphone(1, 0, "LFG Boss!", "gold");
+    Packet megaPkt = ChatSync.encodeUseMegaphone(1, 0, "LFG Boss!", "standard");
     var rej = ChatSync.handleUseMegaphone(db, sm, carol, megaPkt, (s, t, sl) -> false, (p,
         pk) -> worldPackets.add(pk));
     check(rej.status() == Status.ITEM_REJECTED && worldPackets.isEmpty(), "megaphone verifier reject");
@@ -825,46 +825,84 @@ public final class PhaseCMultiplayerRegression {
     Session alice = makeSession(sm, 1, "Alice", "TownA", "S1", 0f, 0f);
     Session bob = makeSession(sm, 2, "Bob", "TownA", "S1", 10f, 0f);
     List<Packet> worldPackets = new ArrayList<>();
+    AtomicInteger verifierCalls = new AtomicInteger();
+    ChatSync.MegaphoneItemVerifier countingVerifier = (s, t, sl) -> {
+      verifierCalls.incrementAndGet();
+      return true;
+    };
 
-    Packet htmlPkt = ChatSync.encodeUseMegaphone(1, 0, "hello", "<font size='99'>");
-    var htmlRes = ChatSync.handleUseMegaphone(db, sm, alice, htmlPkt, (s, t, sl) -> true,
-        (p, pk) -> worldPackets.add(pk));
-    drain(alice, bob);
-    check(htmlRes.status() == Status.OK && worldPackets.size() == 2, "html design megaphone ok");
-    check("&lt;font size='99'&gt;".equals(decodeBroadcastPremiumType(worldPackets.get(0))),
-        "0x4E4A PremiumType escaped");
-    var megaHistory = ChatSync.recentHistory(db, Channel.MEGAPHONE, 1);
-    check(!megaHistory.isEmpty() && "&lt;font size='99'&gt;".equals(megaHistory.get(0).designType()),
-        "chat_audit_log designType escaped");
+    // 非白名单样式（含伪造横幅、HTML 注入与超长自定义串）在扣费前直接拒绝
+    int auditCountBefore = ChatSync.recentHistory(db, Channel.MEGAPHONE, 100).size();
+    String exact32 = "a".repeat(31) + "\uD83D\uDE00";
+    for (String rejectedDesign : List.of(
+        "SYSTEM_GM_BANNER", "PREMIUM_GOLD", "gold", "<font size='99'>", exact32, exact32 + "Z")) {
+      Packet badPkt = ChatSync.encodeUseMegaphone(1, 0, "hello", rejectedDesign);
+      var badRes = ChatSync.handleUseMegaphone(db, sm, alice, badPkt, countingVerifier,
+          (p, pk) -> worldPackets.add(pk));
+      drain(alice, bob);
+      check(badRes.status() == Status.INVALID_TEXT && worldPackets.isEmpty(),
+          "non-whitelist designType rejected with zero packets: " + rejectedDesign);
+    }
+    check(verifierCalls.get() == 0, "non-whitelist designType must not invoke verifier");
+    check(ChatSync.recentHistory(db, Channel.MEGAPHONE, 100).size() == auditCountBefore,
+        "non-whitelist designType must not write audit log");
 
-    worldPackets.clear();
-    for (String badDesign : List.of("a\nb", "gold\u200B", "\u202Egold", "\n")) {
+    // 保留控制符/格式符拒绝覆盖
+    for (String badDesign : List.of("a\nb", "gold\u200B", "\u202Egold", "\n", "standard\u200B", "\u202Estandard")) {
       Packet badPkt = ChatSync.encodeUseMegaphone(1, 0, "hi", badDesign);
-      var badRes = ChatSync.handleUseMegaphone(db, sm, bob, badPkt, (s, t, sl) -> true,
+      var badRes = ChatSync.handleUseMegaphone(db, sm, bob, badPkt, countingVerifier,
           (p, pk) -> worldPackets.add(pk));
       drain(alice, bob);
       check(badRes.status() == Status.INVALID_TEXT && worldPackets.isEmpty(),
           "control/format designType rejected with zero packets");
     }
+    check(verifierCalls.get() == 0, "control/format designType must not invoke verifier");
 
-    String exact32 = "a".repeat(31) + "\uD83D\uDE00";
-    assertMegaphoneDesign(db, sm, alice, bob, "emoji32", exact32, exact32);
-    assertMegaphoneDesign(db, sm, alice, bob, "emoji33", exact32 + "Z", exact32);
+    // 白名单样式（空串与 standard 大小写/首尾空白变体）放行并归一化
+    assertMegaphoneDesign(db, sm, alice, bob, alice, "std-trim", " Standard ", "standard");
+    assertMegaphoneDesign(db, sm, alice, bob, alice, "std-upper", "STANDARD", "standard");
+    assertMegaphoneDesign(db, sm, alice, bob, bob, "empty-design", "", "");
+    assertMegaphoneDesign(db, sm, alice, bob, bob, "blank-design", "   ", "");
+
+    // 保留文本转义 escapeMarkup 覆盖
+    check("&lt;font size='99'&gt;&amp;ok".equals(ChatSync.plain("<font size='99'>&ok")),
+        "plain() must still escape HTML markup");
+
+    // 普通频道路由校验 designType 合法性后强制清空为 ""
+    List<String> deliveredDesigns = new ArrayList<>();
+    ChatSync.ChannelDelivery designSink = (p, ch, sender, txt, d) -> deliveredDesigns.add(d);
+    var normalStd = ChatSync.sendChat(
+        db, sm, alice, new ChatRequest(Channel.GLOBAL, "", "normal std", "standard"), designSink);
+    drain(alice, bob);
+    check(normalStd.status() == Status.OK && deliveredDesigns.size() == 2
+        && deliveredDesigns.stream().allMatch(""::equals),
+        "normal channel must strip allowed designType to empty string");
+    var globalHistory = ChatSync.recentHistory(db, Channel.GLOBAL, 1);
+    check(!globalHistory.isEmpty() && "".equals(globalHistory.get(0).designType()),
+        "normal channel audit designType must be empty");
+
+    deliveredDesigns.clear();
+    var normalSpoof = ChatSync.sendChat(
+        db, sm, alice, new ChatRequest(Channel.VILLAGE, "", "normal spoof", "SYSTEM_GM_BANNER"), designSink);
+    drain(alice, bob);
+    check(normalSpoof.status() == Status.INVALID_TEXT && deliveredDesigns.isEmpty(),
+        "normal channel must reject non-whitelist designType");
   }
 
   private static void assertMegaphoneDesign(
-      Database db, SessionManager sm, Session alice, Session bob,
+      Database db, SessionManager sm, Session alice, Session bob, Session sender,
       String msg, String rawDesign, String expectedDesign) {
     List<Packet> worldPackets = new ArrayList<>();
     Packet pkt = ChatSync.encodeUseMegaphone(1, 0, msg, rawDesign);
-    var res = ChatSync.handleUseMegaphone(db, sm, bob, pkt, (s, t, sl) -> true,
+    var res = ChatSync.handleUseMegaphone(db, sm, sender, pkt, (s, t, sl) -> true,
         (p, pk) -> worldPackets.add(pk));
     drain(alice, bob);
     check(res.status() == Status.OK && worldPackets.size() == 2, msg + " megaphone ok");
     String wire = decodeBroadcastPremiumType(worldPackets.get(0));
-    check(expectedDesign.equals(wire)
-        && wire.codePoints().noneMatch(c -> c == 0xFFFD || Character.getType(c) == Character.SURROGATE),
-        msg + " surrogate pair intact on wire");
+    check(expectedDesign.equals(wire), msg + " normalized design on wire: expected=" + expectedDesign + " got=" + wire);
+    var megaHistory = ChatSync.recentHistory(db, Channel.MEGAPHONE, 1);
+    check(!megaHistory.isEmpty() && expectedDesign.equals(megaHistory.get(0).designType()),
+        msg + " chat_audit_log designType normalized");
   }
 
   private static void testUnicodeProfanityMasking() {

@@ -23,7 +23,7 @@ import java.util.regex.Pattern;
 
 final class ChatMessagePolicy {
   private static final int MAX_ACCOUNT_BUCKETS = 4096;
-  private static final int MAX_DESIGN_CODE_POINTS = 32;
+  private static final Set<String> ALLOWED_MEGAPHONE_DESIGNS = Set.of("", "standard");
   private static final long NORMAL_WINDOW = Duration.ofSeconds(5).toNanos();
   private static final long MEGAPHONE_WINDOW = Duration.ofSeconds(10).toNanos();
   private static final long MEGAPHONE_REJECT_WINDOW = Duration.ofSeconds(5).toNanos();
@@ -145,15 +145,11 @@ final class ChatMessagePolicy {
     if (hasControlOrFormat(designType)) {
       throw new IllegalArgumentException("Invalid design type");
     }
-    String value = designType.strip();
-    if (value.isEmpty()) {
-      return "";
+    String normalized = designType.strip().toLowerCase(Locale.ROOT);
+    if (!ALLOWED_MEGAPHONE_DESIGNS.contains(normalized)) {
+      throw new IllegalArgumentException("Unsupported megaphone design type");
     }
-    if (value.codePointCount(0, value.length()) > MAX_DESIGN_CODE_POINTS) {
-      int endIndex = value.offsetByCodePoints(0, MAX_DESIGN_CODE_POINTS);
-      value = value.substring(0, endIndex);
-    }
-    return escapeMarkup(value);
+    return normalized;
   }
 
   static String escapeMarkup(String value) {

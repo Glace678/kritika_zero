@@ -271,10 +271,9 @@ public final class ChatSync {
       return new Result(Status.INVALID_SENDER, 0, "", "");
     }
     String message;
-    String design;
     try {
       message = plain(req.rawText());
-      design = ChatMessagePolicy.plainDesignType(req.designType());
+      ChatMessagePolicy.plainDesignType(req.designType());
     } catch (IllegalArgumentException badText) {
       return new Result(Status.INVALID_TEXT, 0, "", "");
     }
@@ -301,7 +300,7 @@ public final class ChatSync {
       return new Result(Status.RATE_LIMITED, 0, "", message);
     }
     return dispatchToAudience(
-        db, sessions, sender, expected, owner, senderName, req, message, design, out);
+        db, sessions, sender, expected, owner, senderName, req, message, "", out);
   }
 
   public static MegaphoneRequest decodeUseMegaphone(byte[] body) {
