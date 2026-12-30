@@ -6,7 +6,6 @@ package org.jfzr.data.dao;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.BitSet;
@@ -270,7 +269,7 @@ final class QuestAvailabilityIndex {
   static final class AvailabilityState {
     private final Connection connection;
     private final long owner;
-    private final LocalDate day = DailyGrants.businessDay();
+    private final LocalDate day;
     private final Set<String> history = new HashSet<>();
     private final Set<String> existing = new HashSet<>();
     private final Set<String> active = new HashSet<>();
@@ -280,8 +279,13 @@ final class QuestAvailabilityIndex {
     private final Set<LicenseKey> licenses = new HashSet<>();
 
     private AvailabilityState(Connection inputConnection, long owner) throws Exception {
+      this(inputConnection, owner, DailyGrants.businessDay());
+    }
+
+    AvailabilityState(Connection inputConnection, long owner, LocalDate day) throws Exception {
       this.connection = inputConnection;
       this.owner = owner;
+      this.day = day;
       this.loadQuests();
       this.loadRewards();
       this.loadLicenses();
@@ -337,7 +341,7 @@ final class QuestAvailabilityIndex {
       }
     }
 
-    private boolean eligible(AcceptRule rule) throws Exception {
+    boolean eligible(AcceptRule rule) throws Exception {
       if (!rule.supported() || !cycleEligible(rule)) {
         return false;
       }
@@ -380,7 +384,7 @@ final class QuestAvailabilityIndex {
       long repeatCompleted = this.cycleCount.getOrDefault(rule.id(), 0L);
       String cycle = switch (rule.category()) {
         case "DAILY", "LIMIT_DAILY" -> this.day.toString();
-        case "WEEKLY" -> this.day.with(DayOfWeek.MONDAY).toString();
+        case "WEEKLY" -> QuestEligibilityRules.weeklyCycle(this.day);
         case "REPEAT" -> Long.toString(repeatCompleted);
         default -> "once";
       };
@@ -392,7 +396,17 @@ final class QuestAvailabilityIndex {
           && repeatCompleted >= rule.repeatCount()) {
         return false;
       }
-      return !this.cycles.getOrDefault(rule.id(), Set.of()).contains(cycle);
+      Set<String> completedCycles = this.cycles.getOrDefault(rule.id(), Set.of());
+      if (completedCycles.contains(cycle)) {
+        return false;
+      }
+      if ("WEEKLY".equals(rule.category())) {
+        String legacyCycle = QuestEligibilityRules.legacyWeeklyCycle(this.day);
+        if (legacyCycle != null && completedCycles.contains(legacyCycle)) {
+          return false;
+        }
+      }
+      return true;
     }
   }
 
