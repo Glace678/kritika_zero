@@ -6,10 +6,13 @@
 
 package org.jfzr.feature;
 
+import io.netty.channel.Channel;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -36,7 +39,6 @@ public final class P12EventSessionService {
   public static final int OP_CREATE_SECURITY_KB = 0x841D;
   public static final int OP_VALIDATE_CAPTCHA = 0xABA7;
   public static final int OP_LOGOFF = 0x7B9C;
-  public static final int OP_REFRESH_LICENSE = 0x67B6;
 
   public static final int OP_EVENT_RESET_BOARD = 0x06B3;
   public static final int OP_EVENT_ATTEND_ROULETTE = 0x06D8;
@@ -66,7 +68,35 @@ public final class P12EventSessionService {
   public static final int OP_PREVENT_LEAVING_EXPIRE = 0xE2DB;
   public static final int OP_REMOVE_TUTORIAL = 0x136A;
 
+  private static final int MAX_SECURITY_KB_SEED = 0x00FFFFFF;
+  private static final int CAPTCHA_COOLDOWN_STEP_SECONDS = 5;
+  private static final int MAX_CAPTCHA_COOLDOWN_SECONDS = 300;
+  private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+  private static final ConcurrentHashMap<String, Integer> SECURITY_KB_SEEDS = new ConcurrentHashMap<>();
+  private static final ConcurrentHashMap<String, CaptchaState> CAPTCHA_CHALLENGES = new ConcurrentHashMap<>();
+
+  private record CaptchaState(
+      String captchaKey, String expectedAnswer, long expiresAtMs, int failCount, long cooldownUntilMs) {}
+
   private P12EventSessionService() {}
+
+  public static int currentSecurityKeyboardSeed(String sessionId) {
+    if (sessionId == null || sessionId.isEmpty()) {
+      return 0;
+    }
+    Integer seed = SECURITY_KB_SEEDS.get(sessionId);
+    return seed == null ? 0 : seed;
+  }
+
+  public static String issueCaptchaChallenge(String sessionId, String expectedAnswer, long ttlMs) {
+    if (sessionId == null || sessionId.isEmpty() || expectedAnswer == null || expectedAnswer.isEmpty()) {
+      throw new IllegalArgumentException("sessionId and expectedAnswer must be non-empty");
+    }
+    String captchaKey = randomCaptchaKey();
+    CAPTCHA_CHALLENGES.put(
+        sessionId, new CaptchaState(captchaKey, expectedAnswer, System.currentTimeMillis() + ttlMs, 0, 0L));
+    return captchaKey;
+  }
 
   public static byte[] loadCustomHudOffset(P12WaveStateDao stateDao, int characterId) {
     return P12SessionPreferenceStore.loadRawPayload(
@@ -87,7 +117,7 @@ public final class P12EventSessionService {
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if ("SessionSystem".equals(systemName)) {
-      handleSession(stateDao, characterId, opcode, packet, overrides);
+      handleSession(stateDao, characterId, clientSession, opcode, packet, overrides);
       return;
     }
     try {
@@ -131,6 +161,7 @@ public final class P12EventSessionService {
   private static void handleSession(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
@@ -138,23 +169,80 @@ public final class P12EventSessionService {
       return;
     }
     if (opcode == OP_CREATE_SECURITY_KB) {
-      int seed = (int) (System.nanoTime() ^ characterId) & 0x7FFFFFFF;
-      overrides.put("Seed", seed);
-      stateDao.putPreference(characterId, "sec_kb_seed", Integer.toString(seed));
+      handleSecurityKeyboard(clientSession, characterId, overrides);
       return;
     }
     if (opcode == OP_VALIDATE_CAPTCHA) {
+      handleValidateCaptcha(clientSession, characterId, packet, overrides);
+      return;
+    }
+    handleSessionPreferences(stateDao, characterId, clientSession, opcode, packet, overrides);
+  }
+
+  private static void handleSecurityKeyboard(
+      Session clientSession, int characterId, Map<String, Object> overrides) {
+    int seed = 1 + SECURE_RANDOM.nextInt(MAX_SECURITY_KB_SEED);
+    SECURITY_KB_SEEDS.put(sessionKey(clientSession, characterId), seed);
+    overrides.put("Result", 0);
+    overrides.put("Seed", (float) seed);
+  }
+
+  private static void handleValidateCaptcha(
+      Session clientSession, int characterId, Packet packet, Map<String, Object> overrides) {
+    String key = sessionKey(clientSession, characterId);
+    String submitted = P12WireDecoders.tryReadWideString(packet.body());
+    long now = System.currentTimeMillis();
+    CaptchaState[] failedHolder = new CaptchaState[1];
+    boolean[] accepted = new boolean[1];
+    CAPTCHA_CHALLENGES.compute(
+        key,
+        (ignored, state) -> {
+          if (isCaptchaMatch(state, submitted, now)) {
+            accepted[0] = true;
+            return null;
+          }
+          int nextFails = state == null ? 1 : state.failCount() + 1;
+          int remainSec =
+              Math.min(MAX_CAPTCHA_COOLDOWN_SECONDS, nextFails * CAPTCHA_COOLDOWN_STEP_SECONDS);
+          CaptchaState refreshed =
+              new CaptchaState(randomCaptchaKey(), "", 0L, nextFails, now + remainSec * 1000L);
+          failedHolder[0] = refreshed;
+          return refreshed;
+        });
+    if (accepted[0]) {
+      overrides.put("Result", 0);
       overrides.put("FailCount", 0);
       overrides.put("RemainSeconds", 0);
       overrides.put("NewCaptchaKey", "");
-      stateDao.putPreference(characterId, "captcha_validated", "true");
       return;
     }
-    handleSessionPreferences(stateDao, characterId, opcode, packet);
+    int fails = failedHolder[0].failCount();
+    int remainSec = Math.min(MAX_CAPTCHA_COOLDOWN_SECONDS, fails * CAPTCHA_COOLDOWN_STEP_SECONDS);
+    overrides.put("Result", 1);
+    overrides.put("FailCount", fails);
+    overrides.put("RemainSeconds", remainSec);
+    overrides.put("NewCaptchaKey", failedHolder[0].captchaKey());
+  }
+
+  private static boolean isCaptchaMatch(CaptchaState state, String submitted, long now) {
+    if (state == null || state.expectedAnswer().isEmpty() || submitted.isEmpty()) {
+      return false;
+    }
+    if (now > state.expiresAtMs() || now < state.cooldownUntilMs()) {
+      return false;
+    }
+    byte[] expectedBytes = state.expectedAnswer().getBytes(StandardCharsets.UTF_8);
+    byte[] submittedBytes = submitted.getBytes(StandardCharsets.UTF_8);
+    return MessageDigest.isEqual(expectedBytes, submittedBytes);
   }
 
   private static void handleSessionPreferences(
-      P12WaveStateDao stateDao, int characterId, int opcode, Packet packet) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
     if (opcode == OP_SET_ALLOW_DISPLAY_INFO && packet.bodyLength() >= 9) {
       boolean allowed = (packet.body()[8] & 0xFF) != 0;
       stateDao.putPreference(characterId, "allow_display_info", Boolean.toString(allowed));
@@ -174,10 +262,47 @@ public final class P12EventSessionService {
       P12SessionPreferenceStore.saveRawPayload(stateDao, characterId, opcode, packet.body());
       return;
     }
-    if (opcode == OP_LOGOFF || opcode == OP_REFRESH_LICENSE) {
-      stateDao.putPreference(
-          characterId, "session_last_op", Integer.toHexString(opcode));
+    if (opcode == OP_LOGOFF) {
+      handleLogoff(stateDao, characterId, clientSession, overrides);
     }
+  }
+
+  private static void handleLogoff(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Map<String, Object> overrides) {
+    overrides.put("Result", 0);
+    String key = sessionKey(clientSession, characterId);
+    SECURITY_KB_SEEDS.remove(key);
+    CAPTCHA_CHALLENGES.remove(key);
+    if (clientSession != null) {
+      clientSession.shutdownRequested(true);
+    }
+    if (stateDao != null) {
+      stateDao.flush();
+    }
+    Channel channel = clientSession == null ? null : clientSession.channel();
+    if (channel != null && channel.eventLoop() != null) {
+      channel.eventLoop().execute(() -> {
+        if (channel.isActive()) {
+          channel.close();
+        }
+      });
+    }
+  }
+
+  private static String sessionKey(Session clientSession, int characterId) {
+    if (clientSession != null && clientSession.id() != null && !clientSession.id().isEmpty()) {
+      return clientSession.id();
+    }
+    return "char:" + characterId;
+  }
+
+  private static String randomCaptchaKey() {
+    byte[] raw = new byte[8];
+    SECURE_RANDOM.nextBytes(raw);
+    return toHex(raw);
   }
 
   private static boolean handleSecondPassword(
@@ -338,14 +463,17 @@ public final class P12EventSessionService {
   private static String sha256Hex(String input) {
     try {
       MessageDigest digest = MessageDigest.getInstance("SHA-256");
-      byte[] raw = digest.digest(input.getBytes(StandardCharsets.UTF_8));
-      StringBuilder builder = new StringBuilder(raw.length * 2);
-      for (byte value : raw) {
-        builder.append(String.format("%02x", value));
-      }
-      return builder.toString();
+      return toHex(digest.digest(input.getBytes(StandardCharsets.UTF_8)));
     } catch (NoSuchAlgorithmException failure) {
       throw new IllegalStateException("SHA-256 unavailable", failure);
     }
+  }
+
+  private static String toHex(byte[] raw) {
+    StringBuilder builder = new StringBuilder(raw.length * 2);
+    for (byte value : raw) {
+      builder.append(String.format("%02x", value));
+    }
+    return builder.toString();
   }
 }
