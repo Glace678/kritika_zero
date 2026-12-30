@@ -15,18 +15,27 @@ import java.util.Locale;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.game.GameContext;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.TownCombatPowerSync;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class StageLobbyStateStore {
   public static final int MAX_CHAOS_DIFFICULTY = 10;
   public static final long MAX_VALID_VILLAGE_DPS = 10_000_000_000L;
+  private static final long VILLAGE_DPS_WARN_INTERVAL_MS = 30_000L;
+  private static final Logger log = LoggerFactory.getLogger(StageLobbyStateStore.class);
   private static final SecureRandom DICE_RNG = new SecureRandom();
+  private static final ConcurrentHashMap<Integer, Long> VILLAGE_DPS_WARN_AT =
+      new ConcurrentHashMap<>();
 
   private static final String[] SCHEMA_DDL = {
     "CREATE TABLE IF NOT EXISTS g12_watchable_stage_room ("
@@ -314,6 +323,17 @@ public final class StageLobbyStateStore {
       Packet packet,
       ConcurrentHashMap<Integer, Long> peakCache,
       Map<String, Object> overrides) {
+    handleChangeVillageDps(null, dao, characterId, clientSession, packet, peakCache, overrides);
+  }
+
+  static void handleChangeVillageDps(
+      GameContext gameContext,
+      P12WaveStateDao dao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      ConcurrentHashMap<Integer, Long> peakCache,
+      Map<String, Object> overrides) {
     long existingPeak = loadPersistedVillageDps(dao, characterId, peakCache);
     if (dao == null || characterId <= 0 || packet == null || packet.bodyLength() < 8) {
       overrides.put("Value", existingPeak);
@@ -325,17 +345,49 @@ public final class StageLobbyStateStore {
     }
     long reported = new PacketReader(packet.body()).u64();
     if (reported < 0L || reported > MAX_VALID_VILLAGE_DPS) {
+      warnVillageDpsThrottled(characterId, "out-of-range", reported, existingPeak);
       overrides.put("Value", existingPeak);
       return;
     }
-    long newPeak = Math.max(existingPeak, reported);
+    OptionalLong authoritative =
+        TownCombatPowerSync.resolveAuthoritativeCombatPower(
+            gameContext, dao.database(), clientSession, characterId);
+    if (authoritative.isEmpty()) {
+      warnVillageDpsThrottled(characterId, "authoritative-unavailable", reported, existingPeak);
+      overrides.put("Value", existingPeak);
+      return;
+    }
+    long authoritativePower = authoritative.getAsLong();
+    if (reported != authoritativePower) {
+      warnVillageDpsThrottled(characterId, "client-mismatch", reported, authoritativePower);
+    }
+    long newPeak = Math.max(existingPeak, authoritativePower);
     peakCache.put(characterId, newPeak);
     dao.upsertProgressionState(
         characterId,
         "village_dps_peak",
         Long.toString(newPeak),
         (int) Math.min(Integer.MAX_VALUE, newPeak));
-    overrides.put("Value", reported);
+    overrides.put("Value", authoritativePower);
+  }
+
+  private static void warnVillageDpsThrottled(
+      int characterId, String reason, long reported, long serverValue) {
+    long now = System.currentTimeMillis();
+    if (VILLAGE_DPS_WARN_AT.size() > 1024) {
+      VILLAGE_DPS_WARN_AT.entrySet().removeIf(e -> now - e.getValue() >= VILLAGE_DPS_WARN_INTERVAL_MS);
+    }
+    Long previous = VILLAGE_DPS_WARN_AT.get(characterId);
+    if (previous != null && now - previous < VILLAGE_DPS_WARN_INTERVAL_MS) {
+      return;
+    }
+    VILLAGE_DPS_WARN_AT.put(characterId, now);
+    log.warn(
+        "[village-dps] ignored client reported value reason={} char={} reported={} serverValue={}",
+        reason,
+        characterId,
+        reported,
+        serverValue);
   }
 
   public static long loadPersistedVillageDps(

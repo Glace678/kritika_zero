@@ -6,14 +6,149 @@
 
 package org.jfzr.protocol;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.util.Arrays;
+import java.util.Map;
+import java.util.OptionalLong;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.EquipmentDao;
+import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.game.GameContext;
+import org.jfzr.game.PlayerStatusCalculator;
 import org.jfzr.game.StageCombatPowerCalculator;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class TownCombatPowerSync {
+  private static final Logger log = LoggerFactory.getLogger(TownCombatPowerSync.class);
+
   private TownCombatPowerSync() {}
+
+  public static long computeAuthoritativeCombatPower(
+      GameContext gameContext, Session clientSession, CharacterDao.Character character) {
+    return computeAuthoritativeCombatPower(gameContext, clientSession, character, true);
+  }
+
+  public static long computeAuthoritativeCombatPower(
+      Database database,
+      EquipmentDao equipmentDao,
+      PlayerStatusCalculator statusCalculator,
+      Session clientSession,
+      CharacterDao.Character character) {
+    if (database == null || equipmentDao == null || statusCalculator == null || character == null) {
+      throw new IllegalArgumentException("Invalid authoritative combat power input");
+    }
+    String classCode = resolveClassCode(database, character.classId());
+    return computeFromComponents(
+        database, equipmentDao, statusCalculator, classCode, clientSession, character, true);
+  }
+
+  public static OptionalLong resolveAuthoritativeCombatPower(
+      GameContext gameContext, Database database, Session clientSession, long characterId) {
+    if (characterId <= 0L) {
+      return OptionalLong.empty();
+    }
+    try {
+      if (gameContext != null) {
+        CharacterDao.Character character = gameContext.characters().findById(characterId);
+        if (character == null) {
+          return OptionalLong.empty();
+        }
+        return OptionalLong.of(
+            computeAuthoritativeCombatPower(gameContext, clientSession, character, true));
+      }
+      if (database == null) {
+        return OptionalLong.empty();
+      }
+      CharacterDao.Character character = new CharacterDao(database).findById(characterId);
+      if (character == null) {
+        return OptionalLong.empty();
+      }
+      EquipmentDao equipmentDao = new EquipmentDao(database);
+      PlayerStatusCalculator calculator = new PlayerStatusCalculator(database, null);
+      return OptionalLong.of(
+          computeAuthoritativeCombatPower(
+              database, equipmentDao, calculator, clientSession, character));
+    } catch (RuntimeException failure) {
+      log.debug(
+          "[town-combat-power] authoritative calculation unavailable char={}: {}",
+          characterId,
+          failure.getMessage());
+      return OptionalLong.empty();
+    }
+  }
+
+  private static long computeAuthoritativeCombatPower(
+      GameContext gameContext,
+      Session clientSession,
+      CharacterDao.Character character,
+      boolean syncSession) {
+    if (gameContext == null || character == null) {
+      throw new IllegalArgumentException("Invalid authoritative combat power input");
+    }
+    String classCode = gameContext.classCodeOf(character.classId());
+    return computeFromComponents(
+        gameContext.database(),
+        gameContext.equipment(),
+        gameContext.playerStatuses(),
+        classCode,
+        clientSession,
+        character,
+        syncSession);
+  }
+
+  private static long computeFromComponents(
+      Database database,
+      EquipmentDao equipmentDao,
+      PlayerStatusCalculator statusCalculator,
+      String classCode,
+      Session clientSession,
+      CharacterDao.Character character,
+      boolean syncSession) {
+    EquipmentSnapshot snapshot = equipmentDao.snapshot(character.id());
+    String publishedRevision =
+        clientSession == null ? null : clientSession.actorStatusPublishedRevision();
+    Map<String, Double> sessionValues =
+        clientSession == null ? Map.of() : clientSession.actorStatusValues();
+    PlayerStatusCalculator.Result fresh =
+        statusCalculator.freshStatus(
+            classCode, character.level(), snapshot, publishedRevision, sessionValues);
+    if (syncSession && clientSession != null) {
+      boolean revisionChanged =
+          publishedRevision == null || !publishedRevision.equals(fresh.revision());
+      if (revisionChanged || sessionValues == null || sessionValues.isEmpty()) {
+        clientSession.actorStatusValues(fresh.values());
+        clientSession.actorStatusPublishedRevision(fresh.revision());
+      }
+    }
+    float amount =
+        new StageCombatPowerCalculator(database)
+            .calculate(classCode, character.level(), fresh.values());
+    if (!Float.isFinite(amount) || amount < 0.0F) {
+      throw new IllegalStateException("Invalid native combat power");
+    }
+    return (long) amount;
+  }
+
+  private static String resolveClassCode(Database database, int classId) {
+    try (Connection connection = database.open();
+        PreparedStatement statement =
+            connection.prepareStatement("SELECT Id FROM ClassInfo WHERE ClassType = ? LIMIT 1")) {
+      statement.setString(1, String.valueOf(classId));
+      try (ResultSet rows = statement.executeQuery()) {
+        if (rows.next()) {
+          return rows.getString(1);
+        }
+      }
+    } catch (Exception failure) {
+      log.debug("[town-combat-power] ClassInfo lookup failed classId={}: {}", classId, failure.getMessage());
+    }
+    return "UNKNOWN";
+  }
 
   public static void afterPacket(GameContext gameContext, Session clientSession, Packet packet) {
     if (packet.opcode() == 8730
@@ -25,19 +160,11 @@ public final class TownCombatPowerSync {
         CharacterDao.Character character =
             gameContext.characters().findById((long) clientSession.characterId());
         if (character != null) {
-          float amount =
-              new StageCombatPowerCalculator(gameContext.database())
-                  .calculate(
-                      gameContext.classCodeOf(character.classId()),
-                      character.level(),
-                      clientSession.actorStatusValues());
-          if (Float.isFinite(amount) && !(amount < 0.0F)) {
-            gameContext.sendRaw(
-                clientSession,
-                new Packet(5132, new PacketWriter().u64((long) amount).toByteArray()));
-          } else {
-            throw new IllegalStateException("Invalid native combat power");
-          }
+          long amount =
+              computeAuthoritativeCombatPower(gameContext, clientSession, character, false);
+          gameContext.sendRaw(
+              clientSession,
+              new Packet(5132, new PacketWriter().u64(amount).toByteArray()));
         }
       }
     }

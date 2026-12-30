@@ -8,6 +8,7 @@ package org.jfzr.feature;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.game.GameContext;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -52,6 +53,15 @@ public final class P12WaveHandlers {
       Session clientSession,
       P12BinaryWireCodec.RouteSchema routeSchema,
       Packet packet) {
+    return applyBusinessLogic(null, stateDao, clientSession, routeSchema, packet);
+  }
+
+  public static Map<String, Object> applyBusinessLogic(
+      GameContext gameContext,
+      P12WaveStateDao stateDao,
+      Session clientSession,
+      P12BinaryWireCodec.RouteSchema routeSchema,
+      Packet packet) {
     LinkedHashMap<String, Object> overrides = new LinkedHashMap<>();
     int characterId = Math.max(0, clientSession.characterId());
     populateCommonIdentity(overrides, clientSession);
@@ -61,7 +71,13 @@ public final class P12WaveHandlers {
     switch (routeSchema.wave()) {
       case 1 ->
           P12CombatStageService.handleWave1(
-              stateDao, characterId, clientSession, routeSchema.systemName(), packet, overrides);
+              gameContext,
+              stateDao,
+              characterId,
+              clientSession,
+              routeSchema.systemName(),
+              packet,
+              overrides);
       case 2 ->
           P12EconomyService.handleWave2(
               stateDao, characterId, clientSession, routeSchema.systemName(), packet, overrides);

@@ -102,6 +102,23 @@ public final class PlayerStatusCalculator {
     return value;
   }
 
+  public PlayerStatusCalculator.Result freshStatus(
+      String classCode,
+      int level,
+      EquipmentSnapshot equipmentSnapshot,
+      String sessionPublishedRevision,
+      Map<String, Double> sessionValues) {
+    Result current = calculate(classCode, level, equipmentSnapshot);
+    if (sessionPublishedRevision != null
+        && !sessionPublishedRevision.isBlank()
+        && sessionPublishedRevision.equals(current.revision())
+        && sessionValues != null
+        && !sessionValues.isEmpty()) {
+      return new Result(sessionValues, current.revision());
+    }
+    return current;
+  }
+
   public synchronized PlayerStatusCalculator.Result calculate(
       String calculateKey, int calculateIndex, EquipmentSnapshot equipmentSnapshot) {
     if (calculateIndex < 1 || equipmentSnapshot == null) {

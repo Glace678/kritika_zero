@@ -174,6 +174,7 @@ public final class P12WaveRouter {
       List<FeatureDb.InventoryChange> acquiredItems) {
     boolean handled =
         dispatchInternal(
+            context,
             context.database(),
             batchEngine,
             clientSession,
@@ -202,10 +203,11 @@ public final class P12WaveRouter {
       Packet packet,
       Consumer<Packet> replySink) {
     return dispatchInternal(
-        database, explicitBatchEngine, clientSession, packet, replySink, null, null, null);
+        null, database, explicitBatchEngine, clientSession, packet, replySink, null, null, null);
   }
 
   private static boolean dispatchInternal(
+      GameContext gameContext,
       Database database,
       SqliteWriteBatchEngine explicitBatchEngine,
       Session clientSession,
@@ -233,7 +235,8 @@ public final class P12WaveRouter {
         resolveStateDao(database, explicitBatchEngine, clientSession.channel());
     int characterId = Math.max(0, clientSession.characterId());
     Map<String, Object> overrides =
-        P12WaveHandlers.applyBusinessLogic(stateDao, clientSession, routeSchema, packet);
+        P12WaveHandlers.applyBusinessLogic(
+            gameContext, stateDao, clientSession, routeSchema, packet);
     P12WaveHandlers.collectStockSync(overrides, stockWalletDirty, acquiredItems);
     if (stockInventorySync != null
         && overrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> slots) {
