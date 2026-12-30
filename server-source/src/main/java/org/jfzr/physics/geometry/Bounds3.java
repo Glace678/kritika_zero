@@ -50,10 +50,16 @@ public record Bounds3(Vec3 min, Vec3 max) {
                 || outsideStationary(zLow, zHigh, vz)) {
             return Double.POSITIVE_INFINITY;
         }
-        double entry = Math.max(0, Math.max(entryAxis(xLow, xHigh, vx),
-                Math.max(entryAxis(yLow, yHigh, vy), entryAxis(zLow, zHigh, vz))));
-        double exit = Math.min(limit, Math.min(exitAxis(xLow, xHigh, vx),
-                Math.min(exitAxis(yLow, yHigh, vy), exitAxis(zLow, zHigh, vz))));
+        double entry = Math.max(0, Math.max(
+                entryAxis(xLow, xHigh, min.x(), max.x(), sweep.halfExtent.x(), sweep.origin.x(), vx),
+                Math.max(
+                        entryAxis(yLow, yHigh, min.y(), max.y(), sweep.halfExtent.y(), sweep.origin.y(), vy),
+                        entryAxis(zLow, zHigh, min.z(), max.z(), sweep.halfExtent.z(), sweep.origin.z(), vz))));
+        double exit = Math.min(limit, Math.min(
+                exitAxis(xLow, xHigh, min.x(), max.x(), sweep.halfExtent.x(), sweep.origin.x(), vx),
+                Math.min(
+                        exitAxis(yLow, yHigh, min.y(), max.y(), sweep.halfExtent.y(), sweep.origin.y(), vy),
+                        exitAxis(zLow, zHigh, min.z(), max.z(), sweep.halfExtent.z(), sweep.origin.z(), vz))));
         if (entry > exit) {
             return Double.POSITIVE_INFINITY;
         }
@@ -64,24 +70,44 @@ public record Bounds3(Vec3 min, Vec3 max) {
         return speed == 0 && (low > 0 || high < 0);
     }
 
-    private static double entryAxis(double low, double high, double speed) {
+    private static double entryAxis(double low, double high, double minBound, double maxBound,
+                                    double half, double origin, double speed) {
         if (speed > 0) {
-            return low / speed;
+            return slabTime(low, minBound, -half, origin, speed);
         }
         if (speed < 0) {
-            return high / speed;
+            return slabTime(high, maxBound, half, origin, speed);
         }
         return Double.NEGATIVE_INFINITY;
     }
 
-    private static double exitAxis(double low, double high, double speed) {
+    private static double exitAxis(double low, double high, double minBound, double maxBound,
+                                   double half, double origin, double speed) {
         if (speed > 0) {
-            return high / speed;
+            return slabTime(high, maxBound, half, origin, speed);
         }
         if (speed < 0) {
-            return low / speed;
+            return slabTime(low, minBound, -half, origin, speed);
         }
         return Double.POSITIVE_INFINITY;
+    }
+
+    static double slabTime(double diff, double bound, double signedHalf, double origin, double speed) {
+        if (Double.isFinite(diff)) {
+            return diff / speed;
+        }
+        // 三个有限操作数按精确 2 的幂 0.25 缩放，确保 |scaledDiff| <= 0.75 * Double.MAX_VALUE 不溢出。
+        double scaledDiff = bound * 0.25 + signedHalf * 0.25 - origin * 0.25;
+        double scaledSpeed = speed * 0.25;
+        if (scaledSpeed != 0.0) {
+            return scaledDiff / scaledSpeed;
+        }
+        if (scaledDiff == 0.0) {
+            return 0.0;
+        }
+        return (scaledDiff > 0.0) == (speed > 0.0)
+                ? Double.POSITIVE_INFINITY
+                : Double.NEGATIVE_INFINITY;
     }
 
     public record Sweep(Vec3 origin, Vec3 velocity, Vec3 halfExtent, double duration) {
