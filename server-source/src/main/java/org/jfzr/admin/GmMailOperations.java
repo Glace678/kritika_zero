@@ -18,7 +18,6 @@ final class GmMailOperations {
   private record SendOutcome(Map<String, Object> response, String quotaError) {}
 
   private final GmOperationServices services;
-  private final GmMailQuota mailQuota = new GmMailQuota();
 
   GmMailOperations(GmOperationServices services) { this.services = services; }
 
@@ -233,6 +232,49 @@ final class GmMailOperations {
     return value;
   }
 
+  private static String checkMailQuota(
+      Connection connection,
+      AdminAuth.Login user,
+      int addRecipients,
+      long addGold,
+      long addQty,
+      long nowSec)
+      throws SQLException {
+    long windowStartSec = nowSec - GmMailQuota.WINDOW_SECONDS;
+    String actorKey = GmMailQuota.actorKey(user);
+    var usageRows =
+        rows(
+            connection,
+            "SELECT COUNT(DISTINCT d.batch_milestone) AS used_requests,"
+                + " COUNT(*) AS used_recipients,"
+                + " COALESCE(SUM(m.gold), 0) AS used_gold,"
+                + " COALESCE(SUM(m.quantity), 0) AS used_qty"
+                + " FROM p9_gm_mail_dispatches d"
+                + " JOIN track2_mail m ON m.id = d.mail_id"
+                + " WHERE lower(d.actor) = ? AND d.sent_at >= ?",
+            actorKey,
+            windowStartSec);
+    if (usageRows.isEmpty()) {
+      return GmMailQuota.checkRejection(user, 0L, 0L, 0L, 0L, addRecipients, addGold, addQty);
+    }
+    var row = usageRows.getFirst();
+    long usedRequests = ((Number) row.get("used_requests")).longValue();
+    long usedRecipients = ((Number) row.get("used_recipients")).longValue();
+    long usedGold = ((Number) row.get("used_gold")).longValue();
+    long usedQty = ((Number) row.get("used_qty")).longValue();
+    return GmMailQuota.checkRejection(
+        user, usedRequests, usedRecipients, usedGold, usedQty, addRecipients, addGold, addQty);
+  }
+
+  private long allocateBatchToken(Connection connection, long at) throws SQLException {
+    long minExisting = scalar(connection, "SELECT COALESCE(MIN(milestone), 0) FROM track2_mail");
+    long batchToken = Math.max(at * 1000L + services.mailSeq().incrementAndGet(), 1L);
+    if (minExisting < 0L && -minExisting >= batchToken) {
+      batchToken = Math.addExact(-minExisting, 1L);
+    }
+    return batchToken;
+  }
+
   private SendOutcome commitSendMail(
       Connection connection,
       AdminAuth.Login user,
@@ -252,9 +294,8 @@ final class GmMailOperations {
     long totalQty =
         aggregateCap(qty, recipients.size(), MAX_BATCH_ITEM_QTY, "batch_item_cap_exceeded");
     String target = owner == 0 ? "all:" + recipients.size() : "char:" + owner;
-    long nowNs = System.nanoTime();
-    String quotaReason =
-        mailQuota.checkRejection(user, recipients.size(), totalGold, totalQty, nowNs);
+    long at = now();
+    String quotaReason = checkMailQuota(connection, user, recipients.size(), totalGold, totalQty, at);
     if (quotaReason != null) {
       services.audit().append(
           connection,
@@ -270,12 +311,7 @@ final class GmMailOperations {
           null);
       return new SendOutcome(null, "mail_quota_exceeded");
     }
-    long at = now();
-    long minExisting = scalar(connection, "SELECT COALESCE(MIN(milestone), 0) FROM track2_mail");
-    long batchToken = Math.max(at * 1000L + services.mailSeq().incrementAndGet(), 1L);
-    if (minExisting < 0L && -minExisting >= batchToken) {
-      batchToken = Math.addExact(-minExisting, 1L);
-    }
+    long batchToken = allocateBatchToken(connection, at);
     long batchMilestone = -batchToken;
     String batchId = BATCH_ID_PREFIX + batchToken;
     List<Long> mailIds = new ArrayList<>(recipients.size());
@@ -298,7 +334,6 @@ final class GmMailOperations {
             Map.of("recipients", recipients.size()),
             after,
             batchId);
-    mailQuota.record(user, recipients.size(), totalGold, totalQty, nowNs);
     return new SendOutcome(mailResponse(mailIds, auditId, batchId), null);
   }
 
