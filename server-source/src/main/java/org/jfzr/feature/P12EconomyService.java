@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -24,12 +25,12 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
-import org.jfzr.economy.zenith.StockIdentity;
-import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -249,6 +250,27 @@ public final class P12EconomyService {
     return stateDao.runAtomic(false, conn -> readBettingPoolInTx(conn, roundId, characterId));
   }
 
+  public static boolean hasPendingBettingTickets(P12WaveStateDao stateDao, long charId) {
+    if (stateDao == null || charId <= 0L) {
+      return false;
+    }
+    return stateDao.runAtomic(false, conn -> hasPendingBettingTickets(conn, charId));
+  }
+
+  public static boolean hasPendingBettingTickets(Connection conn, long charId) throws SQLException {
+    Objects.requireNonNull(conn, "connection");
+    if (charId <= 0L || !TradeModels.tableExists(conn, "p12_betting_ticket")) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM p12_betting_ticket WHERE character_id = ? AND status = 'PLACED' LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, charId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
   private static boolean handleBettingAndLucky(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
     int opcode = packet.opcode();
@@ -445,21 +467,59 @@ public final class P12EconomyService {
         long payout = settleCharacterTicketsInTx(
             conn, characterId, roundId, round.winningOption(), totalPool, distributable, winningPool, now);
         if (payout > 0L) {
-          long[] after = StockLedgerRows.adjustCharacterWallet(conn, characterId, payout, 0L);
-          if (UnifiedGameLedgerRepository.enabled() && StockIdentity.hasIdentityColumns(conn)) {
-            StockIdentity.assertWallet(conn, characterId, after[0], after[1]);
-          }
-          String poolAccount = bettingPoolAccount(roundId);
-          var ledger = new UnifiedGameLedgerRepository(
-              conn, OP_BETTING_REWARD, "bet:payout:" + roundId + ":" + characterId);
-          long poolAfter = Math.max(0L, queryBettingPoolBalance(conn, poolAccount) - payout);
-          ledger.transfer(
-              poolAccount, UnifiedGameLedgerRepository.player(characterId), "GOLD", 0L, payout, poolAfter, after[0]);
+          deliverBettingPayoutInTx(conn, characterId, roundId, payout);
         }
         return payout;
       });
     } catch (BusinessRejectionException rejected) {
       return 0L;
+    }
+  }
+
+  private static void deliverBettingPayoutInTx(
+      Connection conn, int characterId, int roundId, long payout) throws SQLException {
+    if (payout > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("Betting payout exceeds mail and wallet ceiling");
+    }
+    String poolAccount = bettingPoolAccount(roundId);
+    var ledger = new UnifiedGameLedgerRepository(
+        conn, OP_BETTING_REWARD, "bet:payout:" + roundId + ":" + characterId);
+    long poolAfter = Math.max(0L, queryBettingPoolBalance(conn, poolAccount) - payout);
+    long currentGold = StockLedgerRows.readCharacterWallet(conn, characterId)[0];
+    if (payout <= (long) Integer.MAX_VALUE - currentGold) {
+      long[] after = StockLedgerRows.adjustCharacterWallet(conn, characterId, payout, 0L);
+      if (UnifiedGameLedgerRepository.enabled() && StockIdentity.hasIdentityColumns(conn)) {
+        StockIdentity.assertWallet(conn, characterId, after[0], after[1]);
+      }
+      ledger.transfer(
+          poolAccount, UnifiedGameLedgerRepository.player(characterId), "GOLD", 0L, payout, poolAfter, after[0]);
+      return;
+    }
+    long mailId = deliverBettingPayoutMailInTx(conn, characterId, roundId, Math.toIntExact(payout));
+    ledger.transfer(
+        poolAccount, "escrow:mail:" + characterId + ":" + mailId, "GOLD", 0L, payout, poolAfter, payout);
+  }
+
+  private static long deliverBettingPayoutMailInTx(
+      Connection conn, int characterId, int roundId, int payoutGold) {
+    try {
+      long mailId = MailService.deliverCurrencyMail(
+          conn,
+          characterId,
+          "betting:payout:" + roundId + ":" + characterId,
+          "赛事竞猜派彩",
+          "您的赛事竞猜派彩已结算，因钱包余额接近上限，派彩金币已随信发放。",
+          payoutGold,
+          0L,
+          0L,
+          "赛事竞猜",
+          "BETTING");
+      if (mailId <= 0L) {
+        throw new BusinessRejectionException("Invalid betting payout mail id");
+      }
+      return mailId;
+    } catch (IllegalArgumentException | SQLException failure) {
+      throw new BusinessRejectionException("Failed to deliver betting payout mail: " + failure.getMessage());
     }
   }
 
@@ -471,20 +531,6 @@ public final class P12EconomyService {
     BigInteger total = BigInteger.valueOf(totalPool);
     BigInteger fee = total.multiply(BigInteger.valueOf(safeFeeBps)).divide(FEE_BPS_DENOMINATOR);
     return total.subtract(fee).longValueExact();
-  }
-
-  public static long computeTicketPayout(long stake, long distributable, long winPool) {
-    if (stake <= 0L || distributable <= 0L || winPool <= 0L) {
-      return 0L;
-    }
-    BigInteger exact =
-        BigInteger.valueOf(stake)
-            .multiply(BigInteger.valueOf(distributable))
-            .divide(BigInteger.valueOf(winPool));
-    if (exact.signum() < 0 || exact.compareTo(MAX_WALLET_GOLD) > 0) {
-      throw new BusinessRejectionException("Betting ticket payout exceeds wallet ceiling");
-    }
-    return exact.longValueExact();
   }
 
   private static int findClaimableSettledRound(Connection conn, int characterId) throws SQLException {
@@ -517,8 +563,12 @@ public final class P12EconomyService {
       }
     }
     for (long[] t : tickets) {
-      totalPayout = Math.addExact(
-          totalPayout, settleSingleTicketInTx(conn, t, winOpt, refundAll, distributable, winPool, now));
+      long ticketPayout = settleSingleTicketInTx(conn, t, winOpt, refundAll, distributable, winPool, now);
+      try {
+        totalPayout = Math.addExact(totalPayout, ticketPayout);
+      } catch (ArithmeticException overflow) {
+        throw new BusinessRejectionException("Betting total payout overflow");
+      }
     }
     return totalPayout;
   }
@@ -548,10 +598,13 @@ public final class P12EconomyService {
     if (!won) {
       return 0L;
     }
-    return BigInteger.valueOf(ticket[2])
+    BigInteger exact = BigInteger.valueOf(ticket[2])
         .multiply(BigInteger.valueOf(distributable))
-        .divide(BigInteger.valueOf(winPool))
-        .longValueExact();
+        .divide(BigInteger.valueOf(winPool));
+    if (exact.signum() < 0 || exact.compareTo(MAX_WALLET_GOLD) > 0) {
+      throw new BusinessRejectionException("Betting ticket payout exceeds wallet ceiling");
+    }
+    return exact.longValueExact();
   }
 
   private static BettingRound loadLatestBettingRound(Connection conn) throws SQLException {
