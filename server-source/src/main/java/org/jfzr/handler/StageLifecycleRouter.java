@@ -300,6 +300,9 @@ final class StageLifecycleRouter {
       cleanupAfterSendFailure(clientSession);
       throw new IllegalStateException("Session channel inactive after commit");
     }
+    if (clientSession.gate() != null) {
+      clientSession.gate().open("StageEnterMid(0xD20F)");
+    }
     try {
       RoleIdentityFrames.sendEnter151IfPending(game, clientSession);
       if (clientSession.villageEntry()) {
@@ -348,6 +351,9 @@ final class StageLifecycleRouter {
   }
 
   private static void cleanupAfterSendFailure(Session clientSession) {
+    if (clientSession.gate() != null) {
+      clientSession.gate().discard("entry send failure");
+    }
     clientSession.leaveStageRoom();
     if (clientSession.channel() != null && clientSession.channel().isOpen()) {
       clientSession.channel().close();
@@ -640,6 +646,9 @@ final class StageLifecycleRouter {
         });
     clientSession.entrySector(currentSector);
     clientSession.enter151Pending(true);
+    if (clientSession.gate() != null) {
+      clientSession.gate().open("StageEnter(0x67EE)");
+    }
     log.info(
         "[Game]   #151 0xA425 立即放行（官方时序：JoinVillage→124ms→StartStage）stage={} sector={}",
         currentStage,
