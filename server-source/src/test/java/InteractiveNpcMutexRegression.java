@@ -4,6 +4,7 @@
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更机关锁状态机或精准时长区间后运行本回归核对全部断言。
  */
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
@@ -12,6 +13,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -27,6 +29,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.InteractiveNpcService;
 import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -49,11 +52,33 @@ public final class InteractiveNpcMutexRegression {
   }
 
   private static Session makeSession(int characterId, int playerSerial, String account) {
-    Session session = new Session("interactive-npc-test-" + characterId, null, null);
+    return makeSession(characterId, playerSerial, account, null);
+  }
+
+  private static Session makeSession(
+      int characterId, int playerSerial, String account, EmbeddedChannel channel) {
+    Session session = new Session("interactive-npc-test-" + characterId, channel, null);
     session.characterId(characterId);
     session.playerSerial(playerSerial);
     session.account(account);
     return session;
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int polynomial = (checksum & 32768) == 0 ? 0 : 0x8005;
+        checksum = (checksum << 1 ^ polynomial) & 65535;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
   }
 
   private static void bindRoomPlayer(Session session, int combatPlayerSerial) {
@@ -70,9 +95,13 @@ public final class InteractiveNpcMutexRegression {
     return new Packet(OP_PRESS, new PacketWriter().u32(npcSerial).toByteArray());
   }
 
-  private static Packet releasePacket(int npcSerial, int clientJustTime) {
+  private static Packet releasePacket(int npcSerial) {
+    return new Packet(OP_RELEASE, new PacketWriter().u32(npcSerial).toByteArray());
+  }
+
+  private static Packet trailingReleasePacket(int npcSerial, int trailingValue) {
     return new Packet(
-        OP_RELEASE, new PacketWriter().u32(npcSerial).u32(clientJustTime).toByteArray());
+        OP_RELEASE, new PacketWriter().u32(npcSerial).u32(trailingValue).toByteArray());
   }
 
   private static Map<String, Object> dispatchAndDecode(
@@ -137,7 +166,7 @@ public final class InteractiveNpcMutexRegression {
     check(intField(pressUnbound, "ActivateOwner") == 0, "unbound room ActivateOwner=0");
 
     Map<String, Object> releaseUnbound =
-        dispatchAndDecode(database, unbound, releasePacket(501, 1));
+        dispatchAndDecode(database, unbound, releasePacket(501));
     check(intField(releaseUnbound, "Result") == 1, "unbound room 0x3366 rejected");
     check(intField(releaseUnbound, "JustTimeResult") == 0, "unbound room JustTimeResult=0");
 
@@ -237,20 +266,33 @@ public final class InteractiveNpcMutexRegression {
     check(intField(pressOverrides, "Result") == 0, "0x29DD press succeeds");
     check(intField(pressOverrides, "ActivateOwner") == 2030, "0x29DD ActivateOwner=2030");
 
-    // 0ms immediate release with client forged justTime=1 -> server must judge JustTimeResult=0
+    // Forged 8-byte release payload with trailing client justTime=1 must be rejected cleanly
+    Map<String, Object> forgedTrailingRelease = new LinkedHashMap<>();
+    InteractiveNpcService.handle(
+        stateDao,
+        1030,
+        playerA,
+        OP_RELEASE,
+        trailingReleasePacket(npcSerial, 1),
+        forgedTrailingRelease,
+        clockMs::get);
+    check(intField(forgedTrailingRelease, "Result") == 1, "8-byte trailing 0x3366 rejected");
+    check(intField(forgedTrailingRelease, "JustTimeResult") == 0, "trailing 0x3366 JustTimeResult=0");
+
+    // 0ms immediate valid 4-byte release -> server must judge JustTimeResult=0
     Map<String, Object> instantRelease = new LinkedHashMap<>();
     InteractiveNpcService.handle(
         stateDao,
         1030,
         playerA,
         OP_RELEASE,
-        releasePacket(npcSerial, 1),
+        releasePacket(npcSerial),
         instantRelease,
         clockMs::get);
     check(intField(instantRelease, "Result") == 0, "0ms release accepted for owner");
     check(
         intField(instantRelease, "JustTimeResult") == 0,
-        "0ms release ignores forged client justTime=1");
+        "0ms release computes JustTimeResult=0");
     check(intField(instantRelease, "ActivateOwner") == 2030, "0ms release ActivateOwner=2030");
 
     // Re-press and advance clock into authoritative just-time window
@@ -266,13 +308,13 @@ public final class InteractiveNpcMutexRegression {
         1030,
         playerA,
         OP_RELEASE,
-        releasePacket(npcSerial, 0),
+        releasePacket(npcSerial),
         windowRelease,
         clockMs::get);
     check(intField(windowRelease, "Result") == 0, "in-window release succeeds");
     check(
         intField(windowRelease, "JustTimeResult") == 1,
-        "in-window release computes JustTimeResult=1 regardless of client 0");
+        "in-window release computes JustTimeResult=1");
     check(
         "USED:8001".equals(queryInteractiveNpcState(database, 1030)),
         "p12_progression_state persisted interactive_npc=USED");
@@ -332,6 +374,102 @@ public final class InteractiveNpcMutexRegression {
     InteractiveNpcService.releaseRoom(room2);
   }
 
+  private static void verifyNativeEnvelopeAndInactiveReclaim(
+      Database database, P12WaveStateDao stateDao) {
+    EmbeddedChannel channelA = new EmbeddedChannel();
+    EmbeddedChannel channelB = new EmbeddedChannel();
+    try {
+      Session onlineA = makeSession(1050, 2050, "OnlineA", channelA);
+      bindRoomPlayer(onlineA, 2050);
+      StageRoom sharedRoom = onlineA.stageRoom();
+      AtomicLong clockMs = new AtomicLong(200_000L);
+      int npcSerial = 9501;
+
+      // Raw 4B payload without 3B native envelope on online channel must be rejected
+      Map<String, Object> rawPress = dispatchAndDecode(database, onlineA, pressPacket(npcSerial));
+      check(intField(rawPress, "Result") == 1, "online raw 0x29DD without envelope rejected");
+      check(intField(rawPress, "NpcSerial") == 0, "online raw 0x29DD NpcSerial=0");
+
+      // Enveloped payload with trailing garbage bytes must be rejected
+      byte[] trailingPressBody =
+          wrapNativeEnvelope(
+              OP_PRESS, new PacketWriter().u32(npcSerial).u8(0x7F).toByteArray(), 1);
+      Map<String, Object> trailingPress =
+          dispatchAndDecode(database, onlineA, new Packet(OP_PRESS, trailingPressBody));
+      check(intField(trailingPress, "Result") == 1, "enveloped 0x29DD trailing byte rejected");
+
+      byte[] trailingReleaseBody =
+          wrapNativeEnvelope(
+              OP_RELEASE, new PacketWriter().u32(npcSerial).u32(1).toByteArray(), 2);
+      Map<String, Object> trailingRelease =
+          dispatchAndDecode(database, onlineA, new Packet(OP_RELEASE, trailingReleaseBody));
+      check(intField(trailingRelease, "Result") == 1, "enveloped 0x3366 trailing bytes rejected");
+
+      // Valid enveloped 0x29DD succeeds and acquires lock
+      byte[] validPressBody =
+          wrapNativeEnvelope(OP_PRESS, new PacketWriter().u32(npcSerial).toByteArray(), 3);
+      Map<String, Object> okPress = new LinkedHashMap<>();
+      InteractiveNpcService.handle(
+          stateDao,
+          1050,
+          onlineA,
+          OP_PRESS,
+          new Packet(OP_PRESS, validPressBody),
+          okPress,
+          clockMs::get);
+      check(intField(okPress, "Result") == 0, "online enveloped 0x29DD accepted");
+      check(intField(okPress, "ActivateOwner") == 2050, "online enveloped 0x29DD ActivateOwner=2050");
+
+      // While channelA is active, another player cannot take over the lock
+      InteractiveNpcService.PressOutcome blockedB =
+          InteractiveNpcService.press(sharedRoom, 1051, 2051, npcSerial, clockMs::get);
+      check(!blockedB.accepted() && blockedB.activateOwner() == 2050, "active channel keeps lock");
+
+      // Closing channelA immediately makes the lock reclaimable without waiting for 10s TTL
+      channelA.close().syncUninterruptibly();
+      Session onlineB = makeSession(1051, 2051, "OnlineB", channelB);
+      InteractiveNpcService.PressOutcome reclaimedB =
+          InteractiveNpcService.press(sharedRoom, 1051, 2051, npcSerial, clockMs::get, onlineB);
+      check(reclaimedB.accepted(), "closed owner channel lock immediately reclaimed before TTL");
+      check(reclaimedB.activateOwner() == 2051, "reclaimed lock ActivateOwner=2051");
+
+      // Explicit onDisconnect(Session) clears locks held by disconnecting session
+      int disconnected = InteractiveNpcService.onDisconnect(onlineB);
+      check(disconnected == 1, "onDisconnect removes 1 held lock for onlineB");
+      InteractiveNpcService.PressOutcome afterDisconnect =
+          InteractiveNpcService.press(sharedRoom, 1052, 2052, npcSerial, clockMs::get);
+      check(afterDisconnect.accepted(), "lock immediately available after onDisconnect");
+
+      // Valid enveloped 0x3366 release path on online channel
+      Session onlineC = makeSession(1053, 2053, "OnlineC", channelB);
+      bindRoomPlayer(onlineC, 2053);
+      byte[] cPress = wrapNativeEnvelope(OP_PRESS, new PacketWriter().u32(9502).toByteArray(), 4);
+      Map<String, Object> cPressOut = new LinkedHashMap<>();
+      InteractiveNpcService.handle(
+          stateDao, 1053, onlineC, OP_PRESS, new Packet(OP_PRESS, cPress), cPressOut, clockMs::get);
+      check(intField(cPressOut, "Result") == 0, "onlineC enveloped 0x29DD accepted");
+      clockMs.addAndGet(InteractiveNpcService.DEFAULT_JUST_TIME_MIN_MS + 100L);
+      byte[] cRelease =
+          wrapNativeEnvelope(OP_RELEASE, new PacketWriter().u32(9502).toByteArray(), 5);
+      Map<String, Object> cReleaseOut = new LinkedHashMap<>();
+      InteractiveNpcService.handle(
+          stateDao,
+          1053,
+          onlineC,
+          OP_RELEASE,
+          new Packet(OP_RELEASE, cRelease),
+          cReleaseOut,
+          clockMs::get);
+      check(intField(cReleaseOut, "Result") == 0, "onlineC enveloped 0x3366 accepted");
+      check(intField(cReleaseOut, "JustTimeResult") == 1, "onlineC enveloped 0x3366 JustTimeResult=1");
+      InteractiveNpcService.releaseRoom(sharedRoom);
+      InteractiveNpcService.releaseRoom(onlineC.stageRoom());
+    } finally {
+      channelA.finishAndReleaseAll();
+      channelB.finishAndReleaseAll();
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dbPath = Files.createTempFile("interactive-npc-mutex-", ".db");
     try (Database database = new Database(dbPath.toString())) {
@@ -342,6 +480,7 @@ public final class InteractiveNpcMutexRegression {
         verifySameRoomContentionAndConcurrency(stateDao);
         verifyServerAuthoritativeTiming(database, stateDao);
         verifyTtlExpiryAndRoomIsolation(stateDao);
+        verifyNativeEnvelopeAndInactiveReclaim(database, stateDao);
         System.out.println(
             "{\"interactiveNpcMutexAssertions\":" + ASSERTIONS.get() + ",\"status\":\"PASS\"}");
       } finally {

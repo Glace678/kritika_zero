@@ -26,6 +26,8 @@ import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
 public final class MonsterExperienceMigration {
+  private static final String DEATH_LEDGER_UNIQUE_INDEX = "idx_monster_exp_death_run_serial";
+
   private MonsterExperienceMigration() {}
 
   private static String readNpcStatus(Path file) throws java.io.IOException {
@@ -66,11 +68,9 @@ public final class MonsterExperienceMigration {
   private static void restoreTables(Connection connection, Statement statement, Path root)
       throws Exception {
     var state = NpcImportSchema.EXPERIENCE.inspect(statement);
-    if (state == NpcImportSchema.State.READY) {
-      return;
-    }
     createDeathLedger(statement);
-    if (state == NpcImportSchema.State.NEEDS_RUNTIME_TABLES) {
+    if (state == NpcImportSchema.State.READY
+        || state == NpcImportSchema.State.NEEDS_RUNTIME_TABLES) {
       return;
     }
     createRuleTables(statement);
@@ -105,7 +105,25 @@ public final class MonsterExperienceMigration {
             + " NULL,npc_id TEXT NOT NULL,npc_level INTEGER NOT NULL,amount INTEGER NOT"
             + " NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT"
             + " CURRENT_TIMESTAMP,PRIMARY"
-            + " KEY(character_id,run_id,stage_id,sector_id,npc_serial))");
+            + " KEY(character_id,run_id,stage_id,npc_serial))");
+    if (!hasDeathLedgerUniqueIndex(statement)) {
+      statement.executeUpdate(
+          "DELETE FROM monster_exp_death WHERE rowid NOT IN ("
+              + "SELECT MIN(rowid) FROM monster_exp_death"
+              + " GROUP BY character_id,run_id,stage_id,npc_serial)");
+      statement.execute(
+          "CREATE UNIQUE INDEX IF NOT EXISTS " + DEATH_LEDGER_UNIQUE_INDEX
+              + " ON monster_exp_death(character_id,run_id,stage_id,npc_serial)");
+    }
+  }
+
+  private static boolean hasDeathLedgerUniqueIndex(Statement statement) throws SQLException {
+    try (var rows =
+        statement.executeQuery(
+            "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='"
+                + DEATH_LEDGER_UNIQUE_INDEX + "'")) {
+      return rows.next();
+    }
   }
 
   private static void importNpcExperience(Connection connection, Statement statement, Path path)

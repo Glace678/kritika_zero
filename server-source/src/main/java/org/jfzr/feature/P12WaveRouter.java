@@ -153,17 +153,13 @@ public final class P12WaveRouter {
     SqliteWriteBatchEngine batchEngine = resolveSharedBatchEngine(context.database(), channel);
     boolean canBatch =
         channel != null && channel.eventLoop() != null && channel.eventLoop().inEventLoop();
-    AtomicBoolean stockWalletDirty = new AtomicBoolean();
-    List<P12StockSaveBridge.InventorySlotSync> stockInventorySync = new ArrayList<>();
-    List<FeatureDb.InventoryChange> acquiredItems = new ArrayList<>();
+    P12StockSyncSender.PostCommitSync postSync = new P12StockSyncSender.PostCommitSync();
     if (canBatch) {
       try (WriteBatchScope ignored = context.writeBatch(clientSession)) {
-        return dispatchAndSync(
-            context, batchEngine, clientSession, packet, stockWalletDirty, stockInventorySync, acquiredItems);
+        return dispatchAndSync(context, batchEngine, clientSession, packet, postSync);
       }
     }
-    return dispatchAndSync(
-        context, batchEngine, clientSession, packet, stockWalletDirty, stockInventorySync, acquiredItems);
+    return dispatchAndSync(context, batchEngine, clientSession, packet, postSync);
   }
 
   private static boolean dispatchAndSync(
@@ -171,26 +167,19 @@ public final class P12WaveRouter {
       SqliteWriteBatchEngine batchEngine,
       Session clientSession,
       Packet packet,
-      AtomicBoolean stockWalletDirty,
-      List<P12StockSaveBridge.InventorySlotSync> stockInventorySync,
-      List<FeatureDb.InventoryChange> acquiredItems) {
+      P12StockSyncSender.PostCommitSync postSync) {
     AtomicReference<AutoBattleRooms.OpponentEndPush> opponentPush = new AtomicReference<>();
     boolean handled =
         dispatchInternal(
+            context,
             context.database(),
             batchEngine,
             clientSession,
             packet,
             reply -> context.sendPacket(clientSession, reply),
-            stockWalletDirty,
-            stockInventorySync,
-            acquiredItems,
+            postSync,
             opponentPush);
-    P12StockSyncSender.syncAfterCommit(
-        context, clientSession, stockWalletDirty.get(), stockInventorySync);
-    if (!acquiredItems.isEmpty()) {
-      P12WaveHandlers.syncStockAssets(context, clientSession, false, acquiredItems);
-    }
+    postSync.flush(context, clientSession);
     AutoBattleRooms.OpponentEndPush push = opponentPush.get();
     if (push != null) {
       pushAutoBattleEndToOpponent(context, batchEngine, clientSession, packet.opcode(), push);
@@ -210,18 +199,17 @@ public final class P12WaveRouter {
       Packet packet,
       Consumer<Packet> replySink) {
     return dispatchInternal(
-        database, explicitBatchEngine, clientSession, packet, replySink, null, null, null, null);
+        null, database, explicitBatchEngine, clientSession, packet, replySink, null, null);
   }
 
   private static boolean dispatchInternal(
+      GameContext context,
       Database database,
       SqliteWriteBatchEngine explicitBatchEngine,
       Session clientSession,
       Packet packet,
       Consumer<Packet> replySink,
-      AtomicBoolean stockWalletDirty,
-      List<P12StockSaveBridge.InventorySlotSync> stockInventorySync,
-      List<FeatureDb.InventoryChange> acquiredItems,
+      P12StockSyncSender.PostCommitSync postSync,
       AtomicReference<AutoBattleRooms.OpponentEndPush> opponentPush) {
     if (!isEnabled() || database == null || clientSession == null || packet == null) {
       return false;
@@ -242,19 +230,13 @@ public final class P12WaveRouter {
         resolveStateDao(database, explicitBatchEngine, clientSession.channel());
     int characterId = Math.max(0, clientSession.characterId());
     Map<String, Object> overrides =
-        P12WaveHandlers.applyBusinessLogic(stateDao, clientSession, routeSchema, packet);
+        P12WaveHandlers.applyBusinessLogic(context, stateDao, clientSession, routeSchema, packet);
     Object rawPush = overrides.remove(AutoBattleRooms.OPPONENT_END_PUSH_KEY);
     if (opponentPush != null && rawPush instanceof AutoBattleRooms.OpponentEndPush push) {
       opponentPush.set(push);
     }
-    P12WaveHandlers.collectStockSync(overrides, stockWalletDirty, acquiredItems);
-    if (stockInventorySync != null
-        && overrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> slots) {
-      for (Object entry : slots) {
-        if (entry instanceof P12StockSaveBridge.InventorySlotSync slotSync) {
-          stockInventorySync.add(slotSync);
-        }
-      }
+    if (postSync != null) {
+      postSync.collect(overrides);
     }
     stateDao.recordHit(
         characterId,
@@ -284,6 +266,7 @@ public final class P12WaveRouter {
             });
       }
     }
+    emitPushPackets(clientSession, overrides, replySink);
     return true;
   }
 
@@ -345,6 +328,20 @@ public final class P12WaveRouter {
     return null;
   }
 
+  private static void emitPushPackets(
+      Session clientSession, Map<String, Object> overrides, Consumer<Packet> replySink) {
+    if (replySink == null || clientSession.channel() == null) {
+      return;
+    }
+    Object raw = overrides.get(org.jfzr.world.zenithboss.WorldBossQueries.PUSH_PACKETS_KEY);
+    if (raw instanceof List<?> packets) {
+      for (Object item : packets) {
+        if (item instanceof Packet pushPacket) {
+          replySink.accept(pushPacket);
+        }
+      }
+    }
+  }
   private static P12WaveStateDao resolveStateDao(
       Database database, SqliteWriteBatchEngine explicitEngine, Channel channel) {
     if (explicitEngine != null) {

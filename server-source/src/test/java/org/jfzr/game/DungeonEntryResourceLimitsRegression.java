@@ -84,7 +84,10 @@ public final class DungeonEntryResourceLimitsRegression {
         testCrossStagePersistFailureRollsBackAllResources(ctx);
         testChaosTowerPrebuildFailureDoesNotDebit(ctx);
         testConcurrentCrossStageWarp(ctx);
+        testLoadingPeriodDuplicateD20FRejected(ctx);
+        testBeforeCommitFailureRollsBackAllResources(ctx);
       }
+      testMissingFatigueTableFailsClosed(tempRoot, resRoot);
       System.out.println("DUNGEON_ENTRY_RESOURCE_LIMITS_REGRESSION OK");
     } finally {
       deleteRecursive(tempRoot);
@@ -223,7 +226,9 @@ public final class DungeonEntryResourceLimitsRegression {
           "CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, StageType TEXT,"
               + " MinimumLevelToGetLicense TEXT, OpenAllDifficultiesByLevelUp TEXT,"
               + " Level TEXT, IsStageLevelByPlayer TEXT, EnterLevelRange TEXT,"
-              + " MaxDailyPlayCount TEXT, RandomSector_Enable TEXT, src_file TEXT)");
+              + " MaxDailyPlayCount TEXT, RandomSector_Enable TEXT, src_file TEXT,"
+              + " StartingSectorId TEXT DEFAULT 'Sector01', StartingPosition TEXT DEFAULT '(0,0)',"
+              + " StartingRectangle TEXT DEFAULT '(0,0,4,4)')");
       st.execute(
           "CREATE TABLE Sector(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,"
               + " _ordinal TEXT, Id TEXT, StartingPosition TEXT, SectorPath TEXT,"
@@ -280,7 +285,9 @@ public final class DungeonEntryResourceLimitsRegression {
     execSql(ctx,
         "INSERT INTO ClassInfo(row_id, ClassType, Id) VALUES(1, 10, 'Warrior')",
         "INSERT OR IGNORE INTO stage_difficulty_enum(name, wire_value) VALUES('NORMAL', 1)",
-        "INSERT INTO StageInfo VALUES"
+        "INSERT INTO StageInfo(row_id,Id,StageType,MinimumLevelToGetLicense,"
+            + "OpenAllDifficultiesByLevelUp,Level,IsStageLevelByPlayer,EnterLevelRange,"
+            + "MaxDailyPlayCount,RandomSector_Enable,src_file) VALUES"
             + " (1,'TestVillage','VILLAGE','1','true','1','false','(1,99)','0','false','v.xml'),"
             + " (2,'TestStageNormal','STAGE','1','true','10','false','(1,99)','0','false','n.xml'),"
             + " (3,'TestStageDaily','STAGE','1','true','10','false','(1,99)','2','false','d.xml'),"
@@ -322,7 +329,7 @@ public final class DungeonEntryResourceLimitsRegression {
 
   private static void seedCharacters(GameContext ctx) throws Exception {
     String today = DailyGrants.businessDay().toString();
-    for (int id = 1; id <= 8; id++) {
+    for (int id = 1; id <= 11; id++) {
       execSql(ctx,
           "INSERT INTO account(id, login, password_hash) VALUES(" + id + ", 'u" + id + "', 'h')",
           "INSERT INTO game_character(id, account_id, slot_index, name, class_id, level, gold)"
@@ -629,6 +636,199 @@ public final class DungeonEntryResourceLimitsRegression {
         "concurrent cross-stage must persist exactly 1 warp transition row");
   }
 
+  private static void testLoadingPeriodDuplicateD20FRejected(GameContext ctx) throws Exception {
+    execSql(ctx,
+        "UPDATE game_character SET gold=500 WHERE id=9",
+        "INSERT INTO character_inventory(character_id, tab, slot, item_id, stack_count, equipped)"
+            + " VALUES(9, 0, 0, '" + TICKET_ID + "', 2, 0)");
+    GameHandler handler = new GameHandler(ctx);
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = makeSession(9, 9, STAGE_VILLAGE, true, channel);
+      session.account("u9");
+      ctx.sessions().claimAccountOwnership(session);
+
+      // Normal dungeon double-click before 0xFE97/0x9033.
+      byte[] normalBody = encodeStartStageBody(STAGE_NORMAL, false, 0, 0);
+      handler.onPacket(session, new Packet(53775, normalBody));
+      List<Integer> firstOps = drainOpcodes(channel);
+      check(!firstOps.contains(1293), "first normal 0xD20F must succeed: " + firstOps);
+      var firstRoom = session.stageRoom();
+      String firstRunId = session.dungeonRunId();
+      check(STAGE_NORMAL.equals(session.currentStage()) && firstRunId != null && !firstRunId.isBlank(),
+          "first normal 0xD20F must establish stage and runId");
+
+      handler.onPacket(session, new Packet(53775, normalBody));
+      List<Integer> dupNormalOps = drainOpcodes(channel);
+      check(dupNormalOps.contains(1293), "duplicate normal 0xD20F must emit 1293: " + dupNormalOps);
+      check(session.stageRoom() == firstRoom && firstRunId.equals(session.dungeonRunId()),
+          "duplicate normal 0xD20F must preserve StageRoom and dungeonRunId");
+      check(queryInt(ctx, "SELECT base_spent FROM character_fatigue WHERE character_id=9") == 1,
+          "duplicate normal 0xD20F must deduct fatigue only once");
+      check(queryInt(ctx, "SELECT COUNT(*) FROM character_dungeon_entry WHERE character_id=9") == 1,
+          "duplicate normal 0xD20F must insert only 1 character_dungeon_entry row");
+
+      // Complete load handshake, then test restart=true double-click.
+      handler.onPacket(session, new Packet(0xFE97, new byte[0]));
+      handler.onPacket(session, new Packet(0x9033, new byte[0]));
+      drainOpcodes(channel);
+
+      byte[] restartBody = encodeStartStageBody(STAGE_NORMAL, true, 0, 0);
+      handler.onPacket(session, new Packet(53775, restartBody));
+      List<Integer> restart1Ops = drainOpcodes(channel);
+      check(!restart1Ops.contains(1293), "first restart=true after load must succeed: " + restart1Ops);
+      var restartRoom = session.stageRoom();
+      String restartRunId = session.dungeonRunId();
+      check(restartRoom != firstRoom && !firstRunId.equals(restartRunId),
+          "first restart=true must allocate new StageRoom and dungeonRunId");
+
+      handler.onPacket(session, new Packet(53775, restartBody));
+      List<Integer> restart2Ops = drainOpcodes(channel);
+      check(restart2Ops.contains(1293), "duplicate restart=true during load must emit 1293: " + restart2Ops);
+      check(session.stageRoom() == restartRoom && restartRunId.equals(session.dungeonRunId()),
+          "duplicate restart=true must preserve StageRoom and dungeonRunId");
+      check(queryInt(ctx, "SELECT base_spent FROM character_fatigue WHERE character_id=9") == 2,
+          "duplicate restart=true must deduct fatigue only once");
+      check(queryInt(ctx, "SELECT COUNT(*) FROM character_dungeon_entry WHERE character_id=9") == 2,
+          "duplicate restart=true must insert only 1 additional entry row");
+
+      // Complete load handshake, then test ParallelMaze double-click (gold + ticket).
+      handler.onPacket(session, new Packet(0xFE97, new byte[0]));
+      handler.onPacket(session, new Packet(0x9033, new byte[0]));
+      drainOpcodes(channel);
+
+      byte[] mazeBody = encodeStartStageBody(STAGE_MAZE, false, 1, 1);
+      handler.onPacket(session, new Packet(53775, mazeBody));
+      List<Integer> maze1Ops = drainOpcodes(channel);
+      check(!maze1Ops.contains(1293), "first maze 0xD20F must succeed: " + maze1Ops);
+      var mazeRoom = session.stageRoom();
+      String mazeRunId = session.dungeonRunId();
+
+      handler.onPacket(session, new Packet(53775, mazeBody));
+      List<Integer> maze2Ops = drainOpcodes(channel);
+      check(maze2Ops.contains(1293), "duplicate maze 0xD20F during load must emit 1293: " + maze2Ops);
+      check(session.stageRoom() == mazeRoom && mazeRunId.equals(session.dungeonRunId()),
+          "duplicate maze 0xD20F must preserve StageRoom and dungeonRunId");
+      check(queryInt(ctx, "SELECT gold FROM game_character WHERE id=9") == 400,
+          "duplicate maze 0xD20F must debit gold only once");
+      check(queryInt(ctx,
+          "SELECT stack_count FROM character_inventory WHERE character_id=9 AND item_id='" + TICKET_ID + "'") == 1,
+          "duplicate maze 0xD20F must debit ticket only once");
+      check(queryInt(ctx, "SELECT base_spent FROM character_fatigue WHERE character_id=9") == 3,
+          "duplicate maze 0xD20F must debit fatigue only once");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void testBeforeCommitFailureRollsBackAllResources(GameContext ctx) throws Exception {
+    execSql(ctx,
+        "UPDATE game_character SET gold=500 WHERE id=10",
+        "INSERT INTO character_inventory(character_id, tab, slot, item_id, stack_count, equipped)"
+            + " VALUES(10, 0, 0, '" + TICKET_ID + "', 2, 0)");
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = makeSession(10, 10, STAGE_VILLAGE, true, channel);
+      session.account("u10");
+      ctx.sessions().claimAccountOwnership(session);
+
+      // 1. Injected beforeCommit exception on ParallelMaze (fatigue + gold + ticket).
+      var mazeRes = DungeonEntry.authorize(
+          ctx, session, stageReq(STAGE_MAZE, false, false, 1, 1), null,
+          (conn, recorded) -> {
+            throw new IllegalStateException("injected maze beforeCommit failure");
+          },
+          frame -> {
+            throw new AssertionError("accepted must not run when beforeCommit throws");
+          });
+      check(mazeRes == null && drainReceived1293(channel),
+          "maze beforeCommit failure must return null and emit 1293");
+      check(STAGE_VILLAGE.equals(session.currentStage()) && session.villageEntry(),
+          "maze beforeCommit failure must not mutate session");
+      check(queryInt(ctx, "SELECT base_spent FROM character_fatigue WHERE character_id=10") == 0,
+          "maze beforeCommit failure must roll back fatigue");
+      check(queryInt(ctx, "SELECT gold FROM game_character WHERE id=10") == 500,
+          "maze beforeCommit failure must roll back gold");
+      check(queryInt(ctx,
+          "SELECT stack_count FROM character_inventory WHERE character_id=10 AND item_id='" + TICKET_ID + "'") == 2,
+          "maze beforeCommit failure must roll back ticket");
+
+      // 2. Injected beforeCommit exception on daily + solo endgame stage (fatigue + daily + endgame quota).
+      var endRes = DungeonEntry.authorize(
+          ctx, session, stageReq(STAGE_CROSS_ENDGAME, false, false, 0, 0), null,
+          (conn, recorded) -> {
+            throw new IllegalStateException("injected endgame beforeCommit failure");
+          },
+          frame -> {
+            throw new AssertionError("accepted must not run when beforeCommit throws");
+          });
+      check(endRes == null && drainReceived1293(channel),
+          "endgame beforeCommit failure must return null and emit 1293");
+      check(STAGE_VILLAGE.equals(session.currentStage()) && session.villageEntry(),
+          "endgame beforeCommit failure must not mutate session");
+      check(queryInt(ctx, "SELECT base_spent FROM character_fatigue WHERE character_id=10") == 0,
+          "endgame beforeCommit failure must roll back fatigue");
+      check(queryInt(ctx, "SELECT COUNT(*) FROM character_dungeon_entry WHERE character_id=10") == 0,
+          "endgame beforeCommit failure must roll back character_dungeon_entry");
+      check(queryInt(ctx, "SELECT COUNT(*) FROM p4_solo_endgame_progress WHERE character_id=10") == 0,
+          "endgame beforeCommit failure must roll back solo endgame quota");
+
+      // 3. Full onStageEnterMid path with SQLite trigger aborting character_dungeon_entry inside beforeCommit.
+      execSql(ctx,
+          "CREATE TRIGGER trg_inject_entry_fail BEFORE INSERT ON character_dungeon_entry "
+              + "BEGIN SELECT RAISE(ABORT, 'injected_entry_fail'); END");
+      GameHandler handler = new GameHandler(ctx);
+      try {
+        handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_MAZE, false, 1, 1)));
+        List<Integer> failOps = drainOpcodes(channel);
+        check(failOps.contains(1293) && !failOps.contains(36249),
+            "onStageEnterMid beforeCommit DB failure must emit 1293 and no 36249: " + failOps);
+        check(STAGE_VILLAGE.equals(session.currentStage()) && session.villageEntry(),
+            "onStageEnterMid beforeCommit DB failure must preserve session stage/villageEntry");
+        check(queryInt(ctx, "SELECT base_spent FROM character_fatigue WHERE character_id=10") == 0,
+            "onStageEnterMid beforeCommit DB failure must roll back fatigue");
+        check(queryInt(ctx, "SELECT gold FROM game_character WHERE id=10") == 500,
+            "onStageEnterMid beforeCommit DB failure must roll back gold");
+        check(queryInt(ctx,
+            "SELECT stack_count FROM character_inventory WHERE character_id=10 AND item_id='" + TICKET_ID + "'") == 2,
+            "onStageEnterMid beforeCommit DB failure must roll back ticket");
+      } finally {
+        execSql(ctx, "DROP TRIGGER IF EXISTS trg_inject_entry_fail");
+      }
+
+      // Verify re-entry lock was released on rollback so subsequent valid 0xD20F succeeds.
+      handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_NORMAL, false, 0, 0)));
+      List<Integer> recoverOps = drainOpcodes(channel);
+      check(!recoverOps.contains(1293) && STAGE_NORMAL.equals(session.currentStage()) && !session.villageEntry(),
+          "after rollback, re-entry lock must be released and subsequent 0xD20F must succeed: " + recoverOps);
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void testMissingFatigueTableFailsClosed(Path tempRoot, Path resRoot) throws Exception {
+    Path isolatedDb = tempRoot.resolve("missing-fatigue.sqlite");
+    prepareCatalogSchema(isolatedDb);
+    ServerConfig config = buildConfig(isolatedDb, resRoot);
+    Database db = new Database(config.databasePath(), config.soloBalance());
+    db.applySchema();
+    prepareRuntimeTables(db);
+    WaveSpawner.View view = WaveSpawner.prepareResourceRoot(config.effectiveResourceRoot());
+    try (GameContext ctx = new GameContext(config, db, view)) {
+      seedFixtureData(ctx);
+      execSql(ctx, "DROP TABLE character_fatigue");
+      var channel = new EmbeddedChannel();
+      try {
+        Session session = makeSession(1, 1, STAGE_VILLAGE, true, channel);
+        var stage = DungeonEntry.authorize(ctx, session, stageReq(STAGE_NORMAL, false, false, 0, 0));
+        check(stage == null, "missing character_fatigue table with fatigueCost>0 must return null");
+        check(drainReceived1293(channel), "missing character_fatigue table must emit 1293");
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    }
+  }
+
   private static void installDummyTower(Session session) throws Exception {
     var ctor = ChaosTower.class.getDeclaredConstructors()[0];
     ctor.setAccessible(true);
@@ -721,6 +921,11 @@ public final class DungeonEntryResourceLimitsRegression {
   }
 
   private static byte[] encodeStartStageBody(String stageId, boolean restart) {
+    return encodeStartStageBody(stageId, restart, 0, 0);
+  }
+
+  private static byte[] encodeStartStageBody(
+      String stageId, boolean restart, int mazeStep, int affixLevel) {
     return new PacketWriter()
         .u32(ItemHash.of(stageId))
         .u32(1)
@@ -730,8 +935,8 @@ public final class DungeonEntryResourceLimitsRegression {
         .u8(0)
         .u8(1)
         .u8(0)
-        .u32(0)
-        .u32(0)
+        .u32(mazeStep)
+        .u32(affixLevel)
         .toByteArray();
   }
 

@@ -20,11 +20,17 @@ import java.util.HashMap;
 import org.jfzr.social.community.CommunityIdentity;
 
 final class RoomSql {
+  static final String PHASE_LOBBY = "LOBBY";
+  static final String PHASE_CARD_SELECT = "CARD_SELECT";
+  static final String PHASE_BATTLE_ACTIVE = "BATTLE_ACTIVE";
+
   private static final String ROOMS = """
       CREATE TABLE IF NOT EXISTS p14_auto_room(
         id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id BETWEEN 1 AND 2147483647),
         title TEXT NOT NULL,stage_id TEXT NOT NULL,owner_id INTEGER NOT NULL UNIQUE,
-        cost INTEGER NOT NULL CHECK(cost=0))
+        cost INTEGER NOT NULL CHECK(cost=0),
+        phase TEXT NOT NULL DEFAULT 'LOBBY',
+        round_no INTEGER NOT NULL DEFAULT 1)
       """;
   private static final String SEATS = """
       CREATE TABLE IF NOT EXISTS p14_auto_seat(
@@ -45,7 +51,8 @@ final class RoomSql {
   }
 
   record Seat(int character, long account, String name, int level, String state, boolean owner) {}
-  record Room(int number, String stage, String title, int cost, List<Seat> seats) {
+  record Room(
+      int number, String stage, String title, int cost, String phase, int roundNo, List<Seat> seats) {
     Seat member(CommunityIdentity player) {
       for (Seat seat : seats) {
         if (seat.character == player.characterId() && seat.account == player.accountId()) {
@@ -75,6 +82,39 @@ final class RoomSql {
       statement.execute(SEATS);
       statement.execute(CARDS);
     }
+    ensureRoomColumns(connection);
+  }
+
+  private static void ensureRoomColumns(Connection connection) throws SQLException {
+    boolean hasPhase = hasRoomColumn(connection, "phase");
+    boolean hasRoundNo = hasRoomColumn(connection, "round_no");
+    if (hasPhase && hasRoundNo) {
+      return;
+    }
+    try (Statement statement = connection.createStatement()) {
+      if (!hasPhase) {
+        statement.execute("ALTER TABLE p14_auto_room ADD COLUMN phase TEXT NOT NULL DEFAULT 'LOBBY'");
+      }
+      if (!hasRoundNo) {
+        statement.execute("ALTER TABLE p14_auto_room ADD COLUMN round_no INTEGER NOT NULL DEFAULT 1");
+      }
+    }
+  }
+
+  static boolean hasRoomColumn(Connection connection, String columnName) throws SQLException {
+    try (PreparedStatement ps = connection.prepareStatement("PRAGMA table_info(p14_auto_room)");
+        ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        if (columnName.equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  private static String normalizePhase(String phase) {
+    return phase == null || phase.isBlank() ? PHASE_LOBBY : phase;
   }
 
   void change(String sql, Object... args) throws SQLException {
@@ -114,18 +154,33 @@ final class RoomSql {
   }
 
   void requireFree(int character) throws SQLException {
+    purgeDeletedOwnerRoomForCharacter(character);
     String sql = "SELECT count(*) FROM p14_auto_seat WHERE character_id=?";
     require(scalar(sql, character) == 0, "already seated");
   }
 
   Room current(CommunityIdentity player) throws SQLException {
+    purgeDeletedOwnerRoomForCharacter(player.characterId());
     String sql = "SELECT room_id FROM p14_auto_seat WHERE character_id=? AND account_id=?";
     Room room = room(scalar(sql, player.characterId(), player.accountId()));
     room.member(player);
     return room;
   }
 
+  Room findCurrent(CommunityIdentity player) throws SQLException {
+    purgeDeletedOwnerRoomForCharacter(player.characterId());
+    String sql = "SELECT room_id FROM p14_auto_seat WHERE character_id=? AND account_id=?";
+    List<Integer> roomIds = read(sql, rows -> rows.getInt(1), player.characterId(), player.accountId());
+    if (roomIds.isEmpty()) {
+      return null;
+    }
+    Room room = room(roomIds.getFirst());
+    room.member(player);
+    return room;
+  }
+
   Room room(int number) throws SQLException {
+    purgeDeletedOwnerRoom(number);
     purgeDeletedGuests(number);
     String members = """
         SELECT s.character_id,s.account_id,ch.name,ch.level,s.state,s.seat FROM p14_auto_seat s
@@ -135,13 +190,53 @@ final class RoomSql {
     List<Seat> seats = read(members, rows -> new Seat(rows.getInt(1), rows.getLong(2),
         rows.getString(3), rows.getInt(4), rows.getString(5), rows.getInt(6) == 0), number);
     require(!seats.isEmpty() && seats.getFirst().owner, "no live owner");
-    String query = "SELECT stage_id,title,cost FROM p14_auto_room WHERE id=? AND owner_id=?";
+    String query = "SELECT stage_id,title,cost,phase,round_no FROM p14_auto_room WHERE id=? AND owner_id=?";
     var rooms = read(query, rows -> new Room(number, rows.getString(1), rows.getString(2),
-        rows.getInt(3), seats), number, seats.getFirst().character);
+        rows.getInt(3), normalizePhase(rows.getString(4)), Math.max(1, rows.getInt(5)), seats),
+        number, seats.getFirst().character);
     require(rooms.size() == 1, "room identity mismatch");
     return rooms.getFirst();
   }
 
+  boolean purgeDeletedOwnerRoomForCharacter(int characterId) throws SQLException {
+    List<Integer> roomIds = read(
+        "SELECT room_id FROM p14_auto_seat WHERE character_id=?",
+        rows -> rows.getInt(1), characterId);
+    if (roomIds.isEmpty()) {
+      return false;
+    }
+    return purgeDeletedOwnerRoom(roomIds.getFirst());
+  }
+
+  boolean purgeDeletedOwnerRoom(int roomId) throws SQLException {
+    String checkSql = """
+        SELECT r.stage_id
+        FROM p14_auto_room r
+        LEFT JOIN game_character ch ON ch.id = r.owner_id
+        WHERE r.id = ? AND (ch.id IS NULL OR ch.delete_at IS NOT NULL)
+        """;
+    List<String> deadStages = read(checkSql, rows -> rows.getString(1), roomId);
+    if (deadStages.isEmpty()) {
+      return false;
+    }
+    String stageId = deadStages.getFirst();
+    List<Integer> seats = read(
+        "SELECT character_id FROM p14_auto_seat WHERE room_id=?",
+        rows -> rows.getInt(1), roomId);
+    for (int seatCharId : seats) {
+      project(seatCharId, stageId, "LEFT");
+    }
+    update("DELETE FROM p14_auto_room WHERE id=?", roomId);
+    return true;
+  }
+
+  void updatePhase(int roomId, String phase) throws SQLException {
+    change("UPDATE p14_auto_room SET phase=? WHERE id=?", phase, roomId);
+  }
+
+  void updateRoomState(int roomId, String phase, int roundNo) throws SQLException {
+    change("UPDATE p14_auto_room SET phase=?,round_no=? WHERE id=?", phase, roundNo, roomId);
+  }
   private void purgeDeletedGuests(int roomId) throws SQLException {
     String sql = """
         DELETE FROM p14_auto_seat
@@ -166,12 +261,15 @@ final class RoomSql {
 
   record Receipt(int rounds, int ownerId, int winnerId, int winnerGold, int loserGold) {}
 
-  record PendingReceipt(int battleId, int roomId) {}
+  record PendingReceipt(int characterId, int battleId, int roomId, boolean owner) {}
 
   private static final int BASE_RATING = 1000;
   private static final long GOLD_COOLDOWN_MS = 60_000L;
   private static final int DAILY_GOLD_MATCH_LIMIT = 10;
   private static final long DAY_MS = 86_400_000L;
+  static final long PAIR_RATING_COOLDOWN_MS = 60_000L;
+  static final int DAILY_PAIR_RATED_LIMIT = 3;
+  static final int DAILY_PAIR_FORFEIT_RATED_LIMIT = 1;
 
   static void ensureBattleSchema(Connection conn) throws SQLException {
     try (Statement st = conn.createStatement()) {
@@ -188,12 +286,126 @@ final class RoomSql {
               + "rounds INTEGER NOT NULL, owner_power INTEGER NOT NULL, guest_power INTEGER NOT NULL,"
               + "owner_rating_delta INTEGER NOT NULL, guest_rating_delta INTEGER NOT NULL,"
               + "winner_reward_gold INTEGER NOT NULL, loser_reward_gold INTEGER NOT NULL,"
-              + "settled_at INTEGER NOT NULL)");
+              + "settled_at INTEGER NOT NULL, rated INTEGER NOT NULL DEFAULT 1)");
+      if (!hasColumn(conn, "p14_auto_battle_log", "rated")) {
+        st.execute("ALTER TABLE p14_auto_battle_log ADD COLUMN rated INTEGER NOT NULL DEFAULT 1");
+      }
       st.execute(
           "CREATE TABLE IF NOT EXISTS p14_auto_pending_receipt ("
               + "character_id INTEGER PRIMARY KEY, battle_id INTEGER NOT NULL,"
-              + "room_id INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
+              + "room_id INTEGER NOT NULL, is_owner INTEGER NOT NULL, created_at INTEGER NOT NULL)");
     }
+  }
+
+  private static boolean hasColumn(Connection conn, String table, String column) throws SQLException {
+    try (Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery("PRAGMA table_info(" + table + ")")) {
+      while (rs.next()) {
+        if (column.equalsIgnoreCase(rs.getString(2))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  static boolean canScorePair(Connection conn, int charA, int charB, boolean forfeit, long now)
+      throws SQLException {
+    long accA = loadAccountId(conn, charA);
+    long accB = loadAccountId(conn, charB);
+    boolean byAccount = accA > 0 && accB > 0;
+    long dayStart = now - Math.floorMod(now, DAY_MS);
+    String forfeitFilter = forfeit ? " AND l.seed_hex IN ('forfeit', 'FORFEIT_DISCONNECT')" : "";
+    String sql = byAccount
+        ? "SELECT COALESCE(MAX(l.settled_at),0),"
+            + " COALESCE(SUM(CASE WHEN l.settled_at>=? THEN 1 ELSE 0 END),0)"
+            + " FROM p14_auto_battle_log l"
+            + " JOIN game_character co ON co.id=l.owner_id"
+            + " JOIN game_character cg ON cg.id=l.guest_id"
+            + " WHERE l.rated=1"
+            + " AND ((co.account_id=? AND cg.account_id=?) OR (co.account_id=? AND cg.account_id=?))"
+            + forfeitFilter
+        : "SELECT COALESCE(MAX(l.settled_at),0),"
+            + " COALESCE(SUM(CASE WHEN l.settled_at>=? THEN 1 ELSE 0 END),0)"
+            + " FROM p14_auto_battle_log l"
+            + " WHERE l.rated=1"
+            + " AND ((l.owner_id=? AND l.guest_id=?) OR (l.owner_id=? AND l.guest_id=?))"
+            + forfeitFilter;
+    long idA = byAccount ? accA : charA;
+    long idB = byAccount ? accB : charB;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, dayStart);
+      ps.setLong(2, idA);
+      ps.setLong(3, idB);
+      ps.setLong(4, idB);
+      ps.setLong(5, idA);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return true;
+        }
+        long lastSettledAt = rs.getLong(1);
+        int dailyCount = rs.getInt(2);
+        if (lastSettledAt > 0 && now - lastSettledAt < PAIR_RATING_COOLDOWN_MS) {
+          return false;
+        }
+        int dailyLimit = forfeit ? DAILY_PAIR_FORFEIT_RATED_LIMIT : DAILY_PAIR_RATED_LIMIT;
+        return dailyCount < dailyLimit;
+      }
+    }
+  }
+
+  private static long loadAccountId(Connection conn, int characterId) throws SQLException {
+    if (!org.jfzr.economy.TradeModels.columnExists(conn, "game_character", "account_id")) {
+      return 0L;
+    }
+    try (PreparedStatement ps = conn.prepareStatement("SELECT account_id FROM game_character WHERE id=?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private boolean hasTable(String tableName) throws SQLException {
+    return !read("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        rs -> rs.getInt(1), tableName).isEmpty();
+  }
+
+  void savePendingReceipt(int characterId, int battleId, int roomId, boolean owner, long now)
+      throws SQLException {
+    ensureBattleSchema(connection);
+    String sql = """
+        INSERT INTO p14_auto_pending_receipt(character_id,battle_id,room_id,is_owner,created_at)
+        VALUES(?,?,?,?,?)
+        ON CONFLICT(character_id) DO UPDATE SET
+          battle_id=excluded.battle_id,
+          room_id=excluded.room_id,
+          is_owner=excluded.is_owner,
+          created_at=excluded.created_at
+        """;
+    update(sql, characterId, battleId, roomId, owner ? 1 : 0, now);
+  }
+
+  PendingReceipt findPendingReceipt(int characterId) throws SQLException {
+    if (!hasTable("p14_auto_pending_receipt")) {
+      return null;
+    }
+    String sql = "SELECT battle_id,room_id,is_owner FROM p14_auto_pending_receipt WHERE character_id=?";
+    List<PendingReceipt> rows = read(sql,
+        rs -> new PendingReceipt(characterId, rs.getInt(1), rs.getInt(2), rs.getInt(3) != 0),
+        characterId);
+    return rows.isEmpty() ? null : rows.getFirst();
+  }
+
+  boolean hasPendingReceipt(int characterId) throws SQLException {
+    return findPendingReceipt(characterId) != null;
+  }
+
+  void deletePendingReceipt(int characterId) throws SQLException {
+    if (!hasTable("p14_auto_pending_receipt")) {
+      return;
+    }
+    update("DELETE FROM p14_auto_pending_receipt WHERE character_id=?", characterId);
   }
 
   static int loadRating(Connection conn, int characterId) throws SQLException {
@@ -235,23 +447,6 @@ final class RoomSql {
     return rows.getFirst();
   }
 
-  void upsertPendingReceipt(int characterId, int battleId, int roomId, long now)
-      throws SQLException {
-    String sql =
-        "INSERT INTO p14_auto_pending_receipt(character_id,battle_id,room_id,updated_at)"
-            + " VALUES(?,?,?,?) ON CONFLICT(character_id) DO UPDATE SET"
-            + " battle_id=excluded.battle_id,room_id=excluded.room_id,updated_at=excluded.updated_at";
-    update(sql, characterId, battleId, roomId, now);
-  }
-
-  PendingReceipt findPendingReceipt(int characterId) throws SQLException {
-    List<PendingReceipt> rows = read(
-        "SELECT battle_id,room_id FROM p14_auto_pending_receipt WHERE character_id=?",
-        rs -> new PendingReceipt(rs.getInt(1), rs.getInt(2)),
-        characterId);
-    return rows.isEmpty() ? null : rows.getFirst();
-  }
-
   int consumePendingReceipt(int characterId, int battleId) throws SQLException {
     return update(
         "DELETE FROM p14_auto_pending_receipt WHERE character_id=? AND battle_id=?",
@@ -276,18 +471,13 @@ final class RoomSql {
 
   int persistOutcome(
       Room room, Seat owner, Seat guest, AutoBattleRooms.BattleOutcome out,
-      long now, boolean grantProgression) throws SQLException {
-    String logSql =
-        "INSERT INTO p14_auto_battle_log(room_id,stage_id,owner_id,guest_id,winner_id,loser_id,"
-            + "seed_hex,rounds,owner_power,guest_power,owner_rating_delta,guest_rating_delta,"
-            + "winner_reward_gold,loser_reward_gold,settled_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
-            + " RETURNING battle_id";
-    int battleId = scalar(logSql, room.number(), room.stage(), owner.character(),
-        guest.character(), out.winnerId(), out.loserId(), out.seedHex(), out.rounds(),
-        out.ownerPower(), out.guestPower(), out.ownerRatingDelta(), out.guestRatingDelta(),
-        out.winnerRewardGold(), out.loserRewardGold(), now);
-    upsertRating(owner.character(), out.ownerRatingDelta(), out.winnerId() == owner.character(), now);
-    upsertRating(guest.character(), out.guestRatingDelta(), out.winnerId() == guest.character(), now);
+      long now, boolean grantProgression, boolean rated) throws SQLException {
+    int battleId = insertBattleLog(connection, room.number(), room.stage(), owner.character(),
+        guest.character(), out, now, rated);
+    if (rated) {
+      upsertRating(connection, owner.character(), out.ownerRatingDelta(), out.winnerId() == owner.character(), now);
+      upsertRating(connection, guest.character(), out.guestRatingDelta(), out.winnerId() == guest.character(), now);
+    }
     if (out.winnerRewardGold() > 0) {
       update("UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
           out.winnerRewardGold(), out.winnerId(), out.winnerRewardGold());
@@ -297,23 +487,59 @@ final class RoomSql {
           out.loserRewardGold(), out.loserId(), out.loserRewardGold());
     }
     if (grantProgression) {
-      update(
-          "INSERT INTO p12_progression_state(character_id,state_key,state_value,level_value,updated_at)"
-              + " VALUES(?,'autobattle_clears','SETTLED',1,?) ON CONFLICT(character_id,state_key)"
-              + " DO UPDATE SET state_value='SETTLED',level_value=level_value+1,updated_at=excluded.updated_at",
-          out.winnerId(), now);
+      if (rated) {
+        update(
+            "INSERT INTO p12_progression_state(character_id,state_key,state_value,level_value,updated_at)"
+                + " VALUES(?,'autobattle_clears','SETTLED',1,?) ON CONFLICT(character_id,state_key)"
+                + " DO UPDATE SET state_value='SETTLED',level_value=level_value+1,updated_at=excluded.updated_at",
+            out.winnerId(), now);
+      }
       project(out.winnerId(), room.stage(), "SETTLED_WIN");
-      update(
-          "UPDATE p12_autobattle_session SET clear_count=COALESCE((SELECT level_value FROM"
-              + " p12_progression_state WHERE character_id=? AND state_key='autobattle_clears'),0),"
-              + " updated_at=? WHERE character_id=?",
-          out.winnerId(), now, out.winnerId());
+      if (rated) {
+        update(
+            "UPDATE p12_autobattle_session SET clear_count=COALESCE((SELECT level_value FROM"
+                + " p12_progression_state WHERE character_id=? AND state_key='autobattle_clears'),0),"
+                + " updated_at=? WHERE character_id=?",
+            out.winnerId(), now, out.winnerId());
+      }
       project(out.loserId(), room.stage(), "SETTLED_LOSS");
     }
     return battleId;
   }
 
-  private void upsertRating(int characterId, int delta, boolean won, long now) throws SQLException {
+  static void recordForfeitOutcome(
+      Connection conn, int roomId, String stageId, int ownerId, int guestId,
+      AutoBattleRooms.BattleOutcome out, long now, boolean rated) throws SQLException {
+    insertBattleLog(conn, roomId, stageId, ownerId, guestId, out, now, rated);
+    if (rated) {
+      upsertRating(conn, ownerId, out.ownerRatingDelta(), out.winnerId() == ownerId, now);
+      upsertRating(conn, guestId, out.guestRatingDelta(), out.winnerId() == guestId, now);
+    }
+  }
+
+  static int insertBattleLog(
+      Connection conn, int roomId, String stageId, int ownerId, int guestId,
+      AutoBattleRooms.BattleOutcome out, long now, boolean rated) throws SQLException {
+    String logSql =
+        "INSERT INTO p14_auto_battle_log(room_id,stage_id,owner_id,guest_id,winner_id,loser_id,"
+            + "seed_hex,rounds,owner_power,guest_power,owner_rating_delta,guest_rating_delta,"
+            + "winner_reward_gold,loser_reward_gold,settled_at,rated)"
+            + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING battle_id";
+    try (PreparedStatement ps = conn.prepareStatement(logSql)) {
+      bind(ps, new Object[] {
+          roomId, stageId, ownerId, guestId, out.winnerId(), out.loserId(),
+          out.seedHex(), out.rounds(), out.ownerPower(), out.guestPower(),
+          out.ownerRatingDelta(), out.guestRatingDelta(),
+          out.winnerRewardGold(), out.loserRewardGold(), now, rated ? 1 : 0});
+      try (ResultSet rs = ps.executeQuery()) {
+        require(rs.next(), "battle log insert returned no id");
+        return rs.getInt(1);
+      }
+    }
+  }
+
+  static void upsertRating(Connection conn, int characterId, int delta, boolean won, long now)
+      throws SQLException {
     String sql =
         "INSERT INTO p14_auto_rating(character_id,rating,wins,losses,updated_at) VALUES(?,?,?,?,?)"
             + " ON CONFLICT(character_id) DO UPDATE SET rating=max(0,rating+excluded.rating-?),"
@@ -321,7 +547,7 @@ final class RoomSql {
     int next = Math.max(0, BASE_RATING + delta);
     int wins = won ? 1 : 0;
     int losses = won ? 0 : 1;
-    update(sql, characterId, next, wins, losses, now, BASE_RATING);
+    execUpdate(conn, sql, characterId, next, wins, losses, now, BASE_RATING);
   }
 
   void project(int character, String stage, String status) throws SQLException {
@@ -432,21 +658,20 @@ final class RoomSql {
 
   static List<Room> listPublicRooms(
       Connection connection, boolean includeFull, int limit, long offset) throws SQLException {
-    String sql = """
-        SELECT r.id, r.stage_id, r.title, r.cost,
-               c.id, c.account_id, c.name, c.level, COALESCE(os.state, 'WAITING'),
-               gc.id, gc.account_id, gc.name, gc.level, gs.state
-        FROM p14_auto_room r
-        JOIN game_character c ON c.id = r.owner_id
-        LEFT JOIN p14_auto_seat os
-          ON os.room_id = r.id AND os.seat = 0 AND os.character_id = c.id AND os.account_id = c.account_id
-        LEFT JOIN p14_auto_seat gs ON gs.room_id = r.id AND gs.seat = 1
-        LEFT JOIN game_character gc
-          ON gc.id = gs.character_id AND gc.account_id = gs.account_id AND gc.delete_at IS NULL
-        WHERE c.delete_at IS NULL AND (? OR gc.id IS NULL)
-        ORDER BY r.id
-        LIMIT ? OFFSET ?
-        """;
+    String phaseExpr = hasRoomColumn(connection, "phase") ? "COALESCE(r.phase, 'LOBBY')" : "'LOBBY'";
+    String roundExpr = hasRoomColumn(connection, "round_no") ? "COALESCE(r.round_no, 1)" : "1";
+    String sql = "SELECT r.id, r.stage_id, r.title, r.cost, " + phaseExpr + ", " + roundExpr + ", "
+        + "c.id, c.account_id, c.name, c.level, COALESCE(os.state, 'WAITING'), "
+        + "gc.id, gc.account_id, gc.name, gc.level, gs.state "
+        + "FROM p14_auto_room r "
+        + "JOIN game_character c ON c.id = r.owner_id "
+        + "LEFT JOIN p14_auto_seat os "
+        + "  ON os.room_id = r.id AND os.seat = 0 AND os.character_id = c.id AND os.account_id = c.account_id "
+        + "LEFT JOIN p14_auto_seat gs ON gs.room_id = r.id AND gs.seat = 1 "
+        + "LEFT JOIN game_character gc "
+        + "  ON gc.id = gs.character_id AND gc.account_id = gs.account_id AND gc.delete_at IS NULL "
+        + "WHERE c.delete_at IS NULL AND (? OR gc.id IS NULL) "
+        + "ORDER BY r.id LIMIT ? OFFSET ?";
     List<Room> rooms = new ArrayList<>();
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setInt(1, includeFull ? 1 : 0);
@@ -455,13 +680,14 @@ final class RoomSql {
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           Seat owner = new Seat(
-              rs.getInt(5), rs.getLong(6), rs.getString(7), rs.getInt(8), rs.getString(9), true);
-          int guestId = rs.getInt(10);
+              rs.getInt(7), rs.getLong(8), rs.getString(9), rs.getInt(10), rs.getString(11), true);
+          int guestId = rs.getInt(12);
           List<Seat> seats = !rs.wasNull() && guestId > 0
               ? List.of(owner, new Seat(
-                  guestId, rs.getLong(11), rs.getString(12), rs.getInt(13), rs.getString(14), false))
+                  guestId, rs.getLong(13), rs.getString(14), rs.getInt(15), rs.getString(16), false))
               : List.of(owner);
-          rooms.add(new Room(rs.getInt(1), rs.getString(2), rs.getString(3), rs.getInt(4), seats));
+          rooms.add(new Room(rs.getInt(1), rs.getString(2), rs.getString(3), rs.getInt(4),
+              normalizePhase(rs.getString(5)), Math.max(1, rs.getInt(6)), seats));
         }
       }
     }

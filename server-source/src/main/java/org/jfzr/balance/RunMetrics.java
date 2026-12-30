@@ -8,12 +8,16 @@ package org.jfzr.balance;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.regex.Pattern;
 
 /** Room-owned counters. Timings come from the server, never from a client-supplied grade. */
 public final class RunMetrics {
   public record Weights(double chain, double simultaneous) {
+    public static final double MAX_WEIGHT = 10_000.0;
+    private static final int MAX_FORMULA_BYTES = 64 * 1024;
     private static final Pattern EXPRESSION =
         Pattern.compile(
             "(?s)function\\s+CalculateScore\\s*\\(\\s*avgChainkill\\s*,\\s*avgMultikill\\s*\\)\\s*"
@@ -25,6 +29,8 @@ public final class RunMetrics {
           || !Double.isFinite(simultaneous)
           || chain < 0
           || simultaneous < 0
+          || chain > MAX_WEIGHT
+          || simultaneous > MAX_WEIGHT
           || chain + simultaneous <= 0) {
         throw new IllegalArgumentException("Invalid score weights");
       }
@@ -32,9 +38,22 @@ public final class RunMetrics {
 
     public static Weights load(Path root) {
       try {
-        var text =
-            Files.readString(
-                root.resolve("Common/Script/Formula/ScoreFomula.lua"), StandardCharsets.ISO_8859_1);
+        Path file = root.resolve("Common/Script/Formula/ScoreFomula.lua");
+        var attrs = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!attrs.isRegularFile() || attrs.isSymbolicLink()) {
+          throw new IllegalStateException("Score formula file must be a regular file");
+        }
+        if (attrs.size() > MAX_FORMULA_BYTES) {
+          throw new IllegalStateException("Oversized score formula file");
+        }
+        byte[] bytes;
+        try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+          bytes = input.readNBytes(MAX_FORMULA_BYTES + 1);
+        }
+        if (bytes.length > MAX_FORMULA_BYTES) {
+          throw new IllegalStateException("Oversized score formula file");
+        }
+        var text = new String(bytes, StandardCharsets.ISO_8859_1);
         var matcher = EXPRESSION.matcher(text);
         if (!matcher.find()) {
           throw new IllegalArgumentException(
@@ -145,15 +164,12 @@ public final class RunMetrics {
     // Local single-player grade, not a claim about unavailable native F_* thresholds.
     // Slower than 15s/kill, hits and deaths reduce grade; difficulty never awards free kills.
     if (kills > 0 && elapsedMillis >= 0) {
-      long pace = Math.min(30, Math.max(0, elapsedMillis / 1000 / Math.max(1, kills) - 15));
-      score =
-          Math.max(
-              0,
-              score
-                  + 4L * Math.clamp(difficulty, 0, 3)
-                  - Math.min(25L, hits * 2)
-                  - Math.min(60L, deaths * 15)
-                  - pace);
+      long pace = Math.min(30L, Math.max(0L, elapsedMillis / 1000L / Math.max(1L, kills) - 15L));
+      long difficultyBonus = 4L * Math.clamp(difficulty, 0, 3);
+      long hitPenalty = Math.min(25L, Math.clamp(hits, 0L, 25L) * 2L);
+      long deathPenalty = Math.min(60L, Math.clamp(deaths, 0L, 60L) * 15L);
+      long boosted = saturatedAdd(score, difficultyBonus);
+      score = Math.max(0L, boosted - hitPenalty - deathPenalty - pace);
     }
     // The dated native table tops out at SS. SSS is an economy tier only, not an unsupported wire
     // string.
@@ -177,5 +193,12 @@ public final class RunMetrics {
     }
 
     return new Snapshot(kills, hits, deaths, score, tier, "SSS".equals(tier) ? "SS" : tier);
+  }
+
+  private static long saturatedAdd(long left, long right) {
+    if (right > 0L && left > Long.MAX_VALUE - right) {
+      return Long.MAX_VALUE;
+    }
+    return left + right;
   }
 }

@@ -1,7 +1,7 @@
-/* 【模块职责】复验召唤目标读法、领取拒绝、旧进度保护及同关普通目标；所有意外发奖均报错。
- * 【上游入口与下游输出】zenith_quest_summon.py 准备全新隔离角色；调用真实 QuestDao、QuestRuntimeDao 和只读诊断。
- * 【线程模型与不变量】同一临时库分两次重开；不改等级或任务条件，不制造完成状态，不发奖励。
- * 【安全修改指南（供人类与轻量 AI 阅读）】保留新旧入口、批交、错误归属、普通击杀和同关普通任务对照。
+/* 【模块职责】复验召唤目标读法、领取入库、普通击杀隔离、服务端召唤计数推进、完结与诊断清空。
+ * 【上游入口与下游输出】准备隔离角色库；调用真实 QuestDao、QuestRuntimeDao 和只读诊断。
+ * 【线程模型与不变量】同一临时库分 fresh/legacy 两阶段验证；普通击杀与错关召唤击杀不得推进召唤目标。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】保留新旧入口、错误归属、普通击杀隔离与同关普通任务对照。
  */
 
 package org.jfzr.world.quest;
@@ -9,6 +9,8 @@ package org.jfzr.world.quest;
 import static org.jfzr.world.quest.QuestSummonParity.check;
 
 import java.nio.file.Path;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.TreeMap;
@@ -19,7 +21,7 @@ import org.jfzr.data.dao.QuestRuntimeDao;
 
 public final class QuestSummonRegression {
   private static final long OWNER = 1;
-  private static final String UNSUPPORTED = "ACCEPT_CONDITION_UNSUPPORTED|SummonNpcHuntingCount";
+  private final Database db;
   private final QuestRuntimeDao runtime;
   private final QuestDao quests;
   private final QuestRulesDao rules;
@@ -28,6 +30,7 @@ public final class QuestSummonRegression {
   private final List<String> controls = new ArrayList<>();
 
   private QuestSummonRegression(Database db) {
+    this.db = db;
     runtime = new QuestRuntimeDao(db);
     quests = new QuestDao(db);
     rules = new QuestRulesDao(db);
@@ -91,9 +94,18 @@ public final class QuestSummonRegression {
     check(!pending.isEmpty() && controls.size() == 1, "Expected one separate empty-reward control");
   }
 
-  private void fresh() {
-    for (String id : pending.keySet()) {
-      reject(id, "AVAILABLE");
+  private void fresh() throws Exception {
+    for (var entry : pending.entrySet()) {
+      String id = entry.getKey();
+      var target = entry.getValue();
+      check("AVAILABLE".equals(quests.stateOf(OWNER, id)), "Unexpected initial state");
+      var accepted = runtime.accept(OWNER, id);
+      check(accepted.ok() && accepted.changed(), "Summon quest must be acceptable");
+      check("ACCEPTED".equals(quests.stateOf(OWNER, id)), "Summon quest must stay ACCEPTED");
+      var repeated = runtime.accept(OWNER, id);
+      check(repeated.ok() && !repeated.changed(), "Repeat accept must be idempotent");
+      verifySummonCounter(id, target.approvedStage(), target.count(), target.count());
+      verifyNotPrematurelyCompletable(id);
     }
     String control = controls.getFirst();
     var accepted = runtime.accept(OWNER, control);
@@ -107,20 +119,45 @@ public final class QuestSummonRegression {
         pending.size(), named.size(), control);
   }
 
-  private void reject(String id, String state) {
-    var definition = quests.definition(id);
-    check(state.equals(quests.stateOf(OWNER, id)), "Unexpected initial state");
-    check(!quests.accept(OWNER, definition), "Legacy acceptance must not issue an ordinary target");
-    check(!quests.submit(OWNER, id), "Legacy submission must not archive a pending target");
-    rejected(runtime.accept(OWNER, id), UNSUPPORTED);
+  private void verifyNotPrematurelyCompletable(String id) {
+    check(!quests.submit(OWNER, id), "Legacy submission must not archive a pending summon quest");
     rejected(runtime.complete(OWNER, id, "", false), "NOT_COMPLETABLE");
-    rejected(runtime.complete(OWNER, id, "", true), "NOT_COMPLETABLE");
-    check(state.equals(quests.stateOf(OWNER, id)), "Request changed stored state");
-    System.out.printf("rejected=%s state=%s legacy=2 runtime=3%n", id, state);
+    var batch = runtime.complete(OWNER, id, "", true);
+    check(!batch.ok() && !batch.changed()
+        && List.of("NOT_COMPLETABLE", "LEVEL_REQUIRED").contains(batch.code()),
+        "Unexpected batch rejection: " + batch.code());
+    unchangedReward(batch);
+    check("ACCEPTED".equals(quests.stateOf(OWNER, id)), "Premature completion changed stored state");
+  }
+
+  private void verifySummonCounter(String questId, String stage, int required, int remaining) throws Exception {
+    try (var connection = db.open()) {
+      try (PreparedStatement obj = connection.prepareStatement(
+          "SELECT COUNT(*) FROM character_quest_objective WHERE character_id=? AND quest_id=?")) {
+        obj.setLong(1, OWNER);
+        obj.setString(2, questId);
+        try (ResultSet rs = obj.executeQuery()) {
+          check(rs.next() && rs.getInt(1) == 0, "Summon quest must not write character_quest_objective");
+        }
+      }
+      try (PreparedStatement cnt = connection.prepareStatement(
+          "SELECT target, required_count, remaining_count FROM character_quest_counter"
+              + " WHERE character_id=? AND quest_id=? AND kind='SUMMON'")) {
+        cnt.setLong(1, OWNER);
+        cnt.setString(2, questId);
+        try (ResultSet rs = cnt.executeQuery()) {
+          check(rs.next(), "Missing SUMMON row in character_quest_counter");
+          check(stage.equals(rs.getString(1)), "Wrong SUMMON target");
+          check(rs.getInt(2) == required && rs.getInt(3) == remaining, "Wrong SUMMON counter values");
+          check(!rs.next(), "Duplicate SUMMON counter row");
+        }
+      }
+    }
   }
 
   private static void rejected(QuestRuntimeDao.Outcome outcome, String code) {
-    check(!outcome.ok() && !outcome.changed() && code.equals(outcome.code()), "Unexpected rejection");
+    check(!outcome.ok() && !outcome.changed() && code.equals(outcome.code()),
+        "Unexpected rejection: ok=" + outcome.ok() + " changed=" + outcome.changed() + " code=" + outcome.code());
     unchangedReward(outcome);
   }
 
@@ -132,41 +169,55 @@ public final class QuestSummonRegression {
 
   private void legacy(Path path) throws Exception {
     QuestSummonParity.wire(quests);
-    check(runtime.refresh(OWNER).isEmpty(), "Restoring the old state changed it");
+    check(runtime.refresh(OWNER).isEmpty(), "Restoring uninitialized legacy summon quest changed state");
     int probes = 0;
     for (var entry : pending.entrySet()) {
       String id = entry.getKey();
-      reject(id, "ACCEPTED");
+      var target = entry.getValue();
+      verifyNotPrematurelyCompletable(id);
       quests.initializeObjectives(OWNER, id);
+      verifySummonCounter(id, target.approvedStage(), target.count(), target.count());
       for (String sameStage : named) {
         var goal = quests.killConditions(quests.definition(sameStage)).getFirst();
-        String stage = entry.getValue().approvedStage();
+        String stage = target.approvedStage();
         check(stage.equals(goal.approvedStages()), "Control must use the same stage");
         check(!quests.recordKill(OWNER, id, stage, goal.key()), "Ordinary ID satisfied summon target");
         probes++;
       }
+      check(quests.recordSummonKill(OWNER, target.approvedStage() + "_WrongStage").isEmpty(),
+          "Wrong stage summon kill advanced summon target");
     }
-    check(runtime.refresh(OWNER).isEmpty(), "Ordinary kills changed summon state");
+    check(runtime.refresh(OWNER).isEmpty(), "Ordinary or wrong-stage kills changed summon state");
     diagnose(path);
+    completeViaSummonKills();
     System.out.printf("legacy=%d ordinaryProbes=%d refreshes=2 wrongOwner=1%n", pending.size(), probes);
+  }
+
+  private void completeViaSummonKills() throws Exception {
+    for (var entry : pending.entrySet()) {
+      String id = entry.getKey();
+      var target = entry.getValue();
+      for (int kill = 1; kill <= target.count(); kill++) {
+        List<String> updated = quests.recordSummonKill(OWNER, target.approvedStage());
+        check(updated.contains(id), "Matching summon kill did not update summon quest");
+        verifySummonCounter(id, target.approvedStage(), target.count(), target.count() - kill);
+      }
+      runtime.refresh(OWNER);
+      check("COMPLETABLE".equals(quests.stateOf(OWNER, id)), "Summon quest did not become COMPLETABLE");
+      var completed = runtime.complete(OWNER, id, "", false);
+      check(completed.ok() && completed.changed(), "Completed summon quest failed to turn in");
+      check(quests.snapshot(OWNER).completed().stream().anyMatch(c -> id.equals(c.questId())),
+          "Summon quest not archived after completion");
+    }
   }
 
   private void diagnose(Path path) throws Exception {
     var report = QuestDeadlockDoctor.inspect(path, OWNER, OWNER);
     check(report.history() == 0 && report.inProgress() == pending.size() + 1, "Unexpected progress");
-    int seen = 0;
     for (var finding : report.findings()) {
-      if (finding.code() == QuestDeadlockDoctor.Code.UNSUPPORTED_SUMMON_OBJECTIVE) {
-        var target = pending.get(finding.quest());
-        check(target != null, "Wrong active quest flagged");
-        String detail = "SummonNpcHuntingCount=" + target.count() + ";ApprovedStages=" + target.approvedStage();
-        check(detail.equals(finding.requirement()), "Changed requirement");
-        System.out.printf("diagnosed=%s required=%d stage=%s%n",
-            finding.quest(), target.count(), target.approvedStage());
-        seen++;
-      }
+      check(finding.code() != QuestDeadlockDoctor.Code.UNSUPPORTED_SUMMON_OBJECTIVE,
+          "Unexpected UNSUPPORTED_SUMMON_OBJECTIVE finding for " + finding.quest());
     }
-    check(seen == pending.size(), "Missing diagnosis");
     try {
       QuestDeadlockDoctor.inspect(path, OWNER + 1, OWNER);
       throw new AssertionError("Accepted another owner");

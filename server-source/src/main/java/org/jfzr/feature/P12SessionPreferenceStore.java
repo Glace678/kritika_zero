@@ -13,6 +13,9 @@ import org.slf4j.LoggerFactory;
 
 /** Lossless raw-payload persistence helper for SessionSystem preference opcodes. */
 public final class P12SessionPreferenceStore {
+  public static final int MAX_RAW_PAYLOAD_BYTES = 65_536;
+  public static final int MAX_PAYLOAD_BYTES = MAX_RAW_PAYLOAD_BYTES;
+  private static final int MAX_BASE64_CHARS = ((MAX_RAW_PAYLOAD_BYTES + 2) / 3) * 4;
   private static final Logger log = LoggerFactory.getLogger(P12SessionPreferenceStore.class);
   private static final String PREFIX_BASE64 = "b64:";
 
@@ -23,12 +26,20 @@ public final class P12SessionPreferenceStore {
   }
 
   /**
-   * Persists a non-empty raw payload as Base64. Empty or null payloads are rejected without
-   * overwriting previously saved preferences.
+   * Persists a non-empty raw payload as Base64. Empty, null, or oversized (> 64 KiB) payloads are
+   * rejected without overwriting previously saved preferences.
    */
   public static boolean saveRawPayload(
       P12WaveStateDao stateDao, int characterId, int opcode, byte[] payload) {
     if (stateDao == null || characterId <= 0 || payload == null || payload.length == 0) {
+      return false;
+    }
+    if (payload.length > MAX_RAW_PAYLOAD_BYTES) {
+      log.warn(
+          "Rejecting oversized session preference payload for key={} bytes={} max={}",
+          preferenceKey(opcode),
+          payload.length,
+          MAX_RAW_PAYLOAD_BYTES);
       return false;
     }
     String encoded = PREFIX_BASE64 + Base64.getEncoder().encodeToString(payload);
@@ -41,16 +52,31 @@ public final class P12SessionPreferenceStore {
     if (stateDao == null || characterId <= 0) {
       return new byte[0];
     }
-    String stored = stateDao.getPreference(characterId, preferenceKey(opcode), "");
+    String stored = stateDao.getPreferenceReadOnly(characterId, preferenceKey(opcode), "");
     if (stored == null || !stored.startsWith(PREFIX_BASE64)) {
       return new byte[0];
     }
     String base64 = stored.substring(PREFIX_BASE64.length());
-    if (base64.isEmpty()) {
+    if (base64.isEmpty() || base64.length() > MAX_BASE64_CHARS) {
+      if (base64.length() > MAX_BASE64_CHARS) {
+        log.warn(
+            "Ignoring oversized stored session preference payload for key={} base64Chars={}",
+            preferenceKey(opcode),
+            base64.length());
+      }
       return new byte[0];
     }
     try {
-      return Base64.getDecoder().decode(base64);
+      byte[] decoded = Base64.getDecoder().decode(base64);
+      if (decoded.length > MAX_RAW_PAYLOAD_BYTES) {
+        log.warn(
+            "Ignoring oversized stored session preference payload for key={} bytes={} max={}",
+            preferenceKey(opcode),
+            decoded.length,
+            MAX_RAW_PAYLOAD_BYTES);
+        return new byte[0];
+      }
+      return decoded;
     } catch (IllegalArgumentException malformed) {
       log.warn("Ignoring malformed session preference payload for key={}", preferenceKey(opcode));
       return new byte[0];

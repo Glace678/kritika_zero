@@ -36,7 +36,6 @@ public final class AutoBattleRooms {
   private static final int CHANGE_POSITION = 0x92C8;
   private static final int POSITIONED = 0x2EC2;
   private static final int ELO_K = 32;
-  private static final int BASE_RATING = 1000;
   private static final int MAX_ROUNDS = 10;
   private static final int MAX_ROOM_TITLE_LENGTH = 32;
   private static final String PENDING_PREFIX = "SETTLED_PENDING:";
@@ -109,8 +108,10 @@ public final class AutoBattleRooms {
       case OP_AUTOBATTLE_CREATE -> create(body);
       case OP_AUTOBATTLE_JOIN -> join(body);
       case OP_AUTOBATTLE_LEAVE -> leave(body, false);
+      case OP_AUTOBATTLE_TELEPORT_VILLAGE -> teleportToVillage(body);
       case KICK -> leave(body, true);
       case OP_AUTOBATTLE_READY -> ready(body);
+      case OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED -> startingCountDownEnded(body);
       case OP_AUTOBATTLE_SELECT_CARD -> {
         requireNoPendingReceipt();
         new CardSelection(store, actor).select(body, fields);
@@ -127,14 +128,68 @@ public final class AutoBattleRooms {
         requireNoPendingReceipt();
         new CardSelection(store, actor).positioned(body);
       }
+      case OP_AUTOBATTLE_BATTLE_COUNTDOWN_ENDED -> battleCountDownEnded(body);
+      case OP_AUTOBATTLE_START_NEXT_ROUND -> startNextRound(body);
       case OP_AUTOBATTLE_END -> endBattle(body);
       default -> throw new BusinessRejectionException("no server transition for this notification");
     }
   }
 
+  private void teleportToVillage(SocialBody body) throws SQLException {
+    leave(body, false);
+    fields.put("Result", 0);
+  }
+
+  private void startingCountDownEnded(SocialBody body) throws SQLException {
+    body.done();
+    RoomSql.Room room = store.current(actor);
+    require(room.seats().size() == 2, "missing opponent");
+    requireNoPendingReceipt(room);
+    RoomSql.Seat owner = room.seats().getFirst();
+    RoomSql.Seat guest = room.guest();
+    if (RoomSql.PHASE_CARD_SELECT.equals(room.phase())) {
+      require(!("WAITING".equals(owner.state()) || "WAITING".equals(guest.state())), "not both ready");
+      store.project(actor.characterId(), room.stage(), RoomSql.PHASE_CARD_SELECT);
+      return;
+    }
+    require(RoomSql.PHASE_LOBBY.equals(room.phase()), "invalid room phase");
+    require("READY".equals(owner.state()) && "READY".equals(guest.state()), "both players must be ready");
+    store.updatePhase(room.number(), RoomSql.PHASE_CARD_SELECT);
+    store.project(actor.characterId(), room.stage(), RoomSql.PHASE_CARD_SELECT);
+  }
+
+  private void battleCountDownEnded(SocialBody body) throws SQLException {
+    body.done();
+    RoomSql.Room room = store.current(actor);
+    require(room.seats().size() == 2, "missing opponent");
+    requireNoPendingReceipt(room);
+    RoomSql.Seat owner = room.seats().getFirst();
+    RoomSql.Seat guest = room.guest();
+    require("POSITIONED".equals(owner.state()) && "POSITIONED".equals(guest.state()),
+        "both players must be positioned");
+    if (!RoomSql.PHASE_BATTLE_ACTIVE.equals(room.phase())) {
+      store.updatePhase(room.number(), RoomSql.PHASE_BATTLE_ACTIVE);
+    }
+    store.project(actor.characterId(), room.stage(), RoomSql.PHASE_BATTLE_ACTIVE);
+  }
+
+  private void startNextRound(SocialBody body) throws SQLException {
+    body.done();
+    RoomSql.Room room = store.current(actor);
+    require(room.seats().size() == 2, "missing opponent");
+    requireNoPendingReceipt(room);
+    require(RoomSql.PHASE_BATTLE_ACTIVE.equals(room.phase()), "battle not active for next round");
+    require(room.roundNo() < MAX_ROUNDS, "max rounds reached");
+    store.updateRoomState(room.number(), RoomSql.PHASE_CARD_SELECT, room.roundNo() + 1);
+    for (RoomSql.Seat seat : room.seats()) {
+      store.update("DELETE FROM p14_auto_card WHERE character_id=?", seat.character());
+      store.state(seat.character(), "READY");
+      store.project(seat.character(), room.stage(), RoomSql.PHASE_CARD_SELECT);
+    }
+  }
+
   private void endBattle(SocialBody body) throws SQLException {
     body.done();
-    ensureBattleSchema(connection);
     RoomSql.PendingReceipt pending = store.findPendingReceipt(actor.characterId());
     if (pending != null) {
       claimPendingReceipt(pending);
@@ -147,6 +202,7 @@ public final class AutoBattleRooms {
       return;
     }
     require(room.seats().size() == 2, "missing opponent");
+    require(RoomSql.PHASE_BATTLE_ACTIVE.equals(room.phase()), "battle countdown not ended");
     RoomSql.Seat owner = room.seats().getFirst();
     RoomSql.Seat guest = room.guest();
     require("POSITIONED".equals(owner.state()) && "POSITIONED".equals(guest.state()),
@@ -155,22 +211,27 @@ public final class AutoBattleRooms {
     List<PlacedCard> ownerDeck = loadDeck(owner.character(), rules);
     List<PlacedCard> guestDeck = loadDeck(guest.character(), rules);
     require(!ownerDeck.isEmpty() && !guestDeck.isEmpty(), "empty deck");
+    ensureBattleSchema(connection);
     int ownerRating = loadRating(connection, owner.character());
     int guestRating = loadRating(connection, guest.character());
     BattleOutcome raw = resolveDeterministic(room.number(), room.stage(), rules.width(),
         ownerDeck, guestDeck, owner.character(), guest.character(), ownerRating, guestRating);
     long now = System.currentTimeMillis();
+    boolean rated = RoomSql.canScorePair(connection, owner.character(), guest.character(), false, now);
+    int ownerDelta = rated ? raw.ownerRatingDelta() : 0;
+    int guestDelta = rated ? raw.guestRatingDelta() : 0;
     int winnerGold = store.cappedGold(raw.winnerId(), raw.winnerRewardGold(), now);
     int loserGold = store.cappedGold(raw.loserId(), raw.loserRewardGold(), now);
     BattleOutcome settled = new BattleOutcome(raw.winnerId(), raw.loserId(), raw.seedHex(),
-        raw.rounds(), raw.ownerPower(), raw.guestPower(), raw.ownerRatingDelta(),
-        raw.guestRatingDelta(), winnerGold, loserGold);
-    int battleId = store.persistOutcome(room, owner, guest, settled, now, true);
+        raw.rounds(), raw.ownerPower(), raw.guestPower(), ownerDelta,
+        guestDelta, winnerGold, loserGold);
+    int battleId = store.persistOutcome(room, owner, guest, settled, now, true, rated);
+    store.updateRoomState(room.number(), RoomSql.PHASE_LOBBY, 1);
     RoomSql.Seat rival = member.owner() ? guest : owner;
     reset(room, member);
+    store.savePendingReceipt(rival.character(), battleId, room.number(), rival.owner(), now);
     store.update("DELETE FROM p14_auto_card WHERE character_id=?", rival.character());
     store.state(rival.character(), PENDING_PREFIX + battleId);
-    store.upsertPendingReceipt(rival.character(), battleId, room.number(), now);
     boolean ownerWon = settled.winnerId() == owner.character();
     int wonTeamType = ownerWon ? 0 : 1;
     String winnerName = ownerWon ? owner.name() : guest.name();
@@ -191,23 +252,26 @@ public final class AutoBattleRooms {
   }
 
   private void claimPendingReceipt(RoomSql.PendingReceipt pending) throws SQLException {
+    ensureBattleSchema(connection);
     RoomSql.Receipt receipt = store.loadReceipt(pending.battleId(), pending.roomId(), actor.characterId());
     require(store.consumePendingReceipt(actor.characterId(), pending.battleId()) == 1,
         "settlement receipt already claimed");
     populateReceiptReply(receipt);
-    RoomSql.SeatSnapshot seat = RoomSql.findSeat(connection, actor.characterId());
-    if (seat != null
-        && seat.roomId() == pending.roomId()
-        && (PENDING_PREFIX + pending.battleId()).equals(seat.state())) {
-      RoomSql.Room room = store.room(seat.roomId());
-      reset(room, room.member(actor));
+    RoomSql.Room liveRoom = store.findCurrent(actor);
+    if (liveRoom != null && liveRoom.number() == pending.roomId()) {
+      RoomSql.Seat liveMember = liveRoom.member(actor);
+      if ((PENDING_PREFIX + pending.battleId()).equals(liveMember.state())) {
+        reset(liveRoom, liveMember);
+      }
     }
   }
 
   private void claimLegacySeatReceipt(RoomSql.Room room, RoomSql.Seat member) throws SQLException {
+    ensureBattleSchema(connection);
     int battleId = parsePendingBattleId(member.state());
     RoomSql.Receipt receipt = store.loadReceipt(battleId, room.number(), actor.characterId());
     populateReceiptReply(receipt);
+    store.deletePendingReceipt(actor.characterId());
     reset(room, member);
   }
 
@@ -314,6 +378,9 @@ public final class AutoBattleRooms {
           opponent.characterId());
       RoomSql.projectSession(conn, opponent.characterId(), meta.stageId(), "ROOM_OPEN", now);
     }
+    if (RoomSql.hasRoomColumn(conn, "phase") && RoomSql.hasRoomColumn(conn, "round_no")) {
+      RoomSql.execUpdate(conn, "UPDATE p14_auto_room SET phase='LOBBY',round_no=1 WHERE id=?", self.roomId());
+    }
     return List.of(characterId);
   }
 
@@ -332,30 +399,20 @@ public final class AutoBattleRooms {
     ensureBattleSchema(conn);
     int ownerId = meta.ownerId();
     int guestId = ownerId == winnerId ? loserId : winnerId;
-    int ownerRating = loadRating(conn, ownerId);
-    int guestRating = loadRating(conn, guestId);
     boolean ownerWins = winnerId == ownerId;
-    double expectedOwner = 1.0 / (1.0 + Math.pow(10.0, (guestRating - ownerRating) / 400.0));
-    int ownerDelta = (int) Math.round(ELO_K * ((ownerWins ? 1.0 : 0.0) - expectedOwner));
-    int guestDelta = -ownerDelta;
-    String logSql =
-        "INSERT INTO p14_auto_battle_log(room_id,stage_id,owner_id,guest_id,winner_id,loser_id,"
-            + "seed_hex,rounds,owner_power,guest_power,owner_rating_delta,guest_rating_delta,"
-            + "winner_reward_gold,loser_reward_gold,settled_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
-    RoomSql.execUpdate(conn, logSql, roomId, meta.stageId(), ownerId, guestId, winnerId, loserId,
-        "FORFEIT_DISCONNECT", 0, 0, 0, ownerDelta, guestDelta, 0, 0, now);
-    upsertRatingDirect(conn, ownerId, ownerDelta, ownerWins, now);
-    upsertRatingDirect(conn, guestId, guestDelta, !ownerWins, now);
+    boolean rated = RoomSql.canScorePair(conn, ownerId, guestId, true, now);
+    int ownerDelta = rated ? computeOwnerEloDelta(conn, ownerId, guestId, ownerWins) : 0;
+    BattleOutcome forfeit = new BattleOutcome(winnerId, loserId, "FORFEIT_DISCONNECT", 0, 0, 0,
+        ownerDelta, -ownerDelta, 0, 0);
+    RoomSql.recordForfeitOutcome(conn, roomId, meta.stageId(), ownerId, guestId, forfeit, now, rated);
   }
 
-  private static void upsertRatingDirect(
-      Connection conn, int characterId, int delta, boolean won, long now) throws SQLException {
-    String sql =
-        "INSERT INTO p14_auto_rating(character_id,rating,wins,losses,updated_at) VALUES(?,?,?,?,?)"
-            + " ON CONFLICT(character_id) DO UPDATE SET rating=max(0,rating+excluded.rating-?),"
-            + "wins=wins+excluded.wins,losses=losses+excluded.losses,updated_at=excluded.updated_at";
-    int next = Math.max(0, BASE_RATING + delta);
-    RoomSql.execUpdate(conn, sql, characterId, next, won ? 1 : 0, won ? 0 : 1, now, BASE_RATING);
+  private static int computeOwnerEloDelta(
+      Connection conn, int ownerId, int guestId, boolean ownerWins) throws SQLException {
+    int ownerRating = loadRating(conn, ownerId);
+    int guestRating = loadRating(conn, guestId);
+    double expectedOwner = 1.0 / (1.0 + Math.pow(10.0, (guestRating - ownerRating) / 400.0));
+    return (int) Math.round(ELO_K * ((ownerWins ? 1.0 : 0.0) - expectedOwner));
   }
 
   public static void ensureBattleSchema(Connection conn) throws SQLException {
@@ -405,7 +462,7 @@ public final class AutoBattleRooms {
     RoomSql.Seat member = room.member(actor);
     require(room.seats().size() == 2, "missing opponent");
     if (value) {
-      require("WAITING".equals(member.state()) || isPendingState(member.state()),
+      require("WAITING".equals(member.state()) && !store.hasPendingReceipt(member.character()),
           "state already changed");
       store.state(member.character(), "READY");
       store.project(member.character(), room.stage(), "READY");
@@ -414,6 +471,7 @@ public final class AutoBattleRooms {
     require("READY".equals(member.state()), "cannot unready now");
     RoomSql.Seat opponent = member.owner() ? room.guest() : room.seats().getFirst();
     require(!isCombatLocked(opponent.state()), "opponent already locked");
+    store.updateRoomState(room.number(), RoomSql.PHASE_LOBBY, 1);
     for (RoomSql.Seat seat : room.seats()) {
       if (!isPendingState(seat.state())) {
         reset(room, seat);
@@ -424,14 +482,21 @@ public final class AutoBattleRooms {
   private void leave(SocialBody body, boolean kick) throws SQLException {
     String requested = kick ? body.id() : null;
     body.done();
+    if (!kick && store.purgeDeletedOwnerRoomForCharacter(actor.characterId())) {
+      fields.put("Result", 0);
+      return;
+    }
     RoomSql.Room room = store.current(actor);
     RoomSql.Seat member = room.member(actor);
     boolean locked = room.seats().size() == 2
         && (isCombatLocked(room.seats().getFirst().state()) || isCombatLocked(room.guest().state()));
     if (kick) {
-      require(member.owner() && room.guest().name().equals(requested),
+      RoomSql.Seat guest = room.guest();
+      require(member.owner() && guest.name().equals(requested),
           "not the room owner or wrong target");
       require(!locked, "cannot kick after cards locked");
+      require(!isPendingState(guest.state()) && !store.hasPendingReceipt(guest.character()),
+          "cannot kick with pending settlement receipt");
     }
     if (!kick && locked) {
       settleForfeit(room, member);
@@ -446,6 +511,7 @@ public final class AutoBattleRooms {
     int guest = room.guest().character();
     store.change("DELETE FROM p14_auto_seat WHERE character_id=? AND room_id=?", guest, room.number());
     store.project(guest, room.stage(), "LEFT");
+    store.updateRoomState(room.number(), RoomSql.PHASE_LOBBY, 1);
     RoomSql.Seat owner = room.seats().getFirst();
     if (!isPendingState(owner.state())) {
       reset(room, owner);
@@ -457,15 +523,14 @@ public final class AutoBattleRooms {
     RoomSql.Seat owner = room.seats().getFirst();
     RoomSql.Seat guest = room.guest();
     boolean ownerWins = !leaver.owner();
-    int ownerRating = loadRating(connection, owner.character());
-    int guestRating = loadRating(connection, guest.character());
-    double expectedOwner = 1.0 / (1.0 + Math.pow(10.0, (guestRating - ownerRating) / 400.0));
-    int ownerDelta = (int) Math.round(ELO_K * ((ownerWins ? 1.0 : 0.0) - expectedOwner));
+    long now = System.currentTimeMillis();
+    boolean rated = RoomSql.canScorePair(connection, owner.character(), guest.character(), true, now);
+    int ownerDelta = rated ? computeOwnerEloDelta(connection, owner.character(), guest.character(), ownerWins) : 0;
     int winnerId = ownerWins ? owner.character() : guest.character();
     int loserId = ownerWins ? guest.character() : owner.character();
     BattleOutcome forfeit = new BattleOutcome(winnerId, loserId, "forfeit", 0, 0, 0,
         ownerDelta, -ownerDelta, 0, 0);
-    store.persistOutcome(room, owner, guest, forfeit, System.currentTimeMillis(), false);
+    store.persistOutcome(room, owner, guest, forfeit, now, false, rated);
   }
 
   private void reset(RoomSql.Room room, RoomSql.Seat seat) throws SQLException {
@@ -490,9 +555,13 @@ public final class AutoBattleRooms {
   }
 
   private void requireNoPendingReceipt() throws SQLException {
-    RoomSql.Room room = store.current(actor);
+    requireNoPendingReceipt(store.current(actor));
+  }
+
+  private void requireNoPendingReceipt(RoomSql.Room room) throws SQLException {
     for (RoomSql.Seat seat : room.seats()) {
-      require(!isPendingState(seat.state()), "settlement receipt pending");
+      require(!isPendingState(seat.state()) && !store.hasPendingReceipt(seat.character()),
+          "settlement receipt pending");
     }
   }
 

@@ -6,15 +6,37 @@
 
 package org.jfzr.protocol;
 
+import java.util.HashSet;
+import java.util.Set;
+
 final class StageSettlementState {
-  record Snapshot(int bossSerial, boolean bossDead, boolean done, boolean pending, long epoch) {
+  record Snapshot(
+      int bossSerial,
+      Set<Integer> bossSerials,
+      Set<Integer> deadBossSerials,
+      boolean done,
+      boolean pending,
+      long epoch) {
+    Snapshot {
+      bossSerials = Set.copyOf(bossSerials);
+      deadBossSerials = Set.copyOf(deadBossSerials);
+    }
+
+    boolean bossDead() {
+      return !bossSerials.isEmpty() && deadBossSerials.containsAll(bossSerials);
+    }
+
+    boolean isBoss(int serial) {
+      return serial != 0 && bossSerials.contains(serial);
+    }
+
     boolean limitsCombat() {
-      return bossDead || done || pending;
+      return bossDead() || done || pending;
     }
   }
 
   private final Runnable writer;
-  private volatile Snapshot latest = new Snapshot(0, false, false, false, 0);
+  private volatile Snapshot latest = new Snapshot(0, Set.of(), Set.of(), false, false, 0);
 
   StageSettlementState(Runnable writer) {
     this.writer = writer;
@@ -30,24 +52,57 @@ final class StageSettlementState {
 
   void boss(int serial) {
     requireWriter();
+    if (serial == 0) {
+      return;
+    }
     var before = latest;
-    latest = new Snapshot(serial, before.bossDead(), before.done(), before.pending(), before.epoch());
+    if (before.bossSerials().contains(serial)) {
+      return;
+    }
+    var nextBosses = new HashSet<>(before.bossSerials());
+    nextBosses.add(serial);
+    var nextDead = new HashSet<>(before.deadBossSerials());
+    nextDead.remove(serial);
+    latest = new Snapshot(serial, nextBosses, nextDead, before.done(), before.pending(), before.epoch());
   }
 
   boolean markDead(int serial) {
     requireWriter();
     var before = latest;
-    if (serial == 0 || before.bossSerial() != serial) {
+    if (serial == 0 || !before.bossSerials().contains(serial) || before.deadBossSerials().contains(serial)) {
       return false;
     }
-    latest = new Snapshot(serial, true, before.done(), before.pending(), before.epoch());
-    return true;
+    var nextDead = new HashSet<>(before.deadBossSerials());
+    nextDead.add(serial);
+    int nextBossSerial = nextAliveBoss(before.bossSerial(), serial, before.bossSerials(), nextDead);
+    var next = new Snapshot(
+        nextBossSerial, before.bossSerials(), nextDead, before.done(), before.pending(), before.epoch());
+    latest = next;
+    return !before.bossDead() && next.bossDead();
+  }
+
+  private static int nextAliveBoss(
+      int currentBossSerial, int killedSerial, Set<Integer> bossSerials, Set<Integer> deadBossSerials) {
+    if (deadBossSerials.containsAll(bossSerials)) {
+      return killedSerial;
+    }
+    if (currentBossSerial != 0 && bossSerials.contains(currentBossSerial)
+        && !deadBossSerials.contains(currentBossSerial)) {
+      return currentBossSerial;
+    }
+    for (int candidate : bossSerials) {
+      if (!deadBossSerials.contains(candidate)) {
+        return candidate;
+      }
+    }
+    return killedSerial;
   }
 
   void publish() {
     requireWriter();
     var before = latest;
-    latest = new Snapshot(before.bossSerial(), before.bossDead(), true, true, before.epoch());
+    latest = new Snapshot(
+        before.bossSerial(), before.bossSerials(), before.deadBossSerials(), true, true, before.epoch());
   }
 
   long reserve(long epoch) {
@@ -57,7 +112,8 @@ final class StageSettlementState {
       return -1;
     }
     long claim = before.epoch() + 1;
-    latest = new Snapshot(before.bossSerial(), before.bossDead(), before.done(), false, claim);
+    latest = new Snapshot(
+        before.bossSerial(), before.bossSerials(), before.deadBossSerials(), before.done(), false, claim);
     return claim;
   }
 
@@ -65,12 +121,13 @@ final class StageSettlementState {
     requireWriter();
     var before = latest;
     if (claim == before.epoch() && before.done()) {
-      latest = new Snapshot(before.bossSerial(), before.bossDead(), true, true, claim);
+      latest = new Snapshot(
+          before.bossSerial(), before.bossSerials(), before.deadBossSerials(), true, true, claim);
     }
   }
 
   void reset() {
     requireWriter();
-    latest = new Snapshot(0, false, false, false, latest.epoch() + 1);
+    latest = new Snapshot(0, Set.of(), Set.of(), false, false, latest.epoch() + 1);
   }
 }
