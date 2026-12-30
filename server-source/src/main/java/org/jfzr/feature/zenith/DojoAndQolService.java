@@ -10,6 +10,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -21,6 +22,12 @@ import org.jfzr.feature.WriteTxn;
 public final class DojoAndQolService {
   public static final int MAX_PRESET_SLOTS = 8;
   public static final int MAX_CACHED_CHARACTERS = 4096;
+  public static final int MAX_STAGE_ID_LENGTH = 64;
+  public static final long MAX_RESTART_ELAPSED_NANOS = 60_000_000_000L;
+  public static final int MAX_DOJO_HITS = 100_000;
+  public static final int MAX_PRESET_NAME_LENGTH = 64;
+  public static final int MAX_PRESET_ITEMS = 64;
+  public static final int MAX_PRESET_SKILLS = 64;
 
   private static final String PRESET_TABLE = "p14_dojo_loadout_preset";
   private static final Set<String> PROTECTED_AFFIXES =
@@ -210,14 +217,28 @@ public final class DojoAndQolService {
     if (stageId == null || stageId.isBlank()) {
       throw new IllegalArgumentException("Valid stageId required");
     }
-    long elapsedUs = Math.max(1L, (System.nanoTime() - resetStartNanos) / 1_000L);
-    return new InstantRestartToken(restartSeq.getAndIncrement(), stageId.strip(), elapsedUs);
+    String normalizedStageId = stageId.strip();
+    if (normalizedStageId.length() > MAX_STAGE_ID_LENGTH) {
+      throw new IllegalArgumentException("stageId length exceeds " + MAX_STAGE_ID_LENGTH);
+    }
+    long now = System.nanoTime();
+    long elapsedNanos = now - resetStartNanos;
+    if (elapsedNanos < 0L || elapsedNanos > MAX_RESTART_ELAPSED_NANOS) {
+      throw new IllegalArgumentException("Invalid resetStartNanos window");
+    }
+    long elapsedUs = Math.max(1L, elapsedNanos / 1_000L);
+    return new InstantRestartToken(restartSeq.getAndIncrement(), normalizedStageId, elapsedUs);
   }
 
   public DojoTelemetry aggregateDojo(
       List<Long> hitDamages, int superArmorBreaks, double durationSec) {
-    if (hitDamages == null || !Double.isFinite(durationSec) || durationSec < 0.0) {
-      throw new IllegalArgumentException("Valid hitDamages and non-negative finite durationSec required");
+    if (hitDamages == null
+        || hitDamages.size() > MAX_DOJO_HITS
+        || superArmorBreaks < 0
+        || !Double.isFinite(durationSec)
+        || durationSec <= 0.0) {
+      throw new IllegalArgumentException(
+          "Valid bounded hitDamages, non-negative superArmorBreaks, and positive finite durationSec required");
     }
     long total = 0L;
     int hitCount = 0;
@@ -233,8 +254,7 @@ public final class DojoAndQolService {
       }
     }
     double safeSec = Math.max(0.05, durationSec);
-    return new DojoTelemetry(
-        total, hitCount, Math.max(0, superArmorBreaks), safeSec, total / safeSec);
+    return new DojoTelemetry(total, hitCount, superArmorBreaks, safeSec, total / safeSec);
   }
 
   private void cachePreset(long characterId, LoadoutPreset preset) {
@@ -254,17 +274,47 @@ public final class DojoAndQolService {
         || name == null || name.isBlank() || items == null || skills == null) {
       throw new IllegalArgumentException("Valid characterId, preset slot 0..7, name, items, skills required");
     }
-    rejectNullElements(items, "items");
-    rejectNullElements(skills, "skills");
-    return new LoadoutPreset(slotIndex, name.strip(), List.copyOf(items), List.copyOf(skills));
+    String normalizedName = name.strip();
+    if (normalizedName.length() > MAX_PRESET_NAME_LENGTH) {
+      throw new IllegalArgumentException("Preset name length exceeds " + MAX_PRESET_NAME_LENGTH);
+    }
+    List<Long> validatedItems = validatePositiveUniqueLongs(items, MAX_PRESET_ITEMS, "items");
+    List<Integer> validatedSkills = validatePositiveUniqueInts(skills, MAX_PRESET_SKILLS, "skills");
+    return new LoadoutPreset(slotIndex, normalizedName, validatedItems, validatedSkills);
   }
 
-  private static void rejectNullElements(List<?> values, String fieldName) {
-    for (Object value : values) {
-      if (value == null) {
-        throw new IllegalArgumentException("Null element not allowed in " + fieldName);
+  private static List<Long> validatePositiveUniqueLongs(
+      List<Long> values, int maxSize, String fieldName) {
+    if (values.size() > maxSize) {
+      throw new IllegalArgumentException(fieldName + " count exceeds " + maxSize);
+    }
+    Set<Long> seen = new HashSet<>(values.size());
+    for (Long value : values) {
+      if (value == null || value <= 0L) {
+        throw new IllegalArgumentException("Positive non-null element required in " + fieldName);
+      }
+      if (!seen.add(value)) {
+        throw new IllegalArgumentException("Duplicate element not allowed in " + fieldName);
       }
     }
+    return List.copyOf(values);
+  }
+
+  private static List<Integer> validatePositiveUniqueInts(
+      List<Integer> values, int maxSize, String fieldName) {
+    if (values.size() > maxSize) {
+      throw new IllegalArgumentException(fieldName + " count exceeds " + maxSize);
+    }
+    Set<Integer> seen = new HashSet<>(values.size());
+    for (Integer value : values) {
+      if (value == null || value <= 0) {
+        throw new IllegalArgumentException("Positive non-null element required in " + fieldName);
+      }
+      if (!seen.add(value)) {
+        throw new IllegalArgumentException("Duplicate element not allowed in " + fieldName);
+      }
+    }
+    return List.copyOf(values);
   }
 
   private static void requireConnection(Connection conn) {
