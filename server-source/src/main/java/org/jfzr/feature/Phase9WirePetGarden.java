@@ -54,6 +54,14 @@ final class Phase9WirePetGarden {
     }
   }
 
+  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
+    return one(
+            connection,
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?",
+            tableName)
+        == 1;
+  }
+
   private static long resolvePetSerial(Connection connection, long owner, String petId)
       throws SQLException {
     int petTab = resolvePetTab(connection);
@@ -65,29 +73,56 @@ final class Phase9WirePetGarden {
             owner,
             petId,
             petTab);
-    if (serial != 0 || petTab == LEGACY_PET_TAB) {
-      return serial;
+    if (serial == 0 && petTab != LEGACY_PET_TAB) {
+      serial =
+          one(
+              connection,
+              "SELECT coalesce(max(item_serial),0) FROM character_inventory"
+                  + " WHERE character_id=? AND item_id=? AND tab=?",
+              owner,
+              petId,
+              LEGACY_PET_TAB);
     }
-    return one(
-        connection,
-        "SELECT coalesce(max(item_serial),0) FROM character_inventory"
-            + " WHERE character_id=? AND item_id=? AND tab=?",
-        owner,
-        petId,
-        LEGACY_PET_TAB);
+    if (serial == 0 && tableExists(connection, "p19_pet_instance")) {
+      serial =
+          one(
+              connection,
+              "SELECT coalesce(max(pet_serial),0) FROM p19_pet_instance"
+                  + " WHERE character_id=? AND pet_id=? AND summoned=0",
+              owner,
+              petId);
+    }
+    return serial;
   }
 
   private static String pickAvailablePet(Connection connection, long owner) throws SQLException {
-    return Phase9Expansion.text(
-        connection,
-        "SELECT c.collection_id FROM p4_account_collection c"
-            + " WHERE c.category='PET'"
-            + " AND c.account_id=(SELECT account_id FROM game_character WHERE id=?)"
-            + " AND NOT EXISTS("
-            + "SELECT 1 FROM p9_explore_pet_binding b WHERE b.owner=? AND b.pet_id=c.collection_id)"
-            + " ORDER BY c.collection_id LIMIT 1",
-        owner,
-        owner);
+    StringBuilder sql =
+        new StringBuilder(
+            "SELECT c.collection_id FROM p4_account_collection c"
+                + " WHERE c.category='PET'"
+                + " AND c.account_id=(SELECT account_id FROM game_character WHERE id=?)"
+                + " AND NOT EXISTS("
+                + "SELECT 1 FROM p9_explore_pet_binding b"
+                + " WHERE b.owner=? AND b.pet_id=c.collection_id)");
+    List<Object> params = new ArrayList<>();
+    params.add(owner);
+    params.add(owner);
+    if (tableExists(connection, "p19_pet_instance")) {
+      sql.append(
+          " AND NOT EXISTS("
+              + "SELECT 1 FROM p19_pet_instance p"
+              + " WHERE p.character_id=? AND p.pet_id=c.collection_id AND p.summoned=1)");
+      params.add(owner);
+    }
+    if (tableExists(connection, "p19_servant_ride_state")) {
+      sql.append(
+          " AND NOT EXISTS("
+              + "SELECT 1 FROM p19_servant_ride_state r"
+              + " WHERE r.character_id=? AND r.servant_id=c.collection_id AND r.riding=1)");
+      params.add(owner);
+    }
+    sql.append(" ORDER BY c.collection_id LIMIT 1");
+    return Phase9Expansion.text(connection, sql.toString(), params.toArray());
   }
 
   private static Binding readBinding(Connection connection, long owner, int slot)
