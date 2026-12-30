@@ -35,6 +35,9 @@ public final class TcpEventLoopOwnershipRegression {
       checkReadIdleAndHeartbeatLoopback();
       checkSlowDripLoopback();
       checkUnauthenticatedControlFramesLoopback();
+      checkWorldStatusQuotaIsolationLoopback();
+      checkWorldStatusInboundBlockedLoopback();
+      checkWorldStatusMaxLifetimeLoopback();
       return;
     }
     boolean boss = args[0].equals("boss");
@@ -162,20 +165,20 @@ public final class TcpEventLoopOwnershipRegression {
   private static void checkReadIdleAndHeartbeatLoopback() throws Exception {
     var sessions = new SessionManager();
     var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
-    var handler = new CountingHandler(Stage.WORLD_STATUS);
+    var handler = new CountingHandler(Stage.GAME, "player1");
     var quota = new ConnectionQuota(10, 10);
     try (var service =
         new TcpService(
             "127.0.0.1",
             0,
-            Stage.WORLD_STATUS,
+            Stage.GAME,
             handler,
             null,
             null,
             null,
             quota,
             300L,
-            () -> new ConnectionHandler(sessions, codec, null, Stage.WORLD_STATUS, handler))) {
+            () -> new ConnectionHandler(sessions, codec, null, Stage.GAME, handler))) {
       service.start();
       int port = service.port();
       verifyIdleDisconnects(port, sessions, quota);
@@ -365,6 +368,202 @@ public final class TcpEventLoopOwnershipRegression {
     System.out.println("LOOPBACK probe2_unauth_hb_and_fcaa_closed=true sessions=0 quota=0");
   }
 
+  private static void checkWorldStatusQuotaIsolationLoopback() throws Exception {
+    var wsSessions = new SessionManager();
+    var gwSessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var wsHandler = new CountingHandler(Stage.WORLD_STATUS);
+    var gwHandler = new CountingHandler(Stage.GATEWAY);
+    var quota = new ConnectionQuota(2, 2, 2, 2);
+    try (var wsService =
+            new TcpService(
+                "127.0.0.1",
+                0,
+                Stage.WORLD_STATUS,
+                wsHandler,
+                null,
+                null,
+                null,
+                quota,
+                TimeUnit.SECONDS.toMillis(10),
+                TimeUnit.SECONDS.toMillis(10),
+                () -> new ConnectionHandler(wsSessions, codec, null, Stage.WORLD_STATUS, wsHandler));
+        var gwService =
+            new TcpService(
+                "127.0.0.1",
+                0,
+                Stage.GATEWAY,
+                gwHandler,
+                null,
+                null,
+                null,
+                quota,
+                TimeUnit.SECONDS.toMillis(10),
+                0L,
+                () -> new ConnectionHandler(gwSessions, codec, null, Stage.GATEWAY, gwHandler))) {
+      wsService.start();
+      gwService.start();
+      int wsPort = wsService.port();
+      int gwPort = gwService.port();
+      try (var ws1 = connect(wsPort);
+          var ws2 = connect(wsPort)) {
+        await(
+            () ->
+                wsSessions.size() == 2
+                    && wsHandler.connects.get() == 2
+                    && quota.activeForStage(Stage.WORLD_STATUS) == 2,
+            "WORLD_STATUS stage quota saturated");
+        try (var wsRejected = connect(wsPort)) {
+          wsRejected.setSoTimeout(2000);
+          require(
+              wsRejected.getInputStream().read() == -1,
+              "over-stage-quota WORLD_STATUS connection was not closed");
+        }
+        require(wsHandler.connects.get() == 2, "rejected WORLD_STATUS connection reached onConnect");
+
+        try (var gw1 = connect(gwPort);
+            var gw2 = connect(gwPort)) {
+          await(
+              () ->
+                  gwSessions.size() == 2
+                      && gwHandler.connects.get() == 2
+                      && quota.activeForStage(Stage.GATEWAY) == 2
+                      && quota.activeGlobal() == 4,
+              "GATEWAY accepted while WORLD_STATUS saturated");
+        }
+      }
+      await(
+          () ->
+              wsSessions.size() == 0
+                  && gwSessions.size() == 0
+                  && quota.activeGlobal() == 0
+                  && quota.activeForIp("127.0.0.1") == 0,
+          "all isolated stage quota permits released");
+      System.out.println("LOOPBACK world_status_quota_isolated=true gw_rejected=false released=0");
+    }
+  }
+
+  private static void checkWorldStatusInboundBlockedLoopback() throws Exception {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var handler = new CountingHandler(Stage.WORLD_STATUS);
+    var quota = new ConnectionQuota(10, 10, 10, 10);
+    byte[] hb = FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, FrameCodec.OP_HEARTBEAT, new byte[0]);
+    byte[] fcaa = FrameCodec.packetBuffer(FrameCodec.HASH_ADDITIONAL, 0x0001, new byte[4]);
+    byte[] maxPlain = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, 0x6101, new byte[65_529 - 6]);
+    require(maxPlain.length == 65_529, "unexpected max plaintext frame size: " + maxPlain.length);
+    try (var service =
+        new TcpService(
+            "127.0.0.1",
+            0,
+            Stage.WORLD_STATUS,
+            handler,
+            null,
+            null,
+            null,
+            quota,
+            TimeUnit.SECONDS.toMillis(10),
+            TimeUnit.SECONDS.toMillis(10),
+            () -> new ConnectionHandler(sessions, codec, null, Stage.WORLD_STATUS, handler))) {
+      service.start();
+      int port = service.port();
+      for (byte[] frame : new byte[][] {hb, fcaa, maxPlain}) {
+        try (var sock = connect(port)) {
+          await(() -> sessions.size() == 1 && quota.activeGlobal() == 1, "WORLD_STATUS inbound probe connected");
+          sock.setSoTimeout(2000);
+          OutputStream out = sock.getOutputStream();
+          out.write(frame);
+          out.flush();
+          require(
+              sock.getInputStream().read() == -1,
+              "WORLD_STATUS did not close immediately on inbound frame len=" + frame.length);
+        }
+        await(
+            () -> sessions.size() == 0 && quota.activeGlobal() == 0,
+            "WORLD_STATUS inbound probe released");
+      }
+      require(handler.packets.get() == 0, "WORLD_STATUS dispatched unexpected packets: " + handler.packets.get());
+      System.out.println("LOOPBACK world_status_inbound_blocked=true packets=0 sessions=0 quota=0");
+    }
+  }
+
+  private static void checkWorldStatusMaxLifetimeLoopback() throws Exception {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var handler = new CountingHandler(Stage.WORLD_STATUS);
+    var quota = new ConnectionQuota(10, 10, 10, 10);
+    try (var service =
+        new TcpService(
+            "127.0.0.1",
+            0,
+            Stage.WORLD_STATUS,
+            handler,
+            null,
+            null,
+            null,
+            quota,
+            TimeUnit.SECONDS.toMillis(10),
+            200L,
+            () -> new ConnectionHandler(sessions, codec, null, Stage.WORLD_STATUS, handler))) {
+      service.start();
+      int port = service.port();
+      try (var silent = connect(port)) {
+        silent.setSoTimeout(2000);
+        require(silent.getInputStream().read() == -1, "WORLD_STATUS silent socket did not close at maxLifetime");
+      }
+      await(() -> sessions.size() == 0 && quota.activeGlobal() == 0, "WORLD_STATUS silent released");
+
+      byte[] header = new byte[6];
+      header[0] = (byte) 0xFF;
+      header[1] = (byte) 0xFF;
+      header[2] = (byte) (FrameCodec.HASH_NETSTREAM & 0xFF);
+      header[3] = (byte) ((FrameCodec.HASH_NETSTREAM >>> 8) & 0xFF);
+      header[4] = 0x34;
+      header[5] = 0x12;
+      boolean closedByServer = false;
+      try (var drip = connect(port)) {
+        await(() -> sessions.size() == 1 && quota.activeGlobal() == 1, "WORLD_STATUS half-packet connected");
+        drip.setSoTimeout(50);
+        OutputStream out = drip.getOutputStream();
+        InputStream in = drip.getInputStream();
+        out.write(header);
+        out.flush();
+        for (int i = 0; i < 20; i++) {
+          Thread.sleep(40);
+          try {
+            out.write(0x01);
+            out.flush();
+          } catch (java.io.IOException closed) {
+            closedByServer = true;
+            break;
+          }
+          try {
+            if (in.read() == -1) {
+              closedByServer = true;
+              break;
+            }
+          } catch (java.net.SocketTimeoutException ignored) {
+            // Wait for maxLifetime close.
+          } catch (java.io.IOException closed) {
+            closedByServer = true;
+            break;
+          }
+        }
+        if (!closedByServer) {
+          drip.setSoTimeout(1000);
+          try {
+            closedByServer = in.read() == -1;
+          } catch (java.io.IOException closed) {
+            closedByServer = true;
+          }
+        }
+      }
+      require(closedByServer, "WORLD_STATUS half-packet socket did not close at maxLifetime");
+      await(() -> sessions.size() == 0 && quota.activeGlobal() == 0, "WORLD_STATUS half-packet released");
+      System.out.println("LOOPBACK world_status_max_lifetime_closed=true sessions=0 quota=0");
+    }
+  }
+
   private static Socket connect(int port) throws Exception {
     var socket = new Socket();
     socket.connect(new InetSocketAddress("127.0.0.1", port), 2000);
@@ -391,10 +590,17 @@ public final class TcpEventLoopOwnershipRegression {
 
   private static final class CountingHandler implements StageHandler.DisconnectObserver {
     private final Stage stage;
+    private final String autoAccount;
     private final AtomicInteger connects = new AtomicInteger();
+    private final AtomicInteger packets = new AtomicInteger();
 
     private CountingHandler(Stage stage) {
+      this(stage, "");
+    }
+
+    private CountingHandler(Stage stage, String autoAccount) {
       this.stage = stage;
+      this.autoAccount = autoAccount == null ? "" : autoAccount;
     }
 
     @Override
@@ -404,11 +610,16 @@ public final class TcpEventLoopOwnershipRegression {
 
     @Override
     public void onConnect(Session session) {
+      if (!autoAccount.isEmpty()) {
+        session.account(autoAccount);
+      }
       connects.incrementAndGet();
     }
 
     @Override
-    public void onPacket(Session session, Packet packet) {}
+    public void onPacket(Session session, Packet packet) {
+      packets.incrementAndGet();
+    }
 
     @Override
     public void onDisconnect(Session session) {}

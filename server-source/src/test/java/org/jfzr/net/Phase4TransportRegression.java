@@ -574,12 +574,15 @@ public final class Phase4TransportRegression {
     var wsConn = new ConnectionHandler(wsSessions, wsCodec, null, Stage.WORLD_STATUS, wsProbe, wsNow::get);
     var wsPipe = openFrozen(15, wsNow, wsConn);
     try {
-      for (int i = 0; i < 3; i++) {
-        advance(wsPipe, wsNow, 10);
-        wsPipe.writeInbound(Unpooled.wrappedBuffer(hb));
-        require(wsPipe.isActive() && wsSessions.size() == 1, "WORLD_STATUS heartbeat closed at step " + i);
-      }
-      System.out.println("probe2_unauth_heartbeat_blocked=true world_status_hb_kept=true");
+      ByteBuf wsHb = Unpooled.wrappedBuffer(hb);
+      wsPipe.writeInbound(wsHb);
+      wsPipe.runPendingTasks();
+      require(wsHb.refCnt() == 0, "WORLD_STATUS heartbeat ByteBuf leaked");
+      require(!wsPipe.isActive(), "WORLD_STATUS heartbeat must close immediately");
+      require(
+          wsSessions.size() == 0 && wsConn.accCapacity() == 0 && wsProbe.packets.get() == 0,
+          "WORLD_STATUS heartbeat close leaked state");
+      System.out.println("probe2_unauth_heartbeat_blocked=true world_status_hb_closed=true");
     } finally {
       wsPipe.finishAndReleaseAll();
     }
@@ -741,7 +744,7 @@ public final class Phase4TransportRegression {
         new StageHandler() {
           @Override
           public Stage stage() {
-            return Stage.WORLD_STATUS;
+            return Stage.GATEWAY;
           }
 
           @Override
@@ -753,26 +756,27 @@ public final class Phase4TransportRegression {
           }
         };
     var inbound =
-        new ConnectionHandler(sessions, codec, opcodes, Stage.WORLD_STATUS, handler, now::get);
+        new ConnectionHandler(sessions, codec, opcodes, Stage.GATEWAY, handler, now::get);
     var channel = new EmbeddedChannel(inbound);
     try {
-      ByteBuf firstBatch = coalescedFrames(16, 8);
+      int limit = InboundRateLimiter.DEFAULT_MAX_PPS_GATEWAY;
+      ByteBuf firstBatch = coalescedFrames(limit, 8);
       channel.writeInbound(firstBatch);
       require(firstBatch.refCnt() == 0, "first batch ByteBuf leaked");
-      require(dispatches.get() == 16 && channel.isActive(), "16 fps within WORLD_STATUS limit failed");
+      require(dispatches.get() == limit && channel.isActive(), "32 fps within GATEWAY limit failed");
 
       now.addAndGet(TimeUnit.SECONDS.toNanos(1));
-      ByteBuf secondBatch = coalescedFrames(16, 8);
+      ByteBuf secondBatch = coalescedFrames(limit, 8);
       channel.writeInbound(secondBatch);
       require(secondBatch.refCnt() == 0, "second batch ByteBuf leaked");
-      require(dispatches.get() == 32 && channel.isActive(), "window reset after 1s failed");
+      require(dispatches.get() == limit * 2 && channel.isActive(), "window reset after 1s failed");
 
       now.addAndGet(TimeUnit.MILLISECONDS.toNanos(500));
       ByteBuf overflow = coalescedFrames(1, 8);
       channel.writeInbound(overflow);
       channel.runPendingTasks();
       require(overflow.refCnt() == 0, "overflow ByteBuf leaked");
-      require(dispatches.get() == 32, "17th frame in 1s window should not be dispatched");
+      require(dispatches.get() == limit * 2, "33rd frame in 1s window should not be dispatched");
       require(!channel.isActive(), "PPS overflow did not close channel");
       require(sessions.size() == 0 && inbound.bufferedBytes() == 0, "PPS overflow leaked state");
     } finally {
@@ -1041,22 +1045,97 @@ public final class Phase4TransportRegression {
     var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 256);
     var opcodes = OpcodeRegistry.load();
     var now = new AtomicLong(-500_000_000_000L);
-    var probe = new CountingStageHandler(Stage.WORLD_STATUS);
+    var probe = new CountingStageHandler(Stage.GATEWAY);
     var inbound =
-        new ConnectionHandler(sessions, codec, opcodes, Stage.WORLD_STATUS, probe, now::get);
+        new ConnectionHandler(sessions, codec, opcodes, Stage.GATEWAY, probe, now::get);
     var channel = new EmbeddedChannel(inbound);
     try {
-      ByteBuf burst = coalescedFrames(17, 8);
+      int gwLimit = InboundRateLimiter.DEFAULT_MAX_PPS_GATEWAY;
+      ByteBuf burst = coalescedFrames(gwLimit + 1, 8);
       channel.writeInbound(burst);
       channel.runPendingTasks();
       require(burst.refCnt() == 0, "negative-clock burst ByteBuf leaked");
-      require(probe.packets.get() == 16, "expected 16 frames before burst reject, got " + probe.packets.get());
+      require(
+          probe.packets.get() == gwLimit,
+          "expected " + gwLimit + " frames before burst reject, got " + probe.packets.get());
       require(!channel.isActive(), "negative-clock same-second burst did not close channel");
       require(sessions.size() == 0 && inbound.bufferedBytes() == 0, "negative-clock burst leaked state");
     } finally {
       channel.finishAndReleaseAll();
     }
     System.out.println("negative_clock_burst_rejected=true");
+  }
+
+  private static void worldStatusQuotaStageIsolationAndMaxLifetime() {
+    var quota = new ConnectionQuota(2, 1, 2, 1);
+    var ws1 = quota.tryAcquire("10.0.0.1", Stage.WORLD_STATUS);
+    var ws2 = quota.tryAcquire("10.0.0.1", Stage.WORLD_STATUS);
+    var ws3 = quota.tryAcquire("10.0.0.2", Stage.WORLD_STATUS);
+    var ws4 = quota.tryAcquire("10.0.0.3", Stage.WORLD_STATUS);
+    require(ws1.allowed() && !ws2.allowed() && "stage_per_ip_limit".equals(ws2.reason()), "WS per-IP limit failed");
+    require(ws3.allowed() && !ws4.allowed() && "stage_global_limit".equals(ws4.reason()), "WS global limit failed");
+
+    // Core stages remain unaffected even from the same IP when WORLD_STATUS is full.
+    var gw1 = quota.tryAcquire("10.0.0.1", Stage.GATEWAY);
+    var game1 = quota.tryAcquire("10.0.0.2", Stage.GAME);
+    require(gw1.allowed() && game1.allowed(), "core stages were starved by WORLD_STATUS quota");
+    require(quota.activeGlobal() == 4 && quota.activeForStage(Stage.WORLD_STATUS) == 2, "stage count mismatch");
+    ws1.permit().release();
+    ws1.permit().release();
+    ws3.permit().release();
+    gw1.permit().release();
+    game1.permit().release();
+    require(
+        quota.activeGlobal() == 0
+            && quota.activeForStage(Stage.WORLD_STATUS) == 0
+            && quota.activeForIp("10.0.0.1") == 0,
+        "isolated stage permits drifted after release");
+
+    // ReadIdleHandler maxLifetimeNanos cannot be extended by recordReadProgress().
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var probe = new CountingStageHandler(Stage.GAME, "player1");
+    var now = new AtomicLong();
+    var conn = new ConnectionHandler(sessions, codec, null, Stage.GAME, probe, now::get);
+    var pipe = new EmbeddedChannel();
+    pipe.freezeTime();
+    pipe.pipeline()
+        .addLast(
+            "readIdle",
+            new ReadIdleHandler(
+                TimeUnit.SECONDS.toNanos(45), TimeUnit.SECONDS.toNanos(5), now::get));
+    pipe.pipeline().addLast("connection", conn);
+    pipe.pipeline().fireChannelActive();
+    try {
+      byte[] hb = FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, FrameCodec.OP_HEARTBEAT, new byte[0]);
+      advance(pipe, now, 3);
+      pipe.writeInbound(Unpooled.wrappedBuffer(hb));
+      require(pipe.isActive(), "maxLifetime closed prematurely at 3s");
+      advance(pipe, now, 2);
+      pipe.runPendingTasks();
+      require(!pipe.isActive() && sessions.size() == 0, "maxLifetime did not close at 5s despite read progress");
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+
+    // WORLD_STATUS immediately rejects 65,529B plaintext frame without dispatching onPacket().
+    var wsSessions = new SessionManager();
+    var wsProbe = new CountingStageHandler(Stage.WORLD_STATUS);
+    var wsConn = new ConnectionHandler(wsSessions, codec, null, Stage.WORLD_STATUS, wsProbe, now::get);
+    var wsPipe = new EmbeddedChannel(wsConn);
+    try {
+      byte[] bigPlain = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, 0x6101, new byte[65_529 - 6]);
+      ByteBuf buf = Unpooled.wrappedBuffer(bigPlain);
+      wsPipe.writeInbound(buf);
+      wsPipe.runPendingTasks();
+      require(buf.refCnt() == 0, "WORLD_STATUS large frame ByteBuf leaked");
+      require(!wsPipe.isActive(), "WORLD_STATUS did not close on 65,529B plaintext frame");
+      require(wsProbe.packets.get() == 0 && wsSessions.size() == 0 && wsConn.accCapacity() == 0,
+          "WORLD_STATUS large frame dispatched or leaked state");
+    } finally {
+      wsPipe.finishAndReleaseAll();
+    }
+    System.out.println("world_status_isolation_and_max_lifetime_unit=ok");
   }
 
   public static void main(String[] args) throws Exception {
@@ -1085,5 +1164,6 @@ public final class Phase4TransportRegression {
     unauthenticatedHeartbeatDoesNotKeepAlive();
     additionalHeaderDisconnectsUnauthAndSuppressesAuthKeepalive();
     connectionQuotaLimitsAndIdempotency();
+    worldStatusQuotaStageIsolationAndMaxLifetime();
   }
 }

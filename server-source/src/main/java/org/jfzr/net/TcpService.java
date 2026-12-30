@@ -35,6 +35,7 @@ public final class TcpService implements AutoCloseable {
   private final GameContext ctx;
   private final ConnectionQuota quota;
   private final long readerIdleMillis;
+  private final long maxLifetimeMillis;
   private final Supplier<ConnectionHandler> handlerFactory;
   private EventLoopGroup boss;
   private EventLoopGroup worker;
@@ -84,6 +85,32 @@ public final class TcpService implements AutoCloseable {
       ConnectionQuota inputQuota,
       long inputReaderIdleMillis,
       Supplier<ConnectionHandler> inputHandlerFactory) {
+    this(
+        inputBindAddress,
+        inputPort,
+        inputStage,
+        inputHandler,
+        inputCtx,
+        sharedBoss,
+        sharedWorker,
+        inputQuota,
+        inputReaderIdleMillis,
+        -1L,
+        inputHandlerFactory);
+  }
+
+  TcpService(
+      String inputBindAddress,
+      int inputPort,
+      Stage inputStage,
+      StageHandler inputHandler,
+      GameContext inputCtx,
+      EventLoopGroup sharedBoss,
+      EventLoopGroup sharedWorker,
+      ConnectionQuota inputQuota,
+      long inputReaderIdleMillis,
+      long inputMaxLifetimeMillis,
+      Supplier<ConnectionHandler> inputHandlerFactory) {
     this.bindAddress = inputBindAddress;
     this.port = inputPort;
     this.boundPort = inputPort;
@@ -92,6 +119,7 @@ public final class TcpService implements AutoCloseable {
     this.ctx = inputCtx;
     this.quota = inputQuota == null ? ConnectionQuota.shared() : inputQuota;
     this.readerIdleMillis = inputReaderIdleMillis;
+    this.maxLifetimeMillis = inputMaxLifetimeMillis;
     this.handlerFactory = inputHandlerFactory;
     this.boss = sharedBoss;
     this.worker = sharedWorker;
@@ -133,7 +161,7 @@ public final class TcpService implements AutoCloseable {
   }
 
   private void initializeClientChannel(SocketChannel socket) {
-    ConnectionQuota.AcquireResult acquired = quota.tryAcquire(socket);
+    ConnectionQuota.AcquireResult acquired = quota.tryAcquire(socket, stage);
     if (!acquired.allowed()) {
       log.warn(
           "[{}] 拒绝超额连接 remote={} reason={} global={}/{} perIp={}/{}",
@@ -155,8 +183,12 @@ public final class TcpService implements AutoCloseable {
     socket.pipeline().addLast("quotaRelease", new QuotaReleaseHandler(permit));
     long idleMs =
         readerIdleMillis >= 0L ? readerIdleMillis : ReadIdleHandler.defaultTimeoutMillis(stage);
-    if (idleMs > 0L) {
-      socket.pipeline().addLast("readIdle", new ReadIdleHandler(idleMs));
+    long maxLifeMs =
+        maxLifetimeMillis >= 0L
+            ? maxLifetimeMillis
+            : ReadIdleHandler.defaultMaxLifetimeMillis(stage);
+    if (idleMs > 0L || maxLifeMs > 0L) {
+      socket.pipeline().addLast("readIdle", new ReadIdleHandler(idleMs, maxLifeMs));
     }
     ConnectionHandler connectionHandler =
         handlerFactory != null ? handlerFactory.get() : new ConnectionHandler(ctx, stage, handler);

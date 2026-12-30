@@ -262,6 +262,10 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private boolean deliverFrame(byte[] frameBytes, int frameLength) {
     FrameCodec.Decoded decoded = this.frameCodec.tryDecode(frameBytes, frameLength);
     Packet outerPacket = decoded.frame();
+    if (this.stage == Stage.WORLD_STATUS) {
+      String opHex = outerPacket == null ? "unknown" : outerPacket.opcodeHex();
+      return this.rejectWorldStatusInbound(opHex, frameLength);
+    }
     if (outerPacket == null) {
       return false;
     }
@@ -274,6 +278,14 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     }
     this.dispatchDecoded(frameBytes, outerPacket);
     return this.isDispatchOpen();
+  }
+
+  private boolean rejectWorldStatusInbound(String opHex, int frameLength) {
+    log.warn(
+        "[{}] WORLD_STATUS 拒绝非预期上行帧 op={} len={} —— 立即断开连接",
+        new Object[] {this.session, opHex, frameLength});
+    this.c_close("WORLD_STATUS非法上行帧");
+    return false;
   }
 
   private boolean isUnauthenticatedAccountStage() {

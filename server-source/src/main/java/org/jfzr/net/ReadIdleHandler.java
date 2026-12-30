@@ -15,25 +15,41 @@ import org.jfzr.session.Stage;
 final class ReadIdleHandler extends ChannelInboundHandlerAdapter {
   static final String PROP_READER_IDLE_SEC = "jfzr.net.readerIdleSec";
   static final String PROP_WORLD_STATUS_READER_IDLE_SEC = "jfzr.net.worldStatusReaderIdleSec";
+  static final String PROP_WORLD_STATUS_MAX_LIFETIME_SEC = "jfzr.net.worldStatusMaxLifetimeSec";
   static final int DEFAULT_READER_IDLE_SEC = 45;
   static final int DEFAULT_WORLD_STATUS_READER_IDLE_SEC = 15;
+  static final int DEFAULT_WORLD_STATUS_MAX_LIFETIME_SEC = 5;
 
   enum ReadIdleEvent {
     READER_IDLE
   }
 
   private final long readerIdleNanos;
+  private final long maxLifetimeNanos;
   private final LongSupplier clock;
+  private long connectedAtNanos;
   private long lastReadNanos;
   private ScheduledFuture<?> timeoutFuture;
   private boolean destroyed;
 
   ReadIdleHandler(long readerIdleMillis) {
-    this(TimeUnit.MILLISECONDS.toNanos(Math.max(0L, readerIdleMillis)), System::nanoTime);
+    this(readerIdleMillis, 0L);
+  }
+
+  ReadIdleHandler(long readerIdleMillis, long maxLifetimeMillis) {
+    this(
+        TimeUnit.MILLISECONDS.toNanos(Math.max(0L, readerIdleMillis)),
+        TimeUnit.MILLISECONDS.toNanos(Math.max(0L, maxLifetimeMillis)),
+        System::nanoTime);
   }
 
   ReadIdleHandler(long readerIdleNanos, LongSupplier clock) {
+    this(readerIdleNanos, 0L, clock);
+  }
+
+  ReadIdleHandler(long readerIdleNanos, long maxLifetimeNanos, LongSupplier clock) {
     this.readerIdleNanos = Math.max(0L, readerIdleNanos);
+    this.maxLifetimeNanos = Math.max(0L, maxLifetimeNanos);
     this.clock = clock;
   }
 
@@ -42,6 +58,19 @@ final class ReadIdleHandler extends ChannelInboundHandlerAdapter {
         stage == Stage.WORLD_STATUS
             ? Integer.getInteger(PROP_WORLD_STATUS_READER_IDLE_SEC, DEFAULT_WORLD_STATUS_READER_IDLE_SEC)
             : Integer.getInteger(PROP_READER_IDLE_SEC, DEFAULT_READER_IDLE_SEC);
+    if (seconds <= 0) {
+      return 0L;
+    }
+    return TimeUnit.SECONDS.toMillis(seconds);
+  }
+
+  static long defaultMaxLifetimeMillis(Stage stage) {
+    if (stage != Stage.WORLD_STATUS) {
+      return 0L;
+    }
+    int seconds =
+        Integer.getInteger(
+            PROP_WORLD_STATUS_MAX_LIFETIME_SEC, DEFAULT_WORLD_STATUS_MAX_LIFETIME_SEC);
     if (seconds <= 0) {
       return 0L;
     }
@@ -97,11 +126,26 @@ final class ReadIdleHandler extends ChannelInboundHandlerAdapter {
   }
 
   private void initialize(ChannelHandlerContext ctx) {
-    if (this.readerIdleNanos <= 0L || this.timeoutFuture != null || this.destroyed) {
+    if ((this.readerIdleNanos <= 0L && this.maxLifetimeNanos <= 0L)
+        || this.timeoutFuture != null
+        || this.destroyed) {
       return;
     }
-    this.lastReadNanos = this.clock.getAsLong();
-    scheduleCheck(ctx, this.readerIdleNanos);
+    long now = this.clock.getAsLong();
+    this.connectedAtNanos = now;
+    this.lastReadNanos = now;
+    scheduleCheck(ctx, nextDelayNanos(now));
+  }
+
+  private long nextDelayNanos(long now) {
+    long delay = Long.MAX_VALUE;
+    if (this.readerIdleNanos > 0L) {
+      delay = Math.min(delay, this.readerIdleNanos - (now - this.lastReadNanos));
+    }
+    if (this.maxLifetimeNanos > 0L) {
+      delay = Math.min(delay, this.maxLifetimeNanos - (now - this.connectedAtNanos));
+    }
+    return delay;
   }
 
   private void scheduleCheck(ChannelHandlerContext ctx, long delayNanos) {
@@ -116,10 +160,11 @@ final class ReadIdleHandler extends ChannelInboundHandlerAdapter {
     if (this.destroyed || !ctx.channel().isOpen()) {
       return;
     }
-    long elapsed = this.clock.getAsLong() - this.lastReadNanos;
-    long remaining = this.readerIdleNanos - elapsed;
+    long now = this.clock.getAsLong();
+    long remaining = nextDelayNanos(now);
     if (remaining <= 0L) {
-      scheduleCheck(ctx, this.readerIdleNanos);
+      long reschedule = this.readerIdleNanos > 0L ? this.readerIdleNanos : this.maxLifetimeNanos;
+      scheduleCheck(ctx, reschedule);
       ctx.fireUserEventTriggered(ReadIdleEvent.READER_IDLE);
       return;
     }
