@@ -15,18 +15,26 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.feature.PetAndServantLifecycleService.ActivePetProjection;
 import org.jfzr.feature.PetAndServantLifecycleService.EvolveRule;
 import org.jfzr.feature.PetAndServantLifecycleService.LifecycleException;
 import org.jfzr.feature.PetAndServantLifecycleService.LifecycleRules;
+import org.jfzr.feature.PetAndServantLifecycleService.MaterialCost;
 import org.jfzr.feature.PetAndServantLifecycleService.MountStatus;
 import org.jfzr.feature.PetAndServantLifecycleService.PetInstance;
+import org.jfzr.feature.PetAndServantLifecycleService.PetStatBonusSummary;
 import org.jfzr.feature.PetAndServantLifecycleService.Reason;
 import org.jfzr.feature.PetAndServantLifecycleService.ServantRideState;
+import org.jfzr.feature.PetAndServantLifecycleService.StatBonusRule;
 import org.jfzr.protocol.OpcodeHash;
 
 public final class PetAndServantLifecycleRegression {
@@ -73,11 +81,295 @@ public final class PetAndServantLifecycleRegression {
     Path dbFile = Files.createTempFile("p19-pet-servant-lifecycle-", ".db");
     try {
       runAll(dbFile);
+      verifyLegacyElevenColumnUpgrade();
+      verifyInTxDomainOperationsAndProjection();
     } finally {
       Files.deleteIfExists(dbFile);
       Files.deleteIfExists(Path.of(dbFile + "-wal"));
       Files.deleteIfExists(Path.of(dbFile + "-shm"));
     }
+  }
+
+  private static void verifyLegacyElevenColumnUpgrade() throws Exception {
+    Path legacyDbFile = Files.createTempFile("p19-pet-legacy-11col-", ".db");
+    try (Database db = new Database(legacyDbFile.toString(), SoloBalance.VANILLA)) {
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            """
+            CREATE TABLE p19_pet_instance (
+              pet_serial INTEGER PRIMARY KEY,
+              character_id INTEGER NOT NULL,
+              pet_id TEXT NOT NULL,
+              level INTEGER NOT NULL,
+              exp INTEGER NOT NULL,
+              satiety INTEGER NOT NULL,
+              max_satiety INTEGER NOT NULL,
+              evolve_stage INTEGER NOT NULL,
+              summoned INTEGER NOT NULL DEFAULT 0,
+              shape_id TEXT NOT NULL DEFAULT '',
+              updated_at INTEGER NOT NULL
+            )
+            """);
+        st.execute(
+            """
+            INSERT INTO p19_pet_instance (
+              pet_serial, character_id, pet_id, level, exp, satiety, max_satiety,
+              evolve_stage, summoned, shape_id, updated_at
+            ) VALUES (800001, 1001, 'Pet_Legacy_Wolf', 3, 45, 80, 100, 1, 1, 'Shape_Legacy', 1700000000)
+            """);
+      }
+
+      // Idempotent ensureSchemaInTx called twice inside explicit transaction
+      try (Connection conn = db.open();
+          WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
+        PetAndServantLifecycleService.ensureSchemaInTx(conn);
+        PetAndServantLifecycleService.ensureSchemaInTx(conn);
+        tx.commit();
+      }
+
+      Set<String> columns = new HashSet<>();
+      try (Connection conn = db.open();
+          PreparedStatement ps =
+              conn.prepareStatement("SELECT name FROM pragma_table_info('p19_pet_instance')");
+          ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          columns.add(rs.getString(1));
+        }
+      }
+      require(columns.contains("base_shape_id"), "legacy upgrade added base_shape_id");
+      require(columns.contains("talent_data"), "legacy upgrade added talent_data");
+      require(columns.contains("status_percentage"), "legacy upgrade added status_percentage");
+
+      PetAndServantLifecycleService service = new PetAndServantLifecycleService(db);
+      PetInstance legacy = service.getPet(CHAR_A, 800001L).orElseThrow();
+      require("Pet_Legacy_Wolf".equals(legacy.petId()), "legacy petId preserved");
+      require(legacy.level() == 3 && legacy.exp() == 45L, "legacy level/exp preserved");
+      require(legacy.evolveStage() == 1 && legacy.summoned(), "legacy stage/summoned preserved");
+      require("Shape_Legacy".equals(legacy.shapeId()), "legacy shapeId preserved");
+      require("".equals(legacy.baseShapeId()), "legacy default base_shape_id");
+      require("".equals(legacy.talentData()), "legacy default talent_data");
+      require(legacy.statusPercentage() == 100, "legacy default status_percentage");
+    } finally {
+      Files.deleteIfExists(legacyDbFile);
+      Files.deleteIfExists(Path.of(legacyDbFile + "-wal"));
+      Files.deleteIfExists(Path.of(legacyDbFile + "-shm"));
+    }
+  }
+
+  private static void verifyInTxDomainOperationsAndProjection() throws Exception {
+    Path txDbFile = Files.createTempFile("p19-pet-intx-projection-", ".db");
+    MutableClock clock = new MutableClock(1_765_000_000L);
+    LifecycleRules customRules =
+        new LifecycleRules(
+            5,
+            List.of(100L, 200L, 300L, 400L),
+            100,
+            60,
+            2,
+            Map.of(1, new EvolveRule(1, 2, EVOLVE_MAT_1, 1)),
+            new MaterialCost("Pet_Talent_Scroll", 1),
+            new MaterialCost("Pet_Shape_Stone", 1),
+            new MaterialCost("Pet_Restore_Stone", 1),
+            new MaterialCost("Pet_Reroll_Stone", 1),
+            80,
+            120,
+            100,
+            new StatBonusRule(20, 100, 10, 50, 80, 300));
+    try {
+      try (Database db = new Database(txDbFile.toString(), SoloBalance.VANILLA)) {
+        bootstrapSupportingTables(db);
+        PetAndServantLifecycleService service =
+            new PetAndServantLifecycleService(db, customRules, clock, (c, cid, sid, s) -> false);
+
+        // Read-only projection on fresh DB (before schema exists) returns empty without writing
+        require(service.getActivePetProjection(CHAR_A).isEmpty(), "empty projection before schema");
+
+        PetAndServantLifecycleService.ensureSchema(db);
+        P12WaveStateDao waveDao = new P12WaveStateDao(db);
+
+        // 1. Embed *InTx inside P12WaveStateDao.runAtomic and commit atomically
+        insertInventoryStack(db, CHAR_A, 10, FOOD_ITEM_ID, 4);
+        insertInventoryStack(db, CHAR_A, 11, "Pet_Shape_Stone", 2);
+        insertInventoryStack(db, CHAR_A, 12, "Pet_Restore_Stone", 1);
+        insertInventoryStack(db, CHAR_A, 13, "Pet_Talent_Scroll", 2);
+        insertInventoryStack(db, CHAR_A, 14, "Pet_Reroll_Stone", 2);
+        insertInventoryStack(db, CHAR_A, 15, EVOLVE_MAT_1, 1);
+
+        PetInstance committed =
+            waveDao.runAtomic(
+                true,
+                conn -> {
+                  service.hatchOrAdoptPetInTx(
+                      conn, CHAR_A, 910001L, "Pet_Source", 50, 100, "Shape_Src", "Atk_S,Crit_A", 100);
+                  service.hatchOrAdoptPetInTx(
+                      conn, CHAR_A, 910002L, "Pet_Target", 50, 100, "Shape_Base", "Def_B", 100);
+                  service.feedPetInTx(conn, CHAR_A, 910002L, FOOD_ITEM_ID, 1, 30, 120L);
+                  service.evolvePetInTx(conn, CHAR_A, 910002L);
+                  return service.setSummonedInTx(conn, CHAR_A, 910002L, true);
+                });
+        require(committed.level() == 2 && committed.exp() == 20L, "runAtomic feed committed");
+        require(committed.evolveStage() == 1, "runAtomic evolve committed");
+        require(committed.summoned(), "runAtomic summon committed");
+        require(countInventoryItem(db, CHAR_A, FOOD_ITEM_ID) == 3, "food deducted in runAtomic");
+        require(countInventoryItem(db, CHAR_A, EVOLVE_MAT_1) == 0, "evolve mat deducted in runAtomic");
+
+        // 2. External transaction rollback reverts both inventory and p19_pet_instance
+        boolean rolledBack = false;
+        try {
+          waveDao.runAtomic(
+              true,
+              conn -> {
+                service.feedPetInTx(conn, CHAR_A, 910002L, FOOD_ITEM_ID, 2, 20, 200L);
+                service.changePetShapeInTx(conn, CHAR_A, 910002L, "Shape_Temp_Rollback");
+                throw new BusinessRejectionException("simulated_outer_tx_abort");
+              });
+        } catch (BusinessRejectionException expected) {
+          rolledBack = true;
+        }
+        require(rolledBack, "outer runAtomic threw BusinessRejectionException");
+        require(countInventoryItem(db, CHAR_A, FOOD_ITEM_ID) == 3, "food restored after outer rollback");
+        require(
+            countInventoryItem(db, CHAR_A, "Pet_Shape_Stone") == 2,
+            "shape stone restored after outer rollback");
+        PetInstance afterOuterRollback = service.getPet(CHAR_A, 910002L).orElseThrow();
+        require(afterOuterRollback.level() == 2, "level unchanged after outer rollback");
+        require("Shape_Base".equals(afterOuterRollback.shapeId()), "shape unchanged after outer rollback");
+
+        // 3. Talent transfer validations & atomic update
+        expectFailure(
+            () -> service.transferPetTalent(CHAR_A, 910001L, 910001L, 0),
+            Reason.INVALID_ARGUMENT,
+            "same-pet talent transfer rejected");
+        expectFailure(
+            () -> service.transferPetTalent(CHAR_A, 910001L, 910002L, -1),
+            Reason.INVALID_ARGUMENT,
+            "negative talent index rejected");
+        expectFailure(
+            () -> service.transferPetTalent(CHAR_B, 910001L, 910002L, 0),
+            Reason.PET_NOT_FOUND,
+            "unowned talent transfer rejected");
+        expectFailure(
+            () -> service.transferPetTalent(CHAR_A, 910001L, 910002L, 5),
+            Reason.INVALID_TALENT_SLOT,
+            "out-of-bounds source talent slot rejected");
+
+        // Expedition mutex on talent transfer
+        bindPetToExpedition(db, CHAR_A, 0, 910001L);
+        expectFailure(
+            () -> service.transferPetTalent(CHAR_A, 910001L, 910002L, 0),
+            Reason.PET_ON_EXPEDITION,
+            "expedition source pet cannot transfer talent");
+        try (Connection conn = db.open();
+            Statement st = conn.createStatement()) {
+          st.execute("DELETE FROM p9_explore_pet_binding WHERE pet_serial = 910001");
+        }
+
+        PetInstance transferred = service.transferPetTalent(CHAR_A, 910001L, 910002L, 1, 1);
+        require("Def_B,Crit_A".equals(transferred.talentData()), "talent transferred to slot 1");
+        require(
+            countInventoryItem(db, CHAR_A, "Pet_Talent_Scroll") == 1,
+            "talent transfer scroll consumed");
+
+        // 4. Shape change & restore (and SHAPE_ALREADY_BASE rejection)
+        expectFailure(
+            () -> service.restorePetShape(CHAR_A, 910002L),
+            Reason.SHAPE_ALREADY_BASE,
+            "restoring pet already in base shape rejected");
+        expectFailure(
+            () -> service.changePetShape(CHAR_A, 910002L, "   "),
+            Reason.INVALID_ARGUMENT,
+            "blank targetShapeId rejected");
+
+        PetInstance reshaped = service.changePetShape(CHAR_A, 910002L, "Shape_Dragon_Gold");
+        require("Shape_Dragon_Gold".equals(reshaped.shapeId()), "shape changed");
+        require("Shape_Base".equals(reshaped.baseShapeId()), "base_shape_id preserved on change");
+        require(reshaped.isShapeApplied(), "isShapeApplied true after shape change");
+        require(countInventoryItem(db, CHAR_A, "Pet_Shape_Stone") == 1, "1 shape stone consumed");
+
+        PetInstance restored = service.restorePetShape(CHAR_A, 910002L);
+        require("Shape_Base".equals(restored.shapeId()), "shape restored to base_shape_id");
+        require(!restored.isShapeApplied(), "isShapeApplied false after restore");
+        require(countInventoryItem(db, CHAR_A, "Pet_Restore_Stone") == 0, "restore stone consumed");
+        expectFailure(
+            () -> service.restorePetShape(CHAR_A, 910002L),
+            Reason.SHAPE_ALREADY_BASE,
+            "second restore rejected");
+
+        // Re-apply shape so reopen projection checks isShapeApplied=true
+        service.changePetShape(CHAR_A, 910002L, "Shape_Phoenix_Red");
+
+        // 5. Status percentage reroll (deterministic + out-of-range + insufficient material)
+        expectFailure(
+            () -> service.rerollStatusPercentage(CHAR_A, 910002L, () -> 150),
+            Reason.INVALID_ARGUMENT,
+            "out-of-range status percentage rejected");
+        require(
+            countInventoryItem(db, CHAR_A, "Pet_Reroll_Stone") == 2,
+            "reroll stone untouched on invalid range");
+
+        PetInstance rerolled = service.rerollStatusPercentage(CHAR_A, 910002L, () -> 115);
+        require(rerolled.statusPercentage() == 115, "deterministic status percentage applied");
+        require(countInventoryItem(db, CHAR_A, "Pet_Reroll_Stone") == 1, "1 reroll stone consumed");
+
+        PetInstance randomRerolled = service.rerollStatusPercentage(CHAR_A, 910001L);
+        require(
+            randomRerolled.statusPercentage() >= 80 && randomRerolled.statusPercentage() <= 120,
+            "default random reroll within [80, 120]");
+        require(countInventoryItem(db, CHAR_A, "Pet_Reroll_Stone") == 0, "2nd reroll stone consumed");
+
+        expectFailure(
+            () -> service.rerollStatusPercentage(CHAR_A, 910002L, () -> 100),
+            Reason.INSUFFICIENT_ITEM,
+            "reroll without stone rejected");
+        require(
+            service.getPet(CHAR_A, 910002L).orElseThrow().statusPercentage() == 115,
+            "statusPercentage unchanged after insufficient stone rollback");
+
+        // 6. Read-only projection verification (online)
+        ActivePetProjection proj = service.getActivePetProjection(CHAR_A).orElseThrow();
+        verifyExpectedProjection(proj);
+        require(service.getActivePetProjection(CHAR_B).isEmpty(), "no active pet projection for CHAR_B");
+      }
+
+      // 7. Reopen DB from disk and verify persisted projection matches exactly
+      try (Database reopened = new Database(txDbFile.toString(), SoloBalance.VANILLA)) {
+        PetAndServantLifecycleService reloaded =
+            new PetAndServantLifecycleService(reopened, customRules);
+        ActivePetProjection recoveredProj = reloaded.getActivePetProjection(CHAR_A).orElseThrow();
+        verifyExpectedProjection(recoveredProj);
+      }
+
+      System.out.println(
+          "PetAndServantLifecycleRegression PASS (extended): legacy 11-col upgrade, runAtomic *InTx"
+              + " rollback, talent transfer, shape change/restore, status reroll, and reopen"
+              + " projection verified");
+    } finally {
+      Files.deleteIfExists(txDbFile);
+      Files.deleteIfExists(Path.of(txDbFile + "-wal"));
+      Files.deleteIfExists(Path.of(txDbFile + "-shm"));
+    }
+  }
+
+  private static void verifyExpectedProjection(ActivePetProjection proj) {
+    require(proj.petSerial() == 910002L, "projection petSerial");
+    require("Pet_Target".equals(proj.petId()), "projection petId");
+    require(proj.level() == 2 && proj.exp() == 20L, "projection level/exp");
+    require(proj.evolveStage() == 1, "projection evolveStage");
+    require("Shape_Base".equals(proj.baseShapeId()), "projection baseShapeId");
+    require("Shape_Phoenix_Red".equals(proj.shapeId()), "projection shapeId");
+    require(proj.isShapeApplied(), "projection isShapeApplied");
+    require(proj.statusPercentage() == 115, "projection statusPercentage");
+    require("Def_B,Crit_A".equals(proj.talentData()), "projection talentData");
+    // rawAtk = 2*20 + 1*100 = 140 -> 140*115/100 = 161
+    // rawDef = 2*10 + 1*50 = 70 -> 70*115/100 = 80
+    // rawHp  = 2*80 + 1*300 = 460 -> 460*115/100 = 529
+    // cp = 161*2 + 80 + 529/5 = 322 + 80 + 105 = 507
+    PetStatBonusSummary bonus = proj.statBonus();
+    require(bonus.attackBonus() == 161, "projection attackBonus");
+    require(bonus.defenseBonus() == 80, "projection defenseBonus");
+    require(bonus.maxHpBonus() == 529, "projection maxHpBonus");
+    require(bonus.combatPowerBonus() == 507, "projection combatPowerBonus");
   }
 
   private static void runAll(Path dbFile) throws Exception {
