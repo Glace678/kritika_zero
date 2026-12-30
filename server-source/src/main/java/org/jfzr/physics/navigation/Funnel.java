@@ -33,8 +33,12 @@ public final class Funnel {
     }
 
     private static Portal between(Triangle previous, Triangle next) {
+        if (previous.equals(next) || previous.edges().containsAll(next.edges())) {
+            throw new IllegalArgumentException("Corridor contains consecutive duplicate faces");
+        }
+        List<Edge> nextEdges = next.edges();
         for (Edge edge : previous.edges()) {
-            if (!next.edges().contains(edge)) {
+            if (!nextEdges.contains(edge)) {
                 continue;
             }
             int side = ExactPredicates.orient2d(edge.first(), edge.second(), previous.opposite(edge));
