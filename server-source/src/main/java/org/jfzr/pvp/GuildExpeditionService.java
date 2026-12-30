@@ -30,14 +30,26 @@ public final class GuildExpeditionService {
   public static final int OP_TOP_RANK_LIST = 0xD84B;
 
   public static final int OP_GUILD_COMP_RECORD = 0x0DE3;
+  public static final int OP_GUILD_COMP_STAGE_INFO = 0x2C44;
+  public static final int OP_GUILD_COMP_BAN_SKILL = 0x3502;
   public static final int OP_GUILD_WITHDRAW_SIEGE = 0x47C9;
+  public static final int OP_GUILD_STAGE_CLEAR_TOPS = 0x512F;
+  public static final int OP_GUILD_COMP_APPLY = 0x5FFD;
   public static final int OP_GUILD_STAGE_CLEAR_RANK = 0x7C10;
+  public static final int OP_GUILD_CONTRIB_RANK = 0xB263;
   public static final int OP_GUILD_UPDATE_AUTH = 0xCA1A;
+  public static final int OP_GUILD_COMP_MATCH_INFO = 0xCEF5;
   public static final int OP_GUILD_DISTRIBUTE_DIA = 0xDABA;
+  public static final int OP_GUILD_COMP_START_STAGE = 0xDE09;
 
   public static final Set<Integer> SUPPORTED_OPCODES = Set.of(
       OP_MY_STAGE_RECORDS, OP_MY_RANK_LIST, OP_MY_RANK_INFO,
       OP_CLEAR_INFO, OP_STAGE_TOP_RECORDS, OP_TOP_RANK_LIST);
+
+  public static final Set<Integer> ADVANCED_GUILD_OPCODES = Set.of(
+      OP_GUILD_COMP_RECORD, OP_GUILD_COMP_STAGE_INFO, OP_GUILD_COMP_BAN_SKILL,
+      OP_GUILD_COMP_APPLY, OP_GUILD_COMP_MATCH_INFO, OP_GUILD_COMP_START_STAGE,
+      OP_GUILD_STAGE_CLEAR_TOPS, OP_GUILD_STAGE_CLEAR_RANK, OP_GUILD_CONTRIB_RANK);
 
   private static final String[] SCHEMA_DDL = {
     "CREATE TABLE IF NOT EXISTS guild_expedition_run ("
@@ -76,7 +88,7 @@ public final class GuildExpeditionService {
       long bossMaxHp, long bossRemainingHp, String state, boolean settled) {}
 
   public static boolean supports(int opcode) {
-    return SUPPORTED_OPCODES.contains(opcode);
+    return SUPPORTED_OPCODES.contains(opcode) || ADVANCED_GUILD_OPCODES.contains(opcode);
   }
 
   public static void ensureSchema(Connection conn) throws SQLException {
@@ -392,8 +404,8 @@ public final class GuildExpeditionService {
       fillReadOnlyExpedition(dao, characterId, overrides);
       return;
     }
-    if (op == OP_GUILD_STAGE_CLEAR_RANK) {
-      overrides.put("Result", "SUCCESS");
+    if (ADVANCED_GUILD_OPCODES.contains(op)) {
+      GuildCompetitionService.handlePacket(dao, characterId, session, packet, overrides);
       return;
     }
     if (op == OP_GUILD_WITHDRAW_SIEGE || op == OP_GUILD_DISTRIBUTE_DIA) {
