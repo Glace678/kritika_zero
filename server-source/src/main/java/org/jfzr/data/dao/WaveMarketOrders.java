@@ -7,7 +7,6 @@ package org.jfzr.data.dao;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
-import org.jfzr.data.dao.P12WaveStateDao.CashExchangeOrderRow;
 
 final class WaveMarketOrders {
   private WaveMarketOrders() {}
@@ -61,7 +60,18 @@ final class WaveMarketOrders {
   static long insertCashExchangeOrder(
       P12WaveStateDao storage,
       int characterId, long goldAmount, float rate, String status) {
-    long safeGold = Math.max(0L, goldAmount);
+    if (characterId <= 0) {
+      throw new IllegalArgumentException("characterId must be positive");
+    }
+    if (goldAmount <= 0L) {
+      throw new IllegalArgumentException("goldAmount must be positive");
+    }
+    if (!Float.isFinite(rate) || rate <= 0f) {
+      throw new IllegalArgumentException("exchange rate must be finite and positive");
+    }
+    if (status == null || status.isBlank()) {
+      throw new IllegalArgumentException("status must not be blank");
+    }
     long nowMillis = System.currentTimeMillis();
     String insertSql =
         "INSERT INTO p12_cash_exchange_order "
@@ -73,7 +83,7 @@ final class WaveMarketOrders {
           try (PreparedStatement statement =
               connection.prepareStatement(insertSql, Statement.RETURN_GENERATED_KEYS)) {
             statement.setInt(1, characterId);
-            statement.setLong(2, safeGold);
+            statement.setLong(2, goldAmount);
             statement.setFloat(3, rate);
             statement.setString(4, status);
             statement.setLong(5, nowMillis);
@@ -88,10 +98,19 @@ final class WaveMarketOrders {
   static boolean updateCashExchangeStatus(
       P12WaveStateDao storage,
       long orderId, int characterId, String newStatus) {
+    if (orderId <= 0L || characterId <= 0) {
+      throw new IllegalArgumentException("orderId and characterId must be positive");
+    }
+    if (newStatus == null || newStatus.isBlank()) {
+      throw new IllegalArgumentException("newStatus must not be blank");
+    }
+    if ("LISTED".equals(newStatus)) {
+      return false;
+    }
     long nowMillis = System.currentTimeMillis();
     String updateSql =
         "UPDATE p12_cash_exchange_order SET status = ?, updated_at = ? "
-            + "WHERE order_id = ? AND character_id = ?";
+            + "WHERE order_id = ? AND character_id = ? AND status = 'LISTED'";
     return storage.runWrite(
         true,
         connection -> {
@@ -101,125 +120,6 @@ final class WaveMarketOrders {
             statement.setLong(3, orderId);
             statement.setInt(4, characterId);
             return statement.executeUpdate() > 0;
-          }
-        });
-  }
-
-  static int tryMatchExistingCashExchangeOrder(P12WaveStateDao storage, long orderId) {
-    long nowMillis = System.currentTimeMillis();
-    String statusSql = "SELECT status FROM p12_cash_exchange_order WHERE order_id = ?";
-    String updateSql =
-        "UPDATE p12_cash_exchange_order SET status = 'MATCHED', updated_at = ? "
-            + "WHERE order_id = ? AND status = 'LISTED'";
-    return storage.runAtomic(
-        true,
-        connection -> {
-          String status = null;
-          try (PreparedStatement query = connection.prepareStatement(statusSql)) {
-            query.setLong(1, orderId);
-            try (ResultSet rows = query.executeQuery()) {
-              if (rows.next()) {
-                status = rows.getString(1);
-              }
-            }
-          }
-          if (status == null) {
-            return 0;
-          }
-          if (!"LISTED".equals(status)) {
-            return -1;
-          }
-          try (PreparedStatement update = connection.prepareStatement(updateSql)) {
-            update.setLong(1, nowMillis);
-            update.setLong(2, orderId);
-            return update.executeUpdate() == 1 ? 1 : -1;
-          }
-        });
-  }
-
-  static CashExchangeOrderRow matchCashExchangeOrder(P12WaveStateDao storage, long orderId) {
-    long nowMillis = System.currentTimeMillis();
-    String selectSql =
-        "SELECT order_id, character_id, gold_amount, exchange_rate "
-            + "FROM p12_cash_exchange_order WHERE order_id = ? AND status = 'LISTED'";
-    String updateSql =
-        "UPDATE p12_cash_exchange_order SET status = 'MATCHED', updated_at = ? "
-            + "WHERE order_id = ? AND status = 'LISTED'";
-    return storage.runAtomic(
-        true,
-        connection -> {
-          CashExchangeOrderRow orderRow = null;
-          try (PreparedStatement query = connection.prepareStatement(selectSql)) {
-            query.setLong(1, orderId);
-            try (ResultSet rows = query.executeQuery()) {
-              if (rows.next()) {
-                orderRow =
-                    new CashExchangeOrderRow(
-                        rows.getLong(1), rows.getInt(2), rows.getLong(3), rows.getFloat(4));
-              }
-            }
-          }
-          if (orderRow == null) {
-            return null;
-          }
-          try (PreparedStatement update = connection.prepareStatement(updateSql)) {
-            update.setLong(1, nowMillis);
-            update.setLong(2, orderId);
-            return update.executeUpdate() == 1 ? orderRow : null;
-          }
-        });
-  }
-
-  static long insertBettingTicket(
-      P12WaveStateDao storage,
-      int characterId, int roundId, int optionId, long stake) {
-    if (stake <= 0L) {
-      throw new IllegalArgumentException("Betting stake must be positive");
-    }
-    long nowMillis = System.currentTimeMillis();
-    String insertSql =
-        "INSERT INTO p12_betting_ticket "
-            + "(character_id, round_id, option_id, stake, status, updated_at) "
-            + "VALUES (?, ?, ?, ?, 'PLACED', ?)";
-    return storage.runWrite(
-        true,
-        connection -> {
-          try (PreparedStatement statement =
-              connection.prepareStatement(insertSql, Statement.RETURN_GENERATED_KEYS)) {
-            statement.setInt(1, characterId);
-            statement.setInt(2, roundId);
-            statement.setInt(3, optionId);
-            statement.setLong(4, stake);
-            statement.setLong(5, nowMillis);
-            statement.executeUpdate();
-            try (ResultSet keys = statement.getGeneratedKeys()) {
-              return keys.next() ? keys.getLong(1) : 0L;
-            }
-          }
-        });
-  }
-
-  static long insertLuckyNumbers(
-      P12WaveStateDao storage,
-      int characterId, int roundId, String numbersCsv) {
-    long nowMillis = System.currentTimeMillis();
-    String insertSql =
-        "INSERT INTO p12_lucky_numbers "
-            + "(character_id, round_id, numbers_csv, status, updated_at) "
-            + "VALUES (?, ?, ?, 'PICKED', ?)";
-    return storage.runWrite(
-        true,
-        connection -> {
-          try (PreparedStatement statement =
-              connection.prepareStatement(insertSql, Statement.RETURN_GENERATED_KEYS)) {
-            statement.setInt(1, characterId);
-            statement.setInt(2, roundId);
-            statement.setString(3, numbersCsv);
-            statement.setLong(4, nowMillis);
-            statement.executeUpdate();
-            try (ResultSet keys = statement.getGeneratedKeys()) {
-              return keys.next() ? keys.getLong(1) : 0L;
-            }
           }
         });
   }
@@ -236,6 +136,7 @@ final class WaveMarketOrders {
       String itemsA,
       String itemsB,
       String state) {
+    validateTradeEscrow(tradeId, state, goldA, goldB, diaA, diaB);
     long nowMillis = System.currentTimeMillis();
     String upsertSql =
         "INSERT INTO p12_trade_escrow "
@@ -247,7 +148,8 @@ final class WaveMarketOrders {
             + "gold_a = excluded.gold_a, gold_b = excluded.gold_b, "
             + "dia_a = excluded.dia_a, dia_b = excluded.dia_b, "
             + "items_a = excluded.items_a, items_b = excluded.items_b, "
-            + "state = excluded.state, updated_at = excluded.updated_at";
+            + "state = excluded.state, updated_at = excluded.updated_at "
+            + "WHERE p12_trade_escrow.state NOT IN ('COMMITTED', 'ROLLED_BACK', 'CONSERVATION_ERROR')";
     storage.runWrite(
         true,
         connection -> {
@@ -255,10 +157,10 @@ final class WaveMarketOrders {
             statement.setString(1, tradeId);
             statement.setInt(2, initiatorId);
             statement.setInt(3, partnerId);
-            statement.setLong(4, Math.max(0L, goldA));
-            statement.setLong(5, Math.max(0L, goldB));
-            statement.setLong(6, Math.max(0L, diaA));
-            statement.setLong(7, Math.max(0L, diaB));
+            statement.setLong(4, goldA);
+            statement.setLong(5, goldB);
+            statement.setLong(6, diaA);
+            statement.setLong(7, diaB);
             statement.setString(8, itemsA);
             statement.setString(9, itemsB);
             statement.setString(10, state);
@@ -267,5 +169,18 @@ final class WaveMarketOrders {
           }
           return null;
         });
+  }
+
+  private static void validateTradeEscrow(
+      String tradeId, String state, long goldA, long goldB, long diaA, long diaB) {
+    if (tradeId == null || tradeId.isBlank()) {
+      throw new IllegalArgumentException("tradeId must not be blank");
+    }
+    if (state == null || state.isBlank()) {
+      throw new IllegalArgumentException("state must not be blank");
+    }
+    if (goldA < 0L || goldB < 0L || diaA < 0L || diaB < 0L) {
+      throw new IllegalArgumentException("trade escrow amounts must be non-negative");
+    }
   }
 }

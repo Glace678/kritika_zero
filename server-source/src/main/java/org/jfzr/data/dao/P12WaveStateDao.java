@@ -288,29 +288,6 @@ public final class P12WaveStateDao {
     return WaveMarketOrders.updateCashExchangeStatus(this, orderId, characterId, newStatus);
   }
 
-  /**
-   * Atomically transitions a LISTED exchange order to MATCHED regardless of buyer characterId.
-   *
-   * @return {@code 1} if matched, {@code -1} if the order exists but is no longer LISTED, or
-   *     {@code 0} if no row exists with {@code orderId}.
-   */
-  public int tryMatchExistingCashExchangeOrder(long orderId) {
-    return WaveMarketOrders.tryMatchExistingCashExchangeOrder(this, orderId);
-  }
-
-  /** Atomically transitions a LISTED exchange order to MATCHED regardless of buyer characterId. */
-  public CashExchangeOrderRow matchCashExchangeOrder(long orderId) {
-    return WaveMarketOrders.matchCashExchangeOrder(this, orderId);
-  }
-
-  public long insertBettingTicket(int characterId, int roundId, int optionId, long stake) {
-    return WaveMarketOrders.insertBettingTicket(this, characterId, roundId, optionId, stake);
-  }
-
-  public long insertLuckyNumbers(int characterId, int roundId, String numbersCsv) {
-    return WaveMarketOrders.insertLuckyNumbers(this, characterId, roundId, numbersCsv);
-  }
-
   public void upsertTradeEscrow(
       String tradeId,
       int initiatorId,
