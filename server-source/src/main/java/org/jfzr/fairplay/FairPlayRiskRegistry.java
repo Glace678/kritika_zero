@@ -90,12 +90,53 @@ public final class FairPlayRiskRegistry {
     }
   }
 
+  public static boolean reset(Database db, String account, long characterId) {
+    Objects.requireNonNull(db, "db");
+    Bucket bucket = existingBucket(db);
+    if (bucket == null) {
+      return false;
+    }
+    boolean removed = false;
+    synchronized (bucket) {
+      if (account != null && !account.isBlank()) {
+        removed |= bucket.entries.remove(account.trim().toLowerCase(Locale.ROOT)) != null;
+      }
+      if (characterId > 0) {
+        removed |= bucket.entries.remove("char:" + characterId) != null;
+      }
+    }
+    return removed;
+  }
+
+  static boolean resetByTarget(Database db, String targetType, String targetValue) {
+    if (db == null || targetType == null || targetValue == null) {
+      return false;
+    }
+    String type = targetType.trim().toUpperCase(Locale.ROOT);
+    String val = targetValue.trim();
+    if (val.isEmpty()) {
+      return false;
+    }
+    String key;
+    if ("ACCOUNT".equals(type)) {
+      key = val.toLowerCase(Locale.ROOT);
+    } else if ("CHARACTER".equals(type)) {
+      key = "char:" + val;
+    } else {
+      return false;
+    }
+    Bucket bucket = existingBucket(db);
+    if (bucket == null) {
+      return false;
+    }
+    synchronized (bucket) {
+      return bucket.entries.remove(key) != null;
+    }
+  }
+
   public static int size(Database db) {
     Objects.requireNonNull(db, "db");
-    Bucket bucket;
-    synchronized (TABLE) {
-      bucket = TABLE.get(db);
-    }
+    Bucket bucket = existingBucket(db);
     if (bucket == null) {
       return 0;
     }
@@ -104,7 +145,14 @@ public final class FairPlayRiskRegistry {
     }
   }
 
+  private static Bucket existingBucket(Database db) {
+    synchronized (TABLE) {
+      return TABLE.get(db);
+    }
+  }
+
   private static Bucket bucketFor(Database db) {
+    FairPlayBanStore.registerDatabase(db);
     synchronized (TABLE) {
       return TABLE.computeIfAbsent(db, unused -> new Bucket());
     }
