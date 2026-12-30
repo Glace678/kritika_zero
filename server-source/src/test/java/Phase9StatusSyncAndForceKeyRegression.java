@@ -425,6 +425,13 @@ public final class Phase9StatusSyncAndForceKeyRegression {
             "CREATE TABLE IF NOT EXISTS account_login_card(account_id INTEGER,card_id TEXT,"
                 + "count INTEGER,level INTEGER DEFAULT 0,PRIMARY KEY(account_id,card_id))",
             "CREATE TABLE IF NOT EXISTS RandomCardInfo(Id TEXT,Grade TEXT)",
+            "CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT PRIMARY KEY, value REAL)",
+            "INSERT OR REPLACE INTO stage_combat_power_setting VALUES"
+                + "('percent',100.0),('primary_step',20.0),('primary_linear',0.0005),"
+                + "('primary_step_bonus',0.03),('attack_factor',1.0),('critical_BaseProbability',1.0),"
+                + "('critical_DeltaPerValueDiff',1.0),('critical_Min',0.0),('critical_Max',6.0)",
+            "CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement(level INT PRIMARY KEY, required_rating REAL)",
+            "INSERT OR REPLACE INTO stage_combat_power_critical_requirement VALUES(60, 1800.0)",
             "INSERT INTO ClassInfo VALUES(1,1,'WARRIOR','')",
             "INSERT INTO DefaultStatusData VALUES(1,'AttackPower','Float',''),"
                 + "(2,'MaxHp','Int64',''),(3,'Resist_Fire','Float','')",
