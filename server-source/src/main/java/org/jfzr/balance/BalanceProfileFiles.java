@@ -6,10 +6,13 @@
 package org.jfzr.balance;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
@@ -22,6 +25,8 @@ import static org.jfzr.balance.SingleplayerBalanceProfile.VANILLA;
 final class BalanceProfileFiles {
   private BalanceProfileFiles() {}
 
+  static final int MAX_PROFILE_BYTES = 256 * 1024;
+  private static final String ENABLED_KEY = "singleplayer.rebalance.phase4.enabled";
   private static final Logger log = LoggerFactory.getLogger(SingleplayerBalanceProfile.class);
   private static final AtomicReference<CachedFile> HOT_CACHE = new AtomicReference<>();
 
@@ -45,9 +50,10 @@ final class BalanceProfileFiles {
         return loaded;
       }
     }
-    boolean phase4Enabled =
-        Boolean.parseBoolean(System.getProperty("singleplayer.rebalance.phase4.enabled", "true"));
-    if (!phase4Enabled) {
+    String enabledProp = System.getProperty(ENABLED_KEY);
+    if (enabledProp != null
+        && !enabledProp.isBlank()
+        && !parseStrictBoolean(enabledProp, ENABLED_KEY)) {
       return VANILLA;
     }
 
@@ -61,41 +67,65 @@ final class BalanceProfileFiles {
       return prev.profile;
     }
     try {
-      if (!Files.isRegularFile(path)) {
+      BasicFileAttributes attrs =
+          Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+      if (!attrs.isRegularFile() || attrs.isSymbolicLink()) {
+        log.warn("[balance] Ignored non-regular or symlink Phase 4 profile file {}", path);
         return prev != null && prev.path.equals(path) ? prev.profile : null;
       }
 
-      long mtime = Files.getLastModifiedTime(path).toMillis();
-      long size = Files.size(path);
+      long mtime = attrs.lastModifiedTime().toMillis();
+      long attrSize = attrs.size();
       if (prev != null
           && prev.path.equals(path)
           && prev.mtimeMillis == mtime
-          && prev.size == size) {
-        HOT_CACHE.set(new CachedFile(path, mtime, size, now, prev.profile));
+          && prev.size == attrSize) {
+        HOT_CACHE.set(new CachedFile(path, mtime, attrSize, now, prev.profile));
         return prev.profile;
       }
-      if (size > 256 * 1024) {
-        throw new IOException("Oversized profile file");
-      }
 
+      byte[] bytes = readBoundedBytes(path);
       Properties props = new Properties();
-      props.load(new StringReader(Files.readString(path, StandardCharsets.UTF_8)));
+      props.load(new StringReader(new String(bytes, StandardCharsets.UTF_8)));
       if (!"1".equals(props.getProperty("phase4.profile.version", "").trim())) {
         throw new IllegalArgumentException("Missing or unsupported phase4.profile.version=1");
       }
-      String explicit = props.getProperty("singleplayer.rebalance.phase4.enabled");
+      String explicit = props.getProperty(ENABLED_KEY);
       if (explicit == null || explicit.isBlank()) {
-        throw new IllegalArgumentException(
-            "Profile file must explicitly set singleplayer.rebalance.phase4.enabled");
+        throw new IllegalArgumentException("Profile file must explicitly set " + ENABLED_KEY);
       }
-      SingleplayerBalanceProfile parsed =
-          Boolean.parseBoolean(explicit.trim()) ? fromProperties(props, DEFAULT_PHASE4) : VANILLA;
-      HOT_CACHE.set(new CachedFile(path, mtime, size, now, parsed));
+      boolean enabled = parseStrictBoolean(explicit, ENABLED_KEY);
+      SingleplayerBalanceProfile parsed = enabled ? fromProperties(props, DEFAULT_PHASE4) : VANILLA;
+      HOT_CACHE.set(new CachedFile(path, mtime, bytes.length, now, parsed));
       return parsed;
     } catch (Exception bad) {
       log.warn("[balance] Ignored invalid Phase 4 profile file {}: {}", path, bad.getMessage());
       return prev != null && prev.path.equals(path) ? prev.profile : null;
     }
+  }
+
+  private static byte[] readBoundedBytes(Path path) throws IOException {
+    try (InputStream in = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+      byte[] bytes = in.readNBytes(MAX_PROFILE_BYTES + 1);
+      if (bytes.length > MAX_PROFILE_BYTES) {
+        throw new IOException("Oversized profile file");
+      }
+      return bytes;
+    }
+  }
+
+  static boolean parseStrictBoolean(String raw, String key) {
+    if (raw == null) {
+      throw new IllegalArgumentException("Invalid boolean for " + key + ": null");
+    }
+    String trimmed = raw.trim();
+    if ("true".equalsIgnoreCase(trimmed)) {
+      return true;
+    }
+    if ("false".equalsIgnoreCase(trimmed)) {
+      return false;
+    }
+    throw new IllegalArgumentException("Invalid boolean for " + key + ": " + raw);
   }
 
   static SingleplayerBalanceProfile fromProperties(

@@ -138,6 +138,15 @@ public final class RoleBusinessFrames {
       RoleBusinessFrames.Snapshot inputSnapshot, int byOpcodeIndex) {
     return switch (byOpcodeIndex) {
       case 8002 -> RoleAppearanceValues.m("SelectedTitles", this.panels.selectedTitleValues(inputSnapshot));
+      case 8568 ->
+          RoleAppearanceValues.m(
+              "CustomHudOffsets",
+              RoleCreatedProjection.customHudOffsets(
+                  this.ctx.database(), inputSnapshot.character().id()),
+              "Tolerances",
+              List.of(),
+              "ToleranceMaterials",
+              List.of());
       case 16947 ->
           RoleAppearanceValues.m(
               "DailyTodoAchievement",

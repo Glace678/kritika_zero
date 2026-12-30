@@ -55,10 +55,48 @@ public final class StageWaveOwnerLaneRegression {
     return serial;
   }
 
+  private static void bindAuthoredSector(Session owner) {
+    try {
+      var dir = java.nio.file.Files.createTempDirectory("wave-owner-stage-");
+      try {
+        var dbDir = dir.resolve("Common/Database");
+        java.nio.file.Files.createDirectories(dbDir.resolve("Stage"));
+        java.nio.file.Files.writeString(
+            dbDir.resolve("Stage/AuthoredStage.xml"),
+            "<allm><Stage><item type=\"Apple::Sdb::StageInfo\">"
+                + "<Id value=\"AuthoredStage\"/><StageType value=\"Normal\"/>"
+                + "<StartingSectorId value=\"Sector01\"/><StartingPosition value=\"(0,0)\"/>"
+                + "<Level value=\"1\"/><Sectors><item type=\"Apple::Sdb::Sector\">"
+                + "<Id value=\"Sector01\"/><SectorPath value=\"/Test/S1\"/>"
+                + "<SectorCenterPosition value=\"(0,0,0)\"/>"
+                + "</item></Sectors></item></Stage></allm>");
+        java.nio.file.Files.writeString(
+            dbDir.resolve("StageList.xml"),
+            "<allm><StageList><item type=\"resource\" value=\"/Database/Stage/AuthoredStage.xml\"/></StageList></allm>");
+        owner.stageRoom().waves().bind(owner, UniversalStageCatalog.load(dir), System.nanoTime());
+      } finally {
+        try (var walk = java.nio.file.Files.walk(dir)) {
+          walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+            try {
+              java.nio.file.Files.deleteIfExists(path);
+            } catch (Exception ignored) {
+            }
+          });
+        }
+      }
+    } catch (Exception failure) {
+      throw new AssertionError("Failed to bind minimal catalog", failure);
+    }
+  }
+
   private static void ownerRoute(Session owner) {
+    owner.characterId(1);
+    owner.playerSerial(PLAYER);
+    owner.dungeonRunId("wave-owner-run");
     var combat = owner.stageRoom().combat();
     owner.currentStage("AuthoredStage");
     combat.setCurrentSector(owner, "Sector01");
+    bindAuthoredSector(owner);
     var waves = owner.stageRoom().waves();
     need(waves.passage(owner, combat, "AuthoredStage", "OtherSector") == StageWaveRuntime.Passage.WRONG_SECTOR,
         "wrong sector diagnostic");

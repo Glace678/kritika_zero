@@ -21,7 +21,20 @@ public final class SoloProgressionPolicy {
       if (!currentRows.next()) {
         throw new SQLException("Missing level cap");
       }
-      return currentRows.getInt(1);
+      String raw = currentRows.getString(1);
+      if (raw == null || raw.isBlank()) {
+        throw new SQLException("Invalid level cap: " + raw);
+      }
+      int cap;
+      try {
+        cap = Integer.parseInt(raw.trim());
+      } catch (NumberFormatException ex) {
+        throw new SQLException("Invalid level cap: " + raw, ex);
+      }
+      if (cap < 1) {
+        throw new SQLException("Invalid level cap: " + raw);
+      }
+      return cap;
     }
   }
 
@@ -38,11 +51,21 @@ public final class SoloProgressionPolicy {
       int cap,
       int global,
       WorldTuning worldTuning) {
+    if (global <= 0) {
+      throw new IllegalArgumentException("Global XP multiplier must be positive");
+    }
+    if (worldTuning == null) {
+      throw new IllegalArgumentException("World tuning must not be null");
+    }
     if (nativeBase <= 0 || level < 4 || level >= cap || stage < level - 4) {
       return nativeBase;
     }
 
-    long normal = Math.max(1, needed / (long) global / worldTuning.kills(level));
+    int killsPerLevel = worldTuning.kills(level);
+    if (killsPerLevel <= 0) {
+      throw new IllegalArgumentException("Kills per level must be positive");
+    }
+    long normal = Math.max(1, needed / (long) global / killsPerLevel);
     double gap = Math.clamp((stage - level + 5) / 5.0, 0.2, 1.25);
     long floor = Math.max(1, Math.round(normal * gap));
     long ceiling = Math.max(1, needed / (long) global / 8);
@@ -62,6 +85,9 @@ public final class SoloProgressionPolicy {
 
     long needed = CharacterProgressionDao.required(connection, level);
     int cap = maxLevel(connection), launch = ExperiencePolicy.get(connection);
+    if (launch <= 0) {
+      throw new IllegalArgumentException("Global XP multiplier must be positive");
+    }
     long result = kill(base, needed, level, stage, cap, launch, tuning);
     if (level >= cap) {
       return result;
@@ -77,7 +103,9 @@ public final class SoloProgressionPolicy {
     int percent = questPercent(next.category(), tuning);
     if (percent > 0 && next.level() > 0) {
       long ref = CharacterProgressionDao.required(connection, Math.min(level, next.level()));
-      result += Math.min(needed, ref) * percent / (100L * launch);
+      long numerator = Math.multiplyExact(Math.min(needed, ref), (long) percent);
+      long denominator = Math.multiplyExact(100L, (long) launch);
+      result = Math.addExact(result, numerator / denominator);
     }
     advanceQuestCursor(connection, role, next.event());
     return result;
@@ -199,6 +227,9 @@ public final class SoloProgressionPolicy {
       }
     }
     int launch = ExperiencePolicy.get(connection);
+    if (launch <= 0) {
+      throw new IllegalArgumentException("Global XP multiplier must be positive");
+    }
     long remaining = CharacterProgressionDao.required(connection, level) - before.exp();
     if (remaining <= 0) {
       return;
@@ -206,8 +237,8 @@ public final class SoloProgressionPolicy {
 
     // First run can bridge half the remaining bar; repeated on-level clears can finish just one
     // bar.
-    long credit = first ? (remaining + 1) / 2 : remaining;
-    long base = (credit + launch - 1) / launch;
+    long credit = first ? Math.addExact(remaining, 1L) / 2L : remaining;
+    long base = Math.addExact(credit, (long) launch - 1L) / (long) launch;
     if (base > 0) {
       CharacterProgressionDao.grant(
           connection, role, "solo:clear:" + run, base, "SOLO_STAGE_BRIDGE");

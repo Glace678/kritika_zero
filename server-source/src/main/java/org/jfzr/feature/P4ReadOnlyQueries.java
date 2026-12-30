@@ -9,6 +9,7 @@ import org.jfzr.game.GameContext;
 import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.NativeStructuredCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.pvp.RankingPersistenceService;
 import org.jfzr.session.Session;
 import org.jfzr.world.zenithboss.WorldBossQueries;
 
@@ -71,7 +72,9 @@ final class P4ReadOnlyQueries {
               .matches("[A-Za-z0-9_-]{0,32}")) {
         throw new IllegalArgumentException("Invalid ranking language");
       }
-      return emptyPair(shape.response(), "TopRankersName");
+      var topRankers = RankingPersistenceService.queryWeeklyDpsTopRankerPair(context.database());
+      return stringPair(
+          shape.response(), "TopRankersName", topRankers.first(), topRankers.second());
     }
     byte[] payload = NativeRequestEnvelope.payload(packet, shape.length(), shape.length());
     if (packet.opcode() == WorldBossQueries.INFO) {
@@ -86,9 +89,12 @@ final class P4ReadOnlyQueries {
       return WorldBossQueries.reward(context, session.characterId());
     }
     if (packet.opcode() == 0x2f1a) {
-      // The pinned 0x8515 writer uses a pair<wstring,wstring>, not a vector.
+      // The pinned 0x8515 writer uses a pair<wstring,wstring>, not a vector;
+      // stays empty until tournament finalist persistence is implemented.
       return emptyPair(shape.response(), "PrevFinalPlayerIds");
     }
+    // 0xD84B -> 0xC6F4 stays absentState while native_structured_schema.xml marks
+    // Apple::GuildExpeditionRankInfo as unsupported (native writer 01824600 not exported).
     var data = NativeStructuredCodec.absentState(shape.response());
     if (packet.opcode() == 0x7c2a) {
       int guildScope = payload[0] & 255;
@@ -102,13 +108,17 @@ final class P4ReadOnlyQueries {
   }
 
   private static Packet emptyPair(int opcode, String field) {
+    return stringPair(opcode, field, "", "");
+  }
+
+  private static Packet stringPair(int opcode, String field, String first, String second) {
     return new Packet(
         opcode,
         new org.jfzr.protocol.PacketWriter()
             .fieldTag(field)
             .fieldTag("pair")
-            .bytes(org.jfzr.protocol.RoleListBuilder.wstr(""))
-            .bytes(org.jfzr.protocol.RoleListBuilder.wstr(""))
+            .bytes(org.jfzr.protocol.RoleListBuilder.wstr(first))
+            .bytes(org.jfzr.protocol.RoleListBuilder.wstr(second))
             .toByteArray());
   }
 }

@@ -6,6 +6,7 @@
 package org.jfzr.feature;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -16,6 +17,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -23,17 +25,25 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
 import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.game.GameContext;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase9Wire;
+import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.protocol.WaveSpawner;
+import org.jfzr.pvp.RaidInstanceService;
+import org.jfzr.social.community.FriendLedger;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
-import org.jfzr.protocol.RoleListBuilder;
-import org.jfzr.social.community.FriendLedger;
 
 public final class LoopG15MentorRaidOfflinePhase9Regression {
   private static int assertions;
@@ -146,6 +156,12 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
   private static void seedCharacters(Database db) throws Exception {
     db.applySchema();
     Phase9Endgame.install(db);
+    check(
+        scalar(
+                db,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_offline_settlement'")
+            == 1L,
+        "Phase9Endgame.install creates p9_offline_settlement table");
     exec(
         db,
         "INSERT INTO account(id,login,password_hash) VALUES "
@@ -210,8 +226,13 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             && scalar(db, "SELECT n FROM p9_goods WHERE owner=2 AND item='P9_Essence'") == 2L,
         "milestone essence credited once to both");
 
-    // Break and re-bind same pair -> cannot re-claim MS_50 or case variants
-    P12FriendMentorService.breakOrDeleteMentor(dao, 2, false);
+    // Break and re-bind same pair -> cooldown blocks immediate re-apply; after cooldown expires cannot re-claim MS_50
+    P12FriendMentorService.breakMentorBinding(dao, 2, b1);
+    expectRejectCode(
+        () -> P12FriendMentorService.applyMentor(dao, r1, 1, 2),
+        "mentor_unbind_cooldown_active",
+        "immediate re-apply blocked during unbind cooldown");
+    exec(db, "UPDATE p12_mentor_cooldown SET cooldown_until=0 WHERE character_id IN (1,2)");
     long b2 = P12FriendMentorService.applyMentor(dao, r1, 1, 2);
     check(P12FriendMentorService.replyMentor(dao, 1, b2, true), "re-bind same pair");
     P12FriendMentorService.recordMilestone(dao, b2, 100);
@@ -262,17 +283,14 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     check(MentorGraduation.claim(dao, b2), "graduation succeeds after restoring gold room");
     check(!MentorGraduation.claim(dao, b2), "double graduation on same binding rejected");
 
-    // Re-bind with another mentor after graduating -> cannot claim graduation again
+    // Re-bind with another mentor after graduating -> permanently blocked at applyMentor
     long r2 = P12FriendMentorService.registerMentor(dao, 8, "mentor2", 0, "Carry2", "Hi");
-    long b3 = P12FriendMentorService.applyMentor(dao, r2, 8, 2);
-    check(P12FriendMentorService.replyMentor(dao, 8, b3, true), "re-bind with mentor2");
-    P12FriendMentorService.recordMilestone(dao, b3, 100);
-    check(
-        !MentorGraduation.claim(dao, b3),
-        "graduated apprentice cannot re-claim graduation after re-binding");
-    P12FriendMentorService.breakOrDeleteMentor(dao, 2, false);
+    expectRejectCode(
+        () -> P12FriendMentorService.applyMentor(dao, r2, 8, 2),
+        "apprentice_already_graduated",
+        "graduated apprentice permanently blocked from applying to another mentor");
 
-    // 3. Level-threshold auto graduation (level >= 60 even with 0 milestone points)
+    // 3. Level-threshold auto graduation requires non-zero milestone points (level >= 60 + milestones)
     long bLevel = P12FriendMentorService.applyMentor(dao, r2, 8, 3);
     check(P12FriendMentorService.replyMentor(dao, 8, bLevel, true), "bind pupil3 to mentor2");
     check(
@@ -281,8 +299,18 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     exec(db, "UPDATE game_character SET level=60 WHERE id=3");
     long m2GoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=8");
     check(
+        !MentorGraduation.autoGraduateOnLevelUp(dao, 3, 60),
+        "level 60 with 0 milestone points does not auto-graduate");
+    check(
+        !MentorGraduation.checkAutoGraduation(dao, 3),
+        "checkAutoGraduation with 0 milestone points returns false");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=8") == m2GoldBefore,
+        "0-milestone level-60 check grants no mentor gold");
+    P12FriendMentorService.recordMilestone(dao, bLevel, P12FriendMentorService.GRADUATION_POINTS);
+    check(
         MentorGraduation.autoGraduateOnLevelUp(dao, 3, 60),
-        "level 60 triggers auto-graduation");
+        "level 60 with required milestones triggers auto-graduation");
     check(
         scalar(db, "SELECT gold FROM game_character WHERE id=8")
             == m2GoldBefore + P12FriendMentorService.GRADUATION_GOLD,
@@ -309,8 +337,8 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       long bid = P12FriendMentorService.applyMentor(dao, r1, 1, pupilId);
       check(P12FriendMentorService.replyMentor(dao, 1, bid, true), "accept pupil " + pupilId);
     }
-    // Bind 3rd active apprentice (pupil 3 is already graduated from mentor2, bind to mentor1)
-    long third = P12FriendMentorService.applyMentor(dao, r1, 1, 3);
+    // Bind 3rd active apprentice (ungraduated level-45 pupil 7)
+    long third = P12FriendMentorService.applyMentor(dao, r1, 1, 7);
     check(P12FriendMentorService.replyMentor(dao, 1, third, true), "3rd active apprentice");
     check(MentorReadModel.countActiveApprentices(dao, 1) == 3, "mentor1 active count == 3");
     check(!MentorReadModel.canBind(dao, 1, 2), "mentor1 at cap rejected by canBind");
@@ -417,6 +445,8 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     var nextWeek = SoloRaidDirector.startRun(dao, 1, "RgRd01", 3, wk2);
     check(nextWeek.currentPhase() == 1 && !nextWeek.weeklyLocked(), "next week unlocked");
     testSoloRaidKeyNormalizationAndRestart(dao, db, wk1);
+    testSoloMultiWeeklyLockXmlAndReadOnly(dao, db);
+    testSoloRaidRewardInventoryAndRollback(dao, db);
 
     // Activity ranking accumulation & consistency
     check(PartyAndRankActivity.topActivityRanks(dao, "EVENT_WINTER", 10).isEmpty(), "empty rank list");
@@ -572,6 +602,219 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         + "VALUES(6,'RgRd06','2026-W11',1740000000)");
     expectRejectCode(() -> SoloRaidDirector.failPhase(dao, 6, "RgRd06", "2026-W11"),
         "solo_raid_weekly_locked", "failPhase enforces weekly lock before IN_PROGRESS transition");
+  }
+
+  private static void testSoloMultiWeeklyLockXmlAndReadOnly(P12WaveStateDao dao, Database db)
+      throws Exception {
+    // 1. Cross-mode lock (solo -> multi)
+    String currentWeek = SoloRaidDirector.weekKey(Instant.now());
+    SoloRaidDirector.startRun(dao, 11, "RgRd01", 1, currentWeek);
+    SoloRaidDirector.advancePhase(dao, 11, "RgRd01", 1, currentWeek);
+    check(RaidInstanceService.isLockedOut(dao, 11, "RgRd01", currentWeek),
+        "solo clear locks multiplayer isLockedOut");
+    check(RaidInstanceService.isLockedOut(dao, 11, " RgRd01 ", " " + currentWeek + " "),
+        "solo clear locks multiplayer padded isLockedOut");
+    check(RaidInstanceService.createRaid(dao, 11, 11L, "SoloClearer", "Blocked", "RgRd01", 2) == 0,
+        "solo clear blocks multiplayer createRaid");
+    int openRaid = RaidInstanceService.createRaid(dao, 12, 12L, "Host12", "OpenRgRd01", "RgRd01", 2);
+    check(openRaid > 0, "fresh host can create RgRd01 raid");
+    check(!RaidInstanceService.joinRaid(dao, openRaid, 11, 11L, "SoloClearer", 1, currentWeek),
+        "solo clear blocks multiplayer joinRaid");
+
+    // 2. Cross-mode lock (multi -> solo)
+    exec(db, "INSERT OR IGNORE INTO account(id,login,password_hash) VALUES(13,'multi13','')");
+    exec(db, "INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,class_id,level,gold) "
+        + "VALUES(13,13,0,'MultiLead',1,70,0)");
+    seedSoloRaidInventoryCatalog(db);
+    String multiWeek = "2026-W20";
+    int multiRaid = RaidInstanceService.createRaid(dao, 13, 13L, "MultiLead", "RgRd02Run", "RgRd02", 1);
+    check(multiRaid > 0, "multi RgRd02 raid created");
+    check(RaidInstanceService.startRaid(dao, multiRaid, 13, multiWeek), "multi RgRd02 started");
+    check(RaidInstanceService.recordMemberDamage(dao, multiRaid, 13, 1000L), "multi RgRd02 damage");
+    RaidInstanceService.completeRaidClear(dao, multiRaid, multiWeek, 100L, 10L, "Core02");
+    check(SoloRaidDirector.isWeeklyLocked(dao, 13, "RgRd02", multiWeek),
+        "multi clear locks solo isWeeklyLocked");
+    expectRejectCode(() -> SoloRaidDirector.startRun(dao, 13, "RgRd02", 2, multiWeek),
+        "solo_raid_weekly_locked", "multi clear blocks solo startRun");
+
+    // 3. Legacy single-table compatibility
+    exec(db, "INSERT INTO raid_weekly_lockout(character_id,region_id,week_key,clear_count,"
+        + "last_raid_serial,cleared_at) VALUES(14,'RgRd03','2026-W21',1,99,1740000000000)");
+    check(SoloRaidDirector.isWeeklyLocked(dao, 14, "RgRd03", "2026-W21"),
+        "legacy raid_weekly_lockout row locks SoloRaidDirector");
+
+    Path legacyDir = Files.createTempDirectory("solo-legacy-lock-");
+    Path legacyDbPath = legacyDir.resolve("legacy.db");
+    try (Database legacyDb = new Database(legacyDbPath.toString())) {
+      P12WaveStateDao legacyDao = new P12WaveStateDao(legacyDb);
+      exec(legacyDb, "CREATE TABLE p9_solo_raid_weekly_lock ("
+          + "character_id INTEGER NOT NULL, region_id TEXT NOT NULL, week_key TEXT NOT NULL, "
+          + "cleared_at INTEGER NOT NULL, PRIMARY KEY (character_id, region_id, week_key))");
+      exec(legacyDb, "INSERT INTO p9_solo_raid_weekly_lock(character_id,region_id,week_key,cleared_at) "
+          + "VALUES(15,'RgRd04','2026-W22',1740000000)");
+      check(RaidInstanceService.isLockedOut(legacyDao, 15, "RgRd04", "2026-W22"),
+          "legacy p9_solo_raid_weekly_lock row locks RaidInstanceService without raid_weekly_lockout table");
+      check(!RaidInstanceService.isLockedOut(legacyDao, 15, "RgRd04", "2026-W23"),
+          "legacy p9_solo_raid_weekly_lock does not lock other week");
+    } finally {
+      Files.deleteIfExists(legacyDbPath);
+      Files.deleteIfExists(legacyDir);
+    }
+
+    // 4. XML authoritative region & phase validation
+    Path xmlRoot = Files.createTempDirectory("solo-raid-xml-");
+    try {
+      Path sdb = Files.createDirectories(xmlRoot.resolve("Common/Database"));
+      Files.writeString(sdb.resolve("RaidInfo_CN.xml"), """
+          <allm><RaidInfo><RegionInfos><item><key value="RgRd01"/><value><MaxMemberSize value="8"/>
+          <StepInfos>
+            <item><key value="1"/><value><ClearLimitSeconds value="600"/><StageInfos>
+              <item><key value="RgRd01_St01"/></item></StageInfos></value></item>
+            <item><key value="2"/><value><ClearLimitSeconds value="600"/><StageInfos>
+              <item><key value="RgRd01_St02"/></item></StageInfos></value></item>
+          </StepInfos></value></item></RegionInfos></RaidInfo></allm>""");
+      var xmlRun = SoloRaidDirector.startRun(dao, 16, "RgRd01", "2026-W24", xmlRoot);
+      check(xmlRun.maxPhases() == 2 && xmlRun.currentPhase() == 1,
+          "XML authoritative startRun derives maxPhases=2 from RaidInfo_CN.xml");
+      expectRejectCode(() -> SoloRaidDirector.startRun(dao, 16, "RgRd99", "2026-W24", xmlRoot),
+          "unknown_solo_raid_region", "XML startRun rejects undefined region RgRd99");
+      expectRejectCode(() -> SoloRaidDirector.startRun(dao, 16, "RgRd01", 1, "2026-W25", xmlRoot),
+          "solo_raid_phases_mismatch", "XML startRun rejects mismatched maxPhases");
+      expectReject(() -> SoloRaidDirector.regionMaxPhases(null),
+          "regionMaxPhases rejects null root");
+    } finally {
+      Files.deleteIfExists(xmlRoot.resolve("Common/Database/RaidInfo_CN.xml"));
+      Files.deleteIfExists(xmlRoot.resolve("Common/Database"));
+      Files.deleteIfExists(xmlRoot.resolve("Common"));
+      Files.deleteIfExists(xmlRoot);
+    }
+
+    // 5. FAILED restart forbids tampering with max_phases
+    SoloRaidDirector.startRun(dao, 17, "RgRd05", 3, "2026-W26");
+    SoloRaidDirector.failPhase(dao, 17, "RgRd05", "2026-W26");
+    expectRejectCode(() -> SoloRaidDirector.startRun(dao, 17, "RgRd05", 1, "2026-W26"),
+        "solo_raid_phases_mismatch", "FAILED restart rejects altered maxPhases=1");
+    check(scalar(db, "SELECT max_phases FROM p9_solo_raid_progress "
+            + "WHERE character_id=17 AND region_id='RgRd05' AND week_key='2026-W26'") == 3L,
+        "FAILED rejected restart preserves DB max_phases=3");
+    var sameRestart = SoloRaidDirector.startRun(dao, 17, "RgRd05", 3, "2026-W26");
+    check("IN_PROGRESS".equals(sameRestart.status()) && sameRestart.maxPhases() == 3
+            && sameRestart.currentPhase() == 1,
+        "FAILED restart succeeds with matching maxPhases=3");
+
+    // 6. Read-only queries have zero DDL side effects on empty DB
+    Path emptyDir = Files.createTempDirectory("solo-readonly-empty-");
+    Path emptyDbPath = emptyDir.resolve("empty.db");
+    try (Database emptyDb = new Database(emptyDbPath.toString())) {
+      P12WaveStateDao emptyDao = new P12WaveStateDao(emptyDb);
+      check(!SoloRaidDirector.isWeeklyLocked(emptyDao, 1, "RgRd01", "2026-W27"),
+          "empty DB isWeeklyLocked returns false");
+      check(SoloRaidDirector.queryRunState(emptyDao, 1, "RgRd01", "2026-W27") == null,
+          "empty DB queryRunState returns null");
+      check(scalar(emptyDb, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN "
+              + "('p9_solo_raid_progress','p9_solo_raid_weekly_lock','raid_weekly_lockout')") == 0L,
+          "read-only queries create zero raid tables on empty DB");
+    } finally {
+      Files.deleteIfExists(emptyDbPath);
+      Files.deleteIfExists(emptyDir);
+    }
+  }
+
+  private static void seedSoloRaidInventoryCatalog(Database db) throws Exception {
+    seedRedeemCatalog(db);
+    exec(db, "DELETE FROM InventoryExtendLevelInfo WHERE src_file='GeneralInfo_CN.xml'");
+    exec(db, "INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+    exec(db, "INSERT OR REPLACE INTO inventory_tab_map(tab_value,scope,code,name_cn,evidence) "
+        + "VALUES(1,'ROLE','CONSUME_TAB','消耗','')");
+    exec(db, "INSERT OR REPLACE INTO ItemInfo(row_id,Id,InventoryTab,MaxStackCount,"
+        + "MaxPossessionLimit,Grade,EquipInfo_MaxDurability) VALUES"
+        + "(900,'Core02','CONSUME_TAB',99,0,'HIGH',0),"
+        + "(901,'SoloRaidCore','CONSUME_TAB',99,0,'HIGH',0),"
+        + "(902,'SoloRaidRelic','CONSUME_TAB',1,0,'HIGH',0),"
+        + "(903,'SoloFillerItem','CONSUME_TAB',1,0,'LOW',0)");
+  }
+
+  private static long countSoloItem(Database db, long characterId, String itemId) throws Exception {
+    try (Connection conn = db.open()) {
+      return RewardInventory.count(conn, characterId, itemId);
+    }
+  }
+
+  private static void testSoloRaidRewardInventoryAndRollback(P12WaveStateDao dao, Database db)
+      throws Exception {
+    seedSoloRaidInventoryCatalog(db);
+
+    // 1. Invalid ClearReward inputs rejected
+    expectRejectCode(() -> new SoloRaidDirector.ClearReward("", 1),
+        "invalid_solo_raid_reward", "blank reward itemId rejected");
+    expectRejectCode(() -> new SoloRaidDirector.ClearReward(null, 1),
+        "invalid_solo_raid_reward", "null reward itemId rejected");
+    expectRejectCode(() -> new SoloRaidDirector.ClearReward("SoloRaidCore", 0),
+        "invalid_solo_raid_reward", "zero reward quantity rejected");
+
+    // 2. Normal 6-arg advancePhase grants all ClearReward items only on final phase clear
+    List<SoloRaidDirector.ClearReward> rewards = List.of(
+        new SoloRaidDirector.ClearReward("SoloRaidCore", 3),
+        new SoloRaidDirector.ClearReward("SoloRaidRelic", 1));
+    SoloRaidDirector.startRun(dao, 7, "RgRd01", 2, "2026-W20");
+    var mid = SoloRaidDirector.advancePhase(dao, 7, "RgRd01", 1, "2026-W20", rewards);
+    check("IN_PROGRESS".equals(mid.status()) && !mid.weeklyLocked()
+        && countSoloItem(db, 7, "SoloRaidCore") == 0L
+        && countSoloItem(db, 7, "SoloRaidRelic") == 0L,
+        "non-final phase does not grant clear rewards");
+    var cleared = SoloRaidDirector.advancePhase(dao, 7, "RgRd01", 2, "2026-W20", rewards);
+    check("CLEARED".equals(cleared.status()) && cleared.weeklyLocked()
+        && SoloRaidDirector.isWeeklyLocked(dao, 7, "RgRd01", "2026-W20")
+        && countSoloItem(db, 7, "SoloRaidCore") == 3L
+        && countSoloItem(db, 7, "SoloRaidRelic") == 1L,
+        "final phase clear persists all ClearReward items and weekly lock");
+
+    // 3. Multi-item clear where 2nd item hits RewardInventory.Full rolls back 1st item, progress, and lock
+    exec(db, "DELETE FROM character_inventory WHERE character_id=7");
+    dao.runAtomic(true, conn -> {
+      try {
+        int cap = InventoryCapacityDao.capacity(conn, 7, 1);
+        RewardInventory.give(conn, 7, "SoloFillerItem", cap - 1);
+      } catch (Exception ex) {
+        throw new IllegalStateException(ex);
+      }
+      return null;
+    });
+    SoloRaidDirector.startRun(dao, 7, "RgRd02", 2, "2026-W21");
+    SoloRaidDirector.advancePhase(dao, 7, "RgRd02", 1, "2026-W21", rewards);
+    expectRejectCode(
+        () -> SoloRaidDirector.advancePhase(dao, 7, "RgRd02", 2, "2026-W21", rewards),
+        "solo_raid_inventory_full", "2nd reward hitting full bag throws solo_raid_inventory_full");
+    var afterFull = SoloRaidDirector.queryRunState(dao, 7, "RgRd02", "2026-W21");
+    check(afterFull != null && "IN_PROGRESS".equals(afterFull.status())
+        && afterFull.currentPhase() == afterFull.maxPhases() && !afterFull.weeklyLocked(),
+        "full-bag rollback keeps IN_PROGRESS at maxPhases");
+    check(!SoloRaidDirector.isWeeklyLocked(dao, 7, "RgRd02", "2026-W21")
+        && scalar(db, "SELECT COUNT(*) FROM p9_solo_raid_weekly_lock "
+            + "WHERE character_id=7 AND region_id='RgRd02' AND week_key='2026-W21'") == 0L,
+        "full-bag rollback leaves zero weekly lock rows");
+    check(countSoloItem(db, 7, "SoloRaidCore") == 0L && countSoloItem(db, 7, "SoloRaidRelic") == 0L,
+        "full-bag rollback reverts 1st reward stack");
+
+    // Clear bag and retry -> succeeds
+    exec(db, "DELETE FROM character_inventory WHERE character_id=7 AND item_id='SoloFillerItem'");
+    var retried = SoloRaidDirector.advancePhase(dao, 7, "RgRd02", 2, "2026-W21", rewards);
+    check("CLEARED".equals(retried.status()) && retried.weeklyLocked()
+        && SoloRaidDirector.isWeeklyLocked(dao, 7, "RgRd02", "2026-W21")
+        && countSoloItem(db, 7, "SoloRaidCore") == 3L
+        && countSoloItem(db, 7, "SoloRaidRelic") == 1L,
+        "retry after freeing bag clears, locks, and grants all rewards");
+
+    // 4. Unknown itemId rolls back entire transaction without leaving weekly lock
+    SoloRaidDirector.startRun(dao, 7, "RgRd03", 1, "2026-W22");
+    expectRejectCode(
+        () -> SoloRaidDirector.advancePhase(dao, 7, "RgRd03", 1, "2026-W22",
+            List.of(new SoloRaidDirector.ClearReward("NoSuchSoloItem", 1))),
+        "invalid_solo_raid_reward", "unknown itemId rejected and rolled back");
+    var afterUnknown = SoloRaidDirector.queryRunState(dao, 7, "RgRd03", "2026-W22");
+    check(afterUnknown != null && "IN_PROGRESS".equals(afterUnknown.status())
+        && !SoloRaidDirector.isWeeklyLocked(dao, 7, "RgRd03", "2026-W22"),
+        "unknown itemId leaves IN_PROGRESS without weekly lock");
   }
 
   private static void testOfflineAndPhase9Wiring(Path dir, Database db) throws Exception {
@@ -743,6 +986,8 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     PacketWriter pw = new PacketWriter();
     Phase9MarketPayloads.write(pw, new Phase9Wire.Request(listShape, List.of()), 1, null, -5L);
     check(pw.size() > 0, "null market view and negative timestamp serialize safely");
+
+    testOnlineSessionOfflineSettlementAndLegacyGoods(dir, db);
   }
 
   private static void testOfflineZeroTimestampAndWatermarks(Path dir, Database db) throws Exception {
@@ -904,6 +1149,293 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "gold cap overflow rolls back settlement watermark write");
   }
 
+  private static ServerConfig testRouterConfig(Path dbPath, Path resourceRoot, SoloBalance solo) {
+    return new ServerConfig(
+        "127.0.0.1",
+        39138,
+        39136,
+        39135,
+        dbPath.toString(),
+        resourceRoot.toString(),
+        ServerConfig.FrameMode.FRAMED,
+        4096,
+        "test",
+        "COMFORTABLE",
+        "127.0.0.1",
+        "WARN",
+        false,
+        65389,
+        false,
+        false,
+        "13",
+        false,
+        1,
+        1,
+        1,
+        60,
+        false,
+        "",
+        solo);
+  }
+
+  private static void seedRedeemCatalog(Database db) throws Exception {
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS ItemInfo("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT, SellPrice INTEGER, PriceCategory TEXT, "
+            + "Grade TEXT, ItemLevel INTEGER, CanSellTotheShop TEXT, MaxStackCount INTEGER, "
+            + "InventoryTab TEXT DEFAULT 'MATERIAL', MaxPossessionLimit INTEGER DEFAULT 0, "
+            + "EquipInfo_MaxDurability REAL DEFAULT 100.0)");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+            + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+    exec(
+        db,
+        "INSERT INTO InventoryExtendLevelInfo VALUES(1,24,0,'GeneralInfo_CN.xml')");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+            + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0, "
+            + "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS character_inventory("
+            + "id INTEGER PRIMARY KEY, character_id INTEGER, item_row_id INTEGER, item_id TEXT, "
+            + "tab INTEGER NOT NULL DEFAULT 0, slot_key INTEGER, slot_index INTEGER, "
+            + "item_serial INTEGER, item_serial_hi INTEGER DEFAULT 0, stack_count INTEGER, "
+            + "grade TEXT, durability REAL, enhance_level INTEGER DEFAULT 0, "
+            + "equipped INTEGER NOT NULL DEFAULT 0, option_choice TEXT, expire_time TEXT, "
+            + "created_at INTEGER DEFAULT 0)");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS inventory_tab_map("
+            + "tab_value INTEGER PRIMARY KEY, scope TEXT NOT NULL, code TEXT NOT NULL, "
+            + "name_cn TEXT NOT NULL, evidence TEXT)");
+    exec(
+        db,
+        "INSERT OR IGNORE INTO inventory_tab_map VALUES "
+            + "(0,'ROLE','EQUIP','装备',''),(3,'ROLE','MATERIAL','材料','')");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS locale_text (key TEXT PRIMARY KEY, zh TEXT)");
+    exec(db, "INSERT OR IGNORE INTO locale_text(key, zh) VALUES ('test_key', 'test_zh')");
+    exec(
+        db,
+        "INSERT OR IGNORE INTO ItemInfo(row_id,Id,SellPrice,PriceCategory,Grade,ItemLevel,"
+            + "CanSellTotheShop,MaxStackCount,InventoryTab,MaxPossessionLimit,EquipInfo_MaxDurability) "
+            + "VALUES (9001,'Material_LegacyGem',10,'GOLD','NORMAL',1,'YES',10,'MATERIAL',0,100.0),"
+            + "(9002,'Equip_SingleSlot',10,'GOLD','NORMAL',1,'YES',1,'EQUIP',0,100.0)");
+  }
+
+  private static Path resolveResourceRoot() {
+    for (Path candidate :
+        List.of(
+            Path.of("resource-minimal").toAbsolutePath().normalize(),
+            Path.of("../resource-minimal").toAbsolutePath().normalize())) {
+      if (Files.isDirectory(candidate)) {
+        return candidate;
+      }
+    }
+    return Path.of("resource-minimal").toAbsolutePath().normalize();
+  }
+
+  private static GameContext openTestGameContext(ServerConfig config, Database db, Path resourceRoot)
+      throws Exception {
+    var ctor =
+        GameContext.class.getDeclaredConstructor(
+            ServerConfig.class, Database.class, WaveSpawner.View.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, db, WaveSpawner.prepareResourceRoot(resourceRoot.toString()));
+  }
+
+  private static void testOnlineSessionOfflineSettlementAndLegacyGoods(Path dir, Database db)
+      throws Exception {
+    seedRedeemCatalog(db);
+    MutableClock clock = new MutableClock();
+    long t0 = clock.epochSec;
+    Path resourceRoot = resolveResourceRoot();
+    ServerConfig config = testRouterConfig(dir.resolve("g15.db"), resourceRoot, db.solo());
+    try (GameContext ctx = openTestGameContext(config, db, resourceRoot)) {
+      // 1. First-time character (char 6) initializes watermark without phantom gold
+      long char6Gold0 = scalar(db, "SELECT gold FROM game_character WHERE id=6");
+      EmbeddedChannel ch1 = new EmbeddedChannel();
+      try {
+        Session s1 = new Session("g15-p9-s1", ch1, Stage.GAME);
+        s1.accountId(6L);
+        s1.account("pupil5");
+        s1.characterId(6);
+        s1.playerSerial(601);
+        ctx.sessions().claimAccountOwnership(s1);
+        check(
+            Phase9GameplayRouter.handle(ctx, s1, wirePacket(0x402B), null, clock),
+            "first session handle accepted");
+        check(
+            scalar(db, "SELECT gold FROM game_character WHERE id=6") == char6Gold0,
+            "first-time character receives 0 phantom offline gold");
+        check(
+            scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=6") == t0
+                && scalar(db, "SELECT high_water_at FROM p9_offline_settlement WHERE owner=6")
+                    == t0,
+            "first-time character initializes last_settle_at and high_water_at");
+        var initSummary = Phase9GameplayRouter.sessionActiveSummary(s1, 6);
+        check(
+            initSummary != null
+                && initSummary.initializedWatermark()
+                && initSummary.settlement().goldGranted() == 0L,
+            "first-time session summary records initialization");
+      } finally {
+        ch1.finishAndReleaseAll();
+      }
+
+      // 2. Offline 30 min -> new session settles 300 gold, redeems legacy p9_goods, counts ready state
+      exec(db, "INSERT INTO p9_goods(owner,item,n) VALUES(6,'Material_LegacyGem',5)");
+      exec(db, "INSERT INTO p9_goods(owner,item,n) VALUES(6,'P9_Essence',4)");
+      exec(
+          db,
+          "INSERT INTO p9_explore(owner,slot,tier,ready) VALUES(6,0,1,"
+              + (t0 + 1000L)
+              + "),(6,1,1,"
+              + (t0 + 3600L)
+              + ")");
+      exec(
+          db,
+          "INSERT INTO p9_garden(owner,slot,kind,ready) VALUES(6,0,'Herb',"
+              + (t0 + 1200L)
+              + "),(6,1,'Herb',"
+              + (t0 + 3600L)
+              + ")");
+      clock.epochSec = t0 + 1800L;
+      EmbeddedChannel ch2 = new EmbeddedChannel();
+      try {
+        Session s2 = new Session("g15-p9-s2", ch2, Stage.GAME);
+        s2.accountId(6L);
+        s2.account("pupil5");
+        s2.characterId(6);
+        s2.playerSerial(602);
+        ctx.sessions().claimAccountOwnership(s2);
+        check(
+            Phase9GameplayRouter.handle(ctx, s2, wirePacket(0x402B), null, clock),
+            "relog session handle accepted");
+        check(
+            scalar(db, "SELECT gold FROM game_character WHERE id=6") == char6Gold0 + 300L,
+            "30-minute offline auto-settles 300 gold");
+        check(
+            scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=6")
+                == t0 + 1800L,
+            "last_settle_at updated to t0 + 1800");
+        check(
+            scalar(
+                    db,
+                    "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+                        + "WHERE character_id=6 AND item_id='Material_LegacyGem'")
+                == 5L,
+            "legacy p9_goods item auto-redeemed into character_inventory");
+        check(
+            scalar(db, "SELECT n FROM p9_goods WHERE owner=6 AND item='Material_LegacyGem'") == 0L
+                && scalar(db, "SELECT n FROM p9_goods WHERE owner=6 AND item='P9_Essence'") == 4L,
+            "redeemed item decremented to 0 while P9_Essence preserved");
+        var relogSummary = Phase9GameplayRouter.sessionActiveSummary(s2, 6);
+        check(
+            relogSummary != null
+                && !relogSummary.initializedWatermark()
+                && relogSummary.settlement().goldGranted() == 300L
+                && relogSummary.redeemedGoodsCount() == 5
+                && relogSummary.readyExpeditionCount() == 1
+                && relogSummary.matureGardenCount() == 1,
+            "session summary reports gold, redeemed goods, ready expeditions, and mature gardens");
+
+        // 3. Same-session subsequent request is deduplicated (even if clock advances 10 minutes)
+        clock.epochSec = t0 + 2400L;
+        check(
+            Phase9GameplayRouter.handle(ctx, s2, wirePacket(0x402B), null, clock),
+            "same-session second request accepted");
+        check(
+            scalar(db, "SELECT gold FROM game_character WHERE id=6") == char6Gold0 + 300L,
+            "same-session subsequent request is idempotent and grants no duplicate gold");
+      } finally {
+        ch2.finishAndReleaseAll();
+      }
+
+      // 4. Full bag preserves legacy p9_goods without blocking offline gold settlement (char 7)
+      long char7Gold0 = scalar(db, "SELECT gold FROM game_character WHERE id=7");
+      clock.epochSec = t0;
+      try (Connection conn = db.open()) {
+        var init7 = Phase9Offline.touchAndSettleOnSessionActive(conn, 7L, t0);
+        check(init7.initializedWatermark(), "char 7 watermark initialized via connection entry");
+        int cap = InventoryCapacityDao.capacity(conn, 7L, 0);
+        for (int slot = 0; slot < cap; slot++) {
+          exec(
+              db,
+              "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+                  + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
+                  + "VALUES(7,"
+                  + slot
+                  + ","
+                  + slot
+                  + ","
+                  + (7000 + slot)
+                  + ",0,'Equip_SingleSlot',9002,'NORMAL',100.0,1,0,0)");
+        }
+      }
+      exec(db, "INSERT INTO p9_goods(owner,item,n) VALUES(7,'Equip_SingleSlot',2)");
+      clock.epochSec = t0 + 1800L;
+      EmbeddedChannel ch3 = new EmbeddedChannel();
+      try {
+        Session s3 = new Session("g15-p9-s3", ch3, Stage.GAME);
+        s3.accountId(7L);
+        s3.account("pupil6");
+        s3.characterId(7);
+        s3.playerSerial(701);
+        ctx.sessions().claimAccountOwnership(s3);
+        check(
+            Phase9GameplayRouter.handle(ctx, s3, wirePacket(0x402B), null, clock),
+            "full-bag session handle accepted");
+        check(
+            scalar(db, "SELECT gold FROM game_character WHERE id=7") == char7Gold0 + 300L,
+            "full bag does not block 300 offline gold settlement");
+        check(
+            scalar(db, "SELECT n FROM p9_goods WHERE owner=7 AND item='Equip_SingleSlot'") == 2L,
+            "full bag preserves legacy p9_goods without data loss");
+        var fullBagSummary = Phase9GameplayRouter.sessionActiveSummary(s3, 7);
+        check(
+            fullBagSummary != null
+                && fullBagSummary.settlement().goldGranted() == 300L
+                && fullBagSummary.redeemedGoodsCount() == 0,
+            "full-bag summary reports 300 gold and 0 redeemed items");
+      } finally {
+        ch3.finishAndReleaseAll();
+      }
+
+      // 5. MAX_GOLD rollback on touchAndSettleOnSessionActive + CLI offline dispatch compatibility
+      exec(db, "UPDATE game_character SET gold=2147483647 WHERE id=7");
+      clock.epochSec = t0 + 2400L;
+      Phase9Endgame char7Game = new Phase9Endgame(db, 7, dir.toString(), clock);
+      expectReject(
+          () -> {
+            try {
+              Phase9Offline.touchAndSettleOnSessionActive(char7Game);
+            } catch (IllegalArgumentException e) {
+              throw e;
+            } catch (Exception e) {
+              throw new RuntimeException(e);
+            }
+          },
+          "MAX_GOLD overflow rolls back touchAndSettleOnSessionActive");
+      check(
+          scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=7")
+              == t0 + 1800L,
+          "MAX_GOLD rollback preserves previous last_settle_at");
+
+      exec(db, "UPDATE game_character SET gold=5000 WHERE id=7");
+      Phase9Offline.dispatch(
+          char7Game, new String[] {"7", "offline", Long.toString(t0 + 1800L)});
+      check(
+          scalar(db, "SELECT gold FROM game_character WHERE id=7") == 5100L,
+          "CLI offline subcommand remains compatible and grants 100 gold for 10 minutes");
+    }
+  }
+
   private static Session socialSession(int characterId, long accountId, String login) {
     Session session = new Session("g15-social-" + characterId, null, null);
     session.characterId(characterId);
@@ -1000,7 +1532,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         dao,
         alice,
         P12FriendMentorService.OP_REPLY_MENTOR,
-        new PacketWriter().u64(pendingId).toByteArray(),
+        new PacketWriter().u64(pendingId).u8(1).toByteArray(),
         false);
     check(
         scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", pendingId) == 0,
@@ -1030,11 +1562,696 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         dao,
         alice,
         P12FriendMentorService.OP_REPLY_MENTOR,
-        new PacketWriter().u64(restoredApplyId).toByteArray(),
+        new PacketWriter().u64(restoredApplyId).u8(1).toByteArray(),
         true);
     check(
         scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", restoredApplyId) == 1,
         "unblocking restores normal mentor apply and accept");
+
+    // 5. Blocking breaks ACTIVE mentor binding while preserving historical GRADUATED binding
+    exec(
+        db,
+        "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) "
+            + "VALUES(" + aliceAltReg + ",104,105,'GRADUATED',100,1,1)");
+    long graduatedId =
+        scalar(
+            db,
+            "SELECT id FROM p12_mentor_binding WHERE mentor_id=104 AND apprentice_id=105 AND status='GRADUATED' ORDER BY id DESC LIMIT 1");
+    callFriendSystem(dao, alice, P12FriendMentorService.OP_ADD_BLOCKING, RoleListBuilder.wstr("Bob"), true);
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='BROKEN'", restoredApplyId) == 1,
+        "OP_ADD_BLOCKING broke ACTIVE mentor binding");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED'", graduatedId) == 1,
+        "OP_ADD_BLOCKING preserved historical GRADUATED mentor binding");
+    callFriendSystem(dao, alice, P12FriendMentorService.OP_DELETE_BLOCKING, RoleListBuilder.wstr("Bob"), true);
+  }
+
+  private static String scalarText(Database db, String sql, Object... args) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
+      }
+    }
+  }
+
+  private static Map<String, Object> decodeFriendReply(
+      P12WaveStateDao dao, Session session, int opcode, byte[] body, boolean expectSuccess) {
+    Map<String, Object> overrides = callFriendSystem(dao, session, opcode, body, expectSuccess);
+    var route = P12BinaryWireCodec.route(opcode);
+    Packet encoded = P12BinaryWireCodec.encodeReply(route, overrides);
+    return P12BinaryWireCodec.decodeReply(route, encoded.body());
+  }
+
+  private static void testMentorLifecycleFacadesAndLazyFallback(Database db) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+    exec(
+        db,
+        "INSERT INTO account(id,login,password_hash) VALUES "
+            + "(2001,'FacadeMentorAcc',''),(2002,'StagePupilAcc',''),(2003,'LevelPupilAcc',''),"
+            + "(2004,'LazyPupilAcc',''),(2005,'RouterPupilAcc',''),(2006,'CapStagePupilAcc',''),"
+            + "(2007,'StrangerAcc',''),(2008,'FacadeMentor2Acc','')");
+    exec(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES "
+            + "(201,2001,0,'FacadeMentor',1,70,10000),"
+            + "(202,2002,0,'StagePupil',2,25,5000),"
+            + "(203,2003,0,'LevelPupil',2,59,5000),"
+            + "(204,2004,0,'LazyPupil',2,59,5000),"
+            + "(205,2005,0,'RouterPupil',2,59,5000),"
+            + "(206,2006,0,'CapStagePupil',2,30,5000),"
+            + "(207,2007,0,'StrangerChar',2,30,5000),"
+            + "(208,2008,0,'FacadeMentor2',1,70,10000)");
+    long mentorReg = P12FriendMentorService.registerMentor(dao, 201, "FacadeMentor", 0, "Carry", "Hi");
+    long mentorReg2 = P12FriendMentorService.registerMentor(dao, 208, "FacadeMentor2", 0, "Carry2", "Hi");
+
+    // 1. Party stage clear deduplication and auto-graduation
+    check(
+        P12SocialService.onPartyStageCleared(dao, List.of(201L, 207L), 50, "no-pair-clear") == 0,
+        "non-mentor party returns 0 without error");
+    check(
+        P12SocialService.onPartyStageCleared(dao, List.of(201L), 50, "solo-clear") == 0,
+        "single-member party returns 0");
+    long stageBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 202);
+    check(P12FriendMentorService.replyMentor(dao, 201, stageBind, true), "bind StagePupil");
+    long mGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=201");
+    long pGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=202");
+    check(
+        P12SocialService.onPartyStageCleared(dao, List.of(201L, 202L), 50, "stage-inst-1") == 1,
+        "first stage-inst-1 advances 1 mentor pair");
+    check(
+        P12SocialService.onPartyStageCleared(dao, List.of(201L, 202L), 50, "stage-inst-1") == 0,
+        "duplicate stage-inst-1 is idempotent and returns 0");
+    check(
+        scalar(db, "SELECT milestone_points FROM p12_mentor_binding WHERE id=?", stageBind) == 50L,
+        "milestone_points incremented once to 50");
+    check(
+        P12SocialService.onPartyStageCleared(dao, List.of(201L, 202L), 50, "stage-inst-2") == 1,
+        "second stage-inst-2 advances pair to 100 and auto-graduates");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", stageBind) == 1,
+        "stage clear auto-graduation transitioned binding to GRADUATED");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=201") == mGold0 + P12FriendMentorService.GRADUATION_GOLD
+            && scalar(db, "SELECT gold FROM game_character WHERE id=202") == pGold0 + P12FriendMentorService.GRADUATION_GOLD,
+        "stage clear auto-graduation credited 10000 gold to both");
+    check(
+        scalar(db, "SELECT n FROM p9_goods WHERE owner=201 AND item='P9_Essence'") == P12FriendMentorService.GRADUATION_ESSENCE
+            && scalar(db, "SELECT n FROM p9_goods WHERE owner=202 AND item='P9_Essence'") == P12FriendMentorService.GRADUATION_ESSENCE,
+        "stage clear auto-graduation credited 5 P9_Essence to both");
+
+    // Stage clear graduation wallet-cap isolation: points persist, graduation rolls back cleanly
+    long capStageBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 206);
+    check(P12FriendMentorService.replyMentor(dao, 201, capStageBind, true), "bind CapStagePupil");
+    long mGoldCap0 = scalar(db, "SELECT gold FROM game_character WHERE id=201");
+    exec(db, "UPDATE game_character SET gold=" + Integer.MAX_VALUE + " WHERE id=206");
+    check(
+        P12SocialService.onPartyStageCleared(dao, List.of(201L, 206L), 100, "stage-cap-1") == 1,
+        "stage clear with full wallet does not throw and still records milestone");
+    check(
+        scalar(db, "SELECT milestone_points FROM p12_mentor_binding WHERE id=?", capStageBind) == 100L
+            && scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE' AND graduation_claimed=0", capStageBind) == 1,
+        "stage clear graduation rolled back via savepoint while preserving 100 points");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=201") == mGoldCap0,
+        "mentor gold unchanged when stage clear graduation hits wallet cap");
+    exec(db, "UPDATE game_character SET gold=5000 WHERE id=206");
+    check(P12FriendMentorService.claimGraduation(dao, capStageBind), "graduation succeeds after freeing wallet");
+
+    // 2. Level-up facade & wallet-cap isolation
+    long levelBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 203);
+    check(P12FriendMentorService.replyMentor(dao, 201, levelBind, true), "bind LevelPupil");
+    P12FriendMentorService.recordMilestone(dao, levelBind, P12FriendMentorService.GRADUATION_POINTS);
+    check(
+        !P12SocialService.onApprenticeLevelUp(dao, 203, 59),
+        "level 59 onApprenticeLevelUp returns false");
+    exec(db, "UPDATE game_character SET level=60, gold=" + Integer.MAX_VALUE + " WHERE id=203");
+    long mGoldLvl0 = scalar(db, "SELECT gold FROM game_character WHERE id=201");
+    check(
+        !P12SocialService.onApprenticeLevelUp(dao, 203, 60),
+        "level 60 with full wallet returns false without throwing");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE' AND graduation_claimed=0", levelBind) == 1
+            && scalar(db, "SELECT gold FROM game_character WHERE id=201") == mGoldLvl0,
+        "wallet cap preserves ACTIVE state and rolls back mentor gold");
+    exec(db, "UPDATE game_character SET gold=5000 WHERE id=203");
+    check(
+        P12SocialService.onApprenticeLevelUp(dao, 203, 60),
+        "level 60 succeeds after clearing wallet space");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", levelBind) == 1
+            && scalar(db, "SELECT gold FROM game_character WHERE id=201") == mGoldLvl0 + P12FriendMentorService.GRADUATION_GOLD
+            && scalar(db, "SELECT gold FROM game_character WHERE id=203") == 5000L + P12FriendMentorService.GRADUATION_GOLD,
+        "level-up facade graduates binding and credits both");
+    check(
+        !P12SocialService.onApprenticeLevelUp(dao, 203, 60),
+        "level-up facade replay is idempotent");
+
+    // 3. In-boundary lazy graduation fallback via P12WaveHandlers and P12WaveRouter
+    long lazyBind = P12FriendMentorService.applyMentor(dao, mentorReg2, 208, 204);
+    check(P12FriendMentorService.replyMentor(dao, 208, lazyBind, true), "bind LazyPupil");
+    P12FriendMentorService.recordMilestone(dao, lazyBind, P12FriendMentorService.GRADUATION_POINTS);
+    Session lazySession = socialSession(204, 2004L, "LazyPupilAcc");
+    var applyListRoute = P12BinaryWireCodec.route(P12FriendMentorService.OP_MENTOR_APPLY_LIST);
+    check(applyListRoute != null, "OP_MENTOR_APPLY_LIST route exists");
+
+    // Full wallet during lazy fallback must not block query or set gold sync key
+    exec(db, "UPDATE game_character SET level=60, gold=" + Integer.MAX_VALUE + " WHERE id=204");
+    Map<String, Object> blockedOverrides =
+        P12WaveHandlers.applyBusinessLogic(
+            dao,
+            lazySession,
+            applyListRoute,
+            new Packet(P12FriendMentorService.OP_MENTOR_APPLY_LIST, new byte[0]));
+    check(
+        Integer.valueOf(0).equals(blockedOverrides.get("Result"))
+            && !Boolean.TRUE.equals(blockedOverrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+        "lazy fallback with full wallet does not block query or mark gold sync");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", lazyBind) == 1,
+        "lazy fallback with full wallet keeps binding ACTIVE");
+
+    // Clear wallet -> lazy fallback triggers graduation and marks STOCK_GOLD_SYNC_KEY
+    exec(db, "UPDATE game_character SET gold=5000 WHERE id=204");
+    long mGoldLazy0 = scalar(db, "SELECT gold FROM game_character WHERE id=208");
+    Map<String, Object> lazyOverrides =
+        P12WaveHandlers.applyBusinessLogic(
+            dao,
+            lazySession,
+            applyListRoute,
+            new Packet(P12FriendMentorService.OP_MENTOR_APPLY_LIST, new byte[0]));
+    check(
+        Integer.valueOf(0).equals(lazyOverrides.get("Result"))
+            && Boolean.TRUE.equals(lazyOverrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+        "lazy fallback triggers graduation and sets STOCK_GOLD_SYNC_KEY");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", lazyBind) == 1
+            && scalar(db, "SELECT gold FROM game_character WHERE id=208") == mGoldLazy0 + P12FriendMentorService.GRADUATION_GOLD
+            && scalar(db, "SELECT gold FROM game_character WHERE id=204") == 5000L + P12FriendMentorService.GRADUATION_GOLD,
+        "lazy fallback graduates binding and credits gold");
+    Map<String, Object> replayOverrides =
+        P12WaveHandlers.applyBusinessLogic(
+            dao,
+            lazySession,
+            applyListRoute,
+            new Packet(P12FriendMentorService.OP_MENTOR_APPLY_LIST, new byte[0]));
+    check(
+        !Boolean.TRUE.equals(replayOverrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+        "lazy fallback does not re-trigger gold sync on subsequent requests");
+
+    // End-to-end P12WaveRouter.dispatch check for level 60 apprentice
+    long routerBind = P12FriendMentorService.applyMentor(dao, mentorReg2, 208, 205);
+    check(P12FriendMentorService.replyMentor(dao, 208, routerBind, true), "bind RouterPupil");
+    P12FriendMentorService.recordMilestone(dao, routerBind, P12FriendMentorService.GRADUATION_POINTS);
+    exec(db, "UPDATE game_character SET level=60 WHERE id=205");
+    Session routerSession = socialSession(205, 2005L, "RouterPupilAcc");
+    List<Packet> routerReplies = new ArrayList<>();
+    try {
+      boolean dispatched =
+          P12WaveRouter.dispatch(
+              db,
+              routerSession,
+              new Packet(P12FriendMentorService.OP_MENTOR_APPLY_LIST, new byte[0]),
+              routerReplies::add);
+      check(dispatched && !routerReplies.isEmpty(), "P12WaveRouter dispatched OP_MENTOR_APPLY_LIST");
+      check(
+          scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", routerBind) == 1,
+          "P12WaveRouter lazy fallback auto-graduated level-60 apprentice");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+    }
+  }
+
+  private static Packet dispatchMentorRoute(
+      Database db, Session session, int c2sOpcode, int expectedS2cOpcode, byte[] reqBody) {
+    List<Packet> emitted = new ArrayList<>();
+    boolean handled = P12WaveRouter.dispatch(db, session, new Packet(c2sOpcode, reqBody), emitted::add);
+    check(handled && emitted.size() == 1, "P12WaveRouter handled 0x" + Integer.toHexString(c2sOpcode));
+    Packet reply = emitted.getFirst();
+    check(
+        reply.opcode() == expectedS2cOpcode,
+        "expected S2C " + expectedS2cOpcode + " got " + reply.opcode());
+    return reply;
+  }
+
+  private static String readWireWstring(PacketReader reader) {
+    int units = reader.u16();
+    check(units >= 1 && units * 2 <= reader.remaining(), "valid wstring units=" + units);
+    byte[] raw = reader.bytes(units * 2);
+    check(raw[raw.length - 1] == 0 && raw[raw.length - 2] == 0, "null-terminated wstring");
+    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+  }
+
+  private static void verifyEnrollmentWireList(
+      byte[] body,
+      int expectedArrayTag,
+      int expectedCount,
+      int expectedPage,
+      int expectedPageSize,
+      int expectedTotalPages,
+      String firstClassType,
+      String firstCharName,
+      String firstTitle,
+      String firstMessage,
+      int firstLevel) {
+    PacketReader reader = new PacketReader(body);
+    check(reader.u32() == 0L, "Result == 0");
+    check(reader.u16() == expectedArrayTag && reader.u16() == 14652, "array tag/type matches");
+    long count = reader.u32();
+    check(count == expectedCount, "array count expected=" + expectedCount + " actual=" + count);
+    for (int i = 0; i < count; i++) {
+      check(
+          reader.u16() == P12BinaryWireCodec.itemTag16(i) && reader.u16() == 9249,
+          "item header tag/type=9249 at " + i);
+      long oidRegist = reader.u64();
+      long oidPlayer = reader.u64();
+      String classType = readWireWstring(reader);
+      String charName = readWireWstring(reader);
+      String title = readWireWstring(reader);
+      String message = readWireWstring(reader);
+      long level = reader.u32();
+      int timeType = reader.u16();
+      long villageDps = reader.u64();
+      int isOverCome = reader.u8();
+      check(reader.u16() == 60949 && reader.u16() == 30425, "ExpiredTime date_time header");
+      long expiredTime = reader.u64();
+      check(oidPlayer > 0 && timeType >= 0 && villageDps >= 0 && isOverCome <= 1 && expiredTime >= 0,
+          "valid enrollment scalar bounds at " + i);
+      if (i == 0) {
+        check(oidRegist >= 0, "first oidRegist valid");
+        check(firstClassType.equals(classType), "first ClassType=" + classType);
+        check(firstCharName.equals(charName), "first CharacterName=" + charName);
+        check(firstTitle.equals(title), "first Title=" + title);
+        check(firstMessage.equals(message), "first Message=" + message);
+        check(level == firstLevel, "first Level=" + level);
+      }
+    }
+    check(reader.u16() == expectedPage, "Page matches");
+    check(reader.u16() == expectedPageSize, "PageSize matches");
+    check(reader.u32() == expectedTotalPages, "TotalPageCount matches");
+    check(reader.remaining() == 0, "no unread trailing bytes");
+  }
+
+  private static void verifyBoardWireList(
+      byte[] body,
+      int expectedCount,
+      int expectedPage,
+      int expectedPageSize,
+      int expectedTotalPages,
+      String firstAuthorName,
+      String firstTitle,
+      String firstMessage) {
+    PacketReader reader = new PacketReader(body);
+    check(reader.u32() == 0L, "Board Result == 0");
+    check(reader.u16() == 34631 && reader.u16() == 14652, "BoardList tag=34631 type=14652");
+    long count = reader.u32();
+    check(count == expectedCount, "BoardList count expected=" + expectedCount + " actual=" + count);
+    for (int i = 0; i < count; i++) {
+      check(
+          reader.u16() == P12BinaryWireCodec.itemTag16(i)
+              && reader.u16() == MentorReadModel.MENTOR_BOARD_ENTRY_TYPE16,
+          "board item header at " + i);
+      long postId = reader.u64();
+      long authorId = reader.u64();
+      String authorName = readWireWstring(reader);
+      String title = readWireWstring(reader);
+      String message = readWireWstring(reader);
+      check(
+          reader.u16() == MentorReadModel.BOARD_CREATED_TIME_TAG16 && reader.u16() == 30425,
+          "board createdAt date_time header");
+      long createdAt = reader.u64();
+      check(postId > 0 && authorId > 0 && createdAt > 0, "board post ids/time valid");
+      if (i == 0) {
+        check(firstAuthorName.equals(authorName), "first board CharacterName=" + authorName);
+        check(firstTitle.equals(title), "first board Title=" + title);
+        check(firstMessage.equals(message), "first board Message=" + message);
+      }
+    }
+    check(reader.u16() == expectedPage, "Board Page matches");
+    check(reader.u16() == expectedPageSize, "Board PageSize matches");
+    check(reader.u32() == expectedTotalPages, "Board TotalPageCount matches");
+    check(reader.remaining() == 0, "Board no unread trailing bytes");
+  }
+
+  private static void testMentorListWirePayloads(Path dir) throws Exception {
+    Path wireDbPath = dir.resolve("mentor-wire.db");
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database wireDb = new Database(wireDbPath.toString(), SoloBalance.from(props))) {
+      try {
+        seedCharacters(wireDb);
+        P12WaveStateDao dao = new P12WaveStateDao(wireDb);
+        Session mentorSession = new Session("wire-mentor", null, null);
+        mentorSession.characterId(1);
+        mentorSession.accountId(1L);
+        mentorSession.account("mentor1");
+
+        byte[] page1Req = new PacketWriter().u16(1).u16(10).toByteArray();
+        byte[] page99Req = new PacketWriter().u16(99).u16(10).toByteArray();
+
+        // 1. 空表场景：三张列表均返回 Result=0、0 元素数组且无残余字节
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page1Req).body(),
+            61792, 0, 1, 10, 1, "", "", "", "", 0);
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page1Req).body(),
+            16407, 0, 1, 10, 1, "", "", "", "", 0);
+        verifyBoardWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xBF3E, 42985, page1Req).body(),
+            0, 1, 10, 1, "", "", "");
+
+        // 2. 插入 2 条活跃师傅登记、2 条拜师申请、2 条公告主帖及 1 条回复
+        long reg1 = P12FriendMentorService.registerMentor(dao, 1, "MentorOne", 1, "T1", "Msg1");
+        long reg2 = P12FriendMentorService.registerMentor(dao, 8, "MentorTwo", 2, "T2", "Msg2");
+        P12FriendMentorService.applyMentor(dao, reg1, 1, 2);
+        P12FriendMentorService.applyMentor(dao, reg1, 1, 3);
+        long post1 = P12FriendMentorService.postBoard(dao, 1, 0, "BoardT1", "BoardBody1");
+        P12FriendMentorService.postBoard(dao, 2, post1, "", "ReplyShouldBeExcluded");
+        P12FriendMentorService.postBoard(dao, 8, 0, "BoardT2", "BoardBody2");
+        check(reg1 > 0 && reg2 > reg1, "seeded 2 active mentor registrations");
+
+        // 3. 无 ClassInfo 表时安全降级为 ClassType=""，且首条字段与 DB 真实值一致
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page1Req).body(),
+            61792, 2, 1, 10, 1, "", "MentorTwo", "T2", "Msg2", 70);
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page1Req).body(),
+            16407, 2, 1, 10, 1, "", "PupilTwo", "T1", "Msg1", 25);
+        verifyBoardWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xBF3E, 42985, page1Req).body(),
+            2, 1, 10, 1, "MentorTwo", "BoardT2", "BoardBody2");
+
+        // 4. 存在 ClassInfo 表时正确联表解析 ClassType
+        exec(wireDb, "CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT)");
+        exec(wireDb, "INSERT INTO ClassInfo(Id, ClassType) VALUES('WARRIOR','1'),('ROGUE','2')");
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page1Req).body(),
+            61792, 2, 1, 10, 1, "WARRIOR", "MentorTwo", "T2", "Msg2", 70);
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page1Req).body(),
+            16407, 2, 1, 10, 1, "ROGUE", "PupilTwo", "T1", "Msg1", 25);
+
+        // 5. 越界页（page=99）均返回 Result=0、0 元素数组且无残余字节
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page99Req).body(),
+            61792, 0, 99, 10, 1, "", "", "", "", 0);
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page99Req).body(),
+            16407, 0, 99, 10, 1, "", "", "", "", 0);
+        verifyBoardWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xBF3E, 42985, page99Req).body(),
+            0, 99, 10, 1, "", "", "");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(wireDb);
+      }
+    }
+  }
+
+  private static void testMentorWriteRoutesAndStateMachine(Path dir) throws Exception {
+    Properties writeProps = new Properties();
+    writeProps.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database db = new Database(dir.resolve("mentor-write-routes.db").toString(), SoloBalance.from(writeProps))) {
+      seedCharacters(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      exec(
+          db,
+          "INSERT INTO account(id,login,password_hash) VALUES "
+              + "(2001,'MentorAccW',''),(2002,'PupilAccW1',''),(2003,'PupilAccW2',''),(2004,'HighLvAccW','')");
+    exec(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES "
+            + "(201,2001,0,'MasterW',1,70,10000),"
+            + "(202,2002,0,'PupilW1',2,25,5000),"
+            + "(203,2003,0,'PupilW2',3,30,5000),"
+            + "(204,2004,0,'HighLvW',2,60,5000)");
+    Session master = socialSession(201, 2001L, "MentorAccW");
+    Session pupil1 = socialSession(202, 2002L, "PupilAccW1");
+    Session pupil2 = socialSession(203, 2003L, "PupilAccW2");
+    Session highLv = socialSession(204, 2004L, "HighLvAccW");
+
+    // 1. RegistMentor (0xE9B6): strict decode + real ClassType & EnrollmentInfo fields (fallback & ClassInfo)
+    callFriendSystem(dao, master, P12FriendMentorService.OP_REGIST_MENTOR, new byte[0], false);
+    byte[] badRegistCtrl =
+        new PacketWriter()
+            .u16(1)
+            .bytes(RoleListBuilder.wstr("Bad\nTitle"))
+            .bytes(RoleListBuilder.wstr("Msg"))
+            .toByteArray();
+    callFriendSystem(dao, master, P12FriendMentorService.OP_REGIST_MENTOR, badRegistCtrl, false);
+
+    byte[] validRegist =
+        new PacketWriter()
+            .u16(2)
+            .bytes(RoleListBuilder.wstr("Veteran Carry"))
+            .bytes(RoleListBuilder.wstr("Daily raid runs"))
+            .toByteArray();
+    Map<String, Object> regDecoded =
+        decodeFriendReply(dao, master, P12FriendMentorService.OP_REGIST_MENTOR, validRegist, true);
+    long regId = ((Number) regDecoded.get("OidRegist")).longValue();
+    check(regId > 0, "RegistMentor returned real OidRegist");
+    check("WARRIOR".equals(regDecoded.get("ClassType")), "RegistMentor fallback ClassType is WARRIOR");
+    check("MasterW".equals(regDecoded.get("CharacterName")), "RegistMentor CharacterName matches");
+    check("Veteran Carry".equals(regDecoded.get("Title")), "RegistMentor Title matches");
+    check("Daily raid runs".equals(regDecoded.get("Message")), "RegistMentor Message matches");
+    check(((Number) regDecoded.get("Level")).intValue() == 70, "RegistMentor Level == 70");
+    check(((Number) regDecoded.get("TimeType")).intValue() == 2, "RegistMentor TimeType == 2");
+    check(((Number) regDecoded.get("ExpiredTime")).longValue() > 0L, "RegistMentor ExpiredTime > 0");
+    check(
+        "Veteran Carry".equals(scalarText(db, "SELECT title FROM p12_mentor_registration WHERE id=?", regId))
+            && "Daily raid runs".equals(scalarText(db, "SELECT message FROM p12_mentor_registration WHERE id=?", regId))
+            && scalar(db, "SELECT time_type FROM p12_mentor_registration WHERE id=?", regId) == 2L,
+        "RegistMentor persisted custom title, message, timeType");
+
+    // Seed ClassInfo table and verify real ClassInfo.Id resolution
+    exec(db, "CREATE TABLE IF NOT EXISTS ClassInfo (Id TEXT, ClassType TEXT)");
+    exec(db, "INSERT INTO ClassInfo(Id, ClassType) VALUES ('BERSERKER', '1'), ('ASSASSIN', '2'), ('ELEMENTALIST', '3')");
+    Map<String, Object> regWithClassInfo =
+        decodeFriendReply(dao, master, P12FriendMentorService.OP_REGIST_MENTOR, validRegist, true);
+    regId = ((Number) regWithClassInfo.get("OidRegist")).longValue();
+    check("BERSERKER".equals(regWithClassInfo.get("ClassType")), "RegistMentor resolves ClassInfo.Id");
+
+    // 2. RequestApplyMentor (0x7663): custom fields, ClassType, graduation level guard, trailing byte guard
+    byte[] applyTrailing = new PacketWriter().u64(regId).u64(201L).u8(1).toByteArray();
+    callFriendSystem(dao, pupil1, P12FriendMentorService.OP_APPLY_MENTOR, applyTrailing, false);
+    byte[] applyHighLv = new PacketWriter().u64(regId).u64(201L).toByteArray();
+    callFriendSystem(dao, highLv, P12FriendMentorService.OP_APPLY_MENTOR, applyHighLv, false);
+
+    byte[] applyPupil1 =
+        new PacketWriter()
+            .u64(regId)
+            .u64(201L)
+            .u16(3)
+            .bytes(RoleListBuilder.wstr("Eager Pupil"))
+            .bytes(RoleListBuilder.wstr("Active nightly"))
+            .toByteArray();
+    Map<String, Object> applyDecoded =
+        decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_APPLY_MENTOR, applyPupil1, true);
+    long applyId1 = ((Number) applyDecoded.get("OidApply")).longValue();
+    check(applyId1 > 0 && ((Number) applyDecoded.get("OidRegist")).longValue() == regId, "ApplyMentor IDs match");
+    check("ASSASSIN".equals(applyDecoded.get("ClassType")), "ApplyMentor resolves ClassInfo.Id");
+    check("Eager Pupil".equals(applyDecoded.get("Title")), "ApplyMentor Title matches");
+    check("Active nightly".equals(applyDecoded.get("Message")), "ApplyMentor Message matches");
+    check(((Number) applyDecoded.get("Level")).intValue() == 25, "ApplyMentor Level == 25");
+    check(((Number) applyDecoded.get("TimeType")).intValue() == 3, "ApplyMentor TimeType == 3");
+    check(((Number) applyDecoded.get("ExpiredTime")).longValue() > 0L, "ApplyMentor ExpiredTime > 0");
+    check(
+        "Eager Pupil".equals(scalarText(db, "SELECT title FROM p12_mentor_binding WHERE id=?", applyId1))
+            && "Active nightly".equals(scalarText(db, "SELECT message FROM p12_mentor_binding WHERE id=?", applyId1))
+            && scalar(db, "SELECT time_type FROM p12_mentor_binding WHERE id=?", applyId1) == 3L,
+        "ApplyMentor persisted custom title, message, timeType");
+
+    // 3. ReplyMentorApply (0xBF03): short 8-byte body rejected, explicit reject -> BROKEN, explicit accept -> ACTIVE
+    callFriendSystem(
+        dao, master, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(applyId1).toByteArray(), false);
+    check(
+        "PENDING".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", applyId1)),
+        "8-byte short ReplyMentorApply rejected and binding stays PENDING");
+    callFriendSystem(
+        dao,
+        master,
+        P12FriendMentorService.OP_REPLY_MENTOR,
+        new PacketWriter().u64(applyId1).u8(0).toByteArray(),
+        true);
+    check(
+        "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", applyId1)),
+        "explicit reject ReplyMentorApply transitions binding to BROKEN");
+
+    List<String> pushEvents = new java.util.ArrayList<>();
+    P12FriendMentorService.setPushHook((targetId, op, fields) -> pushEvents.add(targetId + ":" + op));
+    try {
+      Map<String, Object> applyAgain =
+          decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_APPLY_MENTOR, applyPupil1, true);
+      long activeBindingId = ((Number) applyAgain.get("OidApply")).longValue();
+      callFriendSystem(
+          dao,
+          master,
+          P12FriendMentorService.OP_REPLY_MENTOR,
+          new PacketWriter().u64(activeBindingId).u8(1).toByteArray(),
+          true);
+      check(
+          "ACTIVE".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId)),
+          "explicit accept ReplyMentorApply transitions binding to ACTIVE");
+      check(
+          pushEvents.contains("201:" + P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE)
+              && pushEvents.contains("202:" + P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE),
+          "accept ReplyMentorApply invokes TotalMentoringInfoChange push hook");
+
+      // 4. MentorBoardPosting (0x2D4D) & MentorBoardPostingReply (0x97BE)
+      byte[] boardPost =
+          new PacketWriter()
+              .bytes(RoleListBuilder.wstr("LF Apprentice"))
+              .bytes(RoleListBuilder.wstr("Need active mage for dungeons"))
+              .toByteArray();
+      Map<String, Object> postDecoded =
+          decodeFriendReply(dao, master, P12FriendMentorService.OP_MENTOR_BOARD_POST, boardPost, true);
+      check(((Number) postDecoded.get("Result")).intValue() == 0, "MentorBoardPosting accepted");
+      long postId = scalar(db, "SELECT id FROM p12_mentor_board WHERE author_id=201 AND parent_id=0 ORDER BY id DESC LIMIT 1");
+      check(
+          "LF Apprentice".equals(scalarText(db, "SELECT title FROM p12_mentor_board WHERE id=?", postId))
+              && "Need active mage for dungeons".equals(scalarText(db, "SELECT content FROM p12_mentor_board WHERE id=?", postId)),
+          "MentorBoardPosting persisted real title and content");
+
+      byte[] badReply =
+          new PacketWriter().u64(999999L).bytes(RoleListBuilder.wstr("Ghost reply")).toByteArray();
+      callFriendSystem(dao, pupil2, P12FriendMentorService.OP_MENTOR_BOARD_REPLY, badReply, false);
+      byte[] goodReply =
+          new PacketWriter().u64(postId).bytes(RoleListBuilder.wstr("I am interested!")).toByteArray();
+      callFriendSystem(dao, pupil2, P12FriendMentorService.OP_MENTOR_BOARD_REPLY, goodReply, true);
+      check(
+          "I am interested!".equals(
+              scalarText(db, "SELECT content FROM p12_mentor_board WHERE parent_id=? AND author_id=203", postId)),
+          "MentorBoardPostingReply persisted real content");
+
+      // 5. DeleteMentorInfo (0x1190): only cancels regist or PENDING apply, never breaks ACTIVE binding
+      byte[] applyPupil2 = new PacketWriter().u64(regId).u64(201L).toByteArray();
+      long pendingApply2 =
+          ((Number) decodeFriendReply(dao, pupil2, P12FriendMentorService.OP_APPLY_MENTOR, applyPupil2, true).get("OidApply"))
+              .longValue();
+      // Active pupil cannot delete ACTIVE binding via DeleteMentorInfo
+      callFriendSystem(
+          dao, pupil1, P12FriendMentorService.OP_DELETE_MENTOR, new PacketWriter().u64(0L).u64(activeBindingId).toByteArray(), false);
+      check(
+          "ACTIVE".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId)),
+          "DeleteMentorInfo cannot break ACTIVE binding");
+      // Master deletes own registration -> ACTIVE binding remains ACTIVE, OidRegist == regId, OidApply == 0
+      Map<String, Object> delReg =
+          decodeFriendReply(
+              dao, master, P12FriendMentorService.OP_DELETE_MENTOR, new PacketWriter().u64(regId).u64(0L).toByteArray(), true);
+      check(
+          ((Number) delReg.get("OidRegist")).longValue() == regId
+              && ((Number) delReg.get("OidApply")).longValue() == 0L,
+          "DeleteMentorInfo returns real OidRegist and OidApply=0");
+      check(scalar(db, "SELECT active FROM p12_mentor_registration WHERE id=?", regId) == 0L, "registration deactivated");
+      check(
+          "ACTIVE".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId)),
+          "DeleteMentorInfo leaves ACTIVE binding untouched");
+      // Pupil2 cancels own PENDING apply -> OidApply == pendingApply2, OidRegist == 0
+      Map<String, Object> delApply =
+          decodeFriendReply(
+              dao, pupil2, P12FriendMentorService.OP_DELETE_MENTOR, new PacketWriter().u64(0L).u64(pendingApply2).toByteArray(), true);
+      check(
+          ((Number) delApply.get("OidRegist")).longValue() == 0L
+              && ((Number) delApply.get("OidApply")).longValue() == pendingApply2,
+          "DeleteMentorInfo returns real OidApply and OidRegist=0");
+      check(
+          "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", pendingApply2)),
+          "DeleteMentorInfo canceled PENDING application");
+
+      // 6. BreakMentor (0x1A76) + BreakMentorAgreeRequest (0xA7D6): negotiate -> deny -> re-negotiate -> agree -> force break
+      byte[] negotiateBreak =
+          new PacketWriter().u32(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE).u64(activeBindingId).toByteArray();
+      Map<String, Object> negResp =
+          decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_BREAK_MENTOR, negotiateBreak, true);
+      check(
+          ((Number) negResp.get("RequestType")).intValue() == P12FriendMentorService.BREAK_REQUEST_NEGOTIATE
+              && ((Number) negResp.get("PenaltyExpireTime")).longValue() == 0L,
+          "negotiate BreakMentor returns RequestType=1 and PenaltyExpireTime=0");
+      check(
+          "ACTIVE".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId))
+              && scalar(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=?", activeBindingId) == 202L,
+          "negotiate BreakMentor keeps ACTIVE and records break_requester_id");
+      // Requester cannot self-agree
+      callFriendSystem(
+          dao, pupil1, P12FriendMentorService.OP_BREAK_MENTOR_AGREE, new PacketWriter().u64(activeBindingId).u8(1).toByteArray(), false);
+      // Opponent denies -> clears break request, stays ACTIVE, pushes OpponentMentoringBreakDenied
+      pushEvents.clear();
+      callFriendSystem(
+          dao, master, P12FriendMentorService.OP_BREAK_MENTOR_AGREE, new PacketWriter().u64(activeBindingId).u8(0).toByteArray(), true);
+      check(
+          "ACTIVE".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId))
+              && scalar(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=?", activeBindingId) == 0L,
+          "BreakMentorAgreeRequest deny clears request and keeps ACTIVE");
+      check(
+          pushEvents.contains("202:" + P12FriendMentorService.S2C_OPPONENT_MENTORING_BREAK_DENIED),
+          "BreakMentorAgreeRequest deny triggers OpponentMentoringBreakDenied push hook");
+      // Re-negotiate -> opponent agrees -> BROKEN with no penalty
+      decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_BREAK_MENTOR, negotiateBreak, true);
+      callFriendSystem(
+          dao, master, P12FriendMentorService.OP_BREAK_MENTOR_AGREE, new PacketWriter().u64(activeBindingId).u8(1).toByteArray(), true);
+      check(
+          "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId)),
+          "BreakMentorAgreeRequest agree transitions binding to BROKEN");
+      check(
+          scalar(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id IN (201,202)") == 0L,
+          "negotiated break incurs no penalty");
+
+      // Re-register & re-bind, then force break -> writes p12_mentor_penalty and blocks during cooldown
+      long regId2 =
+          ((Number) decodeFriendReply(dao, master, P12FriendMentorService.OP_REGIST_MENTOR, validRegist, true).get("OidRegist"))
+              .longValue();
+      long binding2 =
+          ((Number) decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_APPLY_MENTOR, new PacketWriter().u64(regId2).u64(201L).toByteArray(), true).get("OidApply"))
+              .longValue();
+      callFriendSystem(dao, master, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(binding2).u8(1).toByteArray(), true);
+
+      byte[] forceBreak =
+          new PacketWriter().u32(P12FriendMentorService.BREAK_REQUEST_FORCE).u64(binding2).toByteArray();
+      Map<String, Object> forceResp =
+          decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_BREAK_MENTOR, forceBreak, true);
+      check(
+          ((Number) forceResp.get("RequestType")).intValue() == P12FriendMentorService.BREAK_REQUEST_FORCE
+              && ((Number) forceResp.get("PenaltyExpireTime")).longValue() > 0L,
+          "force BreakMentor returns RequestType=2 and non-zero PenaltyExpireTime");
+      check(
+          "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", binding2)),
+          "force BreakMentor sets binding to BROKEN");
+      check(
+          scalar(db, "SELECT penalty_expire_at FROM p12_mentor_penalty WHERE character_id=202") > Instant.now().getEpochSecond(),
+          "force BreakMentor persisted active penalty cooldown");
+      // During penalty cooldown, pupil1 cannot register or apply
+      callFriendSystem(dao, pupil1, P12FriendMentorService.OP_REGIST_MENTOR, validRegist, false);
+      callFriendSystem(
+          dao, pupil1, P12FriendMentorService.OP_APPLY_MENTOR, new PacketWriter().u64(regId2).u64(201L).toByteArray(), false);
+    } finally {
+      P12FriendMentorService.setPushHook(null);
+    }
+
+    // 7. Idempotent migration on legacy p12_mentor_binding schema
+    Properties legacyProps = new Properties();
+    try (Database legacyDb = new Database(dir.resolve("legacy-mentor.db").toString(), SoloBalance.from(legacyProps));
+        Connection conn = legacyDb.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE p12_mentor_binding ("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, regist_id INTEGER NOT NULL DEFAULT 0, "
+              + "mentor_id INTEGER NOT NULL, apprentice_id INTEGER NOT NULL, "
+              + "status TEXT NOT NULL DEFAULT 'PENDING', milestone_points INTEGER NOT NULL DEFAULT 0, "
+              + "graduation_claimed INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)");
+      P12FriendMentorService.ensureMentorSchema(conn);
+      P12FriendMentorService.ensureMentorSchema(conn);
+      check(
+          scalar(legacyDb, "SELECT COUNT(*) FROM pragma_table_info('p12_mentor_binding') "
+              + "WHERE name IN ('break_requester_id','break_requested_at','break_expires_at','title','message','time_type')") == 6L,
+          "legacy p12_mentor_binding migrated idempotently with all 6 columns");
+      check(
+          scalar(legacyDb, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p12_mentor_penalty'") == 1L,
+          "legacy migration created p12_mentor_penalty table");
+    }
+    }
   }
 
   public static void main(String[] args) throws Exception {
@@ -1045,6 +2262,9 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       seedCharacters(db);
       testMentorGraduationAndReadModel(db);
       testMentorAccountBlocklistFlow(db);
+      testMentorLifecycleFacadesAndLazyFallback(db);
+      testMentorListWirePayloads(dir);
+      testMentorWriteRoutesAndStateMachine(dir);
       testSoloRaidAndActivityRank(db);
       testOfflineAndPhase9Wiring(dir, db);
     }

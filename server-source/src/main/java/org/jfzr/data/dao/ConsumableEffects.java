@@ -34,6 +34,9 @@ final class ConsumableEffects {
     if (cooldown.failure() != null) {
       return cooldown.failure();
     }
+    if (cooldown.duration() > 0L && opened > 1) {
+      return reject(tx, "INVALID_OPEN_COUNT");
+    }
     Map<String, Integer> pending = new LinkedHashMap<>();
     Map<String, String> params = usable.child("Params").pairs();
     ItemTitle title = effect.equals("ACTIVE_TITLE")
@@ -77,9 +80,9 @@ final class ConsumableEffects {
     }
   }
 
-  private record ItemCooldown(long startedAt, long duration, Outcome failure) {}
+  record ItemCooldown(long startedAt, long duration, Outcome failure) {}
 
-  private static ItemCooldown readItemCooldown(Connection conn, Statement tx, long owner,
+  static ItemCooldown readItemCooldown(Connection conn, Statement tx, long owner,
       String category) throws Exception {
     long now = System.currentTimeMillis();
     if (category.isBlank() || category.equals("NONE")) {
@@ -94,7 +97,11 @@ final class ConsumableEffects {
         if (!rows.next()) {
           return new ItemCooldown(now, 0, reject(tx, "UNKNOWN_COOLDOWN"));
         }
-        duration = Math.multiplyExact(rows.getLong(1), 1000L);
+        long seconds = rows.getLong(1);
+        if (seconds < 0L) {
+          return new ItemCooldown(now, 0, reject(tx, "UNKNOWN_COOLDOWN"));
+        }
+        duration = Math.multiplyExact(seconds, 1000L);
       }
     }
     String clock = "SELECT expires_ms FROM character_item_cooldown WHERE character_id=? AND category=?";
