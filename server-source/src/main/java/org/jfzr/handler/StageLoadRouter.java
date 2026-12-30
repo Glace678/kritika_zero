@@ -28,12 +28,14 @@ final class StageLoadRouter {
     boolean sentTail = flushPendingSector(game, clientSession);
     schedulePendingLoadEnd(game, clientSession);
     if (clientSession.villageEntry()) {
+      StageLifecycleRouter.clearEntryInProgress(clientSession);
       publishVillageEntryIfNeeded(game, clientSession);
       return;
     }
 
     int nextLoadRound = clientSession.nextLoadRound();
     if (nextLoadRound == 1) {
+      StageLifecycleRouter.clearEntryInProgress(clientSession);
       String actorName = RoleSelection.currentName(game, clientSession);
       boolean currentSendTutorialASegment = StageLifecycleRouter.sendTutorialASegment(game, clientSession, actorName);
       log.info("[Game]   ★轮1（首个 0xFE97=92%）⇒ 教程关进图段下发={}", currentSendTutorialASegment);
@@ -182,6 +184,7 @@ final class StageLoadRouter {
       clientSession.stageRoom().transfers().actorsLoaded(clientSession);
     }
     schedulePendingLoadEnd(game, clientSession);
+    StageLifecycleRouter.clearEntryInProgress(clientSession);
     if (clientSession.villageEntry()) {
       TownServiceRouter.publishVillageTail(game, clientSession);
     } else {

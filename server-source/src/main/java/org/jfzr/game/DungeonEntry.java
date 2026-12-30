@@ -83,6 +83,16 @@ public final class DungeonEntry {
       StartStagePacket.Result inputResult,
       Runnable beforeDebit,
       Consumer<FrameInput> accepted) {
+    return authorize(gameContext, clientSession, inputResult, beforeDebit, null, accepted);
+  }
+
+  public static StageLicenseDao.Stage authorize(
+      GameContext gameContext,
+      Session clientSession,
+      StartStagePacket.Result inputResult,
+      Runnable beforeDebit,
+      StageEntryResourceTxn.BeforeCommitHook beforeCommit,
+      Consumer<FrameInput> accepted) {
     CharacterDao.Character character = clientSession.characterId() > 0
         ? gameContext.characters().findById(clientSession.characterId()) : null;
     if (character == null || inputResult == null) {
@@ -128,7 +138,8 @@ public final class DungeonEntry {
     StageLicenseDao.ReturnPoint returnPoint =
         clientSession.villageEntry() ? VillageReturnSync.departure(clientSession) : null;
     Consumption consumption = consumeResources(
-        gameContext, clientSession, character, stage.id(), difficulty, originVillage, returnPoint, mazeCheck, null);
+        gameContext, clientSession, character, stage.id(), difficulty, originVillage, returnPoint, mazeCheck,
+        beforeCommit);
     if (consumption == null) {
       return reject(gameContext, clientSession, character, 15, "insufficient entry resources");
     }
