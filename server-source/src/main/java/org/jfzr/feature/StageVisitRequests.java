@@ -10,7 +10,10 @@ import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.StagePracticeControl;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import static org.jfzr.feature.P12CombatStageService.OP_ADD_ACTION_COMMAND;
 import static org.jfzr.feature.P12CombatStageService.OP_AVAILABLE_START_STAGE;
 import static org.jfzr.feature.P12CombatStageService.OP_INTRUSION_NPC_POP;
@@ -42,6 +45,10 @@ import static org.jfzr.feature.P12WireDecoders.tryReadWideString;
 import static org.jfzr.feature.P12WireDecoders.tryReadWideStringAt;
 
 final class StageVisitRequests {
+  private static final Logger log = LoggerFactory.getLogger(StageVisitRequests.class);
+  private static final int MAX_MAP_IDENTIFIER_LEN = 64;
+  private static final int MAX_TEST_DIFFICULTY = 16;
+
   private StageVisitRequests() {}
 
   static boolean handleStageArenaAndRank(
@@ -241,20 +248,11 @@ final class StageVisitRequests {
       Packet packet,
       Map<String, Object> overrides) {
     if (opcode == OP_JOIN_TEST_VILLAGE) {
-      String target = tryReadWideStringAt(packet.body(), 0);
-      stateDao.upsertProgressionState(
-          characterId, "last_test_village", target.isEmpty() ? "Village01" : target, 1);
-      StageG12LifecycleBridge.closeWatchableRoom(stateDao, clientSession, characterId);
+      handleJoinTestVillage(stateDao, characterId, clientSession, packet);
       return;
     }
     if (opcode == OP_JOIN_TEST_STAGE) {
-      byte[] body = packet.body();
-      int stageHash = body.length >= 4 ? readIntAt(body, 0) : 0;
-      String sectorId = tryReadWideStringAt(body, 4);
-      int diffOff = nextWideStringOffset(body, 4);
-      int difficulty = diffOff > 0 && diffOff + 4 <= body.length ? readIntAt(body, diffOff) : 1;
-      String label = sectorId.isEmpty() ? "Stage_" + stageHash : sectorId;
-      stateDao.upsertProgressionState(characterId, "last_test_stage", label, difficulty);
+      handleJoinTestStage(stateDao, characterId, clientSession, packet);
       return;
     }
     if (opcode == OP_TELEPORT_GUIDE_POPUP) {
@@ -282,11 +280,103 @@ final class StageVisitRequests {
       StageG12LifecycleBridge.closeWatchableRoom(stateDao, clientSession, characterId);
       return;
     }
-    if (opcode == OP_INTRUSION_NPC_POP
-        || opcode == OP_RENEW_NPC_SUMMON
-        || opcode == OP_RENEW_PRACTICE) {
+    if (opcode == OP_RENEW_PRACTICE) {
+      handleRenewPractice(stateDao, clientSession, overrides);
+      return;
+    }
+    if (opcode == OP_INTRUSION_NPC_POP || opcode == OP_RENEW_NPC_SUMMON) {
       stateDao.incrementProgressionLevel(
           characterId, "stage_event_" + Integer.toHexString(opcode), "OK", 1);
+    }
+  }
+
+  private static void handleJoinTestVillage(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet) {
+    if (!canAccessTestMap(stateDao, clientSession, OP_JOIN_TEST_VILLAGE)) {
+      return;
+    }
+    String target = tryReadWideStringAt(packet.body(), 0);
+    if (!target.isEmpty() && !isValidMapIdentifier(target)) {
+      log.warn(
+          "[Security] rejected invalid test village id account='{}' len={}",
+          safeAccount(clientSession),
+          target.length());
+      return;
+    }
+    stateDao.upsertProgressionState(
+        characterId, "last_test_village", target.isEmpty() ? "Village01" : target, 1);
+    StageG12LifecycleBridge.closeWatchableRoom(stateDao, clientSession, characterId);
+  }
+
+  private static void handleJoinTestStage(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet) {
+    if (!canAccessTestMap(stateDao, clientSession, OP_JOIN_TEST_STAGE)) {
+      return;
+    }
+    byte[] body = packet.body() == null ? new byte[0] : packet.body();
+    int stageHash = body.length >= 4 ? readIntAt(body, 0) : 0;
+    String sectorId = tryReadWideStringAt(body, 4);
+    int diffOff = nextWideStringOffset(body, 4);
+    int difficulty = diffOff > 0 && diffOff + 4 <= body.length ? readIntAt(body, diffOff) : 1;
+    if ((!sectorId.isEmpty() && !isValidMapIdentifier(sectorId))
+        || difficulty < 0
+        || difficulty > MAX_TEST_DIFFICULTY) {
+      log.warn(
+          "[Security] rejected invalid test stage params account='{}' difficulty={}",
+          safeAccount(clientSession),
+          difficulty);
+      return;
+    }
+    String label = sectorId.isEmpty() ? "Stage_" + stageHash : sectorId;
+    stateDao.upsertProgressionState(characterId, "last_test_stage", label, difficulty);
+  }
+
+  private static boolean canAccessTestMap(
+      P12WaveStateDao stateDao, Session clientSession, int opcode) {
+    if (clientSession.channel() == null) {
+      return true;
+    }
+    if (P12CombatStageService.hasGmPrivilege(stateDao, clientSession)) {
+      return true;
+    }
+    log.warn(
+        "[Security] rejected unprivileged test map route op=0x{} account='{}'",
+        Integer.toHexString(opcode),
+        safeAccount(clientSession));
+    return false;
+  }
+
+  private static boolean isValidMapIdentifier(String value) {
+    if (value == null || value.isEmpty() || value.length() > MAX_MAP_IDENTIFIER_LEN) {
+      return false;
+    }
+    for (int i = 0; i < value.length(); i++) {
+      char c = value.charAt(i);
+      boolean ok =
+          (c >= 'a' && c <= 'z')
+              || (c >= 'A' && c <= 'Z')
+              || (c >= '0' && c <= '9')
+              || c == '_'
+              || c == '-';
+      if (!ok) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static void handleRenewPractice(
+      P12WaveStateDao stateDao, Session clientSession, Map<String, Object> overrides) {
+    boolean renewed =
+        StagePracticeControl.renewPractice(
+            clientSession.stageRoom().combat(), stateDao.database(), clientSession);
+    if (!renewed) {
+      if (clientSession.channel() != null) {
+        log.warn(
+            "[Security] rejected non-practice renew op=0xdbcd account='{}'",
+            safeAccount(clientSession));
+      }
+      overrides.put("zenith.suppressUnresolvedReply", true);
     }
   }
 
