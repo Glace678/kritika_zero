@@ -172,13 +172,14 @@ public final class P12WaveRouter {
       AtomicBoolean stockWalletDirty,
       List<P12StockSaveBridge.InventorySlotSync> stockInventorySync,
       List<FeatureDb.InventoryChange> acquiredItems) {
+    List<Packet> pendingReplies = new ArrayList<>();
     boolean handled =
         dispatchInternal(
             context.database(),
             batchEngine,
             clientSession,
             packet,
-            reply -> context.sendPacket(clientSession, reply),
+            pendingReplies::add,
             stockWalletDirty,
             stockInventorySync,
             acquiredItems);
@@ -186,6 +187,9 @@ public final class P12WaveRouter {
         context, clientSession, stockWalletDirty.get(), stockInventorySync);
     if (!acquiredItems.isEmpty()) {
       P12WaveHandlers.syncStockAssets(context, clientSession, false, acquiredItems);
+    }
+    for (Packet reply : pendingReplies) {
+      context.sendPacket(clientSession, reply);
     }
     return handled;
   }
