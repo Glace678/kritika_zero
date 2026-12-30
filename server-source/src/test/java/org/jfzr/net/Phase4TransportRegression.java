@@ -1,5 +1,9 @@
 package org.jfzr.net;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
@@ -24,6 +28,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
+import org.slf4j.LoggerFactory;
 
 /** Local synthetic payloads only; does not create a socket. */
 public final class Phase4TransportRegression {
@@ -927,6 +932,84 @@ public final class Phase4TransportRegression {
     System.out.println("connection_quota_unit=ok");
   }
 
+  private static void unknownContainerOpcodeWarnsOncePerSession() {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 256);
+    var opcodes = OpcodeRegistry.load();
+    require(!opcodes.contains(0xFFFF), "0xFFFF 不应注册在 OpcodeRegistry 中");
+    byte[] unknownContainerBody =
+        new byte[] {(byte) 0xE0, (byte) 0x55, (byte) 0xFF, (byte) 0xFF, 0x00, 0x00};
+    byte[] frameBytes = FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, 0x6101, unknownContainerBody);
+
+    Logger connLogger = (Logger) LoggerFactory.getLogger(ConnectionHandler.class);
+    Level prevLevel = connLogger.getLevel();
+    var appender = new ListAppender<ILoggingEvent>();
+    appender.start();
+    connLogger.addAppender(appender);
+    if (WireDiagnostics.frames()) {
+      connLogger.setLevel(Level.DEBUG);
+    }
+    var now = new AtomicLong(TimeUnit.SECONDS.toNanos(50));
+    var probe = new CountingStageHandler(Stage.GAME);
+    var inbound = new ConnectionHandler(sessions, codec, opcodes, Stage.GAME, probe, now::get);
+    var channel = new EmbeddedChannel(inbound);
+    try {
+      for (int i = 0; i < 10; i++) {
+        ByteBuf buf = Unpooled.wrappedBuffer(frameBytes);
+        channel.writeInbound(buf);
+        require(buf.refCnt() == 0, "未知容器帧 ByteBuf 泄漏 index=" + i);
+      }
+      long warnCount =
+          appender.list.stream()
+              .filter(
+                  e ->
+                      e.getLevel() == Level.WARN
+                          && e.getFormattedMessage().contains("容器解包得到未知"))
+              .count();
+      long debugCount =
+          appender.list.stream()
+              .filter(
+                  e ->
+                      e.getLevel() == Level.DEBUG
+                          && e.getFormattedMessage().contains("容器解包得到未知"))
+              .count();
+      require(warnCount == 1, "单会话 10 帧未知容器内层 opcode 应仅输出 1 条 WARN，实际=" + warnCount);
+      require(probe.packets.get() == 10, "10 帧未知容器帧应全部回退外层派发，实际=" + probe.packets.get());
+      if (WireDiagnostics.frames()) {
+        require(debugCount == 9, "开启 WireDiagnostics.frames() 时后续 9 帧应输出 DEBUG，实际=" + debugCount);
+      } else {
+        require(debugCount == 0, "关闭 WireDiagnostics.frames() 时不应输出 DEBUG，实际=" + debugCount);
+      }
+
+      // 模拟同处理器重新激活新会话，确认 unknownContainerOpcodeWarned 正确重置。
+      channel.pipeline().fireChannelInactive();
+      channel.pipeline().fireChannelActive();
+      for (int i = 0; i < 2; i++) {
+        ByteBuf buf = Unpooled.wrappedBuffer(frameBytes);
+        channel.writeInbound(buf);
+        require(buf.refCnt() == 0, "重激活后未知容器帧 ByteBuf 泄漏 index=" + i);
+      }
+      long totalWarns =
+          appender.list.stream()
+              .filter(
+                  e ->
+                      e.getLevel() == Level.WARN
+                          && e.getFormattedMessage().contains("容器解包得到未知"))
+              .count();
+      require(totalWarns == 2, "新会话激活后首帧应再次输出 1 条 WARN，实际总计=" + totalWarns);
+      require(probe.packets.get() == 12, "重激活后外层派发计数异常，实际=" + probe.packets.get());
+      System.out.printf(
+          "unknown_container_opcode_warns=%d debugs=%d dispatched=%d%n",
+          totalWarns, debugCount, probe.packets.get());
+    } finally {
+      channel.finishAndReleaseAll();
+      connLogger.detachAppender(appender);
+      appender.stop();
+      connLogger.setLevel(prevLevel);
+    }
+    require(sessions.size() == 0, "未知容器测试结束后会话未释放");
+  }
+
   private static final class CountingStageHandler implements StageHandler.DisconnectObserver {
     private final Stage stage;
     private final String autoAccount;
@@ -1085,5 +1168,6 @@ public final class Phase4TransportRegression {
     unauthenticatedHeartbeatDoesNotKeepAlive();
     additionalHeaderDisconnectsUnauthAndSuppressesAuthKeepalive();
     connectionQuotaLimitsAndIdempotency();
+    unknownContainerOpcodeWarnsOncePerSession();
   }
 }
