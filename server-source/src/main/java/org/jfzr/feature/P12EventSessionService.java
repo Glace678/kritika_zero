@@ -6,11 +6,11 @@
 
 package org.jfzr.feature;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import java.util.Collections;
 import java.util.Map;
+import java.util.WeakHashMap;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.progression.social.EventRequests;
@@ -66,7 +66,21 @@ public final class P12EventSessionService {
   public static final int OP_PREVENT_LEAVING_EXPIRE = 0xE2DB;
   public static final int OP_REMOVE_TUTORIAL = 0x136A;
 
+  private static final int DEFAULT_SECOND_PWD_MAX_RETRIES = 5;
+  private static final long DEFAULT_SECOND_PWD_LOCK_MS = 15L * 60L * 1000L;
+  private static final long DEFAULT_SECOND_PWD_RESET_COOLDOWN_MS = 72L * 3600L * 1000L;
+  private static final Map<String, Long> AUTHENTICATED_SECOND_PWD_SESSIONS =
+      Collections.synchronizedMap(new WeakHashMap<>());
+
   private P12EventSessionService() {}
+
+  public static boolean isSecondPasswordAuthenticated(Session clientSession) {
+    if (clientSession == null || clientSession.id() == null || clientSession.accountId() <= 0) {
+      return false;
+    }
+    Long authedAccount = AUTHENTICATED_SECOND_PWD_SESSIONS.get(clientSession.id());
+    return authedAccount != null && authedAccount.longValue() == clientSession.accountId();
+  }
 
   public static byte[] loadCustomHudOffset(P12WaveStateDao stateDao, int characterId) {
     return P12SessionPreferenceStore.loadRawPayload(
@@ -87,7 +101,7 @@ public final class P12EventSessionService {
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if ("SessionSystem".equals(systemName)) {
-      handleSession(stateDao, characterId, opcode, packet, overrides);
+      handleSession(stateDao, characterId, clientSession, opcode, packet, overrides);
       return;
     }
     try {
@@ -131,10 +145,11 @@ public final class P12EventSessionService {
   private static void handleSession(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
-    if (handleSecondPassword(stateDao, characterId, opcode, packet, overrides)) {
+    if (handleSecondPassword(stateDao, clientSession, opcode, packet, overrides)) {
       return;
     }
     if (opcode == OP_CREATE_SECURITY_KB) {
@@ -182,47 +197,122 @@ public final class P12EventSessionService {
 
   private static boolean handleSecondPassword(
       P12WaveStateDao stateDao,
-      int characterId,
+      Session clientSession,
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
-    if (opcode == OP_CREATE_SECOND_PWD) {
-      String raw = P12WireDecoders.tryReadWideString(packet.body());
-      stateDao.putPreference(
-          characterId, "second_pwd_hash", sha256Hex("p12:" + characterId + ":" + raw));
-      overrides.put("Result", 0);
+    if (!isSecondPasswordOpcode(opcode)) {
+      return false;
+    }
+    long accountId = clientSession != null ? clientSession.accountId() : 0L;
+    if (accountId <= 0) {
+      fillInvalidAccountSecondPasswordReply(opcode, overrides);
       return true;
     }
-    if (opcode == OP_AUTH_SECOND_PWD || opcode == OP_DELETE_SECOND_PWD) {
-      boolean matched = verifySecondPassword(stateDao, characterId, packet.body());
-      if (matched && opcode == OP_DELETE_SECOND_PWD) {
-        stateDao.putPreference(characterId, "second_pwd_hash", "");
+    SessionValuesDao sessionDao = new SessionValuesDao(stateDao.database());
+    long nowMs = System.currentTimeMillis();
+    int maxRetries = Math.max(1, Integer.getInteger("jfzr.secondPassword.maxRetries", DEFAULT_SECOND_PWD_MAX_RETRIES));
+    long lockMs = Math.max(0L, Long.getLong("jfzr.secondPassword.lockMs", DEFAULT_SECOND_PWD_LOCK_MS));
+    if (opcode == OP_CREATE_SECOND_PWD) {
+      String raw = P12WireDecoders.tryReadWideString(packet.body());
+      boolean created = sessionDao.createSecondPassword(accountId, raw);
+      overrides.put("Result", created ? 0 : 1);
+      return true;
+    }
+    if (opcode == OP_AUTH_SECOND_PWD) {
+      String raw = P12WireDecoders.tryReadWideString(packet.body());
+      var res = sessionDao.authenticateSecondPassword(accountId, raw, nowMs, maxRetries, lockMs);
+      if (res.success() && clientSession.id() != null) {
+        AUTHENTICATED_SECOND_PWD_SESSIONS.put(clientSession.id(), accountId);
       }
-      overrides.put("RetryCount", matched ? 0 : 1);
-      overrides.put("AuthState", matched ? 1 : 0);
-      overrides.put("Result", matched ? 0 : 1);
+      overrides.put("RetryCount", res.retryCount());
+      overrides.put("AuthState", res.success() ? 1 : 0);
+      overrides.put("Result", res.success() ? 0 : 1);
       return true;
     }
     if (opcode == OP_CHANGE_SECOND_PWD) {
       String rawOld = P12WireDecoders.tryReadWideString(packet.body());
       int nextOff = P12WireDecoders.nextWideStringOffset(packet.body(), 0);
       String rawNew = P12WireDecoders.tryReadWideStringAt(packet.body(), nextOff);
-      boolean matched = verifySecondPasswordRaw(stateDao, characterId, rawOld);
-      if (matched && !rawNew.isEmpty()) {
-        stateDao.putPreference(
-            characterId, "second_pwd_hash", sha256Hex("p12:" + characterId + ":" + rawNew));
+      var res = sessionDao.changeSecondPassword(accountId, rawOld, rawNew, nowMs, maxRetries, lockMs);
+      overrides.put("RetryCount", res.retryCount());
+      overrides.put("Result", res.success() ? 0 : 1);
+      return true;
+    }
+    return handleSecondPasswordDeleteOrReset(sessionDao, clientSession, accountId, opcode, packet, nowMs, maxRetries, lockMs, overrides);
+  }
+
+  private static boolean handleSecondPasswordDeleteOrReset(
+      SessionValuesDao sessionDao,
+      Session clientSession,
+      long accountId,
+      int opcode,
+      Packet packet,
+      long nowMs,
+      int maxRetries,
+      long lockMs,
+      Map<String, Object> overrides) {
+    if (opcode == OP_DELETE_SECOND_PWD) {
+      String raw = P12WireDecoders.tryReadWideString(packet.body());
+      var res = sessionDao.deleteSecondPassword(accountId, raw, nowMs, maxRetries, lockMs);
+      if (res.success() && clientSession.id() != null) {
+        AUTHENTICATED_SECOND_PWD_SESSIONS.remove(clientSession.id());
       }
-      overrides.put("RetryCount", matched ? 0 : 1);
-      overrides.put("Result", matched ? 0 : 1);
+      overrides.put("RetryCount", res.retryCount());
+      overrides.put("Result", res.success() ? 0 : 1);
       return true;
     }
-    if (opcode == OP_RESET_SECOND_PWD || opcode == OP_DELETE_SECOND_PWD_RESET) {
-      stateDao.putPreference(characterId, "second_pwd_hash", "");
-      overrides.put("IsSuccess", true);
-      overrides.put("OldSecondPasswordState", 0);
+    if (opcode == OP_RESET_SECOND_PWD) {
+      long cooldownMs = Math.max(0L, Long.getLong("jfzr.secondPassword.resetCooldownMs", DEFAULT_SECOND_PWD_RESET_COOLDOWN_MS));
+      var res = sessionDao.requestResetSecondPassword(accountId, nowMs, cooldownMs);
+      overrides.put("ResetDateTime", res.resetEffectiveAtMs());
+      overrides.put("IsSuccess", res.success());
       return true;
     }
-    return false;
+    var res = sessionDao.completeResetSecondPassword(accountId, nowMs);
+    if (res.success() && clientSession.id() != null) {
+      AUTHENTICATED_SECOND_PWD_SESSIONS.remove(clientSession.id());
+    }
+    overrides.put("IsSuccess", res.success());
+    overrides.put("OldSecondPasswordState", res.oldState());
+    overrides.put("OldSecondPasswordResetDateTime", res.resetEffectiveAtMs());
+    return true;
+  }
+
+  private static boolean isSecondPasswordOpcode(int opcode) {
+    return opcode == OP_CREATE_SECOND_PWD
+        || opcode == OP_AUTH_SECOND_PWD
+        || opcode == OP_CHANGE_SECOND_PWD
+        || opcode == OP_DELETE_SECOND_PWD
+        || opcode == OP_RESET_SECOND_PWD
+        || opcode == OP_DELETE_SECOND_PWD_RESET;
+  }
+
+  private static void fillInvalidAccountSecondPasswordReply(
+      int opcode, Map<String, Object> overrides) {
+    if (opcode == OP_CREATE_SECOND_PWD) {
+      overrides.put("Result", 1);
+      return;
+    }
+    if (opcode == OP_AUTH_SECOND_PWD) {
+      overrides.put("RetryCount", 0);
+      overrides.put("AuthState", 0);
+      overrides.put("Result", 1);
+      return;
+    }
+    if (opcode == OP_CHANGE_SECOND_PWD || opcode == OP_DELETE_SECOND_PWD) {
+      overrides.put("RetryCount", 0);
+      overrides.put("Result", 1);
+      return;
+    }
+    if (opcode == OP_RESET_SECOND_PWD) {
+      overrides.put("ResetDateTime", 0L);
+      overrides.put("IsSuccess", false);
+      return;
+    }
+    overrides.put("IsSuccess", false);
+    overrides.put("OldSecondPasswordState", 3);
+    overrides.put("OldSecondPasswordResetDateTime", 0L);
   }
 
   private static void handleEvent(
@@ -321,31 +411,5 @@ public final class P12EventSessionService {
       return true;
     }
     return false;
-  }
-
-  private static boolean verifySecondPassword(
-      P12WaveStateDao stateDao, int characterId, byte[] body) {
-    return verifySecondPasswordRaw(stateDao, characterId, P12WireDecoders.tryReadWideString(body));
-  }
-
-  private static boolean verifySecondPasswordRaw(
-      P12WaveStateDao stateDao, int characterId, String raw) {
-    String stored = stateDao.getPreference(characterId, "second_pwd_hash", "");
-    String candidate = sha256Hex("p12:" + characterId + ":" + raw);
-    return stored.isEmpty() || stored.equals(candidate);
-  }
-
-  private static String sha256Hex(String input) {
-    try {
-      MessageDigest digest = MessageDigest.getInstance("SHA-256");
-      byte[] raw = digest.digest(input.getBytes(StandardCharsets.UTF_8));
-      StringBuilder builder = new StringBuilder(raw.length * 2);
-      for (byte value : raw) {
-        builder.append(String.format("%02x", value));
-      }
-      return builder.toString();
-    } catch (NoSuchAlgorithmException failure) {
-      throw new IllegalStateException("SHA-256 unavailable", failure);
-    }
   }
 }
