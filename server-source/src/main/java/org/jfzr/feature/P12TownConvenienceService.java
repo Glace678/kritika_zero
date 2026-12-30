@@ -214,6 +214,13 @@ public final class P12TownConvenienceService {
         targetInstanceId, cashOptionId, overrides);
   }
 
+  public static void handleOtherPlayerDetail(
+      P12WaveStateDao stateDao, int requesterCharacterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownOtherPlayerDetailService.handleOtherPlayerDetail(
+        stateDao, requesterCharacterId, clientSession, packet, overrides);
+  }
+
   public static StockActionResult sellInventoryItemsAtomic(
       P12WaveStateDao stateDao,
       int characterId,

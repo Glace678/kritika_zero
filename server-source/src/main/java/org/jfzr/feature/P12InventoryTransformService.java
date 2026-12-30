@@ -384,37 +384,6 @@ public final class P12InventoryTransformService {
     return false;
   }
 
-  private static void handleRegistAvatarQuickslot(
-      P12WaveStateDao stateDao, int characterId, Session clientSession,
-      Packet packet, Map<String, Object> overrides) {
-    if (isOnlineOrMissing(clientSession)
-        && (!isOnlineTownAlive(clientSession) || packet.bodyLength() != 4)) {
-      overrides.put("Result", 1);
-      return;
-    }
-    int slotIdx = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 0;
-    int capacity =
-        Math.max(8, stateDao.loadProgressionLevel(characterId, "avatar_quickslot_capacity", 8));
-    if (slotIdx < 0 || slotIdx >= capacity) {
-      overrides.put("Result", 1);
-      return;
-    }
-    overrides.put("Index", (long) slotIdx);
-    stateDao.upsertProgressionState(characterId, "avatar_quickslot_last", "REG", slotIdx);
-  }
-
-  private static void putOtherPlayerDetails(
-      Session clientSession, Packet packet, String account, Map<String, Object> overrides) {
-    String target = P12WireDecoders.tryReadWideString(packet.body());
-    overrides.put("PlayerId", target.isEmpty() ? account : target);
-    overrides.put("Serial", clientSession == null ? 0 : clientSession.playerSerial());
-    overrides.put("ClassType", "Warrior");
-    overrides.put("GameLevel", 60L);
-    overrides.put("TierAttackPower", 15000L);
-    overrides.put("AttackPowerForSecond", 25000.0F);
-    overrides.put("TotalAttackPower", 25000.0F);
-  }
-
   private static void selectAutoPetFood(P12WaveStateDao stateDao, int characterId,
       Session clientSession, Packet packet, Map<String, Object> overrides) {
     P12PetTransformBridge.handleSetAutoPetFood(
@@ -431,7 +400,8 @@ public final class P12InventoryTransformService {
     String account =
         clientSession == null || clientSession.account() == null ? "" : clientSession.account();
     if (opcode == OP_OTHER_PLAYER_DETAIL) {
-      putOtherPlayerDetails(clientSession, packet, account, overrides);
+      P12TownConvenienceService.handleOtherPlayerDetail(
+          stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_SET_AUTO_PET_FOOD) {
