@@ -6,6 +6,7 @@
 package org.jfzr.economy.zenith;
 
 import java.nio.charset.StandardCharsets;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -171,6 +172,17 @@ public final class LoopG11CashExchangeClosureRegression {
     exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
         + " name TEXT, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
         + " delete_at TEXT, updated_at TEXT)");
+    exec(db, "CREATE TABLE IF NOT EXISTS track2_mail("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL, milestone INTEGER NOT NULL,"
+        + " title TEXT NOT NULL, message TEXT NOT NULL, sent_at INTEGER NOT NULL,"
+        + " gold INTEGER NOT NULL DEFAULT 0, item TEXT NOT NULL DEFAULT '',"
+        + " quantity INTEGER NOT NULL DEFAULT 0, is_read INTEGER NOT NULL DEFAULT 0,"
+        + " claimed INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0)");
+    exec(db, "CREATE TABLE IF NOT EXISTS p4_mail_delivery("
+        + "owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+        + " source_key TEXT NOT NULL,"
+        + " mail_id INTEGER NOT NULL UNIQUE REFERENCES track2_mail(id) ON DELETE CASCADE,"
+        + " PRIMARY KEY(owner,source_key))");
     exec(db, "INSERT INTO account VALUES(1,'Seller',0,0),(2,'BuyerA',0,0),(3,'BuyerB',0,0),(4,'BuyerC',0,0)");
     exec(db, "INSERT INTO game_character VALUES"
         + "(201,1,'Seller',10000,500,NULL,'now'),"
@@ -322,6 +334,235 @@ public final class LoopG11CashExchangeClosureRegression {
           new PacketWriter().u64(9999L).toByteArray());
       check(((Number) miss.get("Result")).intValue() == 1,
           "fallback unregister for missing order explicitly sets Result=1");
+      // Fallback BuyGold for non-existent order must also return Result=1 (not 0)
+      Map<String, Object> missBuy = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
+          new PacketWriter().u64(9999L).u32(1000).u32(100).toByteArray());
+      check(((Number) missBuy.get("Result")).intValue() == 1,
+          "fallback BuyGold for missing order returns Result=1");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void assertLedgerBalanced(Database db, String label) throws Exception {
+    check(queryLong(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
+        + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L, label);
+  }
+
+  private static void verifyUnregisterOverflowFallsBackToMail() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-g11-unreg-mail-");
+    Path dbPath = dir.resolve("unreg-mail.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      seedStockSchema(db);
+      Session seller = makeSession(201, 1L, "Seller");
+      Map<String, Object> reg = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+          new PacketWriter().u32(1000).u32(100).u32(24).toByteArray());
+      long orderId = ((Number) reg.get("CashExchangeSerial")).longValue();
+      check(orderId > 0L, "overflow-unregister order created");
+
+      long nearCapGold = (long) Integer.MAX_VALUE - 10L;
+      exec(db, "UPDATE game_character SET gold=" + nearCapGold + " WHERE id=201");
+
+      Map<String, Object> cancel = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_UNREGISTER,
+          new PacketWriter().u64(orderId).toByteArray());
+      check(((Number) cancel.get("Result")).intValue() == 0,
+          "0x057A full-wallet unregister returns Result=0 via mail fallback");
+      check(wallet(db, 201)[0] == nearCapGold, "seller wallet unchanged on full-wallet unregister");
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_escrow WHERE order_id=?", orderId) == 0L,
+          "escrow cleared after full-wallet unregister");
+      long mailId = queryLong(db,
+          "SELECT id FROM track2_mail WHERE owner=201 AND gold=1000 ORDER BY id DESC LIMIT 1");
+      check(mailId > 0L, "track2_mail created 1000-gold refund mail on unregister overflow");
+      String mailAcct = "escrow:mail:201:" + mailId;
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM economy_double_entry_journal"
+              + " WHERE source_account=? AND sink_account=? AND asset_type='GOLD' AND delta_amount=1000",
+          "exchange:" + orderId, mailAcct) == 1L,
+          "ledger recorded exchange:<orderId> -> escrow:mail:<sellerId>:<mailId> GOLD transfer");
+      assertLedgerBalanced(db, "double-entry journal balanced after full-wallet unregister");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifySoftDeletedSellerForfeitAndBuyRejection() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-g11-softdel-");
+    Path dbPath = dir.resolve("softdel.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      seedStockSchema(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      Session seller = makeSession(201, 1L, "Seller");
+      Session buyer = makeSession(202, 2L, "BuyerA");
+
+      Map<String, Object> reg = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+          new PacketWriter().u32(1000).u32(100).u32(1).toByteArray());
+      long orderId = ((Number) reg.get("CashExchangeSerial")).longValue();
+      check(orderId > 0L, "order created before seller soft-delete");
+
+      long sellerGoldBefore = wallet(db, 201)[0];
+      long[] buyerBefore = wallet(db, 202);
+      exec(db, "UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=201");
+
+      // (b) Buyer attempting full or partial 0xCB21 against soft-deleted seller must be rejected
+      Map<String, Object> partialBuy = dispatch(db, buyer, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
+          new PacketWriter().u64(orderId).u32(500).u32(50).toByteArray());
+      check(((Number) partialBuy.get("Result")).intValue() == 1,
+          "partial 0xCB21 against soft-deleted seller returns Result=1");
+      Map<String, Object> fullBuy = dispatch(db, buyer, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
+          new PacketWriter().u64(orderId).u32(1000).u32(100).toByteArray());
+      check(((Number) fullBuy.get("Result")).intValue() == 1,
+          "full 0xCB21 against soft-deleted seller returns Result=1");
+      long[] buyerAfter = wallet(db, 202);
+      check(buyerAfter[0] == buyerBefore[0] && buyerAfter[1] == buyerBefore[1],
+          "buyer wallet unchanged after soft-deleted seller buy rejection");
+
+      // (a) Expiry sweep triggers CashEscrow.forfeitOrphan with no mail and no wallet credit
+      long futureMs = System.currentTimeMillis() + 100_000_000L;
+      int swept = P12EconomyService.expireCashExchangeOrders(dao, futureMs);
+      check(swept == 1, "expired soft-deleted seller order swept");
+      check(wallet(db, 201)[0] == sellerGoldBefore, "soft-deleted seller gold unchanged after expiry");
+      check(queryLong(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='track2_mail'") == 0L
+          || queryLong(db, "SELECT COUNT(*) FROM track2_mail WHERE owner=201") == 0L,
+          "no mail delivered to soft-deleted seller on expiry");
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_escrow WHERE order_id=?", orderId) == 0L,
+          "escrow cleared after orphan forfeiture");
+      check(queryLong(db,
+          "SELECT balance FROM economy_system_account WHERE account='system:orphan_escrow' AND asset='GOLD'")
+          == 1000L, "system:orphan_escrow credited 1000 GOLD for soft-deleted seller");
+      assertLedgerBalanced(db, "double-entry journal balanced after soft-deleted seller orphan forfeiture");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifyExpiredFullBuyDirectTxRejection() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-g11-exp-buy-");
+    Path dbPath = dir.resolve("exp-buy.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      seedStockSchema(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      Session seller = makeSession(201, 1L, "Seller");
+      Session buyer = makeSession(202, 2L, "BuyerA");
+
+      Map<String, Object> reg = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+          new PacketWriter().u32(1000).u32(100).u32(1).toByteArray());
+      long orderId = ((Number) reg.get("CashExchangeSerial")).longValue();
+      long pastExpiry = System.currentTimeMillis() - 60_000L;
+      exec(db, "UPDATE p12_cash_exchange_meta SET expires_at=" + pastExpiry + " WHERE order_id=" + orderId);
+
+      long[] buyerBefore = wallet(db, 202);
+      // Directly invoke P12CashExchange.buyFullOrderAtomic to test TOCTOU window without prior sweep
+      Class<?> ceClass = Class.forName("org.jfzr.feature.P12CashExchange");
+      Method buyFull = ceClass.getDeclaredMethod(
+          "buyFullOrderAtomic",
+          P12WaveStateDao.class, int.class, long.class, String.class, long.class, long.class, long.class);
+      buyFull.setAccessible(true);
+      Object outcome = buyFull.invoke(
+          null, dao, 202, orderId, "buy_gold:" + orderId, 1000L, 100L, System.currentTimeMillis());
+      check(outcome == P12StockSaveBridge.Outcome.REJECTED,
+          "direct buyFullOrderAtomic rejects expired order in-tx");
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_escrow WHERE order_id=?", orderId) == 1L,
+          "escrow preserved after expired full-buy tx rollback");
+
+      // Dispatching 0xCB21 on expired order also returns Result=1
+      Map<String, Object> res = dispatch(db, buyer, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
+          new PacketWriter().u64(orderId).u32(1000).u32(100).toByteArray());
+      check(((Number) res.get("Result")).intValue() == 1, "0xCB21 on expired order returns Result=1");
+      long[] buyerAfter = wallet(db, 202);
+      check(buyerAfter[0] == buyerBefore[0] && buyerAfter[1] == buyerBefore[1],
+          "buyer wallet unchanged after expired order buy rejection");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifySellerDiaOverflowBuyFallsBackToMail() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-g11-dia-mail-");
+    Path dbPath = dir.resolve("dia-mail.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      seedStockSchema(db);
+      Session seller = makeSession(201, 1L, "Seller");
+      Session buyerA = makeSession(202, 2L, "BuyerA");
+      Session buyerB = makeSession(203, 3L, "BuyerB");
+
+      // Full buy when seller dia is Integer.MAX_VALUE - 10
+      Map<String, Object> reg1 = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+          new PacketWriter().u32(1000).u32(100).u32(24).toByteArray());
+      long order1 = ((Number) reg1.get("CashExchangeSerial")).longValue();
+      long nearCapDia = (long) Integer.MAX_VALUE - 10L;
+      exec(db, "UPDATE game_character SET dia=" + nearCapDia + " WHERE id=201");
+
+      long[] buyerABefore = wallet(db, 202);
+      Map<String, Object> fullBuy = dispatch(db, buyerA, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
+          new PacketWriter().u64(order1).u32(1000).u32(100).toByteArray());
+      check(((Number) fullBuy.get("Result")).intValue() == 0,
+          "full 0xCB21 succeeds via mail fallback when seller dia near cap");
+      long[] buyerAAfter = wallet(db, 202);
+      check(buyerAAfter[0] == buyerABefore[0] + 1000L && buyerAAfter[1] == buyerABefore[1] - 100L,
+          "buyerA received 1000 gold and paid 100 dia");
+      check(wallet(db, 201)[1] == nearCapDia, "seller dia wallet unchanged when overflowed to mail");
+      long fullMailId = queryLong(db,
+          "SELECT m.id FROM track2_mail m JOIN mail_currency_meta c ON c.mail_id=m.id"
+              + " WHERE m.owner=201 AND m.gold=0 AND c.dia=100 AND c.mail_kind='CASH_EXCHANGE'"
+              + " ORDER BY m.id DESC LIMIT 1");
+      check(fullMailId > 0L, "mail_currency_meta recorded dia=100 CASH_EXCHANGE mail on full buy");
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM economy_double_entry_journal"
+              + " WHERE source_account='character:202' AND sink_account=? AND asset_type='DIA' AND delta_amount=100",
+          "escrow:mail:201:" + fullMailId) == 1L,
+          "full buy ledger recorded character:buyer -> escrow:mail:seller:mailId DIA transfer");
+
+      // Partial buy when seller dia is Integer.MAX_VALUE - 10
+      Map<String, Object> reg2 = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+          new PacketWriter().u32(1000).u32(100).u32(24).toByteArray());
+      long order2 = ((Number) reg2.get("CashExchangeSerial")).longValue();
+      long[] buyerBBefore = wallet(db, 203);
+      Map<String, Object> partialBuy = dispatch(db, buyerB, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
+          new PacketWriter().u64(order2).u32(400).u32(40).toByteArray());
+      check(((Number) partialBuy.get("Result")).intValue() == 0,
+          "partial 0xCB21 succeeds via mail fallback when seller dia near cap");
+      long[] buyerBAfter = wallet(db, 203);
+      check(buyerBAfter[0] == buyerBBefore[0] + 400L && buyerBAfter[1] == buyerBBefore[1] - 40L,
+          "buyerB received 400 gold and paid 40 dia");
+      long partialMailId = queryLong(db,
+          "SELECT m.id FROM track2_mail m JOIN mail_currency_meta c ON c.mail_id=m.id"
+              + " WHERE m.owner=201 AND m.gold=0 AND c.dia=40 AND c.mail_kind='CASH_EXCHANGE'"
+              + " ORDER BY m.id DESC LIMIT 1");
+      check(partialMailId > 0L, "mail_currency_meta recorded dia=40 CASH_EXCHANGE mail on partial buy");
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM economy_double_entry_journal"
+              + " WHERE source_account='character:203' AND sink_account=? AND asset_type='DIA' AND delta_amount=40",
+          "escrow:mail:201:" + partialMailId) == 1L,
+          "partial buy ledger recorded character:buyer -> escrow:mail:seller:mailId DIA transfer");
+      assertLedgerBalanced(db, "double-entry journal balanced after seller dia mail fallback");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
       P12EconomyService.clearArbitrageCache(db);
@@ -478,6 +719,10 @@ public final class LoopG11CashExchangeClosureRegression {
       verifyPartialThenCancelAndExpirySafety(db, dao);
       verifyFallbackUnregisterRejectsMissingOrder();
       verifyListDateBoundsAndClamping();
+      verifyUnregisterOverflowFallsBackToMail();
+      verifySoftDeletedSellerForfeitAndBuyRejection();
+      verifyExpiredFullBuyDirectTxRejection();
+      verifySellerDiaOverflowBuyFallsBackToMail();
       System.out.printf("{\"loopG11CashExchangeClosureAssertions\":%d,\"status\":\"PASS\"}%n", assertions);
     } finally {
       if (prevStockSync == null) {
