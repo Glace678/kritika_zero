@@ -166,9 +166,17 @@ final class GuildMembership {
       if (current != null) {
         return new GuildDao.Change(8, current, role, false);
       }
-      int error = creationError(connection, name, promotion);
-      if (error != 0) {
-        return new GuildDao.Change(error, null, role, false);
+      int nameError = creationNameError(connection, name);
+      if (nameError != 0) {
+        return new GuildDao.Change(nameError, null, role, false);
+      }
+      String cleanPromotion = GuildGovernance.sanitizeText(
+          promotion, GuildDirectory.number(connection, "MaxPromotion"), false);
+      if (cleanPromotion == null) {
+        return new GuildDao.Change(11, null, role, false);
+      }
+      if (GuildDirectory.find(connection, 0L, name) != null) {
+        return new GuildDao.Change(4, null, role, false);
       }
       CreationFunds funds = creationFunds(connection, role);
       if (funds == null) {
@@ -182,7 +190,7 @@ final class GuildMembership {
         return new GuildDao.Change(5, null, role, false);
       }
       debitCreation(connection, role, funds.gold(), cost);
-      GuildDao.Guild guild = insertGuild(connection, role, name, promotion);
+      GuildDao.Guild guild = insertGuild(connection, role, name, cleanPromotion);
       insertMember(connection, role, guild, "MASTER");
       if (owner.db.solo().enabled() && UnifiedGameLedgerRepository.enabled() && cost > 0) {
         GuildGoldJournal.record(connection, role, guild.oid(), funds.gold(), cost);
@@ -191,7 +199,7 @@ final class GuildMembership {
     });
   }
 
-  private static int creationError(Connection db, String name, String promotion) throws Exception {
+  private static int creationNameError(Connection db, String name) throws Exception {
     if (name == null || name.isBlank() || !name.equals(name.strip())
         || name.codePoints().anyMatch(codePoint -> !Character.isLetterOrDigit(codePoint))) {
       return 3;
@@ -199,10 +207,7 @@ final class GuildMembership {
     if (name.length() > GuildDirectory.number(db, "MaxGuildIdLength")) {
       return 10;
     }
-    if (promotion.length() > GuildDirectory.number(db, "MaxPromotion")) {
-      return 11;
-    }
-    return GuildDirectory.find(db, 0L, name) == null ? 0 : 4;
+    return 0;
   }
 
   private record CreationFunds(int level, long gold) {}
@@ -267,11 +272,21 @@ final class GuildMembership {
           if (GuildDirectory.current(connection, applyId) != null) {
             return new GuildDao.Change(3, currentGuild, applyId, false);
           }
+          String sanitizedMemo = GuildGovernance.sanitizeText(
+              inputApplyKey, GuildGovernance.MAX_APPLICATION_MEMO_CODE_POINTS, false);
+          if (sanitizedMemo == null) {
+            return new GuildDao.Change(1, currentGuild, applyId, false);
+          }
           if (count(connection, "guild_member", currentGuild.oid()) >= currentGuild.capacity()) {
             return new GuildDao.Change(6, currentGuild, applyId, false);
           }
-          if (count(connection, "guild_application", currentGuild.oid())
-              >= GuildDirectory.number(connection, "MaxApplicantCount")) {
+          String existingMemo = existingApplicationMemo(connection, currentGuild.oid(), applyId);
+          if (existingMemo != null && existingMemo.equals(sanitizedMemo)) {
+            return new GuildDao.Change(0, currentGuild, applyId, false);
+          }
+          if (existingMemo == null
+              && count(connection, "guild_application", currentGuild.oid())
+                  >= GuildDirectory.number(connection, "MaxApplicantCount")) {
             return new GuildDao.Change(4, currentGuild, applyId, false);
           }
           try (PreparedStatement insertGuildApplication =
@@ -279,15 +294,27 @@ final class GuildMembership {
                   "INSERT INTO guild_application VALUES(?,?,?,?) ON CONFLICT(guild_id,character_id) DO UPDATE SET memo=excluded.memo")) {
             insertGuildApplication.setLong(1, currentGuild.oid());
             insertGuildApplication.setLong(2, applyId);
-            insertGuildApplication.setString(3, inputApplyKey);
+            insertGuildApplication.setString(3, sanitizedMemo);
             insertGuildApplication.setLong(4, now());
             if (insertGuildApplication.executeUpdate() != 1) {
               throw new SQLException("Guild application was not saved");
             }
           }
-          verifyApplicationMemo(connection, currentGuild.oid(), applyId, inputApplyKey);
+          verifyApplicationMemo(connection, currentGuild.oid(), applyId, sanitizedMemo);
           return new GuildDao.Change(0, currentGuild, applyId, true);
         });
+  }
+
+  private static String existingApplicationMemo(Connection db, long guild, long role)
+      throws SQLException {
+    String sql = "SELECT memo FROM guild_application WHERE guild_id=? AND character_id=?";
+    try (var query = db.prepareStatement(sql)) {
+      query.setLong(1, guild);
+      query.setLong(2, role);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? Objects.toString(rows.getString(1), "") : null;
+      }
+    }
   }
 
   private static void verifyApplicationMemo(Connection db, long guild, long role, String memo)
