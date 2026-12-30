@@ -209,6 +209,10 @@ public final class P12WaveStateDao {
     return WaveCharacterState.getPreference(this, characterId, prefKey, fallback);
   }
 
+  public String getPreferenceReadOnly(int characterId, String prefKey, String fallback) {
+    return WaveCharacterState.getPreferenceReadOnly(this, characterId, prefKey, fallback);
+  }
+
   public int grantEntitlement(
       int characterId, String productKey, int quantityDelta, long expiresAt) {
     return WaveCharacterState.grantEntitlement(

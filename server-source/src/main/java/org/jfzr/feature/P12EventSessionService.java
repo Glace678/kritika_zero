@@ -9,8 +9,12 @@ package org.jfzr.feature;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.SessionValuesDao;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.progression.social.EventRequests;
@@ -27,6 +31,10 @@ public final class P12EventSessionService {
   public static final int OP_UPDATE_CUSTOM_CUT_MENU = 0xC85B;
   public static final int OP_UPDATE_CUSTOM_HUD_OFFSET = 0xDEDD;
   public static final int OP_UPDATE_PLAYER_OPTION = 0x5C9F;
+  public static final int S2C_PLAYER_OPTION = 0xB554;
+  public static final int S2C_SYNC_CUSTOM_CUT_MENU = 0xE9D9;
+  private static final int MAX_WIRE_STRING_LEN = 65_534;
+  private static final String LEGACY_SAVED_PLACEHOLDER = "SAVED";
   public static final int OP_CREATE_SECOND_PWD = 0x22E7;
   public static final int OP_DELETE_SECOND_PWD_RESET = 0x3B22;
   public static final int OP_RESET_SECOND_PWD = 0x6995;
@@ -78,6 +86,64 @@ public final class P12EventSessionService {
         stateDao, characterId, OP_UPDATE_PLAYER_OPTION);
   }
 
+  public static boolean loadAllowDisplayPlayerInfo(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return true;
+    }
+    String stored = stateDao.getPreferenceReadOnly(characterId, "allow_display_info", "");
+    return stored == null || !"false".equalsIgnoreCase(stored.trim());
+  }
+
+  public static boolean loadAnonymityState(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return false;
+    }
+    String stored = stateDao.getPreferenceReadOnly(characterId, "anonymity_state", "");
+    return stored != null && "true".equalsIgnoreCase(stored.trim());
+  }
+
+  public static String loadCustomCutMenu(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return "";
+    }
+    String stored = stateDao.getPreferenceReadOnly(characterId, "custom_cut_menu", "");
+    if (stored == null || stored.isEmpty() || LEGACY_SAVED_PLACEHOLDER.equals(stored)) {
+      return "";
+    }
+    return stored.length() <= MAX_WIRE_STRING_LEN ? stored : "";
+  }
+
+  public static List<Packet> buildEntryPreferencePackets(
+      P12WaveStateDao stateDao, int characterId, String playerName) {
+    if (stateDao == null || characterId <= 0) {
+      return List.of();
+    }
+    List<Packet> packets = new ArrayList<>(2);
+    byte[] playerOption = loadPlayerOption(stateDao, characterId);
+    if (playerOption.length > 0 && playerOption.length <= MAX_WIRE_STRING_LEN) {
+      String compressedOption = new String(playerOption, StandardCharsets.ISO_8859_1);
+      packets.add(
+          P12BinaryWireCodec.encodeS2c(
+              S2C_PLAYER_OPTION,
+              Map.of(
+                  "OidPlayer",
+                  (long) characterId,
+                  "PlayerId",
+                  playerName == null ? "" : playerName,
+                  "CompressedOption",
+                  compressedOption,
+                  "Result",
+                  0)));
+    }
+    String customCutMenu = loadCustomCutMenu(stateDao, characterId);
+    if (!customCutMenu.isEmpty()) {
+      packets.add(
+          P12BinaryWireCodec.encodeS2c(
+              S2C_SYNC_CUSTOM_CUT_MENU, Map.of("CustomCutMenu", customCutMenu)));
+    }
+    return List.copyOf(packets);
+  }
+
   public static void handleWave5(
       P12WaveStateDao stateDao,
       int characterId,
@@ -87,7 +153,7 @@ public final class P12EventSessionService {
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if ("SessionSystem".equals(systemName)) {
-      handleSession(stateDao, characterId, opcode, packet, overrides);
+      handleSession(stateDao, characterId, clientSession, opcode, packet, overrides);
       return;
     }
     try {
@@ -131,6 +197,7 @@ public final class P12EventSessionService {
   private static void handleSession(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
@@ -150,11 +217,11 @@ public final class P12EventSessionService {
       stateDao.putPreference(characterId, "captcha_validated", "true");
       return;
     }
-    handleSessionPreferences(stateDao, characterId, opcode, packet);
+    handleSessionPreferences(stateDao, characterId, clientSession, opcode, packet);
   }
 
   private static void handleSessionPreferences(
-      P12WaveStateDao stateDao, int characterId, int opcode, Packet packet) {
+      P12WaveStateDao stateDao, int characterId, Session clientSession, int opcode, Packet packet) {
     if (opcode == OP_SET_ALLOW_DISPLAY_INFO && packet.bodyLength() >= 9) {
       boolean allowed = (packet.body()[8] & 0xFF) != 0;
       stateDao.putPreference(characterId, "allow_display_info", Boolean.toString(allowed));
@@ -163,11 +230,15 @@ public final class P12EventSessionService {
     if (opcode == OP_SET_ANONYMITY_STATE && packet.bodyLength() >= 1) {
       boolean anonymous = (packet.body()[0] & 0xFF) != 0;
       stateDao.putPreference(characterId, "anonymity_state", Boolean.toString(anonymous));
+      long accountId = clientSession == null ? 0L : clientSession.accountId();
+      SessionValuesDao.updateAnonymity(stateDao.database(), accountId, anonymous);
       return;
     }
     if (opcode == OP_UPDATE_CUSTOM_CUT_MENU) {
-      stateDao.putPreference(
-          characterId, "custom_cut_menu", P12WireDecoders.tryReadWideString(packet.body()));
+      String menu = P12WireDecoders.tryReadWideString(packet.body());
+      if (!menu.isEmpty() && menu.length() <= MAX_WIRE_STRING_LEN) {
+        stateDao.putPreference(characterId, "custom_cut_menu", menu);
+      }
       return;
     }
     if (opcode == OP_UPDATE_CUSTOM_HUD_OFFSET || opcode == OP_UPDATE_PLAYER_OPTION) {

@@ -182,6 +182,14 @@ public final class SessionValuesDao {
     }
   }
 
+  public boolean isAnonymity(long accountId) {
+    return WaveCharacterState.isAnonymity(this.db, accountId);
+  }
+
+  public static boolean updateAnonymity(Database db, long accountId, boolean anonymous) {
+    return WaveCharacterState.updateAnonymity(db, accountId, anonymous);
+  }
+
   public static void ensureSecurityOption(Connection connection, long ensureSecurityOptionId)
       throws SQLException {
     try (PreparedStatement updateAccountProtocolOption =
