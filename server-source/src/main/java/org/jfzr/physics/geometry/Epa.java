@@ -62,7 +62,10 @@ public final class Epa {
         if (seed == null) {
             return new Result(State.NO_INTERIOR_SEED, 0, Double.POSITIVE_INFINITY, Vec3.ZERO, 0, 0, 0, 0);
         }
-        Hull hull = new Hull(seed);
+        Hull hull = Hull.tryCreate(seed);
+        if (hull == null) {
+            return new Result(State.NO_INTERIOR_SEED, 0, Double.POSITIVE_INFINITY, Vec3.ZERO, 0, 0, 0, 0);
+        }
         return hull.refine(support, tolerance);
     }
 
@@ -150,11 +153,30 @@ public final class Epa {
         private Topology topology;
         private int expansions;
 
-        Hull(List<Vec3> seed) {
-            vertices = new ArrayList<>(seed);
-            faces = List.of(outwardFace(0, 1, 2), outwardFace(0, 1, 3),
-                    outwardFace(0, 2, 3), outwardFace(1, 2, 3));
-            topology = verifyTopology(faces);
+        private Hull(List<Vec3> vertices, List<Face> faces, Topology topology) {
+            this.vertices = vertices;
+            this.faces = faces;
+            this.topology = topology;
+        }
+
+        static Hull tryCreate(List<Vec3> seed) {
+            if (seed.size() < 4) {
+                return null;
+            }
+            List<Vec3> vertices = new ArrayList<>(seed);
+            Face f0 = outwardFace(vertices, 0, 1, 2);
+            Face f1 = outwardFace(vertices, 0, 1, 3);
+            Face f2 = outwardFace(vertices, 0, 2, 3);
+            Face f3 = outwardFace(vertices, 1, 2, 3);
+            if (f0 == null || f1 == null || f2 == null || f3 == null) {
+                return null;
+            }
+            List<Face> faces = List.of(f0, f1, f2, f3);
+            Topology topology = verifyTopology(faces);
+            if (topology == null) {
+                return null;
+            }
+            return new Hull(vertices, faces, topology);
         }
 
         Result refine(Gjk.Support support, double tolerance) {
@@ -202,8 +224,8 @@ public final class Epa {
 
         private boolean completeExpansion(Set<Edge> horizon, List<Face> kept, int tip) {
             for (Edge edge : horizon) {
-                Face added = face(edge.from, edge.to, tip);
-                if (added == null || added.distance <= 0) {
+                Face added = face(vertices, edge.from, edge.to, tip);
+                if (added == null || !(added.distance > 0) || !Double.isFinite(added.distance)) {
                     return false;
                 }
                 kept.add(added);
@@ -217,25 +239,63 @@ public final class Epa {
             return true;
         }
 
-        private Face outwardFace(int first, int second, int third) {
-            Face face = face(first, second, third);
+        private static Face outwardFace(List<Vec3> vertices, int first, int second, int third) {
+            Face face = face(vertices, first, second, third);
             if (face == null) {
-                throw new IllegalArgumentException("degenerate EPA seed");
+                return null;
             }
             if (face.distance < 0) {
-                return face(first, third, second);
+                face = face(vertices, first, third, second);
+            }
+            if (face == null || !(face.distance > 0) || !Double.isFinite(face.distance)) {
+                return null;
             }
             return face;
         }
 
-        private Face face(int first, int second, int third) {
+        private static Face face(List<Vec3> vertices, int first, int second, int third) {
             Vec3 anchor = vertices.get(first);
-            Vec3 normal = vertices.get(second).minus(anchor).cross(vertices.get(third).minus(anchor));
-            if (!(normal.normSquared() > 0)) {
+            Vec3 firstEdge = vertices.get(second).minus(anchor);
+            Vec3 secondEdge = vertices.get(third).minus(anchor);
+            double maxAbs = Math.max(maxComponentAbs(firstEdge), maxComponentAbs(secondEdge));
+            if (!(maxAbs > 0)) {
                 return null;
             }
-            Vec3 unit = normal.normalized();
-            return new Face(first, second, third, unit, unit.dot(anchor));
+            int shift = -Math.getExponent(maxAbs);
+            Vec3 normal = scaleVector(firstEdge, shift).cross(scaleVector(secondEdge, shift));
+            Vec3 unit = normalizeScaled(normal);
+            if (unit == null) {
+                return null;
+            }
+            double distance = unit.dot(anchor);
+            if (!Double.isFinite(distance)) {
+                return null;
+            }
+            return new Face(first, second, third, unit, distance);
+        }
+
+        private static double maxComponentAbs(Vec3 vector) {
+            return Math.max(Math.abs(vector.x()), Math.max(Math.abs(vector.y()), Math.abs(vector.z())));
+        }
+
+        private static Vec3 scaleVector(Vec3 vector, int shift) {
+            return new Vec3(
+                    Math.scalb(vector.x(), shift),
+                    Math.scalb(vector.y(), shift),
+                    Math.scalb(vector.z(), shift));
+        }
+
+        private static Vec3 normalizeScaled(Vec3 vector) {
+            double maxAbs = maxComponentAbs(vector);
+            if (!(maxAbs > 0)) {
+                return null;
+            }
+            Vec3 scaled = scaleVector(vector, -Math.getExponent(maxAbs));
+            double length = scaled.norm();
+            if (!(length > 0) || !Double.isFinite(length)) {
+                return null;
+            }
+            return scaled.times(1.0 / length);
         }
 
         private Result result(State state, Face face, double upper) {
