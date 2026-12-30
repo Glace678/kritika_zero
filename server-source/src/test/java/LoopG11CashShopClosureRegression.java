@@ -9,15 +9,20 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
+import org.jfzr.data.DirectPurchaseMigration;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 
@@ -286,24 +291,275 @@ public final class LoopG11CashShopClosureRegression {
         "rejected VIP boost leaves entitlement expires_at untouched");
   }
 
+  private static Packet dispatchRaw(Database db, Session actor, int opcode, byte[] body) {
+    List<Packet> sink = new ArrayList<>();
+    P12WaveRouter.dispatch(db, actor, new Packet(opcode, body), sink::add);
+    return sink.isEmpty() ? null : sink.get(0);
+  }
+
+  private record DecodedConstraintEntry(
+      long oidProduct, int reasonCode, int remainQuantity, long remainDays, boolean buyable) {}
+
+  private record DecodedConstraintReply(int result, List<DecodedConstraintEntry> entries) {}
+
+  private static DecodedConstraintReply decodeConstraintReply(Packet packet) {
+    check(packet != null && packet.opcode() == 0x9F6B, "0x279C replies with 0x9F6B");
+    PacketReader reader = new PacketReader(packet.body());
+    int result = (int) reader.u32();
+    int tag16 = reader.u16();
+    int type16 = reader.u16();
+    check(tag16 == 48233 && type16 == P12BinaryWireCodec.ARRAY_TYPE_TAG,
+        "0x9F6B CheckList array header matches 48233|14652");
+    int count = (int) reader.u32();
+    List<DecodedConstraintEntry> entries = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      int itemTag = reader.u16();
+      int elemType = reader.u16();
+      check(itemTag == P12BinaryWireCodec.itemTag16(i),
+          "0x9F6B CheckList item_" + i + " tag matches");
+      check(elemType == P12EconomyService.CASHSHOP_CONSTRAINT_ENTRY_TYPE16,
+          "0x9F6B CheckList item_" + i + " elemType16 matches");
+      long oid = reader.u32();
+      int reason = (int) reader.u32();
+      int remainQty = (int) reader.u32();
+      long remainDays = reader.u32();
+      boolean buyable = reader.u8() != 0;
+      entries.add(new DecodedConstraintEntry(oid, reason, remainQty, remainDays, buyable));
+    }
+    check(reader.remaining() == 0, "0x9F6B reply has no trailing unread bytes");
+    return new DecodedConstraintReply(result, entries);
+  }
+
+  private static byte[] encodeAllmOidArray(long... oids) {
+    PacketWriter writer = new PacketWriter()
+        .u16(48233)
+        .u16(P12BinaryWireCodec.ARRAY_TYPE_TAG)
+        .u32(oids.length);
+    for (long oid : oids) {
+      writer.u32(oid);
+    }
+    return writer.toByteArray();
+  }
+
+  private static void seedUnifiedPrecheckSchema(Database db) throws Exception {
+    exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+        + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
+    exec(db, "CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,"
+        + " vip_step INTEGER NOT NULL DEFAULT 0, membership_expire TEXT DEFAULT '')");
+    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+        + " name TEXT, class_id INTEGER NOT NULL DEFAULT 1, level INTEGER NOT NULL DEFAULT 1,"
+        + " gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
+        + " delete_at TEXT, updated_at TEXT)");
+    exec(db, "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER,"
+        + " category TEXT DEFAULT '', price_point INTEGER, discount_price INTEGER DEFAULT 0,"
+        + " on_shelf INTEGER, is_cash_usable INTEGER, is_gold_usable INTEGER DEFAULT 0,"
+        + " usable_class INTEGER DEFAULT 0, min_level INTEGER DEFAULT 0, max_level INTEGER DEFAULT 0,"
+        + " is_buyable_vip INTEGER DEFAULT 0, sale_period_start TEXT DEFAULT '',"
+        + " sale_period_end TEXT DEFAULT '', limit_week TEXT DEFAULT '', limit_time TEXT DEFAULT '',"
+        + " purchase_limit INTEGER DEFAULT 0, account_max_quantity INTEGER DEFAULT 0,"
+        + " purchase_interval INTEGER DEFAULT 0, sold_count INTEGER DEFAULT 0,"
+        + " limit_product_count INTEGER DEFAULT 0)");
+    exec(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
+        + " price_point INTEGER, cash_point_after INTEGER, result TEXT,"
+        + " at TEXT DEFAULT CURRENT_TIMESTAMP)");
+    DirectPurchaseMigration.apply(db);
+    exec(db, "INSERT INTO account VALUES(1,'LowLvl',50000,0),(2,'HighLvl',50000,0)");
+    exec(db, "INSERT INTO game_character VALUES"
+        + "(201,1,'LowLvl',1,10,10000,500,NULL,'now'),"
+        + "(202,2,'HighLvl',1,25,10000,500,NULL,'now')");
+    exec(db, "INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,"
+        + "is_cash_usable,usable_class,min_level,max_level,purchase_limit,account_max_quantity,"
+        + "purchase_interval,sold_count,limit_product_count) VALUES"
+        + "('normal_avatar_20001',20001,'AVATAR',200,1,1,0,0,0,5,0,0,0,10),"
+        + "('normal_offshelf_20002',20002,'AVATAR',200,0,1,0,0,0,0,0,0,0,0),"
+        + "('normal_limited_20003',20003,'CONSUME',100,1,1,0,0,0,1,0,0,0,0),"
+        + "('level_gated_20004',20004,'CONSUME',150,1,1,0,20,30,0,0,0,0,0),"
+        + "('entitlement_5d2',20005,'ENTITLEMENT',100,1,1,0,0,0,0,0,7,0,0)");
+    exec(db, "INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,"
+        + "cash_point_after,result) VALUES(2,202,'normal_limited_20003',100,49900,'OK')");
+  }
+
+  private static void verifyUnifiedPrecheckAndBatchConstraints(Database db) throws Exception {
+    Session lowChar = makeSession(201, 1L, "LowLvl");
+    Session highChar = makeSession(202, 2L, "HighLvl");
+
+    long cashBefore = queryLong(db, "SELECT cash_point FROM account WHERE id=2");
+    long soldBefore = queryLong(db, "SELECT sold_count FROM cash_product WHERE oid_product=20001");
+    long directSoldBefore = queryLong(db,
+        "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104000115");
+    long logCountBefore = queryLong(db, "SELECT COUNT(*) FROM cash_purchase_log");
+
+    // 1. Unified 0x0353 across normal cash_product, official direct_purchase_product, and entitlement
+    Map<String, Object> normalCheck =
+        dispatch(db, highChar, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(20001).toByteArray());
+    check(((Number) normalCheck.get("Result")).intValue() == 0,
+        "0x0353 accepts on-shelf normal cash_product 20001");
+    Map<String, Object> directCheck =
+        dispatch(db, highChar, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(104000115).toByteArray());
+    check(((Number) directCheck.get("Result")).intValue() == 0,
+        "0x0353 accepts official direct_purchase_product 104000115");
+    Map<String, Object> entCheck =
+        dispatch(db, highChar, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(20005).toByteArray());
+    check(((Number) entCheck.get("Result")).intValue() == 0,
+        "0x0353 accepts eligible entitlement product 20005");
+    Map<String, Object> offShelfCheck =
+        dispatch(db, highChar, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(20002).toByteArray());
+    check(((Number) offShelfCheck.get("Result")).intValue() == 1,
+        "0x0353 rejects off-shelf normal cash_product 20002");
+
+    // 2. Character level gate (min_level=20, max_level=30)
+    Map<String, Object> lowLvlCheck =
+        dispatch(db, lowChar, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(20004).toByteArray());
+    check(((Number) lowLvlCheck.get("Result")).intValue() == 1,
+        "0x0353 rejects level 10 character for min_level=20 product");
+    Map<String, Object> highLvlCheck =
+        dispatch(db, highChar, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(20004).toByteArray());
+    check(((Number) highLvlCheck.get("Result")).intValue() == 0,
+        "0x0353 accepts level 25 character for min_level=20..max_level=30 product");
+    exec(db, "UPDATE game_character SET level=35 WHERE id=202");
+    check(((Number) dispatch(db, highChar, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(20004).toByteArray()).get("Result")).intValue() == 1,
+        "0x0353 rejects level 35 character for max_level=30 product");
+    exec(db, "UPDATE game_character SET level=25 WHERE id=202");
+
+    // 3. Batch constraint check 0x279C -> 0x9F6B (buyable normal + over-limit + unknown)
+    DecodedConstraintReply batchReply =
+        decodeConstraintReply(
+            dispatchRaw(db, highChar, P12EconomyService.OP_CASHSHOP_CHECK_CONSTRAINT,
+                encodeAllmOidArray(20001L, 20003L, 999999L)));
+    check(batchReply.result() == 0, "0x279C returns Result=0 for valid 3-item batch");
+    check(batchReply.entries().size() == 3, "0x9F6B CheckList returns 3 entries matching input");
+    DecodedConstraintEntry e0 = batchReply.entries().get(0);
+    DecodedConstraintEntry e1 = batchReply.entries().get(1);
+    DecodedConstraintEntry e2 = batchReply.entries().get(2);
+    check(e0.oidProduct() == 20001L && e0.buyable() && e0.reasonCode() == 0 && e0.remainQuantity() == 5,
+        "0x9F6B entry 0 reports normal product 20001 buyable with remainQty=5");
+    check(e1.oidProduct() == 20003L && !e1.buyable() && e1.reasonCode() == 9 && e1.remainQuantity() == 0,
+        "0x9F6B entry 1 reports over-limit product 20003 rejected with reason=LIMIT_REACHED");
+    check(e2.oidProduct() == 999999L && !e2.buyable() && e2.reasonCode() == 1 && e2.remainQuantity() == 0,
+        "0x9F6B entry 2 reports unknown product 999999 rejected with reason=NOT_FOUND");
+
+    // Verify duplicate + direct purchase + off-shelf in a single batch
+    DecodedConstraintReply mixedReply =
+        decodeConstraintReply(
+            dispatchRaw(db, highChar, P12EconomyService.OP_CASHSHOP_CHECK_CONSTRAINT,
+                new PacketWriter().u32(4).u32(104000115).u32(20002).u32(20001).u32(20001).toByteArray()));
+    check(mixedReply.result() == 0 && mixedReply.entries().size() == 4,
+        "0x279C handles direct purchase, off-shelf, and duplicate OIDs");
+    check(mixedReply.entries().get(0).buyable() && mixedReply.entries().get(0).oidProduct() == 104000115L,
+        "0x9F6B reports official direct_purchase_product 104000115 buyable");
+    check(!mixedReply.entries().get(1).buyable() && mixedReply.entries().get(1).reasonCode() == 2,
+        "0x9F6B reports off-shelf product 20002 rejected with reason=OFF_SHELF");
+    check(mixedReply.entries().get(2).buyable() && mixedReply.entries().get(3).buyable(),
+        "0x9F6B preserves duplicate OIDs without dropping items");
+
+    // Verify empty and oversized batch rejection
+    DecodedConstraintReply emptyReply =
+        decodeConstraintReply(
+            dispatchRaw(db, highChar, P12EconomyService.OP_CASHSHOP_CHECK_CONSTRAINT, new byte[0]));
+    check(emptyReply.result() == 1 && emptyReply.entries().isEmpty(),
+        "0x279C rejects empty list with Result=1 and empty CheckList");
+    PacketWriter oversized = new PacketWriter().u32(257);
+    for (int i = 0; i < 257; i++) {
+      oversized.u32(20001);
+    }
+    DecodedConstraintReply oversizedReply =
+        decodeConstraintReply(
+            dispatchRaw(db, highChar, P12EconomyService.OP_CASHSHOP_CHECK_CONSTRAINT, oversized.toByteArray()));
+    check(oversizedReply.result() == 1 && oversizedReply.entries().isEmpty(),
+        "0x279C rejects oversized batch (>256) with Result=1");
+
+    // Verify zero side effects from all 0x0353 and 0x279C read-only queries
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=2") == cashBefore,
+        "0x0353/0x279C leave cash_point unchanged");
+    check(queryLong(db, "SELECT sold_count FROM cash_product WHERE oid_product=20001") == soldBefore,
+        "0x0353/0x279C leave cash_product.sold_count unchanged");
+    check(queryLong(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104000115")
+            == directSoldBefore,
+        "0x0353/0x279C leave direct_purchase_product.sold_count unchanged");
+    check(queryLong(db, "SELECT COUNT(*) FROM cash_purchase_log") == logCountBefore,
+        "0x0353/0x279C do not insert cash_purchase_log rows");
+
+    // 4. Purchase interval cooldown (purchase_interval = 7 on entitlement_5d2 / oid 20005)
+    Map<String, Object> firstBuy =
+        dispatch(db, highChar, P12EconomyService.OP_CASHSHOP_EXPAND_SOUL, new byte[0]);
+    check(((Number) firstBuy.get("Result")).intValue() == 0,
+        "First purchase of purchase_interval=7 product succeeds");
+    Map<String, Object> cooldownPrecheck =
+        dispatch(db, highChar, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(20005).toByteArray());
+    check(((Number) cooldownPrecheck.get("Result")).intValue() == 1
+            && ((Number) cooldownPrecheck.get("RemainDate")).longValue() == 7L,
+        "Immediate 0x0353 after purchase returns cooldown rejection with RemainDate=7");
+    Map<String, Object> cooldownRebuy =
+        dispatch(db, highChar, P12EconomyService.OP_CASHSHOP_EXPAND_SOUL, new byte[0]);
+    check(((Number) cooldownRebuy.get("Result")).intValue() == 1,
+        "Immediate repurchase during purchase_interval cooldown is rejected");
+    DecodedConstraintReply cooldownBatch =
+        decodeConstraintReply(
+            dispatchRaw(db, highChar, P12EconomyService.OP_CASHSHOP_CHECK_CONSTRAINT,
+                encodeAllmOidArray(20005L)));
+    check(cooldownBatch.result() == 0
+            && !cooldownBatch.entries().get(0).buyable()
+            && cooldownBatch.entries().get(0).reasonCode() == 7
+            && cooldownBatch.entries().get(0).remainDays() == 7L,
+        "0x279C reports cooldown active with reason=7 and remainDays=7");
+
+    String eightDaysAgo =
+        LocalDateTime.now(ZoneId.of("Asia/Shanghai"))
+            .minusDays(8)
+            .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "UPDATE cash_purchase_log SET at=? WHERE character_id=202 AND product_id='entitlement_5d2'")) {
+      ps.setString(1, eightDaysAgo);
+      ps.executeUpdate();
+    }
+    Map<String, Object> afterCooldownCheck =
+        dispatch(db, highChar, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(20005).toByteArray());
+    check(((Number) afterCooldownCheck.get("Result")).intValue() == 0
+            && ((Number) afterCooldownCheck.get("RemainDate")).longValue() == 0L,
+        "0x0353 returns buyable again after backdating purchase timestamp by 8 days");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-g11-cashshop-closure-");
     Path dbPath = dir.resolve("closure.db");
+    Path unifiedDbPath = dir.resolve("unified.db");
     Database db = new Database(dbPath.toString());
+    Database unifiedDb = new Database(unifiedDbPath.toString());
     try {
       seedSchema(db);
       P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
       verifySoulQuotaClosure(dbPath, db, dao);
       verifyCheckBuyableParity(db);
       verifyVipBoostStacking(db);
+
+      seedUnifiedPrecheckSchema(unifiedDb);
+      verifyUnifiedPrecheckAndBatchConstraints(unifiedDb);
       System.out.printf("{\"loopG11CashShopClosureAssertions\":%d,\"status\":\"PASS\"}%n", assertions);
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
       P12EconomyService.clearArbitrageCache(db);
       db.close();
+      P12WaveRouter.shutdownBatchEngine(unifiedDb);
+      P12EconomyService.clearArbitrageCache(unifiedDb);
+      unifiedDb.close();
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(Path.of(dbPath + "-wal"));
       Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(unifiedDbPath);
+      Files.deleteIfExists(Path.of(unifiedDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(unifiedDbPath + "-shm"));
       Files.deleteIfExists(dir);
     }
   }

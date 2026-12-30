@@ -59,6 +59,7 @@ public final class P12EconomyService {
   public static final int OP_CASHSHOP_CHECK_BUYABLE = 0x0353;
   public static final int OP_CASHSHOP_EXPAND_SOUL = 0x05D2;
   public static final int OP_CASHSHOP_RENEW_INTRUSION = 0x2184;
+  public static final int OP_CASHSHOP_CHECK_CONSTRAINT = 0x279C;
   public static final int OP_CASHSHOP_VIP_BOOST = 0x4977;
   public static final int OP_CASHSHOP_HOT_LIST = 0x535C;
   public static final int OP_CASHSHOP_BANK_EXPAND = 0x7E88;
@@ -77,6 +78,8 @@ public final class P12EconomyService {
   private static final long MAX_BET_STAKE = 10_000_000L;
   public static final int LUCKY_RANK_ENTRY_TYPE16 = OpcodeHash.hash16("Apple::LuckyNumbersRankInfo");
   public static final int LUCKY_LANTERN_RANK_ENTRY_TYPE16 = OpcodeHash.hash16("Apple::LuckyLanternRankInfo");
+  public static final int CASHSHOP_CONSTRAINT_ENTRY_TYPE16 =
+      OpcodeHash.hash16("Apple::CashShopPurchaseConstraintInfo");
 
   private static final String LUCKY_LEDGER_SINK = "sink:lucky";
   private static final AtomicLong LUCKY_LEDGER_SEQ = new AtomicLong();

@@ -8,6 +8,8 @@ package org.jfzr.feature;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.DayOfWeek;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -17,6 +19,8 @@ import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
+import org.jfzr.economy.TradeModels;
+import org.jfzr.protocol.RoleProtocolDefaults;
 
 final class CashShopCatalogPolicy {
   private static final DateTimeFormatter DATE_TIME_SEC =
@@ -52,6 +56,141 @@ final class CashShopCatalogPolicy {
       int isBuyableVip,
       String memo,
       boolean allowBound) {}
+
+  record CooldownResult(boolean allowed, long remainDays, boolean logUnavailable) {}
+
+  static boolean withinLevelRange(int level, boolean hasLevelColumn, int minLevel, int maxLevel) {
+    if (minLevel > 0 && (!hasLevelColumn || level < minLevel)) {
+      return false;
+    }
+    if (maxLevel > 0 && (!hasLevelColumn || level > maxLevel)) {
+      return false;
+    }
+    return true;
+  }
+
+  static boolean withinSalePeriodMicros(long salePeriodMicros, LocalDateTime now) {
+    if (salePeriodMicros < 0L) {
+      return false;
+    }
+    if (salePeriodMicros == 0L) {
+      return true;
+    }
+    return salePeriodMicros >= RoleProtocolDefaults.micros(now);
+  }
+
+  static CooldownResult evaluatePurchaseCooldown(
+      Connection connection,
+      long accountId,
+      int characterId,
+      String productId,
+      int purchaseIntervalDays,
+      LocalDateTime now)
+      throws SQLException {
+    return evaluatePurchaseCooldown(
+        connection, accountId, characterId, productId, purchaseIntervalDays, now, null);
+  }
+
+  static CooldownResult evaluatePurchaseCooldown(
+      Connection connection,
+      long accountId,
+      int characterId,
+      String productId,
+      int purchaseIntervalDays,
+      LocalDateTime now,
+      Set<String> cachedLogColumns)
+      throws SQLException {
+    if (purchaseIntervalDays < 0) {
+      return new CooldownResult(false, 0L, true);
+    }
+    if (purchaseIntervalDays == 0) {
+      return new CooldownResult(true, 0L, false);
+    }
+    if (!TradeModels.tableExists(connection, "cash_purchase_log")) {
+      return new CooldownResult(false, 0L, true);
+    }
+    Set<String> cols =
+        cachedLogColumns != null ? cachedLogColumns : loadTableColumns(connection, "cash_purchase_log");
+    String tsColumn = resolveLogTimestampColumn(cols);
+    if (tsColumn == null) {
+      return new CooldownResult(false, 0L, true);
+    }
+    String rawLastAt = queryLatestPurchaseTimestamp(connection, tsColumn, accountId, characterId, productId);
+    if (rawLastAt == null) {
+      return new CooldownResult(true, 0L, false);
+    }
+    LocalDateTime lastAt = parsePurchaseTimestamp(rawLastAt);
+    if (lastAt == null) {
+      return new CooldownResult(false, purchaseIntervalDays, false);
+    }
+    LocalDateTime unlockAt = lastAt.plusDays(purchaseIntervalDays);
+    if (!now.isBefore(unlockAt)) {
+      return new CooldownResult(true, 0L, false);
+    }
+    long remainSeconds = Duration.between(now, unlockAt).getSeconds();
+    long remainDays = Math.max(1L, (remainSeconds + 86_399L) / 86_400L);
+    return new CooldownResult(false, remainDays, false);
+  }
+
+  private static String resolveLogTimestampColumn(Set<String> cols) {
+    if (cols.contains("at")) {
+      return "at";
+    }
+    if (cols.contains("created_at")) {
+      return "created_at";
+    }
+    if (cols.contains("purchased_at")) {
+      return "purchased_at";
+    }
+    return null;
+  }
+
+  private static String queryLatestPurchaseTimestamp(
+      Connection connection, String tsColumn, long accountId, int characterId, String productId)
+      throws SQLException {
+    String sql =
+        "SELECT " + tsColumn + " FROM cash_purchase_log"
+            + " WHERE (character_id = ? OR account_id = ?) AND product_id = ? AND result = 'OK'"
+            + " ORDER BY " + tsColumn + " DESC, rowid DESC LIMIT 1";
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setLong(2, accountId);
+      statement.setString(3, productId);
+      try (var rows = statement.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
+      }
+    }
+  }
+
+  private static LocalDateTime parsePurchaseTimestamp(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return null;
+    }
+    String trimmed = raw.trim();
+    if (isAllDigits(trimmed)) {
+      try {
+        long value = Long.parseLong(trimmed);
+        Instant instant =
+            value > 10_000_000_000L ? Instant.ofEpochMilli(value) : Instant.ofEpochSecond(value);
+        return LocalDateTime.ofInstant(instant, DailyGrants.ZONE);
+      } catch (RuntimeException invalid) {
+        return null;
+      }
+    }
+    return parseBoundaryTime(trimmed, false);
+  }
+
+  private static boolean isAllDigits(String text) {
+    if (text.isEmpty()) {
+      return false;
+    }
+    for (int i = 0; i < text.length(); i++) {
+      if (!Character.isDigit(text.charAt(i))) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   static int effectivePrice(int pricePoint, int discountPrice) {
     if (discountPrice > 0 && discountPrice <= pricePoint) {
