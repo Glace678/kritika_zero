@@ -28,6 +28,7 @@ import org.jfzr.social.community.SocialBody;
 /** Natural-day deduplicated attendance roulette state machine and atomic reward grantor. */
 public final class P12AttendanceRouletteService {
   public static final String DEFAULT_EVENT_ID = "DEFAULT";
+  public static final String REGULAR_EVENT_ID = "REGULAR_ATTENDANCE";
   public static final int ROULETTE_SLOTS = 12;
   public static final int RESULT_OK = 0;
   public static final int RESULT_REJECTED = 1;
@@ -178,6 +179,10 @@ public final class P12AttendanceRouletteService {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
+    if (opcode == P12EventSessionService.OP_EVENT_ATTENDANCE) {
+      claimRegularAttendance(stateDao, characterId, packet, overrides);
+      return true;
+    }
     if (opcode == P12EventSessionService.OP_EVENT_ATTEND_ROULETTE) {
       playRoulette(stateDao, characterId, packet, overrides);
       return true;
@@ -191,6 +196,34 @@ public final class P12AttendanceRouletteService {
       return true;
     }
     return false;
+  }
+
+  public void claimRegularAttendance(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    SocialBody.require(stateDao != null && characterId > 0 && packet != null, "invalid attendance request");
+    String eventId = parseAttendanceEventId(packet);
+    ensureSchema(stateDao);
+    LocalDate today = DailyGrants.businessDay(clock.instant());
+    long nowMillis = clock.millis();
+    SpinOutcome outcome = stateDao.runAtomic(true, connection ->
+        executeSpinInTx(connection, characterId, eventId, today, nowMillis));
+    if (outcome.duplicate()) {
+      throw new BusinessRejectionException("already attended today: " + eventId);
+    }
+    overrides.put("Result", RESULT_OK);
+    if (outcome.stockGoldUpdated()) {
+      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+    }
+  }
+
+  private static String parseAttendanceEventId(Packet packet) {
+    if (packet.bodyLength() == 0) {
+      return REGULAR_EVENT_ID;
+    }
+    SocialBody body = new SocialBody(packet);
+    String eventId = body.id();
+    body.done();
+    return eventId;
   }
 
   public void playRoulette(
