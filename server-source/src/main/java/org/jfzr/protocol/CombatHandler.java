@@ -9,6 +9,7 @@ package org.jfzr.protocol;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
+import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.session.Session;
 
 /**
@@ -90,6 +91,8 @@ public final class CombatHandler {
       int nonExHits = (int) Math.max(0L, settledPlayerHits - exHits);
       if (nonExHits > 0) {
         combat.casts.recordAuthoritativeHits(clientSession.characterId(), nonExHits);
+        Phase8GameplayRouter.chargeServerAwakeningGauge(
+            clientSession.characterId(), nonExHits * 10L);
       }
     }
     return appliedHits;

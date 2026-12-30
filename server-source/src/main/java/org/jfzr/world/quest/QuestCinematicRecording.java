@@ -14,7 +14,6 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import jdk.jfr.Enabled;
 import jdk.jfr.Event;
@@ -22,24 +21,17 @@ import jdk.jfr.Name;
 import jdk.jfr.StackTrace;
 import jdk.jfr.consumer.RecordingFile;
 import org.jfzr.data.dao.CharacterDao;
-import org.jfzr.data.dao.QuestRulesDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.session.Session;
 
-public final class QuestCinematicRecording {
+public final class QuestCinematicRecording implements QuestCinematicSink {
   public static final String EVENT_TYPE = "org.jfzr.QuestCinematicCue";
-  private static final String COMPLETED = "COMPLETED";
-  private static final Map<String, Route> ROUTES = Map.of(
-      "Information_001_Uh", new Route("CD_Ep02Stage03_004", "F_WARRIOR", "Ep02Village01"),
-      "Ep02Stage06_007_SIDECHARACTER4_Uh", new Route("CD_Ep03Stage01_002", "SIDECHARACTER4", "Ep03Village01"),
-      "Ep01Stage03_009_F_WARRIOR", new Route("CD_Ep01Stage03_004", "F_WARRIOR", "Ep01Village01"));
+  public static final QuestCinematicRecording INSTANCE = new QuestCinematicRecording();
   private static final Set<String> LOOPBACK_BINDS = Set.of("127.0.0.1", "::1");
   private static final long MAX_RECORDING = 16L << 20;
   private static final int MAX_EVENTS = 50_000;
 
   private QuestCinematicRecording() {}
-
-  private record Route(String script, String profession, String village) {}
 
   @Name(EVENT_TYPE)
   @Enabled(false)
@@ -51,39 +43,37 @@ public final class QuestCinematicRecording {
     String script;
   }
 
-  public static void completed(GameContext context, Session session, CharacterDao.Character role,
-      String quest, boolean fresh) {
-    if (!Boolean.getBoolean("jfzr.p14.questLocalCues") || !fresh) {
+  @Override
+  public void emit(QuestCinematicSink.Context ctx, QuestCinematicDispatcher.DispatchCue dispatchCue) {
+    if (!Boolean.getBoolean("jfzr.p14.questLocalCues") || ctx == null || !ctx.fresh() || dispatchCue == null) {
       return;
     }
-    Route route = ROUTES.get(quest);
     Cue cue = new Cue();
-    if (route == null || !cue.isEnabled() || !scope(context, session, role, route.village())) {
+    if (!cue.isEnabled() || !scope(ctx.gameContext(), ctx.session(), ctx.character())) {
       return;
     }
-    String profession = context.classCodeOf(role.classId());
-    var source = new QuestRulesDao(context.database()).find(quest);
-    if (!route.profession().equals(profession) || source == null
-        || !route.script().equals(source.root().child("CinematicDialogInfo").value("OnQuestCompleted"))) {
-      return;
-    }
-    cue.quest = quest;
-    cue.phase = COMPLETED;
-    cue.profession = profession;
-    cue.script = route.script();
+    cue.quest = dispatchCue.questId();
+    cue.phase = dispatchCue.phase().name();
+    cue.profession = dispatchCue.profession();
+    cue.script = dispatchCue.scriptId();
     cue.commit();
   }
 
-  private static boolean scope(GameContext context, Session session, CharacterDao.Character role, String village) {
+  public static void completed(GameContext context, Session session, CharacterDao.Character role,
+      String quest, boolean fresh) {
+    QuestCinematicDispatcher.shared().dispatchCompleted(context, session, role, quest, fresh);
+  }
+
+  private static boolean scope(GameContext context, Session session, CharacterDao.Character role) {
     String owner = System.getProperty("jfzr.p14.questLocalCueOwner", "");
-    if (owner.isBlank() || !owner.equals(session.account()) || session.accountId() <= 0
-        || role == null || session.accountId() != role.accountId() || session.characterId() != role.id()
-        || !session.villageEntry() || !village.equals(session.currentStage())
+    if (context == null || session == null || owner.isBlank() || !owner.equals(session.account())
+        || session.accountId() <= 0 || role == null || session.accountId() != role.accountId()
+        || session.characterId() != role.id()
         || !LOOPBACK_BINDS.contains(context.config().bindAddress())) {
       return false;
     }
     var channel = session.channel();
-    if (!channel.isActive() || !channel.eventLoop().inEventLoop()) {
+    if (channel == null || !channel.isActive() || !channel.eventLoop().inEventLoop()) {
       return false;
     }
     SocketAddress local = channel.localAddress();
@@ -107,7 +97,7 @@ public final class QuestCinematicRecording {
   }
 
   static Selection selection(Path file, String quest) throws Exception {
-    if (quest != null && !ROUTES.containsKey(quest)) {
+    if (quest != null && quest.isBlank()) {
       throw new IllegalArgumentException("Unknown private cinematic task");
     }
     List<Selection> rows = selections(file);
@@ -142,13 +132,13 @@ public final class QuestCinematicRecording {
         continue;
       }
       String quest = row.getString("quest");
-      Route route = quest == null ? null : ROUTES.get(quest);
-      if (route == null || !COMPLETED.equals(row.getString("phase"))
-          || !route.profession().equals(row.getString("profession"))
-          || !route.script().equals(row.getString("script"))) {
+      String phase = row.getString("phase");
+      String profession = row.getString("profession");
+      String script = row.getString("script");
+      if (!validCueIdentity(quest, phase, profession, script)) {
         throw new IllegalArgumentException("Invalid private cinematic cue identity");
       }
-      var selection = new Selection(quest, route.script(), route.profession());
+      var selection = new Selection(quest, script, profession);
       if (found.putIfAbsent(quest, selection) != null) {
         throw new IllegalArgumentException("Duplicate cinematic task in recording");
       }
@@ -157,5 +147,18 @@ public final class QuestCinematicRecording {
       throw new IllegalArgumentException("Missing cue or recording exceeds event limit");
     }
     return List.copyOf(found.values());
+  }
+
+  private static boolean validCueIdentity(String quest, String phase, String profession, String script) {
+    if (quest == null || quest.isBlank() || script == null || script.isBlank()
+        || profession == null || phase == null || phase.isBlank()) {
+      return false;
+    }
+    try {
+      QuestSceneIndex.When.valueOf(phase);
+      return true;
+    } catch (IllegalArgumentException invalidPhase) {
+      return false;
+    }
   }
 }

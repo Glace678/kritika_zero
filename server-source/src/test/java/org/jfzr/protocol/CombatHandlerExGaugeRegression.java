@@ -213,6 +213,9 @@ public final class CombatHandlerExGaugeRegression {
     Session session = new Session("combat-ex-gauge-regression", channel, Stage.GAME);
     session.characterId(CHARACTER_ID);
     session.playerSerial(PLAYER_SERIAL);
+    session.scenePosition(new float[] {10.0f, 0.0f, 0.0f});
+    session.lootPosition(MONSTER_SERIAL, new float[] {100.0f, 0.0f, 0.0f});
+    session.lootPosition(UNSETTLED_MONSTER_SERIAL, new float[] {100.0f, 0.0f, 0.0f});
     session.actorStatusValues(
         Map.of(
             "MaxHp", PLAYER_MAX_HP,

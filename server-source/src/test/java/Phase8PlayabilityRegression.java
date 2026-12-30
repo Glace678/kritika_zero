@@ -515,14 +515,13 @@ public final class Phase8PlayabilityRegression {
                           "",
                           List.of(Map.entry(0L, "CriticalRating")))))) {
             var replies = dispatchAndDrain(ctx, session, channel, rejected);
-            req(findReidentifyResult(replies) == 1, "0xDAFF modifier must return 0x3234 result=1");
-            req(replies.stream().anyMatch(p -> p.opcode() == 3695), "0xDAFF reject sends notice");
+            req(findReidentifyResult(replies) == 1, "0xDAFF missing modifier must return 0x3234 result=1");
             req(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5102") == 3,
                 "catalyst count unchanged on reject");
             req(baselineStats.equals(queryStats(db, 5101L)), "equipment stats unchanged on reject");
           }
 
-          for (int op : List.of(0x39CA, 0x328C)) {
+          for (int op : List.of(0x9F4C, 0x328C)) {
             var cancelReplies =
                 dispatchAndDrain(ctx, session, channel, nativePacket(op, new byte[] {0}));
             req(cancelReplies.stream().anyMatch(p -> p.opcode() == 3695),

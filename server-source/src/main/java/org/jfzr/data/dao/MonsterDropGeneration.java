@@ -113,8 +113,7 @@ final class MonsterDropGeneration {
       String currentText,
       String localValue)
       throws Exception {
-    var value2 = MonsterLootEquipment.definition(
-        connection, "monster_loot_npc", "npc_id", deathKey3);
+    var value2 = resolveNpcLootDefinition(connection, deathKey3);
     if (value2.empty()) {
       value2 = currentValue;
     }
@@ -300,6 +299,52 @@ final class MonsterDropGeneration {
     MonsterDropRules.sureDrops(
         owner, connection, rule.child("SurelyDropInfo"), items, stageId, stageLevel, levelRange, npcDef);
     categories.addAll(MonsterCategoryDrops.extractCategoryIds(rule));
+  }
+
+  private static QuestRulesDao.Value resolveNpcLootDefinition(Connection connection, String npcId)
+      throws Exception {
+    if (npcId == null || npcId.isBlank()) {
+      return QuestRulesDao.EMPTY;
+    }
+    QuestRulesDao.Value direct =
+        MonsterLootEquipment.definition(connection, "monster_loot_npc", "npc_id", npcId);
+    if (!direct.empty() || !MonsterCategoryDrops.tableExists(connection, "NamedNpc")) {
+      return direct;
+    }
+    LinkedHashSet<String> visited = new LinkedHashSet<>();
+    visited.add(npcId);
+    String currentId = npcId;
+    while (visited.size() <= 32) {
+      String baseId = findNamedNpcBaseId(connection, currentId);
+      if (baseId == null || baseId.isBlank()) {
+        return QuestRulesDao.EMPTY;
+      }
+      if (!visited.add(baseId) || visited.size() > 32) {
+        log.warn(
+            "[monster-loot] cyclic or excessive NamedNpc loot inheritance: {} -> {}",
+            npcId,
+            baseId);
+        return QuestRulesDao.EMPTY;
+      }
+      QuestRulesDao.Value inherited =
+          MonsterLootEquipment.definition(connection, "monster_loot_npc", "npc_id", baseId);
+      if (!inherited.empty()) {
+        return inherited;
+      }
+      currentId = baseId;
+    }
+    return QuestRulesDao.EMPTY;
+  }
+
+  private static String findNamedNpcBaseId(Connection connection, String npcId) throws Exception {
+    try (PreparedStatement ps =
+        connection.prepareStatement(
+            "SELECT BaseNpcId FROM NamedNpc WHERE Id=? ORDER BY row_id LIMIT 1")) {
+      ps.setString(1, npcId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
+      }
+    }
   }
 
   private static QuestRulesDao.Value findDropRule(

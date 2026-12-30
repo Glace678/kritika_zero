@@ -200,6 +200,14 @@ public final class QuestDao {
         this, recordKillId, recordKillKey, inputRecordKillKey, localRecordKillKey);
   }
 
+  public List<String> recordSummonKill(long characterId, String stageId) {
+    return QuestObjectiveStore.recordSummonKill(this, characterId, stageId, -1);
+  }
+
+  public List<String> recordSummonKill(long characterId, String stageId, int wireDifficulty) {
+    return QuestObjectiveStore.recordSummonKill(this, characterId, stageId, wireDifficulty);
+  }
+
   public boolean submit(long submitId, String submitKey) {
     return QuestRewardGrantor.submit(this, submitId, submitKey);
   }
