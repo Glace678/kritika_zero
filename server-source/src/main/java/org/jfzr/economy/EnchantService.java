@@ -12,6 +12,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Locale;
@@ -108,6 +109,7 @@ public final class EnchantService {
     }
     try (Connection conn = db.open(); var tx = new WriteTxn(conn)) {
       ensureSchema(conn);
+      readOwnedItem(conn, characterId, targetInventoryId);
       boolean removed = deleteOwnedEnchant(conn, characterId, targetInventoryId, slotIndex);
       tx.commit();
       return removed;
@@ -186,7 +188,7 @@ public final class EnchantService {
             + (hasTab ? "COALESCE(v.tab,0)," : "0,")
             + (hasItemTab ? "COALESCE(i.InventoryTab,'') " : "'' ")
             + "FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id "
-            + "WHERE v.id=? AND v.character_id=?";
+            + "WHERE v.id=? AND v.character_id=? AND (v.equipped!=0 OR v.slot_index>=0)";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, inventoryId);
       ps.setLong(2, characterId);
@@ -213,7 +215,7 @@ public final class EnchantService {
       } catch (DateTimeParseException ex) {
         throw new IllegalArgumentException("Invalid item expiration: " + inventoryId, ex);
       }
-      if (parsed == null || !parsed.isAfter(LocalDateTime.now())) {
+      if (parsed == null || !parsed.isAfter(LocalDateTime.now(ZoneOffset.UTC))) {
         throw new IllegalArgumentException("Item has expired: " + inventoryId);
       }
     }
@@ -325,7 +327,8 @@ public final class EnchantService {
             + "scroll_item_id=excluded.scroll_item_id,grade=excluded.grade,"
             + "stat_key=excluded.stat_key,increase_type=excluded.increase_type,"
             + "stat_value=excluded.stat_value,relative_rate=excluded.relative_rate,"
-            + "applied_at=excluded.applied_at";
+            + "applied_at=excluded.applied_at"
+            + " WHERE character_item_enchants.market_product_id=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setLong(2, entry.inventoryId());
@@ -346,7 +349,9 @@ public final class EnchantService {
 
   private static boolean deleteOwnedEnchant(Connection conn, long characterId, long inventoryId, int slotIndex)
       throws SQLException {
-    String sql = "DELETE FROM character_item_enchants WHERE character_id=? AND inventory_id=? AND slot_index=?";
+    String sql =
+        "DELETE FROM character_item_enchants "
+            + "WHERE character_id=? AND inventory_id=? AND slot_index=? AND market_product_id=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setLong(2, inventoryId);

@@ -7,10 +7,15 @@
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.TimeZone;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
@@ -84,7 +89,8 @@ public final class EnchantIsolationRegression {
         + "(303,1,6,6,7004,0,'Enchant_Attack_Rare',2,'RARE',0.0,2,0,1,0,'2020-01-01 00:00:00'),"
         + "(304,1,7,7,7005,0,'Sword_A',1,'RARE',100.0,1,0,-1,0,NULL),"
         + "(305,1,8,8,7006,0,'Quest_Relic',6,'RARE',100.0,1,0,4,0,NULL),"
-        + "(306,1,9,9,7007,0,'Sword_A',1,'RARE',100.0,1,0,1,0,NULL)");
+        + "(306,1,9,9,7007,0,'Sword_A',1,'RARE',100.0,1,0,1,0,NULL),"
+        + "(307,1,10,-1,7008,0,'Sword_A',1,'RARE',100.0,1,0,0,0,NULL)");
   }
 
   private static void testCrossCharAndHighSerialIsolation(Database db, EnchantService svc)
@@ -213,6 +219,77 @@ public final class EnchantIsolationRegression {
     System.out.println("PASS EARRING/NECKLACE + expiry/tab validation + market bind isolation");
   }
 
+  private static void testMarketEscrowSlotAndUtcExpiry(Database db, EnchantService svc)
+      throws Exception {
+    // 1. Escrowed enchant (market_product_id = -88) must resist removeEnchant and replaceEnchant
+    // both while still in character_inventory and after being removed from character_inventory.
+    long scrollBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=200");
+    check(!svc.removeEnchant(1L, 100L, 0),
+        "removeEnchant must not delete market-escrowed enchant while item row exists");
+    check(queryLong(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=100 AND market_product_id=-88") == 1,
+        "market-escrowed enchant row must remain intact after removeEnchant");
+    boolean replaceEscrowRejected = false;
+    try {
+      svc.replaceEnchant(1L, 100L, 200L, 0, new Random(66));
+    } catch (SQLException expected) {
+      replaceEscrowRejected = true;
+    }
+    check(replaceEscrowRejected
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=200") == scrollBefore
+        && "Enchant_Attack_Rare".equals(EnchantService.loadMarketEnchantIds(-88L).get(0)),
+        "replaceEnchant on market-escrowed row must fail and roll back scroll");
+
+    exec(db, "DELETE FROM character_inventory WHERE id=100");
+    boolean removeMissingRejected = false;
+    try {
+      svc.removeEnchant(1L, 100L, 0);
+    } catch (IllegalArgumentException expected) {
+      removeMissingRejected = true;
+    }
+    check(removeMissingRejected
+        && "Enchant_Attack_Rare".equals(EnchantService.loadMarketEnchantIds(-88L).get(0)),
+        "removeEnchant on removed/escrowed item must throw IllegalArgumentException and preserve row");
+    boolean replaceMissingRejected = false;
+    try {
+      svc.replaceEnchant(1L, 100L, 200L, 0, new Random(67));
+    } catch (IllegalArgumentException expected) {
+      replaceMissingRejected = true;
+    }
+    check(replaceMissingRejected
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=200") == scrollBefore
+        && "Enchant_Attack_Rare".equals(EnchantService.loadMarketEnchantIds(-88L).get(0)),
+        "replaceEnchant on removed/escrowed item must throw IllegalArgumentException and roll back scroll");
+
+    // 2. Unequipped negative slot_index=-1 must be rejected, while equipped=1, slot_index=-1 still works.
+    assertApplyRejected(db, svc, 1L, 307L, 200L, "unequipped slot_index=-1 must be rejected");
+    var equippedExtra = svc.applyEnchant(1L, 101L, 200L, 1, new Random(68));
+    check(equippedExtra.entry().inventoryId() == 101L && equippedExtra.entry().slotIndex() == 1,
+        "equipped item with slot_index=-1 must remain enchantable");
+
+    // 3. Expiration check must compare against UTC regardless of non-UTC JVM default timezone.
+    DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    String plus2hUtc = LocalDateTime.now(ZoneOffset.UTC).plusHours(2).format(fmt);
+    String minus2hUtc = LocalDateTime.now(ZoneOffset.UTC).minusHours(2).format(fmt);
+    exec(db, "INSERT INTO character_inventory("
+        + "id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,"
+        + "grade,durability,stack_count,equipped,tab,enhance_level,expire_time) VALUES"
+        + "(308,1,11,11,7009,0,'Sword_A',1,'RARE',100.0,1,0,0,0,'" + plus2hUtc + "'),"
+        + "(309,1,12,12,7010,0,'Sword_A',1,'RARE',100.0,1,0,0,0,'" + minus2hUtc + "')");
+    TimeZone origTz = TimeZone.getDefault();
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone("GMT+08:00"));
+      var utcFutureRes = svc.applyEnchant(1L, 308L, 200L, 0, new Random(69));
+      check(utcFutureRes.entry().inventoryId() == 308L,
+          "UTC+2h item must be accepted even when JVM default timezone is GMT+08:00");
+      TimeZone.setDefault(TimeZone.getTimeZone("GMT-08:00"));
+      assertApplyRejected(db, svc, 1L, 309L, 200L,
+          "UTC-2h expired item must be rejected even when JVM default timezone is GMT-08:00");
+    } finally {
+      TimeZone.setDefault(origTz);
+    }
+    System.out.println("PASS market escrow guard + unequipped negative slot guard + UTC expiry check");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("enchant-isolation-reg-");
     Path dbPath = dir.resolve("test.db");
@@ -223,6 +300,7 @@ public final class EnchantIsolationRegression {
       EnchantService svc = new EnchantService(db);
       testCrossCharAndHighSerialIsolation(db, svc);
       testAccessoriesExpiryTabsAndMarketBind(db, svc);
+      testMarketEscrowSlotAndUtcExpiry(db, svc);
       System.out.println("ALL ENCHANT ISOLATION REGRESSION CHECKS PASSED");
     } finally {
       EnchantService.clearDefaultDatabase();

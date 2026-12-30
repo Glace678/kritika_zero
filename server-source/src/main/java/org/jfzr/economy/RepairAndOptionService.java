@@ -111,8 +111,15 @@ public final class RepairAndOptionService {
         rows.getString(8));
   }
 
+  private static String expireFilter(Connection connection) throws SQLException {
+    return TradeModels.columnExists(connection, "character_inventory", "expire_time")
+        ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
+        : "";
+  }
+
   private static Gear one(Connection connection, long owner, long instance) throws SQLException {
-    try (var statement = connection.prepareStatement(GEAR + " AND v.id=?")) {
+    try (var statement =
+        connection.prepareStatement(GEAR + expireFilter(connection) + " AND v.id=?")) {
       statement.setLong(1, owner);
       statement.setLong(2, instance);
       try (var rows = statement.executeQuery()) {
@@ -226,7 +233,7 @@ public final class RepairAndOptionService {
         ? " AND CAST(i.EquipInfo_MaxDurability AS REAL)>0 ORDER BY v.id"
         : " AND e.slot IS NOT NULL AND CAST(i.EquipInfo_MaxDurability AS REAL)>0 ORDER BY v.id";
     var items = new ArrayList<Gear>();
-    try (var statement = connection.prepareStatement(GEAR + filter)) {
+    try (var statement = connection.prepareStatement(GEAR + expireFilter(connection) + filter)) {
       statement.setLong(1, owner);
       try (var rows = statement.executeQuery()) {
         while (rows.next()) {
@@ -351,9 +358,7 @@ public final class RepairAndOptionService {
       throws SQLException {
     // Only the unrestricted single consumable family: no paid locks, choices, pet tables,
     // or level-restricted variants.
-    String expireFilter = TradeModels.columnExists(connection, "character_inventory", "expire_time")
-        ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
-        : "";
+    String expireFilter = expireFilter(connection);
     try (var localFindCharacterInventory =
         connection.prepareStatement(
             """
