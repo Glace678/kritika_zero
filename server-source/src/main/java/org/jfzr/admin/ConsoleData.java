@@ -291,15 +291,7 @@ final class ConsoleData {
               .sorted()
               .map(viewKey -> Map.of("key", viewKey, "default", ServerTuning.factor(db, viewKey)))
               .toList();
-      case "audit" -> {
-        if (gm != null) {
-          yield gm.recentAudit();
-        }
-
-        synchronized (this) {
-          yield List.copyOf(history);
-        }
-      }
+      case "audit" -> auditView(role);
       case "bans" -> {
         if (gm != null) {
           yield gm.bans("true".equalsIgnoreCase(query.getOrDefault("active", "false")));
@@ -330,6 +322,27 @@ final class ConsoleData {
       case "zenith" -> org.jfzr.feature.zenith.ZenithPillarHub.activeStatusRows();
       default -> throw new AdminAuth.Denied(404);
     };
+  }
+
+  private List<Map<String, Object>> auditView(AdminAuth.Role role) throws Exception {
+    if (gm == null) {
+      synchronized (this) {
+        return List.copyOf(history);
+      }
+    }
+    List<Map<String, Object>> auditRows = gm.recentAudit();
+    if (role == AdminAuth.Role.SUPER_ADMIN) {
+      return auditRows;
+    }
+    List<Map<String, Object>> redacted = new ArrayList<>(auditRows.size());
+    for (Map<String, Object> row : auditRows) {
+      var copy = new LinkedHashMap<>(row);
+      if (copy.containsKey("rollback_token")) {
+        copy.put("rollback_token", "");
+      }
+      redacted.add(copy);
+    }
+    return redacted;
   }
 
   private List<?> findCharacters(Map<String, String> query) throws Exception {
