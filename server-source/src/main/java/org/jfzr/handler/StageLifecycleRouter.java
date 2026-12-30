@@ -5,9 +5,12 @@
 package org.jfzr.handler;
 
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseDao;
@@ -30,6 +33,33 @@ import static org.jfzr.handler.GameHandler.log;
 import static org.jfzr.handler.OpcodeCatalog.*;
 
 final class StageLifecycleRouter {
+  private record RunStartNanos(String runId, long startedAtNanos) {}
+
+  private static final Map<Session, RunStartNanos> RUN_START_NANOS =
+      Collections.synchronizedMap(new WeakHashMap<>());
+
+  static Long runStartNanos(Session session, String runId) {
+    if (session == null || runId == null || runId.isBlank()) {
+      return null;
+    }
+    RunStartNanos entry = RUN_START_NANOS.get(session);
+    if (entry == null || !runId.equals(entry.runId())) {
+      return null;
+    }
+    return entry.startedAtNanos();
+  }
+
+  static void recordRunStartNanos(Session session, String runId, long startedAtNanos) {
+    if (session == null) {
+      return;
+    }
+    if (runId == null || runId.isBlank()) {
+      RUN_START_NANOS.remove(session);
+      return;
+    }
+    RUN_START_NANOS.put(session, new RunStartNanos(runId, startedAtNanos));
+  }
+
   static void register(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
     index.game("stage.reward", CombatActionRouter::onStageReward, OP_STAGE_REWARD);
     index.game("stage.clear", StageClearRewards::handle, OP_STAGE_CLEAR);
@@ -116,11 +146,14 @@ final class StageLifecycleRouter {
     clientSession.stageRoom().transfers().resetRun(clientSession);
     clientSession.leaveStageRoom();
     if (!clientSession.villageEntry()) {
-      clientSession.dungeonRunId(UUID.randomUUID().toString());
+      String runId = UUID.randomUUID().toString();
+      clientSession.dungeonRunId(runId);
       clientSession.dungeonRunStartedAtMillis(System.currentTimeMillis());
+      recordRunStartNanos(clientSession, runId, System.nanoTime());
     } else {
       clientSession.dungeonRunId(null);
       clientSession.dungeonRunStartedAtMillis(0L);
+      RUN_START_NANOS.remove(clientSession);
     }
     clientSession.sectorResetStage(clientSession.currentStage());
     clientSession.stageRoom().combat().resetSectorClear();
