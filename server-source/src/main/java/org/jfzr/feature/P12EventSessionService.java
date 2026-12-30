@@ -148,7 +148,8 @@ public final class P12EventSessionService {
       }
       if ("EventSystem".equals(systemName)) {
         if (opcode == OP_SCHOOL_ATTENDANCE_V1 || opcode == OP_SCHOOL_ATTENDANCE_V2) {
-          EventRequests.school(stateDao, characterId, clientSession, packet, overrides);
+          P12ConfiguredEventService.defaultInstance()
+              .handleSchoolAttendance(stateDao, characterId, clientSession, packet, overrides);
           return;
         }
         handleEvent(stateDao, characterId, opcode, packet, overrides);
@@ -339,9 +340,8 @@ public final class P12EventSessionService {
       return P12BingoEventService.handle(stateDao, characterId, opcode, packet.body(), overrides);
     }
     if (opcode == OP_EVENT_FATIGUE) {
-      boolean active =
-          P12EventConfigStore.isEventActive(stateDao, P12EventConfigStore.EVENT_KEY_FATIGUE);
-      overrides.put("IsActive", active);
+      P12ConfiguredEventService.defaultInstance()
+          .handleFatigueEvent(stateDao, characterId, overrides);
       return true;
     }
     return false;
@@ -397,8 +397,14 @@ public final class P12EventSessionService {
       P12KriPetEventService.evolvePet(stateDao, characterId, packet, overrides);
       return true;
     }
-    if (opcode == OP_EVENT_LUCKY_DRAW || opcode == OP_EVENT_PRESENT_READY) {
-      EventRequests.recordEvent(stateDao, characterId, packet, overrides);
+    if (opcode == OP_EVENT_LUCKY_DRAW) {
+      P12ConfiguredEventService.defaultInstance()
+          .handleLuckyDraw(stateDao, characterId, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_EVENT_PRESENT_READY) {
+      P12ConfiguredEventService.defaultInstance()
+          .handlePresentReady(stateDao, characterId, packet, overrides);
       return true;
     }
     return false;
