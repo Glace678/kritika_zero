@@ -1,0 +1,583 @@
+package org.jfzr.combat;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.NavigableSet;
+import java.util.Random;
+import java.util.Set;
+import org.jfzr.config.ServerConfig;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12CombatStageService;
+import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.NativeStructuredCodec;
+import org.jfzr.protocol.NativeWireCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.WaveSpawner;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
+
+/**
+ * Targeted regression for Chaos Tower difficulty unlock & consumption,
+ * atomic random buff claiming, and SyncChaosTower (0x73D2) snapshot emission.
+ */
+public final class ChaosTowerDifficultyBuffSyncRegression {
+  private static final String TEMPLATE_STAGE = "Ep01Stage01";
+  private static final String TEMPLATE_SECTOR = "Sector01";
+
+  public static void main(String[] args) throws Exception {
+    Path work = Files.createTempDirectory("chaos-tower-regression-");
+    Path resDir = work.resolve("resources");
+    Path dbPath = work.resolve("test.sqlite");
+    seedResources(resDir);
+
+    String prevDb = System.getProperty("jfzr.db.path");
+    String prevRes = System.getProperty("jfzr.resourceRoot");
+    String prevResDot = System.getProperty("jfzr.resource.root");
+    System.setProperty("jfzr.db.path", dbPath.toString());
+    System.setProperty("jfzr.resourceRoot", resDir.toString());
+    System.setProperty("jfzr.resource.root", resDir.toString());
+
+    GameContext ctx = null;
+    try {
+      ServerConfig config = ServerConfig.load();
+      Database db = new Database(config.databasePath(), config.soloBalance());
+      db.applySchema();
+      seedDatabase(db);
+      ctx = constructContext(config, db);
+      ctx.accounts().findOrCreate("tower_user", "");
+      var role = ctx.characters().create("tower_user", 0, "TowerTester", 1, 60, null, null);
+      int charId = (int) role.id();
+      P12WaveStateDao dao = new P12WaveStateDao(ctx.database());
+
+      testPlanFilesDifficultyCatalog(work, resDir);
+      testDifficultySelectionAndUnlockProgression(ctx, dao, resDir, charId);
+      testCreateConsumesPersistedDifficulty(ctx.database(), dao, resDir, charId);
+      testAtomicTowerBuffClaim(resDir);
+      testSyncChaosTowerWirePayloads(ctx, resDir, charId);
+
+      System.out.println("CHAOS_TOWER_DIFFICULTY_BUFF_SYNC_REGRESSION OK");
+    } finally {
+      if (ctx != null) {
+        ctx.close();
+      }
+      restoreProperty("jfzr.db.path", prevDb);
+      restoreProperty("jfzr.resourceRoot", prevRes);
+      restoreProperty("jfzr.resource.root", prevResDot);
+      deleteRecursively(work);
+    }
+  }
+
+  private static void testPlanFilesDifficultyCatalog(Path work, Path resDir) {
+    NavigableSet<Integer> loaded = ChaosTowerPlanFiles.validDifficulties(resDir);
+    check(loaded.equals(Set.of(1, 2, 3)), "expected configured tiers [1,2,3], got " + loaded);
+
+    Path missingDir = work.resolve("no-xml-here");
+    NavigableSet<Integer> missing = ChaosTowerPlanFiles.validDifficulties(missingDir);
+    check(missing.isEmpty(), "missing XML must return empty difficulty set");
+  }
+
+  private static void testDifficultySelectionAndUnlockProgression(
+      GameContext ctx, P12WaveStateDao dao, Path resDir, int charId) throws Exception {
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = new Session("tower-select", channel, Stage.GAME);
+      session.characterId(charId);
+      session.playerSerial(1001);
+
+      // Out-of-range and locked difficulties must be rejected for fresh character (default cap = 1)
+      sendSelectDifficulty(ctx.database(), session, 0);
+      sendSelectDifficulty(ctx.database(), session, -1);
+      sendSelectDifficulty(ctx.database(), session, 4);
+      sendSelectDifficulty(ctx.database(), session, 2);
+      check(
+          dao.loadProgressionLevel(charId, "chaos_tower_difficulty", 0) == 0,
+          "out-of-range or locked difficulty must not persist");
+
+      // Tier 1 is unlocked by default
+      sendSelectDifficulty(ctx.database(), session, 1);
+      check(
+          dao.loadProgressionLevel(charId, "chaos_tower_difficulty", 0) == 1,
+          "tier 1 must be selectable by default");
+
+      // Clear final floor of tier 1 -> unlocks tier 2 atomically
+      ChaosTower tier1 = ChaosTower.create(ctx.database(), resDir, charId, 1, new Random(11));
+      advanceToLastFloor(tier1);
+      settleFinalFloor(ctx, session, tier1, "run-tier1-a", 1);
+      check(
+          dao.loadProgressionLevel(charId, "chaos_tower_max_difficulty", 0) == 2,
+          "clearing tier 1 must unlock tier 2");
+
+      // Replaying same run_id is idempotent (must not advance further)
+      settleFinalFloor(ctx, session, tier1, "run-tier1-a", 1);
+      check(
+          dao.loadProgressionLevel(charId, "chaos_tower_max_difficulty", 0) == 2,
+          "duplicate settlement run_id must remain at tier 2");
+
+      // Clearing tier 1 again with a new run_id must not jump to tier 3
+      settleFinalFloor(ctx, session, tier1, "run-tier1-b", 1);
+      check(
+          dao.loadProgressionLevel(charId, "chaos_tower_max_difficulty", 0) == 2,
+          "re-clearing tier 1 must stay at tier 2");
+
+      // Now tier 2 is selectable, while tier 3 is still locked
+      sendSelectDifficulty(ctx.database(), session, 3);
+      check(
+          dao.loadProgressionLevel(charId, "chaos_tower_difficulty", 0) == 1,
+          "tier 3 must remain rejected while max unlocked is 2");
+      sendSelectDifficulty(ctx.database(), session, 2);
+      check(
+          dao.loadProgressionLevel(charId, "chaos_tower_difficulty", 0) == 2,
+          "tier 2 must be selectable after unlocking");
+
+      // Clear final floor of tier 2 -> unlocks tier 3
+      ChaosTower tier2 = ChaosTower.create(ctx.database(), resDir, charId, 2, new Random(22));
+      advanceToLastFloor(tier2);
+      settleFinalFloor(ctx, session, tier2, "run-tier2-a", 2);
+      check(
+          dao.loadProgressionLevel(charId, "chaos_tower_max_difficulty", 0) == 3,
+          "clearing tier 2 must unlock tier 3");
+
+      // Clear final floor of tier 3 (max configured) -> stays capped at 3
+      ChaosTower tier3 = ChaosTower.create(ctx.database(), resDir, charId, 3, new Random(33));
+      advanceToLastFloor(tier3);
+      settleFinalFloor(ctx, session, tier3, "run-tier3-a", 3);
+      check(
+          dao.loadProgressionLevel(charId, "chaos_tower_max_difficulty", 0) == 3,
+          "clearing max configured tier must stay capped at 3");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void testCreateConsumesPersistedDifficulty(
+      Database db, P12WaveStateDao dao, Path resDir, int charId) {
+    dao.upsertProgressionState(charId, "chaos_tower_difficulty", "2", 2);
+
+    // Default/empty difficulty (0 or 1) consumes persisted tier 2
+    ChaosTower fromZero = ChaosTower.create(db, resDir, charId, 0, new Random(101));
+    check(fromZero.difficulty() == 2, "difficulty=0 must consume persisted tier 2");
+    check(
+        Math.abs(fromZero.rule().attack() - 2.0) < 1e-6,
+        "tier 2 floor attack multiplier must be applied");
+
+    ChaosTower fromDefault = ChaosTower.create(db, resDir, charId, 1, new Random(102));
+    check(fromDefault.difficulty() == 2, "difficulty=1 must consume persisted tier 2");
+
+    // Explicit non-default valid difficulty is still respected
+    ChaosTower explicit = ChaosTower.create(db, resDir, charId, 3, new Random(103));
+    check(explicit.difficulty() == 3, "explicit tier 3 must be honored");
+    check(
+        Math.abs(explicit.rule().attack() - 3.0) < 1e-6,
+        "tier 3 floor attack multiplier must be applied");
+
+    // Legacy 4-arg create remains compatible
+    ChaosTower legacy = ChaosTower.create(db, resDir, 2, new Random(104));
+    check(legacy.difficulty() == 2, "legacy 4-arg create must preserve explicit tier 2");
+  }
+
+  private static void testAtomicTowerBuffClaim(Path resDir) {
+    ChaosTower.Plan plan = ChaosTower.plan(resDir);
+    TowerBuffs buffs = plan.buffs();
+
+    // Floor 1 pool has ONLY filtered/missing buffs -> must fail WITHOUT burning floor 1
+    Set<Integer> claimed = new HashSet<>();
+    CombatModifiers mods = new CombatModifiers();
+    boolean floor1Claim = buffs.claim(1, claimed, mods, 1_000L, new Random(7));
+    check(!floor1Claim, "floor 1 with only unavailable buffs must return false");
+    check(!claimed.contains(1), "failed buff claim must NOT burn floor 1 in claimed set");
+
+    // Floor 2 pool mixes filtered buffs + 1 valid buff -> must ALWAYS claim valid buff
+    for (int seed = 0; seed < 20; seed++) {
+      Set<Integer> trialClaimed = new HashSet<>();
+      CombatModifiers trialMods = new CombatModifiers();
+      boolean ok = buffs.claim(2, trialClaimed, trialMods, 1_000L, new Random(seed));
+      check(ok, "mixed pool must claim eligible buff on seed=" + seed);
+      check(trialClaimed.contains(2), "successful claim must mark floor 2 as claimed");
+      check(
+          trialMods.apply(Map.of("AttackPower", 100.0), 1_000L).get("AttackPower") > 100.0,
+          "valid AttackPower buff must be applied to CombatModifiers");
+      check(!buffs.claim(2, trialClaimed, trialMods, 1_000L, new Random(seed)),
+          "duplicate claim on same floor must be rejected");
+    }
+  }
+
+  private static void testSyncChaosTowerWirePayloads(GameContext ctx, Path resDir, int charId) {
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = new Session("tower-sync", channel, Stage.GAME);
+      session.characterId(charId);
+      session.playerSerial(2002);
+      session.currentStage(ChaosTower.ID);
+      session.dungeonDifficulty(2);
+      session.dungeonRunId("sync-run-1");
+      session.dungeonRunStartedAtMillis(System.currentTimeMillis() - 5_000L);
+
+      ChaosTower tower = ChaosTower.create(ctx.database(), resDir, charId, 2, new Random(55));
+      var combat = session.stageRoom().combat();
+      combat.configureEntryTower(session, tower);
+
+      // 1) Floor entry via geometry() emits SyncChaosTower (0x73D2) with ChangeType=SYNC_ENTER
+      tower.geometry(session);
+      List<WireFrame> enterFrames = drainSyncFrames(channel);
+      check(enterFrames.size() == 1, "geometry() must emit 1 SyncChaosTower frame");
+      NativeWireCodec.Decoded enterDecoded =
+          NativeStructuredCodec.decode(ChaosTower.OP_SYNC_CHAOS_TOWER, enterFrames.get(0).body());
+      check(asLong(enterDecoded.values(), "ChangeType") == ChaosTower.SYNC_ENTER, "ChangeType=ENTER");
+      Map<String, Object> enterInfo = asMap(enterDecoded.values(), "Info");
+      check(asLong(enterInfo, "Difficulty") == 2L, "SyncChaosTower Difficulty=2");
+      check(asLong(enterInfo, "Floor") == 1L, "SyncChaosTower Floor=1");
+      check(asLong(enterInfo, "Buffs") == 0L, "SyncChaosTower initial Buffs=0");
+
+      // Advance to floor 2 where a valid buff exists in SelectBuffListOnFloor
+      tower.spawn(session, false);
+      check(tower.advance("Gate1"), "must advance to floor 2");
+      tower.geometry(session);
+      List<WireFrame> floor2Frames = drainSyncFrames(channel);
+      check(floor2Frames.size() == 1, "floor 2 geometry() must emit SyncChaosTower");
+      Map<String, Object> f2Info =
+          asMap(
+              NativeStructuredCodec.decode(ChaosTower.OP_SYNC_CHAOS_TOWER, floor2Frames.get(0).body())
+                  .values(),
+              "Info");
+      check(asLong(f2Info, "Floor") == 2L, "SyncChaosTower Floor=2 after advance");
+
+      // 2) Floor clear emits SyncChaosTower with ChangeType=SYNC_CLEAR
+      combat.enterSectorAfterGate(session, tower.source().sector());
+      for (Packet spawn : tower.spawn(session, false)) {
+        combat.noteFrame(session, 0, spawn.opcode(), spawn.body());
+      }
+      combat.markDestroyed(combat.aliveSerials());
+      check(combat.sendSectorClearProbe(session, "test-clear"), "floor 2 must clear");
+      List<WireFrame> clearFrames = drainSyncFrames(channel);
+      check(clearFrames.size() == 1, "floor clear must emit SyncChaosTower");
+      NativeWireCodec.Decoded clearDecoded =
+          NativeStructuredCodec.decode(ChaosTower.OP_SYNC_CHAOS_TOWER, clearFrames.get(0).body());
+      check(asLong(clearDecoded.values(), "ChangeType") == ChaosTower.SYNC_CLEAR, "ChangeType=CLEAR");
+      Map<String, Object> clearInfo = asMap(clearDecoded.values(), "Info");
+      check(asLong(clearInfo, "BossHp") == 0L, "BossHp=0 on clear");
+      check(asLong(clearInfo, "LastFloorClearTime") > 0L, "LastFloorClearTime set on clear");
+
+      // 3) Buff claim emits SyncChaosTower with ChangeType=SYNC_BUFF and Buffs=1
+      combat.claimTowerBuff(new byte[0]);
+      List<WireFrame> buffFrames = drainSyncFrames(channel);
+      check(buffFrames.size() == 1, "successful claimTowerBuff must emit SyncChaosTower");
+      NativeWireCodec.Decoded buffDecoded =
+          NativeStructuredCodec.decode(ChaosTower.OP_SYNC_CHAOS_TOWER, buffFrames.get(0).body());
+      check(asLong(buffDecoded.values(), "ChangeType") == ChaosTower.SYNC_BUFF, "ChangeType=BUFF");
+      Map<String, Object> buffInfo = asMap(buffDecoded.values(), "Info");
+      check(asLong(buffInfo, "Buffs") == 1L, "Buffs count must increment to 1");
+      check(asLong(buffInfo, "Floor") == 2L, "Buff sync Floor=2");
+
+      // Duplicate buff claim on same floor fails and must NOT emit SyncChaosTower
+      combat.claimTowerBuff(new byte[0]);
+      check(
+          drainSyncFrames(channel).isEmpty(),
+          "failed duplicate claimTowerBuff must not emit SyncChaosTower");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void sendSelectDifficulty(Database db, Session session, int difficulty) {
+    byte[] body = new PacketWriter().u32(difficulty).toByteArray();
+    boolean handled =
+        P12WaveRouter.dispatch(
+            db, session, new Packet(P12CombatStageService.OP_SELECT_CHAOS_DIFFICULTY, body), p -> {});
+    check(handled, "OP_SELECT_CHAOS_DIFFICULTY must be dispatched");
+  }
+
+  private static void advanceToLastFloor(ChaosTower tower) throws Exception {
+    var indexField = ChaosTower.class.getDeclaredField("index");
+    indexField.setAccessible(true);
+    indexField.setInt(tower, 19);
+  }
+
+  private static void settleFinalFloor(
+      GameContext ctx, Session session, ChaosTower tower, String runId, int difficulty)
+      throws Exception {
+    session.currentStage(ChaosTower.ID);
+    session.dungeonDifficulty(difficulty);
+    session.dungeonRunId(runId);
+    session.dungeonRunStartedAtMillis(System.currentTimeMillis() - 10_000L);
+    var combat = session.stageRoom().combat();
+    var settlementField = combat.getClass().getDeclaredField("settlement");
+    settlementField.setAccessible(true);
+    Object settlement = settlementField.get(combat);
+    var publish = settlement.getClass().getDeclaredMethod("publish");
+    publish.setAccessible(true);
+    publish.invoke(settlement);
+    tower.prepareSettlement(ctx, session);
+    drainSyncFrames((EmbeddedChannel) session.channel());
+  }
+
+  private record WireFrame(int opcode, byte[] body) {}
+
+  private static List<WireFrame> drainSyncFrames(EmbeddedChannel channel) {
+    channel.runPendingTasks();
+    List<WireFrame> out = new ArrayList<>();
+    Object msg;
+    while ((msg = channel.readOutbound()) != null) {
+      if (msg instanceof ByteBuf buf) {
+        try {
+          byte[] raw = new byte[buf.readableBytes()];
+          buf.readBytes(raw);
+          if (raw.length >= 6) {
+            int opcode = (raw[4] & 0xFF) | ((raw[5] & 0xFF) << 8);
+            if (opcode == ChaosTower.OP_SYNC_CHAOS_TOWER) {
+              byte[] body = new byte[raw.length - 6];
+              System.arraycopy(raw, 6, body, 0, body.length);
+              out.add(new WireFrame(opcode, body));
+            }
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    return out;
+  }
+
+  private static void seedResources(Path resDir) throws Exception {
+    Path formulaDir = Files.createDirectories(resDir.resolve("Common/Script/Formula"));
+    Path stageDir = Files.createDirectories(resDir.resolve("Common/Database/Stage"));
+    Path dbDir = Files.createDirectories(resDir.resolve("Common/Database"));
+    Path buffDir = Files.createDirectories(dbDir.resolve("Buff"));
+
+    Files.writeString(dbDir.resolve("FontConfig_zh-Hans.txt"), "TEST_KEY\t测试\n");
+    Files.writeString(dbDir.resolve("Npc.xml"), "<Root/>");
+    Path repoMinimal = Path.of("../resource-minimal").toAbsolutePath().normalize();
+    if (!Files.isDirectory(repoMinimal)) {
+      repoMinimal = Path.of("resource-minimal").toAbsolutePath().normalize();
+    }
+    Files.copy(
+        repoMinimal.resolve("Common/Script/Formula/NpcStatus.lua"),
+        formulaDir.resolve("NpcStatus.lua"));
+    Files.copy(
+        repoMinimal.resolve("Common/Script/Formula/RequiredValueTable.lua"),
+        formulaDir.resolve("RequiredValueTable.lua"));
+    Files.copy(
+        repoMinimal.resolve("Common/Script/Formula/ScoreFomula.lua"),
+        formulaDir.resolve("ScoreFomula.lua"));
+    Files.writeString(
+        stageDir.resolve("StageDifficultySettings.xml"),
+        "<allm><StageDifficultySettings><item><Id value=\"NORMAL\"/><StatusIncreaseRate>"
+            + "<item><key value=\"MaxHp\"/><value value=\"1.0\"/></item>"
+            + "</StatusIncreaseRate></item></StageDifficultySettings></allm>\n");
+    Files.writeString(
+        buffDir.resolve("StageBuff.xml"),
+        "<Root><StageBuff>"
+            + "<item><Id value=\"BUFF_VALID_ATK\"/><StateId value=\"Buff_SetStatusDelta\"/>"
+            + "<StatusDeltaInfoId value=\"\"/><Levels><item><Level value=\"1\"/><Params>"
+            + "<item><key value=\"StatusId\"/><value value=\"AttackPower\"/></item>"
+            + "<item><key value=\"StatusDeltaValue\"/><value value=\"250\"/></item>"
+            + "</Params></item></Levels></item>"
+            + "<item><Id value=\"BUFF_SCRIPT_ONLY\"/><StateId value=\"Buff_SetStatusDelta\"/>"
+            + "<StatusDeltaInfoId value=\"\"/><Levels><item><Level value=\"1\"/><Params>"
+            + "<item><key value=\"StatusId\"/><value value=\"AttackPower\"/></item>"
+            + "<item><key value=\"StatusDeltaValue\"/><value value=\"999\"/></item>"
+            + "</Params></item></Levels></item>"
+            + "</StageBuff></Root>");
+    Files.writeString(dbDir.resolve("StatusDeltaInfo.xml"), "<Root><StatusDeltaInfo/></Root>");
+
+    StringBuilder floorInfos = new StringBuilder();
+    for (int tier = 1; tier <= 3; tier++) {
+      floorInfos.append("<item><key value=\"").append(tier).append("\"/><value>");
+      for (int f = 1; f <= 20; f++) {
+        floorInfos
+            .append("<item><key value=\"")
+            .append(f)
+            .append("\"/><value><NpcStatusBonus>")
+            .append("<item><key value=\"AttackPower\"/><value value=\"")
+            .append(tier)
+            .append("\"/></item>")
+            .append("<item><key value=\"MaxHp\"/><value value=\"")
+            .append(tier)
+            .append("\"/></item>")
+            .append("</NpcStatusBonus><RewardId value=\"R1\"/></value></item>");
+      }
+      floorInfos.append("</value></item>");
+    }
+
+    String xml =
+        "<Root><ChaosTowerInfo>"
+            + "<StageId value=\"" + ChaosTower.ID + "\"/>"
+            + "<Enable value=\"true\"/><NpcLevel value=\"60\"/>"
+            + "<CandidateStageInfos><item><key value=\"" + TEMPLATE_STAGE
+            + "\"/><value value=\"" + TEMPLATE_SECTOR + "\"/></item></CandidateStageInfos>"
+            + "<FloorInfos>" + floorInfos + "</FloorInfos>"
+            + "<RewardTable><item><key value=\"R1\"/><value>"
+            + "<item><key value=\"TowerRewardItem\"/><value value=\"2\"/></item>"
+            + "</value></item></RewardTable>"
+            + "<SelectBuffListOnFloor>"
+            + "<item><key value=\"1\"/><value>"
+            + "<item value=\"BUFF_SCRIPT_ONLY\"/>"
+            + "<item value=\"BUFF_MISSING\"/>"
+            + "</value></item>"
+            + "<item><key value=\"2\"/><value>"
+            + "<item value=\"BUFF_SCRIPT_ONLY\"/>"
+            + "<item value=\"BUFF_MISSING\"/>"
+            + "<item value=\"BUFF_VALID_ATK\"/>"
+            + "</value></item>"
+            + "</SelectBuffListOnFloor>"
+            + "<BuffTable>"
+            + "<item><BuffId value=\"BUFF_SCRIPT_ONLY\"/><Level value=\"1\"/>"
+            + "<ConditionFunc value=\"OnHit\"/><StartTime value=\"0\"/><Duration value=\"-1\"/></item>"
+            + "<item><BuffId value=\"BUFF_VALID_ATK\"/><Level value=\"1\"/>"
+            + "<ConditionFunc value=\"\"/><StartTime value=\"0\"/><Duration value=\"-1\"/></item>"
+            + "</BuffTable>"
+            + "</ChaosTowerInfo></Root>";
+    Files.writeString(dbDir.resolve("ChaosTowerInfo_CN.xml"), xml);
+  }
+
+  private static void seedDatabase(Database db) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS StageInfo (row_id INTEGER PRIMARY KEY, Id TEXT, Type TEXT, "
+              + "Enable TEXT, EnterLevels TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS Sector (row_id INTEGER PRIMARY KEY, _parent_table TEXT, "
+              + "_parent_row_id TEXT, Id TEXT, SectorCenterPosition TEXT, SectorRebirthPosition TEXT, "
+              + "OverrideQuickServiceNpcPosition TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS PopInfo (row_id INTEGER PRIMARY KEY, _ordinal INTEGER, "
+              + "_parent_table TEXT, _parent_type TEXT, _parent_row_id TEXT, NpcId TEXT, "
+              + "Position TEXT, Direction TEXT, LocationId TEXT, TeamId TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS WarpGate (row_id INTEGER PRIMARY KEY, _ordinal INTEGER, "
+              + "_parent_table TEXT, _parent_type TEXT, _parent_row_id TEXT, Id TEXT, "
+              + "Position TEXT, Direction TEXT, Radius TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS Npc (row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, "
+              + "Rank TEXT, Level TEXT, DeltaLevel TEXT, RaceId TEXT, src_file TEXT, "
+              + "Unhitable TEXT, Ignorable TEXT, AiScript TEXT, HpGaugeLine TEXT, _parent_type TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS NamedNpc (row_id INTEGER PRIMARY KEY, Id TEXT, "
+              + "BaseNpcId TEXT, Rank TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS RaceInfo (row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS npc_vital_default (npc_id TEXT PRIMARY KEY, "
+              + "absolute_hp REAL, hp_rate REAL, little_hp INTEGER)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS npc_vital_race (race_id TEXT PRIMARY KEY, hp_rate REAL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT, Grade TEXT, "
+              + "ItemLevel TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS account_vip (account_id INTEGER PRIMARY KEY, "
+              + "membership_expire TEXT)");
+
+      st.execute(
+          "INSERT OR REPLACE INTO StageInfo(row_id,Id,Type,Enable,EnterLevels) VALUES "
+              + "(1,'" + TEMPLATE_STAGE + "','STAGE','true','(1,70)'),"
+              + "(2,'" + ChaosTower.ID + "','STAGE','true','(1,70)')");
+      st.execute(
+          "INSERT OR REPLACE INTO Sector(row_id,_parent_table,_parent_row_id,Id,"
+              + "SectorCenterPosition,SectorRebirthPosition) VALUES "
+              + "(10,'StageInfo','1','" + TEMPLATE_SECTOR + "','(0,0,0)','(0,0,0)')");
+      st.execute(
+          "INSERT OR REPLACE INTO PopInfo(row_id,_ordinal,_parent_table,_parent_type,"
+              + "_parent_row_id,NpcId,Position,Direction,LocationId,TeamId) "
+              + "VALUES (100,0,'Sector','Apple::Sdb::Sector','10','TestMob_01',"
+              + "'(10,0,10)','(0,0,1)','','MONSTER')");
+      st.execute(
+          "INSERT OR REPLACE INTO WarpGate(row_id,_ordinal,_parent_table,_parent_type,"
+              + "_parent_row_id,Id,Position,Direction,Radius) "
+              + "VALUES (200,0,'Sector','Apple::Sdb::Sector','10','Gate1','(20,0,20)','(0,0,1)','5')");
+      st.execute(
+          "INSERT OR REPLACE INTO Npc(row_id,Id,ClassType,Rank,Level,DeltaLevel,RaceId,"
+              + "src_file,Unhitable,Ignorable,AiScript,HpGaugeLine,_parent_type) "
+              + "VALUES (1,'TestMob_01','WARRIOR','NORMAL','60','0','HUMAN','Npc.xml','0','false','AI_Test','1','')");
+      st.execute(
+          "INSERT OR REPLACE INTO npc_vital_default(npc_id,absolute_hp,hp_rate,little_hp) "
+              + "VALUES ('TestMob_01',1000.0,1.0,0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS stage_settlement_run(character_id INTEGER NOT NULL,run_id "
+              + "TEXT NOT NULL,stage_id TEXT NOT NULL,difficulty TEXT NOT NULL,clear_rank TEXT "
+              + "NOT NULL,rule_id TEXT NOT NULL,stage_level INTEGER NOT NULL,vip_active INTEGER "
+              + "NOT NULL,reward_count INTEGER NOT NULL,card_count INTEGER NOT NULL,chosen_index "
+              + "INTEGER,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,claimed_at "
+              + "TEXT,PRIMARY KEY(character_id,run_id))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS stage_settlement_reward(character_id INTEGER NOT NULL,"
+              + "run_id TEXT NOT NULL,card_index INTEGER NOT NULL,reward_index INTEGER NOT NULL,"
+              + "reward_type INTEGER NOT NULL,kind TEXT NOT NULL,item_id TEXT NOT NULL,"
+              + "item_row_id INTEGER NOT NULL,quantity INTEGER NOT NULL,gold INTEGER NOT NULL,"
+              + "grade TEXT NOT NULL,item_level INTEGER NOT NULL,inventory_id INTEGER,"
+              + "PRIMARY KEY(character_id,run_id,card_index,reward_index))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS solo_run_performance(character_id INTEGER NOT NULL,"
+              + "run_id TEXT NOT NULL,kills INTEGER NOT NULL,hits INTEGER NOT NULL,"
+              + "deaths INTEGER NOT NULL,score INTEGER NOT NULL,tier TEXT NOT NULL,"
+              + "PRIMARY KEY(character_id,run_id))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS stage_difficulty_enum (wire_value INTEGER PRIMARY KEY, name TEXT)");
+      st.execute(
+          "INSERT OR REPLACE INTO stage_difficulty_enum(wire_value,name) VALUES "
+              + "(1,'NORMAL'),(2,'HARD'),(3,'VERY_HARD')");
+      st.execute(
+          "INSERT OR REPLACE INTO ItemInfo(row_id,Id,Grade,ItemLevel) "
+              + "VALUES (1,'TowerRewardItem','RARE','60')");
+    }
+  }
+
+  private static long asLong(Map<String, Object> map, String key) {
+    Object value = map.get(key);
+    check(value instanceof Number, "expected numeric field " + key + ", got " + value);
+    return ((Number) value).longValue();
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> asMap(Map<String, Object> map, String key) {
+    Object value = map.get(key);
+    check(value instanceof Map<?, ?>, "expected map field " + key + ", got " + value);
+    return (Map<String, Object>) value;
+  }
+
+  private static GameContext constructContext(ServerConfig config, Database db) throws Exception {
+    var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, db);
+  }
+
+  private static void check(boolean condition, String message) {
+    if (!condition) {
+      throw new AssertionError(message);
+    }
+  }
+
+  private static void restoreProperty(String key, String prev) {
+    if (prev == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, prev);
+    }
+  }
+
+  private static void deleteRecursively(Path dir) {
+    try (var walk = Files.walk(dir)) {
+      walk.sorted((a, b) -> b.compareTo(a)).forEach(p -> {
+        try {
+          Files.deleteIfExists(p);
+        } catch (Exception ignored) {
+          // Best-effort temp cleanup in test teardown.
+        }
+      });
+    } catch (Exception ignored) {
+      // Best-effort temp cleanup in test teardown.
+    }
+  }
+}

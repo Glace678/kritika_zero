@@ -157,6 +157,7 @@ public final class TradeCurrencyOfferRegression {
     verifyVersionedOptimisticLock(db);
     verifySocialServiceRoutingAndCooldown(db);
     verifyAnswerTradeTargetAuthorization(db);
+    verifyDefaultStrictAndLegacyCompatModes();
     verifyLegacySchemaMigration();
   }
 
@@ -169,11 +170,16 @@ public final class TradeCurrencyOfferRegression {
     clock.advanceMillis(100L);
     svc.putCurrency(1L, tradeId, "GOLD", 0L);
     check(svc.getSession(tradeId).offerUpdatedMs() == 1_700_000_000_100L, "offer_updated_ms updated");
+    int currentVersion = svc.getSession(tradeId).version();
     clock.advanceMillis(200L);
-    expectThrows(IllegalStateException.class, () -> svc.firstConfirm(2L, tradeId),
-        "PROBE 3: firstConfirm during cooldown must reject");
+    expectThrows(IllegalArgumentException.class, () -> svc.firstConfirm(2L, tradeId),
+        "default strict mode rejects unversioned firstConfirm");
+    expectThrows(IllegalStateException.class, () -> svc.firstConfirm(2L, tradeId, currentVersion),
+        "PROBE 3: versioned firstConfirm during cooldown must reject");
     check("OPEN".equals(svc.getSession(tradeId).status()), "session remains OPEN after cooldown reject");
     expectThrows(IllegalArgumentException.class, () -> svc.secondConfirmAndSettle(1L, tradeId),
+        "default strict mode rejects unversioned secondConfirmAndSettle");
+    expectThrows(IllegalArgumentException.class, () -> svc.secondConfirmAndSettle(1L, tradeId, currentVersion),
         "PROBE 3: secondConfirmAndSettle rejected while OPEN");
     assertGoldDiaConserved(db, tradeId, 10000L, 2000L);
     check(scalar(db, "SELECT count(*) FROM trade_escrow_items WHERE item_uid=2001 AND owner_id=2 AND state='HELD'") == 1L,
@@ -222,24 +228,37 @@ public final class TradeCurrencyOfferRegression {
     String tradeId = svc.beginOpenTrade(1L, 2L, "Bob").tradeId();
     check(offer(dao, 1, "Alice", 100, 0), "Alice live gold offer");
     check(offer(dao, 2, "Bob", 100, 0), "Bob live gold offer");
-    var cooled = sendLive(dao, 2, "Bob", P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
-    check(Integer.valueOf(1).equals(cooled.get("Result")), "0-byte firstConfirm blocked by default 3000ms cooldown");
-    check("OPEN".equals(svc.getSession(tradeId).status()), "live session stays OPEN during cooldown");
+    var zeroBlocked = sendLive(dao, 2, "Bob", P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+    check(Integer.valueOf(1).equals(zeroBlocked.get("Result")),
+        "0-byte firstConfirm rejected in default strict mode");
+    check("OPEN".equals(svc.getSession(tradeId).status()), "live session stays OPEN after 0-byte reject");
     var badLen = sendLive(dao, 2, "Bob", P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[2]);
     check(Integer.valueOf(1).equals(badLen.get("Result")), "malformed confirm payload length rejected");
     System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
     try {
+      check(new TradeTransactionService(db).confirmCooldownMs()
+          == TradeTransactionService.MIN_CONFIRM_COOLDOWN_MS,
+          "runtime confirmCooldownMs enforces 1000ms minimum floor");
       int ver = svc.getSession(tradeId).version();
+      byte[] okVer = new PacketWriter().u32(ver).toByteArray();
+      var tooSoon = sendLive(dao, 2, "Bob", P12SocialService.OP_TRADE_FIRST_CONFIRM, okVer);
+      check(Integer.valueOf(1).equals(tooSoon.get("Result")),
+          "4-byte confirm still blocked during 1000ms minimum cooldown floor");
+      execute(db, "UPDATE trade_sessions SET offer_updated_ms = offer_updated_ms - 1500 WHERE trade_id='"
+          + tradeId + "'");
       byte[] stale = new PacketWriter().u32(ver - 1).toByteArray();
       var staleRes = sendLive(dao, 2, "Bob", P12SocialService.OP_TRADE_FIRST_CONFIRM, stale);
       check(Integer.valueOf(1).equals(staleRes.get("Result")), "4-byte stale version rejected");
-      byte[] okVer = new PacketWriter().u32(ver).toByteArray();
       var okRes = sendLive(dao, 2, "Bob", P12SocialService.OP_TRADE_FIRST_CONFIRM, okVer);
       check("Bob".equals(okRes.get("Confirmer")), "4-byte matching version accepted");
       var staleSecond = sendLive(dao, 1, "Alice", P12SocialService.OP_TRADE_SECOND_CONFIRM, okVer);
       check(Integer.valueOf(1).equals(staleSecond.get("Result")), "4-byte stale secondConfirm rejected");
-      var settled = sendLive(dao, 1, "Alice", P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]);
-      check(Integer.valueOf(0).equals(settled.get("Result")), "0-byte secondConfirm settles after cooldown");
+      var zeroSecond = sendLive(dao, 1, "Alice", P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]);
+      check(Integer.valueOf(1).equals(zeroSecond.get("Result")),
+          "0-byte secondConfirm rejected in default strict mode");
+      byte[] okSecondVer = new PacketWriter().u32(ver + 1).toByteArray();
+      var settled = sendLive(dao, 1, "Alice", P12SocialService.OP_TRADE_SECOND_CONFIRM, okSecondVer);
+      check(Integer.valueOf(0).equals(settled.get("Result")), "4-byte matching secondConfirm settles");
     } finally {
       System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
     }
@@ -268,8 +287,8 @@ public final class TradeCurrencyOfferRegression {
     check("OPEN".equals(opened.status()) && opened.partnerId() == 2L, "Bob accepts trimmed target invite");
     svc.putCurrencyOffer(1L, tradeId, 100L, 0L);
     svc.putCurrencyOffer(2L, tradeId, 100L, 0L);
-    svc.firstConfirm(1L, tradeId);
-    var settled = svc.secondConfirmAndSettle(2L, tradeId);
+    var confirmed = svc.firstConfirm(1L, tradeId, svc.getSession(tradeId).version());
+    var settled = svc.secondConfirmAndSettle(2L, tradeId, confirmed.version());
     check("COMMITTED".equals(settled.status()), "Bob trade commits cleanly");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == g1
         && scalar(db, "SELECT gold FROM game_character WHERE id=2") == g2
@@ -277,6 +296,79 @@ public final class TradeCurrencyOfferRegression {
     check(scalar(db, "SELECT dia FROM game_character WHERE id=1") == d1
         && scalar(db, "SELECT dia FROM game_character WHERE id=2") == d2
         && scalar(db, "SELECT dia FROM game_character WHERE id=3") == d3, "dia conserved");
+  }
+
+  private static void verifyDefaultStrictAndLegacyCompatModes() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-trade-compat-");
+    try (Database isolatedDb = new Database(dir.resolve("compat.db").toString(), SoloBalance.VANILLA)) {
+      execute(isolatedDb, "CREATE TABLE game_character (id INTEGER PRIMARY KEY, name TEXT, gold INTEGER, dia INTEGER, level INTEGER DEFAULT 1, delete_at TEXT)");
+      execute(isolatedDb, "CREATE TABLE inventory_tab_map (tab_value INTEGER PRIMARY KEY, code TEXT)");
+      execute(isolatedDb, "INSERT INTO inventory_tab_map VALUES (0,'EQUIPMENT_TAB')");
+      execute(isolatedDb, "CREATE TABLE character_inventory (id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER, slot_key INTEGER, slot_index INTEGER, item_serial INTEGER, item_serial_hi INTEGER DEFAULT 0, item_id TEXT, item_row_id INTEGER, grade TEXT, durability REAL, stack_count INTEGER, equipped INTEGER DEFAULT 0, tab INTEGER, enhance_level INTEGER DEFAULT 0, option_choice TEXT, expire_time TEXT)");
+      execute(isolatedDb, "CREATE TABLE ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT, BindType TEXT, InventoryTab TEXT, MarketCategory TEXT, ItemLevel INTEGER DEFAULT 10, Grade TEXT DEFAULT 'RARE', MaxStackCount INTEGER DEFAULT 1, MaxPossessionLimit INTEGER DEFAULT 0, EquipInfo_MaxDurability REAL DEFAULT 100)");
+      execute(isolatedDb, "INSERT INTO game_character(id,name,gold,dia,level) VALUES (1,'Alice',5000,1000,60),(2,'Bob',5000,1000,60)");
+      execute(isolatedDb, "INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MarketCategory,ItemLevel,Grade,MaxStackCount) VALUES (10,'Equip_Blade_01','NONE','EQUIPMENT_TAB','010101',60,'RARE',1)");
+      execute(isolatedDb, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) VALUES (2,1,0,2001,0,'Equip_Blade_01',10,'RARE',88.0,1,0,0,3,'ATK+10')");
+
+      var clock = new MutableClock(1_700_000_100_000L);
+      var svc = new TradeTransactionService(isolatedDb, clock, 0L);
+      String tradeId = svc.beginOpenTrade(1L, 2L, "Bob").tradeId();
+      svc.putCurrency(1L, tradeId, "GOLD", 5000L);
+      svc.putItem(2L, tradeId, 0, 0, 1, 2001L);
+      int staleVersion = svc.getSession(tradeId).version();
+
+      // Default strict mode: switch unset -> unversioned confirm must throw IllegalArgumentException.
+      check(!TradeTransactionService.allowLegacyZeroByteConfirm(), "legacy switch disabled by default");
+      expectThrows(IllegalArgumentException.class, () -> svc.firstConfirm(2L, tradeId),
+          "default strict mode rejects unversioned firstConfirm");
+      expectThrows(IllegalArgumentException.class, () -> svc.secondConfirmAndSettle(1L, tradeId),
+          "default strict mode rejects unversioned secondConfirmAndSettle");
+
+      // Compat mode + confirmCooldownMs=0: Alice edits 5000 -> 1 gold.
+      System.setProperty(TradeTransactionService.ALLOW_LEGACY_ZERO_BYTE_CONFIRM_PROP, "true");
+      System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
+      try {
+        check(TradeTransactionService.allowLegacyZeroByteConfirm(), "legacy switch enabled");
+        clock.advanceMillis(100L);
+        svc.putCurrency(1L, tradeId, "GOLD", 1L);
+        clock.advanceMillis(2999L);
+        try {
+          svc.firstConfirm(2L, tradeId);
+          throw new AssertionError("expected cooldown rejection at 2999ms");
+        } catch (IllegalStateException expected) {
+          check("Trade offer recently modified; wait before confirming".equals(expected.getMessage()),
+              "unexpected cooldown message: " + expected.getMessage());
+        }
+        check("OPEN".equals(svc.getSession(tradeId).status()),
+            "session stays OPEN when legacy confirm rejected at 2999ms");
+
+        // Advance past 3000ms: stale 4-byte version is still rejected, unversioned confirm succeeds.
+        clock.advanceMillis(2L);
+        try {
+          svc.firstConfirm(2L, tradeId, staleVersion);
+          throw new AssertionError("expected Trade version mismatch on stale 4-byte confirm");
+        } catch (IllegalStateException expected) {
+          check("Trade version mismatch".equals(expected.getMessage()),
+              "unexpected version mismatch message: " + expected.getMessage());
+        }
+        var first = svc.firstConfirm(2L, tradeId);
+        check("FIRST_CONFIRMED".equals(first.status()), "legacy unversioned firstConfirm succeeds after 3000ms");
+        try {
+          svc.secondConfirmAndSettle(1L, tradeId, staleVersion);
+          throw new AssertionError("expected Trade version mismatch on stale 4-byte secondConfirm");
+        } catch (IllegalStateException expected) {
+          check("Trade version mismatch".equals(expected.getMessage()),
+              "unexpected secondConfirm mismatch message: " + expected.getMessage());
+        }
+        var settled = svc.secondConfirmAndSettle(1L, tradeId);
+        check("COMMITTED".equals(settled.status()), "legacy unversioned secondConfirm settles after 3000ms");
+        check(settled.initiatorGoldAfter() == 4999L && settled.partnerGoldAfter() == 5001L,
+            "compat mode settled gold balances");
+      } finally {
+        System.clearProperty(TradeTransactionService.ALLOW_LEGACY_ZERO_BYTE_CONFIRM_PROP);
+        System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+      }
+    }
   }
 
   private static void verifyLegacySchemaMigration() throws Exception {

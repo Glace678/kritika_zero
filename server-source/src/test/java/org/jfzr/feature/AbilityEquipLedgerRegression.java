@@ -39,6 +39,8 @@ public final class AbilityEquipLedgerRegression {
   private static final int EQUIP_ARRAY_TAG = OpcodeHash.hash16("EquipAbilityInfos");
   private static final String EFFECT_A = "DoubleSlash_Increase_Skill_Damage";
   private static final String EFFECT_B = "Whirlwind_Cooldown_Reduction";
+  private static final String EFFECT_C = "Meteor_Crit_Chance";
+  private static final String EFFECT_D = "Gale_Attack_Speed";
   private static final String EFFECT_LOCKED = "Locked_Unowned_Ability";
   private static final byte[] EMPTY = new byte[0];
 
@@ -287,6 +289,96 @@ public final class AbilityEquipLedgerRegression {
     }
   }
 
+  private void verifyPoolGrantMultiEffectAndProjection() throws Exception {
+    Session bob = actor(102, SECOND_ACCOUNT, "Bob");
+    int afterFirst = dao.runAtomic(true, conn ->
+        AbilityLedger.grantAbilityPoints(conn, 102, 3, 5, "maze_clear_1"));
+    check(afterFirst == 3, "initial pool grant expected 3, got " + afterFirst);
+
+    int afterDup = dao.runAtomic(true, conn ->
+        AbilityLedger.grantAbilityPoints(conn, 102, 3, 5, "maze_clear_1"));
+    check(afterDup == 3, "duplicate claimKey must be idempotent, got " + afterDup);
+
+    int afterCap = dao.runAtomic(true, conn ->
+        AbilityLedger.grantAbilityPoints(conn, 102, 10, 5, "maze_clear_2"));
+    check(afterCap == 5, "pool grant must respect maxPointsCap=5, got " + afterCap);
+
+    checkUpgradeResult(bob, EFFECT_C, 0, 1, 4);
+    checkUpgradeResult(bob, EFFECT_C, 0, 2, 3);
+    checkUpgradeResult(bob, EFFECT_D, 0, 1, 2);
+
+    int afterSpentCap = dao.runAtomic(true, conn ->
+        AbilityLedger.grantAbilityPoints(conn, 102, 2, 5, "maze_clear_3"));
+    check(afterSpentCap == 2, "cap must include spent levels (2 pool + 3 spent = 5)");
+
+    byte[] equipReq = encodeEquipPayload(new int[] {0, 1}, new String[] {EFFECT_C, EFFECT_D});
+    List<EquippedAbility> equipped = expectEquipSuccess(bob, equipReq, "multi-effect pool equip");
+    List<EquippedAbility> expected = List.of(
+        new EquippedAbility(0, EFFECT_C, 2),
+        new EquippedAbility(1, EFFECT_D, 1));
+    check(expected.equals(equipped), "multi-effect equip mismatch: " + equipped);
+
+    try (Connection conn = db.open()) {
+      List<Map<String, Object>> dynEntries = AbilityLedger.loadEquippedDynamicEntries(conn, 102);
+      check(dynEntries.size() == 2, "dynamic equip entries size=2");
+      check(Integer.valueOf(0).equals(dynEntries.get(0).get("Key"))
+          && Long.valueOf(2L).equals(dynEntries.get(0).get("Value")), "slot 0 dynamic entry");
+      check(Integer.valueOf(1).equals(dynEntries.get(1).get("Key"))
+          && Long.valueOf(1L).equals(dynEntries.get(1).get("Value")), "slot 1 dynamic entry");
+    }
+  }
+
+  private void verifyAbilityLevelCapAndCatalog() throws Exception {
+    Session bob = actor(102, SECOND_ACCOUNT, "Bob");
+    dao.upsertProgressionState(102, "ability:" + EFFECT_D, EFFECT_D,
+        AbilityLedger.DEFAULT_MAX_ABILITY_LEVEL);
+    int pointsBeforeDefaultCap = dao.loadProgressionLevel(102, AbilityLedger.POINTS_POOL_KEY, -1);
+    checkUpgradeRejected(bob, EFFECT_D, "default max level cap");
+    check(dao.loadProgressionLevel(102, AbilityLedger.POINTS_POOL_KEY, -1) == pointsBeforeDefaultCap,
+        "default cap rejection must not deduct points");
+    check(dao.loadProgressionLevel(102, "ability:" + EFFECT_D, -1)
+        == AbilityLedger.DEFAULT_MAX_ABILITY_LEVEL, "default cap rejection must not change level");
+
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE AbilityInfo(Id TEXT PRIMARY KEY, MaxLevel INTEGER)");
+      st.execute("INSERT INTO AbilityInfo(Id, MaxLevel) VALUES('" + EFFECT_C + "', 2)");
+    }
+    int pointsBeforeStaticCap = dao.loadProgressionLevel(102, AbilityLedger.POINTS_POOL_KEY, -1);
+    checkUpgradeRejected(bob, EFFECT_C, "static AbilityInfo max level cap");
+    check(dao.loadProgressionLevel(102, AbilityLedger.POINTS_POOL_KEY, -1) == pointsBeforeStaticCap,
+        "static cap rejection must not deduct points");
+    check(dao.loadProgressionLevel(102, "ability:" + EFFECT_C, -1) == 2,
+        "static cap rejection must not change level");
+
+    checkUpgradeRejected(bob, "Unknown_Catalog_Effect", "unknown catalog effect");
+    check(dao.loadProgressionLevel(102, AbilityLedger.POINTS_POOL_KEY, -1) == pointsBeforeStaticCap,
+        "unknown effect rejection must not deduct points");
+  }
+
+  private void checkUpgradeResult(
+      Session session, String effectId, int expectedResult, int expectedLevel, int expectedPoints) {
+    List<Packet> emitted = new ArrayList<>();
+    boolean handled = P12WaveRouter.dispatch(
+        db, session, new Packet(OP_UPGRADE, RoleListBuilder.wstr(effectId)), emitted::add);
+    check(handled && emitted.size() == 1, "upgrade dispatch failed for " + effectId);
+    Map<String, Object> decoded = P12BinaryWireCodec.decodeReply(
+        P12BinaryWireCodec.route(OP_UPGRADE), emitted.getFirst().body());
+    check(((Number) decoded.get("Result")).intValue() == expectedResult, "upgrade Result mismatch");
+    check(((Number) decoded.get("Level")).intValue() == expectedLevel, "upgrade Level mismatch");
+    check(((Number) decoded.get("AbilityPoint")).intValue() == expectedPoints, "upgrade Points mismatch");
+  }
+
+  private void checkUpgradeRejected(Session session, String effectId, String context) {
+    List<Packet> emitted = new ArrayList<>();
+    boolean handled = P12WaveRouter.dispatch(
+        db, session, new Packet(OP_UPGRADE, RoleListBuilder.wstr(effectId)), emitted::add);
+    check(handled && emitted.size() == 1, context + ": dispatch failed");
+    Map<String, Object> decoded = P12BinaryWireCodec.decodeReply(
+        P12BinaryWireCodec.route(OP_UPGRADE), emitted.getFirst().body());
+    check(((Number) decoded.get("Result")).intValue() == 1, context + ": expected Result=1");
+  }
+
   private void run() throws Exception {
     verifyLockedAbilityRejected();
     verifyUpgradeAndEquip();
@@ -294,6 +386,8 @@ public final class AbilityEquipLedgerRegression {
     verifyInvalidInputsRejected();
     verifyCrossAccountAndAtomicRollback();
     verifyNativeEnvelopePath();
+    verifyPoolGrantMultiEffectAndProjection();
+    verifyAbilityLevelCapAndCatalog();
     P12WaveRouter.flushBatchEngine(db);
     check(P12WaveRouter.batchEngineFor(db).errors() == 0L, "batch engine reported SQL errors");
     check("ok".equals(scalar("PRAGMA quick_check")), "SQLite quick_check failed");
