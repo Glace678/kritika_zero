@@ -8,11 +8,13 @@ package org.jfzr.feature;
 import static org.jfzr.feature.Phase9Endgame.*;
 import static org.jfzr.feature.AuctionListingStore.*;
 import java.sql.*;
+import java.time.Instant;
 import java.util.*;
 import org.jfzr.data.Database;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
+import org.jfzr.economy.zenith.AuctionEscrow;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -28,6 +30,7 @@ public final class Phase9Auction {
   private static final int DEFAULT_FEE_BPS = 500;
   private static final int MAX_FEE_BPS = 5000;
   static final int MAX_ACTIVE_LISTINGS = 32;
+  private static final int MATERIAL_EXPIRY_BATCH_LIMIT = 100;
   private static final String AUCTION_SENDER = "拍卖行";
 
   public record Listing(
@@ -143,14 +146,23 @@ public final class Phase9Auction {
   }
 
   static long countActiveListingsAcrossTables(Connection conn, long sellerId) throws SQLException {
+    return countActiveListingsAcrossTables(conn, sellerId, Instant.now().getEpochSecond());
+  }
+
+  static long countActiveListingsAcrossTables(Connection conn, long sellerId, long nowSec)
+      throws SQLException {
     long active = 0L;
     if (TradeModels.tableExists(conn, "auction_listings")) {
       active += one(
-          conn, "SELECT count(*) FROM auction_listings WHERE seller_id=? AND status='ACTIVE'", sellerId);
+          conn,
+          "SELECT count(*) FROM auction_listings WHERE seller_id=? AND status='ACTIVE' AND expires_at>?",
+          sellerId, nowSec);
     }
     if (TradeModels.tableExists(conn, "p9_trades")) {
       active += one(
-          conn, "SELECT count(*) FROM p9_trades WHERE owner=? AND qty>0", sellerId);
+          conn,
+          "SELECT count(*) FROM p9_trades WHERE owner=? AND qty>0 AND expires>?",
+          sellerId, nowSec);
     }
     return active;
   }
@@ -162,7 +174,7 @@ public final class Phase9Auction {
     if (buyoutPrice > Integer.MAX_VALUE || startBid > Integer.MAX_VALUE) {
       throw new IllegalArgumentException("Auction price exceeds the supported wallet amount");
     }
-    require(countActiveListingsAcrossTables(conn, sellerId) < MAX_ACTIVE_LISTINGS);
+    require(countActiveListingsAcrossTables(conn, sellerId, nowSec) < MAX_ACTIVE_LISTINGS);
     EscrowedItemSpec spec =
         TradeModels.extractItemForEscrow(conn, sellerId, tab, slotIndex, count, 0L);
     var meta = readItemMarketMeta(conn, spec.itemRowId(), spec.itemId());
@@ -379,6 +391,7 @@ public final class Phase9Auction {
         page = expiredAfter(readConn, nowSec, cursor);
       }
       if (page.isEmpty()) {
+        returned += AuctionEscrow.expireListings(db, nowSec, MATERIAL_EXPIRY_BATCH_LIMIT);
         return new ExpiryReport(returned, won, fees);
       }
       for (Expiring candidate : page) {
