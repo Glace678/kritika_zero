@@ -698,10 +698,13 @@ public final class SessionValuesDao {
   private static Set<String> tableColumns(Connection connection, String tableName)
       throws SQLException {
     Set<String> cols = new HashSet<>();
-    try (Statement statement = connection.createStatement();
-        ResultSet rows = statement.executeQuery("PRAGMA table_info(" + tableName + ")")) {
-      while (rows.next()) {
-        cols.add(rows.getString("name"));
+    try (PreparedStatement query =
+        connection.prepareStatement("SELECT name FROM pragma_table_info(?)")) {
+      query.setString(1, tableName);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          cols.add(rows.getString(1));
+        }
       }
     }
     return cols;

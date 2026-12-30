@@ -202,7 +202,7 @@ public final class CharacterPromotionDao {
       throws java.sql.SQLException {
     try (PreparedStatement findCharacterSkill =
         connection.prepareStatement(
-            "SELECT skill_id,slot_order FROM character_skill WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%'")) {
+            "SELECT skill_id,slot_order FROM character_skill WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill\\_%' ESCAPE '\\'")) {
       findCharacterSkill.setLong(1, grantId);
 
       try (ResultSet currentRows = findCharacterSkill.executeQuery()) {
@@ -229,7 +229,7 @@ public final class CharacterPromotionDao {
 
     try (PreparedStatement deleteCharacterSkill =
         connection.prepareStatement(
-            "DELETE FROM character_skill WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%'")) {
+            "DELETE FROM character_skill WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill\\_%' ESCAPE '\\'")) {
       deleteCharacterSkill.setLong(1, grantId);
       deleteCharacterSkill.executeUpdate();
     }
@@ -452,10 +452,10 @@ public final class CharacterPromotionDao {
         && hasSpendingIdColumn(db);
     String sql = withCursor
         ? "SELECT COALESCE(SUM(sp_cost),0) FROM character_skill_spending"
-            + " WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%'"
+            + " WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill\\_%' ESCAPE '\\'"
             + " AND id>COALESCE((SELECT last_id FROM character_skill_reset_mark WHERE character_id=?),0)"
         : "SELECT COALESCE(SUM(sp_cost),0) FROM character_skill_spending"
-            + " WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%'";
+            + " WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill\\_%' ESCAPE '\\'";
     try (var query = db.prepareStatement(sql)) {
       query.setLong(1, characterId);
       if (withCursor) {
