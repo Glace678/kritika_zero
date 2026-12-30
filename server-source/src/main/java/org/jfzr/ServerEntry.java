@@ -69,7 +69,7 @@ public final class ServerEntry {
     Path root = Path.of(config.effectiveResourceRoot()).toAbsolutePath().normalize();
     Path catalog = root.resolve("Common/Database");
     if (!Files.isDirectory(catalog)) {
-      throw new IllegalArgumentException("Missing resource catalog: " + catalog);
+      throw new IllegalArgumentException("Missing resource catalog: <redacted>/Common/Database");
     }
 
     Path target = Path.of(config.databasePath()).toAbsolutePath().normalize();
@@ -98,14 +98,15 @@ public final class ServerEntry {
       }
       System.out.println("Catalog tables imported: " + imported.size());
     } catch (Exception ex) {
-      throw new IllegalStateException("Import failed; work retained in " + staging, ex);
+      throw new IllegalStateException(
+          "Import failed; work retained in " + maskedFileName(staging), ex);
     } finally {
       db.close();
     }
     // Never promote uncheckpointed WAL changes or overwrite an existing save.
     Path wal = staging.resolve("catalog.db-wal");
     if (Files.exists(wal) && Files.size(wal) > 0) {
-      throw new IllegalStateException("Uncheckpointed database: " + staging);
+      throw new IllegalStateException("Uncheckpointed database: " + maskedFileName(staging));
     }
 
     requireUnused(target);
@@ -116,15 +117,20 @@ public final class ServerEntry {
     Files.deleteIfExists(wal);
     Files.deleteIfExists(staging.resolve("catalog.db-shm"));
     Files.delete(staging);
-    System.out.println("Validated catalog written to " + target);
+    System.out.println("Validated catalog written to " + maskedFileName(target));
   }
 
   private static void requireUnused(Path target) throws Exception {
     for (String suffix : new String[] {"", "-wal", "-shm", "-journal"}) {
       Path candidate = Path.of(target.toString() + suffix);
       if (Files.exists(candidate, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-        throw new java.nio.file.FileAlreadyExistsException(candidate.toString());
+        throw new java.nio.file.FileAlreadyExistsException(maskedFileName(candidate));
       }
     }
+  }
+
+  private static String maskedFileName(Path path) {
+    Path fileName = path == null ? null : path.getFileName();
+    return fileName == null ? "<redacted>" : "<redacted>/" + fileName;
   }
 }

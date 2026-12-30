@@ -98,6 +98,7 @@ public final class Bootstrap {
       resolveSeedAccount(options);
     }
     ServerConfig serverConfig = ServerConfig.load();
+    int guardianKeep = resolveGuardianKeep();
     if (mode == Mode.IMPORT_SDB) {
       ServerEntry.importFresh(serverConfig);
       return;
@@ -118,7 +119,7 @@ public final class Bootstrap {
     var rawGuard =
         protect
             ? new org.jfzr.data.SaveGuardianService(
-                Path.of(serverConfig.databasePath()), Integer.getInteger("jfzr.p9.keep", 5))
+                Path.of(serverConfig.databasePath()), guardianKeep)
             : null;
     try (AutoCloseable guardClose = idempotentClose(rawGuard)) {
       if (rawGuard != null && rawGuard.recoverIfNeeded()) {
@@ -127,6 +128,25 @@ public final class Bootstrap {
 
       run(serverConfig, mode, options, rawGuard, guardClose, GameContext::create);
     }
+  }
+
+  public static int resolveGuardianKeep() {
+    String raw = System.getProperty("jfzr.p9.keep");
+    if (raw == null || raw.isBlank()) {
+      return 5;
+    }
+    int keep;
+    try {
+      keep = Integer.parseInt(raw.trim());
+    } catch (NumberFormatException ex) {
+      throw new IllegalArgumentException(
+          "jfzr.p9.keep must be an integer between 2 and 64", ex);
+    }
+    if (keep < 2 || keep > 64) {
+      throw new IllegalArgumentException(
+          "jfzr.p9.keep must be between 2 and 64, got " + keep);
+    }
+    return keep;
   }
 
   static AutoCloseable idempotentClose(AutoCloseable resource) {
