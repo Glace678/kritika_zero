@@ -12,6 +12,8 @@ import java.sql.Statement;
 import java.util.UUID;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.feature.Phase8GameplayRouter;
+import org.jfzr.feature.VehicleValidationService;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.game.DungeonEntry;
 import org.jfzr.game.MonsterLootSync;
@@ -270,6 +272,11 @@ final class CrossStageTransfer {
   private static void applyCrossStageSessionState(
       GameHandler game, Session session, StageInfoDao.Destination dest,
       CrossStageTarget target, boolean toVillage) {
+    VehicleValidationService.dismountOnSceneChange(
+        game.ctx,
+        session,
+        toVillage,
+        (sender, reply) -> Phase8GameplayRouter.broadcastToSameStage(game.ctx, sender, reply));
     StageWarpPresence.clearCharacter(game.ctx.database(), session);
     session.stageRoom().transfers().resetRun(session);
     session.identityFrameSent(false);

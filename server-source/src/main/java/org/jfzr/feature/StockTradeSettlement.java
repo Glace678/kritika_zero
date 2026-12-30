@@ -147,9 +147,14 @@ final class StockTradeSettlement {
       Connection connection, int owner, Set<Long> requested, boolean hasTab) throws SQLException {
     boolean hasItemInfo = TradeModels.tableExists(connection, "ItemInfo");
     boolean hasExpireTime = TradeModels.columnExists(connection, "character_inventory", "expire_time");
+    boolean hasIsBound = TradeModels.columnExists(connection, "character_inventory", "is_bound");
+    boolean hasEnhanceLevel =
+        TradeModels.columnExists(connection, "character_inventory", "enhance_level");
     String tab = hasTab ? "COALESCE(v.tab, 0)" : "0";
     String expireCol = hasExpireTime ? "v.expire_time" : "NULL";
     String itemCols = hasItemInfo ? "i.BindType, i.InventoryTab" : "NULL, NULL";
+    String isBoundCol = hasIsBound ? "COALESCE(v.is_bound, 0)" : "0";
+    String enhanceCol = hasEnhanceLevel ? "COALESCE(v.enhance_level, 0)" : "0";
     String joinItemInfo =
         hasItemInfo ? "LEFT JOIN ItemInfo i ON i.row_id = v.item_row_id AND i.Id = v.item_id " : "";
     String sql =
@@ -159,6 +164,10 @@ final class StockTradeSettlement {
             + expireCol
             + ", "
             + itemCols
+            + ", "
+            + isBoundCol
+            + ", "
+            + enhanceCol
             + " FROM character_inventory v "
             + joinItemInfo
             + "WHERE v.character_id = ?";
@@ -198,7 +207,12 @@ final class StockTradeSettlement {
     if (hasExpireTime && isNonBlank(rows.getString(7))) {
       throw new BusinessRejectionException("Item is not tradable: " + uid);
     }
-    if (hasItemInfo && !TradeModels.isTradable(rows.getString(8), rows.getString(9))) {
+    String bindType = rows.getString(8);
+    String inventoryTab = rows.getString(9);
+    boolean instanceBound =
+        TradeModels.isInstanceBoundForTrade(bindType, rows.getInt(10), rows.getInt(11));
+    if ((hasItemInfo && !TradeModels.isTradable(bindType, inventoryTab, instanceBound))
+        || instanceBound) {
       throw new BusinessRejectionException("Item is not tradable: " + uid);
     }
     eligible.put(uid, new OwnedRow(rows.getLong(1), rows.getInt(4), rows.getInt(5), uid));

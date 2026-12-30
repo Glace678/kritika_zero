@@ -443,6 +443,10 @@ public final class Database implements AutoCloseable {
       }
 
       // Fresh/minimal probe databases may not have imported SDB tables yet.
+      var characterColumns = catalogColumns(connection, "game_character");
+      if (!characterColumns.isEmpty() && !characterColumns.contains("delete_at")) {
+        statement.execute("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
+      }
       ensureCatalogIndex(
           connection,
           "game_character",

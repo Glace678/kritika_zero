@@ -7,26 +7,102 @@ package org.jfzr;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Locale;
 import org.jfzr.data.dao.AccountDao;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.sdb.LocalizeImporter;
 import org.jfzr.data.sdb.RelationBuilder;
-import org.jfzr.data.sdb.SdbImporter;
 import org.jfzr.game.GameContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class Bootstrap {
   private static final Logger log = LoggerFactory.getLogger(Bootstrap.class);
+  private static final String SEED_ACCOUNT_PREFIX = "--seed-account=";
+  private static final String SUPPORTED_ARGS =
+      "(none), --schema-only, --cn-name, --localize, --relink, --import-sdb,"
+          + " --seed-characters [--seed-account=<login>]";
+
+  enum Mode {
+    SERVE,
+    SCHEMA_ONLY,
+    LOCALIZE,
+    RELINK,
+    SEED_CHARACTERS,
+    IMPORT_SDB
+  }
 
   public Bootstrap() {}
 
+  static Mode parseMode(String[] arguments) {
+    if (arguments == null) {
+      throw unsupportedArguments(null);
+    }
+    if (arguments.length == 0) {
+      return Mode.SERVE;
+    }
+    for (String arg : arguments) {
+      if (arg == null || arg.isBlank()) {
+        throw unsupportedArguments(arguments);
+      }
+    }
+    if (arguments.length == 1) {
+      Mode single = parseSingleMode(arguments[0]);
+      if (single != null) {
+        return single;
+      }
+      throw unsupportedArguments(arguments);
+    }
+    if (arguments.length == 2 && isValidSeedPair(arguments[0], arguments[1])) {
+      return Mode.SEED_CHARACTERS;
+    }
+    throw unsupportedArguments(arguments);
+  }
+
+  private static Mode parseSingleMode(String arg) {
+    return switch (arg) {
+      case "--schema-only" -> Mode.SCHEMA_ONLY;
+      case "--cn-name", "--localize" -> Mode.LOCALIZE;
+      case "--relink" -> Mode.RELINK;
+      case "--import-sdb" -> Mode.IMPORT_SDB;
+      case "--seed-characters" -> Mode.SEED_CHARACTERS;
+      default -> null;
+    };
+  }
+
+  private static boolean isValidSeedPair(String first, String second) {
+    return ("--seed-characters".equals(first) && isValidSeedAccount(second))
+        || ("--seed-characters".equals(second) && isValidSeedAccount(first));
+  }
+
+  private static boolean isValidSeedAccount(String option) {
+    return option.startsWith(SEED_ACCOUNT_PREFIX)
+        && !option.substring(SEED_ACCOUNT_PREFIX.length()).trim().isEmpty();
+  }
+
+  private static IllegalArgumentException unsupportedArguments(String[] arguments) {
+    return new IllegalArgumentException(
+        "Unsupported CLI arguments: "
+            + Arrays.toString(arguments)
+            + ". Supported: "
+            + SUPPORTED_ARGS);
+  }
+
   public static void main(String[] arguments) throws Exception {
-    ServerConfig serverConfig = ServerConfig.load();
+    Mode mode = parseMode(arguments);
     List<String> options = Arrays.asList(arguments);
-    if (options.isEmpty()) {
+    if (mode == Mode.SEED_CHARACTERS) {
+      resolveSeedAccount(options);
+    }
+    ServerConfig serverConfig = ServerConfig.load();
+    if (mode == Mode.IMPORT_SDB) {
+      ServerEntry.importFresh(serverConfig);
+      return;
+    }
+    if (mode == Mode.SERVE) {
       serverConfig.checkLocalEnvironment();
     }
     log.info(
@@ -38,18 +114,31 @@ public final class Bootstrap {
           serverConfig.gamePort()
         });
     log.info("Source build: TCP framing, Sbox encryption, SQLite and gameplay modules enabled");
-    boolean protect = options.isEmpty() && Boolean.getBoolean("jfzr.p9.guardian");
-    try (var guard =
+    boolean protect = mode == Mode.SERVE && Boolean.getBoolean("jfzr.p9.guardian");
+    var rawGuard =
         protect
             ? new org.jfzr.data.SaveGuardianService(
                 Path.of(serverConfig.databasePath()), Integer.getInteger("jfzr.p9.keep", 5))
-            : null) {
-      if (guard != null && guard.recoverIfNeeded()) {
+            : null;
+    try (AutoCloseable guardClose = idempotentClose(rawGuard)) {
+      if (rawGuard != null && rawGuard.recoverIfNeeded()) {
         log.warn("Recovered a verified offline snapshot");
       }
 
-      run(serverConfig, options, guard);
+      run(serverConfig, mode, options, rawGuard, guardClose, GameContext::create);
     }
+  }
+
+  static AutoCloseable idempotentClose(AutoCloseable resource) {
+    if (resource == null) {
+      return null;
+    }
+    AtomicBoolean closed = new AtomicBoolean();
+    return () -> {
+      if (closed.compareAndSet(false, true)) {
+        resource.close();
+      }
+    };
   }
 
   private static boolean endgameEnabled() {
@@ -60,42 +149,92 @@ public final class Bootstrap {
     return Boolean.parseBoolean(System.getProperty(key, String.valueOf(fallback)));
   }
 
-  private static void run(
+  static void run(
       ServerConfig serverConfig, List<String> options, org.jfzr.data.SaveGuardianService guard)
       throws Exception {
-    GameContext gameContext = GameContext.create(serverConfig);
-    installCoreServices(gameContext);
-    if (options.isEmpty()
-        && endgameEnabled()
-        && gameContext.database().solo().enabled()) {
-      org.jfzr.feature.Phase9Endgame.install(gameContext.database());
+    try (AutoCloseable guardClose = idempotentClose(guard)) {
+      run(serverConfig, options, guard, guardClose);
     }
-    if (guard != null) {
-      guard.start();
-    }
+  }
 
-    if (options.contains("--schema-only")) {
-      log.info("--schema-only 完成，退出");
-      gameContext.close();
-    } else if (options.contains("--cn-name") || options.contains("--localize")) {
-      Locale.load(serverConfig.resourceRoot());
-      log.info("开始中文对齐（为每张表的 Name/Desc 等列补 *_cn），本地化条目 {} 条", Locale.size());
-      LocalizeImporter.Report importReport =
-          new LocalizeImporter(gameContext.database()).localizeAll();
-      log.info("中文对齐结果：{}", importReport);
-      gameContext.close();
-    } else if (options.contains("--relink")) {
-      log.info("开始重建表间关系（父键解析 / 外键指针 / 索引 / 视图）...");
-      log.info("关系重建结果：{}", new RelationBuilder(gameContext.database()).build());
-      log.info("提示：需要完整的关系普查表 sdb_relation（340 条引用 + 解析率）时，运行 node tools/relink_db.mjs");
-      gameContext.close();
-    } else if (options.contains("--seed-characters")) {
-      seedCharacters(gameContext, options);
-    } else if (options.contains("--import-sdb")) {
-      importData(serverConfig, gameContext);
-    } else {
-      startListeners(serverConfig, gameContext);
+  static void run(
+      ServerConfig serverConfig,
+      List<String> options,
+      org.jfzr.data.SaveGuardianService guard,
+      AutoCloseable guardianClose)
+      throws Exception {
+    run(serverConfig, options, guard, guardianClose, GameContext::create);
+  }
+
+  static void run(
+      ServerConfig serverConfig,
+      List<String> options,
+      org.jfzr.data.SaveGuardianService guard,
+      AutoCloseable guardianClose,
+      Function<ServerConfig, GameContext> contextFactory)
+      throws Exception {
+    Mode mode = parseMode(options == null ? null : options.toArray(String[]::new));
+    run(serverConfig, mode, options, guard, guardianClose, contextFactory);
+  }
+
+  private static void run(
+      ServerConfig serverConfig,
+      Mode mode,
+      List<String> options,
+      org.jfzr.data.SaveGuardianService guard,
+      AutoCloseable guardianClose,
+      Function<ServerConfig, GameContext> contextFactory)
+      throws Exception {
+    try (GameContext gameContext = contextFactory.apply(serverConfig)) {
+      try {
+        installCoreServices(gameContext);
+        if (mode == Mode.SERVE
+            && endgameEnabled()
+            && gameContext.database().solo().enabled()) {
+          org.jfzr.feature.Phase9Endgame.install(gameContext.database());
+        }
+        if (guard != null) {
+          guard.start();
+        }
+        dispatchMode(serverConfig, mode, options, gameContext, guardianClose);
+      } finally {
+        org.jfzr.admin.LiveGmOperator.setGlobalNoticeBroadcaster(null);
+        org.jfzr.handler.CombatActionRouter.clearCombatReportListener();
+      }
     }
+  }
+
+  private static void dispatchMode(
+      ServerConfig serverConfig,
+      Mode mode,
+      List<String> options,
+      GameContext gameContext,
+      AutoCloseable guardianClose)
+      throws Exception {
+    switch (mode) {
+      case SCHEMA_ONLY -> log.info("--schema-only 完成，退出");
+      case LOCALIZE -> runLocalize(serverConfig, gameContext);
+      case RELINK -> runRelink(gameContext);
+      case SEED_CHARACTERS -> seedCharacters(gameContext, options);
+      case SERVE -> startListeners(serverConfig, gameContext, guardianClose);
+      case IMPORT_SDB ->
+          throw new IllegalStateException("IMPORT_SDB must be delegated before GameContext creation");
+    }
+  }
+
+  private static void runLocalize(ServerConfig serverConfig, GameContext gameContext)
+      throws Exception {
+    Locale.load(serverConfig.resourceRoot());
+    log.info("开始中文对齐（为每张表的 Name/Desc 等列补 *_cn），本地化条目 {} 条", Locale.size());
+    LocalizeImporter.Report importReport =
+        new LocalizeImporter(gameContext.database()).localizeAll();
+    log.info("中文对齐结果：{}", importReport);
+  }
+
+  private static void runRelink(GameContext gameContext) throws Exception {
+    log.info("开始重建表间关系（父键解析 / 外键指针 / 索引 / 视图）...");
+    log.info("关系重建结果：{}", new RelationBuilder(gameContext.database()).build());
+    log.info("提示：需要完整的关系普查表 sdb_relation（340 条引用 + 解析率）时，运行 node tools/relink_db.mjs");
   }
 
   private static String resolveSeedAccount(List<String> options) {
@@ -164,31 +303,6 @@ public final class Bootstrap {
         "--seed-characters 完成：账号 {} 现有 {} 个角色",
         seedAccount.login(),
         gameContext.characters().listByLogin(seedAccount.login()).size());
-    gameContext.close();
-  }
-
-  private static void importData(ServerConfig serverConfig, GameContext gameContext)
-      throws Exception {
-    Path databasePath = Path.of(serverConfig.resourceRoot()).resolve("Common").resolve("Database");
-    log.info("开始导入 SDB: {}", databasePath.toAbsolutePath());
-    var tableResults = new SdbImporter(gameContext.database()).importAll(databasePath);
-    log.info("SDB 导入完成：{} 张表", tableResults.size());
-
-    for (SdbImporter.TableResult tableResult : tableResults) {
-      log.info(
-          "  {} <- {} ({} 行, {} 列)",
-          new Object[] {
-            tableResult.table(), tableResult.sourceFile(), tableResult.rows(), tableResult.columns()
-          });
-    }
-
-    log.info("SDB 导入后自动补中文列 ...");
-    Locale.load(serverConfig.resourceRoot());
-    log.info("中文对齐结果：{}", new LocalizeImporter(gameContext.database()).localizeAll());
-    log.info("SDB 导入后自动重建表间关系 ...");
-    log.info("关系重建结果：{}", new RelationBuilder(gameContext.database()).build());
-    log.info("提示：完整关系登记表见 node tools/relink_db.mjs（写入 sdb_relation）");
-    gameContext.close();
   }
 
   private static void installCoreServices(GameContext gameContext) throws Exception {
@@ -221,10 +335,11 @@ public final class Bootstrap {
         || opcode == org.jfzr.feature.P12CombatReports.OP_CHANGE_MP_RESULTS;
   }
 
-  private static void startListeners(ServerConfig config, GameContext context) throws Exception {
+  private static void startListeners(
+      ServerConfig config, GameContext context, AutoCloseable guardianClose) throws Exception {
     ServerListenerRun.run(config, context, endgameEnabled(),
         boolProp("jfzr.combat.buffScheduler", true), boolProp("jfzr.combat.aiScheduler", true),
         boolProp(ServerListenerRun.AUCTION_EXPIRY_SCHEDULER_PROP, true),
-        ServerListenerRun.auctionExpiryIntervalSec());
+        ServerListenerRun.auctionExpiryIntervalSec(), guardianClose);
   }
 }

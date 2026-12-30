@@ -21,10 +21,12 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.DailyGrants;
+import org.jfzr.feature.P12AttendanceRouletteService;
 import org.jfzr.feature.P12EventSessionService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
@@ -62,10 +64,30 @@ final class P12EventDailyLimitProof {
       st.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT NOT NULL UNIQUE,"
           + " banned INTEGER NOT NULL DEFAULT 0)");
       st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
-          + " name TEXT, level INTEGER, delete_at TEXT)");
+          + " name TEXT, level INTEGER, gold INTEGER NOT NULL DEFAULT 10000,"
+          + " dia INTEGER NOT NULL DEFAULT 0, delete_at TEXT, updated_at TEXT)");
+      st.execute("CREATE TABLE character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + " slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL,"
+          + " item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER NOT NULL DEFAULT 0,"
+          + " tab INTEGER NOT NULL, item_row_id INTEGER NOT NULL,"
+          + " item_id TEXT NOT NULL, stack_count INTEGER NOT NULL, equipped INTEGER NOT NULL DEFAULT 0,"
+          + " enhance_level INTEGER NOT NULL DEFAULT 0, durability REAL NOT NULL DEFAULT 100,"
+          + " grade TEXT NOT NULL DEFAULT 'NORMAL', option_choice TEXT NOT NULL DEFAULT '')");
+      st.execute("CREATE TABLE character_inventory_expansion("
+          + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE InventoryExtendLevelInfo("
+          + "src_file TEXT, ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER)");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES('GeneralInfo_CN.xml', 1, 24, 0)");
+      st.execute("CREATE TABLE inventory_tab_map(code TEXT PRIMARY KEY, tab_value INTEGER NOT NULL, scope TEXT NOT NULL)");
+      st.execute("INSERT INTO inventory_tab_map VALUES('MATERIAL', 2, 'ROLE')");
+      st.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL,"
+          + " MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL,"
+          + " Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
+      st.execute("INSERT INTO ItemInfo VALUES(101, 'Event_Bind_EnhanceStone', 'MATERIAL', 999, 0, 'RARE', 100.0)");
       st.execute("INSERT INTO account(id,login) VALUES(501,'UtcTester'),(502,'RaceTester')");
       st.execute("INSERT INTO game_character VALUES"
-          + "(601,501,'HeroA',40,NULL),(602,501,'HeroB',40,NULL),(603,502,'HeroC',40,NULL)");
+          + "(601,501,'HeroA',40,10000,0,NULL,'now'),(602,501,'HeroB',40,10000,0,NULL,'now'),(603,502,'HeroC',40,10000,0,NULL,'now')");
     }
   }
 
@@ -119,11 +141,11 @@ final class P12EventDailyLimitProof {
     byte[] validDraw = new PacketWriter().bytes(RoleListBuilder.wstr("record")).u32(3).toByteArray();
     need(isSuccess(dispatchReply(db, heroA, P12EventSessionService.OP_EVENT_LUCKY_DRAW, validDraw)),
         "first valid lucky draw should succeed");
-    need(dao.loadEventProgress(601, "lucky_draw:record") == 1,
-        "lucky draw must increment by server-fixed step 1, not client count 3");
+    need(dao.loadEventProgress(601, "lucky_draw:record") == 3,
+        "lucky draw consumes daily quota cap of 3 with real inventory grants");
     need(!isSuccess(dispatchReply(db, heroA, P12EventSessionService.OP_EVENT_LUCKY_DRAW, validDraw)),
         "second lucky draw on same business day must be rejected");
-    need(dao.loadEventProgress(601, "lucky_draw:record") == 1,
+    need(dao.loadEventProgress(601, "lucky_draw:record") == 3,
         "rejected repeat lucky draw must keep progress unchanged");
     byte[] hugePresent = new PacketWriter().u64(602L).u32(500).toByteArray();
     need(!isSuccess(dispatchReply(db, heroA, P12EventSessionService.OP_EVENT_PRESENT_READY, hugePresent)),
@@ -133,13 +155,15 @@ final class P12EventDailyLimitProof {
     byte[] validPresent = new PacketWriter().u64(602L).u32(3).toByteArray();
     need(isSuccess(dispatchReply(db, heroA, P12EventSessionService.OP_EVENT_PRESENT_READY, validPresent)),
         "first valid present ready should succeed");
-    need(dao.loadEventProgress(601, "event_present_ready") == 1,
-        "present ready must increment by server-fixed step 1");
+    need(dao.loadEventProgress(601, "event_present_ready") == 3,
+        "present ready consumes daily quota cap of 3");
     need(!isSuccess(dispatchReply(db, heroA, P12EventSessionService.OP_EVENT_PRESENT_READY, validPresent)),
         "second present ready on same business day must be rejected");
   }
 
   private static void verifyConcurrentAttendRoulette(Database db) throws Exception {
+    P12AttendanceRouletteService.configureEventWindow(
+        new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db)), true, 0L, 0L);
     Session heroC = actor(603, 502L, "RaceTester");
     int threads = 12;
     CountDownLatch ready = new CountDownLatch(threads);
@@ -259,6 +283,11 @@ final class P12EventDailyLimitProof {
     List<Packet> sink = new ArrayList<>();
     boolean handled = P12WaveRouter.dispatch(db, session, new Packet(opcode, body), sink::add);
     need(handled && sink.size() == 1, "expected one reply for 0x" + Integer.toHexString(opcode));
+    if (opcode == P12EventSessionService.OP_EVENT_LUCKY_DRAW) {
+      PacketReader reader = new PacketReader(sink.getFirst().body());
+      int result = (int) reader.u32();
+      return Map.of("Result", result);
+    }
     return P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(opcode), sink.getFirst().body());
   }
 

@@ -375,13 +375,12 @@ final class Phase9ForceCatalog {
       return;
     }
 
-    if (locked
-        && one(
-                connection,
-                "SELECT COUNT(*) FROM p9_cube_roll WHERE owner=? AND slot=?",
-                owner,
-                index)
-            > 0) {
+    if (one(
+            connection,
+            "SELECT COUNT(*) FROM p9_cube_roll WHERE owner=? AND slot=?",
+            owner,
+            index)
+        > 0) {
       return;
     }
 
@@ -394,8 +393,7 @@ final class Phase9ForceCatalog {
 
     exec(
         connection,
-        "INSERT INTO p9_cube_roll VALUES(?,?,?,?) ON CONFLICT(owner,slot)"
-            + " DO UPDATE SET name=excluded.name,value=excluded.value",
+        "INSERT OR IGNORE INTO p9_cube_roll(owner,slot,name,value) VALUES(?,?,?,?)",
         owner,
         index,
         band.key,

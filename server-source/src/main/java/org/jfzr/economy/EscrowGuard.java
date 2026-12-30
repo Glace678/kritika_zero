@@ -49,6 +49,12 @@ public final class EscrowGuard {
     if (hasActiveTradeSession(conn, characterId)) {
       sources.add("trade_sessions");
     }
+    checkSingleKey(conn, "trade_escrow_items",
+        "SELECT 1 FROM trade_escrow_items WHERE owner_id=? AND state='HELD' LIMIT 1",
+        characterId, sources);
+    checkSingleKey(conn, "trade_escrow_currency",
+        "SELECT 1 FROM trade_escrow_currency WHERE owner_id=? AND state='HELD' LIMIT 1",
+        characterId, sources);
     if (hasUnclaimedAssetMail(conn, characterId)) {
       sources.add("track2_mail");
     }
@@ -74,9 +80,18 @@ public final class EscrowGuard {
       stmt.setLong(1, characterId);
       stmt.setLong(2, characterId);
       try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next();
+        if (rows.next()) {
+          return true;
+        }
       }
     }
+    if (!TradeModels.tableExists(conn, "game_character")) {
+      return false;
+    }
+    return exists(conn,
+        "SELECT 1 FROM trade_sessions t JOIN game_character c ON c.id=? AND c.delete_at IS NULL "
+            + "WHERE t.status='PENDING' AND TRIM(t.target_name)=TRIM(c.name) LIMIT 1",
+        characterId);
   }
 
   private static boolean hasUnclaimedAssetMail(Connection conn, long characterId)

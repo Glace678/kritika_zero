@@ -8,6 +8,7 @@ package org.jfzr.feature;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
@@ -15,18 +16,23 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.PetAndServantLifecycleService.EvolveRule;
 import org.jfzr.feature.PetAndServantLifecycleService.LifecycleException;
 import org.jfzr.feature.PetAndServantLifecycleService.LifecycleRules;
+import org.jfzr.feature.PetAndServantLifecycleService.MaterialCost;
 import org.jfzr.feature.PetAndServantLifecycleService.MountStatus;
 import org.jfzr.feature.PetAndServantLifecycleService.PetInstance;
+import org.jfzr.feature.PetAndServantLifecycleService.PetProjection;
 import org.jfzr.feature.PetAndServantLifecycleService.Reason;
 import org.jfzr.feature.PetAndServantLifecycleService.ServantRideState;
+import org.jfzr.feature.PetAndServantLifecycleService.TransformRules;
 import org.jfzr.protocol.OpcodeHash;
 
 public final class PetAndServantLifecycleRegression {
@@ -35,9 +41,16 @@ public final class PetAndServantLifecycleRegression {
   private static final long CHAR_B = 1002L;
   private static final long PET_SERIAL_1 = 900001L;
   private static final long PET_SERIAL_2 = 900002L;
+  private static final long PET_SERIAL_3 = 900003L;
+  private static final long PET_SERIAL_LEGACY = 900004L;
   private static final String FOOD_ITEM_ID = "Pet_Food_Basic";
   private static final String EVOLVE_MAT_1 = "Pet_Evolve_Stone_T1";
   private static final String EVOLVE_MAT_2 = "Pet_Evolve_Stone_T2";
+  private static final String SHAPE_CHANGE_MAT = "Pet_Shape_Scroll";
+  private static final String SHAPE_RESTORE_MAT = "Pet_Restore_Scroll";
+  private static final String TALENT_TRANSFER_MAT = "Pet_Talent_Transfer_Stone";
+  private static final String REIDENTIFY_MAT = "Pet_Reidentify_Scroll";
+  private static final String STAT_PCT_MAT = "Pet_Stat_Reroll_Stone";
   private static final String VEHICLE_ID = "Vehicle_Wolf_Mount";
 
   private static final class MutableClock extends Clock {
@@ -82,6 +95,17 @@ public final class PetAndServantLifecycleRegression {
 
   private static void runAll(Path dbFile) throws Exception {
     MutableClock clock = new MutableClock(1_760_000_000L);
+    TransformRules transformRules =
+        new TransformRules(
+            50,
+            150,
+            100,
+            256,
+            Optional.of(new MaterialCost(SHAPE_CHANGE_MAT, 1)),
+            Optional.of(new MaterialCost(SHAPE_RESTORE_MAT, 1)),
+            Optional.of(new MaterialCost(TALENT_TRANSFER_MAT, 2)),
+            Optional.of(new MaterialCost(REIDENTIFY_MAT, 1)),
+            Optional.of(new MaterialCost(STAT_PCT_MAT, 1)));
     LifecycleRules rules =
         new LifecycleRules(
             5,
@@ -91,7 +115,8 @@ public final class PetAndServantLifecycleRegression {
             2,
             Map.of(
                 1, new EvolveRule(1, 2, EVOLVE_MAT_1, 3),
-                2, new EvolveRule(2, 5, EVOLVE_MAT_2, 2)));
+                2, new EvolveRule(2, 5, EVOLVE_MAT_2, 2)),
+            transformRules);
 
     try (Database db = new Database(dbFile.toString(), SoloBalance.VANILLA)) {
       bootstrapSupportingTables(db);
@@ -100,9 +125,38 @@ public final class PetAndServantLifecycleRegression {
       PetAndServantLifecycleService defaultAuthService =
           new PetAndServantLifecycleService(db, rules);
 
-      // 1. Idempotent schema creation
+      // 1. Idempotent schema creation + schema column invariance checks
       PetAndServantLifecycleService.ensureSchema(db);
       PetAndServantLifecycleService.ensureSchema(db);
+      try (Connection conn = db.open()) {
+        PetAndServantLifecycleService.ensureSchemaInTx(conn);
+      }
+      require(
+          listTableColumns(db, "p19_pet_instance")
+              .equals(
+                  List.of(
+                      "pet_serial",
+                      "character_id",
+                      "pet_id",
+                      "level",
+                      "exp",
+                      "satiety",
+                      "max_satiety",
+                      "evolve_stage",
+                      "summoned",
+                      "shape_id",
+                      "updated_at")),
+          "p19_pet_instance columns must remain untouched");
+      require(
+          listTableColumns(db, "p19_pet_transform_state")
+              .equals(
+                  List.of(
+                      "pet_serial",
+                      "base_shape_id",
+                      "talent_data",
+                      "status_percentage",
+                      "updated_at")),
+          "p19_pet_transform_state columns must match contract");
       require(PetAndServantLifecycleService.PET_TAB == 6, "PET_TAB alignment");
       require(PetAndServantLifecycleService.PET_MATERIAL_TAB == 8, "PET_MATERIAL_TAB alignment");
 
@@ -228,11 +282,19 @@ public final class PetAndServantLifecycleRegression {
           service.getActivePet(CHAR_A).orElseThrow().petSerial() == PET_SERIAL_2,
           "active pet is now pet2");
 
-      // Expedition binding mutex: bind pet1 in p9_explore_pet_binding -> cannot summon pet1, pet2 stays summoned
+      // Expedition binding mutex: bind pet1 in p9_explore_pet_binding -> cannot summon, feed, or evolve pet1
       bindPetToExpedition(db, CHAR_A, 0, PET_SERIAL_1);
       require(
           !service.canDispatchToExpedition(CHAR_A, PET_SERIAL_1),
           "already-bound pet cannot be dispatched again");
+      expectFailure(
+          () -> service.feedPet(CHAR_A, PET_SERIAL_1, FOOD_ITEM_ID, 1, 10, 10L),
+          Reason.PET_ON_EXPEDITION,
+          "expedition pet cannot be fed");
+      expectFailure(
+          () -> service.evolvePet(CHAR_A, PET_SERIAL_1),
+          Reason.PET_ON_EXPEDITION,
+          "expedition pet cannot be evolved");
       expectFailure(
           () -> service.setSummoned(CHAR_A, PET_SERIAL_1, true),
           Reason.PET_ON_EXPEDITION,
@@ -299,6 +361,10 @@ public final class PetAndServantLifecycleRegression {
               888001L,
               (conn, cid, sid, serial) -> cid == CHAR_A && "Servant_Royal_Griffin".equals(sid));
       require(explicitMount.riding(), "explicit authorizer mount succeeded");
+
+      // 7b. Transform state operations, P12WaveStateDao.runAtomic *InTx, dual-table rollback,
+      //     legacy LEFT JOIN compatibility, and read-only connection projection query
+      verifyTransformAndInTxFlows(db, service, clock);
     }
 
     // 8. Reopen SQLite file from disk and verify full state recovery
@@ -307,7 +373,7 @@ public final class PetAndServantLifecycleRegression {
           new PetAndServantLifecycleService(reopened, rules);
 
       List<PetInstance> pets = reloadedService.listPets(CHAR_A);
-      require(pets.size() == 2, "2 pets recovered after DB reopen");
+      require(pets.size() == 4, "4 pets recovered after DB reopen (pet1, pet2, pet3, legacy)");
 
       PetInstance recovered1 = reloadedService.getPet(CHAR_A, PET_SERIAL_1).orElseThrow();
       require(recovered1.level() == 5, "pet1 level recovered");
@@ -315,11 +381,43 @@ public final class PetAndServantLifecycleRegression {
       require(recovered1.satiety() == 100, "pet1 satiety recovered");
       require(recovered1.evolveStage() == 2, "pet1 evolve stage recovered");
       require("Shape_Wolf_Evolved2".equals(recovered1.shapeId()), "pet1 shape recovered");
+      require("Shape_Wolf_Evolved2".equals(recovered1.baseShapeId()), "pet1 baseShapeId recovered");
       require(!recovered1.summoned(), "pet1 unsummoned recovered");
+
+      PetInstance recovered2 = reloadedService.getPet(CHAR_A, PET_SERIAL_2).orElseThrow();
+      require("Shape_Fox_Gold".equals(recovered2.shapeId()), "pet2 changed shape recovered");
+      require("Shape_Fox_01".equals(recovered2.baseShapeId()), "pet2 baseShapeId preserved");
+      require("".equals(recovered2.talentData()), "pet2 talentData cleared after transfer");
+      require(recovered2.statusPercentage() == 135, "pet2 statusPercentage recovered");
+
+      PetInstance recovered3 = reloadedService.getPet(CHAR_A, PET_SERIAL_3).orElseThrow();
+      require("Shape_Dragon_Base".equals(recovered3.shapeId()), "pet3 restored shape recovered");
+      require("Shape_Dragon_Base".equals(recovered3.baseShapeId()), "pet3 baseShapeId recovered");
+      require("ATK+8%;CRIT+5%".equals(recovered3.talentData()), "pet3 transferred talent recovered");
+      require(recovered3.statusPercentage() == 120, "pet3 statusPercentage recovered");
+
+      PetProjection recoveredLegacyProj =
+          reloadedService.queryPetProjection(CHAR_A, PET_SERIAL_LEGACY).orElseThrow();
+      require("Shape_Legacy_01".equals(recoveredLegacyProj.shapeId()), "legacy shape recovered");
+      require(
+          "Shape_Legacy_01".equals(recoveredLegacyProj.baseShapeId()),
+          "legacy baseShapeId defaulted via LEFT JOIN");
+      require("".equals(recoveredLegacyProj.talentData()), "legacy talentData defaulted");
+      require(recoveredLegacyProj.statusPercentage() == 100, "legacy statusPercentage defaulted");
+      require(!recoveredLegacyProj.shapeApplied(), "legacy shapeApplied false");
 
       PetInstance recoveredActive = reloadedService.getActivePet(CHAR_A).orElseThrow();
       require(recoveredActive.petSerial() == PET_SERIAL_2, "pet2 active summon recovered");
       require(recoveredActive.summoned(), "pet2 summoned=true recovered");
+
+      List<PetProjection> projections = reloadedService.listPetProjections(CHAR_A);
+      require(projections.size() == 4, "4 pet projections recovered");
+      PetProjection proj1 =
+          projections.stream().filter(p -> p.petSerial() == PET_SERIAL_1).findFirst().orElseThrow();
+      PetProjection proj2 =
+          projections.stream().filter(p -> p.petSerial() == PET_SERIAL_2).findFirst().orElseThrow();
+      require(proj1.onExpedition() && !proj1.shapeApplied(), "pet1 projection expedition+shape");
+      require(!proj2.onExpedition() && proj2.shapeApplied(), "pet2 projection shapeApplied=true");
 
       require(countInventoryItem(reopened, CHAR_A, FOOD_ITEM_ID) == 2, "remaining food recovered");
       require(countInventoryItem(reopened, CHAR_A, EVOLVE_MAT_1) == 1, "remaining evolve mat recovered");
@@ -334,9 +432,330 @@ public final class PetAndServantLifecycleRegression {
       require(recoveredRide.get().servantSerial() == 888001L, "servant serial recovered");
     }
 
+    // 9. Read-only SQLite connection (?mode=ro) projection check: must perform zero writes
+    verifyReadOnlyConnectionProjection(dbFile, rules);
+    verifyHardenedItemPredicates(rules, clock);
+
     System.out.println(
-        "PetAndServantLifecycleRegression PASS: hatch, feed, rollback, evolve, summon/expedition"
-            + " mutex, servant mount, and SQLite reopen recovery verified");
+        "PetAndServantLifecycleRegression PASS: hatch, feed, rollback, evolve, transform state,"
+            + " *InTx runAtomic, LEFT JOIN read-only projection, summon/expedition mutex,"
+            + " servant mount, item validation hardening, and SQLite reopen recovery verified");
+  }
+
+  private static void verifyTransformAndInTxFlows(
+      Database db, PetAndServantLifecycleService service, MutableClock clock) throws Exception {
+    P12WaveStateDao waveDao = new P12WaveStateDao(db);
+
+    // Prepare materials for transform flows
+    insertInventoryStack(db, CHAR_A, 10, SHAPE_CHANGE_MAT, 3);
+    insertInventoryStack(db, CHAR_A, 11, SHAPE_RESTORE_MAT, 2);
+    insertInventoryStack(db, CHAR_A, 12, TALENT_TRANSFER_MAT, 2);
+    insertInventoryStack(db, CHAR_A, 13, REIDENTIFY_MAT, 2);
+    insertInventoryStack(db, CHAR_A, 14, STAT_PCT_MAT, 3);
+
+    // A. Multi-step *InTx inside a single P12WaveStateDao.runAtomic transaction
+    clock.advance(10);
+    PetInstance txCommitted =
+        waveDao.runAtomic(
+            true,
+            conn -> {
+              PetInstance p3 =
+                  service.hatchOrAdoptPetInTx(
+                      conn, CHAR_A, PET_SERIAL_3, "Pet_Dragon_Gamma", 50, 100, "Shape_Dragon_Base");
+              require("Shape_Dragon_Base".equals(p3.baseShapeId()), "pet3 initial baseShapeId");
+              PetInstance shaped =
+                  service.changePetShapeInTx(conn, CHAR_A, PET_SERIAL_3, "Shape_Dragon_Shadow");
+              require("Shape_Dragon_Shadow".equals(shaped.shapeId()), "pet3 changed shape");
+              require("Shape_Dragon_Base".equals(shaped.baseShapeId()), "pet3 baseShapeId kept");
+              PetInstance restored = service.restorePetShapeInTx(conn, CHAR_A, PET_SERIAL_3);
+              require("Shape_Dragon_Base".equals(restored.shapeId()), "pet3 restored to base");
+              PetInstance rerolled =
+                  service.changePetStatusPercentageInTx(conn, CHAR_A, PET_SERIAL_3, 120);
+              require(rerolled.statusPercentage() == 120, "pet3 statusPercentage=120");
+              List<PetProjection> inTxProjs = service.listPetProjectionsInTx(conn, CHAR_A);
+              require(inTxProjs.size() == 3, "in-tx projection sees uncommitted pet3");
+              return rerolled;
+            });
+    require(txCommitted.petSerial() == PET_SERIAL_3, "runAtomic committed pet3");
+    require(countInventoryItem(db, CHAR_A, SHAPE_CHANGE_MAT) == 2, "1 shape scroll deducted");
+    require(countInventoryItem(db, CHAR_A, SHAPE_RESTORE_MAT) == 1, "1 restore scroll deducted");
+    require(countInventoryItem(db, CHAR_A, STAT_PCT_MAT) == 2, "1 stat stone deducted");
+
+    // B. P12WaveStateDao.runAtomic failure mid-transaction rolls back ALL *InTx writes
+    int statMatBefore = countInventoryItem(db, CHAR_A, STAT_PCT_MAT);
+    int shapeMatBefore = countInventoryItem(db, CHAR_A, SHAPE_CHANGE_MAT);
+    expectFailure(
+        () ->
+            waveDao.runAtomic(
+                true,
+                conn -> {
+                  service.changePetShapeInTx(conn, CHAR_A, PET_SERIAL_2, "Shape_Fox_Temp");
+                  service.changePetStatusPercentageInTx(conn, CHAR_A, PET_SERIAL_2, 140);
+                  // Out-of-range percentage triggers LifecycleException -> full rollback
+                  return service.changePetStatusPercentageInTx(conn, CHAR_A, PET_SERIAL_2, 999);
+                }),
+        Reason.INVALID_ARGUMENT,
+        "runAtomic rollback on invalid status percentage");
+    PetInstance pet2AfterRollback = service.getPet(CHAR_A, PET_SERIAL_2).orElseThrow();
+    require("Shape_Fox_01".equals(pet2AfterRollback.shapeId()), "pet2 shape rolled back");
+    require(pet2AfterRollback.statusPercentage() == 100, "pet2 statusPercentage rolled back");
+    require(
+        countInventoryItem(db, CHAR_A, STAT_PCT_MAT) == statMatBefore,
+        "stat material rolled back");
+    require(
+        countInventoryItem(db, CHAR_A, SHAPE_CHANGE_MAT) == shapeMatBefore,
+        "shape material rolled back");
+
+    // C. Dual-table rollback proof: trigger failure on p19_pet_transform_state rolls back
+    //    both p19_pet_instance.shape_id AND character_inventory deduction!
+    verifyDualTableRollbackOnTransformFailure(db, service);
+
+    // D. Adversarial rejections: expedition pet, owner isolation, no-op restore/change, empty talent
+    expectFailure(
+        () -> service.changePetShape(CHAR_A, PET_SERIAL_1, "Shape_Blocked"),
+        Reason.PET_ON_EXPEDITION,
+        "expedition pet cannot change shape");
+    expectFailure(
+        () -> service.changePetShape(CHAR_B, PET_SERIAL_2, "Shape_Stolen"),
+        Reason.PET_NOT_FOUND,
+        "other character cannot change shape");
+    expectFailure(
+        () -> service.changePetShape(CHAR_A, PET_SERIAL_2, "Shape_Fox_01"),
+        Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+        "no-op shape change rejected");
+    expectFailure(
+        () -> service.restorePetShape(CHAR_A, PET_SERIAL_2),
+        Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+        "restore when already at base shape rejected");
+    expectFailure(
+        () -> service.transferPetTalent(CHAR_A, PET_SERIAL_2, PET_SERIAL_2),
+        Reason.INVALID_ARGUMENT,
+        "self talent transfer rejected");
+    expectFailure(
+        () -> service.transferPetTalent(CHAR_A, PET_SERIAL_2, PET_SERIAL_3),
+        Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+        "transfer from pet without talent rejected");
+
+    // E. Valid transform operations on pet2 -> pet3 (kept for reopen verification)
+    clock.advance(10);
+    PetInstance changed2 = service.changePetShape(CHAR_A, PET_SERIAL_2, "Shape_Fox_Gold");
+    require("Shape_Fox_Gold".equals(changed2.shapeId()), "pet2 shape changed to Gold");
+    require("Shape_Fox_01".equals(changed2.baseShapeId()), "pet2 baseShapeId preserved");
+
+    PetInstance reid2 = service.reidentifyPet(CHAR_A, PET_SERIAL_2, "ATK+8%;CRIT+5%");
+    require("ATK+8%;CRIT+5%".equals(reid2.talentData()), "pet2 talent reidentified");
+
+    PetInstance pct2 = service.changePetStatusPercentage(CHAR_A, PET_SERIAL_2, 135);
+    require(pct2.statusPercentage() == 135, "pet2 statusPercentage updated to 135");
+
+    PetInstance transferredTo3 = service.transferPetTalent(CHAR_A, PET_SERIAL_2, PET_SERIAL_3);
+    require("ATK+8%;CRIT+5%".equals(transferredTo3.talentData()), "pet3 received talent");
+    require(
+        "".equals(service.getPet(CHAR_A, PET_SERIAL_2).orElseThrow().talentData()),
+        "pet2 talent cleared after transfer");
+
+    // F. Legacy row in p19_pet_instance WITHOUT a matching p19_pet_transform_state row
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                """
+                INSERT INTO p19_pet_instance (
+                  pet_serial, character_id, pet_id, level, exp, satiety, max_satiety,
+                  evolve_stage, summoned, shape_id, updated_at
+                ) VALUES (?, ?, 'Pet_Legacy_Row', 3, 25, 80, 100, 0, 0, 'Shape_Legacy_01', ?)
+                """)) {
+      ps.setLong(1, PET_SERIAL_LEGACY);
+      ps.setLong(2, CHAR_A);
+      ps.setLong(3, clock.instant().getEpochSecond());
+      ps.executeUpdate();
+    }
+    PetProjection legacyProj = service.queryPetProjection(CHAR_A, PET_SERIAL_LEGACY).orElseThrow();
+    require("Shape_Legacy_01".equals(legacyProj.baseShapeId()), "LEFT JOIN default baseShapeId");
+    require("".equals(legacyProj.talentData()), "LEFT JOIN default talentData");
+    require(legacyProj.statusPercentage() == 100, "LEFT JOIN default statusPercentage");
+    require(!legacyProj.shapeApplied(), "LEFT JOIN legacy shapeApplied=false");
+  }
+
+  private static void verifyDualTableRollbackOnTransformFailure(
+      Database db, PetAndServantLifecycleService service) throws Exception {
+    int shapeMatBefore = countInventoryItem(db, CHAR_A, SHAPE_CHANGE_MAT);
+    PetInstance petBefore = service.getPet(CHAR_A, PET_SERIAL_2).orElseThrow();
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          """
+          CREATE TRIGGER trg_fail_transform_upsert_test
+          BEFORE UPDATE ON p19_pet_transform_state
+          WHEN NEW.pet_serial = 900002
+          BEGIN
+            SELECT RAISE(ABORT, 'simulated_transform_table_failure');
+          END
+          """);
+    }
+    try {
+      expectFailure(
+          () -> service.changePetShape(CHAR_A, PET_SERIAL_2, "Shape_Fox_Fail"),
+          Reason.DATABASE_ERROR,
+          "simulated transform table failure must throw DATABASE_ERROR");
+      require(
+          countInventoryItem(db, CHAR_A, SHAPE_CHANGE_MAT) == shapeMatBefore,
+          "inventory rolled back when transform table failed");
+      PetInstance petAfter = service.getPet(CHAR_A, PET_SERIAL_2).orElseThrow();
+      require(
+          petAfter.shapeId().equals(petBefore.shapeId())
+              && petAfter.baseShapeId().equals(petBefore.baseShapeId()),
+          "p19_pet_instance.shape_id rolled back when transform table failed");
+    } finally {
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("DROP TRIGGER IF EXISTS trg_fail_transform_upsert_test");
+      }
+    }
+  }
+
+  private static void verifyReadOnlyConnectionProjection(Path dbFile, LifecycleRules rules)
+      throws Exception {
+    String roUrl = "jdbc:sqlite:file:" + dbFile.toAbsolutePath() + "?mode=ro";
+    try (Database dummyDb = new Database(dbFile.toString(), SoloBalance.VANILLA);
+        Connection roConn = DriverManager.getConnection(roUrl)) {
+      PetAndServantLifecycleService roService = new PetAndServantLifecycleService(dummyDb, rules);
+      List<PetProjection> projections = roService.listPetProjectionsInTx(roConn, CHAR_A);
+      require(projections.size() == 4, "read-only connection returned all 4 projections");
+      Optional<PetProjection> proj2 = roService.queryPetProjectionInTx(roConn, CHAR_A, PET_SERIAL_2);
+      require(proj2.isPresent() && proj2.get().shapeApplied(), "read-only queryPetProjectionInTx");
+      require(
+          roService.activePetSerialsInTx(roConn, CHAR_A).equals(List.of(PET_SERIAL_2)),
+          "read-only activePetSerialsInTx");
+      MountStatus mountStatus = roService.getMountStatusInTx(roConn, CHAR_A, 0);
+      require(mountStatus.ridingServant(), "read-only getMountStatusInTx");
+    }
+  }
+
+  private static List<String> listTableColumns(Database db, String tableName) throws Exception {
+    List<String> columns = new ArrayList<>();
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery("PRAGMA table_info(" + tableName + ")")) {
+      while (rs.next()) {
+        columns.add(rs.getString("name"));
+      }
+    }
+    return columns;
+  }
+
+  private static void verifyHardenedItemPredicates(LifecycleRules rules, MutableClock clock)
+      throws Exception {
+    Path hardenedDb = Files.createTempFile("p19-pet-item-hardening-", ".db");
+    try (Database db = new Database(hardenedDb.toString(), SoloBalance.VANILLA)) {
+      bootstrapSupportingTables(db);
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("ALTER TABLE character_inventory ADD COLUMN expire_time TEXT");
+        st.execute(
+            """
+            CREATE TABLE ItemInfo (
+              row_id INTEGER PRIMARY KEY,
+              Id TEXT NOT NULL,
+              InventoryTab TEXT,
+              UsableInfo_CooldownCategory TEXT,
+              UsableInfo_UseEffect TEXT
+            )
+            """);
+        st.execute(
+            """
+            INSERT INTO ItemInfo(row_id, Id, InventoryTab, UsableInfo_CooldownCategory, UsableInfo_UseEffect)
+            VALUES
+              (1, 'Pet_Food_Basic', 'PET_CONSUME_TAB', 'PET_Food', 'RESTORE_DURABILITY'),
+              (2, 'Blade', 'EQUIPMENT_TAB', NULL, NULL),
+              (3, 'Pet_Evolve_Stone_T1', 'PET_MATERIAL_TAB', NULL, NULL)
+            """);
+      }
+      PetAndServantLifecycleService service = new PetAndServantLifecycleService(db, rules, clock,
+          (conn, cid, sid, serial) -> false);
+      service.hatchOrAdoptPet(CHAR_A, PET_SERIAL_1, "Pet_Wolf_Alpha");
+
+      // Non-food templates rejected by ItemInfo whitelist
+      insertInventoryStackWithMeta(db, CHAR_A, 0, "Blade", 5, 0, null);
+      insertInventoryStackWithMeta(db, CHAR_A, 1, EVOLVE_MAT_1, 5, 0, null);
+      expectFailure(
+          () -> service.feedPet(CHAR_A, PET_SERIAL_1, "Blade", 1, 10, 10L),
+          Reason.INVALID_ARGUMENT,
+          "non-food equipment template rejected in feedPet");
+      expectFailure(
+          () -> service.feedPet(CHAR_A, PET_SERIAL_1, EVOLVE_MAT_1, 1, 10, 10L),
+          Reason.INVALID_ARGUMENT,
+          "evolve material rejected as food in feedPet");
+      expectFailure(
+          () -> service.feedPet(CHAR_A, PET_SERIAL_1, "Pet_Food_Fake", 1, 10, 10L),
+          Reason.INVALID_ARGUMENT,
+          "unregistered food template rejected when ItemInfo exists");
+
+      // Expired, negative-slot, and equipped food rejected in feedPet
+      insertInventoryStackWithMeta(db, CHAR_A, 2, FOOD_ITEM_ID, 3, 0, "2020-01-01 00:00:00");
+      insertInventoryStackWithMeta(db, CHAR_A, -1, FOOD_ITEM_ID, 3, 0, null);
+      insertInventoryStackWithMeta(db, CHAR_A, 3, FOOD_ITEM_ID, 3, 1, null);
+      expectFailure(
+          () -> service.feedPet(CHAR_A, PET_SERIAL_1, FOOD_ITEM_ID, 1, 10, 10L),
+          Reason.INSUFFICIENT_ITEM,
+          "expired, negative-slot, and equipped food stacks ignored in feedPet");
+
+      // Valid NULL, empty string, and future expire_time food succeed
+      insertInventoryStackWithMeta(db, CHAR_A, 4, FOOD_ITEM_ID, 1, 0, null);
+      insertInventoryStackWithMeta(db, CHAR_A, 5, FOOD_ITEM_ID, 1, 0, "");
+      insertInventoryStackWithMeta(db, CHAR_A, 6, FOOD_ITEM_ID, 1, 0, "2099-12-31 23:59:59");
+      PetInstance fed = service.feedPet(CHAR_A, PET_SERIAL_1, FOOD_ITEM_ID, 3, 40, 120L);
+      require(fed.level() == 2 && fed.exp() == 20L, "valid unexpired food leveled pet to 2");
+
+      // Evolve: clear valid evolve mat from slot 1, seed only invalid stacks -> rejected
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("DELETE FROM character_inventory WHERE item_id = '" + EVOLVE_MAT_1 + "'");
+      }
+      insertInventoryStackWithMeta(db, CHAR_A, 10, EVOLVE_MAT_1, 3, 0, "2020-01-01 00:00:00");
+      insertInventoryStackWithMeta(db, CHAR_A, -2, EVOLVE_MAT_1, 3, 0, null);
+      insertInventoryStackWithMeta(db, CHAR_A, 11, EVOLVE_MAT_1, 3, 1, null);
+      expectFailure(
+          () -> service.evolvePet(CHAR_A, PET_SERIAL_1),
+          Reason.INSUFFICIENT_ITEM,
+          "expired, negative-slot, and equipped evolve material rejected");
+
+      // Seed valid future-expiring evolve material -> succeeds
+      insertInventoryStackWithMeta(db, CHAR_A, 12, EVOLVE_MAT_1, 3, 0, "2099-12-31 23:59:59");
+      PetInstance evolved = service.evolvePet(CHAR_A, PET_SERIAL_1);
+      require(evolved.evolveStage() == 1, "valid unexpired evolve material succeeded");
+    } finally {
+      Files.deleteIfExists(hardenedDb);
+      Files.deleteIfExists(Path.of(hardenedDb + "-wal"));
+      Files.deleteIfExists(Path.of(hardenedDb + "-shm"));
+    }
+  }
+
+  private static void insertInventoryStackWithMeta(
+      Database db,
+      long characterId,
+      int slotIndex,
+      String itemId,
+      int stackCount,
+      int equipped,
+      String expireTime)
+      throws Exception {
+    String sql =
+        """
+        INSERT INTO character_inventory (
+          character_id, slot_index, item_id, stack_count, equipped, tab, expire_time
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """;
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setInt(2, slotIndex);
+      ps.setString(3, itemId);
+      ps.setInt(4, stackCount);
+      ps.setInt(5, equipped);
+      ps.setInt(6, PetAndServantLifecycleService.PET_MATERIAL_TAB);
+      ps.setString(7, expireTime);
+      ps.executeUpdate();
+    }
   }
 
   private static void verifyMidTxRollbackOnPetUpdateFailure(
