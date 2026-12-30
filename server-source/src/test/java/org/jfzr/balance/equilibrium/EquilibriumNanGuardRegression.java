@@ -1,5 +1,8 @@
 package org.jfzr.balance.equilibrium;
 
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.io.StringWriter;
 import java.util.List;
 
 /**
@@ -139,9 +142,9 @@ public final class EquilibriumNanGuardRegression {
         CareerMonteCarlo.Report infNetShare = new CareerMonteCarlo.Report(
             100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
             List.of(healthyBand), 4000.0, 3880.0, Double.POSITIVE_INFINITY, 10.0);
-        fails(ArithmeticException.class, () -> EconomyWorkbench.checkPrimaryRun(nanNetShare),
+        fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(nanNetShare),
             "checkPrimaryRun 拒绝 netShare=NaN");
-        fails(ArithmeticException.class, () -> EconomyWorkbench.checkPrimaryRun(infNetShare),
+        fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(infNetShare),
             "checkPrimaryRun 拒绝 netShare=Infinity");
 
         CareerMonteCarlo.Quantile nanQuantile = new CareerMonteCarlo.Quantile(
@@ -153,7 +156,7 @@ public final class EquilibriumNanGuardRegression {
         CareerMonteCarlo.Report nanQuantileReport = new CareerMonteCarlo.Report(
             100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
             List.of(nanQuantileBand), 4000.0, 3880.0, 0.03, 10.0);
-        fails(ArithmeticException.class, () -> EconomyWorkbench.checkPrimaryRun(nanQuantileReport),
+        fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(nanQuantileReport),
             "checkPrimaryRun 拒绝 relativeQuantileError=NaN");
 
         CareerMonteCarlo.Quantile infQuantile = new CareerMonteCarlo.Quantile(
@@ -165,8 +168,78 @@ public final class EquilibriumNanGuardRegression {
         CareerMonteCarlo.Report infQuantileReport = new CareerMonteCarlo.Report(
             100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
             List.of(infQuantileBand), 4000.0, 3880.0, 0.03, 10.0);
-        fails(ArithmeticException.class, () -> EconomyWorkbench.checkPrimaryRun(infQuantileReport),
+        fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(infQuantileReport),
             "checkPrimaryRun 拒绝 relativeQuantileError=Infinity");
+
+        testC24CombinedNonFiniteAndWriteRowGuards(passingMetric, passingQuantile, healthyBand);
+    }
+
+    private static void testC24CombinedNonFiniteAndWriteRowGuards(CareerMonteCarlo.Metric passingMetric,
+                                                                  CareerMonteCarlo.Quantile passingQuantile,
+                                                                  CareerMonteCarlo.BandMetrics healthyBand) {
+        CareerMonteCarlo.Metric infReductionMetric = new CareerMonteCarlo.Metric(
+            100.0, 100.0, 100.0, 0.0005, 0.1, 0.04, Double.POSITIVE_INFINITY, 2.0);
+        CareerMonteCarlo.BandMetrics c24Band = new CareerMonteCarlo.BandMetrics(
+            infReductionMetric, passingMetric, passingMetric, passingMetric,
+            4.0, 4.0, 6, 1000.0, 970.0, Double.NaN, 100.0, 0.0, 10.0, 10.0,
+            List.of(passingQuantile));
+        CareerMonteCarlo.Report c24Report = new CareerMonteCarlo.Report(
+            100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
+            List.of(c24Band), Double.POSITIVE_INFINITY, Double.NaN, 0.03, Double.NaN);
+        fails(IllegalStateException.class, () -> EconomyWorkbench.validateReportFinite(c24Report),
+            "C24: validateReportFinite 拒绝含 +Infinity 方差缩减比与 NaN 统计字段的 Report");
+        fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(c24Report),
+            "C24: checkPrimaryRun 拒绝含 +Infinity 方差缩减比与 NaN 统计字段的 Report");
+
+        CareerMonteCarlo.BandMetrics infReductionOnlyBand = new CareerMonteCarlo.BandMetrics(
+            infReductionMetric, passingMetric, passingMetric, passingMetric,
+            4.0, 4.0, 6, 1000.0, 970.0, 0.03, 100.0, 0.0, 10.0, 10.0,
+            List.of(passingQuantile));
+        CareerMonteCarlo.Report infReductionOnlyReport = new CareerMonteCarlo.Report(
+            100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
+            List.of(infReductionOnlyBand), 4000.0, 3880.0, 0.03, 10.0);
+        fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(infReductionOnlyReport),
+            "checkPrimaryRun 拒绝 combinedVarianceReduction=+Infinity");
+
+        CareerMonteCarlo.Report nanMeanSinkReport = new CareerMonteCarlo.Report(
+            100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
+            List.of(healthyBand), 4000.0, Double.NaN, 0.03, 10.0);
+        fails(IllegalStateException.class, () -> EconomyWorkbench.validateReportFinite(nanMeanSinkReport),
+            "validateReportFinite 拒绝 meanSink=NaN");
+
+        check(EconomyWorkbench.validateCareers(EconomyWorkbench.MAX_CAREERS) == EconomyWorkbench.MAX_CAREERS,
+            "validateCareers 允许等于上限的偶数样本量");
+        fails(IllegalArgumentException.class,
+            () -> EconomyWorkbench.validateCareers(EconomyWorkbench.MAX_CAREERS + 2),
+            "validateCareers 拒绝超过上限的样本量");
+        fails(IllegalArgumentException.class, () -> EconomyWorkbench.validateCareers(5),
+            "validateCareers 拒绝奇数样本量");
+
+        assertWriteRowRejects("SUMMARY", Double.NaN);
+        assertWriteRowRejects("SUMMARY", Double.POSITIVE_INFINITY);
+        assertWriteRowRejects("SUMMARY", Double.NEGATIVE_INFINITY);
+        assertWriteRowRejects("SUMMARY", Float.NaN);
+        assertWriteRowRejects("SUMMARY", Float.POSITIVE_INFINITY);
+        StringWriter okBuffer = new StringWriter();
+        try (BufferedWriter writer = new BufferedWriter(okBuffer)) {
+            EconomyWorkbench.writeRow(writer, "SUMMARY", 100, 0.03, 1.5f);
+        } catch (IOException error) {
+            throw new AssertionError("正常 writeRow 不应抛出 IOException", error);
+        }
+        check(okBuffer.toString().startsWith("SUMMARY\t100\t0.03\t1.5"),
+            "正常 writeRow 应保持 TSV 格式不变");
+    }
+
+    private static void assertWriteRowRejects(Object... cells) {
+        StringWriter buffer = new StringWriter();
+        fails(IllegalStateException.class, () -> {
+            try (BufferedWriter writer = new BufferedWriter(buffer)) {
+                EconomyWorkbench.writeRow(writer, cells);
+            } catch (IOException error) {
+                throw new AssertionError("writeRow 有限性拒绝测试不应触发 IOException", error);
+            }
+        }, "writeRow 必须拒绝非有限浮点单元格");
+        check(buffer.toString().isEmpty(), "writeRow 拒绝非有限行时不得写出半行脏数据");
     }
 
     private static EconomyPlan.Anchor sampleAnchor() {

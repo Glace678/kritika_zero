@@ -22,6 +22,7 @@ import java.util.Properties;
 public final class EconomyWorkbench {
     public static final long PRIMARY_SEED = 0x590CCD7L;
     public static final int REQUIRED_CAREERS = 100_000;
+    public static final int MAX_CAREERS = 1_000_000;
     private static final double ERROR_LIMIT = 0.0015;
 
     private EconomyWorkbench() {
@@ -38,7 +39,7 @@ public final class EconomyWorkbench {
         int careers = REQUIRED_CAREERS;
         long seed = PRIMARY_SEED;
         if (arguments.length == 5) {
-            careers = Integer.parseInt(arguments[3]);
+            careers = validateCareers(Integer.parseInt(arguments[3]));
             seed = Long.decode(arguments[4]);
         }
         CareerInputs inputs = CareerInputs.read(catalog);
@@ -53,12 +54,22 @@ public final class EconomyWorkbench {
         long simulationStart = System.nanoTime();
         CareerMonteCarlo.Report report = CareerMonteCarlo.run(inputs, plan, careers, seed);
         long end = System.nanoTime();
-        Files.createDirectories(output);
-        writeReport(output, plan, report, simulationStart - planningStart, end - simulationStart);
-        writeLinearEvidence(output, plan.audit(), plan.certificate());
+        validatePlanFinite(plan);
+        validateReportFinite(report);
         if (careers == REQUIRED_CAREERS && seed == PRIMARY_SEED) {
             checkPrimaryRun(report);
         }
+        Files.createDirectories(output);
+        writeReport(output, plan, report, simulationStart - planningStart, end - simulationStart);
+        writeLinearEvidence(output, plan.audit(), plan.certificate());
+    }
+
+    public static int validateCareers(int careers) {
+        if (careers < 4 || careers % 2 != 0 || careers > MAX_CAREERS) {
+            throw new IllegalArgumentException(
+                "careers must be an even integer in [4, " + MAX_CAREERS + "], got: " + careers);
+        }
+        return careers;
     }
 
     private static int configInt(Properties profile, String name) {
@@ -70,10 +81,101 @@ public final class EconomyWorkbench {
         return Integer.parseInt(value.trim());
     }
 
-    static void checkPrimaryRun(CareerMonteCarlo.Report report) {
+    public static void validateReportFinite(CareerMonteCarlo.Report report) {
+        if (report == null || report.bands() == null || report.bands().isEmpty()) {
+            throw new IllegalStateException("Economy report or bands must not be null or empty");
+        }
+        requireFinite(report.meanInflow(), "report.meanInflow");
+        requireFinite(report.meanSink(), "report.meanSink");
+        requireFinite(report.netShare(), "report.netShare");
+        requireFinite(report.averageRemainingStones(), "report.averageRemainingStones");
+        List<CareerMonteCarlo.BandMetrics> bands = report.bands();
+        for (int index = 0; index < bands.size(); index++) {
+            validateBandFinite(bands.get(index), index);
+        }
+    }
+
+    private static void validatePlanFinite(EconomyPlan.Plan plan) {
+        if (plan == null || plan.certificate() == null) {
+            throw new IllegalStateException("Economy plan or LP certificate must not be null");
+        }
+        RevisedSimplex.Solution solution = plan.certificate();
+        requireFinite(solution.objective(), "certificate.objective");
+        requireFinite(solution.primalResidual(), "certificate.primalResidual");
+        requireFinite(solution.dualResidual(), "certificate.dualResidual");
+        requireFinite(solution.complementarity(), "certificate.complementarity");
+        requireFinite(solution.dualityGap(), "certificate.dualityGap");
+        requireFinite(solution.kkt(), "certificate.kkt");
+        requireFiniteArray(solution.primal(), "certificate.primal");
+        requireFiniteArray(solution.dual(), "certificate.dual");
+    }
+
+    private static void validateBandFinite(CareerMonteCarlo.BandMetrics band, int index) {
+        String prefix = "band[" + index + "].";
+        if (band == null || band.quantiles() == null) {
+            throw new IllegalStateException(prefix + "metrics or quantiles must not be null");
+        }
+        validateMetricFinite(band.attempts(), prefix + "attempts");
+        validateMetricFinite(band.gold(), prefix + "gold");
+        validateMetricFinite(band.attemptVariance(), prefix + "attemptVariance");
+        validateMetricFinite(band.goldVariance(), prefix + "goldVariance");
+        requireFinite(band.averageLootWait(), prefix + "averageLootWait");
+        requireFinite(band.meanLootWait(), prefix + "meanLootWait");
+        requireFinite(band.averageInflow(), prefix + "averageInflow");
+        requireFinite(band.averageSink(), prefix + "averageSink");
+        requireFinite(band.netShare(), prefix + "netShare");
+        requireFinite(band.lastBalanceMean(), prefix + "lastBalanceMean");
+        requireFinite(band.averageElectiveShopShortfall(), prefix + "averageElectiveShopShortfall");
+        requireFinite(band.averageStonesRemaining(), prefix + "averageStonesRemaining");
+        requireFinite(band.meanStonesRemaining(), prefix + "meanStonesRemaining");
+        List<CareerMonteCarlo.Quantile> quantiles = band.quantiles();
+        for (int qIndex = 0; qIndex < quantiles.size(); qIndex++) {
+            validateQuantileFinite(quantiles.get(qIndex), prefix + "quantiles[" + qIndex + "]");
+        }
+    }
+
+    private static void validateMetricFinite(CareerMonteCarlo.Metric metric, String prefix) {
+        if (metric == null) {
+            throw new IllegalStateException(prefix + " must not be null");
+        }
+        requireFinite(metric.reference(), prefix + ".reference");
+        requireFinite(metric.raw(), prefix + ".raw");
+        requireFinite(metric.adjusted(), prefix + ".adjusted");
+        requireFinite(metric.relativeError(), prefix + ".relativeError");
+        requireFinite(metric.rawStdError(), prefix + ".rawStdError");
+        requireFinite(metric.adjustedStdError(), prefix + ".adjustedStdError");
+        requireFinite(metric.combinedVarianceReduction(), prefix + ".combinedVarianceReduction");
+        requireFinite(metric.antitheticReduction(), prefix + ".antitheticReduction");
+    }
+
+    private static void validateQuantileFinite(CareerMonteCarlo.Quantile quantile, String prefix) {
+        if (quantile == null) {
+            throw new IllegalStateException(prefix + " must not be null");
+        }
+        requireFinite(quantile.probability(), prefix + ".probability");
+        requireFinite(quantile.adjustedCdfAtReference(), prefix + ".adjustedCdfAtReference");
+        requireFinite(quantile.relativeQuantileError(), prefix + ".relativeQuantileError");
+    }
+
+    private static void requireFiniteArray(double[] values, String field) {
+        if (values == null) {
+            throw new IllegalStateException(field + " must not be null");
+        }
+        for (int index = 0; index < values.length; index++) {
+            requireFinite(values[index], field + "[" + index + "]");
+        }
+    }
+
+    private static void requireFinite(double value, String field) {
+        if (!Double.isFinite(value)) {
+            throw new IllegalStateException("Non-finite economy report field " + field + ": " + value);
+        }
+    }
+
+    public static void checkPrimaryRun(CareerMonteCarlo.Report report) {
+        validateReportFinite(report);
         if (report.completed() != report.careers() || report.independentCompleted() != report.careers()
             || report.insolvencies() != 0
-            || !Double.isFinite(report.netShare())
             || !(Math.abs(report.netShare()) <= EconomyPlan.INFLATION_LIMIT)) {
             throw new ArithmeticException("Primary career benchmark did not pass solvency or completion");
         }
@@ -83,8 +185,7 @@ public final class EconomyWorkbench {
                 throw new ArithmeticException("Primary Markov moment comparison missed the 0.15% / 4x gate");
             }
             for (CareerMonteCarlo.Quantile quantile : band.quantiles()) {
-                if (!Double.isFinite(quantile.relativeQuantileError())
-                    || !(quantile.relativeQuantileError() < ERROR_LIMIT)) {
+                if (!(quantile.relativeQuantileError() < ERROR_LIMIT)) {
                     throw new ArithmeticException("Primary discrete quantile comparison missed the 0.15% gate");
                 }
             }
@@ -197,7 +298,10 @@ public final class EconomyWorkbench {
         return Files.newBufferedWriter(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
     }
 
-    private static void writeRow(BufferedWriter writer, Object... cells) throws IOException {
+    public static void writeRow(BufferedWriter writer, Object... cells) throws IOException {
+        for (int index = 0; index < cells.length; index++) {
+            requireFiniteCell(cells[index], index);
+        }
         for (int index = 0; index < cells.length; index++) {
             if (index > 0) {
                 writer.write('\t');
@@ -205,5 +309,17 @@ public final class EconomyWorkbench {
             writer.write(cells[index].toString());
         }
         writer.newLine();
+    }
+
+    private static void requireFiniteCell(Object cell, int index) {
+        if (cell == null) {
+            throw new IllegalStateException("Null cell at column " + index);
+        }
+        if (cell instanceof Double value && !Double.isFinite(value)) {
+            throw new IllegalStateException("Non-finite double cell at column " + index + ": " + value);
+        }
+        if (cell instanceof Float value && !Float.isFinite(value)) {
+            throw new IllegalStateException("Non-finite float cell at column " + index + ": " + value);
+        }
     }
 }
