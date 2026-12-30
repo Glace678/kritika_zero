@@ -14,8 +14,10 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -452,10 +454,68 @@ public final class P12BingoEventRegression {
                         + "WHERE character_id=7001 AND item_id='P12_Bingo_Line_Reward_0'")
                 == 1,
             "committed line granted real reward item in character_inventory");
+        verifyStockSyncMarkers(db, session, eventId);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }
     }
+  }
+
+  private static void verifyStockSyncMarkers(Database db, Session session, String eventId) {
+    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    Map<String, Object> readOnlyOverrides = new HashMap<>();
+    P12BingoEventService.handle(
+        dao, session.characterId(), P12EventSessionService.OP_BINGO_DATA,
+        encodeBingoDataReq(eventId), readOnlyOverrides);
+    check(
+        !readOnlyOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "0xF722 read-only does not set STOCK_INVENTORY_SYNC_KEY");
+
+    Map<String, Object> rejectedOverrides = new HashMap<>();
+    boolean rejected = false;
+    try {
+      P12BingoEventService.handle(
+          dao, session.characterId(), P12EventSessionService.OP_EVENT_BINGO_USE,
+          encodeItemUseReq(eventId, 1, 0, 0, 4), rejectedOverrides);
+    } catch (P12WaveStateDao.BusinessRejectionException expected) {
+      rejected = true;
+    }
+    check(rejected, "duplicate cell 4 rejected");
+    check(
+        !rejectedOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "rejected 0x1A4A does not set STOCK_INVENTORY_SYNC_KEY");
+
+    Map<String, Object> drawOverrides = new HashMap<>();
+    P12BingoEventService.handle(
+        dao, session.characterId(), P12EventSessionService.OP_EVENT_BINGO_USE,
+        encodeItemUseReq(eventId, 1, 0, 0, 5), drawOverrides);
+    Object drawSync = drawOverrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY);
+    check(
+        drawSync instanceof List<?> list && !list.isEmpty(),
+        "committed 0x1A4A sets STOCK_INVENTORY_SYNC_KEY");
+
+    Map<String, Object> stackOverrides = new HashMap<>();
+    P12BingoEventService.handle(
+        dao, session.characterId(), P12EventSessionService.OP_EVENT_BINGO_STACK_REWARD,
+        encodeStackRewardReq(eventId, 1), stackOverrides);
+    Object stackSync = stackOverrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY);
+    check(
+        stackSync instanceof List<?> list && !list.isEmpty(),
+        "committed 0x20C3 sets STOCK_INVENTORY_SYNC_KEY");
+
+    Map<String, Object> dupStackOverrides = new HashMap<>();
+    boolean dupRejected = false;
+    try {
+      P12BingoEventService.handle(
+          dao, session.characterId(), P12EventSessionService.OP_EVENT_BINGO_STACK_REWARD,
+          encodeStackRewardReq(eventId, 1), dupStackOverrides);
+    } catch (P12WaveStateDao.BusinessRejectionException expected) {
+      dupRejected = true;
+    }
+    check(dupRejected, "duplicate 0x20C3 rejected");
+    check(
+        !dupStackOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "rejected 0x20C3 does not set STOCK_INVENTORY_SYNC_KEY");
   }
 
   private static void verifyTicketWhitelistAndServerDraw(

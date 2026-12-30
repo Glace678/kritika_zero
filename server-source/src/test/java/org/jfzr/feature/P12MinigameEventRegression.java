@@ -26,7 +26,9 @@ import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.feature.P12MinigameEventService.MinigameState;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -816,6 +818,164 @@ public final class P12MinigameEventRegression {
     }
   }
 
+  private static void verifyRealRewardAndSyncMarkers(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("minigame-reward-sync.db");
+    int charId = 9101;
+    try (Database db = new Database(dbPath.toString())) {
+      try {
+        seedFullMinigameRewardSchema(db, charId, 50_000L, 4);
+        P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        enableAllMinigameEvents(dao);
+
+        // 1. 盖楼 1 层（tier=1）：真实道具 +1，overrides 同时写入 GOLD 与 INVENTORY 同步标记
+        Map<String, Object> buildOv = new LinkedHashMap<>();
+        P12MinigameEventService.handleBuilding(
+            dao, charId, new Packet(P12EventSessionService.OP_EVENT_BUILDING, EMPTY), buildOv);
+        check(
+            Boolean.TRUE.equals(buildOv.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+            "0xA3D1 writes STOCK_GOLD_SYNC_KEY");
+        check(
+            buildOv.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> buildSlots
+                && !buildSlots.isEmpty()
+                && buildSlots.get(0) instanceof InventorySlotSync,
+            "0xA3D1 writes STOCK_INVENTORY_SYNC_KEY");
+        try (Connection conn = db.open()) {
+          check(
+              RewardInventory.count(conn, charId, P12MinigameEventService.REWARD_ITEM_ID) == 1L,
+              "0xA3D1 grants 1 real item via RewardInventory");
+        }
+
+        // 2. 按键连打（使用门票扣入场费 -> 不标金币同步；领奖 -> 标金币+背包同步且真实道具增加）
+        dao.incrementEventProgress(charId, P12MinigameEventService.TICKET_KEYPUSH, 1);
+        long t0 = System.currentTimeMillis();
+        Map<String, Object> startTicketOv = new LinkedHashMap<>();
+        P12MinigameEventService.handleKeypushStart(
+            dao,
+            charId,
+            new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_START, EMPTY),
+            startTicketOv,
+            t0);
+        check(
+            !startTicketOv.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+            "ticket 0x4B53 must not emit STOCK_GOLD_SYNC_KEY");
+
+        Map<String, Object> rewardOv = new LinkedHashMap<>();
+        P12MinigameEventService.handleKeypushReward(
+            dao,
+            charId,
+            new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, u32Body(2_000)),
+            rewardOv,
+            t0 + 5_000L);
+        check(
+            Boolean.TRUE.equals(rewardOv.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+            "0x9734 writes STOCK_GOLD_SYNC_KEY");
+        check(
+            rewardOv.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> kpSlots
+                && !kpSlots.isEmpty()
+                && kpSlots.get(0) instanceof InventorySlotSync,
+            "0x9734 writes STOCK_INVENTORY_SYNC_KEY");
+        try (Connection conn = db.open()) {
+          check(
+              RewardInventory.count(conn, charId, P12MinigameEventService.REWARD_ITEM_ID) == 3L,
+              "0x9734 score=2000 grants 2 real items (total=3)");
+        }
+
+        // 3. 扣金币开局 0x4B53 标金币同步
+        Map<String, Object> startGoldOv = new LinkedHashMap<>();
+        P12MinigameEventService.handleKeypushStart(
+            dao,
+            charId,
+            new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_START, EMPTY),
+            startGoldOv,
+            t0 + 10_000L);
+        check(
+            Boolean.TRUE.equals(startGoldOv.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+            "gold-paid 0x4B53 writes STOCK_GOLD_SYNC_KEY");
+
+        // 4. 背包满/上限（MaxPossessionLimit=4，已有 3 个，再领 score=2000 的 2 个触发 RewardInventory.Full 回滚）
+        long goldBeforeFull = readGold(db, charId);
+        Map<String, Object> fullOv = new LinkedHashMap<>();
+        boolean fullRejected = false;
+        try {
+          P12MinigameEventService.handleKeypushReward(
+              dao,
+              charId,
+              new Packet(P12EventSessionService.OP_EVENT_KEYPUSH_REWARD, u32Body(2_000)),
+              fullOv,
+              t0 + 15_000L);
+        } catch (BusinessRejectionException expected) {
+          fullRejected = true;
+        }
+        check(fullRejected, "minigame full bag rejected atomically");
+        check(
+            !fullOv.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)
+                && !fullOv.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+            "rejected minigame reward writes no sync keys");
+        check(readGold(db, charId) == goldBeforeFull, "full bag rolls back gold reward");
+        try (Connection conn = db.open()) {
+          check(
+              RewardInventory.count(conn, charId, P12MinigameEventService.REWARD_ITEM_ID) == 3L,
+              "full bag leaves inventory count unchanged");
+        }
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
+  private static void seedFullMinigameRewardSchema(
+      Database database, int characterId, long gold, int maxPossessionLimit) throws Exception {
+    try (Connection conn = database.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE game_character("
+              + "id INTEGER PRIMARY KEY, name TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 60, "
+              + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0, "
+              + "updated_at TEXT NOT NULL DEFAULT '')");
+      st.execute(
+          "INSERT INTO game_character(id, name, level, gold, dia) VALUES ("
+              + characterId
+              + ", 'MiniSyncHero', 60, "
+              + gold
+              + ", 0)");
+      st.execute(
+          "CREATE TABLE character_inventory("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+              + "slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL, "
+              + "item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER NOT NULL DEFAULT 0, "
+              + "tab INTEGER NOT NULL, item_row_id INTEGER NOT NULL, "
+              + "item_id TEXT NOT NULL, stack_count INTEGER NOT NULL, equipped INTEGER NOT NULL DEFAULT 0, "
+              + "enhance_level INTEGER NOT NULL DEFAULT 0, durability REAL NOT NULL DEFAULT 100, "
+              + "grade TEXT NOT NULL DEFAULT 'NORMAL', option_choice TEXT NOT NULL DEFAULT '')");
+      st.execute(
+          "CREATE TABLE character_inventory_expansion("
+              + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE InventoryExtendLevelInfo("
+              + "src_file TEXT, ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER)");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES ('GeneralInfo_CN.xml', 1, 24, 0)");
+      st.execute(
+          "CREATE TABLE inventory_tab_map("
+              + "code TEXT PRIMARY KEY, tab_value INTEGER NOT NULL, scope TEXT NOT NULL)");
+      st.execute("INSERT INTO inventory_tab_map VALUES ('MATERIAL', 2, 'ROLE')");
+      st.execute(
+          "CREATE TABLE ItemInfo("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
+              + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
+              + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
+      st.execute(
+          "INSERT INTO ItemInfo VALUES (101, '"
+              + P12MinigameEventService.REWARD_ITEM_ID
+              + "', 'MATERIAL', 99, "
+              + maxPossessionLimit
+              + ", 'RARE', 100.0)");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-minigame-");
     Path dbPath = tempDir.resolve("minigame.db");
@@ -844,6 +1004,7 @@ public final class P12MinigameEventRegression {
         }
       }
       verifyReloginPersistence(dbPath, goldBeforeLogout);
+      verifyRealRewardAndSyncMarkers(tempDir);
       System.out.println("{\"p12MinigameAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       Files.deleteIfExists(dbPath);

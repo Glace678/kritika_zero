@@ -11,6 +11,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.List;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -21,6 +22,7 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12BingoEventService.BoardState;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 
 final class P12BingoBoardStore {
   static final String EVENT_CONFIG_KEY_PREFIX = "bingo:";
@@ -222,7 +224,7 @@ final class P12BingoBoardStore {
     return SELECT_TICKET_ITEM_ID.equals(itemId);
   }
 
-  static String consumeBingoTicketInTx(
+  static InventorySlotSync consumeBingoTicketInTx(
       Connection connection,
       int characterId,
       int tabIndex,
@@ -272,16 +274,16 @@ final class P12BingoBoardStore {
       }
     }
     deductSingleTicketInTx(connection, characterId, rowId, itemId, stackCount);
-    return itemId;
+    return new InventorySlotSync(hasTab ? tabIndex : 0, slotIndex, 0);
   }
 
-  static void grantRewardItemInTx(
+  static List<InventorySlotSync> grantRewardItemInTx(
       Connection connection, int characterId, String itemId, long fallbackRowId)
       throws SQLException {
     if (hasItemDefinitionInTx(connection, itemId)) {
       try {
-        RewardInventory.give(connection, characterId, itemId, 1);
-        return;
+        return P12EventRewardBridge.toAcquiredSlots(
+            RewardInventory.give(connection, characterId, itemId, 1));
       } catch (RewardInventory.Full full) {
         throw new BusinessRejectionException("Inventory full for bingo reward");
       } catch (SQLException sqlFailure) {
@@ -290,8 +292,10 @@ final class P12BingoBoardStore {
         throw new SQLException("RewardInventory grant failed for " + itemId, failure);
       }
     }
-    StockInventoryTransactions.grantInventoryItemInTx(
-        connection, characterId, itemId, fallbackRowId, "RARE", 1);
+    StockInventoryTransactions.GrantedItem granted =
+        StockInventoryTransactions.grantInventoryItemWithSlotInTx(
+            connection, characterId, itemId, fallbackRowId, "RARE", 1);
+    return List.of(new InventorySlotSync(granted.tab(), granted.slot(), 1));
   }
 
   private static void deductSingleTicketInTx(

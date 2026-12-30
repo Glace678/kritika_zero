@@ -13,6 +13,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -208,11 +209,65 @@ public final class P12PuzzleEventRegression {
             itemCount(reopened, ACTOR_ID, P12PuzzleEventService.COMPLETE_REWARD_ITEM_ID) == 1,
             "relogin completion reward still 1");
         verifyBoardTwoUnlockedAfterBoardOneComplete(reopened, reloginSession);
+        verifyStockSyncMarkers(reopened, reloginSession);
         verifyZeroBatchErrors(reopened);
       } finally {
         P12WaveRouter.shutdownBatchEngine(reopened);
       }
     }
+  }
+
+  private static void verifyStockSyncMarkers(Database database, Session session) {
+    P12WaveStateDao dao = new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
+    Map<String, Object> infoOverrides = new HashMap<>();
+    P12PuzzleEventService.handlePuzzleInfo(
+        dao,
+        session.characterId(),
+        new Packet(P12EventSessionService.OP_EVENT_PUZZLE_INFO, RoleListBuilder.wstr(EVENT_ID)),
+        infoOverrides);
+    check(
+        !infoOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "0xF069 read-only does not set STOCK_INVENTORY_SYNC_KEY");
+
+    byte[] completedBoardBody =
+        new PacketWriter()
+            .bytes(RoleListBuilder.wstr(EVENT_ID))
+            .u32(1)
+            .bytes(RoleListBuilder.wstr(PUZZLE_ITEM_ID))
+            .toByteArray();
+    Map<String, Object> rejectedOverrides = new HashMap<>();
+    boolean rejected = false;
+    try {
+      P12PuzzleEventService.handleUsePuzzleItem(
+          dao,
+          session.characterId(),
+          new Packet(P12EventSessionService.OP_EVENT_PUZZLE_USE, completedBoardBody),
+          rejectedOverrides);
+    } catch (P12WaveStateDao.BusinessRejectionException expected) {
+      rejected = true;
+    }
+    check(rejected, "rejected 0xFC22 throws BusinessRejectionException");
+    check(
+        !rejectedOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "rejected 0xFC22 does not set STOCK_INVENTORY_SYNC_KEY");
+
+    byte[] boardTwoBody =
+        new PacketWriter()
+            .bytes(RoleListBuilder.wstr(EVENT_ID))
+            .u32(2)
+            .bytes(RoleListBuilder.wstr(PUZZLE_ITEM_ID))
+            .toByteArray();
+    Map<String, Object> useOverrides = new HashMap<>();
+    P12PuzzleEventService.handleUsePuzzleItem(
+        dao,
+        session.characterId(),
+        new Packet(P12EventSessionService.OP_EVENT_PUZZLE_USE, boardTwoBody),
+        useOverrides);
+    check(asInt(useOverrides.get("Result")) == 0, "committed 0xFC22 Result=0");
+    check(
+        useOverrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> list
+            && list.size() >= 2,
+        "committed 0xFC22 sets STOCK_INVENTORY_SYNC_KEY for cost + reward");
   }
 
   private static void verifyBoardTwoUnlockedAfterBoardOneComplete(
