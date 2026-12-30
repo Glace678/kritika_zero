@@ -284,8 +284,7 @@ final class QuestProgressStore {
   static boolean giveUp(QuestRuntimeDao owner, long character, String quest) {
     try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
       QuestRulesDao.Rule rule = QuestRulesDao.find(connection, quest);
-      if (rule == null || QuestEligibilityRules.truth(rule.root().value("CannotGiveUp"))
-          || QuestEligibilityRules.truth(rule.root().value("UnableToGiveUp"))) {
+      if (isGiveUpBlocked(connection, character, rule)) {
         return false;
       }
       boolean changed = QuestActionCoordinator.resetAbandonedQuest(connection, character, quest) > 0;
@@ -297,6 +296,16 @@ final class QuestProgressStore {
     } catch (Exception failure) {
       throw new IllegalStateException("Give up quest failed", failure);
     }
+  }
+
+  private static boolean isGiveUpBlocked(
+      Connection connection, long character, QuestRulesDao.Rule rule) throws Exception {
+    if (rule == null || "MAIN".equals(rule.category())
+        || QuestEligibilityRules.truth(rule.root().value("CannotGiveUp"))
+        || QuestEligibilityRules.truth(rule.root().value("UnableToGiveUp"))) {
+      return true;
+    }
+    return !QuestEligibilityRules.roleConditionFailure(connection, character, rule, false).isEmpty();
   }
 
   /** A missing row and SQL NULL remain distinct when a legacy caller expects an empty sentinel. */
@@ -316,6 +325,28 @@ final class QuestProgressStore {
       throws SQLException {
     for (String table : List.of("character_quest_objective", "character_quest_counter")) {
       clearAbandonedRows(connection, table, character, quest);
+    }
+    revokeQuestLicenses(connection, character, quest);
+  }
+
+  private static void revokeQuestLicenses(Connection connection, long character, String quest)
+      throws SQLException {
+    String source = "quest:" + quest;
+    String scope = " WHERE character_id=? AND source=?";
+    try (var delete = connection.prepareStatement("DELETE FROM character_stage_license" + scope)) {
+      delete.setLong(1, character);
+      delete.setString(2, source);
+      delete.executeUpdate();
+    }
+    try (var check = connection.prepareStatement(
+        "SELECT 1 FROM character_stage_license" + scope + " LIMIT 1")) {
+      check.setLong(1, character);
+      check.setString(2, source);
+      try (var rows = check.executeQuery()) {
+        if (rows.next()) {
+          throw new SQLException("Abandoned quest license was not cleared: " + source);
+        }
+      }
     }
   }
 

@@ -41,6 +41,10 @@ final class QuestRewardCommit {
     if (journaled && inputMutateKey.isBlank()) {
       fixed = QuestGoldJournal.beforeFixed(currentConnection, mutateId, currentValue);
     }
+    if (inputEnabled && currentNumber == 0) {
+      QuestAcceptanceRules.grantLicensesToGive(
+          currentConnection, mutateId, currentRule, currentText);
+    }
     QuestRuntimeDao.QuestGrant grant =
         currentNumber == 0
             ? new QuestRuntimeDao.QuestGrant(null, null, currentRole.gold())

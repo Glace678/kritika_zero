@@ -69,11 +69,8 @@ final class QuestEligibilityRules {
     return eligibilityFailure(inputConnection, eligibleId, inputRule, enabled).isEmpty();
   }
 
-  static String eligibilityFailure(Connection db, long owner, QuestRulesDao.Rule rule,
+  static String roleConditionFailure(Connection db, long owner, QuestRulesDao.Rule rule,
       boolean allowAboveMaximum) throws Exception {
-    if (rule == null) {
-      return "UNKNOWN_QUEST";
-    }
     var actor = role(db, owner);
     var accept = rule.accept();
     var classes = accept.child("Classes").strings();
@@ -90,11 +87,24 @@ final class QuestEligibilityRules {
         return "ACCEPT_LEVEL_REQUIRED|" + actor.level() + "|" + range;
       }
     }
+    return "";
+  }
+
+  static String eligibilityFailure(Connection db, long owner, QuestRulesDao.Rule rule,
+      boolean allowAboveMaximum) throws Exception {
+    if (rule == null) {
+      return "UNKNOWN_QUEST";
+    }
+    String roleFailure = roleConditionFailure(db, owner, rule, allowAboveMaximum);
+    if (!roleFailure.isEmpty()) {
+      return roleFailure;
+    }
     String cycle = cycle(db, owner, rule);
     String cycleFailure = cycleHistoryFailure(db, owner, rule, cycle);
     if (!cycleFailure.isEmpty()) {
       return cycleFailure;
     }
+    var accept = rule.accept();
     String preceding = questHistoryFailure(db, owner, accept);
     return preceding.isEmpty() ? questRequirementsFailure(db, owner, accept) : preceding;
   }
