@@ -428,9 +428,8 @@ public final class P12StockSaveBridge {
         }
       }
     } catch (SQLException failure) {
-      org.slf4j.LoggerFactory.getLogger(P12StockSaveBridge.class)
-          .warn("Unable to resolve the stock character name", failure);
-      return "";
+      throw new IllegalStateException(
+          "Could not resolve stock character name for character " + characterId, failure);
     }
   }
 

@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -432,6 +433,7 @@ public final class P12DeepeningRegression {
         verifyStockCashExchangeAndBetting(database);
         verifyStockShopInventoryAndArbitrageBlock(database);
         verifyStockConcurrencyAndMasterRollback(database);
+        verifyStockBridgeQueryFailurePropagation(database);
         verifyDeepAuditHardeningCases();
       } finally {
         System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "false");
@@ -1050,6 +1052,67 @@ public final class P12DeepeningRegression {
         groupA.shutdownGracefully(0, 50, TimeUnit.MILLISECONDS).sync();
       }
       groupB.shutdownGracefully(0, 50, TimeUnit.MILLISECONDS).sync();
+    }
+  }
+
+  private static void expectSqlIllegalState(Runnable action, String label) {
+    try {
+      action.run();
+    } catch (IllegalStateException expected) {
+      check(expected.getCause() instanceof SQLException, label + " wraps SQLException");
+      return;
+    }
+    check(false, label + " throws IllegalStateException");
+  }
+
+  private static void verifyStockBridgeQueryFailurePropagation(Database database) throws Exception {
+    P12WaveStateDao validDao = new P12WaveStateDao(database);
+    check(
+        "".equals(P12StockSaveBridge.resolveCharacterName(validDao, 999999)),
+        "Missing stock character returns empty name");
+    check(
+        P12StockSaveBridge.resolveStockItemUidBySlot(validDao, 101, 0, 99) == -1L,
+        "Empty stock inventory slot returns -1L");
+
+    Path tempDir = Files.createTempDirectory("jfzr-p12-stock-sql-err-");
+    Path missingPath = tempDir.resolve("missing-tables.db");
+    Path brokenPath = tempDir.resolve("broken-columns.db");
+    Database missingDb = new Database(missingPath.toString());
+    Database brokenDb = new Database(brokenPath.toString());
+    try {
+      P12WaveStateDao missingDao = new P12WaveStateDao(missingDb);
+      check(
+          "".equals(P12StockSaveBridge.resolveCharacterName(missingDao, 101)),
+          "Missing game_character table returns empty name");
+      check(
+          P12StockSaveBridge.resolveStockItemUidBySlot(missingDao, 101, 0, 0) == -1L,
+          "Missing character_inventory table returns -1L");
+
+      try (Connection connection = brokenDb.open();
+          Statement statement = connection.createStatement()) {
+        statement.execute("CREATE TABLE game_character (id INTEGER PRIMARY KEY)");
+        statement.execute(
+            "CREATE TABLE character_inventory ("
+                + "id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, "
+                + "tab INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL, "
+                + "equipped INTEGER NOT NULL DEFAULT 0)");
+      }
+      P12WaveStateDao brokenDao = new P12WaveStateDao(brokenDb);
+      expectSqlIllegalState(
+          () -> P12StockSaveBridge.resolveCharacterName(brokenDao, 101),
+          "Broken game_character schema");
+      expectSqlIllegalState(
+          () -> P12StockSaveBridge.resolveStockItemUidBySlot(brokenDao, 101, 0, 0),
+          "Broken character_inventory schema");
+    } finally {
+      missingDb.close();
+      brokenDb.close();
+      for (Path base : new Path[] {missingPath, brokenPath}) {
+        Files.deleteIfExists(base);
+        Files.deleteIfExists(Path.of(base + "-wal"));
+        Files.deleteIfExists(Path.of(base + "-shm"));
+      }
+      Files.deleteIfExists(tempDir);
     }
   }
 
