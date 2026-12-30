@@ -6,7 +6,8 @@ package org.jfzr;
 
 import io.netty.channel.EventLoopGroup;
 import java.time.Instant;
-import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -14,6 +15,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.combat.BuffTickScheduler;
 import org.jfzr.combat.ai.MonsterAiScheduler;
@@ -37,12 +39,14 @@ public final class ServerListenerRun implements AutoCloseable {
   public static final String AUCTION_EXPIRY_INTERVAL_PROP = "jfzr.p9.auction.expiryIntervalSec";
   private static final long DEFAULT_AUCTION_EXPIRY_INTERVAL_SEC = 30L;
   private static final long MIN_AUCTION_EXPIRY_INTERVAL_SEC = 5L;
-  private static final Logger log = LoggerFactory.getLogger(Bootstrap.class);
+  private static final Logger log = LoggerFactory.getLogger(ServerListenerRun.class);
   private final ServerConfig config;
   private final GameContext context;
-  private final ArrayList<TcpService> listeners = new ArrayList<>();
+  private final List<TcpService> listeners = new CopyOnWriteArrayList<>();
   private final CountDownLatch shutdownSignal = new CountDownLatch(1);
   private final AtomicBoolean closing = new AtomicBoolean();
+  private final AtomicBoolean shutdownHookRegistered = new AtomicBoolean();
+  private volatile Consumer<String> closeStepListener;
   private volatile EventLoopGroup boss, worker;
   private volatile SqliteWriteBatchEngine lane;
   private volatile BuffTickScheduler buffScheduler;
@@ -98,9 +102,17 @@ public final class ServerListenerRun implements AutoCloseable {
     }
   }
 
+  public void setCloseStepListener(Consumer<String> listener) {
+    this.closeStepListener = listener;
+  }
+
   void start(boolean endgame, boolean buff, boolean ai,
       boolean auctionExpiry, long auctionExpiryIntervalSec) throws Exception {
+    registerShutdownHookIfNeeded();
     context.preloadStages();
+    if (closing.get()) {
+      return;
+    }
     boss = TcpService.createSharedBoss();
     worker = TcpService.createSharedWorker();
     listeners.add(new TcpService(config.bindAddress(), config.worldStatusPort(), Stage.WORLD_STATUS,
@@ -113,7 +125,13 @@ public final class ServerListenerRun implements AutoCloseable {
     listeners.add(new TcpService(config.bindAddress(), config.gamePort(), Stage.GAME,
         new GameHandler(context, lane), context, boss, worker));
     for (TcpService listener : listeners) {
+      if (closing.get()) {
+        return;
+      }
       listener.start();
+    }
+    if (closing.get()) {
+      return;
     }
     startSchedulers(buff, ai, auctionExpiry, auctionExpiryIntervalSec);
     if (Boolean.getBoolean("jfzr.launcher.enabled")) {
@@ -174,10 +192,23 @@ public final class ServerListenerRun implements AutoCloseable {
     }
   }
 
-  void awaitShutdown() throws Exception {
+  private void registerShutdownHookIfNeeded() {
+    if (!shutdownHookRegistered.compareAndSet(false, true)) {
+      return;
+    }
     Thread hook = new Thread(this::close, "server-shutdown");
     shutdownHook = hook;
-    Runtime.getRuntime().addShutdownHook(hook);
+    try {
+      Runtime.getRuntime().addShutdownHook(hook);
+    } catch (IllegalStateException shuttingDown) {
+      shutdownHook = null;
+      shutdownHookRegistered.set(false);
+      log.debug("JVM 正在退出，跳过注册 server-shutdown 钩子");
+    }
+  }
+
+  void awaitShutdown() throws Exception {
+    registerShutdownHookIfNeeded();
     log.info("服务端就绪。客户端 systemconfig 请指向 gateway={}:{}",
         config.advertiseHost(), config.gatewayPort());
     log.info("当前 opcode 待实现清单: {}", context.unhandledOpcodes());
@@ -216,16 +247,19 @@ public final class ServerListenerRun implements AutoCloseable {
     }
     log.info("收到退出信号，正在关闭 ...");
     try {
+      // 阶段 1（先停入流）：关闭本地控制、管理面、启动器 HTTP 与 TCP 监听及 Netty 事件循环。
       closeStep("local-control", () -> closeIfPresent(control));
       closeStep("admin-console", () -> closeIfPresent(console));
       closeStep("launcher-api", () -> closeIfPresent(launcher));
+      closeListenersAndGroups();
+      // 阶段 2（排空业务与停止调度器）：入流已停，安全卸载静态回调与后台调度器。
       stopSchedulers();
       closeStep("returnee-observations", () -> {
         if (context != null) {
           context.stopReturneeExitObservations();
         }
       });
-      closeListenersAndGroups();
+      // 阶段 3（落盘刷出与释放底层资源）：刷空批写队列、落盘守护快照、关闭数据库上下文。
       closeStep("sqlite-write-lane", this::releaseLane);
       closeStep("save-guardian", () -> closeIfPresent(guardian));
       closeStep("game-context", () -> closeIfPresent(context));
@@ -236,6 +270,14 @@ public final class ServerListenerRun implements AutoCloseable {
   }
 
   private void closeStep(String name, ThrowingClose action) {
+    Consumer<String> listener = closeStepListener;
+    if (listener != null) {
+      try {
+        listener.accept(name);
+      } catch (Exception failure) {
+        log.debug("关闭步骤观察器 {} 异常: {}", name, failure.getMessage());
+      }
+    }
     try {
       action.close();
     } catch (Exception failure) {

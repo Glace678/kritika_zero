@@ -4,11 +4,13 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整启动顺序后，用新建隔离库验证导入、开服和退出。
 package org.jfzr;
 
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Locale;
 import org.jfzr.data.dao.AccountDao;
@@ -25,6 +27,20 @@ public final class Bootstrap {
   private static final String SUPPORTED_ARGS =
       "(none), --schema-only, --cn-name, --localize, --relink, --import-sdb,"
           + " --seed-characters [--seed-account=<login>]";
+  public static final String CRASH_MAX_RESTARTS_PROP = "jfzr.crash.maxRestarts";
+  public static final String CRASH_BASE_BACKOFF_MS_PROP = "jfzr.crash.baseBackoffMs";
+  public static final String CRASH_MAX_BACKOFF_MS_PROP = "jfzr.crash.maxBackoffMs";
+  public static final String CRASH_RESET_WINDOW_MS_PROP = "jfzr.crash.resetWindowMs";
+
+  @FunctionalInterface
+  public interface ThrowingRunnable {
+    void run() throws Exception;
+  }
+
+  @FunctionalInterface
+  public interface BackoffSleeper {
+    void sleep(long millis) throws InterruptedException;
+  }
 
   enum Mode {
     SERVE,
@@ -114,7 +130,27 @@ public final class Bootstrap {
           serverConfig.gamePort()
         });
     log.info("Source build: TCP framing, Sbox encryption, SQLite and gameplay modules enabled");
-    boolean protect = mode == Mode.SERVE && Boolean.getBoolean("jfzr.p9.guardian");
+    if (mode == Mode.SERVE) {
+      runServeWithBackoff(serverConfig, options);
+      return;
+    }
+    run(serverConfig, mode, options, null, null, GameContext::create);
+  }
+
+  private static void runServeWithBackoff(ServerConfig serverConfig, List<String> options)
+      throws Exception {
+    int maxRestarts = Math.max(0, Integer.getInteger(CRASH_MAX_RESTARTS_PROP, 0));
+    long baseMs = Math.max(1L, Long.getLong(CRASH_BASE_BACKOFF_MS_PROP, 1000L));
+    long maxMs = Math.max(baseMs, Long.getLong(CRASH_MAX_BACKOFF_MS_PROP, 30000L));
+    long resetMs = Math.max(0L, Long.getLong(CRASH_RESET_WINDOW_MS_PROP, 60000L));
+    runWithRestartBackoff(
+        maxRestarts, baseMs, maxMs, resetMs, serverConfig::checkLocalEnvironment,
+        () -> runServeOnce(serverConfig, options), System::currentTimeMillis, Thread::sleep);
+  }
+
+  private static void runServeOnce(ServerConfig serverConfig, List<String> options)
+      throws Exception {
+    boolean protect = Boolean.getBoolean("jfzr.p9.guardian");
     var rawGuard =
         protect
             ? new org.jfzr.data.SaveGuardianService(
@@ -124,8 +160,95 @@ public final class Bootstrap {
       if (rawGuard != null && rawGuard.recoverIfNeeded()) {
         log.warn("Recovered a verified offline snapshot");
       }
+      run(serverConfig, Mode.SERVE, options, rawGuard, guardClose, GameContext::create);
+    }
+  }
 
-      run(serverConfig, mode, options, rawGuard, guardClose, GameContext::create);
+  public static void runWithRestartBackoff(
+      int maxRestarts, long baseBackoffMs, long maxBackoffMs, long resetWindowMs,
+      ThrowingRunnable envCheck, ThrowingRunnable attempt,
+      LongSupplier clockMs, BackoffSleeper sleeper) throws Exception {
+    int allowedRestarts = Math.max(0, maxRestarts);
+    int consecutiveRestarts = 0;
+    while (true) {
+      long startedAt = clockMs.getAsLong();
+      try {
+        attempt.run();
+        return;
+      } catch (Exception failure) {
+        long elapsed = Math.max(0L, clockMs.getAsLong() - startedAt);
+        if (resetWindowMs > 0L && elapsed >= resetWindowMs) {
+          consecutiveRestarts = 0;
+        }
+        if (isNonRetryableFailure(failure) || consecutiveRestarts >= allowedRestarts) {
+          logRestartAborted(failure, consecutiveRestarts, allowedRestarts);
+          throw failure;
+        }
+        long delayMs = computeBackoffMs(baseBackoffMs, maxBackoffMs, consecutiveRestarts);
+        consecutiveRestarts++;
+        log.warn("服务运行异常，准备第 {}/{} 次退避重启（等待 {}ms）: {}",
+            consecutiveRestarts, allowedRestarts, delayMs, failure.getMessage());
+        sleepBeforeRestart(sleeper, delayMs);
+        recheckEnvironmentBeforeRetry(envCheck);
+      }
+    }
+  }
+
+  static long computeBackoffMs(long baseBackoffMs, long maxBackoffMs, int failureIndex) {
+    long safeBase = Math.max(1L, baseBackoffMs);
+    long safeMax = Math.max(safeBase, maxBackoffMs);
+    long delay = safeBase;
+    for (int i = 0; i < failureIndex && delay < safeMax; i++) {
+      delay = delay > safeMax / 2L ? safeMax : delay * 2L;
+    }
+    return delay;
+  }
+
+  static boolean isNonRetryableFailure(Throwable failure) {
+    if (Thread.currentThread().isInterrupted()) {
+      return true;
+    }
+    Throwable current = failure;
+    for (int depth = 0; current != null && depth < 16; depth++) {
+      if (current instanceof IllegalArgumentException
+          || current instanceof FileAlreadyExistsException
+          || current instanceof InterruptedException) {
+        return true;
+      }
+      current = current.getCause();
+    }
+    return false;
+  }
+
+  private static void logRestartAborted(Exception failure, int restarts, int allowedRestarts) {
+    if (isNonRetryableFailure(failure)) {
+      log.error("命中不可重试异常（配置/参数或中断信号），立即快速失败: {}", failure.getMessage());
+      return;
+    }
+    if (allowedRestarts > 0) {
+      log.error("已达到最大连续重启次数 {}/{}，熔断停止: {}", restarts, allowedRestarts, failure.getMessage());
+    }
+  }
+
+  private static void sleepBeforeRestart(BackoffSleeper sleeper, long delayMs)
+      throws InterruptedException {
+    try {
+      sleeper.sleep(delayMs);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw interrupted;
+    }
+  }
+
+  private static void recheckEnvironmentBeforeRetry(ThrowingRunnable envCheck) throws Exception {
+    if (envCheck == null) {
+      return;
+    }
+    try {
+      envCheck.run();
+    } catch (Exception envFailure) {
+      log.warn("退避重试前环境检查失败（可能存在僵尸端口占用），中止重试: {}", envFailure.getMessage());
+      throw envFailure;
     }
   }
 
