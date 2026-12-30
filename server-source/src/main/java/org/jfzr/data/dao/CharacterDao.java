@@ -14,6 +14,7 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import org.jfzr.data.Database;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -28,6 +29,13 @@ public final class CharacterDao {
     this.db = inputDb;
   }
 
+  private static String normalizeLogin(String login) {
+    if (login == null) {
+      return null;
+    }
+    return login.trim().toLowerCase(Locale.ROOT);
+  }
+
   public List<CharacterDao.Character> listByLogin(String listByLoginKey) {
     ArrayList entries = new ArrayList();
 
@@ -35,8 +43,8 @@ public final class CharacterDao {
       try (Connection currentConnection = this.db.open();
           PreparedStatement currentStatement =
               currentConnection.prepareStatement(
-                  "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? ORDER BY ch.slot_index"); ) {
-        currentStatement.setString(1, listByLoginKey);
+                  "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE LOWER(a.login) = ? ORDER BY ch.slot_index"); ) {
+        currentStatement.setString(1, normalizeLogin(listByLoginKey));
 
         try (ResultSet currentRows = currentStatement.executeQuery()) {
           while (currentRows.next()) {
@@ -195,8 +203,8 @@ public final class CharacterDao {
     try (Connection currentConnection = this.db.open();
         PreparedStatement findGameCharacter =
             currentConnection.prepareStatement(
-                "SELECT COUNT(*) FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.delete_at IS NULL"); ) {
-      findGameCharacter.setString(1, countVisibleKey);
+                "SELECT COUNT(*) FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE LOWER(a.login) = ? AND ch.delete_at IS NULL"); ) {
+      findGameCharacter.setString(1, normalizeLogin(countVisibleKey));
 
       try (ResultSet currentRows = findGameCharacter.executeQuery()) {
         return currentRows.next() ? currentRows.getInt(1) : 0;
@@ -211,8 +219,8 @@ public final class CharacterDao {
     try (Connection currentConnection = this.db.open();
         PreparedStatement currentStatement =
             currentConnection.prepareStatement(
-                "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE a.login = ? AND ch.name = ? LIMIT 1"); ) {
-      currentStatement.setString(1, inputName);
+                "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE LOWER(a.login) = ? AND ch.name = ? LIMIT 1"); ) {
+      currentStatement.setString(1, normalizeLogin(inputName));
       currentStatement.setString(2, localName);
 
       try (ResultSet currentRows = currentStatement.executeQuery()) {
@@ -228,9 +236,9 @@ public final class CharacterDao {
     String sql = """
         SELECT ch.delete_at FROM game_character ch
         JOIN account a ON a.id = ch.account_id
-        WHERE a.login = ? AND ch.name = ? LIMIT 1""";
+        WHERE LOWER(a.login) = ? AND ch.name = ? LIMIT 1""";
     try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
-      query.setString(1, login);
+      query.setString(1, normalizeLogin(login));
       query.setString(2, characterName);
       try (var rows = query.executeQuery()) {
         if (!rows.next()) {
@@ -266,12 +274,12 @@ public final class CharacterDao {
             currentConnection.prepareStatement(
                 "UPDATE game_character SET delete_at = ?, updated_at = ? WHERE id IN ("
                     + "SELECT ch.id FROM game_character ch JOIN account a ON a.id = ch.account_id "
-                    + "WHERE a.login = ? AND ch.name = ? "
+                    + "WHERE LOWER(a.login) = ? AND ch.name = ? "
                     + "AND (ch.delete_at IS NULL OR trim(ch.delete_at) = ''))"); ) {
       LocalDateTime now = LocalDateTime.now();
       updateGameCharacter.setString(1, now.plusHours(DELETE_GRACE_HOURS).toString());
       updateGameCharacter.setString(2, now.toString());
-      updateGameCharacter.setString(3, markDeletedKey);
+      updateGameCharacter.setString(3, normalizeLogin(markDeletedKey));
       updateGameCharacter.setString(4, inputMarkDeletedKey);
       return updateGameCharacter.executeUpdate() > 0;
     } catch (Exception currentFailure) {
@@ -287,7 +295,7 @@ public final class CharacterDao {
   boolean restore(String restoreKey, String inputRestoreKey, LocalDateTime now) {
     String sql =
         "UPDATE game_character SET delete_at = NULL, updated_at = ? "
-            + "WHERE account_id = (SELECT id FROM account WHERE login = ?) AND name = ? "
+            + "WHERE account_id = (SELECT id FROM account WHERE LOWER(login) = ?) AND name = ? "
             + "AND delete_at IS NOT NULL AND trim(delete_at) != '' "
             + "AND delete_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]*' "
             + "AND delete_at > ? "
@@ -297,7 +305,7 @@ public final class CharacterDao {
     try (Connection currentConnection = this.db.open();
         PreparedStatement updateGameCharacter = currentConnection.prepareStatement(sql)) {
       updateGameCharacter.setString(1, nowText);
-      updateGameCharacter.setString(2, restoreKey);
+      updateGameCharacter.setString(2, normalizeLogin(restoreKey));
       updateGameCharacter.setString(3, inputRestoreKey);
       updateGameCharacter.setString(4, nowText);
       updateGameCharacter.setString(5, inputRestoreKey);
@@ -350,10 +358,10 @@ public final class CharacterDao {
     String sql =
         "SELECT ch.id, ch.account_id, ch.delete_at FROM game_character ch "
             + "JOIN account a ON a.id = ch.account_id "
-            + "WHERE a.login = ? AND ch.delete_at IS NOT NULL AND trim(ch.delete_at) != ''";
+            + "WHERE LOWER(a.login) = ? AND ch.delete_at IS NOT NULL AND trim(ch.delete_at) != ''";
     List<ExpiredRow> expired = new ArrayList<>();
     try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setString(1, login);
+      query.setString(1, normalizeLogin(login));
       try (ResultSet rows = query.executeQuery()) {
         while (rows.next()) {
           if (!LocalDateTime.parse(rows.getString(3)).isAfter(now)) {
@@ -462,8 +470,8 @@ public final class CharacterDao {
       String login, int slot, String name, int classId, int level, int[] parts, int[] colors) {
     try (Connection currentConnection = db.open();
         PreparedStatement lookup =
-            currentConnection.prepareStatement("SELECT id FROM account WHERE login=?")) {
-      lookup.setString(1, login);
+            currentConnection.prepareStatement("SELECT id FROM account WHERE LOWER(login) = ?")) {
+      lookup.setString(1, normalizeLogin(login));
       long owner;
       try (ResultSet currentRows = lookup.executeQuery()) {
         if (!currentRows.next()) {
