@@ -15,6 +15,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -34,6 +35,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class LoopG11BettingClosureRegression {
   private static int assertions;
@@ -49,6 +51,15 @@ public final class LoopG11BettingClosureRegression {
 
   private static Session makeSession(int charId, long accountId, String name) {
     Session s = new Session("g11-bet-" + charId, null, null);
+    s.characterId(charId);
+    s.accountId(accountId);
+    s.playerSerial(charId * 10);
+    s.account(name);
+    return s;
+  }
+
+  private static Session makeOnlineSession(EmbeddedChannel ch, int charId, long accountId, String name) {
+    Session s = new Session("g11-bet-online-" + charId, ch, Stage.GAME);
     s.characterId(charId);
     s.accountId(accountId);
     s.playerSerial(charId * 10);
@@ -645,6 +656,90 @@ public final class LoopG11BettingClosureRegression {
     verifyJournalBalanced(db);
   }
 
+  private static void verifyOnlineEnvelopeAndReplayProtection(Database db, P12WaveStateDao dao) throws Exception {
+    P12EconomyService.openBettingRound(dao, 204, System.currentTimeMillis() + 60_000L, 0);
+    EmbeddedChannel aliceCh = new EmbeddedChannel();
+    EmbeddedChannel bobCh = new EmbeddedChannel();
+    try {
+      Session alice = makeOnlineSession(aliceCh, 101, 1L, "Alice");
+      Session bob = makeOnlineSession(bobCh, 102, 2L, "Bob");
+      long aliceBefore = goldOf(db, 101);
+      long bobBefore = goldOf(db, 102);
+
+      // PROBE5: valid 11-byte online bet (8-byte payload + 3-byte seq/CRC16 trailer)
+      byte[] rawBet8 = new PacketWriter().u32(1).u32(1000).toByteArray();
+      byte[] envBet11 = wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, rawBet8, 1);
+      check(envBet11.length == 11, "online 8-byte bet wrapped to 11 bytes");
+      check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST, envBet11)) == 0,
+          "PROBE5 valid 11-byte online betting request accepted");
+      check(goldOf(db, 101) == aliceBefore - 1000L, "11-byte online bet deducted 1000 gold");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = 204 AND character_id = 101") == 1L,
+          "11-byte online bet persisted ticket");
+
+      // Replayed sequence number (same seq=1) must be rejected with 0 gold deducted
+      check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST, envBet11)) == 1,
+          "replayed online betting seq=1 rejected");
+      check(goldOf(db, 101) == aliceBefore - 1000L, "replayed online betting seq deducts 0 gold");
+
+      // Tampered checksum on 11-byte online bet must be rejected with 0 gold deducted
+      byte[] badCrc11 = wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, rawBet8, 2);
+      badCrc11[badCrc11.length - 1] ^= 0x01;
+      check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST, badCrc11)) == 1,
+          "tampered CRC16 11-byte online bet rejected");
+      check(goldOf(db, 101) == aliceBefore - 1000L, "tampered CRC16 11-byte bet deducts 0 gold");
+
+      // Bare 8-byte and bare 12-byte native array payloads on online channel must be rejected
+      byte[] rawArr12 = new PacketWriter().u32(2).u16(1).u16(14652).u32(15).toByteArray();
+      check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST, rawBet8)) == 1,
+          "bare 8-byte bet rejected on online channel");
+      check(resultCode(dispatch(db, bob, P12EconomyService.OP_BETTING_REQUEST, rawArr12)) == 1,
+          "bare 12-byte native array bet rejected on online channel");
+
+      // Tampered 15-byte native array packet must NOT bypass envelope validation
+      byte[] badArr15 = wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, rawArr12, 1);
+      badArr15[badArr15.length - 2] ^= 0x55;
+      check(resultCode(dispatch(db, bob, P12EconomyService.OP_BETTING_REQUEST, badArr15)) == 1,
+          "tampered 15-byte native array bet rejected (no bypass)");
+      check(goldOf(db, 102) == bobBefore, "tampered 15-byte native array bet deducts 0 gold");
+
+      // Valid 15-byte native array bet (12+3) and 19-byte u64 bet (16+3) succeed on online channel
+      byte[] envArr15 = wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, rawArr12, 1);
+      check(envArr15.length == 15, "online 12-byte array bet wrapped to 15 bytes");
+      check(resultCode(dispatch(db, bob, P12EconomyService.OP_BETTING_REQUEST, envArr15)) == 0,
+          "valid 15-byte online native array bet accepted");
+      check(goldOf(db, 102) == bobBefore - 1500L, "15-byte online native array bet deducted 1500 gold");
+
+      byte[] rawBet16 = new PacketWriter().u32(1).u32(0).u64(500L).toByteArray();
+      byte[] envBet19 = wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, rawBet16, 2);
+      check(envBet19.length == 19, "online 16-byte bet wrapped to 19 bytes");
+      check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST, envBet19)) == 0,
+          "valid 19-byte online bet accepted");
+      check(goldOf(db, 101) == aliceBefore - 1500L, "19-byte online bet deducted 500 gold");
+
+      // Settle round 204 (opt 1 wins -> pool 3000, Alice wins 2000 + 1000 = 3000)
+      P12EconomyService.settleBettingRound(dao, 204, 1, "OnlineChamp");
+      check(Boolean.FALSE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+          .get("IsSucceeded")), "bare online betting reward rejected");
+      byte[] badReward = wrapNativeEnvelope(P12EconomyService.OP_BETTING_REWARD, new byte[0], 3);
+      badReward[badReward.length - 1] ^= (byte) 0xFF;
+      check(Boolean.FALSE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, badReward)
+          .get("IsSucceeded")), "tampered online betting reward rejected");
+      byte[] replayReward = wrapNativeEnvelope(P12EconomyService.OP_BETTING_REWARD, new byte[0], 2);
+      check(Boolean.FALSE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, replayReward)
+          .get("IsSucceeded")), "replayed seq=2 online betting reward rejected");
+      check(goldOf(db, 101) == aliceBefore - 1500L, "rejected online reward claims leave wallet untouched");
+
+      byte[] validReward = wrapNativeEnvelope(P12EconomyService.OP_BETTING_REWARD, new byte[0], 3);
+      check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, validReward)
+          .get("IsSucceeded")), "valid 3-byte online betting reward accepted");
+      check(goldOf(db, 101) == aliceBefore - 1500L + 3000L, "valid online reward credited full 3000 payout");
+      verifyJournalBalanced(db);
+    } finally {
+      aliceCh.finishAndReleaseAll();
+      bobCh.finishAndReleaseAll();
+    }
+  }
+
   private static void verifyJournalBalanced(Database db) throws Exception {
     long totalRows = queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal");
     check(totalRows > 0L, "double-entry journal is non-empty");
@@ -878,6 +973,7 @@ public final class LoopG11BettingClosureRegression {
         verifyProbe4ReopenBlockedAndPoolConserved(db, dao);
         verifyConcurrentOpenAndSettledTicketExclusion(db, dao);
         verifyPoolOverdraftHardRejectRollback(db, dao);
+        verifyOnlineEnvelopeAndReplayProtection(db, dao);
         verifyRoundImmutabilityAndSoftDeleteGuard(db, dao);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);

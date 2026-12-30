@@ -643,14 +643,33 @@ public final class PhaseEWorldBossEndgameRegression {
       int[] paid = {100, 100, 200, 300};
       for (int index = 0; index < actions.length; index++) {
         var response = new HashMap<String, Object>();
+        byte[] body = wrapLuckyEnvelope(actions[index], new byte[0], index + 1);
         P12EconomyService.handleWave2(dao, 101, player, "LuckyNumbersSystem",
-            new Packet(actions[index], new byte[0]), response);
+            new Packet(actions[index], body), response);
         check(!Integer.valueOf(1).equals(response.get("Result")), "normal number board action");
         check(riftValue(db, wallet) == before - paid[index], "draw/fix/reroll wallet agrees");
       }
     } finally {
       channel.finishAndReleaseAll();
     }
+  }
+
+  private static byte[] wrapLuckyEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = java.util.Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = org.jfzr.protocol.FrameCodec.packetBuffer(
+        org.jfzr.protocol.FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
   }
 
   private static Session session(EmbeddedChannel ch, String login, long acctId, int charId) {

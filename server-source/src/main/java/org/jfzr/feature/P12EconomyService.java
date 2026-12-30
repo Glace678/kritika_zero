@@ -116,6 +116,8 @@ public final class P12EconomyService {
   private static final BigInteger FEE_BPS_DENOMINATOR = BigInteger.valueOf(10000L);
   private static final Map<Database, Boolean> BETTING_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
+  private static final Map<Session, Integer> LAST_ENVELOPE_SEQ =
+      Collections.synchronizedMap(new WeakHashMap<>());
 
   private record LuckyConfig(int roundId, long minNumber, long maxNumber, long drawCostGold, long fixCostGold) {}
 
@@ -366,14 +368,41 @@ public final class P12EconomyService {
     }
   }
 
+  private static byte[] verifyWriteEnvelope(
+      Session clientSession, Packet packet, int minBytes, int maxBytes) {
+    if (packet == null) {
+      return null;
+    }
+    byte[] body = EconomyEnvelope.body(clientSession, packet, minBytes, maxBytes);
+    if (body == null) {
+      return null;
+    }
+    if (clientSession != null && clientSession.channel() != null) {
+      byte[] raw = packet.body();
+      int seq = Byte.toUnsignedInt(raw[raw.length - 3]);
+      synchronized (LAST_ENVELOPE_SEQ) {
+        Integer prev = LAST_ENVELOPE_SEQ.get(clientSession);
+        if (prev != null && prev == seq) {
+          return null;
+        }
+        LAST_ENVELOPE_SEQ.put(clientSession, seq);
+      }
+    }
+    return body;
+  }
+
   private static boolean handleBettingAndLucky(
-      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if (opcode == OP_BETTING_REQUEST) {
       return handleBettingRequest(stateDao, characterId, clientSession, packet, overrides);
     }
     if (opcode == OP_BETTING_REWARD) {
-      return handleBettingReward(stateDao, characterId, overrides);
+      return handleBettingReward(stateDao, characterId, clientSession, packet, overrides);
     }
     if (opcode == OP_BETTING_INFO) {
       return handleBettingInfo(stateDao, characterId, overrides);
@@ -381,7 +410,7 @@ public final class P12EconomyService {
     if (opcode == OP_BETTING_GUILD_COMP_INFO) {
       return handleGuildCompetitionBettingInfo(stateDao, overrides);
     }
-    return handleLuckyNumbers(stateDao, characterId, opcode, packet, overrides);
+    return handleLuckyNumbers(stateDao, characterId, clientSession, opcode, packet, overrides);
   }
 
   private static int bettingStateCode(String state) {
@@ -601,12 +630,16 @@ public final class P12EconomyService {
   }
 
   private static boolean handleBettingRequest(
-      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
     if (!P12StockSaveBridge.isEnabled()) {
       overrides.put("Result", 1);
       return true;
     }
-    byte[] body = EconomyEnvelope.body(clientSession, packet, 8, MAX_BETTING_PAYLOAD_BYTES);
+    byte[] body = verifyWriteEnvelope(clientSession, packet, 8, MAX_BETTING_PAYLOAD_BYTES);
     if (body == null || body.length < 8) {
       overrides.put("Result", 1);
       return true;
@@ -726,8 +759,17 @@ public final class P12EconomyService {
   }
 
   private static boolean handleBettingReward(
-      P12WaveStateDao stateDao, int characterId, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
     if (!P12StockSaveBridge.isEnabled()) {
+      overrides.put("IsSucceeded", false);
+      overrides.put("Result", 1);
+      return true;
+    }
+    if (verifyWriteEnvelope(clientSession, packet, 0, 0) == null) {
       overrides.put("IsSucceeded", false);
       overrides.put("Result", 1);
       return true;
@@ -1024,12 +1066,17 @@ public final class P12EconomyService {
   }
 
   private static boolean handleLuckyNumbers(
-      P12WaveStateDao stateDao, int characterId, int opcode, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
     if (!isLuckyOpcode(opcode)) {
       return false;
     }
     try {
-      return executeLuckyOperation(stateDao, characterId, opcode, packet, overrides);
+      return executeLuckyOperation(stateDao, characterId, clientSession, opcode, packet, overrides);
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", 1);
       if (opcode == OP_LUCKY_RANK_INFO || opcode == OP_LUCKY_LANTERN_RANK) {
@@ -1045,8 +1092,24 @@ public final class P12EconomyService {
         || opcode == OP_LUCKY_RANK_INFO || opcode == OP_LUCKY_LANTERN_RANK;
   }
 
+  private static byte[] verifyLuckyWriteEnvelope(Session clientSession, int opcode, Packet packet) {
+    if (opcode == OP_LUCKY_CHANGE_NUMBER) {
+      return verifyWriteEnvelope(clientSession, packet, 4, 4);
+    }
+    if (opcode == OP_LUCKY_FIX_AFFIX) {
+      byte[] body = verifyWriteEnvelope(clientSession, packet, 0, 4);
+      return body != null && (body.length == 0 || body.length == 4) ? body : null;
+    }
+    return verifyWriteEnvelope(clientSession, packet, 0, 0);
+  }
+
   private static boolean executeLuckyOperation(
-      P12WaveStateDao stateDao, int characterId, int opcode, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
     if (opcode == OP_LUCKY_RANK_INFO || opcode == OP_LUCKY_LANTERN_RANK) {
       LuckyConfig cfg = stateDao.runAtomic(false, P12EconomyService::loadActiveLuckyConfig);
       boolean lantern = opcode == OP_LUCKY_LANTERN_RANK;
@@ -1058,18 +1121,22 @@ public final class P12EconomyService {
       overrides.put(lantern ? "LuckyLanternRanks" : "LuckyNumbersRanks", encodeLuckyRankPayload(ranks, lantern));
       return true;
     }
+    byte[] body = verifyLuckyWriteEnvelope(clientSession, opcode, packet);
+    if (body == null) {
+      throw new BusinessRejectionException("Invalid lucky request envelope");
+    }
     return stateDao.runAtomic(true, connection -> {
       LuckyConfig cfg = loadActiveLuckyConfig(connection);
       if (cfg == null) {
         throw new BusinessRejectionException("Lucky numbers unconfigured");
       }
       if (opcode == OP_LUCKY_CHANGE_NUMBER) {
-        return applyLuckyNumberChoice(connection, characterId, cfg, packet, overrides);
+        return applyLuckyNumberChoice(connection, characterId, cfg, body, overrides);
       }
       if (opcode == OP_LUCKY_DRAW || opcode == OP_LUCKY_DRAW_LANTERN) {
         return applyLuckyDraw(connection, characterId, cfg, opcode, overrides);
       }
-      return applyLuckyAffixUpdate(connection, characterId, cfg, opcode, packet, overrides);
+      return applyLuckyAffixUpdate(connection, characterId, cfg, opcode, body, overrides);
     });
   }
 
@@ -1138,12 +1205,12 @@ public final class P12EconomyService {
   }
 
   private static boolean applyLuckyNumberChoice(
-      Connection connection, int characterId, LuckyConfig cfg, Packet packet, Map<String, Object> overrides)
+      Connection connection, int characterId, LuckyConfig cfg, byte[] body, Map<String, Object> overrides)
       throws SQLException {
-    if (packet.bodyLength() < 4) {
+    if (body == null || body.length < 4) {
       throw new BusinessRejectionException("Missing lucky number");
     }
-    long number = new PacketReader(packet.body()).u32();
+    long number = new PacketReader(body).u32();
     if (number < cfg.minNumber() || number > cfg.maxNumber()) {
       throw new BusinessRejectionException("Lucky number out of range");
     }
@@ -1173,7 +1240,7 @@ public final class P12EconomyService {
   }
 
   private static boolean applyLuckyAffixUpdate(
-      Connection connection, int characterId, LuckyConfig cfg, int opcode, Packet packet, Map<String, Object> overrides)
+      Connection connection, int characterId, LuckyConfig cfg, int opcode, byte[] body, Map<String, Object> overrides)
       throws SQLException {
     if (!hasLuckyBoardRow(connection, characterId, cfg.roundId(), null)) {
       throw new BusinessRejectionException("No active lucky board");
@@ -1190,7 +1257,7 @@ public final class P12EconomyService {
       if (isAffixBoardFixedInTx(connection, characterId)) {
         throw new BusinessRejectionException("Affix board already fixed");
       }
-      boolean lanternLock = cfg.fixCostGold() > 0L || packet.bodyLength() >= 4
+      boolean lanternLock = cfg.fixCostGold() > 0L || (body != null && body.length >= 4)
           || hasLuckyBoardRow(connection, characterId, cfg.roundId(), "LANTERN:%");
       if (lanternLock) {
         long lockCost = cfg.fixCostGold() > 0L ? cfg.fixCostGold() : cfg.drawCostGold();
@@ -1308,12 +1375,12 @@ public final class P12EconomyService {
       long rawStake = reader.u32();
       return rawStake > 0L && rawStake <= MAX_BET_STAKE ? rawStake : 0L;
     }
-    if (body.length < 12) {
+    if (body.length != 12 && body.length != 16) {
       return 0L;
     }
     int tag16 = reader.u16();
     int type16 = reader.u16();
-    if (type16 == 14652 && tag16 > 0) {
+    if (body.length == 12 && type16 == 14652 && tag16 > 0) {
       long count = reader.u32();
       if (count <= 0L || count > 1000L) {
         return 0L;
@@ -1331,10 +1398,7 @@ public final class P12EconomyService {
       long stake32 = reader.u32();
       return stake32 > 0L && stake32 <= MAX_BET_STAKE ? stake32 : 0L;
     }
-    if (body.length == 16) {
-      long stake64 = reader.u64();
-      return stake64 > 0L && stake64 <= MAX_BET_STAKE ? stake64 : 0L;
-    }
-    return 0L;
+    long stake64 = reader.u64();
+    return stake64 > 0L && stake64 <= MAX_BET_STAKE ? stake64 : 0L;
   }
 }
