@@ -73,6 +73,9 @@ final class QuestRequests {
     // A notification failure cannot undo a committed reward or be announced as rejection.
     QuestSync.afterCommit(quest, "accept reward", () -> messages.publishReward(session, result));
     QuestSync.afterCommit(quest, "accept state", () -> publishAcceptedQuest(session, owner, quest, result));
+    QuestSync.afterCommit(quest, "accept cinematic cue", () ->
+        org.jfzr.world.quest.QuestCinematicDispatcher.shared().dispatchAccepted(
+            context, session, owner, quest, result.changed()));
   }
 
   private void publishAcceptedQuest(
@@ -239,7 +242,7 @@ final class QuestRequests {
     }
     deliverCompletion(session, quest, outcome, false);
     QuestSync.afterCommit(quest, "local cinematic cue", () ->
-        org.jfzr.world.quest.QuestCinematicRecording.completed(
+        org.jfzr.world.quest.QuestCinematicDispatcher.shared().dispatchCompleted(
             context, session, character, quest, outcome.freshCompletionReceipt()));
     log.info("[quest] submitted character={} quest={}", character.id(), quest);
   }
