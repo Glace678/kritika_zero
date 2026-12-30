@@ -7,9 +7,11 @@
 package org.jfzr.session;
 
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.net.aoi.VillageMotionFields;
 import org.jfzr.protocol.RoleBusinessFrames;
 
 final class SessionVillagePose {
+  static final float MAX_SCENE_COORD = (float) VillageMotionFields.DEFAULT_MAX_WORLD_COORD;
   private volatile int playerSerial;
   private volatile float[] scenePosition;
   private volatile float[] sceneDirection;
@@ -112,17 +114,19 @@ final class SessionVillagePose {
   private static float[] sceneVector(float[] components) {
     if (components == null) {
       return null;
-    } else if (components.length != 3) {
-      throw new IllegalArgumentException("Scene vector requires three coordinates");
-    } else {
-      for (float component : components) {
-        if (!Float.isFinite(component)) {
-          throw new IllegalArgumentException("Nonfinite scene coordinate");
-        }
-      }
-
-      return (float[]) components.clone();
     }
+    if (components.length != 3) {
+      throw new IllegalArgumentException("Scene vector requires three coordinates");
+    }
+    for (float component : components) {
+      if (!Float.isFinite(component)) {
+        throw new IllegalArgumentException("Nonfinite scene coordinate");
+      }
+      if (Math.abs(component) > MAX_SCENE_COORD) {
+        throw new IllegalArgumentException("Scene coordinate out of world bounds");
+      }
+    }
+    return components.clone();
   }
 
   int playerSerial() {

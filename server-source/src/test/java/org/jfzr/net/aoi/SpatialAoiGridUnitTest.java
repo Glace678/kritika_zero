@@ -135,6 +135,10 @@ public final class SpatialAoiGridUnitTest {
     require(rawGrid.nearby("a").size() == 1, "raw grid should recall nearby peer");
     rawGrid.put("b", "Town", "Square", Double.NaN, 0.0);
     require(rawGrid.nearby("a").isEmpty(), "NaN coordinate must remove peer from grid");
+    rawGrid.put("b", "Town", "Square", 10.0, 0.0);
+    require(rawGrid.nearby("a").size() == 1, "raw grid should re-admit valid peer");
+    rawGrid.put("b", "Town", "Square", 2e7, 0.0);
+    require(rawGrid.nearby("a").isEmpty(), "raw grid coordinate exceeding 1e7 must remove peer");
 
     var manager = new SessionManager();
     var scenes = new SpatialAoiGrid.Scenes();
@@ -145,10 +149,23 @@ public final class SpatialAoiGridUnitTest {
       scenes.update(peer);
       require(scenes.candidates(viewer, manager).size() == 1, "initial peer should be present");
 
-      peer.scenePosition(new float[] {2e8f, 0f, 0f});
-      scenes.update(peer);
+      boolean rejectedExtreme = false;
+      try {
+        peer.scenePosition(new float[] {2e8f, 0f, 0f});
+      } catch (IllegalArgumentException expected) {
+        rejectedExtreme = true;
+      }
+      require(rejectedExtreme, "SessionVillagePose must reject coordinate exceeding maxWorldCoord");
       require(
-          scenes.candidates(viewer, manager).isEmpty(),
+          scenes.candidates(viewer, manager).size() == 1,
+          "rejected extreme coordinate must not evict peer from grid");
+
+      var fineScenes = new SpatialAoiGrid.Scenes(1e-3);
+      fineScenes.update(viewer);
+      peer.scenePosition(new float[] {20_000f, 0f, 0f});
+      fineScenes.update(peer);
+      require(
+          fineScenes.candidates(viewer, manager).isEmpty(),
           "coordinate exceeding 1e7 metres must remove peer from grid");
 
       peer.scenePosition(new float[] {100f, 0f, 0f});
