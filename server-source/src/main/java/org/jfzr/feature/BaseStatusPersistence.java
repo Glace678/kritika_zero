@@ -10,12 +10,16 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 
 final class BaseStatusPersistence {
   static final String STATUS_SOURCE = "P12_BASE_STATUS";
+  private static final String UNEXPIRED_CLAUSE =
+      " AND (COALESCE(expire_time, '') = '' OR julianday(expire_time) > julianday('now'))";
 
   private BaseStatusPersistence() {}
 
@@ -26,7 +30,7 @@ final class BaseStatusPersistence {
       int overrideCount,
       long blockExpirationMs) {}
 
-  private record StackRow(long id, int stackCount) {}
+  private record StackRow(long id, int stackCount, int tab, int slotIndex) {}
 
   static void requireStockTables(Connection conn) throws SQLException {
     boolean ok =
@@ -86,13 +90,18 @@ final class BaseStatusPersistence {
       Connection conn, int characterId, long targetInstanceId, int stoneTab, int stoneSlot)
       throws SQLException {
     boolean hasTab = StockLedgerRows.hasColumn(conn, "character_inventory", "tab");
-    String sql =
-        hasTab
-            ? "SELECT id, item_id FROM character_inventory "
-                + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0 LIMIT 2"
-            : "SELECT id, item_id FROM character_inventory "
-                + "WHERE character_id = ? AND slot_index = ? AND equipped = 0 LIMIT 2";
-    try (PreparedStatement query = conn.prepareStatement(sql)) {
+    boolean hasExpire = StockLedgerRows.hasColumn(conn, "character_inventory", "expire_time");
+    StringBuilder sql =
+        new StringBuilder("SELECT id, item_id FROM character_inventory WHERE character_id = ? ");
+    if (hasTab) {
+      sql.append("AND tab = ? ");
+    }
+    sql.append("AND slot_index = ? AND slot_index >= 0 AND equipped = 0 AND stack_count > 0");
+    if (hasExpire) {
+      sql.append(UNEXPIRED_CLAUSE);
+    }
+    sql.append(" LIMIT 2");
+    try (PreparedStatement query = conn.prepareStatement(sql.toString())) {
       query.setInt(1, characterId);
       if (hasTab) {
         query.setInt(2, stoneTab);
@@ -122,7 +131,7 @@ final class BaseStatusPersistence {
     return true;
   }
 
-  static void consumeStoneAtSlot(
+  static List<P12StockSaveBridge.InventorySlotSync> consumeStoneAtSlot(
       Connection conn,
       int characterId,
       long targetInstanceId,
@@ -131,14 +140,23 @@ final class BaseStatusPersistence {
       String stoneItemId,
       int needed)
       throws SQLException {
+    if (needed <= 0) {
+      throw new BusinessRejectionException("Invalid override stone count");
+    }
     boolean hasTab = StockLedgerRows.hasColumn(conn, "character_inventory", "tab");
-    String sql =
-        hasTab
-            ? "SELECT id, stack_count FROM character_inventory "
-                + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND item_id = ? AND equipped = 0"
-            : "SELECT id, stack_count FROM character_inventory "
-                + "WHERE character_id = ? AND slot_index = ? AND item_id = ? AND equipped = 0";
-    try (PreparedStatement query = conn.prepareStatement(sql)) {
+    boolean hasExpire = StockLedgerRows.hasColumn(conn, "character_inventory", "expire_time");
+    StringBuilder sql =
+        new StringBuilder(
+            hasTab
+                ? "SELECT id, stack_count, tab, slot_index FROM character_inventory WHERE character_id = ? AND tab = ? "
+                : "SELECT id, stack_count, 0, slot_index FROM character_inventory WHERE character_id = ? ");
+    sql.append(
+        "AND slot_index = ? AND slot_index >= 0 AND item_id = ? AND equipped = 0 AND stack_count > 0");
+    if (hasExpire) {
+      sql.append(UNEXPIRED_CLAUSE);
+    }
+    sql.append(" LIMIT 2");
+    try (PreparedStatement query = conn.prepareStatement(sql.toString())) {
       query.setInt(1, characterId);
       int idx = 2;
       if (hasTab) {
@@ -152,52 +170,69 @@ final class BaseStatusPersistence {
         }
         long rowId = rows.getLong(1);
         int stack = rows.getInt(2);
-        if (rowId == targetInstanceId || stack < needed) {
+        int resolvedTab = rows.getInt(3);
+        int resolvedSlot = rows.getInt(4);
+        if (rows.next() || rowId == targetInstanceId || stack < needed) {
           throw new BusinessRejectionException("Insufficient override stone stack");
         }
-        deductInventoryStack(conn, characterId, rowId, stack, needed);
+        deductInventoryStack(conn, characterId, rowId, stack, needed, hasExpire);
+        return List.of(new P12StockSaveBridge.InventorySlotSync(resolvedTab, resolvedSlot, 0));
       }
     }
   }
 
-  static void consumeMaterialById(
+  static List<P12StockSaveBridge.InventorySlotSync> consumeMaterialById(
       Connection conn, int characterId, long excludeInstanceId, String itemId, int needed)
       throws SQLException {
     if (needed <= 0) {
-      return;
+      return List.of();
     }
     if (itemId == null || itemId.isBlank()) {
       throw new BusinessRejectionException("Missing configured material item ID");
     }
-    List<StackRow> stacks = loadMaterialStacks(conn, characterId, excludeInstanceId, itemId);
+    boolean hasExpire = StockLedgerRows.hasColumn(conn, "character_inventory", "expire_time");
+    List<StackRow> stacks = loadMaterialStacks(conn, characterId, excludeInstanceId, itemId, hasExpire);
+    Set<P12StockSaveBridge.InventorySlotSync> synced = new LinkedHashSet<>();
     int remaining = needed;
     for (StackRow stack : stacks) {
       if (remaining <= 0) {
         break;
       }
       int take = Math.min(remaining, stack.stackCount());
-      deductInventoryStack(conn, characterId, stack.id(), stack.stackCount(), take);
+      deductInventoryStack(conn, characterId, stack.id(), stack.stackCount(), take, hasExpire);
+      synced.add(new P12StockSaveBridge.InventorySlotSync(stack.tab(), stack.slotIndex(), 0));
       remaining -= take;
     }
     if (remaining > 0) {
       throw new BusinessRejectionException("Insufficient material: " + itemId);
     }
+    return List.copyOf(synced);
   }
 
   private static List<StackRow> loadMaterialStacks(
-      Connection conn, int characterId, long excludeInstanceId, String itemId) throws SQLException {
-    String sql =
-        "SELECT id, stack_count FROM character_inventory "
-            + "WHERE character_id = ? AND item_id = ? AND equipped = 0 AND stack_count > 0 AND id <> ? "
-            + "ORDER BY id ASC";
+      Connection conn, int characterId, long excludeInstanceId, String itemId, boolean hasExpire)
+      throws SQLException {
+    boolean hasTab = StockLedgerRows.hasColumn(conn, "character_inventory", "tab");
+    StringBuilder sql =
+        new StringBuilder(
+            hasTab
+                ? "SELECT id, stack_count, tab, slot_index FROM character_inventory "
+                : "SELECT id, stack_count, 0, slot_index FROM character_inventory ");
+    sql.append(
+        "WHERE character_id = ? AND item_id = ? AND equipped = 0 "
+            + "AND stack_count > 0 AND slot_index >= 0 AND id <> ?");
+    if (hasExpire) {
+      sql.append(UNEXPIRED_CLAUSE);
+    }
+    sql.append(" ORDER BY id ASC");
     List<StackRow> stacks = new ArrayList<>();
-    try (PreparedStatement query = conn.prepareStatement(sql)) {
+    try (PreparedStatement query = conn.prepareStatement(sql.toString())) {
       query.setInt(1, characterId);
       query.setString(2, itemId);
       query.setLong(3, excludeInstanceId);
       try (ResultSet rows = query.executeQuery()) {
         while (rows.next()) {
-          stacks.add(new StackRow(rows.getLong(1), rows.getInt(2)));
+          stacks.add(new StackRow(rows.getLong(1), rows.getInt(2), rows.getInt(3), rows.getInt(4)));
         }
       }
     }
@@ -205,11 +240,17 @@ final class BaseStatusPersistence {
   }
 
   private static void deductInventoryStack(
-      Connection conn, int characterId, long rowId, int currentStack, int take) throws SQLException {
-    String updateSql =
-        "UPDATE character_inventory SET stack_count = stack_count - ? "
-            + "WHERE id = ? AND character_id = ? AND stack_count >= ?";
-    try (PreparedStatement update = conn.prepareStatement(updateSql)) {
+      Connection conn, int characterId, long rowId, int currentStack, int take, boolean hasExpire)
+      throws SQLException {
+    StringBuilder updateSql =
+        new StringBuilder(
+            "UPDATE character_inventory SET stack_count = stack_count - ? "
+                + "WHERE id = ? AND character_id = ? AND equipped = 0 "
+                + "AND slot_index >= 0 AND stack_count > 0 AND stack_count >= ?");
+    if (hasExpire) {
+      updateSql.append(UNEXPIRED_CLAUSE);
+    }
+    try (PreparedStatement update = conn.prepareStatement(updateSql.toString())) {
       update.setInt(1, take);
       update.setLong(2, rowId);
       update.setInt(3, characterId);
@@ -219,9 +260,15 @@ final class BaseStatusPersistence {
       }
     }
     if (currentStack == take) {
-      String deleteSql =
-          "DELETE FROM character_inventory WHERE id = ? AND character_id = ? AND stack_count = 0";
-      try (PreparedStatement delete = conn.prepareStatement(deleteSql)) {
+      StringBuilder deleteSql =
+          new StringBuilder(
+              "DELETE FROM character_inventory "
+                  + "WHERE id = ? AND character_id = ? AND equipped = 0 "
+                  + "AND slot_index >= 0 AND stack_count = 0");
+      if (hasExpire) {
+        deleteSql.append(UNEXPIRED_CLAUSE);
+      }
+      try (PreparedStatement delete = conn.prepareStatement(deleteSql.toString())) {
         delete.setLong(1, rowId);
         delete.setInt(2, characterId);
         delete.executeUpdate();
