@@ -47,6 +47,7 @@ public final class ContractLifecycleRegression {
     assertCrossKindRejected(db, now + 2000);
     assertActiveRenewalNeverShortens(db, now + 3000);
     assertEmptyPacketRejected(db, now + 4000);
+    verifyRenewalAndExpiryGuard(db, now);
     System.out.println("Contract lifecycle: remove, late expiry, replay, renewal and owner isolation PASS");
   }
 
@@ -123,6 +124,88 @@ public final class ContractLifecycleRegression {
             && status.equals(rows.getString(2))
             && rows.getLong(3) == expiresAt
             && rows.getLong(4) == updatedAt, "stored row " + contractId);
+      }
+    }
+  }
+
+  private static void verifyRenewalAndExpiryGuard(Database db, long now) throws Exception {
+    String extId = "contract_skill_instrument";
+    long firstExp = ContractStore.extend(db, OWNER, extId, "SKILL_INSTRUMENT", 1000L, now);
+    require(firstExp == now + 1000L, "initial extend sets now + duration");
+    long stackedExp = ContractStore.extend(db, OWNER, extId, "SKILL_INSTRUMENT", 300L, now + 100L);
+    require(stackedExp == now + 1300L, "active extend stacks remaining duration");
+    long recalcExp = ContractStore.extend(db, OWNER, extId, "SKILL_INSTRUMENT", 400L, now + 1500L);
+    require(recalcExp == now + 1900L, "expired extend recalculates from nowEpoch");
+
+    // Premature expiry notifications must be rejected without mutating status or updated_at.
+    var earlyContract = ContractAndLuckyService.handleContractOp(
+        db, OWNER, OP_CONTRACT_EXPIRED, extId, now + 1600L);
+    require(!earlyContract.accepted() && "not_expired".equals(earlyContract.reason()),
+        "early OP_CONTRACT_EXPIRED rejected");
+    var earlyItem = ContractAndLuckyService.handleContractOp(
+        db, OWNER, OP_ITEM_PERIOD_EXPIRED, extId, now + 1601L);
+    require(!earlyItem.accepted()
+            && ("not_expired".equals(earlyItem.reason()) || "kind_mismatch".equals(earlyItem.reason())),
+        "early OP_ITEM_PERIOD_EXPIRED rejected");
+    assertStoredRow(db, extId, "ACTIVE", now + 1500L, now + 1900L);
+
+    // Seed linked cashshop entitlement & quota and verify same-tx revocation on valid expiry.
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS p12_cashshop_entitlement("
+          + "character_id INTEGER NOT NULL, product_key TEXT NOT NULL, quantity INTEGER NOT NULL,"
+          + " expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,"
+          + " PRIMARY KEY(character_id, product_key))");
+      st.execute("CREATE TABLE IF NOT EXISTS p12_cashshop_quota("
+          + "character_id INTEGER NOT NULL, quota_key TEXT NOT NULL, used_count INTEGER NOT NULL,"
+          + " max_count INTEGER NOT NULL, last_purchased_at INTEGER NOT NULL,"
+          + " expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,"
+          + " PRIMARY KEY(character_id, quota_key))");
+      long futureMs = (now + 2500L) * 1000L;
+      st.execute("INSERT OR REPLACE INTO p12_cashshop_entitlement VALUES("
+          + OWNER + ",'" + extId + "',1," + futureMs + "," + futureMs + ")");
+      st.execute("INSERT OR REPLACE INTO p12_cashshop_quota VALUES("
+          + OWNER + ",'" + extId + "',1,0," + futureMs + "," + futureMs + "," + futureMs + ")");
+    }
+    var expiredOk = ContractAndLuckyService.handleContractOp(
+        db, OWNER, OP_CONTRACT_EXPIRED, extId, now + 1900L);
+    require(expiredOk.accepted() && "EXPIRED".equals(expiredOk.fields().get("Status")),
+        "valid expiry accepted at expires_at");
+    assertStoredRow(db, extId, "EXPIRED", now + 1900L, now + 1900L);
+    long expectedMs = (now + 1900L) * 1000L;
+    try (var conn = db.open()) {
+      try (var q = conn.prepareStatement(
+          "SELECT expires_at FROM p12_cashshop_entitlement WHERE character_id=? AND product_key=?")) {
+        q.setLong(1, OWNER);
+        q.setString(2, extId);
+        try (var rs = q.executeQuery()) {
+          require(rs.next() && rs.getLong(1) == expectedMs, "entitlement revoked on expiry");
+        }
+      }
+      try (var q = conn.prepareStatement(
+          "SELECT expires_at FROM p12_cashshop_quota WHERE character_id=? AND quota_key=?")) {
+        q.setLong(1, OWNER);
+        q.setString(2, extId);
+        try (var rs = q.executeQuery()) {
+          require(rs.next() && rs.getLong(1) == expectedMs, "quota revoked on expiry");
+        }
+      }
+    }
+  }
+
+  private static void assertStoredRow(
+      Database db, String contractId, String status, long updatedAt, long expiresAt)
+      throws Exception {
+    try (var conn = db.open();
+         var query = conn.prepareStatement(
+             "SELECT status,updated_at,expires_at FROM e2_contracts WHERE character_id=? AND contract_id=?")) {
+      query.setLong(1, OWNER);
+      query.setString(2, contractId);
+      try (var rows = query.executeQuery()) {
+        require(rows.next()
+            && status.equals(rows.getString(1))
+            && rows.getLong(2) == updatedAt
+            && rows.getLong(3) == expiresAt,
+            "stored row " + contractId + " " + status);
       }
     }
   }

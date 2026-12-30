@@ -7,7 +7,10 @@ package org.jfzr.feature;
 
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_BUY_CUSTOM;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_VIP_BOOST;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_VIP_STEP_UP;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -30,6 +33,14 @@ final class P12EntitlementCatalogGuard {
   record BuyerIdentity(
       long accountId, int classId, boolean hasClassColumn, int level, boolean hasLevelColumn) {}
 
+  record DirectPurchaseSpec(
+      long oidProduct,
+      String contractId,
+      String contractKind,
+      int durationDays,
+      int targetVipStep,
+      boolean nobleMembership) {}
+
   record CatalogOffer(
       EntitlementOffer base,
       String category,
@@ -45,10 +56,70 @@ final class P12EntitlementCatalogGuard {
       int accountMaxQuantity,
       int purchaseInterval,
       boolean hasSoldCount,
-      boolean hasLimitProductCount) {}
+      boolean hasLimitProductCount,
+      boolean directPurchase,
+      long oidProduct) {
+    CatalogOffer(
+        EntitlementOffer base, String category, int usableClass, int isBuyableVip,
+        String salePeriodStart, String salePeriodEnd, String limitWeek, String limitTime,
+        int purchaseLimit, int accountMaxQuantity, int purchaseInterval,
+        boolean hasSoldCount, boolean hasLimitProductCount) {
+      this(base, category, usableClass, isBuyableVip, salePeriodStart, salePeriodEnd,
+          limitWeek, limitTime, purchaseLimit, accountMaxQuantity, purchaseInterval,
+          hasSoldCount, hasLimitProductCount, false, 0L);
+    }
+  }
+
+  static boolean isDirectPurchaseRequest(int opcode, long oidProduct) {
+    return opcode == OP_CASHSHOP_CONTRACT_EXTEND
+        || opcode == OP_CASHSHOP_VIP_STEP_UP
+        || (opcode == OP_CASHSHOP_VIP_BOOST && oidProduct > 0L);
+  }
+
+  static DirectPurchaseSpec directSpecFor(int opcode, long oidProduct) {
+    if (oidProduct <= 0L || oidProduct > Integer.MAX_VALUE) {
+      return null;
+    }
+    if (opcode == OP_CASHSHOP_CONTRACT_EXTEND) {
+      return switch ((int) oidProduct) {
+        case 104100211 -> new DirectPurchaseSpec(oidProduct, "contract_skill_instrument", "SKILL_INSTRUMENT", 3, 0, false);
+        case 104100212 -> new DirectPurchaseSpec(oidProduct, "contract_skill_instrument", "SKILL_INSTRUMENT", 7, 0, false);
+        case 104100213 -> new DirectPurchaseSpec(oidProduct, "contract_skill_instrument", "SKILL_INSTRUMENT", 14, 0, false);
+        case 105000023 -> new DirectPurchaseSpec(oidProduct, "contract_noble_membership", "NOBLE_MEMBERSHIP", 30, 0, true);
+        case 105000024 -> new DirectPurchaseSpec(oidProduct, "contract_noble_membership", "NOBLE_MEMBERSHIP", 180, 0, true);
+        case 105000025 -> new DirectPurchaseSpec(oidProduct, "contract_noble_membership", "NOBLE_MEMBERSHIP", 365, 0, true);
+        default -> null;
+      };
+    }
+    if (opcode == OP_CASHSHOP_VIP_STEP_UP) {
+      return switch ((int) oidProduct) {
+        case 104100501 -> new DirectPurchaseSpec(oidProduct, "", "", 0, 2, false);
+        case 104100502 -> new DirectPurchaseSpec(oidProduct, "", "", 0, 3, false);
+        case 104100503 -> new DirectPurchaseSpec(oidProduct, "", "", 0, 4, false);
+        case 104100504 -> new DirectPurchaseSpec(oidProduct, "", "", 0, 5, false);
+        case 121002688 -> new DirectPurchaseSpec(oidProduct, "", "", 0, 6, false);
+        default -> null;
+      };
+    }
+    if (opcode == OP_CASHSHOP_VIP_BOOST) {
+      return switch ((int) oidProduct) {
+        case 104100401 -> new DirectPurchaseSpec(oidProduct, "", "", 3, 0, false);
+        case 104100402 -> new DirectPurchaseSpec(oidProduct, "", "", 7, 0, false);
+        case 104100403 -> new DirectPurchaseSpec(oidProduct, "", "", 14, 0, false);
+        default -> null;
+      };
+    }
+    return null;
+  }
 
   static CatalogOffer lookupEntitlementOffer(
       Connection connection, int opcode, long oidProduct) throws SQLException {
+    if (isDirectPurchaseRequest(opcode, oidProduct)) {
+      return lookupDirectPurchaseOffer(connection, opcode, oidProduct);
+    }
+    if (!TradeModels.tableExists(connection, "cash_product")) {
+      return null;
+    }
     Set<String> cols = loadColumns(connection, "cash_product");
     boolean byOid =
         oidProduct > 0L
@@ -218,17 +289,101 @@ final class P12EntitlementCatalogGuard {
     if (!offer.hasSoldCount()) {
       return;
     }
+    String table = offer.directPurchase() ? "direct_purchase_product" : "cash_product";
+    String keyCol = offer.directPurchase() ? "oid_product" : "product_id";
     String sql =
         offer.hasLimitProductCount()
-            ? "UPDATE cash_product SET sold_count = sold_count + 1 WHERE product_id = ?"
+            ? "UPDATE " + table + " SET sold_count = sold_count + 1 WHERE " + keyCol + " = ?"
                 + " AND (limit_product_count <= 0 OR sold_count < limit_product_count)"
-            : "UPDATE cash_product SET sold_count = sold_count + 1 WHERE product_id = ?";
+            : "UPDATE " + table + " SET sold_count = sold_count + 1 WHERE " + keyCol + " = ?";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setString(1, offer.base().productId());
+      if (offer.directPurchase()) {
+        stmt.setLong(1, offer.oidProduct());
+      } else {
+        stmt.setString(1, offer.base().productId());
+      }
       if (stmt.executeUpdate() != 1) {
         throw new BusinessRejectionException("Product sold out");
       }
     }
+  }
+
+  private static CatalogOffer lookupDirectPurchaseOffer(
+      Connection connection, int opcode, long oidProduct) throws SQLException {
+    if (oidProduct <= 0L
+        || directSpecFor(opcode, oidProduct) == null
+        || !TradeModels.tableExists(connection, "direct_purchase_product")) {
+      return null;
+    }
+    Set<String> cols = loadColumns(connection, "direct_purchase_product");
+    String enabledClause = cols.contains("enabled") ? " AND enabled = 1" : "";
+    String sql =
+        "SELECT product_id, price, COALESCE(discount_price, 0), "
+            + colOrDefault(cols, "is_cash_usable", "1") + ", "
+            + colOrDefault(cols, "is_gold_usable", "0") + ", "
+            + colOrDefault(cols, "usable_class", "0") + ", "
+            + colOrDefault(cols, "is_buyable_vip", "0") + ", "
+            + colOrDefault(cols, "limit_week", "''") + ", "
+            + colOrDefault(cols, "limit_time", "''") + ", "
+            + colOrDefault(cols, "account_max_quantity", "0") + ", "
+            + colOrDefault(cols, "purchase_interval", "0")
+            + " FROM direct_purchase_product WHERE oid_product = ?" + enabledClause + " LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, oidProduct);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (rows.next()) {
+          return parseDirectOfferRow(
+              rows, oidProduct, cols.contains("sold_count"), cols.contains("limit_product_count"));
+        }
+      }
+    }
+    if (opcode == OP_CASHSHOP_VIP_BOOST && TradeModels.tableExists(connection, "direct_purchase_relation")) {
+      return lookupDirectRelationOffer(connection, oidProduct, cols, enabledClause);
+    }
+    return null;
+  }
+
+  private static CatalogOffer lookupDirectRelationOffer(
+      Connection connection, long oidProduct, Set<String> parentCols, String enabledClause)
+      throws SQLException {
+    String sql =
+        "SELECT r.product_id, r.price, COALESCE(r.discount_price, 0), "
+            + colOrDefault(parentCols, "is_cash_usable", "1").replace("is_cash_usable", "p.is_cash_usable") + ", "
+            + colOrDefault(parentCols, "is_gold_usable", "0").replace("is_gold_usable", "p.is_gold_usable") + ", "
+            + colOrDefault(parentCols, "usable_class", "0").replace("usable_class", "p.usable_class") + ", "
+            + colOrDefault(parentCols, "is_buyable_vip", "0").replace("is_buyable_vip", "p.is_buyable_vip") + ", "
+            + colOrDefault(parentCols, "limit_week", "''").replace("limit_week", "p.limit_week") + ", "
+            + colOrDefault(parentCols, "limit_time", "''").replace("limit_time", "p.limit_time") + ", "
+            + colOrDefault(parentCols, "account_max_quantity", "0").replace("account_max_quantity", "p.account_max_quantity") + ", "
+            + colOrDefault(parentCols, "purchase_interval", "0").replace("purchase_interval", "p.purchase_interval")
+            + " FROM direct_purchase_relation r JOIN direct_purchase_product p ON p.oid_product = r.parent_oid_product"
+            + " WHERE r.oid_product = ?" + enabledClause.replace("enabled", "p.enabled") + " LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, oidProduct);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() ? parseDirectOfferRow(rows, oidProduct, false, false) : null;
+      }
+    }
+  }
+
+  private static CatalogOffer parseDirectOfferRow(
+      ResultSet rows, long oidProduct, boolean hasSoldCount, boolean hasLimitCount) throws SQLException {
+    String rawId = rows.getString(1);
+    String productId = (rawId == null || rawId.isBlank() || "#direct#".equals(rawId))
+        ? "direct_" + oidProduct : rawId;
+    long basePrice = rows.getLong(2);
+    long discount = rows.getLong(3);
+    long effective = discount > 0L && discount <= basePrice ? discount : basePrice;
+    boolean cashUsable = rows.getInt(4) == 1;
+    boolean goldUsable = rows.getInt(5) == 1;
+    if (effective <= 0L || (!cashUsable && !goldUsable)) {
+      return null;
+    }
+    EntitlementOffer base = new EntitlementOffer(productId, effective, cashUsable);
+    return new CatalogOffer(
+        base, "DIRECT_PURCHASE", rows.getInt(6), rows.getInt(7), "", "",
+        rows.getString(8), rows.getString(9), 0, rows.getInt(10), rows.getInt(11),
+        hasSoldCount, hasLimitCount, true, oidProduct);
   }
 
   private static String buildOfferQuery(Set<String> cols, boolean byOid) {
@@ -394,7 +549,7 @@ final class P12EntitlementCatalogGuard {
         && CashShopCatalogPolicy.withinLimitTime(limitTime, now.toLocalTime());
   }
 
-  private static Set<String> loadColumns(Connection connection, String tableName) throws SQLException {
+  static Set<String> loadColumns(Connection connection, String tableName) throws SQLException {
     Set<String> cols = new HashSet<>();
     try (PreparedStatement stmt = connection.prepareStatement("PRAGMA table_info(" + tableName + ")");
         ResultSet rows = stmt.executeQuery()) {

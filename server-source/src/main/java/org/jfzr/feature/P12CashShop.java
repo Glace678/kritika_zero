@@ -5,10 +5,22 @@
 
 package org.jfzr.feature;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
@@ -24,6 +36,7 @@ import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_BUY_CUSTOM;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_CHARGE_CASH;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_CHECK_CONSTRAINT;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_EXPAND_AVATAR_QS;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_EXPAND_SOUL;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_HOT_LIST;
@@ -34,6 +47,7 @@ import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_PLANT_SLOT;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_USE_COUPON;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_VIP_BOOST;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_VIP_STEP_UP;
 
 final class P12CashShop {
   private static final Logger log = LoggerFactory.getLogger(P12CashShop.class);
@@ -41,7 +55,10 @@ final class P12CashShop {
 
   private P12CashShop() {}
 
-  private static final long THIRTY_DAYS_MS = 30L * 86400_000L;
+  private static final long DAY_MS = 86_400_000L;
+  private static final long THIRTY_DAYS_MS = 30L * DAY_MS;
+  private static final DateTimeFormatter VIP_EXPIRE_FMT =
+      DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
   private static final P12EntitlementTransactions.QuotaRule PLAYER_SLOT_QUOTA =
       new P12EntitlementTransactions.QuotaRule("premium_player_slot", 8, false);
   private static final P12EntitlementTransactions.QuotaRule BANK_EXPAND_QUOTA =
@@ -311,8 +328,14 @@ final class P12CashShop {
       return purchaseSimpleQuotaEntitlement(
           stateDao, characterId, opcode, 0L, null, 0, MULTI_PET_QUOTA, overrides);
     }
+    if (opcode == OP_CASHSHOP_CONTRACT_EXTEND) {
+      return purchaseContractExtend(stateDao, characterId, packet, overrides);
+    }
+    if (opcode == OP_CASHSHOP_VIP_STEP_UP) {
+      return purchaseVipStepUp(stateDao, characterId, packet, overrides);
+    }
     if (opcode == OP_CASHSHOP_VIP_BOOST) {
-      return purchaseVipBoost(stateDao, characterId, overrides);
+      return purchaseVipBoost(stateDao, characterId, packet, overrides);
     }
     if (opcode == OP_CASHSHOP_PERIOD_PKG) {
       long expiresAt = System.currentTimeMillis() + THIRTY_DAYS_MS;
@@ -322,20 +345,183 @@ final class P12CashShop {
     return false;
   }
 
+  private static boolean purchaseContractExtend(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    long oidProduct = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
+    var spec = P12EntitlementCatalogGuard.directSpecFor(OP_CASHSHOP_CONTRACT_EXTEND, oidProduct);
+    if (spec == null) {
+      overrides.put("Result", 1);
+      return true;
+    }
+    long durationSec = spec.durationDays() * 86_400L;
+    long durationMs = spec.durationDays() * DAY_MS;
+    P12EntitlementTransactions.EntitlementPurchase purchased =
+        P12EntitlementTransactions.purchaseDurationEntitlementAtomic(
+            stateDao,
+            characterId,
+            OP_CASHSHOP_CONTRACT_EXTEND,
+            oidProduct,
+            spec.contractId(),
+            durationMs,
+            null,
+            (conn, accountId, effectiveExpiresAt) -> {
+              long nowSec = System.currentTimeMillis() / 1000L;
+              long contractExpSec = ContractStore.extendInTx(
+                  conn, characterId, spec.contractId(), spec.contractKind(), durationSec, nowSec);
+              if (contractExpSec <= 0L) {
+                throw new BusinessRejectionException("Contract extend failed");
+              }
+              if (spec.nobleMembership()) {
+                long vipExpMs = Math.max(effectiveExpiresAt, Math.multiplyExact(contractExpSec, 1000L));
+                syncAccountVipExpireInTx(conn, accountId, vipExpMs, false);
+              }
+            });
+    overrides.put("Result", purchased == null ? 1 : 0);
+    return true;
+  }
+
+  private static boolean purchaseVipStepUp(
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    long oidProduct = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
+    var spec = P12EntitlementCatalogGuard.directSpecFor(OP_CASHSHOP_VIP_STEP_UP, oidProduct);
+    if (spec == null) {
+      overrides.put("Result", 1);
+      return true;
+    }
+    P12EntitlementTransactions.EntitlementPurchase purchased =
+        P12EntitlementTransactions.purchaseDurationEntitlementAtomic(
+            stateDao,
+            characterId,
+            OP_CASHSHOP_VIP_STEP_UP,
+            oidProduct,
+            "vip_step_up:" + oidProduct,
+            0L,
+            null,
+            (conn, accountId, ignoredExp) -> upgradeVipStepInTx(conn, accountId, spec.targetVipStep()));
+    overrides.put("Result", purchased == null ? 1 : 0);
+    return true;
+  }
+
   private static boolean purchaseVipBoost(
-      P12WaveStateDao stateDao, int characterId, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    long oidProduct = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
+    long durationMs = THIRTY_DAYS_MS;
+    if (oidProduct > 0L) {
+      var spec = P12EntitlementCatalogGuard.directSpecFor(OP_CASHSHOP_VIP_BOOST, oidProduct);
+      if (spec == null) {
+        overrides.put("Result", 1);
+        overrides.put("BoostExpiredTime", 0L);
+        return true;
+      }
+      durationMs = spec.durationDays() * DAY_MS;
+    }
     String key = "entitlement_" + Integer.toHexString(OP_CASHSHOP_VIP_BOOST);
     P12EntitlementTransactions.EntitlementPurchase purchased =
         P12EntitlementTransactions.purchaseDurationEntitlementAtomic(
-            stateDao, characterId, OP_CASHSHOP_VIP_BOOST, 0L, key, THIRTY_DAYS_MS, VIP_BOOST_QUOTA);
+            stateDao,
+            characterId,
+            OP_CASHSHOP_VIP_BOOST,
+            oidProduct,
+            key,
+            durationMs,
+            VIP_BOOST_QUOTA,
+            (conn, accountId, effectiveExpiresAt) ->
+                syncAccountVipExpireInTx(conn, accountId, effectiveExpiresAt, true));
     if (purchased == null) {
       overrides.put("Result", 1);
       overrides.put("BoostExpiredTime", 0L);
       return true;
     }
     overrides.put("Result", 0);
-    overrides.put("BoostExpiredTime", purchased.expiresAt());
+    overrides.put("BoostExpiredTime", toAppleDateTimeMicros(purchased.expiresAt()));
     return true;
+  }
+
+  private static void syncAccountVipExpireInTx(
+      Connection conn, long accountId, long expiresAtMs, boolean preferNobleTicket)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "account_vip")) {
+      return;
+    }
+    Set<String> cols = P12EntitlementCatalogGuard.loadColumns(conn, "account_vip");
+    String targetCol = null;
+    if (preferNobleTicket && cols.contains("noble_ticket_expire")) {
+      targetCol = "noble_ticket_expire";
+    } else if (cols.contains("membership_expire")) {
+      targetCol = "membership_expire";
+    }
+    if (targetCol == null) {
+      return;
+    }
+    LocalDateTime candidate = toServerLocalDateTime(expiresAtMs);
+    LocalDateTime existing = readAccountVipExpire(conn, accountId, targetCol);
+    if (existing != null && existing.isAfter(candidate)) {
+      candidate = existing;
+    }
+    String sql = "INSERT INTO account_vip(account_id, " + targetCol + ") VALUES(?, ?)"
+        + " ON CONFLICT(account_id) DO UPDATE SET " + targetCol + " = excluded." + targetCol;
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, accountId);
+      stmt.setString(2, candidate.format(VIP_EXPIRE_FMT));
+      stmt.executeUpdate();
+    }
+  }
+
+  private static LocalDateTime readAccountVipExpire(
+      Connection conn, long accountId, String column) throws SQLException {
+    String sql = "SELECT " + column + " FROM account_vip WHERE account_id = ?";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, accountId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        String raw = rows.getString(1);
+        if (raw == null || raw.isBlank()) {
+          return null;
+        }
+        try {
+          return FeaturePackets.parseExpire(raw);
+        } catch (DateTimeParseException invalid) {
+          return null;
+        }
+      }
+    }
+  }
+
+  private static void upgradeVipStepInTx(Connection conn, long accountId, int targetStep)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "account_vip")) {
+      throw new BusinessRejectionException("account_vip unavailable");
+    }
+    int currentStep = 1;
+    try (PreparedStatement stmt =
+        conn.prepareStatement("SELECT vip_step FROM account_vip WHERE account_id = ?")) {
+      stmt.setLong(1, accountId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (rows.next()) {
+          currentStep = rows.getInt(1);
+        }
+      }
+    }
+    if (currentStep != targetStep - 1) {
+      throw new BusinessRejectionException("Invalid VIP step-up transition");
+    }
+    String sql = "INSERT INTO account_vip(account_id, vip_step) VALUES(?, ?)"
+        + " ON CONFLICT(account_id) DO UPDATE SET vip_step = excluded.vip_step";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, accountId);
+      stmt.setInt(2, targetStep);
+      stmt.executeUpdate();
+    }
+  }
+
+  static long toAppleDateTimeMicros(long epochMillis) {
+    return ChronoUnit.MICROS.between(FeatureConfig.MEMBERSHIP_EPOCH, toServerLocalDateTime(epochMillis));
+  }
+
+  private static LocalDateTime toServerLocalDateTime(long epochMillis) {
+    return Instant.ofEpochMilli(epochMillis).atZone(DailyGrants.ZONE).toLocalDateTime();
   }
 
   private static boolean purchaseSimpleQuotaEntitlement(

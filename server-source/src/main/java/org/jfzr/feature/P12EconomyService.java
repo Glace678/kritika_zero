@@ -60,12 +60,14 @@ public final class P12EconomyService {
   public static final int OP_CASHSHOP_CHECK_BUYABLE = 0x0353;
   public static final int OP_CASHSHOP_EXPAND_SOUL = 0x05D2;
   public static final int OP_CASHSHOP_RENEW_INTRUSION = 0x2184;
+  public static final int OP_CASHSHOP_CONTRACT_EXTEND = 0x2263;
   public static final int OP_CASHSHOP_CHECK_CONSTRAINT = 0x279C;
   public static final int OP_CASHSHOP_VIP_BOOST = 0x4977;
   public static final int OP_CASHSHOP_HOT_LIST = 0x535C;
   public static final int OP_CASHSHOP_BANK_EXPAND = 0x7E88;
   public static final int OP_CASHSHOP_CHARGE_CASH = 0x890F;
   public static final int OP_CASHSHOP_MAIN_HOT_LIST = 0x8A49;
+  public static final int OP_CASHSHOP_VIP_STEP_UP = 0xA2CB;
   public static final int OP_CASHSHOP_BOOKMARK_FONT = 0xA99D;
   public static final int OP_CASHSHOP_PLANT_SLOT = 0xC6C4;
   public static final int OP_CASHSHOP_MULTI_PET = 0xC6D4;
