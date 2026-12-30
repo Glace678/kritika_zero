@@ -803,16 +803,33 @@ public final class PhaseCCombatAiRegression {
           new PacketWriter().u32(700).bytes(RoleListBuilder.wstr("B_Shield")).u16(1).toByteArray()),
           buffs, (op, b) -> emitted.add(new Packet(op, b)));
       check(buffs.activeBuffs(700, 30L).get(0).stacks() == 1, "DetachById reduced stack");
-      P12CombatReports.handle(s, new Packet(P12CombatReports.OP_ADD_FLOOR,
-          new PacketWriter().u32(700).u32(55).bytes(RoleListBuilder.wstr("Floor_Fire")).f32(10.0F).toByteArray()),
+      PacketWriter addFloor = new PacketWriter()
+          .u16(12769).u16(54659) // Key struct_hdr
+          .u32(700).u32(55) // Creator, Serial
+          .u16(54126).u16(28574) // Floor struct_hdr
+          .bytes(RoleListBuilder.wstr("Floor_Fire"))
+          .u32(0) // InfoHash
+          .u16(29266).u16(14652).u32(0) // FloorPoints empty array
+          .f32(0.0F).f32(10.0F) // HeightRange
+          .f32(10.0F).f32(20.0F) // Center
+          .f32(5.0F) // Radius
+          .u16(17938).u16(7199) // Effect struct_hdr
+          .f32(12.5F).f32(3.0F).f32(45.5F) // Position
+          .f32(0.0F).f32(1.0F).f32(0.0F) // Direction
+          .f32(1.0F).f32(1.0F).f32(1.0F) // Scale
+          .u8(0) // Following
+          .f32(10.0F); // Duration
+      P12CombatReports.handle(s, new Packet(P12CombatReports.OP_ADD_FLOOR, addFloor.toByteArray()),
           buffs, null);
       check(buffs.activeFloors(100L).size() == 1, "_AddBuffFloor added floor");
+      check(buffs.activeFloors(100L).get(0).posX() == 12.5F, "_AddBuffFloor stored real posX");
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_CHANGE_FLOOR,
-          new PacketWriter().u32(700).u32(55).f32(1).f32(2).f32(3).f32(0).f32(0).f32(1).toByteArray()),
+          new PacketWriter().u16(12769).u16(54659).u32(700).u32(55)
+              .f32(1).f32(2).f32(3).f32(0).f32(0).f32(1).toByteArray()),
           buffs, null);
       check(buffs.activeFloors(100L).get(0).posX() == 1.0F, "ChangeBuffFloorEffect updated pos");
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_REMOVE_FLOOR,
-          new PacketWriter().u32(700).u32(55).toByteArray()), buffs, null);
+          new PacketWriter().u16(12769).u16(54659).u32(700).u32(55).toByteArray()), buffs, null);
       check(buffs.activeFloors(100L).isEmpty(), "RemoveBuffFloor removed floor");
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_DEADLY_GAUGE,
           new PacketWriter().u32(700).u32(0).u32(999).toByteArray()), buffs, null);
@@ -823,6 +840,10 @@ public final class PhaseCCombatAiRegression {
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_HEAL,
           new PacketWriter().u32(700).u64(250).u8(1).toByteArray()), buffs, null);
       check(s.combatPlayerHp() == 750.0, "heal updated player HP");
+      P12CombatReports.handle(s, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+      check(!P12CombatReports.stateOf(s).dead, "alive LocalPlayerDead rejected");
+      check(buffs.activeBuffs(700, 100L).size() == 2, "alive LocalPlayerDead preserves buffs");
+      s.combatPlayerHp(0.0);
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
       check(P12CombatReports.stateOf(s).dead, "LocalPlayerDead marks dead");
       check(buffs.activeBuffs(700, 100L).size() == 1, "death detached non-global buffs only");
