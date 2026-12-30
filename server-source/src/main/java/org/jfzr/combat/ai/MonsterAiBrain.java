@@ -164,38 +164,39 @@ public final class MonsterAiBrain {
     if (isDead() || !Double.isFinite(newHp) || !Double.isFinite(newMaxHp) || newMaxHp <= 0.0) {
       return;
     }
+    long eventNowMs = clampEventTime(nowMs);
     this.maxHp = newMaxHp;
     this.hp = Math.clamp(newHp, 0.0, newMaxHp);
     if (this.hp <= 0.0) {
-      transition(State.DEAD, nowMs);
+      transition(State.DEAD, eventNowMs);
       return;
     }
-    checkBossEnrage(nowMs);
+    checkBossEnrage(eventNowMs);
   }
 
   public AiEvent applyDamage(double amount, long nowMs) {
     if (state == State.DEAD || !Double.isFinite(amount) || amount <= 0.0) {
       return null;
     }
+    long eventNowMs = clampEventTime(nowMs);
     hp = Math.max(0.0, hp - amount);
     if (hp <= 0.0) {
-      return transition(State.DEAD, nowMs);
+      return transition(State.DEAD, eventNowMs);
     }
-    long effectiveNowMs = Math.max(nowMs, Math.max(lastTickMs, stateEnteredMs));
-    AiEvent enrageEvent = checkBossEnrage(nowMs);
+    AiEvent enrageEvent = checkBossEnrage(eventNowMs);
     if (enrageEvent != null) {
-      lastDamagedMs = Math.max(lastDamagedMs, effectiveNowMs);
+      lastDamagedMs = Math.max(lastDamagedMs, eventNowMs);
       returningHome = false;
       return enrageEvent;
     }
     boolean passiveState = state == State.IDLE || state == State.PATROL;
-    if (passiveState && isInLeashCooldown(effectiveNowMs)) {
+    if (passiveState && isInLeashCooldown(eventNowMs)) {
       return null;
     }
-    lastDamagedMs = Math.max(lastDamagedMs, effectiveNowMs);
+    lastDamagedMs = Math.max(lastDamagedMs, eventNowMs);
     if (passiveState) {
       returningHome = false;
-      return transition(State.AGGRO, nowMs);
+      return transition(State.AGGRO, eventNowMs);
     }
     return null;
   }
@@ -204,12 +205,17 @@ public final class MonsterAiBrain {
     if (state == State.DEAD || !interruptWindow) {
       return null;
     }
+    long eventNowMs = clampEventTime(nowMs);
     interruptWindow = false;
     aoeTelegraph = false;
     counterWindow = true;
     currentSkillId = "";
     comboStep = 0;
-    return transition(State.RECOVER, nowMs);
+    return transition(State.RECOVER, eventNowMs);
+  }
+
+  private long clampEventTime(long nowMs) {
+    return Math.max(nowMs, Math.max(lastTickMs, stateEnteredMs));
   }
 
   public AiEvent tick(long nowMs, double targetX, double targetZ, boolean targetAlive) {
