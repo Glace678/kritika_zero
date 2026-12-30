@@ -10,9 +10,14 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Random;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -24,6 +29,8 @@ import org.jfzr.feature.P12EntitlementCatalogGuard.CatalogOffer;
 
 final class P12EntitlementTransactions {
   private static final long DAY_MS = 86_400_000L;
+  private static final int INTRUSION_SHELF_SLOTS = 6;
+  private static final int INTRUSION_CANDIDATE_POOL_LIMIT = 64;
   private static final Map<Database, Boolean> QUOTA_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
 
@@ -92,6 +99,16 @@ final class P12EntitlementTransactions {
                     + "expires_at INTEGER NOT NULL DEFAULT 0,"
                     + "updated_at INTEGER NOT NULL,"
                     + "PRIMARY KEY (character_id, quota_key))");
+            st.execute(
+                "CREATE TABLE IF NOT EXISTS p12_intrusion_shop_shelf ("
+                    + "character_id INTEGER NOT NULL,"
+                    + "renewal_round INTEGER NOT NULL,"
+                    + "slot_index INTEGER NOT NULL,"
+                    + "oid_product INTEGER NOT NULL,"
+                    + "product_id TEXT NOT NULL,"
+                    + "price_point INTEGER NOT NULL,"
+                    + "updated_at INTEGER NOT NULL,"
+                    + "PRIMARY KEY (character_id, slot_index))");
           }
           return null;
         });
@@ -225,6 +242,250 @@ final class P12EntitlementTransactions {
     }
   }
 
+  static EntitlementPurchase renewIntrusionShopAtomic(
+      P12WaveStateDao stateDao, int characterId, QuotaRule quotaRule) {
+    if (stateDao == null
+        || characterId <= 0
+        || quotaRule == null
+        || !P12MarketAudit.enforceRuntimeArbitrageGuard(stateDao)) {
+      return null;
+    }
+    ensureQuotaSchema(stateDao);
+    long now = System.currentTimeMillis();
+    try {
+      return stateDao.runAtomic(
+          true, connection -> executeIntrusionRenewInTx(connection, characterId, quotaRule, now));
+    } catch (BusinessRejectionException rejected) {
+      return null;
+    }
+  }
+
+  private static EntitlementPurchase executeIntrusionRenewInTx(
+      Connection connection, int characterId, QuotaRule quotaRule, long now) throws SQLException {
+    if (!TradeModels.tableExists(connection, "cash_product")
+        || !TradeModels.tableExists(connection, "game_character")
+        || !TradeModels.tableExists(connection, "account")) {
+      throw new BusinessRejectionException("Economy tables unavailable");
+    }
+    QuotaState current = readQuotaRow(connection, characterId, quotaRule.quotaKey());
+    boolean expired = current.expiresAt() > 0L && current.expiresAt() <= now;
+    int currentUsed = expired ? 0 : current.usedCount();
+    int nextRenewalIndex = currentUsed + 1;
+    if (quotaRule.defaultMaxCount() > 0 && currentUsed >= quotaRule.defaultMaxCount()) {
+      throw new BusinessRejectionException("Character quota limit reached");
+    }
+    CatalogOffer offer =
+        P12EntitlementCatalogGuard.lookupIntrusionRenewOffer(connection, nextRenewalIndex);
+    if (offer == null) {
+      throw new BusinessRejectionException("Unconfigured intrusion shop renew offer");
+    }
+    int maxCount = effectiveMaxCount(quotaRule.defaultMaxCount(), offer.purchaseLimit());
+    if (maxCount > 0 && currentUsed >= maxCount) {
+      throw new BusinessRejectionException("Character quota limit reached");
+    }
+    BuyerIdentity buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
+    P12EntitlementCatalogGuard.validateOfferConstraints(
+        connection,
+        buyer,
+        characterId,
+        P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION,
+        "entitlement_2184",
+        offer);
+    List<CashCatalogQueries.IntrusionCandidate> candidates =
+        CashCatalogQueries.listIntrusionCandidates(connection, INTRUSION_CANDIDATE_POOL_LIMIT);
+    if (candidates.isEmpty()) {
+      throw new BusinessRejectionException("No intrusion shop candidates available");
+    }
+    P12EntitlementCatalogGuard.consumeGlobalStockInTx(connection, offer);
+    long balanceAfter = settleIntrusionRenewPayment(connection, buyer, characterId, offer);
+    long cycleExpiresAt =
+        !expired && current.expiresAt() > now ? current.expiresAt() : nextMidnightEpochMs(now);
+    int quantity = upsertEntitlementInTx(connection, characterId, "entitlement_2184", 0L);
+    upsertDailyQuotaInTx(
+        connection, characterId, quotaRule.quotaKey(), nextRenewalIndex, maxCount, cycleExpiresAt, now);
+    setProgressionInTx(connection, characterId, "intrusion_shop_renew", nextRenewalIndex, now);
+    replaceIntrusionShelfInTx(connection, characterId, nextRenewalIndex, candidates, now);
+    long cashPointAfter =
+        offer.base().cashCurrency()
+            ? balanceAfter
+            : readAccountCashPoint(connection, buyer.accountId());
+    logCashPurchaseInTx(
+        connection,
+        buyer.accountId(),
+        characterId,
+        offer.base().productId(),
+        offer.base().price(),
+        cashPointAfter);
+    return new EntitlementPurchase(quantity, nextRenewalIndex, cycleExpiresAt);
+  }
+
+  private static long settleIntrusionRenewPayment(
+      Connection connection, BuyerIdentity buyer, int characterId, CatalogOffer offer)
+      throws SQLException {
+    if (offer.base().price() <= 0L) {
+      return readAccountCashPoint(connection, buyer.accountId());
+    }
+    long balanceAfter = deductCurrency(connection, buyer.accountId(), characterId, offer.base());
+    recordGoldLedgerInTx(
+        connection, characterId, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, offer.base(), balanceAfter);
+    return balanceAfter;
+  }
+
+  static long nextMidnightEpochMs(long nowMs) {
+    return Instant.ofEpochMilli(nowMs)
+        .atZone(DailyGrants.ZONE)
+        .toLocalDate()
+        .plusDays(1)
+        .atStartOfDay(DailyGrants.ZONE)
+        .toInstant()
+        .toEpochMilli();
+  }
+
+  private static void upsertDailyQuotaInTx(
+      Connection connection,
+      int characterId,
+      String quotaKey,
+      int usedCount,
+      int maxCount,
+      long expiresAt,
+      long now)
+      throws SQLException {
+    String sql =
+        "INSERT INTO p12_cashshop_quota(character_id, quota_key, used_count, max_count,"
+            + " last_purchased_at, expires_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?)"
+            + " ON CONFLICT(character_id, quota_key) DO UPDATE SET"
+            + " used_count = excluded.used_count,"
+            + " max_count = CASE WHEN excluded.max_count > 0 THEN excluded.max_count ELSE max_count END,"
+            + " last_purchased_at = excluded.last_purchased_at,"
+            + " expires_at = excluded.expires_at,"
+            + " updated_at = excluded.updated_at";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setInt(1, characterId);
+      stmt.setString(2, quotaKey);
+      stmt.setInt(3, Math.max(0, usedCount));
+      stmt.setInt(4, Math.max(0, maxCount));
+      stmt.setLong(5, now);
+      stmt.setLong(6, Math.max(0L, expiresAt));
+      stmt.setLong(7, now);
+      stmt.executeUpdate();
+    }
+  }
+
+  private static void setProgressionInTx(
+      Connection connection, int characterId, String stateKey, int levelValue, long now)
+      throws SQLException {
+    String upsert =
+        "INSERT INTO p12_progression_state(character_id, state_key, state_value, level_value, updated_at)"
+            + " VALUES(?, ?, 'EXP', ?, ?) ON CONFLICT(character_id, state_key) DO UPDATE SET"
+            + " level_value = excluded.level_value, updated_at = excluded.updated_at";
+    try (PreparedStatement stmt = connection.prepareStatement(upsert)) {
+      stmt.setInt(1, characterId);
+      stmt.setString(2, stateKey);
+      stmt.setInt(3, levelValue);
+      stmt.setLong(4, now);
+      stmt.executeUpdate();
+    }
+  }
+
+  private static void replaceIntrusionShelfInTx(
+      Connection connection,
+      int characterId,
+      int renewalRound,
+      List<CashCatalogQueries.IntrusionCandidate> candidates,
+      long now)
+      throws SQLException {
+    List<String> previousProductIds = readIntrusionShelfProductIds(connection, characterId);
+    List<CashCatalogQueries.IntrusionCandidate> selected =
+        selectDistinctIntrusionShelf(candidates, previousProductIds, characterId, renewalRound, now);
+    try (PreparedStatement del =
+        connection.prepareStatement("DELETE FROM p12_intrusion_shop_shelf WHERE character_id = ?")) {
+      del.setInt(1, characterId);
+      del.executeUpdate();
+    }
+    String insert =
+        "INSERT INTO p12_intrusion_shop_shelf(character_id, renewal_round, slot_index,"
+            + " oid_product, product_id, price_point, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?)";
+    try (PreparedStatement ins = connection.prepareStatement(insert)) {
+      for (int slot = 0; slot < selected.size(); slot++) {
+        CashCatalogQueries.IntrusionCandidate item = selected.get(slot);
+        ins.setInt(1, characterId);
+        ins.setInt(2, renewalRound);
+        ins.setInt(3, slot);
+        ins.setLong(4, item.oidProduct());
+        ins.setString(5, item.productId());
+        ins.setInt(6, item.pricePoint());
+        ins.setLong(7, now);
+        ins.addBatch();
+      }
+      ins.executeBatch();
+    }
+  }
+
+  private static List<String> readIntrusionShelfProductIds(Connection connection, int characterId)
+      throws SQLException {
+    var ids = new ArrayList<String>();
+    String sql =
+        "SELECT product_id FROM p12_intrusion_shop_shelf WHERE character_id = ? ORDER BY slot_index";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setInt(1, characterId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        while (rows.next()) {
+          ids.add(rows.getString(1));
+        }
+      }
+    }
+    return ids;
+  }
+
+  private static List<CashCatalogQueries.IntrusionCandidate> selectDistinctIntrusionShelf(
+      List<CashCatalogQueries.IntrusionCandidate> candidates,
+      List<String> previousProductIds,
+      int characterId,
+      int renewalRound,
+      long now) {
+    int slotCount = Math.min(INTRUSION_SHELF_SLOTS, candidates.size());
+    var pool = new ArrayList<>(candidates);
+    long seed = now ^ ((long) characterId << 32) ^ (renewalRound * 0x9E3779B97F4A7C15L);
+    Collections.shuffle(pool, new Random(seed));
+    var selected = new ArrayList<>(pool.subList(0, slotCount));
+    if (previousProductIds.isEmpty()) {
+      return selected;
+    }
+    if (pool.size() > slotCount && sameProductSet(selected, previousProductIds)) {
+      Collections.rotate(pool, slotCount);
+      return new ArrayList<>(pool.subList(0, slotCount));
+    }
+    if (slotCount > 1 && sameProductOrder(selected, previousProductIds)) {
+      Collections.rotate(selected, 1);
+    }
+    return selected;
+  }
+
+  private static boolean sameProductSet(
+      List<CashCatalogQueries.IntrusionCandidate> selected, List<String> previousProductIds) {
+    if (selected.size() != previousProductIds.size()) {
+      return false;
+    }
+    var currentSet = new HashSet<String>(selected.size());
+    for (CashCatalogQueries.IntrusionCandidate item : selected) {
+      currentSet.add(item.productId());
+    }
+    return currentSet.equals(new HashSet<>(previousProductIds));
+  }
+
+  private static boolean sameProductOrder(
+      List<CashCatalogQueries.IntrusionCandidate> selected, List<String> previousProductIds) {
+    if (selected.size() != previousProductIds.size()) {
+      return false;
+    }
+    for (int i = 0; i < selected.size(); i++) {
+      if (!selected.get(i).productId().equals(previousProductIds.get(i))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   static BuyableStatus checkBuyableStatus(
       P12WaveStateDao stateDao, int characterId, long oidProduct, QuotaRule defaultRule) {
     return checkBuyableStatus(stateDao, characterId, 0, oidProduct, defaultRule);
@@ -264,15 +525,30 @@ final class P12EntitlementTransactions {
     if (target == null) {
       return new BuyableStatus(false, 0L);
     }
-    CatalogOffer offer =
-        P12EntitlementCatalogGuard.lookupEntitlementOffer(
-            connection, target.opcode(), target.oidProduct());
-    if (offer == null || offer.base().price() <= 0L) {
-      return new BuyableStatus(false, 0L);
-    }
     QuotaRule rule = target.quotaRule();
-    String quotaKey = rule != null ? rule.quotaKey() : offer.base().productId();
-    QuotaState state = readQuotaRow(connection, characterId, quotaKey);
+    boolean isIntrusion = target.opcode() == P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION;
+    CatalogOffer offer;
+    QuotaState state;
+    if (isIntrusion) {
+      String quotaKey = rule != null ? rule.quotaKey() : "intrusion_shop_renew";
+      QuotaState rawState = readQuotaRow(connection, characterId, quotaKey);
+      int effectiveUsed =
+          rawState.expiresAt() > 0L && rawState.expiresAt() <= now ? 0 : rawState.usedCount();
+      state = new QuotaState(quotaKey, effectiveUsed, rawState.maxCount(), rawState.expiresAt());
+      offer = P12EntitlementCatalogGuard.lookupIntrusionRenewOffer(connection, effectiveUsed + 1);
+      if (offer == null) {
+        return new BuyableStatus(false, 0L);
+      }
+    } else {
+      offer =
+          P12EntitlementCatalogGuard.lookupEntitlementOffer(
+              connection, target.opcode(), target.oidProduct());
+      if (offer == null || offer.base().price() <= 0L) {
+        return new BuyableStatus(false, 0L);
+      }
+      String quotaKey = rule != null ? rule.quotaKey() : offer.base().productId();
+      state = readQuotaRow(connection, characterId, quotaKey);
+    }
     long remainDays =
         state.expiresAt() > now
             ? Math.max(1L, (state.expiresAt() - now + DAY_MS - 1L) / DAY_MS)

@@ -7,11 +7,34 @@ package org.jfzr.feature;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 
 final class CashCatalogQueries {
+  record IntrusionCandidate(long oidProduct, String productId, int pricePoint) {}
+
+  static List<IntrusionCandidate> listIntrusionCandidates(Connection connection, int limit)
+      throws SQLException {
+    int safeLimit = Math.max(1, limit);
+    String sql =
+        "SELECT COALESCE(oid_product, 0), product_id, price_point FROM cash_product"
+            + " WHERE on_shelf = 1 AND price_point > 0"
+            + " ORDER BY COALESCE(oid_product, 0), product_id LIMIT ?";
+    var candidates = new ArrayList<IntrusionCandidate>();
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, safeLimit);
+      try (ResultSet rows = statement.executeQuery()) {
+        while (rows.next()) {
+          candidates.add(
+              new IntrusionCandidate(rows.getLong(1), rows.getString(2), rows.getInt(3)));
+        }
+      }
+    }
+    return candidates;
+  }
+
   static final String PRODUCT_SELECT = "SELECT id, product_id, item_row_id, item_id, category, sub_category, price_point,"
       + " on_shelf, purchase_limit, featured, memo, oid_product, product_name,"
       + " item_count, usable_class, discount_price, category_id, expire_product,"
