@@ -18,10 +18,16 @@ import java.util.function.Supplier;
 record GmOperationServices(Database db, SessionManager sessions, SqliteWriteBatchEngine sql,
     ServerTuning tuning, java.util.concurrent.atomic.AtomicLong mailSeq,
     Supplier<BiConsumer<Session, Packet>> localNotice, Supplier<BiConsumer<Session, Packet>> globalNotice,
-    String auditSelect, AuditWriter audit) {
+    String auditSelect, AuditWriter audit, DeniedAuditWriter deniedAudit) {
   @FunctionalInterface
   interface AuditWriter {
     long append(Connection connection, AdminAuth.Login operator, String action, String target,
         Object before, Object after, String rollbackToken) throws Exception;
+  }
+
+  @FunctionalInterface
+  interface DeniedAuditWriter {
+    void record(AdminAuth.Login operator, String action, String target,
+        Map<String, Object> before, Map<String, Object> after);
   }
 }

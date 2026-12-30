@@ -15,7 +15,11 @@ final class GmMailOperations {
   static final long MAX_BATCH_ITEM_QTY = 100_000L;
   private static final String BATCH_ID_PREFIX = "mail_batch_";
 
-  private record SendOutcome(Map<String, Object> response, String quotaError) {}
+  private record DeniedMailAudit(
+      String target, int recipients, String reason, long totalGold, long totalQty) {}
+
+  private record SendOutcome(
+      Map<String, Object> response, String quotaError, DeniedMailAudit deniedAudit) {}
 
   private final GmOperationServices services;
   private final GmMailQuota mailQuota = new GmMailQuota();
@@ -256,19 +260,10 @@ final class GmMailOperations {
     String quotaReason =
         mailQuota.checkRejection(user, recipients.size(), totalGold, totalQty, nowNs);
     if (quotaReason != null) {
-      services.audit().append(
-          connection,
-          user,
-          "send_mail_denied",
-          target,
-          Map.of("recipients", recipients.size()),
-          Map.of(
-              "error", "mail_quota_exceeded",
-              "reason", quotaReason,
-              "totalGold", totalGold,
-              "totalQty", totalQty),
-          null);
-      return new SendOutcome(null, "mail_quota_exceeded");
+      return new SendOutcome(
+          null,
+          "mail_quota_exceeded",
+          new DeniedMailAudit(target, recipients.size(), quotaReason, totalGold, totalQty));
     }
     long at = now();
     long minExisting = scalar(connection, "SELECT COALESCE(MIN(milestone), 0) FROM track2_mail");
@@ -299,7 +294,7 @@ final class GmMailOperations {
             after,
             batchId);
     mailQuota.record(user, recipients.size(), totalGold, totalQty, nowNs);
-    return new SendOutcome(mailResponse(mailIds, auditId, batchId), null);
+    return new SendOutcome(mailResponse(mailIds, auditId, batchId), null, null);
   }
 
   Map<String, Object> sendMail(AdminAuth.Login user, Map<String, String> args)
@@ -318,6 +313,19 @@ final class GmMailOperations {
             connection ->
                 commitSendMail(connection, user, owner, title, message, gold, item, qty));
     if (outcome.quotaError() != null) {
+      DeniedMailAudit denied = outcome.deniedAudit();
+      if (denied != null) {
+        services.deniedAudit().record(
+            user,
+            "send_mail_denied",
+            denied.target(),
+            Map.of("recipients", denied.recipients()),
+            Map.of(
+                "error", "mail_quota_exceeded",
+                "reason", denied.reason(),
+                "totalGold", denied.totalGold(),
+                "totalQty", denied.totalQty()));
+      }
       throw new IllegalArgumentException(outcome.quotaError());
     }
     return outcome.response();
