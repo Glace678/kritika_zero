@@ -53,6 +53,7 @@ public final class P12InventoryTransformService {
   public static final int OP_REGIST_AVATAR_QUICKSLOT = 0x2483;
   public static final int OP_INCREASE_BASE_STATUS = 0x3028;
   public static final int OP_OVERRIDE_BASE_STATUS = 0x3161;
+  public static final int OP_SUMMON_NPC_BY_ITEM = 0x5018;
   public static final int OP_UNLOCK_EQUIP_SLOT = 0x5722;
   public static final int OP_PLAY_MINI_SLOT_GAME = 0x5D04;
   public static final int OP_ANSWER_QUIZ = 0x6DC1;
@@ -408,14 +409,56 @@ public final class P12InventoryTransformService {
       selectAutoPetFood(stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
-    if (opcode == OP_SEND_PARCEL_BOX || opcode == OP_SUMMON_NPC_PREPARE || opcode == OP_EXP_SUPPORT_ITEM) {
-      int count = stateDao.incrementProgressionLevel(characterId, "exp_support_claims", "CLAIM", 1);
-      overrides.put("PlayerId", account);
-      overrides.put("RewardReceivedCount", count);
-      overrides.put("RewardReceivableCount", Math.max(0, 10 - count));
+    return handleParcelExpAndSummon(opcode, packet, account, overrides);
+  }
+
+  private static boolean handleParcelExpAndSummon(
+      int opcode, Packet packet, String account, Map<String, Object> overrides) {
+    return switch (opcode) {
+      case OP_SEND_PARCEL_BOX -> handleSendParcelBox(packet, account, overrides);
+      case OP_EXP_SUPPORT_ITEM -> handleRequestExpSupportItem(overrides);
+      case OP_SUMMON_NPC_PREPARE -> handleSummonNpcPrepare(packet, account, overrides);
+      case OP_SUMMON_NPC_BY_ITEM -> handleSummonNpcByItem(packet, overrides);
+      default -> false;
+    };
+  }
+
+  private static boolean handleSendParcelBox(
+      Packet packet, String account, Map<String, Object> overrides) {
+    byte[] body = packet == null ? null : packet.body();
+    String target = P12WireDecoders.tryReadWideString(body);
+    overrides.put("Result", 1);
+    overrides.put("PlayerId", target.isEmpty() ? account : target);
+    return true;
+  }
+
+  private static boolean handleRequestExpSupportItem(Map<String, Object> overrides) {
+    overrides.put("Result", 1);
+    overrides.put("RewardReceivedCount", 0);
+    overrides.put("RewardReceivableCount", 0);
+    return true;
+  }
+
+  private static boolean handleSummonNpcPrepare(
+      Packet packet, String account, Map<String, Object> overrides) {
+    byte[] body = packet == null ? null : packet.body();
+    int tabIndex = body != null && body.length >= 4 ? P12WireDecoders.readIntAt(body, 0) : 0;
+    int slotIndex = body != null && body.length >= 6 ? readI16(body, 4) : 0;
+    overrides.put("Result", 1);
+    overrides.put("PlayerId", account);
+    overrides.put("TabIndex", tabIndex);
+    overrides.put("SlotIndex", slotIndex);
+    return true;
+  }
+
+  private static boolean handleSummonNpcByItem(Packet packet, Map<String, Object> overrides) {
+    byte[] body = packet == null ? null : packet.body();
+    if (body == null || body.length < 6) {
+      overrides.put("Result", 1);
       return true;
     }
-    return false;
+    overrides.put("Result", 1);
+    return true;
   }
 
   private record DecodedSellItems(
