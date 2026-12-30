@@ -14,8 +14,10 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -28,15 +30,71 @@ import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.feature.P12StockSaveBridge.Outcome;
 import org.jfzr.feature.P12StockSaveBridge.SellItemRequest;
 import org.jfzr.feature.P12StockSaveBridge.StockActionResult;
+import org.jfzr.protocol.Packet;
+import org.jfzr.session.Session;
 
 /**
  * Atomic town-convenience service owning {@code 0xFA1F ShopSystem::SellItems} batch sales,
  * canonical SDB pricing, 1:1 original-price buyback snapshotting, and table-safe aux cleanup.
  */
 public final class P12TownConvenienceService {
+  public static final String RESOURCE_DIR_PROP = P12TownParcelSupportService.RESOURCE_DIR_PROP;
+  public static final String PARCEL_BOX_TABLE_FILE = P12TownParcelSupportService.PARCEL_BOX_TABLE_FILE;
+  public static final String EXP_SUPPORT_TABLE_FILE = P12TownParcelSupportService.EXP_SUPPORT_TABLE_FILE;
+  public static final String SUMMON_NPC_TABLE_FILE = P12TownParcelSupportService.SUMMON_NPC_TABLE_FILE;
+  public static final int S2C_EXP_SUPPORT_COUNT_CHANGED = P12TownParcelSupportService.S2C_EXP_SUPPORT_COUNT_CHANGED;
+  public static final int S2C_SYNC_EXP_SUPPORT_INFO = P12TownParcelSupportService.S2C_SYNC_EXP_SUPPORT_INFO;
+  public static final int S2C_SUMMON_NPC_BY_ITEM = P12TownParcelSupportService.S2C_SUMMON_NPC_BY_ITEM;
+  public static final String SUMMON_NPC_PUSH_KEY = P12TownParcelSupportService.SUMMON_NPC_PUSH_KEY;
+  public static final String EXP_SUPPORT_COUNT_PUSH_KEY = P12TownParcelSupportService.EXP_SUPPORT_COUNT_PUSH_KEY;
+  public static final String EXP_SUPPORT_SYNC_PUSH_KEY = P12TownParcelSupportService.EXP_SUPPORT_SYNC_PUSH_KEY;
   private static final int MAX_SELL_BATCH = 256;
 
   private P12TownConvenienceService() {}
+
+  public static void ensureSchema(P12WaveStateDao stateDao) {
+    P12TownParcelSupportService.ensureSchema(stateDao);
+  }
+
+  static void handleSendParcelBox(
+      P12WaveStateDao stateDao, int characterId, Session session, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownParcelSupportService.handleSendParcelBox(stateDao, characterId, session, packet, overrides);
+  }
+
+  static void handleRequestExpSupportItem(
+      P12WaveStateDao stateDao, int characterId, Session session, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownParcelSupportService.handleRequestExpSupportItem(stateDao, characterId, session, packet, overrides);
+  }
+
+  static void handleSummonNpcPrepare(
+      P12WaveStateDao stateDao, int characterId, Session session, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownParcelSupportService.handleSummonNpcPrepare(stateDao, characterId, session, packet, overrides);
+  }
+
+  static void handleSummonNpcByItem(
+      P12WaveStateDao stateDao, int characterId, Session session, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownParcelSupportService.handleSummonNpcByItem(stateDao, characterId, session, packet, overrides);
+  }
+
+  public static Packet buildExpSupportCountChangedPush(long newRewardReceivableCount) {
+    return P12TownParcelSupportService.buildExpSupportCountChangedPush(newRewardReceivableCount);
+  }
+
+  public static Packet buildSyncExpSupportInfoPush(
+      long point, long rewardReceivedCount, long rewardReceivableCount) {
+    return P12TownParcelSupportService.buildSyncExpSupportInfoPush(
+        point, rewardReceivedCount, rewardReceivableCount);
+  }
+
+  public static Packet buildSummonNpcByItemPush(
+      int result, long remainingChallengeCount, long reviveLimitCount, String playerId, String npcId) {
+    return P12TownParcelSupportService.buildSummonNpcByItemPush(
+        result, remainingChallengeCount, reviveLimitCount, playerId, npcId);
+  }
 
   public static StockActionResult sellInventoryItemsAtomic(
       P12WaveStateDao stateDao,
