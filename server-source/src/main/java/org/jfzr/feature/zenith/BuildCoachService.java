@@ -4,9 +4,11 @@
 // 【修改指南】新增词条须进入同一伤害计算器；无行情、原始技能计时或录制事件均不可填估值。
 package org.jfzr.feature.zenith;
 
+import java.sql.SQLException;
 import java.util.*;
 import org.jfzr.combat.*;
 import org.jfzr.feature.zenith.guides.GuideDocument;
+import org.jfzr.feature.zenith.guides.StockBuildCatalog;
 import org.jfzr.game.PlayerStatusCalculator;
 
 public final class BuildCoachService {
@@ -50,13 +52,39 @@ public final class BuildCoachService {
     GuideDocument.require(rule != null, "valid archetype rule required");
     Set<String> items = BuildcraftSynergyService.normalizeIds(equippedItems);
     Set<String> skills = BuildcraftSynergyService.normalizeIds(equippedSkills);
+    return buildDiagnosis(null, items, skills, rule);
+  }
+
+  public ArchetypeDiagnosis diagnoseArchetypeAuthoritative(
+      String role,
+      int characterLevel,
+      Set<String> equippedItems,
+      Set<String> equippedSkills,
+      BuildcraftSynergyService.ArchetypeRule rule,
+      StockBuildCatalog catalog) throws SQLException {
+    GuideDocument.require(rule != null, "valid archetype rule required");
+    GuideDocument.require(catalog != null, "StockBuildCatalog must not be null");
+    Set<String> items =
+        catalog.filterAuthoritativeItemsForClass(role, characterLevel, equippedItems);
+    Set<String> skills = catalog.filterAuthoritativeSkillsForClass(role, equippedSkills);
+    return buildDiagnosis(role, items, skills, rule);
+  }
+
+  private static ArchetypeDiagnosis buildDiagnosis(
+      String role,
+      Set<String> items,
+      Set<String> skills,
+      BuildcraftSynergyService.ArchetypeRule rule) {
     List<String> matchedItems = partition(rule.requiredItems(), items, true);
     List<String> missingItems = partition(rule.requiredItems(), items, false);
     List<String> matchedSkills = partition(rule.requiredSkills(), skills, true);
     List<String> missingSkills = partition(rule.requiredSkills(), skills, false);
     int reqItems = rule.minRequiredItems();
     int reqSkills = rule.minRequiredSkills();
-    boolean activated = (reqItems > 0 || reqSkills > 0)
+    boolean classMatches =
+        role == null || rule.requiredClassId() == null || rule.requiredClassId().equals(role);
+    boolean activated = classMatches
+        && (reqItems > 0 || reqSkills > 0)
         && matchedItems.size() >= reqItems
         && matchedSkills.size() >= reqSkills;
     return new ArchetypeDiagnosis(
