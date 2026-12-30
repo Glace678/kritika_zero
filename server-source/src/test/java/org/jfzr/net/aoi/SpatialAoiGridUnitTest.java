@@ -171,12 +171,32 @@ public final class SpatialAoiGridUnitTest {
     }
   }
 
+  private static void verifyMatchesSpace() {
+    var grid = new SpatialAoiGrid<String>(24);
+    require(!grid.matchesSpace("a", "TownA", "Square"), "unindexed peer must not match space");
+
+    grid.put("a", "TownA", "Square", 10.0, 20.0);
+    require(grid.matchesSpace("a", "TownA", "Square"), "indexed peer must match exact space");
+    require(!grid.matchesSpace("a", "TownB", "Square"), "mismatched region must return false");
+    require(!grid.matchesSpace("a", "TownA", "Market"), "mismatched room must return false");
+    require(!grid.matchesSpace("a", null, "Square"), "null region must return false");
+    require(!grid.matchesSpace("a", "TownA", null), "null room must return false when room non-null");
+
+    grid.put("a", "TownB", null, 10.0, 20.0);
+    require(grid.matchesSpace("a", "TownB", null), "updated peer must match new space with null room");
+    require(!grid.matchesSpace("a", "TownA", "Square"), "old space must no longer match");
+
+    grid.remove("a");
+    require(!grid.matchesSpace("a", "TownB", null), "removed peer must not match space");
+  }
+
   public static void main(String[] args) {
     verifyDefaultScaleRecallAndFiltering();
     verifyExplicitOneToOneScale();
     verifyInvalidScaleRejected();
     verifySystemPropertyScale();
     verifyInvalidPositionAndNonVillageRemoval();
+    verifyMatchesSpace();
     System.out.println("SpatialAoiGridUnitTest OK");
   }
 }

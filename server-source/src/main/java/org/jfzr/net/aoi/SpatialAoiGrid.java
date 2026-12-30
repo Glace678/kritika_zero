@@ -87,6 +87,13 @@ public final class SpatialAoiGrid<T> {
     return location.containsKey(id);
   }
 
+  public synchronized boolean matchesSpace(T id, String region, Object room) {
+    Loc cur = location.get(id);
+    return cur != null
+        && Objects.equals(cur.space.region, region)
+        && Objects.equals(cur.space.room, room);
+  }
+
   public synchronized List<T> nearby(T id) {
     return nearby(id, 1);
   }
@@ -190,7 +197,7 @@ public final class SpatialAoiGrid<T> {
       return grid.size();
     }
 
-    private static boolean isLiveVillageSession(Session session, SessionManager manager) {
+    private boolean isLiveVillageSession(Session session, SessionManager manager) {
       return session != null
           && session.channel().isActive()
           && manager.get(session.id()) == session
@@ -198,7 +205,8 @@ public final class SpatialAoiGrid<T> {
           && session.villageEntry()
           && session.characterId() > 0
           && session.currentStage() != null
-          && !session.currentStage().isBlank();
+          && !session.currentStage().isBlank()
+          && grid.matchesSpace(session, session.currentStage(), session.combatSector());
     }
 
     public Collection<Session> candidates(Session clientSession, SessionManager manager) {
