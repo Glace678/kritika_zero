@@ -18,12 +18,14 @@ import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.temporal.WeekFields;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.data.dao.RewardInventory;
 import org.w3c.dom.Element;
 import org.xml.sax.InputSource;
 
@@ -220,6 +222,14 @@ public final class SoloRaidDirector {
       int retryCount,
       boolean weeklyLocked) {}
 
+  public record ClearReward(String itemId, int quantity) {
+    public ClearReward {
+      if (itemId == null || itemId.isBlank() || quantity <= 0) {
+        throw new BusinessRejectionException("invalid_solo_raid_reward");
+      }
+    }
+  }
+
   public static String weekKey(Instant instant) {
     Instant target = instant == null ? Instant.now() : instant;
     var date = target.atZone(ZoneOffset.UTC).toLocalDate();
@@ -277,10 +287,17 @@ public final class SoloRaidDirector {
 
   public static RunState advancePhase(
       P12WaveStateDao dao, long characterId, String regionId, int expectedPhase, String weekKey) {
+    return advancePhase(dao, characterId, regionId, expectedPhase, weekKey, List.of());
+  }
+
+  public static RunState advancePhase(
+      P12WaveStateDao dao, long characterId, String regionId, int expectedPhase, String weekKey,
+      List<ClearReward> clearRewards) {
     NormalizedKey key = requireKey(dao, characterId, regionId, weekKey);
     if (expectedPhase < 1) {
       throw new BusinessRejectionException("invalid_solo_raid_phase");
     }
+    List<ClearReward> rewards = normalizeRewards(clearRewards);
     return dao.runAtomic(true, conn -> {
       ensureSoloRaidSchema(conn);
       if (hasWeeklyLock(conn, characterId, key.regionId(), key.weekKey())) {
@@ -303,10 +320,40 @@ public final class SoloRaidDirector {
         execSql(conn,
             "INSERT OR IGNORE INTO p9_solo_raid_weekly_lock(character_id,region_id,week_key,cleared_at) VALUES(?,?,?,?)",
             characterId, key.regionId(), key.weekKey(), now);
+        grantClearRewards(conn, characterId, rewards);
       }
       return new RunState(characterId, key.regionId(), key.weekKey(), nextPhase, cur.maxPhases(),
           nextStatus, cur.failCount(), cur.retryCount(), cleared);
     });
+  }
+
+  private static List<ClearReward> normalizeRewards(List<ClearReward> clearRewards) {
+    if (clearRewards == null || clearRewards.isEmpty()) {
+      return List.of();
+    }
+    for (ClearReward reward : clearRewards) {
+      if (reward == null) {
+        throw new BusinessRejectionException("invalid_solo_raid_reward");
+      }
+    }
+    return List.copyOf(clearRewards);
+  }
+
+  private static void grantClearRewards(
+      Connection conn, long characterId, List<ClearReward> rewards) throws SQLException {
+    for (ClearReward reward : rewards) {
+      try {
+        RewardInventory.give(conn, characterId, reward.itemId(), reward.quantity());
+      } catch (RewardInventory.Full full) {
+        throw new BusinessRejectionException("solo_raid_inventory_full");
+      } catch (IllegalArgumentException invalid) {
+        throw new BusinessRejectionException("invalid_solo_raid_reward");
+      } catch (SQLException | RuntimeException failure) {
+        throw failure;
+      } catch (Exception failure) {
+        throw new SQLException("Solo raid reward inventory grant failed", failure);
+      }
+    }
   }
 
   public static RunState failPhase(

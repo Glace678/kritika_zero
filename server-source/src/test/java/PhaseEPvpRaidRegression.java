@@ -14,8 +14,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.P12RaidQueries;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -40,7 +42,9 @@ public final class PhaseEPvpRaidRegression {
       testEmptyLeaderboardsAndReadOnlyRaid(dao);
       testDisconnectEmptyDbNoTables(dao);
       testPvpLifecycleAndElo(dao);
+      seedRaidInventoryFixture(dao);
       testRaidLockoutAndLoot(dao);
+      testRaidRewardInventoryAndSavepointIsolation(dao);
       raidMemberReplayAndFinishOrder(dao);
       testRaidAuthStageContributionAndLifecycle(dao);
       testPopulatedLeaderboards(dao);
@@ -103,7 +107,45 @@ public final class PhaseEPvpRaidRegression {
     check(r1.claimed() && r1.goldReward() > 0 && !r2.claimed(), "season reward idempotent");
   }
 
-  private static void testRaidLockoutAndLoot(P12WaveStateDao dao) {
+  private static void seedRaidInventoryFixture(P12WaveStateDao dao) throws Exception {
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS game_character("
+          + "id INTEGER PRIMARY KEY, level INTEGER NOT NULL DEFAULT 60,"
+          + " gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+      st.execute("INSERT OR IGNORE INTO game_character(id, level, gold, dia) VALUES"
+          + "(201,60,0,0),(202,60,0,0),(203,60,0,0),(207,60,0,0),(208,60,0,0),"
+          + "(611,60,0,0),(612,60,0,0),(613,60,0,0),(614,60,0,0),(615,60,0,0),"
+          + "(651,60,0,0),(652,60,0,0),"
+          + "(681,60,0,0),(682,60,0,0),(683,60,0,0),(684,60,0,0),(685,60,0,0),(686,60,0,0)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+          + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+          + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map("
+          + "code TEXT, tab_value INTEGER, scope TEXT)");
+      st.execute("INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
+      st.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
+          + "row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
+          + " MaxStackCount INTEGER, MaxPossessionLimit INTEGER, Grade TEXT,"
+          + " EquipInfo_MaxDurability REAL)");
+      st.execute("INSERT OR REPLACE INTO ItemInfo VALUES"
+          + "(201,'BossCore','CONSUME_TAB',99,0,'HIGH',0),"
+          + "(202,'Core','CONSUME_TAB',99,0,'HIGH',0),"
+          + "(203,'Badge','CONSUME_TAB',99,0,'HIGH',0),"
+          + "(204,'RaidCapItem','CONSUME_TAB',1,1,'HIGH',0),"
+          + "(205,'FillerItem','CONSUME_TAB',1,0,'LOW',0)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + " slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, item_serial INTEGER NOT NULL,"
+          + " item_serial_hi INTEGER NOT NULL DEFAULT 0, item_id TEXT NOT NULL,"
+          + " item_row_id INTEGER NOT NULL DEFAULT 0, grade TEXT DEFAULT 'LOW',"
+          + " durability REAL NOT NULL DEFAULT 0, stack_count INTEGER DEFAULT 1,"
+          + " equipped INTEGER DEFAULT 0, tab INTEGER NOT NULL DEFAULT 0, option_choice TEXT)");
+    }
+  }
+
+  private static void testRaidLockoutAndLoot(P12WaveStateDao dao) throws Exception {
     String wk = RaidInstanceService.weekKey(Instant.parse("2026-12-22T12:00:00Z"));
     int raid = RaidInstanceService.createRaid(dao, 201, 201L, "Lead", "SkyFort", "SKY_RAID", 3);
     check(raid > 0, "raid created");
@@ -123,7 +165,11 @@ public final class PhaseEPvpRaidRegression {
     var clear = RaidInstanceService.completeRaidClear(dao, raid, wk, 1001L, 101L, "BossCore");
     long goldSum = clear.grants().stream().mapToLong(RaidInstanceService.RaidLootGrant::goldReward).sum();
     long diaSum = clear.grants().stream().mapToLong(RaidInstanceService.RaidLootGrant::diaReward).sum();
-    check(clear.grants().size() == 2 && goldSum == 1001L && diaSum == 101L, "raid loot exact conservation");
+    check(clear.grants().size() == 2 && goldSum == 1001L && diaSum == 101L
+        && clear.inventoryFullMembers().isEmpty(), "raid loot exact conservation");
+    check(countInventoryItem(dao, 201, "BossCore") == 1L
+        && countInventoryItem(dao, 202, "BossCore") == 1L,
+        "boss item persisted into character_inventory for all eligible members");
     check(RaidInstanceService.isLockedOut(dao, 201, "SKY_RAID", wk), "leader locked");
     expectReject(() -> RaidInstanceService.completeRaidClear(dao, raid, wk, 500L, 50L, "BossCore"),
         "double clear");
@@ -134,6 +180,142 @@ public final class PhaseEPvpRaidRegression {
     P12RaidQueries.respond(dao, schema, replies::add);
     var decoded = P12BinaryWireCodec.decodeReply(schema, replies.get(0).body());
     check(Boolean.TRUE.equals(decoded.get("IsSuccess")), "authoritative table -> IsSuccess=true");
+  }
+
+  private static void testRaidRewardInventoryAndSavepointIsolation(P12WaveStateDao dao) throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.parse("2026-12-22T12:00:00Z"));
+    // 1. Multi-member clear with explicit bossItemQty > 1
+    int qtyRaid = prepareTwoMemberRaid(dao, 681, 682, "QTY_RAID", wk);
+    var qtyClear = RaidInstanceService.completeRaidClear(dao, qtyRaid, wk, 400L, 40L, "BossCore", 3);
+    check(qtyClear.grants().size() == 2 && qtyClear.inventoryFullMembers().isEmpty(),
+        "qty clear grants both members");
+    check(countInventoryItem(dao, 681, "BossCore") == 3L
+        && countInventoryItem(dao, 682, "BossCore") == 3L,
+        "explicit bossItemQty=3 persisted to character_inventory");
+    check(queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + qtyRaid) == 2,
+        "loot log matches granted members");
+
+    // 2. Partial inventory full: 683 has free slots, 684 has full bag -> SAVEPOINT isolates 684
+    fillConsumeTab(dao, 684);
+    int partialRaid = prepareTwoMemberRaid(dao, 683, 684, "PARTIAL_FULL_RAID", wk);
+    var partial = RaidInstanceService.completeRaidClear(dao, partialRaid, wk, 1001L, 101L, "BossCore", 2);
+    check(partial.grants().size() == 1 && partial.grants().get(0).characterId() == 683,
+        "only non-full member 683 granted");
+    check(partial.grants().get(0).goldReward() == 501L && partial.grants().get(0).diaReward() == 51L,
+        "fixed quota preserved without transferring full member share");
+    check(partial.inventoryFullMembers().equals(List.of(684)),
+        "full member 684 reported in inventoryFullMembers");
+    check(countInventoryItem(dao, 683, "BossCore") == 2L
+        && RaidInstanceService.isLockedOut(dao, 683, "PARTIAL_FULL_RAID", wk),
+        "683 received item and weekly lock");
+    check(countInventoryItem(dao, 684, "BossCore") == 0L
+        && !RaidInstanceService.isLockedOut(dao, 684, "PARTIAL_FULL_RAID", wk)
+        && queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + partialRaid
+            + " AND character_id=684") == 0
+        && queryLong(dao, "SELECT gold + dia FROM game_character WHERE id=684") == 0L,
+        "684 rolled back cleanly without lockout, loot log, wallet credit, or item");
+    verifyRaidPhaseAndProgress(dao, partialRaid, "CLEARED", 2, 100);
+
+    // 3. All members full: 684 still full slots, 685 at MaxPossessionLimit -> whole tx rolls back
+    dao.runAtomic(true, conn -> {
+      try {
+        RewardInventory.give(conn, 685, "RaidCapItem", 1);
+      } catch (Exception ex) {
+        throw new IllegalStateException(ex);
+      }
+      return null;
+    });
+    int allFullRaid = prepareTwoMemberRaid(dao, 684, 685, "ALL_FULL_RAID", wk);
+    expectRejectCode(
+        () -> RaidInstanceService.completeRaidClear(dao, allFullRaid, wk, 200L, 20L, "RaidCapItem", 1),
+        "raid_inventory_full", "all members full throws raid_inventory_full");
+    verifyRaidPhaseAndProgress(dao, allFullRaid, "IN_PROGRESS", 2, 100);
+    check(!RaidInstanceService.isLockedOut(dao, 684, "ALL_FULL_RAID", wk)
+        && !RaidInstanceService.isLockedOut(dao, 685, "ALL_FULL_RAID", wk)
+        && queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + allFullRaid) == 0,
+        "all-full rollback leaves no lockout or loot log");
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM character_inventory WHERE character_id IN (684, 685)");
+    }
+    var retried = RaidInstanceService.completeRaidClear(dao, allFullRaid, wk, 200L, 20L, "RaidCapItem", 1);
+    check(retried.grants().size() == 2 && retried.inventoryFullMembers().isEmpty()
+        && countInventoryItem(dao, 684, "RaidCapItem") == 1L
+        && countInventoryItem(dao, 685, "RaidCapItem") == 1L,
+        "retry succeeds after clearing inventory");
+
+    // 4. Unknown bossItemId throws and rolls back entire transaction
+    int unknownRaid = prepareSingleMemberRaid(dao, 686, "UNKNOWN_ITEM_RAID", wk);
+    boolean unknownThrew = false;
+    try {
+      RaidInstanceService.completeRaidClear(dao, unknownRaid, wk, 300L, 30L, "NoSuchBossItem", 1);
+    } catch (IllegalArgumentException | IllegalStateException expected) {
+      unknownThrew = true;
+    }
+    check(unknownThrew, "unknown bossItemId must not be swallowed");
+    verifyRaidPhaseAndProgress(dao, unknownRaid, "IN_PROGRESS", 2, 100);
+    check(!RaidInstanceService.isLockedOut(dao, 686, "UNKNOWN_ITEM_RAID", wk)
+        && queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + unknownRaid) == 0
+        && queryLong(dao, "SELECT gold + dia FROM game_character WHERE id=686") == 0L,
+        "unknown bossItemId rolls back lockout, loot log, and wallet");
+
+    // 5. Blank bossItemId grants gold/dia only without calling RewardInventory.give
+    var currencyOnly = RaidInstanceService.completeRaidClear(dao, unknownRaid, wk, 300L, 30L, "");
+    check(currencyOnly.grants().size() == 1 && "".equals(currencyOnly.grants().get(0).itemId())
+        && queryLong(dao, "SELECT gold FROM game_character WHERE id=686") == 300L
+        && queryLong(dao, "SELECT dia FROM game_character WHERE id=686") == 30L
+        && queryInt(dao, "SELECT COUNT(*) FROM character_inventory WHERE character_id=686") == 0
+        && "".equals(queryStr(dao, "SELECT item_id FROM raid_loot_log WHERE raid_serial=" + unknownRaid)),
+        "blank bossItemId grants gold/dia only with empty item_id log");
+  }
+
+  private static int prepareTwoMemberRaid(
+      P12WaveStateDao dao, int leaderId, int mateId, String region, String wk) {
+    int raid = RaidInstanceService.createRaid(dao, leaderId, leaderId, "L" + leaderId, region, region, 2);
+    check(raid > 0, "created raid " + region);
+    check(RaidInstanceService.joinRaid(dao, raid, mateId, mateId, "M" + mateId, 2, wk),
+        "mate joined " + region);
+    check(RaidInstanceService.startRaid(dao, raid, leaderId, wk), "started " + region);
+    check(RaidInstanceService.advancePhase(dao, raid, 100) == 2, "advanced " + region);
+    check(RaidInstanceService.recordMemberDamage(dao, raid, leaderId, 1000L), "leader dmg " + region);
+    check(RaidInstanceService.recordMemberDamage(dao, raid, mateId, 1000L), "mate dmg " + region);
+    return raid;
+  }
+
+  private static int prepareSingleMemberRaid(P12WaveStateDao dao, int leaderId, String region, String wk) {
+    int raid = RaidInstanceService.createRaid(dao, leaderId, leaderId, "L" + leaderId, region, region, 2);
+    check(raid > 0, "created raid " + region);
+    check(RaidInstanceService.startRaid(dao, raid, leaderId, wk), "started " + region);
+    check(RaidInstanceService.advancePhase(dao, raid, 100) == 2, "advanced " + region);
+    check(RaidInstanceService.recordMemberDamage(dao, raid, leaderId, 1000L), "leader dmg " + region);
+    return raid;
+  }
+
+  private static void fillConsumeTab(P12WaveStateDao dao, int characterId) throws Exception {
+    dao.runAtomic(true, conn -> {
+      try {
+        int cap = InventoryCapacityDao.capacity(conn, characterId, 1);
+        RewardInventory.give(conn, characterId, "FillerItem", cap);
+      } catch (Exception ex) {
+        throw new IllegalStateException(ex);
+      }
+      return null;
+    });
+  }
+
+  private static long countInventoryItem(P12WaveStateDao dao, int characterId, String itemId) throws Exception {
+    try (Connection conn = dao.database().open()) {
+      return RewardInventory.count(conn, characterId, itemId);
+    }
+  }
+
+  private static void expectRejectCode(Runnable action, String expectedCode, String label) {
+    try {
+      action.run();
+      throw new AssertionError("Expected rejection(" + expectedCode + ") for: " + label);
+    } catch (BusinessRejectionException expected) {
+      check(expectedCode.equals(expected.getMessage()),
+          label + " (expected=" + expectedCode + ", actual=" + expected.getMessage() + ")");
+    }
   }
 
   private static void raidMemberReplayAndFinishOrder(P12WaveStateDao dao) throws Exception {

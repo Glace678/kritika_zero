@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 
@@ -61,6 +62,7 @@ public final class RaidInstanceService {
       OP_REG_REQUESTER, OP_REQ_SIMPLE_INFO, OP_CHANGE_READY, OP_ANSWER_JOIN);
 
   public static final int MAX_RAID_MEMBERS = 8;
+  private static final String MEMBER_LOOT_SAVEPOINT = "raid_member_loot";
 
   private RaidInstanceService() {}
 
@@ -72,7 +74,13 @@ public final class RaidInstanceService {
 
   public record RaidClearOutcome(
       int raidSerial, String regionId, String weekKey, List<RaidLootGrant> grants,
-      List<Integer> lockedOutMembers) {}
+      List<Integer> lockedOutMembers, List<Integer> inventoryFullMembers) {
+    public RaidClearOutcome(
+        int raidSerial, String regionId, String weekKey, List<RaidLootGrant> grants,
+        List<Integer> lockedOutMembers) {
+      this(raidSerial, regionId, weekKey, grants, lockedOutMembers, List.of());
+    }
+  }
 
   public static boolean supports(int opcode) {
     return SUPPORTED_OPCODES.contains(opcode);
@@ -214,16 +222,25 @@ public final class RaidInstanceService {
   public static RaidClearOutcome completeRaidClear(
       P12WaveStateDao dao, int raidSerial, String weekKey,
       long goldPool, long diaPool, String bossItemId) {
-    if (dao == null || raidSerial <= 0 || goldPool < 0L || diaPool < 0L) {
+    int qty = bossItemId == null || bossItemId.isBlank() ? 0 : 1;
+    return completeRaidClear(dao, raidSerial, weekKey, goldPool, diaPool, bossItemId, qty);
+  }
+
+  public static RaidClearOutcome completeRaidClear(
+      P12WaveStateDao dao, int raidSerial, String weekKey,
+      long goldPool, long diaPool, String bossItemId, int bossItemQty) {
+    String itemId = bossItemId == null || bossItemId.isBlank() ? "" : bossItemId;
+    boolean invalidQty = itemId.isEmpty() ? bossItemQty < 0 : bossItemQty <= 0;
+    if (dao == null || raidSerial <= 0 || goldPool < 0L || diaPool < 0L || invalidQty) {
       throw new BusinessRejectionException("Invalid raid clear parameters");
     }
     return dao.runAtomic(true,
-        conn -> completeClearAtomic(conn, raidSerial, weekKey, goldPool, diaPool, bossItemId));
+        conn -> completeClearAtomic(conn, raidSerial, weekKey, goldPool, diaPool, itemId, bossItemQty));
   }
 
   private static RaidClearOutcome completeClearAtomic(
       Connection conn, int raidSerial, String weekKey,
-      long goldPool, long diaPool, String bossItemId) throws SQLException {
+      long goldPool, long diaPool, String bossItemId, int bossItemQty) throws SQLException {
     RaidInstanceStore.ensureSchema(conn);
     String region = "";
     String state = "";
@@ -249,12 +266,12 @@ public final class RaidInstanceService {
       throw new BusinessRejectionException(
           "Raid phases incomplete (" + currentPhase + "/" + maxPhases + "): " + raidSerial);
     }
-    return distributeLootAndLock(conn, raidSerial, region, weekKey, goldPool, diaPool, bossItemId);
+    return distributeLootAndLock(conn, raidSerial, region, weekKey, goldPool, diaPool, bossItemId, bossItemQty);
   }
 
   private static RaidClearOutcome distributeLootAndLock(
       Connection conn, int raidSerial, String region, String weekKey,
-      long goldPool, long diaPool, String bossItemId) throws SQLException {
+      long goldPool, long diaPool, String bossItemId, int bossItemQty) throws SQLException {
     long now = System.currentTimeMillis();
     List<Integer> contributors = RaidInstanceStore.loadContributingMemberIds(conn, raidSerial);
     List<Integer> eligible = new ArrayList<>();
@@ -270,15 +287,21 @@ public final class RaidInstanceService {
       throw new BusinessRejectionException("No eligible contributing members for raid: " + raidSerial);
     }
     List<RaidLootGrant> grants = new ArrayList<>();
+    List<Integer> inventoryFullMembers = new ArrayList<>();
     int count = eligible.size();
     for (int i = 0; i < count; i++) {
       int id = eligible.get(i);
       long gold = (goldPool / count) + (i < (goldPool % count) ? 1L : 0L);
       long dia = (diaPool / count) + (i < (diaPool % count) ? 1L : 0L);
-      RaidInstanceStore.upsertLockout(conn, id, region, weekKey, raidSerial, now);
-      RaidInstanceStore.insertLoot(conn, raidSerial, region, weekKey, id, gold, dia, bossItemId, now);
-      PvpMatchStore.creditWalletIfPresent(conn, id, gold, dia);
-      grants.add(new RaidLootGrant(id, gold, dia, bossItemId == null ? "" : bossItemId));
+      if (grantMemberLootWithSavepoint(
+          conn, raidSerial, region, weekKey, id, gold, dia, bossItemId, bossItemQty, now)) {
+        grants.add(new RaidLootGrant(id, gold, dia, bossItemId));
+      } else {
+        inventoryFullMembers.add(id);
+      }
+    }
+    if (grants.isEmpty()) {
+      throw new BusinessRejectionException("raid_inventory_full");
     }
     try (PreparedStatement up = conn.prepareStatement(
         "UPDATE raid_instance SET state='CLEARED', current_phase=max_phases, updated_at=? "
@@ -287,7 +310,52 @@ public final class RaidInstanceService {
       up.setInt(2, raidSerial);
       up.executeUpdate();
     }
-    return new RaidClearOutcome(raidSerial, region, weekKey, grants, locked);
+    return new RaidClearOutcome(raidSerial, region, weekKey, grants, locked, inventoryFullMembers);
+  }
+
+  private static boolean grantMemberLootWithSavepoint(
+      Connection conn, int raidSerial, String region, String weekKey,
+      int characterId, long gold, long dia, String bossItemId, int bossItemQty, long now)
+      throws SQLException {
+    execSavepointSql(conn, "SAVEPOINT " + MEMBER_LOOT_SAVEPOINT);
+    try {
+      RaidInstanceStore.upsertLockout(conn, characterId, region, weekKey, raidSerial, now);
+      RaidInstanceStore.insertLoot(conn, raidSerial, region, weekKey, characterId, gold, dia, bossItemId, now);
+      PvpMatchStore.creditWalletIfPresent(conn, characterId, gold, dia);
+      if (!bossItemId.isEmpty()) {
+        RewardInventory.give(conn, characterId, bossItemId, bossItemQty);
+      }
+      execSavepointSql(conn, "RELEASE SAVEPOINT " + MEMBER_LOOT_SAVEPOINT);
+      return true;
+    } catch (RewardInventory.Full full) {
+      rollbackAndReleaseSavepoint(conn);
+      return false;
+    } catch (SQLException | RuntimeException failure) {
+      cleanupSavepointOnError(conn, failure);
+      throw failure;
+    } catch (Exception failure) {
+      cleanupSavepointOnError(conn, failure);
+      throw new SQLException("Raid reward inventory grant failed", failure);
+    }
+  }
+
+  private static void execSavepointSql(Connection conn, String sql) throws SQLException {
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute(sql);
+    }
+  }
+
+  private static void rollbackAndReleaseSavepoint(Connection conn) throws SQLException {
+    execSavepointSql(conn, "ROLLBACK TO SAVEPOINT " + MEMBER_LOOT_SAVEPOINT);
+    execSavepointSql(conn, "RELEASE SAVEPOINT " + MEMBER_LOOT_SAVEPOINT);
+  }
+
+  private static void cleanupSavepointOnError(Connection conn, Throwable failure) {
+    try {
+      rollbackAndReleaseSavepoint(conn);
+    } catch (SQLException cleanupFailure) {
+      failure.addSuppressed(cleanupFailure);
+    }
   }
 
   public static boolean hasRaidTable(Connection conn) throws SQLException {
