@@ -712,6 +712,9 @@ public final class ZenithSocialRegression {
     expect(alice, 0x15A9, EMPTY, false);
     check("EXPIRED".equals(dao.loadProgressionValue(101, "special_time_attack_state", "")), "expiry");
     ack(alice, 0xE5F2, new PacketWriter().u16(1).toByteArray());
+    check(dao.loadProgressionLevel(101, "skill_tab_index", -1) == -1, "locked tab persisted");
+    dao.upsertProgressionState(101, "extend_skill_tab", "UNLOCKED", 1);
+    ack(alice, 0xE5F2, new PacketWriter().u16(1).toByteArray());
     ack(alice, 0xE5F2, new PacketWriter().u16(65535).toByteArray());
     check(dao.loadProgressionLevel(101, "skill_tab_index", -1) == 1, "invalid tab persisted");
     check(dao.getPreference(101, "skill_tab_index", "").isEmpty(), "duplicate preference path");
