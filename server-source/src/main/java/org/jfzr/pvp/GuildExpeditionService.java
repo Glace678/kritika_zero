@@ -11,6 +11,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
@@ -2098,8 +2099,11 @@ public final class GuildExpeditionService {
         GuildMemberContext ctx = requireSiegeMember(conn, characterId);
         ensureSchema(conn);
         overrides.put("OidGuild", (long) ctx.guildId());
+        if (!isZoneOccupiedByGuild(conn, zoneId, ctx.guildId())) {
+          throw new BusinessRejectionException("NOT_OCCUPIED");
+        }
         String attended = loadAttendedZones(conn, ctx.guildId(), characterId);
-        if (!hasAttendedZone(attended, zoneId)) {
+        if (!hasAttendedZone(attended, zoneId, cycleKey)) {
           throw new BusinessRejectionException("NOT_ATTENDED");
         }
         String lockSql = "INSERT OR IGNORE INTO guild_siege_reward_claim("
@@ -2355,25 +2359,54 @@ public final class GuildExpeditionService {
     return sb.toString();
   }
 
-  private static boolean hasAttendedZone(String attendedZones, int zoneId) {
-    if (attendedZones == null || attendedZones.isBlank() || zoneId <= 0) {
+  private static boolean isZoneOccupiedByGuild(Connection conn, int zoneId, int guildId)
+      throws SQLException {
+    String sql = "SELECT 1 FROM guild_siege_zone "
+        + "WHERE zone_id=? AND owner_guild_id=? AND state='OCCUPIED' LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, zoneId);
+      ps.setInt(2, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean hasAttendedZone(
+      String attendedZones, int zoneId, String expectedCycleKey) {
+    if (attendedZones == null || attendedZones.isBlank()
+        || zoneId <= 0 || expectedCycleKey == null || expectedCycleKey.isBlank()) {
       return false;
     }
     for (String token : attendedZones.split(",")) {
-      String trimmed = token.trim();
-      if (trimmed.isEmpty()) {
-        continue;
-      }
-      String idPart = trimmed.split(":", 2)[0].trim();
-      try {
-        if (Integer.parseInt(idPart) == zoneId) {
-          return true;
-        }
-      } catch (NumberFormatException ignored) {
-        // skip non-numeric token
+      if (matchesAttendedZoneToken(token, zoneId, expectedCycleKey)) {
+        return true;
       }
     }
     return false;
+  }
+
+  private static boolean matchesAttendedZoneToken(
+      String token, int zoneId, String expectedCycleKey) {
+    String trimmed = token.trim();
+    if (trimmed.isEmpty()) {
+      return false;
+    }
+    String[] parts = trimmed.split(":", 2);
+    if (parts.length < 2) {
+      return false;
+    }
+    try {
+      int parsedZoneId = Integer.parseInt(parts[0].trim());
+      long epochSec = Long.parseLong(parts[1].trim());
+      if (parsedZoneId != zoneId || epochSec <= 0L) {
+        return false;
+      }
+      long epochMillis = Math.multiplyExact(epochSec, 1000L);
+      return expectedCycleKey.equals(siegeCycleKey(epochMillis));
+    } catch (NumberFormatException | ArithmeticException | DateTimeException malformed) {
+      return false;
+    }
   }
 
   private static int parseZoneId(byte[] body) {

@@ -57,6 +57,7 @@ public final class GuildSiegeStateMachineRegression {
 
     testReadOnlyEmptyDatabase(tempDir.resolve("empty.db"));
     testFullSiegeLifecycleAndSync(tempDir.resolve("siege.db"));
+    testSiegeRewardCycleAndOccupationGuards(tempDir.resolve("siege_guards.db"));
     System.out.println("PASS: GuildSiegeStateMachineRegression");
   }
 
@@ -288,6 +289,117 @@ public final class GuildSiegeStateMachineRegression {
     } finally {
       ch.close().syncUninterruptibly();
       loop.shutdownGracefully(0, 2, TimeUnit.SECONDS).syncUninterruptibly();
+    }
+  }
+
+  private static void testSiegeRewardCycleAndOccupationGuards(Path dbPath) throws Exception {
+    var loop = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var ch = new LocalChannel();
+    loop.register(ch).syncUninterruptibly();
+    try (Database db = new Database(dbPath.toString())) {
+      db.applySchema();
+      seedGuildTables(db);
+      AccountDao accounts = new AccountDao(db);
+      CharacterDao characters = new CharacterDao(db);
+      var acc = accounts.findOrCreate("siege_guard_acc", "");
+      var master = characters.create(acc.id(), 0, "GuardMaster", 11);
+      var member = characters.create(acc.id(), 1, "GuardMember", 11);
+      var rivalMaster = characters.create(acc.id(), 2, "RivalMaster", 11);
+
+      int masterId = Math.toIntExact(master.id());
+      int memberId = Math.toIntExact(member.id());
+      int rivalMasterId = Math.toIntExact(rivalMaster.id());
+
+      int guildId = insertGuild(db, "GuardCitadel", masterId, 5, false);
+      int rivalGuildId = insertGuild(db, "RivalCitadel", rivalMasterId, 5, false);
+      insertMember(db, masterId, guildId, "MASTER");
+      insertMember(db, memberId, guildId, "NORMAL");
+      insertMember(db, rivalMasterId, rivalGuildId, "MASTER");
+
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session session = new Session("siege-guard-test", ch, Stage.GAME);
+      session.account("siege_guard_acc");
+
+      try {
+        GuildExpeditionService.occupySiegeZone(dao, guildId, 101, true);
+        GuildExpeditionService.occupySiegeZone(dao, guildId, 102, false);
+        GuildExpeditionService.occupySiegeZone(dao, rivalGuildId, 104, true);
+
+        long nowSec = System.currentTimeMillis() / 1000L;
+        long oldEpochSec = nowSec - 14L * 86400L;
+        upsertAttendedZones(db, guildId, memberId, "101:" + oldEpochSec);
+
+        // Case A: Expired previous-cycle attendance rejected with Result=3
+        session.selectCharacter(member);
+        check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_RECEIVE_SIEGE_REWARD,
+            encodeU32(101)) == 3, "expired previous-cycle attendance must be rejected with Result=3");
+        check(queryLong(db, "SELECT siege_coin FROM guild_siege_member_progress WHERE character_id=" + memberId) == 0L,
+            "expired attendance must not credit siege_coin");
+        check(queryLong(db, "SELECT COUNT(*) FROM guild_siege_reward_claim") == 0L,
+            "expired attendance must not insert reward claim row");
+
+        // Case B: Missing timestamp / malformed attendance entries rejected with Result=3
+        for (String malformed : new String[] {"101", "101:0", "101:-10", "101:abc"}) {
+          upsertAttendedZones(db, guildId, memberId, malformed);
+          check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_RECEIVE_SIEGE_REWARD,
+              encodeU32(101)) == 3, "malformed attendance '" + malformed + "' must be rejected with Result=3");
+          check(queryLong(db, "SELECT siege_coin FROM guild_siege_member_progress WHERE character_id=" + memberId) == 0L,
+              "malformed attendance must not credit siege_coin");
+          check(queryLong(db, "SELECT COUNT(*) FROM guild_siege_reward_claim") == 0L,
+              "malformed attendance must not insert reward claim row");
+        }
+
+        // Case C: Unoccupied (103), rival-occupied (104), and withdrawn (101) zones rejected with Result=2
+        GuildExpeditionService.recordSiegeAttendance(dao, guildId, memberId, 101);
+        GuildExpeditionService.recordSiegeAttendance(dao, guildId, memberId, 102);
+        GuildExpeditionService.recordSiegeAttendance(dao, guildId, memberId, 103);
+        GuildExpeditionService.recordSiegeAttendance(dao, guildId, memberId, 104);
+
+        session.selectCharacter(master);
+        check("OK".equals(dispatchWstrResult(db, session, GuildExpeditionService.OP_GUILD_WITHDRAW_SIEGE,
+            encodeU32(101))), "withdraw zone 101 succeeds");
+
+        session.selectCharacter(member);
+        check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_RECEIVE_SIEGE_REWARD,
+            encodeU32(103)) == 2, "unoccupied zone 103 must be rejected with Result=2");
+        check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_RECEIVE_SIEGE_REWARD,
+            encodeU32(104)) == 2, "rival-occupied zone 104 must be rejected with Result=2");
+        check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_RECEIVE_SIEGE_REWARD,
+            encodeU32(101)) == 2, "withdrawn zone 101 must be rejected with Result=2");
+        check(queryLong(db, "SELECT siege_coin FROM guild_siege_member_progress WHERE character_id=" + memberId) == 0L,
+            "unoccupied/withdrawn/rival claims must not credit siege_coin");
+        check(queryLong(db, "SELECT COUNT(*) FROM guild_siege_reward_claim") == 0L,
+            "unoccupied/withdrawn/rival claims must not insert reward claim rows");
+
+        // Control: Current-cycle attendance + guild OCCUPIED zone 102 still succeeds once, then Result=4
+        check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_RECEIVE_SIEGE_REWARD,
+            encodeU32(102)) == 0, "current-cycle occupied zone 102 must succeed with Result=0");
+        check(queryLong(db, "SELECT siege_coin FROM guild_siege_member_progress WHERE character_id=" + memberId)
+            == GuildExpeditionService.SIEGE_REWARD_COINS, "valid claim credits 100 siege_coin");
+        check(queryLong(db, "SELECT COUNT(*) FROM guild_siege_reward_claim WHERE character_id=" + memberId) == 1L,
+            "valid claim inserts 1 reward claim row");
+        check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_RECEIVE_SIEGE_REWARD,
+            encodeU32(102)) == 4, "duplicate valid claim must return Result=4");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      ch.close().syncUninterruptibly();
+      loop.shutdownGracefully(0, 2, TimeUnit.SECONDS).syncUninterruptibly();
+    }
+  }
+
+  private static void upsertAttendedZones(Database db, int guildId, int characterId, String attendedZones)
+      throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "INSERT INTO guild_siege_member_progress(guild_id,character_id,attended_zones) "
+                + "VALUES(?,?,?) ON CONFLICT(guild_id,character_id) "
+                + "DO UPDATE SET attended_zones=excluded.attended_zones")) {
+      ps.setInt(1, guildId);
+      ps.setInt(2, characterId);
+      ps.setString(3, attendedZones);
+      ps.executeUpdate();
     }
   }
 
