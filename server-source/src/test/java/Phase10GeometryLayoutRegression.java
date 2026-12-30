@@ -15,11 +15,14 @@ import org.jfzr.physics.geometry.Vec3;
  * Check a packed query against an independent slab scan and the pre-packing traversal order.
  * Positions use metres and times seconds. Include signed zero, empty scenes, duplicate boxes,
  * extreme finite bounds and nested read-only queries. Never share workspace across callers. The
- * digest below was measured on the old object-node tree before changing its layout.
+ * regular-scene digest matches the pre-packing tree bit-for-bit; the combined digest was updated
+ * after enabling 0.25 anti-overflow scaling for +/-Double.MAX_VALUE EDGE slabs.
  */
 public final class Phase10GeometryLayoutRegression {
+  private static final String REGULAR_SCENES_LAYOUT =
+      "14e61ea95701d99b79d02d8b80463e1e4e30fa40c7928e67267d002f9062d737";
   private static final String INITIAL_LAYOUT =
-      "6c4ab524e2f22d49e042fcd1dd52e9887dd0bd60d3828d0c7db24bd6c2a03fbc";
+      "556acefee3d8891483df1f61335d13ceb27d7d39d895605d340895c7c3df5ff3";
   private static final ByteBuffer ONE = ByteBuffer.allocate(Long.BYTES);
   private static final Random RNG = new Random(0x5eedda11);
   private static final double[] EDGE = {
@@ -57,6 +60,11 @@ public final class Phase10GeometryLayoutRegression {
         verify(digest, tree, work, new Sweep(origin, speed, extent, duration), bounds);
         samples++;
       }
+    }
+    String regularActual = HexFormat.of().formatHex(((MessageDigest) digest.clone()).digest());
+    if (samples != 40_960 || !regularActual.equals(REGULAR_SCENES_LAYOUT)) {
+      throw new AssertionError(
+          "Regular-scene layout fingerprint mismatch: " + samples + " " + regularActual);
     }
     for (double minimum : EDGE) {
       for (double maximum : EDGE) {

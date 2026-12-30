@@ -213,6 +213,8 @@ public final class SahBvh {
         private double moveFarHalf;
         private double moveOrigin;
         private double moveVelocity;
+        private double axisEntry;
+        private double axisExit;
 
         void reset(Sweep sweep) {
             originX = sweep.origin().x();
@@ -264,70 +266,82 @@ public final class SahBvh {
             return entryMultiAxis(bounds, index, limit);
         }
 
+        private static boolean outsideStationary(double min, double max, double half, double origin) {
+            double low = min - half - origin;
+            double high = max + half - origin;
+            if (!Double.isFinite(low) || !Double.isFinite(high)) {
+                low = min * 0.25 - half * 0.25 - origin * 0.25;
+                high = max * 0.25 + half * 0.25 - origin * 0.25;
+            }
+            return low > 0 || high < 0;
+        }
+
         private double entrySingleAxis(double[] bounds, int index, double limit) {
             int offset = index << 3;
             int s1 = offset + stat1Offset;
-            if (bounds[s1] - stat1Half - stat1Origin > 0 || bounds[s1 + 1] + stat1Half - stat1Origin < 0) {
+            if (outsideStationary(bounds[s1], bounds[s1 + 1], stat1Half, stat1Origin)) {
                 return Double.POSITIVE_INFINITY;
             }
             int s2 = offset + stat2Offset;
-            if (bounds[s2] - stat2Half - stat2Origin > 0 || bounds[s2 + 1] + stat2Half - stat2Origin < 0) {
+            if (outsideStationary(bounds[s2], bounds[s2 + 1], stat2Half, stat2Origin)) {
                 return Double.POSITIVE_INFINITY;
             }
-            double first = (bounds[offset + moveNearOffset] + moveNearHalf - moveOrigin) / moveVelocity;
-            double last = (bounds[offset + moveFarOffset] + moveFarHalf - moveOrigin) / moveVelocity;
+            double nearBound = bounds[offset + moveNearOffset];
+            double farBound = bounds[offset + moveFarOffset];
+            double near = nearBound + moveNearHalf - moveOrigin;
+            double far = farBound + moveFarHalf - moveOrigin;
+            double speed = moveVelocity;
+            if (!Double.isFinite(near) || !Double.isFinite(far)) {
+                near = nearBound * 0.25 + moveNearHalf * 0.25 - moveOrigin * 0.25;
+                far = farBound * 0.25 + moveFarHalf * 0.25 - moveOrigin * 0.25;
+                speed = moveVelocity * 0.25;
+            }
+            double first = Bounds3.safeDivide(near, speed, moveVelocity);
+            double last = Bounds3.safeDivide(far, speed, moveVelocity);
             double entry = first > 0 ? first : 0;
             double exit = last < limit ? last : limit;
             return entry > exit ? Double.POSITIVE_INFINITY : entry;
         }
 
+        private boolean clipAxis(double min, double max, double half, double origin, double rawVelocity) {
+            double low = min - half - origin;
+            double high = max + half - origin;
+            double velocity = rawVelocity;
+            if (!Double.isFinite(low) || !Double.isFinite(high)) {
+                low = min * 0.25 - half * 0.25 - origin * 0.25;
+                high = max * 0.25 + half * 0.25 - origin * 0.25;
+                velocity = rawVelocity * 0.25;
+            }
+            if (rawVelocity == 0) {
+                return !(low > 0 || high < 0);
+            }
+            double near = rawVelocity > 0 ? low : high;
+            double far = rawVelocity > 0 ? high : low;
+            double first = Bounds3.safeDivide(near, velocity, rawVelocity);
+            double last = Bounds3.safeDivide(far, velocity, rawVelocity);
+            if (first > axisEntry) {
+                axisEntry = first;
+            }
+            if (last < axisExit) {
+                axisExit = last;
+            }
+            return axisEntry <= axisExit;
+        }
+
         private double entryMultiAxis(double[] bounds, int index, double limit) {
             int offset = index << 3;
-            double entry = 0;
-            double exit = limit;
-            double xLow = bounds[offset] - halfX - originX;
-            double xHigh = bounds[offset + 1] + halfX - originX;
-            if (velocityX == 0) {
-                if (xLow > 0 || xHigh < 0) {
-                    return Double.POSITIVE_INFINITY;
-                }
-            } else {
-                double first = (velocityX > 0 ? xLow : xHigh) / velocityX;
-                double last = (velocityX > 0 ? xHigh : xLow) / velocityX;
-                entry = first > entry ? first : entry;
-                exit = last < exit ? last : exit;
-                if (entry > exit) {
-                    return Double.POSITIVE_INFINITY;
-                }
+            axisEntry = 0;
+            axisExit = limit;
+            if (!clipAxis(bounds[offset], bounds[offset + 1], halfX, originX, velocityX)) {
+                return Double.POSITIVE_INFINITY;
             }
-            double yLow = bounds[offset + 2] - halfY - originY;
-            double yHigh = bounds[offset + 3] + halfY - originY;
-            if (velocityY == 0) {
-                if (yLow > 0 || yHigh < 0) {
-                    return Double.POSITIVE_INFINITY;
-                }
-            } else {
-                double first = (velocityY > 0 ? yLow : yHigh) / velocityY;
-                double last = (velocityY > 0 ? yHigh : yLow) / velocityY;
-                entry = first > entry ? first : entry;
-                exit = last < exit ? last : exit;
-                if (entry > exit) {
-                    return Double.POSITIVE_INFINITY;
-                }
+            if (!clipAxis(bounds[offset + 2], bounds[offset + 3], halfY, originY, velocityY)) {
+                return Double.POSITIVE_INFINITY;
             }
-            double zLow = bounds[offset + 4] - halfZ - originZ;
-            double zHigh = bounds[offset + 5] + halfZ - originZ;
-            if (velocityZ == 0) {
-                if (zLow > 0 || zHigh < 0) {
-                    return Double.POSITIVE_INFINITY;
-                }
-                return entry;
+            if (!clipAxis(bounds[offset + 4], bounds[offset + 5], halfZ, originZ, velocityZ)) {
+                return Double.POSITIVE_INFINITY;
             }
-            double first = (velocityZ > 0 ? zLow : zHigh) / velocityZ;
-            double last = (velocityZ > 0 ? zHigh : zLow) / velocityZ;
-            entry = first > entry ? first : entry;
-            exit = last < exit ? last : exit;
-            return entry > exit ? Double.POSITIVE_INFINITY : entry;
+            return axisEntry;
         }
     }
 
