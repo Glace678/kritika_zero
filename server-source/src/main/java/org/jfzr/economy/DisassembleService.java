@@ -178,17 +178,33 @@ public final class DisassembleService {
           "DELETE FROM solo_enhance_blessing WHERE instance_id=? AND character_id=?",
           currentInput.id,
           owner);
-      if (TradeModels.tableExists(connection, "character_item_enchants")) {
-        EconomyTransaction.change(
-            connection, "DELETE FROM character_item_enchants WHERE inventory_id=?", currentInput.id);
-      }
-      if (TradeModels.tableExists(connection, "p12_item_jewel_sockets")) {
-        EconomyTransaction.change(
-            connection,
-            "DELETE FROM p12_item_jewel_sockets WHERE character_id=? AND item_row_id=?",
-            owner,
-            currentInput.id);
-      }
+      cleanupExtendedAttributes(connection, owner, currentInput.id);
+    }
+  }
+
+  private static void cleanupExtendedAttributes(Connection connection, long owner, long instanceId)
+      throws SQLException {
+    if (TradeModels.tableExists(connection, "character_item_enchants")) {
+      EconomyTransaction.change(
+          connection, "DELETE FROM character_item_enchants WHERE inventory_id=?", instanceId);
+    }
+    deleteOwnedIfPresent(connection, "p12_item_jewel_sockets", "item_row_id", owner, instanceId);
+    deleteOwnedIfPresent(connection, "p12_item_star_engrave", "item_row_id", owner, instanceId);
+    deleteOwnedIfPresent(
+        connection, "p12_item_star_engrave_pieces", "item_row_id", owner, instanceId);
+    deleteOwnedIfPresent(connection, "p12_base_status_state", "instance_id", owner, instanceId);
+    deleteOwnedIfPresent(connection, "p12_dice_reforge_state", "instance_id", owner, instanceId);
+  }
+
+  private static void deleteOwnedIfPresent(
+      Connection connection, String table, String idColumn, long owner, long instanceId)
+      throws SQLException {
+    if (TradeModels.tableExists(connection, table)) {
+      EconomyTransaction.change(
+          connection,
+          "DELETE FROM " + table + " WHERE character_id=? AND " + idColumn + "=?",
+          owner,
+          instanceId);
     }
   }
 
