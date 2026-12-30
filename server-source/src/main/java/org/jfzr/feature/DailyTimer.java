@@ -46,14 +46,18 @@ public final class DailyTimer {
   }
 
   static long delayToNextCut() {
-    ZonedDateTime zonedDateTime = ZonedDateTime.now(ZONE);
+    return delayToNextCut(ZonedDateTime.now(ZONE));
+  }
+
+  static long delayToNextCut(ZonedDateTime zonedDateTime) {
     ZonedDateTime currentZonedDateTime =
         zonedDateTime.toLocalDate().atTime(LocalTime.of(6, 0)).atZone(ZONE);
     if (!currentZonedDateTime.isAfter(zonedDateTime)) {
       currentZonedDateTime = currentZonedDateTime.plusDays(1L);
     }
 
-    return Math.max(1L, Duration.between(zonedDateTime, currentZonedDateTime).getSeconds());
+    long nanos = Duration.between(zonedDateTime, currentZonedDateTime).toNanos();
+    return Math.max(1L, Math.ceilDiv(nanos, TimeUnit.SECONDS.toNanos(1)));
   }
 
   private static void fire(GameContext gameContext, FeatureHandler featureHandler) {
@@ -61,22 +65,8 @@ public final class DailyTimer {
       int number = 0;
 
       for (Session clientSession : gameContext.sessions().all()) {
-        if (clientSession != null && clientSession.channel().isActive()) {
-          long characterId = (long) clientSession.characterId();
-          if (characterId > 0L) {
-            DailyGrants.onLogin(
-                gameContext,
-                clientSession,
-                featureHandler.service(),
-                featureHandler.db(),
-                clientSession.accountId(),
-                characterId);
-            GoldSender.sendField(
-                gameContext, clientSession, 7, featureHandler.db().reviveStone(characterId));
-            GoldSender.sendField(
-                gameContext, clientSession, 6, featureHandler.db().reviveDaily(characterId));
-            number++;
-          }
+        if (refreshSession(gameContext, featureHandler, clientSession)) {
+          number++;
         }
       }
 
@@ -86,5 +76,20 @@ public final class DailyTimer {
     } catch (Throwable failure) {
       log.warn("[daily] \u5b9a\u65f6\u8865\u53d1\u5931\u8d25: {}", failure.toString());
     }
+  }
+
+  private static boolean refreshSession(
+      GameContext context, FeatureHandler features, Session session) {
+    if (session == null || !session.channel().isActive()) {
+      return false;
+    }
+    long role = session.characterId();
+    if (role <= 0) {
+      return false;
+    }
+    DailyGrants.onLogin(context, session, features.service(), features.db(), session.accountId(), role);
+    GoldSender.sendField(context, session, 7, features.db().reviveStone(role));
+    GoldSender.sendField(context, session, 6, features.db().reviveDaily(role));
+    return true;
   }
 }
