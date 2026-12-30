@@ -20,6 +20,16 @@ import org.jfzr.protocol.SdbSectorReader;
 import org.jfzr.session.Session;
 
 final class StageFixedRoster {
+  static final String SECTOR_FIXED_SQL = "SELECT f.Id,f.Position,f.Direction,f.Scale FROM FixedNpc f WHERE"
+      + " f._parent_table='Sector' AND CAST(f._parent_row_id AS INTEGER)=? ORDER BY"
+      + " CAST(f._ordinal AS INTEGER),f.row_id";
+  // Start with the requested sector's quest rows; both parent expressions use the catalog indexes.
+  static final String QUEST_FIXED_SQL = "SELECT"
+      + " f.Id,f.Position,f.Direction,f.Scale,q.Visible,q.QuestId,q.QuestType,q.MinimumDifficulty"
+      + " FROM FixedNpcByQuest q CROSS JOIN FixedNpc f WHERE q._parent_table='Sector'"
+      + " AND CAST(q._parent_row_id AS INTEGER)=? AND f._parent_table='FixedNpcByQuest'"
+      + " AND CAST(f._parent_row_id AS INTEGER)=q.row_id ORDER BY CAST(q._ordinal AS INTEGER),f.row_id";
+
   private final GameContext context;
 
   StageFixedRoster(GameContext context) { this.context = context; }
@@ -50,10 +60,7 @@ final class StageFixedRoster {
       Connection connection, long currentRequireSector, Map<String, Fixed> orderedLookup)
       throws SQLException {
     try (PreparedStatement findFixedNpc =
-        connection.prepareStatement(
-            "SELECT f.Id,f.Position,f.Direction,f.Scale FROM FixedNpc f WHERE"
-                + " f._parent_table='Sector' AND CAST(f._parent_row_id AS INTEGER)=? ORDER BY"
-                + " CAST(f._ordinal AS INTEGER),f.row_id")) {
+        connection.prepareStatement(SECTOR_FIXED_SQL)) {
       findFixedNpc.setLong(1, currentRequireSector);
 
       try (ResultSet rows = findFixedNpc.executeQuery()) {
@@ -72,22 +79,16 @@ final class StageFixedRoster {
       Map<String, Fixed> orderedLookup)
       throws SQLException {
     try (PreparedStatement findFixedNpcByQuest =
-        connection.prepareStatement(
-            "SELECT"
-                + " f.Id,f.Position,f.Direction,f.Scale,q.Visible,q.QuestId,q.QuestType,q.MinimumDifficulty"
-                + " FROM FixedNpcByQuest q JOIN FixedNpc f ON f._parent_table='FixedNpcByQuest'"
-                + " AND CAST(f._parent_row_id AS INTEGER)=q.row_id WHERE q._parent_table='Sector'"
-                + " AND CAST(f._parent_row_id AS INTEGER)=q.row_id AND CAST(q._parent_row_id AS"
-                + " INTEGER)=? ORDER BY CAST(q._ordinal AS INTEGER),f.row_id")) {
+        connection.prepareStatement(QUEST_FIXED_SQL)) {
       findFixedNpcByQuest.setLong(1, currentRequireSector);
-      FixedQuestSnapshot snapshot = null;
       try (ResultSet currentRows = findFixedNpcByQuest.executeQuery()) {
-        while (currentRows.next()) {
-          if (snapshot == null) {
-            snapshot = fixedQuestSnapshot(connection, clientSession);
-          }
-          applyFixedQuestRow(snapshot, clientSession, currentRows, orderedLookup);
+        if (!currentRows.next()) {
+          return;
         }
+        FixedQuestSnapshot snapshot = fixedQuestSnapshot(connection, clientSession);
+        do {
+          applyFixedQuestRow(snapshot, clientSession, currentRows, orderedLookup);
+        } while (currentRows.next());
       }
     }
   }

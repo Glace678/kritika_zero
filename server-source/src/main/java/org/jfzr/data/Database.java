@@ -353,39 +353,52 @@ public final class Database implements AutoCloseable {
         statement.execute(sql);
       }
 
-      // Fresh/minimal probe databases may not have imported SDB tables yet.
-      ensureCatalogIndex(
-          connection,
-          "ClassInfo",
-          java.util.Set.of("classtype"),
-          "CREATE INDEX IF NOT EXISTS idx_track4_class_type_numeric ON ClassInfo(CAST(ClassType AS"
-              + " INTEGER))");
-      ensureCatalogIndex(
-          connection,
-          "Sector",
-          java.util.Set.of("_parent_table", "_parent_row_id", "id"),
-          "CREATE INDEX IF NOT EXISTS idx_track4_sector_parent_id ON"
-              + " Sector(_parent_table,_parent_row_id,Id)");
-      ensureCatalogIndex(
-          connection,
-          "Projectile",
-          java.util.Set.of("skillids", "id", "attackpowerrate"),
-          "CREATE INDEX IF NOT EXISTS idx_p22_projectile_skill_rate ON"
-              + " Projectile(SkillIds,Id,AttackPowerRate)"
-              + " WHERE SkillIds IS NOT NULL AND AttackPowerRate IS NOT NULL");
-      ensureCatalogIndex(
-          connection,
-          "Skill",
-          java.util.Set.of("actionlistinfo_startactionid", "skilltype"),
-          "CREATE INDEX IF NOT EXISTS idx_p22_skill_active_start ON"
-              + " Skill(ActionListInfo_StartActionId) WHERE SkillType='ACTIVE'");
-      // Both indexes are derived solely from immutable authored fields; no role data is read.
-      var questColumns = catalogColumns(connection, "Quest");
-      if (questColumns.contains("id")) {
-        ensureQuestMembershipIndex(statement, questColumns, "StageIds", "idx_quest_stage_members");
-        ensureQuestMembershipIndex(statement, questColumns,
-            "AcceptCondition_PrecedingQuests", "idx_quest_prerequisite_members");
-      }
+      installCatalogIndexes(connection, statement);
+    }
+  }
+
+  private static void installCatalogIndexes(Connection connection, Statement statement)
+      throws SQLException {
+    // Fresh/minimal probe databases may not have imported SDB tables yet.
+    ensureCatalogIndex(
+        connection,
+        "ClassInfo",
+        java.util.Set.of("classtype"),
+        "CREATE INDEX IF NOT EXISTS idx_track4_class_type_numeric ON ClassInfo(CAST(ClassType AS"
+            + " INTEGER))");
+    ensureCatalogIndex(
+        connection,
+        "Sector",
+        java.util.Set.of("_parent_table", "_parent_row_id", "id"),
+        "CREATE INDEX IF NOT EXISTS idx_track4_sector_parent_id ON"
+            + " Sector(_parent_table,_parent_row_id,Id)");
+    ensureCatalogIndex(
+        connection,
+        "Projectile",
+        java.util.Set.of("skillids", "id", "attackpowerrate"),
+        "CREATE INDEX IF NOT EXISTS idx_p22_projectile_skill_rate ON"
+            + " Projectile(SkillIds,Id,AttackPowerRate)"
+            + " WHERE SkillIds IS NOT NULL AND AttackPowerRate IS NOT NULL");
+    ensureCatalogIndex(
+        connection,
+        "Skill",
+        java.util.Set.of("actionlistinfo_startactionid", "skilltype"),
+        "CREATE INDEX IF NOT EXISTS idx_p22_skill_active_start ON"
+            + " Skill(ActionListInfo_StartActionId) WHERE SkillType='ACTIVE'");
+    ensureCatalogIndex(connection, "FixedNpc",
+        java.util.Set.of("_parent_table", "_parent_row_id", "_ordinal", "row_id"),
+        "CREATE INDEX IF NOT EXISTS idx_p22_fixednpc_numeric_parent ON FixedNpc"
+            + "(_parent_table,CAST(_parent_row_id AS INTEGER),CAST(_ordinal AS INTEGER),row_id)");
+    ensureCatalogIndex(connection, "FixedNpcByQuest",
+        java.util.Set.of("_parent_table", "_parent_row_id", "_ordinal", "row_id"),
+        "CREATE INDEX IF NOT EXISTS idx_p22_fixedquest_numeric_parent ON FixedNpcByQuest"
+            + "(_parent_table,CAST(_parent_row_id AS INTEGER),CAST(_ordinal AS INTEGER),row_id)");
+    // Both indexes are derived solely from immutable authored fields; no role data is read.
+    var questColumns = catalogColumns(connection, "Quest");
+    if (questColumns.contains("id")) {
+      ensureQuestMembershipIndex(statement, questColumns, "StageIds", "idx_quest_stage_members");
+      ensureQuestMembershipIndex(statement, questColumns,
+          "AcceptCondition_PrecedingQuests", "idx_quest_prerequisite_members");
     }
   }
 
