@@ -36,6 +36,8 @@ public final class LauncherApi implements AutoCloseable {
   private final ConcurrentMap<String, LauncherApi.Credential> sessions = new ConcurrentHashMap<>();
   private final ConcurrentMap<String, LauncherApi.Credential> tickets = new ConcurrentHashMap<>();
   private final ConcurrentMap<String, String> localLaunches = new ConcurrentHashMap<>();
+  private final LauncherAccounts.AuthRateLimiter authRateLimiter =
+      new LauncherAccounts.AuthRateLimiter();
 
   public LauncherApi(GameContext inputCtx) throws Exception {
     this.ctx = inputCtx;
@@ -189,24 +191,10 @@ public final class LauncherApi implements AutoCloseable {
     LauncherAccounts launcherAccounts = new LauncherAccounts(this.ctx.database());
     switch (path) {
       case "/api/register":
-        launcherAccounts.register(
-            lookup.getOrDefault("account", ""), lookup.getOrDefault("password", ""));
-        reply(httpExchange, 200, "message", "注册成功，请登录");
+        handleRegister(httpExchange, launcherAccounts, lookup);
         return;
       case "/api/login":
-        String currentAccount = lookup.getOrDefault("account", "");
-        if (launcherAccounts.authenticate(currentAccount, lookup.getOrDefault("password", ""))) {
-          reply(
-              httpExchange,
-              200,
-              "session",
-              this.issue(this.sessions, currentAccount, 86400000L),
-              "account",
-              currentAccount);
-          return;
-        }
-
-        reply(httpExchange, 401, "error", "账号或密码错误，或账号已停用");
+        handleLogin(httpExchange, launcherAccounts, lookup);
         return;
       case "/api/ticket":
         replyWithTicket(httpExchange, lookup);
@@ -236,6 +224,62 @@ public final class LauncherApi implements AutoCloseable {
       default:
         reply(httpExchange, 404, "error", "接口不存在");
     }
+  }
+
+  private void handleRegister(
+      HttpExchange httpExchange,
+      LauncherAccounts launcherAccounts,
+      HashMap<String, String> lookup)
+      throws Exception {
+    String account = lookup.getOrDefault("account", "");
+    String password = lookup.getOrDefault("password", "");
+    String remoteIp = extractRemoteIp(httpExchange);
+    if (this.authRateLimiter.isBlocked(account, remoteIp)) {
+      reply(httpExchange, 429, "error", "请求过于频繁，请稍后重试");
+      return;
+    }
+    try {
+      launcherAccounts.register(account, password);
+      this.authRateLimiter.recordSuccess(account);
+      reply(httpExchange, 200, "message", "注册成功，请登录");
+    } catch (IllegalArgumentException failure) {
+      this.authRateLimiter.recordFailure(account, remoteIp);
+      throw failure;
+    }
+  }
+
+  private void handleLogin(
+      HttpExchange httpExchange,
+      LauncherAccounts launcherAccounts,
+      HashMap<String, String> lookup)
+      throws Exception {
+    String currentAccount = lookup.getOrDefault("account", "");
+    String password = lookup.getOrDefault("password", "");
+    String remoteIp = extractRemoteIp(httpExchange);
+    if (this.authRateLimiter.isBlocked(currentAccount, remoteIp)) {
+      reply(httpExchange, 429, "error", "请求过于频繁，请稍后重试");
+      return;
+    }
+    if (launcherAccounts.authenticate(currentAccount, password)) {
+      this.authRateLimiter.recordSuccess(currentAccount);
+      reply(
+          httpExchange,
+          200,
+          "session",
+          this.issue(this.sessions, currentAccount, 86400000L),
+          "account",
+          currentAccount);
+      return;
+    }
+    this.authRateLimiter.recordFailure(currentAccount, remoteIp);
+    reply(httpExchange, 401, "error", "账号或密码错误，或账号已停用");
+  }
+
+  private static String extractRemoteIp(HttpExchange httpExchange) {
+    InetSocketAddress remote = httpExchange == null ? null : httpExchange.getRemoteAddress();
+    return (remote != null && remote.getAddress() != null)
+        ? remote.getAddress().getHostAddress()
+        : "";
   }
 
   private void replyWithTicket(HttpExchange httpExchange, HashMap<String, String> lookup)
@@ -342,6 +386,7 @@ public final class LauncherApi implements AutoCloseable {
     this.sessions.clear();
     this.tickets.clear();
     this.localLaunches.clear();
+    this.authRateLimiter.reset();
   }
 
   private static record Credential(String account, long expires) {}

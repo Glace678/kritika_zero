@@ -25,6 +25,7 @@ import org.jfzr.feature.FeatureConfig;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
 import org.jfzr.game.GameContext;
+import org.jfzr.launcher.LauncherAccounts;
 import org.jfzr.launcher.LauncherApi;
 import org.jfzr.protocol.ClientLogon;
 import org.jfzr.protocol.GameBatch;
@@ -45,11 +46,14 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
   private static final int MAX_PASSWORD_LEN = 128;
   private static final Pattern ACCOUNT_PATTERN = Pattern.compile("^[A-Za-z0-9_]{3,32}$");
   private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+  private static final String DUMMY_PBKDF2_HASH = initDummyPbkdf2Hash();
   private static final int OP_LOGON = 28971;
   private static final int OP_LOGON_RESULT = 22454;
   private final GameContext ctx;
   private final LoginBusinessFrames loginFrames;
   private final GatewayBusinessRequests requests;
+  private final LauncherAccounts.AuthRateLimiter rateLimiter =
+      new LauncherAccounts.AuthRateLimiter();
 
   public GatewayHandler(GameContext inputCtx) {
     this.ctx = inputCtx;
@@ -127,23 +131,30 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
       ClientLogon clientLogon = ClientLogon.read(packet);
       String account = clientLogon.account() == null ? "" : clientLogon.account();
       String loginKey = clientLogon.loginKey() == null ? "" : clientLogon.loginKey().replace("\u0000", "");
-      if (!isValidAccountName(account) || loginKey.isEmpty()) {
+      if (!isValidAccountName(account) || loginKey.isEmpty() || loginKey.length() > MAX_PASSWORD_LEN) {
         rejectLogOn(clientSession, account, "invalid account or empty credential");
         return;
       }
+      String remoteIp = extractRemoteIp(clientSession);
+      if (this.rateLimiter.isBlocked(account, remoteIp)) {
+        rejectLogOn(clientSession, account, "rate limit exceeded");
+        return;
+      }
       if (!LauncherApi.acceptNativeLogon(account, loginKey, false)) {
+        this.rateLimiter.recordFailure(account, remoteIp);
         rejectLogOn(clientSession, account, "missing/expired launcher authorization");
         return;
       }
       long accountId = resolveAuthenticatedAccountId(account, loginKey);
       if (accountId <= 0L) {
+        this.rateLimiter.recordFailure(account, remoteIp);
         rejectLogOn(clientSession, account, "invalid credentials or unknown account");
         return;
       }
-      String remoteIp = extractRemoteIp(clientSession);
       var activeBan =
           org.jfzr.fairplay.FairPlayBanStore.activeBan(this.ctx.database(), account, 0L, remoteIp);
       if (activeBan != null) {
+        this.rateLimiter.recordFailure(account, remoteIp);
         log.warn(
             "[FairPlay] rejected suspended login account={} ip={} banId={} reason={}",
             account,
@@ -154,6 +165,7 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
         closeChannelQuietly(clientSession);
         return;
       }
+      this.rateLimiter.recordSuccess(account);
       clientSession.account(account);
       clientSession.accountId(accountId);
       log.info("[Gateway] ★ LogOn: account='{}' accountId={} credential=redacted", account, accountId);
@@ -331,6 +343,7 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
         return existing;
       }
       if (!allowTestAutoCreate() || password.length() < MIN_PASSWORD_LEN) {
+        verifyDummyPassword(password);
         return -1L;
       }
       return createTestAccount(connection, account, password);
@@ -349,10 +362,14 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
         if (!rows.next()) {
           return 0L;
         }
-        if (rows.getInt(3) != 0 || !verifySaltedPassword(password, rows.getString(2))) {
+        long id = rows.getLong(1);
+        String storedHash = rows.getString(2);
+        boolean banned = rows.getInt(3) != 0;
+        if (banned) {
+          verifyDummyPassword(password);
           return -1L;
         }
-        return rows.getLong(1);
+        return verifyPasswordConstantTime(password, storedHash) ? id : -1L;
       }
     }
   }
@@ -386,13 +403,51 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
         + Base64.getEncoder().encodeToString(derived);
   }
 
+  private static String initDummyPbkdf2Hash() {
+    try {
+      byte[] seed = new byte[SALT_BYTES];
+      SECURE_RANDOM.nextBytes(seed);
+      return hashSaltedPassword(HexFormat.of().formatHex(seed));
+    } catch (GeneralSecurityException failure) {
+      throw new IllegalStateException("PBKDF2WithHmacSHA256 unavailable", failure);
+    }
+  }
+
+  public static boolean verifyDummyPassword(String password) throws GeneralSecurityException {
+    return verifySaltedPassword(password, DUMMY_PBKDF2_HASH);
+  }
+
+  public static boolean verifyPasswordConstantTime(String password, String storedHash)
+      throws GeneralSecurityException {
+    if (password == null || password.isEmpty()) {
+      return false;
+    }
+    if (storedHash != null && storedHash.startsWith("pbkdf2$")) {
+      Boolean matched = tryVerifyPbkdf2(password, storedHash);
+      if (matched != null) {
+        return matched;
+      }
+      verifyDummyPassword(password);
+      return false;
+    }
+    if (storedHash != null && storedHash.startsWith("sha256$")) {
+      if (verifySaltedSha256(password, storedHash)) {
+        return true;
+      }
+      verifyDummyPassword(password);
+      return false;
+    }
+    verifyDummyPassword(password);
+    return false;
+  }
+
   public static boolean verifySaltedPassword(String password, String storedHash)
       throws GeneralSecurityException {
     if (password == null || password.isEmpty() || storedHash == null || storedHash.isBlank()) {
       return false;
     }
     if (storedHash.startsWith("pbkdf2$")) {
-      return verifyPbkdf2(password, storedHash);
+      return Boolean.TRUE.equals(tryVerifyPbkdf2(password, storedHash));
     }
     if (storedHash.startsWith("sha256$")) {
       return verifySaltedSha256(password, storedHash);
@@ -400,11 +455,11 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
     return false;
   }
 
-  private static boolean verifyPbkdf2(String password, String storedHash)
+  private static Boolean tryVerifyPbkdf2(String password, String storedHash)
       throws GeneralSecurityException {
     String[] parts = storedHash.split("\\$");
     if (parts.length != 4) {
-      return false;
+      return null;
     }
     int iterations;
     byte[] salt;
@@ -414,10 +469,10 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
       salt = Base64.getDecoder().decode(parts[2]);
       expected = Base64.getDecoder().decode(parts[3]);
     } catch (IllegalArgumentException malformed) {
-      return false;
+      return null;
     }
     if (iterations < 10_000 || iterations > 2_000_000 || salt.length < 8) {
-      return false;
+      return null;
     }
     return MessageDigest.isEqual(derivePbkdf2(password, salt, iterations), expected);
   }
