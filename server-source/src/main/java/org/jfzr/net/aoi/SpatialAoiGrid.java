@@ -166,6 +166,9 @@ public final class SpatialAoiGrid<T> {
     }
 
     public void update(Session clientSession) {
+      if (clientSession == null) {
+        return;
+      }
       float[] position = clientSession.scenePosition();
       if (position == null
           || position.length < 3
@@ -191,19 +194,28 @@ public final class SpatialAoiGrid<T> {
     }
 
     private static boolean isLiveVillageSession(Session session, SessionManager manager) {
+      float[] pos = session == null ? null : session.scenePosition();
       return session != null
+          && manager != null
           && session.channel().isActive()
           && manager.get(session.id()) == session
           && session.stage() == Stage.GAME
           && session.villageEntry()
           && session.characterId() > 0
           && session.currentStage() != null
-          && !session.currentStage().isBlank();
+          && !session.currentStage().isBlank()
+          && pos != null
+          && pos.length >= 3;
     }
 
     public Collection<Session> candidates(Session clientSession, SessionManager manager) {
-      if (!clientSession.villageEntry() || clientSession.scenePosition() == null) {
-        return manager.byStage(Stage.GAME);
+      if (clientSession == null
+          || !isLiveVillageSession(clientSession, manager)
+          || clientSession.scenePosition() == null) {
+        if (clientSession != null) {
+          grid.remove(clientSession);
+        }
+        return List.of();
       }
 
       update(clientSession);
