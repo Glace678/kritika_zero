@@ -51,6 +51,7 @@ public final class StageClearRewardsRegression {
     }
     verifyAuthorityGate();
     verifyServerAuthoritativeClearTime();
+    verifyServerAuthoritativeClearTimeEdgeCases();
     if (args.length == 1) {
       dailySettlement(java.nio.file.Path.of(args[0]).toRealPath());
     }
@@ -1103,7 +1104,7 @@ public final class StageClearRewardsRegression {
     }
   }
 
-  private static void verifyServerAuthoritativeClearTime() throws Exception {
+  private static void verifyServerAuthoritativeClearTimeEdgeCases() throws Exception {
     var root = java.nio.file.Files.createTempDirectory("stage-clear-server-time-");
     var resources = root.resolve("res");
     var dbPath = root.resolve("fixture.sqlite");

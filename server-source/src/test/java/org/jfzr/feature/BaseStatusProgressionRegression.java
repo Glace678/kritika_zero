@@ -439,18 +439,21 @@ public final class BaseStatusProgressionRegression {
         <?xml version="1.0" encoding="UTF-8"?>
         <allm>
           <item type="Apple::Sdb::BaseStatusOptionDetail">
+            <Id value="BASE_OPT_MAIN"/>
             <Statuses><item><Id value="NEG_STEPS"/><ValueRange value="(10,50)"/></item></Statuses>
             <IncreaseStep value="5"/><MaxSteps value="-1"/><IncreaseGoldCost value="100"/>
             <IncreaseMaterialItemId value="MAT_BASE_UP"/><IncreaseMaterialCount value="1"/>
             <CooldownSeconds value="60"/>
           </item>
           <item type="Apple::Sdb::BaseStatusOptionDetail">
+            <Id value="BASE_OPT_MAIN"/>
             <Statuses><item><Id value="OVERFLOW_INC_MAT"/><ValueRange value="(10,50)"/></item></Statuses>
             <IncreaseStep value="5"/><MaxSteps value="2"/><IncreaseGoldCost value="100"/>
             <IncreaseMaterialItemId value="MAT_BASE_UP"/><IncreaseMaterialCount value="4294967296"/>
             <CooldownSeconds value="60"/>
           </item>
           <item type="Apple::Sdb::BaseStatusOptionDetail">
+            <Id value="BASE_OPT_MAIN"/>
             <Statuses><item><Id value="OVERFLOW_CHG_MAT"/><ValueRange value="(10,50)"/></item></Statuses>
             <IncreaseStep value="5"/><MaxSteps value="2"/><IncreaseGoldCost value="100"/>
             <IncreaseMaterialItemId value="MAT_BASE_UP"/><IncreaseMaterialCount value="1"/>
@@ -458,26 +461,31 @@ public final class BaseStatusProgressionRegression {
             <CooldownSeconds value="60"/>
           </item>
           <item type="Apple::Sdb::BaseStatusOptionDetail">
+            <Id value="BASE_OPT_MAIN"/>
             <Statuses><item><Id value="BAD_NUMBER"/><ValueRange value="(10,50)"/></item></Statuses>
             <IncreaseStep value="abc"/><MaxSteps value="2"/><IncreaseGoldCost value="100"/>
             <CooldownSeconds value="60"/>
           </item>
           <item type="Apple::Sdb::BaseStatusOptionDetail">
+            <Id value="BASE_OPT_MAIN"/>
             <Statuses><item><Id value="BAD_GOLD"/><ValueRange value="(10,50)"/></item></Statuses>
             <IncreaseStep value="5"/><MaxSteps value="2"/><IncreaseGoldCost value="not_a_number"/>
             <CooldownSeconds value="60"/>
           </item>
           <item type="Apple::Sdb::BaseStatusOptionDetail">
+            <Id value="BASE_OPT_MAIN"/>
             <Statuses><item><Id value="OVERFLOW_CD_SEC"/><ValueRange value="(10,50)"/></item></Statuses>
             <IncreaseStep value="5"/><MaxSteps value="2"/><IncreaseGoldCost value="100"/>
             <CooldownSeconds value="%d"/>
           </item>
           <item type="Apple::Sdb::BaseStatusOptionDetail">
+            <Id value="BASE_OPT_MAIN"/>
             <Statuses><item><Id value="NEG_CD_MS"/><ValueRange value="(10,50)"/></item></Statuses>
             <IncreaseStep value="5"/><MaxSteps value="2"/><IncreaseGoldCost value="100"/>
             <CooldownMs value="-5"/>
           </item>
           <item type="Apple::Sdb::BaseStatusOptionDetail">
+            <Id value="BASE_OPT_MAIN"/>
             <Statuses><item><Id value="HUGE_CD_MS"/><ValueRange value="(10,50)"/></item></Statuses>
             <IncreaseStep value="5"/><MaxSteps value="2"/><IncreaseGoldCost value="100"/>
             <ChangeGoldCost value="200"/><ChangeMaterialItemId value="MAT_BASE_CHG"/><ChangeMaterialCount value="1"/>
@@ -511,7 +519,7 @@ public final class BaseStatusProgressionRegression {
     System.setProperty("jfzr.resourceRoot", malformedRoot.toString());
     try {
       Map<String, BaseStatusXmlCatalog.BaseStatusRule> baseRules =
-          BaseStatusXmlCatalog.loadBaseStatusRules(db);
+          BaseStatusXmlCatalog.loadBaseStatusRules(db).getOrDefault("BASE_OPT_MAIN", Map.of());
       check(!baseRules.containsKey("NEG_STEPS"), "Negative MaxSteps must be rejected");
       check(!baseRules.containsKey("OVERFLOW_INC_MAT"), "Overflow IncreaseMaterialCount must be rejected");
       check(!baseRules.containsKey("OVERFLOW_CHG_MAT"), "Overflow ChangeMaterialCount must be rejected");
