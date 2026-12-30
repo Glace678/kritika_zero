@@ -23,7 +23,7 @@ public final class SboxCryptor implements ICryptor {
     this.counter = inputKeyInit;
   }
 
-  public static byte[] encodeTable() {
+  private static byte[] rawEncodeTable() {
     byte[] payload = TABLE_ENCODE;
     if (payload == null) {
       synchronized (SboxCryptor.class) {
@@ -37,7 +37,7 @@ public final class SboxCryptor implements ICryptor {
     return payload;
   }
 
-  public static byte[] decodeTable() {
+  private static byte[] rawDecodeTable() {
     byte[] payload = TABLE_DECODE;
     if (payload == null) {
       synchronized (SboxCryptor.class) {
@@ -51,12 +51,20 @@ public final class SboxCryptor implements ICryptor {
     return payload;
   }
 
+  public static byte[] encodeTable() {
+    return rawEncodeTable().clone();
+  }
+
+  public static byte[] decodeTable() {
+    return rawDecodeTable().clone();
+  }
+
   public static SboxCryptor forClientUplink(int forClientUplinkIndex) {
-    return new SboxCryptor(decodeTable(), "DefaultCryptor/dec-uplink", forClientUplinkIndex);
+    return new SboxCryptor(rawDecodeTable(), "DefaultCryptor/dec-uplink", forClientUplinkIndex);
   }
 
   public static SboxCryptor forServerDownlink(int forServerDownlinkIndex) {
-    return new SboxCryptor(encodeTable(), "DefaultCryptor/enc-downlink", forServerDownlinkIndex);
+    return new SboxCryptor(rawEncodeTable(), "DefaultCryptor/enc-downlink", forServerDownlinkIndex);
   }
 
   private static byte[] load(String loadKey) {
