@@ -134,16 +134,16 @@ public final class MonsterAiScheduler implements AutoCloseable {
       pool = detachTimer();
     }
     clearAttackWindows();
-    if (pool == null) {
-      return;
+    if (pool != null) {
+      pool.shutdownNow();
+      try {
+        pool.awaitTermination(2L, TimeUnit.SECONDS);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        log.warn("[ai] Interrupted while stopping MonsterAiScheduler");
+      }
     }
-    pool.shutdownNow();
-    try {
-      pool.awaitTermination(2L, TimeUnit.SECONDS);
-    } catch (InterruptedException interrupted) {
-      Thread.currentThread().interrupt();
-      log.warn("[ai] Interrupted while stopping MonsterAiScheduler");
-    }
+    outbox.clear();
   }
 
   // Called only under the scheduler lock. Never wait for a worker while holding it.
@@ -234,6 +234,15 @@ public final class MonsterAiScheduler implements AutoCloseable {
       attackers.clear();
     }
     clearAttackWindows();
+    outbox.clear();
+  }
+
+  public int outboxPendingCount() {
+    return outbox.pendingSize();
+  }
+
+  public long outboxDroppedCount() {
+    return outbox.droppedCount();
   }
 
   public AttackWindowSnapshot attackWindowSnapshot(int targetSerial) {
