@@ -9,6 +9,7 @@ import io.netty.util.concurrent.EventExecutorGroup;
 import io.netty.util.internal.ThreadExecutorMap;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -23,6 +24,7 @@ import org.jfzr.game.GameContext;
 import org.jfzr.net.WriteBatchScope;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.pvp.arena.autobattle.AutoBattleRooms;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -172,6 +174,7 @@ public final class P12WaveRouter {
       AtomicBoolean stockWalletDirty,
       List<P12StockSaveBridge.InventorySlotSync> stockInventorySync,
       List<FeatureDb.InventoryChange> acquiredItems) {
+    AtomicReference<AutoBattleRooms.OpponentEndPush> opponentPush = new AtomicReference<>();
     boolean handled =
         dispatchInternal(
             context.database(),
@@ -181,11 +184,16 @@ public final class P12WaveRouter {
             reply -> context.sendPacket(clientSession, reply),
             stockWalletDirty,
             stockInventorySync,
-            acquiredItems);
+            acquiredItems,
+            opponentPush);
     P12StockSyncSender.syncAfterCommit(
         context, clientSession, stockWalletDirty.get(), stockInventorySync);
     if (!acquiredItems.isEmpty()) {
       P12WaveHandlers.syncStockAssets(context, clientSession, false, acquiredItems);
+    }
+    AutoBattleRooms.OpponentEndPush push = opponentPush.get();
+    if (push != null) {
+      pushAutoBattleEndToOpponent(context, batchEngine, clientSession, packet.opcode(), push);
     }
     return handled;
   }
@@ -202,7 +210,7 @@ public final class P12WaveRouter {
       Packet packet,
       Consumer<Packet> replySink) {
     return dispatchInternal(
-        database, explicitBatchEngine, clientSession, packet, replySink, null, null, null);
+        database, explicitBatchEngine, clientSession, packet, replySink, null, null, null, null);
   }
 
   private static boolean dispatchInternal(
@@ -213,7 +221,8 @@ public final class P12WaveRouter {
       Consumer<Packet> replySink,
       AtomicBoolean stockWalletDirty,
       List<P12StockSaveBridge.InventorySlotSync> stockInventorySync,
-      List<FeatureDb.InventoryChange> acquiredItems) {
+      List<FeatureDb.InventoryChange> acquiredItems,
+      AtomicReference<AutoBattleRooms.OpponentEndPush> opponentPush) {
     if (!isEnabled() || database == null || clientSession == null || packet == null) {
       return false;
     }
@@ -234,6 +243,10 @@ public final class P12WaveRouter {
     int characterId = Math.max(0, clientSession.characterId());
     Map<String, Object> overrides =
         P12WaveHandlers.applyBusinessLogic(stateDao, clientSession, routeSchema, packet);
+    Object rawPush = overrides.remove(AutoBattleRooms.OPPONENT_END_PUSH_KEY);
+    if (opponentPush != null && rawPush instanceof AutoBattleRooms.OpponentEndPush push) {
+      opponentPush.set(push);
+    }
     P12WaveHandlers.collectStockSync(overrides, stockWalletDirty, acquiredItems);
     if (stockInventorySync != null
         && overrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> slots) {
@@ -272,6 +285,64 @@ public final class P12WaveRouter {
       }
     }
     return true;
+  }
+
+  private static void pushAutoBattleEndToOpponent(
+      GameContext context,
+      SqliteWriteBatchEngine batchEngine,
+      Session requesterSession,
+      int c2sOpcode,
+      AutoBattleRooms.OpponentEndPush push) {
+    Session opponentSession = findActiveOpponentSession(context, requesterSession, push.characterId());
+    if (opponentSession == null) {
+      return;
+    }
+    P12BinaryWireCodec.RouteSchema routeSchema = P12BinaryWireCodec.route(c2sOpcode);
+    if (routeSchema == null || !routeSchema.emitsReply()) {
+      return;
+    }
+    P12WaveStateDao stateDao =
+        resolveStateDao(context.database(), batchEngine, opponentSession.channel());
+    if (!AutoBattleRooms.consumePendingReceiptForPush(stateDao, push.characterId(), push.battleId())) {
+      return;
+    }
+    Map<String, Object> pushOverrides = new LinkedHashMap<>();
+    String account = opponentSession.account() == null ? "" : opponentSession.account();
+    pushOverrides.put("Result", 0);
+    pushOverrides.put("PlayerSerial", opponentSession.playerSerial());
+    pushOverrides.put("RequesterPlayerId", account);
+    pushOverrides.put("RequesterAccountId", account);
+    pushOverrides.put("OidPlayer", (long) Math.max(0, opponentSession.characterId()));
+    pushOverrides.putAll(push.replyFields());
+    try {
+      Packet pushPacket = P12BinaryWireCodec.encodeReply(routeSchema, pushOverrides);
+      context.sendPacket(opponentSession, pushPacket);
+      if (push.goldSync()) {
+        P12StockSyncSender.syncAfterCommit(context, opponentSession, true, List.of());
+      }
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[p12] Failed to push auto-battle end receipt to opponent charId={} battleId={}: {}",
+          new Object[] {push.characterId(), push.battleId(), failure.getMessage()},
+          failure);
+    }
+  }
+
+  private static Session findActiveOpponentSession(
+      GameContext context, Session requesterSession, int opponentCharacterId) {
+    if (context == null || context.sessions() == null || opponentCharacterId <= 0) {
+      return null;
+    }
+    for (Session candidate : context.sessions().all()) {
+      if (candidate == null || candidate == requesterSession || candidate.isRevoked()) {
+        continue;
+      }
+      Channel ch = candidate.channel();
+      if (candidate.characterId() == opponentCharacterId && ch != null && ch.isActive()) {
+        return candidate;
+      }
+    }
+    return null;
   }
 
   private static P12WaveStateDao resolveStateDao(

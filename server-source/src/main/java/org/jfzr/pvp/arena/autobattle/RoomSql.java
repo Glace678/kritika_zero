@@ -166,6 +166,8 @@ final class RoomSql {
 
   record Receipt(int rounds, int ownerId, int winnerId, int winnerGold, int loserGold) {}
 
+  record PendingReceipt(int battleId, int roomId) {}
+
   private static final int BASE_RATING = 1000;
   private static final long GOLD_COOLDOWN_MS = 60_000L;
   private static final int DAILY_GOLD_MATCH_LIMIT = 10;
@@ -187,6 +189,10 @@ final class RoomSql {
               + "owner_rating_delta INTEGER NOT NULL, guest_rating_delta INTEGER NOT NULL,"
               + "winner_reward_gold INTEGER NOT NULL, loser_reward_gold INTEGER NOT NULL,"
               + "settled_at INTEGER NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p14_auto_pending_receipt ("
+              + "character_id INTEGER PRIMARY KEY, battle_id INTEGER NOT NULL,"
+              + "room_id INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
     }
   }
 
@@ -227,6 +233,39 @@ final class RoomSql {
         battleId, roomId, characterId, characterId);
     require(rows.size() == 1, "settlement receipt missing");
     return rows.getFirst();
+  }
+
+  void upsertPendingReceipt(int characterId, int battleId, int roomId, long now)
+      throws SQLException {
+    String sql =
+        "INSERT INTO p14_auto_pending_receipt(character_id,battle_id,room_id,updated_at)"
+            + " VALUES(?,?,?,?) ON CONFLICT(character_id) DO UPDATE SET"
+            + " battle_id=excluded.battle_id,room_id=excluded.room_id,updated_at=excluded.updated_at";
+    update(sql, characterId, battleId, roomId, now);
+  }
+
+  PendingReceipt findPendingReceipt(int characterId) throws SQLException {
+    List<PendingReceipt> rows = read(
+        "SELECT battle_id,room_id FROM p14_auto_pending_receipt WHERE character_id=?",
+        rs -> new PendingReceipt(rs.getInt(1), rs.getInt(2)),
+        characterId);
+    return rows.isEmpty() ? null : rows.getFirst();
+  }
+
+  int consumePendingReceipt(int characterId, int battleId) throws SQLException {
+    return update(
+        "DELETE FROM p14_auto_pending_receipt WHERE character_id=? AND battle_id=?",
+        characterId, battleId);
+  }
+
+  static int consumePendingReceipt(Connection conn, int characterId, int battleId)
+      throws SQLException {
+    String sql = "DELETE FROM p14_auto_pending_receipt WHERE character_id=? AND battle_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setInt(2, battleId);
+      return ps.executeUpdate();
+    }
   }
 
   String characterName(int characterId) throws SQLException {

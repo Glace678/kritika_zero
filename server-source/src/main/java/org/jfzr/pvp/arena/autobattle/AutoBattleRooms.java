@@ -31,6 +31,7 @@ import org.jfzr.social.community.CommunityIdentity;
 import org.jfzr.social.community.SocialBody;
 
 public final class AutoBattleRooms {
+  public static final String OPPONENT_END_PUSH_KEY = "_p14AutoBattleOpponentEndPush";
   private static final int KICK = 0x6162;
   private static final int CHANGE_POSITION = 0x92C8;
   private static final int POSITIONED = 0x2EC2;
@@ -39,6 +40,12 @@ public final class AutoBattleRooms {
   private static final int MAX_ROUNDS = 10;
   private static final int MAX_ROOM_TITLE_LENGTH = 32;
   private static final String PENDING_PREFIX = "SETTLED_PENDING:";
+
+  public record OpponentEndPush(
+      int characterId,
+      int battleId,
+      Map<String, Object> replyFields,
+      boolean goldSync) {}
 
   private record Commit(Map<String, Object> fields, Map<Integer, String> changes) {}
 
@@ -127,10 +134,16 @@ public final class AutoBattleRooms {
 
   private void endBattle(SocialBody body) throws SQLException {
     body.done();
+    ensureBattleSchema(connection);
+    RoomSql.PendingReceipt pending = store.findPendingReceipt(actor.characterId());
+    if (pending != null) {
+      claimPendingReceipt(pending);
+      return;
+    }
     RoomSql.Room room = store.current(actor);
     RoomSql.Seat member = room.member(actor);
     if (isPendingState(member.state())) {
-      claimPendingReceipt(room, member);
+      claimLegacySeatReceipt(room, member);
       return;
     }
     require(room.seats().size() == 2, "missing opponent");
@@ -142,7 +155,6 @@ public final class AutoBattleRooms {
     List<PlacedCard> ownerDeck = loadDeck(owner.character(), rules);
     List<PlacedCard> guestDeck = loadDeck(guest.character(), rules);
     require(!ownerDeck.isEmpty() && !guestDeck.isEmpty(), "empty deck");
-    ensureBattleSchema(connection);
     int ownerRating = loadRating(connection, owner.character());
     int guestRating = loadRating(connection, guest.character());
     BattleOutcome raw = resolveDeterministic(room.number(), room.stage(), rules.width(),
@@ -158,18 +170,48 @@ public final class AutoBattleRooms {
     reset(room, member);
     store.update("DELETE FROM p14_auto_card WHERE character_id=?", rival.character());
     store.state(rival.character(), PENDING_PREFIX + battleId);
+    store.upsertPendingReceipt(rival.character(), battleId, room.number(), now);
     boolean ownerWon = settled.winnerId() == owner.character();
+    int wonTeamType = ownerWon ? 0 : 1;
     String winnerName = ownerWon ? owner.name() : guest.name();
-    putEndReply(settled.rounds(), ownerWon ? 0 : 1, winnerName, member.owner());
-    if (winnerGold > 0 || loserGold > 0) {
+    putEndReply(settled.rounds(), wonTeamType, winnerName, member.owner());
+    int actorGold = member.character() == settled.winnerId() ? winnerGold : loserGold;
+    if (actorGold > 0) {
       fields.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+    }
+    int rivalGold = rival.character() == settled.winnerId() ? winnerGold : loserGold;
+    Map<String, Object> rivalReply = Map.of(
+        "Result", 0,
+        "CurrentRound", settled.rounds(),
+        "WonTeamType", wonTeamType,
+        "WonTeamPlayerId", winnerName,
+        "IsRoomOwner", rival.owner());
+    fields.put(OPPONENT_END_PUSH_KEY,
+        new OpponentEndPush(rival.character(), battleId, rivalReply, rivalGold > 0));
+  }
+
+  private void claimPendingReceipt(RoomSql.PendingReceipt pending) throws SQLException {
+    RoomSql.Receipt receipt = store.loadReceipt(pending.battleId(), pending.roomId(), actor.characterId());
+    require(store.consumePendingReceipt(actor.characterId(), pending.battleId()) == 1,
+        "settlement receipt already claimed");
+    populateReceiptReply(receipt);
+    RoomSql.SeatSnapshot seat = RoomSql.findSeat(connection, actor.characterId());
+    if (seat != null
+        && seat.roomId() == pending.roomId()
+        && (PENDING_PREFIX + pending.battleId()).equals(seat.state())) {
+      RoomSql.Room room = store.room(seat.roomId());
+      reset(room, room.member(actor));
     }
   }
 
-  private void claimPendingReceipt(RoomSql.Room room, RoomSql.Seat member) throws SQLException {
-    ensureBattleSchema(connection);
+  private void claimLegacySeatReceipt(RoomSql.Room room, RoomSql.Seat member) throws SQLException {
     int battleId = parsePendingBattleId(member.state());
     RoomSql.Receipt receipt = store.loadReceipt(battleId, room.number(), actor.characterId());
+    populateReceiptReply(receipt);
+    reset(room, member);
+  }
+
+  private void populateReceiptReply(RoomSql.Receipt receipt) throws SQLException {
     String winnerName = store.characterName(receipt.winnerId());
     int wonTeamType = receipt.winnerId() == receipt.ownerId() ? 0 : 1;
     putEndReply(receipt.rounds(), wonTeamType, winnerName, actor.characterId() == receipt.ownerId());
@@ -178,7 +220,40 @@ public final class AutoBattleRooms {
     if (actorGold > 0) {
       fields.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
     }
-    reset(room, member);
+  }
+
+  public static boolean consumePendingReceiptForPush(
+      P12WaveStateDao dao, int characterId, int battleId) {
+    if (dao == null || characterId <= 0 || battleId <= 0) {
+      return false;
+    }
+    return dao.runAtomic(true, conn -> consumePendingReceiptForPushAtomic(conn, characterId, battleId));
+  }
+
+  private static boolean consumePendingReceiptForPushAtomic(
+      Connection conn, int characterId, int battleId) throws SQLException {
+    ensureBattleSchema(conn);
+    if (RoomSql.consumePendingReceipt(conn, characterId, battleId) != 1) {
+      return false;
+    }
+    if (!RoomSql.hasRoomSchema(conn)) {
+      return true;
+    }
+    RoomSql.SeatSnapshot seat = RoomSql.findSeat(conn, characterId);
+    if (seat == null || !(PENDING_PREFIX + battleId).equals(seat.state())) {
+      return true;
+    }
+    RoomSql.RoomMeta meta = RoomSql.loadRoomMeta(conn, seat.roomId());
+    if (PvpMatchService.hasTable(conn, "p14_auto_card")) {
+      RoomSql.execUpdate(conn, "DELETE FROM p14_auto_card WHERE character_id=?", characterId);
+    }
+    RoomSql.execUpdate(conn, "UPDATE p14_auto_seat SET state='WAITING' WHERE character_id=?",
+        characterId);
+    if (meta != null) {
+      RoomSql.projectSession(conn, characterId, meta.stageId(),
+          seat.seat() == 0 ? "ROOM_OPEN" : "JOINED", System.currentTimeMillis());
+    }
+    return true;
   }
 
   private void putEndReply(int round, int wonTeamType, String winnerName, boolean isOwner) {
