@@ -22,6 +22,7 @@ import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
+import org.jfzr.feature.P12MarketAudit;
 import org.jfzr.feature.Phase9Auction;
 import org.jfzr.util.SlotKey;
 import org.slf4j.Logger;
@@ -148,6 +149,17 @@ public final class AuctionEscrow {
     int units = cancel ? stock.qty() : requested;
     require(units >= 1 && units <= stock.qty() && units <= 12);
     require(cancel == (who == lot.seller()) && (cancel || now < lot.expires()));
+    long totalCost = 0L;
+    if (!cancel) {
+      if (P12MarketAudit.isSameAccount(connection, lot.seller(), who)) {
+        P12MarketAudit.logSameAccountBlocked(connection, "AUCTION_ESCROW", lot.seller(), who, order);
+        throw new P12MarketAudit.SameAccountTradeException("AUCTION_ESCROW", order, lot.seller(), who);
+      }
+      totalCost = Math.multiplyExact(lot.price(), units);
+      P12MarketAudit.auditAuctionDealPrice(
+          connection, "AUCTION_ESCROW", order, lot.seller(), who,
+          stock.definition(), totalCost, units, now, true);
+    }
     String key = "auction:release:" + order + ":" + stock.qty();
     var ledger = new UnifiedGameLedgerRepository(connection, cancel ? 0x9E6C : 0x3356, key);
     int remaining = stock.qty() - units;
@@ -155,13 +167,16 @@ public final class AuctionEscrow {
     release(connection, lot, remaining);
     StockIdentity.verify(connection, uid, 0);
     if (!cancel) {
-      pay(connection, ledger, lot, who, Math.multiplyExact(lot.price(), units));
+      pay(connection, ledger, lot, who, totalCost);
     }
     String destination = deliverStock(connection, lot, who, uid, units, cancel);
     if (remaining > 0) {
       StockIdentity.verify(connection, stock.uid(), 1);
     }
     ledger.transfer(lot.account(), destination, item(stock.definition()), uid, units, remaining, units);
+    if (!cancel) {
+      P12MarketAudit.clearAllArbitrageCache();
+    }
     return units;
   }
 

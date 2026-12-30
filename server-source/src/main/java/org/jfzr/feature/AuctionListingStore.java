@@ -195,6 +195,9 @@ final class AuctionListingStore {
     }
   }
 
+  static boolean isSameAccount(Connection conn, long sellerId, long buyerId) throws SQLException {
+    return P12MarketAudit.isSameAccount(conn, sellerId, buyerId);
+  }
   private static void ensureAuctionBidsAllowsExpired(Connection conn, Statement stmt)
       throws SQLException {
     String ddl = null;

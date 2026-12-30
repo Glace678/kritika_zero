@@ -221,6 +221,10 @@ public final class P12EconomyService {
     return P12MarketAudit.verifyBettingPoolConservation(totalPoolStake, totalPayout, feeCollected);
   }
 
+  public static P12MarketAudit.ConservationPatrolReport runConservationPatrol(P12WaveStateDao stateDao) {
+    return P12MarketAudit.runConservationPatrol(stateDao);
+  }
+
   public static boolean hasNegativeWeightArbitrageCycle(List<PriceEdge> edges) {
     return P12MarketAudit.hasNegativeWeightArbitrageCycle(edges);
   }
@@ -320,6 +324,15 @@ public final class P12EconomyService {
     ensureBettingSchema(stateDao);
     stateDao.runAtomic(true, conn -> {
       long[] pools = readPendingRoundPools(conn, roundId, winningOption);
+      BettingRound round = loadBettingRoundById(conn, roundId);
+      if (round != null && TradeModels.tableExists(conn, "p12_betting_ticket")) {
+        long distributable = computeDistributablePool(pools[0], round.feeBps());
+        long plannedPayout = pools[1] == 0L ? pools[0] : distributable;
+        long feeCollected = pools[1] == 0L ? 0L : Math.subtractExact(pools[0], distributable);
+        if (!P12MarketAudit.verifyBettingPoolConservation(pools[0], plannedPayout, feeCollected)) {
+          throw new BusinessRejectionException("Betting pool conservation check failed on settlement");
+        }
+      }
       try (PreparedStatement ps = conn.prepareStatement(
           "UPDATE p12_betting_round SET state = 'SETTLED', winning_option = ?, win_player_name = ?,"
               + " settled_total_pool = ?, settled_win_pool = ?, updated_at = ?"
@@ -822,6 +835,12 @@ public final class P12EconomyService {
         long payout = settleCharacterTicketsInTx(
             conn, characterId, roundId, round.winningOption(), totalPool, distributable, winningPool, now);
         if (payout > 0L) {
+          long feeCollected = winningPool == 0L ? 0L : Math.subtractExact(totalPool, distributable);
+          long priorPayout = P12MarketAudit.queryRoundJournalPayout(conn, roundId);
+          long cumulativePayout = Math.addExact(priorPayout, payout);
+          if (!P12MarketAudit.verifyBettingPoolConservation(totalPool, cumulativePayout, feeCollected)) {
+            throw new BusinessRejectionException("Betting pool conservation check failed on payout");
+          }
           disburseBettingPayoutInTx(conn, roundId, characterId, payout);
         }
         return payout;
