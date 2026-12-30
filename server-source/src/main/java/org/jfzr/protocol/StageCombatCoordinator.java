@@ -43,9 +43,13 @@ final class StageCombatCoordinator {
     }
   }
 
+  private static final int OP_REBIRTH_POS = 0x0968;
+  private static final double MIN_NPC_FACING_STEP = 0.01;
+
   static org.jfzr.physics.Vec recordMotion(StageCombatState room, Session clientSession, Packet packet) {
     long now = System.nanoTime();
     room.geometry.observe(clientSession, packet, now);
+    refreshNpcPoses(room, clientSession, packet);
     var point = room.geometry.acceptedPosition(now);
     if (room.physics.enabled() && point != null && room.activePreload != null) {
       var sector = room.activePreload.get(clientSession.currentStage(),
@@ -57,6 +61,65 @@ final class StageCombatCoordinator {
       }
     }
     return point;
+  }
+
+  private static void refreshNpcPoses(StageCombatState room, Session clientSession, Packet packet) {
+    if (clientSession == null
+        || packet == null
+        || clientSession.villageEntry()
+        || packet.opcode() == OP_REBIRTH_POS
+        || !LootPositionCodec.supports(packet.opcode())) {
+      return;
+    }
+    try {
+      for (LootPositionCodec.Position sample : LootPositionCodec.read(packet.opcode(), packet.body())) {
+        refreshNpcPose(room, clientSession, sample);
+      }
+    } catch (IllegalArgumentException invalid) {
+      CombatHandler.log.debug(
+          "[combat] 忽略无效 NPC 位置上报 op=0x{} len={}: {}",
+          Integer.toHexString(packet.opcode()),
+          packet.bodyLength(),
+          invalid.getMessage());
+    }
+  }
+
+  private static void refreshNpcPose(
+      StageCombatState room, Session clientSession, LootPositionCodec.Position sample) {
+    if (!isKnownHostileNpc(room, clientSession, sample.serial())
+        || !Float.isFinite(sample.x())
+        || !Float.isFinite(sample.y())
+        || !Float.isFinite(sample.z())) {
+      return;
+    }
+    float[] previous = clientSession.lootPosition(sample.serial());
+    if (previous == null
+        || previous.length < 3
+        || !Float.isFinite(previous[0])
+        || !Float.isFinite(previous[2])) {
+      clientSession.lootPosition(sample.serial(), sample.vector());
+      return;
+    }
+    double dx = sample.x() - previous[0];
+    double dz = sample.z() - previous[2];
+    double distance = Math.hypot(dx, dz);
+    if (Double.isFinite(distance) && distance > MIN_NPC_FACING_STEP) {
+      room.geometry.npc(
+          sample.serial(),
+          new org.jfzr.combat.EncounterGeometry.Pose(
+              sample.x(), sample.z(), dx / distance, dz / distance));
+      clientSession.lootPosition(sample.serial(), sample.vector());
+    }
+  }
+
+  private static boolean isKnownHostileNpc(StageCombatState room, Session clientSession, int serial) {
+    if (serial == 0
+        || serial == clientSession.playerSerial()
+        || room.roster.destroyed.containsKey(serial)
+        || room.roster.monsterHp(serial) == 0.0) {
+      return false;
+    }
+    return room.roster.opponents.containsKey(serial) || room.sectors.alive.containsKey(serial);
   }
 
   static SkillCast.PaidPractice paidPractice(StageCombatState room,

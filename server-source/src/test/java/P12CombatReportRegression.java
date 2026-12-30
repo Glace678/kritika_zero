@@ -10,8 +10,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.admin.AdminSupport;
+import org.jfzr.combat.DamageFormulaEngine;
 import org.jfzr.combat.EncounterGeometry;
+import org.jfzr.combat.FormulaTables;
 import org.jfzr.combat.HitFeedbackValidator;
+import org.jfzr.combat.NpcCombatStatsResolver;
 import org.jfzr.combat.SkillCast;
 import org.jfzr.combat.ToughnessEngine;
 import org.jfzr.combat.ai.MonsterAiBrain;
@@ -33,6 +36,7 @@ import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.handler.CombatActionRouter;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.physics.Vec;
+import org.jfzr.protocol.P12ConditionalS2cCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
@@ -1065,6 +1069,7 @@ public final class P12CombatReportRegression {
     verifyRebirthGateFlightPhysicsAndClockJitter();
     verifyTelemetryBudgetAndEconomyProtocolHooks();
     verifyProjectileHitDropAudit();
+    verifyAuthoritativeCriticalAndLiveNpcBackAttack();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }
@@ -1407,6 +1412,221 @@ public final class P12CombatReportRegression {
       P12CombatReports.clearState(session);
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
+    }
+  }
+
+  private static Path createMinimalFormulaResourceRoot() throws Exception {
+    Path root = Files.createTempDirectory("p12-crit-back-res-");
+    Path formulaDir = root.resolve("Common/Script/Formula");
+    Path stageDir = root.resolve("Common/Database/Stage");
+    Files.createDirectories(formulaDir);
+    Files.createDirectories(stageDir);
+    Files.writeString(
+        formulaDir.resolve("NpcStatus.lua"),
+        "NpcStatus[\"MaxHp\"][1].Basis = 1000;\n");
+    Files.writeString(
+        formulaDir.resolve("RequiredValueTable.lua"),
+        """
+        RequiredArmorList[1] = 100;
+        Armor_BaseProbability = 0.0;
+        Armor_DeltaPerValueDiff = 0.0;
+        Armor_Min = 0.0;
+        Armor_Max = 0.0;
+        RequiredCriticalRatingList[1] = 100;
+        CriticalRating_BaseProbability = 0.0;
+        CriticalRating_DeltaPerValueDiff = 0.0;
+        CriticalRating_Min = 0.0;
+        CriticalRating_Max = 0.0;
+        RequiredEvadeCriticalRatingList[1] = 100;
+        EvadeCriticalRating_BaseProbability = 0.0;
+        EvadeCriticalRating_DeltaPerValueDiff = 0.0;
+        EvadeCriticalRating_Min = 0.0;
+        EvadeCriticalRating_Max = 0.0;
+        """);
+    Files.writeString(
+        stageDir.resolve("StageDifficultySettings.xml"),
+        "<Root><StageDifficultySettings><item><Id value=\"NORMAL\"/>"
+            + "<StatusIncreaseRate><item><key value=\"MaxHp\"/><value value=\"1.0\"/></item>"
+            + "</StatusIncreaseRate></item></StageDifficultySettings></Root>");
+    return root;
+  }
+
+  private static void deleteTree(Path root) throws Exception {
+    if (root == null || !Files.exists(root)) {
+      return;
+    }
+    try (var walk = Files.walk(root)) {
+      for (Path path : walk.sorted(java.util.Comparator.reverseOrder()).toList()) {
+        Files.deleteIfExists(path);
+      }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void verifyAuthoritativeCriticalAndLiveNpcBackAttack() throws Exception {
+    Path resourceRoot = createMinimalFormulaResourceRoot();
+    try {
+      FormulaTables tables = FormulaTables.load(resourceRoot);
+      DamageFormulaEngine damageEngine = new DamageFormulaEngine(tables);
+
+      int playerSerial = 777;
+      int npcSerial = 9777;
+      int unknownSerial = 9888;
+      int deadSerial = 9999;
+
+      Session session = new Session("p12-crit-back-session", null, Stage.GAME);
+      session.villageEntry(false);
+      session.identityFrameSent(true);
+      session.playerSerial(playerSerial);
+      session.combatPlayerHp(500.0);
+      session.scenePosition(new float[] {-50f, 0f, 0f});
+      session.sceneDirection(new float[] {1f, 0f, 0f});
+
+      StageCombatState room = new StageCombatState();
+      Field engineField = StageCombatState.class.getDeclaredField("damageEngine");
+      engineField.setAccessible(true);
+      engineField.set(room, damageEngine);
+      Field levelField = StageCombatState.class.getDeclaredField("roleLevel");
+      levelField.setAccessible(true);
+      levelField.setInt(room, 1);
+
+      Field rosterField = StageCombatState.class.getDeclaredField("roster");
+      rosterField.setAccessible(true);
+      Object roster = rosterField.get(room);
+      Field opponentsField = roster.getClass().getDeclaredField("opponents");
+      opponentsField.setAccessible(true);
+      Map<Integer, Object> opponents = (Map<Integer, Object>) opponentsField.get(roster);
+      Class<?> opponentClass = Class.forName("org.jfzr.protocol.StageMonsterRoster$Opponent");
+      var opponentCtor =
+          opponentClass.getDeclaredConstructor(String.class, NpcCombatStatsResolver.Stats.class);
+      opponentCtor.setAccessible(true);
+
+      var npcActor = new DamageFormulaEngine.Actor(1, false, "NORMAL", Map.of("Armor", 0.0));
+      var npcStats = new NpcCombatStatsResolver.Stats(1000L, npcActor);
+      opponents.put(npcSerial, opponentCtor.newInstance("GoblinWarrior", npcStats));
+      opponents.put(deadSerial, opponentCtor.newInstance("GoblinDead", npcStats));
+      room.monsterHp(npcSerial, 1000.0);
+      room.monsterHp(deadSerial, 0.0);
+      room.markDestroyed(new int[] {deadSerial});
+
+      Field geometryField = StageCombatState.class.getDeclaredField("geometry");
+      geometryField.setAccessible(true);
+      EncounterGeometry geometry = (EncounterGeometry) geometryField.get(room);
+      // NPC spawns at (0, 0) facing +X; dead NPC spawns at (10, 0) facing +X.
+      geometry.npc(npcSerial, new EncounterGeometry.Pose(0, 0, 1, 0));
+      geometry.npc(deadSerial, new EncounterGeometry.Pose(10, 0, 1, 0));
+      session.lootPosition(npcSerial, new float[] {0f, 0f, 0f});
+      session.lootPosition(deadSerial, new float[] {10f, 0f, 0f});
+
+      // Anchor player at (-50, 0) and step to (-40, 0) facing +X -> behind spawn pose of npcSerial.
+      room.observeMotion(
+          session,
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, -50f, 0f, 0f, 1000)));
+      room.observeMotion(
+          session,
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, -40f, 0f, 0f, 1050)));
+      check(geometry.behind(npcSerial, System.nanoTime()), "player starts behind spawned NPC facing +X");
+
+      // 1. 100% critical hit from behind (non-lethal) -> 0xCC65 critical=true, backAttack=true, hitFlags=0.
+      session.actorStatusValues(Map.of("AttackPower", 100.0, "CriticalBonusRate", 1.0));
+      List<Packet> critBackPackets = new ArrayList<>();
+      byte[] hitPayload = projectileHitEntriesBody(new int[][] {{npcSerial, playerSerial}});
+      int applied =
+          room.onHitReport(
+              session, hitPayload, (op, body) -> critBackPackets.add(new Packet(op, body)));
+      check(applied == 1, "guaranteed crit hit applied");
+      Packet critHitPkt =
+          critBackPackets.stream()
+              .filter(p -> p.opcode() == P12ConditionalS2cCodec.OP_PROJECTILE_HIT)
+              .findFirst()
+              .orElse(null);
+      check(critHitPkt != null, "0xCC65 emitted for critical hit");
+      var critHit = P12ConditionalS2cCodec.decodeProjectileHit(critHitPkt.body()).hits().getFirst();
+      check(critHit.critical(), "0xCC65 HitInfoEntry.critical reflects authoritative critical=true");
+      check(critHit.backAttack(), "0xCC65 HitInfoEntry.backAttack reflects initial behind=true");
+      check(critHit.hitFlags() == 0, "non-lethal hit preserves hitFlags=0");
+
+      // 2. NPC moves toward -X (from x=0 to x=-20): facing flips to -X, so player at x=-80 is now in front.
+      room.observeMotion(
+          session,
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, -20f, 0f, 0f, 1100)));
+      check(
+          !geometry.behind(npcSerial, System.nanoTime()),
+          "NPC turning toward -X invalidates stale spawn-based behind check");
+
+      // Vertical-only movement (dx=0, dz=0) must preserve NPC's updated -X facing.
+      room.observeMotion(
+          session,
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, -20f, 120f, 0f, 1120)));
+      check(
+          !geometry.behind(npcSerial, System.nanoTime()),
+          "vertical-only NPC sample preserves updated facing");
+
+      // Unknown, destroyed, and OP_REBIRTH_POS samples must not mutate NPC geometry.
+      room.observeMotion(
+          session,
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(unknownSerial, -50f, 0f, 0f, 1130)));
+      room.observeMotion(
+          session,
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(deadSerial, -20f, 0f, 0f, 1140)));
+      room.observeMotion(
+          session,
+          new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(npcSerial, 200f, 0f, 0f)));
+      check(
+          geometry.behind(deadSerial, System.nanoTime()),
+          "destroyed NPC motion sample does not overwrite geometry");
+      check(
+          !geometry.behind(npcSerial, System.nanoTime()),
+          "OP_REBIRTH_POS does not overwrite NPC geometry");
+
+      // 3. 0% critical hit from in front of turned NPC -> critical=false, backAttack=false.
+      session.actorStatusValues(Map.of("AttackPower", 100.0, "CriticalBonusRate", 0.0));
+      List<Packet> nonCritFrontPackets = new ArrayList<>();
+      int appliedNonCrit =
+          room.onHitReport(
+              session, hitPayload, (op, body) -> nonCritFrontPackets.add(new Packet(op, body)));
+      check(appliedNonCrit == 1, "non-crit front hit applied");
+      Packet nonCritPkt =
+          nonCritFrontPackets.stream()
+              .filter(p -> p.opcode() == P12ConditionalS2cCodec.OP_PROJECTILE_HIT)
+              .findFirst()
+              .orElse(null);
+      check(nonCritPkt != null, "0xCC65 emitted for non-crit front hit");
+      var nonCritHit = P12ConditionalS2cCodec.decodeProjectileHit(nonCritPkt.body()).hits().getFirst();
+      check(!nonCritHit.critical(), "0xCC65 HitInfoEntry.critical reflects authoritative critical=false");
+      check(!nonCritHit.backAttack(), "0xCC65 HitInfoEntry.backAttack reflects front hit after NPC turn");
+      check(nonCritHit.hitFlags() == 0, "non-lethal front hit preserves hitFlags=0");
+
+      // 4. Player flanks behind turned NPC (NPC at x=-20 facing -X -> behind is +X side facing -X).
+      room.observeMotion(
+          session,
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, 0f, 0f, 0f, 1200)));
+      room.observeMotion(
+          session,
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, -5f, 0f, 0f, 1250)));
+      check(
+          geometry.behind(npcSerial, System.nanoTime()),
+          "flanking behind moved NPC facing -X restores behind=true");
+
+      // Lethal guaranteed critical back-attack -> critical=true, backAttack=true, hitFlags=1.
+      session.actorStatusValues(Map.of("AttackPower", 5000.0, "CriticalBonusRate", 1.0));
+      List<Packet> lethalPackets = new ArrayList<>();
+      int appliedLethal =
+          room.onHitReport(
+              session, hitPayload, (op, body) -> lethalPackets.add(new Packet(op, body)));
+      check(appliedLethal == 1, "lethal crit back-attack applied");
+      Packet lethalPkt =
+          lethalPackets.stream()
+              .filter(p -> p.opcode() == P12ConditionalS2cCodec.OP_PROJECTILE_HIT)
+              .findFirst()
+              .orElse(null);
+      check(lethalPkt != null, "0xCC65 emitted for lethal crit back-attack");
+      var lethalHit = P12ConditionalS2cCodec.decodeProjectileHit(lethalPkt.body()).hits().getFirst();
+      check(lethalHit.critical(), "lethal 0xCC65 HitInfoEntry.critical is true");
+      check(lethalHit.backAttack(), "lethal 0xCC65 HitInfoEntry.backAttack is true");
+      check(lethalHit.hitFlags() == 1, "lethal hit preserves hitFlags=1");
+    } finally {
+      deleteTree(resourceRoot);
     }
   }
 }
