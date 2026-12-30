@@ -20,6 +20,7 @@ import org.jfzr.physics.Vec;
 public final class MotionFilter {
   public static final long MAX_SEQUENCE_GAP = 65_536L;
   private static final double MAX_POSTERIOR_SPEED = 1e6;
+  private static final double MAX_CONTINUOUS_STEP_SECONDS = 10.0;
 
   public record Dynamics(double accelerationBound, double drag, double noiseDensity) {
     public Dynamics {
@@ -138,9 +139,18 @@ public final class MotionFilter {
     }
   }
 
+  private void reanchor(Vec origin, long eventNanos, long receipt, long seq) {
+    for (int axis = 0; axis < axes.length; axis++) {
+      axes[axis] = new Axis(origin.at(axis), 0.0, 1e-12, 0.0, 1e-12);
+    }
+    previousNanos = eventNanos;
+    receiptNanos = receipt;
+    sequence = seq;
+  }
+
   /**
-   * One monotone stream. Late/duplicate deliveries are not independent evidence. Start a new
-   * explicitly calibrated epoch after a long discontinuity.
+   * One monotone stream. Late/duplicate deliveries are not independent evidence. Pauses beyond the
+   * continuous step limit re-anchor filter kinematics without discarding monitor evidence.
    */
   public Optional<Innovation> observe(Frame frame) {
     if (frame == null) {
@@ -151,13 +161,22 @@ public final class MotionFilter {
         || frame.receiptNanos() < receiptNanos) {
       return Optional.empty();
     }
-    double dt = (frame.eventNanos() - previousNanos) * 1e-9;
-    if (dt > 2 || frame.acceleration().length() > dynamics.accelerationBound()) {
-      throw new IllegalArgumentException("Requires new motion epoch or valid skill authority");
+    if (frame.acceleration().length() > dynamics.accelerationBound()) {
+      throw new IllegalArgumentException("Requires valid skill authority");
     }
     long skipped = sequence < 0 ? 0L : frame.sequence() - sequence - 1;
     if (frame.sequence() >= Long.MAX_VALUE - MAX_SEQUENCE_GAP || skipped > MAX_SEQUENCE_GAP) {
       throw new IllegalArgumentException("Requires new motion epoch or valid sequence step");
+    }
+    double dt = (frame.eventNanos() - previousNanos) * 1e-9;
+    if (dt > MAX_CONTINUOUS_STEP_SECONDS) {
+      if (!Double.isFinite(frame.measured().x())
+          || !Double.isFinite(frame.measured().y())
+          || !Double.isFinite(frame.measured().z())) {
+        throw new ArithmeticException("Non-finite measured position on pause re-anchor");
+      }
+      reanchor(frame.measured(), frame.eventNanos(), frame.receiptNanos(), frame.sequence());
+      return Optional.empty();
     }
     double variance = frame.variance(skipped);
     double distance = 0;
