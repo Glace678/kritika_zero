@@ -20,6 +20,15 @@ public final class OrdinaryMailJournal {
         FROM economy_ledger_tx t LEFT JOIN economy_double_entry_journal j ON j.tx_id=t.tx_id
        WHERE t.request_key=? ORDER BY j.side
       """;
+  private static final String RETURN_PROOF = """
+      SELECT t.tx_id,t.request_key,t.reason_opcode,j.source_account,j.sink_account,j.asset_type,
+             j.item_uid,j.delta_amount,j.balance_after,j.pair_no,j.side
+        FROM economy_ledger_tx t JOIN economy_double_entry_journal j ON j.tx_id=t.tx_id
+       WHERE t.request_key GLOB 'ordinary-mail:return:*' AND j.sink_account=?
+       ORDER BY t.tx_id,j.side
+      """;
+  private static final String ESCROW_PREFIX = "escrow:mail:";
+  private static final String ESCROW_PATTERN = "escrow:mail:[1-9][0-9]{0,18}:[1-9][0-9]{0,18}";
 
   private OrdinaryMailJournal() {}
 
@@ -28,7 +37,7 @@ public final class OrdinaryMailJournal {
   }
 
   private static String escrow(long recipient, long id) {
-    return "escrow:mail:" + recipient + ":" + id;
+    return ESCROW_PREFIX + recipient + ":" + id;
   }
 
   public static void sent(Connection connection, long sender, long recipient, long id, int amount, long balance)
@@ -38,7 +47,31 @@ public final class OrdinaryMailJournal {
         amount, balance, amount);
   }
 
-  /** A legacy or system receipt has no send key. An existing malformed proof must not release money. */
+  public static void returned(
+      Connection connection,
+      long recipientId,
+      long origMailId,
+      long senderId,
+      long returnMailId,
+      int amount)
+      throws SQLException {
+    require(recipientId > 0L && origMailId > 0L && senderId > 0L && returnMailId > 0L && amount > 0);
+    String requestKey = key("return", recipientId, origMailId);
+    if (hasLedger(connection) && hasTransaction(connection, requestKey)) {
+      return;
+    }
+    var ledger = new UnifiedGameLedgerRepository(connection, REFUND, requestKey);
+    ledger.transfer(
+        escrow(recipientId, origMailId),
+        escrow(senderId, returnMailId),
+        "GOLD",
+        0L,
+        amount,
+        0L,
+        amount);
+  }
+
+  /** A legacy or system receipt has no send/return key. An existing malformed proof must not release money. */
   public static String bookedEscrow(Connection connection, long recipient, Message mail) throws SQLException {
     if (!hasLedger(connection)) {
       return null;
@@ -47,27 +80,98 @@ public final class OrdinaryMailJournal {
     try (var query = connection.prepareStatement(SEND_PROOF)) {
       query.setString(1, key("send", recipient, mail.id()));
       try (var rows = query.executeQuery()) {
+        if (rows.next()) {
+          verifySendProof(rows, recipient, mail, sink);
+          return sink;
+        }
+      }
+    }
+    return bookedReturnEscrow(connection, mail, sink);
+  }
+
+  private static void verifySendProof(ResultSet rows, long recipient, Message mail, String sink)
+      throws SQLException {
+    String sender = rows.getString(2);
+    require(mail.gold() > 0);
+    require(sender != null && sender.matches("character:[1-9][0-9]{0,18}")
+        && !sender.equals(UnifiedGameLedgerRepository.player(recipient)));
+    proof(rows, SEND, sender, sink, -mail.gold(), -1, 0);
+    require(rows.next());
+    proof(rows, SEND, sender, sink, mail.gold(), 1, 0);
+    require(rows.getLong(7) == mail.gold() && !rows.next());
+  }
+
+  private static String bookedReturnEscrow(Connection connection, Message mail, String sink)
+      throws SQLException {
+    try (var query = connection.prepareStatement(RETURN_PROOF)) {
+      query.setString(1, sink);
+      try (var rows = query.executeQuery()) {
         if (!rows.next()) {
           return null;
         }
-        String sender = rows.getString(2);
-        require(mail.gold() > 0);
-        require(sender != null && sender.matches("character:[1-9][0-9]{0,18}")
-            && !sender.equals(UnifiedGameLedgerRepository.player(recipient)));
-        proof(rows, sender, sink, -mail.gold(), -1);
-        require(rows.next());
-        proof(rows, sender, sink, mail.gold(), 1);
-        require(rows.getLong(7) == mail.gold() && !rows.next());
+        verifyReturnProof(rows, mail, sink);
       }
     }
+    require(escrowBalance(connection, sink) == mail.gold());
     return sink;
   }
 
-  private static void proof(ResultSet rows, String sender, String sink, int delta, int side)
+  private static void verifyReturnProof(ResultSet rows, Message mail, String sink) throws SQLException {
+    long txId = rows.getLong(1);
+    String requestKey = rows.getString(2);
+    String source = rows.getString(4);
+    require(mail.gold() > 0);
+    require(source != null && source.matches(ESCROW_PATTERN) && !source.equals(sink));
+    String expectedKey = "ordinary-mail:return:" + source.substring(ESCROW_PREFIX.length());
+    require(expectedKey.equals(requestKey));
+    proof(rows, REFUND, source, sink, -mail.gold(), -1, 2);
+    require(rows.getLong(9) == 0L);
+    require(rows.next() && rows.getLong(1) == txId);
+    proof(rows, REFUND, source, sink, mail.gold(), 1, 2);
+    require(rows.getLong(9) == mail.gold() && !rows.next());
+  }
+
+  private static void proof(
+      ResultSet rows, int opcode, String source, String sink, int delta, int side, int offset)
       throws SQLException {
-    require(rows.getInt(1) == SEND && sender.equals(rows.getString(2)) && sink.equals(rows.getString(3))
-        && "GOLD".equals(rows.getString(4)) && rows.getLong(5) == 0 && rows.getInt(6) == delta
-        && rows.getLong(7) >= 0 && rows.getInt(8) == 1 && rows.getInt(9) == side);
+    require(rows.getInt(1 + offset) == opcode
+        && source.equals(rows.getString(2 + offset))
+        && sink.equals(rows.getString(3 + offset))
+        && "GOLD".equals(rows.getString(4 + offset))
+        && rows.getLong(5 + offset) == 0L
+        && rows.getInt(6 + offset) == delta
+        && rows.getLong(7 + offset) >= 0L
+        && rows.getInt(8 + offset) == 1
+        && rows.getInt(9 + offset) == side);
+  }
+
+  private static boolean hasTransaction(Connection connection, String requestKey) throws SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT 1 FROM economy_ledger_tx WHERE request_key=? LIMIT 1")) {
+      query.setString(1, requestKey);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static long escrowBalance(Connection connection, String account) throws SQLException {
+    String sql = """
+        SELECT coalesce(sum(CASE WHEN sink_account=? AND side=1 THEN delta_amount
+                                 WHEN source_account=? AND side=-1 THEN delta_amount
+                                 ELSE 0 END), 0)
+          FROM economy_double_entry_journal
+         WHERE sink_account=? OR source_account=?
+        """;
+    try (var query = connection.prepareStatement(sql)) {
+      query.setString(1, account);
+      query.setString(2, account);
+      query.setString(3, account);
+      query.setString(4, account);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
   }
 
   private static boolean hasLedger(Connection connection) throws SQLException {

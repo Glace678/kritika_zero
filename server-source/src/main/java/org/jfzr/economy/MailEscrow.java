@@ -140,20 +140,22 @@ final class MailEscrow {
           conn, "UPDATE mail_attachments SET state='RETURNED' WHERE mail_id=? AND state='HELD'",
           mail.id());
     }
+    long returnMailId = 0L;
     if (returnToSender) {
-      deliverReturnedPlayerMail(conn, recipientId, senderId, mail, dia, quartz, heldItems);
+      returnMailId = deliverReturnedPlayerMail(conn, recipientId, senderId, mail, dia, quartz, heldItems);
     } else {
       for (EscrowedItemSpec spec : heldItems) {
         EscrowMetadataSnapshot.discard(conn, spec.itemUid());
       }
     }
-    settleLiquidationJournal(conn, recipientId, mail, dia, bookedEscrow, returnToSender);
+    settleLiquidationJournal(
+        conn, recipientId, senderId, mail, dia, bookedEscrow, returnToSender, returnMailId);
     EconomyTransaction.change(
         conn, "UPDATE track2_mail SET deleted=1 WHERE id=? AND owner=? AND deleted=0",
         mail.id(), recipientId);
   }
 
-  private static void deliverReturnedPlayerMail(
+  private static long deliverReturnedPlayerMail(
       Connection conn,
       long recipientId,
       long senderId,
@@ -163,8 +165,9 @@ final class MailEscrow {
       List<EscrowedItemSpec> heldItems)
       throws SQLException {
     String sourceKey = "mail:return:" + recipientId + ":" + orig.id();
-    if (receipt(conn, senderId, sourceKey) != null) {
-      return;
+    Long existing = receipt(conn, senderId, sourceKey);
+    if (existing != null) {
+      return existing;
     }
     String firstItem = heldItems.isEmpty() ? orig.item() : heldItems.getFirst().itemId();
     int firstCount = heldItems.isEmpty() ? orig.count() : heldItems.getFirst().stackCount();
@@ -180,20 +183,27 @@ final class MailEscrow {
         conn,
         "INSERT INTO p4_mail_delivery(owner,source_key,mail_id) VALUES(?,?,?)",
         senderId, sourceKey, returnMailId);
+    return returnMailId;
   }
 
   private static void settleLiquidationJournal(
       Connection conn,
       long recipientId,
+      long senderId,
       Message mail,
       long dia,
       String bookedEscrow,
-      boolean returnedToSender)
+      boolean returnedToSender,
+      long returnMailId)
       throws SQLException {
     if (bookedEscrow != null) {
-      OrdinaryMailJournal.refunded(
-          conn, recipientId, mail.id(), "GOLD", mail.gold(),
-          "ordinary-mail:refund:" + recipientId + ":" + mail.id());
+      if (returnedToSender && returnMailId > 0L) {
+        OrdinaryMailJournal.returned(conn, recipientId, mail.id(), senderId, returnMailId, mail.gold());
+      } else {
+        OrdinaryMailJournal.refunded(
+            conn, recipientId, mail.id(), "GOLD", mail.gold(),
+            "ordinary-mail:refund:" + recipientId + ":" + mail.id());
+      }
       return;
     }
     if (returnedToSender || !UnifiedGameLedgerRepository.enabled()) {
