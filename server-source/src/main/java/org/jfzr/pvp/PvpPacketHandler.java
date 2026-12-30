@@ -131,29 +131,76 @@ final class PvpPacketHandler {
 
   private static boolean handleTournamentOps(
       P12WaveStateDao dao, int characterId, String name, int op, Map<String, Object> overrides) {
-    if (op == PvpMatchService.OP_APPLY_TOURN || op == PvpMatchService.OP_JOIN_PRELIM
-        || op == PvpMatchService.OP_JOIN_FINALS_ROOM) {
-      upsertTournamentState(dao, characterId, name, "REGISTERED");
-      overrides.put("Result", 0);
+    int season = PvpMatchService.DEFAULT_SEASON_ID;
+    if (op == PvpMatchService.OP_APPLY_TOURN) {
+      var res = PvpMatchService.applyTournament(dao, season, characterId, name);
+      overrides.put("Result", res.resultCode());
       return true;
     }
-    if (op == PvpMatchService.OP_CANCEL_APPLY_TOURN || op == PvpMatchService.OP_CANCEL_PRELIM
-        || op == PvpMatchService.OP_TOURN_UPDATE_CANCEL) {
-      upsertTournamentState(dao, characterId, name, "CANCELLED");
-      overrides.put("Result", 0);
+    if (op == PvpMatchService.OP_CANCEL_APPLY_TOURN || op == PvpMatchService.OP_TOURN_UPDATE_CANCEL) {
+      var res = PvpMatchService.cancelApplyTournament(dao, season, characterId);
+      overrides.put("Result", res.resultCode());
+      return true;
+    }
+    if (op == PvpMatchService.OP_JOIN_PRELIM) {
+      var res = PvpMatchService.joinTournamentPrelim(dao, season, characterId, name);
+      overrides.put("Result", res.resultCode());
+      if (res.roomSerial() > 0) {
+        overrides.put("RoomSerial", res.roomSerial());
+        overrides.put("RoomNumber", (long) res.roomSerial());
+      }
+      return true;
+    }
+    if (op == PvpMatchService.OP_CANCEL_PRELIM) {
+      var res = PvpMatchService.cancelTournamentPrelim(dao, season, characterId);
+      overrides.put("Result", res.resultCode());
+      return true;
+    }
+    if (op == PvpMatchService.OP_JOIN_FINALS_ROOM) {
+      var res = PvpMatchService.joinTournamentFinalsRoom(dao, season, characterId, name);
+      PvpMatchViews.populateFinalsRoomJoinOverrides(res, name, overrides);
       return true;
     }
     if (op == PvpMatchService.OP_TOURN_PART_REWARD) {
-      boolean claimed = claimTournamentPartReward(dao, characterId);
-      overrides.put("Result", claimed ? 0 : 1);
+      var res = PvpMatchService.claimTournamentParticipationReward(dao, season, characterId);
+      overrides.put("Result", res.claimed() ? 0 : 1);
       return true;
     }
-    if (op == PvpMatchService.OP_TOURN_PART_INFO || op == PvpMatchService.OP_TOURN_RANK_INFO
-        || op == PvpMatchService.OP_TOURN_RANK_LIST || op == PvpMatchService.OP_TOURN_FINALS_INFO
-        || op == PvpMatchService.OP_TOURN_MATCH_LIST || op == PvpMatchService.OP_TOURN_FINAL_IDS
-        || op == PvpMatchService.OP_TOURN_WINNER || op == PvpMatchService.OP_TOURN_FINALS_ROOM) {
-      overrides.put("TotalCount", 0L);
-      overrides.put("Result", 0);
+    return handleTournamentQueryOps(dao, season, characterId, op, overrides);
+  }
+
+  private static boolean handleTournamentQueryOps(
+      P12WaveStateDao dao, int season, int characterId, int op, Map<String, Object> overrides) {
+    if (op == PvpMatchService.OP_TOURN_PART_INFO) {
+      PvpMatchViews.populateTournamentParticipationInfo(dao, season, characterId, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_TOURN_RANK_INFO) {
+      PvpMatchViews.populateTournamentRankingInfo(dao, season, characterId, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_TOURN_RANK_LIST) {
+      PvpMatchViews.populateTournamentRankingList(dao, season, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_TOURN_FINALS_INFO) {
+      PvpMatchViews.populateTournamentFinalsInfo(dao, season, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_TOURN_MATCH_LIST) {
+      PvpMatchViews.populateTournamentMatchList(dao, season, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_TOURN_FINALS_ROOM) {
+      PvpMatchViews.populateTournamentFinalsRoomInfo(dao, season, characterId, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_TOURN_FINAL_IDS) {
+      PvpMatchViews.populateTournamentFinalPlayerIds(dao, season, overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_TOURN_WINNER) {
+      PvpMatchViews.populateTournamentWinner(dao, season, overrides);
       return true;
     }
     return false;
@@ -500,37 +547,24 @@ final class PvpPacketHandler {
     });
   }
 
-  private static boolean claimTournamentPartReward(P12WaveStateDao dao, int characterId) {
-    int eligibleSeason = dao.runAtomic(true, conn -> {
-      PvpMatchService.ensureSchema(conn);
-      int seasonId = PvpMatchStore.activeSeasonId(conn);
-      return PvpMatchStore.hasTournamentOrRankedEntry(conn, characterId, seasonId) ? seasonId : 0;
-    });
-    if (eligibleSeason <= 0) {
-      return false;
-    }
-    return PvpMatchService.claimSeasonReward(dao, characterId, eligibleSeason).claimed();
-  }
-
-  private static void upsertTournamentState(
-      P12WaveStateDao dao, int characterId, String name, String state) {
+  private static void upsertSiegeEntry(
+      P12WaveStateDao dao, int zoneIndex, int guildId, int characterId, String name, String state) {
     dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
-      int seasonId = PvpMatchStore.activeSeasonId(conn);
-      String sql = "INSERT INTO pvp_tournament_entry(season_id,character_id,player_name,state,updated_at) "
-          + "VALUES(?,?,?,?,?) ON CONFLICT(season_id,character_id) DO UPDATE SET state=excluded.state,updated_at=excluded.updated_at";
+      String sql = "INSERT INTO pvp_guild_siege_entry(zone_index,guild_id,character_id,player_name,state,updated_at) "
+          + "VALUES(?,?,?,?,?,?) ON CONFLICT(zone_index,character_id) DO UPDATE SET state=excluded.state,updated_at=excluded.updated_at";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, seasonId);
-        ps.setInt(2, characterId);
-        ps.setString(3, name == null ? "" : name);
-        ps.setString(4, state);
-        ps.setLong(5, System.currentTimeMillis());
+        ps.setInt(1, zoneIndex);
+        ps.setInt(2, guildId);
+        ps.setInt(3, characterId);
+        ps.setString(4, name == null ? "" : name);
+        ps.setString(5, state);
+        ps.setLong(6, System.currentTimeMillis());
         ps.executeUpdate();
       }
       return null;
     });
   }
-
   static String tryReadWideString(byte[] body, int offset) {
     if (body == null || offset < 0 || body.length < offset + 2) {
       return "";
