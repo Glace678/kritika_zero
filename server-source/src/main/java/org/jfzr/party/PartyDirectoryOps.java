@@ -93,7 +93,7 @@ final class PartyDirectoryOps {
     long nowNs = state.nowNs();
     PartySnapshot timedOut = PartyRuntimeService.reconcileEnterWaitingTimeoutLocked(state, p, nowNs);
     PartyDungeonSync.RunTermination staleRun =
-        state.dungeonSync.reconcileRunIfStaleLocked(p.serial, nowNs, PartyModels.RUN_MAX_IDLE_TTL_NS);
+        PartyRuntimeService.reconcileActiveRunLocked(state, p, nowNs);
     if (state.dungeonSync.hasActiveRun(p.serial)) {
       var rej = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
       return new JoinAttempt(rej, null, null, null, false, reconcile, timedOut, staleRun);
@@ -164,11 +164,11 @@ final class PartyDirectoryOps {
       attempt =
           acceptJoinLocked(state, leader, requesterName, accepted, candidateCharId, candidateProfile);
     }
+    state.broadcastLeaderReconcile(attempt.reconcile());
     state.dungeonSync.notifyRunTermination(attempt.staleRun());
     if (attempt.timedOutWaiting() != null) {
       state.broadcast(attempt.timedOutWaiting(), PartyModels.encodeCancelWaiting(), -1);
     }
-    state.broadcastLeaderReconcile(attempt.reconcile());
     if (attempt.rejected() != null) {
       state.sink.accept(
           leader,
@@ -200,14 +200,14 @@ final class PartyDirectoryOps {
     }
     long nowNs = state.nowNs();
     PartySnapshot timedOut = PartyRuntimeService.reconcileEnterWaitingTimeoutLocked(state, p, nowNs);
-    PartyDungeonSync.RunTermination staleRun =
-        state.dungeonSync.reconcileRunIfStaleLocked(p.serial, nowNs, PartyModels.RUN_MAX_IDLE_TTL_NS);
     JoinRequestRecord req = state.pendingJoins.remove(p.serial + "#" + requesterName);
     if (req == null
         || PartyState.isExpired(req.createdAtNs(), nowNs, PartyModels.JOIN_REQUEST_TTL_NS)) {
       var rej = new ActionResult(Status.NO_PENDING_JOIN, 1, "NO_PENDING_JOIN", p.snapshot());
-      return new AcceptAttempt(rej, null, null, null, null, timedOut, staleRun, reconcile);
+      return new AcceptAttempt(rej, null, null, null, null, timedOut, null, reconcile);
     }
+    PartyDungeonSync.RunTermination staleRun =
+        accepted ? PartyRuntimeService.reconcileActiveRunLocked(state, p, nowNs) : null;
     if (accepted && state.dungeonSync.hasActiveRun(p.serial)) {
       var rej = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
       return new AcceptAttempt(rej, null, null, null, null, timedOut, staleRun, reconcile);
@@ -421,6 +421,7 @@ final class PartyDirectoryOps {
     }
     MemberProfile profile = state.hasProfileResolver() ? state.resolveProfile(member) : null;
     PartySnapshot snap;
+    PartyDungeonSync.RunTermination terminatedRun;
     synchronized (state) {
       MutableParty p = state.byMember.get(member.characterId());
       if (p == null) {
@@ -437,8 +438,10 @@ final class PartyDirectoryOps {
       m.level = Math.max(1, level);
       m.classType = classType;
       m.villageId = member.currentStage() == null ? "" : member.currentStage();
+      terminatedRun = PartyRuntimeService.reconcileActiveRunLocked(state, p, state.nowNs());
       snap = p.snapshot();
     }
+    state.dungeonSync.notifyRunTermination(terminatedRun);
     state.dungeonSync.syncMemberVitals(snap.partySerial(), member.characterId(), hp, maxHp, mp, maxMp);
     state.broadcast(snap, PartyModels.encodePartyInfoResult(snap, true), -1);
     return snap;

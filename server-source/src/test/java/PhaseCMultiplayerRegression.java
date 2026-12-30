@@ -2066,6 +2066,10 @@ public final class PhaseCMultiplayerRegression {
     parties.setReady(bob, true);
     check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.OK, "stale test run launched");
     String firstRunId = parties.dungeonSync().snapshot(partySerial).runId();
+    alice.villageEntry(false);
+    alice.currentStage("DungeonA");
+    bob.villageEntry(false);
+    bob.currentStage("DungeonA");
 
     clockNs.addAndGet(PartyModels.RUN_MAX_IDLE_TTL_NS - 1L);
     check(parties.startEnterWaiting(alice, 2).status() == PartyModels.Status.INVALID_STATE,

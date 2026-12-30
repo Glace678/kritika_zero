@@ -171,6 +171,8 @@ public final class PartyDungeonSync {
     int waveIndex = 1;
     int roundRobinCursor;
     boolean completed;
+    final String launchVillage;
+    boolean observedInDungeon;
     final Map<Integer, MonsterHpSnapshot> monsters = new LinkedHashMap<>();
     final Map<Integer, MemberVitals> vitals = new LinkedHashMap<>();
     final Map<String, DropAssignment> drops = new LinkedHashMap<>();
@@ -194,6 +196,7 @@ public final class PartyDungeonSync {
       this.lastActivityAtNs = startedAtNs;
       this.lootRule = party.lootRule();
       this.leaderCharId = party.leaderCharId();
+      String origin = this.stageId == null ? "" : this.stageId;
       this.memberOrder = new ArrayList<>();
       for (MemberSnapshot m : party.members()) {
         this.memberOrder.add(m.characterId());
@@ -201,7 +204,11 @@ public final class PartyDungeonSync {
         this.vitals.put(
             m.characterId(),
             new MemberVitals(m.characterId(), m.hp(), m.maxHp(), m.mp(), m.maxMp()));
+        if (m.characterId() == this.leaderCharId && m.villageId() != null && !m.villageId().isBlank()) {
+          origin = m.villageId();
+        }
       }
+      this.launchVillage = origin;
     }
 
     RunSnapshot snapshot() {
@@ -374,6 +381,7 @@ public final class PartyDungeonSync {
       ms.confirmedPoints = nextPoints;
       ms.currentStageIndex++;
       ms.currentSectorId = nextSector.id();
+      run.lastActivityAtNs = nowNs();
       ms.stageHashByParallelMaze = resolveStageHash(ms.route.stage(), ms.route.maze().id());
       List<String> drawnBuffs = collectDrawnBuffs(rules.drawGroup(random));
       for (String buff : drawnBuffs) {
@@ -413,6 +421,54 @@ public final class PartyDungeonSync {
     ParallelMazeRules rules = route.maze().rules();
     if (rules.ranks().containsKey(chosenOption) || rules.buffs().contains(chosenOption)) {
       return route.next(nextPoints, random);
+    }
+    return null;
+  }
+
+  synchronized String launchVillage(int partySerial) {
+    MutableRun run = runs.get(partySerial);
+    return run == null || run.completed ? "" : run.launchVillage;
+  }
+
+  synchronized RunTermination reconcileActiveRun(
+      int partySerial,
+      int onlineMemberCount,
+      boolean anyInDungeon,
+      boolean anyHasDungeonRunId,
+      long nowNs,
+      long maxIdleNs) {
+    MutableRun run = runs.get(partySerial);
+    if (run == null || run.completed) {
+      return null;
+    }
+    if (run.inDungeonCharIds.isEmpty()) {
+      run.completed = true;
+      return new RunTermination(run.snapshot(), false, "");
+    }
+    if (onlineMemberCount <= 0) {
+      run.completed = true;
+      run.inDungeonCharIds.clear();
+      return new RunTermination(run.snapshot(), false, "");
+    }
+    if (anyInDungeon) {
+      run.observedInDungeon = true;
+      if (maxIdleNs > 0L && nowNs - run.lastActivityAtNs >= maxIdleNs) {
+        run.completed = true;
+        run.inDungeonCharIds.clear();
+        return new RunTermination(run.snapshot(), true, "STALE_IDLE_TIMEOUT");
+      }
+      return null;
+    }
+    if (run.observedInDungeon
+        || (!anyHasDungeonRunId && nowNs - run.lastActivityAtNs >= PartyModels.STALE_RUN_TTL_NS)) {
+      run.completed = true;
+      run.inDungeonCharIds.clear();
+      return new RunTermination(run.snapshot(), false, "");
+    }
+    if (maxIdleNs > 0L && nowNs - run.lastActivityAtNs >= maxIdleNs) {
+      run.completed = true;
+      run.inDungeonCharIds.clear();
+      return new RunTermination(run.snapshot(), true, "STALE_IDLE_TIMEOUT");
     }
     return null;
   }
@@ -802,7 +858,7 @@ public final class PartyDungeonSync {
     return null;
   }
 
-  private void notifyRunCompleted(RunSnapshot snap) {
+  void notifyRunCompleted(RunSnapshot snap) {
     if (snap == null) {
       return;
     }
