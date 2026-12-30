@@ -227,13 +227,18 @@ final class QuestObjectiveStore {
 
 
   static boolean recordKill(QuestDao owner, long character, String quest, String stage, String target) {
+    if (stage == null || stage.isBlank() || stage.indexOf('|') >= 0
+        || target == null || target.isBlank()) {
+      return false;
+    }
     try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
       var rule = QuestRulesDao.find(connection, quest);
       if (rule != null && !QuestNpcScope.permits(connection, character, rule, stage, target)) {
         return false;
       }
       var alternative = QuestNpcScope.alternative(rule, stage, target);
-      int number = decrementKill(connection, character, quest, stage, target, alternative);
+      var backfill = QuestNpcScope.backfillForKill(rule, stage, target);
+      int number = decrementKill(connection, character, quest, stage, target, alternative, backfill);
       if (number > 0 && rule != null) {
         // Publish completability only when the simultaneous objectives agree.
         if (QuestSummonRequirement.unresolved(rule)) {
@@ -249,25 +254,50 @@ final class QuestObjectiveStore {
   }
 
   static int decrementKill(Connection connection, long owner, String quest, String stage,
-      String target, QuestNpcScope.Alternative alternative) throws SQLException {
+      String target, QuestNpcScope.Alternative alternative, QuestNpcScope.Backfill backfill)
+      throws SQLException {
+    String altKey = alternative.key();
+    String altStages = alternative.stages() == null ? "" : alternative.stages();
+    String backfillStages = backfill.stages();
     String sql = """
-        UPDATE character_quest_objective SET remaining_count=remaining_count-1
+        UPDATE character_quest_objective
+        SET remaining_count=remaining_count-1,
+            approved_stages=CASE
+              WHEN TRIM(COALESCE(approved_stages,''))='' AND condition_key=? AND ?<>'' THEN ?
+              WHEN TRIM(COALESCE(approved_stages,''))='' AND condition_key=? AND ?<>'' THEN ?
+              ELSE approved_stages
+            END
         WHERE character_id=? AND quest_id=? AND condition_type='ID' AND remaining_count>0
-          AND ((condition_key=? AND (COALESCE(approved_stages,'')=''
-                    OR instr('|' || approved_stages || '|','|' || ? || '|')>0))
-               OR (condition_key=? AND required_count=1 AND approved_stages=?))
+          AND ((condition_key=? AND (
+                (TRIM(COALESCE(approved_stages,''))<>''
+                 AND instr('|' || approved_stages || '|','|' || ? || '|')>0)
+                OR (TRIM(COALESCE(approved_stages,''))='' AND ?<>''
+                    AND (?<=0 OR required_count=?))))
+               OR (condition_key=? AND required_count=1 AND (
+                approved_stages=?
+                OR (TRIM(COALESCE(approved_stages,''))='' AND ?<>''))))
           AND EXISTS(SELECT 1 FROM character_quest q
               WHERE q.character_id=? AND q.quest_id=? AND q.state='ACCEPTED')
         """;
     try (var update = connection.prepareStatement(sql)) {
-      update.setLong(1, owner);
-      update.setString(2, quest);
-      update.setString(3, target);
-      update.setString(4, stage);
-      update.setString(5, alternative.key());
-      update.setString(6, alternative.stages());
+      update.setString(1, target);
+      update.setString(2, backfillStages);
+      update.setString(3, backfillStages);
+      update.setString(4, altKey);
+      update.setString(5, altStages);
+      update.setString(6, altStages);
       update.setLong(7, owner);
       update.setString(8, quest);
+      update.setString(9, target);
+      update.setString(10, stage);
+      update.setString(11, backfillStages);
+      update.setInt(12, backfill.requiredCount());
+      update.setInt(13, backfill.requiredCount());
+      update.setString(14, altKey);
+      update.setString(15, altStages);
+      update.setString(16, altStages);
+      update.setLong(17, owner);
+      update.setString(18, quest);
       return update.executeUpdate();
     }
   }
