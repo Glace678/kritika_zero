@@ -120,6 +120,18 @@ public final class SpecialAttackStateService {
         characterId, AWAKENING_STATE_KEY, awakened ? "AWAKENED" : "LOCKED", awakened ? 1 : 0);
   }
 
+  /**
+   * Authoritative server-side bridge for awakening unlock state.
+   *
+   * <p>Pending verification: exact business mapping between stock character level / job awakening
+   * skill tables and {@code p12_progression_state["awakening_unlocked"]} must be confirmed against
+   * character/skill tables; until then, only authoritative server entrypoints may update this flag.
+   */
+  public static void syncAwakeningUnlock(
+      P12WaveStateDao stateDao, int characterId, boolean unlocked) {
+    setAwakened(stateDao, characterId, unlocked);
+  }
+
   public static void chargeGauge(
       P12WaveStateDao stateDao, int characterId, int gaugeValue, long nowMs) {
     SocialBody.require(stateDao != null && characterId > 0, "invalid gauge target");
@@ -135,6 +147,46 @@ public final class SpecialAttackStateService {
         ps.executeUpdate();
       }
       return null;
+    });
+  }
+
+  public static int chargeGaugeDelta(
+      P12WaveStateDao stateDao, int characterId, int delta, long nowMs) {
+    SocialBody.require(stateDao != null && characterId > 0, "invalid gauge target");
+    ensureSchemaPreCommitted(stateDao);
+    return stateDao.runAtomic(true, conn -> {
+      ensureRowExists(conn, characterId, nowMs);
+      SessionSnapshot current = readRow(conn, characterId);
+      if (delta <= 0) {
+        return current.gaugeValue();
+      }
+      long sum = (long) current.gaugeValue() + delta;
+      int nextGauge = (int) Math.min(MAX_GAUGE, sum);
+      String sql = "UPDATE p12_special_attack_session SET gauge_value=?, updated_at=? WHERE character_id=?";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setInt(1, nextGauge);
+        ps.setLong(2, nowMs);
+        ps.setInt(3, characterId);
+        ps.executeUpdate();
+      }
+      return nextGauge;
+    });
+  }
+
+  public static boolean resetActiveSession(
+      P12WaveStateDao stateDao, int characterId, long nowMs) {
+    SocialBody.require(stateDao != null && characterId > 0, "invalid reset target");
+    ensureSchemaPreCommitted(stateDao);
+    return stateDao.runAtomic(true, conn -> {
+      SessionSnapshot current = readRow(conn, characterId);
+      if (current.state() != State.ACTIVATED && current.state() != State.STARTED) {
+        return false;
+      }
+      updateSession(
+          conn, characterId, State.IDLE, 0, current.gaugeValue(),
+          0L, 0L, current.cooldownUntilMs(), current.triggerCount(), nowMs);
+      mirrorProgressionState(conn, characterId, State.IDLE.name(), current.triggerCount(), nowMs);
+      return true;
     });
   }
 
@@ -208,6 +260,8 @@ public final class SpecialAttackStateService {
       throws SQLException {
     ensureRowExists(conn, characterId, nowMs);
     SessionSnapshot current = readRow(conn, characterId);
+    State previousState = current.state();
+    int previousTargetSerial = current.targetSerial();
     boolean expired = current.expiresAtMs() > 0L && nowMs >= current.expiresAtMs();
     if (expired) {
       current = expireToIdle(conn, current, nowMs);
@@ -218,7 +272,8 @@ public final class SpecialAttackStateService {
     if (opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_START) {
       return handleStart(conn, current, requestedTarget, nowMs, expired);
     }
-    return handleInactivate(conn, current, requestedTarget, nowMs, expired);
+    return handleInactivate(
+        conn, current, requestedTarget, nowMs, expired, previousState, previousTargetSerial);
   }
 
   private static TransitionOutcome handleActivate(
@@ -258,16 +313,23 @@ public final class SpecialAttackStateService {
     int nextTriggers = current.triggerCount() + 1;
     updateSession(
         conn, current.characterId(), State.STARTED, requestedTarget, nextGauge,
-        current.activatedAtMs(), current.expiresAtMs(), nowMs + COOLDOWN_MS, nextTriggers, nowMs);
+        current.activatedAtMs(), nowMs + ACTIVE_DURATION_MS, nowMs + COOLDOWN_MS, nextTriggers, nowMs);
     mirrorProgressionState(conn, current.characterId(), State.STARTED.name(), nextTriggers, nowMs);
     return TransitionOutcome.accept(requestedTarget);
   }
 
   private static TransitionOutcome handleInactivate(
-      Connection conn, SessionSnapshot current, int requestedTarget, long nowMs, boolean expired)
+      Connection conn,
+      SessionSnapshot current,
+      int requestedTarget,
+      long nowMs,
+      boolean expired,
+      State previousState,
+      int previousTargetSerial)
       throws SQLException {
-    if (expired) {
-      return TransitionOutcome.reject("special attack expired");
+    if (expired && (previousState == State.ACTIVATED || previousState == State.STARTED)) {
+      int replyTarget = previousTargetSerial > 0 ? previousTargetSerial : requestedTarget;
+      return TransitionOutcome.accept(replyTarget);
     }
     if (current.state() == State.IDLE) {
       return TransitionOutcome.reject("special attack not active");

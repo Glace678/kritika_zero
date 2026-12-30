@@ -42,6 +42,7 @@ public final class SpecialAttackStateMachineRegression {
     verifyNormalLifecycleViaWave4(stateDao);
     verifyNegativeTransitionsAndExpiry(stateDao);
     verifyRoomTargetAndEmptyProbeGuards(stateDao);
+    verifyDeltaChargeStartRefreshExpiredInactivateAndReset(stateDao);
 
     System.out.println("SpecialAttackStateMachineRegression PASS (" + CHECKS.get() + " checks)");
   }
@@ -309,6 +310,126 @@ public final class SpecialAttackStateMachineRegression {
             "empty probe sets Result=1 for stateful_ack 0x" + Integer.toHexString(opcode));
       }
     }
+  }
+
+  private static void verifyDeltaChargeStartRefreshExpiredInactivateAndReset(
+      P12WaveStateDao stateDao) {
+    int charId = 104;
+    long t0 = 1_700_002_000_000L;
+    Session session = boundSession(charId, PLAYER_SERIAL, MONSTER_SERIAL);
+
+    // 1) syncAwakeningUnlock + chargeGaugeDelta with 1000 cap
+    SpecialAttackStateService.syncAwakeningUnlock(stateDao, charId, true);
+    check(
+        SpecialAttackStateService.chargeGaugeDelta(stateDao, charId, 0, t0) == 0,
+        "zero delta keeps gauge at 0");
+    check(
+        SpecialAttackStateService.chargeGaugeDelta(stateDao, charId, 350, t0) == 350,
+        "chargeGaugeDelta adds 350");
+    check(
+        SpecialAttackStateService.chargeGaugeDelta(stateDao, charId, 800, t0)
+            == SpecialAttackStateService.MAX_GAUGE,
+        "chargeGaugeDelta caps at MAX_GAUGE (1000)");
+
+    // 2) 0x1B23 Start refreshes expiresAtMs = nowMs + ACTIVE_DURATION_MS
+    SpecialAttackStateService.handle(
+        stateDao,
+        charId,
+        session,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+        new LinkedHashMap<>(),
+        t0);
+    long tStart = t0 + SpecialAttackStateService.ACTIVE_DURATION_MS - 1_000L;
+    SpecialAttackStateService.handle(
+        stateDao,
+        charId,
+        session,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+        new LinkedHashMap<>(),
+        tStart);
+    SessionSnapshot afterStart = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+    check(
+        afterStart.state() == State.STARTED
+            && afterStart.expiresAtMs() == tStart + SpecialAttackStateService.ACTIVE_DURATION_MS,
+        "0x1B23 Start refreshed expiresAtMs to nowMs + ACTIVE_DURATION_MS");
+
+    // 3) Expired 0x421F Inactivate idempotently emits 0xACEE confirmation (no suppression)
+    long tExpired = tStart + SpecialAttackStateService.ACTIVE_DURATION_MS + 500L;
+    Map<String, Object> inactOverrides = new LinkedHashMap<>();
+    SpecialAttackStateService.handle(
+        stateDao,
+        charId,
+        session,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE, u32(MONSTER_SERIAL)),
+        inactOverrides,
+        tExpired);
+    check(
+        !Boolean.TRUE.equals(inactOverrides.get("zenith.suppressUnresolvedReply")),
+        "expired 0x421F does not suppress 0xACEE reply");
+    check(
+        Integer.valueOf(PLAYER_SERIAL).equals(inactOverrides.get("Serial"))
+            && Integer.valueOf(MONSTER_SERIAL).equals(inactOverrides.get("TargetSerial")),
+        "expired 0x421F populates Serial and TargetSerial");
+    Map<String, Object> decodedExpired =
+        roundTripReply(P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE, inactOverrides);
+    check(
+        ((Number) decodedExpired.get("Serial")).intValue() == PLAYER_SERIAL
+            && ((Number) decodedExpired.get("TargetSerial")).intValue() == MONSTER_SERIAL,
+        "expired 0xACEE wire round-trip matches Serial and TargetSerial");
+    check(
+        SpecialAttackStateService.loadSnapshot(stateDao, charId).state() == State.IDLE,
+        "expired 0x421F leaves state IDLE");
+
+    // 4) resetActiveSession resets ACTIVATED and STARTED to IDLE while preserving cooldown_until_ms
+    long tCycle2 = tStart + SpecialAttackStateService.COOLDOWN_MS + 1_000L;
+    SpecialAttackStateService.handle(
+        stateDao,
+        charId,
+        session,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+        new LinkedHashMap<>(),
+        tCycle2);
+    check(
+        SpecialAttackStateService.resetActiveSession(stateDao, charId, tCycle2 + 100L),
+        "resetActiveSession resets ACTIVATED session");
+    SessionSnapshot afterResetAct = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+    check(
+        afterResetAct.state() == State.IDLE
+            && afterResetAct.targetSerial() == 0
+            && afterResetAct.activatedAtMs() == 0L
+            && afterResetAct.expiresAtMs() == 0L,
+        "ACTIVATED session reset to IDLE with cleared timestamps");
+
+    // Activate -> Start -> resetActiveSession must preserve cooldown_until_ms
+    long tCycle3 = tCycle2 + 2_000L;
+    SpecialAttackStateService.handle(
+        stateDao,
+        charId,
+        session,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+        new LinkedHashMap<>(),
+        tCycle3);
+    SpecialAttackStateService.handle(
+        stateDao,
+        charId,
+        session,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+        new LinkedHashMap<>(),
+        tCycle3 + 500L);
+    long expectedCooldown = tCycle3 + 500L + SpecialAttackStateService.COOLDOWN_MS;
+    check(
+        P12ProgressionMiscService.clearSpecialAttackSession(stateDao, charId),
+        "clearSpecialAttackSession resets STARTED session");
+    SessionSnapshot afterResetStart = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+    check(
+        afterResetStart.state() == State.IDLE
+            && afterResetStart.targetSerial() == 0
+            && afterResetStart.cooldownUntilMs() == expectedCooldown
+            && afterResetStart.triggerCount() == 2,
+        "resetActiveSession preserves cooldown_until_ms and trigger_count");
+    check(
+        !SpecialAttackStateService.resetActiveSession(stateDao, charId, tCycle3 + 1_000L),
+        "resetActiveSession is idempotent on IDLE session");
   }
 
   private static void expectRejected(

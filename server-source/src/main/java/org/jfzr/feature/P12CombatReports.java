@@ -11,6 +11,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
 import org.jfzr.combat.BuffTickScheduler;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.fairplay.Signal;
 import org.jfzr.game.GameContext;
@@ -305,6 +306,7 @@ public final class P12CombatReports {
         if (session != null && session.playerSerial() > 0) {
           buffs.detachAll(session.playerSerial(), false, nowMs);
         }
+        clearAwakeningAndSpecialAttack(db, session, nowMs);
       }
       case OP_RENEW_SECTOR -> {
         state.sectorRenewals++;
@@ -313,12 +315,14 @@ public final class P12CombatReports {
         if (db != null) {
           StageG12LifecycleBridge.onSectorRenewed(db, session, state.sectorRenewals);
         }
+        clearAwakeningAndSpecialAttack(db, session, nowMs);
       }
       case OP_STAGE_FAIL -> {
         state.stageFailed = true;
         if (db != null) {
           StageG12LifecycleBridge.onStageEnded(db, session);
         }
+        clearAwakeningAndSpecialAttack(db, session, nowMs);
       }
       case OP_UPDATE_DPS -> state.dpsUpdates++;
       case OP_STOP_POPUP_SCORE -> state.popupScoreActive = false;
@@ -360,7 +364,7 @@ public final class P12CombatReports {
       Database db, int opcode, byte[] body, Session session, ActorReportState state,
       BiConsumer<Integer, byte[]> emitter) {
     if (opcode == OP_DEADLY_GAUGE) {
-      applyDeadlyGauge(body, state);
+      applyDeadlyGauge(body, session, state);
       return true;
     }
     if (opcode == OP_DAMAGE) {
@@ -385,19 +389,45 @@ public final class P12CombatReports {
     return false;
   }
 
-  private static void applyDeadlyGauge(byte[] body, ActorReportState state) {
+  private static void applyDeadlyGauge(byte[] body, Session session, ActorReportState state) {
     if (body.length < 12) {
       return;
     }
     PacketReader reader = new PacketReader(body);
     reader.u32();
-    int oldGauge = (int) reader.u32();
-    int newGauge = (int) reader.u32();
-    if (newGauge < 0 || newGauge - oldGauge > MAX_GAUGE_STEP) {
+    long oldGauge = reader.u32();
+    long newGauge = reader.u32();
+    if (session != null && session.characterId() > 0) {
+      long accepted =
+          Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(
+              session.characterId(), oldGauge, newGauge, MAX_GAUGE_STEP);
+      if (accepted < 0L) {
+        state.rejectedGaugeSpikes++;
+        return;
+      }
+      state.deadlyGauge = (int) accepted;
+      return;
+    }
+    long serverCurrent = Math.max(0L, state.deadlyGauge);
+    if (newGauge < 0L
+        || newGauge > Phase8GameplayRouter.SERVER_MAX_AWAKENING_GAUGE
+        || newGauge - serverCurrent > MAX_GAUGE_STEP) {
       state.rejectedGaugeSpikes++;
       return;
     }
-    state.deadlyGauge = Math.max(0, newGauge);
+    state.deadlyGauge = (int) newGauge;
+  }
+
+  private static void clearAwakeningAndSpecialAttack(Database db, Session session, long nowMs) {
+    if (session == null || session.characterId() <= 0) {
+      return;
+    }
+    int charId = session.characterId();
+    Phase8GameplayRouter.clearAwakeningState(charId);
+    if (db != null) {
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      SpecialAttackStateService.resetActiveSession(dao, charId, nowMs);
+    }
   }
 
   private static void applyHeal(

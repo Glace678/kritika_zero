@@ -96,6 +96,14 @@ public final class P12ProgressionMiscService {
     AUTOBATTLE_STATE.remove(characterId);
   }
 
+  public static boolean clearSpecialAttackSession(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return false;
+    }
+    return SpecialAttackStateService.resetActiveSession(
+        stateDao, characterId, System.currentTimeMillis());
+  }
+
   public static void handleWave1(
       P12WaveStateDao stateDao,
       int characterId,
