@@ -9,7 +9,11 @@ public final class FluidDragModel {
   private FluidDragModel() {}
 
   public static Vec attenuate(Vec input, double depth, double drag, double seconds) {
-    if (!Double.isFinite(depth + drag + seconds) || depth < 0 || drag < 0 || seconds < 0) {
+    if (input == null
+        || !Double.isFinite(depth + drag + seconds)
+        || depth < 0
+        || drag < 0
+        || seconds < 0) {
       throw new IllegalArgumentException("fluid input");
     }
 
@@ -27,7 +31,8 @@ public final class FluidDragModel {
   }
 
   public static String effect(Vec v, double depth) {
-    if (v.y() < -3.5 || energy(v, depth) > .85) {
+    double impactEnergy = energy(v, depth);
+    if (v.y() < -3.5 || impactEnergy > .85) {
       return "water_impact_heavy";
     }
 
