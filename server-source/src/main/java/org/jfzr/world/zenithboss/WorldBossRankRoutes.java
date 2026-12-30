@@ -8,6 +8,7 @@ package org.jfzr.world.zenithboss;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -18,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.Packet;
@@ -25,7 +27,7 @@ import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-final class WorldBossRankRoutes {
+public final class WorldBossRankRoutes {
   static final int OP_INDIV_RANK = 0x0547;
   static final int OP_GUILD_RANK = 0x0806;
   static final int OP_INDIV_MY_RANK = 0x1032;
@@ -153,8 +155,12 @@ final class WorldBossRankRoutes {
     WorldBossService.BossInstance inst = opt.get();
     long clampedHp = Math.min(inst.currentHp(), 0xFFFF_FFFFL);
     overrides.put("Hp", clampedHp);
+    WorldBossCatalog catalog = loadConfiguredCatalog().orElse(null);
+    if (catalog == null || !catalog.enabled()) {
+      overrides.put("Result", WorldBossQueries.ERR_CATALOG_UNAVAILABLE);
+      return;
+    }
     try {
-      WorldBossCatalog catalog = loadConfiguredCatalog().orElse(null);
       WorldBossService.RewardClaimResult res =
           WorldBossService.claimReward(db, inst.instanceId(), characterId, catalog, now);
       overrides.put("Result", mapClaimResultCode(res));
@@ -179,6 +185,9 @@ final class WorldBossRankRoutes {
     }
     if ("inventory_full".equals(res.reason())) {
       return 5;
+    }
+    if ("catalog_unavailable".equals(res.reason())) {
+      return WorldBossQueries.ERR_CATALOG_UNAVAILABLE;
     }
     return 1;
   }
@@ -320,29 +329,67 @@ final class WorldBossRankRoutes {
     }
   }
 
-  private static Optional<WorldBossCatalog> loadConfiguredCatalog() {
-    String rootProp = System.getProperty("jfzr.resourceRoot");
-    if (rootProp == null || rootProp.isBlank()) {
+  public static Optional<WorldBossCatalog> loadConfiguredCatalog() {
+    Optional<Path> rootOpt = resolveResourceRoot();
+    if (rootOpt.isEmpty()) {
+      log.warn("WorldBoss catalog unavailable: resource root is not configured");
       return Optional.empty();
     }
-    Path normalized = Path.of(rootProp).toAbsolutePath().normalize();
-    if (normalized.equals(cachedCatalogRoot)) {
-      return cachedCatalog;
+    Path normalized = rootOpt.get();
+    Optional<WorldBossCatalog> cached = cachedCatalog;
+    if (normalized.equals(cachedCatalogRoot) && cached.isPresent()) {
+      return cached;
     }
     synchronized (CATALOG_LOCK) {
-      if (normalized.equals(cachedCatalogRoot)) {
+      if (normalized.equals(cachedCatalogRoot) && cachedCatalog.isPresent()) {
         return cachedCatalog;
       }
-      Optional<WorldBossCatalog> loaded;
-      try {
-        loaded = WorldBossCatalog.load(normalized);
-      } catch (IllegalArgumentException invalid) {
-        log.warn("WorldBoss catalog unavailable at {}: {}", normalized, invalid.getMessage());
-        loaded = Optional.empty();
+      Optional<WorldBossCatalog> loaded = loadCatalogFromRoot(normalized);
+      if (loaded.isPresent() && loaded.get().enabled()) {
+        cachedCatalogRoot = normalized;
+        cachedCatalog = loaded;
+      } else if (normalized.equals(cachedCatalogRoot)) {
+        cachedCatalogRoot = null;
+        cachedCatalog = Optional.empty();
       }
-      cachedCatalogRoot = normalized;
-      cachedCatalog = loaded;
       return loaded;
+    }
+  }
+
+  private static Optional<Path> resolveResourceRoot() {
+    String raw = System.getProperty("jfzr.resourceRoot");
+    if (raw == null || raw.isBlank()) {
+      raw = System.getProperty("jfzr.resource.root");
+    }
+    if (raw == null || raw.isBlank()) {
+      try {
+        raw = ServerConfig.load().effectiveResourceRoot();
+      } catch (RuntimeException failure) {
+        log.warn("WorldBoss resource root resolution failed: {}", failure.getMessage());
+        return Optional.empty();
+      }
+    }
+    if (raw == null || raw.isBlank()) {
+      return Optional.empty();
+    }
+    try {
+      return Optional.of(Path.of(raw).toAbsolutePath().normalize());
+    } catch (InvalidPathException failure) {
+      log.warn("WorldBoss resource root path invalid ({}): {}", raw, failure.getMessage());
+      return Optional.empty();
+    }
+  }
+
+  private static Optional<WorldBossCatalog> loadCatalogFromRoot(Path normalized) {
+    try {
+      Optional<WorldBossCatalog> loaded = WorldBossCatalog.load(normalized);
+      if (loaded.isEmpty()) {
+        log.warn("WorldBoss catalog missing at {}", normalized);
+      }
+      return loaded;
+    } catch (IllegalArgumentException invalid) {
+      log.warn("WorldBoss catalog unavailable at {}: {}", normalized, invalid.getMessage());
+      return Optional.empty();
     }
   }
 

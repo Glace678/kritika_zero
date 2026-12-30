@@ -20,6 +20,7 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
@@ -101,15 +102,16 @@ public final class WorldBossBoardRegression {
     if (board.size() != 10003) {
       throw new AssertionError("practice rank boundary fixture mismatch");
     }
+    WorldBossCatalog catalog = minimalEnabledCatalog();
     for (long owner : new long[] {7, 1, 2, 8, 9999, 10000, 10001, 10002, 10003, 19000}) {
       int expected = board.stream()
           .filter(row -> row.characterId() == owner && row.totalDamage() > 0)
           .mapToInt(WorldBossService.DamageEntry::rank).findFirst().orElse(0);
-      var result = WorldBossRewards.claimTx(connection, 1, owner, null, now);
+      var result = WorldBossRewards.claimTx(connection, 1, owner, catalog, now);
       if (result.claimed() != (expected > 0) || result.rank() != expected) {
         throw new AssertionError("rank or cutoff changed for " + owner + ": " + result);
       }
-      if (expected > 0 && !WorldBossRewards.claimTx(connection, 1, owner, null, now).alreadyClaimed()) {
+      if (expected > 0 && !WorldBossRewards.claimTx(connection, 1, owner, catalog, now).alreadyClaimed()) {
         throw new AssertionError("ordinary repeated claim must not grant twice");
       }
       System.out.println(owner + ":" + result);
@@ -150,7 +152,8 @@ public final class WorldBossBoardRegression {
       hit(db, wb2.instanceId(), 101, t0.plusSeconds(1010));
       Instant afterWb2 = t0.plusSeconds(1400);
       Packet wb2Preview = WorldBossQueries.rewardPacket(db, 101L, afterWb2);
-      var wb2Claim = WorldBossService.claimReward(db, wb2.instanceId(), 101L, null, afterWb2);
+      var wb2Claim = WorldBossService.claimReward(
+          db, wb2.instanceId(), 101L, minimalEnabledCatalog(), afterWb2);
       check(wb2Claim.claimed() && wb2Claim.rewardPoints() == readLeInt(wb2Preview.body(), 12),
           "claimTx lazily expires overdue ACTIVE and matches preview points");
       try (Connection conn = db.open()) {
@@ -198,7 +201,7 @@ public final class WorldBossBoardRegression {
       }
       Instant now = Instant.ofEpochSecond(25);
       Packet preview = WorldBossQueries.rewardPacket(db, 10002L, now);
-      var claim = WorldBossService.claimReward(db, 1L, 10002L, null, now);
+      var claim = WorldBossService.claimReward(db, 1L, 10002L, minimalEnabledCatalog(), now);
       check(claim.claimed() && claim.rank() == 10002 && claim.finishBonusPoints() == 500
           && claim.rewardPoints() == readLeInt(preview.body(), 12),
           "rank >10000 finisher claim and preview parity");
@@ -465,9 +468,10 @@ public final class WorldBossBoardRegression {
     if (WorldBossService.hasClaimed(connection, 1, 7)) {
       throw new AssertionError("ignored claim unexpectedly wrote a receipt");
     }
-    var retry = WorldBossRewards.claimTx(connection, 1, 7, null, now);
+    WorldBossCatalog catalog = minimalEnabledCatalog();
+    var retry = WorldBossRewards.claimTx(connection, 1, 7, catalog, now);
     if (!retry.claimed() || retry.rank() != 1 || retry.finishBonusPoints() != 500
-        || !WorldBossRewards.claimTx(connection, 1, 7, null, now).alreadyClaimed()) {
+        || !WorldBossRewards.claimTx(connection, 1, 7, catalog, now).alreadyClaimed()) {
       throw new AssertionError("normal retry or duplicate handling changed");
     }
     System.out.println("World boss ignored receipt rejected, real retry and repeat: PASS");
@@ -475,13 +479,20 @@ public final class WorldBossBoardRegression {
 
   private static void expectIgnoredClaim(Connection connection, Instant now) throws Exception {
     try {
-      WorldBossRewards.claimTx(connection, 1, 7, null, now);
+      WorldBossRewards.claimTx(connection, 1, 7, minimalEnabledCatalog(), now);
       throw new AssertionError("unwritten reward was reported as an existing receipt");
     } catch (SQLException failure) {
       if (!failure.getMessage().contains("receipt was not written")) {
         throw failure;
       }
     }
+  }
+
+  private static WorldBossCatalog minimalEnabledCatalog() {
+    return new WorldBossCatalog(
+        new WorldBossXml.Tables(
+            true, List.of(), Map.of(), Map.of(), Map.of(), Map.of(), 0, 1, 1.0, 1.0, 1),
+        "minimal-enabled");
   }
 
   private static void hit(Database db, long instance, int owner, Instant now) throws Exception {

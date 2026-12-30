@@ -35,7 +35,9 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.world.zenithboss.WorldBossCatalog;
 import org.jfzr.world.zenithboss.WorldBossQueries;
+import org.jfzr.world.zenithboss.WorldBossRankRoutes;
 import org.jfzr.world.zenithboss.WorldBossService;
 
 public final class RankingPersistenceService {
@@ -1781,6 +1783,11 @@ public final class RankingPersistenceService {
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to inspect world boss reward eligibility", failure);
     }
+    WorldBossCatalog catalog = WorldBossRankRoutes.loadConfiguredCatalog().orElse(null);
+    if (catalog == null || !catalog.enabled()) {
+      overrides.put("Result", WorldBossQueries.ERR_CATALOG_UNAVAILABLE);
+      return;
+    }
     if (!hasClaimsTable) {
       dao.runAtomic(true, conn -> {
         try (Statement stmt = conn.createStatement()) {
@@ -1791,9 +1798,11 @@ public final class RankingPersistenceService {
     }
     try {
       WorldBossService.RewardClaimResult claim =
-          WorldBossQueries.claimReward(dao.database(), inst.instanceId(), characterId, null, now);
+          WorldBossQueries.claimReward(dao.database(), inst.instanceId(), characterId, catalog, now);
       if (claim.claimed()) {
         overrides.put("Result", 0);
+      } else if ("catalog_unavailable".equals(claim.reason())) {
+        overrides.put("Result", WorldBossQueries.ERR_CATALOG_UNAVAILABLE);
       } else {
         overrides.put("Result", claim.alreadyClaimed() ? 4 : 1);
       }
