@@ -250,7 +250,7 @@ public final class CharacterPromotionDao {
       throws java.sql.SQLException {
     try (PreparedStatement findGameCharacter =
         connection.prepareStatement(
-            "SELECT old.Id,old.ClassType,old.ActionListId,old.IsCreateableClass,next.ClassType,next.ActionListId,next.DefaultSkills FROM game_character ch JOIN ClassInfo old ON CAST(old.ClassType AS INTEGER)=ch.class_id JOIN ClassInfo next ON next.Id=? WHERE ch.id=? ORDER BY old.row_id,next.row_id LIMIT 1")) {
+            "SELECT old.Id,old.ClassType,old.ActionListId,old.IsCreateableClass,next.ClassType,next.ActionListId,next.DefaultSkills,next.IsCreateableClass FROM game_character ch JOIN ClassInfo old ON CAST(old.ClassType AS INTEGER)=ch.class_id JOIN ClassInfo next ON next.Id=? WHERE ch.id=? ORDER BY old.row_id,next.row_id LIMIT 1")) {
       findGameCharacter.setString(1, currentValue);
       findGameCharacter.setLong(2, grantId);
 
@@ -263,10 +263,14 @@ public final class CharacterPromotionDao {
         int number = rows.getInt(2);
         String localText = rows.getString(3);
         int currentNumber = rows.getInt(5);
+        String nextActionList = rows.getString(6);
         String currentText = rows.getString(7);
-        if (!"true".equalsIgnoreCase(rows.getString(4))
-            || !Objects.equals(localText, rows.getString(6))
+        String nextCreatable = rows.getString(8);
+        if (localText == null
+            || localText.isBlank()
+            || !Objects.equals(localText, nextActionList)
             || number == currentNumber
+            || "true".equalsIgnoreCase(nextCreatable)
             || !rule.accept().child("Classes").strings().contains(text)) {
           throw new IllegalArgumentException("Invalid promotion class transition");
         }

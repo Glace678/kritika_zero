@@ -19,7 +19,8 @@ final class QuestAcceptanceRules {
           "BonusExp", "Gold", "ExpRate", "Title", "TierAttackPower", "UnlockBasicEquipSlots",
           "ChangeClass", "UnlockImprintingSlots", "ItemsToGiveMail", "BuffsToGive", "BuffsToRemove",
           "RewarsdByCompleteCount", "RewardsByCompleteCount", "TitleOption", "EventOptionList",
-          "PeriodOption", "Point", "Mileage", "KPoint");
+          "PeriodOption", "Point", "Mileage", "KPoint", "Awaken", "IsAwaken", "BeAwaken",
+          "Overcome", "IsOvercome", "AwakeningPoint", "AwakeningPoints");
   static void grantLicenses(Connection connection, long owner,
       QuestRulesDao.Rule rule, String event) throws Exception {
     var reward = rule.reward(event);

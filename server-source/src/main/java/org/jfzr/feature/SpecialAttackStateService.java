@@ -14,6 +14,7 @@ import java.sql.Statement;
 import java.util.Map;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.AwakeningProgressionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.Packet;
@@ -33,6 +34,8 @@ public final class SpecialAttackStateService {
   public static final long ACTIVE_DURATION_MS = 15_000L;
   public static final long COOLDOWN_MS = 30_000L;
   public static final String AWAKENING_STATE_KEY = "awakening_unlocked";
+  public static final String OVERCOME_STATE_KEY = "overcome_unlocked";
+  public static final String AWAKENING_POINTS_STATE_KEY = "awakening_points";
   public static final String SPECIAL_ATTACKS_STATE_KEY = "special_attacks";
 
   private static final String CREATE_TABLE_DDL =
@@ -118,6 +121,24 @@ public final class SpecialAttackStateService {
     SocialBody.require(stateDao != null && characterId > 0, "invalid awakening target");
     stateDao.upsertProgressionState(
         characterId, AWAKENING_STATE_KEY, awakened ? "AWAKENED" : "LOCKED", awakened ? 1 : 0);
+  }
+
+  public static void setAwakened(Connection conn, int characterId, boolean awakened)
+      throws SQLException {
+    SocialBody.require(conn != null && characterId > 0, "invalid awakening target");
+    AwakeningProgressionDao.setAwakened(conn, characterId, awakened);
+  }
+
+  public static void setOvercome(Connection conn, int characterId, boolean overcome)
+      throws SQLException {
+    SocialBody.require(conn != null && characterId > 0, "invalid overcome target");
+    AwakeningProgressionDao.setOvercome(conn, characterId, overcome);
+  }
+
+  public static void addAwakeningPoints(Connection conn, int characterId, int delta)
+      throws SQLException {
+    SocialBody.require(conn != null && characterId > 0, "invalid awakening points target");
+    AwakeningProgressionDao.addAwakeningPoints(conn, characterId, delta);
   }
 
   public static void chargeGauge(
