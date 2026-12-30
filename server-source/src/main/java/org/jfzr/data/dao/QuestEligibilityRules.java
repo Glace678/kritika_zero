@@ -69,8 +69,21 @@ final class QuestEligibilityRules {
     return eligibilityFailure(inputConnection, eligibleId, inputRule, enabled).isEmpty();
   }
 
+  static boolean eligible(Connection inputConnection, long eligibleId, QuestRulesDao.Rule inputRule,
+      boolean enabled, String cycle) throws Exception {
+    return eligibilityFailure(inputConnection, eligibleId, inputRule, enabled, cycle).isEmpty();
+  }
+
   static String eligibilityFailure(Connection db, long owner, QuestRulesDao.Rule rule,
       boolean allowAboveMaximum) throws Exception {
+    if (rule == null) {
+      return "UNKNOWN_QUEST";
+    }
+    return eligibilityFailure(db, owner, rule, allowAboveMaximum, cycle(db, owner, rule));
+  }
+
+  static String eligibilityFailure(Connection db, long owner, QuestRulesDao.Rule rule,
+      boolean allowAboveMaximum, String cycle) throws Exception {
     if (rule == null) {
       return "UNKNOWN_QUEST";
     }
@@ -90,7 +103,6 @@ final class QuestEligibilityRules {
         return "ACCEPT_LEVEL_REQUIRED|" + actor.level() + "|" + range;
       }
     }
-    String cycle = cycle(db, owner, rule);
     String cycleFailure = cycleHistoryFailure(db, owner, rule, cycle);
     if (!cycleFailure.isEmpty()) {
       return cycleFailure;

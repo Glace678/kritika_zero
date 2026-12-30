@@ -69,15 +69,15 @@ final class QuestAcceptanceRules {
 
   static QuestRuntimeDao.Outcome prepareQuestAcceptance(Connection currentConnection,
       Statement currentStatement, long mutateId, QuestRulesDao.Rule currentRule,
-      QuestRuntimeDao.Role currentRole, String currentState) throws Exception {
+      QuestRuntimeDao.Role currentRole, String currentState, String currentCycle) throws Exception {
     if (Set.of("ACCEPTED", "COMPLETABLE").contains(currentState)) {
       currentStatement.execute("ROLLBACK");
       return new QuestRuntimeDao.Outcome(
           "OK", false, List.of(), List.of(), null, currentRole.gold(), currentRole.gold(), null);
     }
 
-    String currentEligibilityFailure =
-        QuestEligibilityRules.eligibilityFailure(currentConnection, mutateId, currentRule, false);
+    String currentEligibilityFailure = QuestEligibilityRules.eligibilityFailure(
+        currentConnection, mutateId, currentRule, false, currentCycle);
     if (!currentEligibilityFailure.isEmpty()) {
       currentStatement.execute("ROLLBACK");
       return QuestRuntimeDao.Outcome.fail(currentEligibilityFailure);
@@ -105,7 +105,7 @@ final class QuestAcceptanceRules {
 
   static QuestRuntimeDao.Outcome prepareBatchCompletion(Connection currentConnection,
       Statement currentStatement, long mutateId, QuestRulesDao.Rule currentRule,
-      QuestRuntimeDao.Role currentRole, String currentState) throws Exception {
+      QuestRuntimeDao.Role currentRole, String currentState, String currentCycle) throws Exception {
     if (!currentRule.category().equals("MAIN")
         || currentRule.level() > currentRole.level()
                 - QuestEligibilityRules.setting(currentConnection, "quest.batch_main_level_gap")) {
@@ -113,7 +113,7 @@ final class QuestAcceptanceRules {
       return QuestRuntimeDao.Outcome.fail("LEVEL_REQUIRED");
     }
 
-    if (!QuestEligibilityRules.eligible(currentConnection, mutateId, currentRule, true)) {
+    if (!QuestEligibilityRules.eligible(currentConnection, mutateId, currentRule, true, currentCycle)) {
       currentStatement.execute("ROLLBACK");
       return QuestRuntimeDao.Outcome.fail("INELIGIBLE");
     }
@@ -127,16 +127,16 @@ final class QuestAcceptanceRules {
   }
 
   static QuestRuntimeDao.Outcome prepareNormalCompletion(Connection currentConnection,
-      Statement currentStatement, long mutateId, QuestRulesDao.Rule currentRule, String currentState)
+      Statement currentStatement, long mutateId, QuestRulesDao.Rule currentRule,
+      String currentState, String currentCycle)
       throws Exception {
     if (!Set.of("ACCEPTED", "COMPLETABLE").contains(currentState)) {
       currentStatement.execute("ROLLBACK");
       return QuestRuntimeDao.Outcome.fail("NOT_ACTIVE");
     }
 
-    String cycle = QuestEligibilityRules.cycle(currentConnection, mutateId, currentRule);
     String historyFailure = QuestEligibilityRules.completionHistoryFailure(
-        currentConnection, mutateId, currentRule, cycle);
+        currentConnection, mutateId, currentRule, currentCycle);
     if (!historyFailure.isEmpty()) {
       currentStatement.execute("ROLLBACK");
       return QuestRuntimeDao.Outcome.fail(historyFailure);

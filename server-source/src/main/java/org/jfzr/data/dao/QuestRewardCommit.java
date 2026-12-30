@@ -35,6 +35,10 @@ final class QuestRewardCommit {
     int currentNumber =
         QuestRewardGrantor.registerRewardEvent(
             currentConnection, mutateId, mutateKey, currentText, currentCycle, inputMutateKey);
+    if (!inputEnabled && currentNumber == 0) {
+      currentStatement.execute("ROLLBACK");
+      return QuestRuntimeDao.Outcome.fail("QUEST_CYCLE_COMPLETED");
+    }
     boolean journaled = !inputEnabled && currentNumber > 0
         && UnifiedGameLedgerRepository.enabled();
     QuestGoldJournal.FixedItem fixed = null;
