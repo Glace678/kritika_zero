@@ -330,6 +330,7 @@ public final class CharacterPromotionDao {
       updateCharacterSkill.setString(3, "promotion:" + rule.id());
       updateCharacterSkill.executeUpdate();
     }
+    clearConflictingItemQuickSlots(connection, grantId, currentValue);
 
     try (PreparedStatement insertCharacterProgression =
         connection.prepareStatement(
@@ -360,6 +361,18 @@ public final class CharacterPromotionDao {
       insertCharacterClassChange.setString(3, text);
       insertCharacterClassChange.setString(4, currentValue);
       insertCharacterClassChange.executeUpdate();
+    }
+  }
+
+  private static void clearConflictingItemQuickSlots(
+      Connection connection, long characterId, String classId) throws java.sql.SQLException {
+    try (PreparedStatement clearItems =
+        connection.prepareStatement(
+            "DELETE FROM character_item_quick_slot WHERE character_id=? AND skill_tab=0"
+                + " AND slot IN (SELECT slot FROM promotion_default_quick_slot WHERE class_id=?)")) {
+      clearItems.setLong(1, characterId);
+      clearItems.setString(2, classId);
+      clearItems.executeUpdate();
     }
   }
 }
