@@ -63,6 +63,7 @@ public final class P12PuzzleEventRegression {
       verifyConcurrencyIdempotency(dbPath);
       verifyExpiredWindowRejection(dbPath);
       verifyCrossNamespaceIsolation();
+      verifyExpiredPuzzleItemFiltering(tempDir.resolve("puzzle-expiry.db"));
       verifyAtomicRollbacks(dbPath);
       verifyMalformedRejection(dbPath);
       System.out.println("{\"p12PuzzleAssertions\":" + assertions + ",\"status\":\"PASS\"}");
@@ -445,6 +446,67 @@ public final class P12PuzzleEventRegression {
       } finally {
         P12WaveRouter.shutdownBatchEngine(database);
       }
+    }
+  }
+
+  private static void verifyExpiredPuzzleItemFiltering(Path expiryDbPath) throws Exception {
+    try (Database database = new Database(expiryDbPath.toString())) {
+      try {
+        try (Connection conn = database.open();
+            Statement stmt = conn.createStatement()) {
+          stmt.execute(
+              "CREATE TABLE character_inventory("
+                  + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  + "character_id INTEGER NOT NULL,"
+                  + "slot_key INTEGER NOT NULL,"
+                  + "slot_index INTEGER NOT NULL,"
+                  + "item_serial INTEGER NOT NULL,"
+                  + "item_serial_hi INTEGER DEFAULT 0,"
+                  + "item_id TEXT NOT NULL,"
+                  + "item_row_id INTEGER DEFAULT 0,"
+                  + "grade TEXT DEFAULT 'NORMAL',"
+                  + "durability REAL DEFAULT 100,"
+                  + "stack_count INTEGER DEFAULT 1,"
+                  + "equipped INTEGER DEFAULT 0,"
+                  + "tab INTEGER NOT NULL DEFAULT 0,"
+                  + "expire_time TEXT DEFAULT '')");
+          stmt.execute(
+              "INSERT INTO character_inventory "
+                  + "(character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab, expire_time) "
+                  + "VALUES (9105, 100, 0, 910501, '" + PUZZLE_ITEM_ID
+                  + "', 2, 0, 0, '2000-01-01 00:00:00')");
+          stmt.execute(
+              "INSERT INTO character_inventory "
+                  + "(character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab, expire_time) "
+                  + "VALUES (9105, 101, 1, 910502, '" + PUZZLE_ITEM_ID
+                  + "', 1, 0, 0, '2099-01-01 00:00:00')");
+        }
+        configureEventWindow(database, EVENT_ID, true, -60_000L, 60_000L);
+        Session actor = makeSession(9105, 5505, "ExpiryPuzzleTester");
+
+        // Mixed expired (slot 0) + valid (slot 1): skips expired row and consumes valid row.
+        Map<String, Object> validUse = usePuzzle(database, actor, EVENT_ID, 1, PUZZLE_ITEM_ID);
+        check(asInt(validUse.get("Result")) == 0, "mixed expiry consumes valid puzzle piece");
+        check(itemCount(database, 9105, PUZZLE_ITEM_ID) == 2, "expired row untouched, valid row consumed");
+        check(
+            itemCount(database, 9105, P12PuzzleEventService.PIECE_REWARD_ITEM_ID) == 1,
+            "valid piece granted 1 piece reward");
+
+        // Only expired row remains: must reject without mutating board or inventory.
+        Map<String, Object> expiredUse = usePuzzle(database, actor, EVENT_ID, 1, PUZZLE_ITEM_ID);
+        check(asInt(expiredUse.get("Result")) == 1, "expired-only puzzle piece rejected");
+        check(itemCount(database, 9105, PUZZLE_ITEM_ID) == 2, "expired puzzle piece stack unchanged");
+        check(
+            itemCount(database, 9105, P12PuzzleEventService.PIECE_REWARD_ITEM_ID) == 1,
+            "rejected expired puzzle piece grants no reward");
+        verifyZeroBatchErrors(database);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(database);
+      }
+    } finally {
+      Files.deleteIfExists(expiryDbPath);
+      Files.deleteIfExists(Path.of(expiryDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(expiryDbPath + "-shm"));
     }
   }
 

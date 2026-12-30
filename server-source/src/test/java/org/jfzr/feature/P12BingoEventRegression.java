@@ -255,9 +255,9 @@ public final class P12BingoEventRegression {
     check(
         queryInt(db, "SELECT count(*) FROM p12_event_progress WHERE event_key='bingo_opens'") == 0,
         "0xF722 does not touch legacy bingo_opens counter");
-    // Minimal DB without stock inventory must reject client-specified selectedNumber
+    // Normal ticket in slot 0 must reject client-specified selectedNumber
     DecodedItemUse forgedCell = useBingoItem(db, session, "EVT_READONLY", 1, 0, 0, 0);
-    check(forgedCell.result() != 0, "minimal DB rejects client-specified selectedNumber");
+    check(forgedCell.result() != 0, "normal ticket rejects client-specified selectedNumber");
     check(
         queryInt(db, "SELECT count(*) FROM p12_bingo_board WHERE event_id='EVT_READONLY'") == 0,
         "rejected client-specified draw does not create board row");
@@ -289,6 +289,10 @@ public final class P12BingoEventRegression {
     DecodedItemUse overflow =
         useBingoItem(db, session, eventId, 1, 0, 0, P12BingoEventService.AUTO_SELECT);
     check(overflow.result() != 0, "26th draw on full board rejected");
+    check(
+        queryInt(db, "SELECT stack_count FROM character_inventory WHERE character_id=7001 AND slot_index=0")
+            == 5,
+        "25 auto draws consumed exactly 25 normal tickets");
   }
 
   private static void verifyLinesAndStackRewards(Database db, Session session) throws Exception {
@@ -836,6 +840,155 @@ public final class P12BingoEventRegression {
     }
   }
 
+  private static void verifyMissingInventoryTableFailClosed(Path missingInvDbPath) throws Exception {
+    try (Database db = new Database(missingInvDbPath.toString())) {
+      try {
+        registerActiveEvents(db, "EVT_NO_INV");
+        Session session = makeSession(7004);
+        DecodedItemUse autoRes =
+            useBingoItem(db, session, "EVT_NO_INV", 1, 0, 0, P12BingoEventService.AUTO_SELECT);
+        check(autoRes.result() != 0, "missing character_inventory rejects AUTO_SELECT draw");
+        DecodedItemUse selectRes = useBingoItem(db, session, "EVT_NO_INV", 1, 0, 0, 0);
+        check(selectRes.result() != 0, "missing character_inventory rejects client-selected draw");
+        check(
+            queryInt(db, "SELECT count(*) FROM p12_bingo_board WHERE event_id='EVT_NO_INV'") == 0,
+            "missing character_inventory creates 0 board rows");
+        check(
+            queryInt(db, "SELECT count(*) FROM p12_bingo_reward_ledger WHERE event_id='EVT_NO_INV'")
+                == 0,
+            "missing character_inventory creates 0 reward ledger rows");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void verifyExpiredTicketAndConfigHardening(Path expiryDbPath) throws Exception {
+    try (Database db = new Database(expiryDbPath.toString())) {
+      try {
+        P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        // 1. isEventActiveInTx on DB without p12_event_config returns false without creating table
+        try (Connection connection = db.open()) {
+          check(
+              !P12EventConfigStore.isEventActiveInTx(connection, "bingo:EVT_NO_TBL", System.currentTimeMillis()),
+              "isEventActiveInTx returns false when p12_event_config missing");
+          check(
+              queryInt(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p12_event_config'")
+                  == 0,
+              "isEventActiveInTx does not create p12_event_config table");
+        }
+
+        // 2. configureWindow rejects inverted startAt > endAt
+        long now = System.currentTimeMillis();
+        boolean invertedRejected = false;
+        try {
+          P12EventConfigStore.configureWindow(dao, "bingo:EVT_INVERTED", true, now + 60_000L, now - 60_000L);
+        } catch (IllegalArgumentException expected) {
+          invertedRejected = expected.getMessage().contains("invalid inverted event window");
+        }
+        check(invertedRejected, "configureWindow rejects inverted event window");
+
+        // 3. Seed inventory with expire_time column: expired ticket rejected, valid/permanent accepted
+        try (Connection connection = db.open();
+            Statement statement = connection.createStatement()) {
+          statement.execute(
+              "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT)");
+          statement.execute(
+              "CREATE TABLE character_inventory("
+                  + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  + "character_id INTEGER NOT NULL,"
+                  + "slot_key INTEGER NOT NULL,"
+                  + "slot_index INTEGER NOT NULL,"
+                  + "item_serial INTEGER NOT NULL,"
+                  + "item_serial_hi INTEGER NOT NULL DEFAULT 0,"
+                  + "item_id TEXT NOT NULL,"
+                  + "item_row_id INTEGER NOT NULL DEFAULT 1,"
+                  + "grade TEXT NOT NULL DEFAULT 'NORMAL',"
+                  + "durability REAL NOT NULL DEFAULT 100.0,"
+                  + "stack_count INTEGER NOT NULL DEFAULT 1,"
+                  + "equipped INTEGER NOT NULL DEFAULT 0,"
+                  + "tab INTEGER NOT NULL DEFAULT 0,"
+                  + "expire_time TEXT DEFAULT '')");
+          statement.execute("INSERT INTO game_character VALUES (7005, 1005, 'ExpiryHero')");
+          statement.execute(
+              "INSERT INTO character_inventory "
+                  + "(character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab, expire_time) "
+                  + "VALUES (7005, 100, 0, 9101, '" + P12BingoEventService.NORMAL_TICKET_ITEM_ID
+                  + "', 3, 0, 0, '2000-01-01 00:00:00')");
+          statement.execute(
+              "INSERT INTO character_inventory "
+                  + "(character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab, expire_time) "
+                  + "VALUES (7005, 101, 1, 9102, '" + P12BingoEventService.NORMAL_TICKET_ITEM_ID
+                  + "', 2, 0, 0, '2099-01-01 00:00:00')");
+          statement.execute(
+              "INSERT INTO character_inventory "
+                  + "(character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab, expire_time) "
+                  + "VALUES (7005, 102, 2, 9103, '" + P12BingoEventService.SELECT_TICKET_ITEM_ID
+                  + "', 1, 0, 0, '')");
+        }
+        registerActiveEvents(db, "EVT_EXPIRY");
+        Session session = makeSession(7005);
+
+        DecodedItemUse expiredAttempt =
+            useBingoItem(db, session, "EVT_EXPIRY", 1, 0, 0, P12BingoEventService.AUTO_SELECT);
+        check(expiredAttempt.result() != 0, "expired bingo ticket rejected");
+        check(
+            queryInt(db, "SELECT stack_count FROM character_inventory WHERE character_id=7005 AND slot_index=0")
+                == 3,
+            "expired bingo ticket stack unchanged");
+        check(
+            queryInt(db, "SELECT count(*) FROM p12_bingo_board WHERE event_id='EVT_EXPIRY'") == 0,
+            "expired bingo ticket creates no board row");
+
+        DecodedItemUse futureValid =
+            useBingoItem(db, session, "EVT_EXPIRY", 1, 0, 1, P12BingoEventService.AUTO_SELECT);
+        check(futureValid.result() == 0, "unexpired future bingo ticket accepted");
+        check(
+            queryInt(db, "SELECT stack_count FROM character_inventory WHERE character_id=7005 AND slot_index=1")
+                == 1,
+            "unexpired future bingo ticket decremented");
+
+        int targetCell = futureValid.selectedNumber() == 0 ? 1 : 0;
+        DecodedItemUse permanentSelect = useBingoItem(db, session, "EVT_EXPIRY", 1, 0, 2, targetCell);
+        check(permanentSelect.result() == 0, "permanent select bingo ticket accepted");
+        check(
+            queryInt(db, "SELECT count(*) FROM character_inventory WHERE character_id=7005 AND slot_index=2")
+                == 0,
+            "permanent select bingo ticket deleted after last use");
+
+        // 4. Directly inserted inverted row rejected by isEventActiveInTx
+        try (Connection connection = db.open();
+            PreparedStatement insertInv =
+                connection.prepareStatement(
+                    "INSERT INTO p12_event_config(event_key, enabled, start_at, end_at, updated_at) "
+                        + "VALUES ('bingo:EVT_DB_INVERTED', 1, ?, ?, ?)")) {
+          insertInv.setLong(1, now + 60_000L);
+          insertInv.setLong(2, now - 60_000L);
+          insertInv.setLong(3, now);
+          insertInv.executeUpdate();
+          check(
+              !P12EventConfigStore.isEventActiveInTx(connection, "bingo:EVT_DB_INVERTED", now),
+              "isEventActiveInTx rejects inverted DB row");
+        }
+
+        // 5. Process-level monotonic high-water prevents clock rollback from reopening expired window
+        try {
+          P12EventConfigStore.configureWindow(dao, "EVT_HWM", true, now - 60_000L, now + 60_000L);
+          check(P12EventConfigStore.isEventActive(dao, "EVT_HWM"), "EVT_HWM active before high-water jump");
+          long jumped = P12EventConfigStore.monotonicNowMillis(now + 120_000L);
+          check(jumped >= now + 120_000L, "monotonicNowMillis advances high-water mark");
+          check(
+              !P12EventConfigStore.isEventActive(dao, "EVT_HWM"),
+              "isEventActive respects monotonic high-water after simulated clock rollback");
+        } finally {
+          P12EventConfigStore.resetHighWaterForTesting();
+        }
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-bingo-reg-");
     Path minimalDbPath = tempDir.resolve("bingo-minimal.db");
@@ -843,10 +996,20 @@ public final class P12BingoEventRegression {
     Path stockDbPath = tempDir.resolve("bingo-stock.db");
     Path concurrentDbPath = tempDir.resolve("bingo-concurrent.db");
     Path clockDbPath = tempDir.resolve("bingo-clock.db");
+    Path missingInvDbPath = tempDir.resolve("bingo-noinv.db");
+    Path expiryDbPath = tempDir.resolve("bingo-expiry.db");
     Session session = makeSession(7001);
     try {
       try (Database db = new Database(minimalDbPath.toString())) {
         try {
+          seedStockInventory(db, 7001);
+          try (Connection connection = db.open();
+              Statement statement = connection.createStatement()) {
+            statement.execute(
+                "UPDATE character_inventory SET item_id = '"
+                    + P12BingoEventService.NORMAL_TICKET_ITEM_ID
+                    + "', stack_count = 30 WHERE character_id = 7001 AND slot_index = 0");
+          }
           registerActiveEvents(db, "EVT_READONLY", "EVT_AUTO_25");
           verifyReadOnlyIdempotency(db, session);
           verify25DrawsDeduplication(db, session);
@@ -873,9 +1036,19 @@ public final class P12BingoEventRegression {
       verifyStockInventoryAndAtomicRollback(stockDbPath);
       verifyConcurrentLastTicketDraw(concurrentDbPath);
       verifyWindowSwitchAndClockRollback(clockDbPath);
+      verifyMissingInventoryTableFailClosed(missingInvDbPath);
+      verifyExpiredTicketAndConfigHardening(expiryDbPath);
       System.out.println("{\"p12BingoAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
-      for (Path path : List.of(minimalDbPath, linesDbPath, stockDbPath, concurrentDbPath, clockDbPath)) {
+      for (Path path :
+          List.of(
+              minimalDbPath,
+              linesDbPath,
+              stockDbPath,
+              concurrentDbPath,
+              clockDbPath,
+              missingInvDbPath,
+              expiryDbPath)) {
         Files.deleteIfExists(path);
         Files.deleteIfExists(Path.of(path + "-wal"));
         Files.deleteIfExists(Path.of(path + "-shm"));

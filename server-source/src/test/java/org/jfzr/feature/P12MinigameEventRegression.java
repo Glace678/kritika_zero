@@ -199,7 +199,30 @@ public final class P12MinigameEventRegression {
                 "Result")
             != 0,
         "0x12BB rejected when event explicitly disabled");
+
+    // Inverted window must be rejected at configuration time and by in-tx verification.
+    long now = System.currentTimeMillis();
+    boolean invertedRejected = false;
+    try {
+      P12EventConfigStore.configureWindow(
+          dao, P12MinigameEventService.EVENT_KEY_BUILDING, true, now + 60_000L, now - 60_000L);
+    } catch (IllegalArgumentException expected) {
+      invertedRejected = true;
+    }
+    check(invertedRejected, "configureWindow rejects inverted minigame window");
+    try (Connection conn = database.open()) {
+      check(
+          !P12EventConfigStore.isEventActiveInTx(
+              conn, P12MinigameEventService.EVENT_KEY_PAPER_AIRPLANE, now),
+          "isEventActiveInTx rejects disabled minigame event");
+    }
     enableAllMinigameEvents(dao);
+    try (Connection conn = database.open()) {
+      check(
+          P12EventConfigStore.isEventActiveInTx(
+              conn, P12MinigameEventService.EVENT_KEY_BUILDING, now),
+          "isEventActiveInTx accepts enabled minigame event");
+    }
   }
 
   private static void verifyPaperAirplaneAndIsolation(

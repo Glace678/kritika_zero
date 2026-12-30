@@ -98,6 +98,13 @@ final class P12BingoBoardStore {
     }
   }
 
+  static void requireActiveEventInTx(Connection connection, String eventId, long nowMillis)
+      throws SQLException {
+    if (!P12EventConfigStore.isEventActiveInTx(connection, eventConfigKey(eventId), nowMillis)) {
+      throw new BusinessRejectionException("Inactive or unregistered bingo event: " + eventId);
+    }
+  }
+
   static void ensureSchema(Database database) {
     if (database == null) {
       throw new IllegalArgumentException("database must not be null");
@@ -238,12 +245,22 @@ final class P12BingoBoardStore {
       throw new BusinessRejectionException("Character not found for bingo draw");
     }
     boolean hasTab = StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
+    boolean hasExpireTime =
+        StockLedgerRows.hasColumn(connection, "character_inventory", "expire_time");
+    String expiryClause =
+        hasExpireTime
+            ? " AND (coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))"
+            : "";
     String selectSql =
         hasTab
             ? "SELECT id, item_id, stack_count FROM character_inventory "
-                + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0 LIMIT 2"
+                + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0"
+                + expiryClause
+                + " LIMIT 2"
             : "SELECT id, item_id, stack_count FROM character_inventory "
-                + "WHERE character_id = ? AND slot_index = ? AND equipped = 0 LIMIT 2";
+                + "WHERE character_id = ? AND slot_index = ? AND equipped = 0"
+                + expiryClause
+                + " LIMIT 2";
     long rowId;
     String itemId;
     int stackCount;
