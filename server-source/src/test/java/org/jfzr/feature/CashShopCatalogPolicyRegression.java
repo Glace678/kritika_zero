@@ -140,31 +140,57 @@ public final class CashShopCatalogPolicyRegression {
     }
   }
 
-  private static List<Integer> drainPurchaseResults(EmbeddedChannel channel) {
+  private record OutboundPacket(int opcode, int resultCode, int productType) {}
+
+  private static List<OutboundPacket> drainOutboundPackets(EmbeddedChannel channel) {
     channel.runPendingTasks();
-    List<Integer> results = new ArrayList<>();
+    List<OutboundPacket> packets = new ArrayList<>();
     Object msg;
     while ((msg = channel.readOutbound()) != null) {
       try {
         ByteBuf buf = (ByteBuf) msg;
         byte[] raw = new byte[buf.readableBytes()];
         buf.getBytes(buf.readerIndex(), raw);
-        if (raw.length >= 10) {
+        if (raw.length >= 6) {
           int opcode = (raw[4] & 0xFF) | ((raw[5] & 0xFF) << 8);
-          if (opcode == FeaturePackets.OP_PURCHASE_RESULT) {
-            int resultCode =
+          int resultCode = -1;
+          int productType = -1;
+          if (opcode == FeaturePackets.OP_PURCHASE_RESULT && raw.length >= 14) {
+            resultCode =
                 (raw[6] & 0xFF)
                     | ((raw[7] & 0xFF) << 8)
                     | ((raw[8] & 0xFF) << 16)
                     | ((raw[9] & 0xFF) << 24);
-            results.add(resultCode);
+            productType =
+                (raw[10] & 0xFF)
+                    | ((raw[11] & 0xFF) << 8)
+                    | ((raw[12] & 0xFF) << 16)
+                    | ((raw[13] & 0xFF) << 24);
           }
+          packets.add(new OutboundPacket(opcode, resultCode, productType));
         }
       } finally {
         ReferenceCountUtil.release(msg);
       }
     }
+    return packets;
+  }
+
+  private static List<Integer> drainPurchaseResults(EmbeddedChannel channel) {
+    List<Integer> results = new ArrayList<>();
+    for (OutboundPacket pkt : drainOutboundPackets(channel)) {
+      if (pkt.opcode() == FeaturePackets.OP_PURCHASE_RESULT) {
+        results.add(pkt.resultCode());
+      }
+    }
     return results;
+  }
+
+  private static byte[] concat(byte[] a, byte[] b) {
+    byte[] out = new byte[a.length + b.length];
+    System.arraycopy(a, 0, out, 0, a.length);
+    System.arraycopy(b, 0, out, a.length, b.length);
+    return out;
   }
 
   private static GameContext openContext(Path dbPath, boolean solo) throws Exception {
@@ -448,7 +474,7 @@ public final class CashShopCatalogPolicyRegression {
           queryInt(db, "SELECT stack_count FROM character_cash_storage WHERE product_id='stack_ten'");
       require(deliveredStack == 10, "vanilla stack_count expected 10, got " + deliveredStack);
 
-      // Case 6 (vanilla): unknown oid_product=999999 with trailing valid product_id bytes rejected.
+      // Case 6 (vanilla): strict 0xC30D validation and 0x16C3 failure acknowledgements.
       var channel = new EmbeddedChannel();
       try {
         var session = makeSession(channel);
@@ -468,6 +494,81 @@ public final class CashShopCatalogPolicyRegression {
         require(queryInt(db, "SELECT COUNT(*) FROM character_cash_storage WHERE character_id=7")
                 == storageBeforeSpoof,
             "vanilla spoofed packet zero delivery");
+
+        // Tampered desired / coupon / target / type / truncated / oversized 0xC30D must reject without debit.
+        ByteArrayOutputStream rawOidOnly = new ByteArrayOutputStream();
+        writeU32(rawOidOnly, 1001L);
+        byte[] validPromoBody = soloPurchaseBody(1001, "TesterRole", 1, 0, 300);
+        List<byte[]> invalidBodies = List.of(
+            soloPurchaseBody(1001, "TesterRole", 1, 0, 500),
+            soloPurchaseBody(1001, "TesterRole", 1, 0, 1),
+            soloPurchaseBody(1001, "TesterRole", 1, 99L, 300),
+            soloPurchaseBody(1001, "OtherRole", 1, 0, 300),
+            soloPurchaseBody(1001, "TesterRole", 2, 0, 300),
+            rawOidOnly.toByteArray(),
+            new byte[0],
+            concat(validPromoBody, new byte[] {1}),
+            concat(validPromoBody, new byte[] {1, 2, 3, 4}));
+        for (int i = 0; i < invalidBodies.size(); i++) {
+          handler.onUplink(session, new Packet(FeatureHandler.OP_PURCHASE_PRODUCT, invalidBodies.get(i)));
+          List<OutboundPacket> outs = drainOutboundPackets(channel);
+          require(outs.size() == 1
+                  && outs.get(0).opcode() == FeaturePackets.OP_PURCHASE_RESULT
+                  && outs.get(0).resultCode() == 1,
+              "vanilla invalid 0xC30D #" + i + " emits single 0x0591 Result=1");
+          require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeSpoof,
+              "vanilla invalid 0xC30D #" + i + " zero debit");
+        }
+
+        // Valid complete 0xC30D debits effectivePrice=300 and emits 0x0591 (Result=0, type=1) + 0xEF48.
+        handler.onUplink(session, new Packet(FeatureHandler.OP_PURCHASE_PRODUCT, validPromoBody));
+        List<OutboundPacket> okOuts = drainOutboundPackets(channel);
+        require(okOuts.size() == 2
+                && okOuts.get(0).opcode() == FeaturePackets.OP_PURCHASE_RESULT
+                && okOuts.get(0).resultCode() == 0
+                && okOuts.get(0).productType() == 1
+                && okOuts.get(1).opcode() == FeaturePackets.OP_CASH_INFO,
+            "vanilla valid 0xC30D emits 0x0591(Result=0,type=1) + 0xEF48");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeSpoof - 300,
+            "vanilla valid 0xC30D debited 300");
+
+        // Valid complete 0xC30D with empty target and 3-byte trailing padding also succeeds.
+        byte[] paddedBody = concat(soloPurchaseBody(1001, "", 1, 0, 300), new byte[] {0, 0, 0});
+        handler.onUplink(session, new Packet(FeatureHandler.OP_PURCHASE_PRODUCT, paddedBody));
+        List<OutboundPacket> paddedOuts = drainOutboundPackets(channel);
+        require(paddedOuts.size() == 2
+                && paddedOuts.get(0).opcode() == FeaturePackets.OP_PURCHASE_RESULT
+                && paddedOuts.get(0).resultCode() == 0
+                && paddedOuts.get(1).opcode() == FeaturePackets.OP_CASH_INFO,
+            "vanilla valid padded 0xC30D emits 0x0591 + 0xEF48");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeSpoof - 600,
+            "vanilla valid padded 0xC30D debited 300");
+
+        // 0x16C3 failure branches: empty body, invalid tier byte, insufficient cash all emit 0x0591 Result=1.
+        int cashBeforeMem = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+        handler.onUplink(session, new Packet(FeatureHandler.OP_UPDATE_MEMBERSHIP, new byte[0]));
+        require(drainPurchaseResults(channel).equals(List.of(1)),
+            "vanilla 0x16C3 empty body emits 0x0591 Result=1");
+        handler.onUplink(session, new Packet(FeatureHandler.OP_UPDATE_MEMBERSHIP, new byte[] {0x00}));
+        require(drainPurchaseResults(channel).equals(List.of(1)),
+            "vanilla 0x16C3 invalid tier 0x00 emits 0x0591 Result=1");
+        handler.onUplink(session, new Packet(FeatureHandler.OP_UPDATE_MEMBERSHIP, new byte[] {(byte) 0xFF}));
+        require(drainPurchaseResults(channel).equals(List.of(1)),
+            "vanilla 0x16C3 invalid tier 0xFF emits 0x0591 Result=1");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeMem,
+            "vanilla 0x16C3 invalid requests zero debit");
+
+        try (var c = db.open(); var s = c.createStatement()) {
+          s.execute("UPDATE account SET cash_point=10 WHERE id=1");
+        }
+        handler.onUplink(session, new Packet(FeatureHandler.OP_UPDATE_MEMBERSHIP, new byte[] {87}));
+        require(drainPurchaseResults(channel).equals(List.of(1)),
+            "vanilla 0x16C3 insufficient cash emits 0x0591 Result=1");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 10,
+            "vanilla 0x16C3 insufficient cash zero debit");
+        try (var c = db.open(); var s = c.createStatement()) {
+          s.execute("UPDATE account SET cash_point=" + cashBeforeMem + " WHERE id=1");
+        }
       } finally {
         channel.finishAndReleaseAll();
       }
