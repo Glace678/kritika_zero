@@ -165,6 +165,7 @@ public final class PvpMatchService {
         stmt.execute(ddl);
       }
     }
+    PvpMatchStore.ensureLegacyColumns(connection);
   }
 
   public static boolean hasTable(Connection connection, String tableName) throws SQLException {
@@ -443,6 +444,9 @@ public final class PvpMatchService {
     if (hasTable(conn, "pvp_match_queue")) {
       PvpMatchStore.deleteQueueEntry(conn, characterId);
     }
+    if (hasTable(conn, "pvp_room_watcher")) {
+      PvpMatchStore.removeAllWatchersForCharacter(conn, characterId);
+    }
     if (!hasTable(conn, "pvp_room") || !hasTable(conn, "pvp_room_member")) {
       return;
     }
@@ -477,6 +481,31 @@ public final class PvpMatchService {
         PvpMatchStore.updateRoomHost(conn, roomSerial, nextHost, now);
       }
     }
+  }
+
+  public static boolean recordGuildSiegeResult(
+      P12WaveStateDao dao, int zoneIndex, long guildId, int score, boolean winner, String state) {
+    if (dao == null || zoneIndex < 0 || guildId <= 0L) {
+      return false;
+    }
+    return dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      PvpMatchStore.upsertSiegeResult(
+          conn, zoneIndex, guildId, score, winner, state, 1, System.currentTimeMillis());
+      return true;
+    });
+  }
+
+  public static boolean joinWatchRoom(
+      P12WaveStateDao dao, int roomSerial, int characterId, String playerName) {
+    if (dao == null || roomSerial <= 0 || characterId <= 0) {
+      return false;
+    }
+    return dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      return PvpMatchStore.joinWatchRoom(
+          conn, roomSerial, characterId, playerName, System.currentTimeMillis());
+    });
   }
 
   public static List<MatchHistoryRow> history(P12WaveStateDao dao, int characterId, int limit) {
