@@ -6,9 +6,11 @@ package org.jfzr.combat;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -124,6 +126,11 @@ public final class BuffTickScheduler implements AutoCloseable {
 
   private record FloorKey(int ownerSerial, int floorSerial) {}
 
+  private record OwnerFloorActivity(long lastWriteMs, long lastWriteSeq) {}
+
+  private static final OwnerFloorActivity UNKNOWN_FLOOR_ACTIVITY =
+      new OwnerFloorActivity(Long.MIN_VALUE, Long.MIN_VALUE);
+
   private record PendingActorDispatch(
       int actorSerial,
       List<TickEffect> effects,
@@ -135,7 +142,9 @@ public final class BuffTickScheduler implements AutoCloseable {
   private final ConcurrentHashMap<Integer, Map<Integer, ActiveBuff>> actorBuffs =
       new ConcurrentHashMap<>();
   private final ConcurrentHashMap<Integer, ActorHp> actorHps = new ConcurrentHashMap<>();
-  private final ConcurrentHashMap<FloorKey, FloorEffect> floors = new ConcurrentHashMap<>();
+  private final LinkedHashMap<FloorKey, FloorEffect> floors = new LinkedHashMap<>();
+  private final Map<Integer, OwnerFloorActivity> floorOwnerActivity = new HashMap<>();
+  private long floorWriteSeq = 0L;
   private final AtomicInteger nextBuffSerial = new AtomicInteger(1000);
   private final AtomicInteger threadSeq = new AtomicInteger(1);
   private final AtomicBoolean running = new AtomicBoolean(false);
@@ -345,6 +354,7 @@ public final class BuffTickScheduler implements AutoCloseable {
     actorBuffs.remove(actorSerial);
     actorHps.remove(actorSerial);
     floors.keySet().removeIf(key -> key.ownerSerial() == actorSerial);
+    floorOwnerActivity.remove(actorSerial);
   }
 
   public synchronized void addFloor(FloorEffect floor) {
@@ -353,7 +363,7 @@ public final class BuffTickScheduler implements AutoCloseable {
     }
     FloorKey key = new FloorKey(floor.ownerSerial(), floor.floorSerial());
     if (floor.endTimeMs() <= 0L) {
-      floors.remove(key);
+      removeFloorKey(key);
       return;
     }
     long nowMs = effectiveNowMs();
@@ -370,16 +380,17 @@ public final class BuffTickScheduler implements AutoCloseable {
             floor.ownerSerial(), MAX_FLOORS_PER_OWNER, floor.floorId());
         return;
       }
-      if (floors.size() >= MAX_FLOORS) {
+      if (floors.size() >= MAX_FLOORS && !evictFloorForFairness(floor.ownerSerial())) {
         log.warn("[buff] Floor capacity {} reached; dropping floor {}", MAX_FLOORS, floor.floorId());
         return;
       }
     }
     floors.put(key, floor);
+    recordFloorOwnerActivity(floor.ownerSerial(), nowMs);
   }
 
   public synchronized boolean removeFloor(int ownerSerial, int floorSerial) {
-    return floors.remove(new FloorKey(ownerSerial, floorSerial)) != null;
+    return removeFloorKey(new FloorKey(ownerSerial, floorSerial));
   }
 
   public synchronized boolean updateFloor(
@@ -390,13 +401,18 @@ public final class BuffTickScheduler implements AutoCloseable {
       return false;
     }
     FloorKey key = new FloorKey(ownerSerial, floorSerial);
-    return floors.computeIfPresent(
+    FloorEffect updated =
+        floors.computeIfPresent(
             key,
             (ignored, old) ->
                 new FloorEffect(
                     old.ownerSerial(), old.floorSerial(), old.floorId(),
-                    posX, posY, posZ, dirX, dirY, dirZ, old.endTimeMs(), old.enabled()))
-        != null;
+                    posX, posY, posZ, dirX, dirY, dirZ, old.endTimeMs(), old.enabled()));
+    if (updated == null) {
+      return false;
+    }
+    recordFloorOwnerActivity(ownerSerial, effectiveNowMs());
+    return true;
   }
 
   public synchronized List<FloorEffect> activeFloors(long nowMs) {
@@ -578,7 +594,81 @@ public final class BuffTickScheduler implements AutoCloseable {
 
   private void pruneExpiredFloors(long nowMs) {
     long pruneNowMs = sanitizeFloorPruneNowMs(nowMs);
-    floors.values().removeIf(floor -> floor.endTimeMs() <= 0L || pruneNowMs >= floor.endTimeMs());
+    boolean removed =
+        floors.values().removeIf(floor -> floor.endTimeMs() <= 0L || pruneNowMs >= floor.endTimeMs());
+    if (removed) {
+      pruneInactiveFloorOwners();
+    }
+  }
+
+  private void recordFloorOwnerActivity(int ownerSerial, long nowMs) {
+    floorOwnerActivity.put(ownerSerial, new OwnerFloorActivity(nowMs, ++floorWriteSeq));
+  }
+
+  private boolean removeFloorKey(FloorKey key) {
+    if (floors.remove(key) == null) {
+      return false;
+    }
+    if (countOwnerFloors(key.ownerSerial()) == 0) {
+      floorOwnerActivity.remove(key.ownerSerial());
+    }
+    return true;
+  }
+
+  private void pruneInactiveFloorOwners() {
+    if (floors.isEmpty()) {
+      floorOwnerActivity.clear();
+      return;
+    }
+    Set<Integer> activeOwners = new HashSet<>();
+    for (FloorKey key : floors.keySet()) {
+      activeOwners.add(key.ownerSerial());
+    }
+    floorOwnerActivity.keySet().retainAll(activeOwners);
+  }
+
+  private boolean evictFloorForFairness(int incomingOwnerSerial) {
+    FloorKey victimKey = null;
+    FloorEffect victimFloor = null;
+    OwnerFloorActivity victimActivity = null;
+    for (Map.Entry<FloorKey, FloorEffect> entry : floors.entrySet()) {
+      FloorKey candidateKey = entry.getKey();
+      if (candidateKey.ownerSerial() == incomingOwnerSerial) {
+        continue;
+      }
+      OwnerFloorActivity candidateActivity =
+          floorOwnerActivity.getOrDefault(candidateKey.ownerSerial(), UNKNOWN_FLOOR_ACTIVITY);
+      FloorEffect candidateFloor = entry.getValue();
+      if (victimKey == null
+          || isEarlierEvictionCandidate(
+              candidateActivity, candidateFloor.endTimeMs(), victimActivity, victimFloor.endTimeMs())) {
+        victimKey = candidateKey;
+        victimFloor = candidateFloor;
+        victimActivity = candidateActivity;
+      }
+    }
+    if (victimKey == null) {
+      return false;
+    }
+    removeFloorKey(victimKey);
+    log.warn(
+        "[buff] Floor capacity {} reached; evicted floor {} of owner {} for owner {}",
+        MAX_FLOORS, victimFloor.floorId(), victimKey.ownerSerial(), incomingOwnerSerial);
+    return true;
+  }
+
+  private static boolean isEarlierEvictionCandidate(
+      OwnerFloorActivity candidateActivity,
+      long candidateEndTimeMs,
+      OwnerFloorActivity victimActivity,
+      long victimEndTimeMs) {
+    if (candidateActivity.lastWriteMs() != victimActivity.lastWriteMs()) {
+      return candidateActivity.lastWriteMs() < victimActivity.lastWriteMs();
+    }
+    if (candidateActivity.lastWriteSeq() != victimActivity.lastWriteSeq()) {
+      return candidateActivity.lastWriteSeq() < victimActivity.lastWriteSeq();
+    }
+    return candidateEndTimeMs < victimEndTimeMs;
   }
 
   private long sanitizeFloorPruneNowMs(long nowMs) {
