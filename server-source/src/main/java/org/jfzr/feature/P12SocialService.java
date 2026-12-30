@@ -10,7 +10,9 @@ import static org.jfzr.feature.TradeEscrowBook.QUANTITIES;
 
 import static org.jfzr.feature.TradeEscrowBook.TRADES_BY_ID;
 
+import java.util.Collection;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.economy.zenith.TradeWire;
@@ -18,6 +20,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
+import org.jfzr.social.community.FriendPushBridge;
 
 /**
  * Wave 3 social and competitive business logic: Friend, Guild, GuildExpedition, PvP, Raid, Party,
@@ -68,6 +71,80 @@ public final class P12SocialService {
   public static final int OP_RANK_WORLD_BOSS_RESULT = 0xB010;
 
   private P12SocialService() {}
+
+  public record OnlineCharacterPresence(
+      int characterId,
+      String channelId,
+      String channelName,
+      String currentStageId,
+      int currentStageHash,
+      boolean inParty,
+      int pvpGradeNumber) {
+    public OnlineCharacterPresence {
+      channelId = channelId == null ? "" : channelId;
+      channelName = channelName == null ? "" : channelName;
+      currentStageId = currentStageId == null ? "" : currentStageId;
+    }
+  }
+
+  public interface SocialPresenceLookup {
+    Optional<OnlineCharacterPresence> findOnlineCharacter(int characterId);
+
+    boolean isAccountOnline(long accountId);
+  }
+
+  public interface SocialPacketPusher {
+    void pushToCharacter(int characterId, int opcode, byte[] payload);
+
+    void pushToAccount(long accountId, int opcode, byte[] payload);
+  }
+
+  private static final SocialPresenceLookup NOOP_PRESENCE = new SocialPresenceLookup() {
+    @Override
+    public Optional<OnlineCharacterPresence> findOnlineCharacter(int characterId) {
+      return Optional.empty();
+    }
+
+    @Override
+    public boolean isAccountOnline(long accountId) {
+      return false;
+    }
+  };
+
+  private static final SocialPacketPusher NOOP_PUSHER = new SocialPacketPusher() {
+    @Override
+    public void pushToCharacter(int characterId, int opcode, byte[] payload) {}
+
+    @Override
+    public void pushToAccount(long accountId, int opcode, byte[] payload) {}
+  };
+
+  private static volatile SocialPresenceLookup socialPresenceLookup = NOOP_PRESENCE;
+  private static volatile SocialPacketPusher socialPacketPusher = NOOP_PUSHER;
+
+  public static void setSocialPresenceLookup(SocialPresenceLookup lookup) {
+    socialPresenceLookup = lookup == null ? NOOP_PRESENCE : lookup;
+  }
+
+  public static void setSocialPacketPusher(SocialPacketPusher pusher) {
+    socialPacketPusher = pusher == null ? NOOP_PUSHER : pusher;
+  }
+
+  public static SocialPresenceLookup socialPresenceLookup() {
+    return socialPresenceLookup;
+  }
+
+  public static SocialPacketPusher socialPacketPusher() {
+    return socialPacketPusher;
+  }
+
+  public static boolean hasSocialPacketPusher() {
+    return socialPacketPusher != NOOP_PUSHER;
+  }
+
+  public static void onCharacterOnline(P12WaveStateDao dao, Session session) {
+    FriendPushBridge.onCharacterOnline(dao, session);
+  }
 
   public record TradeEscrowState(String tradeId, int initiatorId, int partnerId, String targetName,
       long gold, long dia, long partnerGold, long partnerDia, Set<Long> itemsA, Set<Long> itemsB,
@@ -193,6 +270,38 @@ public final class P12SocialService {
     } catch (Exception failure) {
       log.warn("[trade] disconnect cancel failed char={}: {}", characterId, failure.getMessage());
     }
+    FriendPushBridge.onCharacterDisconnect(db, characterId);
+  }
+
+  /**
+   * Idempotent mentor auto-graduation hook for character level-up.
+   *
+   * <p>External integration point (outside FriendSystem boundary): invoke from
+   * {@code CharacterProgressionDao} (after committing {@code game_character.level} update) or its
+   * level-up caller ({@code MonsterExperienceSync} / progression service) when
+   * {@code newLevel >= 60}.
+   */
+  public static boolean onApprenticeLevelUp(
+      P12WaveStateDao stateDao, long apprenticeId, int currentLevel) {
+    return P12FriendMentorService.onApprenticeLevelUp(stateDao, apprenticeId, currentLevel);
+  }
+
+  /**
+   * Idempotent mentor milestone and auto-graduation hook for party stage clears.
+   *
+   * <p>External integration point (outside FriendSystem boundary): invoke from stage clear
+   * settlement ({@code StageWaveRuntime} / {@code P12CombatStageService}) after committing clear
+   * results, passing online party character IDs and a unique stage instance {@code clearKey}.
+   *
+   * @return number of active mentor-apprentice pairs actually advanced for this {@code clearKey}
+   */
+  public static int onPartyStageCleared(
+      P12WaveStateDao stateDao,
+      Collection<Long> memberCharacterIds,
+      int pointsDelta,
+      String clearKey) {
+    return P12FriendMentorService.onPartyStageCleared(
+        stateDao, memberCharacterIds, pointsDelta, clearKey);
   }
 
   // Normal currency/item business starts after the transport decoded its request.

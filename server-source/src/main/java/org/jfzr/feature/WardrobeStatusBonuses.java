@@ -10,6 +10,7 @@ import static org.jfzr.feature.Phase3Gear.part;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -137,11 +138,89 @@ public final class WardrobeStatusBonuses {
     }
   }
 
+  private record InventorySchema(boolean exists, boolean hasExpireTime) {}
+
+  private static List<Long> collectBonusInstanceIds(List<Worn> wear) {
+    var ids = new LinkedHashSet<Long>();
+    for (var worn : wear) {
+      if (worn != null && (worn.tab() == 1 || worn.tab() == 3) && worn.instance() > 0) {
+        ids.add(worn.instance());
+      }
+    }
+    return List.copyOf(ids);
+  }
+
+  private static InventorySchema inspectInventorySchema(Connection connection) throws SQLException {
+    boolean exists = false;
+    boolean hasExpireTime = false;
+    try (var statement = connection.prepareStatement("PRAGMA table_info(character_inventory)");
+        var rows = statement.executeQuery()) {
+      while (rows.next()) {
+        exists = true;
+        if ("expire_time".equalsIgnoreCase(rows.getString("name"))) {
+          hasExpireTime = true;
+        }
+      }
+    }
+    return new InventorySchema(exists, hasExpireTime);
+  }
+
+  private static Set<Long> queryActiveInstances(
+      Connection connection, List<Long> ids, boolean hasExpireTime) throws SQLException {
+    String placeholders = String.join(",", Collections.nCopies(ids.size(), "?"));
+    String expireClause =
+        hasExpireTime
+            ? " AND (trim(coalesce(expire_time,''), ' ' || char(9) || char(10) || char(13))=''"
+                + " OR julianday(expire_time) > julianday('now'))"
+            : "";
+    String sql =
+        "SELECT id FROM character_inventory WHERE equipped=1"
+            + expireClause
+            + " AND id IN ("
+            + placeholders
+            + ")";
+    var active = new HashSet<Long>(ids.size());
+    try (var statement = connection.prepareStatement(sql)) {
+      for (int index = 0; index < ids.size(); index++) {
+        statement.setLong(index + 1, ids.get(index));
+      }
+      try (var rows = statement.executeQuery()) {
+        while (rows.next()) {
+          active.add(rows.getLong(1));
+        }
+      }
+    }
+    return active;
+  }
+
+  private static Set<Long> loadActiveWornInstances(Connection connection, List<Worn> wear)
+      throws SQLException {
+    if (connection == null) {
+      return null;
+    }
+    var ids = collectBonusInstanceIds(wear);
+    if (ids.isEmpty()) {
+      return null;
+    }
+    var schema = inspectInventorySchema(connection);
+    if (!schema.exists()) {
+      return null;
+    }
+    return queryActiveInstances(connection, ids, schema.hasExpireTime());
+  }
+
+  private static boolean isInactiveInstance(Worn worn, Set<Long> activeInstances) {
+    return activeInstances != null
+        && worn.instance() > 0
+        && !activeInstances.contains(worn.instance());
+  }
+
   public static BonusBreakdown breakdown(Connection connection, List<Worn> wear)
       throws SQLException {
     if (wear == null || wear.isEmpty()) {
       return new BonusBreakdown(Map.of(), Map.of(), List.of(), Map.of(), 0);
     }
+    var activeInstances = loadActiveWornInstances(connection, wear);
     var itemStats = new TreeMap<String, Double>();
     var setStats = new TreeMap<String, Double>();
     var details = new ArrayList<SetBonusDetail>();
@@ -158,6 +237,9 @@ public final class WardrobeStatusBonuses {
         continue;
       }
       if (currentWorn.tab() != 1 && currentWorn.tab() != 3) {
+        continue;
+      }
+      if (isInactiveInstance(currentWorn, activeInstances)) {
         continue;
       }
       if (!recordUniqueWorn(currentWorn, seenSlots, seenInstances)) {

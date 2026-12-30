@@ -200,6 +200,7 @@ final class AuctionExpiryAndPriceRegression {
   private static void expiryPoisonAndScheduler(Database db) throws Exception {
     scenarioAAndBPoisonIsolationAndConservation(db);
     scenarioCHalfSoftDeletedPreservation(db);
+    scenarioHardDeletedSellerOrphanEscrowAndMetadataCleanup(db);
     scenarioTransientFailureIsolation(db);
     scenarioDSchedulerToggleAndShutdown(db);
   }
@@ -217,7 +218,7 @@ final class AuctionExpiryAndPriceRegression {
     exec(db, "UPDATE game_character SET delete_at='2026-01-01' WHERE id=4");
 
     var report = Phase9Auction.settleExpiredListings(db, 90_000L);
-    require(report.wonSettled() == 1 && report.expiredReturned() == 1 && report.totalFees() == 15L,
+    require(report.wonSettled() == 1 && report.expiredReturned() == 2 && report.totalFees() == 15L,
         "unexpected poisoned batch report: " + report);
     require("SOLD".equals(Phase9Auction.getListing(db, l1.listingId()).status()), "L1 must be SOLD");
     require("EXPIRED".equals(Phase9Auction.getListing(db, l2.listingId()).status()), "L2 must be EXPIRED");
@@ -230,6 +231,11 @@ final class AuctionExpiryAndPriceRegression {
     claimAllMail(db, 1L);
     claimAllMail(db, 2L);
     claimAllMail(db, 3L);
+    // Soft-deleted seller Dave still received his unbid expired item via system escrow mail.
+    require(count(db, "SELECT count(*) FROM track2_mail WHERE owner=4 AND claimed=0 AND deleted=0") == 1L,
+        "soft-deleted seller Dave must receive unbid expiry return mail");
+    exec(db, "UPDATE game_character SET delete_at=NULL WHERE id=4");
+    claimAllMail(db, 4L);
     long sellerDelta = count(db, "SELECT gold FROM game_character WHERE id=1") - aliceGoldBefore;
     long buyerDelta = count(db, "SELECT gold FROM game_character WHERE id=2") - bobGoldBefore;
     long fee = count(db, "SELECT sum(fee_amount) FROM auction_fee_ledger");
@@ -241,8 +247,10 @@ final class AuctionExpiryAndPriceRegression {
         "Bob must hold L1 blade UID 1001");
     require(count(db, "SELECT count(*) FROM character_inventory WHERE character_id=3 AND item_serial=3001") == 1L,
         "Carol must hold L2 blade UID 3001");
-    require(count(db, "SELECT count(*) FROM character_inventory WHERE item_serial IN (1001,3001)") == 2L,
-        "normal blades must have unique UIDs without duplication");
+    require(count(db, "SELECT count(*) FROM character_inventory WHERE character_id=4 AND item_serial=4001") == 1L,
+        "restored soft-deleted seller Dave must recover L3 blade UID 4001");
+    require(count(db, "SELECT count(*) FROM character_inventory WHERE item_serial IN (1001,3001,4001)") == 3L,
+        "blades must have unique UIDs without duplication");
   }
 
   private static void scenarioCHalfSoftDeletedPreservation(Database db) throws Exception {
@@ -250,6 +258,9 @@ final class AuctionExpiryAndPriceRegression {
     insertBlade(db, 5, 1, 0, 5001);
     insertBlade(db, 1, 9, 3, 5002);
     insertBlade(db, 5, 2, 1, 5003);
+    long bobBefore = count(db, "SELECT gold FROM game_character WHERE id=2");
+    long eveBefore = count(db, "SELECT gold FROM game_character WHERE id=5");
+    long frankBefore = count(db, "SELECT gold FROM game_character WHERE id=6");
     // Case 1: Active bidder (Bob=2) + soft-deleted seller (Eve=5)
     var sellerDeleted = Phase9Auction.listItem(db, 5L, 0, 0, 1, 0L, 100L, 1, 100_000L);
     Phase9Auction.placeBid(db, 2L, sellerDeleted.listingId(), 400L, 100_100L);
@@ -262,7 +273,7 @@ final class AuctionExpiryAndPriceRegression {
     exec(db, "UPDATE game_character SET delete_at='2026-01-02' WHERE id IN (5,6)");
 
     var report = Phase9Auction.settleExpiredListings(db, 200_000L);
-    require(report.wonSettled() == 1 && report.expiredReturned() == 1 && report.totalFees() == 20L,
+    require(report.wonSettled() == 1 && report.expiredReturned() == 2 && report.totalFees() == 20L,
         "unexpected half-deleted report: " + report);
     require("SOLD".equals(Phase9Auction.getListing(db, sellerDeleted.listingId()).status()),
         "active bidder listing must settle SOLD");
@@ -272,12 +283,133 @@ final class AuctionExpiryAndPriceRegression {
         "both-deleted listing must settle EXPIRED");
     require(count(db, "SELECT fee_amount FROM auction_fee_ledger WHERE listing_id=" + sellerDeleted.listingId()) == 20L,
         "fee ledger must record active-bidder win");
+    require(count(db, "SELECT count(*) FROM track2_mail WHERE owner=5 AND claimed=0 AND deleted=0") == 2L,
+        "soft-deleted seller Eve must receive won proceeds mail and expired return mail");
+    require(count(db, "SELECT coalesce(sum(gold),0) FROM track2_mail WHERE owner=5 AND claimed=0 AND deleted=0") == 380L,
+        "soft-deleted seller Eve must receive 380 gold net proceeds mail");
+    require(count(db, "SELECT coalesce(sum(gold),0) FROM track2_mail WHERE owner=6 AND claimed=0 AND deleted=0") == 400L,
+        "soft-deleted bidder Frank must receive both 200 gold bid refund mails");
+
     claimAllMail(db, 2L);
     claimAllMail(db, 1L);
+    exec(db, "UPDATE game_character SET delete_at=NULL WHERE id IN (5,6)");
+    claimAllMail(db, 5L);
+    claimAllMail(db, 6L);
     require(count(db, "SELECT count(*) FROM character_inventory WHERE character_id=2 AND item_serial=5001") == 1L,
         "active bidder Bob must receive item 5001");
     require(count(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_serial=5002") == 1L,
         "active seller Alice must recover item 5002");
+    require(count(db, "SELECT count(*) FROM character_inventory WHERE character_id=5 AND item_serial=5003") == 1L,
+        "restored soft-deleted seller Eve must recover item 5003");
+    long bobDelta = count(db, "SELECT gold FROM game_character WHERE id=2") - bobBefore;
+    long eveDelta = count(db, "SELECT gold FROM game_character WHERE id=5") - eveBefore;
+    long frankDelta = count(db, "SELECT gold FROM game_character WHERE id=6") - frankBefore;
+    require(bobDelta == -400L && eveDelta == 380L && frankDelta == 0L && bobDelta + eveDelta + 20L == 0L,
+        "soft-deleted seller/bidder gold must conserve strictly");
+  }
+
+  private static void scenarioHardDeletedSellerOrphanEscrowAndMetadataCleanup(Database db)
+      throws Exception {
+    exec(db, "INSERT INTO game_character(id,name,gold,dia,level) VALUES"
+        + "(7,'Grace',5000,0,60),(8,'Heidi',5000,0,60),(9,'Ivan',5000,0,60)");
+    insertBlade(db, 7, 1, 0, 7001);
+    insertBlade(db, 7, 2, 1, 7002);
+    insertBlade(db, 8, 1, 0, 7003);
+    long inv7001 = count(db, "SELECT id FROM character_inventory WHERE item_serial=7001");
+    long inv7002 = count(db, "SELECT id FROM character_inventory WHERE item_serial=7002");
+    long inv7003 = count(db, "SELECT id FROM character_inventory WHERE item_serial=7003");
+    seedEnchantAndPity(db, 7L, inv7001, "ENCH_ORPHAN_UNBID");
+    seedEnchantAndPity(db, 7L, inv7002, "ENCH_ORPHAN_WON");
+    seedEnchantAndPity(db, 8L, inv7003, "ENCH_ORPHAN_BOTH");
+
+    long bobBefore = count(db, "SELECT gold FROM game_character WHERE id=2");
+    // 1. Hard-deleted seller unbid expiry -> EXPIRED + escrow metadata discarded.
+    var unbidHard = Phase9Auction.listItem(db, 7L, 0, 0, 1, 0L, 100L, 1, 150_000L);
+    // 2. Hard-deleted seller won by active bidder Bob -> SOLD + Bob gets item w/ enchant + net to orphan escrow.
+    var wonHard = Phase9Auction.listItem(db, 7L, 0, 1, 1, 0L, 100L, 1, 150_000L);
+    Phase9Auction.placeBid(db, 2L, wonHard.listingId(), 2000L, 150_100L);
+    // 3. Hard-deleted seller + hard-deleted bidder -> EXPIRED + bid to orphan escrow + metadata discarded.
+    var bothHard = Phase9Auction.listItem(db, 8L, 0, 0, 1, 0L, 100L, 1, 150_000L);
+    Phase9Auction.placeBid(db, 9L, bothHard.listingId(), 500L, 150_100L);
+
+    require(count(db, "SELECT count(*) FROM economy_escrow_enchants WHERE item_uid IN (7001,7002,7003)") == 3L,
+        "all three listed items must have escrow enchant snapshots before expiry");
+    exec(db, "DELETE FROM game_character WHERE id IN (7,8,9)");
+
+    long orphanBefore = queryOrphanGold(db);
+    var report = Phase9Auction.settleExpiredListings(db, 250_000L);
+    require(report.wonSettled() == 1 && report.expiredReturned() == 0 && report.totalFees() == 100L,
+        "unexpected hard-deleted settlement report: " + report);
+    require("EXPIRED".equals(Phase9Auction.getListing(db, unbidHard.listingId()).status()),
+        "hard-deleted unbid listing must be EXPIRED");
+    require("SOLD".equals(Phase9Auction.getListing(db, wonHard.listingId()).status()),
+        "hard-deleted won listing must be SOLD");
+    require("EXPIRED".equals(Phase9Auction.getListing(db, bothHard.listingId()).status()),
+        "hard-deleted both listing must be EXPIRED");
+    require(count(db, "SELECT count(*) FROM track2_mail WHERE owner IN (7,8,9)") == 0L,
+        "no mail may be created for hard-deleted characters");
+    require(count(db, "SELECT count(*) FROM economy_escrow_enchants WHERE item_uid IN (7001,7003)") == 0L
+        && count(db, "SELECT count(*) FROM economy_escrow_pity WHERE item_uid IN (7001,7003)") == 0L,
+        "forfeited hard-deleted listings must discard all escrow metadata snapshots");
+
+    long orphanAfter = queryOrphanGold(db);
+    require(orphanAfter - orphanBefore == 1900L + 500L,
+        "orphan escrow must receive 1900 net proceeds + 500 orphan bid, actual delta="
+            + (orphanAfter - orphanBefore));
+    require(count(db, "SELECT count(*) FROM economy_double_entry_journal WHERE source_account='escrow:auction:proceeds:"
+        + wonHard.listingId() + "' AND sink_account='system:orphan_escrow' AND asset_type='GOLD'") == 2L,
+        "orphan proceeds double-entry debit/credit pair must be recorded");
+    require(count(db, "SELECT coalesce(sum(delta_amount),0) FROM economy_double_entry_journal WHERE source_account='escrow:auction:proceeds:"
+        + wonHard.listingId() + "'") == 0L,
+        "orphan proceeds double-entry journal must sum to zero");
+
+    // Active bidder Bob claims won item 7002 and preserves its enchant & pity metadata.
+    claimAllMail(db, 2L);
+    long bobItemRow = count(db, "SELECT id FROM character_inventory WHERE character_id=2 AND item_serial=7002");
+    require(bobItemRow > 0L, "Bob must receive item 7002 from hard-deleted seller");
+    require(count(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=" + bobItemRow
+        + " AND enchant_id='ENCH_ORPHAN_WON'") == 1L,
+        "Bob must preserve enchant metadata on won item from hard-deleted seller");
+    require(count(db, "SELECT count(*) FROM economy_escrow_enchants WHERE item_uid=7002") == 0L
+        && count(db, "SELECT count(*) FROM economy_escrow_pity WHERE item_uid=7002") == 0L,
+        "claimed item escrow metadata must be consumed with zero residual");
+    long bobDelta = count(db, "SELECT gold FROM game_character WHERE id=2") - bobBefore;
+    require(bobDelta == -2000L && bobDelta + 100L + 1900L == 0L,
+        "hard-deleted seller won auction must conserve gold (buyer + fee + orphanEscrow == 0)");
+
+    // Replay scan must be strictly idempotent.
+    var replay = Phase9Auction.settleExpiredListings(db, 250_000L);
+    require(replay.equals(new Phase9Auction.ExpiryReport(0, 0, 0)),
+        "replay scan after hard-deleted settlement must be idempotent");
+    require(queryOrphanGold(db) == orphanAfter,
+        "replay scan must not duplicate orphan escrow credits");
+  }
+
+  private static void seedEnchantAndPity(Database db, long ownerId, long invId, String enchantId)
+      throws SQLException {
+    exec(db, "CREATE TABLE IF NOT EXISTS character_item_enchants ("
+        + "character_id INTEGER NOT NULL, inventory_id INTEGER NOT NULL, slot_index INTEGER NOT NULL,"
+        + "enchant_id TEXT NOT NULL, scroll_item_id TEXT NOT NULL, grade TEXT NOT NULL DEFAULT '',"
+        + "stat_key TEXT NOT NULL DEFAULT '', increase_type TEXT NOT NULL DEFAULT 'PLUS',"
+        + "stat_value REAL NOT NULL DEFAULT 0.0, relative_rate REAL NOT NULL DEFAULT 0.0,"
+        + "market_product_id INTEGER NOT NULL DEFAULT 0, applied_at INTEGER NOT NULL,"
+        + "PRIMARY KEY(inventory_id, slot_index))");
+    exec(db, "CREATE TABLE IF NOT EXISTS solo_enhance_blessing ("
+        + "character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, misses INTEGER NOT NULL,"
+        + "PRIMARY KEY(character_id, instance_id))");
+    exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+        + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,market_product_id,applied_at) "
+        + "VALUES(" + ownerId + "," + invId + ",0,'" + enchantId + "','SCROLL_TEST','RARE','ATK','PLUS',42.0,0.1,1,1700000000)");
+    exec(db, "INSERT INTO solo_enhance_blessing(character_id,instance_id,misses) VALUES("
+        + ownerId + "," + invId + ",3)");
+  }
+
+  private static long queryOrphanGold(Database db) throws SQLException {
+    if (count(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='economy_system_account'") == 0L) {
+      return 0L;
+    }
+    return count(db,
+        "SELECT coalesce(sum(balance),0) FROM economy_system_account WHERE account='system:orphan_escrow' AND asset='GOLD'");
   }
 
   private static void scenarioTransientFailureIsolation(Database db) throws Exception {

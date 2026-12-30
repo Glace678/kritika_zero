@@ -64,14 +64,28 @@ final class TitleSelectionSync {
                   .u32(0)
                   .toByteArray()));
     }
-    var character = gameContext.characters().findById(clientSession.characterId());
-    var role = new RoleBusinessFrames(gameContext);
-    gameContext.sendPacket(
-        clientSession,
-        RoleSnapshotProjector.selectedTitlesPacket(
-            gameContext,
-            role.snapshot(clientSession.account(), character, clientSession.villageEntry())));
-    ActorEquipmentStatusSync.publish(gameContext, clientSession);
+    publishSelectedAndStatus(gameContext, clientSession, nowEpochSec);
     return true;
+  }
+
+  static void publishSelectedAndStatus(
+      GameContext gameContext, Session clientSession, long nowEpochSec) {
+    var character = gameContext.characters().findById(clientSession.characterId());
+    if (character == null) {
+      return;
+    }
+    byte[] body =
+        RolePartialNativeCodec.encode(
+            8002,
+            RoleProtocolDefaults.map(
+                "AccountId",
+                clientSession.account(),
+                "PlayerId",
+                character.name(),
+                "SelectedTitles",
+                RoleSnapshotProjector.selectedTitleValuesAt(
+                    gameContext.database(), character.id(), nowEpochSec)));
+    gameContext.sendPacket(clientSession, new Packet(8002, body));
+    ActorEquipmentStatusSync.publish(gameContext, clientSession);
   }
 }

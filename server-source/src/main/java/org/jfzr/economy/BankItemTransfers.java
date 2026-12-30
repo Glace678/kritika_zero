@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.economy.BankLedgerRows.ExtAttrRow;
 import org.jfzr.economy.BankService.BankItem;
 import org.jfzr.economy.BankService.MoveResult;
@@ -544,7 +545,7 @@ final class BankItemTransfers {
         TradeModels.columnExists(connection, "character_inventory", "item_serial")
             && TradeModels.columnExists(connection, "character_inventory", "slot_key");
     if (hasSerialCols) {
-      long serial = nextSerial(connection);
+      long serial = InventorySerialAllocator.nextLowSerial(connection);
       requireAffected(
           EconomyTransaction.change(
               connection,
@@ -595,15 +596,6 @@ final class BankItemTransfers {
         count,
         false,
         src.optionChoice());
-  }
-
-  private static long nextSerial(Connection connection) throws SQLException {
-    try (var statement = connection.createStatement();
-        var rows =
-            statement.executeQuery(
-                "SELECT COALESCE(MAX(item_serial), 100000) + 1 FROM character_inventory")) {
-      return rows.next() ? rows.getLong(1) : 100001L;
-    }
   }
 
   record Address(long owner, int category, int page, int slot) {

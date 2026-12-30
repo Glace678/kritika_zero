@@ -36,6 +36,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
   private static final long DEFAULT_TICK_MS = 100L;
   private static final int MAX_THREADS = 4;
   private static final long WALL_CLOCK_THRESHOLD_MS = 1_000_000_000_000L;
+  private static final long MAX_EXTERNAL_FORWARD_SKEW_MS = 60_000L;
 
   public record TargetSnapshot(int serial, double x, double z, boolean alive) {
     public static final TargetSnapshot NONE = new TargetSnapshot(0, 0.0, 0.0, false);
@@ -66,8 +67,9 @@ public final class MonsterAiScheduler implements AutoCloseable {
   private final MonsterAiOutbox outbox;
   private final long originNanos = System.nanoTime();
   private final Object clockLock = new Object();
-  private long wallClockOriginMs = Long.MIN_VALUE;
-  private long wallClockAnchorMs;
+  private long externalClockOriginMs = Long.MIN_VALUE;
+  private long externalClockAnchorMs;
+  private long scheduledClockOffsetMs;
   private long lastMonotonicMs = Long.MIN_VALUE;
   private static final class Registration {
     final MonsterAiBrain brain;
@@ -192,8 +194,9 @@ public final class MonsterAiScheduler implements AutoCloseable {
     }
     synchronized (brain) {
       long enteredMs = brain.stateEnteredMs();
-      if (enteredMs >= WALL_CLOCK_THRESHOLD_MS) {
-        brain.rebaseClock(normalizeNowMs(enteredMs));
+      long rebasedMs = normalizeExternalNowMs(enteredMs, true);
+      if (rebasedMs != enteredMs) {
+        brain.rebaseClock(rebasedMs);
       }
     }
     synchronized (attackers) {
@@ -298,7 +301,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
     if (!hasLivingActor()) {
       return List.of();
     }
-    return tickLivingRoom(normalizeNowMs(nowMs));
+    return tickLivingRoom(normalizeTickNowMs(nowMs));
   }
 
   private List<MonsterAiBrain.AiEvent> tickLivingRoom(long nowMs) {
@@ -354,7 +357,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
     if (registration == null) {
       return null;
     }
-    long normalizedNowMs = normalizeNowMs(nowMs);
+    long normalizedNowMs = normalizeExternalNowMs(nowMs, false);
     recordMonotonicNowMs(normalizedNowMs);
     return change(registration, normalizedNowMs, null, brain -> brain.applyDamage(amount, normalizedNowMs));
   }
@@ -364,7 +367,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
     if (registration == null) {
       return null;
     }
-    long normalizedNowMs = normalizeNowMs(nowMs);
+    long normalizedNowMs = normalizeExternalNowMs(nowMs, false);
     recordMonotonicNowMs(normalizedNowMs);
     return change(registration, normalizedNowMs, null, brain -> brain.tryInterrupt(normalizedNowMs));
   }
@@ -391,10 +394,10 @@ public final class MonsterAiScheduler implements AutoCloseable {
           && target.serial() > 0
           && event.toState() == MonsterAiBrain.State.ATTACK
           && brain.isLastAttackInHitWindow();
-      deliver = outbox.capture(brain, event, nowMs, () -> current(registration));
+      deliver = outbox.capture(brain, event, event.timestampMs(), () -> current(registration));
     }
     if (hitWindow) {
-      recordAttackWindow(target.serial(), nowMs);
+      recordAttackWindow(target.serial(), event.timestampMs());
     }
     if (deliver) {
       outbox.drain();
@@ -402,22 +405,59 @@ public final class MonsterAiScheduler implements AutoCloseable {
     return event;
   }
 
-  private long normalizeNowMs(long rawNowMs) {
+  private long normalizeTickNowMs(long rawNowMs) {
     if (rawNowMs < WALL_CLOCK_THRESHOLD_MS) {
       return rawNowMs;
     }
     synchronized (clockLock) {
-      long floor = lastMonotonicMs == Long.MIN_VALUE ? 0L : lastMonotonicMs;
-      if (running.get()) {
-        return Math.max(monotonicNowMs(), floor);
-      }
-      if (wallClockOriginMs == Long.MIN_VALUE) {
-        wallClockOriginMs = rawNowMs;
-        wallClockAnchorMs = floor;
-      }
-      long mapped = wallClockAnchorMs + Math.max(0L, rawNowMs - wallClockOriginMs);
-      return Math.max(floor, mapped);
+      return running.get() ? nextScheduledNowMsLocked() : mapExternalClockLocked(rawNowMs);
     }
+  }
+
+  private long normalizeExternalNowMs(long rawNowMs, boolean preserveOlderWhenRunning) {
+    synchronized (clockLock) {
+      if (running.get()) {
+        long scheduledNowMs = nextScheduledNowMsLocked();
+        return preserveOlderWhenRunning && rawNowMs <= scheduledNowMs ? rawNowMs : scheduledNowMs;
+      }
+      long floor = lastMonotonicMs == Long.MIN_VALUE ? 0L : lastMonotonicMs;
+      boolean external = rawNowMs >= WALL_CLOCK_THRESHOLD_MS
+          || (rawNowMs > floor && rawNowMs - floor > MAX_EXTERNAL_FORWARD_SKEW_MS);
+      return external ? mapExternalClockLocked(rawNowMs) : rawNowMs;
+    }
+  }
+
+  private long mapExternalClockLocked(long rawNowMs) {
+    long floor = lastMonotonicMs == Long.MIN_VALUE ? 0L : lastMonotonicMs;
+    if (externalClockOriginMs != Long.MIN_VALUE && rawNowMs >= externalClockOriginMs) {
+      long delta = rawNowMs - externalClockOriginMs;
+      if (delta <= Long.MAX_VALUE - externalClockAnchorMs
+          && externalClockAnchorMs + delta - floor <= MAX_EXTERNAL_FORWARD_SKEW_MS) {
+        return Math.max(floor, externalClockAnchorMs + delta);
+      }
+    } else if (externalClockOriginMs != Long.MIN_VALUE) {
+      return Math.max(floor, externalClockAnchorMs);
+    }
+    externalClockOriginMs = rawNowMs;
+    externalClockAnchorMs = floor;
+    return floor;
+  }
+
+  private long nextScheduledNowMs() {
+    synchronized (clockLock) {
+      return nextScheduledNowMsLocked();
+    }
+  }
+
+  private long nextScheduledNowMsLocked() {
+    long base = monotonicNowMs();
+    long candidate = base + scheduledClockOffsetMs;
+    if (lastMonotonicMs != Long.MIN_VALUE && candidate < lastMonotonicMs) {
+      scheduledClockOffsetMs = lastMonotonicMs - base;
+      candidate = lastMonotonicMs;
+    }
+    lastMonotonicMs = Math.max(lastMonotonicMs, candidate);
+    return candidate;
   }
 
   private void recordMonotonicNowMs(long nowMs) {
@@ -441,7 +481,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
         retireInactiveRoom(owner);
         return;
       }
-      tickLivingRoom(monotonicNowMs());
+      tickLivingRoom(nextScheduledNowMs());
     } catch (VirtualMachineError fatal) {
       log.error("[ai] Fatal VM error during scheduled tick", fatal);
       throw fatal;
