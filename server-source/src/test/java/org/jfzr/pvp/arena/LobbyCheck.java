@@ -80,6 +80,9 @@ public final class LobbyCheck {
       return Map.of();
     }
     check(replies.size() == 1, "expected one response");
+    if (operation == PvpMatchService.OP_RANK_LIST) {
+      return PvpWirePayloads.decodeRankListReply(replies.getFirst().body());
+    }
     return P12BinaryWireCodec.decodeReply(route, replies.getFirst().body());
   }
 

@@ -12,6 +12,7 @@ import java.sql.Statement;
 import java.util.BitSet;
 import java.util.List;
 import org.jfzr.pvp.arena.PracticeRating;
+import org.jfzr.pvp.arena.PvpScoreBoardQueries;
 
 final class PvpMatchStore {
   static final String[] SCHEMA_DDL = {
@@ -44,6 +45,13 @@ final class PvpMatchStore {
         + "kills INTEGER NOT NULL DEFAULT 0, deaths INTEGER NOT NULL DEFAULT 0, "
         + "entry_order INTEGER NOT NULL DEFAULT 0, "
         + "PRIMARY KEY (room_serial, character_id))",
+    "CREATE TABLE IF NOT EXISTS pvp_match_member_stats ("
+        + "room_serial INTEGER NOT NULL, character_id INTEGER NOT NULL, "
+        + "kills INTEGER NOT NULL DEFAULT 0, deaths INTEGER NOT NULL DEFAULT 0, "
+        + "assists INTEGER NOT NULL DEFAULT 0, max_streak INTEGER NOT NULL DEFAULT 0, "
+        + "current_streak INTEGER NOT NULL DEFAULT 0, damage_dealt INTEGER NOT NULL DEFAULT 0, "
+        + "round_wins INTEGER NOT NULL DEFAULT 0, last_death_ms INTEGER NOT NULL DEFAULT 0, "
+        + "revive_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (room_serial, character_id))",
     "CREATE TABLE IF NOT EXISTS pvp_match_history ("
         + "match_id INTEGER PRIMARY KEY AUTOINCREMENT, room_serial INTEGER NOT NULL, "
         + "season_id INTEGER NOT NULL, mode TEXT NOT NULL, winner_id INTEGER NOT NULL, "
@@ -792,21 +800,49 @@ final class PvpMatchStore {
   static long insertMatchHistory(
       Connection conn, int roomSerial, int seasonId, int winnerId, int loserId, boolean draw,
       int wBefore, int wAfter, int lBefore, int lAfter, long now) throws SQLException {
+    String mode = "ARENA";
+    int winnerScore = 0;
+    int loserScore = 0;
+    try (PreparedStatement info = conn.prepareStatement(
+        "SELECT r.mode, r.red_score, r.blue_score, "
+            + "(SELECT team FROM pvp_room_member WHERE room_serial=r.room_serial AND character_id=?) "
+            + "FROM pvp_room r WHERE r.room_serial=?")) {
+      info.setInt(1, winnerId);
+      info.setInt(2, roomSerial);
+      try (ResultSet rs = info.executeQuery()) {
+        if (rs.next()) {
+          String rawMode = rs.getString(1);
+          mode = rawMode == null || rawMode.isBlank() ? "ARENA" : rawMode;
+          int red = rs.getInt(2);
+          int blue = rs.getInt(3);
+          int winnerTeam = rs.getInt(4);
+          winnerScore = winnerTeam == 2 ? blue : red;
+          loserScore = winnerTeam == 2 ? red : blue;
+        }
+      }
+    }
+    int mvpId = PvpScoreBoardQueries.resolveMvpCandidate(conn, roomSerial, winnerId, draw);
+    if (mvpId <= 0) {
+      mvpId = winnerId;
+    }
     String sql = "INSERT INTO pvp_match_history(room_serial,season_id,mode,winner_id,loser_id,"
         + "is_draw,winner_rating_before,winner_rating_after,loser_rating_before,loser_rating_after,"
-        + "winner_score,loser_score,mvp_id,settled_at) VALUES(?,?,'ARENA',?,?,?,?,?,?,?,0,0,?,?)";
+        + "winner_score,loser_score,mvp_id,settled_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
     try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
       ps.setInt(1, roomSerial);
       ps.setInt(2, seasonId);
-      ps.setInt(3, winnerId);
-      ps.setInt(4, loserId);
-      ps.setInt(5, draw ? 1 : 0);
-      ps.setInt(6, wBefore);
-      ps.setInt(7, wAfter);
-      ps.setInt(8, lBefore);
-      ps.setInt(9, lAfter);
-      ps.setInt(10, winnerId);
-      ps.setLong(11, now);
+      ps.setString(3, mode);
+      ps.setInt(4, winnerId);
+      ps.setInt(5, loserId);
+      ps.setInt(6, draw ? 1 : 0);
+      ps.setInt(7, wBefore);
+      ps.setInt(8, wAfter);
+      ps.setInt(9, lBefore);
+      ps.setInt(10, lAfter);
+      ps.setInt(11, winnerScore);
+      ps.setInt(12, loserScore);
+      ps.setInt(13, mvpId);
+      ps.setLong(14, now);
       ps.executeUpdate();
       try (ResultSet keys = ps.getGeneratedKeys()) {
         return keys.next() ? keys.getLong(1) : 0L;
