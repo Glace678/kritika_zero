@@ -27,7 +27,8 @@ public final class ObservationStream {
     }
   }
 
-  private final MotionFilter filter;
+  private final MotionFilter.Dynamics dynamics;
+  private MotionFilter filter;
   private final SequentialMonitor monitor;
   private final String profession;
   private long droppedFrames;
@@ -39,12 +40,13 @@ public final class ObservationStream {
       Vec velocity,
       long epochNanos) {
     profession = calibration.profession();
+    this.dynamics = dynamics;
     monitor = new SequentialMonitor(calibration);
     filter = new MotionFilter(dynamics, origin, velocity, epochNanos);
   }
 
   public Optional<Innovation> add(Frame frame, Window sample) {
-    if (monitor.observations() == SequentialMonitor.HORIZON || sample == null) {
+    if (monitor.observations() >= SequentialMonitor.HORIZON || sample == null) {
       throw new IllegalStateException("Missing window or exhausted error budget");
     }
     if (frame == null) {
@@ -59,6 +61,33 @@ public final class ObservationStream {
       droppedFrames++;
     }
     return update;
+  }
+
+  public Optional<Innovation> addMotionOnly(Frame frame, double intervalSec) {
+    if (monitor.observations() >= SequentialMonitor.HORIZON) {
+      throw new IllegalStateException("Exhausted error budget");
+    }
+    if (frame == null) {
+      throw new IllegalArgumentException("Missing motion frame");
+    }
+    if (!(intervalSec >= 0.0) || !Double.isFinite(intervalSec)) {
+      throw new IllegalArgumentException("Invalid motion interval");
+    }
+    Optional<Innovation> update = filter.observe(frame);
+    if (update.isPresent()) {
+      monitor.addMotionOnly(profession, update.get().squaredDistance(), intervalSec);
+    } else {
+      droppedFrames++;
+    }
+    return update;
+  }
+
+  public void resetMotionEpoch(Vec origin, Vec velocity, long epochNanos) {
+    filter = new MotionFilter(dynamics, origin, velocity, epochNanos);
+  }
+
+  public void recordExtremeMotionTail() {
+    monitor.recordExtremeMotionTail(profession);
   }
 
   public long droppedFrames() {
