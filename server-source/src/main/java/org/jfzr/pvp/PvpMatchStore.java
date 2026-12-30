@@ -58,10 +58,23 @@ final class PvpMatchStore {
         + "PRIMARY KEY (zone_index, character_id))",
     "CREATE TABLE IF NOT EXISTS pvp_season_state ("
         + "season_id INTEGER PRIMARY KEY, is_ended INTEGER NOT NULL DEFAULT 0, "
-        + "ended_at INTEGER NOT NULL DEFAULT 0)"
+        + "ended_at INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS pvp_room_round_state ("
+        + "room_serial INTEGER PRIMARY KEY, round_number INTEGER NOT NULL DEFAULT 1, "
+        + "stage_hash INTEGER NOT NULL DEFAULT 0, started_at_sec INTEGER NOT NULL DEFAULT 0, "
+        + "countdown_completed INTEGER NOT NULL DEFAULT 0, combat_started_at INTEGER NOT NULL DEFAULT 0, "
+        + "updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS pvp_room_countdown ("
+        + "room_serial INTEGER NOT NULL, round_number INTEGER NOT NULL, "
+        + "character_id INTEGER NOT NULL, completed_at INTEGER NOT NULL, "
+        + "PRIMARY KEY (room_serial, round_number, character_id))"
   };
 
-  record RoomMeta(int hostId, String state, boolean ranked) {}
+  record RoomMeta(int hostId, String state, boolean ranked, String mapId) {}
+
+  record RoundState(int roundNumber, int stageHash, int startedAtSec, boolean countdownCompleted) {}
+
+  record CountdownTally(int roundNumber, int completedCount, int activeCount, boolean allCompleted) {}
 
   private PvpMatchStore() {}
 
@@ -243,15 +256,164 @@ final class PvpMatchStore {
   }
 
   static RoomMeta loadRoomMeta(Connection conn, int roomSerial) throws SQLException {
-    String sql = "SELECT host_id, state, is_ranked FROM pvp_room WHERE room_serial=?";
+    String sql = "SELECT host_id, state, is_ranked, map_id FROM pvp_room WHERE room_serial=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           return null;
         }
-        return new RoomMeta(rs.getInt(1), rs.getString(2), rs.getInt(3) != 0);
+        return new RoomMeta(rs.getInt(1), rs.getString(2), rs.getInt(3) != 0, rs.getString(4));
       }
+    }
+  }
+
+  static boolean markRoomPlaying(Connection conn, int roomSerial, long now) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE pvp_room SET is_playing=1, state='PLAYING', updated_at=? "
+            + "WHERE room_serial=? AND state='WAITING'")) {
+      ps.setLong(1, now);
+      ps.setInt(2, roomSerial);
+      return ps.executeUpdate() > 0;
+    }
+  }
+
+  static void initRoomRoundState(
+      Connection conn, int roomSerial, int stageHash, int startedAtSec, long now)
+      throws SQLException {
+    try (PreparedStatement del = conn.prepareStatement(
+        "DELETE FROM pvp_room_countdown WHERE room_serial=?")) {
+      del.setInt(1, roomSerial);
+      del.executeUpdate();
+    }
+    String upsert = "INSERT INTO pvp_room_round_state("
+        + "room_serial,round_number,stage_hash,started_at_sec,countdown_completed,"
+        + "combat_started_at,updated_at) VALUES(?,1,?,?,0,0,?) "
+        + "ON CONFLICT(room_serial) DO UPDATE SET round_number=1, stage_hash=excluded.stage_hash, "
+        + "started_at_sec=excluded.started_at_sec, countdown_completed=0, combat_started_at=0, "
+        + "updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(upsert)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, stageHash);
+      ps.setInt(3, startedAtSec);
+      ps.setLong(4, now);
+      ps.executeUpdate();
+    }
+  }
+
+  static RoundState loadRoundState(Connection conn, int roomSerial) throws SQLException {
+    String sql = "SELECT round_number, stage_hash, started_at_sec, countdown_completed "
+        + "FROM pvp_room_round_state WHERE room_serial=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new RoundState(rs.getInt(1), rs.getInt(2), rs.getInt(3), rs.getInt(4) != 0);
+      }
+    }
+  }
+
+  static RoundState ensureRoundState(
+      Connection conn, int roomSerial, int stageHash, int startedAtSec, long now)
+      throws SQLException {
+    RoundState existing = loadRoundState(conn, roomSerial);
+    if (existing != null) {
+      return existing;
+    }
+    initRoomRoundState(conn, roomSerial, stageHash, startedAtSec, now);
+    return new RoundState(1, stageHash, startedAtSec, false);
+  }
+
+  static CountdownTally recordCountdownEnd(
+      Connection conn, int roomSerial, int roundNumber, int characterId, long now)
+      throws SQLException {
+    String insert = "INSERT OR IGNORE INTO pvp_room_countdown("
+        + "room_serial,round_number,character_id,completed_at) VALUES(?,?,?,?)";
+    try (PreparedStatement ps = conn.prepareStatement(insert)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, roundNumber);
+      ps.setInt(3, characterId);
+      ps.setLong(4, now);
+      ps.executeUpdate();
+    }
+    return evaluateCountdownCompletion(conn, roomSerial, roundNumber, now);
+  }
+
+  static CountdownTally evaluateCountdownCompletion(
+      Connection conn, int roomSerial, int roundNumber, long now) throws SQLException {
+    String sql = "SELECT COUNT(m.character_id), COUNT(c.character_id) "
+        + "FROM pvp_room_member m "
+        + "LEFT JOIN pvp_room_countdown c ON c.room_serial=m.room_serial "
+        + "AND c.round_number=? AND c.character_id=m.character_id "
+        + "WHERE m.room_serial=?";
+    int activeCount = 0;
+    int doneCount = 0;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roundNumber);
+      ps.setInt(2, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          activeCount = rs.getInt(1);
+          doneCount = rs.getInt(2);
+        }
+      }
+    }
+    boolean allDone = activeCount > 0 && doneCount >= activeCount;
+    if (allDone) {
+      try (PreparedStatement up = conn.prepareStatement(
+          "UPDATE pvp_room_round_state SET countdown_completed=1, "
+              + "combat_started_at=CASE WHEN combat_started_at=0 THEN ? ELSE combat_started_at END, "
+              + "updated_at=? WHERE room_serial=?")) {
+        up.setLong(1, now);
+        up.setLong(2, now);
+        up.setInt(3, roomSerial);
+        up.executeUpdate();
+      }
+    }
+    return new CountdownTally(roundNumber, doneCount, activeCount, allDone);
+  }
+
+  static void recomputeCountdownAfterMemberLeave(
+      Connection conn, int roomSerial, int characterId, long now) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "pvp_room_round_state")
+        || !PvpMatchService.hasTable(conn, "pvp_room_countdown")) {
+      return;
+    }
+    try (PreparedStatement del = conn.prepareStatement(
+        "DELETE FROM pvp_room_countdown WHERE room_serial=? AND character_id=?")) {
+      del.setInt(1, roomSerial);
+      del.setInt(2, characterId);
+      del.executeUpdate();
+    }
+    RoundState state = loadRoundState(conn, roomSerial);
+    if (state != null && !state.countdownCompleted()) {
+      evaluateCountdownCompletion(conn, roomSerial, state.roundNumber(), now);
+    }
+  }
+
+  static int countRemainingTeamsExcluding(
+      Connection conn, int roomSerial, int excludeCharacterId) throws SQLException {
+    String sql = "SELECT COUNT(DISTINCT team) FROM pvp_room_member "
+        + "WHERE room_serial=? AND character_id<>?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, excludeCharacterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  static List<Integer> listTeamMemberIds(Connection conn, int roomSerial, int team)
+      throws SQLException {
+    String sql = "SELECT character_id FROM pvp_room_member "
+        + "WHERE room_serial=? AND team=? ORDER BY slot_index ASC, character_id ASC";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, team);
+      return OrderedResults.read(ps, (row, pos) -> row.getInt(1));
     }
   }
 
