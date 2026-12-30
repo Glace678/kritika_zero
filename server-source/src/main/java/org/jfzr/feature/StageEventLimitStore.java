@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -34,10 +35,17 @@ public final class StageEventLimitStore {
   public static final int DEFAULT_EVENT_DAILY_LIMIT = 3;
   public static final int DEFAULT_EVENT_WEEKLY_LIMIT = 10;
   public static final long MIN_NPC_HUNTING_CLEAR_MS = 5_000L;
+  public static final long HUNTING_SESSION_TTL_MS = 30L * 60L * 1000L;
+  public static final long MIN_ONLINE_CLEAR_DURATION_MS = MIN_NPC_HUNTING_CLEAR_MS;
+  public static final long BASE_HUNTING_CLEAR_EXP = 2_000L;
+  public static final long BASE_HUNTING_CLEAR_GOLD = 5_000L;
   private static final long UNRESOLVED_ACCOUNT_ID = 0L;
   private static final int END_TYPE_CLEAR = 0;
   private static final int END_TYPE_FAIL = 1;
   private static final int END_TYPE_ABORT = 2;
+  private static final String STATE_ACTIVE = "ACTIVE";
+  private static final String STATE_ENDED = "ENDED";
+  private static final String STATE_EXPIRED = "EXPIRED";
   private static final String PERIOD_DAILY = "DAILY";
   private static final String PERIOD_WEEKLY = "WEEKLY";
   private static volatile Clock clock = Clock.systemUTC();
@@ -62,7 +70,15 @@ public final class StageEventLimitStore {
         + "stage_key TEXT NOT NULL, "
         + "state TEXT NOT NULL, "
         + "started_at INTEGER NOT NULL, "
-        + "ended_at INTEGER NOT NULL DEFAULT 0)"
+        + "ended_at INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS g12_npc_hunting_reward_ledger ("
+        + "character_id INTEGER NOT NULL, "
+        + "stage_key TEXT NOT NULL, "
+        + "started_at INTEGER NOT NULL, "
+        + "exp_granted INTEGER NOT NULL, "
+        + "gold_granted INTEGER NOT NULL, "
+        + "granted_at INTEGER NOT NULL, "
+        + "PRIMARY KEY (character_id, stage_key, started_at))"
   };
 
   private StageEventLimitStore() {}
@@ -76,6 +92,10 @@ public final class StageEventLimitStore {
 
   private record LimitRule(
       String stageKey, int dailyLimit, int weeklyLimit, boolean enabled, int minLevel) {}
+
+  private record ActiveHuntingSession(String stageKey, long startedAt) {}
+
+  private record HuntingEndOutcome(boolean closed, int endType, boolean rewardGranted) {}
 
   public static void useClock(Clock customClock) {
     clock = customClock == null ? Clock.systemUTC() : customClock;
@@ -201,7 +221,8 @@ public final class StageEventLimitStore {
       ensureSchema(conn);
       long accountId = resolveAccountIdSafe(conn, clientSession, characterId);
       return accountId != UNRESOLVED_ACCOUNT_ID
-          && tryConsumeEventEntryAtomic(conn, accountId, characterId, stageKey, today, thisWeek, nowMs);
+          && tryConsumeEventEntryAtomic(
+              conn, accountId, characterId, clientSession, stageKey, today, thisWeek, nowMs);
     });
     overrides.put("IsValidationPass", allowed);
   }
@@ -261,18 +282,14 @@ public final class StageEventLimitStore {
       return;
     }
     long nowMs = clock.millis();
-    boolean closedActive = dao.runAtomic(true, conn -> {
+    HuntingEndOutcome outcome = dao.runAtomic(true, conn -> {
       ensureSchema(conn);
       if (resolveAccountIdSafe(conn, clientSession, characterId) == UNRESOLVED_ACCOUNT_ID) {
-        return false;
+        return new HuntingEndOutcome(false, END_TYPE_FAIL, false);
       }
-      boolean closed = closeActiveHuntingSession(conn, characterId, requestedEndType, nowMs);
-      if (closed && requestedEndType == END_TYPE_CLEAR) {
-        incrementProgressionLevelAtomic(conn, characterId, "npc_hunting_clears", "DONE", 1, nowMs);
-      }
-      return closed;
+      return settleNpcHuntingEndAtomic(conn, characterId, clientSession, requestedEndType, nowMs);
     });
-    overrides.put("EndType", closedActive ? requestedEndType : END_TYPE_FAIL);
+    overrides.put("EndType", outcome.endType());
   }
 
   private static Packet unwrapRequestPacket(Session clientSession, int characterId, Packet packet) {
@@ -291,23 +308,107 @@ public final class StageEventLimitStore {
     }
   }
 
-  private static boolean closeActiveHuntingSession(
-      Connection conn, int characterId, int requestedEndType, long nowMs) throws SQLException {
-    boolean enforceMinDuration = requestedEndType == END_TYPE_CLEAR;
+  private static HuntingEndOutcome settleNpcHuntingEndAtomic(
+      Connection conn,
+      int characterId,
+      Session clientSession,
+      int requestedEndType,
+      long nowMs) throws SQLException {
+    ActiveHuntingSession active = loadActiveHuntingSession(conn, characterId);
+    if (active == null) {
+      return new HuntingEndOutcome(false, END_TYPE_FAIL, false);
+    }
+    if (isHuntingSessionExpiredByTtl(active.startedAt(), nowMs)) {
+      archiveHuntingSessionState(conn, characterId, STATE_EXPIRED, nowMs);
+      return new HuntingEndOutcome(false, END_TYPE_FAIL, false);
+    }
+    if (requestedEndType == END_TYPE_CLEAR
+        && !canAuthorizeHuntingClear(clientSession, active, nowMs)) {
+      return new HuntingEndOutcome(false, END_TYPE_FAIL, false);
+    }
+    if (!archiveHuntingSessionState(conn, characterId, STATE_ENDED, nowMs)) {
+      return new HuntingEndOutcome(false, END_TYPE_FAIL, false);
+    }
+    if (requestedEndType != END_TYPE_CLEAR) {
+      return new HuntingEndOutcome(true, requestedEndType, false);
+    }
+    boolean rewardGranted = grantHuntingClearRewardAtomic(conn, characterId, active, nowMs);
+    incrementProgressionLevelAtomic(conn, characterId, "npc_hunting_clears", "DONE", 1, nowMs);
+    return new HuntingEndOutcome(true, END_TYPE_CLEAR, rewardGranted);
+  }
+
+  private static boolean canAuthorizeHuntingClear(
+      Session clientSession, ActiveHuntingSession active, long nowMs) {
+    long elapsedMs = nowMs - active.startedAt();
+    if (elapsedMs < MIN_NPC_HUNTING_CLEAR_MS) {
+      return false;
+    }
+    if (clientSession == null || clientSession.channel() == null) {
+      return true;
+    }
+    return isInCombatDungeon(clientSession);
+  }
+
+  private static boolean grantHuntingClearRewardAtomic(
+      Connection conn, int characterId, ActiveHuntingSession active, long nowMs)
+      throws SQLException {
+    LimitRule rule = loadRule(conn, active.stageKey());
+    int minLevel = rule == null ? 1 : rule.minLevel();
+    int tier = Math.max(1, (minLevel + 9) / 10);
+    long expGranted = BASE_HUNTING_CLEAR_EXP * tier;
+    long goldGranted = BASE_HUNTING_CLEAR_GOLD * tier;
+    if (!insertHuntingRewardLedger(
+        conn, characterId, active.stageKey(), active.startedAt(), expGranted, goldGranted, nowMs)) {
+      return false;
+    }
+    applyCharacterRewardDeltas(conn, characterId, expGranted, goldGranted);
+    return true;
+  }
+
+  private static boolean insertHuntingRewardLedger(
+      Connection conn,
+      int characterId,
+      String stageKey,
+      long startedAt,
+      long expGranted,
+      long goldGranted,
+      long nowMs) throws SQLException {
     String sql =
-        enforceMinDuration
-            ? "UPDATE g12_npc_hunting_session SET state = 'ENDED', ended_at = ? "
-                + "WHERE character_id = ? AND state = 'ACTIVE' AND (? - started_at) >= ?"
-            : "UPDATE g12_npc_hunting_session SET state = 'ENDED', ended_at = ? "
-                + "WHERE character_id = ? AND state = 'ACTIVE'";
+        "INSERT OR IGNORE INTO g12_npc_hunting_reward_ledger "
+            + "(character_id, stage_key, started_at, exp_granted, gold_granted, granted_at) "
+            + "VALUES (?, ?, ?, ?, ?, ?)";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, nowMs);
-      ps.setInt(2, characterId);
-      if (enforceMinDuration) {
-        ps.setLong(3, nowMs);
-        ps.setLong(4, MIN_NPC_HUNTING_CLEAR_MS);
-      }
+      ps.setInt(1, characterId);
+      ps.setString(2, stageKey);
+      ps.setLong(3, startedAt);
+      ps.setLong(4, expGranted);
+      ps.setLong(5, goldGranted);
+      ps.setLong(6, nowMs);
       return ps.executeUpdate() == 1;
+    }
+  }
+
+  private static void applyCharacterRewardDeltas(
+      Connection conn, int characterId, long expDelta, long goldDelta) throws SQLException {
+    if (!tableExists(conn, "game_character")) {
+      return;
+    }
+    boolean hasExp = hasTableColumn(conn, "game_character", "exp");
+    boolean hasGold = hasTableColumn(conn, "game_character", "gold");
+    if (hasExp && expDelta > 0L) {
+      updateCharacterColumn(conn, "UPDATE game_character SET exp = exp + ? WHERE id = ?", expDelta, characterId);
+    }
+    if (hasGold && goldDelta > 0L) {
+      updateCharacterColumn(conn, "UPDATE game_character SET gold = gold + ? WHERE id = ?", goldDelta, characterId);
+    }
+  }
+
+  private static void updateCharacterColumn(
+      Connection conn, String sql, long delta, int characterId) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, delta);
+      ps.setInt(2, characterId);
+      ps.executeUpdate();
     }
   }
 
@@ -315,6 +416,7 @@ public final class StageEventLimitStore {
       Connection conn,
       long accountId,
       int characterId,
+      Session clientSession,
       String stageKey,
       String today,
       String thisWeek,
@@ -323,7 +425,7 @@ public final class StageEventLimitStore {
     if (rule == null
         || !rule.enabled()
         || !meetsCharacterLevel(conn, characterId, rule.minLevel())
-        || hasActiveHuntingSession(conn, characterId)) {
+        || hasActiveHuntingSession(conn, characterId, clientSession, nowMs)) {
       return false;
     }
     String canonicalKey = rule.stageKey();
@@ -358,7 +460,33 @@ public final class StageEventLimitStore {
         }
       }
     }
+    String stageInfoKey = lookupRegisteredStageInStageInfo(conn, stageKey);
+    if (stageInfoKey != null) {
+      return new LimitRule(
+          stageInfoKey, DEFAULT_EVENT_DAILY_LIMIT, DEFAULT_EVENT_WEEKLY_LIMIT, true, 1);
+    }
     return null;
+  }
+
+  private static String lookupRegisteredStageInStageInfo(Connection conn, String stageKey)
+      throws SQLException {
+    if (isTownStageName(stageKey) || !tableExists(conn, "StageInfo")) {
+      return null;
+    }
+    boolean hasStageType = hasTableColumn(conn, "StageInfo", "StageType");
+    String sql = hasStageType
+        ? "SELECT Id FROM StageInfo WHERE LOWER(Id) = LOWER(?) "
+            + "AND (StageType IS NULL OR UPPER(StageType) != 'VILLAGE') "
+            + "ORDER BY CASE WHEN Id = ? THEN 0 ELSE 1 END, Id ASC LIMIT 1"
+        : "SELECT Id FROM StageInfo WHERE LOWER(Id) = LOWER(?) "
+            + "ORDER BY CASE WHEN Id = ? THEN 0 ELSE 1 END, Id ASC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, stageKey);
+      ps.setString(2, stageKey);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
+      }
+    }
   }
 
   private static void incrementProgressionLevelAtomic(
@@ -436,15 +564,92 @@ public final class StageEventLimitStore {
     }
   }
 
-  private static boolean hasActiveHuntingSession(Connection conn, int characterId)
+  private static boolean hasActiveHuntingSession(
+      Connection conn, int characterId, Session clientSession, long nowMs) throws SQLException {
+    ActiveHuntingSession active = loadActiveHuntingSession(conn, characterId);
+    if (active == null) {
+      return false;
+    }
+    boolean stale = isHuntingSessionExpiredByTtl(active.startedAt(), nowMs)
+        || isSessionOutsideHuntingStage(clientSession, active.stageKey());
+    if (stale) {
+      archiveHuntingSessionState(conn, characterId, STATE_EXPIRED, nowMs);
+      return false;
+    }
+    return true;
+  }
+
+  private static ActiveHuntingSession loadActiveHuntingSession(Connection conn, int characterId)
       throws SQLException {
     String sql =
-        "SELECT 1 FROM g12_npc_hunting_session WHERE character_id = ? AND state = 'ACTIVE' LIMIT 1";
+        "SELECT stage_key, started_at FROM g12_npc_hunting_session "
+            + "WHERE character_id = ? AND state = 'ACTIVE' LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
+        return rs.next() ? new ActiveHuntingSession(rs.getString(1), rs.getLong(2)) : null;
       }
+    }
+  }
+
+  private static boolean archiveHuntingSessionState(
+      Connection conn, int characterId, String targetState, long nowMs) throws SQLException {
+    String sql =
+        "UPDATE g12_npc_hunting_session SET state = ?, ended_at = ? "
+            + "WHERE character_id = ? AND state = 'ACTIVE'";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, targetState);
+      ps.setLong(2, nowMs);
+      ps.setInt(3, characterId);
+      return ps.executeUpdate() == 1;
+    }
+  }
+
+  private static boolean isHuntingSessionExpiredByTtl(long startedAt, long nowMs) {
+    return startedAt <= 0L || (nowMs - startedAt) >= HUNTING_SESSION_TTL_MS;
+  }
+
+  private static boolean isSessionOutsideHuntingStage(Session session, String activeStageKey) {
+    if (session == null) {
+      return false;
+    }
+    String current = session.currentStage();
+    if (current == null || current.isBlank()) {
+      return false;
+    }
+    String trimmed = current.trim();
+    return isTownStageName(trimmed) || !trimmed.equals(activeStageKey);
+  }
+
+  private static boolean isInCombatDungeon(Session session) {
+    if (session == null) {
+      return false;
+    }
+    String stage = session.currentStage();
+    return stage != null && !stage.isBlank() && !isTownStageName(stage);
+  }
+
+  private static boolean isTownStageName(String stage) {
+    if (stage == null || stage.isBlank()) {
+      return false;
+    }
+    String lower = stage.trim().toLowerCase(Locale.ROOT);
+    if (lower.contains("stage") || lower.contains("dungeon")) {
+      return false;
+    }
+    return lower.contains("village") || lower.contains("town") || lower.contains("lobby");
+  }
+
+  private static boolean hasTableColumn(Connection conn, String tableName, String columnName)
+      throws SQLException {
+    try (Statement stmt = conn.createStatement();
+        ResultSet rs = stmt.executeQuery("PRAGMA table_info(" + tableName + ")")) {
+      while (rs.next()) {
+        if (columnName.equalsIgnoreCase(rs.getString(2))) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 

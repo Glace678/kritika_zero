@@ -17,6 +17,7 @@ import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.feature.FeatureDb;
 import static org.jfzr.data.dao.ConsumableEffects.applyVerifiedConsumable;
+import static org.jfzr.data.dao.ConsumableEffects.readItemCooldown;
 import static org.jfzr.data.dao.ConsumableEffects.recordConsumableUsage;
 import static org.jfzr.data.dao.ConsumableEffects.rejectOutsideItemLevel;
 
@@ -385,50 +386,17 @@ public final class ConsumableUseDao {
       return invalidLevel;
     }
     String category = usable.value("CooldownCategory");
-    long startedAt = System.currentTimeMillis();
-    long duration = megaphoneCooldownDuration(connection, statement, characterId, category, startedAt);
-    if (duration < 0L) {
-      return new Outcome(duration == -1L ? "UNKNOWN_COOLDOWN" : "COOLDOWN_NOT_FINISHED", "", null, 0, List.of(), "");
+    ConsumableEffects.ItemCooldown cooldown =
+        readItemCooldown(connection, statement, characterId, category);
+    if (cooldown.failure() != null) {
+      return cooldown.failure();
     }
     int remaining = invRow.count() - 1;
     debitMegaphoneStack(connection, characterId, invRow, remaining);
-    recordConsumableUsage(connection, characterId, invRow, duration, category, startedAt, effect, "");
+    recordConsumableUsage(
+        connection, characterId, invRow, cooldown.duration(), category, cooldown.startedAt(), effect, "");
     statement.execute("COMMIT");
     return new Outcome("OK", effect, invRow, remaining, List.of(), "");
-  }
-
-  private static long megaphoneCooldownDuration(
-      Connection connection, Statement statement, long owner, String category, long now)
-      throws Exception {
-    if (category.isBlank() || category.equals("NONE")) {
-      return 0L;
-    }
-    String sql =
-        "SELECT Cooldown FROM ItemCooldownInfo WHERE Id=? "
-            + "ORDER BY CASE WHEN src_file='Item/ItemCooldown_CN.xml' THEN 0 ELSE 1 END,row_id LIMIT 1";
-    long duration;
-    try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setString(1, category);
-      try (ResultSet rows = query.executeQuery()) {
-        if (!rows.next()) {
-          statement.execute("ROLLBACK");
-          return -1L;
-        }
-        duration = Math.multiplyExact(rows.getLong(1), 1000L);
-      }
-    }
-    String clock = "SELECT expires_ms FROM character_item_cooldown WHERE character_id=? AND category=?";
-    try (PreparedStatement query = connection.prepareStatement(clock)) {
-      query.setLong(1, owner);
-      query.setString(2, category);
-      try (ResultSet rows = query.executeQuery()) {
-        if (rows.next() && rows.getLong(1) > now) {
-          statement.execute("ROLLBACK");
-          return -2L;
-        }
-      }
-    }
-    return duration;
   }
 
   private static void debitMegaphoneStack(

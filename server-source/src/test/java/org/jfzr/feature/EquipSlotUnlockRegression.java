@@ -41,6 +41,7 @@ import org.jfzr.session.Session;
 
 public final class EquipSlotUnlockRegression {
   private static final int CHAR_ID = 8101;
+  private static final int VALIDATION_CHAR_ID = 8102;
   private static final String BELT_TICKET = "Item_Belt_Unlock_Ticket";
   private static final String BELTACC_TICKET = "Item_BeltAcc_Unlock_Ticket";
   private static int assertions;
@@ -82,6 +83,7 @@ public final class EquipSlotUnlockRegression {
         verifyDuplicateAndInvalidSlotRejections(db, engine, session);
         verifyConcurrentUnlockRace(db, engine, session);
         verifyGoldSyncOverrideFlag(db, engine, session);
+        verifyExpiredNegativeSlotAndInventorySync(db, engine);
         check(engine.errors() == 0, "SqliteWriteBatchEngine must record zero errors");
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
@@ -281,8 +283,116 @@ public final class EquipSlotUnlockRegression {
     check(Integer.valueOf(0).equals(overrides.get("Result")), "Gold-only DICE unlock must succeed");
     check(Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
         "Gold spend must set STOCK_GOLD_SYNC_KEY for client sync");
+    check(!overrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "Gold-only unlock must not set STOCK_INVENTORY_SYNC_KEY");
     check(queryLong(db, "SELECT gold FROM game_character WHERE id=" + CHAR_ID) == 74000L,
         "Gold-only unlock deducted 1000 gold");
+  }
+
+  private static void verifyExpiredNegativeSlotAndInventorySync(
+      Database db, SqliteWriteBatchEngine engine) throws Exception {
+    Session guardSession = makeSession(VALIDATION_CHAR_ID, null);
+    verifyExpiredAndNegativeSlotRejections(db, engine, guardSession);
+    verifyMixedStackDeductionAndInventorySync(db, engine, guardSession);
+  }
+
+  private static void verifyExpiredAndNegativeSlotRejections(
+      Database db, SqliteWriteBatchEngine engine, Session guardSession) throws Exception {
+    execSql(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,dia) "
+            + "VALUES(" + VALIDATION_CHAR_ID + ",9001,1,'TicketGuardHero',1,60,300000,0)",
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_id,item_row_id,stack_count,equipped,expire_time,tab) "
+            + "VALUES(301," + VALIDATION_CHAR_ID + ",10,10,9101,'" + BELT_TICKET
+            + "',10,2,0,'2000-01-01 00:00:00',0)");
+
+    // (a) Expired-only unlock ticket must be rejected fail-closed.
+    Map<String, Object> expiredReply = sendUnlock(db, engine, guardSession, 0, 20);
+    check(intField(expiredReply, "Result") != 0,
+        "Expired-only unlock ticket must be rejected fail-closed");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id=" + VALIDATION_CHAR_ID) == 300000L,
+        "Expired ticket rejection must not deduct gold");
+    check(countTickets(db, VALIDATION_CHAR_ID, BELT_TICKET) == 2,
+        "Expired ticket rejection must not consume expired ticket");
+    check(countUnlocks(db, VALIDATION_CHAR_ID, "BELT") == 0,
+        "Expired ticket rejection must not insert unlock row");
+
+    // (b) Negative slot_index (-1) ticket must be rejected fail-closed.
+    execSql(
+        db,
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_id,item_row_id,stack_count,equipped,expire_time,tab) "
+            + "VALUES(302," + VALIDATION_CHAR_ID + ",-1,-1,9102,'" + BELT_TICKET
+            + "',10,2,0,NULL,0)");
+    Map<String, Object> negativeSlotReply = sendUnlock(db, engine, guardSession, 0, 20);
+    check(intField(negativeSlotReply, "Result") != 0,
+        "Negative slot_index ticket must be rejected fail-closed");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id=" + VALIDATION_CHAR_ID) == 300000L,
+        "Negative slot rejection must not deduct gold");
+    check(countTickets(db, VALIDATION_CHAR_ID, BELT_TICKET) == 4,
+        "Negative slot rejection must not consume tickets");
+    check(countUnlocks(db, VALIDATION_CHAR_ID, "BELT") == 0,
+        "Negative slot rejection must not insert unlock row");
+  }
+
+  private static void verifyMixedStackDeductionAndInventorySync(
+      Database db, SqliteWriteBatchEngine engine, Session guardSession) throws Exception {
+    // (c) + (d) Coexisting expired, negative-slot, and valid multi-stack tickets:
+    // Only valid stacks are deducted (row 303 deleted completely, row 304 decremented 3 -> 2),
+    // and overrides receives both slots in STOCK_INVENTORY_SYNC_KEY.
+    execSql(
+        db,
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_id,item_row_id,stack_count,equipped,expire_time,tab) "
+            + "VALUES(303," + VALIDATION_CHAR_ID + ",5,5,9103,'" + BELT_TICKET
+            + "',10,1,0,'2099-12-31 23:59:59',2)",
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_id,item_row_id,stack_count,equipped,expire_time,tab) "
+            + "VALUES(304," + VALIDATION_CHAR_ID + ",6,6,9104,'" + BELT_TICKET
+            + "',10,3,0,NULL,2)");
+    P12WaveStateDao dao = new P12WaveStateDao(db, engine);
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    Packet packet =
+        new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 20));
+    EquipSlotUnlockService.handleUnlockEquipSlot(
+        dao, VALIDATION_CHAR_ID, guardSession, packet, overrides);
+    check(Integer.valueOf(0).equals(overrides.get("Result")),
+        "Unlock with mixed expired/negative/valid stacks must succeed using valid stacks");
+    check(Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+        "Mixed-stack unlock must set STOCK_GOLD_SYNC_KEY");
+    List<P12StockSaveBridge.InventorySlotSync> expectedSync =
+        List.of(
+            new P12StockSaveBridge.InventorySlotSync(2, 5, 0),
+            new P12StockSaveBridge.InventorySlotSync(2, 6, 0));
+    check(expectedSync.equals(overrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY)),
+        "Mixed-stack unlock must populate STOCK_INVENTORY_SYNC_KEY with deleted and decremented slots");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=301") == 2L,
+        "Expired ticket stack must remain untouched");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=302") == 2L,
+        "Negative slot ticket stack must remain untouched");
+    check(queryLong(db, "SELECT COUNT(*) FROM character_inventory WHERE id=303") == 0L,
+        "Exhausted valid ticket stack must be deleted");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=304") == 2L,
+        "Partially consumed valid ticket stack must decrement 3 -> 2");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id=" + VALIDATION_CHAR_ID) == 250000L,
+        "Mixed-stack unlock must deduct 50000 gold");
+    check(countUnlocks(db, VALIDATION_CHAR_ID, "BELT") == 1,
+        "Mixed-stack unlock must persist BELT unlock");
+
+    // Malformed expire_time must evaluate false safely and fail closed.
+    execSql(
+        db,
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_id,item_row_id,stack_count,equipped,expire_time,tab) "
+            + "VALUES(305," + VALIDATION_CHAR_ID + ",7,7,9105,'" + BELTACC_TICKET
+            + "',11,2,0,'not-a-valid-timestamp',0)");
+    Map<String, Object> badExpireOverrides = new LinkedHashMap<>();
+    Packet badExpirePacket =
+        new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21));
+    EquipSlotUnlockService.handleUnlockEquipSlot(
+        dao, VALIDATION_CHAR_ID, guardSession, badExpirePacket, badExpireOverrides);
+    check(Integer.valueOf(1).equals(badExpireOverrides.get("Result")),
+        "Malformed expire_time ticket must be rejected fail-closed");
+    check(!badExpireOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "Rejected unlock must not set STOCK_INVENTORY_SYNC_KEY");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=305") == 2L,
+        "Malformed expire_time ticket must remain untouched");
   }
 
   private static void verifyLiveSessionMissingTablesFailClosed(Path isolatedDbPath) throws Exception {

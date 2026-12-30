@@ -193,6 +193,8 @@ final class QuestRewardGrantor {
           Integer.parseInt(selection.get(inputMutateKey))));
     }
 
+    QuestMailGrantor.deliverQuestMail(currentConnection, mutateId, mutateKey, currentValue);
+
     if (!inputEnabled) {
       QuestRuntimeDao.QuestCredit credit = creditCompletionReward(currentConnection, mutateId,
           mutateKey, currentRule, currentRole, currentCycle, currentValue, currentGold);

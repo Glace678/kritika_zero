@@ -18,14 +18,19 @@ import org.slf4j.LoggerFactory;
 
 public final class DailyTimer {
   private static final Logger log = LoggerFactory.getLogger(DailyTimer.class);
+  static final long TITLE_EXPIRY_SWEEP_INTERVAL_SECONDS = 60L;
 
   private DailyTimer() {}
 
   static Runnable start(GameContext context, FeatureHandler features) {
-    return schedule(() -> fire(context, features));
+    return schedule(() -> fire(context, features), () -> sweepExpiredTitles(context));
   }
 
   static Runnable schedule(Runnable fire) {
+    return schedule(fire, null);
+  }
+
+  static Runnable schedule(Runnable fire, Runnable titleSweep) {
     ScheduledExecutorService timer =
         Executors.newSingleThreadScheduledExecutor(
             task -> {
@@ -36,6 +41,13 @@ public final class DailyTimer {
     try {
       timer.scheduleAtFixedRate(
           fire, delayToNextCut(), TimeUnit.DAYS.toSeconds(1), TimeUnit.SECONDS);
+      if (titleSweep != null) {
+        timer.scheduleWithFixedDelay(
+            titleSweep,
+            TITLE_EXPIRY_SWEEP_INTERVAL_SECONDS,
+            TITLE_EXPIRY_SWEEP_INTERVAL_SECONDS,
+            TimeUnit.SECONDS);
+      }
       return timer::shutdownNow;
     } catch (RuntimeException ex) {
       timer.shutdownNow();
@@ -125,5 +137,61 @@ public final class DailyTimer {
         gameContext, clientSession, 6, featureHandler.db().reviveDaily(characterId));
     DailyMissionSync.pushBoundaryReset(
         gameContext, clientSession, characterId, weeklyReset, clock);
+  }
+
+  private static void sweepExpiredTitles(GameContext gameContext) {
+    try {
+      sweepExpiredTitles(gameContext, Instant.now());
+    } catch (Throwable failure) {
+      log.warn("[daily] 过期称号巡检失败: {}", failure.toString());
+    }
+  }
+
+  static int sweepExpiredTitles(GameContext gameContext, Instant now) {
+    if (gameContext == null || !gameContext.database().solo().enabled()) {
+      return 0;
+    }
+    long nowEpochSec = (now == null ? Instant.now() : now).getEpochSecond();
+    int refreshed = 0;
+    for (Session clientSession : gameContext.sessions().all()) {
+      if (clientSession == null) {
+        continue;
+      }
+      try {
+        if (sweepSessionTitle(gameContext, clientSession, nowEpochSec)) {
+          refreshed++;
+        }
+      } catch (Throwable failure) {
+        log.warn(
+            "[daily] 单会话过期称号巡检失败 session={} character={}: {}",
+            clientSession.id(),
+            clientSession.characterId(),
+            failure.toString());
+      }
+    }
+    return refreshed;
+  }
+
+  private static boolean sweepSessionTitle(
+      GameContext gameContext, Session clientSession, long nowEpochSec) {
+    if (clientSession.channel() == null || !clientSession.channel().isActive()) {
+      return false;
+    }
+    long characterId = clientSession.characterId();
+    if (characterId <= 0L) {
+      return false;
+    }
+    var expired =
+        TitleSelection.pruneExpiredAt(gameContext.database(), characterId, nowEpochSec);
+    if (expired.isEmpty()) {
+      return false;
+    }
+    TitleSelectionSync.publishSelectedAndStatus(gameContext, clientSession, nowEpochSec);
+    log.info(
+        "[daily] 在线角色过期称号已卸载 session={} character={} expired={}",
+        clientSession.id(),
+        characterId,
+        expired);
+    return true;
   }
 }

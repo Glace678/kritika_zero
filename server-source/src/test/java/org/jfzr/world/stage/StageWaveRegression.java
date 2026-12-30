@@ -9,17 +9,30 @@ package org.jfzr.world.stage;
 import static org.jfzr.world.stage.UniversalStageRegression.require;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.StageInfoDao;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.NpcClassifier;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.StageCombatState;
+import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.jfzr.world.stage.StageGraph.Condition;
@@ -40,13 +53,27 @@ final class StageWaveRegression {
 
   private StageWaveRegression() {}
 
-  static void run(UniversalStageCatalog catalog, StageInfoDao dao) {
+  public static void main(String[] args) throws Exception {
     protocol();
     timing();
     conditions();
     scripted();
     pools();
     negativeDefinitions();
+    failClosedClearGate();
+    locationWaveClearGate();
+    System.out.println("WAVE_REGRESSION standalone fail-closed and location-wave checks passed");
+  }
+
+  static void run(UniversalStageCatalog catalog, StageInfoDao dao) throws Exception {
+    protocol();
+    timing();
+    conditions();
+    scripted();
+    pools();
+    negativeDefinitions();
+    failClosedClearGate();
+    locationWaveClearGate();
     transfers(catalog, dao);
     StageTransferRegression.run(catalog);
     System.out.println("WAVE_REGRESSION conditions, timing, ownership, transfer and replay passed");
@@ -331,6 +358,255 @@ final class StageWaveRegression {
       require(!room.waves().mayTransfer(session, room.combat(), to.stage(), to.sector()), "old room transfer");
     } finally {
       channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void failClosedClearGate() throws Exception {
+    Path root = Files.createTempDirectory("wave-fail-closed-");
+    var channel = new EmbeddedChannel();
+    try {
+      Path dbDir = root.resolve("Common/Database");
+      Files.createDirectories(dbDir.resolve("Stage"));
+      Files.createDirectories(dbDir.resolve("NpcList"));
+      Files.writeString(dbDir.resolve("Stage/FailClosedStage.xml"),
+          """
+          <allm><Stage><item type="Apple::Sdb::StageInfo">
+          <Id value="FailClosedStage"/><StageType value="Normal"/><StartingSectorId value="Sector01"/>
+          <StartingPosition value="(0,0)"/><Level value="1"/>
+          <Sectors>
+            <item type="Apple::Sdb::Sector">
+              <Id value="Sector01"/><SectorPath value="/Test/S1"/><SectorCenterPosition value="(0,0,0)"/>
+            </item>
+            <item type="Apple::Sdb::Sector">
+              <Id value="Sector02"/><SectorPath value="/Test/S2"/><SectorCenterPosition value="(0,0,0)"/>
+              <IsBossSector value="true"/>
+            </item>
+          </Sectors></item></Stage></allm>
+          """);
+      Files.writeString(dbDir.resolve("StageList.xml"),
+          "<allm><StageList><item type=\"resource\" value=\"/Database/Stage/FailClosedStage.xml\"/></StageList></allm>");
+      Files.writeString(dbDir.resolve("NpcList/TestMob.xml"),
+          "<allm><Npc><item><Id value=\"TestMob\"/><RaceId value=\"MONSTER\"/><Rank value=\"NORMAL\"/></item></Npc></allm>");
+      NpcClassifier.bindResourceRoot(root.toString());
+      var catalog = UniversalStageCatalog.load(root);
+
+      var session = session(channel, "FailClosedStage", "Sector01");
+      var room = session.stageRoom();
+      var waves = room.waves();
+      var combat = room.combat();
+
+      // 1. Unbound dungeon room must fail-closed on needsClearCheck, blocksClear, passage, and clear probes.
+      require(!waves.isBound(session), "unbound room must report isBound=false");
+      require(!waves.isBound(null) && !waves.needsClearCheck(null) && !waves.blocksClear(null, Map.of()),
+          "null session must return false");
+      require(waves.needsClearCheck(session), "unbound dungeon room must require clear check");
+      require(waves.blocksClear(session, Map.of()), "unbound dungeon room must block clear");
+      require(waves.passage(session, combat, "FailClosedStage", "Sector01")
+          == StageWaveRuntime.Passage.STALE_BINDING, "unbound passage must be STALE_BINDING");
+
+      int serial = combat.baseSerial(0);
+      session.questNpc(serial, "TestMob");
+      combat.noteFrame(session, 0, 0xF704,
+          StageCombatState.buildCreatePopInfoNpc(0, serial, session.playerSerial(), 100, 100));
+      session.combatMonsterHp(serial, 0);
+      require(!combat.onMonsterDeath(session, serial), "unbound ordinary sector must not clear");
+      require(session.clearedSectors().isEmpty(), "unbound ordinary sector must not record clearedSectors");
+
+      session.combatSector("Sector02");
+      session.combatBossSector(true);
+      combat.setBossSerial(9901);
+      require(!combat.onMonsterDeath(session, 9901) && !combat.settlementDone(),
+          "unbound boss sector must not publish settlement");
+
+      // 2. Village exemption must not fail-closed.
+      session.villageEntry(true);
+      require(!waves.needsClearCheck(session) && !waves.blocksClear(session, Map.of()),
+          "village session must not be blocked by dungeon clear gate");
+      session.villageEntry(false);
+
+      // 3. Stale/mismatched binding must fail-closed.
+      waves.bind(session, catalog, System.nanoTime());
+      require(waves.isBound(session), "bound boss sector must report isBound=true");
+      require(!waves.needsClearCheck(session) && !waves.blocksClear(session, Map.of()),
+          "bound unguarded sector must not block clear");
+
+      session.dungeonRunId("mismatched-run");
+      require(!waves.isBound(session), "run mismatch must report isBound=false");
+      require(waves.needsClearCheck(session) && waves.blocksClear(session, Map.of()),
+          "run mismatch must fail-closed");
+      require(!combat.sendSectorClearProbe(session, "stale-run") && !combat.settlementDone(),
+          "run mismatch must block boss settlement");
+
+      session.dungeonRunId("local-first-run");
+      combat.resetSectorClear();
+      require(!waves.isBound(session) && waves.needsClearCheck(session) && waves.blocksClear(session, Map.of()),
+          "entryGeneration bump must fail-closed");
+
+      waves.bind(session, catalog, System.nanoTime());
+      session.leaveStageRoom();
+      require(!waves.isBound(session) && waves.needsClearCheck(session) && waves.blocksClear(session, Map.of()),
+          "old room runtime after leaveStageRoom must fail-closed");
+    } finally {
+      channel.finishAndReleaseAll();
+      deleteRecursively(root);
+    }
+  }
+
+  private static void locationWaveClearGate() throws Exception {
+    Path root = Files.createTempDirectory("wave-location-gate-");
+    Path resources = root.resolve("res");
+    Path dbPath = root.resolve("test.db");
+    var channel = new EmbeddedChannel();
+    GameContext context = null;
+    Database db = null;
+    try {
+      Path dbDir = resources.resolve("Common/Database");
+      Files.createDirectories(dbDir.resolve("Stage"));
+      Files.createDirectories(dbDir.resolve("NpcList"));
+      Files.writeString(dbDir.resolve("Stage/LocGateStage.xml"),
+          """
+          <allm><Stage><item type="Apple::Sdb::StageInfo">
+          <Id value="LocGateStage"/><StageType value="Normal"/><StartingSectorId value="Sector01"/>
+          <StartingPosition value="(0,0)"/><Level value="1"/>
+          <Sectors>
+            <item type="Apple::Sdb::Sector">
+              <Id value="Sector01"/><SectorPath value="/Test/LocS1"/><SectorCenterPosition value="(0,0,0)"/>
+              <PopInfos>
+                <item type="Apple::Sdb::SectorInfo::PopInfo">
+                  <NpcId value="TestMob"/><Position value="(2,0)"/><Direction value="(0,0,1)"/>
+                </item>
+              </PopInfos>
+              <SectorSpecificEvents>
+                <item type="Apple::Sdb::SectorInfo::SectorSpecificEventInfo">
+                  <Id value="LocEvt01"/>
+                  <Condition>
+                    <SpecificConditionType value="ENTER_LOCATION"/>
+                    <MonsterCount value="0"/>
+                    <LocationConditions>
+                      <item><Position value="(10,10)"/><Range value="(4,4)"/><UserCount value="1"/></item>
+                    </LocationConditions>
+                  </Condition>
+                  <Achieve>
+                    <CreateMonsterInfos>
+                      <item><NpcId value="LocMob"/><Position value="(10,10)"/><Direction value="(0,0,1)"/></item>
+                    </CreateMonsterInfos>
+                  </Achieve>
+                </item>
+              </SectorSpecificEvents>
+            </item>
+          </Sectors></item></Stage></allm>
+          """);
+      Files.writeString(dbDir.resolve("StageList.xml"),
+          "<allm><StageList><item type=\"resource\" value=\"/Database/Stage/LocGateStage.xml\"/></StageList></allm>");
+      Files.writeString(dbDir.resolve("NpcList/TestMob.xml"),
+          "<allm><Npc>"
+              + "<item><Id value=\"TestMob\"/><RaceId value=\"MONSTER\"/><Rank value=\"NORMAL\"/></item>"
+              + "<item><Id value=\"LocMob\"/><RaceId value=\"MONSTER\"/><Rank value=\"NORMAL\"/></item>"
+              + "</Npc></allm>");
+
+      db = new Database(dbPath.toString(), SoloBalance.VANILLA);
+      db.applySchema();
+      try (Connection c = db.open(); Statement s = c.createStatement()) {
+        s.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, StageType TEXT, StartingSectorId TEXT, StartingPosition TEXT, StartingRectangle TEXT, ClearExp TEXT, ClearGold TEXT, Level TEXT, IsStageLevelByPlayer TEXT, RandomSector_Enable TEXT, MaxDailyPlayCount TEXT, MinimumLevelToGetLicense TEXT, OpenAllDifficultiesByLevelUp TEXT, EnterLevelRange TEXT, StageClearRewardRule_Id TEXT, LinkedStageId TEXT)");
+        s.execute("CREATE TABLE IF NOT EXISTS Sector(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Id TEXT, SectorCenterPosition TEXT, SectorPath TEXT, IsBossSector TEXT)");
+        s.execute("CREATE TABLE IF NOT EXISTS SectorSpecificEventInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Id TEXT, Condition_SpecificConditionType TEXT, Condition_MonsterCount TEXT)");
+        s.execute("CREATE TABLE IF NOT EXISTS LocationConditionInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Position TEXT, Range TEXT, UserCount TEXT)");
+        s.execute("CREATE TABLE IF NOT EXISTS CreateMonsterInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, NpcId TEXT, Position TEXT, Direction TEXT, DefaultActionId TEXT)");
+        s.execute("CREATE TABLE IF NOT EXISTS Npc(row_id INTEGER PRIMARY KEY, _parent_type TEXT, Id TEXT, RaceId TEXT, ClassType TEXT, Rank TEXT, Ignorable TEXT, DeltaLevel TEXT, Level TEXT, AiScript TEXT, HpGaugeLine TEXT, src_file TEXT, Unhitable TEXT)");
+        s.execute("CREATE TABLE IF NOT EXISTS NamedNpc(Id TEXT, BaseNpcId TEXT, Rank TEXT)");
+        s.execute("CREATE TABLE IF NOT EXISTS RaceInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT)");
+        s.execute("CREATE TABLE IF NOT EXISTS npc_vital_race(race_id TEXT PRIMARY KEY, hp_rate REAL)");
+        s.execute("CREATE TABLE IF NOT EXISTS npc_vital_default(npc_id TEXT PRIMARY KEY, hit_counter INTEGER, absolute_hp INTEGER, hp_rate REAL, little_hp REAL)");
+        s.execute("INSERT INTO StageInfo(row_id,Id,StageType,StartingSectorId,StartingPosition,Level) VALUES(1,'LocGateStage','STAGE','Sector01','(0,0)','1')");
+        s.execute("INSERT INTO Sector(row_id,_parent_table,_parent_row_id,_ordinal,Id,SectorCenterPosition,SectorPath,IsBossSector) VALUES(1,'StageInfo','1','0','Sector01','(0,0,0)','/Test/LocS1','false')");
+        s.execute("INSERT INTO SectorSpecificEventInfo VALUES(1,'Sector','1','0','LocEvt01','ENTER_LOCATION','0')");
+        s.execute("INSERT INTO LocationConditionInfo VALUES(1,'SectorSpecificEventInfo','1','0','(10,10)','(4,4)','1')");
+        s.execute("INSERT INTO CreateMonsterInfo VALUES(1,'SectorSpecificEventInfo','1','0','LocMob','(10,10)','(0,0,1)','')");
+        s.execute("INSERT INTO Npc VALUES(1,'','TestMob','MONSTER','WARRIOR','NORMAL','false','0','1','AI_Mob','','','false')");
+        s.execute("INSERT INTO Npc VALUES(2,'','LocMob','MONSTER','WARRIOR','NORMAL','false','0','1','AI_Mob','','','false')");
+        s.execute("INSERT INTO npc_vital_default VALUES('TestMob',0,100,1.0,0.0),('LocMob',0,120,1.0,0.0)");
+      }
+      NpcClassifier.bindSources(resources.toString(), db);
+      WaveSpawner.bindResourceRoot(resources.toString());
+      var config = new ServerConfig(
+          "127.0.0.1", 23333, 23332, 23331,
+          dbPath.toString(), resources.toString(), ServerConfig.FrameMode.FRAMED, 4096,
+          "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+          false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "",
+          SoloBalance.VANILLA);
+      Constructor<GameContext> ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      context = ctor.newInstance(config, db);
+
+      var session = session(channel, "LocGateStage", "Sector01");
+      var room = session.stageRoom();
+      var combat = room.combat();
+      var waves = room.waves();
+      waves.bind(session, context.stageInfos().catalog(), System.nanoTime());
+
+      // Untriggered location wave must block clear and passage even after initial mob is defeated.
+      require(waves.isBound(session), "location sector must be bound");
+      require(waves.needsClearCheck(session) && waves.blocksClear(session, Map.of()),
+          "untriggered location wave must block clear");
+      require(waves.passage(session, combat, "LocGateStage", "Sector01")
+          == StageWaveRuntime.Passage.WAVE_OR_OBJECT,
+          "untriggered location wave must report Passage.WAVE_OR_OBJECT");
+
+      int initialSerial = combat.baseSerial(0);
+      session.questNpc(initialSerial, "TestMob");
+      combat.noteFrame(session, 0, 0xF704,
+          StageCombatState.buildCreatePopInfoNpc(0, initialSerial, session.playerSerial(), 100, 100));
+      session.combatMonsterHp(initialSerial, 0);
+      require(!combat.onMonsterDeath(session, initialSerial),
+          "defeating initial mob without triggering location wave must not clear sector");
+      require(combat.sectorAliveCount() == 0 && session.clearedSectors().isEmpty(),
+          "sector must remain uncleared while location wave is untriggered");
+      require(waves.blocksClear(session, Map.of())
+          && waves.passage(session, combat, "LocGateStage", "Sector01")
+              == StageWaveRuntime.Passage.WAVE_OR_OBJECT,
+          "bypassing location trigger must still block clear and passage");
+
+      // Trigger location wave, verify snapshot refreshed and spawned mob keeps sector alive until killed.
+      require(waves.authoritativeLocation(context, session, 10.0, 10.0) == 1,
+          "location wave must spawn 1 actor");
+      require(!waves.blocksClear(session, Map.of()),
+          "blocksClear must clear once all location waves are triggered");
+      require(waves.passage(session, combat, "LocGateStage", "Sector01")
+          == StageWaveRuntime.Passage.LIVING_ACTORS,
+          "alive location actor must report Passage.LIVING_ACTORS");
+
+      int locSerial = combat.monsterSerials().keySet().stream()
+          .filter(serial -> serial != initialSerial && "LocMob".equals(session.questNpcId(serial)))
+          .findFirst()
+          .orElseThrow(() -> new AssertionError("spawned LocMob serial missing"));
+      session.combatMonsterHp(locSerial, 0);
+      require(combat.onMonsterDeath(session, locSerial),
+          "defeating all triggered location actors must clear sector");
+      require(session.clearedSectors().contains("LocGateStage/Sector01"),
+          "cleared sector must be recorded after location wave cleared");
+      require(waves.passage(session, combat, "LocGateStage", "Sector01")
+          == StageWaveRuntime.Passage.READY,
+          "passage must become READY after all location actors are cleared");
+    } finally {
+      channel.finishAndReleaseAll();
+      if (context != null) {
+        context.close();
+      } else if (db != null) {
+        db.close();
+      }
+      deleteRecursively(root);
+    }
+  }
+
+  private static void deleteRecursively(Path root) {
+    try (var walk = Files.walk(root)) {
+      walk.sorted(Comparator.reverseOrder()).forEach(path -> {
+        try {
+          Files.deleteIfExists(path);
+        } catch (Exception ignored) {
+        }
+      });
+    } catch (Exception ignored) {
     }
   }
 }
