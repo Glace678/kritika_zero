@@ -375,13 +375,18 @@ public final class CombatActionRouter {
     synchronized (SESSION_HIT_GUARDS) {
       guard = SESSION_HIT_GUARDS.computeIfAbsent(session, ignored -> new HitFeedbackValidator());
     }
+    int playerSerial = session.playerSerial();
+    var room = session.stageRoom();
+    StageCombatState combat = room == null ? null : room.combat();
+    boolean hasRoomEntities = combat != null && combat.hasAnyKnownCombatEntity();
     boolean[] keep = new boolean[inspectHits];
     int keptHits = 0;
     for (int i = 0; i < inspectHits; i++) {
       int hitOffset = PROJECTILE_HIT_HEADER_BYTES + i * PROJECTILE_HIT_ENTRY_BYTES;
       int targetSerial = StageCombatState.readU32Static(body, hitOffset + 8);
       int attackerSerial = StageCombatState.readU32Static(body, hitOffset + 12);
-      if ((targetSerial == 0 && attackerSerial == 0) || guard.claimPair(attackerSerial, targetSerial, nowNanos)) {
+      if (isEligibleProjectileHitPair(combat, hasRoomEntities, playerSerial, attackerSerial, targetSerial)
+          && guard.claimPair(attackerSerial, targetSerial, nowNanos)) {
         keep[i] = true;
         keptHits++;
       }
@@ -391,6 +396,25 @@ public final class CombatActionRouter {
     }
     log.warn("[combat] 0xA6B8 会话同目标高频命中过滤 hits={} → 保留 {} 条", new Object[] {inspectHits, keptHits});
     return repackProjectileHits(body, inspectHits, keep, keptHits);
+  }
+
+  private static boolean isEligibleProjectileHitPair(
+      StageCombatState combat, boolean hasRoomEntities, int playerSerial, int attackerSerial, int targetSerial) {
+    if (attackerSerial <= 0 || targetSerial <= 0 || attackerSerial == targetSerial) {
+      return false;
+    }
+    if (playerSerial > 0) {
+      boolean fromPlayer = attackerSerial == playerSerial;
+      boolean toPlayer = targetSerial == playerSerial;
+      if (fromPlayer == toPlayer) {
+        return false;
+      }
+      int peerSerial = fromPlayer ? targetSerial : attackerSerial;
+      return !hasRoomEntities || combat.hasKnownCombatEntity(peerSerial);
+    }
+    return !hasRoomEntities
+        || combat.hasKnownCombatEntity(attackerSerial)
+        || combat.hasKnownCombatEntity(targetSerial);
   }
 
   private static byte[] dedupProjectileHitEntries(byte[] body, long claimedHits, int availableHits, int inspectHits) {

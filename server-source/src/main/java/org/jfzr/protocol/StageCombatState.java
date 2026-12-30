@@ -433,6 +433,14 @@ public final class StageCombatState {
     return StageWaveSession.wavePlayerSerial(this);
   }
 
+  public synchronized boolean hasAnyKnownCombatEntity() {
+    return !roster.opponents.isEmpty() || !roster.namesBySerial.isEmpty() || !sectors.alive.isEmpty();
+  }
+
+  public synchronized boolean hasKnownCombatEntity(int serial) {
+    return serial > 0 && (roster.opponents.containsKey(serial) || roster.namesBySerial.containsKey(serial) || sectors.alive.containsKey(serial));
+  }
+
   public static byte[] buildCreatePopInfoNpc(int spawnIndex, int actorSerial, int stageMasterSerial, long currentHealth, long maximumHealth) {
     return StageCombatWire.buildCreatePopInfoNpc(spawnIndex, actorSerial, stageMasterSerial, currentHealth, maximumHealth);
   }
