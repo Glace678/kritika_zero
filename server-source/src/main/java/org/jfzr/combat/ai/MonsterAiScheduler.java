@@ -20,6 +20,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -35,6 +36,9 @@ public final class MonsterAiScheduler implements AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(MonsterAiScheduler.class);
   private static final long DEFAULT_TICK_MS = 100L;
   private static final int MAX_THREADS = 4;
+  public static final int DEFAULT_MAX_ACTORS = 512;
+  public static final long DEFAULT_TICK_BUDGET_NS = TimeUnit.MILLISECONDS.toNanos(10L);
+  private static final long WARN_INTERVAL_NS = TimeUnit.SECONDS.toNanos(5L);
   private static final long WALL_CLOCK_THRESHOLD_MS = 1_000_000_000_000L;
   private static final long MAX_EXTERNAL_FORWARD_SKEW_MS = 60_000L;
 
@@ -63,8 +67,13 @@ public final class MonsterAiScheduler implements AutoCloseable {
 
   private final long tickIntervalMs;
   private final int threadCount;
+  private final int maxActors;
+  private final long tickBudgetNanos;
   private final Supplier<TargetSnapshot> targetSupplier;
   private final MonsterAiOutbox outbox;
+  private final AtomicLong lastSupplierWarnNanos = new AtomicLong(Long.MIN_VALUE);
+  private final AtomicLong lastActorWarnNanos = new AtomicLong(Long.MIN_VALUE);
+  private final AtomicLong lastCapWarnNanos = new AtomicLong(Long.MIN_VALUE);
   private final long originNanos = System.nanoTime();
   private final Object clockLock = new Object();
   private long externalClockOriginMs = Long.MIN_VALUE;
@@ -83,6 +92,8 @@ public final class MonsterAiScheduler implements AutoCloseable {
   private static final int MAX_ATTACKERS = 4;
   private final Set<Registration> attackers = new HashSet<>();
   private volatile int lastGranted;
+  private volatile int tickCursor;
+  private volatile boolean resumeFromCursor;
   private final AtomicInteger threadSeq = new AtomicInteger(1);
   private final AtomicBoolean running = new AtomicBoolean(false);
   private volatile ScheduledExecutorService executor;
@@ -101,13 +112,47 @@ public final class MonsterAiScheduler implements AutoCloseable {
       Supplier<TargetSnapshot> targetSupplier,
       Consumer<MonsterAiBrain.AiEvent> eventListener,
       Consumer<Packet> packetEmitter) {
+    this(
+        tickIntervalMs,
+        threadCount,
+        DEFAULT_MAX_ACTORS,
+        DEFAULT_TICK_BUDGET_NS,
+        targetSupplier,
+        eventListener,
+        packetEmitter);
+  }
+
+  public MonsterAiScheduler(
+      long tickIntervalMs,
+      int threadCount,
+      int maxActors,
+      long tickBudgetNanos,
+      Supplier<TargetSnapshot> targetSupplier,
+      Consumer<MonsterAiBrain.AiEvent> eventListener,
+      Consumer<Packet> packetEmitter) {
     if (tickIntervalMs < 10L) {
       throw new IllegalArgumentException("tickIntervalMs must be >= 10");
     }
+    if (maxActors < 1) {
+      throw new IllegalArgumentException("maxActors must be >= 1");
+    }
+    if (tickBudgetNanos < 0L) {
+      throw new IllegalArgumentException("tickBudgetNanos must be >= 0");
+    }
     this.tickIntervalMs = tickIntervalMs;
     this.threadCount = Math.clamp(threadCount, 1, MAX_THREADS);
+    this.maxActors = maxActors;
+    this.tickBudgetNanos = tickBudgetNanos;
     this.targetSupplier = targetSupplier != null ? targetSupplier : () -> TargetSnapshot.NONE;
     this.outbox = new MonsterAiOutbox(eventListener, packetEmitter);
+  }
+
+  public int maxActors() {
+    return maxActors;
+  }
+
+  public long tickBudgetNanos() {
+    return tickBudgetNanos;
   }
 
   public synchronized void start() {
@@ -188,9 +233,13 @@ public final class MonsterAiScheduler implements AutoCloseable {
     return running.get();
   }
 
-  public void register(MonsterAiBrain brain) {
+  public boolean register(MonsterAiBrain brain) {
     if (brain == null) {
-      return;
+      return false;
+    }
+    if (brains.get(brain.serial()) == null && brains.size() >= maxActors) {
+      warnCapacityReached(brain.serial());
+      return false;
     }
     synchronized (brain) {
       long enteredMs = brain.stateEnteredMs();
@@ -201,6 +250,10 @@ public final class MonsterAiScheduler implements AutoCloseable {
     }
     synchronized (attackers) {
       var previous = brains.get(brain.serial());
+      if (previous == null && brains.size() >= maxActors) {
+        warnCapacityReached(brain.serial());
+        return false;
+      }
       if (previous == null || previous.brain != brain) {
         brains.put(brain.serial(), new Registration(brain));
         attackers.remove(previous);
@@ -208,6 +261,14 @@ public final class MonsterAiScheduler implements AutoCloseable {
     }
     if (running.get() && executor == null) {
       startWhenPopulated();
+    }
+    return true;
+  }
+
+  private void warnCapacityReached(int serial) {
+    if (shouldWarn(lastCapWarnNanos)) {
+      log.warn("[ai] MonsterAiScheduler capacity reached (maxActors={}), rejecting serial {}",
+          maxActors, serial);
     }
   }
 
@@ -233,6 +294,8 @@ public final class MonsterAiScheduler implements AutoCloseable {
       brains.clear();
       attackers.clear();
     }
+    tickCursor = 0;
+    resumeFromCursor = false;
     clearAttackWindows();
   }
 
@@ -304,26 +367,95 @@ public final class MonsterAiScheduler implements AutoCloseable {
     return tickLivingRoom(normalizeTickNowMs(nowMs));
   }
 
+  private static final class TickFrame {
+    final long startNanos = System.nanoTime();
+    int processed;
+    int lastSerial;
+    boolean budgetExceeded;
+    Error deferredError;
+  }
+
   private List<MonsterAiBrain.AiEvent> tickLivingRoom(long nowMs) {
     recordMonotonicNowMs(nowMs);
-    TargetSnapshot provided = targetSupplier.get();
-    TargetSnapshot target = provided == null ? TargetSnapshot.NONE : provided;
+    TargetSnapshot target = resolveTargetSnapshot();
     List<MonsterAiBrain.AiEvent> events = new ArrayList<>();
-    int cursor = lastGranted;
-    tickGroup(brains.tailMap(cursor, false).values(), nowMs, target, events);
-    tickGroup(brains.headMap(cursor, true).values(), nowMs, target, events);
+    int cursor = resumeFromCursor ? tickCursor : lastGranted;
+    TickFrame frame = new TickFrame();
+    tickGroup(brains.tailMap(cursor, false).values(), nowMs, target, events, frame);
+    if (!frame.budgetExceeded) {
+      tickGroup(brains.headMap(cursor, true).values(), nowMs, target, events, frame);
+    }
+    if (frame.budgetExceeded) {
+      tickCursor = frame.lastSerial;
+      resumeFromCursor = true;
+    } else {
+      resumeFromCursor = false;
+    }
+    if (frame.deferredError != null) {
+      throw frame.deferredError;
+    }
     return List.copyOf(events);
   }
 
+  private TargetSnapshot resolveTargetSnapshot() {
+    try {
+      TargetSnapshot provided = targetSupplier.get();
+      return provided == null ? TargetSnapshot.NONE : provided;
+    } catch (RuntimeException failure) {
+      if (shouldWarn(lastSupplierWarnNanos)) {
+        log.warn("[ai] Target supplier failed; degrading to TargetSnapshot.NONE", failure);
+      }
+      return TargetSnapshot.NONE;
+    }
+  }
+
   private void tickGroup(Collection<Registration> group, long nowMs,
-      TargetSnapshot target, List<MonsterAiBrain.AiEvent> events) {
+      TargetSnapshot target, List<MonsterAiBrain.AiEvent> events, TickFrame frame) {
     for (var registration : group) {
+      tickSingleActor(registration, nowMs, target, events, frame);
+      frame.processed++;
+      frame.lastSerial = registration.brain.serial();
+      if (isBudgetExceeded(frame)) {
+        frame.budgetExceeded = true;
+        return;
+      }
+    }
+  }
+
+  private void tickSingleActor(Registration registration, long nowMs,
+      TargetSnapshot target, List<MonsterAiBrain.AiEvent> events, TickFrame frame) {
+    try {
       var event = change(registration, nowMs, target, brain -> brain.tick(
           nowMs, target.x(), target.z(), target.alive(), ignored -> reserveWindup(registration)));
       if (event != null) {
         events.add(event);
       }
+    } catch (RuntimeException failure) {
+      if (shouldWarn(lastActorWarnNanos)) {
+        log.warn("[ai] Monster tick failed for serial {}", registration.brain.serial(), failure);
+      }
+    } catch (VirtualMachineError fatal) {
+      throw fatal;
+    } catch (Error error) {
+      if (frame.deferredError == null) {
+        frame.deferredError = error;
+      } else {
+        frame.deferredError.addSuppressed(error);
+      }
     }
+  }
+
+  private boolean isBudgetExceeded(TickFrame frame) {
+    return frame.processed > 0
+        && tickBudgetNanos > 0L
+        && System.nanoTime() - frame.startNanos >= tickBudgetNanos;
+  }
+
+  private static boolean shouldWarn(AtomicLong lastWarnNanos) {
+    long now = System.nanoTime();
+    long prev = lastWarnNanos.get();
+    return (prev == Long.MIN_VALUE || now - prev >= WARN_INTERVAL_NS)
+        && lastWarnNanos.compareAndSet(prev, now);
   }
 
   private boolean current(Registration registration) {
