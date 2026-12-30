@@ -107,7 +107,11 @@ final class AdminAuth {
       }
       check(!credentials.isEmpty(), "no_console_password");
     } finally {
-      secrets.values().forEach(charArray -> Arrays.fill(charArray, (char) 0));
+      for (char[] charArray : secrets.values()) {
+        if (charArray != null) {
+          Arrays.fill(charArray, '\0');
+        }
+      }
     }
   }
 
@@ -125,8 +129,9 @@ final class AdminAuth {
   }
 
   Issued login(String address, String user, char[] password) throws Exception {
+    String attemptKey = address + "\0" + user;
     synchronized (attempts) {
-      var limit = attempts.get(address);
+      var limit = attempts.get(attemptKey);
       if (limit != null && limit.after > System.nanoTime()) {
         throw new Denied(429);
       }
@@ -139,23 +144,26 @@ final class AdminAuth {
       check(user.length() <= 40 && password.length <= 128, "credentials");
       var row = credentials.getOrDefault(user, new Credential(Role.VIEWER, dummySalt, dummyHash));
       if (!equal(hash(password, row.salt), row.hash) || !credentials.containsKey(user)) {
-        synchronized (attempts) {
-          if (attempts.size() >= 1024) {
-            attempts.remove(attempts.keySet().iterator().next());
-          }
-
-          int n = Math.min(7, attempts.getOrDefault(address, new Throttle(0, 0)).n + 1);
-          attempts.put(address, new Throttle(n, System.nanoTime() + 250_000_000L * (1L << n)));
-        }
+        recordFailedAttempt(attemptKey);
         throw new Denied(401);
       }
       synchronized (attempts) {
-        attempts.remove(address);
+        attempts.remove(attemptKey);
       }
       return issueSession(user, row.role, address);
     } finally {
       Arrays.fill(password, '\0');
       loginSlots.release();
+    }
+  }
+
+  private void recordFailedAttempt(String attemptKey) {
+    synchronized (attempts) {
+      if (!attempts.containsKey(attemptKey) && attempts.size() >= 1024) {
+        attempts.remove(attempts.keySet().iterator().next());
+      }
+      int n = Math.min(7, attempts.getOrDefault(attemptKey, new Throttle(0, 0)).n + 1);
+      attempts.put(attemptKey, new Throttle(n, System.nanoTime() + 250_000_000L * (1L << n)));
     }
   }
 
