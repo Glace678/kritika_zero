@@ -162,7 +162,7 @@ final class EquipmentIdentificationValues {
     };
   }
 
-  private static SdbEconomyXml.Range parseLimitRange(String text) {
+  static SdbEconomyXml.Range parseLimitRange(String text) {
     String trimmed = trimOrEmpty(text);
     if (trimmed.isEmpty()) {
       return new SdbEconomyXml.Range(0, 0);
@@ -170,11 +170,11 @@ final class EquipmentIdentificationValues {
     return SdbEconomyXml.ints(trimmed);
   }
 
-  private static boolean isUnlimited(SdbEconomyXml.Range range) {
+  static boolean isUnlimited(SdbEconomyXml.Range range) {
     return range.lo() == 0 && range.hi() == 0;
   }
 
-  private static int gradeRank(String grade) {
+  static int gradeRank(String grade) {
     String norm = trimOrEmpty(grade).toUpperCase(Locale.ROOT);
     return switch (norm) {
       case "LOW" -> 1;

@@ -342,7 +342,7 @@ public final class EnchantService {
         EnchantSdbResolver.resolve(
             conn, scroll.itemId(), scroll.paramsKey(), scroll.paramsVal(),
             scroll.statusKey(), scroll.statusVal(), resourceRoot);
-    validateCompatibility(target, scroll, spec);
+    validateCompatibility(conn, characterId, target, scroll, spec);
     String previous = findExistingEnchantId(conn, target.id(), slotIndex);
     if (requireExisting && previous == null) {
       throw new IllegalArgumentException("No existing enchant to replace at slot " + slotIndex);
@@ -361,9 +361,12 @@ public final class EnchantService {
   }
 
   private static void validateCompatibility(
+      Connection conn,
+      long characterId,
       EnchantWireQueries.ItemSnap target,
       EnchantWireQueries.ItemSnap scroll,
-      EnchantSdbResolver.EnchantSpec spec) {
+      EnchantSdbResolver.EnchantSpec spec)
+      throws SQLException {
     if (target.stackCount() != 1) {
       throw new IllegalArgumentException("Enchant target must be a single equipment instance");
     }
@@ -395,6 +398,53 @@ public final class EnchantService {
     if (!spec.allowedParts().contains(targetPart)) {
       throw new IllegalArgumentException(
           "Enchant scroll " + scroll.itemId() + " incompatible with part: " + target.equipPart());
+    }
+    if (isUnidentifiedTarget(target)) {
+      throw new IllegalArgumentException(
+          "Cannot enchant unidentified equipment: " + target.itemId());
+    }
+    validateScrollLimits(conn, characterId, target, scroll);
+  }
+
+  private static boolean isUnidentifiedTarget(EnchantWireQueries.ItemSnap target) {
+    String identifiedFlag = target.equipIdentified() == null ? "" : target.equipIdentified().trim();
+    boolean requiresIdentify =
+        "false".equalsIgnoreCase(identifiedFlag) || "0".equals(identifiedFlag);
+    if (!requiresIdentify) {
+      return false;
+    }
+    String optionChoice = target.optionChoice();
+    return optionChoice == null || optionChoice.isBlank();
+  }
+
+  private static void validateScrollLimits(
+      Connection conn,
+      long characterId,
+      EnchantWireQueries.ItemSnap target,
+      EnchantWireQueries.ItemSnap scroll)
+      throws SQLException {
+    var gradeRange = EquipmentIdentificationValues.parseLimitRange(scroll.targetLimitGrade());
+    if (!EquipmentIdentificationValues.isUnlimited(gradeRange)
+        && !gradeRange.has(EquipmentIdentificationValues.gradeRank(target.grade()))) {
+      throw new IllegalArgumentException(
+          "Enchant target grade " + target.grade()
+              + " out of scroll limit " + scroll.targetLimitGrade());
+    }
+    var itemLevelRange =
+        EquipmentIdentificationValues.parseLimitRange(scroll.targetLimitItemLevel());
+    if (!EquipmentIdentificationValues.isUnlimited(itemLevelRange)
+        && !itemLevelRange.has(target.level())) {
+      throw new IllegalArgumentException(
+          "Enchant target item level " + target.level()
+              + " out of scroll limit " + scroll.targetLimitItemLevel());
+    }
+    var charLevelRange = EquipmentIdentificationValues.parseLimitRange(scroll.limitLevel());
+    if (!EquipmentIdentificationValues.isUnlimited(charLevelRange)) {
+      Integer charLevel = EnchantWireQueries.readCharacterLevel(conn, characterId);
+      if (charLevel != null && !charLevelRange.has(charLevel)) {
+        throw new IllegalArgumentException(
+            "Character level " + charLevel + " out of scroll limit " + scroll.limitLevel());
+      }
     }
   }
 
