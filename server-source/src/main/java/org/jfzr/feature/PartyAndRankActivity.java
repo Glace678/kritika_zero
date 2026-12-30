@@ -22,7 +22,6 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import static org.jfzr.feature.P12SocialService.OP_PARTY_CREATE;
-import static org.jfzr.feature.P12SocialService.OP_PARTY_MINIGAME_START;
 
 final class PartyAndRankActivity {
   record ActivityRankEntry(
@@ -30,8 +29,6 @@ final class PartyAndRankActivity {
 
   private static final ConcurrentHashMap<Integer, PartyRosterState> PARTY_ROSTERS =
       new ConcurrentHashMap<>();
-
-  private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(P12SocialService.class);
 
   private PartyAndRankActivity() {}
 
@@ -231,14 +228,8 @@ final class PartyAndRankActivity {
     }
     if ("PartyMiniGameSystem".equals(systemName)
         && org.jfzr.pvp.PartyMiniGameService.supports(opcode)) {
-      try {
-        org.jfzr.pvp.PartyMiniGameService.handlePacket(
-            stateDao, characterId, clientSession, packet, overrides);
-      } catch (P12WaveStateDao.BusinessRejectionException rejected) {
-        log.debug("[minigame] op=0x{} char={} rejected: {}", Integer.toHexString(opcode), characterId,
-            rejected.getMessage());
-        overrides.put("Result", 1);
-      }
+      org.jfzr.pvp.PartyMiniGameService.handlePacket(
+          stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (characterId <= 0) {
@@ -253,7 +244,7 @@ final class PartyAndRankActivity {
     PartyRosterState roster =
         new PartyRosterState(partyId, characterId, systemName, prevScore, state);
     stateDao.upsertPartyRoster(partyId, characterId, account, systemName, prevScore, state);
-    if (opcode == OP_PARTY_CREATE || opcode == OP_PARTY_MINIGAME_START) {
+    if (opcode == OP_PARTY_CREATE) {
       stateDao.putPreference(characterId, "party_state", state);
     }
     PARTY_ROSTERS.put(characterId, roster);
