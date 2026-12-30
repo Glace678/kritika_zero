@@ -383,11 +383,19 @@ public final class P12InventoryTransformService {
       putOtherPlayerDetails(clientSession, packet, account, overrides);
       return true;
     }
-    if (opcode == OP_PLAY_MINI_SLOT_GAME || opcode == OP_ANSWER_QUIZ || opcode == OP_OPEN_QUIZ_BOX) {
-      int plays = stateDao.incrementProgressionLevel(characterId, "inventory_minigames", "PLAY", 1);
-      overrides.put("ValidateResult", 0);
-      overrides.put("QuizId", plays);
-      overrides.put("IsJackpot", plays % 5 == 0);
+    if (opcode == OP_PLAY_MINI_SLOT_GAME) {
+      P12TownConvenienceService.handlePlayMiniSlotGame(
+          stateDao, characterId, clientSession, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_OPEN_QUIZ_BOX) {
+      P12TownConvenienceService.handleOpenQuizBox(
+          stateDao, characterId, clientSession, packet, overrides);
+      return true;
+    }
+    if (opcode == OP_ANSWER_QUIZ) {
+      P12TownConvenienceService.handleAnswerQuiz(
+          stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_REQUEST_RENAME || opcode == OP_CHANGE_EQUIP_NAME) {
