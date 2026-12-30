@@ -435,16 +435,32 @@ public final class GameContext implements AutoCloseable {
   @Override
   public void close() {
     log.info("\u5173\u95ed\u4e0a\u4e0b\u6587");
-    journal.close();
+    closeQuietly("features", () -> this.features.close());
+    closeQuietly("character-guides", () -> players.guides.close());
+    closeQuietly("returnee-tracking", () -> players.closeReturneeTracking());
+    closeQuietly("authored-practice", this::closeAuthoredPractice);
+    closeQuietly("zenith-pillars", this::detachZenithPillars);
+    closeQuietly("frame-journal", () -> journal.close());
+    closeQuietly("database", () -> this.database.close());
+  }
+
+  private void closeAuthoredPractice() {
     if (authoredPractice != null) {
       authoredPractice.close();
     }
+  }
+
+  private void detachZenithPillars() {
     if (zenithPillars != null) {
       zenithPillars.detachIfActive();
     }
-    players.guides.close();
-    this.features.close();
-    players.closeReturneeTracking();
-    this.database.close();
+  }
+
+  private void closeQuietly(String label, Runnable step) {
+    try {
+      step.run();
+    } catch (RuntimeException | Error failure) {
+      log.warn("关闭步骤 {} 失败: {}", label, failure.getMessage(), failure);
+    }
   }
 }
