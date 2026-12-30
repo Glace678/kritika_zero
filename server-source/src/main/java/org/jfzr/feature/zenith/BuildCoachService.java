@@ -23,6 +23,9 @@ public final class BuildCoachService {
       DamageFormulaEngine.Actor target,
       SkillCast.Definition skill,
       int rank) {
+    GuideDocument.require(
+        selected != null && selected.values() != null, "valid player status required");
+    GuideDocument.require(level >= 1 && level <= 150, "invalid character level");
     var own = new DamageFormulaEngine.Actor(level, true, "PLAYER", selected.values());
     return compare(own, target, skill, rank, "selected_equipment_projection");
   }
@@ -113,22 +116,27 @@ public final class BuildCoachService {
       SkillCast.Definition skill,
       int rank,
       String origin) {
-    GuideDocument.require(own.player() && !target.player(), "ordinary PvE only");
     GuideDocument.require(
-        skill.hits() == 1 && skill.rateAt(rank) > 0 && skill.cooldown() >= 0,
+        own != null && target != null && skill != null, "valid actors and skill required");
+    GuideDocument.require(own.player() && !target.player(), "ordinary PvE only");
+    double cooldown = skill.cooldown();
+    GuideDocument.require(
+        Double.isFinite(cooldown) && cooldown >= 0.0 && cooldown <= 86400.0,
+        "finite skill cooldown required");
+    GuideDocument.require(
+        skill.hits() == 1,
         "this diagnostic needs one defined native hit; no mapped contacts supplied for multi-hit"
             + " skill");
+    double powerRate = skill.rateAt(rank);
+    GuideDocument.require(
+        Double.isFinite(powerRate) && powerRate > 0.0, "positive finite skill rate required");
     var a =
         new DamageFormulaEngine.Attack(
-            skill.rateAt(rank),
-            false,
-            false,
-            skill.element(),
-            skill.physical(),
-            false,
-            false,
-            false);
+            powerRate, false, false, skill.element(), skill.physical(), false, false, false);
     double rate = engine.ordinaryUncappedCriticalChance(own, target);
+    double critOverflow = 100.0 * Math.max(0.0, rate - 1.0);
+    GuideDocument.require(
+        Double.isFinite(rate) && Double.isFinite(critOverflow), "finite critical chance required");
     double sec = skill.ordinaryCooldownNanos() / 1e9;
     double before = expected(own, target, a);
     var gradients = gradients(own, target, a, before, sec);
@@ -138,7 +146,7 @@ public final class BuildCoachService {
     out.put("rank", rank);
     out.put("spread_midpoints", BINS);
     out.put("effective_crit_chance", engine.ordinaryCriticalChance(own, target));
-    out.put("crit_overflow_percentage_points", 100 * Math.max(0, rate - 1));
+    out.put("crit_overflow_percentage_points", critOverflow);
     out.put("ordinary_cooldown_seconds", sec);
     out.put("expected_single_hit", before);
     out.put("cooldown_only_dps", sec > 0 ? before / sec : null);
@@ -162,7 +170,8 @@ public final class BuildCoachService {
     out.put("attack", marginal(before, atk, sec, "+1 AttackPower"));
     out.put("crit", marginal(before, crit, sec, "+1 percentage point CriticalBonusRate"));
     out.put("crit_damage", marginal(before, cdmg, sec, "+0.01 CriticalDamageRate"));
-    String attr = a.elemental().strip().split(" +")[0];
+    String rawElem = a.elemental() == null ? "" : a.elemental().strip();
+    String attr = rawElem.isEmpty() ? "" : rawElem.split("\\s+")[0];
     double elem = before;
     if (!attr.isBlank() && !attr.equalsIgnoreCase("none")) {
       elem = expected(increased(own, "ElementalEnchant" + attr + "Level", 0, 1), target, a);
