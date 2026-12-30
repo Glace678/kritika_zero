@@ -24,12 +24,13 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.EconomyEnvelope;
+import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
-import org.jfzr.economy.zenith.StockIdentity;
-import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -75,6 +76,11 @@ public final class P12EconomyService {
 
   private static final int MAX_BET_TICKETS_PER_ROUND = 10;
   private static final long MAX_BET_STAKE = 10_000_000L;
+  private static final int MAX_BETTING_PAYLOAD_BYTES = 4096;
+  private static final String VALID_TICKET_STATUS_SQL = "('PLACED','CLAIMED','LOST','REFUNDED')";
+  public static final int BETTING_CASE_ENTRY_TYPE16 = OpcodeHash.hash16("Apple::BettingCaseInfo");
+  public static final int GUILD_COMP_BETTING_INFO_TYPE16 =
+      OpcodeHash.hash16("Apple::GuildCompetitionBettingInfo");
   public static final int LUCKY_RANK_ENTRY_TYPE16 = OpcodeHash.hash16("Apple::LuckyNumbersRankInfo");
   public static final int LUCKY_LANTERN_RANK_ENTRY_TYPE16 = OpcodeHash.hash16("Apple::LuckyLanternRankInfo");
 
@@ -82,13 +88,17 @@ public final class P12EconomyService {
   private static final AtomicLong LUCKY_LEDGER_SEQ = new AtomicLong();
   private static final SecureRandom LUCKY_RNG = new SecureRandom();
   private static final BigInteger FEE_BPS_DENOMINATOR = BigInteger.valueOf(10000L);
-  private static final BigInteger MAX_WALLET_GOLD = BigInteger.valueOf(Integer.MAX_VALUE);
   private static final Map<Database, Boolean> BETTING_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
 
   private record LuckyConfig(int roundId, long minNumber, long maxNumber, long drawCostGold, long fixCostGold) {}
 
   private record BettingRound(int roundId, String state, int winningOption, String winPlayer, int feeBps, long closeAt) {}
+
+  private record BettingCaseStat(int optionId, int ticketCount, long totalStake, int bettorCount) {}
+
+  private record GuildCompBettingEntry(
+      int roundId, int stateCode, long totalStake, int totalTickets, long winningOption, int feeBps, long closeAt) {}
 
   public record PriceEdge(String fromAsset, String toAsset, double rate) {}
 
@@ -114,7 +124,7 @@ public final class P12EconomyService {
     if (P12CashExchange.handleCashExchange(stateDao, characterId, clientSession, packet, overrides)) {
       return;
     }
-    if (handleBettingAndLucky(stateDao, characterId, packet, overrides)) {
+    if (handleBettingAndLucky(stateDao, characterId, clientSession, packet, overrides)) {
       return;
     }
     P12CashShop.handleCashShop(stateDao, characterId, packet.opcode(), packet, overrides);
@@ -198,12 +208,23 @@ public final class P12EconomyService {
   }
 
   public static void openBettingRound(P12WaveStateDao stateDao, int roundId, long closeAtMillis, int feeBps) {
+    if (roundId <= 0) {
+      throw new BusinessRejectionException("Invalid betting roundId: " + roundId);
+    }
     ensureBettingSchema(stateDao);
     int safeFee = Math.max(0, Math.min(10000, feeBps));
     long now = System.currentTimeMillis();
     stateDao.runAtomic(true, conn -> {
+      BettingRound existing = loadBettingRoundById(conn, roundId);
+      if (existing != null) {
+        throw new BusinessRejectionException(
+            "Betting round already exists in state " + existing.state() + ": " + roundId);
+      }
+      if (countRoundTickets(conn, roundId) > 0) {
+        throw new BusinessRejectionException("Betting round already has historical tickets: " + roundId);
+      }
       try (PreparedStatement ps = conn.prepareStatement(
-          "INSERT OR REPLACE INTO p12_betting_round(round_id,state,winning_option,win_player_name,fee_bps,close_at,updated_at)"
+          "INSERT INTO p12_betting_round(round_id,state,winning_option,win_player_name,fee_bps,close_at,updated_at)"
               + " VALUES(?, 'OPEN', -1, '', ?, ?, ?)")) {
         ps.setInt(1, roundId);
         ps.setInt(2, safeFee);
@@ -213,6 +234,19 @@ public final class P12EconomyService {
       }
       return null;
     });
+  }
+
+  private static int countRoundTickets(Connection conn, int roundId) throws SQLException {
+    if (!TradeModels.tableExists(conn, "p12_betting_ticket")) {
+      return 0;
+    }
+    String sql = "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roundId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
   }
 
   public static void closeBettingRound(P12WaveStateDao stateDao, int roundId) {
@@ -250,41 +284,246 @@ public final class P12EconomyService {
   }
 
   private static boolean handleBettingAndLucky(
-      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet, Map<String, Object> overrides) {
     int opcode = packet.opcode();
     if (opcode == OP_BETTING_REQUEST) {
-      return handleBettingRequest(stateDao, characterId, packet, overrides);
+      return handleBettingRequest(stateDao, characterId, clientSession, packet, overrides);
     }
     if (opcode == OP_BETTING_REWARD) {
       return handleBettingReward(stateDao, characterId, overrides);
     }
-    if (opcode == OP_BETTING_INFO || opcode == OP_BETTING_GUILD_COMP_INFO) {
-      BettingPoolSummary pool = loadBettingPoolSummary(stateDao, 0, characterId);
-      int stateCode = switch (pool.state()) {
-        case "OPEN" -> 1;
-        case "CLOSED" -> 2;
-        case "SETTLED" -> 3;
-        default -> pool.myTickets() > 0 ? 1 : 0;
-      };
-      overrides.put("TotalTicketCount", (long) pool.totalTickets());
-      overrides.put("MyBettedTicketCount", (long) pool.myTickets());
-      overrides.put("MyBettableTicketCount", Math.max(0L, (long) MAX_BET_TICKETS_PER_ROUND - pool.myTickets()));
-      overrides.put("BettingState", stateCode);
-      overrides.put("WinCaseIndex", (long) Math.max(0, pool.winningOption()));
-      overrides.put("WinCasePlayerId", pool.winPlayerName());
-      overrides.put("RewardRate", pool.rewardRate());
-      return true;
+    if (opcode == OP_BETTING_INFO) {
+      return handleBettingInfo(stateDao, characterId, overrides);
+    }
+    if (opcode == OP_BETTING_GUILD_COMP_INFO) {
+      return handleGuildCompetitionBettingInfo(stateDao, overrides);
     }
     return handleLuckyNumbers(stateDao, characterId, opcode, packet, overrides);
   }
 
+  private static int bettingStateCode(String state) {
+    return switch (state) {
+      case "OPEN" -> 1;
+      case "CLOSED" -> 2;
+      case "SETTLED" -> 3;
+      default -> 0;
+    };
+  }
+
+  private static boolean handleBettingInfo(
+      P12WaveStateDao stateDao, int characterId, Map<String, Object> overrides) {
+    ensureBettingSchema(stateDao);
+    stateDao.runAtomic(false, conn -> {
+      populateBettingInfoInTx(conn, characterId, overrides);
+      return null;
+    });
+    return true;
+  }
+
+  private static void populateBettingInfoInTx(
+      Connection conn, int characterId, Map<String, Object> overrides) throws SQLException {
+    BettingRound round = loadLatestBettingRound(conn);
+    if (round == null) {
+      putEmptyBettingInfo(overrides);
+      return;
+    }
+    int roundId = round.roundId();
+    List<BettingCaseStat> cases = readBettingCaseStats(conn, roundId);
+    long[] charTotals = readCharacterRoundTotals(conn, roundId, characterId, round.winningOption());
+    int totalTickets = 0;
+    long totalPool = 0L;
+    for (BettingCaseStat entry : cases) {
+      totalTickets += entry.ticketCount();
+      totalPool += entry.totalStake();
+    }
+    int myTickets = (int) charTotals[0];
+    boolean settled = "SETTLED".equals(round.state());
+    long[] pools = settled && round.winningOption() >= 0
+        ? readRoundPools(conn, roundId, round.winningOption())
+        : new long[] {totalPool, 0L};
+    long distributable = computeDistributablePool(pools[0], round.feeBps());
+    long winPool = pools[1];
+    double rewardRate = settled && winPool > 0L ? (double) distributable / (double) winPool : 0.0;
+    boolean isWin = settled && round.winningOption() >= 0 && winPool > 0L && charTotals[2] > 0L;
+    long[] outcome = computeSettledOutcome(settled, isWin, charTotals[1], charTotals[2], pools[0], distributable, winPool);
+    overrides.put("Type", 1);
+    overrides.put("TotalTicketCount", (long) totalTickets);
+    overrides.put("MyBettedTicketCount", (long) myTickets);
+    overrides.put("MyBettableTicketCount", Math.max(0L, (long) MAX_BET_TICKETS_PER_ROUND - myTickets));
+    overrides.put("BettingState", bettingStateCode(round.state()));
+    overrides.put("BettingCaseList", encodeBettingCaseList(cases));
+    overrides.put("WinCaseIndex", (long) round.winningOption());
+    overrides.put("WinCasePlayerId", round.winPlayer());
+    overrides.put("ShowWinPlayerId", settled ? round.winPlayer() : "");
+    overrides.put("IsWin", isWin);
+    overrides.put("MyBettingTicketCount", (long) myTickets);
+    overrides.put("RewardRate", rewardRate);
+    overrides.put("RewardTicketCount", outcome[0]);
+    overrides.put("ReturnTicketCount", outcome[1]);
+    overrides.put("RewardTicketFeeCount", outcome[2]);
+  }
+
+  private static long[] computeSettledOutcome(
+      boolean settled, boolean isWin, long myStake, long myWinStake,
+      long totalPool, long distributable, long winPool) {
+    if (!settled) {
+      return new long[] {0L, 0L, 0L};
+    }
+    if (winPool == 0L && totalPool > 0L) {
+      return new long[] {0L, Math.min(0xFFFFFFFFL, myStake), 0L};
+    }
+    if (!isWin) {
+      return new long[] {0L, 0L, 0L};
+    }
+    long gross = computeTicketPayout(myWinStake, totalPool, winPool);
+    long net = computeTicketPayout(myWinStake, distributable, winPool);
+    return new long[] {
+        Math.min(0xFFFFFFFFL, net),
+        0L,
+        Math.min(0xFFFFFFFFL, Math.max(0L, gross - net))};
+  }
+
+  private static void putEmptyBettingInfo(Map<String, Object> overrides) {
+    overrides.put("Type", 0);
+    overrides.put("TotalTicketCount", 0L);
+    overrides.put("MyBettedTicketCount", 0L);
+    overrides.put("MyBettableTicketCount", (long) MAX_BET_TICKETS_PER_ROUND);
+    overrides.put("BettingState", 0);
+    overrides.put("BettingCaseList", ContainerPayload.arrayOf(List.of(), 0));
+    overrides.put("WinCaseIndex", -1L);
+    overrides.put("WinCasePlayerId", "");
+    overrides.put("ShowWinPlayerId", "");
+    overrides.put("IsWin", false);
+    overrides.put("MyBettingTicketCount", 0L);
+    overrides.put("RewardRate", 0.0);
+    overrides.put("RewardTicketCount", 0L);
+    overrides.put("ReturnTicketCount", 0L);
+    overrides.put("RewardTicketFeeCount", 0L);
+  }
+
+  private static List<BettingCaseStat> readBettingCaseStats(Connection conn, int roundId) throws SQLException {
+    if (!TradeModels.tableExists(conn, "p12_betting_ticket")) {
+      return List.of();
+    }
+    String sql = "SELECT option_id, COUNT(*), COALESCE(SUM(stake),0), COUNT(DISTINCT character_id)"
+        + " FROM p12_betting_ticket WHERE round_id = ? AND stake > 0 AND status IN " + VALID_TICKET_STATUS_SQL
+        + " GROUP BY option_id ORDER BY option_id ASC";
+    List<BettingCaseStat> out = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roundId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          out.add(new BettingCaseStat(rs.getInt(1), rs.getInt(2), rs.getLong(3), rs.getInt(4)));
+        }
+      }
+    }
+    return out;
+  }
+
+  private static long[] readCharacterRoundTotals(
+      Connection conn, int roundId, int characterId, int winOpt) throws SQLException {
+    if (!TradeModels.tableExists(conn, "p12_betting_ticket")) {
+      return new long[] {0L, 0L, 0L};
+    }
+    String sql = "SELECT COUNT(*), COALESCE(SUM(stake),0),"
+        + " COALESCE(SUM(CASE WHEN option_id = ? THEN stake ELSE 0 END),0)"
+        + " FROM p12_betting_ticket WHERE round_id = ? AND character_id = ? AND stake > 0"
+        + " AND status IN " + VALID_TICKET_STATUS_SQL;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, winOpt);
+      ps.setInt(2, roundId);
+      ps.setInt(3, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? new long[] {rs.getLong(1), rs.getLong(2), rs.getLong(3)} : new long[] {0L, 0L, 0L};
+      }
+    }
+  }
+
+  private static ContainerPayload encodeBettingCaseList(List<BettingCaseStat> cases) {
+    if (cases.isEmpty()) {
+      return ContainerPayload.arrayOf(List.of(), 0);
+    }
+    List<byte[]> items = new ArrayList<>(cases.size());
+    for (BettingCaseStat entry : cases) {
+      byte[] encoded = new PacketWriter()
+          .u32(entry.optionId())
+          .u32(entry.ticketCount())
+          .u64(entry.totalStake())
+          .u32(entry.bettorCount())
+          .toByteArray();
+      items.add(encoded);
+    }
+    return ContainerPayload.arrayOf(items, BETTING_CASE_ENTRY_TYPE16);
+  }
+
+  private static boolean handleGuildCompetitionBettingInfo(
+      P12WaveStateDao stateDao, Map<String, Object> overrides) {
+    ensureBettingSchema(stateDao);
+    List<GuildCompBettingEntry> entries = stateDao.runAtomic(false, P12EconomyService::readGuildCompEntriesInTx);
+    overrides.put("Infos", encodeGuildCompBettingInfos(entries));
+    return true;
+  }
+
+  private static List<GuildCompBettingEntry> readGuildCompEntriesInTx(Connection conn) throws SQLException {
+    if (!TradeModels.tableExists(conn, "p12_betting_round")) {
+      return List.of();
+    }
+    boolean hasTickets = TradeModels.tableExists(conn, "p12_betting_ticket");
+    String sql = "SELECT round_id, state, winning_option, fee_bps, close_at"
+        + " FROM p12_betting_round ORDER BY round_id DESC LIMIT 10";
+    List<GuildCompBettingEntry> out = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        int roundId = rs.getInt(1);
+        int stateCode = bettingStateCode(rs.getString(2));
+        long winOpt = rs.getInt(3);
+        int feeBps = rs.getInt(4);
+        long closeAt = rs.getLong(5);
+        long[] totals = hasTickets ? readRoundStakeAndCount(conn, roundId) : new long[] {0L, 0L};
+        out.add(new GuildCompBettingEntry(roundId, stateCode, totals[0], (int) totals[1], winOpt, feeBps, closeAt));
+      }
+    }
+    return out;
+  }
+
+  private static long[] readRoundStakeAndCount(Connection conn, int roundId) throws SQLException {
+    String sql = "SELECT COALESCE(SUM(stake),0), COUNT(*) FROM p12_betting_ticket"
+        + " WHERE round_id = ? AND stake > 0 AND status IN " + VALID_TICKET_STATUS_SQL;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roundId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? new long[] {rs.getLong(1), rs.getLong(2)} : new long[] {0L, 0L};
+      }
+    }
+  }
+
+  private static ContainerPayload encodeGuildCompBettingInfos(List<GuildCompBettingEntry> entries) {
+    if (entries.isEmpty()) {
+      return ContainerPayload.arrayOf(List.of(), 0);
+    }
+    List<byte[]> items = new ArrayList<>(entries.size());
+    for (GuildCompBettingEntry entry : entries) {
+      byte[] encoded = new PacketWriter()
+          .u32(entry.roundId())
+          .u32(entry.stateCode())
+          .u64(entry.totalStake())
+          .u32(entry.totalTickets())
+          .u64(entry.winningOption())
+          .u32(entry.feeBps())
+          .u64(entry.closeAt())
+          .toByteArray();
+      items.add(encoded);
+    }
+    return ContainerPayload.arrayOf(items, GUILD_COMP_BETTING_INFO_TYPE16);
+  }
+
   private static boolean handleBettingRequest(
-      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet, Map<String, Object> overrides) {
     if (!P12StockSaveBridge.isEnabled()) {
       overrides.put("Result", 1);
       return true;
     }
-    byte[] body = packet.body();
+    byte[] body = EconomyEnvelope.body(clientSession, packet, 8, MAX_BETTING_PAYLOAD_BYTES);
     if (body == null || body.length < 8) {
       overrides.put("Result", 1);
       return true;
@@ -328,15 +567,15 @@ public final class P12EconomyService {
       return false;
     }
     BettingRound active = loadLatestBettingRound(conn);
-    int roundId = 1;
-    if (active != null) {
-      boolean closed = !"OPEN".equals(active.state())
-          || (active.closeAt() > 0L && now >= active.closeAt());
-      if (closed) {
-        return false;
-      }
-      roundId = active.roundId();
+    if (active == null) {
+      return false;
     }
+    boolean closed = !"OPEN".equals(active.state())
+        || (active.closeAt() > 0L && now >= active.closeAt());
+    if (closed) {
+      return false;
+    }
+    int roundId = active.roundId();
     if (countCharacterRoundTickets(conn, characterId, roundId) >= MAX_BET_TICKETS_PER_ROUND) {
       return false;
     }
@@ -356,14 +595,27 @@ public final class P12EconomyService {
   }
 
   private static boolean hasStockWallet(Connection conn, int characterId) throws SQLException {
-    return TradeModels.tableExists(conn, "game_character")
-        && hasColumn(conn, "game_character", "dia")
-        && StockLedgerRows.hasStockCharacter(conn, characterId);
+    if (!TradeModels.tableExists(conn, "game_character")
+        || !hasColumn(conn, "game_character", "dia")
+        || !StockLedgerRows.hasStockCharacter(conn, characterId)) {
+      return false;
+    }
+    if (!hasColumn(conn, "game_character", "delete_at")) {
+      return true;
+    }
+    String sql = "SELECT 1 FROM game_character WHERE id = ? AND delete_at IS NULL LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
   }
 
   private static int countCharacterRoundTickets(Connection conn, int characterId, int roundId)
       throws SQLException {
-    String sql = "SELECT COUNT(*) FROM p12_betting_ticket WHERE character_id = ? AND round_id = ?";
+    String sql = "SELECT COUNT(*) FROM p12_betting_ticket"
+        + " WHERE character_id = ? AND round_id = ? AND stake > 0 AND status IN " + VALID_TICKET_STATUS_SQL;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       ps.setInt(2, roundId);
@@ -392,25 +644,12 @@ public final class P12EconomyService {
 
   private static boolean handleBettingReward(
       P12WaveStateDao stateDao, int characterId, Map<String, Object> overrides) {
-    ensureBettingSchema(stateDao);
-    BettingRound latest = stateDao.runAtomic(false, P12EconomyService::loadLatestBettingRound);
-    if (latest == null) {
-      var stock = P12StockSaveBridge.claimBettingRewardAtomic(stateDao, characterId);
-      if (!stock.applied()) {
-        overrides.put("IsSucceeded", false);
-        overrides.put("Result", 1);
-        return true;
-      }
-      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
-      overrides.put("IsSucceeded", true);
-      stateDao.putPreference(characterId, "betting_last_reward", "CLAIMED");
-      return true;
-    }
     if (!P12StockSaveBridge.isEnabled()) {
       overrides.put("IsSucceeded", false);
       overrides.put("Result", 1);
       return true;
     }
+    ensureBettingSchema(stateDao);
     long payout = claimSettledBettingPayoutAtomic(stateDao, characterId);
     if (payout <= 0L) {
       overrides.put("IsSucceeded", false);
@@ -445,21 +684,53 @@ public final class P12EconomyService {
         long payout = settleCharacterTicketsInTx(
             conn, characterId, roundId, round.winningOption(), totalPool, distributable, winningPool, now);
         if (payout > 0L) {
-          long[] after = StockLedgerRows.adjustCharacterWallet(conn, characterId, payout, 0L);
-          if (UnifiedGameLedgerRepository.enabled() && StockIdentity.hasIdentityColumns(conn)) {
-            StockIdentity.assertWallet(conn, characterId, after[0], after[1]);
-          }
-          String poolAccount = bettingPoolAccount(roundId);
-          var ledger = new UnifiedGameLedgerRepository(
-              conn, OP_BETTING_REWARD, "bet:payout:" + roundId + ":" + characterId);
-          long poolAfter = Math.max(0L, queryBettingPoolBalance(conn, poolAccount) - payout);
-          ledger.transfer(
-              poolAccount, UnifiedGameLedgerRepository.player(characterId), "GOLD", 0L, payout, poolAfter, after[0]);
+          disburseBettingPayoutInTx(conn, roundId, characterId, payout);
         }
         return payout;
       });
     } catch (BusinessRejectionException rejected) {
       return 0L;
+    }
+  }
+
+  private static void disburseBettingPayoutInTx(
+      Connection conn, int roundId, int characterId, long payout) throws SQLException {
+    String poolAccount = bettingPoolAccount(roundId);
+    var ledger = new UnifiedGameLedgerRepository(
+        conn, OP_BETTING_REWARD, "bet:payout:" + roundId + ":" + characterId);
+    long currentGold = StockLedgerRows.readCharacterWallet(conn, characterId)[0];
+    if (payout <= (long) Integer.MAX_VALUE - currentGold) {
+      long[] after = StockLedgerRows.adjustCharacterWallet(conn, characterId, payout, 0L);
+      if (UnifiedGameLedgerRepository.enabled() && StockIdentity.hasIdentityColumns(conn)) {
+        StockIdentity.assertWallet(conn, characterId, after[0], after[1]);
+      }
+      long poolAfter = Math.max(0L, queryBettingPoolBalance(conn, poolAccount) - payout);
+      ledger.transfer(
+          poolAccount, UnifiedGameLedgerRepository.player(characterId), "GOLD", 0L, payout, poolAfter, after[0]);
+      return;
+    }
+    long poolBalance = queryBettingPoolBalance(conn, poolAccount);
+    long remaining = payout;
+    int partIndex = 0;
+    while (remaining > 0L) {
+      int chunk = (int) Math.min(remaining, (long) Integer.MAX_VALUE);
+      partIndex++;
+      String sourceKey = "betting:payout:" + roundId + ":" + characterId + ":" + partIndex;
+      long mailId = MailService.deliverCurrencyMail(
+          conn,
+          characterId,
+          sourceKey,
+          "竞猜奖金发放",
+          "您的竞猜奖金因钱包余额接近上限已通过系统邮件发放。",
+          chunk,
+          0L,
+          0L,
+          "竞猜系统",
+          "BETTING");
+      poolBalance = Math.max(0L, poolBalance - chunk);
+      ledger.transfer(
+          poolAccount, "escrow:mail:" + characterId + ":" + mailId, "GOLD", 0L, chunk, poolBalance, chunk);
+      remaining -= chunk;
     }
   }
 
@@ -481,15 +752,17 @@ public final class P12EconomyService {
         BigInteger.valueOf(stake)
             .multiply(BigInteger.valueOf(distributable))
             .divide(BigInteger.valueOf(winPool));
-    if (exact.signum() < 0 || exact.compareTo(MAX_WALLET_GOLD) > 0) {
-      throw new BusinessRejectionException("Betting ticket payout exceeds wallet ceiling");
+    try {
+      return exact.longValueExact();
+    } catch (ArithmeticException overflow) {
+      throw new BusinessRejectionException("Betting ticket payout exceeds 64-bit range");
     }
-    return exact.longValueExact();
   }
 
   private static int findClaimableSettledRound(Connection conn, int characterId) throws SQLException {
     String sql = "SELECT t.round_id FROM p12_betting_ticket t JOIN p12_betting_round r ON r.round_id = t.round_id"
-        + " WHERE t.character_id = ? AND t.status = 'PLACED' AND r.state = 'SETTLED' ORDER BY t.ticket_id ASC LIMIT 1";
+        + " WHERE t.character_id = ? AND t.status = 'PLACED' AND r.state = 'SETTLED'"
+        + " ORDER BY CASE WHEN t.option_id = r.winning_option THEN 0 ELSE 1 END ASC, t.ticket_id ASC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
@@ -548,10 +821,7 @@ public final class P12EconomyService {
     if (!won) {
       return 0L;
     }
-    return BigInteger.valueOf(ticket[2])
-        .multiply(BigInteger.valueOf(distributable))
-        .divide(BigInteger.valueOf(winPool))
-        .longValueExact();
+    return computeTicketPayout(ticket[2], distributable, winPool);
   }
 
   private static BettingRound loadLatestBettingRound(Connection conn) throws SQLException {
@@ -583,7 +853,7 @@ public final class P12EconomyService {
 
   private static long[] readRoundPools(Connection conn, int roundId, int winOpt) throws SQLException {
     String sql = "SELECT COALESCE(SUM(stake),0), COALESCE(SUM(CASE WHEN option_id=? THEN stake ELSE 0 END),0)"
-        + " FROM p12_betting_ticket WHERE round_id = ?";
+        + " FROM p12_betting_ticket WHERE round_id = ? AND stake > 0 AND status IN " + VALID_TICKET_STATUS_SQL;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, winOpt);
       ps.setInt(2, roundId);
@@ -604,7 +874,7 @@ public final class P12EconomyService {
     String sql = "SELECT COUNT(*), COALESCE(SUM(stake),0),"
         + " COALESCE(SUM(CASE WHEN character_id=? THEN 1 ELSE 0 END),0),"
         + " COALESCE(SUM(CASE WHEN character_id=? THEN stake ELSE 0 END),0)"
-        + " FROM p12_betting_ticket WHERE round_id = ?";
+        + " FROM p12_betting_ticket WHERE round_id = ? AND stake > 0 AND status IN " + VALID_TICKET_STATUS_SQL;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       ps.setInt(2, characterId);
@@ -920,7 +1190,14 @@ public final class P12EconomyService {
     int type16 = reader.u16();
     if (type16 == 14652 && tag16 > 0) {
       long count = reader.u32();
-      return count > 0L && count <= 1000L ? count * 100L : 0L;
+      if (count <= 0L || count > 1000L) {
+        return 0L;
+      }
+      int rem = reader.remaining();
+      if (rem != 0 && rem != count * 4L && rem != count * 8L) {
+        return 0L;
+      }
+      return count * 100L;
     }
     if (tag16 != 0 || type16 != 0) {
       return 0L;
