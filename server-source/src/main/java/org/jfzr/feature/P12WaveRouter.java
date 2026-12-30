@@ -221,7 +221,7 @@ public final class P12WaveRouter {
     if (isRedlineOpcode(opcode)) {
       return false;
     }
-    P12BinaryWireCodec.RouteSchema routeSchema = P12BinaryWireCodec.route(opcode);
+    P12BinaryWireCodec.RouteSchema routeSchema = resolveRouteSchema(clientSession, packet);
     if (routeSchema == null) {
       return false;
     }
@@ -272,6 +272,20 @@ public final class P12WaveRouter {
       }
     }
     return true;
+  }
+
+  private static P12BinaryWireCodec.RouteSchema resolveRouteSchema(
+      Session clientSession, Packet packet) {
+    int opcode = packet.opcode();
+    if (opcode == P12EconomyService.OP_CASH_EXCHANGE_BUY_INFO
+        && ReforgeDiceService.matchesReforgePayload(clientSession, packet)) {
+      P12BinaryWireCodec.RouteSchema reforgeSchema =
+          P12BinaryWireCodec.route(P12InventoryTransformService.OP_REFORGE_DICE);
+      if (reforgeSchema != null) {
+        return reforgeSchema;
+      }
+    }
+    return P12BinaryWireCodec.route(opcode);
   }
 
   private static P12WaveStateDao resolveStateDao(

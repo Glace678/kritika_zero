@@ -24,6 +24,9 @@ import static org.jfzr.protocol.P12BinaryWireCodec.s2cSchema;
 
 final class P12ValueFields {
   private static final int MAX_CONTAINER_ELEMENTS = 65535;
+  private static final int S2C_REFORGE_DICE = 0x6768;
+  private static final int TAG_CHANGE_EVENT_OPTIONS = 55673;
+  private static final int MIN_U32_WSTRING_ENTRY_BYTES = 8;
   private P12ValueFields() {}
 
   static Packet encodeFields(
@@ -51,7 +54,7 @@ final class P12ValueFields {
     LinkedHashMap<String, Object> decoded = new LinkedHashMap<>(fields.size() * 2);
     for (int index = 0; index < fields.size(); index++) {
       FieldSpec fieldSpec = fields.get(index);
-      Object value = readField(reader, fieldSpec);
+      Object value = readField(s2cOpcode, reader, fieldSpec);
       String key = decoded.containsKey(fieldSpec.name())
           ? fieldSpec.indexedKey()
           : fieldSpec.name();
@@ -123,7 +126,7 @@ final class P12ValueFields {
     writer.u32(0L);
   }
 
-  private static Object readField(PacketReader reader, FieldSpec fieldSpec) {
+  private static Object readField(int s2cOpcode, PacketReader reader, FieldSpec fieldSpec) {
     return switch (fieldSpec.type()) {
       case "bool" -> readBool(reader);
       case "u8", "i8" -> reader.u8();
@@ -139,10 +142,39 @@ final class P12ValueFields {
       case "vec4f" -> readVec(reader, 4);
       case "date_time" -> readDateTime(reader, fieldSpec.tag16());
       case "array" -> readContainerHeader(reader, fieldSpec.tag16(), ARRAY_TYPE_TAG);
-      case "map" -> readContainerHeader(reader, fieldSpec.tag16(), MAP_TYPE_TAG);
+      case "map" -> readMapField(s2cOpcode, reader, fieldSpec);
       case "struct_hdr" -> readStructHeader(reader, fieldSpec.tag16(), fieldSpec.type16());
       default -> throw new IllegalArgumentException("Unsupported P12 wire type: " + fieldSpec.type());
     };
+  }
+
+  private static Object readMapField(int s2cOpcode, PacketReader reader, FieldSpec fieldSpec) {
+    if (s2cOpcode == S2C_REFORGE_DICE
+        && "ChangeEventOptionIds".equals(fieldSpec.name())
+        && fieldSpec.tag16() == TAG_CHANGE_EVENT_OPTIONS) {
+      return readU32WstringMap(reader, fieldSpec.tag16());
+    }
+    return readContainerHeader(reader, fieldSpec.tag16(), MAP_TYPE_TAG);
+  }
+
+  private static Map<Integer, String> readU32WstringMap(PacketReader reader, int expectedTag) {
+    int actualTag = reader.u16();
+    int actualType = reader.u16();
+    if (actualTag != expectedTag || actualType != MAP_TYPE_TAG) {
+      throw new IllegalArgumentException("Container header mismatch");
+    }
+    int count =
+        validateElementCount(reader.u32(), reader.remaining(), MIN_U32_WSTRING_ENTRY_BYTES);
+    if (count == 0) {
+      return Map.of();
+    }
+    LinkedHashMap<Integer, String> entries = new LinkedHashMap<>(count * 2);
+    for (int index = 0; index < count; index++) {
+      int key = (int) reader.u32();
+      String value = readWideString(reader);
+      entries.put(key, value);
+    }
+    return Collections.unmodifiableMap(entries);
   }
 
   private static boolean readBool(PacketReader reader) {

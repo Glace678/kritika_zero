@@ -40,6 +40,7 @@ public final class P12InventoryTransformService {
   public static final int OP_RESTORE_PET_SHAPE = 0x0EC0;
   public static final int OP_STAR_ENGRAVE_PIECE = 0x1BF1;
   public static final int OP_UPGRADE_JEWEL_SOCKET = 0x8CA4;
+  public static final int OP_REFORGE_DICE_WIRE = 0xC843;
   public static final int OP_REFORGE_DICE = 0xC844;
   public static final int OP_UPGRADE_JEWEL_ITEM = 0xCC18;
   public static final int OP_APPLY_CASH_OPTION = 0xD388;
@@ -222,7 +223,7 @@ public final class P12InventoryTransformService {
   private static void handleItemTransform(P12WaveStateDao stateDao, int characterId, Session clientSession,
       Packet packet, Map<String, Object> overrides) {
     int opcode = packet.opcode();
-    if (opcode == OP_REFORGE_DICE) {
+    if (opcode == OP_REFORGE_DICE || opcode == OP_REFORGE_DICE_WIRE) {
       ReforgeDiceService.handleReforgeDice(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
