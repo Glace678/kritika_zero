@@ -267,7 +267,7 @@ final class AuctionMarket {
             return page(all, 1, 32);
           }
           if (op == 0xB1CA) {
-            return productStatsById(all, request.i(0));
+            return productStatsById(all, request.oid(0));
           }
           if (op == 0x5D37) {
             var currentEntry = entry(connection, request.i(0), request.i(1));
@@ -285,7 +285,7 @@ final class AuctionMarket {
         && one(connection, "SELECT count(*) FROM auction_listings WHERE seller_id=? AND status='ACTIVE'", owner) > 0;
   }
 
-  private static View productStatsById(List<Product> all, int productId) {
+  private static View productStatsById(List<Product> all, long productId) {
     for (var currentProduct : all) {
       if (currentProduct.id() == productId) {
         return stats(
