@@ -48,6 +48,8 @@ public final class P12TownConvenienceService {
   public static final String SUMMON_NPC_PUSH_KEY = P12TownParcelSupportService.SUMMON_NPC_PUSH_KEY;
   public static final String EXP_SUPPORT_COUNT_PUSH_KEY = P12TownParcelSupportService.EXP_SUPPORT_COUNT_PUSH_KEY;
   public static final String EXP_SUPPORT_SYNC_PUSH_KEY = P12TownParcelSupportService.EXP_SUPPORT_SYNC_PUSH_KEY;
+  public static final int DEFAULT_CAPACITY = P12TownAvatarQuickSlotService.DEFAULT_CAPACITY;
+  public static final int MAX_CAPACITY = P12TownAvatarQuickSlotService.MAX_CAPACITY;
   private static final int MAX_SELL_BATCH = 256;
 
   private P12TownConvenienceService() {}
@@ -114,6 +116,32 @@ public final class P12TownConvenienceService {
       P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
       Map<String, Object> overrides) {
     P12TownQuizSlotService.handleAnswerQuiz(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  public static Map<Integer, Map<Integer, Long>> loadAvatarQuickSlots(
+      Database database, long characterId) {
+    return P12TownAvatarQuickSlotService.loadAvatarQuickSlots(database, characterId);
+  }
+
+  static void handleAvatarQuickSlotList(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownAvatarQuickSlotService.handleAvatarQuickSlotList(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  static void handleRegistAvatarQuickSlot(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownAvatarQuickSlotService.handleRegistAvatarQuickSlot(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  static void handleEquipAvatarQuickSlot(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownAvatarQuickSlotService.handleEquipAvatarQuickSlot(
         stateDao, characterId, clientSession, packet, overrides);
   }
 
