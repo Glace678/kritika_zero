@@ -336,12 +336,24 @@ final class StageLifecycleRouter {
     game.ctx.sendPacket(clientSession, dismount);
     if (state.previousVillage && state.previousStage != null && !state.previousStage.isBlank()) {
       for (Session peer : game.ctx.sessions().byStage(Stage.GAME)) {
-        if (peer != clientSession
-            && peer.villageEntry()
-            && state.previousStage.equals(peer.currentStage())
-            && peer.channel() != null
-            && peer.channel().isActive()) {
+        if (peer == null
+            || peer == clientSession
+            || !peer.villageEntry()
+            || !state.previousStage.equals(peer.currentStage())
+            || peer.channel() == null
+            || !peer.channel().isActive()) {
+          continue;
+        }
+        try {
           game.ctx.sendPacket(peer, dismount);
+        } catch (RuntimeException failure) {
+          log.warn(
+              "[dungeon-entry] failed to broadcast dismount clientSession={} peer={} stage={}: {}",
+              clientSession.id(),
+              peer.id(),
+              state.previousStage,
+              failure.getMessage(),
+              failure);
         }
       }
     }
