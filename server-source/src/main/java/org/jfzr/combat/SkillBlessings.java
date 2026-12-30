@@ -55,7 +55,7 @@ public final class SkillBlessings {
 
   public void paid(Database db, Path resources, Session player, SkillCast.Contact contact,
       SkillBlessingBook book, long now, Consumer<Packet> send) {
-    if (player != actor || contact == null || book == null || send == null || current != null) {
+    if (player != actor || contact == null || book == null || send == null) {
       return;
     }
     var entry = book.find(db, resources, contact.skillId());
@@ -69,6 +69,9 @@ public final class SkillBlessings {
     int key = room.reserveBlessingSerial(serial);
     if (key <= 0) {
       return;
+    }
+    if (current != null) {
+      clear();
     }
     var badge = SkillBuffBadge.issue(key, serial, run, entry.rule());
     current = new Effect(serial, start, end, entry.changes(), badge, send);
