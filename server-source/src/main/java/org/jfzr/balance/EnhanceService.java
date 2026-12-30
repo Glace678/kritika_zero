@@ -84,7 +84,8 @@ public final class EnhanceService {
         || tab < 0
         || slot < 0
         || stoneSlot < 0
-        || !MATERIAL.equals(stoneId)) {
+        || stoneId == null
+        || stoneId.isBlank()) {
       throw new IllegalArgumentException("Unsupported local enhancement selection");
     }
 
@@ -92,7 +93,7 @@ public final class EnhanceService {
         var tx = connection.createStatement()) {
       tx.execute("BEGIN IMMEDIATE");
       try {
-        return applyLocked(connection, tx, id, tab, slot, stoneSlot, worn);
+        return applyLocked(connection, tx, id, tab, slot, stoneSlot, stoneId, worn);
       } catch (Exception ex) {
         tx.execute("ROLLBACK");
         if (ex instanceof BusinessRejectionException) {
@@ -104,10 +105,17 @@ public final class EnhanceService {
   }
 
   private Attempt applyLocked(
-      Connection connection, Statement tx, long id, int tab, int slot, int stoneSlot, boolean worn)
+      Connection connection,
+      Statement tx,
+      long id,
+      int tab,
+      int slot,
+      int stoneSlot,
+      String stoneId,
+      boolean worn)
       throws SQLException {
     UpgradeTarget target = readTarget(connection, id, tab, slot, worn);
-    EarnedMaterial material = readMaterial(connection, id, stoneSlot, target.item());
+    EarnedMaterial material = readMaterial(connection, id, stoneSlot, stoneId, target);
     int misses = misses(connection, target.item(), id);
     int fee = SoloEconomy.enhanceFee(target.level(), target.enhancement());
     if (target.gold() < fee) {
@@ -116,7 +124,15 @@ public final class EnhanceService {
 
     EnhancementJournal journal = null;
     if (UnifiedGameLedgerRepository.enabled() && StockIdentity.hasIdentityColumns(connection)) {
-      journal = new EnhancementJournal(connection, id, target.item(), material.item(), material.quantity());
+      journal =
+          new EnhancementJournal(
+              connection,
+              id,
+              target.item(),
+              material.item(),
+              material.itemId(),
+              material.quantity(),
+              java.util.List.of());
       misses = journal.prior(target.enhancement(), misses);
     }
     boolean improved;
@@ -155,9 +171,10 @@ public final class EnhanceService {
         changedQuests);
   }
 
-  private record UpgradeTarget(long item, int enhancement, int level, long gold, String wornSlot) {}
+  private record UpgradeTarget(
+      long item, int enhancement, int level, long gold, String wornSlot, String equipPart) {}
 
-  private record EarnedMaterial(long item, int quantity, int tab) {}
+  private record EarnedMaterial(long item, String itemId, int quantity, int tab) {}
 
   private static UpgradeTarget readTarget(
       Connection connection, long id, int tab, int slot, boolean worn) throws SQLException {
@@ -199,7 +216,7 @@ public final class EnhanceService {
         }
 
         validateEnhanceablePart(part, flag, enhancement);
-        return new UpgradeTarget(item, enhancement, itemLevel, gold, wornSlot);
+        return new UpgradeTarget(item, enhancement, itemLevel, gold, wornSlot, part);
       }
     }
   }
@@ -232,29 +249,47 @@ public final class EnhanceService {
   }
 
   private static EarnedMaterial readMaterial(
-      Connection connection, long id, int stoneSlot, long item) throws SQLException {
+      Connection connection, long id, int stoneSlot, String stoneId, UpgradeTarget target)
+      throws SQLException {
     String expireFilter = expireFilter(connection, "");
-    try (var currentFindCharacterInventory =
+    try (var query =
         connection.prepareStatement(
-            "SELECT id,stack_count,tab FROM character_inventory WHERE character_id=? AND item_id=? AND slot_index=? AND equipped=0"
+            "SELECT id,item_id,stack_count,tab,item_row_id FROM character_inventory"
+                + " WHERE character_id=? AND item_id=? AND slot_index=? AND equipped=0"
                 + expireFilter)) {
-      currentFindCharacterInventory.setLong(1, id);
-      currentFindCharacterInventory.setString(2, MATERIAL);
-      currentFindCharacterInventory.setInt(3, stoneSlot);
-      try (var currentRows = currentFindCharacterInventory.executeQuery()) {
+      query.setLong(1, id);
+      query.setString(2, stoneId);
+      query.setInt(3, stoneSlot);
+      try (var currentRows = query.executeQuery()) {
         if (!currentRows.next()) {
           throw new IllegalArgumentException("No earned material");
         }
-
         long stone = currentRows.getLong(1);
-        int qty = currentRows.getInt(2);
-        int stoneTab = currentRows.getInt(3);
-        if (currentRows.next() || stone == item || qty < 1) {
+        String actualItemId = currentRows.getString(2);
+        int qty = currentRows.getInt(3);
+        int stoneTab = currentRows.getInt(4);
+        long itemRowId = currentRows.getLong(5);
+        if (currentRows.next() || stone == target.item() || qty < 1) {
           throw new IllegalArgumentException("Invalid material");
         }
-        return new EarnedMaterial(stone, qty, stoneTab);
+        if (!isEnhanceStone(
+            connection, itemRowId, actualItemId, target.level(), target.equipPart())) {
+          throw new IllegalArgumentException("Unsupported enhance stone: " + actualItemId);
+        }
+        return new EarnedMaterial(stone, actualItemId, qty, stoneTab);
       }
     }
+  }
+
+  public static boolean isEnhanceStone(
+      Connection conn, long itemRowId, String itemId, int targetItemLevel, String targetEquipPart)
+      throws SQLException {
+    return EnhanceItemCatalog.isEnhanceStone(
+        conn, itemRowId, itemId, targetItemLevel, targetEquipPart);
+  }
+
+  public static boolean isOfficialEnhanceStoneId(String itemId) {
+    return EnhanceItemCatalog.isOfficialEnhanceStoneId(itemId);
   }
 
   private static String expireFilter(Connection connection, String prefix) throws SQLException {
