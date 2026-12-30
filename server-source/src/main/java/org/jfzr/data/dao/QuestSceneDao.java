@@ -13,6 +13,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -26,56 +28,103 @@ public final class QuestSceneDao {
     this.db = inputDb;
   }
 
-  public QuestSceneDao.Scenery scenery(
-      long sceneryId,
-      String sceneryKey,
-      String inputSceneryKey,
-      int sceneryIndex,
-      int inputSceneryIndex) {
-    QuestDao.Snapshot snapshot = new QuestDao(this.db).snapshot(sceneryId);
-    QuestRuntimeDao questRuntimeDao = new QuestRuntimeDao(this.db);
-    Set<String> members = new HashSet<>();
-    for (QuestDao.Active active : snapshot.active()) {
-      if (!"ACCEPTED".equals(active.state())
-          || !questRuntimeDao.allowsDifficulty(active.questId(), inputSceneryIndex)) {
-        continue;
-      }
-      for (QuestDao.Objective objective : active.objectives()) {
-        if ("ID".equals(objective.type()) && objective.remaining() > 0
-            && approved(objective.approvedStages(), sceneryKey)) {
-          members.add(objective.key());
-        }
-      }
-    }
+  private static final String SCENERY = """
+      SELECT p.NpcId,p.TeamId,COALESCE(NULLIF(p.DefaultActionId,''),n.DefaultActionId),
+             p.LocationId,p.Position,p.Direction,n.Scale,CAST(p._ordinal AS INTEGER)
+      FROM PopInfo p JOIN Sector s ON p._parent_table='Sector' AND CAST(p._parent_row_id AS INTEGER)=s.row_id
+      JOIN StageInfo t ON s._parent_table='StageInfo' AND CAST(s._parent_row_id AS INTEGER)=t.row_id
+      JOIN Npc n ON n.Id=p.NpcId
+      WHERE t.Id=? AND s.Id=? AND p.TeamId='MISC' AND n.RaceId='Destructibleobject'
+      """;
+  private static final String SCENERY_ORDER = "t.row_id,s.row_id,p.row_id,n.row_id";
+
+  public Scenery scenery(long character, String stage, String sector, int ordinal, int difficulty) {
+    Set<String> members = sceneryMembers(character, stage, difficulty);
     if (members.isEmpty()) {
       return null;
     }
-
-    String text =
-        "SELECT p.NpcId,p.TeamId,COALESCE(NULLIF(p.DefaultActionId,''),n.DefaultActionId),p.LocationId,p.Position,p.Direction,n.Scale FROM PopInfo p JOIN Sector s ON p._parent_table='Sector' AND CAST(p._parent_row_id AS INTEGER)=s.row_id JOIN StageInfo t ON s._parent_table='StageInfo' AND CAST(s._parent_row_id AS INTEGER)=t.row_id JOIN Npc n ON n.Id=p.NpcId WHERE t.Id=? AND s.Id=? AND CAST(p._ordinal AS INTEGER)=? AND p.TeamId='MISC' AND n.RaceId='Destructibleobject' ORDER BY t.row_id,s.row_id,p.row_id,n.row_id LIMIT 1";
-
-    try (Connection connection = this.db.open();
-        PreparedStatement statement = connection.prepareStatement(text)) {
-      statement.setString(1, sceneryKey);
-      statement.setString(2, inputSceneryKey);
-      statement.setInt(3, sceneryIndex);
+    String sql = SCENERY + " AND CAST(p._ordinal AS INTEGER)=? ORDER BY " + SCENERY_ORDER + " LIMIT 1";
+    try (Connection connection = db.open(); PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setString(1, stage);
+      statement.setString(2, sector);
+      statement.setInt(3, ordinal);
       try (ResultSet rows = statement.executeQuery()) {
-        if (!rows.next() || !members.contains(rows.getString(1))) {
-          return null;
-        }
-        double[] position = vector(rows.getString(5), 2);
-        double[] direction = vector(rows.getString(6), 3);
-        double[] scale = vector(rows.getString(7), 3);
-        return new Scenery(rows.getString(1), rows.getString(2),
-            Objects.requireNonNullElse(rows.getString(3), ""),
-            Objects.requireNonNullElse(rows.getString(4), ""),
-            (float) position[0], (float) position[1],
-            (float) direction[0], (float) direction[1], (float) direction[2],
-            (float) scale[0], (float) scale[1], (float) scale[2]);
+        return rows.next() && members.contains(rows.getString(1)) ? readScenery(rows) : null;
       }
     } catch (Exception failure) {
       throw new IllegalStateException("Read configured quest scenery failed", failure);
     }
+  }
+
+  public Map<Integer, Scenery> sceneryForSector(long character, String stage, String sector,
+      int difficulty, int popCount) {
+    if (popCount <= 0) {
+      return Map.of();
+    }
+    Set<String> members = sceneryMembers(character, stage, difficulty);
+    if (members.isEmpty()) {
+      return Map.of();
+    }
+    String sql = SCENERY + " AND CAST(p._ordinal AS INTEGER)>=0 AND CAST(p._ordinal AS INTEGER)<?"
+        + " ORDER BY CAST(p._ordinal AS INTEGER)," + SCENERY_ORDER;
+    try (Connection connection = db.open(); PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setString(1, stage);
+      statement.setString(2, sector);
+      statement.setInt(3, popCount);
+      try (ResultSet rows = statement.executeQuery()) {
+        return collectSectorScenery(rows, members);
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Read configured quest scenery failed", failure);
+    }
+  }
+
+  private Set<String> sceneryMembers(long character, String stage, int difficulty) {
+    QuestDao.Snapshot snapshot = new QuestDao(db).snapshot(character);
+    QuestRuntimeDao questRuntimeDao = new QuestRuntimeDao(db);
+    Set<String> members = new HashSet<>();
+    for (QuestDao.Active active : snapshot.active()) {
+      if (!"ACCEPTED".equals(active.state()) || !questRuntimeDao.allowsDifficulty(active.questId(), difficulty)) {
+        continue;
+      }
+      for (QuestDao.Objective objective : active.objectives()) {
+        if ("ID".equals(objective.type()) && objective.remaining() > 0
+            && approved(objective.approvedStages(), stage)) {
+          members.add(objective.key());
+        }
+      }
+    }
+    return members;
+  }
+
+  private static Map<Integer, Scenery> collectSectorScenery(ResultSet rows, Set<String> members)
+      throws java.sql.SQLException {
+    var result = new LinkedHashMap<Integer, Scenery>();
+    int previous = -1;
+    while (rows.next()) {
+      int ordinal = rows.getInt(8);
+      if (ordinal == previous) {
+        continue;
+      }
+      // Preserve the old LIMIT 1 for each ordinal even if that first row is not a quest member.
+      previous = ordinal;
+      if (members.contains(rows.getString(1))) {
+        result.put(ordinal, readScenery(rows));
+      }
+    }
+    return java.util.Collections.unmodifiableMap(result);
+  }
+
+  private static Scenery readScenery(ResultSet rows) throws java.sql.SQLException {
+    double[] position = vector(rows.getString(5), 2);
+    double[] direction = vector(rows.getString(6), 3);
+    double[] scale = vector(rows.getString(7), 3);
+    return new Scenery(rows.getString(1), rows.getString(2),
+        Objects.requireNonNullElse(rows.getString(3), ""),
+        Objects.requireNonNullElse(rows.getString(4), ""),
+        (float) position[0], (float) position[1],
+        (float) direction[0], (float) direction[1], (float) direction[2],
+        (float) scale[0], (float) scale[1], (float) scale[2]);
   }
 
   private static double[] vector(String vectorKey, int vectorIndex) {
@@ -151,15 +200,13 @@ public final class QuestSceneDao {
     QuestRuntimeDao questRuntimeDao = new QuestRuntimeDao(this.db);
 
     try (Connection connection = this.db.open()) {
-      List entries;
-
-      List currentEntries = sectorOrder(connection, targetSectorsKey);
+      List<String> currentEntries = sectorOrder(connection, targetSectorsKey);
       if (currentEntries.isEmpty()) {
         return List.of();
       }
 
-      List localEntries = placements(connection, targetSectorsKey);
-      HashSet members = new HashSet();
+      List<Placement> localEntries = placements(connection, targetSectorsKey);
+      Set<String> members = new HashSet<>();
 
       for (QuestDao.Active active : snapshot.active()) {
         QuestRulesDao.Rule rule = questRulesDao.find(active.questId());
@@ -181,9 +228,7 @@ public final class QuestSceneDao {
         }
       }
 
-      entries = currentEntries.stream().filter(members::contains).toList();
-
-      return entries;
+      return currentEntries.stream().filter(members::contains).toList();
     } catch (Exception failure) {
       throw new IllegalStateException("Resolve quest scene targets failed", failure);
     }
@@ -248,7 +293,7 @@ public final class QuestSceneDao {
       Connection connection, String placementsKey) throws Exception {
     String text =
         "WITH sectors AS (SELECT s.row_id,s.Id FROM Sector s JOIN StageInfo t ON s._parent_table='StageInfo' AND CAST(s._parent_row_id AS INTEGER)=t.row_id WHERE t.Id=?) SELECT p.NpcId,s.Id FROM sectors s JOIN PopInfo p ON p._parent_table='Sector' AND CAST(p._parent_row_id AS INTEGER)=s.row_id UNION SELECT p.NpcId,s.Id FROM sectors s JOIN AdditionalNpcPopInfosType t ON t._parent_table='Sector' AND CAST(t._parent_row_id AS INTEGER)=s.row_id JOIN AdditionalNpcPopInfo i ON i._parent_table='AdditionalNpcPopInfosType' AND CAST(i._parent_row_id AS INTEGER)=t.row_id JOIN PopGroupInfo g ON g._parent_table='AdditionalNpcPopInfo' AND CAST(g._parent_row_id AS INTEGER)=i.row_id JOIN PopInfo p ON p._parent_table='PopGroupInfo' AND CAST(p._parent_row_id AS INTEGER)=g.row_id UNION SELECT f.Id,s.Id FROM sectors s JOIN FixedNpc f ON f._parent_table='Sector' AND CAST(f._parent_row_id AS INTEGER)=s.row_id UNION SELECT f.Id,s.Id FROM sectors s JOIN FixedNpcByQuest q ON q._parent_table='Sector' AND CAST(q._parent_row_id AS INTEGER)=s.row_id JOIN FixedNpc f ON f._parent_table='FixedNpcByQuest' AND CAST(f._parent_row_id AS INTEGER)=q.row_id WHERE LOWER(COALESCE(q.Visible,'true'))='true'";
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<Placement>();
 
     try (PreparedStatement statement = connection.prepareStatement(text)) {
       statement.setString(1, placementsKey);
