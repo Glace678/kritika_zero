@@ -21,6 +21,7 @@ import java.util.SplittableRandom;
  * A fixed coefficient of one avoids estimating a coefficient from the reported samples.
  */
 public final class CareerMonteCarlo {
+    public static final int MAX_CAREERS = 1_000_000;
     private static final int CONTROL_ATTEMPT_CAP = 6;
     private static final int CONTROL_SUCCESS_BONUS = 5;
     private static final double RELATIVE_ERROR_LIMIT = 0.0015;
@@ -29,8 +30,19 @@ public final class CareerMonteCarlo {
 
     public record Metric(double reference, double raw, double adjusted, double relativeError, double rawStdError,
                          double adjustedStdError, double combinedVarianceReduction, double antitheticReduction) {
+        public Metric {
+            if (!allFinite(reference, raw, adjusted, relativeError, rawStdError,
+                adjustedStdError, combinedVarianceReduction, antitheticReduction)) {
+                throw new IllegalArgumentException("Metric fields must all be finite");
+            }
+        }
+
         public boolean passes() {
-            return relativeError < RELATIVE_ERROR_LIMIT && combinedVarianceReduction >= REDUCTION_LIMIT;
+            return allFinite(reference, raw, adjusted, relativeError, rawStdError,
+                adjustedStdError, combinedVarianceReduction, antitheticReduction)
+                && relativeError >= 0.0
+                && relativeError < RELATIVE_ERROR_LIMIT
+                && combinedVarianceReduction >= REDUCTION_LIMIT;
         }
     }
 
@@ -108,11 +120,14 @@ public final class CareerMonteCarlo {
 
         BandMetrics result(double expectedStones) {
             EnhancementChain.Moments moments = policy.anchor().moments();
+            double averageInflow = inflow.mean();
+            double averageSink = sink.mean();
+            requirePositiveFinite(averageInflow, "Band average inflow");
             return new BandMetrics(attempts.meanResult(moments.attempts()), gold.meanResult(moments.gold()),
                 attempts.varianceResult(moments.attemptVariance()), gold.varianceResult(moments.goldVariance()),
-                loot.mean(), expectedLootWait(policy), longestLootWait, inflow.mean(), sink.mean(),
-                (inflow.mean() - sink.mean()) / inflow.mean(), balance.mean(), electiveGap.mean(), stoneBalance.mean(),
-                expectedStones, quantileReport());
+                loot.mean(), expectedLootWait(policy), longestLootWait, averageInflow, averageSink,
+                (averageInflow - averageSink) / averageInflow, balance.mean(), electiveGap.mean(),
+                stoneBalance.mean(), expectedStones, quantileReport());
         }
 
         private List<Quantile> quantileReport() {
@@ -177,8 +192,12 @@ public final class CareerMonteCarlo {
     }
 
     public static Report run(CareerInputs inputs, EconomyPlan.Plan plan, int careers, long seed) {
-        if (careers < 4 || careers % 2 != 0) {
-            throw new IllegalArgumentException("An even number of at least four careers is required");
+        if (inputs == null || plan == null || plan.bands().size() != CareerInputs.BRACKETS) {
+            throw new IllegalArgumentException("Valid career inputs and four-band economy plan are required");
+        }
+        if (careers < 4 || careers > MAX_CAREERS || careers % 2 != 0) {
+            throw new IllegalArgumentException(
+                "An even number of careers between 4 and " + MAX_CAREERS + " is required");
         }
         SplittableRandom random = new SplittableRandom(seed);
         List<BandSamples> samples = plan.bands().stream().map(BandSamples::new).toList();
@@ -417,7 +436,7 @@ public final class CareerMonteCarlo {
             mean += cost * pmf[cost];
             second += square(cost) * pmf[cost];
         }
-        return new Control(mean, second - square(mean));
+        return new Control(mean, Math.max(0.0, second - square(mean)));
     }
 
     private static Report summarize(List<BandSamples> samples, int careers, long seed,
@@ -434,8 +453,24 @@ public final class CareerMonteCarlo {
             totalInflow += result.averageInflow();
             totalSink += result.averageSink();
         }
+        requirePositiveFinite(totalInflow, "Total career inflow");
         double net = (totalInflow - totalSink) / totalInflow;
         return new Report(careers, seed, complete, insolvent, naiveComplete, List.copyOf(results),
             totalInflow, totalSink, net, results.getLast().averageStonesRemaining());
+    }
+
+    private static boolean allFinite(double... values) {
+        for (double value : values) {
+            if (!Double.isFinite(value)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void requirePositiveFinite(double value, String label) {
+        if (!Double.isFinite(value) || !(value > 0.0)) {
+            throw new IllegalStateException(label + " must be finite and positive: " + value);
+        }
     }
 }

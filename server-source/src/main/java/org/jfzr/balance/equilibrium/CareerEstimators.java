@@ -11,7 +11,10 @@ import java.util.List;
 import java.util.ArrayList;
 
 final class CareerEstimators {
-  private CareerEstimators() {}
+    private static final double ZERO_REFERENCE_TOLERANCE = 1e-12;
+    private static final double MAX_FINITE_RATIO = 1e12;
+
+    private CareerEstimators() {}
 
     static final class Running {
         private long count;
@@ -19,6 +22,7 @@ final class CareerEstimators {
         private double squared;
 
         void add(double value) {
+            requireFinite(value, "Sample value");
             count++;
             double difference = value - mean;
             mean += difference / count;
@@ -37,7 +41,10 @@ final class CareerEstimators {
         }
 
         double varianceOfMean() {
-            return variance() / count;
+            if (count < 2) {
+                throw new IllegalStateException("At least two samples are required to estimate variance of mean");
+            }
+            return Math.max(0.0, variance() / count);
         }
     }
 
@@ -47,6 +54,8 @@ final class CareerEstimators {
         private double crossProduct;
 
         void add(double xValue, double yValue) {
+            requireFinite(xValue, "Cross-moment x value");
+            requireFinite(yValue, "Cross-moment y value");
             double delta = xValue - x.mean;
             x.add(xValue);
             y.add(yValue);
@@ -54,6 +63,10 @@ final class CareerEstimators {
         }
 
         double influenceVariance(double center) {
+            requireFinite(center, "Influence variance center");
+            if (x.count < 2) {
+                throw new IllegalStateException("At least two samples are required to estimate influence variance");
+            }
             double slope = -2.0 * (x.mean - center);
             double covariance = crossProduct / (x.count - 1);
             double influence = y.variance() + slope * slope * x.variance() + 2.0 * slope * covariance;
@@ -62,6 +75,10 @@ final class CareerEstimators {
     }
 
     record Control(double clippedMean, double clippedVariance) {
+        Control {
+            requireFinite(clippedMean, "Control clipped mean");
+            requireNonNegativeFinite(clippedVariance, "Control clipped variance");
+        }
     }
 
     static final class Estimator {
@@ -78,6 +95,10 @@ final class CareerEstimators {
         }
 
         void addPair(double first, double second, double firstClip, double secondClip) {
+            requireFinite(first, "First paired sample");
+            requireFinite(second, "Second paired sample");
+            requireFinite(firstClip, "First clipped sample");
+            requireFinite(secondClip, "Second clipped sample");
             double center = control.clippedMean();
             double firstCentered = square(first - center);
             double secondCentered = square(second - center);
@@ -93,6 +114,7 @@ final class CareerEstimators {
         }
 
         void addIndependent(double value) {
+            requireFinite(value, "Independent sample");
             raw.add(value);
             rawCenteredSquare.add(value, square(value - control.clippedMean()));
         }
@@ -105,9 +127,11 @@ final class CareerEstimators {
         Metric varianceResult(double reference) {
             // Correct the plug-in variance for Monte Carlo error in its estimated first moment.
             double center = control.clippedMean();
-            double rawVariance = rawCenteredSquare.y.mean - square(raw.mean - center) + raw.varianceOfMean();
-            double adjustedVariance = adjustedPairCenteredSquare.y.mean - square(adjustedPair.mean - center)
-                + adjustedPair.varianceOfMean();
+            double rawVariance = Math.max(0.0,
+                rawCenteredSquare.y.mean - square(raw.mean - center) + raw.varianceOfMean());
+            double adjustedVariance = Math.max(0.0,
+                adjustedPairCenteredSquare.y.mean - square(adjustedPair.mean - center)
+                    + adjustedPair.varianceOfMean());
             double rawError = rawCenteredSquare.influenceVariance(center);
             double pairError = rawPairCenteredSquare.influenceVariance(center);
             double adjustedError = adjustedPairCenteredSquare.influenceVariance(center);
@@ -127,6 +151,8 @@ final class CareerEstimators {
         private int independentObservations;
 
         HistogramControl(String units, double[] reference, double[] surrogatePmf) {
+            requireFiniteArray(reference, "Reference PMF");
+            requireFiniteArray(surrogatePmf, "Surrogate PMF");
             this.units = units;
             this.reference = reference;
             actual = new int[reference.length];
@@ -136,12 +162,15 @@ final class CareerEstimators {
         }
 
         void add(int observed, int approximation) {
+            requireIndex(observed, actual.length, "Observed histogram bucket");
+            requireIndex(approximation, surrogate.length, "Surrogate histogram bucket");
             actual[observed]++;
             surrogate[approximation]++;
             observations++;
         }
 
         void addIndependent(int observed) {
+            requireIndex(observed, independent.length, "Independent histogram bucket");
             independent[observed]++;
             independentObservations++;
         }
@@ -154,13 +183,19 @@ final class CareerEstimators {
                 int truth = EnhancementChain.quantile(reference, rank);
                 int estimated = invert(estimate, rank);
                 int empirical = invert(naive, rank);
-                double error = Math.abs(estimated - truth) / (double) truth;
+                double error = relativeError(truth, estimated);
                 quantiles.add(new Quantile(units, rank, truth, empirical, estimated, estimate[truth], error));
             }
             return quantiles;
         }
 
         private double[] cumulative(boolean corrected) {
+            if (corrected && observations == 0) {
+                throw new IllegalStateException("At least one paired observation is required for corrected CDF");
+            }
+            if (!corrected && independentObservations == 0) {
+                throw new IllegalStateException("At least one independent observation is required for empirical CDF");
+            }
             double[] cdf = new double[actual.length];
             int empiricalCount = 0;
             int proxyCount = 0;
@@ -192,10 +227,73 @@ final class CareerEstimators {
 
     private static Metric metric(double reference, double raw, double adjusted, double rawVariance,
                                  double adjustedVariance, double pairVariance) {
-        double combinedReduction = rawVariance / Math.max(Double.MIN_NORMAL, adjustedVariance);
-        double pairedReduction = rawVariance / Math.max(Double.MIN_NORMAL, pairVariance);
-        return new Metric(reference, raw, adjusted, Math.abs(adjusted - reference) / reference,
+        requireFinite(reference, "Metric reference");
+        requireFinite(raw, "Metric raw estimate");
+        requireFinite(adjusted, "Metric adjusted estimate");
+        requireNonNegativeFinite(rawVariance, "Metric raw variance");
+        requireNonNegativeFinite(adjustedVariance, "Metric adjusted variance");
+        requireNonNegativeFinite(pairVariance, "Metric pair variance");
+        double combinedReduction = varianceReduction(rawVariance, adjustedVariance);
+        double pairedReduction = varianceReduction(rawVariance, pairVariance);
+        double error = relativeError(reference, adjusted);
+        return new Metric(reference, raw, adjusted, error,
             Math.sqrt(rawVariance), Math.sqrt(adjustedVariance), combinedReduction, pairedReduction);
+    }
+
+    private static double relativeError(double reference, double estimate) {
+        double diff = Math.abs(estimate - reference);
+        if (reference == 0.0) {
+            if (diff <= ZERO_REFERENCE_TOLERANCE) {
+                return 0.0;
+            }
+            return Math.min(MAX_FINITE_RATIO, diff / ZERO_REFERENCE_TOLERANCE);
+        }
+        double ratio = diff / Math.abs(reference);
+        if (!Double.isFinite(ratio)) {
+            return MAX_FINITE_RATIO;
+        }
+        return ratio;
+    }
+
+    private static double varianceReduction(double rawVariance, double reducedVariance) {
+        if (rawVariance == 0.0 && reducedVariance == 0.0) {
+            return 1.0;
+        }
+        if (reducedVariance == 0.0) {
+            return MAX_FINITE_RATIO;
+        }
+        double ratio = rawVariance / reducedVariance;
+        if (!Double.isFinite(ratio)) {
+            return MAX_FINITE_RATIO;
+        }
+        return Math.min(MAX_FINITE_RATIO, ratio);
+    }
+
+    private static void requireFinite(double value, String label) {
+        if (!Double.isFinite(value)) {
+            throw new IllegalArgumentException(label + " must be finite: " + value);
+        }
+    }
+
+    private static void requireNonNegativeFinite(double value, String label) {
+        if (!Double.isFinite(value) || value < 0.0) {
+            throw new IllegalArgumentException(label + " must be finite and non-negative: " + value);
+        }
+    }
+
+    private static void requireFiniteArray(double[] values, String label) {
+        if (values == null || values.length == 0) {
+            throw new IllegalArgumentException(label + " must be non-empty");
+        }
+        for (double value : values) {
+            requireFinite(value, label + " entry");
+        }
+    }
+
+    private static void requireIndex(int index, int length, String label) {
+        if (index < 0 || index >= length) {
+            throw new IllegalArgumentException(label + " out of range: " + index);
+        }
     }
 
     static double square(double value) {
