@@ -12,6 +12,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.OptionalLong;
 import org.jfzr.session.Session;
 
 public record CommunityIdentity(int characterId, long accountId, String login, String name, int level) {
@@ -57,6 +58,21 @@ public record CommunityIdentity(int characterId, long accountId, String login, S
         long oid = rows.getLong(1);
         require(oid > 0 && !rows.next(), "ambiguous account");
         return oid;
+      }
+    }
+  }
+
+  static OptionalLong findAccountAnyStatus(Connection connection, String login) throws SQLException {
+    try (PreparedStatement statement = connection.prepareStatement(
+        "SELECT id FROM account WHERE login=?")) {
+      statement.setString(1, login);
+      try (ResultSet rows = statement.executeQuery()) {
+        if (!rows.next()) {
+          return OptionalLong.empty();
+        }
+        long oid = rows.getLong(1);
+        require(oid > 0 && !rows.next(), "ambiguous account");
+        return OptionalLong.of(oid);
       }
     }
   }

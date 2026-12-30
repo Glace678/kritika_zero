@@ -16,6 +16,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.OptionalLong;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.Packet;
@@ -83,13 +84,13 @@ public final class FriendRequests {
       }
     }
     body.done();
+    if (opcode == OP_CANCEL_BEST_FRIEND) {
+      cancelBestFriend(target);
+      return;
+    }
     long accountId = accountFields(target);
     require(claimed == 0 || claimed == accountId, "account identity mismatch");
     if (opcode == OP_SEARCH_ACCOUNT) {
-      return;
-    }
-    if (opcode == OP_CANCEL_BEST_FRIEND) {
-      ledger.removeBestFriend(target, accountId);
       return;
     }
     if (opcode == OP_RESP_ADD_BEST_FRIEND) {
@@ -103,6 +104,18 @@ public final class FriendRequests {
       ledger.requireInvitationsAllowed(accountId, 0);
     }
     ledger.save(target, BEST);
+  }
+
+  private void cancelBestFriend(String target) throws SQLException {
+    OptionalLong targetAccountId = CommunityIdentity.findAccountAnyStatus(connection, target);
+    if (targetAccountId.isPresent()) {
+      require(targetAccountId.getAsLong() != actor.accountId(), "self relationship");
+    }
+    fields.put("TargetAccountId", target);
+    fields.put("TargetOidAccount", targetAccountId.orElse(0L));
+    fields.put("RequesterAccountId", actor.login());
+    fields.put("RequesterOidAccount", actor.accountId());
+    ledger.removeBestFriendAnyStatus(target, targetAccountId);
   }
 
   private long accountFields(String target) throws SQLException {
@@ -165,6 +178,10 @@ public final class FriendRequests {
       require(actor.name().equals(body.id()), "not the requesting character");
     }
     body.done();
+    if (opcode == OP_DELETE_FRIEND || opcode == OP_CANCEL_ADD_FRIEND || opcode == OP_DELETE_BLOCKING) {
+      cleanupPlayerRelation(opcode, name);
+      return;
+    }
     CommunityIdentity target = CommunityIdentity.player(connection, name);
     require(target.accountId() != actor.accountId(), "self relationship");
     fields.put("TargetPlayerId", target.name());
@@ -174,6 +191,19 @@ public final class FriendRequests {
     fields.put("OidPlayer", target.characterId());
     fields.put("OidAccount", target.accountId());
     applyPlayer(opcode, response, target);
+  }
+
+  private void cleanupPlayerRelation(int opcode, String name) throws SQLException {
+    require(!actor.name().equals(name), "self relationship");
+    fields.put("TargetPlayerId", name);
+    fields.put("RequesterPlayerId", actor.name());
+    fields.put("CharacterName", name);
+    switch (opcode) {
+      case OP_DELETE_FRIEND -> ledger.removeFriendByName(name);
+      case OP_CANCEL_ADD_FRIEND -> ledger.cancelPendingFriendByName(name);
+      case OP_DELETE_BLOCKING -> ledger.remove(name, BLOCKED);
+      default -> throw new BusinessRejectionException("unrecognised friend operation");
+    }
   }
 
   private void applyPlayer(int opcode, int response, CommunityIdentity target) throws SQLException {
@@ -197,9 +227,6 @@ public final class FriendRequests {
         ledger.clearFriendlyRelationsOnBlock(target);
         ledger.breakPendingMentorApplications(target.accountId());
       }
-      case OP_DELETE_FRIEND -> ledger.removeFriend(target);
-      case OP_CANCEL_ADD_FRIEND -> ledger.cancelPendingFriend(target);
-      case OP_DELETE_BLOCKING -> ledger.remove(name, BLOCKED);
       case OP_CHANGE_MEMO -> ledger.memo(name, FRIEND, (String) fields.get("Memo"));
       case OP_CHANGE_BLOCKING ->
           fields.put("OidFriend_Block", ledger.memo(name, BLOCKED, (String) fields.get("Memo")));

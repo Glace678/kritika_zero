@@ -13,6 +13,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.OptionalLong;
 
 public final class FriendLedger {
   static final String BEST = "BEST_FRIEND";
@@ -177,7 +178,7 @@ public final class FriendLedger {
     String sql = best
         ? """
             SELECT COUNT(*) FROM p12_friend_relation rel
-            JOIN game_character ch ON ch.id=rel.character_id AND ch.delete_at IS NULL
+            JOIN game_character ch ON ch.id=rel.character_id
             WHERE ch.account_id=? AND rel.relation_type=?
             """
         : """
@@ -203,20 +204,45 @@ public final class FriendLedger {
     change(sql, actor.characterId(), name, kind);
   }
 
-  void removeFriend(CommunityIdentity target) throws SQLException {
-    remove(target.name(), FRIEND);
-    removeCharacterRelationIfPresent(target.characterId(), actor.name(), FRIEND);
+  void removeFriendByName(String targetName) throws SQLException {
+    remove(targetName, FRIEND);
+    String sql = """
+        DELETE FROM p12_friend_relation
+        WHERE target_name=? AND relation_type='FRIEND'
+          AND character_id IN (SELECT id FROM game_character WHERE name=? AND account_id!=?)
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setString(1, actor.name());
+      statement.setString(2, targetName);
+      statement.setLong(3, actor.accountId());
+      statement.executeUpdate();
+    }
   }
 
-  void cancelPendingFriend(CommunityIdentity target) throws SQLException {
-    require(!hasPeerRelation(FRIEND, target.accountId(), target.characterId()),
-        "relationship already established");
-    remove(target.name(), FRIEND);
+  void cancelPendingFriendByName(String targetName) throws SQLException {
+    String sql = """
+        SELECT 1 FROM p12_friend_relation peer
+        JOIN game_character ch ON ch.id=peer.character_id
+        WHERE peer.target_name=? AND peer.relation_type='FRIEND'
+          AND ch.name=? AND ch.account_id!=?
+        LIMIT 1
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setString(1, actor.name());
+      statement.setString(2, targetName);
+      statement.setLong(3, actor.accountId());
+      try (ResultSet rows = statement.executeQuery()) {
+        require(!rows.next(), "relationship already established");
+      }
+    }
+    remove(targetName, FRIEND);
   }
 
-  void removeBestFriend(String targetLogin, long targetAccountId) throws SQLException {
+  void removeBestFriendAnyStatus(String targetLogin, OptionalLong targetAccountId) throws SQLException {
     remove(targetLogin, BEST);
-    removeAccountRelations(targetAccountId, actor.login(), BEST);
+    if (targetAccountId.isPresent()) {
+      removeAccountRelations(targetAccountId.getAsLong(), actor.login(), BEST);
+    }
   }
 
   void clearFriendlyRelationsOnBlock(CommunityIdentity target) throws SQLException {
@@ -322,7 +348,7 @@ public final class FriendLedger {
         WHERE target_name=? AND relation_type=?
           AND character_id IN (
             SELECT ch.id FROM game_character ch
-            WHERE ch.account_id=? AND ch.delete_at IS NULL
+            WHERE ch.account_id=?
           )
         """;
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
