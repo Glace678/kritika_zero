@@ -307,7 +307,7 @@ final class Phase9Expansion {
             localConnection -> Phase9WirePetGarden.explore(this, localConnection, request));
       case 0x3356:
         if (request.oid(0) > 0) {
-          Phase9MarketActivities.buyDirect(game, request.oid(0), request.i(1), UUID.randomUUID());
+          Phase9MarketActivities.buyOnline(game, request.oid(0), request.i(1));
           return request.i(1);
         }
         break;
