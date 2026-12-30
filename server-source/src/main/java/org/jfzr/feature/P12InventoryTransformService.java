@@ -38,6 +38,7 @@ public final class P12InventoryTransformService {
   public static final int OP_MAKE_JEWEL_SOCKET = 0x0459;
   public static final int OP_RESTORE_PET_SHAPE = 0x0EC0;
   public static final int OP_STAR_ENGRAVE_PIECE = 0x1BF1;
+  public static final int OP_CHANGE_PET_SHAPE = 0x27CF;
   public static final int OP_UPGRADE_JEWEL_SOCKET = 0x8CA4;
   public static final int OP_REFORGE_DICE = 0xC844;
   public static final int OP_UPGRADE_JEWEL_ITEM = 0xCC18;
@@ -265,15 +266,22 @@ public final class P12InventoryTransformService {
       return;
     }
     if (opcode == OP_EVOLVE_PET) {
-      int stage = stateDao.incrementProgressionLevel(characterId, "pet_evolve_stage", "EVOLVED", 1);
-      overrides.put("EvolveType", stage);
-      overrides.put("RdbSerial", (long) characterId * 1000L + stage);
+      P12PetTransformBridge.handleEvolvePet(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_TRANSFER_PET_TALENT) {
-      overrides.put("InvenTab", 0);
-      overrides.put("SlotIndex", 0);
-      stateDao.incrementProgressionLevel(characterId, "pet_talent_transfers", "TRANSFERRED", 1);
+      P12PetTransformBridge.handleTransferPetTalent(
+          stateDao, characterId, clientSession, packet, overrides);
+      return;
+    }
+    if (opcode == OP_RESTORE_PET_SHAPE) {
+      P12PetTransformBridge.handleRestorePetShape(
+          stateDao, characterId, clientSession, packet, overrides);
+      return;
+    }
+    if (opcode == OP_CHANGE_PET_SHAPE) {
+      P12PetTransformBridge.handleChangePetShape(
+          stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     String key = "item_transform_" + Integer.toHexString(opcode);
@@ -446,8 +454,8 @@ public final class P12InventoryTransformService {
       return true;
     }
     if (opcode == OP_CHANGE_PET_STAT_PCT) {
-      overrides.put("NewPercentage", 100);
-      stateDao.upsertProgressionState(characterId, "pet_stat_percentage", "UPDATED", 100);
+      P12PetTransformBridge.handleChangePetStatPct(
+          stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_SEND_PARCEL_BOX || opcode == OP_SUMMON_NPC_PREPARE || opcode == OP_EXP_SUPPORT_ITEM) {
