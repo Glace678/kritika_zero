@@ -140,12 +140,14 @@ public final class LiveGmAndBanRegression {
         verifyKickMuteAndRollbackGuards(db, adminClient, base, aCookie, csrf);
         verifyRoleHierarchyReservedIpAndUnbanGuards(db, sessions, adminClient, base, aCookie, csrf);
         verifyGmRoleGrantAuditActive(db);
+        verifyGmRoleCaseNormalizationAndRevocation(db, sessions, base);
         verifyHealthAndAudit(db, adminClient, base, aCookie);
         verifyConsoleSessionAudit(db, adminClient, base, aCookie, csrf);
         verifySecurityDenialAndViewAudit(db, base);
       }
       verifyMutePersistenceAcrossRestart(db, sessions);
       verifyGmRoleGrantAuditOfflineAndRestart(db, sessions);
+      verifyLegacyGmRolesMigrationAndUniqueIndex(dir);
       verifyAdminBindHostIpRejection(dir);
       verifyFairPlayThresholdSnapshotAndConcurrency(dir, sessions);
       verifyAuditBeforeSideEffectsOnClosedEngine(db, sessions);
@@ -2180,6 +2182,212 @@ public final class LiveGmAndBanRegression {
       ok(
           AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log") == auditsBefore,
           "rejected grantGmRole did not write p9_admin_audit_log");
+    }
+  }
+
+  private static void verifyGmRoleCaseNormalizationAndRevocation(
+      Database db, SessionManager sessions, String base) throws Exception {
+    Class<?> guardsClass = Class.forName("org.jfzr.admin.GmEnforcementGuards");
+    var isProtectedMethod =
+        guardsClass.getDeclaredMethod("isProtectedAccount", java.sql.Connection.class, String.class);
+    isProtectedMethod.setAccessible(true);
+
+    LiveGmOperator.grantGmRole(db, "SuperAlice", "SUPER_ADMIN", "admin");
+    var aliceChannel = new EmbeddedChannel();
+    var aliceSession = new Session(sessions.nextId(), aliceChannel, Stage.GAME);
+    aliceSession.account("SuperAlice");
+    aliceSession.characterId(9101);
+    sessions.add(aliceSession);
+    try {
+      var statusBefore = LiveGmOperator.dispatchInGameGmCommand(aliceSession, "/gm status");
+      ok(
+          Boolean.TRUE.equals(statusBefore.get("ok")),
+          "SuperAlice granted SUPER_ADMIN can run /gm status");
+      try (var conn = db.open()) {
+        ok(
+            Boolean.TRUE.equals(isProtectedMethod.invoke(null, conn, "SuperAlice")),
+            "SuperAlice is protected while SUPER_ADMIN");
+        ok(
+            Boolean.TRUE.equals(isProtectedMethod.invoke(null, conn, "superalice")),
+            "superalice is protected while SUPER_ADMIN");
+      }
+
+      // Demote using different casing
+      LiveGmOperator.grantGmRole(db, "superalice", "VIEWER", "admin");
+      try (var conn = db.open()) {
+        var roleRows =
+            AdminSupport.rows(
+                conn,
+                "SELECT account, role FROM p9_gm_roles WHERE LOWER(account)='superalice'");
+        ok(roleRows.size() == 1, "p9_gm_roles has exactly 1 row for superalice after demotion");
+        ok(
+            "superalice".equals(roleRows.get(0).get("account"))
+                && "VIEWER".equals(roleRows.get(0).get("role")),
+            "p9_gm_roles stores normalized lowercase account with VIEWER role");
+        ok(
+            Boolean.FALSE.equals(isProtectedMethod.invoke(null, conn, "SuperAlice")),
+            "SuperAlice no longer protected after lowercase demotion");
+        ok(
+            Boolean.FALSE.equals(isProtectedMethod.invoke(null, conn, "superalice")),
+            "superalice no longer protected after lowercase demotion");
+        var auditRows =
+            AdminSupport.rows(
+                conn,
+                "SELECT before_json, after_json FROM p9_admin_audit_log "
+                    + "WHERE action='grant_gm_role' AND target='account:superalice' ORDER BY id");
+        ok(auditRows.size() == 2, "case-normalized grant and demotion wrote 2 audit rows");
+        ok(
+            String.valueOf(auditRows.get(1).get("before_json")).contains("\"role\":\"SUPER_ADMIN\"")
+                && String.valueOf(auditRows.get(1).get("after_json")).contains("\"role\":\"VIEWER\""),
+            "demotion audit accurately records SUPER_ADMIN -> VIEWER");
+        ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after case-normalized demotion");
+      }
+
+      var statusAfter = LiveGmOperator.dispatchInGameGmCommand(aliceSession, "/gm status");
+      ok(
+          Boolean.FALSE.equals(statusAfter.get("ok"))
+              && "access_denied".equals(statusAfter.get("error")),
+          "demoted SuperAlice denied on /gm status");
+
+      var opClient = HttpClient.newHttpClient();
+      var opLogin =
+          post(
+              opClient,
+              base + "/api/login",
+              null,
+              null,
+              form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+      ok(opLogin.statusCode() == 200, "operator login 200 for demoted SuperAlice enforcement");
+      String opCookie = extractCookie(opLogin);
+      String opCsrf = extractJsonString(opLogin.body(), "csrf");
+
+      var kickRes =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form("action", "kick", "target_type", "ACCOUNT", "target_value", "SuperAlice"));
+      ok(
+          kickRes.statusCode() == 200 && kickRes.body().contains("\"ok\":true"),
+          "GM_OPERATOR can kick demoted SuperAlice got=" + kickRes.statusCode());
+      ok(aliceSession.isRevoked(), "demoted SuperAlice session revoked by GM_OPERATOR kick");
+
+      var banRes =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form(
+                  "action",
+                  "ban",
+                  "target_type",
+                  "ACCOUNT",
+                  "target_value",
+                  "SuperAlice",
+                  "duration",
+                  "600",
+                  "reason",
+                  "post_demotion_enforcement"));
+      ok(
+          banRes.statusCode() == 200 && banRes.body().contains("\"ok\":true"),
+          "GM_OPERATOR can ban demoted SuperAlice got=" + banRes.statusCode());
+      ok(FairPlayBanStore.isBanned(db, "SuperAlice", 9101L, ""), "demoted SuperAlice is banned");
+    } finally {
+      sessions.remove(aliceSession);
+      aliceChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyLegacyGmRolesMigrationAndUniqueIndex(Path dir) throws Exception {
+    Class<?> dataOpsClass = Class.forName("org.jfzr.admin.GmDataOperations");
+    var ensureSchemaMethod =
+        dataOpsClass.getDeclaredMethod("ensureSchema", java.sql.Connection.class);
+    ensureSchemaMethod.setAccessible(true);
+
+    Path legacyDbPath = dir.resolve("legacy-gm-roles.db");
+    try (Database legacyDb = new Database(legacyDbPath.toString());
+        var conn = legacyDb.open()) {
+      AdminSupport.update(
+          conn,
+          "CREATE TABLE p9_gm_roles("
+              + "account TEXT PRIMARY KEY, "
+              + "role TEXT NOT NULL CHECK(role IN ('SUPER_ADMIN','GM_OPERATOR','VIEWER')), "
+              + "granted_at INTEGER NOT NULL, granted_by TEXT NOT NULL)");
+      // Equal timestamp: revocation safety keeps lowest privilege (VIEWER)
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) "
+              + "VALUES('SuperAlice','SUPER_ADMIN',1000,'admin')");
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) "
+              + "VALUES('superalice','VIEWER',1000,'admin')");
+      // Newer timestamp wins regardless of casing
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) "
+              + "VALUES('MixedBob','SUPER_ADMIN',1000,'admin')");
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) "
+              + "VALUES('MIXEDBOB','GM_OPERATOR',2000,'admin')");
+      // Single non-lowercase row normalized to lowercase
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) "
+              + "VALUES('OnlyUpper','GM_OPERATOR',1500,'admin')");
+
+      ensureSchemaMethod.invoke(null, conn);
+
+      var aliceRows =
+          AdminSupport.rows(
+              conn, "SELECT account, role FROM p9_gm_roles WHERE LOWER(account)='superalice'");
+      ok(
+          aliceRows.size() == 1
+              && "superalice".equals(aliceRows.get(0).get("account"))
+              && "VIEWER".equals(aliceRows.get(0).get("role")),
+          "legacy duplicate superalice collapsed to single lowercase VIEWER row");
+
+      var bobRows =
+          AdminSupport.rows(
+              conn,
+              "SELECT account, role, granted_at FROM p9_gm_roles WHERE LOWER(account)='mixedbob'");
+      ok(
+          bobRows.size() == 1
+              && "mixedbob".equals(bobRows.get(0).get("account"))
+              && "GM_OPERATOR".equals(bobRows.get(0).get("role"))
+              && ((Number) bobRows.get(0).get("granted_at")).longValue() == 2000L,
+          "legacy duplicate mixedbob collapsed to latest timestamp lowercase row");
+
+      var upperRows =
+          AdminSupport.rows(
+              conn, "SELECT account, role FROM p9_gm_roles WHERE LOWER(account)='onlyupper'");
+      ok(
+          upperRows.size() == 1
+              && "onlyupper".equals(upperRows.get(0).get("account"))
+              && "GM_OPERATOR".equals(upperRows.get(0).get("role")),
+          "legacy single mixed-case row normalized to lowercase");
+
+      ok(
+          AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM sqlite_master WHERE type='index' "
+                      + "AND name='idx_p9_gm_roles_account_lower'")
+              == 1,
+          "unique expression index idx_p9_gm_roles_account_lower created");
+
+      boolean uniqueEnforced = false;
+      try {
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) "
+                + "VALUES('SUPERALICE','SUPER_ADMIN',3000,'raw')");
+      } catch (java.sql.SQLException expected) {
+        uniqueEnforced = true;
+      }
+      ok(uniqueEnforced, "unique expression index rejects raw mixed-case duplicate insert");
     }
   }
 
