@@ -836,7 +836,9 @@ public final class PhaseCCombatAiRegression {
     }
   }
 
+  @SuppressWarnings("deprecation")
   private static void verifyLiveConditionalS2cEncoding() {
+    // 22 字节私服自定义 0xCC65 HitInfoEntry 测试边界（严禁直接向原版 109 字节客户端下发）
     Packet hitPkt = P12CombatReports.encodeProjectileHitPacket(
         new P12ConditionalS2cCodec.ProjectileHitData(
             List.of(new P12ConditionalS2cCodec.HitInfoEntry(9001, 700, 1234L, true, false, 1))));
@@ -846,9 +848,23 @@ public final class PhaseCCombatAiRegression {
     check(hitDec.hits().size() == 1 && hitDec.hits().get(0).damage() == 1234L, "0xCC65 round-trip");
 
     P12ItemWireHelper.ItemData dropItem = P12ItemWireHelper.ItemData.empty();
-    Packet dropPkt = P12CombatReports.encodeDropItemPacket(333, 700, dropItem, 2);
+    Packet dropPkt =
+        P12CombatReports.encodeDropItemPacket(
+            333, 700, dropItem, 2, 120.5F, 0.0F, -45.25F, 0.0F, 0.0F, 1.0F);
     check(dropPkt.opcode() == P12ConditionalS2cCodec.OP_DROP_ITEM, "0x927A opcode");
-    check(P12ConditionalS2cCodec.decodeDropItem(dropPkt.body()).ownerSerial() == 700, "0x927A round-trip");
+    P12ConditionalS2cCodec.DropItemData dropDec =
+        P12ConditionalS2cCodec.decodeDropItem(dropPkt.body());
+    check(dropDec.actor().actorId().isEmpty(), "0x927A actorId empty matching GroundLootCodec");
+    check(dropDec.actor().posX() == 120.5F, "0x927A posX preserved");
+    check(dropDec.actor().posY() == 0.0F, "0x927A posY preserved");
+    check(dropDec.actor().posZ() == -45.25F, "0x927A posZ preserved");
+    check(
+        dropDec.actor().dirX() == 0.0F
+            && dropDec.actor().dirY() == 0.0F
+            && dropDec.actor().dirZ() == 1.0F,
+        "0x927A direction preserved");
+    check(dropDec.ownerSerial() == 700, "0x927A round-trip ownerSerial");
+    check(dropDec.dropNpcRankType() == 2 && dropDec.itemExists(), "0x927A rank and itemExists");
 
     Packet viaWire = P12BinaryWireCodec.encodeConditionalS2c(
         P12ConditionalS2cCodec.OP_PROJECTILE_HIT,
