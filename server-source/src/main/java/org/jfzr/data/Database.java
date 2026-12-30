@@ -421,19 +421,18 @@ public final class Database implements AutoCloseable {
       throw new IllegalStateException("\u8bfb\u53d6 schema.sql \u5931\u8d25", currentFailure);
     }
 
-    try (Connection connection = open()) {
-      connection.setAutoCommit(false);
-      try {
-        installSchema(connection, text);
-        connection.commit();
-      } catch (SQLException | RuntimeException failure) {
-        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+    applySchemaSql(text);
+    log.info("schema \u5df2\u5e94\u7528");
+  }
+
+  void applySchemaSql(String text) {
+    try (Connection connection = open();
+        org.jfzr.feature.WriteTxn txn = new org.jfzr.feature.WriteTxn(connection)) {
+      installSchema(connection, text);
+      txn.commit();
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("\u5e94\u7528 schema \u5931\u8d25", sqlFailure);
     }
-    log.info("schema \u5df2\u5e94\u7528");
   }
 
   private static void installSchema(Connection connection, String text) throws SQLException {
