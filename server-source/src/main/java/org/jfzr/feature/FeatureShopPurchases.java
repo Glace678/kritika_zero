@@ -7,6 +7,8 @@
 package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 import org.jfzr.data.dao.InventoryCapacityDao;
@@ -180,50 +182,115 @@ final class FeatureShopPurchases {
   }
 
   void onExpandInventory(Session clientSession, Packet packet) {
-    if (clientSession.characterId() > 0 && packet.bodyLength() == 3) {
-      InventoryCapacityDao.Purchase currentPurchase;
-      String requestKey = resolveExpandRequestKey(clientSession, packet.body());
-      try {
-        currentPurchase =
-            new InventoryCapacityDao(this.ctx.database())
-                .purchase(
-                    (long) clientSession.characterId(),
-                    handler.resolveAccountId(clientSession),
-                    requestKey);
-      } catch (RuntimeException runtimeException) {
-        log.warn(
-            "[inventory-expand] purchase failed char={}: {}",
-            clientSession.characterId(),
-            runtimeException.getMessage());
+    if (clientSession.characterId() <= 0 || packet.bodyLength() != 3) {
+      this.sendPurchaseResult(clientSession, 9, 0, false);
+      return;
+    }
+    long characterId = clientSession.characterId();
+    long accountId = handler.resolveAccountId(clientSession);
+    String requestKey = resolveExpandRequestKey(clientSession, packet.body());
+    InventoryCapacityDao.Purchase currentPurchase;
+    try {
+      if (!isExpandVipAllowed(characterId, accountId, requestKey)) {
+        log.info(
+            "[inventory-expand] vip guard rejected char={} account={}",
+            characterId,
+            accountId);
         this.sendPurchaseResult(clientSession, 9, 0, false);
         return;
       }
-
-      String currentCode = currentPurchase.code();
-
-      byte flag =
-          switch (currentCode) {
-            case "OK" -> 0;
-            case "MAXIMUM" -> 5;
-            case "NO_CASH" -> 7;
-            default -> 9;
-          };
-      if (currentPurchase.ok()) {
-        InventoryCapacitySync.publish(this.ctx, clientSession);
-        catalog.onRequestCashInfo(clientSession);
-      }
-
-      this.sendPurchaseResult(clientSession, flag, currentPurchase.productType(), false);
-      log.info(
-          "[inventory-expand] char={} code={} slots={} cash={}",
-          new Object[] {
-            clientSession.characterId(),
-            currentPurchase.code(),
-            currentPurchase.state().slots(),
-            currentPurchase.cash()
-          });
-    } else {
+      currentPurchase =
+          new InventoryCapacityDao(this.ctx.database())
+              .purchase(characterId, accountId, requestKey);
+    } catch (RuntimeException runtimeException) {
+      log.warn(
+          "[inventory-expand] purchase failed char={}: {}",
+          characterId,
+          runtimeException.getMessage());
       this.sendPurchaseResult(clientSession, 9, 0, false);
+      return;
+    }
+
+    String currentCode = currentPurchase.code();
+    byte flag =
+        switch (currentCode) {
+          case "OK" -> 0;
+          case "MAXIMUM" -> 5;
+          case "NO_CASH" -> 7;
+          default -> 9;
+        };
+    if (currentPurchase.ok()) {
+      InventoryCapacitySync.publish(this.ctx, clientSession);
+      catalog.onRequestCashInfo(clientSession);
+    }
+
+    this.sendPurchaseResult(clientSession, flag, currentPurchase.productType(), false);
+    log.info(
+        "[inventory-expand] char={} code={} slots={} cash={}",
+        new Object[] {
+          characterId,
+          currentPurchase.code(),
+          currentPurchase.state().slots(),
+          currentPurchase.cash()
+        });
+  }
+
+  private boolean isExpandVipAllowed(long characterId, long accountId, String requestKey) {
+    try (Connection connection = this.ctx.database().open()) {
+      if (hasRecordedExpandRequest(connection, characterId, requestKey)) {
+        return true;
+      }
+      if (!hasDirectProductColumn(connection, "is_buyable_vip")) {
+        return true;
+      }
+      InventoryCapacityDao.State state = InventoryCapacityDao.state(connection, characterId);
+      if (nextExpandBuyableVip(connection, state.wireLevel()) == 0) {
+        return true;
+      }
+      return CashShopCatalogPolicy.hasActiveVip(connection, accountId, DailyGrants.now());
+    } catch (Exception failure) {
+      throw new IllegalStateException("Inventory expansion VIP pre-check failed", failure);
+    }
+  }
+
+  private static boolean hasRecordedExpandRequest(
+      Connection connection, long characterId, String requestKey) throws SQLException {
+    String sql =
+        "SELECT 1 FROM inventory_expansion_request WHERE character_id=? AND request_key=?";
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, characterId);
+      statement.setString(2, requestKey);
+      try (var rows = statement.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static boolean hasDirectProductColumn(Connection connection, String columnName)
+      throws SQLException {
+    try (var statement = connection.prepareStatement("PRAGMA table_info(direct_purchase_product)");
+        var rows = statement.executeQuery()) {
+      while (rows.next()) {
+        if (columnName.equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private static int nextExpandBuyableVip(Connection connection, int wireLevel)
+      throws SQLException {
+    String sql =
+        "SELECT COALESCE(p.is_buyable_vip, 0)"
+            + " FROM inventory_expansion_product e"
+            + " LEFT JOIN direct_purchase_product p ON p.oid_product = e.oid_product"
+            + " WHERE e.expand_level > ? ORDER BY e.expand_level LIMIT 1";
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, wireLevel);
+      try (var rows = statement.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
+      }
     }
   }
 
