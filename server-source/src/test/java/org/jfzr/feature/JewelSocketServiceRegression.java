@@ -5,6 +5,7 @@
 
 package org.jfzr.feature;
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -12,12 +13,14 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -38,6 +41,10 @@ public final class JewelSocketServiceRegression {
       verifyFirstRejectionPreservesIndependentDdl();
       verifyFullLifecycleAndRelogPersistence();
       verifyNegativeAndAtomicRollbackCases();
+      verifyOnlineEnvelopeValidation();
+      verifySingleStackOverwriteAndStrictOccupiedUpgrade();
+      verifyPermanentCombineUidAndTabCapacity();
+      verifyItemInfoEquipmentCatalogGuard();
       System.out.println("PASS JewelSocketServiceRegression assertions=" + assertions);
     } finally {
       JewelRuleCatalog.clearTestOverride();
@@ -301,6 +308,263 @@ public final class JewelSocketServiceRegression {
     }
   }
 
+  private static void verifyOnlineEnvelopeValidation() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-jewel-envelope-");
+    Path dbPath = dir.resolve("envelope.db");
+    Path xmlRoot = writeXmlFixture(dir);
+    JewelRuleCatalog.setTestOverride(JewelRuleCatalog.loadFromDirectory(xmlRoot));
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db);
+      insertCharacter(db, 501, "OnlineHero", 20_000L);
+      long equipRow = insertItem(db, 501, EQUIP_TAB, 0, "Weapon_Test_01", 1, 0);
+      insertItem(db, 501, MATERIAL_TAB, 0, "Mat_Drill_01", 3, 0);
+      insertItem(db, 501, MATERIAL_TAB, 1, "Mat_Polish_01", 2, 0);
+      insertItem(db, 501, MATERIAL_TAB, 2, "Mat_Catalyst_01", 2, 0);
+      insertItem(db, 501, JEWEL_TAB, 0, "Jewel_Ruby_Lv1", 2, 0);
+
+      Session online = new Session("jewel-online-501", channel, null);
+      online.characterId(501);
+      online.account("OnlineHero");
+
+      byte[] makeRaw = JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 0);
+      byte[] upgradeRaw = JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 1);
+      byte[] insertRaw = JewelSocketService.encodeInsertRequest(EQUIP_TAB, 0, 0, JEWEL_TAB, 0);
+      byte[] combineRaw = JewelSocketService.encodeCombineRequest(JEWEL_TAB, 0, MATERIAL_TAB, 2);
+
+      // Bare packets without NativeRequestEnvelope rejected on all 4 opcodes
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET, makeRaw), "Result") == 1,
+          "online bare 0x0459 rejected");
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET, upgradeRaw), "Result") == 1,
+          "online bare 0x8CA4 rejected");
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_INSERT_JEWEL_ITEM, insertRaw), "Result") == 1,
+          "online bare 0xF1D8 rejected");
+      Map<String, Object> bareCombine = dispatchReply(
+          db, online, P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM, combineRaw);
+      check(intVal(bareCombine, "Result") == 1 && longVal(bareCombine, "StackCount") == 0L,
+          "online bare 0xCC18 rejected");
+      check(queryGold(db, 501) == 20_000L && countSocketRows(db) == 0,
+          "online bare rejections leave gold and sockets untouched");
+
+      // Blank account rejected even with valid NativeRequestEnvelope
+      Session blankAccount = new Session("jewel-online-blank", channel, null);
+      blankAccount.characterId(501);
+      blankAccount.account("   ");
+      check(intVal(dispatchReply(db, blankAccount, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET, makeRaw, 1)), "Result") == 1,
+          "online blank account rejected even with envelope");
+
+      // Valid enveloped packets succeed end-to-end on online session
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET, makeRaw, 1)), "Result") == 0,
+          "online enveloped 0x0459 succeeds");
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET, upgradeRaw, 2)), "Result") == 0,
+          "online enveloped 0x8CA4 succeeds");
+      Map<String, Object> envCombine = dispatchReply(db, online, P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM, combineRaw, 3));
+      check(intVal(envCombine, "Result") == 0 && "Jewel_Ruby_Lv2".equals(envCombine.get("OutputJewelId")),
+          "online enveloped 0xCC18 succeeds");
+      int lv2Slot = findSlot(db, 501, JEWEL_TAB, "Jewel_Ruby_Lv2");
+      byte[] envInsert = wrapNativeEnvelope(P12InventoryTransformService.OP_INSERT_JEWEL_ITEM,
+          JewelSocketService.encodeInsertRequest(EQUIP_TAB, 0, 0, JEWEL_TAB, lv2Slot), 4);
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_INSERT_JEWEL_ITEM, envInsert), "Result") == 0,
+          "online enveloped 0xF1D8 succeeds");
+
+      P12WaveRouter.flushBatchEngine(db);
+      JewelSocketService.ItemSocketState st =
+          JewelSocketService.loadItemSocketState(new P12WaveStateDao(db), 501, equipRow).orElseThrow();
+      check("Shape_Circle_Lv2".equals(st.primarySocketShapeId()) && "Jewel_Ruby_Lv2".equals(st.primaryJewelId()),
+          "online enveloped flow persisted upgraded shape and jewel");
+    } finally {
+      channel.finishAndReleaseAll();
+      JewelRuleCatalog.clearTestOverride();
+      cleanupDir(dir);
+    }
+  }
+
+  private static void verifySingleStackOverwriteAndStrictOccupiedUpgrade() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-jewel-strict-");
+    Path dbPath = dir.resolve("strict.db");
+    Path xmlRoot = writeXmlFixture(dir);
+    JewelRuleCatalog.setTestOverride(JewelRuleCatalog.loadFromDirectory(xmlRoot));
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db);
+      insertCharacter(db, 601, "StrictHero", 20_000L);
+      long stackedEquip = insertItem(db, 601, EQUIP_TAB, 0, "Weapon_Test_01", 2, 0);
+      long equipRow = insertItem(db, 601, EQUIP_TAB, 1, "Weapon_Test_01", 1, 0);
+      insertItem(db, 601, MATERIAL_TAB, 0, "Mat_Drill_01", 4, 0);
+      insertItem(db, 601, MATERIAL_TAB, 1, "Mat_Polish_01", 3, 0);
+      insertItem(db, 601, JEWEL_TAB, 0, "Jewel_Ruby_Compat", 2, 0);
+      insertItem(db, 601, JEWEL_TAB, 1, "Jewel_Ruby_Lv2", 2, 0);
+      Session hero = makeSession(601, "StrictHero");
+
+      // 1. Stacked equipment (stack_count == 2) rejected on make/upgrade/insert
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 0)), "Result") == 1,
+          "stacked equipment rejected on 0x0459");
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 1)), "Result") == 1,
+          "stacked equipment rejected on 0x8CA4");
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_INSERT_JEWEL_ITEM,
+          JewelSocketService.encodeInsertRequest(EQUIP_TAB, 0, 0, JEWEL_TAB, 0)), "Result") == 1,
+          "stacked equipment rejected on 0xF1D8");
+      check(queryGold(db, 601) == 20_000L && queryStack(db, 601, "Mat_Drill_01") == 4
+          && stackedEquip > 0L && countSocketRows(db) == 0,
+          "stacked equipment rejections leave state untouched");
+
+      // 2. Open socket 0 on single-stack equip and insert Jewel_Ruby_Compat (compatible with both Lv1 & Lv2 shapes)
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 1, 0, MATERIAL_TAB, 0)), "Result") == 0,
+          "single-stack primary socket open succeeds");
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_INSERT_JEWEL_ITEM,
+          JewelSocketService.encodeInsertRequest(EQUIP_TAB, 1, 0, JEWEL_TAB, 0)), "Result") == 0,
+          "insert compatible Lv1 jewel succeeds");
+
+      long goldBeforeGuards = queryGold(db, 601);
+      int polishBefore = queryStack(db, 601, "Mat_Polish_01");
+      int compatBefore = queryStack(db, 601, "Jewel_Ruby_Compat");
+
+      // 3. Overwrite insert on occupied socket rejected without consuming jewel or gold
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_INSERT_JEWEL_ITEM,
+          JewelSocketService.encodeInsertRequest(EQUIP_TAB, 1, 0, JEWEL_TAB, 0)), "Result") == 1,
+          "overwrite insert into occupied socket rejected");
+      check(queryGold(db, 601) == goldBeforeGuards && queryStack(db, 601, "Jewel_Ruby_Compat") == compatBefore,
+          "overwrite rejection rolls back gold and jewel");
+
+      // 4. Strict fail-closed: upgrading occupied socket rejected even when jewel is compatible with target shape
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 1, 0, MATERIAL_TAB, 1)), "Result") == 1,
+          "upgrade occupied socket strictly rejected even for compatible jewel");
+      check(queryGold(db, 601) == goldBeforeGuards && queryStack(db, 601, "Mat_Polish_01") == polishBefore,
+          "occupied upgrade rejection rolls back gold and polish material");
+
+      P12WaveRouter.flushBatchEngine(db);
+      JewelSocketService.ItemSocketState st =
+          JewelSocketService.loadItemSocketState(new P12WaveStateDao(db), 601, equipRow).orElseThrow();
+      check("Shape_Circle_Lv1".equals(st.primarySocketShapeId()) && "Jewel_Ruby_Compat".equals(st.primaryJewelId()),
+          "occupied socket shape and jewel preserved after strict rejections");
+    } finally {
+      JewelRuleCatalog.clearTestOverride();
+      cleanupDir(dir);
+    }
+  }
+
+  private static void verifyPermanentCombineUidAndTabCapacity() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-jewel-combine-guard-");
+    Path dbPath = dir.resolve("combine.db");
+    Path xmlRoot = writeXmlFixture(dir);
+    JewelRuleCatalog.setTestOverride(JewelRuleCatalog.loadFromDirectory(xmlRoot));
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE economy_auction_escrow(id INTEGER PRIMARY KEY, item_uid INTEGER NOT NULL)");
+        st.execute("INSERT INTO economy_auction_escrow(id, item_uid) VALUES (1, 9000000000)");
+      }
+      insertCharacter(db, 701, "Alchemist", 20_000L);
+      long expiredRow = insertItemWithExpire(db, 701, JEWEL_TAB, 0, "Jewel_Ruby_Lv2", 1, "2020-01-01T00:00:00Z");
+      long timedRow = insertItemWithExpire(db, 701, JEWEL_TAB, 1, "Jewel_Ruby_Lv2", 1, "2099-01-01T00:00:00Z");
+      insertItem(db, 701, JEWEL_TAB, 2, "Jewel_Ruby_Lv1", 4, 0);
+      insertItem(db, 701, MATERIAL_TAB, 0, "Mat_Catalyst_01", 2, 0);
+      Session alch = makeSession(701, "Alchemist");
+
+      // First combine must NOT merge into expired or timed rows; creates new permanent row with UID > escrow max
+      Map<String, Object> r1 = dispatchReply(db, alch, P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM,
+          JewelSocketService.encodeCombineRequest(JEWEL_TAB, 2, MATERIAL_TAB, 0));
+      check(intVal(r1, "Result") == 0, "first permanent combine succeeds");
+      check(queryStackById(db, expiredRow) == 1 && queryStackById(db, timedRow) == 1,
+          "expired and timed Jewel_Ruby_Lv2 rows untouched by permanent combine");
+      check(countPermanentRows(db, 701, "Jewel_Ruby_Lv2") == 1,
+          "permanent combine created 1 permanent Jewel_Ruby_Lv2 row");
+      long permUid = queryPermanentUid(db, 701, "Jewel_Ruby_Lv2");
+      check(permUid > 9_000_000_000L, "new jewel row allocated DB-unique UID above escrow max");
+
+      // Second combine stacks onto the permanent row, still leaving expired/timed untouched
+      Map<String, Object> r2 = dispatchReply(db, alch, P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM,
+          JewelSocketService.encodeCombineRequest(JEWEL_TAB, 2, MATERIAL_TAB, 0));
+      check(intVal(r2, "Result") == 0, "second permanent combine stacks onto permanent row");
+      check(queryStackById(db, expiredRow) == 1 && queryStackById(db, timedRow) == 1,
+          "second combine still leaves expired and timed rows untouched");
+      check(countPermanentRows(db, 701, "Jewel_Ruby_Lv2") == 1
+          && queryPermanentStack(db, 701, "Jewel_Ruby_Lv2") == 2,
+          "permanent Jewel_Ruby_Lv2 stacked to 2");
+
+      // Tab capacity check via inventory_tab_map + InventoryCapacityDao (cap=2)
+      Path capDbPath = dir.resolve("capacity.db");
+      try (Database capDb = new Database(capDbPath.toString())) {
+        seedStockTablesWithCapacity(capDb, JEWEL_TAB, 2);
+        insertCharacterWithLevel(capDb, 702, "FullBag", 10_000L, 1);
+        insertItemWithExpire(capDb, 702, JEWEL_TAB, 0, "Jewel_Ruby_Lv2", 1, "2020-01-01T00:00:00Z");
+        insertItem(capDb, 702, JEWEL_TAB, 1, "Jewel_Ruby_Lv1", 4, 0);
+        insertItem(capDb, 702, MATERIAL_TAB, 0, "Mat_Catalyst_01", 1, 0);
+        Session fullBag = makeSession(702, "FullBag");
+
+        Map<String, Object> fullReply = dispatchReply(capDb, fullBag,
+            P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM,
+            JewelSocketService.encodeCombineRequest(JEWEL_TAB, 1, MATERIAL_TAB, 0));
+        check(intVal(fullReply, "Result") == 1 && longVal(fullReply, "StackCount") == 0L,
+            "combine rejected when JEWEL_TAB reaches inventory_tab_map capacity");
+        check(queryGold(capDb, 702) == 10_000L && queryStack(capDb, 702, "Jewel_Ruby_Lv1") == 4
+            && queryStack(capDb, 702, "Mat_Catalyst_01") == 1,
+            "capacity rejection rolls back gold, input jewel, and catalyst");
+      }
+    } finally {
+      JewelRuleCatalog.clearTestOverride();
+      cleanupDir(dir);
+    }
+  }
+
+  private static void verifyItemInfoEquipmentCatalogGuard() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-jewel-iteminfo-");
+    Path dbPath = dir.resolve("iteminfo.db");
+    Path xmlRoot = writeXmlFixture(dir);
+    JewelRuleCatalog.setTestOverride(JewelRuleCatalog.loadFromDirectory(xmlRoot));
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE ItemInfo("
+                + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, "
+                + "InventoryTab TEXT, EquipInfo_EquipPart TEXT)");
+        st.execute("INSERT INTO ItemInfo VALUES (1, 'Weapon_Test_01', 'EQUIPMENT_TAB', 'WEAPON')");
+        st.execute("INSERT INTO ItemInfo VALUES (2, 'Costume_Test_01', 'AVATAR_TAB', 'WEAPON')");
+        st.execute("INSERT INTO ItemInfo VALUES (3, 'Potion_Test_01', 'CONSUME_TAB', '')");
+        st.execute("INSERT INTO ItemInfo VALUES (4, 'NoPart_Test_01', 'EQUIPMENT_TAB', '')");
+      }
+      insertCharacter(db, 801, "CatalogHero", 20_000L);
+      insertItem(db, 801, EQUIP_TAB, 0, "Costume_Test_01", 1, 0);
+      insertItem(db, 801, EQUIP_TAB, 1, "Potion_Test_01", 1, 0);
+      insertItem(db, 801, EQUIP_TAB, 2, "NoPart_Test_01", 1, 0);
+      insertItem(db, 801, EQUIP_TAB, 3, "Weapon_Test_01", 1, 0);
+      insertItem(db, 801, MATERIAL_TAB, 0, "Mat_Drill_01", 5, 0);
+      Session hero = makeSession(801, "CatalogHero");
+
+      // Non-equipment catalog entries rejected even though XML SocketRule permits them
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 0)), "Result") == 1,
+          "AVATAR_TAB item rejected when ItemInfo exists");
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 1, 0, MATERIAL_TAB, 0)), "Result") == 1,
+          "CONSUME_TAB item rejected when ItemInfo exists");
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 2, 0, MATERIAL_TAB, 0)), "Result") == 1,
+          "empty EquipInfo_EquipPart item rejected when ItemInfo exists");
+      check(queryGold(db, 801) == 20_000L && queryStack(db, 801, "Mat_Drill_01") == 5
+          && countSocketRows(db) == 0,
+          "non-equipment catalog rejections leave gold, drills, and sockets untouched");
+
+      // Valid EQUIPMENT_TAB + non-empty EquipInfo_EquipPart item succeeds
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 3, 0, MATERIAL_TAB, 0)), "Result") == 0,
+          "valid EQUIPMENT_TAB item succeeds when ItemInfo exists");
+      check(queryGold(db, 801) == 19_000L && queryStack(db, 801, "Mat_Drill_01") == 4,
+          "valid equipment deducted gold and drill");
+    } finally {
+      JewelRuleCatalog.clearTestOverride();
+      cleanupDir(dir);
+    }
+  }
+
   private static Path writeXmlFixture(Path baseDir) throws Exception {
     Path dbDir = baseDir.resolve("Database");
     Path itemDir = dbDir.resolve("Item");
@@ -313,6 +577,12 @@ public final class JewelSocketServiceRegression {
                       MaterialItemId="Mat_Drill_01" MaterialCount="1" GoldCost="1000"/>
           <SocketRule EquipmentItemId="Weapon_Test_01" SocketIndex="1" InitialShapeId="Shape_Square_Lv1"
                       MaterialItemId="Mat_Drill_01" MaterialCount="2" GoldCost="2000"/>
+          <SocketRule EquipmentItemId="Costume_Test_01" SocketIndex="0" InitialShapeId="Shape_Circle_Lv1"
+                      MaterialItemId="Mat_Drill_01" MaterialCount="1" GoldCost="1000"/>
+          <SocketRule EquipmentItemId="Potion_Test_01" SocketIndex="0" InitialShapeId="Shape_Circle_Lv1"
+                      MaterialItemId="Mat_Drill_01" MaterialCount="1" GoldCost="1000"/>
+          <SocketRule EquipmentItemId="NoPart_Test_01" SocketIndex="0" InitialShapeId="Shape_Circle_Lv1"
+                      MaterialItemId="Mat_Drill_01" MaterialCount="1" GoldCost="1000"/>
           <SocketUpgradeRule FromShapeId="Shape_Circle_Lv1" ToShapeId="Shape_Circle_Lv2"
                              MaterialItemId="Mat_Polish_01" MaterialCount="1" GoldCost="1500"/>
         </EquipmentJewelSocketInfo>
@@ -323,6 +593,8 @@ public final class JewelSocketServiceRegression {
         <JewelInfo>
           <Jewel JewelId="Jewel_Ruby_Lv2" CompatibleShapes="Shape_Circle_Lv2"
                  CompatibleEquipIds="Weapon_Test_01" InsertGoldCost="300"/>
+          <Jewel JewelId="Jewel_Ruby_Compat" CompatibleShapes="Shape_Circle_Lv1,Shape_Circle_Lv2"
+                 CompatibleEquipIds="Weapon_Test_01" InsertGoldCost="200"/>
         </JewelInfo>
         """);
     Files.writeString(
@@ -452,6 +724,146 @@ public final class JewelSocketServiceRegression {
         Statement st = conn.createStatement();
         ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM p12_item_jewel_sockets")) {
       return rs.next() ? rs.getInt(1) : -1;
+    }
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
+  }
+
+  private static long insertItemWithExpire(
+      Database db, int charId, int tab, int slot, String itemId, int stack, String expireTime)
+      throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "INSERT INTO character_inventory(character_id, slot_key, slot_index, item_serial, "
+                + "item_serial_hi, item_id, item_row_id, stack_count, equipped, tab, expire_time) "
+                + "VALUES (?, ?, ?, ?, 0, ?, 0, ?, 0, ?, ?)",
+            Statement.RETURN_GENERATED_KEYS)) {
+      ps.setInt(1, charId);
+      ps.setInt(2, 21346 + slot);
+      ps.setInt(3, slot);
+      ps.setLong(4, charId * 1000L + tab * 100L + slot + 1);
+      ps.setString(5, itemId);
+      ps.setInt(6, stack);
+      ps.setInt(7, tab);
+      ps.setString(8, expireTime);
+      ps.executeUpdate();
+      try (ResultSet keys = ps.getGeneratedKeys()) {
+        return keys.next() ? keys.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static void seedStockTablesWithCapacity(Database db, int tabValue, int slotSize)
+      throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE game_character("
+              + "id INTEGER PRIMARY KEY, name TEXT, account_id INTEGER NOT NULL, "
+              + "level INTEGER NOT NULL DEFAULT 1, gold INTEGER NOT NULL, "
+              + "dia INTEGER NOT NULL, updated_at TEXT)");
+      st.execute(
+          "CREATE TABLE character_inventory("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+              + "slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+              + "item_serial INTEGER NOT NULL, item_serial_hi INTEGER DEFAULT 0, "
+              + "item_id TEXT NOT NULL, item_row_id INTEGER DEFAULT 0, "
+              + "grade TEXT DEFAULT 'RARE', durability REAL DEFAULT 100.0, "
+              + "stack_count INTEGER NOT NULL DEFAULT 1, equipped INTEGER NOT NULL DEFAULT 0, "
+              + "tab INTEGER NOT NULL DEFAULT 0, expire_time TEXT)");
+      st.execute(
+          "CREATE TABLE inventory_tab_map(tab_value INTEGER PRIMARY KEY, code TEXT NOT NULL, scope TEXT NOT NULL)");
+      st.execute(
+          "CREATE TABLE character_inventory_expansion(character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE InventoryExtendLevelInfo("
+              + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute(
+          "INSERT INTO inventory_tab_map VALUES (" + tabValue + ", 'JEWEL_TAB', 'ROLE')");
+      st.execute(
+          "INSERT INTO InventoryExtendLevelInfo VALUES (1, " + slotSize + ", 0, 'GeneralInfo_CN.xml')");
+    }
+  }
+
+  private static void insertCharacterWithLevel(Database db, int id, String name, long gold, int level)
+      throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "INSERT INTO game_character(id, name, account_id, level, gold, dia) VALUES (?, ?, ?, ?, ?, 0)")) {
+      ps.setInt(1, id);
+      ps.setString(2, name);
+      ps.setInt(3, id);
+      ps.setInt(4, level);
+      ps.setLong(5, gold);
+      ps.executeUpdate();
+    }
+  }
+
+  private static int queryStackById(Database db, long rowId) throws Exception {
+    P12WaveRouter.flushBatchEngine(db);
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement("SELECT stack_count FROM character_inventory WHERE id = ?")) {
+      ps.setLong(1, rowId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static int countPermanentRows(Database db, int charId, String itemId) throws Exception {
+    P12WaveRouter.flushBatchEngine(db);
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT COUNT(*) FROM character_inventory "
+                + "WHERE character_id = ? AND item_id = ? AND COALESCE(expire_time, '') = ''")) {
+      ps.setInt(1, charId);
+      ps.setString(2, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static int queryPermanentStack(Database db, int charId, String itemId) throws Exception {
+    P12WaveRouter.flushBatchEngine(db);
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory "
+                + "WHERE character_id = ? AND item_id = ? AND COALESCE(expire_time, '') = ''")) {
+      ps.setInt(1, charId);
+      ps.setString(2, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static long queryPermanentUid(Database db, int charId, String itemId) throws Exception {
+    P12WaveRouter.flushBatchEngine(db);
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT ((COALESCE(item_serial_hi, 0) << 32) | (item_serial & 4294967295)) "
+                + "FROM character_inventory "
+                + "WHERE character_id = ? AND item_id = ? AND COALESCE(expire_time, '') = '' LIMIT 1")) {
+      ps.setInt(1, charId);
+      ps.setString(2, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
     }
   }
 
