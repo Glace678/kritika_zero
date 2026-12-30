@@ -25,10 +25,18 @@ final class NativeEquipmentOptions {
   }
 
   Map<String, Double> roll(String part, String grade, int level, boolean good, long seed) {
+    return rollWithLocks(part, grade, level, good, seed, Set.of());
+  }
+
+  Map<String, Double> rollWithLocks(
+      String part, String grade, int level, boolean good, long seed, Set<String> lockedKeys) {
     String kind = good ? "GoodOptionDetails" : "OptionDetails";
     var entries = pools.getOrDefault(part + "|" + grade + "|" + kind, List.of());
     var pool = unique(entries.stream().filter(candidate -> candidate.level.has(level)).toList());
-    return roll(pool, seed);
+    if (lockedKeys == null || lockedKeys.isEmpty()) {
+      return roll(pool, seed);
+    }
+    return rollUnlocked(pool, seed, lockedKeys);
   }
 
   Cost price(String grade, int level) {
@@ -127,26 +135,40 @@ final class NativeEquipmentOptions {
     if (inputPool.extraTypes || inputPool.slots.hi() > inputPool.stats.size()) {
       throw new IllegalArgumentException("Unverified non-status option family");
     }
-
     var rng = new SplittableRandom(seed);
     int slots = rng.nextInt(inputPool.slots.lo(), inputPool.slots.hi() + 1);
-    var remaining = new ArrayList<>(inputPool.stats);
+    return drawStats(new ArrayList<>(inputPool.stats), slots, rng);
+  }
+
+  private static Map<String, Double> rollUnlocked(
+      Pool inputPool, long seed, Set<String> lockedKeys) {
+    if (inputPool.extraTypes || inputPool.slots.hi() > inputPool.stats.size()) {
+      throw new IllegalArgumentException("Unverified non-status option family");
+    }
+    if (lockedKeys.size() >= inputPool.slots.hi()) {
+      throw new IllegalArgumentException("Cannot lock all option slots");
+    }
+    var rng = new SplittableRandom(seed);
+    int minSlots = Math.max(inputPool.slots.lo(), lockedKeys.size() + 1);
+    int slots = rng.nextInt(minSlots, inputPool.slots.hi() + 1);
+    int needed = slots - lockedKeys.size();
+    var remaining = new ArrayList<Stat>();
+    for (var stat : inputPool.stats) {
+      if (!lockedKeys.contains(stat.id)) {
+        remaining.add(stat);
+      }
+    }
+    if (needed > remaining.size()) {
+      throw new IllegalArgumentException("Insufficient unlocked options in pool");
+    }
+    return drawStats(remaining, needed, rng);
+  }
+
+  private static Map<String, Double> drawStats(
+      List<Stat> remaining, int count, SplittableRandom rng) {
     var roll = new LinkedHashMap<String, Double>();
-    for (int slot = 0; slot < slots; slot++) {
-      double total = 0;
-      for (var stat : remaining) {
-        total += stat.weight;
-      }
-      double draw = rng.nextDouble(total);
-      int pick = remaining.size() - 1;
-      for (int index = 0; index < remaining.size(); index++) {
-        draw -= remaining.get(index).weight;
-        if (draw < 0) {
-          pick = index;
-          break;
-        }
-      }
-      var currentStat = remaining.remove(pick);
+    for (int slot = 0; slot < count; slot++) {
+      var currentStat = remaining.remove(pickWeighted(remaining, rng));
       double value =
           currentStat.lo == currentStat.hi
               ? currentStat.lo
@@ -154,6 +176,21 @@ final class NativeEquipmentOptions {
       roll.put(currentStat.id, value);
     }
     return Collections.unmodifiableMap(roll);
+  }
+
+  private static int pickWeighted(List<Stat> remaining, SplittableRandom rng) {
+    double total = 0;
+    for (var stat : remaining) {
+      total += stat.weight;
+    }
+    double draw = rng.nextDouble(total);
+    for (int index = 0; index < remaining.size(); index++) {
+      draw -= remaining.get(index).weight;
+      if (draw < 0) {
+        return index;
+      }
+    }
+    return remaining.size() - 1;
   }
 
   private static <T> T unique(List<T> values) {

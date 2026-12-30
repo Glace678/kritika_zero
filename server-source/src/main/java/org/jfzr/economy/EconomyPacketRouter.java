@@ -4,8 +4,14 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增交易必须登记编号并验证失败回滚、满包和重复请求。
 package org.jfzr.economy;
 
+import java.nio.file.Path;
 import java.sql.SQLException;
+import java.util.*;
+import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.feature.BackpackSender;
+import org.jfzr.feature.FeatureDb;
+import org.jfzr.feature.GoldSender;
 import org.jfzr.game.GameContext;
 import org.jfzr.gateway.RequestGroup;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
@@ -38,10 +44,21 @@ public final class EconomyPacketRouter {
 
   private static final String REJECT = "本地交易未执行，请检查物品、条件及背包空间。";
   private static final String TRANSIENT_FAILURE = "本地交易暂时失败，请稍后重试。";
-  private static final String REIDENTIFY_MODIFIER_REJECT =
-      "当前版本暂不支持锁定词条、保护石或鉴定卷重鉴定，请仅使用普通重鉴定道具。";
   private static final String REIDENTIFY_CANCEL_REJECT =
       "当前版本无待确认的重鉴定暂存记录，无法取消或回滚原属性。";
+  private static final Map<GameContext, RepairAndOptionService> OPTION_SERVICES =
+      new WeakHashMap<>();
+
+  private static synchronized RepairAndOptionService optionService(GameContext ctx)
+      throws Exception {
+    var service = OPTION_SERVICES.get(ctx);
+    if (service == null) {
+      service = new RepairAndOptionService(
+          ctx.database(), Path.of(ctx.config().effectiveResourceRoot()));
+      OPTION_SERVICES.put(ctx, service);
+    }
+    return service;
+  }
 
   private static final class Local {
     private static final RequestGroup.Compatibility INDEX = new RequestGroup.Compatibility();
@@ -57,7 +74,7 @@ public final class EconomyPacketRouter {
     target.bind("character.bank", Scope.SOLO, BankSync::handle,
         0xe8df, 0xa1f5, 0xbd4d, 0x8d61, 0x6258, 0x61e5, 0xc9d5, 0xe2a8, 0xe060, 0x1996);
     target.bind("economy.order", Scope.SOLO, EconomyPacketRouter::transaction,
-        CRAFT, REPAIR, 0xbf00, 0x6f6b, 0x2845, 0xca0c, 0xdaff, 0x39ca, 0x328c);
+        CRAFT, REPAIR, 0xbf00, 0x6f6b, 0x2845, 0xca0c, 0xdaff, 0xd73c, 0x9f4c, 0x328c);
   }
 
   public static void beforeStage(Session session) {
@@ -127,7 +144,7 @@ public final class EconomyPacketRouter {
               1, java.util.List.of(), java.util.List.of(), 0, java.util.List.of()));
     } else if (op == 0xCA0C) {
       ctx.sendPacket(clientSession, Phase8EconomyCodec.reassignOptionResult(1));
-    } else if (op == 0xDAFF) {
+    } else if (op == 0xDAFF || op == 0xD73C) {
       ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(1, 0, null, 0));
     } else {
       ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(fallbackMessage)));
@@ -172,8 +189,8 @@ public final class EconomyPacketRouter {
         DisassembleSync.applyNative(ctx, clientSession, req);
       }
       case 0xCA0C -> handleReassign(ctx, clientSession, owner, packet);
-      case 0xDAFF -> handleReidentify(ctx, clientSession, owner, packet);
-      case 0x39CA, 0x328C -> handleReidentifyConfirm(ctx, clientSession, owner, packet);
+      case 0xDAFF, 0xD73C -> handleReidentify(ctx, clientSession, owner, packet);
+      case 0x9F4C, 0x328C -> handleReidentifyConfirm(ctx, clientSession, owner, packet);
       case 0xBF00 -> {
         long index = packetReader.u32(), result = packetReader.u32();
         end(packetReader);
@@ -263,36 +280,145 @@ public final class EconomyPacketRouter {
 
   private static void handleReidentify(
       GameContext ctx, Session clientSession, int owner, Packet packet) throws Exception {
-    var req = Phase8EconomyCodec.readReidentify(packet);
-    if (!req.protectorItemId().isBlank()
-        || !req.evaluationItemId().isBlank()
-        || !req.changeOptions().isEmpty()) {
+    var req = packet.opcode() == 0xD73C
+        ? readReidentifyAllInOne(packet)
+        : Phase8EconomyCodec.readReidentify(packet);
+    boolean hasModifiers =
+        !req.protectorItemId().isBlank()
+            || !req.evaluationItemId().isBlank()
+            || !req.changeOptions().isEmpty();
+    if (packet.opcode() == 0xDAFF && !hasModifiers) {
+      var updated =
+          CraftingSync.reidentifyBag(
+              ctx, clientSession, req.inventoryTabIndex(), req.inventorySlotIndex(),
+              null, req.reidentifyItemId());
+      optionService(ctx).clearPendingIfExists(owner, updated.id());
       if (EconomySession.same(clientSession, owner)) {
-        ctx.sendPacket(
-            clientSession, new Packet(3695, RoleListBuilder.wstr(REIDENTIFY_MODIFIER_REJECT)));
+        var itemMap = InventoryItemBusiness.inventory(updated, updated.count());
+        ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0));
       }
-      throw new IllegalArgumentException("Unsupported reidentify lock/protector/evaluation options");
+      return;
     }
-    var updated =
-        CraftingSync.reidentifyBag(
-            ctx,
-            clientSession,
-            req.inventoryTabIndex(),
-            req.inventorySlotIndex(),
-            null,
-            req.reidentifyItemId());
+    var modifiers =
+        new RepairAndOptionService.ReidentifyModifiers(
+            req.protectorItemId(), req.evaluationItemId(), req.changeOptions());
+    var staged =
+        optionService(ctx)
+            .reidentifyWithModifiers(
+                owner, req.inventoryTabIndex(), req.inventorySlotIndex(),
+                req.reidentifyItemId(), modifiers, ThreadLocalRandom.current().nextLong());
     if (EconomySession.same(clientSession, owner)) {
-      var itemMap = InventoryItemBusiness.inventory(updated, updated.count());
+      publishConsumedRows(ctx, clientSession, staged.consumed());
+      GoldSender.send(ctx, clientSession, staged.wallet());
+      var itemMap = previewCandidateItem(ctx, owner, staged.instance(), staged.candidateOptions());
       ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0));
     }
   }
 
-  private static void handleReidentifyConfirm(
-      GameContext ctx, Session clientSession, int owner, Packet packet) {
-    if (!Phase8EconomyCodec.readConfirmFlag(packet) && EconomySession.same(clientSession, owner)) {
-      ctx.sendPacket(
-          clientSession, new Packet(3695, RoleListBuilder.wstr(REIDENTIFY_CANCEL_REJECT)));
+  private static Phase8EconomyCodec.ReidentifyRequest readReidentifyAllInOne(Packet packet) {
+    var pr = new PacketReader(NativeRequestEnvelope.payload(packet, 18, 4096));
+    String itemId = QuestCodec.readString(pr);
+    String protectorId = QuestCodec.readString(pr);
+    int tab = (int) pr.u32();
+    int slot = pr.u16();
+    String evalId = QuestCodec.readString(pr);
+    if (itemId.isBlank() || tab < 0) {
+      throw new IllegalArgumentException("Invalid ReidentifyAllInOne item or tab");
     }
+    if (pr.u16() != OpcodeHash.hash16("ChangeOptions") || pr.u16() != Phase8EconomyCodec.MAP_TAG) {
+      throw new IllegalArgumentException("Invalid ChangeOptions map header");
+    }
+    long count = pr.u32();
+    if (count > 32) {
+      throw new IllegalArgumentException("Too many ChangeOptions");
+    }
+    var opts = new LinkedHashMap<Integer, String>();
+    for (int i = 0; i < count; i++) {
+      int key = (int) pr.u32();
+      String val = QuestCodec.readString(pr);
+      if (key < 0 || val.isBlank() || opts.putIfAbsent(key, val) != null) {
+        throw new IllegalArgumentException("Invalid ChangeOptions entry");
+      }
+    }
+    if (pr.remaining() != 0) {
+      throw new IllegalArgumentException("Trailing ReidentifyAllInOne payload");
+    }
+    return new Phase8EconomyCodec.ReidentifyRequest(
+        itemId, protectorId, tab, slot, evalId, Map.copyOf(opts));
+  }
+
+  private static void handleReidentifyConfirm(
+      GameContext ctx, Session clientSession, int owner, Packet packet) throws Exception {
+    boolean confirm = Phase8EconomyCodec.readConfirmFlag(packet);
+    var result = optionService(ctx).confirmPendingReidentify(owner, null, confirm);
+    if (result == null) {
+      if (!confirm && EconomySession.same(clientSession, owner)) {
+        ctx.sendPacket(
+            clientSession, new Packet(3695, RoleListBuilder.wstr(REIDENTIFY_CANCEL_REJECT)));
+        return;
+      }
+      throw new IllegalArgumentException("No pending reidentify record");
+    }
+    if (EconomySession.same(clientSession, owner)) {
+      publishEquipmentChange(ctx, clientSession, owner, result.instance(), result.worn());
+    }
+  }
+
+  private static void publishConsumedRows(
+      GameContext ctx, Session clientSession, List<RewardInventory.Removed> rows) {
+    for (var removed : rows) {
+      byte[] payload =
+          removed.after() == null
+              ? BackpackSender.buildEmpty(removed.before().tab(), removed.before().slot())
+              : BackpackSender.buildDefinition(removed.after(), removed.after().count());
+      ctx.sendPacket(clientSession, new Packet(60812, payload));
+    }
+  }
+
+  private static Map<String, Object> previewCandidateItem(
+      GameContext ctx, int owner, long instanceId, Map<String, Double> candidateOptions)
+      throws Exception {
+    var row =
+        new FeatureDb(ctx.database()).inventory(owner).stream()
+            .filter(invRow -> invRow.id() == instanceId)
+            .findFirst()
+            .orElseThrow(() -> new IllegalArgumentException("Staged equipment not found"));
+    var itemMap = new LinkedHashMap<>(InventoryItemBusiness.inventory(row, row.count()));
+    var statusEntries = new ArrayList<Map<String, Object>>();
+    for (var entry : candidateOptions.entrySet()) {
+      statusEntries.add(Map.of("Key", entry.getKey(), "Value", entry.getValue().floatValue()));
+    }
+    itemMap.put("Status", statusEntries);
+    return itemMap;
+  }
+
+  private static void publishEquipmentChange(
+      GameContext ctx, Session clientSession, int owner, long instanceId, String worn)
+      throws Exception {
+    if (worn == null) {
+      var row =
+          new FeatureDb(ctx.database()).inventory(owner).stream()
+              .filter(invRow -> invRow.id() == instanceId && !invRow.equipped())
+              .findFirst();
+      if (row.isPresent()) {
+        ctx.sendPacket(
+            clientSession,
+            new Packet(60812, BackpackSender.buildDefinition(row.get(), row.get().count())));
+      }
+      return;
+    }
+    var snap = ctx.equipment().snapshot(owner);
+    var current = snap.item(worn);
+    var role = ctx.characters().findById(owner);
+    if (role == null || current == null || current.inventoryId() != instanceId) {
+      return;
+    }
+    clientSession.equipmentSnapshot(snap);
+    ctx.sendPacket(
+        clientSession,
+        EquipmentSync.delta(snap, role.name(), clientSession.playerSerial(), worn, true));
+    clientSession.equipmentPublishedRevision(snap.revision());
+    ActorEquipmentStatusSync.publish(ctx, clientSession);
   }
 
   private static void handleRepair(
