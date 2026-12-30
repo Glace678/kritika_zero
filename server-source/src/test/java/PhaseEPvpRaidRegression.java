@@ -10,16 +10,21 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.P12RaidQueries;
 import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.pvp.GuildExpeditionService;
 import org.jfzr.pvp.PartyMiniGameService;
@@ -43,6 +48,7 @@ public final class PhaseEPvpRaidRegression {
       testRaidLockoutAndLoot(dao);
       raidMemberReplayAndFinishOrder(dao);
       testRaidAuthStageContributionAndLifecycle(dao);
+      testRaidWireCodecAndSchemaAlignment(dao);
       testPopulatedLeaderboards(dao);
       testRankingBoundsSeasonAndSelfRank(dao);
       testGuildExpeditionDiamondConservation(dao);
@@ -132,8 +138,13 @@ public final class PhaseEPvpRaidRegression {
     List<Packet> replies = new ArrayList<>();
     var schema = P12BinaryWireCodec.route(RaidInstanceService.OP_REQ_RAID_LIST);
     P12RaidQueries.respond(dao, schema, replies::add);
-    var decoded = P12BinaryWireCodec.decodeReply(schema, replies.get(0).body());
-    check(Boolean.TRUE.equals(decoded.get("IsSuccess")), "authoritative table -> IsSuccess=true");
+    check(replies.size() == 1, "authoritative raid list reply emitted");
+    var decodedList = decodeRaidListReply(replies.get(0).body());
+    check(decodedList.isSuccess(), "authoritative table -> IsSuccess=true");
+    check(decodedList.items().size() >= 2, "non-empty RaidListInfo encoded");
+    check(decodedList.currentPage() == 1L && decodedList.totalPage() >= 1, "raid list pagination valid");
+    check(decodedList.items().stream().anyMatch(e -> "SkyFort2".equals(e.title()) && "SKY_RAID".equals(e.regionId())),
+        "RaidListInfo contains real SkyFort2 entry");
   }
 
   private static void raidMemberReplayAndFinishOrder(P12WaveStateDao dao) throws Exception {
@@ -200,21 +211,30 @@ public final class PhaseEPvpRaidRegression {
     check(Boolean.FALSE.equals(sendMemberAction(dao, 602, RaidInstanceService.OP_RAID_FAIL).get("IsSuccess")),
         "non-leader OP_RAID_FAIL rejected");
     check(!RaidInstanceService.failRaid(dao, raid, 602), "non-leader failRaid rejected");
-    check(Integer.valueOf(1).equals(
-        sendMemberAction(dao, 602, RaidInstanceService.OP_UPDATE_STAGE_STATE).get("Result")),
-        "non-leader OP_UPDATE_STAGE_STATE rejected");
-    check(Integer.valueOf(1).equals(
-        sendMemberAction(dao, 601, RaidInstanceService.OP_UPDATE_STAGE_STATE).get("Result")),
+    Map<String, Object> nonLeaderStage = sendMemberAction(dao, 602, RaidInstanceService.OP_UPDATE_STAGE_STATE);
+    check(!nonLeaderStage.containsKey("Result")
+        && Long.valueOf(0L).equals(nonLeaderStage.get("StageStateStartTime"))
+        && Boolean.TRUE.equals(nonLeaderStage.get("zenith.suppressUnresolvedReply")),
+        "non-leader OP_UPDATE_STAGE_STATE rejected without Result key");
+    Map<String, Object> earlyLeaderStage = sendMemberAction(dao, 601, RaidInstanceService.OP_UPDATE_STAGE_STATE);
+    check(!earlyLeaderStage.containsKey("Result")
+        && Long.valueOf(0L).equals(earlyLeaderStage.get("StageStateStartTime"))
+        && Boolean.TRUE.equals(earlyLeaderStage.get("zenith.suppressUnresolvedReply")),
         "leader OP_UPDATE_STAGE_STATE rejected before server completion");
     verifyRaidPhaseAndProgress(dao, raid, "IN_PROGRESS", 1, 0);
     check(RaidInstanceService.advancePhase(dao, raid, 40) == 2, "server phase 2");
     check(RaidInstanceService.advancePhase(dao, raid, 60) == 3, "server phase 3");
-    check(Integer.valueOf(1).equals(
-        sendMemberAction(dao, 602, RaidInstanceService.OP_UPDATE_STAGE_STATE).get("Result")),
+    Map<String, Object> nonLeaderAfter = sendMemberAction(dao, 602, RaidInstanceService.OP_UPDATE_STAGE_STATE);
+    check(!nonLeaderAfter.containsKey("Result")
+        && Long.valueOf(0L).equals(nonLeaderAfter.get("StageStateStartTime"))
+        && Boolean.TRUE.equals(nonLeaderAfter.get("zenith.suppressUnresolvedReply")),
         "non-leader OP_UPDATE_STAGE_STATE still rejected after server completion");
-    check(Integer.valueOf(0).equals(
-        sendMemberAction(dao, 601, RaidInstanceService.OP_UPDATE_STAGE_STATE).get("Result")),
-        "leader OP_UPDATE_STAGE_STATE accepted after server completion");
+    Map<String, Object> leaderAfter = sendMemberAction(dao, 601, RaidInstanceService.OP_UPDATE_STAGE_STATE);
+    check(!leaderAfter.containsKey("Result")
+        && leaderAfter.get("StageStateStartTime") instanceof Long ts && ts > 0L
+        && leaderAfter.get("ChangeStateStageList") instanceof ContainerPayload stagePayload
+        && stagePayload.arrayItems().size() == 3,
+        "leader OP_UPDATE_STAGE_STATE accepted after server completion with ChangeStateStageList and timestamp");
     verifyRaidPhaseAndProgress(dao, raid, "IN_PROGRESS", 3, 100);
     check(Boolean.TRUE.equals(sendMemberAction(dao, 601, RaidInstanceService.OP_RAID_FAIL).get("IsSuccess")),
         "leader OP_RAID_FAIL accepted");
@@ -365,19 +385,24 @@ public final class PhaseEPvpRaidRegression {
     check(RaidInstanceService.joinRaid(dao, raid, 672, 6720L, "M672", 2, wk), "672 joined");
     check(RaidInstanceService.startRaid(dao, raid, 671, wk), "stage suppress raid started");
     Map<String, Object> nonLeaderOv = sendMemberAction(dao, 672, RaidInstanceService.OP_UPDATE_STAGE_STATE);
-    check(Integer.valueOf(1).equals(nonLeaderOv.get("Result")),
-        "non-leader OP_UPDATE_STAGE_STATE returns Result=1");
+    check(!nonLeaderOv.containsKey("Result")
+        && Long.valueOf(0L).equals(nonLeaderOv.get("StageStateStartTime")),
+        "non-leader OP_UPDATE_STAGE_STATE returns StageStateStartTime=0 without Result");
     check(Boolean.TRUE.equals(nonLeaderOv.get("zenith.suppressUnresolvedReply")),
         "non-leader OP_UPDATE_STAGE_STATE sets zenith.suppressUnresolvedReply=true");
     Map<String, Object> noRaidOv = sendMemberAction(dao, 679, RaidInstanceService.OP_UPDATE_STAGE_STATE);
-    check(Integer.valueOf(1).equals(noRaidOv.get("Result"))
+    check(!noRaidOv.containsKey("Result")
+        && Long.valueOf(0L).equals(noRaidOv.get("StageStateStartTime"))
         && Boolean.TRUE.equals(noRaidOv.get("zenith.suppressUnresolvedReply")),
         "no-active-raid OP_UPDATE_STAGE_STATE suppresses reply");
     check(RaidInstanceService.advancePhase(dao, raid, 100) == 2, "stage suppress phase 2");
     Map<String, Object> leaderOkOv = sendMemberAction(dao, 671, RaidInstanceService.OP_UPDATE_STAGE_STATE);
-    check(Integer.valueOf(0).equals(leaderOkOv.get("Result"))
+    check(!leaderOkOv.containsKey("Result")
+        && leaderOkOv.get("StageStateStartTime") instanceof Long ts && ts > 0L
+        && leaderOkOv.get("ChangeStateStageList") instanceof ContainerPayload stagePayload
+        && stagePayload.arrayItems().size() == 2
         && !Boolean.TRUE.equals(leaderOkOv.get("zenith.suppressUnresolvedReply")),
-        "valid leader OP_UPDATE_STAGE_STATE returns Result=0 without suppression");
+        "valid leader OP_UPDATE_STAGE_STATE returns non-zero timestamp and stages without suppression");
     RaidInstanceService.onDisconnect(dao, 671);
     RaidInstanceService.onDisconnect(dao, 672);
   }
@@ -1226,6 +1251,242 @@ public final class PhaseEPvpRaidRegression {
         "owner session LEFT");
     check("LEFT".equals(queryStr(dao, "SELECT status FROM p12_autobattle_session WHERE character_id=832")),
         "disbanded guest session LEFT");
+  }
+
+  private record DecodedRaidListItem(
+      int raidSerial, String title, String regionId, long leaderAccountId,
+      int stateCode, int currentPhase, int maxPhases, int memberCount, boolean isRecruit) {}
+
+  private record DecodedRaidListReply(
+      boolean isSuccess, List<DecodedRaidListItem> items, long currentPage, int totalPage) {}
+
+  private static DecodedRaidListReply decodeRaidListReply(byte[] body) {
+    PacketReader reader = new PacketReader(body);
+    boolean isSuccess = reader.u8() == 1;
+    check(reader.u16() == 37753 && reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG,
+        "RaidListInfo array header mismatch");
+    int count = (int) reader.u32();
+    List<DecodedRaidListItem> items = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i), "RaidListInfo item tag mismatch");
+      check(reader.u16() == RaidInstanceService.RaidWire.RAID_LIST_ELEM_TYPE16,
+          "RaidListInfo elemType16 mismatch");
+      int serial = (int) reader.u32();
+      String title = RaidInstanceService.RaidWire.readWideStringSafe(reader);
+      String region = RaidInstanceService.RaidWire.readWideStringSafe(reader);
+      long leaderAcc = reader.u64();
+      int stateCode = (int) reader.u32();
+      int curPhase = (int) reader.u32();
+      int maxPhases = (int) reader.u32();
+      int memberCount = (int) reader.u32();
+      boolean isRecruit = reader.u8() == 1;
+      items.add(new DecodedRaidListItem(
+          serial, title, region, leaderAcc, stateCode, curPhase, maxPhases, memberCount, isRecruit));
+    }
+    long currentPage = reader.u32();
+    int totalPage = (int) reader.u32();
+    check(reader.remaining() == 0, "Unread bytes in RequestRaidList reply: " + reader.remaining());
+    return new DecodedRaidListReply(isSuccess, items, currentPage, totalPage);
+  }
+
+  private static void assertSchemaAlignedKeys(int c2sOpcode, Map<String, Object> overrides) {
+    var schema = P12BinaryWireCodec.route(c2sOpcode);
+    check(schema != null, "missing schema for opcode 0x" + Integer.toHexString(c2sOpcode));
+    Set<String> allowed = new HashSet<>();
+    for (var field : schema.fields()) {
+      allowed.add(field.name());
+      allowed.add(field.indexedKey());
+    }
+    for (String key : overrides.keySet()) {
+      if ("zenith.suppressUnresolvedReply".equals(key)) {
+        continue;
+      }
+      check(allowed.contains(key),
+          "Dirty non-schema key '" + key + "' for opcode 0x" + Integer.toHexString(c2sOpcode));
+    }
+  }
+
+  private static Map<String, Object> sendRaidPacket(
+      P12WaveStateDao dao, int actorId, Session session, int opcode, byte[] body) {
+    Map<String, Object> ov = new LinkedHashMap<>();
+    RaidInstanceService.handlePacket(dao, actorId, session, new Packet(opcode, body), ov);
+    assertSchemaAlignedKeys(opcode, ov);
+    return ov;
+  }
+
+  private static void testRaidWireCodecAndSchemaAlignment(P12WaveStateDao dao) throws Exception {
+    Session leaderSession = new Session("raid-wire-lead", new io.netty.channel.embedded.EmbeddedChannel(),
+        org.jfzr.session.Stage.GAME);
+    leaderSession.account("LeadAccount901");
+    leaderSession.accountId(901000L);
+    Session mateSession = new Session("raid-wire-mate", new io.netty.channel.embedded.EmbeddedChannel(),
+        org.jfzr.session.Stage.GAME);
+    mateSession.account("MateAccount902");
+    mateSession.accountId(902000L);
+
+    // 1. CreateRaid C2S decoding + S2C exact schema & containers (Serial, LeaderOidAccount, Members, StageInfos)
+    byte[] createBody = new PacketWriter()
+        .bytes(RoleListBuilder.wstr("WireAlpha"))
+        .bytes(RoleListBuilder.wstr("RgRd03"))
+        .u8(0)
+        .toByteArray();
+    Map<String, Object> createOv = sendRaidPacket(
+        dao, 901, leaderSession, RaidInstanceService.OP_CREATE_RAID, createBody);
+    check(Integer.valueOf(0).equals(createOv.get("Result")), "CreateRaid Result=0");
+    check(!createOv.containsKey("RaidSerial"), "CreateRaid must not contain dirty RaidSerial key");
+    int serial = ((Number) createOv.get("Serial")).intValue();
+    check(serial > 0, "CreateRaid returns non-zero Serial");
+    check(Long.valueOf(901000L).equals(createOv.get("LeaderOidAccount")),
+        "CreateRaid uses real Session.accountId()");
+    check("WireAlpha".equals(createOv.get("Title"))
+        && "RgRd03".equals(createOv.get("RegionId"))
+        && "RgRd03_WaitingVillage".equals(createOv.get("WaitingVillageId"))
+        && Boolean.FALSE.equals(createOv.get("IsRecruit"))
+        && "LeadAccount901".equals(createOv.get("AccountId")),
+        "CreateRaid S2C fields decoded from C2S and SoloRaidDirector");
+    check(createOv.get("Members") instanceof ContainerPayload membersPayload
+        && membersPayload.arrayItems().size() == 1, "CreateRaid Members container has leader");
+    check(createOv.get("StageInfos") instanceof ContainerPayload stageMapPayload
+        && stageMapPayload.mapEntries().size() == 4, "CreateRaid RgRd03 StageInfos map has 4 phases");
+    Packet createWire = P12BinaryWireCodec.encodeReply(
+        P12BinaryWireCodec.route(RaidInstanceService.OP_CREATE_RAID), createOv);
+    check(createWire.opcode() == 0xB6A8 && createWire.body().length > 40, "CreateRaid wire encoded");
+
+    // 2. RequestRaidList with RegionId filter & page clamping (page=0 -> 1)
+    byte[] listQueryBody = new PacketWriter()
+        .bytes(RoleListBuilder.wstr("RgRd03"))
+        .u32(0)
+        .toByteArray();
+    List<Packet> listReplies = new ArrayList<>();
+    P12RaidQueries.respond(dao, P12BinaryWireCodec.route(RaidInstanceService.OP_REQ_RAID_LIST),
+        new Packet(RaidInstanceService.OP_REQ_RAID_LIST, listQueryBody), listReplies::add);
+    check(listReplies.size() == 1, "filtered RequestRaidList emitted");
+    DecodedRaidListReply filteredList = decodeRaidListReply(listReplies.get(0).body());
+    check(filteredList.isSuccess() && filteredList.currentPage() == 1L && filteredList.totalPage() == 1
+        && filteredList.items().size() == 1
+        && filteredList.items().get(0).raidSerial() == serial
+        && "WireAlpha".equals(filteredList.items().get(0).title())
+        && !filteredList.items().get(0).isRecruit()
+        && filteredList.items().get(0).maxPhases() == 4,
+        "RequestRaidList filtered and clamped page decoded accurately");
+
+    // 3. EditRaid C2S decoding & S2C alignment
+    byte[] editBody = new PacketWriter()
+        .bytes(RoleListBuilder.wstr("WireAlphaEdited"))
+        .u8(1)
+        .toByteArray();
+    Map<String, Object> editOv = sendRaidPacket(
+        dao, 901, leaderSession, RaidInstanceService.OP_EDIT_RAID, editBody);
+    check(Integer.valueOf(0).equals(editOv.get("Result"))
+        && "WireAlphaEdited".equals(editOv.get("Title"))
+        && Boolean.TRUE.equals(editOv.get("IsRecruit")), "EditRaid updated title and recruit flag");
+
+    // 4. RequestJoinRaid -> RequestJoinRaidList / RegisterJoinRaidList -> AnswerJoinRaid -> RequestRaidSimpleInfo
+    Map<String, Object> reqJoinOv = sendRaidPacket(
+        dao, 902, mateSession, RaidInstanceService.OP_REQ_JOIN_RAID,
+        new PacketWriter().u32(serial).toByteArray());
+    check(Integer.valueOf(0).equals(reqJoinOv.get("Result"))
+        && Integer.valueOf(serial).equals(reqJoinOv.get("RaidSerial"))
+        && Long.valueOf(902000L).equals(reqJoinOv.get("OidAccount")),
+        "RequestJoinRaid registered requester");
+
+    Map<String, Object> joinListOv = sendRaidPacket(
+        dao, 901, leaderSession, RaidInstanceService.OP_REQ_JOIN_LIST,
+        new PacketWriter().u32(serial).toByteArray());
+    check(Integer.valueOf(0).equals(joinListOv.get("Result"))
+        && !joinListOv.containsKey("IsSuccess")
+        && !joinListOv.containsKey("CurrentPage")
+        && !joinListOv.containsKey("TotalPage")
+        && joinListOv.get("Requesters") instanceof ContainerPayload reqPayload
+        && reqPayload.arrayItems().size() == 1,
+        "RequestJoinRaidList aligns exact schema (Result + Requesters only)");
+
+    Map<String, Object> regJoinListOv = sendRaidPacket(
+        dao, 901, leaderSession, RaidInstanceService.OP_REG_JOIN_LIST,
+        new PacketWriter().bytes(RoleListBuilder.wstr("RgRd03")).u32(1).toByteArray());
+    check(Boolean.TRUE.equals(regJoinListOv.get("IsSuccess"))
+        && Long.valueOf(1L).equals(regJoinListOv.get("CurrentPage"))
+        && Integer.valueOf(1).equals(regJoinListOv.get("TotalPage"))
+        && regJoinListOv.get("Requesters") instanceof ContainerPayload regReqPayload
+        && regReqPayload.arrayItems().size() == 1,
+        "RegisterJoinRaidList encodes Requesters and pagination");
+
+    byte[] answerBody = new PacketWriter().u32(serial).u64(902L).u32(1).toByteArray();
+    Map<String, Object> answerOv = sendRaidPacket(
+        dao, 901, leaderSession, RaidInstanceService.OP_ANSWER_JOIN, answerBody);
+    check(Integer.valueOf(0).equals(answerOv.get("Result"))
+        && Long.valueOf(902L).equals(answerOv.get("AcceptedOidPlayer"))
+        && Long.valueOf(902000L).equals(answerOv.get("OidAccount")),
+        "AnswerJoinRaid accepted requester into raid");
+
+    Map<String, Object> simpleOv = sendRaidPacket(
+        dao, 901, leaderSession, RaidInstanceService.OP_REQ_SIMPLE_INFO,
+        new PacketWriter().u32(serial).toByteArray());
+    check(Integer.valueOf(0).equals(simpleOv.get("Result"))
+        && Integer.valueOf(serial).equals(simpleOv.get("Serial"))
+        && "WireAlphaEdited".equals(simpleOv.get("Title"))
+        && simpleOv.get("Members") instanceof ContainerPayload simpleMembers
+        && simpleMembers.arrayItems().size() == 2,
+        "RequestRaidSimpleInfo encodes both members");
+
+    // 5. ChangeRaidReadyState bidirectional (ready=1 -> MemberState=2, ready=0 -> MemberState=1)
+    Map<String, Object> readyOn = sendRaidPacket(
+        dao, 902, mateSession, RaidInstanceService.OP_CHANGE_READY, new byte[] {1});
+    check(Integer.valueOf(0).equals(readyOn.get("Result"))
+        && Integer.valueOf(2).equals(readyOn.get("MemberState"))
+        && Long.valueOf(902L).equals(readyOn.get("OidPlayer")),
+        "ChangeRaidReadyState ready=1 -> MemberState=2");
+    Map<String, Object> readyOff = sendRaidPacket(
+        dao, 902, mateSession, RaidInstanceService.OP_CHANGE_READY, new byte[] {0});
+    check(Integer.valueOf(0).equals(readyOff.get("Result"))
+        && Integer.valueOf(1).equals(readyOff.get("MemberState"))
+        && Long.valueOf(902L).equals(readyOff.get("OidPlayer")),
+        "ChangeRaidReadyState ready=0 -> MemberState=1");
+
+    // 6. SetRaidParty + UpdateRaidMemberInfo
+    Map<String, Object> setPartyOv = sendRaidPacket(
+        dao, 901, leaderSession, RaidInstanceService.OP_SET_RAID_PARTY,
+        new PacketWriter().u64(902L).u32(2).toByteArray());
+    check(Integer.valueOf(0).equals(setPartyOv.get("Result"))
+        && Long.valueOf(2L).equals(setPartyOv.get("NewPartyType")),
+        "SetRaidParty moved member to party 2");
+    Map<String, Object> updateMembersOv = sendRaidPacket(
+        dao, 901, leaderSession, RaidInstanceService.OP_UPDATE_MEMBER_INFO, new byte[0]);
+    check(updateMembersOv.get("UpdateMemberInfos") instanceof ContainerPayload updMembers
+        && updMembers.arrayItems().size() == 2,
+        "UpdateRaidMemberInfo encodes 2 members");
+
+    // 7. LeaveRaid leader handoff (AccountId + ChangeLeaderOidAccount, no PlayerId)
+    Map<String, Object> leaveOv = sendRaidPacket(
+        dao, 901, leaderSession, RaidInstanceService.OP_LEAVE_RAID, new byte[0]);
+    check(Integer.valueOf(0).equals(leaveOv.get("Result"))
+        && !leaveOv.containsKey("PlayerId")
+        && "LeadAccount901".equals(leaveOv.get("AccountId"))
+        && Long.valueOf(902000L).equals(leaveOv.get("ChangeLeaderOidAccount"))
+        && Long.valueOf(901L).equals(leaveOv.get("OidPlayer")),
+        "LeaveRaid returns AccountId and transferred ChangeLeaderOidAccount without PlayerId");
+
+    // 8. Negative tests: truncated / malformed C2S bodies must fail cleanly without throwing
+    Map<String, Object> badCreate = sendRaidPacket(
+        dao, 903, null, RaidInstanceService.OP_CREATE_RAID, new byte[] {0x05, 0x00, 0x41, 0x00});
+    check(Integer.valueOf(1).equals(badCreate.get("Result"))
+        && Integer.valueOf(0).equals(badCreate.get("Serial")),
+        "truncated CreateRaid body rejected safely");
+    Map<String, Object> badReady = sendRaidPacket(
+        dao, 902, mateSession, RaidInstanceService.OP_CHANGE_READY, new byte[] {0x02});
+    check(Integer.valueOf(1).equals(badReady.get("Result")),
+        "invalid bool byte in ChangeRaidReadyState rejected");
+    Map<String, Object> badList = sendRaidPacket(
+        dao, 902, mateSession, RaidInstanceService.OP_REQ_RAID_LIST, new byte[] {0x04, 0x00});
+    check(Boolean.FALSE.equals(badList.get("IsSuccess")),
+        "truncated RequestRaidList body returns IsSuccess=false");
+    Map<String, Object> badSimple = sendRaidPacket(
+        dao, 902, mateSession, RaidInstanceService.OP_REQ_SIMPLE_INFO, new byte[0]);
+    check(Integer.valueOf(1).equals(badSimple.get("Result")),
+        "empty RequestRaidSimpleInfo rejected");
+
+    // Cleanup
+    RaidInstanceService.onDisconnect(dao, 902);
   }
 
   private static int queryInt(P12WaveStateDao dao, String sql) throws Exception {

@@ -202,7 +202,26 @@ public final class SoloRaidDirector {
     }
   }
 
+  public static final String DEFAULT_REGION_ID = "RgRd01";
   public static final int DEFAULT_MAX_RETRIES = 3;
+
+  public record RegionSpec(
+      String regionId, int maxPhases, String waitingVillageId, int clearLimitSeconds) {}
+
+  public static RegionSpec resolveRegionSpec(String regionId) {
+    String normalized = normalizeRegionId(regionId);
+    String target = normalized == null ? DEFAULT_REGION_ID : normalized;
+    return switch (target) {
+      case "RgRd01" -> new RegionSpec("RgRd01", 3, "RgRd01_WaitingVillage", 1800);
+      case "RgRd02" -> new RegionSpec("RgRd02", 3, "RgRd02_WaitingVillage", 1800);
+      case "RgRd03" -> new RegionSpec("RgRd03", 4, "RgRd03_WaitingVillage", 2400);
+      case "RgRd04" -> new RegionSpec("RgRd04", 3, "RgRd04_WaitingVillage", 1800);
+      case "RgRd05" -> new RegionSpec("RgRd05", 4, "RgRd05_WaitingVillage", 2400);
+      case "RgRd06" -> new RegionSpec("RgRd06", 3, "RgRd06_WaitingVillage", 1800);
+      case "RgRd07" -> new RegionSpec("RgRd07", 5, "RgRd07_WaitingVillage", 3000);
+      default -> new RegionSpec(target, 3, target + "_WaitingVillage", 1800);
+    };
+  }
 
   private static final Pattern WEEK_KEY_PATTERN =
       Pattern.compile("^(\\d{4})-W(0[1-9]|[1-4]\\d|5[0-3])$");
