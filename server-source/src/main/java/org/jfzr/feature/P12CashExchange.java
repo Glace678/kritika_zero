@@ -22,6 +22,7 @@ import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.CashEscrow;
 import org.jfzr.economy.zenith.EconomyEnvelope;
+import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.P12EconomyService.CashExchangeOrderView;
 import org.jfzr.protocol.Packet;
@@ -175,7 +176,7 @@ final class P12CashExchange {
   private static P12StockSaveBridge.Outcome executeUnregisterInTx(
       Connection connection, int characterId, long orderId, long nowMillis) throws SQLException {
     if (P12StockSaveBridge.isEnabled() && TradeModels.tableExists(connection, "game_character")) {
-      if (!StockLedgerRows.hasStockCharacter(connection, characterId)) {
+      if (!hasActiveStockCharacter(connection, characterId)) {
         throw new BusinessRejectionException("Unknown stock owner");
       }
       long refundGold = StockLedgerRows.cancelListedOrderInTx(connection, orderId, characterId, nowMillis);
@@ -183,8 +184,14 @@ final class P12CashExchange {
         throw new BusinessRejectionException("Order not LISTED for seller");
       }
       var quote = CashEscrow.withdraw(connection, orderId, characterId, refundGold);
-      long nextGold = StockLedgerRows.adjustCharacterWallet(connection, characterId, refundGold, 0L)[0];
-      quote.cancel(connection, nextGold);
+      refundEscrowedGoldInTx(
+          connection,
+          quote,
+          characterId,
+          refundGold,
+          "cash_exchange:unregister:" + orderId,
+          "点券挂单撤单退回",
+          "您的点券交易所挂单已撤销，因钱包余额接近上限，剩余托管金币已随信退回。");
       markMetaTerminalInTx(connection, orderId, "CANCELLED", nowMillis);
       return P12StockSaveBridge.Outcome.COMMITTED;
     }
@@ -284,7 +291,7 @@ final class P12CashExchange {
       long nowMillis)
       throws SQLException {
     if (stockEnabled && TradeModels.tableExists(connection, "game_character")) {
-      if (!StockLedgerRows.hasStockCharacter(connection, characterId)) {
+      if (!hasActiveStockCharacter(connection, characterId)) {
         throw new BusinessRejectionException("Unknown stock owner");
       }
       long nextGold = StockLedgerRows.adjustCharacterWallet(connection, characterId, -goldAmount, 0L)[0];
@@ -379,7 +386,7 @@ final class P12CashExchange {
       long nowMillis)
       throws SQLException {
     if (P12StockSaveBridge.isEnabled() && TradeModels.tableExists(connection, "game_character")) {
-      if (!StockLedgerRows.hasStockCharacter(connection, buyerId)) {
+      if (!hasActiveStockCharacter(connection, buyerId)) {
         throw new BusinessRejectionException("Unknown stock owner");
       }
       if (!StockLedgerRows.claimIdemInTx(connection, buyerId, idemKey, "CashExchange.BuyGold", nowMillis)) {
@@ -391,18 +398,38 @@ final class P12CashExchange {
         throw new BusinessRejectionException("Exchange order unavailable");
       }
       var quote = CashEscrow.withdraw(connection, orderId, order.sellerCharacterId(), order.goldAmount());
+      assertOrderNotExpiredInTx(connection, orderId, nowMillis);
       if (buyerId == quote.seller() || declaredDiaCost != quote.dia() || declaredGold != quote.gold()) {
         throw new BusinessRejectionException("Order terms do not match the seller quote");
       }
+      if (!hasActiveStockCharacter(connection, quote.seller())) {
+        throw new BusinessRejectionException("Seller character unavailable");
+      }
       long[] buyer = StockLedgerRows.adjustCharacterWallet(connection, buyerId, quote.gold(), -quote.dia());
-      long[] seller = StockLedgerRows.adjustCharacterWallet(connection, quote.seller(), 0L, quote.dia());
-      quote.match(connection, buyerId, buyer, seller);
+      long sellerCurrentDia = StockLedgerRows.readCharacterWallet(connection, quote.seller())[1];
+      if (quote.dia() <= (long) Integer.MAX_VALUE - sellerCurrentDia) {
+        long[] seller = StockLedgerRows.adjustCharacterWallet(connection, quote.seller(), 0L, quote.dia());
+        quote.match(connection, buyerId, buyer, seller);
+      } else {
+        settleBuySellerDiaToMailInTx(
+            connection,
+            orderId,
+            buyerId,
+            quote.seller(),
+            quote.gold(),
+            quote.dia(),
+            0L,
+            buyer,
+            "settle:exchange:" + orderId,
+            "cash_exchange:buy:" + orderId);
+      }
       markMetaTerminalInTx(connection, orderId, "MATCHED", nowMillis);
       return P12StockSaveBridge.Outcome.COMMITTED;
     }
     if (!tryMatchFallbackOrderInTx(connection, orderId, nowMillis)) {
       throw new BusinessRejectionException("Order already matched or unavailable");
     }
+    assertOrderNotExpiredInTx(connection, orderId, nowMillis);
     if (!StockLedgerRows.claimIdemInTx(connection, buyerId, idemKey, "CashExchange.BuyGold", nowMillis)) {
       throw new BusinessRejectionException("Duplicate BuyGold idempotency key");
     }
@@ -423,7 +450,7 @@ final class P12CashExchange {
       }
     }
     if (status == null) {
-      return true;
+      return false;
     }
     if (!"LISTED".equals(status)) {
       return false;
@@ -479,19 +506,44 @@ final class P12CashExchange {
     if (buyerId == sellerId || !isExactRatio(buyGold, buyDia, remGold, remDia)) {
       throw new BusinessRejectionException("Invalid partial quote");
     }
-    if (!StockLedgerRows.hasStockCharacter(connection, buyerId)) {
+    if (!hasActiveStockCharacter(connection, buyerId)) {
       throw new BusinessRejectionException("Unknown buyer");
+    }
+    if (!hasActiveStockCharacter(connection, sellerId)) {
+      throw new BusinessRejectionException("Seller character unavailable");
     }
     applyPartialEscrowUpdate(connection, orderId, sellerId, remGold, remDia, buyGold, buyDia, nowMillis);
     long[] buyer = StockLedgerRows.adjustCharacterWallet(connection, buyerId, buyGold, -buyDia);
-    long[] seller = StockLedgerRows.adjustCharacterWallet(connection, sellerId, 0L, buyDia);
     String escrowAcct = "exchange:" + orderId;
     long nextRemGold = remGold - buyGold;
     String partialKey = "partial:" + escrowAcct + ":" + buyerId + ":" + remGold + ":" + nextRemGold;
-    var journal = new UnifiedGameLedgerRepository(connection, OP_CASH_EXCHANGE_BUY_GOLD, partialKey);
-    journal.transfer(escrowAcct, UnifiedGameLedgerRepository.player(buyerId), "GOLD", 0, buyGold, nextRemGold, buyer[0]);
-    journal.transfer(UnifiedGameLedgerRepository.player(buyerId), UnifiedGameLedgerRepository.player(sellerId),
-        "DIA", 0, buyDia, buyer[1], seller[1]);
+    long sellerCurrentDia = StockLedgerRows.readCharacterWallet(connection, sellerId)[1];
+    if (buyDia <= (long) Integer.MAX_VALUE - sellerCurrentDia) {
+      long[] seller = StockLedgerRows.adjustCharacterWallet(connection, sellerId, 0L, buyDia);
+      var journal = new UnifiedGameLedgerRepository(connection, OP_CASH_EXCHANGE_BUY_GOLD, partialKey);
+      journal.transfer(
+          escrowAcct, UnifiedGameLedgerRepository.player(buyerId), "GOLD", 0, buyGold, nextRemGold, buyer[0]);
+      journal.transfer(
+          UnifiedGameLedgerRepository.player(buyerId),
+          UnifiedGameLedgerRepository.player(sellerId),
+          "DIA",
+          0,
+          buyDia,
+          buyer[1],
+          seller[1]);
+    } else {
+      settleBuySellerDiaToMailInTx(
+          connection,
+          orderId,
+          buyerId,
+          sellerId,
+          buyGold,
+          buyDia,
+          nextRemGold,
+          buyer,
+          partialKey,
+          "cash_exchange:buy_partial:" + orderId + ":" + buyerId + ":" + remGold + ":" + nextRemGold);
+    }
     updatePartialMeta(connection, orderId, nextRemGold, remDia - buyDia, nowMillis);
     return P12StockSaveBridge.Outcome.COMMITTED;
   }
@@ -677,11 +729,44 @@ final class P12CashExchange {
       return;
     }
     long refundGold = escrow[1];
-    if (!StockLedgerRows.hasStockCharacter(connection, sellerId)) {
+    if (!hasActiveStockCharacter(connection, sellerId)) {
       CashEscrow.forfeitOrphan(connection, orderId, sellerId, refundGold);
       return;
     }
     var quote = CashEscrow.withdraw(connection, orderId, sellerId, refundGold);
+    refundEscrowedGoldInTx(
+        connection,
+        quote,
+        sellerId,
+        refundGold,
+        "cash_exchange:expire:" + orderId,
+        "点券挂单到期退回",
+        "您的点券交易所挂单已到期，因钱包余额接近上限，剩余托管金币已随信退回。");
+  }
+
+  private static boolean hasActiveStockCharacter(Connection connection, int characterId)
+      throws SQLException {
+    String sql =
+        TradeModels.columnExists(connection, "game_character", "delete_at")
+            ? "SELECT 1 FROM game_character WHERE id = ? AND delete_at IS NULL LIMIT 1"
+            : "SELECT 1 FROM game_character WHERE id = ? LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setInt(1, characterId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static void refundEscrowedGoldInTx(
+      Connection connection,
+      CashEscrow quote,
+      int sellerId,
+      long refundGold,
+      String mailSourceKey,
+      String mailTitle,
+      String mailContent)
+      throws SQLException {
     long currentGold = StockLedgerRows.readCharacterWallet(connection, sellerId)[0];
     if (refundGold <= (long) Integer.MAX_VALUE - currentGold) {
       long nextGold = StockLedgerRows.adjustCharacterWallet(connection, sellerId, refundGold, 0L)[0];
@@ -692,15 +777,63 @@ final class P12CashExchange {
         MailService.deliverCurrencyMail(
             connection,
             sellerId,
-            "cash_exchange:expire:" + orderId,
-            "点券挂单到期退回",
-            "您的点券交易所挂单已到期，因钱包余额接近上限，剩余托管金币已随信退回。",
+            mailSourceKey,
+            mailTitle,
+            mailContent,
             Math.toIntExact(refundGold),
             0L,
             0L,
             "点券交易所",
             "CASH_EXCHANGE");
     quote.cancelToMail(connection, mailId);
+  }
+
+  private static void settleBuySellerDiaToMailInTx(
+      Connection connection,
+      long orderId,
+      int buyerId,
+      int sellerId,
+      long buyGold,
+      long buyDia,
+      long escrowGoldAfter,
+      long[] buyerWallet,
+      String ledgerKey,
+      String mailSourceKey)
+      throws SQLException {
+    long mailId =
+        MailService.deliverCurrencyMail(
+            connection,
+            sellerId,
+            mailSourceKey,
+            "点券挂单成交点券",
+            "您的点券交易所挂单已成交，因点券余额接近上限，所得点券已随信发放。",
+            0,
+            buyDia,
+            0L,
+            "点券交易所",
+            "CASH_EXCHANGE");
+    if (mailId <= 0L) {
+      throw new BusinessRejectionException("Invalid settlement mail id");
+    }
+    StockIdentity.assertWallet(connection, buyerId, buyerWallet[0], buyerWallet[1]);
+    String escrowAcct = "exchange:" + orderId;
+    var journal = new UnifiedGameLedgerRepository(connection, OP_CASH_EXCHANGE_BUY_GOLD, ledgerKey);
+    journal.transfer(
+        escrowAcct,
+        UnifiedGameLedgerRepository.player(buyerId),
+        "GOLD",
+        0,
+        buyGold,
+        escrowGoldAfter,
+        buyerWallet[0]);
+    journal.transfer(
+        UnifiedGameLedgerRepository.player(buyerId),
+        "escrow:mail:" + sellerId + ":" + mailId,
+        "DIA",
+        0,
+        buyDia,
+        buyerWallet[1],
+        buyDia);
   }
 
   static List<CashExchangeOrderView> listActiveOrders(
