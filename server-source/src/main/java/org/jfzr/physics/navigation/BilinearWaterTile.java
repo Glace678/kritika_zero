@@ -25,8 +25,11 @@ import org.jfzr.physics.navigation.WaterNavigation.Surface;
 public final class BilinearWaterTile {
     private static final MathContext BELOW = new MathContext(50, RoundingMode.FLOOR);
     private static final MathContext ABOVE = new MathContext(50, RoundingMode.CEILING);
+    private static final MathContext AXIS = new MathContext(50, RoundingMode.HALF_EVEN);
     private final Tile bounds;
     private final List<BigDecimal> depths;
+    private final BigDecimal minDepth;
+    private final BigDecimal maxDepth;
     private final BigDecimal minX;
     private final BigDecimal minZ;
     private final BigDecimal maxX;
@@ -46,6 +49,8 @@ public final class BilinearWaterTile {
             throw new IllegalArgumentException("Bilinear interpolation requires SW, SE, NE, NW corners");
         }
         depths = vertices.stream().map(vertex -> new BigDecimal(vertex.y())).toList();
+        minDepth = depths.stream().min(BigDecimal::compareTo).orElseThrow();
+        maxDepth = depths.stream().max(BigDecimal::compareTo).orElseThrow();
         minX = new BigDecimal(bounds.minimum().x());
         minZ = new BigDecimal(bounds.minimum().y());
         maxX = new BigDecimal(bounds.maximum().x());
@@ -60,6 +65,11 @@ public final class BilinearWaterTile {
     }
 
     public record DepthBounds(double lower, double upper) {
+        public DepthBounds {
+            if (!Double.isFinite(lower) || !Double.isFinite(upper) || lower > upper) {
+                throw new IllegalArgumentException("Depth bounds must be finite and ordered");
+            }
+        }
     }
 
     public Tile bounds() {
@@ -72,8 +82,9 @@ public final class BilinearWaterTile {
 
     public DepthBounds depthAt(Point2 world) {
         BigDecimal numerator = depthNumerator(world);
-        return new DepthBounds(roundOut(numerator.divide(denominator, BELOW), false),
-            roundOut(numerator.divide(denominator, ABOVE), true));
+        BigDecimal below = numerator.divide(denominator, BELOW).max(minDepth);
+        BigDecimal above = numerator.divide(denominator, ABOVE).min(maxDepth);
+        return new DepthBounds(roundOut(below, false), roundOut(above, true));
     }
 
     private BigDecimal depthNumerator(Point2 world) {
@@ -97,13 +108,16 @@ public final class BilinearWaterTile {
             throw new IllegalArgumentException("Modeled depth is outside finite binary64 range");
         }
         int direction = new BigDecimal(rounded).compareTo(value);
+        double adjusted = rounded;
         if (upward && direction < 0) {
-            return Math.nextUp(rounded);
+            adjusted = Math.nextUp(rounded);
+        } else if (!upward && direction > 0) {
+            adjusted = Math.nextDown(rounded);
         }
-        if (!upward && direction > 0) {
-            return Math.nextDown(rounded);
+        if (!Double.isFinite(adjusted)) {
+            throw new IllegalArgumentException("Modeled depth is outside finite binary64 range");
         }
-        return rounded;
+        return adjusted;
     }
 
     public List<Cell> subdivide(int divisions) {
@@ -127,11 +141,25 @@ public final class BilinearWaterTile {
     private static double[] axis(double minimum, double maximum, int divisions) {
         double[] coordinates = new double[divisions + 1];
         coordinates[0] = minimum;
+        BigDecimal min = new BigDecimal(minimum);
+        BigDecimal max = new BigDecimal(maximum);
+        BigDecimal divisor = BigDecimal.valueOf(divisions);
         for (int index = 1; index < divisions; index++) {
-            double fraction = (double) index / divisions;
-            coordinates[index] = Math.fma(fraction, maximum - minimum, minimum);
+            BigDecimal weighted = min.multiply(BigDecimal.valueOf(divisions - index))
+                .add(max.multiply(BigDecimal.valueOf(index)));
+            double coordinate = weighted.divide(divisor, AXIS).doubleValue();
+            if (!Double.isFinite(coordinate)) {
+                throw new IllegalArgumentException("Subdivision coordinate is outside finite binary64 range");
+            }
+            coordinates[index] = coordinate;
         }
         coordinates[divisions] = maximum;
+        for (int index = 0; index < divisions; index++) {
+            if (!(coordinates[index] < coordinates[index + 1])) {
+                throw new IllegalArgumentException(
+                    "Subdivision granularity exceeds binary64 precision for axis [" + minimum + ", " + maximum + "]");
+            }
+        }
         return coordinates;
     }
 
