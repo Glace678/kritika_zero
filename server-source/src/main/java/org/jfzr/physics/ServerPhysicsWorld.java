@@ -30,6 +30,9 @@ public final class ServerPhysicsWorld {
   private final Map<Integer, Vec> positions = new HashMap<>();
   private final boolean enabled;
   private static final Vec HULL = new Vec(.2, .35, .2);
+  private static final double SKIN_EPS = 1e-4;
+  private static final double MICRO_STEP_EPS = 1e-6;
+  private static final int MAX_SLIDE_ITERS = 4;
 
   public ServerPhysicsWorld(
       boolean enabled,
@@ -148,13 +151,78 @@ public final class ServerPhysicsWorld {
         origin.z() * 0.5 + target.z() * 0.5);
   }
 
-  private SweepOutcome sweepSegment(Vec origin, Vec target) {
-    Vec move = target.minus(origin);
-    var hit = firstHit(origin, move);
-    if (hit == null) {
-      return new SweepOutcome(target, null);
+  private static double dot(Vec a, Vec b) {
+    return a.x() * b.x() + a.y() * b.y() + a.z() * b.z();
+  }
+
+  private static double safeAdvanceFraction(double hitT, double segLen) {
+    if (hitT <= 0.0) {
+      return 0.0;
     }
-    return new SweepOutcome(origin.add(move.scale(Math.max(0, hit.t() - 1e-6))), hit);
+    double backoffT;
+    if (segLen <= 0.0) {
+      backoffT = hitT;
+    } else if (Double.isFinite(segLen)) {
+      backoffT = Math.min(hitT, SKIN_EPS / segLen);
+    } else {
+      backoffT = 0.0;
+    }
+    double safeT = Math.max(0.0, hitT - backoffT);
+    if (safeT >= hitT) {
+      safeT = Math.max(0.0, Math.nextDown(hitT));
+    }
+    return safeT;
+  }
+
+  private static Vec removeNormalPenetration(Vec remaining, Vec normal) {
+    double normalLenSq = dot(normal, normal);
+    if (normalLenSq <= 0.0) {
+      return Vec.ZERO;
+    }
+    double into = dot(remaining, normal);
+    if (into >= 0.0) {
+      return remaining;
+    }
+    return remaining.minus(normal.scale(into / normalLenSq));
+  }
+
+  private static boolean penetratesPriorPlanes(Vec slide, Vec[] normals, int count) {
+    for (int i = 0; i < count; i++) {
+      if (dot(slide, normals[i]) < 0.0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private SweepOutcome sweepSegment(Vec origin, Vec target) {
+    Vec current = origin;
+    Vec remaining = target.minus(origin);
+    SweptColliderCCD.Hit firstHit = null;
+    Vec[] hitNormals = new Vec[MAX_SLIDE_ITERS];
+    int normalCount = 0;
+
+    for (int iter = 0; iter < MAX_SLIDE_ITERS; iter++) {
+      var hit = firstHit(current, remaining);
+      if (hit == null) {
+        Vec end = iter == 0 ? target : current.add(remaining);
+        return new SweepOutcome(end, firstHit);
+      }
+      if (firstHit == null) {
+        firstHit = hit;
+      }
+      double safeT = safeAdvanceFraction(hit.t(), remaining.length());
+      current = current.add(remaining.scale(safeT));
+      Vec leftover = remaining.scale(Math.max(0.0, 1.0 - safeT));
+      Vec slide = removeNormalPenetration(leftover, hit.normal());
+      if (slide.length() <= MICRO_STEP_EPS
+          || penetratesPriorPlanes(slide, hitNormals, normalCount)) {
+        break;
+      }
+      hitNormals[normalCount++] = hit.normal();
+      remaining = slide;
+    }
+    return new SweepOutcome(current, firstHit);
   }
 
   private SweepOutcome sweep(Vec origin, Vec target) {
