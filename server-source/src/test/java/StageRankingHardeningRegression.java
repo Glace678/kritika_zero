@@ -3,6 +3,14 @@
 // 【线程模型与不变量】单 JVM 隔离临时库，测试结束清理临时文件，不触碰生产数据库。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更排行榜分页、边界校验或公会榜聚合逻辑后运行本回归。
 
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -10,20 +18,30 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.feature.StageGradedRewardStore;
 import org.jfzr.feature.StageRankingStore;
+import org.jfzr.game.GameContext;
+import org.jfzr.handler.GameHandler;
+import org.jfzr.protocol.ClientUplinkTable;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.pvp.RankingPersistenceService;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class StageRankingHardeningRegression {
   private static int assertions;
@@ -54,7 +72,8 @@ public final class StageRankingHardeningRegression {
     P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(opcode);
     check(sink.size() == 1, "single reply for op=0x" + Integer.toHexString(opcode));
     byte[] replyBody = sink.get(0).body();
-    if (!StageRankingStore.supportsStageRank(opcode)) {
+    if (!StageRankingStore.supportsStageRank(opcode)
+        && opcode != P12CombatStageService.OP_REQUEST_GRADED_REWARD) {
       return P12BinaryWireCodec.decodeReply(schema, replyBody);
     }
     var reader = new org.jfzr.protocol.PacketReader(replyBody);
@@ -84,6 +103,20 @@ public final class StageRankingHardeningRegression {
               int units = reader.u16();
               byte[] raw = reader.bytes(units * 2);
               yield new String(raw, 0, Math.max(0, raw.length - 2), java.nio.charset.StandardCharsets.UTF_16LE);
+            }
+            case "map" -> {
+              reader.u16();
+              reader.u16();
+              int count = (int) reader.u32();
+              var map = new java.util.LinkedHashMap<String, Long>();
+              for (int i = 0; i < count; i++) {
+                int units = reader.u16();
+                byte[] raw = reader.bytes(units * 2);
+                String k = new String(
+                    raw, 0, Math.max(0, raw.length - 2), java.nio.charset.StandardCharsets.UTF_16LE);
+                map.put(k, reader.u32());
+              }
+              yield map;
             }
             case "array" -> {
               reader.u16();
@@ -300,6 +333,58 @@ public final class StageRankingHardeningRegression {
         dao, 30_009, "A".repeat(StageRankingStore.MAX_PLAYER_NAME_LEN + 1), 1, 70, 5, 100,
         1000L, 1000L, false), "reject oversized player name");
 
+    // Reject sub-second positive clearTimeMs (1ms and MIN_VALID_CLEAR_TIME_MS - 1) on both boards
+    long subSecondMax = StageRankingStore.MIN_VALID_CLEAR_TIME_MS - 1L;
+    check(!StageRankingStore.recordArenaClear(
+        dao, 30_010, "SubSecArena1", 1, 70, 15, 5000, 1L, 10_000L, false),
+        "reject arena clearTimeMs=1");
+    check(!StageRankingStore.recordArenaClear(
+        dao, 30_011, "SubSecArena999", 1, 70, 15, 5000, subSecondMax, 10_000L, false),
+        "reject arena clearTimeMs=999");
+    check(!StageRankingStore.recordMonsterWaveClear(
+        dao, 30_012, "SubSecWave1", 1, 70, 15, 5000, 1L, 10_000L, false),
+        "reject wave clearTimeMs=1");
+    check(!StageRankingStore.recordMonsterWaveClear(
+        dao, 30_013, "SubSecWave999", 1, 70, 15, 5000, subSecondMax, 10_000L, false),
+        "reject wave clearTimeMs=999");
+    check(StageRankingStore.searchPlayer(
+        dao, StageRankingStore.BOARD_ARENA, 30_010, "SubSecArena1", 10).targetEntry() == null,
+        "sub-second arena entry not inserted");
+    check(StageRankingStore.searchPlayer(
+        dao, StageRankingStore.BOARD_MONSTER_WAVE, 30_012, "SubSecWave1", 10).targetEntry() == null,
+        "sub-second wave entry not inserted");
+
+    // Sub-second positive clearTimeMs must not overwrite existing 60_000ms records
+    check(StageRankingStore.recordArenaClear(
+        dao, 30_102, "ArenaGuard", 1, 70, 15, 5000, 60_000L, 10_000L, false),
+        "seed arena 60000ms record");
+    check(!StageRankingStore.recordArenaClear(
+        dao, 30_102, "ArenaGuard", 1, 70, 15, 5000, 1L, 10_000L, false),
+        "arena 1ms cannot overwrite 60000ms");
+    check(!StageRankingStore.recordArenaClear(
+        dao, 30_102, "ArenaGuard", 1, 70, 15, 5000, subSecondMax, 10_000L, false),
+        "arena 999ms cannot overwrite 60000ms");
+    StageRankingStore.StageRankPage arenaGuardPage = StageRankingStore.searchPlayer(
+        dao, StageRankingStore.BOARD_ARENA, 30_102, "ArenaGuard", 10);
+    check(arenaGuardPage.targetEntry() != null
+        && arenaGuardPage.targetEntry().clearTimeMs() == 60_000L,
+        "arena 60000ms record preserved after sub-second attempts");
+
+    check(StageRankingStore.recordMonsterWaveClear(
+        dao, 30_103, "WaveGuard", 1, 70, 15, 5000, 60_000L, 10_000L, false),
+        "seed wave 60000ms record");
+    check(!StageRankingStore.recordMonsterWaveClear(
+        dao, 30_103, "WaveGuard", 1, 70, 15, 5000, 1L, 10_000L, false),
+        "wave 1ms cannot overwrite 60000ms");
+    check(!StageRankingStore.recordMonsterWaveClear(
+        dao, 30_103, "WaveGuard", 1, 70, 15, 5000, subSecondMax, 10_000L, false),
+        "wave 999ms cannot overwrite 60000ms");
+    StageRankingStore.StageRankPage waveGuardPage = StageRankingStore.searchPlayer(
+        dao, StageRankingStore.BOARD_MONSTER_WAVE, 30_103, "WaveGuard", 10);
+    check(waveGuardPage.targetEntry() != null
+        && waveGuardPage.targetEntry().clearTimeMs() == 60_000L,
+        "wave 60000ms record preserved after sub-second attempts");
+
     // Verify clearTimeMs=1000 strictly beats clearTimeMs=0
     check(StageRankingStore.recordMonsterWaveClear(
         dao, 30_100, "ZeroTimePlayer", 1, 70, 15, 5000, 0L, 10_000L, false), "accept time=0");
@@ -346,6 +431,78 @@ public final class StageRankingHardeningRegression {
         new PacketWriter().u32(StageRankingStore.MAX_CLEAR_SECTORS + 100).toByteArray());
     check(asLong(explicitOverClaim, "ClearedSectorCount") == 0L,
         "dirty overbound arena sectors rejected on explicit overbound tier claim");
+  }
+
+  private static void verifyGradedRewardBlocksLegacyDirtyRowsAndAllowsTownFallback(
+      Database db, P12WaveStateDao dao) throws Exception {
+    int charId = 40_002;
+    long now = System.currentTimeMillis();
+    try (Connection conn = db.open()) {
+      StageGradedRewardStore.ensureSchema(conn);
+      try (PreparedStatement ps = conn.prepareStatement(
+          "INSERT OR REPLACE INTO g12_graded_stage_progress "
+              + "(character_id, stage_id, cleared_sectors, mvp_class_type, last_clear_time_ms, updated_at) "
+              + "VALUES (?, ?, ?, 2, 15000, ?)")) {
+        ps.setInt(1, charId);
+        ps.setString(2, "Ep01Stage01");
+        ps.setInt(3, 9);
+        ps.setLong(4, now);
+        ps.executeUpdate();
+        ps.setString(2, "Arena_Stage01");
+        ps.setInt(3, 5);
+        ps.executeUpdate();
+        ps.setString(2, StageGradedRewardStore.DEFAULT_GRADED_STAGE);
+        ps.setInt(3, 5);
+        ps.executeUpdate();
+      }
+    }
+
+    Session session = makeSession(charId, "LegacyDirtyHero");
+    Map<String, Object> dirtyNormalClaim = dispatchAndDecode(
+        db, session, P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+        new PacketWriter().bytes(RoleListBuilder.wstr("Ep01Stage01")).u32(9).toByteArray());
+    check(asLong(dirtyNormalClaim, "ClearedSectorCount") == 0L,
+        "legacy dirty Ep01Stage01 row rejected on 0x7408");
+
+    Map<String, Object> canonicalClaim = dispatchAndDecode(
+        db, session, P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+        new PacketWriter().bytes(RoleListBuilder.wstr(StageGradedRewardStore.DEFAULT_GRADED_STAGE))
+            .u32(5).toByteArray());
+    check(asLong(canonicalClaim, "ClearedSectorCount") == 5L,
+        "canonical ARENA_GRADED tier 5 granted once");
+
+    Map<String, Object> aliasClaim = dispatchAndDecode(
+        db, session, P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+        new PacketWriter().bytes(RoleListBuilder.wstr("Arena_Stage01")).u32(5).toByteArray());
+    check(asLong(aliasClaim, "ClearedSectorCount") == 0L,
+        "legacy dirty Arena_Stage01 row blocked after canonical tier 5 claim");
+
+    Map<String, Object> variantClaim = dispatchAndDecode(
+        db, session, P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+        new PacketWriter().bytes(RoleListBuilder.wstr(" arena_stage01 ")).u32(5).toByteArray());
+    check(asLong(variantClaim, "ClearedSectorCount") == 0L,
+        "whitespace/case variant arena_stage01 blocked after canonical tier 5 claim");
+
+    // Town return with empty stageId falls back to DEFAULT_GRADED_STAGE, while explicit village is rejected
+    session.currentStage("Ep01Village01");
+    Map<String, Object> explicitVillageClaim = dispatchAndDecode(
+        db, session, P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+        new PacketWriter().bytes(RoleListBuilder.wstr("Ep01Village01")).u32(3).toByteArray());
+    check(asLong(explicitVillageClaim, "ClearedSectorCount") == 0L,
+        "explicit Ep01Village01 stage rejected on 0x7408");
+
+    Map<String, Object> townEmptyStageClaim = dispatchAndDecode(
+        db, session, P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+        new PacketWriter().u32(3).toByteArray());
+    check(asLong(townEmptyStageClaim, "ClearedSectorCount") == 3L,
+        "empty stageId from Ep01Village01 falls back to ARENA_GRADED and grants tier 3");
+
+    check(StageGradedRewardStore.maxClaimedGradedTier(dao, charId, "") == 5,
+        "maxClaimedGradedTier empty stageId returns canonical tier 5");
+    check(StageGradedRewardStore.maxClaimedGradedTier(dao, charId, "Arena_Stage01") == 5,
+        "maxClaimedGradedTier Arena_Stage01 alias returns canonical tier 5");
+    check(StageGradedRewardStore.maxClaimedGradedTier(dao, charId, "Ep01Stage01") == 0,
+        "maxClaimedGradedTier invalid stage Ep01Stage01 returns 0");
   }
 
   private static void verifyGuildLeaderboardModesSeasonsAndOver100(Database db, P12WaveStateDao dao)
@@ -446,6 +603,361 @@ public final class StageRankingHardeningRegression {
     }
   }
 
+  private static String readWstr(org.jfzr.protocol.PacketReader reader) {
+    int units = reader.u16();
+    byte[] raw = reader.bytes(units * 2);
+    return new String(raw, 0, Math.max(0, raw.length - 2), java.nio.charset.StandardCharsets.UTF_16LE);
+  }
+
+  private static byte[] dispatchRawReply(Database db, Session session, int opcode) {
+    List<Packet> sink = new ArrayList<>();
+    boolean handled = P12WaveRouter.dispatch(db, session, new Packet(opcode, new byte[0]), sink::add);
+    check(handled, "dispatched op=0x" + Integer.toHexString(opcode));
+    check(sink.size() == 1, "single reply for op=0x" + Integer.toHexString(opcode));
+    return sink.get(0).body();
+  }
+
+  private static boolean tableExists(Database db, String tableName) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
+      ps.setString(1, tableName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static void verifyRankWireAndPersistence(Path dir) throws Exception {
+    Path emptyDbPath = dir.resolve("rank_empty_wire.db");
+    try (Database emptyDb = new Database(emptyDbPath.toString())) {
+      Session solo = makeSession(77_001, "SoloPlayer");
+      verifyEmptyGuildCompWire(emptyDb, solo);
+      verifyEmptyGuildBossWire(emptyDb, solo);
+      verifyEmptyChaosTowerWire(emptyDb, solo);
+      verifyEmptyVipWire(emptyDb, solo);
+      check(!tableExists(emptyDb, "rank_vip_cash_record"), "empty 0x3E93 is strictly read-only");
+      check(!tableExists(emptyDb, "g12_stage_wave_rank"), "empty 0x5E0B/0x86CA is strictly read-only");
+
+      P12WaveStateDao dao = new P12WaveStateDao(emptyDb);
+      verifyPopulatedGuildCompAndBossWire(emptyDb, dao);
+      verifyPopulatedChaosTowerWire(emptyDb, dao);
+      verifyPopulatedVipWire(emptyDb, dao);
+    } finally {
+      Files.deleteIfExists(emptyDbPath);
+    }
+  }
+
+  private static void verifyEmptyGuildCompWire(Database db, Session session) {
+    var reader = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, session, RankingPersistenceService.OP_GUILD_COMP_RANK));
+    check(reader.u32() == 0L, "empty 0x5D80 Result == 0");
+    reader.u16();
+    reader.u16();
+    check(reader.u32() == 0L, "empty 0x5D80 Infos count == 0");
+    check(reader.u32() == 0L, "empty 0x5D80 RankListCount == 0");
+    reader.u16();
+    reader.u16();
+    check(reader.u32() == 0L && reader.u32() == 0L && "".equals(readWstr(reader))
+        && "".equals(readWstr(reader)) && reader.u32() == 0L && reader.u32() == 0L,
+        "empty 0x5D80 MyRank all zeros/empty");
+    check(reader.remaining() == 0, "empty 0x5D80 no trailing bytes");
+  }
+
+  private static void verifyEmptyGuildBossWire(Database db, Session session) {
+    var reader = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, session, RankingPersistenceService.OP_GUILD_BOSS_RANK));
+    check(reader.u32() == 0L, "empty 0xBFF5 Result == 0");
+    reader.u16();
+    reader.u16();
+    check(reader.u32() == 0L, "empty 0xBFF5 GuildRanks count == 0");
+    reader.u16();
+    reader.u16();
+    check(reader.u32() == 0L, "empty 0xBFF5 MemberRanks count == 0");
+    check(reader.remaining() == 0, "empty 0xBFF5 no trailing bytes");
+  }
+
+  private static void verifyEmptyChaosTowerWire(Database db, Session session) {
+    var topReader = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, session, RankingPersistenceService.OP_CHAOS_TOP100));
+    topReader.u16();
+    topReader.u16();
+    check(topReader.u32() == 0L && topReader.u32() == 0L && topReader.remaining() == 0,
+        "empty 0x5E0B Ranks empty and Result == 0");
+
+    var myReader = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, session, RankingPersistenceService.OP_CHAOS_MY));
+    myReader.u16();
+    myReader.u16();
+    check(myReader.u32() == 0L && myReader.u32() == 0L && myReader.remaining() == 0,
+        "empty 0x86CA Rank empty and Result == 0");
+  }
+
+  private static void verifyEmptyVipWire(Database db, Session session) {
+    var reader = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, session, RankingPersistenceService.OP_VIP_RANK));
+    check(reader.u32() == 0L, "empty 0x3E93 Result == 0");
+    reader.u16();
+    reader.u16();
+    check(reader.u32() == 0L, "empty 0x3E93 TopRanks count == 0");
+    reader.u16();
+    reader.u16();
+    check(reader.u32() == 0L && "".equals(readWstr(reader)) && reader.u32() == 0L,
+        "empty 0x3E93 MyRank zeros");
+    reader.u16();
+    reader.u16();
+    check(reader.u64() > 0L && reader.remaining() == 0,
+        "empty 0x3E93 RequestTime > 0 and no trailing bytes");
+  }
+
+  private static void verifyPopulatedGuildCompAndBossWire(Database db, P12WaveStateDao dao)
+      throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, name TEXT)");
+      st.execute("CREATE TABLE game_guild(id INTEGER PRIMARY KEY, guild_id TEXT, level INTEGER, notice_writer TEXT)");
+      st.execute("CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY, guild_id INTEGER)");
+      st.execute("INSERT INTO game_character VALUES(801,'AlphaLead'),(802,'AlphaMate'),(803,'BetaLead'),(899,'LoneWolf')");
+      st.execute("INSERT INTO game_guild VALUES(1,'AlphaGuild',12,'AlphaLead'),(2,'BetaGuild',9,'BetaLead')");
+      st.execute("INSERT INTO guild_member VALUES(801,1),(802,1),(803,2)");
+    }
+    dao.upsertGuildCompetition(801, RankingPersistenceService.MODE_GUILD_COMPETITION, 1500, 3);
+    dao.upsertGuildCompetition(803, RankingPersistenceService.MODE_GUILD_COMPETITION, 900, 2);
+    dao.upsertGuildCompetition(803, RankingPersistenceService.MODE_GUILD_WAR_POINT, 350, 1);
+    dao.upsertGuildCompetition(801, RankingPersistenceService.MODE_GUILD_BOSS, 4000, 4);
+    dao.upsertGuildCompetition(802, RankingPersistenceService.MODE_GUILD_BOSS, 2500, 2);
+    dao.upsertGuildCompetition(803, RankingPersistenceService.MODE_GUILD_BOSS, 8000, 5);
+
+    // 0x5D80: Guildless player sees full Infos list but strictly zeroed MyRank
+    var loneComp = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, makeSession(899, "LoneWolf"), RankingPersistenceService.OP_GUILD_COMP_RANK));
+    check(loneComp.u32() == 0L, "0x5D80 guildless Result == 0");
+    loneComp.u16();
+    loneComp.u16();
+    int infoCount = (int) loneComp.u32();
+    check(infoCount == 2, "0x5D80 guildless Infos has 2 guilds");
+    String firstGuildName = "";
+    long firstRating = 0L;
+    long firstWar = 0L;
+    for (int i = 0; i < infoCount; i++) {
+      loneComp.u16();
+      check(loneComp.u16() == RankingPersistenceService.GUILD_COMP_RANK_ELEM_TYPE16,
+          "0x5D80 elemType16 == 5252");
+      long rank = loneComp.u32();
+      loneComp.u32();
+      String gName = readWstr(loneComp);
+      readWstr(loneComp);
+      long rating = loneComp.u32();
+      long war = loneComp.u32();
+      if (i == 0) {
+        firstGuildName = gName;
+        firstRating = rating;
+        firstWar = war;
+        check(rank == 1L, "0x5D80 first guild rank == 1");
+      }
+    }
+    check("AlphaGuild".equals(firstGuildName) && firstRating == 1500L && firstWar == 0L,
+        "0x5D80 top guild RatingPoint=1500 WarPoint=0 (no blind copy)");
+    check(loneComp.u32() == infoCount, "0x5D80 RankListCount == Infos.size()");
+    loneComp.u16();
+    loneComp.u16();
+    check(loneComp.u32() == 0L && loneComp.u32() == 0L && "".equals(readWstr(loneComp))
+        && "".equals(readWstr(loneComp)) && loneComp.u32() == 0L && loneComp.u32() == 0L,
+        "0x5D80 guildless player MyRank strictly zero/empty without #1 fallback");
+    check(loneComp.remaining() == 0, "0x5D80 guildless no trailing bytes");
+
+    // 0x5D80: Member of BetaGuild receives own rank=2, RatingPoint=900, WarPoint=350
+    var betaComp = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, makeSession(803, "BetaLead"), RankingPersistenceService.OP_GUILD_COMP_RANK));
+    betaComp.u32();
+    betaComp.u16();
+    betaComp.u16();
+    int betaInfoCount = (int) betaComp.u32();
+    for (int i = 0; i < betaInfoCount; i++) {
+      betaComp.u16();
+      betaComp.u16();
+      betaComp.u32();
+      betaComp.u32();
+      readWstr(betaComp);
+      readWstr(betaComp);
+      betaComp.u32();
+      betaComp.u32();
+    }
+    check(betaComp.u32() == 2L, "0x5D80 member RankListCount == 2");
+    betaComp.u16();
+    betaComp.u16();
+    check(betaComp.u32() == 2L && betaComp.u32() == 9L && "BetaGuild".equals(readWstr(betaComp))
+        && "BetaLead".equals(readWstr(betaComp)) && betaComp.u32() == 900L && betaComp.u32() == 350L,
+        "0x5D80 BetaGuild member MyRank exact with distinct RatingPoint/WarPoint");
+    check(betaComp.remaining() == 0, "0x5D80 member no trailing bytes");
+
+    // 0xBFF5: Member of AlphaGuild sees both GuildRanks (2 guilds) and MemberRanks (2 Alpha members)
+    var alphaBoss = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, makeSession(801, "AlphaLead"), RankingPersistenceService.OP_GUILD_BOSS_RANK));
+    check(alphaBoss.u32() == 0L, "0xBFF5 member Result == 0");
+    alphaBoss.u16();
+    alphaBoss.u16();
+    int gCount = (int) alphaBoss.u32();
+    check(gCount == 2, "0xBFF5 GuildRanks has 2 guilds");
+    for (int i = 0; i < gCount; i++) {
+      alphaBoss.u16();
+      check(alphaBoss.u16() == RankingPersistenceService.GUILD_BOSS_GUILD_RANK_ELEM_TYPE16,
+          "0xBFF5 guild elemType16");
+      long rank = alphaBoss.u32();
+      alphaBoss.u32();
+      String gName = readWstr(alphaBoss);
+      readWstr(alphaBoss);
+      long score = alphaBoss.u64();
+      alphaBoss.u32();
+      if (i == 0) {
+        check(rank == 1L && "BetaGuild".equals(gName) && score == 8000L,
+            "0xBFF5 #1 guild is BetaGuild with 8000");
+      } else {
+        check(rank == 2L && "AlphaGuild".equals(gName) && score == 6500L,
+            "0xBFF5 #2 guild is AlphaGuild with 6500");
+      }
+    }
+    alphaBoss.u16();
+    alphaBoss.u16();
+    int mCount = (int) alphaBoss.u32();
+    check(mCount == 2, "0xBFF5 MemberRanks has 2 AlphaGuild members only");
+    for (int i = 0; i < mCount; i++) {
+      alphaBoss.u16();
+      check(alphaBoss.u16() == RankingPersistenceService.GUILD_BOSS_MEMBER_RANK_ELEM_TYPE16,
+          "0xBFF5 member elemType16");
+      long rank = alphaBoss.u32();
+      long cid = alphaBoss.u64();
+      String mName = readWstr(alphaBoss);
+      long score = alphaBoss.u64();
+      long stages = alphaBoss.u32();
+      if (i == 0) {
+        check(rank == 1L && cid == 801L && "AlphaLead".equals(mName) && score == 4000L && stages == 4L,
+            "0xBFF5 #1 member AlphaLead");
+      } else {
+        check(rank == 2L && cid == 802L && "AlphaMate".equals(mName) && score == 2500L && stages == 2L,
+            "0xBFF5 #2 member AlphaMate");
+      }
+    }
+    check(alphaBoss.remaining() == 0, "0xBFF5 member no trailing bytes");
+
+    // 0xBFF5: Guildless player sees GuildRanks (2) and empty MemberRanks (0)
+    var loneBoss = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, makeSession(899, "LoneWolf"), RankingPersistenceService.OP_GUILD_BOSS_RANK));
+    check(loneBoss.u32() == 0L, "0xBFF5 guildless Result == 0");
+    loneBoss.u16();
+    loneBoss.u16();
+    int loneGCount = (int) loneBoss.u32();
+    check(loneGCount == 2, "0xBFF5 guildless GuildRanks == 2");
+    for (int i = 0; i < loneGCount; i++) {
+      loneBoss.u16();
+      loneBoss.u16();
+      loneBoss.u32();
+      loneBoss.u32();
+      readWstr(loneBoss);
+      readWstr(loneBoss);
+      loneBoss.u64();
+      loneBoss.u32();
+    }
+    loneBoss.u16();
+    loneBoss.u16();
+    check(loneBoss.u32() == 0L && loneBoss.remaining() == 0,
+        "0xBFF5 guildless MemberRanks == 0 and no trailing bytes");
+  }
+
+  private static void verifyPopulatedChaosTowerWire(Database db, P12WaveStateDao dao) {
+    check(StageRankingStore.recordChaosTowerClear(dao, 901, "TowerSlow", 1, 70, 50, 0, 45_000L, 10_000L, false),
+        "seed chaos 901");
+    check(StageRankingStore.recordChaosTowerClear(dao, 902, "TowerFast", 2, 70, 50, 0, 30_000L, 10_000L, false),
+        "seed chaos 902");
+    check(StageRankingStore.recordChaosTowerClear(dao, 903, "TowerKing", 3, 70, 80, 0, 60_000L, 15_000L, true),
+        "seed chaos 903");
+    check(!StageRankingStore.recordChaosTowerClear(dao, 901, "TowerSlow", 1, 70, 40, 0, 10_000L, 10_000L, false),
+        "worse chaos floor rejected");
+
+    var topReader = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, makeSession(901, "TowerSlow"), RankingPersistenceService.OP_CHAOS_TOP100));
+    topReader.u16();
+    topReader.u16();
+    int count = (int) topReader.u32();
+    check(count == 3, "0x5E0B Ranks count == 3");
+    long[] expectedCids = {903L, 902L, 901L};
+    long[] expectedFloors = {80L, 50L, 50L};
+    for (int i = 0; i < count; i++) {
+      topReader.u16();
+      check(topReader.u16() == StageRankingStore.CHAOS_TOWER_RANK_ELEM_TYPE16, "0x5E0B elemType16");
+      long rank = topReader.u32();
+      long cid = topReader.u64();
+      readWstr(topReader);
+      topReader.u32();
+      topReader.u32();
+      long floor = topReader.u32();
+      topReader.u64();
+      check(rank == i + 1L && cid == expectedCids[i] && floor == expectedFloors[i],
+          "0x5E0B entry order idx=" + i);
+    }
+    check(topReader.u32() == 0L && topReader.remaining() == 0, "0x5E0B Result == 0 no trailing bytes");
+
+    var myReader = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, makeSession(901, "TowerSlow"), RankingPersistenceService.OP_CHAOS_MY));
+    myReader.u16();
+    myReader.u16();
+    check(myReader.u32() == 1L, "0x86CA ranked player Rank count == 1");
+    myReader.u16();
+    check(myReader.u16() == StageRankingStore.CHAOS_TOWER_RANK_ELEM_TYPE16, "0x86CA elemType16");
+    check(myReader.u32() == 3L && myReader.u64() == 901L && "TowerSlow".equals(readWstr(myReader))
+        && myReader.u32() == 1L && myReader.u32() == 70L && myReader.u32() == 50L
+        && myReader.u64() == 45_000L, "0x86CA self entry exact");
+    check(myReader.u32() == 0L && myReader.remaining() == 0, "0x86CA Result == 0 no trailing bytes");
+
+    var unrankedReader = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, makeSession(999, "NoTower"), RankingPersistenceService.OP_CHAOS_MY));
+    unrankedReader.u16();
+    unrankedReader.u16();
+    check(unrankedReader.u32() == 0L && unrankedReader.u32() == 0L && unrankedReader.remaining() == 0,
+        "0x86CA unranked player returns empty Rank");
+  }
+
+  private static void verifyPopulatedVipWire(Database db, P12WaveStateDao dao) {
+    check(!RankingPersistenceService.recordVipCashUsage(dao, 0, "BadId", 100L), "reject charId=0");
+    check(!RankingPersistenceService.recordVipCashUsage(dao, 951, "ZeroAmt", 0L), "reject amount=0");
+    check(RankingPersistenceService.recordVipCashUsage(dao, 951, "WhaleA", 5_000L, "vip-tx-1"),
+        "vip tx-1 accepted");
+    check(!RankingPersistenceService.recordVipCashUsage(dao, 951, "WhaleA", 5_000L, "vip-tx-1"),
+        "vip duplicate tx-1 idempotently ignored");
+    check(RankingPersistenceService.recordVipCashUsage(dao, 951, "WhaleA", 3_000L, "vip-tx-2"),
+        "vip tx-2 cumulative");
+    check(RankingPersistenceService.recordVipCashUsage(dao, 952, "WhaleB", 12_000L),
+        "vip WhaleB");
+    check(RankingPersistenceService.recordVipCashUsage(dao, 953, "WhaleC", 8_000L),
+        "vip WhaleC tie with WhaleA");
+
+    var reader = new org.jfzr.protocol.PacketReader(
+        dispatchRawReply(db, makeSession(951, "WhaleA"), RankingPersistenceService.OP_VIP_RANK));
+    check(reader.u32() == 0L, "0x3E93 Result == 0");
+    reader.u16();
+    reader.u16();
+    int count = (int) reader.u32();
+    check(count == 3, "0x3E93 TopRanks count == 3");
+    String[] expectedNames = {"WhaleB", "WhaleA", "WhaleC"};
+    long[] expectedCash = {12_000L, 8_000L, 8_000L};
+    for (int i = 0; i < count; i++) {
+      reader.u16();
+      check(reader.u16() == RankingPersistenceService.VIP_RANK_ELEM_TYPE16, "0x3E93 elemType16 == 18207");
+      long rank = reader.u32();
+      String name = readWstr(reader);
+      long cash = reader.u32();
+      check(rank == i + 1L && expectedNames[i].equals(name) && cash == expectedCash[i],
+          "0x3E93 entry order idx=" + i);
+    }
+    reader.u16();
+    reader.u16();
+    check(reader.u32() == 2L && "WhaleA".equals(readWstr(reader)) && reader.u32() == 8_000L,
+        "0x3E93 WhaleA MyRank exact");
+    reader.u16();
+    reader.u16();
+    check(reader.u64() > 0L && reader.remaining() == 0,
+        "0x3E93 RequestTime > 0 and no trailing bytes");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("stage-ranking-hardening-");
     Path dbPath = dir.resolve("hardening.db");
@@ -455,12 +967,199 @@ public final class StageRankingHardeningRegression {
       verifyCaseInsensitiveSearchAndWirePackets(db, dao);
       verifyRecordClearBoundsAndClearTimeSemantics(dao);
       verifyGradedRewardBlocksDirtyOverboundSectors(db);
+      verifyGradedRewardBlocksLegacyDirtyRowsAndAllowsTownFallback(db, dao);
       verifyGuildLeaderboardModesSeasonsAndOver100(db, dao);
       verifyLegacyGuildCompetitionSchemaMigration(dir);
+      verifyP4WeeklyDpsAndWorldBossBoundary(dir);
+      verifyRankWireAndPersistence(dir);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
     System.out.println("{\"stageRankingHardeningAssertions\":" + assertions + ",\"status\":\"PASS\"}");
+  }
+
+  private static void verifyP4WeeklyDpsAndWorldBossBoundary(Path dir) throws Exception {
+    check(!RankingPersistenceService.supports(0x4BB9), "RankingPersistenceService must not own 0x4BB9");
+    check(!RankingPersistenceService.supports(0xC356), "RankingPersistenceService must not own 0xC356");
+    check(!RankingPersistenceService.supports(0xA135), "RankingPersistenceService must not own 0xA135");
+    check(RankingPersistenceService.queryWeeklyDpsTopRankerPair(null)
+        .equals(new RankingPersistenceService.TopRankerPair("", "")), "null db returns empty pair");
+    check(ClientUplinkTable.disposition(41269) == 1
+        && ClientUplinkTable.disposition(19385) == 1
+        && ClientUplinkTable.disposition(50006) == 1, "ClientUplinkTable marks 0xA135/0x4BB9/0xC356 as REPLY");
+    check(!ClientUplinkTable.note(19385).toLowerCase().contains("pending")
+        && !ClientUplinkTable.note(50006).toLowerCase().contains("pending"),
+        "ClientUplinkTable removes stale pending notes for 0x4BB9/0xC356");
+
+    Path p4DbPath = dir.resolve("p4_weekly_dps.db");
+    Path resDir = Files.isDirectory(Path.of("resource-minimal"))
+        ? Path.of("resource-minimal").toAbsolutePath()
+        : Path.of("../resource-minimal").toAbsolutePath();
+    String prevDb = System.getProperty("jfzr.db.path");
+    String prevRes = System.getProperty("jfzr.resource.root");
+    try {
+      System.setProperty("jfzr.db.path", p4DbPath.toString());
+      System.setProperty("jfzr.resource.root", resDir.toString());
+      ServerConfig config = ServerConfig.load();
+      try (Database p4Db = new Database(
+          p4DbPath.toString(), new org.jfzr.balance.SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+        p4Db.applySchema();
+        Constructor<GameContext> ctor =
+            GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+        ctor.setAccessible(true);
+        try (GameContext context = ctor.newInstance(config, p4Db)) {
+          GameHandler handler = new GameHandler(context);
+          EmbeddedChannel channel = new EmbeddedChannel();
+          try {
+            Session session = new Session("p4-weekly-dps", channel, Stage.GAME);
+            long acctId = context.accounts().findOrCreate("weekly_dps_user", "").id();
+            session.account("weekly_dps_user");
+            session.accountId(acctId);
+            context.sessions().claimAccountOwnership(session);
+            var role = context.characters().create(acctId, 0, "WeeklyHero", 1);
+            session.selectCharacter(role);
+            session.playerSerial(Math.toIntExact(role.id()));
+            session.villageEntry(true);
+
+            // 1. Empty DB: 0xA135 returns 12-byte empty pair and does not create rank_dps_record
+            Packet validLangReq = checkedEnvelope(0xA135, narrowAscii("zh-CN"));
+            List<Packet> emptyOut = invokeHandler(handler, session, validLangReq);
+            check(emptyOut.size() == 1 && emptyOut.getFirst().opcode() == 0xCD04, "0xA135 empty db replied 0xCD04");
+            check(emptyOut.getFirst().body().length == 12, "0xA135 empty db wire length == 12");
+            String[] emptyPair = decodeTopRankersPair(emptyOut.getFirst().body());
+            check("".equals(emptyPair[0]) && "".equals(emptyPair[1]), "0xA135 empty db returns ('','')");
+            try (Connection conn = p4Db.open()) {
+              check(!PvpMatchService.hasTable(conn, "rank_dps_record"),
+                  "0xA135 empty query must remain strictly read-only");
+            }
+
+            // 2. Single record: returns (first, "")
+            P12WaveStateDao p4Dao = new P12WaveStateDao(p4Db);
+            RankingPersistenceService.recordDps(p4Dao, 101, "SoloFirst", 1, 70, "GLOBAL", "G1", 50_000L, 25_000L, false);
+            List<Packet> oneOut = invokeHandler(handler, session, validLangReq);
+            check(oneOut.size() == 1 && oneOut.getFirst().opcode() == 0xCD04, "0xA135 single record replied 0xCD04");
+            String[] onePair = decodeTopRankersPair(oneOut.getFirst().body());
+            check("SoloFirst".equals(onePair[0]) && "".equals(onePair[1]),
+                "0xA135 single record returns ('SoloFirst', '')");
+
+            // 3. Multiple records with tie-breaker and non-CURRENT/non-GLOBAL filtering
+            RankingPersistenceService.recordDps(p4Dao, 102, "Champion", 2, 70, "GLOBAL", "G2", 95_000L, 30_000L, true);
+            RankingPersistenceService.recordDps(p4Dao, 103, "TieFaster", 3, 70, "GLOBAL", "G3", 95_000L, 18_000L, true);
+            RankingPersistenceService.recordDps(p4Dao, 104, "OtherStage", 1, 70, "STAGE_X", "G4", 999_999L, 5_000L, true);
+            try (Connection conn = p4Db.open(); Statement st = conn.createStatement()) {
+              st.execute("INSERT INTO rank_dps_record VALUES(105,'PastSeason',1,70,'GLOBAL','G5',999999,1000,1,'S0',1)");
+            }
+            List<Packet> topOut = invokeHandler(handler, session, validLangReq);
+            check(topOut.size() == 1 && topOut.getFirst().opcode() == 0xCD04, "0xA135 real db replied 0xCD04");
+            String[] topPair = decodeTopRankersPair(topOut.getFirst().body());
+            check("TieFaster".equals(topPair[0]) && "Champion".equals(topPair[1]),
+                "0xA135 returns top 2 GLOBAL CURRENT rankers: " + Arrays.toString(topPair));
+
+            // 4. Invalid language string throws IllegalArgumentException in P4ReadOnlyQueries.response
+            Packet badLangReq = checkedEnvelope(0xA135, narrowAscii("bad lang!"));
+            check(invokeHandler(handler, session, badLangReq).isEmpty(),
+                "0xA135 invalid language emits no response via GameHandler");
+            Class<?> p4Class = Class.forName("org.jfzr.feature.P4ReadOnlyQueries");
+            Method responseMethod =
+                p4Class.getDeclaredMethod("response", GameContext.class, Session.class, Packet.class);
+            responseMethod.setAccessible(true);
+            boolean threwIllegalArg = false;
+            try {
+              responseMethod.invoke(null, context, session, badLangReq);
+            } catch (InvocationTargetException expected) {
+              threwIllegalArg = expected.getCause() instanceof IllegalArgumentException;
+            }
+            check(threwIllegalArg, "0xA135 invalid language must throw IllegalArgumentException");
+
+            // 5. 0xC356 and 0x4BB9 still handled via P4ReadOnlyQueries -> WorldBossQueries
+            List<Packet> wbInfo = invokeHandler(handler, session, checkedEnvelope(0xC356, new byte[0]));
+            check(wbInfo.size() == 1 && wbInfo.getFirst().opcode() == 0xD479,
+                "0xC356 still handled by P4ReadOnlyQueries -> WorldBossQueries");
+            List<Packet> wbReward = invokeHandler(handler, session, checkedEnvelope(0x4BB9, new byte[] {0}));
+            check(wbReward.size() == 1 && wbReward.getFirst().opcode() == 0x9ED3,
+                "0x4BB9 still handled by P4ReadOnlyQueries -> WorldBossQueries");
+          } finally {
+            channel.finishAndReleaseAll();
+          }
+        }
+      }
+    } finally {
+      if (prevDb == null) {
+        System.clearProperty("jfzr.db.path");
+      } else {
+        System.setProperty("jfzr.db.path", prevDb);
+      }
+      if (prevRes == null) {
+        System.clearProperty("jfzr.resource.root");
+      } else {
+        System.setProperty("jfzr.resource.root", prevRes);
+      }
+      Files.deleteIfExists(p4DbPath);
+    }
+  }
+
+  private static byte[] narrowAscii(String value) {
+    byte[] ascii = value.getBytes(StandardCharsets.US_ASCII);
+    int totalLen = ascii.length + 1;
+    ByteBuffer buf = ByteBuffer.allocate(2 + totalLen).order(ByteOrder.LITTLE_ENDIAN);
+    buf.putShort((short) totalLen);
+    buf.put(ascii);
+    buf.put((byte) 0);
+    return buf.array();
+  }
+
+  private static Packet checkedEnvelope(int opcode, byte[] fields) {
+    int whole = FrameCodec.HEADER_LEN + fields.length + 3;
+    ByteBuffer buffer = ByteBuffer.allocate(whole).order(ByteOrder.LITTLE_ENDIAN);
+    buffer.putShort((short) whole).putShort((short) FrameCodec.HASH_NETSTREAM);
+    buffer.putShort((short) opcode).put(fields).put((byte) 40);
+    int crc = 0;
+    byte[] raw = buffer.array();
+    int limit = buffer.position();
+    for (int i = 0; i < limit; i++) {
+      crc ^= (raw[i] & 255) << 8;
+      for (int bit = 0; bit < 8; bit++) {
+        int carried = crc >>> 15;
+        crc = ((crc << 1) ^ (carried * 0x8005)) & 0xffff;
+      }
+    }
+    buffer.put((byte) (crc >>> 8)).put((byte) crc);
+    return new Packet(opcode, Arrays.copyOfRange(raw, FrameCodec.HEADER_LEN, whole));
+  }
+
+  private static List<Packet> invokeHandler(GameHandler handler, Session session, Packet packet) {
+    handler.onPacket(session, packet);
+    List<Packet> out = new ArrayList<>();
+    EmbeddedChannel channel = (EmbeddedChannel) session.channel();
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      ByteBuf buf = (ByteBuf) msg;
+      try {
+        int len = buf.readUnsignedShortLE();
+        buf.readUnsignedShortLE();
+        int op = buf.readUnsignedShortLE();
+        byte[] body = new byte[len - FrameCodec.HEADER_LEN];
+        buf.readBytes(body);
+        out.add(new Packet(op, body));
+      } finally {
+        buf.release();
+      }
+    }
+    return out;
+  }
+
+  private static String[] decodeTopRankersPair(byte[] body) {
+    PacketReader reader = new PacketReader(body);
+    int fieldTag = reader.u16();
+    int pairTag = reader.u16();
+    check(fieldTag == 47281 && pairTag == 45978, "TopRankersName pair tags intact");
+    int firstUnits = reader.u16();
+    byte[] firstRaw = reader.bytes(firstUnits * 2);
+    String first = new String(firstRaw, 0, Math.max(0, firstRaw.length - 2), StandardCharsets.UTF_16LE);
+    int secondUnits = reader.u16();
+    byte[] secondRaw = reader.bytes(secondUnits * 2);
+    String second = new String(secondRaw, 0, Math.max(0, secondRaw.length - 2), StandardCharsets.UTF_16LE);
+    check(reader.remaining() == 0, "no trailing bytes in 0xCD04 TopRankersName");
+    return new String[] {first, second};
   }
 }
