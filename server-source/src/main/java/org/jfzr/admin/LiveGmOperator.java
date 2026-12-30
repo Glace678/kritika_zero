@@ -37,6 +37,7 @@ public final class LiveGmOperator {
   private final Database db;
   private final SessionManager sessions;
   private final SqliteWriteBatchEngine sql;
+  private final LiveGmOperator previousActive;
   private final ServerTuning tuning = new ServerTuning();
   private final java.util.concurrent.atomic.AtomicLong mailSeq =
       new java.util.concurrent.atomic.AtomicLong();
@@ -100,14 +101,19 @@ public final class LiveGmOperator {
     this.records = new GmDataOperations(services);
     records.initSchemaAndLoadRates();
     ServerTuning.bind(db, tuning);
+    this.previousActive = activeInstance;
     activeInstance = this;
   }
 
   public void close() {
     if (activeInstance == this) {
-      activeInstance = null;
+      activeInstance = previousActive;
     }
-    ServerTuning.remove(db);
+    if (previousActive != null && previousActive.db == db) {
+      ServerTuning.bind(db, previousActive.tuning);
+    } else {
+      ServerTuning.remove(db);
+    }
   }
 
   public void setNoticeBroadcaster(BiConsumer<Session, Packet> broadcaster) {
@@ -244,7 +250,14 @@ public final class LiveGmOperator {
     String action = text(args, "action", 32);
     return switch (action) {
       case "rates" -> characters.updateRate(user, args);
-      case "edit_character" -> characters.editCharacter(user, args);
+      case "edit_character" -> {
+        if (user.role() != AdminAuth.Role.SUPER_ADMIN) {
+          recordSecurityDenial(user.address(), user.user(), user.role(), "edit_character", 403);
+          throw new AdminAuth.Denied(403);
+        }
+
+        yield characters.editCharacter(user, args);
+      }
       case "send_mail" -> mail.sendMail(user, args);
       case "recall_mail" -> mail.recallMail(user, args);
       case "kick" -> community.kickSession(user, args);
@@ -416,6 +429,36 @@ public final class LiveGmOperator {
     return true;
   }
 
+  static String normalizeGmAccount(String account) {
+    return GmDataOperations.normalizeGmAccount(account);
+  }
+
+  private static int gmRolePrivilegeRank(String role) {
+    return switch (role) {
+      case "SUPER_ADMIN" -> 3;
+      case "GM_OPERATOR" -> 2;
+      case "VIEWER" -> 1;
+      default -> 0;
+    };
+  }
+
+  private static String selectBeforeRole(List<Map<String, Object>> existing) {
+    if (existing.isEmpty()) {
+      return "NONE";
+    }
+    String bestRole = String.valueOf(existing.getFirst().get("role"));
+    int bestRank = gmRolePrivilegeRank(bestRole);
+    for (int i = 1; i < existing.size(); i++) {
+      String candidate = String.valueOf(existing.get(i).get("role"));
+      int candidateRank = gmRolePrivilegeRank(candidate);
+      if (candidateRank > bestRank) {
+        bestRole = candidate;
+        bestRank = candidateRank;
+      }
+    }
+    return bestRole;
+  }
+
   public static void grantGmRole(Database db, String account, String role, String grantedBy)
       throws Exception {
     check(db != null, "gm_db");
@@ -427,7 +470,7 @@ public final class LiveGmOperator {
         "gm_grantor");
     String grantor = (grantedBy == null || grantedBy.isBlank()) ? "system" : grantedBy.trim();
     check(grantor.length() <= 64, "gm_grantor");
-    String normalizedAccount = GmDataOperations.normalizeGmAccount(account);
+    String normalizedAccount = normalizeGmAccount(account);
     LiveGmOperator op = activeInstance;
     if (op != null && op.db == db) {
       op.sql.write(true, conn -> {
@@ -444,15 +487,22 @@ public final class LiveGmOperator {
   }
 
   private static void grantGmRoleInTxn(
-      Connection conn, String normalizedAccount, AdminAuth.Role parsed, String grantor)
+      Connection conn, String account, AdminAuth.Role parsed, String grantor)
       throws Exception {
     ensureSchema(conn);
+    String normalizedAccount = normalizeGmAccount(account);
     var existing =
         rows(
             conn,
-            "SELECT role FROM p9_gm_roles WHERE LOWER(account)=? ORDER BY granted_at DESC, rowid DESC LIMIT 1",
+            "SELECT account, role FROM p9_gm_roles WHERE LOWER(account)=? "
+                + "ORDER BY granted_at DESC, rowid DESC",
             normalizedAccount);
-    String beforeRole = existing.isEmpty() ? "NONE" : String.valueOf(existing.getFirst().get("role"));
+    String beforeRole = selectBeforeRole(existing);
+    update(
+        conn,
+        "DELETE FROM p9_gm_roles WHERE LOWER(account)=? AND account COLLATE BINARY <> ?",
+        normalizedAccount,
+        normalizedAccount);
     update(conn,
         "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?) "
             + "ON CONFLICT(account) DO UPDATE SET role=excluded.role,granted_at=excluded.granted_at,granted_by=excluded.granted_by",
@@ -590,8 +640,8 @@ public final class LiveGmOperator {
   }
 
   private AdminAuth.Role lookupGmRole(String account) throws Exception {
-    String normalized = GmDataOperations.normalizeGmAccount(account);
-    if (normalized.isEmpty()) {
+    String normalizedAccount = normalizeGmAccount(account);
+    if (normalizedAccount.isEmpty()) {
       return null;
     }
     return sql.read(
@@ -605,8 +655,9 @@ public final class LiveGmOperator {
           var found =
               rows(
                   conn,
-                  "SELECT role FROM p9_gm_roles WHERE LOWER(account)=? ORDER BY granted_at DESC, rowid DESC LIMIT 1",
-                  normalized);
+                  "SELECT role FROM p9_gm_roles WHERE LOWER(account)=? "
+                      + "ORDER BY granted_at DESC, rowid DESC LIMIT 1",
+                  normalizedAccount);
           if (found.isEmpty()) {
             return null;
           }

@@ -25,7 +25,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLTimeoutException;
 import java.sql.Statement;
+import java.sql.Types;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -45,6 +47,12 @@ public final class AdminDbConsole {
   private static final Path CMD = Paths.get("data", "admin_cmd.txt");
   private static final Path OUT = Paths.get("data", "admin_out.txt");
   public static final int MAX_CMD_BYTES = 65_536;
+  public static final int MAX_SELECTED_COLUMNS = 32;
+  public static final int MAX_CELL_CHARS = 512;
+  public static final int MAX_OUTPUT_CHARS = 262_144;
+  public static final int QUERY_TIMEOUT_SECONDS = 5;
+  private static final String BINARY_PLACEHOLDER = "<binary omitted>";
+  private static final int TRUNCATED_FOOTER_RESERVE = 32;
   private static final Set<PosixFilePermission> OWNER_READ_WRITE =
       PosixFilePermissions.fromString("rw-------");
   private static final int MAX_ROWS = 200;
@@ -58,18 +66,11 @@ public final class AdminDbConsole {
           Pattern.CASE_INSENSITIVE);
   private static final Set<String> ALLOWED_TABLES =
       Set.of(
-          "character_inventory",
-          "character_cash_storage",
-          "cash_product",
-          "cash_purchase_log",
-          "account",
-          "account_vip",
-          "feature_state",
-          "character_equipment",
-          "inventory_tab_map",
-          "game_character");
+          "character_inventory", "character_cash_storage", "cash_product", "cash_purchase_log",
+          "account", "account_vip", "feature_state", "character_equipment",
+          "inventory_tab_map", "game_character");
   private static final Map<String, Set<String>> EXCLUDED_COLUMNS =
-      Map.of("account", Set.of("password_hash"));
+      Map.of("account", Set.of("password_hash"), "game_character", Set.of("raw_blob"));
 
   private record ParsedQuery(
       String table, List<String> columns, String whereCol, Object whereVal, int limit) {}
@@ -251,14 +252,31 @@ public final class AdminDbConsole {
     return true;
   }
 
-  private static void recordFailedCommand(Throwable failure) {
+  private static void recordFailedCommand(Exception failure) {
+    recordFailedCommand(OUT, failure);
+  }
+
+  public static void recordFailedCommand(Path outPath, Exception failure) {
+    String errorCode = mapFailureToErrorCode(failure);
     try {
-      writeOutputSafely(OUT, "ERROR " + failure);
+      writeOutputSafely(outPath, "ERROR " + errorCode + "\n");
     } catch (IOException ioException) {
       log.warn("[admin] 写入错误结果失败: {}", ioException.toString());
     }
+    log.warn("[admin] \u6267\u884c\u5931\u8d25 ({}): {}", errorCode, failure == null ? "null" : failure.toString());
+  }
 
-    log.warn("[admin] \u6267\u884c\u5931\u8d25: {}", failure.toString());
+  private static String mapFailureToErrorCode(Exception failure) {
+    if (failure instanceof SQLTimeoutException) {
+      return "query_timeout";
+    }
+    if (failure instanceof SQLException) {
+      return "query_failed";
+    }
+    if (failure instanceof IOException) {
+      return "io_failed";
+    }
+    return "command_failed";
   }
 
   private static void loop(Database database) {
@@ -270,7 +288,7 @@ public final class AdminDbConsole {
         }
       } catch (InterruptedException interruptedException) {
         return;
-      } catch (Throwable failure) {
+      } catch (Exception failure) {
         recordFailedCommand(failure);
       }
     }
@@ -281,20 +299,64 @@ public final class AdminDbConsole {
     try (ResultSet currentRows = statement.executeQuery()) {
       ResultSetMetaData metadata = currentRows.getMetaData();
       int columnCount = metadata.getColumnCount();
-      int index;
-      for (index = 0; currentRows.next() && index < MAX_ROWS; index++) {
-        for (int currentIndex = 1; currentIndex <= columnCount; currentIndex++) {
-          textBuilder
-              .append(metadata.getColumnLabel(currentIndex))
-              .append('=')
-              .append(currentRows.getString(currentIndex))
-              .append(currentIndex < columnCount ? " | " : "");
+      boolean truncated = false;
+      int index = 0;
+      while (index < MAX_ROWS && currentRows.next()) {
+        StringBuilder rowBuilder = new StringBuilder();
+        boolean rowCellTruncated = formatRow(currentRows, metadata, columnCount, rowBuilder);
+        if (textBuilder.length() + rowBuilder.length() + TRUNCATED_FOOTER_RESERVE > MAX_OUTPUT_CHARS) {
+          truncated = true;
+          break;
         }
-        textBuilder.append('\n');
+        textBuilder.append(rowBuilder);
+        truncated = truncated || rowCellTruncated;
+        index++;
       }
-      textBuilder.append("OK rows=").append(index).append('\n');
+      textBuilder.append("OK rows=").append(index);
+      if (truncated) {
+        textBuilder.append(" truncated=true");
+      }
+      textBuilder.append('\n');
       return index;
     }
+  }
+
+  private static boolean formatRow(
+      ResultSet currentRows, ResultSetMetaData metadata, int columnCount, StringBuilder rowBuilder)
+      throws SQLException {
+    boolean cellTruncated = false;
+    for (int col = 1; col <= columnCount; col++) {
+      if (col > 1) {
+        rowBuilder.append(" | ");
+      }
+      rowBuilder.append(metadata.getColumnLabel(col)).append('=');
+      String value = formatCellValue(currentRows, metadata, col);
+      if (value.length() > MAX_CELL_CHARS) {
+        rowBuilder.append(value, 0, MAX_CELL_CHARS - 3).append("...");
+        cellTruncated = true;
+      } else {
+        rowBuilder.append(value);
+      }
+    }
+    rowBuilder.append('\n');
+    return cellTruncated;
+  }
+
+  private static String formatCellValue(
+      ResultSet currentRows, ResultSetMetaData metadata, int col) throws SQLException {
+    if (isBinaryType(metadata.getColumnType(col))) {
+      return BINARY_PLACEHOLDER;
+    }
+    Object value = currentRows.getObject(col);
+    if (value instanceof byte[]) {
+      return BINARY_PLACEHOLDER;
+    }
+    return value == null ? "null" : value.toString();
+  }
+
+  private static boolean isBinaryType(int sqlType) {
+    return sqlType == Types.BLOB || sqlType == Types.BINARY
+        || sqlType == Types.VARBINARY || sqlType == Types.LONGVARBINARY;
   }
 
   public static String execute(Database database, String rawCommand) throws Exception {
@@ -321,25 +383,18 @@ public final class AdminDbConsole {
       Set<String> validColumns = loadTableColumns(connection, query.table());
       String sql = buildParameterizedSql(query, validColumns);
       if (sql == null) {
-        log.info(
-            "[admin-audit] source={} operator={} status=REJECT table={} reason=invalid_column_or_table",
-            source,
-            operator,
-            query.table());
+        log.info("[admin-audit] source={} operator={} status=REJECT table={} reason=invalid_column_or_table",
+            source, operator, query.table());
         return "REJECT 非法列名或表不存在: " + query.table() + "\n";
       }
       try (PreparedStatement statement = connection.prepareStatement(sql)) {
+        statement.setQueryTimeout(QUERY_TIMEOUT_SECONDS);
         if (query.whereCol() != null) {
           statement.setObject(1, query.whereVal());
         }
         int rowCount = appendQueryResult(statement, out);
-        log.info(
-            "[admin-audit] source={} operator={} status=OK table={} columns=[{}] rows={}",
-            source,
-            operator,
-            query.table(),
-            formatColumnSummary(query, validColumns),
-            rowCount);
+        log.info("[admin-audit] source={} operator={} status=OK table={} columns=[{}] rows={}",
+            source, operator, query.table(), formatColumnSummary(query, validColumns), rowCount);
       }
     }
     return out.toString();
@@ -384,15 +439,14 @@ public final class AdminDbConsole {
     if ("*".equals(rawCols)) {
       return List.of("*");
     }
-    List<String> cols = new ArrayList<>();
+    Set<String> cols = new LinkedHashSet<>();
     for (String part : rawCols.split(",")) {
       String col = part.trim().toLowerCase(Locale.ROOT);
-      if (!IDENT_PATTERN.matcher(col).matches()) {
+      if (!IDENT_PATTERN.matcher(col).matches() || !cols.add(col) || cols.size() > MAX_SELECTED_COLUMNS) {
         return null;
       }
-      cols.add(col);
     }
-    return cols.isEmpty() ? null : cols;
+    return cols.isEmpty() ? null : new ArrayList<>(cols);
   }
 
   private static Object parseLiteral(String literal) {
