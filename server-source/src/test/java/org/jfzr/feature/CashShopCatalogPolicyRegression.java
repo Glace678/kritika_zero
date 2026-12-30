@@ -387,6 +387,116 @@ public final class CashShopCatalogPolicyRegression {
         mode + " sold_count stays 1");
   }
 
+  private static void verifyExpandInventoryVipGuard(GameContext ctx, String mode) throws Exception {
+    Database db = ctx.database();
+    FeatureHandler handler = ctx.features();
+    try (var c = db.open(); var sql = c.createStatement()) {
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+              + "character_id INTEGER PRIMARY KEY, paid_expand_level INT, updated_at TEXT)");
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+              + "ExpandLevel INT, SlotSize INT, CashInventoryNumber INT, src_file TEXT)");
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS inventory_expansion_product("
+              + "expand_level INTEGER PRIMARY KEY, oid_product INT)");
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS direct_purchase_product("
+              + "oid_product INTEGER PRIMARY KEY, price INT, discount_price INT,"
+              + " product_type INT, enabled INT, is_cash_usable INT, usable_class INT DEFAULT 0,"
+              + " sale_period_micros INTEGER DEFAULT 0, limit_week TEXT DEFAULT '',"
+              + " limit_time TEXT DEFAULT '', is_buyable_vip INT DEFAULT 0,"
+              + " account_max_quantity INT DEFAULT 0, purchase_interval INT DEFAULT 0,"
+              + " limit_product_count INT DEFAULT 0, sold_count INT DEFAULT 0)");
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS inventory_expansion_purchase("
+              + "character_id INT, expand_level INT, oid_product INT, cash_price INT)");
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS inventory_expansion_request("
+              + "character_id INT, request_key TEXT, expand_level INT,"
+              + " PRIMARY KEY(character_id, request_key))");
+      sql.execute("DELETE FROM InventoryExtendLevelInfo");
+      sql.execute(
+          "INSERT INTO InventoryExtendLevelInfo VALUES"
+              + "(1,24,0,'GeneralInfo_CN.xml'),"
+              + "(1001,56,1,'GeneralInfo_CN.xml'),"
+              + "(1002,64,2,'GeneralInfo_CN.xml'),"
+              + "(1003,72,3,'GeneralInfo_CN.xml')");
+      sql.execute(
+          "INSERT OR REPLACE INTO inventory_expansion_product(expand_level, oid_product) VALUES"
+              + "(1001,7101),(1002,7102),(1003,7103)");
+      sql.execute(
+          "INSERT OR REPLACE INTO direct_purchase_product("
+              + "oid_product,price,discount_price,product_type,enabled,is_cash_usable,is_buyable_vip)"
+              + " VALUES(7101,200,0,5,1,1,1),(7102,200,0,5,1,1,1),(7103,200,0,5,1,1,1)");
+    }
+
+    int expectedNextLevel = 1001;
+    var channel = new EmbeddedChannel();
+    try {
+      var session = makeSession(channel);
+      int cashBefore = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+
+      // 1. Expired VIP with vip_step=2 and past membership_expire must be rejected via 0x6309.
+      try (var c = db.open();
+          var st = c.prepareStatement(
+              "UPDATE account_vip SET vip_step=2, membership_expire=?, noble_ticket_expire=NULL"
+                  + " WHERE account_id=1")) {
+        st.setString(1, DailyGrants.now().minusSeconds(1).format(TS));
+        st.executeUpdate();
+      }
+      handler.onUplink(session, new Packet(25353, new byte[] {1, 2, 3}));
+      require(
+          drainPurchaseResults(channel).equals(List.of(9)),
+          mode + " 0x6309 expired VIP (vip_step=2) rejected with Result=9");
+      require(
+          queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBefore,
+          mode + " 0x6309 expired VIP zero debit");
+      require(
+          queryInt(db, "SELECT COUNT(*) FROM character_inventory_expansion WHERE character_id=7")
+              == 0,
+          mode + " 0x6309 expired VIP did not expand inventory");
+
+      // 2. Expired VIP with vip_step=2 and NULL expiries must also be rejected via 0x6309.
+      try (var c = db.open(); var s = c.createStatement()) {
+        s.execute(
+            "UPDATE account_vip SET vip_step=2, membership_expire=NULL, noble_ticket_expire=NULL"
+                + " WHERE account_id=1");
+      }
+      handler.onUplink(session, new Packet(25353, new byte[] {1, 2, 4}));
+      require(
+          drainPurchaseResults(channel).equals(List.of(9)),
+          mode + " 0x6309 NULL-expiry VIP (vip_step=2) rejected with Result=9");
+      require(
+          queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBefore,
+          mode + " 0x6309 NULL-expiry VIP zero debit");
+
+      // 3. Active unexpired VIP succeeds via 0x6309 and debits 200.
+      try (var c = db.open();
+          var st = c.prepareStatement(
+              "UPDATE account_vip SET vip_step=1, membership_expire=?, noble_ticket_expire=NULL"
+                  + " WHERE account_id=1")) {
+        st.setString(1, DailyGrants.now().plusMinutes(10).format(TS));
+        st.executeUpdate();
+      }
+      handler.onUplink(session, new Packet(25353, new byte[] {1, 2, 5}));
+      require(
+          drainPurchaseResults(channel).equals(List.of(0)),
+          mode + " 0x6309 active VIP accepted with Result=0");
+      require(
+          queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBefore - 200,
+          mode + " 0x6309 active VIP debited 200");
+      require(
+          queryInt(
+                  db,
+                  "SELECT paid_expand_level FROM character_inventory_expansion WHERE character_id=7")
+              == expectedNextLevel,
+          mode + " 0x6309 active VIP upgraded paid_expand_level to " + expectedNextLevel);
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
   private static void verifySoloSuite(Path dbPath) throws Exception {
     try (var ctx = openContext(dbPath, true)) {
       var db = ctx.database();
@@ -449,6 +559,7 @@ public final class CashShopCatalogPolicyRegression {
       }
       verifyCatalogGates(db, service, "solo");
       verifyGlobalStock(db, service, "solo");
+      verifyExpandInventoryVipGuard(ctx, "solo");
     }
   }
 
@@ -578,6 +689,7 @@ public final class CashShopCatalogPolicyRegression {
       // Case 2 & Case 3 (vanilla)
       verifyCatalogGates(db, service, "vanilla");
       verifyGlobalStock(db, service, "vanilla");
+      verifyExpandInventoryVipGuard(ctx, "vanilla");
     }
   }
 
