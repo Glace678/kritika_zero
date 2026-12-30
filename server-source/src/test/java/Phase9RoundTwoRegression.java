@@ -157,7 +157,7 @@ public final class Phase9RoundTwoRegression {
         scalar("SELECT accepted FROM p9_wire_statistics WHERE owner=1 AND op=" + op) == old + 1,
         "post-commit " + desc);
     if (desc.response() == 0) {
-      check(op == 0xE6AA && reply == null, "one-way save");
+      check((op == 0xE6AA || op == 0x0C24) && reply == null, "one-way " + desc.name());
     } else {
       check(
           reply != null && reply.opcode() == desc.response() && reply.bodyLength() > 0,
@@ -436,10 +436,10 @@ public final class Phase9RoundTwoRegression {
               == 57,
           "accepted rows");
       phase9RoundTwoRegression.check(
-          phase9RoundTwoRegression.confirmed.size() == 56,
+          phase9RoundTwoRegression.confirmed.size() == 55,
           "all defined responses have typed decoders");
       System.out.println(
-          "PASS 57 typed C2S + SQLite; 56 binary replies independently decoded + 1 one-way save");
+          "PASS 57 typed C2S + SQLite; 55 binary replies independently decoded + 2 one-way ops");
       return phase9RoundTwoRegression.count;
     }
   }

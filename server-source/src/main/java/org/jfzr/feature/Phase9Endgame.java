@@ -302,8 +302,13 @@ public final class Phase9Endgame {
   }
 
   public void harvest(int slot) throws Exception {
-    Phase9HomesteadActivities.harvest(this, slot);
+    harvestReturningFirst(slot);
+  }
+
+  boolean harvestReturningFirst(int slot) throws Exception {
+    boolean isFirst = Phase9HomesteadActivities.harvestReturningFirst(this, slot);
     plantView.dismiss(slot);
+    return isFirst;
   }
 
   public void uproot(int slot) throws Exception {

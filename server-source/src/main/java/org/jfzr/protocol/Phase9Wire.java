@@ -86,7 +86,7 @@ public final class Phase9Wire {
     add(0xC84E, "Plant", "Remove", "I", 0x4D7B);
     add(0xF077, "Plant", "Revive", "III", 0xB928);
     add(0x848B, "Plant", "SummonObject", "W", 0x9EDB);
-    add(0x0C24, "Plant", "UnsummonObject", "I", 0x4D7B);
+    add(0x0C24, "Plant", "UnsummonObject", "I", 0x0000);
   }
 
   public static Collection<Shape> shapes() {

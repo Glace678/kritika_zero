@@ -155,43 +155,34 @@ final class Phase9WirePetGarden {
       throws Exception {
     switch (request.shape().opcode()) {
       case 0xB4D4 -> {
-        int n = ctx.materials(connection, request.list(0), "*Plant*Food*");
-        require(
-            exec(
-                    connection,
-                    "UPDATE p9_garden SET ready=max(?,ready-?) WHERE owner=? AND slot=? AND"
-                        + " ready>?",
-                    ctx.now,
-                    n * 15,
-                    ctx.owner,
-                    request.i(1),
-                    ctx.now)
-                == 1);
-        return n;
+        return Phase9HomesteadActivities.accelerateGrowth(
+            ctx.game, connection, request.i(1), request.list(0));
       }
       case 0xF077 -> {
-        require(request.i(1) >= 0 && request.i(2) >= 0);
+        int slot = request.i(0);
+        require(
+            slot >= 0
+                && slot < Phase9HomesteadActivities.MAX_GARDEN_SLOTS
+                && request.i(1) >= 0
+                && request.i(2) >= 0);
         require(
             exec(
                     connection,
                     "UPDATE p9_garden SET ready=? WHERE owner=? AND slot=? AND ready<?",
                     ctx.now + 60,
                     ctx.owner,
-                    request.i(0),
+                    slot,
                     ctx.now - 86400)
                 == 1);
         ctx.game.gold(connection, -5);
         return 1;
       }
       case 0xFCA0 -> {
-        require(request.i(0) >= 1 && request.i(0) <= 100);
-        require(
-            one(
-                    connection,
-                    "SELECT coalesce(sum(v),0) FROM p9_traits WHERE owner=? AND k='harvests'",
-                    ctx.owner)
-                >= request.i(0) * 5L);
-        claim(ctx, connection, "garden:" + request.i(0));
+        int index = request.i(0);
+        require(index >= 1 && index <= 100);
+        require(Phase9Plants.harvestedSpeciesCount(connection, ctx.owner) >= index);
+        Phase9Plants.recordCollectionReward(connection, ctx.owner, index);
+        claim(ctx, connection, "garden:" + index);
         return 1;
       }
       default -> throw new IllegalArgumentException();

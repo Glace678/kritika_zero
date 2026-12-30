@@ -6,6 +6,7 @@
 package org.jfzr.feature;
 
 import java.time.Clock;
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -74,16 +75,19 @@ public final class Phase9GameplayRouter {
       var world =
           clientSession.stageRoom() == null ? null : clientSession.stageRoom().combat().physics();
       long started = System.nanoTime();
-      Packet reply = dispatch(game, inputPacket, world, clientSession.playerSerial(), started);
+      List<Packet> replies =
+          dispatchFrames(game, inputPacket, world, clientSession.playerSerial(), started);
       // Disabled by default. Measure decode + business + commit + encode, no identifiers or packet
       // bytes.
       if (SAMPLE) {
         LOG.info("P9_DISPATCH op={} nanos={}", inputPacket.opcode(), System.nanoTime() - started);
       }
 
-      if (reply != null) {
-        ctx.sendPacket(clientSession, reply);
-        if (inputPacket.opcode() == 0x5B01 && isSuccessReply(reply)) {
+      if (!replies.isEmpty()) {
+        for (Packet out : replies) {
+          ctx.sendPacket(clientSession, out);
+        }
+        if (inputPacket.opcode() == 0x5B01 && isSuccessReply(replies.getFirst())) {
           refreshCrest(ctx, clientSession, inputPacket, game.who);
         }
       }
@@ -120,6 +124,20 @@ public final class Phase9GameplayRouter {
     }
 
     return new Packet(op, packetWriter.toByteArray());
+  }
+
+  static List<Packet> dispatchFrames(
+      Phase9Endgame game, Packet inputPacket, ServerPhysicsWorld world, int actor, long nanos)
+      throws Exception {
+    Packet reply = dispatch(game, inputPacket, world, actor, nanos);
+    if (reply == null) {
+      return List.of();
+    }
+    int op = inputPacket.opcode();
+    if ((op == 0x4C03 || op == 0xFCA0) && isSuccessReply(reply)) {
+      return List.of(reply, Phase9Replies.plantAccountSync(game));
+    }
+    return List.of(reply);
   }
 
   public static Packet dispatch(
@@ -161,6 +179,9 @@ public final class Phase9GameplayRouter {
       }
     }
     Phase9Expansion.observe(game, inputPacket.opcode(), status == 0);
+    if (request.shape().response() == 0) {
+      return null;
+    }
     return Phase9Replies.encode(
         game, request, actor, status, value, status == 0 ? handler.data : new Phase9ResponseData());
   }
@@ -220,8 +241,8 @@ public final class Phase9GameplayRouter {
           String name = QuestCodec.readString(packetReader);
           Phase9Endgame.require(packetReader.remaining() == 0);
           try {
-            PlantPresentation.summon(game, name);
-            return result(0x9EDB, 0, 0);
+            int npcSerial = PlantPresentation.summonOrSow(game, name);
+            return result(0x9EDB, 0, npcSerial);
           } catch (IllegalArgumentException
               | ArithmeticException
               | P12WaveStateDao.BusinessRejectionException rejected) {
@@ -253,8 +274,8 @@ public final class Phase9GameplayRouter {
         case 0x389B:
           return result(0xAE3A, 0, v, game.enhance(v));
         case 0x4C03:
-          game.harvest(v);
-          return harvest(0, v);
+          boolean isFirst = game.harvestReturningFirst(v);
+          return harvest(0, isFirst, v);
         case 0xC84E:
           game.uproot(v);
           return result(0x4D7B, 0, v);
@@ -267,15 +288,16 @@ public final class Phase9GameplayRouter {
       return switch (opcode) {
         case 0x1259 -> result(0xA342, 1, v);
         case 0x389B -> result(0xAE3A, 1, v, 0);
-        case 0x4C03 -> harvest(1, v);
+        case 0x4C03 -> harvest(1, false, v);
         case 0xC84E -> result(0x4D7B, 1, v);
         default -> throw rejected;
       };
     }
   }
 
-  private static Packet harvest(int status, int slot) {
-    return new Packet(0x044B, new PacketWriter().u32(status).u8(0).u32(slot).toByteArray());
+  private static Packet harvest(int status, boolean isFirst, int slot) {
+    return new Packet(
+        0x044B, new PacketWriter().u32(status).u8(isFirst ? 1 : 0).u32(slot).toByteArray());
   }
 
   private static Packet fish(

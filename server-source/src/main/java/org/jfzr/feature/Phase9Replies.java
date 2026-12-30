@@ -8,6 +8,7 @@ package org.jfzr.feature;
 import static org.jfzr.feature.Phase9Payloads.*;
 import static org.jfzr.protocol.Phase9Wire.wide;
 
+import java.util.*;
 import org.jfzr.protocol.*;
 
 /** Binary branch descriptors cross-checked with the supplied offline client reference. */
@@ -102,7 +103,7 @@ final class Phase9Replies {
 
     switch (op) {
       case 0x3C1B -> wide(packetWriter.u32(value).u32(0), "").u32(0).u32(0).u32(0).u32(0).u8(0);
-      case 0x0C24, 0xFCA0 -> packetWriter.u32(request.i(0));
+      case 0xFCA0 -> packetWriter.u32(request.i(0));
       case 0xB4D4 -> packetWriter.u8(0).u8(0);
       case 0xF077, 0x9E6C -> {}
       case 0xDF8A -> packetWriter.u8(request.i(1)).u64(request.oid(0));
@@ -156,5 +157,21 @@ final class Phase9Replies {
     }
     Phase9Endgame.require(packetWriter.size() < 65520);
     return new Packet(request.shape().response(), packetWriter.toByteArray());
+  }
+
+  static Packet plantAccountSync(Phase9Endgame phase9Endgame) throws Exception {
+    Phase9Plants.AccountPlantSync sync = Phase9Plants.loadAccountSync(phase9Endgame);
+    List<Map<String, Object>> harvested = new ArrayList<>(sync.harvestedPlants().size());
+    for (var entry : sync.harvestedPlants().entrySet()) {
+      harvested.add(Map.of("Key", entry.getKey(), "Value", entry.getValue()));
+    }
+    List<Map<String, Object>> rewarded = new ArrayList<>(sync.rewardedCollectionIndices().size());
+    for (int index : sync.rewardedCollectionIndices()) {
+      rewarded.add(Map.of("Value", index));
+    }
+    Map<String, Object> state = new LinkedHashMap<>();
+    state.put("HarvestedPlants", harvested);
+    state.put("RewardedPlantCollectionIndices", rewarded);
+    return new Packet(0xC911, NativeStructuredCodec.encode(0xC911, state));
   }
 }
