@@ -38,6 +38,7 @@ public final class AutoBattleRooms {
   private static final int MAX_ROUNDS = 10;
   private static final int MAX_ROOM_TITLE_LENGTH = 32;
   private static final String PENDING_PREFIX = "SETTLED_PENDING:";
+  private static final String STATE_NEXT_ROUND_READY = "NEXT_ROUND_READY";
 
   private record Commit(Map<String, Object> fields, Map<Integer, String> changes) {}
 
@@ -158,7 +159,7 @@ public final class AutoBattleRooms {
     requireNoPendingReceipt(room);
     RoomSql.Seat owner = room.seats().getFirst();
     RoomSql.Seat guest = room.guest();
-    require("POSITIONED".equals(owner.state()) && "POSITIONED".equals(guest.state()),
+    require(isBattleReadyState(owner.state()) && isBattleReadyState(guest.state()),
         "both players must be positioned");
     if (!RoomSql.PHASE_BATTLE_ACTIVE.equals(room.phase())) {
       store.updatePhase(room.number(), RoomSql.PHASE_BATTLE_ACTIVE);
@@ -173,6 +174,15 @@ public final class AutoBattleRooms {
     requireNoPendingReceipt(room);
     require(RoomSql.PHASE_BATTLE_ACTIVE.equals(room.phase()), "battle not active for next round");
     require(room.roundNo() < MAX_ROUNDS, "max rounds reached");
+    RoomSql.Seat member = room.member(actor);
+    RoomSql.Seat opponent = member.owner() ? room.guest() : room.seats().getFirst();
+    require("POSITIONED".equals(member.state()), "seat not positioned for next round");
+    require(isBattleReadyState(opponent.state()), "opponent not positioned for next round");
+    if (!STATE_NEXT_ROUND_READY.equals(opponent.state())) {
+      store.state(member.character(), STATE_NEXT_ROUND_READY);
+      store.project(member.character(), room.stage(), STATE_NEXT_ROUND_READY);
+      return;
+    }
     store.updateRoomState(room.number(), RoomSql.PHASE_CARD_SELECT, room.roundNo() + 1);
     for (RoomSql.Seat seat : room.seats()) {
       store.update("DELETE FROM p14_auto_card WHERE character_id=?", seat.character());
@@ -199,7 +209,7 @@ public final class AutoBattleRooms {
     require(RoomSql.PHASE_BATTLE_ACTIVE.equals(room.phase()), "battle countdown not ended");
     RoomSql.Seat owner = room.seats().getFirst();
     RoomSql.Seat guest = room.guest();
-    require("POSITIONED".equals(owner.state()) && "POSITIONED".equals(guest.state()),
+    require(isBattleReadyState(owner.state()) && isBattleReadyState(guest.state()),
         "battle not ready to settle");
     AutoBattleRules rules = AutoBattleRules.configured();
     List<PlacedCard> ownerDeck = loadDeck(owner.character(), rules);
@@ -286,7 +296,8 @@ public final class AutoBattleRooms {
     List<RoomSql.SeatSnapshot> seats = RoomSql.loadRoomSeats(conn, self.roomId());
     RoomSql.SeatSnapshot opponent = findOpponentSeat(seats, characterId);
     long now = System.currentTimeMillis();
-    if (opponent != null && (isCombatLocked(self.state()) || isCombatLocked(opponent.state()))) {
+    if (opponent != null
+        && isRoomCombatLocked(meta.phase(), meta.roundNo(), self.state(), opponent.state())) {
       recordDisconnectForfeit(conn, self.roomId(), meta, opponent.characterId(), characterId, now);
     }
     boolean isOwner = self.seat() == 0 || meta.ownerId() == characterId;
@@ -402,7 +413,8 @@ public final class AutoBattleRooms {
     }
     require("READY".equals(member.state()), "cannot unready now");
     RoomSql.Seat opponent = member.owner() ? room.guest() : room.seats().getFirst();
-    require(!isCombatLocked(opponent.state()), "opponent already locked");
+    require(!isRoomCombatLocked(room.phase(), room.roundNo(), member.state(), opponent.state()),
+        "opponent already locked");
     store.updateRoomState(room.number(), RoomSql.PHASE_LOBBY, 1);
     for (RoomSql.Seat seat : room.seats()) {
       if (!isPendingState(seat.state())) {
@@ -421,7 +433,8 @@ public final class AutoBattleRooms {
     RoomSql.Room room = store.current(actor);
     RoomSql.Seat member = room.member(actor);
     boolean locked = room.seats().size() == 2
-        && (isCombatLocked(room.seats().getFirst().state()) || isCombatLocked(room.guest().state()));
+        && isRoomCombatLocked(
+            room.phase(), room.roundNo(), room.seats().getFirst().state(), room.guest().state());
     if (kick) {
       RoomSql.Seat guest = room.guest();
       require(member.owner() && guest.name().equals(requested),
@@ -497,8 +510,25 @@ public final class AutoBattleRooms {
     }
   }
 
+  private static boolean isRoomCombatLocked(
+      String phase, int roundNo, String stateA, String stateB) {
+    if (isPendingState(stateA) || isPendingState(stateB)) {
+      return false;
+    }
+    return roundNo > 1
+        || RoomSql.PHASE_BATTLE_ACTIVE.equals(phase)
+        || isCombatLocked(stateA)
+        || isCombatLocked(stateB);
+  }
+
   private static boolean isCombatLocked(String state) {
-    return "LOCKED".equals(state) || "POSITIONED".equals(state);
+    return "LOCKED".equals(state)
+        || "POSITIONED".equals(state)
+        || STATE_NEXT_ROUND_READY.equals(state);
+  }
+
+  private static boolean isBattleReadyState(String state) {
+    return "POSITIONED".equals(state) || STATE_NEXT_ROUND_READY.equals(state);
   }
 
   private static boolean isPendingState(String state) {
