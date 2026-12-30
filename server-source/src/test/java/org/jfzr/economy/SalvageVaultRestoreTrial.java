@@ -49,6 +49,13 @@ public final class SalvageVaultRestoreTrial {
   private SalvageVaultRestoreTrial() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 0
+        || ((args.length == 1 || args.length == 2) && args[0].equals("--expired-material-filter"))) {
+      Path resource = (args.length == 2 ? Path.of(args[1]) : Path.of("resource-minimal"))
+          .toAbsolutePath().normalize();
+      expiredMaterialFilterRegression(resource);
+      return;
+    }
     if (args.length == 5 && args[0].equals("--identify-write-fault")) {
       Path resource = Path.of(args[3]).toRealPath();
       Path file = copyPinnedSeed(Path.of(args[1]), Path.of(args[2]), resource,
@@ -441,6 +448,170 @@ public final class SalvageVaultRestoreTrial {
 
   private static String hex(byte[] value) throws Exception {
     return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value));
+  }
+
+  private static void expiredMaterialFilterRegression(Path resource) throws Exception {
+    System.setProperty("jfzr.p14.salvageRecoveryVault", "true");
+    Path tempDir = Files.createTempDirectory("jfzr-salvage-expired-material-");
+    Path dbFile = tempDir.resolve("expired-material.db");
+    var props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    try (var database = new Database(dbFile.toString(), SoloBalance.from(props))) {
+      database.applySchema();
+      EquipmentMigration.apply(database, resource.toString());
+      bind(database, resource);
+      seedExpiredFilterDb(database, resource);
+      var service = new DisassembleService(database, new SalvageFormulas(resource), new SplittableRandom(0));
+      var vault = new SalvageRecoveryVault(database);
+      long gearId;
+      byte[] wireBefore;
+      try (var connection = database.open(); var statement = connection.createStatement()) {
+        gearId = number(statement, "SELECT id FROM character_inventory WHERE tab=0 AND slot_index=5");
+        wireBefore = item(connection);
+        verifyExpiredThenPermanentRestore(service, vault, connection, statement, gearId, wireBefore);
+        verifyExpiredShortageRefusal(service, vault, connection, statement, gearId);
+        verifyExpiredThenFutureRestore(vault, connection, statement, gearId, wireBefore);
+      }
+    }
+    System.out.println("PASS SalvageVaultRestoreTrial expiredThenPermanent=true "
+        + "expiredShortageRejected=true expiredThenFuture=true");
+  }
+
+  private static void seedExpiredFilterDb(Database database, Path resource) throws Exception {
+    try (var connection = database.open(); var statement = connection.createStatement()) {
+      statement.executeUpdate("INSERT INTO account(id,login,password_hash) VALUES(1,'expired-proof','')");
+      statement.executeUpdate("""
+          INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold)
+          VALUES(1,1,0,'ExpiredProof',0,75,500000)
+          """);
+      statement.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT,tab_value INTEGER,scope TEXT)");
+      statement.execute("""
+          INSERT INTO inventory_tab_map(code,tab_value,scope)
+          VALUES('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE'),('MATERIAL_TAB',3,'ROLE')
+          """);
+      statement.execute("""
+          CREATE TABLE IF NOT EXISTS character_inventory_expansion(
+            character_id INTEGER PRIMARY KEY,paid_expand_level INTEGER)
+          """);
+      statement.execute("""
+          CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo(
+            ExpandLevel INT,SlotSize INT,CashInventoryNumber INT,src_file TEXT)
+          """);
+      statement.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,24,0,'GeneralInfo_CN.xml')");
+      statement.execute("""
+          CREATE TABLE IF NOT EXISTS ItemInfo(
+            row_id INTEGER PRIMARY KEY,Id TEXT,ItemLevel INTEGER,Grade TEXT,
+            InventoryTab TEXT,EquipInfo_EquipPart TEXT,Disassemblable TEXT,
+            MaxStackCount INTEGER,MaxPossessionLimit INTEGER,EquipInfo_MaxDurability REAL,
+            src_file TEXT,EquipInfo_Status_key TEXT,EquipInfo_Status_value TEXT)
+          """);
+      statement.execute("""
+          INSERT INTO ItemInfo VALUES
+            (1,'EQ_BlueSpring_75_01_Sword_00',75,'RARE','EQUIPMENT_TAB','MAIN_WEAPON','true',1,0,100.0,'Item/Weapon.xml','AttackPower','120'),
+            (2,'material_Lapisium_Shard',1,'LOW','MATERIAL_TAB','','false',999,0,100.0,'Item/Material.xml',NULL,NULL),
+            (3,'Event_Bind_EnhanceStone',1,'LOW','CONSUME_TAB','','false',999,0,100.0,'Item/Consume.xml',NULL,NULL)
+          """);
+      statement.execute("CREATE TABLE IF NOT EXISTS ItemDisassemblyInfo(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT)");
+      statement.execute("""
+          CREATE TABLE IF NOT EXISTS DisassemblyOutput(
+            row_id INTEGER PRIMARY KEY,_parent_table TEXT,_parent_row_id TEXT,
+            _ordinal TEXT,ItemId TEXT,QuantityRange TEXT)
+          """);
+      var quote = new SalvageFormulas(resource)
+          .quote(GEAR, 75, "RARE", "EQUIPMENT_TAB", "MAIN_WEAPON", new SplittableRandom(0));
+      try (var ps = connection.prepareStatement("INSERT INTO ItemDisassemblyInfo VALUES(1,?,?)")) {
+        ps.setString(1, quote.outputKey());
+        ps.setString(2, "ItemDisassemblyInfo.xml");
+        ps.executeUpdate();
+      }
+      statement.execute("INSERT INTO DisassemblyOutput VALUES(1,'ItemDisassemblyInfo','1','0','" + SHARD + "','(2,2)')");
+      statement.execute("""
+          CREATE TABLE IF NOT EXISTS solo_enhance_blessing(
+            instance_id INTEGER PRIMARY KEY,character_id INTEGER NOT NULL,misses INTEGER NOT NULL DEFAULT 0)
+          """);
+      statement.execute("""
+          INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,
+            item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,expire_time,tab)
+          VALUES(1,5,5,200001,0,'EQ_BlueSpring_75_01_Sword_00',1,'RARE',100.0,1,0,9,'',0)
+          """);
+      statement.execute("UPDATE item_serial_seq SET next_serial=300100 WHERE id=1");
+    }
+  }
+
+  private static void verifyExpiredThenPermanentRestore(
+      DisassembleService service, SalvageRecoveryVault vault, Connection connection,
+      Statement statement, long gearId, byte[] wireBefore) throws Exception {
+    service.execute(OWNER, List.of(new DisassembleService.Slot(0, 5)));
+    long ticket = vault.offers(OWNER).getFirst().ticket();
+    resetShardStacks(statement, 5, "2020-01-01 00:00:00", 300001L, 5, "", 300002L);
+    var recovered = vault.restore(OWNER, ticket);
+    require(recovered.item().id() == gearId, "expired-then-permanent restored gear id mismatch");
+    require(Arrays.equals(wireBefore, item(connection)), "expired-then-permanent wire mismatch");
+    require(number(statement, "SELECT stack_count FROM character_inventory WHERE tab=3 AND slot_index=0") == 5,
+        "expired slot 0 stack must remain untouched");
+    require(number(statement, "SELECT stack_count FROM character_inventory WHERE tab=3 AND slot_index=1") == 3,
+        "permanent slot 1 stack should be decremented from 5 to 3");
+    require(number(statement, """
+        SELECT count(*) FROM economy_double_entry_journal
+        WHERE source_account='character:1' AND sink_account='system:salvage'
+          AND asset_type='ITEM:material_Lapisium_Shard' AND side=-1
+          AND item_uid=300002 AND delta_amount=-2 AND balance_after=3
+        """) == 1, "ledger consume must record slot 1 UID");
+    require(number(statement, "SELECT count(*) FROM economy_double_entry_journal WHERE item_uid=300001") == 0,
+        "ledger must not reference expired slot 0 UID");
+  }
+
+  private static void verifyExpiredShortageRefusal(
+      DisassembleService service, SalvageRecoveryVault vault, Connection connection,
+      Statement statement, long gearId) throws Exception {
+    service.execute(OWNER, List.of(new DisassembleService.Slot(0, 5)));
+    long ticket = vault.offers(OWNER).getFirst().ticket();
+    resetShardStacks(statement, 5, "2020-01-01 00:00:00", 300011L, 1, "", 300012L);
+    requireRefusal(vault, ticket, "Missing granted materials to return");
+    require(number(statement, "SELECT stack_count FROM character_inventory WHERE tab=3 AND slot_index=0") == 5,
+        "shortage refusal must not touch expired slot 0");
+    require(number(statement, "SELECT stack_count FROM character_inventory WHERE tab=3 AND slot_index=1") == 1,
+        "shortage refusal must not touch permanent slot 1");
+    require(number(statement, "SELECT count(*) FROM character_inventory WHERE id=" + gearId) == 0,
+        "shortage refusal must not restore gear");
+    require(vault.offers(OWNER).size() == 1 && vault.offers(OWNER).getFirst().ticket() == ticket,
+        "shortage refusal must retain active ticket");
+  }
+
+  private static void verifyExpiredThenFutureRestore(
+      SalvageRecoveryVault vault, Connection connection, Statement statement,
+      long gearId, byte[] wireBefore) throws Exception {
+    long ticket = vault.offers(OWNER).getFirst().ticket();
+    resetShardStacks(statement, 5, "2020-01-01 00:00:00", 300021L, 2, "2099-12-31 23:59:59", 300022L);
+    var recovered = vault.restore(OWNER, ticket);
+    require(recovered.item().id() == gearId, "expired-then-future restored gear id mismatch");
+    require(Arrays.equals(wireBefore, item(connection)), "expired-then-future wire mismatch");
+    require(number(statement, "SELECT stack_count FROM character_inventory WHERE tab=3 AND slot_index=0") == 5,
+        "expired slot 0 must remain untouched when deducting future stack");
+    require(number(statement, "SELECT count(*) FROM character_inventory WHERE tab=3 AND slot_index=1") == 0,
+        "exact future slot 1 stack should be deleted after full consumption");
+    require(number(statement, """
+        SELECT count(*) FROM economy_double_entry_journal
+        WHERE source_account='character:1' AND sink_account='system:salvage'
+          AND asset_type='ITEM:material_Lapisium_Shard' AND side=-1
+          AND item_uid=300022 AND delta_amount=-2 AND balance_after=0
+        """) == 1, "ledger consume must record future slot 1 UID");
+    require(number(statement, "SELECT count(*) FROM economy_double_entry_journal WHERE item_uid=300021") == 0,
+        "ledger must not reference expired slot 0 UID");
+  }
+
+  private static void resetShardStacks(
+      Statement statement, int slot0Qty, String slot0Expire, long slot0Serial,
+      int slot1Qty, String slot1Expire, long slot1Serial) throws Exception {
+    statement.executeUpdate("DELETE FROM character_inventory WHERE character_id=1 AND item_id='" + SHARD + "'");
+    String sql = """
+        INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,
+          item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,expire_time,tab)
+        VALUES
+          (1,0,0,%d,0,'%s',2,'LOW',100.0,%d,0,0,'%s',3),
+          (1,1,1,%d,0,'%s',2,'LOW',100.0,%d,0,0,'%s',3)
+        """.formatted(slot0Serial, SHARD, slot0Qty, slot0Expire, slot1Serial, SHARD, slot1Qty, slot1Expire);
+    require(statement.executeUpdate(sql) == 2, "seed expired and valid shard stacks");
   }
 
   private static void require(boolean condition, String message) throws IOException {
