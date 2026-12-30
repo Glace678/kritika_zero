@@ -96,6 +96,27 @@ public final class P12TownConvenienceService {
         result, remainingChallengeCount, reviveLimitCount, playerId, npcId);
   }
 
+  static void handlePlayMiniSlotGame(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownQuizSlotService.handlePlayMiniSlotGame(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  static void handleOpenQuizBox(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownQuizSlotService.handleOpenQuizBox(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  static void handleAnswerQuiz(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownQuizSlotService.handleAnswerQuiz(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
   public static StockActionResult sellInventoryItemsAtomic(
       P12WaveStateDao stateDao,
       int characterId,
