@@ -238,6 +238,8 @@ final class CrossStageTransfer {
   private static void applyCrossStageSessionState(
       GameHandler game, Session session, StageInfoDao.Destination dest,
       CrossStageTarget target, boolean toVillage) {
+    StageLifecycleRouter.cancelActiveTradeOnSceneChange(
+        game, session, toVillage ? "cross-stage-village" : "cross-stage-dungeon");
     VehicleValidationService.dismountOnSceneChange(
         game.ctx,
         session,
