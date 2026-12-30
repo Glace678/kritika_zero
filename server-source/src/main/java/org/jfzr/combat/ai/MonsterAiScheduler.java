@@ -134,7 +134,24 @@ public final class MonsterAiScheduler implements AutoCloseable {
         }
       }
     }
+    releaseTerminalReservations();
     return false;
+  }
+
+  private void releaseTerminalReservations() {
+    List<Registration> reserved;
+    synchronized (attackers) {
+      reserved = List.copyOf(attackers);
+    }
+    // A terminal actor can also have been synchronized via setHp. Never let its former
+    // attack slot survive an empty room, or lock the attacker set while waiting for a brain.
+    for (var registration : reserved) {
+      synchronized (registration.brain) {
+        if (registration.brain.isDead()) {
+          freeWindup(registration);
+        }
+      }
+    }
   }
 
   private synchronized void retireInactiveRoom(ScheduledExecutorService owner) {
