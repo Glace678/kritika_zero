@@ -429,6 +429,11 @@ public final class BattlePassRewardService {
     return requestedSeason;
   }
 
+  static String resolveActiveSeasonId(Connection conn) throws SQLException {
+    SeasonConfig season = resolveActiveSeason(conn);
+    return season == null ? null : season.seasonId();
+  }
+
   static SeasonConfig resolveActiveSeason(Connection conn) throws SQLException {
     if (!TradeModels.tableExists(conn, "battle_pass_season")) {
       return new SeasonConfig(DEFAULT_SEASON, MAX_STEP, MAX_GRADE);

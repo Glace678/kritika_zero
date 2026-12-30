@@ -1,6 +1,6 @@
 /* 【模块职责】集中处理战令尊享绑定(0xF250)与回归权益到期状态机(0x2DAA)。
  * 【上游入口与下游输出】P12ProgressionMiscService 委派请求；同事务核验 p12_cashshop_entitlement 并更新 p12_progression_state 与 battle_pass_progress。
- * 【线程模型与不变量】所有资格校验与状态变更均在 P12WaveStateDao.runAtomic 单事务内完成；未持有有效付费权益绝不激活尊享，无有效到期权益绝不覆写 return_benefit。
+ * 【线程模型与不变量】所有资格校验与状态变更均在 P12WaveStateDao.runAtomic 单事务内完成；未持有有效付费权益或无活跃赛季绝不激活尊享，无有效到期权益绝不覆写 return_benefit。
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改后运行 python3 server-source/build.py、BattlePassRoyalAndReturnRegression 与 P12AllWavesRegression。
  */
 
@@ -57,7 +57,6 @@ final class BattlePassRoyalAndReturnService {
     BattlePassRewardService.putSyncBattlePassOverrides(
         overrides, outcome.bpPoints(), outcome.unlockedStep(), outcome.syncPush());
   }
-
   static void handleExpireReturn(
       P12WaveStateDao stateDao,
       int characterId,
@@ -137,7 +136,6 @@ final class BattlePassRoyalAndReturnService {
       Connection conn, int characterId, long nowMillis) throws SQLException {
     return BattlePassRewardService.hasActivePaidEntitlement(conn, characterId, nowMillis);
   }
-
   private static String parseOptionalBenefitType(Packet packet) {
     byte[] raw = packet.body();
     if (raw == null || raw.length == 0) {
