@@ -130,7 +130,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   @Override
   public void onPacket(Session clientSession, Packet packet) {
-    if (clientSession.isRevoked()) {
+    if (clientSession.isRevoked() || clientSession.shutdownRequested()) {
       closeChannelQuietly(clientSession);
       return;
     }
@@ -521,6 +521,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     int op = packet.opcode();
     if (session == null
         || session.isRevoked()
+        || session.shutdownRequested()
         || !this.ctx.sessions().isActiveAccountOwner(session)) {
       log.warn(
           "[Game] blocked non-owner packet route={} op={} session={} account={}",

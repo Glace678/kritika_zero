@@ -5,11 +5,13 @@
  */
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -31,7 +33,9 @@ import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.feature.P12EventSessionService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.game.GameContext;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.handler.GameHandler;
+import org.jfzr.handler.GatewayHandler;
 import org.jfzr.net.ConnectionHandler;
 import org.jfzr.party.PartyRuntimeService;
 import org.jfzr.protocol.FrameCodec;
@@ -340,10 +344,15 @@ public final class P12SessionSecurityAndLogoffRegression {
             readNextServerPacket(channel, ctx.frameCodec(), clientDec);
           }
 
+          liveSession.secondPasswordAuthenticated(true);
           handler.onPacket(liveSession, new Packet(OP_LOGOFF, new byte[0]));
+          check(liveSession.shutdownRequested(), "0x7B9C sets shutdownRequested(true)");
+          check(liveSession.isRevoked(), "0x7B9C revokes session immediately");
+          check(
+              !liveSession.secondPasswordAuthenticated(),
+              "0x7B9C clears secondPasswordAuthenticated");
           channel.runPendingTasks();
 
-          check(liveSession.shutdownRequested(), "0x7B9C sets shutdownRequested(true)");
           Packet logoffReply = readNextServerPacket(channel, ctx.frameCodec(), clientDec);
           check(logoffReply.opcode() == F_LOGOFF, "0x7B9C writes S2C 0xD925 before close");
           Map<String, Object> logoffFields =
@@ -432,10 +441,177 @@ public final class P12SessionSecurityAndLogoffRegression {
         P12WaveRouter.shutdownBatchEngine(unitDb);
       }
       testGatewayLogoffAndFairPlayCaptchaLoop(dir);
+      testLogoffShutdownAndLogonFailureRevokeAndBlockPipelined(dir);
     } finally {
       deleteTree(dir);
     }
     System.out.println(
         "{\"p12SessionSecurityAndLogoffAssertions\":" + CHECKS.get() + ",\"status\":\"PASS\"}");
+  }
+
+  private static byte[] encodeClientFrame(ICryptor clientEnc, int opcode, byte[] body) {
+    byte[] raw = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    clientEnc.encodeInPlace(raw, 4, raw.length - 4);
+    return raw;
+  }
+
+  private static void testLogoffShutdownAndLogonFailureRevokeAndBlockPipelined(Path dir)
+      throws Exception {
+    Path dbPath = dir.resolve("logoff-pipeline.db");
+    Path resDir = Files.isDirectory(Path.of("resource-minimal"))
+        ? Path.of("resource-minimal")
+        : Path.of("../resource-minimal");
+    ServerConfig base = ServerConfig.load();
+    ServerConfig config =
+        new ServerConfig(
+            base.bindAddress(), base.worldStatusPort(), base.gatewayPort(), base.gamePort(),
+            dbPath.toString(), resDir.toAbsolutePath().toString(), base.frameMode(), base.frameDumpLimit(),
+            base.worldName(), base.worldStatusText(), base.advertiseHost(), base.logLevel(),
+            base.worldStatusReplyEnabled(), base.worldStatusReplyOp(), base.handshakeReplyEnabled(),
+            base.loginBatchReplayEnabled(), base.loginBatchReplyIndices(), base.autoAdvanceEnabled(),
+            base.autoAdvanceSec(), base.roleListFrom(), base.roleListTo(), base.keepAliveSec(),
+            false, base.worldStatusPushHex(), base.soloBalance());
+
+    try (Database gameDb = new Database(dbPath.toString(), config.soloBalance())) {
+      gameDb.applySchema();
+      Constructor<GameContext> ctor =
+          GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      try (GameContext ctx = ctor.newInstance(config, gameDb)) {
+        GameHandler gameHandler = new GameHandler(ctx);
+        GatewayHandler gatewayHandler = new GatewayHandler(ctx);
+        long accId = ctx.accounts().findOrCreate("pipeUser", "").id();
+        int charId = Math.toIntExact(ctx.characters().create(accId, 0, "PipeHero", 1).id());
+
+        // 1. Pipelined frame immediately following 0x7B9C in the same TCP read is blocked by pump().
+        ConnectionHandler gameConn = new ConnectionHandler(ctx, Stage.GAME, gameHandler);
+        EmbeddedChannel gameCh = new EmbeddedChannel(gameConn);
+        try {
+          Packet whoAreYou = readNextServerPacket(gameCh, ctx.frameCodec(), null);
+          check(whoAreYou.opcode() == 37981, "pipeline game handshake emits WhoAreYou");
+          Session liveSession = ctx.sessions().byStage(Stage.GAME).iterator().next();
+          ICryptor clientEnc = CryptorFactory.serverDownlink(liveSession.handshakeEncKey());
+          ICryptor clientDec = CryptorFactory.clientUplink(liveSession.handshakeDecKey());
+          liveSession.account("pipeUser");
+          liveSession.accountId(accId);
+          liveSession.characterId(charId);
+          liveSession.secondPasswordAuthenticated(true);
+          check(ctx.sessions().claimAccountOwnership(liveSession) == null, "pipeline session claims ownership");
+
+          byte[] logoffFrame = encodeClientFrame(clientEnc, OP_LOGOFF, new byte[0]);
+          byte[] trailingFrame =
+              encodeClientFrame(
+                  clientEnc,
+                  P12EventSessionService.OP_CREATE_SECURITY_KB,
+                  wrapNativeEnvelope(P12EventSessionService.OP_CREATE_SECURITY_KB, new byte[0]));
+          ByteBuf pipelined = Unpooled.wrappedBuffer(logoffFrame, trailingFrame);
+          gameCh.writeInbound(pipelined);
+          gameCh.runPendingTasks();
+
+          check(liveSession.shutdownRequested(), "pipelined 0x7B9C sets shutdownRequested(true)");
+          check(liveSession.isRevoked(), "pipelined 0x7B9C revokes session immediately");
+          check(!liveSession.secondPasswordAuthenticated(), "pipelined 0x7B9C clears secondPasswordAuthenticated");
+          Packet logoffReply = readNextServerPacket(gameCh, ctx.frameCodec(), clientDec);
+          check(logoffReply.opcode() == F_LOGOFF, "pipelined 0x7B9C emits S2C 0xD925");
+          check(gameCh.readOutbound() == null, "pipelined trailing frame after 0x7B9C emits no reply");
+          check(!gameCh.isActive(), "pipelined 0x7B9C closes channel");
+          P12WaveRouter.flushBatchEngine(ctx.database());
+          P12WaveStateDao freshDao = new P12WaveStateDao(ctx.database(), null);
+          check(
+              "".equals(freshDao.getPreference(charId, "sec_kb_seed", "")),
+              "pipelined 0x841D after 0x7B9C was blocked and did not persist sec_kb_seed");
+        } finally {
+          gameCh.finishAndReleaseAll();
+        }
+
+        // 2. GameHandler.dispatchTarget blocks shutdownRequested() even when isRevoked() is false.
+        EmbeddedChannel guardCh = new EmbeddedChannel();
+        try {
+          Session guardSession = new Session("guard-shutdown-only", guardCh, Stage.GAME);
+          guardSession.account("guardUser");
+          guardSession.accountId(accId);
+          guardSession.characterId(charId);
+          guardSession.shutdownRequested(true);
+          check(!guardSession.isRevoked(), "guardSession starts unrevoked to isolate shutdownRequested check");
+          check(ctx.sessions().claimAccountOwnership(guardSession) == null, "guardSession claims ownership");
+
+          Field uplinksField = GameHandler.class.getDeclaredField("UPLINKS");
+          uplinksField.setAccessible(true);
+          @SuppressWarnings("unchecked")
+          UnifiedOpcodeDispatcher<GameHandler> uplinks =
+              (UnifiedOpcodeDispatcher<GameHandler>) uplinksField.get(null);
+          UnifiedOpcodeDispatcher.Target<GameHandler> target =
+              uplinks.resolve(P12EventSessionService.OP_CREATE_SECURITY_KB, true, false);
+          check(target != null, "resolved target for 0x841D");
+
+          Method dispatchTarget =
+              GameHandler.class.getDeclaredMethod(
+                  "dispatchTarget",
+                  Session.class,
+                  Packet.class,
+                  UnifiedOpcodeDispatcher.Target.class,
+                  boolean.class);
+          dispatchTarget.setAccessible(true);
+          dispatchTarget.invoke(
+              gameHandler,
+              guardSession,
+              new Packet(
+                  P12EventSessionService.OP_CREATE_SECURITY_KB,
+                  wrapNativeEnvelope(P12EventSessionService.OP_CREATE_SECURITY_KB, new byte[0])),
+              target,
+              true);
+          guardCh.runPendingTasks();
+
+          check(guardCh.readOutbound() == null, "dispatchTarget blocks shutdownRequested session without reply");
+          check(!guardCh.isOpen(), "dispatchTarget closes channel for shutdownRequested session");
+          P12WaveRouter.flushBatchEngine(ctx.database());
+          P12WaveStateDao freshDao = new P12WaveStateDao(ctx.database(), null);
+          check(
+              "".equals(freshDao.getPreference(charId, "sec_kb_seed", "")),
+              "dispatchTarget blocked 0x841D for shutdownRequested session");
+        } finally {
+          guardCh.finishAndReleaseAll();
+        }
+
+        // 3. Gateway 0xE349 (58185) revokes, closes channel, and blocks pipelined gateway frames.
+        ConnectionHandler gwConn = new ConnectionHandler(ctx, Stage.GATEWAY, gatewayHandler);
+        EmbeddedChannel gwCh = new EmbeddedChannel(gwConn);
+        try {
+          Packet whoAreYou = readNextServerPacket(gwCh, ctx.frameCodec(), null);
+          check(whoAreYou.opcode() == 37981, "gateway handshake emits WhoAreYou");
+          Session gwSession = ctx.sessions().byStage(Stage.GATEWAY).iterator().next();
+          ICryptor clientEnc = CryptorFactory.serverDownlink(gwSession.handshakeEncKey());
+          gwSession.account("pipeUser");
+          gwSession.accountId(accId);
+
+          byte[] shutdownFrame = encodeClientFrame(clientEnc, 58185, new byte[0]);
+          byte[] trailingChannelList = encodeClientFrame(clientEnc, 63239, new byte[0]);
+          gwCh.writeInbound(Unpooled.wrappedBuffer(shutdownFrame, trailingChannelList));
+          gwCh.runPendingTasks();
+
+          check(gwSession.shutdownRequested(), "0xE349 sets shutdownRequested(true)");
+          check(gwSession.isRevoked(), "0xE349 revokes gateway session immediately");
+          check(!gwCh.isOpen(), "0xE349 closes gateway channel");
+          check(gwCh.readOutbound() == null, "pipelined 63239 after 0xE349 is blocked");
+        } finally {
+          gwCh.finishAndReleaseAll();
+        }
+
+        // 4. GatewayHandler.handleLogOn catch branch revokes session and closes channel.
+        EmbeddedChannel logonFailCh = new EmbeddedChannel();
+        try {
+          Session logonFailSession = new Session("gw-logon-fail", logonFailCh, Stage.GATEWAY);
+          gatewayHandler.onPacket(logonFailSession, new Packet(28971, new byte[0]));
+          logonFailCh.runPendingTasks();
+
+          check(logonFailSession.isRevoked(), "handleLogOn exception branch revokes session");
+          check(!logonFailCh.isOpen(), "handleLogOn exception branch closes channel");
+        } finally {
+          logonFailCh.finishAndReleaseAll();
+        }
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(gameDb);
+      }
+    }
   }
 }

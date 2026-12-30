@@ -78,7 +78,7 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
 
   @Override
   public void onPacket(Session clientSession, Packet packet) {
-    if (clientSession.isRevoked()) {
+    if (clientSession.isRevoked() || clientSession.shutdownRequested()) {
       closeChannelQuietly(clientSession);
       return;
     }
@@ -88,7 +88,7 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
   }
 
   private void handlePacket(Session clientSession, Packet packet) {
-    if (clientSession.isRevoked()) {
+    if (clientSession.isRevoked() || clientSession.shutdownRequested()) {
       closeChannelQuietly(clientSession);
       return;
     }
@@ -166,6 +166,7 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
       }
     } catch (RuntimeException failure) {
       log.warn("[Gateway] LogOn 解析失败: {}", failure.toString());
+      clientSession.revoke();
       closeChannelQuietly(clientSession);
     }
   }
