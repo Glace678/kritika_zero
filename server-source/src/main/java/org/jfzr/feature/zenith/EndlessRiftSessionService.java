@@ -6,6 +6,7 @@
 
 package org.jfzr.feature.zenith;
 
+import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -138,7 +139,11 @@ public final class EndlessRiftSessionService {
     }
   }
 
+  private record LockedRunSeed(long weekId, long seed) {}
+
+  private static final SecureRandom SECURE_RANDOM = new SecureRandom();
   private final Map<Long, MutableSession> sessions = new ConcurrentHashMap<>();
+  private final Map<Long, LockedRunSeed> unclearedExitedSeeds = new ConcurrentHashMap<>();
 
   public static boolean supports(int opcode) {
     return SUPPORTED_OPCODES.contains(opcode);
@@ -222,6 +227,10 @@ public final class EndlessRiftSessionService {
     MutableSession s = new MutableSession(characterId, seed, weekId);
     sessions.put(characterId, s);
     return s.snapshot();
+  }
+
+  public RiftFloorState startDeterministicRunForTest(long characterId, long seed, long weekId) {
+    return startRun(characterId, seed, weekId);
   }
 
   public FloorPhase floorPhase(long characterId) {
@@ -343,7 +352,7 @@ public final class EndlessRiftSessionService {
     }
     PacketReader reader = new PacketReader(packet.body() == null ? new byte[0] : packet.body());
     return switch (packet.opcode()) {
-      case OP_RIFT_ENTER -> handleEnterPacket(db, characterId, reader);
+      case OP_RIFT_ENTER -> handleEnterPacket(db, characterId);
       case OP_RIFT_MOVE -> handleMove(db, characterId, reader.remaining() >= 4 ? (int) reader.u32() : -1);
       case OP_RIFT_PROGRESS -> handleProgressFloor(
           db, characterId,
@@ -357,10 +366,8 @@ public final class EndlessRiftSessionService {
     };
   }
 
-  private Packet handleEnterPacket(Database db, long characterId, PacketReader reader) {
-    long seed = reader.remaining() >= 8 ? reader.u64() : System.nanoTime();
-    long weekId = reader.remaining() >= 8 ? reader.u64() : currentUtcWeekId();
-    return handleEnter(db, characterId, seed, weekId);
+  private Packet handleEnterPacket(Database db, long characterId) {
+    return handleEnter(db, characterId, SECURE_RANDOM.nextLong(), currentUtcWeekId());
   }
 
   private static long currentUtcWeekId() {
@@ -375,9 +382,82 @@ public final class EndlessRiftSessionService {
     if (characterId <= 0L) {
       return statusPacket(S2C_RIFT_ENTER, 1, null);
     }
-    RiftFloorState state = startRun(characterId, seed, weekId);
+    if (db != null && !characterExists(db, characterId)) {
+      return statusPacket(S2C_RIFT_ENTER, 1, null);
+    }
+    long authoritativeWeekId = weekId > 0L ? weekId : currentUtcWeekId();
+    RiftFloorState existing = findActiveSessionForWeek(db, characterId, authoritativeWeekId);
+    if (existing != null) {
+      return statusPacket(S2C_RIFT_ENTER, 0, existing);
+    }
+    long resolvedSeed = resolveRunSeed(db, characterId, seed, authoritativeWeekId);
+    RiftFloorState state = startRun(characterId, resolvedSeed, authoritativeWeekId);
+    unclearedExitedSeeds.remove(characterId);
     persistSession(db, sessions.get(characterId), true, true);
     return statusPacket(S2C_RIFT_ENTER, 0, state);
+  }
+
+  private static boolean characterExists(Database db, long characterId) {
+    String sql = "SELECT 1 FROM game_character WHERE id=?";
+    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("EndlessRift character lookup failed", failure);
+    }
+  }
+
+  private RiftFloorState findActiveSessionForWeek(Database db, long characterId, long weekId) {
+    MutableSession active = sessions.get(characterId);
+    if (active != null) {
+      synchronized (active) {
+        if (active.phase != FloorPhase.EXITED && active.weekId == weekId) {
+          return active.snapshot();
+        }
+      }
+    }
+    if (db == null) {
+      return null;
+    }
+    MutableSession restored = loadActiveSession(db, characterId);
+    if (restored != null && restored.phase != FloorPhase.EXITED && restored.weekId == weekId) {
+      sessions.put(characterId, restored);
+      return restored.snapshot();
+    }
+    return null;
+  }
+
+  private long resolveRunSeed(Database db, long characterId, long candidateSeed, long weekId) {
+    if (db != null) {
+      Long lockedDbSeed = findLockedUnclearedSeedDb(db, characterId, weekId);
+      if (lockedDbSeed != null) {
+        return lockedDbSeed;
+      }
+    }
+    LockedRunSeed lockedMem = unclearedExitedSeeds.get(characterId);
+    if (lockedMem != null && lockedMem.weekId() == weekId) {
+      return lockedMem.seed();
+    }
+    return candidateSeed;
+  }
+
+  private static Long findLockedUnclearedSeedDb(Database db, long characterId, long weekId) {
+    String sql = "SELECT seed FROM rift_sessions"
+        + " WHERE character_id=? AND active=0 AND week_id=? AND max_cleared_floor=0";
+    try (Connection conn = db.open()) {
+      ensureSchema(conn);
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, characterId);
+        ps.setLong(2, weekId);
+        try (ResultSet rs = ps.executeQuery()) {
+          return rs.next() ? rs.getLong(1) : null;
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("EndlessRift locked seed lookup failed", failure);
+    }
   }
 
   public Packet handleMove(Database db, long characterId, int dir) {
@@ -575,9 +655,18 @@ public final class EndlessRiftSessionService {
       return new Packet(S2C_RIFT_EXIT, new PacketWriter().u32(1).u32(0).toByteArray());
     }
     int maxCleared;
+    long exitWeekId;
+    long exitSeed;
     synchronized (removed) {
       removed.phase = FloorPhase.EXITED;
       maxCleared = removed.maxClearedFloor;
+      exitWeekId = removed.weekId;
+      exitSeed = removed.seed;
+    }
+    if (maxCleared == 0) {
+      unclearedExitedSeeds.put(characterId, new LockedRunSeed(exitWeekId, exitSeed));
+    } else {
+      unclearedExitedSeeds.remove(characterId);
     }
     persistSession(db, removed, false, false);
     return new Packet(S2C_RIFT_EXIT, new PacketWriter().u32(0).u32(maxCleared).toByteArray());
