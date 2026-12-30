@@ -11,6 +11,7 @@ import java.util.Set;
 import java.util.random.RandomGenerator;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.data.dao.TransactionRollback;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.EnhancementJournal;
 import org.jfzr.economy.zenith.EnhancementPrd;
@@ -95,7 +96,7 @@ public final class EnhanceService {
       try {
         return applyLocked(connection, tx, id, tab, slot, stoneSlot, stoneId, worn);
       } catch (Exception ex) {
-        tx.execute("ROLLBACK");
+        TransactionRollback.statement(tx, ex);
         if (ex instanceof BusinessRejectionException) {
           throw new IllegalArgumentException("Stock identity rejected", ex);
         }
