@@ -2471,6 +2471,55 @@ public final class LiveGmAndBanRegression {
           "failed edit_character rollback writes no audit");
     }
 
+    // Orphan character (missing account row) edit_character returns 400 and rolls back atomically
+    try (var conn = db.open();
+        var st = conn.createStatement()) {
+      st.execute("PRAGMA foreign_keys=OFF");
+      try {
+        AdminSupport.update(
+            conn,
+            "INSERT INTO game_character(id,account_id,slot_index,name,level,class_id,exp,gold) "
+                + "VALUES(32,99999,0,'OrphanHero',25,1,500,800)");
+      } finally {
+        st.execute("PRAGMA foreign_keys=ON");
+      }
+      auditBefore = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log");
+    }
+    var orphanEdit =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form(
+                "action",
+                "edit_character",
+                "id",
+                "32",
+                "level",
+                "90",
+                "exp",
+                "9999",
+                "gold",
+                "88888",
+                "cash_point",
+                "555"));
+    ok(orphanEdit.statusCode() == 400, "orphan character edit_character rejected 400");
+    try (var conn = db.open()) {
+      var orphanRow =
+          AdminSupport.rows(conn, "SELECT level,exp,gold FROM game_character WHERE id=32")
+              .getFirst();
+      ok(
+          ((Number) orphanRow.get("level")).longValue() == 25
+              && ((Number) orphanRow.get("exp")).longValue() == 500
+              && ((Number) orphanRow.get("gold")).longValue() == 800,
+          "failed orphan edit_character rolls back game_character atomically");
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log") == auditBefore,
+          "failed orphan edit_character writes no audit");
+      AdminSupport.update(conn, "DELETE FROM game_character WHERE id=32");
+    }
+
     // Leave character 10 muted to verify persistence across control-plane restart
     var persistMute =
         post(
@@ -2515,7 +2564,8 @@ public final class LiveGmAndBanRegression {
     String opCookie = extractCookie(opLogin);
     String opCsrf = extractJsonString(opLogin.body(), "csrf");
 
-    verifyOperatorCannotTargetSuperAdmin(db, sessions, opClient, base, opCookie, opCsrf);
+    verifyOperatorCannotTargetSuperAdmin(
+        db, sessions, adminClient, aCookie, aCsrf, opClient, base, opCookie, opCsrf);
     verifyReservedIpBanBlacklist(db, adminClient, base, aCookie, aCsrf, opClient, opCookie, opCsrf);
     verifyUnbanIssuerHierarchy(db, adminClient, base, aCookie, aCsrf, opClient, opCookie, opCsrf);
 
@@ -2539,6 +2589,9 @@ public final class LiveGmAndBanRegression {
   private static void verifyOperatorCannotTargetSuperAdmin(
       Database db,
       SessionManager sessions,
+      HttpClient adminClient,
+      String aCookie,
+      String aCsrf,
       HttpClient opClient,
       String base,
       String opCookie,
@@ -2661,6 +2714,170 @@ public final class LiveGmAndBanRegression {
             opCsrf,
             form("action", "mute", "id", "20", "seconds", "0"));
     ok(regUnmute.statusCode() == 200 && !ServerTuning.silenced(db, 20L), "GM_OPERATOR can unmute regular char");
+
+    // edit_character protection on SUPER_ADMIN character
+    long gmDeniedBefore = countAuditByAction(db, "gm_denied");
+    var opEditRoot =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form(
+                "action",
+                "edit_character",
+                "id",
+                "35",
+                "level",
+                "1",
+                "exp",
+                "0",
+                "gold",
+                "0",
+                "cash_point",
+                "0",
+                "vip_step",
+                "0"));
+    ok(
+        opEditRoot.statusCode() == 403,
+        "GM_OPERATOR edit_character on SUPER_ADMIN char rejected 403 got=" + opEditRoot.statusCode());
+    try (var conn = db.open()) {
+      var rootChar =
+          AdminSupport.rows(conn, "SELECT level,exp,gold FROM game_character WHERE id=35")
+              .getFirst();
+      ok(
+          ((Number) rootChar.get("level")).longValue() == 70
+              && ((Number) rootChar.get("exp")).longValue() == 0
+              && ((Number) rootChar.get("gold")).longValue() == 10000,
+          "denied edit_character leaves SUPER_ADMIN game_character unchanged");
+      ok(
+          AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=3") == 9999,
+          "denied edit_character leaves SUPER_ADMIN account cash_point unchanged");
+      ok(
+          AdminSupport.scalar(
+                  conn, "SELECT COUNT(*) FROM character_vip WHERE character_id=35")
+              == 0,
+          "denied edit_character leaves SUPER_ADMIN character_vip unchanged");
+      var deniedRows =
+          AdminSupport.rows(
+              conn,
+              "SELECT target, after_json FROM p9_admin_audit_log "
+                  + "WHERE action='gm_denied' AND target='char:35' ORDER BY id DESC LIMIT 1");
+      ok(
+          !deniedRows.isEmpty()
+              && String.valueOf(deniedRows.getFirst().get("after_json")).contains("edit_character")
+              && String.valueOf(deniedRows.getFirst().get("after_json"))
+                  .contains("protected_super_admin_target"),
+          "denied edit_character recorded in p9_admin_audit_log as gm_denied");
+    }
+    ok(
+        countAuditByAction(db, "gm_denied") == gmDeniedBefore + 1,
+        "protected edit_character attempt increments gm_denied audit count");
+
+    // GM_OPERATOR can still edit regular non-protected character and SUPER_ADMIN can roll it back
+    long regLevelBefore;
+    long regGoldBefore;
+    long regCashBefore;
+    try (var conn = db.open()) {
+      var regRow =
+          AdminSupport.rows(conn, "SELECT level,gold FROM game_character WHERE id=20").getFirst();
+      regLevelBefore = ((Number) regRow.get("level")).longValue();
+      regGoldBefore = ((Number) regRow.get("gold")).longValue();
+      regCashBefore = AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=2");
+    }
+    var opEditReg =
+        post(
+            opClient,
+            base + "/api/gm",
+            opCookie,
+            opCsrf,
+            form(
+                "action",
+                "edit_character",
+                "id",
+                "20",
+                "level",
+                "28",
+                "gold",
+                "4321",
+                "cash_point",
+                "654"));
+    ok(opEditReg.statusCode() == 200, "GM_OPERATOR can edit regular char");
+    String regEditRb = extractJsonString(opEditReg.body(), "rollbackToken");
+    try (var conn = db.open()) {
+      var regRow =
+          AdminSupport.rows(conn, "SELECT level,gold FROM game_character WHERE id=20").getFirst();
+      ok(
+          ((Number) regRow.get("level")).longValue() == 28
+              && ((Number) regRow.get("gold")).longValue() == 4321
+              && AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=2") == 654,
+          "GM_OPERATOR regular char edit persisted");
+    }
+    var regEditRollback =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            aCsrf,
+            form("action", "rollback", "token", regEditRb));
+    ok(regEditRollback.statusCode() == 200, "SUPER_ADMIN can rollback GM_OPERATOR regular char edit");
+    try (var conn = db.open()) {
+      var regRow =
+          AdminSupport.rows(conn, "SELECT level,gold FROM game_character WHERE id=20").getFirst();
+      ok(
+          ((Number) regRow.get("level")).longValue() == regLevelBefore
+              && ((Number) regRow.get("gold")).longValue() == regGoldBefore
+              && AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=2")
+                  == regCashBefore,
+          "regular char edit rollback restored original values");
+    }
+
+    // SUPER_ADMIN can edit protected SUPER_ADMIN character and roll it back
+    var adminEditRoot =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            aCsrf,
+            form(
+                "action",
+                "edit_character",
+                "id",
+                "35",
+                "level",
+                "75",
+                "gold",
+                "20000",
+                "cash_point",
+                "12345"));
+    ok(adminEditRoot.statusCode() == 200, "SUPER_ADMIN can edit protected SUPER_ADMIN char");
+    String rootEditRb = extractJsonString(adminEditRoot.body(), "rollbackToken");
+    try (var conn = db.open()) {
+      var rootRow =
+          AdminSupport.rows(conn, "SELECT level,gold FROM game_character WHERE id=35").getFirst();
+      ok(
+          ((Number) rootRow.get("level")).longValue() == 75
+              && ((Number) rootRow.get("gold")).longValue() == 20000
+              && AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=3") == 12345,
+          "SUPER_ADMIN protected char edit persisted");
+    }
+    var rootEditRollback =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            aCsrf,
+            form("action", "rollback", "token", rootEditRb));
+    ok(rootEditRollback.statusCode() == 200, "SUPER_ADMIN can rollback protected char edit");
+    try (var conn = db.open()) {
+      var rootRow =
+          AdminSupport.rows(conn, "SELECT level,gold FROM game_character WHERE id=35").getFirst();
+      ok(
+          ((Number) rootRow.get("level")).longValue() == 70
+              && ((Number) rootRow.get("gold")).longValue() == 10000
+              && AdminSupport.scalar(conn, "SELECT cash_point FROM account WHERE id=3") == 9999,
+          "SUPER_ADMIN protected char edit rollback restored original values");
+    }
   }
 
   private static void verifyReservedIpBanBlacklist(
