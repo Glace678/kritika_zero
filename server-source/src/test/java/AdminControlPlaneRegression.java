@@ -306,6 +306,7 @@ public final class AdminControlPlaneRegression {
           verifySlowPostAndUnauthIpLimits(db, sessions);
           verifyEntryCidrRejectionChildProcess();
           verifyStaticQuotaIsolationAndCache(db, sessions);
+          verifyLoginThrottleIsolationAndPerIpSlots(db, sessions);
         }
         try (var currentConnection = db.open()) {
           check(
@@ -1200,6 +1201,219 @@ public final class AdminControlPlaneRegression {
       check(refreshedRows.contains(probeName), "backups cache refreshes after 5s TTL");
     } finally {
       Files.deleteIfExists(probeFile);
+    }
+  }
+
+  private static Object adminAuth(AdminControlPlane plane) throws Exception {
+    Field authField = AdminControlPlane.class.getDeclaredField("auth");
+    authField.setAccessible(true);
+    return authField.get(plane);
+  }
+
+  private static int throttleStreak(Map<?, ?> attempts, String address, String user)
+      throws Exception {
+    Class<?> keyClass = Class.forName("org.jfzr.admin.AdminAuth$ThrottleKey");
+    Constructor<?> keyCtor = keyClass.getDeclaredConstructor(String.class, String.class);
+    keyCtor.setAccessible(true);
+    Object key = keyCtor.newInstance(address, user);
+    Object throttle;
+    synchronized (attempts) {
+      throttle = attempts.get(key);
+    }
+    if (throttle == null) {
+      return 0;
+    }
+    Method nMethod = throttle.getClass().getDeclaredMethod("n");
+    nMethod.setAccessible(true);
+    return (Integer) nMethod.invoke(throttle);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void setThrottle(
+      Map<?, ?> attempts, String address, String user, int n, long afterNanos) throws Exception {
+    Class<?> keyClass = Class.forName("org.jfzr.admin.AdminAuth$ThrottleKey");
+    Constructor<?> keyCtor = keyClass.getDeclaredConstructor(String.class, String.class);
+    keyCtor.setAccessible(true);
+    Object key = keyCtor.newInstance(address, user);
+
+    Class<?> throttleClass = Class.forName("org.jfzr.admin.AdminAuth$Throttle");
+    Constructor<?> throttleCtor = throttleClass.getDeclaredConstructor(int.class, long.class);
+    throttleCtor.setAccessible(true);
+    Object throttle = throttleCtor.newInstance(n, afterNanos);
+
+    synchronized (attempts) {
+      ((Map<Object, Object>) attempts).put(key, throttle);
+    }
+  }
+
+  private static int invokeAuthLoginStatus(
+      Object auth, Method loginMethod, String address, String user, String password)
+      throws Exception {
+    try {
+      Object issued = loginMethod.invoke(auth, address, user, password.toCharArray());
+      check(issued != null, "successful auth.login returns Issued");
+      return 200;
+    } catch (InvocationTargetException ex) {
+      Throwable cause = ex.getCause();
+      if (cause != null && "org.jfzr.admin.AdminAuth$Denied".equals(cause.getClass().getName())) {
+        Field statusField = cause.getClass().getDeclaredField("status");
+        statusField.setAccessible(true);
+        return (Integer) statusField.get(cause);
+      }
+      throw ex;
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void verifyLoginThrottleIsolationAndPerIpSlots(
+      Database db, SessionManager sessions) throws Exception {
+    URI savedBase = base;
+    try {
+      // (a) Same IP: interleaved valid viewer login must not reset admin failure backoff.
+      var secretsA = new HashMap<String, char[]>();
+      for (var name : List.of("admin", "operator", "viewer")) {
+        secretsA.put(name, TEST_PASSWORD.toCharArray());
+      }
+      try (var plane = new AdminControlPlane(db, sessions, 0, secretsA)) {
+        base = URI.create("http://127.0.0.1:" + plane.port());
+        Object auth = adminAuth(plane);
+        Field attemptsField = auth.getClass().getDeclaredField("attempts");
+        attemptsField.setAccessible(true);
+        Map<?, ?> attempts = (Map<?, ?>) attemptsField.get(auth);
+
+        post("/api/login", null, "user=admin&password=WrongAdminPass1234", 401);
+        var viewer1 = login("viewer", "VIEWER");
+        get("/api/session", viewer1, 200);
+        check(
+            throttleStreak(attempts, "127.0.0.1", "admin") == 1,
+            "viewer login preserves admin n=1 backoff");
+
+        Thread.sleep(600);
+        post("/api/login", null, "user=admin&password=WrongAdminPass1234", 401);
+        var viewer2 = login("viewer", "VIEWER");
+        get("/api/session", viewer2, 200);
+        check(
+            throttleStreak(attempts, "127.0.0.1", "admin") == 2,
+            "admin backoff escalates to n=2 across interleaved viewer logins");
+        post("/api/login", null, "user=admin&password=WrongAdminPass1234", 429);
+      }
+
+      // (b) Same IP: throttled viewer and unknown users do not block valid admin login,
+      // and distinct unknown usernames share one "<unknown>" throttle bucket.
+      var secretsB = new HashMap<String, char[]>();
+      for (var name : List.of("admin", "operator", "viewer")) {
+        secretsB.put(name, TEST_PASSWORD.toCharArray());
+      }
+      try (var plane = new AdminControlPlane(db, sessions, 0, secretsB)) {
+        base = URI.create("http://127.0.0.1:" + plane.port());
+        Object auth = adminAuth(plane);
+        Field attemptsField = auth.getClass().getDeclaredField("attempts");
+        attemptsField.setAccessible(true);
+        Map<?, ?> attempts = (Map<?, ?>) attemptsField.get(auth);
+
+        post("/api/login", null, "user=viewer&password=WrongViewerPass123", 401);
+        post("/api/login", null, "user=viewer&password=WrongViewerPass123", 429);
+        post("/api/login", null, "user=ghost_alpha&password=WrongGhostPass1234", 401);
+        post("/api/login", null, "user=ghost_beta&password=WrongGhostPass1234", 429);
+        synchronized (attempts) {
+          check(
+              attempts.size() == 2,
+              "unknown usernames collapse into single <unknown> bucket, size=" + attempts.size());
+        }
+
+        long maxBackoffUntil = System.nanoTime() + 32_000_000_000L;
+        setThrottle(attempts, "127.0.0.1", "viewer", 7, maxBackoffUntil);
+        setThrottle(attempts, "127.0.0.1", "<unknown>", 7, maxBackoffUntil);
+        post("/api/login", null, "user=viewer&password=" + TEST_PASSWORD, 429);
+        post("/api/login", null, "user=ghost_gamma&password=WrongGhostPass1234", 429);
+
+        var admin = login("admin", "SUPER_ADMIN");
+        get("/api/session", admin, 200);
+      }
+
+      // (c) Per-IP concurrent login cap prevents one IP from starving other IPs' loginSlots.
+      var secretsC = new HashMap<String, char[]>();
+      for (var name : List.of("admin", "operator", "viewer")) {
+        secretsC.put(name, TEST_PASSWORD.toCharArray());
+      }
+      try (var plane = new AdminControlPlane(db, sessions, 0, secretsC)) {
+        Object auth = adminAuth(plane);
+        Field slotsField = auth.getClass().getDeclaredField("loginSlots");
+        slotsField.setAccessible(true);
+        Semaphore loginSlots = (Semaphore) slotsField.get(auth);
+
+        Field byIpField = auth.getClass().getDeclaredField("inFlightByIp");
+        byIpField.setAccessible(true);
+        ConcurrentHashMap<String, Integer> inFlightByIp =
+            (ConcurrentHashMap<String, Integer>) byIpField.get(auth);
+
+        Method loginMethod =
+            auth.getClass().getDeclaredMethod("login", String.class, String.class, char[].class);
+        loginMethod.setAccessible(true);
+
+        // Deterministic boundary check: 10.0.0.1 at per-IP cap (2) still leaves 1 slot for 10.0.0.2.
+        loginSlots.acquire(2);
+        inFlightByIp.put("10.0.0.1", 2);
+        try {
+          int blockedSameIp =
+              invokeAuthLoginStatus(auth, loginMethod, "10.0.0.1", "viewer", TEST_PASSWORD);
+          check(blockedSameIp == 429, "same IP over per-IP login cap returns 429");
+          int allowedOtherIp =
+              invokeAuthLoginStatus(auth, loginMethod, "10.0.0.2", "admin", TEST_PASSWORD);
+          check(allowedOtherIp == 200, "other IP still gets remaining global loginSlot");
+        } finally {
+          inFlightByIp.remove("10.0.0.1");
+          loginSlots.release(2);
+        }
+        check(loginSlots.availablePermits() == 3, "loginSlots permits restored after boundary check");
+        check(inFlightByIp.isEmpty(), "inFlightByIp empty after boundary check");
+
+        // Concurrent burst: 4 simultaneous logins from 10.0.0.1 + 1 admin login from 10.0.0.2.
+        ExecutorService pool = Executors.newFixedThreadPool(5);
+        CountDownLatch ready = new CountDownLatch(5);
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+          List<Future<Integer>> ip1Futures = new ArrayList<>();
+          for (int i = 0; i < 4; i++) {
+            ip1Futures.add(
+                pool.submit(
+                    () -> {
+                      ready.countDown();
+                      start.await();
+                      return invokeAuthLoginStatus(
+                          auth, loginMethod, "10.0.0.1", "viewer", TEST_PASSWORD);
+                    }));
+          }
+          Future<Integer> ip2Future =
+              pool.submit(
+                  () -> {
+                    ready.countDown();
+                    start.await();
+                    return invokeAuthLoginStatus(
+                        auth, loginMethod, "10.0.0.2", "admin", TEST_PASSWORD);
+                  });
+          check(ready.await(5, TimeUnit.SECONDS), "concurrent login workers ready");
+          start.countDown();
+
+          int ip2Status = ip2Future.get(15, TimeUnit.SECONDS);
+          check(ip2Status == 200, "other IP admin login succeeds during single-IP flood");
+          int ip1Ok = 0;
+          for (Future<Integer> future : ip1Futures) {
+            int code = future.get(15, TimeUnit.SECONDS);
+            check(code == 200 || code == 429, "flood IP login returns 200 or 429, got " + code);
+            if (code == 200) {
+              ip1Ok++;
+            }
+          }
+          check(ip1Ok >= 1, "flood IP still completes allowed slots");
+        } finally {
+          pool.shutdownNow();
+        }
+        check(loginSlots.availablePermits() == 3, "loginSlots permits fully released after burst");
+        check(inFlightByIp.isEmpty(), "inFlightByIp empty after concurrent burst");
+      }
+    } finally {
+      base = savedBase;
     }
   }
 }

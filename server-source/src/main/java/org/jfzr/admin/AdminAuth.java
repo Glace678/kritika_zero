@@ -26,6 +26,8 @@ final class AdminAuth {
 
   private record Throttle(int n, long after) {}
 
+  private record ThrottleKey(String address, String user) {}
+
   static final class Denied extends RuntimeException {
     final int status;
 
@@ -39,16 +41,21 @@ final class AdminAuth {
   static final int MAX_TOTAL_SESSIONS = 512;
   static final int MAX_SESSIONS_PER_USER = 8;
   static final int RESERVED_SUPER_ADMIN_SLOTS = 16;
+  private static final String UNKNOWN_USER_BUCKET = "<unknown>";
+  private static final int MAX_ATTEMPT_BUCKETS = 1024;
+  private static final int MAX_LOGIN_SLOTS = 3;
+  private static final int MAX_LOGIN_PER_IP = 2;
   private final byte[] signing = bytes(32);
   private final Map<String, Login> active = new ConcurrentHashMap<>();
   private final Map<String, Long> issuedOrder = new ConcurrentHashMap<>();
   private long nextSessionOrder = 0L;
-  private final Map<String, Throttle> attempts = new LinkedHashMap<>();
+  private final Map<ThrottleKey, Throttle> attempts = new LinkedHashMap<>();
   private final Map<String, Credential> credentials = new HashMap<>();
 
   private record Credential(Role role, String salt, String hash) {}
 
-  private final Semaphore loginSlots = new Semaphore(3);
+  private final Semaphore loginSlots = new Semaphore(MAX_LOGIN_SLOTS);
+  private final ConcurrentHashMap<String, Integer> inFlightByIp = new ConcurrentHashMap<>();
   private final String dummySalt = random(16);
   private final String dummyHash = random(32);
 
@@ -124,38 +131,90 @@ final class AdminAuth {
             inputEqualKey.getBytes(StandardCharsets.UTF_8));
   }
 
-  Issued login(String address, String user, char[] password) throws Exception {
+  private ThrottleKey throttleKey(String address, String user) {
+    String bucket = (user != null && credentials.containsKey(user)) ? user : UNKNOWN_USER_BUCKET;
+    return new ThrottleKey(address, bucket);
+  }
+
+  private void checkThrottle(ThrottleKey key) {
     synchronized (attempts) {
-      var limit = attempts.get(address);
-      if (limit != null && limit.after > System.nanoTime()) {
+      var limit = attempts.get(key);
+      if (limit != null && (limit.after - System.nanoTime()) > 0L) {
         throw new Denied(429);
       }
     }
-    if (!loginSlots.tryAcquire()) {
-      throw new Denied(429);
+  }
+
+  private void recordFailure(ThrottleKey key) {
+    synchronized (attempts) {
+      if (attempts.size() >= MAX_ATTEMPT_BUCKETS && !attempts.containsKey(key)) {
+        attempts.remove(attempts.keySet().iterator().next());
+      }
+      int n = Math.min(7, attempts.getOrDefault(key, new Throttle(0, 0)).n + 1);
+      attempts.put(key, new Throttle(n, System.nanoTime() + 250_000_000L * (1L << n)));
     }
+  }
 
-    try {
-      check(user.length() <= 40 && password.length <= 128, "credentials");
-      var row = credentials.getOrDefault(user, new Credential(Role.VIEWER, dummySalt, dummyHash));
-      if (!equal(hash(password, row.salt), row.hash) || !credentials.containsKey(user)) {
-        synchronized (attempts) {
-          if (attempts.size() >= 1024) {
-            attempts.remove(attempts.keySet().iterator().next());
+  private void clearThrottle(ThrottleKey key) {
+    synchronized (attempts) {
+      attempts.remove(key);
+    }
+  }
+
+  private boolean tryAcquireLoginSlot(String address) {
+    boolean[] acquiredIp = {false};
+    inFlightByIp.compute(
+        address,
+        (key, count) -> {
+          int current = count == null ? 0 : count;
+          if (current >= MAX_LOGIN_PER_IP) {
+            return count;
           }
+          acquiredIp[0] = true;
+          return current + 1;
+        });
+    if (!acquiredIp[0]) {
+      return false;
+    }
+    if (!loginSlots.tryAcquire()) {
+      releaseIpSlot(address);
+      return false;
+    }
+    return true;
+  }
 
-          int n = Math.min(7, attempts.getOrDefault(address, new Throttle(0, 0)).n + 1);
-          attempts.put(address, new Throttle(n, System.nanoTime() + 250_000_000L * (1L << n)));
+  private void releaseIpSlot(String address) {
+    inFlightByIp.computeIfPresent(address, (key, count) -> count <= 1 ? null : count - 1);
+  }
+
+  private void releaseLoginSlot(String address) {
+    loginSlots.release();
+    releaseIpSlot(address);
+  }
+
+  Issued login(String address, String user, char[] password) throws Exception {
+    try {
+      ThrottleKey key = throttleKey(address, user);
+      checkThrottle(key);
+      if (!tryAcquireLoginSlot(address)) {
+        throw new Denied(429);
+      }
+      try {
+        check(user != null && user.length() <= 40 && password.length <= 128, "credentials");
+        var row = credentials.getOrDefault(user, new Credential(Role.VIEWER, dummySalt, dummyHash));
+        if (!equal(hash(password, row.salt), row.hash) || !credentials.containsKey(user)) {
+          recordFailure(key);
+          throw new Denied(401);
         }
-        throw new Denied(401);
+        clearThrottle(key);
+        return issueSession(user, row.role, address);
+      } finally {
+        releaseLoginSlot(address);
       }
-      synchronized (attempts) {
-        attempts.remove(address);
-      }
-      return issueSession(user, row.role, address);
     } finally {
-      Arrays.fill(password, '\0');
-      loginSlots.release();
+      if (password != null) {
+        Arrays.fill(password, '\0');
+      }
     }
   }
 
