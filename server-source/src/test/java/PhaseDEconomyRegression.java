@@ -2193,7 +2193,7 @@ public final class PhaseDEconomyRegression {
       int mailSlot = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE id=" + mailRow0);
       var mail = new MailService(db);
       var sent = mail.sendMail(
-          1L, "Bob", "ExtMeta", "All 6 tables", 0L, 0L, 0L,
+          1L, "Bob", "ExtMeta", "All 7 tables", 0L, 0L, 0L,
           List.of(new AttachmentSpec(0, mailSlot, 1)));
       assertExtendedSnapshotHeld(db, mailUid, mailRow0, "mail escrow");
       mail.claimDetailed(2L, sent.mailId());
@@ -2253,6 +2253,11 @@ public final class PhaseDEconomyRegression {
           + "increase_steps INTEGER NOT NULL DEFAULT 0, override_count INTEGER NOT NULL DEFAULT 0,"
           + "block_expiration_ms INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,"
           + "PRIMARY KEY(character_id,instance_id))");
+      st.execute("CREATE TABLE IF NOT EXISTS p12_dice_reforge_state("
+          + "character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL,"
+          + "option_slot INTEGER NOT NULL, event_option_id TEXT NOT NULL,"
+          + "reforge_count INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL,"
+          + "PRIMARY KEY(character_id,instance_id,option_slot))");
     }
   }
 
@@ -2280,6 +2285,10 @@ public final class PhaseDEconomyRegression {
     exec(db, "INSERT INTO p12_base_status_state(character_id,instance_id,base_status_id,"
         + "current_value,increase_steps,override_count,block_expiration_ms,updated_at) "
         + "VALUES(" + ownerId + "," + rowId + ",'BASE_ATK_TIER1',210.75,4,2,1700099999000,1700001005)");
+    exec(db, "INSERT INTO p12_dice_reforge_state(character_id,instance_id,option_slot,"
+        + "event_option_id,reforge_count,updated_at) VALUES"
+        + "(" + ownerId + "," + rowId + ",0,'EVT_OPT_CRIT_DMG',3,1700001006),"
+        + "(" + ownerId + "," + rowId + ",1,'EVT_OPT_ATK_SPEED',5,1700001007)");
     return rowId;
   }
 
@@ -2299,6 +2308,8 @@ public final class PhaseDEconomyRegression {
         phase + ": star engrave pieces snapshot held");
     check(scalar(db, "SELECT count(*) FROM economy_escrow_base_status WHERE item_uid=" + uid) == 1L,
         phase + ": base status snapshot held");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_dice_reforge WHERE item_uid=" + uid) == 2L,
+        phase + ": dice reforge snapshot held");
     assertZeroSourceRowsForId(db, oldRowId, phase);
   }
 
@@ -2335,6 +2346,11 @@ public final class PhaseDEconomyRegression {
         + " AND current_value=210.75 AND increase_steps=4 AND override_count=2"
         + " AND block_expiration_ms=1700099999000 AND updated_at=1700001005") == 1L,
         phase + ": p12_base_status_state restored");
+    check(scalar(db, "SELECT count(*) FROM p12_dice_reforge_state WHERE character_id=" + ownerId
+        + " AND instance_id=" + newRowId
+        + " AND ((option_slot=0 AND event_option_id='EVT_OPT_CRIT_DMG' AND reforge_count=3 AND updated_at=1700001006)"
+        + " OR (option_slot=1 AND event_option_id='EVT_OPT_ATK_SPEED' AND reforge_count=5 AND updated_at=1700001007))") == 2L,
+        phase + ": p12_dice_reforge_state restored");
     assertZeroSourceRowsForId(db, oldRowId, phase);
     assertZeroExtendedSnapshots(db, uid, phase);
     return newRowId;
@@ -2354,6 +2370,8 @@ public final class PhaseDEconomyRegression {
         phase + ": zero old p12_item_star_engrave_pieces rows");
     check(scalar(db, "SELECT count(*) FROM p12_base_status_state WHERE instance_id=" + rowId) == 0L,
         phase + ": zero old p12_base_status_state rows");
+    check(scalar(db, "SELECT count(*) FROM p12_dice_reforge_state WHERE instance_id=" + rowId) == 0L,
+        phase + ": zero old p12_dice_reforge_state rows");
   }
 
   private static void assertZeroExtendedSnapshots(Database db, long uid, String phase)
@@ -2370,6 +2388,8 @@ public final class PhaseDEconomyRegression {
         phase + ": star engrave pieces snapshot cleared");
     check(scalar(db, "SELECT count(*) FROM economy_escrow_base_status WHERE item_uid=" + uid) == 0L,
         phase + ": base status snapshot cleared");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_dice_reforge WHERE item_uid=" + uid) == 0L,
+        phase + ": dice reforge snapshot cleared");
   }
 
   private static void testExtendedMetadataGuardrails(Database db, MailService mail)
@@ -2385,11 +2405,28 @@ public final class PhaseDEconomyRegression {
     check(scalar(db, "SELECT count(*) FROM p3_dye WHERE instance=" + rowId) == 2L,
         "snapshot collision rollback preserves p3_dye");
 
-    // B. Mismatched character_id in P12 table must reject capture instead of silently skipping.
+    // B. Mismatched character_id in P12 tables must reject capture instead of silently skipping.
     exec(db, "UPDATE p12_item_jewel_sockets SET character_id=2 WHERE item_row_id=" + rowId);
     expectFail(() -> Phase9Auction.listItem(db, 1L, 0, slot, 1, 500L, 0L, 1, 4010L),
         "mismatched P12 owner rejected on capture");
     exec(db, "UPDATE p12_item_jewel_sockets SET character_id=1 WHERE item_row_id=" + rowId);
+
+    var trade = new TradeTransactionService(db, java.time.Clock.systemUTC(), 0L);
+    var badOwnerSess = trade.beginOpenTrade(1L, 2L, "Bob");
+    exec(db, "UPDATE p12_dice_reforge_state SET character_id=2 WHERE instance_id=" + rowId + " AND option_slot=1");
+    boolean rejectedDiceOwner = false;
+    try {
+      trade.putItem(1L, badOwnerSess.tradeId(), 0, slot, 1, uid);
+    } catch (IllegalStateException expected) {
+      rejectedDiceOwner = true;
+    }
+    check(rejectedDiceOwner, "mismatched p12_dice_reforge_state owner throws IllegalStateException on trade escrow");
+    check(scalar(db, "SELECT count(*) FROM character_inventory WHERE id=" + rowId) == 1L,
+        "mismatched dice reforge owner rollback keeps item in inventory");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_dice_reforge WHERE item_uid=" + uid) == 0L,
+        "mismatched dice reforge owner rollback leaves zero snapshot rows");
+    exec(db, "UPDATE p12_dice_reforge_state SET character_id=1 WHERE instance_id=" + rowId + " AND option_slot=1");
+    trade.cancelTrade(1L, badOwnerSess.tradeId());
 
     // C. Missing target source table on restore must fail and keep snapshot intact.
     var sent = mail.sendMail(
@@ -2400,6 +2437,8 @@ public final class PhaseDEconomyRegression {
         "missing target table rejects restore without dropping snapshot");
     check(scalar(db, "SELECT count(*) FROM economy_escrow_base_status WHERE item_uid=" + uid) == 1L,
         "failed restore preserves economy_escrow_base_status snapshot");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_dice_reforge WHERE item_uid=" + uid) == 2L,
+        "failed restore preserves economy_escrow_dice_reforge snapshot");
     createExtendedMetadataTables(db);
     mail.claimDetailed(2L, sent.mailId());
     assertExtendedMetadataRestored(db, uid, 2L, rowId, "recovered after table recreated");
