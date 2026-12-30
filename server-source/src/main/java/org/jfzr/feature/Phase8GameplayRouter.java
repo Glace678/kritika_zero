@@ -44,6 +44,8 @@ public final class Phase8GameplayRouter {
   public static final int MAX_IMPRINTING_GRADE = 20;
   public static final int COMPOSE_COIN_COST_PER_UNIT = 10;
   public static final int DISASM_COIN_YIELD_PER_UNIT = 1;
+  private static final org.slf4j.Logger LOG =
+      org.slf4j.LoggerFactory.getLogger(Phase8GameplayRouter.class);
   private static final ConcurrentHashMap<Integer, Long> AWAKENING_GAUGES = new ConcurrentHashMap<>();
 
   private Phase8GameplayRouter() {}
@@ -68,6 +70,14 @@ public final class Phase8GameplayRouter {
     if (!WearSync.selected(ctx, clientSession)) {
       return true;
     }
+    if (!isSceneAllowed(op, clientSession)) {
+      LOG.warn(
+          "[Phase8] blocked wrong-scene opcode=0x{} inTown={} char={}",
+          Integer.toHexString(op).toUpperCase(),
+          clientSession.villageEntry(),
+          clientSession.characterId());
+      return true;
+    }
 
     try {
       switch (op) {
@@ -86,6 +96,20 @@ public final class Phase8GameplayRouter {
     } catch (Exception failure) {
       throw new IllegalStateException(
           "Phase 8 gameplay operation failed op=0x" + Integer.toHexString(op), failure);
+    }
+    return true;
+  }
+
+  private static boolean isSceneAllowed(int op, Session clientSession) {
+    if (op == OP_DEADLY_SKILL_MODE) {
+      return !clientSession.villageEntry();
+    }
+    if (op == OP_RIDE_VEHICLE
+        || op == OP_IMP_EQUIP_C2S
+        || op == OP_IMP_UNEQUIP_C2S
+        || op == OP_IMP_COMPOSE_C2S
+        || op == OP_IMP_DISASM_C2S) {
+      return clientSession.villageEntry();
     }
     return true;
   }
