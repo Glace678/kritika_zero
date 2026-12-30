@@ -1,6 +1,6 @@
-/* 【模块职责】集中处理战令尊享绑定(0xF250)、战令分档领奖门禁(0x9ECF)与回归权益到期状态机(0x2DAA)。
- * 【上游入口与下游输出】P12ProgressionMiscService 委派请求；同事务核验并更新 p12_cashshop_entitlement、p12_player_preferences、p12_progression_state 与 p12_event_progress。
- * 【线程模型与不变量】所有资格校验与状态变更均在 P12WaveStateDao.runAtomic 单事务内完成；未付费绝不激活尊享或发放 2..10 档奖励，无有效到期权益绝不覆写 return_benefit。
+/* 【模块职责】集中处理战令尊享绑定(0xF250)与回归权益到期状态机(0x2DAA)。
+ * 【上游入口与下游输出】P12ProgressionMiscService 委派请求；同事务核验 p12_cashshop_entitlement 并更新 p12_progression_state 与 battle_pass_progress。
+ * 【线程模型与不变量】所有资格校验与状态变更均在 P12WaveStateDao.runAtomic 单事务内完成；未持有有效付费权益绝不激活尊享，无有效到期权益绝不覆写 return_benefit。
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改后运行 python3 server-source/build.py、BattlePassRoyalAndReturnRegression 与 P12AllWavesRegression。
  */
 
@@ -15,19 +15,16 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.Packet;
-import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.SocialBody;
 
 /**
- * Authoritative entitlement gating for Battle Pass Royal activation/claims and return-benefit
- * expiration state transitions.
+ * Authoritative entitlement gating for Battle Pass Royal activation and return-benefit expiration
+ * state transitions.
  */
 final class BattlePassRoyalAndReturnService {
   private static final String STATE_BATTLE_PASS_ROYAL = "battle_pass_royal";
   private static final String STATE_RETURN_BENEFIT = "return_benefit";
-  private static final String PREF_BATTLE_PASS_PURCHASED = "battle_pass_purchased";
-  private static final String EVENT_BATTLE_PASS_REWARD = "battle_pass_reward";
   private static final String STATUS_SELECTED = "SELECTED";
   private static final String STATUS_EXPIRED = "EXPIRED";
 
@@ -54,50 +51,6 @@ final class BattlePassRoyalAndReturnService {
     }
     overrides.put("Result", 0);
     overrides.put("RoyalPlayerSerial", (long) Math.max(1, clientSession.playerSerial()));
-  }
-
-  static void handleBattlePassReward(
-      P12WaveStateDao stateDao,
-      int characterId,
-      Packet packet,
-      Map<String, Object> overrides) {
-    byte[] body = packet.body();
-    if (body == null || body.length < 4) {
-      markBattlePassRejected(overrides, 1, 0);
-      return;
-    }
-    int grade = 1;
-    int requestedStep;
-    if (body.length >= 8) {
-      PacketReader reader = new PacketReader(body);
-      grade = (int) reader.u32();
-      requestedStep = (int) reader.u32();
-    } else {
-      requestedStep = (int) new PacketReader(body).u32();
-    }
-    if (characterId <= 0 || grade < 1 || grade > 10 || requestedStep < 0 || requestedStep > 1000) {
-      markBattlePassRejected(overrides, Math.max(1, grade), Math.max(0, requestedStep));
-      return;
-    }
-    final int targetGrade = grade;
-    final int explicitStep = requestedStep;
-    long nowMillis = System.currentTimeMillis();
-    ProgressionRewardGrantor.GrantResult result =
-        stateDao.runAtomic(
-            true,
-            conn -> claimBattlePassAtomic(conn, characterId, targetGrade, explicitStep, nowMillis));
-    if (result == null) {
-      markBattlePassRejected(overrides, targetGrade, explicitStep);
-      return;
-    }
-    int resolvedStep =
-        Integer.parseInt(result.rewardKey().substring(result.rewardKey().indexOf("_s") + 2));
-    overrides.put("Result", 0);
-    overrides.put("Grade", targetGrade);
-    overrides.put("Level", resolvedStep);
-    overrides.put("RewardGranted", result.newlyClaimed());
-    overrides.put("GoldGranted", result.goldGranted());
-    overrides.put("DuplicateClaim", !result.newlyClaimed());
   }
 
   static void handleExpireReturn(
@@ -139,6 +92,11 @@ final class BattlePassRoyalAndReturnService {
     if (!hasBattlePassPurchaseEntitlement(conn, characterId, nowMillis)) {
       return false;
     }
+    BattlePassRewardService.SeasonConfig activeSeason =
+        BattlePassRewardService.resolveActiveSeason(conn);
+    if (activeSeason == null) {
+      return false;
+    }
     String upsertSql =
         "INSERT INTO p12_progression_state "
             + "(character_id, state_key, state_value, level_value, updated_at) "
@@ -158,84 +116,16 @@ final class BattlePassRoyalAndReturnService {
       BattlePassRewardService.unlockGrade(
           conn,
           characterId,
-          BattlePassRewardService.DEFAULT_SEASON,
+          activeSeason.seasonId(),
           BattlePassRewardService.PAID_GRADE,
           true);
     }
     return true;
   }
 
-  private static ProgressionRewardGrantor.GrantResult claimBattlePassAtomic(
-      Connection conn, int characterId, int targetGrade, int explicitStep, long nowMillis)
-      throws SQLException {
-    if (!hasCharacterRow(conn, characterId)) {
-      return null;
-    }
-    if (targetGrade >= 2 && !hasPaidRoyalAccess(conn, characterId, nowMillis)) {
-      return null;
-    }
-    int step = explicitStep > 0 ? explicitStep : nextBattlePassStep(conn, characterId);
-    ProgressionRewardGrantor.GrantResult granted;
-    try {
-      granted = ProgressionRewardGrantor.grantBattlePassReward(conn, characterId, targetGrade, step);
-    } catch (SQLException ex) {
-      throw ex;
-    } catch (Exception ex) {
-      throw new SQLException("Battle pass reward grant failed", ex);
-    }
-    if (granted.newlyClaimed()) {
-      recordBattlePassProgress(conn, characterId, step);
-    }
-    return granted;
-  }
-
-  private static boolean hasPaidRoyalAccess(Connection conn, int characterId, long nowMillis)
-      throws SQLException {
-    return hasBattlePassPurchaseEntitlement(conn, characterId, nowMillis)
-        && hasBattlePassRoyalSelected(conn, characterId);
-  }
-
   private static boolean hasBattlePassPurchaseEntitlement(
       Connection conn, int characterId, long nowMillis) throws SQLException {
-    String entitlementSql =
-        "SELECT 1 FROM p12_cashshop_entitlement "
-            + "WHERE character_id = ? AND product_key LIKE 'battle_pass:%' "
-            + "AND quantity > 0 AND (expires_at = 0 OR expires_at > ?) LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(entitlementSql)) {
-      ps.setInt(1, characterId);
-      ps.setLong(2, nowMillis);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next()) {
-          return true;
-        }
-      }
-    }
-    String prefSql =
-        "SELECT 1 FROM p12_player_preferences "
-            + "WHERE character_id = ? AND pref_key = ? AND pref_value = 'true' LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(prefSql)) {
-      ps.setInt(1, characterId);
-      ps.setString(2, PREF_BATTLE_PASS_PURCHASED);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
-  }
-
-  private static boolean hasBattlePassRoyalSelected(Connection conn, int characterId)
-      throws SQLException {
-    String sql =
-        "SELECT 1 FROM p12_progression_state "
-            + "WHERE character_id = ? AND state_key = ? "
-            + "AND state_value = ? AND level_value > 0 LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, characterId);
-      ps.setString(2, STATE_BATTLE_PASS_ROYAL);
-      ps.setString(3, STATUS_SELECTED);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
+    return BattlePassRewardService.hasActivePaidEntitlement(conn, characterId, nowMillis);
   }
 
   private static String parseOptionalBenefitType(Packet packet) {
@@ -315,42 +205,6 @@ final class BattlePassRoyalAndReturnService {
         return rs.next();
       }
     }
-  }
-
-  private static int nextBattlePassStep(Connection conn, int characterId) throws SQLException {
-    String sql =
-        "SELECT progress_value FROM p12_event_progress WHERE character_id=? AND event_key=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, characterId);
-      ps.setString(2, EVENT_BATTLE_PASS_REWARD);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) + 1 : 1;
-      }
-    }
-  }
-
-  private static void recordBattlePassProgress(Connection conn, int characterId, int step)
-      throws SQLException {
-    String sql =
-        "INSERT INTO p12_event_progress(character_id,event_key,progress_value,updated_at) "
-            + "VALUES(?,?,?,unixepoch()) ON CONFLICT(character_id,event_key) "
-            + "DO UPDATE SET progress_value=MAX(progress_value,excluded.progress_value),"
-            + "updated_at=excluded.updated_at";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, characterId);
-      ps.setString(2, EVENT_BATTLE_PASS_REWARD);
-      ps.setInt(3, step);
-      ps.executeUpdate();
-    }
-  }
-
-  private static void markBattlePassRejected(Map<String, Object> overrides, int grade, int step) {
-    overrides.put("Result", 1);
-    overrides.put("Grade", grade);
-    overrides.put("Level", step);
-    overrides.put("RewardGranted", false);
-    overrides.put("GoldGranted", 0L);
-    overrides.put("DuplicateClaim", false);
   }
 
   private static void rejectExpireReturn(Packet packet, Map<String, Object> overrides) {
