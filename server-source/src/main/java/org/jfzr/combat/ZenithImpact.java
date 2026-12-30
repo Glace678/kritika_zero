@@ -8,7 +8,6 @@ package org.jfzr.combat;
 
 import org.jfzr.combat.DamageFormulaEngine.Actor;
 import org.jfzr.combat.DamageFormulaEngine.Attack;
-import org.jfzr.game.PlayerStatusCalculator;
 
 final class ZenithImpact {
   record Result(
@@ -108,11 +107,24 @@ final class ZenithImpact {
     return multiplier;
   }
 
+  private static double effectivePower(Actor source) {
+    double base = source.get("AttackPower", 0);
+    double physical = source.get("PhysicalAttackPower", 0);
+    double magical = source.get("MagicAttackPower", 0);
+    if (physical > 0 && magical > 0) {
+      base = Math.max(physical, magical) + 0.15 * Math.min(physical, magical);
+    }
+    double rate = source.get("DamagePlusRate", 0);
+    double tier = source.get("TierAttackPower", 0) * source.get("TierAdjustmentRate", 1);
+    double effective = finite(base * (1 + rate) + tier + source.get("DamagePlus", 0));
+    return Math.max(0.0, effective);
+  }
+
   static Result evaluate(FormulaTables tables, Actor source, Actor target, Attack attack, double draw) {
     if (!source.player() || target.player() || !Double.isFinite(draw) || draw < 0 || draw > 1) {
       throw new IllegalArgumentException("Zenith PvE strike");
     }
-    double power = PlayerStatusCalculator.zenithPower(source.stats());
+    double power = effectivePower(source);
     double skill = attack.powerRate();
     double defense = armorScale(tables, source, target);
     double raw = probability(tables, source, target);

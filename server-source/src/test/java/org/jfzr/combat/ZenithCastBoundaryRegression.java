@@ -175,6 +175,10 @@ public final class ZenithCastBoundaryRegression {
         "NpcStatus[\"MaxHp\"][1].Basis = 1000;\n", StandardCharsets.ISO_8859_1);
     Files.writeString(formulaDir.resolve("RequiredValueTable.lua"),
         "RequiredArmorList[1] = 100;\n"
+            + "Armor_BaseProbability = 0.0;\n"
+            + "Armor_DeltaPerValueDiff = 0.0;\n"
+            + "Armor_Min = 0.0;\n"
+            + "Armor_Max = 0.9;\n"
             + "RequiredCriticalRatingList[1] = 100;\n"
             + "CriticalRating_BaseProbability = 0.05;\n"
             + "CriticalRating_DeltaPerValueDiff = 0.05;\n"
@@ -250,9 +254,67 @@ public final class ZenithCastBoundaryRegression {
       rejectNonFinite(engine, attacker,
           new Actor(1, false, "NORMAL", Map.of("Armor", 0d, "DamageMinusRate", Double.POSITIVE_INFINITY)),
           Attack.ORDINARY);
+
+      var zeroEffectiveAttacker = new Actor(1, true, "PLAYER",
+          Map.of("AttackPower", 1000d, "DamagePlusRate", -1.0d));
+      var negEffectiveAttacker = new Actor(1, true, "PLAYER",
+          Map.of("AttackPower", 1000d, "DamagePlusRate", -1.5d));
+      require(engine.roll(zeroEffectiveAttacker, baseTarget, Attack.ORDINARY, 0, 1).amount() == 1L,
+          "Zenith DamagePlusRate=-1.0 must settle to 1L without throwing");
+      require(engine.roll(negEffectiveAttacker, baseTarget, Attack.ORDINARY, 0, 1).amount() == 1L,
+          "Zenith DamagePlusRate=-1.5 must settle to 1L without throwing");
+      rejectNonFinite(engine,
+          new Actor(1, true, "PLAYER", Map.of("AttackPower", 1000d, "DamagePlusRate", Double.NaN)),
+          baseTarget, Attack.ORDINARY);
+      rejectNonFinite(engine,
+          new Actor(1, true, "PLAYER", Map.of("AttackPower", Double.MAX_VALUE, "DamagePlusRate", Double.MAX_VALUE)),
+          baseTarget, Attack.ORDINARY);
+
+      checkOrdinaryFormulaBoundaries(tables);
     } finally {
       deleteTree(resourceRoot);
     }
+  }
+
+  private static void checkOrdinaryFormulaBoundaries(FormulaTables tables) {
+    var ordinary = new DamageFormulaEngine(tables);
+    var boss = new Actor(1, false, "BOSS", Map.of("AttackPower", 10000d));
+    var doubleReducedPlayer = new Actor(1, true, "PLAYER",
+        Map.of("Armor", 0d, "DamageMinusRate", 1.5d, "DamageMinusRateFromBossMonster", 1.5d));
+    long npcToPlayer = ordinary.roll(boss, doubleReducedPlayer, Attack.ORDINARY, 1, 1).amount();
+    require(npcToPlayer == 1L,
+        "double 1.5 damage reduction must clamp to 1L instead of flipping positive, got " + npcToPlayer);
+
+    var debuffedPlayer = new Actor(1, true, "PLAYER",
+        Map.of("AttackPower", 10000d, "DamagePlusRate", -1.5d));
+    var reducedBoss = new Actor(1, false, "BOSS", Map.of("Armor", 0d, "DamageMinusRate", 1.5d));
+    long playerToNpc = ordinary.roll(debuffedPlayer, reducedBoss, Attack.ORDINARY, 1, 1).amount();
+    require(playerToNpc == 1L,
+        "negative plusRate and over-1.0 minusRate must clamp to 1L, got " + playerToNpc);
+
+    var noShieldPlayer = new Actor(1, true, "PLAYER", Map.of("Armor", 0d));
+    var negShieldPlayer = new Actor(1, true, "PLAYER",
+        Map.of("Armor", 0d, "IceShield_RemainArmor", -500d));
+    var posShieldPlayer = new Actor(1, true, "PLAYER",
+        Map.of("Armor", 0d, "IceShield_RemainArmor", 500d));
+    long baseTaken = ordinary.roll(boss, noShieldPlayer, Attack.ORDINARY, 1, 1).amount();
+    long negShieldTaken = ordinary.roll(boss, negShieldPlayer, Attack.ORDINARY, 1, 1).amount();
+    long posShieldTaken = ordinary.roll(boss, posShieldPlayer, Attack.ORDINARY, 1, 1).amount();
+    require(negShieldTaken == baseTaken,
+        "negative IceShield_RemainArmor must not amplify damage: " + negShieldTaken + " vs " + baseTaken);
+    require(posShieldTaken == baseTaken - 500L,
+        "positive IceShield_RemainArmor must still reduce damage: " + posShieldTaken + " vs " + baseTaken);
+
+    var negInfAttacker = new Actor(1, true, "PLAYER",
+        Map.of("AttackPower", Double.MAX_VALUE, "BackAtkDmgRate", -2.0d));
+    var backAttack = new Attack(1.0, true, false);
+    boolean threw = false;
+    try {
+      ordinary.roll(negInfAttacker, new Actor(1, false, "NORMAL", Map.of("Armor", 0d)), backAttack, 1, 1);
+    } catch (ArithmeticException expected) {
+      threw = true;
+    }
+    require(threw, "-Infinity damage overflow must throw ArithmeticException instead of clamping to 1L");
   }
 
 

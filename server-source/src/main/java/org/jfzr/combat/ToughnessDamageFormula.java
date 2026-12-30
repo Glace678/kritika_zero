@@ -41,6 +41,9 @@ final class ToughnessDamageFormula {
     double amount = hit.skillRate() * 100;
     amount *= attributeRate(values, "TG_ElementalDmgRate_", hit.element());
     amount *= attributeRate(values, "TG_PhysicalDmgRate_", hit.physical());
+    if (amount <= 0.0) {
+      return 0.0;
+    }
     double armor = ToughnessCatalog.number(values, "TG_SetArmor", 0);
     if (armor > 0) {
       amount = Math.max(.1, amount - armor);

@@ -15,12 +15,22 @@ public final class CombatModifiers {
 
   private final Map<String, Effect> effects = new HashMap<>();
 
-  private void store(String source, Map<String, Double> delta, long until, boolean permanent) {
+  private void pruneExpired(long now) {
+    effects.values().removeIf(effect -> !effect.permanent && (now - effect.end) >= 0L);
+  }
+
+  private void store(
+      String source, Map<String, Double> delta, long until, boolean permanent, long now, boolean prune) {
     if (source == null || source.isBlank() || delta == null || !validDelta(delta)) {
       throw new IllegalArgumentException("invalid status delta");
     }
     if (!effects.containsKey(source) && effects.size() >= MAX_EFFECTS) {
-      throw new IllegalArgumentException("too many status effects");
+      if (prune) {
+        pruneExpired(now);
+      }
+      if (effects.size() >= MAX_EFFECTS) {
+        throw new IllegalArgumentException("too many status effects");
+      }
     }
 
     effects.put(source, new Effect(Map.copyOf(delta), until, permanent));
@@ -38,15 +48,24 @@ public final class CombatModifiers {
   }
 
   public synchronized void put(String source, Map<String, Double> delta, long until) {
-    store(source, delta, until, false);
+    long now = System.nanoTime();
+    store(source, delta, until, false, now, (until - now) > 0L);
+  }
+
+  public synchronized void put(String source, Map<String, Double> delta, long until, long now) {
+    store(source, delta, until, false, now, true);
   }
 
   public synchronized void putPermanent(String source, Map<String, Double> delta) {
-    store(source, delta, 0L, true);
+    store(source, delta, 0L, true, System.nanoTime(), true);
+  }
+
+  public synchronized void putPermanent(String source, Map<String, Double> delta, long now) {
+    store(source, delta, 0L, true, now, true);
   }
 
   public synchronized Map<String, Double> apply(Map<String, Double> original, long now) {
-    effects.values().removeIf(effect -> !effect.permanent && (now - effect.end) >= 0L);
+    pruneExpired(now);
     if (effects.isEmpty()) {
       return original;
     }
