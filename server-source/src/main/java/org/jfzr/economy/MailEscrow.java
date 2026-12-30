@@ -68,15 +68,16 @@ final class MailEscrow {
   }
 
   static void recordClaimJournals(
-      Connection conn, long owner, Message mail, long before, long goldAfter, long heldCount,
-      boolean milestone, String escrow, List<FeatureDb.InventoryChange> grants) throws Exception {
+      Connection conn, long owner, Message mail, long before, long goldAfter, long diaAfter,
+      long heldCount, boolean milestone, OrdinaryMailJournal.BookedEscrow escrow,
+      List<FeatureDb.InventoryChange> grants) throws Exception {
     if (milestone) {
       var receipt = new MilestoneMailJournal.Receipt(
           owner, mail.id(), mail.gold(), before, goldAfter, mail.item(), mail.count(), heldCount);
       MilestoneMailJournal.record(conn, receipt, grants);
     }
     if (escrow != null) {
-      OrdinaryMailJournal.claimed(conn, owner, mail, escrow, goldAfter);
+      OrdinaryMailJournal.claimed(conn, owner, mail, escrow, goldAfter, diaAfter);
     }
   }
 
@@ -104,8 +105,10 @@ final class MailEscrow {
     for (EscrowedItemSpec spec : extracted) {
       insertAttachment(conn, mailId, spec);
     }
-    if (gold > 0L && UnifiedGameLedgerRepository.enabled()) {
-      OrdinaryMailJournal.sent(conn, sender, recipient, mailId, (int) gold, goldAfter);
+    if ((gold > 0L || dia > 0L || !extracted.isEmpty()) && UnifiedGameLedgerRepository.enabled()) {
+      // QUARTZ is excluded because LedgerSchema CHECK constraint only allows GOLD, DIA, and ITEM:?*.
+      OrdinaryMailJournal.sent(
+          conn, sender, recipient, mailId, (int) gold, goldAfter, dia, diaAfter, extracted);
     }
     return new SendResult(mailId, goldAfter, diaAfter, quartzAfter);
   }
@@ -131,7 +134,7 @@ final class MailEscrow {
     long dia = meta[1];
     long quartz = meta[2];
     List<EscrowedItemSpec> heldItems = loadHeldAttachments(conn, mail.id());
-    String bookedEscrow = OrdinaryMailJournal.bookedEscrow(conn, recipientId, mail);
+    var bookedEscrow = OrdinaryMailJournal.bookedEscrow(conn, recipientId, mail, dia, heldItems);
     boolean hasAssets =
         mail.gold() > 0 || dia > 0L || quartz > 0L || !heldItems.isEmpty() || mail.count() > 0;
     boolean returnToSender = hasAssets && senderId > 0L && characterExists(conn, senderId);
@@ -149,7 +152,7 @@ final class MailEscrow {
       }
     }
     settleLiquidationJournal(
-        conn, recipientId, senderId, mail, dia, bookedEscrow, returnToSender, returnMailId);
+        conn, recipientId, senderId, mail, dia, heldItems, bookedEscrow, returnToSender, returnMailId);
     EconomyTransaction.change(
         conn, "UPDATE track2_mail SET deleted=1 WHERE id=? AND owner=? AND deleted=0",
         mail.id(), recipientId);
@@ -192,16 +195,17 @@ final class MailEscrow {
       long senderId,
       Message mail,
       long dia,
-      String bookedEscrow,
+      List<EscrowedItemSpec> heldItems,
+      OrdinaryMailJournal.BookedEscrow bookedEscrow,
       boolean returnedToSender,
       long returnMailId)
       throws SQLException {
     if (bookedEscrow != null) {
       if (returnedToSender && returnMailId > 0L) {
-        OrdinaryMailJournal.returned(conn, recipientId, mail.id(), senderId, returnMailId, mail.gold());
-      } else {
-        OrdinaryMailJournal.refunded(
-            conn, recipientId, mail.id(), "GOLD", mail.gold(),
+        OrdinaryMailJournal.returned(conn, recipientId, mail.id(), senderId, returnMailId, bookedEscrow);
+      } else if (!returnedToSender) {
+        OrdinaryMailJournal.forfeited(
+            conn, recipientId, mail.id(), bookedEscrow,
             "ordinary-mail:refund:" + recipientId + ":" + mail.id());
       }
       return;
@@ -209,7 +213,7 @@ final class MailEscrow {
     if (returnedToSender || !UnifiedGameLedgerRepository.enabled()) {
       return;
     }
-    if (mail.gold() <= 0 && dia <= 0L) {
+    if (mail.gold() <= 0 && dia <= 0L && heldItems.isEmpty()) {
       return;
     }
     String source = "escrow:mail:orphan:" + recipientId + ":" + mail.id();
@@ -220,6 +224,10 @@ final class MailEscrow {
     }
     if (dia > 0L) {
       ledger.forfeitToOrphanEscrow(source, "DIA", dia);
+    }
+    for (EscrowedItemSpec spec : heldItems) {
+      ledger.forfeitToOrphanEscrow(
+          source, UnifiedGameLedgerRepository.item(spec.itemId()), spec.itemUid(), spec.stackCount());
     }
   }
 

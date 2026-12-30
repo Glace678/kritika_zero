@@ -110,6 +110,7 @@ public final class PhaseDEconomyRegression {
       testTradeInstanceBoundGuardAndModifiedBoeSwitch();
       testEscrowGuardCoverage(db);
       testMailReturnEscrowRolloverConservation();
+      testOrdinaryMailMultiAssetDiaAndItemLedger();
     }
     testVanillaMailProtocolLoop();
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
@@ -476,14 +477,14 @@ public final class PhaseDEconomyRegression {
     expectFail(() -> mail.claimDetailed(2L, mailId), "full bag rolls back claim");
     check(scalar(db, "SELECT claimed FROM track2_mail WHERE id=" + mailId) == 0L, "mail still unclaimed");
     check(mailLedgerTxCount(db, 2L, mailId) == 1L, "full-bag rollback keeps only send tx");
-    check(mailEscrowNet(db, 2L, mailId) == 250L, "full-bag rollback keeps escrow open");
+    check(mailEscrowNet(db, 2L, mailId) == 371L, "full-bag rollback keeps gold+dia+item escrow open");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == bobG0, "Bob gold unchanged after rollback");
     check(scalar(db, "SELECT dia FROM game_character WHERE id=2") == bobD0, "Bob dia unchanged after rollback");
     check(mail.getQuartz(2L) == 0L, "Bob quartz unchanged after rollback");
     exec(db, "DELETE FROM character_inventory WHERE character_id=2 AND item_serial=9031");
     var claimed = mail.claimDetailed(2L, mailId);
     check(mailLedgerTxCount(db, 2L, mailId) == 2L, "retry claim records settlement tx");
-    check(mailJournalRowCount(db, 2L, mailId) == 4L, "retry claim completes four journal legs");
+    check(mailJournalRowCount(db, 2L, mailId) == 12L, "retry claim completes 12 gold+dia+item journal legs");
     check(mailEscrowNet(db, 2L, mailId) == 0L, "retry claim zeros escrow balance");
     check(claimed.gold() == bobG0 + 250L && claimed.dia() == bobD0 + 120L
         && claimed.quartz() == 80L, "claimed all currencies");
@@ -740,15 +741,22 @@ public final class PhaseDEconomyRegression {
     long goldCurrId = mail.sendMail(1L, "Bob", "GoldCurr", "400g+50d+30q", 400L, 50L, 30L, List.of()).mailId();
     long pureItemId = mail.sendMail(1L, "Bob", "PureItem", "0g+1i", 0L, 0L, 0L,
         List.of(new AttachmentSpec(1, 11, 1))).mailId();
-    for (long id : new long[] {pureGoldId, goldItemId, goldCurrId}) {
-      mail.claimDetailed(2L, id);
-      check(mailLedgerTxCount(db, 2L, id) == 2L, "gold mail tx count=2 for " + id);
-      check(mailJournalRowCount(db, 2L, id) == 4L, "gold mail journal rows=4 for " + id);
-      check(mailEscrowNet(db, 2L, id) == 0L, "gold mail escrow zeroed for " + id);
-    }
+    mail.claimDetailed(2L, pureGoldId);
+    check(mailLedgerTxCount(db, 2L, pureGoldId) == 2L, "pure gold mail tx count=2");
+    check(mailJournalRowCount(db, 2L, pureGoldId) == 4L, "pure gold mail journal rows=4");
+    check(mailEscrowNet(db, 2L, pureGoldId) == 0L, "pure gold mail escrow zeroed");
+    mail.claimDetailed(2L, goldItemId);
+    check(mailLedgerTxCount(db, 2L, goldItemId) == 2L, "gold+item mail tx count=2");
+    check(mailJournalRowCount(db, 2L, goldItemId) == 8L, "gold+item mail journal rows=8");
+    check(mailEscrowNet(db, 2L, goldItemId) == 0L, "gold+item mail escrow zeroed");
+    mail.claimDetailed(2L, goldCurrId);
+    check(mailLedgerTxCount(db, 2L, goldCurrId) == 2L, "gold+dia mail tx count=2");
+    check(mailJournalRowCount(db, 2L, goldCurrId) == 8L, "gold+dia mail journal rows=8");
+    check(mailEscrowNet(db, 2L, goldCurrId) == 0L, "gold+dia mail escrow zeroed");
     mail.claimDetailed(2L, pureItemId);
-    check(mailLedgerTxCount(db, 2L, pureItemId) == 0L, "zero-gold mail writes no gold tx");
-    check(mailJournalRowCount(db, 2L, pureItemId) == 0L, "zero-gold mail writes no gold journal");
+    check(mailLedgerTxCount(db, 2L, pureItemId) == 2L, "pure-item mail writes send+claim tx");
+    check(mailJournalRowCount(db, 2L, pureItemId) == 4L, "pure-item mail writes 4 journal legs");
+    check(mailEscrowNet(db, 2L, pureItemId) == 0L, "pure-item mail escrow zeroed");
     testMixedMailLegacyCompatibility(db, mail);
     check(scalar(db, "SELECT sum(gold) FROM game_character WHERE id IN (1,2)") == totalGold0, "gold conserved");
     check(scalar(db, "SELECT sum(dia) FROM game_character WHERE id IN (1,2)") == totalDia0, "dia conserved");
@@ -777,7 +785,7 @@ public final class PhaseDEconomyRegression {
       System.clearProperty("jfzr.ledger.legacyFallback");
     }
     check(mailLedgerTxCount(db, 2L, bookedId) == 2L, "booked mixed mail settles under legacyFallback");
-    check(mailJournalRowCount(db, 2L, bookedId) == 4L, "booked mixed mail has 4 legs under legacyFallback");
+    check(mailJournalRowCount(db, 2L, bookedId) == 12L, "booked mixed mail has 12 legs under legacyFallback");
     check(mailEscrowNet(db, 2L, bookedId) == 0L, "booked mixed mail escrow zeroed under legacyFallback");
   }
 
@@ -2959,6 +2967,137 @@ public final class PhaseDEconomyRegression {
     try (Connection conn = db.open()) {
       check(!EscrowGuard.hasActiveEscrow(conn, 27L), "EscrowGuard clears after mail liquidation");
     }
+  }
+
+  private static void testOrdinaryMailMultiAssetDiaAndItemLedger() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-mail-dia-item-ledger-");
+    try (Database db = new Database(dir.resolve("mail-ledger.db").toString(), SoloBalance.VANILLA)) {
+      initSchema(db);
+      var mail = new MailService(db);
+      exec(db, "DELETE FROM character_inventory");
+      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) VALUES "
+          + "(1,1,0,51001,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,7,'CRIT+5'),"
+          + "(1,2,1,51002,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,5,'ATK+5'),"
+          + "(1,3,2,51003,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,6,'STR+5'),"
+          + "(1,4,0,51004,0,'Consume_Potion_01',12,'MIDDLE',0.0,3,0,1,0,NULL),"
+          + "(3,1,0,51005,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,4,'AGI+5'),"
+          + "(1,5,3,51006,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,2,NULL)");
+
+      // Scenario A: pure DIA (500) + 1 enhanced item send & claim (gold=0)
+      var sentA = mail.sendMail(1L, "Bob", "PureDiaEquip", "500 dia + blade", 0L, 500L, 0L,
+          List.of(new AttachmentSpec(0, 0, 1)));
+      String escrowA = "escrow:mail:2:" + sentA.mailId();
+      check(accountAssetNet(db, escrowA, "DIA") == 500L, "Scenario A send escrows 500 DIA");
+      check(accountAssetNet(db, escrowA, "ITEM:Equip_Blade_01") == 1L, "Scenario A send escrows 1 blade");
+      mail.claimDetailed(2L, sentA.mailId());
+      check(accountAssetNet(db, "character:1", "DIA") == -500L, "Scenario A sender DIA net=-500");
+      check(accountAssetNet(db, "character:2", "DIA") == 500L, "Scenario A recipient DIA net=+500");
+      check(accountAssetNet(db, "character:1", "ITEM:Equip_Blade_01") == -1L, "Scenario A sender item net=-1");
+      check(accountAssetNet(db, "character:2", "ITEM:Equip_Blade_01") == 1L, "Scenario A recipient item net=+1");
+      check(accountAssetNet(db, escrowA, "DIA") == 0L, "Scenario A escrow DIA zeroed");
+      check(accountAssetNet(db, escrowA, "ITEM:Equip_Blade_01") == 0L, "Scenario A escrow item zeroed");
+
+      // Scenario A2: UID collision reallocation during claim still zeroes original escrowed UID
+      var sentA2 = mail.sendMail(1L, "Bob", "CollideEquip", "100 dia + colliding blade", 0L, 100L, 0L,
+          List.of(new AttachmentSpec(0, 1, 1)));
+      String escrowA2 = "escrow:mail:2:" + sentA2.mailId();
+      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) VALUES "
+          + "(3,99,5,51002,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
+      mail.claimDetailed(2L, sentA2.mailId());
+      check(accountAssetNet(db, escrowA2, "DIA") == 0L, "Scenario A2 escrow DIA zeroed");
+      check(accountAssetNet(db, escrowA2, "ITEM:Equip_Blade_01") == 0L, "Scenario A2 escrow item zeroed after UID reallocation");
+      check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=2 AND item_id='Equip_Blade_01'") == 2L,
+          "Scenario A2 Bob holds both claimed blades");
+
+      // Scenario B: mixed GOLD + DIA + 2 items return liquidation and sender claim
+      long orphanGoldBeforeB = accountAssetNet(db, "system:orphan_escrow", "GOLD");
+      long orphanDiaBeforeB = accountAssetNet(db, "system:orphan_escrow", "DIA");
+      long orphanBladeBeforeB = accountAssetNet(db, "system:orphan_escrow", "ITEM:Equip_Blade_01");
+      long orphanPotionBeforeB = accountAssetNet(db, "system:orphan_escrow", "ITEM:Consume_Potion_01");
+      var sentB = mail.sendMail(1L, "Bob", "MixedReturn", "gold+dia+2items", 300L, 200L, 0L,
+          List.of(new AttachmentSpec(0, 2, 1), new AttachmentSpec(1, 0, 3)));
+      String escrowBOrig = "escrow:mail:2:" + sentB.mailId();
+      int liquidatedB = TradeModels.runImmediate(
+          db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 2L));
+      check(liquidatedB == 1, "Scenario B liquidated 1 unclaimed mail");
+      var returnedB = mail.listDetailed(1L);
+      check(returnedB.size() == 1 && returnedB.getFirst().attachments().size() == 2,
+          "Scenario B sender received returned mail with 2 attachments");
+      long returnMailId = returnedB.getFirst().message().id();
+      String escrowBRet = "escrow:mail:1:" + returnMailId;
+      check(accountAssetNet(db, escrowBOrig, "GOLD") == 0L
+          && accountAssetNet(db, escrowBOrig, "DIA") == 0L
+          && accountAssetNet(db, escrowBOrig, "ITEM:Equip_Blade_01") == 0L
+          && accountAssetNet(db, escrowBOrig, "ITEM:Consume_Potion_01") == 0L,
+          "Scenario B original escrow netted to zero for all assets");
+      check(accountAssetNet(db, escrowBRet, "GOLD") == 300L
+          && accountAssetNet(db, escrowBRet, "DIA") == 200L
+          && accountAssetNet(db, escrowBRet, "ITEM:Equip_Blade_01") == 1L
+          && accountAssetNet(db, escrowBRet, "ITEM:Consume_Potion_01") == 3L,
+          "Scenario B return escrow holds all transferred assets");
+      mail.claimDetailed(1L, returnMailId);
+      check(accountAssetNet(db, escrowBRet, "GOLD") == 0L
+          && accountAssetNet(db, escrowBRet, "DIA") == 0L
+          && accountAssetNet(db, escrowBRet, "ITEM:Equip_Blade_01") == 0L
+          && accountAssetNet(db, escrowBRet, "ITEM:Consume_Potion_01") == 0L,
+          "Scenario B return escrow netted to zero after sender claim");
+      check(accountAssetNet(db, "system:orphan_escrow", "GOLD") == orphanGoldBeforeB
+          && accountAssetNet(db, "system:orphan_escrow", "DIA") == orphanDiaBeforeB
+          && accountAssetNet(db, "system:orphan_escrow", "ITEM:Equip_Blade_01") == orphanBladeBeforeB
+          && accountAssetNet(db, "system:orphan_escrow", "ITEM:Consume_Potion_01") == orphanPotionBeforeB,
+          "Scenario B system:orphan_escrow delta is 0");
+
+      // Scenario C: sender deleted -> orphan forfeiture of GOLD + DIA + ITEM
+      var sentC = mail.sendMail(3L, "Bob", "OrphanForfeit", "carol dia+item", 150L, 250L, 0L,
+          List.of(new AttachmentSpec(0, 0, 1)));
+      String escrowC = "escrow:mail:2:" + sentC.mailId();
+      exec(db, "DELETE FROM character_inventory WHERE character_id=3");
+      exec(db, "DELETE FROM game_character WHERE id=3");
+      int liquidatedC = TradeModels.runImmediate(
+          db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 2L));
+      check(liquidatedC == 1, "Scenario C liquidated 1 orphan mail");
+      check(accountAssetNet(db, escrowC, "GOLD") == 0L
+          && accountAssetNet(db, escrowC, "DIA") == 0L
+          && accountAssetNet(db, escrowC, "ITEM:Equip_Blade_01") == 0L,
+          "Scenario C escrow netted to zero for all assets");
+      check(accountAssetNet(db, "system:orphan_escrow", "GOLD") == 150L
+          && accountAssetNet(db, "system:orphan_escrow", "DIA") == 250L
+          && accountAssetNet(db, "system:orphan_escrow", "ITEM:Equip_Blade_01") == 1L,
+          "Scenario C system:orphan_escrow received GOLD, DIA, and ITEM");
+      check(scalar(db, "SELECT count(*) FROM economy_double_entry_journal "
+          + "WHERE sink_account='system:orphan_escrow' AND asset_type='ITEM:Equip_Blade_01' "
+          + "AND item_uid=51005 AND side=1 AND delta_amount=1") == 1L,
+          "Scenario C orphan item journal entry preserves non-zero item_uid=51005");
+
+      // Scenario D: legacy gold-only booked mixed mail remains 100% compatible on claim
+      MailService.SendResult legacySent;
+      System.setProperty("jfzr.ledger.legacyFallback", "true");
+      try {
+        legacySent = mail.sendMail(1L, "Bob", "LegacyGoldOnly", "gold+dia+item", 100L, 50L, 0L,
+            List.of(new AttachmentSpec(0, 3, 1)));
+      } finally {
+        System.clearProperty("jfzr.ledger.legacyFallback");
+      }
+      TradeModels.runImmediate(db, conn -> {
+        org.jfzr.economy.zenith.OrdinaryMailJournal.sent(
+            conn, 1L, 2L, legacySent.mailId(), 100, legacySent.goldAfter());
+        return null;
+      });
+      mail.claimDetailed(2L, legacySent.mailId());
+      check(accountAssetNet(db, "escrow:mail:2:" + legacySent.mailId(), "GOLD") == 0L,
+          "Scenario D legacy gold-only booked mail settles GOLD cleanly");
+      check(scalar(db, "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal "
+          + "GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
+          "all multi-asset mail journal pairs strictly balanced");
+    }
+  }
+
+  private static long accountAssetNet(Database db, String account, String asset) throws Exception {
+    return scalar(db, "SELECT coalesce(sum(CASE WHEN sink_account='" + account + "' AND side=1 THEN delta_amount "
+        + "WHEN source_account='" + account + "' AND side=-1 THEN delta_amount ELSE 0 END),0) "
+        + "FROM economy_double_entry_journal WHERE asset_type='" + asset + "'");
   }
 
   private static boolean tableExists(Database db, String table) throws Exception {
