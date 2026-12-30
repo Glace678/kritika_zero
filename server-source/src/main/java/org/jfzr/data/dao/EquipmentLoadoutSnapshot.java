@@ -69,6 +69,18 @@ final class EquipmentLoadoutSnapshot {
   static void normalizeIfNeeded(EquipmentDao owner, Connection connection, long who)
       throws Exception {
     // The shared case (a previously prepared character) never reserves a writer.
+    // 跨边界协同项：若同一角色同时存在待归一化的普通装备槽位（命中下方第一段 EXISTS），
+    // 将进入 EquipmentInstances.prepareInstances() -> EquipmentInstances.clearStaleEquipped()
+    // （server-source/src/main/java/org/jfzr/data/dao/EquipmentInstances.java:L73-L102），
+    // 后者位于本次独占边界之外且尚缺 p8_imprinting_slot 过滤条件，需另行协同审批排期补齐。
+    String p3WornFilter = EquipmentDefinitionStatus.hasTable(connection, "p3_worn")
+        ? " AND NOT EXISTS(SELECT 1 FROM p3_worn f WHERE f.character_id=i.character_id AND"
+            + " f.instance=i.id)"
+        : "";
+    String imprintingFilter = EquipmentDefinitionStatus.hasTable(connection, "p8_imprinting_slot")
+        ? " AND NOT EXISTS(SELECT 1 FROM p8_imprinting_slot p WHERE p.character_id=i.character_id"
+            + " AND p.instance_id=i.id)"
+        : "";
     String sql =
         "SELECT EXISTS(SELECT 1 FROM character_equipment e LEFT JOIN character_inventory i ON"
         + " i.id=e.instance_id AND i.character_id=e.character_id WHERE e.character_id=? AND"
@@ -76,10 +88,8 @@ final class EquipmentLoadoutSnapshot {
         + " i.item_serial_hi=0))) OR EXISTS(SELECT 1 FROM character_inventory i WHERE"
         + " i.character_id=? AND i.equipped<>0 AND NOT EXISTS(SELECT 1 FROM character_equipment"
         + " e WHERE e.character_id=i.character_id AND e.instance_id=i.id)"
-        + (EquipmentDefinitionStatus.hasTable(connection, "p3_worn")
-                ? " AND NOT EXISTS(SELECT 1 FROM p3_worn f WHERE f.character_id=i.character_id AND"
-                    + " f.instance=i.id)"
-                : "")
+        + p3WornFilter
+        + imprintingFilter
         + ")";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setLong(1, who);
