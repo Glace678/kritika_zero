@@ -69,6 +69,17 @@ final class EquipmentLoadoutSnapshot {
   static void normalizeIfNeeded(EquipmentDao owner, Connection connection, long who)
       throws Exception {
     // The shared case (a previously prepared character) never reserves a writer.
+    // Note (cross-boundary follow-up): EquipmentInstances.clearStaleEquipped() is outside this
+    // exclusive boundary and still lacks p8_imprinting_slot exclusion if normal equipment
+    // normalization enters prepareInstances(); coordinate a separate fix there.
+    String excludeP3Worn = EquipmentDefinitionStatus.hasTable(connection, "p3_worn")
+        ? " AND NOT EXISTS(SELECT 1 FROM p3_worn f WHERE f.character_id=i.character_id AND"
+            + " f.instance=i.id)"
+        : "";
+    String excludeImprinting = EquipmentDefinitionStatus.hasTable(connection, "p8_imprinting_slot")
+        ? " AND NOT EXISTS(SELECT 1 FROM p8_imprinting_slot p WHERE p.character_id=i.character_id"
+            + " AND p.instance_id=i.id)"
+        : "";
     String sql =
         "SELECT EXISTS(SELECT 1 FROM character_equipment e LEFT JOIN character_inventory i ON"
         + " i.id=e.instance_id AND i.character_id=e.character_id WHERE e.character_id=? AND"
@@ -76,10 +87,8 @@ final class EquipmentLoadoutSnapshot {
         + " i.item_serial_hi=0))) OR EXISTS(SELECT 1 FROM character_inventory i WHERE"
         + " i.character_id=? AND i.equipped<>0 AND NOT EXISTS(SELECT 1 FROM character_equipment"
         + " e WHERE e.character_id=i.character_id AND e.instance_id=i.id)"
-        + (EquipmentDefinitionStatus.hasTable(connection, "p3_worn")
-                ? " AND NOT EXISTS(SELECT 1 FROM p3_worn f WHERE f.character_id=i.character_id AND"
-                    + " f.instance=i.id)"
-                : "")
+        + excludeP3Worn
+        + excludeImprinting
         + ")";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setLong(1, who);
