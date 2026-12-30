@@ -519,9 +519,15 @@ final class EquipmentIdentificationValues {
     return key.replace("\\", "\\\\").replace("\"", "\\\"");
   }
 
-  static RewardInventory.Removed consumeEligibleItem(
+  record ConsumedItem(RewardInventory.Removed removed, String useEffect) {}
+
+  record ReidentifyBundle(LinkedHashMap<String, Double> locked, boolean goodPool) {}
+
+  static ConsumedItem consumeEligibleItem(
       Connection connection,
       long owner,
+      RepairAndOptionService.Gear gear,
+      Base details,
       String itemId,
       String effectsSql,
       boolean journal,
@@ -532,8 +538,10 @@ final class EquipmentIdentificationValues {
         ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
         : "";
     String itemFilter = itemId != null ? " AND v.item_id=?" : "";
+    String limitClause = itemId != null ? " LIMIT 1" : "";
     String sql =
-        "SELECT v.id,v.stack_count,v.item_id,v.slot_index,v.tab,v.item_row_id,v.option_choice "
+        "SELECT v.id,v.stack_count,v.item_id,v.slot_index,v.tab,v.item_row_id,v.option_choice,"
+            + "i.UsableInfo_UseEffect,i.UsableInfo_Params_key,i.UsableInfo_Params_value "
             + "FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id "
             + "WHERE v.character_id=? AND v.equipped=0 AND v.slot_index>=0 AND v.stack_count>0"
             + itemFilter
@@ -541,22 +549,44 @@ final class EquipmentIdentificationValues {
             + " AND COALESCE(replace(i.UsableInfo_TargetLimitGrade,' ',''),'(0,0)') IN ('','(0,0)')"
             + " AND COALESCE(replace(i.UsableInfo_TargetLimitItemLevel,' ',''),'(0,0)') IN ('','(0,0)')"
             + " AND COALESCE(replace(i.UsableInfo_LimitLevel,' ',''),'(0,0)') IN ('','(0,0)')"
-            + expireFilter + " ORDER BY v.tab, v.slot_index, v.id LIMIT 1";
+            + expireFilter + " ORDER BY v.tab, v.slot_index, v.id" + limitClause;
     try (var find = connection.prepareStatement(sql)) {
       find.setLong(1, owner);
       if (itemId != null) {
         find.setString(2, itemId);
       }
-      try (var rows = find.executeQuery()) {
-        if (!rows.next()) {
-          throw new IllegalArgumentException(errorMsg);
+      return consumeFirstMatchingRow(
+          connection, owner, find, gear, details, journal, opcode, errorMsg);
+    }
+  }
+
+  private static ConsumedItem consumeFirstMatchingRow(
+      Connection connection,
+      long owner,
+      PreparedStatement find,
+      RepairAndOptionService.Gear gear,
+      Base details,
+      boolean journal,
+      int opcode,
+      String errorMsg)
+      throws SQLException {
+    boolean foundTypeMismatch = false;
+    try (var rows = find.executeQuery()) {
+      while (rows.next()) {
+        if (!matchesTargetItemType(
+            rows.getString(9), rows.getString(10), gear.part(), details.equipCategory())) {
+          foundTypeMismatch = true;
+          continue;
         }
         var before = new FeatureDb.InvRow(
             rows.getLong(1), rows.getInt(4), rows.getInt(5), rows.getLong(6),
             rows.getString(3), rows.getInt(2), false, rows.getString(7));
-        return decrementRow(connection, owner, before, journal, opcode);
+        String useEffect = trimOrEmpty(rows.getString(8));
+        return new ConsumedItem(decrementRow(connection, owner, before, journal, opcode), useEffect);
       }
     }
+    throw new IllegalArgumentException(
+        foundTypeMismatch ? "Catalyst target item type mismatch" : errorMsg);
   }
 
   static RewardInventory.Removed decrementRow(
@@ -578,32 +608,45 @@ final class EquipmentIdentificationValues {
     return new RewardInventory.Removed(before, after);
   }
 
-  static LinkedHashMap<String, Double> consumeReidentifyBundle(
-      Connection connection, long owner, String catalystItemId, String protectorId,
-      String evaluationId, Map<String, Double> existing, Map<Integer, String> changeOptions,
-      boolean journal, List<Integer> lockedIndicesOut, List<RewardInventory.Removed> consumedOut)
+  static ReidentifyBundle consumeReidentifyBundle(
+      Connection connection,
+      long owner,
+      RepairAndOptionService.Gear gear,
+      Base details,
+      String catalystItemId,
+      String protectorId,
+      String evaluationId,
+      Map<String, Double> existing,
+      Map<Integer, String> changeOptions,
+      boolean journal,
+      List<Integer> lockedIndicesOut,
+      List<RewardInventory.Removed> consumedOut)
       throws SQLException {
-    consumedOut.add(consumeEligibleItem(
-        connection, owner, catalystItemId, CATALYST_EFFECTS, journal, 0xDAFF,
-        "Missing eligible reforge catalyst"));
+    var catalyst = consumeEligibleItem(
+        connection, owner, gear, details, catalystItemId, CATALYST_EFFECTS, journal, 0xDAFF,
+        "Missing eligible reforge catalyst");
+    consumedOut.add(catalyst.removed());
+    boolean goodPool = "REIDENTIFY_ALL_GOOD".equalsIgnoreCase(catalyst.useEffect());
     var locked = lockOptionsAndConsume(
-        connection, owner, existing, changeOptions, lockedIndicesOut, consumedOut);
+        connection, owner, gear, details, existing, changeOptions, lockedIndicesOut, consumedOut);
     if (!protectorId.isBlank()) {
       consumedOut.add(consumeEligibleItem(
-          connection, owner, protectorId, PROTECTOR_EFFECTS, false, 0,
-          "Missing eligible reidentify protector"));
+          connection, owner, gear, details, protectorId, PROTECTOR_EFFECTS, false, 0,
+          "Missing eligible reidentify protector").removed());
     }
     if (!evaluationId.isBlank()) {
       consumedOut.add(consumeEligibleItem(
-          connection, owner, evaluationId, EVALUATION_EFFECTS, false, 0,
-          "Missing eligible reidentify evaluation item"));
+          connection, owner, gear, details, evaluationId, EVALUATION_EFFECTS, false, 0,
+          "Missing eligible reidentify evaluation item").removed());
     }
-    return locked;
+    return new ReidentifyBundle(locked, goodPool);
   }
 
   static LinkedHashMap<String, Double> lockOptionsAndConsume(
       Connection connection,
       long owner,
+      RepairAndOptionService.Gear gear,
+      Base details,
       Map<String, Double> existing,
       Map<Integer, String> changeOptions,
       List<Integer> lockedIndicesOut,
@@ -623,8 +666,8 @@ final class EquipmentIdentificationValues {
       String rawVal = entry.getValue();
       String lockItemId = target.getKey().equals(rawVal) ? null : rawVal;
       consumedOut.add(consumeEligibleItem(
-          connection, owner, lockItemId, LOCK_EFFECTS, false, 0,
-          "Missing eligible reidentify lock stone"));
+          connection, owner, gear, details, lockItemId, LOCK_EFFECTS, false, 0,
+          "Missing eligible reidentify lock stone").removed());
       locked.put(target.getKey(), target.getValue());
       lockedIndicesOut.add(idx);
     }

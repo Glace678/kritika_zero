@@ -328,19 +328,25 @@ public final class RepairAndOptionService {
     var lockedIndices = new ArrayList<Integer>();
     boolean journal = db.solo().enabled() && UnifiedGameLedgerRepository.enabled();
     try {
-      var locked = EquipmentIdentificationValues.consumeReidentifyBundle(
-          connection, owner, catalystItemId, protectorId, evaluationId,
+      var bundle = EquipmentIdentificationValues.consumeReidentifyBundle(
+          connection, owner, gear, details, catalystItemId, protectorId, evaluationId,
           existing, changeOptions, journal, lockedIndices, consumed);
       var rolledUnlocked = options.rollWithLocks(
           gear.part, gear.grade, gear.level, details.equipCategory(), details.specificTableId(),
-          true, seed, locked.keySet());
-      var candidate = new LinkedHashMap<String, Double>(locked);
+          bundle.goodPool(), seed, bundle.locked().keySet());
+      var candidate = new LinkedHashMap<String, Double>(bundle.locked());
       candidate.putAll(EquipmentIdentificationValues.resolveValues(connection, gear, rolledUnlocked, details.stats()));
       long wallet = EconomyTransaction.gold(connection, owner, 0L);
-      EquipmentIdentificationValues.savePending(
-          connection, owner,
-          new EquipmentIdentificationValues.PendingRecord(
-              gear.id, candidate, lockedIndices, protectorId, evaluationId, catalystItemId, System.currentTimeMillis()));
+      if (protectorId.isBlank()) {
+        EquipmentIdentificationValues.writeResolved(connection, gear.id, candidate);
+        persistIdentifyFlag(connection, owner, gear.id);
+        EquipmentIdentificationValues.deletePending(connection, owner, gear.id);
+      } else {
+        EquipmentIdentificationValues.savePending(
+            connection, owner,
+            new EquipmentIdentificationValues.PendingRecord(
+                gear.id, candidate, lockedIndices, protectorId, evaluationId, catalystItemId, System.currentTimeMillis()));
+      }
       return new PendingReidentify(
           wallet, gear.id, gear.worn, Collections.unmodifiableMap(candidate),
           List.copyOf(lockedIndices), List.copyOf(consumed));
