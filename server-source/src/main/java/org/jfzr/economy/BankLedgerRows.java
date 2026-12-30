@@ -9,7 +9,13 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import org.jfzr.economy.BankService.BankItem;
 import org.jfzr.economy.BankService.BankState;
 import static org.jfzr.economy.BankService.DEFAULT_CAPACITY;
@@ -24,6 +30,10 @@ final class BankLedgerRows {
   private static final String T_DICE_REFORGE = "p12_dice_reforge_state";
 
   record ExtAttrRow(String attrTable, int rowSeq, String payloadJson) {}
+
+  record BankItemStatusPreview(Map<String, Float> status, Map<String, Float> enhanceFactors) {
+    static final BankItemStatusPreview EMPTY = new BankItemStatusPreview(Map.of(), Map.of());
+  }
 
   private BankLedgerRows() {}
 
@@ -207,6 +217,84 @@ final class BankLedgerRows {
     if (moved != 1) {
       throw new SQLException("Warehouse rearrangement did not move exactly one item");
     }
+  }
+
+  static Map<Long, BankItemStatusPreview> readBankStatusMap(
+      Connection connection, Collection<Long> bankItemIds) throws SQLException {
+    if (bankItemIds == null
+        || bankItemIds.isEmpty()
+        || !TradeModels.tableExists(connection, "p8_bank_item_status")) {
+      return Map.of();
+    }
+    List<Long> uniqueIds = collectPositiveIds(bankItemIds);
+    if (uniqueIds.isEmpty()) {
+      return Map.of();
+    }
+    String placeholders = String.join(",", Collections.nCopies(uniqueIds.size(), "?"));
+    String sql =
+        "SELECT bank_item_id,kind,status_key,value FROM p8_bank_item_status "
+            + "WHERE bank_item_id IN ("
+            + placeholders
+            + ") AND kind IN ('STATUS','ENHANCE') ORDER BY bank_item_id,status_key";
+    var statusByItem = new LinkedHashMap<Long, TreeMap<String, Float>>();
+    var enhanceByItem = new LinkedHashMap<Long, TreeMap<String, Float>>();
+    try (var query = connection.prepareStatement(sql)) {
+      for (int i = 0; i < uniqueIds.size(); i++) {
+        query.setLong(i + 1, uniqueIds.get(i));
+      }
+      try (var rows = query.executeQuery()) {
+        collectStatusRows(rows, statusByItem, enhanceByItem);
+      }
+    }
+    return buildStatusPreviews(uniqueIds, statusByItem, enhanceByItem);
+  }
+
+  private static List<Long> collectPositiveIds(Collection<Long> ids) {
+    var uniqueIds = new ArrayList<Long>();
+    var seen = new HashSet<Long>();
+    for (Long id : ids) {
+      if (id != null && id > 0L && seen.add(id)) {
+        uniqueIds.add(id);
+      }
+    }
+    return uniqueIds;
+  }
+
+  private static void collectStatusRows(
+      ResultSet rows,
+      Map<Long, TreeMap<String, Float>> statusByItem,
+      Map<Long, TreeMap<String, Float>> enhanceByItem)
+      throws SQLException {
+    while (rows.next()) {
+      long id = rows.getLong(1);
+      String kind = rows.getString(2);
+      String key = rows.getString(3);
+      float value = (float) rows.getDouble(4);
+      if ("STATUS".equals(kind)) {
+        statusByItem.computeIfAbsent(id, k -> new TreeMap<>()).put(key, value);
+      } else if ("ENHANCE".equals(kind)) {
+        enhanceByItem.computeIfAbsent(id, k -> new TreeMap<>()).put(key, value);
+      }
+    }
+  }
+
+  private static Map<Long, BankItemStatusPreview> buildStatusPreviews(
+      List<Long> uniqueIds,
+      Map<Long, TreeMap<String, Float>> statusByItem,
+      Map<Long, TreeMap<String, Float>> enhanceByItem) {
+    var previews = new LinkedHashMap<Long, BankItemStatusPreview>();
+    for (Long id : uniqueIds) {
+      TreeMap<String, Float> status = statusByItem.get(id);
+      TreeMap<String, Float> enhance = enhanceByItem.get(id);
+      if (status != null || enhance != null) {
+        Map<String, Float> statusMap =
+            status == null ? Map.of() : Collections.unmodifiableMap(status);
+        Map<String, Float> enhanceMap =
+            enhance == null ? Map.of() : Collections.unmodifiableMap(enhance);
+        previews.put(id, new BankItemStatusPreview(statusMap, enhanceMap));
+      }
+    }
+    return Collections.unmodifiableMap(previews);
   }
 
   static boolean hasBankExtAttrs(Connection connection, long bankItemId) throws SQLException {
