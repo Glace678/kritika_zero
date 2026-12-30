@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kritika Zero · L121 只读四视口反外挂作战大屏</title>
+  <link rel="stylesheet" href="./warroom.css">
+</head>
+<body>
+  <div id="warroom-app" class="warroom-app">
+    <header class="topbar">
+      <div class="topbar-brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <h1 class="brand-title">L121 反外挂指挥作战大屏</h1>
+        <span class="brand-sub">ZERO-BUILD · STRICT CSP · FOUR-VIEWPORT</span>
+      </div>
+      <div class="topbar-controls">
+        <span class="badge badge-readonly">READ-ONLY 零写隔离</span>
+        <span id="mode-badge" class="badge badge-mock">MOCK 离线演示</span>
+        <button id="btn-toggle-mode" class="btn btn-primary" type="button">切换实盘只读</button>
+        <div id="mock-controls" class="topo-group">
+          <button id="btn-mock-pause" class="btn btn-small" type="button">暂停回放</button>
+          <select id="select-mock-speed" class="filter-select" aria-label="模拟倍速">
+            <option value="1">1x</option>
+            <option value="2">2x</option>
+            <option value="4">4x</option>
+          </select>
+          <button id="btn-mock-reset" class="btn btn-small" type="button">重置种子</button>
+        </div>
+        <button id="btn-import-json" class="btn btn-small" type="button">导入取证包</button>
+        <input id="file-import-json" class="hidden-input" type="file" accept="application/json,.json">
+      </div>
+    </header>
+
+    <div id="status-banner" class="status-banner" role="status">
+      <span id="status-text">正在初始化作战大屏…</span>
+      <span id="status-clock" class="status-meta">--:--:--</span>
+    </div>
+
+    <main class="warroom-grid">
+      <section class="viewport" aria-label="全服风险态势热力仪">
+        <div class="viewport-header">
+          <h2 class="viewport-title"><span class="viewport-index">VP-01</span>全服风险态势热力仪</h2>
+          <span id="world-cap-badge" class="badge badge-warn" hidden>抽样上限 200 角色</span>
+        </div>
+        <div class="viewport-body">
+          <div class="kpi-strip">
+            <div class="kpi-card">
+              <div class="kpi-label">全服在线角色</div>
+              <div id="kpi-online" class="kpi-value">--</div>
+              <div id="kpi-conn" class="kpi-sub">连接 --</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">帧率 / 网络吞吐</div>
+              <div id="kpi-throughput" class="kpi-value">-- fps</div>
+              <div id="kpi-net" class="kpi-sub">RX -- / TX --</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">JVM 堆内存 / RSS</div>
+              <div id="kpi-mem" class="kpi-value">-- MiB</div>
+              <div id="kpi-rss" class="kpi-sub">RSS -- MiB</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">写入队列 / 提交</div>
+              <div id="kpi-queue" class="kpi-value">--</div>
+              <div id="kpi-commits" class="kpi-sub">提交 -- · 错 0</div>
+            </div>
+          </div>
+          <div id="heatmap-grid" class="heatmap-grid"></div>
+        </div>
+      </section>
+
+      <section class="viewport" aria-label="实时外挂告警流">
+        <div class="viewport-header">
+          <h2 class="viewport-title"><span class="viewport-index">VP-02</span>实时外挂告警流 · L120 证据链</h2>
+          <div class="topo-group">
+            <button id="linked-owner-badge" class="btn btn-small btn-active" type="button" hidden></button>
+            <span id="alert-count-badge" class="badge">0 / 上限 200</span>
+          </div>
+        </div>
+        <div class="viewport-body">
+          <div class="filter-bar">
+            <select id="filter-family" class="filter-select" aria-label="告警类别筛选">
+              <option value="ALL">全部异常类别</option>
+              <option value="MOVEMENT">移动异常 (SPEED/DISCONTINUITY/FLIGHT/GEOMETRY/CLOCK)</option>
+              <option value="COMBAT">战斗异常 (DAMAGE/COOLDOWN/RANGE/HP/RESOURCE)</option>
+              <option value="ECONOMY">经济协议异常 (DUPLICATE_OID/CURRENCY/PHASE/SEQUENCE/RATE)</option>
+            </select>
+            <select id="filter-grade" class="filter-select" aria-label="处置分级筛选">
+              <option value="ALL">全部处置分级</option>
+              <option value="AUTO_SUSPEND">AUTO_SUSPEND</option>
+              <option value="QUARANTINE">QUARANTINE</option>
+              <option value="CORRECT">CORRECT</option>
+              <option value="OBSERVE">OBSERVE</option>
+              <option value="PASS">PASS</option>
+            </select>
+          </div>
+          <div id="alert-empty-note" class="metric-note" hidden></div>
+          <div id="alert-list" class="alert-list" role="list"></div>
+        </div>
+      </section>
+
+      <section class="viewport" aria-label="黑金资金拓扑容器">
+        <div class="viewport-header">
+          <h2 class="viewport-title"><span class="viewport-index">VP-03</span>黑金资金拓扑容器</h2>
+          <span class="status-meta">点击节点联动告警流</span>
+        </div>
+        <div class="viewport-body">
+          <div class="topo-toolbar">
+            <div class="topo-group">
+              <input id="topo-search" class="filter-input" type="search" placeholder="检索账号 ID / 标签">
+              <label class="topo-legend" for="topo-taint">污点阈值 <span id="topo-taint-val" class="mono">0.00</span></label>
+              <input id="topo-taint" type="range" min="0" max="1" step="0.05" value="0">
+              <button id="btn-topo-reset" class="btn btn-small" type="button">缩放复位</button>
+            </div>
+            <div class="topo-group">
+              <label class="topo-legend"><input id="legend-star" type="checkbox" checked>星型归集</label>
+              <label class="topo-legend"><input id="legend-cycle" type="checkbox" checked>闭环洗金</label>
+              <label class="topo-legend"><input id="legend-auction" type="checkbox" checked>溢价拍卖</label>
+            </div>
+          </div>
+          <div id="topo-stage" class="topo-stage"></div>
+        </div>
+      </section>
+
+      <section class="viewport" aria-label="FairPlay 策略健康度面板">
+        <div class="viewport-header">
+          <h2 class="viewport-title"><span class="viewport-index">VP-04</span>FairPlay 策略健康度面板</h2>
+          <span class="status-meta">只读账本 · 阈值观测</span>
+        </div>
+        <div class="viewport-body">
+          <div class="policy-layout">
+            <div class="sub-card">
+              <h3 class="sub-title">五级处置分布 &amp; 实时阈值刻度</h3>
+              <div id="grade-bars" class="grade-bars"></div>
+              <div id="threshold-list" class="threshold-list"></div>
+              <div id="fairplay-latency-note" class="metric-note"></div>
+              <div id="jvm-gc-note" class="metric-note"></div>
+            </div>
+            <div class="sub-card">
+              <h3 class="sub-title">封禁账本联动（只读）</h3>
+              <div id="ban-list" class="ban-list"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <aside id="drawer-backdrop" class="drawer-backdrop" aria-label="L120 证据链详情抽屉">
+    <div class="drawer-panel">
+      <div class="drawer-header">
+        <h2 class="viewport-title"><span class="viewport-index">L120</span>证据链哈希校验抽屉</h2>
+        <button id="btn-close-drawer" class="btn btn-small" type="button">关闭</button>
+      </div>
+      <div class="drawer-body">
+        <div id="drawer-kv" class="kv-table"></div>
+        <div>
+          <div class="kpi-label">前序摘要 (previous)</div>
+          <div id="drawer-prev-hash" class="hash-box"></div>
+        </div>
+        <div>
+          <div class="kpi-label">当前摘要 (digest)</div>
+          <div id="drawer-curr-hash" class="hash-box"></div>
+        </div>
+        <div>
+          <div class="kpi-label">浏览器端 WebCrypto SHA-256 连续性校验</div>
+          <div id="drawer-verify-status" class="metric-note"></div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <script type="module" src="./warroom.js"></script>
+</body>
+</html>
