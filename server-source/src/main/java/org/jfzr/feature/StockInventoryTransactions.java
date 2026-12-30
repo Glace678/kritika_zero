@@ -14,9 +14,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.InventoryDao;
+import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
@@ -29,9 +29,6 @@ import org.jfzr.feature.P12StockSaveBridge.StockActionResult;
 import org.jfzr.feature.P12StockSaveBridge.SellItemRequest;
 
 final class StockInventoryTransactions {
-  private static final long SPLIT_UID_FLOOR = 0x6000000000000000L;
-  private static final AtomicLong UID_SEQUENCE = new AtomicLong(0L);
-
   private StockInventoryTransactions() {}
 
   record GrantedItem(long uid, int tab, int slot) {}
@@ -470,45 +467,10 @@ final class StockInventoryTransactions {
   }
 
   private static long allocateInventoryUidInTx(Connection connection) throws SQLException {
-    long invMax = queryMaxInventoryUid(connection);
-    long escrowMax = queryMaxEscrowUid(connection);
-    long floor = Math.max(invMax, escrowMax);
-    long next = UID_SEQUENCE.accumulateAndGet(floor, (current, dbMax) -> Math.max(current, dbMax) + 1L);
-    if (next <= 0L || next >= SPLIT_UID_FLOOR) {
+    try {
+      return InventorySerialAllocator.nextLowSerial(connection);
+    } catch (IllegalArgumentException exhausted) {
       throw new BusinessRejectionException("Inventory UID space exhausted");
-    }
-    return next;
-  }
-
-  private static long queryMaxInventoryUid(Connection connection) throws SQLException {
-    boolean hasHi = StockLedgerRows.hasColumn(connection, "character_inventory", "item_serial_hi");
-    String serialExpr =
-        hasHi
-            ? "COALESCE(NULLIF(((COALESCE(item_serial_hi,0) << 32) | (item_serial & 4294967295)), 0), id)"
-            : "COALESCE(NULLIF((item_serial & 4294967295), 0), id)";
-    String sql =
-        "SELECT COALESCE(MAX(uid), 0) FROM (SELECT " + serialExpr + " AS uid FROM character_inventory) "
-            + "WHERE uid > 0 AND uid < ?";
-    try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setLong(1, SPLIT_UID_FLOOR);
-      try (ResultSet rows = query.executeQuery()) {
-        return rows.next() ? rows.getLong(1) : 0L;
-      }
-    }
-  }
-
-  private static long queryMaxEscrowUid(Connection connection) throws SQLException {
-    if (!TradeModels.tableExists(connection, "economy_auction_escrow")) {
-      return 0L;
-    }
-    String sql =
-        "SELECT COALESCE(MAX(item_uid), 0) FROM economy_auction_escrow "
-            + "WHERE item_uid > 0 AND item_uid < ?";
-    try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setLong(1, SPLIT_UID_FLOOR);
-      try (ResultSet rows = query.executeQuery()) {
-        return rows.next() ? rows.getLong(1) : 0L;
-      }
     }
   }
 }

@@ -16,16 +16,14 @@ import java.time.ZoneOffset;
 import java.util.Optional;
 import java.util.Set;
 import java.util.WeakHashMap;
-import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryDao;
+import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 
 final class JewelSocketSchema {
   private static final int MAX_STACK_COUNT = 9999;
-  private static final AtomicLong SERIAL_SEQ =
-      new AtomicLong(((System.currentTimeMillis() & 0x7FFFFFFFL) << 16) ^ 0x4A570000L);
   private static final String JEWEL_SOCKETS_DDL =
       "CREATE TABLE IF NOT EXISTS p12_item_jewel_sockets ("
           + "character_id INTEGER NOT NULL,"
@@ -196,7 +194,7 @@ final class JewelSocketSchema {
     if (freeSlot < 0) {
       throw new BusinessRejectionException("Target inventory tab full");
     }
-    long uid = SERIAL_SEQ.incrementAndGet();
+    long serial = InventorySerialAllocator.nextLowSerial(conn);
     String tabCol = hasTab ? ", tab" : "";
     String tabVal = hasTab ? ", ?" : "";
     String sql = "INSERT INTO character_inventory (character_id, slot_key, slot_index, item_serial, "
@@ -206,8 +204,8 @@ final class JewelSocketSchema {
       insert.setInt(1, characterId);
       insert.setInt(2, InventoryDao.SLOT_KEY_BASE + freeSlot);
       insert.setInt(3, freeSlot);
-      insert.setLong(4, uid & 0xFFFFFFFFL);
-      insert.setLong(5, (uid >>> 32) & 0xFFFFFFFFL);
+      insert.setLong(4, serial);
+      insert.setLong(5, 0L);
       insert.setString(6, itemId);
       insert.setInt(7, count);
       if (hasTab) {

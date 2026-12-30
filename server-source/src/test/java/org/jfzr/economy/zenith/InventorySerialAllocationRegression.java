@@ -8,6 +8,7 @@ package org.jfzr.economy.zenith;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -19,6 +20,7 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.economy.BankService;
 import org.jfzr.economy.BuyBackService;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.game.GameContext;
@@ -43,6 +45,7 @@ public final class InventorySerialAllocationRegression {
     checks += scenarioBHighWordAntiOverflow();
     checks += scenarioCUpperBoundAndNoEscrowTable();
     checks += scenarioDTownShopBusinessRejectionPacket();
+    checks += scenarioEWholeStackSaleAndUnifiedPaths();
     System.out.printf("PASS InventorySerialAllocationRegression checks=%d%n", checks);
   }
 
@@ -239,6 +242,125 @@ public final class InventorySerialAllocationRegression {
       checks += 4;
     }
     return checks;
+  }
+
+  private static int scenarioEWholeStackSaleAndUnifiedPaths() throws Exception {
+    int checks = 0;
+    try (var fx = new ShopFixture(false)) {
+      fx.exec("""
+          CREATE TABLE IF NOT EXISTS p14_salvage_recovery(
+            ticket INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_serial INTEGER NOT NULL,
+            item_serial_hi INTEGER DEFAULT 0)
+          """);
+      long soldSerial = 9000L;
+      long salvageSerial = 9001L;
+      fx.insert(2, 3, 0, soldSerial, 1, 2);
+      TownShopSync.sell(fx.db, 2, VENDOR, 3, 0, 2);
+      long saleTicket = fx.value(
+          "SELECT id FROM track2_merchant_sale WHERE owner=2 AND vendor=? AND was_full=1", VENDOR);
+      require(InventorySerialAllocator.isUidOccupied(fx.observer, 0L, soldSerial),
+          "isUidOccupied must detect track2_merchant_sale UID");
+      fx.exec("INSERT INTO p14_salvage_recovery(item_serial,item_serial_hi) VALUES(?,0)",
+          salvageSerial);
+      require(InventorySerialAllocator.isUidOccupied(fx.observer, 0L, salvageSerial),
+          "isUidOccupied must detect p14_salvage_recovery UID");
+      require(!InventorySerialAllocator.isUidOccupied(fx.observer, 0L, 9002L),
+          "unoccupied UID 9002 must return false");
+      checks += 3;
+
+      var bank = new BankService(fx.db);
+      bank.initialize(2, 0);
+      fx.exec("""
+          INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count,
+            enhance_level,grade,durability,option_choice)
+          VALUES(2,0,0,0,2,'Potion',1,0,'MIDDLE',100.0,'')
+          """);
+      var withdrawn = bank.takeItem(2, 0, 0, 0, 1, 1, 1);
+      long bankSerial = fx.value(
+          "SELECT item_serial FROM character_inventory WHERE id=?", withdrawn.bagAfter().id());
+      long bankHi = fx.value(
+          "SELECT item_serial_hi FROM character_inventory WHERE id=?", withdrawn.bagAfter().id());
+      require(bankSerial == 9002L && bankHi == 0L,
+          "bank withdraw serial must be 9002, got " + bankSerial);
+      checks += 1;
+
+      try (var tx = new WriteTxn(fx.observer)) {
+        invokeStatic(
+            "org.jfzr.feature.StockInventoryTransactions",
+            "grantInventoryItemWithSlotInTx",
+            new Class<?>[] {
+              Connection.class, int.class, String.class, long.class, String.class,
+              int.class, int.class, int.class
+            },
+            fx.observer, 2, "Pet_Egg_Test", 0L, "RARE", 1, 0, 0);
+        invokeStatic(
+            "org.jfzr.feature.P12PuzzleEventService",
+            "insertNewRewardStackInTx",
+            new Class<?>[] {Connection.class, int.class, String.class, int.class},
+            fx.observer, 2, "P12_PUZZLE_PIECE_REWARD", 1);
+        invokeStatic(
+            "org.jfzr.feature.HomesteadInventoryBridge",
+            "grantItem",
+            new Class<?>[] {
+              Connection.class, long.class, String.class, String.class, String.class, int.class
+            },
+            fx.observer, 2L, "Homestead_Crop_Test", "MATERIAL_TAB", "HIGH", 1);
+        invokeStatic(
+            "org.jfzr.feature.JewelSocketSchema",
+            "grantOutputJewelInTx",
+            new Class<?>[] {Connection.class, int.class, String.class, int.class, int.class},
+            fx.observer, 2, "Jewel_Output_Test", 1, 1);
+        tx.commit();
+      }
+      requireSerial(fx, "Pet_Egg_Test", 9003L);
+      requireSerial(fx, "P12_PUZZLE_PIECE_REWARD", 9004L);
+      requireSerial(fx, "Homestead_Crop_Test", 9005L);
+      requireSerial(fx, "Jewel_Output_Test", 9006L);
+      checks += 4;
+
+      var restored = new BuyBackService(fx.db).restore(2, VENDOR, saleTicket);
+      long restoredSerial = fx.value(
+          "SELECT item_serial FROM character_inventory WHERE id=?", restored.instance());
+      long restoredHi = fx.value(
+          "SELECT item_serial_hi FROM character_inventory WHERE id=?", restored.instance());
+      require(restoredSerial == soldSerial && restoredHi == 0L,
+          "BuyBackService.restore must preserve original UID 9000, got " + restoredSerial);
+      checks += 1;
+
+      fx.exec("""
+          INSERT INTO track2_merchant_sale(owner,vendor,sold_for,original_instance,was_full,
+            original_tab,original_slot,item_id,item_row_id,serial_lo,serial_hi,grade,durability,
+            enhance_level,amount,option_choice,expire_time,created_at,misses)
+          VALUES(2,?,100,88888,1,3,6,'Material_Accessory_01',1,?,0,'MIDDLE',80.25,0,1,NULL,NULL,0,0)
+          """, VENDOR, salvageSerial);
+      long collidingTicket = fx.value(
+          "SELECT id FROM track2_merchant_sale WHERE owner=2 AND serial_lo=?", salvageSerial);
+      var collidingRestored = new BuyBackService(fx.db).restore(2, VENDOR, collidingTicket);
+      long collidingSerial = fx.value(
+          "SELECT item_serial FROM character_inventory WHERE id=?", collidingRestored.instance());
+      require(collidingSerial == 9007L,
+          "repurchase colliding with p14_salvage_recovery must allocate 9007, got " + collidingSerial);
+      checks += 1;
+    }
+    return checks;
+  }
+
+  private static void requireSerial(ShopFixture fx, String itemId, long expectedSerial)
+      throws SQLException {
+    long serial = fx.value(
+        "SELECT item_serial FROM character_inventory WHERE character_id=2 AND item_id=?", itemId);
+    long hi = fx.value(
+        "SELECT item_serial_hi FROM character_inventory WHERE character_id=2 AND item_id=?", itemId);
+    require(serial == expectedSerial && hi == 0L,
+        itemId + " expected serial=" + expectedSerial + " hi=0, got serial=" + serial + " hi=" + hi);
+  }
+
+  private static Object invokeStatic(
+      String className, String methodName, Class<?>[] paramTypes, Object... args) throws Exception {
+    Method method = Class.forName(className).getDeclaredMethod(methodName, paramTypes);
+    method.setAccessible(true);
+    return method.invoke(null, args);
   }
 
   private static Packet buyPacket(int npcSerial, int offerId, int qty) {

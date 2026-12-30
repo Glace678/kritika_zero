@@ -131,7 +131,7 @@ public final class BuyBackService {
           checkLimits(connection, owner, ticket, sale.count());
           int slot = selectDestinationSlot(connection, owner, sale.tab(), sale.preferred());
           long wallet = EconomyTransaction.gold(connection, owner, -sale.price());
-          Serial serial = restoredSerial(connection, sale);
+          Serial serial = restoredSerial(connection, ticket, sale);
           restoreInventory(connection, owner, ticket, sale, slot, serial);
           long instance = finalizeSale(connection, owner, vendor, ticket, sale, serial);
           if (journal != null) {
@@ -243,7 +243,8 @@ public final class BuyBackService {
     return slot;
   }
 
-  private static Serial restoredSerial(Connection connection, Sale sale) throws SQLException {
+  private static Serial restoredSerial(Connection connection, long ticket, Sale sale)
+      throws SQLException {
     long original = sale.original(), serialHi = sale.serialHi(), serialLo = sale.serialLo();
     boolean full = sale.full();
     // On split stacks the still-owned remainder keeps its ID/serial. For a fully sold item
@@ -253,7 +254,9 @@ public final class BuyBackService {
     if (full && instanceExists(connection, original)) {
       throw new IllegalArgumentException("Instance identity conflict");
     }
-    if (!full || InventorySerialAllocator.isUidOccupied(connection, serialHi, serialLo)) {
+    if (!full
+        || InventorySerialAllocator.isUidOccupiedExcludingSale(
+            connection, serialHi, serialLo, ticket)) {
       return allocateSerial(connection);
     }
     return new Serial(serialHi, serialLo);

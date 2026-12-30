@@ -201,8 +201,8 @@ public final class P12ShopHardeningRegression {
         LedgerSchema.install(fx.observer);
         tx.commit();
       }
-      long invHighUid = 5_000_000_123L;
-      long escrowHighUid = 7_000_000_456L;
+      long invHighUid = 500_000_123L;
+      long escrowHighUid = 700_000_456L;
       fx.insert(1, 0, 0, invHighUid, 3, 1);
       fx.exec("""
           INSERT INTO economy_auction_escrow(oid,seller,item_uid,item_id,qty,price,expires,

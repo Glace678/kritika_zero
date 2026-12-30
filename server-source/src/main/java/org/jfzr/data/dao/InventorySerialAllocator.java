@@ -34,10 +34,20 @@ public final class InventorySerialAllocator {
       SELECT COALESCE(MAX(item_uid), 0) FROM economy_auction_escrow
       WHERE item_uid BETWEEN 1 AND 4294967295
       """;
+  private static final String MAX_MERCHANT_SALE = """
+      SELECT COALESCE(MAX(serial_lo), 0) FROM track2_merchant_sale
+      WHERE COALESCE(serial_hi, 0) = 0
+      """;
   private static final String INVENTORY_UID_EXISTS_SQL =
       "SELECT EXISTS(SELECT 1 FROM character_inventory WHERE COALESCE(item_serial_hi,0)=? AND item_serial=?)";
   private static final String ESCROW_UID_EXISTS_SQL =
       "SELECT EXISTS(SELECT 1 FROM economy_auction_escrow WHERE item_uid=?)";
+  private static final String SALVAGE_UID_EXISTS_SQL =
+      "SELECT EXISTS(SELECT 1 FROM p14_salvage_recovery WHERE COALESCE(item_serial_hi,0)=? AND item_serial=?)";
+  private static final String MERCHANT_SALE_UID_EXISTS_SQL =
+      "SELECT EXISTS(SELECT 1 FROM track2_merchant_sale WHERE COALESCE(serial_hi,0)=? AND serial_lo=?)";
+  private static final String MERCHANT_SALE_OTHER_UID_EXISTS_SQL =
+      "SELECT EXISTS(SELECT 1 FROM track2_merchant_sale WHERE COALESCE(serial_hi,0)=? AND serial_lo=? AND id<>?)";
 
   private InventorySerialAllocator() {}
 
@@ -80,9 +90,38 @@ public final class InventorySerialAllocator {
 
   public static boolean isUidOccupied(Connection connection, long serialHi, long serialLo)
       throws SQLException {
-    if (existsInInventory(connection, serialHi, serialLo)) {
+    return isUidOccupiedExcludingSale(connection, serialHi, serialLo, -1L);
+  }
+
+  public static boolean isUidOccupiedExcludingSale(
+      Connection connection, long serialHi, long serialLo, long excludedSaleId) throws SQLException {
+    if (StockIdentity.table(connection, "character_inventory")
+        && existsByHiLo(connection, INVENTORY_UID_EXISTS_SQL, serialHi, serialLo)) {
       return true;
     }
+    if (existsInEscrow(connection, serialHi, serialLo)) {
+      return true;
+    }
+    if (StockIdentity.table(connection, "p14_salvage_recovery")
+        && existsByHiLo(connection, SALVAGE_UID_EXISTS_SQL, serialHi, serialLo)) {
+      return true;
+    }
+    return existsInMerchantSale(connection, serialHi, serialLo, excludedSaleId);
+  }
+
+  private static boolean existsByHiLo(
+      Connection connection, String sql, long serialHi, long serialLo) throws SQLException {
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, serialHi);
+      statement.setLong(2, serialLo);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next() && rows.getInt(1) != 0;
+      }
+    }
+  }
+
+  private static boolean existsInEscrow(Connection connection, long serialHi, long serialLo)
+      throws SQLException {
     if (!StockIdentity.table(connection, "economy_auction_escrow")) {
       return false;
     }
@@ -95,11 +134,19 @@ public final class InventorySerialAllocator {
     }
   }
 
-  private static boolean existsInInventory(Connection connection, long serialHi, long serialLo)
-      throws SQLException {
-    try (PreparedStatement statement = connection.prepareStatement(INVENTORY_UID_EXISTS_SQL)) {
+  private static boolean existsInMerchantSale(
+      Connection connection, long serialHi, long serialLo, long excludedSaleId) throws SQLException {
+    if (!StockIdentity.table(connection, "track2_merchant_sale")) {
+      return false;
+    }
+    if (excludedSaleId < 0L) {
+      return existsByHiLo(connection, MERCHANT_SALE_UID_EXISTS_SQL, serialHi, serialLo);
+    }
+    try (PreparedStatement statement =
+        connection.prepareStatement(MERCHANT_SALE_OTHER_UID_EXISTS_SQL)) {
       statement.setLong(1, serialHi);
       statement.setLong(2, serialLo);
+      statement.setLong(3, excludedSaleId);
       try (ResultSet rows = statement.executeQuery()) {
         return rows.next() && rows.getInt(1) != 0;
       }
@@ -127,6 +174,9 @@ public final class InventorySerialAllocator {
     }
     if (StockIdentity.table(connection, "economy_auction_escrow")) {
       maxExisting = Math.max(maxExisting, queryMax(connection, MAX_AUCTION));
+    }
+    if (StockIdentity.table(connection, "track2_merchant_sale")) {
+      maxExisting = Math.max(maxExisting, queryMax(connection, MAX_MERCHANT_SALE));
     }
     if (maxExisting < 0L || maxExisting >= MAX_LOW_SERIAL) {
       return MAX_LOW_SERIAL + 1L;

@@ -20,6 +20,7 @@ import java.util.WeakHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryDao;
+import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
@@ -486,10 +487,6 @@ public final class P12PuzzleEventService {
   }
 
   private static long nextInventorySerialInTx(Connection connection) throws SQLException {
-    String sql = "SELECT COALESCE(MAX(item_serial), 0) + 1 FROM character_inventory";
-    try (PreparedStatement stmt = connection.prepareStatement(sql);
-        ResultSet rows = stmt.executeQuery()) {
-      return rows.next() ? rows.getLong(1) : 1L;
-    }
+    return InventorySerialAllocator.nextLowSerial(connection);
   }
 }
