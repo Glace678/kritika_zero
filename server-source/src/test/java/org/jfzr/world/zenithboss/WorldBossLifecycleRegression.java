@@ -6,6 +6,8 @@
 
 package org.jfzr.world.zenithboss;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,6 +16,7 @@ import java.time.Instant;
 import java.util.List;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.protocol.Packet;
 
 public final class WorldBossLifecycleRegression {
   private WorldBossLifecycleRegression() {}
@@ -23,7 +26,8 @@ public final class WorldBossLifecycleRegression {
     verifyOverlappingWindowRejected();
     verifyExpiredWindowRejected();
     verifySoloAndSmallSamplePercentiles();
-    System.out.println("PASS WorldBossLifecycleRegression: all 4 cases verified");
+    verifyPrecreateDoesNotShadowUnclaimedReward();
+    System.out.println("PASS WorldBossLifecycleRegression: all 5 cases verified");
   }
 
   private static void verifyFuturePrecreateDoesNotExpireOrShadow() throws Exception {
@@ -166,6 +170,125 @@ public final class WorldBossLifecycleRegression {
           "N=2 rank=2 must hit (51,100), got: " + duoRank2.items());
 
       System.out.println("Case 4 (solo and small-sample percentile tiers): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private record RewardView(
+      int result, long bossHp, int bossLevel, int points, int receivable, int claimed) {}
+
+  private static RewardView decodeReward(Packet packet) {
+    check(packet.opcode() == 0x9ED3 && packet.body().length == 18,
+        "unexpected reward packet opcode/length");
+    ByteBuffer buf = ByteBuffer.wrap(packet.body()).order(ByteOrder.LITTLE_ENDIAN);
+    return new RewardView(
+        buf.getInt(),
+        Integer.toUnsignedLong(buf.getInt()),
+        buf.getInt(),
+        buf.getInt(),
+        Byte.toUnsignedInt(buf.get()),
+        Byte.toUnsignedInt(buf.get()));
+  }
+
+  private static void verifyPrecreateDoesNotShadowUnclaimedReward() throws Exception {
+    WorldBossCatalog catalog = buildPercentileCatalog(
+        "<item><ConditionRange value='(0,100)'/><RewardId value='Pct100'/></item>");
+    verifyKilledUnclaimedSurvivesPrecreate(catalog);
+    verifyOverdueActiveUnclaimedSurvivesPrecreate(catalog);
+    System.out.println("Case 5 (precreate does not shadow unclaimed reward): PASS");
+  }
+
+  private static void verifyKilledUnclaimedSurvivesPrecreate(WorldBossCatalog catalog)
+      throws Exception {
+    Path tmpDir = Files.createTempDirectory("wb-lifecycle-unclaimed-killed-");
+    try (Database db = openTempDb(tmpDir)) {
+      Instant t0 = Instant.parse("2026-12-22T10:00:00Z");
+      RewardView empty = decodeReward(WorldBossQueries.rewardPacket(db, 101L, t0));
+      check(empty.bossHp() == 0L && empty.points() == 0 && empty.receivable() == 0 && empty.claimed() == 0,
+          "empty DB rewardPacket must return empty view, got: " + empty);
+      try (Connection conn = db.open()) {
+        check(!WorldBossService.hasSchema(conn), "empty DB rewardPacket must not create schema");
+      }
+      seedRewardInventoryCatalog(db);
+      Instant tKill = t0.plusSeconds(60L);
+      Instant tQuery = t0.plusSeconds(120L);
+      var inst1 = WorldBossService.spawnInstance(
+          db, 0, 1, "Stage1", "Npc1", 1000L, t0, t0.plusSeconds(1800L), t0);
+      var kill = WorldBossService.recordDamage(
+          db, inst1.instanceId(), 101L, "Solo", 0L, 1, 1000L, tKill);
+      check(kill.killedNow(), "instance 1 must be killed");
+
+      var inst2 = WorldBossService.spawnInstance(
+          db, 0, 1, "Stage2", "Npc2", 1000L,
+          t0.plusSeconds(3600L), t0.plusSeconds(5400L), tQuery);
+      check(inst2.instanceId() > inst1.instanceId(), "future instance 2 created");
+
+      RewardView beforeClaim = decodeReward(WorldBossQueries.rewardPacket(db, 101L, tQuery));
+      check(beforeClaim.result() == 0 && beforeClaim.bossHp() == 0L && beforeClaim.points() == 1000
+          && beforeClaim.receivable() == 1 && beforeClaim.claimed() == 0,
+          "killed unclaimed reward must not be shadowed by future precreate, got: " + beforeClaim);
+
+      RewardView bystander = decodeReward(WorldBossQueries.rewardPacket(db, 201L, tQuery));
+      check(bystander.bossHp() == 1000L && bystander.points() == 0
+          && bystander.receivable() == 0 && bystander.claimed() == 0,
+          "non-participant must see future instance 2, got: " + bystander);
+
+      RewardView zeroChar = decodeReward(WorldBossQueries.rewardPacket(db, 0L, tQuery));
+      check(zeroChar.bossHp() == 1000L && zeroChar.points() == 0
+          && zeroChar.receivable() == 0 && zeroChar.claimed() == 0,
+          "characterId=0 must fall back to future instance 2, got: " + zeroChar);
+
+      var claim = WorldBossService.claimReward(db, inst1.instanceId(), 101L, catalog, tQuery);
+      check(claim.claimed(), "instance 1 reward claim must succeed");
+
+      RewardView afterClaim = decodeReward(WorldBossQueries.rewardPacket(db, 101L, tQuery));
+      check(afterClaim.bossHp() == 1000L && afterClaim.points() == 0
+          && afterClaim.receivable() == 0 && afterClaim.claimed() == 0,
+          "after claim, rewardPacket must fall back to future instance 2, got: " + afterClaim);
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyOverdueActiveUnclaimedSurvivesPrecreate(WorldBossCatalog catalog)
+      throws Exception {
+    Path tmpDir = Files.createTempDirectory("wb-lifecycle-unclaimed-overdue-");
+    try (Database db = openTempDb(tmpDir)) {
+      seedRewardInventoryCatalog(db);
+      Instant t0 = Instant.parse("2026-12-22T10:00:00Z");
+      Instant tHit = t0.plusSeconds(300L);
+      Instant tPrecreate = t0.plusSeconds(600L);
+      Instant tAfterEnd = t0.plusSeconds(2100L);
+      var inst1 = WorldBossService.spawnInstance(
+          db, 0, 1, "Stage1", "Npc1", 1000L, t0, t0.plusSeconds(1800L), t0);
+      var hit = WorldBossService.recordDamage(
+          db, inst1.instanceId(), 101L, "Solo", 0L, 1, 300L, tHit);
+      check(hit.applied() && "ACTIVE".equals(hit.status()), "partial damage keeps instance 1 ACTIVE");
+
+      WorldBossService.spawnInstance(
+          db, 0, 1, "Stage2", "Npc2", 1000L,
+          t0.plusSeconds(3600L), t0.plusSeconds(5400L), tPrecreate);
+
+      try (Connection conn = db.open()) {
+        var reloaded = WorldBossService.findById(conn, inst1.instanceId()).orElseThrow();
+        check("ACTIVE".equals(reloaded.status()),
+            "instance 1 must still be ACTIVE in DB before overdue query");
+      }
+
+      RewardView overdue = decodeReward(WorldBossQueries.rewardPacket(db, 101L, tAfterEnd));
+      check(overdue.bossHp() == 700L && overdue.points() == 500
+          && overdue.receivable() == 1 && overdue.claimed() == 0,
+          "overdue ACTIVE unclaimed reward must be surfaced, got: " + overdue);
+
+      var claim = WorldBossService.claimReward(db, inst1.instanceId(), 101L, catalog, tAfterEnd);
+      check(claim.claimed(), "overdue ACTIVE instance 1 reward claim must succeed");
+
+      RewardView afterClaim = decodeReward(WorldBossQueries.rewardPacket(db, 101L, tAfterEnd));
+      check(afterClaim.bossHp() == 1000L && afterClaim.points() == 0
+          && afterClaim.receivable() == 0 && afterClaim.claimed() == 0,
+          "after claiming overdue instance, rewardPacket must fall back to instance 2, got: "
+              + afterClaim);
     } finally {
       deleteTree(tmpDir);
     }
