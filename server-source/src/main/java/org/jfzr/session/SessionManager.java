@@ -5,7 +5,9 @@
 package org.jfzr.session;
 
 import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -70,42 +72,84 @@ public final class SessionManager {
         this.sessions.size());
   }
 
+  private static String normalizeAccount(String account) {
+    return account == null ? "" : account.trim().toLowerCase(Locale.ROOT);
+  }
+
   public Session claimAccountOwnership(Session incoming) {
-    if (incoming == null
-        || incoming.isRevoked()
-        || incoming.stage() != Stage.GAME
-        || incoming.account().isBlank()) {
+    if (incoming == null || incoming.isRevoked() || incoming.stage() != Stage.GAME) {
       return null;
     }
-    Session previous = this.activeGameByAccount.put(incoming.account(), incoming);
+    String key = normalizeAccount(incoming.account());
+    if (key.isEmpty()) {
+      return null;
+    }
+    Session previous = this.activeGameByAccount.put(key, incoming);
     return previous != null && previous != incoming ? previous : null;
   }
 
   public Session activeAccountOwner(String account) {
-    if (account == null || account.isBlank()) {
+    String key = normalizeAccount(account);
+    if (key.isEmpty()) {
       return null;
     }
-    return this.activeGameByAccount.get(account);
+    return this.activeGameByAccount.get(key);
   }
 
   public boolean isActiveAccountOwner(Session session) {
-    if (session == null || session.account().isBlank()) {
+    if (session == null) {
       return false;
     }
-    return this.activeGameByAccount.get(session.account()) == session;
+    String key = normalizeAccount(session.account());
+    return !key.isEmpty() && this.activeGameByAccount.get(key) == session;
   }
 
   public boolean releaseAccountOwnership(Session closing) {
-    if (closing == null || closing.account().isBlank()) {
+    if (closing == null) {
       return false;
     }
-    return this.activeGameByAccount.remove(closing.account(), closing);
+    String key = normalizeAccount(closing.account());
+    return !key.isEmpty() && this.activeGameByAccount.remove(key, closing);
+  }
+
+  public int revokeAccountSessions(String account) {
+    String key = normalizeAccount(account);
+    if (key.isEmpty()) {
+      return 0;
+    }
+    var targets = new LinkedHashSet<Session>();
+    for (Session session : this.sessions.values()) {
+      if (key.equals(normalizeAccount(session.account()))) {
+        targets.add(session);
+      }
+    }
+    Session owner = this.activeGameByAccount.remove(key);
+    if (owner != null) {
+      targets.add(owner);
+    }
+    for (Session session : targets) {
+      session.revoke();
+      this.activeGameByAccount.remove(key, session);
+      closeChannelQuietly(session);
+    }
+    return targets.size();
+  }
+
+  private static void closeChannelQuietly(Session session) {
+    if (session != null && session.channel() != null) {
+      try {
+        session.channel().close();
+      } catch (RuntimeException failure) {
+        log.debug("Failed to close revoked session channel {}: {}", session.id(), failure.getMessage());
+      }
+    }
   }
 
   public void remove(Session clientSession) {
     this.sessions.remove(clientSession.id());
-    if (!clientSession.account().isBlank()) {
-      this.activeGameByAccount.remove(clientSession.account(), clientSession);
+    String key = normalizeAccount(clientSession.account());
+    if (!key.isEmpty()) {
+      this.activeGameByAccount.remove(key, clientSession);
     }
     log.info(
         "\u8fde\u63a5\u5173\u95ed {} {} (\u5269\u4f59 {} \u6761)",

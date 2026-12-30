@@ -101,6 +101,12 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
       closeChannelQuietly(clientSession);
       return;
     }
+    if (!clientSession.account().isEmpty()
+        && packet.opcode() != OP_LOGON
+        && this.loginFrames.resolveActiveAccount(clientSession) == null) {
+      revokeBannedGatewaySession(clientSession, packet.opcode());
+      return;
+    }
     this.requests.beginPacket(clientSession, packet);
     switch (packet.opcode()) {
       case OP_LOGON:
@@ -116,6 +122,19 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
       default:
         this.requests.handle(clientSession, packet);
     }
+  }
+
+  private void revokeBannedGatewaySession(Session clientSession, int opcode) {
+    String account = clientSession.account();
+    log.warn(
+        "[Gateway] rejected banned/revoked session packet op=0x{} account='{}' session={}",
+        Integer.toHexString(opcode).toUpperCase(),
+        account,
+        clientSession.id());
+    clientSession.revoke();
+    this.loginFrames.revokeSwitchTickets(account);
+    this.ctx.sessions().revokeAccountSessions(account);
+    closeChannelQuietly(clientSession);
   }
 
   private void handleLogOn(Session clientSession, Packet packet) {

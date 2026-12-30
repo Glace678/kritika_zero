@@ -272,25 +272,51 @@ public final class LoginBusinessFrames {
     LobbyPreferenceData.acknowledgeReset(db, account);
   }
 
+  public int revokeSwitchTickets(String account) {
+    return this.tickets.revokeAccount(account);
+  }
+
+  public static String extractRemoteIp(Session session) {
+    if (session == null || session.channel() == null) {
+      return "";
+    }
+    if (session.channel().remoteAddress() instanceof java.net.InetSocketAddress isa
+        && isa.getAddress() != null) {
+      return isa.getAddress().getHostAddress();
+    }
+    return "";
+  }
+
+  public AccountDao.Account resolveActiveAccount(Session session) {
+    if (session == null || session.isRevoked()) {
+      return null;
+    }
+    String account = session.account();
+    if (account == null || account.isBlank()) {
+      return null;
+    }
+    AccountDao.Account row = this.accounts.findByLogin(account);
+    if (row == null || row.id() <= 0L || row.banned()) {
+      return null;
+    }
+    String remoteIp = extractRemoteIp(session);
+    if (org.jfzr.fairplay.FairPlayBanStore.activeBan(this.db, row.login(), 0L, remoteIp) != null) {
+      return null;
+    }
+    return row;
+  }
+
   private long authenticatedAccount(Session session) {
-    if (session.account() == null || session.account().isBlank()) {
+    if (session == null || session.account() == null || session.account().isBlank()) {
       throw new IllegalArgumentException("Authenticated account required");
     }
-    // Resolve the active non-banned database key from the bound login, never from request bytes.
-    try (var connection = this.db.open();
-        var query =
-            connection.prepareStatement("SELECT id FROM account WHERE login=? AND banned=0")) {
-      query.setString(1, session.account());
-      try (var rows = query.executeQuery()) {
-        if (!rows.next()) {
-          throw new IllegalArgumentException("Authenticated account no longer exists");
-        }
-
-        return rows.getLong(1);
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Cannot read authenticated account", failure);
+    AccountDao.Account row = resolveActiveAccount(session);
+    if (row == null) {
+      session.revoke();
+      this.tickets.revokeAccount(session.account());
+      throw new IllegalArgumentException("Authenticated account is banned or revoked");
     }
+    return row.id();
   }
 
   public Packet channelList() {
@@ -298,6 +324,14 @@ public final class LoginBusinessFrames {
   }
 
   public Packet allowSwitchChannel(Session clientSession) {
+    if (clientSession == null || clientSession.account() == null || clientSession.account().isBlank()) {
+      throw new IllegalArgumentException("Authenticated account required");
+    }
+    if (resolveActiveAccount(clientSession) == null) {
+      clientSession.revoke();
+      this.tickets.revokeAccount(clientSession.account());
+      throw new IllegalArgumentException("Account is banned or session revoked");
+    }
     String currentSetting = LobbyAccountViews.setting(this.db, "default.channel.id");
     String issue = this.tickets.issue(currentSetting, clientSession.account());
     return new Packet(
@@ -363,7 +397,7 @@ public final class LoginBusinessFrames {
 
   /** Native SwitchChannel echoes the channel, account and issued transfer key. */
   public boolean claimSwitch(Session session, byte[] body) {
-    if (!session.account().isEmpty() || body == null) {
+    if (session == null || session.isRevoked() || !session.account().isEmpty() || body == null) {
       return false;
     }
 
@@ -383,6 +417,14 @@ public final class LoginBusinessFrames {
 
       AccountDao.Account row = this.accounts.findByLogin(account);
       if (row == null || row.id() <= 0L || row.banned()) {
+        session.revoke();
+        this.tickets.revokeAccount(row != null ? row.login() : account);
+        return false;
+      }
+      String remoteIp = extractRemoteIp(session);
+      if (org.jfzr.fairplay.FairPlayBanStore.activeBan(this.db, row.login(), 0L, remoteIp) != null) {
+        session.revoke();
+        this.tickets.revokeAccount(row.login());
         return false;
       }
 

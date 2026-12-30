@@ -6,6 +6,7 @@ package org.jfzr.session;
 
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.LongSupplier;
@@ -40,6 +41,10 @@ public final class AccountRegistry {
                 Math.max(1, bound - 1), Integer.getInteger("jfzr.gateway.pendingPerAccount", 1)));
   }
 
+  private static String normalizeAccount(String account) {
+    return account == null ? "" : account.trim().toLowerCase(Locale.ROOT);
+  }
+
   private void expire(long now) {
     var it = awaiting.entrySet().iterator();
     while (it.hasNext()) {
@@ -71,14 +76,15 @@ public final class AccountRegistry {
   }
 
   public synchronized String issue(String channel, String account) {
-    if (channel == null || channel.isBlank() || account == null || account.isBlank()) {
+    String normalized = normalizeAccount(account);
+    if (channel == null || channel.isBlank() || normalized.isEmpty()) {
       throw new IllegalStateException("Cannot transfer an unauthenticated session");
     }
 
     long now = clock.getAsLong();
     expire(now);
-    while (outstanding.getOrDefault(account, 0) >= perAccount) {
-      if (!evictOldest(account)) {
+    while (outstanding.getOrDefault(normalized, 0) >= perAccount) {
+      if (!evictOldest(normalized)) {
         break;
       }
     }
@@ -88,24 +94,44 @@ public final class AccountRegistry {
     }
 
     String token = UUID.randomUUID().toString();
-    awaiting.put(token, new Grant(channel, account, now));
-    outstanding.merge(account, 1, Integer::sum);
+    awaiting.put(token, new Grant(channel, normalized, now));
+    outstanding.merge(normalized, 1, Integer::sum);
     return token;
   }
 
   public synchronized boolean claim(String channel, String account, String token) {
-    if (token == null || token.length() != 36) {
+    String normalized = normalizeAccount(account);
+    if (token == null || token.length() != 36 || channel == null || normalized.isEmpty()) {
       return false;
     }
 
     expire(clock.getAsLong());
     Grant grant = awaiting.get(token);
-    if (grant == null || !grant.channel().equals(channel) || !grant.account().equals(account)) {
+    if (grant == null || !grant.channel().equals(channel) || !grant.account().equals(normalized)) {
       return false;
     }
 
     awaiting.remove(token);
     release(grant.account());
     return true;
+  }
+
+  public synchronized int revokeAccount(String account) {
+    String normalized = normalizeAccount(account);
+    if (normalized.isEmpty()) {
+      return 0;
+    }
+
+    expire(clock.getAsLong());
+    int removed = 0;
+    var it = awaiting.entrySet().iterator();
+    while (it.hasNext()) {
+      if (it.next().getValue().account().equals(normalized)) {
+        it.remove();
+        removed++;
+      }
+    }
+    outstanding.remove(normalized);
+    return removed;
   }
 }
