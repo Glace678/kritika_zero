@@ -13,6 +13,8 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
 
 public final class FriendLedger {
   static final String BEST = "BEST_FRIEND";
@@ -215,7 +217,8 @@ public final class FriendLedger {
   }
 
   void removeBestFriend(String targetLogin, long targetAccountId) throws SQLException {
-    remove(targetLogin, BEST);
+    require(removeAccountRelations(actor.accountId(), targetLogin, BEST) >= 1,
+        "unmatched social operation");
     removeAccountRelations(targetAccountId, actor.login(), BEST);
   }
 
@@ -315,7 +318,7 @@ public final class FriendLedger {
     }
   }
 
-  private void removeAccountRelations(long accountId, String targetName, String kind)
+  private int removeAccountRelations(long accountId, String targetName, String kind)
       throws SQLException {
     String sql = """
         DELETE FROM p12_friend_relation
@@ -329,7 +332,7 @@ public final class FriendLedger {
       statement.setString(1, targetName);
       statement.setString(2, kind);
       statement.setLong(3, accountId);
-      statement.executeUpdate();
+      return statement.executeUpdate();
     }
   }
 
@@ -365,14 +368,26 @@ public final class FriendLedger {
   }
 
   long memo(String name, String kind, String value) throws SQLException {
-    String sql = """
-        UPDATE p12_friend_relation SET memo=?,updated_at=?
-        WHERE character_id=? AND target_name=? AND relation_type=? RETURNING rowid
-        """;
+    boolean best = BEST.equals(kind);
+    String sql = best
+        ? """
+            UPDATE p12_friend_relation SET memo=?,updated_at=?
+            WHERE character_id IN (
+              SELECT id FROM game_character WHERE account_id=? AND delete_at IS NULL
+            ) AND target_name=? AND relation_type=? RETURNING rowid
+            """
+        : """
+            UPDATE p12_friend_relation SET memo=?,updated_at=?
+            WHERE character_id=? AND target_name=? AND relation_type=? RETURNING rowid
+            """;
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setString(1, value);
       statement.setLong(2, System.currentTimeMillis());
-      statement.setInt(3, actor.characterId());
+      if (best) {
+        statement.setLong(3, actor.accountId());
+      } else {
+        statement.setInt(3, actor.characterId());
+      }
       statement.setString(4, name);
       statement.setString(5, kind);
       try (ResultSet rows = statement.executeQuery()) {
@@ -384,11 +399,12 @@ public final class FriendLedger {
 
   String uniqueBest() throws SQLException {
     String sql = """
-        SELECT target_name FROM p12_friend_relation
-        WHERE character_id=? AND relation_type='BEST_FRIEND' LIMIT 2
+        SELECT DISTINCT rel.target_name FROM p12_friend_relation rel
+        JOIN game_character ch ON ch.id=rel.character_id AND ch.delete_at IS NULL
+        WHERE ch.account_id=? AND rel.relation_type='BEST_FRIEND' LIMIT 2
         """;
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setInt(1, actor.characterId());
+      statement.setLong(1, actor.accountId());
       try (ResultSet rows = statement.executeQuery()) {
         require(rows.next(), "no best friend");
         String name = rows.getString(1);
@@ -400,6 +416,9 @@ public final class FriendLedger {
 
   private int reciprocal(String kind, String target, long account, int targetCharacter) throws SQLException {
     requireNotMutuallyBlocked(kind, account, targetCharacter);
+    if (BEST.equals(kind)) {
+      return reciprocalBest(target, account);
+    }
     String sql = """
         SELECT peer.character_id FROM p12_friend_relation me
         JOIN p12_friend_relation peer ON peer.target_name=? AND peer.relation_type=me.relation_type
@@ -408,7 +427,7 @@ public final class FriendLedger {
           AND ch.account_id=? AND (?=0 OR ch.id=?) LIMIT 2
         """;
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setString(1, BEST.equals(kind) ? actor.login() : actor.name());
+      statement.setString(1, actor.name());
       statement.setInt(2, actor.characterId());
       statement.setString(3, target);
       statement.setString(4, kind);
@@ -424,20 +443,132 @@ public final class FriendLedger {
     }
   }
 
+  private int reciprocalBest(String target, long account) throws SQLException {
+    String sql = """
+        SELECT MIN(peer.character_id) FROM p12_friend_relation me
+        JOIN game_character meCh ON meCh.id=me.character_id AND meCh.delete_at IS NULL
+        JOIN p12_friend_relation peer ON peer.target_name=? AND peer.relation_type='BEST_FRIEND'
+        JOIN game_character ch ON ch.id=peer.character_id AND ch.delete_at IS NULL
+        WHERE meCh.account_id=? AND me.target_name=? AND me.relation_type='BEST_FRIEND'
+          AND ch.account_id=?
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setString(1, actor.login());
+      statement.setLong(2, actor.accountId());
+      statement.setString(3, target);
+      statement.setLong(4, account);
+      try (ResultSet rows = statement.executeQuery()) {
+        require(rows.next(), "friendship is not reciprocal");
+        int receiver = rows.getInt(1);
+        require(receiver > 0, "friendship is not reciprocal");
+        return receiver;
+      }
+    }
+  }
+
+  private int ownBestAnchor(String target) throws SQLException {
+    String sql = """
+        SELECT MIN(rel.character_id) FROM p12_friend_relation rel
+        JOIN game_character ch ON ch.id=rel.character_id AND ch.delete_at IS NULL
+        WHERE ch.account_id=? AND rel.target_name=? AND rel.relation_type='BEST_FRIEND'
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, actor.accountId());
+      statement.setString(2, target);
+      try (ResultSet rows = statement.executeQuery()) {
+        require(rows.next() && rows.getInt(1) > 0, "no best friend");
+        return rows.getInt(1);
+      }
+    }
+  }
+
   int gift(String target, long account, int targetCharacter, boolean receive) throws SQLException {
     boolean best = targetCharacter == 0;
     int peer = reciprocal(best ? BEST : FRIEND, target, account, targetCharacter);
-    String prefix = best ? "best_friend_pending:" : "friend_pending:";
+    if (!best) {
+      return friendGift(peer, receive);
+    }
+    int actorAnchor = ownBestAnchor(target);
     if (receive) {
-      String update = """
-          UPDATE p12_event_progress SET progress_value=progress_value-1,updated_at=?
-          WHERE character_id=? AND event_key=? AND progress_value>0
-          """;
-      change(update, System.currentTimeMillis(), actor.characterId(), prefix + peer);
+      consumeBestPending(actorAnchor, account, peer);
+    } else {
+      increment(peer, "best_friend_pending_acct:" + actor.accountId());
+    }
+    increment(actorAnchor, "best_friend_gifts");
+    return increment(actorAnchor, "best_friend_gifts_acct");
+  }
+
+  private int friendGift(int peer, boolean receive) throws SQLException {
+    String prefix = "friend_pending:";
+    if (receive) {
+      require(decrementPending(actor.characterId(), prefix + peer), "unmatched social operation");
     } else {
       increment(peer, prefix + actor.characterId());
     }
-    return increment(actor.characterId(), best ? "best_friend_gifts" : "friend_presents");
+    return increment(actor.characterId(), "friend_presents");
+  }
+
+  private void consumeBestPending(int actorAnchor, long peerAccountId, int peerAnchor)
+      throws SQLException {
+    if (decrementPending(actorAnchor, "best_friend_pending_acct:" + peerAccountId)) {
+      return;
+    }
+    if (decrementPending(actorAnchor, "best_friend_pending:" + peerAnchor)) {
+      return;
+    }
+    if (actorAnchor != actor.characterId()
+        && decrementPending(actor.characterId(), "best_friend_pending:" + peerAnchor)) {
+      return;
+    }
+    require(false, "unmatched social operation");
+  }
+
+  private boolean decrementPending(int characterId, String eventKey) throws SQLException {
+    String update = """
+        UPDATE p12_event_progress SET progress_value=progress_value-1,updated_at=?
+        WHERE character_id=? AND event_key=? AND progress_value>0
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(update)) {
+      statement.setLong(1, System.currentTimeMillis());
+      statement.setInt(2, characterId);
+      statement.setString(3, eventKey);
+      return statement.executeUpdate() == 1;
+    }
+  }
+
+  public static List<FriendQueries.FriendRecord> listFriends(
+      Connection connection, int characterId) throws SQLException {
+    return FriendQueries.listFriends(connection, characterId);
+  }
+
+  public static List<FriendQueries.FriendApplyRecord> listIncomingFriendApplies(
+      Connection connection, String actorName) throws SQLException {
+    return FriendQueries.listIncomingFriendApplies(connection, actorName);
+  }
+
+  public static List<FriendQueries.FriendApplyRecord> listOutgoingFriendApplies(
+      Connection connection, int characterId, String actorName) throws SQLException {
+    return FriendQueries.listOutgoingFriendApplies(connection, characterId, actorName);
+  }
+
+  public static List<FriendQueries.BlockingRecord> listBlocking(
+      Connection connection, int characterId) throws SQLException {
+    return FriendQueries.listBlocking(connection, characterId);
+  }
+
+  public static Optional<FriendQueries.BestFriendSnapshot> findBestFriendSnapshot(
+      Connection connection, long accountId) throws SQLException {
+    return FriendQueries.findBestFriendSnapshot(connection, accountId);
+  }
+
+  public static FriendQueries.OnlineNotifyTargets listOnlineNotifyTargets(
+      Connection connection, int characterId, long accountId) throws SQLException {
+    return FriendQueries.listOnlineNotifyTargets(connection, characterId, accountId);
+  }
+
+  Optional<FriendQueries.RelationMeta> findRelationMeta(String targetName, String kind)
+      throws SQLException {
+    return FriendQueries.findRelationMeta(connection, actor.characterId(), targetName, kind);
   }
 
   private int increment(int characterId, String key) throws SQLException {
