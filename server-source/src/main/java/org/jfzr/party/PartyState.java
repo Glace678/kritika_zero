@@ -74,6 +74,7 @@ final class PartyState {
     LootRule lootRule = LootRule.FREE_FOR_ALL;
     int leaderCharId;
     boolean enterWaiting;
+    long enterWaitingStartedAtNs;
     int parallelMazeStep;
     final LinkedHashMap<Integer, MutableMember> members = new LinkedHashMap<>();
 
@@ -113,7 +114,7 @@ final class PartyState {
   final Predicate<String> knownStage;
   final BiConsumer<Session, Packet> sink;
   final LongSupplier clockNs;
-  final PartyDungeonSync dungeonSync = new PartyDungeonSync();
+  final PartyDungeonSync dungeonSync;
   final Map<Integer, MutableParty> parties = new LinkedHashMap<>();
   final Map<Integer, MutableParty> byMember = new LinkedHashMap<>();
   final Map<String, InviteRecord> pendingInvites = new LinkedHashMap<>();
@@ -131,6 +132,7 @@ final class PartyState {
     this.knownStage = knownStage;
     this.sink = sink;
     this.clockNs = clockNs == null ? System::nanoTime : clockNs;
+    this.dungeonSync = new PartyDungeonSync(this.clockNs);
   }
 
   long nowNs() {
@@ -258,12 +260,20 @@ final class PartyState {
     return acc.isEmpty() ? "Player" + memberSession.characterId() : acc;
   }
 
-  record LeaderReconcile(PartySnapshot after, List<MemberSnapshot> pruned, boolean leaderChanged) {
-    static final LeaderReconcile NONE = new LeaderReconcile(null, List.of(), false);
+  record LeaderReconcile(
+      PartySnapshot after,
+      List<MemberSnapshot> pruned,
+      boolean leaderChanged,
+      PartyDungeonSync.RunTermination abortedRun) {
+    static final LeaderReconcile NONE = new LeaderReconcile(null, List.of(), false, null);
   }
 
   void broadcastLeaderReconcile(LeaderReconcile reconcile) {
-    if (reconcile == null || reconcile.after() == null) {
+    if (reconcile == null) {
+      return;
+    }
+    dungeonSync.notifyRunTermination(reconcile.abortedRun());
+    if (reconcile.after() == null) {
       return;
     }
     PartySnapshot after = reconcile.after();

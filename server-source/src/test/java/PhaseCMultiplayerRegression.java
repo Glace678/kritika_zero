@@ -1101,6 +1101,7 @@ public final class PhaseCMultiplayerRegression {
     check(seen.equals(PartyModels.PARTY_C2S_OPCODES), "expected all 17 party ops, got " + seen.size());
     testPartyCharacterUnbindAndSessionGuards();
     testEnterWaitingStateMachine();
+    testPartyDungeonLifecycleClosure();
     testPartyWarpGateValidationAndConcurrency();
     testPartyInviteLifecycleTtlAndGating();
     testPartyDungeonRuntimeSyncAndConcurrency();
@@ -1841,6 +1842,251 @@ public final class PhaseCMultiplayerRegression {
     check(secondRun != null && !firstRunId.equals(secondRun.runId())
         && secondRun.waveIndex() == 1, "new runId created after completion");
     checkWaitingReset(f.parties(), f.partySerial(), "post-complete restart");
+  }
+
+  private static void testPartyDungeonLifecycleClosure() {
+    testEnterWaitingTimeoutAutoRollbackAndLazyRecovery();
+    testVillageReturnAndCompleteByCharReleaseRunLock();
+    testStaleRunWatchdogPreventsDeadlock();
+    testRuntimeSyncFacadeMethodsAndListenerHooks();
+  }
+
+  private static void testEnterWaitingTimeoutAutoRollbackAndLazyRecovery() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    AtomicLong clockNs = new AtomicLong(10_000_000_000L);
+    PartyRuntimeService parties = makePartyServiceWithClock(
+        sessions,
+        (peer, pkt) -> rxOps.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()),
+        clockNs::get);
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 3, "Carol", "TownA", "S1", 8f, 0f);
+    int partySerial = parties.createParty(alice, "TimeoutRun", "TownA", 101, "TownA", 2, 4, "", true)
+        .party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    parties.invite(alice, "Carol");
+    parties.respondInvite(carol, 0);
+    rxOps.values().forEach(List::clear);
+
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.NOT_READY,
+        "timeout case enters waiting with 2/3 ready");
+
+    clockNs.addAndGet(PartyModels.ENTER_WAITING_TTL_NS - 1L);
+    check(parties.tickMaintenance() == 0, "before TTL tickMaintenance does not cancel waiting");
+    check(parties.getPartyInfo(partySerial).enterWaiting(), "waiting still active before TTL");
+    check(cancelWaitingNotices(rxOps, 1) == 0, "no 0x79B2 before TTL");
+
+    clockNs.addAndGet(2L);
+    check(parties.tickMaintenance() == 1, "after TTL tickMaintenance reconciles 1 party");
+    checkWaitingReset(parties, partySerial, "enter waiting timeout");
+    for (int id : List.of(1, 2, 3)) {
+      check(cancelWaitingNotices(rxOps, id) == 1, "member " + id + " received 0x79B2 on timeout");
+    }
+
+    rxOps.values().forEach(List::clear);
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    parties.setReady(carol, true);
+    check(parties.startEnterWaiting(alice, 2).status() == PartyModels.Status.OK,
+        "party can immediately re-launch after waiting timeout");
+    check(rxOps.get(3).contains(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING), "0xD68F sent after recovery");
+    check(parties.completePartyRun(partySerial).completed(), "completePartyRun releases run");
+
+    // Lazy timeout triggered by setReady without calling tickMaintenance
+    rxOps.values().forEach(List::clear);
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    check(parties.startEnterWaiting(alice, 3).status() == PartyModels.Status.NOT_READY,
+        "second waiting started for lazy timeout");
+    rxOps.values().forEach(List::clear);
+    clockNs.addAndGet(PartyModels.ENTER_WAITING_TTL_NS + 1L);
+    check(parties.setReady(carol, true).status() == PartyModels.Status.OK,
+        "lazy setReady succeeds after waiting timeout");
+    var afterLazy = parties.getPartyInfo(partySerial);
+    check(!afterLazy.enterWaiting() && !memberReady(afterLazy, 1) && !memberReady(afterLazy, 2)
+        && memberReady(afterLazy, 3), "lazy timeout cleared waiting and previous ready flags");
+    for (int id : List.of(1, 2, 3)) {
+      List<Integer> ops = rxOps.get(id);
+      int cancelIdx = ops.indexOf(PartyModels.OP_S2C_CANCEL_ENTER_WAITING);
+      int readyIdx = ops.lastIndexOf(PartyModels.OP_S2C_CHANGE_ENTER_WAITING_STATE);
+      check(cancelIdx >= 0 && readyIdx > cancelIdx,
+          "lazy timeout sent 0x79B2 before 0x6C94 for member " + id);
+      check(!ops.contains(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING),
+          "lazy timeout did not launch expired waiting");
+    }
+  }
+
+  private static void testVillageReturnAndCompleteByCharReleaseRunLock() {
+    var f = makeThreeMemberParty();
+    List<String> events = new ArrayList<>();
+    f.parties().setDungeonEventListener(new PartyDungeonSync.DungeonEventListener() {
+      @Override public void onRunStarted(PartyDungeonSync.RunSnapshot run) {
+        events.add("start:" + run.runId());
+      }
+      @Override public void onRunCompleted(PartyDungeonSync.RunSnapshot run) {
+        events.add("complete:" + run.runId());
+      }
+    });
+    f.parties().setReady(f.alice(), true);
+    f.parties().setReady(f.bob(), true);
+    f.parties().setReady(f.carol(), true);
+    check(f.parties().startEnterWaiting(f.alice(), 1).status() == PartyModels.Status.OK,
+        "first run launched");
+    PartyDungeonSync ds = f.parties().dungeonSync();
+    String firstRunId = ds.snapshot(f.partySerial()).runId();
+    check(ds.hasActiveRun(f.partySerial()), "first run active");
+
+    var blockedRestart = f.parties().startEnterWaiting(f.alice(), 2);
+    check(blockedRestart.status() == PartyModels.Status.INVALID_STATE
+        && "RUN_IN_PROGRESS".equals(blockedRestart.message()),
+        "active run blocks startEnterWaiting with RUN_IN_PROGRESS");
+
+    f.parties().notifyMemberStageChanged(f.alice(), "TownA", true);
+    check(ds.hasActiveRun(f.partySerial()), "1/3 returned keeps run active");
+    f.parties().notifyMemberStageChanged(f.bob(), "TownA", true);
+    check(ds.hasActiveRun(f.partySerial()), "2/3 returned keeps run active");
+    f.parties().notifyMemberStageChanged(f.carol(), "TownA", true);
+    check(!ds.hasActiveRun(f.partySerial()), "3/3 returned releases RUN_IN_PROGRESS lock");
+    check(events.stream().filter(e -> e.equals("complete:" + firstRunId)).count() == 1,
+        "onRunCompleted fired once when last member returned to village");
+
+    // Idempotent duplicate notifications
+    f.parties().notifyMemberStageChanged(f.carol(), "TownA", true);
+    f.parties().completePartyRunByChar(f.alice().characterId());
+    check(events.stream().filter(e -> e.equals("complete:" + firstRunId)).count() == 1,
+        "duplicate completion does not double-fire onRunCompleted");
+
+    f.parties().setReady(f.alice(), true);
+    f.parties().setReady(f.bob(), true);
+    f.parties().setReady(f.carol(), true);
+    check(f.parties().startEnterWaiting(f.alice(), 2).status() == PartyModels.Status.OK,
+        "second run launched without disbanding party");
+    String secondRunId = ds.snapshot(f.partySerial()).runId();
+    check(!firstRunId.equals(secondRunId) && ds.hasActiveRun(f.partySerial()),
+        "second run generated distinct runId");
+
+    var done2 = f.parties().completePartyRunByChar(f.bob().characterId());
+    check(done2 != null && done2.completed() && !ds.hasActiveRun(f.partySerial()),
+        "completePartyRunByChar releases lock");
+    check(events.stream().filter(e -> e.equals("complete:" + secondRunId)).count() == 1,
+        "onRunCompleted fired once for second run");
+
+    f.parties().setReady(f.alice(), true);
+    f.parties().setReady(f.bob(), true);
+    f.parties().setReady(f.carol(), true);
+    check(f.parties().startEnterWaiting(f.alice(), 3).status() == PartyModels.Status.OK,
+        "third run launched after completePartyRunByChar");
+    String thirdRunId = ds.snapshot(f.partySerial()).runId();
+    check(!secondRunId.equals(thirdRunId), "third run generated distinct runId");
+    check(ds.completeRunByRunId(thirdRunId).completed() && !ds.hasActiveRun(f.partySerial()),
+        "completeRunByRunId releases lock");
+    check(ds.completeRunByRunId(thirdRunId).completed(), "completeRunByRunId is idempotent");
+    check(events.stream().filter(e -> e.equals("complete:" + thirdRunId)).count() == 1,
+        "onRunCompleted fired once for third run");
+  }
+
+  private static void testStaleRunWatchdogPreventsDeadlock() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    AtomicLong clockNs = new AtomicLong(20_000_000_000L);
+    PartyRuntimeService parties = makePartyServiceWithClock(
+        sessions,
+        (peer, pkt) -> rxOps.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()),
+        clockNs::get);
+    List<String> aborted = new ArrayList<>();
+    parties.setDungeonEventListener(new PartyDungeonSync.DungeonEventListener() {
+      @Override public void onRunAborted(PartyDungeonSync.RunSnapshot run, String reason) {
+        aborted.add(run.runId() + ":" + reason);
+      }
+    });
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "TownA", "S1", 5f, 0f);
+    int partySerial = parties.createParty(alice, "StaleRun", "TownA", 101, "TownA", 1, 4, "", true)
+        .party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.OK, "stale test run launched");
+    String firstRunId = parties.dungeonSync().snapshot(partySerial).runId();
+
+    clockNs.addAndGet(PartyModels.RUN_MAX_IDLE_TTL_NS - 1L);
+    check(parties.startEnterWaiting(alice, 2).status() == PartyModels.Status.INVALID_STATE,
+        "before max idle TTL run stays active");
+
+    clockNs.addAndGet(2L);
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    check(parties.startEnterWaiting(alice, 2).status() == PartyModels.Status.OK,
+        "past max idle TTL stale run auto-aborted and new run launched");
+    check(aborted.equals(List.of(firstRunId + ":STALE_IDLE_TIMEOUT")),
+        "onRunAborted fired with STALE_IDLE_TIMEOUT");
+    check(!firstRunId.equals(parties.dungeonSync().snapshot(partySerial).runId()),
+        "new runId created after stale run abort");
+  }
+
+  private static void testRuntimeSyncFacadeMethodsAndListenerHooks() {
+    var f = makeThreeMemberParty();
+    List<String> events = new ArrayList<>();
+    f.parties().setDungeonEventListener(new PartyDungeonSync.DungeonEventListener() {
+      @Override public void onMemberVitalsChanged(
+          PartyDungeonSync.RunSnapshot run, PartyDungeonSync.MemberVitals vitals) {
+        events.add("vitals:" + vitals.characterId() + ":" + vitals.hp() + "/" + vitals.mp());
+      }
+      @Override public void onDropAssigned(
+          PartyDungeonSync.RunSnapshot run, PartyDungeonSync.DropAssignment drop) {
+        events.add("drop:" + drop.ownerCharId() + ":" + drop.rule());
+      }
+      @Override public void onRunAborted(PartyDungeonSync.RunSnapshot run, String reason) {
+        events.add("abort:" + reason);
+      }
+    });
+    f.parties().setReady(f.alice(), true);
+    f.parties().setReady(f.bob(), true);
+    f.parties().setReady(f.carol(), true);
+    check(f.parties().startEnterWaiting(f.alice(), 1).status() == PartyModels.Status.OK,
+        "facade test run launched");
+    f.rxOps().values().forEach(List::clear);
+
+    var lootRes = f.parties().updateLootRule(f.alice(), LootRule.LEADER_MASTER);
+    check(lootRes.status() == PartyModels.Status.OK
+        && lootRes.party().lootRule() == LootRule.LEADER_MASTER,
+        "updateLootRule updates party loot rule");
+    check(f.rxOps().get(2).contains(PartyModels.OP_S2C_PARTY_INFO_RESULT),
+        "updateLootRule broadcasts 0x901F");
+    var drop = f.parties().dungeonSync().assignDrop(f.partySerial(), "facade-drop-1", "Relic_A", 1, 2);
+    check(drop != null && drop.ownerCharId() == 1 && drop.rule() == LootRule.LEADER_MASTER,
+        "loot rule synced into active dungeon run");
+
+    var synced = f.parties().syncMemberState(f.bob(), 640L, 1200L, 180, 400, 35, 4);
+    var bobSnap = findMemberSnap(synced, 2);
+    check(bobSnap.hp() == 640L && bobSnap.maxHp() == 1200L && bobSnap.mp() == 180
+        && bobSnap.level() == 35 && bobSnap.classType() == 4,
+        "syncMemberState updates party snapshot");
+    check(events.contains("vitals:2:640/180") && events.contains("drop:1:LEADER_MASTER"),
+        "syncMemberState and assignDrop triggered listener callbacks");
+
+    check(f.parties().broadcastMemberMove(f.alice(), 10.5f, 1.0f, -3.5f) == 2,
+        "broadcastMemberMove delivers to 2 peers");
+    check(f.rxOps().get(2).contains(PartyModels.OP_S2C_MEMBER_SYNC_POSITION)
+        && f.rxOps().get(3).contains(PartyModels.OP_S2C_MEMBER_SYNC_POSITION),
+        "broadcastMemberMove sent 0x05C5 to peers");
+
+    check(f.parties().broadcastMemberVillageChange(f.alice(), "TownB") == 2,
+        "broadcastMemberVillageChange delivers to 2 peers");
+    check("TownB".equals(findMemberSnap(f.parties().getPartyInfo(f.partySerial()), 1).villageId()),
+        "broadcastMemberVillageChange updated member villageId");
+    check(f.rxOps().get(2).contains(PartyModels.OP_S2C_MEMBER_CHANGE_VILLAGE)
+        && f.rxOps().get(3).contains(PartyModels.OP_S2C_MEMBER_CHANGE_VILLAGE),
+        "broadcastMemberVillageChange sent 0x56A4 to peers");
+
+    check(f.parties().disbandParty(f.alice()).status() == PartyModels.Status.OK, "disbandParty ok");
+    check(events.contains("abort:PARTY_DISBANDED"), "disbandParty fired onRunAborted");
   }
 
   private static int warpGateNotices(Map<Integer, List<Integer>> rxOps, int charId) {
