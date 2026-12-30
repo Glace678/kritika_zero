@@ -135,6 +135,17 @@ final class P12CashShop {
     };
   }
 
+  static String entitlementKeyForOpcode(
+      java.sql.Connection connection, int opcode, long oidProduct) throws java.sql.SQLException {
+    if (opcode == OP_CASHSHOP_BUY_BATTLE_PASS && connection != null) {
+      String activeSeasonId = BattlePassRewardService.resolveActiveSeasonId(connection);
+      if (activeSeasonId != null) {
+        return BattlePassRewardService.entitlementKey(activeSeasonId, oidProduct);
+      }
+    }
+    return entitlementKeyForOpcode(opcode, oidProduct);
+  }
+
   static void handleCashShop(
       P12WaveStateDao stateDao,
       int characterId,
@@ -879,28 +890,41 @@ final class P12CashShop {
 
   private static boolean purchaseBattlePass(
       P12WaveStateDao stateDao, int characterId, long productId, Map<String, Object> overrides) {
-    if (productId <= 0L) {
+    if (stateDao == null || characterId <= 0 || productId <= 0L) {
       overrides.put("Result", 1);
       overrides.put("OidProduct", 0);
       return true;
     }
+    BattlePassRewardService.SeasonPurchaseTarget target =
+        stateDao.runAtomic(false, BattlePassRewardService::resolveActiveSeasonPurchaseTarget);
+    if (target == null) {
+      overrides.put("Result", 1);
+      overrides.put("OidProduct", 0);
+      return true;
+    }
+    String entitlementKey = BattlePassRewardService.entitlementKey(target.seasonId(), productId);
     P12EntitlementTransactions.EntitlementPurchase purchased =
         P12EntitlementTransactions.purchaseEntitlementAtomic(
             stateDao,
             characterId,
             OP_CASHSHOP_BUY_BATTLE_PASS,
             productId,
-            "battle_pass:" + productId,
-            0L,
+            entitlementKey,
+            target.expiresAtMillis(),
             null,
             0,
             P12EntitlementTransactions.PreferenceWrite.fixed("battle_pass_purchased", "true"),
             null,
             connection -> {
+              String activeSeasonId = BattlePassRewardService.resolveActiveSeasonId(connection);
+              if (!target.seasonId().equals(activeSeasonId)) {
+                throw new P12WaveStateDao.BusinessRejectionException(
+                    "Active battle pass season unavailable or changed");
+              }
               BattlePassRewardService.unlockGrade(
                   connection,
                   characterId,
-                  BattlePassRewardService.DEFAULT_SEASON,
+                  target.seasonId(),
                   BattlePassRewardService.PAID_GRADE,
                   true);
               return null;
