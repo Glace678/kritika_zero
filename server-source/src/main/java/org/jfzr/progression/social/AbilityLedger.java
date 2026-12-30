@@ -19,7 +19,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.regex.Pattern;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
@@ -30,10 +32,18 @@ import org.jfzr.social.community.SocialBody;
 
 public final class AbilityLedger {
   public static final int MAX_EQUIP_SLOTS = 8;
+  public static final int DEFAULT_MAX_ABILITY_LEVEL = 100;
+  public static final String POINTS_POOL_KEY = "ability_points";
+  public static final String POINTS_POOL_VALUE = "POOL";
   public static final int EQUIP_ABILITY_INFO_TYPE_TAG =
       OpcodeHash.hash16("Apple::Protocol::FromServer::ActorSystem::EquipAbilities::EquipAbilityInfo");
+  private static final String EFFECT_POINTS_PREFIX = "ability_points:";
+  private static final String CLAIM_KEY_PREFIX = "ability_point_claim:";
   private static final String EQUIP_SLOT_PREFIX = "ability_equip_slot:";
   private static final String EQUIP_SLOT_LIKE = "ability\\_equip\\_slot:%";
+  private static final int MAX_EFFECT_ID_LENGTH = 64;
+  private static final int MAX_CLAIM_KEY_LENGTH = 128;
+  private static final Pattern EFFECT_ID_PATTERN = Pattern.compile("^[A-Za-z0-9_.-]{1,64}$");
 
   public record EquippedAbility(int slotIndex, String effectId, int level) {}
 
@@ -44,15 +54,42 @@ public final class AbilityLedger {
     SocialBody body = new SocialBody(packet);
     String effectId = body.id();
     body.done();
+    requireValidEffectId(effectId);
     long ownerId = session.accountId();
     require(characterId > 0 && ownerId > 0 && characterId == session.characterId(), "no actor");
     Map<String, Object> receipt = dao.runAtomic(true, connection -> {
+      int maxLevel = resolveMaxAbilityLevel(connection, effectId);
       int remaining = spend(connection, characterId, ownerId, effectId);
-      int level = advance(connection, characterId, "ability:" + effectId, effectId);
-      advance(connection, characterId, "ability_level", effectId);
+      int level = advance(connection, characterId, "ability:" + effectId, effectId, maxLevel);
+      advance(connection, characterId, "ability_level", effectId, Integer.MAX_VALUE);
       return Map.of("EffectId", effectId, "Level", level, "AbilityPoint", remaining);
     });
     reply.putAll(receipt);
+  }
+
+  public static int grantAbilityPoints(
+      Connection conn, int characterId, int delta, int maxPointsCap, String claimKey)
+      throws SQLException {
+    require(conn != null, "missing connection");
+    require(characterId > 0, "invalid character");
+    require(delta > 0, "invalid ability point delta");
+    require(maxPointsCap > 0, "invalid ability points cap");
+    require(claimKey != null && !claimKey.isBlank(), "blank claim key");
+    String normalizedKey = claimKey.trim();
+    require(normalizedKey.length() <= MAX_CLAIM_KEY_LENGTH, "claim key too long");
+
+    long nowMillis = System.currentTimeMillis();
+    if (!recordPointClaim(conn, characterId, normalizedKey, delta, nowMillis)) {
+      return readPoolPoints(conn, characterId);
+    }
+    int currentPool = readPoolPoints(conn, characterId);
+    long totalEarned = (long) currentPool + readTotalAbilityLevels(conn, characterId);
+    long headroom = Math.max(0L, (long) maxPointsCap - totalEarned);
+    int granted = (int) Math.min(delta, headroom);
+    if (granted <= 0) {
+      return currentPool;
+    }
+    return creditPoolPoints(conn, characterId, granted, nowMillis);
   }
 
   public static void equip(
@@ -71,6 +108,40 @@ public final class AbilityLedger {
       return List.of();
     }
     return dao.runAtomic(false, connection -> readEquippedSlots(connection, characterId));
+  }
+
+  public static List<EquippedAbility> loadEquipped(Connection connection, int characterId)
+      throws SQLException {
+    if (connection == null
+        || characterId <= 0
+        || !TradeModels.tableExists(connection, "p12_progression_state")) {
+      return List.of();
+    }
+    return readEquippedSlots(connection, characterId);
+  }
+
+  /**
+   * Projects equipped ability slots into DynamicInfo.EquipAbilities entries matching
+   * RoleDynamicNativeCodec (list&lt;{Key: i32, Value: u32}&gt;).
+   *
+   * <p>Encoding contract: Key = slotIndex (i32, 0..MAX_EQUIP_SLOTS-1), Value = level (u32).
+   * Cross-boundary callers (RoleSaveProjection) should verify client-side unpacking semantics
+   * before wiring.
+   */
+  public static List<Map<String, Object>> toDynamicEquipAbilities(List<EquippedAbility> equipped) {
+    if (equipped == null || equipped.isEmpty()) {
+      return List.of();
+    }
+    List<Map<String, Object>> entries = new ArrayList<>(equipped.size());
+    for (EquippedAbility slot : equipped) {
+      entries.add(Map.of("Key", slot.slotIndex(), "Value", Integer.toUnsignedLong(slot.level())));
+    }
+    return List.copyOf(entries);
+  }
+
+  public static List<Map<String, Object>> loadEquippedDynamicEntries(
+      Connection connection, int characterId) throws SQLException {
+    return toDynamicEquipAbilities(loadEquipped(connection, characterId));
   }
 
   private static TreeMap<Integer, String> parseEquipRequest(Packet packet) {
@@ -237,48 +308,173 @@ public final class AbilityLedger {
 
   private static int spend(Connection connection, int characterId, long accountId, String effectId)
       throws SQLException {
-    String available = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_character'";
-    try (PreparedStatement statement = connection.prepareStatement(available);
-        ResultSet rows = statement.executeQuery()) {
-      require(rows.next(), "missing character directory");
+    verifyCharacterOwner(connection, characterId, accountId);
+    long nowMillis = System.currentTimeMillis();
+    Integer remaining =
+        trySpend(connection, characterId, POINTS_POOL_KEY, POINTS_POOL_VALUE, nowMillis);
+    if (remaining != null) {
+      return remaining;
     }
-    String sql = """
-        UPDATE p12_progression_state SET level_value=level_value-1,updated_at=?
-        WHERE character_id=? AND state_key='ability_points' AND state_value=?
-          AND typeof(level_value)='integer' AND level_value BETWEEN 1 AND 2147483647
-          AND EXISTS(SELECT 1 FROM game_character ch WHERE ch.id=? AND ch.account_id=?)
-        RETURNING level_value
-        """;
+    remaining = trySpend(connection, characterId, EFFECT_POINTS_PREFIX + effectId, null, nowMillis);
+    if (remaining != null) {
+      return remaining;
+    }
+    remaining = trySpend(connection, characterId, POINTS_POOL_KEY, effectId, nowMillis);
+    require(remaining != null, "no points for this owner and effect");
+    return remaining;
+  }
+
+  private static Integer trySpend(
+      Connection connection, int characterId, String stateKey, String stateValue, long nowMillis)
+      throws SQLException {
+    String valueClause = stateValue != null ? " AND state_value=?" : "";
+    String sql = "UPDATE p12_progression_state SET level_value=level_value-1,updated_at=? "
+        + "WHERE character_id=? AND state_key=?" + valueClause
+        + " AND typeof(level_value)='integer' AND level_value BETWEEN 1 AND 2147483647 "
+        + "RETURNING level_value";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setLong(1, System.currentTimeMillis());
+      statement.setLong(1, nowMillis);
       statement.setInt(2, characterId);
-      statement.setString(3, effectId);
-      statement.setInt(4, characterId);
-      statement.setLong(5, accountId);
+      statement.setString(3, stateKey);
+      if (stateValue != null) {
+        statement.setString(4, stateValue);
+      }
       try (ResultSet rows = statement.executeQuery()) {
-        require(rows.next(), "no points for this owner and effect");
-        return rows.getInt(1);
+        return rows.next() ? rows.getInt(1) : null;
       }
     }
   }
 
-  private static int advance(Connection connection, int characterId, String key, String effectId)
+  private static int advance(
+      Connection connection, int characterId, String key, String effectId, int maxLevel)
       throws SQLException {
-    String sql = """
-        INSERT INTO p12_progression_state(character_id,state_key,state_value,level_value,updated_at)
-        VALUES(?,?,?,1,?)
-        ON CONFLICT(character_id,state_key) DO UPDATE SET
-          state_value=excluded.state_value, level_value=level_value+1,updated_at=excluded.updated_at
-        WHERE typeof(level_value)='integer' AND level_value>=0 AND level_value<2147483647
-        RETURNING level_value
-        """;
+    String sql = "INSERT INTO p12_progression_state"
+        + "(character_id,state_key,state_value,level_value,updated_at) VALUES(?,?,?,1,?) "
+        + "ON CONFLICT(character_id,state_key) DO UPDATE SET state_value=excluded.state_value,"
+        + "level_value=level_value+1,updated_at=excluded.updated_at "
+        + "WHERE typeof(level_value)='integer' AND level_value>=0 AND level_value<? "
+        + "RETURNING level_value";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       statement.setString(2, key);
       statement.setString(3, effectId);
       statement.setLong(4, System.currentTimeMillis());
+      statement.setInt(5, maxLevel);
       try (ResultSet rows = statement.executeQuery()) {
-        require(rows.next(), "ability level overflow");
+        require(rows.next(), "ability level cap reached");
+        return rows.getInt(1);
+      }
+    }
+  }
+
+  private static void requireValidEffectId(String effectId) {
+    require(
+        effectId != null
+            && effectId.length() <= MAX_EFFECT_ID_LENGTH
+            && EFFECT_ID_PATTERN.matcher(effectId).matches(),
+        "invalid ability effect id");
+  }
+
+  private static int resolveMaxAbilityLevel(Connection connection, String effectId)
+      throws SQLException {
+    String catalogTable = firstExistingTable(connection, "AbilityInfo", "AbilityEffectInfo");
+    if (catalogTable == null) {
+      return DEFAULT_MAX_ABILITY_LEVEL;
+    }
+    String maxCol = firstExistingColumn(connection, catalogTable, "MaxLevel", "max_level");
+    String selectExpr = maxCol != null ? maxCol : "1";
+    String sql = "SELECT " + selectExpr + " FROM " + catalogTable + " WHERE Id=? LIMIT 1";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setString(1, effectId);
+      try (ResultSet rows = statement.executeQuery()) {
+        require(rows.next(), "unknown ability effect");
+        if (maxCol == null) {
+          return DEFAULT_MAX_ABILITY_LEVEL;
+        }
+        int configured = rows.getInt(1);
+        return configured <= 0
+            ? DEFAULT_MAX_ABILITY_LEVEL
+            : Math.min(configured, DEFAULT_MAX_ABILITY_LEVEL);
+      }
+    }
+  }
+
+  private static String firstExistingTable(Connection connection, String... tables)
+      throws SQLException {
+    for (String table : tables) {
+      if (TradeModels.tableExists(connection, table)
+          && TradeModels.columnExists(connection, table, "Id")) {
+        return table;
+      }
+    }
+    return null;
+  }
+
+  private static String firstExistingColumn(Connection connection, String table, String... cols)
+      throws SQLException {
+    for (String col : cols) {
+      if (TradeModels.columnExists(connection, table, col)) {
+        return col;
+      }
+    }
+    return null;
+  }
+
+  private static boolean recordPointClaim(
+      Connection conn, int characterId, String claimKey, int delta, long nowMillis)
+      throws SQLException {
+    String sql = "INSERT OR IGNORE INTO p12_progression_state"
+        + "(character_id,state_key,state_value,level_value,updated_at) VALUES(?,?,'CLAIMED',?,?)";
+    try (PreparedStatement statement = conn.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, CLAIM_KEY_PREFIX + claimKey);
+      statement.setInt(3, delta);
+      statement.setLong(4, nowMillis);
+      return statement.executeUpdate() == 1;
+    }
+  }
+
+  private static int readPoolPoints(Connection conn, int characterId) throws SQLException {
+    String sql = "SELECT level_value FROM p12_progression_state WHERE character_id=? "
+        + "AND state_key=? AND state_value=? AND typeof(level_value)='integer' AND level_value>0";
+    try (PreparedStatement statement = conn.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, POINTS_POOL_KEY);
+      statement.setString(3, POINTS_POOL_VALUE);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static long readTotalAbilityLevels(Connection conn, int characterId) throws SQLException {
+    String sql = "SELECT COALESCE(SUM(level_value), 0) FROM p12_progression_state "
+        + "WHERE character_id=? AND state_key LIKE 'ability:%' "
+        + "AND typeof(level_value)='integer' AND level_value>0";
+    try (PreparedStatement statement = conn.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static int creditPoolPoints(
+      Connection conn, int characterId, int granted, long nowMillis) throws SQLException {
+    String sql = "INSERT INTO p12_progression_state"
+        + "(character_id,state_key,state_value,level_value,updated_at) VALUES(?,?,?,?,?) "
+        + "ON CONFLICT(character_id,state_key) DO UPDATE SET state_value=excluded.state_value,"
+        + "level_value=CASE WHEN state_value=? THEN level_value+excluded.level_value "
+        + "ELSE excluded.level_value END, updated_at=excluded.updated_at RETURNING level_value";
+    try (PreparedStatement statement = conn.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, POINTS_POOL_KEY);
+      statement.setString(3, POINTS_POOL_VALUE);
+      statement.setInt(4, granted);
+      statement.setLong(5, nowMillis);
+      statement.setString(6, POINTS_POOL_VALUE);
+      try (ResultSet rows = statement.executeQuery()) {
+        require(rows.next(), "ability point credit failed");
         return rows.getInt(1);
       }
     }

@@ -107,7 +107,14 @@ public final class Phase18EndgameParity {
     first.buy(item.id(), 1, new UUID(0, 11));
     long gold = get(db, "SELECT gold FROM game_character WHERE id=101");
     require(item.price() > 0 && gold == 1015 - item.price());
-    require(first.count(item.item()) == 1 && first.market().getFirst().remaining() == 11);
+    require(
+        get(
+                db,
+                "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                    + " WHERE character_id=101 AND item_id='Material_P18_Domain'")
+            == 1
+            && first.count(item.item()) == 0
+            && first.market().getFirst().remaining() == 11);
     require(get(db, "SELECT count(*) FROM p9_orders") == 1);
     System.out.println("market\t" + item.price() + "\t" + gold + "\t11\t1");
   }

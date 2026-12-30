@@ -13,9 +13,12 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Clock;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.RewardInventory;
 
 /**
  * Local-only fallback for actions whose nested packet layout has not been established. Stop server
@@ -25,6 +28,7 @@ public final class Phase9Offline {
   public static final long MAX_OFFLINE_SECONDS = 24L * 3600L;
   public static final long SECONDS_PER_REWARD_UNIT = 60L;
   public static final long GOLD_PER_MINUTE = 10L;
+  private static final int REDEEM_BATCH_LIMIT = 12;
 
   public record SettlementResult(
       long rawElapsedSeconds,
@@ -32,6 +36,21 @@ public final class Phase9Offline {
       long goldGranted,
       long settledAtEpochSec,
       boolean clockRollbackDetected) {}
+
+  public record SessionActiveSummary(
+      SettlementResult settlement,
+      boolean initializedWatermark,
+      int redeemedGoodsCount,
+      int readyExpeditionCount,
+      int matureGardenCount) {}
+
+  private record GoodsEntry(String item, int count) {}
+
+  private enum RedeemOutcome {
+    OK,
+    FULL,
+    SKIP
+  }
 
   private Phase9Offline() {}
 
@@ -72,40 +91,81 @@ public final class Phase9Offline {
       throw new IllegalArgumentException("Invalid offline settlement request");
     }
     return game.write(
-        conn -> {
-          ensureOfflineSchema(conn);
-          long now = game.now();
-          long[] marks = loadWatermarks(conn, game.who);
-          long lastSettleAt = marks[0];
-          long highWater = marks[1];
-          long rewardBase = Math.max(lastLogoutEpochSec, lastSettleAt);
-          if (now < highWater || now < rewardBase) {
-            return new SettlementResult(0L, 0L, 0L, Math.max(highWater, rewardBase), true);
-          }
-          long rawElapsed = now - rewardBase;
-          long effectiveSeconds =
-              effectiveOfflineSeconds(lastLogoutEpochSec, lastSettleAt, now, MAX_OFFLINE_SECONDS);
-          long rewardUnits = effectiveSeconds / SECONDS_PER_REWARD_UNIT;
-          long gold = Math.multiplyExact(rewardUnits, GOLD_PER_MINUTE);
-          long nextHighWater = Math.max(highWater, now);
-          if (rewardUnits == 0L) {
-            upsertSettlement(conn, game.who, lastSettleAt, nextHighWater, 0L);
-            return new SettlementResult(rawElapsed, 0L, 0L, rewardBase, false);
-          }
-          long claimedSeconds = Math.multiplyExact(rewardUnits, SECONDS_PER_REWARD_UNIT);
-          long nextSettleAt;
-          if (rawElapsed >= MAX_OFFLINE_SECONDS) {
-            nextSettleAt = now;
-          } else {
-            nextSettleAt = rewardBase + claimedSeconds;
-          }
-          upsertSettlement(conn, game.who, nextSettleAt, nextHighWater, claimedSeconds);
-          game.gold(conn, gold);
-          return new SettlementResult(rawElapsed, claimedSeconds, gold, nextSettleAt, false);
-        });
+        conn -> settleOfflineOnConnection(conn, game.who, lastLogoutEpochSec, game.now()));
   }
 
-  private static void ensureOfflineSchema(Connection conn) throws SQLException {
+  public static SessionActiveSummary touchAndSettleOnSessionActive(Phase9Endgame game)
+      throws Exception {
+    if (game == null) {
+      throw new IllegalArgumentException("Invalid session settlement request");
+    }
+    return game.write(conn -> touchAndSettleOnSessionActive(conn, game.who, game.now()));
+  }
+
+  public static SessionActiveSummary touchAndSettleOnSessionActive(
+      Connection connection, long owner, long nowEpochSec) throws Exception {
+    if (connection == null || owner <= 0 || nowEpochSec <= 0) {
+      throw new IllegalArgumentException("Invalid session settlement request");
+    }
+    ensureOfflineSchema(connection);
+    long[] marks = loadWatermarks(connection, owner);
+    long baseline = marks[0] > 0L ? marks[0] : marks[1];
+    SettlementResult settlement;
+    boolean initialized = false;
+    if (baseline <= 0L) {
+      upsertSettlement(connection, owner, nowEpochSec, nowEpochSec, 0L);
+      settlement = new SettlementResult(0L, 0L, 0L, nowEpochSec, false);
+      initialized = true;
+    } else {
+      settlement = settleOfflineOnConnection(connection, owner, baseline, nowEpochSec);
+    }
+    int redeemed = redeemLegacyGoods(connection, owner);
+    int readyExpeditions = countReady(connection, "p9_explore", owner, nowEpochSec);
+    int matureGardens = countReady(connection, "p9_garden", owner, nowEpochSec);
+    return new SessionActiveSummary(
+        settlement, initialized, redeemed, readyExpeditions, matureGardens);
+  }
+
+  private static SettlementResult settleOfflineOnConnection(
+      Connection conn, long owner, long lastLogoutEpochSec, long now) throws SQLException {
+    ensureOfflineSchema(conn);
+    long[] marks = loadWatermarks(conn, owner);
+    long lastSettleAt = marks[0];
+    long highWater = marks[1];
+    long rewardBase = Math.max(lastLogoutEpochSec, lastSettleAt);
+    if (now < highWater || now < rewardBase) {
+      return new SettlementResult(0L, 0L, 0L, Math.max(highWater, rewardBase), true);
+    }
+    long rawElapsed = now - rewardBase;
+    long effectiveSeconds =
+        effectiveOfflineSeconds(lastLogoutEpochSec, lastSettleAt, now, MAX_OFFLINE_SECONDS);
+    long rewardUnits = effectiveSeconds / SECONDS_PER_REWARD_UNIT;
+    long gold = Math.multiplyExact(rewardUnits, GOLD_PER_MINUTE);
+    long nextHighWater = Math.max(highWater, now);
+    if (rewardUnits == 0L) {
+      upsertSettlement(conn, owner, lastSettleAt, nextHighWater, 0L);
+      return new SettlementResult(rawElapsed, 0L, 0L, rewardBase, false);
+    }
+    long claimedSeconds = Math.multiplyExact(rewardUnits, SECONDS_PER_REWARD_UNIT);
+    long nextSettleAt =
+        rawElapsed >= MAX_OFFLINE_SECONDS ? now : rewardBase + claimedSeconds;
+    upsertSettlement(conn, owner, nextSettleAt, nextHighWater, claimedSeconds);
+    creditGold(conn, owner, gold);
+    return new SettlementResult(rawElapsed, claimedSeconds, gold, nextSettleAt, false);
+  }
+
+  private static void creditGold(Connection conn, long owner, long delta) throws SQLException {
+    int updated =
+        Phase9Endgame.exec(
+            conn,
+            "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+? BETWEEN 0 AND 2147483647",
+            delta,
+            owner,
+            delta);
+    Phase9Endgame.require(updated == 1);
+  }
+
+  public static void ensureOfflineSchema(Connection conn) throws SQLException {
     try (Statement st = conn.createStatement()) {
       st.execute(
           """
@@ -118,6 +178,117 @@ public final class Phase9Offline {
           )
           """);
     }
+  }
+
+  private static int redeemLegacyGoods(Connection conn, long owner) throws Exception {
+    if (!tableExists(conn, "p9_goods")
+        || !tableExists(conn, "ItemInfo")
+        || !tableExists(conn, "inventory_tab_map")
+        || !tableExists(conn, "character_inventory")
+        || !tableExists(conn, "character_inventory_expansion")) {
+      return 0;
+    }
+    List<GoodsEntry> entries = loadRedeemableGoods(conn, owner);
+    int totalRedeemed = 0;
+    for (GoodsEntry entry : entries) {
+      totalRedeemed += redeemItemWithFallback(conn, owner, entry.item(), entry.count());
+    }
+    return totalRedeemed;
+  }
+
+  private static List<GoodsEntry> loadRedeemableGoods(Connection conn, long owner)
+      throws SQLException {
+    List<GoodsEntry> entries = new ArrayList<>();
+    String sql = "SELECT item, n FROM p9_goods WHERE owner=? AND n>0 ORDER BY item";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          String item = rs.getString(1);
+          int count = rs.getInt(2);
+          if (item != null && !item.isBlank() && !item.startsWith("P9_") && count > 0) {
+            entries.add(new GoodsEntry(item, count));
+          }
+        }
+      }
+    }
+    return entries;
+  }
+
+  private static int redeemItemWithFallback(
+      Connection conn, long owner, String item, int totalCount) throws Exception {
+    int remaining = totalCount;
+    int redeemed = 0;
+    int maxBatch = REDEEM_BATCH_LIMIT;
+    while (remaining > 0) {
+      int batch = Math.min(remaining, maxBatch);
+      RedeemOutcome outcome = redeemSingleBatch(conn, owner, item, batch);
+      if (outcome == RedeemOutcome.OK) {
+        redeemed += batch;
+        remaining -= batch;
+      } else if (outcome == RedeemOutcome.FULL && batch > 1) {
+        maxBatch = 1;
+      } else {
+        break;
+      }
+    }
+    return redeemed;
+  }
+
+  private static RedeemOutcome redeemSingleBatch(
+      Connection conn, long owner, String item, int batch) throws Exception {
+    execSavepoint(conn, "SAVEPOINT p9_auto_redeem");
+    try {
+      int updated =
+          Phase9Endgame.exec(
+              conn,
+              "UPDATE p9_goods SET n=n-? WHERE owner=? AND item=? AND n>=?",
+              batch,
+              owner,
+              item,
+              batch);
+      Phase9Endgame.require(updated == 1);
+      RewardInventory.give(conn, owner, item, batch);
+      execSavepoint(conn, "RELEASE SAVEPOINT p9_auto_redeem");
+      return RedeemOutcome.OK;
+    } catch (RewardInventory.Full full) {
+      rollbackSavepoint(conn);
+      return RedeemOutcome.FULL;
+    } catch (IllegalArgumentException invalidItem) {
+      rollbackSavepoint(conn);
+      return RedeemOutcome.SKIP;
+    } catch (Exception ex) {
+      rollbackSavepoint(conn);
+      throw ex;
+    }
+  }
+
+  private static void execSavepoint(Connection conn, String sql) throws SQLException {
+    try (Statement st = conn.createStatement()) {
+      st.execute(sql);
+    }
+  }
+
+  private static void rollbackSavepoint(Connection conn) throws SQLException {
+    execSavepoint(conn, "ROLLBACK TO SAVEPOINT p9_auto_redeem");
+    execSavepoint(conn, "RELEASE SAVEPOINT p9_auto_redeem");
+  }
+
+  private static int countReady(Connection conn, String tableName, long owner, long nowEpochSec)
+      throws SQLException {
+    if (!tableExists(conn, tableName)) {
+      return 0;
+    }
+    String sql = "SELECT COUNT(*) FROM " + tableName + " WHERE owner=? AND ready<=?";
+    return (int) Phase9Endgame.one(conn, sql, owner, nowEpochSec);
+  }
+
+  private static boolean tableExists(Connection conn, String tableName) throws SQLException {
+    return Phase9Endgame.one(
+            conn,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
+            tableName)
+        > 0L;
   }
 
   private static long[] loadWatermarks(Connection conn, long owner) throws SQLException {

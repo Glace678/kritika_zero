@@ -7,6 +7,8 @@
 package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 import org.jfzr.data.dao.InventoryCapacityDao;
@@ -58,42 +60,31 @@ final class FeatureShopPurchases {
     this.clockMs = clockMs;
   }
 
-  private void onSoloPurchase(
-      Session clientSession, long accountId, long characterId, byte[] currentBody) {
-    try {
-      var rd = new org.jfzr.protocol.PacketReader(currentBody);
-      long oid = rd.u32();
-      String target = org.jfzr.protocol.QuestCodec.readString(rd);
-      int type = (int) rd.u32();
-      long coupon = rd.u64();
-      long desired = rd.u32();
-      var product = this.db.productByOid(oid);
-      var role = this.ctx.characters().findById(characterId);
-      int effectivePrice =
-          product == null
-              ? 0
-              : CashShopCatalogPolicy.effectivePrice(product.price(), product.discountPrice());
-      if ((rd.remaining() != 0 && rd.remaining() != 3)
-          || product == null
-          || role == null
-          || !target.isEmpty() && !target.equals(role.name())
-          || coupon != 0
-          || type != product.productType()
-          || effectivePrice < 1
-          || desired != effectivePrice) {
-        this.sendPurchaseResult(clientSession, 1, type, false);
-        return;
-      }
-      var result = this.service.purchase(accountId, characterId, product.productId());
-      this.sendPurchaseResult(clientSession, result.ok() ? 0 : 1, type, false);
-      if (result.ok()) {
-        catalog.onRequestCashInfo(clientSession);
-      }
-      return;
-    } catch (IndexOutOfBoundsException | IllegalArgumentException ex) {
-      this.sendPurchaseResult(clientSession, 1, 0, false);
-      return;
-    }
+  private record ValidatedPurchase(FeatureDb.Product product, int type, boolean ok) {}
+
+  private ValidatedPurchase parseAndValidatePurchase(long characterId, byte[] currentBody) {
+    var rd = new org.jfzr.protocol.PacketReader(currentBody);
+    long oid = rd.u32();
+    String target = org.jfzr.protocol.QuestCodec.readString(rd);
+    int type = (int) rd.u32();
+    long coupon = rd.u64();
+    long desired = rd.u32();
+    var product = this.db.productByOid(oid);
+    var role = this.ctx.characters().findById(characterId);
+    int effectivePrice =
+        product == null
+            ? 0
+            : CashShopCatalogPolicy.effectivePrice(product.price(), product.discountPrice());
+    boolean valid =
+        (rd.remaining() == 0 || rd.remaining() == 3)
+            && product != null
+            && role != null
+            && (target.isEmpty() || target.equals(role.name()))
+            && coupon == 0
+            && type == product.productType()
+            && effectivePrice >= 1
+            && desired == effectivePrice;
+    return new ValidatedPurchase(product, type, valid);
   }
 
   void onPurchase(Session clientSession, Packet packet) {
@@ -107,42 +98,35 @@ final class FeatureShopPurchases {
           Hex.toHex(currentBody, 0, Math.min(packet.bodyLength(), 128)),
           printable(currentBody)
         });
-    if (this.db.soloEnabled()) {
-      this.onSoloPurchase(clientSession, accountId, characterId, currentBody);
-      return;
-    }
-    FeatureDb.Product currentProduct = null;
-    if (currentBody.length >= 4) {
-      long identifier =
-          (long) currentBody[0] & 255L
-              | ((long) currentBody[1] & 255L) << 8
-              | ((long) currentBody[2] & 255L) << 16
-              | ((long) currentBody[3] & 255L) << 24;
-      currentProduct = this.db.productByOid(identifier);
-      log.info(
-          "[shop] 0xC30D OidProduct={} \u21d2 \u5546\u54c1={}",
-          identifier,
-          currentProduct == null ? "(\u672a\u547d\u4e2d)" : currentProduct.productId());
-    }
-
-    if (currentProduct == null) {
-      log.warn(
-          "[shop] 0xC30D"
-              + " \u672a\u547d\u4e2d\u6709\u6548\u5546\u54c1 oid\uff08{}B\uff09",
-          packet.bodyLength());
+    ValidatedPurchase validated;
+    try {
+      validated = this.parseAndValidatePurchase(characterId, currentBody);
+    } catch (IndexOutOfBoundsException | IllegalArgumentException ex) {
+      log.warn("[shop] 0xC30D \u5305\u4f53\u89e3\u6790\u5931\u8d25: {}", ex.getMessage());
       this.sendPurchaseResult(clientSession, 1, 0, false);
       return;
     }
-    String text = currentProduct.productId();
+    if (!validated.ok()) {
+      log.warn(
+          "[shop] 0xC30D \u6821\u9a8c\u5931\u8d25\uff08{}B type={}\uff09",
+          packet.bodyLength(),
+          validated.type());
+      this.sendPurchaseResult(clientSession, 1, validated.type(), false);
+      return;
+    }
+    String text = validated.product().productId();
     FeatureService.Result currentResult = this.service.purchase(accountId, characterId, text);
     log.info(
         "[shop] 0xC30D \u8d2d\u4e70 product={} \u21d2 {} {}\uff08\u4f59\u989d {}\uff09",
         new Object[] {
           text, currentResult.ok(), currentResult.message(), currentResult.cashAfter()
         });
-    this.sendPurchaseResult(clientSession, currentResult.ok() ? 0 : 1, 0, false);
-    if (currentResult.ok()) {
-      catalog.onRequestCashInfo(clientSession);
+    this.sendPurchaseResult(clientSession, currentResult.ok() ? 0 : 1, validated.type(), false);
+    if (!currentResult.ok()) {
+      return;
+    }
+    catalog.onRequestCashInfo(clientSession);
+    if (!this.db.soloEnabled()) {
       FeatureDb.Product localProduct = this.db.product(text);
       if (localProduct != null && "MEMBERSHIP".equalsIgnoreCase(localProduct.category())) {
         handler.pushMembership(clientSession);
@@ -180,50 +164,115 @@ final class FeatureShopPurchases {
   }
 
   void onExpandInventory(Session clientSession, Packet packet) {
-    if (clientSession.characterId() > 0 && packet.bodyLength() == 3) {
-      InventoryCapacityDao.Purchase currentPurchase;
-      String requestKey = resolveExpandRequestKey(clientSession, packet.body());
-      try {
-        currentPurchase =
-            new InventoryCapacityDao(this.ctx.database())
-                .purchase(
-                    (long) clientSession.characterId(),
-                    handler.resolveAccountId(clientSession),
-                    requestKey);
-      } catch (RuntimeException runtimeException) {
-        log.warn(
-            "[inventory-expand] purchase failed char={}: {}",
-            clientSession.characterId(),
-            runtimeException.getMessage());
+    if (clientSession.characterId() <= 0 || packet.bodyLength() != 3) {
+      this.sendPurchaseResult(clientSession, 9, 0, false);
+      return;
+    }
+    long characterId = clientSession.characterId();
+    long accountId = handler.resolveAccountId(clientSession);
+    String requestKey = resolveExpandRequestKey(clientSession, packet.body());
+    InventoryCapacityDao.Purchase currentPurchase;
+    try {
+      if (!isExpandVipAllowed(characterId, accountId, requestKey)) {
+        log.info(
+            "[inventory-expand] vip guard rejected char={} account={}",
+            characterId,
+            accountId);
         this.sendPurchaseResult(clientSession, 9, 0, false);
         return;
       }
-
-      String currentCode = currentPurchase.code();
-
-      byte flag =
-          switch (currentCode) {
-            case "OK" -> 0;
-            case "MAXIMUM" -> 5;
-            case "NO_CASH" -> 7;
-            default -> 9;
-          };
-      if (currentPurchase.ok()) {
-        InventoryCapacitySync.publish(this.ctx, clientSession);
-        catalog.onRequestCashInfo(clientSession);
-      }
-
-      this.sendPurchaseResult(clientSession, flag, currentPurchase.productType(), false);
-      log.info(
-          "[inventory-expand] char={} code={} slots={} cash={}",
-          new Object[] {
-            clientSession.characterId(),
-            currentPurchase.code(),
-            currentPurchase.state().slots(),
-            currentPurchase.cash()
-          });
-    } else {
+      currentPurchase =
+          new InventoryCapacityDao(this.ctx.database())
+              .purchase(characterId, accountId, requestKey);
+    } catch (RuntimeException runtimeException) {
+      log.warn(
+          "[inventory-expand] purchase failed char={}: {}",
+          characterId,
+          runtimeException.getMessage());
       this.sendPurchaseResult(clientSession, 9, 0, false);
+      return;
+    }
+
+    String currentCode = currentPurchase.code();
+    byte flag =
+        switch (currentCode) {
+          case "OK" -> 0;
+          case "MAXIMUM" -> 5;
+          case "NO_CASH" -> 7;
+          default -> 9;
+        };
+    if (currentPurchase.ok()) {
+      InventoryCapacitySync.publish(this.ctx, clientSession);
+      catalog.onRequestCashInfo(clientSession);
+    }
+
+    this.sendPurchaseResult(clientSession, flag, currentPurchase.productType(), false);
+    log.info(
+        "[inventory-expand] char={} code={} slots={} cash={}",
+        new Object[] {
+          characterId,
+          currentPurchase.code(),
+          currentPurchase.state().slots(),
+          currentPurchase.cash()
+        });
+  }
+
+  private boolean isExpandVipAllowed(long characterId, long accountId, String requestKey) {
+    try (Connection connection = this.ctx.database().open()) {
+      if (hasRecordedExpandRequest(connection, characterId, requestKey)) {
+        return true;
+      }
+      if (!hasDirectProductColumn(connection, "is_buyable_vip")) {
+        return true;
+      }
+      InventoryCapacityDao.State state = InventoryCapacityDao.state(connection, characterId);
+      if (nextExpandBuyableVip(connection, state.wireLevel()) == 0) {
+        return true;
+      }
+      return CashShopCatalogPolicy.hasActiveVip(connection, accountId, DailyGrants.now());
+    } catch (Exception failure) {
+      throw new IllegalStateException("Inventory expansion VIP pre-check failed", failure);
+    }
+  }
+
+  private static boolean hasRecordedExpandRequest(
+      Connection connection, long characterId, String requestKey) throws SQLException {
+    String sql =
+        "SELECT 1 FROM inventory_expansion_request WHERE character_id=? AND request_key=?";
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, characterId);
+      statement.setString(2, requestKey);
+      try (var rows = statement.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static boolean hasDirectProductColumn(Connection connection, String columnName)
+      throws SQLException {
+    try (var statement = connection.prepareStatement("PRAGMA table_info(direct_purchase_product)");
+        var rows = statement.executeQuery()) {
+      while (rows.next()) {
+        if (columnName.equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private static int nextExpandBuyableVip(Connection connection, int wireLevel)
+      throws SQLException {
+    String sql =
+        "SELECT COALESCE(p.is_buyable_vip, 0)"
+            + " FROM inventory_expansion_product e"
+            + " LEFT JOIN direct_purchase_product p ON p.oid_product = e.oid_product"
+            + " WHERE e.expand_level > ? ORDER BY e.expand_level LIMIT 1";
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, wireLevel);
+      try (var rows = statement.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
+      }
     }
   }
 
@@ -296,6 +345,7 @@ final class FeatureShopPurchases {
     byte[] currentBody = packet.body();
     if (currentBody.length < 1) {
       log.warn("[shop] 0x16C3 \u4f1a\u5458\u8d2d\u4e70\u5305\u4f53\u4e3a\u7a7a\uff0c\u5df2\u62d2\u7edd");
+      this.sendPurchaseResult(clientSession, 1, 0, false);
       return;
     }
     int number = (currentBody[0] & 255) - 87;
@@ -306,6 +356,7 @@ final class FeatureShopPurchases {
           "[shop] 0x16C3 \u975e\u6cd5\u4f1a\u5458\u6863\u4f4d\u5b57\u8282 raw={} body={}\uff0c\u5df2\u62d2\u7edd",
           currentBody[0] & 255,
           Hex.toHex(currentBody, 0, Math.min(currentBody.length, 32)));
+      this.sendPurchaseResult(clientSession, 1, 0, false);
       return;
     }
 
@@ -328,6 +379,8 @@ final class FeatureShopPurchases {
       } else {
         handler.pushMembershipAccount(clientSession);
       }
+    } else {
+      this.sendPurchaseResult(clientSession, 1, 0, false);
     }
   }
 }
