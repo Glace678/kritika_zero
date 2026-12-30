@@ -6,7 +6,12 @@
 
 package org.jfzr.protocol;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 final class StageSettlementState {
+  private static final Logger log = LoggerFactory.getLogger(StageSettlementState.class);
+
   record Snapshot(int bossSerial, boolean bossDead, boolean done, boolean pending, long epoch) {
     boolean limitsCombat() {
       return bossDead || done || pending;
@@ -31,7 +36,17 @@ final class StageSettlementState {
   void boss(int serial) {
     requireWriter();
     var before = latest;
-    latest = new Snapshot(serial, before.bossDead(), before.done(), before.pending(), before.epoch());
+    if (serial == 0 || serial == before.bossSerial()) {
+      return;
+    }
+    if (before.bossSerial() != 0 && !before.bossDead()) {
+      log.warn(
+          "[combat] 拒绝覆盖存活 BOSS serial={}，忽略新注册 serial={}",
+          before.bossSerial(),
+          serial);
+      return;
+    }
+    latest = new Snapshot(serial, false, before.done(), before.pending(), before.epoch());
   }
 
   boolean markDead(int serial) {
