@@ -10,6 +10,8 @@ import io.netty.channel.socket.nio.NioSocketChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
@@ -101,6 +103,7 @@ public final class P12AllWavesRegression {
         Session actor = makeSession(7001, 42001, "AetherTester");
         actor.accountId(42014002L);
         verifyFriendIdentities(directory, actor);
+        verifySocialMemoSanitization(directory, actor);
         verifyFriendInviteResponseGuards(directory, actor);
         verifyMentorSecurity(directory, actor);
         verifyBlocklistEnforcement(directory, actor);
@@ -257,6 +260,110 @@ public final class P12AllWavesRegression {
   private static boolean replySucceeded(Map<String, Object> decoded) {
     Object value = decoded.get("Result");
     return value instanceof Boolean flag ? flag : ((Number) value).intValue() == 0;
+  }
+
+  private static String queryFriendMemo(
+      Database database, int characterId, String targetName, String relationType) throws Exception {
+    try (Connection conn = database.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT memo FROM p12_friend_relation "
+                    + "WHERE character_id=? AND target_name=? AND relation_type=?")) {
+      ps.setInt(1, characterId);
+      ps.setString(2, targetName);
+      ps.setString(3, relationType);
+      try (ResultSet rs = ps.executeQuery()) {
+        check(rs.next(), "missing friend relation row for memo check: " + relationType);
+        return rs.getString(1);
+      }
+    }
+  }
+
+  private static byte[] buildMemoRequest(int opcode, String target, String memo) {
+    PacketWriter writer = new PacketWriter().bytes(RoleListBuilder.wstr(target));
+    if (opcode == P12SocialService.OP_CHANGE_BLOCKING) {
+      writer.bytes(RoleListBuilder.wstr("Memo"));
+    }
+    return writer.bytes(RoleListBuilder.wstr(memo)).toByteArray();
+  }
+
+  private static void verifyMemoRoute(
+      Database database,
+      Session actor,
+      int opcode,
+      String target,
+      String relationType)
+      throws Exception {
+    int charId = actor.characterId();
+    Map<String, Object> normal =
+        dispatchAndDecode(database, actor, opcode, buildMemoRequest(opcode, target, "好友备注 Hello 🌙"));
+    check(replySucceeded(normal), relationType + " normal memo accepted");
+    check("好友备注 Hello 🌙".equals(normal.get("Memo")), relationType + " normal S2C memo");
+    check(
+        "好友备注 Hello 🌙".equals(queryFriendMemo(database, charId, target, relationType)),
+        relationType + " normal DB memo");
+
+    String rawMarkup = "<font color='#ff0000'>hi & ok</font>";
+    String escapedMarkup = "&lt;font color='#ff0000'&gt;hi &amp; ok&lt;/font&gt;";
+    Map<String, Object> markup =
+        dispatchAndDecode(database, actor, opcode, buildMemoRequest(opcode, target, rawMarkup));
+    check(replySucceeded(markup), relationType + " markup memo accepted and escaped");
+    check(escapedMarkup.equals(markup.get("Memo")), relationType + " escaped S2C memo");
+    check(
+        escapedMarkup.equals(queryFriendMemo(database, charId, target, relationType)),
+        relationType + " escaped DB memo");
+
+    String emoji120 = "🌙".repeat(120);
+    Map<String, Object> maxEmoji =
+        dispatchAndDecode(database, actor, opcode, buildMemoRequest(opcode, target, emoji120));
+    check(replySucceeded(maxEmoji), relationType + " 120-emoji memo accepted");
+    check(
+        emoji120.equals(queryFriendMemo(database, charId, target, relationType)),
+        relationType + " 120-emoji DB memo");
+
+    String amp120 = "&".repeat(120);
+    String escapedAmp120 = "&amp;".repeat(120);
+    Map<String, Object> maxEscaped =
+        dispatchAndDecode(database, actor, opcode, buildMemoRequest(opcode, target, amp120));
+    check(replySucceeded(maxEscaped), relationType + " 120-amp memo accepted");
+    check(
+        escapedAmp120.equals(maxEscaped.get("Memo"))
+            && escapedAmp120.equals(queryFriendMemo(database, charId, target, relationType)),
+        relationType + " 120-amp escaped memo");
+
+    for (String bad :
+        List.of(
+            "A".repeat(10_000),
+            "a".repeat(121),
+            "🌙".repeat(121),
+            "hi\u202Eok",
+            "hi\nok",
+            "hi\tok",
+            "hi\u0007ok",
+            "hi\u2028ok",
+            "hi\u2029ok")) {
+      Map<String, Object> rejected =
+          dispatchAndDecode(database, actor, opcode, buildMemoRequest(opcode, target, bad));
+      check(!replySucceeded(rejected), relationType + " invalid memo rejected");
+      check(
+          escapedAmp120.equals(queryFriendMemo(database, charId, target, relationType)),
+          relationType + " rejected memo preserved DB value");
+    }
+
+    Map<String, Object> cleared =
+        dispatchAndDecode(database, actor, opcode, buildMemoRequest(opcode, target, ""));
+    check(replySucceeded(cleared), relationType + " empty memo clears memo");
+    check("".equals(cleared.get("Memo")), relationType + " cleared S2C memo");
+    check(
+        "".equals(queryFriendMemo(database, charId, target, relationType)),
+        relationType + " cleared DB memo");
+  }
+
+  private static void verifySocialMemoSanitization(Database database, Session actor)
+      throws Exception {
+    verifyMemoRoute(database, actor, P12SocialService.OP_CHANGE_MEMO, "AetherAlly", "FRIEND");
+    verifyMemoRoute(database, actor, P12FriendMentorService.OP_UPDATE_BEST_MEMO, "BestPal", "BEST_FRIEND");
+    verifyMemoRoute(database, actor, P12SocialService.OP_CHANGE_BLOCKING, "Spammer", "BLOCKED");
   }
 
   private static void verifyFriendInviteResponseGuards(Database database, Session clientSession) {

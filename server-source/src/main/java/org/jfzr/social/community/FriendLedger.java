@@ -354,6 +354,7 @@ public final class FriendLedger {
   }
 
   long memo(String name, String kind, String value) throws SQLException {
+    SocialBody.validateStoredMemo(value);
     long now = System.currentTimeMillis();
     if (BEST.equals(kind)) {
       ensureBestFriendSchema();
