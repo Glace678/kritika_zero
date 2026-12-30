@@ -7,7 +7,10 @@ package org.jfzr.combat;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -29,6 +32,9 @@ public final class SkillBlessings {
                 AND MAX(COALESCE(s.Practice_Enable,'false'))='false')
       """;
 
+  private static final ConcurrentHashMap<Integer, Set<SkillBlessings>> ACTIVE =
+      new ConcurrentHashMap<>();
+
   private final StageCombatState room;
   private final Session actor;
   private final int owner;
@@ -39,9 +45,10 @@ public final class SkillBlessings {
   private Effect current;
   private ScheduledFuture<?> timer;
   private boolean applied;
+  private volatile boolean invalidated;
 
   private record Effect(int serial, long start, long end, Map<String, Double> changes,
-      SkillBuffBadge badge, Consumer<Packet> send) {}
+      SkillBuffBadge badge, Consumer<Packet> send, Database db, SkillBlessingBook.Row rule) {}
 
   public SkillBlessings(StageCombatState room, Session actor) {
     this.room = room;
@@ -71,8 +78,71 @@ public final class SkillBlessings {
       return;
     }
     var badge = SkillBuffBadge.issue(key, serial, run, entry.rule());
-    current = new Effect(serial, start, end, entry.changes(), badge, send);
+    invalidated = false;
+    current = new Effect(serial, start, end, entry.changes(), badge, send, db, entry.rule());
+    register();
     schedule(current, start);
+  }
+
+  public static void clearForCharacter(int characterId) {
+    if (characterId <= 0) {
+      return;
+    }
+    Set<SkillBlessings> active = ACTIVE.get(characterId);
+    if (active == null || active.isEmpty()) {
+      return;
+    }
+    for (SkillBlessings blessing : List.copyOf(active)) {
+      blessing.invalidateAndClear();
+    }
+  }
+
+  static int activeCount(int characterId) {
+    Set<SkillBlessings> active = ACTIVE.get(characterId);
+    return active == null ? 0 : active.size();
+  }
+
+  private void register() {
+    if (owner <= 0) {
+      return;
+    }
+    ACTIVE.compute(owner, (id, existing) -> {
+      Set<SkillBlessings> set = existing != null ? existing : ConcurrentHashMap.newKeySet();
+      set.add(this);
+      return set;
+    });
+  }
+
+  private void unregister() {
+    if (owner <= 0) {
+      return;
+    }
+    ACTIVE.computeIfPresent(owner, (id, existing) -> {
+      existing.remove(this);
+      return existing.isEmpty() ? null : existing;
+    });
+  }
+
+  private void invalidateAndClear() {
+    invalidated = true;
+    var channel = actor.channel();
+    if (channel == null || channel.eventLoop().inEventLoop()) {
+      synchronized (room) {
+        clear();
+      }
+      return;
+    }
+    try {
+      channel.eventLoop().execute(() -> {
+        synchronized (room) {
+          clear();
+        }
+      });
+    } catch (java.util.concurrent.RejectedExecutionException closing) {
+      synchronized (room) {
+        clear();
+      }
+    }
   }
 
   private boolean permitted(Database db, SkillBlessingBook.Row rule) {
@@ -148,12 +218,16 @@ public final class SkillBlessings {
         return;
       }
       long now = System.nanoTime();
-      if (!bound(expected.serial()) || !living() || now - expected.end() >= 0) {
+      if (invalidated || !bound(expected.serial()) || !living() || now - expected.end() >= 0) {
         clear();
         return;
       }
       if (now - expected.start() < 0) {
         schedule(expected, expected.start());
+        return;
+      }
+      if (!applied && !permitted(expected.db(), expected.rule())) {
+        clear();
         return;
       }
       schedule(expected, expected.end());
@@ -173,11 +247,13 @@ public final class SkillBlessings {
     boolean notify = applied;
     current = null;
     applied = false;
+    invalidated = false;
+    unregister();
     if (timer != null) {
       timer.cancel(false);
       timer = null;
     }
-    if (notify && bound(prior.serial())) {
+    if (notify && prior != null && bound(prior.serial())) {
       prior.send().accept(prior.badge().detach());
       publish(prior, System.nanoTime());
     }
@@ -194,11 +270,13 @@ public final class SkillBlessings {
 
   public Map<String, Double> panel(Session player, long now) {
     var base = player.actorStatusValues();
-    if (player != actor || !applied || !bound(current.serial()) || !living() || now - current.end() >= 0) {
+    var effect = current;
+    if (player != actor || effect == null || invalidated || !applied
+        || !bound(effect.serial()) || !living() || now - effect.end() >= 0) {
       return base;
     }
     var result = new HashMap<>(base);
-    for (var delta : current.changes().entrySet()) {
+    for (var delta : effect.changes().entrySet()) {
       double value = base.getOrDefault(delta.getKey(), 0d) + delta.getValue();
       if (!Double.isFinite(value)) {
         return base;

@@ -108,9 +108,32 @@ public final class SkillRefundLedgerRegression {
     }
   }
 
+  private static void rejectedState(Connection db, Session role, boolean village, double hp)
+      throws Exception {
+    boolean prevVillage = role.villageEntry();
+    double prevHp = role.combatPlayerHp();
+    role.villageEntry(village);
+    role.combatPlayerHp(hp);
+    boolean rejected = false;
+    try {
+      SkillResetSync.applyIfReset(db, role, SLOT);
+    } catch (IllegalArgumentException expected) {
+      rejected = true;
+    } finally {
+      role.villageEntry(prevVillage);
+      role.combatPlayerHp(prevHp);
+    }
+    require(rejected, "reset must be rejected for village=" + village + " hp=" + hp);
+    unchanged(db);
+  }
+
   private static void run(Connection db, Session role) throws Exception {
     require(SkillResetSync.applyIfReset(db, role, new ConsumableUseCodec.Request(1, 6)) == null,
         "an unrelated slot was claimed");
+    rejectedState(db, role, false, 100);
+    rejectedState(db, role, true, 0);
+    rejectedState(db, role, true, -5);
+    rejectedState(db, role, true, Double.NaN);
     broken(db, role, "BEFORE INSERT ON character_skill_reset_mark BEGIN SELECT RAISE(IGNORE); END");
     broken(db, role, "BEFORE UPDATE ON character_inventory BEGIN SELECT RAISE(ABORT,'own debit offline'); END");
     var reset = SkillResetSync.applyIfReset(db, role, SLOT);
@@ -156,6 +179,7 @@ public final class SkillRefundLedgerRegression {
       seed(db);
       var role = new Session("owned-paid-reset", channel, Stage.GAME);
       role.characterId(71);
+      role.villageEntry(true);
       role.combatPlayerHp(100);
       if (args.length == 2) {
         broken(db, role, rewrittenReceipt(args[1]));
