@@ -8,6 +8,7 @@ package org.jfzr.feature.zenith;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
@@ -25,7 +26,11 @@ public final class TimeTravelBlackboxService {
       int inputWord,
       long stateHash) {}
 
-  public record GhostTape(String sessionId, long startTick, long endTick, List<TickFrame> frames) {}
+  public record GhostTape(String sessionId, long startTick, long endTick, List<TickFrame> frames) {
+    public GhostTape {
+      frames = frames == null ? null : Collections.unmodifiableList(new ArrayList<>(frames));
+    }
+  }
 
   public static final class ReadOnlyReplay {
     private final String sessionId;
@@ -239,7 +244,7 @@ public final class TimeTravelBlackboxService {
     }
     TickFrame first = frames.getFirst();
     TickFrame last = frames.getLast();
-    if (first == null || last == null) {
+    if (!isValidFrame(first) || !isValidFrame(last)) {
       return false;
     }
     if (tape.startTick() != first.tick() || tape.endTick() != last.tick()) {
@@ -248,7 +253,7 @@ public final class TimeTravelBlackboxService {
     TickFrame prev = first;
     for (int i = 1; i < frames.size(); i++) {
       TickFrame curr = frames.get(i);
-      if (curr == null || curr.tick() <= prev.tick()) {
+      if (!isValidFrame(curr) || curr.tick() <= prev.tick()) {
         return false;
       }
       prev = curr;
@@ -257,14 +262,42 @@ public final class TimeTravelBlackboxService {
   }
 
   public static long computeDigest(List<TickFrame> frames) {
+    if (frames == null) {
+      throw new IllegalArgumentException("TickFrame list must not be null");
+    }
     long h = 0x9E3779B97F4A7C15L;
     for (TickFrame f : frames) {
-      h = Long.rotateLeft(h ^ f.tick(), 13) * 0xBF58476D1CE4E5B9L;
-      h ^= Double.doubleToLongBits(f.playerX()) ^ Double.doubleToLongBits(f.playerZ());
-      h = Long.rotateLeft(h ^ (((long) f.playerHp() << 32) | (f.bossHp() & 0xFFFFFFFFL)), 7);
-      h ^= ((long) f.inputWord() << 17) ^ f.stateHash();
+      if (f == null) {
+        throw new IllegalArgumentException("TickFrame must not be null");
+      }
+      h = mix64(h, f.tick());
+      h = mix64(h, canonicalDoubleBits(f.playerX()));
+      h = mix64(h, canonicalDoubleBits(f.playerZ()));
+      h = mix64(h, f.playerHp());
+      h = mix64(h, f.bossHp());
+      h = mix64(h, f.inputWord());
+      h = mix64(h, f.stateHash());
     }
-    return h;
+    return mix64(h, frames.size());
+  }
+
+  private static boolean isValidFrame(TickFrame frame) {
+    return frame != null
+        && Double.isFinite(frame.playerX())
+        && Double.isFinite(frame.playerZ())
+        && frame.playerHp() >= 0
+        && frame.bossHp() >= 0;
+  }
+
+  private static long canonicalDoubleBits(double v) {
+    return v == 0.0 ? Double.doubleToLongBits(0.0) : Double.doubleToLongBits(v);
+  }
+
+  private static long mix64(long h, long v) {
+    long z = (h + 0x9E3779B97F4A7C15L) ^ v;
+    z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
+    z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
+    return z ^ (z >>> 31);
   }
 
   /** 固定匿名双席、独立离线所有者。没有接受正式房间、外部状态、账号或存档的构造路径。 */
@@ -273,6 +306,9 @@ public final class TimeTravelBlackboxService {
   }
 
   public boolean closePractice(String sessionId) {
+    if (sessionId == null || sessionId.isBlank()) {
+      return false;
+    }
     synchronized (capacityLock) {
       sessionOrder.remove(sessionId);
       return logs.remove(sessionId) != null;
