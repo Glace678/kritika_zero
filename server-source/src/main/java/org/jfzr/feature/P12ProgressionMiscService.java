@@ -98,6 +98,7 @@ public final class P12ProgressionMiscService {
   public static final int S2C_SUBMISSION_COMPLETE = 0x85F5;
   public static final int S2C_QUEST_ACCEPTING_ITEM_FAILED = 0x0CE1;
   public static final int S2C_QUEST_REGET_ACCEPT_REWARD_FAILED = 0x1860;
+  public static final int S2C_SYNC_BATTLE_PASS = BattlePassRewardService.S2C_SYNC_BATTLE_PASS;
 
   public static final String STATE_SKILL_TAB_INDEX = "skill_tab_index";
   public static final String STATE_EXTEND_SKILL_TAB = "extend_skill_tab";
@@ -531,4 +532,15 @@ public final class P12ProgressionMiscService {
     return QuestWave4AuxiliaryService.buildRegetAcceptRewardFailedPush();
   }
 
+  public static Packet buildSyncBattlePassPush(P12WaveStateDao stateDao, long characterId) {
+    return BattlePassRewardService.buildSyncBattlePassPush(stateDao, characterId);
+  }
+
+  public static Packet buildSyncBattlePassPush(
+      P12WaveStateDao stateDao,
+      long characterId,
+      BattlePassRewardService.SeasonConfig season,
+      int bpPoints) {
+    return BattlePassRewardService.buildSyncBattlePassPush(stateDao, characterId, season, bpPoints);
+  }
 }

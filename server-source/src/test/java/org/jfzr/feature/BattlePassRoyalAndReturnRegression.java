@@ -15,6 +15,7 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -23,6 +24,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
@@ -68,7 +70,7 @@ public final class BattlePassRoyalAndReturnRegression {
       st.execute(
           "INSERT OR IGNORE INTO ItemInfo VALUES("
               + "1,'Event_Bind_EnhanceStone','MATERIAL_TAB',999,999,'NORMAL',0,'','1','','','')");
-      for (int id = 101; id <= 113; id++) {
+      for (int id = 101; id <= 117; id++) {
         st.execute(
             "INSERT INTO account(id,login,cash_point) VALUES(" + id + ",'bp_user_" + id + "',2000)");
         st.execute(
@@ -114,6 +116,10 @@ public final class BattlePassRoyalAndReturnRegression {
     testExpireReturnDueTransitionAndIdempotency();
     testExpireReturnMalformedAndMismatchRejected();
     testEmptyProbeNoSideEffects();
+    testMissingDailyMissionTableGracefulDegradation();
+    testDailyPointsAutoAdvanceAndSyncPush();
+    testRoyalSelectSyncsDailyPointsAndPush();
+    testDailySyncMonotonicNonRegression();
   }
 
   private void testUnpaidRoyalRejected() throws Exception {
@@ -461,6 +467,8 @@ public final class BattlePassRoyalAndReturnRegression {
             && Boolean.FALSE.equals(dup.get("RewardGranted"))
             && Boolean.TRUE.equals(dup.get("DuplicateClaim")),
         "0x9ECF S2 duplicate claim is idempotently rejected");
+    BattlePassRewardService.configureSeason(dao, "S2", false, 50, 2);
+    BattlePassRewardService.configureSeason(dao, "S1", true, 50, 2);
   }
 
   private void testExpireReturnAbsentAndNotDueRejected() throws Exception {
@@ -610,6 +618,190 @@ public final class BattlePassRoyalAndReturnRegression {
     return body;
   }
 
+  private void testMissingDailyMissionTableGracefulDegradation() throws Exception {
+    Session noTableUser = offlineSession(114, 1014);
+    BattlePassRewardService.DailySyncResult synced =
+        BattlePassRewardService.syncProgressFromDailyTodo(dao, 114L, null);
+    check(
+        synced.bpPoints() == 0 && synced.unlockedStep() == 0,
+        "missing p4_daily_mission table degrades cleanly to bp=0 step=0");
+    byte[] req = new PacketWriter().u32(1).u32(1).toByteArray();
+    Map<String, Object> ov = invokeDirect(noTableUser, 114, OP_REWARD, req);
+    check(
+        intVal(ov, "Result") == BattlePassRewardService.RESULT_STEP_LOCKED,
+        "0x9ECF without p4_daily_mission returns RESULT_STEP_LOCKED without SQL error");
+    Packet push = P12ProgressionMiscService.buildSyncBattlePassPush(dao, 114L);
+    check(
+        push.opcode() == P12ProgressionMiscService.S2C_SYNC_BATTLE_PASS,
+        "buildSyncBattlePassPush opcode must be 0xF95E");
+    Map<String, Object> decoded = P12BinaryWireCodec.decodeS2c(push.opcode(), push.body());
+    check(longVal(decoded, "Bp") == 0L, "missing-table 0xF95E Bp=0");
+    check(longVal(decoded, "Grade") == 1L, "missing-table 0xF95E Grade=1");
+    check(longVal(decoded, "RewardedLevel") == 0L, "missing-table 0xF95E empty RewardedLevel");
+    check(longVal(decoded, "RoyalOidPlayer") == 0L, "missing-table 0xF95E RoyalOidPlayer=0");
+    check(longVal(decoded, "SeasonExpiry") > 0L, "missing-table 0xF95E SeasonExpiry > 0");
+  }
+
+  private void testDailyPointsAutoAdvanceAndSyncPush() throws Exception {
+    ensureDailyMissionTable();
+    insertDailyMission(115L, "daily_a", "2026-12-29", 1_700_000_000L, 1_700_000_100L, 200);
+    insertDailyMission(115L, "daily_b", "2026-12-29", 1_700_000_000L, 1_700_000_200L, 150);
+    insertDailyMission(115L, "daily_unclaimed_null", "2026-12-29", 1_700_000_000L, null, 500);
+    insertDailyMission(115L, "daily_unclaimed_zero", "2026-12-29", 1_700_000_000L, 0L, 400);
+
+    Session player = offlineSession(115, 1015);
+    long goldBefore = queryGold(115);
+    byte[] freeStep3 = new PacketWriter().u32(1).u32(3).toByteArray();
+    Map<String, Object> ov = invokeDirect(player, 115, OP_REWARD, freeStep3);
+    check(
+        intVal(ov, "Result") == BattlePassRewardService.RESULT_OK
+            && Boolean.TRUE.equals(ov.get("RewardGranted")),
+        "0x9ECF auto-advances unlocked_step from p4_daily_mission and grants grade=1 step=3");
+    check(queryGold(115) > goldBefore, "auto-advanced free claim credits gold");
+    check(
+        countRows("SELECT unlocked_step FROM battle_pass_progress WHERE character_id=115 AND season_id='S1'")
+            == 3,
+        "battle_pass_progress.unlocked_step persisted as 3");
+    check(
+        countRows("SELECT max_unlocked_grade FROM battle_pass_progress WHERE character_id=115 AND season_id='S1'")
+            == 1,
+        "daily sync must not elevate max_unlocked_grade");
+    check(
+        intVal(ov, BattlePassRewardService.OVERRIDE_SYNC_BP_OPCODE) == 0xF95E
+            && intVal(ov, BattlePassRewardService.OVERRIDE_SYNC_BP_POINTS) == 350
+            && intVal(ov, BattlePassRewardService.OVERRIDE_SYNC_BP_STEP) == 3,
+        "0x9ECF overrides include 0xF95E sync metadata");
+    String pushHex = (String) ov.get(BattlePassRewardService.OVERRIDE_SYNC_BP_PUSH_HEX);
+    check(pushHex != null && !pushHex.isEmpty(), "0x9ECF overrides include non-empty push hex");
+    verifySyncBattlePassWire(
+        HexFormat.of().parseHex(pushHex), 350L, 1L, Map.of(1, 3), 0L);
+
+    Map<String, Object> dup = invokeDirect(player, 115, OP_REWARD, freeStep3);
+    check(
+        intVal(dup, "Result") == BattlePassRewardService.RESULT_ALREADY_CLAIMED
+            && Boolean.TRUE.equals(dup.get("DuplicateClaim")),
+        "auto-advanced claim remains idempotent");
+
+    byte[] paidStep3 = new PacketWriter().u32(2).u32(3).toByteArray();
+    Map<String, Object> paidDenied = invokeDirect(player, 115, OP_REWARD, paidStep3);
+    check(
+        intVal(paidDenied, "Result") == BattlePassRewardService.RESULT_GRADE_LOCKED
+            && Boolean.FALSE.equals(paidDenied.get("RewardGranted")),
+        "unpaid player with daily points still rejected on grade=2");
+
+    byte[] freeStep4 = new PacketWriter().u32(1).u32(4).toByteArray();
+    Map<String, Object> stepDenied = invokeDirect(player, 115, OP_REWARD, freeStep4);
+    check(
+        intVal(stepDenied, "Result") == BattlePassRewardService.RESULT_STEP_LOCKED,
+        "step beyond derived daily step still returns RESULT_STEP_LOCKED");
+  }
+
+  private void testRoyalSelectSyncsDailyPointsAndPush() throws Exception {
+    ensureDailyMissionTable();
+    insertDailyMission(116L, "daily_r1", "2026-12-29", 1_700_000_000L, 1_700_000_300L, 520);
+    dao.grantEntitlement(116, "battle_pass:4001", 1, 0L);
+    Session royalUser = offlineSession(116, 1016);
+
+    Map<String, Object> royalOv = invokeDirect(royalUser, 116, OP_ROYAL, EMPTY);
+    check(intVal(royalOv, "Result") == 0, "0xF250 succeeds for entitled character 116");
+    check(
+        countRows("SELECT unlocked_step FROM battle_pass_progress WHERE character_id=116 AND season_id='S1'")
+            == 5,
+        "0xF250 syncs unlocked_step=5 from p4_daily_mission in same tx");
+    check(
+        intVal(royalOv, BattlePassRewardService.OVERRIDE_SYNC_BP_OPCODE) == 0xF95E
+            && intVal(royalOv, BattlePassRewardService.OVERRIDE_SYNC_BP_POINTS) == 520
+            && intVal(royalOv, BattlePassRewardService.OVERRIDE_SYNC_BP_STEP) == 5,
+        "0xF250 overrides contain 0xF95E sync metadata");
+    String royalPushHex = (String) royalOv.get(BattlePassRewardService.OVERRIDE_SYNC_BP_PUSH_HEX);
+    check(royalPushHex != null && !royalPushHex.isEmpty(), "0xF250 push hex non-empty");
+    Map<String, Object> decodedPreClaim =
+        P12BinaryWireCodec.decodeS2c(0xF95E, HexFormat.of().parseHex(royalPushHex));
+    check(longVal(decodedPreClaim, "Bp") == 520L, "0xF250 0xF95E Bp=520");
+    check(longVal(decodedPreClaim, "Grade") == 2L, "0xF250 0xF95E Grade=2");
+    check(longVal(decodedPreClaim, "RoyalOidPlayer") == 116L, "0xF250 0xF95E RoyalOidPlayer=116");
+    check(longVal(decodedPreClaim, "SeasonExpiry") > 0L, "0xF250 0xF95E SeasonExpiry > 0");
+
+    byte[] paidStep5 = new PacketWriter().u32(2).u32(5).toByteArray();
+    Map<String, Object> claimOv = invokeDirect(royalUser, 116, OP_REWARD, paidStep5);
+    check(
+        intVal(claimOv, "Result") == BattlePassRewardService.RESULT_OK
+            && Boolean.TRUE.equals(claimOv.get("RewardGranted")),
+        "paid grade=2 step=5 claim succeeds immediately after 0xF250 daily sync");
+    Packet facadePush = P12ProgressionMiscService.buildSyncBattlePassPush(dao, 116L);
+    check(facadePush.opcode() == 0xF95E, "P12ProgressionMiscService facade emits 0xF95E");
+    verifySyncBattlePassWire(facadePush.body(), 520L, 2L, Map.of(2, 5), 116L);
+  }
+
+  private void testDailySyncMonotonicNonRegression() throws Exception {
+    ensureDailyMissionTable();
+    BattlePassRewardService.advanceProgress(dao, 117, BattlePassRewardService.DEFAULT_SEASON, 10);
+    insertDailyMission(117L, "daily_m1", "2026-12-29", 1_700_000_000L, 1_700_000_400L, 200);
+    BattlePassRewardService.DailySyncResult synced =
+        BattlePassRewardService.syncProgressFromDailyTodo(dao, 117L, null);
+    check(
+        synced.bpPoints() == 200 && synced.unlockedStep() == 10,
+        "daily sync must never regress unlocked_step below existing 10");
+    check(
+        countRows("SELECT unlocked_step FROM battle_pass_progress WHERE character_id=117 AND season_id='S1'")
+            == 10,
+        "DB unlocked_step remains 10 after lower daily points sync");
+  }
+
+  private void ensureDailyMissionTable() throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p4_daily_mission("
+              + "owner INTEGER NOT NULL, mission TEXT NOT NULL, period TEXT NOT NULL, "
+              + "accepted_at INTEGER NOT NULL, claimed_at INTEGER, "
+              + "points INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner, mission, period))");
+    }
+  }
+
+  private void insertDailyMission(
+      long owner, String mission, String period, long acceptedAt, Long claimedAt, int points)
+      throws Exception {
+    String sql =
+        "INSERT OR REPLACE INTO p4_daily_mission(owner,mission,period,accepted_at,claimed_at,points) "
+            + "VALUES(?,?,?,?,?,?)";
+    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      ps.setString(2, mission);
+      ps.setString(3, period);
+      ps.setLong(4, acceptedAt);
+      if (claimedAt == null) {
+        ps.setNull(5, java.sql.Types.INTEGER);
+      } else {
+        ps.setLong(5, claimedAt);
+      }
+      ps.setInt(6, points);
+      ps.executeUpdate();
+    }
+  }
+
+  private void verifySyncBattlePassWire(
+      byte[] body, long expectedBp, long expectedGrade, Map<Integer, Integer> expectedMap, long expectedRoyalOid) {
+    PacketReader reader = new PacketReader(body);
+    check(reader.u16() == 16655 && reader.u16() == 17110, "0xF95E Info struct_hdr 16655:17110");
+    check(reader.u32() == expectedBp, "0xF95E Bp=" + expectedBp);
+    check(reader.u32() == expectedGrade, "0xF95E Grade=" + expectedGrade);
+    check(
+        reader.u16() == 65431 && reader.u16() == P12BinaryWireCodec.MAP_TYPE_TAG,
+        "0xF95E RewardedLevel map header 65431:52878");
+    int count = (int) reader.u32();
+    check(count == expectedMap.size(), "0xF95E RewardedLevel entry count=" + expectedMap.size());
+    Map<Integer, Integer> actual = new LinkedHashMap<>();
+    for (int i = 0; i < count; i++) {
+      actual.put((int) reader.u32(), (int) reader.u32());
+    }
+    check(expectedMap.equals(actual), "0xF95E RewardedLevel map matches " + expectedMap);
+    check(reader.u64() == expectedRoyalOid, "0xF95E RoyalOidPlayer=" + expectedRoyalOid);
+    check(
+        reader.u16() == 34328 && reader.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG,
+        "0xF95E SeasonExpiry date_time header 34328:30425");
+    check(reader.u64() > 0L, "0xF95E SeasonExpiry timestamp > 0");
+    check(reader.remaining() == 0, "0xF95E frame has zero unread trailing bytes");
+  }
   private Session offlineSession(int characterId, int serial) {
     Session session = new Session("bp-offline-" + characterId, null, null);
     session.characterId(characterId);

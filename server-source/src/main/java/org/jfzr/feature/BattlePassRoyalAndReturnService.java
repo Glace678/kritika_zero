@@ -28,6 +28,9 @@ final class BattlePassRoyalAndReturnService {
   private static final String STATUS_SELECTED = "SELECTED";
   private static final String STATUS_EXPIRED = "EXPIRED";
 
+  private record RoyalSelectOutcome(
+      boolean selected, int bpPoints, int unlockedStep, Packet syncPush) {}
+
   private BattlePassRoyalAndReturnService() {}
 
   static void handleSelectBattlePassRoyal(
@@ -41,16 +44,18 @@ final class BattlePassRoyalAndReturnService {
       return;
     }
     long nowMillis = System.currentTimeMillis();
-    boolean selected =
+    RoyalSelectOutcome outcome =
         stateDao.runAtomic(
             true, conn -> selectBattlePassRoyalAtomic(conn, characterId, nowMillis));
-    if (!selected) {
+    if (!outcome.selected()) {
       overrides.put("Result", 1);
       overrides.put("RoyalPlayerSerial", 0L);
       return;
     }
     overrides.put("Result", 0);
     overrides.put("RoyalPlayerSerial", (long) Math.max(1, clientSession.playerSerial()));
+    BattlePassRewardService.putSyncBattlePassOverrides(
+        overrides, outcome.bpPoints(), outcome.unlockedStep(), outcome.syncPush());
   }
 
   static void handleExpireReturn(
@@ -84,18 +89,18 @@ final class BattlePassRoyalAndReturnService {
     overrides.put("BenefitType", resolvedType);
   }
 
-  private static boolean selectBattlePassRoyalAtomic(
+  private static RoyalSelectOutcome selectBattlePassRoyalAtomic(
       Connection conn, int characterId, long nowMillis) throws SQLException {
     if (!hasCharacterRow(conn, characterId)) {
-      return false;
+      return new RoyalSelectOutcome(false, 0, 0, null);
     }
     if (!hasBattlePassPurchaseEntitlement(conn, characterId, nowMillis)) {
-      return false;
+      return new RoyalSelectOutcome(false, 0, 0, null);
     }
     BattlePassRewardService.SeasonConfig activeSeason =
         BattlePassRewardService.resolveActiveSeason(conn);
     if (activeSeason == null) {
-      return false;
+      return new RoyalSelectOutcome(false, 0, 0, null);
     }
     String upsertSql =
         "INSERT INTO p12_progression_state "
@@ -120,7 +125,12 @@ final class BattlePassRoyalAndReturnService {
           BattlePassRewardService.PAID_GRADE,
           true);
     }
-    return true;
+    BattlePassRewardService.DailySyncResult synced =
+        BattlePassRewardService.syncProgressFromDailyTodo(conn, characterId, activeSeason);
+    Packet syncPush =
+        BattlePassRewardService.buildSyncBattlePassPush(
+            conn, characterId, activeSeason, synced.bpPoints());
+    return new RoyalSelectOutcome(true, synced.bpPoints(), synced.unlockedStep(), syncPush);
   }
 
   private static boolean hasBattlePassPurchaseEntitlement(
