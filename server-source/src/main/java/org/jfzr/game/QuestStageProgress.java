@@ -115,11 +115,13 @@ final class QuestStageProgress {
       return;
     }
     Set<String> members = new LinkedHashSet<>();
+    Set<String> activeQuests = new LinkedHashSet<>();
     Map<String, List<QuestDao.Objective>> lookup = new HashMap<>();
 
     for (QuestDao.Active active : context.quests().snapshot(currentCharacter.id()).active()) {
       if ("ACCEPTED".equals(active.state())
           && runtime.allowsDifficulty(active.questId(), clientSession.dungeonDifficulty())) {
+        activeQuests.add(active.questId());
         lookup.put(active.questId(), active.objectives());
         context.quests().initializeObjectives(currentCharacter.id(), active.questId());
 
@@ -148,6 +150,22 @@ final class QuestStageProgress {
       log.info(
           "[quest] kills character={} stage={} changed={}",
           new Object[] {currentCharacter.id(), clientSession.currentStage(), members});
+    }
+    dispatchKillCinematics(clientSession, currentCharacter, activeQuests, entries);
+  }
+
+  private void dispatchKillCinematics(
+      Session clientSession,
+      CharacterDao.Character currentCharacter,
+      Set<String> activeQuests,
+      List<String> entries) {
+    Set<String> killedNpcs = new LinkedHashSet<>(entries);
+    for (String questId : activeQuests) {
+      for (String npcId : killedNpcs) {
+        QuestSync.afterCommit(questId, "kill cinematic cue", () ->
+            org.jfzr.world.quest.QuestCinematicDispatcher.shared().dispatchKillNpc(
+                context, clientSession, currentCharacter, questId, npcId));
+      }
     }
   }
 
@@ -246,5 +264,23 @@ final class QuestStageProgress {
           clientSession,
           new PendingStateChanges(characterId, Set.copyOf(currentMembers)));
     }
+    dispatchSectorCinematic(clientSession, enabled);
+  }
+
+  private void dispatchSectorCinematic(Session clientSession, boolean cleared) {
+    CharacterDao.Character role = QuestSync.currentCharacter(context, clientSession);
+    if (role == null) {
+      return;
+    }
+    String stage = clientSession.currentStage();
+    String sector = clientSession.combatSector();
+    int difficulty = clientSession.dungeonDifficulty();
+    var phase = cleared
+        ? org.jfzr.world.quest.QuestSceneIndex.When.CLEAR_SECTOR
+        : org.jfzr.world.quest.QuestSceneIndex.When.ENTER_SECTOR;
+    String label = stage == null ? "" : stage;
+    QuestSync.afterCommit(label, "sector cinematic cue", () ->
+        org.jfzr.world.quest.QuestCinematicDispatcher.shared().dispatchSectorEvent(
+            context, clientSession, role, phase, stage, sector, difficulty));
   }
 }
