@@ -120,7 +120,13 @@ public final class LiveWaterPatches {
         double remaining = Math.min(elapsed, MAX_ELAPSED_SECONDS);
         discardedSeconds += elapsed - remaining;
         for (int step = 0; step < MAX_CFL_SUBSTEPS && remaining > 1e-9; step++) {
-            double dt = water.step(Math.min(remaining, 1.0 / 60.0));
+            double dt;
+            try {
+                dt = water.step(Math.min(remaining, 1.0 / 60.0));
+            } catch (ArithmeticException ex) {
+                water.dissipate(1e6, 1.0);
+                break;
+            }
             water.dissipate(resident.drag, dt);
             remaining -= dt;
             totalSubsteps++;
