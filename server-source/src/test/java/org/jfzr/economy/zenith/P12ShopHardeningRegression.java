@@ -56,6 +56,7 @@ public final class P12ShopHardeningRegression {
     total += verifyScenarioDEnvelopeShortPacketAndNonCanonicalNpc();
     total += verifyScenarioESellItemFiltersAndPetTabMapping();
     total += verifyScenarioFMaxPossessionLimitAndConcurrency();
+    total += verifyScenarioGExpiredBatchSaleRejection();
     return total;
   }
 
@@ -493,6 +494,78 @@ public final class P12ShopHardeningRegression {
       total += fx.checks();
     }
     return total;
+  }
+
+  private static int verifyScenarioGExpiredBatchSaleRejection() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      prepareOnlineSchema(fx);
+      seedCanonicalShopCatalog(fx);
+      try (var tx = new WriteTxn(fx.observer)) {
+        LedgerSchema.install(fx.observer);
+        tx.commit();
+      }
+      long permanentId = fx.insert(1, 1, 0, 6101L, 2, 2);
+      long expiredId = fx.insert(1, 1, 1, 6102L, 2, 2);
+      long malformedId = fx.insert(1, 1, 2, 6103L, 2, 1);
+      long futureId = fx.insert(1, 1, 3, 6104L, 2, 2);
+      fx.exec("UPDATE character_inventory SET expire_time='2020-01-01 00:00:00' WHERE id=?", expiredId);
+      fx.exec("UPDATE character_inventory SET expire_time='invalid-date' WHERE id=?", malformedId);
+      fx.exec("UPDATE character_inventory SET expire_time='2099-01-01 00:00:00' WHERE id=?", futureId);
+      int vendorHash = ItemHash.of(VENDOR);
+
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        Session online = new Session("online-g", ch, Stage.GAME);
+        online.account("LedgerAlice");
+        online.accountId(101L);
+        online.characterId(1);
+        online.playerSerial(501);
+        online.villageEntry(true);
+        online.combatPlayerHp(100.0);
+        online.questNpc(10, VENDOR);
+
+        // 1. Expired single slot in 0xFA1F -> rejected
+        assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_SELL_ITEMS,
+            buildBatchSell(vendorHash, new int[][] {{1, 1, 2}}));
+        // 2. Malformed expire_time in 0xFA1F -> rejected fail-closed
+        assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_SELL_ITEMS,
+            buildBatchSell(vendorHash, new int[][] {{1, 2, 1}}));
+        // 3. Mixed batch (valid permanent + expired) -> entire batch rejected and rolled back
+        assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_SELL_ITEMS,
+            buildBatchSell(vendorHash, new int[][] {{1, 0, 2}, {1, 1, 2}}));
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1") == 4,
+            "rejected expired 0xFA1F batches must not mutate inventory");
+        fx.check(fx.value("SELECT stack_count FROM character_inventory WHERE id=?", permanentId) == 2,
+            "rolled-back valid slot in mixed expired batch must retain stack_count=2");
+        fx.check(fx.value(JOURNAL) == 0, "rejected expired 0xFA1F batches must not write journal");
+
+        // 4. Permanent + unexpired future timed item -> succeeds
+        drainPackets(ch);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx,
+                online,
+                LedgerFixture.signed(
+                    P12InventoryTransformService.OP_SHOP_SELL_ITEMS,
+                    buildBatchSell(vendorHash, new int[][] {{1, 0, 2}, {1, 3, 2}}))),
+            "valid permanent + future timed batch sell handled");
+        drainPackets(ch);
+        fx.wallet(1, 1_001_000L, 10_000L);
+        fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE id IN (?,?)", permanentId, futureId) == 0,
+            "sold permanent and unexpired timed slots must be deleted");
+        fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE id IN (?,?)", expiredId, malformedId) == 2,
+            "expired and malformed slots must remain untouched");
+        fx.check(fx.value(JOURNAL + " WHERE reason_opcode=0xFA1F") == 6,
+            "valid batch sell must write 6 balanced journal rows");
+        fx.audit();
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
+      }
+      return fx.checks();
+    }
   }
 
   private static void prepareOnlineSchema(LedgerFixture fx) throws Exception {
