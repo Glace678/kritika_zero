@@ -5,10 +5,17 @@
 
 package org.jfzr.feature;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_BANK_EXPAND;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_BOOKMARK_FONT;
@@ -16,6 +23,7 @@ import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_BUY_CUSTOM;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_CHARGE_CASH;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE;
+import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_CHECK_CONSTRAINT;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_EXPAND_AVATAR_QS;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_EXPAND_SOUL;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_HOT_LIST;
@@ -28,6 +36,9 @@ import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_USE_COUPON;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_VIP_BOOST;
 
 final class P12CashShop {
+  private static final Logger log = LoggerFactory.getLogger(P12CashShop.class);
+  private static final int MAX_CONSTRAINT_BATCH = 256;
+
   private P12CashShop() {}
 
   private static final long THIRTY_DAYS_MS = 30L * 86400_000L;
@@ -125,7 +136,97 @@ final class P12CashShop {
               stateDao, characterId, targetOpcode, oidProduct, PERIOD_PKG_QUOTA);
       overrides.put("Result", status.buyable() ? 0 : 1);
       overrides.put("RemainDate", status.remainDays());
+      return;
     }
+    if (opcode == OP_CASHSHOP_CHECK_CONSTRAINT) {
+      handleCheckPurchaseConstraint(stateDao, characterId, packet, overrides);
+    }
+  }
+
+  private static void handleCheckPurchaseConstraint(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Packet packet,
+      Map<String, Object> overrides) {
+    List<Long> oids = parseConstraintOids(packet.body());
+    if (oids == null || oids.isEmpty() || oids.size() > MAX_CONSTRAINT_BATCH) {
+      int parsedSize = oids == null ? -1 : oids.size();
+      log.warn(
+          "[cashshop] Invalid 0x279C CheckPurchaseConstraint request: characterId={}, bodyLen={}, parsedSize={}",
+          characterId,
+          packet.bodyLength(),
+          parsedSize);
+      overrides.put("Result", 1);
+      overrides.put("CheckList", ContainerPayload.arrayOf(List.of(), 0));
+      return;
+    }
+    List<P12EntitlementTransactions.PrecheckResult> checked =
+        P12EntitlementTransactions.checkPurchaseConstraintsBatch(stateDao, characterId, oids);
+    if (checked == null) {
+      log.warn(
+          "[cashshop] 0x279C CheckPurchaseConstraint evaluation unavailable: characterId={}, count={}",
+          characterId,
+          oids.size());
+      overrides.put("Result", 1);
+      overrides.put("CheckList", ContainerPayload.arrayOf(List.of(), 0));
+      return;
+    }
+    overrides.put("Result", 0);
+    overrides.put("CheckList", encodeConstraintCheckList(checked));
+  }
+
+  private static List<Long> parseConstraintOids(byte[] body) {
+    if (body == null || body.length < 4) {
+      return List.of();
+    }
+    PacketReader reader = new PacketReader(body);
+    long count;
+    if (body.length >= 8 && isArrayContainerHeader(body)) {
+      reader.u16();
+      reader.u16();
+      count = reader.u32();
+    } else {
+      count = reader.u32();
+    }
+    if (count == 0L && reader.remaining() == 0) {
+      return List.of();
+    }
+    if (count <= 0L || count > MAX_CONSTRAINT_BATCH) {
+      return null;
+    }
+    if (reader.remaining() != count * 4L) {
+      return null;
+    }
+    List<Long> oids = new ArrayList<>((int) count);
+    for (int i = 0; i < count; i++) {
+      oids.add(reader.u32());
+    }
+    return oids;
+  }
+
+  private static boolean isArrayContainerHeader(byte[] body) {
+    int type16 = (body[2] & 0xFF) | ((body[3] & 0xFF) << 8);
+    return type16 == P12BinaryWireCodec.ARRAY_TYPE_TAG;
+  }
+
+  private static ContainerPayload encodeConstraintCheckList(
+      List<P12EntitlementTransactions.PrecheckResult> results) {
+    if (results.isEmpty()) {
+      return ContainerPayload.arrayOf(List.of(), 0);
+    }
+    List<byte[]> items = new ArrayList<>(results.size());
+    for (P12EntitlementTransactions.PrecheckResult entry : results) {
+      byte[] encoded =
+          new PacketWriter()
+              .u32(entry.oidProduct())
+              .u32(entry.reasonCode())
+              .u32(entry.remainQuantity())
+              .u32(entry.remainDays())
+              .u8(entry.buyable() ? 1 : 0)
+              .toByteArray();
+      items.add(encoded);
+    }
+    return ContainerPayload.arrayOf(items, P12EconomyService.CASHSHOP_CONSTRAINT_ENTRY_TYPE16);
   }
 
   private static boolean handleCashShopEntitlements(

@@ -13,10 +13,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.time.DayOfWeek;
 import java.time.LocalDateTime;
-import java.time.LocalTime;
-import java.time.format.DateTimeParseException;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
@@ -30,12 +27,15 @@ final class P12EntitlementCatalogGuard {
 
   private P12EntitlementCatalogGuard() {}
 
-  record BuyerIdentity(long accountId, int classId, boolean hasClassColumn) {}
+  record BuyerIdentity(
+      long accountId, int classId, boolean hasClassColumn, int level, boolean hasLevelColumn) {}
 
   record CatalogOffer(
       EntitlementOffer base,
       String category,
       int usableClass,
+      int minLevel,
+      int maxLevel,
       int isBuyableVip,
       String salePeriodStart,
       String salePeriodEnd,
@@ -148,17 +148,20 @@ final class P12EntitlementCatalogGuard {
   static BuyerIdentity resolveBuyer(Connection connection, int characterId) throws SQLException {
     Set<String> cols = loadColumns(connection, "game_character");
     boolean hasClass = cols.contains("class_id");
+    boolean hasLevel = cols.contains("level");
+    String classExpr = hasClass ? "COALESCE(class_id, 0)" : "0";
+    String levelExpr = hasLevel ? "COALESCE(level, 0)" : "0";
     String sql =
-        hasClass
-            ? "SELECT account_id, COALESCE(class_id, 0) FROM game_character WHERE id = ? AND delete_at IS NULL"
-            : "SELECT account_id, 0 FROM game_character WHERE id = ? AND delete_at IS NULL";
+        "SELECT account_id, " + classExpr + ", " + levelExpr
+            + " FROM game_character WHERE id = ? AND delete_at IS NULL";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setInt(1, characterId);
       try (ResultSet rows = stmt.executeQuery()) {
         if (!rows.next()) {
           throw new BusinessRejectionException("Character not found");
         }
-        return new BuyerIdentity(rows.getLong(1), rows.getInt(2), hasClass);
+        return new BuyerIdentity(
+            rows.getLong(1), rows.getInt(2), hasClass, rows.getInt(3), hasLevel);
       }
     }
   }
@@ -175,15 +178,33 @@ final class P12EntitlementCatalogGuard {
         && (!buyer.hasClassColumn() || buyer.classId() != offer.usableClass())) {
       throw new BusinessRejectionException("Class restriction mismatch");
     }
+    if (!CashShopCatalogPolicy.withinLevelRange(
+        buyer.level(), buyer.hasLevelColumn(), offer.minLevel(), offer.maxLevel())) {
+      throw new BusinessRejectionException("Character level restriction mismatch");
+    }
+    LocalDateTime now = DailyGrants.now();
     if (offer.purchaseInterval() != 0) {
-      throw new BusinessRejectionException("Purchase interval not supported");
+      CashShopCatalogPolicy.CooldownResult cooldown =
+          CashShopCatalogPolicy.evaluatePurchaseCooldown(
+              connection,
+              buyer.accountId(),
+              characterId,
+              offer.base().productId(),
+              offer.purchaseInterval(),
+              now);
+      if (!cooldown.allowed()) {
+        throw new BusinessRejectionException(
+            cooldown.logUnavailable()
+                ? "Purchase log unavailable for cooldown"
+                : "Purchase cooldown active (" + cooldown.remainDays() + "d)");
+      }
     }
     if (offer.isBuyableVip() != 0
-        && !CashShopCatalogPolicy.hasActiveVip(connection, buyer.accountId(), DailyGrants.now())) {
+        && !CashShopCatalogPolicy.hasActiveVip(connection, buyer.accountId(), now)) {
       throw new BusinessRejectionException("VIP membership required");
     }
     if (!isWithinSaleWindow(
-        offer.salePeriodStart(), offer.salePeriodEnd(), offer.limitWeek(), offer.limitTime())) {
+        offer.salePeriodStart(), offer.salePeriodEnd(), offer.limitWeek(), offer.limitTime(), now)) {
       throw new BusinessRejectionException("Outside sale window");
     }
     if (isOneTimeEntitlement(opcode) && hasEntitlementRow(connection, characterId, entitlementKey)) {
@@ -215,6 +236,8 @@ final class P12EntitlementCatalogGuard {
     return "SELECT product_id, price_point, COALESCE(discount_price, 0), is_cash_usable, is_gold_usable, "
         + colOrDefault(cols, "category", "''") + ", "
         + colOrDefault(cols, "usable_class", "0") + ", "
+        + colOrDefault(cols, "min_level", "0") + ", "
+        + colOrDefault(cols, "max_level", "0") + ", "
         + colOrDefault(cols, "is_buyable_vip", "0") + ", "
         + colOrDefault(cols, "sale_period_start", "''") + ", "
         + colOrDefault(cols, "sale_period_end", "''") + ", "
@@ -251,13 +274,15 @@ final class P12EntitlementCatalogGuard {
         category,
         rows.getInt(7),
         rows.getInt(8),
-        rows.getString(9),
-        rows.getString(10),
+        rows.getInt(9),
+        rows.getInt(10),
         rows.getString(11),
         rows.getString(12),
-        rows.getInt(13),
-        rows.getInt(14),
+        rows.getString(13),
+        rows.getString(14),
         rows.getInt(15),
+        rows.getInt(16),
+        rows.getInt(17),
         cols.contains("sold_count"),
         cols.contains("limit_product_count"));
   }
@@ -278,12 +303,15 @@ final class P12EntitlementCatalogGuard {
     return pid.equals("entitlement_" + Integer.toHexString(opcode));
   }
 
-  private static boolean isOneTimeEntitlement(int opcode) {
+  static boolean isOneTimeEntitlement(int opcode) {
     return opcode == OP_CASHSHOP_BUY_BATTLE_PASS || opcode == OP_CASHSHOP_BUY_CUSTOM;
   }
 
-  private static boolean hasEntitlementRow(Connection connection, int characterId, String productKey)
+  static boolean hasEntitlementRow(Connection connection, int characterId, String productKey)
       throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_cashshop_entitlement")) {
+      return false;
+    }
     String sql = "SELECT 1 FROM p12_cashshop_entitlement WHERE character_id = ? AND product_key = ? LIMIT 1";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setInt(1, characterId);
@@ -294,6 +322,13 @@ final class P12EntitlementCatalogGuard {
     }
   }
 
+  static int defaultCharLimitForOpcode(int opcode, int offerLimit) {
+    if (opcode == OP_CASHSHOP_RENEW_INTRUSION) {
+      return 0;
+    }
+    return offerLimit;
+  }
+
   private static void validatePurchaseLimits(
       Connection connection,
       long accountId,
@@ -302,7 +337,7 @@ final class P12EntitlementCatalogGuard {
       String entitlementKey,
       CatalogOffer offer)
       throws SQLException {
-    int charLimit = opcode == OP_CASHSHOP_RENEW_INTRUSION ? 0 : offer.purchaseLimit();
+    int charLimit = defaultCharLimitForOpcode(opcode, offer.purchaseLimit());
     boolean hasLog = TradeModels.tableExists(connection, "cash_purchase_log");
     if (charLimit > 0) {
       int bought =
@@ -324,7 +359,7 @@ final class P12EntitlementCatalogGuard {
     }
   }
 
-  private static int countPurchaseLog(
+  static int countPurchaseLog(
       Connection connection, String ownerColumn, long ownerId, String productId) throws SQLException {
     String sql =
         "SELECT COUNT(*) FROM cash_purchase_log WHERE " + ownerColumn + " = ? AND product_id = ? AND result = 'OK'";
@@ -337,8 +372,11 @@ final class P12EntitlementCatalogGuard {
     }
   }
 
-  private static int readEntitlementQty(Connection connection, int characterId, String productKey)
+  static int readEntitlementQty(Connection connection, int characterId, String productKey)
       throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_cashshop_entitlement")) {
+      return 0;
+    }
     String sql = "SELECT quantity FROM p12_cashshop_entitlement WHERE character_id = ? AND product_key = ?";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setInt(1, characterId);
@@ -349,87 +387,11 @@ final class P12EntitlementCatalogGuard {
     }
   }
 
-  private static boolean isWithinSaleWindow(
-      String startText, String endText, String limitWeek, String limitTime) {
-    LocalDateTime now = DailyGrants.now();
-    if (startText != null && !startText.isBlank()) {
-      LocalDateTime start = parseDateTimeSafe(startText);
-      if (start == null || now.isBefore(start)) {
-        return false;
-      }
-    }
-    if (endText != null && !endText.isBlank()) {
-      LocalDateTime end = parseDateTimeSafe(endText);
-      if (end == null || now.isAfter(end)) {
-        return false;
-      }
-    }
-    if (limitWeek != null && !limitWeek.isBlank() && !matchesLimitWeek(limitWeek, now.getDayOfWeek())) {
-      return false;
-    }
-    return limitTime == null || limitTime.isBlank() || matchesLimitTime(limitTime, now.toLocalTime());
-  }
-
-  private static boolean matchesLimitWeek(String limitWeek, DayOfWeek today) {
-    String[] tokens = limitWeek.trim().toUpperCase(Locale.ROOT).split("[,;/\\s]+");
-    for (String token : tokens) {
-      if (token.isEmpty()) {
-        continue;
-      }
-      if (token.equals(today.name()) || token.equals(today.name().substring(0, 3))) {
-        return true;
-      }
-      if (parseDayNumber(token) == today.getValue()) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private static int parseDayNumber(String token) {
-    if (token.length() != 1 || !Character.isDigit(token.charAt(0))) {
-      return -1;
-    }
-    int digit = token.charAt(0) - '0';
-    return digit == 0 ? 7 : digit;
-  }
-
-  private static boolean matchesLimitTime(String limitTime, LocalTime now) {
-    String[] parts = limitTime.trim().split("-");
-    if (parts.length != 2) {
-      return false;
-    }
-    LocalTime start = parseTimeSafe(parts[0].trim());
-    LocalTime end = parseTimeSafe(parts[1].trim());
-    if (start == null || end == null) {
-      return false;
-    }
-    if (!start.isAfter(end)) {
-      return !now.isBefore(start) && !now.isAfter(end);
-    }
-    return !now.isBefore(start) || !now.isAfter(end);
-  }
-
-  private static LocalTime parseTimeSafe(String text) {
-    try {
-      if (text.length() == 2 && Character.isDigit(text.charAt(0)) && Character.isDigit(text.charAt(1))) {
-        return LocalTime.of(Integer.parseInt(text), 0);
-      }
-      return LocalTime.parse(text);
-    } catch (RuntimeException invalid) {
-      return null;
-    }
-  }
-
-  private static LocalDateTime parseDateTimeSafe(String text) {
-    if (text == null || text.isBlank()) {
-      return null;
-    }
-    try {
-      return FeaturePackets.parseExpire(text);
-    } catch (DateTimeParseException invalid) {
-      return null;
-    }
+  static boolean isWithinSaleWindow(
+      String startText, String endText, String limitWeek, String limitTime, LocalDateTime now) {
+    return CashShopCatalogPolicy.withinSalePeriod(startText, endText, now)
+        && CashShopCatalogPolicy.withinLimitWeek(limitWeek, now.getDayOfWeek())
+        && CashShopCatalogPolicy.withinLimitTime(limitTime, now.toLocalTime());
   }
 
   private static Set<String> loadColumns(Connection connection, String tableName) throws SQLException {

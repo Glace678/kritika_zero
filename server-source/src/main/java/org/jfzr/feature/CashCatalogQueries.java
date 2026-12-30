@@ -10,7 +10,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 final class CashCatalogQueries {
   record IntrusionCandidate(long oidProduct, String productId, int pricePoint) {}
@@ -339,5 +342,178 @@ final class CashCatalogQueries {
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Cannot read cash_shop_category", currentFailure);
     }
+  }
+
+  record CatalogProductRow(
+      String sourceTable,
+      long oidProduct,
+      String productId,
+      String category,
+      long effectivePrice,
+      boolean onShelf,
+      boolean cashUsable,
+      boolean goldUsable,
+      int usableClass,
+      int minLevel,
+      int maxLevel,
+      int isBuyableVip,
+      String salePeriodStart,
+      String salePeriodEnd,
+      long salePeriodMicros,
+      String limitWeek,
+      String limitTime,
+      int purchaseLimit,
+      int accountMaxQuantity,
+      int purchaseInterval,
+      int limitProductCount,
+      int soldCount,
+      boolean hasSoldCount,
+      boolean hasLimitProductCount) {
+    String logProductKey() {
+      if ("direct_purchase_product".equals(sourceTable)
+          && (productId == null || productId.isBlank() || "#direct#".equals(productId))) {
+        return "direct:" + oidProduct;
+      }
+      return productId == null ? "" : productId;
+    }
+  }
+
+  static Set<String> loadTableColumns(Connection connection, String tableName) throws SQLException {
+    Set<String> cols = new HashSet<>();
+    try (PreparedStatement stmt = connection.prepareStatement("PRAGMA table_info(" + tableName + ")");
+        ResultSet rows = stmt.executeQuery()) {
+      while (rows.next()) {
+        cols.add(rows.getString("name").toLowerCase(Locale.ROOT));
+      }
+    }
+    return cols;
+  }
+
+  static String buildCashProductByOidSql(Set<String> cols) {
+    return "SELECT "
+        + colOrDefault(cols, "product_id", "''") + ", "
+        + colOrDefault(cols, "category", "''") + ", "
+        + colOrDefault(cols, "price_point", "0") + ", "
+        + colOrDefault(cols, "discount_price", "0") + ", "
+        + colOrDefault(cols, "on_shelf", "0") + ", "
+        + colOrDefault(cols, "is_cash_usable", "0") + ", "
+        + colOrDefault(cols, "is_gold_usable", "0") + ", "
+        + colOrDefault(cols, "usable_class", "0") + ", "
+        + colOrDefault(cols, "min_level", "0") + ", "
+        + colOrDefault(cols, "max_level", "0") + ", "
+        + colOrDefault(cols, "is_buyable_vip", "0") + ", "
+        + colOrDefault(cols, "sale_period_start", "''") + ", "
+        + colOrDefault(cols, "sale_period_end", "''") + ", "
+        + colOrDefault(cols, "limit_week", "''") + ", "
+        + colOrDefault(cols, "limit_time", "''") + ", "
+        + colOrDefault(cols, "purchase_limit", "0") + ", "
+        + colOrDefault(cols, "account_max_quantity", "0") + ", "
+        + colOrDefault(cols, "purchase_interval", "0") + ", "
+        + colOrDefault(cols, "limit_product_count", "0") + ", "
+        + colOrDefault(cols, "sold_count", "0")
+        + " FROM cash_product WHERE oid_product = ? LIMIT 1";
+  }
+
+  static CatalogProductRow queryCashProductByOid(
+      PreparedStatement stmt, Set<String> cols, long oidProduct) throws SQLException {
+    stmt.setLong(1, oidProduct);
+    try (ResultSet rows = stmt.executeQuery()) {
+      if (!rows.next()) {
+        return null;
+      }
+      long basePrice = rows.getLong(3);
+      long discount = rows.getLong(4);
+      long effective = discount > 0L && discount <= basePrice ? discount : basePrice;
+      return new CatalogProductRow(
+          "cash_product",
+          oidProduct,
+          rows.getString(1),
+          rows.getString(2),
+          effective,
+          rows.getInt(5) == 1,
+          rows.getInt(6) == 1,
+          rows.getInt(7) == 1,
+          rows.getInt(8),
+          rows.getInt(9),
+          rows.getInt(10),
+          rows.getInt(11),
+          rows.getString(12),
+          rows.getString(13),
+          0L,
+          rows.getString(14),
+          rows.getString(15),
+          rows.getInt(16),
+          rows.getInt(17),
+          rows.getInt(18),
+          rows.getInt(19),
+          rows.getInt(20),
+          cols.contains("sold_count"),
+          cols.contains("limit_product_count"));
+    }
+  }
+
+  static String buildDirectPurchaseByOidSql(Set<String> cols) {
+    return "SELECT "
+        + colOrDefault(cols, "product_id", "''") + ", "
+        + colOrDefault(cols, "price", "0") + ", "
+        + colOrDefault(cols, "discount_price", "0") + ", "
+        + colOrDefault(cols, "enabled", "1") + ", "
+        + colOrDefault(cols, "is_cash_usable", "0") + ", "
+        + colOrDefault(cols, "is_gold_usable", "0") + ", "
+        + colOrDefault(cols, "usable_class", "0") + ", "
+        + colOrDefault(cols, "min_level", "0") + ", "
+        + colOrDefault(cols, "max_level", "0") + ", "
+        + colOrDefault(cols, "is_buyable_vip", "0") + ", "
+        + colOrDefault(cols, "sale_period_micros", "0") + ", "
+        + colOrDefault(cols, "limit_week", "''") + ", "
+        + colOrDefault(cols, "limit_time", "''") + ", "
+        + colOrDefault(cols, "purchase_limit", "0") + ", "
+        + colOrDefault(cols, "account_max_quantity", "0") + ", "
+        + colOrDefault(cols, "purchase_interval", "0") + ", "
+        + colOrDefault(cols, "limit_product_count", "0") + ", "
+        + colOrDefault(cols, "sold_count", "0")
+        + " FROM direct_purchase_product WHERE oid_product = ? LIMIT 1";
+  }
+
+  static CatalogProductRow queryDirectPurchaseByOid(
+      PreparedStatement stmt, Set<String> cols, long oidProduct) throws SQLException {
+    stmt.setLong(1, oidProduct);
+    try (ResultSet rows = stmt.executeQuery()) {
+      if (!rows.next()) {
+        return null;
+      }
+      long basePrice = rows.getLong(2);
+      long discount = rows.getLong(3);
+      long effective = discount > 0L && discount <= basePrice ? discount : basePrice;
+      return new CatalogProductRow(
+          "direct_purchase_product",
+          oidProduct,
+          rows.getString(1),
+          "DIRECT_PURCHASE",
+          effective,
+          rows.getInt(4) == 1,
+          rows.getInt(5) == 1,
+          rows.getInt(6) == 1,
+          rows.getInt(7),
+          rows.getInt(8),
+          rows.getInt(9),
+          rows.getInt(10),
+          "",
+          "",
+          rows.getLong(11),
+          rows.getString(12),
+          rows.getString(13),
+          rows.getInt(14),
+          rows.getInt(15),
+          rows.getInt(16),
+          rows.getInt(17),
+          rows.getInt(18),
+          cols.contains("sold_count"),
+          cols.contains("limit_product_count"));
+    }
+  }
+
+  private static String colOrDefault(Set<String> cols, String name, String fallback) {
+    return cols.contains(name) ? "COALESCE(" + name + ", " + fallback + ")" : fallback;
   }
 }

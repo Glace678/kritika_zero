@@ -11,6 +11,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -18,12 +20,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.feature.CashCatalogQueries.CatalogProductRow;
 import org.jfzr.feature.P12EntitlementCatalogGuard.BuyerIdentity;
 import org.jfzr.feature.P12EntitlementCatalogGuard.CatalogOffer;
 
@@ -31,6 +35,20 @@ final class P12EntitlementTransactions {
   private static final long DAY_MS = 86_400_000L;
   private static final int INTRUSION_SHELF_SLOTS = 6;
   private static final int INTRUSION_CANDIDATE_POOL_LIMIT = 64;
+  private static final DateTimeFormatter LOG_TS_FORMAT =
+      DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+  static final int CONSTRAINT_OK = 0;
+  static final int CONSTRAINT_NOT_FOUND = 1;
+  static final int CONSTRAINT_OFF_SHELF = 2;
+  static final int CONSTRAINT_CLASS_MISMATCH = 3;
+  static final int CONSTRAINT_LEVEL_MISMATCH = 4;
+  static final int CONSTRAINT_VIP_REQUIRED = 5;
+  static final int CONSTRAINT_OUTSIDE_SALE_WINDOW = 6;
+  static final int CONSTRAINT_COOLDOWN_ACTIVE = 7;
+  static final int CONSTRAINT_SOLD_OUT = 8;
+  static final int CONSTRAINT_LIMIT_REACHED = 9;
+  static final int CONSTRAINT_ALREADY_OWNED = 10;
+  static final int UNLIMITED_REMAIN_QUANTITY = 9999;
   private static final Map<Database, Boolean> QUOTA_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
 
@@ -48,6 +66,9 @@ final class P12EntitlementTransactions {
   record QuotaState(String quotaKey, int usedCount, int maxCount, long expiresAt) {}
 
   record BuyableStatus(boolean buyable, long remainDays) {}
+
+  record PrecheckResult(
+      long oidProduct, boolean buyable, int reasonCode, long remainDays, int remainQuantity) {}
 
   record EntitlementPurchase(int quantity, int progressedValue, long expiresAt) {
     EntitlementPurchase(int quantity, int progressedValue) {
@@ -500,12 +521,45 @@ final class P12EntitlementTransactions {
     if (stateDao == null || characterId <= 0) {
       return new BuyableStatus(false, 0L);
     }
-    ensureQuotaSchema(stateDao);
     long now = System.currentTimeMillis();
     return stateDao.runAtomic(
         false,
         connection ->
             evaluateBuyableInTx(connection, characterId, requestedOpcode, oidProduct, defaultRule, now));
+  }
+
+  static List<PrecheckResult> checkPurchaseConstraintsBatch(
+      P12WaveStateDao stateDao, int characterId, List<Long> oidProducts) {
+    if (stateDao == null || characterId <= 0 || oidProducts == null || oidProducts.isEmpty()) {
+      return null;
+    }
+    long now = System.currentTimeMillis();
+    return stateDao.runAtomic(
+        false, connection -> evaluateBatchInTx(connection, characterId, oidProducts, now));
+  }
+
+  private static List<PrecheckResult> evaluateBatchInTx(
+      Connection connection, int characterId, List<Long> oidProducts, long now)
+      throws SQLException {
+    List<PrecheckResult> results = new ArrayList<>(oidProducts.size());
+    if (!TradeModels.tableExists(connection, "game_character")) {
+      for (long oid : oidProducts) {
+        results.add(new PrecheckResult(oid, false, CONSTRAINT_NOT_FOUND, 0L, 0));
+      }
+      return results;
+    }
+    try (PrecheckSession session = PrecheckSession.open(connection, characterId, now)) {
+      if (session.buyer == null) {
+        for (long oid : oidProducts) {
+          results.add(new PrecheckResult(oid, false, CONSTRAINT_NOT_FOUND, 0L, 0));
+        }
+        return results;
+      }
+      for (long oid : oidProducts) {
+        results.add(evaluateOidInSession(session, characterId, oid));
+      }
+      return results;
+    }
   }
 
   private static BuyableStatus evaluateBuyableInTx(
@@ -516,84 +570,424 @@ final class P12EntitlementTransactions {
       QuotaRule defaultRule,
       long now)
       throws SQLException {
-    if (!TradeModels.tableExists(connection, "cash_product")
-        || !TradeModels.tableExists(connection, "game_character")) {
+    if (!TradeModels.tableExists(connection, "game_character")) {
       return new BuyableStatus(false, 0L);
     }
+    try (PrecheckSession session = PrecheckSession.open(connection, characterId, now)) {
+      if (session.buyer == null) {
+        return new BuyableStatus(false, 0L);
+      }
+      PrecheckResult result =
+          requestedOpcode > 0 || oidProduct <= 0L
+              ? evaluateExplicitOrDefaultInSession(
+                  session, characterId, requestedOpcode, oidProduct, defaultRule)
+              : evaluateOidInSession(session, characterId, oidProduct);
+      return new BuyableStatus(result.buyable(), result.remainDays());
+    }
+  }
+
+  private static PrecheckResult evaluateExplicitOrDefaultInSession(
+      PrecheckSession session,
+      int characterId,
+      int requestedOpcode,
+      long oidProduct,
+      QuotaRule defaultRule)
+      throws SQLException {
     BuyableTarget target =
-        resolveBuyableTarget(connection, requestedOpcode, oidProduct, defaultRule);
+        resolveBuyableTarget(session.connection, requestedOpcode, oidProduct, defaultRule);
     if (target == null) {
-      return new BuyableStatus(false, 0L);
+      return new PrecheckResult(oidProduct, false, CONSTRAINT_NOT_FOUND, 0L, 0);
+    }
+    return evaluateEntitlementTargetInSession(session, characterId, target);
+  }
+
+  private static PrecheckResult evaluateOidInSession(
+      PrecheckSession session, int characterId, long oidProduct) throws SQLException {
+    if (oidProduct <= 0L) {
+      return new PrecheckResult(oidProduct, false, CONSTRAINT_NOT_FOUND, 0L, 0);
+    }
+    CatalogProductRow cashRow = session.findCashProduct(oidProduct);
+    if (cashRow != null) {
+      int inferred = inferOpcodeFromProduct(cashRow.productId(), cashRow.category());
+      if (inferred > 0) {
+        BuyableTarget target =
+            new BuyableTarget(
+                inferred,
+                oidProduct,
+                P12CashShop.quotaRuleForOpcode(inferred),
+                P12CashShop.entitlementKeyForOpcode(inferred, oidProduct));
+        return evaluateCatalogRowInSession(session, characterId, cashRow, target);
+      }
+      return evaluateCatalogRowInSession(session, characterId, cashRow, null);
+    }
+    CatalogProductRow directRow = session.findDirectProduct(oidProduct);
+    if (directRow != null) {
+      return evaluateCatalogRowInSession(session, characterId, directRow, null);
+    }
+    BuyableTarget legacy = resolveTargetByOid(session.connection, oidProduct);
+    if (legacy != null) {
+      return evaluateEntitlementTargetInSession(session, characterId, legacy);
+    }
+    return new PrecheckResult(oidProduct, false, CONSTRAINT_NOT_FOUND, 0L, 0);
+  }
+
+  private static PrecheckResult evaluateEntitlementTargetInSession(
+      PrecheckSession session, int characterId, BuyableTarget target) throws SQLException {
+    if (!session.hasCashProduct) {
+      return new PrecheckResult(target.oidProduct(), false, CONSTRAINT_NOT_FOUND, 0L, 0);
     }
     QuotaRule rule = target.quotaRule();
     boolean isIntrusion = target.opcode() == P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION;
     CatalogOffer offer;
-    QuotaState state;
     if (isIntrusion) {
       String quotaKey = rule != null ? rule.quotaKey() : "intrusion_shop_renew";
-      QuotaState rawState = readQuotaRow(connection, characterId, quotaKey);
+      QuotaState rawState = readQuotaRow(session.connection, characterId, quotaKey);
       int effectiveUsed =
-          rawState.expiresAt() > 0L && rawState.expiresAt() <= now ? 0 : rawState.usedCount();
-      state = new QuotaState(quotaKey, effectiveUsed, rawState.maxCount(), rawState.expiresAt());
-      offer = P12EntitlementCatalogGuard.lookupIntrusionRenewOffer(connection, effectiveUsed + 1);
+          rawState.expiresAt() > 0L && rawState.expiresAt() <= session.now ? 0 : rawState.usedCount();
+      offer = P12EntitlementCatalogGuard.lookupIntrusionRenewOffer(session.connection, effectiveUsed + 1);
       if (offer == null) {
-        return new BuyableStatus(false, 0L);
+        long remainDays = rawState.expiresAt() > session.now
+            ? Math.max(1L, (rawState.expiresAt() - session.now + DAY_MS - 1L) / DAY_MS) : 0L;
+        return new PrecheckResult(target.oidProduct(), false, CONSTRAINT_LIMIT_REACHED, remainDays, 0);
       }
     } else {
       offer =
           P12EntitlementCatalogGuard.lookupEntitlementOffer(
-              connection, target.opcode(), target.oidProduct());
+              session.connection, target.opcode(), target.oidProduct());
       if (offer == null || offer.base().price() <= 0L) {
-        return new BuyableStatus(false, 0L);
+        return new PrecheckResult(target.oidProduct(), false, CONSTRAINT_NOT_FOUND, 0L, 0);
       }
-      String quotaKey = rule != null ? rule.quotaKey() : offer.base().productId();
-      state = readQuotaRow(connection, characterId, quotaKey);
     }
-    long remainDays =
-        state.expiresAt() > now
-            ? Math.max(1L, (state.expiresAt() - now + DAY_MS - 1L) / DAY_MS)
-            : 0L;
-    if (!passesCatalogGuardReadOnly(connection, characterId, target, offer)
-        || !isGlobalStockAvailable(connection, offer)) {
-      return new BuyableStatus(false, remainDays);
-    }
-    int defaultMax = rule != null ? rule.defaultMaxCount() : 0;
-    int maxCount = effectiveMaxCount(defaultMax, offer.purchaseLimit());
-    boolean activeBlocked = rule != null && rule.rejectWhileActive() && state.expiresAt() > now;
-    boolean countBlocked = maxCount > 0 && state.usedCount() >= maxCount;
-    return new BuyableStatus(!activeBlocked && !countBlocked, remainDays);
+    CatalogProductRow row = catalogRowFromOffer(session, target.oidProduct(), offer);
+    return evaluateCatalogRowInSession(session, characterId, row, target);
   }
 
-  private static boolean passesCatalogGuardReadOnly(
-      Connection connection, int characterId, BuyableTarget target, CatalogOffer offer)
-      throws SQLException {
-    try {
-      BuyerIdentity buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
-      P12EntitlementCatalogGuard.validateOfferConstraints(
-          connection, buyer, characterId, target.opcode(), target.entitlementKey(), offer);
-      return true;
-    } catch (BusinessRejectionException rejected) {
-      return false;
+  private static CatalogProductRow catalogRowFromOffer(
+      PrecheckSession session, long oidProduct, CatalogOffer offer) throws SQLException {
+    int sold = 0;
+    int limit = 0;
+    if (offer.hasSoldCount() && offer.hasLimitProductCount()) {
+      int[] stock = readGlobalStock(session.connection, offer.base().productId());
+      sold = stock[0];
+      limit = stock[1];
     }
+    return new CatalogProductRow(
+        "cash_product",
+        oidProduct,
+        offer.base().productId(),
+        offer.category(),
+        offer.base().price(),
+        true,
+        offer.base().cashCurrency(),
+        !offer.base().cashCurrency(),
+        offer.usableClass(),
+        offer.minLevel(),
+        offer.maxLevel(),
+        offer.isBuyableVip(),
+        offer.salePeriodStart(),
+        offer.salePeriodEnd(),
+        0L,
+        offer.limitWeek(),
+        offer.limitTime(),
+        offer.purchaseLimit(),
+        offer.accountMaxQuantity(),
+        offer.purchaseInterval(),
+        limit,
+        sold,
+        offer.hasSoldCount(),
+        offer.hasLimitProductCount());
   }
 
-  private static boolean isGlobalStockAvailable(Connection connection, CatalogOffer offer)
+  private static PrecheckResult evaluateCatalogRowInSession(
+      PrecheckSession session, int characterId, CatalogProductRow row, BuyableTarget entitlement)
       throws SQLException {
-    if (!offer.hasSoldCount() || !offer.hasLimitProductCount()) {
-      return true;
+    QuotaRule rule = entitlement != null ? entitlement.quotaRule() : null;
+    long quotaRemainDays = 0L;
+    QuotaState quotaState = null;
+    if (rule != null) {
+      quotaState = readQuotaRowIfExists(session, characterId, rule.quotaKey());
+      quotaRemainDays = computeRemainDays(quotaState.expiresAt(), session.nowMillis);
     }
+    int baseFailure = checkBasicAvailability(session, row);
+    if (baseFailure != CONSTRAINT_OK) {
+      return new PrecheckResult(row.oidProduct(), false, baseFailure, quotaRemainDays, 0);
+    }
+    CashShopCatalogPolicy.CooldownResult cooldown =
+        CashShopCatalogPolicy.evaluatePurchaseCooldown(
+            session.connection,
+            session.buyer.accountId(),
+            characterId,
+            row.logProductKey(),
+            row.purchaseInterval(),
+            session.nowDateTime,
+            session.logCols);
+    if (!cooldown.allowed()) {
+      long remainDays = Math.max(quotaRemainDays, cooldown.remainDays());
+      return new PrecheckResult(
+          row.oidProduct(), false, CONSTRAINT_COOLDOWN_ACTIVE, remainDays, 0);
+    }
+    if (entitlement != null
+        && P12EntitlementCatalogGuard.isOneTimeEntitlement(entitlement.opcode())
+        && P12EntitlementCatalogGuard.hasEntitlementRow(
+            session.connection, characterId, entitlement.entitlementKey())) {
+      return new PrecheckResult(
+          row.oidProduct(), false, CONSTRAINT_ALREADY_OWNED, quotaRemainDays, 0);
+    }
+    if (rule != null && rule.rejectWhileActive() && quotaState.expiresAt() > session.nowMillis) {
+      return new PrecheckResult(
+          row.oidProduct(), false, CONSTRAINT_ALREADY_OWNED, quotaRemainDays, 0);
+    }
+    return evaluateStockAndLimitsInSession(
+        session, characterId, row, entitlement, quotaState, quotaRemainDays);
+  }
+
+  private static int checkBasicAvailability(PrecheckSession session, CatalogProductRow row)
+      throws SQLException {
+    if (!row.onShelf() || row.effectivePrice() <= 0L || (!row.cashUsable() && !row.goldUsable())) {
+      return CONSTRAINT_OFF_SHELF;
+    }
+    if (row.usableClass() != 0
+        && (!session.buyer.hasClassColumn() || session.buyer.classId() != row.usableClass())) {
+      return CONSTRAINT_CLASS_MISMATCH;
+    }
+    if (!CashShopCatalogPolicy.withinLevelRange(
+        session.buyer.level(), session.buyer.hasLevelColumn(), row.minLevel(), row.maxLevel())) {
+      return CONSTRAINT_LEVEL_MISMATCH;
+    }
+    if (row.isBuyableVip() != 0 && !session.isVipActive()) {
+      return CONSTRAINT_VIP_REQUIRED;
+    }
+    boolean windowOk =
+        "direct_purchase_product".equals(row.sourceTable())
+            ? CashShopCatalogPolicy.withinSalePeriodMicros(row.salePeriodMicros(), session.nowDateTime)
+            : CashShopCatalogPolicy.withinSalePeriod(
+                row.salePeriodStart(), row.salePeriodEnd(), session.nowDateTime);
+    if (!windowOk
+        || !CashShopCatalogPolicy.withinLimitWeek(row.limitWeek(), session.nowDateTime.getDayOfWeek())
+        || !CashShopCatalogPolicy.withinLimitTime(row.limitTime(), session.nowDateTime.toLocalTime())) {
+      return CONSTRAINT_OUTSIDE_SALE_WINDOW;
+    }
+    return CONSTRAINT_OK;
+  }
+
+  private static PrecheckResult evaluateStockAndLimitsInSession(
+      PrecheckSession session,
+      int characterId,
+      CatalogProductRow row,
+      BuyableTarget entitlement,
+      QuotaState quotaState,
+      long quotaRemainDays)
+      throws SQLException {
+    int remainQty = UNLIMITED_REMAIN_QUANTITY;
+    if (row.hasSoldCount() && row.hasLimitProductCount() && row.limitProductCount() > 0) {
+      int stockRemain = row.limitProductCount() - row.soldCount();
+      if (stockRemain <= 0) {
+        return new PrecheckResult(row.oidProduct(), false, CONSTRAINT_SOLD_OUT, quotaRemainDays, 0);
+      }
+      remainQty = Math.min(remainQty, stockRemain);
+    }
+    int opcode = entitlement != null ? entitlement.opcode() : 0;
+    int charLimit = P12EntitlementCatalogGuard.defaultCharLimitForOpcode(opcode, row.purchaseLimit());
+    if (charLimit > 0) {
+      int bought = readCharacterBoughtCount(session, characterId, row, entitlement);
+      if (bought >= charLimit) {
+        return new PrecheckResult(row.oidProduct(), false, CONSTRAINT_LIMIT_REACHED, quotaRemainDays, 0);
+      }
+      remainQty = Math.min(remainQty, charLimit - bought);
+    }
+    if (row.accountMaxQuantity() > 0) {
+      if (!session.hasPurchaseLog) {
+        return new PrecheckResult(row.oidProduct(), false, CONSTRAINT_LIMIT_REACHED, quotaRemainDays, 0);
+      }
+      int acctBought =
+          P12EntitlementCatalogGuard.countPurchaseLog(
+              session.connection, "account_id", session.buyer.accountId(), row.logProductKey());
+      if (acctBought >= row.accountMaxQuantity()) {
+        return new PrecheckResult(row.oidProduct(), false, CONSTRAINT_LIMIT_REACHED, quotaRemainDays, 0);
+      }
+      remainQty = Math.min(remainQty, row.accountMaxQuantity() - acctBought);
+    }
+    QuotaRule rule = entitlement != null ? entitlement.quotaRule() : null;
+    if (rule != null) {
+      int maxCount = effectiveMaxCount(rule.defaultMaxCount(), row.purchaseLimit());
+      if (maxCount > 0) {
+        int quotaRemain = maxCount - quotaState.usedCount();
+        if (quotaRemain <= 0) {
+          return new PrecheckResult(
+              row.oidProduct(), false, CONSTRAINT_LIMIT_REACHED, quotaRemainDays, 0);
+        }
+        remainQty = Math.min(remainQty, quotaRemain);
+      }
+    }
+    if (entitlement != null && P12EntitlementCatalogGuard.isOneTimeEntitlement(opcode)) {
+      remainQty = Math.min(remainQty, 1);
+    }
+    return new PrecheckResult(row.oidProduct(), true, CONSTRAINT_OK, quotaRemainDays, remainQty);
+  }
+
+  private static int readCharacterBoughtCount(
+      PrecheckSession session, int characterId, CatalogProductRow row, BuyableTarget entitlement)
+      throws SQLException {
+    if (session.hasPurchaseLog) {
+      return P12EntitlementCatalogGuard.countPurchaseLog(
+          session.connection, "character_id", characterId, row.logProductKey());
+    }
+    if (entitlement != null) {
+      return P12EntitlementCatalogGuard.readEntitlementQty(
+          session.connection, characterId, entitlement.entitlementKey());
+    }
+    return 0;
+  }
+
+  private static long computeRemainDays(long expiresAt, long now) {
+    if (expiresAt <= now) {
+      return 0L;
+    }
+    return Math.max(1L, (expiresAt - now + DAY_MS - 1L) / DAY_MS);
+  }
+
+  private static int[] readGlobalStock(Connection connection, String productId) throws SQLException {
     String sql =
         "SELECT COALESCE(sold_count, 0), COALESCE(limit_product_count, 0)"
             + " FROM cash_product WHERE product_id = ? LIMIT 1";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setString(1, offer.base().productId());
+      stmt.setString(1, productId);
       try (ResultSet rows = stmt.executeQuery()) {
-        if (!rows.next()) {
-          return false;
+        return rows.next() ? new int[] {rows.getInt(1), rows.getInt(2)} : new int[] {0, 0};
+      }
+    }
+  }
+
+  private static QuotaState readQuotaRowIfExists(
+      PrecheckSession session, int characterId, String quotaKey) throws SQLException {
+    if (!session.hasQuotaTable) {
+      return new QuotaState(quotaKey, 0, 0, 0L);
+    }
+    return readQuotaRow(session.connection, characterId, quotaKey);
+  }
+
+  private static final class PrecheckSession implements AutoCloseable {
+    final Connection connection;
+    final BuyerIdentity buyer;
+    final long nowMillis;
+    final LocalDateTime nowDateTime;
+    final boolean hasCashProduct;
+    final Set<String> cashCols;
+    final PreparedStatement cashByOidStmt;
+    final boolean hasDirectProduct;
+    final Set<String> directCols;
+    final PreparedStatement directByOidStmt;
+    final boolean hasPurchaseLog;
+    final Set<String> logCols;
+    final boolean hasQuotaTable;
+    private Boolean vipActive;
+
+    private PrecheckSession(
+        Connection connection,
+        BuyerIdentity buyer,
+        long nowMillis,
+        LocalDateTime nowDateTime,
+        boolean hasCashProduct,
+        Set<String> cashCols,
+        PreparedStatement cashByOidStmt,
+        boolean hasDirectProduct,
+        Set<String> directCols,
+        PreparedStatement directByOidStmt,
+        boolean hasPurchaseLog,
+        Set<String> logCols,
+        boolean hasQuotaTable) {
+      this.connection = connection;
+      this.buyer = buyer;
+      this.nowMillis = nowMillis;
+      this.nowDateTime = nowDateTime;
+      this.hasCashProduct = hasCashProduct;
+      this.cashCols = cashCols;
+      this.cashByOidStmt = cashByOidStmt;
+      this.hasDirectProduct = hasDirectProduct;
+      this.directCols = directCols;
+      this.directByOidStmt = directByOidStmt;
+      this.hasPurchaseLog = hasPurchaseLog;
+      this.logCols = logCols;
+      this.hasQuotaTable = hasQuotaTable;
+    }
+
+    static PrecheckSession open(Connection connection, int characterId, long nowMillis)
+        throws SQLException {
+      BuyerIdentity buyer;
+      try {
+        buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
+      } catch (BusinessRejectionException missing) {
+        return new PrecheckSession(
+            connection, null, nowMillis, DailyGrants.now(),
+            false, Set.of(), null, false, Set.of(), null, false, Set.of(), false);
+      }
+      boolean hasCash = TradeModels.tableExists(connection, "cash_product");
+      Set<String> cashCols = hasCash ? CashCatalogQueries.loadTableColumns(connection, "cash_product") : Set.of();
+      PreparedStatement cashStmt =
+          hasCash && cashCols.contains("oid_product")
+              ? connection.prepareStatement(CashCatalogQueries.buildCashProductByOidSql(cashCols))
+              : null;
+      boolean hasDirect = TradeModels.tableExists(connection, "direct_purchase_product");
+      Set<String> directCols =
+          hasDirect ? CashCatalogQueries.loadTableColumns(connection, "direct_purchase_product") : Set.of();
+      PreparedStatement directStmt =
+          hasDirect && directCols.contains("oid_product")
+              ? connection.prepareStatement(CashCatalogQueries.buildDirectPurchaseByOidSql(directCols))
+              : null;
+      boolean hasLog = TradeModels.tableExists(connection, "cash_purchase_log");
+      Set<String> logCols = hasLog ? CashCatalogQueries.loadTableColumns(connection, "cash_purchase_log") : Set.of();
+      boolean hasQuota = TradeModels.tableExists(connection, "p12_cashshop_quota");
+      return new PrecheckSession(
+          connection, buyer, nowMillis, DailyGrants.now(),
+          hasCash, cashCols, cashStmt, hasDirect, directCols, directStmt, hasLog, logCols, hasQuota);
+    }
+
+    CatalogProductRow findCashProduct(long oidProduct) throws SQLException {
+      if (cashByOidStmt == null) {
+        return null;
+      }
+      return CashCatalogQueries.queryCashProductByOid(cashByOidStmt, cashCols, oidProduct);
+    }
+
+    CatalogProductRow findDirectProduct(long oidProduct) throws SQLException {
+      if (directByOidStmt == null) {
+        return null;
+      }
+      return CashCatalogQueries.queryDirectPurchaseByOid(directByOidStmt, directCols, oidProduct);
+    }
+
+    boolean isVipActive() throws SQLException {
+      if (vipActive == null) {
+        vipActive =
+            TradeModels.tableExists(connection, "account_vip")
+                && CashShopCatalogPolicy.hasActiveVip(connection, buyer.accountId(), nowDateTime);
+      }
+      return vipActive;
+    }
+
+    @Override
+    public void close() throws SQLException {
+      SQLException firstError = null;
+      if (cashByOidStmt != null) {
+        try {
+          cashByOidStmt.close();
+        } catch (SQLException ex) {
+          firstError = ex;
         }
-        int sold = rows.getInt(1);
-        int limit = rows.getInt(2);
-        return limit <= 0 || sold < limit;
+      }
+      if (directByOidStmt != null) {
+        try {
+          directByOidStmt.close();
+        } catch (SQLException ex) {
+          if (firstError == null) {
+            firstError = ex;
+          } else {
+            firstError.addSuppressed(ex);
+          }
+        }
+      }
+      if (firstError != null) {
+        throw firstError;
       }
     }
   }
@@ -1022,15 +1416,23 @@ final class P12EntitlementTransactions {
     if (!TradeModels.tableExists(connection, "cash_purchase_log")) {
       return;
     }
+    Set<String> cols = CashCatalogQueries.loadTableColumns(connection, "cash_purchase_log");
+    boolean hasAt = cols.contains("at");
     String sql =
-        "INSERT INTO cash_purchase_log(account_id, character_id, product_id, price_point, cash_point_after, result)"
-            + " VALUES(?, ?, ?, ?, ?, 'OK')";
+        hasAt
+            ? "INSERT INTO cash_purchase_log(account_id, character_id, product_id, price_point,"
+                + " cash_point_after, result, at) VALUES(?, ?, ?, ?, ?, 'OK', ?)"
+            : "INSERT INTO cash_purchase_log(account_id, character_id, product_id, price_point,"
+                + " cash_point_after, result) VALUES(?, ?, ?, ?, ?, 'OK')";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
       stmt.setInt(2, characterId);
       stmt.setString(3, productId);
       stmt.setLong(4, price);
       stmt.setLong(5, cashPointAfter);
+      if (hasAt) {
+        stmt.setString(6, DailyGrants.now().format(LOG_TS_FORMAT));
+      }
       stmt.executeUpdate();
     }
   }
