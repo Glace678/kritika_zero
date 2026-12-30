@@ -277,13 +277,30 @@ public final class ZenithGuildStageRegression {
 
   private static void dissolutionWrite(org.jfzr.data.Database db,
       org.jfzr.data.dao.GuildDao store, String table) throws Exception {
+    var wrongGuild = store.breakup(10, "WrongGuild");
+    require(wrongGuild.result() == 1 && !wrongGuild.changed() && wrongGuild.members().isEmpty(),
+        "mismatched guild dissolution must return result=1 and empty members");
+    var outsider = store.breakup(99, "Practice");
+    require(outsider.result() == 1 && !outsider.changed() && outsider.members().isEmpty(),
+        "outsider dissolution must return result=1 and empty members");
+    var nonMaster = store.breakup(11, "Practice");
+    require(nonMaster.result() == 2 && !nonMaster.changed() && nonMaster.members().isEmpty(),
+        "non-master dissolution must return result=2 and empty members");
+    verifyDissolvedCounts(db, false);
     String column = table.equals("game_guild") ? "id" : "guild_id";
     commandSql(db, "CREATE TRIGGER fixture_write BEFORE DELETE ON " + table + " WHEN old."
         + column + "=1 BEGIN SELECT RAISE(IGNORE); END");
     requireFailure(() -> store.breakup(10, "Practice"));
     verifyDissolvedCounts(db, false);
     commandSql(db, "DROP TRIGGER fixture_write");
-    require(store.breakup(10, "Practice").changed(), "normal dissolution retry");
+    var dissolution = store.breakup(10, "Practice");
+    require(dissolution.result() == 0 && dissolution.changed(), "normal dissolution retry");
+    require(dissolution.guild() != null && dissolution.guild().oid() == 1L
+        && "Practice".equals(dissolution.guild().id()), "dissolution guild snapshot");
+    require(dissolution.members().equals(java.util.List.of(
+        new org.jfzr.data.dao.GuildDao.DissolvedMember(10L, "Owner"),
+        new org.jfzr.data.dao.GuildDao.DissolvedMember(11L, "Member"))),
+        "dissolution members must include [10/Owner, 11/Member] and exclude orphan 40 / other 20");
     verifyDissolvedCounts(db, true);
     System.out.println("PASS ordinary guild dissolution actual receipt " + table);
   }
@@ -775,6 +792,105 @@ public final class ZenithGuildStageRegression {
     }
   }
 
+  private static void disbandGuild(GuildHandler handler, Session session, String guild) {
+    byte[] encoded = org.jfzr.protocol.GuildCodec.encode(40135, GuildSync.m("GuildId", guild));
+    require(handler.handle(session, 40135, java.util.Arrays.copyOf(encoded, encoded.length + 3)),
+        "handled 40135");
+  }
+
+  private static long disbandResult(java.util.List<org.jfzr.protocol.Packet> packets) {
+    var reply = packets.stream().filter(p -> p.opcode() == 12395).findFirst().orElseThrow();
+    return ((Number) org.jfzr.protocol.GuildCodec.decode(12395, reply.body()).values().get("Result"))
+        .longValue();
+  }
+
+  private static void requireDissolvedMemberFrames(
+      java.util.List<org.jfzr.protocol.Packet> frames, String guildId, String playerId) {
+    var removed = frames.stream().filter(p -> p.opcode() == 17472).toList();
+    require(removed.size() == 1, "expected single 17472 removal frame for " + playerId);
+    var removedValues = org.jfzr.protocol.GuildCodec.decode(17472, removed.getFirst().body()).values();
+    require(guildId.equals(removedValues.get("GuildId"))
+        && playerId.equals(removedValues.get("PlayerId")),
+        "17472 must match dissolved guild and member " + playerId);
+    var snapshot = frames.stream().filter(p -> p.opcode() == 21060).findFirst().orElseThrow();
+    var snapshotValues = org.jfzr.protocol.GuildCodec.decode(21060, snapshot.body()).values();
+    require(((Number) snapshotValues.get("Result")).longValue() == 1L,
+        "21060 snapshot after dissolution must carry Result=1");
+    require(frames.stream().anyMatch(p -> p.opcode() == 34327),
+        "dissolved member must receive 34327 snapshot frame");
+  }
+
+  private static void verifyConcurrentDisbandSnapshot() throws Exception {
+    var dir = java.nio.file.Files.createTempDirectory("guild-disband-concurrent-");
+    var cfg = new org.jfzr.config.ServerConfig("127.0.0.1", 39138, 39136, 39135,
+        dir.resolve("disband.db").toString(), dir.toString(),
+        org.jfzr.config.ServerConfig.FrameMode.FRAMED, 4096, "TestWorld", "OK",
+        "127.0.0.1", "INFO", false, 0, false, false, "", false, 6, 8, 30, 15, false, "",
+        org.jfzr.balance.SoloBalance.VANILLA);
+    try (var db = new org.jfzr.data.Database(cfg.databasePath())) {
+      seedInvitationFixture(dir, db);
+      commandSql(db, "INSERT INTO game_guild VALUES(702,'OtherGuild','',13,1,20,0,0,'','','',0)");
+      commandSql(db, "INSERT INTO guild_member VALUES(11,701,'NORMAL','','',0,0,0)");
+      commandSql(db, "INSERT INTO guild_member VALUES(13,702,'MASTER','','',0,0,0)");
+      try (var ctx = new GameContext(cfg, db,
+          org.jfzr.protocol.WaveSpawner.prepareResourceRoot(dir.toString()))) {
+        var handler = new GuildHandler(ctx);
+        var dao = new org.jfzr.data.dao.GuildDao(db);
+        Session master = onlineSession(ctx, "master", 10);
+        Session memberA = onlineSession(ctx, "memberA", 11);
+        Session memberB = onlineSession(ctx, "memberB", 12);
+        Session otherMaster = onlineSession(ctx, "otherMaster", 13);
+
+        // Rejection paths: result=1 (outsider / wrong guild) and result=2 (non-master)
+        disbandGuild(handler, memberB, "InviteDemo");
+        require(disbandResult(drainFrames(memberB)) == 1L && drainFrames(master).isEmpty()
+            && drainFrames(memberA).isEmpty(), "outsider disband must return 1 without broadcast");
+        disbandGuild(handler, memberA, "InviteDemo");
+        require(disbandResult(drainFrames(memberA)) == 2L && drainFrames(master).isEmpty()
+            && drainFrames(memberB).isEmpty(), "non-master disband must return 2 without broadcast");
+        disbandGuild(handler, master, "WrongGuild");
+        require(disbandResult(drainFrames(master)) == 1L && drainFrames(memberA).isEmpty()
+            && drainFrames(memberB).isEmpty(), "wrong guild disband must return 1 without broadcast");
+
+        // Hold SQLite WriteTxn while disbandGuild runs on another thread, then mutate membership
+        var disbandStarted = new java.util.concurrent.CountDownLatch(1);
+        try (var pool = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+          java.util.concurrent.Future<?> disbandTask;
+          try (var lockConn = db.open(); var txn = new org.jfzr.feature.WriteTxn(lockConn)) {
+            disbandTask = pool.submit(() -> {
+              disbandStarted.countDown();
+              disbandGuild(handler, master, "InviteDemo");
+            });
+            require(disbandStarted.await(5, TimeUnit.SECONDS), "disband worker started");
+            Thread.sleep(150);
+            try (var stmt = lockConn.createStatement()) {
+              stmt.execute("UPDATE guild_member SET guild_id=702, grade='NORMAL' WHERE character_id=11");
+              stmt.execute("INSERT INTO guild_member VALUES(12,701,'NORMAL','','',0,0,0)");
+            }
+            txn.commit();
+          }
+          disbandTask.get(5, TimeUnit.SECONDS);
+        }
+
+        var masterFrames = drainFrames(master);
+        var memberAFrames = drainFrames(memberA);
+        var memberBFrames = drainFrames(memberB);
+        var otherFrames = drainFrames(otherMaster);
+        require(disbandResult(masterFrames) == 0L, "master must receive 12395 Result=0");
+        requireDissolvedMemberFrames(masterFrames, "InviteDemo", "Inviter");
+        requireDissolvedMemberFrames(memberBFrames, "InviteDemo", "Accepter");
+        require(memberAFrames.isEmpty(),
+            "departed/transferred member A must receive 0 frames from dissolved guild");
+        require(otherFrames.isEmpty(), "unrelated guild master must receive 0 frames");
+        require(dao.current(10) == null && dao.current(12) == null,
+            "dissolved guild members must have no guild");
+        require(dao.current(11) != null && dao.current(11).oid() == 702L,
+            "transferred member A must remain in OtherGuild");
+        System.out.println("PASS guild disband 40135 concurrent WriteTxn authoritative member snapshot");
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     if (args.length == 2 && "--ordinary-governance".equals(args[0])) {
       governanceFixture(args[1]);
@@ -790,6 +906,7 @@ public final class ZenithGuildStageRegression {
     verifyInvitationReplyBroadcast();
     verifyCancelApplicationValidationAndNotify();
     verifyAttendanceBusinessDay();
+    verifyConcurrentDisbandSnapshot();
     System.out.println("PASS ZenithGuildStageRegression: absent, selecting, 200 ordered transitions");
   }
 }

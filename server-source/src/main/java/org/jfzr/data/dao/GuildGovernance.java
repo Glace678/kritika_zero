@@ -8,6 +8,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -46,22 +47,40 @@ final class GuildGovernance {
         });
   }
 
-  static GuildDao.Change breakup(GuildDao owner, long role, String guildKey) {
+  static GuildDao.Dissolution breakup(GuildDao owner, long role, String guildKey) {
     return owner.transaction(connection -> {
       GuildDao.Guild guild = GuildDirectory.current(connection, role);
       if (guild == null || !guild.id().equals(guildKey)) {
-        return new GuildDao.Change(1, guild, role, false);
+        return new GuildDao.Dissolution(1, guild, role, false, List.of());
       }
       if (guild.novice() || guild.master() != role) {
-        return new GuildDao.Change(2, guild, role, false);
+        return new GuildDao.Dissolution(2, guild, role, false, List.of());
       }
+      List<GuildDao.DissolvedMember> members = dissolvedMembers(connection, guild.oid());
       for (String table : List.of("guild_member", "guild_application", "guild_invitation")) {
         deleteGuildRows(connection, table, "guild_id", guild.oid());
       }
       deleteGuildRows(connection, "game_guild", "id", guild.oid());
       requireDissolved(connection, guild.oid());
-      return new GuildDao.Change(0, guild, role, true);
+      return new GuildDao.Dissolution(0, guild, role, true, members);
     });
+  }
+
+  private static List<GuildDao.DissolvedMember> dissolvedMembers(
+      Connection connection, long guildId) throws SQLException {
+    String sql = "SELECT m.character_id, ch.name FROM guild_member m"
+        + " JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=?"
+        + " ORDER BY CASE m.grade WHEN 'MASTER' THEN 0 WHEN 'MANAGER' THEN 1 ELSE 2 END, ch.id";
+    var members = new ArrayList<GuildDao.DissolvedMember>();
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, guildId);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          members.add(new GuildDao.DissolvedMember(rows.getLong(1), rows.getString(2)));
+        }
+      }
+    }
+    return List.copyOf(members);
   }
 
   private static void deleteGuildRows(Connection connection, String table, String column, long id)
