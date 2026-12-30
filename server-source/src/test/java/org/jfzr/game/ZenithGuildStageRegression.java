@@ -171,11 +171,61 @@ public final class ZenithGuildStageRegression {
     }
   }
 
+  private static void codecFields() throws Exception {
+    var fixtures = new java.util.LinkedHashMap<Integer, java.util.Map<String, Object>>();
+    fixtures.put(38596, GuildSync.m("TargetGuildID", "Ordinary", "Memo", "owned memo", "OidGuild", 723L));
+    fixtures.put(49769, GuildSync.m("TargetGuildID", "Ordinary"));
+    fixtures.put(59755, GuildSync.m("Result", 1L, "OidGuild", 723L,
+        "GuildId", "Ordinary", "BlockExpiration", 42L));
+    fixtures.put(63803, GuildSync.m("GuildId", "Ordinary", "Result", 1L,
+        "IsForTargetUser", 1, "IsNoviceGuild", 0));
+    fixtures.put(10952, GuildSync.m("PlayerId", "Member", "IsNeedOtherPlayerInfo", 1));
+    fixtures.put(14256, GuildSync.m("GuildId", "Ordinary", "OidTargetPlayer", 913L));
+    fixtures.put(20878, GuildSync.m("Step", 2L, "MemoList", java.util.List.of()));
+    fixtures.put(20947, GuildSync.m());
+    fixtures.put(34327, GuildSync.m("Step", 3L, "MemberList", java.util.List.of()));
+    fixtures.put(59635, GuildSync.m("GuildId", "Ordinary", "PlayerId", "Member"));
+    fixtures.put(65315, GuildSync.m("SearchWord", "Practice", "SearchType", 1L, "AlignType", 2L,
+        "MinimumLevel", 11, "MaximumLevel", 71));
+    fixtures.put(4224, GuildSync.m("GuildId", "Ordinary", "Promotion", "owned texts"));
+    fixtures.put(28561, GuildSync.m("GuildId", "Ordinary", "Title", "Notice", "Content", "Today"));
+    fixtures.put(33600, GuildSync.m("GuildId", "Ordinary", "Result", 3L));
+    fixtures.put(37745, GuildSync.m("Result", 4L, "BlockReason", "ordinary", "BlockExpiration", 42L));
+    fixtures.put(41093, GuildSync.m("RequesterId", "Owner", "Result", 5L,
+        "BlockReason", "", "BlockExpiration", 78L));
+    fixtures.put(54617, GuildSync.m("GuildId", "Ordinary", "OidGuild", 723L));
+    var digest = java.security.MessageDigest.getInstance("SHA-256");
+    for (var fixture : fixtures.entrySet()) {
+      appendCodecReceipt(digest, fixture.getKey(), fixture.getValue());
+    }
+    System.out.printf("GUILD_FIELDS ordinary_cases=%d sha256=%s%n",
+        fixtures.size(), java.util.HexFormat.of().formatHex(digest.digest()));
+  }
+
+  private static void appendCodecReceipt(java.security.MessageDigest digest, int index,
+      java.util.Map<String, Object> fields) {
+    var encoded = org.jfzr.protocol.GuildCodec.encode(index, fields);
+    var decoded = org.jfzr.protocol.GuildCodec.decode(index, encoded).values();
+    if (!java.util.Arrays.equals(encoded, org.jfzr.protocol.GuildCodec.encode(index, decoded))) {
+      throw new AssertionError("ordinary guild fields changed during round trip " + index);
+    }
+    if (org.jfzr.protocol.GuildCodec.REQUESTS.contains(index)) {
+      var body = java.util.Arrays.copyOf(encoded, encoded.length + 3);
+      var request = org.jfzr.protocol.GuildCodec.request(index, body);
+      if (!java.util.Arrays.equals(encoded, org.jfzr.protocol.GuildCodec.encode(index, request))) {
+        throw new AssertionError("ordinary requested guild fields changed during round trip " + index);
+      }
+    }
+    digest.update(java.nio.ByteBuffer.allocate(8).putInt(index).putInt(encoded.length).array());
+    digest.update(encoded);
+  }
+
   public static void main(String[] args) throws Exception {
     if (args.length == 2 && "--ordinary-governance".equals(args[0])) {
       GuildGovernanceRegression.run(args[1]);
       return;
     }
+    codecFields();
     largeFieldMap();
     check(null, "");
     Session client = new Session("synthetic-scene", null, Stage.GAME);
