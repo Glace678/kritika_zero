@@ -10,7 +10,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.Instant;
 import java.util.Locale;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -20,9 +19,14 @@ import static org.jfzr.feature.P12FriendMentorService.GRADUATION_GOLD;
 import static org.jfzr.feature.P12FriendMentorService.GRADUATION_POINTS;
 import static org.jfzr.feature.P12FriendMentorService.ensureMentorSchema;
 import static org.jfzr.feature.P12FriendMentorService.exec;
+import static org.jfzr.feature.P12FriendMentorService.nowEpochSecond;
+import static org.jfzr.feature.P12FriendMentorService.scalar;
 
 final class MentorGraduation {
   static final int GRADUATION_LEVEL = 60;
+  static final int MIN_GRADUATION_MILESTONE_POINTS = GRADUATION_POINTS;
+  static final int MAX_MENTOR_GRADUATIONS_PER_WINDOW = 3;
+  static final long MENTOR_GRADUATION_WINDOW_SECONDS = 86_400L;
   static final String GRADUATION_MILESTONE_ID = "GRADUATION";
 
   private MentorGraduation() {}
@@ -149,8 +153,10 @@ final class MentorGraduation {
   private static boolean graduateBinding(
       Connection conn, MentorBinding b, int apprenticeLevel) throws SQLException {
     validateMentorPair(b);
+    int mentorLevel = queryCharacterLevel(conn, b.mentorId());
     boolean eligible =
-        b.milestonePoints() >= GRADUATION_POINTS || apprenticeLevel >= GRADUATION_LEVEL;
+        mentorLevel >= GRADUATION_LEVEL
+            && b.milestonePoints() >= MIN_GRADUATION_MILESTONE_POINTS;
     if (!"ACTIVE".equals(b.status()) || b.graduated() || !eligible) {
       return false;
     }
@@ -162,7 +168,7 @@ final class MentorGraduation {
             conn,
             "UPDATE p12_mentor_binding SET status='GRADUATED',graduation_claimed=1,updated_at=? "
                 + "WHERE id=? AND graduation_claimed=0 AND status='ACTIVE'",
-            Instant.now().getEpochSecond(),
+            nowEpochSecond(),
             b.bindingId());
     if (n != 1) {
       throw new BusinessRejectionException("graduation_state_conflict");
@@ -186,6 +192,21 @@ final class MentorGraduation {
         }
       }
     }
+    long now = nowEpochSecond();
+    if (GRADUATION_MILESTONE_ID.equals(milestoneId)) {
+      long windowStart = now - MENTOR_GRADUATION_WINDOW_SECONDS;
+      long recentClaims =
+          scalar(
+              conn,
+              "SELECT COUNT(*) FROM p12_mentor_reward_claim "
+                  + "WHERE mentor_id=? AND UPPER(milestone_id)=? AND claimed_at>?",
+              b.mentorId(),
+              GRADUATION_MILESTONE_ID,
+              windowStart);
+      if (recentClaims >= MAX_MENTOR_GRADUATIONS_PER_WINDOW) {
+        throw new BusinessRejectionException("mentor_graduation_rate_limit_reached");
+      }
+    }
     int inserted =
         exec(
             conn,
@@ -195,7 +216,7 @@ final class MentorGraduation {
             b.apprenticeId(),
             milestoneId,
             b.bindingId(),
-            Instant.now().getEpochSecond());
+            now);
     return inserted == 1;
   }
 

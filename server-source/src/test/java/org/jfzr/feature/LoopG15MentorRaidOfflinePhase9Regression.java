@@ -210,8 +210,13 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             && scalar(db, "SELECT n FROM p9_goods WHERE owner=2 AND item='P9_Essence'") == 2L,
         "milestone essence credited once to both");
 
-    // Break and re-bind same pair -> cannot re-claim MS_50 or case variants
-    P12FriendMentorService.breakOrDeleteMentor(dao, 2, false);
+    // Break and re-bind same pair -> cooldown blocks immediate re-apply; after cooldown expires cannot re-claim MS_50
+    P12FriendMentorService.breakMentorBinding(dao, 2, b1);
+    expectRejectCode(
+        () -> P12FriendMentorService.applyMentor(dao, r1, 1, 2),
+        "mentor_unbind_cooldown_active",
+        "immediate re-apply blocked during unbind cooldown");
+    exec(db, "UPDATE p12_mentor_cooldown SET cooldown_until=0 WHERE character_id IN (1,2)");
     long b2 = P12FriendMentorService.applyMentor(dao, r1, 1, 2);
     check(P12FriendMentorService.replyMentor(dao, 1, b2, true), "re-bind same pair");
     P12FriendMentorService.recordMilestone(dao, b2, 100);
@@ -262,17 +267,14 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     check(MentorGraduation.claim(dao, b2), "graduation succeeds after restoring gold room");
     check(!MentorGraduation.claim(dao, b2), "double graduation on same binding rejected");
 
-    // Re-bind with another mentor after graduating -> cannot claim graduation again
+    // Re-bind with another mentor after graduating -> permanently blocked at applyMentor
     long r2 = P12FriendMentorService.registerMentor(dao, 8, "mentor2", 0, "Carry2", "Hi");
-    long b3 = P12FriendMentorService.applyMentor(dao, r2, 8, 2);
-    check(P12FriendMentorService.replyMentor(dao, 8, b3, true), "re-bind with mentor2");
-    P12FriendMentorService.recordMilestone(dao, b3, 100);
-    check(
-        !MentorGraduation.claim(dao, b3),
-        "graduated apprentice cannot re-claim graduation after re-binding");
-    P12FriendMentorService.breakOrDeleteMentor(dao, 2, false);
+    expectRejectCode(
+        () -> P12FriendMentorService.applyMentor(dao, r2, 8, 2),
+        "apprentice_already_graduated",
+        "graduated apprentice permanently blocked from applying to another mentor");
 
-    // 3. Level-threshold auto graduation (level >= 60 even with 0 milestone points)
+    // 3. Level-threshold auto graduation requires non-zero milestone points (level >= 60 + milestones)
     long bLevel = P12FriendMentorService.applyMentor(dao, r2, 8, 3);
     check(P12FriendMentorService.replyMentor(dao, 8, bLevel, true), "bind pupil3 to mentor2");
     check(
@@ -281,8 +283,18 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     exec(db, "UPDATE game_character SET level=60 WHERE id=3");
     long m2GoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=8");
     check(
+        !MentorGraduation.autoGraduateOnLevelUp(dao, 3, 60),
+        "level 60 with 0 milestone points does not auto-graduate");
+    check(
+        !MentorGraduation.checkAutoGraduation(dao, 3),
+        "checkAutoGraduation with 0 milestone points returns false");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=8") == m2GoldBefore,
+        "0-milestone level-60 check grants no mentor gold");
+    P12FriendMentorService.recordMilestone(dao, bLevel, P12FriendMentorService.GRADUATION_POINTS);
+    check(
         MentorGraduation.autoGraduateOnLevelUp(dao, 3, 60),
-        "level 60 triggers auto-graduation");
+        "level 60 with required milestones triggers auto-graduation");
     check(
         scalar(db, "SELECT gold FROM game_character WHERE id=8")
             == m2GoldBefore + P12FriendMentorService.GRADUATION_GOLD,
@@ -309,8 +321,8 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       long bid = P12FriendMentorService.applyMentor(dao, r1, 1, pupilId);
       check(P12FriendMentorService.replyMentor(dao, 1, bid, true), "accept pupil " + pupilId);
     }
-    // Bind 3rd active apprentice (pupil 3 is already graduated from mentor2, bind to mentor1)
-    long third = P12FriendMentorService.applyMentor(dao, r1, 1, 3);
+    // Bind 3rd active apprentice (ungraduated level-45 pupil 7)
+    long third = P12FriendMentorService.applyMentor(dao, r1, 1, 7);
     check(P12FriendMentorService.replyMentor(dao, 1, third, true), "3rd active apprentice");
     check(MentorReadModel.countActiveApprentices(dao, 1) == 3, "mentor1 active count == 3");
     check(!MentorReadModel.canBind(dao, 1, 2), "mentor1 at cap rejected by canBind");
