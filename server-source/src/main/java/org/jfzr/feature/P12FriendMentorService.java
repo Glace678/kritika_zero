@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.stream.Collectors;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.CommunityIdentity;
@@ -265,18 +266,18 @@ public final class P12FriendMentorService {
     int pageSize =
         body.length >= 4 ? Math.max(1, Math.min(50, (body[2] & 0xFF) | ((body[3] & 0xFF) << 8))) : 10;
     if (opcode == OP_MENTOR_REGIST_LIST) {
-      PageResult<Long> res = listIds(stateDao, "SELECT id FROM p12_mentor_registration WHERE active=1 ORDER BY id DESC", page, pageSize);
-      fillPageOverrides(overrides, res);
+      var res = MentorReadModel.listRegistrationsPage(stateDao, page, pageSize);
+      fillListOverrides(overrides, res, "RegistLists", MentorReadModel.encodeRegistList(res.items()));
       return true;
     }
     if (opcode == OP_MENTOR_APPLY_LIST) {
-      PageResult<Long> res = listIdsForActor(stateDao, "SELECT id FROM p12_mentor_binding WHERE mentor_id=? OR apprentice_id=? ORDER BY id DESC", oid, page, pageSize);
-      fillPageOverrides(overrides, res);
+      var res = MentorReadModel.listAppliesPage(stateDao, oid, page, pageSize);
+      fillListOverrides(overrides, res, "ApplyInfos", MentorReadModel.encodeApplyList(res.items()));
       return true;
     }
     if (opcode == OP_MENTOR_BOARD_LIST) {
-      PageResult<Long> res = listIds(stateDao, "SELECT id FROM p12_mentor_board WHERE parent_id=0 ORDER BY id DESC", page, pageSize);
-      fillPageOverrides(overrides, res);
+      var res = MentorReadModel.listBoardPage(stateDao, page, pageSize);
+      fillListOverrides(overrides, res, "BoardList", MentorReadModel.encodeBoardList(res.items()));
       return true;
     }
     if (opcode == OP_MENTOR_BOARD_POST || opcode == OP_MENTOR_BOARD_REPLY) {
@@ -711,6 +712,17 @@ public final class P12FriendMentorService {
 
   public static MentorRankEntry findMentorRank(P12WaveStateDao stateDao, long mentorId) {
     return MentorReadModel.findMentorRank(stateDao, mentorId);
+  }
+
+  private static void fillListOverrides(
+      Map<String, Object> overrides,
+      PageResult<?> page,
+      String listField,
+      ContainerPayload payload) {
+    overrides.put("Page", page.page());
+    overrides.put("PageSize", page.pageSize());
+    overrides.put("TotalPageCount", page.totalPages());
+    overrides.put(listField, payload);
   }
 
   private static void fillPageOverrides(Map<String, Object> overrides, PageResult<Long> page) {

@@ -482,7 +482,24 @@ public final class ZenithSocialRegression {
     expect(casey, P12FriendMentorService.OP_REPLY_MENTOR, replyBob, false);
     expect(bob, P12FriendMentorService.OP_REPLY_MENTOR, replyBob, true);
     expect(bob, P12FriendMentorService.OP_REPLY_MENTOR, replyBob, false);
-    expect(alice, P12FriendMentorService.OP_MENTOR_APPLY_LIST, EMPTY, true);
+    SocialBody applyList =
+        new SocialBody(new Packet(24248, raw(alice, P12FriendMentorService.OP_MENTOR_APPLY_LIST, EMPTY)));
+    check(applyList.number() == 0 && applyList.u16() == 16407 && applyList.u16() == 14652,
+        "mentor apply list header");
+    check(applyList.number() == 1 && applyList.u16() == P12BinaryWireCodec.itemTag16(0)
+        && applyList.u16() == 9249, "mentor apply list item header");
+    check(applyList.oid() == bobRegistId && applyList.oid() == 101L, "mentor apply ids");
+    check(applyList.text().isEmpty() && "Wind".equals(applyList.id()), "mentor apply class and name");
+    check("Mentor".equals(applyList.text()) && "Snow".equals(applyList.text()), "mentor apply title/msg");
+    check(applyList.number() == 47 && applyList.u16() == 0, "mentor apply level/timeType");
+    applyList.u16();
+    applyList.u16();
+    applyList.u16();
+    applyList.u16();
+    check(!applyList.bit() && applyList.u16() == 60949 && applyList.u16() == 30425, "mentor apply tail");
+    check(applyList.oid() > 0L, "mentor apply expired time");
+    check(applyList.u16() == 1 && applyList.u16() == 10 && applyList.number() == 1, "mentor apply page");
+    applyList.done();
     expect(alice, P12FriendMentorService.OP_BREAK_MENTOR, EMPTY, true);
     expect(bob, P12FriendMentorService.OP_DELETE_MENTOR, EMPTY, true);
     check("BROKEN".equals(scalar("SELECT status FROM p12_mentor_binding WHERE id=" + applyId)), "mentor broken");
