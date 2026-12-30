@@ -88,10 +88,6 @@ final class BankLedgerRows {
       throw new IllegalArgumentException("Invalid BankCategory: " + category);
     }
 
-    if (category == 0) {
-      return characterId;
-    }
-
     try (var findGameCharacter =
         connection.prepareStatement(
             "SELECT account_id FROM game_character WHERE id=? AND delete_at IS NULL")) {
@@ -101,7 +97,7 @@ final class BankLedgerRows {
           throw new IllegalArgumentException("Unknown character");
         }
 
-        return rows.getLong(1);
+        return category == 0 ? characterId : rows.getLong(1);
       }
     }
   }
