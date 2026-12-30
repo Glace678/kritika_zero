@@ -14,6 +14,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 import org.jfzr.data.Database;
@@ -34,7 +35,7 @@ public final class LocalizeImporter {
   private final Database db;
 
   public LocalizeImporter(Database inputDb) {
-    this.db = inputDb;
+    this.db = Objects.requireNonNull(inputDb, "database must not be null");
   }
 
   public Report localizeAll() {
@@ -239,6 +240,12 @@ public final class LocalizeImporter {
       if (!hasTable(connection, "character_status_def")) {
         return 0;
       }
+      var statusColumns = SdbRelationSql.columnsOf(connection, "character_status_def");
+      if (!SdbRelationSql.hasColumn(statusColumns, "status_key")
+          || !SdbRelationSql.hasColumn(statusColumns, "cn_name")) {
+        log.warn("跳过 character_status_def 本地化：缺少 status_key 或 cn_name 列");
+        return 0;
+      }
       connection.setAutoCommit(false);
       try {
         int number = updateStatusDefsDirect(connection);
@@ -273,6 +280,7 @@ public final class LocalizeImporter {
         "UPDATE character_status_def SET cn_name = "
             + "(SELECT zh FROM locale_text WHERE key = 'UiAs.Enum.StatusType.StatusType.' || status_key) "
             + "WHERE (cn_name IS NULL OR cn_name = '') "
+            + "AND status_key IS NOT NULL AND status_key <> '' "
             + "AND EXISTS (SELECT 1 FROM locale_text WHERE key = 'UiAs.Enum.StatusType.StatusType.' || status_key)";
     try (Statement statement = connection.createStatement()) {
       return statement.executeUpdate(sql);
@@ -282,7 +290,10 @@ public final class LocalizeImporter {
   private int localizeStatusDefsSnake(Connection connection, Map<String, String> translations)
       throws SQLException {
     var keys = new ArrayList<String>();
-    String missing = "SELECT status_key FROM character_status_def WHERE cn_name IS NULL OR cn_name = ''";
+    String missing =
+        "SELECT status_key FROM character_status_def "
+            + "WHERE (cn_name IS NULL OR cn_name = '') "
+            + "AND status_key IS NOT NULL AND status_key <> ''";
     try (var query = connection.createStatement(); var rows = query.executeQuery(missing)) {
       while (rows.next()) {
         keys.add(rows.getString(1));
@@ -292,7 +303,11 @@ public final class LocalizeImporter {
     String sql = "UPDATE character_status_def SET cn_name = ? WHERE status_key = ?";
     try (var update = connection.prepareStatement(sql)) {
       for (String key : keys) {
-        String translated = translations.get("UiAs.Enum.StatusType.StatusType." + toSnake(key));
+        String snakeKey = toSnake(key);
+        if (snakeKey.isEmpty()) {
+          continue;
+        }
+        String translated = translations.get("UiAs.Enum.StatusType.StatusType." + snakeKey);
         if (translated == null) {
           continue;
         }
@@ -309,6 +324,9 @@ public final class LocalizeImporter {
   }
 
   private static String toSnake(String toSnakeKey) {
+    if (toSnakeKey == null || toSnakeKey.isBlank()) {
+      return "";
+    }
     StringBuilder textBuilder = new StringBuilder(toSnakeKey.length() + 4);
 
     for (int index = 0; index < toSnakeKey.length(); index++) {
