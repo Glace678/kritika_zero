@@ -420,7 +420,8 @@ public final class Phase9Auction {
         listing.listingId()) != 1) {
       return SingleOutcome.NONE;
     }
-    if (!isCharacterActive(conn, listing.sellerId())) {
+    if (!characterExists(conn, listing.sellerId())) {
+      discardEscrowMetadata(conn, listing.itemUid());
       log.warn("Auction expired listing orphan seller: listingId={} sellerId={} itemUid={}",
           listing.listingId(), listing.sellerId(), listing.itemUid());
       return SingleOutcome.NONE;
@@ -435,9 +436,9 @@ public final class Phase9Auction {
   private static SingleOutcome settleBidExpired(Connection conn, Expiring listing, long nowSec)
       throws SQLException {
     boolean bidderActive = isCharacterActive(conn, listing.currentBidderId());
-    boolean sellerActive = isCharacterActive(conn, listing.sellerId());
+    boolean sellerExists = characterExists(conn, listing.sellerId());
     if (bidderActive) {
-      return settleWonExpired(conn, listing, sellerActive, nowSec);
+      return settleWonExpired(conn, listing, sellerExists, nowSec);
     }
     if (exec(conn, "UPDATE auction_listings SET status='EXPIRED' WHERE listing_id=? AND status='ACTIVE'",
         listing.listingId()) != 1) {
@@ -446,7 +447,7 @@ public final class Phase9Auction {
     exec(conn, "UPDATE auction_bids SET status='EXPIRED' WHERE listing_id=? AND status='ACTIVE'",
         listing.listingId());
     settleExpiredBidReservation(conn, listing);
-    if (sellerActive) {
+    if (sellerExists) {
       EscrowedItemSpec spec = loadListingSpec(conn, listing.listingId());
       MailService.deliverEscrowedItem(
           conn, listing.sellerId(), "auction:expire:" + listing.listingId(), "拍卖到期退回",
@@ -456,6 +457,7 @@ public final class Phase9Auction {
           listing.itemUid(), listing.currentBid());
       return new SingleOutcome(1, 0, 0L);
     }
+    discardEscrowMetadata(conn, listing.itemUid());
     log.warn("Auction expired orphan seller and bidder: listingId={} sellerId={} bidderId={} itemUid={} reservedBid={}",
         listing.listingId(), listing.sellerId(), listing.currentBidderId(),
         listing.itemUid(), listing.currentBid());
@@ -483,7 +485,7 @@ public final class Phase9Auction {
   }
 
   private static SingleOutcome settleWonExpired(
-      Connection conn, Expiring listing, boolean sellerActive, long nowSec) throws SQLException {
+      Connection conn, Expiring listing, boolean sellerExists, long nowSec) throws SQLException {
     if (exec(conn, "UPDATE auction_listings SET status='SOLD' WHERE listing_id=? AND status='ACTIVE'",
         listing.listingId()) != 1) {
       return SingleOutcome.NONE;
@@ -495,12 +497,18 @@ public final class Phase9Auction {
     MailService.deliverEscrowedItem(
         conn, listing.currentBidderId(), "auction:win:" + listing.listingId(), "竞拍成功",
         "恭喜您赢得竞拍，请查收附件物品。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", spec);
-    if (sellerActive) {
+    if (sellerExists) {
       MailService.deliverCurrencyMail(
           conn, listing.sellerId(), "auction:proceeds:" + listing.listingId(), "拍卖售出结算",
           "您的物品已成交，扣除手续费后收益已随信寄出。", Math.toIntExact(net), 0L, 0L, AUCTION_SENDER, "AUCTION");
     } else {
-      log.warn("Auction sold orphan seller proceeds undeliverable: listingId={} sellerId={} bidderId={} itemUid={} netProceeds={} fee={}",
+      if (net > 0L && UnifiedGameLedgerRepository.enabled()) {
+        var ledger = new UnifiedGameLedgerRepository(
+            conn, 0x057B, "auction:orphan-proceeds:" + listing.listingId());
+        ledger.forfeitToOrphanEscrow(
+            "escrow:auction:proceeds:" + listing.listingId(), "GOLD", net);
+      }
+      log.warn("Auction sold orphan seller proceeds forfeited to orphan escrow: listingId={} sellerId={} bidderId={} itemUid={} netProceeds={} fee={}",
           listing.listingId(), listing.sellerId(), listing.currentBidderId(),
           listing.itemUid(), net, fee);
     }
