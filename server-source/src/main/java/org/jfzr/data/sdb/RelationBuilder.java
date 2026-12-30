@@ -116,7 +116,7 @@ public final class RelationBuilder {
     try {
       return SdbRelationPointers.fill(connection, pointer);
     } catch (Exception failure) {
-      log.debug("指针 {}.{} 失败: {}", pointer.table(), pointer.column(), failure.toString());
+      log.warn("指针 {}.{} 失败: {}", pointer.table(), pointer.column(), failure.toString());
       return -1L;
     }
   }
@@ -249,7 +249,7 @@ public final class RelationBuilder {
 
   private static boolean indexChildren(Connection connection, String name) throws SQLException {
     String table = quote(name);
-    String linked = "_parent_row_id IS NOT NULL AND _parent_row_id NOT IN ('0','')";
+    String linked = positiveParentRowIdSql("_parent_row_id");
     if (scalar(connection, "SELECT EXISTS(SELECT 1 FROM " + table + " WHERE " + linked + ")") == 0) {
       return false;
     }
@@ -268,11 +268,15 @@ public final class RelationBuilder {
     try (var connection = db.open()) {
       connection.setAutoCommit(false);
       try {
-        if (tableExists(connection, "ShopInfo")) {
+        if (hasAllColumns(connection, "ShopInfo", "row_id", "Id", "src_file")) {
           classifyShops(connection);
+        } else if (tableExists(connection, "ShopInfo")) {
+          log.debug("跳过 ShopInfo 规范行分类（缺少必需列 row_id/Id/src_file）");
         }
-        if (tableExists(connection, "SellItem")) {
+        if (hasAllColumns(connection, "SellItem", "_parent_table")) {
           updateSellItemRowKind(connection);
+        } else if (tableExists(connection, "SellItem")) {
+          log.debug("跳过 SellItem RowKind 回填（缺少必需列 _parent_table）");
         }
         connection.commit();
       } catch (Exception failure) {
@@ -327,7 +331,8 @@ public final class RelationBuilder {
 
   private long buildContextualSellItem() throws Exception {
     try (Connection connection = this.db.open()) {
-      if (!tableExists(connection, "SellItem")) {
+      if (!hasContextualSellItemSchema(connection)) {
+        log.debug("跳过 SellItem 商品上下文指针重建（缺少依赖表或必需列）");
         return 0L;
       }
 
@@ -354,18 +359,39 @@ public final class RelationBuilder {
     }
   }
 
+  private static boolean hasContextualSellItemSchema(Connection connection) throws SQLException {
+    return hasAllColumns(
+            connection, "SellItem", "row_id", "Id", "SellItemId",
+            "_parent_table", "_parent_type", "_parent_row_id", "RowKind")
+        && hasAllColumns(connection, "LimitedNpcShopItemInfo", "row_id", "Id", "Shop_row_id")
+        && hasAllColumns(connection, "ShopInfo", "row_id", "Id", "IsCanonical");
+  }
+
   private static void populateContextualSellItem(Connection connection) throws Exception {
     addColumn(connection, "SellItem", "Shop_row_id", "INTEGER");
     addColumn(connection, "SellItem", "SellItemRef_row_id", "INTEGER");
     addColumn(connection, "SellItem", "SellItemRef_shop_id", "TEXT");
+    String validParent = positiveParentRowIdSql("_parent_row_id");
+    String validChildParent = positiveParentRowIdSql("si._parent_row_id");
 
     try (Statement statement = connection.createStatement()) {
       statement.executeUpdate(
-          "UPDATE SellItem SET Shop_row_id = CASE WHEN _parent_table = 'ShopInfo' THEN CAST(_parent_row_id AS INTEGER) ELSE (SELECT l.Shop_row_id FROM LimitedNpcShopItemInfo l WHERE l.row_id = CAST(SellItem._parent_row_id AS INTEGER)) END");
+          "UPDATE SellItem SET Shop_row_id = CASE WHEN " + validParent
+              + " THEN CASE WHEN _parent_table = 'ShopInfo' THEN CAST(_parent_row_id AS INTEGER)"
+              + " ELSE (SELECT l.Shop_row_id FROM LimitedNpcShopItemInfo l"
+              + " WHERE l.row_id = CAST(SellItem._parent_row_id AS INTEGER)) END ELSE NULL END");
       statement.executeUpdate(
-          "UPDATE SellItem SET SellItemRef_shop_id = (SELECT l.Id FROM LimitedNpcShopItemInfo l WHERE l.row_id = CAST(SellItem._parent_row_id AS INTEGER))");
+          "UPDATE SellItem SET SellItemRef_shop_id = CASE WHEN " + validParent
+              + " THEN (SELECT l.Id FROM LimitedNpcShopItemInfo l"
+              + " WHERE l.row_id = CAST(SellItem._parent_row_id AS INTEGER)) ELSE NULL END");
       statement.executeUpdate(
-          "UPDATE SellItem SET SellItemRef_row_id = (SELECT si.row_id FROM SellItem si JOIN ShopInfo sp ON CAST(si._parent_row_id AS INTEGER) = sp.row_id WHERE si._parent_type = 'Apple::Sdb::ShopInfo'   AND sp.Id = SellItem.SellItemRef_shop_id   AND si.Id = SellItem.SellItemId ORDER BY (sp.IsCanonical = 1) DESC, si.row_id LIMIT 1) WHERE SellItemId IS NOT NULL AND SellItemId <> ''");
+          "UPDATE SellItem SET SellItemRef_row_id = ("
+              + "SELECT si.row_id FROM SellItem si"
+              + " JOIN ShopInfo sp ON CAST(si._parent_row_id AS INTEGER) = sp.row_id"
+              + " WHERE si._parent_type = 'Apple::Sdb::ShopInfo' AND " + validChildParent
+              + " AND sp.Id = SellItem.SellItemRef_shop_id AND si.Id = SellItem.SellItemId"
+              + " ORDER BY (sp.IsCanonical = 1) DESC, si.row_id LIMIT 1)"
+              + " WHERE SellItemId IS NOT NULL AND SellItemId <> ''");
       statement.executeUpdate(
           "CREATE INDEX IF NOT EXISTS idx_SellItem_Shop_row_id ON SellItem (Shop_row_id)");
       statement.executeUpdate(
