@@ -656,10 +656,13 @@ public final class P12DeepeningRegression {
         database, alice, new Packet(P12EconomyService.OP_CASH_EXCHANGE_UNREGISTER, cancelBody), p -> {});
     check(queryWallet(database, 101)[0] == 39000L, "Second cancel does NOT double-refund");
 
+    P12WaveStateDao dao = new P12WaveStateDao(database);
+    P12EconomyService.openBettingRound(dao, 1, System.currentTimeMillis() + 60_000L, 0);
     byte[] betBody = new PacketWriter().u32(1).u32(1000).toByteArray();
     P12WaveRouter.dispatch(
         database, alice, new Packet(P12EconomyService.OP_BETTING_REQUEST, betBody), p -> {});
     check(queryWallet(database, 101)[0] == 38000L, "Betting deducted 1000 stake");
+    P12EconomyService.settleBettingRound(dao, 1, 1, "Alice");
     P12WaveRouter.dispatch(
         database, alice, new Packet(P12EconomyService.OP_BETTING_REWARD, new byte[0]), p -> {});
     check(queryWallet(database, 101)[0] == 39000L, "Betting reward paid once");

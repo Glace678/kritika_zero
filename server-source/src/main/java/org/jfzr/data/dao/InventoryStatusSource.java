@@ -11,13 +11,20 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import javax.xml.stream.XMLStreamReader;
 import org.jfzr.protocol.ItemHash;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
 final class InventoryStatusSource {
+  private static final Logger LOG = LoggerFactory.getLogger(InventoryStatusSource.class);
+  private static final int MAX_WARNED_KEYS = 256;
+  private static final Set<String> WARNED_NON_FINITE_KEYS = ConcurrentHashMap.newKeySet();
   private static final String BASE_STATUS_ID = """
       SELECT i.EquipInfo_BaseStatusId FROM character_inventory v
       JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
@@ -119,7 +126,7 @@ final class InventoryStatusSource {
       }
       float minimum = Float.parseFloat(bounds[0].trim());
       float maximum = Float.parseFloat(bounds[1].trim());
-      if (minimum != maximum) {
+      if (!Float.isFinite(minimum) || !Float.isFinite(maximum) || minimum != maximum) {
         continue;
       }
       String increase = status.value("IncreaseType");
@@ -246,7 +253,14 @@ final class InventoryStatusSource {
       }
       value = bounds[0].trim();
     }
-    into.put(key, Float.parseFloat(value));
+    float parsed = Float.parseFloat(value);
+    if (!Float.isFinite(parsed)) {
+      if (WARNED_NON_FINITE_KEYS.size() < MAX_WARNED_KEYS && WARNED_NON_FINITE_KEYS.add(key)) {
+        LOG.warn("Ignoring non-finite XML status value '{}' for key '{}'", value, key);
+      }
+      return;
+    }
+    into.put(key, parsed);
   }
 
   // A handler consumes its entire child. Text and comments are never mistaken for field names.

@@ -409,21 +409,13 @@ public final class StageCombatState {
     return StageWaveSession.planAdditionalNpcPop(this, payload);
   }
 
-  public int nextWaveSerial() {
-    return waveSerials.next();
-  }
-
-  public void noteWaveSerial(int actorSerial) {
-    waveSerials.emitted(actorSerial);
-  }
-
-  public int waveSpawnedCount() {
-    return waveSerials.publishedCount();
-  }
-
-  public void resetWaveSerials() {
-    waveSerials.clearSector();
-  }
+  public int nextWaveSerial() { return waveSerials.next(); }
+  public void noteWaveSerial(int actorSerial) { waveSerials.emitted(actorSerial); }
+  public int waveSpawnedCount() { return waveSerials.publishedCount(); }
+  public void resetWaveSerials() { waveSerials.clearSector(); }
+  public void registerSummonedNpc(int serial, String stageId) { roster.registerSummonedNpc(serial, stageId); }
+  public boolean isSummonedNpc(int serial) { return roster.isSummonedNpc(serial); }
+  public List<String> takeSummonedDeaths() { return roster.takeSummonedDeaths(); }
 
   public synchronized Map<Integer, byte[]> takeWaveBodies() {
     return StageWaveSession.takeWaveBodies(this);

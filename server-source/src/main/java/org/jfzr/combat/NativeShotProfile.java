@@ -11,10 +11,12 @@ import java.util.List;
 import java.util.Set;
 import org.jfzr.protocol.ItemHash;
 
-record NativeShotProfile(
+public record NativeShotProfile(
     String id, String type, float sx, float sy, float sz, String shape, List<Double> size,
     String freeze, float freezeTime, float animation, float speed, float duration,
     float interval, int contacts, int ttl, String actionGroup, String action, int prefixEnd) {
+
+  public static final double MELEE_CONTACT_OFFSET = 100.0;
 
   static NativeShotProfile decode(ByteBuffer packet, int hash) {
     require(packet.position() == 0 && packet.limit() > 0 && packet.limit() <= 65536 && packet.limit() % 1024 == 0);
@@ -85,6 +87,38 @@ record NativeShotProfile(
         && size.stream().allMatch(number -> number > 0.0) && speed == 0
         && duration > 0 && duration <= 6 && interval > 0 && interval <= duration
         && contacts > 0 && contacts <= 256 && (contacts - 1) * (double) interval < duration && ttl > 0;
+  }
+
+  public boolean movingProjectile() {
+    return "ATTACK".equals(type) && speed > 0f && duration > 0f && contacts > 0 && ttl > 0;
+  }
+
+  public int maxPierceContacts() {
+    return Math.max(0, contacts);
+  }
+
+  public double maxTravelDistance() {
+    if (!movingProjectile()) {
+      return 0.0;
+    }
+    double travel = (double) speed * (double) duration;
+    return Double.isFinite(travel) && travel > 0.0 ? travel : 0.0;
+  }
+
+  public static long minFlightTimeNanos(double distance, double speed, long latencyToleranceNanos) {
+    if (!Double.isFinite(distance)
+        || !Double.isFinite(speed)
+        || distance <= MELEE_CONTACT_OFFSET
+        || speed <= 0.0) {
+      return 0L;
+    }
+    double rawNanos = ((distance - MELEE_CONTACT_OFFSET) / speed) * 1_000_000_000.0;
+    if (!Double.isFinite(rawNanos) || rawNanos <= 0.0) {
+      return 0L;
+    }
+    long travelNanos = rawNanos >= Long.MAX_VALUE ? Long.MAX_VALUE : Math.round(rawNanos);
+    long tolerance = Math.max(0L, latencyToleranceNanos);
+    return travelNanos <= tolerance ? 0L : travelNanos - tolerance;
   }
 
   private static void require(boolean valid) {
