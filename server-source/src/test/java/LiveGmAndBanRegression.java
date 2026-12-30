@@ -147,6 +147,7 @@ public final class LiveGmAndBanRegression {
         verifySecurityDenialAndViewAudit(db, base);
       }
       verifyMutePersistenceAcrossRestart(db, sessions);
+      verifyMailIdempotencyAndRestart(db, sessions);
       verifyGmRoleGrantAuditOfflineAndRestart(db, sessions);
       verifyLegacyGmRolesMigrationAndUniqueIndex(dir);
       verifyAdminBindHostIpRejection(dir);
@@ -3355,6 +3356,309 @@ public final class LiveGmAndBanRegression {
         Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray());
     try (var restartedAgain = new AdminControlPlane(db, sessions, 0, freshSecrets2, true)) {
       ok(!ServerTuning.silenced(db, 10), "unmute persists across subsequent restart");
+    }
+  }
+
+  private static String extractJsonArray(String json, String key) {
+    String pat = "\"" + key + "\":[";
+    int idx = json.indexOf(pat);
+    if (idx < 0) {
+      throw new AssertionError("Missing array key " + key + " in " + json);
+    }
+    int start = idx + pat.length() - 1;
+    int end = json.indexOf(']', start);
+    if (end < 0) {
+      throw new AssertionError("Unterminated array key " + key + " in " + json);
+    }
+    return json.substring(start, end + 1);
+  }
+
+  private static void verifyMailIdempotencyAndRestart(
+      Database db, SessionManager sessions) throws Exception {
+    final String batchId1;
+    final long auditId1;
+    final String mailIds1;
+    final long mailCountBeforeRestart;
+
+    Map<String, char[]> secrets1 =
+        Map.of(
+            "admin", "Adm1n-Strong#2026!LiveGM".toCharArray(),
+            "operator", "Oper-Strong#2026!LiveGM".toCharArray());
+    try (var plane1 = new AdminControlPlane(db, sessions, 0, secrets1, true)) {
+      String base = "http://127.0.0.1:" + plane1.port();
+      var adminClient = HttpClient.newHttpClient();
+      var opClient = HttpClient.newHttpClient();
+
+      var aLogin =
+          post(
+              adminClient,
+              base + "/api/login",
+              null,
+              null,
+              form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+      ok(aLogin.statusCode() == 200, "idempotency test admin login 200");
+      String aCookie = extractCookie(aLogin);
+      String aCsrf = extractJsonString(aLogin.body(), "csrf");
+
+      var opLogin =
+          post(
+              opClient,
+              base + "/api/login",
+              null,
+              null,
+              form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+      ok(opLogin.statusCode() == 200, "idempotency test operator login 200");
+      String opCookie = extractCookie(opLogin);
+      String opCsrf = extractJsonString(opLogin.body(), "csrf");
+
+      long mailBefore = countRowsIfTableExists(db, "track2_mail");
+      long dispatchBefore = countRowsIfTableExists(db, "p9_gm_mail_dispatches");
+      long sendAuditBefore = countAuditByAction(db, "send_mail");
+
+      String firstBody =
+          form(
+              "action", "send_mail",
+              "owner", "10",
+              "title", "幂等测试奖励",
+              "message", "首笔发放内容",
+              "gold", "500",
+              "item", "Event_Bind_EnhanceStone",
+              "qty", "3",
+              "idempotency_key", "idem-mail-001");
+      var firstRes = post(adminClient, base + "/api/gm", aCookie, aCsrf, firstBody);
+      ok(
+          firstRes.statusCode() == 200
+              && firstRes.body().contains("\"sentCount\":1")
+              && !firstRes.body().contains("\"idempotentReplay\":true"),
+          "first idempotent send_mail succeeds got=" + firstRes.body());
+      batchId1 = extractJsonString(firstRes.body(), "batchId");
+      auditId1 = extractJsonLong(firstRes.body(), "auditId");
+      mailIds1 = extractJsonArray(firstRes.body(), "mailIds");
+      ok(
+          countRowsIfTableExists(db, "track2_mail") == mailBefore + 1
+              && countRowsIfTableExists(db, "p9_gm_mail_dispatches") == dispatchBefore + 1
+              && countAuditByAction(db, "send_mail") == sendAuditBefore + 1,
+          "first idempotent send_mail writes single mail, dispatch, and audit row");
+
+      // Replay exact same key & payload
+      var replayRes = post(adminClient, base + "/api/gm", aCookie, aCsrf, firstBody);
+      ok(
+          replayRes.statusCode() == 200
+              && replayRes.body().contains("\"idempotentReplay\":true")
+              && replayRes.body().contains("\"sentCount\":1")
+              && batchId1.equals(extractJsonString(replayRes.body(), "batchId"))
+              && auditId1 == extractJsonLong(replayRes.body(), "auditId")
+              && mailIds1.equals(extractJsonArray(replayRes.body(), "mailIds")),
+          "idempotent replay returns identical batchId/mailIds/auditId got=" + replayRes.body());
+      ok(
+          countRowsIfTableExists(db, "track2_mail") == mailBefore + 1
+              && countRowsIfTableExists(db, "p9_gm_mail_dispatches") == dispatchBefore + 1
+              && countAuditByAction(db, "send_mail") == sendAuditBefore + 1,
+          "idempotent replay writes zero duplicate mail, dispatch, or audit rows");
+
+      // Same key with modified gold / owner / title / actor -> 400 conflict, zero writes
+      var conflictGold =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              aCsrf,
+              form(
+                  "action", "send_mail",
+                  "owner", "10",
+                  "title", "幂等测试奖励",
+                  "message", "首笔发放内容",
+                  "gold", "501",
+                  "item", "Event_Bind_EnhanceStone",
+                  "qty", "3",
+                  "idempotency_key", "idem-mail-001"));
+      ok(
+          conflictGold.statusCode() == 400 && conflictGold.body().contains("invalid_request"),
+          "idempotency conflict on gold rejected 400 got=" + conflictGold.statusCode());
+
+      var conflictOwner =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              aCsrf,
+              form(
+                  "action", "send_mail",
+                  "owner", "20",
+                  "title", "幂等测试奖励",
+                  "message", "首笔发放内容",
+                  "gold", "500",
+                  "item", "Event_Bind_EnhanceStone",
+                  "qty", "3",
+                  "idempotency_key", "idem-mail-001"));
+      ok(
+          conflictOwner.statusCode() == 400 && conflictOwner.body().contains("invalid_request"),
+          "idempotency conflict on owner rejected 400 got=" + conflictOwner.statusCode());
+
+      var conflictActor = post(opClient, base + "/api/gm", opCookie, opCsrf, firstBody);
+      ok(
+          conflictActor.statusCode() == 400 && conflictActor.body().contains("invalid_request"),
+          "idempotency conflict on different actor rejected 400 got=" + conflictActor.statusCode());
+
+      // Invalid idempotency_key formats rejected 400
+      for (String badKey : List.of("bad key", "k".repeat(65), "bad\nkey")) {
+        var badKeyRes =
+            post(
+                adminClient,
+                base + "/api/gm",
+                aCookie,
+                aCsrf,
+                form(
+                    "action", "send_mail",
+                    "owner", "10",
+                    "gold", "10",
+                    "idempotency_key", badKey));
+        ok(badKeyRes.statusCode() == 400, "invalid idempotency_key rejected 400");
+      }
+      ok(
+          countRowsIfTableExists(db, "track2_mail") == mailBefore + 1,
+          "conflicts and invalid keys write zero track2_mail rows");
+
+      // Quota non-consumption on replay & quota failure does not occupy key
+      String opFirstBody =
+          form(
+              "action", "send_mail",
+              "owner", "10",
+              "title", "配额幂等首笔",
+              "gold", "10",
+              "idempotency_key", "idem-op-quota-1");
+      var opFirst = post(opClient, base + "/api/gm", opCookie, opCsrf, opFirstBody);
+      ok(opFirst.statusCode() == 200, "operator first idempotent send ok");
+      long mailAfterOpFirst = countRowsIfTableExists(db, "track2_mail");
+      for (int i = 0; i < 11; i++) {
+        var opReplay = post(opClient, base + "/api/gm", opCookie, opCsrf, opFirstBody);
+        ok(
+            opReplay.statusCode() == 200
+                && opReplay.body().contains("\"idempotentReplay\":true"),
+            "operator replay does not consume quota at i=" + i);
+      }
+      ok(
+          countRowsIfTableExists(db, "track2_mail") == mailAfterOpFirst,
+          "11 operator replays write zero extra mail rows");
+      for (int i = 2; i <= 10; i++) {
+        var opNext =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form(
+                    "action", "send_mail",
+                    "owner", "10",
+                    "title", "配额幂等" + i,
+                    "gold", "10",
+                    "idempotency_key", "idem-op-quota-" + i));
+        ok(opNext.statusCode() == 200, "operator distinct send within quota ok at i=" + i);
+      }
+      var opOverQuota =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form(
+                  "action", "send_mail",
+                  "owner", "10",
+                  "title", "配额超限不占键",
+                  "gold", "10",
+                  "idempotency_key", "idem-op-quota-exceeded"));
+      ok(opOverQuota.statusCode() == 400, "operator 11th distinct send rejected 400 by quota");
+      try (var conn = db.open()) {
+        ok(
+            AdminSupport.scalar(
+                    conn,
+                    "SELECT COUNT(*) FROM p9_gm_mail_idempotency WHERE idempotency_key=?",
+                    "idem-op-quota-exceeded")
+                == 0,
+            "quota-rejected send_mail does not occupy idempotency ledger");
+      }
+
+      // System property jfzr.p9.requireMailIdempotencyKey=true
+      System.setProperty("jfzr.p9.requireMailIdempotencyKey", "true");
+      try {
+        var missingKeyRes =
+            post(
+                adminClient,
+                base + "/api/gm",
+                aCookie,
+                aCsrf,
+                form("action", "send_mail", "owner", "10", "title", "缺键校验", "gold", "10"));
+        ok(
+            missingKeyRes.statusCode() == 400,
+            "requireMailIdempotencyKey=true rejects missing key 400 got="
+                + missingKeyRes.statusCode());
+        var withKeyRes =
+            post(
+                adminClient,
+                base + "/api/gm",
+                aCookie,
+                aCsrf,
+                form(
+                    "action", "send_mail",
+                    "owner", "10",
+                    "title", "带键校验",
+                    "gold", "10",
+                    "idempotency_key", "idem-required-ok-1"));
+        ok(
+            withKeyRes.statusCode() == 200,
+            "requireMailIdempotencyKey=true accepts valid key 200");
+      } finally {
+        System.clearProperty("jfzr.p9.requireMailIdempotencyKey");
+      }
+
+      mailCountBeforeRestart = countRowsIfTableExists(db, "track2_mail");
+    }
+
+    // Restart AdminControlPlane and replay persisted idempotency key
+    Map<String, char[]> secrets2 = Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray());
+    try (var plane2 = new AdminControlPlane(db, sessions, 0, secrets2, true)) {
+      String base2 = "http://127.0.0.1:" + plane2.port();
+      var adminClient2 = HttpClient.newHttpClient();
+      var aLogin2 =
+          post(
+              adminClient2,
+              base2 + "/api/login",
+              null,
+              null,
+              form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+      ok(aLogin2.statusCode() == 200, "restarted idempotency admin login 200");
+      String aCookie2 = extractCookie(aLogin2);
+      String aCsrf2 = extractJsonString(aLogin2.body(), "csrf");
+
+      var restartReplay =
+          post(
+              adminClient2,
+              base2 + "/api/gm",
+              aCookie2,
+              aCsrf2,
+              form(
+                  "action", "send_mail",
+                  "owner", "10",
+                  "title", "幂等测试奖励",
+                  "message", "首笔发放内容",
+                  "gold", "500",
+                  "item", "Event_Bind_EnhanceStone",
+                  "qty", "3",
+                  "idempotency_key", "idem-mail-001"));
+      ok(
+          restartReplay.statusCode() == 200
+              && restartReplay.body().contains("\"idempotentReplay\":true")
+              && batchId1.equals(extractJsonString(restartReplay.body(), "batchId"))
+              && auditId1 == extractJsonLong(restartReplay.body(), "auditId")
+              && mailIds1.equals(extractJsonArray(restartReplay.body(), "mailIds")),
+          "replayed key after restart returns original batchId/mailIds/auditId got="
+              + restartReplay.body());
+      ok(
+          countRowsIfTableExists(db, "track2_mail") == mailCountBeforeRestart,
+          "replayed key after restart writes zero track2_mail rows");
+      try (var conn = db.open()) {
+        ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after mail idempotency tests");
+      }
     }
   }
 
