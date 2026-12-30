@@ -97,6 +97,7 @@ public final class PhaseDEconomyRegression {
       AuctionExpiryAndPriceRegression.wireStackAndUnifiedLimit();
       testTradeDisconnectAutoCancel(db);
       testTradeConcurrentInviteAntiOverwrite(db);
+      testTradeTargetValidationAndPendingTargetCancel(db);
       testTradeTimeoutAutoSweep(db);
       testFullBagPartialStackTradeRefund(db);
       testFullBagEquipmentRefundToMail(db);
@@ -1302,8 +1303,61 @@ public final class PhaseDEconomyRegression {
     svc.cancelTrade(2L, opened.tradeId());
   }
 
+  private static void testTradeTargetValidationAndPendingTargetCancel(Database db) throws Exception {
+    exec(db, "INSERT OR REPLACE INTO game_character(id,name,gold,dia,level,delete_at) "
+        + "VALUES (29,'SoftDeletedChar',5000,1000,60,'2026-01-01')");
+    var svc = new TradeTransactionService(db);
+
+    expectIllegalArg(() -> svc.beginTrade(1L, "Alice"), "self trade rejected");
+    expectIllegalArg(() -> svc.beginTrade(1L, "NoSuchPlayer_999"), "ghost target rejected");
+    expectIllegalArg(() -> svc.beginTrade(1L, "SoftDeletedChar"), "soft-deleted target rejected");
+    check(scalar(db, "SELECT count(*) FROM trade_sessions WHERE initiator_id=1 AND status='PENDING'") == 0L,
+        "invalid beginTrade writes no pending session");
+
+    var pending = svc.beginTrade(1L, "Bob");
+    String tid = pending.tradeId();
+    check("PENDING".equals(pending.status()) && "Bob".equals(pending.targetName()),
+        "valid invite to active target Bob created");
+
+    // Invited target cannot mutate escrow or confirm before accepting.
+    expectIllegalArg(() -> svc.putItem(2L, tid, 0, 0, 1, 2001L), "pending target putItem rejected");
+    expectIllegalArg(() -> svc.putCurrency(2L, tid, "GOLD", 10L), "pending target putCurrency rejected");
+    expectIllegalArg(() -> svc.putCurrencyOffer(2L, tid, 10L, 0L), "pending target putCurrencyOffer rejected");
+    expectIllegalArg(() -> svc.firstConfirm(2L, tid), "pending target firstConfirm rejected");
+
+    // Unrelated third-party Carol cannot cancel Bob's pending invite.
+    expectIllegalArg(() -> svc.cancelTrade(3L, tid), "third-party cancel of pending invite rejected");
+    check("PENDING".equals(svc.getSession(tid).status()), "pending invite unchanged after third-party cancel");
+
+    // Invited target Bob cancels PENDING invite and immediately unblocks Carol.
+    var cancelled = svc.cancelTrade(2L, tid);
+    check("ROLLED_BACK".equals(cancelled.status()), "pending target cancel rolls back session");
+    var carolInvite = svc.beginTrade(3L, "Bob");
+    check("PENDING".equals(carolInvite.status()) && carolInvite.initiatorId() == 3L,
+        "third-party Carol immediately unblocked after Bob cancels pending invite");
+
+    // Invited target disconnect clears pending invite and unblocks subsequent invites.
+    P12SocialService.onCharacterDisconnect(db, 2L);
+    check("ROLLED_BACK".equals(svc.getSession(carolInvite.tradeId()).status()),
+        "pending target disconnect rolls back pending invite");
+    var aliceRetry = svc.beginTrade(1L, "Bob");
+    check("PENDING".equals(aliceRetry.status()), "target unblocked after pending target disconnect");
+    svc.cancelTrade(2L, aliceRetry.tradeId());
+  }
+
+  private static void expectIllegalArg(ThrowingRunnable action, String label) throws Exception {
+    try {
+      action.run();
+    } catch (IllegalArgumentException expected) {
+      checks++;
+      return;
+    }
+    throw new AssertionError("Expected IllegalArgumentException: " + label);
+  }
+
   private static void testTradeTimeoutAutoSweep(Database db) throws Exception {
-    exec(db, "INSERT INTO game_character(id,name,gold,dia,level) VALUES (4,'Dave',5000,1000,60)");
+    exec(db, "INSERT INTO game_character(id,name,gold,dia,level) VALUES "
+        + "(4,'Dave',5000,1000,60),(5,'Eve',5000,1000,60)");
     var svc = new TradeTransactionService(db);
     AssetTotals initial = snapshotAssets(db);
     long now = Instant.now().getEpochSecond();
