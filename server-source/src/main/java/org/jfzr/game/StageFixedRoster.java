@@ -13,6 +13,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
+import org.jfzr.data.dao.QuestSceneDao;
 import org.jfzr.protocol.NpcSpawnCodec;
 import org.jfzr.protocol.NpcVitalSync;
 import org.jfzr.protocol.Packet;
@@ -43,7 +44,80 @@ final class StageFixedRoster {
       clientSession.questNpc(nextWaveSerial, fixed2.id);
       entries.add(buildFixedPacket(clientSession, fixed2, nextWaveSerial));
     }
+    appendQuestDynamicSpawns(clientSession, currentStage, currentSector, orderedLookup, entries);
     return List.copyOf(entries);
+  }
+
+  private void appendQuestDynamicSpawns(
+      Session clientSession,
+      String currentStage,
+      String currentSector,
+      Map<String, Fixed> orderedLookup,
+      List<Packet> entries) {
+    if (clientSession.villageEntry()
+        || clientSession.characterId() <= 0
+        || clientSession.clearedSectors().contains(currentStage + "/" + currentSector)) {
+      return;
+    }
+    List<QuestSceneDao.DynamicSpawn> spawns =
+        new QuestSceneDao(this.context.database())
+            .dynamicSpawns(
+                (long) clientSession.characterId(),
+                currentStage,
+                currentSector,
+                clientSession.dungeonDifficulty());
+    for (QuestSceneDao.DynamicSpawn spawn : spawns) {
+      if (orderedLookup.containsKey(spawn.npcId())) {
+        continue;
+      }
+      int serial = clientSession.stageRoom().combat().nextWaveSerial();
+      clientSession.questNpc(serial, spawn.npcId());
+      entries.add(buildDynamicPacket(clientSession, spawn, serial));
+    }
+  }
+
+  private Packet buildDynamicPacket(
+      Session clientSession, QuestSceneDao.DynamicSpawn spawn, int serial) {
+    NpcSpawnCodec.CreateNpc createNpc =
+        NpcSpawnCodec.wave(
+            spawn.npcId(),
+            spawn.defaultActionId(),
+            serial,
+            clientSession.playerSerial(),
+            spawn.x(),
+            spawn.z(),
+            spawn.dx(),
+            spawn.dy(),
+            spawn.dz(),
+            0L,
+            spawn.sx(),
+            spawn.sy(),
+            spawn.sz());
+    createNpc =
+        new NpcSpawnCodec.CreateNpc(
+            createNpc.npcId(),
+            spawn.teamId(),
+            createNpc.defaultActionId(),
+            spawn.locationId(),
+            createNpc.serial(),
+            createNpc.masterSerial(),
+            createNpc.requestSerial(),
+            createNpc.ownerSerial(),
+            createNpc.hp(),
+            createNpc.mp(),
+            createNpc.maxHp(),
+            createNpc.maxMp(),
+            ThreadLocalRandom.current().nextInt(),
+            createNpc.level(),
+            createNpc.miscIndex(),
+            createNpc.position(),
+            createNpc.direction(),
+            createNpc.scale(),
+            createNpc.flags(),
+            createNpc.statusBundle(),
+            createNpc.buffs());
+    return NpcVitalSync.rewrite(
+        this.context, clientSession, new Packet(27988, NpcSpawnCodec.encode(createNpc)));
   }
 
   private static void readSectorFixedNpcs(

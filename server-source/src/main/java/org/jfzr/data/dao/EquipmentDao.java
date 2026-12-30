@@ -69,7 +69,7 @@ public final class EquipmentDao {
     EquipmentSlots.ensureDefaults(this, ensureDefaultsId, ensureDefaultsIndex);
   }
 
-  record CachedGear(long revision, EquipmentSnapshot snapshot) {}
+  record CachedGear(long revision, EquipmentSnapshot snapshot, long nextExpireEpochMs) {}
 
   final java.util.LinkedHashMap<Long, CachedGear> snapshots =
       new java.util.LinkedHashMap<>(32, .75f, true);
