@@ -67,17 +67,17 @@ public final class ClientUplinkTable {
         41269,
         1,
         "ToServer::RankSystem::GetWeeklyDpsTopRankersName",
-        "No offline global ranking entrants");
+        "Weekly DPS top 2 rankers queried from rank_dps_record via P4ReadOnlyQueries");
     put(
         19385,
-        0,
+        1,
         "ToServer::RankSystem::GetWorldBossReward",
-        "Native identity verified; reward state contract pending");
+        "World boss reward state queried via P4ReadOnlyQueries / WorldBossQueries");
     put(
         50006,
-        0,
+        1,
         "ToServer::RankSystem::GetWorldBossInfo",
-        "Native identity verified; arena behavior pending");
+        "World boss info queried via P4ReadOnlyQueries / WorldBossQueries");
     put(
         19958,
         0,
@@ -88,7 +88,7 @@ public final class ClientUplinkTable {
         12058,
         1,
         "ToServer::PvpSystem::GetPvpTournamentFinalPlayerIds",
-        "No local tournament finalists");
+        "Empty pair until tournament finalist table is implemented");
     put(
         30880,
         1,
@@ -102,7 +102,7 @@ public final class ClientUplinkTable {
         55371,
         1,
         "ToServer::GuildExpeditionSystem::RequestGuildExpeditionTopRankList",
-        "Verified empty offline ranking");
+        "Verified empty offline ranking (blocked: native writer 01824600 not exported)");
     put(
         65242,
         1,

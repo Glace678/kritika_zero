@@ -845,7 +845,10 @@ public final class PhaseEPvpRaidRegression {
   private static void testOpcodeCoverageCounts() {
     check(PvpMatchService.SUPPORTED_OPCODES.size() == 57, "57 unique PvpSystem ops (62 wire rows)");
     check(RaidInstanceService.SUPPORTED_OPCODES.size() == 28, "28 RaidSystem ops");
-    check(RankingPersistenceService.SUPPORTED_OPCODES.size() == 25, "25 RankSystem ops");
+    check(RankingPersistenceService.SUPPORTED_OPCODES.size() == 22, "22 RankSystem ops (3 owned by P4ReadOnlyQueries)");
+    check(!RankingPersistenceService.supports(0x4BB9), "0x4BB9 owned by P4ReadOnlyQueries");
+    check(!RankingPersistenceService.supports(0xC356), "0xC356 owned by P4ReadOnlyQueries");
+    check(!RankingPersistenceService.supports(0xA135), "0xA135 owned by P4ReadOnlyQueries");
     check(GuildExpeditionService.SUPPORTED_OPCODES.size() == 6, "6 GuildExpeditionSystem ops");
     check(PartyMiniGameService.SUPPORTED_OPCODES.size() == 7, "7 PartyMiniGameSystem ops");
   }
