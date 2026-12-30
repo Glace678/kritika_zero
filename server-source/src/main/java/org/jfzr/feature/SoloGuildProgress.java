@@ -83,11 +83,55 @@ public final class SoloGuildProgress {
   static void configure(Database database, AppearanceCatalog rules) throws SQLException {
     try (var connection = database.open();
         var tx = new WriteTxn(connection)) {
-      saveGuildRules(connection, rules);
-      saveGuildThresholds(connection, rules.thresholds);
+      boolean changed = !matchesGuildRule(connection, rules);
+      if (changed) {
+        saveGuildRules(connection, rules);
+      }
+      if (!matchesGuildThresholds(connection, rules.thresholds)) {
+        saveGuildThresholds(connection, rules.thresholds);
+        changed = true;
+      }
+      if (changed && !(matchesGuildRule(connection, rules)
+          && matchesGuildThresholds(connection, rules.thresholds))) {
+        throw new SQLException("Guild catalog readback differs");
+      }
       tx.commit();
       CATALOGS.put(database, rules);
     }
+  }
+
+  private static boolean matchesGuildRule(Connection connection, AppearanceCatalog rules)
+      throws SQLException {
+    String sql = "SELECT 1 FROM p3_guild_rule WHERE id=1 AND fatigue=? AND sp=? AND skill=?";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setInt(1, rules.fatigueXp);
+      query.setInt(2, rules.spPerLevel);
+      query.setString(3, rules.soloPassive);
+      try (var row = query.executeQuery()) {
+        return row.next();
+      }
+    }
+  }
+
+  private static boolean matchesGuildThresholds(Connection connection, List<Integer> thresholds)
+      throws SQLException {
+    String sql = "SELECT level,threshold FROM p3_guild_level WHERE level BETWEEN 1 AND ? "
+        + "AND typeof(threshold)='integer' ORDER BY level";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setInt(1, thresholds.size());
+      try (var rows = query.executeQuery()) {
+        return matchesGuildRows(rows, thresholds);
+      }
+    }
+  }
+
+  private static boolean matchesGuildRows(ResultSet rows, List<Integer> thresholds) throws SQLException {
+    for (int i = 0; i < thresholds.size(); i++) {
+      if (!rows.next() || rows.getInt(1) != i + 1 || rows.getLong(2) != thresholds.get(i)) {
+        return false;
+      }
+    }
+    return !rows.next();
   }
 
   private static void saveGuildRules(Connection connection, AppearanceCatalog rules) throws SQLException {

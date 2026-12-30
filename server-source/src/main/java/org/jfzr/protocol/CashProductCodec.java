@@ -45,68 +45,76 @@ public final class CashProductCodec {
   }
 
   public static CashProductCodec.Element decode(byte[] payload, int decodeIndex, int[] numbers) {
-    CashProductCodec.Element element = new CashProductCodec.Element();
-    int number = decodeIndex + 2;
-    element.oidProduct = (long) i32r(payload, number) & 4294967295L;
-    number += 4;
-    number = str(payload, number, decodeKey -> element.productId = decodeKey);
-    number = str(payload, number, inputDecodeKey -> element.productName = inputDecodeKey);
-    element.count = i32r(payload, number);
-    number += 4;
-    element.usableClass = i32r(payload, number);
-    number += 4;
-    element.price = i32r(payload, number);
-    number += 4;
-    element.discountPrice = i32r(payload, number);
-    number += 4;
-    element.category = i32r(payload, number);
-    number += 4;
-    number += 8;
-    number += 8;
-    element.expireProduct = i32r(payload, number);
-    number += 4;
-    element.kpointLimit = i32r(payload, number);
-    number += 4;
-    element.accountMaxQuantity = i32r(payload, number);
-    number += 4;
-    element.purchaseInterval = i32r(payload, number);
-    number += 4;
-    number += 2;
-    number += 2;
-    long currentSalePeriodMicros = 0L;
-
-    for (int index = 7; index >= 0; index--) {
-      currentSalePeriodMicros =
-          currentSalePeriodMicros << 8 | (long) payload[number + index] & 255L;
-    }
-
-    element.salePeriodMicros = currentSalePeriodMicros;
-    number += 8;
-    element.refundable = payload[number++] != 0;
-    element.presentable = payload[number++] != 0;
-    element.cashUsable = payload[number++] != 0;
-    element.kpointUsable = payload[number++] != 0;
-    element.mileageUsable = payload[number++] != 0;
-    element.goldUsable = payload[number++] != 0;
-    element.relationSortDesc = payload[number++] != 0;
-    element.productType = i32r(payload, number);
-    number += 4;
-    element.productTag = i32r(payload, number);
-    number += 4;
-    element.limitProductCount = i32r(payload, number);
-    number += 4;
-    element.soldCount = i32r(payload, number);
-    number += 4;
-    element.orderCategory = i32r(payload, number);
-    number += 4;
-    number = str(payload, number, localDecodeKey -> element.limitWeek = localDecodeKey);
-    number = str(payload, number, decodeKey2 -> element.limitTime = decodeKey2);
-    element.buyableVip = payload[number++] != 0;
+    var element = new Element();
+    int position = readProduct(payload, decodeIndex + 2, element);
+    position = readSalePolicy(payload, position, element);
+    position = readLimits(payload, position, element);
     if (numbers != null) {
-      numbers[0] = number - decodeIndex;
+      numbers[0] = position - decodeIndex;
     }
-
     return element;
+  }
+
+  private static int readProduct(byte[] payload, int position, Element element) {
+    element.oidProduct = Integer.toUnsignedLong(i32r(payload, position));
+    position += 4;
+    position = str(payload, position, value -> element.productId = value);
+    position = str(payload, position, value -> element.productName = value);
+    element.count = i32r(payload, position);
+    position += 4;
+    element.usableClass = i32r(payload, position);
+    position += 4;
+    element.price = i32r(payload, position);
+    position += 4;
+    element.discountPrice = i32r(payload, position);
+    position += 4;
+    element.category = i32r(payload, position);
+    position += 4;
+    position += 8; // package list descriptor
+    position += 8; // relation list descriptor
+    element.expireProduct = i32r(payload, position);
+    position += 4;
+    element.kpointLimit = i32r(payload, position);
+    position += 4;
+    element.accountMaxQuantity = i32r(payload, position);
+    position += 4;
+    element.purchaseInterval = i32r(payload, position);
+    return position + 4;
+  }
+
+  private static int readSalePolicy(byte[] payload, int position, Element element) {
+    position += 4; // SalePeriod and Apple::DateTime tags
+    long micros = 0;
+    for (int index = 7; index >= 0; index--) {
+      micros = micros << 8 | (long) payload[position + index] & 255L;
+    }
+    element.salePeriodMicros = micros;
+    position += 8;
+    element.refundable = payload[position++] != 0;
+    element.presentable = payload[position++] != 0;
+    element.cashUsable = payload[position++] != 0;
+    element.kpointUsable = payload[position++] != 0;
+    element.mileageUsable = payload[position++] != 0;
+    element.goldUsable = payload[position++] != 0;
+    element.relationSortDesc = payload[position++] != 0;
+    return position;
+  }
+
+  private static int readLimits(byte[] payload, int position, Element element) {
+    element.productType = i32r(payload, position);
+    position += 4;
+    element.productTag = i32r(payload, position);
+    position += 4;
+    element.limitProductCount = i32r(payload, position);
+    position += 4;
+    element.soldCount = i32r(payload, position);
+    position += 4;
+    element.orderCategory = i32r(payload, position);
+    position += 4;
+    position = str(payload, position, value -> element.limitWeek = value);
+    position = str(payload, position, value -> element.limitTime = value);
+    element.buyableVip = payload[position++] != 0;
+    return position;
   }
 
   private static int i32r(byte[] payload, int i32RIndex) {
@@ -177,7 +185,7 @@ public final class CashProductCodec {
     if (elementList != null) {
       for (int index = 0; index < elementList.size(); index++) {
         u16(payloadStream, hash16("item_" + index));
-        writeElement(payloadStream, (CashProductCodec.Element) elementList.get(index));
+        writeElement(payloadStream, elementList.get(index));
       }
     }
   }

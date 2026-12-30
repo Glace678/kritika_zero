@@ -80,65 +80,62 @@ public final class DisassembleSync {
       throw new IllegalArgumentException("Pet selection must contain single items");
     }
     int owner = EconomySession.owner(ctx, clientSession, true);
-    // Capture item metadata before deletion so 0x4BD5 EachResultItems carries accurate
-    // OriginalItemId & Grade.
-    var beforeMap = new HashMap<DisassembleService.Slot, String[]>();
-    try (var connection = ctx.database().open();
-        var findCharacterInventory =
-            connection.prepareStatement(
-                "SELECT tab,slot_index,item_id,COALESCE(grade,'') FROM character_inventory WHERE character_id=? AND equipped=0")) {
-      findCharacterInventory.setLong(1, owner);
-      try (var rows = findCharacterInventory.executeQuery()) {
-        while (rows.next()) {
-          beforeMap.put(
-              new DisassembleService.Slot(rows.getInt(1), rows.getInt(2)),
-              new String[] {rows.getString(3), rows.getString(4)});
-        }
-      }
-    }
-    var slots =
-        req.items().stream()
-            .map(
-                disassembleEntry ->
-                    new DisassembleService.Slot(
-                        disassembleEntry.tabCategory(), disassembleEntry.slotIndex()))
-            .toList();
+    // Capture labels before deletion so the individual result still describes the selected item.
+    var labels = itemLabels(ctx, owner);
+    var slots = req.items().stream()
+        .map(item -> new DisassembleService.Slot(item.tabCategory(), item.slotIndex()))
+        .toList();
     var result = applyAndPublishBag(ctx, clientSession, owner, slots, pet);
     if (EconomySession.same(clientSession, owner)) {
-      var totalMap = new LinkedHashMap<String, Integer>();
-      for (var inventoryChange : result.grants()) {
-        totalMap.merge(inventoryChange.item().itemId(), inventoryChange.added(), Math::addExact);
-      }
-
-      var totalYields =
-          totalMap.entrySet().stream()
-              .map(
-                  inputEntry ->
-                      new Phase8EconomyCodec.DisassemblyYield(
-                          inputEntry.getKey(), inputEntry.getValue()))
-              .toList();
-      var eachList = new ArrayList<Phase8EconomyCodec.DisassemblyEach>();
-      var slotIndexes = new ArrayList<Integer>();
-      for (int i = 0; i < slots.size(); i++) {
-        var sl = slots.get(i);
-        slotIndexes.add(sl.index());
-        var meta = beforeMap.get(sl);
-        String origId = meta != null && meta[0] != null ? meta[0] : "";
-        String grade = meta != null && meta[1] != null ? meta[1] : "";
-        eachList.add(
-            new Phase8EconomyCodec.DisassemblyEach(
-                origId, 1, grade, i == 0 ? totalYields : List.of()));
-      }
-      ctx.sendPacket(
-          clientSession,
-          Phase8EconomyCodec.disassemblyResult(
-              0, totalYields, eachList, req.disassemblyType(), slotIndexes));
-      ctx.sendPacket(clientSession, Phase8EconomyCodec.disassemblyFinished(true));
+      publishNativeResult(ctx, clientSession, req.disassemblyType(), slots, labels, result);
     }
     if (!pet) {
       publishQuestProgress(ctx, clientSession, owner, result);
     }
     return result;
+  }
+
+  private record ItemLabel(String id, String grade) {}
+
+  private static Map<DisassembleService.Slot, ItemLabel> itemLabels(GameContext ctx, int owner)
+      throws java.sql.SQLException {
+    var labels = new HashMap<DisassembleService.Slot, ItemLabel>();
+    String sql = "SELECT tab,slot_index,item_id,COALESCE(grade,'') FROM character_inventory "
+        + "WHERE character_id=? AND equipped=0";
+    try (var connection = ctx.database().open(); var query = connection.prepareStatement(sql)) {
+      query.setLong(1, owner);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          labels.put(new DisassembleService.Slot(rows.getInt(1), rows.getInt(2)),
+              new ItemLabel(Objects.toString(rows.getString(3), ""),
+                  Objects.toString(rows.getString(4), "")));
+        }
+      }
+    }
+    return labels;
+  }
+
+  private static void publishNativeResult(GameContext ctx, Session session, int type,
+      List<DisassembleService.Slot> slots, Map<DisassembleService.Slot, ItemLabel> labels,
+      DisassembleService.Result result) {
+    var totals = new LinkedHashMap<String, Integer>();
+    for (var grant : result.grants()) {
+      totals.merge(grant.item().itemId(), grant.added(), Math::addExact);
+    }
+    var yields = totals.entrySet().stream()
+        .map(entry -> new Phase8EconomyCodec.DisassemblyYield(entry.getKey(), entry.getValue()))
+        .toList();
+    var each = new ArrayList<Phase8EconomyCodec.DisassemblyEach>();
+    var indices = new ArrayList<Integer>();
+    for (int i = 0; i < slots.size(); i++) {
+      var slot = slots.get(i);
+      indices.add(slot.index());
+      var label = labels.getOrDefault(slot, new ItemLabel("", ""));
+      each.add(new Phase8EconomyCodec.DisassemblyEach(
+          label.id(), 1, label.grade(), i == 0 ? yields : List.of()));
+    }
+    ctx.sendPacket(session, Phase8EconomyCodec.disassemblyResult(0, yields, each, type, indices));
+    ctx.sendPacket(session, Phase8EconomyCodec.disassemblyFinished(true));
   }
 
   private static void publishQuestProgress(
