@@ -1,0 +1,576 @@
+/* 【模块职责】端到端对抗回归验证 P12PetTransformBridge 5 条宠物协议单事务落库、异常回滚与重登一致性。
+ * 【上游入口与下游输出】经 P12WaveRouter.dispatch 与 P12InventoryTransformService 派发协议，校验 S2C 编解码、SQLite 持久化与只读投影。
+ * 【线程模型与不变量】独占临时 SQLite 文件并关闭批引擎后重开复核；任何失败路径零部分写入且 p12_progression_state 零假计数。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】仅使用临时库，测试结束后清理临时文件并重置 P12PetTransformBridge 测试钩子。
+ */
+
+package org.jfzr.feature;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
+import org.jfzr.feature.PetAndServantLifecycleService.EvolveRule;
+import org.jfzr.feature.PetAndServantLifecycleService.LifecycleRules;
+import org.jfzr.feature.PetAndServantLifecycleService.PetInstance;
+import org.jfzr.feature.PetAndServantLifecycleService.PetProjection;
+import org.jfzr.feature.PetAndServantLifecycleService.TransformRules;
+import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.session.Session;
+
+public final class P12PetTransformBridgeRegression {
+  private static final int CHAR_A = 2001;
+  private static final int CHAR_B = 2002;
+  private static final long PET_1 = 910001L;
+  private static final long PET_2 = 910002L;
+  private static final long PET_LOW = 910003L;
+  private static final String EVOLVE_T1 = "Pet_Evolve_Stone_T1";
+  private static final String EVOLVE_T2 = "Pet_Evolve_Stone_T2";
+  private static final String TALENT_STONE = "Pet_Talent_Transfer_Stone";
+  private static final String SHAPE_STONE = "Pet_Shape_Change_Stone";
+  private static final String RESTORE_STONE = "Pet_Shape_Restore_Stone";
+  private static final String REROLL_STONE = "Pet_Stat_Reroll_Stone";
+  private static int assertions;
+
+  private P12PetTransformBridgeRegression() {}
+
+  public static void main(String[] args) throws Exception {
+    Path dbFile = Files.createTempFile("p12-pet-transform-bridge-", ".db");
+    try {
+      runAll(dbFile);
+      System.out.println("P12PetTransformBridgeRegression PASS assertions=" + assertions);
+    } finally {
+      P12PetTransformBridge.resetRulesForTest();
+      P12PetTransformBridge.resetPercentageRollerForTest();
+      Files.deleteIfExists(dbFile);
+      Files.deleteIfExists(Path.of(dbFile + "-wal"));
+      Files.deleteIfExists(Path.of(dbFile + "-shm"));
+    }
+  }
+
+  private static void runAll(Path dbFile) throws Exception {
+    LifecycleRules rules =
+        new LifecycleRules(
+            5,
+            List.of(100L, 200L, 300L, 400L),
+            100,
+            80,
+            2,
+            Map.of(
+                1, new EvolveRule(1, 2, EVOLVE_T1, 2, 1000L),
+                2, new EvolveRule(2, 5, EVOLVE_T2, 1, 2500L)),
+            new TransformRules(
+                TALENT_STONE, 1, 600L,
+                SHAPE_STONE, 1, 400L,
+                RESTORE_STONE, 1, 200L,
+                REROLL_STONE, 1, 500L,
+                50, 150));
+    P12PetTransformBridge.setRulesForTest(rules);
+    P12PetTransformBridge.setPercentageRollerForTest((min, max) -> 137);
+
+    try (Database db = new Database(dbFile.toString(), SoloBalance.VANILLA)) {
+      try {
+        seedStockSchema(db);
+        PetAndServantLifecycleService lifecycle = new PetAndServantLifecycleService(db, rules);
+        PetAndServantLifecycleService.ensureSchema(db);
+        lifecycle.hatchOrAdoptPet(CHAR_A, PET_1, "Pet_Wolf_Alpha", 80, 100, "Shape_Wolf_Orig");
+        lifecycle.addExperience(CHAR_A, PET_1, 150L);
+        lifecycle.setPetTalent(CHAR_A, PET_1, "Talent_Crit_Boost");
+        lifecycle.setSummoned(CHAR_A, PET_1, true);
+
+        lifecycle.hatchOrAdoptPet(CHAR_A, PET_2, "Pet_Fox_Beta", 80, 100, "Shape_Fox_Orig");
+        lifecycle.hatchOrAdoptPet(CHAR_A, PET_LOW, "Pet_Slime_Lv1", 80, 100, "Shape_Slime_Orig");
+        insertPetInventoryRow(db, CHAR_A, PET_2, PetAndServantLifecycleService.PET_TAB, 3);
+
+        Session sessionA = makeSession(CHAR_A, 50001, "OwnerA");
+        Session sessionB = makeSession(CHAR_B, 50002, "ForeignB");
+
+        verifyMalformedAndInvalidPayloads(db, sessionA);
+        verifyEvolveFlowAndRollbacks(db, sessionA, sessionB, lifecycle);
+        verifyTalentTransferFlowAndRollbacks(db, sessionA, sessionB, lifecycle);
+        verifyShapeChangeAndRestoreFlow(db, sessionA, sessionB, lifecycle);
+        verifyStatPercentageFlowAndProjection(db, sessionA, sessionB, lifecycle);
+        verifyExpeditionMutexBlocksAllFiveOps(db, sessionA, lifecycle);
+        verifyNoFakeProgressionCounters(db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+
+    verifyReopenPersistence(dbFile, rules);
+  }
+
+  private static void verifyMalformedAndInvalidPayloads(Database db, Session sessionA) {
+    int[] ops = {
+      P12InventoryTransformService.OP_EVOLVE_PET,
+      P12InventoryTransformService.OP_TRANSFER_PET_TALENT,
+      P12InventoryTransformService.OP_RESTORE_PET_SHAPE,
+      P12InventoryTransformService.OP_CHANGE_PET_SHAPE,
+      P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT
+    };
+    byte[][] badBodies = {new byte[0], new byte[] {1, 2, 3}, new byte[8]};
+    for (int op : ops) {
+      for (byte[] body : badBodies) {
+        Map<String, Object> reply = dispatchAndDecode(db, sessionA, op, body);
+        require(((Number) reply.get("Result")).intValue() == 1, "bad payload rejected op=" + op);
+        if (op == P12InventoryTransformService.OP_EVOLVE_PET) {
+          require(((Number) reply.get("EvolveType")).intValue() == 0, "default EvolveType=0");
+          require(((Number) reply.get("RdbSerial")).longValue() == 0L, "default RdbSerial=0");
+        } else if (op == P12InventoryTransformService.OP_TRANSFER_PET_TALENT) {
+          require(((Number) reply.get("InvenTab")).intValue() == 0, "default InvenTab=0");
+          require(((Number) reply.get("SlotIndex")).intValue() == 0, "default SlotIndex=0");
+        } else if (op == P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT) {
+          require(((Number) reply.get("NewPercentage")).intValue() == 0, "default NewPercentage=0");
+        }
+      }
+    }
+  }
+
+  private static void verifyEvolveFlowAndRollbacks(
+      Database db, Session sessionA, Session sessionB, PetAndServantLifecycleService lifecycle)
+      throws Exception {
+    // Level not met
+    insertMaterial(db, CHAR_A, 1, EVOLVE_T1, 2);
+    long goldBefore = readGold(db, CHAR_A);
+    Map<String, Object> lowReply =
+        dispatchAndDecode(
+            db,
+            sessionA,
+            P12InventoryTransformService.OP_EVOLVE_PET,
+            P12PetTransformBridge.encodeEvolvePetRequest(PET_LOW));
+    require(((Number) lowReply.get("Result")).intValue() == 1, "under-level evolve rejected");
+    require(readGold(db, CHAR_A) == goldBefore, "gold untouched on under-level evolve");
+    require(countItem(db, CHAR_A, EVOLVE_T1) == 2, "material untouched on under-level evolve");
+
+    // Foreign owner rejected
+    Map<String, Object> foreignReply =
+        dispatchAndDecode(
+            db,
+            sessionB,
+            P12InventoryTransformService.OP_EVOLVE_PET,
+            P12PetTransformBridge.encodeEvolvePetRequest(PET_1));
+    require(((Number) foreignReply.get("Result")).intValue() == 1, "foreign evolve rejected");
+
+    // Insufficient gold rollback (materials intact)
+    setGold(db, CHAR_A, 500L);
+    Map<String, Object> poorReply =
+        dispatchAndDecode(
+            db,
+            sessionA,
+            P12InventoryTransformService.OP_EVOLVE_PET,
+            P12PetTransformBridge.encodeEvolvePetRequest(PET_1));
+    require(((Number) poorReply.get("Result")).intValue() == 1, "insufficient gold rejected");
+    require(readGold(db, CHAR_A) == 500L, "gold unchanged on rollback");
+    require(countItem(db, CHAR_A, EVOLVE_T1) == 2, "material unchanged on gold rollback");
+
+    // Insufficient material rollback (gold intact)
+    setGold(db, CHAR_A, 10_000L);
+    deleteMaterial(db, CHAR_A, EVOLVE_T1);
+    insertMaterial(db, CHAR_A, 1, EVOLVE_T1, 1);
+    Map<String, Object> shortMatReply =
+        dispatchAndDecode(
+            db,
+            sessionA,
+            P12InventoryTransformService.OP_EVOLVE_PET,
+            P12PetTransformBridge.encodeEvolvePetRequest(PET_1));
+    require(((Number) shortMatReply.get("Result")).intValue() == 1, "insufficient mat rejected");
+    require(readGold(db, CHAR_A) == 10_000L, "gold rolled back when material insufficient");
+    require(countItem(db, CHAR_A, EVOLVE_T1) == 1, "short material untouched on rollback");
+
+    // Valid evolution + verify sync keys directly via handle
+    insertMaterial(db, CHAR_A, 2, EVOLVE_T1, 2);
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    Packet evolvePkt =
+        new Packet(
+            P12InventoryTransformService.OP_EVOLVE_PET,
+            P12PetTransformBridge.encodeEvolvePetRequest(PET_1, "Shape_Wolf_Stage1"));
+    P12InventoryTransformService.handle(dao, CHAR_A, sessionA, "ItemTransformSystem", evolvePkt, overrides);
+    require(((Number) overrides.get("Result")).intValue() == 0, "valid evolve succeeded");
+    require(((Number) overrides.get("EvolveType")).intValue() == 1, "EvolveType=1");
+    require(((Number) overrides.get("RdbSerial")).longValue() == PET_1, "RdbSerial=PET_1");
+    require(Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)), "gold sync key set");
+    List<?> synced = (List<?>) overrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY);
+    require(synced != null && synced.size() == 2 && synced.get(0) instanceof InventorySlotSync, "inv sync slots set");
+    require(readGold(db, CHAR_A) == 9_000L, "1000 gold deducted on evolve");
+    require(countItem(db, CHAR_A, EVOLVE_T1) == 1, "2 evolve stones deducted across stacks");
+
+    PetInstance pet1 = lifecycle.getPet(CHAR_A, PET_1).orElseThrow();
+    require(pet1.evolveStage() == 1, "persisted evolveStage=1");
+    require("Shape_Wolf_Stage1".equals(pet1.shapeId()), "persisted evolved shape");
+    require("Shape_Wolf_Orig".equals(pet1.originalShapeId()), "original shape preserved");
+  }
+
+  private static void verifyTalentTransferFlowAndRollbacks(
+      Database db, Session sessionA, Session sessionB, PetAndServantLifecycleService lifecycle)
+      throws Exception {
+    insertMaterial(db, CHAR_A, 10, TALENT_STONE, 2);
+    long goldBefore = readGold(db, CHAR_A);
+
+    // Same pet rejected
+    Map<String, Object> sameReply =
+        dispatchAndDecode(
+            db,
+            sessionA,
+            P12InventoryTransformService.OP_TRANSFER_PET_TALENT,
+            P12PetTransformBridge.encodeTransferPetTalentRequest(PET_1, PET_1));
+    require(((Number) sameReply.get("Result")).intValue() == 1, "self talent transfer rejected");
+
+    // Source without talent rejected
+    Map<String, Object> emptyReply =
+        dispatchAndDecode(
+            db,
+            sessionA,
+            P12InventoryTransformService.OP_TRANSFER_PET_TALENT,
+            P12PetTransformBridge.encodeTransferPetTalentRequest(PET_2, PET_1));
+    require(((Number) emptyReply.get("Result")).intValue() == 1, "empty source talent rejected");
+    require(readGold(db, CHAR_A) == goldBefore, "gold untouched on empty talent rejection");
+
+    // Foreign owner rejected
+    Map<String, Object> foreignReply =
+        dispatchAndDecode(
+            db,
+            sessionB,
+            P12InventoryTransformService.OP_TRANSFER_PET_TALENT,
+            P12PetTransformBridge.encodeTransferPetTalentRequest(PET_1, PET_2));
+    require(((Number) foreignReply.get("Result")).intValue() == 1, "foreign talent transfer rejected");
+
+    // Valid transfer PET_1 -> PET_2 (PET_2 is at tab=6, slot=3)
+    Map<String, Object> okReply =
+        dispatchAndDecode(
+            db,
+            sessionA,
+            P12InventoryTransformService.OP_TRANSFER_PET_TALENT,
+            P12PetTransformBridge.encodeTransferPetTalentRequest(PET_1, PET_2));
+    require(((Number) okReply.get("Result")).intValue() == 0, "talent transfer succeeded");
+    require(
+        ((Number) okReply.get("InvenTab")).intValue() == PetAndServantLifecycleService.PET_TAB,
+        "InvenTab=6");
+    require(((Number) okReply.get("SlotIndex")).intValue() == 3, "SlotIndex=3 from inventory");
+    require(readGold(db, CHAR_A) == goldBefore - 600L, "600 gold deducted on talent transfer");
+    require(countItem(db, CHAR_A, TALENT_STONE) == 1, "1 talent stone deducted");
+    require("".equals(lifecycle.getPet(CHAR_A, PET_1).orElseThrow().talentId()), "source talent cleared");
+    require(
+        "Talent_Crit_Boost".equals(lifecycle.getPet(CHAR_A, PET_2).orElseThrow().talentId()),
+        "target talent applied");
+  }
+
+  private static void verifyShapeChangeAndRestoreFlow(
+      Database db, Session sessionA, Session sessionB, PetAndServantLifecycleService lifecycle)
+      throws Exception {
+    insertMaterial(db, CHAR_A, 11, SHAPE_STONE, 2);
+    insertMaterial(db, CHAR_A, 12, RESTORE_STONE, 2);
+    long goldBefore = readGold(db, CHAR_A);
+
+    // Change shape PET_1 -> Shape_Dragon_Aura
+    Map<String, Object> changeOk =
+        dispatchAndDecode(
+            db,
+            sessionA,
+            P12InventoryTransformService.OP_CHANGE_PET_SHAPE,
+            P12PetTransformBridge.encodeChangePetShapeRequest(PET_1, "Shape_Dragon_Aura"));
+    require(((Number) changeOk.get("Result")).intValue() == 0, "change shape succeeded");
+    require(readGold(db, CHAR_A) == goldBefore - 400L, "400 gold deducted on change shape");
+    require(countItem(db, CHAR_A, SHAPE_STONE) == 1, "1 shape stone deducted");
+    require(
+        "Shape_Dragon_Aura".equals(lifecycle.getPet(CHAR_A, PET_1).orElseThrow().shapeId()),
+        "shape updated to Shape_Dragon_Aura");
+
+    // Duplicate same shape rejected
+    Map<String, Object> sameShape =
+        dispatchAndDecode(
+            db,
+            sessionA,
+            P12InventoryTransformService.OP_CHANGE_PET_SHAPE,
+            P12PetTransformBridge.encodeChangePetShapeRequest(PET_1, "Shape_Dragon_Aura"));
+    require(((Number) sameShape.get("Result")).intValue() == 1, "duplicate shape rejected");
+    require(countItem(db, CHAR_A, SHAPE_STONE) == 1, "shape stone untouched on dup reject");
+
+    // Foreign restore rejected
+    Map<String, Object> foreignRestore =
+        dispatchAndDecode(
+            db,
+            sessionB,
+            P12InventoryTransformService.OP_RESTORE_PET_SHAPE,
+            P12PetTransformBridge.encodeRestorePetShapeRequest(PET_1));
+    require(((Number) foreignRestore.get("Result")).intValue() == 1, "foreign restore rejected");
+
+    // Restore shape back to Shape_Wolf_Orig
+    long goldBeforeRestore = readGold(db, CHAR_A);
+    Map<String, Object> restoreOk =
+        dispatchAndDecode(
+            db,
+            sessionA,
+            P12InventoryTransformService.OP_RESTORE_PET_SHAPE,
+            P12PetTransformBridge.encodeRestorePetShapeRequest(PET_1));
+    require(((Number) restoreOk.get("Result")).intValue() == 0, "restore shape succeeded");
+    require(readGold(db, CHAR_A) == goldBeforeRestore - 200L, "200 gold deducted on restore");
+    require(countItem(db, CHAR_A, RESTORE_STONE) == 1, "1 restore stone deducted");
+    require(
+        "Shape_Wolf_Orig".equals(lifecycle.getPet(CHAR_A, PET_1).orElseThrow().shapeId()),
+        "shape restored to original");
+
+    // Duplicate restore rejected (already original)
+    long goldAfterRestore = readGold(db, CHAR_A);
+    Map<String, Object> dupRestore =
+        dispatchAndDecode(
+            db,
+            sessionA,
+            P12InventoryTransformService.OP_RESTORE_PET_SHAPE,
+            P12PetTransformBridge.encodeRestorePetShapeRequest(PET_1));
+    require(((Number) dupRestore.get("Result")).intValue() == 1, "duplicate restore rejected");
+    require(readGold(db, CHAR_A) == goldAfterRestore, "gold untouched on duplicate restore");
+    require(countItem(db, CHAR_A, RESTORE_STONE) == 1, "restore stone untouched on duplicate restore");
+  }
+
+  private static void verifyStatPercentageFlowAndProjection(
+      Database db, Session sessionA, Session sessionB, PetAndServantLifecycleService lifecycle)
+      throws Exception {
+    insertMaterial(db, CHAR_A, 13, REROLL_STONE, 2);
+    long goldBefore = readGold(db, CHAR_A);
+
+    Map<String, Object> foreignReroll =
+        dispatchAndDecode(
+            db,
+            sessionB,
+            P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT,
+            P12PetTransformBridge.encodeChangePetStatPctRequest(PET_1));
+    require(((Number) foreignReroll.get("Result")).intValue() == 1, "foreign stat reroll rejected");
+    require(((Number) foreignReroll.get("NewPercentage")).intValue() == 0, "foreign NewPercentage=0");
+
+    Map<String, Object> rerollOk =
+        dispatchAndDecode(
+            db,
+            sessionA,
+            P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT,
+            P12PetTransformBridge.encodeChangePetStatPctRequest(PET_1));
+    require(((Number) rerollOk.get("Result")).intValue() == 0, "stat percentage reroll succeeded");
+    require(((Number) rerollOk.get("NewPercentage")).intValue() == 137, "NewPercentage=137 (non-hardcoded)");
+    require(readGold(db, CHAR_A) == goldBefore - 500L, "500 gold deducted on stat reroll");
+    require(countItem(db, CHAR_A, REROLL_STONE) == 1, "1 reroll stone deducted");
+    require(lifecycle.getPet(CHAR_A, PET_1).orElseThrow().statusPercentage() == 137, "persisted pct=137");
+
+    // Verify read-only projection
+    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    PetProjection activeProj = P12PetTransformBridge.loadActivePetProjection(dao, CHAR_A).orElseThrow();
+    require(activeProj.petSerial() == PET_1, "active projection petSerial");
+    require("Shape_Wolf_Orig".equals(activeProj.effectiveShapeId()), "active projection shape");
+    require(activeProj.statusPercentage() == 137, "active projection pct=137");
+    require(Math.abs(activeProj.statMultiplier() - 1.37) < 1e-6, "active projection multiplier=1.37");
+    PetProjection pet2Proj = P12PetTransformBridge.loadPetProjection(dao, CHAR_A, PET_2).orElseThrow();
+    require("Talent_Crit_Boost".equals(pet2Proj.talentId()), "pet2 projection talent");
+  }
+
+  private static void verifyExpeditionMutexBlocksAllFiveOps(
+      Database db, Session sessionA, PetAndServantLifecycleService lifecycle) throws Exception {
+    lifecycle.addExperience(CHAR_A, PET_2, 200L);
+    bindPetToExpedition(db, CHAR_A, 0, PET_2);
+    long goldBefore = readGold(db, CHAR_A);
+
+    Map<String, Object> r1 = dispatchAndDecode(db, sessionA,
+        P12InventoryTransformService.OP_EVOLVE_PET, P12PetTransformBridge.encodeEvolvePetRequest(PET_2));
+    Map<String, Object> r2 = dispatchAndDecode(db, sessionA,
+        P12InventoryTransformService.OP_TRANSFER_PET_TALENT,
+        P12PetTransformBridge.encodeTransferPetTalentRequest(PET_2, PET_1));
+    Map<String, Object> r3 = dispatchAndDecode(db, sessionA,
+        P12InventoryTransformService.OP_CHANGE_PET_SHAPE,
+        P12PetTransformBridge.encodeChangePetShapeRequest(PET_2, "Shape_Locked"));
+    Map<String, Object> r4 = dispatchAndDecode(db, sessionA,
+        P12InventoryTransformService.OP_RESTORE_PET_SHAPE,
+        P12PetTransformBridge.encodeRestorePetShapeRequest(PET_2));
+    Map<String, Object> r5 = dispatchAndDecode(db, sessionA,
+        P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT,
+        P12PetTransformBridge.encodeChangePetStatPctRequest(PET_2));
+
+    require(((Number) r1.get("Result")).intValue() == 1, "expedition blocks evolve");
+    require(((Number) r2.get("Result")).intValue() == 1, "expedition blocks talent transfer");
+    require(((Number) r3.get("Result")).intValue() == 1, "expedition blocks change shape");
+    require(((Number) r4.get("Result")).intValue() == 1, "expedition blocks restore shape");
+    require(((Number) r5.get("Result")).intValue() == 1, "expedition blocks stat reroll");
+    require(readGold(db, CHAR_A) == goldBefore, "gold untouched across expedition rejections");
+  }
+
+  private static void verifyNoFakeProgressionCounters(Database db) throws Exception {
+    P12WaveRouter.flushBatchEngine(db);
+    String sql =
+        "SELECT COUNT(*) FROM p12_progression_state WHERE state_key IN ("
+            + "'pet_evolve_stage','pet_talent_transfers','item_transform_ec0',"
+            + "'item_transform_27cf','pet_stat_percentage')";
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      require(rs.next() && rs.getInt(1) == 0, "zero fake progression counters written");
+    }
+  }
+
+  private static void verifyReopenPersistence(Path dbFile, LifecycleRules rules) throws Exception {
+    try (Database reopened = new Database(dbFile.toString(), SoloBalance.VANILLA)) {
+      PetAndServantLifecycleService svc = new PetAndServantLifecycleService(reopened, rules);
+      PetInstance pet1 = svc.getPet(CHAR_A, PET_1).orElseThrow();
+      PetInstance pet2 = svc.getPet(CHAR_A, PET_2).orElseThrow();
+      require(pet1.evolveStage() == 1, "reopen pet1 evolveStage=1");
+      require("Shape_Wolf_Orig".equals(pet1.shapeId()), "reopen pet1 shape restored");
+      require("Shape_Wolf_Orig".equals(pet1.originalShapeId()), "reopen pet1 originalShapeId");
+      require("".equals(pet1.talentId()), "reopen pet1 talent cleared");
+      require(pet1.statusPercentage() == 137, "reopen pet1 statusPercentage=137");
+      require("Talent_Crit_Boost".equals(pet2.talentId()), "reopen pet2 talent persisted");
+      require(readGold(reopened, CHAR_A) == 7_300L, "reopen gold=7300 persisted");
+      require(countItem(reopened, CHAR_A, EVOLVE_T1) == 1, "reopen evolve stone=1");
+      require(countItem(reopened, CHAR_A, TALENT_STONE) == 1, "reopen talent stone=1");
+      require(countItem(reopened, CHAR_A, SHAPE_STONE) == 1, "reopen shape stone=1");
+      require(countItem(reopened, CHAR_A, RESTORE_STONE) == 1, "reopen restore stone=1");
+      require(countItem(reopened, CHAR_A, REROLL_STONE) == 1, "reopen reroll stone=1");
+    }
+  }
+
+  private static Map<String, Object> dispatchAndDecode(
+      Database db, Session session, int opcode, byte[] body) {
+    List<Packet> sink = new ArrayList<>();
+    boolean handled = P12WaveRouter.dispatch(db, session, new Packet(opcode, body), sink::add);
+    require(handled && sink.size() == 1, "dispatched single reply for op=" + opcode);
+    P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(opcode);
+    require(sink.get(0).opcode() == schema.s2cOpcode(), "S2C opcode matches schema");
+    Map<String, Object> decoded = P12BinaryWireCodec.decodeReply(schema, sink.get(0).body());
+    require(decoded != null, "wire decode with 0 unread bytes");
+    return decoded;
+  }
+
+  private static Session makeSession(int characterId, int serial, String accountName) {
+    Session s = new Session("pet-bridge-test-" + characterId, null, null);
+    s.characterId(characterId);
+    s.playerSerial(serial);
+    s.account(accountName);
+    return s;
+  }
+
+  private static void seedStockSchema(Database db) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE game_character ("
+              + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL,"
+              + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
+              + "updated_at TEXT DEFAULT CURRENT_TIMESTAMP, delete_at TEXT)");
+      st.execute(
+          "INSERT INTO game_character(id, account_id, name, gold, dia) VALUES "
+              + "(2001, 7001, 'OwnerA', 10000, 0), (2002, 7002, 'ForeignB', 10000, 0)");
+      st.execute(
+          "CREATE TABLE character_inventory ("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+              + "item_id TEXT NOT NULL, stack_count INTEGER NOT NULL DEFAULT 1,"
+              + "equipped INTEGER NOT NULL DEFAULT 0, tab INTEGER NOT NULL DEFAULT 8,"
+              + "slot_index INTEGER NOT NULL DEFAULT 0, item_serial INTEGER DEFAULT 0,"
+              + "item_serial_hi INTEGER DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE p9_explore_pet_binding ("
+              + "character_id INTEGER NOT NULL, slot_index INTEGER NOT NULL,"
+              + "pet_serial INTEGER NOT NULL PRIMARY KEY)");
+    }
+  }
+
+  private static void insertPetInventoryRow(
+      Database db, int characterId, long petSerial, int tab, int slotIndex) throws Exception {
+    String sql =
+        "INSERT INTO character_inventory(character_id, item_id, stack_count, equipped, tab, slot_index, item_serial, item_serial_hi) "
+            + "VALUES (?, 'Pet_Fox_Beta', 1, 0, ?, ?, ?, ?)";
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setInt(2, tab);
+      ps.setInt(3, slotIndex);
+      ps.setInt(4, (int) (petSerial & 0xFFFFFFFFL));
+      ps.setInt(5, (int) (petSerial >>> 32));
+      ps.executeUpdate();
+    }
+  }
+
+  private static void insertMaterial(
+      Database db, int characterId, int slotIndex, String itemId, int stackCount) throws Exception {
+    String sql =
+        "INSERT INTO character_inventory(character_id, item_id, stack_count, equipped, tab, slot_index) "
+            + "VALUES (?, ?, ?, 0, ?, ?)";
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, itemId);
+      ps.setInt(3, stackCount);
+      ps.setInt(4, PetAndServantLifecycleService.PET_MATERIAL_TAB);
+      ps.setInt(5, slotIndex);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void deleteMaterial(Database db, int characterId, String itemId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement("DELETE FROM character_inventory WHERE character_id = ? AND item_id = ?")) {
+      ps.setInt(1, characterId);
+      ps.setString(2, itemId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void bindPetToExpedition(
+      Database db, int characterId, int slotIndex, long petSerial) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO p9_explore_pet_binding(character_id, slot_index, pet_serial) VALUES (?, ?, ?)")) {
+      ps.setInt(1, characterId);
+      ps.setInt(2, slotIndex);
+      ps.setLong(3, petSerial);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void setGold(Database db, int characterId, long gold) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement("UPDATE game_character SET gold = ? WHERE id = ?")) {
+      ps.setLong(1, gold);
+      ps.setInt(2, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static long readGold(Database db, int characterId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement("SELECT gold FROM game_character WHERE id = ?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : -1L;
+      }
+    }
+  }
+
+  private static int countItem(Database db, int characterId, String itemId) throws Exception {
+    String sql =
+        "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory "
+            + "WHERE character_id = ? AND item_id = ? AND equipped = 0";
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static void require(boolean condition, String label) {
+    assertions++;
+    if (!condition) {
+      throw new AssertionError("P12PetTransformBridgeRegression failed: " + label);
+    }
+  }
+}
