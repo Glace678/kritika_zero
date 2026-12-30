@@ -8,11 +8,15 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.pvp.arena.PracticeRating;
@@ -100,6 +104,11 @@ public final class PvpMatchService {
   public static final int OP_COUNTDOWN_END = 0xEBF4;
   public static final int OP_WIN_SUBSTAGE = 0xF209;
   public static final int OP_TRIAL = 0xF402;
+  public static final int OP_S2C_INVITE_PLAYER = 0x4066;
+  public static final int OP_S2C_ROOM_LIST_APPENDING = 0x6050;
+
+  private static final ThreadLocal<BiConsumer<Session, Packet>> TEST_PUSH_LISTENER = new ThreadLocal<>();
+  private static volatile Supplier<Collection<Session>> onlineSessionSupplier = List::of;
 
   public static final Set<Integer> SUPPORTED_OPCODES = Set.of(
       OP_CANCEL_PRELIM, OP_ENTRY_SELECT, OP_ENTRY_TIMEOUT, OP_LEAVE_ROOM, OP_TOURN_PART_INFO,
@@ -258,6 +267,27 @@ public final class PvpMatchService {
 
   public static void ensureSchema(Connection connection) throws SQLException {
     PvpMatchStore.ensureSchema(connection);
+  }
+
+  public static void setPushListenerForTest(BiConsumer<Session, Packet> listener) {
+    if (listener == null) {
+      TEST_PUSH_LISTENER.remove();
+    } else {
+      TEST_PUSH_LISTENER.set(listener);
+    }
+  }
+
+  static BiConsumer<Session, Packet> pushListenerForTest() {
+    return TEST_PUSH_LISTENER.get();
+  }
+
+  public static void setOnlineSessionSupplier(Supplier<Collection<Session>> supplier) {
+    onlineSessionSupplier = supplier == null ? List::of : supplier;
+  }
+
+  static Collection<Session> onlineSessions() {
+    Collection<Session> sessions = onlineSessionSupplier.get();
+    return sessions == null ? List.of() : sessions;
   }
 
   public static boolean hasTable(Connection connection, String tableName) throws SQLException {
@@ -1333,5 +1363,18 @@ public final class PvpMatchService {
       ps.executeUpdate();
     }
     pairUnpairedFinalists(conn, seasonId, nextRound, now);
+  }
+
+  public static Map<String, Object> decodeRoomReply(
+      org.jfzr.protocol.P12BinaryWireCodec.RouteSchema route, byte[] body) {
+    return PvpMatchViews.decodeTypedFields(route.fields(), body);
+  }
+
+  public static Map<String, Object> decodeS2cPush(int s2cOpcode, byte[] body) {
+    var schema = org.jfzr.protocol.P12BinaryWireCodec.s2cSchema(s2cOpcode);
+    if (schema == null) {
+      throw new IllegalArgumentException("Unknown S2C opcode: " + s2cOpcode);
+    }
+    return PvpMatchViews.decodeTypedFields(schema.fields(), body);
   }
 }

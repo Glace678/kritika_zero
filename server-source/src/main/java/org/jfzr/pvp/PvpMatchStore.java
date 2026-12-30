@@ -10,7 +10,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.BitSet;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import org.jfzr.pvp.arena.PracticeRating;
 import org.jfzr.pvp.arena.PvpScoreBoardQueries;
 
@@ -37,13 +40,18 @@ final class PvpMatchStore {
         + "map_id TEXT NOT NULL, max_players INTEGER NOT NULL, fight_end_score INTEGER NOT NULL, "
         + "is_ranked INTEGER NOT NULL, is_playing INTEGER NOT NULL, "
         + "red_score INTEGER NOT NULL DEFAULT 0, blue_score INTEGER NOT NULL DEFAULT 0, "
-        + "state TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+        + "state TEXT NOT NULL, updated_at INTEGER NOT NULL, "
+        + "password TEXT NOT NULL DEFAULT '', is_secret INTEGER NOT NULL DEFAULT 0, "
+        + "closed_slots_mask INTEGER NOT NULL DEFAULT 0, channel_id TEXT NOT NULL DEFAULT 'PVP_CH_1', "
+        + "real_map_id TEXT NOT NULL DEFAULT '', rank_limit_low INTEGER NOT NULL DEFAULT 0, "
+        + "rank_limit_high INTEGER NOT NULL DEFAULT 0, is_trial INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS pvp_room_member ("
         + "room_serial INTEGER NOT NULL, character_id INTEGER NOT NULL, "
         + "player_name TEXT NOT NULL, team INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
         + "is_ready INTEGER NOT NULL DEFAULT 0, score INTEGER NOT NULL DEFAULT 0, "
         + "kills INTEGER NOT NULL DEFAULT 0, deaths INTEGER NOT NULL DEFAULT 0, "
         + "entry_order INTEGER NOT NULL DEFAULT 0, "
+        + "list_type INTEGER NOT NULL DEFAULT 0, joined_at INTEGER NOT NULL DEFAULT 0, "
         + "PRIMARY KEY (room_serial, character_id))",
     "CREATE TABLE IF NOT EXISTS pvp_match_member_stats ("
         + "room_serial INTEGER NOT NULL, character_id INTEGER NOT NULL, "
@@ -52,6 +60,10 @@ final class PvpMatchStore {
         + "current_streak INTEGER NOT NULL DEFAULT 0, damage_dealt INTEGER NOT NULL DEFAULT 0, "
         + "round_wins INTEGER NOT NULL DEFAULT 0, last_death_ms INTEGER NOT NULL DEFAULT 0, "
         + "revive_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (room_serial, character_id))",
+    "CREATE TABLE IF NOT EXISTS pvp_room_invite ("
+        + "invite_id INTEGER PRIMARY KEY AUTOINCREMENT, room_serial INTEGER NOT NULL, "
+        + "inviter_id INTEGER NOT NULL, inviter_name TEXT NOT NULL, "
+        + "target_name TEXT NOT NULL, created_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS pvp_match_history ("
         + "match_id INTEGER PRIMARY KEY AUTOINCREMENT, room_serial INTEGER NOT NULL, "
         + "season_id INTEGER NOT NULL, mode TEXT NOT NULL, winner_id INTEGER NOT NULL, "
@@ -152,6 +164,26 @@ final class PvpMatchStore {
       String mapId, int maxPlayers, int fightEndScore, boolean ranked, boolean playing,
       int redScore, int blueScore, String state, List<RoomMemberRow> members) {}
 
+  record JoinOutcome(boolean joined, String resultCode, boolean watchPlayingRoom) {}
+
+  record ListTypeOutcome(boolean ok, int listType, int team, int slotIndex) {}
+
+  private static final String[][] ROOM_MIGRATIONS = {
+    {"password", "TEXT NOT NULL DEFAULT ''"},
+    {"is_secret", "INTEGER NOT NULL DEFAULT 0"},
+    {"closed_slots_mask", "INTEGER NOT NULL DEFAULT 0"},
+    {"channel_id", "TEXT NOT NULL DEFAULT 'PVP_CH_1'"},
+    {"real_map_id", "TEXT NOT NULL DEFAULT ''"},
+    {"rank_limit_low", "INTEGER NOT NULL DEFAULT 0"},
+    {"rank_limit_high", "INTEGER NOT NULL DEFAULT 0"},
+    {"is_trial", "INTEGER NOT NULL DEFAULT 0"}
+  };
+
+  private static final String[][] MEMBER_MIGRATIONS = {
+    {"list_type", "INTEGER NOT NULL DEFAULT 0"},
+    {"joined_at", "INTEGER NOT NULL DEFAULT 0"}
+  };
+
   private PvpMatchStore() {}
 
   static void ensureSchema(Connection conn) throws SQLException {
@@ -164,6 +196,7 @@ final class PvpMatchStore {
     ensureSeasonStateColumnsAndDefault(conn);
     ensureLegacyColumns(conn);
     ensureTournamentColumns(conn);
+    migrateRoomSchema(conn);
   }
 
   private static void migratePlayerRatingPrimaryKeyIfNeeded(Connection conn) throws SQLException {
@@ -381,6 +414,34 @@ final class PvpMatchStore {
     return carried;
   }
 
+  static void migrateRoomSchema(Connection conn) throws SQLException {
+    addMissingColumns(conn, "pvp_room", ROOM_MIGRATIONS);
+    addMissingColumns(conn, "pvp_room_member", MEMBER_MIGRATIONS);
+  }
+
+  private static void addMissingColumns(
+      Connection conn, String table, String[][] columns) throws SQLException {
+    Set<String> existing = existingColumns(conn, table);
+    try (Statement stmt = conn.createStatement()) {
+      for (String[] col : columns) {
+        if (!existing.contains(col[0])) {
+          stmt.execute("ALTER TABLE " + table + " ADD COLUMN " + col[0] + " " + col[1]);
+        }
+      }
+    }
+  }
+
+  static Set<String> existingColumns(Connection conn, String table) throws SQLException {
+    Set<String> cols = new HashSet<>();
+    try (Statement stmt = conn.createStatement();
+        ResultSet rs = stmt.executeQuery("PRAGMA table_info(" + table + ")")) {
+      while (rs.next()) {
+        cols.add(rs.getString("name").toLowerCase(Locale.ROOT));
+      }
+    }
+    return cols;
+  }
+
   static int[] ensurePlayerRating(Connection conn, int characterId, String name, long now)
       throws SQLException {
     return ensurePlayerRating(conn, activeSeasonId(conn), characterId, name, now);
@@ -460,8 +521,22 @@ final class PvpMatchStore {
       Connection conn, String name, int hostId, String mode, String battleType,
       String mapId, int maxPlayers, int fightEndScore, boolean isRanked,
       boolean playing, long now) throws SQLException {
+    return insertRoom(conn, name, hostId, mode, battleType, mapId, maxPlayers,
+        fightEndScore, isRanked, playing, "", false, false, "PVP_CH_1", now);
+  }
+
+  static int insertRoom(
+      Connection conn, String name, int hostId, String mode, String battleType,
+      String mapId, int maxPlayers, int fightEndScore, boolean isRanked,
+      boolean playing, String password, boolean isSecret, boolean isTrial,
+      String channelId, long now) throws SQLException {
+    String safePass = password == null ? "" : password;
+    boolean secret = isSecret || !safePass.isEmpty();
+    String safeChannel = channelId == null || channelId.isBlank() ? "PVP_CH_1" : channelId;
     String sql = "INSERT INTO pvp_room(room_name,host_id,mode,battle_type,map_id,max_players,"
-        + "fight_end_score,is_ranked,is_playing,state,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)";
+        + "fight_end_score,is_ranked,is_playing,state,updated_at,password,is_secret,"
+        + "closed_slots_mask,channel_id,real_map_id,is_trial) "
+        + "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?)";
     try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
       ps.setString(1, name);
       ps.setInt(2, hostId);
@@ -474,6 +549,11 @@ final class PvpMatchStore {
       ps.setInt(9, playing ? 1 : 0);
       ps.setString(10, playing ? "PLAYING" : "WAITING");
       ps.setLong(11, now);
+      ps.setString(12, safePass);
+      ps.setInt(13, secret ? 1 : 0);
+      ps.setString(14, safeChannel);
+      ps.setString(15, mapId);
+      ps.setInt(16, isTrial ? 1 : 0);
       ps.executeUpdate();
       try (ResultSet keys = ps.getGeneratedKeys()) {
         return keys.next() ? keys.getInt(1) : 0;
@@ -484,9 +564,18 @@ final class PvpMatchStore {
   static void upsertRoomMember(
       Connection conn, int roomSerial, int characterId, String name,
       int team, int slotIndex, boolean ready) throws SQLException {
-    String sql = "INSERT INTO pvp_room_member(room_serial,character_id,player_name,team,slot_index,is_ready) "
-        + "VALUES(?,?,?,?,?,?) ON CONFLICT(room_serial,character_id) DO UPDATE SET "
-        + "team=excluded.team, slot_index=excluded.slot_index, is_ready=excluded.is_ready";
+    upsertRoomMember(conn, roomSerial, characterId, name, team, slotIndex, ready, 0,
+        System.currentTimeMillis());
+  }
+
+  static void upsertRoomMember(
+      Connection conn, int roomSerial, int characterId, String name,
+      int team, int slotIndex, boolean ready, int listType, long joinedAt) throws SQLException {
+    String sql = "INSERT INTO pvp_room_member(room_serial,character_id,player_name,team,slot_index,"
+        + "is_ready,list_type,joined_at) VALUES(?,?,?,?,?,?,?,?) "
+        + "ON CONFLICT(room_serial,character_id) DO UPDATE SET "
+        + "team=excluded.team, slot_index=excluded.slot_index, is_ready=excluded.is_ready, "
+        + "list_type=excluded.list_type";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       ps.setInt(2, characterId);
@@ -494,47 +583,109 @@ final class PvpMatchStore {
       ps.setInt(4, team);
       ps.setInt(5, slotIndex);
       ps.setInt(6, ready ? 1 : 0);
+      ps.setInt(7, listType);
+      ps.setLong(8, joinedAt);
       ps.executeUpdate();
     }
   }
 
-  private record Seat(int owner, int slot) {}
+  private record Seat(int owner, int team, int slot, int listType) {}
+
+  private record JoinRoomRow(
+      String state, int maxPlayers, String password, boolean isSecret, int closedMask) {}
 
   static boolean joinRoom(Connection conn, int room, int owner, String name, int team) throws SQLException {
-    int capacity = joinCapacity(conn, room);
-    if (capacity <= 0) {
-      return false;
+    return joinRoomDetailed(conn, room, owner, name, "", false, team).joined();
+  }
+
+  static JoinOutcome joinRoomDetailed(
+      Connection conn, int room, int owner, String name, String password,
+      boolean watch, int preferredTeam) throws SQLException {
+    JoinRoomRow row = loadJoinRoomRow(conn, room);
+    if (row == null || "SETTLED".equals(row.state())) {
+      return new JoinOutcome(false, "FAIL", false);
     }
     var members = roomSeats(conn, room);
-    var occupied = new BitSet();
     for (Seat seat : members) {
       if (seat.owner() == owner) {
-        return true; // a repeated join preserves the original team, seat, score and readiness
+        return new JoinOutcome(true, "OK", "PLAYING".equals(row.state()) && seat.listType() == 1);
       }
-      occupied.set(seat.slot());
+    }
+    boolean playing = "PLAYING".equals(row.state());
+    if (playing && !watch) {
+      return new JoinOutcome(false, "FAIL", false);
+    }
+    if (row.isSecret() && !row.password().isEmpty() && !row.password().equals(password == null ? "" : password)) {
+      return new JoinOutcome(false, "INVALID_PASSWORD", false);
     }
     if (hasActiveRoomOtherThan(conn, owner, room) || isQueued(conn, owner)) {
-      return false;
+      return new JoinOutcome(false, "FAIL", false);
     }
     long accountId = resolveAccountId(conn, owner);
     if (accountId > 0L && hasSameAccountInRoom(conn, room, owner, accountId)) {
-      return false;
+      return new JoinOutcome(false, "FAIL", false);
     }
-    if (members.size() >= capacity) {
-      return false;
+    if (watch) {
+      upsertRoomMember(conn, room, owner, name, 0, -1, false, 1, System.currentTimeMillis());
+      return new JoinOutcome(true, "OK", playing);
     }
-    upsertRoomMember(conn, room, owner, name, team, occupied.nextClearBit(0), false);
-    return true;
+    int openSlot = findLowestOpenSlot(members, row.maxPlayers(), row.closedMask());
+    if (openSlot < 0) {
+      return new JoinOutcome(false, "ROOM_FULL", false);
+    }
+    int assignedTeam = chooseTeam(members, preferredTeam);
+    upsertRoomMember(conn, room, owner, name, assignedTeam, openSlot, false, 0, System.currentTimeMillis());
+    return new JoinOutcome(true, "OK", false);
   }
 
-  private static int joinCapacity(Connection conn, int room) throws SQLException {
-    String sql = "SELECT max_players FROM pvp_room WHERE room_serial=? AND state='WAITING'";
+  private static JoinRoomRow loadJoinRoomRow(Connection conn, int room) throws SQLException {
+    String sql = "SELECT state, max_players, password, is_secret, closed_slots_mask "
+        + "FROM pvp_room WHERE room_serial=?";
     try (PreparedStatement query = conn.prepareStatement(sql)) {
       query.setInt(1, room);
       try (ResultSet row = query.executeQuery()) {
-        return row.next() ? row.getInt(1) : 0;
+        if (!row.next()) {
+          return null;
+        }
+        return new JoinRoomRow(row.getString(1), row.getInt(2), row.getString(3),
+            row.getInt(4) != 0, row.getInt(5));
       }
     }
+  }
+
+  private static int findLowestOpenSlot(List<Seat> members, int maxPlayers, int closedMask) {
+    BitSet occupied = new BitSet();
+    for (Seat seat : members) {
+      if (seat.listType() == 0 && seat.slot() >= 0) {
+        occupied.set(seat.slot());
+      }
+    }
+    for (int slot = 0; slot < maxPlayers; slot++) {
+      boolean closed = (closedMask & (1 << slot)) != 0;
+      if (!closed && !occupied.get(slot)) {
+        return slot;
+      }
+    }
+    return -1;
+  }
+
+  private static int chooseTeam(List<Seat> members, int preferredTeam) {
+    if (preferredTeam == 1 || preferredTeam == 2) {
+      return preferredTeam;
+    }
+    int red = 0;
+    int blue = 0;
+    for (Seat seat : members) {
+      if (seat.listType() != 0) {
+        continue;
+      }
+      if (seat.team() == 1) {
+        red++;
+      } else if (seat.team() == 2) {
+        blue++;
+      }
+    }
+    return blue <= red ? 2 : 1;
   }
 
   static boolean hasActiveRoomOtherThan(
@@ -562,10 +713,11 @@ final class PvpMatchStore {
   }
 
   private static List<Seat> roomSeats(Connection conn, int room) throws SQLException {
-    String sql = "SELECT character_id,slot_index FROM pvp_room_member WHERE room_serial=?";
+    String sql = "SELECT character_id, team, slot_index, list_type FROM pvp_room_member WHERE room_serial=?";
     try (PreparedStatement query = conn.prepareStatement(sql)) {
       query.setInt(1, room);
-      return OrderedResults.read(query, (row, position) -> new Seat(row.getInt(1), row.getInt(2)));
+      return OrderedResults.read(
+          query, (row, pos) -> new Seat(row.getInt(1), row.getInt(2), row.getInt(3), row.getInt(4)));
     }
   }
 
@@ -735,7 +887,7 @@ final class PvpMatchStore {
   static boolean canStartRoom(Connection conn, int roomSerial, int hostId) throws SQLException {
     String sql = "SELECT COUNT(DISTINCT team), "
         + "SUM(CASE WHEN character_id<>? AND is_ready=0 THEN 1 ELSE 0 END) "
-        + "FROM pvp_room_member WHERE room_serial=?";
+        + "FROM pvp_room_member WHERE room_serial=? AND list_type=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, hostId);
       ps.setInt(2, roomSerial);
@@ -748,7 +900,7 @@ final class PvpMatchStore {
   static boolean verifyOpposingMembers(
       Connection conn, int roomSerial, int winnerId, int loserId) throws SQLException {
     String sql = "SELECT COUNT(*), COUNT(DISTINCT team) FROM pvp_room_member "
-        + "WHERE room_serial=? AND character_id IN (?,?)";
+        + "WHERE room_serial=? AND list_type=0 AND character_id IN (?,?)";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       ps.setInt(2, winnerId);
@@ -1037,7 +1189,8 @@ final class PvpMatchStore {
   }
 
   static int findNextHostInRoom(Connection conn, int roomSerial) throws SQLException {
-    String sql = "SELECT character_id FROM pvp_room_member WHERE room_serial=? ORDER BY character_id ASC LIMIT 1";
+    String sql = "SELECT character_id FROM pvp_room_member WHERE room_serial=? "
+        + "ORDER BY list_type ASC, character_id ASC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       try (ResultSet rs = ps.executeQuery()) {
@@ -1059,7 +1212,8 @@ final class PvpMatchStore {
   static int findOpponentInRoom(Connection conn, int roomSerial, int selfId) throws SQLException {
     String sql = "SELECT other.character_id FROM pvp_room_member me "
         + "JOIN pvp_room_member other ON other.room_serial=me.room_serial AND other.team<>me.team "
-        + "WHERE me.room_serial=? AND me.character_id=? ORDER BY other.character_id LIMIT 1";
+        + "WHERE me.room_serial=? AND me.character_id=? AND me.list_type=0 AND other.list_type=0 "
+        + "ORDER BY other.character_id LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       ps.setInt(2, selfId);
@@ -1952,5 +2106,268 @@ final class PvpMatchStore {
         return rs.next();
       }
     }
+  }
+
+  static boolean updateRoomInfo(
+      Connection conn, int roomSerial, int actorId, String battleType, String mapId,
+      int fightEndScore, String roomName, String password, Boolean isSecret, long now)
+      throws SQLException {
+    RoomMeta meta = loadRoomMeta(conn, roomSerial);
+    if (meta == null || !"WAITING".equals(meta.state()) || meta.hostId() != actorId) {
+      return false;
+    }
+    String sql = "UPDATE pvp_room SET "
+        + "battle_type=CASE WHEN ?<>'' THEN ? ELSE battle_type END, "
+        + "map_id=CASE WHEN ?<>'' THEN ? ELSE map_id END, "
+        + "real_map_id=CASE WHEN ?<>'' THEN ? ELSE real_map_id END, "
+        + "fight_end_score=CASE WHEN ?>0 THEN ? ELSE fight_end_score END, "
+        + "room_name=CASE WHEN ?<>'' THEN ? ELSE room_name END, "
+        + "password=CASE WHEN ? IS NOT NULL THEN ? ELSE password END, "
+        + "is_secret=CASE WHEN ? IS NOT NULL THEN ? ELSE is_secret END, "
+        + "updated_at=? WHERE room_serial=? AND host_id=? AND state='WAITING'";
+    String bt = battleType == null ? "" : battleType;
+    String mp = mapId == null ? "" : mapId;
+    String rn = roomName == null ? "" : roomName;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, bt);
+      ps.setString(2, bt);
+      ps.setString(3, mp);
+      ps.setString(4, mp);
+      ps.setString(5, mp);
+      ps.setString(6, mp);
+      ps.setInt(7, fightEndScore);
+      ps.setInt(8, fightEndScore);
+      ps.setString(9, rn);
+      ps.setString(10, rn);
+      ps.setObject(11, password);
+      ps.setObject(12, password);
+      Integer secretVal = isSecret == null ? null : (isSecret ? 1 : 0);
+      ps.setObject(13, secretVal);
+      ps.setObject(14, secretVal);
+      ps.setLong(15, now);
+      ps.setInt(16, roomSerial);
+      ps.setInt(17, actorId);
+      return ps.executeUpdate() > 0;
+    }
+  }
+
+  static boolean changeLeader(
+      Connection conn, int roomSerial, int actorId, String targetName, int targetCharId, long now)
+      throws SQLException {
+    RoomMeta meta = loadRoomMeta(conn, roomSerial);
+    if (meta == null || !"WAITING".equals(meta.state()) || meta.hostId() != actorId) {
+      return false;
+    }
+    int nextHost = resolveMemberId(conn, roomSerial, actorId, targetName, targetCharId);
+    if (nextHost <= 0) {
+      return false;
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE pvp_room SET host_id=?, updated_at=? WHERE room_serial=? AND host_id=? AND state='WAITING'")) {
+      ps.setInt(1, nextHost);
+      ps.setLong(2, now);
+      ps.setInt(3, roomSerial);
+      ps.setInt(4, actorId);
+      return ps.executeUpdate() > 0;
+    }
+  }
+
+  private static int resolveMemberId(
+      Connection conn, int roomSerial, int excludeId, String targetName, int targetCharId)
+      throws SQLException {
+    if (targetName != null && !targetName.isEmpty()) {
+      String sql = "SELECT character_id FROM pvp_room_member "
+          + "WHERE room_serial=? AND player_name=? AND character_id<>? LIMIT 1";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setInt(1, roomSerial);
+        ps.setString(2, targetName);
+        ps.setInt(3, excludeId);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next()) {
+            return rs.getInt(1);
+          }
+        }
+      }
+    }
+    if (targetCharId > 0 && targetCharId != excludeId) {
+      String sql = "SELECT character_id FROM pvp_room_member WHERE room_serial=? AND character_id=? LIMIT 1";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setInt(1, roomSerial);
+        ps.setInt(2, targetCharId);
+        try (ResultSet rs = ps.executeQuery()) {
+          return rs.next() ? rs.getInt(1) : 0;
+        }
+      }
+    }
+    return 0;
+  }
+
+  static ListTypeOutcome changeListType(
+      Connection conn, int roomSerial, int actorId, int listType, int reqTeam, int reqSlot)
+      throws SQLException {
+    JoinRoomRow room = loadJoinRoomRow(conn, roomSerial);
+    if (room == null || !"WAITING".equals(room.state())) {
+      return new ListTypeOutcome(false, 0, 0, 0);
+    }
+    var members = roomSeats(conn, roomSerial);
+    Seat self = null;
+    for (Seat s : members) {
+      if (s.owner() == actorId) {
+        self = s;
+        break;
+      }
+    }
+    if (self == null) {
+      return new ListTypeOutcome(false, 0, 0, 0);
+    }
+    if (listType == 1) {
+      updateMemberSeat(conn, roomSerial, actorId, 1, 0, -1);
+      return new ListTypeOutcome(true, 1, 0, 0);
+    }
+    int targetTeam = reqTeam == 1 || reqTeam == 2 ? reqTeam : (self.team() == 1 ? 2 : 1);
+    int maxTeamCap = Math.max(1, room.maxPlayers() / 2);
+    int otherOnTeam = 0;
+    for (Seat s : members) {
+      if (s.owner() != actorId && s.listType() == 0 && s.team() == targetTeam) {
+        otherOnTeam++;
+      }
+    }
+    if (otherOnTeam >= maxTeamCap) {
+      return new ListTypeOutcome(false, 0, 0, 0);
+    }
+    int targetSlot = resolveTargetSlot(members, actorId, room.maxPlayers(), room.closedMask(), reqSlot);
+    if (targetSlot < 0) {
+      return new ListTypeOutcome(false, 0, 0, 0);
+    }
+    updateMemberSeat(conn, roomSerial, actorId, 0, targetTeam, targetSlot);
+    return new ListTypeOutcome(true, 0, targetTeam, targetSlot);
+  }
+
+  private static int resolveTargetSlot(
+      List<Seat> members, int actorId, int maxPlayers, int closedMask, int reqSlot) {
+    BitSet others = new BitSet();
+    for (Seat s : members) {
+      if (s.owner() != actorId && s.listType() == 0 && s.slot() >= 0) {
+        others.set(s.slot());
+      }
+    }
+    if (reqSlot >= 0) {
+      if (reqSlot >= maxPlayers || (closedMask & (1 << reqSlot)) != 0 || others.get(reqSlot)) {
+        return -1;
+      }
+      return reqSlot;
+    }
+    for (int i = 0; i < maxPlayers; i++) {
+      if ((closedMask & (1 << i)) == 0 && !others.get(i)) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  private static void updateMemberSeat(
+      Connection conn, int roomSerial, int characterId, int listType, int team, int slotIndex)
+      throws SQLException {
+    String sql = "UPDATE pvp_room_member SET list_type=?, team=?, slot_index=?, is_ready=0 "
+        + "WHERE room_serial=? AND character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, listType);
+      ps.setInt(2, team);
+      ps.setInt(3, slotIndex);
+      ps.setInt(4, roomSerial);
+      ps.setInt(5, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  static boolean setSlotClosed(
+      Connection conn, int roomSerial, int actorId, int slotIndex, Boolean closeFlag, long now)
+      throws SQLException {
+    RoomMeta meta = loadRoomMeta(conn, roomSerial);
+    if (meta == null || !"WAITING".equals(meta.state()) || meta.hostId() != actorId) {
+      return false;
+    }
+    JoinRoomRow room = loadJoinRoomRow(conn, roomSerial);
+    if (room == null || slotIndex < 0 || slotIndex >= room.maxPlayers() || slotIndex >= 31) {
+      return false;
+    }
+    int bit = 1 << slotIndex;
+    boolean wantClose = closeFlag != null ? closeFlag : (room.closedMask() & bit) == 0;
+    if (wantClose) {
+      for (Seat s : roomSeats(conn, roomSerial)) {
+        if (s.listType() == 0 && s.slot() == slotIndex) {
+          return false;
+        }
+      }
+    }
+    int nextMask = wantClose ? (room.closedMask() | bit) : (room.closedMask() & ~bit);
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE pvp_room SET closed_slots_mask=?, updated_at=? WHERE room_serial=? AND host_id=? AND state='WAITING'")) {
+      ps.setInt(1, nextMask);
+      ps.setLong(2, now);
+      ps.setInt(3, roomSerial);
+      ps.setInt(4, actorId);
+      return ps.executeUpdate() > 0;
+    }
+  }
+
+  static boolean recordInvite(
+      Connection conn, int roomSerial, int inviterId, String inviterName, String targetName, long now)
+      throws SQLException {
+    if (targetName == null || targetName.isBlank() || targetName.equals(inviterName)) {
+      return false;
+    }
+    RoomMeta meta = loadRoomMeta(conn, roomSerial);
+    if (meta == null || !"WAITING".equals(meta.state())) {
+      return false;
+    }
+    String sql = "INSERT INTO pvp_room_invite(room_serial,inviter_id,inviter_name,target_name,created_at) "
+        + "VALUES(?,?,?,?,?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, inviterId);
+      ps.setString(3, inviterName == null ? "" : inviterName);
+      ps.setString(4, targetName);
+      ps.setLong(5, now);
+      return ps.executeUpdate() > 0;
+    }
+  }
+
+  static int returnSettledRoom(Connection conn, int characterId, long now) throws SQLException {
+    int active = findActiveRoom(conn, characterId);
+    if (active > 0) {
+      RoomMeta meta = loadRoomMeta(conn, active);
+      return meta != null && "WAITING".equals(meta.state()) ? active : 0;
+    }
+    String findSql = "SELECT r.room_serial FROM pvp_room r "
+        + "JOIN pvp_room_member m ON m.room_serial=r.room_serial "
+        + "WHERE m.character_id=? AND r.state='SETTLED' ORDER BY r.room_serial DESC LIMIT 1";
+    int settledRoom = 0;
+    try (PreparedStatement ps = conn.prepareStatement(findSql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          settledRoom = rs.getInt(1);
+        }
+      }
+    }
+    if (settledRoom <= 0) {
+      return 0;
+    }
+    try (PreparedStatement upRoom = conn.prepareStatement(
+        "UPDATE pvp_room SET state='WAITING', is_playing=0, red_score=0, blue_score=0, updated_at=? "
+            + "WHERE room_serial=? AND state='SETTLED'")) {
+      upRoom.setLong(1, now);
+      upRoom.setInt(2, settledRoom);
+      if (upRoom.executeUpdate() <= 0) {
+        return 0;
+      }
+    }
+    try (PreparedStatement upMembers = conn.prepareStatement(
+        "UPDATE pvp_room_member SET is_ready=0, score=0, kills=0, deaths=0 WHERE room_serial=?")) {
+      upMembers.setInt(1, settledRoom);
+      upMembers.executeUpdate();
+    }
+    return settledRoom;
   }
 }

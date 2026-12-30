@@ -83,7 +83,7 @@ public final class LobbyCheck {
     if (operation == PvpMatchService.OP_RANK_LIST) {
       return PvpWirePayloads.decodeRankListReply(replies.getFirst().body());
     }
-    return P12BinaryWireCodec.decodeReply(route, replies.getFirst().body());
+    return PvpMatchService.decodeRoomReply(route, replies.getFirst().body());
   }
 
   private static void observe(Database db, Session session, int rating) throws Exception {

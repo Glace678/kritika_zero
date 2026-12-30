@@ -4,13 +4,18 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增 opcode 需同步 PvpMatchService.SUPPORTED_OPCODES。
 package org.jfzr.pvp;
 
+import io.netty.channel.Channel;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiConsumer;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.net.WriteBatchScope;
+import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -32,7 +37,10 @@ final class PvpPacketHandler {
     }
     int op = packet.opcode();
     String name = session != null && session.account() != null ? session.account() : "";
-    if (handleRoomOps(dao, characterId, name, op, packet, overrides)) {
+    if (handleRoomOps(dao, characterId, name, session, op, packet, overrides)) {
+      return;
+    }
+    if (handleRoomManageOps(dao, characterId, name, session, op, packet, overrides)) {
       return;
     }
     if (handleWatchAndEntryOps(dao, characterId, name, op, packet, overrides)) {
@@ -44,33 +52,18 @@ final class PvpPacketHandler {
     if (handleTournamentOps(dao, characterId, name, op, overrides)) {
       return;
     }
-    handleChannelAndSiegeOps(dao, characterId, name, op, packet, overrides);
+    handleChannelAndSiegeOps(dao, characterId, name, session, op, packet, overrides);
   }
 
   private static boolean handleRoomOps(
-      P12WaveStateDao dao, int characterId, String name, int op, Packet packet,
+      P12WaveStateDao dao, int characterId, String name, Session session, int op, Packet packet,
       Map<String, Object> overrides) {
     if (op == PvpMatchService.OP_CREATE_ROOM || op == PvpMatchService.OP_TRIAL) {
-      String roomName = tryReadWideString(packet.body(), 0);
-      String finalName = roomName.isEmpty() ? "ArenaRoom" : roomName;
-      int room = PvpMatchService.createRoom(dao, characterId, name, finalName, "1V1", "Arena01",
-          2, 3, false);
-      overrides.put("RoomName", finalName);
-      overrides.put("RoomSerial", room);
-      overrides.put("RoomNumber", (long) room);
-      overrides.put("IsRankGame", false);
-      if (op == PvpMatchService.OP_TRIAL) {
-        overrides.put("Result", room > 0 ? 0 : 1);
-      } else {
-        overrides.put("Result", room > 0 ? "SUCCESS" : "FAIL");
-      }
+      handleCreateRoom(dao, characterId, name, op == PvpMatchService.OP_TRIAL, packet.body(), overrides);
       return true;
     }
     if (op == PvpMatchService.OP_JOIN_ROOM) {
-      long roomNo = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
-      boolean ok = PvpMatchService.joinRoom(dao, (int) roomNo, characterId, name, 2);
-      overrides.put("RoomNumber", roomNo);
-      overrides.put("Result", ok ? "OK" : "FAIL");
+      handleJoinRoom(dao, characterId, name, packet.body(), overrides);
       return true;
     }
     if (op == PvpMatchService.OP_LEAVE_ROOM) {
@@ -85,7 +78,265 @@ final class PvpPacketHandler {
       overrides.put("Result", ok ? "SUCCESS" : "FAIL");
       return true;
     }
+    if (op == PvpMatchService.OP_RETURN_ROOM) {
+      int room = returnToRoom(dao, characterId);
+      overrides.put("Result", room > 0 ? 0 : 1);
+      return true;
+    }
     return false;
+  }
+
+  private static boolean handleRoomManageOps(
+      P12WaveStateDao dao, int characterId, String name, Session session, int op, Packet packet,
+      Map<String, Object> overrides) {
+    if (op == PvpMatchService.OP_CHANGE_ROOM_INFO) {
+      handleChangeRoomInfo(dao, characterId, packet.body(), overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_CHANGE_LEADER) {
+      handleChangeLeader(dao, characterId, packet.body(), overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_CHANGE_LIST_TYPE) {
+      handleChangeListType(dao, characterId, name, packet.body(), overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_SLOT_CLOSE) {
+      handleSlotClose(dao, characterId, packet.body(), overrides);
+      return true;
+    }
+    if (op == PvpMatchService.OP_INVITE_PLAYER) {
+      handleInvitePlayer(dao, characterId, name, packet.body(), overrides);
+      return true;
+    }
+    return false;
+  }
+
+  private static void handleCreateRoom(
+      P12WaveStateDao dao, int characterId, String name, boolean isTrial,
+      byte[] body, Map<String, Object> overrides) {
+    BodyCursor c = new BodyCursor(body);
+    String roomName = c.nextWstr();
+    String password = c.nextWstr();
+    boolean secretFlag = c.nextBool(false);
+    String battleType = c.nextWstr();
+    String mapId = c.nextWstr();
+    int fightEndScore = (int) c.nextU32(3L);
+    int maxPlayers = (int) c.nextU32(2L);
+    c.nextBool(false); // Custom/trial rooms are always forced unranked for ranked integrity.
+
+    String finalName = roomName.isEmpty() ? "ArenaRoom" : roomName;
+    String defaultType = isTrial ? "TRIAL" : "1V1";
+    String finalType = battleType.isEmpty() ? defaultType : battleType;
+    String finalMap = mapId.isEmpty() ? "Arena01" : mapId;
+    int cap = Math.max(2, Math.min(8, maxPlayers));
+    int targetScore = Math.max(1, Math.min(99, fightEndScore));
+    boolean secret = secretFlag || !password.isEmpty();
+
+    PvpMatchViews.RoomSnapshot created = dao.runAtomic(true, conn -> {
+      PvpMatchService.ensureSchema(conn);
+      if (PvpMatchStore.hasActiveRoomOtherThan(conn, characterId, 0)
+          || PvpMatchStore.isQueued(conn, characterId)) {
+        return null;
+      }
+      long now = System.currentTimeMillis();
+      PvpMatchStore.ensurePlayerRating(conn, characterId, name, now);
+      int roomSerial = PvpMatchStore.insertRoom(conn, finalName, characterId, finalType, finalType,
+          finalMap, cap, targetScore, false, false, password, secret, isTrial, "PVP_CH_1", now);
+      if (roomSerial <= 0) {
+        return null;
+      }
+      PvpMatchStore.upsertRoomMember(conn, roomSerial, characterId, name, 1, 0, false, 0, now);
+      return PvpMatchViews.loadRoomSnapshot(conn, roomSerial);
+    });
+
+    if (created != null) {
+      PvpMatchViews.populateRoomInfo(created, overrides);
+    } else {
+      overrides.put("RoomName", finalName);
+      overrides.put("RoomSerial", 0);
+      overrides.put("RoomNumber", 0L);
+      overrides.put("IsRankGame", false);
+    }
+    if (isTrial) {
+      overrides.put("StageHash", finalMap.hashCode());
+      overrides.put("TimeStamp", (int) (System.currentTimeMillis() / 1000L));
+      overrides.put("Result", created != null ? 0 : 1);
+    } else {
+      overrides.put("Result", created != null ? "SUCCESS" : "FAIL");
+    }
+  }
+
+  private static void handleJoinRoom(
+      P12WaveStateDao dao, int characterId, String name, byte[] body,
+      Map<String, Object> overrides) {
+    BodyCursor c = new BodyCursor(body);
+    long roomNo = c.nextU32(0L);
+    String password = c.nextWstr();
+    boolean watch = c.nextBool(false);
+    int preferredTeam = c.remaining() >= 1 ? c.nextU8(0) : 0;
+
+    record JoinView(PvpMatchStore.JoinOutcome outcome, PvpMatchViews.RoomSnapshot snapshot) {}
+    JoinView view = dao.runAtomic(true, conn -> {
+      PvpMatchService.ensureSchema(conn);
+      PvpMatchStore.JoinOutcome outcome = PvpMatchStore.joinRoomDetailed(
+          conn, (int) roomNo, characterId, name, password, watch, preferredTeam);
+      PvpMatchViews.RoomSnapshot snap = outcome.joined()
+          ? PvpMatchViews.loadRoomSnapshot(conn, (int) roomNo) : null;
+      return new JoinView(outcome, snap);
+    });
+
+    if (view.snapshot() != null) {
+      PvpMatchViews.populateRoomInfo(view.snapshot(), overrides);
+    } else {
+      overrides.put("RoomNumber", roomNo);
+    }
+    overrides.put("IsWatchPlayingRoom", view.outcome().watchPlayingRoom());
+    overrides.put("Result", view.outcome().resultCode());
+  }
+
+  private static void handleChangeRoomInfo(
+      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
+    BodyCursor c = new BodyCursor(body);
+    int battleTypeCode = (int) c.nextU32(0L);
+    String mapId = c.nextWstr();
+    int fightEndScore = (int) c.nextU32(0L);
+    String roomName = c.nextWstr();
+    boolean hasPass = c.remaining() >= 2;
+    String password = hasPass ? c.nextWstr() : null;
+    Boolean isSecret = null;
+    if (c.remaining() >= 1) {
+      isSecret = Boolean.valueOf(c.nextBool(false));
+    } else if (hasPass) {
+      isSecret = Boolean.valueOf(!password.isEmpty());
+    }
+    final Boolean secretOpt = isSecret;
+    String battleType = decodeBattleTypeCode(battleTypeCode);
+
+    PvpMatchViews.RoomSnapshot updated = dao.runAtomic(true, conn -> {
+      PvpMatchService.ensureSchema(conn);
+      int room = PvpMatchStore.findActiveRoom(conn, characterId);
+      if (room <= 0) {
+        return null;
+      }
+      boolean ok = PvpMatchStore.updateRoomInfo(conn, room, characterId, battleType, mapId,
+          fightEndScore, roomName, password, secretOpt, System.currentTimeMillis());
+      return ok ? PvpMatchViews.loadRoomSnapshot(conn, room) : null;
+    });
+
+    if (updated == null) {
+      overrides.put("Result", 1);
+      return;
+    }
+    overrides.put("Result", 0);
+    overrides.put("BattleType", encodeBattleTypeCode(updated.battleType()));
+    overrides.put("MapId", updated.mapId());
+    overrides.put("FightEndScore", (long) updated.fightEndScore());
+    overrides.put("RoomName", updated.roomName());
+  }
+
+  private static void handleChangeLeader(
+      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
+    String targetName = tryReadWideString(body, 0);
+    int targetId = targetName.isEmpty() && body != null && body.length >= 4
+        ? (int) new PacketReader(body).u32() : 0;
+    boolean ok = dao.runAtomic(true, conn -> {
+      PvpMatchService.ensureSchema(conn);
+      int room = PvpMatchStore.findActiveRoom(conn, characterId);
+      return room > 0 && PvpMatchStore.changeLeader(
+          conn, room, characterId, targetName, targetId, System.currentTimeMillis());
+    });
+    overrides.put("Result", ok ? 0 : 1);
+  }
+
+  private static void handleChangeListType(
+      P12WaveStateDao dao, int characterId, String name, byte[] body,
+      Map<String, Object> overrides) {
+    BodyCursor c = new BodyCursor(body);
+    int listType = (int) c.nextU32(0L);
+    int reqTeam = (int) c.nextU32(0L);
+    int reqSlot = c.remaining() >= 4 ? (int) c.nextU32(-1L) : -1;
+    PvpMatchStore.ListTypeOutcome outcome = dao.runAtomic(true, conn -> {
+      PvpMatchService.ensureSchema(conn);
+      int room = PvpMatchStore.findActiveRoom(conn, characterId);
+      if (room <= 0) {
+        return new PvpMatchStore.ListTypeOutcome(false, 0, 0, 0);
+      }
+      return PvpMatchStore.changeListType(conn, room, characterId, listType, reqTeam, reqSlot);
+    });
+    overrides.put("PlayerId", name);
+    overrides.put("Type", outcome.listType());
+    overrides.put("Team", outcome.team());
+    overrides.put("Index", (long) Math.max(0, outcome.slotIndex()));
+    overrides.put("Result", outcome.ok() ? 0 : 1);
+  }
+
+  private static void handleSlotClose(
+      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
+    BodyCursor c = new BodyCursor(body);
+    int slotIndex = c.remaining() >= 4 ? (int) c.nextU32(-1L) : -1;
+    Boolean closeFlag = c.remaining() >= 1 ? c.nextBool(true) : null;
+    boolean ok = dao.runAtomic(true, conn -> {
+      PvpMatchService.ensureSchema(conn);
+      int room = PvpMatchStore.findActiveRoom(conn, characterId);
+      return room > 0 && PvpMatchStore.setSlotClosed(
+          conn, room, characterId, slotIndex, closeFlag, System.currentTimeMillis());
+    });
+    overrides.put("Result", ok ? 0 : 1);
+  }
+
+  private static void handleInvitePlayer(
+      P12WaveStateDao dao, int characterId, String name, byte[] body,
+      Map<String, Object> overrides) {
+    String targetName = tryReadWideString(body, 0);
+    PvpMatchViews.RoomSnapshot roomSnap = dao.runAtomic(true, conn -> {
+      PvpMatchService.ensureSchema(conn);
+      int room = PvpMatchStore.findActiveRoom(conn, characterId);
+      if (room <= 0 || !PvpMatchStore.recordInvite(
+          conn, room, characterId, name, targetName, System.currentTimeMillis())) {
+        return null;
+      }
+      return PvpMatchViews.loadRoomSnapshot(conn, room);
+    });
+    if (roomSnap == null) {
+      overrides.put("InviterId", "");
+      overrides.put("Title", "");
+      overrides.put("Result", 1);
+      return;
+    }
+    overrides.put("InviterId", name);
+    overrides.put("Title", roomSnap.roomName());
+    overrides.put("Result", 0);
+    pushInviteToOnlineTarget(targetName, name, roomSnap);
+  }
+
+  private static void pushInviteToOnlineTarget(
+      String targetName, String inviterName, PvpMatchViews.RoomSnapshot roomSnap) {
+    for (Session candidate : PvpMatchService.onlineSessions()) {
+      if (candidate == null || candidate.isRevoked() || !targetName.equals(candidate.account())) {
+        continue;
+      }
+      int joinCount = roomSnap.members().size();
+      int totalCount = Math.max(joinCount, roomSnap.openCapacity());
+      Packet invitePush = P12BinaryWireCodec.encodeS2c(
+          PvpMatchService.OP_S2C_INVITE_PLAYER,
+          Map.of(
+              "Result", 0,
+              "RoomName", roomSnap.roomName(),
+              "InviterId", inviterName,
+              "JoinPlayerCount", (long) joinCount,
+              "TotalPlayerCount", (long) totalCount,
+              "RoomNumber", (long) roomSnap.roomSerial()));
+      pushS2c(candidate, invitePush);
+      return;
+    }
+  }
+
+  private static int returnToRoom(P12WaveStateDao dao, int characterId) {
+    return dao.runAtomic(true, conn -> {
+      PvpMatchService.ensureSchema(conn);
+      return PvpMatchStore.returnSettledRoom(conn, characterId, System.currentTimeMillis());
+    });
   }
 
   private static boolean handleMatchOps(
@@ -154,10 +405,6 @@ final class PvpPacketHandler {
       overrides.put("Result", outcome.revived() ? 0 : 1);
       overrides.put("RevivePlayerId", outcome.playerName());
       overrides.put("RevivePositionIndex", (long) outcome.positionIndex());
-      return true;
-    }
-    if (op == PvpMatchService.OP_RETURN_ROOM) {
-      overrides.put("Result", 0);
       return true;
     }
     return false;
@@ -241,7 +488,7 @@ final class PvpPacketHandler {
   }
 
   private static void handleChannelAndSiegeOps(
-      P12WaveStateDao dao, int characterId, String name, int op, Packet packet,
+      P12WaveStateDao dao, int characterId, String name, Session session, int op, Packet packet,
       Map<String, Object> overrides) {
     if (op == PvpMatchService.OP_JOIN_SIEGE_ENTRY || op == PvpMatchService.OP_JOIN_SIEGE) {
       handleJoinSiege(dao, characterId, name, op, packet, overrides);
@@ -271,9 +518,24 @@ final class PvpPacketHandler {
       overrides.put("Result", 0);
       return;
     }
-    if (op == PvpMatchService.OP_ROOM_LIST || op == PvpMatchService.OP_INVITE_PLAYER_LIST
-        || op == PvpMatchService.OP_CHANNEL_LIST) {
-      overrides.put("TotalCount", 0L);
+    if (op == PvpMatchService.OP_ROOM_LIST) {
+      handleRoomList(dao, session, packet.body());
+      return;
+    }
+    if (op == PvpMatchService.OP_CHANNEL_LIST) {
+      BodyCursor c = new BodyCursor(packet.body());
+      boolean guildSiege = c.nextBool(false);
+      List<PvpMatchViews.ChannelView> channels = PvpMatchViews.listChannels(dao);
+      overrides.put("IsUseForGuildSiege", guildSiege);
+      overrides.put("Channels", PvpMatchViews.encodeChannelList(channels));
+      overrides.put("Result", 0);
+      return;
+    }
+    if (op == PvpMatchService.OP_INVITE_PLAYER_LIST) {
+      List<PvpMatchViews.InviteCandidate> candidates = PvpMatchViews.listInvitablePlayers(
+          dao, characterId, PvpMatchService.onlineSessions());
+      overrides.put("PlayerList", PvpMatchViews.encodeInvitePlayerList(candidates));
+      overrides.put("TotalCount", (long) candidates.size());
       overrides.put("Result", 0);
       return;
     }
@@ -474,6 +736,49 @@ final class PvpPacketHandler {
     return new long[] {zoneIndex, guildId, 0L};
   }
 
+  private static void handleRoomList(P12WaveStateDao dao, Session session, byte[] body) {
+    BodyCursor c = new BodyCursor(body);
+    int page = (int) c.nextU32(0L);
+    int pageSize = (int) c.nextU32(20L);
+    boolean waitingOnly = c.nextBool(false);
+    String battleType = c.nextWstr();
+    List<PvpMatchViews.RoomListEntry> rooms =
+        PvpMatchViews.listRooms(dao, page, pageSize, waitingOnly, battleType);
+    Packet appending = PvpMatchViews.encodeRoomListAppending(rooms, page == 0);
+    pushS2c(session, appending);
+  }
+
+  static void pushS2c(Session session, Packet packet) {
+    if (packet == null) {
+      return;
+    }
+    BiConsumer<Session, Packet> listener = PvpMatchService.pushListenerForTest();
+    if (listener != null) {
+      listener.accept(session, packet);
+    }
+    Channel ch = session == null ? null : session.channel();
+    if (ch == null || !ch.isActive()) {
+      return;
+    }
+    Runnable writeTask = () -> {
+      if (!ch.isActive()) {
+        return;
+      }
+      byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, packet.opcode(), packet.body());
+      if (session.cryptEnabled()) {
+        session.enc().encodeInPlace(frame, FrameCodec.CRYPT_OFFSET, frame.length - FrameCodec.CRYPT_OFFSET);
+      }
+      session.countTx(frame.length);
+      session.countTxFrame();
+      WriteBatchScope.write(ch, frame);
+    };
+    if (ch.eventLoop().inEventLoop()) {
+      writeTask.run();
+    } else {
+      ch.eventLoop().execute(writeTask);
+    }
+  }
+
   private static boolean kickFromActiveRoom(P12WaveStateDao dao, int actorId, String targetName) {
     if (targetName == null || targetName.isEmpty()) {
       return false;
@@ -623,5 +928,87 @@ final class PvpPacketHandler {
     Object[] parsed = RoleListBuilder.readWstr(body, offset);
     String value = parsed[0] instanceof String text ? text.trim() : "";
     return value.length() > 128 ? "" : value;
+  }
+
+  private static String decodeBattleTypeCode(int code) {
+    return switch (code) {
+      case 1 -> "1V1";
+      case 2 -> "DEATHMATCH";
+      case 3 -> "TEAM";
+      case 4 -> "PARTY";
+      default -> "";
+    };
+  }
+
+  private static int encodeBattleTypeCode(String battleType) {
+    if (battleType == null) {
+      return 1;
+    }
+    return switch (battleType.toUpperCase(java.util.Locale.ROOT)) {
+      case "DEATHMATCH", "FREE_FOR_ALL", "FFA" -> 2;
+      case "TEAM", "3V3" -> 3;
+      case "PARTY" -> 4;
+      default -> 1;
+    };
+  }
+
+  private static final class BodyCursor {
+    private final byte[] bytes;
+    private int pos;
+
+    BodyCursor(byte[] body) {
+      this.bytes = body == null ? new byte[0] : body;
+    }
+
+    int remaining() {
+      return Math.max(0, bytes.length - pos);
+    }
+
+    String nextWstr() {
+      if (remaining() < 2) {
+        return "";
+      }
+      int count = (bytes[pos] & 0xFF) | ((bytes[pos + 1] & 0xFF) << 8);
+      if (count == 0) {
+        pos += 2;
+        return "";
+      }
+      if (remaining() < 2 + count * 2) {
+        pos = bytes.length;
+        return "";
+      }
+      Object[] parsed = RoleListBuilder.readWstr(bytes, pos);
+      int consumed = parsed[1] instanceof Integer len ? len : 0;
+      if (consumed <= 0) {
+        pos = bytes.length;
+        return "";
+      }
+      pos += consumed;
+      String value = parsed[0] instanceof String text ? text.trim() : "";
+      return value.length() > 128 ? value.substring(0, 128) : value;
+    }
+
+    long nextU32(long fallback) {
+      if (remaining() < 4) {
+        return fallback;
+      }
+      long value = (bytes[pos] & 0xFFL)
+          | ((bytes[pos + 1] & 0xFFL) << 8)
+          | ((bytes[pos + 2] & 0xFFL) << 16)
+          | ((bytes[pos + 3] & 0xFFL) << 24);
+      pos += 4;
+      return value;
+    }
+
+    int nextU8(int fallback) {
+      if (remaining() < 1) {
+        return fallback;
+      }
+      return bytes[pos++] & 0xFF;
+    }
+
+    boolean nextBool(boolean fallback) {
+      return remaining() >= 1 ? (bytes[pos++] != 0) : fallback;
+    }
   }
 }
