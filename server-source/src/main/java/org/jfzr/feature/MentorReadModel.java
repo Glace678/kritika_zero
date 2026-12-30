@@ -14,6 +14,7 @@ import java.util.List;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.P12FriendMentorService.MentorBinding;
+import org.jfzr.feature.P12FriendMentorService.MentorRankEntry;
 import org.jfzr.feature.P12FriendMentorService.PageResult;
 import static org.jfzr.feature.P12FriendMentorService.ensureMentorSchema;
 import static org.jfzr.feature.P12FriendMentorService.scalar;
@@ -248,6 +249,137 @@ final class MentorReadModel {
         }
         return readBinding(rs);
       }
+    }
+  }
+
+  static List<MentorRankEntry> topMentorRanks(P12WaveStateDao stateDao, int limit) {
+    if (stateDao == null || limit <= 0) {
+      return List.of();
+    }
+    int safeLimit = Math.min(100, limit);
+    try (Connection conn = stateDao.database().open()) {
+      if (!hasTable(conn, "p12_mentor_binding")) {
+        return List.of();
+      }
+      String nameExpr = buildMentorNameExpr(conn);
+      String sql =
+          "SELECT b.mentor_id, " + nameExpr + " AS mentor_name, "
+              + "COALESCE(SUM(b.milestone_points), 0) AS total_points, "
+              + "COALESCE(SUM(b.graduation_claimed), 0) AS graduated_cnt, "
+              + "COALESCE(SUM(CASE WHEN b.status='ACTIVE' THEN 1 ELSE 0 END), 0) AS active_cnt "
+              + "FROM p12_mentor_binding b "
+              + "WHERE b.status IN ('ACTIVE','GRADUATED') "
+              + "GROUP BY b.mentor_id "
+              + "ORDER BY total_points DESC, graduated_cnt DESC, b.mentor_id ASC LIMIT ?";
+      List<MentorRankEntry> out = new ArrayList<>();
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setInt(1, safeLimit);
+        try (ResultSet rs = ps.executeQuery()) {
+          int rank = 1;
+          while (rs.next()) {
+            out.add(readMentorRankEntry(rs, rank++));
+          }
+        }
+      }
+      return List.copyOf(out);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to query mentor leaderboard", failure);
+    }
+  }
+
+  static MentorRankEntry findMentorRank(P12WaveStateDao stateDao, long mentorId) {
+    if (stateDao == null || mentorId <= 0L) {
+      return null;
+    }
+    try (Connection conn = stateDao.database().open()) {
+      if (!hasTable(conn, "p12_mentor_binding")) {
+        return null;
+      }
+      String nameExpr = buildMentorNameExpr(conn);
+      String sql =
+          "SELECT rank_num, mentor_id, mentor_name, total_points, graduated_cnt, active_cnt FROM ("
+              + "SELECT ROW_NUMBER() OVER (ORDER BY total_points DESC, graduated_cnt DESC, mentor_id ASC) AS rank_num, "
+              + "mentor_id, mentor_name, total_points, graduated_cnt, active_cnt FROM ("
+              + "SELECT b.mentor_id, " + nameExpr + " AS mentor_name, "
+              + "COALESCE(SUM(b.milestone_points), 0) AS total_points, "
+              + "COALESCE(SUM(b.graduation_claimed), 0) AS graduated_cnt, "
+              + "COALESCE(SUM(CASE WHEN b.status='ACTIVE' THEN 1 ELSE 0 END), 0) AS active_cnt "
+              + "FROM p12_mentor_binding b "
+              + "WHERE b.status IN ('ACTIVE','GRADUATED') GROUP BY b.mentor_id)) "
+              + "WHERE mentor_id = ?";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, mentorId);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (!rs.next()) {
+            return null;
+          }
+          String name = rs.getString(3);
+          return new MentorRankEntry(
+              rs.getInt(1),
+              rs.getLong(2),
+              name == null ? "" : name,
+              rs.getLong(4),
+              rs.getInt(5),
+              rs.getInt(6));
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to query self mentor rank", failure);
+    }
+  }
+
+  private static MentorRankEntry readMentorRankEntry(ResultSet rs, int rank) throws SQLException {
+    String name = rs.getString(2);
+    return new MentorRankEntry(
+        rank,
+        rs.getLong(1),
+        name == null ? "" : name,
+        rs.getLong(3),
+        rs.getInt(4),
+        rs.getInt(5));
+  }
+
+  private static String buildMentorNameExpr(Connection conn) throws SQLException {
+    boolean hasRegist = hasTable(conn, "p12_mentor_registration");
+    boolean hasChar = hasTable(conn, "game_character") && hasColumn(conn, "game_character", "name");
+    String regSub =
+        "(SELECT r.actor_name FROM p12_mentor_registration r "
+            + "WHERE r.character_id=b.mentor_id AND r.actor_name<>'' "
+            + "ORDER BY r.active DESC, r.id DESC LIMIT 1)";
+    String charSub =
+        "(SELECT c.name FROM game_character c WHERE c.id=b.mentor_id LIMIT 1)";
+    if (hasRegist && hasChar) {
+      return "COALESCE(" + regSub + ", " + charSub + ", '')";
+    }
+    if (hasRegist) {
+      return "COALESCE(" + regSub + ", '')";
+    }
+    if (hasChar) {
+      return "COALESCE(" + charSub + ", '')";
+    }
+    return "''";
+  }
+
+  private static boolean hasTable(Connection conn, String tableName) throws SQLException {
+    String sql = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, tableName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() && rs.getInt(1) > 0;
+      }
+    }
+  }
+
+  private static boolean hasColumn(Connection conn, String tableName, String columnName)
+      throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement("PRAGMA table_info(" + tableName + ")");
+        ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        if (columnName.equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 

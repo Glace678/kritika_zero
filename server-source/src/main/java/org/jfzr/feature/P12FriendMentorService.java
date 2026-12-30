@@ -79,6 +79,14 @@ public final class P12FriendMentorService {
       boolean graduated,
       long updatedAt) {}
 
+  public record MentorRankEntry(
+      int rank,
+      long mentorId,
+      String mentorName,
+      long totalMilestonePoints,
+      int graduatedCount,
+      int activeApprenticeCount) {}
+
   public record PageResult<T>(List<T> items, int page, int pageSize, int totalCount, int totalPages) {}
 
   public static final int GRADUATION_POINTS = 100;
@@ -695,6 +703,14 @@ public final class P12FriendMentorService {
 
   public static List<MentorBinding> listBindings(P12WaveStateDao stateDao, long actorId) {
     return MentorReadModel.listBindings(stateDao, actorId);
+  }
+
+  public static List<MentorRankEntry> topMentorRanks(P12WaveStateDao stateDao, int limit) {
+    return MentorReadModel.topMentorRanks(stateDao, limit);
+  }
+
+  public static MentorRankEntry findMentorRank(P12WaveStateDao stateDao, long mentorId) {
+    return MentorReadModel.findMentorRank(stateDao, mentorId);
   }
 
   private static void fillPageOverrides(Map<String, Object> overrides, PageResult<Long> page) {
