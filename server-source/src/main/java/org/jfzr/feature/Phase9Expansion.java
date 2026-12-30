@@ -52,6 +52,8 @@ final class Phase9Expansion {
       statement.execute("CREATE TABLE IF NOT EXISTS " + sql);
     }
 
+    statement.execute(Phase9Plants.HARVEST_TABLE_DDL);
+    statement.execute(Phase9Plants.COLLECTION_REWARD_TABLE_DDL);
     statement.execute("CREATE INDEX IF NOT EXISTS p9_soul_owner ON p9_souls(owner)");
     statement.execute("CREATE INDEX IF NOT EXISTS p9_product_owner ON p9_trades(owner,expires)");
   }

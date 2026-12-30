@@ -9,6 +9,7 @@ import static org.jfzr.feature.Phase9Endgame.*;
 import java.sql.*;
 import java.util.*;
 import org.jfzr.physics.ServerPhysicsWorld;
+import org.jfzr.protocol.Phase9Wire;
 
 final class Phase9HomesteadActivities {
   static final int MAX_GARDEN_SLOTS = 6;
@@ -249,7 +250,7 @@ final class Phase9HomesteadActivities {
     }
   }
 
-  private static boolean isPlantFoodItem(String foodItemId) {
+  static boolean isPlantFoodItem(String foodItemId) {
     if (foodItemId == null || foodItemId.isBlank()) {
       return false;
     }
@@ -406,6 +407,85 @@ final class Phase9HomesteadActivities {
     }
   }
 
+  static int accelerateGrowth(
+      Phase9Endgame ctx, Connection connection, int slot, List<Phase9Wire.Trace> traces)
+      throws Exception {
+    Phase9Endgame.require(slot >= 0 && slot < MAX_GARDEN_SLOTS);
+    Phase9Endgame.require(traces != null && !traces.isEmpty());
+    int total = 0;
+    for (Phase9Wire.Trace trace : traces) {
+      Phase9Endgame.require(
+          trace != null
+              && trace.tab() >= 0
+              && trace.slot() >= 0
+              && trace.slot() < 4096
+              && trace.count() > 0
+              && trace.count() <= 9999);
+      total = Math.addExact(total, trace.count());
+      Phase9Endgame.require(total <= 100);
+      consumePlantFoodAtSlot(connection, ctx.who, trace.tab(), trace.slot(), trace.count());
+    }
+    long now = ctx.now();
+    long reductionSeconds = Math.multiplyExact((long) total, PLANT_FOOD_ACCELERATE_SECONDS);
+    Phase9Endgame.require(
+        exec(
+                connection,
+                "UPDATE p9_garden SET ready=max(?,ready-?) WHERE owner=? AND slot=? AND ready>?",
+                now,
+                reductionSeconds,
+                ctx.who,
+                slot,
+                now)
+            == 1);
+    return total;
+  }
+
+  private static void consumePlantFoodAtSlot(
+      Connection connection, long owner, int tab, int invSlot, int count) throws SQLException {
+    String sql =
+        "SELECT rowid,item_id,stack_count FROM character_inventory"
+            + " WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0 AND stack_count>=?"
+            + " ORDER BY rowid LIMIT 1";
+    long rowId;
+    String itemId;
+    int stackCount;
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      ps.setInt(2, tab);
+      ps.setInt(3, invSlot);
+      ps.setInt(4, count);
+      try (ResultSet rs = ps.executeQuery()) {
+        Phase9Endgame.require(rs.next());
+        rowId = rs.getLong(1);
+        itemId = rs.getString(2);
+        stackCount = rs.getInt(3);
+      }
+    }
+    Phase9Endgame.require(isPlantFoodItem(itemId));
+    if (stackCount == count) {
+      Phase9Endgame.require(
+          exec(
+                  connection,
+                  "DELETE FROM character_inventory WHERE rowid=? AND character_id=? AND"
+                      + " stack_count=?",
+                  rowId,
+                  owner,
+                  count)
+              == 1);
+      return;
+    }
+    Phase9Endgame.require(
+        exec(
+                connection,
+                "UPDATE character_inventory SET stack_count=stack_count-?"
+                    + " WHERE rowid=? AND character_id=? AND stack_count>?",
+                count,
+                rowId,
+                owner,
+                count)
+            == 1);
+  }
+
   static List<GardenSlot> activeSlots(Phase9Endgame ctx) throws Exception {
     return ctx.read(
         connection -> {
@@ -445,39 +525,47 @@ final class Phase9HomesteadActivities {
   }
 
   static void harvest(Phase9Endgame ctx, int slot) throws Exception {
+    harvestReturningFirst(ctx, slot);
+  }
+
+  static boolean harvestReturningFirst(Phase9Endgame ctx, int slot) throws Exception {
     Phase9Endgame.require(slot >= 0 && slot < MAX_GARDEN_SLOTS);
+    boolean firstHarvest;
     synchronized (ownerLock(ctx.who)) {
-      ctx.write(
-          connection -> {
-            long now = ctx.now();
-            String kind = queryReadyPlant(connection, ctx.who, slot, now);
-            Phase9Endgame.require(
+      firstHarvest =
+          ctx.write(
+              connection -> {
+                long now = ctx.now();
+                String kind = queryReadyPlant(connection, ctx.who, slot, now);
+                Phase9Endgame.require(
+                    exec(
+                            connection,
+                            "DELETE FROM p9_garden WHERE owner=? AND slot=? AND ready<=?",
+                            ctx.who,
+                            slot,
+                            now)
+                        == 1);
+                Phase9Plants.PlantSpec spec = Phase9Plants.spec(ctx.root, kind);
+                int essence = spec == null ? 2 : spec.harvestEssence();
+                int gold = spec == null ? 35 : spec.harvestGold();
+                String grade = spec == null ? "HIGH" : spec.grade();
+                String rewardItem = spec == null ? "Plant_Harvest_" + kind : spec.rewardItem();
+                ctx.credit(connection, "P9_Essence", essence);
+                ctx.credit(connection, rewardItem, 1);
+                HomesteadInventoryBridge.grantItem(
+                    connection, ctx.who, rewardItem, "MATERIAL_TAB", grade, 1);
                 exec(
-                        connection,
-                        "DELETE FROM p9_garden WHERE owner=? AND slot=? AND ready<=?",
-                        ctx.who,
-                        slot,
-                        now)
-                    == 1);
-            Phase9Plants.PlantSpec spec = Phase9Plants.spec(ctx.root, kind);
-            int essence = spec == null ? 2 : spec.harvestEssence();
-            int gold = spec == null ? 35 : spec.harvestGold();
-            String grade = spec == null ? "HIGH" : spec.grade();
-            String rewardItem = spec == null ? "Plant_Harvest_" + kind : spec.rewardItem();
-            ctx.credit(connection, "P9_Essence", essence);
-            ctx.credit(connection, rewardItem, 1);
-            HomesteadInventoryBridge.grantItem(
-                connection, ctx.who, rewardItem, "MATERIAL_TAB", grade, 1);
-            exec(
-                connection,
-                "INSERT INTO p9_traits VALUES(?,'harvests',1) ON CONFLICT(owner,k) DO UPDATE SET"
-                    + " v=v+1",
-                ctx.who);
-            ctx.gold(connection, gold);
-            return true;
-          });
+                    connection,
+                    "INSERT INTO p9_traits VALUES(?,'harvests',1) ON CONFLICT(owner,k) DO UPDATE"
+                        + " SET v=v+1",
+                    ctx.who);
+                boolean isFirst = Phase9Plants.recordHarvest(connection, ctx.who, kind);
+                ctx.gold(connection, gold);
+                return isFirst;
+              });
     }
     ctx.plantView.dismiss(slot);
+    return firstHarvest;
   }
 
   private static String queryReadyPlant(Connection connection, long owner, int slot, long now)

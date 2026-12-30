@@ -310,7 +310,8 @@ final class Phase9BinaryVerifier {
         i();
         i();
       }
-      case 0x1259, 0x848B, 0x0C24, 0xC84E, 0x5A69, 0xFCA0 -> i();
+      case 0x848B -> ok(i() > 0);
+      case 0x1259, 0xC84E, 0x5A69, 0xFCA0 -> i();
       case 0xD652 -> cubes();
       case 0x1192 -> {
         i();
