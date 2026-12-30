@@ -162,7 +162,7 @@ final class CharacterLifecycle {
       game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
       return -1;
     }
-    byte maxCharacters = 8;
+    int maxCharacters = game.ctx.characters().maxCharacterSlots(loginName);
     if (maxCharacters > 0 && game.ctx.characters().countVisible(loginName) >= maxCharacters) {
       log.warn(
           "[Game]   \u521b\u5efa\u88ab\u62d2\uff1a\u89d2\u8272\u6570\u5df2\u8fbe\u4e0a\u9650"

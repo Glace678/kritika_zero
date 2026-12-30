@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.CharacterDao;
 
 public final class CharacterWalletStoreRegression {
   private CharacterWalletStoreRegression() {}
@@ -23,6 +24,7 @@ public final class CharacterWalletStoreRegression {
     checkNormalAndMissingBoundCash(root.resolve("normal-bound-cash.sqlite"));
     checkMissingAccountTableBoundCashThrows(root.resolve("missing-account-table.sqlite"));
     checkClosedDatabaseBoundCashThrows(root.resolve("closed-bound-cash.sqlite"));
+    checkCharacterDaoMaxSlotsAndNextFreeSlot(root.resolve("character-slots.sqlite"));
     System.out.println("PASS CharacterWalletStore gold failure propagation and legacy boundCashPoint fallback");
   }
 
@@ -128,6 +130,72 @@ public final class CharacterWalletStoreRegression {
           "failure message missing accountId for " + scenario + ": " + failure.getMessage());
       require(failure.getCause() instanceof SQLException,
           "failure cause should be SQLException for " + scenario + ": " + failure.getCause());
+    }
+  }
+
+  private static void checkCharacterDaoMaxSlotsAndNextFreeSlot(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
+        sql.execute(
+            "CREATE TABLE game_character("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, "
+                + "name TEXT UNIQUE NOT NULL, class_id INTEGER NOT NULL DEFAULT 1, "
+                + "level INTEGER NOT NULL DEFAULT 1, exp INTEGER NOT NULL DEFAULT 0, "
+                + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0, "
+                + "slot_index INTEGER NOT NULL DEFAULT 0, delete_at TEXT, "
+                + "part_head INTEGER NOT NULL DEFAULT 0, part_upper INTEGER NOT NULL DEFAULT 0, "
+                + "part_lower INTEGER NOT NULL DEFAULT 0, part_hand INTEGER NOT NULL DEFAULT 0, "
+                + "part_foot INTEGER NOT NULL DEFAULT 0, part_face INTEGER NOT NULL DEFAULT 0, "
+                + "part_eye INTEGER NOT NULL DEFAULT 0, color_head INTEGER NOT NULL DEFAULT 0, "
+                + "color_upper INTEGER NOT NULL DEFAULT 0, color_lower INTEGER NOT NULL DEFAULT 0, "
+                + "color_hand INTEGER NOT NULL DEFAULT 0, color_foot INTEGER NOT NULL DEFAULT 0, "
+                + "color_face INTEGER NOT NULL DEFAULT 0, color_eye INTEGER NOT NULL DEFAULT 0, "
+                + "created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+        sql.execute("INSERT INTO account(id, login) VALUES(1, 'slot_tester')");
+      }
+      CharacterDao dao = new CharacterDao(db);
+      require(
+          dao.maxCharacterSlots("slot_tester") == CharacterDao.MAX_ROLE_PER_ACCOUNT,
+          "legacy DB without p12_cashshop_entitlement must default to 8 slots");
+
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute(
+            "CREATE TABLE p12_cashshop_entitlement("
+                + "character_id INTEGER NOT NULL, product_key TEXT NOT NULL, "
+                + "quantity INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, "
+                + "updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(character_id, product_key))");
+        for (int slot = 0; slot < 8; slot++) {
+          sql.execute(
+              "INSERT INTO game_character(account_id, name, slot_index) VALUES(1, 'Hero"
+                  + slot
+                  + "', "
+                  + slot
+                  + ")");
+        }
+        sql.execute(
+            "INSERT INTO game_character(account_id, name, slot_index, delete_at)"
+                + " VALUES(1, 'DeletedHero', 9, '2026-01-01T00:00:00Z')");
+        // Active character bought 1 slot; soft-deleted character bought 2 slots -> total 3 extra slots (11 max)
+        sql.execute(
+            "INSERT INTO p12_cashshop_entitlement(character_id, product_key, quantity)"
+                + " VALUES(1, 'premium_player_slot', 1), (9, 'premium_player_slot', 2)");
+      }
+      require(
+          dao.maxCharacterSlots("slot_tester") == 11,
+          "maxCharacterSlots must sum active and soft-deleted character slot entitlements");
+      require(
+          dao.nextFreeSlot("slot_tester") == 8,
+          "nextFreeSlot must allocate slot index 8 when base 8 slots are full and extra slots exist");
+
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute(
+            "UPDATE p12_cashshop_entitlement SET quantity = 12"
+                + " WHERE character_id = 1 AND product_key = 'premium_player_slot'");
+      }
+      require(
+          dao.maxCharacterSlots("slot_tester") == 16,
+          "maxCharacterSlots must be capped at 8 + 8 = 16");
     }
   }
 
