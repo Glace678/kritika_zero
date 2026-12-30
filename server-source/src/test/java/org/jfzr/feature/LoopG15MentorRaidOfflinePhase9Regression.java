@@ -6,6 +6,7 @@
 package org.jfzr.feature;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -33,6 +34,7 @@ import org.jfzr.game.GameContext;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase9Wire;
 import org.jfzr.protocol.RoleListBuilder;
@@ -223,8 +225,13 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             && scalar(db, "SELECT n FROM p9_goods WHERE owner=2 AND item='P9_Essence'") == 2L,
         "milestone essence credited once to both");
 
-    // Break and re-bind same pair -> cannot re-claim MS_50 or case variants
-    P12FriendMentorService.breakOrDeleteMentor(dao, 2, false);
+    // Break and re-bind same pair -> cooldown blocks immediate re-apply; after cooldown expires cannot re-claim MS_50
+    P12FriendMentorService.breakMentorBinding(dao, 2, b1);
+    expectRejectCode(
+        () -> P12FriendMentorService.applyMentor(dao, r1, 1, 2),
+        "mentor_unbind_cooldown_active",
+        "immediate re-apply blocked during unbind cooldown");
+    exec(db, "UPDATE p12_mentor_cooldown SET cooldown_until=0 WHERE character_id IN (1,2)");
     long b2 = P12FriendMentorService.applyMentor(dao, r1, 1, 2);
     check(P12FriendMentorService.replyMentor(dao, 1, b2, true), "re-bind same pair");
     P12FriendMentorService.recordMilestone(dao, b2, 100);
@@ -275,17 +282,14 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     check(MentorGraduation.claim(dao, b2), "graduation succeeds after restoring gold room");
     check(!MentorGraduation.claim(dao, b2), "double graduation on same binding rejected");
 
-    // Re-bind with another mentor after graduating -> cannot claim graduation again
+    // Re-bind with another mentor after graduating -> permanently blocked at applyMentor
     long r2 = P12FriendMentorService.registerMentor(dao, 8, "mentor2", 0, "Carry2", "Hi");
-    long b3 = P12FriendMentorService.applyMentor(dao, r2, 8, 2);
-    check(P12FriendMentorService.replyMentor(dao, 8, b3, true), "re-bind with mentor2");
-    P12FriendMentorService.recordMilestone(dao, b3, 100);
-    check(
-        !MentorGraduation.claim(dao, b3),
-        "graduated apprentice cannot re-claim graduation after re-binding");
-    P12FriendMentorService.breakOrDeleteMentor(dao, 2, false);
+    expectRejectCode(
+        () -> P12FriendMentorService.applyMentor(dao, r2, 8, 2),
+        "apprentice_already_graduated",
+        "graduated apprentice permanently blocked from applying to another mentor");
 
-    // 3. Level-threshold auto graduation (level >= 60 even with 0 milestone points)
+    // 3. Level-threshold auto graduation requires non-zero milestone points (level >= 60 + milestones)
     long bLevel = P12FriendMentorService.applyMentor(dao, r2, 8, 3);
     check(P12FriendMentorService.replyMentor(dao, 8, bLevel, true), "bind pupil3 to mentor2");
     check(
@@ -294,8 +298,18 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     exec(db, "UPDATE game_character SET level=60 WHERE id=3");
     long m2GoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=8");
     check(
+        !MentorGraduation.autoGraduateOnLevelUp(dao, 3, 60),
+        "level 60 with 0 milestone points does not auto-graduate");
+    check(
+        !MentorGraduation.checkAutoGraduation(dao, 3),
+        "checkAutoGraduation with 0 milestone points returns false");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=8") == m2GoldBefore,
+        "0-milestone level-60 check grants no mentor gold");
+    P12FriendMentorService.recordMilestone(dao, bLevel, P12FriendMentorService.GRADUATION_POINTS);
+    check(
         MentorGraduation.autoGraduateOnLevelUp(dao, 3, 60),
-        "level 60 triggers auto-graduation");
+        "level 60 with required milestones triggers auto-graduation");
     check(
         scalar(db, "SELECT gold FROM game_character WHERE id=8")
             == m2GoldBefore + P12FriendMentorService.GRADUATION_GOLD,
@@ -322,8 +336,8 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       long bid = P12FriendMentorService.applyMentor(dao, r1, 1, pupilId);
       check(P12FriendMentorService.replyMentor(dao, 1, bid, true), "accept pupil " + pupilId);
     }
-    // Bind 3rd active apprentice (pupil 3 is already graduated from mentor2, bind to mentor1)
-    long third = P12FriendMentorService.applyMentor(dao, r1, 1, 3);
+    // Bind 3rd active apprentice (ungraduated level-45 pupil 7)
+    long third = P12FriendMentorService.applyMentor(dao, r1, 1, 7);
     check(P12FriendMentorService.replyMentor(dao, 1, third, true), "3rd active apprentice");
     check(MentorReadModel.countActiveApprentices(dao, 1) == 3, "mentor1 active count == 3");
     check(!MentorReadModel.canBind(dao, 1, 2), "mentor1 at cap rejected by canBind");
@@ -1412,7 +1426,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         dao,
         alice,
         P12FriendMentorService.OP_REPLY_MENTOR,
-        new PacketWriter().u64(pendingId).toByteArray(),
+        new PacketWriter().u64(pendingId).u8(1).toByteArray(),
         false);
     check(
         scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", pendingId) == 0,
@@ -1442,11 +1456,49 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         dao,
         alice,
         P12FriendMentorService.OP_REPLY_MENTOR,
-        new PacketWriter().u64(restoredApplyId).toByteArray(),
+        new PacketWriter().u64(restoredApplyId).u8(1).toByteArray(),
         true);
     check(
         scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", restoredApplyId) == 1,
         "unblocking restores normal mentor apply and accept");
+
+    // 5. Blocking breaks ACTIVE mentor binding while preserving historical GRADUATED binding
+    exec(
+        db,
+        "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) "
+            + "VALUES(" + aliceAltReg + ",104,105,'GRADUATED',100,1,1)");
+    long graduatedId =
+        scalar(
+            db,
+            "SELECT id FROM p12_mentor_binding WHERE mentor_id=104 AND apprentice_id=105 AND status='GRADUATED' ORDER BY id DESC LIMIT 1");
+    callFriendSystem(dao, alice, P12FriendMentorService.OP_ADD_BLOCKING, RoleListBuilder.wstr("Bob"), true);
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='BROKEN'", restoredApplyId) == 1,
+        "OP_ADD_BLOCKING broke ACTIVE mentor binding");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED'", graduatedId) == 1,
+        "OP_ADD_BLOCKING preserved historical GRADUATED mentor binding");
+    callFriendSystem(dao, alice, P12FriendMentorService.OP_DELETE_BLOCKING, RoleListBuilder.wstr("Bob"), true);
+  }
+
+  private static String scalarText(Database db, String sql, Object... args) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
+      }
+    }
+  }
+
+  private static Map<String, Object> decodeFriendReply(
+      P12WaveStateDao dao, Session session, int opcode, byte[] body, boolean expectSuccess) {
+    Map<String, Object> overrides = callFriendSystem(dao, session, opcode, body, expectSuccess);
+    var route = P12BinaryWireCodec.route(opcode);
+    Packet encoded = P12BinaryWireCodec.encodeReply(route, overrides);
+    return P12BinaryWireCodec.decodeReply(route, encoded.body());
   }
 
   private static void testMentorLifecycleFacadesAndLazyFallback(Database db) throws Exception {
@@ -1623,6 +1675,474 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     }
   }
 
+  private static Packet dispatchMentorRoute(
+      Database db, Session session, int c2sOpcode, int expectedS2cOpcode, byte[] reqBody) {
+    List<Packet> emitted = new ArrayList<>();
+    boolean handled = P12WaveRouter.dispatch(db, session, new Packet(c2sOpcode, reqBody), emitted::add);
+    check(handled && emitted.size() == 1, "P12WaveRouter handled 0x" + Integer.toHexString(c2sOpcode));
+    Packet reply = emitted.getFirst();
+    check(
+        reply.opcode() == expectedS2cOpcode,
+        "expected S2C " + expectedS2cOpcode + " got " + reply.opcode());
+    return reply;
+  }
+
+  private static String readWireWstring(PacketReader reader) {
+    int units = reader.u16();
+    check(units >= 1 && units * 2 <= reader.remaining(), "valid wstring units=" + units);
+    byte[] raw = reader.bytes(units * 2);
+    check(raw[raw.length - 1] == 0 && raw[raw.length - 2] == 0, "null-terminated wstring");
+    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+  }
+
+  private static void verifyEnrollmentWireList(
+      byte[] body,
+      int expectedArrayTag,
+      int expectedCount,
+      int expectedPage,
+      int expectedPageSize,
+      int expectedTotalPages,
+      String firstClassType,
+      String firstCharName,
+      String firstTitle,
+      String firstMessage,
+      int firstLevel) {
+    PacketReader reader = new PacketReader(body);
+    check(reader.u32() == 0L, "Result == 0");
+    check(reader.u16() == expectedArrayTag && reader.u16() == 14652, "array tag/type matches");
+    long count = reader.u32();
+    check(count == expectedCount, "array count expected=" + expectedCount + " actual=" + count);
+    for (int i = 0; i < count; i++) {
+      check(
+          reader.u16() == P12BinaryWireCodec.itemTag16(i) && reader.u16() == 9249,
+          "item header tag/type=9249 at " + i);
+      long oidRegist = reader.u64();
+      long oidPlayer = reader.u64();
+      String classType = readWireWstring(reader);
+      String charName = readWireWstring(reader);
+      String title = readWireWstring(reader);
+      String message = readWireWstring(reader);
+      long level = reader.u32();
+      int timeType = reader.u16();
+      long villageDps = reader.u64();
+      int isOverCome = reader.u8();
+      check(reader.u16() == 60949 && reader.u16() == 30425, "ExpiredTime date_time header");
+      long expiredTime = reader.u64();
+      check(oidPlayer > 0 && timeType >= 0 && villageDps >= 0 && isOverCome <= 1 && expiredTime >= 0,
+          "valid enrollment scalar bounds at " + i);
+      if (i == 0) {
+        check(oidRegist >= 0, "first oidRegist valid");
+        check(firstClassType.equals(classType), "first ClassType=" + classType);
+        check(firstCharName.equals(charName), "first CharacterName=" + charName);
+        check(firstTitle.equals(title), "first Title=" + title);
+        check(firstMessage.equals(message), "first Message=" + message);
+        check(level == firstLevel, "first Level=" + level);
+      }
+    }
+    check(reader.u16() == expectedPage, "Page matches");
+    check(reader.u16() == expectedPageSize, "PageSize matches");
+    check(reader.u32() == expectedTotalPages, "TotalPageCount matches");
+    check(reader.remaining() == 0, "no unread trailing bytes");
+  }
+
+  private static void verifyBoardWireList(
+      byte[] body,
+      int expectedCount,
+      int expectedPage,
+      int expectedPageSize,
+      int expectedTotalPages,
+      String firstAuthorName,
+      String firstTitle,
+      String firstMessage) {
+    PacketReader reader = new PacketReader(body);
+    check(reader.u32() == 0L, "Board Result == 0");
+    check(reader.u16() == 34631 && reader.u16() == 14652, "BoardList tag=34631 type=14652");
+    long count = reader.u32();
+    check(count == expectedCount, "BoardList count expected=" + expectedCount + " actual=" + count);
+    for (int i = 0; i < count; i++) {
+      check(
+          reader.u16() == P12BinaryWireCodec.itemTag16(i)
+              && reader.u16() == MentorReadModel.MENTOR_BOARD_ENTRY_TYPE16,
+          "board item header at " + i);
+      long postId = reader.u64();
+      long authorId = reader.u64();
+      String authorName = readWireWstring(reader);
+      String title = readWireWstring(reader);
+      String message = readWireWstring(reader);
+      check(
+          reader.u16() == MentorReadModel.BOARD_CREATED_TIME_TAG16 && reader.u16() == 30425,
+          "board createdAt date_time header");
+      long createdAt = reader.u64();
+      check(postId > 0 && authorId > 0 && createdAt > 0, "board post ids/time valid");
+      if (i == 0) {
+        check(firstAuthorName.equals(authorName), "first board CharacterName=" + authorName);
+        check(firstTitle.equals(title), "first board Title=" + title);
+        check(firstMessage.equals(message), "first board Message=" + message);
+      }
+    }
+    check(reader.u16() == expectedPage, "Board Page matches");
+    check(reader.u16() == expectedPageSize, "Board PageSize matches");
+    check(reader.u32() == expectedTotalPages, "Board TotalPageCount matches");
+    check(reader.remaining() == 0, "Board no unread trailing bytes");
+  }
+
+  private static void testMentorListWirePayloads(Path dir) throws Exception {
+    Path wireDbPath = dir.resolve("mentor-wire.db");
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database wireDb = new Database(wireDbPath.toString(), SoloBalance.from(props))) {
+      try {
+        seedCharacters(wireDb);
+        P12WaveStateDao dao = new P12WaveStateDao(wireDb);
+        Session mentorSession = new Session("wire-mentor", null, null);
+        mentorSession.characterId(1);
+        mentorSession.accountId(1L);
+        mentorSession.account("mentor1");
+
+        byte[] page1Req = new PacketWriter().u16(1).u16(10).toByteArray();
+        byte[] page99Req = new PacketWriter().u16(99).u16(10).toByteArray();
+
+        // 1. 空表场景：三张列表均返回 Result=0、0 元素数组且无残余字节
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page1Req).body(),
+            61792, 0, 1, 10, 1, "", "", "", "", 0);
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page1Req).body(),
+            16407, 0, 1, 10, 1, "", "", "", "", 0);
+        verifyBoardWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xBF3E, 42985, page1Req).body(),
+            0, 1, 10, 1, "", "", "");
+
+        // 2. 插入 2 条活跃师傅登记、2 条拜师申请、2 条公告主帖及 1 条回复
+        long reg1 = P12FriendMentorService.registerMentor(dao, 1, "MentorOne", 1, "T1", "Msg1");
+        long reg2 = P12FriendMentorService.registerMentor(dao, 8, "MentorTwo", 2, "T2", "Msg2");
+        P12FriendMentorService.applyMentor(dao, reg1, 1, 2);
+        P12FriendMentorService.applyMentor(dao, reg1, 1, 3);
+        long post1 = P12FriendMentorService.postBoard(dao, 1, 0, "BoardT1", "BoardBody1");
+        P12FriendMentorService.postBoard(dao, 2, post1, "", "ReplyShouldBeExcluded");
+        P12FriendMentorService.postBoard(dao, 8, 0, "BoardT2", "BoardBody2");
+        check(reg1 > 0 && reg2 > reg1, "seeded 2 active mentor registrations");
+
+        // 3. 无 ClassInfo 表时安全降级为 ClassType=""，且首条字段与 DB 真实值一致
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page1Req).body(),
+            61792, 2, 1, 10, 1, "", "MentorTwo", "T2", "Msg2", 70);
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page1Req).body(),
+            16407, 2, 1, 10, 1, "", "PupilTwo", "T1", "Msg1", 25);
+        verifyBoardWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xBF3E, 42985, page1Req).body(),
+            2, 1, 10, 1, "MentorTwo", "BoardT2", "BoardBody2");
+
+        // 4. 存在 ClassInfo 表时正确联表解析 ClassType
+        exec(wireDb, "CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT)");
+        exec(wireDb, "INSERT INTO ClassInfo(Id, ClassType) VALUES('WARRIOR','1'),('ROGUE','2')");
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page1Req).body(),
+            61792, 2, 1, 10, 1, "WARRIOR", "MentorTwo", "T2", "Msg2", 70);
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page1Req).body(),
+            16407, 2, 1, 10, 1, "ROGUE", "PupilTwo", "T1", "Msg1", 25);
+
+        // 5. 越界页（page=99）均返回 Result=0、0 元素数组且无残余字节
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page99Req).body(),
+            61792, 0, 99, 10, 1, "", "", "", "", 0);
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page99Req).body(),
+            16407, 0, 99, 10, 1, "", "", "", "", 0);
+        verifyBoardWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xBF3E, 42985, page99Req).body(),
+            0, 99, 10, 1, "", "", "");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(wireDb);
+      }
+    }
+  }
+
+  private static void testMentorWriteRoutesAndStateMachine(Path dir) throws Exception {
+    Properties writeProps = new Properties();
+    writeProps.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database db = new Database(dir.resolve("mentor-write-routes.db").toString(), SoloBalance.from(writeProps))) {
+      seedCharacters(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      exec(
+          db,
+          "INSERT INTO account(id,login,password_hash) VALUES "
+              + "(2001,'MentorAccW',''),(2002,'PupilAccW1',''),(2003,'PupilAccW2',''),(2004,'HighLvAccW','')");
+    exec(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES "
+            + "(201,2001,0,'MasterW',1,70,10000),"
+            + "(202,2002,0,'PupilW1',2,25,5000),"
+            + "(203,2003,0,'PupilW2',3,30,5000),"
+            + "(204,2004,0,'HighLvW',2,60,5000)");
+    Session master = socialSession(201, 2001L, "MentorAccW");
+    Session pupil1 = socialSession(202, 2002L, "PupilAccW1");
+    Session pupil2 = socialSession(203, 2003L, "PupilAccW2");
+    Session highLv = socialSession(204, 2004L, "HighLvAccW");
+
+    // 1. RegistMentor (0xE9B6): strict decode + real ClassType & EnrollmentInfo fields (fallback & ClassInfo)
+    callFriendSystem(dao, master, P12FriendMentorService.OP_REGIST_MENTOR, new byte[0], false);
+    byte[] badRegistCtrl =
+        new PacketWriter()
+            .u16(1)
+            .bytes(RoleListBuilder.wstr("Bad\nTitle"))
+            .bytes(RoleListBuilder.wstr("Msg"))
+            .toByteArray();
+    callFriendSystem(dao, master, P12FriendMentorService.OP_REGIST_MENTOR, badRegistCtrl, false);
+
+    byte[] validRegist =
+        new PacketWriter()
+            .u16(2)
+            .bytes(RoleListBuilder.wstr("Veteran Carry"))
+            .bytes(RoleListBuilder.wstr("Daily raid runs"))
+            .toByteArray();
+    Map<String, Object> regDecoded =
+        decodeFriendReply(dao, master, P12FriendMentorService.OP_REGIST_MENTOR, validRegist, true);
+    long regId = ((Number) regDecoded.get("OidRegist")).longValue();
+    check(regId > 0, "RegistMentor returned real OidRegist");
+    check("WARRIOR".equals(regDecoded.get("ClassType")), "RegistMentor fallback ClassType is WARRIOR");
+    check("MasterW".equals(regDecoded.get("CharacterName")), "RegistMentor CharacterName matches");
+    check("Veteran Carry".equals(regDecoded.get("Title")), "RegistMentor Title matches");
+    check("Daily raid runs".equals(regDecoded.get("Message")), "RegistMentor Message matches");
+    check(((Number) regDecoded.get("Level")).intValue() == 70, "RegistMentor Level == 70");
+    check(((Number) regDecoded.get("TimeType")).intValue() == 2, "RegistMentor TimeType == 2");
+    check(((Number) regDecoded.get("ExpiredTime")).longValue() > 0L, "RegistMentor ExpiredTime > 0");
+    check(
+        "Veteran Carry".equals(scalarText(db, "SELECT title FROM p12_mentor_registration WHERE id=?", regId))
+            && "Daily raid runs".equals(scalarText(db, "SELECT message FROM p12_mentor_registration WHERE id=?", regId))
+            && scalar(db, "SELECT time_type FROM p12_mentor_registration WHERE id=?", regId) == 2L,
+        "RegistMentor persisted custom title, message, timeType");
+
+    // Seed ClassInfo table and verify real ClassInfo.Id resolution
+    exec(db, "CREATE TABLE IF NOT EXISTS ClassInfo (Id TEXT, ClassType TEXT)");
+    exec(db, "INSERT INTO ClassInfo(Id, ClassType) VALUES ('BERSERKER', '1'), ('ASSASSIN', '2'), ('ELEMENTALIST', '3')");
+    Map<String, Object> regWithClassInfo =
+        decodeFriendReply(dao, master, P12FriendMentorService.OP_REGIST_MENTOR, validRegist, true);
+    regId = ((Number) regWithClassInfo.get("OidRegist")).longValue();
+    check("BERSERKER".equals(regWithClassInfo.get("ClassType")), "RegistMentor resolves ClassInfo.Id");
+
+    // 2. RequestApplyMentor (0x7663): custom fields, ClassType, graduation level guard, trailing byte guard
+    byte[] applyTrailing = new PacketWriter().u64(regId).u64(201L).u8(1).toByteArray();
+    callFriendSystem(dao, pupil1, P12FriendMentorService.OP_APPLY_MENTOR, applyTrailing, false);
+    byte[] applyHighLv = new PacketWriter().u64(regId).u64(201L).toByteArray();
+    callFriendSystem(dao, highLv, P12FriendMentorService.OP_APPLY_MENTOR, applyHighLv, false);
+
+    byte[] applyPupil1 =
+        new PacketWriter()
+            .u64(regId)
+            .u64(201L)
+            .u16(3)
+            .bytes(RoleListBuilder.wstr("Eager Pupil"))
+            .bytes(RoleListBuilder.wstr("Active nightly"))
+            .toByteArray();
+    Map<String, Object> applyDecoded =
+        decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_APPLY_MENTOR, applyPupil1, true);
+    long applyId1 = ((Number) applyDecoded.get("OidApply")).longValue();
+    check(applyId1 > 0 && ((Number) applyDecoded.get("OidRegist")).longValue() == regId, "ApplyMentor IDs match");
+    check("ASSASSIN".equals(applyDecoded.get("ClassType")), "ApplyMentor resolves ClassInfo.Id");
+    check("Eager Pupil".equals(applyDecoded.get("Title")), "ApplyMentor Title matches");
+    check("Active nightly".equals(applyDecoded.get("Message")), "ApplyMentor Message matches");
+    check(((Number) applyDecoded.get("Level")).intValue() == 25, "ApplyMentor Level == 25");
+    check(((Number) applyDecoded.get("TimeType")).intValue() == 3, "ApplyMentor TimeType == 3");
+    check(((Number) applyDecoded.get("ExpiredTime")).longValue() > 0L, "ApplyMentor ExpiredTime > 0");
+    check(
+        "Eager Pupil".equals(scalarText(db, "SELECT title FROM p12_mentor_binding WHERE id=?", applyId1))
+            && "Active nightly".equals(scalarText(db, "SELECT message FROM p12_mentor_binding WHERE id=?", applyId1))
+            && scalar(db, "SELECT time_type FROM p12_mentor_binding WHERE id=?", applyId1) == 3L,
+        "ApplyMentor persisted custom title, message, timeType");
+
+    // 3. ReplyMentorApply (0xBF03): short 8-byte body rejected, explicit reject -> BROKEN, explicit accept -> ACTIVE
+    callFriendSystem(
+        dao, master, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(applyId1).toByteArray(), false);
+    check(
+        "PENDING".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", applyId1)),
+        "8-byte short ReplyMentorApply rejected and binding stays PENDING");
+    callFriendSystem(
+        dao,
+        master,
+        P12FriendMentorService.OP_REPLY_MENTOR,
+        new PacketWriter().u64(applyId1).u8(0).toByteArray(),
+        true);
+    check(
+        "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", applyId1)),
+        "explicit reject ReplyMentorApply transitions binding to BROKEN");
+
+    List<String> pushEvents = new java.util.ArrayList<>();
+    P12FriendMentorService.setPushHook((targetId, op, fields) -> pushEvents.add(targetId + ":" + op));
+    try {
+      Map<String, Object> applyAgain =
+          decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_APPLY_MENTOR, applyPupil1, true);
+      long activeBindingId = ((Number) applyAgain.get("OidApply")).longValue();
+      callFriendSystem(
+          dao,
+          master,
+          P12FriendMentorService.OP_REPLY_MENTOR,
+          new PacketWriter().u64(activeBindingId).u8(1).toByteArray(),
+          true);
+      check(
+          "ACTIVE".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId)),
+          "explicit accept ReplyMentorApply transitions binding to ACTIVE");
+      check(
+          pushEvents.contains("201:" + P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE)
+              && pushEvents.contains("202:" + P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE),
+          "accept ReplyMentorApply invokes TotalMentoringInfoChange push hook");
+
+      // 4. MentorBoardPosting (0x2D4D) & MentorBoardPostingReply (0x97BE)
+      byte[] boardPost =
+          new PacketWriter()
+              .bytes(RoleListBuilder.wstr("LF Apprentice"))
+              .bytes(RoleListBuilder.wstr("Need active mage for dungeons"))
+              .toByteArray();
+      Map<String, Object> postDecoded =
+          decodeFriendReply(dao, master, P12FriendMentorService.OP_MENTOR_BOARD_POST, boardPost, true);
+      check(((Number) postDecoded.get("Result")).intValue() == 0, "MentorBoardPosting accepted");
+      long postId = scalar(db, "SELECT id FROM p12_mentor_board WHERE author_id=201 AND parent_id=0 ORDER BY id DESC LIMIT 1");
+      check(
+          "LF Apprentice".equals(scalarText(db, "SELECT title FROM p12_mentor_board WHERE id=?", postId))
+              && "Need active mage for dungeons".equals(scalarText(db, "SELECT content FROM p12_mentor_board WHERE id=?", postId)),
+          "MentorBoardPosting persisted real title and content");
+
+      byte[] badReply =
+          new PacketWriter().u64(999999L).bytes(RoleListBuilder.wstr("Ghost reply")).toByteArray();
+      callFriendSystem(dao, pupil2, P12FriendMentorService.OP_MENTOR_BOARD_REPLY, badReply, false);
+      byte[] goodReply =
+          new PacketWriter().u64(postId).bytes(RoleListBuilder.wstr("I am interested!")).toByteArray();
+      callFriendSystem(dao, pupil2, P12FriendMentorService.OP_MENTOR_BOARD_REPLY, goodReply, true);
+      check(
+          "I am interested!".equals(
+              scalarText(db, "SELECT content FROM p12_mentor_board WHERE parent_id=? AND author_id=203", postId)),
+          "MentorBoardPostingReply persisted real content");
+
+      // 5. DeleteMentorInfo (0x1190): only cancels regist or PENDING apply, never breaks ACTIVE binding
+      byte[] applyPupil2 = new PacketWriter().u64(regId).u64(201L).toByteArray();
+      long pendingApply2 =
+          ((Number) decodeFriendReply(dao, pupil2, P12FriendMentorService.OP_APPLY_MENTOR, applyPupil2, true).get("OidApply"))
+              .longValue();
+      // Active pupil cannot delete ACTIVE binding via DeleteMentorInfo
+      callFriendSystem(
+          dao, pupil1, P12FriendMentorService.OP_DELETE_MENTOR, new PacketWriter().u64(0L).u64(activeBindingId).toByteArray(), false);
+      check(
+          "ACTIVE".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId)),
+          "DeleteMentorInfo cannot break ACTIVE binding");
+      // Master deletes own registration -> ACTIVE binding remains ACTIVE, OidRegist == regId, OidApply == 0
+      Map<String, Object> delReg =
+          decodeFriendReply(
+              dao, master, P12FriendMentorService.OP_DELETE_MENTOR, new PacketWriter().u64(regId).u64(0L).toByteArray(), true);
+      check(
+          ((Number) delReg.get("OidRegist")).longValue() == regId
+              && ((Number) delReg.get("OidApply")).longValue() == 0L,
+          "DeleteMentorInfo returns real OidRegist and OidApply=0");
+      check(scalar(db, "SELECT active FROM p12_mentor_registration WHERE id=?", regId) == 0L, "registration deactivated");
+      check(
+          "ACTIVE".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId)),
+          "DeleteMentorInfo leaves ACTIVE binding untouched");
+      // Pupil2 cancels own PENDING apply -> OidApply == pendingApply2, OidRegist == 0
+      Map<String, Object> delApply =
+          decodeFriendReply(
+              dao, pupil2, P12FriendMentorService.OP_DELETE_MENTOR, new PacketWriter().u64(0L).u64(pendingApply2).toByteArray(), true);
+      check(
+          ((Number) delApply.get("OidRegist")).longValue() == 0L
+              && ((Number) delApply.get("OidApply")).longValue() == pendingApply2,
+          "DeleteMentorInfo returns real OidApply and OidRegist=0");
+      check(
+          "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", pendingApply2)),
+          "DeleteMentorInfo canceled PENDING application");
+
+      // 6. BreakMentor (0x1A76) + BreakMentorAgreeRequest (0xA7D6): negotiate -> deny -> re-negotiate -> agree -> force break
+      byte[] negotiateBreak =
+          new PacketWriter().u32(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE).u64(activeBindingId).toByteArray();
+      Map<String, Object> negResp =
+          decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_BREAK_MENTOR, negotiateBreak, true);
+      check(
+          ((Number) negResp.get("RequestType")).intValue() == P12FriendMentorService.BREAK_REQUEST_NEGOTIATE
+              && ((Number) negResp.get("PenaltyExpireTime")).longValue() == 0L,
+          "negotiate BreakMentor returns RequestType=1 and PenaltyExpireTime=0");
+      check(
+          "ACTIVE".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId))
+              && scalar(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=?", activeBindingId) == 202L,
+          "negotiate BreakMentor keeps ACTIVE and records break_requester_id");
+      // Requester cannot self-agree
+      callFriendSystem(
+          dao, pupil1, P12FriendMentorService.OP_BREAK_MENTOR_AGREE, new PacketWriter().u64(activeBindingId).u8(1).toByteArray(), false);
+      // Opponent denies -> clears break request, stays ACTIVE, pushes OpponentMentoringBreakDenied
+      pushEvents.clear();
+      callFriendSystem(
+          dao, master, P12FriendMentorService.OP_BREAK_MENTOR_AGREE, new PacketWriter().u64(activeBindingId).u8(0).toByteArray(), true);
+      check(
+          "ACTIVE".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId))
+              && scalar(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=?", activeBindingId) == 0L,
+          "BreakMentorAgreeRequest deny clears request and keeps ACTIVE");
+      check(
+          pushEvents.contains("202:" + P12FriendMentorService.S2C_OPPONENT_MENTORING_BREAK_DENIED),
+          "BreakMentorAgreeRequest deny triggers OpponentMentoringBreakDenied push hook");
+      // Re-negotiate -> opponent agrees -> BROKEN with no penalty
+      decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_BREAK_MENTOR, negotiateBreak, true);
+      callFriendSystem(
+          dao, master, P12FriendMentorService.OP_BREAK_MENTOR_AGREE, new PacketWriter().u64(activeBindingId).u8(1).toByteArray(), true);
+      check(
+          "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId)),
+          "BreakMentorAgreeRequest agree transitions binding to BROKEN");
+      check(
+          scalar(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id IN (201,202)") == 0L,
+          "negotiated break incurs no penalty");
+
+      // Re-register & re-bind, then force break -> writes p12_mentor_penalty and blocks during cooldown
+      long regId2 =
+          ((Number) decodeFriendReply(dao, master, P12FriendMentorService.OP_REGIST_MENTOR, validRegist, true).get("OidRegist"))
+              .longValue();
+      long binding2 =
+          ((Number) decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_APPLY_MENTOR, new PacketWriter().u64(regId2).u64(201L).toByteArray(), true).get("OidApply"))
+              .longValue();
+      callFriendSystem(dao, master, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(binding2).u8(1).toByteArray(), true);
+
+      byte[] forceBreak =
+          new PacketWriter().u32(P12FriendMentorService.BREAK_REQUEST_FORCE).u64(binding2).toByteArray();
+      Map<String, Object> forceResp =
+          decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_BREAK_MENTOR, forceBreak, true);
+      check(
+          ((Number) forceResp.get("RequestType")).intValue() == P12FriendMentorService.BREAK_REQUEST_FORCE
+              && ((Number) forceResp.get("PenaltyExpireTime")).longValue() > 0L,
+          "force BreakMentor returns RequestType=2 and non-zero PenaltyExpireTime");
+      check(
+          "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", binding2)),
+          "force BreakMentor sets binding to BROKEN");
+      check(
+          scalar(db, "SELECT penalty_expire_at FROM p12_mentor_penalty WHERE character_id=202") > Instant.now().getEpochSecond(),
+          "force BreakMentor persisted active penalty cooldown");
+      // During penalty cooldown, pupil1 cannot register or apply
+      callFriendSystem(dao, pupil1, P12FriendMentorService.OP_REGIST_MENTOR, validRegist, false);
+      callFriendSystem(
+          dao, pupil1, P12FriendMentorService.OP_APPLY_MENTOR, new PacketWriter().u64(regId2).u64(201L).toByteArray(), false);
+    } finally {
+      P12FriendMentorService.setPushHook(null);
+    }
+
+    // 7. Idempotent migration on legacy p12_mentor_binding schema
+    Properties legacyProps = new Properties();
+    try (Database legacyDb = new Database(dir.resolve("legacy-mentor.db").toString(), SoloBalance.from(legacyProps));
+        Connection conn = legacyDb.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE p12_mentor_binding ("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, regist_id INTEGER NOT NULL DEFAULT 0, "
+              + "mentor_id INTEGER NOT NULL, apprentice_id INTEGER NOT NULL, "
+              + "status TEXT NOT NULL DEFAULT 'PENDING', milestone_points INTEGER NOT NULL DEFAULT 0, "
+              + "graduation_claimed INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)");
+      P12FriendMentorService.ensureMentorSchema(conn);
+      P12FriendMentorService.ensureMentorSchema(conn);
+      check(
+          scalar(legacyDb, "SELECT COUNT(*) FROM pragma_table_info('p12_mentor_binding') "
+              + "WHERE name IN ('break_requester_id','break_requested_at','break_expires_at','title','message','time_type')") == 6L,
+          "legacy p12_mentor_binding migrated idempotently with all 6 columns");
+      check(
+          scalar(legacyDb, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p12_mentor_penalty'") == 1L,
+          "legacy migration created p12_mentor_penalty table");
+    }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("loop-g15-reg-");
     Properties props = new Properties();
@@ -1632,6 +2152,8 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       testMentorGraduationAndReadModel(db);
       testMentorAccountBlocklistFlow(db);
       testMentorLifecycleFacadesAndLazyFallback(db);
+      testMentorListWirePayloads(dir);
+      testMentorWriteRoutesAndStateMachine(dir);
       testSoloRaidAndActivityRank(db);
       testOfflineAndPhase9Wiring(dir, db);
     }

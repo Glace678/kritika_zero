@@ -353,7 +353,19 @@ public final class PhaseFLifeGmRegression {
       ps.setLong(1, goldBefore);
       check(ps.executeUpdate() == 1, "restore character gold below cap");
     }
-    AchievementAndPetitionService.recordProgress(db, 999999L, "ACH_FIRST_FISH", 1);
+    rejects(
+        () -> AchievementAndPetitionService.recordProgress(db, 999999L, "ACH_FIRST_FISH", 1),
+        "missing character progress rejected");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_achievement_progress WHERE character_id=999999") == 0,
+        "missing character wrote no progress row");
+    try (var conn = db.open();
+        var ps =
+            conn.prepareStatement(
+                "INSERT INTO p12_achievement_progress(character_id,achievement_id,progress,claimed,updated_at) "
+                    + "VALUES(999999,'ACH_FIRST_FISH',1,0,1)")) {
+      check(ps.executeUpdate() == 1, "seed legacy orphan progress row for missing character");
+    }
     check(!AchievementAndPetitionService.claimReward(db, 999999L, "ACH_FIRST_FISH"), "missing character claim rejected");
     check(scalar(db, "SELECT claimed FROM p12_achievement_progress WHERE character_id=999999 AND achievement_id='ACH_FIRST_FISH'") == 0,
         "missing character claim rolled back claimed flag");

@@ -11,6 +11,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -250,7 +251,7 @@ final class EnchantWireQueries {
             + (hasStatKey ? "COALESCE(i.EquipInfo_Status_key,'')," : "'',")
             + (hasStatVal ? "COALESCE(i.EquipInfo_Status_value,'') " : "'' ")
             + "FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id "
-            + "WHERE v.id=? AND v.character_id=?";
+            + "WHERE v.id=? AND v.character_id=? AND (v.equipped!=0 OR v.slot_index>=0)";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, inventoryId);
       ps.setLong(2, characterId);
@@ -280,7 +281,7 @@ final class EnchantWireQueries {
       } catch (DateTimeParseException ex) {
         throw new IllegalArgumentException("Invalid item expiration: " + inventoryId, ex);
       }
-      if (parsed == null || !parsed.isAfter(LocalDateTime.now())) {
+      if (parsed == null || !parsed.isAfter(LocalDateTime.now(ZoneOffset.UTC))) {
         throw new IllegalArgumentException("Item has expired: " + inventoryId);
       }
     }

@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import org.jfzr.party.PartyModels.LootRule;
 import org.jfzr.party.PartyModels.MemberSnapshot;
@@ -24,6 +25,10 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
+import org.jfzr.world.stage.ParallelMazeRules;
+import org.jfzr.world.stage.StageGraph;
+import org.jfzr.world.stage.StageReferences;
+import org.jfzr.world.stage.WaveDependencies;
 
 /** Shared dungeon run state and loot-rule coordinator for multi-player parties. */
 public final class PartyDungeonSync {
@@ -53,6 +58,25 @@ public final class PartyDungeonSync {
       Map<Integer, MemberVitals> memberVitals,
       List<DropAssignment> drops) {}
 
+  public record MazeRunSnapshot(
+      String runId,
+      int partySerial,
+      String mazeStageId,
+      String branchStageId,
+      int parallelMazeStep,
+      int currentStageIndex,
+      String currentSectorId,
+      int stageHashByParallelMaze,
+      int confirmedPoints,
+      int openingPoints,
+      boolean bossUnlocked,
+      List<String> selectedBuffs,
+      List<String> candidateNextSectors,
+      long startedAtMs,
+      boolean completed,
+      boolean cleared,
+      double rewardRate) {}
+
   /**
    * Standard upstream dungeon lifecycle hook. All callbacks are strictly invoked outside
    * {@code synchronized(PartyState)} and {@code synchronized(PartyDungeonSync)} locks so upstream
@@ -70,12 +94,66 @@ public final class PartyDungeonSync {
 
     default void onDropAssigned(RunSnapshot run, DropAssignment drop) {}
 
+    default void onMazeStageAdvanced(RunSnapshot run, MazeRunSnapshot maze) {}
+
     default void onRunCompleted(RunSnapshot run) {}
 
     default void onRunAborted(RunSnapshot run, String reason) {}
   }
 
   record RunTermination(RunSnapshot run, boolean aborted, String reason) {}
+
+  private static final class MazeRunState {
+    final ParallelMazeRules.Route route;
+    final long startedAtMs;
+    int currentStageIndex;
+    String currentSectorId;
+    int stageHashByParallelMaze;
+    int confirmedPoints;
+    final List<String> selectedBuffs = new ArrayList<>();
+    boolean cleared;
+    double rewardRate = 1.0;
+
+    MazeRunState(
+        ParallelMazeRules.Route route,
+        int initialStageHash,
+        String initialSectorId,
+        List<String> initialBuffs,
+        long startedAtMs) {
+      this.route = route;
+      this.stageHashByParallelMaze = initialStageHash;
+      this.currentSectorId = initialSectorId;
+      this.startedAtMs = startedAtMs;
+      if (initialBuffs != null) {
+        this.selectedBuffs.addAll(initialBuffs);
+      }
+    }
+
+    MazeRunSnapshot snapshot(MutableRun run) {
+      boolean bossUnlocked = confirmedPoints >= route.maze().openingPoints();
+      List<String> candidates = bossUnlocked
+          ? List.of(route.boss().id())
+          : route.choices().stream().map(StageGraph.Sector::id).toList();
+      return new MazeRunSnapshot(
+          run.runId,
+          run.partySerial,
+          route.maze().id(),
+          route.stage(),
+          route.step(),
+          currentStageIndex,
+          currentSectorId,
+          stageHashByParallelMaze,
+          confirmedPoints,
+          route.maze().openingPoints(),
+          bossUnlocked,
+          List.copyOf(selectedBuffs),
+          candidates,
+          startedAtMs,
+          run.completed,
+          cleared,
+          rewardRate);
+    }
+  }
 
   private static final class MutableRun {
     final String runId;
@@ -93,9 +171,13 @@ public final class PartyDungeonSync {
     int waveIndex = 1;
     int roundRobinCursor;
     boolean completed;
+    final String launchVillage;
+    boolean observedInDungeon;
     final Map<Integer, MonsterHpSnapshot> monsters = new LinkedHashMap<>();
     final Map<Integer, MemberVitals> vitals = new LinkedHashMap<>();
     final Map<String, DropAssignment> drops = new LinkedHashMap<>();
+    final Map<Integer, Long> disconnectedMembers = new LinkedHashMap<>();
+    MazeRunState mazeState;
 
     MutableRun(
         PartySnapshot party,
@@ -114,6 +196,7 @@ public final class PartyDungeonSync {
       this.lastActivityAtNs = startedAtNs;
       this.lootRule = party.lootRule();
       this.leaderCharId = party.leaderCharId();
+      String origin = this.stageId == null ? "" : this.stageId;
       this.memberOrder = new ArrayList<>();
       for (MemberSnapshot m : party.members()) {
         this.memberOrder.add(m.characterId());
@@ -121,7 +204,11 @@ public final class PartyDungeonSync {
         this.vitals.put(
             m.characterId(),
             new MemberVitals(m.characterId(), m.hp(), m.maxHp(), m.mp(), m.maxMp()));
+        if (m.characterId() == this.leaderCharId && m.villageId() != null && !m.villageId().isBlank()) {
+          origin = m.villageId();
+        }
       }
+      this.launchVillage = origin;
     }
 
     RunSnapshot snapshot() {
@@ -145,6 +232,21 @@ public final class PartyDungeonSync {
   private final SecureRandom random = new SecureRandom();
   private final LongSupplier clockNs;
   private volatile DungeonEventListener listener;
+  private volatile StageReferences.Maze mazeConfig;
+  private volatile Map<String, Integer> stageIdToHash = Map.of();
+  private volatile Function<String, StageGraph> stageGraphLookup;
+  private volatile LongSupplier clockMs = System::currentTimeMillis;
+
+  void configureMazeContext(
+      StageReferences.Maze maze,
+      Map<String, Integer> stageIdToHash,
+      Function<String, StageGraph> stageGraphLookup,
+      LongSupplier clockMs) {
+    this.mazeConfig = maze;
+    this.stageIdToHash = stageIdToHash == null ? Map.of() : Map.copyOf(stageIdToHash);
+    this.stageGraphLookup = stageGraphLookup;
+    this.clockMs = clockMs == null ? System::currentTimeMillis : clockMs;
+  }
 
   public PartyDungeonSync() {
     this(System::nanoTime);
@@ -187,9 +289,248 @@ public final class PartyDungeonSync {
       }
       MutableRun run =
           new MutableRun(party, stageId, sectorId, difficulty, parallelMazeStep, nowNs());
+      run.mazeState = initMazeStateLocked(run.stageId, parallelMazeStep);
       runs.put(party.partySerial(), run);
       return run.snapshot();
     }
+  }
+
+  private MazeRunState initMazeStateLocked(String stageId, int step) {
+    StageReferences.Maze maze = mazeConfig;
+    if (step <= 0 || maze == null || !maze.id().equals(stageId) || !maze.steps().contains(step)) {
+      return null;
+    }
+    StageReferences.Branch branch = maze.draw(step, random);
+    ParallelMazeRules.Route route = buildRoute(maze, step, branch);
+    List<String> initialBuffs = collectDrawnBuffs(maze.rules().drawGroup(random));
+    int stageHash = resolveStageHash(branch.sourceStage(), maze.id());
+    String initialSector = route.choices().get(0).id();
+    return new MazeRunState(route, stageHash, initialSector, initialBuffs, clockMs.getAsLong());
+  }
+
+  private ParallelMazeRules.Route buildRoute(
+      StageReferences.Maze maze, int step, StageReferences.Branch branch) {
+    StageGraph graph = stageGraphLookup == null ? null : stageGraphLookup.apply(branch.sourceStage());
+    List<StageGraph.Sector> choices = new ArrayList<>(branch.available().size());
+    for (String sectorId : branch.available()) {
+      choices.add(resolveSector(graph, branch.sourceStage(), sectorId, false));
+    }
+    StageGraph.Sector boss = resolveSector(graph, branch.sourceStage(), branch.boss(), true);
+    return new ParallelMazeRules.Route(maze, step, branch.sourceStage(), choices, boss);
+  }
+
+  private static StageGraph.Sector resolveSector(
+      StageGraph graph, String stageId, String sectorId, boolean boss) {
+    if (graph != null && graph.sectors().containsKey(sectorId)) {
+      return graph.sectors().get(sectorId);
+    }
+    var emptyDeps = new WaveDependencies(List.of(), List.of(), Set.of(), Set.of(), Set.of());
+    return new StageGraph.Sector(
+        sectorId, stageId, boss, null, null, Map.of(), List.of(), Map.of(), emptyDeps);
+  }
+
+  private int resolveStageHash(String branchStageId, String fallbackStageId) {
+    Map<String, Integer> lookup = stageIdToHash;
+    Integer direct = lookup.get(branchStageId);
+    if (direct != null && direct != 0) {
+      return direct;
+    }
+    Integer fallback = lookup.get(fallbackStageId);
+    if (fallback != null && fallback != 0) {
+      return fallback;
+    }
+    int synthetic = branchStageId.hashCode();
+    return synthetic != 0 ? synthetic : 1;
+  }
+
+  private static List<String> collectDrawnBuffs(List<ParallelMazeRules.Draw> draws) {
+    List<String> out = new ArrayList<>();
+    for (ParallelMazeRules.Draw draw : draws) {
+      out.addAll(draw.buffs());
+    }
+    return out;
+  }
+
+  public synchronized MazeRunSnapshot getMazeRunSnapshot(int partySerial) {
+    MutableRun run = runs.get(partySerial);
+    if (run == null || run.mazeState == null) {
+      return null;
+    }
+    return run.mazeState.snapshot(run);
+  }
+
+  public MazeRunSnapshot advanceMazeStage(
+      int partySerial, String chosenGroupOrOptionId, int gainedPoints, long nowMs) {
+    if (gainedPoints < 0) {
+      return null;
+    }
+    RunSnapshot runSnap;
+    MazeRunSnapshot mazeSnap;
+    synchronized (this) {
+      MutableRun run = runs.get(partySerial);
+      if (run == null || run.completed || run.mazeState == null) {
+        return null;
+      }
+      MazeRunState ms = run.mazeState;
+      ParallelMazeRules rules = ms.route.maze().rules();
+      int nextPoints = Math.min(rules.maximumPoints(), ms.confirmedPoints + gainedPoints);
+      StageGraph.Sector nextSector = selectNextMazeSector(ms.route, chosenGroupOrOptionId, nextPoints);
+      if (nextSector == null) {
+        return null;
+      }
+      ms.confirmedPoints = nextPoints;
+      ms.currentStageIndex++;
+      ms.currentSectorId = nextSector.id();
+      run.lastActivityAtNs = nowNs();
+      ms.stageHashByParallelMaze = resolveStageHash(ms.route.stage(), ms.route.maze().id());
+      List<String> drawnBuffs = collectDrawnBuffs(rules.drawGroup(random));
+      for (String buff : drawnBuffs) {
+        if (!ms.selectedBuffs.contains(buff)) {
+          ms.selectedBuffs.add(buff);
+        }
+      }
+      if (chosenGroupOrOptionId != null
+          && rules.buffs().contains(chosenGroupOrOptionId)
+          && !ms.selectedBuffs.contains(chosenGroupOrOptionId)) {
+        ms.selectedBuffs.add(chosenGroupOrOptionId);
+      }
+      runSnap = run.snapshot();
+      mazeSnap = ms.snapshot(run);
+    }
+    DungeonEventListener cb = listener;
+    if (cb != null) {
+      cb.onMazeStageAdvanced(runSnap, mazeSnap);
+    }
+    return mazeSnap;
+  }
+
+  private StageGraph.Sector selectNextMazeSector(
+      ParallelMazeRules.Route route, String chosenOption, int nextPoints) {
+    if (chosenOption == null || chosenOption.isBlank()) {
+      return route.next(nextPoints, random);
+    }
+    boolean bossUnlocked = nextPoints >= route.maze().openingPoints();
+    if (route.boss().id().equals(chosenOption)) {
+      return bossUnlocked ? route.boss() : null;
+    }
+    for (StageGraph.Sector candidate : route.choices()) {
+      if (candidate.id().equals(chosenOption)) {
+        return candidate;
+      }
+    }
+    ParallelMazeRules rules = route.maze().rules();
+    if (rules.ranks().containsKey(chosenOption) || rules.buffs().contains(chosenOption)) {
+      return route.next(nextPoints, random);
+    }
+    return null;
+  }
+
+  synchronized String launchVillage(int partySerial) {
+    MutableRun run = runs.get(partySerial);
+    return run == null || run.completed ? "" : run.launchVillage;
+  }
+
+  synchronized RunTermination reconcileActiveRun(
+      int partySerial,
+      int onlineMemberCount,
+      boolean anyInDungeon,
+      boolean anyHasDungeonRunId,
+      long nowNs,
+      long maxIdleNs) {
+    MutableRun run = runs.get(partySerial);
+    if (run == null || run.completed) {
+      return null;
+    }
+    if (run.inDungeonCharIds.isEmpty()) {
+      run.completed = true;
+      return new RunTermination(run.snapshot(), false, "");
+    }
+    if (onlineMemberCount <= 0) {
+      run.completed = true;
+      run.inDungeonCharIds.clear();
+      return new RunTermination(run.snapshot(), false, "");
+    }
+    if (anyInDungeon) {
+      run.observedInDungeon = true;
+      if (maxIdleNs > 0L && nowNs - run.lastActivityAtNs >= maxIdleNs) {
+        run.completed = true;
+        run.inDungeonCharIds.clear();
+        return new RunTermination(run.snapshot(), true, "STALE_IDLE_TIMEOUT");
+      }
+      return null;
+    }
+    if (run.observedInDungeon
+        || (!anyHasDungeonRunId && nowNs - run.lastActivityAtNs >= PartyModels.STALE_RUN_TTL_NS)) {
+      run.completed = true;
+      run.inDungeonCharIds.clear();
+      return new RunTermination(run.snapshot(), false, "");
+    }
+    if (maxIdleNs > 0L && nowNs - run.lastActivityAtNs >= maxIdleNs) {
+      run.completed = true;
+      run.inDungeonCharIds.clear();
+      return new RunTermination(run.snapshot(), true, "STALE_IDLE_TIMEOUT");
+    }
+    return null;
+  }
+
+  public MazeRunSnapshot settleMazeRun(int partySerial, boolean cleared, long nowMs) {
+    RunSnapshot runSnap;
+    MazeRunSnapshot mazeSnap;
+    synchronized (this) {
+      MutableRun run = runs.get(partySerial);
+      if (run == null || run.completed || run.mazeState == null) {
+        return null;
+      }
+      MazeRunState ms = run.mazeState;
+      long elapsedMs = Math.max(0L, nowMs - ms.startedAtMs);
+      long elapsedNanos = elapsedMs * 1_000_000L;
+      ParallelMazeRules rules = ms.route.maze().rules();
+      if (cleared) {
+        int clearBonus = ms.route.timedOut(elapsedNanos) ? rules.latePoints() : rules.clearPoints();
+        ms.confirmedPoints = Math.min(rules.maximumPoints(), ms.confirmedPoints + clearBonus);
+        ms.rewardRate = ms.route.rewardRate(elapsedNanos);
+      } else {
+        ms.rewardRate = 0.0;
+      }
+      ms.cleared = cleared;
+      run.completed = true;
+      runSnap = run.snapshot();
+      mazeSnap = ms.snapshot(run);
+    }
+    DungeonEventListener cb = listener;
+    if (cb != null) {
+      cb.onRunCompleted(runSnap);
+    }
+    return mazeSnap;
+  }
+
+  synchronized void markMemberDisconnected(int partySerial, int charId, long deadlineMs) {
+    MutableRun run = runs.get(partySerial);
+    if (run != null && !run.completed && run.memberOrder.contains(charId)) {
+      run.disconnectedMembers.put(charId, deadlineMs);
+    }
+  }
+
+  synchronized void markMemberReconnected(int partySerial, int charId) {
+    MutableRun run = runs.get(partySerial);
+    if (run != null) {
+      run.disconnectedMembers.remove(charId);
+    }
+  }
+
+  synchronized void removeDisconnectedMember(int partySerial, int charId) {
+    MutableRun run = runs.get(partySerial);
+    if (run != null) {
+      run.disconnectedMembers.remove(charId);
+    }
+  }
+
+  public synchronized Map<Integer, Long> disconnectedMembers(int partySerial) {
+    MutableRun run = runs.get(partySerial);
+    if (run == null || run.disconnectedMembers.isEmpty()) {
+      return Map.of();
+    }
+    return Collections.unmodifiableMap(new LinkedHashMap<>(run.disconnectedMembers));
   }
 
   void notifyRunStarted(RunSnapshot snap) {
@@ -226,12 +567,34 @@ public final class PartyDungeonSync {
     }
     run.vitals.keySet().retainAll(activeIds);
     run.inDungeonCharIds.retainAll(activeIds);
+    run.disconnectedMembers.keySet().retainAll(activeIds);
     run.leaderCharId =
         activeIds.contains(party.leaderCharId()) ? party.leaderCharId() : run.memberOrder.get(0);
     if (party.lootRule() != null) {
       run.lootRule = party.lootRule();
     }
     run.roundRobinCursor = Math.floorMod(run.roundRobinCursor, run.memberOrder.size());
+  }
+
+  synchronized boolean removeMemberFromActiveRun(int partySerial, int charId) {
+    MutableRun run = runs.get(partySerial);
+    if (run == null || run.completed) {
+      return false;
+    }
+    boolean removed = run.memberOrder.remove(Integer.valueOf(charId));
+    run.vitals.remove(charId);
+    if (!removed) {
+      return false;
+    }
+    if (run.memberOrder.isEmpty()) {
+      runs.remove(partySerial);
+      return true;
+    }
+    if (run.leaderCharId == charId) {
+      run.leaderCharId = run.memberOrder.get(0);
+    }
+    run.roundRobinCursor = Math.floorMod(run.roundRobinCursor, run.memberOrder.size());
+    return true;
   }
 
   public RunSnapshot advanceWave(
@@ -298,7 +661,7 @@ public final class PartyDungeonSync {
     MemberVitals updated;
     synchronized (this) {
       MutableRun run = runs.get(partySerial);
-      if (run == null || !run.memberOrder.contains(characterId)) {
+      if (run == null || run.completed || !run.memberOrder.contains(characterId)) {
         return null;
       }
       long safeMaxHp = Math.max(1L, maxHp);
@@ -329,12 +692,18 @@ public final class PartyDungeonSync {
     boolean fresh;
     synchronized (this) {
       MutableRun run = runs.get(partySerial);
-      if (run == null || run.memberOrder.isEmpty()) {
+      if (run == null
+          || run.completed
+          || run.memberOrder.isEmpty()
+          || !run.memberOrder.contains(killerCharId)) {
         return null;
       }
       DropAssignment existing = run.drops.get(dropId);
       if (existing != null) {
         return existing;
+      }
+      if (!run.memberOrder.contains(killerCharId)) {
+        return null;
       }
       int owner = resolveDropOwner(run, killerCharId);
       boolean ffa = run.lootRule == LootRule.FREE_FOR_ALL;
@@ -489,7 +858,7 @@ public final class PartyDungeonSync {
     return null;
   }
 
-  private void notifyRunCompleted(RunSnapshot snap) {
+  void notifyRunCompleted(RunSnapshot snap) {
     if (snap == null) {
       return;
     }
@@ -577,7 +946,7 @@ public final class PartyDungeonSync {
       BiConsumer<Session, Packet> sink) {
     int count = 0;
     for (Session peer : sessions.byStage(Stage.GAME)) {
-      if (peer.characterId() == excludeCharId || !peer.channel().isActive()) {
+      if (!PartyState.isActiveGameSession(peer) || peer.characterId() == excludeCharId) {
         continue;
       }
       if (memberName(party, peer.characterId()) != null) {

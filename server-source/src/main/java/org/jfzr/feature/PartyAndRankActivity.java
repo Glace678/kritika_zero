@@ -23,8 +23,8 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import static org.jfzr.feature.P12SocialService.OP_PARTY_CREATE;
 
-final class PartyAndRankActivity {
-  record ActivityRankEntry(
+public final class PartyAndRankActivity {
+  public record ActivityRankEntry(
       int rank, int characterId, String actorName, long score, long updatedAt) {}
 
   private static final ConcurrentHashMap<Integer, PartyRosterState> PARTY_ROSTERS =
@@ -36,7 +36,7 @@ final class PartyAndRankActivity {
     return PARTY_ROSTERS.get(characterId);
   }
 
-  static ActivityRankEntry addActivityScore(
+  public static ActivityRankEntry addActivityScore(
       P12WaveStateDao stateDao,
       String activityId,
       int characterId,
@@ -66,7 +66,7 @@ final class PartyAndRankActivity {
         });
   }
 
-  static List<ActivityRankEntry> topActivityRanks(
+  public static List<ActivityRankEntry> topActivityRanks(
       P12WaveStateDao stateDao, String activityId, int limit) {
     if (stateDao == null || activityId == null || activityId.isBlank() || limit <= 0) {
       return List.of();
@@ -103,7 +103,7 @@ final class PartyAndRankActivity {
         });
   }
 
-  static ActivityRankEntry queryMyActivityRank(
+  public static ActivityRankEntry queryMyActivityRank(
       P12WaveStateDao stateDao, String activityId, int characterId) {
     if (stateDao == null || activityId == null || activityId.isBlank() || characterId <= 0) {
       return null;

@@ -36,9 +36,24 @@ final class NativeEquipmentOptions {
       String specificTableId,
       boolean good,
       long seed) {
+    return rollWithLocks(part, grade, level, equipCategory, specificTableId, good, seed, Set.of());
+  }
+
+  List<RolledOption> rollWithLocks(
+      String part,
+      String grade,
+      int level,
+      String equipCategory,
+      String specificTableId,
+      boolean good,
+      long seed,
+      Set<String> lockedKeys) {
     String kind = good ? "GoodOptionDetails" : "OptionDetails";
     Pool pool = selectPool(part, grade, level, equipCategory, specificTableId, kind);
-    return roll(pool, seed);
+    if (lockedKeys == null || lockedKeys.isEmpty()) {
+      return roll(pool, seed);
+    }
+    return rollUnlocked(pool, seed, lockedKeys);
   }
 
   private Pool selectPool(
@@ -172,15 +187,44 @@ final class NativeEquipmentOptions {
     if (inputPool.stats.isEmpty() || inputPool.slots.hi() <= 0 || inputPool.slots.hi() > uniqueIds) {
       throw new IllegalArgumentException("Empty or insufficient option pool");
     }
-
     var rng = new SplittableRandom(seed);
     int slots = rng.nextInt(inputPool.slots.lo(), inputPool.slots.hi() + 1);
     if (slots <= 0) {
       throw new IllegalArgumentException("Empty option roll count");
     }
-    var remaining = new ArrayList<>(inputPool.stats);
-    var roll = new ArrayList<RolledOption>(slots);
-    for (int slot = 0; slot < slots; slot++) {
+    return drawStats(new ArrayList<>(inputPool.stats), slots, rng);
+  }
+
+  private static List<RolledOption> rollUnlocked(
+      Pool inputPool, long seed, Set<String> lockedKeys) {
+    long uniqueIds = inputPool.stats.stream().map(Stat::id).distinct().count();
+    if (inputPool.stats.isEmpty() || inputPool.slots.hi() <= 0 || inputPool.slots.hi() > uniqueIds) {
+      throw new IllegalArgumentException("Empty or insufficient option pool");
+    }
+    if (lockedKeys.size() >= inputPool.slots.hi()) {
+      throw new IllegalArgumentException("Cannot lock all option slots");
+    }
+    var rng = new SplittableRandom(seed);
+    int minSlots = Math.max(inputPool.slots.lo(), lockedKeys.size() + 1);
+    int slots = rng.nextInt(minSlots, inputPool.slots.hi() + 1);
+    int needed = slots - lockedKeys.size();
+    var remaining = new ArrayList<Stat>();
+    for (var stat : inputPool.stats) {
+      if (!lockedKeys.contains(stat.id)) {
+        remaining.add(stat);
+      }
+    }
+    long unlockedUniqueIds = remaining.stream().map(Stat::id).distinct().count();
+    if (needed > unlockedUniqueIds) {
+      throw new IllegalArgumentException("Insufficient unlocked options in pool");
+    }
+    return drawStats(remaining, needed, rng);
+  }
+
+  private static List<RolledOption> drawStats(
+      List<Stat> remaining, int count, SplittableRandom rng) {
+    var roll = new ArrayList<RolledOption>(count);
+    for (int slot = 0; slot < count; slot++) {
       var currentStat = drawStat(remaining, rng);
       double value =
           currentStat.lo == currentStat.hi

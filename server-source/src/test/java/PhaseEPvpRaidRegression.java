@@ -14,22 +14,28 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.P12RaidQueries;
+import org.jfzr.feature.P12StockSaveBridge;
+import org.jfzr.feature.PartyAndRankActivity;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.pvp.GuildExpeditionService;
+import org.jfzr.pvp.PartyMiniGameBroadcaster;
 import org.jfzr.pvp.PartyMiniGameService;
 import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.pvp.RaidInstanceService;
 import org.jfzr.pvp.RankingPersistenceService;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 import org.jfzr.pvp.arena.autobattle.AutoBattleRooms;
 
 public final class PhaseEPvpRaidRegression {
@@ -51,6 +57,7 @@ public final class PhaseEPvpRaidRegression {
       testGuildExpeditionDiamondConservation(dao);
       testGuildExpeditionSettlementGuards(dir);
       testPartyMiniGameRealScoring(dao);
+      testPartyMiniGameSettlementSyncActivityAndLifecycle(dao);
       testOpcodeCoverageCounts();
       org.jfzr.pvp.arena.RoomSeatRegression.run(dao);
       testPvpStateMachineAndRewardHardening(dir);
@@ -784,6 +791,7 @@ public final class PhaseEPvpRaidRegression {
 
     verifyMiniGameAfkAndAuthGuards(dao);
     verifyMiniGameWireDecodeArraysAndSerials(dao);
+    verifyMiniGameBroadcastAndFivePushes(dao);
   }
 
   private static void verifyMiniGameAfkAndAuthGuards(P12WaveStateDao dao) throws Exception {
@@ -1110,6 +1118,255 @@ public final class PhaseEPvpRaidRegression {
     return out;
   }
 
+  private static void verifyMiniGameBroadcastAndFivePushes(P12WaveStateDao dao) throws Exception {
+    try (Connection conn = dao.database().open(); Statement stmt = conn.createStatement()) {
+      stmt.execute("INSERT OR IGNORE INTO game_character(id, gold, dia) VALUES"
+          + "(601, 0, 0),(602, 0, 0),(603, 0, 0),(604, 0, 0),(611, 0, 0),(612, 0, 0),(613, 0, 0)");
+    }
+    Session s1 = createMiniGameSession("mg-s1", 601, 6001, "Hero1");
+    Session s2 = createMiniGameSession("mg-s2", 602, 6002, "Hero2");
+    Session s3 = createMiniGameSession("mg-s3", 603, 6003, "Hero3");
+    Session s4 = createMiniGameSession("mg-s4", 604, 6004, "Outsider");
+    Map<String, List<Packet>> inbox = new LinkedHashMap<>();
+    inbox.put(s1.id(), new ArrayList<>());
+    inbox.put(s2.id(), new ArrayList<>());
+    inbox.put(s3.id(), new ArrayList<>());
+    inbox.put(s4.id(), new ArrayList<>());
+    PartyMiniGameService.setPacketSender(
+        (sess, pkt) -> inbox.computeIfAbsent(sess.id(), ignored -> new ArrayList<>()).add(pkt));
+    try {
+      long outsiderMatch = PartyMiniGameService.autoMatch(dao, 604, "Outsider", 99);
+      PartyMiniGameBroadcaster.register(outsiderMatch, 604, s4);
+
+      Map<String, Object> ov = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(dao, 601, s1, new Packet(PartyMiniGameService.OP_AUTO_MATCHING, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "s1 auto match ok");
+      ov.clear();
+      PartyMiniGameService.handlePacket(dao, 602, s2, new Packet(PartyMiniGameService.OP_AUTO_MATCHING, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "s2 auto match ok");
+      ov.clear();
+      PartyMiniGameService.handlePacket(dao, 603, s3, new Packet(PartyMiniGameService.OP_AUTO_MATCHING, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "s3 auto match ok");
+      long matchId = queryLong(dao, "SELECT match_id FROM minigame_player WHERE character_id=601");
+      check(PartyMiniGameService.roomSessionCount(matchId) == 3, "3 sessions registered in room");
+      check(inbox.values().stream().allMatch(List::isEmpty), "auto matching emits 0 broadcasts");
+
+      // SelectMode broadcast to teammates only
+      ov.clear();
+      PartyMiniGameService.handlePacket(dao, 601, s1, new Packet(PartyMiniGameService.OP_SELECT_MODE, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "select mode ok");
+      check(inbox.get(s1.id()).isEmpty(), "select mode not echoed to requester");
+      check(inbox.get(s2.id()).size() == 1 && inbox.get(s3.id()).size() == 1, "teammates receive SelectMode");
+      Map<String, Object> decMode = decodeSelectModeReply(inbox.get(s2.id()).get(0).body());
+      check(((Number) decMode.get("ActorSerial")).intValue() == 6001
+          && ((Number) decMode.get("Type")).intValue() == 1, "SelectMode fields decoded");
+      check(inbox.get(s4.id()).isEmpty(), "outsider gets 0 SelectMode frames");
+      inbox.values().forEach(List::clear);
+
+      // Ready broadcast for all 3 players
+      for (Session readySess : List.of(s1, s2, s3)) {
+        ov.clear();
+        PartyMiniGameService.handlePacket(dao, readySess.characterId(), readySess,
+            new Packet(PartyMiniGameService.OP_READY, new byte[0]), ov);
+        check(Integer.valueOf(0).equals(ov.get("Result")), "ready ok");
+        check(inbox.get(readySess.id()).isEmpty(), "ready not echoed to requester");
+        for (Session peer : List.of(s1, s2, s3)) {
+          if (peer == readySess) {
+            continue;
+          }
+          check(inbox.get(peer.id()).size() == 1, "peer receives Ready");
+          Map<String, Object> decReady = P12BinaryWireCodec.decodeS2c(
+              PartyMiniGameBroadcaster.S2C_READY, inbox.get(peer.id()).get(0).body());
+          check(Boolean.TRUE.equals(decReady.get("IsReady"))
+              && ((Number) decReady.get("ActorSerial")).intValue() == readySess.playerSerial(),
+              "Ready fields decoded");
+        }
+        check(inbox.get(s4.id()).isEmpty(), "outsider gets 0 Ready frames");
+        inbox.values().forEach(List::clear);
+      }
+
+      // Rejected non-host Start -> 0 broadcasts
+      ov.clear();
+      PartyMiniGameService.handlePacket(dao, 602, s2, new Packet(PartyMiniGameService.OP_START, new byte[0]), ov);
+      check(Integer.valueOf(1).equals(ov.get("Result")), "non-host start rejected");
+      check(inbox.values().stream().allMatch(List::isEmpty), "rejected start emits 0 broadcasts");
+
+      // Host Start -> teammates receive Start
+      ov.clear();
+      PartyMiniGameService.handlePacket(dao, 601, s1, new Packet(PartyMiniGameService.OP_START, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "host start ok");
+      check(inbox.get(s1.id()).isEmpty(), "start not echoed to requester");
+      check(inbox.get(s2.id()).size() == 1 && inbox.get(s3.id()).size() == 1, "teammates receive Start");
+      Map<String, Object> decStart = P12BinaryWireCodec.decodeS2c(
+          PartyMiniGameBroadcaster.S2C_START, inbox.get(s2.id()).get(0).body());
+      check(((Number) decStart.get("MarbleBoardIndex")).longValue() == 1L
+          && ((Number) decStart.get("ActorSerial")).intValue() == 6001, "Start fields decoded");
+      check(inbox.get(s4.id()).isEmpty(), "outsider gets 0 Start frames");
+      inbox.values().forEach(List::clear);
+
+      // Rejected out-of-turn Action -> 0 broadcasts
+      ov.clear();
+      PartyMiniGameService.handlePacket(dao, 602, s2, new Packet(PartyMiniGameService.OP_ACTION, new byte[0]), ov);
+      check(Integer.valueOf(1).equals(ov.get("Result")), "out-of-turn action rejected");
+      check(inbox.values().stream().allMatch(List::isEmpty), "rejected action emits 0 broadcasts");
+
+      // Valid Action by s1 -> teammates get Action(55283), all get ChangedEventPoint(39165), plus TileReward(30382) if tile%3==0
+      ov.clear();
+      PartyMiniGameService.handlePacket(dao, 601, s1, new Packet(PartyMiniGameService.OP_ACTION, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "s1 action ok");
+      check(inbox.get(s1.id()).stream().noneMatch(p -> p.opcode() == PartyMiniGameBroadcaster.S2C_ACTION),
+          "requester does not get duplicate Action broadcast");
+      for (Session peer : List.of(s2, s3)) {
+        List<Packet> actPkts = inbox.get(peer.id()).stream()
+            .filter(p -> p.opcode() == PartyMiniGameBroadcaster.S2C_ACTION).toList();
+        check(actPkts.size() == 1, "teammate receives 1 Action broadcast");
+        Map<String, Object> decAct = P12BinaryWireCodec.decodeS2c(
+            PartyMiniGameBroadcaster.S2C_ACTION, actPkts.get(0).body());
+        check(((Number) decAct.get("ActorSerial")).intValue() == 6001
+            && ((Number) decAct.get("NextActorSerial")).intValue() == 6002,
+            "Action broadcast fields match");
+      }
+      for (Session member : List.of(s1, s2, s3)) {
+        List<Packet> ptPkts = inbox.get(member.id()).stream()
+            .filter(p -> p.opcode() == PartyMiniGameBroadcaster.S2C_CHANGED_EVENT_POINT).toList();
+        check(ptPkts.size() == 1, "member receives ChangedEventPoint push");
+        List<Map.Entry<byte[], byte[]>> entries = P12BinaryWireCodec.decodeFixedMapS2c(
+            PartyMiniGameBroadcaster.S2C_CHANGED_EVENT_POINT, ptPkts.get(0).body(), 4, 4);
+        check(entries.size() == 3, "ChangedEventPoint contains all 3 room players");
+        PacketReader kr = new PacketReader(entries.get(0).getKey());
+        PacketReader vr = new PacketReader(entries.get(0).getValue());
+        check(kr.u32() == 6001L && vr.u32() > 0L, "ChangedEventPoint entry matches s1 score");
+      }
+      check(inbox.get(s4.id()).isEmpty(), "outsider gets 0 Action/Point frames");
+      inbox.values().forEach(List::clear);
+
+      // Verify TileReward(30382) wire round-trip and live trigger when landing on bonus tile
+      Packet tilePkt = PartyMiniGameBroadcaster.encodeTileReward(6001, "Gold", 45L, 6L);
+      Map<String, Object> decTile = P12BinaryWireCodec.decodeS2c(
+          PartyMiniGameBroadcaster.S2C_TILE_REWARD, tilePkt.body());
+      check(((Number) decTile.get("ActorSerial")).intValue() == 6001
+          && "Gold".equals(decTile.get("ItemId"))
+          && ((Number) decTile.get("Count")).longValue() == 45L
+          && ((Number) decTile.get("TilePosition")).longValue() == 6L,
+          "TileReward 30382 decodeS2c exact match");
+      Packet emptyPoints = PartyMiniGameBroadcaster.encodeChangedEventPoint(matchId, Map.of());
+      Map<String, Object> decEmptyPts = P12BinaryWireCodec.decodeS2c(
+          PartyMiniGameBroadcaster.S2C_CHANGED_EVENT_POINT, emptyPoints.body());
+      check(((Number) decEmptyPts.get("EventPoints")).longValue() == 0L,
+          "ChangedEventPoint empty decodeS2c succeeds");
+
+      // Advance s1 to complete a lap so GoalEventStage and EndEventStage succeed
+      dao.runAtomic(true, conn -> {
+        try (PreparedStatement ps = conn.prepareStatement(
+            "UPDATE minigame_player SET laps_completed=1 WHERE match_id=? AND character_id=601")) {
+          ps.setLong(1, matchId);
+          ps.executeUpdate();
+        }
+        return null;
+      });
+      ov.clear();
+      PartyMiniGameService.handlePacket(dao, 601, s1,
+          new Packet(PartyMiniGameService.OP_GOAL_EVENT_STAGE, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "goal event stage ok");
+      check(inbox.get(s1.id()).stream().noneMatch(p -> p.opcode() == PartyMiniGameBroadcaster.S2C_GOAL_EVENT_STAGE),
+          "goal not echoed to requester");
+      for (Session peer : List.of(s2, s3)) {
+        List<Packet> goalPkts = inbox.get(peer.id()).stream()
+            .filter(p -> p.opcode() == PartyMiniGameBroadcaster.S2C_GOAL_EVENT_STAGE).toList();
+        check(goalPkts.size() == 1, "teammate receives GoalEventStage");
+        Map<String, Object> decGoal = P12BinaryWireCodec.decodeS2c(
+            PartyMiniGameBroadcaster.S2C_GOAL_EVENT_STAGE, goalPkts.get(0).body());
+        check(((Number) decGoal.get("PlayerSerial")).intValue() == 6001
+            && ((Number) decGoal.get("LapTime")).floatValue() > 0.0f, "GoalEventStage fields decoded");
+      }
+      for (Session member : List.of(s1, s2, s3)) {
+        check(inbox.get(member.id()).stream()
+            .anyMatch(p -> p.opcode() == PartyMiniGameBroadcaster.S2C_CHANGED_EVENT_POINT),
+            "all members receive ChangedEventPoint after GoalEventStage");
+      }
+      check(inbox.get(s4.id()).isEmpty(), "outsider gets 0 Goal frames");
+      inbox.values().forEach(List::clear);
+
+      // EndEventStage -> teammates get EndEventStage(19732), ALL get End(21176), room registry cleared
+      ov.clear();
+      PartyMiniGameService.handlePacket(dao, 601, s1,
+          new Packet(PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "end event stage ok");
+      check(inbox.get(s1.id()).stream().noneMatch(p -> p.opcode() == PartyMiniGameBroadcaster.S2C_END_EVENT_STAGE),
+          "EndEventStage not echoed to requester");
+      for (Session peer : List.of(s2, s3)) {
+        List<Packet> endStagePkts = inbox.get(peer.id()).stream()
+            .filter(p -> p.opcode() == PartyMiniGameBroadcaster.S2C_END_EVENT_STAGE).toList();
+        check(endStagePkts.size() == 1, "teammate receives EndEventStage");
+        Map<String, Object> decEndStage = decodeEndEventStageReply(endStagePkts.get(0).body());
+        check(Boolean.TRUE.equals(decEndStage.get("IsFinalSector")), "EndEventStage decoded");
+      }
+      for (Session member : List.of(s1, s2, s3)) {
+        List<Packet> endPkts = inbox.get(member.id()).stream()
+            .filter(p -> p.opcode() == PartyMiniGameBroadcaster.S2C_END).toList();
+        check(endPkts.size() == 1, "all room members receive 21176 End");
+        Map<String, Object> decEnd = P12BinaryWireCodec.decodeS2c(
+            PartyMiniGameBroadcaster.S2C_END, endPkts.get(0).body());
+        check(((Number) decEnd.get("EndType")).intValue() == PartyMiniGameBroadcaster.END_TYPE_NORMAL
+            && ((Number) decEnd.get("PlayerEndRewardInfoList")).longValue() == 0L,
+            "21176 End decodeS2c exact match");
+      }
+      check(!PartyMiniGameService.hasRoom(matchId) && PartyMiniGameService.roomSessionCount(matchId) == 0,
+          "room session index cleared after EndEventStage");
+      check(inbox.get(s4.id()).isEmpty(), "outsider received 0 frames across entire match");
+      PartyMiniGameService.onDisconnect(dao, 604);
+
+      // Kick(25149) + per-session error isolation
+      Session k1 = createMiniGameSession("mg-k1", 611, 6111, "K1");
+      Session k2 = createMiniGameSession("mg-k2", 612, 6112, "K2");
+      Session k3 = createMiniGameSession("mg-k3", 613, 6113, "K3");
+      long kickMatch = PartyMiniGameService.autoMatch(dao, 611, "K1", 98);
+      PartyMiniGameService.autoMatch(dao, 612, "K2", 98);
+      PartyMiniGameService.autoMatch(dao, 613, "K3", 98);
+      PartyMiniGameBroadcaster.register(kickMatch, 611, k1);
+      PartyMiniGameBroadcaster.register(kickMatch, 612, k2);
+      PartyMiniGameBroadcaster.register(kickMatch, 613, k3);
+      List<Packet> k1Inbox = new ArrayList<>();
+      List<Packet> k3Inbox = new ArrayList<>();
+      PartyMiniGameService.setPacketSender((sess, pkt) -> {
+        if (sess == k2) {
+          throw new IllegalStateException("simulated broken channel");
+        }
+        if (sess == k1) {
+          k1Inbox.add(pkt);
+        } else if (sess == k3) {
+          k3Inbox.add(pkt);
+        }
+      });
+      check(PartyMiniGameService.kickPlayer(dao, kickMatch, 611), "kickPlayer succeeded");
+      check(k1Inbox.size() == 1 && k1Inbox.get(0).opcode() == PartyMiniGameBroadcaster.S2C_KICK,
+          "kicked session receives 25149 Kick");
+      Map<String, Object> decKick = P12BinaryWireCodec.decodeS2c(
+          PartyMiniGameBroadcaster.S2C_KICK, k1Inbox.get(0).body());
+      check(decKick.isEmpty(), "25149 Kick decodeS2c succeeds with 0 unread bytes");
+      check(k3Inbox.size() == 1 && k3Inbox.get(0).opcode() == PartyMiniGameBroadcaster.S2C_LEAVE,
+          "healthy teammate still receives 55158 Leave despite broken peer");
+      Map<String, Object> decLeave = P12BinaryWireCodec.decodeS2c(
+          PartyMiniGameBroadcaster.S2C_LEAVE, k3Inbox.get(0).body());
+      check("K1".equals(decLeave.get("PlayerId"))
+          && ((Number) decLeave.get("ActorSerial")).intValue() == 6111
+          && ((Number) decLeave.get("NextActorSerial")).intValue() == 0,
+          "55158 Leave decodeS2c fields match");
+      PartyMiniGameService.onDisconnect(dao, 612);
+      PartyMiniGameService.onDisconnect(dao, 613);
+    } finally {
+      PartyMiniGameService.resetPacketSender();
+    }
+  }
+
+  private static Session createMiniGameSession(String id, int charId, int serial, String account) {
+    Session s = new Session(id, null, Stage.GAME);
+    s.characterId(charId);
+    s.playerSerial(serial);
+    s.account(account);
+    return s;
+  }
+
   private static long queryLong(P12WaveStateDao dao, String sql) throws Exception {
     try (Connection conn = dao.database().open();
         Statement stmt = conn.createStatement();
@@ -1405,6 +1662,8 @@ public final class PhaseEPvpRaidRegression {
     PartyMiniGameService.onDisconnect(dao, 822);
     check("PLAYING".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + play)),
         "minigame continues with 2 players");
+    check(queryInt(dao, "SELECT host_id FROM minigame_match WHERE match_id=" + play) == 823,
+        "PLAYING host_id transferred to 823 after host 822 disconnect");
     check(queryInt(dao, "SELECT active_actor_id FROM minigame_match WHERE match_id=" + play) == 823,
         "turn advanced to next player");
 
@@ -1448,6 +1707,194 @@ public final class PhaseEPvpRaidRegression {
         "new host B can startMatch");
     check("PLAYING".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + handover)),
         "transferred lobby transitioned to PLAYING");
+  }
+
+  private static void testPartyMiniGameSettlementSyncActivityAndLifecycle(P12WaveStateDao dao)
+      throws Exception {
+    try (Connection conn = dao.database().open(); Statement stmt = conn.createStatement()) {
+      stmt.execute("INSERT OR IGNORE INTO game_character(id, gold, dia) VALUES"
+          + "(901, 0, 0),(902, 0, 0),(903, 0, 0),(904, 0, 0),(905, 0, 0),"
+          + "(911, 0, 0),(912, 0, 0),(913, 0, 0),(921, 0, 0),(922, 0, 0)");
+    }
+    AtomicLong fakeNow = new AtomicLong(1_000_000L);
+    List<String> walletSyncEvents = new ArrayList<>();
+    try {
+      PartyMiniGameService.setClock(fakeNow::get);
+      PartyMiniGameService.setRoomWalletSyncHook(
+          (matchId, charId, rewardGold) -> walletSyncEvents.add(matchId + ":" + charId + ":" + rewardGold));
+
+      // 1) Wallet sync key, room-wide callback (1x per rewarded online member), activity rank, and idempotency
+      long syncMatch = PartyMiniGameService.autoMatch(dao, 901, "SyncHost", 31);
+      check(PartyMiniGameService.autoMatch(dao, 902, "SyncGuest", 31) == syncMatch, "sync pair matched");
+      check(PartyMiniGameService.autoMatch(dao, 903, "SyncAfk", 31) == syncMatch, "sync afk joined");
+      check(PartyMiniGameService.setReady(dao, syncMatch, 901, true), "901 ready");
+      check(PartyMiniGameService.setReady(dao, syncMatch, 902, true), "902 ready");
+      check(PartyMiniGameService.setReady(dao, syncMatch, 903, true), "903 ready");
+      check(PartyMiniGameService.startMatch(dao, syncMatch, 901, fakeNow.get()), "sync match started");
+
+      // 901 & 902 play; 903 stays at 0 actions (AFK)
+      PartyMiniGameService.performAction(dao, syncMatch, 901, 6, fakeNow.addAndGet(1_000L));
+      PartyMiniGameService.performAction(dao, syncMatch, 902, 2, fakeNow.addAndGet(1_000L));
+      fakeNow.addAndGet(185_000L);
+
+      Map<String, Object> endOv = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(dao, 901, null,
+          new Packet(PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]), endOv);
+      check(Integer.valueOf(0).equals(endOv.get("Result")), "sync match end accepted");
+      check(Boolean.TRUE.equals(endOv.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+          "first EndEventStage sets STOCK_GOLD_SYNC_KEY=true");
+      check(walletSyncEvents.size() == 2,
+          "room wallet sync fires once per rewarded online member (901 & 902, excluding 0-gold AFK 903)");
+      check(walletSyncEvents.stream().anyMatch(e -> e.startsWith(syncMatch + ":901:")), "wallet sync for 901");
+      check(walletSyncEvents.stream().anyMatch(e -> e.startsWith(syncMatch + ":902:")), "wallet sync for 902");
+
+      var rank901 = PartyAndRankActivity.queryMyActivityRank(dao, PartyMiniGameService.ACTIVITY_RANK_ID, 901);
+      var rank902 = PartyAndRankActivity.queryMyActivityRank(dao, PartyMiniGameService.ACTIVITY_RANK_ID, 902);
+      var rank903 = PartyAndRankActivity.queryMyActivityRank(dao, PartyMiniGameService.ACTIVITY_RANK_ID, 903);
+      check(rank901 != null && rank901.score() > 0L, "active player 901 recorded in activity rank");
+      check(rank902 != null && rank902.score() > 0L, "active player 902 recorded in activity rank");
+      check(rank903 == null, "0-action AFK player 903 excluded from activity rank");
+      check(queryLong(dao, "SELECT gold FROM game_character WHERE id=903") == 0L, "AFK 903 gets 0 gold");
+
+      // Duplicate EndEventStage must be idempotent: newlySettled=false, no second wallet sync, no double score
+      long score901Before = rank901.score();
+      var dupEnd = PartyMiniGameService.endEventStage(dao, syncMatch, 901, fakeNow.get());
+      check(!dupEnd.newlySettled(), "duplicate endEventStage newlySettled=false");
+      check(walletSyncEvents.size() == 2, "duplicate endEventStage does not re-trigger wallet sync");
+      check(PartyAndRankActivity.queryMyActivityRank(dao, PartyMiniGameService.ACTIVITY_RANK_ID, 901).score()
+          == score901Before, "duplicate endEventStage does not double-count activity score");
+
+      Map<String, Object> dupPktOv = new LinkedHashMap<>();
+      PartyMiniGameService.handlePacket(dao, 901, null,
+          new Packet(PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]), dupPktOv);
+      check(!Boolean.TRUE.equals(dupPktOv.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+          "duplicate EndEventStage packet does not set STOCK_GOLD_SYNC_KEY");
+
+      // 2) PLAYING 3-player host disconnect handover -> new host settles after teammate goals
+      long hoMatch = PartyMiniGameService.autoMatch(dao, 911, "HO1", 32);
+      PartyMiniGameService.autoMatch(dao, 912, "HO2", 32);
+      PartyMiniGameService.autoMatch(dao, 913, "HO3", 32);
+      PartyMiniGameService.setReady(dao, hoMatch, 911, true);
+      PartyMiniGameService.setReady(dao, hoMatch, 912, true);
+      PartyMiniGameService.setReady(dao, hoMatch, 913, true);
+      long hoStart = fakeNow.addAndGet(10_000L);
+      check(PartyMiniGameService.startMatch(dao, hoMatch, 911, hoStart), "3p handover match started");
+      PartyMiniGameService.onDisconnect(dao, 911);
+      check(queryInt(dao, "SELECT host_id FROM minigame_match WHERE match_id=" + hoMatch) == 912,
+          "PLAYING host_id handed over from 911 to 912");
+      check(queryInt(dao, "SELECT active_actor_id FROM minigame_match WHERE match_id=" + hoMatch) == 912,
+          "PLAYING active_actor_id handed over from 911 to 912");
+
+      // 913 completes a full lap (4 rolls of 6 = 24 tiles)
+      PartyMiniGameService.performAction(dao, hoMatch, 912, 1, fakeNow.addAndGet(1_000L));
+      PartyMiniGameService.performAction(dao, hoMatch, 913, 6, fakeNow.addAndGet(1_000L));
+      PartyMiniGameService.performAction(dao, hoMatch, 912, 1, fakeNow.addAndGet(1_000L));
+      PartyMiniGameService.performAction(dao, hoMatch, 913, 6, fakeNow.addAndGet(1_000L));
+      PartyMiniGameService.performAction(dao, hoMatch, 912, 1, fakeNow.addAndGet(1_000L));
+      PartyMiniGameService.performAction(dao, hoMatch, 913, 6, fakeNow.addAndGet(1_000L));
+      PartyMiniGameService.performAction(dao, hoMatch, 912, 1, fakeNow.addAndGet(1_000L));
+      PartyMiniGameService.performAction(dao, hoMatch, 913, 6, fakeNow.addAndGet(1_000L));
+      check(PartyMiniGameService.goalEventStage(dao, hoMatch, 913, fakeNow.addAndGet(1_000L)) > 0L,
+          "913 goal recorded");
+      var hoEnd = PartyMiniGameService.endEventStage(dao, hoMatch, 912, fakeNow.addAndGet(1_000L));
+      check(hoEnd.newlySettled(), "new host 912 settles early after 913 goal");
+      check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + hoMatch)),
+          "handover match ENDED");
+
+      // 3) Single-turn timeout auto-advance + startup stale cleanup + online lobby filter
+      long toMatch = PartyMiniGameService.autoMatch(dao, 921, "TO1", 33);
+      PartyMiniGameService.autoMatch(dao, 922, "TO2", 33);
+      PartyMiniGameService.setReady(dao, toMatch, 921, true);
+      PartyMiniGameService.setReady(dao, toMatch, 922, true);
+      long toStart = fakeNow.addAndGet(10_000L);
+      check(PartyMiniGameService.startMatch(dao, toMatch, 921, toStart), "timeout match started");
+      fakeNow.addAndGet((PartyMiniGameService.DEFAULT_TURN_TIMEOUT_SEC + 1) * 1000L);
+      var sweep = PartyMiniGameService.processTimeouts(dao);
+      check(sweep.turnsAdvanced() >= 1, "turn timeout sweep advanced stalled turn");
+      check(queryInt(dao, "SELECT time_over_count FROM minigame_player WHERE match_id=" + toMatch
+          + " AND character_id=921") == 1, "921 time_over_count incremented to 1");
+      check(queryInt(dao, "SELECT active_actor_id FROM minigame_match WHERE match_id=" + toMatch) == 922,
+          "active_actor_id rotated to 922 after 921 turn timeout");
+
+      // Online session filter skips zombie lobby
+      long zombieLobby = PartyMiniGameService.autoMatch(dao, 904, "ZOMBIE", 34);
+      PartyMiniGameService.setOnlineSessionChecker(id -> Set.of(905).contains(id));
+      long healthyLobby = PartyMiniGameService.autoMatch(dao, 905, "LIVE", 34);
+      check(healthyLobby > 0L && healthyLobby != zombieLobby,
+          "onlineSessionChecker skips zombie lobby and creates healthy lobby");
+      PartyMiniGameService.setOnlineSessionChecker(null);
+
+      // Startup stale cleanup closes leftover LOBBY & PLAYING matches
+      int cleaned = PartyMiniGameService.cleanupStaleMatchesOnStartup(dao, fakeNow.addAndGet(1_000L));
+      check(cleaned >= 3, "cleanupStaleMatchesOnStartup closed residual LOBBY/PLAYING matches");
+      check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + zombieLobby)),
+          "zombie lobby ENDED after startup cleanup");
+      check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + toMatch)),
+          "stalled PLAYING match ENDED after startup cleanup");
+      long postRestartLobby = PartyMiniGameService.autoMatch(dao, 905, "LIVE", 34);
+      check(postRestartLobby > 0L && postRestartLobby != zombieLobby && postRestartLobby != healthyLobby,
+          "post-restart autoMatch creates brand new lobby");
+
+      // 4) Lobby ready timeout evicts unready players and closes empty lobby
+      long lobbyTimeoutRoom = PartyMiniGameService.autoMatch(dao, 904, "IDLE_HOST", 35);
+      fakeNow.addAndGet((PartyMiniGameService.DEFAULT_LOBBY_READY_TIMEOUT_SEC + 1) * 1000L);
+      var lobbySweep = PartyMiniGameService.processTimeouts(dao);
+      check(lobbySweep.lobbiesCleaned() >= 1, "lobby ready timeout sweep cleaned expired lobby");
+      check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + lobbyTimeoutRoom)),
+          "expired unready lobby closed");
+
+      // 5) TileReward inventory grant, STOCK_INVENTORY_SYNC_KEY, and 30382 packet push
+      try (Connection conn = dao.database().open(); Statement stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
+            + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
+            + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
+        stmt.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map("
+            + "code TEXT PRIMARY KEY, tab_value INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'ACCOUNT')");
+        stmt.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+            + "slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+            + "item_serial INTEGER NOT NULL, item_serial_hi INTEGER NOT NULL, "
+            + "item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL, "
+            + "grade TEXT NOT NULL, durability REAL NOT NULL, "
+            + "stack_count INTEGER NOT NULL, equipped INTEGER NOT NULL, tab INTEGER NOT NULL, "
+            + "option_choice TEXT NOT NULL DEFAULT '')");
+        stmt.execute("INSERT OR IGNORE INTO inventory_tab_map(code, tab_value, scope) VALUES('CONSUME', 2, 'ACCOUNT')");
+        stmt.execute("INSERT OR IGNORE INTO ItemInfo(row_id, Id, InventoryTab, MaxStackCount, "
+            + "MaxPossessionLimit, Grade, EquipInfo_MaxDurability) "
+            + "VALUES(7001, 'Event_Bind_EnhanceStone', 'CONSUME', 999, 999, 'COMMON', 0.0)");
+      }
+      List<Packet> tilePackets = new ArrayList<>();
+      PartyMiniGameService.setTileRewardPushHook((mid, cid, grant, pkt) -> {
+        if (pkt != null) {
+          tilePackets.add(pkt);
+        }
+      });
+      long tileMatch = PartyMiniGameService.autoMatch(dao, 921, "TR1", 36);
+      PartyMiniGameService.autoMatch(dao, 922, "TR2", 36);
+      PartyMiniGameService.setReady(dao, tileMatch, 921, true);
+      PartyMiniGameService.setReady(dao, tileMatch, 922, true);
+      long tileStart = fakeNow.addAndGet(1_000L);
+      check(PartyMiniGameService.startMatch(dao, tileMatch, 921, tileStart), "tile reward match started");
+      var tileRes = PartyMiniGameService.performAction(dao, tileMatch, 921, 6, fakeNow.addAndGet(1_000L));
+      check(tileRes.newPos() == 6 && tileRes.tileReward() != null
+          && "Event_Bind_EnhanceStone".equals(tileRes.tileReward().itemId())
+          && !tileRes.syncedSlots().isEmpty(),
+          "landing on tile 6 grants Event_Bind_EnhanceStone and returns synced inventory slots");
+      check(queryLong(dao, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+          + "WHERE character_id=921 AND item_id='Event_Bind_EnhanceStone'") == 1L,
+          "tile reward item persisted in character_inventory");
+      Packet tilePkt = PartyMiniGameService.buildTileRewardPacket(tileRes.tileReward());
+      check(tilePkt != null && tilePkt.opcode() == PartyMiniGameService.S2C_TILE_REWARD,
+          "30382 TileReward packet encodes cleanly");
+      PartyMiniGameService.cleanupStaleMatchesOnStartup(dao, fakeNow.addAndGet(1_000L));
+    } finally {
+      PartyMiniGameService.stopTimeoutScheduler();
+      PartyMiniGameService.setRoomWalletSyncHook(null);
+      PartyMiniGameService.setTileRewardPushHook(null);
+      PartyMiniGameService.setOnlineSessionChecker(null);
+      PartyMiniGameService.resetClock();
+    }
   }
 
   private static void testAutoBattleDisconnect(P12WaveStateDao dao) throws Exception {

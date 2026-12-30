@@ -34,6 +34,11 @@ public final class AchievementAndPetitionService {
       long id, long owner, long createdAt, String title, String content,
       int category, String status, String resolution) {}
 
+  private static final String TICKET_SELECT =
+      "SELECT t.id,t.owner,t.created,t.title,t.content,t.category,"
+          + "COALESCE(s.status,'OPEN'),COALESCE(s.resolution,'') "
+          + "FROM p9_tickets t LEFT JOIN p9_petition_status s ON s.ticket_id=t.id ";
+
   private static final List<AchievementDef> DEFAULT_ACHIEVEMENTS =
       List.of(
           new AchievementDef("ACH_FIRST_FISH", "初试垂钓", 1, 500L, "P9_Essence", 2),
@@ -147,10 +152,45 @@ public final class AchievementAndPetitionService {
     }
   }
 
-  public static void registerDefinition(Database db, AchievementDef def) throws Exception {
-    if (db == null || def == null || def.id().isBlank() || def.targetProgress() <= 0) {
+  private static void validateDefinition(AchievementDef def) {
+    if (def == null
+        || isInvalidRequiredText(def.id())
+        || isInvalidRequiredText(def.title())
+        || def.rewardItem() == null
+        || def.rewardItem().indexOf('\0') >= 0
+        || def.targetProgress() <= 0
+        || def.rewardGold() < 0
+        || def.rewardGold() > Integer.MAX_VALUE
+        || def.rewardQty() < 0
+        || def.rewardItem().isBlank() != (def.rewardQty() == 0)) {
       throw new IllegalArgumentException("Invalid achievement definition");
     }
+  }
+
+  private static boolean isInvalidRequiredText(String value) {
+    return value == null || value.isBlank() || value.indexOf('\0') >= 0;
+  }
+
+  private static boolean characterExists(Connection conn, long characterId) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement("SELECT 1 FROM game_character WHERE id=?")) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static void requireCharacterExists(Connection conn, long characterId) throws SQLException {
+    if (!characterExists(conn, characterId)) {
+      throw new IllegalArgumentException("Unknown character: " + characterId);
+    }
+  }
+
+  public static void registerDefinition(Database db, AchievementDef def) throws Exception {
+    if (db == null) {
+      throw new IllegalArgumentException("Invalid achievement definition");
+    }
+    validateDefinition(def);
     ensureSchemaOnce(db);
     try (Connection conn = db.open();
         WriteTxn tx = new WriteTxn(conn)) {
@@ -174,17 +214,14 @@ public final class AchievementAndPetitionService {
     long now = Instant.now().getEpochSecond();
     try (Connection conn = db.open();
         WriteTxn tx = new WriteTxn(conn)) {
+      requireCharacterExists(conn, characterId);
       AchievementDef def = loadDef(conn, achievementId);
       exec(
           conn,
           "INSERT INTO p12_achievement_progress(character_id,achievement_id,progress,claimed,updated_at) "
               + "VALUES(?,?,?,0,?) ON CONFLICT(character_id,achievement_id) DO UPDATE SET "
               + "progress=min(?,progress+excluded.progress),updated_at=excluded.updated_at",
-          characterId,
-          achievementId,
-          Math.min(def.targetProgress(), delta),
-          now,
-          def.targetProgress());
+          characterId, achievementId, Math.min(def.targetProgress(), delta), now, def.targetProgress());
       AchievementView view = loadView(conn, characterId, def);
       tx.commit();
       return view;
@@ -215,32 +252,27 @@ public final class AchievementAndPetitionService {
     try (Connection conn = db.open();
         WriteTxn tx = new WriteTxn(conn)) {
       AchievementDef def = loadDef(conn, achievementId);
-      int updated =
-          exec(
-              conn,
-              "UPDATE p12_achievement_progress SET claimed=1,updated_at=? "
-                  + "WHERE character_id=? AND achievement_id=? AND progress>=? AND claimed=0",
-              Instant.now().getEpochSecond(),
-              characterId,
-              achievementId,
-              def.targetProgress());
+      if (!characterExists(conn, characterId)) {
+        log.warn("Achievement claim rejected for missing character (characterId={}, achievementId={})",
+            characterId, achievementId);
+        return false;
+      }
+      int updated = exec(
+          conn,
+          "UPDATE p12_achievement_progress SET claimed=1,updated_at=? "
+              + "WHERE character_id=? AND achievement_id=? AND progress>=? AND claimed=0",
+          Instant.now().getEpochSecond(), characterId, achievementId, def.targetProgress());
       if (updated != 1) {
         return false;
       }
       if (def.rewardGold() > 0) {
-        int goldUpdated =
-            exec(
-                conn,
-                "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
-                def.rewardGold(),
-                characterId,
-                def.rewardGold());
+        int goldUpdated = exec(
+            conn,
+            "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
+            def.rewardGold(), characterId, def.rewardGold());
         if (goldUpdated != 1) {
-          log.warn(
-              "Achievement gold update affected {} rows; rolling back claim (characterId={}, achievementId={})",
-              goldUpdated,
-              characterId,
-              achievementId);
+          log.warn("Achievement gold update affected {} rows; rolling back claim (characterId={}, achievementId={})",
+              goldUpdated, characterId, achievementId);
           return false;
         }
       }
@@ -279,11 +311,8 @@ public final class AchievementAndPetitionService {
           cleanContent,
           category);
       long ticketId = scalar(conn, "SELECT last_insert_rowid()");
-      exec(
-          conn,
-          "INSERT INTO p9_petition_status(ticket_id,status,resolution,updated_at) VALUES(?,'OPEN','',?)",
-          ticketId,
-          now);
+      exec(conn, "INSERT INTO p9_petition_status(ticket_id,status,resolution,updated_at) VALUES(?,'OPEN','',?)",
+          ticketId, now);
       tx.commit();
       return new PetitionTicket(ticketId, owner, now, cleanTitle, cleanContent, category, "OPEN", "");
     }
@@ -330,13 +359,7 @@ public final class AchievementAndPetitionService {
     }
     ensureSchemaOnce(db);
     try (Connection conn = db.open()) {
-      String where = buildListWhere(owner, includeClosed);
-      String sql =
-          "SELECT t.id,t.owner,t.created,t.title,t.content,t.category,"
-              + "COALESCE(s.status,'OPEN'),COALESCE(s.resolution,'') "
-              + "FROM p9_tickets t LEFT JOIN p9_petition_status s ON s.ticket_id=t.id "
-              + where
-              + " ORDER BY t.id DESC LIMIT 100";
+      String sql = TICKET_SELECT + buildListWhere(owner, includeClosed) + " ORDER BY t.id DESC LIMIT 100";
       return queryTickets(conn, sql, owner);
     }
   }
@@ -392,11 +415,7 @@ public final class AchievementAndPetitionService {
 
   private static PetitionTicket loadAuthorizedTicket(
       Connection conn, long requesterId, long ticketId, boolean isGm) throws SQLException {
-    String sql =
-        "SELECT t.id,t.owner,t.created,t.title,t.content,t.category,"
-            + "COALESCE(s.status,'OPEN'),COALESCE(s.resolution,'') "
-            + "FROM p9_tickets t LEFT JOIN p9_petition_status s ON s.ticket_id=t.id WHERE t.id=?";
-    List<PetitionTicket> rows = queryTicketsById(conn, sql, ticketId);
+    List<PetitionTicket> rows = queryTickets(conn, TICKET_SELECT + "WHERE t.id=?", ticketId);
     if (rows.isEmpty()) {
       throw new IllegalArgumentException("Petition not found");
     }
@@ -417,27 +436,13 @@ public final class AchievementAndPetitionService {
     return includeClosed ? "" : "WHERE COALESCE(s.status,'OPEN')!='CLOSED'";
   }
 
-  private static List<PetitionTicket> queryTickets(Connection conn, String sql, long owner)
+  private static List<PetitionTicket> queryTickets(Connection conn, String sql, long param)
       throws SQLException {
     List<PetitionTicket> out = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      if (owner > 0) {
-        ps.setLong(1, owner);
+      if (param > 0) {
+        ps.setLong(1, param);
       }
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          out.add(readTicket(rs));
-        }
-      }
-    }
-    return List.copyOf(out);
-  }
-
-  private static List<PetitionTicket> queryTicketsById(Connection conn, String sql, long id)
-      throws SQLException {
-    List<PetitionTicket> out = new ArrayList<>();
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, id);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           out.add(readTicket(rs));

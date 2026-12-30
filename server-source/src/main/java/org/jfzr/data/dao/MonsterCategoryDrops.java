@@ -60,9 +60,13 @@ final class MonsterCategoryDrops {
     if (owner.random.nextDouble() * 100.0 >= dropProb) {
       return;
     }
-    List<QuestRulesDao.Value> dropInfos = category.child("DropInfos").children();
+    List<QuestRulesDao.Value> dropInfos =
+        filterMatchingDropInfos(category.child("DropInfos").children(), stageId, stageLevel);
     double goldProb =
         Math.max(0.0, parseLooseNumber(category.child("Gold").value("Probability"), 0.0));
+    if (dropInfos.isEmpty() && goldProb <= 0.0) {
+      return;
+    }
     List<Double> weights = new ArrayList<>();
     weights.add(goldProb);
     for (QuestRulesDao.Value info : dropInfos) {
@@ -393,14 +397,45 @@ final class MonsterCategoryDrops {
     return lastPositive;
   }
 
+  static List<QuestRulesDao.Value> filterMatchingDropInfos(
+      List<QuestRulesDao.Value> dropInfos, String stageId, int stageLevel) {
+    List<QuestRulesDao.Value> matched = new ArrayList<>(dropInfos.size());
+    for (QuestRulesDao.Value info : dropInfos) {
+      if (matchesDropCondition(info, stageId, stageLevel)) {
+        matched.add(info);
+      }
+    }
+    return matched;
+  }
+
+  private static boolean matchesStageTokens(Iterable<String> tokens, String normalizedStage) {
+    boolean hasConstraint = false;
+    for (String raw : tokens) {
+      if (raw == null) {
+        continue;
+      }
+      String token = raw.trim();
+      if (token.isEmpty()) {
+        continue;
+      }
+      hasConstraint = true;
+      if (token.equals(normalizedStage)) {
+        return true;
+      }
+    }
+    return !hasConstraint;
+  }
+
   static boolean matchesDropCondition(QuestRulesDao.Value entry, String stageId, int stageLevel) {
     QuestRulesDao.Value cond = entry.child("DropCondition");
+    String normalizedStage = stageId == null ? "" : stageId.trim();
     List<String> stageList = cond.child("StageIds").strings();
-    if (!stageList.isEmpty() && !stageList.contains(stageId)) {
+    if (!matchesStageTokens(stageList, normalizedStage)) {
       return false;
     }
     String stageText = cond.value("StageIds");
-    if (!stageText.isBlank() && !Arrays.asList(stageText.split("[|,]")).contains(stageId)) {
+    if (!stageText.isBlank()
+        && !matchesStageTokens(Arrays.asList(stageText.split("[|,]")), normalizedStage)) {
       return false;
     }
     String levelRange = cond.value("StageLevelRange");

@@ -154,6 +154,8 @@ public final class LiveGmAndBanRegression {
       verifyFairPlayThresholdSnapshotAndConcurrency(dir, sessions);
       verifyAuditBeforeSideEffectsOnClosedEngine(db, sessions);
       verifyLoginAuditFailureRollsBackSessionAndOmitsCookie(dir, sessions);
+      verifyConcurrentMuteAndReloadConsistency(dir, sessions);
+      verifyMailQuotaRestartAndRollbackConsistency(dir, sessions);
     } finally {
       cleanFixture(dir);
     }
@@ -4513,6 +4515,267 @@ public final class LiveGmAndBanRegression {
               "recovered login recorded exactly 1 login audit row");
           ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after recovery");
         }
+      }
+    }
+  }
+
+  private static void verifyConcurrentMuteAndReloadConsistency(Path dir, SessionManager sessions)
+      throws Exception {
+    Path dbFile = dir.resolve("mute-concurrency-reload.db");
+    var secrets = Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray());
+    try (Database muteDb = new Database(dbFile.toString())) {
+      muteDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(muteDb);
+      seedFixture(muteDb);
+      LiveGmOperator.grantGmRole(muteDb, "mute_gm", "SUPER_ADMIN", "bootstrap");
+      Session gmSession = new Session(sessions.nextId(), null, Stage.GAME);
+      gmSession.account("mute_gm");
+      var client = HttpClient.newHttpClient();
+      try (var plane = new AdminControlPlane(muteDb, sessions, 0, secrets, true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "mute concurrency admin login 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+
+        int threads = 8;
+        int rounds = 10;
+        var startGate = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+          List<Future<?>> futures = new ArrayList<>();
+          for (int t = 0; t < threads; t++) {
+            final int worker = t;
+            futures.add(
+                pool.submit(
+                    () -> {
+                      try {
+                        startGate.await(5, TimeUnit.SECONDS);
+                        for (int r = 0; r < rounds; r++) {
+                          String secs = ((worker + r) % 2 == 0) ? "120" : "0";
+                          var res =
+                              post(
+                                  client,
+                                  base + "/api/gm",
+                                  cookie,
+                                  csrf,
+                                  form("action", "mute", "id", "10", "seconds", secs));
+                          ok(res.statusCode() == 200, "concurrent mute/unmute 200");
+                        }
+                      } catch (Exception ex) {
+                        throw new RuntimeException(ex);
+                      }
+                    }));
+          }
+          startGate.countDown();
+          for (Future<?> f : futures) {
+            f.get(30, TimeUnit.SECONDS);
+          }
+        } finally {
+          pool.shutdownNow();
+        }
+
+        try (var conn = muteDb.open()) {
+          var rows =
+              AdminSupport.rows(
+                  conn, "SELECT mute_until FROM p9_character_mutes WHERE character_id=10");
+          boolean dbMuted =
+              !rows.isEmpty()
+                  && ((Number) rows.getFirst().get("mute_until")).longValue() > AdminSupport.now();
+          ok(
+              ServerTuning.silenced(muteDb, 10L) == dbMuted,
+              "concurrent mute/unmute memory matches DB (dbMuted=" + dbMuted + ")");
+          ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after concurrent mutes");
+        }
+
+        // Verify gm_reload syncs manually inserted and manually deleted mutes
+        ok(!ServerTuning.silenced(muteDb, 20L), "char 20 initially not silenced");
+        long nowTs = AdminSupport.now();
+        try (var conn = muteDb.open()) {
+          AdminSupport.update(
+              conn,
+              "INSERT OR REPLACE INTO p9_character_mutes(character_id,mute_until,updated_at,updated_by) "
+                  + "VALUES(20,?,?,?)",
+              nowTs + 600L,
+              nowTs,
+              "manual_ops");
+        }
+        var reloadAdd = LiveGmOperator.dispatchInGameGmCommand(gmSession, "/gm reload");
+        ok(Boolean.TRUE.equals(reloadAdd.get("ok")), "/gm reload ok after manual mute insert");
+        ok(ServerTuning.silenced(muteDb, 20L), "gm_reload loaded manually inserted mute");
+
+        try (var conn = muteDb.open()) {
+          AdminSupport.update(conn, "DELETE FROM p9_character_mutes WHERE character_id=20");
+        }
+        var reloadDel = LiveGmOperator.dispatchInGameGmCommand(gmSession, "/gm reload");
+        ok(Boolean.TRUE.equals(reloadDel.get("ok")), "/gm reload ok after manual mute delete");
+        ok(!ServerTuning.silenced(muteDb, 20L), "gm_reload cleared manually deleted mute");
+      }
+    }
+  }
+
+  private static void verifyMailQuotaRestartAndRollbackConsistency(
+      Path dir, SessionManager sessions) throws Exception {
+    var client = HttpClient.newHttpClient();
+
+    // 1. Quota persists across AdminControlPlane restart
+    Path restartDbFile = dir.resolve("mail-quota-restart.db");
+    try (Database quotaDb = new Database(restartDbFile.toString())) {
+      quotaDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(quotaDb);
+      seedFixture(quotaDb);
+
+      try (var plane1 =
+          new AdminControlPlane(
+              quotaDb,
+              sessions,
+              0,
+              Map.of("operator", "Oper-Strong#2026!LiveGM".toCharArray()),
+              true)) {
+        String base = "http://127.0.0.1:" + plane1.port();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "quota restart operator login #1 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+        for (int i = 1; i <= 10; i++) {
+          var res =
+              post(
+                  client,
+                  base + "/api/gm",
+                  cookie,
+                  csrf,
+                  form("action", "send_mail", "owner", "10", "title", "重启配额" + i, "gold", "10"));
+          ok(res.statusCode() == 200, "pre-restart operator send_mail ok at i=" + i);
+        }
+      }
+
+      try (var plane2 =
+          new AdminControlPlane(
+              quotaDb,
+              sessions,
+              0,
+              Map.of("operator", "Oper-Strong#2026!LiveGM".toCharArray()),
+              true)) {
+        String base = "http://127.0.0.1:" + plane2.port();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "quota restart operator login #2 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+        var deniedRes =
+            post(
+                client,
+                base + "/api/gm",
+                cookie,
+                csrf,
+                form("action", "send_mail", "owner", "10", "title", "重启超额", "gold", "10"));
+        ok(deniedRes.statusCode() == 400, "post-restart 11th send_mail rejected 400 by quota");
+        try (var conn = quotaDb.open()) {
+          var deniedRows =
+              AdminSupport.rows(
+                  conn,
+                  "SELECT actor,after_json FROM p9_admin_audit_log "
+                      + "WHERE action='send_mail_denied' ORDER BY id DESC LIMIT 1");
+          ok(
+              !deniedRows.isEmpty()
+                  && "operator".equals(deniedRows.getFirst().get("actor"))
+                  && String.valueOf(deniedRows.getFirst().get("after_json"))
+                      .contains("mail_quota_exceeded"),
+              "post-restart quota denial wrote send_mail_denied audit");
+          ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after restart quota denial");
+        }
+      }
+    }
+
+    // 2. Rolled-back send_mail transactions must not deduct operator quota
+    Path rollbackDbFile = dir.resolve("mail-quota-rollback.db");
+    try (Database rbDb = new Database(rollbackDbFile.toString())) {
+      rbDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(rbDb);
+      seedFixture(rbDb);
+
+      try (var plane =
+          new AdminControlPlane(
+              rbDb,
+              sessions,
+              0,
+              Map.of("operator", "Oper-Strong#2026!LiveGM".toCharArray()),
+              true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "quota rollback operator login 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+
+        try (var conn = rbDb.open()) {
+          AdminSupport.update(
+              conn,
+              "CREATE TRIGGER test_fail_send_mail_audit "
+                  + "BEFORE INSERT ON p9_admin_audit_log "
+                  + "WHEN NEW.action = 'send_mail' "
+                  + "BEGIN SELECT RAISE(ABORT, 'injected_mail_commit_failure'); END");
+        }
+        try {
+          for (int i = 1; i <= 3; i++) {
+            var failRes =
+                post(
+                    client,
+                    base + "/api/gm",
+                    cookie,
+                    csrf,
+                    form("action", "send_mail", "owner", "10", "title", "回滚测试" + i, "gold", "10"));
+            ok(failRes.statusCode() >= 500, "triggered rollback send_mail fails at i=" + i);
+          }
+          ok(
+              countRowsIfTableExists(rbDb, "p9_gm_mail_dispatches") == 0,
+              "rolled-back send_mail leaves zero dispatch rows");
+        } finally {
+          try (var conn = rbDb.open()) {
+            AdminSupport.update(conn, "DROP TRIGGER IF EXISTS test_fail_send_mail_audit");
+          }
+        }
+
+        for (int i = 1; i <= 10; i++) {
+          var okRes =
+              post(
+                  client,
+                  base + "/api/gm",
+                  cookie,
+                  csrf,
+                  form("action", "send_mail", "owner", "10", "title", "正常配额" + i, "gold", "10"));
+          ok(okRes.statusCode() == 200, "full quota still available after rollbacks at i=" + i);
+        }
+        var eleventhRes =
+            post(
+                client,
+                base + "/api/gm",
+                cookie,
+                csrf,
+                form("action", "send_mail", "owner", "10", "title", "满额超限", "gold", "10"));
+        ok(eleventhRes.statusCode() == 400, "11th send_mail rejected 400 after full 10 succeeded");
       }
     }
   }
