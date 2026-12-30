@@ -425,6 +425,9 @@ public final class P12ShopHardeningRegression {
         online.combatPlayerHp(100.0);
         online.questNpc(10, VENDOR);
         byte[] adoptUnique = ints(ItemHash.of("Pet_UniqueLimit1"));
+        fx.check(
+            fx.value("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p8_bank_item'") == 0,
+            "minimal DB without p8_bank_item still enforces MaxPossessionLimit");
 
         drainPackets(ch);
         fx.check(
@@ -493,6 +496,73 @@ public final class P12ShopHardeningRegression {
       fx.check(fx.value(JOURNAL + " WHERE reason_opcode=0xAFE6") == 4,
           "concurrent MaxPossessionLimit=1 writes exactly 4 journal rows");
       fx.audit();
+      total += fx.checks();
+    }
+
+    // 3. Personal bank (p8_bank_item category=0) holds 1 unique pet -> 0xAFE6 rejected with zero charge, then succeeds once removed
+    try (var fx = new LedgerFixture()) {
+      prepareOnlineSchema(fx);
+      seedCanonicalShopCatalog(fx);
+      seedSellItemPetCatalog(fx);
+      try (var tx = new WriteTxn(fx.observer)) {
+        LedgerSchema.install(fx.observer);
+        tx.commit();
+      }
+      fx.exec("""
+          CREATE TABLE IF NOT EXISTS p8_bank_item (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_id INTEGER NOT NULL,
+            category INTEGER NOT NULL,
+            page INTEGER NOT NULL CHECK(page >= 0 AND page < 6),
+            slot INTEGER NOT NULL CHECK(slot >= 0 AND slot < 48),
+            item_row_id INTEGER NOT NULL,
+            item_id TEXT NOT NULL,
+            stack_count INTEGER NOT NULL CHECK(stack_count > 0),
+            enhance_level INTEGER NOT NULL DEFAULT 0,
+            grade TEXT NOT NULL DEFAULT '',
+            durability REAL NOT NULL DEFAULT 0,
+            option_choice TEXT NOT NULL DEFAULT '',
+            UNIQUE (owner_id, category, page, slot)
+          )
+          """);
+      fx.exec("""
+          INSERT INTO p8_bank_item(owner_id, category, page, slot, item_row_id, item_id, stack_count)
+          VALUES (1, 0, 0, 0, 208, 'Pet_UniqueLimit1', 1)
+          """);
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        Session online = onlineVillageSession(ch, "online-f-bank");
+        byte[] adoptUnique = ints(ItemHash.of("Pet_UniqueLimit1"));
+
+        assertOnlineRejected(
+            fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_ADOPT_PET, adoptUnique);
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(
+            fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id='Pet_UniqueLimit1'") == 0,
+            "personal bank blocked 0xAFE6 must not grant pet");
+        fx.check(fx.value(JOURNAL) == 0, "personal bank blocked 0xAFE6 must not write journal");
+
+        fx.exec("DELETE FROM p8_bank_item WHERE owner_id=1 AND category=0 AND item_id='Pet_UniqueLimit1'");
+        drainPackets(ch);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx,
+                online,
+                LedgerFixture.signed(P12InventoryTransformService.OP_SHOP_ADOPT_PET, adoptUnique)),
+            "0xAFE6 pet adoption succeeds once personal bank is cleared");
+        drainPackets(ch);
+        fx.wallet(1, 999_100L, 10_000L);
+        fx.check(
+            fx.value("SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Pet_UniqueLimit1'") == 1,
+            "0xAFE6 grants pet after personal bank cleared");
+        fx.check(fx.value(JOURNAL + " WHERE reason_opcode=0xAFE6") == 4,
+            "0xAFE6 writes 4 balanced journal rows after personal bank cleared");
+        fx.audit();
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
+      }
       total += fx.checks();
     }
     return total;
