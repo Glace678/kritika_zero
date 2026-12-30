@@ -6,6 +6,7 @@
 package org.jfzr.feature;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -16,6 +17,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -27,7 +29,9 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase9Wire;
 import org.jfzr.session.Session;
@@ -1037,6 +1041,191 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "unblocking restores normal mentor apply and accept");
   }
 
+  private static Packet dispatchMentorRoute(
+      Database db, Session session, int c2sOpcode, int expectedS2cOpcode, byte[] reqBody) {
+    List<Packet> emitted = new ArrayList<>();
+    boolean handled = P12WaveRouter.dispatch(db, session, new Packet(c2sOpcode, reqBody), emitted::add);
+    check(handled && emitted.size() == 1, "P12WaveRouter handled 0x" + Integer.toHexString(c2sOpcode));
+    Packet reply = emitted.getFirst();
+    check(
+        reply.opcode() == expectedS2cOpcode,
+        "expected S2C " + expectedS2cOpcode + " got " + reply.opcode());
+    return reply;
+  }
+
+  private static String readWireWstring(PacketReader reader) {
+    int units = reader.u16();
+    check(units >= 1 && units * 2 <= reader.remaining(), "valid wstring units=" + units);
+    byte[] raw = reader.bytes(units * 2);
+    check(raw[raw.length - 1] == 0 && raw[raw.length - 2] == 0, "null-terminated wstring");
+    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+  }
+
+  private static void verifyEnrollmentWireList(
+      byte[] body,
+      int expectedArrayTag,
+      int expectedCount,
+      int expectedPage,
+      int expectedPageSize,
+      int expectedTotalPages,
+      String firstClassType,
+      String firstCharName,
+      String firstTitle,
+      String firstMessage,
+      int firstLevel) {
+    PacketReader reader = new PacketReader(body);
+    check(reader.u32() == 0L, "Result == 0");
+    check(reader.u16() == expectedArrayTag && reader.u16() == 14652, "array tag/type matches");
+    long count = reader.u32();
+    check(count == expectedCount, "array count expected=" + expectedCount + " actual=" + count);
+    for (int i = 0; i < count; i++) {
+      check(
+          reader.u16() == P12BinaryWireCodec.itemTag16(i) && reader.u16() == 9249,
+          "item header tag/type=9249 at " + i);
+      long oidRegist = reader.u64();
+      long oidPlayer = reader.u64();
+      String classType = readWireWstring(reader);
+      String charName = readWireWstring(reader);
+      String title = readWireWstring(reader);
+      String message = readWireWstring(reader);
+      long level = reader.u32();
+      int timeType = reader.u16();
+      long villageDps = reader.u64();
+      int isOverCome = reader.u8();
+      check(reader.u16() == 60949 && reader.u16() == 30425, "ExpiredTime date_time header");
+      long expiredTime = reader.u64();
+      check(oidPlayer > 0 && timeType >= 0 && villageDps >= 0 && isOverCome <= 1 && expiredTime >= 0,
+          "valid enrollment scalar bounds at " + i);
+      if (i == 0) {
+        check(oidRegist >= 0, "first oidRegist valid");
+        check(firstClassType.equals(classType), "first ClassType=" + classType);
+        check(firstCharName.equals(charName), "first CharacterName=" + charName);
+        check(firstTitle.equals(title), "first Title=" + title);
+        check(firstMessage.equals(message), "first Message=" + message);
+        check(level == firstLevel, "first Level=" + level);
+      }
+    }
+    check(reader.u16() == expectedPage, "Page matches");
+    check(reader.u16() == expectedPageSize, "PageSize matches");
+    check(reader.u32() == expectedTotalPages, "TotalPageCount matches");
+    check(reader.remaining() == 0, "no unread trailing bytes");
+  }
+
+  private static void verifyBoardWireList(
+      byte[] body,
+      int expectedCount,
+      int expectedPage,
+      int expectedPageSize,
+      int expectedTotalPages,
+      String firstAuthorName,
+      String firstTitle,
+      String firstMessage) {
+    PacketReader reader = new PacketReader(body);
+    check(reader.u32() == 0L, "Board Result == 0");
+    check(reader.u16() == 34631 && reader.u16() == 14652, "BoardList tag=34631 type=14652");
+    long count = reader.u32();
+    check(count == expectedCount, "BoardList count expected=" + expectedCount + " actual=" + count);
+    for (int i = 0; i < count; i++) {
+      check(
+          reader.u16() == P12BinaryWireCodec.itemTag16(i)
+              && reader.u16() == MentorReadModel.MENTOR_BOARD_ENTRY_TYPE16,
+          "board item header at " + i);
+      long postId = reader.u64();
+      long authorId = reader.u64();
+      String authorName = readWireWstring(reader);
+      String title = readWireWstring(reader);
+      String message = readWireWstring(reader);
+      check(
+          reader.u16() == MentorReadModel.BOARD_CREATED_TIME_TAG16 && reader.u16() == 30425,
+          "board createdAt date_time header");
+      long createdAt = reader.u64();
+      check(postId > 0 && authorId > 0 && createdAt > 0, "board post ids/time valid");
+      if (i == 0) {
+        check(firstAuthorName.equals(authorName), "first board CharacterName=" + authorName);
+        check(firstTitle.equals(title), "first board Title=" + title);
+        check(firstMessage.equals(message), "first board Message=" + message);
+      }
+    }
+    check(reader.u16() == expectedPage, "Board Page matches");
+    check(reader.u16() == expectedPageSize, "Board PageSize matches");
+    check(reader.u32() == expectedTotalPages, "Board TotalPageCount matches");
+    check(reader.remaining() == 0, "Board no unread trailing bytes");
+  }
+
+  private static void testMentorListWirePayloads(Path dir) throws Exception {
+    Path wireDbPath = dir.resolve("mentor-wire.db");
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database wireDb = new Database(wireDbPath.toString(), SoloBalance.from(props))) {
+      try {
+        seedCharacters(wireDb);
+        P12WaveStateDao dao = new P12WaveStateDao(wireDb);
+        Session mentorSession = new Session("wire-mentor", null, null);
+        mentorSession.characterId(1);
+        mentorSession.accountId(1L);
+        mentorSession.account("mentor1");
+
+        byte[] page1Req = new PacketWriter().u16(1).u16(10).toByteArray();
+        byte[] page99Req = new PacketWriter().u16(99).u16(10).toByteArray();
+
+        // 1. 空表场景：三张列表均返回 Result=0、0 元素数组且无残余字节
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page1Req).body(),
+            61792, 0, 1, 10, 1, "", "", "", "", 0);
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page1Req).body(),
+            16407, 0, 1, 10, 1, "", "", "", "", 0);
+        verifyBoardWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xBF3E, 42985, page1Req).body(),
+            0, 1, 10, 1, "", "", "");
+
+        // 2. 插入 2 条活跃师傅登记、2 条拜师申请、2 条公告主帖及 1 条回复
+        long reg1 = P12FriendMentorService.registerMentor(dao, 1, "MentorOne", 1, "T1", "Msg1");
+        long reg2 = P12FriendMentorService.registerMentor(dao, 8, "MentorTwo", 2, "T2", "Msg2");
+        P12FriendMentorService.applyMentor(dao, reg1, 1, 2);
+        P12FriendMentorService.applyMentor(dao, reg1, 1, 3);
+        long post1 = P12FriendMentorService.postBoard(dao, 1, 0, "BoardT1", "BoardBody1");
+        P12FriendMentorService.postBoard(dao, 2, post1, "", "ReplyShouldBeExcluded");
+        P12FriendMentorService.postBoard(dao, 8, 0, "BoardT2", "BoardBody2");
+        check(reg1 > 0 && reg2 > reg1, "seeded 2 active mentor registrations");
+
+        // 3. 无 ClassInfo 表时安全降级为 ClassType=""，且首条字段与 DB 真实值一致
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page1Req).body(),
+            61792, 2, 1, 10, 1, "", "MentorTwo", "T2", "Msg2", 70);
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page1Req).body(),
+            16407, 2, 1, 10, 1, "", "PupilTwo", "T1", "Msg1", 25);
+        verifyBoardWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xBF3E, 42985, page1Req).body(),
+            2, 1, 10, 1, "MentorTwo", "BoardT2", "BoardBody2");
+
+        // 4. 存在 ClassInfo 表时正确联表解析 ClassType
+        exec(wireDb, "CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT)");
+        exec(wireDb, "INSERT INTO ClassInfo(Id, ClassType) VALUES('WARRIOR','1'),('ROGUE','2')");
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page1Req).body(),
+            61792, 2, 1, 10, 1, "WARRIOR", "MentorTwo", "T2", "Msg2", 70);
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page1Req).body(),
+            16407, 2, 1, 10, 1, "ROGUE", "PupilTwo", "T1", "Msg1", 25);
+
+        // 5. 越界页（page=99）均返回 Result=0、0 元素数组且无残余字节
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page99Req).body(),
+            61792, 0, 99, 10, 1, "", "", "", "", 0);
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page99Req).body(),
+            16407, 0, 99, 10, 1, "", "", "", "", 0);
+        verifyBoardWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xBF3E, 42985, page99Req).body(),
+            0, 99, 10, 1, "", "", "");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(wireDb);
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("loop-g15-reg-");
     Properties props = new Properties();
@@ -1045,6 +1234,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       seedCharacters(db);
       testMentorGraduationAndReadModel(db);
       testMentorAccountBlocklistFlow(db);
+      testMentorListWirePayloads(dir);
       testSoloRaidAndActivityRank(db);
       testOfflineAndPhase9Wiring(dir, db);
     }
