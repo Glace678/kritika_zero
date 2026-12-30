@@ -90,12 +90,35 @@ final class GuildMembership {
     }
   }
 
+  static void pruneOrphanRows(Connection connection, long guildId) throws SQLException {
+    if (guildId <= 0L) {
+      return;
+    }
+    String[] statements = {
+      "DELETE FROM guild_member WHERE guild_id=? AND character_id NOT IN (SELECT id FROM game_character)",
+      "DELETE FROM guild_application WHERE guild_id=? AND character_id NOT IN (SELECT id FROM game_character)",
+      "DELETE FROM guild_invitation WHERE guild_id=? AND (character_id NOT IN (SELECT id FROM game_character)"
+          + " OR inviter_id NOT IN (SELECT id FROM game_character))"
+    };
+    for (String sql : statements) {
+      try (PreparedStatement delete = connection.prepareStatement(sql)) {
+        delete.setLong(1, guildId);
+        delete.executeUpdate();
+      }
+    }
+  }
+
   static GuildDao.Transition reconcile(GuildDao owner, long role) {
     return owner.transaction(connection -> {
       GuildDao.Guild before = GuildDirectory.current(connection, role);
+      if (before != null && !before.novice()) {
+        pruneOrphanRows(connection, before.oid());
+        GuildGovernance.healMasterIfMissing(connection, before);
+      }
       Integer level = roleLevel(connection, role);
       if (level == null) {
-        return new GuildDao.Transition(before, before, false);
+        GuildDao.Guild after = GuildDirectory.current(connection, role);
+        return new GuildDao.Transition(before, after, !Objects.equals(before, after));
       }
       int leaveLevel = GuildDirectory.number(connection, "novice_leave_level");
       int joinLevel = GuildDirectory.number(connection, "novice_join_level");
@@ -175,7 +198,11 @@ final class GuildMembership {
       if (cleanPromotion == null) {
         return new GuildDao.Change(11, null, role, false);
       }
-      if (GuildDirectory.find(connection, 0L, name) != null) {
+      GuildDao.Guild existing = GuildDirectory.find(connection, 0L, name);
+      if (existing != null && !existing.novice()) {
+        existing = GuildGovernance.healMasterIfMissing(connection, existing);
+      }
+      if (existing != null) {
         return new GuildDao.Change(4, null, role, false);
       }
       CreationFunds funds = creationFunds(connection, role);
@@ -269,6 +296,11 @@ final class GuildMembership {
           if (!applyKey.isBlank() && !currentGuild.id().equals(applyKey)) {
             return new GuildDao.Change(1, currentGuild, applyId, false);
           }
+          pruneOrphanRows(connection, currentGuild.oid());
+          currentGuild = GuildGovernance.healMasterIfMissing(connection, currentGuild);
+          if (currentGuild == null) {
+            return new GuildDao.Change(1, null, applyId, false);
+          }
           if (GuildDirectory.current(connection, applyId) != null) {
             return new GuildDao.Change(3, currentGuild, applyId, false);
           }
@@ -332,18 +364,15 @@ final class GuildMembership {
   }
 
   static int count(Connection connection, String countKey, long countId) throws Exception {
-    int currentNumber;
-    try (PreparedStatement statement =
-        connection.prepareStatement("SELECT count(*) FROM " + countKey + " WHERE guild_id=?")) {
+    String sql = "SELECT count(*) FROM " + countKey + " t JOIN game_character ch ON ch.id=t.character_id"
+        + " WHERE t.guild_id=? AND " + GuildDao.alivePredicate(connection, "ch");
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setLong(1, countId);
-
       try (ResultSet rows = statement.executeQuery()) {
         rows.next();
-        currentNumber = rows.getInt(1);
+        return rows.getInt(1);
       }
     }
-
-    return currentNumber;
   }
 
   static String grade(Connection connection, long gradeId, long inputGradeId) throws Exception {
@@ -370,6 +399,11 @@ final class GuildMembership {
           if (!(currentGuild != null && !currentGuild.novice())) {
             return new GuildDao.Change(1, currentGuild, 0L, false);
           }
+          pruneOrphanRows(connection, currentGuild.oid());
+          currentGuild = GuildGovernance.healMasterIfMissing(connection, currentGuild);
+          if (currentGuild == null) {
+            return new GuildDao.Change(1, null, 0L, false);
+          }
 
           if (!List.of("MASTER", "MANAGER")
               .contains(grade(connection, approveId, currentGuild.oid()))) {
@@ -379,7 +413,11 @@ final class GuildMembership {
 
           try (PreparedStatement findGuildApplication =
               connection.prepareStatement(
-                  "SELECT a.character_id FROM guild_application a LEFT JOIN character_protocol_identity ri ON ri.character_id=a.character_id WHERE a.guild_id=? AND COALESCE(ri.player_serial,a.character_id)=?")) {
+                  "SELECT a.character_id FROM guild_application a"
+                      + " JOIN game_character ch ON ch.id=a.character_id"
+                      + " LEFT JOIN character_protocol_identity ri ON ri.character_id=a.character_id"
+                      + " WHERE a.guild_id=? AND COALESCE(ri.player_serial,a.character_id)=? AND "
+                      + GuildDao.alivePredicate(connection, "ch"))) {
             findGuildApplication.setLong(1, currentGuild.oid());
             findGuildApplication.setLong(2, inputApproveId);
 
