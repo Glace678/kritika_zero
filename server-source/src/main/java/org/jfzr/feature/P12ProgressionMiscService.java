@@ -6,18 +6,21 @@
 
 package org.jfzr.feature;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
-import org.jfzr.protocol.PacketReader;
-import org.jfzr.protocol.RoleProtocolDefaults;
 import org.jfzr.progression.social.AbilityLedger;
 import org.jfzr.social.community.CommunityIdentity;
 import org.jfzr.social.community.SocialBody;
-import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.session.Session;
 import org.jfzr.pvp.arena.autobattle.AutoBattleRooms;
 
@@ -83,10 +86,34 @@ public final class P12ProgressionMiscService {
   public static final int S2C_CUSTOMIZING_CHANGE = 0x66AA;
   public static final int S2C_SUBMISSION_COMPLETE = 0x85F5;
 
+  public static final String STATE_SKILL_TAB_INDEX = "skill_tab_index";
+  public static final String STATE_EXTEND_SKILL_TAB = "extend_skill_tab";
+  private static final String ENTITLEMENT_EXTEND_SKILL_TAB_PREFIX = "extend_skill_tab:%";
+
+  /** 角色技能方案页的只读状态快照，供跨边界登录投影无副作用回读。 */
+  public record SkillTabState(int selectedTabIndex, boolean extendSkillTab) {}
+
   private static final ConcurrentHashMap<Integer, String> AUTOBATTLE_STATE =
       new ConcurrentHashMap<>();
 
   private P12ProgressionMiscService() {}
+
+  /**
+   * 无副作用只读查询角色当前技能页与扩展页解锁状态。
+   * 未解锁或历史脏值不在 {0, 1} 内时一律安全钳制返回 selectedTabIndex = 0。
+   */
+  public static SkillTabState loadSkillTabState(Connection conn, int characterId)
+      throws SQLException {
+    if (conn == null || characterId <= 0 || !TradeModels.tableExists(conn, "p12_progression_state")) {
+      return new SkillTabState(0, false);
+    }
+    boolean extendUnlocked = hasExtendSkillTab(conn, characterId, System.currentTimeMillis());
+    if (!extendUnlocked) {
+      return new SkillTabState(0, false);
+    }
+    int selected = querySkillTabIndex(conn, characterId);
+    return new SkillTabState(selected == 1 ? 1 : 0, true);
+  }
 
   public static String currentAutoBattleState(int characterId) {
     return AUTOBATTLE_STATE.getOrDefault(characterId, "IDLE");
@@ -204,15 +231,125 @@ public final class P12ProgressionMiscService {
       return;
     }
     if (opcode == OP_CHANGE_SKILL_TAB) {
-      SocialBody body = new SocialBody(packet);
-      int tabIndex = body.u16();
-      body.done();
-      SocialBody.require(characterId > 0 && RoleProtocolDefaults.skillSetKeys().contains(tabIndex),
-          "unknown skill tab");
-      stateDao.upsertProgressionState(characterId, "skill_tab_index", "TAB", tabIndex);
+      changeSkillTab(stateDao, characterId, clientSession, packet);
       return;
     }
     handleActorInteractiveAndAutoHunt(stateDao, characterId, clientSession, opcode, packet, overrides);
+  }
+
+  private static void changeSkillTab(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet) {
+    SocialBody body = new SocialBody(packet);
+    int tabIndex = body.u16();
+    body.done();
+    SocialBody.require(
+        characterId > 0
+            && clientSession != null
+            && characterId == clientSession.characterId()
+            && clientSession.accountId() > 0,
+        "unbound skill tab session");
+    SocialBody.require(tabIndex == 0 || tabIndex == 1, "unsupported skill tab");
+    long ownerAccountId = clientSession.accountId();
+    stateDao.runAtomic(
+        true,
+        connection -> {
+          verifyCharacterOwner(connection, characterId, ownerAccountId);
+          long nowMillis = System.currentTimeMillis();
+          if (tabIndex == 1) {
+            SocialBody.require(
+                hasExtendSkillTab(connection, characterId, nowMillis),
+                "extend skill tab not unlocked");
+          }
+          upsertSkillTabIndex(connection, characterId, tabIndex, nowMillis);
+          return null;
+        });
+  }
+
+  private static void verifyCharacterOwner(Connection connection, int characterId, long accountId)
+      throws SQLException {
+    String available = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_character'";
+    try (PreparedStatement statement = connection.prepareStatement(available);
+        ResultSet rows = statement.executeQuery()) {
+      SocialBody.require(rows.next(), "missing character directory");
+    }
+    String ownerSql = "SELECT 1 FROM game_character WHERE id=? AND account_id=?";
+    try (PreparedStatement statement = connection.prepareStatement(ownerSql)) {
+      statement.setInt(1, characterId);
+      statement.setLong(2, accountId);
+      try (ResultSet rows = statement.executeQuery()) {
+        SocialBody.require(rows.next(), "character not owned by session");
+      }
+    }
+  }
+
+  private static boolean hasExtendSkillTab(
+      Connection connection, int characterId, long nowMillis) throws SQLException {
+    String stateSql =
+        "SELECT 1 FROM p12_progression_state "
+            + "WHERE character_id = ? AND state_key = ? "
+            + "AND typeof(level_value) = 'integer' AND level_value > 0 LIMIT 1";
+    try (PreparedStatement statement = connection.prepareStatement(stateSql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, STATE_EXTEND_SKILL_TAB);
+      try (ResultSet rows = statement.executeQuery()) {
+        if (rows.next()) {
+          return true;
+        }
+      }
+    }
+    return hasExtendSkillTabEntitlement(connection, characterId, nowMillis);
+  }
+
+  private static boolean hasExtendSkillTabEntitlement(
+      Connection connection, int characterId, long nowMillis) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_cashshop_entitlement")) {
+      return false;
+    }
+    String entitlementSql =
+        "SELECT 1 FROM p12_cashshop_entitlement "
+            + "WHERE character_id = ? AND (product_key = ? OR product_key LIKE ?) "
+            + "AND quantity > 0 AND (expires_at = 0 OR expires_at > ?) LIMIT 1";
+    try (PreparedStatement statement = connection.prepareStatement(entitlementSql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, STATE_EXTEND_SKILL_TAB);
+      statement.setString(3, ENTITLEMENT_EXTEND_SKILL_TAB_PREFIX);
+      statement.setLong(4, nowMillis);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static int querySkillTabIndex(Connection connection, int characterId) throws SQLException {
+    String sql =
+        "SELECT level_value FROM p12_progression_state "
+            + "WHERE character_id = ? AND state_key = ? "
+            + "AND typeof(level_value) = 'integer' LIMIT 1";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, STATE_SKILL_TAB_INDEX);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static void upsertSkillTabIndex(
+      Connection connection, int characterId, int tabIndex, long nowMillis) throws SQLException {
+    String upsertSql =
+        "INSERT INTO p12_progression_state "
+            + "(character_id, state_key, state_value, level_value, updated_at) "
+            + "VALUES (?, ?, 'TAB', ?, ?) "
+            + "ON CONFLICT(character_id, state_key) DO UPDATE SET "
+            + "state_value = excluded.state_value, level_value = excluded.level_value, "
+            + "updated_at = excluded.updated_at";
+    try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, STATE_SKILL_TAB_INDEX);
+      statement.setInt(3, tabIndex);
+      statement.setLong(4, nowMillis);
+      statement.executeUpdate();
+    }
   }
 
   private static void handleActorInteractiveAndAutoHunt(
