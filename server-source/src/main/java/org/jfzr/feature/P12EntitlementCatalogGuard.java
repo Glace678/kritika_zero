@@ -25,7 +25,8 @@ import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12EntitlementTransactions.EntitlementOffer;
 
 final class P12EntitlementCatalogGuard {
-  private static final int DEFAULT_INTRUSION_RENEW_LIMIT = 10;
+  static final long INTRUSION_RENEW_BASE_OID = 104100801L;
+  static final int DEFAULT_INTRUSION_RENEW_LIMIT = 10;
 
   private P12EntitlementCatalogGuard() {}
 
@@ -48,6 +49,15 @@ final class P12EntitlementCatalogGuard {
 
   static CatalogOffer lookupEntitlementOffer(
       Connection connection, int opcode, long oidProduct) throws SQLException {
+    return lookupEntitlementOffer(connection, opcode, oidProduct, 1);
+  }
+
+  static CatalogOffer lookupEntitlementOffer(
+      Connection connection, int opcode, long oidProduct, int nextRound) throws SQLException {
+    if (opcode == OP_CASHSHOP_RENEW_INTRUSION
+        && TradeModels.tableExists(connection, "direct_purchase_product")) {
+      return lookupIntrusionRenewOffer(connection, nextRound);
+    }
     Set<String> cols = loadColumns(connection, "cash_product");
     boolean byOid =
         oidProduct > 0L
@@ -66,6 +76,69 @@ final class P12EntitlementCatalogGuard {
         return parseAndFilterOffer(rows, opcode, cols);
       }
     }
+  }
+
+  private static CatalogOffer lookupIntrusionRenewOffer(Connection connection, int nextRound)
+      throws SQLException {
+    if (nextRound < 1 || nextRound > DEFAULT_INTRUSION_RENEW_LIMIT) {
+      return null;
+    }
+    long targetOid = INTRUSION_RENEW_BASE_OID + (nextRound - 1L);
+    Set<String> cols = loadColumns(connection, "direct_purchase_product");
+    String enabledClause = cols.contains("enabled") ? " AND enabled = 1" : "";
+    String sql =
+        "SELECT price, COALESCE(discount_price, 0), is_cash_usable, "
+            + colOrDefault(cols, "usable_class", "0") + ", "
+            + colOrDefault(cols, "is_buyable_vip", "0") + ", "
+            + colOrDefault(cols, "limit_week", "''") + ", "
+            + colOrDefault(cols, "limit_time", "''") + ", "
+            + colOrDefault(cols, "account_max_quantity", "0") + ", "
+            + colOrDefault(cols, "purchase_interval", "0")
+            + " FROM direct_purchase_product WHERE oid_product = ?"
+            + enabledClause
+            + " LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, targetOid);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        return parseIntrusionRenewOffer(rows, targetOid, nextRound);
+      }
+    }
+  }
+
+  private static CatalogOffer parseIntrusionRenewOffer(
+      ResultSet rows, long targetOid, int nextRound) throws SQLException {
+    long basePrice = rows.getLong(1);
+    long discount = rows.getLong(2);
+    boolean cashUsable = rows.getInt(3) == 1;
+    if (!cashUsable || basePrice < 0L || discount < 0L) {
+      return null;
+    }
+    long effective = discount > 0L && discount <= basePrice ? discount : basePrice;
+    if (nextRound == 1) {
+      if (targetOid != INTRUSION_RENEW_BASE_OID || basePrice != 0L || discount != 0L) {
+        return null;
+      }
+    } else if (effective <= 0L) {
+      return null;
+    }
+    EntitlementOffer base = new EntitlementOffer("direct_purchase_" + targetOid, effective, true);
+    return new CatalogOffer(
+        base,
+        "DIRECT_PURCHASE",
+        rows.getInt(4),
+        rows.getInt(5),
+        "",
+        "",
+        rows.getString(6),
+        rows.getString(7),
+        0,
+        rows.getInt(8),
+        rows.getInt(9),
+        false,
+        false);
   }
 
   static BuyerIdentity resolveBuyer(Connection connection, int characterId) throws SQLException {
@@ -226,9 +299,6 @@ final class P12EntitlementCatalogGuard {
       CatalogOffer offer)
       throws SQLException {
     int charLimit = offer.purchaseLimit();
-    if (charLimit <= 0 && opcode == OP_CASHSHOP_RENEW_INTRUSION) {
-      charLimit = DEFAULT_INTRUSION_RENEW_LIMIT;
-    }
     boolean hasLog = TradeModels.tableExists(connection, "cash_purchase_log");
     if (charLimit > 0) {
       int bought =

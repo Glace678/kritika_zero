@@ -5,8 +5,13 @@
 
 package org.jfzr.feature;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import static org.jfzr.feature.P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT;
@@ -47,6 +52,11 @@ final class P12CashShop {
       new P12EntitlementTransactions.QuotaRule("period_package", 0, true);
   private static final P12EntitlementTransactions.QuotaRule VIP_BOOST_QUOTA =
       new P12EntitlementTransactions.QuotaRule("vip_boost", 0, false);
+  private static final P12EntitlementTransactions.QuotaRule INTRUSION_RENEW_QUOTA =
+      new P12EntitlementTransactions.QuotaRule("intrusion_shop_renew", 10, false, true);
+  private static final String INTRUSION_ITEMS_PREF_KEY = "intrusion_shop_items";
+  private static final int INTRUSION_CANDIDATE_POOL_LIMIT = 64;
+  private static final int INTRUSION_SHELF_SIZE = 6;
 
   static P12EntitlementTransactions.QuotaRule quotaRuleForOpcode(int opcode) {
     return switch (opcode) {
@@ -58,6 +68,7 @@ final class P12CashShop {
       case OP_CASHSHOP_EXPAND_SOUL -> SOUL_SLOT_QUOTA;
       case OP_CASHSHOP_PERIOD_PKG -> PERIOD_PKG_QUOTA;
       case OP_CASHSHOP_VIP_BOOST -> VIP_BOOST_QUOTA;
+      case OP_CASHSHOP_RENEW_INTRUSION -> INTRUSION_RENEW_QUOTA;
       default -> null;
     };
   }
@@ -92,21 +103,7 @@ final class P12CashShop {
       return;
     }
     if (opcode == OP_CASHSHOP_RENEW_INTRUSION) {
-      P12EntitlementTransactions.EntitlementPurchase purchased =
-          P12EntitlementTransactions.purchaseEntitlementAtomic(
-              stateDao,
-              characterId,
-              OP_CASHSHOP_RENEW_INTRUSION,
-              0L,
-              "entitlement_2184",
-              0L,
-              "intrusion_shop_renew",
-              1);
-      if (purchased == null) {
-        overrides.put("Result", 1);
-        return;
-      }
-      overrides.put("RenewalCount", purchased.progressedValue());
+      handleRenewIntrusion(stateDao, characterId, overrides);
       return;
     }
     if (opcode == OP_CASHSHOP_HOT_LIST || opcode == OP_CASHSHOP_MAIN_HOT_LIST) {
@@ -349,5 +346,56 @@ final class P12CashShop {
             : Math.max(delta, purchased.progressedValue());
     overrides.put(replyField, (long) finalVal);
     return true;
+  }
+
+  private static void handleRenewIntrusion(
+      P12WaveStateDao stateDao, int characterId, Map<String, Object> overrides) {
+    P12EntitlementTransactions.EntitlementPurchase purchased =
+        P12EntitlementTransactions.purchaseEntitlementAtomic(
+            stateDao,
+            characterId,
+            OP_CASHSHOP_RENEW_INTRUSION,
+            0L,
+            "entitlement_2184",
+            0L,
+            "intrusion_shop_renew",
+            1,
+            null,
+            INTRUSION_RENEW_QUOTA,
+            connection -> {
+              List<Long> candidates =
+                  CashCatalogQueries.onShelfCandidateOids(
+                      connection, INTRUSION_CANDIDATE_POOL_LIMIT);
+              if (candidates.isEmpty()) {
+                throw new BusinessRejectionException("No on-shelf intrusion shop candidates");
+              }
+              int round =
+                  P12EntitlementTransactions.readQuotaUsedInTx(
+                      connection, characterId, INTRUSION_RENEW_QUOTA.quotaKey());
+              String snapshot = buildIntrusionShelfSnapshot(round, candidates);
+              P12EntitlementTransactions.upsertPreferenceInTx(
+                  connection, characterId, INTRUSION_ITEMS_PREF_KEY, snapshot);
+              return null;
+            });
+    if (purchased == null) {
+      overrides.put("Result", 1);
+      return;
+    }
+    overrides.put("Result", 0);
+    overrides.put("RenewalCount", purchased.progressedValue());
+  }
+
+  private static String buildIntrusionShelfSnapshot(int round, List<Long> candidates) {
+    List<Long> pool = new ArrayList<>(candidates);
+    Collections.shuffle(pool, ThreadLocalRandom.current());
+    int count = Math.min(INTRUSION_SHELF_SIZE, pool.size());
+    StringBuilder out = new StringBuilder("round=").append(round).append(";oids=");
+    for (int i = 0; i < count; i++) {
+      if (i > 0) {
+        out.append(',');
+      }
+      out.append(pool.get(i));
+    }
+    return out.toString();
   }
 }

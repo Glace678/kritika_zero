@@ -10,8 +10,10 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12EconomyService;
@@ -50,6 +52,17 @@ public final class LoopG11CashShopClosureRegression {
       }
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static String queryString(Database db, String sql, Object... args) throws Exception {
+    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
       }
     }
   }
@@ -286,6 +299,149 @@ public final class LoopG11CashShopClosureRegression {
         "rejected VIP boost leaves entitlement expires_at untouched");
   }
 
+  private static void seedIntrusionCatalog(Database db) throws Exception {
+    exec(db, "CREATE TABLE direct_purchase_product(oid_product INTEGER PRIMARY KEY,"
+        + " product_id TEXT NOT NULL, product_name TEXT NOT NULL, price INTEGER NOT NULL,"
+        + " discount_price INTEGER NOT NULL DEFAULT 0, is_cash_usable INTEGER NOT NULL DEFAULT 1,"
+        + " usable_class INTEGER NOT NULL DEFAULT 0, is_buyable_vip INTEGER NOT NULL DEFAULT 0,"
+        + " limit_week TEXT NOT NULL DEFAULT '', limit_time TEXT NOT NULL DEFAULT '',"
+        + " account_max_quantity INTEGER NOT NULL DEFAULT 0, purchase_interval INTEGER NOT NULL DEFAULT 0,"
+        + " enabled INTEGER NOT NULL DEFAULT 1)");
+    int[] tiers = {0, 100, 200, 200, 300, 300, 400, 400, 500, 500};
+    for (int i = 0; i < tiers.length; i++) {
+      long oid = 104100801L + i;
+      int price = tiers[i];
+      exec(db, "INSERT INTO direct_purchase_product(oid_product,product_id,product_name,price,"
+          + "discount_price,is_cash_usable,enabled) VALUES("
+          + oid + ",'#direct#','刷新列表（第" + (i + 1) + "次）'," + price + "," + price + ",1,1)");
+    }
+    exec(db, "INSERT INTO account VALUES(3,'Charlie',10000,0),(4,'Dana',50,0)");
+    exec(db, "INSERT INTO game_character VALUES"
+        + "(103,3,'Charlie',1,10000,500,NULL,'now'),"
+        + "(104,4,'Dana',1,10000,500,NULL,'now')");
+    exec(db, "INSERT INTO cash_product(product_id,oid_product,price_point,on_shelf,is_cash_usable)"
+        + " VALUES('mystery_item_1',20001,150,1,1),('mystery_item_2',20002,250,1,1),"
+        + "('mystery_item_3',20003,350,1,1),('mystery_item_4',20004,450,1,1),"
+        + "('mystery_item_5',20005,550,1,1),('mystery_item_6',20006,650,1,1),"
+        + "('mystery_item_7',20007,750,1,1),('mystery_item_off',20099,999,0,1)");
+  }
+
+  private static void verifySnapshotValid(String snapshot, int expectedRound, Set<Long> legalOids) {
+    check(snapshot != null && snapshot.startsWith("round=" + expectedRound + ";oids="),
+        "intrusion_shop_items snapshot prefix matches round=" + expectedRound);
+    String oidsPart = snapshot.substring(("round=" + expectedRound + ";oids=").length());
+    check(!oidsPart.isBlank(), "intrusion_shop_items oids list is non-empty");
+    String[] parts = oidsPart.split(",");
+    Set<Long> seen = new HashSet<>();
+    for (String part : parts) {
+      long oid = Long.parseLong(part);
+      check(legalOids.contains(oid), "intrusion_shop_items oid " + oid + " is on-shelf legal");
+      check(seen.add(oid), "intrusion_shop_items oid " + oid + " is unique");
+    }
+    check(seen.size() == 6, "intrusion_shop_items contains 6 shelf items");
+  }
+
+  private static void verifyIntrusionShopRenewClosure(Database db, P12WaveStateDao dao)
+      throws Exception {
+    seedIntrusionCatalog(db);
+    Set<Long> legalOids = Set.of(20001L, 20002L, 20003L, 20004L, 20005L, 20006L, 20007L);
+    Session charlie = makeSession(103, 3L, "Charlie");
+    int[] tiers = {0, 100, 200, 200, 300, 300, 400, 400, 500, 500};
+    long cashStart = queryLong(db, "SELECT cash_point FROM account WHERE id=3");
+    long expectedCash = cashStart;
+    String prevSnapshot = null;
+
+    for (int round = 1; round <= 10; round++) {
+      Map<String, Object> reply =
+          dispatch(db, charlie, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]);
+      check(((Number) reply.get("Result")).intValue() == 0,
+          "0x2184 round #" + round + " succeeds");
+      check(((Number) reply.get("RenewalCount")).intValue() == round,
+          "0x2184 round #" + round + " RenewalCount=" + round);
+      expectedCash -= tiers[round - 1];
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == expectedCash,
+          "0x2184 round #" + round + " deducted tier=" + tiers[round - 1]);
+      String snapshot = queryString(db,
+          "SELECT pref_value FROM p12_player_preferences"
+              + " WHERE character_id=103 AND pref_key='intrusion_shop_items'");
+      verifySnapshotValid(snapshot, round, legalOids);
+      check(!snapshot.equals(prevSnapshot), "0x2184 round #" + round + " updated snapshot");
+      prevSnapshot = snapshot;
+    }
+    check(cashStart - expectedCash == 2900L, "0x2184 rounds 1..10 total charge is 2900 cash");
+    check(P12EconomyService.loadCashShopQuotaUsed(dao, 103, "intrusion_shop_renew") == 10,
+        "intrusion_shop_renew quota used_count persisted as 10");
+
+    // 11th renew rejected fail-closed; snapshot and balance stay intact
+    Map<String, Object> eleventh =
+        dispatch(db, charlie, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]);
+    check(((Number) eleventh.get("Result")).intValue() == 1,
+        "0x2184 11th renew rejected at daily cap 10");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == expectedCash,
+        "0x2184 11th reject leaves cash untouched");
+    check(prevSnapshot.equals(queryString(db,
+        "SELECT pref_value FROM p12_player_preferences"
+            + " WHERE character_id=103 AND pref_key='intrusion_shop_items'")),
+        "0x2184 11th reject keeps previous intrusion_shop_items snapshot");
+
+    // Insufficient cash on paid 2nd renew keeps round-1 snapshot and balance untouched
+    Session dana = makeSession(104, 4L, "Dana");
+    Map<String, Object> danaFree =
+        dispatch(db, dana, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]);
+    check(((Number) danaFree.get("Result")).intValue() == 0
+            && ((Number) danaFree.get("RenewalCount")).intValue() == 1,
+        "Dana free 1st renew succeeds with 50 cash");
+    String danaSnap1 = queryString(db,
+        "SELECT pref_value FROM p12_player_preferences"
+            + " WHERE character_id=104 AND pref_key='intrusion_shop_items'");
+    verifySnapshotValid(danaSnap1, 1, legalOids);
+    Map<String, Object> danaPoor =
+        dispatch(db, dana, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]);
+    check(((Number) danaPoor.get("Result")).intValue() == 1,
+        "Dana 2nd renew rejected when cash 50 < 100");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=4") == 50L,
+        "Dana cash stays 50 after rejected 2nd renew");
+    check(danaSnap1.equals(queryString(db,
+        "SELECT pref_value FROM p12_player_preferences"
+            + " WHERE character_id=104 AND pref_key='intrusion_shop_items'")),
+        "Dana snapshot stays unchanged after insufficient balance rejection");
+
+    // Missing/disabled official tier config fails closed
+    exec(db, "UPDATE account SET cash_point=500 WHERE id=4");
+    exec(db, "UPDATE direct_purchase_product SET enabled=0 WHERE oid_product=104100802");
+    Map<String, Object> danaDisabled =
+        dispatch(db, dana, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]);
+    check(((Number) danaDisabled.get("Result")).intValue() == 1,
+        "0x2184 fails closed when tier 104100802 is disabled");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=4") == 500L,
+        "disabled tier reject leaves Dana cash untouched");
+    exec(db, "UPDATE direct_purchase_product SET enabled=1 WHERE oid_product=104100802");
+
+    // Cross-day reset restores round 1 free refresh and resumes round 2 at 100 cash
+    long yesterday = System.currentTimeMillis() - 86_400_000L;
+    exec(db, "UPDATE p12_cashshop_quota SET last_purchased_at=" + yesterday
+        + ", expires_at=" + (yesterday + 1_000L)
+        + " WHERE character_id=103 AND quota_key='intrusion_shop_renew'");
+    Map<String, Object> nextDayFree =
+        dispatch(db, charlie, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]);
+    check(((Number) nextDayFree.get("Result")).intValue() == 0
+            && ((Number) nextDayFree.get("RenewalCount")).intValue() == 1,
+        "cross-day reset restores free 1st renew with RenewalCount=1");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == expectedCash,
+        "cross-day 1st renew is free (0 cash deducted)");
+    String resetSnap = queryString(db,
+        "SELECT pref_value FROM p12_player_preferences"
+            + " WHERE character_id=103 AND pref_key='intrusion_shop_items'");
+    verifySnapshotValid(resetSnap, 1, legalOids);
+    Map<String, Object> nextDayPaid =
+        dispatch(db, charlie, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]);
+    check(((Number) nextDayPaid.get("Result")).intValue() == 0
+            && ((Number) nextDayPaid.get("RenewalCount")).intValue() == 2,
+        "cross-day 2nd renew succeeds with RenewalCount=2");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == expectedCash - 100L,
+        "cross-day 2nd renew deducts 100 cash");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-g11-cashshop-closure-");
     Path dbPath = dir.resolve("closure.db");
@@ -296,6 +452,7 @@ public final class LoopG11CashShopClosureRegression {
       verifySoulQuotaClosure(dbPath, db, dao);
       verifyCheckBuyableParity(db);
       verifyVipBoostStacking(db);
+      verifyIntrusionShopRenewClosure(db, dao);
       System.out.printf("{\"loopG11CashShopClosureAssertions\":%d,\"status\":\"PASS\"}%n", assertions);
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);

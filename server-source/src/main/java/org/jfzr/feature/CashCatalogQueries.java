@@ -317,4 +317,34 @@ final class CashCatalogQueries {
       throw new IllegalStateException("Cannot read cash_shop_category", currentFailure);
     }
   }
+
+  static List<Long> onShelfCandidateOids(Connection connection, int limit)
+      throws java.sql.SQLException {
+    int safeLimit = Math.max(1, limit);
+    List<Long> catalogOids = queryOnShelfOids(connection, true, safeLimit);
+    if (!catalogOids.isEmpty()) {
+      return catalogOids;
+    }
+    return queryOnShelfOids(connection, false, safeLimit);
+  }
+
+  private static List<Long> queryOnShelfOids(
+      Connection connection, boolean excludeEntitlements, int limit) throws java.sql.SQLException {
+    String filter = excludeEntitlements ? " AND product_id NOT LIKE 'entitlement_%'" : "";
+    String sql =
+        "SELECT DISTINCT oid_product FROM cash_product"
+            + " WHERE on_shelf = 1 AND oid_product > 0 AND price_point > 0 AND is_cash_usable = 1"
+            + filter
+            + " ORDER BY oid_product LIMIT ?";
+    var oids = new ArrayList<Long>();
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, limit);
+      try (ResultSet rows = statement.executeQuery()) {
+        while (rows.next()) {
+          oids.add(rows.getLong(1));
+        }
+      }
+    }
+    return oids;
+  }
 }
