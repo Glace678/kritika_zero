@@ -51,16 +51,16 @@ public final class PackageUseService {
     int currentTab = currentRequest.tab();
     int currentSlot = currentRequest.slot();
     if (currentTab < 0 || currentSlot == 65535) {
-      List entries =
-          gameContext.features().db().inventory((long) clientSession.characterId()).stream()
+      List<FeatureDb.InvRow> entries =
+          gameContext.features().db().inventory(clientSession.characterId()).stream()
               .filter(invRow -> !invRow.equipped() && invRow.itemId().equals(requestItem(packet)))
               .toList();
       if (entries.size() != 1) {
         throw new IllegalArgumentException("Package source is not unique");
       }
 
-      currentTab = ((FeatureDb.InvRow) entries.getFirst()).tab();
-      currentSlot = ((FeatureDb.InvRow) entries.getFirst()).slot();
+      currentTab = entries.getFirst().tab();
+      currentSlot = entries.getFirst().slot();
     }
     return new PackageSource(currentTab, currentSlot);
   }
@@ -71,38 +71,7 @@ public final class PackageUseService {
     ConsumableUseDao.Outcome outcome;
     try {
       currentRequest = PackageUseCodec.request(packet.body());
-      if (clientSession.characterId() <= 0
-          || currentRequest.cash()
-          || !currentRequest.require().isBlank()) {
-        throw new IllegalArgumentException("Unverified cash/key package request");
-      }
-
-      var source = resolvePackageSource(gameContext, clientSession, packet, currentRequest);
-      int currentTab = source.tab(), currentSlot = source.slot();
-      outcome =
-          new ConsumableUseDao(gameContext.database())
-              .open(
-                  (long) clientSession.characterId(),
-                  currentTab,
-                  currentSlot,
-                  clientSession.villageEntry(),
-                  clientSession.combatPlayerHp() == 0.0,
-                  currentRequest.item(),
-                  currentRequest.count(),
-                  currentRequest.selected());
-      log.info(
-          "[package-use] char={} item={} tab={} slot={} count={} selected={} code={} selectionReason={} detail={}",
-          new Object[] {
-            clientSession.characterId(),
-            currentRequest.item(),
-            currentTab,
-            currentSlot,
-            currentRequest.count(),
-            currentRequest.selected(),
-            outcome.code(),
-            outcome.selectionIssue(),
-            outcome.detail()
-          });
+      outcome = openResolved(gameContext, clientSession, packet, currentRequest);
     } catch (RuntimeException runtimeException) {
       log.warn("[package-use] rejected: {}", runtimeException.getMessage());
       outcome = new ConsumableUseDao.Outcome("INVALID_DATA", "", null, 0, List.of(), "");
@@ -120,23 +89,32 @@ public final class PackageUseService {
         clientSession,
         new Packet(58770, new PacketWriter().u8(outcome.ok() ? 1 : 0).toByteArray()));
     if (!outcome.ok()) {
-      boolean absentPackageSupport = outcome.code().equals("UNSUPPORTED_PACKAGE");
-      String text;
-      if (outcome.code().equals("INVENTORY_FULL")) {
-        text = "\u80cc\u5305\u7a7a\u95f4\u4e0d\u8db3\uff0c\u793c\u5305\u5df2\u4fdd\u7559\u3002";
-      } else {
-        if (absentPackageSupport) {
-          text =
-              "\u8be5\u793c\u5305\u6682\u4e0d\u652f\u6301\uff0c\u7269\u54c1\u5df2\u4fdd\u7559\u3002";
-        } else {
-          text =
-              "\u793c\u5305\u6761\u4ef6\u6216\u9009\u62e9\u4e0d\u5339\u914d\uff0c\u7269"
-                  + "\u54c1\u5df2\u4fdd\u7559\u3002";
-        }
-      }
-
+      String text = switch (outcome.code()) {
+        case "INVENTORY_FULL" -> "\u80cc\u5305\u7a7a\u95f4\u4e0d\u8db3\uff0c\u793c\u5305\u5df2\u4fdd\u7559\u3002";
+        case "UNSUPPORTED_PACKAGE" ->
+            "\u8be5\u793c\u5305\u6682\u4e0d\u652f\u6301\uff0c\u7269\u54c1\u5df2\u4fdd\u7559\u3002";
+        default -> "\u793c\u5305\u6761\u4ef6\u6216\u9009\u62e9\u4e0d\u5339\u914d\uff0c\u7269"
+            + "\u54c1\u5df2\u4fdd\u7559\u3002";
+      };
       gameContext.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(text)));
     }
+  }
+
+  private static ConsumableUseDao.Outcome openResolved(GameContext context, Session session,
+      Packet packet, PackageUseCodec.Request request) {
+    if (session.characterId() <= 0 || request.cash() || !request.require().isBlank()) {
+      throw new IllegalArgumentException("Unverified cash/key package request");
+    }
+    var source = resolvePackageSource(context, session, packet, request);
+    int tab = source.tab(), slot = source.slot();
+    var outcome = new ConsumableUseDao(context.database()).open(session.characterId(), tab, slot,
+        session.villageEntry(), session.combatPlayerHp() == 0.0, request.item(), request.count(),
+        request.selected());
+    log.info(
+        "[package-use] char={} item={} tab={} slot={} count={} selected={} code={} selectionReason={} detail={}",
+        session.characterId(), request.item(), tab, slot, request.count(), request.selected(),
+        outcome.code(), outcome.selectionIssue(), outcome.detail());
+    return outcome;
   }
 
   private static String requestItem(Packet packet) {
