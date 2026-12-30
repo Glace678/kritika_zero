@@ -175,7 +175,7 @@ public final class P12AllWavesRegression {
             new PacketWriter().bytes(RoleListBuilder.wstr("SoulMate")).u64(998878L).toByteArray()),
         sink::add);
     check(
-        "BEST_FRIEND".equals(stateDao.loadFriendRelations(characterId).get("SoulMate")),
+        hasBestFriend(database, characterId, "SoulMate"),
         "Wave 3 BestFriend persisted");
 
     Session bestPal = makeSession(7002, 42002, "BestPal");
@@ -189,7 +189,7 @@ public final class P12AllWavesRegression {
             new PacketWriter().bytes(RoleListBuilder.wstr("AetherTester")).u64(42014002L).toByteArray()),
         sink::add);
     check(
-        "BEST_FRIEND".equals(stateDao.loadFriendRelations(7002).get("AetherTester")),
+        hasBestFriend(database, 7002, "AetherTester"),
         "BestPal incoming best-friend invite persisted");
 
     sink.clear();
@@ -204,7 +204,7 @@ public final class P12AllWavesRegression {
     sink.clear();
     P12WaveRouter.dispatch(
         database, clientSession, new Packet(P12FriendMentorService.OP_CANCEL_BEST_FRIEND, new byte[0]), sink::add);
-    check(!stateDao.loadFriendRelations(characterId).containsKey("SoulMate"), "SoulMate best friend cancelled");
+    check(!hasBestFriend(database, characterId, "SoulMate"), "SoulMate best friend cancelled");
 
     sink.clear();
     P12WaveRouter.dispatch(
@@ -217,6 +217,33 @@ public final class P12AllWavesRegression {
             && ((Number) decBf.get("TargetOidAccount")).longValue() == 998877L
             && "BestPal".equals(decBf.get("TargetAccountId")),
         "0xA682 ResponseAddBestFriend offsets 0/4/12 decoded");
+  }
+
+  private static boolean hasBestFriend(Database database, int characterId, String targetLogin) {
+    try (Connection conn = database.open();
+        java.sql.PreparedStatement ps = conn.prepareStatement(
+            "SELECT 1 FROM p12_best_friend_relation WHERE character_id=? AND target_login=? LIMIT 1")) {
+      ps.setInt(1, characterId);
+      ps.setString(2, targetLogin);
+      try (java.sql.ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    } catch (Exception e) {
+      throw new RuntimeException(e);
+    }
+  }
+
+  private static int bestFriendCount(Database database, int characterId) {
+    try (Connection conn = database.open();
+        java.sql.PreparedStatement ps = conn.prepareStatement(
+            "SELECT count(*) FROM p12_best_friend_relation WHERE character_id=?")) {
+      ps.setInt(1, characterId);
+      try (java.sql.ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    } catch (Exception e) {
+      throw new RuntimeException(e);
+    }
   }
 
   private static Map<String, Object> dispatchAndDecode(
@@ -252,7 +279,7 @@ public final class P12AllWavesRegression {
                 database, clientSession, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, declineEstablishedBf)),
         "decline must reject established reciprocal best friend");
     check(
-        "BEST_FRIEND".equals(stateDao.loadFriendRelations(7002).get("AetherTester")),
+        hasBestFriend(database, 7002, "AetherTester"),
         "decline must not delete peer row of established best friend");
 
     check(
@@ -271,7 +298,7 @@ public final class P12AllWavesRegression {
                 database, soulMate, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, declinePendingBf)),
         "decline pending best-friend invite returns Result=0");
     check(
-        stateDao.loadFriendRelations(7004).get("SoulMate") == null,
+        !hasBestFriend(database, 7004, "SoulMate"),
         "decline pending best-friend invite deletes sender row");
     check(
         !replySucceeded(
@@ -522,7 +549,9 @@ public final class P12AllWavesRegression {
         "host blocks BlockChar");
     Map<String, String> hostRelations = stateDao.loadFriendRelations(host.characterId());
     check("BLOCKED".equals(hostRelations.get("BlockChar")), "BlockChar recorded as BLOCKED");
-    check(!hostRelations.containsKey("BlockLogin"), "blocking cleared BEST_FRIEND to BlockLogin");
+    check(!hasBestFriend(database, host.characterId(), "BlockLogin")
+            && !hasBestFriend(database, blocked.characterId(), "HostLogin"),
+        "blocking cleared BEST_FRIEND to BlockLogin");
 
     byte[] addFriendBody =
         new PacketWriter()
@@ -607,7 +636,8 @@ public final class P12AllWavesRegression {
         "host deletes friend");
     check(replySucceeded(dispatchAndDecode(database, host, P12FriendMentorService.OP_CANCEL_BEST_FRIEND, new byte[0])),
         "host cancels best friend");
-    check(stateDao.loadFriendRelations(7006).isEmpty(), "peer has zero orphan rows after host removal");
+    check(stateDao.loadFriendRelations(7006).isEmpty() && bestFriendCount(database, 7006) == 0,
+        "peer has zero orphan rows after host removal");
     check(!replySucceeded(dispatchAndDecode(database, peer, P12FriendMentorService.OP_DELETE_FRIEND, peerAddFriend)),
         "peer repeat delete friend rejected");
     check(!replySucceeded(dispatchAndDecode(database, peer, P12FriendMentorService.OP_CANCEL_BEST_FRIEND, new byte[0])),
@@ -628,7 +658,9 @@ public final class P12AllWavesRegression {
     check(replySucceeded(dispatchAndDecode(
             database, peer, P12SocialService.OP_ADD_BLOCKING, RoleListBuilder.wstr("HostChar"))),
         "peer blocks host");
-    check(stateDao.loadFriendRelations(7007).isEmpty(), "host friendly rows cleared on block");
+    check(stateDao.loadFriendRelations(7007).isEmpty() && bestFriendCount(database, 7007) == 0
+            && bestFriendCount(database, 7006) == 0,
+        "host friendly rows cleared on block");
     Map<String, String> peerAfterBlock = stateDao.loadFriendRelations(7006);
     check(peerAfterBlock.size() == 1 && "BLOCKED".equals(peerAfterBlock.get("HostChar")),
         "peer retains only BLOCKED row");
@@ -648,7 +680,8 @@ public final class P12AllWavesRegression {
       check(!replySucceeded(dispatchAndDecode(database, host, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, forgedBest)),
           "blocked host best accept rejected mode=" + mode);
     }
-    check(stateDao.loadFriendRelations(7007).isEmpty(), "no rows persisted for blocked host");
+    check(stateDao.loadFriendRelations(7007).isEmpty() && bestFriendCount(database, 7007) == 0,
+        "no rows persisted for blocked host");
   }
 
 
