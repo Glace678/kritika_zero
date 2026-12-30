@@ -191,6 +191,38 @@ public final class PhaseEPvpRaidRegression {
     verifySingleActiveRaidAndCreateLockoutGuard(dao);
     verifyUnimplementedMemberOpcodeReturnsFailure(dao);
     verifyUpdateStageStateFailureSuppressesReply(dao, wk);
+    verifyRaidKeyNormalizationAndInvalidWeeks(dao);
+  }
+
+  private static void verifyRaidKeyNormalizationAndInvalidWeeks(P12WaveStateDao dao) throws Exception {
+    int raid = RaidInstanceService.createRaid(dao, 651, 651L, "NormLead", "NormTitle", "  NORM_RAID  ", 1);
+    check(raid > 0, "padded regionId creates raid");
+    check("NORM_RAID".equals(queryStr(dao, "SELECT region_id FROM raid_instance WHERE raid_serial=" + raid)),
+        "createRaid stores trimmed region_id");
+    for (String badWeek : new String[] {"2025-W53", "not-a-week", "2026-W00", "2026-W54", "   "}) {
+      check(!RaidInstanceService.joinRaid(dao, raid, 652, 652L, "NormMate", 2, badWeek),
+          "joinRaid rejects invalid week " + badWeek);
+      check(!RaidInstanceService.startRaid(dao, raid, 651, badWeek),
+          "startRaid rejects invalid week " + badWeek);
+      check(!RaidInstanceService.isLockedOut(dao, 651, "NORM_RAID", badWeek),
+          "isLockedOut returns false for invalid week " + badWeek);
+    }
+    check(RaidInstanceService.joinRaid(dao, raid, 652, 652L, "NormMate", 2, " 2026-W30 "),
+        "joinRaid accepts padded valid ISO week");
+    check(RaidInstanceService.startRaid(dao, raid, 651, "\t2026-W30\n"),
+        "startRaid accepts padded valid ISO week");
+    check(RaidInstanceService.recordMemberDamage(dao, raid, 651, 800L), "norm lead damage");
+    for (String badWeek : new String[] {"2025-W53", "not-a-week", "   "}) {
+      expectReject(() -> RaidInstanceService.completeRaidClear(dao, raid, badWeek, 100L, 10L, "NormCore"),
+          "completeRaidClear rejects invalid week " + badWeek);
+    }
+    var outcome = RaidInstanceService.completeRaidClear(dao, raid, " 2026-W30 ", 100L, 10L, "NormCore");
+    check("NORM_RAID".equals(outcome.regionId()) && "2026-W30".equals(outcome.weekKey()),
+        "completeRaidClear returns normalized regionId and weekKey");
+    check(RaidInstanceService.isLockedOut(dao, 651, "NORM_RAID", "2026-W30"),
+        "unpadded isLockedOut sees normalized lockout");
+    check(RaidInstanceService.isLockedOut(dao, 651, "\tNORM_RAID ", " 2026-W30\n"),
+        "padded isLockedOut sees normalized lockout");
   }
 
   private static void verifyRaidAuthAndStageGating(P12WaveStateDao dao, String wk) throws Exception {
