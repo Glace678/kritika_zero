@@ -8,6 +8,7 @@ import static org.jfzr.feature.Phase9Endgame.*;
 
 import java.sql.*;
 import java.util.*;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.physics.ServerPhysicsWorld;
 
 final class Phase9HomesteadActivities {
@@ -15,6 +16,21 @@ final class Phase9HomesteadActivities {
   static final long PLANT_FOOD_ACCELERATE_SECONDS = 15L;
   static final long FISHING_MIN_SECONDS = 3L;
   static final long FISHING_MAX_SECONDS = 20L;
+  static final float DEFAULT_FISHING_WAITING_SECONDS = (float) FISHING_MIN_SECONDS;
+
+  private static final String FISHING_BAIT_DDL =
+      "CREATE TABLE IF NOT EXISTS p9_fishing_bait("
+          + "owner INTEGER PRIMARY KEY,"
+          + "at INTEGER NOT NULL,"
+          + "actor INTEGER NOT NULL)";
+
+  record FishCatchSessionResult(
+      boolean success,
+      boolean inventoryFull,
+      int feverPoint,
+      String rewardItemId,
+      float waitingSeconds,
+      FishCatch fishCatch) {}
 
   private static final String GARDEN_SLOTS_DDL =
       "CREATE TABLE IF NOT EXISTS p9_garden_slots("
@@ -107,27 +123,83 @@ final class Phase9HomesteadActivities {
     }
   }
 
+  private static void ensureFishingBaitTable(Connection connection) throws SQLException {
+    try (Statement st = connection.createStatement()) {
+      st.execute(FISHING_BAIT_DDL);
+    }
+  }
+
+  private static boolean hasFishingBaitTable(Connection connection) throws SQLException {
+    return one(
+            connection,
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p9_fishing_bait'")
+        > 0;
+  }
+
+  private static void deleteFishingBait(Connection connection, long owner) throws SQLException {
+    if (hasFishingBaitTable(connection)) {
+      exec(connection, "DELETE FROM p9_fishing_bait WHERE owner=?", owner);
+    }
+  }
+
   private static void beginExclusiveCast(
       Connection connection, long owner, long now, int actor) throws SQLException {
+    ensureFishingBaitTable(connection);
     long cutoff = now - FISHING_MAX_SECONDS;
+    exec(
+        connection,
+        "DELETE FROM p9_fishing_bait WHERE owner=?"
+            + " AND NOT EXISTS (SELECT 1 FROM p9_fishing WHERE owner=?)",
+        owner,
+        owner);
+    exec(connection, "DELETE FROM p9_fishing_bait WHERE owner=? AND at<?", owner, cutoff);
     exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at<?", owner, cutoff);
     int inserted =
         exec(
             connection,
-            "INSERT OR IGNORE INTO p9_fishing(owner,at,actor) VALUES(?,?,?)",
+            "INSERT OR IGNORE INTO p9_fishing_bait(owner,at,actor) VALUES(?,?,?)",
             owner,
             now,
             actor);
     if (inserted != 1) {
       throw new IllegalArgumentException("Active fishing cast already exists");
     }
+    exec(
+        connection,
+        "INSERT INTO p9_fishing(owner,at,actor) VALUES(?,?,?)"
+            + " ON CONFLICT(owner) DO UPDATE SET at=excluded.at,actor=excluded.actor",
+        owner,
+        now,
+        actor);
   }
 
   static void cancel(Phase9Endgame ctx) throws Exception {
     synchronized (ownerLock(ctx.who)) {
       ctx.write(
-          connection ->
-              Phase9Endgame.exec(connection, "DELETE FROM p9_fishing WHERE owner=?", ctx.who));
+          connection -> {
+            deleteFishingBait(connection, ctx.who);
+            return Phase9Endgame.exec(
+                connection, "DELETE FROM p9_fishing WHERE owner=?", ctx.who);
+          });
+    }
+  }
+
+  static void cancelPrepare(Phase9Endgame ctx) throws Exception {
+    synchronized (ownerLock(ctx.who)) {
+      long cutoff = ctx.now() - FISHING_MAX_SECONDS;
+      ctx.write(
+          connection -> {
+            if (hasFishingBaitTable(connection)) {
+              exec(connection, "DELETE FROM p9_fishing_bait WHERE owner=? AND at<?", ctx.who, cutoff);
+              return exec(
+                  connection,
+                  "DELETE FROM p9_fishing WHERE owner=?"
+                      + " AND NOT EXISTS (SELECT 1 FROM p9_fishing_bait WHERE owner=?)",
+                  ctx.who,
+                  ctx.who);
+            }
+            return exec(connection, "DELETE FROM p9_fishing WHERE owner=?", ctx.who);
+          });
     }
   }
 
@@ -135,9 +207,13 @@ final class Phase9HomesteadActivities {
     synchronized (ownerLock(ctx.who)) {
       long cutoff = ctx.now() - FISHING_MAX_SECONDS;
       return ctx.write(
-          connection ->
-              exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at<?", ctx.who, cutoff)
-                  > 0);
+          connection -> {
+            if (hasFishingBaitTable(connection)) {
+              exec(connection, "DELETE FROM p9_fishing_bait WHERE owner=? AND at<?", ctx.who, cutoff);
+            }
+            return exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at<?", ctx.who, cutoff)
+                > 0;
+          });
     }
   }
 
@@ -151,6 +227,26 @@ final class Phase9HomesteadActivities {
   static int catchFish(Phase9Endgame ctx, ServerPhysicsWorld world, int actor, long nanos)
       throws Exception {
     return catchFishDetail(ctx, world, actor, nanos).gold();
+  }
+
+  static FishCatchSessionResult catchFishForSession(
+      Phase9Endgame ctx, ServerPhysicsWorld world, int actor, long nanos) throws Exception {
+    try {
+      FishCatch caught = catchFishDetail(ctx, world, actor, nanos);
+      String itemId = caught.itemId() == null ? "" : caught.itemId();
+      return new FishCatchSessionResult(
+          true, false, 0, itemId, DEFAULT_FISHING_WAITING_SECONDS, caught);
+    } catch (IllegalArgumentException
+        | ArithmeticException
+        | P12WaveStateDao.BusinessRejectionException rejected) {
+      boolean full = isInventoryFullError(rejected);
+      return new FishCatchSessionResult(false, full, 0, "", 0.0f, null);
+    }
+  }
+
+  private static boolean isInventoryFullError(Throwable ex) {
+    String msg = ex == null ? null : ex.getMessage();
+    return msg != null && msg.startsWith("INVENTORY_FULL");
   }
 
   static FishCatch catchFishDetail(
@@ -187,6 +283,7 @@ final class Phase9HomesteadActivities {
     long elapsed = now - cast.at();
     if (elapsed > FISHING_MAX_SECONDS) {
       exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at=?", ctx.who, cast.at());
+      deleteFishingBait(connection, ctx.who);
       return null;
     }
     Phase9Endgame.require(cast.actor() == actor && elapsed >= FISHING_MIN_SECONDS);
@@ -198,6 +295,7 @@ final class Phase9HomesteadActivities {
                 cast.at(),
                 actor)
             == 1);
+    deleteFishingBait(connection, ctx.who);
     long seed = cast.at() * 31L + ctx.who * 17L + Math.abs(nanos % 997L);
     FishLoot loot = pickFishLoot(ctx.root, seed);
     int spread = Math.max(1, loot.maxGold() - loot.minGold() + 1);

@@ -136,7 +136,10 @@ public final class Phase9EndgameAndWaterRegression {
     var caught =
         Phase9GameplayRouter.dispatch(
             game, request(0x1893, new byte[0]), serverPhysicsWorld, 4, 4_000_000_000L);
-    check(caught.opcode() == 0x92AD && caught.bodyLength() == 17 && caught.body()[0] == 0);
+    check(
+        caught.opcode() == 0x92AD
+            && caught.body()[0] == 0
+            && Phase9BinaryVerifier.verify(0x1893, caught.body()));
     rejects(() -> game.catchFish(serverPhysicsWorld, 4, 4_000_000_001L));
     check(game.count("P9_Essence") == 1);
     var bad = request(0x1893, new byte[0]);

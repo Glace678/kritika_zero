@@ -97,7 +97,7 @@ public final class Phase9RoundTwoRegression {
               + "(1,'Material_Crest_NormalGrowth',1,4,4,3),"
               + "(1,'Material_Crest_AdvancedGrowth',3,5,5,3),"
               + "(1,'Transform_A',2,6,6,1),(1,'Plant_Food',2,7,7,3),"
-              + "(1,'Material_A',6,8,8,3)");
+              + "(1,'Material_A',6,8,8,3),(1,'Consume_Fishing_Bait_01',5,9,9,1)");
     }
   }
 
@@ -332,7 +332,7 @@ public final class Phase9RoundTwoRegression {
       world.observe(1, zone.map(), p, nanos++);
       maps.add(zone.map());
       send(0x5A69);
-      send(0x3C1B, List.of(), 0, 0);
+      send(0x3C1B, List.of(9), 0, 0);
       timer.sec += 4;
       nanos += 4_000_000_000L;
       var reply = send(0x1893);

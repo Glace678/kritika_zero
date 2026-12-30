@@ -173,27 +173,41 @@ final class Phase9Expansion {
     return total;
   }
 
+  private String resolveBaitItemAtSlots(Connection connection, List<Integer> slots)
+      throws SQLException {
+    int consumeTab = HomesteadInventoryBridge.resolveTabValue(connection, "CONSUME_TAB");
+    String sql =
+        "SELECT item_id FROM character_inventory WHERE character_id=? AND slot_index=?"
+            + " AND tab=? AND equipped=0 AND item_id LIKE '%Bait%' AND stack_count>=1"
+            + " ORDER BY rowid LIMIT 1";
+    for (int slot : slots) {
+      require(slot >= 0 && slot < 4096);
+      try (var statement = connection.prepareStatement(sql)) {
+        statement.setLong(1, owner);
+        statement.setInt(2, slot);
+        statement.setInt(3, consumeTab);
+        try (var rows = statement.executeQuery()) {
+          if (rows.next()) {
+            String itemId = rows.getString(1);
+            if (itemId != null && !itemId.isBlank()) {
+              return itemId;
+            }
+          }
+        }
+      }
+    }
+    throw new IllegalArgumentException("No valid fishing bait at requested slots");
+  }
+
   private int fishBait(Phase9Wire.Request request, ServerPhysicsWorld world, int actor, long nanos)
       throws Exception {
     require(world != null && world.canFish(actor, nanos));
-    return game.write(
-        connection -> {
-          long t =
-              one(connection, "SELECT at FROM p9_fishing WHERE owner=? AND actor=?", owner, actor);
-          require(now >= t && now - t <= 20 && request.i(1) >= 0);
-          for (int slot : request.<Integer>list(0)) {
-            require(
-                one(
-                        connection,
-                        "SELECT count(*) FROM character_inventory WHERE character_id=?"
-                            + " AND slot_index=? AND item_id LIKE '%Bait%' AND stack_count>0",
-                        owner,
-                        slot)
-                    > 0);
-          }
-
-          return 1;
-        });
+    require(request.i(1) >= 0);
+    List<Integer> slots = request.list(0);
+    require(!slots.isEmpty());
+    String baitItemId = game.read(connection -> resolveBaitItemAtSlots(connection, slots));
+    Phase9HomesteadActivities.prepareWithBaitItem(game, world, actor, nanos, baitItemId);
+    return (int) Phase9HomesteadActivities.FISHING_MIN_SECONDS;
   }
 
   int execute(Phase9Wire.Request request, ServerPhysicsWorld world, int actor, long nanos)
