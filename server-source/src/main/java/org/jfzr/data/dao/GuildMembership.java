@@ -46,17 +46,6 @@ final class GuildMembership {
         statement.executeUpdate();
       }
     }
-    String sql = "SELECT EXISTS(SELECT 1 FROM guild_application WHERE character_id=?)"
-        + " OR EXISTS(SELECT 1 FROM guild_invitation WHERE character_id=?)";
-    try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setLong(1, clearPendingId);
-      query.setLong(2, clearPendingId);
-      try (ResultSet rows = query.executeQuery()) {
-        if (!rows.next() || rows.getBoolean(1)) {
-          throw new SQLException("Guild pending records were not cleared");
-        }
-      }
-    }
   }
 
   static void insertMember(
