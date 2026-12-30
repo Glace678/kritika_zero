@@ -158,20 +158,14 @@ public final class P12InventoryTransformService {
     P12StockSaveBridge.StockActionResult stock =
         P12StockSaveBridge.adoptPetFromShopAtomic(
             stateDao, characterId, itemHash, visibleNpc, npcVisible, tierAttackPower, online);
-    if (cannotDeliverLiveGrant(clientSession, stock)) {
+    if (!stock.applied()) {
       overrides.put("Result", 1);
       return;
     }
-    if (stock.applied()) {
-      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
-      overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, stock.syncedSlots());
-    }
-    int adopted =
-        stock.applied()
-            ? (int) stock.secondaryValue()
-            : stateDao.incrementProgressionLevel(characterId, "pets_adopted", "ADOPTED", 1);
+    overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+    overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, stock.syncedSlots());
     overrides.put("ItemHash", itemHash);
-    overrides.put("IsJackpot", adopted % 10 == 0);
+    overrides.put("IsJackpot", stock.secondaryValue() != 0L);
   }
 
   private static void handleShopSellItems(
