@@ -10,8 +10,12 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -24,8 +28,11 @@ import org.jfzr.economy.zenith.CashEscrow;
 import org.jfzr.economy.zenith.EconomyEnvelope;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.P12EconomyService.CashExchangeOrderView;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,8 +47,13 @@ final class P12CashExchange {
   private static final Logger LOG = LoggerFactory.getLogger(P12CashExchange.class);
   private static final long HOUR_MS = 3_600_000L;
   private static final long DEFAULT_ORDER_HOURS = 24L;
+  private static final long MAX_ORDER_HOURS = 168L;
   static final long DEFAULT_ORDER_DURATION_MS = DEFAULT_ORDER_HOURS * HOUR_MS;
   private static final int PAGE_SIZE = 10;
+  private static final int GOLD_INFO_TYPE16 = 36591;
+  private static final int DATE_TAG16 = 52239;
+  private static final int DATE_TYPE16 = 24877;
+  private static final long MAX_U32 = 0xFFFFFFFFL;
   private static final Map<Database, Boolean> META_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
 
@@ -91,7 +103,13 @@ final class P12CashExchange {
       return true;
     }
     if (opcode == OP_CASH_EXCHANGE_MY_LIST || opcode == OP_CASH_EXCHANGE_GOLD_LIST) {
-      return handleOrderListQuery(stateDao, characterId, opcode == OP_CASH_EXCHANGE_GOLD_LIST, overrides);
+      return handleOrderListQuery(
+          stateDao,
+          characterId,
+          clientSession,
+          packet,
+          opcode == OP_CASH_EXCHANGE_GOLD_LIST,
+          overrides);
     }
     if (opcode == OP_CASH_EXCHANGE_REGISTER) {
       return handleCashExchangeRegister(stateDao, characterId, clientSession, packet, overrides);
@@ -109,15 +127,30 @@ final class P12CashExchange {
   }
 
   private static boolean handleOrderListQuery(
-      P12WaveStateDao stateDao, int characterId, boolean all, Map<String, Object> overrides) {
-    expireStaleOrders(stateDao, System.currentTimeMillis());
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      boolean all,
+      Map<String, Object> overrides) {
+    List<CashExchangeOrderView> activeOrders = listActiveOrders(stateDao, characterId, all);
     double[] stats = stateDao.loadCashExchangeSummary(characterId, all);
-    int orderCount = (int) stats[0];
-    overrides.put("MinExchangeRate", (float) stats[2]);
-    overrides.put("MaxExchangeRate", (float) stats[3]);
-    overrides.put("AvgExchangeRate", (float) stats[4]);
-    overrides.put("TotalGoldCount", (long) stats[1]);
-    overrides.put("TotalPage", Math.max(1, (orderCount + PAGE_SIZE - 1) / PAGE_SIZE));
+    int orderCount = Math.max(0, (int) stats[0]);
+    float minRate = orderCount == 0 ? 0.0F : (float) stats[2];
+    float maxRate = orderCount == 0 ? 0.0F : (float) stats[3];
+    float avgRate = orderCount == 0 ? 0.0F : (float) stats[4];
+    int totalPage = Math.max(1, (orderCount + PAGE_SIZE - 1) / PAGE_SIZE);
+    int page = Math.min(readRequestedPage(clientSession, packet), totalPage - 1);
+    int fromIndex = page * PAGE_SIZE;
+    int toIndex = Math.min(activeOrders.size(), fromIndex + PAGE_SIZE);
+    List<CashExchangeOrderView> pageOrders =
+        fromIndex < toIndex ? activeOrders.subList(fromIndex, toIndex) : List.of();
+    overrides.put("MinExchangeRate", minRate);
+    overrides.put("MaxExchangeRate", maxRate);
+    overrides.put("AvgExchangeRate", avgRate);
+    overrides.put("TotalGoldCount", clampI32((long) stats[1]));
+    overrides.put("TotalPage", totalPage);
+    overrides.put("GoldList", encodeGoldListPayload(stateDao, pageOrders));
     return true;
   }
 
@@ -125,14 +158,109 @@ final class P12CashExchange {
       P12WaveStateDao stateDao, int characterId, Map<String, Object> overrides) {
     expireStaleOrders(stateDao, System.currentTimeMillis());
     double[] stats = stateDao.loadCashExchangeSummary(characterId, true);
+    int orderCount = Math.max(0, (int) stats[0]);
     long totalDia = queryActiveRemainingDia(stateDao);
-    float bestRate = (float) stats[2];
-    float avgRate = (float) stats[4];
-    overrides.put("SalePrice", totalDia);
-    overrides.put("Gold", (long) stats[1]);
+    float bestRate = orderCount == 0 ? 0.0F : (float) stats[2];
+    float avgRate = orderCount == 0 ? 0.0F : (float) stats[4];
+    overrides.put("SalePrice", clampU32(totalDia));
+    overrides.put("Gold", clampU32((long) stats[1]));
     overrides.put("Rate", bestRate);
     overrides.put("AverageRate", avgRate);
     return true;
+  }
+
+  private static int readRequestedPage(Session clientSession, Packet packet) {
+    if (packet == null || packet.body() == null || packet.bodyLength() < 4) {
+      return 0;
+    }
+    byte[] body = EconomyEnvelope.body(clientSession, packet, 0, 64);
+    if (body == null || body.length < 4) {
+      return 0;
+    }
+    int rawPage = (int) new PacketReader(body).u32();
+    return Math.max(0, rawPage);
+  }
+
+  private static ContainerPayload encodeGoldListPayload(
+      P12WaveStateDao stateDao, List<CashExchangeOrderView> pageOrders) {
+    if (pageOrders.isEmpty()) {
+      return ContainerPayload.arrayOf(List.of(), 0);
+    }
+    Map<Integer, String> sellerNames = loadSellerNames(stateDao, pageOrders);
+    List<byte[]> items = new ArrayList<>(pageOrders.size());
+    for (CashExchangeOrderView order : pageOrders) {
+      String sellerName = sellerNames.getOrDefault(order.sellerId(), "");
+      long[] dateTime = toDateDayTime(order.expiresAt());
+      byte[] encoded =
+          new PacketWriter()
+              .u64(order.orderId())
+              .bytes(RoleListBuilder.wstr(sellerName))
+              .u32(clampU32(order.remainingDia()))
+              .u32(clampU32(order.remainingGold()))
+              .u16(DATE_TAG16)
+              .u16(DATE_TYPE16)
+              .u32(dateTime[0])
+              .u32(dateTime[1])
+              .f32(order.exchangeRate())
+              .toByteArray();
+      items.add(encoded);
+    }
+    return ContainerPayload.arrayOf(items, GOLD_INFO_TYPE16);
+  }
+
+  private static Map<Integer, String> loadSellerNames(
+      P12WaveStateDao stateDao, List<CashExchangeOrderView> orders) {
+    if (stateDao == null || orders.isEmpty()) {
+      return Map.of();
+    }
+    return stateDao.runAtomic(
+        false,
+        connection -> {
+          if (!TradeModels.tableExists(connection, "game_character")) {
+            return Map.of();
+          }
+          Map<Integer, String> names = new HashMap<>();
+          String sql = "SELECT name FROM game_character WHERE id = ?";
+          try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+            for (CashExchangeOrderView order : orders) {
+              int sellerId = order.sellerId();
+              if (names.containsKey(sellerId)) {
+                continue;
+              }
+              names.put(sellerId, readSellerName(stmt, sellerId));
+            }
+          }
+          return names;
+        });
+  }
+
+  private static String readSellerName(PreparedStatement stmt, int sellerId) throws SQLException {
+    stmt.setInt(1, sellerId);
+    try (ResultSet rows = stmt.executeQuery()) {
+      if (!rows.next()) {
+        return "";
+      }
+      String name = rows.getString(1);
+      return name == null ? "" : name;
+    }
+  }
+
+  private static long[] toDateDayTime(long epochMillis) {
+    if (epochMillis <= 0L) {
+      return new long[] {0L, 0L};
+    }
+    ZonedDateTime utc = Instant.ofEpochMilli(epochMillis).atZone(ZoneOffset.UTC);
+    long day = utc.getYear() * 10_000L + utc.getMonthValue() * 100L + utc.getDayOfMonth();
+    long time = utc.getHour() * 10_000L + utc.getMinute() * 100L + utc.getSecond();
+    return new long[] {day, time};
+  }
+
+  private static int clampI32(long value) {
+    return (int) Math.min(Integer.MAX_VALUE, Math.max(0L, value));
+  }
+
+  private static long clampU32(long value) {
+    return Math.min(MAX_U32, Math.max(0L, value));
   }
 
   private static boolean handleCashExchangeUnregister(
@@ -218,8 +346,8 @@ final class P12CashExchange {
     var reader = new PacketReader(body);
     long goldAmount = (int) reader.u32();
     long salePrice = (int) reader.u32();
-    int rawHours = reader.remaining() == 4 ? (int) reader.u32() : (int) DEFAULT_ORDER_HOURS;
-    if (goldAmount <= 0 || salePrice <= 0 || rawHours < 0) {
+    long rawHours = reader.remaining() == 4 ? reader.u32() : DEFAULT_ORDER_HOURS;
+    if (goldAmount <= 0 || salePrice <= 0 || rawHours < 0 || rawHours > MAX_ORDER_HOURS) {
       overrides.put("Result", 1);
       return true;
     }
@@ -238,10 +366,13 @@ final class P12CashExchange {
     }
     long orderId = stock.primaryId();
     String seller = clientSession.account() == null ? "" : clientSession.account();
+    long[] dateTime = toDateDayTime(expiresAt);
     overrides.put("CashExchangeSerial", orderId);
     overrides.put("SellerId", seller);
     overrides.put("Gold", goldAmount);
     overrides.put("Cash", salePrice);
+    overrides.put("Day", dateTime[0]);
+    overrides.put("Time", dateTime[1]);
     overrides.put("ExchangeRate", rate);
     return true;
   }
