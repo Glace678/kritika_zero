@@ -65,6 +65,7 @@ public final class FairPlayReportBridge {
     long telemetrySeq;
     long telemetryLastEventNanos;
     long telemetryLastReceiptNanos;
+    long telemetryExtremeJumps;
     long protocolMessageSeq;
     long lastServerMs;
     long lastClientMs;
@@ -464,6 +465,14 @@ public final class FairPlayReportBridge {
     }
   }
 
+  public record TelemetryAuditSnapshot(
+      ReviewFamily.Report report,
+      int totalActiveStreams,
+      int truncatedStreams,
+      int truncatedPriorityStreams,
+      long totalDroppedFrames,
+      long totalExtremeJumpRejections) {}
+
   /**
    * Submits one telemetry sample into the session's {@link ObservationStream}. Useful for
    * high-risk session sampling or offline replay review without altering gameplay decisions.
@@ -483,7 +492,13 @@ public final class FairPlayReportBridge {
               new ObservationStream(
                   defaultCalibration(), TELEMETRY_DYNAMICS, frame.measured(), Vec.ZERO, epochNanos);
         }
-        return state.telemetry.add(frame, sample);
+        try {
+          return state.telemetry.add(frame, sample);
+        } catch (ArithmeticException ex) {
+          recordExtremeMotion(
+              state, sample.interval(), sample.damageRate(), sample.goldRate(), ex);
+          return Optional.empty();
+        }
       }
     } catch (Exception ex) {
       log.debug("[fairplay] telemetry sample skipped: {}", ex.getMessage());
@@ -493,24 +508,112 @@ public final class FairPlayReportBridge {
 
   /**
    * Identity-free aggregate telemetry review over currently active sampled session streams via
-   * {@link FairPlayEnforcementEngine#reviewTelemetry(List)}.
+   * {@link FairPlayEnforcementEngine#reviewTelemetryTraces(List)}.
    */
   public static ReviewFamily.Report reviewActiveTelemetry() {
-    List<SequentialMonitor> monitors = new ArrayList<>();
+    return reviewActiveTelemetryDetailed().report();
+  }
+
+  /**
+   * Captures immutable per-session {@link SequentialMonitor.Trace} snapshots under each session
+   * lock, prioritizes high-risk/review-flagged streams when exceeding {@link
+   * SequentialMonitor#MAX_PLAYERS}, and returns the BH/BY report with truncation and drop metrics.
+   */
+  public static TelemetryAuditSnapshot reviewActiveTelemetryDetailed() {
+    List<List<SequentialMonitor.Trace>> priorityTraces = new ArrayList<>();
+    List<List<SequentialMonitor.Trace>> regularTraces = new ArrayList<>();
+    long totalDroppedFrames = 0L;
+    long totalExtremeJumpRejections = 0L;
     for (SessionState state : STATES.values()) {
+      List<SequentialMonitor.Trace> traces = null;
+      boolean priority = false;
       synchronized (state) {
-        if (state.telemetry != null && state.telemetry.monitor().observations() > 0) {
-          monitors.add(state.telemetry.monitor());
-          if (monitors.size() >= SequentialMonitor.MAX_PLAYERS) {
-            break;
+        totalExtremeJumpRejections += state.telemetryExtremeJumps;
+        if (state.telemetry != null) {
+          totalDroppedFrames += state.telemetry.droppedFrames();
+          if (state.telemetry.monitor().observations() > 0) {
+            traces = state.telemetry.monitor().traces();
+            priority = state.highRisk || state.telemetry.monitor().review();
           }
         }
       }
+      if (traces != null) {
+        (priority ? priorityTraces : regularTraces).add(traces);
+      }
     }
-    if (monitors.isEmpty()) {
-      return new ReviewFamily.Report(0, 0, 0, 0, 0, 0);
+    int totalActiveStreams = priorityTraces.size() + regularTraces.size();
+    if (totalActiveStreams == 0) {
+      ReviewFamily.Report emptyReport = new ReviewFamily.Report(0, 0, 0, 0, 0, 0);
+      logTelemetryAuditSummary(
+          emptyReport, 0, 0, 0, 0, totalDroppedFrames, totalExtremeJumpRejections);
+      return new TelemetryAuditSnapshot(
+          emptyReport, 0, 0, 0, totalDroppedFrames, totalExtremeJumpRejections);
     }
-    return FairPlayEnforcementEngine.reviewTelemetry(monitors);
+    int priorityLimit = Math.min(priorityTraces.size(), SequentialMonitor.MAX_PLAYERS);
+    int regularLimit =
+        Math.min(regularTraces.size(), SequentialMonitor.MAX_PLAYERS - priorityLimit);
+    List<List<SequentialMonitor.Trace>> selected = new ArrayList<>(priorityLimit + regularLimit);
+    for (int i = 0; i < priorityLimit; i++) {
+      selected.add(priorityTraces.get(i));
+    }
+    for (int i = 0; i < regularLimit; i++) {
+      selected.add(regularTraces.get(i));
+    }
+    int truncatedStreams = totalActiveStreams - selected.size();
+    int truncatedPriorityStreams = priorityTraces.size() - priorityLimit;
+    ReviewFamily.Report report = FairPlayEnforcementEngine.reviewTelemetryTraces(selected);
+    logTelemetryAuditSummary(
+        report,
+        totalActiveStreams,
+        selected.size(),
+        truncatedStreams,
+        truncatedPriorityStreams,
+        totalDroppedFrames,
+        totalExtremeJumpRejections);
+    return new TelemetryAuditSnapshot(
+        report,
+        totalActiveStreams,
+        truncatedStreams,
+        truncatedPriorityStreams,
+        totalDroppedFrames,
+        totalExtremeJumpRejections);
+  }
+
+  private static void logTelemetryAuditSummary(
+      ReviewFamily.Report report,
+      int totalActiveStreams,
+      int sampledStreams,
+      int truncatedStreams,
+      int truncatedPriorityStreams,
+      long totalDroppedFrames,
+      long totalExtremeJumpRejections) {
+    if (truncatedStreams > 0) {
+      log.warn(
+          "[fairplay] telemetry audit truncated active streams: totalActive={}, sampled={},"
+              + " truncated={}, truncatedPriority={} (priority-biased sample, not full-population"
+              + " denominator)",
+          totalActiveStreams,
+          sampledStreams,
+          truncatedStreams,
+          truncatedPriorityStreams);
+    }
+    if (totalExtremeJumpRejections > 0L) {
+      log.warn(
+          "[fairplay] telemetry audit summary: activeStreams={}, reviewStreams={},"
+              + " droppedFrames={}, extremeJumpRejections={}",
+          totalActiveStreams,
+          report.reviewStreams(),
+          totalDroppedFrames,
+          totalExtremeJumpRejections);
+    } else if (totalDroppedFrames > 0L) {
+      log.info(
+          "[fairplay] telemetry audit summary: activeStreams={}, reviewStreams={},"
+              + " droppedFrames={}, extremeJumpRejections={}",
+          totalActiveStreams,
+          report.reviewStreams(),
+          totalDroppedFrames,
+          totalExtremeJumpRejections);
+    }
   }
 
   private static Signal evaluateHeal(Session session, long deltaHp, boolean dead) {
@@ -671,24 +774,53 @@ public final class FairPlayReportBridge {
           || state.telemetry.monitor().observations() >= SequentialMonitor.HORIZON
           || (state.telemetryLastEventNanos > 0
               && (nowNanos - state.telemetryLastEventNanos) > 1_900_000_000L)) {
+        long epochNanos = Math.max(0L, nowNanos - 16_666_667L);
         state.telemetry =
             new ObservationStream(
-                defaultCalibration(), TELEMETRY_DYNAMICS, pos, Vec.ZERO, Math.max(0L, nowNanos - 16_666_667L));
+                defaultCalibration(), TELEMETRY_DYNAMICS, pos, Vec.ZERO, epochNanos);
         state.telemetrySeq = 0L;
-        state.telemetryLastEventNanos = Math.max(0L, nowNanos - 16_666_667L);
-        state.telemetryLastReceiptNanos = state.telemetryLastEventNanos;
+        state.telemetryLastEventNanos = epochNanos;
+        state.telemetryLastReceiptNanos = epochNanos;
       }
-      long eventNanos = Math.max(state.telemetryLastEventNanos + 16_666_667L, nowNanos);
+      long eventNanos = nowNanos;
       long receiptNanos = Math.max(state.telemetryLastReceiptNanos, eventNanos);
-      long seq = ++state.telemetrySeq;
+      long nextSeq = state.telemetrySeq + 1L;
       MotionFilter.Frame frame =
-          new MotionFilter.Frame(seq, eventNanos, receiptNanos, 20.0, pos, Vec.ZERO);
+          new MotionFilter.Frame(nextSeq, eventNanos, receiptNanos, 20.0, pos, Vec.ZERO);
       double intervalSec = Math.max(0.016, (eventNanos - state.telemetryLastEventNanos) * 1e-9);
-      state.telemetry.add(frame, new ObservationStream.Window(intervalSec, 0.0, 0.0));
-      state.telemetryLastEventNanos = eventNanos;
-      state.telemetryLastReceiptNanos = receiptNanos;
+      try {
+        if (state.telemetry
+            .add(frame, new ObservationStream.Window(intervalSec, 0.0, 0.0))
+            .isPresent()) {
+          state.telemetrySeq = nextSeq;
+          state.telemetryLastEventNanos = eventNanos;
+          state.telemetryLastReceiptNanos = receiptNanos;
+        }
+      } catch (ArithmeticException ex) {
+        recordExtremeMotion(state, intervalSec, 0.0, 0.0, ex);
+      }
     } catch (Exception ex) {
       log.debug("[fairplay] position telemetry sampling skipped: {}", ex.getMessage());
+    }
+  }
+
+  private static void recordExtremeMotion(
+      SessionState state,
+      double intervalSec,
+      double damageRate,
+      double goldRate,
+      ArithmeticException ex) {
+    state.highRisk = true;
+    long count = ++state.telemetryExtremeJumps;
+    if (state.telemetry != null
+        && state.telemetry.monitor().observations() < SequentialMonitor.HORIZON) {
+      state.telemetry
+          .monitor()
+          .addExtremeMotion(defaultCalibration().profession(), intervalSec, damageRate, goldRate);
+    }
+    if (count == 1L || count == 10L || count % 50L == 0L) {
+      log.warn(
+          "[fairplay] extreme motion rejected by EKF (count={}): {}", count, ex.getMessage());
     }
   }
 

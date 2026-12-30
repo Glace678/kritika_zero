@@ -25,6 +25,11 @@ public final class FairPlayEnforcementEngine {
     return ReviewFamily.inspect(anonymousStreams);
   }
 
+  public static ReviewFamily.Report reviewTelemetryTraces(
+      List<List<SequentialMonitor.Trace>> anonymousTraceGroups) {
+    return ReviewFamily.inspectTraces(anonymousTraceGroups);
+  }
+
   public enum Grade {
     PASS,
     OBSERVE,

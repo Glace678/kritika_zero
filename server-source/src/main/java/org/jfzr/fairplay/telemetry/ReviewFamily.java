@@ -5,8 +5,9 @@
 
 package org.jfzr.fairplay.telemetry;
 
-import java.util.List;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
 import org.jfzr.fairplay.telemetry.SequentialMonitor.Trace;
 
@@ -66,11 +67,29 @@ public final class ReviewFamily {
     if (group.isEmpty() || group.size() > SequentialMonitor.MAX_PLAYERS) {
       throw new IllegalArgumentException("Outside the family size budget");
     }
-    double[] probabilities = new double[group.size() * CHANNELS];
+    List<List<Trace>> traceGroups = new ArrayList<>(group.size());
+    for (SequentialMonitor member : group) {
+      traceGroups.add(Objects.requireNonNull(member).traces());
+    }
+    return inspectTraces(traceGroups);
+  }
+
+  public static Report inspectTraces(List<List<Trace>> traceGroups) {
+    Objects.requireNonNull(traceGroups);
+    if (traceGroups.isEmpty() || traceGroups.size() > SequentialMonitor.MAX_PLAYERS) {
+      throw new IllegalArgumentException("Outside the family size budget");
+    }
+    double[] probabilities = new double[traceGroups.size() * CHANNELS];
     boolean[] crossed = new boolean[probabilities.length];
     int rank = 0;
-    for (SequentialMonitor member : group) {
-      for (Trace evidence : member.traces()) {
+    for (List<Trace> traces : traceGroups) {
+      if (traces == null || traces.size() != CHANNELS) {
+        throw new IllegalArgumentException("Expected " + CHANNELS + " traces per stream");
+      }
+      for (Trace evidence : traces) {
+        if (evidence == null) {
+          throw new IllegalArgumentException("Missing trace evidence");
+        }
         probabilities[rank] = evidence.p();
         crossed[rank] = evidence.review();
         rank++;
@@ -78,13 +97,14 @@ public final class ReviewFamily {
     }
     boolean[] bh = select(probabilities, TARGET, false);
     boolean[] by = select(probabilities, TARGET, true);
-    boolean[] streams = new boolean[group.size()];
+    boolean[] streams = new boolean[traceGroups.size()];
     for (int index = 0; index < crossed.length; index++) {
       if (by[index] && crossed[index]) {
         streams[index / CHANNELS] = true;
       }
     }
-    return new Report(group.size(), rank, count(crossed), count(bh), count(by), count(streams));
+    return new Report(
+        traceGroups.size(), rank, count(crossed), count(bh), count(by), count(streams));
   }
 
   private static int count(boolean[] values) {
