@@ -10,6 +10,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.concurrent.RejectedExecutionException;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.feature.FeatureDb;
@@ -70,6 +71,9 @@ final class SessionGatewayRouter {
   }
 
   static void onSwitchChannel(GameHandler game, Session clientSession, Packet packet) {
+    if (clientSession == null || clientSession.isRevoked()) {
+      return;
+    }
     log.info("[Game] Accepted channel handoff");
     if (!StagePresentationFrames.legacyReplayFallback()) {
       sendDynamicChannelHandoff(game, clientSession);
@@ -97,6 +101,9 @@ final class SessionGatewayRouter {
   }
 
   static void onRequestSwitchChannel(GameHandler game, Session clientSession, Packet packet) {
+    if (clientSession == null || clientSession.isRevoked()) {
+      return;
+    }
     String leadingWString = PlayerManagement.readLeadingWString(packet.body());
     log.info(
         "[Game] RequestSwitchChannel channelId='{}' body={}",
@@ -116,6 +123,9 @@ final class SessionGatewayRouter {
   }
 
   static void onSecondPassword(GameHandler game, Session clientSession, Packet packet) {
+    if (clientSession == null || clientSession.isRevoked()) {
+      return;
+    }
     if (StagePresentationFrames.legacyReplayFallback()) {
       Packet legacy = legacyFramePacket(game, clientSession, 6);
       if (legacy != null) {
@@ -135,6 +145,9 @@ final class SessionGatewayRouter {
   }
 
   static void onListPlayers(GameHandler game, Session clientSession, Packet packet) {
+    if (clientSession == null || clientSession.isRevoked()) {
+      return;
+    }
     unbindActiveCharacter(game, clientSession);
     String currentAccount = clientSession.account();
     log.info(
@@ -323,6 +336,9 @@ final class SessionGatewayRouter {
   }
 
   static void onRequestServerTime(GameHandler game, Session clientSession, Packet packet) {
+    if (clientSession == null || clientSession.isRevoked()) {
+      return;
+    }
     game.ctx.sendPacket(clientSession, new StageBusinessFrames(game.ctx).clock());
   }
 
@@ -365,7 +381,37 @@ final class SessionGatewayRouter {
     }
     synchronized (session.detachLock()) {
       detachCharacterRuntime(game, session, true);
-      SessionSelectionSync.reset(session);
+      session.characterId(-1);
+      session.playerSelected(false);
+    }
+    resetSelectionViewOnEventLoop(session);
+  }
+
+  private static void resetSelectionViewOnEventLoop(Session session) {
+    Runnable resetTask =
+        () -> {
+          synchronized (session.detachLock()) {
+            SessionSelectionSync.reset(session);
+          }
+        };
+    var channel = session.channel();
+    if (channel == null || !channel.isRegistered() || channel.eventLoop() == null) {
+      resetTask.run();
+      return;
+    }
+    var loop = channel.eventLoop();
+    if (loop.inEventLoop()) {
+      resetTask.run();
+      return;
+    }
+    try {
+      loop.execute(resetTask);
+    } catch (RejectedExecutionException rejected) {
+      log.debug(
+          "[Game] event loop rejected selection reset for session={}, running synchronously",
+          session.id(),
+          rejected);
+      resetTask.run();
     }
   }
 
