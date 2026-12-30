@@ -39,6 +39,18 @@ public final class ZenithLedgerRegression {
         System.out.println("PASS ordinary market router and SQLite checks=" + fx.checks());
         return;
       }
+      if (args.length == 1 && "--ordinary-cash".equals(args[0])) {
+        firstRollback(fx);
+        trade(fx);
+        cash(fx);
+        System.out.println("PASS ordinary cash register purchase cancel checks=" + fx.checks());
+        return;
+      }
+      if (args.length == 1 && "--ordinary-first-install".equals(args[0])) {
+        firstRollback(fx);
+        System.out.println("PASS ordinary first ledger install and rollback checks=" + fx.checks());
+        return;
+      }
       fx.check(P12StockSaveBridge.isEnabled(), "stock bridge disabled by default");
       firstRollback(fx);
       trade(fx);

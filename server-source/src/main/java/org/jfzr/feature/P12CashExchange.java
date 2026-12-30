@@ -49,23 +49,7 @@ final class P12CashExchange {
       return handleCashExchangeRegister(stateDao, characterId, clientSession, packet, overrides);
     }
     if (opcode == OP_CASH_EXCHANGE_UNREGISTER) {
-      byte[] body = EconomyEnvelope.body(clientSession, packet, 8, 8);
-      long orderId = body == null ? 0L : new PacketReader(body).u64();
-      if (orderId <= 0L) {
-        overrides.put("Result", 1);
-        return true;
-      }
-      P12StockSaveBridge.StockActionResult stock =
-          P12StockSaveBridge.unregisterCashExchangeGoldAtomic(stateDao, characterId, orderId);
-      if (stock.rejected()) {
-        overrides.put("Result", 1);
-      } else if (stock.applied()) {
-        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
-      } else {
-        stateDao.updateCashExchangeStatus(orderId, characterId, "CANCELLED");
-      }
-      overrides.put("OidCashExchange", orderId);
-      return true;
+      return handleCashExchangeUnregister(stateDao, characterId, clientSession, packet, overrides);
     }
     if (opcode == OP_CASH_EXCHANGE_BUY_INFO) {
       double[] stats = stateDao.loadCashExchangeSummary(characterId, true);
@@ -80,6 +64,31 @@ final class P12CashExchange {
       return handleCashExchangeBuyGold(stateDao, characterId, clientSession, packet, overrides);
     }
     return false;
+  }
+
+  private static boolean handleCashExchangeUnregister(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
+    byte[] body = EconomyEnvelope.body(clientSession, packet, 8, 8);
+    long orderId = body == null ? 0L : new PacketReader(body).u64();
+    if (orderId <= 0L) {
+      overrides.put("Result", 1);
+      return true;
+    }
+    P12StockSaveBridge.StockActionResult stock =
+        P12StockSaveBridge.unregisterCashExchangeGoldAtomic(stateDao, characterId, orderId);
+    if (stock.rejected()) {
+      overrides.put("Result", 1);
+    } else if (stock.applied()) {
+      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+    } else {
+      stateDao.updateCashExchangeStatus(orderId, characterId, "CANCELLED");
+    }
+    overrides.put("OidCashExchange", orderId);
+    return true;
   }
 
   private static boolean handleCashExchangeRegister(

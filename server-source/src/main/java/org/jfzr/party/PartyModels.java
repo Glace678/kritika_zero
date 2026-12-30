@@ -293,7 +293,9 @@ public final class PartyModels {
     writeWString(w, p == null ? "" : p.stageId());
     writeWString(w, p == null ? "0" : Integer.toString(p.difficulty()));
     int count = p == null ? 0 : p.members().size();
-    w.u32(count).u32(p == null ? MAX_PARTY_SIZE : p.maxMemberCount()).u8(isMyParty ? 1 : 0);
+    w.u32(count);
+    w.u32(p == null ? MAX_PARTY_SIZE : p.maxMemberCount());
+    w.u8(isMyParty ? 1 : 0);
     w.u16(TAG_PARTY_MEMBERS_FIELD).u16(TAG_ARRAY_TYPE).u32(count);
     if (p != null) {
       for (int i = 0; i < count; i++) {

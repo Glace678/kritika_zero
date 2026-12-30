@@ -60,23 +60,14 @@ final class LedgerSchema {
 
   static void install(Connection connection) throws SQLException {
     try (var statement = connection.createStatement()) {
-      try (var rows = statement.executeQuery("PRAGMA foreign_keys")) {
-        if (!rows.next() || rows.getInt(1) != 1) {
-          throw new SQLException("Ledger requires SQLite foreign keys");
-        }
-      }
+      requireForeignKeys(statement);
       statement.execute("""
           CREATE TABLE IF NOT EXISTS economy_ledger_version (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL
           ) STRICT
           """);
-      try (var rows = statement.executeQuery("SELECT version FROM economy_ledger_version WHERE singleton=1")) {
-        if (rows.next()) {
-          if (rows.getInt(1) != 1) {
-            throw new SQLException("Unsupported ledger version");
-          }
-          return;
-        }
+      if (hasCurrentVersion(statement)) {
+        return;
       }
       statement.execute(CREATE_TRANSACTION);
       statement.execute(CREATE_JOURNAL);
@@ -87,6 +78,26 @@ final class LedgerSchema {
           "tx_id=NEW.tx_id OR request_key=NEW.request_key");
       immutable(statement, "economy_uid_split", "child_uid=NEW.child_uid");
       statement.execute("INSERT INTO economy_ledger_version VALUES(1,1)");
+    }
+  }
+
+  private static void requireForeignKeys(Statement statement) throws SQLException {
+    try (var rows = statement.executeQuery("PRAGMA foreign_keys")) {
+      if (!rows.next() || rows.getInt(1) != 1) {
+        throw new SQLException("Ledger requires SQLite foreign keys");
+      }
+    }
+  }
+
+  private static boolean hasCurrentVersion(Statement statement) throws SQLException {
+    try (var rows = statement.executeQuery("SELECT version FROM economy_ledger_version WHERE singleton=1")) {
+      if (!rows.next()) {
+        return false;
+      }
+      if (rows.getInt(1) != 1) {
+        throw new SQLException("Unsupported ledger version");
+      }
+      return true;
     }
   }
 
