@@ -61,7 +61,10 @@ public final class TitleSelection {
       TitleLifecycle.MetaRow meta,
       long expiresAt) {}
 
-  private record ScanResult(List<SelectedDetail> active, List<Integer> expiredSlots, List<String> expiredIds) {}
+  private record ExpiredSlot(int slot, long oid) {}
+
+  private record ScanResult(
+      List<SelectedDetail> active, List<ExpiredSlot> expiredSlots, List<String> expiredIds) {}
 
   private static long nowEpochSec() {
     return Instant.now().getEpochSecond();
@@ -276,10 +279,7 @@ public final class TitleSelection {
     try (Connection connection = db.open()) {
       ScanResult scan = scanSelected(connection, owner, nowEpochSec);
       if (!scan.expiredSlots().isEmpty()) {
-        try (var txn = new WriteTxn(connection)) {
-          deleteSlots(connection, owner, scan.expiredSlots());
-          txn.commit();
-        }
+        scan = pruneExpiredInTxn(connection, owner, nowEpochSec);
       }
       var points = new TreeMap<String, Double>();
       for (SelectedDetail detail : scan.active()) {
@@ -291,11 +291,23 @@ public final class TitleSelection {
     }
   }
 
+  private static ScanResult pruneExpiredInTxn(
+      Connection connection, long owner, long nowEpochSec) throws SQLException {
+    try (var txn = new WriteTxn(connection)) {
+      ScanResult fresh = scanSelected(connection, owner, nowEpochSec);
+      if (!fresh.expiredSlots().isEmpty()) {
+        deleteSlots(connection, owner, fresh.expiredSlots());
+        txn.commit();
+      }
+      return fresh;
+    }
+  }
+
   private static ScanResult scanSelected(Connection connection, long owner, long nowEpochSec)
       throws SQLException {
     boolean hasMeta = TitleLifecycle.hasMetaTable(connection);
     var active = new ArrayList<SelectedDetail>();
-    var expiredSlots = new ArrayList<Integer>();
+    var expiredSlots = new ArrayList<ExpiredSlot>();
     var expiredIds = new ArrayList<String>();
     try (var findP =
         connection.prepareStatement(
@@ -322,7 +334,7 @@ public final class TitleSelection {
       long nowEpochSec,
       java.sql.ResultSet rows,
       List<SelectedDetail> active,
-      List<Integer> expiredSlots,
+      List<ExpiredSlot> expiredSlots,
       List<String> expiredIds)
       throws SQLException {
     int slot = rows.getInt(1);
@@ -332,7 +344,7 @@ public final class TitleSelection {
     var meta = TitleLifecycle.readMeta(connection, hasMeta, owner, titleId);
     long expiresAt = TitleLifecycle.resolveExpiresAt(meta, definition);
     if (!TitleLifecycle.isActiveAt(expiresAt, nowEpochSec)) {
-      expiredSlots.add(slot);
+      expiredSlots.add(new ExpiredSlot(slot, oid));
       expiredIds.add(titleId);
       return;
     }
@@ -351,11 +363,15 @@ public final class TitleSelection {
             definition.periodStatus()));
   }
 
-  private static void deleteSlots(Connection connection, long owner, List<Integer> slots)
+  private static void deleteSlots(Connection connection, long owner, List<ExpiredSlot> slots)
       throws SQLException {
-    for (int slot : slots) {
+    for (ExpiredSlot expired : slots) {
       DailyMissionService.change(
-          connection, "DELETE FROM p4_selected_title WHERE character_id=? AND slot=?", owner, slot);
+          connection,
+          "DELETE FROM p4_selected_title WHERE character_id=? AND slot=? AND oid=?",
+          owner,
+          expired.slot(),
+          expired.oid());
     }
   }
 }

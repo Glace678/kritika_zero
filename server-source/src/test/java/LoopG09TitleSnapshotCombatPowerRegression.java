@@ -17,6 +17,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
@@ -1013,6 +1016,11 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
   private static void testRenewAtAdvancesStatusRevision(Path tempDir) throws Exception {
     Path dbPath = tempDir.resolve("title-renew-revision.db");
     long now = 1_765_000_000L;
+  private static void testBonusSummaryConcurrentReplaceAndRenew(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("title-bonus-summary-concurrent.db");
+    long baseNow = 1_765_000_000L;
+    long expiredAt = baseNow - 60L;
+
     try (Database db = openSoloDb(dbPath)) {
       seedTitleSchema(db);
       exec(
@@ -1027,6 +1035,15 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
               + "vip_point INTEGER,"
               + "membership_expire TEXT)");
       exec(db, "ALTER TABLE game_character ADD COLUMN account_id INTEGER DEFAULT 1");
+          "INSERT INTO quest_title_definition VALUES('Title_Timed_2',"
+              + "'<item><PeriodOption><Days value=\"3\"/>"
+              + "<Status type=\"associative_array\">"
+              + "<item type=\"pair\"><key value=\"AttackPower\"/><value value=\"40\"/></item>"
+              + "</Status></PeriodOption></item>')");
+      exec(
+          db,
+          "INSERT INTO character_quest_title(character_id, title_id, source_quest)"
+              + " VALUES(1, 'Title_Timed_2', 'Q7')");
       exec(
           db,
           "INSERT INTO character_quest_title_meta(character_id, title_id, event_options, expires_at)"
@@ -1067,6 +1084,174 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
           "rejected renewAt must not bump p3_status_revision");
     }
     System.out.println("PASS title renew revision: renewAt strictly increments p3_status_revision and Phase3Gear.revision()");
+              + (baseNow + 3600L)
+              + "),(1, 'Title_Timed_2', '', "
+              + (baseNow + 3600L)
+              + ")");
+
+      long permOid =
+          queryLong(
+              db,
+              "SELECT oid FROM character_quest_title WHERE character_id=1 AND title_id='Title_Perm'");
+      long timedOid =
+          queryLong(
+              db,
+              "SELECT oid FROM character_quest_title WHERE character_id=1 AND title_id='Title_Timed'");
+
+      // Case 1: Slot 0 has expired Title_Timed; concurrent writer replaces slot 0 with Title_Perm
+      // while bonusSummary is between its read-only pre-check and WriteTxn.
+      TitleSelection.setAt(db, 1L, 0, "Title_Timed", baseNow);
+      exec(
+          db,
+          "UPDATE character_quest_title_meta SET expires_at="
+              + expiredAt
+              + " WHERE character_id=1 AND title_id='Title_Timed'");
+
+      var case1Summary =
+          runBonusSummaryWhileWriterHoldsTxn(
+              db,
+              baseNow,
+              writerConn -> {
+                try (Statement st = writerConn.createStatement()) {
+                  st.execute(
+                      "UPDATE p4_selected_title SET oid="
+                          + permOid
+                          + " WHERE character_id=1 AND slot=0");
+                }
+              });
+      check(
+          queryLong(db, "SELECT oid FROM p4_selected_title WHERE character_id=1 AND slot=0")
+              == permOid,
+          "concurrently replaced valid permanent title in slot 0 must not be deleted by stale expiry cleanup");
+      check(
+          case1Summary.expiredUnequipped().isEmpty()
+              && case1Summary.equipped().size() == 1
+              && "Title_Perm".equals(case1Summary.equipped().get(0).id())
+              && Double.compare(case1Summary.totalBonuses().get("AttackPower"), 120.0) == 0,
+          "bonusSummary must return fresh post-recheck active permanent title");
+
+      // Case 2: Slot 0 has expired Title_Timed; concurrent writer renews Title_Timed before
+      // bonusSummary enters WriteTxn.
+      exec(db, "DELETE FROM p4_selected_title WHERE character_id=1");
+      exec(
+          db,
+          "INSERT INTO p4_selected_title(character_id, slot, oid) VALUES(1, 0, " + timedOid + ")");
+      var case2Summary =
+          runBonusSummaryWhileWriterHoldsTxn(
+              db,
+              baseNow,
+              writerConn -> {
+                try (Statement st = writerConn.createStatement()) {
+                  st.execute(
+                      "UPDATE character_quest_title_meta SET expires_at="
+                          + (baseNow + 7200L)
+                          + " WHERE character_id=1 AND title_id='Title_Timed'");
+                }
+              });
+      check(
+          queryLong(db, "SELECT oid FROM p4_selected_title WHERE character_id=1 AND slot=0")
+              == timedOid,
+          "concurrently renewed title in slot 0 must not be deleted by stale expiry cleanup");
+      check(
+          case2Summary.expiredUnequipped().isEmpty()
+              && case2Summary.equipped().size() == 1
+              && "Title_Timed".equals(case2Summary.equipped().get(0).id())
+              && Double.compare(case2Summary.totalBonuses().get("AttackPower"), 100.0) == 0
+              && Double.compare(case2Summary.totalBonuses().get("CriticalRating"), 50.0) == 0,
+          "bonusSummary must return fresh post-recheck renewed timed title");
+
+      // Case 3: Slot 0 & slot 1 are both expired; concurrent writer replaces slot 0 with Title_Perm
+      // while slot 1 remains expired. Only slot 1 should be deleted.
+      exec(db, "DELETE FROM p4_selected_title WHERE character_id=1");
+      exec(
+          db,
+          "UPDATE character_quest_title_meta SET expires_at="
+              + (baseNow + 3600L)
+              + " WHERE character_id=1 AND title_id IN ('Title_Timed','Title_Timed_2')");
+      TitleSelection.setAt(db, 1L, 0, "Title_Timed", baseNow);
+      TitleSelection.setAt(db, 1L, 1, "Title_Timed_2", baseNow);
+      exec(
+          db,
+          "UPDATE character_quest_title_meta SET expires_at="
+              + expiredAt
+              + " WHERE character_id=1 AND title_id IN ('Title_Timed','Title_Timed_2')");
+
+      var case3Summary =
+          runBonusSummaryWhileWriterHoldsTxn(
+              db,
+              baseNow,
+              writerConn -> {
+                try (Statement st = writerConn.createStatement()) {
+                  st.execute(
+                      "UPDATE p4_selected_title SET oid="
+                          + permOid
+                          + " WHERE character_id=1 AND slot=0");
+                }
+              });
+      check(
+          queryLong(db, "SELECT count(*) FROM p4_selected_title WHERE character_id=1") == 1L
+              && queryLong(db, "SELECT oid FROM p4_selected_title WHERE character_id=1 AND slot=0")
+                  == permOid,
+          "only still-expired slot 1 should be deleted; replaced slot 0 must remain");
+      check(
+          case3Summary.expiredUnequipped().equals(List.of("Title_Timed_2"))
+              && case3Summary.equipped().size() == 1
+              && "Title_Perm".equals(case3Summary.equipped().get(0).id()),
+          "bonusSummary must report only still-expired Title_Timed_2 and keep Title_Perm equipped");
+    }
+    System.out.println(
+        "PASS title bonusSummary concurrent replace/renew: WriteTxn recheck & (character_id, slot, oid) delete");
+  }
+
+  @FunctionalInterface
+  private interface SqlConsumer {
+    void accept(Connection conn) throws Exception;
+  }
+
+  private static TitleSelection.BonusSummary runBonusSummaryWhileWriterHoldsTxn(
+      Database db, long nowEpochSec, SqlConsumer writerAction) throws Exception {
+    var summaryRef = new AtomicReference<TitleSelection.BonusSummary>();
+    var errorRef = new AtomicReference<Throwable>();
+    var readerStarted = new CountDownLatch(1);
+
+    try (Connection writerConn = db.open();
+        Statement writerSt = writerConn.createStatement()) {
+      writerSt.execute("BEGIN IMMEDIATE");
+      try {
+        writerAction.accept(writerConn);
+
+        Thread reader =
+            new Thread(
+                () -> {
+                  readerStarted.countDown();
+                  try {
+                    summaryRef.set(TitleSelection.bonusSummary(db, 1L, nowEpochSec));
+                  } catch (Throwable t) {
+                    errorRef.set(t);
+                  }
+                },
+                "title-bonus-summary-race-reader");
+        reader.start();
+        check(readerStarted.await(5, TimeUnit.SECONDS), "reader thread failed to start");
+        // Allow reader's read-only pre-check scanSelected() to observe the pre-commit expired
+        // snapshot and block on WriteTxn's BEGIN IMMEDIATE before we commit.
+        Thread.sleep(150L);
+        writerSt.execute("COMMIT");
+        reader.join(5000L);
+        check(!reader.isAlive(), "reader thread did not finish in time");
+      } catch (Exception e) {
+        try {
+          writerSt.execute("ROLLBACK");
+        } catch (Exception ignored) {
+          // Best-effort rollback on failure.
+        }
+        throw e;
+      }
+    }
+    if (errorRef.get() != null) {
+      throw new AssertionError("reader thread failed", errorRef.get());
+    }
+    return summaryRef.get();
   }
 
   public static void main(String[] args) throws Exception {
@@ -1074,6 +1259,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
     try {
       testTitleLifecycleAndRenewal(tempDir);
       testRenewalGuardsAndMissingMetaTimedTitle(tempDir);
+      testBonusSummaryConcurrentReplaceAndRenew(tempDir);
       testCombatPowerPrecisionAndBounds(tempDir);
       testSnapshotProjectionAndReloginParity(tempDir);
       testExpiryClampAndMissingMetaFallback(tempDir);
