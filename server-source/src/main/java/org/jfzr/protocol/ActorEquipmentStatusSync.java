@@ -87,10 +87,11 @@ public final class ActorEquipmentStatusSync {
     reportWornOptions(gameContext, clientSession, result);
     Double maxHp = (Double) sortedLookup.get("MaxHp");
     if (maxHp != null && Double.isFinite(maxHp) && maxHp > 0.0) {
-      clientSession.combatPlayerHp(
+      boolean refillMaxHp =
           clientSession.combatPlayerHp() < 0.0
-              ? maxHp
-              : Math.min(clientSession.combatPlayerHp(), maxHp));
+              || (clientSession.villageEntry() && clientSession.combatPlayerHp() <= 0.0);
+      clientSession.combatPlayerHp(
+          refillMaxHp ? maxHp : Math.min(clientSession.combatPlayerHp(), maxHp));
     }
 
     log.info(

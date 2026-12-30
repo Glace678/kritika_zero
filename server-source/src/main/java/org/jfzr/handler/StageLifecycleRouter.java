@@ -120,6 +120,8 @@ final class StageLifecycleRouter {
       clientSession.dungeonRunId(null);
       clientSession.dungeonRunStartedAtMillis(0L);
     }
+    clientSession.combatPlayerHp(-1.0);
+    clientSession.combatHits(0);
     clientSession.sectorResetStage(clientSession.currentStage());
     clientSession.stageRoom().combat().resetSectorClear();
     log.info("[Game]   ★进入关卡 {} ⇒ 已重置清场/怪物 Serial 状态（段下发前）", clientSession.currentStage());
