@@ -5,6 +5,7 @@
 package org.jfzr.crypto;
 
 import java.util.Arrays;
+import java.util.Objects;
 
 public final class IdentityCryptor implements ICryptor {
   public static final IdentityCryptor INSTANCE = new IdentityCryptor();
@@ -23,14 +24,28 @@ public final class IdentityCryptor implements ICryptor {
 
   @Override
   public byte[] encode(byte[] payload, int encodeIndex, int inputEncodeIndex) {
+    Objects.requireNonNull(payload, "payload");
+    Objects.checkFromIndexSize(encodeIndex, inputEncodeIndex, payload.length);
     return inputEncodeIndex == payload.length && encodeIndex == 0
-        ? (byte[]) payload.clone()
+        ? payload.clone()
         : Arrays.copyOfRange(payload, encodeIndex, encodeIndex + inputEncodeIndex);
   }
 
   @Override
   public byte[] decode(byte[] payload, int decodeIndex, int inputDecodeIndex) {
     return this.encode(payload, decodeIndex, inputDecodeIndex);
+  }
+
+  @Override
+  public void encodeInPlace(byte[] frame, int offset, int length) {
+    Objects.requireNonNull(frame, "frame");
+    Objects.checkFromIndexSize(offset, length, frame.length);
+  }
+
+  @Override
+  public void decodeInPlace(byte[] frame, int offset, int length) {
+    Objects.requireNonNull(frame, "frame");
+    Objects.checkFromIndexSize(offset, length, frame.length);
   }
 
   @Override
