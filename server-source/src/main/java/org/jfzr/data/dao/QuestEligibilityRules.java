@@ -7,7 +7,7 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.time.DayOfWeek;
+import java.time.LocalDate;
 import java.util.List;
 import org.jfzr.feature.DailyGrants;
 
@@ -46,11 +46,17 @@ final class QuestEligibilityRules {
 
   static String cycle(
       Connection inputConnection, long cycleId, QuestRulesDao.Rule inputRule) throws Exception {
+    return cycle(inputConnection, cycleId, inputRule, DailyGrants.businessDay());
+  }
+
+  static String cycle(
+      Connection inputConnection, long cycleId, QuestRulesDao.Rule inputRule, LocalDate businessDay)
+      throws Exception {
     String currentCategory = inputRule.category();
 
     return switch (currentCategory) {
-      case "DAILY", "LIMIT_DAILY" -> DailyGrants.businessDay().toString();
-      case "WEEKLY" -> DailyGrants.businessDay().with(DayOfWeek.MONDAY).toString();
+      case "DAILY", "LIMIT_DAILY" -> businessDay.toString();
+      case "WEEKLY" -> DailyGrants.businessWeek(businessDay).toString();
       case "REPEAT" ->
           Long.toString(
               number(
@@ -71,6 +77,11 @@ final class QuestEligibilityRules {
 
   static String eligibilityFailure(Connection db, long owner, QuestRulesDao.Rule rule,
       boolean allowAboveMaximum) throws Exception {
+    return eligibilityFailure(db, owner, rule, allowAboveMaximum, DailyGrants.businessDay());
+  }
+
+  static String eligibilityFailure(Connection db, long owner, QuestRulesDao.Rule rule,
+      boolean allowAboveMaximum, LocalDate businessDay) throws Exception {
     if (rule == null) {
       return "UNKNOWN_QUEST";
     }
@@ -90,7 +101,7 @@ final class QuestEligibilityRules {
         return "ACCEPT_LEVEL_REQUIRED|" + actor.level() + "|" + range;
       }
     }
-    String cycle = cycle(db, owner, rule);
+    String cycle = cycle(db, owner, rule, businessDay);
     String cycleFailure = cycleHistoryFailure(db, owner, rule, cycle);
     if (!cycleFailure.isEmpty()) {
       return cycleFailure;

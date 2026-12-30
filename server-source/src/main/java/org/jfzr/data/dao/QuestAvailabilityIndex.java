@@ -6,7 +6,6 @@ package org.jfzr.data.dao;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.BitSet;
@@ -270,7 +269,7 @@ final class QuestAvailabilityIndex {
   static final class AvailabilityState {
     private final Connection connection;
     private final long owner;
-    private final LocalDate day = DailyGrants.businessDay();
+    private final LocalDate day;
     private final Set<String> history = new HashSet<>();
     private final Set<String> existing = new HashSet<>();
     private final Set<String> active = new HashSet<>();
@@ -280,8 +279,13 @@ final class QuestAvailabilityIndex {
     private final Set<LicenseKey> licenses = new HashSet<>();
 
     private AvailabilityState(Connection inputConnection, long owner) throws Exception {
+      this(inputConnection, owner, DailyGrants.businessDay());
+    }
+
+    AvailabilityState(Connection inputConnection, long owner, LocalDate day) throws Exception {
       this.connection = inputConnection;
       this.owner = owner;
+      this.day = day;
       this.loadQuests();
       this.loadRewards();
       this.loadLicenses();
@@ -337,7 +341,7 @@ final class QuestAvailabilityIndex {
       }
     }
 
-    private boolean eligible(AcceptRule rule) throws Exception {
+    boolean eligible(AcceptRule rule) throws Exception {
       if (!rule.supported() || !cycleEligible(rule)) {
         return false;
       }
@@ -376,11 +380,11 @@ final class QuestAvailabilityIndex {
       return true;
     }
 
-    private boolean cycleEligible(AcceptRule rule) {
+    boolean cycleEligible(AcceptRule rule) {
       long repeatCompleted = this.cycleCount.getOrDefault(rule.id(), 0L);
       String cycle = switch (rule.category()) {
         case "DAILY", "LIMIT_DAILY" -> this.day.toString();
-        case "WEEKLY" -> this.day.with(DayOfWeek.MONDAY).toString();
+        case "WEEKLY" -> DailyGrants.businessWeek(this.day).toString();
         case "REPEAT" -> Long.toString(repeatCompleted);
         default -> "once";
       };
