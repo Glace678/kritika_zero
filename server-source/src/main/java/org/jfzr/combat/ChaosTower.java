@@ -357,11 +357,11 @@ public final class ChaosTower {
     if (characterId <= 0) {
       return requested;
     }
-    int persisted = ChaosTowerPlanFiles.loadSelectedDifficulty(db, characterId);
-    if ((requested <= 0 || requested == 1) && persisted > 0 && plan.floors.containsKey(persisted)) {
-      return persisted;
+    int resolved = ChaosTowerPlanFiles.resolveAuthorizedDifficulty(db, plan, characterId, requested);
+    if (resolved <= 0) {
+      throw new IllegalArgumentException("chaos tower difficulty locked or invalid");
     }
-    return requested;
+    return resolved;
   }
 
   private static void collectRooms(

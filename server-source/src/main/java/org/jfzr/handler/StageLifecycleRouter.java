@@ -195,7 +195,7 @@ final class StageLifecycleRouter {
     boolean entered = false;
     try {
       org.jfzr.combat.ChaosTower[] preparedTower = new org.jfzr.combat.ChaosTower[1];
-      Runnable beforeDebit = buildChaosTowerPrebuilder(game, request, preparedTower);
+      Runnable beforeDebit = buildChaosTowerPrebuilder(game, clientSession, request, preparedTower);
       EntryTxnState state = new EntryTxnState();
       StageEntryResourceTxn.BeforeCommitHook beforeCommit =
           (conn, entryRecorded) ->
@@ -212,7 +212,10 @@ final class StageLifecycleRouter {
   }
 
   private static Runnable buildChaosTowerPrebuilder(
-      GameHandler game, StartStagePacket.Result request, org.jfzr.combat.ChaosTower[] preparedTower) {
+      GameHandler game,
+      Session clientSession,
+      StartStagePacket.Result request,
+      org.jfzr.combat.ChaosTower[] preparedTower) {
     if (request == null
         || request.handle() != org.jfzr.protocol.ItemHash.of(org.jfzr.combat.ChaosTower.ID)) {
       return null;
@@ -222,6 +225,7 @@ final class StageLifecycleRouter {
             org.jfzr.combat.ChaosTower.create(
                 game.ctx.database(),
                 Path.of(game.ctx.config().effectiveResourceRoot()),
+                clientSession.characterId(),
                 request.difficulty(),
                 ThreadLocalRandom.current());
   }
