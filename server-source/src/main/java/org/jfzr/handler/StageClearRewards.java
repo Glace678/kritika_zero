@@ -50,17 +50,21 @@ final class StageClearRewards {
         currentBody.length,
         Hex.toHex(currentBody, 0, Math.min(currentBody.length, 60)));
     String stageId = clientSession.currentStage();
-    if (!clientSession.villageEntry() && stageId != null && !stageId.isBlank()
-        && !settleDungeonClear(game, clientSession, stageId, currentBody)) {
-      return;
+    byte[] ackBody = currentBody;
+    if (!clientSession.villageEntry() && stageId != null && !stageId.isBlank()) {
+      float clearTimeSec = resolveClearPlayTime(clientSession);
+      ackBody = rewriteClearBody(currentBody, clearTimeSec);
+      if (!settleDungeonClear(game, clientSession, stageId, clearTimeSec, ackBody)) {
+        return;
+      }
     }
-    game.ctx.sendPacket(clientSession, new Packet(F_STAGE_CLEAR, currentBody));
-    log.info("[Game] StageClear -> 0x2245 ack ({}B)", currentBody.length);
+    game.ctx.sendPacket(clientSession, new Packet(F_STAGE_CLEAR, ackBody));
+    log.info("[Game] StageClear -> 0x2245 ack ({}B)", ackBody.length);
   }
 
   /** Only a committed reward or its already-committed replay can acknowledge a dungeon clear. */
   private static boolean settleDungeonClear(
-      GameHandler game, Session session, String stageId, byte[] body) {
+      GameHandler game, Session session, String stageId, float clearTimeSec, byte[] body) {
     if (!hasClearAuthority(session, stageId)) {
       return false;
     }
@@ -69,7 +73,7 @@ final class StageClearRewards {
       return false;
     }
     var result = commitStageClear(game, character.id(), session.dungeonRunId(),
-        stageId, resolveDifficultyName(game, session.dungeonDifficulty()), readClearPlayTime(body), body);
+        stageId, resolveDifficultyName(game, session.dungeonDifficulty()), clearTimeSec, body);
     if (result.committed()) {
       publishClearUpdates(game, session, character, stageId, result);
       return true;
@@ -97,12 +101,20 @@ final class StageClearRewards {
     return true;
   }
 
-  private static float readClearPlayTime(byte[] body) {
-    if (body == null || body.length < 4) {
-      return 0.0F;
+  private static float resolveClearPlayTime(Session session) {
+    long startedAt = session.dungeonRunStartedAtMillis();
+    return startedAt > 0L
+        ? Math.max(0.0F, (float) (System.currentTimeMillis() - startedAt) / 1000.0F)
+        : 0.0F;
+  }
+
+  private static byte[] rewriteClearBody(byte[] body, float clearTimeSec) {
+    if (body.length < 4) {
+      return body;
     }
-    float value = ByteBuffer.wrap(body, 0, 4).order(ByteOrder.LITTLE_ENDIAN).getFloat();
-    return Float.isFinite(value) && value >= 0.0F ? value : 0.0F;
+    byte[] copy = body.clone();
+    ByteBuffer.wrap(copy, 0, 4).order(ByteOrder.LITTLE_ENDIAN).putFloat(clearTimeSec);
+    return copy;
   }
 
   private static String resolveDifficultyName(GameHandler game, int wireValue) {
