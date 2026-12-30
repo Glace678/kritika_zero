@@ -145,16 +145,50 @@ final class EscrowExtendedMetadataSnapshot {
         """);
   }
 
-  static void rejectExistingSnapshots(Connection connection, long itemUid) throws SQLException {
+  static boolean hasSnapshot(Connection connection, long itemUid) throws SQLException {
     for (TableSpec spec : SPECS) {
-      long existing = EscrowMetadataSnapshot.count(
-          connection,
-          "SELECT count(*) FROM " + spec.snapshotTable() + " WHERE item_uid=?",
-          itemUid);
-      if (existing != 0L) {
-        throw new IllegalStateException(
-            "Escrow metadata snapshot already exists for UID: " + itemUid);
+      if (TradeModels.tableExists(connection, spec.snapshotTable())
+          && EscrowMetadataSnapshot.count(
+                  connection,
+                  "SELECT count(*) FROM " + spec.snapshotTable() + " WHERE item_uid=?",
+                  itemUid)
+              != 0L) {
+        return true;
       }
+    }
+    return false;
+  }
+
+  static void rekey(Connection connection, long oldUid, long newUid) throws SQLException {
+    if (oldUid == newUid) {
+      return;
+    }
+    for (TableSpec spec : SPECS) {
+      if (TradeModels.tableExists(connection, spec.snapshotTable())) {
+        EconomyTransaction.change(
+            connection,
+            "UPDATE " + spec.snapshotTable() + " SET item_uid=? WHERE item_uid=?",
+            newUid,
+            oldUid);
+      }
+    }
+  }
+
+  static void discard(Connection connection, long itemUid) throws SQLException {
+    for (TableSpec spec : SPECS) {
+      if (TradeModels.tableExists(connection, spec.snapshotTable())) {
+        EconomyTransaction.change(
+            connection,
+            "DELETE FROM " + spec.snapshotTable() + " WHERE item_uid=?",
+            itemUid);
+      }
+    }
+  }
+
+  static void rejectExistingSnapshots(Connection connection, long itemUid) throws SQLException {
+    if (hasSnapshot(connection, itemUid)) {
+      throw new IllegalStateException(
+          "Escrow metadata snapshot already exists for UID: " + itemUid);
     }
   }
 
