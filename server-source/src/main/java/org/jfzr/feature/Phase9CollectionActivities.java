@@ -11,8 +11,12 @@ import java.util.*;
 import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.Phase9Wire;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class Phase9CollectionActivities {
+  private static final Logger LOG = LoggerFactory.getLogger(Phase9CollectionActivities.class);
+
   public static final Set<Integer> SUPPORTED_OPCODES = Set.of(
       0x544F, 0xE292, 0x70F6, 0x24FC, 0x1CDC, 0x9077, 0xF3B8, 0x9510,
       0x3913, 0x2267, 0x0BA8, 0x4C4B, 0xAA10, 0x70E6, 0x632F, 0x7151,
@@ -73,14 +77,22 @@ public final class Phase9CollectionActivities {
               Phase9Endgame.one(
                   connection, "SELECT account_id FROM game_character WHERE id=?", ctx.who);
           for (String item : currentEntry.targetItems()) {
-            Phase9Endgame.require(
-                one(
-                        connection,
-                        "SELECT count(*) FROM character_inventory WHERE character_id=? AND"
-                            + " item_id=? AND stack_count>0",
-                        ctx.who,
-                        item)
-                    > 0);
+            if (!hasEligibleCollectionItem(connection, ctx.who, item)) {
+              String reason = diagnoseIneligibleItem(connection, ctx.who, item);
+              LOG.debug(
+                  "Rejected collection={} character={} item={} reason={}",
+                  id,
+                  ctx.who,
+                  item,
+                  reason);
+              throw new IllegalArgumentException(
+                  "Ineligible collection item: collection="
+                      + id
+                      + ", item="
+                      + item
+                      + ", reason="
+                      + reason);
+            }
           }
           return exec(
                   connection,
@@ -91,6 +103,81 @@ public final class Phase9CollectionActivities {
                   id)
               > 0;
         });
+  }
+
+  static boolean hasEligibleCollectionItem(
+      Connection connection, long characterId, String itemId) throws SQLException {
+    Set<String> cols = inventoryColumns(connection);
+    return countInventoryMatches(connection, characterId, itemId, cols, true, true, true) > 0;
+  }
+
+  static String diagnoseIneligibleItem(
+      Connection connection, long characterId, String itemId) throws SQLException {
+    if (one(
+            connection,
+            "SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id=?",
+            characterId,
+            itemId)
+        <= 0) {
+      return "missing_item";
+    }
+    Set<String> cols = inventoryColumns(connection);
+    if (countInventoryMatches(connection, characterId, itemId, cols, false, false, false) <= 0) {
+      return "empty_stack";
+    }
+    if (cols.contains("equipped")
+        && countInventoryMatches(connection, characterId, itemId, cols, true, false, false) <= 0) {
+      return "equipped";
+    }
+    if (cols.contains("slot_index")
+        && countInventoryMatches(connection, characterId, itemId, cols, true, true, false) <= 0) {
+      return "invalid_slot";
+    }
+    if (cols.contains("expire_time")
+        && countInventoryMatches(connection, characterId, itemId, cols, true, true, true) <= 0) {
+      return "expired_or_invalid_expire_time";
+    }
+    return "ineligible";
+  }
+
+  private static Set<String> inventoryColumns(Connection connection) throws SQLException {
+    Set<String> cols = new HashSet<>();
+    try (Statement stmt = connection.createStatement();
+        ResultSet rows = stmt.executeQuery("PRAGMA table_info(character_inventory)")) {
+      while (rows.next()) {
+        String name = rows.getString("name");
+        if (name != null) {
+          cols.add(name.toLowerCase(Locale.ROOT));
+        }
+      }
+    }
+    return cols;
+  }
+
+  private static long countInventoryMatches(
+      Connection connection,
+      long characterId,
+      String itemId,
+      Set<String> cols,
+      boolean requireUnequipped,
+      boolean requireValidSlot,
+      boolean requireUnexpired)
+      throws SQLException {
+    StringBuilder sql =
+        new StringBuilder(
+            "SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id=?"
+                + " AND stack_count>0");
+    if (requireUnequipped && cols.contains("equipped")) {
+      sql.append(" AND coalesce(equipped,0)=0");
+    }
+    if (requireValidSlot && cols.contains("slot_index")) {
+      sql.append(" AND coalesce(slot_index,0)>=0");
+    }
+    if (requireUnexpired && cols.contains("expire_time")) {
+      sql.append(
+          " AND (coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))");
+    }
+    return one(connection, sql.toString(), characterId, itemId);
   }
 
   public static int dispatchOp(Phase9Endgame ctx, Phase9Wire.Request request) throws Exception {

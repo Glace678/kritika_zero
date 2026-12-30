@@ -218,6 +218,15 @@ public final class ReturnVillageTutorialGateRegression {
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
       Session session = bindSession(legacy, channel, NORMAL_STAGE, false);
+      // PR #656 strict gate: level>1 character with enter_count=0 must still be blocked.
+      TownServiceRouter.onReturnVillage(handler, session, new Packet(OP_RETURN_VILLAGE, new byte[0]));
+      List<Packet> blockedWithoutEnter = drain(channel);
+      need(hasOpcode(blockedWithoutEnter, OP_POPUP_NOTICE)
+              && !hasOpcode(blockedWithoutEnter, VillageReturnCodec.RESULT),
+          "character without historical village enter_count must be blocked");
+
+      // Legacy character with historical village entry (enter_count=1, tutorial_done=0) is allowed.
+      ctx.progress().recordVillageEnter(legacy.id(), DEFAULT_VILLAGE, false);
       TownServiceRouter.onReturnVillage(handler, session, new Packet(OP_RETURN_VILLAGE, new byte[0]));
       List<Packet> packets = drain(channel);
       need(hasOpcode(packets, VillageReturnCodec.RESULT),

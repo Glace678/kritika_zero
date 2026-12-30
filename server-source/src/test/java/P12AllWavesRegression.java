@@ -10,6 +10,8 @@ import io.netty.channel.socket.nio.NioSocketChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
@@ -84,13 +86,13 @@ public final class P12AllWavesRegression {
           + "tutorial_id TEXT NOT NULL,PRIMARY KEY(character_id,tutorial_id))");
       statement.execute("INSERT INTO character_tutorial_state VALUES(7001,'TUT_COMBAT_01')");
       statement.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER,"
-          + "name TEXT,level INTEGER,delete_at TEXT)");
+          + "name TEXT,level INTEGER,delete_at TEXT,class_id INTEGER NOT NULL DEFAULT 1)");
       statement.execute("INSERT INTO account(id,login) VALUES (42014002,'AetherTester'),(998877,'BestPal'),"
           + "(998878,'SoulMate'),(998879,'AetherAlly'),(998880,'Spammer'),(998881,'BlockLogin'),(998882,'HostLogin')");
-      statement.execute("INSERT INTO game_character VALUES (7001,42014002,'AetherTester',39,NULL),"
+      statement.execute("INSERT INTO game_character(id,account_id,name,level,delete_at) VALUES (7001,42014002,'AetherTester',39,NULL),"
           + "(7002,998877,'BestPal',33,NULL),(7003,998878,'SoulMate',34,NULL),"
-          + "(7004,998879,'AetherAlly',35,NULL),(7005,998880,'Spammer',36,NULL),"
-          + "(7006,998881,'BlockChar',37,NULL),(7007,998882,'HostChar',38,NULL)");
+          + "(7004,998879,'AetherAlly',65,NULL),(7005,998880,'Spammer',36,NULL),"
+          + "(7006,998881,'BlockChar',37,NULL),(7007,998882,'HostChar',65,NULL)");
     }
   }
 
@@ -101,11 +103,13 @@ public final class P12AllWavesRegression {
         Session actor = makeSession(7001, 42001, "AetherTester");
         actor.accountId(42014002L);
         verifyFriendIdentities(directory, actor);
+        verifySocialMemoSanitization(directory, actor);
         verifyFriendInviteResponseGuards(directory, actor);
         verifyMentorSecurity(directory, actor);
         verifyBlocklistEnforcement(directory, actor);
         verifyBidirectionalCleanupAndBlockAccept(directory);
         verifyTutorialIdentity(directory, actor);
+        verifyAggroTargetRoomState(directory, actor);
       } finally {
         P12WaveRouter.shutdownBatchEngine(directory);
       }
@@ -129,6 +133,47 @@ public final class P12AllWavesRegression {
         P12BinaryWireCodec.decodeReply(
             P12BinaryWireCodec.route(P12EventSessionService.OP_REMOVE_TUTORIAL), sink.get(0).body());
     check("TUT_COMBAT_01".equals(decTut.get("TutorialId")), "0x136A RemoveTutorial second wstring decoded");
+  }
+
+  private static void verifyAggroTargetRoomState(Database database, Session actor) {
+    byte[] identityBody = new PacketWriter().u32(0).u32(actor.playerSerial()).toByteArray();
+    actor.stageRoom().combat().noteFrame(actor, 0, 0x1DD9, identityBody);
+    check(
+        P12ProgressionMiscService.currentAggroTarget(actor.stageRoom()) == null,
+        "room aggro target starts null");
+
+    byte[] setBody =
+        new PacketWriter().bytes(RoleListBuilder.wstr("AetherTester")).u8(1).toByteArray();
+    Map<String, Object> setReply =
+        dispatchAndDecode(database, actor, P12ProgressionMiscService.OP_SET_AGGRO_TARGET, setBody);
+    check("AetherTester".equals(setReply.get("PlayerId")), "0xCD02 set reply PlayerId");
+    check(Boolean.TRUE.equals(setReply.get("IsSet")), "0xCD02 set reply IsSet=true");
+    P12ProgressionMiscService.AggroTargetState active =
+        P12ProgressionMiscService.currentAggroTarget(actor.stageRoom());
+    check(
+        active != null
+            && active.isSet()
+            && active.playerSerial() == actor.playerSerial()
+            && "AetherTester".equals(active.playerName())
+            && active.updatedAtMs() > 0L,
+        "0xCD02 persists room-scoped aggro target state");
+
+    byte[] clearBody =
+        new PacketWriter().bytes(RoleListBuilder.wstr("AetherTester")).u8(0).toByteArray();
+    Map<String, Object> clearReply =
+        dispatchAndDecode(
+            database, actor, P12ProgressionMiscService.OP_SET_AGGRO_TARGET, clearBody);
+    check("AetherTester".equals(clearReply.get("PlayerId")), "0xCD02 clear reply PlayerId");
+    check(Boolean.FALSE.equals(clearReply.get("IsSet")), "0xCD02 clear reply IsSet=false");
+    P12ProgressionMiscService.AggroTargetState cleared =
+        P12ProgressionMiscService.currentAggroTarget(actor.stageRoom());
+    check(
+        cleared != null
+            && !cleared.isSet()
+            && cleared.playerSerial() == actor.playerSerial()
+            && "AetherTester".equals(cleared.playerName())
+            && cleared.updatedAtMs() >= active.updatedAtMs(),
+        "0xCD02 updates room-scoped aggro target state to cleared");
   }
 
   private static void verifyFriendIdentities(Database database, Session clientSession) {
@@ -175,7 +220,7 @@ public final class P12AllWavesRegression {
             new PacketWriter().bytes(RoleListBuilder.wstr("SoulMate")).u64(998878L).toByteArray()),
         sink::add);
     check(
-        "BEST_FRIEND".equals(stateDao.loadFriendRelations(characterId).get("SoulMate")),
+        hasBestFriend(database, characterId, "SoulMate"),
         "Wave 3 BestFriend persisted");
 
     Session bestPal = makeSession(7002, 42002, "BestPal");
@@ -189,7 +234,7 @@ public final class P12AllWavesRegression {
             new PacketWriter().bytes(RoleListBuilder.wstr("AetherTester")).u64(42014002L).toByteArray()),
         sink::add);
     check(
-        "BEST_FRIEND".equals(stateDao.loadFriendRelations(7002).get("AetherTester")),
+        hasBestFriend(database, 7002, "AetherTester"),
         "BestPal incoming best-friend invite persisted");
 
     sink.clear();
@@ -204,7 +249,7 @@ public final class P12AllWavesRegression {
     sink.clear();
     P12WaveRouter.dispatch(
         database, clientSession, new Packet(P12FriendMentorService.OP_CANCEL_BEST_FRIEND, new byte[0]), sink::add);
-    check(!stateDao.loadFriendRelations(characterId).containsKey("SoulMate"), "SoulMate best friend cancelled");
+    check(!hasBestFriend(database, characterId, "SoulMate"), "SoulMate best friend cancelled");
 
     sink.clear();
     P12WaveRouter.dispatch(
@@ -219,6 +264,33 @@ public final class P12AllWavesRegression {
         "0xA682 ResponseAddBestFriend offsets 0/4/12 decoded");
   }
 
+  private static boolean hasBestFriend(Database database, int characterId, String targetLogin) {
+    try (Connection conn = database.open();
+        java.sql.PreparedStatement ps = conn.prepareStatement(
+            "SELECT 1 FROM p12_best_friend_relation WHERE character_id=? AND target_login=? LIMIT 1")) {
+      ps.setInt(1, characterId);
+      ps.setString(2, targetLogin);
+      try (java.sql.ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    } catch (Exception e) {
+      throw new RuntimeException(e);
+    }
+  }
+
+  private static int bestFriendCount(Database database, int characterId) {
+    try (Connection conn = database.open();
+        java.sql.PreparedStatement ps = conn.prepareStatement(
+            "SELECT count(*) FROM p12_best_friend_relation WHERE character_id=?")) {
+      ps.setInt(1, characterId);
+      try (java.sql.ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    } catch (Exception e) {
+      throw new RuntimeException(e);
+    }
+  }
+
   private static Map<String, Object> dispatchAndDecode(
       Database database, Session session, int opcode, byte[] body) {
     List<Packet> sink = new ArrayList<>();
@@ -230,6 +302,113 @@ public final class P12AllWavesRegression {
   private static boolean replySucceeded(Map<String, Object> decoded) {
     Object value = decoded.get("Result");
     return value instanceof Boolean flag ? flag : ((Number) value).intValue() == 0;
+  }
+
+  private static String queryFriendMemo(
+      Database database, int characterId, String targetName, String relationType) throws Exception {
+    boolean best = "BEST_FRIEND".equals(relationType);
+    String sql = best
+        ? "SELECT memo FROM p12_best_friend_relation WHERE character_id=? AND target_login=?"
+        : "SELECT memo FROM p12_friend_relation WHERE character_id=? AND target_name=? AND relation_type=?";
+    try (Connection conn = database.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, targetName);
+      if (!best) {
+        ps.setString(3, relationType);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        check(rs.next(), "missing friend relation row for memo check: " + relationType);
+        return rs.getString(1);
+      }
+    }
+  }
+
+  private static byte[] buildMemoRequest(int opcode, String target, String memo) {
+    PacketWriter writer = new PacketWriter().bytes(RoleListBuilder.wstr(target));
+    if (opcode == P12SocialService.OP_CHANGE_BLOCKING) {
+      writer.bytes(RoleListBuilder.wstr("Memo"));
+    }
+    return writer.bytes(RoleListBuilder.wstr(memo)).toByteArray();
+  }
+
+  private static void verifyMemoRoute(
+      Database database,
+      Session actor,
+      int opcode,
+      String target,
+      String relationType)
+      throws Exception {
+    int charId = actor.characterId();
+    Map<String, Object> normal =
+        dispatchAndDecode(database, actor, opcode, buildMemoRequest(opcode, target, "好友备注 Hello 🌙"));
+    check(replySucceeded(normal), relationType + " normal memo accepted");
+    check("好友备注 Hello 🌙".equals(normal.get("Memo")), relationType + " normal S2C memo");
+    check(
+        "好友备注 Hello 🌙".equals(queryFriendMemo(database, charId, target, relationType)),
+        relationType + " normal DB memo");
+
+    String rawMarkup = "<font color='#ff0000'>hi & ok</font>";
+    String escapedMarkup = "&lt;font color='#ff0000'&gt;hi &amp; ok&lt;/font&gt;";
+    Map<String, Object> markup =
+        dispatchAndDecode(database, actor, opcode, buildMemoRequest(opcode, target, rawMarkup));
+    check(replySucceeded(markup), relationType + " markup memo accepted and escaped");
+    check(escapedMarkup.equals(markup.get("Memo")), relationType + " escaped S2C memo");
+    check(
+        escapedMarkup.equals(queryFriendMemo(database, charId, target, relationType)),
+        relationType + " escaped DB memo");
+
+    String emoji120 = "🌙".repeat(120);
+    Map<String, Object> maxEmoji =
+        dispatchAndDecode(database, actor, opcode, buildMemoRequest(opcode, target, emoji120));
+    check(replySucceeded(maxEmoji), relationType + " 120-emoji memo accepted");
+    check(
+        emoji120.equals(queryFriendMemo(database, charId, target, relationType)),
+        relationType + " 120-emoji DB memo");
+
+    String amp120 = "&".repeat(120);
+    String escapedAmp120 = "&amp;".repeat(120);
+    Map<String, Object> maxEscaped =
+        dispatchAndDecode(database, actor, opcode, buildMemoRequest(opcode, target, amp120));
+    check(replySucceeded(maxEscaped), relationType + " 120-amp memo accepted");
+    check(
+        escapedAmp120.equals(maxEscaped.get("Memo"))
+            && escapedAmp120.equals(queryFriendMemo(database, charId, target, relationType)),
+        relationType + " 120-amp escaped memo");
+
+    for (String bad :
+        List.of(
+            "A".repeat(10_000),
+            "a".repeat(121),
+            "🌙".repeat(121),
+            "hi\u202Eok",
+            "hi\nok",
+            "hi\tok",
+            "hi\u0007ok",
+            "hi\u2028ok",
+            "hi\u2029ok")) {
+      Map<String, Object> rejected =
+          dispatchAndDecode(database, actor, opcode, buildMemoRequest(opcode, target, bad));
+      check(!replySucceeded(rejected), relationType + " invalid memo rejected");
+      check(
+          escapedAmp120.equals(queryFriendMemo(database, charId, target, relationType)),
+          relationType + " rejected memo preserved DB value");
+    }
+
+    Map<String, Object> cleared =
+        dispatchAndDecode(database, actor, opcode, buildMemoRequest(opcode, target, ""));
+    check(replySucceeded(cleared), relationType + " empty memo clears memo");
+    check("".equals(cleared.get("Memo")), relationType + " cleared S2C memo");
+    check(
+        "".equals(queryFriendMemo(database, charId, target, relationType)),
+        relationType + " cleared DB memo");
+  }
+
+  private static void verifySocialMemoSanitization(Database database, Session actor)
+      throws Exception {
+    verifyMemoRoute(database, actor, P12SocialService.OP_CHANGE_MEMO, "AetherAlly", "FRIEND");
+    verifyMemoRoute(database, actor, P12FriendMentorService.OP_UPDATE_BEST_MEMO, "BestPal", "BEST_FRIEND");
+    verifyMemoRoute(database, actor, P12SocialService.OP_CHANGE_BLOCKING, "Spammer", "BLOCKED");
   }
 
   private static void verifyFriendInviteResponseGuards(Database database, Session clientSession) {
@@ -252,7 +431,7 @@ public final class P12AllWavesRegression {
                 database, clientSession, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, declineEstablishedBf)),
         "decline must reject established reciprocal best friend");
     check(
-        "BEST_FRIEND".equals(stateDao.loadFriendRelations(7002).get("AetherTester")),
+        hasBestFriend(database, 7002, "AetherTester"),
         "decline must not delete peer row of established best friend");
 
     check(
@@ -271,7 +450,7 @@ public final class P12AllWavesRegression {
                 database, soulMate, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, declinePendingBf)),
         "decline pending best-friend invite returns Result=0");
     check(
-        stateDao.loadFriendRelations(7004).get("SoulMate") == null,
+        !hasBestFriend(database, 7004, "SoulMate"),
         "decline pending best-friend invite deletes sender row");
     check(
         !replySucceeded(
@@ -356,8 +535,8 @@ public final class P12AllWavesRegression {
   private static void verifyMentorSecurity(Database database, Session actor) throws Exception {
     try (Connection conn = database.open(); Statement st = conn.createStatement()) {
       st.execute("INSERT OR IGNORE INTO account(id,login,banned) VALUES (1,'MentorOneAcc',0),(998891,'BannedAcc',1)");
-      st.execute("INSERT OR IGNORE INTO game_character VALUES "
-          + "(1,1,'MentorOne',70,NULL),(7016,42014002,'AetherAlt',30,NULL),"
+      st.execute("INSERT OR IGNORE INTO game_character(id,account_id,name,level,delete_at) VALUES "
+          + "(1,1,'MentorOne',70,NULL),(7016,42014002,'AetherAlt',65,NULL),"
           + "(7017,998879,'DeletedChar',35,'2026-01-01'),(7018,998891,'BannedChar',35,NULL)");
     }
     Session mentorOne = makeSession(1, 42000, "MentorOneAcc");
@@ -365,7 +544,13 @@ public final class P12AllWavesRegression {
     Session aetherAlt = makeSession(7016, 42016, "AetherTester");
     Session aetherAlly = makeSession(7004, 42004, "AetherAlly");
 
-    Map<String, Object> reg1 = dispatchAndDecode(database, mentorOne, P12FriendMentorService.OP_REGIST_MENTOR, new byte[0]);
+    byte[] mentorOneRegBody =
+        new PacketWriter()
+            .u16(0)
+            .bytes(RoleListBuilder.wstr("M1"))
+            .bytes(RoleListBuilder.wstr("Hi"))
+            .toByteArray();
+    Map<String, Object> reg1 = dispatchAndDecode(database, mentorOne, P12FriendMentorService.OP_REGIST_MENTOR, mentorOneRegBody);
     check(((Number) reg1.get("Result")).intValue() == 0, "char 1 mentor regist ok");
     long char1RegistId = ((Number) reg1.get("OidRegist")).longValue();
     check(char1RegistId > 0 && "MentorOne".equals(reg1.get("CharacterName")), "char 1 regist authoritative name");
@@ -407,11 +592,17 @@ public final class P12AllWavesRegression {
       netAlly.characterId(7004);
       netAlly.playerSerial(42004);
       netAlly.account("AetherAlly");
-      Map<String, Object> bareDenied = dispatchAndDecode(database, netAlly, P12FriendMentorService.OP_REGIST_MENTOR, new byte[0]);
+      byte[] validRegistBody =
+          new PacketWriter()
+              .u16(0)
+              .bytes(RoleListBuilder.wstr("M"))
+              .bytes(RoleListBuilder.wstr("Hi"))
+              .toByteArray();
+      Map<String, Object> bareDenied = dispatchAndDecode(database, netAlly, P12FriendMentorService.OP_REGIST_MENTOR, validRegistBody);
       check(((Number) bareDenied.get("Result")).intValue() != 0, "bare mentor packet rejected on real channel");
       check(queryCount(database, "SELECT COUNT(*) FROM p12_mentor_registration WHERE character_id=7004 AND active=1") == 0,
           "bare packet did not persist registration");
-      byte[] wrapped = wrapNativeEnvelope(P12FriendMentorService.OP_REGIST_MENTOR, new byte[0], 1);
+      byte[] wrapped = wrapNativeEnvelope(P12FriendMentorService.OP_REGIST_MENTOR, validRegistBody, 1);
       Map<String, Object> envOk = dispatchAndDecode(database, netAlly, P12FriendMentorService.OP_REGIST_MENTOR, wrapped);
       check(((Number) envOk.get("Result")).intValue() == 0, "enveloped mentor packet accepted on real channel");
       allyRegistId = ((Number) envOk.get("OidRegist")).longValue();
@@ -420,7 +611,13 @@ public final class P12AllWavesRegression {
     }
 
     // 3. Invalid OP_APPLY_MENTOR payloads rejected without clamping to 1L or fallback registerMentor
-    Map<String, Object> altReg = dispatchAndDecode(database, aetherAlt, P12FriendMentorService.OP_REGIST_MENTOR, new byte[0]);
+    byte[] altRegistBody =
+        new PacketWriter()
+            .u16(0)
+            .bytes(RoleListBuilder.wstr("Alt"))
+            .bytes(RoleListBuilder.wstr("Hi"))
+            .toByteArray();
+    Map<String, Object> altReg = dispatchAndDecode(database, aetherAlt, P12FriendMentorService.OP_REGIST_MENTOR, altRegistBody);
     check(((Number) altReg.get("Result")).intValue() == 0, "alt mentor regist ok");
     long altRegistId = ((Number) altReg.get("OidRegist")).longValue();
     long regCountBefore = queryCount(database, "SELECT COUNT(*) FROM p12_mentor_registration");
@@ -448,12 +645,12 @@ public final class P12AllWavesRegression {
         "invalid OP_APPLY_MENTOR did not insert binding");
 
     // 4. Unauthorized / invalid OP_REPLY_MENTOR rejected
-    byte[] replyChar1 = new PacketWriter().u64(char1ApplyId).toByteArray();
+    byte[] replyChar1 = new PacketWriter().u64(char1ApplyId).u8(1).toByteArray();
     check(((Number) dispatchAndDecode(database, actor, P12FriendMentorService.OP_REPLY_MENTOR, replyChar1).get("Result")).intValue() != 0,
         "third-party OP_REPLY_MENTOR rejected");
     check(((Number) dispatchAndDecode(database, mentorOne, P12FriendMentorService.OP_REPLY_MENTOR, new byte[4]).get("Result")).intValue() != 0,
         "short OP_REPLY_MENTOR rejected");
-    check(((Number) dispatchAndDecode(database, mentorOne, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(999999L).toByteArray()).get("Result")).intValue() != 0,
+    check(((Number) dispatchAndDecode(database, mentorOne, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(999999L).u8(1).toByteArray()).get("Result")).intValue() != 0,
         "missing applyId OP_REPLY_MENTOR rejected");
     check(queryCount(database, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=" + char1ApplyId + " AND status='PENDING'") == 1,
         "binding remains PENDING after unauthorized reply");
@@ -468,15 +665,21 @@ public final class P12AllWavesRegression {
     check(((Number) allyApp.get("Result")).intValue() == 0, "valid cross-account OP_APPLY_MENTOR ok");
     long allyApplyId = ((Number) allyApp.get("OidApply")).longValue();
     check(((Number) dispatchAndDecode(database, aetherAlly, P12FriendMentorService.OP_REPLY_MENTOR,
-        new PacketWriter().u64(allyApplyId).toByteArray()).get("Result")).intValue() == 0,
+        new PacketWriter().u64(allyApplyId).u8(1).toByteArray()).get("Result")).intValue() == 0,
         "mentor reply accept ok");
-    check(((Number) dispatchAndDecode(database, actor, P12FriendMentorService.OP_MENTOR_APPLY_LIST, new byte[0]).get("Result")).intValue() == 0,
+    List<Packet> applyListFrames = new ArrayList<>();
+    check(P12WaveRouter.dispatch(database, actor, new Packet(P12FriendMentorService.OP_MENTOR_APPLY_LIST, new byte[0]), applyListFrames::add)
+        && applyListFrames.size() == 1 && new PacketReader(applyListFrames.getFirst().body()).u32() == 0L,
         "OP_MENTOR_APPLY_LIST ok");
-    check(((Number) dispatchAndDecode(database, actor, P12FriendMentorService.OP_BREAK_MENTOR, new byte[0]).get("Result")).intValue() == 0,
-        "OP_BREAK_MENTOR ok");
+    check(((Number) dispatchAndDecode(database, actor, P12FriendMentorService.OP_BREAK_MENTOR, new byte[0]).get("Result")).intValue() != 0,
+        "OP_BREAK_MENTOR with empty body rejected");
+    check(((Number) dispatchAndDecode(database, actor, P12FriendMentorService.OP_BREAK_MENTOR,
+        new PacketWriter().u32(P12FriendMentorService.BREAK_REQUEST_FORCE).u64(allyApplyId).toByteArray()).get("Result")).intValue() == 0,
+        "OP_BREAK_MENTOR with targeted bindingId ok");
     check(queryCount(database, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=" + allyApplyId + " AND status='BROKEN'") == 1,
         "binding transitioned to BROKEN");
-    check(((Number) dispatchAndDecode(database, aetherAlly, P12FriendMentorService.OP_DELETE_MENTOR, new byte[0]).get("Result")).intValue() == 0,
+    check(((Number) dispatchAndDecode(database, aetherAlly, P12FriendMentorService.OP_DELETE_MENTOR,
+        new PacketWriter().u64(allyRegistId).u64(0L).toByteArray()).get("Result")).intValue() == 0,
         "OP_DELETE_MENTOR ok");
     check(queryCount(database, "SELECT COUNT(*) FROM p12_mentor_registration WHERE id=" + allyRegistId + " AND active=0") == 1,
         "registration deactivated after OP_DELETE_MENTOR");
@@ -522,7 +725,9 @@ public final class P12AllWavesRegression {
         "host blocks BlockChar");
     Map<String, String> hostRelations = stateDao.loadFriendRelations(host.characterId());
     check("BLOCKED".equals(hostRelations.get("BlockChar")), "BlockChar recorded as BLOCKED");
-    check(!hostRelations.containsKey("BlockLogin"), "blocking cleared BEST_FRIEND to BlockLogin");
+    check(!hasBestFriend(database, host.characterId(), "BlockLogin")
+            && !hasBestFriend(database, blocked.characterId(), "HostLogin"),
+        "blocking cleared BEST_FRIEND to BlockLogin");
 
     byte[] addFriendBody =
         new PacketWriter()
@@ -607,7 +812,8 @@ public final class P12AllWavesRegression {
         "host deletes friend");
     check(replySucceeded(dispatchAndDecode(database, host, P12FriendMentorService.OP_CANCEL_BEST_FRIEND, new byte[0])),
         "host cancels best friend");
-    check(stateDao.loadFriendRelations(7006).isEmpty(), "peer has zero orphan rows after host removal");
+    check(stateDao.loadFriendRelations(7006).isEmpty() && bestFriendCount(database, 7006) == 0,
+        "peer has zero orphan rows after host removal");
     check(!replySucceeded(dispatchAndDecode(database, peer, P12FriendMentorService.OP_DELETE_FRIEND, peerAddFriend)),
         "peer repeat delete friend rejected");
     check(!replySucceeded(dispatchAndDecode(database, peer, P12FriendMentorService.OP_CANCEL_BEST_FRIEND, new byte[0])),
@@ -628,7 +834,9 @@ public final class P12AllWavesRegression {
     check(replySucceeded(dispatchAndDecode(
             database, peer, P12SocialService.OP_ADD_BLOCKING, RoleListBuilder.wstr("HostChar"))),
         "peer blocks host");
-    check(stateDao.loadFriendRelations(7007).isEmpty(), "host friendly rows cleared on block");
+    check(stateDao.loadFriendRelations(7007).isEmpty() && bestFriendCount(database, 7007) == 0
+            && bestFriendCount(database, 7006) == 0,
+        "host friendly rows cleared on block");
     Map<String, String> peerAfterBlock = stateDao.loadFriendRelations(7006);
     check(peerAfterBlock.size() == 1 && "BLOCKED".equals(peerAfterBlock.get("HostChar")),
         "peer retains only BLOCKED row");
@@ -648,7 +856,8 @@ public final class P12AllWavesRegression {
       check(!replySucceeded(dispatchAndDecode(database, host, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, forgedBest)),
           "blocked host best accept rejected mode=" + mode);
     }
-    check(stateDao.loadFriendRelations(7007).isEmpty(), "no rows persisted for blocked host");
+    check(stateDao.loadFriendRelations(7007).isEmpty() && bestFriendCount(database, 7007) == 0,
+        "no rows persisted for blocked host");
   }
 
 
@@ -677,13 +886,14 @@ public final class P12AllWavesRegression {
           + "level INTEGER NOT NULL DEFAULT 1, gold INTEGER NOT NULL DEFAULT 5000, delete_at TEXT)");
       st.execute("INSERT INTO account(id,login) VALUES(420001,'QuotaActor'),(420002,'SameAcctPeer')");
       st.execute("INSERT INTO game_character(id,account_id,name,level,gold,delete_at) VALUES"
-          + "(7001,420001,'QuotaActor',50,5000,NULL),(7002,420001,'QuotaAlt',50,5000,NULL)");
+          + "(7001,420001,'QuotaActor',65,5000,NULL),(7002,420001,'QuotaAlt',50,5000,NULL)");
       for (int i = 1; i <= 105; i++) {
         long accId = 500000L + i;
         int charId = 8000 + i;
+        int level = (i >= 11 && i <= 21) || i == 30 || i == 31 || i == 40 ? 65 : 30;
         st.execute("INSERT INTO account(id,login) VALUES(" + accId + ",'Peer" + i + "')");
         st.execute("INSERT INTO game_character(id,account_id,name,level,gold,delete_at) VALUES("
-            + charId + "," + accId + ",'Peer" + i + "',30,5000,NULL)");
+            + charId + "," + accId + ",'Peer" + i + "'," + level + ",5000,NULL)");
       }
       for (int i = 1; i <= 105; i++) {
         long accId = 600000L + i;
@@ -760,18 +970,20 @@ public final class P12AllWavesRegression {
   private static void verifyMentorQuotasAndDedup(Database db) throws Exception {
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
     long r7001 = P12FriendMentorService.registerMentor(dao, 7001L, "QuotaActor", 1, "M7001", "Help");
-    long r8001 = P12FriendMentorService.registerMentor(dao, 8001L, "Peer1", 1, "M8001", "Help");
+    expectBusinessRejection(
+        () -> P12FriendMentorService.registerMentor(dao, 8001L, "Peer1", 1, "M8001", "Help"),
+        "low-level character cannot register as mentor");
     expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, r7001, 7001L, 7002L), "same account mentor");
 
     long b1 = P12FriendMentorService.applyMentor(dao, r7001, 7001L, 8001L);
     expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, r7001, 7001L, 8001L), "duplicate pending pair");
-    expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, r8001, 8001L, 7001L), "reverse pending pair");
+    expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, 0L, 8001L, 7001L), "reverse pending pair");
     check(P12FriendMentorService.replyMentor(dao, 7001L, b1, true), "accept first mentor binding");
     expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, r7001, 7001L, 8001L), "duplicate active pair");
     P12FriendMentorService.recordMilestone(dao, b1, P12FriendMentorService.GRADUATION_POINTS);
     check(P12FriendMentorService.claimGraduation(dao, b1), "graduate pair once");
     expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, r7001, 7001L, 8001L), "rebind graduated pair");
-    expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, r8001, 8001L, 7001L), "reverse graduated pair");
+    expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, 0L, 8001L, 7001L), "reverse graduated pair");
 
     // Partial unique index enforces pair uniqueness at SQLite level
     boolean indexBlocked = false;
@@ -810,8 +1022,14 @@ public final class P12AllWavesRegression {
     check(P12FriendMentorService.replyMentor(dao, 8040L, m3, true), "mentor active slot 3");
     check(!P12FriendMentorService.replyMentor(dao, 8040L, m4, true), "mentor 4th active reply rejected");
     expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, r8040, 8040L, 8045L), "mentor full on apply");
-    P12FriendMentorService.breakOrDeleteMentor(dao, 8041L, false);
-    check(P12FriendMentorService.replyMentor(dao, 8040L, m4, true), "mentor 4th reply succeeds after BROKEN frees slot");
+    P12FriendMentorService.breakMentorBinding(dao, 8041L, m1);
+    expectBusinessRejection(
+        () -> P12FriendMentorService.replyMentor(dao, 8040L, m4, true),
+        "mentor reply blocked during unbind cooldown");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE p12_mentor_cooldown SET cooldown_until=0 WHERE character_id IN (8040,8041)");
+    }
+    check(P12FriendMentorService.replyMentor(dao, 8040L, m4, true), "mentor 4th reply succeeds after BROKEN frees slot and cooldown expires");
   }
 
   private static void verifyAll482Routes(Database database, Session clientSession) {
@@ -830,9 +1048,19 @@ public final class P12AllWavesRegression {
         check(
             replyPacket.opcode() == routeSchema.s2cOpcode(),
             "S2C opcode matches schema for " + routeSchema.c2sMessage());
-        Map<String, Object> decoded =
-            P12BinaryWireCodec.decodeReply(routeSchema, replyPacket.body());
-        check(decoded != null, "round-trip decode succeeded for " + routeSchema.s2cMessage());
+        if (routeSchema.c2sOpcode() == 34343) {
+          verifySelectModeReplyWire(routeSchema, replyPacket.body());
+        } else if (routeSchema.c2sOpcode() == org.jfzr.pvp.RaidInstanceService.OP_CREATE_RAID) {
+          verifyCreateRaidReplyWire(replyPacket.body());
+        } else if (routeSchema.c2sOpcode() == org.jfzr.pvp.RaidInstanceService.OP_REQ_RAID_LIST) {
+          verifyRequestRaidListReplyWire(replyPacket.body());
+        } else {
+          Map<String, Object> decoded =
+              org.jfzr.pvp.PvpMatchService.supports(routeSchema.c2sOpcode())
+                  ? org.jfzr.pvp.PvpMatchService.decodeRoomReply(routeSchema, replyPacket.body())
+                  : P12BinaryWireCodec.decodeReply(routeSchema, replyPacket.body());
+          check(decoded != null, "round-trip decode succeeded for " + routeSchema.s2cMessage());
+        }
       } else {
         statefulCount++;
         check(emitted.isEmpty(), "no reply emitted for stateful op=" + routeSchema.c2sOpcode());
@@ -843,6 +1071,85 @@ public final class P12AllWavesRegression {
     SqliteWriteBatchEngine shared = P12WaveRouter.batchEngineFor(database);
     check(shared != null, "P12WaveRouter wired live shared SqliteWriteBatchEngine");
     check(shared.commits() >= 1L && shared.errors() == 0L, "shared batch engine 0 errors");
+  }
+
+  private static void verifySelectModeReplyWire(
+      P12BinaryWireCodec.RouteSchema routeSchema, byte[] body) {
+    org.jfzr.protocol.PacketReader reader = new org.jfzr.protocol.PacketReader(body);
+    reader.u32(); // Result
+    reader.u32(); // ActorSerial
+    reader.u32(); // Type
+    var listField = routeSchema.fields().get(3);
+    check(reader.u16() == listField.tag16(), "SelectMode PlayerSerialList tag16");
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "SelectMode PlayerSerialList array tag");
+    int count = (int) reader.u32();
+    check(count >= 1, "SelectMode PlayerSerialList non-empty after AutoMatching");
+    for (int i = 0; i < count; i++) {
+      reader.u32();
+    }
+    check(reader.remaining() == 0, "SelectMode reply has no unread trailing bytes");
+  }
+
+  private static void verifyCreateRaidReplyWire(byte[] body) {
+    PacketReader r = new PacketReader(body);
+    r.u32(); // Result
+    r.u32(); // ConditionResult
+    check(r.u16() == 23418 && r.u16() == 801, "CreateRaid RaidInfo struct header");
+    r.u32(); // Serial
+    r.u64(); // LeaderOidAccount
+    check(r.u16() == 27739 && r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "CreateRaid Members header");
+    int memberCount = (int) r.u32();
+    check(memberCount >= 1, "CreateRaid Members non-empty");
+    for (int i = 0; i < memberCount; i++) {
+      check(r.u16() == P12BinaryWireCodec.itemTag16(i)
+          && r.u16() == org.jfzr.pvp.RaidInstanceService.RaidWire.MEMBER_ELEM_TYPE16,
+          "CreateRaid Member item header");
+      r.u64(); r.u64();
+      check(org.jfzr.pvp.RaidInstanceService.RaidWire.readWideStringSafe(r) != null, "Member name");
+      r.u32(); r.u64(); r.u32(); r.u32(); r.u64(); r.u8(); r.u8(); r.u32(); r.u32(); r.u8();
+    }
+    check(org.jfzr.pvp.RaidInstanceService.RaidWire.readWideStringSafe(r) != null, "CreateRaid Title");
+    r.u32(); // RaidState
+    check(org.jfzr.pvp.RaidInstanceService.RaidWire.readWideStringSafe(r) != null, "CreateRaid RegionId");
+    check(org.jfzr.pvp.RaidInstanceService.RaidWire.readWideStringSafe(r) != null, "CreateRaid WaitingVillageId");
+    r.u8(); // IsRecruit
+    r.u32(); // StepNumber
+    check(r.u16() == 45820 && r.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "CreateRaid ClearLimitTime");
+    r.u64();
+    check(r.u16() == 2695 && r.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "CreateRaid StageInfos header");
+    int stageCount = (int) r.u32();
+    for (int i = 0; i < stageCount; i++) {
+      r.u32();
+      check(r.u16() == P12BinaryWireCodec.mapValueTag16(i)
+          && r.u16() == org.jfzr.pvp.RaidInstanceService.RaidWire.STAGE_INFO_VAL_TYPE16,
+          "CreateRaid StageInfo entry header");
+      r.u32(); r.u32();
+    }
+    r.u32(); // ProgressPoint
+    check(org.jfzr.pvp.RaidInstanceService.RaidWire.readWideStringSafe(r) != null, "CreateRaid AccountId");
+    check(org.jfzr.pvp.RaidInstanceService.RaidWire.readWideStringSafe(r) != null, "CreateRaid BlockReason");
+    check(r.u16() == 38047 && r.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "CreateRaid BlockExpiration");
+    r.u64();
+    check(r.remaining() == 0, "CreateRaid reply has no unread trailing bytes");
+  }
+
+  private static void verifyRequestRaidListReplyWire(byte[] body) {
+    PacketReader r = new PacketReader(body);
+    r.u8(); // IsSuccess
+    check(r.u16() == 37753 && r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "RequestRaidList header");
+    int count = (int) r.u32();
+    for (int i = 0; i < count; i++) {
+      check(r.u16() == P12BinaryWireCodec.itemTag16(i)
+          && r.u16() == org.jfzr.pvp.RaidInstanceService.RaidWire.RAID_LIST_ELEM_TYPE16,
+          "RequestRaidList item header");
+      r.u32();
+      check(org.jfzr.pvp.RaidInstanceService.RaidWire.readWideStringSafe(r) != null, "RaidList Title");
+      check(org.jfzr.pvp.RaidInstanceService.RaidWire.readWideStringSafe(r) != null, "RaidList RegionId");
+      r.u64(); r.u32(); r.u32(); r.u32(); r.u32(); r.u8();
+    }
+    r.u32(); // CurrentPage
+    r.u32(); // TotalPage
+    check(r.remaining() == 0, "RequestRaidList reply has no unread trailing bytes");
   }
 
   private static void verifyAll904S2cCatalog() {
@@ -1204,6 +1511,17 @@ public final class P12AllWavesRegression {
         clientSession,
         new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]),
         sink::add);
+    Map<String, Object> selfSecondReply =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12SocialService.OP_TRADE_SECOND_CONFIRM), sink.get(0).body());
+    check(((Number) selfSecondReply.get("Result")).intValue() == 1, "Same-party SecondConfirm rejected");
+    sink.clear();
+    Session partnerSession = makeSession(8001, 48001, "PartnerB");
+    P12WaveRouter.dispatch(
+        database,
+        partnerSession,
+        new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]),
+        sink::add);
     Map<String, Object> commitReply =
         P12BinaryWireCodec.decodeReply(
             P12BinaryWireCodec.route(P12SocialService.OP_TRADE_SECOND_CONFIRM), sink.get(0).body());
@@ -1308,7 +1626,9 @@ public final class P12AllWavesRegression {
         new Packet(
             P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(88888L).toByteArray()),
         sink::add);
-    check(P12CombatStageService.peakVillageDps(characterId) == 88888L, "Wave 1 VillageDPS tracked");
+    check(
+        P12CombatStageService.peakVillageDps(characterId) == 0L,
+        "Wave 1 VillageDPS ignores spoofed client value when authoritative status unavailable");
 
     P12WaveRouter.dispatch(
         database,
@@ -1497,8 +1817,11 @@ public final class P12AllWavesRegression {
       Database database, Session clientSession, int c2sOp, byte[] body, String expectedResult) {
     List<Packet> sink = new ArrayList<>();
     P12WaveRouter.dispatch(database, clientSession, new Packet(c2sOp, body), sink::add);
+    P12BinaryWireCodec.RouteSchema route = P12BinaryWireCodec.route(c2sOp);
     Map<String, Object> decoded =
-        P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(c2sOp), sink.get(0).body());
+        org.jfzr.pvp.PvpMatchService.supports(c2sOp)
+            ? org.jfzr.pvp.PvpMatchService.decodeRoomReply(route, sink.get(0).body())
+            : P12BinaryWireCodec.decodeReply(route, sink.get(0).body());
     check(expectedResult.equals(decoded.get("Result")), "enum Result=" + expectedResult + " op=" + c2sOp);
   }
 
@@ -1510,7 +1833,7 @@ public final class P12AllWavesRegression {
         new Packet(P12SocialService.OP_PVP_CREATE_ROOM, RoleListBuilder.wstr("RealArena")),
         sink::add);
     Map<String, Object> created =
-        P12BinaryWireCodec.decodeReply(
+        org.jfzr.pvp.PvpMatchService.decodeRoomReply(
             P12BinaryWireCodec.route(P12SocialService.OP_PVP_CREATE_ROOM), sink.get(0).body());
     check("SUCCESS".equals(created.get("Result")), "PvP room created");
     check("RealArena".equals(created.get("RoomName")), "PvP room name wstr decoded");

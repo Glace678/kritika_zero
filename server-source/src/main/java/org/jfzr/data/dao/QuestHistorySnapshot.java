@@ -185,7 +185,7 @@ final class QuestHistorySnapshot {
           FROM character_quest q JOIN character_quest_counter d
             ON d.character_id=q.character_id AND d.quest_id=(q.quest_id||'')
          WHERE q.character_id=? AND q.state IN ('ACCEPTED','COMPLETABLE')
-           AND d.remaining_count>0 AND d.kind<>'CHAINS' AND d.target<>'*'
+           AND d.remaining_count>0 AND d.kind NOT IN ('CHAINS','SUMMON') AND d.target<>'*'
          GROUP BY q.quest_id COLLATE BINARY,d.target
          ORDER BY q.quest_id COLLATE BINARY,d.target
         """;

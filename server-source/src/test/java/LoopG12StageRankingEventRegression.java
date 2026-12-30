@@ -351,7 +351,32 @@ public final class LoopG12StageRankingEventRegression {
           "CREATE TABLE IF NOT EXISTS game_character ("
               + "id INTEGER PRIMARY KEY, account_id INTEGER, level INTEGER, exp INTEGER NOT NULL DEFAULT 0)");
       st.execute("INSERT OR REPLACE INTO game_character(id, account_id, level, exp) VALUES (301, 301, 50, 100)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion(character_id INT, paid_expand_level INT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+              + "ExpandLevel INT, SlotSize INT, CashInventoryNumber INT, src_file TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, tab_value INT, scope TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
+              + "MaxStackCount INT, MaxPossessionLimit INT, Grade TEXT, EquipInfo_MaxDurability REAL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, "
+              + "slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, "
+              + "item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, "
+              + "option_choice TEXT, UNIQUE(character_id, tab, slot_index))");
+      st.execute("INSERT OR IGNORE INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+      st.execute("INSERT OR IGNORE INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
+      st.execute(
+          "INSERT OR REPLACE INTO ItemInfo VALUES(3001, 'Arena_RewardBox_T3', 'CONSUME_TAB', 99, 0, 'MIDDLE', 0.0)");
+      st.execute(
+          "INSERT OR REPLACE INTO ItemInfo VALUES(3002, 'Arena_RewardBox_T5', 'CONSUME_TAB', 99, 0, 'HIGH', 0.0)");
     }
+    StageGradedRewardStore.configureTierReward(
+        dao, StageEventLimitStore.DEFAULT_GRADED_STAGE, 3, "Arena_RewardBox_T3", 3,
+        StageGradedRewardStore.BASE_TIER_EXP * 3L);
+    StageGradedRewardStore.configureTierReward(
+        dao, StageEventLimitStore.DEFAULT_GRADED_STAGE, 5, "Arena_RewardBox_T5", 5,
+        StageGradedRewardStore.BASE_TIER_EXP * 5L);
     Session hero = makeSession(301, 301L, 3010, "GradedHero");
     // Without clear -> rejected, no floor increment
     Map<String, Object> noClear =
@@ -379,8 +404,8 @@ public final class LoopG12StageRankingEventRegression {
     long expectedExp3 = StageGradedRewardStore.BASE_TIER_EXP * 3L;
     check(Long.valueOf(expectedExp3).equals(asLongMap(tier3, "Exps").get("GradedHero")),
         "0x7408 tier 3 Exps map encodes granted exp");
-    check(Long.valueOf(3L).equals(asLongMap(tier3, "SectorRewardItems").get("GradedReward_Tier3")),
-        "0x7408 tier 3 SectorRewardItems map encodes granted item");
+    check(Long.valueOf(3L).equals(asLongMap(tier3, "SectorRewardItems").get("Arena_RewardBox_T3")),
+        "0x7408 tier 3 SectorRewardItems map encodes real ItemInfo item");
     check(readCharacterExp(db, 301) == 100L + expectedExp3, "0x7408 tier 3 atomically updates game_character.exp");
     check(countGradedLedgerRows(db, 301) == 1, "0x7408 tier 3 inserts 1 reward ledger row");
 
@@ -400,8 +425,8 @@ public final class LoopG12StageRankingEventRegression {
     long expectedExp5 = StageGradedRewardStore.BASE_TIER_EXP * 5L;
     check(Long.valueOf(expectedExp5).equals(asLongMap(tier5, "Exps").get("GradedHero")),
         "0x7408 tier 5 Exps map encodes granted exp");
-    check(Long.valueOf(5L).equals(asLongMap(tier5, "SectorRewardItems").get("GradedReward_Tier5")),
-        "0x7408 tier 5 SectorRewardItems map encodes granted item");
+    check(Long.valueOf(5L).equals(asLongMap(tier5, "SectorRewardItems").get("Arena_RewardBox_T5")),
+        "0x7408 tier 5 SectorRewardItems map encodes real ItemInfo item");
     check(readCharacterExp(db, 301) == 100L + expectedExp3 + expectedExp5,
         "0x7408 tier 5 accumulates game_character.exp");
     check(countGradedLedgerRows(db, 301) == 2, "0x7408 tier 5 inserts 2nd ledger row");
@@ -663,7 +688,16 @@ public final class LoopG12StageRankingEventRegression {
           }
         }
 
-        // Valid EndType=0 closes active session on online connection
+        // Instant online EndType=0 without combat stage / min duration must be rejected
+        Map<String, Object> instantOnlineEnd = dispatchAndDecode(
+            db, onlineOwner, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+        check(asInt(instantOnlineEnd, "EndType") == 1 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 0,
+            "online instant EndType=0 without combat stage/duration rejected");
+
+        // Valid EndType=0 closes active session on online connection once in combat stage & >= min duration
+        onlineOwner.currentStage("Event_Hardening");
+        StageEventLimitStore.useClock(
+            Clock.fixed(fixedNow.plusMillis(StageEventLimitStore.MIN_ONLINE_CLEAR_DURATION_MS), ZoneOffset.UTC));
         Map<String, Object> validEnd = dispatchAndDecode(
             db, onlineOwner, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
         check(asInt(validEnd, "EndType") == 0 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 1,
@@ -840,15 +874,16 @@ public final class LoopG12StageRankingEventRegression {
     check(P12CombatStageService.peakVillageDps(dao, 501) == 0L, "invalid/overflow village DPS rejected");
 
     host.currentStage("Ep01Village01");
-    dispatchAndDecode(db, host, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(50000L).toByteArray());
+    dao.upsertProgressionState(501, "village_dps_peak", "50000", 50000);
     dispatchAndDecode(db, host, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(30000L).toByteArray());
-    check(P12CombatStageService.peakVillageDps(dao, 501) == 50000L, "lower village DPS preserves peak");
+    check(P12CombatStageService.peakVillageDps(dao, 501) == 50000L, "lower/spoofed village DPS preserves peak");
     host.currentStage("Ep01Stage01");
     dispatchAndDecode(db, host, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(99999L).toByteArray());
     check(P12CombatStageService.peakVillageDps(dao, 501) == 50000L, "combat dungeon cannot update village DPS");
     host.currentStage("Ep01Village01");
     dispatchAndDecode(db, host, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(95000L).toByteArray());
-    check(P12CombatStageService.peakVillageDps(dao, 501) == 95000L, "higher village DPS updates peak");
+    check(P12CombatStageService.peakVillageDps(dao, 501) == 50000L,
+        "client-reported higher village DPS ignored when authoritative status unavailable");
   }
 
   private static void verifyLifecycleBridgeEndToEnd() throws Exception {
@@ -878,7 +913,8 @@ public final class LoopG12StageRankingEventRegression {
                 + "(701, 'run-a1', 'Arena_Stage01', 'INFINITE_5', 24.5, 4000, 3000, 'h1'), "
                 + "(702, 'run-a2', 'Arena_Stage01', 'MASTER', 31.0, 2000, 1500, 'h2'), "
                 + "(701, 'run-mw1', 'MonsterWave_Stage01', 'INFINITE_8', 48.0, 6000, 5000, 'h3'), "
-                + "(702, 'run-mw2', 'MonsterWave_Stage01', 'INFINITE_8', 42.0, 6000, 5000, 'h4')");
+                + "(702, 'run-mw2', 'MonsterWave_Stage01', 'INFINITE_8', 42.0, 6000, 5000, 'h4'), "
+                + "(701, 'run-n1', 'Ep01Stage01', 'HERO', 18.0, 1200, 800, 'h5')");
       }
 
       Session alpha = makeSession(701, 9701L, 7010, "SyncAlpha");
@@ -917,7 +953,37 @@ public final class LoopG12StageRankingEventRegression {
       check(asLong(betaWaveSearch, "RankNumber") == 1L && "SyncBeta".equals(betaWaveSearch.get("PlayerId")),
           "bridge monster wave search finds SyncBeta at rank 1");
 
+      // Forged sub-second clear_time_sec (0.0001 -> 1ms) must not enter either board or displace rank 1
+      try (Connection conn = bridgeDb.open(); Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO game_character VALUES (704, 9704, 'SpeedCheater', 3, 70)");
+        st.execute(
+            "INSERT INTO stage_clear_commit "
+                + "(character_id, run_id, stage_id, difficulty, clear_time_sec, clear_exp, clear_gold, body_hash) VALUES "
+                + "(704, 'run-a-cheat', 'Arena_Stage01', 'INFINITE_5', 0.0001, 4000, 3000, 'h-cheat-a'), "
+                + "(704, 'run-mw-cheat', 'MonsterWave_Stage01', 'INFINITE_8', 0.0001, 6000, 5000, 'h-cheat-mw')");
+      }
+      Map<String, Object> alphaArenaAfterCheat =
+          dispatchAndDecode(bridgeDb, alpha, P12CombatStageService.OP_REQUEST_ARENA_RANK, new byte[0]);
+      check(asLong(alphaArenaAfterCheat, "RankNumber") == 1L
+          && asLong(alphaArenaAfterCheat, "TotalRankCount") == 2L,
+          "bridge arena rank 1 and total count unaffected by 0.0001s forged clear");
+      Map<String, Object> cheaterArenaSearch = dispatchAndDecode(
+          bridgeDb, alpha, P12CombatStageService.OP_SEARCH_ARENA_RANK, RoleListBuilder.wstr("SpeedCheater"));
+      check(asInt(cheaterArenaSearch, "Result") == 1 && asLong(cheaterArenaSearch, "RankNumber") == 0L,
+          "bridge forged 0.0001s arena clear excluded from arena ranking");
+
+      Map<String, Object> betaWaveAfterCheat =
+          dispatchAndDecode(bridgeDb, beta, P12CombatStageService.OP_MONSTER_WAVE_RANK, new byte[0]);
+      check(asLong(betaWaveAfterCheat, "RankNumber") == 1L
+          && asLong(betaWaveAfterCheat, "TotalRankCount") == 2L,
+          "bridge monster wave rank 1 and total count unaffected by 0.0001s forged clear");
+      Map<String, Object> cheaterWaveSearch = dispatchAndDecode(
+          bridgeDb, alpha, P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK, RoleListBuilder.wstr("SpeedCheater"));
+      check(asInt(cheaterWaveSearch, "Result") == 1 && asLong(cheaterWaveSearch, "RankNumber") == 0L,
+          "bridge forged 0.0001s monster wave clear excluded from monster wave ranking");
+
       // Graded reward unlocked by synced clear, then duplicate blocked
+      // Graded reward unlocked by synced clear, then duplicate, alias double-dip, and normal stage blocked
       Map<String, Object> gradedClaim = dispatchAndDecode(
           bridgeDb, alpha, P12CombatStageService.OP_REQUEST_GRADED_REWARD, new PacketWriter().u32(5).toByteArray());
       check(asLong(gradedClaim, "ClearedSectorCount") == 5L && asInt(gradedClaim, "MvpPlayerClass") == 2,
@@ -925,6 +991,27 @@ public final class LoopG12StageRankingEventRegression {
       Map<String, Object> gradedDup = dispatchAndDecode(
           bridgeDb, alpha, P12CombatStageService.OP_REQUEST_GRADED_REWARD, new PacketWriter().u32(5).toByteArray());
       check(asLong(gradedDup, "ClearedSectorCount") == 0L, "bridge graded reward duplicate rejected");
+      Map<String, Object> gradedAliasDup = dispatchAndDecode(
+          bridgeDb, alpha, P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+          new PacketWriter().bytes(RoleListBuilder.wstr("Arena_Stage01")).u32(5).toByteArray());
+      check(asLong(gradedAliasDup, "ClearedSectorCount") == 0L,
+          "bridge graded reward Arena_Stage01 alias double-dip rejected");
+      Map<String, Object> gradedNormalStage = dispatchAndDecode(
+          bridgeDb, alpha, P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+          new PacketWriter().bytes(RoleListBuilder.wstr("Ep01Stage01")).u32(9).toByteArray());
+      check(asLong(gradedNormalStage, "ClearedSectorCount") == 0L,
+          "bridge graded reward Ep01Stage01 normal stage rejected");
+      check(countGradedLedgerRows(bridgeDb, 701) == 1,
+          "bridge graded reward ledger keeps only 1 legitimate grant for SyncAlpha");
+      try (Connection conn = bridgeDb.open();
+          PreparedStatement ps = conn.prepareStatement(
+              "SELECT COUNT(*) FROM g12_graded_stage_progress "
+                  + "WHERE character_id = 701 AND stage_id IN ('Arena_Stage01', 'Ep01Stage01')")) {
+        try (ResultSet rs = ps.executeQuery()) {
+          check(rs.next() && rs.getInt(1) == 0,
+              "g12_graded_stage_progress contains no Arena_Stage01 or Ep01Stage01 dirty keys");
+        }
+      }
 
       // Watchable room auto-registration on OP_RENEW_SECTOR and auto-close on OP_STAGE_FAIL & town return
       alpha.currentStage("Ep03Stage02");
@@ -937,10 +1024,15 @@ public final class LoopG12StageRankingEventRegression {
       Map<String, Object> watchOpen =
           dispatchAndDecode(bridgeDb, beta, P12CombatStageService.OP_WATCH_STAGE, watchBody);
       check(asLong(watchOpen, "RoomNumber") == hostRoom && "Sector02".equals(watchOpen.get("SectorId"))
-          && asInt(watchOpen, "Difficulty") == 4,
-          "spectator joins auto-registered watchable room");
+          && asInt(watchOpen, "Difficulty") == 4
+          && List.of(2).equals(asIntList(watchOpen, "Classes")),
+          "spectator joins auto-registered watchable room with host class from game_character");
+      check(StageLobbyStateStore.spectatorsForRoom(hostRoom).contains(702),
+          "spectator session index records active watcher");
       check(P12CombatReports.handle(bridgeDb, alpha, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), null, null),
           "OP_STAGE_FAIL handled with db");
+      check(StageLobbyStateStore.spectatorsForRoom(hostRoom).isEmpty(),
+          "closing watchable room clears spectator session index");
       Map<String, Object> watchAfterFail =
           dispatchAndDecode(bridgeDb, beta, P12CombatStageService.OP_WATCH_STAGE, watchBody);
       check(asLong(watchAfterFail, "RoomNumber") == 0L, "OP_STAGE_FAIL closes watchable room");
@@ -1076,43 +1168,45 @@ public final class LoopG12StageRankingEventRegression {
       check(asLong(hybridDungeonReply, "Value") == 0L && P12CombatStageService.peakVillageDps(dao, 602) == 0L,
           "online village-named stage dungeon rejected");
 
-      // Valid town scenes accepted monotonically for online session
+      // Valid town scenes ignore untrusted client-reported values and preserve existing peak
+      dao.upsertProgressionState(602, "village_dps_peak", "60000", 60000);
       online.currentStage("Ep01Village01");
       Map<String, Object> villageReply = dispatchAndDecode(
           db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS,
-          wrapNativeEnvelope(P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(60000L).toByteArray(), 5));
+          wrapNativeEnvelope(P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(999999L).toByteArray(), 5));
       check(asLong(villageReply, "Value") == 60000L && P12CombatStageService.peakVillageDps(dao, 602) == 60000L,
-          "online Ep01Village01 updates peak");
+          "online Ep01Village01 ignores client spoof and preserves peak");
       online.currentStage("TownA");
       Map<String, Object> townReply = dispatchAndDecode(
           db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS,
           wrapNativeEnvelope(P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(70000L).toByteArray(), 6));
-      check(asLong(townReply, "Value") == 70000L && P12CombatStageService.peakVillageDps(dao, 602) == 70000L,
-          "online TownA updates peak");
+      check(asLong(townReply, "Value") == 60000L && P12CombatStageService.peakVillageDps(dao, 602) == 60000L,
+          "online TownA ignores client spoof and preserves peak");
       online.currentStage("Lobby01");
       Map<String, Object> lobbyReply = dispatchAndDecode(
           db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS,
           wrapNativeEnvelope(P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(80000L).toByteArray(), 7));
-      check(asLong(lobbyReply, "Value") == 80000L && P12CombatStageService.peakVillageDps(dao, 602) == 80000L,
-          "online Lobby01 updates peak");
+      check(asLong(lobbyReply, "Value") == 60000L && P12CombatStageService.peakVillageDps(dao, 602) == 60000L,
+          "online Lobby01 ignores client spoof and preserves peak");
 
       // Leaving town to empty stage or dungeon returns existing peak without overwriting
       online.currentStage("");
       Map<String, Object> leftTownReply = dispatchAndDecode(
           db, online, P12CombatStageService.OP_CHANGE_VILLAGE_DPS,
           wrapNativeEnvelope(P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(99999L).toByteArray(), 8));
-      check(asLong(leftTownReply, "Value") == 80000L && P12CombatStageService.peakVillageDps(dao, 602) == 80000L,
+      check(asLong(leftTownReply, "Value") == 60000L && P12CombatStageService.peakVillageDps(dao, 602) == 60000L,
           "online empty stage preserves existing peak");
     } finally {
       onlineChannel.finishAndReleaseAll();
     }
 
-    // 0x140C: offline session (channel == null) preserves compatibility with unset currentStage
+    // 0x140C: offline session (channel == null) also rejects untrusted client-reported values
     Session offline = makeSession(603, 603L, 6030, "OfflineDpsHero");
+    dao.upsertProgressionState(603, "village_dps_peak", "42000", 42000);
     Map<String, Object> offlineNoStage = dispatchAndDecode(
-        db, offline, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(42000L).toByteArray());
+        db, offline, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(99000L).toByteArray());
     check(asLong(offlineNoStage, "Value") == 42000L && P12CombatStageService.peakVillageDps(dao, 603) == 42000L,
-        "offline channel==null without currentStage remains compatible");
+        "offline channel==null preserves peak without accepting spoofed DPS");
     offline.currentStage("Ep01Stage01");
     Map<String, Object> offlineDungeon = dispatchAndDecode(
         db, offline, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(99000L).toByteArray());
@@ -1333,9 +1427,10 @@ public final class LoopG12StageRankingEventRegression {
             "atomic invariant holds on round " + round + " (ready=" + ready + ", stage='" + stage + "')");
       }
 
-      // Concurrent high/low DPS updates must preserve monotonic maximum across DB and peakCache
+      // Concurrent DPS updates must preserve monotonic maximum across DB and peakCache
       Session dpsRacer = makeSession(8102, 8102L, 81020, "AtomicDpsRacer");
       dpsRacer.currentStage("Ep01Village01");
+      dao.upsertProgressionState(8102, "village_dps_peak", "50000", 50000);
       long[] reports = {12000L, 950000L, 45000L, 880000L, 15000L, 999999L, 22000L, 500000L};
       CountDownLatch dpsStart = new CountDownLatch(1);
       List<Future<?>> dpsFutures = new ArrayList<>();
@@ -1357,9 +1452,8 @@ public final class LoopG12StageRankingEventRegression {
       }
       dao.flush();
       long persistedPeak = Long.parseLong(dao.loadProgressionValue(8102, "village_dps_peak", "0"));
-      check(persistedPeak == 999999L, "concurrent DPS DB peak equals 999999");
-      check(P12CombatStageService.peakVillageDps(8102) == 999999L, "concurrent DPS peakCache equals 999999");
-      check(P12CombatStageService.peakVillageDps(dao, 8102) == 999999L, "concurrent DPS synced peak equals 999999");
+      check(persistedPeak == 50000L, "concurrent spoofed DPS preserves authoritative DB peak=50000");
+      check(P12CombatStageService.peakVillageDps(dao, 8102) == 50000L, "concurrent DPS synced peak equals 50000");
     } finally {
       pool.shutdownNow();
     }
@@ -1449,7 +1543,7 @@ public final class LoopG12StageRankingEventRegression {
     Session spammer = makeSession(8301, 8301L, 83010, "RateLimitHero");
     spammer.currentStage("Ep01Village01");
 
-    // 1. OP_TELEPORT_GUIDE_POPUP burst throttled after 3
+    // 1. OP_TELEPORT_GUIDE_POPUP burst throttled after 3 (idempotent DB level=1)
     int guideOk = 0;
     int guideRejected = 0;
     for (int i = 0; i < 10; i++) {
@@ -1462,7 +1556,7 @@ public final class LoopG12StageRankingEventRegression {
       }
     }
     check(guideOk == 3 && guideRejected == 7
-        && dao.loadProgressionLevel(8301, "teleport_guide_popups", 0) == 3,
+        && dao.loadProgressionLevel(8301, "teleport_guide_popups", 0) == 1,
         "OP_TELEPORT_GUIDE_POPUP throttled after 3 per window");
 
     // 2. OP_REQUEST_RECHALLENGE burst throttled after 4
@@ -1483,29 +1577,9 @@ public final class LoopG12StageRankingEventRegression {
         && dao.loadProgressionLevel(8301, "stage_rechallenges", 0) == 4,
         "OP_REQUEST_RECHALLENGE throttled after 4 per window");
 
-    // 3. OP_INTRUSION_NPC_POP, OP_RENEW_NPC_SUMMON, OP_RENEW_PRACTICE throttled after 3
-    int[] counterOps = {
-      P12CombatStageService.OP_INTRUSION_NPC_POP,
-      P12CombatStageService.OP_RENEW_NPC_SUMMON,
-      P12CombatStageService.OP_RENEW_PRACTICE
-    };
-    for (int op : counterOps) {
-      for (int i = 0; i < 8; i++) {
-        P12WaveRouter.dispatch(db, spammer, new Packet(op, new byte[0]), p -> {});
-      }
-      int persisted = dao.loadProgressionLevel(8301, "stage_event_" + Integer.toHexString(op), 0);
-      check(persisted == 3, "counter op=0x" + Integer.toHexString(op) + " throttled at 3");
-    }
-
-    // 4. OP_CHANGE_VILLAGE_DPS burst throttled after 10
-    for (int i = 1; i <= 15; i++) {
-      dispatchAndDecode(
-          db, spammer, P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(i * 1000L).toByteArray());
-    }
-    check(P12CombatStageService.peakVillageDps(dao, 8301) == 10000L,
-        "OP_CHANGE_VILLAGE_DPS burst throttled after 10 per window");
-
-    // 5. Online channel NativeRequestEnvelope validation on OP_WATCH_STAGE, OP_ROLE_COMBAT_SELECT, OP_ADD_ACTION_COMMAND
+    // 3. Online OP_RENEW_NPC_SUMMON burst throttled after 3 without writing fake progression rows
+    // 4. Online channel NativeRequestEnvelope unwrapping & session binding checks
+    spammer.currentStage("Ep05Stage01");
     StageLobbyStateStore.registerWatchableRoom(dao, 888L, 8301, 0x3333, "WatchSec01", 2, 0, false);
     EmbeddedChannel onlineChannel = new EmbeddedChannel();
     try {
@@ -1515,15 +1589,38 @@ public final class LoopG12StageRankingEventRegression {
       onlineWatcher.playerSerial(83020);
       onlineWatcher.account("OnlineWatcher");
 
-      List<Packet> bareWatchSink = new ArrayList<>();
+      int summonReplies = 0;
+      for (int i = 0; i < 8; i++) {
+        List<Packet> sink = new ArrayList<>();
+        P12WaveRouter.dispatch(
+            db,
+            onlineWatcher,
+            new Packet(
+                P12CombatStageService.OP_RENEW_NPC_SUMMON,
+                wrapNativeEnvelope(P12CombatStageService.OP_RENEW_NPC_SUMMON, new byte[0], 10 + i)),
+            sink::add);
+        summonReplies += sink.size();
+      }
+      check(summonReplies == 3
+          && dao.loadProgressionLevel(8302, "stage_event_3b4c", 0) == 0,
+          "online OP_RENEW_NPC_SUMMON throttled after 3 per window without fake counter row");
+
+      // Unbound online session (blank account) rejected without writing state
+      onlineWatcher.account("");
+      List<Packet> unboundWatchSink = new ArrayList<>();
       P12WaveRouter.dispatch(
           db,
           onlineWatcher,
           new Packet(P12CombatStageService.OP_WATCH_STAGE, new PacketWriter().u32(888).toByteArray()),
-          bareWatchSink::add);
-      check(bareWatchSink.isEmpty() && "".equals(dao.loadProgressionValue(8302, "watching_room_number", "")),
-          "online bare OP_WATCH_STAGE suppressed without writing state");
+          unboundWatchSink::add);
+      check(unboundWatchSink.isEmpty() && "".equals(dao.loadProgressionValue(8302, "watching_room_number", "")),
+          "online unbound OP_WATCH_STAGE suppressed without writing state");
+      Map<String, Object> unboundSelect =
+          dispatchAndDecode(db, onlineWatcher, P12CombatStageService.OP_ROLE_COMBAT_SELECT, stageSel);
+      check(asInt(unboundSelect, "Result") == 1, "online unbound OP_ROLE_COMBAT_SELECT rejected");
 
+      // Bound online session with NativeRequestEnvelope unwrapped and accepted
+      onlineWatcher.account("OnlineWatcher");
       byte[] wrappedWatch = wrapNativeEnvelope(
           P12CombatStageService.OP_WATCH_STAGE, new PacketWriter().u32(888).toByteArray(), 1);
       Map<String, Object> envWatch =
@@ -1531,9 +1628,6 @@ public final class LoopG12StageRankingEventRegression {
       check(asLong(envWatch, "RoomNumber") == 888L && "WatchSec01".equals(envWatch.get("SectorId")),
           "online enveloped OP_WATCH_STAGE accepted");
 
-      Map<String, Object> bareSelect =
-          dispatchAndDecode(db, onlineWatcher, P12CombatStageService.OP_ROLE_COMBAT_SELECT, stageSel);
-      check(asInt(bareSelect, "Result") == 1, "online bare OP_ROLE_COMBAT_SELECT rejected");
       Map<String, Object> envSelect = dispatchAndDecode(
           db,
           onlineWatcher,
@@ -1556,6 +1650,409 @@ public final class LoopG12StageRankingEventRegression {
     }
   }
 
+  private static void verifyHuntingSessionTtlWhitelistAndAuthoritativeRewards() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-loop-g12-hunt-");
+    Path dbPath = dir.resolve("hunt.db");
+    Database huntDb = new Database(dbPath.toString());
+    Instant baseTime = Instant.parse("2026-12-28T15:00:00Z");
+    StageEventLimitStore.useClock(Clock.fixed(baseTime, ZoneOffset.UTC));
+    EmbeddedChannel onlineChannel = new EmbeddedChannel();
+    try {
+      P12WaveStateDao huntDao = new P12WaveStateDao(huntDb);
+      try (Connection conn = huntDb.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS game_character ("
+                + "id INTEGER PRIMARY KEY, account_id INTEGER, level INTEGER, "
+                + "exp INTEGER NOT NULL DEFAULT 0, gold INTEGER NOT NULL DEFAULT 0)");
+        st.execute(
+            "INSERT OR REPLACE INTO game_character(id, account_id, level, exp, gold) "
+                + "VALUES (801, 9801, 60, 1000, 2000), (802, 9802, 60, 500, 500)");
+        st.execute("CREATE TABLE IF NOT EXISTS StageInfo (Id TEXT PRIMARY KEY, StageType TEXT)");
+        st.execute(
+            "INSERT OR REPLACE INTO StageInfo(Id, StageType) "
+                + "VALUES ('Ep04Stage01', 'STAGE'), ('Ep01Village99', 'VILLAGE')");
+      }
+      StageEventLimitStore.configureStageLimitRule(huntDao, "Event_RewardTrial", 5, 10, true, 25);
+
+      Session onlineHero = new Session("g12-hunt-801", onlineChannel, null);
+      onlineHero.characterId(801);
+      onlineHero.accountId(9801L);
+      onlineHero.playerSerial(8010);
+      onlineHero.account("HuntOnline");
+
+      // 1. Whitelist: unconfigured fabricated stageKey and StageInfo VILLAGE rejected; real StageInfo STAGE allowed
+      byte[] fakeBody = RoleListBuilder.wstr("Event_Fabricated_999");
+      check(Boolean.FALSE.equals(
+          dispatchAndDecode(huntDb, onlineHero, P12CombatStageService.OP_START_EVENT_STAGE, fakeBody)
+              .get("IsValidationPass")),
+          "unconfigured fabricated stageKey rejected");
+      check(StageEventLimitStore.listAccountLimits(huntDao, 9801L, baseTime).dailyUsed().isEmpty(),
+          "rejected fabricated stageKey consumes no quota");
+
+      byte[] villageBody = RoleListBuilder.wstr("Ep01Village99");
+      check(Boolean.FALSE.equals(
+          dispatchAndDecode(huntDb, onlineHero, P12CombatStageService.OP_START_EVENT_STAGE, villageBody)
+              .get("IsValidationPass")),
+          "StageInfo VILLAGE rejected for event stage admission");
+
+      byte[] realStageBody = RoleListBuilder.wstr("Ep04Stage01");
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(huntDb, onlineHero, P12CombatStageService.OP_START_EVENT_STAGE, realStageBody)
+              .get("IsValidationPass")),
+          "real StageInfo STAGE admitted");
+      dispatchAndDecode(
+          huntDb, onlineHero, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(2).toByteArray());
+
+      // 2. Online instant 0xEB76(0) right after 0x81A0 and from town both rejected; legitimate clear grants real rewards
+      byte[] rewardBody = RoleListBuilder.wstr("Event_RewardTrial");
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(huntDb, onlineHero, P12CombatStageService.OP_START_EVENT_STAGE, rewardBody)
+              .get("IsValidationPass")),
+          "online hero starts Event_RewardTrial");
+
+      onlineHero.currentStage("Event_RewardTrial");
+      Map<String, Object> instantClear = dispatchAndDecode(
+          huntDb, onlineHero, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+      check(asInt(instantClear, "EndType") == 1
+          && huntDao.loadProgressionLevel(801, "npc_hunting_clears", 0) == 0,
+          "online instant 0xEB76(0) at 0ms elapsed rejected");
+
+      StageEventLimitStore.useClock(Clock.fixed(baseTime.plusSeconds(10), ZoneOffset.UTC));
+      onlineHero.currentStage("Ep01Village01");
+      Map<String, Object> townClear = dispatchAndDecode(
+          huntDb, onlineHero, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+      check(asInt(townClear, "EndType") == 1
+          && huntDao.loadProgressionLevel(801, "npc_hunting_clears", 0) == 0,
+          "online 0xEB76(0) from town rejected");
+
+      onlineHero.currentStage("Event_RewardTrial");
+      Map<String, Object> validClear = dispatchAndDecode(
+          huntDb, onlineHero, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+      check(asInt(validClear, "EndType") == 0
+          && huntDao.loadProgressionLevel(801, "npc_hunting_clears", 0) == 1,
+          "legitimate online 0xEB76(0) succeeds");
+
+      // minLevel=25 -> tier 3 -> exp=6000, gold=15000
+      long expectedExp = 1000L + StageEventLimitStore.BASE_HUNTING_CLEAR_EXP * 3L;
+      long expectedGold = 2000L + StageEventLimitStore.BASE_HUNTING_CLEAR_GOLD * 3L;
+      check(readCharacterLongColumn(huntDb, 801, "exp") == expectedExp
+          && readCharacterLongColumn(huntDb, 801, "gold") == expectedGold,
+          "legitimate hunting clear grants real exp and gold");
+      check(countHuntingRewardLedgerRows(huntDb, 801) == 1,
+          "legitimate hunting clear writes 1 idempotent ledger row");
+
+      Map<String, Object> dupClear = dispatchAndDecode(
+          huntDb, onlineHero, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+      check(asInt(dupClear, "EndType") == 1
+          && readCharacterLongColumn(huntDb, 801, "exp") == expectedExp
+          && readCharacterLongColumn(huntDb, 801, "gold") == expectedGold
+          && countHuntingRewardLedgerRows(huntDb, 801) == 1,
+          "duplicate 0xEB76(0) rejected without duplicate reward");
+
+      // 3. Active hunting session TTL auto-expiration unlocks re-entry & blocks stale 0xEB76(0)
+      Session ttlHero = makeSession(802, 9802L, 8020, "TtlHero");
+      StageEventLimitStore.useClock(Clock.fixed(baseTime, ZoneOffset.UTC));
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(huntDb, ttlHero, P12CombatStageService.OP_START_EVENT_STAGE, rewardBody)
+              .get("IsValidationPass")),
+          "ttlHero starts Event_RewardTrial");
+      StageEventLimitStore.useClock(Clock.fixed(baseTime.plusSeconds(600), ZoneOffset.UTC));
+      check(Boolean.FALSE.equals(
+          dispatchAndDecode(huntDb, ttlHero, P12CombatStageService.OP_START_EVENT_STAGE, rewardBody)
+              .get("IsValidationPass")),
+          "re-entry still blocked before 30m TTL");
+
+      // Past 30m TTL: 0xEB76(0) expires session to EXPIRED and grants no reward
+      StageEventLimitStore.useClock(
+          Clock.fixed(baseTime.plusMillis(StageEventLimitStore.HUNTING_SESSION_TTL_MS), ZoneOffset.UTC));
+      Map<String, Object> expiredEnd = dispatchAndDecode(
+          huntDb, ttlHero, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+      check(asInt(expiredEnd, "EndType") == 1
+          && "EXPIRED".equals(readHuntingSessionState(huntDb, 802))
+          && countHuntingRewardLedgerRows(huntDb, 802) == 0,
+          "TTL-expired session archived as EXPIRED on 0xEB76 without reward");
+
+      // Re-open and test direct 0x81A0 auto-reclaim after 30m TTL
+      Instant secondStart = baseTime.plusMillis(StageEventLimitStore.HUNTING_SESSION_TTL_MS + 1_000L);
+      StageEventLimitStore.useClock(Clock.fixed(secondStart, ZoneOffset.UTC));
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(huntDb, ttlHero, P12CombatStageService.OP_START_EVENT_STAGE, rewardBody)
+              .get("IsValidationPass")),
+          "ttlHero re-enters after EXPIRED");
+      StageEventLimitStore.useClock(
+          Clock.fixed(secondStart.plusMillis(StageEventLimitStore.HUNTING_SESSION_TTL_MS), ZoneOffset.UTC));
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(huntDb, ttlHero, P12CombatStageService.OP_START_EVENT_STAGE, rewardBody)
+              .get("IsValidationPass")),
+          "0x81A0 auto-expires stale ACTIVE session past TTL and unlocks re-entry");
+
+      // 4. Switching back to town auto-reclaims orphaned ACTIVE session on next 0x81A0
+      ttlHero.currentStage("Ep01Village01");
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(huntDb, ttlHero, P12CombatStageService.OP_START_EVENT_STAGE, rewardBody)
+              .get("IsValidationPass")),
+          "returning to town auto-expires orphaned ACTIVE session on next 0x81A0");
+    } finally {
+      StageEventLimitStore.resetClock();
+      StageLobbyStateStore.forgetSession(801);
+      onlineChannel.finishAndReleaseAll();
+      P12WaveRouter.shutdownBatchEngine(huntDb);
+      huntDb.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static long readCharacterLongColumn(Database db, int characterId, String column)
+      throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement("SELECT " + column + " FROM game_character WHERE id = ?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : -1L;
+      }
+    }
+  }
+
+  private static int countHuntingRewardLedgerRows(Database db, int characterId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT COUNT(*) FROM g12_npc_hunting_reward_ledger WHERE character_id = ?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static String readHuntingSessionState(Database db, int characterId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT state FROM g12_npc_hunting_session WHERE character_id = ?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : "";
+      }
+    }
+  }
+
+  private static void checkOnlineWatchRejected(
+      Database db, Session watcher, byte[] watchBody, String label) {
+    List<Packet> sink = new ArrayList<>();
+    boolean handled =
+        P12WaveRouter.dispatch(
+            db, watcher, new Packet(P12CombatStageService.OP_WATCH_STAGE, watchBody), sink::add);
+    check(handled && sink.isEmpty(), label);
+  }
+
+  private static void verifyRechallengeFatigueResetWatchCleanupAndGuidePopup() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-loop-g12-rechallenge-");
+    Path dbPath = dir.resolve("rechallenge.db");
+    Database rdb = new Database(dbPath.toString());
+    EmbeddedChannel hostChannel = new EmbeddedChannel();
+    EmbeddedChannel watchChannel = new EmbeddedChannel();
+    try {
+      try (Connection conn = rdb.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE game_character ("
+                + "id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT, class_id INTEGER, level INTEGER)");
+        st.execute(
+            "INSERT INTO game_character VALUES "
+                + "(801, 9801, 'RechHost', 7, 70), "
+                + "(802, 9802, 'RechWatcher', 3, 65)");
+        st.execute(
+            "CREATE TABLE fatigue_rule ("
+                + "id INTEGER PRIMARY KEY CHECK(id=1), base_max INTEGER NOT NULL, source TEXT NOT NULL)");
+        st.execute("INSERT INTO fatigue_rule VALUES (1, 10, 'TEST')");
+        st.execute(
+            "CREATE TABLE character_fatigue ("
+                + "character_id INTEGER PRIMARY KEY, business_day TEXT NOT NULL, "
+                + "base_spent INTEGER NOT NULL DEFAULT 0, membership_spent INTEGER NOT NULL DEFAULT 0)");
+        st.execute(
+            "CREATE TABLE gameplay_setting (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+        st.execute(
+            "INSERT INTO gameplay_setting VALUES ('stage.fatigue_cost.Ep05Stage01', '4')");
+      }
+      P12WaveStateDao rdao = new P12WaveStateDao(rdb);
+      Session host = new Session("g12-rech-host", hostChannel, null);
+      host.characterId(801);
+      host.accountId(9801L);
+      host.playerSerial(8010);
+      host.account("RechHost");
+      host.currentStage("Ep05Stage01");
+      host.combatSector("Sector01");
+      host.dungeonDifficulty(3);
+
+      Session watcher = new Session("g12-rech-watch", watchChannel, null);
+      watcher.characterId(802);
+      watcher.accountId(9802L);
+      watcher.playerSerial(8020);
+      watcher.account("RechWatcher");
+
+      // 1. Register watchable room via 8-arg overload -> resolves host class_id=7
+      long roomNo = StageG12LifecycleBridge.resolveWatchableRoomNumber(host, 801);
+      byte[] watchBody = new PacketWriter().u32((int) roomNo).toByteArray();
+      Instant t0 = Instant.parse("2026-12-29T08:00:00Z");
+      StageLobbyStateStore.useClock(Clock.fixed(t0, ZoneOffset.UTC));
+      StageLobbyStateStore.observeSession(host);
+      StageLobbyStateStore.registerWatchableRoom(
+          rdao, roomNo, 801, 0x55AA, "Sector01", 3, 0, false);
+
+      Map<String, Object> watchInit =
+          dispatchAndDecode(rdb, watcher, P12CombatStageService.OP_WATCH_STAGE, watchBody);
+      check(asLong(watchInit, "RoomNumber") == roomNo
+          && List.of(7).equals(asIntList(watchInit, "Classes")),
+          "8-arg registerWatchableRoom populates host class_id=7 in 0xB88A Classes");
+      check(StageLobbyStateStore.spectatorsForRoom(roomNo).contains(802)
+          && StageLobbyStateStore.spectatorSessionsForRoom(roomNo).contains(watcher),
+          "0xB88A registers spectator character and session in room index");
+
+      // 2. 0x2A96 CANCEL (state=0) must NOT close active watchable room
+      Map<String, Object> cancelRestart = dispatchAndDecode(
+          rdb, host, P12CombatStageService.OP_STAGE_RESTART_READY, new PacketWriter().u32(0).toByteArray());
+      check(asInt(cancelRestart, "Result") == 0 && asInt(cancelRestart, "ReadyState") == 0,
+          "0x2A96 CANCEL returns Result=0 ReadyState=0");
+      Map<String, Object> watchAfterCancel =
+          dispatchAndDecode(rdb, watcher, P12CombatStageService.OP_WATCH_STAGE, watchBody);
+      check(asLong(watchAfterCancel, "RoomNumber") == roomNo,
+          "0x2A96 CANCEL preserves active watchable room");
+
+      // 3. 0x2A96 READY (state=1) closes active watchable room
+      Map<String, Object> readyRestart = dispatchAndDecode(
+          rdb, host, P12CombatStageService.OP_STAGE_RESTART_READY, new PacketWriter().u32(1).toByteArray());
+      check(asInt(readyRestart, "Result") == 0 && asInt(readyRestart, "ReadyState") == 1,
+          "0x2A96 READY returns Result=0 ReadyState=1");
+      checkOnlineWatchRejected(rdb, watcher, watchBody, "0x2A96 READY closes watchable room");
+      check(StageLobbyStateStore.spectatorsForRoom(roomNo).isEmpty(),
+          "0x2A96 READY clears spectators");
+
+      // 4. Rechallenge (0xBDD4): insufficient fatigue rejected without resetting room or closing watch room
+      StageLobbyStateStore.registerWatchableRoom(
+          rdao, roomNo, 801, 0x55AA, "Sector01", 3, 0, false);
+      String today = org.jfzr.feature.DailyGrants.businessDay().toString();
+      try (Connection conn = rdb.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT OR REPLACE INTO character_fatigue(character_id, business_day, base_spent, membership_spent) "
+                + "VALUES (801, '" + today + "', 8, 0)");
+      }
+      host.combatMonsterHp(9001, 1234.0);
+      host.waveAckCount(1, 3);
+      host.clearedSectors().add("Sector01");
+      host.stageRoom().combat().statusEffect("temp_buff", Map.of("Atk", 500.0), Long.MAX_VALUE);
+      check(host.stageRoom().combat().verifySkillCooldown(8010, 777, 1000L, 5000L),
+          "seed skill cooldown at t=1000ms");
+      check(!host.stageRoom().combat().verifySkillCooldown(8010, 777, 2000L, 5000L),
+          "skill cooldown active before rechallenge");
+      var oldRoom = host.stageRoom();
+
+      Map<String, Object> lowFatigueRech =
+          dispatchAndDecode(rdb, host, P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0]);
+      check(asInt(lowFatigueRech, "Result") == 1
+          && rdao.loadProgressionLevel(801, "stage_rechallenges", 0) == 0
+          && host.stageRoom() == oldRoom
+          && host.combatMonsterHp(9001) == 1234.0
+          && !host.stageRoom().combat().verifySkillCooldown(8010, 777, 2500L, 5000L),
+          "0xBDD4 rejects when fatigue < stage cost without resetting combat state");
+      Map<String, Object> watchStillOpen =
+          dispatchAndDecode(rdb, watcher, P12CombatStageService.OP_WATCH_STAGE, watchBody);
+      check(asLong(watchStillOpen, "RoomNumber") == roomNo,
+          "rejected 0xBDD4 keeps watchable room open");
+
+      // 5. Rechallenge (0xBDD4): sufficient fatigue deducts cost, resets room/CD/buff/ready, closes watch room
+      try (Connection conn = rdb.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "UPDATE character_fatigue SET base_spent = 2 WHERE character_id = 801");
+      }
+      Map<String, Object> okRech =
+          dispatchAndDecode(rdb, host, P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0]);
+      check(asInt(okRech, "Result") == 0
+          && rdao.loadProgressionLevel(801, "stage_rechallenges", 0) == 1
+          && rdao.loadProgressionLevel(801, "stage_restart_ready", 1) == 0,
+          "0xBDD4 succeeds with sufficient fatigue and resets stage_restart_ready");
+      try (Connection conn = rdb.open();
+          PreparedStatement ps = conn.prepareStatement(
+              "SELECT base_spent FROM character_fatigue WHERE character_id = 801");
+          ResultSet rs = ps.executeQuery()) {
+        check(rs.next() && rs.getInt(1) == 6, "0xBDD4 deducts 4 fatigue (2 -> 6)");
+      }
+      check(host.stageRoom() != oldRoom
+          && host.combatMonsterHp(9001) < 0.0
+          && host.waveAckCount(1) == 0
+          && host.clearedSectors().isEmpty()
+          && host.stageRoom().combat().verifySkillCooldown(8010, 777, 2500L, 5000L),
+          "0xBDD4 resets StageRoom, monster HP, wave acks, cleared sectors, buffs and skill cooldowns");
+      checkOnlineWatchRejected(rdb, watcher, watchBody, "successful 0xBDD4 closes old watchable room");
+
+      // 6. Zombie room cleanup: TTL expiration (>30 min), host returned to town, and host offline
+      StageLobbyStateStore.registerWatchableRoom(
+          rdao, roomNo, 801, 0x55AA, "Sector01", 3, 0, false);
+      StageLobbyStateStore.useClock(
+          Clock.fixed(t0.plusMillis(StageLobbyStateStore.WATCHABLE_ROOM_TTL_MS + 1000L), ZoneOffset.UTC));
+      checkOnlineWatchRejected(
+          rdb, watcher, watchBody, "expired watchable room (>30m TTL) is auto-purged on 0xB88A");
+      try (Connection conn = rdb.open();
+          PreparedStatement ps = conn.prepareStatement(
+              "SELECT state FROM g12_watchable_stage_room WHERE room_number = ?")) {
+        ps.setLong(1, roomNo);
+        try (ResultSet rs = ps.executeQuery()) {
+          check(rs.next() && "CLOSED".equals(rs.getString(1)),
+              "expired zombie room transitioned to CLOSED in DB");
+        }
+      }
+
+      // Host returns to town -> zombie room closed automatically on 0xB88A
+      StageLobbyStateStore.registerWatchableRoom(
+          rdao, roomNo, 801, 0x55AA, "Sector01", 3, 0, false);
+      host.currentStage("Ep01Village01");
+      checkOnlineWatchRejected(
+          rdb, watcher, watchBody, "zombie room auto-closed when host returned to town");
+
+      // Host disconnects -> zombie room closed automatically on 0xB88A
+      host.currentStage("Ep05Stage01");
+      StageLobbyStateStore.registerWatchableRoom(
+          rdao, roomNo, 801, 0x55AA, "Sector01", 3, 0, false);
+      hostChannel.close().syncUninterruptibly();
+      checkOnlineWatchRejected(
+          rdb, watcher, watchBody, "zombie room auto-closed when host channel disconnected");
+
+      // 7. 0x23BE TeleportGuidePopup: rejects combat dungeon/offline/ready-lock, idempotent in town
+      watcher.currentStage("Ep05Stage01");
+      Map<String, Object> popupInDungeon =
+          dispatchAndDecode(rdb, watcher, P12CombatStageService.OP_TELEPORT_GUIDE_POPUP, new byte[0]);
+      check(asInt(popupInDungeon, "Result") == 1
+          && rdao.loadProgressionLevel(802, "teleport_guide_popups", 0) == 0,
+          "0x23BE rejected in active combat dungeon");
+      Map<String, Object> popupDisconnected =
+          dispatchAndDecode(rdb, host, P12CombatStageService.OP_TELEPORT_GUIDE_POPUP, new byte[0]);
+      check(asInt(popupDisconnected, "Result") == 1,
+          "0x23BE rejected on disconnected online session");
+
+      watcher.currentStage("Ep01Village01");
+      Map<String, Object> popupTown1 =
+          dispatchAndDecode(rdb, watcher, P12CombatStageService.OP_TELEPORT_GUIDE_POPUP, new byte[0]);
+      Map<String, Object> popupTown2 =
+          dispatchAndDecode(rdb, watcher, P12CombatStageService.OP_TELEPORT_GUIDE_POPUP, new byte[0]);
+      check(asInt(popupTown1, "Result") == 0 && asInt(popupTown2, "Result") == 0
+          && rdao.loadProgressionLevel(802, "teleport_guide_popups", 0) == 1
+          && "Ep01Village01".equals(rdao.loadProgressionValue(802, "teleport_guide_popups", "")),
+          "0x23BE records validated town context idempotently without fake counter increment");
+    } finally {
+      StageLobbyStateStore.resetClock();
+      StageLobbyStateStore.forgetSession(801);
+      StageLobbyStateStore.forgetSession(802);
+      hostChannel.finishAndReleaseAll();
+      watchChannel.finishAndReleaseAll();
+      P12WaveRouter.shutdownBatchEngine(rdb);
+      rdb.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-loop-g12-");
     Path dbPath = dir.resolve("g12.db");
@@ -1573,6 +2070,8 @@ public final class LoopG12StageRankingEventRegression {
       verifyConcurrentLobbyReadyAndDpsAtomicity(db, dao);
       verifyTestCommandPermissionAndInputSanitization(db, dao);
       verifyRateLimitingAndOnlineEnvelopeGuards(db, dao);
+      verifyHuntingSessionTtlWhitelistAndAuthoritativeRewards();
+      verifyRechallengeFatigueResetWatchCleanupAndGuidePopup();
       System.out.println("{\"loopG12Assertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);

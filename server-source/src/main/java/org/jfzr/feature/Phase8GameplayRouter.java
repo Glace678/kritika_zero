@@ -39,12 +39,25 @@ public final class Phase8GameplayRouter {
 
   private static final String GAUGE_DATA_TYPE = "Apple::GaugeData";
   public static final long SERVER_MAX_AWAKENING_GAUGE = 1000L;
+  public static final long AWAKENING_MODE_DURATION_MS = 15_000L;
   public static final long MAX_GAUGE_INDEX = 3L;
   public static final int MAX_IMPRINTING_SLOT = 16;
   public static final int MAX_IMPRINTING_GRADE = 20;
   public static final int COMPOSE_COIN_COST_PER_UNIT = 10;
   public static final int DISASM_COIN_YIELD_PER_UNIT = 1;
-  private static final ConcurrentHashMap<Integer, Long> AWAKENING_GAUGES = new ConcurrentHashMap<>();
+
+  public record AwakeningRuntimeState(
+      long gaugePoint,
+      boolean modeActive,
+      long activatedAtMs,
+      long expiresAtMs,
+      long gaugeIndex,
+      String boundStage) {
+    static final AwakeningRuntimeState EMPTY = new AwakeningRuntimeState(0L, false, 0L, 0L, 0L, "");
+  }
+
+  private static final ConcurrentHashMap<Integer, AwakeningRuntimeState> AWAKENING_GAUGES =
+      new ConcurrentHashMap<>();
 
   private Phase8GameplayRouter() {}
 
@@ -95,17 +108,50 @@ public final class Phase8GameplayRouter {
         ctx,
         clientSession,
         packet,
+        clientSession.villageEntry(),
+        VehicleValidationService.isSessionAlive(clientSession),
         (sender, reply) -> broadcastToSameStage(ctx, sender, reply));
   }
 
-  private static void broadcastToSameStage(GameContext ctx, Session sender, Packet reply) {
-    String stage = sender.currentStage();
+  public static void broadcastToSameStage(GameContext ctx, Session sender, Packet reply) {
+    if (ctx == null || sender == null || reply == null) {
+      return;
+    }
+    boolean deliveredToSender = false;
     for (Session peer : ctx.sessions().byStage(org.jfzr.session.Stage.GAME)) {
-      if (peer.channel() != null && peer.channel().isActive()
-          && (peer == sender || (stage != null && stage.equals(peer.currentStage())))) {
+      if (peer.channel() != null
+          && peer.channel().isActive()
+          && shouldReceiveVehicleBroadcast(sender, peer)) {
         ctx.sendPacket(peer, reply);
+        if (peer == sender) {
+          deliveredToSender = true;
+        }
       }
     }
+    if (!deliveredToSender && sender.channel() != null && sender.channel().isActive()) {
+      ctx.sendPacket(sender, reply);
+    }
+  }
+
+  public static boolean shouldReceiveVehicleBroadcast(Session sender, Session peer) {
+    if (sender == null || peer == null) {
+      return false;
+    }
+    if (peer == sender) {
+      return true;
+    }
+    if (sender.villageEntry() != peer.villageEntry()) {
+      return false;
+    }
+    String stage = sender.currentStage();
+    if (stage == null || stage.isBlank() || !stage.equals(peer.currentStage())) {
+      return false;
+    }
+    if (sender.villageEntry()) {
+      return true;
+    }
+    String runId = sender.dungeonRunId();
+    return runId != null && !runId.isBlank() && runId.equals(peer.dungeonRunId());
   }
 
   public static Packet rideVehicleReply(int result, int playerSerial, int vehicleHash) {
@@ -119,14 +165,144 @@ public final class Phase8GameplayRouter {
       return;
     }
     long clamped = Math.max(0L, Math.min(SERVER_MAX_AWAKENING_GAUGE, point));
-    AWAKENING_GAUGES.put(characterId, clamped);
+    AWAKENING_GAUGES.compute(
+        characterId,
+        (id, prev) -> {
+          AwakeningRuntimeState base = prev == null ? AwakeningRuntimeState.EMPTY : prev;
+          return new AwakeningRuntimeState(
+              clamped,
+              base.modeActive(),
+              base.activatedAtMs(),
+              base.expiresAtMs(),
+              base.gaugeIndex(),
+              base.boundStage());
+        });
   }
 
   public static long serverAwakeningGauge(int characterId) {
-    return characterId <= 0 ? 0L : AWAKENING_GAUGES.getOrDefault(characterId, 0L);
+    if (characterId <= 0) {
+      return 0L;
+    }
+    AwakeningRuntimeState state = AWAKENING_GAUGES.get(characterId);
+    return state == null ? 0L : state.gaugePoint();
   }
 
-  private static void handleDeadlySkillMode(GameContext ctx, Session clientSession, Packet packet) {
+  public static long chargeServerAwakeningGauge(int characterId, long delta) {
+    if (characterId <= 0 || delta <= 0L) {
+      return serverAwakeningGauge(characterId);
+    }
+    AwakeningRuntimeState updated =
+        AWAKENING_GAUGES.compute(
+            characterId,
+            (id, prev) -> {
+              AwakeningRuntimeState base = prev == null ? AwakeningRuntimeState.EMPTY : prev;
+              long cur = base.gaugePoint();
+              long next =
+                  delta >= SERVER_MAX_AWAKENING_GAUGE - cur
+                      ? SERVER_MAX_AWAKENING_GAUGE
+                      : cur + delta;
+              return new AwakeningRuntimeState(
+                  next,
+                  base.modeActive(),
+                  base.activatedAtMs(),
+                  base.expiresAtMs(),
+                  base.gaugeIndex(),
+                  base.boundStage());
+            });
+    return updated.gaugePoint();
+  }
+
+  public static long applyAuthoritativeDeadlyGaugeReport(
+      int characterId, long reportedOld, long reportedNew, long maxStep) {
+    if (characterId <= 0
+        || reportedNew < 0L
+        || reportedNew > SERVER_MAX_AWAKENING_GAUGE
+        || maxStep < 0L) {
+      return -1L;
+    }
+    long[] accepted = {-1L};
+    AWAKENING_GAUGES.compute(
+        characterId,
+        (id, prev) -> {
+          AwakeningRuntimeState base = prev == null ? AwakeningRuntimeState.EMPTY : prev;
+          if (reportedNew - base.gaugePoint() > maxStep) {
+            return prev;
+          }
+          accepted[0] = reportedNew;
+          return new AwakeningRuntimeState(
+              reportedNew,
+              base.modeActive(),
+              base.activatedAtMs(),
+              base.expiresAtMs(),
+              base.gaugeIndex(),
+              base.boundStage());
+        });
+    return accepted[0];
+  }
+
+  public static void clearAwakeningState(int characterId) {
+    if (characterId > 0) {
+      AWAKENING_GAUGES.remove(characterId);
+    }
+  }
+
+  public static boolean isAwakeningModeActive(int characterId, long nowMs) {
+    if (characterId <= 0) {
+      return false;
+    }
+    AwakeningRuntimeState state = AWAKENING_GAUGES.get(characterId);
+    if (state == null || !state.modeActive()) {
+      return false;
+    }
+    if (state.expiresAtMs() > 0L && nowMs >= state.expiresAtMs()) {
+      AWAKENING_GAUGES.computeIfPresent(
+          characterId,
+          (id, cur) ->
+              cur.modeActive() && cur.expiresAtMs() > 0L && nowMs >= cur.expiresAtMs()
+                  ? new AwakeningRuntimeState(cur.gaugePoint(), false, 0L, 0L, cur.gaugeIndex(), "")
+                  : cur);
+      return false;
+    }
+    return true;
+  }
+
+  public static boolean expireAwakeningModeIfNeeded(GameContext ctx, Session session, long nowMs) {
+    if (session == null || session.characterId() <= 0) {
+      return false;
+    }
+    AwakeningRuntimeState[] expiredState = {null};
+    AWAKENING_GAUGES.computeIfPresent(
+        session.characterId(),
+        (id, cur) -> {
+          if (!cur.modeActive() || cur.expiresAtMs() <= 0L || nowMs < cur.expiresAtMs()) {
+            return cur;
+          }
+          expiredState[0] = cur;
+          return new AwakeningRuntimeState(cur.gaugePoint(), false, 0L, 0L, cur.gaugeIndex(), "");
+        });
+    if (expiredState[0] == null) {
+      return false;
+    }
+    if (ctx != null) {
+      Packet closeReply =
+          deadlySkillModeReply(
+              session.playerSerial(),
+              false,
+              SERVER_MAX_AWAKENING_GAUGE,
+              expiredState[0].gaugeIndex(),
+              expiredState[0].gaugePoint(),
+              SERVER_MAX_AWAKENING_GAUGE);
+      broadcastToSameStage(ctx, session, closeReply);
+    }
+    return true;
+  }
+
+  public static void handleDeadlySkillMode(GameContext ctx, Session clientSession, Packet packet) {
+    handleDeadlySkillMode(ctx, clientSession, packet, System.currentTimeMillis());
+  }
+
+  public static void handleDeadlySkillMode(
+      GameContext ctx, Session clientSession, Packet packet, long nowMs) {
     var packetReader = new PacketReader(NativeRequestEnvelope.payload(packet, 25, 25));
     packetReader.u32(); // client Serial (overridden with authoritative session.playerSerial())
     int activated = packetReader.u8();
@@ -141,18 +317,32 @@ public final class Phase8GameplayRouter {
     long gaugeIndex = packetReader.u32();
     long reqPoint = packetReader.u32();
     long reqMaxPoint = packetReader.u32();
+    boolean activating = activated == 1;
+    int charId = clientSession.characterId();
+    if (activating) {
+      boolean hasCombatRoom =
+          clientSession.stageRoom() != null
+              && clientSession.stageRoom().combat() != null
+              && clientSession.playerSerial() > 0;
+      if (!hasCombatRoom) {
+        throw new IllegalArgumentException("Awakening mode requires bound combat room");
+      }
+    } else if (!isAwakeningModeActive(charId, nowMs)) {
+      throw new IllegalArgumentException("Awakening mode is not active");
+    }
     long nextPoint =
         validateAndConsumeAwakeningGauge(
-            clientSession.characterId(), activated == 1, reqFullGauge, gaugeIndex, reqPoint, reqMaxPoint);
-    ctx.sendPacket(
-        clientSession,
+            charId, activating, reqFullGauge, gaugeIndex, reqPoint, reqMaxPoint, nowMs,
+            clientSession.currentStage());
+    Packet reply =
         deadlySkillModeReply(
             clientSession.playerSerial(),
-            activated == 1,
+            activating,
             SERVER_MAX_AWAKENING_GAUGE,
             gaugeIndex,
             nextPoint,
-            SERVER_MAX_AWAKENING_GAUGE));
+            SERVER_MAX_AWAKENING_GAUGE);
+    broadcastToSameStage(ctx, clientSession, reply);
   }
 
   public static long validateAndConsumeAwakeningGauge(
@@ -162,11 +352,32 @@ public final class Phase8GameplayRouter {
       long gaugeIndex,
       long reqPoint,
       long reqMaxPoint) {
+    return validateAndConsumeAwakeningGauge(
+        characterId,
+        activated,
+        reqFullGauge,
+        gaugeIndex,
+        reqPoint,
+        reqMaxPoint,
+        System.currentTimeMillis(),
+        "");
+  }
+
+  private static long validateAndConsumeAwakeningGauge(
+      int characterId,
+      boolean activated,
+      long reqFullGauge,
+      long gaugeIndex,
+      long reqPoint,
+      long reqMaxPoint,
+      long nowMs,
+      String boundStage) {
     if (characterId <= 0 || gaugeIndex > MAX_GAUGE_INDEX) {
       throw new IllegalArgumentException("Invalid awakening target or gauge index");
     }
     long current = serverAwakeningGauge(characterId);
-    if (reqPoint > current || reqMaxPoint > SERVER_MAX_AWAKENING_GAUGE
+    if (reqPoint > current
+        || reqMaxPoint > SERVER_MAX_AWAKENING_GAUGE
         || reqFullGauge > SERVER_MAX_AWAKENING_GAUGE) {
       throw new IllegalArgumentException("Forged awakening gauge values rejected");
     }
@@ -174,7 +385,13 @@ public final class Phase8GameplayRouter {
       throw new IllegalArgumentException("Awakening gauge below server threshold");
     }
     long next = activated ? 0L : current;
-    AWAKENING_GAUGES.put(characterId, next);
+    String stage = boundStage == null ? "" : boundStage;
+    AwakeningRuntimeState nextState =
+        activated
+            ? new AwakeningRuntimeState(
+                next, true, nowMs, nowMs + AWAKENING_MODE_DURATION_MS, gaugeIndex, stage)
+            : new AwakeningRuntimeState(next, false, 0L, 0L, gaugeIndex, "");
+    AWAKENING_GAUGES.put(characterId, nextState);
     return next;
   }
 

@@ -43,13 +43,21 @@ public final class DenseLu {
     }
 
     private void pivot(int column, double scale) {
+        if (!Double.isFinite(factors[column][column])) {
+            throw new ArithmeticException("Non-finite pivot candidate");
+        }
         int best = column;
         for (int row = column + 1; row < factors.length; row++) {
-            if (Math.abs(factors[row][column]) > Math.abs(factors[best][column])) {
+            double candidate = factors[row][column];
+            if (!Double.isFinite(candidate)) {
+                throw new ArithmeticException("Non-finite pivot candidate");
+            }
+            if (Math.abs(candidate) > Math.abs(factors[best][column])) {
                 best = row;
             }
         }
-        if (Math.abs(factors[best][column]) <= scale * MIN_RELATIVE_PIVOT) {
+        double pivotAbs = Math.abs(factors[best][column]);
+        if (!Double.isFinite(pivotAbs) || !(pivotAbs > scale * MIN_RELATIVE_PIVOT)) {
             throw new ArithmeticException("Singular or numerically rank-deficient basis");
         }
         double[] savedRow = factors[column];
@@ -63,9 +71,16 @@ public final class DenseLu {
     private void eliminate(int column) {
         for (int row = column + 1; row < factors.length; row++) {
             double multiplier = factors[row][column] / factors[column][column];
+            if (!Double.isFinite(multiplier)) {
+                throw new ArithmeticException("Non-finite LU elimination factor");
+            }
             factors[row][column] = multiplier;
             for (int trailingColumn = column + 1; trailingColumn < factors.length; trailingColumn++) {
-                factors[row][trailingColumn] -= multiplier * factors[column][trailingColumn];
+                double updated = factors[row][trailingColumn] - multiplier * factors[column][trailingColumn];
+                if (!Double.isFinite(updated)) {
+                    throw new ArithmeticException("Non-finite LU elimination factor");
+                }
+                factors[row][trailingColumn] = updated;
             }
         }
     }
@@ -75,11 +90,19 @@ public final class DenseLu {
         if (rhs.length != size) {
             throw new IllegalArgumentException("RHS dimension mismatch");
         }
+        for (double entry : rhs) {
+            if (!Double.isFinite(entry)) {
+                throw new IllegalArgumentException("Non-finite RHS value");
+            }
+        }
         double[] solution = new double[size];
         for (int row = 0; row < size; row++) {
             double value = rhs[permutation[row]];
             for (int column = 0; column < row; column++) {
                 value -= factors[row][column] * solution[column];
+            }
+            if (!Double.isFinite(value)) {
+                throw new ArithmeticException("Non-finite linear system solution");
             }
             solution[row] = value;
         }
@@ -88,7 +111,11 @@ public final class DenseLu {
             for (int column = row + 1; column < size; column++) {
                 value -= factors[row][column] * solution[column];
             }
-            solution[row] = value / factors[row][row];
+            double solved = value / factors[row][row];
+            if (!Double.isFinite(solved)) {
+                throw new ArithmeticException("Non-finite linear system solution");
+            }
+            solution[row] = solved;
         }
         return solution;
     }
