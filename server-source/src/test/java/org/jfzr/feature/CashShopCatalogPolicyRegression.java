@@ -24,6 +24,8 @@ import java.util.Properties;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -478,11 +480,123 @@ public final class CashShopCatalogPolicyRegression {
     }
   }
 
+  private static void verifyDirectPurchaseVipGate(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      try (var c = db.open(); var sql = c.createStatement()) {
+        sql.execute("CREATE TABLE account(id INTEGER PRIMARY KEY,login TEXT,password_hash TEXT DEFAULT '',"
+            + "cash_point INT,bound_cash_point INT DEFAULT 0)");
+        sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INT,slot_index INT DEFAULT 0,"
+            + "name TEXT DEFAULT 'Hero',class_id INT DEFAULT 1,level INT DEFAULT 5)");
+        sql.execute("CREATE TABLE character_inventory_expansion(character_id INTEGER PRIMARY KEY,"
+            + "paid_expand_level INT,updated_at TEXT)");
+        sql.execute("CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INT,SlotSize INT,"
+            + "CashInventoryNumber INT,src_file TEXT)");
+        sql.execute("CREATE TABLE inventory_expansion_product(expand_level INTEGER PRIMARY KEY,oid_product INT)");
+        sql.execute("CREATE TABLE direct_purchase_product(oid_product INTEGER PRIMARY KEY,price INT,"
+            + "discount_price INT,product_type INT,enabled INT,is_cash_usable INT,usable_class INT DEFAULT 0,"
+            + "sale_period_micros INTEGER DEFAULT 0,limit_week TEXT DEFAULT '',limit_time TEXT DEFAULT '',"
+            + "is_buyable_vip INT DEFAULT 0,account_max_quantity INT DEFAULT 0,purchase_interval INT DEFAULT 0,"
+            + "limit_product_count INT DEFAULT 0,sold_count INT DEFAULT 0)");
+        sql.execute("CREATE TABLE inventory_expansion_purchase(character_id INT,expand_level INT,"
+            + "oid_product INT,cash_price INT)");
+        sql.execute("CREATE TABLE inventory_expansion_request(character_id INT,request_key TEXT,"
+            + "expand_level INT,PRIMARY KEY(character_id,request_key))");
+        sql.execute("CREATE TABLE account_dye_point(account_id INTEGER PRIMARY KEY,points INT)");
+        sql.execute("CREATE TABLE dye_point_product(oid_product INTEGER PRIMARY KEY,points INT)");
+        sql.execute("CREATE TABLE dye_point_purchase(account_id INT,oid_product INT,cash_cost INT,"
+            + "points_added INT,old_points INT,new_points INT)");
+        sql.execute("CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,vip_step INT,"
+            + "membership_expire TEXT,noble_ticket_expire TEXT)");
+        sql.execute("INSERT INTO account(id,login,cash_point) VALUES(1,'vip_direct',1000)");
+        sql.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level)"
+            + " VALUES(7,1,0,'VipDirectRole',1,5)");
+        sql.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,24,0,'GeneralInfo_CN.xml'),"
+            + "(1001,56,1,'GeneralInfo_CN.xml'),(1002,64,2,'GeneralInfo_CN.xml')");
+        sql.execute("INSERT INTO inventory_expansion_product VALUES(1001,501),(1002,502)");
+        sql.execute("INSERT INTO direct_purchase_product(oid_product,price,discount_price,product_type,"
+            + "enabled,is_cash_usable,is_buyable_vip) VALUES(501,100,0,5,1,1,1),(502,150,0,6,1,1,1),"
+            + "(601,80,0,1,1,1,1)");
+        sql.execute("INSERT INTO dye_point_product VALUES(601,10)");
+      }
+
+      var capacity = new InventoryCapacityDao(db);
+      var sessionValues = new SessionValuesDao(db);
+      String pastTs = LocalDateTime.now().minusMinutes(5).format(TS);
+      String futureTs = LocalDateTime.now().plusDays(1).format(TS);
+
+      // Case 1: vip_step=2 with expired membership_expire and NULL noble_ticket_expire must be rejected.
+      try (var c = db.open(); var st = c.prepareStatement(
+          "INSERT INTO account_vip(account_id,vip_step,membership_expire,noble_ticket_expire)"
+              + " VALUES(1,2,?,NULL)")) {
+        st.setString(1, pastTs);
+        st.executeUpdate();
+      }
+      var expiredExp = capacity.purchase(7, 1, "vip-step2-expired-exp");
+      require(!expiredExp.ok() && "UNAVAILABLE".equals(expiredExp.code()) && !expiredExp.changed(),
+          "direct expansion rejected for vip_step=2 with expired membership_expire");
+      require(capacity.state(7).slots() == 24, "rejected direct expansion slots unchanged");
+      require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 1000,
+          "rejected direct expansion zero debit");
+
+      var expiredDye = sessionValues.buyDye(1, 7, 601);
+      require(!expiredDye.success() && expiredDye.after() == 0 && expiredDye.cash() == 1000,
+          "direct dye rejected for vip_step=2 with expired membership_expire");
+      require(sessionValues.dyePoints(1) == 0, "rejected direct dye points unchanged");
+      require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 1000,
+          "rejected direct dye zero debit");
+
+      // Case 2a: vip_step=1 with future membership_expire is allowed.
+      try (var c = db.open(); var st = c.prepareStatement(
+          "UPDATE account_vip SET vip_step=1, membership_expire=?, noble_ticket_expire=NULL WHERE account_id=1")) {
+        st.setString(1, futureTs);
+        st.executeUpdate();
+      }
+      var activeMemExp = capacity.purchase(7, 1, "vip-step1-active-mem-exp");
+      require(activeMemExp.ok() && activeMemExp.changed() && activeMemExp.state().slots() == 56
+              && activeMemExp.cash() == 900,
+          "direct expansion allowed for vip_step=1 with future membership_expire");
+      var activeMemDye = sessionValues.buyDye(1, 7, 601);
+      require(activeMemDye.success() && activeMemDye.after() == 10 && activeMemDye.cash() == 820,
+          "direct dye allowed for vip_step=1 with future membership_expire");
+
+      // Case 2b: vip_step=1 with NULL membership_expire and future noble_ticket_expire is allowed.
+      try (var c = db.open(); var st = c.prepareStatement(
+          "UPDATE account_vip SET vip_step=1, membership_expire=NULL, noble_ticket_expire=? WHERE account_id=1")) {
+        st.setString(1, futureTs);
+        st.executeUpdate();
+      }
+      var activeNobleExp = capacity.purchase(7, 1, "vip-step1-active-noble-exp");
+      require(activeNobleExp.ok() && activeNobleExp.changed() && activeNobleExp.state().slots() == 64
+              && activeNobleExp.cash() == 670,
+          "direct expansion allowed for vip_step=1 with future noble_ticket_expire");
+      var activeNobleDye = sessionValues.buyDye(1, 7, 601);
+      require(activeNobleDye.success() && activeNobleDye.after() == 20 && activeNobleDye.cash() == 590,
+          "direct dye allowed for vip_step=1 with future noble_ticket_expire");
+
+      // Malformed expiry and legacy account_vip without expiry columns fail-closed.
+      try (var c = db.open(); var s = c.createStatement()) {
+        s.execute("UPDATE account_vip SET vip_step=5, membership_expire='invalid-ts', noble_ticket_expire='' WHERE account_id=1");
+      }
+      require(!sessionValues.buyDye(1, 7, 601).success(),
+          "direct dye fails closed on malformed expiry even with vip_step=5");
+      try (var c = db.open(); var s = c.createStatement()) {
+        s.execute("DROP TABLE account_vip");
+        s.execute("CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,vip_step INT)");
+        s.execute("INSERT INTO account_vip VALUES(1,5)");
+      }
+      require(!sessionValues.buyDye(1, 7, 601).success(),
+          "direct dye fails closed when account_vip lacks expiry columns");
+      require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 590,
+          "fail-closed direct dye rejections zero debit");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path workDir = args.length > 0 ? Path.of(args[0]) : Files.createTempDirectory("cashshop-policy-");
     Files.createDirectories(workDir);
     verifySoloSuite(workDir.resolve("solo.sqlite"));
     verifyVanillaSuite(workDir.resolve("vanilla.sqlite"));
+    verifyDirectPurchaseVipGate(workDir.resolve("direct-vip.sqlite"));
     System.out.println("PASS cashshop catalog policy, global stock, stack delivery, and strict protocol guards");
   }
 }
