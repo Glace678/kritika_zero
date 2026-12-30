@@ -19,6 +19,7 @@ import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.NativeScalarCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -45,11 +46,14 @@ public final class BankWithdrawAndDmlRegression {
       verifyWithdrawColumns(dbPath);
       verifyBankSyncSqlErrorReply(work.resolve("bank-sync-error.db"));
       verifyAllTenDmlChecks(work.resolve("bank-dml-10.db"));
-      System.out.println("PASS: BankWithdrawAndDmlRegression (columns + BankSync 0x6E24 + 10 DMLs)");
+      verifyBankExpandGoldSync(work.resolve("bank-expand-gold.db"));
+      System.out.println(
+          "PASS: BankWithdrawAndDmlRegression (columns + BankSync 0x6E24 + 10 DMLs + 0xE060 gold sync)");
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(work.resolve("bank-sync-error.db"));
       Files.deleteIfExists(work.resolve("bank-dml-10.db"));
+      Files.deleteIfExists(work.resolve("bank-expand-gold.db"));
       Files.deleteIfExists(work);
     }
   }
@@ -73,7 +77,7 @@ public final class BankWithdrawAndDmlRegression {
       require(second.bankAfter() == null && second.bagAfter().count() == 3, "second withdraw full");
       long serial2 = assertInventoryRow(db, second.bagAfter().id(), 7, 3, 7, "RARE", 82.5, "optA");
       require(serial2 == serial1 + 1, "item_serial must increment strictly");
-      System.out.printf("PASS [1/3]: withdraw columns verified serial1=%d serial2=%d%n", serial1, serial2);
+      System.out.printf("PASS [1/4]: withdraw columns verified serial1=%d serial2=%d%n", serial1, serial2);
     }
   }
 
@@ -131,7 +135,7 @@ public final class BankWithdrawAndDmlRegression {
       } finally {
         channel.finishAndReleaseAll();
       }
-      System.out.println("PASS [2/3]: BankSync.handle SQLException emits 0x6E24 result=1 and rolls back");
+      System.out.println("PASS [2/4]: BankSync.handle SQLException emits 0x6E24 result=1 and rolls back");
     }
   }
 
@@ -161,7 +165,72 @@ public final class BankWithdrawAndDmlRegression {
           () -> bank.removeItem(CHAR_ID, CAT, 0, 0, 6), "9/10 removeItem DELETE");
       assertTriggerRollback(db, "BEFORE UPDATE OF stack_count ON p8_bank_item",
           () -> bank.removeItem(CHAR_ID, CAT, 0, 0, 2), "10/10 removeItem UPDATE");
-      System.out.println("PASS [3/3]: all 10 single-row DML sites throw SQLException and roll back");
+      System.out.println("PASS [3/4]: all 10 single-row DML sites throw SQLException and roll back");
+    }
+  }
+
+  private static void verifyBankExpandGoldSync(Path dbPath) throws Exception {
+    System.setProperty("jfzr.db.path", dbPath.toString());
+    System.setProperty("jfzr.frame.mode", "framed");
+    System.setProperty("singleplayer.rebalance.enabled", "true");
+    var config = ServerConfig.load();
+    var db = openIsolatedDb(dbPath);
+    try (var ctx = newGameContext(config, db)) {
+      var channel = new EmbeddedChannel();
+      try {
+        var session = bindSession(ctx, channel);
+        byte[] payload = new PacketWriter().u32(CAT).toByteArray();
+        require(BankSync.handle(ctx, session, checkedPacket(0xE060, payload, 1)), "0xE060 handled");
+        var packets = drainPackets(channel);
+        require(packets.size() == 3, "expected gold + capacity + expand result packets");
+        require(packets.get(0).opcode() == 9317, "expected GoldSender opcode 9317");
+        long dbWallet = queryWalletGold(db);
+        require(dbWallet == 40000L, "expected DB wallet gold 40000 after 10000 deduction");
+        var goldFields = NativeScalarCodec.decode(packets.get(0));
+        require(String.valueOf(dbWallet).equals(goldFields.get("Value")), "gold sync value mismatch");
+        require(packets.get(1).opcode() == 0x91BA, "expected setBankCapacity opcode 0x91BA");
+        var capReader = new PacketReader(packets.get(1).body());
+        require(capReader.u32() == CAT && capReader.u32() == 96 && capReader.u32() == 0, "capacity");
+        require(packets.get(2).opcode() == 0x5863, "expected OP_EXPAND_S2C opcode 0x5863");
+        var resReader = new PacketReader(packets.get(2).body());
+        require(resReader.u32() == 0 && resReader.u32() == CAT, "expand result code 0");
+
+        exec(db, "UPDATE game_character SET gold=5000 WHERE id=" + CHAR_ID);
+        assertExpandRejected(ctx, session, channel, payload, 2, db, 5000L);
+        exec(db, "UPDATE game_character SET gold=50000 WHERE id=" + CHAR_ID);
+        exec(db, "UPDATE p8_bank_account SET capacity=" + BankService.MAX_CAPACITY);
+        assertExpandRejected(ctx, session, channel, payload, 3, db, 50000L);
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+      System.out.println("PASS [4/4]: BankSync 0xE060 emits GoldSender(9317) + 0x91BA + 0x5863 and guards failures");
+    }
+  }
+
+  private static void assertExpandRejected(
+      GameContext ctx,
+      Session session,
+      EmbeddedChannel channel,
+      byte[] payload,
+      int seq,
+      Database db,
+      long expectedGold)
+      throws Exception {
+    require(BankSync.handle(ctx, session, checkedPacket(0xE060, payload, seq)), "rejected 0xE060");
+    var packets = drainPackets(channel);
+    require(packets.size() == 1 && packets.getFirst().opcode() == 0x5863, "only error 0x5863");
+    require(new PacketReader(packets.getFirst().body()).u32() == 1, "expected error result=1");
+    require(queryWalletGold(db) == expectedGold, "wallet gold must stay unchanged on failure");
+  }
+
+  private static long queryWalletGold(Database db) throws Exception {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement("SELECT gold FROM game_character WHERE id=?")) {
+      ps.setInt(1, CHAR_ID);
+      try (var rs = ps.executeQuery()) {
+        require(rs.next(), "character gold row missing");
+        return rs.getLong(1);
+      }
     }
   }
 

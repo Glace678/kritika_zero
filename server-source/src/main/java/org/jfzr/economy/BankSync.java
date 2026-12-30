@@ -257,8 +257,10 @@ public final class BankSync {
       throws Exception {
     var packetReader7 = new PacketReader(NativeRequestEnvelope.payload(packet, 4, 4));
     int cat = (int) packetReader7.u32();
-    var st = bank.expand(owner, cat);
+    var res = bank.expandWithWallet(owner, cat);
+    var st = res.state();
     if (EconomySession.same(clientSession, owner)) {
+      GoldSender.send(ctx, clientSession, res.walletGold());
       ctx.sendPacket(clientSession, setBankCapacity(cat, st.capacity(), st.totalItems()));
       ctx.sendPacket(
           clientSession,
