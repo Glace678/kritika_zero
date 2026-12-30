@@ -9,6 +9,7 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels;
@@ -22,6 +23,11 @@ import static org.jfzr.feature.ContractAndLuckyService.ensureSchema;
 import static org.jfzr.feature.ContractAndLuckyService.exec;
 
 final class ContractStore {
+  private static final String CONTRACT_KIND_CLAUSE = "UPPER(kind) <> 'ITEM_PERIOD'";
+  private static final String ITEM_PERIOD_KIND_CLAUSE = "UPPER(kind) IN ('ITEM_PERIOD', 'EVENT')";
+
+  private record StoredContract(String status, String kind, long expiresAt) {}
+
   private ContractStore() {}
 
   static boolean create(Database db, long characterId, String contractId,
@@ -29,13 +35,16 @@ final class ContractStore {
     if (characterId <= 0L || contractId == null || contractId.isBlank() || expiresAt <= nowEpoch) {
       return false;
     }
-    String safeKind = kind == null || kind.isBlank() ? "CONTRACT" : kind;
+    String normalizedId = contractId.trim();
+    String safeKind = kind == null || kind.isBlank() ? "CONTRACT" : kind.trim();
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
       ensureSchema(conn);
       exec(conn, "INSERT INTO e2_contracts(character_id,contract_id,kind,status,expires_at,updated_at)"
           + " VALUES(?,?,?,'ACTIVE',?,?) ON CONFLICT(character_id,contract_id) DO UPDATE SET"
-          + " kind=excluded.kind,status='ACTIVE',expires_at=excluded.expires_at,updated_at=excluded.updated_at",
-          characterId, contractId, safeKind, expiresAt, nowEpoch);
+          + " kind=CASE WHEN status='ACTIVE' THEN kind ELSE excluded.kind END,"
+          + " expires_at=CASE WHEN status='ACTIVE' THEN MAX(expires_at,excluded.expires_at) ELSE excluded.expires_at END,"
+          + " status='ACTIVE',updated_at=excluded.updated_at",
+          characterId, normalizedId, safeKind, expiresAt, nowEpoch);
       tx.commit();
       return true;
     }
@@ -46,6 +55,7 @@ final class ContractStore {
     if (characterId <= 0L || contractId == null || contractId.isBlank()) {
       return new ActionResult(false, "invalid_contract", Map.of());
     }
+    String normalizedId = contractId.trim();
     String requested = switch (opcode) {
       case OP_CONTRACT_EXPIRED, OP_ITEM_PERIOD_EXPIRED -> "EXPIRED";
       case OP_CONTRACT_REMOVE, OP_ITEM_PERIOD_REMOVE -> "REMOVED";
@@ -54,26 +64,63 @@ final class ContractStore {
     if (requested.isEmpty()) {
       return new ActionResult(false, "unsupported", Map.of());
     }
+    boolean itemPeriodOp = opcode == OP_ITEM_PERIOD_EXPIRED || opcode == OP_ITEM_PERIOD_REMOVE;
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
       ensureSchema(conn);
-      String sql = "UPDATE e2_contracts SET status=?,updated_at=? WHERE character_id=? AND contract_id=?"
-          + " AND (status='ACTIVE' OR (status='EXPIRED' AND ?='REMOVED'))";
-      int updated = exec(conn, sql, requested, nowEpoch, characterId, contractId, requested);
-      String actual = updated == 1 ? requested : storedStatus(conn, characterId, contractId);
-      tx.commit();
-      if (actual == null) {
-        return new ActionResult(false, "not_found", Map.of("ContractId", contractId));
+      int updated = applyTransition(conn, characterId, normalizedId, requested, itemPeriodOp, nowEpoch);
+      if (updated == 1) {
+        tx.commit();
+        return new ActionResult(true, requested, Map.of("ContractId", normalizedId, "Status", requested));
       }
-      return new ActionResult(true, actual, Map.of("ContractId", contractId, "Status", actual));
+      StoredContract stored = loadContract(conn, characterId, normalizedId);
+      tx.commit();
+      return resolveNoOp(stored, itemPeriodOp, requested, normalizedId, nowEpoch);
     }
   }
 
-  private static String storedStatus(Connection conn, long characterId, String contractId) throws SQLException {
-    try (var query = conn.prepareStatement("SELECT status FROM e2_contracts WHERE character_id=? AND contract_id=?")) {
+  private static int applyTransition(Connection conn, long characterId, String contractId,
+      String requested, boolean itemPeriodOp, long nowEpoch) throws SQLException {
+    String kindClause = itemPeriodOp ? ITEM_PERIOD_KIND_CLAUSE : CONTRACT_KIND_CLAUSE;
+    if ("EXPIRED".equals(requested)) {
+      String sql = "UPDATE e2_contracts SET status='EXPIRED',updated_at=? WHERE character_id=? AND contract_id=?"
+          + " AND status='ACTIVE' AND expires_at<=? AND " + kindClause;
+      return exec(conn, sql, nowEpoch, characterId, contractId, nowEpoch);
+    }
+    String sql = "UPDATE e2_contracts SET status='REMOVED',updated_at=? WHERE character_id=? AND contract_id=?"
+        + " AND status IN ('ACTIVE','EXPIRED') AND " + kindClause;
+    return exec(conn, sql, nowEpoch, characterId, contractId);
+  }
+
+  private static ActionResult resolveNoOp(StoredContract stored, boolean itemPeriodOp,
+      String requested, String contractId, long nowEpoch) {
+    if (stored == null) {
+      return new ActionResult(false, "not_found", Map.of("ContractId", contractId));
+    }
+    if (!isKindCompatible(itemPeriodOp, stored.kind())) {
+      return new ActionResult(false, "kind_mismatch", Map.of("ContractId", contractId, "Kind", stored.kind()));
+    }
+    if ("EXPIRED".equals(requested) && "ACTIVE".equals(stored.status()) && stored.expiresAt() > nowEpoch) {
+      return new ActionResult(false, "not_expired",
+          Map.of("ContractId", contractId, "Status", stored.status(), "ExpiresAt", stored.expiresAt()));
+    }
+    return new ActionResult(true, stored.status(), Map.of("ContractId", contractId, "Status", stored.status()));
+  }
+
+  private static boolean isKindCompatible(boolean itemPeriodOp, String storedKind) {
+    String upper = storedKind == null ? "" : storedKind.toUpperCase(Locale.ROOT);
+    if (itemPeriodOp) {
+      return "ITEM_PERIOD".equals(upper) || "EVENT".equals(upper);
+    }
+    return !"ITEM_PERIOD".equals(upper);
+  }
+
+  private static StoredContract loadContract(Connection conn, long characterId, String contractId) throws SQLException {
+    String sql = "SELECT status,kind,expires_at FROM e2_contracts WHERE character_id=? AND contract_id=?";
+    try (var query = conn.prepareStatement(sql)) {
       query.setLong(1, characterId);
       query.setString(2, contractId);
       try (var rows = query.executeQuery()) {
-        return rows.next() ? rows.getString(1) : null;
+        return rows.next() ? new StoredContract(rows.getString(1), rows.getString(2), rows.getLong(3)) : null;
       }
     }
   }
