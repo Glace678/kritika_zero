@@ -717,6 +717,14 @@ public final class LoopG11CashExchangeClosureRegression {
         account, account);
   }
 
+  private static long accountDiaNet(Database db, String account) throws Exception {
+    return queryLong(db,
+        "SELECT COALESCE(SUM(CASE WHEN sink_account=? AND side=1 THEN delta_amount"
+            + " WHEN source_account=? AND side=-1 THEN delta_amount ELSE 0 END), 0)"
+            + " FROM economy_double_entry_journal WHERE asset_type='DIA' AND item_uid=0",
+        account, account);
+  }
+
   private static void verifyExpiryMailEscrowSettlement() throws Exception {
     Path dir = Files.createTempDirectory("jfzr-g11-mail-escrow-");
     Path dbPath = dir.resolve("mail-escrow.db");
@@ -840,6 +848,151 @@ public final class LoopG11CashExchangeClosureRegression {
     }
   }
 
+  private static void verifyDiaMailEscrowSettlementAndAntiForgery() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-g11-dia-escrow-");
+    Path dbPath = dir.resolve("dia-escrow.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      seedStockSchema(db);
+      exec(db, "UPDATE game_character SET gold=50000, dia=100 WHERE id=201");
+      exec(db, "UPDATE game_character SET dia=5000 WHERE id=202");
+      MailService mail = new MailService(db);
+      Session seller = makeSession(201, 1L, "Seller");
+      Session buyer = makeSession(202, 2L, "BuyerA");
+
+      // 1) 0xCB21 卖家满钱包钻石转信领取：托管归零、角色 DIA 账本增量等于实表增量
+      Map<String, Object> regClaim = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+          new PacketWriter().u32(1000).u32(500).u32(24).toByteArray());
+      long orderClaim = ((Number) regClaim.get("CashExchangeSerial")).longValue();
+      exec(db, "UPDATE game_character SET dia=" + ((long) Integer.MAX_VALUE - 10L) + " WHERE id=201");
+      Map<String, Object> buyClaim = dispatch(db, buyer, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
+          new PacketWriter().u64(orderClaim).u32(1000).u32(500).toByteArray());
+      check(((Number) buyClaim.get("Result")).intValue() == 0, "0xCB21 满钱包钻石转信成交成功");
+      long diaMailId = queryLong(db,
+          "SELECT m.id FROM track2_mail m JOIN mail_currency_meta c ON c.mail_id=m.id"
+              + " WHERE m.owner=201 AND m.gold=0 AND c.dia=500 AND c.mail_kind='CASH_EXCHANGE'"
+              + " ORDER BY m.id DESC LIMIT 1");
+      check(diaMailId > 0L && accountDiaNet(db, "escrow:mail:201:" + diaMailId) == 500L,
+          "领取前 escrow:mail 持有 +500 DIA");
+      exec(db, "UPDATE game_character SET dia=100 WHERE id=201");
+      long sellerDiaNetBefore = accountDiaNet(db, "character:201");
+      mail.claimDetailed(201L, diaMailId);
+      check(wallet(db, 201)[1] == 600L, "领取 0xCB21 钻石邮件后实表 dia 增加 +500");
+      check(accountDiaNet(db, "escrow:mail:201:" + diaMailId) == 0L,
+          "领取 0xCB21 钻石邮件后 escrow:mail DIA 净额归零");
+      check(accountDiaNet(db, "character:201") - sellerDiaNetBefore == 500L,
+          "领取 0xCB21 钻石邮件后 character:201 DIA 账本增量等于 +500");
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_ledger_tx WHERE request_key=?",
+          "ordinary-mail:claim:201:" + diaMailId) == 1L,
+          "领取 0xCB21 钻石邮件写入 ordinary-mail:claim 分录");
+
+      // 已领取钻石邮件再次调用 bookedEscrow 必须因 hasOutboundSettlement 被拒绝
+      try (Connection conn = db.open()) {
+        MailService.Message claimedDiaMsg = new MailService.Message(
+            diaMailId, "t", "c", 0L, 0, "", 0, true, true);
+        boolean rejectedReplay = false;
+        try {
+          OrdinaryMailJournal.bookedEscrow(conn, 201L, claimedDiaMsg, 500L, List.of());
+        } catch (SQLException expected) {
+          rejectedReplay = "Invalid booked ordinary mail settlement".equals(expected.getMessage());
+        }
+        check(rejectedReplay, "已领取 0xCB21 钻石邮件重放 bookedEscrow 被拒绝");
+      }
+
+      // 2) 0xCB21 未领钻石转信角色清理清算：托管归零并转入 system:orphan_escrow
+      Map<String, Object> regLiq = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+          new PacketWriter().u32(1000).u32(300).u32(24).toByteArray());
+      long orderLiq = ((Number) regLiq.get("CashExchangeSerial")).longValue();
+      exec(db, "UPDATE game_character SET dia=" + ((long) Integer.MAX_VALUE - 10L) + " WHERE id=201");
+      Map<String, Object> buyLiq = dispatch(db, buyer, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
+          new PacketWriter().u64(orderLiq).u32(1000).u32(300).toByteArray());
+      check(((Number) buyLiq.get("Result")).intValue() == 0, "0xCB21 清算用例钻石转信成交成功");
+      long liqMailId = queryLong(db,
+          "SELECT m.id FROM track2_mail m JOIN mail_currency_meta c ON c.mail_id=m.id"
+              + " WHERE m.owner=201 AND m.gold=0 AND c.dia=300 AND c.mail_kind='CASH_EXCHANGE'"
+              + " ORDER BY m.id DESC LIMIT 1");
+      check(liqMailId > 0L && accountDiaNet(db, "escrow:mail:201:" + liqMailId) == 300L,
+          "清算前 escrow:mail 持有 +300 DIA");
+      long orphanDiaBefore = accountDiaNet(db, "system:orphan_escrow");
+      int liquidated = TradeModels.runImmediate(
+          db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 201L));
+      check(liquidated == 1, "清理 1 封未领 0xCB21 钻石邮件");
+      check(accountDiaNet(db, "escrow:mail:201:" + liqMailId) == 0L,
+          "清算后 escrow:mail DIA 净额归零");
+      check(accountDiaNet(db, "system:orphan_escrow") - orphanDiaBefore == 300L,
+          "清算后 system:orphan_escrow DIA 增加 +300");
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal WHERE source_account=?",
+          "escrow:mail:orphan:201:" + liqMailId) == 0L,
+          "清算未写入错配的 escrow:mail:orphan 借方分录");
+
+      // 3) 普通无托管系统 DIA 邮件仍可正常领取且不写多余分录
+      exec(db, "UPDATE game_character SET dia=200 WHERE id=201");
+      long journalBeforePlainDia = queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal");
+      long plainDiaMailId = TradeModels.runImmediate(db, conn -> MailService.deliverCurrencyMail(
+          conn, 201L, "sys:reward:plain-dia-1", "系统点券奖励", "无托管点券奖励",
+          0, 123L, 0L, "系统", "SYSTEM"));
+      mail.claimDetailed(201L, plainDiaMailId);
+      check(wallet(db, 201)[1] == 323L, "普通无托管系统 DIA 邮件正常入账 +123");
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal") == journalBeforePlainDia,
+          "普通无托管系统 DIA 邮件不新增复式分录");
+
+      // 4) 三元组防伪拦截：跨资产错配与自买自卖均拒绝并回滚实表与 claimed 状态
+      assertForgedProofRejected(db, mail, 201L, "sys:forged:9e6c-gold", 400, 0L,
+          0x9E6C, "auction:999", "GOLD", 400, "0x9E6C 写 GOLD 跨资产伪造被拦截");
+      assertForgedProofRejected(db, mail, 201L, "sys:forged:cb21-gold", 400, 0L,
+          0xCB21, "character:202", "GOLD", 400, "0xCB21 写 GOLD 跨资产伪造被拦截");
+      assertForgedProofRejected(db, mail, 201L, "sys:forged:cb21-self", 0, 250L,
+          0xCB21, "character:201", "DIA", 250, "0xCB21 自买自卖伪造被拦截");
+
+      check(queryLong(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
+          + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
+          "DIA 托管与防伪用例结束后全库双录严格借贷配平");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void assertForgedProofRejected(
+      Database db,
+      MailService mail,
+      long recipient,
+      String sourceKey,
+      int gold,
+      long dia,
+      int opcode,
+      String sourceAccount,
+      String asset,
+      long amount,
+      String label)
+      throws Exception {
+    long mailId = TradeModels.runImmediate(db, conn -> {
+      long id = MailService.deliverCurrencyMail(
+          conn, recipient, sourceKey, "Forged", "Forged proof", gold, dia, 0L, "系统", "SYSTEM");
+      var ledger = new UnifiedGameLedgerRepository(conn, opcode, "forged:" + sourceKey + ":" + id);
+      ledger.transfer(sourceAccount, "escrow:mail:" + recipient + ":" + id, asset, 0L, amount, 0L, amount);
+      return id;
+    });
+    long[] walletBefore = wallet(db, (int) recipient);
+    boolean rejected = false;
+    try {
+      mail.claimDetailed(recipient, mailId);
+    } catch (SQLException expected) {
+      rejected = "Invalid booked ordinary mail settlement".equals(expected.getMessage());
+    }
+    check(rejected, label);
+    long[] walletAfter = wallet(db, (int) recipient);
+    check(walletAfter[0] == walletBefore[0] && walletAfter[1] == walletBefore[1],
+        label + "：实表钱包已回滚");
+    check(queryLong(db, "SELECT claimed FROM track2_mail WHERE id=?", mailId) == 0L,
+        label + "：track2_mail.claimed 已回滚为 0");
+  }
+
   public static void main(String[] args) throws Exception {
     String prevStockSync = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
     System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "true");
@@ -858,6 +1011,7 @@ public final class LoopG11CashExchangeClosureRegression {
       verifyExpiredFullBuyDirectTxRejection();
       verifySellerDiaOverflowBuyFallsBackToMail();
       verifyExpiryMailEscrowSettlement();
+      verifyDiaMailEscrowSettlementAndAntiForgery();
       System.out.printf("{\"loopG11CashExchangeClosureAssertions\":%d,\"status\":\"PASS\"}%n", assertions);
     } finally {
       if (prevStockSync == null) {
