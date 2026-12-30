@@ -174,16 +174,18 @@ public final class P12InventoryTransformService {
       overrides.put("Result", 1);
       return;
     }
-    if (clientSession.channel() != null && P12StockSaveBridge.isEnabled()
-        && !P12StockSaveBridge.hasStockOwner(stateDao, characterId)) {
+    boolean online = clientSession.channel() != null;
+    if (online
+        && (!P12StockSaveBridge.isEnabled()
+            || !P12StockSaveBridge.hasStockOwner(stateDao, characterId))) {
       overrides.put("Result", 1);
       return;
     }
-    int minimum = clientSession.channel() == null ? 4 : 28;
+    int minimum = online ? 28 : 4;
     byte[] payload = EconomyEnvelope.body(clientSession, packet, minimum, 12 + MAX_SELL_BATCH * 16);
     DecodedSellItems decoded = decodeSellItemsRequests(payload);
     String visibleNpc = null;
-    if (clientSession.channel() != null) {
+    if (online) {
       visibleNpc = clientSession.visibleNpc(decoded.fixedNpcHash());
       if (visibleNpc == null) {
         overrides.put("Result", 1);
@@ -191,16 +193,16 @@ public final class P12InventoryTransformService {
       }
     }
     P12StockSaveBridge.StockActionResult stock =
-        P12StockSaveBridge.sellInventoryItemsAtomic(
-            stateDao, characterId, decoded.items(), visibleNpc);
-    if (stock.rejected()) {
+        P12TownConvenienceService.sellInventoryItemsAtomic(
+            stateDao, characterId, decoded.items(), visibleNpc, online);
+    if (stock.rejected() || (online && !stock.applied())) {
       overrides.put("Result", 1);
       return;
     }
     if (stock.applied()) {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
       overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, stock.syncedSlots());
-    } else {
+    } else if (stock.outcome() == P12StockSaveBridge.Outcome.NOT_APPLICABLE) {
       stateDao.incrementProgressionLevel(characterId, "shop_batch_sells", "SOLD", 1);
     }
   }

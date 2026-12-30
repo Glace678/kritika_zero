@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.protocol.InventoryActionCodec;
 import org.jfzr.util.SlotKey;
@@ -205,6 +206,51 @@ public final class InventoryActionDao {
         }
         return item;
       }
+    }
+  }
+
+  /**
+   * Deletes all auxiliary item-instance rows for a full-stack removal inside an active transaction,
+   * guarding each table with {@link TradeModels#tableExists} for minimal SQLite fixtures.
+   */
+  public static void deleteItemAuxRowsInTx(Connection connection, long characterId, long rowId)
+      throws SQLException {
+    deleteAuxRowByKey(
+        connection,
+        "equipment_instance_status",
+        "DELETE FROM equipment_instance_status WHERE instance_id = ?",
+        rowId);
+    deleteBlessingRow(connection, characterId, rowId);
+    deleteAuxRowByKey(
+        connection,
+        "economy_enhance_pity",
+        "DELETE FROM economy_enhance_pity WHERE instance_id = ?",
+        rowId);
+    deleteAuxRowByKey(
+        connection, "p3_dye", "DELETE FROM p3_dye WHERE instance = ?", rowId);
+  }
+
+  private static void deleteAuxRowByKey(
+      Connection connection, String table, String sql, long rowId) throws SQLException {
+    if (!TradeModels.tableExists(connection, table)) {
+      return;
+    }
+    try (var clean = connection.prepareStatement(sql)) {
+      clean.setLong(1, rowId);
+      clean.executeUpdate();
+    }
+  }
+
+  private static void deleteBlessingRow(Connection connection, long characterId, long rowId)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "solo_enhance_blessing")) {
+      return;
+    }
+    String sql = "DELETE FROM solo_enhance_blessing WHERE instance_id = ? AND character_id = ?";
+    try (var clean = connection.prepareStatement(sql)) {
+      clean.setLong(1, rowId);
+      clean.setLong(2, characterId);
+      clean.executeUpdate();
     }
   }
 
