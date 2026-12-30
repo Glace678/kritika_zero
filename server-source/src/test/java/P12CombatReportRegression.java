@@ -937,6 +937,162 @@ public final class P12CombatReportRegression {
     }
   }
 
+  private static void verifyTelemetryMotionChannelPauseAndConcurrency() throws Exception {
+    // 1. 纯运动通道只更新 MOTION 与 INTERVAL，不污染 DPS 与 YIELD
+    SplitCalibration.Trainer trainer = new SplitCalibration.Trainer("motion-only");
+    for (int i = 0; i < SplitCalibration.SIZE; i++) {
+      double u = (i + 1.0) / (SplitCalibration.SIZE + 1.0);
+      trainer.add(new SplitCalibration.Reading(u * 10.0, 0.016 + u * 2.0, 50.0 + u * 500.0, 10.0 + u * 100.0));
+    }
+    SplitCalibration cal = trainer.freeze();
+    ObservationStream motionStream =
+        new ObservationStream(cal, new MotionFilter.Dynamics(32.0, 0.002, 1.0), Vec.ZERO, Vec.ZERO, 0L);
+    for (int step = 1; step <= 15; step++) {
+      long ts = step * 50_000_000L;
+      var update =
+          motionStream.addMotion(new MotionFilter.Frame(step, ts, ts, 20.0, Vec.ZERO, Vec.ZERO));
+      check(update.isPresent(), "纯运动样本应被 ObservationStream.addMotion 接受");
+    }
+    check(motionStream.monitor().observations() == 15, "纯运动样本应累计 15 次观测");
+    for (var trace : motionStream.monitor().traces()) {
+      if (trace.metric() == SplitCalibration.Metric.DPS
+          || trace.metric() == SplitCalibration.Metric.YIELD) {
+        check(
+            trace.wald() == 0 && trace.page() == 0 && !trace.review(),
+            "纯运动样本不得修改 DPS/YIELD 通道状态: " + trace);
+      }
+    }
+
+    // 2. CASE 2：开启遥测采样后合法玩家慢走 12~100 帧，reviewStreams 必须为 0
+    String prevSampling = System.getProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP);
+    Session walkSession = new Session("p12-telemetry-walk", null, Stage.GAME);
+    Session cheatSession = new Session("p12-telemetry-pause-cheat", null, Stage.GAME);
+    Session raceSession = new Session("p12-telemetry-concurrent", null, Stage.GAME);
+    try {
+      System.setProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP, "true");
+      FairPlayReportBridge.clear(walkSession);
+      for (int frame = 0; frame < 100; frame++) {
+        float x = frame * 0.1f;
+        Signal sig =
+            FairPlayReportBridge.checkPosition(
+                null, walkSession, new float[] {x, 0f, 0f}, 1000L + frame * 50L);
+        check(sig.allowedEvent(), "合法慢走位置包应放行: frame=" + frame);
+        if (frame == 11 || frame == 99) {
+          ReviewFamily.Report rep = FairPlayReportBridge.reviewActiveTelemetry();
+          check(rep.streams() >= 1, "遥测复核应覆盖活跃走路会话");
+          check(
+              rep.reviewStreams() == 0 && rep.observed() == 0,
+              "合法慢走 " + (frame + 1) + " 帧不得产生遥测误报: " + rep);
+        }
+      }
+      FairPlayReportBridge.clear(walkSession);
+
+      // 3. 异常移动触发遥测复核后停顿 2.1s 再发正常包，历史观测与 review 状态必须保留不归零
+      FairPlayReportBridge.clear(cheatSession);
+      for (int step = 0; step < 20; step++) {
+        float jumpX = (step % 2 == 0) ? 0f : 5000f;
+        FairPlayReportBridge.checkPosition(
+            null, cheatSession, new float[] {jumpX, 0f, 0f}, 5000L + step * 50L);
+      }
+      ReviewFamily.Report beforePause = FairPlayReportBridge.reviewActiveTelemetry();
+      check(beforePause.reviewStreams() >= 1, "异常移动后应触发遥测复核: " + beforePause);
+      ObservationStream cheatTelemetry = extractTelemetryStream(cheatSession);
+      int obsBeforePause = cheatTelemetry.monitor().observations();
+      check(obsBeforePause >= 10 && cheatTelemetry.monitor().review(), "停顿前监视器应已进入 review=true");
+
+      Thread.sleep(2100L);
+      FairPlayReportBridge.checkPosition(
+          null, cheatSession, new float[] {5000.1f, 0f, 0f}, 9000L);
+      ObservationStream afterPauseStream = extractTelemetryStream(cheatSession);
+      check(afterPauseStream == cheatTelemetry, "停顿超过 1.9s 后应复用既有 ObservationStream 实例");
+      check(
+          afterPauseStream.monitor().observations() == obsBeforePause + 1,
+          "停顿 2.1s 后应保留并递增既有观测计数: before="
+              + obsBeforePause
+              + " after="
+              + afterPauseStream.monitor().observations());
+      check(afterPauseStream.monitor().review(), "停顿 2.1s 后 review 状态不得被清零");
+      ReviewFamily.Report afterPause = FairPlayReportBridge.reviewActiveTelemetry();
+      check(afterPause.reviewStreams() >= 1, "停顿 2.1s 后 reviewActiveTelemetry 仍应保留 reviewStreams>=1");
+
+      // 4. MotionFilter 抛出超速/数值异常时递增 telemetryAnomalyCount 且不阻断后续正常采样
+      long anomalyBefore = FairPlayReportBridge.telemetryAnomalyCount(cheatSession);
+      FairPlayReportBridge.checkPosition(
+          null, cheatSession, new float[] {1.0e12f, 0f, 0f}, 9050L);
+      check(
+          FairPlayReportBridge.telemetryAnomalyCount(cheatSession) == anomalyBefore + 1,
+          "极端超速坐标应递增 telemetryAnomalyCount");
+      int obsAfterAnomaly = afterPauseStream.monitor().observations();
+      FairPlayReportBridge.checkPosition(
+          null, cheatSession, new float[] {5000.2f, 0f, 0f}, 9100L);
+      check(
+          afterPauseStream.monitor().observations() == obsAfterAnomaly + 1,
+          "数值异常后后续正常位置采样应继续生效");
+      FairPlayReportBridge.clear(cheatSession);
+
+      // 5. 多线程并发压测：同时执行 checkPosition 与 reviewActiveTelemetry() 各 1000 次无异常与撕裂
+      FairPlayReportBridge.clear(raceSession);
+      var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+      Thread writer =
+          new Thread(
+              () -> {
+                try {
+                  for (int i = 0; i < 1000; i++) {
+                    FairPlayReportBridge.checkPosition(
+                        null, raceSession, new float[] {i * 0.1f, 0f, 0f}, 10000L + i * 20L);
+                  }
+                } catch (Throwable t) {
+                  failure.compareAndSet(null, t);
+                }
+              },
+              "telemetry-writer");
+      Thread reader =
+          new Thread(
+              () -> {
+                try {
+                  for (int i = 0; i < 1000; i++) {
+                    ReviewFamily.Report rep = FairPlayReportBridge.reviewActiveTelemetry();
+                    if (rep.tested() != rep.streams() * 8
+                        || rep.reviewStreams() < 0
+                        || rep.reviewStreams() > rep.streams()) {
+                      throw new AssertionError("检测到并发遥测报告撕裂: " + rep);
+                    }
+                  }
+                } catch (Throwable t) {
+                  failure.compareAndSet(null, t);
+                }
+              },
+              "telemetry-reader");
+      writer.start();
+      reader.start();
+      writer.join(10_000L);
+      reader.join(10_000L);
+      check(!writer.isAlive() && !reader.isAlive(), "并发压测线程应在超时前完成");
+      check(failure.get() == null, "并发采样与 reviewActiveTelemetry 不得抛异常或撕裂: " + failure.get());
+    } finally {
+      FairPlayReportBridge.clear(walkSession);
+      FairPlayReportBridge.clear(cheatSession);
+      FairPlayReportBridge.clear(raceSession);
+      if (prevSampling == null) {
+        System.clearProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP, prevSampling);
+      }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static ObservationStream extractTelemetryStream(Session session) throws Exception {
+    Field statesField = FairPlayReportBridge.class.getDeclaredField("STATES");
+    statesField.setAccessible(true);
+    Map<String, Object> states = (Map<String, Object>) statesField.get(null);
+    Object state = states.get(session.id());
+    check(state != null, "SessionState 应存在");
+    Field telemetryField = state.getClass().getDeclaredField("telemetry");
+    telemetryField.setAccessible(true);
+    return (ObservationStream) telemetryField.get(state);
+  }
+
   private static byte[] projectileHitEntriesBody(int[][] targetAttackerPairs) {
     byte[] body = projectileHitBody(targetAttackerPairs.length, targetAttackerPairs.length);
     for (int i = 0; i < targetAttackerPairs.length; i++) {
@@ -1082,6 +1238,7 @@ public final class P12CombatReportRegression {
     verifyEncounterGeometryLegitMovementAndTeleport();
     verifyRebirthGateFlightPhysicsAndClockJitter();
     verifyTelemetryBudgetAndEconomyProtocolHooks();
+    verifyTelemetryMotionChannelPauseAndConcurrency();
     verifyProjectileHitDropAudit();
     verifyHitRateLimitEvictionAndRangeFailClosed();
     verifyDeathRebirthOwnershipAndRadiusHardening();
