@@ -12,6 +12,7 @@ import static org.jfzr.social.community.SocialBody.require;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
@@ -38,6 +39,8 @@ public final class AutoBattleRooms {
   private static final int MAX_ROUNDS = 10;
   private static final int MAX_ROOM_TITLE_LENGTH = 32;
   private static final String PENDING_PREFIX = "SETTLED_PENDING:";
+  private static final SecureRandom SEED_RNG = new SecureRandom();
+  private static final int BATTLE_NONCE_BYTES = 16;
 
   private record Commit(Map<String, Object> fields, Map<Integer, String> changes) {}
 
@@ -173,7 +176,7 @@ public final class AutoBattleRooms {
     requireNoPendingReceipt(room);
     require(RoomSql.PHASE_BATTLE_ACTIVE.equals(room.phase()), "battle not active for next round");
     require(room.roundNo() < MAX_ROUNDS, "max rounds reached");
-    store.updateRoomState(room.number(), RoomSql.PHASE_CARD_SELECT, room.roundNo() + 1);
+    store.updateRoomState(room.number(), RoomSql.PHASE_CARD_SELECT, room.roundNo() + 1, nextBattleNonce());
     for (RoomSql.Seat seat : room.seats()) {
       store.update("DELETE FROM p14_auto_card WHERE character_id=?", seat.character());
       store.state(seat.character(), "READY");
@@ -208,8 +211,10 @@ public final class AutoBattleRooms {
     ensureBattleSchema(connection);
     int ownerRating = loadRating(connection, owner.character());
     int guestRating = loadRating(connection, guest.character());
+    String battleNonce = ensureBattleNonce(room.battleNonce());
     BattleOutcome raw = resolveDeterministic(room.number(), room.stage(), rules.width(),
-        ownerDeck, guestDeck, owner.character(), guest.character(), ownerRating, guestRating);
+        ownerDeck, guestDeck, owner.character(), guest.character(), ownerRating, guestRating,
+        battleNonce);
     long now = System.currentTimeMillis();
     boolean rated = RoomSql.canScorePair(connection, owner.character(), guest.character(), false, now);
     int ownerDelta = rated ? raw.ownerRatingDelta() : 0;
@@ -220,7 +225,7 @@ public final class AutoBattleRooms {
         raw.rounds(), raw.ownerPower(), raw.guestPower(), ownerDelta,
         guestDelta, winnerGold, loserGold);
     int battleId = store.persistOutcome(room, owner, guest, settled, now, true, rated);
-    store.updateRoomState(room.number(), RoomSql.PHASE_LOBBY, 1);
+    store.updateRoomState(room.number(), RoomSql.PHASE_LOBBY, 1, nextBattleNonce());
     RoomSql.Seat rival = member.owner() ? guest : owner;
     reset(room, member);
     store.savePendingReceipt(rival.character(), battleId, room.number(), rival.owner(), now);
@@ -311,7 +316,15 @@ public final class AutoBattleRooms {
       RoomSql.projectSession(conn, opponent.characterId(), meta.stageId(), "ROOM_OPEN", now);
     }
     if (RoomSql.hasRoomColumn(conn, "phase") && RoomSql.hasRoomColumn(conn, "round_no")) {
-      RoomSql.execUpdate(conn, "UPDATE p14_auto_room SET phase='LOBBY',round_no=1 WHERE id=?", self.roomId());
+      if (RoomSql.hasRoomColumn(conn, "battle_nonce")) {
+        RoomSql.execUpdate(
+            conn,
+            "UPDATE p14_auto_room SET phase='LOBBY',round_no=1,battle_nonce=? WHERE id=?",
+            nextBattleNonce(),
+            self.roomId());
+      } else {
+        RoomSql.execUpdate(conn, "UPDATE p14_auto_room SET phase='LOBBY',round_no=1 WHERE id=?", self.roomId());
+      }
     }
     return List.of(characterId);
   }
@@ -362,10 +375,10 @@ public final class AutoBattleRooms {
     String stage = AutoBattleRules.configured().stage(stageId);
     store.requireFree(actor.characterId());
     String sql = """
-        INSERT INTO p14_auto_room(title,stage_id,owner_id,cost) VALUES(?,?,?,?)
+        INSERT INTO p14_auto_room(title,stage_id,owner_id,cost,battle_nonce) VALUES(?,?,?,?,?)
         ON CONFLICT(owner_id) DO NOTHING RETURNING id
         """;
-    int number = store.scalar(sql, title, stage, actor.characterId(), cost);
+    int number = store.scalar(sql, title, stage, actor.characterId(), cost, nextBattleNonce());
     store.enter(actor, number, true);
     store.project(actor.characterId(), stage, "ROOM_OPEN");
     fields.put("RoomNumber", number);
@@ -403,7 +416,7 @@ public final class AutoBattleRooms {
     require("READY".equals(member.state()), "cannot unready now");
     RoomSql.Seat opponent = member.owner() ? room.guest() : room.seats().getFirst();
     require(!isCombatLocked(opponent.state()), "opponent already locked");
-    store.updateRoomState(room.number(), RoomSql.PHASE_LOBBY, 1);
+    store.updateRoomState(room.number(), RoomSql.PHASE_LOBBY, 1, nextBattleNonce());
     for (RoomSql.Seat seat : room.seats()) {
       if (!isPendingState(seat.state())) {
         reset(room, seat);
@@ -443,7 +456,7 @@ public final class AutoBattleRooms {
     int guest = room.guest().character();
     store.change("DELETE FROM p14_auto_seat WHERE character_id=? AND room_id=?", guest, room.number());
     store.project(guest, room.stage(), "LEFT");
-    store.updateRoomState(room.number(), RoomSql.PHASE_LOBBY, 1);
+    store.updateRoomState(room.number(), RoomSql.PHASE_LOBBY, 1, nextBattleNonce());
     RoomSql.Seat owner = room.seats().getFirst();
     if (!isPendingState(owner.state())) {
       reset(room, owner);
@@ -515,6 +528,16 @@ public final class AutoBattleRooms {
     }
   }
 
+  private static String nextBattleNonce() {
+    byte[] bytes = new byte[BATTLE_NONCE_BYTES];
+    SEED_RNG.nextBytes(bytes);
+    return HexFormat.of().formatHex(bytes);
+  }
+
+  private static String ensureBattleNonce(String current) {
+    return current == null || current.isBlank() ? nextBattleNonce() : current;
+  }
+
   public static BattleOutcome resolveDeterministic(
       int roomId,
       String stageId,
@@ -525,10 +548,25 @@ public final class AutoBattleRooms {
       int guestId,
       int ownerRating,
       int guestRating) {
+    return resolveDeterministic(
+        roomId, stageId, boardWidth, ownerDeck, guestDeck, ownerId, guestId, ownerRating, guestRating, "");
+  }
+
+  public static BattleOutcome resolveDeterministic(
+      int roomId,
+      String stageId,
+      int boardWidth,
+      List<PlacedCard> ownerDeck,
+      List<PlacedCard> guestDeck,
+      int ownerId,
+      int guestId,
+      int ownerRating,
+      int guestRating,
+      String serverNonce) {
     if (ownerDeck.isEmpty() || guestDeck.isEmpty()) {
       throw new BusinessRejectionException("empty deck");
     }
-    String seedHex = computeSeed(roomId, stageId, ownerDeck, guestDeck);
+    String seedHex = computeSeed(roomId, stageId, ownerDeck, guestDeck, serverNonce);
     int[] ownerStats = boardStats(ownerDeck, Math.max(1, boardWidth));
     int[] guestStats = boardStats(guestDeck, Math.max(1, boardWidth));
     int ownerHp = ownerStats[0];
@@ -574,12 +612,19 @@ public final class AutoBattleRooms {
   }
 
   private static String computeSeed(
-      int roomId, String stageId, List<PlacedCard> ownerDeck, List<PlacedCard> guestDeck) {
+      int roomId,
+      String stageId,
+      List<PlacedCard> ownerDeck,
+      List<PlacedCard> guestDeck,
+      String serverNonce) {
     StringBuilder sb = new StringBuilder();
     sb.append(roomId).append('|').append(stageId == null ? "" : stageId).append('|');
     appendDeck(sb, ownerDeck);
     sb.append('|');
     appendDeck(sb, guestDeck);
+    if (serverNonce != null && !serverNonce.isEmpty()) {
+      sb.append('|').append(serverNonce);
+    }
     try {
       byte[] digest = MessageDigest.getInstance("SHA-256")
           .digest(sb.toString().getBytes(StandardCharsets.UTF_8));

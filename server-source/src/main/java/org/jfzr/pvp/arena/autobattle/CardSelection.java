@@ -110,7 +110,7 @@ final class CardSelection {
     store.state(player.character(), "LOCKED");
     store.project(player.character(), room.stage(), "LOCKED");
     reply.put("MyNewCardsPositions", RoomWire.positions(mine));
-    reply.put("EnemyNewCardsPositions", RoomWire.positions(enemy));
+    reply.put("EnemyNewCardsPositions", RoomWire.positions(List.of()));
     reply.put("IsRoomOwner", player.owner());
     reply.put("IsCanBattle", otherLocked && !enemy.isEmpty());
   }
