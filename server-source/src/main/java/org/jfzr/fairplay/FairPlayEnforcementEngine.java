@@ -116,6 +116,12 @@ public final class FairPlayEnforcementEngine {
     policy = Objects.requireNonNull(inputPolicy);
   }
 
+  public synchronized void reset() {
+    at = -1;
+    score = 0;
+    violationWindow.clear();
+  }
+
   public synchronized Decision assess(long owner, long now, Signal inputSignal) {
     Objects.requireNonNull(inputSignal, "signal");
     if (owner <= 0 || now < 0 || now < at) {

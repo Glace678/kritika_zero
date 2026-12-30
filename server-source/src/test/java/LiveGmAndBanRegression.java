@@ -1882,13 +1882,20 @@ public final class LiveGmAndBanRegression {
             AdminSupport.rows(
                 conn, "SELECT target_value FROM p9_fairplay_bans WHERE id=?", ipv6BanId);
         ok(
-            !storedIpv6.isEmpty() && "2001:db8::1".equals(storedIpv6.getFirst().get("target_value")),
-            "native IPv6 normalized to lowercase without brackets/zone");
+            !storedIpv6.isEmpty()
+                && "2001:db8:0:0:0:0:0:1".equals(storedIpv6.getFirst().get("target_value")),
+            "native IPv6 normalized to canonical expanded lowercase without brackets/zone");
         // Direct-insert legacy ::FFFF: row
         AdminSupport.update(
             conn,
             "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active)"
                 + " VALUES(?,0,'IP','::FFFF:192.168.1.52','legacy_mapped_ban','gm',1)",
+            AdminSupport.now());
+        // Direct-insert legacy compressed IPv6 row
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active)"
+                + " VALUES(?,0,'IP','2001:db8::2','legacy_compressed_v6','gm',1)",
             AdminSupport.now());
       }
       Map<String, Object> hitIpv4 = FairPlayBanStore.activeBan(isolatedDb, "", 0L, "192.168.1.50");
@@ -1922,9 +1929,17 @@ public final class LiveGmAndBanRegression {
 
       Map<String, Object> hitIpv6 =
           FairPlayBanStore.activeBan(isolatedDb, "", 0L, "[2001:DB8::1]");
+      Map<String, Object> hitIpv6Expanded =
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "2001:db8:0:0:0:0:0:1");
       ok(
-          hitIpv6 != null && ((Number) hitIpv6.get("id")).longValue() == ipv6BanId,
-          "native IPv6 ban matched without stripping valid prefix");
+          hitIpv6 != null
+              && ((Number) hitIpv6.get("id")).longValue() == ipv6BanId
+              && hitIpv6Expanded != null
+              && ((Number) hitIpv6Expanded.get("id")).longValue() == ipv6BanId,
+          "native IPv6 ban matched by both compressed and Netty expanded forms");
+      ok(
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "2001:db8:0:0:0:0:0:2") != null,
+          "legacy compressed IPv6 row matched by expanded IPv6 query");
 
       ok(
           FairPlayBanStore.activeBan(isolatedDb, "", 0L, "   ") == null
@@ -1980,11 +1995,15 @@ public final class LiveGmAndBanRegression {
             new InetSocketAddress(InetAddress.getByAddress(new byte[] {(byte) 192, (byte) 168, 1, 50}), 40001));
     EmbeddedChannel chMapped =
         channelWithRemote(InetSocketAddress.createUnresolved("::FFFF:192.168.1.60", 40002));
+    EmbeddedChannel chIpv6 =
+        channelWithRemote(new InetSocketAddress(InetAddress.getByName("2001:db8::1"), 40003));
     try {
       Session sIpv4 = new Session("ip-kick-1", chIpv4, Stage.GAME);
       Session sMapped = new Session("ip-kick-2", chMapped, Stage.GAME);
+      Session sIpv6 = new Session("ip-kick-3", chIpv6, Stage.GAME);
       sm.add(sIpv4);
       sm.add(sMapped);
+      sm.add(sIpv6);
 
       int kicked1 = FairPlayBanStore.kickMatching(sm, "IP", "::ffff:192.168.1.50");
       ok(kicked1 == 1 && sIpv4.isRevoked() && !chIpv4.isOpen(),
@@ -1994,9 +2013,14 @@ public final class LiveGmAndBanRegression {
       int kicked2 = FairPlayBanStore.kickMatching(sm, "IP", "192.168.1.60");
       ok(kicked2 == 1 && sMapped.isRevoked() && !chMapped.isOpen(),
           "kickMatching(192.168.1.60) kicks IPv4-mapped IPv6 session");
+
+      int kicked3 = FairPlayBanStore.kickMatching(sm, "IP", "2001:db8::1");
+      ok(kicked3 == 1 && sIpv6.isRevoked() && !chIpv6.isOpen(),
+          "kickMatching(2001:db8::1) kicks expanded IPv6 session");
     } finally {
       chIpv4.finishAndReleaseAll();
       chMapped.finishAndReleaseAll();
+      chIpv6.finishAndReleaseAll();
     }
   }
 
@@ -2192,8 +2216,29 @@ public final class LiveGmAndBanRegression {
     ok(rolledBack.at() == last.at(), "monotonic clock resists rollback in shared engine");
     long banId =
         FairPlayBanStore.enforceDecision(db, sessions, rolledBack, "PlayerCross", "10.0.0.9", true);
-    ok(banId > 0 && FairPlayBanStore.isBanned(db, "PlayerCross", 102L, ""),
-        "shared account quarantine persisted to ban store");
+    long banId2 =
+        FairPlayBanStore.enforceDecision(db, sessions, rolledBack, "PlayerCross", "10.0.0.9", true);
+    long banId3 =
+        FairPlayBanStore.enforceDecision(db, sessions, rolledBack, "PlayerCross", "10.0.0.9", true);
+    ok(banId > 0 && banId == banId2 && banId2 == banId3
+            && FairPlayBanStore.isBanned(db, "PlayerCross", 102L, ""),
+        "repeated enforceDecision deduplicates active ban row and reuses banId");
+    try (var conn = db.open()) {
+      long activeCrossBans =
+          AdminSupport.scalar(
+              conn,
+              "SELECT COUNT(*) FROM p9_fairplay_bans "
+                  + "WHERE active=1 AND target_type='ACCOUNT' AND LOWER(target_value)='playercross'");
+      ok(activeCrossBans == 1, "3 enforceDecision calls retain only 1 active ban");
+      ok(FairPlayBanStore.unban(conn, banId, "admin"), "unban PlayerCross succeeds");
+    }
+    var lightSignal = new Signal(Signal.Kind.DAMAGE, 10, 1100, 1000, false);
+    var postUnban =
+        FairPlayRiskRegistry.engineFor(db, "PlayerCross", 102L, policy)
+            .assessMonotonic(102L, last.at() + 5_000L, lightSignal);
+    ok(
+        postUnban.grade() == FairPlayEnforcementEngine.Grade.PASS,
+        "post-unban light signal (weight=10) does not immediately re-quarantine");
 
     var fallbackA = FairPlayRiskRegistry.engineFor(db, "  ", 201L, policy);
     var fallbackB = FairPlayRiskRegistry.engineFor(db, "", 202L, policy);

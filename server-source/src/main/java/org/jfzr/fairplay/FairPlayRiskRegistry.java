@@ -5,6 +5,9 @@
 
 package org.jfzr.fairplay;
 
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.*;
 import org.jfzr.data.Database;
 
@@ -92,16 +95,138 @@ public final class FairPlayRiskRegistry {
 
   public static int size(Database db) {
     Objects.requireNonNull(db, "db");
-    Bucket bucket;
-    synchronized (TABLE) {
-      bucket = TABLE.get(db);
-    }
+    Bucket bucket = existingBucket(db);
     if (bucket == null) {
       return 0;
     }
     synchronized (bucket) {
       return bucket.entries.size();
     }
+  }
+
+  public static boolean clearAccount(Database db, String account) {
+    if (db == null || account == null || account.isBlank()) {
+      return false;
+    }
+    return clearKey(db, account.trim().toLowerCase(Locale.ROOT));
+  }
+
+  public static boolean clearCharacter(Database db, long characterId) {
+    if (db == null || characterId <= 0) {
+      return false;
+    }
+    return clearKey(db, "char:" + characterId);
+  }
+
+  public static boolean clearTarget(Database db, String targetType, String targetValue) {
+    if (db == null || targetType == null || targetValue == null || targetValue.isBlank()) {
+      return false;
+    }
+    String type = targetType.trim().toUpperCase(Locale.ROOT);
+    if ("ACCOUNT".equals(type)) {
+      return clearAccount(db, targetValue);
+    }
+    if ("CHARACTER".equals(type)) {
+      long characterId = parsePositiveLong(targetValue.trim());
+      return characterId > 0 && clearCharacter(db, characterId);
+    }
+    return false;
+  }
+
+  static void clearForConnection(Connection connection, String targetType, String targetValue) {
+    String key = keyForTarget(targetType, targetValue);
+    if (connection == null || key == null) {
+      return;
+    }
+    String url = connectionUrl(connection);
+    if (url == null) {
+      return;
+    }
+    List<Bucket> matched = matchingBuckets(url);
+    for (Bucket bucket : matched) {
+      clearKey(bucket, key);
+    }
+  }
+
+  private static boolean clearKey(Database db, String key) {
+    Bucket bucket = existingBucket(db);
+    return bucket != null && clearKey(bucket, key);
+  }
+
+  private static boolean clearKey(Bucket bucket, String key) {
+    Entry removed;
+    synchronized (bucket) {
+      removed = bucket.entries.remove(key);
+    }
+    if (removed == null) {
+      return false;
+    }
+    removed.engine.reset();
+    return true;
+  }
+
+  private static Bucket existingBucket(Database db) {
+    synchronized (TABLE) {
+      return TABLE.get(db);
+    }
+  }
+
+  private static String keyForTarget(String targetType, String targetValue) {
+    if (targetType == null || targetValue == null || targetValue.isBlank()) {
+      return null;
+    }
+    String type = targetType.trim().toUpperCase(Locale.ROOT);
+    if ("ACCOUNT".equals(type)) {
+      return targetValue.trim().toLowerCase(Locale.ROOT);
+    }
+    if ("CHARACTER".equals(type)) {
+      long characterId = parsePositiveLong(targetValue.trim());
+      return characterId > 0 ? "char:" + characterId : null;
+    }
+    return null;
+  }
+
+  private static long parsePositiveLong(String text) {
+    try {
+      long value = Long.parseLong(text);
+      return value > 0 ? value : -1L;
+    } catch (NumberFormatException ignored) {
+      return -1L;
+    }
+  }
+
+  private static String connectionUrl(Connection connection) {
+    try {
+      var meta = connection.getMetaData();
+      return meta == null ? null : meta.getURL();
+    } catch (SQLException ignored) {
+      return null;
+    }
+  }
+
+  private static List<Bucket> matchingBuckets(String url) {
+    List<Bucket> matched = new ArrayList<>();
+    synchronized (TABLE) {
+      for (var entry : TABLE.entrySet()) {
+        Database db = entry.getKey();
+        if (db != null && matchesUrl(db.file(), url)) {
+          matched.add(entry.getValue());
+        }
+      }
+    }
+    return matched;
+  }
+
+  private static boolean matchesUrl(Path dbFile, String url) {
+    if (dbFile == null || url == null) {
+      return false;
+    }
+    String expected = "jdbc:sqlite:" + dbFile;
+    if (expected.equals(url)) {
+      return true;
+    }
+    String normalized = "jdbc:sqlite:" + dbFile.toAbsolutePath().normalize();
+    return normalized.equals(url);
   }
 
   private static Bucket bucketFor(Database db) {

@@ -18,6 +18,7 @@ import java.util.*;
 import java.util.function.BiConsumer;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.FairPlayBanStore;
+import org.jfzr.fairplay.FairPlayRiskRegistry;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -374,6 +375,7 @@ public final class LiveGmOperator {
   private Map<String, Object> unbanTarget(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
     long banId = number(args, "ban_id", 1, Integer.MAX_VALUE);
+    String[] unbannedTarget = new String[2];
     Map<String, Object> result =
         sql.write(
             true,
@@ -384,8 +386,17 @@ public final class LiveGmOperator {
                   && denyUnbanIfProtectedIssuer(connection, user, banId)) {
                 return null;
               }
+              var existing =
+                  rows(
+                      connection,
+                      "SELECT target_type,target_value FROM p9_fairplay_bans WHERE id=? AND active=1",
+                      banId);
               boolean ok = FairPlayBanStore.unban(connection, banId, user.user());
               check(ok, "ban_not_active");
+              if (!existing.isEmpty()) {
+                unbannedTarget[0] = Objects.toString(existing.getFirst().get("target_type"), "");
+                unbannedTarget[1] = Objects.toString(existing.getFirst().get("target_value"), "");
+              }
               long auditId =
                   appendAudit(
                       connection,
@@ -400,6 +411,7 @@ public final class LiveGmOperator {
     if (result == null) {
       throw new AdminAuth.Denied(403);
     }
+    FairPlayRiskRegistry.clearTarget(db, unbannedTarget[0], unbannedTarget[1]);
     return result;
   }
 
