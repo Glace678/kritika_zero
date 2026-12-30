@@ -44,15 +44,24 @@ public final class P12ProgressionMiscService {
 
   public static final int OP_PRESS_INTERACTIVE_NPC = 0x29DD;
   public static final int OP_EXPIRE_RETURN = 0x2DAA;
+  public static final int OP_CHANGE_OVER_CRITICAL = 0x315E;
   public static final int OP_RELEASE_INTERACTIVE_NPC = 0x3366;
   public static final int OP_UPGRADE_ABILITY = 0x3BAC;
   public static final int OP_SWAP_SELECT_SLOT = 0x3E07;
+  public static final int OP_OLD_SKILLS_AND_QUICK_SLOTS = 0x4009;
+  public static final int OP_SUMMON_PRACTICE_NPC = 0x4306;
+  public static final int OP_UPDATE_CHAIN_BY_STAGE_CLEAR = 0x7A82;
+  public static final int OP_REWARD_AUTO_HUNTING = 0x7AF6;
+  public static final int OP_RECOMMAND_SKILLS = 0x837F;
+  public static final int OP_CHANGE_SICKNESS_RATIO = 0x8A7B;
+  public static final int OP_REQUEST_LICENSES = 0xA84E;
+  public static final int OP_UNSUMMON_PRACTICE_NPC = 0xAD1D;
   public static final int OP_EQUIP_ABILITIES = 0xB95D;
   public static final int OP_SET_AGGRO_TARGET = 0xCD02;
   public static final int OP_ENTER_AUTO_HUNTING = 0xDA0D;
-  public static final int OP_REWARD_AUTO_HUNTING = 0x7AF6;
-  public static final int OP_CANCEL_AUTO_HUNTING = 0xEDBA;
+  public static final int OP_SORT_SELECT_SLOT = 0xE411;
   public static final int OP_CHANGE_SKILL_TAB = 0xE5F2;
+  public static final int OP_CANCEL_AUTO_HUNTING = 0xEDBA;
 
   public static final int OP_REWARD_BATTLE_PASS = 0x9ECF;
   public static final int OP_SELECT_BP_ROYAL = 0xF250;
@@ -440,8 +449,38 @@ public final class P12ProgressionMiscService {
       BattlePassRoyalAndReturnService.handleExpireReturn(stateDao, characterId, packet, overrides);
       return;
     }
-    stateDao.incrementProgressionLevel(
-        characterId, "actor_op_" + Integer.toHexString(opcode), "OK", 1);
+    handleActorExtendedRoutes(stateDao, characterId, clientSession, opcode, packet, overrides);
+  }
+
+  private static void handleActorExtendedRoutes(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
+    switch (opcode) {
+      case OP_SWAP_SELECT_SLOT -> ActorSelectSlotService.swap(stateDao, clientSession, packet, overrides);
+      case OP_SORT_SELECT_SLOT -> ActorSelectSlotService.sort(stateDao, clientSession, packet, overrides);
+      case OP_REQUEST_LICENSES -> ActorQueryRoutesService.requestLicenses(
+          stateDao, characterId, clientSession, packet, overrides);
+      case OP_OLD_SKILLS_AND_QUICK_SLOTS -> ActorQueryRoutesService.oldSkillsAndQuickSlots(
+          stateDao, characterId, clientSession, packet, overrides);
+      case OP_RECOMMAND_SKILLS -> ActorQueryRoutesService.recommandSkills(
+          stateDao, characterId, clientSession, packet, overrides);
+      case OP_SUMMON_PRACTICE_NPC -> ActorPracticeAndCombatService.summonPracticeNpc(
+          stateDao, characterId, clientSession, packet, overrides);
+      case OP_UNSUMMON_PRACTICE_NPC -> ActorPracticeAndCombatService.unsummonPracticeNpc(
+          stateDao, characterId, clientSession, packet);
+      case OP_CHANGE_OVER_CRITICAL -> ActorPracticeAndCombatService.changeOverCritical(
+          characterId, clientSession, packet);
+      case OP_CHANGE_SICKNESS_RATIO -> ActorPracticeAndCombatService.changeSicknessRatio(
+          characterId, clientSession, packet);
+      case OP_UPDATE_CHAIN_BY_STAGE_CLEAR -> ActorPracticeAndCombatService.updateChainByStageClear(
+          stateDao, characterId, clientSession, packet);
+      default -> throw new BusinessRejectionException(
+          "unsupported actor opcode: 0x" + Integer.toHexString(opcode));
+    }
   }
 
   private static void handleDailyTodo(
