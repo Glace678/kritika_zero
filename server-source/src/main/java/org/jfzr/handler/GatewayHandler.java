@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】仅用自有隔离客户端复验正常登录和会话释放。
 package org.jfzr.handler;
 
+import io.netty.channel.Channel;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
@@ -17,10 +18,21 @@ import java.time.LocalDateTime;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.PBEKeySpec;
 import org.jfzr.data.Database;
+import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.feature.FeatureConfig;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
@@ -30,12 +42,14 @@ import org.jfzr.protocol.ClientLogon;
 import org.jfzr.protocol.GameBatch;
 import org.jfzr.protocol.LoginBusinessFrames;
 import org.jfzr.protocol.Packet;
+import org.jfzr.session.LoginRateLimiter;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-public final class GatewayHandler implements StageHandler.RawObserver, StageHandler.DisconnectObserver {
+public final class GatewayHandler
+    implements StageHandler.RawObserver, StageHandler.DisconnectObserver, AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(GatewayHandler.class);
   public static final String ALLOW_TEST_AUTO_CREATE_PROP = "jfzr.auth.allowTestAutoCreate";
   private static final int PBKDF2_ITERATIONS = 210_000;
@@ -43,18 +57,71 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
   private static final int SALT_BYTES = 16;
   private static final int MIN_PASSWORD_LEN = 6;
   private static final int MAX_PASSWORD_LEN = 128;
+  private static final int AUTH_QUEUE_CAPACITY = 256;
   private static final Pattern ACCOUNT_PATTERN = Pattern.compile("^[A-Za-z0-9_]{3,32}$");
   private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+  private static final AtomicInteger AUTH_THREAD_SEQ = new AtomicInteger();
   private static final int OP_LOGON = 28971;
   private static final int OP_LOGON_RESULT = 22454;
   private final GameContext ctx;
   private final LoginBusinessFrames loginFrames;
   private final GatewayBusinessRequests requests;
+  private final ExecutorService authExecutor;
+  private final boolean ownsAuthExecutor;
+  private final LoginRateLimiter loginRateLimiter;
+  private final Set<Session> authInFlight = ConcurrentHashMap.newKeySet();
 
   public GatewayHandler(GameContext inputCtx) {
+    this(inputCtx, createDefaultAuthExecutor(), true, new LoginRateLimiter());
+  }
+
+  public GatewayHandler(
+      GameContext inputCtx, ExecutorService authExecutor, LoginRateLimiter loginRateLimiter) {
+    this(
+        inputCtx,
+        Objects.requireNonNull(authExecutor, "authExecutor"),
+        false,
+        Objects.requireNonNull(loginRateLimiter, "loginRateLimiter"));
+  }
+
+  private GatewayHandler(
+      GameContext inputCtx,
+      ExecutorService authExecutor,
+      boolean ownsAuthExecutor,
+      LoginRateLimiter loginRateLimiter) {
     this.ctx = inputCtx;
     this.loginFrames = inputCtx.loginFrames();
     this.requests = new GatewayBusinessRequests(inputCtx, loginFrames);
+    this.authExecutor = authExecutor;
+    this.ownsAuthExecutor = ownsAuthExecutor;
+    this.loginRateLimiter = loginRateLimiter;
+  }
+
+  private static ThreadPoolExecutor createDefaultAuthExecutor() {
+    int threads = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors()));
+    ThreadPoolExecutor pool =
+        new ThreadPoolExecutor(
+            threads,
+            threads,
+            60L,
+            TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(AUTH_QUEUE_CAPACITY),
+            runnable -> {
+              Thread thread =
+                  new Thread(runnable, "gateway-auth-" + AUTH_THREAD_SEQ.incrementAndGet());
+              thread.setDaemon(true);
+              return thread;
+            },
+            new ThreadPoolExecutor.AbortPolicy());
+    pool.allowCoreThreadTimeOut(true);
+    return pool;
+  }
+
+  @Override
+  public void close() {
+    if (this.ownsAuthExecutor) {
+      this.authExecutor.shutdownNow();
+    }
   }
 
   @Override
@@ -92,6 +159,10 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
       closeChannelQuietly(clientSession);
       return;
     }
+    if (this.authInFlight.contains(clientSession)) {
+      rejectLogOn(clientSession, "", "packet received while authentication in progress");
+      return;
+    }
     if (clientSession.account().isEmpty() && packet.opcode() != OP_LOGON) {
       log.warn(
           "[Gateway] rejected unauthenticated packet op=0x{} session={}",
@@ -123,40 +194,144 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
       rejectLogOn(clientSession, clientSession.account(), "duplicate logon on authenticated session");
       return;
     }
+    ClientLogon clientLogon;
     try {
-      ClientLogon clientLogon = ClientLogon.read(packet);
-      String account = clientLogon.account() == null ? "" : clientLogon.account();
-      String loginKey = clientLogon.loginKey() == null ? "" : clientLogon.loginKey().replace("\u0000", "");
-      if (!isValidAccountName(account) || loginKey.isEmpty()) {
-        rejectLogOn(clientSession, account, "invalid account or empty credential");
-        return;
-      }
-      if (!LauncherApi.acceptNativeLogon(account, loginKey, false)) {
-        rejectLogOn(clientSession, account, "missing/expired launcher authorization");
-        return;
-      }
+      clientLogon = ClientLogon.read(packet);
+    } catch (RuntimeException failure) {
+      log.warn("[Gateway] LogOn 解析失败: {}", failure.toString());
+      closeChannelQuietly(clientSession);
+      return;
+    }
+    String account = clientLogon.account() == null ? "" : clientLogon.account();
+    String loginKey =
+        clientLogon.loginKey() == null ? "" : clientLogon.loginKey().replace("\u0000", "");
+    if (!isValidAccountName(account) || loginKey.isEmpty()) {
+      rejectLogOn(clientSession, account, "invalid account or empty credential");
+      return;
+    }
+    String canonicalAccount = LoginRateLimiter.normalizeAccount(account);
+    String remoteIp = extractRemoteIp(clientSession);
+    Map<String, Object> preAuthBan =
+        FairPlayBanStore.activeBan(this.ctx.database(), canonicalAccount, 0L, remoteIp);
+    if (preAuthBan != null) {
+      rejectBannedLogOn(clientSession, account, remoteIp, preAuthBan);
+      return;
+    }
+    String lockoutReason = this.loginRateLimiter.checkLockout(canonicalAccount, remoteIp);
+    if (lockoutReason != null) {
+      rejectLogOn(clientSession, account, lockoutReason);
+      return;
+    }
+    if (!LauncherApi.acceptNativeLogon(account, loginKey, false)) {
+      this.loginRateLimiter.recordFailure(canonicalAccount, remoteIp);
+      rejectLogOn(clientSession, account, "missing/expired launcher authorization");
+      return;
+    }
+    submitAsyncLogOn(clientSession, account, canonicalAccount, loginKey, remoteIp);
+  }
+
+  private void submitAsyncLogOn(
+      Session clientSession,
+      String account,
+      String canonicalAccount,
+      String loginKey,
+      String remoteIp) {
+    if (!this.authInFlight.add(clientSession)) {
+      rejectLogOn(clientSession, account, "duplicate logon while authentication in progress");
+      return;
+    }
+    try {
+      this.authExecutor.execute(
+          () -> executeAsyncLogOn(clientSession, account, canonicalAccount, loginKey, remoteIp));
+    } catch (RejectedExecutionException rejected) {
+      this.authInFlight.remove(clientSession);
+      rejectLogOn(clientSession, account, "authentication queue full");
+    }
+  }
+
+  private void executeAsyncLogOn(
+      Session clientSession,
+      String account,
+      String canonicalAccount,
+      String loginKey,
+      String remoteIp) {
+    if (!isSessionActiveForLogOn(clientSession)) {
+      this.authInFlight.remove(clientSession);
+      return;
+    }
+    try {
       long accountId = resolveAuthenticatedAccountId(account, loginKey);
       if (accountId <= 0L) {
-        rejectLogOn(clientSession, account, "invalid credentials or unknown account");
+        this.loginRateLimiter.recordFailure(canonicalAccount, remoteIp);
+        finishOnEventLoop(
+            clientSession,
+            () -> rejectLogOn(clientSession, account, "invalid credentials or unknown account"));
         return;
       }
-      String remoteIp = extractRemoteIp(clientSession);
-      var activeBan =
-          org.jfzr.fairplay.FairPlayBanStore.activeBan(this.ctx.database(), account, 0L, remoteIp);
-      if (activeBan != null) {
-        log.warn(
-            "[FairPlay] rejected suspended login account={} ip={} banId={} reason={}",
-            account,
-            remoteIp,
-            activeBan.get("id"),
-            activeBan.get("reason"));
-        clientSession.revoke();
-        closeChannelQuietly(clientSession);
+      Map<String, Object> postAuthBan = findPostAuthBan(canonicalAccount, accountId, remoteIp);
+      if (postAuthBan != null) {
+        finishOnEventLoop(
+            clientSession, () -> rejectBannedLogOn(clientSession, account, remoteIp, postAuthBan));
         return;
       }
+      finishOnEventLoop(
+          clientSession,
+          () -> completeAuthenticatedLogOn(clientSession, account, canonicalAccount, accountId));
+    } catch (Throwable failure) {
+      log.warn("[Gateway] 异步认证异常 account='{}': {}", account, failure.toString());
+      finishOnEventLoop(
+          clientSession,
+          () -> {
+            clientSession.revoke();
+            closeChannelQuietly(clientSession);
+          });
+    }
+  }
+
+  private Map<String, Object> findPostAuthBan(
+      String canonicalAccount, long accountId, String remoteIp) {
+    Map<String, Object> activeBan =
+        FairPlayBanStore.activeBan(this.ctx.database(), canonicalAccount, 0L, remoteIp);
+    if (activeBan != null) {
+      return activeBan;
+    }
+    return FairPlayBanStore.activeBan(this.ctx.database(), Long.toString(accountId), 0L, "");
+  }
+
+  private void finishOnEventLoop(Session clientSession, Runnable completion) {
+    Channel channel = clientSession.channel();
+    Runnable wrapped =
+        () -> {
+          try {
+            completion.run();
+          } finally {
+            this.authInFlight.remove(clientSession);
+          }
+        };
+    if (channel == null || channel.eventLoop() == null) {
+      wrapped.run();
+      return;
+    }
+    try {
+      channel.eventLoop().execute(wrapped);
+    } catch (RejectedExecutionException rejected) {
+      this.authInFlight.remove(clientSession);
+      clientSession.revoke();
+      closeChannelQuietly(clientSession);
+    }
+  }
+
+  private void completeAuthenticatedLogOn(
+      Session clientSession, String account, String canonicalAccount, long accountId) {
+    if (!isSessionActiveForLogOn(clientSession)) {
+      return;
+    }
+    this.loginRateLimiter.recordSuccess(canonicalAccount);
+    try (GameBatch.Scope scope = GameBatch.forSession(this.ctx, clientSession)) {
       clientSession.account(account);
       clientSession.accountId(accountId);
-      log.info("[Gateway] ★ LogOn: account='{}' accountId={} credential=redacted", account, accountId);
+      log.info(
+          "[Gateway] ★ LogOn: account='{}' accountId={} credential=redacted", account, accountId);
       this.ctx.observeReturneeLogin(clientSession);
       if (this.ctx.config().loginBatchReplayEnabled()) {
         this.replayLoginBatch(clientSession);
@@ -165,9 +340,30 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
         log.info("[Gateway] 响应模式（loginbatch.replay.enabled=false）—— 不回放登录批，等待客户端自主推进");
       }
     } catch (RuntimeException failure) {
-      log.warn("[Gateway] LogOn 解析失败: {}", failure.toString());
+      log.warn("[Gateway] LogOn 完成回调失败 account='{}': {}", account, failure.toString());
+      clientSession.revoke();
       closeChannelQuietly(clientSession);
     }
+  }
+
+  private static boolean isSessionActiveForLogOn(Session clientSession) {
+    if (clientSession == null || clientSession.isRevoked()) {
+      return false;
+    }
+    Channel channel = clientSession.channel();
+    return channel != null && channel.isActive();
+  }
+
+  private static void rejectBannedLogOn(
+      Session clientSession, String account, String remoteIp, Map<String, Object> activeBan) {
+    log.warn(
+        "[FairPlay] rejected suspended login account={} ip={} banId={} reason={}",
+        account,
+        remoteIp,
+        activeBan.get("id"),
+        activeBan.get("reason"));
+    clientSession.revoke();
+    closeChannelQuietly(clientSession);
   }
 
   private long resolveAuthenticatedAccountId(String account, String loginKey) {
@@ -469,6 +665,7 @@ public final class GatewayHandler implements StageHandler.RawObserver, StageHand
 
   @Override
   public void onDisconnect(Session clientSession) {
+    this.authInFlight.remove(clientSession);
     log.info("[Gateway] \u65ad\u5f00 account='{}'", clientSession.account());
   }
 }

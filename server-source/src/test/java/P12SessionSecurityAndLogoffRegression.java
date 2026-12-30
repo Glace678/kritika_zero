@@ -10,9 +10,13 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
@@ -20,6 +24,12 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.config.ServerConfig;
@@ -27,11 +37,13 @@ import org.jfzr.crypto.CryptorFactory;
 import org.jfzr.crypto.ICryptor;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.feature.P12EventSessionService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.GameHandler;
+import org.jfzr.handler.GatewayHandler;
 import org.jfzr.net.ConnectionHandler;
 import org.jfzr.party.PartyRuntimeService;
 import org.jfzr.protocol.FrameCodec;
@@ -39,6 +51,7 @@ import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.session.LoginRateLimiter;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -416,6 +429,413 @@ public final class P12SessionSecurityAndLogoffRegression {
     }
   }
 
+  private static Packet buildGatewayLogonPacket(String account, String password) {
+    PacketWriter writer = new PacketWriter();
+    byte[] accountBytes = account.getBytes(StandardCharsets.UTF_16LE);
+    writer.u16(account.length() + 1);
+    writer.bytes(accountBytes);
+    writer.u16(0);
+    writer.u16(1);
+    writer.u16(0);
+    byte[] keyBytes = password.getBytes(StandardCharsets.ISO_8859_1);
+    writer.u16(keyBytes.length + 1);
+    writer.bytes(keyBytes);
+    writer.u8(0);
+    writer.u8(0);
+    writer.u8(0);
+    writer.u16(4);
+    writer.bytes("sig".getBytes(StandardCharsets.ISO_8859_1));
+    writer.u8(0);
+    return new Packet(0x712B, writer.toByteArray());
+  }
+
+  private static EmbeddedChannel channelWithRemoteIp(String ip) {
+    InetSocketAddress remote = new InetSocketAddress(ip, 45001);
+    return new EmbeddedChannel() {
+      @Override
+      public SocketAddress remoteAddress() {
+        return remote;
+      }
+    };
+  }
+
+  private static void awaitEmbeddedGatewayLogon(EmbeddedChannel channel, Session session)
+      throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (System.nanoTime() < deadline) {
+      channel.runPendingTasks();
+      if (!session.account().isEmpty() || session.isRevoked() || !channel.isActive()) {
+        return;
+      }
+      Thread.sleep(10L);
+    }
+    channel.runPendingTasks();
+  }
+
+  private static void seedGatewayAuthAccounts(Database db) throws Exception {
+    String pwHash = GatewayHandler.hashSaltedPassword("ValidPass#2026");
+    try (Connection conn = db.open();
+        PreparedStatement ins =
+            conn.prepareStatement(
+                "INSERT INTO account(id, login, password_hash, publisher)"
+                    + " VALUES(?, ?, ?, 'tencent')")) {
+      Object[][] rows = {
+        {1001L, "banned_acct", pwHash},
+        {1002L, "ip_banned_user", pwHash},
+        {1003L, "rl_user", pwHash},
+        {1004L, "rl_user_b", pwHash},
+        {1005L, "rl_user_c", pwHash},
+        {1006L, "async_ok", pwHash}
+      };
+      for (Object[] row : rows) {
+        ins.setLong(1, (Long) row[0]);
+        ins.setString(2, (String) row[1]);
+        ins.setString(3, (String) row[2]);
+        ins.executeUpdate();
+      }
+      FairPlayBanStore.ban(conn, "ACCOUNT", "banned_acct", 3600, "pre_auth_acct_ban", "gm");
+      FairPlayBanStore.ban(conn, "IP", "203.0.113.77", 3600, "pre_auth_ip_ban", "gm");
+    }
+  }
+
+  private static void testGatewayAuthHardening(Path dir) throws Exception {
+    Path dbPath = dir.resolve("gateway-auth-hardening.db");
+    Path resDir =
+        Files.isDirectory(Path.of("resource-minimal"))
+            ? Path.of("resource-minimal")
+            : Path.of("../resource-minimal");
+    ServerConfig base = ServerConfig.load();
+    ServerConfig config =
+        new ServerConfig(
+            base.bindAddress(), base.worldStatusPort(), base.gatewayPort(), base.gamePort(),
+            dbPath.toString(), resDir.toAbsolutePath().toString(), base.frameMode(), base.frameDumpLimit(),
+            base.worldName(), base.worldStatusText(), base.advertiseHost(), base.logLevel(),
+            base.worldStatusReplyEnabled(), base.worldStatusReplyOp(), base.handshakeReplyEnabled(),
+            false, base.loginBatchReplyIndices(), false,
+            base.autoAdvanceSec(), base.roleListFrom(), base.roleListTo(), base.keepAliveSec(),
+            false, base.worldStatusPushHex(), base.soloBalance());
+
+    try (Database authDb = new Database(dbPath.toString(), config.soloBalance())) {
+      authDb.applySchema();
+      seedGatewayAuthAccounts(authDb);
+      Constructor<GameContext> ctor =
+          GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      try (GameContext ctx = ctor.newInstance(config, authDb)) {
+        testGatewayPreAuthBanSkipsPbkdf2(ctx);
+        testGatewaySlidingWindowRateLimit(ctx);
+        testGatewayAsyncOffloadAndDisconnectSafety(ctx);
+        testGatewayBackpressureRejection(ctx);
+      }
+    }
+  }
+
+  private static void testGatewayPreAuthBanSkipsPbkdf2(GameContext ctx) {
+    AtomicInteger submittedToPbkdf2 = new AtomicInteger();
+    ExecutorService countingPool =
+        new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(4),
+            runnable -> {
+              Thread t = new Thread(runnable, "p12-preban-check");
+              t.setDaemon(true);
+              return t;
+            }) {
+          @Override
+          public void execute(Runnable command) {
+            submittedToPbkdf2.incrementAndGet();
+            super.execute(command);
+          }
+        };
+    try {
+      GatewayHandler gateway = new GatewayHandler(ctx, countingPool, new LoginRateLimiter());
+      EmbeddedChannel acctCh = channelWithRemoteIp("198.51.100.1");
+      try {
+        Session acctSess = new Session("gw-preban-acct", acctCh, Stage.GATEWAY);
+        gateway.onPacket(acctSess, buildGatewayLogonPacket("Banned_Acct", "ValidPass#2026"));
+        check(submittedToPbkdf2.get() == 0, "已封禁账号必须在触发 PBKDF2 前被拦截");
+        check(acctSess.isRevoked() && !acctCh.isActive(), "已封禁账号登录必须立即 revoke 并断开连接");
+        check(acctSess.account().isEmpty(), "已封禁账号不得绑定 session");
+      } finally {
+        acctCh.finishAndReleaseAll();
+      }
+
+      EmbeddedChannel ipCh = channelWithRemoteIp("203.0.113.77");
+      try {
+        Session ipSess = new Session("gw-preban-ip", ipCh, Stage.GATEWAY);
+        gateway.onPacket(ipSess, buildGatewayLogonPacket("ip_banned_user", "ValidPass#2026"));
+        check(submittedToPbkdf2.get() == 0, "已封禁 IP 必须在触发 PBKDF2 前被拦截");
+        check(ipSess.isRevoked() && !ipCh.isActive(), "已封禁 IP 登录必须立即 revoke 并断开连接");
+        check(ipSess.account().isEmpty(), "已封禁 IP 不得绑定 session");
+      } finally {
+        ipCh.finishAndReleaseAll();
+      }
+    } finally {
+      countingPool.shutdownNow();
+    }
+  }
+
+  private static void testGatewaySlidingWindowRateLimit(GameContext ctx) throws Exception {
+    check(
+        LoginRateLimiter.DEFAULT_IP_MAX_FAILURES > LoginRateLimiter.DEFAULT_ACCOUNT_MAX_FAILURES,
+        "默认 IP 阈值应高于单账号阈值以降低 NAT 误伤");
+    AtomicLong fakeNow = new AtomicLong(1_700_100_000_000L);
+    LoginRateLimiter limiter =
+        new LoginRateLimiter(5, 7, 60_000L, 60_000L, 64, fakeNow::get);
+    AtomicInteger submitted = new AtomicInteger();
+    ExecutorService worker =
+        new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(16),
+            runnable -> {
+              Thread t = new Thread(runnable, "p12-ratelimit-auth");
+              t.setDaemon(true);
+              return t;
+            }) {
+          @Override
+          public void execute(Runnable command) {
+            submitted.incrementAndGet();
+            super.execute(command);
+          }
+        };
+    try {
+      GatewayHandler gateway = new GatewayHandler(ctx, worker, limiter);
+      for (int i = 0; i < 5; i++) {
+        String acctName = (i == 2) ? "RL_User" : "rl_user";
+        EmbeddedChannel ch = channelWithRemoteIp("198.51.100.10");
+        try {
+          Session s = new Session("gw-rl-fail-" + i, ch, Stage.GATEWAY);
+          gateway.onPacket(s, buildGatewayLogonPacket(acctName, "WrongPass#" + i));
+          awaitEmbeddedGatewayLogon(ch, s);
+          check(s.isRevoked() && !ch.isActive(), "第 " + (i + 1) + " 次错误密码应被拒绝");
+        } finally {
+          ch.finishAndReleaseAll();
+        }
+      }
+      check(submitted.get() == 5, "前 5 次失败应进入异步认证");
+
+      // 冷却期内即使提交正确密码也应直接拦截，不触发 PBKDF2
+      fakeNow.addAndGet(10_000L);
+      EmbeddedChannel lockedCh = channelWithRemoteIp("198.51.100.10");
+      try {
+        Session locked = new Session("gw-rl-locked", lockedCh, Stage.GATEWAY);
+        gateway.onPacket(locked, buildGatewayLogonPacket("rl_user", "ValidPass#2026"));
+        check(submitted.get() == 5, "账号冷却期内必须直接拒绝且不触发 PBKDF2");
+        check(locked.isRevoked() && !lockedCh.isActive(), "账号冷却期内拒绝应立即关闭连接");
+        check(locked.account().isEmpty(), "账号冷却期内不得绑定 session");
+      } finally {
+        lockedCh.finishAndReleaseAll();
+      }
+
+      // 冷却期过期后，正确密码登录成功并清除该账号失败记录
+      fakeNow.addAndGet(61_000L);
+      EmbeddedChannel okCh = channelWithRemoteIp("198.51.100.10");
+      try {
+        Session ok = new Session("gw-rl-ok", okCh, Stage.GATEWAY);
+        gateway.onPacket(ok, buildGatewayLogonPacket("rl_user", "ValidPass#2026"));
+        awaitEmbeddedGatewayLogon(okCh, ok);
+        check(submitted.get() == 6, "冷却结束后应恢复进入认证流程");
+        check("rl_user".equals(ok.account()) && ok.accountId() == 1003L, "冷却结束后正确密码应绑定账号");
+        check(!ok.isRevoked() && okCh.isActive(), "登录成功连接应保持活跃");
+        check(limiter.trackedAccountCount() == 0, "登录成功后应清除该账号的失败计数");
+      } finally {
+        okCh.finishAndReleaseAll();
+      }
+
+      // 验证源 IP 维度滑窗锁定（跨不同账号累计 7 次失败触发 IP 锁定）
+      for (int i = 0; i < 7; i++) {
+        String acct = i < 4 ? "rl_user_b" : "rl_user_c";
+        EmbeddedChannel ch = channelWithRemoteIp("198.51.100.10");
+        try {
+          Session s = new Session("gw-ip-fail-" + i, ch, Stage.GATEWAY);
+          gateway.onPacket(s, buildGatewayLogonPacket(acct, "WrongIpPass#" + i));
+          awaitEmbeddedGatewayLogon(ch, s);
+          check(s.isRevoked(), "IP 维度失败测试第 " + (i + 1) + " 次应失败");
+        } finally {
+          ch.finishAndReleaseAll();
+        }
+      }
+      int submittedBeforeIpLock = submitted.get();
+      EmbeddedChannel ipLockedCh = channelWithRemoteIp("198.51.100.10");
+      try {
+        Session ipLocked = new Session("gw-ip-locked", ipLockedCh, Stage.GATEWAY);
+        gateway.onPacket(ipLocked, buildGatewayLogonPacket("rl_user", "ValidPass#2026"));
+        check(submitted.get() == submittedBeforeIpLock, "IP 冷却期内必须直接拒绝且不触发 PBKDF2");
+        check(ipLocked.isRevoked() && !ipLockedCh.isActive(), "IP 冷却期内必须立即断开");
+      } finally {
+        ipLockedCh.finishAndReleaseAll();
+      }
+    } finally {
+      worker.shutdownNow();
+    }
+  }
+
+  private static void testGatewayAsyncOffloadAndDisconnectSafety(GameContext ctx) throws Exception {
+    CountDownLatch authStarted = new CountDownLatch(1);
+    CountDownLatch allowAuthFinish = new CountDownLatch(1);
+    CountDownLatch authTaskReturned = new CountDownLatch(1);
+    AtomicBoolean ranOnWorkerThread = new AtomicBoolean();
+    ExecutorService interceptingPool =
+        new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(8),
+            runnable -> {
+              Thread t = new Thread(runnable, "p12-async-auth-worker");
+              t.setDaemon(true);
+              return t;
+            }) {
+          @Override
+          public void execute(Runnable command) {
+            super.execute(
+                () -> {
+                  ranOnWorkerThread.set(Thread.currentThread().getName().equals("p12-async-auth-worker"));
+                  authStarted.countDown();
+                  try {
+                    allowAuthFinish.await(5, TimeUnit.SECONDS);
+                  } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                  }
+                  try {
+                    command.run();
+                  } finally {
+                    authTaskReturned.countDown();
+                  }
+                });
+          }
+        };
+    try {
+      // 1) 验证调用线程不阻塞、在认证线程执行 PBKDF2、并切回 EventLoop 完成会话绑定
+      GatewayHandler gateway = new GatewayHandler(ctx, interceptingPool, new LoginRateLimiter());
+      EmbeddedChannel okCh = channelWithRemoteIp("198.51.100.30");
+      try {
+        Session okSess = new Session("gw-async-ok", okCh, Stage.GATEWAY);
+        gateway.onPacket(okSess, buildGatewayLogonPacket("async_ok", "ValidPass#2026"));
+        check(okSess.account().isEmpty(), "handleLogOn 异步提交后应立即返回，尚未绑定账号");
+        check(authStarted.await(5, TimeUnit.SECONDS), "认证任务应在独立工作线程启动");
+        check(ranOnWorkerThread.get(), "PBKDF2 认证必须在独立认证工作线程执行");
+
+        allowAuthFinish.countDown();
+        check(authTaskReturned.await(5, TimeUnit.SECONDS), "认证工作线程应完成 PBKDF2");
+        check(
+            okSess.account().isEmpty(),
+            "认证回调必须切回 EventLoop 队列，未驱动 EventLoop 前不得在工作线程直接绑定 Session");
+        okCh.runPendingTasks();
+        check(
+            "async_ok".equals(okSess.account()) && okSess.accountId() == 1006L,
+            "驱动 EventLoop 后应完成会话账号与 accountId 绑定");
+        check(!okSess.isRevoked() && okCh.isActive(), "异步登录完成后连接应保持活跃");
+      } finally {
+        okCh.finishAndReleaseAll();
+      }
+
+      // 2) 验证认证进行中连接关闭/revoke 与同连接重复发包时不会绑定会话或签发票据
+      CountDownLatch holdDisconnect = new CountDownLatch(1);
+      CountDownLatch disconnectTaskStarted = new CountDownLatch(1);
+      CountDownLatch disconnectTaskDone = new CountDownLatch(1);
+      AtomicInteger disconnectSubmissions = new AtomicInteger();
+      ExecutorService disconnectPool =
+          new ThreadPoolExecutor(
+              1, 1, 0L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(4),
+              runnable -> {
+                Thread t = new Thread(runnable, "p12-disconnect-auth-worker");
+                t.setDaemon(true);
+                return t;
+              }) {
+            @Override
+            public void execute(Runnable command) {
+              disconnectSubmissions.incrementAndGet();
+              super.execute(
+                  () -> {
+                    disconnectTaskStarted.countDown();
+                    try {
+                      holdDisconnect.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException interrupted) {
+                      Thread.currentThread().interrupt();
+                    }
+                    try {
+                      command.run();
+                    } finally {
+                      disconnectTaskDone.countDown();
+                    }
+                  });
+            }
+          };
+      try {
+        GatewayHandler discGateway =
+            new GatewayHandler(ctx, disconnectPool, new LoginRateLimiter());
+        EmbeddedChannel closedCh = channelWithRemoteIp("198.51.100.31");
+        try {
+          Session closedSess = new Session("gw-async-closed", closedCh, Stage.GATEWAY);
+          discGateway.onPacket(closedSess, buildGatewayLogonPacket("async_ok", "ValidPass#2026"));
+          check(disconnectTaskStarted.await(5, TimeUnit.SECONDS), "断连防护认证任务已启动");
+          // 同连接认证进行中重复提交 OP_LOGON 应立即拒绝且不得二次提交线程池
+          discGateway.onPacket(closedSess, buildGatewayLogonPacket("async_ok", "ValidPass#2026"));
+          check(disconnectSubmissions.get() == 1, "认证进行中重复 OP_LOGON 不得二次提交认证线程池");
+          check(closedSess.isRevoked() && !closedCh.isActive(), "认证进行中重复 OP_LOGON 必须立即 revoke 并断开");
+          holdDisconnect.countDown();
+          check(disconnectTaskDone.await(5, TimeUnit.SECONDS), "断连防护认证任务已结束");
+          closedCh.runPendingTasks();
+          check(closedSess.account().isEmpty(), "已关闭/revoke 连接在异步回调后不得绑定账号");
+          check(closedSess.accountId() <= 0L, "已关闭/revoke 连接在异步回调后不得写入 accountId");
+          check(!closedSess.loginBatchSent(), "已关闭/revoke 连接不得下发登录批或票据");
+          check(closedCh.readOutbound() == null, "已关闭/revoke 连接不得产生出站帧");
+        } finally {
+          closedCh.finishAndReleaseAll();
+        }
+      } finally {
+        disconnectPool.shutdownNow();
+      }
+    } finally {
+      interceptingPool.shutdownNow();
+    }
+  }
+
+  private static void testGatewayBackpressureRejection(GameContext ctx) throws Exception {
+    CountDownLatch holdWorker = new CountDownLatch(1);
+    CountDownLatch workerOccupied = new CountDownLatch(1);
+    ThreadPoolExecutor tinyPool =
+        new ThreadPoolExecutor(
+            1,
+            1,
+            60L,
+            TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(1),
+            runnable -> {
+              Thread t = new Thread(runnable, "p12-tiny-auth-pool");
+              t.setDaemon(true);
+              return t;
+            },
+            new ThreadPoolExecutor.AbortPolicy());
+    try {
+      // 占满 1 个工作线程与 1 个有界队列槽位
+      tinyPool.execute(
+          () -> {
+            workerOccupied.countDown();
+            try {
+              holdWorker.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+              Thread.currentThread().interrupt();
+            }
+          });
+      check(workerOccupied.await(5, TimeUnit.SECONDS), "有界池工作线程已占位");
+      tinyPool.execute(() -> {});
+
+      GatewayHandler gateway = new GatewayHandler(ctx, tinyPool, new LoginRateLimiter());
+      EmbeddedChannel bpCh = channelWithRemoteIp("198.51.100.40");
+      try {
+        Session bpSess = new Session("gw-backpressure", bpCh, Stage.GATEWAY);
+        long startNanos = System.nanoTime();
+        gateway.onPacket(bpSess, buildGatewayLogonPacket("async_ok", "ValidPass#2026"));
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        check(elapsedMs < 1000L, "队列满载背压拒绝不得阻塞调用线程");
+        check(bpSess.isRevoked() && !bpCh.isActive(), "队列满载背压拒绝必须立即 revoke 并关闭连接");
+        check(bpSess.account().isEmpty(), "队列满载背压拒绝不得绑定会话");
+      } finally {
+        bpCh.finishAndReleaseAll();
+      }
+    } finally {
+      holdWorker.countDown();
+      tinyPool.shutdownNow();
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("p12-sec-logoff-");
     Path unitDbPath = dir.resolve("unit.db");
@@ -432,6 +852,7 @@ public final class P12SessionSecurityAndLogoffRegression {
         P12WaveRouter.shutdownBatchEngine(unitDb);
       }
       testGatewayLogoffAndFairPlayCaptchaLoop(dir);
+      testGatewayAuthHardening(dir);
     } finally {
       deleteTree(dir);
     }

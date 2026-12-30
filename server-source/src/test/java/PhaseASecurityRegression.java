@@ -1749,8 +1749,12 @@ public final class PhaseASecurityRegression {
       ctor.setAccessible(true);
       ctx = ctor.newInstance(config, gwDb);
       GatewayHandler gateway = new GatewayHandler(ctx);
-      verifyUnauthenticatedGatewayRejected(ctx, gateway);
-      verifyAuthenticatedGatewayAndRelogonBlocked(gateway, 1L);
+      try {
+        verifyUnauthenticatedGatewayRejected(ctx, gateway);
+        verifyAuthenticatedGatewayAndRelogonBlocked(gateway, 1L);
+      } finally {
+        gateway.close();
+      }
     } finally {
       if (ctx != null) {
         ctx.close();
@@ -1761,6 +1765,23 @@ public final class PhaseASecurityRegression {
       Files.deleteIfExists(Path.of(gwDbPath + "-wal"));
       Files.deleteIfExists(Path.of(gwDbPath + "-shm"));
     }
+  }
+
+  private static void awaitEmbeddedLogon(EmbeddedChannel ch, Session session) {
+    long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+    while (System.nanoTime() < deadline) {
+      ch.runPendingTasks();
+      if (!session.account().isEmpty() || session.isRevoked() || !ch.isOpen()) {
+        return;
+      }
+      try {
+        Thread.sleep(10L);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        return;
+      }
+    }
+    ch.runPendingTasks();
   }
 
   private static void verifyUnauthenticatedGatewayRejected(GameContext ctx, GatewayHandler gateway) {
@@ -1790,6 +1811,7 @@ public final class PhaseASecurityRegression {
     try {
       Session ok = new Session("gw-auth-ok", okCh, Stage.GATEWAY);
       gateway.onPacket(ok, buildLogonPacket("alice", "AlicePass1!"));
+      awaitEmbeddedLogon(okCh, ok);
       check(okCh.isOpen() && !ok.isRevoked(), "valid OP_LOGON keeps gateway channel open");
       check("alice".equals(ok.account()) && ok.accountId() == aliceId, "valid OP_LOGON binds account and id");
       check(ok.keepAliveStarted(), "valid OP_LOGON starts keepAlive");
@@ -1805,6 +1827,7 @@ public final class PhaseASecurityRegression {
       try {
         Session sess = new Session("gw-relogon-" + target, ch, Stage.GATEWAY);
         gateway.onPacket(sess, buildLogonPacket("alice", "AlicePass1!"));
+        awaitEmbeddedLogon(ch, sess);
         check("alice".equals(sess.account()) && sess.accountId() == aliceId && ch.isOpen(),
             "initial OP_LOGON succeeds before duplicate logon check");
         gateway.onPacket(sess, buildLogonPacket(target, password));
