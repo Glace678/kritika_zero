@@ -72,7 +72,8 @@ public final class StageSameStageReentryRegression {
       verifyLoadingGateDiscardedOnReentryAndReturnVillage(ctx, handler, session, channel);
       verifyCombatAndPracticeStateIsolatedOnReentry(ctx, handler, session, channel);
       verifyVillageEntryViaD20FClearsRunIdAndGroundLoot(handler, session, channel, db);
-      System.out.println("PASS StageSameStageReentryRegression all 7 scenarios verified");
+      runDeadHpAndHitsResetScenarios(resources);
+      System.out.println("PASS StageSameStageReentryRegression all 10 scenarios verified");
     } finally {
       channel.finishAndReleaseAll();
       if (ctx != null) {
@@ -328,6 +329,159 @@ public final class StageSameStageReentryRegression {
         "0xD20F village entry must clear dungeonRunStartedAtMillis to 0L");
     require(countGroundLootRows(db, 1L, previousRunId) == 0L,
         "0xD20F village entry must purge monster_ground_loot for previousRunId");
+  }
+
+  private static void runDeadHpAndHitsResetScenarios(Path resources) throws Exception {
+    Path dbPath = resources.getParent().resolve("dead-hp-reset.db");
+    EmbeddedChannel channel = new EmbeddedChannel();
+    GameContext ctx = null;
+    Database db = null;
+    try {
+      db = new Database(dbPath.toString(), SoloBalance.VANILLA);
+      seedMinimalDb(db);
+      seedStatusSyncTables(db, resources.toString());
+      ServerConfig config = buildConfig(dbPath, resources.toString());
+      ctx = constructContext(config, db);
+      GameHandler handler = new GameHandler(ctx);
+      Session session = createSession(ctx, channel);
+      verifyDeadHpAndHitsResetOnRestart(handler, session, channel);
+      verifyDeadHpAndHitsResetOnReturnVillage(handler, session, channel);
+      verifyRejectedReturnVillagePreservesDeadHpAndHits(handler, session, channel, db);
+    } finally {
+      channel.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else if (db != null) {
+        db.close();
+      }
+    }
+  }
+
+  private static void seedStatusSyncTables(Database db, String resourceRoot) throws Exception {
+    try (Connection c = db.open(); Statement s = c.createStatement()) {
+      s.execute("DROP TABLE IF EXISTS character_equipment");
+      s.execute("CREATE TABLE character_equipment(character_id INTEGER, slot TEXT, equip_id INTEGER, instance_id INTEGER, PRIMARY KEY(character_id, slot))");
+      s.execute("DROP TABLE IF EXISTS ClassInfo");
+      s.execute("CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, Scale TEXT, BaseStatusId TEXT, ActionListId TEXT, StageDefaultActionId TEXT, VillageDefaultActionId TEXT, DefaultCustomizing_SelectedSkinColorIndex INTEGER DEFAULT 0, DefaultQuest TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS Skill(row_id INTEGER PRIMARY KEY, Id TEXT, IsCatalapisSkill TEXT, OwnerClassType TEXT, UsableClassTypeList TEXT, SkillDetailInfo_MinLevelToLearn TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS skill_level_growth_rule(skill_id TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1)");
+      s.execute("CREATE TABLE IF NOT EXISTS promotion_trial_mentor(stage_id TEXT, npc_id TEXT, trainer_id TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS equipment_slot_map(slot TEXT PRIMARY KEY, equip_tab TEXT, tab_index INTEGER, slot_index INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS DefaultStatusData(row_id INTEGER PRIMARY KEY, Key TEXT, StatusType TEXT, Range TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS class_actor_status_default(class_id TEXT, status_key TEXT, status_type TEXT, value TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY, character_id INTEGER, equipped INTEGER, item_row_id INTEGER, item_serial INTEGER, item_serial_hi INTEGER, grade INTEGER, durability INTEGER, stack_count INTEGER, enhance_level INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER, item_def_id TEXT, item_level INTEGER, grade INTEGER, attack_power INTEGER, src_file TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS weapon_display_config(equip_id INTEGER, panel_attack_power INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, EquipInfo_BaseStatusId TEXT, EquipInfo_MaxDurability TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT, value TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement(level INTEGER, required_rating REAL)");
+      s.execute("CREATE TABLE IF NOT EXISTS vip_effect_status(status_key TEXT, status_value REAL, vip_step TEXT, step_level INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS vip_level_rule(level INTEGER, min_point INTEGER, tier TEXT, sub INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS vip_scene_step_enum(tier TEXT PRIMARY KEY, wire_value INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS account_vip(account_id INTEGER, membership_expire INTEGER, vip_point INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INTEGER, status_key TEXT, value INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS p3_guild_rule(id INTEGER PRIMARY KEY, fatigue INTEGER, sp INTEGER, skill TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS p3_guild_level(level INTEGER PRIMARY KEY, threshold INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS p3_guild_xp(gid INTEGER PRIMARY KEY, xp INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS guild_rule(key TEXT PRIMARY KEY, value TEXT, source TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS game_guild(id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT, promotion TEXT, master_character_id INTEGER, capacity INTEGER, level INTEGER DEFAULT 1, exp INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0, novice INTEGER DEFAULT 0, notice_title TEXT, notice_content TEXT, notice_time TEXT, notice_writer TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS guild_member(character_id INTEGER PRIMARY KEY, guild_id INTEGER, grade TEXT, title TEXT, memo TEXT, joined_at INTEGER, contribution INTEGER DEFAULT 0, attendance_day TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS character_novice_guild(character_id INTEGER PRIMARY KEY, state TEXT, updated_at INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS fatigue_rule(id INTEGER PRIMARY KEY, base_max INTEGER, source TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS vip_fatigue_rule(vip_step TEXT, step_level INTEGER, bonus INTEGER, source TEXT, PRIMARY KEY(vip_step, step_level))");
+      s.execute("CREATE TABLE IF NOT EXISTS character_fatigue(character_id INTEGER PRIMARY KEY, business_day TEXT, base_spent INTEGER DEFAULT 0, membership_spent INTEGER DEFAULT 0)");
+      s.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion(character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER DEFAULT 0)");
+      s.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo(row_id INTEGER PRIMARY KEY, ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(tab_index INTEGER PRIMARY KEY, tab_name TEXT, base_slots INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS character_progression(character_id INTEGER PRIMARY KEY, skill_points INTEGER DEFAULT 0, updated_at TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS tutorial_progress_marker(tutorial_id TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1)");
+      s.execute("CREATE TABLE IF NOT EXISTS character_tutorial_state(character_id INTEGER, tutorial_id TEXT, PRIMARY KEY(character_id, tutorial_id))");
+      s.execute("CREATE TABLE IF NOT EXISTS ui_tutorial_notice_policy(tutorial_id TEXT PRIMARY KEY, suppress_notice INTEGER DEFAULT 0)");
+      s.execute("INSERT OR IGNORE INTO gameplay_setting VALUES('promotion.skill_tab_index','0')");
+      s.execute("INSERT OR IGNORE INTO ClassInfo VALUES(1,'WARRIOR','1','(1,1,1)','','WARRIOR_ACTION','Stand','Stand',0,'')");
+      s.execute("INSERT OR IGNORE INTO stage_combat_power_critical_requirement VALUES(10,100.0)");
+      s.execute("INSERT OR IGNORE INTO stage_combat_power_setting VALUES('percent','100'),('attack_factor','1'),('primary_step','1'),('primary_step_bonus','0'),('primary_linear','0'),('critical_BaseProbability','0'),('critical_DeltaPerValueDiff','0'),('critical_Min','0'),('critical_Max','1')");
+      s.execute("INSERT OR IGNORE INTO guild_rule VALUES('novice_leave_level','1','test'),('novice_join_level','1','test')");
+      s.execute("INSERT OR IGNORE INTO character_novice_guild VALUES(1,'LEFT',0)");
+      s.execute("INSERT OR IGNORE INTO fatigue_rule VALUES(1,100,'test')");
+      s.execute("INSERT OR IGNORE INTO vip_scene_step_enum VALUES('NONE',0),('BRONZE',0),('',0)");
+      s.execute("INSERT OR IGNORE INTO InventoryExtendLevelInfo VALUES(1,1,32,0,'GeneralInfo_CN.xml')");
+      s.execute("INSERT OR IGNORE INTO character_progression(character_id,skill_points) VALUES(1,0)");
+    }
+    org.jfzr.data.RoleProtocolMigration.apply(db, resourceRoot);
+  }
+
+  private static void verifyDeadHpAndHitsResetOnRestart(
+      GameHandler handler, Session session, EmbeddedChannel channel) {
+    // 场景 A（死亡重开恢复）：进本后模拟死亡，重开 0xD20F 先归位 -1.0 / 0，装备状态同步后回填 MaxHp。
+    dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    require(!session.villageEntry(), "场景 A 前置：需处于副本态");
+    session.combatPlayerHp(0.0);
+    session.combatHits(5);
+
+    dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, false, true));
+    require(session.combatPlayerHp() == -1.0,
+        "场景 A：0xD20F 重开后 combatPlayerHp 应重置为 -1.0，实际=" + session.combatPlayerHp());
+    require(session.combatHits() == 0,
+        "场景 A：0xD20F 重开后 combatHits 应归零，实际=" + session.combatHits());
+
+    dispatch(handler, session, channel, new Packet(0xFE97, new byte[0]));
+    Double maxHp = session.actorStatusValues().get("MaxHp");
+    require(maxHp != null && maxHp > 0.0,
+        "场景 A：装备状态同步后应发布有效 MaxHp，实际=" + maxHp);
+    require(Double.compare(session.combatPlayerHp(), maxHp) == 0,
+        "场景 A：装备状态同步后 combatPlayerHp 应回填为 MaxHp=" + maxHp + "，实际=" + session.combatPlayerHp());
+  }
+
+  private static void verifyDeadHpAndHitsResetOnReturnVillage(
+      GameHandler handler, Session session, EmbeddedChannel channel) {
+    // 场景 B（死亡回城恢复）：进本后模拟死亡，发送合法 0x943F 回城并入城同步，血量先归位 -1.0 再回填 MaxHp。
+    dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    require(!session.villageEntry() && session.dungeonRunId() != null, "场景 B 前置：需处于活跃副本态");
+    session.combatPlayerHp(0.0);
+    session.combatHits(3);
+
+    List<Integer> returnOps = dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x943F, new byte[0]));
+    require(returnOps.contains(0x2B67), "场景 B：合法回城应下发 0x2B67，实际=" + returnOps);
+    require(session.villageEntry(), "场景 B：回城成功后 villageEntry 应为 true");
+    require(session.dungeonRunId() == null, "场景 B：回城成功后 dungeonRunId 应为 null");
+    require(session.combatPlayerHp() == -1.0,
+        "场景 B：回城成功后 combatPlayerHp 应重置为 -1.0，实际=" + session.combatPlayerHp());
+    require(session.combatHits() == 0,
+        "场景 B：回城成功后 combatHits 应归零，实际=" + session.combatHits());
+
+    dispatch(handler, session, channel, new Packet(0xFE97, new byte[0]));
+    Double maxHp = session.actorStatusValues().get("MaxHp");
+    require(maxHp != null && maxHp > 0.0,
+        "场景 B：入城装备状态同步后应发布有效 MaxHp，实际=" + maxHp);
+    require(Double.compare(session.combatPlayerHp(), maxHp) == 0,
+        "场景 B：入城装备状态同步后 combatPlayerHp 应回填为 MaxHp=" + maxHp + "，实际=" + session.combatPlayerHp());
+  }
+
+  private static void verifyRejectedReturnVillagePreservesDeadHpAndHits(
+      GameHandler handler, Session session, EmbeddedChannel channel, Database db) throws Exception {
+    // 场景 C（被拒回城不白嫖复活）：未完成教程关时死亡尝试 0x943F 回城，回城被拒且血量与连击保持不变。
+    dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    require(!session.villageEntry(), "场景 C 前置：需处于副本态");
+    try (Connection c = db.open(); Statement s = c.createStatement()) {
+      s.execute("UPDATE character_progress SET tutorial_done=0, tutorial_stage='" + STAGE + "' WHERE character_id=1");
+    }
+    try {
+      session.combatPlayerHp(0.0);
+      session.combatHits(4);
+      List<Integer> ops = dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x943F, new byte[0]));
+      require(!ops.contains(0x2B67), "场景 C：被教程门禁拒绝时不应下发 0x2B67，实际=" + ops);
+      require(ops.contains(3695), "场景 C：被教程门禁拒绝时应下发拒绝提示帧 3695，实际=" + ops);
+      require(!session.villageEntry(), "场景 C：被拒回城后应仍处于非城镇态");
+      require(session.combatPlayerHp() == 0.0,
+          "场景 C：被拒回城后 combatPlayerHp 应保持 0.0，实际=" + session.combatPlayerHp());
+      require(session.combatHits() == 4,
+          "场景 C：被拒回城后 combatHits 应保持 4，实际=" + session.combatHits());
+    } finally {
+      try (Connection c = db.open(); Statement s = c.createStatement()) {
+        s.execute("UPDATE character_progress SET tutorial_done=1, tutorial_stage=NULL WHERE character_id=1");
+      }
+    }
   }
 
   @SuppressWarnings("unchecked")
