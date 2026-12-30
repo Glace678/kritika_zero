@@ -82,7 +82,8 @@ public final class StageSameStageReentryRegression {
       verifyReturnVillageFullCleanupAndTutorialGateIsolation(ctx, handler, session, channel, db);
       verifyConsecutiveRestartIsolationAndFirstSectorCombat(ctx, handler, session, channel);
       verifyDuplicateStageLoadedIdempotencyAndLoadRequestGate(ctx, handler, session, channel);
-      System.out.println("PASS StageSameStageReentryRegression all 14 scenarios verified");
+      verifyLoadingPeriodDuplicateD20FBlocked(handler, session, channel, db);
+      System.out.println("PASS StageSameStageReentryRegression all 15 scenarios verified");
     } finally {
       channel.finishAndReleaseAll();
       if (ctx != null) {
@@ -101,6 +102,7 @@ public final class StageSameStageReentryRegression {
     session.villageEntry(true);
     session.currentStage(VILLAGE);
     dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    completeStageLoad(handler, session, channel);
     String lowRunId = session.dungeonRunId();
     require(lowRunId != null && !lowRunId.isBlank(), "initial dungeonRunId missing");
     require(session.dungeonDifficulty() == DIFF_NORMAL, "initial difficulty should be NORMAL");
@@ -123,6 +125,7 @@ public final class StageSameStageReentryRegression {
 
     // Scenario 1: In-dungeon same-stage high-difficulty 0xD20F (firstEntry=false, restart=false).
     dispatch(handler, session, channel, startStage(STAGE, DIFF_CHALLENGE, false, false));
+    completeStageLoad(handler, session, channel);
 
     require(session.stageRoom() != oldRoom, "high-diff re-entry must rebuild StageRoom");
     StageCombatState combat = session.stageRoom().combat();
@@ -175,6 +178,7 @@ public final class StageSameStageReentryRegression {
     int diffBefore = session.dungeonDifficulty();
 
     dispatch(handler, session, channel, startStage(STAGE, diffBefore, false, false));
+    completeStageLoad(handler, session, channel);
 
     require(session.stageRoom() != oldRoom, "same-difficulty re-entry must rebuild StageRoom");
     StageCombatState combat = session.stageRoom().combat();
@@ -205,6 +209,7 @@ public final class StageSameStageReentryRegression {
     session.clearedSectors().add(STAGE + "/" + START_SECTOR);
     String runBeforeRestart = session.dungeonRunId();
     dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, false, true));
+    completeStageLoad(handler, session, channel);
     require(session.stageRoom() != roomBeforeRestart, "restart=true must rebuild StageRoom");
     StageCombatState combatAfterRestart = session.stageRoom().combat();
     require(session.clearedSectors().isEmpty(), "restart=true must clear clearedSectors");
@@ -221,6 +226,7 @@ public final class StageSameStageReentryRegression {
     StageRoom villageRoom = session.stageRoom();
     long genVillageBefore = villageRoom.combat().sectorEntryGeneration();
     dispatch(handler, session, channel, startStage(VILLAGE, DIFF_NORMAL, false, false));
+    completeStageLoad(handler, session, channel);
     require(session.villageEntry(), "village entry must keep villageEntry=true");
     require(session.dungeonRunId() == null, "village re-entry must not assign dungeonRunId");
     require(session.stageRoom() == villageRoom, "same-village re-entry must not rebuild StageRoom");
@@ -229,6 +235,7 @@ public final class StageSameStageReentryRegression {
 
     // Scenario 4c: Village -> Dungeon firstEntry=true positive path.
     dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    completeStageLoad(handler, session, channel);
     require(session.stageRoom() != villageRoom, "village->dungeon must rebuild StageRoom");
     require(!session.villageEntry(), "village->dungeon must set villageEntry=false");
     require(STAGE.equals(session.currentStage()), "village->dungeon must set currentStage");
@@ -279,17 +286,20 @@ public final class StageSameStageReentryRegression {
       throws Exception {
     // Enter dungeon freshly first.
     dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    completeStageLoad(handler, session, channel);
     StageRoom oldRoom = session.stageRoom();
     SkillBlessings oldBlessings = populateDirtyRoomState(oldRoom, session);
 
     // Scenario 6a: Same-stage restart must isolate combat and practice state.
     dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, false, true));
+    completeStageLoad(handler, session, channel);
     assertCleanRoomState(session, oldRoom, oldBlessings, "restart=true");
 
     // Scenario 6b: Difficulty switch must also isolate combat and practice state and allow 0x59CB wave spawn.
     StageRoom roomBeforeDiff = session.stageRoom();
     SkillBlessings blessingsBeforeDiff = populateDirtyRoomState(roomBeforeDiff, session);
     dispatch(handler, session, channel, startStage(STAGE, DIFF_CHALLENGE, false, false));
+    completeStageLoad(handler, session, channel);
     assertCleanRoomState(session, roomBeforeDiff, blessingsBeforeDiff, "difficulty switch");
 
     StageCombatState freshCombat = session.stageRoom().combat();
@@ -335,6 +345,7 @@ public final class StageSameStageReentryRegression {
     require(countGroundLootRows(db, 1L, previousRunId) == 1L, "precondition: 1 ground loot row seeded");
 
     dispatch(handler, session, channel, startStage(VILLAGE, DIFF_NORMAL, false, false));
+    completeStageLoad(handler, session, channel);
 
     require(session.villageEntry(), "0xD20F village entry must set villageEntry=true");
     require(session.dungeonRunId() == null, "0xD20F village entry must clear dungeonRunId to null");
@@ -428,6 +439,7 @@ public final class StageSameStageReentryRegression {
       GameHandler handler, Session session, EmbeddedChannel channel) {
     // 场景 A（死亡重开恢复）：进本后模拟死亡，重开 0xD20F 先归位 -1.0 / 0，装备状态同步后回填 MaxHp。
     dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    completeStageLoad(handler, session, channel);
     require(!session.villageEntry(), "场景 A 前置：需处于副本态");
     session.combatPlayerHp(0.0);
     session.combatHits(5);
@@ -475,7 +487,29 @@ public final class StageSameStageReentryRegression {
       GameHandler handler, Session session, EmbeddedChannel channel, Database db) throws Exception {
     // 场景 C（被拒回城不白嫖复活）：未完成教程关时死亡尝试 0x943F 回城，回城被拒且血量与连击保持不变。
     dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    completeStageLoad(handler, session, channel);
     require(!session.villageEntry(), "场景 C 前置：需处于副本态");
+    try (Connection c = db.open(); Statement s = c.createStatement()) {
+      s.execute("UPDATE character_progress SET tutorial_done=0, tutorial_stage='" + STAGE + "' WHERE character_id=1");
+    }
+    try {
+      session.combatPlayerHp(0.0);
+      session.combatHits(4);
+      List<Integer> ops = dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x943F, new byte[0]));
+      require(!ops.contains(0x2B67), "场景 C：被教程门禁拒绝时不应下发 0x2B67，实际=" + ops);
+      require(ops.contains(3695), "场景 C：被教程门禁拒绝时应下发拒绝提示帧 3695，实际=" + ops);
+      require(!session.villageEntry(), "场景 C：被拒回城后应仍处于非城镇态");
+      require(session.combatPlayerHp() == 0.0,
+          "场景 C：被拒回城后 combatPlayerHp 应保持 0.0，实际=" + session.combatPlayerHp());
+      require(session.combatHits() == 4,
+          "场景 C：被拒回城后 combatHits 应保持 4，实际=" + session.combatHits());
+    } finally {
+      try (Connection c = db.open(); Statement s = c.createStatement()) {
+        s.execute("UPDATE character_progress SET tutorial_done=1, tutorial_stage=NULL WHERE character_id=1");
+      }
+    }
+  }
+
   private static void verifyDeathHpResetAndTownSelfHealBoundaries(
       GameContext ctx, GameHandler handler, Session session, EmbeddedChannel channel, Database db)
       throws Exception {
@@ -483,6 +517,7 @@ public final class StageSameStageReentryRegression {
 
     // Enter dungeon first and simulate player death (combatPlayerHp == 0.0, combatHits > 0).
     dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    completeStageLoad(handler, session, channel);
     require(!session.villageEntry(), "precondition: must be in dungeon");
     session.combatPlayerHp(0.0);
     session.combatHits(17);
@@ -499,6 +534,7 @@ public final class StageSameStageReentryRegression {
 
     // Scenario 8b: Death restart (0xD20F restart=true) resets HP to -1.0 & hits to 0, then publish refills MaxHp.
     dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, false, true));
+    completeStageLoad(handler, session, channel);
     require(session.combatPlayerHp() == -1.0,
         "death restart must reset combatPlayerHp to -1.0, got " + session.combatPlayerHp());
     require(session.combatHits() == 0,
@@ -515,16 +551,6 @@ public final class StageSameStageReentryRegression {
       s.execute("UPDATE character_progress SET tutorial_done=0, tutorial_stage='" + STAGE + "' WHERE character_id=1");
     }
     try {
-      session.combatPlayerHp(0.0);
-      session.combatHits(4);
-      List<Integer> ops = dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x943F, new byte[0]));
-      require(!ops.contains(0x2B67), "场景 C：被教程门禁拒绝时不应下发 0x2B67，实际=" + ops);
-      require(ops.contains(3695), "场景 C：被教程门禁拒绝时应下发拒绝提示帧 3695，实际=" + ops);
-      require(!session.villageEntry(), "场景 C：被拒回城后应仍处于非城镇态");
-      require(session.combatPlayerHp() == 0.0,
-          "场景 C：被拒回城后 combatPlayerHp 应保持 0.0，实际=" + session.combatPlayerHp());
-      require(session.combatHits() == 4,
-          "场景 C：被拒回城后 combatHits 应保持 4，实际=" + session.combatHits());
       List<Integer> rejectedOps =
           dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x943F, new byte[0]));
       require(rejectedOps.contains(3695), "rejected ReturnVillage must emit notice 3695: " + rejectedOps);
@@ -653,6 +679,7 @@ public final class StageSameStageReentryRegression {
     session.monsterDeathOpenedDoor(true);
     session.pendingSpawnBodies(List.of(new byte[] {9, 9}));
 
+    StageLifecycleRouter.clearEntryInProgress(session);
     dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, false, true));
     String run2 = session.dungeonRunId();
     StageRoom room2 = session.stageRoom();
@@ -665,6 +692,7 @@ public final class StageSameStageReentryRegression {
     channel.eventLoop().execute(() ->
         room2.transfers().deferEntryTail(session, 500L, () -> room2TimerFired.set(true)));
     channel.runPendingTasks();
+    StageLifecycleRouter.clearEntryInProgress(session);
     dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, false, true));
     String run3 = session.dungeonRunId();
     StageRoom room3 = session.stageRoom();
@@ -792,6 +820,59 @@ public final class StageSameStageReentryRegression {
       }
     }
     return count;
+  }
+
+  private static void verifyLoadingPeriodDuplicateD20FBlocked(
+      GameHandler handler, Session session, EmbeddedChannel channel, Database db) throws Exception {
+    // Scenario 8: Duplicate 0xD20F (normal entry and restart=true) before 0xFE97/0x9033 must be rejected with 1293.
+    session.villageEntry(true);
+    session.currentStage(VILLAGE);
+    long entriesBefore = countDungeonEntries(db, 1L, STAGE, "NORMAL");
+    long fatigueBefore = readFatigueSpent(db, 1L);
+
+    List<Integer> firstOps =
+        dispatchAndCollectOpcodes(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    require(!firstOps.contains(1293), "first 0xD20F must not be rejected: " + firstOps);
+    StageRoom firstRoom = session.stageRoom();
+    String firstRunId = session.dungeonRunId();
+    require(firstRunId != null && !firstRunId.isBlank(), "first 0xD20F must assign dungeonRunId");
+
+    List<Integer> dupOps =
+        dispatchAndCollectOpcodes(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    require(dupOps.contains(1293), "duplicate normal 0xD20F during load must emit 1293: " + dupOps);
+    require(session.stageRoom() == firstRoom, "duplicate normal 0xD20F must not overwrite StageRoom");
+    require(firstRunId.equals(session.dungeonRunId()), "duplicate normal 0xD20F must not overwrite dungeonRunId");
+    require(countDungeonEntries(db, 1L, STAGE, "NORMAL") == entriesBefore + 1,
+        "duplicate normal 0xD20F must only record 1 entry");
+    require(readFatigueSpent(db, 1L) == fatigueBefore + 1,
+        "duplicate normal 0xD20F must only deduct 1 fatigue");
+
+    // Complete load, then fire restart=true twice before load completes.
+    completeStageLoad(handler, session, channel);
+    List<Integer> restart1Ops =
+        dispatchAndCollectOpcodes(handler, session, channel, startStage(STAGE, DIFF_NORMAL, false, true));
+    require(!restart1Ops.contains(1293), "first restart=true after load must succeed: " + restart1Ops);
+    StageRoom restartRoom = session.stageRoom();
+    String restartRunId = session.dungeonRunId();
+    require(restartRoom != firstRoom && !firstRunId.equals(restartRunId),
+        "first restart=true must create new room and runId");
+
+    List<Integer> restart2Ops =
+        dispatchAndCollectOpcodes(handler, session, channel, startStage(STAGE, DIFF_NORMAL, false, true));
+    require(restart2Ops.contains(1293), "duplicate restart=true during load must emit 1293: " + restart2Ops);
+    require(session.stageRoom() == restartRoom, "duplicate restart=true must not overwrite StageRoom");
+    require(restartRunId.equals(session.dungeonRunId()), "duplicate restart=true must not overwrite dungeonRunId");
+    require(countDungeonEntries(db, 1L, STAGE, "NORMAL") == entriesBefore + 2,
+        "duplicate restart=true must only record 1 additional entry");
+    require(readFatigueSpent(db, 1L) == fatigueBefore + 2,
+        "duplicate restart=true must only deduct 1 additional fatigue");
+    completeStageLoad(handler, session, channel);
+  }
+
+  private static void completeStageLoad(
+      GameHandler handler, Session session, EmbeddedChannel channel) {
+    dispatch(handler, session, channel, new Packet(0xFE97, new byte[0]));
+    dispatch(handler, session, channel, new Packet(0x9033, new byte[0]));
   }
 
   @SuppressWarnings("unchecked")
@@ -1069,6 +1150,9 @@ public final class StageSameStageReentryRegression {
     s.execute("CREATE TABLE IF NOT EXISTS vip_level_rule(level INTEGER, min_point INTEGER, tier TEXT, sub INTEGER)");
     s.execute("CREATE TABLE IF NOT EXISTS account_vip(account_id INTEGER PRIMARY KEY, membership_expire TEXT, vip_point INTEGER)");
     s.execute("CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INTEGER, status_key TEXT, value REAL)");
+    s.execute("CREATE TABLE IF NOT EXISTS fatigue_rule(id INTEGER PRIMARY KEY, base_max INTEGER NOT NULL)");
+    s.execute("INSERT OR IGNORE INTO fatigue_rule(id, base_max) VALUES(1, 70)");
+    s.execute("CREATE TABLE IF NOT EXISTS character_fatigue(character_id INTEGER PRIMARY KEY, business_day TEXT NOT NULL, base_spent INTEGER NOT NULL DEFAULT 0, membership_spent INTEGER NOT NULL DEFAULT 0)");
   }
 
   private static void seedDataRows(Statement s) throws Exception {
@@ -1132,6 +1216,16 @@ public final class StageSameStageReentryRegression {
             "SELECT count(*) FROM monster_ground_loot WHERE character_id=? AND run_id=?")) {
       ps.setLong(1, charId);
       ps.setString(2, runId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static long readFatigueSpent(Database db, long charId) throws Exception {
+    try (Connection c = db.open();
+        var ps = c.prepareStatement("SELECT base_spent FROM character_fatigue WHERE character_id=?")) {
+      ps.setLong(1, charId);
       try (var rs = ps.executeQuery()) {
         return rs.next() ? rs.getLong(1) : 0L;
       }
