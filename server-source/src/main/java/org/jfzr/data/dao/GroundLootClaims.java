@@ -76,8 +76,16 @@ final class GroundLootClaims {
       }
       grantGold(connection, owner, afterGold);
     } else {
+      var groundItem = ground.item();
       try {
-        entries = RewardInventory.give(connection, owner, ground.item().id(), ground.item().count());
+        entries = RewardInventory.give(
+            connection,
+            owner,
+            groundItem.id(),
+            groundItem.count(),
+            groundItem.grade(),
+            groundItem.enhanceLevel(),
+            groundItem.status().isEmpty());
       } catch (RewardInventory.Full full) {
         return new MonsterLootDao.Claim(3, false, ground, List.of(), gold, gold);
       }
@@ -145,12 +153,18 @@ final class GroundLootClaims {
 
   private static void applyGroundItemMetadata(Connection db, long owner, MonsterLootDao.Ground ground,
       List<FeatureDb.InventoryChange> entries) throws SQLException {
+    var created = entries.stream()
+        .filter(change -> change.item().count() == change.added())
+        .toList();
+    if (created.isEmpty()) {
+      return;
+    }
     var item = ground.item();
-    if (!item.grade().isBlank()) {
-      applyGrade(db, owner, item, entries);
+    if (item.grade() != null && !item.grade().isBlank()) {
+      applyGrade(db, owner, item, created);
     }
     if (!item.status().isEmpty()) {
-      applyStatus(db, item.status(), entries);
+      applyStatus(db, item.status(), created);
     }
   }
 

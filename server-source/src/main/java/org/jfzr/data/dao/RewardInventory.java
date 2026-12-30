@@ -26,8 +26,22 @@ public final class RewardInventory {
 
   public static List<FeatureDb.InventoryChange> give(
       Connection connection, long owner, String item, int quantity) throws Exception {
+    return give(connection, owner, item, quantity, null, 0, true);
+  }
+
+  public static List<FeatureDb.InventoryChange> give(
+      Connection connection,
+      long owner,
+      String item,
+      int quantity,
+      String grade,
+      int enhanceLevel,
+      boolean allowMerge) throws Exception {
     if (quantity <= 0) {
       throw new IllegalArgumentException("Nonpositive item reward");
+    }
+    if (enhanceLevel < 0) {
+      throw new IllegalArgumentException("Negative enhance level");
     }
     var reward = readRewardDefinition(connection, item);
     if (reward.maxPossession() > 0
@@ -35,10 +49,14 @@ public final class RewardInventory {
       throw new Full();
     }
     int capacity = InventoryCapacityDao.capacity(connection, owner, reward.tab());
+    var target = new RewardStackTarget(
+        normalizeGrade(grade, reward.grade()), enhanceLevel, allowMerge);
     var changes = new ArrayList<FeatureDb.InventoryChange>();
-    int remaining = fillRewardStacks(connection, owner, item, quantity, reward, capacity, changes);
+    int remaining = target.allowMerge()
+        ? fillRewardStacks(connection, owner, item, quantity, reward, target, capacity, changes)
+        : quantity;
     if (remaining > 0) {
-      allocateRewardStacks(connection, owner, item, remaining, reward, capacity, changes);
+      allocateRewardStacks(connection, owner, item, remaining, reward, target, capacity, changes);
     }
     return changes;
   }
@@ -220,6 +238,11 @@ public final class RewardInventory {
   private record RewardDefinition(
       long rowId, int tab, int maxStack, int maxPossession, String grade, double durability) {}
 
+  private record RewardStackTarget(String grade, int enhanceLevel, boolean allowMerge) {}
+
+  private record StackCandidate(
+      FeatureDb.InvRow row, String grade, int enhanceLevel, boolean hasInstanceStatus) {}
+
   private static RewardDefinition readRewardDefinition(Connection connection, String giveKey)
       throws Exception {
     long identifier;
@@ -250,15 +273,47 @@ public final class RewardInventory {
     return new RewardDefinition(identifier, number, currentNumber, localNumber, text, amount);
   }
 
+  private static List<StackCandidate> stackCandidates(
+      Connection connection, long owner, String item, String expiryPredicate) throws Exception {
+    boolean hasEnhanceLevel = TradeModels.columnExists(
+        connection, "character_inventory", "enhance_level");
+    boolean hasStatusTable = tableExists(connection, "equipment_instance_status");
+    String enhanceExpr = hasEnhanceLevel ? "COALESCE(ci.enhance_level,0)" : "0";
+    String statusExpr = hasStatusTable
+        ? "EXISTS(SELECT 1 FROM equipment_instance_status eis WHERE eis.instance_id=ci.id)"
+        : "0";
+    String sql = "SELECT ci.id,ci.slot_index,ci.tab,ci.item_row_id,ci.item_id,ci.stack_count,"
+        + "ci.equipped,ci.option_choice,ci.grade," + enhanceExpr + "," + statusExpr
+        + " FROM character_inventory ci WHERE ci.character_id=? AND ci.item_id=? AND "
+        + expiryPredicate
+        + " ORDER BY ci.tab,ci.slot_index,ci.id";
+    var entries = new ArrayList<StackCandidate>();
+    try (PreparedStatement find = connection.prepareStatement(sql)) {
+      find.setLong(1, owner);
+      find.setString(2, item);
+      try (ResultSet rs = find.executeQuery()) {
+        while (rs.next()) {
+          var row = new FeatureDb.InvRow(
+              rs.getLong(1), rs.getInt(2), rs.getInt(3), rs.getLong(4),
+              rs.getString(5), rs.getInt(6), rs.getInt(7) != 0, rs.getString(8));
+          entries.add(new StackCandidate(row, rs.getString(9), rs.getInt(10), rs.getInt(11) != 0));
+        }
+      }
+    }
+    return entries;
+  }
+
   private static int fillRewardStacks(Connection connection, long owner, String item, int remaining,
-      RewardDefinition reward, int capacity, List<FeatureDb.InventoryChange> changes) throws Exception {
-    for (var row : rows(connection, owner, item, expiryFilter(connection, false))) {
+      RewardDefinition reward, RewardStackTarget target, int capacity,
+      List<FeatureDb.InventoryChange> changes) throws Exception {
+    for (var candidate : stackCandidates(connection, owner, item, expiryFilter(connection, false))) {
       if (remaining == 0) {
         break;
       }
-      if (!canTopUp(row, reward, capacity)) {
+      if (!canTopUp(candidate, reward, target, capacity)) {
         continue;
       }
+      var row = candidate.row();
       int added = Math.min(remaining, reward.maxStack() - row.count());
       try (var update = connection.prepareStatement("UPDATE character_inventory SET stack_count=stack_count+? WHERE id=?")) {
         update.setInt(1, added);
@@ -275,9 +330,26 @@ public final class RewardInventory {
     return remaining;
   }
 
-  private static boolean canTopUp(FeatureDb.InvRow row, RewardDefinition reward, int capacity) {
-    return !row.equipped() && row.tab() == reward.tab() && row.slot() >= 0 && row.slot() < capacity
-        && row.count() < reward.maxStack() && (row.optionChoice() == null || row.optionChoice().isBlank());
+  private static boolean canTopUp(
+      StackCandidate candidate, RewardDefinition reward, RewardStackTarget target, int capacity) {
+    var row = candidate.row();
+    return !row.equipped()
+        && row.tab() == reward.tab()
+        && row.slot() >= 0
+        && row.slot() < capacity
+        && row.count() > 0
+        && row.count() < reward.maxStack()
+        && (row.optionChoice() == null || row.optionChoice().isBlank())
+        && !candidate.hasInstanceStatus()
+        && candidate.enhanceLevel() == target.enhanceLevel()
+        && normalizeGrade(candidate.grade(), reward.grade()).equals(target.grade());
+  }
+
+  private static String normalizeGrade(String grade, String defaultGrade) {
+    if (grade != null && !grade.isBlank()) {
+      return grade.trim();
+    }
+    return defaultGrade == null ? "" : defaultGrade.trim();
   }
 
   private static HashSet<Integer> occupiedSlots(Connection connection, long owner, int tab) throws Exception {
@@ -301,12 +373,22 @@ public final class RewardInventory {
       VALUES(?,?,?,?,0,?,?,?,?,?,0,?)
       """;
 
+  private static final String INSERT_STACK_WITH_ENHANCE = """
+      INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,
+                                     item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level)
+      VALUES(?,?,?,?,0,?,?,?,?,?,0,?,?)
+      """;
+
   private static void allocateRewardStacks(Connection connection, long owner, String item, int remaining,
-      RewardDefinition reward, int capacity, List<FeatureDb.InventoryChange> changes) throws Exception {
+      RewardDefinition reward, RewardStackTarget target, int capacity,
+      List<FeatureDb.InventoryChange> changes) throws Exception {
     var occupied = occupiedSlots(connection, owner, reward.tab());
     InventorySerialAllocator.ensureSchema(connection);
+    boolean hasEnhanceLevel = TradeModels.columnExists(
+        connection, "character_inventory", "enhance_level");
+    String insertSql = hasEnhanceLevel ? INSERT_STACK_WITH_ENHANCE : INSERT_STACK;
     int slot = 0;
-    try (var insert = connection.prepareStatement(INSERT_STACK); var ids = connection.createStatement()) {
+    try (var insert = connection.prepareStatement(insertSql); var ids = connection.createStatement()) {
       while (remaining > 0) {
         while (slot < capacity && occupied.contains(slot)) {
           slot++;
@@ -316,7 +398,8 @@ public final class RewardInventory {
         }
         int stack = Math.min(remaining, reward.maxStack());
         long serial = InventorySerialAllocator.nextLowSerial(connection);
-        var row = insertStack(insert, ids, owner, serial, item, reward, slot, stack);
+        var row = insertStack(
+            insert, ids, owner, serial, item, reward, target, hasEnhanceLevel, slot, stack);
         changes.add(new FeatureDb.InventoryChange(row, stack));
         remaining -= stack;
         slot++; // These inserts always take the first free slot; no earlier one can reopen here.
@@ -325,17 +408,22 @@ public final class RewardInventory {
   }
 
   private static FeatureDb.InvRow insertStack(PreparedStatement insert, Statement ids, long owner,
-      long serial, String item, RewardDefinition reward, int slot, int stack) throws Exception {
+      long serial, String item, RewardDefinition reward, RewardStackTarget target,
+      boolean hasEnhanceLevel, int slot, int stack) throws Exception {
+    String persistedGrade = target.grade().isEmpty() ? reward.grade() : target.grade();
     insert.setLong(1, owner);
     insert.setInt(2, SlotKey.of(slot));
     insert.setInt(3, slot);
     insert.setLong(4, serial);
     insert.setString(5, item);
     insert.setLong(6, reward.rowId());
-    insert.setString(7, reward.grade());
+    insert.setString(7, persistedGrade);
     insert.setDouble(8, reward.durability());
     insert.setInt(9, stack);
     insert.setInt(10, reward.tab());
+    if (hasEnhanceLevel) {
+      insert.setInt(11, target.enhanceLevel());
+    }
     if (insert.executeUpdate() != 1) {
       throw new java.sql.SQLException("Reward stack insert was not persisted");
     }
