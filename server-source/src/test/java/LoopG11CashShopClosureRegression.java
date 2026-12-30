@@ -1431,21 +1431,33 @@ public final class LoopG11CashShopClosureRegression {
     Session alice = makeSession(101, 1L, "Alice");
     Session bob = makeSession(102, 2L, "Bob");
     exec(db, "UPDATE account SET cash_point=10000 WHERE id=1");
-    exec(db, "INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,"
-        + "cash_point_after,result) VALUES"
-        + "(1,101,'CN_Avatar_01',900,10000,'OK'),"
-        + "(1,101,'CN_Consumable_01',600,10000,'OK')");
-    exec(db, "INSERT INTO character_cash_storage(id,character_id,item_row_id,product_id,status,tab,stack_count)"
-        + " VALUES"
-        + "(501,101,1,'CN_Avatar_01','STORED','PURCHASE',1),"
-        + "(502,101,1,'CN_Avatar_01','CLAIMED','PURCHASE',1),"
-        + "(503,101,1,'CN_Consumable_01','STORED','PURCHASE',5)");
+    exec(db, "ALTER TABLE cash_purchase_log ADD COLUMN cash_cost INTEGER NOT NULL DEFAULT 0");
+    exec(db, "ALTER TABLE cash_purchase_log ADD COLUMN bound_cost INTEGER NOT NULL DEFAULT 0");
+    exec(db, "ALTER TABLE character_cash_storage ADD COLUMN purchase_log_id INTEGER NOT NULL DEFAULT 0");
+    exec(db, "INSERT INTO cash_purchase_log(id,account_id,character_id,product_id,price_point,"
+        + "cash_cost,bound_cost,cash_point_after,result) VALUES"
+        + "(7001,1,101,'CN_Avatar_01',900,900,0,10000,'OK'),"
+        + "(7002,1,101,'CN_Consumable_01',600,600,0,10000,'OK')");
+    exec(db, "INSERT INTO character_cash_storage(id,character_id,item_row_id,product_id,status,tab,"
+        + "stack_count,purchase_log_id) VALUES"
+        + "(501,101,1,'CN_Avatar_01','STORED','PURCHASE',1,7001),"
+        + "(502,101,1,'CN_Avatar_01','CLAIMED','PURCHASE',1,7001),"
+        + "(503,101,1,'CN_Consumable_01','STORED','PURCHASE',5,7002),"
+        + "(504,101,1,'CN_Avatar_01','STORED','PURCHASE',1,0)");
 
     // 1. Cross-owner cancel rejected
     Map<String, Object> crossOwner =
         dispatch(db, bob, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
             new PacketWriter().u64(501L).toByteArray());
     check(((Number) crossOwner.get("Result")).intValue() != 0, "0x5706 rejects cross-owner cancel");
+
+    // 1b. Unlinked legacy storage row (purchase_log_id=0) rejected fail-closed
+    Map<String, Object> unlinked =
+        dispatch(db, alice, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+            new PacketWriter().u64(504L).toByteArray());
+    check(((Number) unlinked.get("Result")).intValue() != 0, "0x5706 rejects unlinked storage row");
+    check("STORED".equals(queryString(db, "SELECT status FROM character_cash_storage WHERE id=504")),
+        "0x5706 leaves unlinked storage row STORED");
 
     // 2. Refundable + STORED cancel succeeds atomically
     long soldBefore = queryLong(db, "SELECT sold_count FROM cash_product WHERE product_id='CN_Avatar_01'");

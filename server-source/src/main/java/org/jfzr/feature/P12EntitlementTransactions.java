@@ -1906,7 +1906,9 @@ final class P12EntitlementTransactions {
               + "rebate_points INTEGER NOT NULL,"
               + "status TEXT NOT NULL DEFAULT 'PENDING',"
               + "created_at INTEGER NOT NULL,"
-              + "claimed_at INTEGER NOT NULL DEFAULT 0)");
+              + "claimed_at INTEGER NOT NULL DEFAULT 0,"
+              + "cancelled_at INTEGER NOT NULL DEFAULT 0)");
+      ensurePointLedgerCancelledAtColumn(connection);
       st.execute(
           "CREATE INDEX IF NOT EXISTS idx_p12_point_ledger_acct_status"
               + " ON p12_cashshop_point_ledger(account_id, status, created_at DESC, ledger_id DESC)");
@@ -1979,6 +1981,66 @@ final class P12EntitlementTransactions {
       stmt.setLong(6, rebatePoints);
       stmt.setLong(7, now);
       stmt.executeUpdate();
+    }
+  }
+
+  private static void ensurePointLedgerCancelledAtColumn(Connection connection)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_cashshop_point_ledger")
+        || hasTableColumn(connection, "p12_cashshop_point_ledger", "cancelled_at")) {
+      return;
+    }
+    try (Statement st = connection.createStatement()) {
+      st.executeUpdate(
+          "ALTER TABLE p12_cashshop_point_ledger ADD COLUMN cancelled_at INTEGER NOT NULL DEFAULT 0");
+    } catch (SQLException ex) {
+      String msg = ex.getMessage();
+      if (msg == null || !msg.toLowerCase(Locale.ROOT).contains("duplicate column")) {
+        throw ex;
+      }
+    }
+  }
+
+  static void cancelRebateForPurchaseInTx(
+      Connection connection, long purchaseLogId, long accountId, long now) throws SQLException {
+    if (purchaseLogId <= 0L || !TradeModels.tableExists(connection, "p12_cashshop_point_ledger")) {
+      return;
+    }
+    List<Long> pendingIds = new ArrayList<>();
+    String query =
+        "SELECT ledger_id, status FROM p12_cashshop_point_ledger WHERE purchase_log_id = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(query)) {
+      stmt.setLong(1, purchaseLogId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        while (rows.next()) {
+          String status = rows.getString(2);
+          if ("CLAIMED".equalsIgnoreCase(status)) {
+            throw new BusinessRejectionException("Rebate already claimed for purchase");
+          }
+          if ("PENDING".equalsIgnoreCase(status)) {
+            pendingIds.add(rows.getLong(1));
+          } else if (!"CANCELLED".equalsIgnoreCase(status)) {
+            throw new BusinessRejectionException("Unexpected rebate status for purchase");
+          }
+        }
+      }
+    }
+    if (pendingIds.isEmpty()) {
+      return;
+    }
+    ensurePointLedgerCancelledAtColumn(connection);
+    String updateSql =
+        "UPDATE p12_cashshop_point_ledger SET status = 'CANCELLED', cancelled_at = ?"
+            + " WHERE ledger_id = ? AND account_id = ? AND status = 'PENDING'";
+    try (PreparedStatement stmt = connection.prepareStatement(updateSql)) {
+      for (long ledgerId : pendingIds) {
+        stmt.setLong(1, now);
+        stmt.setLong(2, ledgerId);
+        stmt.setLong(3, accountId);
+        if (stmt.executeUpdate() != 1) {
+          throw new BusinessRejectionException("Rebate status changed concurrently");
+        }
+      }
     }
   }
 
@@ -2056,7 +2118,7 @@ final class P12EntitlementTransactions {
             + " COALESCE(SUM(CASE WHEN status = 'PENDING' THEN rebate_points ELSE 0 END), 0),"
             + " COALESCE(SUM(CASE WHEN status = 'CLAIMED' THEN rebate_points ELSE 0 END), 0),"
             + " COALESCE(MAX(created_at), 0)"
-            + " FROM p12_cashshop_point_ledger WHERE account_id = ?";
+            + " FROM p12_cashshop_point_ledger WHERE account_id = ? AND status IN ('PENDING', 'CLAIMED')";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
       try (ResultSet rows = stmt.executeQuery()) {
@@ -2083,7 +2145,8 @@ final class P12EntitlementTransactions {
     String sql =
         "SELECT ledger_id, purchase_log_id, oid_product, spent_points, rebate_points,"
             + " status, created_at, claimed_at FROM p12_cashshop_point_ledger"
-            + " WHERE account_id = ? ORDER BY created_at DESC, ledger_id DESC LIMIT ?";
+            + " WHERE account_id = ? AND status IN ('PENDING', 'CLAIMED')"
+            + " ORDER BY created_at DESC, ledger_id DESC LIMIT ?";
     List<PointRefundRow> rowsOut = new ArrayList<>();
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
@@ -2176,7 +2239,7 @@ final class P12EntitlementTransactions {
     }
     String sql =
         "SELECT ledger_id, oid_product, spent_points, rebate_points, status, created_at, claimed_at"
-            + " FROM p12_cashshop_point_ledger WHERE account_id = ?"
+            + " FROM p12_cashshop_point_ledger WHERE account_id = ? AND status IN ('PENDING', 'CLAIMED')"
             + " ORDER BY created_at DESC, ledger_id DESC LIMIT ?";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
