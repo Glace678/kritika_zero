@@ -132,7 +132,7 @@ public final class CharacterDao {
       int[] parts,
       int[] colors)
       throws java.sql.SQLException {
-    if (slot < 0 || slot >= MAX_ROLE_PER_ACCOUNT) {
+    if (slot < 0 || slot >= MAX_ROLE_PER_ACCOUNT || !isValidDaoName(name)) {
       return null;
     }
 
@@ -144,7 +144,7 @@ public final class CharacterDao {
         "INSERT INTO game_character(account_id,slot_index,name,class_id,level,exp,gold,dia,created_at,updated_at,"
             + columns
             + ") SELECT ?,?,?,?,?,0,0,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? "
-            + "WHERE NOT EXISTS(SELECT 1 FROM game_character WHERE (account_id=? AND slot_index=?) OR (name=? AND delete_at IS NULL)) "
+            + "WHERE NOT EXISTS(SELECT 1 FROM game_character WHERE (account_id=? AND slot_index=?) OR (lower(name)=lower(?) AND delete_at IS NULL)) "
             + "RETURNING id,account_id,slot_index,name,class_id,level,exp,gold,dia,"
             + columns;
     try (PreparedStatement insert = inputConnection.prepareStatement(sql)) {
@@ -292,7 +292,7 @@ public final class CharacterDao {
             + "AND delete_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]*' "
             + "AND delete_at > ? "
             + "AND NOT EXISTS (SELECT 1 FROM game_character active "
-            + "WHERE active.name = ? AND active.delete_at IS NULL)";
+            + "WHERE lower(active.name) = lower(?) AND active.delete_at IS NULL)";
     String nowText = now.toString();
     try (Connection currentConnection = this.db.open();
         PreparedStatement updateGameCharacter = currentConnection.prepareStatement(sql)) {
@@ -433,7 +433,7 @@ public final class CharacterDao {
     try (Connection currentConnection = this.db.open();
         PreparedStatement currentStatement =
             currentConnection.prepareStatement(
-                "SELECT 1 FROM game_character WHERE name = ? AND delete_at IS NULL LIMIT 1")) {
+                "SELECT 1 FROM game_character WHERE lower(name) = lower(?) AND delete_at IS NULL LIMIT 1")) {
       currentStatement.setString(1, name);
       try (ResultSet currentRows = currentStatement.executeQuery()) {
         return currentRows.next();
@@ -441,6 +441,31 @@ public final class CharacterDao {
     } catch (Exception currentFailure) {
       throw new IllegalStateException("按名查重角色失败: " + name, currentFailure);
     }
+  }
+
+  private static boolean isValidDaoName(String name) {
+    if (name == null || name.isEmpty()) {
+      return false;
+    }
+    int first = name.codePointAt(0);
+    int last = name.codePointBefore(name.length());
+    if (java.lang.Character.isWhitespace(first)
+        || java.lang.Character.isSpaceChar(first)
+        || java.lang.Character.isWhitespace(last)
+        || java.lang.Character.isSpaceChar(last)) {
+      return false;
+    }
+    for (int i = 0; i < name.length(); ) {
+      int cp = name.codePointAt(i);
+      int type = java.lang.Character.getType(cp);
+      if (java.lang.Character.isISOControl(cp)
+          || type == java.lang.Character.FORMAT
+          || type == java.lang.Character.SURROGATE) {
+        return false;
+      }
+      i += java.lang.Character.charCount(cp);
+    }
+    return true;
   }
 
   public boolean nameExists(String nameExistsKey, String inputNameExistsKey) {

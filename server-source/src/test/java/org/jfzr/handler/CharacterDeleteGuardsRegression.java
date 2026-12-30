@@ -53,8 +53,11 @@ public final class CharacterDeleteGuardsRegression {
       verifyCreateClassValidation(ctx, game);
       verifyCrossAccountActiveNameUniqueness(ctx, game);
       verifyConcurrentCrossAccountCreationRace(ctx);
+      verifyCreationNameValidationAndProbeVariants(ctx, game);
+      verifyCaseInsensitiveRestoreConflictAndRace(ctx, game);
+      verifyValidInternationalCreationNames(ctx, game);
       System.out.println(
-          "CHARACTER_DELETE_GUARDS_OK: select-pending, select-expired, delete-expired, restore-expired, create-purge, rolelist-purge, create-class-validation, cross-account-unique-name, concurrent-create-race");
+          "CHARACTER_DELETE_GUARDS_OK: select-pending, select-expired, delete-expired, restore-expired, create-purge, rolelist-purge, create-class-validation, cross-account-unique-name, concurrent-create-race, name-validation-probes, case-insensitive-restore-race, valid-i18n-names");
     } finally {
       restoreProp("jfzr.db.path", prevDb);
       restoreProp("jfzr.resource.root", prevRes);
@@ -497,6 +500,202 @@ public final class CharacterDeleteGuardsRegression {
       try (var rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
       }
+    }
+  }
+
+  private static int countActiveByLowerName(Database db, String name) throws Exception {
+    try (var conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT COUNT(*) FROM game_character WHERE lower(name) = lower(?) AND delete_at IS NULL")) {
+      ps.setString(1, name);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static void verifyCreationNameValidationAndProbeVariants(
+      GameContext ctx, GameHandler game) throws Exception {
+    String loginA = "probe_name_acc_a";
+    String loginB = "probe_name_acc_b";
+    long accAId = ctx.accounts().findOrCreate(loginA, "").id();
+    long accBId = ctx.accounts().findOrCreate(loginB, "").id();
+    CharacterDao dao = ctx.characters();
+    byte[] expectedNg = CreateReplyBuilder.buildNg(6);
+
+    EmbeddedChannel chA = new EmbeddedChannel();
+    EmbeddedChannel chB = new EmbeddedChannel();
+    try {
+      Session sessionA = new Session("probe-a", chA, Stage.GAME);
+      sessionA.account(loginA);
+      sessionA.accountId(accAId);
+      Session sessionB = new Session("probe-b", chB, Stage.GAME);
+      sessionB.account(loginB);
+      sessionB.accountId(accBId);
+
+      // 1. Valid baseline name "Blade" succeeds via availableCreationSlot + create and preserves original case
+      drainPackets(chA);
+      int bladeSlot = CharacterLifecycle.availableCreationSlot(game, sessionA, loginA, "Blade", 1);
+      require(bladeSlot == 0, "valid creation 'Blade' must get slot 0, got " + bladeSlot);
+      require(drainPackets(chA).isEmpty(), "valid creation 'Blade' must not emit NG reply");
+      CharacterDao.Character blade = dao.create(loginA, bladeSlot, "Blade", 1, 1, null, null);
+      require(blade != null && "Blade".equals(blade.name()), "valid creation 'Blade' must persist exact case");
+      require(dao.nameExists("blade") && dao.nameExists("BLADE"), "nameExists must match case-insensitively");
+
+      // 2. Reject all 5 probe variants + extra malformed edge cases with buildNg(6)
+      String[] rejectedNames = {
+        "blade",
+        "BLADE",
+        " Blade ",
+        "Blade\r\n",
+        "Blade\u200B",
+        "Abcdefghijklmnopq", // 17 code points > 16
+        "e\u0301",           // non-NFC decomposed
+        "Blade\u202E",       // BiDi override FORMAT
+        "Blade\t1",          // tab whitespace/control
+        "Blade\u3000",       // full-width space
+        ""                   // empty
+      };
+      for (String badName : rejectedNames) {
+        drainPackets(chB);
+        CharacterLifecycle.onCreatePlayer(game, sessionB, new Packet(0, buildCreatePacketBody(badName, 1)));
+        List<Packet> replies = drainPackets(chB);
+        require(
+            replies.size() == 1
+                && replies.get(0).opcode() == OP_CREATE_REPLY
+                && Arrays.equals(replies.get(0).body(), expectedNg),
+            "probe/invalid name must reply OP_CREATE_REPLY buildNg(6): "
+                + CharacterLifecycle.sanitizeForLog(badName));
+      }
+      require(
+          countActiveByLowerName(ctx.database(), "Blade") == 1,
+          "only 1 active 'Blade' row must exist after all probe attempts");
+      require(dao.listByLogin(loginB).isEmpty(), "rejected probe names must not persist any rows");
+
+      // 3. Log sanitization must escape CR/LF and zero-width format chars
+      String sanitized = CharacterLifecycle.sanitizeForLog("Blade\r\n\u200B");
+      require(
+          !sanitized.contains("\r") && !sanitized.contains("\n") && sanitized.equals("Blade\\r\\n\\u200B"),
+          "sanitizeForLog must escape CR/LF/FORMAT, got: " + sanitized);
+
+      // 4. DAO-level guard rejects whitespace/control/format but keeps 21-char fixture compatibility
+      require(dao.create(accBId, 0, " Blade ", 1) == null, "DAO must reject leading/trailing space");
+      require(dao.create(accBId, 0, "Blade\r\n", 1) == null, "DAO must reject CR/LF");
+      require(dao.create(accBId, 0, "Blade\u200B", 1) == null, "DAO must reject zero-width FORMAT");
+      require(dao.create(accBId, 0, "blade", 1) == null, "DAO must reject case-insensitive duplicate");
+      CharacterDao.Character longFixture = dao.create(accBId, 0, "BankProtectionFixture", 1);
+      require(
+          longFixture != null && "BankProtectionFixture".equals(longFixture.name()),
+          "DAO must remain compatible with 21-char test fixture names");
+    } finally {
+      chA.finishAndReleaseAll();
+      chB.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyCaseInsensitiveRestoreConflictAndRace(
+      GameContext ctx, GameHandler game) throws Exception {
+    String loginA = "case_restore_a";
+    String loginB = "case_restore_b";
+    long accAId = ctx.accounts().findOrCreate(loginA, "").id();
+    long accBId = ctx.accounts().findOrCreate(loginB, "").id();
+    CharacterDao dao = ctx.characters();
+
+    require(dao.create(accAId, 0, "CaseHero", 1) != null, "seed CaseHero must succeed");
+    require(dao.markDeleted(loginA, "CaseHero"), "markDeleted CaseHero must succeed");
+    CharacterDao.Character lowerHero = dao.create(accBId, 0, "casehero", 1);
+    require(
+        lowerHero != null && "casehero".equals(lowerHero.name()),
+        "account B must create 'casehero' while A's 'CaseHero' is pending delete");
+
+    EmbeddedChannel chA = new EmbeddedChannel();
+    try {
+      Session sessionA = new Session("case-restore-a", chA, Stage.GAME);
+      sessionA.account(loginA);
+      sessionA.accountId(accAId);
+      drainPackets(chA);
+      CharacterLifecycle.onRestorePlayer(game, sessionA, new Packet(0, wstrPacket("CaseHero")));
+      List<Packet> replies = drainPackets(chA);
+      require(
+          hasReplyCode(replies, OP_RESTORE_REPLY, 1) && replies.size() == 1,
+          "RestorePlayer('CaseHero') with active 'casehero' must reply NG (1) without role list");
+      require(
+          rawDeleteAt(ctx.database(), loginA, "CaseHero") != null,
+          "conflicted case-insensitive restore must preserve delete_at");
+    } finally {
+      chA.finishAndReleaseAll();
+    }
+
+    // Concurrent race between "RaceCase" and "racecase"
+    int threads = 6;
+    String[] logins = new String[threads];
+    for (int i = 0; i < threads; i++) {
+      logins[i] = "case_race_acc_" + i;
+      ctx.accounts().findOrCreate(logins[i], "");
+    }
+    CyclicBarrier barrier = new CyclicBarrier(threads);
+    AtomicInteger successes = new AtomicInteger();
+    AtomicReference<Throwable> unexpected = new AtomicReference<>();
+    Thread[] workers = new Thread[threads];
+    for (int i = 0; i < threads; i++) {
+      final String login = logins[i];
+      final String candidateName = (i % 2 == 0) ? "RaceCase" : "racecase";
+      workers[i] =
+          new Thread(
+              () -> {
+                try {
+                  barrier.await();
+                  CharacterDao.Character created =
+                      dao.create(login, 0, candidateName, 1, 1, null, null);
+                  if (created != null) {
+                    successes.incrementAndGet();
+                  }
+                } catch (Throwable failure) {
+                  unexpected.compareAndSet(null, failure);
+                }
+              });
+      workers[i].start();
+    }
+    for (Thread worker : workers) {
+      worker.join(10_000L);
+      require(!worker.isAlive(), "case-insensitive concurrent creation worker timed out");
+    }
+    if (unexpected.get() != null) {
+      throw new AssertionError("case-insensitive concurrent creation threw error", unexpected.get());
+    }
+    require(
+        successes.get() == 1,
+        "exactly 1 thread must win RaceCase/racecase race, got " + successes.get());
+    require(
+        countActiveByLowerName(ctx.database(), "RaceCase") == 1,
+        "exactly 1 active RaceCase/racecase row must exist");
+  }
+
+  private static void verifyValidInternationalCreationNames(GameContext ctx, GameHandler game)
+      throws Exception {
+    String login = "valid_i18n_acc";
+    long accId = ctx.accounts().findOrCreate(login, "").id();
+    CharacterDao dao = ctx.characters();
+    EmbeddedChannel ch = new EmbeddedChannel();
+    try {
+      Session session = new Session("i18n-session", ch, Stage.GAME);
+      session.account(login);
+      session.accountId(accId);
+      String[] validNames = {"疾风剑圣", "Hero_01", "K-Zero"};
+      for (int i = 0; i < validNames.length; i++) {
+        String validName = validNames[i];
+        drainPackets(ch);
+        int slot = CharacterLifecycle.availableCreationSlot(game, session, login, validName, 1);
+        require(slot == i, "valid i18n/mixed name must get slot " + i + ": " + validName);
+        require(drainPackets(ch).isEmpty(), "valid i18n/mixed name must not emit NG reply: " + validName);
+        CharacterDao.Character created = dao.create(login, slot, validName, 1, 1, null, null);
+        require(
+            created != null && validName.equals(created.name()),
+            "valid i18n/mixed name must be created with exact case: " + validName);
+      }
+    } finally {
+      ch.finishAndReleaseAll();
     }
   }
 

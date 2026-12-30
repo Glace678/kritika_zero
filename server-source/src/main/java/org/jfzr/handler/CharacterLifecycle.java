@@ -5,6 +5,7 @@
 package org.jfzr.handler;
 
 import java.io.ByteArrayOutputStream;
+import java.text.Normalizer;
 import java.util.Arrays;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.protocol.CreateReplyBuilder;
@@ -82,7 +83,7 @@ final class CharacterLifecycle {
         "[Game] ★CreatePlayer 账号='{}' 角色名='{}' ClassType={} ({}) 性别={} bodyLen={} body={}",
         new Object[] {
           loginName,
-          requestedName,
+          sanitizeForLog(requestedName),
           classType,
           classCode,
           genderLabel,
@@ -119,7 +120,7 @@ final class CharacterLifecycle {
           "[Game]   \u521b\u5efa\u843d\u5e93\u5931\u8d25\uff1a\u8d26\u53f7='{}'"
               + " \u89d2\u8272\u540d='{}'",
           loginName,
-          requestedName);
+          sanitizeForLog(requestedName));
       game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
       return;
     }
@@ -147,10 +148,10 @@ final class CharacterLifecycle {
 
   static int availableCreationSlot(GameHandler game,
       Session clientSession, String loginName, String requestedName, int classType) {
-    if (requestedName == null || requestedName.isBlank()) {
+    if (!isValidCreationName(requestedName)) {
       log.warn(
-          "[Game]  "
-              + " \u521b\u5efa\u88ab\u62d2\uff1a\u8bf7\u6c42\u91cc\u89e3\u6790\u4e0d\u51fa\u89d2\u8272\u540d");
+          "[Game]   创建被拒：非法角色名 '{}'",
+          sanitizeForLog(requestedName));
       game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
       return -1;
     }
@@ -158,7 +159,7 @@ final class CharacterLifecycle {
     if (game.ctx.characters().nameExists(requestedName)) {
       log.warn(
           "[Game]   \u521b\u5efa\u88ab\u62d2\uff1a\u89d2\u8272\u540d '{}' \u5df2\u5b58\u5728",
-          requestedName);
+          sanitizeForLog(requestedName));
       game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
       return -1;
     }
@@ -192,6 +193,57 @@ final class CharacterLifecycle {
       return -1;
     }
     return nextFreeSlot;
+  }
+
+  static boolean isValidCreationName(String requestedName) {
+    if (requestedName == null || requestedName.isEmpty()) {
+      return false;
+    }
+    int codePoints = requestedName.codePointCount(0, requestedName.length());
+    if (codePoints < 1 || codePoints > 16) {
+      return false;
+    }
+    if (!Normalizer.isNormalized(requestedName, Normalizer.Form.NFC)) {
+      return false;
+    }
+    for (int i = 0; i < requestedName.length(); ) {
+      int cp = requestedName.codePointAt(i);
+      int type = Character.getType(cp);
+      if (Character.isWhitespace(cp)
+          || Character.isSpaceChar(cp)
+          || Character.isISOControl(cp)
+          || type == Character.FORMAT
+          || type == Character.SURROGATE
+          || type == Character.PRIVATE_USE
+          || type == Character.UNASSIGNED) {
+        return false;
+      }
+      i += Character.charCount(cp);
+    }
+    return true;
+  }
+
+  static String sanitizeForLog(String value) {
+    if (value == null) {
+      return "<null>";
+    }
+    StringBuilder out = new StringBuilder(value.length());
+    for (int i = 0; i < value.length(); ) {
+      int cp = value.codePointAt(i);
+      if (cp == '\r') {
+        out.append("\\r");
+      } else if (cp == '\n') {
+        out.append("\\n");
+      } else if (cp == '\t') {
+        out.append("\\t");
+      } else if (Character.isISOControl(cp) || Character.getType(cp) == Character.FORMAT) {
+        out.append(String.format("\\u%04X", cp));
+      } else {
+        out.appendCodePoint(cp);
+      }
+      i += Character.charCount(cp);
+    }
+    return out.toString();
   }
 
   private static boolean isCreatableBaseClass(
