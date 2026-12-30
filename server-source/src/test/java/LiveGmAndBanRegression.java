@@ -130,6 +130,7 @@ public final class LiveGmAndBanRegression {
         verifyMailLifecycle(db, adminClient, base, aCookie, csrf);
         verifyMuteAndBroadcast(db, adminClient, base, aCookie, csrf);
         verifyTemporaryBanLifecycle(db, adminClient, base, aCookie, csrf);
+        verifyBanReasonControlCharValidation(db, adminClient, base, aCookie, csrf);
         verifyAutomaticSuspension(db, sessions);
         verifyConcurrentEnforceDecision(db, sessions);
         verifyEnforceDecisionRollbackAndSingleObservation(db, sessions);
@@ -1630,6 +1631,117 @@ public final class LiveGmAndBanRegression {
     ok(!FairPlayBanStore.isBanned(db, "player1", 0, ""), "account unbanned");
   }
 
+  private static void verifyBanReasonControlCharValidation(
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    long bansBefore;
+    try (var conn = db.open()) {
+      bansBefore = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_fairplay_bans");
+    }
+    for (String badReason :
+        List.of("外挂封禁\r\nFAKE LOG LINE", "异常封禁\u001b[31mRED", "非法字符\u0000注入")) {
+      var badRes =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form(
+                  "action",
+                  "ban",
+                  "target_type",
+                  "ACCOUNT",
+                  "target_value",
+                  "player1",
+                  "duration",
+                  "600",
+                  "reason",
+                  badReason));
+      ok(
+          badRes.statusCode() == 400,
+          "含控制字符的封禁原因应被拒绝返回 400 got=" + badRes.statusCode() + " body=" + badRes.body());
+    }
+    try (var conn = db.open()) {
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_fairplay_bans") == bansBefore,
+          "含控制字符的封禁请求不应在 p9_fairplay_bans 新增记录");
+    }
+
+    // 正常中英文可见字符（含普通空格与中文标点）仍可成功封禁
+    String validReason = "违规操作：异常收益测试 (Case 01)";
+    var validBanRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form(
+                "action",
+                "ban",
+                "target_type",
+                "ACCOUNT",
+                "target_value",
+                "player1",
+                "duration",
+                "600",
+                "reason",
+                validReason));
+    ok(validBanRes.statusCode() == 200, "正常可见字符封禁原因应返回 200 got=" + validBanRes.statusCode());
+    long validBanId = extractJsonLong(validBanRes.body(), "banId");
+    try (var conn = db.open()) {
+      var rows =
+          AdminSupport.rows(conn, "SELECT reason FROM p9_fairplay_bans WHERE id=?", validBanId);
+      ok(
+          !rows.isEmpty() && validReason.equals(rows.getFirst().get("reason")),
+          "正常封禁原因应原样持久化");
+      ok(LiveGmOperator.verifyAuditChain(conn), "正常封禁后审计链保持完整");
+    }
+    var unbanValid =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "unban", "ban_id", Long.toString(validBanId)));
+    ok(unbanValid.statusCode() == 200, "正常封禁测试记录解封成功");
+
+    // 全空白 reason 仍默认回退为 "GM 停权处理"
+    var blankReasonBanRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form(
+                "action",
+                "ban",
+                "target_type",
+                "ACCOUNT",
+                "target_value",
+                "player1",
+                "duration",
+                "600",
+                "reason",
+                "   "));
+    ok(blankReasonBanRes.statusCode() == 200, "全空白封禁原因应回退默认值并返回 200");
+    long blankBanId = extractJsonLong(blankReasonBanRes.body(), "banId");
+    try (var conn = db.open()) {
+      var rows =
+          AdminSupport.rows(conn, "SELECT reason FROM p9_fairplay_bans WHERE id=?", blankBanId);
+      ok(
+          !rows.isEmpty() && "GM 停权处理".equals(rows.getFirst().get("reason")),
+          "全空白封禁原因应回退为默认文案");
+    }
+    var unbanBlank =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "unban", "ban_id", Long.toString(blankBanId)));
+    ok(unbanBlank.statusCode() == 200, "默认原因封禁测试记录解封成功");
+  }
+
   private static void verifyAutomaticSuspension(Database db, SessionManager sessions)
       throws Exception {
     FairPlayBanStore.bindSessions(db, sessions);
@@ -2271,10 +2383,45 @@ public final class LiveGmAndBanRegression {
     }
     var unbannedRes = LiveGmOperator.dispatchInGameGmCommand(activeGm, "/gm status");
     ok(Boolean.TRUE.equals(unbannedRes.get("ok")), "unbanned GM account restored on /gm status");
+    long gmAuditBefore;
+    try (var conn = db.open()) {
+      gmAuditBefore =
+          AdminSupport.scalar(
+              conn, "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action='gm_audit'");
+    }
     var auditRes = LiveGmOperator.dispatchInGameGmCommand(activeGm, "/gm audit");
     ok(
         Boolean.TRUE.equals(auditRes.get("ok")) && "audit".equals(auditRes.get("action")),
         "authorized GM can invoke read-only /gm audit");
+    ok(
+        auditRes.get("auditId") instanceof Number auditIdNum && auditIdNum.longValue() > 0L,
+        "/gm audit 返回有效 auditId");
+    ok(
+        auditRes.containsKey("duplicateOids")
+            && auditRes.containsKey("telemetryStreams")
+            && auditRes.containsKey("telemetryReviewStreams"),
+        "/gm audit 保留原有返回字段");
+    long returnedAuditId = ((Number) auditRes.get("auditId")).longValue();
+    try (var conn = db.open()) {
+      long gmAuditAfter =
+          AdminSupport.scalar(
+              conn, "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action='gm_audit'");
+      ok(gmAuditAfter == gmAuditBefore + 1, "/gm audit 应新增 1 条 gm_audit 审计记录");
+      var auditRows =
+          AdminSupport.rows(
+              conn,
+              "SELECT id,actor,role,action,target,after_json FROM p9_admin_audit_log WHERE id=?",
+              returnedAuditId);
+      ok(
+          !auditRows.isEmpty()
+              && "player1".equals(auditRows.getFirst().get("actor"))
+              && "GM_OPERATOR".equals(auditRows.getFirst().get("role"))
+              && "gm_audit".equals(auditRows.getFirst().get("action"))
+              && "inventory_telemetry".equals(auditRows.getFirst().get("target"))
+              && String.valueOf(auditRows.getFirst().get("after_json")).contains("duplicateOids"),
+          "/gm audit 审计记录字段完整且与返回 auditId 对应");
+      ok(LiveGmOperator.verifyAuditChain(conn), "/gm audit 后审计哈希链校验通过");
+    }
 
     // Real rates mutation followed by 205 unauthorized /gm notice spam attempts
     var rateRes =

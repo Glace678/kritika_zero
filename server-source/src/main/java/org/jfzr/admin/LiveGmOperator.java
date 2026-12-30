@@ -295,6 +295,7 @@ public final class LiveGmOperator {
       reason = "GM 停权处理";
     }
     check(reason.length() <= 200, "reason");
+    check(!hasControlChars(reason, false), "reason");
     if ("IP".equals(targetType)) {
       String ipRejection = GmEnforcementGuards.validateBanIp(targetValue, protectedBindHosts);
       if (ipRejection != null) {
@@ -599,14 +600,34 @@ public final class LiveGmOperator {
       case "kick" -> community.handleGmKick(login, parts);
       case "status" -> community.handleGmStatus(login);
       case "reload" -> community.handleGmReload(login);
-      case "audit" -> handleGmAudit();
+      case "audit" -> handleGmAudit(login);
       default -> Map.of("ok", false, "error", "unknown_gm_subcommand", "subcommand", sub);
     };
   }
 
-  private Map<String, Object> handleGmAudit() {
+  private Map<String, Object> handleGmAudit(AdminAuth.Login login) throws Exception {
     var collisions = org.jfzr.fairplay.FairPlayReportBridge.auditInventorySnapshot(db);
     var telemetry = org.jfzr.fairplay.FairPlayReportBridge.reviewActiveTelemetry();
+    long auditId =
+        sql.write(
+            true,
+            conn -> {
+              ensureSchema(conn);
+              return appendAudit(
+                  conn,
+                  login,
+                  "gm_audit",
+                  "inventory_telemetry",
+                  Map.of(),
+                  Map.of(
+                      "duplicateOids",
+                      collisions.size(),
+                      "telemetryStreams",
+                      telemetry.streams(),
+                      "telemetryReviewStreams",
+                      telemetry.reviewStreams()),
+                  null);
+            });
     return Map.of(
         "ok",
         true,
@@ -617,7 +638,9 @@ public final class LiveGmOperator {
         "telemetryStreams",
         telemetry.streams(),
         "telemetryReviewStreams",
-        telemetry.reviewStreams());
+        telemetry.reviewStreams(),
+        "auditId",
+        auditId);
   }
 
   private static boolean isGmCommandPrefix(String trimmed) {
