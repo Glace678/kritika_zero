@@ -28,7 +28,49 @@ public record Bounds3(Vec3 min, Vec3 max) {
         double x = max.x() - min.x();
         double y = max.y() - min.y();
         double z = max.z() - min.z();
-        return 2 * ((x * y + y * z) + z * x);
+        double area = 2 * ((x * y + y * z) + z * x);
+        if (Double.isFinite(area)) {
+            return area;
+        }
+        return overflowSafeArea();
+    }
+
+    private double overflowSafeArea() {
+        double hx = max.x() * 0.5 - min.x() * 0.5;
+        double hy = max.y() * 0.5 - min.y() * 0.5;
+        double hz = max.z() * 0.5 - min.z() * 0.5;
+        int positiveAxes = 0;
+        if (hx > 0) {
+            positiveAxes++;
+        }
+        if (hy > 0) {
+            positiveAxes++;
+        }
+        if (hz > 0) {
+            positiveAxes++;
+        }
+        if (positiveAxes < 2) {
+            return 0.0;
+        }
+        double quarterArea = 2 * ((hx * hy + hy * hz) + hz * hx);
+        if (Double.isFinite(quarterArea)) {
+            return quarterArea * 4.0;
+        }
+        return Double.POSITIVE_INFINITY;
+    }
+
+    double maxHalfExtent() {
+        double hx = max.x() * 0.5 - min.x() * 0.5;
+        double hy = max.y() * 0.5 - min.y() * 0.5;
+        double hz = max.z() * 0.5 - min.z() * 0.5;
+        return Math.max(hx, Math.max(hy, hz));
+    }
+
+    double normalizedArea(double halfScale) {
+        double nx = (max.x() * 0.5 - min.x() * 0.5) / halfScale;
+        double ny = (max.y() * 0.5 - min.y() * 0.5) / halfScale;
+        double nz = (max.z() * 0.5 - min.z() * 0.5) / halfScale;
+        return 2 * ((nx * ny + ny * nz) + nz * nx);
     }
 
     public double centroid(int axis) {
