@@ -149,13 +149,18 @@ final class GmEnforcementGuards {
     }
   }
 
+  static String canonicalizeIpLiteral(String raw) {
+    InetAddress addr = parseIpLiteral(raw);
+    return addr == null ? null : addr.getHostAddress();
+  }
+
   private static String stripBracketsAndZone(String text) {
     String value = text;
     if (value.startsWith("[") && value.endsWith("]") && value.length() >= 2) {
-      value = value.substring(1, value.length() - 1);
+      value = value.substring(1, value.length() - 1).trim();
     }
     int zone = value.indexOf('%');
-    return zone >= 0 ? value.substring(0, zone) : value;
+    return zone >= 0 ? value.substring(0, zone).trim() : value;
   }
 
   private static boolean matchesAnyBindHost(InetAddress target, Set<String> bindHosts) {

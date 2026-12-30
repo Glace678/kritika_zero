@@ -2964,6 +2964,7 @@ public final class LiveGmAndBanRegression {
     String opCsrf = extractJsonString(opLogin.body(), "csrf");
 
     verifyOperatorCannotTargetSuperAdmin(db, sessions, opClient, base, opCookie, opCsrf);
+    verifyKickIpNormalizationAndSuperAdminGuard(db, sessions, opClient, base, opCookie, opCsrf);
     verifyEditCharacterSuperAdminGuardAndQuota(
         db, sessions, adminClient, base, aCookie, aCsrf, opClient, opCookie, opCsrf);
     verifyReservedIpBanBlacklist(db, adminClient, base, aCookie, aCsrf, opClient, opCookie, opCsrf);
@@ -3314,6 +3315,203 @@ public final class LiveGmAndBanRegression {
 
     // GM_OPERATOR cannot call edit_character on SUPER_ADMIN or regular player characters
     verifyOperatorCannotEditCharacter(db, opClient, base, opCookie, opCsrf);
+  }
+
+  private static void verifyKickIpNormalizationAndSuperAdminGuard(
+      Database db,
+      SessionManager sessions,
+      HttpClient opClient,
+      String base,
+      String opCookie,
+      String opCsrf)
+      throws Exception {
+    // 1. GM_OPERATOR 使用空白括号、%zone 或 IPv4-mapped IPv6 变体踢 SUPER_ADMIN 在线会话均应被 403 拒绝
+    var saChannel =
+        new EmbeddedChannel() {
+          @Override
+          protected SocketAddress remoteAddress0() {
+            return new InetSocketAddress("10.0.0.5", 55100);
+          }
+        };
+    var saSession = new Session(sessions.nextId(), saChannel, Stage.GAME);
+    saSession.account("root_gm");
+    saSession.characterId(35);
+    sessions.add(saSession);
+
+    Session opGameSession = new Session(sessions.nextId(), null, Stage.GAME);
+    opGameSession.account("peer_gm");
+    opGameSession.characterId(20);
+
+    long kickDeniedBefore = countAuditByAction(db, "kick_denied");
+    long kickBefore = countAuditByAction(db, "kick");
+    try {
+      String[] protectedVariants = {
+        "10.0.0.5",
+        "[ 10.0.0.5 ]",
+        "10.0.0.5 %eth0",
+        "::ffff:10.0.0.5",
+        "[ ::ffff:10.0.0.5 %eth0 ]"
+      };
+      for (String ipVariant : protectedVariants) {
+        var res =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form("action", "kick", "target_type", "IP", "target_value", ipVariant));
+        ok(
+            res.statusCode() == 403,
+            "GM_OPERATOR Web kick IP=" + ipVariant + " 应返回 403，实际=" + res.statusCode());
+        ok(!saSession.isRevoked() && saChannel.isActive(), "SUPER_ADMIN 会话与通道应保持活跃");
+        try (var conn = db.open()) {
+          var latestDenied =
+              AdminSupport.rows(
+                  conn,
+                  "SELECT target, after_json FROM p9_admin_audit_log "
+                      + "WHERE action='kick_denied' ORDER BY id DESC LIMIT 1");
+          ok(
+              !latestDenied.isEmpty()
+                  && "IP:10.0.0.5".equals(latestDenied.getFirst().get("target")),
+              "kick_denied 审计目标应为规范化后的 IP:10.0.0.5，变体=" + ipVariant);
+        }
+      }
+
+      // 游戏内 /gm kick IP 含空格变体同样被拒且返回 access_denied
+      for (String cmd :
+          new String[] {"/gm kick IP [ 10.0.0.5 ]", "/gm kick IP 10.0.0.5 %eth0"}) {
+        var inGameRes = LiveGmOperator.dispatchInGameGmCommand(opGameSession, cmd);
+        ok(
+            Boolean.FALSE.equals(inGameRes.get("ok"))
+                && "access_denied".equals(inGameRes.get("error"))
+                && !saSession.isRevoked()
+                && saChannel.isActive(),
+            "游戏内踢人命令应拒绝并保持 SUPER_ADMIN 会话活跃: " + cmd);
+      }
+
+      ok(
+          countAuditByAction(db, "kick_denied") == kickDeniedBefore + protectedVariants.length + 2,
+          "所有被拒的 IP 踢人变体均应写入 kick_denied 审计");
+      ok(
+          countAuditByAction(db, "kick") == kickBefore,
+          "被拒的 IP 踢人不应写入 kick 审计");
+
+      // 2. 非法 IP 字面量在 Web 返回 400 invalid_request、游戏内返回 invalid_ip_target 且不写审计
+      long totalAuditBefore;
+      try (var conn = db.open()) {
+        totalAuditBefore = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log");
+      }
+      for (String invalidIp : new String[] {"bad-ip", "not-an-ip", "[ ]"}) {
+        var webBad =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form("action", "kick", "target_type", "IP", "target_value", invalidIp));
+        ok(
+            webBad.statusCode() == 400 && webBad.body().contains("invalid_request"),
+            "非法 IP=" + invalidIp + " Web 踢人应返回 400 invalid_request，实际=" + webBad.statusCode());
+        var gameBad =
+            LiveGmOperator.dispatchInGameGmCommand(opGameSession, "/gm kick IP " + invalidIp);
+        ok(
+            Boolean.FALSE.equals(gameBad.get("ok"))
+                && "invalid_ip_target".equals(gameBad.get("error")),
+            "非法 IP=" + invalidIp + " 游戏内踢人应返回 invalid_ip_target，实际=" + gameBad);
+      }
+      ok(!saSession.isRevoked() && saChannel.isActive(), "非法 IP 踢人后 SUPER_ADMIN 会话仍活跃");
+      try (var conn = db.open()) {
+        ok(
+            AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log")
+                == totalAuditBefore,
+            "非法 IP 踢人不应写入任何审计记录");
+      }
+    } finally {
+      sessions.remove(saSession);
+      saChannel.finishAndReleaseAll();
+    }
+
+    // 3. 普通玩家合法 IPv4 与 IPv6 踢人应正常规范化、写入审计并踢出对应会话
+    var ipv4Channel =
+        new EmbeddedChannel() {
+          @Override
+          protected SocketAddress remoteAddress0() {
+            return new InetSocketAddress("198.51.100.12", 55200);
+          }
+        };
+    var ipv4Session = new Session(sessions.nextId(), ipv4Channel, Stage.GAME);
+    ipv4Session.account("player1");
+    ipv4Session.characterId(10);
+    sessions.add(ipv4Session);
+
+    var ipv6Channel =
+        new EmbeddedChannel() {
+          @Override
+          protected SocketAddress remoteAddress0() {
+            try {
+              return new InetSocketAddress(InetAddress.getByName("2001:db8::42"), 55201);
+            } catch (UnknownHostException ex) {
+              throw new IllegalStateException(ex);
+            }
+          }
+        };
+    var ipv6Session = new Session(sessions.nextId(), ipv6Channel, Stage.GAME);
+    ipv6Session.account("player2");
+    ipv6Session.characterId(20);
+    sessions.add(ipv6Session);
+
+    try {
+      var v4Res =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form("action", "kick", "target_type", "IP", "target_value", "[ 198.51.100.12 ]"));
+      ok(
+          v4Res.statusCode() == 200
+              && v4Res.body().contains("\"ok\":true")
+              && extractJsonLong(v4Res.body(), "kicked") == 1L,
+          "普通玩家合法 IPv4 踢人应返回 ok=true, kicked=1，实际=" + v4Res.body());
+      ok(ipv4Session.isRevoked() && !ipv4Channel.isActive(), "普通玩家 IPv4 会话应被断开");
+
+      var v6Res =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form("action", "kick", "target_type", "IP", "target_value", "[ 2001:db8::42 %eth0 ]"));
+      ok(
+          v6Res.statusCode() == 200
+              && v6Res.body().contains("\"ok\":true")
+              && extractJsonLong(v6Res.body(), "kicked") == 1L,
+          "普通玩家合法 IPv6 踢人应返回 ok=true, kicked=1，实际=" + v6Res.body());
+      ok(ipv6Session.isRevoked() && !ipv6Channel.isActive(), "普通玩家 IPv6 会话应被断开");
+
+      try (var conn = db.open()) {
+        ok(
+            AdminSupport.scalar(
+                    conn,
+                    "SELECT COUNT(*) FROM p9_admin_audit_log "
+                        + "WHERE action='kick' AND target='IP:198.51.100.12'")
+                >= 1,
+            "IPv4 踢人审计应记录规范化目标 IP:198.51.100.12");
+        ok(
+            AdminSupport.scalar(
+                    conn,
+                    "SELECT COUNT(*) FROM p9_admin_audit_log "
+                        + "WHERE action='kick' AND target='IP:2001:db8:0:0:0:0:0:42'")
+                >= 1,
+            "IPv6 踢人审计应记录规范化目标 IP:2001:db8:0:0:0:0:0:42");
+        ok(LiveGmOperator.verifyAuditChain(conn), "IP 踢人护栏回归后审计链应完整");
+      }
+    } finally {
+      sessions.remove(ipv4Session);
+      sessions.remove(ipv6Session);
+      ipv4Channel.finishAndReleaseAll();
+      ipv6Channel.finishAndReleaseAll();
+    }
   }
 
   private static void verifyOperatorCannotEditCharacter(
