@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.admin.AdminSupport;
+import org.jfzr.combat.BuffTickScheduler;
 import org.jfzr.combat.EncounterGeometry;
 import org.jfzr.combat.HitFeedbackValidator;
 import org.jfzr.combat.SkillCast;
@@ -1065,6 +1066,7 @@ public final class P12CombatReportRegression {
     verifyRebirthGateFlightPhysicsAndClockJitter();
     verifyTelemetryBudgetAndEconomyProtocolHooks();
     verifyProjectileHitDropAudit();
+    verifyBuffFloorLifecycleCleanup();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }
@@ -1407,6 +1409,135 @@ public final class P12CombatReportRegression {
       P12CombatReports.clearState(session);
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
+    }
+  }
+
+  private static BuffTickScheduler.FloorEffect testFloor(int ownerSerial, int floorSerial, long endTimeMs) {
+    return new BuffTickScheduler.FloorEffect(
+        ownerSerial, floorSerial, "FLOOR_" + ownerSerial + "_" + floorSerial,
+        10.0F, 0.0F, 10.0F, 1.0F, 0.0F, 0.0F, endTimeMs, true);
+  }
+
+  private static void verifyBuffFloorLifecycleCleanup() {
+    BuffTickScheduler.BuffSpec localSpec =
+        new BuffTickScheduler.BuffSpec(
+            "BUFF_LOCAL", "Combat", 1, 1, 60_000L, 0L, 0.0, 0.0, Map.of("Atk", 10.0), true, false);
+    BuffTickScheduler.BuffSpec globalSpec =
+        new BuffTickScheduler.BuffSpec(
+            "BUFF_GLOBAL", "Aura", 1, 1, 60_000L, 0L, 0.0, 0.0, Map.of("Def", 5.0), true, true);
+
+    Session playerA = new Session("p12-lifecycle-a", null, Stage.GAME);
+    playerA.playerSerial(801);
+    Session playerB = new Session("p12-lifecycle-b", null, Stage.GAME);
+    playerB.playerSerial(802);
+    Session unselected = new Session("p12-lifecycle-zero", null, Stage.GAME);
+    unselected.playerSerial(0);
+
+    BuffTickScheduler buffs = new BuffTickScheduler(null, null);
+    long now = System.currentTimeMillis();
+    long floorEnd = now + 60_000L;
+
+    // 1. Direct removeFloorsByOwner + activeFloors(Long.MAX_VALUE) compatibility
+    buffs.addFloor(testFloor(801, 1, floorEnd));
+    buffs.addFloor(testFloor(801, 2, floorEnd));
+    buffs.addFloor(testFloor(802, 1, floorEnd));
+    buffs.addFloor(testFloor(0, 1, floorEnd));
+    check(buffs.removeFloorsByOwner(801) == 2, "removeFloorsByOwner removes exact count for owner A");
+    check(buffs.removeFloorsByOwner(801) == 0, "removeFloorsByOwner returns 0 when none left");
+    check(buffs.activeFloors(now).size() == 2, "removeFloorsByOwner preserves owner B and serial=0 floors");
+    check(buffs.activeFloors(Long.MAX_VALUE).size() == 2, "activeFloors(Long.MAX_VALUE) keeps active floors");
+
+    // 2. OP_RENEW_SECTOR clears only player A's floors, preserving player B and serial=0
+    buffs.applyBuff(801, 801, localSpec, now);
+    buffs.applyBuff(801, 801, globalSpec, now);
+    buffs.applyBuff(802, 802, localSpec, now);
+    buffs.applyBuff(802, 802, globalSpec, now);
+    buffs.addFloor(testFloor(801, 10, floorEnd));
+    buffs.addFloor(testFloor(801, 11, floorEnd));
+    P12CombatReports.handle(unselected, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), buffs, null);
+    P12CombatReports.handle(null, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), buffs, null);
+    check(
+        buffs.activeFloors(now).stream().anyMatch(f -> f.ownerSerial() == 0),
+        "OP_RENEW_SECTOR with null/serial<=0 preserves serial=0 floor");
+    P12CombatReports.handle(playerA, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), buffs, null);
+    check(
+        buffs.activeFloors(now).stream().noneMatch(f -> f.ownerSerial() == 801),
+        "OP_RENEW_SECTOR clears player A floors immediately");
+    check(buffs.activeBuffs(801, now).size() == 2, "OP_RENEW_SECTOR keeps player A buffs");
+    check(
+        buffs.activeFloors(now).stream().anyMatch(f -> f.ownerSerial() == 802),
+        "OP_RENEW_SECTOR preserves player B floor");
+    check(buffs.activeBuffs(802, now).size() == 2, "OP_RENEW_SECTOR preserves player B buffs");
+
+    // 3. OP_LOCAL_DEAD clears player A non-global buffs & floors, preserves global buff & player B
+    buffs.addFloor(testFloor(801, 20, floorEnd));
+    P12CombatReports.handle(playerA, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+    check(
+        buffs.activeFloors(now).stream().noneMatch(f -> f.ownerSerial() == 801),
+        "OP_LOCAL_DEAD clears player A floors immediately");
+    check(
+        buffs.activeBuffs(801, now).size() == 1
+            && "BUFF_GLOBAL".equals(buffs.activeBuffs(801, now).get(0).buffId()),
+        "OP_LOCAL_DEAD clears non-global buff and keeps global buff");
+    check(
+        buffs.activeFloors(now).stream().anyMatch(f -> f.ownerSerial() == 802),
+        "OP_LOCAL_DEAD preserves player B floor");
+    check(buffs.activeBuffs(802, now).size() == 2, "OP_LOCAL_DEAD preserves player B buffs");
+
+    // 4. OP_STAGE_FAIL clears player A non-global buffs & floors, preserves global buff & player B
+    buffs.applyBuff(801, 801, localSpec, now);
+    buffs.addFloor(testFloor(801, 30, floorEnd));
+    P12CombatReports.handle(playerA, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), buffs, null);
+    check(
+        buffs.activeFloors(now).stream().noneMatch(f -> f.ownerSerial() == 801),
+        "OP_STAGE_FAIL clears player A floors immediately");
+    check(
+        buffs.activeBuffs(801, now).size() == 1
+            && "BUFF_GLOBAL".equals(buffs.activeBuffs(801, now).get(0).buffId()),
+        "OP_STAGE_FAIL clears non-global buff and keeps global buff");
+    check(
+        buffs.activeFloors(now).stream().anyMatch(f -> f.ownerSerial() == 802),
+        "OP_STAGE_FAIL preserves player B floor");
+    check(buffs.activeBuffs(802, now).size() == 2, "OP_STAGE_FAIL preserves player B buffs");
+
+    // 5. clearState removes player A buffs (including global), HP, and floors from defaultBuffScheduler
+    BuffTickScheduler defaultSched = new BuffTickScheduler(null, null);
+    P12CombatReports.bindDefaultBuffScheduler(defaultSched);
+    try {
+      defaultSched.setActorHp(801, 500.0, 1000.0);
+      defaultSched.setActorHp(802, 600.0, 1000.0);
+      defaultSched.setActorHp(0, 100.0, 100.0);
+      defaultSched.applyBuff(801, 801, localSpec, now);
+      defaultSched.applyBuff(801, 801, globalSpec, now);
+      defaultSched.applyBuff(802, 802, localSpec, now);
+      defaultSched.applyBuff(802, 802, globalSpec, now);
+      defaultSched.applyBuff(0, 0, localSpec, now);
+      defaultSched.addFloor(testFloor(801, 40, floorEnd));
+      defaultSched.addFloor(testFloor(802, 41, floorEnd));
+      defaultSched.addFloor(testFloor(0, 42, floorEnd));
+
+      P12CombatReports.clearState(null);
+      P12CombatReports.clearState(unselected);
+      check(defaultSched.actorHp(0) == 100.0, "clearState(null/serial<=0) preserves serial=0 HP");
+      check(defaultSched.activeBuffs(0, now).size() == 1, "clearState(null/serial<=0) preserves serial=0 buff");
+      check(
+          defaultSched.activeFloors(now).stream().anyMatch(f -> f.ownerSerial() == 0),
+          "clearState(null/serial<=0) preserves serial=0 floor");
+
+      P12CombatReports.clearState(playerA);
+      check(defaultSched.actorHp(801) == -1.0, "clearState removes player A HP");
+      check(defaultSched.activeBuffs(801, now).isEmpty(), "clearState removes all player A buffs");
+      check(
+          defaultSched.activeFloors(now).stream().noneMatch(f -> f.ownerSerial() == 801),
+          "clearState removes all player A floors");
+      check(defaultSched.actorHp(802) == 600.0, "clearState preserves player B HP");
+      check(defaultSched.activeBuffs(802, now).size() == 2, "clearState preserves player B buffs");
+      check(
+          defaultSched.activeFloors(now).stream().anyMatch(f -> f.ownerSerial() == 802),
+          "clearState preserves player B floor");
+    } finally {
+      P12CombatReports.clearState(playerB);
+      P12CombatReports.bindDefaultBuffScheduler(null);
     }
   }
 }

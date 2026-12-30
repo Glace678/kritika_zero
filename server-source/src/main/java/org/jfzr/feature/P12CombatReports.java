@@ -158,6 +158,9 @@ public final class P12CombatReports {
   public static void clearState(Session session) {
     STATES.remove(sessionKey(session));
     FairPlayReportBridge.clear(session);
+    if (session != null && session.playerSerial() > 0) {
+      defaultBuffScheduler.removeActor(session.playerSerial());
+    }
   }
 
   public static boolean supports(int opcode) {
@@ -304,18 +307,25 @@ public final class P12CombatReports {
         }
         if (session != null && session.playerSerial() > 0) {
           buffs.detachAll(session.playerSerial(), false, nowMs);
+          buffs.removeFloorsByOwner(session.playerSerial());
         }
       }
       case OP_RENEW_SECTOR -> {
         state.sectorRenewals++;
         state.activeProjectiles.clear();
-        buffs.activeFloors(Long.MAX_VALUE);
+        if (session != null && session.playerSerial() > 0) {
+          buffs.removeFloorsByOwner(session.playerSerial());
+        }
         if (db != null) {
           StageG12LifecycleBridge.onSectorRenewed(db, session, state.sectorRenewals);
         }
       }
       case OP_STAGE_FAIL -> {
         state.stageFailed = true;
+        if (session != null && session.playerSerial() > 0) {
+          buffs.detachAll(session.playerSerial(), false, nowMs);
+          buffs.removeFloorsByOwner(session.playerSerial());
+        }
         if (db != null) {
           StageG12LifecycleBridge.onStageEnded(db, session);
         }
