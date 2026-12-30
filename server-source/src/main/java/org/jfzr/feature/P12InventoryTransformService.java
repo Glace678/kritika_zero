@@ -78,11 +78,8 @@ public final class P12InventoryTransformService {
       Packet packet,
       Map<String, Object> overrides) {
     if ("BankSystem".equals(systemName)) {
-      if (isOnlineOrMissing(clientSession)) {
-        overrides.put("Result", 1);
-        return true;
-      }
-      stateDao.upsertProgressionState(characterId, "bank_lock_expired_cleared", "CLEARED", 1);
+      P12TownConvenienceService.handleUnlockBankExpired(
+          stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if ("ShopSystem".equals(systemName)) {
@@ -118,11 +115,8 @@ public final class P12InventoryTransformService {
       return;
     }
     if (opcode == OP_SHOP_TELEPORT_VILLAGE) {
-      if (isOnlineOrMissing(clientSession)) {
-        overrides.put("Result", 1);
-        return;
-      }
-      stateDao.upsertProgressionState(characterId, "shop_last_teleport", "VILLAGE", 1);
+      P12TownConvenienceService.handleShopTeleportVillage(
+          stateDao, characterId, clientSession, packet, overrides);
     }
   }
 
@@ -279,6 +273,11 @@ public final class P12InventoryTransformService {
     }
     if (opcode == OP_CHANGE_PET_SHAPE) {
       P12PetTransformBridge.handleChangePetShape(
+          stateDao, characterId, clientSession, packet, overrides);
+      return;
+    }
+    if (opcode == OP_APPLY_CASH_OPTION) {
+      P12TownConvenienceService.handleApplyCashOption(
           stateDao, characterId, clientSession, packet, overrides);
       return;
     }

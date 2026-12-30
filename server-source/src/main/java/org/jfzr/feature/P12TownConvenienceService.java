@@ -171,6 +171,49 @@ public final class P12TownConvenienceService {
     P12TownRenameGivenNameService.ensureEquipGivenNameSchema(stateDao);
   }
 
+  public static void handleUnlockBankExpired(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownBankTeleportService.handleUnlockBankExpired(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  public static void handleShopTeleportVillage(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownBankTeleportService.handleShopTeleportVillage(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  public static void handleApplyCashOption(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
+      Map<String, Object> overrides) {
+    P12TownBankTeleportService.handleApplyCashOption(
+        stateDao, characterId, clientSession, packet, overrides);
+  }
+
+  public static boolean unlockBankExpired(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, int category, int page,
+      int slot, long nowMillis, Map<String, Object> overrides) {
+    return P12TownBankTeleportService.unlockBankExpired(
+        stateDao, characterId, clientSession, category, page, slot, nowMillis, overrides);
+  }
+
+  public static boolean shopTeleportVillage(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, int fixedNpcHash,
+      Map<String, Object> overrides) {
+    return P12TownBankTeleportService.shopTeleportVillage(
+        stateDao, characterId, clientSession, fixedNpcHash, overrides);
+  }
+
+  public static boolean applyCashOption(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, int cashTab, int cashSlot,
+      long targetInstanceId, String cashOptionId, Map<String, Object> overrides) {
+    return P12TownBankTeleportService.applyCashOption(
+        stateDao, characterId, clientSession, cashTab, cashSlot,
+        targetInstanceId, cashOptionId, overrides);
+  }
+
   public static StockActionResult sellInventoryItemsAtomic(
       P12WaveStateDao stateDao,
       int characterId,
