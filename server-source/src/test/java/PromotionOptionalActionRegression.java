@@ -340,7 +340,7 @@ public final class PromotionOptionalActionRegression {
     connection.setAutoCommit(false);
     try {
       var change = CharacterPromotionDao.grant(connection, 7, QuestRulesDao.find(connection, "Promotion"));
-      check(change.oldType() == 1 && change.newType() == 2 && change.oldSp() == change.newSp(),
+      check(change.oldType() == 1 && change.newType() == 2 && change.oldSp() == 3 && change.newSp() == 10,
           "promotion receipts");
       var expected = List.of("FixtureLearnB", "FixtureLearnA");
       check(change.grantedSkills().equals(expected) && change.oldSlots().contains(1),

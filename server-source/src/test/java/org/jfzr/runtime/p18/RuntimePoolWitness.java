@@ -146,7 +146,7 @@ public final class RuntimePoolWitness {
     var bean = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
     bean.setThreadAllocatedMemoryEnabled(true);
     long id = Thread.currentThread().threadId();
-    recycle(p, 3000);
+    recycle(p, 15000);
     bean.getThreadAllocatedBytes(id);
     long before = bean.getThreadAllocatedBytes(id);
     long sum = recycle(p, 1000);
@@ -158,39 +158,52 @@ public final class RuntimePoolWitness {
   }
 
   public static void main(String[] a) throws Exception {
-    verifyPoolOwnershipAndDoubleRelease();
-    verifyTelemetryFailureClose();
-    long bytes = measureZeroAllocRecycle();
-    if (!RuntimeTelemetry.startIfRequested()) {
-      throw new AssertionError("opt-in phase recorder not started");
+    String prevGcPhases = System.getProperty("p18.telemetry.gcPhases");
+    if (prevGcPhases == null) {
+      System.setProperty("p18.telemetry.gcPhases", "true");
     }
-    if (!RuntimeTelemetry.isShutdownHookRegistered()) {
-      throw new AssertionError("shutdown hook not registered on start");
-    }
-    try (var e = Executors.newVirtualThreadPerTaskExecutor()) {
-      Future<Boolean> f = e.submit(() -> Thread.currentThread().isVirtual());
-      if (!f.get()) {
-        throw new AssertionError("not virtual");
+    try {
+      verifyPoolOwnershipAndDoubleRelease();
+      long bytes = measureZeroAllocRecycle();
+      verifyTelemetryFailureClose();
+      if (!RuntimeTelemetry.startIfRequested()) {
+        throw new AssertionError("opt-in phase recorder not started");
+      }
+      if (!RuntimeTelemetry.isShutdownHookRegistered()) {
+        throw new AssertionError("shutdown hook not registered on start");
+      }
+      try (var e = Executors.newVirtualThreadPerTaskExecutor()) {
+        Future<Boolean> f = e.submit(() -> Thread.currentThread().isVirtual());
+        if (!f.get()) {
+          throw new AssertionError("not virtual");
+        }
+      }
+      for (int i = 0; i < 3; i++) {
+        retained = new byte[3 * 1024 * 1024];
+        System.gc();
+      }
+      long end = System.nanoTime() + 3_000_000_000L;
+      var metrics = RuntimeTelemetry.snapshot();
+      while (((Number) metrics.get("gc_phase_samples_total")).longValue() == 0
+          && System.nanoTime() < end) {
+        Thread.sleep(90);
+        metrics = RuntimeTelemetry.snapshot();
+      }
+      metrics.put("threads_allocated_bytes_for_1000_pool_frames", bytes);
+      metrics.put("sum", 499500L);
+      metrics.put("confirmed_virtual_io_thread", true);
+      metrics.put(
+          "actual_collector",
+          ManagementFactory.getGarbageCollectorMXBeans().stream().map(c -> c.getName()).toList());
+      System.out.println(AdminSupport.json(metrics));
+      verifyTelemetryIdempotentStop();
+    } finally {
+      RuntimeTelemetry.stop();
+      if (prevGcPhases == null) {
+        System.clearProperty("p18.telemetry.gcPhases");
+      } else {
+        System.setProperty("p18.telemetry.gcPhases", prevGcPhases);
       }
     }
-    for (int i = 0; i < 3; i++) {
-      retained = new byte[3 * 1024 * 1024];
-      System.gc();
-    }
-    long end = System.nanoTime() + 3_000_000_000L;
-    var metrics = RuntimeTelemetry.snapshot();
-    while (((Number) metrics.get("gc_phase_samples_total")).longValue() == 0
-        && System.nanoTime() < end) {
-      Thread.sleep(90);
-      metrics = RuntimeTelemetry.snapshot();
-    }
-    metrics.put("threads_allocated_bytes_for_1000_pool_frames", bytes);
-    metrics.put("sum", 499500L);
-    metrics.put("confirmed_virtual_io_thread", true);
-    metrics.put(
-        "actual_collector",
-        ManagementFactory.getGarbageCollectorMXBeans().stream().map(c -> c.getName()).toList());
-    System.out.println(AdminSupport.json(metrics));
-    verifyTelemetryIdempotentStop();
   }
 }

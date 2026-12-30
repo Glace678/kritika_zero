@@ -9,6 +9,7 @@ import java.sql.*;
 import java.util.*;
 import java.util.regex.Pattern;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
@@ -235,23 +236,30 @@ public final class TownShopSync {
 
   private record Sale(long gold, TownStackSaleJournal.Sale journal, long ticket) {}
 
+  private static boolean isUnsellableFlag(String flag) {
+    return flag != null
+        && Set.of("false", "no", "n", "0").contains(flag.trim().toLowerCase(Locale.ROOT));
+  }
+
   private static Sale sellInventorySlot(
       Connection connection, Database db, long id, String vendor, int a, int b, int n, long wallet)
       throws Exception {
+    String expireGuard =
+        org.jfzr.economy.TradeModels.columnExists(connection, "character_inventory", "expire_time")
+            ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
+            : "";
     try (var findCharacterInventory =
         connection.prepareStatement(
             "SELECT v.id,v.stack_count,i.SellPrice,i.PriceCategory,i.Grade,CAST(i.ItemLevel"
                 + " AS INTEGER),i.CanSellTotheShop,i.Id FROM character_inventory v JOIN ItemInfo i"
                 + " ON i.row_id=v.item_row_id WHERE v.character_id=? AND v.tab=? AND"
-                + " v.slot_index=? AND v.equipped=0")) {
+                + " v.slot_index=? AND v.equipped=0"
+                + expireGuard)) {
       findCharacterInventory.setLong(1, id);
       findCharacterInventory.setInt(2, a);
       findCharacterInventory.setInt(3, b);
       try (var rows2 = findCharacterInventory.executeQuery()) {
-        if (!rows2.next()
-            || rows2.getInt(2) < n
-            || Set.of("false", "no", "0")
-                .contains(String.valueOf(rows2.getString(7)).toLowerCase(Locale.ROOT))) {
+        if (!rows2.next() || rows2.getInt(2) < n || isUnsellableFlag(rows2.getString(7))) {
           throw new IllegalArgumentException("Item cannot be sold");
         }
 
@@ -294,37 +302,20 @@ public final class TownShopSync {
       price =
           org.jfzr.balance.SoloEconomy.sell(
               item.getInt(6), item.getString(5), item.getString(4));
-      verifyFallbackSellPrice(connection, item.getString(8), price);
     }
     if (price <= 0) {
       throw new IllegalArgumentException("Unsellable item");
     }
+    verifySellPriceWithinBuyFloor(connection, item.getString(8), price);
     return price;
   }
 
-  private static void verifyFallbackSellPrice(
-      Connection connection, String itemId, long fallbackPrice) throws SQLException {
-    if (fallbackPrice <= 0 || itemId == null || itemId.isBlank()) {
-      return;
-    }
-    try (var query =
-        connection.prepareStatement(
-            "SELECT MIN(CAST(si.Price_Gold AS INTEGER)"
-                + " / CASE WHEN CAST(si.OutputItemStackCount AS INTEGER) > 0"
-                + " THEN CAST(si.OutputItemStackCount AS INTEGER) ELSE 1 END)"
-                + " FROM SellItem si"
-                + " WHERE si.OutputItemId=?"
-                + " AND (si.RowKind IS NULL OR si.RowKind='GOODS')"
-                + " AND CAST(si.Price_Gold AS INTEGER)>0")) {
-      query.setString(1, itemId);
-      try (var rows = query.executeQuery()) {
-        if (rows.next()) {
-          long minUnitBuyGold = rows.getLong(1);
-          if (!rows.wasNull() && fallbackPrice > minUnitBuyGold) {
-            throw new BusinessRejectionException("Fallback sell price exceeds shop buy price");
-          }
-        }
-      }
+  private static void verifySellPriceWithinBuyFloor(
+      Connection connection, String itemId, long sellPrice) throws SQLException {
+    OptionalLong minUnitBuyGold =
+        P12ContentCatalogDao.findMinUnitBuyGoldInConnection(connection, itemId);
+    if (minUnitBuyGold.isPresent() && sellPrice > minUnitBuyGold.getAsLong()) {
+      throw new BusinessRejectionException("Sell price exceeds shop buy price");
     }
   }
 

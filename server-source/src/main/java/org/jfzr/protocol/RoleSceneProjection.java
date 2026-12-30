@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
+import org.jfzr.data.dao.AwakeningProgressionDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.session.Session;
 import org.jfzr.protocol.RoleBusinessFrames.Snapshot;
@@ -227,6 +228,15 @@ final class RoleSceneProjection {
 
   private void putSceneProgression(
       Map<String, Object> lookup, Snapshot inputSnapshot, Scene inputScene) {
+    long characterId = inputSnapshot.character().id();
+    long tierAttackPower =
+        AwakeningProgressionDao.readTierAttackPower(this.ctx.database(), characterId);
+    AwakeningProgressionDao.State awakening =
+        AwakeningProgressionDao.read(this.ctx.database(), characterId);
+    List<Map<String, Object>> awakeningPoints =
+        List.of(
+            RoleAppearanceValues.m("Value", (long) awakening.awakeningPoints()),
+            RoleAppearanceValues.m("Value", 0L));
     lookup.putAll(
         RoleAppearanceValues.m(
             "PlayerSerial",
@@ -236,11 +246,11 @@ final class RoleSceneProjection {
             "CustomizingData",
             inputSnapshot.customizing(),
             "TierAttackPower",
-            0L,
+            tierAttackPower,
             "IsAwaken",
-            0L,
+            awakening.awakened() ? 1L : 0L,
             "AwakeningPoints",
-            inputSnapshot.dynamicInfo().get("AwakeningPoints"),
+            awakeningPoints,
             "GameSps",
             inputSnapshot.dynamicInfo().get("GameSps"),
             "GameOverClockSps",
@@ -254,9 +264,9 @@ final class RoleSceneProjection {
             "VehicleSerial",
             0L,
             "BaseStatusSkillLevel",
-            this.panels.mastery(inputSnapshot.character().id()),
+            this.panels.mastery(characterId),
             "IsOvercome",
-            0L,
+            awakening.overcome() ? 1L : 0L,
             "CatalapisExModeUseCount",
             0L,
             "IsBaseStatusChangedByBuff",
@@ -347,7 +357,9 @@ final class RoleSceneProjection {
             "SelectedTitleIds",
             this.panels.selectedTitleIds(inputSnapshot),
             "IsOvercome",
-            0L,
+            AwakeningProgressionDao.read(this.ctx.database(), inputSnapshot.character().id()).overcome()
+                ? 1L
+                : 0L,
             "TransformNpcHash",
             0L));
   }

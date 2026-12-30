@@ -53,8 +53,10 @@ import org.jfzr.net.aoi.VillagePositionStream.ActionSync;
 import org.jfzr.party.PartyDungeonSync;
 import org.jfzr.party.PartyModels;
 import org.jfzr.party.PartyModels.LootRule;
+import org.jfzr.party.PartyModels.MemberProfile;
 import org.jfzr.party.PartyRuntimeService;
 import org.jfzr.protocol.InventoryItemBusiness;
+import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -62,6 +64,8 @@ import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
+import org.jfzr.world.stage.ParallelMazeRules;
+import org.jfzr.world.stage.StageReferences;
 
 public final class PhaseCMultiplayerRegression {
   private static void check(boolean cond, String msg) {
@@ -151,6 +155,7 @@ public final class PhaseCMultiplayerRegression {
   public static void main(String[] args) throws Exception {
     if (args.length == 1 && "--party-only".equals(args[0])) {
       testParty17OpcodesAndDungeonSync();
+      testPartyWireEncodingAndRealCharacterSnapshots();
       System.out.println("PASS 17 owned party operations, dungeon sync, leader notice and directory pages");
       return;
     }
@@ -166,6 +171,7 @@ public final class PhaseCMultiplayerRegression {
       testChatAccountRateLimitAndLruAntiDos(db, tmpDir);
       testAccountMuteEnforcement(db);
       testParty17OpcodesAndDungeonSync();
+      testPartyWireEncodingAndRealCharacterSnapshots();
       testAoiDefaultsAndMovementBroadcast();
       System.out.println("PASS: PhaseCMultiplayerRegression (chat + megaphone + rate-limit + audit + party 17-op + dungeon sync + AOI 0x66DC/0xA8B2/0x1379)");
     } finally {
@@ -590,7 +596,7 @@ public final class PhaseCMultiplayerRegression {
     testChatProtocolRawLengthFairPlay(db, sm, alice, bob, carol, dave, sink);
 
     List<Packet> worldPackets = new ArrayList<>();
-    Packet megaPkt = ChatSync.encodeUseMegaphone(1, 0, "LFG Boss!", "gold");
+    Packet megaPkt = ChatSync.encodeUseMegaphone(1, 0, "LFG Boss!", "standard");
     var rej = ChatSync.handleUseMegaphone(db, sm, carol, megaPkt, (s, t, sl) -> false, (p,
         pk) -> worldPackets.add(pk));
     check(rej.status() == Status.ITEM_REJECTED && worldPackets.isEmpty(), "megaphone verifier reject");
@@ -906,46 +912,84 @@ public final class PhaseCMultiplayerRegression {
     Session alice = makeSession(sm, 1, "Alice", "TownA", "S1", 0f, 0f);
     Session bob = makeSession(sm, 2, "Bob", "TownA", "S1", 10f, 0f);
     List<Packet> worldPackets = new ArrayList<>();
+    AtomicInteger verifierCalls = new AtomicInteger();
+    ChatSync.MegaphoneItemVerifier countingVerifier = (s, t, sl) -> {
+      verifierCalls.incrementAndGet();
+      return true;
+    };
 
-    Packet htmlPkt = ChatSync.encodeUseMegaphone(1, 0, "hello", "<font size='99'>");
-    var htmlRes = ChatSync.handleUseMegaphone(db, sm, alice, htmlPkt, (s, t, sl) -> true,
-        (p, pk) -> worldPackets.add(pk));
-    drain(alice, bob);
-    check(htmlRes.status() == Status.OK && worldPackets.size() == 2, "html design megaphone ok");
-    check("&lt;font size='99'&gt;".equals(decodeBroadcastPremiumType(worldPackets.get(0))),
-        "0x4E4A PremiumType escaped");
-    var megaHistory = ChatSync.recentHistory(db, Channel.MEGAPHONE, 1);
-    check(!megaHistory.isEmpty() && "&lt;font size='99'&gt;".equals(megaHistory.get(0).designType()),
-        "chat_audit_log designType escaped");
+    // 非白名单样式（含伪造横幅、HTML 注入与超长自定义串）在扣费前直接拒绝
+    int auditCountBefore = ChatSync.recentHistory(db, Channel.MEGAPHONE, 100).size();
+    String exact32 = "a".repeat(31) + "\uD83D\uDE00";
+    for (String rejectedDesign : List.of(
+        "SYSTEM_GM_BANNER", "PREMIUM_GOLD", "gold", "<font size='99'>", exact32, exact32 + "Z")) {
+      Packet badPkt = ChatSync.encodeUseMegaphone(1, 0, "hello", rejectedDesign);
+      var badRes = ChatSync.handleUseMegaphone(db, sm, alice, badPkt, countingVerifier,
+          (p, pk) -> worldPackets.add(pk));
+      drain(alice, bob);
+      check(badRes.status() == Status.INVALID_TEXT && worldPackets.isEmpty(),
+          "non-whitelist designType rejected with zero packets: " + rejectedDesign);
+    }
+    check(verifierCalls.get() == 0, "non-whitelist designType must not invoke verifier");
+    check(ChatSync.recentHistory(db, Channel.MEGAPHONE, 100).size() == auditCountBefore,
+        "non-whitelist designType must not write audit log");
 
-    worldPackets.clear();
-    for (String badDesign : List.of("a\nb", "gold\u200B", "\u202Egold", "\n")) {
+    // 保留控制符/格式符拒绝覆盖
+    for (String badDesign : List.of("a\nb", "gold\u200B", "\u202Egold", "\n", "standard\u200B", "\u202Estandard")) {
       Packet badPkt = ChatSync.encodeUseMegaphone(1, 0, "hi", badDesign);
-      var badRes = ChatSync.handleUseMegaphone(db, sm, bob, badPkt, (s, t, sl) -> true,
+      var badRes = ChatSync.handleUseMegaphone(db, sm, bob, badPkt, countingVerifier,
           (p, pk) -> worldPackets.add(pk));
       drain(alice, bob);
       check(badRes.status() == Status.INVALID_TEXT && worldPackets.isEmpty(),
           "control/format designType rejected with zero packets");
     }
+    check(verifierCalls.get() == 0, "control/format designType must not invoke verifier");
 
-    String exact32 = "a".repeat(31) + "\uD83D\uDE00";
-    assertMegaphoneDesign(db, sm, alice, bob, "emoji32", exact32, exact32);
-    assertMegaphoneDesign(db, sm, alice, bob, "emoji33", exact32 + "Z", exact32);
+    // 白名单样式（空串与 standard 大小写/首尾空白变体）放行并归一化
+    assertMegaphoneDesign(db, sm, alice, bob, alice, "std-trim", " Standard ", "standard");
+    assertMegaphoneDesign(db, sm, alice, bob, alice, "std-upper", "STANDARD", "standard");
+    assertMegaphoneDesign(db, sm, alice, bob, bob, "empty-design", "", "");
+    assertMegaphoneDesign(db, sm, alice, bob, bob, "blank-design", "   ", "");
+
+    // 保留文本转义 escapeMarkup 覆盖
+    check("&lt;font size='99'&gt;&amp;ok".equals(ChatSync.plain("<font size='99'>&ok")),
+        "plain() must still escape HTML markup");
+
+    // 普通频道路由校验 designType 合法性后强制清空为 ""
+    List<String> deliveredDesigns = new ArrayList<>();
+    ChatSync.ChannelDelivery designSink = (p, ch, sender, txt, d) -> deliveredDesigns.add(d);
+    var normalStd = ChatSync.sendChat(
+        db, sm, alice, new ChatRequest(Channel.GLOBAL, "", "normal std", "standard"), designSink);
+    drain(alice, bob);
+    check(normalStd.status() == Status.OK && deliveredDesigns.size() == 2
+        && deliveredDesigns.stream().allMatch(""::equals),
+        "normal channel must strip allowed designType to empty string");
+    var globalHistory = ChatSync.recentHistory(db, Channel.GLOBAL, 1);
+    check(!globalHistory.isEmpty() && "".equals(globalHistory.get(0).designType()),
+        "normal channel audit designType must be empty");
+
+    deliveredDesigns.clear();
+    var normalSpoof = ChatSync.sendChat(
+        db, sm, alice, new ChatRequest(Channel.VILLAGE, "", "normal spoof", "SYSTEM_GM_BANNER"), designSink);
+    drain(alice, bob);
+    check(normalSpoof.status() == Status.INVALID_TEXT && deliveredDesigns.isEmpty(),
+        "normal channel must reject non-whitelist designType");
   }
 
   private static void assertMegaphoneDesign(
-      Database db, SessionManager sm, Session alice, Session bob,
+      Database db, SessionManager sm, Session alice, Session bob, Session sender,
       String msg, String rawDesign, String expectedDesign) {
     List<Packet> worldPackets = new ArrayList<>();
     Packet pkt = ChatSync.encodeUseMegaphone(1, 0, msg, rawDesign);
-    var res = ChatSync.handleUseMegaphone(db, sm, bob, pkt, (s, t, sl) -> true,
+    var res = ChatSync.handleUseMegaphone(db, sm, sender, pkt, (s, t, sl) -> true,
         (p, pk) -> worldPackets.add(pk));
     drain(alice, bob);
     check(res.status() == Status.OK && worldPackets.size() == 2, msg + " megaphone ok");
     String wire = decodeBroadcastPremiumType(worldPackets.get(0));
-    check(expectedDesign.equals(wire)
-        && wire.codePoints().noneMatch(c -> c == 0xFFFD || Character.getType(c) == Character.SURROGATE),
-        msg + " surrogate pair intact on wire");
+    check(expectedDesign.equals(wire), msg + " normalized design on wire: expected=" + expectedDesign + " got=" + wire);
+    var megaHistory = ChatSync.recentHistory(db, Channel.MEGAPHONE, 1);
+    check(!megaHistory.isEmpty() && expectedDesign.equals(megaHistory.get(0).designType()),
+        msg + " chat_audit_log designType normalized");
   }
 
   private static void testUnicodeProfanityMasking() {
@@ -1182,9 +1226,12 @@ public final class PhaseCMultiplayerRegression {
     check(seen.equals(PartyModels.PARTY_C2S_OPCODES), "expected all 17 party ops, got " + seen.size());
     testPartyCharacterUnbindAndSessionGuards();
     testEnterWaitingStateMachine();
+    testPartyDungeonLifecycleClosure();
     testPartyWarpGateValidationAndConcurrency();
     testPartyInviteLifecycleTtlAndGating();
     testPartyDungeonRuntimeSyncAndConcurrency();
+    testPartyBoundaryDefectFixes();
+    testPartyEntryReconnectAndDropGuards();
   }
 
   private static void testPartyCharacterUnbindAndSessionGuards() {
@@ -1596,8 +1643,14 @@ public final class PhaseCMultiplayerRegression {
       Session leader, Session applicant, int partySerial) {
     int atLeader = joinNotices(received, leader.characterId());
     int atMember = joinNotices(received, 2);
-    var result = parties.requestJoinParty(applicant, "Bob", "pw");
-    check(result.code() == 0, "member reference did not resolve an existing party");
+    var nonLeaderRes = parties.requestJoinParty(applicant, "Bob", "pw");
+    check(nonLeaderRes.status() == PartyModels.Status.INVALID_TARGET && nonLeaderRes.code() == 6,
+        "non-leader member reference must be rejected with INVALID_TARGET");
+    check(joinNotices(received, leader.characterId()) == atLeader
+        && joinNotices(received, 2) == atMember,
+        "rejected non-leader join must not push 0x860F");
+    var result = parties.requestJoinParty(applicant, "Alice", "pw");
+    check(result.code() == 0, "leader reference did not resolve an existing party");
     check(joinNotices(received, leader.characterId()) == atLeader + 1 && joinNotices(received,
         2) == atMember,
         "ordinary join notice did not reach the current leader");
@@ -1922,6 +1975,255 @@ public final class PhaseCMultiplayerRegression {
     check(secondRun != null && !firstRunId.equals(secondRun.runId())
         && secondRun.waveIndex() == 1, "new runId created after completion");
     checkWaitingReset(f.parties(), f.partySerial(), "post-complete restart");
+  }
+
+  private static void testPartyDungeonLifecycleClosure() {
+    testEnterWaitingTimeoutAutoRollbackAndLazyRecovery();
+    testVillageReturnAndCompleteByCharReleaseRunLock();
+    testStaleRunWatchdogPreventsDeadlock();
+    testRuntimeSyncFacadeMethodsAndListenerHooks();
+  }
+
+  private static void testEnterWaitingTimeoutAutoRollbackAndLazyRecovery() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    AtomicLong clockNs = new AtomicLong(10_000_000_000L);
+    PartyRuntimeService parties = makePartyServiceWithClock(
+        sessions,
+        (peer, pkt) -> rxOps.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()),
+        clockNs::get);
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 3, "Carol", "TownA", "S1", 8f, 0f);
+    int partySerial = parties.createParty(alice, "TimeoutRun", "TownA", 101, "TownA", 2, 4, "", true)
+        .party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    parties.invite(alice, "Carol");
+    parties.respondInvite(carol, 0);
+    rxOps.values().forEach(List::clear);
+
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.NOT_READY,
+        "timeout case enters waiting with 2/3 ready");
+
+    clockNs.addAndGet(PartyModels.ENTER_WAITING_TTL_NS - 1L);
+    check(parties.tickMaintenance() == 0, "before TTL tickMaintenance does not cancel waiting");
+    check(parties.getPartyInfo(partySerial).enterWaiting(), "waiting still active before TTL");
+    check(cancelWaitingNotices(rxOps, 1) == 0, "no 0x79B2 before TTL");
+
+    clockNs.addAndGet(2L);
+    check(parties.tickMaintenance() == 1, "after TTL tickMaintenance reconciles 1 party");
+    checkWaitingReset(parties, partySerial, "enter waiting timeout");
+    for (int id : List.of(1, 2, 3)) {
+      check(cancelWaitingNotices(rxOps, id) == 1, "member " + id + " received 0x79B2 on timeout");
+    }
+
+    rxOps.values().forEach(List::clear);
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    parties.setReady(carol, true);
+    check(parties.startEnterWaiting(alice, 2).status() == PartyModels.Status.OK,
+        "party can immediately re-launch after waiting timeout");
+    check(rxOps.get(3).contains(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING), "0xD68F sent after recovery");
+    check(parties.completePartyRun(partySerial).completed(), "completePartyRun releases run");
+
+    // Lazy timeout triggered by setReady without calling tickMaintenance
+    rxOps.values().forEach(List::clear);
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    check(parties.startEnterWaiting(alice, 3).status() == PartyModels.Status.NOT_READY,
+        "second waiting started for lazy timeout");
+    rxOps.values().forEach(List::clear);
+    clockNs.addAndGet(PartyModels.ENTER_WAITING_TTL_NS + 1L);
+    check(parties.setReady(carol, true).status() == PartyModels.Status.OK,
+        "lazy setReady succeeds after waiting timeout");
+    var afterLazy = parties.getPartyInfo(partySerial);
+    check(!afterLazy.enterWaiting() && !memberReady(afterLazy, 1) && !memberReady(afterLazy, 2)
+        && memberReady(afterLazy, 3), "lazy timeout cleared waiting and previous ready flags");
+    for (int id : List.of(1, 2, 3)) {
+      List<Integer> ops = rxOps.get(id);
+      int cancelIdx = ops.indexOf(PartyModels.OP_S2C_CANCEL_ENTER_WAITING);
+      int readyIdx = ops.lastIndexOf(PartyModels.OP_S2C_CHANGE_ENTER_WAITING_STATE);
+      check(cancelIdx >= 0 && readyIdx > cancelIdx,
+          "lazy timeout sent 0x79B2 before 0x6C94 for member " + id);
+      check(!ops.contains(PartyModels.OP_S2C_COMPLETE_ENTER_WAITING),
+          "lazy timeout did not launch expired waiting");
+    }
+  }
+
+  private static void testVillageReturnAndCompleteByCharReleaseRunLock() {
+    var f = makeThreeMemberParty();
+    List<String> events = new ArrayList<>();
+    f.parties().setDungeonEventListener(new PartyDungeonSync.DungeonEventListener() {
+      @Override public void onRunStarted(PartyDungeonSync.RunSnapshot run) {
+        events.add("start:" + run.runId());
+      }
+      @Override public void onRunCompleted(PartyDungeonSync.RunSnapshot run) {
+        events.add("complete:" + run.runId());
+      }
+    });
+    f.parties().setReady(f.alice(), true);
+    f.parties().setReady(f.bob(), true);
+    f.parties().setReady(f.carol(), true);
+    check(f.parties().startEnterWaiting(f.alice(), 1).status() == PartyModels.Status.OK,
+        "first run launched");
+    PartyDungeonSync ds = f.parties().dungeonSync();
+    String firstRunId = ds.snapshot(f.partySerial()).runId();
+    check(ds.hasActiveRun(f.partySerial()), "first run active");
+
+    var blockedRestart = f.parties().startEnterWaiting(f.alice(), 2);
+    check(blockedRestart.status() == PartyModels.Status.INVALID_STATE
+        && "RUN_IN_PROGRESS".equals(blockedRestart.message()),
+        "active run blocks startEnterWaiting with RUN_IN_PROGRESS");
+
+    f.parties().notifyMemberStageChanged(f.alice(), "TownA", true);
+    check(ds.hasActiveRun(f.partySerial()), "1/3 returned keeps run active");
+    f.parties().notifyMemberStageChanged(f.bob(), "TownA", true);
+    check(ds.hasActiveRun(f.partySerial()), "2/3 returned keeps run active");
+    f.parties().notifyMemberStageChanged(f.carol(), "TownA", true);
+    check(!ds.hasActiveRun(f.partySerial()), "3/3 returned releases RUN_IN_PROGRESS lock");
+    check(events.stream().filter(e -> e.equals("complete:" + firstRunId)).count() == 1,
+        "onRunCompleted fired once when last member returned to village");
+
+    // Idempotent duplicate notifications
+    f.parties().notifyMemberStageChanged(f.carol(), "TownA", true);
+    f.parties().completePartyRunByChar(f.alice().characterId());
+    check(events.stream().filter(e -> e.equals("complete:" + firstRunId)).count() == 1,
+        "duplicate completion does not double-fire onRunCompleted");
+
+    f.parties().setReady(f.alice(), true);
+    f.parties().setReady(f.bob(), true);
+    f.parties().setReady(f.carol(), true);
+    check(f.parties().startEnterWaiting(f.alice(), 2).status() == PartyModels.Status.OK,
+        "second run launched without disbanding party");
+    String secondRunId = ds.snapshot(f.partySerial()).runId();
+    check(!firstRunId.equals(secondRunId) && ds.hasActiveRun(f.partySerial()),
+        "second run generated distinct runId");
+
+    var done2 = f.parties().completePartyRunByChar(f.bob().characterId());
+    check(done2 != null && done2.completed() && !ds.hasActiveRun(f.partySerial()),
+        "completePartyRunByChar releases lock");
+    check(events.stream().filter(e -> e.equals("complete:" + secondRunId)).count() == 1,
+        "onRunCompleted fired once for second run");
+
+    f.parties().setReady(f.alice(), true);
+    f.parties().setReady(f.bob(), true);
+    f.parties().setReady(f.carol(), true);
+    check(f.parties().startEnterWaiting(f.alice(), 3).status() == PartyModels.Status.OK,
+        "third run launched after completePartyRunByChar");
+    String thirdRunId = ds.snapshot(f.partySerial()).runId();
+    check(!secondRunId.equals(thirdRunId), "third run generated distinct runId");
+    check(ds.completeRunByRunId(thirdRunId).completed() && !ds.hasActiveRun(f.partySerial()),
+        "completeRunByRunId releases lock");
+    check(ds.completeRunByRunId(thirdRunId).completed(), "completeRunByRunId is idempotent");
+    check(events.stream().filter(e -> e.equals("complete:" + thirdRunId)).count() == 1,
+        "onRunCompleted fired once for third run");
+  }
+
+  private static void testStaleRunWatchdogPreventsDeadlock() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    AtomicLong clockNs = new AtomicLong(20_000_000_000L);
+    PartyRuntimeService parties = makePartyServiceWithClock(
+        sessions,
+        (peer, pkt) -> rxOps.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()),
+        clockNs::get);
+    List<String> aborted = new ArrayList<>();
+    parties.setDungeonEventListener(new PartyDungeonSync.DungeonEventListener() {
+      @Override public void onRunAborted(PartyDungeonSync.RunSnapshot run, String reason) {
+        aborted.add(run.runId() + ":" + reason);
+      }
+    });
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "TownA", "S1", 5f, 0f);
+    int partySerial = parties.createParty(alice, "StaleRun", "TownA", 101, "TownA", 1, 4, "", true)
+        .party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.OK, "stale test run launched");
+    String firstRunId = parties.dungeonSync().snapshot(partySerial).runId();
+    alice.villageEntry(false);
+    alice.currentStage("DungeonA");
+    bob.villageEntry(false);
+    bob.currentStage("DungeonA");
+
+    clockNs.addAndGet(PartyModels.RUN_MAX_IDLE_TTL_NS - 1L);
+    check(parties.startEnterWaiting(alice, 2).status() == PartyModels.Status.INVALID_STATE,
+        "before max idle TTL run stays active");
+
+    clockNs.addAndGet(2L);
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    check(parties.startEnterWaiting(alice, 2).status() == PartyModels.Status.OK,
+        "past max idle TTL stale run auto-aborted and new run launched");
+    check(aborted.equals(List.of(firstRunId + ":STALE_IDLE_TIMEOUT")),
+        "onRunAborted fired with STALE_IDLE_TIMEOUT");
+    check(!firstRunId.equals(parties.dungeonSync().snapshot(partySerial).runId()),
+        "new runId created after stale run abort");
+  }
+
+  private static void testRuntimeSyncFacadeMethodsAndListenerHooks() {
+    var f = makeThreeMemberParty();
+    List<String> events = new ArrayList<>();
+    f.parties().setDungeonEventListener(new PartyDungeonSync.DungeonEventListener() {
+      @Override public void onMemberVitalsChanged(
+          PartyDungeonSync.RunSnapshot run, PartyDungeonSync.MemberVitals vitals) {
+        events.add("vitals:" + vitals.characterId() + ":" + vitals.hp() + "/" + vitals.mp());
+      }
+      @Override public void onDropAssigned(
+          PartyDungeonSync.RunSnapshot run, PartyDungeonSync.DropAssignment drop) {
+        events.add("drop:" + drop.ownerCharId() + ":" + drop.rule());
+      }
+      @Override public void onRunAborted(PartyDungeonSync.RunSnapshot run, String reason) {
+        events.add("abort:" + reason);
+      }
+    });
+    f.parties().setReady(f.alice(), true);
+    f.parties().setReady(f.bob(), true);
+    f.parties().setReady(f.carol(), true);
+    check(f.parties().startEnterWaiting(f.alice(), 1).status() == PartyModels.Status.OK,
+        "facade test run launched");
+    f.rxOps().values().forEach(List::clear);
+
+    var lootRes = f.parties().updateLootRule(f.alice(), LootRule.LEADER_MASTER);
+    check(lootRes.status() == PartyModels.Status.OK
+        && lootRes.party().lootRule() == LootRule.LEADER_MASTER,
+        "updateLootRule updates party loot rule");
+    check(f.rxOps().get(2).contains(PartyModels.OP_S2C_PARTY_INFO_RESULT),
+        "updateLootRule broadcasts 0x901F");
+    var drop = f.parties().dungeonSync().assignDrop(f.partySerial(), "facade-drop-1", "Relic_A", 1, 2);
+    check(drop != null && drop.ownerCharId() == 1 && drop.rule() == LootRule.LEADER_MASTER,
+        "loot rule synced into active dungeon run");
+
+    var synced = f.parties().syncMemberState(f.bob(), 640L, 1200L, 180, 400, 35, 4);
+    var bobSnap = findMemberSnap(synced, 2);
+    check(bobSnap.hp() == 640L && bobSnap.maxHp() == 1200L && bobSnap.mp() == 180
+        && bobSnap.level() == 35 && bobSnap.classType() == 4,
+        "syncMemberState updates party snapshot");
+    check(events.contains("vitals:2:640/180") && events.contains("drop:1:LEADER_MASTER"),
+        "syncMemberState and assignDrop triggered listener callbacks");
+
+    check(f.parties().broadcastMemberMove(f.alice(), 10.5f, 1.0f, -3.5f) == 2,
+        "broadcastMemberMove delivers to 2 peers");
+    check(f.rxOps().get(2).contains(PartyModels.OP_S2C_MEMBER_SYNC_POSITION)
+        && f.rxOps().get(3).contains(PartyModels.OP_S2C_MEMBER_SYNC_POSITION),
+        "broadcastMemberMove sent 0x05C5 to peers");
+
+    check(f.parties().broadcastMemberVillageChange(f.alice(), "TownB") == 2,
+        "broadcastMemberVillageChange delivers to 2 peers");
+    check("TownB".equals(findMemberSnap(f.parties().getPartyInfo(f.partySerial()), 1).villageId()),
+        "broadcastMemberVillageChange updated member villageId");
+    check(f.rxOps().get(2).contains(PartyModels.OP_S2C_MEMBER_CHANGE_VILLAGE)
+        && f.rxOps().get(3).contains(PartyModels.OP_S2C_MEMBER_CHANGE_VILLAGE),
+        "broadcastMemberVillageChange sent 0x56A4 to peers");
+
+    check(f.parties().disbandParty(f.alice()).status() == PartyModels.Status.OK, "disbandParty ok");
+    check(events.contains("abort:PARTY_DISBANDED"), "disbandParty fired onRunAborted");
   }
 
   private static int warpGateNotices(Map<Integer, List<Integer>> rxOps, int charId) {
@@ -2442,6 +2744,7 @@ public final class PhaseCMultiplayerRegression {
     testRuntimeLootRuleAndConfigJoinGuards();
     testConcurrentEnterWaitingSingleRunId();
     testConcurrentMemberMutationWithDropsAndDamage();
+    testPartyParallelMazeAndReconnectLoop();
   }
 
   private static void testRuntimeLeaderTransferLeaveAndDropSync() {
@@ -2752,5 +3055,1194 @@ public final class PhaseCMultiplayerRegression {
     check("v".equals(VillagePositionStream.decodeActionSync(bobPkts.get(2).body()).params().get("k")),
         "0x66DC params roundtrip");
     check(far.characterId() == 3 && otherTown.characterId() == 4, "far and otherTown untouched");
+  }
+
+  private static void testPartyWireEncodingAndRealCharacterSnapshots() {
+    SessionManager sm = new SessionManager();
+    Session alpha = makeSession(sm, 501, "acc_alpha", "TownA", "S1", 0f, 0f);
+    Session beta = makeSession(sm, 502, "acc_beta", "TownA", "S1", 5f, 0f);
+    Session gamma = makeSession(sm, 503, "acc_gamma", "TownB", "S1", 10f, 0f);
+
+    Map<Integer, MemberProfile> profiles = Map.of(
+        501, new MemberProfile("BladeMaster", 4, 65, 18500L, 22000L, 3100, 4000, 950000L, 18500, 420, 88, 3, true),
+        502, new MemberProfile("ShadowMage", 7, 58, 14200L, 16000L, 2900, 3500, 720000L, 14100, 310, 64, 2, false),
+        503, new MemberProfile("FrostArcher", 9, 60, 15100L, 17500L, 2500, 3000, 810000L, 16200, 355, 72, 1, true));
+
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sm, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        s -> profiles.get(s.characterId()));
+
+    var created = parties.createParty(alpha, "AbyssRun", "TownA", 77, "TownA", 3, 4, "sec", false);
+    check(created.status() == PartyModels.Status.OK, "real profile createParty ok");
+    int partySerial = created.party().partySerial();
+    parties.setLootRule(alpha, LootRule.ROUND_ROBIN);
+
+    // 1. Verify 0x901F (PartyInfoResult) byte-for-byte decode
+    Packet infoPkt = lastPacketOf(rx.get(501), PartyModels.OP_S2C_PARTY_INFO_RESULT);
+    decodeAndVerifyPartyInfoResult(infoPkt, partySerial, "AbyssRun", "TownA", "TownA", "3",
+        1, 4, true, true, "", false, List.of("BladeMaster"), List.of(4), List.of(65),
+        List.of(18500L), List.of(22000L), List.of(3100), List.of(4000));
+
+    // 2. Verify 0xFE29 (PlayerListForInviteResult) byte-for-byte decode
+    parties.handle(alpha, new Packet(PartyModels.OP_C2S_REQUEST_PLAYER_LIST_FOR_INVITE, new byte[0]));
+    Packet playerListPkt = lastPacketOf(rx.get(501), PartyModels.OP_S2C_PLAYER_LIST_FOR_INVITE_RESULT);
+    decodeAndVerifyPlayerListForInvite(playerListPkt, Map.of(
+        "ShadowMage", new int[] {7, 58},
+        "FrostArcher", new int[] {9, 60}));
+
+    // 3. Invite by real character name & verify 0xE1DD (Invite) byte-for-byte decode
+    check(parties.invite(alpha, "acc_beta").status() == PartyModels.Status.TARGET_OFFLINE,
+        "invite by raw account name must fail when character name differs");
+    check(parties.invite(alpha, "ShadowMage").status() == PartyModels.Status.OK,
+        "invite by real character name succeeds");
+    Packet invitePkt = lastPacketOf(rx.get(502), PartyModels.OP_S2C_INVITE);
+    decodeAndVerifyInvite(invitePkt, 0, "BladeMaster", "ShadowMage", "AbyssRun",
+        3, true, "TownA", 3, 4, 18500, 950000L, 420, 88, 65, true);
+
+    // 4. Accept invite & verify 0xF224 (Add) byte-for-byte decode
+    check(parties.respondInvite(beta, 0).status() == PartyModels.Status.OK, "ShadowMage accepts invite");
+    Packet addPkt = lastPacketOf(rx.get(501), PartyModels.OP_S2C_ADD);
+    decodeAndVerifyAdd(addPkt, beta.playerSerial(), "ShadowMage", 58, 14200L, 16000L,
+        2900, 3500, "TownA", 7, 2, false, 720000L, 310, 64);
+
+    // 5. Verify 0x1691 (PartyInfoListResult) byte-for-byte decode (no duplicate 4-byte struct header)
+    PacketWriter listW = new PacketWriter().u32(10).u32(0).u8(0);
+    PartyModels.writeWString(listW, "");
+    listW.u32(0);
+    PartyModels.writeWString(listW, "");
+    listW.u32(0);
+    parties.handle(gamma, new Packet(PartyModels.OP_C2S_REQUEST_PARTY_INFO_LIST, listW.toByteArray()));
+    Packet listPkt = lastPacketOf(rx.get(503), PartyModels.OP_S2C_PARTY_INFO_LIST_RESULT);
+    decodeAndVerifyPartyInfoList(listPkt, partySerial, "AbyssRun", 1,
+        List.of("BladeMaster", "ShadowMage"), List.of(4, 7), List.of(65, 58));
+
+    // 6. Verify join request, accept join, transfer leader, and kick by real character names
+    check(parties.requestJoinParty(gamma, "BladeMaster", "sec").status() == PartyModels.Status.OK,
+        "requestJoinParty matches leader by real character name");
+    check(parties.acceptJoinParty(alpha, "FrostArcher", true).status() == PartyModels.Status.OK,
+        "acceptJoinParty matches requester by real character name");
+    check(parties.transferLeader(alpha, "ShadowMage").status() == PartyModels.Status.OK,
+        "transferLeader matches member by real character name");
+    check(parties.kick(beta, "FrostArcher").status() == PartyModels.Status.OK,
+        "kick matches member by real character name");
+
+    // 7. Verify explicit PartySnapshot.benefitType string round-trip in 0x901F
+    var snapWithBenefit = new PartyModels.PartySnapshot(
+        partySerial, "", "BenefitParty", "TownA", 77, "TownA", 2, 4, false, true,
+        LootRule.ROUND_ROBIN, 501, "BladeMaster", false, 0,
+        created.party().members(), "PC_CAFE_BUFF");
+    decodeAndVerifyPartyInfoResult(
+        PartyModels.encodePartyInfoResult(snapWithBenefit, true),
+        partySerial, "BenefitParty", "TownA", "TownA", "2", 1, 4, true, false,
+        "PC_CAFE_BUFF", true, List.of("BladeMaster"), List.of(4), List.of(65),
+        List.of(18500L), List.of(22000L), List.of(3100), List.of(4000));
+
+    // 8. Verify GameContext production constructor reads CharacterDao + Session live status/vitals
+    verifyGameContextCharacterProfileResolution();
+  }
+
+  private static void verifyGameContextCharacterProfileResolution() {
+    Path dir = null;
+    try {
+      dir = Files.createTempDirectory("jfzr-party-ctx-");
+      Path dbPath = dir.resolve("party-ctx.db");
+      Path emptyRes = Files.createDirectories(dir.resolve("res"));
+      try (Database ctxDb = new Database(dbPath.toString())) {
+        ctxDb.applySchema();
+        try (Connection conn = ctxDb.open(); Statement st = conn.createStatement()) {
+          st.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT)");
+          st.execute("CREATE TABLE IF NOT EXISTS Sector(row_id INTEGER PRIMARY KEY, Id TEXT,"
+              + " _parent_table TEXT, _parent_row_id TEXT, _ordinal INTEGER)");
+          st.executeUpdate("INSERT INTO account(id,login,password_hash,publisher) VALUES(701,'login_user_1','h','t')");
+          st.executeUpdate("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold,dia,"
+              + "created_at,updated_at) VALUES(701,701,0,'CrimsonBlade',6,70,0,0,0,'2026-01-01','2026-01-01')");
+        }
+        try (GameContext ctx = openSlashContext(ctxDb, emptyRes)) {
+          PartyRuntimeService liveParties = new PartyRuntimeService(ctx);
+          Session s = makeSession(ctx.sessions(), 701, "login_user_1", "TownA", "S1", 0f, 0f);
+          s.actorStatusValues(Map.of(
+              "MaxHp", 32000.0,
+              "MaxMp", 4500.0,
+              "TierAttackPower", 21000.0,
+              "VillageDps", 1250000.0,
+              "OverPower", 510.0,
+              "Fatigue", 95.0,
+              "BenefitType", 2.0,
+              "IsOvercome", 1.0));
+          s.combatPlayerHp(29000.0);
+          s.combatPlayerMp(3800.0);
+          var res = liveParties.createParty(s, "LiveRun", "TownA", 1, "TownA", 1, 4, "", false);
+          check(res.status() == PartyModels.Status.OK, "GameContext createParty ok");
+          var member = res.party().members().get(0);
+          check("CrimsonBlade".equals(member.name())
+              && !"login_user_1".equals(member.name()),
+              "GameContext resolver uses real CharacterDao name, got " + member.name());
+          check(member.classType() == 6 && member.level() == 70,
+              "GameContext resolver uses real classId=6 level=70");
+          check(member.hp() == 29000L && member.maxHp() == 32000L
+              && member.mp() == 3800 && member.maxMp() == 4500,
+              "GameContext resolver uses real session HP/MP vitals");
+          check(member.tierAttackPower() == 21000 && member.overPower() == 510
+              && member.dps() == 1250000L && member.fatigue() == 95
+              && member.benefitType() == 2 && member.isOvercome(),
+              "GameContext resolver uses real combat status metrics");
+        }
+      }
+    } catch (Exception ex) {
+      throw new AssertionError("verifyGameContextCharacterProfileResolution failed", ex);
+    } finally {
+      if (dir != null) {
+        try {
+          Files.deleteIfExists(dir.resolve("party-ctx.db"));
+          Files.deleteIfExists(dir.resolve("res"));
+          Files.deleteIfExists(dir);
+        } catch (Exception ignored) {
+          // Best-effort cleanup of temp directory.
+        }
+      }
+    }
+  }
+
+  private static Packet lastPacketOf(List<Packet> packets, int opcode) {
+    check(packets != null, "packet list missing for opcode 0x" + Integer.toHexString(opcode));
+    for (int i = packets.size() - 1; i >= 0; i--) {
+      if (packets.get(i).opcode() == opcode) {
+        return packets.get(i);
+      }
+    }
+    throw new AssertionError("missing packet opcode 0x" + Integer.toHexString(opcode));
+  }
+
+  private static void decodeAndVerifyPartyInfoResult(
+      Packet pkt, int expectedSerial, String expectedTitle, String expectedRegion,
+      String expectedStage, String expectedDiff, int expectedMembers, int expectedMaxMembers,
+      boolean expectedMine, boolean expectedHasPw, String expectedBenefit, boolean expectedAuto,
+      List<String> names, List<Integer> classes, List<Integer> levels,
+      List<Long> hps, List<Long> maxHps, List<Integer> mps, List<Integer> maxMps) {
+    PacketReader r = new PacketReader(pkt.body());
+    check(r.u16() == PartyModels.TAG_PARTY_INFO_FIELD, "0x901F top field tag");
+    check(r.u16() == PartyModels.TAG_PARTY_INFO_TYPE, "0x901F top type tag");
+    verifyPartyInfoBody(r, expectedSerial, expectedTitle, expectedRegion, expectedStage,
+        expectedDiff, expectedMembers, expectedMaxMembers, expectedMine, expectedHasPw,
+        expectedBenefit, expectedAuto, names, classes, levels, hps, maxHps, mps, maxMps);
+    check(r.remaining() == 0, "0x901F remaining bytes must be 0, got " + r.remaining());
+  }
+
+  private static void verifyPartyInfoBody(
+      PacketReader r, int expectedSerial, String expectedTitle, String expectedRegion,
+      String expectedStage, String expectedDiff, int expectedMembers, int expectedMaxMembers,
+      boolean expectedMine, boolean expectedHasPw, String expectedBenefit, boolean expectedAuto,
+      List<String> names, List<Integer> classes, List<Integer> levels,
+      List<Long> hps, List<Long> maxHps, List<Integer> mps, List<Integer> maxMps) {
+    check((int) r.u32() == expectedSerial, "PartySerial match");
+    check(expectedTitle.equals(PartyModels.readWString(r)), "Title match");
+    check(expectedRegion.equals(PartyModels.readWString(r)), "Region match");
+    check(expectedStage.equals(PartyModels.readWString(r)), "Stage match");
+    check(expectedDiff.equals(PartyModels.readWString(r)), "Difficulty match");
+    int memberCount = (int) r.u32();
+    check(memberCount == expectedMembers, "MemberCount match");
+    check((int) r.u32() == expectedMaxMembers, "MaxMemberCount match");
+    check((r.u8() != 0) == expectedMine, "IsMyParty match");
+    check(r.u16() == PartyModels.TAG_PARTY_MEMBERS_FIELD, "PartyMembers field tag");
+    check(r.u16() == PartyModels.TAG_ARRAY_TYPE, "PartyMembers array type tag");
+    check((int) r.u32() == memberCount, "PartyMembers array length");
+    for (int i = 0; i < memberCount; i++) {
+      check(r.u16() == OpcodeHash.hash16("item_" + i), "PartyMembers item_" + i + " tag");
+      int elemType = r.u16();
+      check(elemType == PartyModels.TAG_PARTY_MEMBER_TYPE
+          && elemType != PartyModels.TAG_PARTY_INFO_TYPE,
+          "PartyMembers elemType16 must not reuse TAG_PARTY_INFO_TYPE");
+      r.u32(); // actorSerial
+      check(names.get(i).equals(PartyModels.readWString(r)), "member name match");
+      check((int) r.u32() == classes.get(i), "member classType match");
+      check((int) r.u32() == levels.get(i), "member level match");
+      long hp = r.u64();
+      long maxHp = r.u64();
+      int mp = (int) r.u32();
+      int maxMp = (int) r.u32();
+      if (hps != null) {
+        check(hp == hps.get(i) && maxHp == maxHps.get(i)
+            && mp == mps.get(i) && maxMp == maxMps.get(i), "member hp/mp match");
+      }
+      r.u8(); // isLeader
+      r.u8(); // isReady
+      PartyModels.readWString(r); // villageId
+    }
+    check((r.u8() != 0) == expectedHasPw, "HasPassword match");
+    String benefit = PartyModels.readWString(r);
+    check(expectedBenefit.equals(benefit)
+        && !"FREE_FOR_ALL".equals(benefit) && !"ROUND_ROBIN".equals(benefit),
+        "BenefitType must not be LootRule enum, got " + benefit);
+    check((r.u8() != 0) == expectedAuto, "IsAutoAccept match");
+  }
+
+  private static void decodeAndVerifyPartyInfoList(
+      Packet pkt, int expectedSerial, String expectedTitle, int expectedTotal,
+      List<String> names, List<Integer> classes, List<Integer> levels) {
+    PacketReader r = new PacketReader(pkt.body());
+    check(r.u16() == PartyModels.TAG_PARTY_LIST_FIELD, "0x1691 PartyList field tag");
+    check(r.u16() == PartyModels.TAG_ARRAY_TYPE, "0x1691 PartyList array type tag");
+    int count = (int) r.u32();
+    check(count == 1, "0x1691 page size");
+    check(r.u16() == OpcodeHash.hash16("item_0"), "0x1691 item_0 tag");
+    check(r.u16() == PartyModels.TAG_PARTY_INFO_TYPE, "0x1691 item_0 elemType16");
+    // Must immediately read PartySerial, NOT a nested TAG_PARTY_INFO_FIELD (38743)
+    verifyPartyInfoBody(r, expectedSerial, expectedTitle, "TownA", "TownA", "3",
+        names.size(), 4, false, true, "", false, names, classes, levels, null, null, null, null);
+    check((int) r.u32() == expectedTotal, "0x1691 TotalCount match");
+    check(r.remaining() == 0, "0x1691 remaining bytes must be 0, got " + r.remaining());
+  }
+
+  private static void decodeAndVerifyInvite(
+      Packet pkt, int expectedResult, String expectedInviter, String expectedInvitee,
+      String expectedTitle, int expectedBenefit, boolean expectedHasPw, String expectedStage,
+      int expectedDiff, int expectedClass, int expectedTierAp, long expectedDps,
+      int expectedOverPower, int expectedFatigue, int expectedLevel, boolean expectedOvercome) {
+    PacketReader r = new PacketReader(pkt.body());
+    check((int) r.u32() == expectedResult, "0xE1DD Result");
+    check(expectedInviter.equals(PartyModels.readWString(r)), "0xE1DD Inviter");
+    check(expectedInvitee.equals(PartyModels.readWString(r)), "0xE1DD Invitee");
+    check(expectedTitle.equals(PartyModels.readWString(r)), "0xE1DD Title");
+    check((int) r.u32() == expectedBenefit, "0xE1DD InviterBenefitType");
+    check((r.u8() != 0) == expectedHasPw, "0xE1DD HasPassword");
+    check(expectedStage.equals(PartyModels.readWString(r)), "0xE1DD StageId");
+    check((int) r.u32() == expectedDiff, "0xE1DD Difficulty");
+    check((int) r.u32() == expectedClass, "0xE1DD InviterClassType");
+    int tierAp = (int) r.u32();
+    long dps = r.u64();
+    int overPower = (int) r.u32();
+    check(tierAp == expectedTierAp && overPower == expectedOverPower && tierAp != overPower,
+        "0xE1DD InviterTierAttackPower vs InviterOverPower distinct");
+    check(dps == expectedDps, "0xE1DD InviterDps");
+    check((int) r.u32() == expectedFatigue, "0xE1DD InviterFatigue");
+    check((int) r.u32() == expectedLevel, "0xE1DD InviterLevel");
+    check((r.u8() != 0) == expectedOvercome, "0xE1DD InviterIsOvercome");
+    check(r.remaining() == 0, "0xE1DD remaining bytes must be 0, got " + r.remaining());
+  }
+
+  private static void decodeAndVerifyPlayerListForInvite(
+      Packet pkt, Map<String, int[]> expectedByName) {
+    PacketReader r = new PacketReader(pkt.body());
+    check(r.u16() == PartyModels.TAG_PLAYER_LIST_FIELD, "0xFE29 PlayerList field tag");
+    check(r.u16() == PartyModels.TAG_ARRAY_TYPE, "0xFE29 PlayerList array type tag");
+    int count = (int) r.u32();
+    check(count == expectedByName.size(), "0xFE29 candidate count");
+    Set<String> seen = new HashSet<>();
+    for (int i = 0; i < count; i++) {
+      check(r.u16() == OpcodeHash.hash16("item_" + i), "0xFE29 item_" + i + " tag");
+      int elemType = r.u16();
+      check(elemType == PartyModels.TAG_PLAYER_INFO_FOR_INVITE_TYPE
+          && elemType != PartyModels.TAG_PARTY_INFO_TYPE,
+          "0xFE29 elemType16 must not reuse TAG_PARTY_INFO_TYPE");
+      String name = PartyModels.readWString(r);
+      int cls = (int) r.u32();
+      int lvl = (int) r.u32();
+      PartyModels.readWString(r); // villageId
+      int[] exp = expectedByName.get(name);
+      check(exp != null && exp[0] == cls && exp[1] == lvl, "0xFE29 real character entry " + name);
+      seen.add(name);
+    }
+    check(seen.equals(expectedByName.keySet()), "0xFE29 all real character names present");
+    check(r.remaining() == 0, "0xFE29 remaining bytes must be 0, got " + r.remaining());
+  }
+
+  private static void decodeAndVerifyAdd(
+      Packet pkt, int expectedSerial, String expectedName, int expectedLevel,
+      long expectedHp, long expectedMaxHp, int expectedMp, int expectedMaxMp,
+      String expectedVillage, int expectedClass, int expectedBenefit, boolean expectedOvercome,
+      long expectedDps, int expectedOverPower, int expectedFatigue) {
+    PacketReader r = new PacketReader(pkt.body());
+    check((int) r.u32() == expectedSerial, "0xF224 NewMemberSerial");
+    check(expectedName.equals(PartyModels.readWString(r)), "0xF224 NewMember");
+    check((int) r.u32() == expectedLevel, "0xF224 NewMemberLevel");
+    check(r.u64() == expectedHp && r.u64() == expectedMaxHp, "0xF224 Hp/MaxHp");
+    check((int) r.u32() == expectedMp && (int) r.u32() == expectedMaxMp, "0xF224 Mp/MaxMp");
+    check(expectedVillage.equals(PartyModels.readWString(r)), "0xF224 VillageId");
+    check((int) r.u32() == expectedClass, "0xF224 ClassType");
+    check(r.u16() == PartyModels.TAG_BUFFS_FIELD && r.u16() == PartyModels.TAG_ARRAY_TYPE
+        && r.u32() == 0L, "0xF224 Buffs empty array");
+    check((int) r.u32() == expectedBenefit, "0xF224 BenefitType");
+    r.u32(); // VipPoint
+    r.u32(); // CurrentVipStep
+    check((r.u8() != 0) == expectedOvercome, "0xF224 IsOvercome");
+    check(r.u64() == expectedDps, "0xF224 Dps");
+    check((int) r.u32() == expectedOverPower, "0xF224 OverPower");
+    check((int) r.u32() == expectedFatigue, "0xF224 Fatigue");
+    check(r.remaining() == 0, "0xF224 remaining bytes must be 0, got " + r.remaining());
+  }
+
+  private static StageReferences.Maze makeSampleMazeConfig() {
+    Map<Integer, ParallelMazeRules.Step> levels = new java.util.LinkedHashMap<>();
+    levels.put(1, new ParallelMazeRules.Step(70, 1000, "Boss_1", 1000L, 0L, Map.of(), Map.of()));
+    levels.put(2, new ParallelMazeRules.Step(70, 2000, "Boss_2", 5000L, 0L, Map.of(), Map.of()));
+    levels.put(10, new ParallelMazeRules.Step(70, 10000, "Boss_10", 50000L, 0L, Map.of(), Map.of()));
+    Map<Integer, ParallelMazeRules.Kind> kinds = new java.util.LinkedHashMap<>();
+    kinds.put(1, new ParallelMazeRules.Kind(new ParallelMazeRules.Range(1, 2), 101));
+    kinds.put(2, new ParallelMazeRules.Kind(new ParallelMazeRules.Range(10, 10), 102));
+    Map<String, ParallelMazeRules.Rank> ranks = new java.util.LinkedHashMap<>();
+    ranks.put("NORMAL", new ParallelMazeRules.Rank(
+        "NORMAL", 10, 80, new ParallelMazeRules.Range(1, 1), 1.0, "Bundle_N", null, Map.of()));
+    ranks.put("ELITE", new ParallelMazeRules.Rank(
+        "ELITE", 20, 20, new ParallelMazeRules.Range(1, 2), 1.0, "Bundle_E", null, Map.of()));
+    ParallelMazeRules rules = new ParallelMazeRules(
+        levels, kinds, ranks,
+        new ParallelMazeRules.Range(20, 30),
+        new ParallelMazeRules.Range(1, 2),
+        5.0,
+        List.of("BUFF_ATK_UP", "BUFF_CRIT_UP", "BUFF_SPEED_UP"),
+        0.5, 1, 1, 50, 20, 500);
+    StageReferences.Branch branch = new StageReferences.Branch(
+        "MazeCandidate_A", "BossSector", List.of("Sector_A1", "Sector_A2"), Set.of("Excluded_S"));
+    return new StageReferences.Maze(
+        "ParallelMaze_Stage", 600, 100, List.of(branch), Set.of(1, 2, 10), rules);
+  }
+
+  private static Map<Integer, String> makeSampleStageHashMap() {
+    Map<Integer, String> map = new java.util.LinkedHashMap<>();
+    map.put(10001, "TownA");
+    map.put(20001, "NormalDungeon_01");
+    map.put(30001, "ParallelMaze_Stage");
+    map.put(30002, "MazeCandidate_A");
+    return map;
+  }
+
+  private static void testPartyParallelMazeAndReconnectLoop() {
+    testPartyDynamicStageIdResolution();
+    testPartyParallelMazeEntryGate();
+    testPartySharedMazeRouteProgression();
+    testPartyActiveRunDisconnectGraceAndRejoin();
+  }
+
+  private static void testPartyDynamicStageIdResolution() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    StageReferences.Maze maze = makeSampleMazeConfig();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        null, makeSampleStageHashMap(), maze, null,
+        s -> new PartyRuntimeService.MemberMazeEligibility(100_000L, 10),
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS, System::nanoTime, System::currentTimeMillis);
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    var created = parties.createParty(alice, "MazeParty", "TownA", 10001, "TownA", 1, 4, "", false);
+    int serial = created.party().partySerial();
+    check("TownA".equals(created.party().stageId()), "createParty resolved initial TownA stageId");
+
+    var changed = parties.changePartyInfo(alice, serial, "MazeRun", "TownA", 30001, 2, 4, "", false);
+    check(changed.status() == PartyModels.Status.OK, "changePartyInfo to valid maze hash ok");
+    check("ParallelMaze_Stage".equals(changed.party().stageId()) && changed.party().stageHash() == 30001,
+        "changePartyInfo dynamically updated stageId from TownA to ParallelMaze_Stage");
+
+    var unknown = parties.changePartyInfo(alice, serial, "BadStage", "TownA", 99999, 2, 4, "", false);
+    check(unknown.status() == PartyModels.Status.INVALID_STATE
+        && "UNKNOWN_STAGE_HASH".equals(unknown.message()),
+        "changePartyInfo rejected unknown stageHash");
+    check("ParallelMaze_Stage".equals(parties.getPartyInfo(serial).stageId()),
+        "stageId unchanged after rejected unknown stageHash");
+
+    var toNormal = parties.changePartyInfo(alice, serial, "NormRun", "TownA", 20001, 1, 4, "", false);
+    check(toNormal.status() == PartyModels.Status.OK
+        && "NormalDungeon_01".equals(toNormal.party().stageId()),
+        "changePartyInfo updated stageId to NormalDungeon_01");
+    parties.setReady(alice, true);
+    var started = parties.startEnterWaiting(alice, 0);
+    check(started.status() == PartyModels.Status.OK, "normal dungeon step=0 start ok");
+    var runSnap = parties.dungeonSync().snapshot(serial);
+    check(runSnap != null && "NormalDungeon_01".equals(runSnap.stageId()),
+        "RunSnapshot.stageId matches dynamically resolved NormalDungeon_01");
+  }
+
+  private static void testPartyParallelMazeEntryGate() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    Map<Integer, PartyRuntimeService.MemberMazeEligibility> eligMap = new HashMap<>();
+    StageReferences.Maze maze = makeSampleMazeConfig();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        null, makeSampleStageHashMap(), maze, null,
+        s -> eligMap.getOrDefault(s.characterId(), new PartyRuntimeService.MemberMazeEligibility(0L, 0)),
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS, System::nanoTime, System::currentTimeMillis);
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "TownA", "S1", 5f, 0f);
+    eligMap.put(1, new PartyRuntimeService.MemberMazeEligibility(60_000L, 10));
+    eligMap.put(2, new PartyRuntimeService.MemberMazeEligibility(3_000L, 10));
+
+    int serial = parties.createParty(alice, "GateTest", "TownA", 20001, "TownA", 1, 4, "", false)
+        .party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    rx.clear();
+
+    // Non-maze stage with non-zero step must be rejected.
+    var nonMazeRes = parties.startEnterWaiting(alice, 1);
+    check(nonMazeRes.status() == PartyModels.Status.INVALID_STATE
+        && nonMazeRes.message().startsWith("MAZE_ENTRY_DENIED:"),
+        "non-maze stage rejected non-zero parallelMazeStep");
+    check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting stayed false on non-maze rejection");
+    check(rx.getOrDefault(1, List.of()).stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_START_ENTER_WAITING),
+        "leader received S2C rejection block on non-maze step");
+
+    // Switch to parallel maze stage.
+    check(parties.changePartyInfo(alice, serial, "MazeGate", "TownA", 30001, 1, 4, "", false)
+        .status() == PartyModels.Status.OK, "switched to ParallelMaze_Stage");
+    rx.clear();
+
+    // Out-of-bounds / unconfigured step (0, -1, gap step 5) must be rejected.
+    check(parties.startEnterWaiting(alice, 0).status() == PartyModels.Status.INVALID_STATE,
+        "maze stage rejected step=0");
+    check(parties.startEnterWaiting(alice, -1).status() == PartyModels.Status.INVALID_STATE,
+        "maze stage rejected negative step");
+    check(parties.startEnterWaiting(alice, 5).status() == PartyModels.Status.INVALID_STATE,
+        "maze stage rejected unconfigured gap step=5");
+
+    // Step 2 requires DPS 5000: Bob only has 3000 -> rejected with Bob identifier.
+    rx.clear();
+    var lowDps = parties.startEnterWaiting(alice, 2);
+    check(lowDps.status() == PartyModels.Status.INVALID_STATE
+        && lowDps.message().contains("Bob") && lowDps.message().contains("combat power"),
+        "low DPS member Bob rejected with clear reason: " + lowDps.message());
+    check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting stayed false on low DPS");
+    List<Packet> leaderPkts = rx.getOrDefault(1, List.of());
+    check(!leaderPkts.isEmpty()
+        && leaderPkts.get(leaderPkts.size() - 1).opcode() == PartyModels.OP_S2C_START_ENTER_WAITING,
+        "leader received S2C error packet on low DPS");
+    PacketReader errReader = new PacketReader(leaderPkts.get(leaderPkts.size() - 1).body());
+    check(errReader.u32() == 9L && PartyModels.readWString(errReader).contains("Bob"),
+        "S2C error packet payload carries code=9 and failing member Bob");
+
+    // Step 10 requires unlock step 10: Bob has DPS 60000 but maxUnlockedStep=2 -> rejected.
+    eligMap.put(2, new PartyRuntimeService.MemberMazeEligibility(60_000L, 2));
+    var lockedRes = parties.startEnterWaiting(alice, 10);
+    check(lockedRes.status() == PartyModels.Status.INVALID_STATE
+        && lockedRes.message().startsWith("MAZE_STEP_LOCKED:Bob:"),
+        "locked step member Bob rejected: " + lockedRes.message());
+    check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting stayed false on locked step");
+
+    // Valid step 2 with both Alice and Bob eligible -> allowed and starts run!
+    var okRes = parties.startEnterWaiting(alice, 2);
+    check(okRes.status() == PartyModels.Status.OK, "valid maze step=2 allowed for all eligible members");
+    var runSnap = parties.dungeonSync().snapshot(serial);
+    check(runSnap != null && "ParallelMaze_Stage".equals(runSnap.stageId())
+        && runSnap.parallelMazeStep() == 2, "maze dungeon run started with step=2");
+  }
+
+  private static void testPartySharedMazeRouteProgression() {
+    SessionManager sessions = new SessionManager();
+    AtomicLong clockMs = new AtomicLong(1_000_000L);
+    StageReferences.Maze maze = makeSampleMazeConfig();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true, (peer, pkt) -> {},
+        null, makeSampleStageHashMap(), maze, null,
+        s -> new PartyRuntimeService.MemberMazeEligibility(60_000L, 10),
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS, System::nanoTime, clockMs::get);
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "TownA", "S1", 5f, 0f);
+    int serial = parties.createParty(alice, "RouteRun", "TownA", 30001, "TownA", 1, 4, "", false)
+        .party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+
+    List<Integer> advancedIndices = new ArrayList<>();
+    PartyDungeonSync ds = parties.dungeonSync();
+    ds.setListener(new PartyDungeonSync.DungeonEventListener() {
+      @Override public void onMazeStageAdvanced(
+          PartyDungeonSync.RunSnapshot run, PartyDungeonSync.MazeRunSnapshot m) {
+        advancedIndices.add(m.currentStageIndex());
+      }
+    });
+
+    check(parties.startEnterWaiting(alice, 2).status() == PartyModels.Status.OK, "maze route start ok");
+    var initAlice = ds.getMazeRunSnapshot(serial);
+    var initBob = ds.getMazeRunSnapshot(serial);
+    check(initAlice != null && initAlice.equals(initBob), "all members read identical MazeRunSnapshot");
+    check(initAlice.stageHashByParallelMaze() == 30002,
+        "initial stageHashByParallelMaze resolved non-zero candidate hash 30002");
+    check(initAlice.confirmedPoints() == 0 && !initAlice.bossUnlocked()
+        && !initAlice.selectedBuffs().isEmpty(), "initial route state populated with drawn buffs");
+
+    // Attempting to enter BossSector before openingPoints (100) must be rejected.
+    check(ds.advanceMazeStage(serial, "BossSector", 10, clockMs.get() + 5_000L) == null,
+        "boss sector rejected before openingPoints reached");
+
+    // Advance stage 1 (+60 points).
+    var step1 = ds.advanceMazeStage(serial, null, 60, clockMs.get() + 10_000L);
+    check(step1 != null && step1.currentStageIndex() == 1 && step1.confirmedPoints() == 60
+        && step1.stageHashByParallelMaze() == 30002 && !step1.bossUnlocked(),
+        "stage 1 advanced with non-zero hash and confirmedPoints=60");
+
+    // Advance stage 2 (+50 points -> 110 >= 100 openingPoints -> BossSector unlocked).
+    var step2 = ds.advanceMazeStage(serial, null, 50, clockMs.get() + 20_000L);
+    check(step2 != null && step2.currentStageIndex() == 2 && step2.confirmedPoints() == 110
+        && step2.bossUnlocked() && "BossSector".equals(step2.currentSectorId())
+        && step2.candidateNextSectors().equals(List.of("BossSector")),
+        "stage 2 unlocked BossSector at confirmedPoints=110");
+    check(advancedIndices.equals(List.of(1, 2)), "onMazeStageAdvanced fired for stages 1 and 2");
+
+    // Settle after timeout (700s > 600s limit) -> rewardRate=0.5, latePoints=20 added, RUN_IN_PROGRESS released.
+    var settled = ds.settleMazeRun(serial, true, clockMs.get() + 700_000L);
+    check(settled != null && settled.completed() && settled.cleared()
+        && settled.rewardRate() == 0.5 && settled.confirmedPoints() == 130,
+        "settleMazeRun applied original timeoutRate=0.5 and latePoints=20");
+    check(!ds.hasActiveRun(serial), "settleMazeRun released RUN_IN_PROGRESS lock");
+  }
+
+  private static void testPartyActiveRunDisconnectGraceAndRejoin() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    AtomicLong clockMs = new AtomicLong(2_000_000L);
+    AtomicLong clockNs = new AtomicLong(2_000_000_000_000L);
+    StageReferences.Maze maze = makeSampleMazeConfig();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rxOps.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()),
+        null, makeSampleStageHashMap(), maze, null,
+        s -> new PartyRuntimeService.MemberMazeEligibility(60_000L, 10),
+        120_000L, clockNs::get, clockMs::get);
+    Session alice = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 3, "Carol", "TownA", "S1", 8f, 0f);
+    Session dave = makeSession(sessions, 4, "Dave", "TownA", "S1", 10f, 0f);
+    Session eve = makeSession(sessions, 5, "Eve", "TownA", "S1", 12f, 0f);
+
+    int serial = parties.createParty(alice, "RejoinRun", "TownA", 30001, "TownA", 1, 4, "", true)
+        .party().partySerial();
+    for (Session s : List.of(bob, carol, dave)) {
+      parties.invite(alice, s.account());
+      parties.respondInvite(s, 0);
+    }
+    for (Session s : List.of(alice, bob, carol, dave)) {
+      parties.setReady(s, true);
+    }
+    check(parties.startEnterWaiting(alice, 2).status() == PartyModels.Status.OK,
+        "4-player maze run started");
+    PartyDungeonSync ds = parties.dungeonSync();
+    ds.advanceMazeStage(serial, null, 40, clockMs.get() + 5_000L);
+    rxOps.values().forEach(List::clear);
+
+    // Bob disconnects during active run -> enters 120s grace period, slot preserved (4/4).
+    bob.revoke();
+    parties.onDisconnect(bob);
+    var duringGrace = parties.getPartyInfo(serial);
+    check(duringGrace != null && duringGrace.members().size() == 4,
+        "Bob slot preserved in 4-player party during active-run disconnect grace");
+    check(ds.disconnectedMembers(serial).containsKey(2),
+        "PartyDungeonSync recorded Bob in disconnectedMembers");
+    check(parties.requestJoinParty(eve, "Alice", "").message().equals("RUN_IN_PROGRESS"),
+        "outsider Eve still rejected with RUN_IN_PROGRESS during active run");
+    check(parties.invite(alice, "Eve").message().equals("RUN_IN_PROGRESS"),
+        "leader invite to outsider Eve still rejected with RUN_IN_PROGRESS");
+
+    // 60s later (within 120s TTL), Bob reconnects with new session and rejoins seamlessly.
+    clockMs.addAndGet(60_000L);
+    clockNs.addAndGet(60_000_000_000L);
+    Session bobReconnected = makeSession(sessions, 2, "Bob", "ParallelMaze_Stage", "Sector_A1", 1f, 1f);
+    var rejoin = parties.tryRejoinActiveRun(bobReconnected);
+    check(rejoin.rejoined() && rejoin.party() != null && rejoin.party().members().size() == 4,
+        "Bob rejoined active run within grace TTL");
+    check(rejoin.run() != null && rejoin.maze() != null && rejoin.maze().confirmedPoints() == 40,
+        "Bob recovered active RunSnapshot and MazeRunSnapshot with confirmedPoints=40");
+    check(ds.disconnectedMembers(serial).isEmpty(), "Bob cleared from disconnectedMembers after rejoin");
+    check(rxOps.getOrDefault(2, List.of()).contains(PartyModels.OP_S2C_PARTY_INFO_RESULT),
+        "Bob received party snapshot on rejoin");
+
+    // Leader Alice disconnects -> stays leader within grace, then expires after 120s -> Bob promoted.
+    rxOps.values().forEach(List::clear);
+    alice.revoke();
+    parties.onDisconnect(alice);
+    clockMs.addAndGet(30_000L);
+    clockNs.addAndGet(30_000_000_000L);
+    var beforeExpiry = parties.getPartyInfo(serial);
+    check(beforeExpiry != null && beforeExpiry.members().size() == 4 && beforeExpiry.leaderCharId() == 1,
+        "Alice retained slot and leadership within grace period");
+
+    clockMs.addAndGet(95_000L); // Total 125s > 120s grace TTL.
+    clockNs.addAndGet(95_000_000_000L);
+    var afterExpiry = parties.getPartyInfo(serial);
+    check(afterExpiry != null && afterExpiry.members().size() == 3 && afterExpiry.leaderCharId() == 2,
+        "expired leader Alice lazily purged and leadership transferred to Bob");
+    check(rxOps.getOrDefault(2, List.of()).contains(PartyModels.OP_S2C_LEAVE)
+        && rxOps.getOrDefault(2, List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "teammates received OP_S2C_LEAVE and OP_S2C_SET_LEADER on leader expiry");
+    Session aliceLate = makeSession(sessions, 1, "Alice", "TownA", "S1", 0f, 0f);
+    check(!parties.tryRejoinActiveRun(aliceLate).rejoined(),
+        "expired Alice cannot rejoin active run after TTL");
+
+    // Remaining members all disconnect -> party and run cleanly dismantled.
+    bobReconnected.revoke();
+    parties.onDisconnect(bobReconnected);
+    carol.revoke();
+    parties.onDisconnect(carol);
+    dave.revoke();
+    parties.onDisconnect(dave);
+    check(parties.getPartyInfo(serial) == null && !ds.hasActiveRun(serial),
+        "all-disconnected party and active run cleaned up");
+  }
+
+  private static void testPartyBoundaryDefectFixes() {
+    testDefect1AutoAcceptSuppresses0x860F();
+    testDefect2NonLeaderJoinTargetRejected();
+    testDefect3AcceptJoinDistinctFailureCodes();
+    testDefect4EnterWaitingBlocksJoinsAndDefersBridgeLaunch();
+    testDefect5LeaderOfflineReconcileOnAllFourOps();
+    testDefect6DungeonSyncCompletedAndSessionGuards();
+    testDefect7WireShortPacketsListFiltersAndSilentReplies();
+  }
+
+  private static void testDefect1AutoAcceptSuppresses0x860F() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rxOps.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 102, "Bob", "TownA", "S1", 5f, 0f);
+    parties.createParty(alice, "AutoParty", "TownA", 101, "Stage1", 1, 4, "", true);
+    rxOps.values().forEach(List::clear);
+
+    var res = parties.requestJoinParty(bob, "Alice", "");
+    check(res.status() == PartyModels.Status.OK && "AUTO_JOINED".equals(res.message()),
+        "defect1 autoAccept join succeeds");
+    check(joinNotices(rxOps, 101) == 0,
+        "defect1 autoAccept must not push 0x860F approval popup to leader");
+    check(rxOps.getOrDefault(101, List.of()).contains(PartyModels.OP_S2C_ADD),
+        "defect1 leader still receives 0xF224 ADD");
+    check(rxOps.getOrDefault(102, List.of()).contains(PartyModels.OP_S2C_PARTY_INFO_RESULT),
+        "defect1 joiner receives 0x901F party info");
+  }
+
+  private static void testDefect2NonLeaderJoinTargetRejected() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rxPkts = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rxPkts.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt));
+    Session alice = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 102, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 103, "Carol", "TownA", "S1", 8f, 0f);
+    parties.createParty(alice, "ManualParty", "TownA", 101, "Stage1", 1, 4, "", false);
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    rxPkts.values().forEach(List::clear);
+
+    var bad = parties.requestJoinParty(carol, "Bob", "");
+    check(bad.status() == PartyModels.Status.INVALID_TARGET && bad.code() == 6
+        && "TARGET_NOT_LEADER".equals(bad.message()),
+        "defect2 join via ordinary member name rejected, got " + bad);
+    check(rxPkts.getOrDefault(101, List.of()).isEmpty() && rxPkts.getOrDefault(102, List.of()).isEmpty(),
+        "defect2 neither leader nor member receives 0x860F");
+    var carolJoinRes = rxPkts.getOrDefault(103, List.of()).stream()
+        .filter(p -> p.opcode() == PartyModels.OP_S2C_JOIN_PARTY_RESULT).toList();
+    check(carolJoinRes.size() == 1 && (int) new PacketReader(carolJoinRes.get(0).body()).u32() == 6,
+        "defect2 requester receives 0x1C29 with code 6");
+  }
+
+  private static void testDefect3AcceptJoinDistinctFailureCodes() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rxPkts = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rxPkts.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt));
+    Session alice = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 102, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 103, "Carol", "TownA", "S1", 8f, 0f);
+    Session dave = makeSession(sessions, 104, "Dave", "TownA", "S1", 10f, 0f);
+    Session eve = makeSession(sessions, 105, "Eve", "TownA", "S1", 12f, 0f);
+    parties.createParty(alice, "CapTwo", "TownA", 101, "Stage1", 1, 2, "", false);
+
+    // 1. Active leader decline -> code 1, DECLINED
+    check(parties.requestJoinParty(bob, "Alice", "").status() == PartyModels.Status.OK, "defect3 Bob req");
+    rxPkts.values().forEach(List::clear);
+    var declined = parties.acceptJoinParty(alice, "Bob", false);
+    check(declined.status() == PartyModels.Status.OK && declined.code() == 1
+        && "DECLINED".equals(declined.message()), "defect3 active decline keeps code=1 DECLINED");
+
+    // 2. Offline applicant -> code 2, OFFLINE
+    check(parties.requestJoinParty(carol, "Alice", "").status() == PartyModels.Status.OK, "defect3 Carol req");
+    carol.channel().close().syncUninterruptibly();
+    rxPkts.values().forEach(List::clear);
+    var offline = parties.acceptJoinParty(alice, "Carol", true);
+    check(offline.status() == PartyModels.Status.TARGET_OFFLINE && offline.code() == 2
+        && "OFFLINE".equals(offline.message()), "defect3 offline applicant returns code=2 OFFLINE, got " + offline);
+    var leaderOff = rxPkts.getOrDefault(101, List.of()).stream()
+        .filter(p -> p.opcode() == PartyModels.OP_S2C_ACCEPT_JOIN_PARTY_RESULT).toList();
+    check(leaderOff.size() == 1 && (int) new PacketReader(leaderOff.get(0).body()).u32() == 2,
+        "defect3 leader receives 0x519F(2) on offline applicant");
+
+    // 3. Applicant creates another party -> pending join cleared, returns NO_PENDING_JOIN
+    check(parties.requestJoinParty(dave, "Alice", "").status() == PartyModels.Status.OK, "defect3 Dave req");
+    parties.createParty(dave, "OtherParty", "TownA", 101, "Stage1", 1, 4, "", false);
+    rxPkts.values().forEach(List::clear);
+    var inOther = parties.acceptJoinParty(alice, "Dave", true);
+    check(inOther.status() == PartyModels.Status.NO_PENDING_JOIN && inOther.code() == 1
+        && "NO_PENDING_JOIN".equals(inOther.message()),
+        "defect3 pending join cleared when Dave creates another party, got " + inOther);
+
+    // 4. Party became full -> code 4, FULL
+    check(parties.requestJoinParty(eve, "Alice", "").status() == PartyModels.Status.OK, "defect3 Eve req");
+    check(parties.requestJoinParty(bob, "Alice", "").status() == PartyModels.Status.OK, "defect3 Bob req2");
+    check(parties.acceptJoinParty(alice, "Bob", true).code() == 0, "defect3 Bob fills last slot");
+    rxPkts.values().forEach(List::clear);
+    var full = parties.acceptJoinParty(alice, "Eve", true);
+    check(full.status() == PartyModels.Status.PARTY_FULL && full.code() == 4
+        && "FULL".equals(full.message()), "defect3 full party returns code=4 FULL, got " + full);
+    var eveOnAcc = rxPkts.getOrDefault(105, List.of()).stream()
+        .filter(p -> p.opcode() == PartyModels.OP_S2C_ON_ACCEPT_JOIN_PARTY).toList();
+    check(eveOnAcc.size() == 1, "defect3 Eve receives 0xC167");
+    PacketReader eveR = new PacketReader(eveOnAcc.get(0).body());
+    PartyModels.readWString(eveR);
+    check((int) eveR.u32() == 4, "defect3 Eve 0xC167 carries code=4");
+  }
+
+  private static void testDefect4EnterWaitingBlocksJoinsAndDefersBridgeLaunch() {
+    SessionManager sessions = new SessionManager();
+    RoomInviteLobbyService rooms = new RoomInviteLobbyService();
+    PartyRuntimeService parties =
+        new PartyRuntimeService(sessions, rooms, st -> true, (peer, pkt) -> {});
+    Session alice = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 102, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 103, "Carol", "TownA", "S1", 8f, 0f);
+    Session dave = makeSession(sessions, 104, "Dave", "TownA", "S1", 10f, 0f);
+    Session eve = makeSession(sessions, 105, "Eve", "TownA", "S1", 12f, 0f);
+    var created = parties.createParty(alice, "WaitGuard", "TownA", 101, "Stage1", 1, 4, "", false);
+    int partySerial = created.party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    // Prepare pending invite for Carol and pending join request for Dave before enterWaiting.
+    check(parties.invite(alice, "Carol").status() == PartyModels.Status.OK, "defect4 invite Carol");
+    check(parties.requestJoinParty(dave, "Alice", "").status() == PartyModels.Status.OK, "defect4 Dave req");
+
+    parties.setReady(alice, true);
+    var waitRes = parties.startEnterWaiting(alice, 1);
+    check(waitRes.status() == PartyModels.Status.NOT_READY, "defect4 enters waiting while Bob unready");
+    var roomBeforeReady = rooms.act(101, "/room status", st -> true, System.nanoTime());
+    check("STATUS".equals(roomBeforeReady.status())
+        && roomBeforeReady.seats().stream().anyMatch(s -> !s.ready()),
+        "defect4 room stays unready and not launched early");
+
+    var invRes = parties.respondInvite(carol, 0);
+    check(invRes.status() == PartyModels.Status.INVALID_STATE && "ENTER_WAITING".equals(invRes.message()),
+        "defect4 respondInvite blocked during enterWaiting, got " + invRes);
+    var reqRes = parties.requestJoinParty(eve, "Alice", "");
+    check(reqRes.status() == PartyModels.Status.INVALID_STATE && "ENTER_WAITING".equals(reqRes.message()),
+        "defect4 requestJoin blocked during enterWaiting, got " + reqRes);
+    var accRes = parties.acceptJoinParty(alice, "Dave", true);
+    check(accRes.status() == PartyModels.Status.INVALID_STATE && "ENTER_WAITING".equals(accRes.message()),
+        "defect4 acceptJoin blocked during enterWaiting, got " + accRes);
+    check(parties.memberIdsOf(101).equals(Set.of(101, 102)),
+        "defect4 party membership unchanged during enterWaiting");
+
+    // Now Bob becomes ready -> completes enterWaiting and triggers dungeon run + bridgeLaunchRoom.
+    parties.setReady(bob, true);
+    check(parties.dungeonSync().hasActiveRun(partySerial),
+        "defect4 dungeon run started once all members ready");
+  }
+
+  private static void testDefect5LeaderOfflineReconcileOnAllFourOps() {
+    // 1. acceptJoin with offline leader
+    {
+      SessionManager sm = new SessionManager();
+      Map<Integer, List<Integer>> rx = new HashMap<>();
+      PartyRuntimeService svc = new PartyRuntimeService(sm, new RoomInviteLobbyService(), st -> true,
+          (p, pk) -> rx.computeIfAbsent(p.characterId(), k -> new ArrayList<>()).add(pk.opcode()));
+      Session alice = makeSession(sm, 101, "Alice", "TownA", "S1", 0f, 0f);
+      Session bob = makeSession(sm, 102, "Bob", "TownA", "S1", 5f, 0f);
+      Session carol = makeSession(sm, 103, "Carol", "TownA", "S1", 8f, 0f);
+      svc.createParty(alice, "R1", "TownA", 101, "Stage1", 1, 4, "", false);
+      svc.invite(alice, "Bob");
+      svc.respondInvite(bob, 0);
+      svc.requestJoinParty(carol, "Alice", "");
+      alice.channel().close().syncUninterruptibly();
+      rx.values().forEach(List::clear);
+      var res = svc.acceptJoinParty(bob, "Carol", true);
+      check(res.status() == PartyModels.Status.OK && res.code() == 0
+          && svc.memberIdsOf(102).equals(Set.of(102, 103)),
+          "defect5 acceptJoin reconciles offline leader and admits Carol, got " + res);
+      check(rx.getOrDefault(102, List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+          "defect5 acceptJoin broadcasts 0x3DD6 SET_LEADER");
+    }
+    // 2. setLootRule with offline leader
+    {
+      SessionManager sm = new SessionManager();
+      Map<Integer, List<Integer>> rx = new HashMap<>();
+      PartyRuntimeService svc = new PartyRuntimeService(sm, new RoomInviteLobbyService(), st -> true,
+          (p, pk) -> rx.computeIfAbsent(p.characterId(), k -> new ArrayList<>()).add(pk.opcode()));
+      Session alice = makeSession(sm, 101, "Alice", "TownA", "S1", 0f, 0f);
+      Session bob = makeSession(sm, 102, "Bob", "TownA", "S1", 5f, 0f);
+      svc.createParty(alice, "R2", "TownA", 101, "Stage1", 1, 4, "", false);
+      svc.invite(alice, "Bob");
+      svc.respondInvite(bob, 0);
+      alice.channel().close().syncUninterruptibly();
+      rx.values().forEach(List::clear);
+      var res = svc.setLootRule(bob, LootRule.LEADER_MASTER);
+      check(res.status() == PartyModels.Status.OK && res.party().lootRule() == LootRule.LEADER_MASTER,
+          "defect5 setLootRule reconciles offline leader and updates rule, got " + res);
+      check(rx.getOrDefault(102, List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+          "defect5 setLootRule broadcasts 0x3DD6 SET_LEADER");
+    }
+    // 3. cancelEnterWaiting with offline leader (sole surviving member takes over and cancels)
+    {
+      SessionManager sm = new SessionManager();
+      Map<Integer, List<Integer>> rx = new HashMap<>();
+      PartyRuntimeService svc = new PartyRuntimeService(sm, new RoomInviteLobbyService(), st -> true,
+          (p, pk) -> rx.computeIfAbsent(p.characterId(), k -> new ArrayList<>()).add(pk.opcode()));
+      Session alice = makeSession(sm, 101, "Alice", "TownA", "S1", 0f, 0f);
+      Session bob = makeSession(sm, 102, "Bob", "TownA", "S1", 5f, 0f);
+      svc.createParty(alice, "R3", "TownA", 101, "Stage1", 1, 4, "", false);
+      svc.invite(alice, "Bob");
+      svc.respondInvite(bob, 0);
+      svc.setReady(alice, true);
+      svc.startEnterWaiting(alice, 1);
+      alice.channel().close().syncUninterruptibly();
+      rx.values().forEach(List::clear);
+      var res = svc.cancelEnterWaiting(bob);
+      check(res.status() == PartyModels.Status.OK && !res.party().enterWaiting()
+          && res.party().leaderCharId() == 102,
+          "defect5 cancelEnterWaiting reconciles offline leader and cancels waiting, got " + res);
+      check(rx.getOrDefault(102, List.of()).contains(PartyModels.OP_S2C_SET_LEADER)
+          && rx.getOrDefault(102, List.of()).contains(PartyModels.OP_S2C_CANCEL_ENTER_WAITING),
+          "defect5 cancelEnterWaiting broadcasts SET_LEADER and CANCEL_ENTER_WAITING");
+    }
+    // 4. disbandParty with offline leader (sole surviving member takes over and disbands)
+    {
+      SessionManager sm = new SessionManager();
+      Map<Integer, List<Integer>> rx = new HashMap<>();
+      PartyRuntimeService svc = new PartyRuntimeService(sm, new RoomInviteLobbyService(), st -> true,
+          (p, pk) -> rx.computeIfAbsent(p.characterId(), k -> new ArrayList<>()).add(pk.opcode()));
+      Session alice = makeSession(sm, 101, "Alice", "TownA", "S1", 0f, 0f);
+      Session bob = makeSession(sm, 102, "Bob", "TownA", "S1", 5f, 0f);
+      var created = svc.createParty(alice, "R4", "TownA", 101, "Stage1", 1, 4, "", false);
+      svc.invite(alice, "Bob");
+      svc.respondInvite(bob, 0);
+      alice.channel().close().syncUninterruptibly();
+      rx.values().forEach(List::clear);
+      var res = svc.disbandParty(bob);
+      check(res.status() == PartyModels.Status.OK
+          && svc.getPartyInfo(created.party().partySerial()) == null,
+          "defect5 disbandParty reconciles offline leader and disbands party, got " + res);
+      check(rx.getOrDefault(102, List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+          "defect5 disbandParty broadcasts 0x3DD6 SET_LEADER");
+    }
+  }
+
+  private static void testDefect6DungeonSyncCompletedAndSessionGuards() {
+    SessionManager sm = new SessionManager();
+    PartyRuntimeService parties =
+        new PartyRuntimeService(sm, new RoomInviteLobbyService(), st -> true, (p, pk) -> {});
+    Session alice = makeSession(sm, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sm, 102, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sm, 103, "Carol", "TownA", "S1", 8f, 0f);
+    var created = parties.createParty(alice, "SyncGuard", "TownA", 101, "Stage1", 1, 4, "", true);
+    int serial = created.party().partySerial();
+    parties.requestJoinParty(bob, "Alice", "");
+    parties.requestJoinParty(carol, "Alice", "");
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    parties.setReady(carol, true);
+    parties.startEnterWaiting(alice, 1);
+
+    PartyDungeonSync ds = parties.dungeonSync();
+    // Invalid killerCharId (not in party) rejected
+    check(ds.assignDrop(serial, "drop-bad-killer", "Sword", 1, 999) == null,
+        "defect6 assignDrop rejects non-member killerCharId");
+    check(ds.assignDrop(serial, "drop-ok", "Sword", 1, 101) != null,
+        "defect6 assignDrop accepts valid member killerCharId");
+
+    // Completed run rejects syncMemberVitals and assignDrop
+    check(ds.completeRun(serial).completed(), "defect6 run completed");
+    check(ds.syncMemberVitals(serial, 101, 500L, 1000L, 100, 500) == null,
+        "defect6 syncMemberVitals returns null after run completed");
+    check(ds.assignDrop(serial, "drop-after-complete", "Potion", 1, 101) == null,
+        "defect6 assignDrop returns null after run completed");
+
+    // sendToPeers safely ignores null channel and revoked sessions without NPE
+    Session nullChPeer = new Session("s-null", null, Stage.GAME);
+    nullChPeer.account("NullCh");
+    nullChPeer.characterId(104);
+    sm.add(nullChPeer);
+    carol.revoke();
+    var pSnap = parties.getPartyInfo(serial);
+    List<Integer> delivered = new ArrayList<>();
+    int sent = ds.broadcastMemberPosition(sm, pSnap, alice, 1f, 2f, 3f,
+        (peer, pkt) -> delivered.add(peer.characterId()));
+    check(sent == 1 && delivered.equals(List.of(102)),
+        "defect6 sendToPeers skips null-channel and revoked sessions, delivered=" + delivered);
+  }
+
+  private static void testDefect7WireShortPacketsListFiltersAndSilentReplies() {
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<Packet>> rxPkts = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sm, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rxPkts.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt));
+    Session alice = makeSession(sm, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sm, 102, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sm, 103, "Carol", "TownA", "S1", 8f, 0f);
+    Session dave = makeSession(sm, 104, "Dave", "TownA", "S1", 10f, 0f);
+    Session viewer = makeSession(sm, 105, "Viewer", "TownA", "S1", 12f, 0f);
+
+    // 1. Truncated/malformed short packets must not throw and must emit failure S2C replies.
+    check(parties.handle(alice, new Packet(PartyModels.OP_C2S_REQUEST_CREATE_PARTY, new byte[] {1, 0})),
+        "defect7 short create packet handled safely");
+    check(parties.handle(alice, new Packet(PartyModels.OP_C2S_REQUEST_CHANGE_PARTY_INFO, new byte[] {1, 2})),
+        "defect7 short changeInfo packet handled safely");
+    check(parties.handle(alice, new Packet(PartyModels.OP_C2S_REQUEST_JOIN_PARTY, new byte[] {5, 0, 65})),
+        "defect7 short join packet handled safely");
+    check(parties.handle(alice, new Packet(PartyModels.OP_C2S_ACCEPT_JOIN_PARTY, new byte[] {0, 0})),
+        "defect7 short acceptJoin packet handled safely");
+    var aliceOps = rxPkts.getOrDefault(101, List.of()).stream().map(Packet::opcode).toList();
+    check(aliceOps.contains(PartyModels.OP_S2C_CREATE_PARTY_RESULT)
+        && aliceOps.contains(PartyModels.OP_S2C_CHANGE_PARTY_INFO_RESULT)
+        && aliceOps.contains(PartyModels.OP_S2C_JOIN_PARTY_RESULT)
+        && aliceOps.contains(PartyModels.OP_S2C_ACCEPT_JOIN_PARTY_RESULT),
+        "defect7 all 4 malformed packets emitted failure S2C replies");
+
+    // 2. invite & respondInvite silent failure paths now emit non-zero S2C error replies.
+    rxPkts.values().forEach(List::clear);
+    var invNotInParty = parties.invite(alice, "Bob");
+    check(invNotInParty.status() == PartyModels.Status.NOT_IN_PARTY, "defect7 invite not in party");
+    var invOffline = parties.invite(alice, "NobodyOnline");
+    check(invOffline.status() == PartyModels.Status.TARGET_OFFLINE, "defect7 invite target offline");
+    var invReplies = rxPkts.getOrDefault(101, List.of()).stream()
+        .filter(p -> p.opcode() == PartyModels.OP_S2C_INVITE)
+        .map(p -> (int) new PacketReader(p.body()).u32()).toList();
+    check(invReplies.equals(List.of(1, 2)),
+        "defect7 invite failure paths emit 0xE1DD with codes [1, 2], got " + invReplies);
+
+    var noPending = parties.respondInvite(bob, 0);
+    check(noPending.status() == PartyModels.Status.NO_PENDING_INVITE, "defect7 respondInvite no pending");
+    check(decodeAcceptResults(rxPkts.getOrDefault(102, List.of())).equals(List.of(1)),
+        "defect7 respondInvite missing invite emits 0x16FD(1)");
+
+    // 3. Party list filters: exclude full & RUN_IN_PROGRESS, and honor onlyUnlocked, keyword, difficulty.
+    var pOpen = parties.createParty(alice, "DragonFarm", "TownA", 101, "Stage1", 3, 4, "", true);
+    var pLocked = parties.createParty(bob, "DragonVIP", "TownA", 101, "Stage1", 2, 4, "secret", false);
+    var pFull = parties.createParty(carol, "FullParty", "TownA", 101, "Stage1", 3, 2, "", true);
+    parties.requestJoinParty(dave, "Carol", "");
+    // Start active run on pLocked to test RUN_IN_PROGRESS exclusion too, using a 4th party for locked check.
+    Session frank = makeSession(sm, 106, "Frank", "TownA", "S1", 14f, 0f);
+    var pRunning = parties.createParty(frank, "RunningParty", "TownA", 101, "Stage1", 3, 4, "", true);
+    parties.setReady(frank, true);
+    parties.startEnterWaiting(frank, 1);
+
+    // Default all-zero filter excludes full (pFull) and running (pRunning), keeps pOpen and pLocked.
+    var defaultList = parties.listParties("TownA", 101, false, "", 0, 0, 10);
+    check(defaultList.size() == 2
+        && defaultList.stream().anyMatch(p -> p.partySerial() == pOpen.party().partySerial())
+        && defaultList.stream().anyMatch(p -> p.partySerial() == pLocked.party().partySerial()),
+        "defect7 default list excludes full and active-run parties, got " + defaultList.size());
+
+    // Wire 0xC01A with onlyUnlocked=1, keyword="dragon", difficulty=3 -> only pOpen matches.
+    rxPkts.values().forEach(List::clear);
+    PacketWriter listW = new PacketWriter().u32(10).u32(0).u8(1);
+    PartyModels.writeWString(listW, "dragon");
+    listW.u32(3);
+    PartyModels.writeWString(listW, "TownA");
+    listW.u32(101);
+    check(parties.handle(viewer, new Packet(PartyModels.OP_C2S_REQUEST_PARTY_INFO_LIST, listW.toByteArray())),
+        "defect7 filtered 0xC01A handled");
+    var listResPkts = rxPkts.getOrDefault(105, List.of()).stream()
+        .filter(p -> p.opcode() == PartyModels.OP_S2C_PARTY_INFO_LIST_RESULT).toList();
+    check(listResPkts.size() == 1, "defect7 viewer received 0x1691");
+    PacketReader lr = new PacketReader(listResPkts.get(0).body());
+    lr.u16();
+    lr.u16();
+    int pageCount = (int) lr.u32();
+    check(pageCount == 1 && pFull.party().members().size() == 1 && pRunning.status() == PartyModels.Status.OK,
+        "defect7 filtered 0xC01A returned exactly 1 matching party, got " + pageCount);
+  }
+
+  private static void testPartyEntryReconnectAndDropGuards() {
+    testCrossStageAndInDungeonEntryGuards();
+    testReconnectKeepAliveRefreshesMemberAndEvictsFromRun();
+    testOutsiderKillerAndCompletedRunDropGuards();
+    testRevokedAndNullChannelBroadcastFiltering();
+  }
+
+  private static void testCrossStageAndInDungeonEntryGuards() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    PartyRuntimeService parties =
+        new PartyRuntimeService(sessions, new RoomInviteLobbyService(), st -> true, (peer, pkt) ->
+            rxOps.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice = makeSession(sessions, 1, "Alice", "Town_Alpha", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "Dungeon_FarAway", "S1", 5f, 0f);
+    int partySerial = parties.createParty(alice, "CrossStage", "Town_Alpha", 101, "Dungeon_Stage1",
+        1, 4, "", false).party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    rxOps.values().forEach(List::clear);
+
+    var crossStart = parties.startEnterWaiting(alice, 1);
+    check(crossStart.status() == PartyModels.Status.INVALID_STATE && crossStart.code() == 9
+        && "STAGE_MISMATCH".equals(crossStart.message()),
+        "cross-stage startEnterWaiting rejected with STAGE_MISMATCH, got " + crossStart);
+    check(!parties.getPartyInfo(partySerial).enterWaiting()
+        && parties.dungeonSync().snapshot(partySerial) == null
+        && rxOps.values().stream().allMatch(List::isEmpty),
+        "cross-stage startEnterWaiting does not enter waiting, start run, or broadcast");
+
+    bob.currentStage("Town_Alpha");
+    bob.dungeonRunId("other-active-run");
+    var inRunStart = parties.startEnterWaiting(alice, 1);
+    check(inRunStart.status() == PartyModels.Status.INVALID_STATE
+        && "STAGE_MISMATCH".equals(inRunStart.message()),
+        "member with active dungeonRunId rejected by startEnterWaiting");
+    bob.dungeonRunId(null);
+
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.NOT_READY,
+        "same-stage town startEnterWaiting enters waiting");
+    rxOps.values().forEach(List::clear);
+    bob.currentStage("Dungeon_FarAway");
+    var remoteReady = parties.setReady(bob, true);
+    check(remoteReady.status() == PartyModels.Status.INVALID_STATE && remoteReady.code() == 9
+        && "STAGE_MISMATCH".equals(remoteReady.message()),
+        "remote member setReady(true) during enterWaiting rejected with STAGE_MISMATCH");
+    check(!findMemberSnap(parties.getPartyInfo(partySerial), 2).ready()
+        && rxOps.values().stream().allMatch(List::isEmpty),
+        "rejected remote setReady does not mutate ready or broadcast");
+
+    // 3-member drift: Bob moves away after marking ready, Carol readies -> completion cancelled.
+    var f = makeThreeMemberParty();
+    f.parties().setReady(f.alice(), true);
+    f.parties().setReady(f.bob(), true);
+    check(f.parties().startEnterWaiting(f.alice(), 1).status() == PartyModels.Status.NOT_READY,
+        "3-member waiting started");
+    f.rxOps().values().forEach(List::clear);
+    f.bob().currentStage("Dungeon_FarAway");
+    f.parties().setReady(f.carol(), true);
+    check(f.parties().dungeonSync().snapshot(f.partySerial()) == null,
+        "mid-waiting stage drift prevents dungeon run registration");
+    checkWaitingReset(f.parties(), f.partySerial(), "mid-waiting stage drift");
+    check(cancelWaitingNotices(f.rxOps(), 1) == 1,
+        "mid-waiting stage drift broadcasts 0x79B2 cancel waiting");
+  }
+
+  private static void testReconnectKeepAliveRefreshesMemberAndEvictsFromRun() {
+    SessionManager sessions = new SessionManager();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true, (peer, pkt) -> {});
+    Session alice = makeSession(sessions, 1, "Alice", "Town_Alpha", "S1", 0f, 0f);
+    Session bobOld = makeSession(sessions, 2, "Bob", "Town_Alpha", "S1", 5f, 0f);
+    int partySerial = parties.createParty(alice, "ReconRun", "Town_Alpha", 101, "Dungeon_Stage1",
+        1, 4, "", false).party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bobOld, 0);
+    parties.setLootRule(alice, LootRule.ROUND_ROBIN);
+    parties.setReady(alice, true);
+    parties.setReady(bobOld, true);
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.OK,
+        "reconnect test run started");
+
+    PartyDungeonSync ds = parties.dungeonSync();
+    var run = ds.snapshot(partySerial);
+    check(run != null && run.memberVitals().containsKey(2), "Bob initially in active run");
+    alice.currentStage("Dungeon_Stage1");
+    alice.dungeonRunId(run.runId());
+    bobOld.currentStage("Dungeon_Stage1");
+    bobOld.dungeonRunId(run.runId());
+
+    Session bobNew = makeSession(sessions, 2, "Bob", "Town_Alpha", "S1", 0f, 0f);
+    bobNew.playerSerial(9999);
+    bobOld.revoke();
+    parties.onDisconnect(bobOld);
+
+    var snapAfter = parties.getPartyInfo(partySerial);
+    check(snapAfter != null && parties.memberIdsOf(1).equals(Set.of(1, 2)),
+        "Bob kept in party on reconnect");
+    var bobSnap = findMemberSnap(snapAfter, 2);
+    check(bobSnap.actorSerial() == 9999 && "Town_Alpha".equals(bobSnap.villageId())
+        && !bobSnap.ready() && !bobSnap.inWarpGate(),
+        "reconnected Bob actorSerial/villageId refreshed and ready/warp reset");
+    check(!ds.snapshot(partySerial).memberVitals().containsKey(2),
+        "reconnected town Bob evicted from active dungeon run");
+    check(ds.assignDrop(partySerial, "recon-bob-kill", "Ring", 1, 2) == null,
+        "evicted Bob cannot trigger assignDrop");
+    var d1 = ds.assignDrop(partySerial, "recon-a1", "Gem1", 1, 1);
+    var d2 = ds.assignDrop(partySerial, "recon-a2", "Gem2", 1, 1);
+    check(d1 != null && d1.ownerCharId() == 1 && d2 != null && d2.ownerCharId() == 1,
+        "only remaining dungeon member Alice receives drops after Bob reconnects to town");
+  }
+
+  private static void testOutsiderKillerAndCompletedRunDropGuards() {
+    var f = makeThreeMemberParty();
+    f.parties().setLootRule(f.alice(), LootRule.ROUND_ROBIN);
+    f.parties().setReady(f.alice(), true);
+    f.parties().setReady(f.bob(), true);
+    f.parties().setReady(f.carol(), true);
+    check(f.parties().startEnterWaiting(f.alice(), 1).status() == PartyModels.Status.OK,
+        "drop guard run started");
+    PartyDungeonSync ds = f.parties().dungeonSync();
+    AtomicInteger dropCallbacks = new AtomicInteger();
+    ds.setListener(new PartyDungeonSync.DungeonEventListener() {
+      @Override public void onDropAssigned(
+          PartyDungeonSync.RunSnapshot run, PartyDungeonSync.DropAssignment drop) {
+        dropCallbacks.incrementAndGet();
+      }
+    });
+
+    check(ds.assignDrop(f.partySerial(), "outsider-1", "Relic", 1, 999) == null,
+        "outsider killerCharId=999 rejected by assignDrop");
+    check(dropCallbacks.get() == 0 && ds.snapshot(f.partySerial()).drops().isEmpty(),
+        "outsider killer did not record drop or fire onDropAssigned");
+
+    var valid = ds.assignDrop(f.partySerial(), "valid-1", "Sword", 1, 1);
+    var outsiderDup = ds.assignDrop(f.partySerial(), "valid-1", "Sword", 1, 999);
+    var memberDup = ds.assignDrop(f.partySerial(), "valid-1", "Sword", 1, 2);
+    check(valid != null && valid.ownerCharId() == 1 && outsiderDup == null
+        && memberDup != null && memberDup.equals(valid)
+        && dropCallbacks.get() == 1, "active run valid drop and idempotent lookup preserved");
+
+    check(ds.completeRun(f.partySerial()).completed(), "run completed");
+    check(f.parties().kick(f.alice(), "Bob").status() == PartyModels.Status.OK, "Bob kicked");
+    check(ds.assignDrop(f.partySerial(), "post-complete-1", "Crown", 1, 1) == null,
+        "completed run rejects new drop from remaining leader");
+    check(ds.assignDrop(f.partySerial(), "post-complete-2", "Crown", 1, 2) == null,
+        "completed run rejects new drop from kicked Bob");
+    check(dropCallbacks.get() == 1 && ds.snapshot(f.partySerial()).drops().size() == 1,
+        "completed run neither records new drops nor fires onDropAssigned");
+  }
+
+  private static void testRevokedAndNullChannelBroadcastFiltering() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Integer>> rxOps = new HashMap<>();
+    BiConsumer<Session, Packet> sink = (peer, pkt) ->
+        rxOps.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode());
+    PartyRuntimeService parties =
+        new PartyRuntimeService(sessions, new RoomInviteLobbyService(), st -> true, sink);
+    Session alice = makeSession(sessions, 1, "Alice", "Town_Alpha", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 2, "Bob", "Town_Alpha", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 3, "Carol", "Town_Alpha", "S1", 8f, 0f);
+    int partySerial = parties.createParty(alice, "BcastFilter", "Town_Alpha", 101, "Town_Alpha",
+        1, 4, "", false).party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    parties.invite(alice, "Carol");
+    parties.respondInvite(carol, 0);
+
+    Session nullChanDave = new Session("s-null-4", null, Stage.GAME);
+    nullChanDave.account("Dave");
+    nullChanDave.characterId(4);
+    sessions.add(nullChanDave);
+
+    bob.revoke();
+    rxOps.values().forEach(List::clear);
+    var pSnap = parties.getPartyInfo(partySerial);
+    PartyDungeonSync ds = parties.dungeonSync();
+    check(ds.broadcastMemberPosition(sessions, pSnap, alice, 1f, 2f, 3f, sink) == 1,
+        "broadcastMemberPosition skips revoked Bob and null-channel peer");
+    check(ds.broadcastMemberVillage(sessions, pSnap, alice, "Town_Alpha", sink) == 1,
+        "broadcastMemberVillage skips revoked Bob and null-channel peer");
+    check(!rxOps.containsKey(2) || rxOps.get(2).isEmpty(), "revoked Bob received no sync frames");
+    check(rxOps.get(3).contains(PartyModels.OP_S2C_MEMBER_SYNC_POSITION)
+        && rxOps.get(3).contains(PartyModels.OP_S2C_MEMBER_CHANGE_VILLAGE),
+        "active Carol received both sync frames");
   }
 }
