@@ -174,6 +174,7 @@ public final class Phase9Endgame {
       Phase9HomesteadActivities.ensureFishingBaitColumn(connection);
       Phase9Expansion.install(statement);
       Phase9Offline.ensureOfflineSchema(connection);
+      Phase9Expansion.installRevisionTriggers(connection);
       tx.commit();
     }
   }
@@ -264,6 +265,10 @@ public final class Phase9Endgame {
 
   public int enhance(int type) throws Exception {
     return Phase9ForceActivities.enhance(this, type);
+  }
+
+  Phase9ForceActivities.EnhanceOutcome enhanceDetail(int type) throws Exception {
+    return Phase9ForceActivities.enhanceDetail(this, type);
   }
 
   long clockMillis() {
