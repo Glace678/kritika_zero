@@ -43,6 +43,11 @@ public final class PhaseCCombatAiRegression {
     }
     if (args.length == 1 && "--ordinary-clock".equals(args[0])) {
       AiRoomDrainRegression.preservesLatestObservation();
+      AiRoomDrainRegression.wallClockEventsDoNotFreezeMonotonicTicks();
+      AiRoomDrainRegression.forwardSkewExternalEventsDoNotFreezeManualTicks();
+      AiRoomDrainRegression.scheduledTicksAlignToMonotonicHighWaterMark();
+      AiRoomDrainRegression.rollbackEventTimestampsPreserveHoldAndCounterWindows();
+      System.out.println("PASS ordinary AI monotonic clock and rollback guards");
       return;
     }
     if (args.length == 1 && "--ordinary-terminal-room".equals(args[0])) {
