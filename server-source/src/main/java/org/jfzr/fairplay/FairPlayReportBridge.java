@@ -7,6 +7,7 @@ package org.jfzr.fairplay;
 
 import java.net.InetSocketAddress;
 import java.sql.Connection;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -38,17 +39,24 @@ public final class FairPlayReportBridge {
   private static final Logger log = LoggerFactory.getLogger(FairPlayReportBridge.class);
   public static final String ENFORCE_REPORTS_PROP = "jfzr.p9.enforceReports";
   public static final String TELEMETRY_SAMPLING_PROP = "jfzr.p9.telemetrySampling";
+  public static final String COOLDOWN_JITTER_PROP = "jfzr.p9.cooldownJitterMs";
+  private static final long DEFAULT_COOLDOWN_JITTER_MS = 80L;
   private static final MotionFilter.Dynamics TELEMETRY_DYNAMICS =
       new MotionFilter.Dynamics(32.0, 0.002, 1.0);
   private static volatile SplitCalibration defaultTelemetryCalibration;
   private static final double MAX_SINGLE_HEAL_RATIO = 0.50;
   private static final double MAX_SINGLE_MP_RATIO = 0.50;
+  private static final long RECOVERY_BURST_WINDOW_MS = 1_000L;
+  private static final long RECOVERY_LONG_WINDOW_MS = 5_000L;
+  private static final double MAX_BURST_RECOVERY_RATIO = 0.60;
+  private static final double MAX_LONG_RECOVERY_RATIO = 1.00;
+  private static final int MAX_RECOVERY_SAMPLES = 64;
   private static final long INITIAL_CAST_ENERGY = 1_000_000_000L;
   private static final MovementConsistencyValidator.Bounds SAFE_BOUNDS =
       new MovementConsistencyValidator.Bounds(
           new Vec(-100_000.0, -10_000.0, -100_000.0), new Vec(100_000.0, 10_000.0, 100_000.0));
   private static final MovementConsistencyValidator.Authority DEFAULT_AUTHORITY =
-      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 200.0, 600.0, 1000L);
+      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 200.0, 600.0, 1000L, 981.0);
   private static final ServerPhysicsWorld FALLBACK_WORLD =
       new ServerPhysicsWorld(false, List.of(), List.of(), false, ignored -> {});
   private static final ConcurrentHashMap<String, SessionState> STATES = new ConcurrentHashMap<>();
@@ -66,8 +74,42 @@ public final class FairPlayReportBridge {
   private static final ConcurrentHashMap<Database, Consumer<Session>> CAPTCHA_ISSUERS =
       new ConcurrentHashMap<>();
 
-  private static final double GROUND_CONTACT_EPSILON = 0.3;
   private static final double MAX_SLOPE_STEP_Y = 2.0;
+
+  private record RecoverySample(long atMs, long amount) {}
+
+  private static final class RecoveryWindow {
+    private final ArrayDeque<RecoverySample> samples = new ArrayDeque<>();
+    private long longTotal;
+
+    void prune(long nowMs) {
+      while (!samples.isEmpty() && nowMs - samples.peekFirst().atMs() > RECOVERY_LONG_WINDOW_MS) {
+        longTotal -= samples.removeFirst().amount();
+      }
+    }
+
+    long burstSum(long nowMs) {
+      long sum = 0L;
+      for (RecoverySample sample : samples) {
+        if (nowMs - sample.atMs() <= RECOVERY_BURST_WINDOW_MS) {
+          sum = saturatingAdd(sum, sample.amount());
+        }
+      }
+      return sum;
+    }
+
+    long longSum() {
+      return longTotal;
+    }
+
+    void record(long nowMs, long amount) {
+      if (samples.size() >= MAX_RECOVERY_SAMPLES) {
+        longTotal -= samples.removeFirst().amount();
+      }
+      samples.addLast(new RecoverySample(nowMs, amount));
+      longTotal = saturatingAdd(longTotal, amount);
+    }
+  }
 
   private static final class SessionState {
     MovementConsistencyValidator movement;
@@ -76,6 +118,8 @@ public final class FairPlayReportBridge {
     final EconomyAndProtocolValidator economy = new EconomyAndProtocolValidator();
     final FairPlayEnforcementEngine scorer =
         new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
+    final RecoveryWindow healWindow = new RecoveryWindow();
+    final RecoveryWindow mpWindow = new RecoveryWindow();
     ObservationStream telemetry;
     long telemetrySeq;
     long telemetryLastEventNanos;
@@ -291,9 +335,13 @@ public final class FairPlayReportBridge {
       return Signal.OK;
     }
     try {
-      Signal signal = evaluateHeal(session, deltaHp, dead);
       SessionState state = stateOf(session);
-      state.lastSignal = signal;
+      Signal signal;
+      synchronized (state) {
+        long nowMs = nextServerMs(state);
+        signal = evaluateHeal(session, state, nowMs, deltaHp, dead);
+        state.lastSignal = signal;
+      }
       if (!signal.allowedEvent()) {
         recordSignal(db, session, state, signal);
       }
@@ -309,9 +357,13 @@ public final class FairPlayReportBridge {
       return Signal.OK;
     }
     try {
-      Signal signal = evaluateMp(session, deltaMp);
       SessionState state = stateOf(session);
-      state.lastSignal = signal;
+      Signal signal;
+      synchronized (state) {
+        long nowMs = nextServerMs(state);
+        signal = evaluateMp(session, state, nowMs, deltaMp);
+        state.lastSignal = signal;
+      }
       if (!signal.allowedEvent()) {
         recordSignal(db, session, state, signal);
       }
@@ -337,7 +389,8 @@ public final class FairPlayReportBridge {
         if (safeCost > state.combat.energy()) {
           state.combat.replenishEnergy(INITIAL_CAST_ENERGY);
         }
-        signal = state.combat.cast(skillHash, nowMs, safeCooldown, safeCost);
+        long jitterMs = resolveCooldownJitterMs(safeCooldown);
+        signal = state.combat.cast(skillHash, nowMs, safeCooldown, safeCost, jitterMs);
         state.lastSignal = signal;
       }
       if (!signal.allowedEvent()) {
@@ -348,6 +401,22 @@ public final class FairPlayReportBridge {
       log.warn("[fairplay] skill cast check failed: {}", ex.getMessage());
       return Signal.OK;
     }
+  }
+
+  private static long resolveCooldownJitterMs(long cooldownMs) {
+    if (cooldownMs <= 0L) {
+      return 0L;
+    }
+    long configured = DEFAULT_COOLDOWN_JITTER_MS;
+    String raw = System.getProperty(COOLDOWN_JITTER_PROP);
+    if (raw != null && !raw.isBlank()) {
+      try {
+        configured = Long.parseLong(raw.trim());
+      } catch (NumberFormatException ignored) {
+        configured = DEFAULT_COOLDOWN_JITTER_MS;
+      }
+    }
+    return Math.min(Math.max(0L, configured), cooldownMs / 4L);
   }
 
   /**
@@ -574,7 +643,8 @@ public final class FairPlayReportBridge {
     return FairPlayEnforcementEngine.reviewTelemetry(monitors);
   }
 
-  private static Signal evaluateHeal(Session session, long deltaHp, boolean dead) {
+  private static Signal evaluateHeal(
+      Session session, SessionState state, long nowMs, long deltaHp, boolean dead) {
     if (dead || deltaHp <= 0L) {
       return CombatConsistencyValidator.health(0L, Math.max(1L, deltaHp), 0L, 0L, 0L, 0L, 0L);
     }
@@ -590,13 +660,16 @@ public final class FairPlayReportBridge {
       return CombatConsistencyValidator.health(0L, deltaHp, 0L, 0L, 0L, 0L, 0L);
     }
     long maxAllowed = Math.max(1L, Math.round(maxHp * MAX_SINGLE_HEAL_RATIO));
-    long cur = Math.round(curHp);
-    long expected = Math.min(Math.round(maxHp), cur + Math.min(deltaHp, maxAllowed));
-    long after = deltaHp > maxAllowed ? expected + (deltaHp - maxAllowed) : expected;
-    return CombatConsistencyValidator.health(expected, after, 0L, 0L, 0L, 0L, 0L);
+    if (deltaHp > maxAllowed) {
+      long cur = Math.round(curHp);
+      long expected = Math.min(Math.round(maxHp), cur + maxAllowed);
+      return CombatConsistencyValidator.health(
+          expected, expected + (deltaHp - maxAllowed), 0L, 0L, 0L, 0L, 0L);
+    }
+    return evaluateRecoveryWindow(state.healWindow, nowMs, deltaHp, maxHp, Signal.Kind.HP, 85);
   }
 
-  private static Signal evaluateMp(Session session, int deltaMp) {
+  private static Signal evaluateMp(Session session, SessionState state, long nowMs, int deltaMp) {
     double maxMp = session.actorStatusValues().getOrDefault("MaxMp", 0.0);
     double curMp = session.combatPlayerMp();
     if (!Double.isFinite(maxMp) || !Double.isFinite(curMp)) {
@@ -612,7 +685,36 @@ public final class FairPlayReportBridge {
     if (deltaMp > maxAllowed) {
       return Signal.issue(Signal.Kind.RESOURCE, 65, deltaMp, maxAllowed);
     }
+    return evaluateRecoveryWindow(state.mpWindow, nowMs, deltaMp, maxMp, Signal.Kind.RESOURCE, 65);
+  }
+
+  private static Signal evaluateRecoveryWindow(
+      RecoveryWindow window,
+      long nowMs,
+      long delta,
+      double maxPool,
+      Signal.Kind kind,
+      int weight) {
+    window.prune(nowMs);
+    long burstCap = Math.max(1L, Math.round(maxPool * MAX_BURST_RECOVERY_RATIO));
+    long projectedBurst = saturatingAdd(window.burstSum(nowMs), delta);
+    if (projectedBurst > burstCap) {
+      return Signal.issue(kind, weight, projectedBurst, burstCap);
+    }
+    long longCap = Math.max(1L, Math.round(maxPool * MAX_LONG_RECOVERY_RATIO));
+    long projectedLong = saturatingAdd(window.longSum(), delta);
+    if (projectedLong > longCap) {
+      return Signal.issue(kind, weight, projectedLong, longCap);
+    }
+    window.record(nowMs, delta);
     return Signal.OK;
+  }
+
+  private static long saturatingAdd(long a, long b) {
+    if (a > Long.MAX_VALUE - b) {
+      return Long.MAX_VALUE;
+    }
+    return a + b;
   }
 
   private static void recordSignal(
@@ -944,14 +1046,14 @@ public final class FairPlayReportBridge {
 
   private static void updateGroundedY(
       SessionState state, Vec prevAccepted, Vec current, double ground) {
-    if (Double.isNaN(state.lastGroundedY) || current.y() <= ground + GROUND_CONTACT_EPSILON) {
+    if (Double.isNaN(state.lastGroundedY) || current.y() <= ground) {
       state.lastGroundedY = current.y();
       return;
     }
     if (prevAccepted != null) {
       double dy = current.y() - ground;
       double planar = current.minus(prevAccepted).planar();
-      if (dy > 0.0 && dy <= MAX_SLOPE_STEP_Y && planar >= dy * 2.0) {
+      if (dy <= MAX_SLOPE_STEP_Y && planar >= dy * 2.0) {
         state.lastGroundedY = current.y();
       }
     }

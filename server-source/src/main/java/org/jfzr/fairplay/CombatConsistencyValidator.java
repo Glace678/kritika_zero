@@ -72,12 +72,23 @@ public final class CombatConsistencyValidator {
   }
 
   public Signal cast(int skill, long at, long cooldown, long cost) {
-    if (at < 0 || cooldown < 0 || cost < 0 || cost > energy || at > Long.MAX_VALUE - cooldown) {
+    return cast(skill, at, cooldown, cost, 0L);
+  }
+
+  public Signal cast(int skill, long at, long cooldown, long cost, long jitterToleranceMs) {
+    if (at < 0
+        || cooldown < 0
+        || cost < 0
+        || jitterToleranceMs < 0
+        || cost > energy
+        || at > Long.MAX_VALUE - cooldown) {
       return issue(RESOURCE, 65, cost, energy);
     }
 
     long expected = ready.getOrDefault(skill, 0L);
-    if (at < expected) {
+    long effectiveAt =
+        at > Long.MAX_VALUE - jitterToleranceMs ? Long.MAX_VALUE : at + jitterToleranceMs;
+    if (effectiveAt < expected) {
       return issue(COOLDOWN, 60, expected - at, 0);
     }
 
@@ -86,7 +97,11 @@ public final class CombatConsistencyValidator {
       return issue(RESOURCE, 60, ready.size(), 255);
     }
 
-    ready.put(skill, at + cooldown);
+    long anchor = Math.max(at, expected);
+    if (anchor > Long.MAX_VALUE - cooldown) {
+      return issue(RESOURCE, 65, cost, energy);
+    }
+    ready.put(skill, anchor + cooldown);
     energy -= cost;
     return Signal.OK;
   }
