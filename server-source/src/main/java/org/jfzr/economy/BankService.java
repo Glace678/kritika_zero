@@ -60,6 +60,8 @@ public final class BankService {
 
   public record GoldTransfer(long walletGold, long bankGold) {}
 
+  public record ExpandResult(BankState state, long walletGold) {}
+
   public record DepositResult(
       FeatureDb.InvRow bagBefore,
       FeatureDb.InvRow bagAfter,
@@ -428,6 +430,10 @@ public final class BankService {
   }
 
   public BankState expand(long characterId, int category) throws Exception {
+    return expandWithWallet(characterId, category).state();
+  }
+
+  public ExpandResult expandWithWallet(long characterId, int category) throws Exception {
     return EconomyTransaction.write(
         db,
         connection -> {
@@ -445,7 +451,8 @@ public final class BankService {
             var journal = new UnifiedGameLedgerRepository(connection, 0xE060, null);
             journal.consume(characterId, "bank_expansion", "GOLD", 0, EXPAND_GOLD_COST, wallet);
           }
-          return new BankState(category, st.gold(), nextCap, st.totalItems());
+          return new ExpandResult(
+              new BankState(category, st.gold(), nextCap, st.totalItems()), wallet);
         });
   }
 }
