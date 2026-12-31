@@ -1223,6 +1223,199 @@ public final class CashShopCatalogPolicyRegression {
     }
   }
 
+  private static void seedCouponRow(
+      Database db, long couponId, int characterId, long targetOid, int discountRate, long expiresAt)
+      throws Exception {
+    try (var c = db.open();
+        var ps =
+            c.prepareStatement(
+                "INSERT INTO p12_cashshop_coupon(coupon_id,character_id,target_oid_product,"
+                    + "discount_rate,expires_at,status) VALUES(?,?,?,?,?,'AVAILABLE')")) {
+      ps.setLong(1, couponId);
+      ps.setInt(2, characterId);
+      ps.setLong(3, targetOid);
+      ps.setInt(4, discountRate);
+      ps.setLong(5, expiresAt);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void verifyDiscountCouponCatalogAndAccountGuards(Path dbPath) throws Exception {
+    try (var ctx = openContext(dbPath, true)) {
+      var db = ctx.database();
+      var stateDao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      P12EntitlementTransactions.ensureCouponSchema(stateDao);
+      long futureMs = System.currentTimeMillis() + 86_400_000L;
+      try {
+        try (var c = db.open(); var st = c.createStatement()) {
+          st.execute("ALTER TABLE cash_product ADD COLUMN min_level INTEGER NOT NULL DEFAULT 0");
+          st.execute("ALTER TABLE cash_product ADD COLUMN max_level INTEGER NOT NULL DEFAULT 0");
+          st.execute(
+              "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level)"
+                  + " VALUES(8,1,1,'AltRole',1,40)");
+          insertProduct(c, "cpn_stock1", 5101, "CONSUME", 1, 200, 0, 0, 1, 0, 1, "", "", "", "", 0, "");
+          insertProduct(c, "cpn_char_lim", 5102, "CONSUME", 1, 200, 0, 0, 1, 0, 0, "", "", "", "", 0, "");
+          st.execute("UPDATE cash_product SET purchase_limit=1 WHERE product_id='cpn_char_lim'");
+          insertProduct(c, "cpn_acct_lim", 5103, "CONSUME", 1, 200, 0, 0, 1, 1, 0, "", "", "", "", 0, "");
+          insertProduct(c, "cpn_cooldown", 5104, "CONSUME", 1, 200, 0, 0, 1, 0, 0, "", "", "", "", 0, "");
+          st.execute("UPDATE cash_product SET purchase_interval=1 WHERE product_id='cpn_cooldown'");
+          insertProduct(c, "cpn_level", 5105, "CONSUME", 1, 200, 0, 0, 1, 0, 0, "", "", "", "", 0, "");
+          st.execute("UPDATE cash_product SET min_level=50, max_level=60 WHERE product_id='cpn_level'");
+          insertProduct(c, "cpn_member", 5106, "MEMBERSHIP", 1, 200, 0, 0, 1, 0, 0, "", "", "", "", 0, "");
+          insertProduct(c, "cpn_type2", 5107, "CONSUME", 1, 200, 0, 0, 2, 0, 0, "", "", "", "", 0, "");
+        }
+
+        seedCouponRow(db, 9001L, 7, 5101L, 20, futureMs);
+        seedCouponRow(db, 9002L, 7, 5101L, 20, futureMs);
+        seedCouponRow(db, 9003L, 7, 5102L, 20, futureMs);
+        seedCouponRow(db, 9004L, 7, 5102L, 20, futureMs);
+        seedCouponRow(db, 9005L, 7, 5103L, 20, futureMs);
+        seedCouponRow(db, 9006L, 8, 5103L, 20, futureMs);
+        seedCouponRow(db, 9007L, 7, 5104L, 20, futureMs);
+        seedCouponRow(db, 9008L, 7, 5104L, 20, futureMs);
+        seedCouponRow(db, 9009L, 7, 5105L, 20, futureMs);
+        seedCouponRow(db, 9010L, 7, 5106L, 20, futureMs);
+        seedCouponRow(db, 9011L, 7, 5107L, 20, futureMs);
+
+        // 1. Session account mismatch via 0xE700 handler and direct API -> rejected with zero side effects
+        int cashStart = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+        EmbeddedChannel wrongCh = new EmbeddedChannel();
+        try {
+          Session wrongSession = makeSession(wrongCh);
+          wrongSession.account("other_account");
+          Map<String, Object> overrides = new java.util.HashMap<>();
+          Packet pkt =
+              new Packet(
+                  P12EconomyService.OP_CASHSHOP_USE_COUPON,
+                  new PacketWriter().u32(9001L).u32(5101L).toByteArray());
+          P12CashShop.handleCashShop(
+              stateDao, 7, wrongSession, P12EconomyService.OP_CASHSHOP_USE_COUPON, pkt, overrides);
+          require(
+              ((Number) overrides.get("Result")).intValue() == 1,
+              "0xE700 handler rejects mismatched expectedAccount");
+        } finally {
+          wrongCh.finishAndReleaseAll();
+        }
+        require(
+            !P12EntitlementTransactions.useDiscountCouponAtomic(stateDao, 7, 9001L, 5101L, "other_account"),
+            "useDiscountCouponAtomic rejects mismatched expectedAccount");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashStart,
+            "mismatched expectedAccount zero debit");
+        require(queryInt(db, "SELECT sold_count FROM cash_product WHERE product_id='cpn_stock1'") == 0,
+            "mismatched expectedAccount leaves sold_count at 0");
+        require("AVAILABLE".equals(queryText(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=9001")),
+            "mismatched expectedAccount keeps coupon AVAILABLE");
+
+        // 2. Global stock limit=1: first succeeds and increments sold_count to 1, second rejected
+        require(
+            P12EntitlementTransactions.useDiscountCouponAtomic(stateDao, 7, 9001L, 5101L, "shop_tester"),
+            "0xE700 first purchase within global stock=1 succeeds");
+        require(queryInt(db, "SELECT sold_count FROM cash_product WHERE product_id='cpn_stock1'") == 1,
+            "0xE700 increments sold_count to 1");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashStart - 160,
+            "0xE700 debits 200 * 80% = 160");
+        require(
+            !P12EntitlementTransactions.useDiscountCouponAtomic(stateDao, 7, 9002L, 5101L, "shop_tester"),
+            "0xE700 rejects second purchase when global stock=1 exhausted");
+        require("AVAILABLE".equals(queryText(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=9002")),
+            "exhausted stock keeps coupon AVAILABLE");
+
+        // 3. Negative control: 0x5706 cancelPurchase rejects coupon-purchased storage row
+        long couponStorageId =
+            queryInt(
+                db,
+                "SELECT id FROM character_cash_storage WHERE character_id=7 AND product_id='cpn_stock1' LIMIT 1");
+        require(couponStorageId > 0L, "coupon purchase wrote character_cash_storage row");
+        require(
+            !CashShopStore.cancelPurchase(stateDao, 1L, 7, couponStorageId),
+            "0x5706 cancelPurchase rejects discount-coupon storage entry");
+
+        // 4. Character purchase_limit=1 and account_max_quantity=1
+        require(
+            P12EntitlementTransactions.useDiscountCouponAtomic(stateDao, 7, 9003L, 5102L, "shop_tester"),
+            "0xE700 first char-limit purchase succeeds");
+        int cashAfterCharLim = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+        require(
+            !P12EntitlementTransactions.useDiscountCouponAtomic(stateDao, 7, 9004L, 5102L, "shop_tester"),
+            "0xE700 rejects exceeding character purchase_limit=1");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashAfterCharLim,
+            "char-limit rejection zero debit");
+        require("AVAILABLE".equals(queryText(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=9004")),
+            "char-limit rejection keeps coupon AVAILABLE");
+
+        require(
+            P12EntitlementTransactions.useDiscountCouponAtomic(stateDao, 7, 9005L, 5103L, "shop_tester"),
+            "0xE700 first account-limit purchase succeeds");
+        int cashAfterAcctLim = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+        require(
+            !P12EntitlementTransactions.useDiscountCouponAtomic(stateDao, 8, 9006L, 5103L, "shop_tester"),
+            "0xE700 rejects alt character exceeding account_max_quantity=1");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashAfterAcctLim,
+            "account-limit rejection zero debit");
+        require("AVAILABLE".equals(queryText(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=9006")),
+            "account-limit rejection keeps coupon AVAILABLE");
+
+        // 5. Purchase cooldown (purchase_interval=1)
+        require(
+            P12EntitlementTransactions.useDiscountCouponAtomic(stateDao, 7, 9007L, 5104L, "shop_tester"),
+            "0xE700 first cooldown product purchase succeeds");
+        int cashAfterCd = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+        require(
+            !P12EntitlementTransactions.useDiscountCouponAtomic(stateDao, 7, 9008L, 5104L, "shop_tester"),
+            "0xE700 rejects repurchase during cooldown");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashAfterCd,
+            "cooldown rejection zero debit");
+        require("AVAILABLE".equals(queryText(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=9008")),
+            "cooldown rejection keeps coupon AVAILABLE");
+
+        // 6. Level range [50, 60]: level 40 and 70 rejected, level 50 accepted
+        int cashBeforeLvl = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+        require(
+            !P12EntitlementTransactions.useDiscountCouponAtomic(stateDao, 7, 9009L, 5105L, "shop_tester"),
+            "0xE700 rejects character below min_level=50");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeLvl,
+            "below-min-level rejection zero debit");
+        try (var c = db.open(); var st = c.createStatement()) {
+          st.execute("UPDATE game_character SET level=70 WHERE id=7");
+        }
+        require(
+            !P12EntitlementTransactions.useDiscountCouponAtomic(stateDao, 7, 9009L, 5105L, "shop_tester"),
+            "0xE700 rejects character above max_level=60");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeLvl,
+            "above-max-level rejection zero debit");
+        try (var c = db.open(); var st = c.createStatement()) {
+          st.execute("UPDATE game_character SET level=50 WHERE id=7");
+        }
+        require(
+            P12EntitlementTransactions.useDiscountCouponAtomic(stateDao, 7, 9009L, 5105L, "shop_tester"),
+            "0xE700 accepts character within [50, 60] level range");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeLvl - 160,
+            "in-range level purchase debits 160");
+
+        // 7. Non-storage-deliverable products: MEMBERSHIP and product_type != 1 rejected
+        int cashBeforeNonStorage = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+        require(
+            !P12EntitlementTransactions.useDiscountCouponAtomic(stateDao, 7, 9010L, 5106L, "shop_tester"),
+            "0xE700 rejects MEMBERSHIP category product");
+        require(
+            !P12EntitlementTransactions.useDiscountCouponAtomic(stateDao, 7, 9011L, 5107L, "shop_tester"),
+            "0xE700 rejects product_type != 1 product");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeNonStorage,
+            "non-storage rejection zero debit");
+        require(
+            queryInt(db, "SELECT COUNT(*) FROM character_cash_storage WHERE product_id IN ('cpn_member','cpn_type2')")
+                == 0,
+            "non-storage rejection writes no character_cash_storage rows");
+        require("AVAILABLE".equals(queryText(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=9010")),
+            "MEMBERSHIP rejection keeps coupon AVAILABLE");
+        require("AVAILABLE".equals(queryText(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=9011")),
+            "product_type!=1 rejection keeps coupon AVAILABLE");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path workDir = args.length > 0 ? Path.of(args[0]) : Files.createTempDirectory("cashshop-policy-");
     Files.createDirectories(workDir);
@@ -1233,6 +1426,7 @@ public final class CashShopCatalogPolicyRegression {
     verifyP12SaleWindowDelegation();
     verifyP12NullableGlobalStock(workDir.resolve("p12-null-stock.sqlite"));
     verifyCooldownAndLevelParity(workDir.resolve("cooldown-level.sqlite"));
+    verifyDiscountCouponCatalogAndAccountGuards(workDir.resolve("coupon-guards.sqlite"));
     System.out.println("PASS cashshop catalog policy, global stock, stack delivery, and strict protocol guards");
 
     verifyPurchaseLogIdRefundClosure(workDir.resolve("refund-log-id.sqlite"));
