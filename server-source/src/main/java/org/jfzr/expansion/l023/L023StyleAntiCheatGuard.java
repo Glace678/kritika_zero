@@ -1,7 +1,8 @@
-// 【模块职责】维护服务端权威华丽度状态，检测假连击/SSS 背离、时钟异常与高频作弊轰炸，并转换标准风控信号上报。
-// 【上游入口与下游输出】接收命中与客户端上报事件，经 L023StyleHitGate 门禁过滤；输出权威结算与兼容 FairPlayReportBridge 的 Signal 审计记录。
-// 【线程模型与不变量】按 (characterId, runId) 隔离并同步会话状态，跨图/退图强清零；风控回调异常时降级内存审计，不阻塞战斗。
-// 【安全修改指南（供人类与轻量 AI 阅读）】严禁信任客户端宣称连击或段位，保留 1~3 连击网络抖动容忍带；修改后运行 L023StyleRedTeamDefenseTest。
+/* 【模块职责】基于 L023 统一权威评分管道，检测假连击/SSS 背离、时钟异常与高频作弊轰炸，并输出标准风控信号。
+ * 【上游入口与下游输出】委托 L023AuthoritativeStyleTracker 执行门禁、评分与衰减；输出权威结算与 FairPlay Signal 审计记录。
+ * 【线程模型与不变量】按 (characterId, runId) 隔离并同步风控元数据，唯一使用 StyleDirectorEngine.StyleRank 与 [0,100] 标尺。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】严禁另建独立分制或跳过读取前衰减；修改后运行全部 L023*Test。
+ */
 
 package org.jfzr.expansion.l023;
 
@@ -13,14 +14,15 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import org.jfzr.expansion.l023.L023AuthoritativeStyleTracker.GatedHitResult;
+import org.jfzr.expansion.l023.L023AuthoritativeStyleTracker.GuardSnapshotView;
+import org.jfzr.expansion.l023.L023HardenedStyleEvaluator.ActionCategory;
 import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.fairplay.Signal;
+import org.jfzr.feature.zenith.StyleDirectorEngine.StyleRank;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/**
- * Authoritative style tracker, fake-combo/SSS divergence detector, and FairPlay risk-signal bridge.
- */
 public final class L023StyleAntiCheatGuard {
   private static final Logger log = LoggerFactory.getLogger(L023StyleAntiCheatGuard.class);
 
@@ -29,38 +31,7 @@ public final class L023StyleAntiCheatGuard {
   public static final int JITTER_TOLERANCE_COMBO = 3;
   public static final int CORPSE_OR_ZERO_BURST_THRESHOLD = 5;
   public static final int COOLDOWN_BURST_THRESHOLD = 3;
-  private static final int SKILL_WINDOW_SIZE = 6;
   private static final int MAX_AUDIT_HISTORY = 512;
-  private static final double BASE_HIT_SCORE = 25.0;
-  private static final double VARIETY_BONUS_SCORE = 15.0;
-  private static final double DECAY_PER_SECOND = 40.0;
-  private static final double DAMAGE_PENALTY_SCORE = 120.0;
-
-  public enum StyleRank {
-    D(0.0),
-    C(100.0),
-    B(250.0),
-    A(450.0),
-    S(700.0),
-    SS(1000.0),
-    SSS(1400.0);
-
-    private final double minScore;
-
-    StyleRank(double minScore) {
-      this.minScore = minScore;
-    }
-
-    public static StyleRank fromScore(double score) {
-      StyleRank[] values = values();
-      for (int i = values.length - 1; i >= 0; i--) {
-        if (score >= values[i].minScore) {
-          return values[i];
-        }
-      }
-      return D;
-    }
-  }
 
   public enum ViolationType {
     FAKE_COMBO_OR_RANK_DIVERGENCE,
@@ -105,46 +76,51 @@ public final class L023StyleAntiCheatGuard {
 
   private record SessionKey(long characterId, String runId) {}
 
-  private static final class StyleSessionState {
-    final L023StyleHitGate hitGate = new L023StyleHitGate();
-    final Deque<Integer> recentSkills = new ArrayDeque<>();
-    double currentScore;
-    double peakScore;
-    int authoritativeCombo;
-    int maxCombo;
-    long lastUpdateMs = -1L;
+  private static final class AntiCheatSessionMeta {
+    long lastObservedServerMs = -1L;
     long lastClientReportMs = -1L;
-    boolean noDamageIntact = true;
     int corpseOrZeroRejectBurst;
     int cooldownRejectBurst;
     int clockAnomalyCount;
   }
 
-  private final Map<SessionKey, StyleSessionState> sessions = new ConcurrentHashMap<>();
+  private final L023AuthoritativeStyleTracker tracker;
+  private final Map<SessionKey, AntiCheatSessionMeta> sessions = new ConcurrentHashMap<>();
   private final Deque<RiskAuditRecord> memoryAuditLedger = new ArrayDeque<>();
   private final Consumer<RiskAuditRecord> riskCallback;
   private final int comboDivergenceThreshold;
   private final int rankSpanThreshold;
 
   public L023StyleAntiCheatGuard() {
-    this(null, DEFAULT_COMBO_DIVERGENCE_THRESHOLD, DEFAULT_RANK_SPAN_THRESHOLD);
+    this(new L023AuthoritativeStyleTracker(), null,
+        DEFAULT_COMBO_DIVERGENCE_THRESHOLD, DEFAULT_RANK_SPAN_THRESHOLD);
   }
 
   public L023StyleAntiCheatGuard(Consumer<RiskAuditRecord> riskCallback) {
-    this(riskCallback, DEFAULT_COMBO_DIVERGENCE_THRESHOLD, DEFAULT_RANK_SPAN_THRESHOLD);
+    this(new L023AuthoritativeStyleTracker(), riskCallback,
+        DEFAULT_COMBO_DIVERGENCE_THRESHOLD, DEFAULT_RANK_SPAN_THRESHOLD);
   }
 
   public L023StyleAntiCheatGuard(
       Consumer<RiskAuditRecord> riskCallback, int comboDivergenceThreshold, int rankSpanThreshold) {
+    this(new L023AuthoritativeStyleTracker(), riskCallback,
+        comboDivergenceThreshold, rankSpanThreshold);
+  }
+
+  public L023StyleAntiCheatGuard(
+      L023AuthoritativeStyleTracker tracker,
+      Consumer<RiskAuditRecord> riskCallback,
+      int comboDivergenceThreshold,
+      int rankSpanThreshold) {
     if (comboDivergenceThreshold <= JITTER_TOLERANCE_COMBO || rankSpanThreshold < 2) {
       throw new IllegalArgumentException("invalid divergence thresholds");
     }
+    this.tracker = Objects.requireNonNull(tracker, "tracker");
     this.riskCallback = riskCallback;
     this.comboDivergenceThreshold = comboDivergenceThreshold;
     this.rankSpanThreshold = rankSpanThreshold;
   }
 
-  /** Bridges emitted audit records directly into FairPlayEnforcementEngine risk progression. */
   public static Consumer<RiskAuditRecord> fairPlayEngineSink(
       FairPlayEnforcementEngine engine, Consumer<FairPlayEnforcementEngine.Decision> decisionSink) {
     Objects.requireNonNull(engine, "engine");
@@ -159,39 +135,76 @@ public final class L023StyleAntiCheatGuard {
 
   public HitEvaluation recordAuthoritativeHit(
       long characterId, String runId, L023StyleHitGate.HitAttempt attempt, long serverNowMs) {
+    return recordAuthoritativeHit(characterId, runId, false, attempt, null, 0.0, serverNowMs);
+  }
+
+  public HitEvaluation recordAuthoritativeHit(
+      long characterId,
+      String runId,
+      boolean villageEntry,
+      L023StyleHitGate.HitAttempt attempt,
+      ActionCategory category,
+      double tacticalBonus,
+      long serverNowMs) {
     String safeRunId = normalizeRunId(runId);
-    StyleSessionState state = sessionFor(characterId, safeRunId);
-    synchronized (state) {
-      L023StyleHitGate.GateResult gate = state.hitGate.evaluate(attempt, serverNowMs);
-      if (!gate.accepted()) {
-        RiskAuditRecord audit =
-            handleRejectedHit(characterId, safeRunId, state, gate.rejectReason(), serverNowMs);
-        return new HitEvaluation(gate, snapshotOf(state), audit);
+    AntiCheatSessionMeta meta = sessionFor(characterId, safeRunId);
+    synchronized (meta) {
+      advanceObservedServerMs(meta, serverNowMs);
+      GatedHitResult result = tracker.recordGatedHit(
+          characterId, safeRunId, villageEntry, attempt, category, tacticalBonus, serverNowMs);
+      StyleSnapshot snapshot = toGuardSnapshot(result.view());
+      if (!result.gateResult().accepted()) {
+        RiskAuditRecord audit = handleRejectedHit(
+            characterId, safeRunId, meta, snapshot, result.gateResult().rejectReason(), serverNowMs);
+        return new HitEvaluation(result.gateResult(), snapshot, audit);
       }
-      applyAcceptedHit(state, attempt);
-      return new HitEvaluation(gate, snapshotOf(state), null);
+      meta.corpseOrZeroRejectBurst = 0;
+      meta.cooldownRejectBurst = 0;
+      return new HitEvaluation(result.gateResult(), snapshot, null);
     }
   }
 
   public StyleSnapshot recordPlayerDamaged(long characterId, String runId) {
-    StyleSessionState state = sessionFor(characterId, normalizeRunId(runId));
-    synchronized (state) {
-      state.noDamageIntact = false;
-      state.currentScore = Math.max(0.0, state.currentScore - DAMAGE_PENALTY_SCORE);
-      return snapshotOf(state);
+    String safeRunId = normalizeRunId(runId);
+    AntiCheatSessionMeta meta = sessionFor(characterId, safeRunId);
+    long nowMs;
+    synchronized (meta) {
+      nowMs = Math.max(0L, meta.lastObservedServerMs);
+    }
+    return recordPlayerDamaged(
+        characterId, safeRunId, L023AuthoritativeStyleTracker.DEFAULT_DAMAGE_PENALTY, nowMs);
+  }
+
+  public StyleSnapshot recordPlayerDamaged(
+      long characterId, String runId, double damageTaken, long serverNowMs) {
+    String safeRunId = normalizeRunId(runId);
+    AntiCheatSessionMeta meta = sessionFor(characterId, safeRunId);
+    synchronized (meta) {
+      advanceObservedServerMs(meta, serverNowMs);
+      long nowNanos = L023StyleRunState.msToNanos(serverNowMs);
+      tracker.recordPlayerDamaged(characterId, safeRunId, false, damageTaken, nowNanos);
+      return toGuardSnapshot(tracker.snapshotView(characterId, safeRunId, false, nowNanos));
     }
   }
 
   public SettlementResult reconcileClientReport(
-      long characterId, String runId, int claimedCombo, StyleRank claimedRank,
-      long clientTimestampMs, long serverNowMs) {
+      long characterId,
+      String runId,
+      int claimedCombo,
+      StyleRank claimedRank,
+      long clientTimestampMs,
+      long serverNowMs) {
     String safeRunId = normalizeRunId(runId);
-    StyleSessionState state = sessionFor(characterId, safeRunId);
+    AntiCheatSessionMeta meta = sessionFor(characterId, safeRunId);
     List<RiskAuditRecord> emitted = new ArrayList<>();
-    synchronized (state) {
+    synchronized (meta) {
+      advanceObservedServerMs(meta, serverNowMs);
+      long nowNanos = L023StyleRunState.msToNanos(serverNowMs);
+      StyleSnapshot snapshot =
+          toGuardSnapshot(tracker.snapshotView(characterId, safeRunId, false, nowNanos));
       boolean clockAnomaly = recordClockIfAnomalous(
-          characterId, safeRunId, state, claimedCombo, claimedRank, clientTimestampMs, serverNowMs, emitted);
-      StyleSnapshot snapshot = snapshotOf(state);
+          characterId, safeRunId, meta, claimedCombo, claimedRank, snapshot,
+          clientTimestampMs, serverNowMs, emitted);
       boolean divergence = recordDivergenceIfHighRisk(
           characterId, safeRunId, claimedCombo, claimedRank, snapshot, serverNowMs, emitted);
       return new SettlementResult(snapshot, divergence, clockAnomaly, List.copyOf(emitted));
@@ -199,35 +212,36 @@ public final class L023StyleAntiCheatGuard {
   }
 
   public void onStageLeaveOrTransfer(long characterId, String runId) {
-    StyleSessionState removed = sessions.remove(new SessionKey(characterId, normalizeRunId(runId)));
-    if (removed != null) {
-      synchronized (removed) {
-        resetSessionState(removed);
-      }
-    }
+    String safeRunId = normalizeRunId(runId);
+    sessions.remove(new SessionKey(characterId, safeRunId));
+    tracker.resetRun(characterId, safeRunId);
   }
 
   public void onStageLeaveOrTransfer(long characterId) {
     for (SessionKey key : sessions.keySet()) {
       if (key.characterId() == characterId) {
-        StyleSessionState removed = sessions.remove(key);
-        if (removed != null) {
-          synchronized (removed) {
-            resetSessionState(removed);
-          }
-        }
+        sessions.remove(key);
       }
     }
+    tracker.clearCharacter(characterId);
   }
 
   public StyleSnapshot snapshot(long characterId, String runId) {
-    StyleSessionState state = sessions.get(new SessionKey(characterId, normalizeRunId(runId)));
-    if (state == null) {
-      return emptySnapshot();
+    String safeRunId = normalizeRunId(runId);
+    AntiCheatSessionMeta meta = sessions.get(new SessionKey(characterId, safeRunId));
+    long nowMs = 0L;
+    if (meta != null) {
+      synchronized (meta) {
+        nowMs = Math.max(0L, meta.lastObservedServerMs);
+      }
     }
-    synchronized (state) {
-      return snapshotOf(state);
-    }
+    return snapshot(characterId, safeRunId, nowMs);
+  }
+
+  public StyleSnapshot snapshot(long characterId, String runId, long serverNowMs) {
+    String safeRunId = normalizeRunId(runId);
+    long nowNanos = L023StyleRunState.msToNanos(serverNowMs);
+    return toGuardSnapshot(tracker.snapshotView(characterId, safeRunId, false, nowNanos));
   }
 
   public List<RiskAuditRecord> memoryAuditRecords() {
@@ -243,17 +257,17 @@ public final class L023StyleAntiCheatGuard {
   }
 
   private boolean recordClockIfAnomalous(
-      long characterId, String runId, StyleSessionState state, int claimedCombo,
-      StyleRank claimedRank, long clientTimestampMs, long serverNowMs,
-      List<RiskAuditRecord> emitted) {
-    if (!detectClientClockAnomaly(state, clientTimestampMs, serverNowMs)) {
-      state.lastClientReportMs = clientTimestampMs;
+      long characterId, String runId, AntiCheatSessionMeta meta, int claimedCombo,
+      StyleRank claimedRank, StyleSnapshot snapshot, long clientTimestampMs,
+      long serverNowMs, List<RiskAuditRecord> emitted) {
+    if (!detectClientClockAnomaly(meta, clientTimestampMs, serverNowMs)) {
+      meta.lastClientReportMs = clientTimestampMs;
       return false;
     }
     Signal signal = new Signal(Signal.Kind.CLOCK, 80, clientTimestampMs, serverNowMs, true);
     emitted.add(emitAudit(
         characterId, runId, ViolationType.CLOCK_ANOMALY, signal,
-        claimedCombo, state.maxCombo, claimedRank, StyleRank.fromScore(state.peakScore),
+        claimedCombo, snapshot.maxCombo(), claimedRank, snapshot.peakRank(),
         serverNowMs, "client report clock rollback or future timestamp"));
     return true;
   }
@@ -277,74 +291,54 @@ public final class L023StyleAntiCheatGuard {
     return true;
   }
 
-  private void applyAcceptedHit(StyleSessionState state, L023StyleHitGate.HitAttempt attempt) {
-    long nowMs = attempt.eventTimeMs();
-    applyDecayIfExpired(state, nowMs);
-    boolean novelSkill = !state.recentSkills.contains(attempt.skillId());
-    state.currentScore += novelSkill ? BASE_HIT_SCORE + VARIETY_BONUS_SCORE : BASE_HIT_SCORE;
-    state.peakScore = Math.max(state.peakScore, state.currentScore);
-    state.authoritativeCombo++;
-    state.maxCombo = Math.max(state.maxCombo, state.authoritativeCombo);
-    if (state.recentSkills.size() >= SKILL_WINDOW_SIZE) {
-      state.recentSkills.removeFirst();
-    }
-    state.recentSkills.addLast(attempt.skillId());
-    state.lastUpdateMs = nowMs;
-    state.corpseOrZeroRejectBurst = 0;
-    state.cooldownRejectBurst = 0;
-  }
-
-  private void applyDecayIfExpired(StyleSessionState state, long nowMs) {
-    if (state.lastUpdateMs < 0L || state.currentScore <= 0.0) {
-      return;
-    }
-    long previousDeadline = state.lastUpdateMs + L023StyleHitGate.DECAY_GRACE_MS;
-    if (nowMs <= previousDeadline) {
-      return;
-    }
-    double decay = ((nowMs - previousDeadline) / 1000.0) * DECAY_PER_SECOND;
-    state.currentScore = Math.max(0.0, state.currentScore - decay);
-    if (state.currentScore == 0.0) {
-      state.authoritativeCombo = 0;
-    }
-  }
-
   private RiskAuditRecord handleRejectedHit(
-      long characterId, String runId, StyleSessionState state,
+      long characterId, String runId, AntiCheatSessionMeta meta, StyleSnapshot snapshot,
       L023StyleHitGate.RejectReason reason, long serverNowMs) {
     if (reason == L023StyleHitGate.RejectReason.CLOCK_ROLLBACK
         || reason == L023StyleHitGate.RejectReason.CLOCK_FUTURE) {
-      state.clockAnomalyCount++;
-      Signal sig = new Signal(Signal.Kind.CLOCK, 80, state.clockAnomalyCount, 0.0, true);
+      meta.clockAnomalyCount++;
+      Signal sig = new Signal(Signal.Kind.CLOCK, 80, meta.clockAnomalyCount, 0.0, true);
       return emitStateAudit(
-          characterId, runId, state, ViolationType.CLOCK_ANOMALY, sig, serverNowMs,
+          characterId, runId, snapshot, ViolationType.CLOCK_ANOMALY, sig, serverNowMs,
           "hit gate clock anomaly: " + reason);
     }
     if (reason == L023StyleHitGate.RejectReason.COOLDOWN_VIOLATION) {
-      state.cooldownRejectBurst++;
-      if (state.cooldownRejectBurst < COOLDOWN_BURST_THRESHOLD) {
-        return null;
-      }
-      int burst = state.cooldownRejectBurst;
-      state.cooldownRejectBurst = 0;
-      Signal sig = new Signal(Signal.Kind.COOLDOWN, 75, burst, COOLDOWN_BURST_THRESHOLD - 1.0, false);
-      return emitStateAudit(
-          characterId, runId, state, ViolationType.COOLDOWN_MACRO_SPAM, sig, serverNowMs,
-          "repeated out-of-cooldown skill macro spam");
+      return handleCooldownReject(characterId, runId, meta, snapshot, serverNowMs);
     }
     if (isCorpseOrZeroReason(reason)) {
-      state.corpseOrZeroRejectBurst++;
-      if (state.corpseOrZeroRejectBurst < CORPSE_OR_ZERO_BURST_THRESHOLD) {
-        return null;
-      }
-      int burst = state.corpseOrZeroRejectBurst;
-      state.corpseOrZeroRejectBurst = 0;
-      Signal sig = new Signal(Signal.Kind.RATE, 70, burst, CORPSE_OR_ZERO_BURST_THRESHOLD - 1.0, false);
-      return emitStateAudit(
-          characterId, runId, state, ViolationType.CORPSE_OR_DUMMY_BOMBING, sig, serverNowMs,
-          "repeated corpse/dummy/zero-damage grace-refresh bombing");
+      return handleCorpseOrZeroReject(characterId, runId, meta, snapshot, serverNowMs);
     }
     return null;
+  }
+
+  private RiskAuditRecord handleCooldownReject(
+      long characterId, String runId, AntiCheatSessionMeta meta,
+      StyleSnapshot snapshot, long serverNowMs) {
+    meta.cooldownRejectBurst++;
+    if (meta.cooldownRejectBurst < COOLDOWN_BURST_THRESHOLD) {
+      return null;
+    }
+    int burst = meta.cooldownRejectBurst;
+    meta.cooldownRejectBurst = 0;
+    Signal sig = new Signal(Signal.Kind.COOLDOWN, 75, burst, COOLDOWN_BURST_THRESHOLD - 1.0, false);
+    return emitStateAudit(
+        characterId, runId, snapshot, ViolationType.COOLDOWN_MACRO_SPAM, sig, serverNowMs,
+        "repeated out-of-cooldown skill macro spam");
+  }
+
+  private RiskAuditRecord handleCorpseOrZeroReject(
+      long characterId, String runId, AntiCheatSessionMeta meta,
+      StyleSnapshot snapshot, long serverNowMs) {
+    meta.corpseOrZeroRejectBurst++;
+    if (meta.corpseOrZeroRejectBurst < CORPSE_OR_ZERO_BURST_THRESHOLD) {
+      return null;
+    }
+    int burst = meta.corpseOrZeroRejectBurst;
+    meta.corpseOrZeroRejectBurst = 0;
+    Signal sig = new Signal(Signal.Kind.RATE, 70, burst, CORPSE_OR_ZERO_BURST_THRESHOLD - 1.0, false);
+    return emitStateAudit(
+        characterId, runId, snapshot, ViolationType.CORPSE_OR_DUMMY_BOMBING, sig, serverNowMs,
+        "repeated corpse/dummy/zero-damage grace-refresh bombing");
   }
 
   private static boolean isCorpseOrZeroReason(L023StyleHitGate.RejectReason reason) {
@@ -354,19 +348,19 @@ public final class L023StyleAntiCheatGuard {
   }
 
   private RiskAuditRecord emitStateAudit(
-      long characterId, String runId, StyleSessionState state,
+      long characterId, String runId, StyleSnapshot snapshot,
       ViolationType type, Signal signal, long serverNowMs, String summary) {
-    StyleRank rank = StyleRank.fromScore(state.peakScore);
     return emitAudit(
-        characterId, runId, type, signal, state.maxCombo, state.maxCombo, rank, rank, serverNowMs, summary);
+        characterId, runId, type, signal, snapshot.maxCombo(), snapshot.maxCombo(),
+        snapshot.peakRank(), snapshot.peakRank(), serverNowMs, summary);
   }
 
-  private boolean detectClientClockAnomaly(
-      StyleSessionState state, long clientTimestampMs, long serverNowMs) {
+  private static boolean detectClientClockAnomaly(
+      AntiCheatSessionMeta meta, long clientTimestampMs, long serverNowMs) {
     if (clientTimestampMs < 0L || serverNowMs < 0L) {
       return true;
     }
-    if (state.lastClientReportMs >= 0L && clientTimestampMs < state.lastClientReportMs) {
+    if (meta.lastClientReportMs >= 0L && clientTimestampMs < meta.lastClientReportMs) {
       return true;
     }
     return serverNowMs <= Long.MAX_VALUE - L023StyleHitGate.MAX_CLOCK_AHEAD_MS
@@ -409,35 +403,30 @@ public final class L023StyleAntiCheatGuard {
     return record;
   }
 
-  private StyleSessionState sessionFor(long characterId, String runId) {
+  private AntiCheatSessionMeta sessionFor(long characterId, String runId) {
     return sessions.computeIfAbsent(
-        new SessionKey(characterId, runId), ignored -> new StyleSessionState());
+        new SessionKey(characterId, runId), ignored -> new AntiCheatSessionMeta());
+  }
+
+  private static void advanceObservedServerMs(AntiCheatSessionMeta meta, long serverNowMs) {
+    if (serverNowMs >= 0L && serverNowMs > meta.lastObservedServerMs) {
+      meta.lastObservedServerMs = serverNowMs;
+    }
   }
 
   private static String normalizeRunId(String runId) {
-    return runId == null ? "" : runId;
+    return runId == null ? "" : runId.trim();
   }
 
-  private static void resetSessionState(StyleSessionState state) {
-    state.hitGate.reset();
-    state.recentSkills.clear();
-    state.currentScore = 0.0;
-    state.peakScore = 0.0;
-    state.authoritativeCombo = 0;
-    state.maxCombo = 0;
-    state.lastUpdateMs = -1L;
-    state.lastClientReportMs = -1L;
-    state.noDamageIntact = true;
-    state.corpseOrZeroRejectBurst = 0;
-    state.cooldownRejectBurst = 0;
-    state.clockAnomalyCount = 0;
-  }
-
-  private static StyleSnapshot snapshotOf(StyleSessionState state) {
+  private static StyleSnapshot toGuardSnapshot(GuardSnapshotView view) {
+    if (view == null || view.snapshot() == null || !view.snapshot().validRun()) {
+      return emptySnapshot();
+    }
+    var s = view.snapshot();
     return new StyleSnapshot(
-        state.currentScore, state.peakScore, state.authoritativeCombo, state.maxCombo,
-        StyleRank.fromScore(state.currentScore), StyleRank.fromScore(state.peakScore),
-        state.hitGate.graceDeadlineMs(), state.noDamageIntact, state.recentSkills.size());
+        s.currentScore(), s.peakScore(), s.comboCount(), s.peakCombo(),
+        s.currentRank(), s.peakRank(), view.graceDeadlineMs(),
+        s.noHitIntact(), view.recentSkillWindowSize());
   }
 
   private static StyleSnapshot emptySnapshot() {

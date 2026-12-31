@@ -1,7 +1,7 @@
-/* 【模块职责】维护按 (characterId, runId) 隔离的服务端权威华丽度实时状态机与战斗事件适配器。
- * 【上游入口与下游输出】接收 0xA99E 技能、StageProjectileContact 命中/浮空/破霸/受击事件；向结算桥输出巅峰评级快照。
- * 【线程模型与不变量】并发按 RunKey 细粒度加锁，只读复用 StyleDirectorEngine 常量与衰减规则，单调时钟不可倒退。
- * 【安全修改指南（供人类与轻量 AI 阅读）】变更后运行 L023StyleDirectorLifecycleTest 与 build.py；禁止修改存量共享类。
+/* 【模块职责】维护按 (characterId, runId) 隔离的服务端权威华丽度实时状态机与统一门禁事件适配器。
+ * 【上游入口与下游输出】接收命中、受击与门面事件，串联 L023StyleHitGate 与 L023HardenedStyleEvaluator 输出权威快照。
+ * 【线程模型与不变量】并发按 RunKey 细粒度加锁，唯一采用 StyleDirectorEngine [0,100] 标尺，单调时钟永不倒退。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】禁止引入旧版 StyleDirectorEngine.evaluateStyle；变更后运行全部 L023*Test。
  */
 
 package org.jfzr.expansion.l023;
@@ -10,6 +10,10 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import org.jfzr.combat.SkillCast;
+import org.jfzr.expansion.l023.L023HardenedStyleEvaluator.ActionCategory;
+import org.jfzr.expansion.l023.L023StyleHitGate.GateResult;
+import org.jfzr.expansion.l023.L023StyleHitGate.HitAttempt;
+import org.jfzr.expansion.l023.L023StyleHitGate.RejectReason;
 import org.jfzr.feature.zenith.StyleDirectorEngine;
 import org.jfzr.feature.zenith.StyleDirectorEngine.StyleRank;
 import org.jfzr.session.Session;
@@ -17,8 +21,9 @@ import org.jfzr.session.Session;
 public final class L023AuthoritativeStyleTracker {
   public static final String ENABLED_PROPERTY = "jfzr.expansion.l023.enabled";
   public static final long COMBO_WINDOW_NANOS = 4_000_000_000L;
-  public static final int RECENT_SKILL_WINDOW = 16;
-  public static final double DEFAULT_DAMAGE_PENALTY = 30.0;
+  public static final int RECENT_SKILL_WINDOW = L023HardenedStyleEvaluator.WINDOW_CAPACITY;
+  public static final double DEFAULT_DAMAGE_PENALTY =
+      L023HardenedStyleEvaluator.DEFAULT_HEAVY_DAMAGE_PENALTY;
   public static final double AIRBORNE_BONUS = 6.0;
   public static final double EX_SKILL_BONUS = 12.0;
   public static final double COUNTER_BONUS = 5.0;
@@ -89,16 +94,34 @@ public final class L023AuthoritativeStyleTracker {
     }
   }
 
-  private final StyleDirectorEngine engine;
+  public record GuardSnapshotView(
+      StyleSnapshot snapshot, long graceDeadlineMs, int recentSkillWindowSize) {
+    public static GuardSnapshotView empty() {
+      return new GuardSnapshotView(StyleSnapshot.empty(), 0L, 0);
+    }
+  }
+
+  public record GatedHitResult(GateResult gateResult, GuardSnapshotView view) {
+    public static GatedHitResult rejected(RejectReason reason) {
+      return new GatedHitResult(
+          new GateResult(false, reason, 0L, 0), GuardSnapshotView.empty());
+    }
+  }
+
+  private final L023HardenedStyleEvaluator evaluator;
   private final Map<RunKey, L023StyleRunState> states = new LinkedHashMap<>(64, 0.75f, true);
   private final Map<Long, String> activeRunByCharacter = new LinkedHashMap<>();
 
   public L023AuthoritativeStyleTracker() {
-    this(new StyleDirectorEngine());
+    this(new L023HardenedStyleEvaluator());
   }
 
-  public L023AuthoritativeStyleTracker(StyleDirectorEngine engine) {
-    this.engine = Objects.requireNonNull(engine, "engine");
+  public L023AuthoritativeStyleTracker(L023HardenedStyleEvaluator evaluator) {
+    this.evaluator = Objects.requireNonNull(evaluator, "evaluator");
+  }
+
+  public L023AuthoritativeStyleTracker(StyleDirectorEngine ignoredLegacyEngine) {
+    this(new L023HardenedStyleEvaluator());
   }
 
   public static L023AuthoritativeStyleTracker shared() {
@@ -111,6 +134,23 @@ public final class L023AuthoritativeStyleTracker {
       return true;
     }
     return Boolean.parseBoolean(flag.trim());
+  }
+
+  public GatedHitResult recordGatedHit(
+      long characterId,
+      String runId,
+      boolean villageEntry,
+      HitAttempt attempt,
+      ActionCategory category,
+      double tacticalBonus,
+      long serverNowMs) {
+    if (!isEnabled() || !isValidRun(characterId, runId, villageEntry)) {
+      return GatedHitResult.rejected(RejectReason.INVALID_TARGET);
+    }
+    L023StyleRunState state = getOrCreateState(characterId, runId);
+    synchronized (state) {
+      return state.recordGatedHit(evaluator, attempt, category, tacticalBonus, serverNowMs);
+    }
   }
 
   public StyleSnapshot recordSessionHit(
@@ -163,7 +203,7 @@ public final class L023AuthoritativeStyleTracker {
     }
     L023StyleRunState state = getOrCreateState(signal.characterId(), signal.runId());
     synchronized (state) {
-      return state.recordHit(engine, signal);
+      return state.recordHit(evaluator, signal);
     }
   }
 
@@ -182,7 +222,7 @@ public final class L023AuthoritativeStyleTracker {
     }
     L023StyleRunState state = getOrCreateState(characterId, runId);
     synchronized (state) {
-      return state.recordSingleEvent(engine, type, skillCode, nowNanos);
+      return state.recordSingleEvent(evaluator, characterId, type, skillCode, nowNanos);
     }
   }
 
@@ -193,7 +233,7 @@ public final class L023AuthoritativeStyleTracker {
     }
     L023StyleRunState state = getOrCreateState(characterId, runId);
     synchronized (state) {
-      return state.recordDamaged(engine, damageTaken, nowNanos);
+      return state.recordDamaged(evaluator, damageTaken, nowNanos);
     }
   }
 
@@ -206,7 +246,21 @@ public final class L023AuthoritativeStyleTracker {
       return StyleSnapshot.empty();
     }
     synchronized (state) {
-      return state.snapshot(engine, nowNanos);
+      return state.snapshot(evaluator, nowNanos);
+    }
+  }
+
+  public GuardSnapshotView snapshotView(
+      long characterId, String runId, boolean villageEntry, long nowNanos) {
+    if (!isEnabled() || !isValidRun(characterId, runId, villageEntry)) {
+      return GuardSnapshotView.empty();
+    }
+    L023StyleRunState state = findState(characterId, runId);
+    if (state == null) {
+      return GuardSnapshotView.empty();
+    }
+    synchronized (state) {
+      return state.snapshotView(evaluator, nowNanos);
     }
   }
 
@@ -266,29 +320,7 @@ public final class L023AuthoritativeStyleTracker {
   }
 
   public static StyleRank rankForScore(double score) {
-    double clamped =
-        Double.isFinite(score)
-            ? Math.clamp(score, StyleDirectorEngine.MIN_SCORE, StyleDirectorEngine.MAX_SCORE)
-            : StyleDirectorEngine.MIN_SCORE;
-    if (clamped >= 92.0) {
-      return StyleRank.SSS;
-    }
-    if (clamped >= 80.0) {
-      return StyleRank.SS;
-    }
-    if (clamped >= 68.0) {
-      return StyleRank.S;
-    }
-    if (clamped >= 54.0) {
-      return StyleRank.A;
-    }
-    if (clamped >= 38.0) {
-      return StyleRank.B;
-    }
-    if (clamped >= 20.0) {
-      return StyleRank.C;
-    }
-    return StyleRank.D;
+    return L023HardenedStyleEvaluator.rankForScore(score);
   }
 
   private static boolean isValidRun(long characterId, String runId, boolean villageEntry) {
@@ -306,7 +338,7 @@ public final class L023AuthoritativeStyleTracker {
       L023StyleRunState state = states.get(key);
       if (state == null) {
         evictIfOverCapacity();
-        state = new L023StyleRunState();
+        state = new L023StyleRunState(evaluator);
         states.put(key, state);
       }
       return state;
