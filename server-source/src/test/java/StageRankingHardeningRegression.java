@@ -17,6 +17,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -36,6 +39,7 @@ import org.jfzr.game.GameContext;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.protocol.ClientUplinkTable;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -293,22 +297,21 @@ public final class StageRankingHardeningRegression {
         && target.playerName().equals(wireHit.get("PlayerId"))
         && !wireHit.containsKey("Top100RankList"),
         "0x17F1 S2C 2884 wire search case-insensitive hit");
-    long arenaTicks = asLong(wireHit, "UpdateDateTime");
-    check(isDotNetTicksRange(arenaTicks),
-        "0x17F1 UpdateDateTime uses .NET 100ns ticks magnitude: " + arenaTicks);
+    check(found.boardUpdatedAtMs() > 0L,
+        "searchPlayer hit carries positive boardUpdatedAtMs");
 
     StageRankingStore.StageRankPage miss = StageRankingStore.searchPlayer(
         dao, StageRankingStore.BOARD_ARENA, 10_001, "NoSuchHero_XYZ", 20);
-    check(miss.targetEntry() == null && miss.entries().isEmpty() && miss.pageIndex() == 0,
-        "searchPlayer miss returns empty entries");
+    check(miss.targetEntry() == null && miss.entries().isEmpty() && miss.pageIndex() == 0
+        && miss.boardUpdatedAtMs() == found.boardUpdatedAtMs(),
+        "searchPlayer miss returns empty entries while preserving boardUpdatedAtMs");
 
     Map<String, Object> wireMiss = dispatchAndDecode(
         db, caller, P12CombatStageService.OP_SEARCH_ARENA_RANK,
         RoleListBuilder.wstr("NoSuchHero_XYZ"));
     check(asInt(wireMiss, "Result") == 1 && asLong(wireMiss, "RankNumber") == 0L
-        && asLong(wireMiss, "UpdateDateTime") == 0L
         && !wireMiss.containsKey("Top100RankList"),
-        "0x17F1 S2C 2884 missing player returns Result=1 RankNumber=0 UpdateDateTime=0");
+        "0x17F1 S2C 2884 missing player returns Result=1 RankNumber=0");
 
     // Monster wave search via 0xE252
     check(P12BinaryWireCodec.route(P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK).s2cOpcode() == 12051,
@@ -322,9 +325,6 @@ public final class StageRankingHardeningRegression {
         && "WaveMaster".equals(waveHit.get("PlayerId"))
         && !waveHit.containsKey("Top100RankList"),
         "0xE252 S2C 12051 wire search case-insensitive hit");
-    long waveTicks = asLong(waveHit, "UpdateDateTime");
-    check(isDotNetTicksRange(waveTicks),
-        "0xE252 UpdateDateTime uses .NET 100ns ticks magnitude: " + waveTicks);
   }
 
   private static void verifyRecordClearBoundsAndClearTimeSemantics(P12WaveStateDao dao) {
@@ -984,6 +984,103 @@ public final class StageRankingHardeningRegression {
     return value >= 600_000_000_000_000_000L && value < 700_000_000_000_000_000L;
   }
 
+  private static boolean isAppleMicrosecondsRange(long value) {
+    long min2020 = LoginProtocolCodec.appleMicroseconds(LocalDateTime.of(2020, 1, 1, 0, 0));
+    long max2200 = LoginProtocolCodec.appleMicroseconds(LocalDateTime.of(2200, 1, 1, 0, 0));
+    return value > min2020 && value < max2200;
+  }
+
+  private static long invokeStageRankOverrideUpdateDateTime(
+      P12WaveStateDao dao, int characterId, Session session, int opcode, byte[] body)
+      throws Exception {
+    Method handle = StageRankingStore.class.getDeclaredMethod(
+        "handleStageRank",
+        P12WaveStateDao.class, int.class, Session.class, int.class, Packet.class, Map.class);
+    handle.setAccessible(true);
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    handle.invoke(null, dao, characterId, session, opcode, new Packet(opcode, body), overrides);
+    return asLong(overrides, "UpdateDateTime");
+  }
+
+  private static void verifyStageRankingUpdateDateTimeAppleMicros(Path dir) throws Exception {
+    Path dtDbPath = dir.resolve("stage-update-dt.db");
+    try (Database dtDb = new Database(dtDbPath.toString())) {
+      P12WaveStateDao dtDao = new P12WaveStateDao(dtDb);
+      Session ranked = makeSession(80_001, "ClockHero");
+      Session unranked = makeSession(80_999, "GuestHero");
+      int[] allStageRankOps = {
+        P12CombatStageService.OP_SEARCH_ARENA_RANK,
+        P12CombatStageService.OP_REQUEST_ARENA_RANK,
+        P12CombatStageService.OP_MONSTER_WAVE_RANK,
+        P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK
+      };
+
+      // 空榜时 4 条排位协议的 UpdateDateTime 必须严格返回 0L，不得误转为 1970 微秒
+      for (int op : allStageRankOps) {
+        long emptyOverrideDt = invokeStageRankOverrideUpdateDateTime(
+            dtDao, unranked.characterId(), unranked, op, new byte[0]);
+        check(emptyOverrideDt == 0L,
+            "空榜 op=0x" + Integer.toHexString(op) + " UpdateDateTime 必须为 0L: " + emptyOverrideDt);
+      }
+      Map<String, Object> emptyArenaWire = dispatchAndDecode(
+          dtDb, unranked, P12CombatStageService.OP_REQUEST_ARENA_RANK, new byte[0]);
+      Map<String, Object> emptyWaveWire = dispatchAndDecode(
+          dtDb, unranked, P12CombatStageService.OP_MONSTER_WAVE_RANK, new byte[0]);
+      check(asLong(emptyArenaWire, "UpdateDateTime") == 0L
+          && asLong(emptyWaveWire, "UpdateDateTime") == 0L,
+          "空榜 0xF27F/0xC215 线格式 UpdateDateTime 必须为 0L");
+
+      // 写入两条榜数据后校验 Apple 微秒刻度与未上榜/未命中回填榜单 MAX(updated_at)
+      check(StageRankingStore.recordArenaClear(
+          dtDao, 80_001, "ClockHero", 1, 70, 15, 12_000, 30_000L, 50_000L, true), "seed arena dt");
+      check(StageRankingStore.recordMonsterWaveClear(
+          dtDao, 80_001, "ClockHero", 1, 70, 20, 18_000, 40_000L, 60_000L, true), "seed wave dt");
+
+      StageRankingStore.StageRankPage arenaPage = StageRankingStore.queryPage(
+          dtDao, StageRankingStore.BOARD_ARENA, unranked.characterId(), 1, 10);
+      StageRankingStore.StageRankPage wavePage = StageRankingStore.queryPage(
+          dtDao, StageRankingStore.BOARD_MONSTER_WAVE, unranked.characterId(), 1, 10);
+      long expectedArenaMicros = LoginProtocolCodec.appleMicroseconds(
+          LocalDateTime.ofInstant(Instant.ofEpochMilli(arenaPage.boardUpdatedAtMs()), ZoneOffset.UTC));
+      long expectedWaveMicros = LoginProtocolCodec.appleMicroseconds(
+          LocalDateTime.ofInstant(Instant.ofEpochMilli(wavePage.boardUpdatedAtMs()), ZoneOffset.UTC));
+      check(isAppleMicrosecondsRange(expectedArenaMicros) && isAppleMicrosecondsRange(expectedWaveMicros),
+          "榜单 MAX(updated_at) 换算为 1400 基准 Apple 微秒区间");
+
+      Map<String, Object> arenaRankedWire = dispatchAndDecode(
+          dtDb, ranked, P12CombatStageService.OP_REQUEST_ARENA_RANK, new byte[0]);
+      Map<String, Object> arenaUnrankedWire = dispatchAndDecode(
+          dtDb, unranked, P12CombatStageService.OP_REQUEST_ARENA_RANK, new byte[0]);
+      Map<String, Object> waveRankedWire = dispatchAndDecode(
+          dtDb, ranked, P12CombatStageService.OP_MONSTER_WAVE_RANK, new byte[0]);
+      Map<String, Object> waveUnrankedWire = dispatchAndDecode(
+          dtDb, unranked, P12CombatStageService.OP_MONSTER_WAVE_RANK, new byte[0]);
+      check(asLong(arenaRankedWire, "UpdateDateTime") == expectedArenaMicros
+          && asLong(arenaUnrankedWire, "UpdateDateTime") == expectedArenaMicros,
+          "0xF27F 已上榜与未上榜玩家均返回榜单 Apple 微秒 UpdateDateTime");
+      check(asLong(waveRankedWire, "UpdateDateTime") == expectedWaveMicros
+          && asLong(waveUnrankedWire, "UpdateDateTime") == expectedWaveMicros,
+          "0xC215 已上榜与未上榜玩家均返回榜单 Apple 微秒 UpdateDateTime");
+
+      // 4 条排位协议在未上榜/查无此人时均在 overrides 中回填榜单 Apple 微秒刻度
+      long searchArenaMissDt = invokeStageRankOverrideUpdateDateTime(
+          dtDao, unranked.characterId(), unranked,
+          P12CombatStageService.OP_SEARCH_ARENA_RANK, RoleListBuilder.wstr("NoSuchPlayer"));
+      long searchWaveMissDt = invokeStageRankOverrideUpdateDateTime(
+          dtDao, unranked.characterId(), unranked,
+          P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK, RoleListBuilder.wstr("NoSuchPlayer"));
+      check(searchArenaMissDt == expectedArenaMicros && searchWaveMissDt == expectedWaveMicros,
+          "0x17F1/0xE252 未命中检索仍回填榜单 Apple 微秒 UpdateDateTime");
+
+      // 兼容 6 参 StageRankPage 构造器
+      StageRankingStore.StageRankPage legacyCtor =
+          new StageRankingStore.StageRankPage(0, 0, 0, List.of(), null, false);
+      check(legacyCtor.boardUpdatedAtMs() == 0L, "6 参 StageRankPage 构造器默认 boardUpdatedAtMs=0");
+    } finally {
+      Files.deleteIfExists(dtDbPath);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("stage-ranking-hardening-");
     Path dbPath = dir.resolve("hardening.db");
@@ -991,6 +1088,7 @@ public final class StageRankingHardeningRegression {
       P12WaveStateDao dao = new P12WaveStateDao(db);
       verifySqlPushdownPaginationAndTies(db, dao);
       verifyCaseInsensitiveSearchAndWirePackets(db, dao);
+      verifyStageRankingUpdateDateTimeAppleMicros(dir);
       verifyRecordClearBoundsAndClearTimeSemantics(dao);
       verifyGradedRewardBlocksDirtyOverboundSectors(db);
       verifyGradedRewardBlocksLegacyDirtyRowsAndAllowsTownFallback(db, dao);
