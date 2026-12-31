@@ -8,11 +8,8 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Optional;
-import java.util.Set;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.world.quest.QuestNpcScope;
 import org.jfzr.world.quest.QuestSummonRequirement;
@@ -95,20 +92,26 @@ final class QuestObjectiveStore {
   }
 
   static List<QuestDao.Objective> killConditions(QuestDao owner, QuestDao.Def def) {
+    try (var connection = owner.db.open()) {
+      return killConditions(connection, def);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Read quest objectives: " + def.questId(), failure);
+    }
+  }
+
+  static List<QuestDao.Objective> killConditions(Connection connection, QuestDao.Def def) throws SQLException {
     var entries = new ArrayList<QuestDao.Objective>();
     String sql = "SELECT Type, Key, Value, ApprovedStages, row_id FROM NpcCondition WHERE"
         + " _parent_table='Quest' AND _parent_row_id=? ORDER BY CAST(_ordinal AS INTEGER), row_id";
-    try (var connection = owner.db.open(); var query = connection.prepareStatement(sql)) {
+    try (var query = connection.prepareStatement(sql)) {
       query.setString(1, Long.toString(def.rowId()));
       try (var rows = query.executeQuery()) {
         while (rows.next()) {
           entries.add(readObjective(connection, def, rows));
         }
       }
-      return List.copyOf(entries);
-    } catch (Exception failure) {
-      throw new IllegalStateException("Read quest objectives: " + def.questId(), failure);
     }
+    return List.copyOf(entries);
   }
 
   private static QuestDao.Objective readObjective(Connection connection, QuestDao.Def def,
@@ -136,8 +139,11 @@ final class QuestObjectiveStore {
       boolean accepted = markAccepted(connection, character, quest);
       if (accepted) {
         clearObjectives(connection, character, quest);
-        insertObjectives(owner, connection, character, quest, objectives, false);
+        insertObjectives(connection, character, quest, objectives, false);
         addQuestNotice(connection, character, quest);
+        if (!"ACCEPTED".equals(QuestProgressStore.readState(connection, character, quest, null))) {
+          throw new SQLException("Quest acceptance state was not persisted");
+        }
       }
       transaction.commit();
       return accepted;
@@ -172,13 +178,10 @@ final class QuestObjectiveStore {
       update.setString(2, quest);
       update.executeUpdate();
     }
-    String counterSql =
-        "DELETE FROM character_quest_counter WHERE character_id=? AND quest_id=? AND kind='SUMMON'";
-    try (var update = connection.prepareStatement(counterSql)) {
-      update.setLong(1, character);
-      update.setString(2, quest);
-      update.executeUpdate();
+    if (!QuestObjectiveLedger.read(connection, character, quest).isEmpty()) {
+      throw new SQLException("Previous quest objectives were not cleared");
     }
+    QuestSummonProgress.clear(connection, character, quest);
   }
 
   private static void addQuestNotice(Connection connection, long character, String quest) throws SQLException {
@@ -196,45 +199,36 @@ final class QuestObjectiveStore {
     }
   }
 
-  private static void insertObjectives(QuestDao owner, Connection connection, long character, String quest,
+  private static void insertObjectives(Connection connection, long character, String quest,
       List<QuestDao.Objective> objectives, boolean completed) throws SQLException {
     if (objectives.isEmpty()) {
       return;
     }
+    var expected = QuestObjectiveLedger.read(connection, character, quest);
     String sql = "INSERT INTO character_quest_objective VALUES(?,?,?,?,?,?,?) "
                   + "ON CONFLICT(character_id,quest_id,condition_type,condition_key) DO NOTHING";
     try (var insert = connection.prepareStatement(sql)) {
       for (var objective : objectives) {
         if (objective.summon() != null) {
-          insertSummonCounter(connection, character, quest, objective.summon(), completed);
+          QuestSummonProgress.initialize(connection, character, quest, objective.summon(), completed);
           continue;
         }
+        String type = "Id".equals(objective.type()) ? "ID" : objective.type();
+        int remaining = completed ? 0 : objective.required();
         insert.setLong(1, character);
         insert.setString(2, quest);
-        insert.setString(3, "Id".equals(objective.type()) ? "ID" : objective.type());
+        insert.setString(3, type);
         insert.setString(4, objective.key());
         insert.setInt(5, objective.required());
-        insert.setInt(6, completed ? 0 : objective.required());
+        insert.setInt(6, remaining);
         insert.setString(7, objective.approvedStages());
         insert.executeUpdate();
+        // The legacy ON CONFLICT deliberately keeps the first registered objective and its progress.
+        expected.putIfAbsent(new QuestObjectiveLedger.Key(type, objective.key()),
+            new QuestObjectiveLedger.Value(objective.required(), remaining, objective.approvedStages()));
       }
     }
-  }
-
-  private static void insertSummonCounter(
-      Connection connection, long character, String quest,
-      QuestSummonRequirement target, boolean completed) throws SQLException {
-    String sql = "INSERT INTO character_quest_counter VALUES(?,?,?,?,?,?)"
-        + " ON CONFLICT(character_id,quest_id,kind,target) DO NOTHING";
-    try (var insert = connection.prepareStatement(sql)) {
-      insert.setLong(1, character);
-      insert.setString(2, quest);
-      insert.setString(3, QuestStageObjectives.SUMMON);
-      insert.setString(4, target.approvedStage());
-      insert.setInt(5, target.count());
-      insert.setInt(6, completed ? 0 : target.count());
-      insert.executeUpdate();
-    }
+    QuestObjectiveLedger.verify(connection, character, quest, expected);
   }
 
   static void initializeObjectives(QuestDao owner, long character, String quest) {
@@ -247,17 +241,32 @@ final class QuestObjectiveStore {
       return;
     }
     try (var connection = owner.db.open(); var transaction = new WriteTxn(connection)) {
-      String state = QuestProgressStore.readState(connection, character, quest, null);
-      boolean completed = "COMPLETABLE".equals(state);
-      if ((completed || "ACCEPTED".equals(state)) && !unsafeAlias(connection, character, quest, objectives)) {
-        insertObjectives(owner, connection, character, quest, objectives, completed);
-      }
+      initializeGoals(connection, character, quest, objectives);
       transaction.commit();
     } catch (Exception failure) {
       throw new IllegalStateException("Initialize quest objectives failed", failure);
     }
   }
 
+  static void initializeLocked(Connection connection, long character, String quest) throws Exception {
+    var definition = QuestDefinitionStore.definition(connection, quest);
+    if (definition == null) {
+      return;
+    }
+    var objectives = killConditions(connection, definition);
+    if (!unresolved(objectives)) {
+      initializeGoals(connection, character, quest, objectives);
+    }
+  }
+
+  private static void initializeGoals(Connection connection, long character, String quest,
+      List<QuestDao.Objective> objectives) throws Exception {
+    String state = QuestProgressStore.readState(connection, character, quest, null);
+    boolean completed = "COMPLETABLE".equals(state);
+    if ((completed || "ACCEPTED".equals(state)) && !unsafeAlias(connection, character, quest, objectives)) {
+      insertObjectives(connection, character, quest, objectives, completed);
+    }
+  }
 
   static boolean recordKill(QuestDao owner, long character, String quest, String stage, String target) {
     if (stage == null || stage.isBlank() || stage.indexOf('|') >= 0
@@ -269,9 +278,8 @@ final class QuestObjectiveStore {
       if (rule != null && !QuestNpcScope.permits(connection, character, rule, stage, target)) {
         return false;
       }
-      var alternative = QuestNpcScope.alternative(rule, stage, target);
-      var backfill = QuestNpcScope.backfillForKill(rule, stage, target);
-      int number = decrementKill(connection, character, quest, stage, target, alternative, backfill);
+      if (rule != null && QuestSummonRequirement.unresolved(rule)) return false;
+      int number = decrementForRule(connection, character, quest, stage, target, rule);
       if (number > 0 && rule != null) {
         QuestRuntimeDao.refresh(connection, character, rule);
       }
@@ -282,241 +290,21 @@ final class QuestObjectiveStore {
     }
   }
 
-  private record NpcAttributes(String rank, String race, String group) {}
+  static int decrementForRule(Connection connection, long character, String quest, String stage,
+      String target, QuestRulesDao.Rule rule) throws SQLException {
+    return QuestObjectiveLedger.decrement(connection, character, quest, stage, target,
+        QuestNpcScope.alternative(rule, stage, target), QuestNpcScope.backfillForKill(rule, stage, target));
+  }
 
-  static List<String> recordSummonKill(
-      QuestDao owner, long character, String stage, int wireDifficulty) {
-    if (character <= 0L || stage == null || stage.isBlank()) {
-      return List.of();
-    }
+  static List<String> recordSummonKill(QuestDao owner, long character, String stage, int wireDifficulty) {
+    if (character <= 0 || stage == null || stage.isBlank()) return List.of();
     try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
-      var changed = new ArrayList<String>();
-      var accepted = new ArrayList<String>();
-      QuestActionCoordinator.readAcceptedStageQuests(connection, character, accepted);
-      for (String quest : accepted) {
-        var rule = QuestRulesDao.find(connection, quest);
-        if (rule == null || !matchesSummonKill(connection, rule, stage, wireDifficulty)) {
-          continue;
-        }
-        QuestAvailabilityRegistrar.initialize(connection, character, rule);
-        if (decrementSummon(connection, character, quest, stage) > 0) {
-          QuestRuntimeDao.refresh(connection, character, rule);
-          changed.add(quest);
-        }
-      }
+      var changed = QuestSummonProgress.record(connection, character, stage, wireDifficulty);
       tx.commit();
-      return List.copyOf(changed);
+      return changed;
     } catch (Exception failure) {
       throw new IllegalStateException("Record summon quest kill failed", failure);
     }
   }
 
-  private static boolean matchesSummonKill(
-      Connection connection, QuestRulesDao.Rule rule, String stage, int wireDifficulty)
-      throws Exception {
-    var summon = QuestSummonRequirement.find(rule);
-    if (summon.isEmpty() || !stage.equals(summon.get().approvedStage())) {
-      return false;
-    }
-    return wireDifficulty < 0 || QuestStageObjectives.difficulty(connection, rule, wireDifficulty);
-  }
-
-  private static int decrementSummon(
-      Connection connection, long owner, String quest, String stage) throws SQLException {
-    String sql = """
-        UPDATE character_quest_counter SET remaining_count=remaining_count-1
-        WHERE character_id=? AND quest_id=? AND kind='SUMMON' AND target=? AND remaining_count>0
-          AND EXISTS(SELECT 1 FROM character_quest q
-              WHERE q.character_id=? AND q.quest_id=? AND q.state='ACCEPTED')
-        """;
-    try (var update = connection.prepareStatement(sql)) {
-      update.setLong(1, owner);
-      update.setString(2, quest);
-      update.setString(3, stage);
-      update.setLong(4, owner);
-      update.setString(5, quest);
-      return update.executeUpdate();
-    }
-  }
-
-  static int decrementKill(Connection connection, long owner, String quest, String stage,
-      String target, QuestNpcScope.Alternative alternative, QuestNpcScope.Backfill backfill)
-      throws SQLException {
-    String altKey = alternative.key();
-    String altStages = alternative.stages() == null ? "" : alternative.stages();
-    String backfillStages = backfill.stages();
-    String sql = """
-        UPDATE character_quest_objective
-        SET remaining_count=remaining_count-1,
-            approved_stages=CASE
-              WHEN TRIM(COALESCE(approved_stages,''))='' AND condition_key=? AND ?<>'' THEN ?
-              WHEN TRIM(COALESCE(approved_stages,''))='' AND condition_key=? AND ?<>'' THEN ?
-              ELSE approved_stages
-            END
-        WHERE character_id=? AND quest_id=? AND condition_type='ID' AND remaining_count>0
-          AND ((condition_key=? AND (
-                (TRIM(COALESCE(approved_stages,''))<>''
-                 AND instr('|' || approved_stages || '|','|' || ? || '|')>0)
-                OR (TRIM(COALESCE(approved_stages,''))='' AND ?<>''
-                    AND (?<=0 OR required_count=?))))
-               OR (condition_key=? AND required_count=1 AND (
-                approved_stages=?
-                OR (TRIM(COALESCE(approved_stages,''))='' AND ?<>''))))
-          AND EXISTS(SELECT 1 FROM character_quest q
-              WHERE q.character_id=? AND q.quest_id=? AND q.state='ACCEPTED')
-        """;
-    int updated;
-    try (var update = connection.prepareStatement(sql)) {
-      update.setString(1, target);
-      update.setString(2, backfillStages);
-      update.setString(3, backfillStages);
-      update.setString(4, altKey);
-      update.setString(5, altStages);
-      update.setString(6, altStages);
-      update.setLong(7, owner);
-      update.setString(8, quest);
-      update.setString(9, target);
-      update.setString(10, stage);
-      update.setString(11, backfillStages);
-      update.setInt(12, backfill.requiredCount());
-      update.setInt(13, backfill.requiredCount());
-      update.setString(14, altKey);
-      update.setString(15, altStages);
-      update.setString(16, altStages);
-      update.setLong(17, owner);
-      update.setString(18, quest);
-      updated = update.executeUpdate();
-    }
-    return updated + decrementAttributeKills(connection, owner, quest, stage, target);
-  }
-
-  private static int decrementAttributeKills(Connection connection, long owner, String quest,
-      String stage, String target) throws SQLException {
-    if (target == null || target.isBlank() || !hasPendingAttributeObjectives(connection, owner, quest)) {
-      return 0;
-    }
-    NpcAttributes attrs = readNpcAttributes(connection, target);
-    if (attrs == null) {
-      return 0;
-    }
-    String safeStage = stage == null ? "" : stage;
-    int updated = 0;
-    updated += decrementAttributeObjective(connection, owner, quest, safeStage, "RANK", attrs.rank());
-    updated += decrementAttributeObjective(connection, owner, quest, safeStage, "RACE", attrs.race());
-    updated += decrementAttributeObjective(connection, owner, quest, safeStage, "GROUP", attrs.group());
-    return updated;
-  }
-
-  private static boolean hasPendingAttributeObjectives(Connection connection, long owner, String quest)
-      throws SQLException {
-    String sql = """
-        SELECT 1 FROM character_quest_objective
-        WHERE character_id=? AND quest_id=? AND condition_type IN ('RANK','RACE','GROUP')
-          AND remaining_count>0
-        LIMIT 1
-        """;
-    try (var query = connection.prepareStatement(sql)) {
-      query.setLong(1, owner);
-      query.setString(2, quest);
-      try (var rows = query.executeQuery()) {
-        return rows.next();
-      }
-    }
-  }
-
-  private static int decrementAttributeObjective(Connection connection, long owner, String quest,
-      String stage, String type, String value) throws SQLException {
-    if (value == null || value.isBlank()) {
-      return 0;
-    }
-    String sql = """
-        UPDATE character_quest_objective SET remaining_count=remaining_count-1
-        WHERE character_id=? AND quest_id=? AND condition_type=? AND upper(condition_key)=upper(?)
-          AND remaining_count>0
-          AND (COALESCE(approved_stages,'')=''
-               OR (?<>'' AND instr('|' || approved_stages || '|','|' || ? || '|')>0))
-          AND EXISTS(SELECT 1 FROM character_quest q
-              WHERE q.character_id=? AND q.quest_id=? AND q.state='ACCEPTED')
-        """;
-    try (var update = connection.prepareStatement(sql)) {
-      update.setLong(1, owner);
-      update.setString(2, quest);
-      update.setString(3, type);
-      update.setString(4, value);
-      update.setString(5, stage);
-      update.setString(6, stage);
-      update.setLong(7, owner);
-      update.setString(8, quest);
-      return update.executeUpdate();
-    }
-  }
-
-  private static NpcAttributes readNpcAttributes(Connection connection, String npcId)
-      throws SQLException {
-    Set<String> npcCols = tableColumns(connection, "Npc");
-    if (npcCols.isEmpty() || !npcCols.contains("id")) {
-      return null;
-    }
-    String rankCol = npcCols.contains("rank") ? "n.Rank" : "''";
-    String raceCol = npcCols.contains("raceid") ? "n.RaceId" : "''";
-    String groupCol = resolveGroupColumn(npcCols, "n.");
-    String directSql = "SELECT " + rankCol + "," + raceCol + "," + groupCol
-        + " FROM Npc n WHERE n.Id=? ORDER BY n.rowid LIMIT 1";
-    NpcAttributes direct = queryNpcAttributes(connection, directSql, npcId);
-    if (direct != null) {
-      return direct;
-    }
-    Set<String> namedCols = tableColumns(connection, "NamedNpc");
-    if (!namedCols.contains("id") || !namedCols.contains("basenpcid")) {
-      return null;
-    }
-    String namedRank = namedCols.contains("rank")
-        ? "COALESCE(NULLIF(a.Rank,'')," + rankCol + ")" : rankCol;
-    String namedSql = "SELECT " + namedRank + "," + raceCol + "," + groupCol
-        + " FROM NamedNpc a JOIN Npc n ON n.Id=a.BaseNpcId WHERE a.Id=? ORDER BY n.rowid LIMIT 1";
-    return queryNpcAttributes(connection, namedSql, npcId);
-  }
-
-  private static NpcAttributes queryNpcAttributes(Connection connection, String sql, String npcId)
-      throws SQLException {
-    try (var query = connection.prepareStatement(sql)) {
-      query.setString(1, npcId);
-      try (var rows = query.executeQuery()) {
-        if (!rows.next()) {
-          return null;
-        }
-        return new NpcAttributes(rows.getString(1), rows.getString(2), rows.getString(3));
-      }
-    }
-  }
-
-  private static Set<String> tableColumns(Connection connection, String table) throws SQLException {
-    var columns = new HashSet<String>();
-    try (var stmt = connection.createStatement();
-        var rows = stmt.executeQuery("PRAGMA table_info(" + table + ")")) {
-      while (rows.next()) {
-        String name = rows.getString("name");
-        if (name != null) {
-          columns.add(name.toLowerCase(Locale.ROOT));
-        }
-      }
-    }
-    return columns;
-  }
-
-  private static String resolveGroupColumn(Set<String> columns, String alias) {
-    if (columns.contains("groupid")) {
-      return alias + "GroupId";
-    }
-    if (columns.contains("npcgroup")) {
-      return alias + "NpcGroup";
-    }
-    if (columns.contains("groupname")) {
-      return alias + "GroupName";
-    }
-    if (columns.contains("group")) {
-      return alias + "\"Group\"";
-    }
-    return "''";
-  }
 }

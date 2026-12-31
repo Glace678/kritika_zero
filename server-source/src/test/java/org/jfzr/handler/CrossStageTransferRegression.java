@@ -325,7 +325,7 @@ public final class CrossStageTransferRegression {
         new SoloBalance(true, 0, 0, 0, 1, 1, 0));
   }
 
-  private static void prepareResources(Path resRoot) throws Exception {
+  public static void prepareResources(Path resRoot) throws Exception {
     StageSameStageReentryRegression.copyFormulaFixtures(resRoot);
     Path dbDir = Files.createDirectories(resRoot.resolve("Common/Database"));
     Path stageDir = Files.createDirectories(dbDir.resolve("Stage"));

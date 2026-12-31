@@ -197,6 +197,20 @@ final class SessionEncounterActors {
     }
   }
 
+  List<String> pendingQuestDeaths() {
+    synchronized (actorLock) {
+      return List.copyOf(questDeaths);
+    }
+  }
+
+  void commitQuestDeaths(List<String> saved) {
+    synchronized (actorLock) {
+      var prefix = questDeaths.subList(0, saved.size());
+      if (!prefix.equals(saved)) throw new IllegalStateException("Quest deaths changed rooms before acknowledgement");
+      prefix.clear();
+    }
+  }
+
   List<String> takeQuestDeaths() {
     synchronized (actorLock) {
       return drain(questDeaths);

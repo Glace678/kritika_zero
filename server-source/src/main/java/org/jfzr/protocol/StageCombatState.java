@@ -432,6 +432,8 @@ public final class StageCombatState {
     return roster.applyMonsterTransform(serial, targetNpcId, profileMaxHp, profileLevel);
   }
   public String transformedForm(int serial) { return roster.transformedForm(serial); }
+  public List<String> pendingSummonedDeaths() { return roster.pendingSummonedDeaths(); }
+  public void commitSummonedDeaths(List<String> saved) { roster.commitSummonedDeaths(saved); }
   public List<String> takeSummonedDeaths() { return roster.takeSummonedDeaths(); }
 
   public synchronized Map<Integer, byte[]> takeWaveBodies() {

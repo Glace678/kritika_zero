@@ -152,6 +152,8 @@ public final class Session {
   public String visibleNpc(int hash) { return actors.visibleNpc(hash); }
   public boolean hasQuestNpc(String npcId) { return actors.hasQuestNpc(npcId); }
   public void noteQuestDeath(int defeatedSerial) { actors.noteQuestDeath(defeatedSerial); }
+  public List<String> pendingQuestDeaths() { return actors.pendingQuestDeaths(); }
+  public void commitQuestDeaths(List<String> saved) { actors.commitQuestDeaths(saved); }
   public List<String> takeQuestDeaths() { return actors.takeQuestDeaths(); }
   public void resetQuestActors() { actors.resetQuestActors(); }
   public StageRoom stageRoom() { return actors.stageRoom(); }

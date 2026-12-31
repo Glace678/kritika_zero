@@ -44,7 +44,16 @@ public final class PhaseBStageReplayRegression {
   public static void main(String[] args) throws Exception {
     System.setProperty("jfzr.replay.legacyFallback", "false");
     Path dir = Files.createTempDirectory("phase-b-stage-replay-");
-    var config = buildConfig(dir.resolve("test.db"), resolveResourceRoot());
+    String resourceRoot;
+    if (args.length == 1 && args[0].startsWith("--ordinary-quest-death-")
+        && System.getProperty("jfzr.test.resources") == null) {
+      Path owned = dir.resolve("owned-stage-resources");
+      org.jfzr.handler.CrossStageTransferRegression.prepareResources(owned);
+      resourceRoot = owned.toString();
+    } else {
+      resourceRoot = resolveResourceRoot();
+    }
+    var config = buildConfig(dir.resolve("test.db"), resourceRoot);
     var db = new Database(config.databasePath(), SoloBalance.VANILLA);
     EmbeddedChannel channel = new EmbeddedChannel();
     GameContext ctx = null;
@@ -86,6 +95,17 @@ public final class PhaseBStageReplayRegression {
 
   private static boolean runTargeted(String mode, GameContext ctx, GameHandler handler,
       Session session, EmbeddedChannel channel, Database db) throws Exception {
+    if (mode.equals("--ordinary-quest-death-batch") || mode.startsWith("--ordinary-quest-death-mixed-")) {
+      copyStaticTables(db,
+          List.of("NpcCondition", "quest_category_zh", "character_quest_counter",
+              "AdditionalNpcPopInfosType", "AdditionalNpcPopInfo", "PopGroupInfo"), false);
+      if (mode.equals("--ordinary-quest-death-batch")) {
+        org.jfzr.game.QuestDeathBatchRegression.run(ctx, session, db);
+      } else {
+        org.jfzr.game.QuestDeathBatchRegression.mixed(ctx, session, db, mode.substring("--ordinary-quest-death-mixed-".length()));
+      }
+      return true;
+    }
     if (mode.startsWith("--ordinary-wardrobe-")) {
       org.jfzr.feature.WardrobeCommitRegression.run(mode, ctx, session, channel, db);
       return true;
@@ -188,13 +208,12 @@ public final class PhaseBStageReplayRegression {
   }
 
   private static void deleteTempDb(Path dir) throws Exception {
-    if (dir == null || !Files.exists(dir)) {
-      return;
+    // Only the private createTempDirectory tree passed by this test is removed.
+    try (var paths = Files.walk(dir)) {
+      for (var path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) {
+        Files.delete(path);
+      }
     }
-    for (String f : List.of("test.db-wal", "test.db-shm", "test.db-journal", "test.db")) {
-      Files.deleteIfExists(dir.resolve(f));
-    }
-    Files.deleteIfExists(dir);
   }
 
   private static void seedTempDb(Database db) throws Exception {
