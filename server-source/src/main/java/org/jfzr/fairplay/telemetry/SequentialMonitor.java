@@ -103,6 +103,18 @@ public final class SequentialMonitor {
     recordChannel(Metric.YIELD, goldRate);
   }
 
+  public void addMotionOnly(String profession, double motion, double interval) {
+    if (!calibration.profession().equals(profession) || count >= HORIZON) {
+      throw new IllegalStateException("Start a separately budgeted class epoch");
+    }
+    if (!(motion >= 0 && interval >= 0) || !Double.isFinite(motion + interval)) {
+      throw new IllegalArgumentException("Expected finite nonnegative readings");
+    }
+    count++;
+    recordChannel(Metric.MOTION, motion);
+    recordChannel(Metric.INTERVAL, interval);
+  }
+
   private void recordChannel(Metric metric, double observation) {
     int index = metric.ordinal();
     Interval bounds = calibration.interval(metric);
