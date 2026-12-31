@@ -454,7 +454,7 @@ public final class P12EventSessionService {
     handleSessionPreferences(stateDao, characterId, clientSession, opcode, packet);
   }
 
-  private static boolean isPreCharacterSessionOpcode(int opcode) {
+  static boolean isPreCharacterSessionOpcode(int opcode) {
     return isSecondPasswordOpcode(opcode) || opcode == OP_CREATE_SECURITY_KB;
   }
 
@@ -739,6 +739,30 @@ public final class P12EventSessionService {
         || opcode == OP_DELETE_SECOND_PWD_RESET;
   }
 
+  private record SecondPasswordRequest(String primary, String secondary) {}
+
+  private static SecondPasswordRequest decodeSecondPasswordRequest(int opcode, Packet packet) {
+    SocialBody body = new SocialBody(packet);
+    return switch (opcode) {
+      case OP_CREATE_SECOND_PWD, OP_AUTH_SECOND_PWD, OP_DELETE_SECOND_PWD -> {
+        String password = body.text();
+        body.done();
+        yield new SecondPasswordRequest(password, "");
+      }
+      case OP_CHANGE_SECOND_PWD -> {
+        String oldPassword = body.text();
+        String newPassword = body.text();
+        body.done();
+        yield new SecondPasswordRequest(oldPassword, newPassword);
+      }
+      case OP_RESET_SECOND_PWD, OP_DELETE_SECOND_PWD_RESET -> {
+        body.done();
+        yield new SecondPasswordRequest("", "");
+      }
+      default -> throw new BusinessRejectionException("unsupported second password opcode");
+    };
+  }
+
   private static boolean handleSecondPassword(
       P12WaveStateDao stateDao,
       int characterId,
@@ -749,6 +773,7 @@ public final class P12EventSessionService {
     if (!isSecondPasswordOpcode(opcode)) {
       return false;
     }
+    SecondPasswordRequest request = decodeSecondPasswordRequest(opcode, packet);
     if (opcode == OP_RESET_SECOND_PWD || opcode == OP_DELETE_SECOND_PWD_RESET) {
       clearSecurityKeyboardSeed(clientSession);
     } else if (!consumeSecurityKeyboardSeedIfPresent(clientSession, securityKbClockMs.getAsLong())) {
@@ -758,14 +783,16 @@ public final class P12EventSessionService {
     SessionValuesDao.ensureSecondPasswordSchema(stateDao.database());
     SecondPasswordOutcome outcome;
     try {
-      outcome = executeSecondPasswordAtomic(stateDao, clientSession, characterId, opcode, packet, nowMs);
+      outcome =
+          executeSecondPasswordAtomic(stateDao, clientSession, characterId, opcode, request, nowMs);
     } catch (RuntimeException failure) {
       if (stateDao.database() == null || !SessionValuesDao.isMissingSchemaThrowable(failure)) {
         throw failure;
       }
       SessionValuesDao.invalidateSecondPasswordSchemaCache(stateDao.database());
       SessionValuesDao.ensureSecondPasswordSchema(stateDao.database());
-      outcome = executeSecondPasswordAtomic(stateDao, clientSession, characterId, opcode, packet, nowMs);
+      outcome =
+          executeSecondPasswordAtomic(stateDao, clientSession, characterId, opcode, request, nowMs);
     }
 
     switch (opcode) {
@@ -827,7 +854,7 @@ public final class P12EventSessionService {
       Session clientSession,
       int characterId,
       int opcode,
-      Packet packet,
+      SecondPasswordRequest request,
       long nowMs) {
     return stateDao.runAtomic(
         true,
@@ -836,29 +863,16 @@ public final class P12EventSessionService {
           return switch (opcode) {
             case OP_CREATE_SECOND_PWD ->
                 SessionValuesDao.createSecondPassword(
-                    connection,
-                    accountId,
-                    P12WireDecoders.tryReadWideString(packet.body()),
-                    nowMs);
+                    connection, accountId, request.primary(), nowMs);
             case OP_AUTH_SECOND_PWD ->
                 SessionValuesDao.authenticateSecondPassword(
-                    connection,
-                    accountId,
-                    P12WireDecoders.tryReadWideString(packet.body()),
-                    nowMs);
+                    connection, accountId, request.primary(), nowMs);
             case OP_DELETE_SECOND_PWD ->
                 SessionValuesDao.deleteSecondPassword(
-                    connection,
-                    accountId,
-                    P12WireDecoders.tryReadWideString(packet.body()),
-                    nowMs);
-            case OP_CHANGE_SECOND_PWD -> {
-              String rawOld = P12WireDecoders.tryReadWideString(packet.body());
-              int nextOff = P12WireDecoders.nextWideStringOffset(packet.body(), 0);
-              String rawNew = P12WireDecoders.tryReadWideStringAt(packet.body(), nextOff);
-              yield SessionValuesDao.changeSecondPassword(
-                  connection, accountId, rawOld, rawNew, nowMs);
-            }
+                    connection, accountId, request.primary(), nowMs);
+            case OP_CHANGE_SECOND_PWD ->
+                SessionValuesDao.changeSecondPassword(
+                    connection, accountId, request.primary(), request.secondary(), nowMs);
             case OP_RESET_SECOND_PWD ->
                 SessionValuesDao.requestResetSecondPassword(connection, accountId, nowMs);
             case OP_DELETE_SECOND_PWD_RESET ->

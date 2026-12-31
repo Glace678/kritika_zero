@@ -27,6 +27,7 @@ import org.jfzr.feature.P12EventConfigStore;
 import org.jfzr.feature.P12EventSessionService;
 import org.jfzr.feature.P12SessionPreferenceStore;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -1203,10 +1204,93 @@ public final class P12SessionPrefsAndMiscEventRegression {
       check(
           !"true".equals(dao.getPreference(201, "captcha_validated", "")),
           "unauthenticated live 0xABA7 must not mark captcha_validated");
+
+      // 4. All 6 second-password opcodes on live Channel reject raw (no envelope), tampered CRC-16,
+      //    and valid-envelope trailing bytes with Result=1 and zero DB/session mutation, while
+      //    pre-character accountId-only session (blank account) with valid envelope is accepted.
+      Session preCharLive = new Session("live-prechar-sp", channel, null);
+      preCharLive.characterId(0);
+      preCharLive.accountId(777L);
+      preCharLive.account("");
+      byte[] pwdPayload = RoleListBuilder.wstr("246810");
+      byte[] changePayload =
+          new PacketWriter()
+              .bytes(RoleListBuilder.wstr("246810"))
+              .bytes(RoleListBuilder.wstr("135790"))
+              .toByteArray();
+      int[] secondPwdOpcodes = {
+        P12EventSessionService.OP_CREATE_SECOND_PWD,
+        P12EventSessionService.OP_AUTH_SECOND_PWD,
+        P12EventSessionService.OP_DELETE_SECOND_PWD,
+        P12EventSessionService.OP_CHANGE_SECOND_PWD,
+        P12EventSessionService.OP_RESET_SECOND_PWD,
+        P12EventSessionService.OP_DELETE_SECOND_PWD_RESET
+      };
+      byte[][] secondPwdPayloads = {
+        pwdPayload, pwdPayload, pwdPayload, changePayload, new byte[0], new byte[0]
+      };
+      SessionValuesDao spDao = new SessionValuesDao(db);
+      for (int i = 0; i < secondPwdOpcodes.length; i++) {
+        int op = secondPwdOpcodes[i];
+        byte[] raw = secondPwdPayloads[i];
+        byte[] tampered = wrapNativeEnvelope(op, raw);
+        tampered[tampered.length - 1] ^= 0x01;
+        byte[] withTrailing = Arrays.copyOf(raw, raw.length + 1);
+        withTrailing[raw.length] = 0x5A;
+        byte[] wrappedTrailing = wrapNativeEnvelope(op, withTrailing);
+        for (byte[] badBody : new byte[][] {raw, tampered, wrappedTrailing}) {
+          Map<String, Object> spOverrides = new LinkedHashMap<>();
+          P12EventSessionService.handleWave5(
+              dao, 0, preCharLive, "SessionSystem", new Packet(op, badBody), spOverrides);
+          check(
+              Integer.valueOf(1).equals(spOverrides.get("Result")),
+              "live second-password 0x" + Integer.toHexString(op) + " bad envelope/trailing Result=1");
+          check(
+              !preCharLive.secondPasswordAuthenticated(),
+              "live second-password 0x" + Integer.toHexString(op) + " rejection keeps session unauthenticated");
+          check(
+              spDao.secondPasswordState(777L)
+                  == SessionValuesDao.SECOND_PASSWORD_STATE_NOT_CONFIGURED,
+              "live second-password 0x" + Integer.toHexString(op) + " rejection has zero DB mutation");
+        }
+      }
+      Map<String, Object> validPreCharCreate = new LinkedHashMap<>();
+      P12EventSessionService.handleWave5(
+          dao,
+          0,
+          preCharLive,
+          "SessionSystem",
+          new Packet(
+              P12EventSessionService.OP_CREATE_SECOND_PWD,
+              wrapNativeEnvelope(P12EventSessionService.OP_CREATE_SECOND_PWD, pwdPayload)),
+          validPreCharCreate);
+      check(
+          Integer.valueOf(0).equals(validPreCharCreate.get("Result")),
+          "pre-character accountId-only live 0x22E7 with valid envelope succeeds");
+      check(
+          spDao.secondPasswordState(777L) == SessionValuesDao.SECOND_PASSWORD_STATE_CONFIGURED,
+          "pre-character accountId-only live 0x22E7 configures password");
     } finally {
       channel.finishAndReleaseAll();
     }
     check(victim.characterId() == 201, "victim session unchanged");
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = 0;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
   }
 
   private static void testCaptchaFailClosed(Database db) {

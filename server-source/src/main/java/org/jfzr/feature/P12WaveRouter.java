@@ -151,11 +151,14 @@ public final class P12WaveRouter {
         || packet == null
         || clientSession.isRevoked()
         || !context.sessions().isActiveAccountOwner(clientSession)
-        || (clientSession.gate() != null && clientSession.gate().isOpen())
-        || clientSession.characterId() <= 0) {
+        || (clientSession.gate() != null && clientSession.gate().isOpen())) {
       return false;
     }
     int opcode = packet.opcode();
+    if (clientSession.characterId() <= 0
+        && !P12EventSessionService.isPreCharacterSessionOpcode(opcode)) {
+      return false;
+    }
     P12BinaryWireCodec.RouteSchema routeSchema = P12BinaryWireCodec.route(opcode);
     if (isRedlineOpcode(opcode) || isDirectOwnedOverlap(opcode) || routeSchema == null) {
       return false;
@@ -244,7 +247,9 @@ public final class P12WaveRouter {
       return false;
     }
     P12BinaryWireCodec.RouteSchema routeSchema = resolveRouteSchema(clientSession, packet);
-    if (routeSchema == null || clientSession.characterId() <= 0) {
+    if (routeSchema == null
+        || (clientSession.characterId() <= 0
+            && !P12EventSessionService.isPreCharacterSessionOpcode(opcode))) {
       return false;
     }
     if (clientSession.channel() != null && !isSceneAllowed(routeSchema, clientSession)) {
@@ -257,7 +262,7 @@ public final class P12WaveRouter {
     }
     P12WaveStateDao stateDao =
         resolveStateDao(database, explicitBatchEngine, clientSession.channel());
-    int characterId = clientSession.characterId();
+    int characterId = Math.max(0, clientSession.characterId());
     Map<String, Object> overrides =
         P12WaveHandlers.applyBusinessLogic(context, stateDao, clientSession, routeSchema, packet);
     Object rawPush = overrides.remove(AutoBattleRooms.OPPONENT_END_PUSH_KEY);

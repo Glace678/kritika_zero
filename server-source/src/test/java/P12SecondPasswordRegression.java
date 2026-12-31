@@ -754,26 +754,35 @@ public final class P12SecondPasswordRegression {
       ctx.sessions().add(session);
       ctx.sessions().claimAccountOwnership(session);
 
-      // 1. 0x22E7 without envelope, truncated (<3B), and tampered CRC-16 must be rejected without DB mutation.
+      // 1. 0x22E7 without envelope, truncated (<3B), tampered CRC-16, and valid envelope with trailing byte
+      //    must be rejected without DB mutation.
       byte[] createPayload = RoleListBuilder.wstr("246810");
+      byte[] createWithTrailing = Arrays.copyOf(createPayload, createPayload.length + 1);
+      createWithTrailing[createPayload.length] = 0x42;
       byte[] tamperedCreate = wrapNativeEnvelope(P12EventSessionService.OP_CREATE_SECOND_PWD, createPayload);
       tamperedCreate[tamperedCreate.length - 1] ^= 0x01;
-      for (byte[] badBody : new byte[][] {createPayload, new byte[] {0x01, 0x02}, tamperedCreate}) {
+      for (byte[] badBody :
+          new byte[][] {
+            createPayload,
+            new byte[] {0x01, 0x02},
+            tamperedCreate,
+            wrapNativeEnvelope(P12EventSessionService.OP_CREATE_SECOND_PWD, createWithTrailing)
+          }) {
         drainPackets(channel);
         handler.onPacket(session, new Packet(P12EventSessionService.OP_CREATE_SECOND_PWD, badBody));
         List<Packet> replies = drainPackets(channel);
-        check(replies.size() == 1, "bad envelope 0x22E7 emits rejection reply");
+        check(replies.size() == 1, "bad envelope/trailing 0x22E7 emits rejection reply");
         Map<String, Object> decoded =
             P12BinaryWireCodec.decodeReply(
                 P12BinaryWireCodec.route(P12EventSessionService.OP_CREATE_SECOND_PWD),
                 replies.get(0).body());
-        check(((Number) decoded.get("Result")).intValue() != 0, "bad envelope 0x22E7 Result!=0");
+        check(((Number) decoded.get("Result")).intValue() != 0, "bad envelope/trailing 0x22E7 Result!=0");
         check(
             dao.secondPasswordState(accountId) == SessionValuesDao.SECOND_PASSWORD_STATE_NOT_CONFIGURED,
-            "bad envelope 0x22E7 must not configure password");
+            "bad envelope/trailing 0x22E7 must not configure password");
       }
 
-      // Configure password with valid envelope, then test bad envelopes on remaining 5 opcodes.
+      // Configure password with valid envelope, then test bad envelopes and trailing bytes on remaining 5 opcodes.
       Map<String, Object> createOk =
           sendAndDecode(
               handler, channel, session, P12EventSessionService.OP_CREATE_SECOND_PWD, createPayload);
@@ -782,7 +791,7 @@ public final class P12SecondPasswordRegression {
           queryString(
               db, "SELECT password_hash FROM account_secondary_password_state WHERE account_id=?", accountId);
 
-      // 2. 0x9E2C, 0x85BE, 0xD30B bad envelopes must return Result!=0 and keep auth/hash untouched.
+      // 2. 0x9E2C, 0x85BE, 0xD30B bad envelopes and trailing bytes must return Result!=0 and keep auth/hash untouched.
       byte[] changePayload =
           new PacketWriter()
               .bytes(RoleListBuilder.wstr("246810"))
@@ -797,30 +806,33 @@ public final class P12SecondPasswordRegression {
       for (int i = 0; i < resultOpcodes.length; i++) {
         int op = resultOpcodes[i];
         byte[] raw = resultPayloads[i];
+        byte[] withTrailing = Arrays.copyOf(raw, raw.length + 1);
+        withTrailing[raw.length] = 0x7F;
         byte[] tampered = wrapNativeEnvelope(op, raw);
         tampered[tampered.length - 1] ^= 0x01;
-        for (byte[] badBody : new byte[][] {raw, new byte[] {0x05}, tampered}) {
+        for (byte[] badBody :
+            new byte[][] {raw, new byte[] {0x05}, tampered, wrapNativeEnvelope(op, withTrailing)}) {
           drainPackets(channel);
           handler.onPacket(session, new Packet(op, badBody));
           List<Packet> replies = drainPackets(channel);
-          check(replies.size() == 1, "bad envelope 0x" + Integer.toHexString(op) + " emits reply");
+          check(replies.size() == 1, "bad envelope/trailing 0x" + Integer.toHexString(op) + " emits reply");
           Map<String, Object> decoded =
               P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(op), replies.get(0).body());
           check(
               ((Number) decoded.get("Result")).intValue() != 0,
-              "bad envelope 0x" + Integer.toHexString(op) + " rejected");
-          check(!session.secondPasswordAuthenticated(), "bad envelope keeps session unauthenticated");
+              "bad envelope/trailing 0x" + Integer.toHexString(op) + " rejected");
+          check(!session.secondPasswordAuthenticated(), "bad envelope/trailing keeps session unauthenticated");
           check(
               hashBefore.equals(
                   queryString(
                       db,
                       "SELECT password_hash FROM account_secondary_password_state WHERE account_id=?",
                       accountId)),
-              "bad envelope preserves password_hash");
+              "bad envelope/trailing preserves password_hash");
         }
       }
 
-      // 3. 0x6995 and 0x3B22 bad envelopes must be rejected (suppressed on live channel) without DB mutation.
+      // 3. 0x6995 and 0x3B22 bad envelopes and non-empty trailing payloads must be rejected (suppressed) without DB mutation.
       for (int op :
           new int[] {
             P12EventSessionService.OP_RESET_SECOND_PWD,
@@ -828,26 +840,28 @@ public final class P12SecondPasswordRegression {
           }) {
         byte[] tampered = wrapNativeEnvelope(op, new byte[0]);
         tampered[tampered.length - 1] ^= 0x01;
-        for (byte[] badBody : new byte[][] {new byte[0], new byte[] {0x01, 0x02}, tampered}) {
+        byte[] validEnvelopeTrailing = wrapNativeEnvelope(op, new byte[] {0x42});
+        for (byte[] badBody :
+            new byte[][] {new byte[0], new byte[] {0x01, 0x02}, tampered, validEnvelopeTrailing}) {
           drainPackets(channel);
           handler.onPacket(session, new Packet(op, badBody));
           check(
               drainPackets(channel).isEmpty(),
-              "bad envelope 0x" + Integer.toHexString(op) + " suppresses unresolved live reply");
+              "bad envelope/trailing 0x" + Integer.toHexString(op) + " suppresses unresolved live reply");
           check(
               queryString(
                       db,
                       "SELECT second_password_reset FROM account_login_profile WHERE account_id=?",
                       accountId)
                   == null,
-              "bad envelope 0x" + Integer.toHexString(op) + " must not schedule reset");
+              "bad envelope/trailing 0x" + Integer.toHexString(op) + " must not schedule reset");
           check(
               hashBefore.equals(
                   queryString(
                       db,
                       "SELECT password_hash FROM account_secondary_password_state WHERE account_id=?",
                       accountId)),
-              "bad envelope 0x" + Integer.toHexString(op) + " preserves password_hash");
+              "bad envelope/trailing 0x" + Integer.toHexString(op) + " preserves password_hash");
         }
       }
 
