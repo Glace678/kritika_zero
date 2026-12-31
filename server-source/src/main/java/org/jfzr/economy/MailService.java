@@ -351,7 +351,7 @@ public final class MailService {
     String itemId = item == null ? "" : item.itemId();
     int count = item == null ? 0 : item.stackCount();
     boolean escrowRefund = "AUCTION".equals(safeKind) || "CASH_EXCHANGE".equals(safeKind)
-        || "TRADE".equals(safeKind);
+        || "TRADE".equals(safeKind) || "TRADE_REFUND".equals(safeKind);
     long mailId = escrowRefund
         ? insertSystemEscrowMail(connection, owner, title, content, gold, itemId, count)
         : insertMail(connection, owner, title, content, gold, itemId, count);
