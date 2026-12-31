@@ -936,13 +936,25 @@ public final class LiveGmAndBanRegression {
             && duplicateRecallRes.body().contains("invalid_request"),
         "duplicate recall rejected 400 got=" + duplicateRecallRes.statusCode());
 
+    verifyMailOwnerAndBroadcastConfirmationGuard(db, adminClient, base, aCookie, csrf);
+
     var allMailRes =
         post(
             adminClient,
             base + "/api/gm",
             aCookie,
             csrf,
-            form("action", "send_mail", "owner", "0", "title", "全服补偿", "gold", "8888"));
+            form(
+                "action",
+                "send_mail",
+                "owner",
+                "0",
+                "confirm_broadcast",
+                "true",
+                "title",
+                "全服补偿",
+                "gold",
+                "8888"));
     ok(
         allMailRes.statusCode() == 200 && allMailRes.body().contains("\"sentCount\":2"),
         "broadcast mail to all 2 chars");
@@ -1073,6 +1085,79 @@ public final class LiveGmAndBanRegression {
 
     verifyMailMissingCatalogAndCaps(db, adminClient, base, aCookie, csrf);
     verifyMailControlCharsAndOperatorQuota(db, adminClient, base, aCookie, csrf);
+  }
+
+  private static void verifyMailOwnerAndBroadcastConfirmationGuard(
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    long mailBefore = countRowsIfTableExists(db, "track2_mail");
+    long dispatchBefore = countRowsIfTableExists(db, "p9_gm_mail_dispatches");
+    long auditBefore = countRowsIfTableExists(db, "p9_admin_audit_log");
+
+    List<String> rejectedPayloads =
+        List.of(
+            form("action", "send_mail", "title", "缺owner测试", "message", "不应全服广播", "gold", "1"),
+            form("action", "send_mail", "owner", "", "title", "空owner测试", "gold", "1"),
+            form("action", "send_mail", "owner", "   ", "title", "空白owner测试", "gold", "1"),
+            form(
+                "action",
+                "send_mail",
+                "character_id",
+                "10",
+                "title",
+                "误传character_id",
+                "gold",
+                "1"),
+            form("action", "send_mail", "owner", "0", "title", "缺确认全服广播", "gold", "1"),
+            form(
+                "action",
+                "send_mail",
+                "owner",
+                "0",
+                "confirm_broadcast",
+                "false",
+                "title",
+                "假确认全服广播",
+                "gold",
+                "1"),
+            form(
+                "action",
+                "send_mail",
+                "owner",
+                "0",
+                "confirm_broadcast",
+                "1",
+                "title",
+                "数字确认全服广播",
+                "gold",
+                "1"),
+            form(
+                "action",
+                "send_mail",
+                "owner",
+                "0",
+                "confirm_broadcast",
+                "",
+                "title",
+                "空确认全服广播",
+                "gold",
+                "1"));
+    for (int i = 0; i < rejectedPayloads.size(); i++) {
+      var res = post(adminClient, base + "/api/gm", aCookie, csrf, rejectedPayloads.get(i));
+      ok(
+          res.statusCode() == 400 && res.body().contains("invalid_request"),
+          "invalid owner or unconfirmed broadcast rejected 400 at idx="
+              + i
+              + " got="
+              + res.statusCode()
+              + " body="
+              + res.body());
+    }
+    ok(
+        countRowsIfTableExists(db, "track2_mail") == mailBefore
+            && countRowsIfTableExists(db, "p9_gm_mail_dispatches") == dispatchBefore
+            && countRowsIfTableExists(db, "p9_admin_audit_log") == auditBefore,
+        "rejected missing-owner and unconfirmed-broadcast requests write zero mail/dispatch/audit rows");
   }
 
   private static void verifyMailControlCharsAndOperatorQuota(
@@ -1287,7 +1372,15 @@ public final class LiveGmAndBanRegression {
               base + "/api/gm",
               aCookie,
               csrf,
-              form("action", "send_mail", "owner", "0", "gold", "1000000000"));
+              form(
+                  "action",
+                  "send_mail",
+                  "owner",
+                  "0",
+                  "confirm_broadcast",
+                  "true",
+                  "gold",
+                  "1000000000"));
       ok(goldCapRes.statusCode() == 400, "aggregate gold cap exceeded returns 400");
       ok(
           countRowsIfTableExists(db, "track2_mail") == mailBeforeCaps
@@ -1305,6 +1398,8 @@ public final class LiveGmAndBanRegression {
                   "send_mail",
                   "owner",
                   "0",
+                  "confirm_broadcast",
+                  "true",
                   "gold",
                   "0",
                   "item",
@@ -1336,7 +1431,15 @@ public final class LiveGmAndBanRegression {
               base + "/api/gm",
               aCookie,
               csrf,
-              form("action", "send_mail", "owner", "0", "gold", "100"));
+              form(
+                  "action",
+                  "send_mail",
+                  "owner",
+                  "0",
+                  "confirm_broadcast",
+                  "true",
+                  "gold",
+                  "100"));
       ok(recipientCapRes.statusCode() == 400, "recipient cap >1000 rejected 400");
       ok(
           countRowsIfTableExists(db, "track2_mail") == mailBeforeCaps

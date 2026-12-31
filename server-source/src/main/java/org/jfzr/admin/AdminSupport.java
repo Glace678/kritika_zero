@@ -117,6 +117,15 @@ public final class AdminSupport {
     return n;
   }
 
+  static long requiredNumber(Map<String, String> input, String key, long low, long high) {
+    check(input != null, "missing:" + key);
+    String raw = input.get(key);
+    check(raw != null && !raw.isBlank(), "missing:" + key);
+    long n = Long.parseLong(raw.strip());
+    check(n >= low && n <= high, "range:" + key);
+    return n;
+  }
+
   static String text(Map<String, String> input, String key, int length) {
     String currentText = input.getOrDefault(key, "").strip();
     check(
