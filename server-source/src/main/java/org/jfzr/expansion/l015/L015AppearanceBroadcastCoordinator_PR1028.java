@@ -5,6 +5,9 @@
 
 package org.jfzr.expansion.l015;
 
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -68,6 +71,11 @@ public final class L015AppearanceBroadcastCoordinator_PR1028 {
 
   public static int broadcastEquipment(
       GameContext ctx, SpatialAoiGrid.Scenes aoiScenes, Session actor) {
+    return broadcastEquipment(ctx, aoiScenes, actor, Instant.now().getEpochSecond());
+  }
+
+  public static int broadcastEquipment(
+      GameContext ctx, SpatialAoiGrid.Scenes aoiScenes, Session actor, long nowEpochSec) {
     if (ctx == null || aoiScenes == null || actor == null) {
       return 0;
     }
@@ -84,11 +92,7 @@ public final class L015AppearanceBroadcastCoordinator_PR1028 {
       if (character == null) {
         return 0;
       }
-      int actorSerial = resolveActorSerial(ctx, actor);
-      List<RenderItem> renderItems = collectRenderItems(ctx, actor, character);
-      Packet packet =
-          L015AppearanceBroadcastCodec.encodeSetOtherPlayerEquipment(
-              character.name(), actorSerial, renderItems, Map.of(), List.of());
+      Packet packet = buildEquipmentPacket(ctx, actor, character, null, nowEpochSec);
       return fanout(ctx, actor, neighbors, packet);
     } catch (RuntimeException failure) {
       LOG.warn(
@@ -101,6 +105,11 @@ public final class L015AppearanceBroadcastCoordinator_PR1028 {
 
   public static int onQuickSlotEquipped(
       GameContext ctx, SpatialAoiGrid.Scenes aoiScenes, Session actor) {
+    return onQuickSlotEquipped(ctx, aoiScenes, actor, Instant.now().getEpochSecond());
+  }
+
+  public static int onQuickSlotEquipped(
+      GameContext ctx, SpatialAoiGrid.Scenes aoiScenes, Session actor, long nowEpochSec) {
     if (ctx == null || actor == null) {
       return 0;
     }
@@ -115,7 +124,20 @@ public final class L015AppearanceBroadcastCoordinator_PR1028 {
           actor.characterId(),
           failure);
     }
-    return broadcastEquipment(ctx, aoiScenes, actor);
+    return broadcastEquipment(ctx, aoiScenes, actor, nowEpochSec);
+  }
+
+  static Packet buildEquipmentPacket(
+      GameContext ctx,
+      Session actor,
+      CharacterDao.Character character,
+      RoleBusinessFrames.Snapshot prebuiltSnapshot,
+      long nowEpochSec) {
+    int actorSerial = resolveActorSerial(ctx, actor);
+    List<RenderItem> renderItems =
+        collectRenderItems(ctx, actor, character, prebuiltSnapshot, nowEpochSec);
+    return L015AppearanceBroadcastCodec.encodeSetOtherPlayerEquipment(
+        character.name(), actorSerial, renderItems, Map.of(), List.of());
   }
 
   private static int resolveActorSerial(GameContext ctx, Session actor) {
@@ -127,13 +149,19 @@ public final class L015AppearanceBroadcastCoordinator_PR1028 {
   }
 
   private static List<RenderItem> collectRenderItems(
-      GameContext ctx, Session actor, CharacterDao.Character character) {
+      GameContext ctx,
+      Session actor,
+      CharacterDao.Character character,
+      RoleBusinessFrames.Snapshot prebuiltSnapshot,
+      long nowEpochSec) {
     List<RenderItem> items = new ArrayList<>();
-    RoleBusinessFrames roles = new RoleBusinessFrames(ctx);
-    RoleBusinessFrames.Snapshot snapshot =
-        roles.snapshot(actor.account(), character, actor.villageEntry());
+    RoleBusinessFrames.Snapshot snapshot = prebuiltSnapshot;
+    if (snapshot == null) {
+      RoleBusinessFrames roles = new RoleBusinessFrames(ctx);
+      snapshot = roles.snapshot(actor.account(), character, actor.villageEntry());
+    }
     appendBaseEquipment(items, snapshot.equipment());
-    appendWardrobeItems(items, ctx, character.id());
+    appendWardrobeItems(items, ctx, character.id(), nowEpochSec);
     return items;
   }
 
@@ -163,8 +191,13 @@ public final class L015AppearanceBroadcastCoordinator_PR1028 {
   }
 
   private static void appendWardrobeItems(
-      List<RenderItem> target, GameContext ctx, long characterId) {
-    List<Phase3Gear.Worn> wornItems = Phase3Gear.worn(ctx.database(), characterId);
+      List<RenderItem> target, GameContext ctx, long characterId, long nowEpochSec) {
+    List<Phase3Gear.Worn> rawWornItems = Phase3Gear.worn(ctx.database(), characterId);
+    if (rawWornItems.isEmpty()) {
+      return;
+    }
+    List<Phase3Gear.Worn> wornItems =
+        filterActiveWorn(ctx, characterId, rawWornItems, nowEpochSec);
     if (wornItems.isEmpty()) {
       return;
     }
@@ -195,7 +228,17 @@ public final class L015AppearanceBroadcastCoordinator_PR1028 {
     }
   }
 
-  private static int fanout(
+  private static List<Phase3Gear.Worn> filterActiveWorn(
+      GameContext ctx, long characterId, List<Phase3Gear.Worn> wornItems, long nowEpochSec) {
+    try (Connection conn = ctx.database().open()) {
+      return L015AppearanceValidator.filterActiveWornVisuals(
+          conn, characterId, wornItems, nowEpochSec);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Filter active worn visuals failed", failure);
+    }
+  }
+
+  static int fanout(
       GameContext ctx, Session actor, List<Session> neighbors, Packet packet) {
     int delivered = 0;
     for (Session peer : neighbors) {
