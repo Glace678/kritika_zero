@@ -192,6 +192,94 @@ public final class AdminSupport {
     return !last.matches("[0-9]+");
   }
 
+  public record HostPort(String host, int port) {}
+
+  public record PublicOrigin(
+      String scheme, String host, int port, String canonicalOrigin, String canonicalAuthority) {
+    public boolean isDefaultPort() {
+      return ("https".equals(scheme) && port == 443) || ("http".equals(scheme) && port == 80);
+    }
+  }
+
+  private static int parsePort(String rawPort) {
+    if (rawPort == null || !rawPort.matches("[1-9][0-9]{0,4}")) {
+      return -1;
+    }
+    int port = Integer.parseInt(rawPort);
+    return port <= 65535 ? port : -1;
+  }
+
+  static HostPort parseHostPort(String rawHost) {
+    if (rawHost == null || rawHost.isEmpty()) {
+      return null;
+    }
+    int colon = rawHost.indexOf(':');
+    if (colon == -1) {
+      if (!isValidHost(rawHost)) {
+        return null;
+      }
+      return new HostPort(rawHost.toLowerCase(Locale.ROOT), -1);
+    }
+    if (rawHost.indexOf(':', colon + 1) != -1) {
+      return null;
+    }
+    String hostPart = rawHost.substring(0, colon);
+    String portPart = rawHost.substring(colon + 1);
+    if (!isValidHost(hostPart)) {
+      return null;
+    }
+    int port = parsePort(portPart);
+    if (port < 1) {
+      return null;
+    }
+    return new HostPort(hostPart.toLowerCase(Locale.ROOT), port);
+  }
+
+  public static String normalizeHost(String rawHost) {
+    HostPort parsed = parseHostPort(rawHost);
+    if (parsed == null) {
+      return null;
+    }
+    if (parsed.port() == -1) {
+      return parsed.host();
+    }
+    return parsed.host() + ":" + parsed.port();
+  }
+
+  static PublicOrigin parseOriginOrNull(String rawOrigin) {
+    if (rawOrigin == null || rawOrigin.isEmpty()) {
+      return null;
+    }
+    int sep = rawOrigin.indexOf("://");
+    if (sep <= 0) {
+      return null;
+    }
+    String scheme = rawOrigin.substring(0, sep).toLowerCase(Locale.ROOT);
+    if (!"http".equals(scheme) && !"https".equals(scheme)) {
+      return null;
+    }
+    HostPort hostPort = parseHostPort(rawOrigin.substring(sep + 3));
+    if (hostPort == null) {
+      return null;
+    }
+    int defaultPort = "https".equals(scheme) ? 443 : 80;
+    int effectivePort = hostPort.port() == -1 ? defaultPort : hostPort.port();
+    String canonicalAuthority =
+        effectivePort == defaultPort ? hostPort.host() : hostPort.host() + ":" + effectivePort;
+    String canonicalOrigin = scheme + "://" + canonicalAuthority;
+    return new PublicOrigin(
+        scheme, hostPort.host(), effectivePort, canonicalOrigin, canonicalAuthority);
+  }
+
+  public static PublicOrigin parsePublicOrigin(String rawOrigin, boolean secureCookie) {
+    PublicOrigin parsed = parseOriginOrNull(rawOrigin);
+    check(parsed != null, "admin_public_origin");
+    if (secureCookie) {
+      check("https".equals(parsed.scheme()), "admin_public_origin");
+    }
+    return parsed;
+  }
+
   public record Cidr(int network, int mask) {
     public static int bits(String address) {
       String[] pcs = address.split("\\.", -1);
