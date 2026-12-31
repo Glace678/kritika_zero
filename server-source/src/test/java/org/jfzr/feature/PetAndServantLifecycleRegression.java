@@ -801,6 +801,14 @@ public final class PetAndServantLifecycleRegression {
         Statement st = conn.createStatement()) {
       st.execute(
           """
+          CREATE TABLE IF NOT EXISTS account (
+            id INTEGER PRIMARY KEY
+          )
+          """);
+      st.execute("INSERT OR IGNORE INTO account(id) VALUES (7001)");
+      st.execute("INSERT OR IGNORE INTO account(id) VALUES (7002)");
+      st.execute(
+          """
           CREATE TABLE IF NOT EXISTS game_character (
             id INTEGER PRIMARY KEY,
             account_id INTEGER NOT NULL,

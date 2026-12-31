@@ -29,14 +29,15 @@ public final class PermanentVehicleCollection {
   private static final String HAS = """
       SELECT count(*) FROM p14_permanent_vehicle v
       JOIN game_character c ON c.account_id=v.account_id
-      WHERE c.id=? AND c.account_id=? AND v.vehicle_id=?
+      WHERE c.id=? AND c.account_id=? AND c.delete_at IS NULL AND v.vehicle_id=?
       """;
   private static final String STOCK = """
       SELECT (v.item_serial_hi<<32)|(v.item_serial&4294967295)
       FROM character_inventory v
       JOIN game_character c ON c.id=v.character_id
       JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
-      WHERE v.id=? AND c.id=? AND c.account_id=? AND v.equipped=0 AND v.stack_count=1
+      WHERE v.id=? AND c.id=? AND c.account_id=? AND c.delete_at IS NULL
+        AND v.equipped=0 AND v.stack_count=1
         AND v.slot_index>=0 AND coalesce(v.expire_time,'')=''
         AND i.InventoryTab='CONSUME_TAB' AND i.UsableInfo_UseEffect='ADD_VEHICLE_COLLECTION'
         AND i.UsableInfo_Params_key='VehicleId' AND i.UsableInfo_Params_value=?

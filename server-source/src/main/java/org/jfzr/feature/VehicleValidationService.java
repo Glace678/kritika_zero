@@ -82,7 +82,10 @@ public final class VehicleValidationService {
 
   /**
    * 仅限调用方已验证主城与存活上下文的回归/内部入口使用；仍强制受数据库级活跃 PVP/公会攻城门禁约束。
+   *
+   * @deprecated 请使用显式传入 {@code townScene} 与 {@code alive} 的重载。
    */
+  @Deprecated
   public static RideOutcome validateAndBuild(
       Database db, long characterId, int playerSerial, int vehicleHash) {
     return validateAndBuild(db, characterId, playerSerial, vehicleHash, true, true, Clock.systemUTC());
@@ -90,7 +93,10 @@ public final class VehicleValidationService {
 
   /**
    * 仅限调用方已验证主城与存活上下文的回归/内部入口使用；仍强制受数据库级活跃 PVP/公会攻城门禁约束。
+   *
+   * @deprecated 请使用显式传入 {@code townScene} 与 {@code alive} 的重载。
    */
+  @Deprecated
   public static RideOutcome validateAndBuild(
       Database db, long characterId, int playerSerial, int vehicleHash, Clock clock) {
     return validateAndBuild(db, characterId, playerSerial, vehicleHash, true, true, clock);
@@ -166,38 +172,56 @@ public final class VehicleValidationService {
     }
   }
 
+  /**
+   * @deprecated 请使用显式传入 {@code townScene} 与 {@code alive} 的重载。
+   */
+  @Deprecated
   public static RideOutcome restoreRideState(Database db, long characterId, int playerSerial) {
-    return restoreRideState(db, characterId, playerSerial, Clock.systemUTC());
+    return restoreRideState(db, characterId, playerSerial, true, true, Clock.systemUTC());
+  }
+
+  /**
+   * @deprecated 请使用显式传入 {@code townScene} 与 {@code alive} 的重载。
+   */
+  @Deprecated
+  public static RideOutcome restoreRideState(
+      Database db, long characterId, int playerSerial, Clock clock) {
+    return restoreRideState(db, characterId, playerSerial, true, true, clock);
   }
 
   public static RideOutcome restoreRideState(
-      Database db, long characterId, int playerSerial, Clock clock) {
+      Database db, long characterId, int playerSerial, boolean townScene, boolean alive) {
+    return restoreRideState(db, characterId, playerSerial, townScene, alive, Clock.systemUTC());
+  }
+
+  public static RideOutcome restoreRideState(
+      Database db,
+      long characterId,
+      int playerSerial,
+      boolean townScene,
+      boolean alive,
+      Clock clock) {
     if (db == null || characterId <= 0 || playerSerial <= 0) {
       return rejected(RESULT_NOT_OWNED, playerSerial, 0);
     }
     long now = nowEpochSeconds(clock);
-    try (Connection connection = db.open();
-        WriteTxn txn = new WriteTxn(connection)) {
-      VehicleRideStore.ensureSchema(connection);
+    try (Connection connection = db.open()) {
       VehicleRideStore.RideStateRow state = VehicleRideStore.loadRideState(connection, characterId);
       if (state == null || !state.mounted() || state.vehicleHash() == 0) {
-        txn.commit();
         return dismountedOutcome(playerSerial);
       }
-      if (VehicleRideStore.isInActivePvpOrSiege(connection, characterId)) {
-        VehicleRideStore.saveRideState(connection, characterId, 0, "", false, now);
-        txn.commit();
-        return dismountedOutcome(playerSerial);
-      }
-      Optional<String> owned =
-          VehicleRideStore.resolveOwnedVehicleId(
-              connection, characterId, state.vehicleHash(), now, true);
-      if (owned.isPresent()) {
-        txn.commit();
+      boolean allowedContext =
+          townScene && alive && !VehicleRideStore.isInActivePvpOrSiege(connection, characterId);
+      if (allowedContext
+          && VehicleRideStore.resolveOwnedVehicleId(
+                  connection, characterId, state.vehicleHash(), now, true)
+              .isPresent()) {
         return mountedOutcome(playerSerial, state.vehicleHash());
       }
-      VehicleRideStore.saveRideState(connection, characterId, 0, "", false, now);
-      txn.commit();
+      try (WriteTxn txn = new WriteTxn(connection)) {
+        VehicleRideStore.saveRideState(connection, characterId, 0, "", false, now);
+        txn.commit();
+      }
       return dismountedOutcome(playerSerial);
     } catch (SQLException ex) {
       throw new IllegalStateException("Failed to restore vehicle ride state", ex);
@@ -272,13 +296,22 @@ public final class VehicleValidationService {
     return true;
   }
 
+  /**
+   * @deprecated 请使用显式传入 {@code townScene} 与 {@code alive} 或 {@link Session} 的重载。
+   */
+  @Deprecated
   public static float queryMoveSpeedMultiplier(Database db, long characterId) {
-    return queryMoveSpeedMultiplier(db, characterId, Map.of(), Clock.systemUTC());
+    return queryMoveSpeedMultiplier(db, characterId, true, true, Map.of(), Clock.systemUTC());
   }
 
+  /**
+   * @deprecated 请使用显式传入 {@code townScene} 与 {@code alive} 或 {@link Session} 的重载。
+   */
+  @Deprecated
   public static float queryMoveSpeedMultiplier(
       Database db, long characterId, Map<String, Float> staticSpeedMultipliers) {
-    return queryMoveSpeedMultiplier(db, characterId, staticSpeedMultipliers, Clock.systemUTC());
+    return queryMoveSpeedMultiplier(
+        db, characterId, true, true, staticSpeedMultipliers, Clock.systemUTC());
   }
 
   public static float queryMoveSpeedMultiplier(
@@ -287,10 +320,30 @@ public final class VehicleValidationService {
       boolean townScene,
       Map<String, Float> staticSpeedMultipliers,
       Clock clock) {
-    if (!townScene) {
+    return queryMoveSpeedMultiplier(db, characterId, townScene, true, staticSpeedMultipliers, clock);
+  }
+
+  public static float queryMoveSpeedMultiplier(
+      Database db,
+      long characterId,
+      boolean townScene,
+      boolean alive,
+      Map<String, Float> staticSpeedMultipliers) {
+    return queryMoveSpeedMultiplier(
+        db, characterId, townScene, alive, staticSpeedMultipliers, Clock.systemUTC());
+  }
+
+  public static float queryMoveSpeedMultiplier(
+      Database db,
+      long characterId,
+      boolean townScene,
+      boolean alive,
+      Map<String, Float> staticSpeedMultipliers,
+      Clock clock) {
+    if (!townScene || !alive) {
       return DEFAULT_MOVE_SPEED_MULTIPLIER;
     }
-    return queryMoveSpeedMultiplier(db, characterId, staticSpeedMultipliers, clock);
+    return queryMoveSpeedMultiplierReadOnly(db, characterId, staticSpeedMultipliers, clock);
   }
 
   public static float queryMoveSpeedMultiplier(
@@ -301,10 +354,20 @@ public final class VehicleValidationService {
     if (!isSessionAlive(session) || !isAuthorizedTownSession(db, session)) {
       return DEFAULT_MOVE_SPEED_MULTIPLIER;
     }
-    return queryMoveSpeedMultiplier(db, session.characterId(), staticSpeedMultipliers, clock);
+    return queryMoveSpeedMultiplierReadOnly(
+        db, session.characterId(), staticSpeedMultipliers, clock);
   }
 
+  /**
+   * @deprecated 请使用显式传入 {@code townScene} 与 {@code alive} 或 {@link Session} 的重载。
+   */
+  @Deprecated
   public static float queryMoveSpeedMultiplier(
+      Database db, long characterId, Map<String, Float> staticSpeedMultipliers, Clock clock) {
+    return queryMoveSpeedMultiplierReadOnly(db, characterId, staticSpeedMultipliers, clock);
+  }
+
+  private static float queryMoveSpeedMultiplierReadOnly(
       Database db, long characterId, Map<String, Float> staticSpeedMultipliers, Clock clock) {
     if (db == null || characterId <= 0) {
       return DEFAULT_MOVE_SPEED_MULTIPLIER;
@@ -312,9 +375,6 @@ public final class VehicleValidationService {
     long now = nowEpochSeconds(clock);
     try (Connection connection = db.open()) {
       if (VehicleRideStore.isInActivePvpOrSiege(connection, characterId)) {
-        return DEFAULT_MOVE_SPEED_MULTIPLIER;
-      }
-      if (!VehicleRideStore.hasTable(connection, "p14_vehicle_ride_state")) {
         return DEFAULT_MOVE_SPEED_MULTIPLIER;
       }
       VehicleRideStore.RideStateRow state = VehicleRideStore.loadRideState(connection, characterId);
@@ -419,18 +479,6 @@ public final class VehicleValidationService {
       throws SQLException {
     return VehicleRideStore.resolveOwnedVehicleId(
         connection, characterId, vehicleHash, nowEpochSeconds);
-  }
-
-  private static RideOutcome dismountInTxn(
-      Connection connection, WriteTxn txn, long characterId, int playerSerial, long now)
-      throws SQLException {
-    VehicleRideStore.RideStateRow current =
-        VehicleRideStore.loadRideState(connection, characterId);
-    if (current != null && current.mounted()) {
-      VehicleRideStore.saveRideState(connection, characterId, 0, "", false, now);
-    }
-    txn.commit();
-    return dismountedOutcome(playerSerial);
   }
 
   private static long nowEpochSeconds(Clock clock) {
