@@ -673,7 +673,7 @@ final class RaidInstanceStore {
     if (removed == 0 || info == null) {
       return;
     }
-    NextLeader next = findNextMember(conn, raidSerial);
+    NextLeader next = findNextOnlineMember(conn, raidSerial);
     if (next == null) {
       if ("IN_PROGRESS".equals(info.state())) {
         failRaidInTx(conn, raidSerial, now);
@@ -701,7 +701,7 @@ final class RaidInstanceStore {
 
   private static void transferLeaderOrDisband(Connection conn, int raidSerial, long now)
       throws SQLException {
-    NextLeader next = findNextMember(conn, raidSerial);
+    NextLeader next = findNextOnlineMember(conn, raidSerial);
     if (next != null) {
       transferLeader(conn, raidSerial, next, now);
       return;
@@ -1216,7 +1216,7 @@ final class RaidInstanceStore {
     if (removed == 0) {
       return new LeaveOutcome(false, 0L);
     }
-    NextLeader next = findNextMember(conn, raidSerial);
+    NextLeader next = findNextOnlineMember(conn, raidSerial);
     if (next != null) {
       if (wasLeader) {
         transferLeader(conn, raidSerial, next, now);
@@ -1245,6 +1245,17 @@ final class RaidInstanceStore {
   static NextLeader findNextMember(Connection conn, int raidSerial) throws SQLException {
     String sql = "SELECT character_id, account_id FROM raid_member "
         + "WHERE raid_serial=? ORDER BY joined_at ASC, character_id ASC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, raidSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? new NextLeader(rs.getInt(1), rs.getLong(2)) : null;
+      }
+    }
+  }
+
+  static NextLeader findNextOnlineMember(Connection conn, int raidSerial) throws SQLException {
+    String sql = "SELECT character_id, account_id FROM raid_member "
+        + "WHERE raid_serial=? ORDER BY is_delayed ASC, joined_at ASC, character_id ASC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
       try (ResultSet rs = ps.executeQuery()) {
@@ -1547,7 +1558,7 @@ final class RaidInstanceStore {
 
   static boolean markMemberDelayed(
       Connection conn, int raidSerial, int characterId, long logoutTimeMs) throws SQLException {
-    String sql = "UPDATE raid_member SET is_delayed=1, logout_time_ms=?, member_state=2 "
+    String sql = "UPDATE raid_member SET is_delayed=1, logout_time_ms=?, member_state=0 "
         + "WHERE raid_serial=? AND character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, logoutTimeMs);

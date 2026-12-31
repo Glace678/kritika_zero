@@ -54,12 +54,13 @@ public final class RaidAsyncBroadcastRegression {
       testCrossEventLoopEncryptedBroadcast(dao);
       testInviteOnlineAndColdSession(dao);
       testDisconnectAndLazyEviction(dao);
+      testInProgressDisconnectDelayRejoinAndTimeoutBroadcasts(dao);
       testSessionlessAndFaultIsolation(dao);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: RaidAsyncBroadcastRegression (all 5 suites passed)");
+    System.out.println("PASS: RaidAsyncBroadcastRegression (all 6 suites passed)");
   }
 
   private static void testMultiSessionLifecycleBroadcasts(P12WaveStateDao dao) {
@@ -444,9 +445,10 @@ public final class RaidAsyncBroadcastRegression {
       Map<String, Object> lv = P12BinaryWireCodec.decodeS2c(
           RaidInstanceService.S2C_LEAVE_RAID, p2.get(0).body());
       check(Long.valueOf(3001L).equals(lv.get("OidPlayer"))
-          && Boolean.TRUE.equals(lv.get("IsDelay"))
+          && Boolean.FALSE.equals(lv.get("IsDelay"))
+          && Long.valueOf(0L).equals(lv.get("LogoutTime"))
           && Long.valueOf(30020L).equals(lv.get("ChangeLeaderOidAccount")),
-          "disconnect LeaveRaid has IsDelay=true and new leader 30020");
+          "RECRUITING disconnect LeaveRaid has IsDelay=false and new leader 30020");
       check(drainFrames(ch1, null).isEmpty(), "disconnected 3001 receives nothing");
       drainFrames(ch3, null);
       drainFrames(ch4Old, null);
@@ -483,6 +485,122 @@ public final class RaidAsyncBroadcastRegression {
       ch3.finishAndReleaseAll();
       ch4Old.finishAndReleaseAll();
       ch4New.finishAndReleaseAll();
+    }
+  }
+
+  private static void testInProgressDisconnectDelayRejoinAndTimeoutBroadcasts(P12WaveStateDao dao) {
+    EmbeddedChannel chLead = new EmbeddedChannel();
+    EmbeddedChannel chB = new EmbeddedChannel();
+    EmbeddedChannel chC = new EmbeddedChannel();
+    Session sLead = boundSession("g-5001", chLead, 5001, 50010L, "G5001");
+    Session sB = boundSession("g-5002", chB, 5002, 50020L, "G5002");
+    Session sC = boundSession("g-5003", chC, 5003, 50030L, "G5003");
+    try {
+      String wk = RaidInstanceService.weekKey(Instant.now());
+      int raid = RaidInstanceService.createRaid(dao, 5001, 50010L, "G5001", "GraceBroadcast", "GRACE_R", 2);
+      RaidInstanceService.handlePacket(
+          dao, 5001, sLead, new Packet(RaidInstanceService.OP_REQ_RAID_LIST, new byte[0]), new LinkedHashMap<>());
+      RaidInstanceService.handlePacket(
+          dao, 5002, sB, new Packet(RaidInstanceService.OP_REQ_RAID_LIST, new byte[0]), new LinkedHashMap<>());
+      RaidInstanceService.handlePacket(
+          dao, 5003, sC, new Packet(RaidInstanceService.OP_REQ_RAID_LIST, new byte[0]), new LinkedHashMap<>());
+      check(RaidInstanceService.joinRaid(dao, raid, 5002, 50020L, "G5002", 2, wk), "5002 joined");
+      check(RaidInstanceService.joinRaid(dao, raid, 5003, 50030L, "G5003", 3, wk), "5003 joined");
+      check(RaidInstanceService.startRaid(dao, raid, 5001, wk), "grace broadcast raid started");
+      drainFrames(chLead, null);
+      drainFrames(chB, null);
+      drainFrames(chC, null);
+
+      // 1) IN_PROGRESS disconnect -> LeaveRaid(IsDelay=true, LogoutTime > 0) + SetRaidInfo
+      RaidInstanceService.onDisconnect(dao, 5002);
+      List<Packet> leadDisc = drainFrames(chLead, null);
+      check(leadDisc.size() == 2
+          && leadDisc.get(0).opcode() == RaidInstanceService.S2C_LEAVE_RAID
+          && leadDisc.get(1).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+          "leader received LeaveRaid + SetRaidInfo on IN_PROGRESS disconnect");
+      Map<String, Object> discFields = P12BinaryWireCodec.decodeS2c(
+          RaidInstanceService.S2C_LEAVE_RAID, leadDisc.get(0).body());
+      check(Long.valueOf(5002L).equals(discFields.get("OidPlayer"))
+          && Boolean.TRUE.equals(discFields.get("IsDelay"))
+          && ((Number) discFields.get("LogoutTime")).longValue() > 0L
+          && Long.valueOf(0L).equals(discFields.get("ChangeLeaderOidAccount")),
+          "IN_PROGRESS disconnect LeaveRaid has IsDelay=true and LogoutTime > 0");
+      drainFrames(chC, null);
+
+      // 2) AutoJoinDelayMember (0x555D) -> teammates receive SetRaidInfo
+      Map<String, Object> rejoinOv = new LinkedHashMap<>();
+      RaidInstanceService.handlePacket(
+          dao, 5002, sB,
+          new Packet(RaidInstanceService.OP_AUTO_JOIN_DELAY, new PacketWriter().u32(raid).toByteArray()),
+          rejoinOv);
+      check(Integer.valueOf(0).equals(rejoinOv.get("Result")), "5002 auto rejoined");
+      List<Packet> leadRejoin = drainFrames(chLead, null);
+      List<Packet> cRejoin = drainFrames(chC, null);
+      check(leadRejoin.size() == 1
+          && leadRejoin.get(0).opcode() == RaidInstanceService.S2C_SET_RAID_INFO
+          && cRejoin.size() == 1
+          && cRejoin.get(0).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+          "teammates received SetRaidInfo on 0x555D rejoin");
+      check(drainFrames(chB, null).isEmpty(), "rejoining 5002 excluded from self-broadcast");
+
+      // 3) Timeout removal by leader -> online members receive LeaveRaid + SetRaidInfo
+      long now = System.currentTimeMillis();
+      RaidInstanceService.onDisconnect(dao, 5003);
+      drainFrames(chLead, null);
+      drainFrames(chB, null);
+      check(RaidInstanceService.markMemberDelayed(dao, raid, 5003, now - 181_000L), "5003 timed out");
+      Map<String, Object> rmOv = new LinkedHashMap<>();
+      RaidInstanceService.handlePacket(
+          dao, 5001, sLead,
+          new Packet(RaidInstanceService.OP_REMOVE_TIMEOUT, new PacketWriter().u64(180_000L).toByteArray()),
+          rmOv);
+      check(Integer.valueOf(0).equals(rmOv.get("Result"))
+          && Integer.valueOf(1).equals(rmOv.get("RemovedCount")), "leader removed timed-out 5003");
+      List<Packet> bRm = drainFrames(chB, null);
+      List<Packet> leadRm = drainFrames(chLead, null);
+      check(bRm.size() == 2
+          && bRm.get(0).opcode() == RaidInstanceService.S2C_LEAVE_RAID
+          && bRm.get(1).opcode() == RaidInstanceService.S2C_SET_RAID_INFO
+          && leadRm.size() == 2
+          && leadRm.get(0).opcode() == RaidInstanceService.S2C_LEAVE_RAID
+          && leadRm.get(1).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+          "online members received LeaveRaid + SetRaidInfo on timeout removal");
+      Map<String, Object> rmLeave = P12BinaryWireCodec.decodeS2c(
+          RaidInstanceService.S2C_LEAVE_RAID, bRm.get(0).body());
+      check(Long.valueOf(5003L).equals(rmLeave.get("OidPlayer"))
+          && Boolean.FALSE.equals(rmLeave.get("IsDelay")),
+          "timeout removal LeaveRaid has IsDelay=false");
+
+      // 4) Leader times out (>180s) -> online member 5002 removes leader and receives leader transfer broadcast
+      RaidInstanceService.onDisconnect(dao, 5001);
+      drainFrames(chB, null);
+      check(RaidInstanceService.markMemberDelayed(dao, raid, 5001, now - 181_000L), "leader 5001 timed out");
+      Map<String, Object> leadRmOv = new LinkedHashMap<>();
+      RaidInstanceService.handlePacket(
+          dao, 5002, sB,
+          new Packet(RaidInstanceService.OP_REMOVE_TIMEOUT, new PacketWriter().u64(180_000L).toByteArray()),
+          leadRmOv);
+      check(Integer.valueOf(0).equals(leadRmOv.get("Result"))
+          && Integer.valueOf(1).equals(leadRmOv.get("RemovedCount")), "5002 removed timed-out leader 5001");
+      List<Packet> bLeadRm = drainFrames(chB, null);
+      check(bLeadRm.size() == 2
+          && bLeadRm.get(0).opcode() == RaidInstanceService.S2C_LEAVE_RAID
+          && bLeadRm.get(1).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+          "5002 received LeaveRaid + SetRaidInfo on leader timeout removal");
+      Map<String, Object> leadLeaveFields = P12BinaryWireCodec.decodeS2c(
+          RaidInstanceService.S2C_LEAVE_RAID, bLeadRm.get(0).body());
+      check(Long.valueOf(5001L).equals(leadLeaveFields.get("OidPlayer"))
+          && Long.valueOf(50020L).equals(leadLeaveFields.get("ChangeLeaderOidAccount")),
+          "leader timeout LeaveRaid announces new leader 50020");
+    } finally {
+      RaidInstanceService.handlePacket(
+          dao, 5002, sB, new Packet(RaidInstanceService.OP_LEAVE_RAID, new byte[0]), new LinkedHashMap<>());
+      RaidInstanceService.onDisconnect(dao, 5001);
+      RaidInstanceService.onDisconnect(dao, 5002);
+      RaidInstanceService.onDisconnect(dao, 5003);
+      chLead.finishAndReleaseAll();
+      chB.finishAndReleaseAll();
+      chC.finishAndReleaseAll();
     }
   }
 
