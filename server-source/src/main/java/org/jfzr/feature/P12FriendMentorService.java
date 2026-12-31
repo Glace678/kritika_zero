@@ -430,7 +430,7 @@ public final class P12FriendMentorService {
     SocialBody.require(
         profile.level() < MentorGraduation.GRADUATION_LEVEL, "apprentice_already_graduated_level");
 
-    long now = Instant.now().getEpochSecond();
+    long now = nowEpochSecond();
     ApplyOutcome outcome =
         applyMentorWithDetails(stateDao, targetRegist, targetMentor, oid, timeType, title, message);
     overrides.put("OidApply", outcome.applyId());
@@ -689,7 +689,7 @@ public final class P12FriendMentorService {
     return raw;
   }
 
-  private static long toAppleMicros(long epochSeconds) {
+  static long toAppleMicros(long epochSeconds) {
     if (epochSeconds <= 0L) {
       return 0L;
     }
