@@ -32,6 +32,7 @@ import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.StartStagePacket;
+import org.jfzr.protocol.StatusBundleCodec;
 import org.jfzr.protocol.TownCombatPowerSync;
 import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.session.Session;
@@ -72,6 +73,7 @@ public final class Loop15CombatPowerAuthorityRegression {
           testSpoofedVillageDpsBlocked(ctx);
           testUnreadyCharacterPreservesExistingPeak(ctx);
           testStaleSessionSnapshotMazeBypassBlockedAndLegitReequipAllowed(ctx);
+          testUnavailableAuthoritativePowerDegradesSafelyInOnlineSyncAndAfterPacket(ctx);
         } finally {
           P12WaveRouter.shutdownBatchEngine(ctx.database());
         }
@@ -226,6 +228,126 @@ public final class Loop15CombatPowerAuthorityRegression {
     } finally {
       channel.finishAndReleaseAll();
     }
+  }
+
+  private static void testUnavailableAuthoritativePowerDegradesSafelyInOnlineSyncAndAfterPacket(
+      GameContext ctx) throws Exception {
+    // 1. 缺失 ClassInfo 职业记录：在线计算返回 empty，afterPacket 与 sendPacket 不抛未捕获异常且不发 0x140C
+    execSql(
+        ctx,
+        "INSERT OR REPLACE INTO account(id, login, password_hash) VALUES(3,'u3','h')",
+        "INSERT OR REPLACE INTO game_character(id, account_id, slot_index, name, class_id, level, gold)"
+            + " VALUES(3,3,0,'MissingClassHero',999,60,500)");
+    CharacterDao.Character missingClassChar = ctx.characters().findById(3L);
+    check(missingClassChar != null, "character 3 with missing ClassInfo must exist");
+
+    EmbeddedChannel missingClassChannel = new EmbeddedChannel();
+    try {
+      Session session = makeSession(3, 3L, STAGE_VILLAGE, missingClassChannel);
+      session.actorStatusValues(Map.of("AttackPower", 1000.0, "AttackSpeed", 1.0));
+      OptionalLong powerOpt =
+          TownCombatPowerSync.computeAuthoritativeCombatPower(ctx, session, missingClassChar);
+      check(
+          powerOpt.isEmpty(),
+          "missing ClassInfo must return OptionalLong.empty() instead of throwing, got " + powerOpt);
+
+      Packet statusPacket =
+          new Packet(
+              StatusBundleCodec.OPCODE,
+              StatusBundleCodec.build(session.playerSerial(), Map.of("AttackPower", 1000.0)));
+      TownCombatPowerSync.afterPacket(ctx, session, statusPacket);
+      check(
+          readOutboundPacket(missingClassChannel) == null,
+          "afterPacket must skip 0x140C when ClassInfo is missing");
+
+      ctx.sendPacket(session, statusPacket);
+      List<Packet> sentPackets = drainOutboundPackets(missingClassChannel);
+      check(
+          sentPackets.size() == 1 && sentPackets.get(0).opcode() == StatusBundleCodec.OPCODE,
+          "GameContext.sendPacket must complete without throwing and without emitting 0x140C, got "
+              + sentPackets.size());
+    } finally {
+      missingClassChannel.finishAndReleaseAll();
+    }
+
+    // 2. 缺失战力配置表键：在线计算返回 empty，afterPacket 与 sendPacket 安全跳过，同时进本门槛仍 fail-closed 拒绝
+    CharacterDao.Character validChar = ctx.characters().findById(2L);
+    check(validChar != null, "character 2 must exist");
+    EmbeddedChannel missingTableChannel = new EmbeddedChannel();
+    try {
+      Session session = makeSession(2, 2L, STAGE_VILLAGE, missingTableChannel);
+      ctx.sessions().claimAccountOwnership(session);
+      session.actorStatusValues(Map.of("AttackPower", 8000.0, "AttackSpeed", 1.2));
+      execSql(ctx, "DELETE FROM stage_combat_power_setting WHERE key='attack_factor'");
+      try {
+        OptionalLong powerOpt =
+            TownCombatPowerSync.computeAuthoritativeCombatPower(ctx, session, validChar);
+        check(
+            powerOpt.isEmpty(),
+            "missing combat power setting must return OptionalLong.empty(), got " + powerOpt);
+
+        Packet statusPacket =
+            new Packet(
+                StatusBundleCodec.OPCODE,
+                StatusBundleCodec.build(session.playerSerial(), Map.of("AttackPower", 8000.0)));
+        TownCombatPowerSync.afterPacket(ctx, session, statusPacket);
+        check(
+            readOutboundPacket(missingTableChannel) == null,
+            "afterPacket must skip 0x140C when combat power setting table is incomplete");
+
+        ctx.sendPacket(session, statusPacket);
+        List<Packet> sentPackets = drainOutboundPackets(missingTableChannel);
+        check(
+            sentPackets.size() == 1 && sentPackets.get(0).opcode() == StatusBundleCodec.OPCODE,
+            "sendPacket must not throw or emit 0x140C when combat power setting is missing");
+
+        var deniedMaze = DungeonEntry.authorize(ctx, session, stageReq(STAGE_MAZE, 2));
+        check(
+            deniedMaze == null,
+            "maze entry gate must remain fail-closed when authoritative combat power is empty");
+      } finally {
+        execSql(
+            ctx,
+            "INSERT OR REPLACE INTO stage_combat_power_setting(key, value) VALUES('attack_factor', 1.0)");
+      }
+    } finally {
+      missingTableChannel.finishAndReleaseAll();
+    }
+
+    // 3. 溢出与超过 (float) Long.MAX_VALUE 的属性：afterPacket 必须安全跳过，禁止饱和下发 Long.MAX_VALUE
+    EmbeddedChannel overflowChannel = new EmbeddedChannel();
+    try {
+      Session session = makeSession(2, 2L, STAGE_VILLAGE, overflowChannel);
+      // 3a. 超过 Float.MAX_VALUE 触发 clamped=true
+      session.actorStatusValues(Map.of("AttackPower", 1.0E38, "AttackSpeed", 100.0));
+      Packet statusPacket =
+          new Packet(
+              StatusBundleCodec.OPCODE,
+              StatusBundleCodec.build(session.playerSerial(), Map.of("AttackPower", 1000.0)));
+      TownCombatPowerSync.afterPacket(ctx, session, statusPacket);
+      check(
+          readOutboundPacket(overflowChannel) == null,
+          "afterPacket must skip 0x140C when authoritative combat power is clamped");
+
+      // 3b. 有限但 >= (float) Long.MAX_VALUE（会触发 float 转 long 饱和为 Long.MAX_VALUE）
+      session.actorStatusValues(
+          Map.of("AttackPower", 1.0E20, "AttackSpeed", 100.0, "CriticalDamageRate", 1.5));
+      TownCombatPowerSync.afterPacket(ctx, session, statusPacket);
+      check(
+          readOutboundPacket(overflowChannel) == null,
+          "afterPacket must skip 0x140C when combat power >= (float) Long.MAX_VALUE");
+    } finally {
+      overflowChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static List<Packet> drainOutboundPackets(EmbeddedChannel channel) {
+    List<Packet> packets = new ArrayList<>();
+    Packet next;
+    while ((next = readOutboundPacket(channel)) != null) {
+      packets.add(next);
+    }
+    return packets;
   }
 
   private static void equipWeapon(GameContext ctx, long characterId) throws Exception {

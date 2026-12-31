@@ -99,6 +99,16 @@ public final class StageCombatPowerCalculator {
               + ")");
     }
     float total = breakdown.totalCombatPower();
+    if (breakdown.clamped()) {
+      throw new IllegalStateException(
+          "Authoritative combat power overflowed and was clamped: "
+              + total
+              + " (classId="
+              + classId
+              + ", level="
+              + characterLevel
+              + ")");
+    }
     if (!Float.isFinite(total) || total < 0.0F) {
       throw new IllegalStateException(
           "Authoritative combat power produced invalid value: "

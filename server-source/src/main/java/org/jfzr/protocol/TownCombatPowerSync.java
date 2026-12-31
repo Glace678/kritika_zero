@@ -40,20 +40,24 @@ public final class TownCombatPowerSync {
         || gameContext.equipment() == null) {
       return OptionalLong.empty();
     }
+    String classCode = null;
     try {
-      String classCode = gameContext.classCodeOf(character.classId());
+      classCode = gameContext.classCodeOf(character.classId());
       EquipmentSnapshot snapshot = gameContext.equipment().snapshot(character.id());
       return computeAuthoritativeCombatPower(
           gameContext.database(),
           gameContext.playerStatuses(),
           clientSession,
+          character.id(),
           classCode,
           character.level(),
           snapshot);
     } catch (RuntimeException failure) {
       log.warn(
-          "[town-combat-power] authoritative calculation unavailable char={}: {}",
+          "[town-combat-power] authoritative calculation unavailable characterId={}, classCode={}, level={}: {}",
           character.id(),
+          classCode,
+          character.level(),
           failure.getMessage());
       return OptionalLong.empty();
     }
@@ -74,7 +78,7 @@ public final class TownCombatPowerSync {
       EquipmentSnapshot snapshot = new EquipmentDao(database, resourceRoot).snapshot(character.id());
       PlayerStatusCalculator calculator = new PlayerStatusCalculator(database, resourceRoot);
       return computeAuthoritativeCombatPower(
-          database, calculator, clientSession, classCode, character.level(), snapshot);
+          database, calculator, clientSession, character.id(), classCode, character.level(), snapshot);
     } catch (RuntimeException failure) {
       log.debug(
           "[town-combat-power] authoritative calculation unavailable char={}: {}",
@@ -88,6 +92,7 @@ public final class TownCombatPowerSync {
       Database database,
       PlayerStatusCalculator calculator,
       Session clientSession,
+      long characterId,
       String classCode,
       int level,
       EquipmentSnapshot snapshot) {
@@ -101,17 +106,36 @@ public final class TownCombatPowerSync {
       clientSession.actorStatusValues(fresh.values());
       clientSession.actorStatusPublishedRevision(fresh.revision());
     }
-    return calculateValidatedPower(database, classCode, level, fresh.values());
+    return calculateValidatedPower(database, characterId, classCode, level, fresh.values());
   }
 
   private static OptionalLong calculateValidatedPower(
-      Database database, String classCode, int level, Map<String, Double> stats) {
-    float amount =
-        new StageCombatPowerCalculator(database).calculateAuthoritative(classCode, level, stats);
-    if (!Float.isFinite(amount) || amount < 0.0F) {
+      Database database, long characterId, String classCode, int level, Map<String, Double> stats) {
+    if (database == null || level < 1 || stats == null) {
       return OptionalLong.empty();
     }
-    return OptionalLong.of((long) amount);
+    try {
+      float amount =
+          new StageCombatPowerCalculator(database).calculateAuthoritative(classCode, level, stats);
+      if (!Float.isFinite(amount) || amount < 0.0F || amount >= (float) Long.MAX_VALUE) {
+        log.warn(
+            "[town-combat-power] authoritative combat power out of long range characterId={}, classCode={}, level={}, amount={}",
+            characterId,
+            classCode,
+            level,
+            amount);
+        return OptionalLong.empty();
+      }
+      return OptionalLong.of((long) amount);
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[town-combat-power] authoritative calculation unavailable characterId={}, classCode={}, level={}: {}",
+          characterId,
+          classCode,
+          level,
+          failure.getMessage());
+      return OptionalLong.empty();
+    }
   }
 
   private static String resolveClassCode(Database database, int classId) {
@@ -162,30 +186,54 @@ public final class TownCombatPowerSync {
   }
 
   public static void afterPacket(GameContext gameContext, Session clientSession, Packet packet) {
-    if (packet.opcode() == 8730
-        && clientSession.characterId() > 0
-        && clientSession.playerSerial() != 0
-        && !clientSession.actorStatusValues().isEmpty()) {
+    if (gameContext == null
+        || clientSession == null
+        || packet == null
+        || packet.opcode() != 8730
+        || clientSession.characterId() <= 0
+        || clientSession.playerSerial() == 0
+        || clientSession.actorStatusValues().isEmpty()) {
+      return;
+    }
+    String classCode = null;
+    int level = 0;
+    try {
       StatusBundleCodec.Bundle bundle = StatusBundleCodec.parse(packet.body());
-      if (bundle.serial() == clientSession.playerSerial()) {
-        CharacterDao.Character character =
-            gameContext.characters().findById((long) clientSession.characterId());
-        if (character != null) {
-          OptionalLong power =
-              calculateValidatedPower(
-                  gameContext.database(),
-                  gameContext.classCodeOf(character.classId()),
-                  character.level(),
-                  clientSession.actorStatusValues());
-          if (power.isPresent()) {
-            gameContext.sendRaw(
-                clientSession,
-                new Packet(5132, new PacketWriter().u64(power.getAsLong()).toByteArray()));
-          } else {
-            throw new IllegalStateException("Invalid native combat power");
-          }
-        }
+      if (bundle.serial() != clientSession.playerSerial()) {
+        return;
       }
+      CharacterDao.Character character =
+          gameContext.characters().findById((long) clientSession.characterId());
+      if (character == null) {
+        return;
+      }
+      classCode = gameContext.classCodeOf(character.classId());
+      level = character.level();
+      OptionalLong power =
+          calculateValidatedPower(
+              gameContext.database(),
+              character.id(),
+              classCode,
+              level,
+              clientSession.actorStatusValues());
+      if (power.isEmpty()) {
+        log.warn(
+            "[town-combat-power] skip 0x140C sync due to unavailable authoritative power characterId={}, classCode={}, level={}",
+            character.id(),
+            classCode,
+            level);
+        return;
+      }
+      gameContext.sendRaw(
+          clientSession,
+          new Packet(5132, new PacketWriter().u64(power.getAsLong()).toByteArray()));
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[town-combat-power] skip 0x140C sync due to runtime failure characterId={}, classCode={}, level={}: {}",
+          clientSession.characterId(),
+          classCode,
+          level,
+          failure.getMessage());
     }
   }
 
