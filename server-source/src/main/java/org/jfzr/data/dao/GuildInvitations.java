@@ -8,7 +8,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.List;
 import java.util.Objects;
 
 final class GuildInvitations {
@@ -32,8 +31,9 @@ final class GuildInvitations {
             return new GuildDao.Change(3, null, 0L, false);
           }
 
-          if (!List.of("MASTER", "MANAGER")
-              .contains(GuildMembership.grade(connection, inviteId, currentGuild.oid()))) {
+          String inviterGrade = GuildMembership.grade(connection, inviteId, currentGuild.oid());
+          if (!GuildGovernance.hasAuthority(
+              connection, currentGuild.oid(), inviterGrade, GuildDao.AUTH_KEY_RECRUIT, true)) {
             return new GuildDao.Change(5, currentGuild, 0L, false);
           }
           long identifier = 0L;
@@ -111,8 +111,9 @@ final class GuildInvitations {
           if (inviterId == 0L) {
             return new GuildDao.Change(5, currentGuild, acceptInviteId, false);
           }
-          if (!List.of("MASTER", "MANAGER")
-              .contains(GuildMembership.grade(connection, inviterId, currentGuild.oid()))) {
+          String inviterGrade = GuildMembership.grade(connection, inviterId, currentGuild.oid());
+          if (!GuildGovernance.hasAuthority(
+              connection, currentGuild.oid(), inviterGrade, GuildDao.AUTH_KEY_RECRUIT, true)) {
             deleteInvitation(connection, currentGuild.oid(), acceptInviteId);
             return new GuildDao.Change(5, currentGuild, acceptInviteId, false);
           }
