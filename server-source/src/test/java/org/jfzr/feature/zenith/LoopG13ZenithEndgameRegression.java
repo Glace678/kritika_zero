@@ -363,6 +363,55 @@ public final class LoopG13ZenithEndgameRegression {
     check(badParams && svc.remainingAttempts(null, 101L, "Boss_Test", "2026-12-28") == 3,
         "Invalid challengerCount/HP must not consume daily attempt and db==null falls back");
 
+    // Multiplayer scaled HP overflow must be rejected without consuming daily attempts
+    checkThrowsIae(
+        () -> svc.startTrackedEncounter(
+            "sess-overflow-4p", "Boss_Test", 101L, 4, Double.MAX_VALUE / 2.0, "2026-12-28"),
+        "4-player scaled HP overflow via startTrackedEncounter must throw IllegalArgumentException");
+    checkThrowsIae(
+        () -> svc.startEncounter(
+            "sess-overflow-4p-raw", "Boss_Test", 101L, 4, Double.MAX_VALUE / 2.0),
+        "4-player scaled HP overflow via startEncounter must throw IllegalArgumentException");
+    checkThrowsIae(
+        () -> svc.startTrackedEncounter(
+            "sess-overflow-2p", "Boss_Test", 101L, 2, Double.MAX_VALUE / 1.5, "2026-12-28"),
+        "2-player scaled HP overflow via startTrackedEncounter must throw IllegalArgumentException");
+    checkThrowsIae(
+        () -> svc.startEncounter(
+            "sess-overflow-2p-raw", "Boss_Test", 101L, 2, Double.MAX_VALUE / 1.5),
+        "2-player scaled HP overflow via startEncounter must throw IllegalArgumentException");
+    checkThrowsIae(
+        () -> svc.startTrackedEncounter(
+            "sess-overflow-3p", "Boss_Test", 101L, 3, Double.MAX_VALUE / 2.0, "2026-12-28"),
+        "3-player scaled HP overflow via startTrackedEncounter must throw IllegalArgumentException");
+    check(svc.remainingAttempts(101L, "Boss_Test", "2026-12-28") == 3,
+        "Scaled HP overflow must not consume daily attempts");
+
+    // Non-overflowing large HP (1-player 1.0x and 4-player finite) and tiny positive HP still work
+    var largeSolo = svc.startTrackedEncounter(
+        "sess-large-solo", "Boss_Test", 102L, 1, Double.MAX_VALUE / 2.0, "2026-12-28");
+    check(Double.isFinite(largeSolo.maxHp()) && Double.isFinite(largeSolo.superArmor())
+        && largeSolo.maxHp() == Double.MAX_VALUE / 2.0,
+        "Solo 1.0x large finite HP must start with finite maxHp and superArmor");
+    var largeSoloP2 = svc.applyDamage(largeSolo, largeSolo.maxHp() * 0.35, 0.0);
+    check(largeSoloP2.phase() == BossAvatarEncounterService.BossPhase.PHASE_2_PRESSURE
+        && largeSoloP2.active(),
+        "Solo large finite HP must take damage and transition to PHASE_2_PRESSURE");
+
+    var largeParty = svc.startEncounter("sess-large-4p-ok", "Boss_Test", 102L, 4, 1.0e300);
+    check(Double.isFinite(largeParty.maxHp()) && Double.isFinite(largeParty.superArmor())
+        && largeParty.maxHp() > 1.0e300,
+        "4-player non-overflowing large HP must start normally");
+    var largePartyP3 = svc.applyDamage(largeParty, largeParty.maxHp() * 0.65, 0.0);
+    check(largePartyP3.phase() == BossAvatarEncounterService.BossPhase.PHASE_3_ENRAGED
+        && largePartyP3.active(),
+        "4-player non-overflowing large HP must transition to PHASE_3_ENRAGED");
+
+    var tinySolo = svc.startEncounter("sess-tiny-solo", "Boss_Test", 102L, 1, Double.MIN_VALUE);
+    check(tinySolo.maxHp() == Double.MIN_VALUE && tinySolo.superArmor() == 0.0
+        && Double.isFinite(tinySolo.superArmor()),
+        "Tiny positive HP with superArmor underflow to 0.0 must remain valid");
+
     // Multi-phase HP thresholds & mechanic state machine
     var s = svc.startTrackedEncounter("sess-a", "Boss_Test", 101L, 1, 1000.0, "2026-12-28");
     check(s.phase() == BossAvatarEncounterService.BossPhase.PHASE_1_NORMAL
