@@ -847,31 +847,31 @@ public final class FairPlayReportBridge {
 
   /**
    * Identity-free aggregate telemetry review over currently active sampled session streams via
-   * {@link FairPlayEnforcementEngine#reviewTelemetry(List)}.
+   * immutable {@link SequentialMonitor.Trace} snapshots captured under each session's lock.
    */
   public static ReviewFamily.Report reviewActiveTelemetry() {
     long nowMs = System.currentTimeMillis();
     Set<SequentialMonitor> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-    List<SequentialMonitor> reviewed = new ArrayList<>();
-    List<SequentialMonitor> normal = new ArrayList<>();
-    collectActiveMonitors(seen, reviewed, normal);
-    collectRetainedMonitors(nowMs, seen, reviewed, normal);
-    collectArchivedMonitors(nowMs, seen, reviewed);
+    List<List<SequentialMonitor.Trace>> reviewed = new ArrayList<>();
+    List<List<SequentialMonitor.Trace>> normal = new ArrayList<>();
+    collectActiveMonitorSnapshots(seen, reviewed, normal);
+    collectRetainedMonitorSnapshots(nowMs, seen, reviewed, normal);
+    collectArchivedMonitorSnapshots(nowMs, seen, reviewed);
     int total = Math.min(SequentialMonitor.MAX_PLAYERS, reviewed.size() + normal.size());
     if (total == 0) {
       return new ReviewFamily.Report(0, 0, 0, 0, 0, 0);
     }
-    List<SequentialMonitor> monitors = new ArrayList<>(total);
+    List<List<SequentialMonitor.Trace>> snapshots = new ArrayList<>(total);
     int reviewedCount = Math.min(reviewed.size(), SequentialMonitor.MAX_PLAYERS);
     for (int i = 0; i < reviewedCount; i++) {
-      monitors.add(reviewed.get(i));
+      snapshots.add(reviewed.get(i));
     }
-    int remaining = SequentialMonitor.MAX_PLAYERS - monitors.size();
+    int remaining = SequentialMonitor.MAX_PLAYERS - snapshots.size();
     int normalCount = Math.min(normal.size(), remaining);
     for (int i = 0; i < normalCount; i++) {
-      monitors.add(normal.get(i));
+      snapshots.add(normal.get(i));
     }
-    return FairPlayEnforcementEngine.reviewTelemetry(monitors);
+    return ReviewFamily.inspectSnapshots(snapshots);
   }
 
   private static MonitorCandidate snapshotMonitorCandidate(SessionState state) {
@@ -1105,10 +1105,12 @@ public final class FairPlayReportBridge {
 
   private static Signal samplePositionTelemetry(
       Session session, SessionState state, Vec pos, long serverMs) {
+    long nowMs = Math.max(1L, serverMs);
+    long nowNanos = nowMs * 1_000_000L;
+    long eventNanos = nowNanos;
+    long receiptNanos = nowNanos;
     try {
       Vec scaledPos = pos.scale(TELEMETRY_POSITION_SCALE);
-      long nowMs = Math.max(1L, serverMs);
-      long nowNanos = nowMs * 1_000_000L;
       if (state.telemetry == null) {
         ObservationStream retained = takeAccountTelemetry(session, nowMs);
         if (retained != null) {
@@ -1123,13 +1125,13 @@ public final class FairPlayReportBridge {
         }
         archiveReviewedMonitor(state.telemetry.monitor(), nowMs);
         startNewTelemetryEpoch(state, scaledPos, nowNanos);
-      } else if (state.telemetryLastEventNanos > 0
-          && (nowNanos - state.telemetryLastEventNanos) > 1_900_000_000L) {
+      } else if (state.telemetryLastEventNanos <= 0L
+          || (nowNanos - state.telemetryLastEventNanos) > 1_900_000_000L) {
         resyncTelemetryState(state, scaledPos, nowNanos);
         return Signal.OK;
       }
-      long eventNanos = Math.max(state.telemetryLastEventNanos + 16_666_667L, nowNanos);
-      long receiptNanos = Math.max(state.telemetryLastReceiptNanos, eventNanos);
+      eventNanos = Math.max(state.telemetryLastEventNanos + 16_666_667L, nowNanos);
+      receiptNanos = Math.max(state.telemetryLastReceiptNanos, eventNanos);
       long seq = ++state.telemetrySeq;
       MotionFilter.Frame frame =
           new MotionFilter.Frame(seq, eventNanos, receiptNanos, 20.0, scaledPos, Vec.ZERO);
@@ -1138,9 +1140,24 @@ public final class FairPlayReportBridge {
       state.telemetryLastReceiptNanos = receiptNanos;
       return Signal.OK;
     } catch (ArithmeticException ex) {
+      state.telemetryLastEventNanos = Math.max(state.telemetryLastEventNanos, eventNanos);
+      state.telemetryLastReceiptNanos = Math.max(state.telemetryLastReceiptNanos, receiptNanos);
       return recordTelemetryArithmeticAnomaly(state, ex);
-    } catch (Exception ex) {
-      log.debug("[fairplay] position telemetry sampling skipped: {}", ex.getMessage());
+    } catch (IllegalArgumentException ex) {
+      state.telemetryAnomalyCount++;
+      state.telemetryLastEventNanos = Math.max(state.telemetryLastEventNanos, eventNanos);
+      state.telemetryLastReceiptNanos = Math.max(state.telemetryLastReceiptNanos, receiptNanos);
+      log.warn(
+          "[fairplay] position telemetry anomaly (count={}): {}",
+          state.telemetryAnomalyCount,
+          ex.getMessage());
+      return Signal.OK;
+    } catch (RuntimeException ex) {
+      state.telemetryAnomalyCount++;
+      log.warn(
+          "[fairplay] position telemetry sampling error (count={}): {}",
+          state.telemetryAnomalyCount,
+          ex.getMessage());
       return Signal.OK;
     }
   }
@@ -1150,6 +1167,10 @@ public final class FairPlayReportBridge {
     state.telemetry =
         new ObservationStream(
             defaultCalibration(), TELEMETRY_DYNAMICS, pos, Vec.ZERO, epochNanos);
+    resetTelemetryCursor(state, epochNanos);
+  }
+
+  private static void resetTelemetryCursor(SessionState state, long epochNanos) {
     state.telemetrySeq = 0L;
     state.telemetryLastEventNanos = epochNanos;
     state.telemetryLastReceiptNanos = epochNanos;
@@ -1157,10 +1178,8 @@ public final class FairPlayReportBridge {
 
   private static void resyncTelemetryState(SessionState state, Vec pos, long nowNanos) {
     long epochNanos = Math.max(0L, nowNanos - 16_666_667L);
-    state.telemetry.resyncFilter(pos, Vec.ZERO, epochNanos);
-    state.telemetrySeq = 0L;
-    state.telemetryLastEventNanos = epochNanos;
-    state.telemetryLastReceiptNanos = epochNanos;
+    state.telemetry.resetMotionEpoch(pos, Vec.ZERO, epochNanos);
+    resetTelemetryCursor(state, epochNanos);
   }
 
   private static String telemetryAccountKey(Session session) {
@@ -1238,10 +1257,10 @@ public final class FairPlayReportBridge {
     }
   }
 
-  private static void collectActiveMonitors(
+  private static void collectActiveMonitorSnapshots(
       Set<SequentialMonitor> seen,
-      List<SequentialMonitor> reviewed,
-      List<SequentialMonitor> normal) {
+      List<List<SequentialMonitor.Trace>> reviewed,
+      List<List<SequentialMonitor.Trace>> normal) {
     for (SessionState state : STATES.values()) {
       synchronized (state) {
         if (state.telemetry == null) {
@@ -1249,36 +1268,38 @@ public final class FairPlayReportBridge {
         }
         SequentialMonitor monitor = state.telemetry.monitor();
         if (monitor.observations() > 0 && seen.add(monitor)) {
-          (monitor.review() ? reviewed : normal).add(monitor);
+          (monitor.review() ? reviewed : normal).add(monitor.traces());
         }
       }
     }
   }
 
-  private static void collectRetainedMonitors(
+  private static void collectRetainedMonitorSnapshots(
       long nowMs,
       Set<SequentialMonitor> seen,
-      List<SequentialMonitor> reviewed,
-      List<SequentialMonitor> normal) {
+      List<List<SequentialMonitor.Trace>> reviewed,
+      List<List<SequentialMonitor.Trace>> normal) {
     synchronized (ACCOUNT_TELEMETRY) {
       evictAccountTelemetryLocked(nowMs, false);
       for (RetainedStream retained : ACCOUNT_TELEMETRY.values()) {
         SequentialMonitor monitor = retained.stream.monitor();
         if (monitor.observations() > 0 && seen.add(monitor)) {
-          (monitor.review() ? reviewed : normal).add(monitor);
+          (monitor.review() ? reviewed : normal).add(monitor.traces());
         }
       }
     }
   }
 
-  private static void collectArchivedMonitors(
-      long nowMs, Set<SequentialMonitor> seen, List<SequentialMonitor> reviewed) {
+  private static void collectArchivedMonitorSnapshots(
+      long nowMs,
+      Set<SequentialMonitor> seen,
+      List<List<SequentialMonitor.Trace>> reviewed) {
     synchronized (ARCHIVED_REVIEW_MONITORS) {
       evictArchivedMonitorsLocked(nowMs, false);
       for (ArchivedMonitor archived : ARCHIVED_REVIEW_MONITORS.values()) {
         SequentialMonitor monitor = archived.monitor;
         if (monitor.observations() > 0 && seen.add(monitor)) {
-          reviewed.add(monitor);
+          reviewed.add(monitor.traces());
         }
       }
     }
@@ -1320,14 +1341,35 @@ public final class FairPlayReportBridge {
         SplitCalibration.Trainer trainer = new SplitCalibration.Trainer("default");
         for (int i = 0; i < SplitCalibration.SIZE; i++) {
           double u = (i + 1.0) / (SplitCalibration.SIZE + 1.0);
-          double motion = i < SplitCalibration.TAIL_RANK ? 0.0 : u * 25.0;
-          double interval = i < SplitCalibration.TAIL_RANK ? 0.004 : 0.016 + u * 2.0;
-          trainer.add(new SplitCalibration.Reading(motion, interval, u * 5000.0, u * 1000.0));
+          trainer.add(
+              new SplitCalibration.Reading(
+                  calibratedMotion(i), calibratedInterval(i), u * 5000.0, u * 1000.0));
         }
         defaultTelemetryCalibration = trainer.freeze();
       }
       return defaultTelemetryCalibration;
     }
+  }
+
+  private static double calibratedMotion(int index) {
+    int lowIndex = SplitCalibration.TAIL_RANK - 1;
+    int highIndex = SplitCalibration.SIZE - SplitCalibration.TAIL_RANK;
+    if (index <= lowIndex) {
+      return 0.0;
+    }
+    return ((index - lowIndex) / (double) (highIndex - lowIndex)) * 10.0;
+  }
+
+  private static double calibratedInterval(int index) {
+    int lowIndex = SplitCalibration.TAIL_RANK - 1;
+    int highIndex = SplitCalibration.SIZE - SplitCalibration.TAIL_RANK;
+    if (index < lowIndex) {
+      return 0.001 + (index / (double) lowIndex) * 0.015;
+    }
+    if (index <= highIndex) {
+      return 0.016 + ((index - lowIndex) / (double) (highIndex - lowIndex)) * (2.0 - 0.016);
+    }
+    return 2.0 + ((index - highIndex) / (double) (SplitCalibration.SIZE - 1 - highIndex)) * 0.5;
   }
 
   private static String accountOf(Session session) {

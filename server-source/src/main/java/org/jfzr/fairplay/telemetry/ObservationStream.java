@@ -31,6 +31,7 @@ public final class ObservationStream {
   private MotionFilter filter;
   private final SequentialMonitor monitor;
   private final String profession;
+  private long lastEventNanos;
   private long droppedFrames;
 
   public ObservationStream(
@@ -39,10 +40,16 @@ public final class ObservationStream {
       Vec origin,
       Vec velocity,
       long epochNanos) {
+    this.dynamics = dynamics;
     profession = calibration.profession();
     monitor = new SequentialMonitor(calibration);
     filter = new MotionFilter(dynamics, origin, velocity, epochNanos);
-    this.dynamics = dynamics;
+    lastEventNanos = epochNanos;
+  }
+
+  public void resetMotionEpoch(Vec origin, Vec velocity, long epochNanos) {
+    filter = new MotionFilter(dynamics, origin, velocity, epochNanos);
+    lastEventNanos = epochNanos;
   }
 
   public Optional<Innovation> add(Frame frame, Window sample) {
@@ -54,6 +61,7 @@ public final class ObservationStream {
     }
     Optional<Innovation> update = filter.observe(frame);
     if (update.isPresent()) {
+      lastEventNanos = frame.eventNanos();
       double distance = update.get().squaredDistance();
       monitor.add(
           profession, new Reading(distance, sample.interval, sample.damageRate, sample.goldRate));
@@ -72,6 +80,7 @@ public final class ObservationStream {
     }
     Optional<Innovation> update = filter.observe(frame);
     if (update.isPresent()) {
+      lastEventNanos = frame.eventNanos();
       monitor.addMotionOnly(profession, update.get().squaredDistance(), interval);
     } else {
       droppedFrames++;
@@ -88,7 +97,26 @@ public final class ObservationStream {
     }
     Optional<Innovation> update = filter.observe(frame);
     if (update.isPresent()) {
+      lastEventNanos = frame.eventNanos();
       monitor.addMotionOnly(profession, update.get().squaredDistance());
+    } else {
+      droppedFrames++;
+    }
+    return update;
+  }
+
+  public Optional<Innovation> addMotion(Frame frame) {
+    if (monitor.observations() == SequentialMonitor.HORIZON) {
+      throw new IllegalStateException("Exhausted error budget");
+    }
+    if (frame == null) {
+      throw new IllegalArgumentException("Missing motion frame");
+    }
+    Optional<Innovation> update = filter.observe(frame);
+    if (update.isPresent()) {
+      double interval = (frame.eventNanos() - lastEventNanos) * 1e-9;
+      lastEventNanos = frame.eventNanos();
+      monitor.addMotionOnly(profession, update.get().squaredDistance(), interval);
     } else {
       droppedFrames++;
     }
@@ -97,6 +125,7 @@ public final class ObservationStream {
 
   public void resyncFilter(Vec origin, Vec velocity, long epochNanos) {
     filter = new MotionFilter(dynamics, origin, velocity, epochNanos);
+    lastEventNanos = epochNanos;
   }
 
   public long droppedFrames() {
