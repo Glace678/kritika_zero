@@ -698,6 +698,7 @@ public final class PhaseCCombatAiRegression {
     verifyBuffTickSchedulerHardening();
     verifyBuffTickSchedulerFloorGuards();
     verifyBuffSchedulerStopSyncAndPermanentBuff();
+    verifyBuffHostileProtectionFloorCapAndExpiredReplacement();
   }
 
   private static void verifyBuffTickSchedulerFloorGuards() {
@@ -1021,12 +1022,17 @@ public final class PhaseCCombatAiRegression {
           "LockFree_Dot", "DOT", 1, 2, 1000L, 200L, 10.0, 0.0, Map.of(), true, false);
       BuffTickScheduler.BuffSnapshot applied = buffs.applyBuff(620, 1, dot, 0L);
       buffs.tickOnce(250L);
-      buffs.detachBySerial(620, applied.buffSerial(), 300L);
+      buffs.forceDetachBySerial(620, applied.buffSerial(), 300L);
       buffs.applyBuff(620, 1, dot, 310L);
-      buffs.detachById(620, "LockFree_Dot", 1, 320L);
+      buffs.forceDetachById(620, "LockFree_Dot", 1, 320L);
       buffs.applyBuff(620, 1, dot, 330L);
-      buffs.detachAll(620, true, 340L);
-      check(emitterCount.get() >= 6 && listenerCount.get() >= 1
+      buffs.forceDetachAll(620, true, 340L);
+      BuffTickScheduler.BuffSpec selfBuff = new BuffTickScheduler.BuffSpec(
+          "LockFree_Self", "STAT", 1, 1, 1000L, 0L, 0.0, 0.0, Map.of(), true, false);
+      BuffTickScheduler.BuffSnapshot selfApplied = buffs.applyBuff(620, 620, selfBuff, 350L);
+      check(buffs.detachBySerial(620, selfApplied.buffSerial(), 360L),
+          "self-cast non-hostile buff detaches lock-free");
+      check(emitterCount.get() >= 8 && listenerCount.get() >= 1
           && emitterLockFree.get() && listenerLockFree.get(),
           "packetEmitter and hpDeltaListener execute without holding BuffTickScheduler lock");
 
@@ -1035,6 +1041,108 @@ public final class PhaseCCombatAiRegression {
       List<BuffTickScheduler.FloorEffect> permFloors = buffs.activeFloors(100L);
       check(permFloors.isEmpty(),
           "Long.MAX_VALUE floor endTimeMs is strictly rejected");
+    }
+  }
+
+  private static void verifyBuffHostileProtectionFloorCapAndExpiredReplacement() {
+    List<Packet> emitted = new ArrayList<>();
+    try (BuffTickScheduler buffs = new BuffTickScheduler(50L, emitted::add, null)) {
+      // 1. Hostile DoT applied by monster (9001) to player (1001) cannot be removed by client detach*
+      buffs.setActorHp(1001, 1000.0, 1000.0);
+      BuffTickScheduler.BuffSpec bossBleed = new BuffTickScheduler.BuffSpec(
+          "Boss_Bleed", "DEBUFF", 1, 3, 10_000L, 1_000L, 50.0, 0.0, Map.of(), true, false);
+      BuffTickScheduler.BuffSpec selfHaste = new BuffTickScheduler.BuffSpec(
+          "Player_Haste", "BUFF", 1, 1, 10_000L, 0L, 0.0, 0.0, Map.of("Speed", 10.0), true, false);
+      BuffTickScheduler.BuffSnapshot bleedSnap = buffs.applyBuff(1001, 9001, bossBleed, 0L);
+      buffs.applyBuff(1001, 1001, selfHaste, 0L);
+
+      check(buffs.detachById(1001, "Boss_Bleed", 1, 100L) == 0,
+          "detachById must not remove hostile monster DoT");
+      check(!buffs.detachBySerial(1001, bleedSnap.buffSerial(), 100L),
+          "detachBySerial must not remove hostile monster DoT");
+      check(buffs.detachByCategory(1001, "DEBUFF", 100L) == 0,
+          "detachByCategory must not remove hostile monster DoT");
+      check(buffs.detachAll(1001, true, 100L) == 1,
+          "detachAll(includeGlobal=true) removes self buff only and preserves hostile DoT");
+      List<BuffTickScheduler.BuffSnapshot> remaining = buffs.activeBuffs(1001, 100L);
+      check(remaining.size() == 1 && "Boss_Bleed".equals(remaining.get(0).buffId()),
+          "hostile DoT remains active after all restricted detach attempts");
+
+      buffs.tickOnce(1_000L);
+      check(buffs.actorHp(1001) == 950.0, "hostile DoT continues ticking damage after blocked detach");
+      check(buffs.forceDetachBySerial(1001, bleedSnap.buffSerial(), 1_100L),
+          "server-authoritative forceDetachBySerial removes hostile DoT");
+      check(buffs.activeBuffs(1001, 1_100L).isEmpty(), "hostile DoT cleared by forceDetachBySerial");
+
+      buffs.applyBuff(1001, 9001, bossBleed, 1_200L);
+      check(buffs.forceDetachById(1001, "Boss_Bleed", 1, 1_250L) == 1,
+          "server-authoritative forceDetachById removes hostile DoT");
+      buffs.applyBuff(1001, 9001, bossBleed, 1_300L);
+      check(buffs.forceDetachAll(1001, true, 1_350L) == 1,
+          "server-authoritative forceDetachAll removes hostile DoT");
+
+      // 2. Same-key floor overwrite at +490s clamps to createdAtMs + 600_000L absolute cap
+      long t0 = 10_000L;
+      buffs.tickOnce(t0);
+      check(buffs.tryAddFloor(new BuffTickScheduler.FloorEffect(
+          1001, 42, "Floor_AoE", 1f, 2f, 3f, 0f, 0f, 1f, t0 + 500_000L, true)),
+          "initial floor (1001, 42) accepted");
+      long t490 = t0 + 490_000L;
+      buffs.tickOnce(t490);
+      check(buffs.tryAddFloor(new BuffTickScheduler.FloorEffect(
+          1001, 42, "Floor_AoE", 4f, 5f, 6f, 0f, 0f, 1f, t490 + 500_000L, true)),
+          "overwrite floor (1001, 42) accepted with absolute lifetime clamp");
+      BuffTickScheduler.FloorEffect clampedFloor = buffs.activeFloors(t490).stream()
+          .filter(f -> f.ownerSerial() == 1001 && f.floorSerial() == 42)
+          .findFirst().orElseThrow();
+      check(clampedFloor.endTimeMs() - t0 <= BuffTickScheduler.MAX_FLOOR_DURATION_MS
+          && clampedFloor.endTimeMs() == t0 + BuffTickScheduler.MAX_FLOOR_DURATION_MS,
+          "overwritten floor total lifespan strictly <= 600_000ms (got "
+              + (clampedFloor.endTimeMs() - t0) + ")");
+      check(clampedFloor.posX() == 4f, "clamped floor overwrite still updates coordinates");
+      check(!buffs.tryAddFloor(new BuffTickScheduler.FloorEffect(
+          1001, 42, "Floor_AoE", 9f, 9f, 9f, 0f, 0f, 1f, t490 - 1L, true)),
+          "already-expired floor overwrite rejected");
+
+      long t600 = t0 + BuffTickScheduler.MAX_FLOOR_DURATION_MS;
+      buffs.activeBuffs(1001, t600);
+      check(!buffs.tryAddFloor(new BuffTickScheduler.FloorEffect(
+          1001, 42, "Floor_AoE", 4f, 5f, 6f, 0f, 0f, 1f, t600 + 500_000L, true)),
+          "overwrite after 600s absolute cap rejected");
+      check(buffs.activeFloors(t600).isEmpty(), "clamped floor expires at createdAtMs + 600_000ms");
+
+      // 3. Overwriting an expired buff in applyBuff emits old removal + new add in 0x7E42
+      emitted.clear();
+      BuffTickScheduler.BuffSpec shortBuff = new BuffTickScheduler.BuffSpec(
+          "Short_Atk", "BUFF", 1, 2, 500L, 0L, 0.0, 0.0, Map.of("Atk", 20.0), false, false);
+      BuffTickScheduler.BuffSnapshot oldSnap = buffs.applyBuff(1002, 1002, shortBuff, t600 + 1_000L);
+      emitted.clear();
+      BuffTickScheduler.BuffSnapshot newSnap = buffs.applyBuff(1002, 1002, shortBuff, t600 + 2_000L);
+      check(newSnap.buffSerial() != oldSnap.buffSerial(), "expired replacement gets new buffSerial");
+      check(emitted.size() == 1, "expired replacement emits single 0x7E42 packet");
+      P12ConditionalS2cCodec.ChangeBuffDurationData wire =
+          P12ConditionalS2cCodec.decodeChangeBuffDuration(emitted.get(0).body());
+      check(wire.actorSerial() == 1002 && wire.entries().size() == 2,
+          "expired replacement packet carries old removal and new add entries");
+      check(wire.entries().get(0).buffSerial() == oldSnap.buffSerial()
+          && wire.entries().get(0).stacks() == 0 && wire.entries().get(0).remainingSec() == 0.0F,
+          "first entry removes expired old buffSerial");
+      check(wire.entries().get(1).buffSerial() == newSnap.buffSerial()
+          && wire.entries().get(1).stacks() == 1 && wire.entries().get(1).remainingSec() > 0.0F,
+          "second entry adds new buffSerial");
+
+      // 4. BuffSpec caps maxStacks and prevents non-global durationMs=0L from mapping to Long.MAX_VALUE
+      BuffTickScheduler.BuffSpec zeroDurNonGlobal = new BuffTickScheduler.BuffSpec(
+          "ZeroDur_Normal", "BUFF", 1, 500, 0L, 0L, 0.0, 0.0, Map.of(), false, false);
+      check(zeroDurNonGlobal.maxStacks() == BuffTickScheduler.MAX_BUFF_STACKS,
+          "BuffSpec caps maxStacks to MAX_BUFF_STACKS");
+      check(zeroDurNonGlobal.durationMs() > 0L
+          && zeroDurNonGlobal.durationMs() <= BuffTickScheduler.MAX_BUFF_DURATION_MS,
+          "non-global durationMs=0L is bounded to safe finite duration");
+      BuffTickScheduler.BuffSnapshot zeroSnap =
+          buffs.applyBuff(1003, 1003, zeroDurNonGlobal, t600 + 3_000L);
+      check(zeroSnap.endTimeMs() < Long.MAX_VALUE,
+          "non-global durationMs=0L does not map to Long.MAX_VALUE");
     }
   }
 
