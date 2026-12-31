@@ -49,6 +49,7 @@ public final class L008ContributionAndPendingLootTest {
       testCase2PureHealerAndMechanicNotMisclassified(dao);
       testCase3FullInventoryFallbackAndConcurrentIdempotentClaim(dao);
       testCase4UpdateMemberInfoPowerSanitizer(db, dao);
+      testEmptyDbReadOnlyAndPendingLootExpiry(dir, dao);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
@@ -63,12 +64,12 @@ public final class L008ContributionAndPendingLootTest {
     int oneDmgLeecher = 1002;
     int zeroDmgAfk = 1003;
 
-    int raid = RaidInstanceService.createRaid(dao, mainDps, 1001L, "MainDPS", "Probe8", "RgRd01", 1);
+    int raid = RaidInstanceService.createRaid(dao, mainDps, 1001L, "MainDPS", "Probe8", "RgRd01", 2);
     check(raid > 0, "case1 raid created");
     check(RaidInstanceService.joinRaid(dao, raid, oneDmgLeecher, 1002L, "Leech1", 2, wk), "leech joined");
     check(RaidInstanceService.joinRaid(dao, raid, zeroDmgAfk, 1003L, "Afk0", 3, wk), "afk joined");
     check(RaidInstanceService.startRaid(dao, raid, mainDps, wk), "case1 raid started");
-    check(RaidInstanceService.advancePhase(dao, raid, 100) == 1, "case1 phase completed");
+    check(RaidInstanceService.advancePhase(dao, raid, 100) == 2, "case1 phase completed");
 
     check(L008RaidContributionLedger.recordDamage(dao, raid, mainDps, 10_000_000L), "main damage");
     check(L008RaidContributionLedger.recordDamage(dao, raid, oneDmgLeecher, 1L), "1dmg leecher");
@@ -116,12 +117,12 @@ public final class L008ContributionAndPendingLootTest {
     int mechanic = 2003;
     int leecher = 2004;
 
-    int raid = RaidInstanceService.createRaid(dao, dps, 2001L, "Carry", "SupportTest", "RgRd02", 1);
+    int raid = RaidInstanceService.createRaid(dao, dps, 2001L, "Carry", "SupportTest", "RgRd02", 2);
     check(RaidInstanceService.joinRaid(dao, raid, healer, 2002L, "Healer", 2, wk), "healer joined");
     check(RaidInstanceService.joinRaid(dao, raid, mechanic, 2003L, "Mech", 3, wk), "mech joined");
     check(RaidInstanceService.joinRaid(dao, raid, leecher, 2004L, "Leech", 4, wk), "leech joined");
     check(RaidInstanceService.startRaid(dao, raid, dps, wk), "case2 raid started");
-    check(RaidInstanceService.advancePhase(dao, raid, 100) == 1, "case2 phase done");
+    check(RaidInstanceService.advancePhase(dao, raid, 100) == 2, "case2 phase done");
 
     check(L008RaidContributionLedger.recordDamage(dao, raid, dps, 5_000_000L), "dps dmg");
     check(L008RaidContributionLedger.recordEffectiveHeal(dao, raid, dps, 10_000L), "dps self-heal");
@@ -159,12 +160,12 @@ public final class L008ContributionAndPendingLootTest {
     fillInventoryCompletely(dao, memberFullBag, 32);
 
     int raid =
-        RaidInstanceService.createRaid(dao, memberNormal, 3001L, "NormalBag", "VaultTest", "RgRd03", 1);
+        RaidInstanceService.createRaid(dao, memberNormal, 3001L, "NormalBag", "VaultTest", "RgRd03", 2);
     check(
         RaidInstanceService.joinRaid(dao, raid, memberFullBag, 3002L, "FullBag", 2, wk),
         "full bag member joined");
     check(RaidInstanceService.startRaid(dao, raid, memberNormal, wk), "case3 raid started");
-    check(RaidInstanceService.advancePhase(dao, raid, 100) == 1, "case3 phase done");
+    check(RaidInstanceService.advancePhase(dao, raid, 100) == 2, "case3 phase done");
 
     check(L008RaidContributionLedger.recordDamage(dao, raid, memberNormal, 500_000L), "normal dmg");
     check(L008RaidContributionLedger.recordDamage(dao, raid, memberFullBag, 500_000L), "fullbag dmg");
@@ -299,7 +300,8 @@ public final class L008ContributionAndPendingLootTest {
         check(rs.getInt(1) == authLevel, "db level == 10, got " + rs.getInt(1));
         check(rs.getLong(2) == authDps, "db village_dps == 12345, got " + rs.getLong(2));
         check(rs.getInt(3) == authOverPower, "db over_power == 3456, got " + rs.getInt(3));
-        check(rs.getInt(4) == 1 && rs.getInt(5) == 1, "db ready/waiting flags == 1");
+        check(rs.getInt(4) == 0 && rs.getInt(5) == 0,
+            "db ready/waiting flags untouched by 0x57F0 (authoritative ChangeReady/JoinWaiting only)");
       }
     }
 
@@ -454,6 +456,29 @@ public final class L008ContributionAndPendingLootTest {
     session.accountId(characterId);
     session.account("acc-" + characterId);
     return session;
+  }
+
+  private static void testEmptyDbReadOnlyAndPendingLootExpiry(Path dir, P12WaveStateDao dao)
+      throws Exception {
+    Path emptyPath = dir.resolve("l008_empty.db");
+    try (Database emptyDb = new Database(emptyPath.toString())) {
+      P12WaveStateDao emptyDao = new P12WaveStateDao(emptyDb);
+      check(L008RaidContributionLedger.loadContributions(emptyDao, 1).isEmpty(), "empty contrib list");
+      check(!L008RaidContributionLedger.isEligible(emptyDao, 1, 9999), "empty db not eligible");
+      check(L008PendingLootVault.listPending(emptyDao, 9999).isEmpty(), "empty pending list");
+    } finally {
+      Files.deleteIfExists(emptyPath);
+    }
+    long now = System.currentTimeMillis();
+    var stale = dao.runAtomic(true, conn ->
+        L008PendingLootVault.depositPendingLoot(
+            conn, 9901, "RgRd03", "2026-W52", 3001, 100L, 10L, "BossCore", 1, now - 10_000L, 1_000L));
+    check(stale != null && L008PendingLootVault.STATUS_PENDING.equals(stale.status()), "stale deposited");
+    int purged = L008PendingLootVault.purgeExpired(dao, now);
+    check(purged >= 1, "stale pending loot purged");
+    var afterPurge = L008PendingLootVault.findById(dao, 3001, stale.pendingId());
+    check(afterPurge != null && L008PendingLootVault.STATUS_EXPIRED.equals(afterPurge.status()),
+        "stale pending loot marked EXPIRED");
   }
 
   private static void check(boolean condition, String message) {

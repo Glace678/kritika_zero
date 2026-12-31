@@ -33,6 +33,7 @@ import org.jfzr.expansion.l008.L008RaidCombatLootProxy;
 import org.jfzr.expansion.l008.L008RebirthTokenRegistry;
 import org.jfzr.expansion.l008.L008SettlementClaimGuard;
 import org.jfzr.feature.P12CombatReports;
+import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.StageSettlementSync;
 import org.jfzr.party.PartyDungeonSync;
@@ -157,6 +158,7 @@ public final class L008DeadStateGateTest {
     Session session = newSession("l008-c3", 1003, 2003, "run-c3", 0.0, 50.0F, 0.0F, 50.0F);
     try (BuffTickScheduler buffs = new BuffTickScheduler(null, null)) {
       P12CombatReports.clearState(session);
+      Phase8GameplayRouter.clearAwakeningState(1003);
       L008P12ReportGuard.handle(
           session, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
 
@@ -201,6 +203,7 @@ public final class L008DeadStateGateTest {
       // 恢复存活态后，同一批报文正常递增
       session.combatPlayerHp(500.0);
       state.dead = false;
+      Phase8GameplayRouter.chargeServerAwakeningGauge(1003, 100L);
       require(L008AliveStateGate.isSessionAlive(session), "revived session must be alive");
       require(L008P12ReportGuard.handle(session, addFloor, buffs, null), "alive OP_ADD_FLOOR allowed");
       require(L008P12ReportGuard.handle(session, changeFloor, buffs, null), "alive OP_CHANGE_FLOOR allowed");
@@ -209,6 +212,7 @@ public final class L008DeadStateGateTest {
       require(state.deadlyGauge == 50, "alive deadlyGauge must update to 50");
     } finally {
       P12CombatReports.clearState(session);
+      Phase8GameplayRouter.clearAwakeningState(1003);
       L008RebirthTokenRegistry.clear(session);
     }
   }
@@ -374,6 +378,8 @@ public final class L008DeadStateGateTest {
       byte[] card0Payload = new PacketWriter().u32(0).toByteArray();
       boolean deadClaim = L008SettlementClaimGuard.claim(ctx, sync, session, card0Payload);
       require(!deadClaim, "dead settlement claim must be rejected");
+      boolean deadClaimNoCtx = L008SettlementClaimGuard.claim(sync, session, card0Payload);
+      require(!deadClaimNoCtx, "dead settlement claim without GameContext must also be rejected");
       List<Integer> deadOpcodes = drainOpcodes(channel);
       require(
           deadOpcodes.contains(L008SettlementClaimGuard.NOTICE_OPCODE),
