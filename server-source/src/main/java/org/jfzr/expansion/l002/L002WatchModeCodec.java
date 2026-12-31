@@ -1,5 +1,5 @@
 // 【模块职责】安全编解码 0x55C3 观战请求与 0xE34F、0x6B10 原版下行观战报文。
-// 【上游入口与下游输出】DevEnvGuardRouter_PR997 与 L002WatchModeRegistry 调用，严格对齐 p12_s2c_catalog.tsv 线布局。
+// 【上游入口与下游输出】DevEnvGuardRouter 与 L002WatchModeRegistry 调用，严格对齐 p12_s2c_catalog.tsv 线布局。
 // 【线程模型与不变量】无共享可变状态；严格锁定 WatchLoadEnd 为 0x6B10 (27408)，禁止使用公式推导值 0xADB2。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更字段或边界校验后运行 L002WatchModeIsolationTest 并核对 P12BinaryWireCodec。
 

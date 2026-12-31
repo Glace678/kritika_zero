@@ -1,5 +1,5 @@
 // 【模块职责】安全提取房主会话与副本房间的只读场景坐标、朝向、关卡与血量快照。
-// 【上游入口与下游输出】DevEnvGuardRouter_PR997 在观战准入后调用，输出不可变 WatchSceneSnapshot 供 0x6B10 与状态同步。
+// 【上游入口与下游输出】DevEnvGuardRouter 在观战准入后调用，输出不可变 WatchSceneSnapshot 供 0x6B10 与状态同步。
 // 【线程模型与不变量】遵循 StageRoom.runOnOwner 单房主事件循环约束，只读采集绝不跨线程修改 StageCombatState。
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改快照字段时保持防御性拷贝与非有限值兜底，并复跑 L002WatchModeIsolationTest。
 

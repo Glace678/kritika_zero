@@ -11,15 +11,15 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
+import org.jfzr.admin.LiveGmOperator;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
-import org.jfzr.expansion.l002.DevEnvGuardRouter_PR997;
-import org.jfzr.expansion.l002.L002FairPlayBridge_PR997;
+import org.jfzr.expansion.l002.DevEnvGuardRouter;
+import org.jfzr.expansion.l002.L002FairPlayBridge;
 import org.jfzr.expansion.l002.L002SpectatorWriteGuard;
 import org.jfzr.expansion.l002.L002WatchModeCodec;
 import org.jfzr.expansion.l002.L002WatchModeRegistry;
@@ -52,7 +52,7 @@ public final class L002WatchModeIsolationTest {
       System.out.println("PASS L002WatchModeIsolationTest checks=" + checks);
     } finally {
       L002WatchModeRegistry.shared().clearAll();
-      L002FairPlayBridge_PR997.clearAll();
+      L002FairPlayBridge.clearAll();
       db.close();
       deleteRecursively(dir);
     }
@@ -96,7 +96,7 @@ public final class L002WatchModeIsolationTest {
 
   private static void testAuthorizedGmAndRefereeWatchSuccess(Database db) {
     L002WatchModeRegistry registry = new L002WatchModeRegistry();
-    L002FairPlayBridge_PR997.clearAll();
+    L002FairPlayBridge.clearAll();
     Session host = createLiveHostSession("host-1", "player_host", 101, 5001);
     host.scenePosition(new float[] {10.5f, 2.0f, 30.25f});
     host.sceneDirection(new float[] {0.5f, 0.0f, 0.866f});
@@ -112,8 +112,8 @@ public final class L002WatchModeIsolationTest {
     List<Packet> sent = new ArrayList<>();
     BiConsumer<Session, Packet> sender = (s, p) -> sent.add(p);
     Packet enterReq = L002WatchModeCodec.encodeRequestWatchMode(5001, true);
-    DevEnvGuardRouter_PR997.WatchHandleResult res =
-        DevEnvGuardRouter_PR997.handleRequestWatchMode(registry, db, gm, enterReq, sender);
+    DevEnvGuardRouter.WatchHandleResult res =
+        DevEnvGuardRouter.handleRequestWatchMode(registry, db, gm, enterReq, sender);
 
     check(res.accepted(), "SUPER_ADMIN watch request accepted");
     check(registry.isSpectating(gm), "GM marked as spectating");
@@ -135,23 +135,23 @@ public final class L002WatchModeIsolationTest {
     registry.grantReferee("tournament_ref_01");
     registry.bindSessionChannel(ref, 1);
     List<Packet> refSent = new ArrayList<>();
-    DevEnvGuardRouter_PR997.WatchHandleResult refRes =
-        DevEnvGuardRouter_PR997.handleRequestWatchMode(registry, db, ref, enterReq, (s, p) -> refSent.add(p));
+    DevEnvGuardRouter.WatchHandleResult refRes =
+        DevEnvGuardRouter.handleRequestWatchMode(registry, db, ref, enterReq, (s, p) -> refSent.add(p));
     check(refRes.accepted() && refSent.size() == 2, "whitelisted referee watch request accepted");
     check(registry.spectatorCount() == 2 && registry.roomCount() == 1, "two spectators bound to one room");
 
     // Clean exit via Enable=false
     sent.clear();
     Packet exitReq = L002WatchModeCodec.encodeRequestWatchMode(5001, false);
-    DevEnvGuardRouter_PR997.WatchHandleResult exitRes =
-        DevEnvGuardRouter_PR997.handleRequestWatchMode(registry, db, gm, exitReq, sender);
+    DevEnvGuardRouter.WatchHandleResult exitRes =
+        DevEnvGuardRouter.handleRequestWatchMode(registry, db, gm, exitReq, sender);
     check(exitRes.accepted() && !registry.isSpectating(gm), "GM exited watch mode cleanly");
     check(sent.size() == 1 && !L002WatchModeCodec.decodeWatchModeResult(sent.get(0)).enable(), "0xE34F Enable=false sent");
   }
 
   private static void testUnauthorizedProbeRejectedAndLogged(Database db) throws Exception {
     L002WatchModeRegistry registry = new L002WatchModeRegistry();
-    L002FairPlayBridge_PR997.clearAll();
+    L002FairPlayBridge.clearAll();
     Session host = createLiveHostSession("host-2", "player_host2", 102, 5002);
     registry.registerHostRoom(host, 1, false, "", true);
 
@@ -161,30 +161,31 @@ public final class L002WatchModeIsolationTest {
 
     List<Packet> sent = new ArrayList<>();
     Packet req = L002WatchModeCodec.encodeRequestWatchMode(5002, true);
-    DevEnvGuardRouter_PR997.WatchHandleResult res =
-        DevEnvGuardRouter_PR997.handleRequestWatchMode(registry, db, intruder, req, (s, p) -> sent.add(p));
+    DevEnvGuardRouter.WatchHandleResult res =
+        DevEnvGuardRouter.handleRequestWatchMode(registry, db, intruder, req, (s, p) -> sent.add(p));
 
     check(!res.accepted(), "non-GM watch request rejected");
     check(res.rejectReason() == L002WatchModeRegistry.RejectReason.UNAUTHORIZED, "reason is UNAUTHORIZED");
     check(!registry.isSpectating(intruder), "intruder not added to registry");
     check(sent.size() == 1 && !L002WatchModeCodec.decodeWatchModeResult(sent.get(0)).enable(), "returns 0xE34F Enable=false");
-    check(L002FairPlayBridge_PR997.violationCount(intruder) == 1, "FairPlay violation counted");
+    check(L002FairPlayBridge.violationCount(intruder) == 1, "FairPlay violation counted");
     check(countEvidenceRows(db, 301L) > beforeEvidence, "p9_fairplay_evidence row persisted");
 
-    boolean cheatAllowed = DevEnvGuardRouter_PR997.handleGuardedDevEnv(
-        registry, db, intruder, new Packet(DevEnvGuardRouter_PR997.OP_CHEAT, new byte[4]));
-    check(!cheatAllowed, "non-GM Cheat opcode hard-rejected");
+    DevEnvGuardRouter.CheatGuardOutcome cheatOut =
+        DevEnvGuardRouter.handleCheatDirect(
+            db, null, p -> {}, intruder, new Packet(DevEnvGuardRouter.OP_CHEAT, new byte[4]));
+    check(cheatOut.handled() && !cheatOut.authorized(), "non-GM Cheat opcode hard-rejected by cheat guard");
   }
 
   private static void testSpectatorWriteGuardBlocksAllWriteCategories(Database db) throws Exception {
     L002WatchModeRegistry registry = new L002WatchModeRegistry();
-    L002FairPlayBridge_PR997.clearAll();
+    L002FairPlayBridge.clearAll();
     Session host = createLiveHostSession("host-3", "player_host3", 103, 5003);
     registry.registerHostRoom(host, 2, false, "", true);
 
     Session spec = createClientSession("gm-spec", "gm_operator", 203, 6003);
     registry.bindSessionChannel(spec, 2);
-    DevEnvGuardRouter_PR997.WatchHandleResult entered = DevEnvGuardRouter_PR997.handleRequestWatchMode(
+    DevEnvGuardRouter.WatchHandleResult entered = DevEnvGuardRouter.handleRequestWatchMode(
         registry, db, spec, L002WatchModeCodec.encodeRequestWatchMode(5003, true), (s, p) -> {});
     check(entered.accepted(), "GM_OPERATOR entered watch mode");
 
@@ -220,14 +221,14 @@ public final class L002WatchModeIsolationTest {
 
   private static void testPrivacyPasswordChannelAndLivenessGuards(Database db) {
     L002WatchModeRegistry registry = new L002WatchModeRegistry();
-    L002FairPlayBridge_PR997.clearAll();
+    L002FairPlayBridge.clearAll();
     Session gm = createClientSession("gm-check", "gm_super", 204, 6004);
     registry.bindSessionChannel(gm, 1);
 
     // 1. Secret room rejected
     Session secretHost = createLiveHostSession("h-secret", "host_secret", 401, 8001);
     registry.registerHostRoom(secretHost, 1, true, "", true);
-    DevEnvGuardRouter_PR997.WatchHandleResult rSecret = DevEnvGuardRouter_PR997.handleRequestWatchMode(
+    DevEnvGuardRouter.WatchHandleResult rSecret = DevEnvGuardRouter.handleRequestWatchMode(
         registry, db, gm, L002WatchModeCodec.encodeRequestWatchMode(8001, true), (s, p) -> {});
     check(!rSecret.accepted() && rSecret.rejectReason() == L002WatchModeRegistry.RejectReason.SECRET_ROOM,
         "secret room rejected");
@@ -237,13 +238,13 @@ public final class L002WatchModeIsolationTest {
     registry.registerHostRoom(pwdHost, 1, false, "pass123", true);
     Session gmWrongPwd = createClientSession("gm-wrong-pwd", "gm_super", 205, 6005);
     registry.bindSessionChannel(gmWrongPwd, 1);
-    DevEnvGuardRouter_PR997.WatchHandleResult rWrongPwd = DevEnvGuardRouter_PR997.handleRequestWatchMode(
+    DevEnvGuardRouter.WatchHandleResult rWrongPwd = DevEnvGuardRouter.handleRequestWatchMode(
         registry, db, gmWrongPwd, L002WatchModeCodec.encodeRequestWatchMode(8002, true, "wrong"), (s, p) -> {});
     check(!rWrongPwd.accepted() && rWrongPwd.rejectReason() == L002WatchModeRegistry.RejectReason.PASSWORD_MISMATCH,
         "wrong password rejected");
     Session gmRightPwd = createClientSession("gm-right-pwd", "gm_super", 206, 6006);
     registry.bindSessionChannel(gmRightPwd, 1);
-    DevEnvGuardRouter_PR997.WatchHandleResult rRightPwd = DevEnvGuardRouter_PR997.handleRequestWatchMode(
+    DevEnvGuardRouter.WatchHandleResult rRightPwd = DevEnvGuardRouter.handleRequestWatchMode(
         registry, db, gmRightPwd, L002WatchModeCodec.encodeRequestWatchMode(8002, true, "pass123"), (s, p) -> {});
     check(rRightPwd.accepted(), "valid password accepted");
     registry.unbindSpectator(gmRightPwd);
@@ -253,7 +254,7 @@ public final class L002WatchModeIsolationTest {
     registry.bindSessionChannel(gmCross, 1);
     Session crossHost = createLiveHostSession("h-ch2", "host_ch2", 403, 8003);
     registry.registerHostRoom(crossHost, 2, false, "", true);
-    DevEnvGuardRouter_PR997.WatchHandleResult rCross = DevEnvGuardRouter_PR997.handleRequestWatchMode(
+    DevEnvGuardRouter.WatchHandleResult rCross = DevEnvGuardRouter.handleRequestWatchMode(
         registry, db, gmCross, L002WatchModeCodec.encodeRequestWatchMode(8003, true), (s, p) -> {});
     check(!rCross.accepted() && rCross.rejectReason() == L002WatchModeRegistry.RejectReason.CHANNEL_MISMATCH,
         "cross-channel room rejected");
@@ -264,7 +265,7 @@ public final class L002WatchModeIsolationTest {
     Session replacedHost = createLiveHostSession("h-rep", "host_rep", 404, 8004);
     registry.registerHostRoom(replacedHost, 1, false, "", true);
     replacedHost.leaveStageRoom();
-    DevEnvGuardRouter_PR997.WatchHandleResult rDestroyed = DevEnvGuardRouter_PR997.handleRequestWatchMode(
+    DevEnvGuardRouter.WatchHandleResult rDestroyed = DevEnvGuardRouter.handleRequestWatchMode(
         registry, db, gmLiveness, L002WatchModeCodec.encodeRequestWatchMode(8004, true), (s, p) -> {});
     check(!rDestroyed.accepted() && rDestroyed.rejectReason() == L002WatchModeRegistry.RejectReason.HOST_UNAVAILABLE,
         "destroyed/replaced StageRoom rejected without NPE");
@@ -273,7 +274,7 @@ public final class L002WatchModeIsolationTest {
     Session offlineHost = createLiveHostSession("h-off", "host_off", 405, 8005);
     registry.registerHostRoom(offlineHost, 1, false, "", true);
     offlineHost.channel().close();
-    DevEnvGuardRouter_PR997.WatchHandleResult rOffline = DevEnvGuardRouter_PR997.handleRequestWatchMode(
+    DevEnvGuardRouter.WatchHandleResult rOffline = DevEnvGuardRouter.handleRequestWatchMode(
         registry, db, gmLiveness, L002WatchModeCodec.encodeRequestWatchMode(8005, true), (s, p) -> {});
     check(!rOffline.accepted() && rOffline.rejectReason() == L002WatchModeRegistry.RejectReason.HOST_UNAVAILABLE,
         "offline host rejected without NPE");
@@ -281,7 +282,7 @@ public final class L002WatchModeIsolationTest {
     Session villageHost = createLiveHostSession("h-vil", "host_vil", 406, 8006);
     registry.registerHostRoom(villageHost, 1, false, "", true);
     villageHost.villageEntry(true);
-    DevEnvGuardRouter_PR997.WatchHandleResult rVillage = DevEnvGuardRouter_PR997.handleRequestWatchMode(
+    DevEnvGuardRouter.WatchHandleResult rVillage = DevEnvGuardRouter.handleRequestWatchMode(
         registry, db, gmLiveness, L002WatchModeCodec.encodeRequestWatchMode(8006, true), (s, p) -> {});
     check(!rVillage.accepted() && rVillage.rejectReason() == L002WatchModeRegistry.RejectReason.HOST_UNAVAILABLE,
         "village host rejected without NPE");
@@ -289,7 +290,7 @@ public final class L002WatchModeIsolationTest {
 
   private static void testDisconnectAndStageCloseCleanupZeroLeaks(Database db) {
     L002WatchModeRegistry registry = new L002WatchModeRegistry();
-    L002FairPlayBridge_PR997.clearAll();
+    L002FairPlayBridge.clearAll();
     Session host = createLiveHostSession("host-clean", "player_clean", 501, 9001);
     registry.registerHostRoom(host, 1, false, "", true);
 
@@ -299,17 +300,17 @@ public final class L002WatchModeIsolationTest {
     registry.bindSessionChannel(gm2, 1);
 
     Packet req = L002WatchModeCodec.encodeRequestWatchMode(9001, true);
-    DevEnvGuardRouter_PR997.handleRequestWatchMode(registry, db, gm1, req, (s, p) -> {});
-    DevEnvGuardRouter_PR997.handleRequestWatchMode(registry, db, gm2, req, (s, p) -> {});
+    DevEnvGuardRouter.handleRequestWatchMode(registry, db, gm1, req, (s, p) -> {});
+    DevEnvGuardRouter.handleRequestWatchMode(registry, db, gm2, req, (s, p) -> {});
     check(registry.spectatorCount() == 2 && registry.roomCount() == 1, "2 spectators registered before cleanup");
 
     // Spectator 1 disconnects -> spectatorCount drops to 1
-    DevEnvGuardRouter_PR997.onSessionDisconnect(registry, gm1, (s, p) -> {});
+    DevEnvGuardRouter.onSessionDisconnect(registry, gm1, (s, p) -> {});
     check(registry.spectatorCount() == 1 && !registry.isSpectating(gm1), "spectator disconnect cleaned gm1");
 
     // Host clears stage / returns to village -> remaining spectator evicted + notified with Enable=false
     List<Packet> closeNotices = new ArrayList<>();
-    DevEnvGuardRouter_PR997.onHostStageClosed(registry, host, (s, p) -> closeNotices.add(p));
+    DevEnvGuardRouter.onHostStageClosed(registry, host, (s, p) -> closeNotices.add(p));
     check(registry.spectatorCount() == 0, "spectator map 100% zero after host stage close");
     check(registry.roomCount() == 0, "room spectator index 100% zero after host stage close");
     check(registry.registeredHostRoomCount() == 0, "host room metadata 100% zero after host stage close");
@@ -320,27 +321,35 @@ public final class L002WatchModeIsolationTest {
     // Host disconnect path also cleans cleanly when re-registered
     registry.registerHostRoom(host, 1, false, "", true);
     registry.bindSessionChannel(gm2, 1);
-    DevEnvGuardRouter_PR997.handleRequestWatchMode(registry, db, gm2, req, (s, p) -> {});
+    DevEnvGuardRouter.handleRequestWatchMode(registry, db, gm2, req, (s, p) -> {});
     check(registry.spectatorCount() == 1, "gm2 re-entered watch mode");
-    DevEnvGuardRouter_PR997.onSessionDisconnect(registry, host, (s, p) -> {});
+    DevEnvGuardRouter.onSessionDisconnect(registry, host, (s, p) -> {});
     check(registry.spectatorCount() == 0 && registry.roomCount() == 0 && registry.registeredHostRoomCount() == 0,
         "host disconnect cleans all watch tables to exact zero");
   }
 
   private static void testDispatcherRegistrationOfAllNineDevEnvRoutes() {
     var builder = new UnifiedOpcodeDispatcher.Builder<GameHandler>(P12WaveRouter::isRedlineOpcode);
-    DevEnvGuardRouter_PR997.register(builder);
+    DevEnvGuardRouter.register(builder);
     UnifiedOpcodeDispatcher<GameHandler> dispatcher = builder.freeze(
         op -> false,
         new UnifiedOpcodeDispatcher.Target<>(
             "wire", UnifiedOpcodeDispatcher.Preparation.SESSION, (h, s, p) -> {}),
         new UnifiedOpcodeDispatcher.Target<>(
             "unknown", UnifiedOpcodeDispatcher.Preparation.UNREGISTERED, (h, s, p) -> {}));
-    for (int op : DevEnvGuardRouter_PR997.ALL_DEV_ENV_OPCODES) {
+    for (int op : DevEnvGuardRouter.MEMORY_PROFILE_OPCODES) {
       var target = dispatcher.resolve(op, false, false);
-      check(target != null && target.name().startsWith("devenv."),
-          "DevEnv opcode 0x" + Integer.toHexString(op) + " registered in dispatcher");
+      check(target != null && DevEnvGuardRouter.ROUTE_MEMORY_PROFILE.equals(target.name()),
+          "MemoryProfile opcode 0x" + Integer.toHexString(op) + " routed to devenv.memoryProfile");
     }
+    for (int op : DevEnvGuardRouter.CHEAT_GUARD_OPCODES) {
+      var target = dispatcher.resolve(op, false, false);
+      check(target != null && DevEnvGuardRouter.ROUTE_CHEAT_GUARD.equals(target.name()),
+          "Cheat opcode 0x" + Integer.toHexString(op) + " routed to devenv.cheatGuard");
+    }
+    var watchTarget = dispatcher.resolve(DevEnvGuardRouter.OP_REQUEST_WATCH_MODE, false, false);
+    check(watchTarget != null && DevEnvGuardRouter.ROUTE_WATCH_MODE.equals(watchTarget.name()),
+        "WatchMode opcode 0x55C3 routed to devenv.watchMode");
   }
 
   private static Session createLiveHostSession(String id, String account, int charId, int serial) {
@@ -360,14 +369,8 @@ public final class L002WatchModeIsolationTest {
   }
 
   private static void seedGmRoles(Database db) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS p9_gm_roles ("
-              + "account TEXT PRIMARY KEY, "
-              + "role TEXT NOT NULL)");
-      st.execute("INSERT OR REPLACE INTO p9_gm_roles(account, role) VALUES('gm_super', 'SUPER_ADMIN')");
-      st.execute("INSERT OR REPLACE INTO p9_gm_roles(account, role) VALUES('gm_operator', 'GM_OPERATOR')");
-    }
+    LiveGmOperator.grantGmRole(db, "gm_super", "SUPER_ADMIN", "test");
+    LiveGmOperator.grantGmRole(db, "gm_operator", "GM_OPERATOR", "test");
   }
 
   private static long countEvidenceRows(Database db, long owner) throws Exception {
