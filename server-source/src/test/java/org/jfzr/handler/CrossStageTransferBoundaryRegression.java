@@ -23,6 +23,7 @@ import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.game.DungeonEntry;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.StageCombatState;
@@ -139,6 +140,11 @@ public final class CrossStageTransferBoundaryRegression {
         new StageLicenseDao.ReturnPoint(1L, "VillageUnlocked", "Sector01", 3.0F, 0.0F, 4.0F));
     session.clearedSectors().add("StageA/Sector01");
     session.pendingSectorTail(new int[] {1, 2, 3, 4, 0, -1});
+    session.combatPlayerHp(0.0);
+    session.combatHits(12);
+    session.pendingSpawnBodies(List.of(new byte[] {1, 2, 3}));
+    seedStaleLoadedMark(session);
+    check(readLoadedMarks().containsKey(session), "precondition: stale LOADED_MARKS seeded");
 
     StageRoom oldRoom = session.stageRoom();
     StageCombatState oldCombat = oldRoom.combat();
@@ -163,7 +169,14 @@ public final class CrossStageTransferBoundaryRegression {
     StageRoom newRoom = session.stageRoom();
     StageCombatState newCombat = newRoom.combat();
     check(newRoom != oldRoom, "cross-stage dungeon transfer rebuilds StageRoom");
-    check(!session.gate().isOpen(), "cross-stage dungeon transfer discards LoadingGate");
+    check(session.gate().isOpen() && session.gate().bufferedFrames() == 0,
+        "cross-stage dungeon transfer discards stale LoadingGate frames and reopens gate");
+    check(session.combatPlayerHp() == -1.0, "combatPlayerHp reset to -1.0 from 0.0 on dungeon cross-stage");
+    check(session.combatHits() == 0, "combatHits reset to 0 on dungeon cross-stage");
+    check(session.pendingSpawnBodies() == null, "pendingSpawnBodies cleared on dungeon cross-stage");
+    check(!readLoadedMarks().containsKey(session), "stale LOADED_MARKS cleared on dungeon cross-stage");
+    check(readDungeonReceipts().containsKey(session), "new StageB DungeonEntry receipt preserved on dungeon cross-stage");
+    check(StageLifecycleRouter.isEntryInProgress(session), "ENTRY_IN_PROGRESS held until client load completes");
     check("StageB".equals(session.currentStage()), "transitioned to StageB");
     check("Sector01".equals(session.combatSector()), "entered same-named Sector01");
     check("StageB".equals(session.sectorResetStage()), "sectorResetStage updated to StageB");
@@ -188,6 +201,8 @@ public final class CrossStageTransferBoundaryRegression {
     List<Integer> postLoadOps = drainOpcodes(channel);
     check(session.round1TailSent(), "first 0x9033 sets round1TailSent=true without changedSector misdetection");
     check(session.postEnterSent(), "first 0x9033 sets postEnterSent=true");
+    check(!StageLifecycleRouter.isEntryInProgress(session), "ENTRY_IN_PROGRESS released after 0xFE97/0x9033");
+    check(!session.gate().isOpen(), "LoadingGate closed after 0xFE97/0x9033");
     check(!postLoadOps.contains(0xF704), "cross-stage dungeon load does not replay gated 0xF704: " + postLoadOps);
 
     channel.eventLoop().execute(() -> handler.onPacket(session, new Packet(0x9033, new byte[0])));
@@ -212,6 +227,18 @@ public final class CrossStageTransferBoundaryRegression {
     session.availableAllScanned(true);
     session.pendingSectorName("Sector01");
     session.pendingSectorTail(new int[] {1, 2, 3, 4, 0, -1});
+    session.combatPlayerHp(15.0);
+    session.combatHits(7);
+    session.pendingSpawnBodies(List.of(new byte[] {4, 5, 6}));
+    session.loadRound(2);
+    session.tutorialASent(true);
+    session.round1TailSent(true);
+    session.postEnterSent(true);
+    seedStaleLoadedMark(session);
+    seedDungeonReceipt(session, "StageB");
+    check(readLoadedMarks().containsKey(session), "precondition: stale LOADED_MARKS seeded before village return");
+    check(readDungeonReceipts().containsKey(session),
+        "precondition: stale DungeonEntry receipt seeded before village return");
     check(session.gate().open("cross-stage-to-village"), "precondition: LoadingGate opened on StageB");
     check(session.gate().intercept(0xF704, new byte[] {9, 8, 7, 6}),
         "precondition: 0xF704 suspended before village transfer");
@@ -227,7 +254,17 @@ public final class CrossStageTransferBoundaryRegression {
     check(session.pendingVillageReturn() == null, "pendingVillageReturn cleared on return village");
     check(!session.nextStageEntry(), "nextStageEntry cleared on return village");
     check(session.stageRoom() != oldRoom, "old dungeon StageRoom retired via leaveStageRoom");
-    check(!session.gate().isOpen(), "cross-stage village transfer discards LoadingGate");
+    check(session.gate().isOpen() && session.gate().bufferedFrames() == 0,
+        "cross-stage village transfer discards stale LoadingGate frames and reopens gate");
+    check(session.combatPlayerHp() == -1.0, "combatPlayerHp reset to -1.0 on return village");
+    check(session.combatHits() == 0, "combatHits reset to 0 on return village");
+    check(session.pendingSpawnBodies() == null, "pendingSpawnBodies cleared on return village");
+    check(session.loadRound() == 0, "loadRound reset to 0 on return village");
+    check(!session.tutorialASent(), "tutorialASent reset to false on return village");
+    check(!session.round1TailSent(), "round1TailSent reset to false on return village");
+    check(!session.postEnterSent(), "postEnterSent reset to false on return village");
+    check(!readLoadedMarks().containsKey(session), "stale LOADED_MARKS cleared on return village");
+    check(!readDungeonReceipts().containsKey(session), "stale DungeonEntry receipt cleared on return village");
     check(session.pendingSectorName() == null, "pendingSectorName cleared on return village");
     check(session.pendingSectorTail() == null, "pendingSectorTail cleared on return village");
     check(warpOps.contains(42021) && warpOps.contains(60229), "emitted JoinVillage and clock: " + warpOps);
@@ -241,6 +278,8 @@ public final class CrossStageTransferBoundaryRegression {
     StageLoadRouter.onStageLoaded(handler, session, new Packet(0x9033, new byte[0]));
     List<Integer> loadedOps = drainOpcodes(channel);
     check(session.pendingSectorName() == null, "pendingSectorName remains null after StageLoaded");
+    check(!StageLifecycleRouter.isEntryInProgress(session), "ENTRY_IN_PROGRESS released after village StageLoaded");
+    check(!session.gate().isOpen(), "LoadingGate closed after village StageLoaded");
     check(loadedOps.contains(12378), "VillageLoadEnd emitted on village StageLoaded: " + loadedOps);
     check(!loadedOps.contains(0xF704), "no gated 0xF704 replayed on village StageLoaded: " + loadedOps);
     check(!loadedOps.contains(0x15F7), "no dungeon AllLoadEnd emitted on village StageLoaded: " + loadedOps);
@@ -465,6 +504,42 @@ public final class CrossStageTransferBoundaryRegression {
     Field cooldownsField = StageCombatState.class.getDeclaredField("skillCooldownReadyMs");
     cooldownsField.setAccessible(true);
     return (Map<?, ?>) cooldownsField.get(combat);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<Session, Object> readLoadedMarks() throws Exception {
+    Field f = StageLoadRouter.class.getDeclaredField("LOADED_MARKS");
+    f.setAccessible(true);
+    return (Map<Session, Object>) f.get(null);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<Session, Object> readDungeonReceipts() throws Exception {
+    Field f = DungeonEntry.class.getDeclaredField("RECEIPTS");
+    f.setAccessible(true);
+    return (Map<Session, Object>) f.get(null);
+  }
+
+  private static void seedStaleLoadedMark(Session session) throws Exception {
+    Class<?> markClass = Class.forName("org.jfzr.handler.StageLoadRouter$LoadedMark");
+    Constructor<?> ctor = markClass.getDeclaredConstructor(
+        int.class, String.class, String.class, String.class, long.class);
+    ctor.setAccessible(true);
+    Object mark = ctor.newInstance(
+        session.characterId(), session.dungeonRunId(), session.currentStage(), session.combatSector(), 1L);
+    readLoadedMarks().put(session, mark);
+  }
+
+  private static void seedDungeonReceipt(Session session, String stageId) throws Exception {
+    Class<?> receiptClass = Class.forName("org.jfzr.game.DungeonEntry$EntryReceipt");
+    Constructor<?> ctor = receiptClass.getDeclaredConstructor(
+        int.class, String.class, DungeonEntry.Consumption.class);
+    ctor.setAccessible(true);
+    Object receipt = ctor.newInstance(
+        session.characterId(),
+        stageId,
+        new DungeonEntry.Consumption(false, false, 0, "", true, false));
+    readDungeonReceipts().put(session, receipt);
   }
 
   private static void seedTempDb(Database db) throws Exception {
