@@ -15,8 +15,13 @@ partyCutsceneCoordinator.pollAllTimeouts(System.currentTimeMillis()).forEach(thi
 ## 生命周期对接点
 
 - **开场触发**：`partyCutsceneCoordinator.beginPartyCutscene(runId, partySerial, onlineMemberIds, scriptId, nowMs, hardTimeoutMs)`
+  - 同一 `(runId, scriptId)` 释放后重放直接返回幂等 `ALREADY_RELEASED` 而不二次上锁（`completedRunScripts` 有界上限 `MAX_COMPLETED_RUNS`）；`hardTimeoutMs <= 0` 直接返回 `RELEASED_HARD_TIMEOUT` 而不上锁；跨 `runId` 重新上锁同一角色前会自动将其从旧会话移出并重算旧会话释放条件。
 - **跳过/完成上报**：`partyCutsceneCoordinator.recordMemberReady(runId, characterId, nowMs)`
 - **成员断线回调**：`partyCutsceneCoordinator.onMemberDisconnected(runId, characterId, nowMs)`
+- **成员重连恢复**（衔接 `PartyRuntimeService.tryRejoinActiveRun` 120s 宽限期）：`partyCutsceneCoordinator.onMemberReconnected(runId, characterId, nowMs)`
+- **成员离队/踢出**（衔接 `PartyRuntimeService.leaveInternal`）：`partyCutsceneCoordinator.onMemberLeft(runId, characterId, nowMs)`
+- **副本中止/结束清理**（释放整局会话、全部成员锁并清理 `completedRunScripts`）：`partyCutsceneCoordinator.onRunAborted(runId, nowMs)`
+- **惰性硬超时锁与无敌查询**（未挂载定时轮询时亦可按 `nowMs >= hardDeadlineMs` 惰性回收）：`partyCutsceneCoordinator.isLocked(characterId, nowMs)` / `partyCutsceneCoordinator.isInvincible(characterId, nowMs)`
 - **单局超时轮询**：`partyCutsceneCoordinator.pollTimeout(runId, nowMs)`
 
 ---
