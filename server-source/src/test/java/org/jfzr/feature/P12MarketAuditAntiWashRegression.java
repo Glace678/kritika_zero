@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -566,6 +567,10 @@ public final class P12MarketAuditAntiWashRegression {
                 + " AND deviation_ratio>=99.9 AND blocked=1",
             extremeEquip.listingId()) == 1L,
             "online hard-blocked equipment buyout persisted with full price details");
+        check(queryLong(db,
+            "SELECT COUNT(*) FROM p12_market_audit_log WHERE channel='AUCTION_BUYOUT' AND ref_id=?",
+            extremeEquip.listingId()) == 1L,
+            "online hard-blocked equipment buyout writes exactly one audit row without duplication");
 
         // 5. 材料托管 100 倍异常高价硬拦截（在线 0x3356）：回滚且补写 blocked=1 审计
         expectThrows(
@@ -584,12 +589,33 @@ public final class P12MarketAuditAntiWashRegression {
                 + " AND deviation_ratio>=99.9 AND blocked=1",
             extremeEscrowOrder) == 1L,
             "online hard-blocked escrow buyout persisted with full price details");
+        check(queryLong(db,
+            "SELECT COUNT(*) FROM p12_market_audit_log WHERE channel='AUCTION_ESCROW' AND ref_id=?",
+            extremeEscrowOrder) == 1L,
+            "online hard-blocked escrow buyout writes exactly one audit row without duplication");
       } finally {
         System.clearProperty(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP);
       }
 
       check(queryLong(db, "SELECT COUNT(*) FROM p12_market_audit_log WHERE blocked=1") == 4L,
           "all 4 online 0x3356 market blocks persisted in p12_market_audit_log");
+
+      // 6. WAL 批写通道（lane != null）savepoint 回滚时由外层兜底精准补写 1 条审计
+      try (SqliteWriteBatchEngine lane = new SqliteWriteBatchEngine(db, 5, 2)) {
+        Phase9Endgame aliceAltLane = new Phase9Endgame(db, 102L, dir.toString(), clock, lane);
+        long beforeLaneRows = queryLong(db,
+            "SELECT COUNT(*) FROM p12_market_audit_log WHERE channel='AUCTION_BUYOUT' AND ref_id=?",
+            equipListing.listingId());
+        expectThrows(
+            P12MarketAudit.SameAccountTradeException.class,
+            () -> new Phase9Expansion(aliceAltLane)
+                .execute(onlineBuyRequest(equipOid, 1), null, 102, 7L),
+            "online 0x3356 same-account buyout via batch lane rejected");
+        check(queryLong(db,
+            "SELECT COUNT(*) FROM p12_market_audit_log WHERE channel='AUCTION_BUYOUT' AND ref_id=?",
+            equipListing.listingId()) == beforeLaneRows + 1L,
+            "batch lane savepoint rollback falls back to persist exactly one audit row");
+      }
     }
   }
 
