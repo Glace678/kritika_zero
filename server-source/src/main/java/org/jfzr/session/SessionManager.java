@@ -304,9 +304,7 @@ public final class SessionManager {
 
   private void evictDeadSession(Session dead) {
     this.sessions.remove(dead.id(), dead);
-    if (!dead.account().isBlank()) {
-      this.activeGameByAccount.remove(dead.account(), dead);
-    }
+    releaseAccountOwnership(dead);
   }
 
   private boolean reapSession(Session session) {
