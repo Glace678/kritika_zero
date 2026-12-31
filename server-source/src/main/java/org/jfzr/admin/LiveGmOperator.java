@@ -57,19 +57,14 @@ public final class LiveGmOperator {
   private final GmDataOperations.DeniedAuditThrottle inGameRoleDeniedThrottle =
       new GmDataOperations.DeniedAuditThrottle(10, 40);
   private volatile Set<String> protectedBindHosts = defaultProtectedBindHosts();
-<<<<<<< HEAD
-  private final GmDataOperations.DeniedAuditThrottle webDeniedThrottle =
-      new GmDataOperations.DeniedAuditThrottle();
   private final GmDataOperations.DeniedAuditThrottle enforcementDeniedThrottle =
       new GmDataOperations.DeniedAuditThrottle();
-=======
   private final GmDataOperations.DeniedAuditThrottle unauthWebDeniedThrottle =
       new GmDataOperations.DeniedAuditThrottle(3, 20);
   private final GmDataOperations.DeniedAuditThrottle authRbacDeniedThrottle =
       new GmDataOperations.DeniedAuditThrottle(10, 60);
   private final java.util.concurrent.atomic.AtomicLong lastAuthRbacThrottleWarnNs =
       new java.util.concurrent.atomic.AtomicLong();
->>>>>>> refs/remotes/pr/1903
   private volatile BiConsumer<Session, Packet> noticeBroadcaster;
 
   // Player fields, normal rate configuration and catalog reads.
@@ -85,7 +80,12 @@ public final class LiveGmOperator {
 
   // Owned SQLite setup, read models, ordinary backup and stored result data.
   static void ensureSchema(Connection connection) throws SQLException { GmDataOperations.ensureSchema(connection); }
-  public List<Map<String, Object>> recentAudit() throws Exception { return records.recentAudit(); }
+  public List<Map<String, Object>> recentAudit() throws Exception {
+    return recentAudit(AdminAuth.Role.SUPER_ADMIN);
+  }
+  public List<Map<String, Object>> recentAudit(AdminAuth.Role role) throws Exception {
+    return records.recentAudit(role == AdminAuth.Role.SUPER_ADMIN);
+  }
   List<Map<String, Object>> bans(boolean activeOnly) throws Exception { return records.bans(activeOnly); }
   private static Map<String, Object> rollbackResponse(
       String act, Map<String, String> flat, long auditId) {
@@ -335,9 +335,6 @@ public final class LiveGmOperator {
   Map<String, Object> execute(AdminAuth.Login user, Map<String, String> args) throws Exception {
     if (user.role() == AdminAuth.Role.VIEWER) {
       String attempted = args == null ? "gm" : args.getOrDefault("action", "gm");
-<<<<<<< HEAD
-      recordSecurityDenial(user.address(), user.user(), user.role(), attempted, 403, true);
-=======
       recordSecurityDenial(
           GmDataOperations.DenialTier.AUTH_RBAC,
           user.address(),
@@ -345,7 +342,6 @@ public final class LiveGmOperator {
           user.role(),
           attempted,
           403);
->>>>>>> refs/remotes/pr/1903
       throw new AdminAuth.Denied(403);
     }
 

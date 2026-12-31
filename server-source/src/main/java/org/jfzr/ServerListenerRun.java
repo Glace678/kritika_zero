@@ -153,6 +153,7 @@ public final class ServerListenerRun implements AutoCloseable {
     if (closing.get()) {
       return;
     }
+    org.jfzr.runtime.p18.RuntimeTelemetry.startIfRequested();
     startSchedulers(buff, ai, auctionExpiry, auctionExpiryIntervalSec);
     if (Boolean.getBoolean("jfzr.launcher.enabled")) {
       launcher = new LauncherApi(context);

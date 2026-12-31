@@ -16,8 +16,14 @@ import org.jfzr.session.*;
 /** This surface reads bounded projections only. No selectable SQL, secrets, or raw packet data. */
 final class ConsoleData {
   private static final long BACKUPS_TTL_NANOS = 5_000_000_000L;
+  private static final long PATCH_TTL_NANOS = 5_000_000_000L;
+  private static final long MAX_HASH_BYTES = 16_777_216L;
 
   private record BackupsSnapshot(long atNanos, List<Map<String, Object>> rows) {}
+
+  private record PatchSnapshot(String ref, long atNanos, List<Map<String, Object>> rows) {}
+
+  private record HashedFile(String sha256, long bytes) {}
 
   private final Database db;
   private final SessionManager sessions;
@@ -30,6 +36,8 @@ final class ConsoleData {
   private final Semaphore verifying = new Semaphore(1);
   private final Object backupsLock = new Object();
   private volatile BackupsSnapshot backupsCache;
+  private final Object patchLock = new Object();
+  private volatile PatchSnapshot patchCache;
   private final Deque<Map<String, Object>> history = new ArrayDeque<>();
   private final Map<Session, long[]> prior = new IdentityHashMap<>();
   private long sequence, lastTime;
@@ -270,27 +278,25 @@ final class ConsoleData {
               .sorted(Comparator.reverseOrder())
               .limit(256)
               .toList()) {
-        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
-            || Files.size(path) > 16_777_216) {
-          continue;
-        }
-
         var name = path.getFileName().toString();
-        if (!name.matches("\\d{16}-[0-9a-f]{64}\\.idx")) {
+        if (!name.matches("\\d{16}-[0-9a-f]{64}\\.idx")
+            || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
           continue;
         }
-
-        String hash =
-            HexFormat.of()
-                .formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path)));
+        HashedFile hashed;
+        try {
+          hashed = hashBoundedRegularFile(path, MAX_HASH_BYTES);
+        } catch (IllegalArgumentException | java.io.IOException skip) {
+          continue;
+        }
         out.add(
             Map.of(
                 "manifest",
                 name,
                 "indexVerified",
-                name.endsWith(hash + ".idx"),
+                name.endsWith(hashed.sha256() + ".idx"),
                 "size",
-                Files.size(path)));
+                hashed.bytes()));
       }
       return out;
     }
@@ -304,10 +310,7 @@ final class ConsoleData {
 
     return switch (key) {
       case "live" -> List.of(sample());
-      case "telemetry" -> {
-        org.jfzr.runtime.p18.RuntimeTelemetry.startIfRequested();
-        yield List.of(org.jfzr.runtime.p18.RuntimeTelemetry.snapshot());
-      }
+      case "telemetry" -> List.of(org.jfzr.runtime.p18.RuntimeTelemetry.snapshot());
       case "world", "players" -> online(key.equals("world"));
       case "characters" -> findCharacters(query);
       case "inventory" -> inventoryView(query);
@@ -445,24 +448,70 @@ final class ConsoleData {
                         + "ORDER BY id DESC LIMIT 100"));
   }
 
+  private static HashedFile hashBoundedRegularFile(Path file, long maxBytes) throws Exception {
+    if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IllegalArgumentException("file_unavailable");
+    }
+    MessageDigest digest = MessageDigest.getInstance("SHA-256");
+    byte[] buffer = new byte[8192];
+    long totalBytes = 0L;
+    try (var in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+      int read;
+      while ((read = in.read(buffer)) != -1) {
+        totalBytes += read;
+        if (totalBytes > maxBytes) {
+          throw new IllegalArgumentException("file_too_large");
+        }
+        digest.update(buffer, 0, read);
+      }
+    }
+    return new HashedFile(HexFormat.of().formatHex(digest.digest()), totalBytes);
+  }
+
   private List<?> patchSummary() throws Exception {
     String ref = System.getProperty("jfzr.p9.patchManifest", "");
     if (ref.isEmpty()) {
+      patchCache = null;
       return List.of();
     }
+    long now = System.nanoTime();
+    PatchSnapshot cached = patchCache;
+    if (cached != null && cached.ref().equals(ref) && now - cached.atNanos() < PATCH_TTL_NANOS) {
+      return cached.rows();
+    }
+    synchronized (patchLock) {
+      now = System.nanoTime();
+      cached = patchCache;
+      if (cached != null && cached.ref().equals(ref) && now - cached.atNanos() < PATCH_TTL_NANOS) {
+        return cached.rows();
+      }
+      Path file = Path.of(ref);
+      HashedFile hashed = hashPatchManifest(file);
+      Path fileName = file.getFileName();
+      check(fileName != null, "manifest_unavailable");
+      List<Map<String, Object>> rows =
+          List.of(
+              Map.of(
+                  "manifest",
+                  fileName.toString(),
+                  "bytes",
+                  hashed.bytes(),
+                  "sha256",
+                  hashed.sha256()));
+      patchCache = new PatchSnapshot(ref, System.nanoTime(), rows);
+      return rows;
+    }
+  }
 
-    var file = Path.of(ref);
-    check(
-        Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) && Files.size(file) <= 16_777_216,
-        "manifest_unavailable");
-    var hash = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file));
-    return List.of(
-        Map.of(
-            "manifest",
-            file.getFileName().toString(),
-            "bytes",
-            Files.size(file),
-            "sha256",
-            HexFormat.of().formatHex(hash)));
+  private HashedFile hashPatchManifest(Path file) throws Exception {
+    try {
+      return hashBoundedRegularFile(file, MAX_HASH_BYTES);
+    } catch (java.io.IOException unavailable) {
+      patchCache = null;
+      throw new IllegalArgumentException("manifest_unavailable", unavailable);
+    } catch (IllegalArgumentException invalid) {
+      patchCache = null;
+      throw invalid;
+    }
   }
 }
