@@ -441,7 +441,7 @@ public final class GuildDao {
   }
 
   public GuildDao.Change kick(long kickId, String kickKey, String inputKickKey) {
-    return GuildGovernance.kick(this, kickId, kickKey, inputKickKey);
+    return GuildMemberEdits.kick(this, kickId, kickKey, inputKickKey);
   }
 
   public GuildDao.Change cancel(long cancelId, long inputCancelId, String cancelKey) {
@@ -603,7 +603,7 @@ public final class GuildDao {
 
   public GuildDao.Change delegate(
       long delegateId, String delegateKey, String inputDelegateKey, String localDelegateKey) {
-    return GuildGovernance.delegate(
+    return GuildMemberEdits.delegate(
         this, delegateId, delegateKey, inputDelegateKey, localDelegateKey);
   }
 

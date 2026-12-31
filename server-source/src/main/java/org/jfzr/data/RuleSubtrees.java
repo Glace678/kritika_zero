@@ -47,16 +47,17 @@ final class RuleSubtrees {
     var builder = DocumentBuilderFactory.newDefaultInstance().newDocumentBuilder();
     while (reader.hasNext()) {
       int event = next(reader);
-      if (event == XMLStreamConstants.START_ELEMENT && matches(reader)) {
-        Document document = builder.newDocument();
-        Element root = copy(reader, document);
-        consumer.accept(root);
-        var nested = root.getElementsByTagName("item");
-        for (int index = 0; index < nested.getLength(); index++) {
-          Element child = (Element) nested.item(index);
-          if (TYPE.equals(child.getAttribute("type"))) {
-            consumer.accept(child);
-          }
+      if (event != XMLStreamConstants.START_ELEMENT || !matches(reader)) {
+        continue;
+      }
+      Document document = builder.newDocument();
+      Element root = copy(reader, document);
+      consumer.accept(root);
+      var nested = root.getElementsByTagName("item");
+      for (int index = 0; index < nested.getLength(); index++) {
+        Element child = (Element) nested.item(index);
+        if (TYPE.equals(child.getAttribute("type"))) {
+          consumer.accept(child);
         }
       }
     }

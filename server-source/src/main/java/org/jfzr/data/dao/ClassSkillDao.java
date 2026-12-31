@@ -31,7 +31,7 @@ public final class ClassSkillDao {
   }
 
   public ClassSkillDao.SkillState stateOf(long stateOfId, String stateOfKey) {
-    TreeMap sortedLookup = new TreeMap();
+    Map<String, Integer> sortedLookup = new TreeMap<>();
 
     try (Connection connection = this.db.open();
         PreparedStatement findCharacterSkill =
@@ -56,8 +56,8 @@ public final class ClassSkillDao {
       }
     }
 
-    List entries = List.copyOf(sortedLookup.keySet());
-    Map lookup = this.skillTypesOf(entries);
+    List<String> entries = List.copyOf(sortedLookup.keySet());
+    Map<String, String> lookup = this.skillTypesOf(entries);
     return new ClassSkillDao.SkillState(
         entries,
         entries.stream().map(sortedLookup::get).toList(),
@@ -71,14 +71,14 @@ public final class ClassSkillDao {
   }
 
   public void ensureInitialSkills(long ensureInitialSkillsId, String ensureInitialSkillsKey) {
-    ArrayList entries = new ArrayList<>(this.initialSkillIds(ensureInitialSkillsKey, 1));
-    LinkedHashMap orderedLookup = new LinkedHashMap();
-    List currentEntries = this.defaultQuickSlotSkills(ensureInitialSkillsKey);
+    List<String> entries = new ArrayList<>(this.initialSkillIds(ensureInitialSkillsKey, 1));
+    Map<String, Integer> orderedLookup = new LinkedHashMap<>();
+    List<String> currentEntries = this.defaultQuickSlotSkills(ensureInitialSkillsKey);
 
     for (int index = 0; index < currentEntries.size(); index++) {
-      orderedLookup.put((String) currentEntries.get(index), index + 1);
+      orderedLookup.put(currentEntries.get(index), index + 1);
       if (!entries.contains(currentEntries.get(index))) {
-        entries.add((String) currentEntries.get(index));
+        entries.add(currentEntries.get(index));
       }
     }
 
@@ -138,9 +138,9 @@ public final class ClassSkillDao {
   }
 
   private List<String> defaultQuickSlotSkills(String defaultQuickSlotSkillsKey) {
-    ArrayList entries = new ArrayList();
+    List<String> entries = new ArrayList<>();
 
-    ArrayList currentEntries;
+    List<String> currentEntries;
     try (Connection connection = this.db.open();
         PreparedStatement findPromotionDefaultQuickSlot =
             connection.prepareStatement(
@@ -193,14 +193,14 @@ public final class ClassSkillDao {
     }
 
     if (!enabled) {
-      for (Entry entry : lookup.entrySet()) {
+      for (Entry<String, Integer> entry : lookup.entrySet()) {
         try (PreparedStatement updateCharacterSkill =
             connection.prepareStatement(
                 "UPDATE character_skill SET slot_order=? WHERE character_id=? AND skill_id=? AND"
                     + " level>0")) {
-          updateCharacterSkill.setInt(1, (Integer) entry.getValue());
+          updateCharacterSkill.setInt(1, entry.getValue());
           updateCharacterSkill.setLong(2, identifier);
-          updateCharacterSkill.setString(3, (String) entry.getKey());
+          updateCharacterSkill.setString(3, entry.getKey());
           updateCharacterSkill.executeUpdate();
         }
       }
@@ -236,7 +236,8 @@ public final class ClassSkillDao {
 
   public String findSpecialFromSkillTable(
       String findSpecialFromSkillTableKey, String inputFindSpecialFromSkillTableKey) {
-    return catalogQueries.findSpecialFromSkillTable(findSpecialFromSkillTableKey, inputFindSpecialFromSkillTableKey);
+    return catalogQueries.findSpecialFromSkillTable(
+        findSpecialFromSkillTableKey, inputFindSpecialFromSkillTableKey);
   }
 
   public List<String> slotSkillIds(String slotSkillIdsKey, int slotSkillIdsIndex) {
@@ -323,7 +324,7 @@ public final class ClassSkillDao {
       for (String text : entries) {
         insertCharacterSkill.setLong(1, ensureInitialSkillsId);
         insertCharacterSkill.setString(2, text);
-        Integer number = (Integer) orderedLookup.get(text);
+        Integer number = orderedLookup.get(text);
         if (number == null) {
           insertCharacterSkill.setNull(3, 4);
         } else {
@@ -339,22 +340,27 @@ public final class ClassSkillDao {
 
   private static boolean hasUserAdjustedDefaultSlots(
       Connection connection, long identifier, Map<String, Integer> lookup) throws Exception {
-    for (String text : lookup.keySet()) {
-      try (PreparedStatement currentFindCharacterSkill =
-          connection.prepareStatement(
-              "SELECT 1 FROM character_skill WHERE character_id=? AND skill_id=? AND"
-                  + " updated_at>created_at")) {
-        currentFindCharacterSkill.setLong(1, identifier);
-        currentFindCharacterSkill.setString(2, text);
-
-        try (ResultSet localRows = currentFindCharacterSkill.executeQuery()) {
-          if (localRows.next()) {
-            return true;
-          }
+    if (lookup.isEmpty()) {
+      return false;
+    }
+    try (PreparedStatement findAdjusted = connection.prepareStatement(
+        "SELECT 1 FROM character_skill WHERE character_id=? AND skill_id=? AND"
+            + " updated_at>created_at")) {
+      findAdjusted.setLong(1, identifier);
+      for (String skillId : lookup.keySet()) {
+        findAdjusted.setString(2, skillId);
+        if (hasAdjustedRow(findAdjusted)) {
+          return true;
         }
       }
     }
     return false;
   }
 
+
+  private static boolean hasAdjustedRow(PreparedStatement statement) throws SQLException {
+    try (ResultSet rows = statement.executeQuery()) {
+      return rows.next();
+    }
+  }
 }

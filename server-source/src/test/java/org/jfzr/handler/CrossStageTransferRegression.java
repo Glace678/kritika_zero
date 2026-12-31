@@ -66,9 +66,12 @@ public final class CrossStageTransferRegression {
       ctor.setAccessible(true);
       try (GameContext ctx = ctor.newInstance(config, db, view)) {
         seedFixtureData(ctx);
+        org.jfzr.data.RoleProtocolMigration.apply(db, resRoot.toString());
         GameHandler handler = new GameHandler(ctx);
-        testMutualExclusionBetweenD20FAndCrossStage(ctx, handler);
-        testInactiveChannelAndRevokedSessionDeniedWithZeroDebit(ctx, handler);
+        if (args.length == 0 || !"--ordinary-arrival".equals(args[0])) {
+          testMutualExclusionBetweenD20FAndCrossStage(ctx, handler);
+          testInactiveChannelAndRevokedSessionDeniedWithZeroDebit(ctx, handler);
+        }
         testStateResetMonotonicTimerAndRecordEntry(ctx, handler);
         testCrossStageReturnToVillageCleanup(ctx, handler);
       }
@@ -82,7 +85,7 @@ public final class CrossStageTransferRegression {
       GameContext ctx, GameHandler handler) throws Exception {
     var ch = new EmbeddedChannel();
     try {
-      Session session = makeSession(1, 1, VILLAGE, true, ch);
+      Session session = makeSession(ctx, 1, 1, VILLAGE, true, ch);
       session.account("u1");
       ctx.sessions().claimAccountOwnership(session);
 
@@ -144,7 +147,7 @@ public final class CrossStageTransferRegression {
     // 2a. Revoked session denied before any DB debit or session mutation.
     var chRevoked = new EmbeddedChannel();
     try {
-      Session session = makeSession(2, 2, VILLAGE, true, chRevoked);
+      Session session = makeSession(ctx, 2, 2, VILLAGE, true, chRevoked);
       session.account("u2");
       session.revoke();
       CrossStageTransfer.useCrossStageLink(
@@ -162,7 +165,7 @@ public final class CrossStageTransferRegression {
 
     // 2b. Closed channel denied before any DB debit or session mutation.
     var chClosed = new EmbeddedChannel();
-    Session closedSession = makeSession(3, 3, VILLAGE, true, chClosed);
+    Session closedSession = makeSession(ctx, 3, 3, VILLAGE, true, chClosed);
     closedSession.account("u3");
     chClosed.close().syncUninterruptibly();
     try {
@@ -184,7 +187,7 @@ public final class CrossStageTransferRegression {
       GameContext ctx, GameHandler handler) throws Exception {
     var ch = new EmbeddedChannel();
     try {
-      Session session = makeSession(4, 4, STAGE_A, false, ch);
+      Session session = makeSession(ctx, 4, 4, STAGE_A, false, ch);
       session.account("u4");
       session.dungeonRunId("stale-run-4");
       ctx.sessions().claimAccountOwnership(session);
@@ -196,9 +199,11 @@ public final class CrossStageTransferRegression {
       session.combatHits(7);
       session.nextStageEntry(true);
       session.monsterDeathOpenedDoor(true);
-      session.pendingSpawnBodies(List.of(new byte[] {1, 2, 3}));
+      handler.onPacket(session, new Packet(0xFE97, new byte[0]));
       handler.onPacket(session, new Packet(0x9033, new byte[0]));
-      drainOpcodes(ch);
+      session.pendingSpawnBodies(List.of(new byte[] {1, 2, 3}));
+      check(drainOpcodes(ch).contains(0x1DD9) && session.identityFrameSent(),
+          "first ordinary map load must really publish the role identity");
       check(loadedMarksMap().containsKey(session), "pre-condition: LOADED_MARKS must contain stale mark");
 
       // Cross-stage transfer into STAGE_B.
@@ -231,7 +236,8 @@ public final class CrossStageTransferRegression {
       check(session.pendingLoadEndBody() != null,
           "pendingLoadEndBody must remain scheduled for 0x9033");
 
-      // Send 0x9033 (StageLoadRouter.onStageLoaded) and verify recordEntry + lock release.
+      // Acknowledge the new loading gate before reporting the stage loaded.
+      handler.onPacket(session, new Packet(0xFE97, new byte[0]));
       handler.onPacket(session, new Packet(0x9033, new byte[0]));
       drainOpcodes(ch);
       check(session.round1TailSent(), "0x9033 after cross-stage dungeon entry must set round1TailSent=true");
@@ -251,7 +257,7 @@ public final class CrossStageTransferRegression {
       GameContext ctx, GameHandler handler) throws Exception {
     var ch = new EmbeddedChannel();
     try {
-      Session session = makeSession(5, 5, VILLAGE, true, ch);
+      Session session = makeSession(ctx, 5, 5, VILLAGE, true, ch);
       session.account("u5");
       ctx.sessions().claimAccountOwnership(session);
 
@@ -259,6 +265,7 @@ public final class CrossStageTransferRegression {
       CrossStageTransfer.useCrossStageLink(
           handler, session, VILLAGE, SECTOR, "WarpToB",
           new StageInfoDao.Destination(STAGE_B, SECTOR, "WarpFromVillage"));
+      handler.onPacket(session, new Packet(0xFE97, new byte[0]));
       handler.onPacket(session, new Packet(0x9033, new byte[0]));
       drainOpcodes(ch);
       String dungeonRunId = session.dungeonRunId();
@@ -318,7 +325,8 @@ public final class CrossStageTransferRegression {
         new SoloBalance(true, 0, 0, 0, 1, 1, 0));
   }
 
-  private static void prepareResources(Path resRoot) throws Exception {
+  public static void prepareResources(Path resRoot) throws Exception {
+    StageSameStageReentryRegression.copyFormulaFixtures(resRoot);
     Path dbDir = Files.createDirectories(resRoot.resolve("Common/Database"));
     Path stageDir = Files.createDirectories(dbDir.resolve("Stage"));
     Path formulaDir = Files.createDirectories(resRoot.resolve("Common/Script/Formula"));
@@ -355,7 +363,7 @@ public final class CrossStageTransferRegression {
   private static void prepareCatalogSchema(Path dbPath) throws Exception {
     try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + dbPath);
         Statement st = conn.createStatement()) {
-      st.execute("CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, ClassType INTEGER, Id TEXT, DefaultQuest TEXT DEFAULT '')");
+      installClassCatalog(st);
       st.execute(
           "CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, StageType TEXT,"
               + " MinimumLevelToGetLicense TEXT, OpenAllDifficultiesByLevelUp TEXT,"
@@ -366,7 +374,7 @@ public final class CrossStageTransferRegression {
       st.execute(
           "CREATE TABLE Sector(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,"
               + " _ordinal TEXT, Id TEXT, StartingPosition TEXT, SectorPath TEXT,"
-              + " IsBossSector TEXT DEFAULT 'false')");
+              + " SectorCenterPosition TEXT DEFAULT '(0,0,0)', IsBossSector TEXT DEFAULT 'false')");
       st.execute(
           "CREATE TABLE PopInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,"
               + " _parent_type TEXT, _ordinal TEXT, NpcId TEXT, Position TEXT, Direction TEXT,"
@@ -376,13 +384,69 @@ public final class CrossStageTransferRegression {
               + " _parent_row_id TEXT, Id TEXT)");
       st.execute(
           "CREATE TABLE WarpGate(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,"
-              + " StageId TEXT, SectorId TEXT, WarpGateId TEXT)");
+              + " Id TEXT, Position TEXT, Direction TEXT, StageId TEXT, SectorId TEXT, WarpGateId TEXT)");
       st.execute(
           "CREATE TABLE Quest(row_id INTEGER PRIMARY KEY, Id TEXT, Category TEXT,"
               + " AcceptNpc TEXT, CompleteNpc TEXT, StageIds TEXT, src_file TEXT)");
       st.execute("CREATE TABLE NpcInfo(row_id INTEGER PRIMARY KEY, Id TEXT, Type TEXT)");
       st.execute("CREATE TABLE locale_text(key TEXT PRIMARY KEY, zh TEXT)");
     }
+  }
+
+  static void installClassCatalog(Statement sql) throws Exception {
+    sql.execute("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType INTEGER,"
+        + " DefaultQuest TEXT DEFAULT '', Scale TEXT DEFAULT '(1,1,1)', BaseStatusId TEXT,"
+        + " ActionListId TEXT, StageDefaultActionId TEXT, VillageDefaultActionId TEXT,"
+        + " DefaultCustomizing_SelectedSkinColorIndex INTEGER DEFAULT 0)");
+  }
+
+  static void installArrivalFixture(Statement sql) throws Exception {
+    StageSameStageReentryRegression.installRoleColumns(sql);
+    sql.execute("CREATE TABLE IF NOT EXISTS character_vip_reward(character_id INTEGER NOT NULL,"
+        + "step INTEGER NOT NULL,granted_at TEXT,PRIMARY KEY(character_id,step))");
+    sql.execute("CREATE TABLE IF NOT EXISTS quest_title_definition(title_id TEXT PRIMARY KEY,definition_xml TEXT)");
+    sql.execute("CREATE TABLE IF NOT EXISTS p4_selected_title(character_id INTEGER NOT NULL,"
+        + "slot INTEGER NOT NULL,oid INTEGER NOT NULL,PRIMARY KEY(character_id,slot))");
+    sql.execute("CREATE TABLE IF NOT EXISTS p3_status_revision(character_id INTEGER PRIMARY KEY,revision INTEGER NOT NULL)");
+    sql.execute("CREATE TABLE IF NOT EXISTS p4_account_collection(account_id INTEGER,category TEXT,collection_id TEXT,"
+        + "PRIMARY KEY(account_id,category,collection_id))");
+    StageSameStageReentryRegression.installStatusTables(sql);
+    StageSameStageReentryRegression.installNpcAndLootTables(sql);
+    // These are synthetic level-5 and level-20 roles. Require an exact row, not the nearest-level fallback.
+    sql.execute("INSERT INTO stage_combat_power_critical_requirement(level,required_rating) VALUES(5,100),(20,100)");
+    sql.execute("CREATE TABLE IF NOT EXISTS p3_worn(character_id INTEGER,tab INTEGER,slot INTEGER,"
+        + "instance INTEGER,visible INTEGER DEFAULT 1,PRIMARY KEY(character_id,tab,slot))");
+    sql.execute("CREATE TABLE IF NOT EXISTS p3_dye(character_id INTEGER,instance INTEGER,channel INTEGER,"
+        + "color INTEGER,PRIMARY KEY(character_id,instance,channel))");
+    sql.execute("CREATE TABLE IF NOT EXISTS p4_avatar_visibility(character_id INTEGER,tab INTEGER,slot INTEGER,"
+        + "visible INTEGER,PRIMARY KEY(character_id,tab,slot))");
+    sql.execute("CREATE TABLE IF NOT EXISTS p4_hidden_equipment(character_id INTEGER,selector TEXT,hidden INTEGER,"
+        + "PRIMARY KEY(character_id,selector))");
+    sql.execute("CREATE TABLE IF NOT EXISTS SkillPointInfo(row_id INTEGER PRIMARY KEY, Id TEXT)");
+    sql.execute("CREATE TABLE IF NOT EXISTS SkillPointPerLevelInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, LevelRange TEXT, GainSkillPoint TEXT)");
+    sql.execute("INSERT OR IGNORE INTO SkillPointInfo VALUES(1,'WARRIOR')");
+    sql.execute("INSERT OR IGNORE INTO SkillPointPerLevelInfo VALUES(1,'SkillPointInfo','1','(1,70)','1')");
+    sql.execute("CREATE TABLE IF NOT EXISTS DefaultStatusData(row_id INTEGER PRIMARY KEY,Key TEXT,StatusType TEXT,Range TEXT)");
+    sql.execute("CREATE TABLE IF NOT EXISTS class_actor_status_default(class_id TEXT,status_key TEXT,status_type TEXT,value TEXT)");
+    sql.execute("CREATE TABLE IF NOT EXISTS character_equipment(character_id INTEGER,"
+        + "slot TEXT,equip_id INTEGER,instance_id INTEGER,PRIMARY KEY(character_id,slot))");
+    sql.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY,character_id INTEGER,"
+        + "equipped INTEGER,item_row_id INTEGER,item_serial INTEGER,item_serial_hi INTEGER)");
+    sql.execute("CREATE TABLE IF NOT EXISTS equipment_slot_map(slot TEXT PRIMARY KEY,slot_index INTEGER,"
+        + "tab_index INTEGER,equip_tab TEXT,enabled INTEGER)");
+    sql.execute("CREATE TABLE IF NOT EXISTS character_quest_title(oid INTEGER PRIMARY KEY,character_id INTEGER,"
+        + "title_id TEXT,source_quest TEXT)");
+    sql.execute("CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INTEGER,status_key TEXT,value INTEGER)");
+    sql.execute("CREATE TABLE IF NOT EXISTS character_quest_equip_unlock(character_id INTEGER,equip_part TEXT,source_quest TEXT)");
+    sql.execute("CREATE TABLE IF NOT EXISTS quest_equip_part_enum(name TEXT PRIMARY KEY,wire_value INTEGER)");
+    for (String table : List.of("AdditionalNpcPopInfosType", "AdditionalNpcPopInfo", "PopGroupInfo")) {
+      sql.execute("CREATE TABLE IF NOT EXISTS " + table
+          + "(row_id INTEGER PRIMARY KEY,_parent_table TEXT,_parent_row_id TEXT,_ordinal TEXT)");
+    }
+    sql.execute("CREATE TABLE IF NOT EXISTS FixedNpc(row_id INTEGER PRIMARY KEY,"
+        + "_parent_table TEXT,_parent_row_id TEXT,_ordinal TEXT,Id TEXT,Position TEXT,Direction TEXT,Scale TEXT)");
+    sql.execute("CREATE TABLE IF NOT EXISTS FixedNpcByQuest(row_id INTEGER PRIMARY KEY,"
+        + "_parent_table TEXT,_parent_row_id TEXT,_ordinal TEXT,Visible TEXT,QuestId TEXT,QuestType TEXT,MinimumDifficulty TEXT)");
   }
 
   private static void prepareRuntimeTables(Database db) throws Exception {
@@ -401,11 +465,11 @@ public final class CrossStageTransferRegression {
       st.execute("CREATE TABLE IF NOT EXISTS vip_effect_status(vip_step TEXT, step_level INTEGER, status_key TEXT, status_value REAL)");
       st.execute("CREATE TABLE IF NOT EXISTS vip_fatigue_rule(vip_step TEXT, step_level INTEGER, bonus INTEGER NOT NULL DEFAULT 0)");
       st.execute("INSERT OR IGNORE INTO vip_fatigue_rule(vip_step, step_level, bonus) VALUES('BRONZE', 1, 0)");
-      st.execute("CREATE TABLE IF NOT EXISTS account_vip(account_id INTEGER PRIMARY KEY, vip_point INTEGER NOT NULL DEFAULT 0, membership_expire TEXT)");
       st.execute("CREATE TABLE IF NOT EXISTS character_fatigue(character_id INTEGER PRIMARY KEY, business_day TEXT NOT NULL, base_spent INTEGER NOT NULL DEFAULT 0, membership_spent INTEGER NOT NULL DEFAULT 0)");
       st.execute("CREATE TABLE IF NOT EXISTS quest_rule_definition(quest_id TEXT PRIMARY KEY, category TEXT NOT NULL, level INTEGER NOT NULL, definition_xml TEXT NOT NULL, source TEXT NOT NULL)");
       st.execute("CREATE TABLE IF NOT EXISTS character_quest_counter(character_id INTEGER NOT NULL, quest_id TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, required_count INTEGER NOT NULL, remaining_count INTEGER NOT NULL, PRIMARY KEY(character_id, quest_id, kind, target))");
       st.execute("ALTER TABLE character_progress ADD COLUMN tutorial_end_at TEXT");
+      installArrivalFixture(st);
     }
   }
 
@@ -413,11 +477,11 @@ public final class CrossStageTransferRegression {
     String today = DailyGrants.businessDay().toString();
     execSql(ctx,
         "INSERT OR REPLACE INTO gameplay_setting(key, value) VALUES"
-            + " ('stage_license.level_unlock','true'),"
+            + " ('warp_spawn_margin','1.0'),('stage_license.level_unlock','true'),"
             + " ('dungeon_entry.enforce_fatigue_in_solo','true'),"
             + " ('dungeon_entry.default_fatigue_cost','1')",
         "INSERT OR IGNORE INTO stage_difficulty_enum(name, wire_value) VALUES('NORMAL', 1)",
-        "INSERT INTO ClassInfo(row_id, ClassType, Id, DefaultQuest) VALUES(1, 1, 'Warrior', '')",
+        "INSERT INTO ClassInfo(row_id, ClassType, Id, ActionListId, StageDefaultActionId, VillageDefaultActionId) VALUES(1, 1, 'WARRIOR', 'WARRIOR_ACTION', 'Stand', 'Stand')",
         "INSERT INTO StageInfo(row_id, Id, StageType, MinimumLevelToGetLicense, OpenAllDifficultiesByLevelUp,"
             + " Level, IsStageLevelByPlayer, EnterLevelRange, MaxDailyPlayCount, RandomSector_Enable, src_file)"
             + " VALUES"
@@ -429,6 +493,10 @@ public final class CrossStageTransferRegression {
             + " (1, 'StageInfo', '1', '0', '" + SECTOR + "', '0,0,0', 'v.sec'),"
             + " (2, 'StageInfo', '2', '0', '" + SECTOR + "', '0,0,0', 'a.sec'),"
             + " (3, 'StageInfo', '3', '0', '" + SECTOR + "', '0,0,0', 'b.sec')",
+        "INSERT INTO WarpGate(row_id, _parent_table, _parent_row_id, Id, Position, Direction)"
+            + " VALUES (1,'Sector','3','WarpFromA','(1,2)','(0,0,1)'),"
+            + " (2,'Sector','3','WarpFromVillage','(2,3)','(0,0,1)'),"
+            + " (3,'Sector','1','WarpFromB','(3,4)','(0,0,1)')",
         "INSERT INTO PopInfo(row_id, _parent_table, _parent_row_id, _parent_type, _ordinal, NpcId,"
             + " Position, Direction, LocationId, TeamId)"
             + " VALUES"
@@ -457,11 +525,12 @@ public final class CrossStageTransferRegression {
   }
 
   private static Session makeSession(
-      long accountId, int charId, String stage, boolean village, EmbeddedChannel channel) {
+      GameContext ctx, long accountId, int charId, String stage, boolean village, EmbeddedChannel channel) {
     Session s = new Session("cross-test-" + charId, channel, Stage.GAME);
+    s.account("u" + accountId);
     s.accountId(accountId);
-    s.characterId(charId);
     s.playerSerial(1000 + charId);
+    s.selectCharacter(ctx.characters().findById(charId));
     s.currentStage(stage);
     s.combatSector(SECTOR);
     s.dungeonDifficulty(1);

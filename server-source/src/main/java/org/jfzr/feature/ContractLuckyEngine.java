@@ -244,6 +244,7 @@ final class ContractLuckyEngine {
           Math.max(0, expiredRound),
           expiredRound,
           nowEpoch);
+      LuckyStateStore.requireExpired(conn, characterId, expiredRound, nowEpoch);
       tx.commit();
       Map<String, Object> fields = new LinkedHashMap<>();
       fields.put("Result", 0);
@@ -265,12 +266,7 @@ final class ContractLuckyEngine {
     }
     insertLuckyRowInTx(conn, characterId, cfg.roundId(), Long.toString(number));
     int mirrorNumber = (int) Math.max(1L, Math.min(99L, number));
-    ContractAndLuckyService.exec(
-        conn,
-        "UPDATE e2_lucky_state SET lucky_number=?, event_active=1, updated_at=? WHERE character_id=?",
-        mirrorNumber,
-        nowEpoch,
-        characterId);
+    LuckyStateStore.chooseNumber(conn, characterId, mirrorNumber, nowEpoch);
     List<P12EconomyService.LuckyRankEntry> ranks = loadLeaderboardInTx(conn, cfg.roundId(), false, 20);
     Map<String, Object> out = new LinkedHashMap<>();
     out.put("Result", 0);
@@ -283,12 +279,8 @@ final class ContractLuckyEngine {
       Connection conn, int characterId, LuckyConfig cfg, int opcode, long nowEpoch, long nowMillis)
       throws SQLException {
     boolean lantern = opcode == ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN;
-    int currentScore = readInt(
-        conn,
-        lantern
-            ? "SELECT lantern_score FROM e2_lucky_state WHERE character_id=?"
-            : "SELECT score FROM e2_lucky_state WHERE character_id=?",
-        characterId);
+    var before = LuckyStateStore.totals(conn, characterId, lantern);
+    int currentScore = before.score();
     if (currentScore > MAX_SCORE_HEADROOM) {
       throw new BusinessRejectionException("score_overflow");
     }
@@ -309,12 +301,7 @@ final class ContractLuckyEngine {
     int myLuckyNumber = readInt(conn, "SELECT lucky_number FROM e2_lucky_state WHERE character_id=?", characterId);
     int tier = computeDrawTier(cfg, lantern, drawn, myLuckyNumber);
     int gain = (int) Math.min(MAX_SCORE_HEADROOM - currentScore + 200L, Math.max(1L, drawn));
-    String stateSql = lantern
-        ? "UPDATE e2_lucky_state SET lantern_draws=lantern_draws+1, lantern_score=lantern_score+?,"
-            + " event_active=1, updated_at=? WHERE character_id=?"
-        : "UPDATE e2_lucky_state SET draw_count=draw_count+1, score=score+?,"
-            + " event_active=1, updated_at=? WHERE character_id=?";
-    ContractAndLuckyService.exec(conn, stateSql, gain, nowEpoch, characterId);
+    LuckyStateStore.updateDraw(conn, characterId, lantern, before, gain, nowEpoch);
 
     int[] lanternCounts = lantern
         ? incrementLanternCountsInTx(conn, characterId, tier - 1, nowEpoch)
@@ -564,6 +551,8 @@ final class ContractLuckyEngine {
         recvStage ? 1 : 0,
         recvLevel ? 1 : 0,
         nowEpoch);
+    LuckyStateStore.requireAffix(conn, characterId, isFixed ? 1 : 0, lockMask, slotsCsv, slots[0],
+        rerolls, rewardRerolls, jackpotFlags, nowEpoch);
   }
 
   private static Map<String, Object> buildAffixReply(

@@ -83,7 +83,7 @@ public final class StageSettlementCodec {
     String localStr = str(packetReader);
     String str2 = str(packetReader);
     expect(packetReader, "ExpReport", OpcodeHash.hash16("Apple::Serializable::ExpReportData"));
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<Long>();
 
     for (int currentIndex = 0; currentIndex < 17; currentIndex++) {
       entries.add(packetReader.u32());
@@ -154,48 +154,41 @@ public final class StageSettlementCodec {
   }
 
   public static StageSettlementCodec.Reward readReward(byte[] payload) {
-    PacketReader packetReader = new PacketReader(payload);
-    expect(packetReader, "RewardItems", 14652);
-    if (packetReader.u32() != 1L) {
+    PacketReader reader = new PacketReader(payload);
+    expect(reader, "RewardItems", 14652);
+    if (reader.u32() != 1L) {
       throw new IllegalArgumentException("Expected one local reward owner");
-    } else if (packetReader.u16() == OpcodeHash.hash16("item_0") && packetReader.u16() == 45978) {
-      String currentStr = str(packetReader);
-      expect(packetReader, "value", 14652);
-      int u32 = (int) packetReader.u32();
-      if (u32 >= 0 && u32 <= 16) {
-        ArrayList entries = new ArrayList();
-
-        for (int currentIndex = 0; currentIndex < u32; currentIndex++) {
-          if (packetReader.u16() != OpcodeHash.hash16("item_" + currentIndex)
-              || packetReader.u16() != OpcodeHash.hash16("Apple::StageRewardItem")) {
-            throw new IllegalArgumentException("Invalid StageRewardItem");
-          }
-
-          int currentU32 = (int) packetReader.u32();
-          if (packetReader.u16() != OpcodeHash.hash16("Item")) {
-            throw new IllegalArgumentException("Missing Item field");
-          }
-
-          int position = packetReader.position();
-          readItem(packetReader);
-          entries.add(
-              new StageSettlementCodec.RewardItem(
-                  currentU32, Arrays.copyOfRange(payload, position, packetReader.position())));
-        }
-
-        String localStr = str(packetReader);
-        int localU32 = (int) packetReader.u32();
-        if (packetReader.remaining() != 0) {
-          throw new IllegalArgumentException("Unread reward suffix");
-        } else {
-          return new StageSettlementCodec.Reward(currentStr, entries, localStr, localU32);
-        }
-      } else {
-        throw new IllegalArgumentException("Invalid rewards count");
-      }
-    } else {
+    }
+    if (reader.u16() != OpcodeHash.hash16("item_0") || reader.u16() != 45978) {
       throw new IllegalArgumentException("Invalid reward owner pair");
     }
+    String player = str(reader);
+    expect(reader, "value", 14652);
+    int count = (int) reader.u32();
+    if (count < 0 || count > 16) {
+      throw new IllegalArgumentException("Invalid rewards count");
+    }
+    var entries = new ArrayList<StageSettlementCodec.RewardItem>();
+    for (int index = 0; index < count; index++) {
+      if (reader.u16() != OpcodeHash.hash16("item_" + index)
+          || reader.u16() != OpcodeHash.hash16("Apple::StageRewardItem")) {
+        throw new IllegalArgumentException("Invalid StageRewardItem");
+      }
+      int type = (int) reader.u32();
+      if (reader.u16() != OpcodeHash.hash16("Item")) {
+        throw new IllegalArgumentException("Missing Item field");
+      }
+      int start = reader.position();
+      readItem(reader);
+      entries.add(new StageSettlementCodec.RewardItem(
+          type, Arrays.copyOfRange(payload, start, reader.position())));
+    }
+    String mvp = str(reader);
+    int card = (int) reader.u32();
+    if (reader.remaining() != 0) {
+      throw new IllegalArgumentException("Unread reward suffix");
+    }
+    return new StageSettlementCodec.Reward(player, entries, mvp, card);
   }
 
   public static byte[] item(EquipmentCodec.Weapon weapon, long itemId) {
@@ -425,7 +418,7 @@ public final class StageSettlementCodec {
   public static record RewardItem(int rewardType, byte[] item) {
     public RewardItem(int rewardType, byte[] item) {
       if (Set.of(0, 1, 2).contains(rewardType) && item != null) {
-        item = (byte[]) item.clone();
+        item = item.clone();
         this.rewardType = rewardType;
         this.item = item;
       } else {

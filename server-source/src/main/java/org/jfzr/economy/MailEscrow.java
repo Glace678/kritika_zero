@@ -26,6 +26,7 @@ import static org.jfzr.economy.MailRows.insertSystemEscrowMail;
 import static org.jfzr.economy.MailRows.loadHeldAttachments;
 import static org.jfzr.economy.MailRows.loadUnclaimedMails;
 import static org.jfzr.economy.MailRows.readMetaSenderAndCurrencies;
+import static org.jfzr.economy.MailRows.markAttachmentsClaimed;
 import static org.jfzr.economy.MailRows.receipt;
 import static org.jfzr.economy.MailService.DEFAULT_SENDER;
 import static org.jfzr.economy.MailService.ensureSchema;
@@ -62,8 +63,7 @@ final class MailEscrow {
               resolved.stackCount(), false, resolved.optionChoice()),
           resolved.stackCount()));
     }
-    EconomyTransaction.change(
-        conn, "UPDATE mail_attachments SET state='CLAIMED' WHERE mail_id=? AND state='HELD'", mailId);
+    markAttachmentsClaimed(conn, mailId, held);
     return grants;
   }
 

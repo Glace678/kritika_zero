@@ -43,6 +43,10 @@ public final class DatabaseLeaseLifecycleRegression {
   public static void main(String[] args) throws Exception {
     Path root = Files.createTempDirectory("db-lease-lifecycle-");
     try {
+      if (args.length == 1 && args[0].equals("--schema-rollback")) {
+        verifyApplySchemaRollbackAndLeaseCleanupOnFailure(root.resolve("apply-schema-rollback.db"));
+        return;
+      }
       verifyNormalEventLoopReuse(root.resolve("reuse.db"));
       verifyConcurrentOpenCloseRace(root, true);
       verifyConcurrentOpenCloseRace(root, false);
@@ -709,6 +713,8 @@ public final class DatabaseLeaseLifecycleRegression {
       }
       runOnLoop(loop, () -> runSelectQuery(db));
       expectCounts(db, 0, 1, 1, "回滚后事件循环后续读租约必须恢复正常复用");
+    } finally {
+      loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
     }
   }
 

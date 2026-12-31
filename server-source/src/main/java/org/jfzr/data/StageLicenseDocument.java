@@ -7,6 +7,8 @@ package org.jfzr.data;
 import java.io.InputStream;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.util.Objects;
 import java.util.ArrayList;
 import java.util.List;
 import javax.xml.stream.XMLInputFactory;
@@ -17,45 +19,111 @@ import org.jfzr.data.StageLicenseRulesImporter.Source;
 final class StageLicenseDocument {
   private StageLicenseDocument() {}
 
-  static void importStream(
-      Connection connection, InputStream input, Source source)
+  private static XMLInputFactory readerFactory() {
+    var factory = XMLInputFactory.newFactory();
+    factory.setProperty("javax.xml.stream.supportDTD", false);
+    factory.setProperty("javax.xml.stream.isSupportingExternalEntities", false);
+    factory.setXMLResolver((publicId, systemId, baseUri, importFileKey) -> {
+      throw new XMLStreamException("External XML references are forbidden");
+    });
+    return factory;
+  }
+
+  static void importStream(Connection connection, InputStream input, Source source)
       throws Exception {
-    XMLInputFactory xmlInputFactory = XMLInputFactory.newFactory();
-    xmlInputFactory.setProperty("javax.xml.stream.supportDTD", false);
-    xmlInputFactory.setProperty("javax.xml.stream.isSupportingExternalEntities", false);
-    xmlInputFactory.setXMLResolver(
-        (publicId, systemId, baseUri, importFileKey) -> {
-          throw new XMLStreamException("External XML references are forbidden");
-        });
-
-    try (PreparedStatement insertStageDifficultyRule =
-            connection.prepareStatement(
-                "INSERT OR IGNORE INTO stage_difficulty_rule(stage_id,difficulty,rule_value,source)"
-                    + " VALUES(?,?,?,?)");
-        PreparedStatement insertQuestStageLicenseReward =
-            connection.prepareStatement(
-                "INSERT OR IGNORE INTO"
-                    + " quest_stage_license_reward(quest_id,event,stage_id,difficulty,source)"
-                    + " VALUES(?,?,?,?,?)");
-        PreparedStatement insertStageDefaultLicense =
-            connection.prepareStatement(
-                "INSERT OR IGNORE INTO stage_default_license(class_code,stage_id,difficulty,source)"
-                    + " VALUES(?,?,?,?)"); ) {
-      XMLStreamReader reader = xmlInputFactory.createXMLStreamReader(input);
-
+    try (var insertRules = connection.prepareStatement("""
+            INSERT OR IGNORE INTO stage_difficulty_rule(stage_id,difficulty,rule_value,source)
+            VALUES(?,?,?,?)
+            """);
+        var readRules = connection.prepareStatement("""
+            SELECT stage_id,difficulty,rule_value,source FROM stage_difficulty_rule
+            WHERE stage_id=? AND difficulty=?
+            """);
+        var insertRewards = connection.prepareStatement("""
+            INSERT OR IGNORE INTO quest_stage_license_reward(quest_id,event,stage_id,difficulty,source)
+            VALUES(?,?,?,?,?)
+            """);
+        var readRewards = connection.prepareStatement("""
+            SELECT quest_id,event,stage_id,difficulty,source FROM quest_stage_license_reward
+            WHERE quest_id=? AND event=? AND stage_id=? AND difficulty=?
+            """);
+        var insertDefaults = connection.prepareStatement("""
+            INSERT OR IGNORE INTO stage_default_license(class_code,stage_id,difficulty,source)
+            VALUES(?,?,?,?)
+            """);
+        var readDefaults = connection.prepareStatement("""
+            SELECT class_code,stage_id,difficulty,source FROM stage_default_license
+            WHERE class_code=? AND stage_id=? AND difficulty=?
+            """)) {
+      var rules = new RowBatch(insertRules, readRules, 2);
+      var rewards = new RowBatch(insertRewards, readRewards, 4);
+      var defaults = new RowBatch(insertDefaults, readDefaults, 3);
+      XMLStreamReader reader = readerFactory().createXMLStreamReader(input);
       try {
-        parseLicenseDocument(
-            reader,
-            source,
-            insertStageDifficultyRule,
-            insertQuestStageLicenseReward,
-            insertStageDefaultLicense);
-
-        insertStageDifficultyRule.executeBatch();
-        insertQuestStageLicenseReward.executeBatch();
-        insertStageDefaultLicense.executeBatch();
+        parseLicenseDocument(reader, source, rules, rewards, defaults);
+        rules.flush();
+        rewards.flush();
+        defaults.flush();
       } finally {
         reader.close();
+      }
+    }
+  }
+
+  // Preserve the original batch order and administrator overrides. A zero update is
+  // legitimate only if the authored key actually exists; new rows must match the write.
+  private static final class RowBatch {
+    private final PreparedStatement insert;
+    private final PreparedStatement read;
+    private final int keys;
+    private final List<String[]> entries = new ArrayList<>();
+
+    RowBatch(PreparedStatement insert, PreparedStatement read, int keys) {
+      this.insert = insert;
+      this.read = read;
+      this.keys = keys;
+    }
+
+    void add(String... values) throws SQLException {
+      for (int i = 0; i < values.length; i++) {
+        insert.setString(i + 1, values[i]);
+      }
+      insert.addBatch();
+      entries.add(values);
+    }
+
+    void flush() throws SQLException {
+      int[] changed = insert.executeBatch();
+      if (changed.length != entries.size()) {
+        throw new SQLException("Incomplete static stage row batch");
+      }
+      for (int index = 0; index < changed.length; index++) {
+        verify(entries.get(index), changed[index]);
+      }
+    }
+
+    private void verify(String[] values, int changed) throws SQLException {
+      if (changed != 0 && changed != 1) {
+        throw new SQLException("Unexpected static stage write count");
+      }
+      for (int i = 0; i < keys; i++) {
+        read.setString(i + 1, values[i]);
+      }
+      try (var row = read.executeQuery()) {
+        if (!row.next()) {
+          throw new SQLException("Static stage rule was not persisted: " + values[0]);
+        }
+        if (changed == 1) {
+          verifyNewRow(row, values);
+        }
+      }
+    }
+
+    private static void verifyNewRow(java.sql.ResultSet row, String[] values) throws SQLException {
+      for (int i = 0; i < values.length; i++) {
+        if (!Objects.equals(row.getString(i + 1), values[i])) {
+          throw new SQLException("Static stage rule changed while writing: " + values[0]);
+        }
       }
     }
   }
@@ -63,7 +131,7 @@ final class StageLicenseDocument {
   private static void batchDefaultLicenses(
       Element element,
       Source source,
-      PreparedStatement insertStageDefaultLicense)
+      RowBatch insertStageDefaultLicense)
       throws Exception {
     for (Element classPair : element.children) {
       if (!(isPair(classPair))) {
@@ -89,8 +157,8 @@ final class StageLicenseDocument {
       XMLStreamReader reader,
       Source source,
       boolean useDefaults,
-      PreparedStatement records,
-      PreparedStatement defaults)
+      RowBatch records,
+      RowBatch defaults)
       throws Exception {
     String recordId = null;
     var stageRules = new ArrayList<Rule>();
@@ -163,7 +231,7 @@ final class StageLicenseDocument {
       Element element,
       String classCode,
       String sourceFile,
-      PreparedStatement statement)
+      RowBatch statement)
       throws Exception {
     for (Element licenseEntry : element.children) {
       Element stageElement = licenseEntry.child("StageId");
@@ -172,11 +240,7 @@ final class StageLicenseDocument {
         String defaultStage = required(stageElement, "default stage").trim();
         String difficulty = required(difficultyElement, "default difficulty").trim();
         if (!defaultStage.isEmpty() && !difficulty.isEmpty()) {
-          statement.setString(1, classCode);
-          statement.setString(2, defaultStage);
-          statement.setString(3, difficulty);
-          statement.setString(4, sourceFile);
-          statement.addBatch();
+          statement.add(classCode, defaultStage, difficulty, sourceFile);
           continue;
         }
 
@@ -224,9 +288,9 @@ final class StageLicenseDocument {
   private static void parseLicenseDocument(
       XMLStreamReader reader,
       Source source,
-      PreparedStatement insertStageDifficultyRule,
-      PreparedStatement insertQuestStageLicenseReward,
-      PreparedStatement insertStageDefaultLicense)
+      RowBatch insertStageDifficultyRule,
+      RowBatch insertQuestStageLicenseReward,
+      RowBatch insertStageDefaultLicense)
       throws Exception {
     while (reader.hasNext()) {
       int eventType = reader.next();
@@ -280,8 +344,8 @@ final class StageLicenseDocument {
   private static void writeLicenseRecord(
       Source source,
       boolean useDefaults,
-      PreparedStatement records,
-      PreparedStatement defaults,
+      RowBatch records,
+      RowBatch defaults,
       String recordId,
       List<Rule> stageRules,
       List<Reward> questRewards)
@@ -295,11 +359,7 @@ final class StageLicenseDocument {
           throw new IllegalArgumentException("Empty stage difficulty for " + recordId);
         }
 
-        records.setString(1, recordId);
-        records.setString(2, currentRule.difficulty);
-        records.setString(3, currentRule.raw);
-        records.setString(4, source.relative);
-        records.addBatch();
+        records.add(recordId, currentRule.difficulty, currentRule.raw, source.relative);
       }
     }
 
@@ -309,12 +369,8 @@ final class StageLicenseDocument {
           throw new IllegalArgumentException("Empty quest license for " + recordId);
         }
 
-        defaults.setString(1, recordId);
-        defaults.setString(2, currentReward.event);
-        defaults.setString(3, currentReward.stage);
-        defaults.setString(4, currentReward.difficulty);
-        defaults.setString(5, source.relative);
-        defaults.addBatch();
+        defaults.add(recordId, currentReward.event, currentReward.stage,
+            currentReward.difficulty, source.relative);
       }
     }
   }

@@ -25,6 +25,7 @@ public final class Locale {
       "ko-KR", "zh-Hans", "zh-Hant", "en-EN", "ja-JP", "ru-RU", "th-TH", "pt-BR",
       "id-ID", "vi-VN", "es-ES", "fr-FR", "de-DE", "tr-TR", "pl-PL", "it-IT");
 
+  private static final Map<String, String> CANONICAL_TAGS = canonicalTags();
   private static final Logger log = LoggerFactory.getLogger(Locale.class);
   private static final Map<String, Map<String, String>> MULTI = new ConcurrentHashMap<>();
   private static volatile Map<String, String> MAP = Map.of();
@@ -116,20 +117,24 @@ public final class Locale {
   private static Map<String, String> readDictionary(Path file) throws IOException {
     // The full original dictionaries retain their normal capacity; a tiny authored pack does not reserve it.
     long bytes = Files.size(file);
-    int capacity = (int) Math.min(400_000, Math.max(16, bytes / 32));
+    int capacity = (int) Math.min(400_000, Math.max(16, bytes / 64));
     int buffer = (int) Math.min(1048576, Math.max(8192, bytes));
     var parsed = new HashMap<String, String>(capacity);
+    // Intern equal text within this dictionary only. The temporary value index dies after parsing;
+    // no global String pool, and neither keys nor translated characters change.
+    var sharedText = new HashMap<String, String>(Math.max(16, capacity / 2));
     try (var reader = new BufferedReader(
         new InputStreamReader(Files.newInputStream(file), StandardCharsets.UTF_8), buffer)) {
       String line;
       while ((line = reader.readLine()) != null) {
-        appendTranslation(line, parsed);
+        appendTranslation(line, parsed, sharedText);
       }
     }
     return Collections.unmodifiableMap(parsed);
   }
 
-  private static boolean appendTranslation(String line, Map<String, String> parsed) {
+  private static boolean appendTranslation(String line, Map<String, String> parsed,
+      Map<String, String> sharedText) {
     if (!(line.length() >= 8 && line.startsWith("tr "))) {
       return false;
     }
@@ -159,13 +164,17 @@ public final class Locale {
     if (key.isEmpty()) {
       return false;
     }
-    parsed.put(key, translation);
+    String existing = sharedText.putIfAbsent(translation, translation);
+    parsed.put(key, existing == null ? translation : existing);
     return true;
   }
 
   public static String zh(String key) {
+    if (key == null || key.isEmpty()) {
+      return null;
+    }
     awaitLoaded();
-    return key != null && !key.isEmpty() ? MAP.get(key) : null;
+    return MAP.get(key);
   }
 
   public static String zhOr(String key, String fallback) {
@@ -193,12 +202,19 @@ public final class Locale {
       return "zh-Hans";
     }
     String lower = localeTag.trim().toLowerCase(java.util.Locale.ROOT);
-    for (String supported : SUPPORTED_LOCALES) {
-      if (supported.toLowerCase(java.util.Locale.ROOT).equals(lower)) {
-        return supported;
-      }
+    String supported = CANONICAL_TAGS.get(lower);
+    if (supported == null) {
+      throw new IllegalArgumentException("Unsupported locale tag: " + localeTag);
     }
-    throw new IllegalArgumentException("Unsupported locale tag: " + localeTag);
+    return supported;
+  }
+
+  private static Map<String, String> canonicalTags() {
+    var tags = new HashMap<String, String>();
+    for (String supported : SUPPORTED_LOCALES) {
+      tags.put(supported.toLowerCase(java.util.Locale.ROOT), supported);
+    }
+    return Map.copyOf(tags);
   }
 
   public static synchronized int reloadLocale(String resourceRoot, String localeTag) {

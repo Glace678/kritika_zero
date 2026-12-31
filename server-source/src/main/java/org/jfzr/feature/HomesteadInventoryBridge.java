@@ -80,7 +80,9 @@ final class HomesteadInventoryBridge {
       throws Exception {
     execSavepoint(connection, "SAVEPOINT " + SINGLE_SOURCE_SAVEPOINT);
     try {
+      long expected = Math.addExact(inventoryCount(connection, owner, itemId), count);
       RewardInventory.give(connection, owner, itemId, count);
+      requireInventoryCount(connection, owner, itemId, expected);
       execSavepoint(connection, "RELEASE SAVEPOINT " + SINGLE_SOURCE_SAVEPOINT);
     } catch (RewardInventory.Full full) {
       rollbackSavepoint(connection, SINGLE_SOURCE_SAVEPOINT);
@@ -224,13 +226,19 @@ final class HomesteadInventoryBridge {
   static void grantItem(
       Connection connection, long owner, String itemId, String tabCode, String grade, int count)
       throws Exception {
+    grantItem(connection, owner, itemId, tabCode, grade, count, false);
+  }
+
+  static void grantItem(
+      Connection connection, long owner, String itemId, String tabCode, String grade, int count,
+      boolean inventoryRequired) throws Exception {
     Phase9Endgame.require(owner > 0 && itemId != null && !itemId.isBlank() && count > 0);
-    if (!hasTable(connection, "character_inventory")) {
-      // Minimal test schemas (e.g. Phase18PlantDisplayProof) omit character_inventory;
-      // p9_goods remains the authoritative ledger in those environments.
+    Set<String> cols = inventoryColumns(connection);
+    if (cols.isEmpty()) {
+      if (inventoryRequired) throw new SQLException("Ordinary homestead inventory is unavailable");
+      // A standalone ledger can deliberately omit character_inventory.
       return;
     }
-    Set<String> cols = inventoryColumns(connection);
     if (!cols.contains("character_id") || !cols.contains("item_id")) {
       throw new IllegalStateException(
           "character_inventory missing required columns: character_id, item_id");
@@ -238,11 +246,27 @@ final class HomesteadInventoryBridge {
     ItemMeta meta = resolveItemMeta(connection, itemId);
     int tab = resolveTabForCode(connection, meta.inventoryTab(), tabCode);
     int capacity = resolveCapacity(connection, owner, tab);
+    long expected = Math.addExact(inventoryCount(connection, owner, itemId), count);
     if (!cols.contains("slot_index") || !cols.contains("tab")) {
       grantMinimal(connection, cols, owner, itemId, tabCode, count, capacity, meta.maxStack());
-      return;
+    } else {
+      grantSlotted(connection, cols, owner, itemId, tab, tabCode, grade, count, capacity, meta);
     }
-    grantSlotted(connection, cols, owner, itemId, tab, tabCode, grade, count, capacity, meta);
+    requireInventoryCount(connection, owner, itemId, expected);
+  }
+
+  private static long inventoryCount(Connection connection, long owner, String itemId)
+      throws SQLException {
+    return Phase9Endgame.one(connection,
+        "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=? AND item_id=?",
+        owner, itemId);
+  }
+
+  private static void requireInventoryCount(Connection connection, long owner, String itemId,
+      long expected) throws SQLException {
+    if (inventoryCount(connection, owner, itemId) != expected) {
+      throw new SQLException("Ordinary homestead inventory reward was not persisted");
+    }
   }
 
   static boolean consumeItemById(Connection connection, long owner, String itemId, int count)
@@ -554,13 +578,14 @@ final class HomesteadInventoryBridge {
       if (add <= 0) {
         continue;
       }
-      Phase9Endgame.require(
-          Phase9Endgame.exec(
-                  connection,
-                  "UPDATE character_inventory SET stack_count=stack_count+? WHERE rowid=?",
-                  add,
-                  row.rowId())
-              == 1);
+      int written = Phase9Endgame.exec(connection,
+          "UPDATE character_inventory SET stack_count=stack_count+? WHERE rowid=? AND stack_count=?",
+          add, row.rowId(), row.stackCount());
+      if (written != 1 || Phase9Endgame.one(connection,
+          "SELECT stack_count FROM character_inventory WHERE rowid=?", row.rowId())
+          != (long) row.stackCount() + add) {
+        throw new SQLException("Ordinary homestead stack increase was not persisted");
+      }
       remaining -= add;
     }
     return remaining;

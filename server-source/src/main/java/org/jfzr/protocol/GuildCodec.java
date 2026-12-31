@@ -21,13 +21,12 @@ public final class GuildCodec {
   public static Map<String, Object> request(int requestIndex, byte[] payload) {
     if (!REQUESTS.contains(requestIndex)) {
       throw new IllegalArgumentException("Not a guild request");
-    } else {
-      byte[] currentPayload = Arrays.copyOf(payload, Math.max(0, payload.length - 3));
-      NativeWireCodec.Wire wire = new NativeWireCodec.Wire(currentPayload, null);
-      visit(requestIndex, wire);
-      wire.finish();
-      return wire.values;
     }
+    byte[] currentPayload = Arrays.copyOf(payload, Math.max(0, payload.length - 3));
+    NativeWireCodec.Wire wire = new NativeWireCodec.Wire(currentPayload, null);
+    visit(requestIndex, wire);
+    wire.finish();
+    return wire.values;
   }
 
   public static byte[] encode(int encodeIndex, Map<String, Object> lookup) {
@@ -125,6 +124,13 @@ public final class GuildCodec {
         wire.string("Memo");
         wire.u64("OidGuild");
         return true;
+      default:
+        return visitGuildApplications(visitIndex, wire);
+    }
+  }
+
+  private static boolean visitGuildApplications(int visitIndex, NativeWireCodec.Wire wire) {
+    switch (visitIndex) {
       case 48053:
         wire.u32("Result");
         wire.objects("ApplicantList", "Apple::GuildApplicant", GuildCodec::applicant);
@@ -167,6 +173,7 @@ public final class GuildCodec {
         return true;
       case 20878:
         visitGuildRosterMemos(wire);
+        return true;
       case 20947:
       case 42501:
         return true;
@@ -177,6 +184,13 @@ public final class GuildCodec {
       case 32185:
         visitGuildSearchPlayers(wire);
         return true;
+      default:
+        return visitGuildRosterDetails(visitIndex, wire);
+    }
+  }
+
+  private static boolean visitGuildRosterDetails(int visitIndex, NativeWireCodec.Wire wire) {
+    switch (visitIndex) {
       case 34327:
         wire.u32("Step");
         wire.objects("MemberList", "Apple::Guild::Member", MiscProtocolCodec::guildMember);
@@ -285,6 +299,13 @@ public final class GuildCodec {
         wire.string("GuildId");
         wire.u32("Result");
         return true;
+      default:
+        return visitGuildBlockedResults(visitIndex, wire);
+    }
+  }
+
+  private static boolean visitGuildBlockedResults(int visitIndex, NativeWireCodec.Wire wire) {
+    switch (visitIndex) {
       case 37745:
       case 59588:
         wire.u32("Result");

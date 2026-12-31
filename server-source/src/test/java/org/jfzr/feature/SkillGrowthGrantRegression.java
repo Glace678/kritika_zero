@@ -9,6 +9,12 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.ClassSkillDao;
+import org.jfzr.data.dao.CharacterTutorialDao;
 import org.jfzr.data.dao.SkillGrowthDao;
 
 public final class SkillGrowthGrantRegression {
@@ -87,6 +93,10 @@ public final class SkillGrowthGrantRegression {
   }
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && args[0].equals("--ordinary-skill-status-tutorial")) {
+      ordinarySkillStatusTutorial(Path.of(args[1]));
+      return;
+    }
     if (args.length == 2 && args[0].equals("--static-catalog")) {
       staticClassCatalog(Path.of(args[1]));
       return;
@@ -113,6 +123,90 @@ public final class SkillGrowthGrantRegression {
     System.out.println("PASS actual skill grants with two ignored writes, exact rollback, retry" +
         " and no duplicate event");
   }
+  private static void ordinarySkillStatusTutorial(Path path) throws Exception {
+    require(!Files.exists(path), "fresh ordinary fixture only");
+    try (var db = new Database(path.toString())) {
+      try (var connection = db.open()) {
+        schema(connection);
+        seedOrdinaryViews(connection);
+      }
+      ordinarySkillViews(db);
+      ordinaryTutorialViews(db);
+    }
+    System.out.println("ORDINARY_SKILL_STATUS_TUTORIAL unchanged slot/transfer/status/tutorial views");
+  }
+
+  private static void seedOrdinaryViews(Connection connection) throws SQLException {
+    try (var sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE character_quick_slot_state(character_id INTEGER PRIMARY KEY)");
+      sql.execute("CREATE TABLE character_item_quick_slot(character_id INTEGER)");
+      sql.execute("CREATE TABLE promotion_default_quick_slot(class_id TEXT,slot INTEGER,skill_id TEXT)");
+      sql.execute("INSERT INTO promotion_default_quick_slot VALUES('Warrior',1,'A'),('Warrior',2,'B')");
+      sql.execute("INSERT INTO game_character VALUES(81,1,0,3),(82,1,0,3)");
+      sql.execute("""
+          INSERT INTO Skill VALUES('A','Warrior','','ACTIVE',0,1,0,9,2,NULL),
+            ('B','Guest','Warrior|Guest','ACTIVE',0,1,0,9,2,NULL),
+            ('C','Other','','ACTIVE',0,1,0,9,2,NULL),('Unknown','UNKNOWN','','ACTIVE',0,1,0,9,2,NULL)
+          """);
+      sql.execute("""
+          INSERT INTO character_skill VALUES
+            (81,'A',1,NULL,'initial','2025-01-01','2025-01-02'),
+            (81,'B',1,NULL,'initial','2025-01-01','2025-01-01'),
+            (82,'A',1,NULL,'initial','2025-01-01','2025-01-01'),
+            (82,'B',1,NULL,'initial','2025-01-01','2025-01-01'),
+            (82,'C',1,NULL,'initial','2025-01-01','2025-01-01'),
+            (82,'Unknown',1,NULL,'initial','2025-01-01','2025-01-01'),
+            (82,'Missing',1,NULL,'initial','2025-01-01','2025-01-01'),
+            (82,'RoleSkill_Fixture',1,NULL,'initial','2025-01-01','2025-01-01')
+          """);
+      sql.execute("CREATE TABLE character_progress(character_id INTEGER PRIMARY KEY,tutorial_done INTEGER)");
+      sql.execute("INSERT INTO character_progress VALUES(81,1),(82,0)");
+      sql.execute("CREATE TABLE tutorial_progress_marker(tutorial_id TEXT PRIMARY KEY,enabled INTEGER)");
+      sql.execute("INSERT INTO tutorial_progress_marker VALUES('Auto',1),('Manual',0)");
+      sql.execute("""
+          CREATE TABLE character_tutorial_state(character_id INTEGER,tutorial_id TEXT,
+            PRIMARY KEY(character_id,tutorial_id))
+          """);
+    }
+  }
+
+  private static void ordinarySkillViews(Database db) {
+    var skills = new ClassSkillDao(db);
+    skills.ensureInitialSkills(81, "Warrior");
+    skills.ensureInitialSkills(82, "Warrior");
+    require(skills.slotOrderMap(81).isEmpty(), "adjusted slots must not be populated");
+    require(skills.slotOrderMap(82).equals(Map.of(1, "A", 2, "B")), "default slots");
+    require(skills.transferSkillIds(82, "Warrior").equals(List.of("B", "C")), "exact transfer skill order");
+    require(skills.transferSkillIds(82, "").isEmpty(), "blank class");
+    require(skills.transferSkillIds(99, "Warrior").isEmpty(), "missing role");
+    skills.setSlotOrder(82, "A", 2);
+    require(skills.slotOrderMap(82).equals(Map.of(1, "B", 2, "A")), "slot collision swap");
+    skills.setSlotOrder(82, "A", 0);
+    require(skills.slotOrderMap(82).equals(Map.of(1, "B")), "slot removal");
+    skills.ensureInitialSkills(82, "Warrior");
+    require(skills.slotOrderMap(82).equals(Map.of(1, "B")), "saved adjustment survives initialization");
+    require(skills.slotOrderMap(81).isEmpty(), "second role unaffected");
+    System.out.println("ORDINARY_SKILL adjusted/default/swap/clear/reinit/transfer/hole/other role");
+  }
+
+  private static void ordinaryTutorialViews(Database db) {
+    var tutorial = new CharacterTutorialDao(db);
+    var done = tutorial.state(81);
+    var open = tutorial.state(82);
+    require(done.tutorialDone() && done.managed().equals(Set.of("Auto", "Manual"))
+        && done.markers().equals(Set.of("Auto")), "completed auto marker");
+    require(!open.tutorialDone() && open.managed().equals(done.managed())
+        && open.markers().isEmpty(), "unfinished tutorial");
+    require(!tutorial.state(99).tutorialDone() && tutorial.state(99).markers().isEmpty(), "missing progress");
+    tutorial.report(82, "Manual");
+    tutorial.report(82, "Manual");
+    tutorial.report(82, "Custom");
+    require(tutorial.state(82).markers().equals(Set.of("Manual", "Custom")), "manual and custom reports");
+    require(tutorial.derivedMarkers(82).equals(Set.of("Manual")), "derived marker intersection");
+    require(tutorial.state(81).equals(done), "independent tutorial");
+    System.out.println("ORDINARY_TUTORIAL done/open/missing/report/replay/custom/derived/other role");
+  }
+
   private static void staticClassCatalog(Path path) throws Exception {
     require(path.getFileName().toString().equals("class-skill-static-only.sqlite")
         && Files.isRegularFile(path), "isolated static projection only");

@@ -41,7 +41,9 @@ public final class Phase19StatusProjectionProof {
       if (!stats.equals(Map.of("Armor", armor, "AttackPower", attack))) {
         throw new AssertionError("unsupported optional field changed the panel: " + stats);
       }
-      System.out.println("Equipment: optional unknown/text/non-finite fields omitted; independent real stats retained PASS");
+      System.out.println("Equipment: optional unknown/text/non-finite fields omitted; "
+          + "independent real stats retained PASS");
+      combatPower(db);
     }
     verifyBaseStatusPanelDeduplication();
   }
@@ -188,4 +190,57 @@ public final class Phase19StatusProjectionProof {
       st.execute(sql);
     }
   }
+
+  private static void combatPower(Database db) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, BaseStatusId TEXT)");
+      sql.execute("INSERT INTO ClassInfo VALUES (1,'Fixture','Strength'),(2,'Fixture','Other'),(3,'NoPrimary',NULL)");
+      sql.execute("CREATE TABLE stage_combat_power_setting(key TEXT PRIMARY KEY,value REAL NOT NULL,source TEXT NOT NULL)");
+      sql.execute("CREATE TABLE stage_combat_power_critical_requirement(level INTEGER PRIMARY KEY,required_rating REAL NOT NULL,source TEXT NOT NULL)");
+      sql.execute("INSERT INTO stage_combat_power_critical_requirement VALUES (1,10,'fixture')");
+      sql.execute("""
+          INSERT INTO stage_combat_power_setting VALUES
+          ('percent',100,'fixture'),('attack_factor',1,'fixture'),('primary_step',10,'fixture'),
+          ('primary_step_bonus',0.1,'fixture'),('primary_linear',0,'fixture'),
+          ('critical_BaseProbability',0.1,'fixture'),('critical_DeltaPerValueDiff',0.2,'fixture'),
+          ('critical_Min',0,'fixture'),('critical_Max',1,'fixture')
+          """);
+    }
+    var power = new StageCombatPowerCalculator(db);
+    var stats = Map.of("AttackPower", 100d, "AttackSpeed", 1d, "CriticalRating", 10d,
+        "CriticalDamageRate", 1.5d, "Strength", 20d, "Other", 50d);
+    assertPower(126f, power.calculate("Fixture", 1, stats));
+    assertPower(105f, power.calculate("NoPrimary", 1, stats));
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("UPDATE stage_combat_power_setting SET value=2 WHERE key='attack_factor'");
+    }
+    assertPower(252f, power.calculate("Fixture", 1, stats));
+    expectPowerFailure(power, "Unknown", 1, stats, "Unknown combat power class");
+    expectPowerFailure(power, "Fixture", 2, stats, "Missing critical rating requirement for level2");
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("DELETE FROM stage_combat_power_setting");
+    }
+    expectPowerFailure(power, "Fixture", 1, stats, "Missing combat power settingpercent");
+    System.out.println("Combat power: class ordering, null primary, fresh catalogue and missing rules PASS");
+  }
+
+  private static void assertPower(float expected, float actual) {
+    if (Float.floatToIntBits(expected) != Float.floatToIntBits(actual)) {
+      throw new AssertionError("combat power changed: " + expected + " vs " + actual);
+    }
+  }
+
+  private static void expectPowerFailure(StageCombatPowerCalculator power, String role, int level,
+      Map<String, Double> stats, String details) {
+    try {
+      power.calculate(role, level, stats);
+    } catch (IllegalStateException expected) {
+      if (expected.getCause() != null && details.equals(expected.getCause().getMessage())) {
+        return;
+      }
+      throw expected;
+    }
+    throw new AssertionError("Missing authored combat rule did not fail: " + details);
+  }
+
 }

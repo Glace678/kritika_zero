@@ -137,7 +137,7 @@ public final class PromotionMigration {
       }
     }
 
-    if (insertLocalPromotionMentors(connection, lookup, entries) == 0) {
+    if (recordLocalPromotionMentors(connection, lookup, entries) == 0) {
       // A valid but unrelated resource must not permanently suppress a later matching import.
       return;
     }
@@ -160,71 +160,95 @@ public final class PromotionMigration {
 
     try (listing) {
       for (Path file : listing.filter(input -> input.toString().endsWith(".xml")).toList()) {
-        NodeList items = QuestRulesDao.document(file).getElementsByTagName("item");
-        for (int index = 0; index < items.getLength(); index++) {
-          Element element = (Element) items.item(index);
-          if (!element.getAttribute("type").equals("Apple::Sdb::ActionInfo::State")) {
-            continue;
-          }
-
-          QuestRulesDao.Value state = QuestRulesDao.read(element);
-          if (!state.value("Id").equals("SummonFixedNpc")) {
-            continue;
-          }
-
-          String id = state.child("Params").pairs().get("Id");
-          if (id != null && !id.isBlank()) {
-            lookup.put(id, path.relativize(file).toString());
-          }
-        }
+        readSummonNpcAction(path, lookup, file);
       }
     }
   }
 
-  private static int insertLocalPromotionMentors(
-      Connection connection, HashMap<String, String> lookup, List<String> entries) throws Exception {
-    int inserted = 0;
-    for (String currentText : entries) {
-      QuestRulesDao.Rule rule = QuestRulesDao.find(connection, currentText);
-      String localValue = rule.root().value("AcceptNpc");
-      if (lookup.containsKey(localValue) && localValue.equals(rule.root().value("CompleteNpc"))) {
-        for (String localText : rule.root().child("StageIds").strings()) {
-          inserted += insertTrainStageMentor(connection, lookup, currentText, localText, localValue);
-        }
-      }
-    }
-    return inserted;
-  }
-
-  private static int insertTrainStageMentor(
-      Connection connection,
-      HashMap<String, String> lookup,
-      String currentText,
-      String localText,
-      String localValue)
+  private static void readSummonNpcAction(Path root, HashMap<String, String> lookup, Path file)
       throws Exception {
-    try (PreparedStatement insertPromotionLocalNpc =
-        connection.prepareStatement(
-            "INSERT OR IGNORE INTO promotion_local_npc SELECT ?,?,?,? WHERE"
-                + " EXISTS(SELECT 1 FROM StageInfo WHERE Id=? AND"
-                + " StageSelectUIType='TRAIN')")) {
-      insertPromotionLocalNpc.setString(1, currentText);
-      insertPromotionLocalNpc.setString(2, localText);
-      insertPromotionLocalNpc.setString(3, localValue);
-      insertPromotionLocalNpc.setString(4, lookup.get(localValue));
-      insertPromotionLocalNpc.setString(5, localText);
-      return insertPromotionLocalNpc.executeUpdate();
+    NodeList items = QuestRulesDao.document(file).getElementsByTagName("item");
+    for (int index = 0; index < items.getLength(); index++) {
+      Element element = (Element) items.item(index);
+      if (!element.getAttribute("type").equals("Apple::Sdb::ActionInfo::State")) {
+        continue;
+      }
+      QuestRulesDao.Value state = QuestRulesDao.read(element);
+      if (!state.value("Id").equals("SummonFixedNpc")) {
+        continue;
+      }
+      String mentor = state.child("Params").pairs().get("Id");
+      if (mentor != null && !mentor.isBlank()) {
+        lookup.put(mentor, root.relativize(file).toString());
+      }
+    }
+  }
+
+  private static int recordLocalPromotionMentors(
+      Connection connection, HashMap<String, String> lookup, List<String> quests) throws Exception {
+    int recorded = 0;
+    for (String quest : quests) {
+      QuestRulesDao.Rule rule = QuestRulesDao.find(connection, quest);
+      String trainer = rule.root().value("AcceptNpc");
+      if (!lookup.containsKey(trainer) || !trainer.equals(rule.root().value("CompleteNpc"))) {
+        continue;
+      }
+      for (String stage : rule.root().child("StageIds").strings()) {
+        recorded += recordTrainStageMentor(connection, quest, stage, trainer, lookup.get(trainer));
+      }
+    }
+    return recorded;
+  }
+
+  private static int recordTrainStageMentor(Connection connection, String quest, String stage,
+      String trainer, String source) throws Exception {
+    String insertSql = "INSERT OR IGNORE INTO promotion_local_npc VALUES(?,?,?,?)";
+    String receiptSql = "SELECT p.source FROM StageInfo s LEFT JOIN promotion_local_npc p"
+        + " ON p.quest_id=? AND p.stage_id=s.Id AND p.npc_id=?"
+        + " WHERE s.Id=? AND s.StageSelectUIType='TRAIN' LIMIT 1";
+    try (var receipt = connection.prepareStatement(receiptSql);
+        var insert = connection.prepareStatement(insertSql)) {
+      receipt.setString(1, quest);
+      receipt.setString(2, trainer);
+      receipt.setString(3, stage);
+      try (var rows = receipt.executeQuery()) {
+        if (!rows.next()) {
+          return 0;
+        }
+        if (rows.getString(1) != null) {
+          // A previously imported eligible local trainer already satisfies this key.
+          return 1;
+        }
+      }
+      insert.setString(1, quest);
+      insert.setString(2, stage);
+      insert.setString(3, trainer);
+      insert.setString(4, source);
+      if (insert.executeUpdate() != 1) {
+        throw new java.sql.SQLException("Promotion local trainer was not stored");
+      }
+      try (var rows = receipt.executeQuery()) {
+        if (!rows.next() || !source.equals(rows.getString(1))) {
+          throw new java.sql.SQLException("Promotion local trainer receipt changed");
+        }
+      }
+      return 1;
     }
   }
 
   private static void matchCanonicalTrialMentors(Connection connection, Statement statement)
       throws Exception {
-    String insertSql = "INSERT OR IGNORE INTO promotion_trial_mentor SELECT ?,n.Id,?,? FROM Npc n JOIN"
-        + " PopInfo p ON p.NpcId=n.Id JOIN Sector s ON CAST(p._parent_row_id AS INTEGER)=s.row_id"
+    String candidate = " FROM Npc n JOIN PopInfo p ON p.NpcId=n.Id"
+        + " JOIN Sector s ON CAST(p._parent_row_id AS INTEGER)=s.row_id"
         + " JOIN StageInfo t ON CAST(s._parent_row_id AS INTEGER)=t.row_id"
         + " WHERE n.ActionListId=? AND t.Id=? AND p._parent_type='Apple::Sdb::Sector'";
+    String insertSql = "INSERT OR IGNORE INTO promotion_trial_mentor SELECT ?,n.Id,?,?" + candidate;
+    String receiptSql = "SELECT 1" + candidate
+        + " AND NOT EXISTS(SELECT 1 FROM promotion_trial_mentor m"
+        + " WHERE m.stage_id=t.Id AND m.npc_id=n.Id AND m.trainer_id=?) LIMIT 1";
     try (var rows = statement.executeQuery("SELECT DISTINCT stage_id,npc_id,source FROM promotion_local_npc");
-        var insert = connection.prepareStatement(insertSql)) {
+        var insert = connection.prepareStatement(insertSql);
+        var receipt = connection.prepareStatement(receiptSql)) {
       while (rows.next()) {
         String stage = rows.getString(1);
         String trainer = rows.getString(2);
@@ -237,6 +261,19 @@ public final class PromotionMigration {
         insert.setString(4, action);
         insert.setString(5, stage);
         insert.executeUpdate();
+        requireTrialMentors(receipt, action, stage, trainer);
+      }
+    }
+  }
+
+  private static void requireTrialMentors(PreparedStatement receipt, String action, String stage,
+      String trainer) throws Exception {
+    receipt.setString(1, action);
+    receipt.setString(2, stage);
+    receipt.setString(3, trainer);
+    try (var missing = receipt.executeQuery()) {
+      if (missing.next()) {
+        throw new java.sql.SQLException("Promotion trial mentor was not stored");
       }
     }
   }

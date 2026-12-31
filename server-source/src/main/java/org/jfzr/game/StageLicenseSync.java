@@ -9,7 +9,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -25,93 +24,65 @@ public final class StageLicenseSync {
   private StageLicenseSync() {}
 
   public static Packet rewrite(GameContext gameContext, Session clientSession, Packet packet) {
-    if (packet.opcode() == 3064) {
-      return rewriteRoleLicenses(gameContext, clientSession, packet);
+    if (packet.opcode() == 3064 && !clientSession.account().isBlank()) {
+      return rewriteCharacter(gameContext, clientSession, packet);
     }
-
     if (packet.opcode() == 21494 && clientSession.characterId() > 0) {
-      return new Packet(
-          packet.opcode(),
-          StageLicenseCodec.licenses(
-              gameContext.stageLicenses().refresh((long) clientSession.characterId())));
+      return new Packet(packet.opcode(),
+          StageLicenseCodec.licenses(gameContext.stageLicenses().refresh(clientSession.characterId())));
     }
-
     if (packet.opcode() == 36249 && clientSession.currentStage() != null) {
-      var combat = clientSession.stageRoom().combat();
-      var tower = combat.hasTower() ? combat.tower() : null;
-      int number =
-          tower == null
-              ? gameContext
-                  .stageInfos()
-                  .effectiveStageLevel(clientSession.currentStage(), clientSession.characterId())
-              : tower.level();
-      return new Packet(
-          packet.opcode(),
-          StageLicenseCodec.start(
-              packet.body(),
-              clientSession.currentStage(),
-              clientSession.dungeonDifficulty(),
-              number));
+      return rewriteStart(gameContext, clientSession, packet);
     }
-
     return packet;
   }
 
-  private static Packet rewriteRoleLicenses(
-      GameContext gameContext, Session clientSession, Packet packet) {
-    if (clientSession.account().isBlank()) {
-      return packet;
-    }
-
-    PacketReader packetReader = new PacketReader(packet.body());
-    QuestCodec.readString(packetReader);
-    String characterName = QuestCodec.readString(packetReader);
-    CharacterDao.Character character =
-        gameContext.characters().findByLoginAndName(clientSession.account(), characterName);
+  private static Packet rewriteCharacter(GameContext context, Session session, Packet packet) {
+    var reader = new PacketReader(packet.body());
+    QuestCodec.readString(reader);
+    String name = QuestCodec.readString(reader);
+    var character = context.characters().findByLoginAndName(session.account(), name);
     if (character == null) {
       return packet;
     }
-
-    List<StageLicenseDao.License> entries = gameContext.stageLicenses().refresh(character.id());
-    if (character.id() == (long) clientSession.characterId()) {
-      Map<String, Integer> orderedLookup = new LinkedHashMap<>();
-      for (StageLicenseDao.License currentLicense : entries) {
-        orderedLookup.put(currentLicense.stageId(), currentLicense.wire());
+    List<StageLicenseDao.License> entries = context.stageLicenses().refresh(character.id());
+    if (character.id() == session.characterId()) {
+      var ordered = new LinkedHashMap<String, Integer>();
+      for (var license : entries) {
+        ordered.put(license.stageId(), license.wire());
       }
-      clientSession.stageLicenseWires(character.id(), orderedLookup);
+      session.stageLicenseWires(character.id(), ordered);
     }
-
-    return new Packet(
-        packet.opcode(),
-        StageLicenseCodec.partial(clientSession.account(), characterName, entries));
+    return new Packet(packet.opcode(), StageLicenseCodec.partial(session.account(), name, entries));
   }
 
-  public static void publish(GameContext gameContext, Session clientSession) {
-    if (clientSession.characterId() <= 0) {
+  private static Packet rewriteStart(GameContext context, Session session, Packet packet) {
+    var combat = session.stageRoom().combat();
+    var tower = combat.hasTower() ? combat.tower() : null;
+    int level = tower == null
+        ? context.stageInfos().effectiveStageLevel(session.currentStage(), session.characterId())
+        : tower.level();
+    return new Packet(packet.opcode(), StageLicenseCodec.start(packet.body(),
+        session.currentStage(), session.dungeonDifficulty(), level));
+  }
+
+  public static void publish(GameContext context, Session session) {
+    if (session.characterId() <= 0) {
       return;
     }
-
-    List<StageLicenseDao.License> entries =
-        gameContext.stageLicenses().refresh((long) clientSession.characterId());
-    Map<String, Integer> lookup =
-        clientSession.stageLicenseCharacterId() == (long) clientSession.characterId()
-            ? clientSession.stageLicenseWires()
-            : Map.of();
-    Map<String, Integer> orderedLookup = new LinkedHashMap<>();
-
-    for (StageLicenseDao.License currentLicense : entries) {
-      orderedLookup.put(currentLicense.stageId(), currentLicense.wire());
-      if (!Objects.equals(lookup.get(currentLicense.stageId()), currentLicense.wire())) {
-        gameContext.sendPacket(
-            clientSession, new Packet(36990, StageLicenseCodec.changed(currentLicense)));
+    List<StageLicenseDao.License> entries = context.stageLicenses().refresh(session.characterId());
+    Map<String, Integer> lookup = session.stageLicenseCharacterId() == session.characterId()
+        ? session.stageLicenseWires() : Map.of();
+    var ordered = new LinkedHashMap<String, Integer>();
+    for (var license : entries) {
+      ordered.put(license.stageId(), license.wire());
+      if (!Objects.equals(lookup.get(license.stageId()), license.wire())) {
+        context.sendPacket(session, new Packet(36990, StageLicenseCodec.changed(license)));
       }
     }
-
-    clientSession.stageLicenseWires((long) clientSession.characterId(), orderedLookup);
-    gameContext.sendPacket(clientSession, new Packet(21494, StageLicenseCodec.licenses(entries)));
-    log.info(
-        "[stage-license] char={} synchronized {} persistent stage licenses",
-        clientSession.characterId(),
-        entries.size());
+    session.stageLicenseWires(session.characterId(), ordered);
+    context.sendPacket(session, new Packet(21494, StageLicenseCodec.licenses(entries)));
+    log.info("[stage-license] char={} synchronized {} persistent stage licenses",
+        session.characterId(), entries.size());
   }
 }

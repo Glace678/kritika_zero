@@ -65,28 +65,20 @@ final class LedgerSchema {
 
   static void install(Connection connection) throws SQLException {
     try (var statement = connection.createStatement()) {
-      try (var rows = statement.executeQuery("PRAGMA foreign_keys")) {
-        if (!rows.next() || rows.getInt(1) != 1) {
-          throw new SQLException("Ledger requires SQLite foreign keys");
-        }
-      }
+      requireForeignKeys(statement);
       statement.execute("""
           CREATE TABLE IF NOT EXISTS economy_ledger_version (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL
           ) STRICT
           """);
-      try (var rows = statement.executeQuery("SELECT version FROM economy_ledger_version WHERE singleton=1")) {
-        if (rows.next()) {
-          int version = rows.getInt(1);
-          if (version == CURRENT_VERSION) {
-            return;
-          }
-          if (version == 1) {
-            migrateV1ToV2(statement);
-            return;
-          }
-          throw new SQLException("Unsupported ledger version");
+      Integer version = recordedVersion(statement);
+      if (version != null) {
+        if (version == 1) {
+          migrateV1ToV2(statement);
+        } else if (version != CURRENT_VERSION) {
+          throw new SQLException("Unsupported ledger version: " + version);
         }
+        return;
       }
       statement.execute(CREATE_TRANSACTION);
       statement.execute(createJournalSql("economy_double_entry_journal"));
@@ -96,7 +88,27 @@ final class LedgerSchema {
       immutable(statement, "economy_ledger_tx",
           "tx_id=NEW.tx_id OR request_key=NEW.request_key");
       immutable(statement, "economy_uid_split", "child_uid=NEW.child_uid");
-      statement.execute("INSERT INTO economy_ledger_version VALUES(1," + CURRENT_VERSION + ")");
+      publishVersion(statement, "INSERT INTO economy_ledger_version VALUES(1," + CURRENT_VERSION + ")");
+    }
+  }
+
+  private static void requireForeignKeys(Statement statement) throws SQLException {
+    try (var rows = statement.executeQuery("PRAGMA foreign_keys")) {
+      if (!rows.next() || rows.getInt(1) != 1) {
+        throw new SQLException("Ledger requires SQLite foreign keys");
+      }
+    }
+  }
+
+  private static Integer recordedVersion(Statement statement) throws SQLException {
+    try (var rows = statement.executeQuery("SELECT version FROM economy_ledger_version WHERE singleton=1")) {
+      return rows.next() ? rows.getInt(1) : null;
+    }
+  }
+
+  private static void publishVersion(Statement statement, String sql) throws SQLException {
+    if (statement.executeUpdate(sql) != 1 || !Integer.valueOf(CURRENT_VERSION).equals(recordedVersion(statement))) {
+      throw new SQLException("Ledger schema version was not persisted");
     }
   }
 
@@ -125,7 +137,7 @@ final class LedgerSchema {
         throw new SQLException("Ledger v1->v2 migration foreign key check failed");
       }
     }
-    statement.execute("UPDATE economy_ledger_version SET version=" + CURRENT_VERSION + " WHERE singleton=1");
+    publishVersion(statement, "UPDATE economy_ledger_version SET version=" + CURRENT_VERSION + " WHERE singleton=1");
   }
 
   private static void installCustody(Statement statement) throws SQLException {

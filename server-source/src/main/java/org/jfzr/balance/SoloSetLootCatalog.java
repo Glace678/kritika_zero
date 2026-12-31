@@ -6,11 +6,13 @@
 package org.jfzr.balance;
 
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.regex.Pattern;
 import org.jfzr.balance.SoloLootPolicy.Owner;
@@ -83,7 +85,6 @@ final class SoloSetLootCatalog {
         }
       }
     }
-    var out = new TreeMap<String, Map<String, List<Piece>>>();
     // These are statically defined equipment, not random templates that need generated stats.
     try (var statement =
         connection.prepareStatement(
@@ -102,32 +103,32 @@ final class SoloSetLootCatalog {
       statement.setInt(2, floor);
       statement.setInt(3, ceiling);
       statement.setInt(4, owner.cls());
-      int best = -1;
       try (var currentRows = statement.executeQuery()) {
-        while (currentRows.next()) {
-          int lv = currentRows.getInt(5);
-          if (best >= 0 && lv < best) {
-            break;
-          }
-
-          if (!wearableSetLevel(currentRows.getString(6), owner.level())) {
-            continue;
-          }
-          String set = currentRows.getString(3), part = currentRows.getString(4);
-          best = lv;
-          var piece =
-              new Piece(
-                  currentRows.getLong(1),
-                  currentRows.getString(2),
-                  set,
-                  part,
-                  lv,
-                  owned.contains(set + "/" + part));
-          out.computeIfAbsent(set, ignoredSet -> new TreeMap<>())
-              .computeIfAbsent(part, ignoredPart -> new ArrayList<>())
-              .add(piece);
-        }
+        return readSetPool(currentRows, owner.level(), owned);
       }
+    }
+  }
+
+  private static Map<String, Map<String, List<Piece>>> readSetPool(
+      ResultSet rows, int ownerLevel, Set<String> owned) throws SQLException {
+    var out = new TreeMap<String, Map<String, List<Piece>>>();
+    int best = -1;
+    while (rows.next()) {
+      int level = rows.getInt(5);
+      if (best >= 0 && level < best) {
+        break;
+      }
+      if (!wearableSetLevel(rows.getString(6), ownerLevel)) {
+        continue;
+      }
+      String set = rows.getString(3);
+      String part = rows.getString(4);
+      best = level;
+      var piece = new Piece(rows.getLong(1), rows.getString(2), set, part, level,
+          owned.contains(set + "/" + part));
+      out.computeIfAbsent(set, ignoredSet -> new TreeMap<>())
+          .computeIfAbsent(part, ignoredPart -> new ArrayList<>())
+          .add(piece);
     }
     return out;
   }

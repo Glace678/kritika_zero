@@ -31,6 +31,9 @@ final class CrossStageTransfer {
 
   private record CrossStageTarget(String stageType, float[] spawn) {}
 
+  private record Transition(long characterId, String fromStage, String fromSector, String fromGate,
+      String toStage, String toSector, String toGate, String type, long at) {}
+
   private static final String CROSS_STAGE_LINK_SQL =
       "SELECT DISTINCT target.StageId, target.SectorId, target.WarpGateId"
           + " FROM WarpGate origin"
@@ -199,7 +202,10 @@ final class CrossStageTransfer {
         StageEntryResourceTxn.recordEntryInTxn(
             conn, charId, destination.stageId(), difficulty, originVillage, returnPoint);
       }
-      upsertWarpTransition(conn, charId, fromStage, fromSector, fromGate, destination, false);
+      ensureWarpTransitionTable(conn);
+      var transition = transition(charId, fromStage, fromSector, fromGate, destination, "STAGE");
+      storeTransition(conn, transition);
+      requireTransition(conn, transition);
     };
     DungeonEntry.Consumption consumption = DungeonEntry.authorizeCrossStage(
         game.ctx, session, destination.stageId(), difficulty, fromStage, persistHook);
@@ -339,8 +345,10 @@ final class CrossStageTransfer {
     try (Connection conn = game.ctx.database().open()) {
       ensureWarpTransitionTable(conn);
       try (WriteTxn txn = WriteTxn.withFiveSecondWait(conn)) {
-        upsertWarpTransitionInTxn(conn, charId, fromStage, fromSector, fromGate, dest, true);
-        recordVillageEnterInTxn(conn, charId, dest.stageId());
+        var transition = transition(charId, fromStage, fromSector, fromGate, dest, "VILLAGE");
+        storeTransition(conn, transition);
+        game.ctx.progress().recordVillageEnter(conn, charId, dest.stageId(), false);
+        requireTransition(conn, transition);
         txn.commit();
         return true;
       }
@@ -360,55 +368,59 @@ final class CrossStageTransfer {
     }
   }
 
-  private static void upsertWarpTransition(
-      Connection conn, long charId, String fromStage, String fromSector,
-      String fromGate, StageInfoDao.Destination dest, boolean toVillage) throws SQLException {
-    ensureWarpTransitionTable(conn);
-    upsertWarpTransitionInTxn(conn, charId, fromStage, fromSector, fromGate, dest, toVillage);
+  private static Transition transition(long characterId, String stage, String sector, String gate,
+      StageInfoDao.Destination destination, String type) {
+    return new Transition(characterId, stage, sector, gate, destination.stageId(), destination.sectorId(),
+        destination.gateId(), type, System.currentTimeMillis());
   }
 
-  private static void upsertWarpTransitionInTxn(
-      Connection conn, long charId, String fromStage, String fromSector,
-      String fromGate, StageInfoDao.Destination dest, boolean toVillage) throws SQLException {
-    String sql =
-        "INSERT INTO character_warp_transition VALUES(?,?,?,?,?,?,?,?,?)"
-            + " ON CONFLICT(character_id) DO UPDATE SET"
-            + " from_stage=excluded.from_stage, from_sector=excluded.from_sector, from_gate=excluded.from_gate,"
-            + " to_stage=excluded.to_stage, to_sector=excluded.to_sector, to_gate=excluded.to_gate,"
-            + " transition_type=excluded.transition_type, transitioned_at=excluded.transitioned_at";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, charId);
-      ps.setString(2, fromStage);
-      ps.setString(3, fromSector);
-      ps.setString(4, fromGate);
-      ps.setString(5, dest.stageId());
-      ps.setString(6, dest.sectorId());
-      ps.setString(7, dest.gateId() == null ? "" : dest.gateId());
-      ps.setString(8, toVillage ? "VILLAGE" : "STAGE");
-      ps.setLong(9, System.currentTimeMillis());
-      ps.executeUpdate();
-    }
-  }
-
-  private static void recordVillageEnterInTxn(
-      Connection conn, long charId, String village) throws SQLException {
-    String sql =
-        """
-        INSERT INTO character_progress
-          (character_id, enter_count, current_village, last_enter_at, tutorial_done, tutorial_end_at)
-        VALUES (?, 1, ?, datetime('now'), 0, NULL)
+  private static void storeTransition(Connection connection, Transition transition) throws SQLException {
+    String sql = """
+        INSERT INTO character_warp_transition(
+          character_id,from_stage,from_sector,from_gate,to_stage,to_sector,
+          to_gate,transition_type,transitioned_at)
+        VALUES(?,?,?,?,?,?,?,?,?)
         ON CONFLICT(character_id) DO UPDATE SET
-          enter_count = character_progress.enter_count + 1,
-          current_village = excluded.current_village,
-          last_enter_at = excluded.last_enter_at
+          from_stage=excluded.from_stage, from_sector=excluded.from_sector,
+          from_gate=excluded.from_gate, to_stage=excluded.to_stage,
+          to_sector=excluded.to_sector, to_gate=excluded.to_gate,
+          transition_type=excluded.transition_type, transitioned_at=excluded.transitioned_at
         """;
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, charId);
-      ps.setString(2, village == null || village.isBlank() ? "Ep01Village01" : village);
-      if (ps.executeUpdate() != 1) {
-        throw new IllegalStateException("Village visit not recorded: " + charId);
+    try (PreparedStatement add = connection.prepareStatement(sql)) {
+      bindTransition(add, transition);
+      if (add.executeUpdate() != 1) {
+        throw new SQLException("Cross-stage transition was not recorded: " + transition.characterId());
       }
     }
+  }
+
+  private static void requireTransition(Connection connection, Transition transition) throws SQLException {
+    String sql = """
+        SELECT 1 FROM character_warp_transition
+        WHERE character_id=? AND from_stage=? AND from_sector=? AND from_gate=?
+          AND to_stage=? AND to_sector=? AND to_gate=? AND transition_type=? AND transitioned_at=?
+        """;
+    try (PreparedStatement find = connection.prepareStatement(sql)) {
+      bindTransition(find, transition);
+      try (ResultSet row = find.executeQuery()) {
+        if (!row.next()) {
+          throw new SQLException("Stored cross-stage transition differs: " + transition.characterId());
+        }
+      }
+    }
+  }
+
+  private static void bindTransition(PreparedStatement statement, Transition transition)
+      throws SQLException {
+    statement.setLong(1, transition.characterId());
+    statement.setString(2, transition.fromStage());
+    statement.setString(3, transition.fromSector());
+    statement.setString(4, transition.fromGate());
+    statement.setString(5, transition.toStage());
+    statement.setString(6, transition.toSector());
+    statement.setString(7, transition.toGate());
+    statement.setString(8, transition.type());
+    statement.setLong(9, transition.at());
   }
 
   private static void applyCrossStageSessionState(

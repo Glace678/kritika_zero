@@ -62,6 +62,43 @@ public final class ReadLeaseCheck {
     require(!active.isClosed());
   }
 
+  private static void verifyReadTurns(Database db, io.netty.util.concurrent.EventExecutor loop) throws Exception {
+    final PreparedStatement[] old = new PreparedStatement[1];
+    final ResultSet[] cursor = new ResultSet[1];
+    for (int index = 1; index <= 2; index++) {
+      final int value = index;
+      loop.submit(() -> {
+        verifyReadTurn(db, value, old, cursor);
+        return null;
+      }).get(10, TimeUnit.SECONDS);
+    }
+  }
+
+  private static void verifyReadTurn(Database db, int value, PreparedStatement[] old, ResultSet[] cursor)
+      throws SQLException {
+    try (var connection = db.open(); var find = connection.prepareStatement("SELECT k FROM n WHERE k=?")) {
+      if (value == 2) {
+        verifyExpiredHandles(old, cursor, find);
+        verifyChildClosures(connection);
+      }
+      find.setInt(1, value);
+      try (var rows = find.executeQuery()) {
+        require(rows.next() && rows.getInt(1) == value && !rows.next());
+        old[0] = find;
+        cursor[0] = rows;
+      }
+    }
+  }
+
+  private static void writeThirdRow(Database db, io.netty.util.concurrent.EventExecutor loop) throws Exception {
+    loop.submit(() -> {
+      try (var connection = db.open(); var insert = connection.prepareStatement("INSERT INTO n VALUES(3)")) {
+        insert.executeUpdate();
+      }
+      return null;
+    }).get();
+  }
+
   public static void main(String[] args) throws Exception {
     if (args.length != 1 || Files.exists(Path.of(args[0]))) {
       throw new IllegalArgumentException("Use a new scratch database");
@@ -78,39 +115,9 @@ public final class ReadLeaseCheck {
         currentStatement.execute("INSERT INTO n VALUES (1),(2)");
         writeTxn.commit();
       }
-      final PreparedStatement[] old = new PreparedStatement[1];
-      final ResultSet[] cursor = new ResultSet[1];
-      for (int i = 1; i <= 2; i++) {
-        final int v = i;
-        loop.submit(
-                () -> {
-                  try (var currentConnection = db.open();
-                      var findN = currentConnection.prepareStatement("SELECT k FROM n WHERE k=?")) {
-                    if (v == 2) {
-                      verifyExpiredHandles(old, cursor, findN);
-                      verifyChildClosures(currentConnection);
-                    }
-                    findN.setInt(1, v);
-                    try (var rows = findN.executeQuery()) {
-                      require(rows.next() && rows.getInt(1) == v && !rows.next());
-                      old[0] = findN;
-                      cursor[0] = rows;
-                    }
-                  }
-                  return null;
-                })
-            .get(10, TimeUnit.SECONDS);
-      }
+      verifyReadTurns(db, loop);
       require(db.statementCacheHits() > 0 && db.openLeaseCounts()[0] == 0);
-      loop.submit(
-              () -> {
-                try (var localConnection = db.open();
-                    var insertN = localConnection.prepareStatement("INSERT INTO n VALUES(3)")) {
-                  insertN.executeUpdate();
-                }
-                return null;
-              })
-          .get();
+      writeThirdRow(db, loop);
       require(
           db.openLeaseCounts()[0] == 0
               && db.openLeaseCounts()[1] == 0

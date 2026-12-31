@@ -12,7 +12,9 @@ import java.sql.SQLException;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import org.jfzr.config.ServerConfig;
+import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.crypto.SboxCryptor;
 import org.jfzr.crypto.SboxCryptorGenerator;
 import org.jfzr.data.Database;
@@ -110,10 +112,17 @@ public final class GameContext implements AutoCloseable {
   private static final String OFFICIAL_ROLE = "\u6d6e\u751f\u5982\u68a6\u5f61";
 
   private GameContext(ServerConfig serverConfig, Database inputDatabase) {
-    this(serverConfig, inputDatabase, WaveSpawner.prepareResourceRoot(serverConfig.effectiveResourceRoot()));
+    this(serverConfig, inputDatabase, WaveSpawner.prepareResourceRoot(serverConfig.effectiveResourceRoot()),
+        () -> GameStartupData.loadCombat(inputDatabase, Path.of(serverConfig.effectiveResourceRoot())));
   }
 
   GameContext(ServerConfig serverConfig, Database inputDatabase, WaveSpawner.View stages) {
+    this(serverConfig, inputDatabase, stages,
+        () -> GameStartupData.loadCombat(inputDatabase, Path.of(serverConfig.effectiveResourceRoot())));
+  }
+
+  GameContext(ServerConfig serverConfig, Database inputDatabase, WaveSpawner.View stages,
+      Supplier<GameStartupData.CombatCatalog> preparedCombat) {
     this.config = serverConfig;
     this.database = inputDatabase;
     try {
@@ -138,8 +147,9 @@ public final class GameContext implements AutoCloseable {
       InventoryItemBusiness.bind(inputDatabase, this.equipmentDao);
       this.playerStatuses = new PlayerStatusCalculator(inputDatabase, serverConfig.resourceRoot());
       var resourcePath = Path.of(serverConfig.effectiveResourceRoot());
-      this.skillBlessings = org.jfzr.combat.SkillBlessingBook.load(inputDatabase, resourcePath);
-      this.nativeLaunches = org.jfzr.combat.NativeLaunchBook.load(inputDatabase, resourcePath);
+      var combatCatalog = preparedCombat.get();
+      this.skillBlessings = combatCatalog.blessings();
+      this.nativeLaunches = combatCatalog.launches();
       this.frameUids.ensureSchema();
       RoleTemplates.bindDatabase(inputDatabase);
       FrameCodec.Mode codecMode = serverConfig.frameMode() == ServerConfig.FrameMode.DUMP
@@ -191,14 +201,6 @@ public final class GameContext implements AutoCloseable {
   }
   public String classCodeOf(int inputClassId) { return presentation.classCodeOf(inputClassId); }
 
-  // Optional owned frame journal and orderly writer shutdown.
-  private void appendFrameHex(Session clientSession, int inputOpcode, byte[] frameBytes) {
-    journal.appendFrameHex(clientSession, inputOpcode, frameBytes);
-  }
-
-  // Prepare database, stage resources and quest index before startup completes.
-  private static GameContext openGameData(ServerConfig config) { return GameStartupData.openGameData(config); }
-
   // Lazy quest data and atomic publication of the preloaded stage index.
   QuestRuntimeDao stageQuestRuntime() { return catalogs.stageQuestRuntime(); }
   public synchronized void preloadStages() throws SQLException { catalogs.preloadStages(); }
@@ -213,7 +215,7 @@ public final class GameContext implements AutoCloseable {
       throw new IllegalStateException("StreamHash \u81ea\u68c0\u5931\u8d25");
     }
     Locale.preloadAsync(serverConfig.resourceRoot());
-    GameContext gameContext = openGameData(serverConfig);
+    GameContext gameContext = GameStartupData.openGameData(serverConfig);
     try {
       log.info(
           "\u4e0a\u4e0b\u6587\u5c31\u7eea | \u5e27\u6a21\u5f0f={} | opcode \u8868={} \u6761 |"
@@ -302,7 +304,7 @@ public final class GameContext implements AutoCloseable {
       clientSession.countTx(packetBuffer.length);
       clientSession.countTxFrame();
       if (WireDiagnostics.frames()) {
-        appendFrameHex(clientSession, inputPacket.opcode(), inputPacket.body());
+        journal.appendFrameHex(clientSession, inputPacket.opcode(), inputPacket.body());
         log.info(
             "[{}] \u53d1\u5e27 op=0x{} len={} body={} {}",
             new Object[] {
@@ -454,6 +456,7 @@ public final class GameContext implements AutoCloseable {
       runCleanupStep(zenithPillars::detachIfActive, primaryFailure);
     }
     if (database != null) {
+      runCleanupStep(() -> P12WaveRouter.shutdownBatchEngine(database), primaryFailure);
       runCleanupStep(database::close, primaryFailure);
     }
   }

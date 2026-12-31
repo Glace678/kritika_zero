@@ -31,6 +31,10 @@ public final class L146SubmissionStoreSecurityTest {
   public static void main(String[] args) throws Exception {
     Path dbPath = Files.createTempFile("l146-submission-security-", ".db");
     try (Database db = new Database(dbPath.toString())) {
+      if (args.length == 2 && args[0].equals("--ordinary-receipt")) {
+        verifyDurableWrite(db, args[1]);
+        return;
+      }
       verifyConcurrentNormalizedCashInputAndReportDedup(db);
       verifyFailureBackoffAndSlidingWindowRateLimit(db);
       verifyBoundsReadonlyLimitsAndConstantTimeEquals(db);
@@ -38,6 +42,40 @@ public final class L146SubmissionStoreSecurityTest {
     } finally {
       cleanupDbFiles(dbPath);
     }
+  }
+
+  private static ActionResult ordinarySubmission(Database db, boolean cash, long owner)
+      throws SQLException {
+    return cash ? ContractAndLuckyService.submitCashItemInput(db, owner, "Package", "CODE-73", 3, BASE_NOW)
+        : ContractAndLuckyService.submitUserReport(db, owner, "OwnedTarget", 2, "Ordinary reason", BASE_NOW);
+  }
+
+  private static void verifyDurableWrite(Database db, String mode) throws Exception {
+    boolean cash = mode.startsWith("cash");
+    long owner = 511;
+    String table = cash ? "e2_cash_item_inputs" : "e2_user_reports";
+    String ownerColumn = cash ? "character_id" : "reporter_id";
+    require(ordinarySubmission(db, cash, owner + 1).accepted(), "baseline submission");
+    String event = mode.endsWith("ignore") ? "BEFORE INSERT ON " + table + " BEGIN SELECT RAISE(IGNORE); END"
+        : "AFTER INSERT ON " + table + " BEGIN UPDATE " + table + " SET status='CHANGED' WHERE "
+            + ownerColumn + "=NEW." + ownerColumn + "; END";
+    try (var conn = db.open(); var stmt = conn.createStatement()) {
+      stmt.execute("CREATE TRIGGER lost_submission " + event);
+      try {
+        ordinarySubmission(db, cash, owner);
+        throw new AssertionError("Storage failure misclassified as a normal submission outcome: " + mode);
+      } catch (SQLException expected) {
+        require(expected.getMessage().contains("not recorded exactly"), "specific persistence failure");
+      }
+      try (var rows = stmt.executeQuery("SELECT count(*) FROM " + table)) {
+        require(rows.next() && rows.getInt(1) == 1, "rollback leaves the unrelated baseline row");
+      }
+      stmt.execute("DROP TRIGGER lost_submission");
+      require(ordinarySubmission(db, cash, owner).accepted(), "retry accepted");
+      ActionResult duplicate = ordinarySubmission(db, cash, owner);
+      require(!duplicate.accepted(), "genuine duplicate remains distinct");
+    }
+    System.out.println("SUBMISSION_DURABLE_OK " + mode);
   }
 
   private static void verifyConcurrentNormalizedCashInputAndReportDedup(Database db)

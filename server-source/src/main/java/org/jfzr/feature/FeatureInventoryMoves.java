@@ -242,28 +242,22 @@ final class FeatureInventoryMoves {
       FeatureDb.SlotMove slotMove,
       FeatureDb.InvRow invRow,
       FeatureDb.InvRow currentInvRow) {
-    for (int number2 : new int[] {number, currentNumber}) {
-      if (number2 != number || FeatureConfig.MOVE_SRC_FRAME) {
-        FeatureDb.InvRow localInvRow = number2 == number ? slotMove.source() : slotMove.target();
-        FeatureDb.InvRow invRow2 = number2 == number ? invRow : currentInvRow;
-        byte[] payload = describeMoveSlot(localInvRow, invRow2, localNumber, number2);
-        if (payload != null) {
-          this.packetSender.accept(clientSession, new Packet(60812, payload));
-          log.info(
-              "[move] 0xED8C slot={} {}",
-              number2,
-              localInvRow == null ? "(\u7a7a\u5b9a\u4e49)" : localInvRow.itemId());
-          StringBuilder textBuilder = new StringBuilder();
-
-          for (byte flag : payload) {
-            textBuilder.append(String.format("%02x", flag & 255));
-          }
-
-          log.info(
-              "[move] 0xED8C hex slot={} len={} data={}",
-              new Object[] {number2, payload.length, textBuilder});
-        }
+    for (int slot : new int[] {number, currentNumber}) {
+      boolean source = slot == number;
+      if (source && !FeatureConfig.MOVE_SRC_FRAME) {
+        continue;
       }
+      var after = source ? slotMove.source() : slotMove.target();
+      var before = source ? invRow : currentInvRow;
+      byte[] payload = describeMoveSlot(after, before, localNumber, slot);
+      if (payload == null) {
+        continue;
+      }
+      packetSender.accept(clientSession, new Packet(60812, payload));
+      log.info("[move] 0xED8C slot={} {}", slot,
+          after == null ? "(\u7a7a\u5b9a\u4e49)" : after.itemId());
+      log.info("[move] 0xED8C hex slot={} len={} data={}",
+          slot, payload.length, java.util.HexFormat.of().formatHex(payload));
     }
   }
 

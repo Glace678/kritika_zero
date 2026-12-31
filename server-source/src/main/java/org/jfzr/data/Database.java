@@ -24,8 +24,14 @@ public final class Database implements AutoCloseable {
   private final String jdbcUrl;
   private final Path file;
   private final boolean readOnlySnapshot;
+  private volatile boolean serverSchemaApplied;
 
   private final org.jfzr.balance.SoloBalance solo;
+
+  /** True only after this handle has installed the full server schema, not for standalone projections. */
+  public boolean serverSchemaApplied() {
+    return serverSchemaApplied;
+  }
 
   public org.jfzr.balance.SoloBalance solo() {
     return solo;
@@ -443,6 +449,7 @@ public final class Database implements AutoCloseable {
     }
 
     applySchemaSql(text);
+    serverSchemaApplied = true;
     log.info("schema \u5df2\u5e94\u7528");
   }
 
@@ -474,25 +481,57 @@ public final class Database implements AutoCloseable {
           "CREATE UNIQUE INDEX IF NOT EXISTS idx_character_active_name"
               + " ON game_character(name) WHERE delete_at IS NULL");
       ensureCaseInsensitiveActiveCharacterNameIndex(connection);
-      ensureCatalogIndex(
-          connection,
-          "ClassInfo",
-          java.util.Set.of("classtype"),
-          "CREATE INDEX IF NOT EXISTS idx_track4_class_type_numeric ON ClassInfo(CAST(ClassType AS"
-              + " INTEGER))");
-      ensureCatalogIndex(
-          connection,
-          "Sector",
-          java.util.Set.of("_parent_table", "_parent_row_id", "id"),
-          "CREATE INDEX IF NOT EXISTS idx_track4_sector_parent_id ON"
-              + " Sector(_parent_table,_parent_row_id,Id)");
-      // Both indexes are derived solely from immutable authored fields; no role data is read.
-      var questColumns = catalogColumns(connection, "Quest");
-      if (questColumns.contains("id")) {
-        ensureQuestMembershipIndex(statement, questColumns, "StageIds", "idx_quest_stage_members");
-        ensureQuestMembershipIndex(statement, questColumns,
-            "AcceptCondition_PrecedingQuests", "idx_quest_prerequisite_members");
-      }
+      org.jfzr.data.sdb.SdbParentTables.repair(connection);
+      installCatalogIndexes(connection, statement);
+    }
+  }
+
+  private static void installCatalogIndexes(Connection connection, Statement statement)
+      throws SQLException {
+    // Fresh/minimal probe databases may not have imported SDB tables yet.
+    ensureCatalogIndex(connection, "Npc",
+        java.util.Set.of("id", "_parent_type", "row_id"),
+        "CREATE INDEX IF NOT EXISTS idx_p22_npc_vital_identity ON Npc"
+            + "(Id,CASE WHEN COALESCE(_parent_type,'')='' THEN 0 ELSE 1 END,row_id)");
+    ensureCatalogIndex(
+        connection,
+        "ClassInfo",
+        java.util.Set.of("classtype"),
+        "CREATE INDEX IF NOT EXISTS idx_track4_class_type_numeric ON ClassInfo(CAST(ClassType AS"
+            + " INTEGER))");
+    ensureCatalogIndex(
+        connection,
+        "Sector",
+        java.util.Set.of("_parent_table", "_parent_row_id", "id"),
+        "CREATE INDEX IF NOT EXISTS idx_track4_sector_parent_id ON"
+            + " Sector(_parent_table,_parent_row_id,Id)");
+    ensureCatalogIndex(
+        connection,
+        "Projectile",
+        java.util.Set.of("skillids", "id", "attackpowerrate"),
+        "CREATE INDEX IF NOT EXISTS idx_p22_projectile_skill_rate ON"
+            + " Projectile(SkillIds,Id,AttackPowerRate)"
+            + " WHERE SkillIds IS NOT NULL AND AttackPowerRate IS NOT NULL");
+    ensureCatalogIndex(
+        connection,
+        "Skill",
+        java.util.Set.of("actionlistinfo_startactionid", "skilltype"),
+        "CREATE INDEX IF NOT EXISTS idx_p22_skill_active_start ON"
+            + " Skill(ActionListInfo_StartActionId) WHERE SkillType='ACTIVE'");
+    ensureCatalogIndex(connection, "FixedNpc",
+        java.util.Set.of("_parent_table", "_parent_row_id", "_ordinal", "row_id"),
+        "CREATE INDEX IF NOT EXISTS idx_p22_fixednpc_numeric_parent ON FixedNpc"
+            + "(_parent_table,CAST(_parent_row_id AS INTEGER),CAST(_ordinal AS INTEGER),row_id)");
+    ensureCatalogIndex(connection, "FixedNpcByQuest",
+        java.util.Set.of("_parent_table", "_parent_row_id", "_ordinal", "row_id"),
+        "CREATE INDEX IF NOT EXISTS idx_p22_fixedquest_numeric_parent ON FixedNpcByQuest"
+            + "(_parent_table,CAST(_parent_row_id AS INTEGER),CAST(_ordinal AS INTEGER),row_id)");
+    // Both indexes are derived solely from immutable authored fields; no role data is read.
+    var questColumns = catalogColumns(connection, "Quest");
+    if (questColumns.contains("id")) {
+      ensureQuestMembershipIndex(statement, questColumns, "StageIds", "idx_quest_stage_members");
+      ensureQuestMembershipIndex(statement, questColumns,
+          "AcceptCondition_PrecedingQuests", "idx_quest_prerequisite_members");
     }
   }
 

@@ -435,7 +435,8 @@ final class Phase9HomesteadActivities {
     ctx.credit(connection, "P9_Essence", 1);
     ctx.credit(connection, loot.itemId(), 1);
     HomesteadInventoryBridge.grantItem(
-        connection, ctx.who, loot.itemId(), loot.tabCode(), loot.grade(), 1);
+        connection, ctx.who, loot.itemId(), loot.tabCode(), loot.grade(), 1,
+        ctx.db.serverSchemaApplied());
     HomesteadFishingCatalog.recordCatch(connection, ctx.who, loot, sizeCm, now);
     ctx.gold(connection, gold);
     return new FishCatch(loot.itemId(), 1, gold);
@@ -781,7 +782,7 @@ final class Phase9HomesteadActivities {
                 ctx.credit(connection, "P9_Essence", essence);
                 ctx.credit(connection, rewardItem, 1);
                 HomesteadInventoryBridge.grantItem(
-                    connection, ctx.who, rewardItem, "MATERIAL_TAB", grade, 1);
+                    connection, ctx.who, rewardItem, "MATERIAL_TAB", grade, 1, ctx.db.serverSchemaApplied());
                 exec(
                     connection,
                     "INSERT INTO p9_traits VALUES(?,'harvests',1) ON CONFLICT(owner,k) DO UPDATE"

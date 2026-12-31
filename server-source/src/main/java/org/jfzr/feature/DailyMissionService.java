@@ -452,6 +452,15 @@ public final class DailyMissionService {
     return Map.of("DayPoint", state.dayPoint(), "WeekPoint", state.weekPoint());
   }
 
+  /** Fixed-cap role-entry frame, evaluated through the requested day's cutoff (never future days). */
+  public static Map<String, Integer> pointsAt(Database db, long owner, Instant now) throws SQLException {
+    LocalDate day = DailyGrants.businessDay(now);
+    try (var connection = db.open()) {
+      int[] values = DailyGrants.rawPoints(connection, owner, day, DailyGrants.nextDayStartEpochSecond(day));
+      return Map.of("DayPoint", Math.min(5, values[0]), "WeekPoint", Math.min(7, values[1]));
+    }
+  }
+
   public Achievement achievement(long owner) throws SQLException {
     LocalDate day = currentDay();
     String weekPeriod = "W:" + DailyGrants.businessWeek(day);

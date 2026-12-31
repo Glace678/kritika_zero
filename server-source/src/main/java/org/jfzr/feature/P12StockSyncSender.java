@@ -76,6 +76,16 @@ final class P12StockSyncSender {
       }
     }
 
+    void appendWalletReceipt(GameContext context, Session session, List<Packet> replies) {
+      if (walletDirty) {
+        Packet balance = GoldSender.currentBalancePacket(context, session);
+        if (balance != null) {
+          replies.add(balance);
+        }
+        walletDirty = false;
+      }
+    }
+
     void flush(GameContext context, Session clientSession) {
       syncAfterCommit(context, clientSession, walletDirty, cashDirty, syncedSlots);
       if (!acquiredItems.isEmpty()) {

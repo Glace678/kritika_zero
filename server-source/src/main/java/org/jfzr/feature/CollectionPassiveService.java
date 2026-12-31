@@ -142,21 +142,27 @@ public final class CollectionPassiveService {
   }
 
   private static Entry readCollectionEntry(Element item, Category cat, String id) {
-    Set<String> targets = new LinkedHashSet<>();
-    Element targetList = firstChild(item, "TargetItemIds");
-    if (targetList != null) {
-      for (Node tn = targetList.getFirstChild(); tn != null; tn = tn.getNextSibling()) {
-        if (tn instanceof Element te && "item".equals(te.getTagName())) {
-          String attribute = te.getAttribute("value");
-          if (attribute != null && !attribute.isBlank()) {
-            targets.add(attribute);
-          }
-        }
-      }
-    }
+    Set<String> targets = collectionTargets(firstChild(item, "TargetItemIds"));
     Map<String, Double> status = new LinkedHashMap<>();
     appendCollectionStatus(item, status);
-    return new Entry(cat, id, Set.copyOf(targets), Map.copyOf(status));
+    return new Entry(cat, id, targets, Map.copyOf(status));
+  }
+
+  private static Set<String> collectionTargets(Element targetList) {
+    if (targetList == null) {
+      return Set.of();
+    }
+    Set<String> targets = new LinkedHashSet<>();
+    for (Node node = targetList.getFirstChild(); node != null; node = node.getNextSibling()) {
+      if (!(node instanceof Element element) || !"item".equals(element.getTagName())) {
+        continue;
+      }
+      String attribute = element.getAttribute("value");
+      if (attribute != null && !attribute.isBlank()) {
+        targets.add(attribute);
+      }
+    }
+    return Set.copyOf(targets);
   }
 
   private static void readCollectionCategory(

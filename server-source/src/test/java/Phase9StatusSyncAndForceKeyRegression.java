@@ -450,6 +450,7 @@ public final class Phase9StatusSyncAndForceKeyRegression {
     session.account("p9_sync_user");
     session.characterId(1);
     session.playerSerial(1001);
+    session.villageEntry(true); // These collection and force actions are performed in town.
     session.equipmentSnapshot(new EquipmentSnapshot(1L, List.of(), "equip-0", Map.of()));
     ctx.sessions().add(session);
     ctx.sessions().claimAccountOwnership(session);

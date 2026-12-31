@@ -1,6 +1,6 @@
 /* 【模块职责】读写角色村庄出入与教程推进记录。
  * 【上游入口与下游输出】GameContext 和 RoleBusinessFrames 通过 character_progress 读取进度和所在村。
- * 【线程模型与不变量】每个入口独立取连接，村庄进入用原子 UPSERT 递增计数。
+ * 【线程模型与不变量】跨图沿用调用方事务；村庄进入用原子 UPSERT 递增计数，未完成教程不置位。
  * 【安全修改指南（供人类与轻量 AI 阅读）】验证首次入村、重复进入和没有进度行，区别静默更新与增量。
  */
 
@@ -89,39 +89,41 @@ public final class CharacterProgressDao {
   }
 
   public void recordVillageEnter(long characterId, String village, boolean completeTutorial) {
-    // 一次入村同时推进次数与可选教程完成态；仅在合法结算或跳过流程时允许置位 tutorial_done=1。
-    String visit =
-        completeTutorial
-            ? """
-              INSERT INTO character_progress
-                (character_id, enter_count, current_village, last_enter_at, tutorial_done, tutorial_end_at)
-              VALUES (?, 1, ?, datetime('now'), 1, datetime('now'))
-              ON CONFLICT(character_id) DO UPDATE SET
-                enter_count = character_progress.enter_count + 1,
-                current_village = excluded.current_village,
-                last_enter_at = excluded.last_enter_at,
-                tutorial_done = CASE WHEN tutorial_done=0 AND tutorial_end_at IS NULL
-                                     THEN 1 ELSE tutorial_done END,
-                tutorial_end_at = CASE WHEN tutorial_done=0 AND tutorial_end_at IS NULL
-                                       THEN excluded.tutorial_end_at ELSE tutorial_end_at END
-              """
-            : """
-              INSERT INTO character_progress
-                (character_id, enter_count, current_village, last_enter_at, tutorial_done, tutorial_end_at)
-              VALUES (?, 1, ?, datetime('now'), 0, NULL)
-              ON CONFLICT(character_id) DO UPDATE SET
-                enter_count = character_progress.enter_count + 1,
-                current_village = excluded.current_village,
-                last_enter_at = excluded.last_enter_at
-              """;
-    try (var connection = db.open(); var update = connection.prepareStatement(visit)) {
-      update.setLong(1, characterId);
-      update.setString(2, village == null || village.isBlank() ? "Ep01Village01" : village);
-      if (update.executeUpdate() != 1) {
-        throw new IllegalStateException("Village visit not recorded: " + characterId);
-      }
+    try (var connection = db.open()) {
+      recordVillageEnter(connection, characterId, village, completeTutorial);
     } catch (java.sql.SQLException failure) {
       throw new IllegalStateException("记录进村失败: " + characterId, failure);
+    }
+  }
+
+  public void recordVillageEnter(Connection connection, long characterId, String village)
+      throws java.sql.SQLException {
+    recordVillageEnter(connection, characterId, village, true);
+  }
+
+  public void recordVillageEnter(Connection connection, long characterId, String village,
+      boolean completeTutorial) throws java.sql.SQLException {
+    String visit = """
+        INSERT INTO character_progress
+          (character_id, enter_count, current_village, last_enter_at, tutorial_done, tutorial_end_at)
+        VALUES (?, 1, ?, datetime('now'), ?, CASE WHEN ?=1 THEN datetime('now') END)
+        ON CONFLICT(character_id) DO UPDATE SET
+          enter_count=character_progress.enter_count+1,
+          current_village=excluded.current_village,
+          last_enter_at=excluded.last_enter_at,
+          tutorial_done=CASE WHEN excluded.tutorial_done=1 AND tutorial_done=0 AND tutorial_end_at IS NULL
+                             THEN 1 ELSE tutorial_done END,
+          tutorial_end_at=CASE WHEN excluded.tutorial_done=1 AND tutorial_done=0 AND tutorial_end_at IS NULL
+                               THEN excluded.tutorial_end_at ELSE tutorial_end_at END
+        """;
+    try (var update = connection.prepareStatement(visit)) {
+      update.setLong(1, characterId);
+      update.setString(2, village == null || village.isBlank() ? "Ep01Village01" : village);
+      update.setBoolean(3, completeTutorial);
+      update.setBoolean(4, completeTutorial);
+      if (update.executeUpdate() != 1) {
+        throw new java.sql.SQLException("Village visit not recorded: " + characterId);
+      }
     }
   }
 

@@ -83,6 +83,7 @@ public final class InventoryCreditRegression {
       checkHistoricalStorageTabs(db, inventory);
       checkRolledBackCredit(db);
       checkFreshViewsAndNewlyAvailableSlot(db, inventory);
+      InventorySlotTypeCases.check();
     }
     checkDirectPurchaseHardening(root);
     checkMembershipSameDayPrecision(root.resolve("membership-precision.sqlite"));

@@ -112,6 +112,7 @@ public final class GameplayMigration {
           {"class_skill", "idx_class_skill_code_src", "class_code,source,sort_idx"},
           {"Skill", "idx_skill_owner_class", "OwnerClassType"},
           {"StageInfo", "idx_stageinfo_type", "StageType"},
+          {"StageInfo", "idx_p22_stageinfo_identity", "Id,row_id"},
           {"Npc", "idx_npc_rank", "Rank"}
         };
     try (Connection connection = db.open()) {
@@ -131,69 +132,141 @@ public final class GameplayMigration {
     }
   }
 
+  private record HotIndex(boolean unique, boolean partial, java.util.List<String> columns) {}
+
+  private static HotIndex namedIndex(Statement statement, String table, String index)
+      throws SQLException {
+    String sql = "SELECT listed.[unique],listed.partial,entry.name "
+        + "FROM pragma_index_list('" + table + "') listed JOIN pragma_index_info(listed.name) entry "
+        + "WHERE listed.name='" + index + "' COLLATE NOCASE ORDER BY entry.seqno";
+    try (var rows = statement.executeQuery(sql)) {
+      if (!rows.next()) {
+        return null;
+      }
+      boolean unique = rows.getBoolean(1);
+      boolean partial = rows.getBoolean(2);
+      var columns = new java.util.ArrayList<String>();
+      do {
+        String name = rows.getString(3);
+        columns.add(name == null ? null : name.toLowerCase(java.util.Locale.ROOT));
+      } while (rows.next());
+      return new HotIndex(unique, partial, columns);
+    }
+  }
+
   private static void ensureIndex(Statement statement, String table, String index, String columns)
       throws SQLException {
-    // Inputs are internal constants. Ignore missing tables and partial test schemas.
-    try (var row = statement.executeQuery(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='" + table + "' COLLATE NOCASE")) {
-      if (!row.next()) {
-        return;
-      }
+    // All names are internal. Correct warm indexes skip table and CREATE probes.
+    var wanted = java.util.Arrays.stream(columns.split(","))
+        .map(name -> name.toLowerCase(java.util.Locale.ROOT)).toList();
+    HotIndex existing = namedIndex(statement, table, index);
+    if (existing != null && !existing.partial() && existing.columns().equals(wanted)) {
+      return;
     }
+    if (!hasIndexColumns(statement, table, wanted)) {
+      return;
+    }
+    String create = "CREATE INDEX " + index + " ON \"" + table + "\"(" + columns + ")";
+    if (existing == null) {
+      // A foreign table or index with this name must not be silently treated as a successful index.
+      statement.execute(create);
+      return;
+    }
+    if (existing.unique()) {
+      throw new SQLException("Incompatible unique index " + index + " left unchanged");
+    }
+    replaceOwnedIndex(statement, index, create);
+  }
+
+  private static boolean hasIndexColumns(Statement statement, String table, java.util.List<String> wanted)
+      throws SQLException {
     var actual = new java.util.HashSet<String>();
     try (var rows = statement.executeQuery("PRAGMA table_info(\"" + table + "\")")) {
       while (rows.next()) {
         actual.add(rows.getString("name").toLowerCase(java.util.Locale.ROOT));
       }
     }
-    for (String name : columns.split(",")) {
-      if (!actual.contains(name.toLowerCase(java.util.Locale.ROOT))) {
-        return;
-      }
-    }
-    statement.execute("CREATE INDEX IF NOT EXISTS " + index + " ON \"" + table + "\"(" + columns + ")");
+    return actual.containsAll(wanted);
   }
 
-  private static void registerSector01ReturnSegments(Connection connection) {
-    Object[][] objectArray =
-        new Object[][] {
-          {"Ep01Stage01", "Sector01", "pre", 213, 216},
-          {"Ep01Stage01", "Sector01", "change", 217, 217},
-          {"Ep01Stage01", "Sector01", "clock", 218, 218},
-          {"Ep01Stage01", "Sector01", "spawn", 178, 187},
-          {"Ep01Stage01", "Sector01", "tail", 165, 167},
-          {"Ep01Stage02", "Sector01", "pre", 448, 449},
-          {"Ep01Stage02", "Sector01", "change", 450, 450},
-          {"Ep01Stage02", "Sector01", "clock", 451, 451},
-          {"Ep01Stage02", "Sector01", "spawn", 374, 384},
-          {"Ep01Stage02", "Sector01", "tail", 346, 348}
-        };
-    int segmentCount = 0;
+  private static void replaceOwnedIndex(Statement statement, String index, String create)
+      throws SQLException {
+    // Repair only the named nonunique index on its expected table; preserve the old index if DDL fails.
+    statement.execute("SAVEPOINT hot_index_repair");
+    try {
+      statement.execute("DROP INDEX " + index);
+      statement.execute(create);
+      statement.execute("RELEASE hot_index_repair");
+    } catch (SQLException failure) {
+      rollbackIndexRepair(statement, failure);
+      throw failure;
+    }
+  }
 
-    for (Object[] arguments : objectArray) {
-      try (PreparedStatement insertSectorFrameSegment =
-          connection.prepareStatement(
-              ("INSERT OR REPLACE INTO sector_frame_segment(stage_id,sector_id,kind,fra"
-                  + "me_lo,frame_hi,source) VALUES(?,?,?,?,?,?)"))) {
-        insertSectorFrameSegment.setString(1, (String) arguments[0]);
-        insertSectorFrameSegment.setString(2, (String) arguments[1]);
-        insertSectorFrameSegment.setString(3, (String) arguments[2]);
-        insertSectorFrameSegment.setInt(4, (Integer) arguments[3]);
-        insertSectorFrameSegment.setInt(5, (Integer) arguments[4]);
-        insertSectorFrameSegment.setString(6, "derived-sector01-return");
-        insertSectorFrameSegment.executeUpdate();
-        segmentCount++;
-      } catch (Exception failure) {
-        log.warn(
-            "[Migrate] \u767b\u8bb0 Sector01 \u6bb5\u5931\u8d25 {}/{}: {}",
-            new Object[] {arguments[0], arguments[1], failure.toString()});
+  private static void rollbackIndexRepair(Statement statement, SQLException failure) {
+    try {
+      statement.execute("ROLLBACK TO hot_index_repair");
+      statement.execute("RELEASE hot_index_repair");
+    } catch (SQLException rollback) {
+      failure.addSuppressed(rollback);
+    }
+  }
+
+  private record ReturnSegment(String stage, String kind, int first, int last) {}
+
+  static void registerSector01ReturnSegments(Connection connection) throws SQLException {
+    var segments = java.util.List.of(
+        new ReturnSegment("Ep01Stage01", "pre", 213, 216),
+        new ReturnSegment("Ep01Stage01", "change", 217, 217),
+        new ReturnSegment("Ep01Stage01", "clock", 218, 218),
+        new ReturnSegment("Ep01Stage01", "spawn", 178, 187),
+        new ReturnSegment("Ep01Stage01", "tail", 165, 167),
+        new ReturnSegment("Ep01Stage02", "pre", 448, 449),
+        new ReturnSegment("Ep01Stage02", "change", 450, 450),
+        new ReturnSegment("Ep01Stage02", "clock", 451, 451),
+        new ReturnSegment("Ep01Stage02", "spawn", 374, 384),
+        new ReturnSegment("Ep01Stage02", "tail", 346, 348));
+    // Exact warm rows need no REPLACE, but differing/missing rows keep the original replacement rule.
+    String sql = """
+        INSERT OR REPLACE INTO sector_frame_segment(stage_id,sector_id,kind,frame_lo,frame_hi,source)
+        SELECT ?,?,?,?,?,? WHERE NOT EXISTS(
+          SELECT 1 FROM sector_frame_segment
+          WHERE stage_id=? AND sector_id=? AND kind=? AND frame_lo=? AND frame_hi=? AND source=?)
+        """;
+    String check = """
+        SELECT 1 FROM sector_frame_segment
+        WHERE stage_id=? AND sector_id=? AND kind=? AND frame_lo=? AND frame_hi=? AND source=?
+        """;
+    int changed = 0;
+    try (var write = connection.prepareStatement(sql);
+        var verify = connection.prepareStatement(check)) {
+      for (ReturnSegment segment : segments) {
+        bindReturnSegment(write, 1, segment);
+        bindReturnSegment(write, 7, segment);
+        changed += write.executeUpdate();
+        bindReturnSegment(verify, 1, segment);
+        if (!returnSegmentExists(verify)) {
+          throw new SQLException("Missing Sector01 return segment: " + segment.stage() + "/" + segment.kind());
+        }
       }
     }
+    log.info("[Migrate] Sector01 return segments verified={}, changed={}", segments.size(), changed);
+  }
 
-    log.info(
-        ("[Migrate] \u5df2\u767b\u8bb0 Sector01\uff08\u8fd4\u56de\u8d77\u59cb"
-            + "\u6247\u533a\uff09\u6bb5\u7ed1\u5b9a {} \u884c"),
-        segmentCount);
+  private static boolean returnSegmentExists(PreparedStatement verify) throws SQLException {
+    try (var rows = verify.executeQuery()) {
+      return rows.next();
+    }
+  }
+
+  private static void bindReturnSegment(PreparedStatement query, int offset, ReturnSegment segment)
+      throws SQLException {
+    query.setString(offset, segment.stage());
+    query.setString(offset + 1, "Sector01");
+    query.setString(offset + 2, segment.kind());
+    query.setInt(offset + 3, segment.first());
+    query.setInt(offset + 4, segment.last());
+    query.setString(offset + 5, "derived-sector01-return");
   }
 
   // Both identifiers are internal literals, never configuration or network data.

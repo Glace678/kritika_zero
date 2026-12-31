@@ -284,7 +284,57 @@ public final class L044CashProductCodecTest {
     }
   }
 
+  private static void verifyOrdinaryCatalog() {
+    var digest = new java.util.zip.CRC32C();
+    for (int i = 0; i < 128; i++) {
+      var product = sampleElement();
+      product.oidProduct += i;
+      product.productId = "套装" + i;
+      product.productName = i % 2 == 0 ? "普通礼包" + i : "";
+      product.count = i + 1;
+      product.price = 9876 * i;
+      product.discountPrice = i;
+      product.usableClass = -i;
+      product.category = 101 + i;
+      product.expireProduct = Integer.MAX_VALUE - i;
+      product.kpointLimit = i;
+      product.accountMaxQuantity = i * 2;
+      product.purchaseInterval = i * 3;
+      product.salePeriodMicros = Long.MIN_VALUE + (1L << (i % 63));
+      product.refundable = (i & 1) != 0;
+      product.presentable = (i & 2) != 0;
+      product.cashUsable = (i & 4) != 0;
+      product.kpointUsable = (i & 8) != 0;
+      product.mileageUsable = (i & 16) != 0;
+      product.goldUsable = (i & 32) != 0;
+      product.relationSortDesc = (i & 64) != 0;
+      product.productType = i * 11;
+      product.productTag = -i * 13;
+      product.limitProductCount = i * 17;
+      product.soldCount = i * 5;
+      product.orderCategory = 12 + i;
+      product.limitWeek = i % 4 == 0 ? "周一" : "";
+      product.limitTime = "10:00:" + (i % 60);
+      product.buyableVip = (i & 3) != 0;
+      byte[] wire = encode(product);
+      int[] consumed = {0};
+      var restored = CashProductCodec.decode(wire, 0, consumed);
+      check(consumed[0] == wire.length && restored.oidProduct == product.oidProduct,
+          "price list consumes one complete product");
+      check(Arrays.equals(wire, encode(restored)), "all public product bytes round-trip");
+      digest.update(wire, 0, wire.length);
+    }
+    check(digest.getValue() == 0xec569456L, "128-entry catalog matches frozen pre-refactor wire bytes");
+    System.out.printf("OWNED_CASH_128_EXACT %08x%n", digest.getValue());
+  }
+
   public static void main(String[] args) {
+    if (args.length == 1 && args[0].equals("--ordinary-catalog")) {
+      testValidRoundTripAndOffsetSlicing();
+      verifyOrdinaryCatalog();
+      return;
+    }
+    verifyOrdinaryCatalog();
     testValidRoundTripAndOffsetSlicing();
     testEntryAndTruncationBounds();
     testTagsAndContainerCounts();

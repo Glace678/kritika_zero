@@ -582,16 +582,16 @@ final class RoomSql {
       upsertRating(connection, guest.character(), out.guestRatingDelta(), out.winnerId() == guest.character(), now);
     }
     if (out.winnerRewardGold() > 0) {
-      update("UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
+      change("UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
           out.winnerRewardGold(), out.winnerId(), out.winnerRewardGold());
     }
     if (out.loserRewardGold() > 0) {
-      update("UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
+      change("UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
           out.loserRewardGold(), out.loserId(), out.loserRewardGold());
     }
     if (grantProgression) {
       if (rated) {
-        update(
+        change(
             "INSERT INTO p12_progression_state(character_id,state_key,state_value,level_value,updated_at)"
                 + " VALUES(?,'autobattle_clears','SETTLED',1,?) ON CONFLICT(character_id,state_key)"
                 + " DO UPDATE SET state_value='SETTLED',level_value=level_value+1,updated_at=excluded.updated_at",
@@ -599,7 +599,7 @@ final class RoomSql {
       }
       project(out.winnerId(), room.stage(), "SETTLED_WIN");
       if (rated) {
-        update(
+        change(
             "UPDATE p12_autobattle_session SET clear_count=COALESCE((SELECT level_value FROM"
                 + " p12_progression_state WHERE character_id=? AND state_key='autobattle_clears'),0),"
                 + " updated_at=? WHERE character_id=?",
@@ -649,8 +649,8 @@ final class RoomSql {
             + "wins=wins+excluded.wins,losses=losses+excluded.losses,updated_at=excluded.updated_at";
     int next = Math.max(0, BASE_RATING + delta);
     int wins = won ? 1 : 0;
-    int losses = won ? 0 : 1;
-    execUpdate(conn, sql, characterId, next, wins, losses, now, BASE_RATING);
+    require(execUpdate(conn, sql, characterId, next, wins, 1 - wins, now, BASE_RATING) == 1,
+        "auto-battle rating was not recorded");
   }
 
   void project(int character, String stage, String status) throws SQLException {
@@ -737,10 +737,10 @@ final class RoomSql {
     }
   }
 
-  static void execUpdate(Connection conn, String sql, Object... args) throws SQLException {
+  static int execUpdate(Connection conn, String sql, Object... args) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       bind(ps, args);
-      ps.executeUpdate();
+      return ps.executeUpdate();
     }
   }
 

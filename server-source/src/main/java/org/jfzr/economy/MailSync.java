@@ -166,27 +166,23 @@ public final class MailSync {
           throw new java.sql.SQLException("Unknown local mailbox attachment definition");
         }
 
-        var item =
-            NativeItemCodec.basic(
-                ItemHash.of(inputMessage.item()),
-                0,
-                inputMessage.count(),
-                currentRows.getString(1),
-                0,
-                0,
-                Map.of(),
-                NO_LOCK,
-                NEVER);
-        String bind = currentRows.getString(2);
-        if (bind != null && !bind.isBlank()) {
-          item.put("BindType", bind);
-          if (bind.equals("BIND_ON_PICKUP")) {
-            item.put("IsTradable", 0L);
-          }
-        }
-        packetWriter.fieldTag("item_0").bytes(NativeItemCodec.encode(item));
+        writeMaterialPreview(inputMessage, packetWriter, currentRows.getString(1),
+            currentRows.getString(2));
       }
     }
+  }
+
+  private static void writeMaterialPreview(MailService.Message message, PacketWriter writer,
+      String grade, String bind) {
+    var item = NativeItemCodec.basic(ItemHash.of(message.item()), 0, message.count(), grade,
+        0, 0, Map.of(), NO_LOCK, NEVER);
+    if (bind != null && !bind.isBlank()) {
+      item.put("BindType", bind);
+      if (bind.equals("BIND_ON_PICKUP")) {
+        item.put("IsTradable", 0L);
+      }
+    }
+    writer.fieldTag("item_0").bytes(NativeItemCodec.encode(item));
   }
 
   private static void writeEscrowedPreview(

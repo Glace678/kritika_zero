@@ -392,25 +392,10 @@ public final class GuildExpeditionService {
     if (hasActiveExpedition(conn, guildId, stageHash)) {
       return 0L;
     }
-    String weekKey = RaidInstanceService.weekKey(Instant.ofEpochMilli(nowMs));
-    String sql = "INSERT INTO guild_expedition_run(guild_id,guild_name,stage_hash,week_key,"
-        + "boss_max_hp,boss_remaining_hp,state,started_at) VALUES(?,?,?,?,?,?,'ACTIVE',?)";
-    try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
-      ps.setInt(1, guildId);
-      ps.setString(2, guildName == null ? "" : guildName);
-      ps.setInt(3, stageHash);
-      ps.setString(4, weekKey);
-      ps.setLong(5, bossMaxHp);
-      ps.setLong(6, bossMaxHp);
-      ps.setLong(7, nowMs);
-      ps.executeUpdate();
-      try (ResultSet keys = ps.getGeneratedKeys()) {
-        return keys.next() ? keys.getLong(1) : 0L;
-      }
-    }
+    return GuildExpeditionWrites.start(conn, guildId, guildName, stageHash, bossMaxHp, nowMs);
   }
 
-  private static boolean hasWeeklyClaimLock(
+  static boolean hasWeeklyClaimLock(
       Connection conn, int characterId, int stageHash, String weekKey) throws SQLException {
     if (characterId <= 0 || weekKey == null || weekKey.isBlank()
         || !PvpMatchService.hasTable(conn, "guild_expedition_claim_lock")) {
@@ -450,7 +435,7 @@ public final class GuildExpeditionService {
     if (dao == null || runId <= 0L || characterId <= 0 || damage <= 0L) {
       throw new BusinessRejectionException("Invalid expedition damage report");
     }
-    return dao.runAtomic(true, conn -> recordDamageAtomic(conn, runId, characterId, playerName, damage));
+    return dao.runAtomic(true, conn -> GuildExpeditionWrites.recordDamage(conn, runId, characterId, playerName, damage));
   }
 
   private static void validateGuildEligibilityIfPresent(Connection conn, int guildId)
@@ -589,99 +574,7 @@ public final class GuildExpeditionService {
     }
   }
 
-  private static long recordDamageAtomic(
-      Connection conn, long runId, int characterId, String playerName, long damage)
-      throws SQLException {
-    ensureSchema(conn);
-    int guildId = 0;
-    int stageHash = 0;
-    String runWeekKey = "";
-    long remaining = 0L;
-    String state = "";
-    int settled = 1;
-    long startedAt = 0L;
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT guild_id, stage_hash, week_key, boss_remaining_hp, state, settled, started_at "
-            + "FROM guild_expedition_run WHERE run_id=?")) {
-      ps.setLong(1, runId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          throw new BusinessRejectionException("Expedition not found: " + runId);
-        }
-        guildId = rs.getInt(1);
-        stageHash = rs.getInt(2);
-        runWeekKey = rs.getString(3) == null ? "" : rs.getString(3);
-        remaining = rs.getLong(4);
-        state = rs.getString(5);
-        settled = rs.getInt(6);
-        startedAt = rs.getLong(7);
-      }
-    }
-    if (settled != 0 || !"ACTIVE".equals(state) || remaining <= 0L) {
-      throw new BusinessRejectionException("Expedition not active for damage: " + runId);
-    }
-    long now = System.currentTimeMillis();
-    String currentWeek = RaidInstanceService.weekKey(Instant.ofEpochMilli(now));
-    String effectiveRunWeek = !runWeekKey.isBlank()
-        ? runWeekKey
-        : (startedAt > 0L ? RaidInstanceService.weekKey(Instant.ofEpochMilli(startedAt)) : "");
-    if (!currentWeek.equals(effectiveRunWeek)) {
-      throw new BusinessRejectionException("Expedition run week expired: " + runId);
-    }
-    requireGuildMember(conn, guildId, characterId);
-    if (hasWeeklyClaimLock(conn, characterId, stageHash, currentWeek)) {
-      throw new BusinessRejectionException(
-          "Weekly expedition lock active for character " + characterId + " stage " + stageHash);
-    }
-    long effective = Math.min(damage, remaining);
-    long nextHp = remaining - effective;
-    upsertContribution(conn, runId, characterId, playerName, effective, now);
-    updateRunAfterDamage(conn, runId, nextHp, startedAt, now);
-    return nextHp;
-  }
-
-  private static void upsertContribution(
-      Connection conn, long runId, int characterId, String playerName, long effective, long now)
-      throws SQLException {
-    String upsert = "INSERT INTO guild_expedition_contrib(run_id,character_id,player_name,"
-        + "damage_dealt,clear_points,diamonds_awarded,updated_at) VALUES(?,?,?,?,?,0,?) "
-        + "ON CONFLICT(run_id,character_id) DO UPDATE SET "
-        + "damage_dealt=damage_dealt+excluded.damage_dealt, "
-        + "clear_points=clear_points+excluded.clear_points, updated_at=excluded.updated_at";
-    try (PreparedStatement ps = conn.prepareStatement(upsert)) {
-      ps.setLong(1, runId);
-      ps.setInt(2, characterId);
-      ps.setString(3, playerName == null ? "" : playerName);
-      ps.setLong(4, effective);
-      ps.setLong(5, Math.max(1L, effective / 100L));
-      ps.setLong(6, now);
-      ps.executeUpdate();
-    }
-  }
-
-  private static void updateRunAfterDamage(
-      Connection conn, long runId, long nextHp, long startedAt, long now) throws SQLException {
-    if (nextHp == 0L) {
-      long elapsedSec = startedAt > 0L ? (now - startedAt) / 1000L : 1L;
-      long clearTimeSec = Math.max(1L, elapsedSec);
-      try (PreparedStatement up = conn.prepareStatement(
-          "UPDATE guild_expedition_run SET boss_remaining_hp=0, state='BOSS_DEFEATED', "
-              + "clear_time_sec=? WHERE run_id=?")) {
-        up.setLong(1, clearTimeSec);
-        up.setLong(2, runId);
-        up.executeUpdate();
-      }
-      return;
-    }
-    try (PreparedStatement up = conn.prepareStatement(
-        "UPDATE guild_expedition_run SET boss_remaining_hp=?, state='ACTIVE' WHERE run_id=?")) {
-      up.setLong(1, nextHp);
-      up.setLong(2, runId);
-      up.executeUpdate();
-    }
-  }
-
-  private static void requireGuildMember(Connection conn, int guildId, int characterId)
+  static void requireGuildMember(Connection conn, int guildId, int characterId)
       throws SQLException {
     if (!PvpMatchService.hasTable(conn, "guild_member")) {
       throw new BusinessRejectionException("Guild membership table unavailable");
@@ -750,19 +643,19 @@ public final class GuildExpeditionService {
     long now = System.currentTimeMillis();
     String weekKey = RaidInstanceService.weekKey(Instant.ofEpochMilli(now));
     List<MemberShare> raw = loadRawContributions(conn, runId, guildId, stageHash, weekKey);
-    long totalDamage = raw.stream().mapToLong(MemberShare::damageDealt).sum();
+    long totalDamage = raw.stream().mapToLong(MemberShare::damageDealt).reduce(0L, Math::addExact);
     if (raw.isEmpty() || totalDamage <= 0L) {
       if (loadHistoricalDamage(conn, runId) <= 0L) {
         throw new BusinessRejectionException("No damage contributors to split diamonds");
       }
-      markRunCleared(conn, runId, 0L, now);
+      GuildExpeditionWrites.closeRun(conn, runId, 0L, now);
       return new DiamondSplitResult(runId, 0L, 0L, List.of());
     }
     List<MemberShare> shares = computeHamiltonSplit(raw, totalDamage, diamondPool);
     for (MemberShare share : shares) {
       awardMemberShare(conn, runId, guildId, stageHash, weekKey, share, now);
     }
-    markRunCleared(conn, runId, diamondPool, now);
+    GuildExpeditionWrites.closeRun(conn, runId, diamondPool, now);
     return new DiamondSplitResult(runId, diamondPool, totalDamage, shares);
   }
 
@@ -773,17 +666,6 @@ public final class GuildExpeditionService {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getLong(1) : 0L;
       }
-    }
-  }
-
-  private static void markRunCleared(Connection conn, long runId, long diamondPool, long now)
-      throws SQLException {
-    try (PreparedStatement up = conn.prepareStatement(
-        "UPDATE guild_expedition_run SET state='CLEARED', diamond_pool=?, settled=1, completed_at=? WHERE run_id=?")) {
-      up.setLong(1, diamondPool);
-      up.setLong(2, now);
-      up.setLong(3, runId);
-      up.executeUpdate();
     }
   }
 
@@ -820,28 +702,12 @@ public final class GuildExpeditionService {
   private static void awardMemberShare(
       Connection conn, long runId, int guildId, int stageHash, String weekKey,
       MemberShare share, long now) throws SQLException {
-    try (PreparedStatement up = conn.prepareStatement(
-        "UPDATE guild_expedition_contrib SET diamonds_awarded=?, updated_at=? WHERE run_id=? AND character_id=?")) {
-      up.setLong(1, share.diamonds());
-      up.setLong(2, now);
-      up.setLong(3, runId);
-      up.setInt(4, share.characterId());
-      up.executeUpdate();
+    GuildExpeditionWrites.writeShare(conn, runId, share, now);
+    if (share.diamonds() == 0L) {
+      return;
     }
-    if (share.diamonds() > 0L) {
-      String lockSql = "INSERT INTO guild_expedition_claim_lock("
-          + "character_id,stage_hash,week_key,run_id,guild_id,claimed_at) VALUES(?,?,?,?,?,?)";
-      try (PreparedStatement lock = conn.prepareStatement(lockSql)) {
-        lock.setInt(1, share.characterId());
-        lock.setInt(2, stageHash);
-        lock.setString(3, weekKey);
-        lock.setLong(4, runId);
-        lock.setInt(5, guildId);
-        lock.setLong(6, now);
-        lock.executeUpdate();
-      }
-      creditExpeditionWallet(conn, share.characterId(), share.diamonds(), now);
-    }
+    GuildExpeditionWrites.recordClaim(conn, runId, guildId, stageHash, weekKey, share.characterId(), now);
+    GuildExpeditionWrites.creditWallet(conn, share.characterId(), share.diamonds(), now);
   }
 
   private static List<MemberShare> computeHamiltonSplit(
@@ -1482,25 +1348,8 @@ public final class GuildExpeditionService {
         overrides.put("RatingPoint", 0);
         return;
       }
-      String sql = "SELECT r.guild_id, r.guild_name, COUNT(c.character_id), COALESCE(SUM(c.clear_points),0) "
-          + "FROM guild_expedition_run r LEFT JOIN guild_expedition_contrib c ON c.run_id=r.run_id "
-          + "WHERE EXISTS (SELECT 1 FROM guild_expedition_contrib me WHERE me.run_id=r.run_id AND me.character_id=?) "
-          + "GROUP BY r.run_id ORDER BY r.run_id DESC LIMIT 1";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, characterId);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (rs.next()) {
-            long pts = rs.getLong(4);
-            overrides.put("OidGuild", rs.getLong(1));
-            overrides.put("GuildId", rs.getString(2));
-            overrides.put("GuildName", rs.getString(2));
-            overrides.put("JoinMemberCount", rs.getLong(3));
-            overrides.put("TotalPoint", pts);
-            overrides.put("RatingPoint", (int) pts);
-            overrides.put("RankNumber", computeGuildExpeditionRank(conn, pts));
-            return;
-          }
-        }
+      if (readExpedition(conn, characterId, overrides)) {
+        return;
       }
       overrides.put("GuildName", "");
       overrides.put("GuildId", "");
@@ -1511,6 +1360,31 @@ public final class GuildExpeditionService {
       overrides.put("RankNumber", 0L);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to read expedition stats", failure);
+    }
+  }
+
+  private static boolean readExpedition(
+      Connection conn, int characterId, Map<String, Object> overrides) throws SQLException {
+    String sql = "SELECT r.guild_id, r.guild_name, COUNT(c.character_id), COALESCE(SUM(c.clear_points),0) "
+        + "FROM guild_expedition_run r LEFT JOIN guild_expedition_contrib c ON c.run_id=r.run_id "
+        + "WHERE EXISTS (SELECT 1 FROM guild_expedition_contrib me WHERE me.run_id=r.run_id AND me.character_id=?) "
+        + "GROUP BY r.run_id ORDER BY r.run_id DESC LIMIT 1";
+    try (var query = conn.prepareStatement(sql)) {
+      query.setInt(1, characterId);
+      try (var row = query.executeQuery()) {
+        if (!row.next()) {
+          return false;
+        }
+        long points = row.getLong(4);
+        overrides.put("OidGuild", row.getLong(1));
+        overrides.put("GuildId", row.getString(2));
+        overrides.put("GuildName", row.getString(2));
+        overrides.put("JoinMemberCount", row.getLong(3));
+        overrides.put("TotalPoint", points);
+        overrides.put("RatingPoint", (int) points);
+        overrides.put("RankNumber", computeGuildExpeditionRank(conn, points));
+        return true;
+      }
     }
   }
 
@@ -1545,23 +1419,6 @@ public final class GuildExpeditionService {
       }
     }
     return list;
-  }
-
-  private static void creditExpeditionWallet(
-      Connection conn, int characterId, long diamonds, long now) throws SQLException {
-    if (diamonds <= 0L) {
-      return;
-    }
-    String sql = "INSERT INTO guild_expedition_wallet(character_id,diamonds,updated_at) "
-        + "VALUES(?,?,?) ON CONFLICT(character_id) DO UPDATE SET "
-        + "diamonds=diamonds+excluded.diamonds, updated_at=excluded.updated_at";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, characterId);
-      ps.setLong(2, diamonds);
-      ps.setLong(3, now);
-      ps.executeUpdate();
-    }
-    PvpMatchStore.creditWalletIfPresent(conn, characterId, 0L, diamonds);
   }
 
   private static long computeGuildExpeditionRank(Connection conn, long myPoints)

@@ -7,22 +7,19 @@
 package org.jfzr.balance;
 
 import java.sql.*;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Locale;
-import java.util.Map;
+import org.jfzr.balance.EnhancementInventory.EarnedMaterial;
+import static org.jfzr.balance.EnhancementInventory.*;
+import static org.jfzr.balance.VanillaEnhancement.equipPartCode;
 import java.util.Set;
 import java.util.random.RandomGenerator;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.TransactionRollback;
-import org.jfzr.economy.EconomyTransaction;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.EnhancementJournal;
 import org.jfzr.economy.zenith.EnhancementPrd;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
-import org.jfzr.util.InventoryTabIndex;
 
 /**
  * Solo normal weapon/armor only; no destruction, hidden level loss, or cash catalysts. A complete
@@ -31,21 +28,6 @@ import org.jfzr.util.InventoryTabIndex;
  */
 public final class EnhanceService {
   public static final String MATERIAL = "Event_Bind_EnhanceStone";
-  private static final int EQUIPMENT_TAB = InventoryTabIndex.of("EQUIPMENT_TAB");
-  private static final int CONSUME_TAB = InventoryTabIndex.of("CONSUME_TAB");
-  private static final int MATERIAL_TAB = InventoryTabIndex.of("MATERIAL_TAB");
-  private static final Set<String> ENHANCEABLE_PARTS = Set.of(
-      "MAIN_WEAPON", "SUB_WEAPON", "HEAD", "UPPER", "LOWER", "HAND", "FOOT",
-      "SHOULDER", "BELT", "EAR", "NECK", "FINGER", "RING", "BRACELET");
-  private static final int[] VANILLA_CHANCE_BPS = {
-      10000, 9500, 9000, 8500, 8000, 7000, 6000, 5000, 4000, 3000,
-      2000, 1500, 1000, 800, 500, 300, 300, 300, 300, 300
-  };
-  private static final double[] ARTIFACT_ENHANCE_RATES = {
-      1.0, 1.2, 1.4, 1.5, 1.7, 1.9, 2.0, 2.1, 2.2, 2.4, 2.6, 2.7,
-      3.7, 4.9, 6.1, 7.3, 9.5, 11.7, 13.9, 16.1, 18.3, 20.5, 22.7, 24.9, 27.0
-  };
-  private static final long VANILLA_LIGHT_ENHANCE_FEE = 400L;
   private static final EnhancementPrd.Profile[] HIGH_TIER_PRD_PROFILES = buildHighTierPrdProfiles();
 
   private static EnhancementPrd.Profile[] buildHighTierPrdProfiles() {
@@ -96,7 +78,7 @@ public final class EnhanceService {
     int[] caps = {48, 58, 72, 85, 96};
     EnhancementPrd.Profile[] profiles = new EnhancementPrd.Profile[targets.length];
     for (int i = 0; i < targets.length; i++) {
-      double vanillaCap = VANILLA_CHANCE_BPS[15 + i] / 10000.0;
+      double vanillaCap = VanillaEnhancement.baseChance(15 + i) / 10000.0;
       double target = Math.min(vanillaCap, targets[i]);
       profiles[i] = new EnhancementPrd.Profile(target, caps[i], EnhancementPrd.solve(target, caps[i]));
     }
@@ -110,7 +92,7 @@ public final class EnhanceService {
   /** Unified solo enhance success chance in basis points for +0..+19 (shared by bare and rune paths). */
   public static int resolveSoloEnhanceChanceBps(
       int curEnh, int misses, int runeBonusBps, boolean usePrd) {
-    if (curEnh < 0 || curEnh >= VANILLA_CHANCE_BPS.length) {
+    if (curEnh < 0 || curEnh >= SoloEconomy.MAX_ENHANCE_LEVEL) {
       throw new IllegalArgumentException("Unsupported enhance level: " + curEnh);
     }
     if (misses < 0) {
@@ -137,7 +119,7 @@ public final class EnhanceService {
         || improved
         || downgraded
         || nextLevel < 0
-        || nextLevel >= VANILLA_CHANCE_BPS.length) {
+        || nextLevel >= SoloEconomy.MAX_ENHANCE_LEVEL) {
       return null;
     }
     return soloProfile(nextLevel).forecast(blessing);
@@ -184,152 +166,23 @@ public final class EnhanceService {
 
   /** Matches resource-minimal/Common/Script/Formula/Enhance.lua + GetPrice.lua + PriceTable.lua. */
   public static int vanillaEnhanceFee(int itemLevel, String grade, int enhanceLevel) {
-    return vanillaEnhanceFee(itemLevel, grade, enhanceLevel, 0);
+    return VanillaEnhancement.vanillaEnhanceFee(itemLevel, grade, enhanceLevel);
   }
 
-  /** 原版 Enhance.lua 费用公式：覆盖神器/卡塔拉皮斯(15/17/21 且 lv>69)、宠物装备(27..32)与普通装备。 */
   public static int vanillaEnhanceFee(int itemLevel, String grade, int enhanceLevel, int equipPart) {
-    String gradeKey = grade == null ? "" : grade.trim().toUpperCase(Locale.ROOT);
-    if ((equipPart == 15 || equipPart == 17 || equipPart == 21) && itemLevel > 69) {
-      double enhFactor =
-          (enhanceLevel >= 1 && enhanceLevel < ARTIFACT_ENHANCE_RATES.length)
-              ? ARTIFACT_ENHANCE_RATES[enhanceLevel]
-              : 1.0;
-      return Math.max(1, (int) Math.floor(16000.0 * vanillaArtifactGrade(gradeKey) * enhFactor));
-    }
-    int e = Math.clamp(enhanceLevel, 0, 20);
-    if (equipPart >= 27 && equipPart <= 32) {
-      double petFee = (8000.0 + 2000.0 * (e + 1)) * vanillaPetGrade(gradeKey);
-      return Math.max(1, (int) Math.floor(petFee));
-    }
-    int lv = Math.clamp(itemLevel, 1, 150);
-    double gradeRate = vanillaGradeRate(gradeKey);
-    double sellPrice = 1.0;
-    if (lv >= 65 && !"RARE".equals(gradeKey)) {
-      sellPrice = Math.floor((19.0 * lv) * 2.5 * 1.2);
-    }
-    double poly = ((double) e * e * e) / 5.0 + 10.0;
-    double result = sellPrice / 1.2 * gradeRate / 2.5 * poly * 0.8 * 0.95 * 0.8 * 0.5;
-    return Math.max(1, (int) Math.floor(result));
+    return VanillaEnhancement.vanillaEnhanceFee(itemLevel, grade, enhanceLevel, equipPart);
   }
 
-  /** 对齐 Enhance.lua GetLightEnhanceFee 固定返回 400 金币。 */
   public static long vanillaLightEnhanceFee() {
-    return VANILLA_LIGHT_ENHANCE_FEE;
+    return VanillaEnhancement.vanillaLightEnhanceFee();
   }
 
-  private static double vanillaArtifactGrade(String gradeKey) {
-    return switch (gradeKey) {
-      case "LOW", "MIDDLE" -> 1.0;
-      case "HIGH" -> 1.5;
-      case "RARE", "RARE1", "RARE2", "RARE3" -> 2.0;
-      case "LEGENDARY" -> 2.5;
-      default -> 5.0;
-    };
-  }
-
-  private static double vanillaPetGrade(String gradeKey) {
-    return switch (gradeKey) {
-      case "LOW", "MIDDLE", "HIGH" -> 1.0;
-      case "RARE", "RARE1", "RARE2", "RARE3" -> 2.0;
-      case "LEGENDARY" -> 4.0;
-      default -> 8.0;
-    };
-  }
-
-  private static int equipPartCode(String equipPart) {
-    if (equipPart == null || equipPart.isBlank()) {
-      return 0;
-    }
-    String key = equipPart.trim().toUpperCase(Locale.ROOT);
-    return switch (key) {
-      case "AETHERARTIFACT", "ARTIFACT" -> 15;
-      case "CATALAPIS" -> 17;
-      case "TALISMAN" -> 21;
-      default -> parseNumericEquipPart(key);
-    };
-  }
-
-  private static int parseNumericEquipPart(String key) {
-    if (key.startsWith("PET_")) {
-      return 27;
-    }
-    for (int i = 0; i < key.length(); i++) {
-      if (!Character.isDigit(key.charAt(i))) {
-        return 0;
-      }
-    }
-    try {
-      return Integer.parseInt(key);
-    } catch (NumberFormatException ignored) {
-      return 0;
-    }
-  }
-
-  private static double vanillaGradeRate(String gradeKey) {
-    return switch (gradeKey) {
-      case "LOW" -> 1.0;
-      case "MIDDLE" -> 1.2;
-      case "HIGH" -> 1.5;
-      case "RARE" -> 2.0;
-      case "RARE1" -> 2.1;
-      case "RARE2" -> 2.3;
-      default -> 2.5;
-    };
-  }
-
-  /** Reads SDB enhance success rate if present; falls back to strict vanilla rate table without pity. */
   public static int vanillaChanceBps(Connection connection, int curEnh) throws SQLException {
-    int level = Math.clamp(curEnh, 0, VANILLA_CHANCE_BPS.length - 1);
-    Integer sdbRate = readSdbEnhanceChanceBps(connection, level);
-    return sdbRate != null ? sdbRate : VANILLA_CHANCE_BPS[level];
-  }
-
-  private static Integer readSdbEnhanceChanceBps(Connection connection, int level) throws SQLException {
-    for (String table : java.util.List.of("EnhanceInfo", "ItemEnhanceInfo")) {
-      String col = findRateColumn(connection, table);
-      if (col == null || !TradeModels.columnExists(connection, table, "EnhanceLevel")) {
-        continue;
-      }
-      String sql = "SELECT " + col + " FROM " + table + " WHERE CAST(EnhanceLevel AS INTEGER)=? LIMIT 1";
-      try (PreparedStatement ps = connection.prepareStatement(sql)) {
-        ps.setInt(1, level);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (rs.next()) {
-            double raw = rs.getDouble(1);
-            if (!rs.wasNull() && Double.isFinite(raw) && raw > 0.0) {
-              return Math.max(1, EnhanceItemCatalog.rateToBps(col, raw));
-            }
-          }
-        }
-      }
-    }
-    return null;
+    return VanillaEnhancement.vanillaChanceBps(connection, curEnh);
   }
 
   static int parseSdbEnhanceChanceBps(double raw, int level) {
-    if (!Double.isFinite(raw) || raw < 0.0) {
-      throw new IllegalArgumentException(
-          "Invalid SDB enhance success rate for level " + level + ": " + raw);
-    }
-    if (raw == 0.0) {
-      return 0;
-    }
-    double scaled = raw <= 1.0 ? raw * 10000.0 : raw;
-    if (scaled >= 10000.0) {
-      return 10000;
-    }
-    return Math.clamp((int) Math.round(scaled), 1, 10000);
-  }
-
-  private static String findRateColumn(Connection connection, String table) throws SQLException {
-    if (TradeModels.columnExists(connection, table, "SuccessRate")) {
-      return "SuccessRate";
-    }
-    if (TradeModels.columnExists(connection, table, "SuccessProbability")) {
-      return "SuccessProbability";
-    }
-    return null;
+    return VanillaEnhancement.parseSdbEnhanceChanceBps(raw, level);
   }
 
   public record Attempt(
@@ -402,7 +255,7 @@ public final class EnhanceService {
       throws SQLException {
     if (id < 1
         || tab < 0
-        || (!worn && tab != EQUIPMENT_TAB)
+        || (!worn && tab != EnhancementInventory.EQUIPMENT_TAB)
         || slot < 0
         || stoneSlot < 0
         || stoneId == null
@@ -490,6 +343,8 @@ public final class EnhanceService {
     saveBlessing(connection, id, target.item(), outcome.legacyBlessing());
     if (journal != null) {
       journal.apply(outcome.nextLevel(), outcome.blessing(), fee, target.gold() - fee);
+    } else {
+      verifyLegacySettlement(connection, id, target, material, outcome.nextLevel(), fee);
     }
     EnhancementPrd.Forecast forecast =
         resolveSoloForecast(
@@ -503,213 +358,26 @@ public final class EnhanceService {
         material.tab(), stoneSlot, target.wornSlot(), forecast, changedQuests, outcome.downgraded());
   }
 
-  private boolean rollAttempt(
-      Connection connection, boolean soloEnabled, boolean usePrd, int curEnh, int misses)
-      throws SQLException {
-    if (!soloEnabled) {
-      return random.nextInt(10000) < vanillaChanceBps(connection, curEnh);
-    }
-    if (curEnh < 0 || curEnh >= SoloEconomy.MAX_ENHANCE_LEVEL || misses < 0) {
-      throw new IllegalArgumentException(
-          "Invalid enhancement state: curEnh=" + curEnh + ", misses=" + misses);
-    }
-    if (usePrd) {
-      return random.nextDouble() < soloPrdChance(curEnh, misses);
-    }
-    return random.nextInt(10000) < SoloEconomy.enhanceChance(curEnh, misses);
-  }
-
-  private record EarnedMaterial(long item, String itemId, int quantity, int tab) {}
 
   public static String gradeColumnExpr(Connection connection) throws SQLException {
-    boolean hasInvGrade = TradeModels.columnExists(connection, "character_inventory", "grade");
-    boolean hasItemGrade = TradeModels.columnExists(connection, "ItemInfo", "Grade");
-    if (hasInvGrade && hasItemGrade) {
-      return "COALESCE(NULLIF(v.grade,''),NULLIF(i.Grade,''),'LOW')";
-    }
-    if (hasItemGrade) {
-      return "COALESCE(NULLIF(i.Grade,''),'LOW')";
-    }
-    if (hasInvGrade) {
-      return "COALESCE(NULLIF(v.grade,''),'LOW')";
-    }
-    return "'LOW'";
+    return EnhancementInventory.gradeColumnExpr(connection);
   }
 
   public static EnhanceTarget readTarget(
       Connection connection, long id, int tab, int slot, boolean worn) throws SQLException {
-    if (!worn && tab != EQUIPMENT_TAB) {
-      throw new IllegalArgumentException("Unsupported enhance target tab: " + tab);
-    }
-    String target =
-        worn
-            ? " JOIN character_equipment e ON e.character_id=v.character_id AND e.instance_id=v.id"
-                + " JOIN equipment_slot_map m ON m.slot=e.slot AND m.enabled=1 AND m.equip_tab='BASIC'"
-                + " WHERE v.character_id=? AND m.tab_index=? AND m.slot_index=? AND v.equipped=1"
-            : " WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0";
-    String projection =
-        "SELECT v.id,v.enhance_level,CAST(COALESCE(NULLIF(i.ItemLevel,''),'1') AS INTEGER),"
-            + "i.EquipInfo_EquipPart,i.EnhanceInfo_Enable,ch.gold,"
-            + (worn ? "m.slot," : "NULL,")
-            + gradeColumnExpr(connection);
-    String inventoryTabFilter =
-        TradeModels.columnExists(connection, "ItemInfo", "InventoryTab")
-            ? " AND i.InventoryTab='EQUIPMENT_TAB'"
-            : "";
-    String expireFilter = expireFilter(connection, "v.");
-    try (var findCharacterInventory =
-        connection.prepareStatement(
-            projection
-                + " FROM character_inventory v JOIN game_character ch ON ch.id=v.character_id"
-                + EconomyTransaction.activeCharacterClause(connection, "ch")
-                + " JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id"
-                + target
-                + inventoryTabFilter
-                + " AND v.stack_count=1"
-                + expireFilter)) {
-      findCharacterInventory.setLong(1, id);
-      findCharacterInventory.setInt(2, worn ? tab : EQUIPMENT_TAB);
-      findCharacterInventory.setInt(3, slot);
-      try (var rows = findCharacterInventory.executeQuery()) {
-        if (!rows.next()) {
-          throw new IllegalArgumentException("No eligible equipment");
-        }
-
-        long item = rows.getLong(1);
-        int enhancement = rows.getInt(2);
-        int itemLevel = rows.getInt(3);
-        String part = rows.getString(4), flag = rows.getString(5);
-        long gold = rows.getLong(6);
-        String wornSlot = rows.getString(7);
-        String grade = rows.getString(8);
-        if (rows.next()) {
-          throw new IllegalArgumentException("Ambiguous equipment location");
-        }
-
-        validateEnhanceablePart(part, flag, enhancement);
-        return new EnhanceTarget(item, enhancement, itemLevel, grade, gold, wornSlot, part);
-      }
-    }
+    return EnhancementInventory.readTarget(connection, id, tab, slot, worn);
   }
 
   public static void validateEnhanceablePart(String part, String flag, int enhancement) {
-    String normalizedFlag = flag == null ? null : flag.trim();
-    if (part == null
-        || !ENHANCEABLE_PARTS.contains(part)
-        || "false".equalsIgnoreCase(normalizedFlag)
-        || "0".equals(normalizedFlag)
-        || enhancement < 0
-        || enhancement >= 20) {
-      throw new IllegalArgumentException("Unsupported part or at cap");
-    }
+    EnhancementInventory.validateEnhanceablePart(part, flag, enhancement);
   }
 
-  private static EarnedMaterial readMaterial(
-      Connection connection, long id, int materialTab, int stoneSlot, String stoneId,
-      EnhanceTarget target) throws SQLException {
-    if (materialTab >= 0 && materialTab != CONSUME_TAB && materialTab != MATERIAL_TAB) {
-      throw new IllegalArgumentException("Unsupported material tab");
-    }
-    String tabFilter = materialTab >= 0 ? " AND tab=?" : " AND tab IN (?,?)";
-    String sql =
-        "SELECT id,item_id,stack_count,tab,item_row_id FROM character_inventory"
-            + " WHERE character_id=? AND item_id=?"
-            + tabFilter
-            + " AND slot_index=? AND equipped=0"
-            + expireFilter(connection, "");
-    try (var ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, id);
-      ps.setString(2, stoneId);
-      int idx = 3;
-      if (materialTab >= 0) {
-        ps.setInt(idx++, materialTab);
-      } else {
-        ps.setInt(idx++, CONSUME_TAB);
-        ps.setInt(idx++, MATERIAL_TAB);
-      }
-      ps.setInt(idx, stoneSlot);
-      try (var currentRows = ps.executeQuery()) {
-        if (!currentRows.next()) {
-          throw new IllegalArgumentException("No earned material");
-        }
-        long stone = currentRows.getLong(1);
-        String actualItemId = currentRows.getString(2);
-        int qty = currentRows.getInt(3);
-        int stoneTab = currentRows.getInt(4);
-        long itemRowId = currentRows.getLong(5);
-        if (currentRows.next() || stone == target.item() || qty < 1) {
-          throw new IllegalArgumentException("Invalid material");
-        }
-        if (!isEnhanceStone(
-            connection, itemRowId, actualItemId, target.itemLevel(), target.equipPart())) {
-          throw new IllegalArgumentException("Unsupported enhance stone: " + actualItemId);
-        }
-        return new EarnedMaterial(stone, actualItemId, qty, stoneTab);
-      }
-    }
-  }
-
-  private static final Set<String> PROTECTION_EFFECTS =
-      Set.of(
-          "ENHANCE_PROTECT",
-          "ENHANCE_DESTROY_SHIELD",
-          "PREVENT_ENHANCE_DESTROY",
-          "PREVENT_ENHANCE_DOWNGRADE",
-          "ENHANCE_FUSE",
-          "ENHANCE_SHIELD",
-          "PROTECT_ENHANCE",
-          "ENHANCE_PREVENT_DESTROY");
-
-  private static final Set<String> RUNE_EFFECTS =
-      Set.of(
-          "ENHANCE_RUNE",
-          "ENHANCE_LUCKY_RUNE",
-          "ENHANCE_ADD_RATE",
-          "ENHANCE_SUCCESS_RATE",
-          "INCREASE_ENHANCE_RATE",
-          "ENHANCE_BONUS_RATE",
-          "LUCKY_RUNE");
-
-  private static final List<String> BONUS_RATE_KEYS =
-      List.of(
-          "bonusbps",
-          "successratebps",
-          "addsuccessrate",
-          "successrate",
-          "bonusrate",
-          "enhancerate",
-          "increaserate",
-          "addrate");
-
-  private static final List<String> PROTECTION_PARAM_KEYS =
-      List.of(
-          "preventdestroy",
-          "preventdowngrade",
-          "protectenhance",
-          "enhanceprotect",
-          "destroyshield");
-
-  private record GuardItemMeta(
-      String tab, String equipPart, String effect, Map<String, String> params, String levelRange) {}
-
-  // C01 boundary fail-closed pre-guard; TODO(post-C01): sync fail-closed range/part guards
-  // and MATERIAL_TAB support into EnhanceItemCatalog.java once outside C01 file boundary.
   public static boolean isEnhanceStone(
       Connection conn, long itemRowId, String itemId, int targetItemLevel, String targetEquipPart)
       throws SQLException {
-    if (itemId == null || itemId.isBlank() || targetEquipPart == null || targetEquipPart.isBlank()) {
-      return false;
-    }
-    GuardItemMeta meta = readGuardItemMeta(conn, itemRowId, itemId, false);
-    if (meta != null && !passesCommonMetaGuard(meta, targetItemLevel, targetEquipPart)) {
-      return false;
-    }
-    return EnhanceItemCatalog.isEnhanceStone(
-        conn, itemRowId, itemId, targetItemLevel, targetEquipPart);
+    return EnhanceConsumables.isEnhanceStone(conn, itemRowId, itemId, targetItemLevel, targetEquipPart);
   }
 
-  // C01 boundary fail-closed pre-guard allowing CONSUME_TAB and MATERIAL_TAB lucky runes.
-  // TODO(post-C01): sync fail-closed range/part guards and MATERIAL_TAB support into EnhanceItemCatalog.java.
   public static int resolveRuneBonusBps(
       Connection conn,
       long itemRowId,
@@ -718,37 +386,9 @@ public final class EnhanceService {
       int curEnh,
       String targetEquipPart)
       throws SQLException {
-    if (itemId == null || itemId.isBlank() || targetEquipPart == null || targetEquipPart.isBlank()) {
-      return 0;
-    }
-    GuardItemMeta meta = readGuardItemMeta(conn, itemRowId, itemId, true);
-    if (meta == null) {
-      return EnhanceItemCatalog.runeBonusBps(itemId);
-    }
-    if (!passesCommonMetaGuard(meta, targetItemLevel, targetEquipPart)
-        || !matchesStrictEnhanceRange(meta.params(), curEnh)) {
-      return 0;
-    }
-    if (!"MATERIAL_TAB".equals(meta.tab())) {
-      return EnhanceItemCatalog.runeBonusBps(
-          conn, itemRowId, itemId, targetItemLevel, curEnh, targetEquipPart);
-    }
-    if (!meta.effect().isEmpty() && !"NONE".equals(meta.effect())) {
-      if (!RUNE_EFFECTS.contains(meta.effect())) {
-        return 0;
-      }
-      int sdbBps = parseGuardBonusBps(meta.params());
-      return sdbBps > 0 ? sdbBps : EnhanceItemCatalog.runeBonusBps(itemId);
-    }
-    if (hasGuardProtectionParam(meta.params()) || meta.params().containsKey("itempackageid")) {
-      return 0;
-    }
-    int sdbBps = parseGuardBonusBps(meta.params());
-    return sdbBps > 0 ? sdbBps : EnhanceItemCatalog.runeBonusBps(itemId);
+    return EnhanceConsumables.resolveRuneBonusBps(conn, itemRowId, itemId, targetItemLevel, curEnh, targetEquipPart);
   }
 
-  // C01 boundary fail-closed pre-guard allowing CONSUME_TAB and MATERIAL_TAB protection fuses.
-  // TODO(post-C01): sync fail-closed range/part guards and MATERIAL_TAB support into EnhanceItemCatalog.java.
   public static boolean resolveProtectionItem(
       Connection conn,
       long itemRowId,
@@ -757,234 +397,11 @@ public final class EnhanceService {
       int curEnh,
       String targetEquipPart)
       throws SQLException {
-    if (itemId == null || itemId.isBlank() || targetEquipPart == null || targetEquipPart.isBlank()) {
-      return false;
-    }
-    GuardItemMeta meta = readGuardItemMeta(conn, itemRowId, itemId, true);
-    if (meta == null) {
-      return EnhanceItemCatalog.isProtectionItem(itemId);
-    }
-    if (!passesCommonMetaGuard(meta, targetItemLevel, targetEquipPart)
-        || !matchesStrictEnhanceRange(meta.params(), curEnh)) {
-      return false;
-    }
-    if (!"MATERIAL_TAB".equals(meta.tab())) {
-      return EnhanceItemCatalog.isProtectionItem(
-          conn, itemRowId, itemId, targetItemLevel, curEnh, targetEquipPart);
-    }
-    if (!meta.effect().isEmpty() && !"NONE".equals(meta.effect())) {
-      return PROTECTION_EFFECTS.contains(meta.effect());
-    }
-    if (hasGuardProtectionParam(meta.params())) {
-      return true;
-    }
-    if (parseGuardBonusBps(meta.params()) > 0 || meta.params().containsKey("itempackageid")) {
-      return false;
-    }
-    return EnhanceItemCatalog.isProtectionItem(itemId);
-  }
-
-  private static boolean passesCommonMetaGuard(
-      GuardItemMeta meta, int targetItemLevel, String targetEquipPart) {
-    if (!meta.equipPart().isEmpty()) {
-      return false;
-    }
-    if (!meta.tab().isEmpty()
-        && !"CONSUME_TAB".equals(meta.tab())
-        && !"MATERIAL_TAB".equals(meta.tab())) {
-      return false;
-    }
-    if (!matchesStrictRange(meta.levelRange(), targetItemLevel)) {
-      return false;
-    }
-    String partRule =
-        meta.params().getOrDefault("targetequippart", meta.params().getOrDefault("equippart", ""));
-    return matchesStrictEquipPart(partRule, targetEquipPart);
+    return EnhanceConsumables.resolveProtectionItem(conn, itemRowId, itemId, targetItemLevel, curEnh, targetEquipPart);
   }
 
   static boolean matchesStrictRange(String rawRange, int value) {
-    if (rawRange == null || rawRange.isBlank()) {
-      return true;
-    }
-    String cleaned = rawRange.trim().replace("(", "").replace(")", "").replace(" ", "");
-    if (cleaned.isEmpty()) {
-      return false;
-    }
-    String[] parts = cleaned.split("[,~\\-]", -1);
-    if (parts.length == 1) {
-      return parseSingleRangeValue(parts[0], value);
-    }
-    if (parts.length != 2 || parts[0].isEmpty() || parts[1].isEmpty()) {
-      return false;
-    }
-    try {
-      int min = Integer.parseInt(parts[0]);
-      int max = Integer.parseInt(parts[1]);
-      if (min < 0 || max < 0 || (max > 0 && min > max)) {
-        return false;
-      }
-      if (min == 0 && max == 0) {
-        return true;
-      }
-      return value >= min && (max <= 0 || value <= max);
-    } catch (NumberFormatException ex) {
-      return false;
-    }
-  }
-
-  private static boolean parseSingleRangeValue(String token, int value) {
-    try {
-      int exact = Integer.parseInt(token);
-      return exact >= 0 && value == exact;
-    } catch (NumberFormatException ex) {
-      return false;
-    }
-  }
-
-  private static boolean matchesStrictEnhanceRange(Map<String, String> params, int curEnh) {
-    String range =
-        params.getOrDefault(
-            "enhancelevelrange",
-            params.getOrDefault("targetenhancelevel", params.getOrDefault("limitenhancelevel", "")));
-    if (!range.isEmpty() && !matchesStrictRange(range, curEnh)) {
-      return false;
-    }
-    String minStr = params.getOrDefault("minenhancelevel", "");
-    String maxStr = params.getOrDefault("maxenhancelevel", "");
-    if (minStr.isEmpty() && maxStr.isEmpty()) {
-      return true;
-    }
-    try {
-      int min = minStr.isEmpty() ? 0 : Integer.parseInt(minStr);
-      int max = maxStr.isEmpty() ? 0 : Integer.parseInt(maxStr);
-      if (min < 0 || max < 0 || (max > 0 && min > max)) {
-        return false;
-      }
-      if (min == 0 && max == 0) {
-        return true;
-      }
-      return curEnh >= min && (max <= 0 || curEnh <= max);
-    } catch (NumberFormatException ex) {
-      return false;
-    }
-  }
-
-  private static boolean matchesStrictEquipPart(String allowedPart, String targetEquipPart) {
-    if (targetEquipPart == null || targetEquipPart.isBlank()) {
-      return false;
-    }
-    if (allowedPart == null
-        || allowedPart.isBlank()
-        || "ALL".equalsIgnoreCase(allowedPart.trim())) {
-      return true;
-    }
-    String normTarget = targetEquipPart.trim().toUpperCase(Locale.ROOT);
-    for (String part : allowedPart.split("[,;/]")) {
-      if (normTarget.equals(part.trim().toUpperCase(Locale.ROOT))) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private static GuardItemMeta readGuardItemMeta(
-      Connection conn, long itemRowId, String itemId, boolean fallbackById) throws SQLException {
-    if (conn == null || !TradeModels.tableExists(conn, "ItemInfo")) {
-      return null;
-    }
-    boolean hasId = TradeModels.columnExists(conn, "ItemInfo", "Id");
-    String cols =
-        colOrEmpty(conn, "InventoryTab")
-            + "," + colOrEmpty(conn, "EquipInfo_EquipPart")
-            + "," + colOrEmpty(conn, "UsableInfo_UseEffect")
-            + "," + colOrEmpty(conn, "UsableInfo_Params_key")
-            + "," + colOrEmpty(conn, "UsableInfo_Params_value")
-            + "," + colOrEmpty(conn, "UsableInfo_TargetLimitItemLevel");
-    String where = hasId ? "row_id=? AND Id=? LIMIT 1" : "row_id=? LIMIT 1";
-    GuardItemMeta byRow =
-        queryGuardItemMeta(conn, "SELECT " + cols + " FROM ItemInfo WHERE " + where, itemRowId, hasId ? itemId : null);
-    if (byRow != null || !fallbackById || !hasId) {
-      return byRow;
-    }
-    return queryGuardItemMeta(
-        conn, "SELECT " + cols + " FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1", -1L, itemId);
-  }
-
-  private static String colOrEmpty(Connection conn, String column) throws SQLException {
-    return TradeModels.columnExists(conn, "ItemInfo", column) ? "COALESCE(" + column + ",'')" : "''";
-  }
-
-  private static GuardItemMeta queryGuardItemMeta(
-      Connection conn, String sql, long rowId, String itemId) throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      int idx = 1;
-      if (rowId >= 0) {
-        ps.setLong(idx++, rowId);
-      }
-      if (itemId != null) {
-        ps.setString(idx, itemId);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return null;
-        }
-        return new GuardItemMeta(
-            rs.getString(1).trim().toUpperCase(Locale.ROOT),
-            rs.getString(2).trim(),
-            rs.getString(3).trim().toUpperCase(Locale.ROOT),
-            parseGuardParams(rs.getString(4), rs.getString(5)),
-            rs.getString(6).trim());
-      }
-    }
-  }
-
-  private static Map<String, String> parseGuardParams(String keys, String values) {
-    if (keys == null || keys.isBlank()) {
-      return Map.of();
-    }
-    String[] keyArr = keys.split("\\|", -1);
-    String[] valArr = values == null ? new String[0] : values.split("\\|", -1);
-    Map<String, String> map = new LinkedHashMap<>();
-    for (int i = 0; i < keyArr.length; i++) {
-      String k = keyArr[i].trim().toLowerCase(Locale.ROOT);
-      if (!k.isEmpty()) {
-        map.put(k, i < valArr.length ? valArr[i].trim() : "");
-      }
-    }
-    return map;
-  }
-
-  private static boolean hasGuardProtectionParam(Map<String, String> params) {
-    for (String key : PROTECTION_PARAM_KEYS) {
-      String val = params.get(key);
-      if (val != null && !val.isEmpty() && !"false".equalsIgnoreCase(val) && !"0".equals(val)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private static int parseGuardBonusBps(Map<String, String> params) {
-    for (String key : BONUS_RATE_KEYS) {
-      String raw = params.get(key);
-      if (raw == null || raw.isEmpty()) {
-        continue;
-      }
-      try {
-        double val = Double.parseDouble(raw);
-        if (val <= 0.0) {
-          return 0;
-        }
-        if (key.endsWith("bps") || val > 100.0) {
-          return (int) Math.min(10000L, Math.round(val));
-        }
-        double scaled = val <= 1.0 ? val * 10000.0 : val * 100.0;
-        return (int) Math.min(10000L, Math.round(scaled));
-      } catch (NumberFormatException ex) {
-        return 0;
-      }
-    }
-    return 0;
+    return EnhanceConsumables.matchesStrictRange(rawRange, value);
   }
 
   public static boolean isOfficialEnhanceStoneId(String itemId) {
@@ -992,74 +409,7 @@ public final class EnhanceService {
   }
 
   public static String expireFilter(Connection connection, String prefix) throws SQLException {
-    if (!TradeModels.columnExists(connection, "character_inventory", "expire_time")) {
-      return "";
-    }
-    return " AND (COALESCE(" + prefix + "expire_time,'')='' OR julianday(" + prefix
-        + "expire_time)>julianday('now'))";
+    return EnhancementInventory.expireFilter(connection, prefix);
   }
 
-  private static int misses(Connection connection, long item, long id) throws SQLException {
-    try (var findSoloEnhanceBlessing =
-        connection.prepareStatement(
-            "SELECT misses FROM solo_enhance_blessing WHERE instance_id=? AND character_id=?")) {
-      findSoloEnhanceBlessing.setLong(1, item);
-      findSoloEnhanceBlessing.setLong(2, id);
-      try (var localRows = findSoloEnhanceBlessing.executeQuery()) {
-        if (localRows.next()) {
-          return localRows.getInt(1);
-        }
-      }
-    }
-    return 0;
-  }
-
-  private static void execOneUpdate(
-      Connection connection, String sql, String err, boolean sqlEx, Object... args)
-      throws SQLException {
-    try (var ps = connection.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      if (ps.executeUpdate() != 1) {
-        if (sqlEx) {
-          throw new SQLException(err);
-        }
-        throw new IllegalStateException(err);
-      }
-    }
-  }
-
-  private static void debitGold(Connection connection, long id, int fee) throws SQLException {
-    execOneUpdate(
-        connection,
-        "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?"
-            + EconomyTransaction.activeCharacterClause(connection, ""),
-        "Gold changed", false, fee, id, fee);
-  }
-
-  private static void consumeMaterial(Connection connection, long id, long stone, int qty)
-      throws SQLException {
-    String sql = qty == 1
-        ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND stack_count=?"
-        : "UPDATE character_inventory SET stack_count=stack_count-1 WHERE id=? AND character_id=? AND stack_count=?";
-    execOneUpdate(connection, sql, "Material changed", false, stone, id, qty);
-  }
-
-  private static void updateEnhancement(Connection connection, long id, long item, int e, int next)
-      throws SQLException {
-    execOneUpdate(
-        connection,
-        "UPDATE character_inventory SET enhance_level=? WHERE id=? AND character_id=? AND enhance_level=?",
-        "Equipment changed", false, next, item, id, e);
-  }
-
-  private static void saveBlessing(Connection connection, long id, long item, int blessing)
-      throws SQLException {
-    execOneUpdate(
-        connection,
-        "INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(?,?,?) "
-            + "ON CONFLICT(instance_id) DO UPDATE SET misses=excluded.misses,character_id=excluded.character_id",
-        "Enhancement blessing write failed", true, item, id, blessing);
-  }
 }

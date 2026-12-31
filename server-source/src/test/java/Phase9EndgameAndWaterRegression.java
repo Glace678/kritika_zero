@@ -1,3 +1,7 @@
+// 【模块职责】真实独立 SQLite 中复核家园、钓鱼、装备、阶段9奖励与正常回读。
+// 【上下游】原生产业务入口和自有最小定义；不使用实际玩家存档或公开监听。
+// 【不变量】原输入、数值、回复与事务保持确定；异常恢复必须核对持久内容。
+// 【修改指南】只在隔离数据库验证实际业务回滚和正常重新提交。
 import java.nio.file.*;
 import java.sql.*;
 import java.time.*;
@@ -270,6 +274,10 @@ public final class Phase9EndgameAndWaterRegression {
     }
     guard(file);
     count += Phase9RoundTwoRegression.run();
+    Phase9ForceToleranceRollbackRegression.runAll();
+    Phase9LedgerPersistenceRegression.runAll();
+    Phase9HomesteadInventoryRegression.runAll();
+    SaveGuardianCanonicalChunksRegression.runAll();
     System.out.println("Phase9EndgameAndWaterRegression PASS assertions=" + count);
   }
 

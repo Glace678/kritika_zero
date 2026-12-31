@@ -5,72 +5,87 @@
 package org.jfzr.launcher;
 
 import java.sql.Connection;
-import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.jfzr.feature.WriteTxn;
 
 public final class ExperiencePolicy {
   private ExperiencePolicy() {}
 
   private static final Logger log = LoggerFactory.getLogger(ExperiencePolicy.class);
   private static final int DEFAULT = 3;
+  private static final String READ =
+      "SELECT value FROM gameplay_setting WHERE key='progression.experience_multiplier'";
   private static final AtomicBoolean invalidReported = new AtomicBoolean();
 
-  public static int get(Connection connection) throws Exception {
-    try (var query =
-            connection.prepareStatement(
-                "SELECT value FROM gameplay_setting WHERE key='progression.experience_multiplier'");
-        var rows = query.executeQuery()) {
-      if (!rows.next()) {
-        return DEFAULT;
+  public static int get(Connection connection) throws SQLException {
+    try (var query = connection.prepareStatement(READ); var rows = query.executeQuery()) {
+      return rows.next() ? parseSaved(rows.getString(1)) : DEFAULT;
+    }
+  }
+
+  private static int parseSaved(String raw) {
+    try {
+      int value = Integer.parseInt(raw);
+      validate(value);
+      invalidReported.set(false);
+      return value;
+    } catch (IllegalArgumentException problem) {
+      if (invalidReported.compareAndSet(false, true)) {
+        log.warn("Invalid saved experience setting; using the default until corrected");
       }
+      return DEFAULT;
+    }
+  }
 
-      try {
-        int value = Integer.parseInt(rows.getString(1));
-        validate(value);
-        invalidReported.set(false);
-        return value;
-      } catch (IllegalArgumentException ex) {
-        if (invalidReported.compareAndSet(false, true)) {
-          log.warn("Invalid saved experience setting; using the default until corrected");
-        }
+  public static void set(Connection connection, int multiplier) throws SQLException {
+    setMultiplier(connection, multiplier, "local");
+  }
 
-        return DEFAULT;
+  public static int setMultiplier(Connection connection, int multiplier, String sourceIp)
+      throws SQLException {
+    validate(multiplier);
+    String value = Integer.toString(multiplier);
+    int previous;
+    try (var transaction = new WriteTxn(connection)) {
+      previous = get(connection);
+      store(connection, value);
+      requireStored(connection, value);
+      transaction.commit();
+    }
+    String origin = sourceIp == null || sourceIp.isBlank() ? "unknown" : sourceIp.trim();
+    log.info("AUDIT experience_multiplier_updated sourceIp={} oldMultiplier={} newMultiplier={} timestamp={}",
+        origin, previous, multiplier, Instant.now());
+    return previous;
+  }
+
+  private static void store(Connection connection, String value) throws SQLException {
+    String sql = """
+        INSERT INTO gameplay_setting(key,value,source)
+        VALUES('progression.experience_multiplier',?,'ISSUE-081 launcher')
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """;
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setString(1, value);
+      if (statement.executeUpdate() != 1) {
+        throw new SQLException("Experience setting write was not stored");
       }
     }
   }
 
-  public static void set(Connection connection, int setIndex) throws Exception {
-    setMultiplier(connection, setIndex, "local");
-  }
-
-  public static int setMultiplier(Connection connection, int newMultiplier, String sourceIp)
-      throws Exception {
-    validate(newMultiplier);
-    int oldMultiplier = get(connection);
-
-    try (PreparedStatement insertGameplaySetting =
-        connection.prepareStatement(
-            "INSERT INTO gameplay_setting(key,value,source) VALUES('progression.experience_multiplier',?,'ISSUE-081 launcher') ON CONFLICT(key) DO UPDATE SET value=excluded.value")) {
-      insertGameplaySetting.setString(1, Integer.toString(newMultiplier));
-      insertGameplaySetting.executeUpdate();
+  private static void requireStored(Connection connection, String value) throws SQLException {
+    try (var query = connection.prepareStatement(READ); var row = query.executeQuery()) {
+      if (!row.next() || !value.equals(row.getString(1))) {
+        throw new SQLException("Experience setting differs from its committed value");
+      }
     }
-
-    String normalizedSourceIp =
-        (sourceIp == null || sourceIp.isBlank()) ? "unknown" : sourceIp.trim();
-    log.info(
-        "AUDIT experience_multiplier_updated sourceIp={} oldMultiplier={} newMultiplier={} timestamp={}",
-        normalizedSourceIp,
-        oldMultiplier,
-        newMultiplier,
-        Instant.now());
-    return oldMultiplier;
   }
 
-  private static void validate(int validateIndex) {
-    if (validateIndex < 1 || validateIndex > 20) {
+  private static void validate(int multiplier) {
+    if (multiplier < 1 || multiplier > 20) {
       throw new IllegalArgumentException(
           "\u7ecf\u9a8c\u500d\u7387\u5fc5\u987b\u4e3a 1 \u81f3 20 \u7684\u6574\u6570");
     }

@@ -5,22 +5,21 @@
  */
 package org.jfzr.balance;
 
+import org.jfzr.balance.EnhanceItemMetadata.ItemMeta;
+import static org.jfzr.balance.EnhanceItemMetadata.hasItemInfoTable;
+
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import org.jfzr.economy.TradeModels;
 
 public final class EnhanceItemCatalog {
   private static final Set<String> ENHANCE_STONE_EFFECTS =
       Set.of("ENHANCE", "ENHANCE_STONE", "ENHANCE_MATERIAL", "ENHANCE_ITEM", "ITEM_ENHANCE");
 
-  private static final Set<String> PROTECTION_EFFECTS =
+  static final Set<String> PROTECTION_EFFECTS =
       Set.of(
           "ENHANCE_PROTECT",
           "ENHANCE_DESTROY_SHIELD",
@@ -31,7 +30,7 @@ public final class EnhanceItemCatalog {
           "PROTECT_ENHANCE",
           "ENHANCE_PREVENT_DESTROY");
 
-  private static final Set<String> RUNE_EFFECTS =
+  static final Set<String> RUNE_EFFECTS =
       Set.of(
           "ENHANCE_RUNE",
           "ENHANCE_LUCKY_RUNE",
@@ -41,7 +40,7 @@ public final class EnhanceItemCatalog {
           "ENHANCE_BONUS_RATE",
           "LUCKY_RUNE");
 
-  private static final List<String> BONUS_RATE_KEYS =
+  static final List<String> BONUS_RATE_KEYS =
       List.of(
           "bonusbps",
           "successratebps",
@@ -69,9 +68,6 @@ public final class EnhanceItemCatalog {
   private static final Set<String> NON_STONE_EXTRA_TOKENS =
       Set.of("fix", "gacha", "rune", "fuse", "fues", "shield", "shiled", "protect", "potion");
 
-  private record ItemMeta(
-      String tab, String equipPart, String effect, Map<String, String> params, String levelRange) {}
-
   private EnhanceItemCatalog() {}
 
   public static boolean isEnhanceStone(
@@ -80,10 +76,17 @@ public final class EnhanceItemCatalog {
     if (itemId == null || itemId.isBlank()) {
       return false;
     }
-    ItemMeta meta = readItemMeta(conn, itemRowId, itemId, true);
-    if (meta == null) {
+    if (!hasItemInfoTable(conn)) {
       return isOfficialEnhanceStoneId(itemId);
     }
+    ItemMeta meta = EnhanceItemMetadata.readExisting(conn, itemRowId, itemId);
+    if (meta == null) {
+      return false;
+    }
+    return isEnhanceStone(meta, itemId, targetItemLevel, targetEquipPart);
+  }
+
+  static boolean isEnhanceStone(ItemMeta meta, String itemId, int targetItemLevel, String targetEquipPart) {
     if (!meta.equipPart().isEmpty()) {
       return false;
     }
@@ -129,10 +132,14 @@ public final class EnhanceItemCatalog {
     if (!hasItemInfoTable(conn)) {
       return runeBonusBps(itemId);
     }
-    ItemMeta meta = readItemMeta(conn, itemRowId, itemId);
+    ItemMeta meta = EnhanceItemMetadata.readExisting(conn, itemRowId, itemId);
     if (meta == null) {
       return 0;
     }
+    return runeBonusBps(meta, itemId, targetItemLevel, curEnh, targetPart);
+  }
+
+  static int runeBonusBps(ItemMeta meta, String itemId, int targetItemLevel, int curEnh, String targetPart) {
     if (!isConsumableMeta(meta, targetItemLevel, curEnh, targetPart)) {
       return 0;
     }
@@ -168,10 +175,14 @@ public final class EnhanceItemCatalog {
     if (!hasItemInfoTable(conn)) {
       return isProtectionItem(itemId);
     }
-    ItemMeta meta = readItemMeta(conn, itemRowId, itemId);
+    ItemMeta meta = EnhanceItemMetadata.readExisting(conn, itemRowId, itemId);
     if (meta == null) {
       return false;
     }
+    return isProtectionItem(meta, itemId, targetItemLevel, curEnh, targetPart);
+  }
+
+  static boolean isProtectionItem(ItemMeta meta, String itemId, int targetItemLevel, int curEnh, String targetPart) {
     if (!isConsumableMeta(meta, targetItemLevel, curEnh, targetPart)) {
       return false;
     }
@@ -276,81 +287,6 @@ public final class EnhanceItemCatalog {
     return false;
   }
 
-  private static boolean hasItemInfoTable(Connection conn) throws SQLException {
-    return conn != null && TradeModels.tableExists(conn, "ItemInfo");
-  }
-
-  private static ItemMeta readItemMeta(Connection conn, long itemRowId, String itemId)
-      throws SQLException {
-    return readItemMeta(conn, itemRowId, itemId, true);
-  }
-
-  private static ItemMeta readItemMeta(
-      Connection conn, long itemRowId, String itemId, boolean fallbackById)
-      throws SQLException {
-    boolean hasId = TradeModels.columnExists(conn, "ItemInfo", "Id");
-    String cols = buildMetaColumns(conn);
-    if (itemRowId > 0) {
-      ItemMeta byRow = queryItemMetaByRow(conn, cols, itemRowId, itemId, hasId);
-      if (byRow != null) {
-        return byRow;
-      }
-    }
-    if (!fallbackById || !hasId) {
-      return null;
-    }
-    return queryItemMetaById(conn, cols, itemId);
-  }
-
-  private static String buildMetaColumns(Connection conn) throws SQLException {
-    String tabCol = colOrEmpty(conn, "InventoryTab");
-    String partCol = colOrEmpty(conn, "EquipInfo_EquipPart");
-    String effectCol = colOrEmpty(conn, "UsableInfo_UseEffect");
-    String keyCol = colOrEmpty(conn, "UsableInfo_Params_key");
-    String valCol = colOrEmpty(conn, "UsableInfo_Params_value");
-    String lvlCol = colOrEmpty(conn, "UsableInfo_TargetLimitItemLevel");
-    return tabCol + "," + partCol + "," + effectCol + "," + keyCol + "," + valCol + "," + lvlCol;
-  }
-
-  private static String colOrEmpty(Connection conn, String column) throws SQLException {
-    return TradeModels.columnExists(conn, "ItemInfo", column) ? "COALESCE(" + column + ",'')" : "''";
-  }
-
-  private static ItemMeta queryItemMetaByRow(
-      Connection conn, String cols, long rowId, String itemId, boolean hasId) throws SQLException {
-    String where = hasId ? "row_id=? AND Id=? LIMIT 1" : "row_id=? LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement("SELECT " + cols + " FROM ItemInfo WHERE " + where)) {
-      ps.setLong(1, rowId);
-      if (hasId) {
-        ps.setString(2, itemId);
-      }
-      return readMetaRow(ps);
-    }
-  }
-
-  private static ItemMeta queryItemMetaById(Connection conn, String cols, String itemId)
-      throws SQLException {
-    String sql = "SELECT " + cols + " FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, itemId);
-      return readMetaRow(ps);
-    }
-  }
-
-  private static ItemMeta readMetaRow(PreparedStatement ps) throws SQLException {
-    try (ResultSet rs = ps.executeQuery()) {
-      if (!rs.next()) {
-        return null;
-      }
-      return new ItemMeta(
-          rs.getString(1).trim().toUpperCase(Locale.ROOT),
-          rs.getString(2).trim(),
-          rs.getString(3).trim().toUpperCase(Locale.ROOT),
-          parseSdbParams(rs.getString(4), rs.getString(5)),
-          rs.getString(6).trim());
-    }
-  }
-
   private static boolean isConsumableMeta(
       ItemMeta meta, int targetItemLevel, int curEnh, String targetPart) {
     if (!meta.equipPart().isEmpty()) {
@@ -397,7 +333,7 @@ public final class EnhanceItemCatalog {
     }
   }
 
-  private static boolean hasProtectionParam(Map<String, String> params) {
+  static boolean hasProtectionParam(Map<String, String> params) {
     for (String key : PROTECTION_PARAM_KEYS) {
       if (isTruthyParam(params.get(key))) {
         return true;
@@ -434,24 +370,7 @@ public final class EnhanceItemCatalog {
     return 0;
   }
 
-  private static Map<String, String> parseSdbParams(String keys, String values) {
-    if (keys == null || keys.isBlank()) {
-      return Map.of();
-    }
-    String[] keyArr = keys.split("\\|", -1);
-    String[] valArr = values == null ? new String[0] : values.split("\\|", -1);
-    Map<String, String> map = new LinkedHashMap<>();
-    for (int i = 0; i < keyArr.length; i++) {
-      String k = keyArr[i].trim().toLowerCase(Locale.ROOT);
-      if (!k.isEmpty()) {
-        String val = i < valArr.length ? valArr[i].trim() : "";
-        map.put(k, val);
-      }
-    }
-    return map;
-  }
-
-  private static boolean matchesRange(String rawRange, int value) {
+  static boolean matchesRange(String rawRange, int value) {
     if (rawRange == null || rawRange.isBlank()) {
       return true;
     }

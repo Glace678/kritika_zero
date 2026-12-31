@@ -148,21 +148,42 @@ final class GuildMembership {
     if (guild != null && guild.novice()) {
       remove(connection, role);
     }
-    try (PreparedStatement mark = connection.prepareStatement(
-        "INSERT INTO character_novice_guild VALUES(?,'LEAVED',?) ON CONFLICT(character_id)"
-            + " DO UPDATE SET state='LEAVED',updated_at=excluded.updated_at WHERE state<>'LEAVED'")) {
-      mark.setLong(1, role);
-      mark.setLong(2, now());
-      mark.executeUpdate();
+    markLeft(connection, role, false);
+  }
+
+  private record NoviceState(String state, long updatedAt) {}
+
+  private static NoviceState noviceState(Connection connection, long role) throws SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT state,updated_at FROM character_novice_guild WHERE character_id=?")) {
+      query.setLong(1, role);
+      try (var row = query.executeQuery()) {
+        return row.next() ? new NoviceState(row.getString(1), row.getLong(2)) : null;
+      }
     }
   }
 
   private static boolean previouslyLeft(Connection connection, long role) throws SQLException {
-    try (PreparedStatement query = connection.prepareStatement(
-        "SELECT state FROM character_novice_guild WHERE character_id=?")) {
-      query.setLong(1, role);
-      try (ResultSet rows = query.executeQuery()) {
-        return rows.next() && rows.getString(1).equals("LEAVED");
+    NoviceState existing = noviceState(connection, role);
+    return existing != null && "LEAVED".equals(existing.state());
+  }
+
+  static void markLeft(Connection connection, long role, boolean refresh) throws SQLException {
+    if (refresh || !previouslyLeft(connection, role)) {
+      persistNoviceState(connection, role, "LEAVED");
+    }
+  }
+
+  private static void persistNoviceState(Connection connection, long role, String state) throws SQLException {
+    NoviceState expected = new NoviceState(state, now());
+    try (var mark = connection.prepareStatement(
+        "INSERT INTO character_novice_guild VALUES(?,?,?) ON CONFLICT(character_id)"
+            + " DO UPDATE SET state=excluded.state,updated_at=excluded.updated_at")) {
+      mark.setLong(1, role);
+      mark.setString(2, expected.state());
+      mark.setLong(3, expected.updatedAt());
+      if (mark.executeUpdate() != 1 || !expected.equals(noviceState(connection, role))) {
+        throw new SQLException("Novice guild state was not persisted: " + role);
       }
     }
   }
@@ -175,11 +196,8 @@ final class GuildMembership {
       return false;
     }
     insertMember(connection, role, guild, "NORMAL");
-    try (PreparedStatement mark = connection.prepareStatement(
-        "INSERT OR IGNORE INTO character_novice_guild VALUES(?,'JOINED',?)")) {
-      mark.setLong(1, role);
-      mark.setLong(2, now());
-      mark.executeUpdate();
+    if (noviceState(connection, role) == null) {
+      persistNoviceState(connection, role, "JOINED");
     }
     return true;
   }

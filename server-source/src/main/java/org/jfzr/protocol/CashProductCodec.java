@@ -57,7 +57,18 @@ public final class CashProductCodec {
     }
     CashProductCodec.Element element = new CashProductCodec.Element();
     int pos = expectTag(payload, decodeIndex, TAG_CASH_PRODUCT, "CashProduct");
-    element.oidProduct = (long) readI32(payload, pos) & 4294967295L;
+    pos = readProduct(payload, pos, element);
+    pos = readSalePolicy(payload, pos, element);
+    pos = readFlagsAndTail(payload, pos, element);
+    validateElement(element);
+    if (numbers != null) {
+      numbers[0] = pos - decodeIndex;
+    }
+    return element;
+  }
+
+  private static int readProduct(byte[] payload, int pos, Element element) {
+    element.oidProduct = Integer.toUnsignedLong(readI32(payload, pos));
     pos += 4;
     pos = readWstrStrict(payload, pos, decodeKey -> element.productId = decodeKey);
     pos = readWstrStrict(payload, pos, inputDecodeKey -> element.productName = inputDecodeKey);
@@ -71,6 +82,10 @@ public final class CashProductCodec {
     pos += 4;
     element.category = readI32(payload, pos);
     pos += 4;
+    return pos;
+  }
+
+  private static int readSalePolicy(byte[] payload, int pos, Element element) {
     pos = readEmptyContainer(payload, pos, TAG_PACKAGE_LIST, "PackageList");
     element.packageCount = 0;
     pos = readEmptyContainer(payload, pos, TAG_RELATION_LIST, "RelationList");
@@ -87,12 +102,7 @@ public final class CashProductCodec {
     pos = expectTag(payload, pos, TAG_APPLE_DATETIME, "Apple::DateTime");
     element.salePeriodMicros = readI64(payload, pos);
     pos += 8;
-    pos = readFlagsAndTail(payload, pos, element);
-    validateElement(element);
-    if (numbers != null) {
-      numbers[0] = pos - decodeIndex;
-    }
-    return element;
+    return pos;
   }
 
   private static int readFlagsAndTail(byte[] payload, int pos, CashProductCodec.Element element) {

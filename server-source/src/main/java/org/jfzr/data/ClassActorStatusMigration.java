@@ -6,139 +6,181 @@
 
 package org.jfzr.data;
 
+import java.io.ByteArrayInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.Statement;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HexFormat;
-import java.util.Map.Entry;
+import java.util.List;
 import org.jfzr.data.dao.QuestRulesDao;
+import org.jfzr.data.dao.TransactionRollback;
 import org.w3c.dom.Element;
-import org.w3c.dom.NodeList;
 
 public final class ClassActorStatusMigration {
   private ClassActorStatusMigration() {}
 
-  public static void apply(Database database, String applyKey) {
-    Path currentPath =
-        (applyKey != null && !applyKey.isBlank()
-                ? Path.of(applyKey)
-                : database.file().getParent().resolve("../../Resource"))
-            .toAbsolutePath()
-            .normalize()
-            .resolve("Common/Database");
+  public static void apply(Database database, String resourcePath) {
+    Path resource = (resourcePath != null && !resourcePath.isBlank()
+        ? Path.of(resourcePath) : database.file().getParent().resolve("../../Resource"))
+        .toAbsolutePath().normalize().resolve("Common/Database");
 
-    try (Connection connection = database.open();
-        Statement statement = connection.createStatement(); ) {
+    try (var connection = database.open()) {
       connection.setAutoCommit(false);
-
       try {
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS class_actor_status_default(class_id TEXT NOT"
-                + " NULL,status_key TEXT NOT NULL,status_type TEXT NOT NULL,value TEXT NOT"
-                + " NULL,source TEXT NOT NULL,PRIMARY KEY(class_id,status_key))");
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS class_actor_status_source(source_file TEXT PRIMARY"
-                + " KEY,sha256 TEXT NOT NULL,imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
-        ArrayList entries = new ArrayList();
-
-        try (ResultSet rows =
-            statement.executeQuery(
-                "SELECT DISTINCT src_file FROM ClassInfo WHERE src_file IS NOT NULL ORDER BY"
-                    + " src_file")) {
-          while (rows.next()) {
-            entries.add(rows.getString(1));
-          }
+        ensureTables(connection);
+        for (String source : sourcePaths(connection)) {
+          importActorSource(connection, resource, source);
         }
-
-        for (String text : (java.lang.Iterable<String>) (java.lang.Iterable<?>) (entries)) {
-          importActorSource(connection, currentPath, text);
-        }
-
         connection.commit();
       } catch (Exception failure) {
-        connection.rollback();
+        TransactionRollback.connection(connection, failure);
         throw failure;
       }
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException(
-          "Import class-specific actor defaults failed", currentFailure);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Import class-specific actor defaults failed", failure);
     }
   }
 
-  private static void importActorSource(Connection connection, Path currentPath, String text)
-      throws Exception {
-    if (alreadyImported(connection, text)) {
-      return;
-    }
-    Path localPath = currentPath.resolve(text).normalize();
-    if (!localPath.startsWith(currentPath)) {
-      throw new IllegalArgumentException("Invalid class source path");
-    }
-    NodeList nodeList = QuestRulesDao.document(localPath).getElementsByTagName("item");
-    for (int index = 0; index < nodeList.getLength(); index++) {
-      Element element = (Element) nodeList.item(index);
-      if (element.getAttribute("type").equals("Apple::Sdb::ClassInfo")) {
-        importDefaultStatuses(connection, text, QuestRulesDao.read(element));
+  private static void ensureTables(Connection connection) throws SQLException {
+    boolean hadDefaults = defaultTableExists(connection);
+    try (var statement = connection.createStatement()) {
+      statement.execute("""
+          CREATE TABLE IF NOT EXISTS class_actor_status_default(
+            class_id TEXT NOT NULL,status_key TEXT NOT NULL,status_type TEXT NOT NULL,
+            value TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(class_id,status_key))
+          """);
+      statement.execute("""
+          CREATE TABLE IF NOT EXISTS class_actor_status_source(
+            source_file TEXT PRIMARY KEY,sha256 TEXT NOT NULL,
+            imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)
+          """);
+      if (!hadDefaults) {
+        statement.executeUpdate("DELETE FROM class_actor_status_source");
       }
     }
-    try (PreparedStatement insertClassActorStatusSource =
-        connection.prepareStatement(
-            "INSERT INTO class_actor_status_source(source_file,sha256) VALUES(?,?)")) {
-      insertClassActorStatusSource.setString(1, text);
-      insertClassActorStatusSource.setString(
-          2,
-          HexFormat.of()
-              .formatHex(
-                  MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(localPath))));
-      insertClassActorStatusSource.executeUpdate();
+  }
+
+  private static boolean defaultTableExists(Connection connection) throws SQLException {
+    try (var statement = connection.createStatement();
+        var row = statement.executeQuery("""
+            SELECT 1 FROM sqlite_schema WHERE type='table'
+            AND name='class_actor_status_default' COLLATE NOCASE
+            """)) {
+      return row.next();
     }
   }
 
-  private static boolean alreadyImported(Connection connection, String text) throws Exception {
-    try (PreparedStatement findClassActorStatusSource =
-        connection.prepareStatement(
-            "SELECT 1 FROM class_actor_status_source WHERE source_file=?")) {
-      findClassActorStatusSource.setString(1, text);
-      try (ResultSet currentRows = findClassActorStatusSource.executeQuery()) {
-        return currentRows.next();
+  private static List<String> sourcePaths(Connection connection) throws SQLException {
+    var paths = new ArrayList<String>();
+    try (var statement = connection.createStatement();
+        var rows = statement.executeQuery("""
+            SELECT DISTINCT c.src_file FROM ClassInfo c
+            WHERE c.src_file IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM class_actor_status_source s WHERE s.source_file=c.src_file)
+            ORDER BY c.src_file
+            """)) {
+      while (rows.next()) {
+        paths.add(rows.getString(1));
+      }
+    }
+    return paths;
+  }
+
+  private static void importActorSource(Connection connection, Path resource, String source)
+      throws Exception {
+    Path localPath = resource.resolve(source).normalize();
+    if (!localPath.startsWith(resource)) {
+      throw new IllegalArgumentException("Invalid class source path");
+    }
+    // Parse and fingerprint the same snapshot rather than reopening a mutable source file.
+    byte[] bytes = Files.readAllBytes(localPath);
+    var nodes = QuestRulesDao.document(new ByteArrayInputStream(bytes)).getElementsByTagName("item");
+    for (int index = 0; index < nodes.getLength(); index++) {
+      Element element = (Element) nodes.item(index);
+      if (element.getAttribute("type").equals("Apple::Sdb::ClassInfo")) {
+        importDefaultStatuses(connection, source, QuestRulesDao.read(element));
+      }
+    }
+    String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+    writeSource(connection, source, digest);
+  }
+
+  private static String sourceDigest(Connection connection, String source) throws SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT sha256 FROM class_actor_status_source WHERE source_file=?")) {
+      query.setString(1, source);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
+      }
+    }
+  }
+
+  private static void writeSource(Connection connection, String source, String digest)
+      throws SQLException {
+    try (var insert = connection.prepareStatement(
+        "INSERT INTO class_actor_status_source(source_file,sha256) VALUES(?,?)")) {
+      insert.setString(1, source);
+      insert.setString(2, digest);
+      if (insert.executeUpdate() != 1 || !digest.equals(sourceDigest(connection, source))) {
+        throw new SQLException("Class actor source fingerprint was not persisted: " + source);
       }
     }
   }
 
   private static void importDefaultStatuses(
-      Connection connection, String text, QuestRulesDao.Value currentValue) throws Exception {
-    String localValue = currentValue.value("Id");
-    for (Entry entry : currentValue.child("DefaultStatus").pairs().entrySet()) {
-      String currentText = findStatusType(connection, (String) entry.getKey());
-      try (PreparedStatement insertClassActorStatusDefault =
-          connection.prepareStatement(
-              "INSERT OR IGNORE INTO class_actor_status_default VALUES(?,?,?,?,?)")) {
-        insertClassActorStatusDefault.setString(1, localValue);
-        insertClassActorStatusDefault.setString(2, (String) entry.getKey());
-        insertClassActorStatusDefault.setString(3, currentText);
-        insertClassActorStatusDefault.setString(4, (String) entry.getValue());
-        insertClassActorStatusDefault.setString(5, text + "/DefaultStatus");
-        insertClassActorStatusDefault.executeUpdate();
+      Connection connection, String source, QuestRulesDao.Value owner) throws SQLException {
+    var entries = owner.child("DefaultStatus").pairs();
+    if (entries.isEmpty()) {
+      return;
+    }
+    String classId = owner.value("Id");
+    String origin = source + "/DefaultStatus";
+    try (var types = connection.prepareStatement(
+            "SELECT status_type FROM role_protocol_status_type WHERE status_key=?");
+        var insert = connection.prepareStatement(
+            "INSERT OR IGNORE INTO class_actor_status_default VALUES(?,?,?,?,?)");
+        var read = connection.prepareStatement("""
+            SELECT status_type,value,source FROM class_actor_status_default
+            WHERE class_id=? AND status_key=?
+            """)) {
+      for (var entry : entries.entrySet()) {
+        writeDefault(types, insert, read, classId, entry.getKey(), entry.getValue(), origin);
       }
     }
   }
 
-  private static String findStatusType(Connection connection, String statusKey) throws Exception {
-    try (PreparedStatement findRoleProtocolStatusType =
-        connection.prepareStatement(
-            "SELECT status_type FROM role_protocol_status_type WHERE status_key=?")) {
-      findRoleProtocolStatusType.setString(1, statusKey);
-      try (ResultSet localRows = findRoleProtocolStatusType.executeQuery()) {
-        if (localRows.next()) {
-          return localRows.getString(1);
-        }
-        return "String";
+  private static void writeDefault(PreparedStatement types, PreparedStatement insert,
+      PreparedStatement read, String classId, String key, String value, String source)
+      throws SQLException {
+    String statusType = statusType(types, key);
+    insert.setString(1, classId);
+    insert.setString(2, key);
+    insert.setString(3, statusType);
+    insert.setString(4, value);
+    insert.setString(5, source);
+    boolean inserted = insert.executeUpdate() == 1;
+    read.setString(1, classId);
+    read.setString(2, key);
+    try (var row = read.executeQuery()) {
+      if (!row.next()) {
+        throw new SQLException("Class actor default was not persisted: " + classId + "/" + key);
       }
+      // Existing authored keys can have local overrides. Only new writes need exact values.
+      if (inserted && (!statusType.equals(row.getString(1)) || !value.equals(row.getString(2))
+          || !source.equals(row.getString(3)))) {
+        throw new SQLException("Class actor default changed while writing: " + classId + "/" + key);
+      }
+    }
+  }
+
+  private static String statusType(PreparedStatement query, String key) throws SQLException {
+    query.setString(1, key);
+    try (var row = query.executeQuery()) {
+      return row.next() ? row.getString(1) : "String";
     }
   }
 }

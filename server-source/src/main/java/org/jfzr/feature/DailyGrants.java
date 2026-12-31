@@ -211,6 +211,10 @@ public final class DailyGrants {
   }
 
   static int[] rawPoints(Connection connection, long owner, LocalDate day) throws SQLException {
+    return rawPoints(connection, owner, day, nextWeekStartEpochSecond(day));
+  }
+
+  static int[] rawPoints(Connection connection, long owner, LocalDate day, long endExclusive) throws SQLException {
     String sql =
         "SELECT coalesce(sum(CASE WHEN claimed_at>=? AND claimed_at<? THEN points ELSE 0 END),0),"
             + " coalesce(sum(points),0) FROM p4_daily_mission"
@@ -220,7 +224,7 @@ public final class DailyGrants {
       statement.setLong(2, nextDayStartEpochSecond(day));
       statement.setLong(3, owner);
       statement.setLong(4, weekStartEpochSecond(day));
-      statement.setLong(5, nextWeekStartEpochSecond(day));
+      statement.setLong(5, endExclusive);
       try (var row = statement.executeQuery()) {
         row.next();
         return new int[] {row.getInt(1), row.getInt(2)};

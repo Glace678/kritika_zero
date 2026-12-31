@@ -6,7 +6,6 @@
 package org.jfzr.game;
 
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -109,30 +108,26 @@ final class QuestStageProgress {
   }
 
   void drainDeaths(Session clientSession) {
-    List<String> entries = clientSession.takeQuestDeaths();
-    List<String> summonedStages = clientSession.stageRoom().combat().takeSummonedDeaths();
+    var combat = clientSession.stageRoom().combat();
+    List<String> entries = clientSession.pendingQuestDeaths();
+    List<String> summons = combat.pendingSummonedDeaths();
+    if (entries.isEmpty() && summons.isEmpty()) return;
     CharacterDao.Character currentCharacter = QuestSync.currentCharacter(context, clientSession);
     String runId = clientSession.dungeonRunId();
-    if (currentCharacter == null
-        || (entries.isEmpty() && summonedStages.isEmpty())
-        || clientSession.villageEntry()
-        || runId == null
-        || runId.isBlank()) {
+    if (currentCharacter == null || clientSession.villageEntry() || runId == null || runId.isBlank()) {
+      clientSession.commitQuestDeaths(entries);
+      combat.commitSummonedDeaths(summons);
       return;
     }
-    Set<String> members = new LinkedHashSet<>();
-    Set<String> activeQuests = new LinkedHashSet<>();
-    Map<String, List<QuestDao.Objective>> lookup = new HashMap<>();
-
+    Map<String, List<QuestDao.Objective>> lookup = new java.util.LinkedHashMap<>();
     if (!entries.isEmpty()) {
-      recordOrdinaryDeaths(clientSession, currentCharacter, entries, activeQuests, lookup, members);
+      collectActiveQuests(currentCharacter, clientSession.dungeonDifficulty(), lookup);
     }
-    for (String summonStage : summonedStages) {
-      members.addAll(
-          context.quests().recordSummonKill(
-              currentCharacter.id(), summonStage, clientSession.dungeonDifficulty()));
-    }
-
+    Set<String> members = context.quests().recordDeathBatch(currentCharacter.id(),
+        List.copyOf(lookup.keySet()), clientSession.currentStage(), entries, summons, clientSession.dungeonDifficulty());
+    // The event loop releases exactly the prefix committed by this transaction, not later arrivals.
+    clientSession.commitQuestDeaths(entries);
+    combat.commitSummonedDeaths(summons);
     runtime.refresh(currentCharacter.id());
     if (!members.isEmpty()) {
       QuestDao.Snapshot currentSnapshot = context.quests().snapshot(currentCharacter.id());
@@ -148,7 +143,7 @@ final class QuestStageProgress {
           "[quest] kills character={} stage={} changed={}",
           new Object[] {currentCharacter.id(), clientSession.currentStage(), members});
     }
-    dispatchKillCinematics(clientSession, currentCharacter, activeQuests, entries);
+    dispatchKillCinematics(clientSession, currentCharacter, lookup.keySet(), entries);
   }
 
   private void dispatchKillCinematics(
@@ -166,28 +161,11 @@ final class QuestStageProgress {
     }
   }
 
-  private void recordOrdinaryDeaths(
-      Session clientSession,
-      CharacterDao.Character currentCharacter,
-      List<String> entries,
-      Set<String> activeQuests,
-      Map<String, List<QuestDao.Objective>> lookup,
-      Set<String> members) {
-    for (QuestDao.Active active : context.quests().snapshot(currentCharacter.id()).active()) {
-      if (!"ACCEPTED".equals(active.state())
-          || !runtime.allowsDifficulty(active.questId(), clientSession.dungeonDifficulty())) {
-        continue;
-      }
-      activeQuests.add(active.questId());
-      lookup.put(active.questId(), active.objectives());
-      context.quests().initializeObjectives(currentCharacter.id(), active.questId());
-      for (String text : entries) {
-        if (this.context
-            .quests()
-            .recordKill(
-                currentCharacter.id(), active.questId(), clientSession.currentStage(), text)) {
-          members.add(active.questId());
-        }
+  private void collectActiveQuests(CharacterDao.Character character, int difficulty,
+      Map<String, List<QuestDao.Objective>> lookup) {
+    for (QuestDao.Active active : context.quests().snapshot(character.id()).active()) {
+      if ("ACCEPTED".equals(active.state()) && runtime.allowsDifficulty(active.questId(), difficulty)) {
+        lookup.put(active.questId(), active.objectives());
       }
     }
   }

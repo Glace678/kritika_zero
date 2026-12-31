@@ -142,13 +142,13 @@ public final class OrdinaryMailJournal {
     return null;
   }
 
-  private static Map<Long, EscrowedItemSpec> indexItems(List<EscrowedItemSpec> heldItems) {
+  private static Map<Long, EscrowedItemSpec> indexItems(List<EscrowedItemSpec> heldItems) throws SQLException {
     if (heldItems == null || heldItems.isEmpty()) {
       return Map.of();
     }
     var byUid = new HashMap<Long, EscrowedItemSpec>(heldItems.size());
     for (EscrowedItemSpec spec : heldItems) {
-      byUid.put(spec.itemUid(), spec);
+      require(byUid.put(spec.itemUid(), spec) == null);
     }
     return byUid;
   }
@@ -250,7 +250,9 @@ public final class OrdinaryMailJournal {
       lastPairNo = pairNo;
       legs.add(readSystemPair(rows, opcode, recipient, source, sink, txId, pairNo));
     } while (rows.next());
-    return buildBookedEscrow(sink, legs, mail, expectedDia, heldByUid);
+    BookedEscrow booked = buildBookedEscrow(sink, legs, mail, expectedDia, heldByUid);
+    require(booked.items().size() == heldByUid.size());
+    return booked;
   }
 
   private static BookedItem readSystemPair(

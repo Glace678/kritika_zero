@@ -340,32 +340,83 @@ public final class QuestListMembershipRegression {
         var db = game.open(); var sql = db.createStatement()) {
       if (check.equals("rollback")) {
         rejectedSchema(game, db, sql);
-      } else if (!check.equals("case") && !check.equals("ordinary")) {
+      } else if (!check.equals("case") && !check.equals("ordinary") && !check.equals("partial")) {
         throw new IllegalArgumentException(check);
       }
       if (check.equals("case")) {
-        sql.execute("CREATE TABLE cLaSsInFo(cLaSsTyPe TEXT)");
-        sql.execute("CREATE TABLE sEcToR(_PaReNt_TaBlE TEXT,_PArEnT_RoW_Id TEXT,iD TEXT)");
-        sql.execute("CREATE TABLE qUeSt(iD TEXT,sTaGeIdS TEXT,AcCePtCondition_PrEcEdInGqUeStS TEXT)");
+        seedMixedCaseCatalog(sql);
+      } else if (check.equals("partial")) {
+        sql.execute("CREATE VIEW Skill AS SELECT 'start' AS ActionListInfo_StartActionId,"
+            + " 'ACTIVE' AS SkillType");
+        sql.execute("CREATE TABLE Projectile(Id TEXT)");
       }
       game.applySchema();
       int installed = scalar(db, "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'");
+      int version = schemaVersion(game);
       game.applySchema();
       int after = scalar(db, "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'");
-      if (installed < 10 || after != installed) {
+      if (installed < 10 || after != installed || schemaVersion(game) != version) {
         throw new AssertionError("ordinary schema must be complete and idempotent");
       }
       if (check.equals("case")) {
-        int count = scalar(db, "SELECT count(*) FROM sqlite_schema WHERE name IN " +
-            "('idx_track4_class_type_numeric','idx_track4_sector_parent_id'," +
-            "'idx_quest_stage_members','idx_quest_prerequisite_members')");
-        System.out.println("BOOTSTRAP_INDEX actual=" + count);
-        if (count != 4) {
-          throw new AssertionError("ordinary case-insensitive SQLite column names lost indexes");
-        }
+        verifyMixedCaseIndexes(db);
+        verifyCombatCatalogIndexes(db, true);
+      } else if (check.equals("partial")) {
+        verifyCombatCatalogIndexes(db, false);
       }
       System.out.println("BOOTSTRAP_READY " + check + " objects=" + installed);
     }
+  }
+
+  private static void seedMixedCaseCatalog(java.sql.Statement sql) throws Exception {
+    sql.execute("CREATE TABLE cLaSsInFo(cLaSsTyPe TEXT)");
+    sql.execute("CREATE TABLE sEcToR(_PaReNt_TaBlE TEXT,_PArEnT_RoW_Id TEXT,iD TEXT)");
+    sql.execute("CREATE TABLE qUeSt(iD TEXT,sTaGeIdS TEXT,AcCePtCondition_PrEcEdInGqUeStS TEXT)");
+    sql.execute("CREATE TABLE pRoJeCtIlE(sKiLlIdS TEXT,iD TEXT,aTtAcKpOwErRaTe TEXT)");
+    sql.execute("INSERT INTO Projectile VALUES ('a','p1','1'),(NULL,'p2','2'),('a','p3',NULL),('b','p4','3')");
+    sql.execute("CREATE TABLE sKiLl(aCtIoNLiStInFo_StArTaCtIoNiD TEXT,sKiLlTyPe TEXT)");
+    sql.execute("INSERT INTO Skill VALUES('start','ACTIVE'),('start','PASSIVE'),('other','ACTIVE')");
+  }
+
+  private static void verifyMixedCaseIndexes(Connection db) throws Exception {
+    int count = scalar(db, "SELECT count(*) FROM sqlite_schema WHERE name IN "
+        + "('idx_track4_class_type_numeric','idx_track4_sector_parent_id',"
+        + "'idx_quest_stage_members','idx_quest_prerequisite_members')");
+    System.out.println("BOOTSTRAP_INDEX actual=" + count);
+    if (count != 4) {
+      throw new AssertionError("ordinary case-insensitive SQLite column names lost indexes");
+    }
+  }
+
+  private static void verifyCombatCatalogIndexes(Connection db, boolean expected) throws Exception {
+    int count = scalar(db, "SELECT count(*) FROM sqlite_schema WHERE name IN "
+        + "('idx_p22_projectile_skill_rate','idx_p22_skill_active_start')");
+    System.out.println("BOOTSTRAP_COMBAT_INDEX actual=" + count);
+    if (count != (expected ? 2 : 0)) {
+      throw new AssertionError("ordinary combat index real table/column boundary failed");
+    }
+    if (!expected) {
+      return;
+    }
+    requirePlanIndex(db, "SELECT Id,AttackPowerRate FROM Projectile"
+        + " WHERE SkillIds='a' AND AttackPowerRate IS NOT NULL", "idx_p22_projectile_skill_rate");
+    requirePlanIndex(db, "SELECT ActionListInfo_StartActionId FROM Skill"
+        + " WHERE SkillType='ACTIVE' AND ActionListInfo_StartActionId='start'", "idx_p22_skill_active_start");
+    if (scalar(db, "SELECT count(*) FROM Projectile") != 4
+        || scalar(db, "SELECT count(*) FROM Skill") != 3) {
+      throw new AssertionError("authored index creation changed source rows");
+    }
+  }
+
+  private static void requirePlanIndex(Connection db, String query, String name) throws Exception {
+    try (var sql = db.createStatement(); var rows = sql.executeQuery("EXPLAIN QUERY PLAN " + query)) {
+      while (rows.next()) {
+        if (rows.getString("detail").contains(name)) {
+          return;
+        }
+      }
+    }
+    throw new AssertionError("SQLite did not choose " + name);
   }
 
   private static void acceptanceOnly() throws Exception {

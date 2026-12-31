@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.world.quest.QuestSummonRequirement;
@@ -206,6 +207,16 @@ public final class QuestDao {
 
   public List<String> recordSummonKill(long characterId, String stageId, int wireDifficulty) {
     return QuestObjectiveStore.recordSummonKill(this, characterId, stageId, wireDifficulty);
+  }
+
+  public Set<String> recordDeathBatch(
+      long character, List<String> quests, String stage, List<String> deaths) {
+    return recordDeathBatch(character, quests, stage, deaths, List.of(), -1);
+  }
+
+  public Set<String> recordDeathBatch(long character, List<String> quests, String stage,
+      List<String> deaths, List<String> summons, int difficulty) {
+    return QuestDeathBatch.record(this, character, quests, stage, deaths, summons, difficulty);
   }
 
   public boolean submit(long submitId, String submitKey) {

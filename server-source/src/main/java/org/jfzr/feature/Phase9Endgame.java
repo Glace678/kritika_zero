@@ -180,47 +180,43 @@ public final class Phase9Endgame {
   }
 
   void gold(Connection connection, long delta) throws Exception {
-    require(
-        exec(
-                connection,
-                "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+? BETWEEN 0 AND"
-                    + " 2147483647",
-                delta,
-                who,
-                delta)
-            == 1);
+    String balance = "SELECT gold FROM game_character WHERE id=?";
+    long before = one(connection, balance, who);
+    require(exec(connection,
+        "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+? BETWEEN 0 AND 2147483647",
+        delta, who, delta) == 1);
+    if (one(connection, balance, who) != Math.addExact(before, delta)) {
+      throw new SQLException("Ordinary gameplay gold update was not persisted");
+    }
   }
 
   void credit(Connection connection, String name, int count) throws Exception {
     require(count > 0);
-    exec(
-        connection,
+    long before = goods(connection, name);
+    if (exec(connection,
         "INSERT INTO p9_goods VALUES(?,?,?) ON CONFLICT(owner,item) DO UPDATE SET n=n+excluded.n",
-        who,
-        name,
-        count);
+        who, name, count) != 1 || goods(connection, name) != Math.addExact(before, count)) {
+      throw new SQLException("Ordinary gameplay material credit was not persisted");
+    }
   }
 
   void consume(Connection connection, String name, int count) throws Exception {
-    require(
-        count > 0
-            && exec(
-                    connection,
-                    "UPDATE p9_goods SET n=n-? WHERE owner=? AND item=? AND n>=?",
-                    count,
-                    who,
-                    name,
-                    count)
-                == 1);
+    require(count > 0);
+    long before = goods(connection, name);
+    require(exec(connection,
+        "UPDATE p9_goods SET n=n-? WHERE owner=? AND item=? AND n>=?", count, who, name, count) == 1);
+    if (goods(connection, name) != before - count) {
+      throw new SQLException("Ordinary gameplay material expense was not persisted");
+    }
+  }
+
+  private long goods(Connection connection, String name) throws SQLException {
+    return one(connection, "SELECT coalesce(sum(n),0) FROM p9_goods WHERE owner=? AND item=?", who, name);
   }
 
   public long count(String name) throws Exception {
     try (var connection = db.open()) {
-      return one(
-          connection,
-          "SELECT coalesce(sum(n),0) FROM p9_goods WHERE owner=? AND item=?",
-          who,
-          name);
+      return goods(connection, name);
     }
   }
 

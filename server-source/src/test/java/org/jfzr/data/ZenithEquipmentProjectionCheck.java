@@ -223,7 +223,82 @@ public final class ZenithEquipmentProjectionCheck {
     }
   }
 
+  private static void repairFactorKeys(Database database, Path resources, boolean legacy) throws Exception {
+    Path source = Files.createDirectories(resources.resolve("Common/Database")).resolve("ItemStatusByLevel.xml");
+    Files.writeString(source, factorXml("7", true));
+    EquipmentMigration.apply(database, resources.toString());
+    execute(database, "DELETE FROM equipment_level_status WHERE status_key='Defense'",
+        "UPDATE equipment_level_status SET factor=42 WHERE status_key='Attack'",
+        "INSERT INTO equipment_level_status VALUES(1,'Local',13,'custom')");
+    if (legacy) {
+      execute(database, "DELETE FROM equipment_meta WHERE key='level-factor-keys'");
+    }
+    EquipmentMigration.apply(database, resources.toString());
+    String stat = "SELECT count(*) FROM equipment_level_status WHERE level=1 AND ";
+    expect(read(database, stat + "status_key='Defense' AND factor=100") == 1, "missing factor not repaired");
+    expect(read(database, stat + "status_key='Attack' AND factor=42") == 1, "local value rewritten");
+    expect(read(database, stat + "status_key='Local' AND factor=13") == 1, "local row lost");
+    EquipmentMigration.apply(database, resources.toString());
+    expect(read(database, "SELECT count(*) FROM equipment_level_status") == 4, "repeat duplicated a factor");
+  }
+
+  private static String factorFault(String mode) {
+    return switch (mode) {
+      case "insert-ignore" -> "BEFORE INSERT ON equipment_level_status WHEN NEW.status_key='Defense' "
+          + "BEGIN SELECT RAISE(IGNORE); END";
+      case "rewrite" -> "AFTER INSERT ON equipment_level_status WHEN NEW.status_key='Defense' "
+          + "BEGIN UPDATE equipment_level_status SET factor=999 WHERE status_key='Defense'; END";
+      case "delete-ignore" -> "BEFORE DELETE ON equipment_level_status WHEN OLD.status_key='Retired' "
+          + "BEGIN SELECT RAISE(IGNORE); END";
+      case "receipt-ignore" -> "BEFORE UPDATE ON equipment_meta WHEN NEW.key='level-factor-source' "
+          + "BEGIN SELECT RAISE(IGNORE); END";
+      default -> throw new IllegalArgumentException(mode);
+    };
+  }
+
+  private static void rejectIncompleteFactors(Database database, Path resources, String mode) throws Exception {
+    Path source = Files.createDirectories(resources.resolve("Common/Database")).resolve("ItemStatusByLevel.xml");
+    Files.writeString(source, factorXml("7", true));
+    EquipmentMigration.apply(database, resources.toString());
+    String previousReceipt = levelFactorReceipt(database);
+    execute(database, "INSERT INTO equipment_level_status VALUES(1,'Local',13,'custom')",
+        "CREATE TRIGGER factor_fault " + factorFault(mode));
+    Files.writeString(source, factorXml("9.25", false).replace("value='100'", "value='103'"));
+    try {
+      EquipmentMigration.apply(database, resources.toString());
+      throw new AssertionError("incomplete projection reported success: " + mode);
+    } catch (IllegalStateException rejected) {
+      expect(rejected.getCause() instanceof SQLException, "wrong write failure");
+    }
+    String stat = "SELECT count(*) FROM equipment_level_status WHERE level=1 AND ";
+    expect(read(database, stat + "status_key='Attack' AND factor=7") == 1, "prior attack lost");
+    expect(read(database, stat + "status_key='Defense' AND factor=100") == 1, "prior defense lost");
+    expect(read(database, stat + "status_key='Retired'") == 1, "prior retired row lost");
+    expect(previousReceipt.equals(levelFactorReceipt(database)), "prior receipt changed");
+    execute(database, "DROP TRIGGER factor_fault");
+    EquipmentMigration.apply(database, resources.toString());
+    expect(read(database, stat + "status_key='Attack' AND factor=9.25") == 1, "retry attack");
+    expect(read(database, stat + "status_key='Defense' AND factor=103") == 1, "retry defense");
+    expect(read(database, stat + "status_key='Retired'") == 0, "retry retired");
+    expect(read(database, stat + "status_key='Local' AND factor=13") == 1, "local row lost");
+    expect(!previousReceipt.equals(levelFactorReceipt(database)), "retry receipt not refreshed");
+    EquipmentMigration.apply(database, resources.toString());
+    expect(read(database, "SELECT count(*) FROM equipment_level_status") == 3, "repeat duplicated a factor");
+  }
+
   public static void main(String[] args) throws Exception {
+    if (args.length == 3 && args[0].equals("--factor-fault")) {
+      Path only = Files.createDirectory(Path.of(args[1]));
+      try (var database = new Database(only.resolve("private.sqlite").toString())) {
+        if (args[2].equals("missing") || args[2].equals("legacy-missing")) {
+          repairFactorKeys(database, only.resolve("resources"), args[2].equals("legacy-missing"));
+        } else {
+          rejectIncompleteFactors(database, only.resolve("resources"), args[2]);
+        }
+      }
+      System.out.println("FACTOR_FAULT " + args[2] + " passed");
+      return;
+    }
     if (args.length == 3 && args[0].equals("--stock-level-factors")) {
       stockLevelFactors(Path.of(args[1]), Path.of(args[2]));
       return;
@@ -259,6 +334,7 @@ public final class ZenithEquipmentProjectionCheck {
         verifyReloadedFactor(database, work.resolve(mode), mode);
       }
     }
+    GameplayHotIndexRegression.runAll();
     System.out.println("level factors: same-size/same-time reload; retired row pruned;"
         + " rollback; custom preserved");
     System.out.println("projection: 2 keyed schemas; 2 transaction failures; 2 slot upgrades;"

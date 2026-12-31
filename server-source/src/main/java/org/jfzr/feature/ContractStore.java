@@ -24,6 +24,7 @@ import static org.jfzr.feature.ContractAndLuckyService.OP_ITEM_PERIOD_EXPIRED;
 import static org.jfzr.feature.ContractAndLuckyService.OP_ITEM_PERIOD_REMOVE;
 import static org.jfzr.feature.ContractAndLuckyService.ensureSchema;
 import static org.jfzr.feature.ContractAndLuckyService.exec;
+import static org.jfzr.feature.ContractAndLuckyService.requireWrite;
 
 final class ContractStore {
   private static final String CONTRACT_KIND_CLAUSE = "UPPER(kind) <> 'ITEM_PERIOD'";
@@ -32,7 +33,7 @@ final class ContractStore {
   private static final DateTimeFormatter VIP_EXPIRE_FMT =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
-  private record StoredContract(String status, String kind, long expiresAt) {}
+  private record StoredContract(String status, String kind, long expiresAt, long changedAt) {}
 
   private ContractStore() {}
 
@@ -45,12 +46,16 @@ final class ContractStore {
     String safeKind = kind == null || kind.isBlank() ? "CONTRACT" : kind.trim();
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
       ensureSchema(conn);
-      exec(conn, "INSERT INTO e2_contracts(character_id,contract_id,kind,status,expires_at,updated_at)"
-          + " VALUES(?,?,?,'ACTIVE',?,?) ON CONFLICT(character_id,contract_id) DO UPDATE SET"
-          + " kind=CASE WHEN status='ACTIVE' THEN kind ELSE excluded.kind END,"
-          + " expires_at=CASE WHEN status='ACTIVE' THEN MAX(expires_at,excluded.expires_at) ELSE excluded.expires_at END,"
-          + " status='ACTIVE',updated_at=excluded.updated_at",
-          characterId, normalizedId, safeKind, expiresAt, nowEpoch);
+      StoredContract previous = loadContract(conn, characterId, normalizedId);
+      boolean renewal = previous != null && "ACTIVE".equals(previous.status());
+      String storedKind = renewal ? previous.kind() : safeKind;
+      long expiry = renewal ? Math.max(previous.expiresAt(), expiresAt) : expiresAt;
+      requireWrite(conn, "create contract",
+          "INSERT INTO e2_contracts(character_id,contract_id,kind,status,expires_at,updated_at)"
+              + " VALUES(?,?,?,'ACTIVE',?,?) ON CONFLICT(character_id,contract_id) DO UPDATE SET"
+              + " kind=excluded.kind,status='ACTIVE',expires_at=excluded.expires_at,updated_at=excluded.updated_at",
+          characterId, normalizedId, storedKind, expiry, nowEpoch);
+      verifyStored(conn, characterId, normalizedId, new StoredContract("ACTIVE", storedKind, expiry, nowEpoch));
       tx.commit();
       return true;
     }
@@ -80,10 +85,11 @@ final class ContractStore {
     long baseEpoch = readActiveBaseEpoch(conn, characterId, contractId, nowEpoch);
     long newExpiresAt = Math.addExact(baseEpoch, durationSec);
     String safeKind = kind == null || kind.isBlank() ? "CONTRACT" : kind;
-    exec(conn, "INSERT INTO e2_contracts(character_id,contract_id,kind,status,expires_at,updated_at)"
+    requireWrite(conn, "extend contract", "INSERT INTO e2_contracts(character_id,contract_id,kind,status,expires_at,updated_at)"
         + " VALUES(?,?,?,'ACTIVE',?,?) ON CONFLICT(character_id,contract_id) DO UPDATE SET"
         + " kind=excluded.kind,status='ACTIVE',expires_at=excluded.expires_at,updated_at=excluded.updated_at",
         characterId, contractId, safeKind, newExpiresAt, nowEpoch);
+    verifyStored(conn, characterId, contractId, new StoredContract("ACTIVE", safeKind, newExpiresAt, nowEpoch));
     return newExpiresAt;
   }
 
@@ -122,16 +128,29 @@ final class ContractStore {
     boolean itemPeriodOp = opcode == OP_ITEM_PERIOD_EXPIRED || opcode == OP_ITEM_PERIOD_REMOVE;
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
       ensureSchema(conn);
-      int updated = applyTransition(conn, characterId, normalizedId, requested, itemPeriodOp, nowEpoch);
-      if (updated == 1) {
-        revokeShopEntitlementsInTx(conn, characterId, normalizedId, nowEpoch);
-        tx.commit();
-        return new ActionResult(true, requested, Map.of("ContractId", normalizedId, "Status", requested));
+      StoredContract previous = loadContract(conn, characterId, normalizedId);
+      if (!isTransitionDue(previous, itemPeriodOp, requested, nowEpoch)) {
+        return resolveNoOp(previous, itemPeriodOp, requested, normalizedId, nowEpoch);
       }
-      StoredContract stored = loadContract(conn, characterId, normalizedId);
+      if (applyTransition(conn, characterId, normalizedId, requested, itemPeriodOp, nowEpoch) != 1) {
+        throw new SQLException("Contract transition was not persisted");
+      }
+      verifyStored(conn, characterId, normalizedId,
+          new StoredContract(requested, previous.kind(), previous.expiresAt(), nowEpoch));
+      revokeShopEntitlementsInTx(conn, characterId, normalizedId, nowEpoch);
       tx.commit();
-      return resolveNoOp(stored, itemPeriodOp, requested, normalizedId, nowEpoch);
+      return new ActionResult(true, requested, Map.of("ContractId", normalizedId, "Status", requested));
     }
+  }
+
+  private static boolean isTransitionDue(StoredContract previous, boolean itemPeriodOp, String requested, long now) {
+    if (previous == null || !isKindCompatible(itemPeriodOp, previous.kind())) {
+      return false;
+    }
+    if ("EXPIRED".equals(requested)) {
+      return "ACTIVE".equals(previous.status()) && previous.expiresAt() <= now;
+    }
+    return "ACTIVE".equals(previous.status()) || "EXPIRED".equals(previous.status());
   }
 
   private static int applyTransition(Connection conn, long characterId, String contractId,
@@ -240,13 +259,23 @@ final class ContractStore {
   }
 
   private static StoredContract loadContract(Connection conn, long characterId, String contractId) throws SQLException {
-    String sql = "SELECT status,kind,expires_at FROM e2_contracts WHERE character_id=? AND contract_id=?";
+    String sql = "SELECT status,kind,expires_at,updated_at FROM e2_contracts WHERE character_id=? AND contract_id=?";
     try (var query = conn.prepareStatement(sql)) {
       query.setLong(1, characterId);
       query.setString(2, contractId);
       try (var rows = query.executeQuery()) {
-        return rows.next() ? new StoredContract(rows.getString(1), rows.getString(2), rows.getLong(3)) : null;
+        if (!rows.next()) {
+          return null;
+        }
+        return new StoredContract(rows.getString(1), rows.getString(2), rows.getLong(3), rows.getLong(4));
       }
+    }
+  }
+
+  private static void verifyStored(Connection conn, long characterId, String contractId,
+      StoredContract expected) throws SQLException {
+    if (!expected.equals(loadContract(conn, characterId, contractId))) {
+      throw new SQLException("Contract was not saved exactly: " + contractId);
     }
   }
 

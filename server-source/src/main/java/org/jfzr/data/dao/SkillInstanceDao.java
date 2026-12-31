@@ -81,8 +81,6 @@ public final class SkillInstanceDao {
   private record EventSelection(List<String> ids, boolean enabled) {}
 
   private static EventSelection selectEvents(Connection connection, String skill, int level) throws Exception {
-    var members = new LinkedHashSet<String>();
-    boolean enabled = true;
     String sql = """
         SELECT e.SkillLevelRange,e.EventOptionIds,s.UseEventOptionInPvp
         FROM Skill s JOIN EventOptionInfo e
@@ -92,17 +90,24 @@ public final class SkillInstanceDao {
     try (var query = connection.prepareStatement(sql)) {
       query.setString(1, skill);
       try (var rows = query.executeQuery()) {
-        while (rows.next()) {
-          double[] range = SdbSectorReader.parseVec(rows.getString(1));
-          if (range == null || range.length != 2 || level < range[0] || level > range[1]) {
-            continue;
-          }
-          if (rows.getString(3) != null) {
-            enabled = Boolean.parseBoolean(rows.getString(3));
-          }
-          appendSkillEventIds(rows.getString(2), members);
-        }
+        return readEvents(rows, level);
       }
+    }
+  }
+
+  private static EventSelection readEvents(ResultSet rows, int level) throws Exception {
+    var members = new LinkedHashSet<String>();
+    boolean enabled = true;
+    while (rows.next()) {
+      double[] range = SdbSectorReader.parseVec(rows.getString(1));
+      if (range == null || range.length != 2 || level < range[0] || level > range[1]) {
+        continue;
+      }
+      String preference = rows.getString(3);
+      if (preference != null) {
+        enabled = Boolean.parseBoolean(preference);
+      }
+      appendSkillEventIds(rows.getString(2), members);
     }
     return new EventSelection(List.copyOf(members), enabled);
   }

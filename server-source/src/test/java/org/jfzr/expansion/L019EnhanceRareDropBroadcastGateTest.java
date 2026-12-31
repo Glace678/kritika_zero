@@ -44,6 +44,11 @@ public final class L019EnhanceRareDropBroadcastGateTest {
   }
 
   public static void main(String[] args) {
+    if (args.length == 1 && args[0].equals("--ordinary-result-names")) {
+      testOrdinaryResultNames();
+      return;
+    }
+    testOrdinaryResultNames();
     testEnhanceGateRejections();
     testEnhanceGateAllows();
     testRareDropGate();
@@ -209,6 +214,24 @@ public final class L019EnhanceRareDropBroadcastGateTest {
       check(lruGate.trackedCharacterBucketCount() <= 4096, "LRU bucket count strictly <= 4096");
     }
     checkEquals(4096, lruGate.trackedCharacterBucketCount(), "LRU bucket count capped at 4096");
+  }
+
+  private static void testOrdinaryResultNames() {
+    int opcode = EnhanceRareDropBroadcastGate.OP_WORLD_NOTICE_BY_USER;
+    var checksum = new java.util.zip.CRC32C();
+    for (List<String> names : List.of(List.<String>of(), List.of("A", "B"), List.of("甲", "🟢"))) {
+      List<byte[]> entries = names.stream().map(org.jfzr.protocol.RoleListBuilder::wstr).toList();
+      var wire = P12BinaryWireCodec.encodeS2c(opcode, Map.of(
+          "Type", 123, "PlayerID", "Owned", "Level", 40, "TargetItemName", "Item",
+          "ResultItemNames", P12BinaryWireCodec.ContainerPayload.arrayOf(entries, 0),
+          "LinkItemRdbSerial", 77L, "Gold", 500L));
+      var decoded = P12BinaryWireCodec.decodeS2c(opcode, wire.body());
+      checkEquals(names.isEmpty() ? 0L : names, decoded.get("ResultItemNames"), "result names");
+      checkEquals(77L, decoded.get("LinkItemRdbSerial"), "item serial after result names");
+      checkEquals(500L, decoded.get("Gold"), "gold after result names");
+      checksum.update(wire.body(), 0, wire.body().length);
+    }
+    System.out.printf("WORLD_NOTICE_VALID_NAMES %08x%n", checksum.getValue());
   }
 
   private static void testWireRoundTripAndSanitization() {

@@ -70,19 +70,19 @@ public final class SdbImporter {
     String sourceName = realRoot.relativize(files.getFirst()).toString().replace('\\', '/');
     SdbImportRows committedRows = rows.snapshot();
     try (var connection = db.open()) {
-      try (var tx = new WriteTxn(connection)) {
-        createImportMetadataTables(connection);
-        var factory = sourceFactory(limits);
-        for (Path file : files) {
-          sourceName = realRoot.relativize(file).toString().replace('\\', '/');
+      var factory = sourceFactory(limits);
+      for (int index = 0; index < files.size(); index++) {
+        Path file = files.get(index);
+        sourceName = realRoot.relativize(file).toString().replace('\\', '/');
+        try (var tx = new WriteTxn(connection)) {
+          if (index == 0) {
+            createImportMetadataTables(connection);
+            SdbParentTables.repair(connection);
+          }
           importFile(connection, realRoot, file, sourceName, factory, manifest);
-          connection.commit();
-          committedRows = rows.snapshot();
+          tx.commit();
         }
-      } catch (Exception failure) {
-        rows = committedRows;
-        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
-        throw failure;
+        committedRows = rows.snapshot();
       }
     } catch (Exception failure) {
       rows = committedRows;
@@ -120,6 +120,8 @@ public final class SdbImporter {
     return SdbImportLimits.readRegularFileBytes(safeFile, SdbImportLimits.DEFAULT.maxFileBytes());
   }
 
+  // The close-only scope releases per-file prepared statements.
+  @SuppressWarnings("try")
   private void importFile(
       Connection connection,
       Path realRoot,

@@ -164,18 +164,19 @@ public final class QuestSync {
       CharacterDao.Character currentCharacter,
       Set<String> members,
       QuestDao.Active active) {
-    if (rules.find(active.questId()) == null) {
+    String questId = active.questId();
+    if (rules.find(questId) == null) {
       return false;
     }
-    if (rules.isPromotion(active.questId())) {
+    if (rules.isPromotion(questId)) {
       messages.publishAcceptedState(clientSession, currentCharacter.name(), active);
       return false;
     }
-    if ("Ep01Stage02_002".equals(active.questId())) {
+    if ("Ep01Stage02_002".equals(questId)) {
       messages.publishActive(clientSession, currentCharacter.name(), active, true);
       return false;
     }
-    if (!members.contains(active.questId())) {
+    if (!members.contains(questId)) {
       return false;
     }
     if ("COMPLETABLE".equals(active.state())) {

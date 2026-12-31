@@ -7,9 +7,11 @@ package org.jfzr.feature;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -34,10 +36,15 @@ public final class DailyMissionDayBoundaryRegression {
   }
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 1 && args[0].equals("--timer-only")) {
+      verifyTimer();
+      return;
+    }
     verify(DailyMissionRules.load(Path.of(args[0])));
   }
 
   public static void verify(DailyMissionRules original) throws Exception {
+    verifyTimer();
     Path home = Files.createTempDirectory("phase22-daily-clock-");
     try (var db = new Database(home.resolve("fixture.db").toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
       install(db);
@@ -63,6 +70,39 @@ public final class DailyMissionDayBoundaryRegression {
     } finally {
       removeFixture(home);
     }
+  }
+
+  private static void verifyTimer() {
+    var stamps = List.of(
+        "2026-12-24T05:59:57.000000001+08:00",
+        "2026-12-24T05:59:58.100000000+08:00",
+        "2026-12-24T05:59:58+08:00",
+        "2026-12-24T05:59:59.999999999+08:00",
+        "2026-12-24T06:00+08:00",
+        "2026-12-24T06:00:00.100000000+08:00",
+        "2026-12-24T18:30:15.500000000+08:00");
+    long[] expected = {3, 2, 2, 1, 86400, 86400, 41385};
+    var actual = new ArrayList<Long>();
+    var failures = new ArrayList<String>();
+    for (int index = 0; index < stamps.size(); index++) {
+      var stamp = ZonedDateTime.parse(stamps.get(index));
+      long delay = DailyTimer.delayToNextCut(stamp);
+      actual.add(delay);
+      var next = stamp.plusSeconds(delay);
+      expect(delay == expected[index], failures, stamps.get(index));
+      var elapsed = Duration.between(stamp, next);
+      expect(elapsed.getSeconds() == delay, failures, "positive timer delay");
+      var cut = stamp.toLocalDate().atTime(6, 0).atZone(stamp.getZone());
+      if (!cut.isAfter(stamp)) {
+        cut = cut.plusDays(1);
+      }
+      expect(!next.isBefore(cut) && next.minusSeconds(1).isBefore(cut), failures,
+          "timer must fire on/after the first cutoff, never a second late");
+    }
+    if (!failures.isEmpty()) {
+      throw new AssertionError("daily timer fires before business cutoff: " + actual + " " + failures);
+    }
+    System.out.println("PASS daily timer exact seven second-ceiling choices " + actual);
   }
 
   private static void removeFixture(Path home) throws Exception {

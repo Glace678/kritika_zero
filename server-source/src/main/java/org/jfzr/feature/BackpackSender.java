@@ -35,28 +35,27 @@ public final class BackpackSender {
       GameContext gameContext, FeatureDb featureDb, Session clientSession, long sendAllId) {
     if (!FeatureConfig.INV_SEND) {
       return 0;
-    } else {
-      int number = 0;
+    }
+    int number = 0;
 
-      try (Connection currentConnection = gameContext.database().open()) {
-        currentConnection.setAutoCommit(false);
+    try (Connection currentConnection = gameContext.database().open()) {
+      currentConnection.setAutoCommit(false);
 
-        for (FeatureDb.InvRow invRow : featureDb.inventory(sendAllId)) {
-          if (!invRow.equipped()
-              && invRow.slot() >= 0
-              && send(gameContext, clientSession, invRow, currentConnection)) {
-            number++;
-          }
+      for (FeatureDb.InvRow invRow : featureDb.inventory(currentConnection, sendAllId)) {
+        if (!invRow.equipped()
+            && invRow.slot() >= 0
+            && send(gameContext, clientSession, invRow, currentConnection)) {
+          number++;
         }
-
-        currentConnection.commit();
-      } catch (SQLException sqlFailure) {
-        throw new IllegalStateException("Restore inventory snapshot failed", sqlFailure);
       }
 
-      log.info("[backpack] sent {} database item definitions (character={})", number, sendAllId);
-      return number;
+      currentConnection.commit();
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Restore inventory snapshot failed", sqlFailure);
     }
+
+    log.info("[backpack] sent {} database item definitions (character={})", number, sendAllId);
+    return number;
   }
 
   public static byte[] buildDefinition(FeatureDb.InvRow invRow, int definitionIndex) {
@@ -116,16 +115,15 @@ public final class BackpackSender {
     if (FeatureConfig.MOVE_FLAGS > 0) {
       throw new IllegalStateException(
           "SetItem optional flags are derived from typed instance fields");
-    } else {
-      return encode(
-          Math.max(0, invRow.tab()),
-          invRow.slot(),
-          inputConnection == null
-              ? InventoryItemBusiness.inventory(invRow, definitionIndex)
-              : InventoryItemBusiness.inventory(inputConnection, invRow, definitionIndex),
-          inputDefinitionIndex,
-          localDefinitionIndex);
     }
+    return encode(
+        Math.max(0, invRow.tab()),
+        invRow.slot(),
+        inputConnection == null
+            ? InventoryItemBusiness.inventory(invRow, definitionIndex)
+            : InventoryItemBusiness.inventory(inputConnection, invRow, definitionIndex),
+        inputDefinitionIndex,
+        localDefinitionIndex);
   }
 
   private static byte[] encode(
@@ -134,25 +132,24 @@ public final class BackpackSender {
       Map<String, Object> lookup,
       int localEncodeIndex,
       int encodeIndex2) {
-    if (encodeIndex >= 0 && inputEncodeIndex >= 0 && inputEncodeIndex <= 65535) {
-      return ActorInventoryNativeCodec.encode(
-          60812,
-          Map.of(
-              "TabIndex",
-              (long) encodeIndex,
-              "ItemInfo",
-              lookup,
-              "SlotIndex",
-              (long) inputEncodeIndex,
-              "DeltaStackCount",
-              (long) localEncodeIndex,
-              "ChangeReason",
-              Integer.toUnsignedLong(encodeIndex2),
-              "OldItemId",
-              ""));
-    } else {
+    if (encodeIndex < 0 || inputEncodeIndex < 0 || inputEncodeIndex > 65535) {
       throw new IllegalArgumentException("Invalid inventory position");
     }
+    return ActorInventoryNativeCodec.encode(
+        60812,
+        Map.of(
+            "TabIndex",
+            (long) encodeIndex,
+            "ItemInfo",
+            lookup,
+            "SlotIndex",
+            (long) inputEncodeIndex,
+            "DeltaStackCount",
+            (long) localEncodeIndex,
+            "ChangeReason",
+            Integer.toUnsignedLong(encodeIndex2),
+            "OldItemId",
+            ""));
   }
 
   private static boolean send(
@@ -162,38 +159,37 @@ public final class BackpackSender {
       Connection inputConnection) {
     if (!FeatureConfig.INV_DEF) {
       return false;
-    } else {
-      try {
-        byte[] currentDefinition =
-            definition(
-                invRow,
-                Math.max(1, invRow.count()),
-                1,
-                FeatureConfig.RESTORE_REASON,
-                inputConnection);
-        gameContext.sendInventoryDefinition(clientSession, currentDefinition);
-        if (FeatureConfig.INV_REPLAY_ALL) {
-          log.warn(
-              "[backpack] obsolete capture-segment replay ignored; only database SetItem is sent");
-        }
-
-        if (WireDiagnostics.frames()) {
-          log.info(
-              "[backpack] restored tab={} slot={} item={} serial={} stack={} reason={}",
-              new Object[] {
-                invRow.tab(),
-                invRow.slot(),
-                invRow.itemId(),
-                invRow.id(),
-                invRow.count(),
-                FeatureConfig.RESTORE_REASON
-              });
-        }
-        return true;
-      } catch (RuntimeException runtimeException) {
-        log.warn("[backpack] item definition failed: {}", runtimeException.getMessage());
-        return false;
+    }
+    try {
+      byte[] currentDefinition =
+          definition(
+              invRow,
+              Math.max(1, invRow.count()),
+              1,
+              FeatureConfig.RESTORE_REASON,
+              inputConnection);
+      gameContext.sendInventoryDefinition(clientSession, currentDefinition);
+      if (FeatureConfig.INV_REPLAY_ALL) {
+        log.warn(
+            "[backpack] obsolete capture-segment replay ignored; only database SetItem is sent");
       }
+
+      if (WireDiagnostics.frames()) {
+        log.info(
+            "[backpack] restored tab={} slot={} item={} serial={} stack={} reason={}",
+            new Object[] {
+              invRow.tab(),
+              invRow.slot(),
+              invRow.itemId(),
+              invRow.id(),
+              invRow.count(),
+              FeatureConfig.RESTORE_REASON
+            });
+      }
+      return true;
+    } catch (RuntimeException runtimeException) {
+      log.warn("[backpack] item definition failed: {}", runtimeException.getMessage());
+      return false;
     }
   }
 }

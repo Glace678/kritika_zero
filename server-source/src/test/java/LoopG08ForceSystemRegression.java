@@ -52,6 +52,11 @@ public final class LoopG08ForceSystemRegression {
     Path tmp = Files.createTempDirectory("loop-g08-force-");
     try {
       writeForceXmlFixture(tmp);
+      if (args.length == 2 && args[0].equals("--durable-enhance")) {
+        testDurableEnhance(tmp, args[1]);
+        System.out.println("DURABLE_FORCE " + args[1] + " PASS");
+        return;
+      }
       try (Database db = new Database(tmp.resolve("force.db").toString(),
           new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
         seedDatabase(db);
@@ -63,6 +68,9 @@ public final class LoopG08ForceSystemRegression {
         testActivationSwitchAndAggregation(db, game, tmp.toString());
         testWireCodecAndBoundaryValidation(db, game);
         testActiveCubeBindingAndLockedSlotGuard(db, tmp.toString());
+      }
+      for (String mode : List.of("level-ignore", "level-rewrite", "pity-ignore", "pity-rewrite")) {
+        testDurableEnhance(tmp, mode);
       }
       testEnhanceWhenP9TraitsMissing(tmp);
       testDisplacedDeactivateClearsPendingState(tmp);
@@ -324,6 +332,50 @@ public final class LoopG08ForceSystemRegression {
     execSql(db, "UPDATE p9_tolerance SET lvl=15 WHERE owner=1 AND k=0");
     rejects(() -> Phase9ForceActivities.enhance(game, 0, () -> 0), "满级 15 级禁止继续强化");
     check(game.count("P9_Essence") == essenceBefore, "满级拒绝不扣材料");
+  }
+
+  private static void testDurableEnhance(Path tmp, String mode) throws Exception {
+    try (Database db = new Database(tmp.resolve("force-receipt-" + mode + ".db").toString(),
+        new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      seedDatabase(db);
+      execSql(db, "UPDATE game_character SET level=60, gold=50000 WHERE id=1");
+      execSql(db, "INSERT INTO p9_goods(owner,item,n) VALUES (1,'P9_Essence',50)");
+      var game = new Phase9Endgame(db, 1L, tmp.toString(), Clock.systemUTC());
+      int force = (int) OpcodeHash.hash("Force01");
+      Phase9ForceActivities.unlock(game, force);
+      Phase9ForceActivities.activate(game, force, 0);
+      boolean pity = mode.startsWith("pity");
+      int level = pity ? 5 : 1;
+      execSql(db, "INSERT OR REPLACE INTO p9_tolerance VALUES(1,0," + level + ")");
+      String event = pity ? "INSERT ON p9_traits" : "UPDATE OF lvl ON p9_tolerance";
+      String incorrect = pity ? "UPDATE p9_traits SET v=7 WHERE owner=1;"
+          : "UPDATE p9_tolerance SET lvl=9 WHERE owner=1 AND k=0;";
+      String body = mode.endsWith("ignore") ? "BEFORE " + event + " BEGIN SELECT RAISE(IGNORE); END"
+          : "AFTER " + event + " BEGIN " + incorrect + " END";
+      execSql(db, "CREATE TRIGGER lost_receipt " + body);
+      long gold = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+      long material = game.count("P9_Essence");
+      int roll = pity ? 9000 : 0;
+      try {
+        Phase9ForceActivities.enhance(game, 0, () -> roll);
+        throw new AssertionError("Accepted non-durable resistance write: " + mode);
+      } catch (java.sql.SQLException expected) {
+        check(expected.getMessage().contains("did not persist"), "receipt root cause: " + mode);
+      }
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == gold, "gold rollback");
+      check(game.count("P9_Essence") == material, "essence rollback");
+      check(scalar(db, "SELECT lvl FROM p9_tolerance WHERE owner=1 AND k=0") == level, "level rollback");
+      check(Phase9ForceActivities.queryPityLevels(db, 1L).isEmpty(), "pity rollback");
+      execSql(db, "DROP TRIGGER lost_receipt");
+      check(Phase9ForceActivities.enhance(game, 0, () -> roll) == (pity ? level : level + 1),
+          "legitimate retry after storage recovers");
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=1") ==
+          gold - Phase9ForceActivities.enhanceGoldCost(level), "one gold payment");
+      check(game.count("P9_Essence") == material - Phase9ForceActivities.enhanceEssenceCost(level),
+          "one essence payment");
+      check(Phase9ForceActivities.queryPityLevels(db, 1L).getOrDefault(0, 0) == (pity ? 1 : 0),
+          "retry pity matches the returned outcome");
+    }
   }
 
   private static void testEnhanceWhenP9TraitsMissing(Path tmp) throws Exception {

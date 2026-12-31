@@ -17,6 +17,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 public final class UniversalStageCatalog {
   public record Source(String path, String encoding, String sha256, String family, int records) {}
@@ -64,10 +67,7 @@ public final class UniversalStageCatalog {
       return new UniversalStageCatalog(builder);
     }
     try {
-      var xml = new StageXml();
-      builder.scan(directory);
-      builder.resolveRegistered(xml);
-      builder.references.link(root, xml, builder.unique, binary);
+      builder.load(directory, binary);
       return new UniversalStageCatalog(builder);
     } catch (Exception failure) {
       throw new IllegalStateException("Could not compile stage catalog at " + directory, failure);
@@ -89,6 +89,56 @@ public final class UniversalStageCatalog {
 
     private record StageFile(String path, String codec, String digest, List<StageGraph> stages,
         StageNode auxiliary) {}
+
+    void load(Path directory, Path binary) throws Exception {
+      var xml = new StageXml();
+      if (binary == null || Runtime.getRuntime().availableProcessors() < 4) {
+        loadXml(directory, binary, xml);
+        if (binary != null) {
+          references.readBinary(binary);
+        }
+        return;
+      }
+      // Native StageList rows do not depend on the XML graph. Join before publishing either index.
+      var thread = Thread.ofPlatform().daemon().name("stage-native-reference-loader").factory();
+      try (var loader = Executors.newSingleThreadExecutor(thread)) {
+        var nativeRows = loader.submit(() -> {
+          references.readBinary(binary);
+          return null;
+        });
+        try {
+          loadXml(directory, binary, xml);
+          awaitNative(nativeRows);
+        } catch (Exception | Error failure) {
+          nativeRows.cancel(true);
+          throw failure;
+        }
+      }
+    }
+
+    private void loadXml(Path directory, Path binary, StageXml xml) throws Exception {
+      scan(directory);
+      resolveRegistered(xml);
+      references.link(root, xml, unique, binary);
+    }
+
+    private static void awaitNative(Future<?> future) throws Exception {
+      try {
+        future.get();
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw interrupted;
+      } catch (ExecutionException transport) {
+        var failure = transport.getCause();
+        if (failure instanceof Exception problem) {
+          throw problem;
+        }
+        if (failure instanceof Error fatal) {
+          throw fatal;
+        }
+        throw new IllegalStateException("Native stage reference reader failed", failure);
+      }
+    }
 
     void scan(Path directory) throws Exception {
       List<Path> files;

@@ -166,14 +166,7 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
     done = true;
     Throwable primary = null;
     try {
-      for (Statement currentStatement : children) {
-        try {
-          currentStatement.close();
-        } catch (Throwable failure) {
-          reusable = false;
-          primary = recordFailure(primary, failure);
-        }
-      }
+      primary = closeOutstandingStatements();
     } finally {
       children.clear();
       try {
@@ -205,6 +198,19 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
         primary.addSuppressed(closeFailure);
       }
     }
+  }
+
+  private Throwable closeOutstandingStatements() {
+    Throwable primary = null;
+    for (Statement statement : children) {
+      try {
+        statement.close();
+      } catch (Throwable failure) {
+        reusable = false;
+        primary = recordFailure(primary, failure);
+      }
+    }
+    return primary;
   }
 
   private Statement statement(Statement inputStatement, boolean prepared, String key) {
@@ -244,7 +250,7 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
       children.remove(inputStatement);
       boolean closingStatement = false;
       try {
-        if (clean && reusable && recyclePrepared()) {
+        if (returnCleanStatement()) {
           return;
         }
         closingStatement = true;
@@ -258,16 +264,19 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
       }
     }
 
-    private boolean recyclePrepared() throws SQLException {
-      var ps = (java.sql.PreparedStatement) inputStatement;
+    private boolean returnCleanStatement() throws SQLException {
+      if (!clean || !reusable) {
+        return false;
+      }
+      var prepared = (java.sql.PreparedStatement) inputStatement;
       if (current != null) {
         current.close();
         current = null;
       }
-      ps.clearParameters();
-      ps.clearBatch();
-      ps.clearWarnings();
-      return owner.give(turn, physical, key, ps);
+      prepared.clearParameters();
+      prepared.clearBatch();
+      prepared.clearWarnings();
+      return owner.give(turn, physical, key, prepared);
     }
 
     public Object invoke(Object value, java.lang.reflect.Method inputMethod, Object[] arguments)

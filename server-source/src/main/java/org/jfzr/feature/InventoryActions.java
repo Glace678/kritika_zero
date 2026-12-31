@@ -26,14 +26,10 @@ public final class InventoryActions {
   }
 
   public void handle(Session clientSession, Packet packet) {
-    if (packet.opcode() == 58586) {
-      this.sort(clientSession, packet);
-    } else {
-      if (packet.opcode() != 51357) {
-        throw new IllegalArgumentException("Unexpected inventory action");
-      }
-
-      this.remove(clientSession, packet);
+    switch (packet.opcode()) {
+      case 58586 -> sort(clientSession, packet);
+      case 51357 -> remove(clientSession, packet);
+      default -> throw new IllegalArgumentException("Unexpected inventory action");
     }
   }
 
@@ -86,42 +82,10 @@ public final class InventoryActions {
                 currentRemove.slot(),
                 currentRemove.count());
         if (removal.ok()) {
-          this.context.sendPacket(
-              clientSession,
-              new Packet(
-                  60812,
-                  InventoryActionCodec.removedItem(
-                      removal.before(), removal.remaining(), currentRemove.count())));
-          log.info(
-              "[inventory-remove] char={} tab={} slot={} row={} removed={} remaining={} committed",
-              new Object[] {
-                clientSession.characterId(),
-                removal.before().tab(),
-                currentRemove.slot(),
-                removal.before().id(),
-                currentRemove.count(),
-                removal.remaining()
-              });
+          publishRemoval(clientSession, currentRemove, removal);
           return;
         }
-
-        String code = removal.code();
-
-        flag =
-            switch (code) {
-              case "INVALID_TAB" -> 10;
-              case "CANNOT_DISCARD" -> 8;
-              default -> 4;
-            };
-        log.info(
-            "[inventory-remove] char={} tab={} slot={} rejected={} result={}",
-            new Object[] {
-              clientSession.characterId(),
-              currentRemove.tab(),
-              currentRemove.slot(),
-              removal.code(),
-              Integer.valueOf(flag)
-            });
+        flag = rejectedRemoval(clientSession, currentRemove, removal);
       }
     } catch (RuntimeException runtimeException) {
       flag = 4;
@@ -131,7 +95,27 @@ public final class InventoryActions {
           runtimeException.getMessage());
     }
 
-    this.context.sendPacket(
-        clientSession, new Packet(64462, InventoryActionCodec.removeResult(flag)));
+    this.context.sendPacket(clientSession, new Packet(64462, InventoryActionCodec.removeResult(flag)));
+  }
+
+  private void publishRemoval(Session session, InventoryActionCodec.Remove request,
+      InventoryActionDao.Removal removal) {
+    context.sendPacket(session, new Packet(60812,
+        InventoryActionCodec.removedItem(removal.before(), removal.remaining(), request.count())));
+    log.info("[inventory-remove] char={} tab={} slot={} row={} removed={} remaining={} committed",
+        session.characterId(), removal.before().tab(), request.slot(), removal.before().id(),
+        request.count(), removal.remaining());
+  }
+
+  private static byte rejectedRemoval(Session session, InventoryActionCodec.Remove request,
+      InventoryActionDao.Removal removal) {
+    byte flag = switch (removal.code()) {
+      case "INVALID_TAB" -> 10;
+      case "CANNOT_DISCARD" -> 8;
+      default -> 4;
+    };
+    log.info("[inventory-remove] char={} tab={} slot={} rejected={} result={}",
+        session.characterId(), request.tab(), request.slot(), removal.code(), Integer.valueOf(flag));
+    return flag;
   }
 }

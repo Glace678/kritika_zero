@@ -9,52 +9,49 @@ import java.util.Map;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.NativeScalarCodec;
+import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 
 public final class GoldSender {
   private GoldSender() {}
 
-  public static boolean sendVerbatim(GameContext gameContext, Session clientSession) {
-    int owner = clientSession.characterId();
-    return owner > 0 && send(gameContext, clientSession, gameContext.features().db().gold(owner));
+  public static boolean sendVerbatim(GameContext context, Session session) {
+    return publish(context, session, currentBalancePacket(context, session));
   }
 
-  public static boolean sendField(
-      GameContext gameContext, Session clientSession, int sendFieldIndex, long sendFieldId) {
-    return sendValue(gameContext, clientSession, sendFieldIndex, sendFieldId, 0);
+  static Packet currentBalancePacket(GameContext context, Session session) {
+    if (session.characterId() <= 0) {
+      return null;
+    }
+    CharacterDao.Character role = context.characters().findById(session.characterId());
+    return role == null ? null : valuePacket(role.name(), FeatureConfig.GOLD_TYPE, role.gold(), FeatureConfig.GOLD_MODE);
   }
 
-  public static boolean send(GameContext gameContext, Session clientSession, long sendId) {
-    return sendValue(
-        gameContext, clientSession, FeatureConfig.GOLD_TYPE, sendId, FeatureConfig.GOLD_MODE);
+  public static boolean sendField(GameContext context, Session session, int type, long amount) {
+    return sendValue(context, session, type, amount, 0);
   }
 
-  private static boolean sendValue(
-      GameContext gameContext,
-      Session clientSession,
-      int sendValueIndex,
-      long sendValueId,
-      int inputSendValueIndex) {
-    CharacterDao.Character character =
-        gameContext.characters().findById((long) clientSession.characterId());
-    if (character == null) {
+  public static boolean send(GameContext context, Session session, long amount) {
+    return sendValue(context, session, FeatureConfig.GOLD_TYPE, amount, FeatureConfig.GOLD_MODE);
+  }
+
+  private static boolean sendValue(GameContext context, Session session, int type, long amount, int mode) {
+    CharacterDao.Character role = context.characters().findById(session.characterId());
+    return role != null && publish(context, session, valuePacket(role.name(), type, amount, mode));
+  }
+
+  private static Packet valuePacket(String player, int type, long amount, int mode) {
+    String text = Long.toString(Math.max(0L, amount));
+    return NativeScalarCodec.encode(9317, Map.of(
+        "PlayerId", player, "Type", type, "Value", text,
+        "OldValue", mode == 3 ? text : "", "CauseEnum", 12));
+  }
+
+  private static boolean publish(GameContext context, Session session, Packet frame) {
+    if (frame == null) {
       return false;
     }
-    String text = Long.toString(Math.max(0L, sendValueId));
-    Map<String, Object> lookup =
-        Map.of(
-            "PlayerId",
-            character.name(),
-            "Type",
-            sendValueIndex,
-            "Value",
-            text,
-            "OldValue",
-            inputSendValueIndex == 3 ? text : "",
-            "CauseEnum",
-            12);
-    gameContext.sendPacket(clientSession, NativeScalarCodec.encode(9317, lookup));
+    context.sendPacket(session, frame);
     return true;
   }
-
 }

@@ -162,74 +162,62 @@ public final class TownCombatPowerSync {
   }
 
   public static void afterPacket(GameContext gameContext, Session clientSession, Packet packet) {
-    if (packet.opcode() == 8730
-        && clientSession.characterId() > 0
-        && clientSession.playerSerial() != 0
-        && !clientSession.actorStatusValues().isEmpty()) {
-      StatusBundleCodec.Bundle bundle = StatusBundleCodec.parse(packet.body());
-      if (bundle.serial() == clientSession.playerSerial()) {
-        CharacterDao.Character character =
-            gameContext.characters().findById((long) clientSession.characterId());
-        if (character != null) {
-          OptionalLong power =
-              calculateValidatedPower(
-                  gameContext.database(),
-                  gameContext.classCodeOf(character.classId()),
-                  character.level(),
-                  clientSession.actorStatusValues());
-          if (power.isPresent()) {
-            gameContext.sendRaw(
-                clientSession,
-                new Packet(5132, new PacketWriter().u64(power.getAsLong()).toByteArray()));
-          } else {
-            throw new IllegalStateException("Invalid native combat power");
-          }
-        }
-      }
+    if (packet.opcode() != 8730 || clientSession.characterId() <= 0
+        || clientSession.playerSerial() == 0 || clientSession.actorStatusValues().isEmpty()) {
+      return;
     }
+    StatusBundleCodec.Bundle bundle = StatusBundleCodec.parse(packet.body());
+    if (bundle.serial() != clientSession.playerSerial()) {
+      return;
+    }
+    CharacterDao.Character character =
+        gameContext.characters().findById((long) clientSession.characterId());
+    if (character == null) {
+      return;
+    }
+    long power = calculateValidatedPower(gameContext.database(), gameContext.classCodeOf(character.classId()),
+        character.level(), clientSession.actorStatusValues())
+        .orElseThrow(() -> new IllegalStateException("Invalid native combat power"));
+    gameContext.sendRaw(clientSession, new Packet(5132, new PacketWriter().u64(power).toByteArray()));
   }
 
   public static Packet rewrite(GameContext gameContext, Packet packet) {
     if (packet.opcode() != 15724) {
       return packet;
-    } else {
-      PacketReader packetReader = new PacketReader(packet.body());
-      String string = QuestCodec.readString(packetReader);
-      String currentString = QuestCodec.readString(packetReader);
-      if (gameContext.characters().findByLoginAndName(string, currentString) == null) {
-        return packet;
-      } else {
-        int currentVillageDpsOffset = villageDpsOffset(packet.body());
-        byte[] clone = (byte[]) packet.body().clone();
-        Arrays.fill(clone, currentVillageDpsOffset, currentVillageDpsOffset + 8, (byte) 0);
-        return new Packet(packet.opcode(), clone);
-      }
     }
+    PacketReader reader = new PacketReader(packet.body());
+    String login = QuestCodec.readString(reader);
+    String roleName = QuestCodec.readString(reader);
+    if (gameContext.characters().findByLoginAndName(login, roleName) == null) {
+      return packet;
+    }
+    int offset = villageDpsOffset(packet.body());
+    byte[] body = packet.body().clone();
+    Arrays.fill(body, offset, offset + 8, (byte) 0);
+    return new Packet(packet.opcode(), body);
   }
 
   public static int villageDpsOffset(byte[] payload) {
-    int index = InventoryCapacitySync.dynamicExpansionOffset(payload) + 4;
-    int number = -1;
-
-    for (int currentIndex = index + 24; currentIndex + 8 <= payload.length; currentIndex++) {
-      PacketReader packetReader = new PacketReader(payload, currentIndex);
-      if (packetReader.u16() == OpcodeHash.hash16("ReceiveDpsRankRewardDateTimes")
-          && packetReader.u16() == OpcodeHash.hash16("associative_array")) {
-        long u32 = packetReader.u32();
-        if (u32 <= 4096L && u32 * 12L <= (long) packetReader.remaining()) {
-          if (number >= 0) {
-            throw new IllegalArgumentException("Ambiguous village DPS scalar tail");
-          }
-
-          number = currentIndex - 20;
-        }
+    int start = InventoryCapacitySync.dynamicExpansionOffset(payload) + 4;
+    int offset = -1;
+    for (int index = start + 24; index + 8 <= payload.length; index++) {
+      PacketReader reader = new PacketReader(payload, index);
+      if (reader.u16() != OpcodeHash.hash16("ReceiveDpsRankRewardDateTimes")
+          || reader.u16() != OpcodeHash.hash16("associative_array")) {
+        continue;
       }
+      long count = reader.u32();
+      if (count > 4096L || count * 12L > reader.remaining()) {
+        continue;
+      }
+      if (offset >= 0) {
+        throw new IllegalArgumentException("Ambiguous village DPS scalar tail");
+      }
+      offset = index - 20;
     }
-
-    if (number < 0) {
+    if (offset < 0) {
       throw new IllegalArgumentException("Missing village DPS scalar tail");
-    } else {
-      return number;
     }
+    return offset;
   }
 }

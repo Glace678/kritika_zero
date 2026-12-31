@@ -7,9 +7,17 @@ package org.jfzr.combat;
 
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.*;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import org.w3c.dom.*;
+import javax.xml.XMLConstants;
+import javax.xml.parsers.SAXParserFactory;
+import org.xml.sax.Attributes;
+import org.xml.sax.helpers.DefaultHandler;
 
 /**
  * The relational import retains only the first element of several nested maps. Read all combat keys
@@ -88,48 +96,149 @@ final class NativeNpcModifiers {
 
   private static Map<String, Map<String, Double>> read(Source source) {
     try {
-      NodeList nodes =
-          CombatXml.load(source.file()).getOwnerDocument().getElementsByTagName("item");
-      Map<String, Map<String, Double>> result = new HashMap<>();
-      for (int i = 0; i < nodes.getLength(); i++) {
-        Element row = (Element) nodes.item(i);
-        if (!source.kind.type.equals(row.getAttribute("type"))) {
-          continue;
-        }
-
-        Element id = CombatXml.child(row, "Id"), rates = CombatXml.child(row, source.kind.map);
-        if (id == null || rates == null) {
-          continue;
-        }
-
-        Map<String, Double> factors = new HashMap<>();
-        for (Element item : CombatXml.children(rates, "item")) {
-          Element currentElement = CombatXml.child(item, "key"),
-              localElement = CombatXml.child(item, "value");
-          if (currentElement == null || !KEYS.contains(currentElement.getAttribute("value"))) {
-            continue;
-          }
-
-          if (localElement == null) {
-            throw new IllegalArgumentException("Absent numeric combat modifier");
-          }
-
-          double value = Double.parseDouble(localElement.getAttribute("value"));
-          if (!Double.isFinite(value)
-              || (value < 0 && !currentElement.getAttribute("value").startsWith("Resist_"))) {
-            throw new IllegalArgumentException("Invalid combat modifier");
-          }
-
-          factors.put(currentElement.getAttribute("value"), value);
-        }
-        if (!factors.isEmpty()) {
-          result.putIfAbsent(id.getAttribute("value"), Map.copyOf(factors));
-        }
-      }
-      return Map.copyOf(result);
+      var factory = SAXParserFactory.newInstance();
+      factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+      var parser = factory.newSAXParser();
+      parser.setProperty(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+      parser.setProperty(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
+      var handler = new ModifierRows(source.kind);
+      parser.parse(source.file().toFile(), handler);
+      return handler.finish();
     } catch (Exception failure) {
       throw new IllegalStateException(
           "Invalid " + source.kind + " definition: " + source.file.getFileName(), failure);
     }
+  }
+
+  // Retain only the two direct fields relevant to each typed row. SAX still reads
+  // and validates the complete XML before factors are parsed in original pre-order.
+  private static final class ModifierRows extends DefaultHandler {
+    final Kind kind;
+    final List<ModifierRow> rows = new ArrayList<>();
+    final ArrayDeque<ModifierRow> active = new ArrayDeque<>();
+    int depth;
+
+    ModifierRows(Kind kind) {
+      this.kind = kind;
+    }
+
+    @Override
+    public void startElement(String uri, String localName, String name, Attributes attributes) {
+      depth++;
+      for (ModifierRow row : active) {
+        row.accept(depth, name, attributes, kind);
+      }
+      if ("item".equals(name) && kind.type.equals(attributes.getValue("type"))) {
+        var row = new ModifierRow(depth);
+        active.addLast(row);
+        rows.add(row);
+      }
+    }
+
+    @Override
+    public void endElement(String uri, String localName, String name) {
+      for (ModifierRow row : active) {
+        row.leave(depth);
+      }
+      if (!active.isEmpty() && active.peekLast().depth == depth) {
+        active.removeLast();
+      }
+      depth--;
+    }
+
+    Map<String, Map<String, Double>> finish() {
+      Map<String, Map<String, Double>> result = new HashMap<>();
+      for (ModifierRow row : rows) {
+        if (row.id != null && row.ratesSeen) {
+          var factors = row.values();
+          if (!factors.isEmpty()) {
+            result.putIfAbsent(row.id, Map.copyOf(factors));
+          }
+        }
+      }
+      return Map.copyOf(result);
+    }
+  }
+
+  private static final class ModifierRow {
+    final int depth;
+    final List<Factor> factors = new ArrayList<>();
+    String id;
+    boolean ratesSeen;
+    int rateDepth;
+    Factor current;
+
+    ModifierRow(int depth) {
+      this.depth = depth;
+    }
+
+    void accept(int at, String name, Attributes attributes, Kind kind) {
+      if (at == depth + 1) {
+        if (id == null && "Id".equals(name)) {
+          id = attribute(attributes);
+        }
+        if (!ratesSeen && kind.map.equals(name)) {
+          ratesSeen = true;
+          rateDepth = at;
+        }
+      }
+      if (rateDepth == 0) {
+        return;
+      }
+      if (at == rateDepth + 1 && "item".equals(name)) {
+        current = new Factor();
+        factors.add(current);
+      } else if (at == rateDepth + 2 && current != null) {
+        current.accept(name, attributes);
+      }
+    }
+
+    void leave(int at) {
+      if (rateDepth != 0 && at == rateDepth + 1) {
+        current = null;
+      }
+      if (at == rateDepth) {
+        rateDepth = 0;
+      }
+    }
+
+    Map<String, Double> values() {
+      Map<String, Double> result = new HashMap<>();
+      for (Factor factor : factors) {
+        if (factor.key != null && KEYS.contains(factor.key)) {
+          result.put(factor.key, factor.number());
+        }
+      }
+      return result;
+    }
+  }
+
+  private static final class Factor {
+    String key, value;
+
+    void accept(String name, Attributes attributes) {
+      if (key == null && "key".equals(name)) {
+        key = attribute(attributes);
+      }
+      if (value == null && "value".equals(name)) {
+        value = attribute(attributes);
+      }
+    }
+
+    double number() {
+      if (value == null) {
+        throw new IllegalArgumentException("Absent numeric combat modifier");
+      }
+      double parsed = Double.parseDouble(value);
+      if (!Double.isFinite(parsed) || (parsed < 0 && !key.startsWith("Resist_"))) {
+        throw new IllegalArgumentException("Invalid combat modifier");
+      }
+      return parsed;
+    }
+  }
+
+  private static String attribute(Attributes attributes) {
+    String value = attributes.getValue("value");
+    return value == null ? "" : value;
   }
 }

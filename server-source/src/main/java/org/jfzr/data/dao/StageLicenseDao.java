@@ -78,37 +78,54 @@ public final class StageLicenseDao {
     }
   }
 
-  static void grant(
-      Connection connection,
-      long grantId,
-      String grantKey,
-      String inputGrantKey,
-      String localGrantKey)
-      throws Exception {
-    try (PreparedStatement findStageInfo =
-        connection.prepareStatement(
-            "SELECT 1 FROM StageInfo WHERE Id=? AND EXISTS(SELECT 1 FROM stage_difficulty_enum"
-                + " WHERE name=?) LIMIT 1")) {
-      findStageInfo.setString(1, grantKey);
-      findStageInfo.setString(2, inputGrantKey);
-
-      try (ResultSet rows = findStageInfo.executeQuery()) {
-        if (!rows.next()) {
-          return;
-        }
-      }
+  static void grant(Connection connection, long owner, String stage, String difficulty,
+      String source) throws SQLException {
+    if (!configured(connection, stage, difficulty)) {
+      return;
     }
 
-    try (PreparedStatement insertCharacterStageLicense =
-        connection.prepareStatement(
-            "INSERT OR IGNORE INTO"
-                + " character_stage_license(character_id,stage_id,difficulty,oid,license_type,source)"
-                + " SELECT ?,?,?,COALESCE(MAX(oid),0)+1,0,? FROM character_stage_license")) {
-      insertCharacterStageLicense.setLong(1, grantId);
-      insertCharacterStageLicense.setString(2, grantKey);
-      insertCharacterStageLicense.setString(3, inputGrantKey);
-      insertCharacterStageLicense.setString(4, localGrantKey);
-      insertCharacterStageLicense.executeUpdate();
+    String sql = """
+        INSERT OR IGNORE INTO character_stage_license(character_id,stage_id,difficulty,oid,license_type,source)
+        SELECT ?,?,?,COALESCE(MAX(oid),0)+1,0,? FROM character_stage_license
+        """;
+    try (var insert = connection.prepareStatement(sql)) {
+      insert.setLong(1, owner);
+      insert.setString(2, stage);
+      insert.setString(3, difficulty);
+      insert.setString(4, source);
+      int changed = insert.executeUpdate();
+      if (changed != 0 && changed != 1) {
+        throw new SQLException("Unexpected stage license write count");
+      }
+    }
+    if (!stored(connection, owner, stage, difficulty)) {
+      throw new SQLException("Stage license was not persisted: " + stage + "/" + difficulty);
+    }
+  }
+
+  private static boolean configured(Connection connection, String stage, String difficulty)
+      throws SQLException {
+    String sql = "SELECT 1 FROM StageInfo WHERE Id=? AND EXISTS(SELECT 1 FROM stage_difficulty_enum"
+        + " WHERE name=?) LIMIT 1";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setString(1, stage);
+      query.setString(2, difficulty);
+      try (var row = query.executeQuery()) {
+        return row.next();
+      }
+    }
+  }
+
+  private static boolean stored(Connection connection, long owner, String stage, String difficulty)
+      throws SQLException {
+    String sql = "SELECT 1 FROM character_stage_license WHERE character_id=? AND stage_id=? AND difficulty=?";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, owner);
+      query.setString(2, stage);
+      query.setString(3, difficulty);
+      try (var row = query.executeQuery()) {
+        return row.next();
+      }
     }
   }
 
@@ -252,6 +269,11 @@ public final class StageLicenseDao {
 
   public void recordEntry(long character, String stage, String difficulty, String village, ReturnPoint point) {
     entries.recordEntry(character, stage, difficulty, village, point);
+  }
+
+  public void recordEntry(Connection connection, long character, String stage, String difficulty,
+      String village, ReturnPoint point) throws SQLException {
+    entries.recordEntry(connection, character, stage, difficulty, village, point);
   }
 
   public ReturnPoint latestOriginPoint(long character, String village) {

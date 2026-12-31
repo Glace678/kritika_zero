@@ -55,20 +55,24 @@ final class MailMilestones {
       return false;
     }
 
-    int level = 0;
-    var recorded = new HashSet<Integer>();
     String sql = "SELECT ch.level,m.milestone FROM game_character ch LEFT JOIN track2_mail m "
         + "ON m.owner=ch.id AND m.milestone>=0 WHERE ch.id=?";
     try (var query = inputConnection.prepareStatement(sql)) {
       query.setLong(1, owner);
       try (var rows = query.executeQuery()) {
-        while (rows.next()) {
-          level = rows.getInt(1);
-          int mark = rows.getInt(2);
-          if (!rows.wasNull()) {
-            recorded.add(mark);
-          }
-        }
+        return hasUnsentGift(rows);
+      }
+    }
+  }
+
+  private static boolean hasUnsentGift(ResultSet rows) throws SQLException {
+    int level = 0;
+    var recorded = new HashSet<Integer>();
+    while (rows.next()) {
+      level = rows.getInt(1);
+      int mark = rows.getInt(2);
+      if (!rows.wasNull()) {
+        recorded.add(mark);
       }
     }
     for (var gift : GIFTS) {

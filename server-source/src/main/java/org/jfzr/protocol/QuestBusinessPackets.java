@@ -16,7 +16,7 @@ public final class QuestBusinessPackets {
   private QuestBusinessPackets() {}
 
   public static Map<String, Object> condition(QuestDao.Active inputActive) {
-    LinkedHashMap orderedLookup = new LinkedHashMap();
+    LinkedHashMap<String, Object> orderedLookup = new LinkedHashMap<>();
 
     for (String text :
         List.of(
@@ -37,7 +37,7 @@ public final class QuestBusinessPackets {
 
     orderedLookup.put("RemainKillNpcInfos", remainingKillObjectives(inputActive));
     addStageConditions(orderedLookup, inputActive);
-    LinkedHashMap localOrderedLookup = new LinkedHashMap();
+    LinkedHashMap<String, Object> localOrderedLookup = new LinkedHashMap<>();
 
     for (String text2 :
         List.of(
@@ -74,7 +74,7 @@ public final class QuestBusinessPackets {
         throw new IllegalArgumentException("Invalid persisted quest count");
       }
 
-      LinkedHashMap currentOrderedLookup = new LinkedHashMap();
+      LinkedHashMap<String, Object> currentOrderedLookup = new LinkedHashMap<>();
       currentOrderedLookup.put("Type", objective.type());
       currentOrderedLookup.put("Key", objective.key());
       currentOrderedLookup.put("Value", Long.valueOf((long) objective.remaining()));
@@ -90,21 +90,24 @@ public final class QuestBusinessPackets {
 
       currentOrderedLookup.put("SkillUsageCounts", List.of());
       currentOrderedLookup.put("NpcKillBySkill", List.of());
-      ArrayList currentEntries = new ArrayList();
-      if (objective.approvedStages() != null && !objective.approvedStages().isBlank()) {
-        for (String localText : objective.approvedStages().split("\\|", -1)) {
-          if (localText.isBlank() || localText.indexOf(0) >= 0) {
-            throw new IllegalArgumentException("Invalid persisted quest stage");
-          }
-
-          currentEntries.add(Map.of("Value", localText));
-        }
-      }
-
-      currentOrderedLookup.put("Stages", currentEntries);
+      currentOrderedLookup.put("Stages", approvedStageEntries(objective.approvedStages()));
       entries.add(Map.of("Value", currentOrderedLookup));
     }
 
+    return entries;
+  }
+
+  private static List<Map<String, String>> approvedStageEntries(String stages) {
+    var entries = new ArrayList<Map<String, String>>();
+    if (stages == null || stages.isBlank()) {
+      return entries;
+    }
+    for (String stage : stages.split("\\|", -1)) {
+      if (stage.isBlank() || stage.indexOf(0) >= 0) {
+        throw new IllegalArgumentException("Invalid persisted quest stage");
+      }
+      entries.add(Map.of("Value", stage));
+    }
     return entries;
   }
 
@@ -130,7 +133,7 @@ public final class QuestBusinessPackets {
   }
 
   public static byte[] active(String activeKey, QuestDao.Active inputActive, boolean enabled) {
-    LinkedHashMap orderedLookup = new LinkedHashMap();
+    LinkedHashMap<String, Object> orderedLookup = new LinkedHashMap<>();
     orderedLookup.put("QuestId", inputActive.questId());
     orderedLookup.put("State", Long.valueOf(enabled ? 1L : 3L));
     orderedLookup.put("ConditionType", Long.valueOf(0L));
@@ -153,7 +156,7 @@ public final class QuestBusinessPackets {
   public static byte[] ready(String readyKey, QuestDao.Active inputActive) {
     QuestDao.Active currentActive =
         new QuestDao.Active(inputActive.questId(), inputActive.state(), List.of());
-    LinkedHashMap orderedLookup = new LinkedHashMap<>(condition(currentActive));
+    LinkedHashMap<String, Object> orderedLookup = new LinkedHashMap<>(condition(currentActive));
     orderedLookup.put("Conditions", Long.valueOf(inputActive.objectives().isEmpty() ? 0L : 512L));
     return QuestStateNativeCodec.encode(
         59898,
@@ -178,10 +181,10 @@ public final class QuestBusinessPackets {
   }
 
   public static byte[] login(String loginKey, String inputLoginKey, QuestDao.Snapshot snapshot) {
-    LinkedHashMap orderedLookup = new LinkedHashMap();
+    LinkedHashMap<String, Object> orderedLookup = new LinkedHashMap<>();
     orderedLookup.put("AccountId", loginKey);
     orderedLookup.put("PlayerId", inputLoginKey);
-    ArrayList entries = new ArrayList();
+    List<Map<String, Object>> entries = new ArrayList<>();
 
     for (QuestDao.Active currentActive : snapshot.active()) {
       entries.add(Map.of("Key", currentActive.questId(), "Value", condition(currentActive)));

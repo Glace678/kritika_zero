@@ -261,6 +261,9 @@ public final class ContractAndLuckyService {
     if (opcode == OP_SERVANT_RIDE) {
       return new ActionResult(false, "use_authoritative_servant_service", Map.of());
     }
+    if (opcode != OP_SERVANT_RIDE_VEHICLE) {
+      return new ActionResult(false, "unsupported", Map.of());
+    }
     if (mount && vehicleHash <= 0) {
       return new ActionResult(false, "invalid_vehicle", Map.of());
     }
@@ -268,44 +271,38 @@ public final class ContractAndLuckyService {
       if (!requireCharacterIfTablePresent(conn, characterId)) {
         return new ActionResult(false, "unknown_character", Map.of());
       }
-      if (mount && opcode == OP_SERVANT_RIDE
-          && TradeModels.tableExists(conn, "character_inventory")
-          && !hasServantOwnership(conn, characterId, vehicleHash)) {
-        return new ActionResult(false, "servant_not_owned", Map.of());
-      }
       ensureSchema(conn);
       int mounted = mount ? 1 : 0;
       int storedHash = mount ? vehicleHash : 0;
-      exec(conn, "INSERT INTO e2_servant_state(character_id,mounted,vehicle_hash,updated_at) VALUES(?,?,?,?)"
-          + " ON CONFLICT(character_id) DO UPDATE SET mounted=excluded.mounted,"
-          + "vehicle_hash=excluded.vehicle_hash,updated_at=excluded.updated_at",
+      requireWrite(conn, "persist ride state",
+          "INSERT INTO e2_servant_state(character_id,mounted,vehicle_hash,updated_at) VALUES(?,?,?,?)"
+              + " ON CONFLICT(character_id) DO UPDATE SET mounted=excluded.mounted,"
+              + "vehicle_hash=excluded.vehicle_hash,updated_at=excluded.updated_at",
           characterId, mounted, storedHash, nowEpoch);
+      verifyRide(conn, characterId, mounted, storedHash, nowEpoch);
       tx.commit();
-      return new ActionResult(true, opcode == OP_SERVANT_RIDE_VEHICLE ? "vehicle" : "ride",
+      return new ActionResult(true, "vehicle",
           Map.of("Mounted", mounted == 1, "VehicleHash", storedHash));
+    }
+  }
+
+  private static void verifyRide(Connection conn, long characterId, int mounted, int vehicleHash,
+      long nowEpoch) throws SQLException {
+    try (var query = conn.prepareStatement(
+        "SELECT mounted,vehicle_hash,updated_at FROM e2_servant_state WHERE character_id=?")) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next() || rows.getInt(1) != mounted || rows.getInt(2) != vehicleHash
+            || rows.getLong(3) != nowEpoch) {
+          throw new SQLException("Ride state was not saved exactly");
+        }
+      }
     }
   }
 
   private static boolean requireCharacterIfTablePresent(Connection conn, long characterId) throws SQLException {
     return !TradeModels.tableExists(conn, "game_character")
         || queryExists(conn, "SELECT 1 FROM game_character WHERE id=? LIMIT 1", characterId);
-  }
-
-  private static boolean hasServantOwnership(Connection conn, long characterId, int vehicleHash)
-      throws SQLException {
-    boolean ownedPet = TradeModels.tableExists(conn, "p19_pet_instance")
-        && queryExists(conn, "SELECT 1 FROM p19_pet_instance WHERE character_id=? AND pet_serial=? LIMIT 1",
-            characterId, vehicleHash);
-    boolean ownedInv = queryExists(conn,
-        "SELECT 1 FROM character_inventory WHERE character_id=? AND (item_serial=? OR item_row_id=?) LIMIT 1",
-        characterId, vehicleHash, vehicleHash);
-    boolean ownedCol = TradeModels.tableExists(conn, "p4_account_collection")
-        && TradeModels.tableExists(conn, "game_character")
-        && queryExists(conn,
-            "SELECT 1 FROM p4_account_collection c JOIN game_character g ON g.account_id=c.account_id"
-                + " WHERE g.id=? AND c.category IN ('SERVANT','PET','VEHICLE') AND c.collection_id=? LIMIT 1",
-            characterId, String.valueOf(vehicleHash));
-    return ownedPet || ownedInv || ownedCol;
   }
 
   public static CardPanelState queryCardPanels(Database db, long accountId) throws SQLException {
@@ -353,6 +350,13 @@ public final class ContractAndLuckyService {
     }
   }
 
+  static void requireWrite(Connection conn, String action, String sql, Object... args)
+      throws SQLException {
+    if (exec(conn, sql, args) != 1) {
+      throw new SQLException(action + ": expected one persisted row");
+    }
+  }
+
   private static int readInt(Connection conn, String sql, Object... args) throws SQLException {
     try (PreparedStatement ps = bind(conn, sql, args); ResultSet rows = ps.executeQuery()) {
       return rows.next() ? rows.getInt(1) : 0;
@@ -365,6 +369,10 @@ public final class ContractAndLuckyService {
       ps.setObject(index + 1, args[index]);
     }
     return ps;
+  }
+
+  static boolean tableExists(Connection conn, String table) throws SQLException {
+    return TradeModels.tableExists(conn, table);
   }
 
   private static String readBoundedText(PacketReader r) {

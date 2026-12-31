@@ -7,21 +7,29 @@ package org.jfzr.feature;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Path;
+import java.nio.file.Files;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.EquipmentActionCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.PlayerManagement;
+import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.session.Session;
 
 public final class WardrobeCommitRegression {
   private WardrobeCommitRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if ("appearance-atomic".equals(args[1])) {
+      appearanceAtomic(Path.of(args[0]), Path.of(args[2]));
+      return;
+    }
     if (args[1].startsWith("guild-attendance-")) {
       attendanceWrites(Path.of(args[0]), Path.of(args[2]), args[1].endsWith("update"));
       return;
@@ -39,6 +47,123 @@ public final class WardrobeCommitRegression {
           + " ON character_equipment WHEN NEW.instance_id=101 BEGIN SELECT RAISE(IGNORE); END");
       verifyNativeGear(db, swap);
     }
+  }
+
+  private static void appearanceAtomic(Path file, Path resource) throws Exception {
+    if (!file.getFileName().toString().equals("static-only.db")
+        || !file.getParent().getFileName().toString().startsWith("appearance-private-")
+        || !Files.isRegularFile(file) || file.startsWith(resource)) {
+      throw new IllegalArgumentException("Expected an isolated private static-only appearance fixture");
+    }
+    try (var db = new Database(file.toString())) {
+      require(scalar(db, "SELECT count(*) FROM account") == 0
+          && scalar(db, "SELECT count(*) FROM game_character") == 0, "zero-player seed required");
+    }
+    System.setProperty("jfzr.db.path", file.toString());
+    System.setProperty("jfzr.resource.root", resource.toString());
+    System.setProperty("jfzr.resourceRoot", resource.toString());
+    ServerConfig config = ServerConfig.load();
+    require(Path.of(config.databasePath()).toRealPath().equals(file.toRealPath()), "private DB path");
+    try (var game = GameContext.create(config)) {
+      var account = game.accounts().findOrCreate("AppearanceAtomicFixture", "");
+      var role = game.characters().create(account.id(), 0, "AppearanceQA", 27);
+      require(role != null, "synthetic appearance role creation failed");
+      long id = role.id();
+      var frames = new RoleBusinessFrames(game);
+      var fixture = new AppearanceFixture(game.database(), frames, id);
+      fixture.run();
+    }
+  }
+
+  private record AppearanceFixture(Database db, RoleBusinessFrames frames, long id) {
+    private void run() throws Exception {
+      var initial = new PlayerManagement.Customizing(List.of(part("HEAD", 1), part("UPPER", 2)), 3);
+      var changed = new PlayerManagement.Customizing(List.of(part("HEAD", 4), part("UPPER", 5)), 7);
+      frames.saveCustomizing(id, initial);
+      String baseline = snapshot();
+      var failures = new ArrayList<String>();
+      for (String kind : List.of("skin-abort", "skin-ignore", "skin-rewrite",
+          "part-ignore", "part-rewrite")) {
+        frames.saveCustomizing(id, initial);
+        runFault(kind, changed, baseline, failures);
+      }
+      frames.saveCustomizing(id, initial.parts());
+      require(skin() == 7, "part-only entry must not reset the existing skin");
+      require(failures.isEmpty(), "Appearance transaction atomic failures: " + failures);
+      System.out.println("PASS actual cosmetic normal entry, five SQLite faults and retry, part-only control");
+    }
+
+    private void runFault(String kind, PlayerManagement.Customizing changed, String baseline,
+        List<String> failures) throws Exception {
+      sql(db, trigger(kind));
+      boolean refused = false;
+      try {
+        frames.saveCustomizing(id, changed);
+      } catch (IllegalStateException failure) {
+        refused = true;
+      } finally {
+        sql(db, "DROP TRIGGER fixture_appearance_fault");
+      }
+      boolean unchanged = baseline.equals(snapshot());
+      System.out.printf("appearance fault=%s refused=%s wholeSnapshotUnchanged=%s%n",
+          kind, refused, unchanged);
+      if (!refused || !unchanged) {
+        failures.add(kind);
+      }
+      frames.saveCustomizing(id, changed);
+      require(skin() == 7 && scalar(db, "SELECT count(*) FROM character_protocol_customizing "
+          + "WHERE character_id=" + id + " AND ((part_type='HEAD' AND mesh_index=4)"
+          + " OR (part_type='UPPER' AND mesh_index=5))") == 2, "successful ordinary retry");
+    }
+
+    private String trigger(String kind) {
+      String skinWhere = " ON character_protocol_customizing_state WHEN NEW.character_id="
+          + id + " AND NEW.skin_index=7 ";
+      String partWhere = " ON character_protocol_customizing WHEN NEW.character_id="
+          + id + " AND NEW.part_type='UPPER' AND NEW.mesh_index=5 ";
+      return switch (kind) {
+        case "skin-abort" -> "CREATE TRIGGER fixture_appearance_fault BEFORE UPDATE OF skin_index"
+            + skinWhere + "BEGIN SELECT RAISE(ABORT,'fixture-skin-write'); END";
+        case "skin-ignore" -> "CREATE TRIGGER fixture_appearance_fault BEFORE UPDATE OF skin_index"
+            + skinWhere + "BEGIN SELECT RAISE(IGNORE); END";
+        case "skin-rewrite" -> "CREATE TRIGGER fixture_appearance_fault AFTER UPDATE OF skin_index"
+            + skinWhere + "BEGIN UPDATE character_protocol_customizing_state SET skin_index=99 "
+            + "WHERE character_id=NEW.character_id; END";
+        case "part-ignore" -> "CREATE TRIGGER fixture_appearance_fault BEFORE UPDATE OF mesh_index"
+            + partWhere + "BEGIN SELECT RAISE(IGNORE); END";
+        case "part-rewrite" -> "CREATE TRIGGER fixture_appearance_fault AFTER UPDATE OF mesh_index"
+            + partWhere + "BEGIN UPDATE character_protocol_customizing SET mesh_index=99 WHERE "
+            + "character_id=NEW.character_id AND part_type=NEW.part_type; END";
+        default -> throw new IllegalArgumentException(kind);
+      };
+    }
+
+    private long skin() throws Exception {
+      return scalar(db, "SELECT skin_index FROM character_protocol_customizing_state WHERE character_id=" + id);
+    }
+
+    private String snapshot() throws Exception {
+      var rows = new ArrayList<String>();
+      try (var connection = db.open();
+          var query = connection.prepareStatement("""
+              SELECT part_type,mesh_index,color1_index,color2_index,source
+              FROM character_protocol_customizing WHERE character_id=? ORDER BY part_type
+              """)) {
+        query.setLong(1, id);
+        try (var result = query.executeQuery()) {
+          while (result.next()) {
+            rows.add(String.join("|", result.getString(1), result.getString(2),
+                result.getString(3), result.getString(4), result.getString(5)));
+          }
+        }
+      }
+      return rows + "/skin/" + skin();
+    }
+  }
+
+  private static Map<String, Object> part(String name, int mesh) {
+    return Map.of("PartType", name, "SelectedMeshInfoIndex", mesh,
+        "SelectedPart1ColorIndex", 0, "SelectedPart2ColorIndex", 1);
   }
 
   private static void attendanceWrites(Path output, Path resource, boolean existing) throws Exception {

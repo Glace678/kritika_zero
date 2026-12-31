@@ -186,21 +186,27 @@ public final class SalvageRecoveryVault {
       scan.setLong(1, owner);
       scan.setString(2, key);
       try (var rows = scan.executeQuery()) {
-        while (left > 0 && rows.next()) {
-          long id = rows.getLong(1);
-          int amount = rows.getInt(2);
-          if (amount <= 0) {
-            throw new IllegalArgumentException("Invalid material stack");
-          }
-          known.put(id, StockIdentity.owned(connection, owner, id));
-          left -= Math.min(left, amount);
-        }
+        left = collectBoundMaterials(connection, owner, rows, left, known);
       }
     }
     if (left != 0) {
       throw new IllegalArgumentException("Missing granted materials to return");
     }
     return known;
+  }
+
+  private static int collectBoundMaterials(Connection connection, long owner,
+      java.sql.ResultSet rows, int left, Map<Long, Long> known) throws SQLException {
+    while (left > 0 && rows.next()) {
+      long id = rows.getLong(1);
+      int amount = rows.getInt(2);
+      if (amount <= 0) {
+        throw new IllegalArgumentException("Invalid material stack");
+      }
+      known.put(id, StockIdentity.owned(connection, owner, id));
+      left -= Math.min(left, amount);
+    }
+    return left;
   }
 
   private static void verifyMaterial(Connection connection, String key) throws SQLException {

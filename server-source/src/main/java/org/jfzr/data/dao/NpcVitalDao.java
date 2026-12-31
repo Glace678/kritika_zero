@@ -15,20 +15,20 @@ import org.jfzr.data.Database;
 
 public final class NpcVitalDao {
   private final Database db;
+  static final String MAXIMUM_SQL = """
+        SELECT n.RaceId,n.ClassType,n.Rank,n.Ignorable,n.DeltaLevel,n.Level,
+               d.hit_counter,d.absolute_hp,d.hp_rate,d.little_hp
+          FROM Npc n LEFT JOIN npc_vital_default d ON d.npc_id=n.Id WHERE n.Id=?
+         ORDER BY CASE WHEN COALESCE(n._parent_type,'')='' THEN 0 ELSE 1 END,n.row_id LIMIT 1
+        """;
 
   public NpcVitalDao(Database inputDb) {
     this.db = inputDb;
   }
 
   public OptionalLong maximum(String npc, String stage) {
-    String sql = """
-        SELECT n.RaceId,n.ClassType,n.Rank,n.Ignorable,n.DeltaLevel,n.Level,
-               d.hit_counter,d.absolute_hp,d.hp_rate,d.little_hp
-          FROM Npc n LEFT JOIN npc_vital_default d ON d.npc_id=n.Id WHERE n.Id=?
-         ORDER BY CASE WHEN COALESCE(n._parent_type,'')='' THEN 0 ELSE 1 END,n.row_id LIMIT 1
-        """;
     try (Connection connection = db.open();
-        PreparedStatement query = connection.prepareStatement(sql)) {
+        PreparedStatement query = connection.prepareStatement(MAXIMUM_SQL)) {
       query.setString(1, npc);
       try (ResultSet rows = query.executeQuery()) {
         if (!rows.next()) {

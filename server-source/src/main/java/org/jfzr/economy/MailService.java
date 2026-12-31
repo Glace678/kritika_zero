@@ -35,6 +35,9 @@ import static org.jfzr.economy.MailRows.message;
 import static org.jfzr.economy.MailRows.readMetaCurrencies;
 import static org.jfzr.economy.MailRows.readQuartz;
 import static org.jfzr.economy.MailRows.receipt;
+import static org.jfzr.economy.MailRows.recordDelivery;
+import static org.jfzr.economy.MailRows.markMetadataClaimed;
+import static org.jfzr.economy.MailRows.isDeleted;
 import static org.jfzr.economy.MailRows.require;
 import static org.jfzr.economy.MailRows.requireKnownItem;
 import static org.jfzr.economy.MailRows.resolveTabId;
@@ -196,7 +199,11 @@ public final class MailService {
               != 1) {
             throw new IllegalArgumentException("No such mail");
           }
-          return get(inputConnection, owner, id);
+          Message saved = get(inputConnection, owner, id);
+          if (!saved.read()) {
+            throw new SQLException("Mail read state was not stored");
+          }
+          return saved;
         });
   }
 
@@ -232,6 +239,10 @@ public final class MailService {
         != 1) {
       throw new IllegalArgumentException("Mail is no longer claimable");
     }
+    Message saved = get(conn, owner, id);
+    if (!saved.claimed() || !saved.read()) {
+      throw new SQLException("Mail claim state was not stored");
+    }
     long[] meta = readMetaCurrencies(conn, id);
     List<EscrowedItemSpec> heldItems = loadHeldAttachments(conn, id);
     var escrow = OrdinaryMailJournal.bookedEscrow(conn, owner, mail, meta[0], heldItems);
@@ -246,8 +257,7 @@ public final class MailService {
         ? grantLegacyItem(conn, owner, mail)
         : restoreEscrowedItems(conn, owner, id, heldItems);
     recordClaimJournals(conn, owner, mail, before, goldAfter, diaAfter, heldCount, milestone, escrow, grants);
-    EconomyTransaction.change(
-        conn, "UPDATE mail_currency_meta SET claimed_at=unixepoch() WHERE mail_id=?", id);
+    markMetadataClaimed(conn, id);
     return new ClaimDetail(goldAfter, diaAfter, quartzAfter, List.copyOf(grants));
   }
 
@@ -329,10 +339,7 @@ public final class MailService {
           }
           long id = insertMail(
               connection, owner, title, content, gold, Objects.requireNonNullElse(item, ""), count);
-          EconomyTransaction.change(
-              connection,
-              "INSERT INTO p4_mail_delivery(owner,source_key,mail_id) VALUES(?,?,?)",
-              owner, sourceKey, id);
+          recordDelivery(connection, owner, sourceKey, id);
           return id;
         });
   }
@@ -342,14 +349,16 @@ public final class MailService {
       int gold, long dia, long quartz, String senderName, String mailKind, EscrowedItemSpec item)
       throws SQLException {
     ensureSchema(connection);
-    Long existing = receipt(connection, owner, sourceKey);
-    if (existing != null) {
-      return existing;
-    }
     String safeSender = senderName == null || senderName.isBlank() ? DEFAULT_SENDER : senderName;
     String safeKind = mailKind == null || mailKind.isBlank() ? "SYSTEM" : mailKind;
     String itemId = item == null ? "" : item.itemId();
     int count = item == null ? 0 : item.stackCount();
+    Long existing = receipt(connection, owner, sourceKey);
+    if (existing != null) {
+      MailRows.requireEscrowDelivery(connection, owner, existing, title, content,
+          gold, dia, quartz, safeSender, safeKind, item);
+      return existing;
+    }
     boolean escrowRefund = "AUCTION".equals(safeKind) || "CASH_EXCHANGE".equals(safeKind)
         || "TRADE".equals(safeKind);
     long mailId = escrowRefund
@@ -359,10 +368,7 @@ public final class MailService {
     if (item != null) {
       insertAttachment(connection, mailId, item);
     }
-    EconomyTransaction.change(
-        connection,
-        "INSERT INTO p4_mail_delivery(owner,source_key,mail_id) VALUES(?,?,?)",
-        owner, sourceKey, mailId);
+    recordDelivery(connection, owner, sourceKey, mailId);
     return mailId;
   }
 
@@ -399,6 +405,9 @@ public final class MailService {
               != 1) {
             throw new IllegalArgumentException(
                 "Read the mail and collect its contents before deleting it");
+          }
+          if (!isDeleted(conn, owner, id)) {
+            throw new SQLException("Mail deletion was not stored");
           }
           return null;
         });

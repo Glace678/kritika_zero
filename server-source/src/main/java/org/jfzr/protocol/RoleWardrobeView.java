@@ -7,6 +7,7 @@ package org.jfzr.protocol;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import org.jfzr.protocol.RoleListBuilder.Wardrobe;
 
 final class RoleWardrobeView {
@@ -85,45 +86,51 @@ final class RoleWardrobeView {
 
     var vals = new java.util.HashMap<>(RolePartialNativeCodec.decode(op, original).values());
     if (op == 48117) {
-      var groups = (List<java.util.Map<String, Object>>) vals.get("EquipItems");
-      var palettes =
-          org.jfzr.feature.AvatarDyes.palettes(
-              ctx.database(),
-              currentWardrobe.items().stream()
-                  .map(org.jfzr.feature.Phase3Gear.Worn::instance)
-                  .toList());
-      for (var currentWorn : currentWardrobe.items()) {
-        var entries =
-            (List<java.util.Map<String, Object>>) groups.get(currentWorn.tab()).get("Value");
-        var definition =
-            InventoryItemBusiness.inventory(
-                new org.jfzr.feature.FeatureDb.InvRow(
-                    currentWorn.instance(),
-                    -1,
-                    currentWorn.tab() == 3 ? 6 : 4,
-                    currentWorn.row(),
-                    currentWorn.id(),
-                    1,
-                    true,
-                    null),
-                1);
-        definition.put(
-            "Serial",
-            currentWorn
-                .serial()); // preserve exact instance serial (lo/hi), not its inventory row id
-        definition.put(
-            "DyePartColors",
-            palettes.getOrDefault(currentWorn.instance(), java.util.Map.of()).entrySet().stream()
-                .map(entry -> java.util.Map.of("Key", entry.getKey(), "Value", entry.getValue()))
-                .toList());
-        entries.set(currentWorn.slot(), java.util.Map.of("Item", definition));
-      }
+      applyEquippedItems(ctx, currentWardrobe, vals);
     } else {
       vals.put(
           "VisibleAvatar",
           org.jfzr.feature.WearPreferences.avatar(ctx.database(), currentWardrobe.character()));
     }
     return RolePartialNativeCodec.encode(op, vals);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void applyEquippedItems(org.jfzr.game.GameContext ctx, Wardrobe currentWardrobe,
+      Map<String, Object> vals) {
+    var groups = (List<java.util.Map<String, Object>>) vals.get("EquipItems");
+    var palettes =
+        org.jfzr.feature.AvatarDyes.palettes(
+            ctx.database(),
+            currentWardrobe.items().stream()
+                .map(org.jfzr.feature.Phase3Gear.Worn::instance)
+                .toList());
+    for (var currentWorn : currentWardrobe.items()) {
+      var entries =
+          (List<java.util.Map<String, Object>>) groups.get(currentWorn.tab()).get("Value");
+      var definition =
+          InventoryItemBusiness.inventory(
+              new org.jfzr.feature.FeatureDb.InvRow(
+                  currentWorn.instance(),
+                  -1,
+                  currentWorn.tab() == 3 ? 6 : 4,
+                  currentWorn.row(),
+                  currentWorn.id(),
+                  1,
+                  true,
+                  null),
+              1);
+      definition.put(
+          "Serial",
+          currentWorn
+              .serial()); // preserve exact instance serial (lo/hi), not its inventory row id
+      definition.put(
+          "DyePartColors",
+          palettes.getOrDefault(currentWorn.instance(), java.util.Map.of()).entrySet().stream()
+              .map(entry -> java.util.Map.of("Key", entry.getKey(), "Value", entry.getValue()))
+              .toList());
+      entries.set(currentWorn.slot(), java.util.Map.of("Item", definition));
+    }
   }
 
   @SuppressWarnings("unchecked")

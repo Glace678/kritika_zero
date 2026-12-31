@@ -27,13 +27,13 @@ public final class PromotionOptionalActionRegression {
         </value></item></DefaultQuickSlot>
       </item></allm>
       """;
-  private static final String RULE = """
+  static final String RULE = """
       <item><AcceptNpc value="FixtureTrainer"/><CompleteNpc value="FixtureTrainer"/>
         <StageIds><item value="FixtureTrial"/><item value="FixtureOrdinary"/></StageIds>
         <CompleteReward><ChangeClass value="FixtureAdvanced"/></CompleteReward>
       </item>
       """;
-  private static final String ACTION = """
+  static final String ACTION = """
       <allm><Actions type="array"><item><States type="array">
         <item type="Apple::Sdb::ActionInfo::State"><Id type="wstring" value="SummonFixedNpc"/>
           <Params type="associative_array"><item type="pair">
@@ -41,16 +41,16 @@ public final class PromotionOptionalActionRegression {
           </item></Params>
         </item></States></item></Actions></allm>
       """;
-  private static final String MARKER = "SELECT count(*) FROM gameplay_import_state "
+  static final String MARKER = "SELECT count(*) FROM gameplay_import_state "
       + "WHERE source='promotion-local-npc-v1'";
 
-  private record Fixture(Path database, Path resource, Path questActions) {
+  record Fixture(Path database, Path resource, Path questActions) {
     Database open() {
       return new Database(database.toString());
     }
   }
 
-  private static Fixture fixture(Path parent, String name) throws Exception {
+  static Fixture fixture(Path parent, String name) throws Exception {
     Path folder = Files.createDirectory(parent.resolve(name));
     Path resources = Files.createDirectory(folder.resolve("Resource"));
     Path source = resources.resolve("Common/Database");
@@ -97,20 +97,20 @@ public final class PromotionOptionalActionRegression {
     }
   }
 
-  private static void check(boolean ok, String label) {
+  static void check(boolean ok, String label) {
     if (!ok) {
       throw new AssertionError(label);
     }
   }
 
-  private static int count(Statement sql, String query) throws Exception {
+  static int count(Statement sql, String query) throws Exception {
     try (var rows = sql.executeQuery(query)) {
       check(rows.next(), "missing count");
       return rows.getInt(1);
     }
   }
 
-  private static void migrate(Fixture fixture, boolean ready) throws Exception {
+  static void migrate(Fixture fixture, boolean ready) throws Exception {
     try (var db = fixture.open()) {
       PromotionMigration.apply(db, fixture.resource().toString());
       var rules = new CharacterPromotionDao(db);
@@ -147,7 +147,7 @@ public final class PromotionOptionalActionRegression {
     }
   }
 
-  private static Path putAction(Fixture fixture, String document) throws Exception {
+  static Path putAction(Fixture fixture, String document) throws Exception {
     Files.createDirectories(fixture.questActions());
     return Files.writeString(fixture.questActions().resolve("FixtureMentorActions.xml"), document);
   }
@@ -197,7 +197,7 @@ public final class PromotionOptionalActionRegression {
     migrate(fixture, true);
   }
 
-  private static void abilitySchema(Statement sql) throws Exception {
+  static void abilitySchema(Statement sql) throws Exception {
     String tables = """
         CREATE TABLE game_character(id INTEGER PRIMARY KEY,level INT,class_id INT,updated_at TEXT);
         CREATE TABLE character_progression(character_id INTEGER PRIMARY KEY,exp INT DEFAULT 0,skill_points INT,updated_at TEXT);
@@ -290,7 +290,7 @@ public final class PromotionOptionalActionRegression {
     return original;
   }
 
-  private static void promotionSchema(Statement sql) throws Exception {
+  static void promotionSchema(Statement sql) throws Exception {
     String setup = """
         ALTER TABLE Skill ADD COLUMN SkillDetailInfo_AutoLearnSkillLevel INT;
         ALTER TABLE Skill ADD COLUMN SkillType TEXT;
@@ -311,7 +311,7 @@ public final class PromotionOptionalActionRegression {
     }
   }
 
-  private static void promotionRule(java.sql.Connection connection, String id, List<String> classes)
+  static void promotionRule(java.sql.Connection connection, String id, List<String> classes)
       throws Exception {
     var xml = new StringBuilder("<item><AcceptCondition><Classes>");
     for (String name : classes) {
@@ -414,8 +414,16 @@ public final class PromotionOptionalActionRegression {
 
   public static void main(String[] args) throws Exception {
     Path root = Files.createTempDirectory(Path.of(args[0]).toRealPath(), "promotion-action-test-");
+    if (args.length == 3 && "--grant-receipt".equals(args[1])) {
+      PromotionGrantReceiptCases.run(root, args[2]);
+      return;
+    }
     if (args.length == 2 && "--ability-edits".equals(args[1])) {
       ordinaryAbilities(root);
+      return;
+    }
+    if (args.length == 3 && "--mentor-receipt".equals(args[1])) {
+      PromotionMentorReceiptCases.run(fixture(root, "mentor-receipt"), args[2]);
       return;
     }
     if (args.length == 3 && "--import-receipt".equals(args[1])) {
