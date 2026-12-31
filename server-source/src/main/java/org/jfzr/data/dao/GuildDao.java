@@ -113,7 +113,8 @@ public final class GuildDao {
       return false;
     }
     String sql = "SELECT 1 FROM guild_member m JOIN game_character ch ON ch.id=m.character_id"
-        + " WHERE m.guild_id=? AND m.character_id=?";
+        + " WHERE m.guild_id=? AND m.character_id=? AND m.grade='MASTER' AND "
+        + alivePredicate(connection, "ch");
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setLong(1, guildId);
       query.setLong(2, masterId);
@@ -137,6 +138,12 @@ public final class GuildDao {
 
   static void promoteSuccessor(
       Connection connection, long guildId, long successorId, long oldMasterId) throws SQLException {
+    try (PreparedStatement demoteOldMasters = connection.prepareStatement(
+        "UPDATE guild_member SET grade='NORMAL' WHERE guild_id=? AND grade='MASTER' AND character_id<>?")) {
+      demoteOldMasters.setLong(1, guildId);
+      demoteOldMasters.setLong(2, successorId);
+      demoteOldMasters.executeUpdate();
+    }
     try (PreparedStatement memberUpdate = connection.prepareStatement(
         "UPDATE guild_member SET grade='MASTER' WHERE guild_id=? AND character_id=?")) {
       memberUpdate.setLong(1, guildId);
@@ -153,14 +160,15 @@ public final class GuildDao {
         throw new SQLException("Failed to update guild master");
       }
     }
-    if (oldMasterId > 0L) {
+    if (oldMasterId > 0L && oldMasterId != successorId) {
       GuildInvitations.revokeByInviter(connection, guildId, oldMasterId);
     }
   }
 
   static boolean hasAnyMember(Connection connection, long guildId) throws SQLException {
-    try (PreparedStatement query = connection.prepareStatement(
-        "SELECT 1 FROM guild_member WHERE guild_id=? LIMIT 1")) {
+    String sql = "SELECT 1 FROM guild_member m JOIN game_character ch ON ch.id=m.character_id"
+        + " WHERE m.guild_id=? AND " + alivePredicate(connection, "ch") + " LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setLong(1, guildId);
       try (ResultSet rows = query.executeQuery()) {
         return rows.next();
