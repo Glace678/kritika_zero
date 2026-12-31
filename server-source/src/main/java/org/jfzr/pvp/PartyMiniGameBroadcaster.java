@@ -183,6 +183,20 @@ public final class PartyMiniGameBroadcaster {
     return P12BinaryWireCodec.encodeS2c(S2C_KICK, Map.of());
   }
 
+  public static Packet encodeAction(
+      int actorSerial, int totalTurnCount, int diceNumber, int newPosition,
+      int timeOverCount, int nextActorSerial) {
+    Map<String, Object> fields = new LinkedHashMap<>();
+    fields.put("Result", 0);
+    fields.put("ActorSerial", actorSerial);
+    fields.put("TotalTurnCount", Math.max(0L, (long) totalTurnCount));
+    fields.put("DiceNumber", Math.max(0L, (long) diceNumber));
+    fields.put("NewPosition", Math.max(0L, (long) newPosition));
+    fields.put("TimeOverCount", Math.max(0L, (long) timeOverCount));
+    fields.put("NextActorSerial", nextActorSerial);
+    return P12BinaryWireCodec.encodeS2c(S2C_ACTION, fields);
+  }
+
   public static Packet encodeTileReward(
       int actorSerial, String itemId, long count, long tilePosition) {
     Map<String, Object> fields = new LinkedHashMap<>();
