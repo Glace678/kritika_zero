@@ -455,7 +455,151 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
       check(calc.calculate("WARRIOR", 70, dirty) == 0.0F, "NaN/Inf/negative stats must not produce NaN");
     }
     testCombatPowerFallbackKeySetAndCritCurve(tempDir);
+    testCombatPowerInvalidSettingsValidation(tempDir);
     System.out.println("PASS combat power: native parity, missing tables, new class, level clamp, no-overflow");
+  }
+
+  private static void assertInvalidCombatPowerSetting(
+      Path tempDir,
+      String caseName,
+      List<String> mutationSqls,
+      String expectedReasonToken,
+      Map<String, Double> normalStats)
+      throws Exception {
+    Path dbPath = tempDir.resolve("cp-invalid-" + caseName + ".db");
+    try (Database db = openSoloDb(dbPath)) {
+      exec(db, "CREATE TABLE stage_combat_power_setting(key TEXT PRIMARY KEY, value REAL NOT NULL)");
+      exec(
+          db,
+          "INSERT INTO stage_combat_power_setting VALUES"
+              + "('percent',100.0),('primary_step',20.0),('primary_linear',0.0005),"
+              + "('primary_step_bonus',0.03),('attack_factor',1.0),"
+              + "('critical_BaseProbability',1.0),('critical_DeltaPerValueDiff',1.0),"
+              + "('critical_Min',0.0),('critical_Max',6.0)");
+      exec(db, "CREATE TABLE ClassInfo(row_id INT, Id TEXT, BaseStatusId TEXT)");
+      exec(db, "INSERT INTO ClassInfo VALUES(1, 'WARRIOR', 'Strength')");
+      exec(
+          db,
+          "CREATE TABLE stage_combat_power_critical_requirement(level INTEGER PRIMARY KEY, required_rating REAL NOT NULL)");
+      exec(db, "INSERT INTO stage_combat_power_critical_requirement VALUES(70, 2200.0)");
+      for (String sql : mutationSqls) {
+        exec(db, sql);
+      }
+
+      var calc = new StageCombatPowerCalculator(db);
+      var bd = calc.calculateBreakdown("WARRIOR", 70, normalStats);
+      check(bd.usedFallback(), caseName + ": calculateBreakdown must report usedFallback=true");
+      check(
+          Math.abs(bd.totalCombatPower() - 31860.0F) < 0.01F,
+          caseName + ": fallback combat power expected 31860.0, got " + bd.totalCombatPower());
+      boolean threw = false;
+      try {
+        calc.calculateAuthoritative("WARRIOR", 70, normalStats);
+      } catch (IllegalStateException expected) {
+        String msg = expected.getMessage();
+        check(
+            msg != null && msg.contains(expectedReasonToken),
+            caseName + ": expected IllegalStateException containing '" + expectedReasonToken + "', got: " + msg);
+        threw = true;
+      }
+      check(threw, caseName + ": calculateAuthoritative must throw IllegalStateException");
+    }
+  }
+
+  private static void testCombatPowerInvalidSettingsValidation(Path tempDir) throws Exception {
+    Map<String, Double> normalStats =
+        Map.of(
+            "AttackPower", 10000.0,
+            "Strength", 100.0,
+            "AttackSpeed", 1.2,
+            "CriticalRating", 2200.0,
+            "CriticalBonusRate", 0.1,
+            "CriticalDamageRate", 1.5,
+            "CriticalDamageRatePlusToMonster", 0.2,
+            "DamagePlusRate", 0.25);
+
+    assertInvalidCombatPowerSetting(
+        tempDir,
+        "percent-zero",
+        List.of("UPDATE stage_combat_power_setting SET value=0.0 WHERE key='percent'"),
+        "invalid_setting:percent",
+        normalStats);
+    assertInvalidCombatPowerSetting(
+        tempDir,
+        "percent-neg",
+        List.of("UPDATE stage_combat_power_setting SET value=-100.0 WHERE key='percent'"),
+        "invalid_setting:percent",
+        normalStats);
+    assertInvalidCombatPowerSetting(
+        tempDir,
+        "primary-step-zero",
+        List.of("UPDATE stage_combat_power_setting SET value=0.0 WHERE key='primary_step'"),
+        "invalid_setting:primary_step",
+        normalStats);
+    assertInvalidCombatPowerSetting(
+        tempDir,
+        "primary-step-neg",
+        List.of("UPDATE stage_combat_power_setting SET value=-20.0 WHERE key='primary_step'"),
+        "invalid_setting:primary_step",
+        normalStats);
+    assertInvalidCombatPowerSetting(
+        tempDir,
+        "attack-factor-zero",
+        List.of("UPDATE stage_combat_power_setting SET value=0.0 WHERE key='attack_factor'"),
+        "invalid_setting:attack_factor",
+        normalStats);
+    assertInvalidCombatPowerSetting(
+        tempDir,
+        "attack-factor-neg",
+        List.of("UPDATE stage_combat_power_setting SET value=-1.0 WHERE key='attack_factor'"),
+        "invalid_setting:attack_factor",
+        normalStats);
+    assertInvalidCombatPowerSetting(
+        tempDir,
+        "text-corrupted",
+        List.of("UPDATE stage_combat_power_setting SET value='corrupted_text' WHERE key='percent'"),
+        "invalid_setting:percent",
+        normalStats);
+    assertInvalidCombatPowerSetting(
+        tempDir,
+        "crit-range-inverted",
+        List.of(
+            "UPDATE stage_combat_power_setting SET value=5.0 WHERE key='critical_Min'",
+            "UPDATE stage_combat_power_setting SET value=1.0 WHERE key='critical_Max'"),
+        "invalid_setting_range:critical_Min>critical_Max",
+        normalStats);
+
+    // Valid native table with an unrelated extension key containing corrupted text & numeric text
+    // must keep 31860.0F authoritative parity without triggering fallback.
+    Path validExtraDbPath = tempDir.resolve("cp-valid-extra-text.db");
+    try (Database db = openSoloDb(validExtraDbPath)) {
+      exec(db, "CREATE TABLE stage_combat_power_setting(key TEXT PRIMARY KEY, value REAL NOT NULL)");
+      exec(
+          db,
+          "INSERT INTO stage_combat_power_setting VALUES"
+              + "('percent','100.0'),('primary_step',20.0),('primary_linear',0.0005),"
+              + "('primary_step_bonus',0.03),('attack_factor',1.0),"
+              + "('critical_BaseProbability',1.0),('critical_DeltaPerValueDiff',1.0),"
+              + "('critical_Min',0.0),('critical_Max',6.0),"
+              + "('extra_non_required','corrupted_text')");
+      exec(db, "CREATE TABLE ClassInfo(row_id INT, Id TEXT, BaseStatusId TEXT)");
+      exec(db, "INSERT INTO ClassInfo VALUES(1, 'WARRIOR', 'Strength')");
+      exec(
+          db,
+          "CREATE TABLE stage_combat_power_critical_requirement(level INTEGER PRIMARY KEY, required_rating REAL NOT NULL)");
+      exec(db, "INSERT INTO stage_combat_power_critical_requirement VALUES(70, 2200.0)");
+
+      var calc = new StageCombatPowerCalculator(db);
+      var bd = calc.calculateBreakdown("WARRIOR", 70, normalStats);
+      check(!bd.usedFallback(), "valid required settings with corrupted extra key must not fall back");
+      check(
+          Math.abs(bd.totalCombatPower() - 31860.0F) < 0.01F,
+          "valid native parity expected 31860.0, got " + bd.totalCombatPower());
+      float authoritative = calc.calculateAuthoritative("WARRIOR", 70, normalStats);
+      check(
+          Math.abs(authoritative - 31860.0F) < 0.01F,
+          "authoritative valid native parity expected 31860.0, got " + authoritative);
+    }
   }
 
   private static void testCombatPowerFallbackKeySetAndCritCurve(Path tempDir) throws Exception {
