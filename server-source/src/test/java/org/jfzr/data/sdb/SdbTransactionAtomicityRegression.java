@@ -30,6 +30,7 @@ public final class SdbTransactionAtomicityRegression {
     verifySdbImporterRollbackCleansMemoryCache(workspace);
     verifyRelationBuilderRollbackAndRecovery(workspace.resolve("relation-builder.db"));
     verifyIndexIdsRollbackAndPointerDecoupling(workspace.resolve("index-ids-rollback.db"));
+    verifyPipedLocalizationRefreshOnDictUpdate(workspace, resourceRoot);
 
     System.out.println("PASS SdbTransactionAtomicityRegression");
   }
@@ -408,6 +409,74 @@ public final class SdbTransactionAtomicityRegression {
       stmt.execute("CREATE TABLE ExchangeItem (row_id INTEGER PRIMARY KEY, ItemId TEXT)");
       stmt.execute("INSERT INTO ExchangeItem VALUES (1, 'ITEM_OK')");
     }
+  }
+
+  private static void verifyPipedLocalizationRefreshOnDictUpdate(
+      Path workspace, Path baselineResourceRoot) throws Exception {
+    Path dictRoot = Files.createDirectories(workspace.resolve("piped-refresh-locale"));
+    Path dictFile =
+        Files.createDirectories(dictRoot.resolve("Common/Database"))
+            .resolve("FontConfig_zh-Hans.txt");
+    Files.writeString(
+        dictFile,
+        "tr \"KEY_SINGLE\" = \"单列旧译\"\n"
+            + "tr \"KEY_A\" = \"甲旧\"\n"
+            + "tr \"KEY_B\" = \"乙旧\"\n"
+            + "tr \"KEY_A|KEY_EXACT\" = \"整串直译旧\"\n"
+            + "tr \"KEY_EXACT\" = \"拆分误译旧\"\n");
+    try (var db = new Database(workspace.resolve("piped-refresh.db").toString())) {
+      seedPipedRefreshTable(db);
+      Locale.reloadLocale(dictRoot.toString(), "zh-Hans");
+      new LocalizeImporter(db).localizeAll();
+      assertPipedRefreshValues(db, "单列旧译", "甲旧|乙旧", "整串直译旧");
+
+      Files.writeString(
+          dictFile,
+          "tr \"KEY_SINGLE\" = \"单列新译\"\n"
+              + "tr \"KEY_A\" = \"甲新\"\n"
+              + "tr \"KEY_B\" = \"乙新\"\n"
+              + "tr \"KEY_A|KEY_EXACT\" = \"整串直译新\"\n"
+              + "tr \"KEY_EXACT\" = \"拆分误译新\"\n");
+      Locale.reloadLocale(dictRoot.toString(), "zh-Hans");
+      new LocalizeImporter(db).localizeAll();
+      assertPipedRefreshValues(db, "单列新译", "甲新|乙新", "整串直译新");
+      requireZeroLeases(db, "piped localization rerun refresh");
+    } finally {
+      Locale.load(baselineResourceRoot.toString());
+    }
+  }
+
+  private static void seedPipedRefreshTable(Database db) throws SQLException {
+    try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE piped_probe (row_id INTEGER PRIMARY KEY, Name TEXT, Desc TEXT)");
+      stmt.execute("INSERT INTO piped_probe VALUES (1, 'KEY_SINGLE', 'KEY_A|KEY_B')");
+      stmt.execute("INSERT INTO piped_probe VALUES (2, 'KEY_SINGLE', 'KEY_A|KEY_B')");
+      stmt.execute("INSERT INTO piped_probe VALUES (3, 'KEY_SINGLE', 'KEY_A|KEY_EXACT')");
+    }
+  }
+
+  private static void assertPipedRefreshValues(
+      Database db, String expectedName, String expectedPiped, String expectedDirect)
+      throws SQLException {
+    require(
+        scalar(db, "SELECT COUNT(*) FROM piped_probe WHERE Name_cn = '" + expectedName + "'") == 3,
+        "普通列未刷新为预期译文: " + expectedName);
+    require(
+        scalar(
+                db,
+                "SELECT COUNT(*) FROM piped_probe WHERE row_id IN (1, 2) AND Desc_cn = '"
+                    + expectedPiped
+                    + "'")
+            == 2,
+        "管道多值列未同步刷新为预期译文: " + expectedPiped);
+    require(
+        scalar(
+                db,
+                "SELECT COUNT(*) FROM piped_probe WHERE row_id = 3 AND Desc_cn = '"
+                    + expectedDirect
+                    + "'")
+            == 1,
+        "整串精确命中管道列被误覆盖，预期: " + expectedDirect);
   }
 
   private static void requireBuildStrictThrows(Database db) {
