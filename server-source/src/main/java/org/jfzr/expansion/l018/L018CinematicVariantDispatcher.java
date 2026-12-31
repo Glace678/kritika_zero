@@ -23,6 +23,7 @@ import org.jfzr.data.dao.QuestRulesDao;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.expansion.l018.L018ResolvedCue.ResolvedLine;
 import org.jfzr.game.GameContext;
+import org.jfzr.session.Session;
 import org.jfzr.world.quest.QuestCinematics;
 import org.jfzr.world.quest.QuestCinematics.Difference;
 import org.jfzr.world.quest.QuestCinematics.Line;
@@ -37,6 +38,9 @@ import org.slf4j.LoggerFactory;
 
 public final class L018CinematicVariantDispatcher {
   private static final Logger log = LoggerFactory.getLogger(L018CinematicVariantDispatcher.class);
+  public static final int MAX_SECTOR_MOVIE_PATH_LENGTH = 65534;
+  private static final String DEFAULT_BUBBLE = "NORMAL";
+  private static final String DEFAULT_ANIMATION = "DEFAULT";
   private static final AtomicReference<L018CinematicVariantDispatcher> SHARED =
       new AtomicReference<>();
 
@@ -112,13 +116,29 @@ public final class L018CinematicVariantDispatcher {
   }
 
   public static String moviePathForSectorClear(
+      GameContext gameContext, Session clientSession, boolean freshClear) {
+    L018CinematicVariantDispatcher dispatcher = SHARED.get();
+    if (!freshClear || gameContext == null || clientSession == null || dispatcher == null) {
+      return "";
+    }
+    return dispatcher.moviePathForSectorClear(
+        gameContext.database(),
+        clientSession.characterId(),
+        clientSession.currentStage(),
+        clientSession.combatSector(),
+        clientSession.dungeonDifficulty(),
+        freshClear,
+        clientSession.villageEntry());
+  }
+
+  public static String moviePathForSectorClear(
       GameContext gameContext, long characterId, String stageId, String sectorId, int difficulty) {
     L018CinematicVariantDispatcher dispatcher = SHARED.get();
     if (gameContext == null || dispatcher == null) {
       return "";
     }
     return dispatcher.moviePathForSectorClear(
-        gameContext.database(), characterId, stageId, sectorId, difficulty);
+        gameContext.database(), characterId, stageId, sectorId, difficulty, true, false);
   }
 
   public Difference audit() {
@@ -168,28 +188,51 @@ public final class L018CinematicVariantDispatcher {
     if (database == null) {
       return "";
     }
-    return moviePathForSectorClear(database, characterId, stageId, sectorId, difficulty);
+    return moviePathForSectorClear(database, characterId, stageId, sectorId, difficulty, true, false);
   }
 
   public String moviePathForSectorClear(
       Database targetDb, long characterId, String stageId, String sectorId, int difficulty) {
-    if (targetDb == null || characterId <= 0L || isBlank(stageId) || isBlank(sectorId)) {
+    return moviePathForSectorClear(targetDb, characterId, stageId, sectorId, difficulty, true, false);
+  }
+
+  public String moviePathForSectorClear(
+      Database targetDb,
+      long characterId,
+      String stageId,
+      String sectorId,
+      int difficulty,
+      boolean freshClear,
+      boolean villageEntry) {
+    if (!freshClear
+        || villageEntry
+        || targetDb == null
+        || characterId <= 0L
+        || isBlank(stageId)
+        || isBlank(sectorId)) {
       return "";
     }
-    String difficultyName = new StageLicenseDao(targetDb).difficulty(difficulty);
-    if (isBlank(difficultyName)) {
-      return "";
-    }
-    QuestRulesDao rulesDao = new QuestRulesDao(targetDb);
-    QuestDao.Snapshot snapshot = new QuestDao(targetDb).snapshot(characterId);
-    for (QuestDao.Active active : snapshot.active()) {
-      String moviePath =
-          activeSectorClearMovie(rulesDao, active, stageId, sectorId, difficultyName);
-      if (!moviePath.isEmpty()) {
-        return moviePath;
+    try {
+      String difficultyName = new StageLicenseDao(targetDb).difficulty(difficulty);
+      if (isBlank(difficultyName)) {
+        return "";
       }
+      QuestRulesDao rulesDao = new QuestRulesDao(targetDb);
+      QuestDao.Snapshot snapshot = new QuestDao(targetDb).snapshot(characterId);
+      for (QuestDao.Active active : snapshot.active()) {
+        String moviePath =
+            activeSectorClearMovie(rulesDao, active, stageId, sectorId, difficultyName);
+        if (!moviePath.isEmpty()) {
+          return moviePath;
+        }
+      }
+      return "";
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[L018] Failed to resolve sector clear movie path character={} stage={} sector={}",
+          characterId, stageId, sectorId, failure);
+      return "";
     }
-    return "";
   }
 
   private String activeSectorClearMovie(
@@ -207,11 +250,14 @@ public final class L018CinematicVariantDispatcher {
     }
     Event event =
         new Event(active.questId(), When.CLEAR_SECTOR, stageId, sectorId, difficultyName, "");
-    Optional<L018ResolvedCue> cue = resolve(rule, event, "", "");
-    if (cue.isPresent()) {
-      return cue.get().moviePath();
+    String scriptId = findScriptId(rule, event);
+    if (!isBlank(scriptId)) {
+      Optional<L018ResolvedCue> cue = resolve(rule, event, "", "");
+      return cue.map(resolved -> sanitizeMoviePath(resolved.moviePath())).orElse("");
     }
-    return "";
+    String pureMovie =
+        sectorItemMoviePath(rule.root().child("CinematicDialogInfo").child("OnClearSector"), event);
+    return sanitizeMoviePath(pureMovie);
   }
 
   private L018ResolvedCue buildCue(
@@ -237,10 +283,16 @@ public final class L018CinematicVariantDispatcher {
       }
     }
     String matchedClass = selectMatchedClass(classCode, baseClassCode, exactHits, baseHits);
-    boolean fallbackUsed = exactHits == 0 || baseHits > 0 || defaultVariantFallbacks > 0;
+    boolean fallbackUsed = baseHits > 0 || defaultVariantFallbacks > 0;
     String moviePath = resolveMoviePath(rule, event);
     return new L018ResolvedCue(
         rule.id(), event.when(), matchedClass, fallbackUsed, scriptId, moviePath, resolvedLines);
+  }
+
+  static ResolvedLine resolveLineContent(Line line, String classCode, String baseClassCode) {
+    String normalizedClass = trimToEmpty(classCode);
+    String normalizedBase = normalizeBaseClass(normalizedClass, baseClassCode);
+    return resolveLine(line, normalizedClass, normalizedBase).line();
   }
 
   private static String selectMatchedClass(
@@ -280,7 +332,8 @@ public final class L018CinematicVariantDispatcher {
 
   private static Variant findVariant(Line line, String targetClassCode) {
     for (Variant variant : line.variants()) {
-      if (targetClassCode.equals(variant.classId())) {
+      String variantClass = trimToEmpty(variant.classId());
+      if (!variantClass.isEmpty() && targetClassCode.equalsIgnoreCase(variantClass)) {
         return variant;
       }
     }
@@ -293,8 +346,32 @@ public final class L018CinematicVariantDispatcher {
         firstNonBlank(variant.text(), line.text()),
         firstNonBlank(variant.portrait(), line.portrait()),
         firstNonBlank(variant.sound(), line.sound()),
-        firstNonBlank(variant.bubble(), line.bubble()),
-        firstNonBlank(variant.animation(), line.animation()));
+        mergeSentinelField(variant.bubble(), line.bubble(), DEFAULT_BUBBLE),
+        mergeSentinelField(variant.animation(), line.animation(), DEFAULT_ANIMATION));
+  }
+
+  private static String mergeSentinelField(
+      String variantValue, String lineValue, String defaultSentinel) {
+    if (isBlank(variantValue)) {
+      return isBlank(lineValue) ? defaultSentinel : lineValue;
+    }
+    if (defaultSentinel.equalsIgnoreCase(variantValue.trim())
+        && !isBlank(lineValue)
+        && !defaultSentinel.equalsIgnoreCase(lineValue.trim())) {
+      return lineValue;
+    }
+    return variantValue;
+  }
+
+  public static String sanitizeMoviePath(String moviePath) {
+    if (isBlank(moviePath)) {
+      return "";
+    }
+    if (moviePath.indexOf('\0') >= 0 || moviePath.length() > MAX_SECTOR_MOVIE_PATH_LENGTH) {
+      log.warn("[L018] Rejected invalid sector clear movie path len={}", moviePath.length());
+      return "";
+    }
+    return moviePath;
   }
 
   private String resolveBaseClassCode(String classCode) {
@@ -312,7 +389,8 @@ public final class L018CinematicVariantDispatcher {
   }
 
   private String queryBaseClassFromDb(String classCode) {
-    String sql = "SELECT ActionListId FROM ClassInfo WHERE Id = ? ORDER BY row_id LIMIT 1";
+    String sql =
+        "SELECT ActionListId FROM ClassInfo WHERE Id = ? COLLATE NOCASE ORDER BY row_id LIMIT 1";
     try (Connection conn = database.open();
         PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, classCode);
@@ -396,7 +474,7 @@ public final class L018CinematicVariantDispatcher {
 
   private static String normalizeBaseClass(String classCode, String baseClassCode) {
     String normalized = trimToEmpty(baseClassCode);
-    if (normalized.isEmpty() || normalized.equals(classCode)) {
+    if (normalized.isEmpty() || normalized.equalsIgnoreCase(classCode)) {
       return "";
     }
     return normalized;

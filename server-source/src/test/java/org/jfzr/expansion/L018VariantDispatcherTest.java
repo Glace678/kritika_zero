@@ -46,7 +46,11 @@ public final class L018VariantDispatcherTest {
       testAdvancedClassExactVariantMatch();
       testBaseClassFallback(scratch);
       testDefaultLineFallback();
+      testVariantSentinelPreservesBaselineBubbleAndAnimation();
+      testCaseInsensitiveClassAndVariantMatch(scratch);
+      testVariantlessScriptSetsFallbackUsedFalse();
       testMoviePathForSectorClearReusesVerifiedCache(scratch);
+      testMoviePathForSectorClearGuardsAndPureMovieFallback(scratch);
       System.out.println("PASS L018VariantDispatcherTest");
     } finally {
       L018CinematicVariantDispatcher.resetShared();
@@ -189,8 +193,8 @@ public final class L018VariantDispatcherTest {
     need("TEXT_BASE".equals(line.text()), "base text mismatch");
     need("Portrait/Base.dds".equals(line.portrait()), "base portrait mismatch");
     need("Sound/Base.ogg".equals(line.sound()), "base sound mismatch");
-    need("NORMAL".equals(line.bubble()), "base bubble mismatch");
-    need("DEFAULT".equals(line.animation()), "base animation mismatch");
+    need("THINK".equals(line.bubble()), "NORMAL sentinel must preserve baseline THINK bubble");
+    need("FADE".equals(line.animation()), "DEFAULT sentinel must preserve baseline FADE animation");
   }
 
   private static void testDefaultLineFallback() throws Exception {
@@ -211,6 +215,73 @@ public final class L018VariantDispatcherTest {
     need("Sound/Default.ogg".equals(line.sound()), "default sound mismatch");
     need("THINK".equals(line.bubble()), "default bubble mismatch");
     need("FADE".equals(line.animation()), "default animation mismatch");
+  }
+
+  private static void testVariantSentinelPreservesBaselineBubbleAndAnimation() throws Exception {
+    Variant textOnlyAdv =
+        new Variant("F_WARRIOR_03", "TEXT_CUSTOM_ONLY", "", "", "", "NORMAL", "DEFAULT");
+    Line baseline =
+        new Line(
+            "TELLER_BASE",
+            1,
+            "TEXT_BASE",
+            List.of(textOnlyAdv),
+            "Portrait/Base.dds",
+            "Sound/Base.ogg",
+            3.0f,
+            List.of(),
+            "THINK",
+            "PULSE");
+    Map<String, List<Line>> scripts = Map.of("CD_L018_SENTINEL", List.of(baseline));
+    var dispatcher = new L018CinematicVariantDispatcher(null, scripts, scripts);
+    QuestRulesDao.Rule rule = acceptRule(QUEST_ID, "CD_L018_SENTINEL");
+    Event event = new Event(QUEST_ID, When.ACCEPTED, "", "", "", "");
+
+    L018ResolvedCue cue = dispatcher.resolve(rule, event, "F_WARRIOR_03", "F_WARRIOR").orElseThrow();
+    need(!cue.fallbackUsed(), "exact match must not set fallbackUsed");
+    ResolvedLine resolved = cue.lines().getFirst();
+    need("TEXT_CUSTOM_ONLY".equals(resolved.text()), "variant text override expected");
+    need("THINK".equals(resolved.bubble()), "variant NORMAL must not overwrite baseline THINK");
+    need("PULSE".equals(resolved.animation()), "variant DEFAULT must not overwrite baseline PULSE");
+  }
+
+  private static void testCaseInsensitiveClassAndVariantMatch(Path scratch) throws Exception {
+    Map<String, List<Line>> scripts = Map.of("CD_L018_CASE", List.of(richLine()));
+    QuestRulesDao.Rule rule = acceptRule(QUEST_ID, "CD_L018_CASE");
+    Event event = new Event(QUEST_ID, When.ACCEPTED, "", "", "", "");
+
+    var dispatcher = new L018CinematicVariantDispatcher(null, scripts, scripts);
+    L018ResolvedCue exactLower =
+        dispatcher.resolve(rule, event, "f_warrior_01", "f_warrior").orElseThrow();
+    need(!exactLower.fallbackUsed(), "lowercase exact class match must succeed");
+    need("TEXT_ADV".equals(exactLower.lines().getFirst().text()), "lowercase exact text mismatch");
+
+    Path dbPath = scratch.resolve("classinfo-nocase.db");
+    try (var db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType INTEGER,"
+                + " ActionListId TEXT)");
+        st.execute("INSERT INTO ClassInfo VALUES(1, 'F_WARRIOR_02', 29, 'F_WARRIOR')");
+      }
+      var dbDispatcher = new L018CinematicVariantDispatcher(db, scripts, scripts);
+      L018ResolvedCue baseLower = dbDispatcher.resolve(rule, event, "f_warrior_02").orElseThrow();
+      need(baseLower.fallbackUsed(), "base fallback must set fallbackUsed=true");
+      need("F_WARRIOR".equals(baseLower.matchedClassCode()), "case-insensitive DB lookup failed");
+      need("TEXT_BASE".equals(baseLower.lines().getFirst().text()), "base text mismatch");
+    }
+  }
+
+  private static void testVariantlessScriptSetsFallbackUsedFalse() throws Exception {
+    Line generic = simpleLine("NPC_GENERIC", "TEXT_GENERIC");
+    Map<String, List<Line>> scripts = Map.of("CD_L018_GENERIC", List.of(generic));
+    var dispatcher = new L018CinematicVariantDispatcher(null, scripts, scripts);
+    QuestRulesDao.Rule rule = acceptRule(QUEST_ID, "CD_L018_GENERIC");
+    Event event = new Event(QUEST_ID, When.ACCEPTED, "", "", "", "");
+
+    L018ResolvedCue cue = dispatcher.resolve(rule, event, "ICEMAGICIAN", "MAGICGUNNER").orElseThrow();
+    need(!cue.fallbackUsed(), "pure generic script without variants must have fallbackUsed=false");
+    need(cue.matchedClassCode().isEmpty(), "generic script matchedClassCode must be empty");
   }
 
   private static void testMoviePathForSectorClearReusesVerifiedCache(Path scratch)
@@ -295,6 +366,102 @@ public final class L018VariantDispatcherTest {
       String wrongSector = dispatcher.moviePathForSectorClear(101L, STAGE_ID, "Sector99", 1);
       need(wrongSector.isEmpty(), "wrong sector must return empty moviePath");
     }
+  }
+
+  private static void testMoviePathForSectorClearGuardsAndPureMovieFallback(Path scratch)
+      throws Exception {
+    Path dbPath = scratch.resolve("sector-clear-guards.db");
+    String pureMovie = "Movie/PureClearNoDialog.bik";
+    String nulMovie = "Movie/Evil\0Clear.bik";
+    String overlongMovie = "Movie/" + "A".repeat(L018CinematicVariantDispatcher.MAX_SECTOR_MOVIE_PATH_LENGTH);
+
+    try (var db = new Database(dbPath.toString())) {
+      db.applySchema();
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS stage_difficulty_enum("
+                + "name TEXT PRIMARY KEY, wire_value INTEGER NOT NULL UNIQUE, source TEXT NOT NULL)");
+        st.execute("INSERT OR REPLACE INTO stage_difficulty_enum VALUES('NORMAL', 1, 'test')");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS Quest(row_id INTEGER PRIMARY KEY, Id TEXT, AcceptNpc TEXT,"
+                + " CompleteNpc TEXT, StageIds TEXT, Category TEXT,"
+                + " CompleteCondition_MinimumDifficulty TEXT, AcceptCondition_Classes TEXT,"
+                + " AcceptCondition_PrecedingQuests TEXT, src_file TEXT)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS character_quest_counter("
+                + "character_id INTEGER NOT NULL, quest_id TEXT NOT NULL, kind TEXT NOT NULL,"
+                + " target TEXT NOT NULL, required_count INTEGER NOT NULL,"
+                + " remaining_count INTEGER NOT NULL,"
+                + " PRIMARY KEY(character_id, quest_id, kind, target))");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS quest_rule_definition("
+                + "quest_id TEXT PRIMARY KEY, category TEXT NOT NULL, level INTEGER NOT NULL,"
+                + " definition_xml TEXT NOT NULL, source TEXT)");
+        st.execute("INSERT INTO account(id, login, password_hash) VALUES(1, 'l018_guard', '')");
+        insertSectorClearQuest(conn, st, 1, 201, "Q_PURE_MOVIE", "", pureMovie);
+        insertSectorClearQuest(conn, st, 2, 202, "Q_NUL_MOVIE", "", nulMovie);
+        insertSectorClearQuest(conn, st, 3, 203, "Q_LONG_MOVIE", "", overlongMovie);
+      }
+
+      var dispatcher = new L018CinematicVariantDispatcher(db, Map.of(), Map.of());
+      need(
+          L018CinematicVariantDispatcher.sanitizeMoviePath(nulMovie).isEmpty(),
+          "sanitizeMoviePath must reject NUL byte");
+      need(
+          L018CinematicVariantDispatcher.sanitizeMoviePath(overlongMovie).isEmpty(),
+          "sanitizeMoviePath must reject overlong movie path");
+      need(
+          pureMovie.equals(
+              dispatcher.moviePathForSectorClear(db, 201L, STAGE_ID, SECTOR_CLEAR, 1, true, false)),
+          "pure movie without DialogId should fall back to OnClearSector movie path");
+      need(
+          dispatcher.moviePathForSectorClear(db, 201L, STAGE_ID, SECTOR_CLEAR, 1, false, false).isEmpty(),
+          "freshClear=false must be rejected");
+      need(
+          dispatcher.moviePathForSectorClear(db, 201L, STAGE_ID, SECTOR_CLEAR, 1, true, true).isEmpty(),
+          "villageEntry=true must be rejected");
+      need(
+          dispatcher.moviePathForSectorClear(db, 202L, STAGE_ID, SECTOR_CLEAR, 1, true, false).isEmpty(),
+          "NUL byte in movie path must be rejected");
+      need(
+          dispatcher.moviePathForSectorClear(db, 203L, STAGE_ID, SECTOR_CLEAR, 1, true, false).isEmpty(),
+          "overlong movie path must be rejected");
+    }
+  }
+
+  private static void insertSectorClearQuest(
+      Connection conn,
+      Statement st,
+      int rowId,
+      int charId,
+      String questId,
+      String scriptId,
+      String moviePath)
+      throws Exception {
+    st.execute(
+        "INSERT INTO Quest VALUES(" + rowId + ", '" + questId + "', '', '', '" + STAGE_ID
+            + "', 'MAIN', 'NORMAL', '', '', 'Quest/Quest_CN.xml')");
+    String dialogNode = scriptId.isEmpty() ? "" : "<DialogId value=\"" + scriptId + "\"/>";
+    String xml =
+        "<Quest><Id value=\"" + questId + "\"/><Category value=\"MAIN\"/><Level value=\"10\"/>"
+            + "<CinematicDialogInfo><OnClearSector><Item>"
+            + "<SectorInfo><StageId value=\"" + STAGE_ID + "\"/><SectorId value=\"" + SECTOR_CLEAR
+            + "\"/><Difficulty value=\"NORMAL\"/></SectorInfo>"
+            + dialogNode + "<QuestMoviePath value=\"" + moviePath + "\"/>"
+            + "</Item></OnClearSector></CinematicDialogInfo></Quest>";
+    try (var ps =
+        conn.prepareStatement(
+            "INSERT INTO quest_rule_definition VALUES(?, 'MAIN', 10, ?, 'test')")) {
+      ps.setString(1, questId);
+      ps.setString(2, xml);
+      ps.executeUpdate();
+    }
+    st.execute(
+        "INSERT INTO game_character(id, account_id, slot_index, name, class_id, level)"
+            + " VALUES(" + charId + ", 1, " + rowId + ", 'Hero" + charId + "', 27, 20)");
+    st.execute(
+        "INSERT INTO character_quest(character_id, quest_id, state) VALUES("
+            + charId + ", '" + questId + "', 'ACCEPTED')");
   }
 
   private static Line richLine() {
