@@ -1,4 +1,4 @@
-// 【模块职责】维护独立多槽位变身外观表 l015_appearance_slots 的建表、读写、互斥激活、过期清理与图鉴写入。
+// 【模块职责】维护独立多槽位变身外观表 l015_appearance_slots 与角色独立冷却表 l015_appearance_cooldowns 的建表、读写、互斥激活、过期清理与图鉴写入。
 // 【上下游】由 L015AppearanceCollectionHandler 与 L015AppearanceSyncCodec 调用；只读兼容投影存量 p9_selection，幂等写入 p4_account_collection。
 // 【线程模型与不变量】所有写入由调用方 WriteTxn 控制事务；同一角色至多 1 条 active=1；绝不修改存量 p9_selection 表结构。
 // 【验证入口】执行 L015AppearanceCollectionTest 覆盖多槽位共存、互斥激活、到期清理与兼容迁移。
@@ -44,23 +44,19 @@ public final class L015AppearanceCollectionStore {
       "CREATE INDEX IF NOT EXISTS l015_appearance_slots_owner_exp "
           + "ON l015_appearance_slots(owner, expires_at)";
 
+  public static final String COOLDOWN_TABLE_DDL =
+      "CREATE TABLE IF NOT EXISTS l015_appearance_cooldowns("
+          + "owner INTEGER PRIMARY KEY,"
+          + "cooldown_end_at INTEGER NOT NULL)";
+
   public record AppearanceSlot(
-      long owner,
-      int registerType,
-      int slotIndex,
-      String appearanceId,
-      boolean active,
-      long expiresAt,
-      long cooldownEndAt,
-      long updatedAt) {}
+      long owner, int registerType, int slotIndex, String appearanceId,
+      boolean active, long expiresAt, long cooldownEndAt, long updatedAt) {}
 
   public record SyncSnapshot(
-      List<String> transformCollection,
-      List<String> vehicleCollection,
-      List<AppearanceSlot> slots,
-      AppearanceSlot activeSlot,
-      long activeExpireAt,
-      long cooldownEndAt) {}
+      List<String> transformCollection, List<String> vehicleCollection,
+      List<AppearanceSlot> slots, AppearanceSlot activeSlot,
+      long activeExpireAt, long cooldownEndAt) {}
 
   private L015AppearanceCollectionStore() {}
 
@@ -87,6 +83,7 @@ public final class L015AppearanceCollectionStore {
     try (Statement st = conn.createStatement()) {
       st.execute(TABLE_DDL);
       st.execute(INDEX_DDL);
+      st.execute(COOLDOWN_TABLE_DDL);
     }
   }
 
@@ -153,18 +150,13 @@ public final class L015AppearanceCollectionStore {
   }
 
   public static int setSlotActiveExclusive(
-      Connection conn,
-      long owner,
-      int registerType,
-      int slotIndex,
-      boolean active,
-      long cooldownEndAt,
-      long nowEpochSec)
-      throws SQLException {
+      Connection conn, long owner, int registerType, int slotIndex,
+      boolean active, long cooldownEndAt, long nowEpochSec) throws SQLException {
     deactivateAllOwnerSlots(conn, owner, nowEpochSec);
     String sql =
         "UPDATE l015_appearance_slots SET active=?, cooldown_end_at=?, updated_at=? "
             + "WHERE owner=? AND register_type=? AND slot_index=? AND expires_at>?";
+    int updated;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, active ? 1 : 0);
       ps.setLong(2, cooldownEndAt);
@@ -173,7 +165,24 @@ public final class L015AppearanceCollectionStore {
       ps.setInt(5, registerType);
       ps.setInt(6, slotIndex);
       ps.setLong(7, nowEpochSec);
-      return ps.executeUpdate();
+      updated = ps.executeUpdate();
+    }
+    if (updated > 0 && cooldownEndAt > 0L) {
+      upsertOwnerCooldown(conn, owner, cooldownEndAt);
+    }
+    return updated;
+  }
+
+  public static void upsertOwnerCooldown(Connection conn, long owner, long cooldownEndAt)
+      throws SQLException {
+    String sql =
+        "INSERT INTO l015_appearance_cooldowns(owner, cooldown_end_at) VALUES(?, ?) "
+            + "ON CONFLICT(owner) DO UPDATE SET "
+            + "cooldown_end_at=max(cooldown_end_at, excluded.cooldown_end_at)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      ps.setLong(2, cooldownEndAt);
+      ps.executeUpdate();
     }
   }
 
@@ -260,25 +269,50 @@ public final class L015AppearanceCollectionStore {
   }
 
   public static long maxOwnerCooldownEnd(Connection conn, long owner) throws SQLException {
-    String sql = "SELECT coalesce(max(cooldown_end_at), 0) FROM l015_appearance_slots WHERE owner=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+    long cooldown = 0L;
+    if (tableExists(conn, "l015_appearance_cooldowns")) {
+      String cdSql = "SELECT cooldown_end_at FROM l015_appearance_cooldowns WHERE owner=?";
+      try (PreparedStatement ps = conn.prepareStatement(cdSql)) {
+        ps.setLong(1, owner);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next()) {
+            cooldown = rs.getLong(1);
+          }
+        }
+      }
+    }
+    String slotSql = "SELECT coalesce(max(cooldown_end_at), 0) FROM l015_appearance_slots WHERE owner=?";
+    try (PreparedStatement ps = conn.prepareStatement(slotSql)) {
       ps.setLong(1, owner);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
+        if (rs.next()) {
+          cooldown = Math.max(cooldown, rs.getLong(1));
+        }
       }
+    }
+    return cooldown;
+  }
+
+  public static boolean unlockAccountAppearance(
+      Connection conn, long accountId, int registerType, String appearanceId) throws SQLException {
+    if (!isValidRegisterType(registerType) || appearanceId == null || appearanceId.isBlank()) {
+      throw new IllegalArgumentException("Invalid registerType or appearanceId");
+    }
+    String category = registerType == REGISTER_TYPE_VEHICLE ? "VEHICLE" : "TRANSFORM";
+    String sql =
+        "INSERT OR IGNORE INTO p4_account_collection(account_id,category,collection_id) "
+            + "VALUES(?,?,?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, accountId);
+      ps.setString(2, category);
+      ps.setString(3, appearanceId);
+      return ps.executeUpdate() == 1;
     }
   }
 
   public static boolean unlockAccountTransform(
       Connection conn, long accountId, String collectionId) throws SQLException {
-    String sql =
-        "INSERT OR IGNORE INTO p4_account_collection(account_id,category,collection_id) "
-            + "VALUES(?,'TRANSFORM',?)";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, accountId);
-      ps.setString(2, collectionId);
-      return ps.executeUpdate() == 1;
-    }
+    return unlockAccountAppearance(conn, accountId, REGISTER_TYPE_TRANSFORM, collectionId);
   }
 
   public static boolean hasOwnedAppearance(
@@ -335,7 +369,7 @@ public final class L015AppearanceCollectionStore {
     List<String> vehicles = listAccountVehicles(conn, accountId);
     List<AppearanceSlot> slots = listValidSlots(conn, owner, nowEpochSec);
     AppearanceSlot active = null;
-    long maxCooldown = 0L;
+    long maxCooldown = maxOwnerCooldownEnd(conn, owner);
     for (AppearanceSlot slot : slots) {
       if (slot.active()) {
         active = slot;
@@ -423,13 +457,7 @@ public final class L015AppearanceCollectionStore {
 
   private static AppearanceSlot readSlot(ResultSet rs) throws SQLException {
     return new AppearanceSlot(
-        rs.getLong(1),
-        rs.getInt(2),
-        rs.getInt(3),
-        rs.getString(4),
-        rs.getInt(5) != 0,
-        rs.getLong(6),
-        rs.getLong(7),
-        rs.getLong(8));
+        rs.getLong(1), rs.getInt(2), rs.getInt(3), rs.getString(4),
+        rs.getInt(5) != 0, rs.getLong(6), rs.getLong(7), rs.getLong(8));
   }
 }
