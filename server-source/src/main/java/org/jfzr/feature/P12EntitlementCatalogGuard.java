@@ -38,6 +38,8 @@ final class P12EntitlementCatalogGuard {
   static final long GACHA_RESET_TIER_1_OID = 104100901L;
   static final long GACHA_RESET_TIER_2_OID = 104100902L;
   private static final long INTRUSION_RENEW_OID_BASE = 104100800L;
+  static final long INTRUSION_RENEW_FREE_OID = 104100801L;
+  private static final long INTRUSION_RENEW_MAX_OID = 104100810L;
   private static final int INTRUSION_RENEW_MAX_INDEX = 10;
   private static final long SOUL_BASE_OID = 104000115L;
   private static final long SOUL_MAX_OID = 104000130L;
@@ -219,15 +221,37 @@ final class P12EntitlementCatalogGuard {
         : null;
   }
 
+  static boolean isOfficialFreeDirectOffer(
+      String sourceTable, long oidProduct, long effectivePrice) {
+    return "direct_purchase_product".equals(sourceTable)
+        && oidProduct == INTRUSION_RENEW_FREE_OID
+        && effectivePrice == 0L;
+  }
+
   static int inferOpcodeFromDirectOid(long oid) {
+    if (directSpecFor(OP_CASHSHOP_CONTRACT_EXTEND, oid) != null) {
+      return OP_CASHSHOP_CONTRACT_EXTEND;
+    }
+    if (directSpecFor(OP_CASHSHOP_VIP_STEP_UP, oid) != null) {
+      return OP_CASHSHOP_VIP_STEP_UP;
+    }
+    if (directSpecFor(OP_CASHSHOP_VIP_BOOST, oid) != null) {
+      return OP_CASHSHOP_VIP_BOOST;
+    }
+    if (oid >= INTRUSION_RENEW_FREE_OID && oid <= INTRUSION_RENEW_MAX_OID) {
+      return OP_CASHSHOP_RENEW_INTRUSION;
+    }
+    if (isOfficialPeriodPackage(oid)) {
+      return OP_CASHSHOP_PERIOD_PKG;
+    }
+    if (isCustomPackageOid(oid)) {
+      return OP_CASHSHOP_BUY_CUSTOM;
+    }
     if (oid >= SOUL_BASE_OID && oid <= SOUL_MAX_OID) {
       return OP_CASHSHOP_EXPAND_SOUL;
     }
     if (oid == PLAYER_SLOT_OID) {
       return OP_CASHSHOP_ADD_PLAYER_SLOT;
-    }
-    if (oid >= VIP_BOOST_OID && oid <= 104100403L) {
-      return OP_CASHSHOP_VIP_BOOST;
     }
     if (oid == PLANT_SLOT_OID) {
       return OP_CASHSHOP_PLANT_SLOT;
@@ -238,16 +262,7 @@ final class P12EntitlementCatalogGuard {
     if (isAvatarExpandOid(oid)) {
       return OP_CASHSHOP_EXPAND_AVATAR_QS;
     }
-    if (isBankExpandOid(oid)) {
-      return OP_CASHSHOP_BANK_EXPAND;
-    }
-    if (oid >= INTRUSION_BASE_OID && oid <= 104100810L) {
-      return OP_CASHSHOP_RENEW_INTRUSION;
-    }
-    if (isPeriodPackageOid(oid)) {
-      return OP_CASHSHOP_PERIOD_PKG;
-    }
-    return isCustomPackageOid(oid) ? OP_CASHSHOP_BUY_CUSTOM : 0;
+    return isBankExpandOid(oid) ? OP_CASHSHOP_BANK_EXPAND : 0;
   }
 
   private static CatalogOffer lookupOfficialPeriodPackageOffer(
@@ -322,7 +337,8 @@ final class P12EntitlementCatalogGuard {
         return null;
       }
     }
-    return buildDirectCatalogOffer(rows, oidProduct, oidProduct, effective, true, cols);
+    return buildDirectCatalogOffer(
+        rows, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, oidProduct, oidProduct, effective, true, cols);
   }
 
   static BuyerIdentity resolveBuyer(Connection connection, int characterId) throws SQLException {
@@ -620,10 +636,14 @@ final class P12EntitlementCatalogGuard {
     if (rows.getInt(20) != 1) {
       return null;
     }
-    long effective = CashShopCatalogPolicy.resolveEffectivePrice(rows.getLong(2), rows.getLong(3));
+    long basePrice = rows.getLong(2);
+    long discount = rows.getLong(3);
+    long effective = CashShopCatalogPolicy.resolveEffectivePrice(basePrice, discount);
     boolean cashUsable = rows.getInt(4) == 1;
     boolean goldUsable = rows.getInt(5) == 1;
-    if (effective <= 0L || (!cashUsable && !goldUsable)) {
+    boolean allowedFreeIntrusion =
+        oidProduct == INTRUSION_RENEW_FREE_OID && basePrice == 0L && discount == 0L;
+    if ((effective <= 0L && !allowedFreeIntrusion) || (!cashUsable && !goldUsable)) {
       return null;
     }
     return buildDirectCatalogOffer(rows, opcode, productOid, stockOid, effective, cashUsable, cols);
@@ -725,9 +745,7 @@ final class P12EntitlementCatalogGuard {
   }
 
   private static boolean isPeriodPackageOid(long oid) {
-    return (oid >= 105000023L && oid <= 105000025L) || (oid >= 101101011L && oid <= 101101013L)
-        || (oid >= 104100211L && oid <= 104100213L) || oid == 121008436L || oid == 121008440L
-        || oid == 121008446L || oid == 121008689L || oid == 122000401L;
+    return isOfficialPeriodPackage(oid);
   }
 
   private static boolean isCustomPackageOid(long oid) {

@@ -8,6 +8,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -18,6 +19,8 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 
 final class CashShopStore {
+  private static final DateTimeFormatter LOG_TS_FORMAT =
+      DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
   // Embedded single-player currency only. Read ownership, price and delivery capacity inside one
   // lock.
   record PurchaseOwner(int cash, int roleClass, int bound, int level) {}
@@ -193,16 +196,22 @@ final class CashShopStore {
         throw new IllegalStateException("Wallet changed while checking out");
       }
     }
-    try (var insertLog =
-        connection.prepareStatement(
-            "INSERT INTO"
-                + " cash_purchase_log(account_id,character_id,product_id,price_point,cash_point_after,result)"
-                + " VALUES(?,?,?,?,?,'OK')")) {
+    boolean hasAt = loadTableColumns(connection, "cash_purchase_log").contains("at");
+    String insertLogSql =
+        hasAt
+            ? "INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,"
+                + "cash_point_after,result,at) VALUES(?,?,?,?,?,'OK',?)"
+            : "INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,"
+                + "cash_point_after,result) VALUES(?,?,?,?,?,'OK')";
+    try (var insertLog = connection.prepareStatement(insertLogSql)) {
       insertLog.setLong(1, account);
       insertLog.setLong(2, character);
       insertLog.setString(3, id);
       insertLog.setInt(4, price);
       insertLog.setInt(5, cashAfter);
+      if (hasAt) {
+        insertLog.setString(6, DailyGrants.now().format(LOG_TS_FORMAT));
+      }
       insertLog.executeUpdate();
     }
     long purchaseLogId = P12EntitlementTransactions.lastInsertRowId(connection);
@@ -253,7 +262,14 @@ final class CashShopStore {
     int cash = buyer.cash();
     var offer = CashShopCatalogPolicy.loadOffer(owner, connection, id);
     if (!CashShopCatalogPolicy.isOfferAvailable(
-        connection, offer, account, buyer.roleClass(), DailyGrants.now())) {
+        connection,
+        offer,
+        account,
+        character,
+        buyer.roleClass(),
+        buyer.level(),
+        true,
+        DailyGrants.now())) {
       return new FeatureService.Result(false, "UNAVAILABLE", "此商品不适用于当前角色或活动。", cash);
     }
     int price = offer.effectivePrice();

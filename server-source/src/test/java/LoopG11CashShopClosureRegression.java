@@ -610,10 +610,33 @@ public final class LoopG11CashShopClosureRegression {
       long expectedCash = 10000L;
       Set<String> prevProducts = Set.of();
 
+      // Before 1st daily renewal, 0x0353(104100801) must return buyable=true (official free tier)
+      Map<String, Object> freePrecheckBefore =
+          dispatch(db, rich, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+              new PacketWriter().u32(104100801).toByteArray());
+      check(((Number) freePrecheckBefore.get("Result")).intValue() == 0,
+          "0x0353(104100801) returns buyable=true before 1st daily renewal");
+
+      // Other 0-price direct products must remain strictly rejected
+      exec(db, "INSERT INTO direct_purchase_product(oid_product,product_id,product_name,price,"
+          + "discount_price,is_cash_usable,enabled) VALUES(104100999,'#direct#','非法0元直购',0,0,1,1)");
+      Map<String, Object> illegalZeroPrecheck =
+          dispatch(db, rich, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+              new PacketWriter().u32(104100999).toByteArray());
+      check(((Number) illegalZeroPrecheck.get("Result")).intValue() == 1,
+          "0x0353 rejects non-104100801 0-price direct product");
+
       for (int round = 1; round <= 10; round++) {
         Map<String, Object> reply =
             dispatch(db, rich, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]);
         check(((Number) reply.get("Result")).intValue() == 0, "0x2184 round #" + round + " succeeds");
+        if (round == 1) {
+          Map<String, Object> freePrecheckAfter =
+              dispatch(db, rich, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+                  new PacketWriter().u32(104100801).toByteArray());
+          check(((Number) freePrecheckAfter.get("Result")).intValue() == 1,
+              "0x0353(104100801) rejects after 1st daily renewal is already consumed");
+        }
         check(((Number) reply.get("RenewalCount")).intValue() == round,
             "0x2184 round #" + round + " returns RenewalCount=" + round);
         expectedCash -= expectedPrices[round - 1];
@@ -969,7 +992,13 @@ public final class LoopG11CashShopClosureRegression {
     check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == cash0 - 596L,
         "0x2263 rejects unregistered oidProduct");
 
-    // 2. 0xA2CB 5-tier VIP step-up: reject skip-tier, accept sequential 1->2->3->4->5->6, reject downgrade
+    // 2. 0xA2CB 5-tier VIP step-up: precheck 0x0353 parity + reject skip-tier, accept sequential 1->2->3->4->5->6
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(104100501).toByteArray()).get("Result")).intValue() == 0,
+        "0x0353(104100501) allows next VIP step-up (1->2) for Carol");
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(104100502).toByteArray()).get("Result")).intValue() == 1,
+        "0x0353(104100502) rejects skip-tier VIP step-up (1->3) for Carol");
     long cashBeforeStep = queryLong(db, "SELECT cash_point FROM account WHERE id=3");
     dispatch(db, carol, P12EconomyService.OP_CASHSHOP_VIP_STEP_UP,
         new PacketWriter().u32(104100502).toByteArray());
@@ -1019,6 +1048,15 @@ public final class LoopG11CashShopClosureRegression {
     check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, heavenOidBody)
             .get("Result")).intValue() == 0,
         "0x2263 noble membership activates CashShopCatalogPolicy.hasActiveVip");
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(105000023).toByteArray()).get("Result")).intValue() == 0,
+        "active noble membership 0x0353(105000023) returns buyable=true for renewal stacking");
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(104100211).toByteArray()).get("Result")).intValue() == 0,
+        "active skill instrument 0x0353(104100211) returns buyable=true for contract stacking");
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(104100501).toByteArray()).get("Result")).intValue() == 1,
+        "0x0353(104100501) rejects already-owned VIP step-up at step 6");
   }
 
   private static void verifyOfficialPeriodPackageAndRewardClosure(Path dbPath, Database db)
