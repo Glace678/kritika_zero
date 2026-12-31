@@ -292,20 +292,7 @@ final class ConsoleData {
               .map(viewKey -> Map.of("key", viewKey, "default", ServerTuning.factor(db, viewKey)))
               .toList();
       case "audit" -> auditView(role);
-      case "bans" -> {
-        if (gm != null) {
-          yield gm.bans("true".equalsIgnoreCase(query.getOrDefault("active", "false")));
-        } else {
-          yield sql.read(
-              localConnection ->
-                  scalar(
-                              localConnection,
-                              "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_fairplay_bans'")
-                          == 0
-                      ? List.of()
-                      : org.jfzr.fairplay.FairPlayBanStore.list(localConnection, false));
-        }
-      }
+      case "bans" -> bansView(query);
       case "catalog" -> gm != null ? gm.searchCatalog(query.getOrDefault("q", "")) : List.of();
       case "mail" -> {
         if (gm != null) {
@@ -343,6 +330,22 @@ final class ConsoleData {
       redacted.add(copy);
     }
     return redacted;
+  }
+
+  private List<Map<String, Object>> bansView(Map<String, String> query) throws Exception {
+    boolean activeOnly =
+        query != null && "true".equalsIgnoreCase(query.getOrDefault("active", "false"));
+    if (gm != null) {
+      return gm.bans(activeOnly);
+    }
+    return sql.read(
+        localConnection ->
+            scalar(
+                        localConnection,
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_fairplay_bans'")
+                    == 0
+                ? List.of()
+                : org.jfzr.fairplay.FairPlayBanStore.list(localConnection, activeOnly));
   }
 
   private List<?> findCharacters(Map<String, String> query) throws Exception {
