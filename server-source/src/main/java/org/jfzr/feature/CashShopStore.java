@@ -340,23 +340,30 @@ final class CashShopStore {
       throws SQLException {
     Set<String> cols = loadTableColumns(connection, "cash_purchase_log");
     boolean hasSplit = cols.contains("paid_cash_point") && cols.contains("paid_bound_cash_point");
+    boolean hasAt = cols.contains("at");
     String sql =
-        hasSplit
-            ? "INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,"
-                + "cash_point_after,result,paid_cash_point,paid_bound_cash_point)"
-                + " VALUES(?,?,?,?,?,?,?,?)"
-            : "INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,"
-                + "cash_point_after,result) VALUES(?,?,?,?,?,?)";
+        "INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,"
+            + "cash_point_after,result"
+            + (hasSplit ? ",paid_cash_point,paid_bound_cash_point" : "")
+            + (hasAt ? ",at" : "")
+            + ") VALUES(?,?,?,?,?,?"
+            + (hasSplit ? ",?,?" : "")
+            + (hasAt ? ",?" : "")
+            + ")";
     try (var insertLog = connection.prepareStatement(sql)) {
-      insertLog.setLong(1, account);
-      insertLog.setLong(2, character);
-      insertLog.setString(3, productId);
-      insertLog.setInt(4, price);
-      insertLog.setInt(5, cashAfter);
-      insertLog.setString(6, result);
+      int idx = 1;
+      insertLog.setLong(idx++, account);
+      insertLog.setLong(idx++, character);
+      insertLog.setString(idx++, productId);
+      insertLog.setInt(idx++, price);
+      insertLog.setInt(idx++, cashAfter);
+      insertLog.setString(idx++, result);
       if (hasSplit) {
-        insertLog.setInt(7, paidCash);
-        insertLog.setInt(8, paidBound);
+        insertLog.setInt(idx++, paidCash);
+        insertLog.setInt(idx++, paidBound);
+      }
+      if (hasAt) {
+        insertLog.setString(idx, DailyGrants.now().format(LOG_TS_FORMAT));
       }
       insertLog.executeUpdate();
     }

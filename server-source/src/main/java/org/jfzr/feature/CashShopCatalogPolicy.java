@@ -13,6 +13,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.EnumSet;
@@ -180,7 +181,22 @@ final class CashShopCatalogPolicy {
         return null;
       }
     }
+    LocalDateTime offsetTime = parseOffsetTimestamp(trimmed);
+    if (offsetTime != null) {
+      return offsetTime;
+    }
     return parseBoundaryTime(trimmed, false);
+  }
+
+  private static LocalDateTime parseOffsetTimestamp(String value) {
+    if (value.indexOf('T') < 0) {
+      return null;
+    }
+    try {
+      return OffsetDateTime.parse(value).atZoneSameInstant(DailyGrants.ZONE).toLocalDateTime();
+    } catch (DateTimeParseException invalid) {
+      return null;
+    }
   }
 
   private static boolean isAllDigits(String text) {
