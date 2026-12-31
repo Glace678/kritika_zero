@@ -33,6 +33,7 @@ public final class LiveWaterPatches {
     private static final double PATCH_DENSITY = 1000.0;
     private static final double ESTIMATED_ACTOR_MASS = 80.0;
     private static final double MAX_CONTACT_SPEED = 12.0;
+    private static final double MAX_REACTION_DELTA_SPEED = 6.0;
     private static final double CONTACT_DRY_DEPTH = 1e-8;
     private final NavTerrain terrain;
     private final int capacity;
@@ -130,9 +131,47 @@ public final class LiveWaterPatches {
 
     /** A single, opposite SI impulse is applied to the observed actor velocity, never to a packet. */
     public static Vec reactedVelocity(Vec velocity, ContactResult contact) {
+        if (velocity == null || contact == null || contact.exchange() == null) {
+            return velocity;
+        }
         WaterInteraction.Exchange impulse = contact.exchange();
-        return velocity.add(new Vec(impulse.reactionX() / ESTIMATED_ACTOR_MASS, 0,
-                impulse.reactionY() / ESTIMATED_ACTOR_MASS));
+        double dvx = impulse.reactionX() / ESTIMATED_ACTOR_MASS;
+        double dvz = impulse.reactionY() / ESTIMATED_ACTOR_MASS;
+        if (!Double.isFinite(dvx) || !Double.isFinite(dvz)) {
+            return velocity;
+        }
+        double deltaSpeed = Math.hypot(dvx, dvz);
+        if (!Double.isFinite(deltaSpeed)) {
+            return velocity;
+        }
+        if (deltaSpeed > MAX_REACTION_DELTA_SPEED) {
+            double scale = MAX_REACTION_DELTA_SPEED / deltaSpeed;
+            dvx *= scale;
+            dvz *= scale;
+        }
+        double nextX = velocity.x() + dvx;
+        double nextZ = velocity.z() + dvz;
+        if (!Double.isFinite(nextX) || !Double.isFinite(nextZ)) {
+            return velocity;
+        }
+        double inputPlanar = velocity.planar();
+        double candidatePlanar = Math.hypot(nextX, nextZ);
+        if (!Double.isFinite(candidatePlanar)) {
+            return velocity;
+        }
+        if (candidatePlanar > inputPlanar) {
+            if (inputPlanar == 0.0) {
+                return new Vec(0.0, velocity.y(), 0.0);
+            }
+            double scale = inputPlanar / candidatePlanar;
+            nextX *= scale;
+            nextZ *= scale;
+            if (Math.hypot(nextX, nextZ) > inputPlanar) {
+                nextX = Math.nextAfter(nextX, 0.0);
+                nextZ = Math.nextAfter(nextZ, 0.0);
+            }
+        }
+        return new Vec(nextX, velocity.y(), nextZ);
     }
 
     /** Produces an optional reaction/splash; the caller chooses whether to consume the reaction. */
