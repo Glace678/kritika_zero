@@ -57,6 +57,9 @@ public final class L048SdbXmlIntegrityTest {
       verifyExcessiveRecordsPerFileRejected(workspace);
       verifyExcessiveDirectoryDepthRejected(workspace);
       verifyManifestFileChecks(workspace);
+      verifyMissingManifestFilesRejected(workspace);
+      verifyEmptyManifestRejected(workspace);
+      verifyManifestPrecheckBlocksPartialWrites(workspace);
       verifyExplicitManifestMapChecks(workspace);
       verifyStrictManifestPropertyCheck(workspace);
       verifyNullDirectoryRejected(workspace);
@@ -230,10 +233,122 @@ public final class L048SdbXmlIntegrityTest {
         StandardCharsets.UTF_8);
     try (var db = new Database(workspace.resolve("manifest-unlisted.db").toString())) {
       expectThrows(IllegalStateException.class, () -> new SdbImporter(db).importAll(extraDir));
+      assertNoResidue(db, "DropTable", "manifest-unlisted");
+    }
+  }
+
+  private static void verifyMissingManifestFilesRejected(Path workspace) throws Exception {
+    String cleanHash = sha256Hex(DROP_TABLE_CLEAN);
+
+    // 1. 清单登记 DropTable.xml 但目录为空时，预检失败并报告缺失文件名且零写入
+    Path emptyDir = Files.createDirectory(workspace.resolve("manifest-missing-empty"));
+    Files.writeString(
+        emptyDir.resolve("sdb-manifest.sha256"),
+        cleanHash + "  DropTable.xml\n",
+        StandardCharsets.UTF_8);
+    try (var db = new Database(workspace.resolve("manifest-missing-empty.db").toString())) {
+      IllegalStateException failure =
+          expectThrows(IllegalStateException.class, () -> new SdbImporter(db).importAll(emptyDir));
       require(
-          countRows(db, "sdb_source_import_state") <= 1,
-          "unlisted Rogue.xml must not be stamped in sdb_source_import_state");
-      requireZeroLeases(db, "manifest-unlisted");
+          failure.getMessage() != null && failure.getMessage().contains("DropTable.xml"),
+          "missing file error should mention DropTable.xml: " + failure.getMessage());
+      assertNoResidue(db, "DropTable", "manifest-missing-empty");
+    }
+
+    // 2. 清单登记多个文件但缺失其一时，预检失败且合法文件不会被提前写入
+    String tableAClean =
+        "<root><item type=\"Apple::Sdb::TableA\"><Id value=\"A1\"/></item></root>";
+    Path partialDir = Files.createDirectory(workspace.resolve("manifest-missing-partial"));
+    Files.writeString(partialDir.resolve("A.xml"), tableAClean, StandardCharsets.UTF_8);
+    Files.writeString(
+        partialDir.resolve("sdb-manifest.sha256"),
+        sha256Hex(tableAClean) + "  A.xml\n" + cleanHash + "  DropTable.xml\n",
+        StandardCharsets.UTF_8);
+    try (var db = new Database(workspace.resolve("manifest-missing-partial.db").toString())) {
+      IllegalStateException failure =
+          expectThrows(IllegalStateException.class, () -> new SdbImporter(db).importAll(partialDir));
+      require(
+          failure.getMessage() != null && failure.getMessage().contains("DropTable.xml"),
+          "partial missing error should mention DropTable.xml: " + failure.getMessage());
+      assertNoResidue(db, "TableA", "manifest-missing-partial");
+    }
+  }
+
+  private static void verifyEmptyManifestRejected(Path workspace) throws Exception {
+    String cleanHash = sha256Hex(DROP_TABLE_CLEAN);
+
+    // 1. 空内容磁盘 sdb-manifest.sha256 拒绝导入且零写入
+    Path blankManifestDir = Files.createDirectory(workspace.resolve("manifest-blank-file"));
+    Files.writeString(
+        blankManifestDir.resolve("DropTable.xml"), DROP_TABLE_CLEAN, StandardCharsets.UTF_8);
+    Files.writeString(
+        blankManifestDir.resolve("sdb-manifest.sha256"),
+        "# only comments\n   \n",
+        StandardCharsets.UTF_8);
+    try (var db = new Database(workspace.resolve("manifest-blank-file.db").toString())) {
+      expectThrows(
+          IllegalStateException.class, () -> new SdbImporter(db).importAll(blankManifestDir));
+      assertNoResidue(db, "DropTable", "manifest-blank-file");
+    }
+
+    // 2. 显式传入空清单 Map.of() 必须立即拒绝，不得回退至无校验或磁盘清单
+    Path explicitEmptyDir = Files.createDirectory(workspace.resolve("explicit-empty-map"));
+    Files.writeString(
+        explicitEmptyDir.resolve("DropTable.xml"), DROP_TABLE_CLEAN, StandardCharsets.UTF_8);
+    Files.writeString(
+        explicitEmptyDir.resolve("sdb-manifest.sha256"),
+        cleanHash + "  DropTable.xml\n",
+        StandardCharsets.UTF_8);
+    try (var db = new Database(workspace.resolve("explicit-empty-map.db").toString())) {
+      expectThrows(
+          IllegalArgumentException.class,
+          () -> new SdbImporter(db).importAll(explicitEmptyDir, Map.of()));
+      assertNoResidue(db, "DropTable", "explicit-empty-map");
+    }
+  }
+
+  private static void verifyManifestPrecheckBlocksPartialWrites(Path workspace) throws Exception {
+    String tableAXml = "<root><item type=\"Apple::Sdb::TableA\"><Id value=\"A1\"/></item></root>";
+    String tableZClean = "<root><item type=\"Apple::Sdb::TableZ\"><Id value=\"Z1\"/></item></root>";
+    String tableZTampered =
+        "<root><item type=\"Apple::Sdb::TableZ\"><Id value=\"Z999\"/></item></root>";
+    String hashA = sha256Hex(tableAXml);
+    String hashZ = sha256Hex(tableZClean);
+
+    // 1. 合法 A.xml + 清单外 Z.xml：预检失败，A.xml 零落库
+    Path unlistedDir = Files.createDirectory(workspace.resolve("precheck-unlisted"));
+    Files.writeString(unlistedDir.resolve("A.xml"), tableAXml, StandardCharsets.UTF_8);
+    Files.writeString(unlistedDir.resolve("Z.xml"), tableZClean, StandardCharsets.UTF_8);
+    Files.writeString(
+        unlistedDir.resolve("sdb-manifest.sha256"),
+        hashA + "  A.xml\n",
+        StandardCharsets.UTF_8);
+    try (var db = new Database(workspace.resolve("precheck-unlisted.db").toString())) {
+      IllegalStateException failure =
+          expectThrows(IllegalStateException.class, () -> new SdbImporter(db).importAll(unlistedDir));
+      require(
+          failure.getMessage() != null && failure.getMessage().contains("Z.xml"),
+          "unlisted error should mention Z.xml: " + failure.getMessage());
+      assertNoResidue(db, "TableA", "precheck-unlisted-A");
+      assertNoResidue(db, "TableZ", "precheck-unlisted-Z");
+    }
+
+    // 2. 合法 A.xml + 被篡改 Z.xml：预检失败，A.xml 零落库
+    Path tamperedDir = Files.createDirectory(workspace.resolve("precheck-tampered"));
+    Files.writeString(tamperedDir.resolve("A.xml"), tableAXml, StandardCharsets.UTF_8);
+    Files.writeString(tamperedDir.resolve("Z.xml"), tableZTampered, StandardCharsets.UTF_8);
+    Files.writeString(
+        tamperedDir.resolve("sdb-manifest.sha256"),
+        hashA + "  A.xml\n" + hashZ + "  Z.xml\n",
+        StandardCharsets.UTF_8);
+    try (var db = new Database(workspace.resolve("precheck-tampered.db").toString())) {
+      IllegalStateException failure =
+          expectThrows(IllegalStateException.class, () -> new SdbImporter(db).importAll(tamperedDir));
+      require(
+          failure.getMessage() != null && failure.getMessage().contains("Z.xml"),
+          "tampered error should mention Z.xml: " + failure.getMessage());
+      assertNoResidue(db, "TableA", "precheck-tampered-A");
+      assertNoResidue(db, "TableZ", "precheck-tampered-Z");
     }
   }
 

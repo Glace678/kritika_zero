@@ -59,6 +59,7 @@ public final class SdbImporter {
     rows = new SdbImportRows();
     List<Path> files = limits.collectXmlFiles(realRoot);
     log.info("发现 {} 个 XML 文件", files.size());
+    manifest.verifyBeforeImport(realRoot, files, limits);
     if (!files.isEmpty()) {
       importFiles(realRoot, files, manifest);
     }
