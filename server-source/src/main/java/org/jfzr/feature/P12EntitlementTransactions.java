@@ -59,6 +59,7 @@ final class P12EntitlementTransactions {
   static final int STATUS_PENDING = 0;
   static final int STATUS_CLAIMED = 1;
   static final int STATUS_CLAIM_PAYOUT = 2;
+  static final int STATUS_VOIDED = 3;
   private static final Map<Database, Boolean> QUOTA_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
   private static final Map<Database, Boolean> POINT_LEDGER_SCHEMA_READY =
@@ -2010,7 +2011,13 @@ final class P12EntitlementTransactions {
               + "rebate_points INTEGER NOT NULL,"
               + "status TEXT NOT NULL DEFAULT 'PENDING',"
               + "created_at INTEGER NOT NULL,"
-              + "claimed_at INTEGER NOT NULL DEFAULT 0)");
+              + "claimed_at INTEGER NOT NULL DEFAULT 0,"
+              + "updated_at INTEGER NOT NULL DEFAULT 0)");
+      if (!hasTableColumn(connection, "p12_cashshop_point_ledger", "updated_at")) {
+        st.execute(
+            "ALTER TABLE p12_cashshop_point_ledger"
+                + " ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0");
+      }
       st.execute(
           "CREATE INDEX IF NOT EXISTS idx_p12_point_ledger_acct_status"
               + " ON p12_cashshop_point_ledger(account_id, status, created_at DESC, ledger_id DESC)");
@@ -2160,7 +2167,7 @@ final class P12EntitlementTransactions {
             + " COALESCE(SUM(CASE WHEN status = 'PENDING' THEN rebate_points ELSE 0 END), 0),"
             + " COALESCE(SUM(CASE WHEN status = 'CLAIMED' THEN rebate_points ELSE 0 END), 0),"
             + " COALESCE(MAX(created_at), 0)"
-            + " FROM p12_cashshop_point_ledger WHERE account_id = ?";
+            + " FROM p12_cashshop_point_ledger WHERE account_id = ? AND status <> 'VOIDED'";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
       try (ResultSet rows = stmt.executeQuery()) {
@@ -2194,7 +2201,7 @@ final class P12EntitlementTransactions {
       stmt.setInt(2, limit);
       try (ResultSet rows = stmt.executeQuery()) {
         while (rows.next()) {
-          int statusCode = "CLAIMED".equalsIgnoreCase(rows.getString(6)) ? STATUS_CLAIMED : STATUS_PENDING;
+          int statusCode = pointLedgerStatusCode(rows.getString(6));
           rowsOut.add(
               new PointRefundRow(
                   rows.getLong(1),
@@ -2287,20 +2294,30 @@ final class P12EntitlementTransactions {
       stmt.setInt(2, limit);
       try (ResultSet rows = stmt.executeQuery()) {
         while (rows.next()) {
-          boolean claimed = "CLAIMED".equalsIgnoreCase(rows.getString(5));
-          long ts = claimed && rows.getLong(7) > 0L ? rows.getLong(7) : rows.getLong(6);
+          int statusCode = pointLedgerStatusCode(rows.getString(5));
+          long ts = statusCode == STATUS_CLAIMED && rows.getLong(7) > 0L ? rows.getLong(7) : rows.getLong(6);
           target.add(
               new PointListRow(
                   rows.getLong(1),
                   rows.getLong(2),
                   rows.getLong(3),
                   rows.getLong(4),
-                  claimed ? STATUS_CLAIMED : STATUS_PENDING,
+                  statusCode,
                   ts,
                   0L));
         }
       }
     }
+  }
+
+  private static int pointLedgerStatusCode(String status) {
+    if ("CLAIMED".equalsIgnoreCase(status)) {
+      return STATUS_CLAIMED;
+    }
+    if ("VOIDED".equalsIgnoreCase(status)) {
+      return STATUS_VOIDED;
+    }
+    return STATUS_PENDING;
   }
 
   static P12EconomyService.RebateClaimResult claimPendingRebatesAtomic(
@@ -2341,6 +2358,16 @@ final class P12EntitlementTransactions {
     }
     long balanceAfter = creditAccountCashPointInTx(connection, accountId, claimedPoints);
     insertClaimHistoryInTx(connection, accountId, characterId, claimedPoints, balanceAfter, claimedCount, now);
+    CashShopStore.recordCashCreditJournalInTx(
+        connection,
+        P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST,
+        null,
+        accountId,
+        "p12_cashshop_rebate",
+        claimedPoints,
+        0L,
+        balanceAfter,
+        0L);
     return new P12EconomyService.RebateClaimResult(true, 0, claimedCount, claimedPoints, balanceAfter);
   }
 
@@ -2376,14 +2403,22 @@ final class P12EntitlementTransactions {
       throws SQLException {
     int count = 0;
     long totalPoints = 0L;
+    boolean hasUpdatedAt = hasTableColumn(connection, "p12_cashshop_point_ledger", "updated_at");
     String sql =
-        "UPDATE p12_cashshop_point_ledger SET status = 'CLAIMED', claimed_at = ?"
-            + " WHERE ledger_id = ? AND account_id = ? AND status = 'PENDING'";
+        hasUpdatedAt
+            ? "UPDATE p12_cashshop_point_ledger SET status = 'CLAIMED', claimed_at = ?, updated_at = ?"
+                + " WHERE ledger_id = ? AND account_id = ? AND status = 'PENDING'"
+            : "UPDATE p12_cashshop_point_ledger SET status = 'CLAIMED', claimed_at = ?"
+                + " WHERE ledger_id = ? AND account_id = ? AND status = 'PENDING'";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       for (PendingLedgerTarget target : targets) {
-        stmt.setLong(1, now);
-        stmt.setLong(2, target.ledgerId());
-        stmt.setLong(3, accountId);
+        int idx = 1;
+        stmt.setLong(idx++, now);
+        if (hasUpdatedAt) {
+          stmt.setLong(idx++, now);
+        }
+        stmt.setLong(idx++, target.ledgerId());
+        stmt.setLong(idx, accountId);
         if (stmt.executeUpdate() == 1) {
           count++;
           totalPoints = Math.addExact(totalPoints, target.rebatePoints());

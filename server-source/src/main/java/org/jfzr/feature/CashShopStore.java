@@ -8,19 +8,65 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 
 final class CashShopStore {
   private static final DateTimeFormatter LOG_TS_FORMAT =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+  private static final Map<Database, Boolean> ORDER_BINDING_SCHEMA_READY =
+      Collections.synchronizedMap(new WeakHashMap<>());
+  private static final String CREATE_CASH_TX =
+      "CREATE TABLE IF NOT EXISTS economy_cash_ledger_tx ("
+          + "tx_id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp_ms INTEGER NOT NULL,"
+          + " reason_opcode INTEGER NOT NULL CHECK(reason_opcode BETWEEN 1 AND 65535),"
+          + " request_key TEXT UNIQUE, UNIQUE(tx_id, timestamp_ms, reason_opcode)"
+          + ") STRICT";
+  private static final String CREATE_CASH_JOURNAL =
+      "CREATE TABLE IF NOT EXISTS economy_cash_double_entry_journal ("
+          + "tx_id INTEGER NOT NULL, timestamp_ms INTEGER NOT NULL,"
+          + " source_account TEXT NOT NULL, sink_account TEXT NOT NULL,"
+          + " asset_type TEXT NOT NULL,"
+          + " delta_amount INTEGER NOT NULL CHECK(delta_amount BETWEEN -2147483647 AND 2147483647),"
+          + " reason_opcode INTEGER NOT NULL, balance_after INTEGER NOT NULL,"
+          + " pair_no INTEGER NOT NULL CHECK(pair_no > 0),"
+          + " side INTEGER NOT NULL CHECK(side IN (-1,1) AND side * delta_amount > 0),"
+          + " opposite INTEGER GENERATED ALWAYS AS (-delta_amount) STORED,"
+          + " PRIMARY KEY(tx_id,pair_no,side),"
+          + " CHECK(source_account <> sink_account),"
+          + " CHECK(asset_type IN ('CASH','BOUND_CASH')),"
+          + " CHECK((source_account GLOB 'account:[1-9]*' OR source_account GLOB 'system:?*')"
+          + "   AND (sink_account GLOB 'account:[1-9]*' OR sink_account GLOB 'system:?*')),"
+          + " CHECK(balance_after>=0 OR (side<0 AND source_account GLOB 'system:*')"
+          + "   OR (side>0 AND sink_account GLOB 'system:*')),"
+          + " FOREIGN KEY(tx_id,timestamp_ms,reason_opcode)"
+          + "   REFERENCES economy_cash_ledger_tx(tx_id,timestamp_ms,reason_opcode),"
+          + " UNIQUE(tx_id,pair_no,source_account,sink_account,asset_type,delta_amount),"
+          + " FOREIGN KEY(tx_id,pair_no,source_account,sink_account,asset_type,opposite)"
+          + "   REFERENCES economy_cash_double_entry_journal("
+          + "     tx_id,pair_no,source_account,sink_account,asset_type,delta_amount)"
+          + "   DEFERRABLE INITIALLY DEFERRED"
+          + ") STRICT, WITHOUT ROWID";
+  private static final String CREATE_CASH_SYSTEM_ACCOUNT =
+      "CREATE TABLE IF NOT EXISTS economy_cash_system_account ("
+          + "account TEXT NOT NULL,"
+          + " asset TEXT NOT NULL CHECK(asset IN ('CASH','BOUND_CASH')),"
+          + " balance INTEGER NOT NULL,"
+          + " PRIMARY KEY(account,asset)"
+          + ") STRICT, WITHOUT ROWID";
   // Embedded single-player currency only. Read ownership, price and delivery capacity inside one
   // lock.
   record PurchaseOwner(int cash, int roleClass, int bound, int level) {}
@@ -65,6 +111,62 @@ final class CashShopStore {
       grantStorageRewardInTx(
           connection, characterId, item.oidProduct(), item.productId(), productKey, item.itemCount());
     }
+  }
+
+  static void ensureOrderBindingSchema(P12WaveStateDao stateDao) {
+    if (stateDao == null || stateDao.database() == null) {
+      return;
+    }
+    Database db = stateDao.database();
+    if (Boolean.TRUE.equals(ORDER_BINDING_SCHEMA_READY.get(db))) {
+      return;
+    }
+    boolean ready = stateDao.runAtomic(true, CashShopStore::ensureOrderBindingColumns);
+    if (ready) {
+      ORDER_BINDING_SCHEMA_READY.put(db, Boolean.TRUE);
+    }
+  }
+
+  static void ensureOrderBindingSchema(Database db) {
+    if (db == null || Boolean.TRUE.equals(ORDER_BINDING_SCHEMA_READY.get(db))) {
+      return;
+    }
+    try (Connection connection = db.open()) {
+      if (ensureOrderBindingColumns(connection)) {
+        ORDER_BINDING_SCHEMA_READY.put(db, Boolean.TRUE);
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to migrate cashshop order binding schema", failure);
+    }
+  }
+
+  private static boolean ensureOrderBindingColumns(Connection connection) throws SQLException {
+    boolean hasLog = TradeModels.tableExists(connection, "cash_purchase_log");
+    boolean hasStorage = TradeModels.tableExists(connection, "character_cash_storage");
+    try (Statement st = connection.createStatement()) {
+      if (hasLog) {
+        Set<String> logCols = loadTableColumns(connection, "cash_purchase_log");
+        if (!logCols.contains("paid_cash_point")) {
+          st.execute(
+              "ALTER TABLE cash_purchase_log"
+                  + " ADD COLUMN paid_cash_point INTEGER NOT NULL DEFAULT 0");
+        }
+        if (!logCols.contains("paid_bound_cash_point")) {
+          st.execute(
+              "ALTER TABLE cash_purchase_log"
+                  + " ADD COLUMN paid_bound_cash_point INTEGER NOT NULL DEFAULT 0");
+        }
+      }
+      if (hasStorage) {
+        Set<String> storageCols = loadTableColumns(connection, "character_cash_storage");
+        if (!storageCols.contains("purchase_log_id")) {
+          st.execute(
+              "ALTER TABLE character_cash_storage"
+                  + " ADD COLUMN purchase_log_id INTEGER NOT NULL DEFAULT 0");
+        }
+      }
+    }
+    return hasLog && hasStorage;
   }
 
   static void grantStorageRewardInTx(
@@ -183,6 +285,7 @@ final class CashShopStore {
       int boundAfter)
       throws java.sql.SQLException {
     ensurePurchaseRefundSchema(connection);
+    ensureOrderBindingColumns(connection);
     try (var updateAccount =
         connection.prepareStatement(
             "UPDATE account SET cash_point=cash_point-?,bound_cash_point=bound_cash_point-? WHERE"
@@ -196,44 +299,13 @@ final class CashShopStore {
         throw new IllegalStateException("Wallet changed while checking out");
       }
     }
-    boolean hasAt = loadTableColumns(connection, "cash_purchase_log").contains("at");
-    String insertLogSql =
-        hasAt
-            ? "INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,"
-                + "cash_point_after,result,at) VALUES(?,?,?,?,?,'OK',?)"
-            : "INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,"
-                + "cash_point_after,result) VALUES(?,?,?,?,?,'OK')";
-    try (var insertLog = connection.prepareStatement(insertLogSql)) {
-      insertLog.setLong(1, account);
-      insertLog.setLong(2, character);
-      insertLog.setString(3, id);
-      insertLog.setInt(4, price);
-      insertLog.setInt(5, cashAfter);
-      if (hasAt) {
-        insertLog.setString(6, DailyGrants.now().format(LOG_TS_FORMAT));
-      }
-      insertLog.executeUpdate();
-    }
-    long purchaseLogId = P12EntitlementTransactions.lastInsertRowId(connection);
+    long purchaseLogId =
+        insertPurchaseLogInTx(
+            connection, account, character, id, price, cashAfter, "OK", cashCost, boundCost);
     if (purchaseLogId <= 0L) {
-      throw new IllegalStateException("Failed to obtain purchase log id");
+      throw new SQLException("Missing inserted purchase_log_id");
     }
-    int slot = InventoryStorageStore.nextSlotIndex(connection, character, "PURCHASE");
-    try (var insertStorage =
-        connection.prepareStatement(
-            "INSERT INTO"
-                + " character_cash_storage(character_id,item_row_id,item_id,product_id,"
-                + "status,tab,slot_index,stack_count,purchase_log_id)"
-                + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?,?)")) {
-      insertStorage.setLong(1, character);
-      insertStorage.setLong(2, offer.itemRowId());
-      insertStorage.setString(3, offer.itemId());
-      insertStorage.setString(4, id);
-      insertStorage.setInt(5, slot);
-      insertStorage.setInt(6, offer.units());
-      insertStorage.setLong(7, purchaseLogId);
-      insertStorage.executeUpdate();
-    }
+    insertPurchasedStorageInTx(connection, character, id, offer, purchaseLogId);
     long storageId = P12EntitlementTransactions.lastInsertRowId(connection);
     if (storageId <= 0L) {
       throw new IllegalStateException("Failed to resolve purchase order binding ids");
@@ -253,6 +325,74 @@ final class CashShopStore {
     }
     org.jfzr.economy.zenith.CashPointJournal.consume(
         connection, 0xC30D, null, account, "cash_shop", cashCost, boundCost, cashAfter, boundAfter);
+  }
+
+  private static long insertPurchaseLogInTx(
+      Connection connection,
+      long account,
+      long character,
+      String productId,
+      int price,
+      int cashAfter,
+      String result,
+      int paidCash,
+      int paidBound)
+      throws SQLException {
+    Set<String> cols = loadTableColumns(connection, "cash_purchase_log");
+    boolean hasSplit = cols.contains("paid_cash_point") && cols.contains("paid_bound_cash_point");
+    String sql =
+        hasSplit
+            ? "INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,"
+                + "cash_point_after,result,paid_cash_point,paid_bound_cash_point)"
+                + " VALUES(?,?,?,?,?,?,?,?)"
+            : "INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,"
+                + "cash_point_after,result) VALUES(?,?,?,?,?,?)";
+    try (var insertLog = connection.prepareStatement(sql)) {
+      insertLog.setLong(1, account);
+      insertLog.setLong(2, character);
+      insertLog.setString(3, productId);
+      insertLog.setInt(4, price);
+      insertLog.setInt(5, cashAfter);
+      insertLog.setString(6, result);
+      if (hasSplit) {
+        insertLog.setInt(7, paidCash);
+        insertLog.setInt(8, paidBound);
+      }
+      insertLog.executeUpdate();
+    }
+    return P12EntitlementTransactions.lastInsertRowId(connection);
+  }
+
+  private static void insertPurchasedStorageInTx(
+      Connection connection,
+      long character,
+      String productId,
+      CashShopCatalogPolicy.Offer offer,
+      long purchaseLogId)
+      throws SQLException {
+    int slot = InventoryStorageStore.nextSlotIndex(connection, character, "PURCHASE");
+    Set<String> cols = loadTableColumns(connection, "character_cash_storage");
+    boolean hasLogId = cols.contains("purchase_log_id");
+    String sql =
+        hasLogId
+            ? "INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,"
+                + "status,tab,slot_index,stack_count,purchase_log_id)"
+                + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?,?)"
+            : "INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,"
+                + "status,tab,slot_index,stack_count)"
+                + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?)";
+    try (var insertStorage = connection.prepareStatement(sql)) {
+      insertStorage.setLong(1, character);
+      insertStorage.setLong(2, offer.itemRowId());
+      insertStorage.setString(3, offer.itemId());
+      insertStorage.setString(4, productId);
+      insertStorage.setInt(5, slot);
+      insertStorage.setInt(6, offer.units());
+      if (hasLogId) {
+        insertStorage.setLong(7, purchaseLogId);
+      }
+      insertStorage.executeUpdate();
+    }
   }
 
   static FeatureService.Result performSoloPurchase(
@@ -296,6 +436,7 @@ final class CashShopStore {
     if (!owner.db.solo().enabled()) {
       throw new IllegalStateException("Solo purchase requires the solo profile");
     }
+    ensureOrderBindingSchema(owner.db);
     P12EntitlementTransactions.ensurePointLedgerSchema(owner.db);
     try (var connection = owner.db.open()) {
       return SqliteTx.withTransaction(
@@ -312,6 +453,8 @@ final class CashShopStore {
     if (stateDao == null || characterId <= 0 || storageIdOrOrderId <= 0L) {
       return false;
     }
+    ensureOrderBindingSchema(stateDao);
+    P12EntitlementTransactions.ensurePointLedgerSchema(stateDao);
     try {
       return stateDao.runAtomic(
           true,
@@ -337,24 +480,27 @@ final class CashShopStore {
     if (row.stackCount() <= 0 || row.stackCount() < meta.itemCount()) {
       throw new BusinessRejectionException("Partially split storage item cannot be refunded");
     }
+    long now = System.currentTimeMillis();
     int refundAmount =
         loadRefundablePaidAmount(
             connection, resolvedAccount, characterId, row.productId(), row.purchaseLogId());
+    voidOrBlockOrderRebateInTx(connection, resolvedAccount, row.purchaseLogId(), now);
     OrderRefundMeta order =
         loadRefundableOrderIfPresent(
             connection, row.storageId(), resolvedAccount, characterId, row.productId());
-    int pricePoint = refundAmount;
-    int cashRefund = refundAmount;
-    int boundRefund = 0;
+    RefundSplit split;
     if (order != null) {
       if (order.purchaseLogId() != row.purchaseLogId()) {
         throw new BusinessRejectionException("Purchase order log binding mismatch");
       }
       markOrderMetaRefunded(
           connection, row.storageId(), resolvedAccount, characterId, row.productId());
-      pricePoint = order.pricePoint();
-      cashRefund = order.cashRefund();
-      boundRefund = order.boundRefund();
+      split = new RefundSplit(order.cashRefund(), order.boundRefund());
+    } else {
+      RefundSplit loaded =
+          loadOrderRefundSplit(
+              connection, resolvedAccount, characterId, row.productId(), row.purchaseLogId());
+      split = loaded.total() > 0 ? loaded : new RefundSplit(refundAmount, 0);
     }
     markStorageRefunded(connection, row.storageId(), characterId);
     markPurchaseLogRefunded(
@@ -364,12 +510,21 @@ final class CashShopStore {
         characterId,
         row.productId(),
         row.storageId());
-    int cashAfter = creditRefundCash(connection, resolvedAccount, cashRefund, boundRefund);
+    RefundBalanceAfter after = creditRefundBalances(connection, resolvedAccount, split);
     if (meta.hasSoldCount()) {
       decrementSoldCount(connection, row.productId());
     }
-    insertRefundLog(
-        connection, resolvedAccount, characterId, row.productId(), pricePoint, cashAfter);
+    insertRefundLog(connection, resolvedAccount, characterId, row.productId(), split, after.cashAfter());
+    recordCashCreditJournalInTx(
+        connection,
+        P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+        null,
+        resolvedAccount,
+        "cash_shop",
+        split.cashAmount(),
+        split.boundAmount(),
+        after.cashAfter(),
+        after.boundAfter());
     return true;
   }
 
@@ -377,6 +532,14 @@ final class CashShopStore {
       long storageId, String productId, int stackCount, long purchaseLogId) {}
 
   private record ProductRefundMeta(int itemCount, boolean hasSoldCount) {}
+
+  private record RefundSplit(int cashAmount, int boundAmount) {
+    int total() {
+      return Math.addExact(cashAmount, boundAmount);
+    }
+  }
+
+  private record RefundBalanceAfter(int cashAfter, int boundAfter) {}
 
   private record OrderRefundMeta(
       long purchaseLogId, int pricePoint, int cashRefund, int boundRefund) {}
@@ -569,6 +732,133 @@ final class CashShopStore {
     }
   }
 
+  private static void voidOrBlockOrderRebateInTx(
+      Connection connection, long accountId, long purchaseLogId, long now) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_cashshop_point_ledger")) {
+      return;
+    }
+    String status = null;
+    String readSql =
+        "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id = ? AND account_id = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(readSql)) {
+      stmt.setLong(1, purchaseLogId);
+      stmt.setLong(2, accountId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (rows.next()) {
+          status = rows.getString(1);
+        }
+      }
+    }
+    if (status == null) {
+      return;
+    }
+    if ("CLAIMED".equalsIgnoreCase(status)) {
+      throw new BusinessRejectionException("Order rebate already claimed");
+    }
+    if (!"PENDING".equalsIgnoreCase(status)) {
+      return;
+    }
+    boolean hasUpdatedAt = loadTableColumns(connection, "p12_cashshop_point_ledger").contains("updated_at");
+    String voidSql =
+        hasUpdatedAt
+            ? "UPDATE p12_cashshop_point_ledger SET status = 'VOIDED', updated_at = ?"
+                + " WHERE purchase_log_id = ? AND account_id = ? AND status = 'PENDING'"
+            : "UPDATE p12_cashshop_point_ledger SET status = 'VOIDED'"
+                + " WHERE purchase_log_id = ? AND account_id = ? AND status = 'PENDING'";
+    try (PreparedStatement stmt = connection.prepareStatement(voidSql)) {
+      int idx = 1;
+      if (hasUpdatedAt) {
+        stmt.setLong(idx++, now);
+      }
+      stmt.setLong(idx++, purchaseLogId);
+      stmt.setLong(idx, accountId);
+      if (stmt.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Rebate ledger status changed concurrently");
+      }
+    }
+  }
+
+  private static void rejectLegacyCancelIfPendingRebate(
+      Connection connection, long accountId, String productId) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_cashshop_point_ledger")) {
+      return;
+    }
+    long oidProduct = P12EntitlementTransactions.resolveOidProduct(connection, productId);
+    String sql =
+        "SELECT COUNT(*) FROM p12_cashshop_point_ledger l"
+            + " LEFT JOIN cash_purchase_log p ON p.id = l.purchase_log_id"
+            + " WHERE l.account_id = ? AND l.status = 'PENDING'"
+            + " AND (p.product_id = ? OR (p.id IS NULL AND (l.oid_product = ? OR l.oid_product = 0)))";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, accountId);
+      stmt.setString(2, productId);
+      stmt.setLong(3, oidProduct);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (rows.next() && rows.getLong(1) > 0L) {
+          throw new BusinessRejectionException("Legacy cancel blocked while pending rebates exist");
+        }
+      }
+    }
+  }
+
+  private static RefundSplit loadOrderRefundSplit(
+      Connection connection, long accountId, int characterId, String productId, long purchaseLogId)
+      throws SQLException {
+    Set<String> cols = loadTableColumns(connection, "cash_purchase_log");
+    boolean hasSplit = cols.contains("paid_cash_point") && cols.contains("paid_bound_cash_point");
+    String sql =
+        hasSplit
+            ? "SELECT price_point, COALESCE(paid_cash_point, 0), COALESCE(paid_bound_cash_point, 0)"
+                + " FROM cash_purchase_log"
+                + " WHERE id = ? AND account_id = ? AND character_id = ? AND product_id = ? AND result = 'OK'"
+            : "SELECT price_point, 0, 0 FROM cash_purchase_log"
+                + " WHERE id = ? AND account_id = ? AND character_id = ? AND product_id = ? AND result = 'OK'";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, purchaseLogId);
+      stmt.setLong(2, accountId);
+      stmt.setInt(3, characterId);
+      stmt.setString(4, productId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Bound purchase log not found");
+        }
+        int pricePoint = rows.getInt(1);
+        int paidCash = rows.getInt(2);
+        int paidBound = rows.getInt(3);
+        if (pricePoint <= 0 || paidCash < 0 || paidBound < 0) {
+          throw new BusinessRejectionException("Invalid original payment split");
+        }
+        if (paidCash == 0 && paidBound == 0) {
+          return new RefundSplit(pricePoint, 0);
+        }
+        if (Math.addExact(paidCash, paidBound) > pricePoint) {
+          throw new BusinessRejectionException("Corrupted payment split exceeds price");
+        }
+        return new RefundSplit(paidCash, paidBound);
+      }
+    }
+  }
+
+  private static RefundSplit loadLegacyRefundSplit(
+      Connection connection, long accountId, int characterId, String productId) throws SQLException {
+    String countSql =
+        "SELECT SUM(CASE WHEN result = 'OK' THEN 1 ELSE 0 END),"
+            + " SUM(CASE WHEN result = 'REFUND' THEN 1 ELSE 0 END)"
+            + " FROM cash_purchase_log WHERE account_id = ? AND character_id = ? AND product_id = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(countSql)) {
+      stmt.setLong(1, accountId);
+      stmt.setInt(2, characterId);
+      stmt.setString(3, productId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next() || rows.getLong(1) <= rows.getLong(2)) {
+          throw new BusinessRejectionException("No refundable purchase log");
+        }
+      }
+    }
+    return new RefundSplit(
+        loadRefundablePaidAmount(connection, accountId, characterId, productId, 0L), 0);
+  }
+
   private static int loadRefundablePaidAmount(
       Connection connection,
       long accountId,
@@ -679,18 +969,40 @@ final class CashShopStore {
     }
   }
 
-  private static int creditRefundCash(
-      Connection connection, long accountId, int cashRefund, int boundRefund) throws SQLException {
+  private static RefundBalanceAfter creditRefundBalances(
+      Connection connection, long accountId, RefundSplit split) throws SQLException {
+    int cashRefund = split.cashAmount();
+    int boundRefund = split.boundAmount();
     if (cashRefund < 0 || boundRefund < 0 || (cashRefund == 0 && boundRefund == 0)) {
       throw new BusinessRejectionException("Invalid original payment amount");
     }
-    boolean hasBound = TradeModels.columnExists(connection, "account", "bound_cash_point");
+    boolean hasBound = loadTableColumns(connection, "account").contains("bound_cash_point");
     if (boundRefund > 0 && !hasBound) {
       throw new BusinessRejectionException("Bound cash column unavailable");
     }
     verifyRefundOverflow(connection, accountId, cashRefund, boundRefund, hasBound);
     applyRefundUpdate(connection, accountId, cashRefund, boundRefund);
-    return readAccountCashChecked(connection, accountId);
+    String readSql =
+        hasBound
+            ? "SELECT cash_point, COALESCE(bound_cash_point, 0) FROM account WHERE id = ?"
+            : "SELECT cash_point, 0 FROM account WHERE id = ?";
+    try (PreparedStatement read = connection.prepareStatement(readSql)) {
+      read.setLong(1, accountId);
+      try (ResultSet rows = read.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Account missing after refund");
+        }
+        long afterCash = rows.getLong(1);
+        long afterBound = rows.getLong(2);
+        if (afterCash < 0L
+            || afterCash > Integer.MAX_VALUE
+            || afterBound < 0L
+            || afterBound > Integer.MAX_VALUE) {
+          throw new BusinessRejectionException("Account cash balance would overflow");
+        }
+        return new RefundBalanceAfter((int) afterCash, (int) afterBound);
+      }
+    }
   }
 
   private static void verifyRefundOverflow(
@@ -722,7 +1034,7 @@ final class CashShopStore {
 
   private static void applyRefundUpdate(
       Connection connection, long accountId, int cashRefund, int boundRefund) throws SQLException {
-    if (boundRefund > 0) {
+    if (cashRefund > 0 && boundRefund > 0) {
       String sql =
           "UPDATE account SET cash_point = cash_point + ?,"
               + " bound_cash_point = COALESCE(bound_cash_point, 0) + ?"
@@ -738,35 +1050,30 @@ final class CashShopStore {
           throw new BusinessRejectionException("Account cash balance would overflow");
         }
       }
-      return;
-    }
-    String sql =
-        "UPDATE account SET cash_point = cash_point + ?"
-            + " WHERE id = ? AND cash_point >= 0 AND cash_point <= ?";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setInt(1, cashRefund);
-      stmt.setLong(2, accountId);
-      stmt.setInt(3, Integer.MAX_VALUE - cashRefund);
-      if (stmt.executeUpdate() != 1) {
-        throw new BusinessRejectionException("Account cash balance would overflow");
-      }
-    }
-  }
-
-  private static int readAccountCashChecked(Connection connection, long accountId)
-      throws SQLException {
-    try (PreparedStatement read =
-        connection.prepareStatement("SELECT cash_point FROM account WHERE id = ?")) {
-      read.setLong(1, accountId);
-      try (ResultSet rows = read.executeQuery()) {
-        if (!rows.next()) {
-          throw new BusinessRejectionException("Account refund update failed");
-        }
-        long after = rows.getLong(1);
-        if (after < 0L || after > Integer.MAX_VALUE) {
+    } else if (cashRefund > 0) {
+      String sql =
+          "UPDATE account SET cash_point = cash_point + ?"
+              + " WHERE id = ? AND cash_point >= 0 AND cash_point <= ?";
+      try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+        stmt.setInt(1, cashRefund);
+        stmt.setLong(2, accountId);
+        stmt.setInt(3, Integer.MAX_VALUE - cashRefund);
+        if (stmt.executeUpdate() != 1) {
           throw new BusinessRejectionException("Account cash balance would overflow");
         }
-        return (int) after;
+      }
+    } else if (boundRefund > 0) {
+      String sql =
+          "UPDATE account SET bound_cash_point = COALESCE(bound_cash_point, 0) + ?"
+              + " WHERE id = ? AND COALESCE(bound_cash_point, 0) >= 0"
+              + " AND COALESCE(bound_cash_point, 0) <= ?";
+      try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+        stmt.setInt(1, boundRefund);
+        stmt.setLong(2, accountId);
+        stmt.setInt(3, Integer.MAX_VALUE - boundRefund);
+        if (stmt.executeUpdate() != 1) {
+          throw new BusinessRejectionException("Account cash balance would overflow");
+        }
       }
     }
   }
@@ -787,19 +1094,226 @@ final class CashShopStore {
       long accountId,
       int characterId,
       String productId,
-      int refundAmount,
+      RefundSplit split,
       int cashAfter)
       throws SQLException {
-    String sql =
-        "INSERT INTO cash_purchase_log(account_id, character_id, product_id, price_point,"
-            + " cash_point_after, result) VALUES(?, ?, ?, ?, ?, 'REFUND')";
+    insertPurchaseLogInTx(
+        connection,
+        accountId,
+        characterId,
+        productId,
+        -split.total(),
+        cashAfter,
+        "REFUND",
+        -split.cashAmount(),
+        -split.boundAmount());
+  }
+
+  static void recordCashCreditJournalInTx(
+      Connection connection,
+      int opcode,
+      String requestKey,
+      long accountId,
+      String source,
+      long cashAmount,
+      long boundAmount,
+      long cashAfter,
+      long boundAfter)
+      throws SQLException {
+    if (!UnifiedGameLedgerRepository.enabled()) {
+      return;
+    }
+    validateCreditJournalArgs(opcode, accountId, source, cashAmount, boundAmount, cashAfter, boundAfter);
+    assertAccountCreditBalances(connection, accountId, cashAmount, boundAmount, cashAfter, boundAfter);
+    installCashJournalTables(connection);
+    long timestamp = System.currentTimeMillis();
+    long txId = openCashJournalTx(connection, timestamp, opcode, requestKey);
+    String sourceAccount = "system:" + source;
+    String sinkAccount = "account:" + accountId;
+    int pair = 0;
+    if (cashAmount > 0L) {
+      postCashCreditLeg(
+          connection, txId, timestamp, opcode, sourceAccount, sinkAccount, "CASH", cashAmount, cashAfter, ++pair);
+    }
+    if (boundAmount > 0L) {
+      postCashCreditLeg(
+          connection, txId, timestamp, opcode, sourceAccount, sinkAccount, "BOUND_CASH", boundAmount, boundAfter, ++pair);
+    }
+  }
+
+  private static void validateCreditJournalArgs(
+      int opcode,
+      long accountId,
+      String source,
+      long cashAmount,
+      long boundAmount,
+      long cashAfter,
+      long boundAfter) {
+    if (opcode < 1 || opcode > 65535 || accountId <= 0L || source == null || source.isBlank()) {
+      throw new BusinessRejectionException("Invalid cash credit journal metadata");
+    }
+    if (cashAmount < 0L
+        || boundAmount < 0L
+        || (cashAmount == 0L && boundAmount == 0L)
+        || cashAmount > Integer.MAX_VALUE
+        || boundAmount > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("Invalid cash credit journal amount");
+    }
+    if ((cashAmount > 0L && cashAfter < 0L) || (boundAmount > 0L && boundAfter < 0L)) {
+      throw new BusinessRejectionException("Negative cash balance after credit");
+    }
+  }
+
+  private static void assertAccountCreditBalances(
+      Connection connection,
+      long accountId,
+      long cashAmount,
+      long boundAmount,
+      long cashAfter,
+      long boundAfter)
+      throws SQLException {
+    if (cashAmount > 0L) {
+      long matched =
+          queryScalar(
+              connection,
+              "SELECT count(*) FROM account WHERE id=? AND typeof(cash_point)='integer' AND cash_point=?",
+              accountId,
+              cashAfter);
+      if (matched != 1L) {
+        throw new BusinessRejectionException("Cash point credit postcondition failed");
+      }
+    }
+    if (boundAmount > 0L) {
+      long matched =
+          queryScalar(
+              connection,
+              "SELECT count(*) FROM account WHERE id=? AND typeof(bound_cash_point)='integer'"
+                  + " AND bound_cash_point=?",
+              accountId,
+              boundAfter);
+      if (matched != 1L) {
+        throw new BusinessRejectionException("Bound cash point credit postcondition failed");
+      }
+    }
+  }
+
+  private static void installCashJournalTables(Connection connection) throws SQLException {
+    try (Statement statement = connection.createStatement()) {
+      try (ResultSet rows = statement.executeQuery("PRAGMA foreign_keys")) {
+        if (!rows.next() || rows.getInt(1) != 1) {
+          throw new SQLException("Cash ledger requires SQLite foreign keys");
+        }
+      }
+      if (TradeModels.tableExists(connection, "economy_cash_double_entry_journal")) {
+        return;
+      }
+      statement.execute(CREATE_CASH_TX);
+      statement.execute(CREATE_CASH_JOURNAL);
+      statement.execute(CREATE_CASH_SYSTEM_ACCOUNT);
+      installImmutableTriggers(
+          statement,
+          "economy_cash_double_entry_journal",
+          "tx_id=NEW.tx_id AND pair_no=NEW.pair_no AND side=NEW.side");
+      installImmutableTriggers(
+          statement, "economy_cash_ledger_tx", "tx_id=NEW.tx_id OR request_key=NEW.request_key");
+    }
+  }
+
+  private static void installImmutableTriggers(
+      Statement statement, String table, String duplicate) throws SQLException {
+    for (String action : new String[] {"UPDATE", "DELETE", "INSERT"}) {
+      String guard =
+          "INSERT".equals(action)
+              ? " WHEN EXISTS(SELECT 1 FROM " + table + " WHERE " + duplicate + ")"
+              : "";
+      String name = table + "_immutable_" + action;
+      statement.execute(
+          "CREATE TRIGGER IF NOT EXISTS "
+              + name
+              + " BEFORE "
+              + action
+              + " ON "
+              + table
+              + guard
+              + " BEGIN SELECT RAISE(ABORT,'Immutable economy record'); END");
+    }
+  }
+
+  private static long openCashJournalTx(
+      Connection connection, long timestamp, int opcode, String requestKey) throws SQLException {
+    if (requestKey != null
+        && queryScalar(
+                connection,
+                "SELECT count(*) FROM economy_cash_ledger_tx WHERE request_key=?",
+                requestKey)
+            != 0L) {
+      throw new BusinessRejectionException("Duplicate cash credit settlement");
+    }
+    return queryScalar(
+        connection,
+        "INSERT INTO economy_cash_ledger_tx(timestamp_ms,reason_opcode,request_key)"
+            + " VALUES(?,?,?) ON CONFLICT(request_key) DO NOTHING RETURNING tx_id",
+        timestamp,
+        opcode,
+        requestKey);
+  }
+
+  private static void postCashCreditLeg(
+      Connection connection,
+      long txId,
+      long timestamp,
+      int opcode,
+      String sourceAccount,
+      String sinkAccount,
+      String asset,
+      long amount,
+      long sinkAfter,
+      int pair)
+      throws SQLException {
+    long sourceAfter =
+        queryScalar(
+            connection,
+            "INSERT INTO economy_cash_system_account(account,asset,balance) VALUES(?,?,?)"
+                + " ON CONFLICT(account,asset) DO UPDATE SET balance=balance+excluded.balance"
+                + " RETURNING balance",
+            sourceAccount,
+            asset,
+            -amount);
+    String insertPair =
+        "INSERT INTO economy_cash_double_entry_journal"
+            + " (tx_id,timestamp_ms,source_account,sink_account,asset_type,"
+            + "  delta_amount,reason_opcode,balance_after,pair_no,side)"
+            + " VALUES (?1,?2,?3,?4,?5,-?6,?7,?8,?9,-1),"
+            + "        (?1,?2,?3,?4,?5, ?6,?7,?10,?9,1)";
+    try (PreparedStatement stmt = connection.prepareStatement(insertPair)) {
+      stmt.setLong(1, txId);
+      stmt.setLong(2, timestamp);
+      stmt.setString(3, sourceAccount);
+      stmt.setString(4, sinkAccount);
+      stmt.setString(5, asset);
+      stmt.setLong(6, amount);
+      stmt.setInt(7, opcode);
+      stmt.setLong(8, sourceAfter);
+      stmt.setInt(9, pair);
+      stmt.setLong(10, sinkAfter);
+      if (stmt.executeUpdate() != 2) {
+        throw new SQLException("Incomplete cash credit/debit pair");
+      }
+    }
+  }
+
+  private static long queryScalar(Connection connection, String sql, Object... args)
+      throws SQLException {
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, accountId);
-      stmt.setInt(2, characterId);
-      stmt.setString(3, productId);
-      stmt.setInt(4, -refundAmount);
-      stmt.setInt(5, cashAfter);
-      stmt.executeUpdate();
+      for (int i = 0; i < args.length; i++) {
+        stmt.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Expected scalar cash journal row");
+        }
+        return rows.getLong(1);
+      }
     }
   }
 
@@ -823,6 +1337,7 @@ final class CashShopStore {
       int logPurchaseIndex,
       int inputLogPurchaseIndex,
       String inputLogPurchaseKey) {
+    ensureOrderBindingSchema(owner.db);
     boolean recordRebate = "OK".equals(inputLogPurchaseKey) && logPurchaseIndex > 0;
     if (recordRebate) {
       P12EntitlementTransactions.ensurePointLedgerSchema(owner.db);
@@ -831,20 +1346,22 @@ final class CashShopStore {
       SqliteTx.withTransaction(
           connection,
           txConn -> {
-            try (PreparedStatement insertCashPurchaseLog =
-                txConn.prepareStatement(
-                    "INSERT INTO cash_purchase_log(account_id, character_id, product_id, price_point,"
-                        + " cash_point_after, result) VALUES(?,?,?,?,?,?)")) {
-              insertCashPurchaseLog.setLong(1, logPurchaseId);
-              insertCashPurchaseLog.setLong(2, inputLogPurchaseId);
-              insertCashPurchaseLog.setString(3, logPurchaseKey);
-              insertCashPurchaseLog.setInt(4, logPurchaseIndex);
-              insertCashPurchaseLog.setInt(5, inputLogPurchaseIndex);
-              insertCashPurchaseLog.setString(6, inputLogPurchaseKey);
-              insertCashPurchaseLog.executeUpdate();
-            }
+            int paidCash = recordRebate ? logPurchaseIndex : 0;
+            long purchaseLogId =
+                insertPurchaseLogInTx(
+                    txConn,
+                    logPurchaseId,
+                    inputLogPurchaseId,
+                    logPurchaseKey,
+                    logPurchaseIndex,
+                    inputLogPurchaseIndex,
+                    inputLogPurchaseKey,
+                    paidCash,
+                    0);
             if (recordRebate) {
-              long purchaseLogId = P12EntitlementTransactions.lastInsertRowId(txConn);
+              if (purchaseLogId <= 0L) {
+                throw new SQLException("Missing inserted purchase_log_id");
+              }
               long oidProduct = P12EntitlementTransactions.resolveOidProduct(txConn, logPurchaseKey);
               P12EntitlementTransactions.recordPointRebateInTx(
                   txConn,
@@ -862,6 +1379,7 @@ final class CashShopStore {
       FeatureDb.log.warn(
           "[feature] \u8d2d\u4e70\u65e5\u5fd7\u5199\u5165\u5931\u8d25: {}",
           currentFailure.getMessage());
+      throw new IllegalStateException("Purchase log write failed", currentFailure);
     }
   }
 }

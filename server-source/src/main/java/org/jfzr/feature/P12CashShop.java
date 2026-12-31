@@ -196,7 +196,7 @@ final class P12CashShop {
       return;
     }
     if (opcode == OP_CASHSHOP_CANCEL_PURCHASE) {
-      handleCancelPurchase(stateDao, characterId, packet, overrides);
+      handleCancelPurchase(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_CASHSHOP_DELETE_EXPIRED_EVENT) {
@@ -338,14 +338,19 @@ final class P12CashShop {
   }
 
   private static void handleCancelPurchase(
-      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
     long storageId = 0L;
     if (packet.bodyLength() >= 8) {
       storageId = new PacketReader(packet.body()).u64();
     } else if (packet.bodyLength() >= 4) {
       storageId = new PacketReader(packet.body()).u32();
     }
-    boolean refunded = CashShopStore.cancelPurchase(stateDao, 0L, characterId, storageId);
+    long accountId = clientSession != null ? clientSession.accountId() : 0L;
+    boolean refunded = CashShopStore.cancelPurchase(stateDao, accountId, characterId, storageId);
     overrides.put("Result", refunded ? 0 : 1);
   }
 
