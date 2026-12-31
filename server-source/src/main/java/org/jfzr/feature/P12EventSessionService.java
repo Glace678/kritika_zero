@@ -324,6 +324,22 @@ public final class P12EventSessionService {
     return P12SessionCaptchaStore.hasPending(characterId);
   }
 
+  public static boolean resendPendingCaptchaIfAny(GameContext context, Session clientSession) {
+    if (context == null || clientSession == null || clientSession.characterId() <= 0) {
+      return false;
+    }
+    Packet pendingPacket =
+        P12SessionCaptchaStore.pendingChallengePacket(clientSession.characterId());
+    if (pendingPacket == null) {
+      return false;
+    }
+    if (clientSession.channel() == null || !clientSession.channel().isActive()) {
+      return false;
+    }
+    context.sendPacket(clientSession, pendingPacket);
+    return true;
+  }
+
   public static void clearCaptchaState(int characterId) {
     P12SessionCaptchaStore.clearCharacter(characterId);
   }

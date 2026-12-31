@@ -81,6 +81,31 @@ final class P12SessionCaptchaStore {
     }
   }
 
+  static Packet pendingChallengePacket(int characterId) {
+    if (characterId <= 0) {
+      return null;
+    }
+    ChallengeState state = CHALLENGES.get(characterId);
+    if (state == null) {
+      return null;
+    }
+    String key;
+    synchronized (state) {
+      long now = clockMs.getAsLong();
+      if (state.expectedKey == null || state.expectedKey.isEmpty() || now > state.expiresAtMs) {
+        CHALLENGES.remove(characterId, state);
+        state.expectedKey = "";
+        state.expiresAtMs = 0L;
+        state.failCount = 0;
+        state.cooldownUntilMs = 0L;
+        return null;
+      }
+      key = state.expectedKey;
+    }
+    return P12BinaryWireCodec.encodeS2c(
+        P12EventSessionService.OP_ISSUE_CAPTCHA, Map.of("Key", key));
+  }
+
   static Packet issueChallenge(P12WaveStateDao stateDao, int characterId, String explicitKey) {
     if (characterId <= 0) {
       throw new IllegalArgumentException("characterId must be positive");

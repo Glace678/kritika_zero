@@ -55,6 +55,8 @@ import org.jfzr.feature.AdminDbConsole;
 import org.jfzr.feature.P12CombatReports;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12EconomyService;
+import org.jfzr.feature.P12EventSessionService;
+import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.GameHandler;
@@ -64,9 +66,11 @@ import org.jfzr.launcher.LauncherApi;
 import org.jfzr.protocol.LoginBusinessFrames;
 import org.jfzr.party.PartyRuntimeService;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.RoleProtocolDefaults;
 import org.jfzr.session.AccountRegistry;
 import org.jfzr.session.Session;
@@ -125,6 +129,7 @@ public final class PhaseASecurityRegression {
       testAccountSessionExclusivity(dir);
 
       testUnselectedCharacterGate(dir);
+      testPendingCaptchaDispatchGateAndReloginResend(dir);
       testGatewayEntryAndRelogonGuard(dir);
       testAccountLoginNocaseAndLauncherBan(dir);
     } finally {
@@ -2189,6 +2194,307 @@ public final class PhaseASecurityRegression {
         "valid character OP_RETURN_VILLAGE returns to village and emits 0x2B67: " + returnOps);
   }
 
+  private static void testPendingCaptchaDispatchGateAndReloginResend(Path dir) throws Exception {
+    Path captchaDbPath = dir.resolve("captcha-gate.db");
+    Path resMinimal = Path.of("resource-minimal");
+    if (!Files.isDirectory(resMinimal)) {
+      resMinimal = Path.of("../resource-minimal");
+    }
+    ServerConfig config = new ServerConfig(
+        "127.0.0.1", 23333, 23332, 23331, captchaDbPath.toString(),
+        resMinimal.toAbsolutePath().toString(),
+        ServerConfig.FrameMode.FRAMED, 4096, "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+        false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "", SoloBalance.VANILLA);
+    Database captchaDb = new Database(config.databasePath(), SoloBalance.VANILLA);
+    GameContext ctx = null;
+    try {
+      seedGateDb(captchaDb);
+      try (Connection gc = captchaDb.open(); Statement gst = gc.createStatement()) {
+        gst.execute("CREATE TABLE IF NOT EXISTS guild_rule(key TEXT PRIMARY KEY, value TEXT NOT NULL, source TEXT NOT NULL)");
+        gst.execute("CREATE TABLE IF NOT EXISTS game_guild(id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT NOT NULL UNIQUE, promotion TEXT NOT NULL DEFAULT '', master_character_id INTEGER, level INTEGER NOT NULL DEFAULT 1, capacity INTEGER NOT NULL DEFAULT 30, novice INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, notice_title TEXT NOT NULL DEFAULT '', notice_content TEXT NOT NULL DEFAULT '', notice_writer TEXT NOT NULL DEFAULT '', notice_time INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+        gst.execute("CREATE TABLE IF NOT EXISTS guild_member(character_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, grade TEXT NOT NULL, memo TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', contribution INTEGER NOT NULL DEFAULT 0, coin INTEGER NOT NULL DEFAULT 0, joined_at INTEGER NOT NULL)");
+        gst.execute("CREATE TABLE IF NOT EXISTS guild_application(guild_id INTEGER NOT NULL, character_id INTEGER NOT NULL, memo TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY(guild_id, character_id))");
+        gst.execute("CREATE TABLE IF NOT EXISTS guild_invitation(guild_id INTEGER NOT NULL, character_id INTEGER NOT NULL, inviter_id INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(guild_id, character_id))");
+        gst.execute("CREATE TABLE IF NOT EXISTS character_novice_guild(character_id INTEGER PRIMARY KEY, state TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+        gst.execute("INSERT OR IGNORE INTO guild_rule(key, value, source) VALUES('novice_join_level','1','test'),('novice_leave_level','50','test'),('novice_id','novice_guild','test'),('novice_capacity','100','test'),('novice_level','1','test'),('novice_name','Novice','test'),('novice_master','Master','test'),('novice_notice_title','','test'),('novice_notice_content','','test')");
+        gst.execute("INSERT OR IGNORE INTO game_guild(guild_id, level, capacity, novice, hidden) VALUES('novice_guild', 1, 100, 1, 1)");
+        gst.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion(character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+        gst.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo(ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+        gst.execute("INSERT INTO InventoryExtendLevelInfo(ExpandLevel, SlotSize, CashInventoryNumber, src_file) VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+        gst.execute("CREATE TABLE IF NOT EXISTS fatigue_rule(id INTEGER PRIMARY KEY CHECK(id=1), base_max INTEGER NOT NULL, source TEXT NOT NULL)");
+        gst.execute("CREATE TABLE IF NOT EXISTS vip_fatigue_rule(vip_step TEXT NOT NULL, step_level INTEGER NOT NULL, bonus INTEGER NOT NULL, source TEXT NOT NULL, PRIMARY KEY(vip_step, step_level))");
+        gst.execute("CREATE TABLE IF NOT EXISTS character_fatigue(character_id INTEGER PRIMARY KEY, business_day TEXT NOT NULL, base_spent INTEGER NOT NULL DEFAULT 0, membership_spent INTEGER NOT NULL DEFAULT 0)");
+        gst.execute("INSERT OR IGNORE INTO fatigue_rule(id, base_max, source) VALUES(1, 100, 'test')");
+        gst.execute("CREATE TABLE IF NOT EXISTS character_progression(character_id INTEGER PRIMARY KEY, skill_points INTEGER NOT NULL DEFAULT 0)");
+        gst.execute("CREATE TABLE IF NOT EXISTS tutorial_progress_marker(tutorial_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1)");
+        gst.execute("CREATE TABLE IF NOT EXISTS character_tutorial_state(character_id INTEGER NOT NULL, tutorial_id TEXT NOT NULL, PRIMARY KEY(character_id, tutorial_id))");
+        gst.execute("CREATE TABLE IF NOT EXISTS ui_tutorial_notice_policy(tutorial_id TEXT PRIMARY KEY, suppress_notice INTEGER NOT NULL DEFAULT 0)");
+        gst.execute("CREATE TABLE IF NOT EXISTS character_quest_equip_unlock(character_id INTEGER NOT NULL, equip_part TEXT NOT NULL, PRIMARY KEY(character_id, equip_part))");
+        gst.execute("CREATE TABLE IF NOT EXISTS quest_equip_part_enum(name TEXT PRIMARY KEY, wire_value INTEGER NOT NULL)");
+        gst.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(tab_value INTEGER PRIMARY KEY, scope TEXT NOT NULL DEFAULT 'ROLE', code TEXT NOT NULL DEFAULT 'NORMAL')");
+        gst.execute("CREATE TABLE IF NOT EXISTS Quest(row_id INTEGER PRIMARY KEY, Id TEXT, Category TEXT, src_file TEXT, AcceptNpcId TEXT, CompleteNpcId TEXT)");
+        gst.execute("CREATE TABLE IF NOT EXISTS character_quest(character_id INTEGER NOT NULL, quest_id TEXT NOT NULL, state TEXT NOT NULL, on_notice INTEGER NOT NULL DEFAULT 0, notice_order INTEGER, quest_type TEXT, PRIMARY KEY(character_id, quest_id))");
+        gst.execute("CREATE TABLE IF NOT EXISTS character_quest_objective(character_id INTEGER NOT NULL, quest_id TEXT NOT NULL, condition_type TEXT NOT NULL, condition_key TEXT NOT NULL, required_count INTEGER NOT NULL DEFAULT 0, remaining_count INTEGER NOT NULL DEFAULT 0, approved_stages TEXT NOT NULL DEFAULT '')");
+        gst.execute("CREATE TABLE IF NOT EXISTS character_quest_history(character_id INTEGER NOT NULL, quest_id TEXT NOT NULL, completed_count INTEGER NOT NULL DEFAULT 1, completed_at INTEGER NOT NULL DEFAULT 0, submitted_at INTEGER, archived_at INTEGER, quest_type TEXT, PRIMARY KEY(character_id, quest_id))");
+        gst.execute("CREATE TABLE IF NOT EXISTS quest_rule_definition(quest_id TEXT PRIMARY KEY, category TEXT, definition_xml TEXT)");
+        gst.execute("CREATE TABLE IF NOT EXISTS stage_default_license(class_code TEXT NOT NULL DEFAULT '', stage_id TEXT NOT NULL, difficulty TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'test')");
+        gst.execute("CREATE TABLE IF NOT EXISTS gameplay_setting(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+        gst.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, StageType TEXT, MinimumLevelToGetLicense TEXT, OpenAllDifficultiesByLevelUp TEXT)");
+        gst.execute("CREATE TABLE IF NOT EXISTS quest_stage_license_reward(quest_id TEXT NOT NULL, event TEXT NOT NULL, stage_id TEXT NOT NULL, difficulty TEXT NOT NULL)");
+        gst.execute("CREATE TABLE IF NOT EXISTS character_stage_license(character_id INTEGER NOT NULL, stage_id TEXT NOT NULL, difficulty TEXT NOT NULL, license_type INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT '', granted_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(character_id, stage_id, difficulty))");
+        gst.execute("CREATE TABLE IF NOT EXISTS stage_difficulty_enum(name TEXT PRIMARY KEY, wire_value INTEGER NOT NULL)");
+        gst.execute("CREATE TABLE IF NOT EXISTS character_item_quick_slot(character_id INTEGER NOT NULL, skill_tab INTEGER NOT NULL DEFAULT 0, slot INTEGER NOT NULL, item_id TEXT NOT NULL, PRIMARY KEY(character_id, skill_tab, slot))");
+        try { gst.execute("ALTER TABLE ClassInfo ADD COLUMN DefaultQuest TEXT"); } catch (Exception ignored) {}
+      }
+      org.jfzr.data.RoleProtocolMigration.apply(captchaDb, config.resourceRoot());
+      Constructor<GameContext> ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      ctx = ctor.newInstance(config, captchaDb);
+      GameHandler handler = new GameHandler(ctx);
+      verifyPendingCaptchaDispatchGateAndReloginResend(ctx, handler);
+    } finally {
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        captchaDb.close();
+      }
+      Files.deleteIfExists(captchaDbPath);
+      Files.deleteIfExists(Path.of(captchaDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(captchaDbPath + "-shm"));
+    }
+  }
+
+  private static void verifyPendingCaptchaDispatchGateAndReloginResend(
+      GameContext ctx, GameHandler handler) {
+    java.util.concurrent.atomic.AtomicLong fakeNow =
+        new java.util.concurrent.atomic.AtomicLong(1_700_600_000_000L);
+    P12EventSessionService.setCaptchaClockForTest(fakeNow::get);
+    P12EventSessionService.clearCaptchaStateForTest();
+    try {
+      // 1. Pending captcha blocks OP_STAGE_ENTER (26606), allows 0xABA7 and OP_LOGOFF,
+      //    and resumes OP_STAGE_ENTER immediately after passing 0xABA7.
+      EmbeddedChannel ch1 = new EmbeddedChannel();
+      try {
+        Session s1 = new Session("sec-captcha-1", ch1, Stage.GAME);
+        s1.account("alice");
+        s1.accountId(1L);
+        var role = ctx.characters().findById(1L);
+        check(role != null, "seeded character exists for captcha gate regression");
+        s1.selectCharacter(role);
+        ctx.sessions().add(s1);
+        ctx.sessions().claimAccountOwnership(s1);
+
+        check(P12EventSessionService.issueCaptchaChallenge(ctx, s1), "issue captcha on s1");
+        List<Packet> issuedPackets = drainPackets(ch1, ctx.frameCodec());
+        Packet issue1 =
+            issuedPackets.stream()
+                .filter(p -> p.opcode() == P12EventSessionService.OP_ISSUE_CAPTCHA)
+                .findFirst()
+                .orElse(null);
+        check(issue1 != null, "s1 receives 0x8A67");
+        String key1 =
+            String.valueOf(
+                P12BinaryWireCodec.decodeS2c(
+                        P12EventSessionService.OP_ISSUE_CAPTCHA, issue1.body())
+                    .get("Key"));
+
+        handler.onPacket(s1, new Packet(26606, new byte[0]));
+        check(
+            drainOpcodes(ch1).isEmpty() && s1.currentStage() == null,
+            "pending captcha blocks OP_STAGE_ENTER in GameHandler.dispatchTarget");
+
+        handler.onPacket(
+            s1,
+            new Packet(
+                P12EventSessionService.OP_VALIDATE_CAPTCHA,
+                wrapSignedEnvelope(
+                    P12EventSessionService.OP_VALIDATE_CAPTCHA,
+                    new PacketWriter().bytes(RoleListBuilder.wstr(key1)).toByteArray())));
+        List<Packet> passPackets = drainPackets(ch1, ctx.frameCodec());
+        check(passPackets.size() == 1, "0xABA7 allowed during pending captcha");
+        check(!P12EventSessionService.hasPendingCaptcha(1), "0xABA7 clears pending captcha");
+
+        handler.onPacket(s1, new Packet(26606, new byte[0]));
+        check(
+            drainOpcodes(ch1).contains(42021),
+            "OP_STAGE_ENTER resumes immediately after passing 0xABA7");
+
+        // Re-issue and verify OP_LOGOFF (0x7B9C) is allowed during pending captcha.
+        check(P12EventSessionService.issueCaptchaChallenge(ctx, s1), "re-issue captcha before logoff");
+        drainOpcodes(ch1);
+        handler.onPacket(s1, new Packet(P12EventSessionService.OP_LOGOFF, new byte[0]));
+        check(drainOpcodes(ch1).contains(0xD925), "OP_LOGOFF allowed during pending captcha");
+        check(P12EventSessionService.hasPendingCaptcha(1), "pending captcha survives OP_LOGOFF");
+      } finally {
+        ch1.finishAndReleaseAll();
+      }
+
+      // 2. Relogin via OP_SELECT_PLAYER (36015) resends 0x8A67 and preserves failCount/cooldown.
+      byte[] selectHeroA = RoleListBuilder.wstr("HeroA");
+      String rotatedAfterCooldown;
+      EmbeddedChannel ch2 = new EmbeddedChannel();
+      try {
+        Session s2 = new Session("sec-captcha-2", ch2, Stage.GAME);
+        s2.account("alice");
+        s2.accountId(1L);
+        ctx.sessions().add(s2);
+        ctx.sessions().claimAccountOwnership(s2);
+
+        handler.onPacket(s2, new Packet(36015, selectHeroA));
+        List<Packet> burst2 = drainPackets(ch2, ctx.frameCodec());
+        check(
+            burst2.stream().anyMatch(p -> p.opcode() == P12EventSessionService.OP_ISSUE_CAPTCHA),
+            "relogin OP_SELECT_PLAYER resends pending 0x8A67");
+
+        byte[] wrongAnswer =
+            wrapSignedEnvelope(
+                P12EventSessionService.OP_VALIDATE_CAPTCHA,
+                new PacketWriter().bytes(RoleListBuilder.wstr("BADKEY")).toByteArray());
+        String rotated = "";
+        for (int i = 0; i < 3; i++) {
+          handler.onPacket(
+              s2, new Packet(P12EventSessionService.OP_VALIDATE_CAPTCHA, wrongAnswer));
+          List<Packet> reps = drainPackets(ch2, ctx.frameCodec());
+          check(reps.size() == 1, "wrong 0xABA7 emits reply");
+          Map<String, Object> f =
+              P12BinaryWireCodec.decodeReply(
+                  P12BinaryWireCodec.route(P12EventSessionService.OP_VALIDATE_CAPTCHA),
+                  reps.get(0).body());
+          rotated = String.valueOf(f.get("NewCaptchaKey"));
+        }
+        rotatedAfterCooldown = rotated;
+        handler.onDisconnect(s2);
+        ctx.sessions().remove(s2);
+      } finally {
+        ch2.finishAndReleaseAll();
+      }
+
+      EmbeddedChannel ch3 = new EmbeddedChannel();
+      try {
+        Session s3 = new Session("sec-captcha-3", ch3, Stage.GAME);
+        s3.account("alice");
+        s3.accountId(1L);
+        ctx.sessions().add(s3);
+        ctx.sessions().claimAccountOwnership(s3);
+
+        handler.onPacket(s3, new Packet(36015, selectHeroA));
+        Packet resent =
+            drainPackets(ch3, ctx.frameCodec()).stream()
+                .filter(p -> p.opcode() == P12EventSessionService.OP_ISSUE_CAPTCHA)
+                .reduce((a, b) -> b)
+                .orElse(null);
+        check(resent != null, "relogin in cooldown resends 0x8A67");
+        String resentKey =
+            String.valueOf(
+                P12BinaryWireCodec.decodeS2c(
+                        P12EventSessionService.OP_ISSUE_CAPTCHA, resent.body())
+                    .get("Key"));
+        check(rotatedAfterCooldown.equals(resentKey), "resent 0x8A67 keeps rotated key");
+
+        fakeNow.addAndGet(5_000L);
+        byte[] correctBody =
+            wrapSignedEnvelope(
+                P12EventSessionService.OP_VALIDATE_CAPTCHA,
+                new PacketWriter().bytes(RoleListBuilder.wstr(resentKey)).toByteArray());
+        handler.onPacket(s3, new Packet(P12EventSessionService.OP_VALIDATE_CAPTCHA, correctBody));
+        Map<String, Object> cdFields =
+            P12BinaryWireCodec.decodeReply(
+                P12BinaryWireCodec.route(P12EventSessionService.OP_VALIDATE_CAPTCHA),
+                drainPackets(ch3, ctx.frameCodec()).get(0).body());
+        check(
+            ((Number) cdFields.get("Result")).intValue() == 2
+                && ((Number) cdFields.get("FailCount")).intValue() == 3,
+            "relogin preserves failCount=3 and cooldown");
+
+        fakeNow.addAndGet(26_000L);
+        handler.onPacket(s3, new Packet(P12EventSessionService.OP_VALIDATE_CAPTCHA, correctBody));
+        Map<String, Object> okFields =
+            P12BinaryWireCodec.decodeReply(
+                P12BinaryWireCodec.route(P12EventSessionService.OP_VALIDATE_CAPTCHA),
+                drainPackets(ch3, ctx.frameCodec()).get(0).body());
+        check(((Number) okFields.get("Result")).intValue() == 0, "0xABA7 unlocks after cooldown");
+
+        // 3. Exceeding 5-minute TTL stops relogin resend and allows fresh issueCaptchaChallenge.
+        check(P12EventSessionService.issueCaptchaChallenge(ctx, s3), "issue before TTL expiry");
+        drainOpcodes(ch3);
+        handler.onDisconnect(s3);
+        ctx.sessions().remove(s3);
+      } finally {
+        ch3.finishAndReleaseAll();
+      }
+
+      fakeNow.addAndGet(5L * 60L * 1000L + 1_000L);
+      EmbeddedChannel ch4 = new EmbeddedChannel();
+      try {
+        Session s4 = new Session("sec-captcha-4", ch4, Stage.GAME);
+        s4.account("alice");
+        s4.accountId(1L);
+        ctx.sessions().add(s4);
+        ctx.sessions().claimAccountOwnership(s4);
+
+        handler.onPacket(s4, new Packet(36015, selectHeroA));
+        check(
+            drainPackets(ch4, ctx.frameCodec()).stream()
+                .noneMatch(p -> p.opcode() == P12EventSessionService.OP_ISSUE_CAPTCHA),
+            "expired challenge is not resent on relogin after >5m TTL");
+        check(
+            P12EventSessionService.issueCaptchaChallenge(ctx, s4),
+            "fresh issueCaptchaChallenge succeeds after >5m TTL");
+        check(
+            drainOpcodes(ch4).contains(P12EventSessionService.OP_ISSUE_CAPTCHA),
+            "fresh 0x8A67 emitted after >5m TTL");
+      } finally {
+        ch4.finishAndReleaseAll();
+      }
+    } finally {
+      P12EventSessionService.setCaptchaClockForTest(null);
+      P12EventSessionService.clearCaptchaStateForTest();
+      P12WaveRouter.shutdownBatchEngine(ctx.database());
+    }
+  }
+
+  private static byte[] wrapSignedEnvelope(int opcode, byte[] payload) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = 0;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int crc = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      crc ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        crc = ((crc << 1) ^ ((crc & 0x8000) == 0 ? 0 : 0x8005)) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (crc >>> 8);
+    body[payload.length + 2] = (byte) crc;
+    return body;
+  }
+
+  private static List<Packet> drainPackets(EmbeddedChannel channel, FrameCodec codec) {
+    channel.runPendingTasks();
+    List<Packet> packets = new ArrayList<>();
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      if (!(msg instanceof ByteBuf buf)) {
+        continue;
+      }
+      try {
+        byte[] raw = new byte[buf.readableBytes()];
+        buf.readBytes(raw);
+        Packet inner = FrameCodec.unwrapContainer(raw);
+        if (inner != null) {
+          packets.add(inner);
+          continue;
+        }
+        FrameCodec.Decoded decoded = codec.tryDecode(raw, raw.length);
+        if (decoded.frame() != null) {
+          packets.add(decoded.frame());
+        }
+      } finally {
+        buf.release();
+      }
+    }
+    return packets;
+  }
+
   private static void seedGateDb(Database db) throws Exception {
     db.applySchema();
     DirectPurchaseMigration.apply(db);
@@ -2228,6 +2534,73 @@ public final class PhaseASecurityRegression {
           + "('world.id','local-world','test'),('payments.url','','test'),('portal.id','','test'),"
           + "('gateway.channel.id','local-login','test'),('period.event.elapsed.day','0','test')");
       s.execute("INSERT OR IGNORE INTO gameplay_setting VALUES('default_village','Ep01Village01')");
+      s.execute(
+          "CREATE TABLE IF NOT EXISTS ClassInfo("
+              + "row_id INTEGER PRIMARY KEY, ClassType TEXT, Id TEXT, BaseStatusId TEXT,"
+              + " ActionListId TEXT, StageDefaultActionId TEXT, VillageDefaultActionId TEXT,"
+              + " DefaultCustomizing_SelectedSkinColorIndex INTEGER DEFAULT 0,"
+              + " DefaultStage TEXT, IsCreateableClass TEXT)");
+      s.execute(
+          "INSERT OR IGNORE INTO ClassInfo(ClassType, Id, BaseStatusId, ActionListId,"
+              + " StageDefaultActionId, VillageDefaultActionId, DefaultStage, IsCreateableClass)"
+              + " VALUES ('1', 'WARRIOR', 'Strength', 'WarriorAction', 'Stand', 'Stand',"
+              + " 'Ep01Village01', 'true')");
+      s.execute(
+          "CREATE TABLE IF NOT EXISTS DefaultStatusData("
+              + "row_id INTEGER PRIMARY KEY, Key TEXT, StatusType TEXT, Range TEXT)");
+      s.execute(
+          "INSERT OR IGNORE INTO DefaultStatusData(row_id, Key, StatusType, Range) VALUES"
+              + " (1,'AttackPower','Int','(0, 999999999)'),"
+              + " (2,'MaxHp','Int','(1, 999999999)'),"
+              + " (3,'MaxMp','Int','(1, 999999999)')");
+      s.execute(
+          "CREATE TABLE IF NOT EXISTS Skill("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT, OwnerClassType TEXT, UsableClassTypeList TEXT,"
+              + " SkillType TEXT, IsCatalapisSkill TEXT, SkillDetailInfo_SpToLearn INTEGER,"
+              + " SkillDetailInfo_MinLevelToLearn INTEGER, SkillDetailInfo_LearnInterval INTEGER,"
+              + " SkillDetailInfo_MaxLevel INTEGER, SkillDetailInfo_AutoLearnSkillLevel INTEGER,"
+              + " SkillDetailInfo_LimitedLevel INTEGER)");
+      s.execute(
+          "CREATE TABLE IF NOT EXISTS promotion_default_quick_slot("
+              + "class_id TEXT, slot INTEGER, skill_id TEXT)");
+      s.execute(
+          "CREATE TABLE IF NOT EXISTS skill_level_growth_rule("
+              + "skill_id TEXT PRIMARY KEY, enabled INTEGER)");
+      s.execute(
+          "CREATE TABLE IF NOT EXISTS character_quick_slot_state("
+              + "character_id INTEGER PRIMARY KEY)");
+      s.execute("INSERT OR IGNORE INTO character_quick_slot_state(character_id) VALUES(1)");
+      s.execute(
+          "CREATE TABLE IF NOT EXISTS character_equipment ("
+              + "character_id INTEGER NOT NULL, slot TEXT NOT NULL, equip_id INTEGER NOT NULL,"
+              + " source TEXT, note TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,"
+              + " instance_id INTEGER, PRIMARY KEY(character_id, slot))");
+      s.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+              + " slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL DEFAULT 0,"
+              + " item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER DEFAULT 0,"
+              + " item_row_id INTEGER NOT NULL DEFAULT 0, item_id TEXT NOT NULL DEFAULT '',"
+              + " grade TEXT DEFAULT 'LOW', durability REAL DEFAULT 100,"
+              + " tab INTEGER NOT NULL DEFAULT 0, stack_count INTEGER NOT NULL DEFAULT 1,"
+              + " equipped INTEGER NOT NULL DEFAULT 0, enhance_level INTEGER NOT NULL DEFAULT 0)");
+      s.execute("CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT, EquipPosition TEXT, Grade TEXT, LimitLevel TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, EquipInfo_BaseStatusId TEXT, EquipInfo_MaxDurability TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, item_def_id TEXT NOT NULL, item_level INTEGER, grade TEXT, equip_category TEXT, equip_part TEXT, base_status_id TEXT, attack_power REAL, src_file TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS EquipSlotIndex(slot_name TEXT PRIMARY KEY, slot_index INTEGER NOT NULL)");
+      s.execute("CREATE TABLE IF NOT EXISTS equipment_slot_map(slot TEXT, equip_tab TEXT, tab_index INTEGER, slot_index INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER NOT NULL, kind TEXT NOT NULL, status_key TEXT NOT NULL, value REAL NOT NULL, source TEXT NOT NULL, PRIMARY KEY(instance_id, kind, status_key))");
+      s.execute("CREATE TABLE IF NOT EXISTS equipment_level_status(level INTEGER NOT NULL, status_key TEXT NOT NULL, factor REAL NOT NULL, source TEXT NOT NULL, PRIMARY KEY(level, status_key))");
+      s.execute("CREATE TABLE IF NOT EXISTS item_status_by_level(level INTEGER PRIMARY KEY, attack_power REAL)");
+      s.execute("CREATE TABLE IF NOT EXISTS weapon_display_config(equip_id INTEGER PRIMARY KEY, panel_attack_power REAL NOT NULL)");
+      s.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT PRIMARY KEY, value REAL NOT NULL)");
+      s.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement(level INTEGER PRIMARY KEY, required_rating REAL NOT NULL)");
+      s.execute("CREATE TABLE IF NOT EXISTS vip_level_rule(level INTEGER PRIMARY KEY, min_point INTEGER DEFAULT 0, tier TEXT DEFAULT 'BRONZE', sub INTEGER DEFAULT 1)");
+      s.execute("CREATE TABLE IF NOT EXISTS vip_effect_status(vip_step TEXT, step_level INTEGER, status_key TEXT, status_value REAL)");
+      s.execute("CREATE TABLE IF NOT EXISTS account_vip(account_id INTEGER PRIMARY KEY, vip_point INTEGER DEFAULT 0, membership_expire TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INTEGER NOT NULL, status_key TEXT NOT NULL, value INTEGER DEFAULT 0, PRIMARY KEY(character_id, status_key))");
+      s.execute("CREATE TABLE IF NOT EXISTS p4_selected_title(character_id INTEGER NOT NULL, slot INTEGER NOT NULL, oid INTEGER NOT NULL, PRIMARY KEY(character_id, slot))");
+      s.execute("CREATE TABLE IF NOT EXISTS character_quest_title(character_id INTEGER NOT NULL, oid INTEGER NOT NULL, title_id TEXT NOT NULL, PRIMARY KEY(character_id, oid))");
+      s.execute("CREATE TABLE IF NOT EXISTS quest_title_definition(title_id TEXT PRIMARY KEY, definition_xml TEXT)");
       s.execute("INSERT OR IGNORE INTO StageInfo VALUES(1,'Ep01Village01','VILLAGE','Sector01','(1,2)','(0,0,4,4)',"
           + "'0','0','1','false','false','0','1','false','','','')");
       s.execute("INSERT OR IGNORE INTO Sector VALUES(1,'StageInfo','1','0','Sector01','(1,0,2)','village1','false')");

@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
 package org.jfzr.handler;
 
+import org.jfzr.feature.P12EventSessionService;
 import org.jfzr.protocol.P12BinaryWireCodec;
 
 final class OpcodeCatalog {
@@ -219,6 +220,22 @@ final class OpcodeCatalog {
           OP_RETURN_VILLAGE,
           OP_REQUEST_SERVER_TIME,
           OP_LOGOFF -> true;
+      default -> false;
+    };
+  }
+
+  static boolean isAllowedDuringCaptcha(int opcode) {
+    return switch (opcode) {
+      case P12EventSessionService.OP_VALIDATE_CAPTCHA,
+          OP_LOGOFF,
+          OP_REQUEST_SERVER_TIME,
+          OP_GATEWAY_COMMAND,
+          OP_GATEWAY_SELECTION_D102,
+          OP_GATEWAY_SELECTION_F707,
+          OP_LIST_PLAYERS,
+          OP_SELECT_PLAYER,
+          OP_REQUEST_SWITCH_CHANNEL,
+          OP_SWITCH_CHANNEL -> true;
       default -> false;
     };
   }

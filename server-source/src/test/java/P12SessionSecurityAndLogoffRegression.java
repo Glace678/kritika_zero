@@ -1176,6 +1176,7 @@ public final class P12SessionSecurityAndLogoffRegression {
         P12WaveRouter.shutdownBatchEngine(unitDb);
       }
       testGatewayLogoffAndFairPlayCaptchaLoop(dir);
+      testCaptchaDispatchGateAndReloginResend(dir);
       testLogoffShutdownAndLogonFailureRevokeAndBlockPipelined(dir);
       testGatewayAuthHardening(dir);
       testLogoffAndDisconnectSwitchTicketRevocation(dir);
@@ -1349,6 +1350,414 @@ public final class P12SessionSecurityAndLogoffRegression {
       } finally {
         P12WaveRouter.shutdownBatchEngine(gameDb);
       }
+    }
+  }
+
+  private static List<Packet> drainServerPackets(
+      EmbeddedChannel channel, FrameCodec codec, ICryptor clientDec) {
+    channel.runPendingTasks();
+    List<Packet> packets = new ArrayList<>();
+    while (channel.outboundMessages().peek() != null) {
+      packets.add(readNextServerPacket(channel, codec, clientDec));
+    }
+    return packets;
+  }
+
+  private static void testCaptchaDispatchGateAndReloginResend(Path dir) throws Exception {
+    AtomicLong fakeNow = new AtomicLong(1_700_500_000_000L);
+    P12EventSessionService.setCaptchaClockForTest(fakeNow::get);
+    P12EventSessionService.clearCaptchaStateForTest();
+    Path dbPath = dir.resolve("captcha-dispatch-gate.db");
+    Path resDir =
+        Files.isDirectory(Path.of("resource-minimal"))
+            ? Path.of("resource-minimal")
+            : Path.of("../resource-minimal");
+    ServerConfig base = ServerConfig.load();
+    ServerConfig config =
+        new ServerConfig(
+            base.bindAddress(), base.worldStatusPort(), base.gatewayPort(), base.gamePort(),
+            dbPath.toString(), resDir.toAbsolutePath().toString(), base.frameMode(), base.frameDumpLimit(),
+            base.worldName(), base.worldStatusText(), base.advertiseHost(), base.logLevel(),
+            base.worldStatusReplyEnabled(), base.worldStatusReplyOp(), base.handshakeReplyEnabled(),
+            base.loginBatchReplayEnabled(), base.loginBatchReplyIndices(), base.autoAdvanceEnabled(),
+            base.autoAdvanceSec(), base.roleListFrom(), base.roleListTo(), base.keepAliveSec(),
+            false, base.worldStatusPushHex(), org.jfzr.balance.SoloBalance.VANILLA);
+
+    try (Database gameDb = new Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA)) {
+      gameDb.applySchema();
+      try (Connection conn = gameDb.open(); Statement st = conn.createStatement()) {
+        st.execute("ALTER TABLE account ADD COLUMN bound_cash_point INTEGER NOT NULL DEFAULT 0");
+        for (String col :
+            List.of(
+                "revive_stone INTEGER NOT NULL DEFAULT 0",
+                "revive_stone_daily INTEGER NOT NULL DEFAULT 0",
+                "revive_daily_date TEXT",
+                "revive_stone_pccafe INTEGER NOT NULL DEFAULT 0",
+                "daily_time TEXT")) {
+          st.execute("ALTER TABLE game_character ADD COLUMN " + col);
+        }
+        st.execute("ALTER TABLE character_progress ADD COLUMN tutorial_end_at TEXT");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS ClassInfo("
+                + "row_id INTEGER PRIMARY KEY, ClassType TEXT, Id TEXT, BaseStatusId TEXT,"
+                + " ActionListId TEXT, StageDefaultActionId TEXT, VillageDefaultActionId TEXT,"
+                + " DefaultCustomizing_SelectedSkinColorIndex INTEGER DEFAULT 0,"
+                + " DefaultStage TEXT, DefaultQuest TEXT, IsCreateableClass TEXT)");
+        st.execute(
+            "INSERT OR IGNORE INTO ClassInfo(ClassType, Id, BaseStatusId, ActionListId,"
+                + " StageDefaultActionId, VillageDefaultActionId, DefaultStage, IsCreateableClass)"
+                + " VALUES ('1', 'WARRIOR', 'Strength', 'WarriorAction', 'Stand', 'Stand',"
+                + " 'FixtureStage', 'true')");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS DefaultStatusData("
+                + "row_id INTEGER PRIMARY KEY, Key TEXT, StatusType TEXT, Range TEXT)");
+        st.execute(
+            "INSERT OR IGNORE INTO DefaultStatusData(row_id, Key, StatusType, Range) VALUES"
+                + " (1,'AttackPower','Int','(0, 999999999)'),"
+                + " (2,'MaxHp','Int','(1, 999999999)'),"
+                + " (3,'MaxMp','Int','(1, 999999999)')");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS Skill("
+                + "row_id INTEGER PRIMARY KEY, Id TEXT, OwnerClassType TEXT, UsableClassTypeList TEXT,"
+                + " SkillType TEXT, IsCatalapisSkill TEXT, SkillDetailInfo_SpToLearn INTEGER,"
+                + " SkillDetailInfo_MinLevelToLearn INTEGER, SkillDetailInfo_LearnInterval INTEGER,"
+                + " SkillDetailInfo_MaxLevel INTEGER, SkillDetailInfo_AutoLearnSkillLevel INTEGER,"
+                + " SkillDetailInfo_LimitedLevel INTEGER)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS promotion_default_quick_slot("
+                + "class_id TEXT, slot INTEGER, skill_id TEXT)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS skill_level_growth_rule("
+                + "skill_id TEXT PRIMARY KEY, enabled INTEGER)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS character_quick_slot_state("
+                + "character_id INTEGER PRIMARY KEY)");
+        st.execute("INSERT OR IGNORE INTO character_quick_slot_state(character_id) VALUES(1)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS character_equipment ("
+                + "character_id INTEGER NOT NULL, slot TEXT NOT NULL, equip_id INTEGER NOT NULL,"
+                + " source TEXT, note TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,"
+                + " instance_id INTEGER, PRIMARY KEY(character_id, slot))");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS character_inventory("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+                + " slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL DEFAULT 0,"
+                + " item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER DEFAULT 0,"
+                + " item_row_id INTEGER NOT NULL DEFAULT 0, item_id TEXT NOT NULL DEFAULT '',"
+                + " grade TEXT DEFAULT 'LOW', durability REAL DEFAULT 100,"
+                + " tab INTEGER NOT NULL DEFAULT 0, stack_count INTEGER NOT NULL DEFAULT 1,"
+                + " equipped INTEGER NOT NULL DEFAULT 0, enhance_level INTEGER NOT NULL DEFAULT 0)");
+        st.execute("CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT, EquipPosition TEXT, Grade TEXT, LimitLevel TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, EquipInfo_BaseStatusId TEXT, EquipInfo_MaxDurability TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, item_def_id TEXT NOT NULL, item_level INTEGER, grade TEXT, equip_category TEXT, equip_part TEXT, base_status_id TEXT, attack_power REAL, src_file TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS EquipSlotIndex(slot_name TEXT PRIMARY KEY, slot_index INTEGER NOT NULL)");
+        st.execute("CREATE TABLE IF NOT EXISTS equipment_slot_map(slot TEXT, equip_tab TEXT, tab_index INTEGER, slot_index INTEGER)");
+        st.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER NOT NULL, kind TEXT NOT NULL, status_key TEXT NOT NULL, value REAL NOT NULL, source TEXT NOT NULL, PRIMARY KEY(instance_id, kind, status_key))");
+        st.execute("CREATE TABLE IF NOT EXISTS equipment_level_status(level INTEGER NOT NULL, status_key TEXT NOT NULL, factor REAL NOT NULL, source TEXT NOT NULL, PRIMARY KEY(level, status_key))");
+        st.execute("CREATE TABLE IF NOT EXISTS item_status_by_level(level INTEGER PRIMARY KEY, attack_power REAL)");
+        st.execute("CREATE TABLE IF NOT EXISTS weapon_display_config(equip_id INTEGER PRIMARY KEY, panel_attack_power REAL NOT NULL)");
+        st.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT PRIMARY KEY, value REAL NOT NULL)");
+        st.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement(level INTEGER PRIMARY KEY, required_rating REAL NOT NULL)");
+        st.execute("CREATE TABLE IF NOT EXISTS vip_level_rule(level INTEGER PRIMARY KEY, min_point INTEGER DEFAULT 0, tier TEXT DEFAULT 'BRONZE', sub INTEGER DEFAULT 1)");
+        st.execute("CREATE TABLE IF NOT EXISTS vip_effect_status(vip_step TEXT, step_level INTEGER, status_key TEXT, status_value REAL)");
+        st.execute("CREATE TABLE IF NOT EXISTS account_vip(account_id INTEGER PRIMARY KEY, vip_point INTEGER DEFAULT 0, membership_expire TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INTEGER NOT NULL, status_key TEXT NOT NULL, value INTEGER DEFAULT 0, PRIMARY KEY(character_id, status_key))");
+        st.execute("CREATE TABLE IF NOT EXISTS p4_selected_title(character_id INTEGER NOT NULL, slot INTEGER NOT NULL, oid INTEGER NOT NULL, PRIMARY KEY(character_id, slot))");
+        st.execute("CREATE TABLE IF NOT EXISTS character_quest_title(character_id INTEGER NOT NULL, oid INTEGER NOT NULL, title_id TEXT NOT NULL, PRIMARY KEY(character_id, oid))");
+        st.execute("CREATE TABLE IF NOT EXISTS quest_title_definition(title_id TEXT PRIMARY KEY, definition_xml TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS guild_rule(key TEXT PRIMARY KEY, value TEXT NOT NULL, source TEXT NOT NULL)");
+        st.execute("CREATE TABLE IF NOT EXISTS game_guild(id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT NOT NULL UNIQUE, promotion TEXT NOT NULL DEFAULT '', master_character_id INTEGER, level INTEGER NOT NULL DEFAULT 1, capacity INTEGER NOT NULL DEFAULT 30, novice INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, notice_title TEXT NOT NULL DEFAULT '', notice_content TEXT NOT NULL DEFAULT '', notice_writer TEXT NOT NULL DEFAULT '', notice_time INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+        st.execute("CREATE TABLE IF NOT EXISTS guild_member(character_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, grade TEXT NOT NULL, memo TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', contribution INTEGER NOT NULL DEFAULT 0, coin INTEGER NOT NULL DEFAULT 0, joined_at INTEGER NOT NULL)");
+        st.execute("CREATE TABLE IF NOT EXISTS guild_application(guild_id INTEGER NOT NULL, character_id INTEGER NOT NULL, memo TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY(guild_id, character_id))");
+        st.execute("CREATE TABLE IF NOT EXISTS guild_invitation(guild_id INTEGER NOT NULL, character_id INTEGER NOT NULL, inviter_id INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(guild_id, character_id))");
+        st.execute("CREATE TABLE IF NOT EXISTS character_novice_guild(character_id INTEGER PRIMARY KEY, state TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+        st.execute("INSERT OR IGNORE INTO guild_rule(key, value, source) VALUES('novice_join_level','1','test'),('novice_leave_level','50','test'),('novice_id','novice_guild','test'),('novice_capacity','100','test'),('novice_level','1','test'),('novice_name','Novice','test'),('novice_master','Master','test'),('novice_notice_title','','test'),('novice_notice_content','','test')");
+        st.execute("INSERT OR IGNORE INTO game_guild(guild_id, level, capacity, novice, hidden) VALUES('novice_guild', 1, 100, 1, 1)");
+        st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion(character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+        st.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo(ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+        st.execute("INSERT INTO InventoryExtendLevelInfo(ExpandLevel, SlotSize, CashInventoryNumber, src_file) VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+        st.execute("CREATE TABLE IF NOT EXISTS fatigue_rule(id INTEGER PRIMARY KEY CHECK(id=1), base_max INTEGER NOT NULL, source TEXT NOT NULL)");
+        st.execute("CREATE TABLE IF NOT EXISTS vip_fatigue_rule(vip_step TEXT NOT NULL, step_level INTEGER NOT NULL, bonus INTEGER NOT NULL, source TEXT NOT NULL, PRIMARY KEY(vip_step, step_level))");
+        st.execute("CREATE TABLE IF NOT EXISTS character_fatigue(character_id INTEGER PRIMARY KEY, business_day TEXT NOT NULL, base_spent INTEGER NOT NULL DEFAULT 0, membership_spent INTEGER NOT NULL DEFAULT 0)");
+        st.execute("INSERT OR IGNORE INTO fatigue_rule(id, base_max, source) VALUES(1, 100, 'test')");
+        st.execute("CREATE TABLE IF NOT EXISTS character_progression(character_id INTEGER PRIMARY KEY, skill_points INTEGER NOT NULL DEFAULT 0)");
+        st.execute("CREATE TABLE IF NOT EXISTS tutorial_progress_marker(tutorial_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1)");
+        st.execute("CREATE TABLE IF NOT EXISTS character_tutorial_state(character_id INTEGER NOT NULL, tutorial_id TEXT NOT NULL, PRIMARY KEY(character_id, tutorial_id))");
+        st.execute("CREATE TABLE IF NOT EXISTS ui_tutorial_notice_policy(tutorial_id TEXT PRIMARY KEY, suppress_notice INTEGER NOT NULL DEFAULT 0)");
+        st.execute("CREATE TABLE IF NOT EXISTS character_quest_equip_unlock(character_id INTEGER NOT NULL, equip_part TEXT NOT NULL, PRIMARY KEY(character_id, equip_part))");
+        st.execute("CREATE TABLE IF NOT EXISTS quest_equip_part_enum(name TEXT PRIMARY KEY, wire_value INTEGER NOT NULL)");
+        st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(tab_value INTEGER PRIMARY KEY, scope TEXT NOT NULL DEFAULT 'ROLE', code TEXT NOT NULL DEFAULT 'NORMAL')");
+        st.execute("CREATE TABLE IF NOT EXISTS Quest(row_id INTEGER PRIMARY KEY, Id TEXT, Category TEXT, src_file TEXT, AcceptNpcId TEXT, CompleteNpcId TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS character_quest(character_id INTEGER NOT NULL, quest_id TEXT NOT NULL, state TEXT NOT NULL, on_notice INTEGER NOT NULL DEFAULT 0, notice_order INTEGER, quest_type TEXT, PRIMARY KEY(character_id, quest_id))");
+        st.execute("CREATE TABLE IF NOT EXISTS character_quest_objective(character_id INTEGER NOT NULL, quest_id TEXT NOT NULL, condition_type TEXT NOT NULL, condition_key TEXT NOT NULL, required_count INTEGER NOT NULL DEFAULT 0, remaining_count INTEGER NOT NULL DEFAULT 0, approved_stages TEXT NOT NULL DEFAULT '')");
+        st.execute("CREATE TABLE IF NOT EXISTS character_quest_history(character_id INTEGER NOT NULL, quest_id TEXT NOT NULL, completed_count INTEGER NOT NULL DEFAULT 1, completed_at INTEGER NOT NULL DEFAULT 0, submitted_at INTEGER, archived_at INTEGER, quest_type TEXT, PRIMARY KEY(character_id, quest_id))");
+        st.execute("CREATE TABLE IF NOT EXISTS quest_rule_definition(quest_id TEXT PRIMARY KEY, category TEXT, definition_xml TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS stage_default_license(class_code TEXT NOT NULL DEFAULT '', stage_id TEXT NOT NULL, difficulty TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'test')");
+        st.execute("CREATE TABLE IF NOT EXISTS gameplay_setting(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+        st.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, StageType TEXT, MinimumLevelToGetLicense TEXT, OpenAllDifficultiesByLevelUp TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS quest_stage_license_reward(quest_id TEXT NOT NULL, event TEXT NOT NULL, stage_id TEXT NOT NULL, difficulty TEXT NOT NULL)");
+        st.execute("CREATE TABLE IF NOT EXISTS character_stage_license(character_id INTEGER NOT NULL, stage_id TEXT NOT NULL, difficulty TEXT NOT NULL, license_type INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT '', granted_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(character_id, stage_id, difficulty))");
+        st.execute("CREATE TABLE IF NOT EXISTS stage_difficulty_enum(name TEXT PRIMARY KEY, wire_value INTEGER NOT NULL)");
+        st.execute("CREATE TABLE IF NOT EXISTS character_item_quick_slot(character_id INTEGER NOT NULL, skill_tab INTEGER NOT NULL DEFAULT 0, slot INTEGER NOT NULL, item_id TEXT NOT NULL, PRIMARY KEY(character_id, skill_tab, slot))");
+      }
+      org.jfzr.data.RoleProtocolMigration.apply(gameDb, config.resourceRoot());
+      Constructor<GameContext> ctor =
+          GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      try (GameContext ctx = ctor.newInstance(config, gameDb)) {
+        GameHandler handler = new GameHandler(ctx);
+        long accId = ctx.accounts().findOrCreate("captchaGateUser", "").id();
+        int charId = Math.toIntExact(ctx.characters().create(accId, 0, "CaptchaGateHero", 1).id());
+        byte[] selectHeroBody = RoleListBuilder.wstr("CaptchaGateHero");
+        try {
+          // 1. Pending captcha blocks regular business packets, allows 0xABA7 and OP_LOGOFF,
+          //    and resumes regular business packets immediately after passing 0xABA7.
+          EmbeddedChannel ch1 = new EmbeddedChannel();
+          try {
+            Session s1 = new Session("captcha-gate-s1", ch1, Stage.GAME);
+            s1.account("captchaGateUser");
+            s1.accountId(accId);
+            s1.characterId(charId);
+            s1.villageEntry(true);
+            ctx.sessions().add(s1);
+            check(ctx.sessions().claimAccountOwnership(s1) == null, "s1 claims account ownership");
+
+            check(
+                P12EventSessionService.issueCaptchaChallenge(ctx, s1),
+                "issueCaptchaChallenge issues initial 0x8A67");
+            check(P12EventSessionService.hasPendingCaptcha(charId), "charId has pending captcha");
+            Packet issue1 = readNextServerPacket(ch1, ctx.frameCodec(), null);
+            check(
+                issue1.opcode() == P12EventSessionService.OP_ISSUE_CAPTCHA,
+                "s1 receives 0x8A67 issue frame");
+            String key1 =
+                String.valueOf(
+                    P12BinaryWireCodec.decodeS2c(
+                            P12EventSessionService.OP_ISSUE_CAPTCHA, issue1.body())
+                        .get("Key"));
+
+            // Regular business packets are blocked during pending captcha.
+            byte[] blockedHud = new byte[] {0x0A, 0x0B, 0x0C, 0x0D};
+            handler.onPacket(
+                s1,
+                new Packet(
+                    P12EventSessionService.OP_UPDATE_CUSTOM_HUD_OFFSET,
+                    wrapNativeEnvelope(
+                        P12EventSessionService.OP_UPDATE_CUSTOM_HUD_OFFSET, blockedHud)));
+            handler.onPacket(
+                s1,
+                new Packet(
+                    P12EventSessionService.OP_CREATE_SECURITY_KB,
+                    wrapNativeEnvelope(P12EventSessionService.OP_CREATE_SECURITY_KB, new byte[0])));
+            check(
+                drainServerPackets(ch1, ctx.frameCodec(), null).isEmpty(),
+                "regular business packets produce no outbound reply while captcha is pending");
+            P12WaveRouter.flushBatchEngine(ctx.database());
+            P12WaveStateDao freshDao = new P12WaveStateDao(ctx.database(), null);
+            check(
+                P12EventSessionService.loadCustomHudOffset(freshDao, charId).length == 0,
+                "blocked 0xDEDD did not mutate preference store during pending captcha");
+
+            // 0xABA7 is allowed and unlocks regular business packets upon passing.
+            byte[] passBody =
+                wrapNativeEnvelope(
+                    P12EventSessionService.OP_VALIDATE_CAPTCHA,
+                    new PacketWriter().bytes(RoleListBuilder.wstr(key1)).toByteArray());
+            handler.onPacket(
+                s1, new Packet(P12EventSessionService.OP_VALIDATE_CAPTCHA, passBody));
+            Packet valReply1 = readNextServerPacket(ch1, ctx.frameCodec(), null);
+            Map<String, Object> valFields1 =
+                P12BinaryWireCodec.decodeReply(
+                    P12BinaryWireCodec.route(P12EventSessionService.OP_VALIDATE_CAPTCHA),
+                    valReply1.body());
+            check(((Number) valFields1.get("Result")).intValue() == 0, "0xABA7 allowed and passes");
+            check(!P12EventSessionService.hasPendingCaptcha(charId), "captcha cleared after 0xABA7");
+
+            // Regular business packets immediately resume after passing 0xABA7.
+            handler.onPacket(
+                s1,
+                new Packet(
+                    P12EventSessionService.OP_UPDATE_CUSTOM_HUD_OFFSET,
+                    wrapNativeEnvelope(
+                        P12EventSessionService.OP_UPDATE_CUSTOM_HUD_OFFSET, blockedHud)));
+            P12WaveRouter.flushBatchEngine(ctx.database());
+            check(
+                java.util.Arrays.equals(
+                    blockedHud, P12EventSessionService.loadCustomHudOffset(freshDao, charId)),
+                "regular business packet resumes immediately after passing 0xABA7");
+
+            // OP_LOGOFF is allowed while captcha is pending, and pending captcha survives logoff.
+            check(
+                P12EventSessionService.issueCaptchaChallenge(ctx, s1),
+                "re-issue captcha before testing OP_LOGOFF allowlist");
+            Packet issueBeforeLogoff = readNextServerPacket(ch1, ctx.frameCodec(), null);
+            check(
+                issueBeforeLogoff.opcode() == P12EventSessionService.OP_ISSUE_CAPTCHA,
+                "s1 receives second 0x8A67");
+            handler.onPacket(s1, new Packet(OP_LOGOFF, new byte[0]));
+            ch1.runPendingTasks();
+            Packet logoffReply = readNextServerPacket(ch1, ctx.frameCodec(), null);
+            check(logoffReply.opcode() == F_LOGOFF, "OP_LOGOFF allowed during pending captcha");
+            check(!ch1.isActive(), "OP_LOGOFF closes channel");
+            check(
+                P12EventSessionService.hasPendingCaptcha(charId),
+                "pending captcha persists across OP_LOGOFF");
+          } finally {
+            ch1.finishAndReleaseAll();
+          }
+
+          // 2. Relogin via RoleSelection.onSelectPlayer resends 0x8A67 while preserving
+          //    failCount and cooldown; after cooldown expires, submitting correct key unlocks.
+          String keyAfterCooldown;
+          EmbeddedChannel ch2 = new EmbeddedChannel();
+          try {
+            Session s2 = new Session("captcha-gate-s2", ch2, Stage.GAME);
+            s2.account("captchaGateUser");
+            s2.accountId(accId);
+            ctx.sessions().add(s2);
+            ctx.sessions().claimAccountOwnership(s2);
+
+            handler.onPacket(s2, new Packet(36015, selectHeroBody));
+            List<Packet> burst2 = drainServerPackets(ch2, ctx.frameCodec(), null);
+            check(
+                burst2.stream().anyMatch(p -> p.opcode() == P12EventSessionService.OP_ISSUE_CAPTCHA),
+                "RoleSelection.onSelectPlayer resends pending 0x8A67 on relogin");
+
+            // Trigger 3 wrong attempts to accumulate failCount=3 and 30s cooldown.
+            byte[] wrongBody =
+                wrapNativeEnvelope(
+                    P12EventSessionService.OP_VALIDATE_CAPTCHA,
+                    new PacketWriter().bytes(RoleListBuilder.wstr("WRONG0")).toByteArray());
+            String rotated = "";
+            for (int attempt = 1; attempt <= 3; attempt++) {
+              handler.onPacket(
+                  s2, new Packet(P12EventSessionService.OP_VALIDATE_CAPTCHA, wrongBody));
+              Packet rep = readNextServerPacket(ch2, ctx.frameCodec(), null);
+              Map<String, Object> f =
+                  P12BinaryWireCodec.decodeReply(
+                      P12BinaryWireCodec.route(P12EventSessionService.OP_VALIDATE_CAPTCHA),
+                      rep.body());
+              check(
+                  ((Number) f.get("FailCount")).intValue() == attempt,
+                  "wrong attempt " + attempt + " increments FailCount");
+              rotated = String.valueOf(f.get("NewCaptchaKey"));
+              if (attempt == 3) {
+                check(((Number) f.get("Result")).intValue() == 2, "3rd wrong attempt enters cooldown");
+              }
+            }
+            keyAfterCooldown = rotated;
+            check(!keyAfterCooldown.isEmpty(), "rotated key after 3rd failure is non-empty");
+
+            // Disconnect s2 while in cooldown.
+            handler.onDisconnect(s2);
+            ctx.sessions().remove(s2);
+          } finally {
+            ch2.finishAndReleaseAll();
+          }
+
+          EmbeddedChannel ch3 = new EmbeddedChannel();
+          try {
+            Session s3 = new Session("captcha-gate-s3", ch3, Stage.GAME);
+            s3.account("captchaGateUser");
+            s3.accountId(accId);
+            ctx.sessions().add(s3);
+            ctx.sessions().claimAccountOwnership(s3);
+
+            handler.onPacket(s3, new Packet(36015, selectHeroBody));
+            List<Packet> burst3 = drainServerPackets(ch3, ctx.frameCodec(), null);
+            Packet resent =
+                burst3.stream()
+                    .filter(p -> p.opcode() == P12EventSessionService.OP_ISSUE_CAPTCHA)
+                    .reduce((first, second) -> second)
+                    .orElse(null);
+            check(resent != null, "relogin after cooldown resends 0x8A67");
+            String resentKey =
+                String.valueOf(
+                    P12BinaryWireCodec.decodeS2c(
+                            P12EventSessionService.OP_ISSUE_CAPTCHA, resent.body())
+                        .get("Key"));
+            check(
+                keyAfterCooldown.equals(resentKey),
+                "resent 0x8A67 reuses current rotated key without resetting challenge");
+
+            // During cooldown, submitting the resent correct key still returns Result=2 & FailCount=3.
+            fakeNow.addAndGet(5_000L);
+            byte[] correctRotatedBody =
+                wrapNativeEnvelope(
+                    P12EventSessionService.OP_VALIDATE_CAPTCHA,
+                    new PacketWriter().bytes(RoleListBuilder.wstr(resentKey)).toByteArray());
+            handler.onPacket(
+                s3, new Packet(P12EventSessionService.OP_VALIDATE_CAPTCHA, correctRotatedBody));
+            Packet cooldownReply = readNextServerPacket(ch3, ctx.frameCodec(), null);
+            Map<String, Object> cdFields =
+                P12BinaryWireCodec.decodeReply(
+                    P12BinaryWireCodec.route(P12EventSessionService.OP_VALIDATE_CAPTCHA),
+                    cooldownReply.body());
+            check(
+                ((Number) cdFields.get("Result")).intValue() == 2,
+                "relogin preserves active cooldown (Result=2)");
+            check(
+                ((Number) cdFields.get("FailCount")).intValue() == 3,
+                "relogin preserves FailCount=3");
+
+            // After cooldown expires, submitting correct key unlocks dispatch gate.
+            fakeNow.addAndGet(26_000L);
+            handler.onPacket(
+                s3, new Packet(P12EventSessionService.OP_VALIDATE_CAPTCHA, correctRotatedBody));
+            Packet unlockReply = readNextServerPacket(ch3, ctx.frameCodec(), null);
+            Map<String, Object> unlockFields =
+                P12BinaryWireCodec.decodeReply(
+                    P12BinaryWireCodec.route(P12EventSessionService.OP_VALIDATE_CAPTCHA),
+                    unlockReply.body());
+            check(((Number) unlockFields.get("Result")).intValue() == 0, "0xABA7 unlocks after cooldown");
+            check(!P12EventSessionService.hasPendingCaptcha(charId), "pending captcha cleared on unlock");
+
+            // 3. After exceeding 5-minute TTL, relogin does not resend expired challenge and
+            //    a fresh issueCaptchaChallenge succeeds.
+            check(
+                P12EventSessionService.issueCaptchaChallenge(ctx, s3),
+                "issue challenge prior to TTL expiry check");
+            drainServerPackets(ch3, ctx.frameCodec(), null);
+            handler.onDisconnect(s3);
+            ctx.sessions().remove(s3);
+          } finally {
+            ch3.finishAndReleaseAll();
+          }
+
+          fakeNow.addAndGet(5L * 60L * 1000L + 1_000L);
+          EmbeddedChannel ch4 = new EmbeddedChannel();
+          try {
+            Session s4 = new Session("captcha-gate-s4", ch4, Stage.GAME);
+            s4.account("captchaGateUser");
+            s4.accountId(accId);
+            ctx.sessions().add(s4);
+            ctx.sessions().claimAccountOwnership(s4);
+
+            handler.onPacket(s4, new Packet(36015, selectHeroBody));
+            List<Packet> burst4 = drainServerPackets(ch4, ctx.frameCodec(), null);
+            check(
+                burst4.stream().noneMatch(p -> p.opcode() == P12EventSessionService.OP_ISSUE_CAPTCHA),
+                "relogin after >5m TTL does not resend expired 0x8A67");
+            check(
+                !P12EventSessionService.hasPendingCaptcha(charId),
+                "expired challenge is no longer pending after TTL");
+            check(
+                P12EventSessionService.issueCaptchaChallenge(ctx, s4),
+                "new issueCaptchaChallenge succeeds after TTL expiry");
+            Packet freshIssue = readNextServerPacket(ch4, ctx.frameCodec(), null);
+            check(
+                freshIssue.opcode() == P12EventSessionService.OP_ISSUE_CAPTCHA,
+                "fresh 0x8A67 pushed after TTL expiry");
+          } finally {
+            ch4.finishAndReleaseAll();
+          }
+        } finally {
+          FairPlayReportBridge.bindCaptchaIssuer(ctx.database(), null);
+          P12WaveRouter.shutdownBatchEngine(ctx.database());
+        }
+      }
+    } finally {
+      P12EventSessionService.setCaptchaClockForTest(null);
+      P12EventSessionService.clearCaptchaStateForTest();
     }
   }
 }
