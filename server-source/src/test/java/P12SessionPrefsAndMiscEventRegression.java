@@ -938,7 +938,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
   }
 
   private static void seedFullInventorySchema(Database db) throws Exception {
-    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, level INT, gold INT)");
+    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INT, name TEXT, level INT, gold INT)");
     exec(db, "CREATE TABLE character_inventory_expansion(character_id INT, paid_expand_level INT)");
     exec(
         db,
@@ -954,7 +954,20 @@ public final class P12SessionPrefsAndMiscEventRegression {
             + "slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, "
             + "item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, "
             + "option_choice TEXT, UNIQUE(character_id, tab, slot_index))");
-    exec(db, "INSERT INTO game_character VALUES(101, 40, 10000), (102, 35, 5000), (103, 30, 5000)");
+    exec(
+        db,
+        "CREATE TABLE p12_friend_relation(character_id INTEGER NOT NULL, target_name TEXT NOT NULL, "
+            + "relation_type TEXT NOT NULL, memo TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, "
+            + "PRIMARY KEY(character_id, target_name, relation_type))");
+    exec(
+        db,
+        "INSERT INTO game_character VALUES"
+            + "(101, 1001, 'Alice', 40, 10000), (102, 1002, 'Bob', 35, 5000), (103, 1003, 'Charlie', 30, 5000)");
+    exec(
+        db,
+        "INSERT INTO p12_friend_relation VALUES"
+            + "(101, 'Bob', 'FRIEND', '', 1), (102, 'Alice', 'FRIEND', '', 1), "
+            + "(102, 'Charlie', 'FRIEND', '', 1), (103, 'Bob', 'FRIEND', '', 1)");
     exec(db, "INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
     exec(db, "INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
     // MaxPossessionLimit = 5 lets us deterministically trigger RewardInventory.Full to prove atomic rollback.
