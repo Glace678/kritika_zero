@@ -159,6 +159,140 @@ public final class WorldBossService {
     }
   }
 
+  public static long computeScaledDamage(
+      WorldBossCatalog catalog, long rawDamage, boolean isElemental) {
+    if (rawDamage <= 0L) {
+      return 0L;
+    }
+    if (catalog == null) {
+      return rawDamage;
+    }
+    int divideFactor = Math.max(1, catalog.divideFactor());
+    double bonusRate = isElemental ? catalog.elemental() : catalog.physical();
+    if (!Double.isFinite(bonusRate) || bonusRate <= 0.0) {
+      return 0L;
+    }
+    double scaled = ((double) rawDamage * bonusRate) / divideFactor;
+    if (!Double.isFinite(scaled) || scaled <= 0.0) {
+      return 0L;
+    }
+    if (scaled >= (double) Long.MAX_VALUE) {
+      return Long.MAX_VALUE;
+    }
+    return Math.max(1L, (long) Math.floor(scaled));
+  }
+
+  public static DamageResult recordScaledDamage(
+      Connection conn,
+      WorldBossCatalog catalog,
+      long instanceId,
+      String charId,
+      String guildId,
+      long rawDamage,
+      boolean isElemental,
+      Instant now)
+      throws SQLException {
+    long characterId = parsePositiveLong(charId);
+    long scaledDamage = computeScaledDamage(catalog, rawDamage, isElemental);
+    if (conn == null || characterId <= 0L || scaledDamage <= 0L) {
+      return new DamageResult(false, "invalid_damage", 0L, 0L, false, "REJECTED");
+    }
+    long parsedGuildId = parsePositiveLong(guildId);
+    Instant clock = now == null ? Instant.now() : now;
+    return applyDamageTx(conn, instanceId, characterId, "", parsedGuildId, 0, scaledDamage, clock);
+  }
+
+  public static DamageResult recordScaledDamage(
+      Database db,
+      WorldBossCatalog catalog,
+      long instanceId,
+      long characterId,
+      String playerName,
+      long guildId,
+      int classType,
+      long rawDamage,
+      boolean isElemental,
+      Instant now)
+      throws SQLException {
+    long scaledDamage = computeScaledDamage(catalog, rawDamage, isElemental);
+    if (db == null || characterId <= 0L || scaledDamage <= 0L) {
+      return new DamageResult(false, "invalid_damage", 0L, 0L, false, "REJECTED");
+    }
+    return recordDamage(
+        db, instanceId, characterId, playerName, guildId, classType, scaledDamage,
+        now == null ? Instant.now() : now);
+  }
+
+  public static Optional<BossInstance> ensureWindowAt(
+      Database db, WorldBossCatalog catalog, Instant now) throws SQLException {
+    if (db == null || catalog == null || !catalog.enabled()) {
+      return Optional.empty();
+    }
+    Instant clock = now == null ? Instant.now() : now;
+    Optional<WorldBossCatalog.Window> win = catalog.scheduledWindow(clock, SERVER_ZONE);
+    if (win.isEmpty() || !win.get().contains(clock)) {
+      expireOverdue(db, clock);
+      return Optional.empty();
+    }
+    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+      Optional<BossInstance> res = ensureWindowAt(conn, catalog, clock);
+      tx.commit();
+      return res;
+    }
+  }
+
+  public static Optional<BossInstance> ensureWindowAt(
+      Connection conn, WorldBossCatalog catalog, Instant now) throws SQLException {
+    if (conn == null || catalog == null || !catalog.enabled()) {
+      return Optional.empty();
+    }
+    Instant clock = now == null ? Instant.now() : now;
+    Optional<WorldBossCatalog.Window> win = catalog.scheduledWindow(clock, SERVER_ZONE);
+    if (win.isEmpty() || !win.get().contains(clock)) {
+      if (hasSchema(conn)) {
+        expireOverdueTx(conn, clock.getEpochSecond());
+      }
+      return Optional.empty();
+    }
+    Optional<Integer> firstBoss = catalog.encounters().keySet().stream().min(Integer::compareTo);
+    Optional<Integer> firstLevel = catalog.health().keySet().stream().min(Integer::compareTo);
+    if (firstBoss.isEmpty() || firstLevel.isEmpty()) {
+      return Optional.empty();
+    }
+    int bossIndex = firstBoss.get();
+    int bossLevel = firstLevel.get();
+    WorldBossCatalog.Encounter enc = catalog.encounters().get(bossIndex);
+    Long hp = catalog.health().get(bossLevel);
+    if (enc == null || hp == null || hp <= 0L) {
+      return Optional.empty();
+    }
+    ensureSchema(conn);
+    expireOverdueTx(conn, clock.getEpochSecond());
+    long ws = win.get().starts().getEpochSecond();
+    long we = win.get().ends().getEpochSecond();
+    Optional<BossInstance> existing = findByWindow(conn, bossIndex, ws);
+    if (existing.isPresent() && existing.get().windowEndEpoch() == we) {
+      return existing;
+    }
+    if (hasOverlappingActive(conn, ws, we)) {
+      return latestInstance(conn, clock);
+    }
+    insertInstance(conn, bossIndex, bossLevel, enc.stage(), enc.npc(), hp, ws, we);
+    return findByWindow(conn, bossIndex, ws);
+  }
+
+  private static long parsePositiveLong(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return 0L;
+    }
+    try {
+      long parsed = Long.parseLong(raw.trim());
+      return parsed > 0L ? parsed : 0L;
+    } catch (NumberFormatException invalid) {
+      return 0L;
+    }
+  }
+
   public static Optional<BossInstance> spawnForWindow(
       Database db, WorldBossCatalog catalog, Instant now, int bossIndex, int bossLevel)
       throws SQLException {
@@ -595,7 +729,8 @@ public final class WorldBossService {
         "WITH agg AS ("
             + " SELECT guild_id, SUM(total_damage) AS guild_damage, COUNT(*) AS member_count,"
             + " MAX(updated_at) AS last_updated_at FROM wb_damage_log"
-            + " WHERE instance_id=? AND guild_id > 0 AND total_damage > 0 GROUP BY guild_id"
+            + " WHERE instance_id=? AND guild_id IS NOT NULL AND guild_id != '' AND guild_id > 0"
+            + " AND total_damage > 0 GROUP BY guild_id"
             + "), ranked AS ("
             + " SELECT guild_id, guild_damage, member_count,"
             + " ROW_NUMBER() OVER (ORDER BY guild_damage DESC, last_updated_at ASC, guild_id ASC) AS rn"
@@ -735,7 +870,8 @@ public final class WorldBossService {
     }
     String sql =
         "SELECT count(DISTINCT guild_id) FROM wb_damage_log"
-            + " WHERE instance_id=? AND guild_id>0 AND total_damage>0";
+            + " WHERE instance_id=? AND guild_id IS NOT NULL AND guild_id != ''"
+            + " AND guild_id>0 AND total_damage>0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, instanceId);
       try (ResultSet rs = ps.executeQuery()) {
@@ -751,8 +887,9 @@ public final class WorldBossService {
     }
     String sql =
         "SELECT guild_id, SUM(total_damage) AS guild_dmg, COUNT(*) AS members"
-            + " FROM wb_damage_log WHERE instance_id=? AND guild_id>0 AND total_damage>0"
-            + " GROUP BY guild_id ORDER BY guild_dmg DESC, MIN(updated_at) ASC, guild_id ASC LIMIT ?";
+            + " FROM wb_damage_log WHERE instance_id=? AND guild_id IS NOT NULL AND guild_id != ''"
+            + " AND guild_id>0 AND total_damage>0"
+            + " GROUP BY guild_id ORDER BY guild_dmg DESC, MAX(updated_at) ASC, guild_id ASC LIMIT ?";
     List<GuildDamageEntry> out = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, instanceId);

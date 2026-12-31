@@ -1,212 +1,249 @@
-/* 【模块职责】装配世界领主 6 条 RankSystem 路由与 0x1ABF 刷新推送的线协议字段。
- * 【上游入口与下游输出】由 WorldBossQueries 委派，读写 WorldBossService 与 WorldBossRewards 真值并填充 P12 overrides。
- * 【线程模型与不变量】无实例时只读零建表；0x7C2B 严格经 WorldBossService.claimReward 原子发奖，绝不返回假成功。
- * 【安全修改指南（供人类与轻量 AI 阅读）】修改字段映射或错误码后运行 WorldBossP12RouteRegression 与 PhaseEPvpRaidRegression。
+/* 【模块职责】装配世界领主 6 条 RankSystem 协议的权威线协议字段、非空榜单容器与原子发奖错误码映射。
+ * 【上游入口与下游输出】由 WorldBossQueries 统一委派；读写 WorldBossService 与 WorldBossRewards 真值并填充 P12 overrides。
+ * 【线程模型与不变量】查询路径无状态只读且空库零建表；0x7C2B 严格经 WorldBossService.claimReward 原子发奖，绝不返回假成功。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】修改字段、容器布局或错误码后运行 WorldBossP12RouteRegression 与 WorldBossRefreshAndRankRegression。
  */
 
 package org.jfzr.world.zenithboss;
 
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.OpcodeHash;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 final class WorldBossRankRoutes {
-  static final int OP_INDIV_RANK = 0x0547;
-  static final int OP_GUILD_RANK = 0x0806;
-  static final int OP_INDIV_MY_RANK = 0x1032;
-  static final int OP_DAMAGE_REWARD = 0x7C2B;
-  static final int OP_CONTRIBUTION = 0x8C25;
-  static final int OP_RESULT = 0xB010;
-
-  static final Set<Integer> RANK_SYSTEM_OPCODES = Set.of(
-      OP_INDIV_RANK, OP_GUILD_RANK, OP_INDIV_MY_RANK, OP_DAMAGE_REWARD, OP_CONTRIBUTION, OP_RESULT);
+  static final int INDIV_RANK_ELEM_TYPE16 =
+      OpcodeHash.hash16("Apple::WorldBossIndividualRankInfo");
+  static final int GUILD_RANK_ELEM_TYPE16 =
+      OpcodeHash.hash16("Apple::WorldBossGuildRankInfo");
 
   private static final Logger log = LoggerFactory.getLogger(WorldBossRankRoutes.class);
-  private static final long PAGE_SIZE = 10L;
+  private static final int DEFAULT_PAGE_SIZE = 10;
+  private static final int MAX_PAGE_SIZE = 100;
   private static final Object CATALOG_LOCK = new Object();
   private static volatile Path cachedCatalogRoot;
   private static volatile Optional<WorldBossCatalog> cachedCatalog = Optional.empty();
 
-  private record GuildRankSummary(int rank, long totalGuilds, long contribution) {}
-
   private WorldBossRankRoutes() {}
-
-  static boolean supportsRankSystemOpcode(int opcode) {
-    return RANK_SYSTEM_OPCODES.contains(opcode);
-  }
-
-  static void handleRefreshWorldBoss(
-      P12WaveStateDao dao, int characterId, Session session, Map<String, Object> overrides) {
-    if (dao == null || dao.database() == null || overrides == null) {
-      return;
-    }
-    Instant now = Instant.now();
-    long cid = Math.max(0L, characterId);
-    Packet info = WorldBossQueries.infoPacket(dao.database(), cid, now);
-    Packet reward = WorldBossQueries.rewardPacket(dao.database(), cid, now);
-    overrides.put("Result", 0);
-    overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, List.of(info, reward));
-  }
 
   static void handleRankSystemPacket(
       P12WaveStateDao dao, int characterId, Session session, Packet packet,
-      Map<String, Object> overrides) {
+      Map<String, Object> overrides, WorldBossCatalog catalog, Instant now,
+      boolean requireCatalog) {
     if (dao == null || dao.database() == null || packet == null || overrides == null) {
       return;
     }
+    Instant clock = now == null ? Instant.now() : now;
     int op = packet.opcode();
-    Instant now = Instant.now();
-    if (op == OP_DAMAGE_REWARD) {
-      handleDamageReward(dao.database(), characterId, now, overrides);
-      return;
+    if (op == WorldBossQueries.OP_WB_INDIV_RANK) {
+      fillIndividualRankPage(dao.database(), packet, overrides, clock);
+    } else if (op == WorldBossQueries.OP_WB_GUILD_RANK) {
+      fillGuildRankPage(dao.database(), packet, overrides, clock);
+    } else if (op == WorldBossQueries.OP_WB_INDIV_MY) {
+      fillIndividualMyRank(dao.database(), characterId, packet, overrides, clock);
+    } else if (op == WorldBossQueries.OP_WB_DMG_REWARD) {
+      fillDamageRewardClaim(
+          dao.database(), characterId, overrides, catalog, clock, requireCatalog);
+    } else if (op == WorldBossQueries.OP_WB_CONTRIB) {
+      fillContributionList(dao.database(), packet, overrides, clock);
+    } else if (op == WorldBossQueries.OP_WB_RESULT) {
+      fillWorldBossResult(dao.database(), characterId, overrides, clock);
     }
-    if (op == OP_RESULT) {
-      handleResult(dao.database(), characterId, now, overrides);
-      return;
-    }
-    if (op == OP_CONTRIBUTION) {
-      handleContribution(dao.database(), packet, now, overrides);
-      return;
-    }
-    handleRankPageQuery(dao.database(), characterId, op, packet, now, overrides);
   }
 
-  private static void handleRankPageQuery(
-      Database db, int characterId, int op, Packet packet, Instant now,
-      Map<String, Object> overrides) {
+  private static void fillIndividualRankPage(
+      Database db, Packet packet, Map<String, Object> overrides, Instant now) {
+    putEmptyPage(overrides);
+    int reqPage = Math.max(1, parseU32(packet, 0, 1));
+    int pageSize = clampPageSize(parseU32(packet, 4, DEFAULT_PAGE_SIZE));
     try (Connection conn = db.open()) {
       Optional<WorldBossService.BossInstance> opt = WorldBossService.latestInstance(conn, now);
       if (opt.isEmpty()) {
-        fillEmptyPage(overrides);
         return;
       }
       long instanceId = opt.get().instanceId();
-      long total = op == OP_GUILD_RANK
-          ? countContributingGuilds(conn, instanceId)
-          : countContributors(conn, instanceId);
-      long pageCount = total == 0L ? 0L : (total + PAGE_SIZE - 1L) / PAGE_SIZE;
-      long pageIndex = resolvePageIndex(conn, instanceId, characterId, op, packet, total, pageCount);
-      overrides.put("Result", 0);
-      overrides.put("PageIndex", pageIndex);
-      overrides.put("PageCount", pageCount);
-      overrides.put("TotalCount", total);
+      long total = WorldBossService.contributorCount(conn, instanceId);
+      long pageCount = pageCountFor(total, pageSize);
+      if (pageCount == 0L) {
+        return;
+      }
+      int effectivePage = (int) Math.min(reqPage, pageCount);
+      var page = WorldBossService.leaderboardPage(conn, instanceId, effectivePage, pageSize);
+      putPageOverrides(overrides, effectivePage, pageCount, total,
+          encodeIndividualRanks(page.items()));
     } catch (SQLException failure) {
-      log.warn("WorldBoss rank query failed op=0x{}", Integer.toHexString(op), failure);
-      fillEmptyPage(overrides);
-      overrides.put("Result", 1);
+      log.warn("WorldBoss individual rank failed", failure);
+      overrides.put("Result", WorldBossQueries.ERR_INTERNAL);
     }
   }
 
-  private static long resolvePageIndex(
-      Connection conn, long instanceId, int characterId, int op, Packet packet,
-      long total, long pageCount) throws SQLException {
-    if (total == 0L || pageCount == 0L) {
-      return 0L;
+  private static void fillGuildRankPage(
+      Database db, Packet packet, Map<String, Object> overrides, Instant now) {
+    putEmptyPage(overrides);
+    int reqPage = Math.max(1, parseU32(packet, 0, 1));
+    int pageSize = clampPageSize(parseU32(packet, 4, DEFAULT_PAGE_SIZE));
+    try (Connection conn = db.open()) {
+      Optional<WorldBossService.BossInstance> opt = WorldBossService.latestInstance(conn, now);
+      if (opt.isEmpty()) {
+        return;
+      }
+      long instanceId = opt.get().instanceId();
+      long total = WorldBossService.guildCount(conn, instanceId);
+      long pageCount = pageCountFor(total, pageSize);
+      if (pageCount == 0L) {
+        return;
+      }
+      int effectivePage = (int) Math.min(reqPage, pageCount);
+      var page = WorldBossService.guildLeaderboardPage(conn, instanceId, effectivePage, pageSize);
+      putPageOverrides(overrides, effectivePage, pageCount, total, encodeGuildRanks(page.items()));
+    } catch (SQLException failure) {
+      log.warn("WorldBoss guild rank failed", failure);
+      overrides.put("Result", WorldBossQueries.ERR_INTERNAL);
     }
-    if (op == OP_INDIV_MY_RANK) {
+  }
+
+  private static void fillIndividualMyRank(
+      Database db, int characterId, Packet packet, Map<String, Object> overrides, Instant now) {
+    putEmptyPage(overrides);
+    int pageSize = clampPageSize(parseU32(packet, 4, DEFAULT_PAGE_SIZE));
+    try (Connection conn = db.open()) {
+      Optional<WorldBossService.BossInstance> opt = WorldBossService.latestInstance(conn, now);
+      if (opt.isEmpty()) {
+        return;
+      }
+      long instanceId = opt.get().instanceId();
+      long total = WorldBossService.contributorCount(conn, instanceId);
+      long pageCount = pageCountFor(total, pageSize);
       int myRank = WorldBossRewards.contributionRank(conn, instanceId, Math.max(0L, characterId));
-      return myRank > 0 ? ((myRank - 1L) / PAGE_SIZE) + 1L : 1L;
+      long pageIndex = (myRank <= 0 || pageCount == 0L) ? 0L : ((myRank - 1L) / pageSize) + 1L;
+      ContainerPayload ranks = ContainerPayload.arrayOf(List.of(), 0);
+      if (pageIndex > 0L) {
+        var page = WorldBossService.leaderboardPage(conn, instanceId, (int) pageIndex, pageSize);
+        ranks = encodeIndividualRanks(page.items());
+      }
+      putPageOverrides(overrides, pageIndex, pageCount, total, ranks);
+    } catch (SQLException failure) {
+      log.warn("WorldBoss my rank failed", failure);
+      overrides.put("Result", WorldBossQueries.ERR_INTERNAL);
     }
-    long requested = readLeadingU32(packet);
-    if (requested < 1L) {
-      return 1L;
-    }
-    return Math.min(requested, pageCount);
   }
 
-  private static void handleDamageReward(
-      Database db, int characterId, Instant now, Map<String, Object> overrides) {
+  private static void fillDamageRewardClaim(
+      Database db, int characterId, Map<String, Object> overrides,
+      WorldBossCatalog catalog, Instant now, boolean requireCatalog) {
     if (characterId <= 0) {
-      overrides.put("Result", 1);
-      overrides.put("Hp", 0L);
+      putClaimResult(overrides, WorldBossQueries.ERR_INVALID_CHARACTER, 0L);
       return;
     }
+    if (requireCatalog && (catalog == null || !catalog.enabled())) {
+      putClaimResult(overrides, WorldBossQueries.ERR_CATALOG_UNAVAILABLE, 0L);
+      return;
+    }
+    if (catalog != null && !catalog.enabled()) {
+      putClaimResult(overrides, WorldBossQueries.ERR_CATALOG_UNAVAILABLE, 0L);
+      return;
+    }
+    try {
+      executeDamageRewardClaim(db, characterId, overrides, catalog, now);
+    } catch (SQLException | IllegalArgumentException failure) {
+      log.warn("WorldBoss reward claim failed char={}", characterId, failure);
+      putClaimResult(overrides, WorldBossQueries.ERR_INTERNAL, 0L);
+    }
+  }
+
+  private static void executeDamageRewardClaim(
+      Database db, int characterId, Map<String, Object> overrides,
+      WorldBossCatalog catalog, Instant now) throws SQLException {
     Optional<WorldBossService.BossInstance> opt;
+    boolean superseded = false;
+    boolean hasLatestDamage = false;
     try (Connection conn = db.open()) {
       opt = WorldBossService.latestInstance(conn, now);
-    } catch (SQLException failure) {
-      log.warn("WorldBoss reward instance lookup failed char={}", characterId, failure);
-      overrides.put("Result", 6);
-      overrides.put("Hp", 0L);
-      return;
+      if (opt.isPresent()) {
+        long id = opt.get().instanceId();
+        hasLatestDamage = WorldBossService.playerDamage(conn, id, characterId) > 0L;
+        superseded = WorldBossService.hasSupersededUnclaimedContribution(
+            conn, id, characterId, now);
+      }
     }
     if (opt.isEmpty()) {
-      overrides.put("Result", 1);
-      overrides.put("Hp", 0L);
+      putClaimResult(overrides, WorldBossQueries.ERR_NOT_FOUND, 0L);
       return;
     }
     WorldBossService.BossInstance inst = opt.get();
     long clampedHp = Math.min(inst.currentHp(), 0xFFFF_FFFFL);
-    overrides.put("Hp", clampedHp);
-    try {
-      WorldBossCatalog catalog = loadConfiguredCatalog().orElse(null);
-      WorldBossService.RewardClaimResult res =
-          WorldBossService.claimReward(db, inst.instanceId(), characterId, catalog, now);
-      overrides.put("Result", mapClaimResultCode(res));
-    } catch (SQLException | IllegalArgumentException failure) {
-      log.warn("WorldBoss reward claim failed char={} inst={}", characterId, inst.instanceId(), failure);
-      overrides.put("Result", 6);
+    if (!inst.claimableAt(now) && !hasLatestDamage && superseded) {
+      putClaimResult(overrides, WorldBossQueries.ERR_WINDOW_SUPERSEDED, clampedHp);
+      return;
     }
-  }
-
-  private static int mapClaimResultCode(WorldBossService.RewardClaimResult res) {
+    WorldBossService.RewardClaimResult res =
+        WorldBossService.claimReward(db, inst.instanceId(), characterId, catalog, now);
     if (res.claimed()) {
-      return 0;
+      putClaimResult(overrides, WorldBossQueries.RESULT_OK, clampedHp);
+      return;
     }
-    if (res.alreadyClaimed() || "already_claimed".equals(res.reason())) {
-      return 2;
+    if ("no_contribution".equals(res.reason()) && superseded) {
+      putClaimResult(overrides, WorldBossQueries.ERR_WINDOW_SUPERSEDED, clampedHp);
+      return;
     }
-    if ("not_finished".equals(res.reason())) {
-      return 3;
-    }
-    if ("no_contribution".equals(res.reason())) {
-      return 4;
-    }
-    if ("inventory_full".equals(res.reason())) {
-      return 5;
-    }
-    return 1;
+    putClaimResult(overrides, mapClaimErrorCode(res.reason()), clampedHp);
   }
 
-  private static void handleContribution(
-      Database db, Packet packet, Instant now, Map<String, Object> overrides) {
-    int type = (int) readLeadingU32(packet);
+  private static void fillContributionList(
+      Database db, Packet packet, Map<String, Object> overrides, Instant now) {
+    int type = parseU32(packet, 0, 0);
     overrides.put("Type", type);
+    overrides.put("PlayerRank", ContainerPayload.arrayOf(List.of(), 0));
+    overrides.put("GuildRank", ContainerPayload.arrayOf(List.of(), 0));
     try (Connection conn = db.open()) {
-      WorldBossService.latestInstance(conn, now);
+      Optional<WorldBossService.BossInstance> opt = WorldBossService.latestInstance(conn, now);
+      if (opt.isEmpty()) {
+        return;
+      }
+      long instanceId = opt.get().instanceId();
+      if (type != 2) {
+        var players = WorldBossService.leaderboard(conn, instanceId, MAX_PAGE_SIZE);
+        overrides.put("PlayerRank", encodeIndividualRanks(players));
+      }
+      if (type != 1) {
+        var guilds = WorldBossService.guildLeaderboard(conn, instanceId, MAX_PAGE_SIZE);
+        overrides.put("GuildRank", encodeGuildRanks(guilds));
+      }
     } catch (SQLException failure) {
       log.warn("WorldBoss contribution query failed", failure);
     }
   }
 
-  private static void handleResult(
-      Database db, int characterId, Instant now, Map<String, Object> overrides) {
-    fillEmptyResult(overrides);
+  private static void fillWorldBossResult(
+      Database db, int characterId, Map<String, Object> overrides, Instant now) {
+    putEmptyResultOverrides(overrides);
     try (Connection conn = db.open()) {
       Optional<WorldBossService.BossInstance> opt = WorldBossService.latestInstance(conn, now);
       if (opt.isEmpty()) {
         return;
       }
       WorldBossService.BossInstance inst = opt.get();
+      long instanceId = inst.instanceId();
       long hpPercent = inst.maxHp() > 0L
           ? Math.min(100L, Math.max(0L, (inst.currentHp() * 100L) / inst.maxHp()))
           : 0L;
-      long updateEpoch = inst.killedAtEpoch() > 0L ? inst.killedAtEpoch() : now.getEpochSecond();
+      long updateEpoch = inst.killedAtEpoch() > 0L ? inst.killedAtEpoch() : inst.windowEndEpoch();
+      long cid = Math.max(0L, characterId);
       overrides.put("Index", (long) inst.bossIndex());
       overrides.put("Level", (long) inst.bossLevel());
       overrides.put("HpPercent", hpPercent);
@@ -214,114 +251,25 @@ final class WorldBossRankRoutes {
       overrides.put("ClassType", inst.finishClassType());
       overrides.put("IsOvercome", "KILLED".equals(inst.status()));
       overrides.put("UpdateTime", WorldBossQueries.toDotNetTicks(updateEpoch));
-      populateResultRankings(conn, inst.instanceId(), Math.max(0L, characterId), overrides);
+      overrides.put("Rank_10", (long) WorldBossRewards.contributionRank(conn, instanceId, cid));
+      overrides.put("TotalRank_11", WorldBossService.contributorCount(conn, instanceId));
+      overrides.put("Contribute_12", WorldBossService.playerDamage(conn, instanceId, cid));
+      long guildId = WorldBossService.playerGuildId(conn, instanceId, cid);
+      WorldBossService.GuildDamageEntry guildRank =
+          WorldBossService.guildRankFor(conn, instanceId, guildId);
+      overrides.put("Rank_14", guildRank == null ? 0L : (long) guildRank.rank());
+      overrides.put("TotalRank_15", WorldBossService.guildCount(conn, instanceId));
+      overrides.put("Contribute_16", guildRank == null ? 0L : guildRank.totalDamage());
     } catch (SQLException failure) {
       log.warn("WorldBoss result query failed char={}", characterId, failure);
     }
   }
 
-  private static void populateResultRankings(
-      Connection conn, long instanceId, long characterId, Map<String, Object> overrides)
-      throws SQLException {
-    int indivRank = WorldBossRewards.contributionRank(conn, instanceId, characterId);
-    long indivTotal = countContributors(conn, instanceId);
-    long indivDamage = WorldBossService.playerDamage(conn, instanceId, characterId);
-    overrides.put("Rank_10", (long) indivRank);
-    overrides.put("TotalRank_11", indivTotal);
-    overrides.put("Contribute_12", indivDamage);
-
-    GuildRankSummary guild = queryGuildRankSummary(conn, instanceId, characterId);
-    overrides.put("Rank_14", (long) guild.rank());
-    overrides.put("TotalRank_15", guild.totalGuilds());
-    overrides.put("Contribute_16", guild.contribution());
-  }
-
-  private static GuildRankSummary queryGuildRankSummary(
-      Connection conn, long instanceId, long characterId) throws SQLException {
-    long totalGuilds = countContributingGuilds(conn, instanceId);
-    if (totalGuilds == 0L || characterId <= 0L) {
-      return new GuildRankSummary(0, totalGuilds, 0L);
-    }
-    long guildId = resolvePlayerGuildId(conn, instanceId, characterId);
-    if (guildId <= 0L) {
-      return new GuildRankSummary(0, totalGuilds, 0L);
-    }
-    String sql = "SELECT guild_id, SUM(total_damage) AS guild_dmg "
-        + "FROM wb_damage_log WHERE instance_id=? AND guild_id>0 AND total_damage>0 "
-        + "GROUP BY guild_id ORDER BY guild_dmg DESC, MIN(updated_at) ASC, guild_id ASC";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, instanceId);
-      try (ResultSet rs = ps.executeQuery()) {
-        int rank = 1;
-        while (rs.next()) {
-          if (rs.getLong(1) == guildId) {
-            return new GuildRankSummary(rank, totalGuilds, rs.getLong(2));
-          }
-          rank++;
-        }
-      }
-    }
-    return new GuildRankSummary(0, totalGuilds, 0L);
-  }
-
-  private static long resolvePlayerGuildId(Connection conn, long instanceId, long characterId)
-      throws SQLException {
-    String sql = "SELECT guild_id FROM wb_damage_log WHERE instance_id=? AND character_id=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, instanceId);
-      ps.setLong(2, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next() && rs.getLong(1) > 0L) {
-          return rs.getLong(1);
-        }
-      }
-    }
-    if (!hasTable(conn, "guild_member")) {
-      return 0L;
-    }
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT guild_id FROM guild_member WHERE character_id=? LIMIT 1")) {
-      ps.setLong(1, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
-      }
-    }
-  }
-
-  private static long countContributors(Connection conn, long instanceId) throws SQLException {
-    String sql = "SELECT COUNT(*) FROM wb_damage_log WHERE instance_id=? AND total_damage>0";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, instanceId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
-  }
-
-  private static long countContributingGuilds(Connection conn, long instanceId)
-      throws SQLException {
-    String sql = "SELECT COUNT(DISTINCT guild_id) FROM wb_damage_log "
-        + "WHERE instance_id=? AND guild_id>0 AND total_damage>0";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, instanceId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
-  }
-
-  private static boolean hasTable(Connection conn, String tableName) throws SQLException {
-    String sql = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, tableName);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() && rs.getInt(1) > 0;
-      }
-    }
-  }
-
-  private static Optional<WorldBossCatalog> loadConfiguredCatalog() {
+  static Optional<WorldBossCatalog> loadConfiguredCatalog() {
     String rootProp = System.getProperty("jfzr.resourceRoot");
+    if (rootProp == null || rootProp.isBlank()) {
+      rootProp = System.getProperty("jfzr.resource.root");
+    }
     if (rootProp == null || rootProp.isBlank()) {
       return Optional.empty();
     }
@@ -346,22 +294,83 @@ final class WorldBossRankRoutes {
     }
   }
 
-  private static long readLeadingU32(Packet packet) {
-    byte[] body = packet == null ? null : packet.body();
-    if (body == null || body.length < 4) {
-      return 0L;
+  static ContainerPayload encodeIndividualRanks(List<WorldBossService.DamageEntry> rows) {
+    List<byte[]> items = new ArrayList<>(rows.size());
+    for (WorldBossService.DamageEntry row : rows) {
+      if (row.totalDamage() <= 0L) {
+        continue;
+      }
+      String name = row.playerName() == null ? "" : row.playerName();
+      items.add(new PacketWriter()
+          .u32(row.rank())
+          .u64(row.characterId())
+          .bytes(RoleListBuilder.wstr(name))
+          .u32(row.classType())
+          .u64(row.totalDamage())
+          .u64(row.guildId())
+          .toByteArray());
     }
-    return Integer.toUnsignedLong(ByteBuffer.wrap(body, 0, 4).order(ByteOrder.LITTLE_ENDIAN).getInt());
+    return items.isEmpty()
+        ? ContainerPayload.arrayOf(List.of(), 0)
+        : ContainerPayload.arrayOf(items, INDIV_RANK_ELEM_TYPE16);
   }
 
-  private static void fillEmptyPage(Map<String, Object> overrides) {
-    overrides.put("Result", 0);
-    overrides.put("PageIndex", 0L);
-    overrides.put("PageCount", 0L);
-    overrides.put("TotalCount", 0L);
+  static ContainerPayload encodeGuildRanks(List<WorldBossService.GuildDamageEntry> rows) {
+    List<byte[]> items = new ArrayList<>(rows.size());
+    for (WorldBossService.GuildDamageEntry row : rows) {
+      if (row.totalDamage() <= 0L || row.guildId() <= 0L) {
+        continue;
+      }
+      items.add(new PacketWriter()
+          .u32(row.rank())
+          .u64(row.guildId())
+          .bytes(RoleListBuilder.wstr(""))
+          .u32(0)
+          .u64(row.totalDamage())
+          .u32(row.memberCount())
+          .toByteArray());
+    }
+    return items.isEmpty()
+        ? ContainerPayload.arrayOf(List.of(), 0)
+        : ContainerPayload.arrayOf(items, GUILD_RANK_ELEM_TYPE16);
   }
 
-  private static void fillEmptyResult(Map<String, Object> overrides) {
+  static int mapClaimErrorCode(String reason) {
+    if (reason == null) {
+      return WorldBossQueries.ERR_INTERNAL;
+    }
+    return switch (reason) {
+      case "invalid_character" -> WorldBossQueries.ERR_INVALID_CHARACTER;
+      case "not_found" -> WorldBossQueries.ERR_NOT_FOUND;
+      case "not_finished" -> WorldBossQueries.ERR_NOT_FINISHED;
+      case "no_contribution" -> WorldBossQueries.ERR_NO_CONTRIBUTION;
+      case "already_claimed" -> WorldBossQueries.ERR_ALREADY_CLAIMED;
+      case "inventory_full" -> WorldBossQueries.ERR_INVENTORY_FULL;
+      case "window_superseded" -> WorldBossQueries.ERR_WINDOW_SUPERSEDED;
+      default -> WorldBossQueries.ERR_INTERNAL;
+    };
+  }
+
+  private static void putEmptyPage(Map<String, Object> overrides) {
+    putPageOverrides(overrides, 0L, 0L, 0L, ContainerPayload.arrayOf(List.of(), 0));
+  }
+
+  private static void putPageOverrides(
+      Map<String, Object> overrides, long pageIndex, long pageCount,
+      long total, ContainerPayload ranks) {
+    overrides.put("Result", WorldBossQueries.RESULT_OK);
+    overrides.put("PageIndex", pageIndex);
+    overrides.put("PageCount", pageCount);
+    overrides.put("TotalCount", total);
+    overrides.put("Ranks", ranks);
+  }
+
+  private static void putClaimResult(Map<String, Object> overrides, int result, long hp) {
+    overrides.put("Result", result);
+    overrides.put("Hp", hp);
+  }
+
+  private static void putEmptyResultOverrides(Map<String, Object> overrides) {
     overrides.put("Index", 0L);
     overrides.put("Level", 0L);
     overrides.put("HpPercent", 0L);
@@ -375,5 +384,29 @@ final class WorldBossRankRoutes {
     overrides.put("Rank_14", 0L);
     overrides.put("TotalRank_15", 0L);
     overrides.put("Contribute_16", 0L);
+  }
+
+  private static int parseU32(Packet packet, int offset, int fallback) {
+    byte[] body = packet == null ? null : packet.body();
+    if (body == null || body.length < offset + 4) {
+      return fallback;
+    }
+    PacketReader reader = new PacketReader(body);
+    if (offset > 0) {
+      reader.bytes(offset);
+    }
+    long raw = reader.u32();
+    return raw > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) raw;
+  }
+
+  private static int clampPageSize(int requested) {
+    if (requested <= 0) {
+      return DEFAULT_PAGE_SIZE;
+    }
+    return Math.min(MAX_PAGE_SIZE, requested);
+  }
+
+  private static long pageCountFor(long total, int pageSize) {
+    return total <= 0L ? 0L : (total + pageSize - 1L) / pageSize;
   }
 }
