@@ -1,4 +1,4 @@
-/* 【模块职责】验证 CharacterDao 失败契约、整分钟删除边界比较与 WaveCharacterState.updateAnonymity 真实返回。
+/* 【模块职责】验证 CharacterDao 失败契约、整分钟删除边界比较与 SessionValuesDao.updateAnonymity 真实返回。
  * 【上游入口与下游输出】在独立临时 SQLite 数据库上调用 CharacterDao 与 SessionValuesDao.updateAnonymity，不触碰真实存档。
  * 【线程模型与不变量】异常不得静默吞掉；整分钟边界 restore 与 purgeExpiredByLogin 严格互补；缺失账号写入返回 false。
  * 【安全修改指南（供人类与轻量 AI 阅读）】仅在临时目录建库并清理，运行后验证退出码为 0。

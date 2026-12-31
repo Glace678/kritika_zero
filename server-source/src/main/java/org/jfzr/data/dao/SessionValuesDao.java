@@ -246,16 +246,21 @@ public final class SessionValuesDao {
       if (!tableExists(connection, "account_login_profile")) {
         return false;
       }
-      String sql =
-          "INSERT INTO account_login_profile(account_id,is_anonymity) SELECT ?,? WHERE "
-              + "(NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='account') "
-              + "OR EXISTS(SELECT 1 FROM account WHERE id=?)) "
-              + "ON CONFLICT(account_id) DO UPDATE SET is_anonymity=excluded.is_anonymity";
+      // SQLite resolves table names during prepare, even behind a false OR branch.
+      boolean hasAccounts = tableExists(connection, "account");
+      String source = "VALUES(?,?) ";
+      if (hasAccounts) {
+        source = "SELECT ?,? WHERE EXISTS(SELECT 1 FROM account WHERE id=?) ";
+      }
+      String sql = "INSERT INTO account_login_profile(account_id,is_anonymity) " + source
+          + "ON CONFLICT(account_id) DO UPDATE SET is_anonymity=excluded.is_anonymity";
       boolean updated;
       try (PreparedStatement upsert = connection.prepareStatement(sql)) {
         upsert.setLong(1, accountId);
         upsert.setInt(2, anonymous ? 1 : 0);
-        upsert.setLong(3, accountId);
+        if (hasAccounts) {
+          upsert.setLong(3, accountId);
+        }
         updated = upsert.executeUpdate() > 0;
       }
       write.commit();

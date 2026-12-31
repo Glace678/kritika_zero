@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -432,6 +433,7 @@ public final class P12DeepeningRegression {
         verifyStockCashExchangeAndBetting(database);
         verifyStockShopInventoryAndArbitrageBlock(database);
         verifyStockConcurrencyAndMasterRollback(database);
+        verifyStockBridgeQueryFailurePropagation(database);
         verifyDeepAuditHardeningCases();
       } finally {
         System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "false");
@@ -1108,6 +1110,50 @@ public final class P12DeepeningRegression {
     }
   }
 
+  private static void expectSqlIllegalState(Runnable action, String label) {
+    try {
+      action.run();
+    } catch (IllegalStateException expected) {
+      check(expected.getCause() instanceof SQLException, label + " wraps SQLException");
+      return;
+    }
+    check(false, label + " throws IllegalStateException");
+  }
+
+  private static void verifyStockBridgeQueryFailurePropagation(Database database) throws Exception {
+    P12WaveStateDao validDao = new P12WaveStateDao(database);
+    check(
+        "".equals(P12StockSaveBridge.resolveCharacterName(validDao, 999999)),
+        "Missing stock character returns empty name");
+    check(
+        P12StockSaveBridge.resolveStockItemUidBySlot(validDao, 101, 0, 99) == -1L,
+        "Empty stock inventory slot returns -1L");
+
+    Path file = Files.createTempFile("p12-stock-query-", ".db");
+    try (Database brokenDb = new Database(file.toString())) {
+      P12WaveStateDao fixture = new P12WaveStateDao(brokenDb);
+      check("".equals(P12StockSaveBridge.resolveCharacterName(fixture, 101)), "Optional character table");
+      check(P12StockSaveBridge.resolveStockItemUidBySlot(fixture, 101, 0, 0) == -1L, "Optional inventory table");
+      try (Connection connection = brokenDb.open();
+          Statement statement = connection.createStatement()) {
+        statement.execute("CREATE TABLE game_character (id INTEGER PRIMARY KEY)");
+        statement.execute(
+            "CREATE TABLE character_inventory ("
+                + "id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, "
+                + "tab INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL, "
+                + "equipped INTEGER NOT NULL DEFAULT 0)");
+      }
+      expectSqlIllegalState(
+          () -> P12StockSaveBridge.resolveCharacterName(fixture, 101), "Broken character schema");
+      expectSqlIllegalState(
+          () -> P12StockSaveBridge.resolveStockItemUidBySlot(fixture, 101, 0, 0), "Broken inventory schema");
+    } finally {
+      for (String suffix : List.of("-wal", "-shm", "")) {
+        Files.deleteIfExists(Path.of(file + suffix));
+      }
+    }
+  }
+
   private static long[] queryWallet(Database database, int charId) throws Exception {
     try (Connection connection = database.open();
         PreparedStatement statement =
@@ -1150,6 +1196,14 @@ public final class P12DeepeningRegression {
   }
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && "--stock-query-errors".equals(args[0])) {
+      try (Database database = new Database(args[1])) {
+        seedStockSaveTables(database);
+        verifyStockBridgeQueryFailurePropagation(database);
+        System.out.println("PASS: stock query missing-row and SQL failure checks=" + assertions);
+      }
+      return;
+    }
     verifyAll18ConditionalS2cCodecs();
     verifyStockSaveIntegration();
     System.out.println("{\"p12DeepeningAssertions\":" + assertions + ",\"status\":\"PASS\"}");

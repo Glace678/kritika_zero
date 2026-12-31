@@ -49,9 +49,8 @@ final class StockInventoryTransactions {
       boolean withTab = tabIndex >= 0 && StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
       return findSlotUid(connection, characterId, tabIndex, slotIndex, withTab);
     } catch (SQLException failure) {
-      org.slf4j.LoggerFactory.getLogger(StockInventoryTransactions.class)
-          .warn("Unable to look up the stock inventory slot", failure);
-      return -1L;
+      throw new IllegalStateException(
+          "Could not resolve stock inventory slot for character " + characterId, failure);
     }
   }
 

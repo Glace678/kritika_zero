@@ -133,10 +133,6 @@ public final class CharacterDao {
     try (Connection connection = db.open()) {
       return insertCharacter(connection, owner, slot, name, classId, 1, null, null);
     } catch (java.sql.SQLException failure) {
-      if (isUniqueConstraintViolation(failure)) {
-        log.warn("Unable to create character for account {} in slot {}", owner, slot, failure);
-        return null;
-      }
       throw new IllegalStateException(
           "Could not store character for account " + owner + " in slot " + slot, failure);
     }
@@ -598,8 +594,7 @@ public final class CharacterDao {
       throws java.sql.SQLException {
     try {
       List<ExpiredRow> expired = findExpiredRows(connection, login, now);
-      int deleted =
-          expired.isEmpty() ? 0 : deleteExpiredRows(connection, tx, login, expired, now.toString());
+      int deleted = deleteExpiredRows(connection, tx, login, expired);
       tx.execute("COMMIT");
       return deleted;
     } catch (Exception | Error failure) {
@@ -630,7 +625,7 @@ public final class CharacterDao {
   }
 
   private int deleteExpiredRows(
-      Connection connection, Statement tx, String login, List<ExpiredRow> expired, String nowText)
+      Connection connection, Statement tx, String login, List<ExpiredRow> expired)
       throws java.sql.SQLException {
     String sql = "DELETE FROM game_character WHERE id = ? AND account_id = ? AND delete_at = ?";
     int deleted = 0;
@@ -645,7 +640,7 @@ public final class CharacterDao {
               nonMailEscrows);
           continue;
         }
-        deleted += purgeSingleExpiredRow(connection, tx, login, row, delete, nowText);
+        deleted += purgeSingleExpiredRow(connection, tx, login, row, delete);
       }
     }
     return deleted;
@@ -656,8 +651,7 @@ public final class CharacterDao {
       Statement tx,
       String login,
       ExpiredRow row,
-      PreparedStatement delete,
-      String nowText)
+      PreparedStatement delete)
       throws java.sql.SQLException {
     tx.execute("SAVEPOINT sp_purge_char");
     try {
@@ -666,7 +660,7 @@ public final class CharacterDao {
       }
       delete.setLong(1, row.id());
       delete.setLong(2, row.accountId());
-      delete.setString(3, nowText);
+      delete.setString(3, row.deleteAt());
       int removed = delete.executeUpdate();
       tx.execute("RELEASE SAVEPOINT sp_purge_char");
       return removed;

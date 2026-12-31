@@ -304,8 +304,9 @@ public class RecoveryRegression {
       }
       if (characters.create(owner, 1, "FixtureRole", 1) != null
           || characters.create(owner, 0, "FixtureOther", 1) != null
+          || characters.create(owner, -1, "FixtureUnderflow", 1) != null
           || characters.create(owner, 8, "FixtureOverflow", 1) != null) {
-        throw new AssertionError("same account name, occupied slot or 9th slot accepted");
+        throw new AssertionError("same account name, occupied slot or out-of-range slot accepted");
       }
       var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
       try {
@@ -332,6 +333,40 @@ public class RecoveryRegression {
       System.out.println(
           "PASS: one-step character and appearance creation; name and slot collisions do not commit");
     }
+  }
+
+  private static void worldBossQueryErrors(String databasePath) throws Exception {
+    try (var db = new org.jfzr.data.Database(databasePath)) {
+      var now = java.time.Instant.parse("2026-12-31T12:00:00Z");
+      var emptyInfo = org.jfzr.world.zenithboss.WorldBossQueries.infoPacket(db, 1, now);
+      var emptyReward = org.jfzr.world.zenithboss.WorldBossQueries.rewardPacket(db, 1, now);
+      if (emptyInfo.opcode() != Phase8EconomyCodec.worldBossInfoEmpty().opcode()
+          || !Arrays.equals(emptyInfo.body(), Phase8EconomyCodec.worldBossInfoEmpty().body())
+          || emptyReward.opcode() != Phase8EconomyCodec.worldBossRewardEmpty().opcode()
+          || !Arrays.equals(emptyReward.body(), Phase8EconomyCodec.worldBossRewardEmpty().body())) {
+        throw new AssertionError("world boss absence changed its ordinary wire response");
+      }
+      try (var connection = db.open(); var schema = connection.createStatement()) {
+        schema.execute("CREATE TABLE wb_instances (instance_id INTEGER PRIMARY KEY)");
+      }
+      assertSqlIllegalState(
+          () -> org.jfzr.world.zenithboss.WorldBossQueries.infoPacket(db, 1, now), "world boss info");
+      assertSqlIllegalState(
+          () -> org.jfzr.world.zenithboss.WorldBossQueries.rewardPacket(db, 1, now), "world boss reward");
+      System.out.println("PASS: failed info/reward reads do not send an empty success packet");
+    }
+  }
+
+  private static void assertSqlIllegalState(Runnable action, String label) {
+    try {
+      action.run();
+    } catch (IllegalStateException failure) {
+      if (failure.getCause() instanceof java.sql.SQLException) {
+        return;
+      }
+      throw new AssertionError(label + " threw IllegalStateException without SQLException cause", failure);
+    }
+    throw new AssertionError(label + " did not fail fast on SQL error");
   }
 
   private static void auditResourceEdges(Path nativeResource, Path dir) throws Exception {
@@ -1083,6 +1118,16 @@ public class RecoveryRegression {
     }
     if (args[0].equals("--checkout-original")) {
       auditCommerce(Path.of(args[1]));
+      return;
+    }
+    if (args[0].equals("--world-boss-query-errors")) {
+      worldBossQueryErrors(args[1]);
+      return;
+    }
+    if (args[0].equals("--character-creation")) {
+      Path dir = Path.of(args[1]);
+      Files.createDirectories(dir);
+      auditCharacterCreation(dir);
       return;
     }
     verifyOpcodeRegistry();
