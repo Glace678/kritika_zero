@@ -93,6 +93,7 @@ public final class L126AdminHardeningTest_PR1524 {
                 form(
                     "action", "send_mail",
                     "owner", "0",
+                    "confirm_broadcast", "true",
                     "title", "L126 Batch Recall Test",
                     "message", "Verify exact ledger update",
                     "gold", "500"));
@@ -214,6 +215,7 @@ public final class L126AdminHardeningTest_PR1524 {
                 form(
                     "action", "send_mail",
                     "owner", "0",
+                    "confirm_broadcast", "true",
                     "title", "All Claimed Batch",
                     "message", "Already claimed by all recipients",
                     "gold", "100"));

@@ -94,7 +94,16 @@ public final class GmMailRecallAndCharEditIntegrityRegression {
                   gm,
                   adminLogin,
                   Map.of(
-                      "action", "send_mail", "owner", "0", "title", "BatchReward", "gold", "500"));
+                      "action",
+                      "send_mail",
+                      "owner",
+                      "0",
+                      "confirm_broadcast",
+                      "true",
+                      "title",
+                      "BatchReward",
+                      "gold",
+                      "500"));
       String batchId = String.valueOf(sendRes.get("batchId"));
       long milestone = -Long.parseLong(batchId.substring("mail_batch_".length()));
 
@@ -183,6 +192,8 @@ public final class GmMailRecallAndCharEditIntegrityRegression {
                       "send_mail",
                       "owner",
                       "0",
+                      "confirm_broadcast",
+                      "true",
                       "title",
                       "ProtectedBatch",
                       "gold",
@@ -273,7 +284,17 @@ public final class GmMailRecallAndCharEditIntegrityRegression {
               execute.invoke(
                   gm,
                   adminLogin,
-                  Map.of("action", "send_mail", "owner", "0", "title", "BulkBatch", "gold", "10"));
+                  Map.of(
+                      "action",
+                      "send_mail",
+                      "owner",
+                      "0",
+                      "confirm_broadcast",
+                      "true",
+                      "title",
+                      "BulkBatch",
+                      "gold",
+                      "10"));
       String batchId = String.valueOf(sendRes.get("batchId"));
       long milestone = -Long.parseLong(batchId.substring("mail_batch_".length()));
 
