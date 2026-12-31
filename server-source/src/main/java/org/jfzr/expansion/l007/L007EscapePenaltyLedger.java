@@ -1,17 +1,14 @@
 // 【模块职责】维护组队小游戏逃逸防重置账本与二人局留局保底结算状态机。
-// 【上游入口与下游输出】L007PartySyncLifecycleGuard 与断线回调调用；委托 L007EscapeLedgerStore 并只读复用 DailyGrants.businessDay。
+// 【上游入口与下游输出】L007PartySyncLifecycleGuard 与断线回调调用；委托 L007EscapeLedgerStore 并复用主线一致的 UTC 00:00 日边界。
 // 【线程模型与不变量】ensureSchema 在事务外幂等建表；单局单角色逃逸记录严格幂等，禁止拔线重置每日次数与 60s 冷却。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更日切、冷却或保底档位后运行 L007PartyMiniGameLifecycleTest。
 package org.jfzr.expansion.l007;
 
-import java.time.Instant;
-import java.time.LocalDate;
 import java.util.List;
 import java.util.function.BiConsumer;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.expansion.l007.L007EscapeLedgerStore.MatchPlayerSnapshot;
 import org.jfzr.expansion.l007.L007EscapeLedgerStore.PlayingMatchSnapshot;
-import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.GoldSender;
 import org.jfzr.game.GameContext;
 import org.jfzr.pvp.PartyMiniGameService;
@@ -55,8 +52,7 @@ public final class L007EscapePenaltyLedger {
   }
 
   public static String businessDayKey(long nowMillis) {
-    LocalDate day = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis));
-    return day.toString();
+    return L007MiniGameProtocolSnapshot.businessDayOf(nowMillis).toString();
   }
 
   public static EscapePenaltyRecord recordEscape(
@@ -84,15 +80,15 @@ public final class L007EscapePenaltyLedger {
       return 0;
     }
     ensureSchema(dao);
-    LocalDate day = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis));
-    long dayStartMs = DailyGrants.dayStartEpochSecond(day) * 1000L;
-    long dayEndMs = DailyGrants.nextDayStartEpochSecond(day) * 1000L;
+    long dayStartMs = L007MiniGameProtocolSnapshot.dayStartMillis(nowMillis);
+    long dayEndMs = dayStartMs + L007MiniGameProtocolSnapshot.UTC_DAY_MS;
+    String dayKey = businessDayKey(nowMillis);
     return dao.runAtomic(false, conn -> {
       long accountId = L007EscapeLedgerStore.resolveAccountIdSafe(conn, characterId);
       int rewarded = L007EscapeLedgerStore.countRewardedMatchesInDay(
           conn, characterId, accountId, dayStartMs, dayEndMs);
       int escaped = L007EscapeLedgerStore.countEscapesInDay(
-          conn, characterId, accountId, day.toString());
+          conn, characterId, accountId, dayKey);
       return rewarded + escaped;
     });
   }

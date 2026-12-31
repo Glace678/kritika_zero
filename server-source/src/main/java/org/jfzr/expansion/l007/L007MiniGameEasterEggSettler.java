@@ -1,17 +1,15 @@
 // 【模块职责】实现 L007 多模式实时排名计算、完美冲线彩蛋判定与统一防刷门控结算。
-// 【上游入口与下游输出】读取 L007MiniGameModeCatalog 与 DailyGrants.businessDay，输出结构化结算明细供 0x52B8 编码。
+// 【上游入口与下游输出】读取 L007MiniGameModeCatalog 与 L007MiniGameProtocolSnapshot(UTC 00:00)，输出结构化结算明细供 0x52B8 编码。
 // 【线程模型与不变量】纯函数无状态结算；所有金币、积分与彩蛋宝箱必须通过 10s 时长、60s 冷却、日上限及同账号校验。
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整防刷阈值或彩蛋条件后运行 L007MiniGameModesAndSnapshotTest。
 package org.jfzr.expansion.l007;
 
-import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import org.jfzr.expansion.l007.L007MiniGameModeCatalog.ModeConfig;
 import org.jfzr.expansion.l007.L007MiniGameModeCatalog.ModeKind;
-import org.jfzr.feature.DailyGrants;
 import org.jfzr.pvp.PartyMiniGameService;
 
 public final class L007MiniGameEasterEggSettler {
@@ -146,7 +144,7 @@ public final class L007MiniGameEasterEggSettler {
     }
     boolean teamMilestoneReached =
         mode.kind() == ModeKind.TEAM_COOP && totalTeamScore >= mode.teamMilestoneScore();
-    LocalDate businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMs));
+    LocalDate businessDay = L007MiniGameProtocolSnapshot.businessDayOf(nowMs);
     List<PlayerSettlement> rankings = new ArrayList<>(sorted.size());
     for (int i = 0; i < sorted.size(); i++) {
       rankings.add(buildPlayerSettlement(mode, sorted.get(i), i + 1, teamMilestoneReached));
