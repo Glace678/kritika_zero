@@ -505,7 +505,13 @@ public final class AdminControlPlane implements AutoCloseable {
       String peerAddr = httpExchange.getRemoteAddress().getAddress().getHostAddress();
       if (!allowed.contains(peerAddr)) {
         currentHeaders.set("Connection", "close");
-        recordDenial(peerAddr, "anonymous", AdminAuth.Role.VIEWER, "cidr_denied", 403, false);
+        recordDenial(
+            GmDataOperations.DenialTier.UNAUTH,
+            peerAddr,
+            "anonymous",
+            AdminAuth.Role.VIEWER,
+            "cidr_denied",
+            403);
         reply(httpExchange, 403, Map.of("error", "access_denied"));
         return;
       }
@@ -638,7 +644,13 @@ public final class AdminControlPlane implements AutoCloseable {
     String origin = headers.getFirst("Origin");
     boolean hostOk = isAllowedHost(host);
     if (!hostOk || !isAllowedOrigin(origin, host)) {
-      recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, "origin_or_host", 403, false);
+      recordDenial(
+          GmDataOperations.DenialTier.UNAUTH,
+          addr,
+          "anonymous",
+          AdminAuth.Role.VIEWER,
+          "origin_or_host",
+          403);
       throw new AdminAuth.Denied(403);
     }
 
@@ -661,7 +673,13 @@ public final class AdminControlPlane implements AutoCloseable {
     try {
       user = auth.validate(token, addr, headers.getFirst("X-P9-CSRF"), post);
     } catch (AdminAuth.Denied ex) {
-      recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, path, ex.status, false);
+      recordDenial(
+          GmDataOperations.DenialTier.UNAUTH,
+          addr,
+          "anonymous",
+          AdminAuth.Role.VIEWER,
+          path,
+          ex.status);
       throw ex;
     }
     if (post && path.equals("/api/logout")) {
@@ -683,7 +701,8 @@ public final class AdminControlPlane implements AutoCloseable {
       return;
     }
     if (post) {
-      recordDenial(addr, user.user(), user.role(), path, 403, true);
+      recordDenial(
+          GmDataOperations.DenialTier.AUTH_RBAC, addr, user.user(), user.role(), path, 403);
       throw new AdminAuth.Denied(403);
     }
 
@@ -691,17 +710,17 @@ public final class AdminControlPlane implements AutoCloseable {
   }
 
   private void recordDenial(
+      GmDataOperations.DenialTier tier,
       String addr,
       String actor,
       AdminAuth.Role role,
       String action,
-      int status,
-      boolean authenticated) {
+      int status) {
     if (status != 401 && status != 403 && status != 429) {
       return;
     }
     try {
-      data.recordSecurityDenial(addr, actor, role, action, status, authenticated);
+      data.recordSecurityDenial(tier, addr, actor, role, action, status);
     } catch (Exception err) {
       log.warn("Failed to record security denial status={} action={}", status, action, err);
     }
@@ -714,7 +733,13 @@ public final class AdminControlPlane implements AutoCloseable {
     try {
       id = auth.login(addr, rawUser, input.getOrDefault("password", "").toCharArray());
     } catch (AdminAuth.Denied ex) {
-      recordDenial(addr, rawUser, AdminAuth.Role.VIEWER, "login", ex.status, false);
+      recordDenial(
+          GmDataOperations.DenialTier.UNAUTH,
+          addr,
+          rawUser,
+          AdminAuth.Role.VIEWER,
+          "login",
+          ex.status);
       throw ex;
     }
     try {
@@ -743,7 +768,13 @@ public final class AdminControlPlane implements AutoCloseable {
         try {
           out = data.view(key, lookup, user.role());
         } catch (AdminAuth.Denied ex) {
-          recordDenial(addr, user.user(), user.role(), "view:" + key, ex.status, true);
+          recordDenial(
+              GmDataOperations.DenialTier.AUTH_RBAC,
+              addr,
+              user.user(),
+              user.role(),
+              "view:" + key,
+              ex.status);
           throw ex;
         }
         boolean shouldAudit =

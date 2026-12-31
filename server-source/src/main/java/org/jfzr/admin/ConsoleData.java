@@ -23,8 +23,10 @@ final class ConsoleData {
   private final SessionManager sessions;
   private final SqliteWriteBatchEngine sql, observed;
   private final LiveGmOperator gm;
-  private final GmDataOperations.DeniedAuditThrottle readOnlyDeniedThrottle =
-      new GmDataOperations.DeniedAuditThrottle();
+  private final GmDataOperations.DeniedAuditThrottle readOnlyUnauthThrottle =
+      new GmDataOperations.DeniedAuditThrottle(3, 20);
+  private final GmDataOperations.DeniedAuditThrottle readOnlyAuthRbacThrottle =
+      new GmDataOperations.DeniedAuditThrottle(10, 60);
   private final Semaphore verifying = new Semaphore(1);
   private final Object backupsLock = new Object();
   private volatile BackupsSnapshot backupsCache;
@@ -61,25 +63,27 @@ final class ConsoleData {
       gm.recordConsoleEvent(actor, role, action, safeTarget);
       return;
     }
-    appendHistory(actor, action, safeTarget, null, 0);
+    appendHistory(actor, action, safeTarget, null, 0, 0L);
   }
 
   void recordSecurityDenial(
       String ip, String actor, AdminAuth.Role role, String actionName, int status)
       throws Exception {
-    recordSecurityDenial(ip, actor, role, actionName, status, false);
+    recordSecurityDenial(GmDataOperations.DenialTier.UNAUTH, ip, actor, role, actionName, status);
   }
 
   void recordSecurityDenial(
+      GmDataOperations.DenialTier tier,
       String ip,
       String actor,
       AdminAuth.Role role,
       String actionName,
-      int status,
-      boolean authenticated)
+      int status)
       throws Exception {
+    GmDataOperations.DenialTier effectiveTier =
+        tier == null ? GmDataOperations.DenialTier.UNAUTH : tier;
     if (gm != null) {
-      gm.recordSecurityDenial(ip, actor, role, actionName, status, authenticated);
+      gm.recordSecurityDenial(effectiveTier, ip, actor, role, actionName, status);
       return;
     }
     String safeIp = GmDataOperations.sanitizeLabel(ip, 45);
@@ -88,16 +92,23 @@ final class ConsoleData {
     if (safeAction.isEmpty()) {
       safeAction = "unknown";
     }
-    String key = safeIp + ":" + safeActor + ":" + safeAction + ":" + status;
-    if (readOnlyDeniedThrottle.acquire(key, System.nanoTime(), authenticated) < 0L) {
+    String key =
+        GmDataOperations.denialThrottleKey(effectiveTier, safeIp, safeActor, safeAction, status);
+    GmDataOperations.DeniedAuditThrottle throttle =
+        effectiveTier == GmDataOperations.DenialTier.AUTH_RBAC
+            ? readOnlyAuthRbacThrottle
+            : readOnlyUnauthThrottle;
+    long suppressed = throttle.acquire(key, System.nanoTime());
+    if (suppressed < 0L) {
       return;
     }
     String event = status == 403 ? "access_denied" : "auth_denied";
-    appendHistory(safeActor, event, safeAction + ":" + status, safeIp, status);
+    appendHistory(safeActor, event, safeAction + ":" + status, safeIp, status, suppressed);
   }
 
   private synchronized void appendHistory(
-      String actor, String action, String target, String ip, int status) throws Exception {
+      String actor, String action, String target, String ip, int status, long suppressed)
+      throws Exception {
     var row = new LinkedHashMap<String, Object>();
     row.put("id", ++sequence);
     row.put("time", now());
@@ -109,6 +120,9 @@ final class ConsoleData {
     }
     if (status > 0) {
       row.put("status", status);
+    }
+    if (suppressed > 0L) {
+      row.put("suppressed", suppressed);
     }
     row.put("previous", previous);
     previous = sha(json(row));

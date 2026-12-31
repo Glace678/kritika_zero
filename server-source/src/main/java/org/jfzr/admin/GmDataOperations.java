@@ -444,81 +444,85 @@ final class GmDataOperations {
     }
   }
 
+  enum DenialTier {
+    UNAUTH,
+    AUTH_RBAC
+  }
+
+  static String unauthCategory(String safeAction) {
+    if (safeAction == null) {
+      return "unauth_path";
+    }
+    return switch (safeAction) {
+      case "cidr_denied", "origin_or_host", "login" -> safeAction;
+      default -> "unauth_path";
+    };
+  }
+
+  static String denialThrottleKey(
+      DenialTier tier, String safeIp, String safeActor, String safeAction, int status) {
+    if (tier == DenialTier.AUTH_RBAC) {
+      return safeActor + ":" + safeAction + ":" + status;
+    }
+    return safeIp + ":" + unauthCategory(safeAction) + ":" + status;
+  }
+
   static final class DeniedAuditThrottle {
-    static final long WINDOW_NS = 60_000_000_000L;
-    static final int UNAUTH_PER_KEY_LIMIT = 3;
-    static final int UNAUTH_GLOBAL_LIMIT = 30;
-    static final int AUTH_PER_KEY_LIMIT = 10;
-    static final int AUTH_GLOBAL_LIMIT = 60;
+    private static final long WINDOW_NS = 60_000_000_000L;
+    private static final int DEFAULT_PER_KEY_LIMIT = 3;
+    private static final int DEFAULT_GLOBAL_LIMIT = 30;
     private static final int MAX_KEYS = 4096;
 
     private static final class SubjectWindow {
       final ArrayDeque<Long> times;
       long suppressed;
 
-      SubjectWindow(int perKeyLimit) {
-        this.times = new ArrayDeque<>(perKeyLimit);
+      SubjectWindow(int capacity) {
+        this.times = new ArrayDeque<>(capacity);
       }
     }
 
-    private static final class Bucket {
-      private final int perKeyLimit;
-      private final int globalLimit;
-      private final Object lock = new Object();
-      private final ArrayDeque<Long> globalTimes;
-      private final Map<String, SubjectWindow> bySubject =
-          new LinkedHashMap<>(64, 0.75f, true) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<String, SubjectWindow> eldest) {
-              return size() > MAX_KEYS;
-            }
-          };
-
-      Bucket(int perKeyLimit, int globalLimit) {
-        this.perKeyLimit = perKeyLimit;
-        this.globalLimit = globalLimit;
-        this.globalTimes = new ArrayDeque<>(globalLimit);
-      }
-
-      long acquire(String subjectKey, long nowNs) {
-        synchronized (lock) {
-          pruneExpired(globalTimes, nowNs);
-          SubjectWindow window =
-              bySubject.computeIfAbsent(subjectKey, ignored -> new SubjectWindow(perKeyLimit));
-          pruneExpired(window.times, nowNs);
-          if (window.times.size() >= perKeyLimit || globalTimes.size() >= globalLimit) {
-            window.suppressed++;
-            return -1L;
+    private final int perKeyLimit;
+    private final int globalLimit;
+    private final Object lock = new Object();
+    private final ArrayDeque<Long> globalTimes;
+    private final Map<String, SubjectWindow> bySubject =
+        new LinkedHashMap<>(64, 0.75f, true) {
+          @Override
+          protected boolean removeEldestEntry(Map.Entry<String, SubjectWindow> eldest) {
+            return size() > MAX_KEYS;
           }
-          window.times.addLast(nowNs);
-          globalTimes.addLast(nowNs);
-          long suppressed = window.suppressed;
-          window.suppressed = 0L;
-          return suppressed;
-        }
-      }
-    }
-
-    private final Bucket unauthenticatedBucket;
-    private final Bucket authenticatedBucket;
+        };
 
     DeniedAuditThrottle() {
-      this(UNAUTH_PER_KEY_LIMIT, UNAUTH_GLOBAL_LIMIT, AUTH_PER_KEY_LIMIT, AUTH_GLOBAL_LIMIT);
+      this(DEFAULT_PER_KEY_LIMIT, DEFAULT_GLOBAL_LIMIT);
     }
 
-    DeniedAuditThrottle(
-        int unauthPerKeyLimit, int unauthGlobalLimit, int authPerKeyLimit, int authGlobalLimit) {
-      this.unauthenticatedBucket = new Bucket(unauthPerKeyLimit, unauthGlobalLimit);
-      this.authenticatedBucket = new Bucket(authPerKeyLimit, authGlobalLimit);
+    DeniedAuditThrottle(int perKeyLimit, int globalLimit) {
+      if (perKeyLimit <= 0 || globalLimit <= 0) {
+        throw new IllegalArgumentException("throttle_limits_must_be_positive");
+      }
+      this.perKeyLimit = perKeyLimit;
+      this.globalLimit = globalLimit;
+      this.globalTimes = new ArrayDeque<>(globalLimit);
     }
 
     long acquire(String subjectKey, long nowNs) {
-      return acquire(subjectKey, nowNs, false);
-    }
-
-    long acquire(String subjectKey, long nowNs, boolean authenticated) {
-      Bucket bucket = authenticated ? authenticatedBucket : unauthenticatedBucket;
-      return bucket.acquire(subjectKey, nowNs);
+      synchronized (lock) {
+        pruneExpired(globalTimes, nowNs);
+        SubjectWindow window =
+            bySubject.computeIfAbsent(subjectKey, ignored -> new SubjectWindow(perKeyLimit));
+        pruneExpired(window.times, nowNs);
+        if (window.times.size() >= perKeyLimit || globalTimes.size() >= globalLimit) {
+          window.suppressed++;
+          return -1L;
+        }
+        window.times.addLast(nowNs);
+        globalTimes.addLast(nowNs);
+        long suppressed = window.suppressed;
+        window.suppressed = 0L;
+        return suppressed;
+      }
     }
 
     private static void pruneExpired(ArrayDeque<Long> timestamps, long nowNs) {

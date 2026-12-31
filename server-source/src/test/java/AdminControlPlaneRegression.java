@@ -307,6 +307,7 @@ public final class AdminControlPlaneRegression {
           verifyEntryCidrRejectionChildProcess();
           verifyStaticQuotaIsolationAndCache(db, sessions);
           verifyLoginAuditFailureDoesNotLeakCookieOrSession(sessions);
+          verifyReadOnlyDenialThrottleIsolationAndSuppressed(db, sessions);
         }
         try (var currentConnection = db.open()) {
           check(
@@ -1284,6 +1285,101 @@ public final class AdminControlPlaneRegression {
               + beforeActiveCount
               + " got "
               + active.size());
+    } finally {
+      base = savedBase;
+      deleteTree(dir);
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void shiftThrottleWindowBackward(Object throttle, long deltaNs) throws Exception {
+    Field lockField = throttle.getClass().getDeclaredField("lock");
+    lockField.setAccessible(true);
+    Object lock = lockField.get(throttle);
+    Field globalTimesField = throttle.getClass().getDeclaredField("globalTimes");
+    globalTimesField.setAccessible(true);
+    Field bySubjectField = throttle.getClass().getDeclaredField("bySubject");
+    bySubjectField.setAccessible(true);
+    synchronized (lock) {
+      ArrayDeque<Long> globalTimes = (ArrayDeque<Long>) globalTimesField.get(throttle);
+      shiftDequeBackward(globalTimes, deltaNs);
+      Map<String, Object> bySubject = (Map<String, Object>) bySubjectField.get(throttle);
+      for (Object subjectWindow : bySubject.values()) {
+        Field timesField = subjectWindow.getClass().getDeclaredField("times");
+        timesField.setAccessible(true);
+        shiftDequeBackward((ArrayDeque<Long>) timesField.get(subjectWindow), deltaNs);
+      }
+    }
+  }
+
+  private static void shiftDequeBackward(ArrayDeque<Long> deque, long deltaNs) {
+    int size = deque.size();
+    for (int i = 0; i < size; i++) {
+      deque.addLast(deque.removeFirst() - deltaNs);
+    }
+  }
+
+  private static void verifyReadOnlyDenialThrottleIsolationAndSuppressed(
+      Database db, SessionManager sessions) throws Exception {
+    var secrets = new HashMap<String, char[]>();
+    for (var name : List.of("admin", "operator", "viewer")) {
+      secrets.put(name, TEST_PASSWORD.toCharArray());
+    }
+    URI savedBase = base;
+    try (var plane = new AdminControlPlane(db, sessions, 0, secrets)) {
+      base = URI.create("http://127.0.0.1:" + plane.port());
+      var viewer = login("viewer", "VIEWER");
+      var admin = login("admin", "SUPER_ADMIN");
+
+      // Flood 40 varying-path 401 probes and 40 varying-user login failures.
+      for (int i = 0; i < 40; i++) {
+        get("/api/probe/" + i, null, 401);
+      }
+      for (int i = 0; i < 40; i++) {
+        var resp =
+            CLIENT.send(
+                request("/api/login", null)
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .POST(
+                        HttpRequest.BodyPublishers.ofString(
+                            "user=ro_probe_" + i + "&password=WrongPassword123!"))
+                    .build(),
+                HttpResponse.BodyHandlers.ofString());
+        check(
+            resp.statusCode() == 401 || resp.statusCode() == 429,
+            "read-only login flood returns 401 or 429 at i=" + i + " got=" + resp.statusCode());
+      }
+
+      // Authenticated VIEWER restricted view 403 must still be recorded in ConsoleData.
+      get("/api/view?view=characters", viewer, 403);
+      String auditAfterFlood = get("/api/view?view=audit", admin, 200).body();
+      check(
+          auditAfterFlood.contains("\"actor\":\"viewer\"")
+              && auditAfterFlood.contains("\"event\":\"access_denied\"")
+              && auditAfterFlood.contains("\"target\":\"view:characters:403\""),
+          "read-only audit records VIEWER 403 despite unauth flood");
+      int probeRows = countOccurrences(auditAfterFlood, "\"target\":\"/api/probe/");
+      check(
+          probeRows >= 1 && probeRows <= 3,
+          "read-only 40 varying-path probes converged to <= 3 rows, got=" + probeRows);
+
+      // Advance readOnlyUnauthThrottle window past 60s and verify suppressed > 0 is emitted.
+      Field dataField = AdminControlPlane.class.getDeclaredField("data");
+      dataField.setAccessible(true);
+      Object consoleData = dataField.get(plane);
+      Field unauthThrottleField = consoleData.getClass().getDeclaredField("readOnlyUnauthThrottle");
+      unauthThrottleField.setAccessible(true);
+      shiftThrottleWindowBackward(unauthThrottleField.get(consoleData), 61_000_000_000L);
+
+      get("/api/probe/after_window", null, 401);
+      String auditAfterWindow = get("/api/view?view=audit", admin, 200).body();
+      check(
+          auditAfterWindow.contains("\"target\":\"/api/probe/after_window:401\""),
+          "read-only audit records post-window probe");
+      Matcher suppressedMatcher = Pattern.compile("\"suppressed\":([1-9][0-9]*)").matcher(auditAfterWindow);
+      check(
+          suppressedMatcher.find() && Long.parseLong(suppressedMatcher.group(1)) >= 37L,
+          "read-only audit emits suppressed > 0 after window recovery: " + auditAfterWindow);
     } finally {
       base = savedBase;
     }
