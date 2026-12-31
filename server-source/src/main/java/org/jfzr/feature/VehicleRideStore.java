@@ -34,7 +34,7 @@ final class VehicleRideStore {
       st.execute(
           """
           CREATE TABLE IF NOT EXISTS p14_permanent_vehicle (
-            account_id INTEGER NOT NULL,
+            account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
             vehicle_id TEXT NOT NULL,
             source_uid INTEGER NOT NULL UNIQUE,
             PRIMARY KEY (account_id, vehicle_id)
@@ -132,6 +132,11 @@ final class VehicleRideStore {
   }
 
   static RideStateRow loadRideState(Connection connection, long characterId) throws SQLException {
+    if (connection == null
+        || characterId <= 0
+        || !hasTable(connection, "p14_vehicle_ride_state")) {
+      return null;
+    }
     String sql =
         "SELECT vehicle_hash, vehicle_id, mounted FROM p14_vehicle_ride_state WHERE character_id=?";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
