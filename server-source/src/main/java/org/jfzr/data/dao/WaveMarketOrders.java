@@ -57,6 +57,10 @@ final class WaveMarketOrders {
         });
   }
 
+  /**
+   * 仅限历史测试兼容；生产业务禁止调用，请改用 {@code P12CashExchange} 以同步维护托管表与元数据。
+   */
+  @Deprecated
   static long insertCashExchangeOrder(
       P12WaveStateDao storage,
       int characterId, long goldAmount, float rate, String status) {
@@ -95,6 +99,10 @@ final class WaveMarketOrders {
         });
   }
 
+  /**
+   * 仅限历史测试兼容；生产业务禁止调用，请改用 {@code P12CashExchange} 以同步维护托管表与元数据。
+   */
+  @Deprecated
   static boolean updateCashExchangeStatus(
       P12WaveStateDao storage,
       long orderId, int characterId, String newStatus) {
@@ -150,25 +158,28 @@ final class WaveMarketOrders {
             + "items_a = excluded.items_a, items_b = excluded.items_b, "
             + "state = excluded.state, updated_at = excluded.updated_at "
             + "WHERE p12_trade_escrow.state NOT IN ('COMMITTED', 'ROLLED_BACK', 'CONSERVATION_ERROR')";
-    storage.runWrite(
-        true,
-        connection -> {
-          try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
-            statement.setString(1, tradeId);
-            statement.setInt(2, initiatorId);
-            statement.setInt(3, partnerId);
-            statement.setLong(4, goldA);
-            statement.setLong(5, goldB);
-            statement.setLong(6, diaA);
-            statement.setLong(7, diaB);
-            statement.setString(8, itemsA);
-            statement.setString(9, itemsB);
-            statement.setString(10, state);
-            statement.setLong(11, nowMillis);
-            statement.executeUpdate();
-          }
-          return null;
-        });
+    int updated =
+        storage.runWrite(
+            true,
+            connection -> {
+              try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
+                statement.setString(1, tradeId);
+                statement.setInt(2, initiatorId);
+                statement.setInt(3, partnerId);
+                statement.setLong(4, goldA);
+                statement.setLong(5, goldB);
+                statement.setLong(6, diaA);
+                statement.setLong(7, diaB);
+                statement.setString(8, itemsA);
+                statement.setString(9, itemsB);
+                statement.setString(10, state);
+                statement.setLong(11, nowMillis);
+                return statement.executeUpdate();
+              }
+            });
+    if (updated != 1) {
+      throw new IllegalStateException("Cannot overwrite terminal trade escrow: " + tradeId);
+    }
   }
 
   private static void validateTradeEscrow(

@@ -147,7 +147,10 @@ public final class WaveMarketOrdersGuardRegression {
     dao.upsertTradeEscrow(committedId, 1, 2, 50, 100, 5, 10, "2001", "1001", "COMMITTED");
     check("COMMITTED".equals(dao.loadTradeEscrowState(committedId)), "escrow reaches COMMITTED");
 
-    dao.upsertTradeEscrow(committedId, 1, 2, 999, 999, 999, 999, "", "", "OPEN");
+    expectIllegalState(
+        () -> dao.upsertTradeEscrow(committedId, 1, 2, 999, 999, 999, 999, "", "", "OPEN"),
+        committedId,
+        "COMMITTED escrow overwrite rejected with IllegalStateException");
     check(
         "COMMITTED".equals(dao.loadTradeEscrowState(committedId)),
         "COMMITTED escrow cannot be overwritten to OPEN");
@@ -156,10 +159,24 @@ public final class WaveMarketOrdersGuardRegression {
     String rolledBackId = "tr-rollback-guard";
     dao.upsertTradeEscrow(rolledBackId, 1, 2, 10, 20, 0, 0, "", "", "LOCKED");
     dao.upsertTradeEscrow(rolledBackId, 1, 2, 0, 0, 0, 0, "", "", "ROLLED_BACK");
-    dao.upsertTradeEscrow(rolledBackId, 1, 2, 77, 88, 0, 0, "", "", "LOCKED");
+    expectIllegalState(
+        () -> dao.upsertTradeEscrow(rolledBackId, 1, 2, 77, 88, 0, 0, "", "", "LOCKED"),
+        rolledBackId,
+        "ROLLED_BACK escrow overwrite rejected with IllegalStateException");
     check(
         "ROLLED_BACK".equals(dao.loadTradeEscrowState(rolledBackId)),
         "ROLLED_BACK escrow cannot be overwritten to LOCKED");
+
+    String conservationErrId = "tr-conservation-err-guard";
+    dao.upsertTradeEscrow(conservationErrId, 1, 2, 15, 25, 0, 0, "", "", "LOCKED");
+    dao.upsertTradeEscrow(conservationErrId, 1, 2, 15, 25, 0, 0, "", "", "CONSERVATION_ERROR");
+    expectIllegalState(
+        () -> dao.upsertTradeEscrow(conservationErrId, 1, 2, 1, 2, 0, 0, "", "", "OPEN"),
+        conservationErrId,
+        "CONSERVATION_ERROR escrow overwrite rejected with IllegalStateException");
+    check(
+        "CONSERVATION_ERROR".equals(dao.loadTradeEscrowState(conservationErrId)),
+        "CONSERVATION_ERROR escrow cannot be overwritten to OPEN");
   }
 
   private static String queryOrderStatus(Database db, long orderId) throws Exception {
@@ -193,6 +210,20 @@ public final class WaveMarketOrdersGuardRegression {
       return;
     }
     throw new AssertionError("Expected IllegalArgumentException: " + label);
+  }
+
+  private static void expectIllegalState(Runnable action, String expectedToken, String label) {
+    try {
+      action.run();
+    } catch (IllegalStateException expected) {
+      String msg = expected.getMessage();
+      if (msg == null || !msg.contains(expectedToken)) {
+        throw new AssertionError("Unexpected IllegalStateException message (" + msg + "): " + label);
+      }
+      passed++;
+      return;
+    }
+    throw new AssertionError("Expected IllegalStateException: " + label);
   }
 
   private static void check(boolean condition, String label) {
