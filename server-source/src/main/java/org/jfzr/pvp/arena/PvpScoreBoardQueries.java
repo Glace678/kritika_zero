@@ -92,7 +92,7 @@ public final class PvpScoreBoardQueries {
     String sql = "SELECT h.mvp_id, h.winner_id, h.loser_id, h.winner_rating_before, "
         + "h.winner_rating_after, h.loser_rating_before, h.loser_rating_after, r.is_ranked "
         + "FROM pvp_match_history h JOIN pvp_room r ON r.room_serial=h.room_serial "
-        + "WHERE h.room_serial=? ORDER BY h.match_id DESC LIMIT 1";
+        + "WHERE h.room_serial=? AND r.state='SETTLED' ORDER BY h.match_id DESC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       try (ResultSet rs = ps.executeQuery()) {
