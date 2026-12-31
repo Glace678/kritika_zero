@@ -246,3 +246,24 @@ if (!l007Report.legacyBypassAlerts().isEmpty()) {
 - **邮件回退链路不变**：`L007BettingConservationEngine.bettingPoolAccount(roundId)` 继续使用 `"betting:round:" + roundId`，满足 `OrdinaryMailJournal.java:L234-L236` 正则 `betting:round:[1-9][0-9]{0,18}`，玩家钱包满额时发往 `escrow:mail:<charId>:<mailId>` 的审计验证保持 100% 兼容。
 - **表结构增量隔离**：新增表均以 `l007_betting_*` 命名，不修改 `p12_betting_round`、`p12_betting_ticket` 或 `economy_double_entry_journal` 既有列定义。
 - **验证入口**：接线完成后运行 `python3 server-source/build.py --build-dir /tmp/build-l007`、`L007BettingConservationTest` 及 `LoopG11BettingClosureRegression`。
+
+---
+
+# L007 竞猜三模块统一守恒账本、流局状态与封盘赔率契约
+
+为消除并行合入的三组竞猜模块（`L007BettingRiskGateway`、`L007BettingLifecycleEngine`、`L007BettingConservationEngine`）在组合接入时的口径冲突，L007 包内已统一为单一权威契约（零共享存量文件修改）：
+
+1. **守恒出账口径统一**：
+   - `L007BettingStore.queryRoundJournalPayout` 仅统计 `sink_account LIKE 'character:%' OR sink_account LIKE 'mail:%' OR sink_account LIKE 'escrow:mail:%'` 的玩家派彩出账，排除 `system:betting_fee`、`system:betting_dust`、`system:betting_reserve` / `system:betting_odds_cap_reserve` 系统划转。
+   - `L007BettingRiskGateway.settleBettingRound` 与 `L007BettingLifecycleEngine.settleRound` 统一委托 `L007BettingConservationEngine.settleClosedRoundInTx` 执行四项零误差守恒划转（抽水、粉尘、超限储备、玩家派彩），`RiskGateway` 领奖统一复用 `L007BettingOddsAndOptionGuard.computeCappedTicketPayout`（默认 100.0x 封顶）。
+2. **流局状态机统一**：
+   - `VOID` 为权威流局终态，同时全链路兼容 `VOID_REFUNDING` 过渡态：`L007BettingProtocolHandler.hasAcquireableRewardInTx`、`L007BettingLifecycleEngine`、`L007BettingRiskGateway`、`L007BettingConservationEngine` 与 `L007BettingAuditPatrol` 均识别 `VOID` 与 `VOID_REFUNDING`，全员退完后自动收口至 `VOID`，0 死锁、0 巡检误报。
+3. **封盘与防提前开奖铁闸统一**：
+   - 三组模块统一禁止 `closeAtMillis <= openAtMillis`（不再放行 `close_at = 0`），开奖强制校验 `close_at > 0 && txNow >= close_at` 且开奖前处于 `CLOSED`（`LifecycleEngine` / `ConservationEngine` 在 `txNow >= close_at` 时先原子 `OPEN -> CLOSED` 再结算，`RiskGateway` 严格要求显式 `CLOSED`）。
+4. **展示与结算赔率统一**：
+   - `L007BettingProtocolHandler.computeOptionOdds` 复用 `L007BettingOddsAndOptionGuard.DEFAULT_MAX_ODDS_BPS`（100.0x）对 `0x5C6E` 实时赔率封顶，与实际派彩严格一致。
+5. **跨模块回归入口**：
+   - `org.jfzr.expansion.L007BettingUnifiedIntegrationTest`
+   - `org.jfzr.expansion.l007.L007BettingConservationTest`
+   - `org.jfzr.expansion.l007.L007BettingCloseLockSecurityTest`
+   - `org.jfzr.expansion.L007BettingLifecycleTest`

@@ -17,6 +17,7 @@ import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.expansion.l007.L007BettingAuditPatrol.AuditPatrolReport;
 import org.jfzr.expansion.l007.L007BettingAuditPatrol.RoundConservationAudit;
 import org.jfzr.expansion.l007.L007BettingConservationEngine.ClaimOutcome;
@@ -71,8 +72,9 @@ public final class L007BettingConservationTest {
   private static void testThreeWayDustZeroErrorConservation() throws Exception {
     try (TestFixture fx = new TestFixture("l007-dust-")) {
       int roundId = 2001;
+      long closeAt = System.currentTimeMillis() + 60_000L;
       L007BettingConservationEngine.openRound(
-          fx.dao, roundId, System.currentTimeMillis() + 60_000L, 0, 1_000_000L, List.of(1, 2));
+          fx.dao, roundId, closeAt, 0, 1_000_000L, List.of(1, 2));
       // 3 winners bet 100 each on option 1 (winPool = 300), 1 loser bets 700 on option 2 -> totalPool = 1000
       L007BettingConservationEngine.placeBet(fx.dao, 1, roundId, 1, 100L);
       L007BettingConservationEngine.placeBet(fx.dao, 2, roundId, 1, 100L);
@@ -80,7 +82,7 @@ public final class L007BettingConservationTest {
       L007BettingConservationEngine.placeBet(fx.dao, 4, roundId, 2, 700L);
 
       SettlementSnapshot snap =
-          L007BettingConservationEngine.settleRound(fx.dao, roundId, 1, "TeamA", 1_000_000L);
+          L007BettingConservationEngine.settleRound(fx.dao, roundId, 1, "TeamA", 1_000_000L, closeAt);
       check(snap.totalPool() == 1000L, "totalPool is 1000");
       check(snap.feeCollected() == 0L, "feeCollected is 0");
       check(snap.plannedTotalPayout() == 999L, "3 winners get floor(1000/3)*3 = 999");
@@ -143,8 +145,9 @@ public final class L007BettingConservationTest {
     // End-to-end DB test with 5% fee + 100x odds cap
     try (TestFixture fx = new TestFixture("l007-cap-")) {
       int roundId = 3001;
+      long closeAt = System.currentTimeMillis() + 60_000L;
       L007BettingConservationEngine.openRound(
-          fx.dao, roundId, System.currentTimeMillis() + 60_000L, 500, 1_000_000L, List.of(1, 2));
+          fx.dao, roundId, closeAt, 500, 1_000_000L, List.of(1, 2));
       // Winner bets 10 on option 1; loser bets 999,990 on option 2 -> totalPool = 1,000,000
       // 5% fee = 50,000, distributable = 950,000 -> uncapped payout = 950,000 (95,000x)
       // Capped at 100x -> cappedPayout = 1,000, oddsCapReserve = 949,000, roundingDust = 0
@@ -152,7 +155,8 @@ public final class L007BettingConservationTest {
       L007BettingConservationEngine.placeBet(fx.dao, 2, roundId, 2, 999_990L);
 
       SettlementSnapshot snap =
-          L007BettingConservationEngine.settleRound(fx.dao, roundId, 1, "Underdog", 1_000_000L);
+          L007BettingConservationEngine.settleRound(
+              fx.dao, roundId, 1, "Underdog", 1_000_000L, closeAt);
       check(snap.feeCollected() == 50_000L, "5% fee collected");
       check(snap.plannedTotalPayout() == 1_000L, "payout capped at 100x = 1,000");
       check(snap.oddsCapReserve() == 949_000L, "excess routed to oddsCapReserve");
@@ -212,18 +216,26 @@ public final class L007BettingConservationTest {
       // Deliberately invoke legacy P12StockSaveBridge.claimBettingRewardAtomic on OPEN (unsettled) round
       var bypass = P12StockSaveBridge.claimBettingRewardAtomic(fx.dao, 1);
       check(bypass.applied(), "legacy P12StockSaveBridge.claimBettingRewardAtomic injected unsettled refund");
+      // Also inject a legacy system:betting journal bypass entry to verify scanLegacySystemBettingBypasses
+      fx.dao.runAtomic(
+          true,
+          conn -> {
+            var ledger = new UnifiedGameLedgerRepository(conn, 0xAB57, "legacy:bypass:test:5001");
+            ledger.transfer("system:betting", "character:2", "GOLD", 0L, 500L, 0L, 1_000_500L);
+            return null;
+          });
 
       AuditPatrolReport report = L007BettingAuditPatrol.runPatrol(fx.dao);
       check(!report.passed(), "audit patrol MUST fail when system:betting bypass occurs");
-      check(report.legacyBypassAlerts().size() >= 1, "legacy bypass alert recorded");
-      check(report.violations() >= 1, "violation count incremented for legacy bypass");
+      check(report.legacyBypassAlerts().size() >= 2, "both unsettled ticket and system:betting bypass recorded");
+      check(report.violations() >= 2, "violation count incremented for legacy bypasses");
       var journalAlert =
           report.legacyBypassAlerts().stream()
               .filter(a -> "system:betting".equals(a.sourceAccount()))
               .findFirst()
               .orElse(null);
       check(journalAlert != null, "alert flags source_account=system:betting");
-      check("character:1".equals(journalAlert.sinkAccount()) && journalAlert.amount() == 500L,
+      check("character:2".equals(journalAlert.sinkAccount()) && journalAlert.amount() == 500L,
           "alert captures sink character and exact 500 gold amount");
     }
   }

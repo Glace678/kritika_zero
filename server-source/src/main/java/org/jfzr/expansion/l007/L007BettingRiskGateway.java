@@ -144,10 +144,9 @@ public final class L007BettingRiskGateway {
           if (round.closeAt() <= 0L || txNow < round.closeAt()) {
             throw new BusinessRejectionException("Cannot settle before close_at: " + roundId);
           }
-          long[] pools = L007BettingStore.readPendingRoundPools(conn, roundId, winningOption);
-          verifySettlementConservation(pools[0], pools[1], round.feeBps());
-          L007BettingStore.settleClosedRoundInTx(
-              conn, roundId, winningOption, winPlayer, pools[0], pools[1], txNow);
+          L007BettingConservationEngine.settleClosedRoundInTx(
+              conn, roundId, winningOption, winPlayer, round.feeBps(),
+              L007BettingOddsAndOptionGuard.DEFAULT_MAX_ODDS_BPS, txNow);
           return null;
         });
   }
@@ -340,22 +339,30 @@ public final class L007BettingRiskGateway {
       return PayoutClaimResult.rejected("NO_CLAIMABLE_ROUND");
     }
     BettingRoundRow round = L007BettingStore.loadRoundById(conn, roundId);
-    if (round == null || (!"SETTLED".equals(round.state()) && !"VOID".equals(round.state()))) {
+    boolean isVoid =
+        round != null && ("VOID".equals(round.state()) || "VOID_REFUNDING".equals(round.state()));
+    if (round == null || (!"SETTLED".equals(round.state()) && !isVoid)) {
       return PayoutClaimResult.rejected("ROUND_NOT_CLAIMABLE");
     }
     if (!replayGuard.claimPersistentNonceInTx(
         conn, characterId, OP_BETTING_REWARD, roundId, clientNonce, seq, txNow)) {
       throw new BusinessRejectionException("PERSISTENT_REPLAY");
     }
-    boolean isVoid = "VOID".equals(round.state());
     long totalPool = Math.max(0L, round.settledTotalPool());
     long winPool = isVoid ? 0L : Math.max(0L, round.settledWinPool());
     boolean refundAll = isVoid || (winPool == 0L && totalPool > 0L);
     long distributable =
-        refundAll ? totalPool : P12EconomyService.computeDistributablePool(totalPool, round.feeBps());
+        refundAll
+            ? totalPool
+            : L007BettingOddsAndOptionGuard.computeDistributablePool(totalPool, round.feeBps());
+    long maxOddsBps = L007BettingStore.loadRoundMaxOddsBps(conn, roundId);
     long payout =
         settleTicketsInTx(
-            conn, characterId, roundId, round.winningOption(), refundAll, distributable, winPool, txNow);
+            conn, characterId, roundId, round.winningOption(),
+            refundAll, distributable, winPool, maxOddsBps, txNow);
+    if ("VOID_REFUNDING".equals(round.state())) {
+      L007BettingStore.finalizeVoidRefundingIfEmpty(conn, roundId, txNow);
+    }
     if (payout <= 0L) {
       return PayoutClaimResult.rejected("NO_PAYOUT");
     }
@@ -364,14 +371,8 @@ public final class L007BettingRiskGateway {
   }
 
   private long settleTicketsInTx(
-      Connection conn,
-      int characterId,
-      int roundId,
-      int winOption,
-      boolean refundAll,
-      long distributable,
-      long winPool,
-      long txNow)
+      Connection conn, int characterId, int roundId, int winOption,
+      boolean refundAll, long distributable, long winPool, long maxOddsBps, long txNow)
       throws SQLException {
     List<PlacedTicketRow> tickets = L007BettingStore.loadPlacedTickets(conn, characterId, roundId);
     long totalPayout = 0L;
@@ -386,7 +387,8 @@ public final class L007BettingRiskGateway {
       if (!L007BettingStore.transitionPlacedTicket(conn, ticket.ticketId(), nextStatus, txNow)) {
         continue;
       }
-      long ticketPayout = computeSingleTicketPayout(ticket.stake(), refundAll, won, distributable, winPool);
+      long ticketPayout =
+          computeSingleTicketPayout(ticket.stake(), refundAll, won, distributable, winPool, maxOddsBps);
       totalPayout = Math.addExact(totalPayout, ticketPayout);
     }
     return totalPayout;
@@ -427,23 +429,17 @@ public final class L007BettingRiskGateway {
     return nextGold;
   }
 
-  private static void verifySettlementConservation(long totalPool, long winPool, int feeBps) {
-    long distributable = P12EconomyService.computeDistributablePool(totalPool, feeBps);
-    long plannedPayout = winPool == 0L ? totalPool : distributable;
-    long feeCollected = winPool == 0L ? 0L : Math.subtractExact(totalPool, distributable);
-    if (!P12EconomyService.verifyBettingPoolConservation(totalPool, plannedPayout, feeCollected)) {
-      throw new BusinessRejectionException("Betting pool conservation check failed");
-    }
-  }
-
   private static long computeSingleTicketPayout(
-      long stake, boolean refundAll, boolean won, long distributable, long winPool) {
+      long stake, boolean refundAll, boolean won,
+      long distributable, long winPool, long maxOddsBps) {
     if (refundAll) {
       return stake;
     }
     if (!won) {
       return 0L;
     }
-    return P12EconomyService.computeTicketPayout(stake, distributable, winPool);
+    return L007BettingOddsAndOptionGuard.computeCappedTicketPayout(
+            stake, distributable, winPool, maxOddsBps)
+        .cappedPayout();
   }
 }

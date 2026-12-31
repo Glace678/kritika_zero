@@ -25,6 +25,7 @@ import org.jfzr.expansion.l007.L007BettingLifecycleEngine.SettlementOutcome;
 import org.jfzr.expansion.l007.L007BettingLifecycleEngine.VoidOutcome;
 import org.jfzr.expansion.l007.L007BettingProtocolHandler;
 import org.jfzr.expansion.l007.L007BettingProtocolHandler.ActivatedBettingEntry;
+import org.jfzr.expansion.l007.L007BettingRiskGateway;
 import org.jfzr.expansion.l007.L007BettingWireDecoder;
 import org.jfzr.expansion.l007.L007BettingWireDecoder.DecodedBettingRequest;
 import org.jfzr.expansion.l007.L007BettingWireDecoder.WireFormat;
@@ -362,8 +363,9 @@ public final class L007BettingLifecycleTest {
     Session alice = makeSession(101, 1L, "Alice");
     pushedByChar.clear();
 
-    // Settle round 101: opt 1 wins (Alice wins, Bob loses)
-    SettlementOutcome outcome = engine.settleRound(101, 1, "AliceChamp", 1_070_000L);
+    // Settle round 101 at closeAt + 1000ms: opt 1 wins (Alice wins, Bob loses)
+    long settleAt = engine.loadRound(101).closeAtMillis() + 1_000L;
+    SettlementOutcome outcome = engine.settleRound(101, 1, "AliceChamp", settleAt);
     check(outcome.transitioned(), "round 101 settled");
     check(
         outcome.notifiedCharacters().equals(List.of(101)),
@@ -394,9 +396,12 @@ public final class L007BettingLifecycleTest {
         "Bob login has no acquireable reward");
     check(!decodeRewardNotice(bobLogin.get(0)), "Bob login 0x00A7 IsAcquireable=false");
 
-    // Alice claims via P12 0xAB57, then post-claim push flips 0x00A7 to false
-    Map<String, Object> claimReply =
-        dispatchP12(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0]);
+    // Alice claims via L007 0xAB57 gateway, then post-claim push flips 0x00A7 to false
+    Map<String, Object> claimReply = new LinkedHashMap<>();
+    check(
+        L007BettingRiskGateway.routeBettingReward(
+            dao, 101, alice, new Packet(P12EconomyService.OP_BETTING_REWARD, new byte[0]), claimReply),
+        "Alice 0xAB57 handled by L007BettingRiskGateway");
     check(Boolean.TRUE.equals(claimReply.get("IsSucceeded")), "Alice claims settled reward");
 
     List<Packet> afterClaim = new ArrayList<>();
