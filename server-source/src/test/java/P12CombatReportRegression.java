@@ -2141,6 +2141,7 @@ public final class P12CombatReportRegression {
     Session legitPlayer = new Session("p12-legit-revive", ch, Stage.GAME);
     Session failedStagePlayer = new Session("p12-failed-stage", ch, Stage.GAME);
     Session settledStagePlayer = new Session("p12-settled-stage", ch, Stage.GAME);
+    Session inactiveFailPlayer = new Session("p12-inactive-fail-stage", ch, Stage.GAME);
     try {
       System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
       System.setProperty("jfzr.resourceRoot", resourceRoot.toString());
@@ -2350,6 +2351,55 @@ public final class P12CombatReportRegression {
           check(
               stonesAfterSettle[0] == stonesBefore[0] && stonesAfterSettle[1] == stonesBefore[1],
               "副本已结算态不扣减复活石");
+
+          // 5. 跨局复位：run-A 失败拦截后切换至 run-B 死亡复活成功并正常扣减额度
+          failedStagePlayer.equipmentSnapshot(emptyEquip);
+          failedStagePlayer.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
+          failedStagePlayer.scenePosition(new float[] {120f, 0f, 120f});
+          failedStagePlayer.dungeonRunId("run-revive-next-b");
+          failedStagePlayer.combatPlayerHp(0.0);
+          failedStagePlayer.stageRoom().metrics().hitTaken(true);
+          ReviveSync.handle(ctx, failedStagePlayer, reviveRequestBody("ReviveHero"));
+          check(!P12CombatReports.stateOf(failedStagePlayer).stageFailed, "跨局复活后过期 stageFailed 已复位");
+          check(
+              "run-revive-next-b".equals(P12CombatReports.stateOf(failedStagePlayer).activeDungeonRunId),
+              "跨局复活后 activeDungeonRunId 切换为新局");
+          check(failedStagePlayer.combatPlayerHp() > 0.0, "跨局新副本死亡复活成功恢复血量");
+          check(P12CombatReports.stateOf(failedStagePlayer).rebirthAuthorized, "跨局新副本复活签发复活凭证");
+          check(queryReviveHistoryCount(db, 1) == historyBefore + 1, "跨局新副本复活正常扣减复活次数");
+
+          // 6. 非活跃态（null dungeonRunId / 城镇态）收到 OP_STAGE_FAIL 不污染 stageFailed，随后进入新副本复活不受影响
+          inactiveFailPlayer.characterId(1);
+          inactiveFailPlayer.account("revive_acc");
+          inactiveFailPlayer.playerSerial(714);
+          inactiveFailPlayer.equipmentSnapshot(emptyEquip);
+          inactiveFailPlayer.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
+          inactiveFailPlayer.scenePosition(new float[] {130f, 0f, 130f});
+          inactiveFailPlayer.villageEntry(false);
+          inactiveFailPlayer.dungeonRunId(null);
+          P12CombatReports.handle(
+              db, inactiveFailPlayer, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), null, null);
+          check(!P12CombatReports.stateOf(inactiveFailPlayer).stageFailed, "null dungeonRunId OP_STAGE_FAIL 不置位 stageFailed");
+          check(!P12CombatReports.isStageFailedForCurrentRun(inactiveFailPlayer), "null dungeonRunId 失败查询返回 false");
+          inactiveFailPlayer.villageEntry(true);
+          inactiveFailPlayer.dungeonRunId("run-town-ignored");
+          P12CombatReports.handle(
+              db, inactiveFailPlayer, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), null, null);
+          check(!P12CombatReports.stateOf(inactiveFailPlayer).stageFailed, "城镇态 OP_STAGE_FAIL 不置位 stageFailed");
+          check(!P12CombatReports.isStageFailedForCurrentRun(inactiveFailPlayer), "城镇态失败查询返回 false");
+          inactiveFailPlayer.villageEntry(false);
+          inactiveFailPlayer.dungeonRunId("run-after-inactive-fail");
+          inactiveFailPlayer.combatPlayerHp(0.0);
+          inactiveFailPlayer.stageRoom().metrics().hitTaken(true);
+          ReviveSync.handle(ctx, inactiveFailPlayer, reviveRequestBody("ReviveHero"));
+          check(inactiveFailPlayer.combatPlayerHp() > 0.0, "非活跃态 OP_STAGE_FAIL 后新副本死亡复活正常");
+          check(P12CombatReports.stateOf(inactiveFailPlayer).rebirthAuthorized, "新副本复活签发复活凭证");
+          check(queryReviveHistoryCount(db, 1) == historyBefore + 2, "新副本复活正常扣减复活次数");
+
+          // 跨局切换同时复位未消费的 rebirthAuthorized
+          inactiveFailPlayer.dungeonRunId("run-after-inactive-fail-2");
+          check(!P12CombatReports.isStageFailedForCurrentRun(inactiveFailPlayer), "切换至新局时失败查询返回 false");
+          check(!P12CombatReports.stateOf(inactiveFailPlayer).rebirthAuthorized, "跨局同步自动复位过期 rebirthAuthorized");
         }
       }
     } finally {
@@ -2358,6 +2408,7 @@ public final class P12CombatReportRegression {
       P12CombatReports.clearState(legitPlayer);
       P12CombatReports.clearState(failedStagePlayer);
       P12CombatReports.clearState(settledStagePlayer);
+      P12CombatReports.clearState(inactiveFailPlayer);
       org.jfzr.protocol.NpcClassifier.bindDatabase(null);
       if (prevEnforce == null) {
         System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
