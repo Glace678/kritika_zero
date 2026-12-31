@@ -43,11 +43,18 @@ public final class LiveGmOperator {
       new java.util.concurrent.atomic.AtomicLong();
   private static final org.slf4j.Logger log =
       org.slf4j.LoggerFactory.getLogger(LiveGmOperator.class);
-  private final GmDataOperations.DeniedAuditThrottle deniedThrottle =
-      new GmDataOperations.DeniedAuditThrottle();
+  private static final long AUTH_RBAC_WARN_INTERVAL_NS = 10_000_000_000L;
+  private final GmDataOperations.DeniedAuditThrottle inGameUnauthDeniedThrottle =
+      new GmDataOperations.DeniedAuditThrottle(3, 20);
+  private final GmDataOperations.DeniedAuditThrottle inGameRoleDeniedThrottle =
+      new GmDataOperations.DeniedAuditThrottle(10, 40);
   private volatile Set<String> protectedBindHosts = defaultProtectedBindHosts();
-  private final GmDataOperations.DeniedAuditThrottle webDeniedThrottle =
-      new GmDataOperations.DeniedAuditThrottle();
+  private final GmDataOperations.DeniedAuditThrottle unauthWebDeniedThrottle =
+      new GmDataOperations.DeniedAuditThrottle(3, 20);
+  private final GmDataOperations.DeniedAuditThrottle authRbacDeniedThrottle =
+      new GmDataOperations.DeniedAuditThrottle(10, 60);
+  private final java.util.concurrent.atomic.AtomicLong lastAuthRbacThrottleWarnNs =
+      new java.util.concurrent.atomic.AtomicLong();
   private volatile BiConsumer<Session, Packet> noticeBroadcaster;
 
   // Player fields, normal rate configuration and catalog reads.
@@ -243,7 +250,13 @@ public final class LiveGmOperator {
   Map<String, Object> execute(AdminAuth.Login user, Map<String, String> args) throws Exception {
     if (user.role() == AdminAuth.Role.VIEWER) {
       String attempted = args == null ? "gm" : args.getOrDefault("action", "gm");
-      recordSecurityDenial(user.address(), user.user(), user.role(), attempted, 403);
+      recordSecurityDenial(
+          GmDataOperations.DenialTier.AUTH_RBAC,
+          user.address(),
+          user.user(),
+          user.role(),
+          attempted,
+          403);
       throw new AdminAuth.Denied(403);
     }
 
@@ -252,7 +265,13 @@ public final class LiveGmOperator {
       case "rates" -> characters.updateRate(user, args);
       case "edit_character" -> {
         if (user.role() != AdminAuth.Role.SUPER_ADMIN) {
-          recordSecurityDenial(user.address(), user.user(), user.role(), "edit_character", 403);
+          recordSecurityDenial(
+              GmDataOperations.DenialTier.AUTH_RBAC,
+              user.address(),
+              user.user(),
+              user.role(),
+              "edit_character",
+              403);
           throw new AdminAuth.Denied(403);
         }
 
@@ -267,7 +286,13 @@ public final class LiveGmOperator {
       case "broadcast" -> community.broadcastNotice(user, args);
       case "backup" -> {
         if (user.role() != AdminAuth.Role.SUPER_ADMIN) {
-          recordSecurityDenial(user.address(), user.user(), user.role(), "backup", 403);
+          recordSecurityDenial(
+              GmDataOperations.DenialTier.AUTH_RBAC,
+              user.address(),
+              user.user(),
+              user.role(),
+              "backup",
+              403);
           throw new AdminAuth.Denied(403);
         }
 
@@ -275,7 +300,13 @@ public final class LiveGmOperator {
       }
       case "rollback" -> {
         if (user.role() != AdminAuth.Role.SUPER_ADMIN) {
-          recordSecurityDenial(user.address(), user.user(), user.role(), "rollback", 403);
+          recordSecurityDenial(
+              GmDataOperations.DenialTier.AUTH_RBAC,
+              user.address(),
+              user.user(),
+              user.role(),
+              "rollback",
+              403);
           throw new AdminAuth.Denied(403);
         }
 
@@ -528,15 +559,36 @@ public final class LiveGmOperator {
 
   void recordSecurityDenial(
       String ip, String actor, AdminAuth.Role role, String actionName, int status) {
+    recordSecurityDenial(GmDataOperations.DenialTier.UNAUTH, ip, actor, role, actionName, status);
+  }
+
+  void recordSecurityDenial(
+      GmDataOperations.DenialTier tier,
+      String ip,
+      String actor,
+      AdminAuth.Role role,
+      String actionName,
+      int status) {
+    GmDataOperations.DenialTier effectiveTier =
+        tier == null ? GmDataOperations.DenialTier.UNAUTH : tier;
     String safeIp = GmDataOperations.sanitizeLabel(ip, 45);
     String safeActor = GmDataOperations.sanitizeActor(actor);
     String safeAction = GmDataOperations.sanitizeLabel(actionName, 40);
     if (safeAction.isEmpty()) {
       safeAction = "unknown";
     }
-    String throttleKey = safeIp + ":" + safeActor + ":" + safeAction + ":" + status;
-    long suppressed = webDeniedThrottle.acquire(throttleKey, System.nanoTime());
+    String throttleKey =
+        GmDataOperations.denialThrottleKey(effectiveTier, safeIp, safeActor, safeAction, status);
+    GmDataOperations.DeniedAuditThrottle throttle =
+        effectiveTier == GmDataOperations.DenialTier.AUTH_RBAC
+            ? authRbacDeniedThrottle
+            : unauthWebDeniedThrottle;
+    long nowNs = System.nanoTime();
+    long suppressed = throttle.acquire(throttleKey, nowNs);
     if (suppressed < 0L) {
+      if (effectiveTier == GmDataOperations.DenialTier.AUTH_RBAC) {
+        warnAuthRbacThrottled(nowNs, safeActor, safeAction, status);
+      }
       return;
     }
     AdminAuth.Role safeRole = role == null ? AdminAuth.Role.VIEWER : role;
@@ -563,6 +615,18 @@ public final class LiveGmOperator {
     }
   }
 
+  private void warnAuthRbacThrottled(long nowNs, String actor, String action, int status) {
+    long prev = lastAuthRbacThrottleWarnNs.get();
+    if ((prev == 0L || nowNs - prev >= AUTH_RBAC_WARN_INTERVAL_NS)
+        && lastAuthRbacThrottleWarnNs.compareAndSet(prev, nowNs)) {
+      log.warn(
+          "AUTH_RBAC security denial audit throttled actor={} action={} status={}",
+          actor,
+          action,
+          status);
+    }
+  }
+
   public static Map<String, Object> dispatchInGameGmCommand(Session sender, String rawCommand)
       throws Exception {
     LiveGmOperator op = activeInstance;
@@ -585,12 +649,14 @@ public final class LiveGmOperator {
     if (sender == null
         || sender.isRevoked()
         || FairPlayBanStore.isBanned(db, account, characterId, remoteIp(sender))) {
-      recordDeniedGmAttempt(account, characterId, sub, rawCommand);
+      recordDeniedGmAttempt(GmDataOperations.DenialTier.UNAUTH, account, characterId, sub, rawCommand);
       return Map.of("ok", false, "error", "access_denied");
     }
     AdminAuth.Role role = lookupGmRole(account);
     if (role == null || role == AdminAuth.Role.VIEWER) {
-      recordDeniedGmAttempt(account, characterId, sub, rawCommand);
+      GmDataOperations.DenialTier tier =
+          role == null ? GmDataOperations.DenialTier.UNAUTH : GmDataOperations.DenialTier.AUTH_RBAC;
+      recordDeniedGmAttempt(tier, account, characterId, sub, rawCommand);
       return Map.of("ok", false, "error", "access_denied");
     }
     AdminAuth.Login login = new AdminAuth.Login(account, role, "", now() + 60, "in-game");
@@ -665,11 +731,16 @@ public final class LiveGmOperator {
         });
   }
 
-  private void recordDeniedGmAttempt(String account, long charId, String sub, String raw)
+  private void recordDeniedGmAttempt(
+      GmDataOperations.DenialTier tier, String account, long charId, String sub, String raw)
       throws Exception {
     String subjectKey =
         account.isEmpty() ? "char:" + charId : "acct:" + account.toLowerCase(Locale.ROOT);
-    long suppressed = deniedThrottle.acquire(subjectKey, System.nanoTime());
+    GmDataOperations.DeniedAuditThrottle throttle =
+        tier == GmDataOperations.DenialTier.AUTH_RBAC
+            ? inGameRoleDeniedThrottle
+            : inGameUnauthDeniedThrottle;
+    long suppressed = throttle.acquire(subjectKey, System.nanoTime());
     if (suppressed < 0L) {
       return;
     }

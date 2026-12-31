@@ -156,6 +156,7 @@ public final class LiveGmAndBanRegression {
       verifyLoginAuditFailureRollsBackSessionAndOmitsCookie(dir, sessions);
       verifyConcurrentMuteAndReloadConsistency(dir, sessions);
       verifyMailQuotaRestartAndRollbackConsistency(dir, sessions);
+      verifyUnauthFloodDoesNotStarveAuthRbacAudit(dir, sessions);
     } finally {
       cleanFixture(dir);
     }
@@ -4807,6 +4808,166 @@ public final class LiveGmAndBanRegression {
                 csrf,
                 form("action", "send_mail", "owner", "10", "title", "满额超限", "gold", "10"));
         ok(eleventhRes.statusCode() == 400, "11th send_mail rejected 400 after full 10 succeeded");
+      }
+    }
+  }
+
+  private static void verifyUnauthFloodDoesNotStarveAuthRbacAudit(
+      Path dir, SessionManager sessions) throws Exception {
+    Path dbPath = dir.resolve("throttle-tier-isolation.db");
+    try (Database isoDb = new Database(dbPath.toString())) {
+      isoDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(isoDb);
+      seedFixture(isoDb);
+      var secrets =
+          Map.of(
+              "admin", "Adm1n-Strong#2026!LiveGM".toCharArray(),
+              "operator", "Oper-Strong#2026!LiveGM".toCharArray(),
+              "viewer", "View-Strong#2026!LiveGM".toCharArray());
+      try (var plane = new AdminControlPlane(isoDb, sessions, 0, secrets, true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var opClient = HttpClient.newHttpClient();
+        var viewerClient = HttpClient.newHttpClient();
+        var unauthClient = HttpClient.newHttpClient();
+
+        var opLogin =
+            post(
+                opClient,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+        ok(opLogin.statusCode() == 200, "isolation operator login 200");
+        String opCookie = extractCookie(opLogin);
+        String opCsrf = extractJsonString(opLogin.body(), "csrf");
+
+        var viewerLogin =
+            post(
+                viewerClient,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "viewer", "password", "View-Strong#2026!LiveGM"));
+        ok(viewerLogin.statusCode() == 200, "isolation viewer login 200");
+        String vCookie = extractCookie(viewerLogin);
+        String vCsrf = extractJsonString(viewerLogin.body(), "csrf");
+
+        // Flood 40 varying-path 401 probes and 40 varying-user login failures from the same IP.
+        for (int i = 0; i < 40; i++) {
+          var probeRes = get(unauthClient, base + "/api/probe/" + i, null);
+          ok(probeRes.statusCode() == 401, "unauth path probe returns 401 at i=" + i);
+        }
+        for (int i = 0; i < 40; i++) {
+          var loginFail =
+              post(
+                  unauthClient,
+                  base + "/api/login",
+                  null,
+                  null,
+                  form("user", "probe_user_" + i, "password", "WrongPassword123!"));
+          ok(
+              loginFail.statusCode() == 401 || loginFail.statusCode() == 429,
+              "unauth login probe returns 401 or 429 at i=" + i + " got=" + loginFail.statusCode());
+        }
+
+        // Authenticated RBAC 403 denials must still be persisted without starvation.
+        var opRollback =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form("action", "rollback", "token", "probe_rb_token"));
+        ok(opRollback.statusCode() == 403, "operator rollback denied 403 after unauth flood");
+
+        var viewerMail =
+            post(
+                viewerClient,
+                base + "/api/gm",
+                vCookie,
+                vCsrf,
+                form("action", "send_mail", "owner", "10", "title", "probe", "gold", "1"));
+        ok(viewerMail.statusCode() == 403, "viewer send_mail denied 403 after unauth flood");
+
+        try (var conn = isoDb.open()) {
+          long opRollbackAudited =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='access_denied' AND actor='operator' AND target='rollback:403'");
+          ok(
+              opRollbackAudited == 1,
+              "operator rollback 403 persisted after unauth flood, got=" + opRollbackAudited);
+
+          long viewerMailAudited =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='access_denied' AND actor='viewer' AND target='send_mail:403'");
+          ok(
+              viewerMailAudited == 1,
+              "viewer send_mail 403 persisted after unauth flood, got=" + viewerMailAudited);
+
+          long probeAuthDenied =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='auth_denied' AND target LIKE '/api/probe/%:401'");
+          ok(
+              probeAuthDenied >= 1 && probeAuthDenied <= 3,
+              "40 varying-path unauth probes converged to <= 3 auth_denied rows, got="
+                  + probeAuthDenied);
+
+          long login401Denied =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='auth_denied' AND target='login:401'");
+          long login429Denied =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='auth_denied' AND target='login:429'");
+          ok(
+              login401Denied >= 1 && login401Denied <= 3 && login429Denied <= 3,
+              "40 varying-user login failures converged to <= 3 per status, 401="
+                  + login401Denied
+                  + " 429="
+                  + login429Denied);
+          ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after web flood isolation");
+        }
+
+        // In-game tier isolation: unauthorized player flood must not starve registered VIEWER GM denial.
+        LiveGmOperator.grantGmRole(isoDb, "low_gm_viewer", "VIEWER", "admin");
+        for (int i = 0; i < 25; i++) {
+          Session spammer = new Session(sessions.nextId(), null, Stage.GAME);
+          spammer.account("unauth_spam_" + i);
+          spammer.characterId(1000 + i);
+          var res = LiveGmOperator.dispatchInGameGmCommand(spammer, "/gm status");
+          ok(
+              Boolean.FALSE.equals(res.get("ok")) && "access_denied".equals(res.get("error")),
+              "in-game unauthorized player denied at i=" + i);
+        }
+        Session viewerGm = new Session(sessions.nextId(), null, Stage.GAME);
+        viewerGm.account("low_gm_viewer");
+        viewerGm.characterId(2000);
+        var viewerGmRes = LiveGmOperator.dispatchInGameGmCommand(viewerGm, "/gm status");
+        ok(
+            Boolean.FALSE.equals(viewerGmRes.get("ok"))
+                && "access_denied".equals(viewerGmRes.get("error")),
+            "in-game VIEWER GM denied on /gm status");
+        try (var conn = isoDb.open()) {
+          long viewerGmAudited =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='gm_denied' AND actor='low_gm_viewer'");
+          ok(
+              viewerGmAudited == 1,
+              "in-game VIEWER GM denial persisted despite unauthorized flood, got="
+                  + viewerGmAudited);
+          ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after in-game flood isolation");
+        }
       }
     }
   }

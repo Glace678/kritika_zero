@@ -314,19 +314,48 @@ final class GmDataOperations {
     }
   }
 
+  enum DenialTier {
+    UNAUTH,
+    AUTH_RBAC
+  }
+
+  static String unauthCategory(String safeAction) {
+    if (safeAction == null) {
+      return "unauth_path";
+    }
+    return switch (safeAction) {
+      case "cidr_denied", "origin_or_host", "login" -> safeAction;
+      default -> "unauth_path";
+    };
+  }
+
+  static String denialThrottleKey(
+      DenialTier tier, String safeIp, String safeActor, String safeAction, int status) {
+    if (tier == DenialTier.AUTH_RBAC) {
+      return safeActor + ":" + safeAction + ":" + status;
+    }
+    return safeIp + ":" + unauthCategory(safeAction) + ":" + status;
+  }
+
   static final class DeniedAuditThrottle {
     private static final long WINDOW_NS = 60_000_000_000L;
-    private static final int PER_KEY_LIMIT = 3;
-    private static final int GLOBAL_LIMIT = 30;
+    private static final int DEFAULT_PER_KEY_LIMIT = 3;
+    private static final int DEFAULT_GLOBAL_LIMIT = 30;
     private static final int MAX_KEYS = 4096;
 
     private static final class SubjectWindow {
-      final ArrayDeque<Long> times = new ArrayDeque<>(PER_KEY_LIMIT);
+      final ArrayDeque<Long> times;
       long suppressed;
+
+      SubjectWindow(int capacity) {
+        this.times = new ArrayDeque<>(capacity);
+      }
     }
 
+    private final int perKeyLimit;
+    private final int globalLimit;
     private final Object lock = new Object();
-    private final ArrayDeque<Long> globalTimes = new ArrayDeque<>(GLOBAL_LIMIT);
+    private final ArrayDeque<Long> globalTimes;
     private final Map<String, SubjectWindow> bySubject =
         new LinkedHashMap<>(64, 0.75f, true) {
           @Override
@@ -335,12 +364,26 @@ final class GmDataOperations {
           }
         };
 
+    DeniedAuditThrottle() {
+      this(DEFAULT_PER_KEY_LIMIT, DEFAULT_GLOBAL_LIMIT);
+    }
+
+    DeniedAuditThrottle(int perKeyLimit, int globalLimit) {
+      if (perKeyLimit <= 0 || globalLimit <= 0) {
+        throw new IllegalArgumentException("throttle_limits_must_be_positive");
+      }
+      this.perKeyLimit = perKeyLimit;
+      this.globalLimit = globalLimit;
+      this.globalTimes = new ArrayDeque<>(globalLimit);
+    }
+
     long acquire(String subjectKey, long nowNs) {
       synchronized (lock) {
         pruneExpired(globalTimes, nowNs);
-        SubjectWindow window = bySubject.computeIfAbsent(subjectKey, ignored -> new SubjectWindow());
+        SubjectWindow window =
+            bySubject.computeIfAbsent(subjectKey, ignored -> new SubjectWindow(perKeyLimit));
         pruneExpired(window.times, nowNs);
-        if (window.times.size() >= PER_KEY_LIMIT || globalTimes.size() >= GLOBAL_LIMIT) {
+        if (window.times.size() >= perKeyLimit || globalTimes.size() >= globalLimit) {
           window.suppressed++;
           return -1L;
         }
@@ -357,7 +400,6 @@ final class GmDataOperations {
         timestamps.removeFirst();
       }
     }
-
   }
 
   List<Map<String, Object>> recentAudit() throws Exception {
