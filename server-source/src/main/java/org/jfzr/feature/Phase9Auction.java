@@ -7,6 +7,10 @@ package org.jfzr.feature;
 
 import static org.jfzr.feature.Phase9Endgame.*;
 import static org.jfzr.feature.AuctionListingStore.*;
+import static org.jfzr.feature.AuctionEscrowUids.resolveAuctionUid;
+import static org.jfzr.feature.AuctionEscrowUids.resolveAuctionUidForMail;
+import static org.jfzr.feature.AuctionPrices.checkBidAbnormalPrice;
+import static org.jfzr.feature.AuctionPrices.recordAbnormalPriceBlocked;
 import java.sql.*;
 import java.time.Instant;
 import java.util.*;
@@ -14,36 +18,19 @@ import org.jfzr.data.Database;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
-import org.jfzr.economy.zenith.AuctionEscrow;
-import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * Full-category player auction exchange with atomic SQLite escrow, fee accounting,
  * bidding/buyout settlement, cancellation, and expired-listing mail returns via MailService.
  */
 public final class Phase9Auction {
-  private static final Logger log = LoggerFactory.getLogger(Phase9Auction.class);
+
   public static final String AUCTION_ENABLED_PROP = "jfzr.p9.auction.enabled";
   public static final String AUCTION_FEE_BPS_PROP = "jfzr.p9.auction.feeBps";
   private static final int DEFAULT_FEE_BPS = 500;
   private static final int MAX_FEE_BPS = 5000;
   static final int MAX_ACTIVE_LISTINGS = 32;
-  private static final int MATERIAL_EXPIRY_BATCH_LIMIT = 100;
-  private static final int PRICE_HISTORY_WINDOW = 20;
-  private static final String AUCTION_SENDER = "拍卖行";
-  private static final String[] ESCROW_METADATA_SNAPSHOT_TABLES = {
-    "economy_escrow_enchants",
-    "economy_escrow_pity",
-    "economy_escrow_dye",
-    "economy_escrow_instance_status",
-    "economy_escrow_jewel_sockets",
-    "economy_escrow_star_engrave",
-    "economy_escrow_star_engrave_pieces",
-    "economy_escrow_base_status",
-    "economy_escrow_dice_reforge"
-  };
+  static final String AUCTION_SENDER = "拍卖行";
 
   public record Listing(
       long listingId,
@@ -278,16 +265,19 @@ public final class Phase9Auction {
     checkBidAbnormalPrice(conn, listing, bidderId, bidAmount, nowSec);
     collectPrice(conn, listing, bidderId, bidAmount);
     if (listing.currentBidderId() > 0L && listing.currentBid() > 0L) {
-      exec(conn, "UPDATE auction_bids SET status='OUTBID' WHERE listing_id=? AND status='ACTIVE'", listingId);
+      AuctionHistory.closeBid(conn, listingId, listing.currentBidderId(), listing.currentBid(), "OUTBID");
     }
-    exec(conn,
-        "INSERT INTO auction_bids(listing_id,bidder_id,bid_amount,created_at,status) VALUES(?,?,?,?,'ACTIVE')",
-        listingId, bidderId, bidAmount, nowSec);
+    AuctionHistory.openBid(conn, listingId, bidderId, bidAmount, nowSec);
     require(exec(conn,
         "UPDATE auction_listings SET current_bid=?,current_bidder_id=? "
             + "WHERE listing_id=? AND status='ACTIVE' AND current_bid=?",
         bidAmount, bidderId, listingId, listing.currentBid()) == 1);
-    return loadListing(conn, listingId);
+    Listing saved = loadListing(conn, listingId);
+    if (!"ACTIVE".equals(saved.status()) || saved.currentBid() != bidAmount
+        || saved.currentBidderId() != bidderId) {
+      throw new SQLException("Auction current bid was not stored");
+    }
+    return saved;
   }
 
   /** Credits gold to wallet when within the 32-bit cap, otherwise delivers currency mail in-txn. */
@@ -347,98 +337,6 @@ public final class Phase9Auction {
     }
   }
 
-  private static void recordAbnormalPriceBlocked(
-      Database db, P12MarketAudit.AbnormalPriceBlockedException blocked) {
-    P12MarketAudit.recordAuditEvent(
-        db, "ABNORMAL_PRICE", blocked.channel(), blocked.refId(),
-        blocked.sellerId(), blocked.buyerId(), blocked.itemId(),
-        blocked.unitPrice(), blocked.referencePrice(), blocked.deviationRatio(), true,
-        "hard-blocked by price deviation threshold");
-  }
-
-  private record PriceDeviation(long unitPrice, long referencePrice, double ratio) {}
-
-  private static PriceDeviation inspectPriceDeviation(
-      Connection conn, String itemId, long grossPrice, int stackCount) throws SQLException {
-    if (itemId == null || itemId.isBlank() || grossPrice <= 0L
-        || !TradeModels.tableExists(conn, "p12_market_deal_history")) {
-      return null;
-    }
-    long referencePrice = queryReferenceUnitPrice(conn, itemId);
-    if (referencePrice <= 0L) {
-      return null;
-    }
-    long unitPrice = Math.max(1L, grossPrice / Math.max(1, stackCount));
-    double ratio = Math.max(
-        (double) unitPrice / (double) referencePrice,
-        (double) referencePrice / (double) unitPrice);
-    return new PriceDeviation(unitPrice, referencePrice, ratio);
-  }
-
-  private static P12MarketAudit.AbnormalPriceBlockedException checkAbnormalPriceHardBlock(
-      Connection conn, String channel, long refId, long sellerId, long buyerId,
-      String itemId, long grossPrice, int stackCount) throws SQLException {
-    PriceDeviation dev = inspectPriceDeviation(conn, itemId, grossPrice, stackCount);
-    if (dev == null) {
-      return null;
-    }
-    double blockThreshold = P12MarketAudit.hardBlockPriceRatio();
-    if (blockThreshold > 0.0 && dev.ratio() >= blockThreshold) {
-      log.warn(
-          "[market-audit] event=ABNORMAL_PRICE_BLOCK channel={} refId={} item={} unit={} ref={} ratio={}",
-          channel, refId, itemId, dev.unitPrice(), dev.referencePrice(), dev.ratio());
-      return new P12MarketAudit.AbnormalPriceBlockedException(
-          channel, refId, sellerId, buyerId, itemId,
-          dev.unitPrice(), dev.referencePrice(), dev.ratio());
-    }
-    return null;
-  }
-
-  private static void checkBidAbnormalPrice(
-      Connection conn, Listing listing, long bidderId, long bidAmount, long nowSec)
-      throws SQLException {
-    PriceDeviation dev = inspectPriceDeviation(conn, listing.itemId(), bidAmount, listing.stackCount());
-    if (dev == null) {
-      return;
-    }
-    double blockThreshold = P12MarketAudit.hardBlockPriceRatio();
-    if (blockThreshold > 0.0 && dev.ratio() >= blockThreshold) {
-      log.warn(
-          "[market-audit] event=ABNORMAL_PRICE_BLOCK channel=AUCTION_BID refId={} item={} unit={} ref={} ratio={}",
-          listing.listingId(), listing.itemId(), dev.unitPrice(), dev.referencePrice(), dev.ratio());
-      throw new P12MarketAudit.AbnormalPriceBlockedException(
-          "AUCTION_BID", listing.listingId(), listing.sellerId(), bidderId,
-          listing.itemId(), dev.unitPrice(), dev.referencePrice(), dev.ratio());
-    }
-    double warnThreshold = P12MarketAudit.abnormalPriceRatio();
-    if (warnThreshold > 0.0 && dev.ratio() >= warnThreshold) {
-      log.warn(
-          "[market-audit] event=ABNORMAL_PRICE channel=AUCTION_BID refId={} item={} unit={} ref={} ratio={}",
-          listing.listingId(), listing.itemId(), dev.unitPrice(), dev.referencePrice(), dev.ratio());
-      P12MarketAudit.recordAuditEventInTx(
-          conn, "ABNORMAL_PRICE", "AUCTION_BID", listing.listingId(),
-          listing.sellerId(), bidderId, listing.itemId(),
-          dev.unitPrice(), dev.referencePrice(), dev.ratio(),
-          false, "price deviation exceeded warning threshold", nowSec);
-    }
-  }
-
-  private static long queryReferenceUnitPrice(Connection conn, String itemId) throws SQLException {
-    String sql =
-        "SELECT AVG(unit_price) FROM ("
-            + "SELECT unit_price FROM p12_market_deal_history WHERE item_id = ?"
-            + " ORDER BY deal_id DESC LIMIT " + PRICE_HISTORY_WINDOW + ")";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, itemId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next() || rs.getObject(1) == null) {
-          return 0L;
-        }
-        return Math.max(0L, Math.round(rs.getDouble(1)));
-      }
-    }
-  }
-
   static Settlement executeBuyout(
       Connection conn, long buyerId, long listingId, long nowSec) throws Exception {
     ensureSchema(conn);
@@ -466,15 +364,13 @@ public final class Phase9Auction {
     boolean otherBidder = listing.currentBidderId() > 0L && listing.currentBidderId() != buyerId;
     if (listing.currentBid() > 0L) {
       String bidStatus = otherBidder ? "REFUNDED" : "WON";
-      exec(conn, "UPDATE auction_bids SET status=? WHERE listing_id=? AND status='ACTIVE'",
-          bidStatus, listingId);
+      AuctionHistory.closeBid(conn, listingId, listing.currentBidderId(), listing.currentBid(), bidStatus);
     }
     EscrowedItemSpec spec = loadListingSpec(conn, listingId);
     EscrowedItemSpec resolved = resolveAuctionUid(conn, listingId, spec);
     TradeModels.insertRestoredItem(conn, buyerId, resolved);
-    exec(conn,
-        "INSERT INTO auction_fee_ledger(listing_id,gross_price,fee_amount,net_proceeds,settled_at) VALUES(?,?,?,?,?)",
-        listingId, listing.buyoutPrice(), fee, net, nowSec);
+    AuctionHistory.recordFee(conn, listingId, listing.buyoutPrice(), fee, net, nowSec);
+    AuctionHistory.requireStatus(conn, listingId, "SOLD");
     long refundId = otherBidder ? listing.currentBidderId() : 0L;
     long refundAmount = otherBidder ? listing.currentBid() : 0L;
     return new Settlement(listingId, buyerId, listing.sellerId(), listing.buyoutPrice(),
@@ -509,321 +405,12 @@ public final class Phase9Auction {
           conn, sellerId, "auction:cancel:" + listingId, "拍卖取消退回",
           "背包已满，已将取消挂牌的物品退回至邮件。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", mailSafe);
     }
+    AuctionHistory.requireStatus(conn, listingId, "CANCELLED");
     return loadListing(conn, listingId);
   }
 
-  private static EscrowedItemSpec resolveAuctionUid(
-      Connection conn, long listingId, EscrowedItemSpec spec) throws SQLException {
-    EscrowedItemSpec resolved = TradeModels.reallocateUidIfColliding(conn, spec);
-    if (resolved.itemUid() != spec.itemUid()) {
-      int updated = exec(
-          conn,
-          "UPDATE auction_listings SET item_uid=? WHERE listing_id=?",
-          resolved.itemUid(), listingId);
-      if (updated != 1) {
-        throw new IllegalStateException("Failed to reallocate colliding auction UID: " + listingId);
-      }
-      log.warn(
-          "Reallocated colliding auction listing UID: listingId={} oldUid={} newUid={}",
-          listingId, spec.itemUid(), resolved.itemUid());
-    }
-    return resolved;
-  }
-
-  private static EscrowedItemSpec resolveAuctionUidForMail(
-      Connection conn, long listingId, EscrowedItemSpec spec) throws SQLException {
-    if (!TradeModels.mailHasHeldUid(conn, spec.itemUid())) {
-      return spec;
-    }
-    long nextUid;
-    do {
-      nextUid = TradeModels.allocateSplitUid(conn);
-    } while (isUidOccupiedForMail(conn, nextUid));
-    rekeyEscrowMetadata(conn, spec.itemUid(), nextUid);
-    int updated = exec(
-        conn,
-        "UPDATE auction_listings SET item_uid=? WHERE listing_id=?",
-        nextUid, listingId);
-    if (updated != 1) {
-      throw new IllegalStateException("Failed to reallocate colliding auction mail UID: " + listingId);
-    }
-    log.warn(
-        "Reallocated colliding auction mail UID: listingId={} oldUid={} newUid={}",
-        listingId, spec.itemUid(), nextUid);
-    return new EscrowedItemSpec(
-        nextUid, spec.originUid(), spec.itemId(), spec.itemRowId(), spec.grade(),
-        spec.durability(), spec.stackCount(), spec.enhanceLevel(), spec.optionChoice(),
-        spec.tab(), spec.originSlot());
-  }
-
-  private static boolean isUidOccupiedForMail(Connection conn, long uid) throws SQLException {
-    return TradeModels.inventoryHasUid(conn, uid)
-        || TradeModels.mailHasHeldUid(conn, uid)
-        || tableHasUid(conn, "trade_escrow_items",
-            "SELECT 1 FROM trade_escrow_items WHERE item_uid=? AND state='HELD' LIMIT 1", uid)
-        || tableHasUid(conn, "auction_listings",
-            "SELECT 1 FROM auction_listings WHERE item_uid=? AND status='ACTIVE' LIMIT 1", uid)
-        || hasEscrowMetadataSnapshot(conn, uid);
-  }
-
-  private static boolean hasEscrowMetadataSnapshot(Connection conn, long uid) throws SQLException {
-    for (String table : ESCROW_METADATA_SNAPSHOT_TABLES) {
-      if (tableHasUid(conn, table, "SELECT 1 FROM " + table + " WHERE item_uid=? LIMIT 1", uid)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private static void rekeyEscrowMetadata(Connection conn, long oldUid, long newUid)
-      throws SQLException {
-    for (String table : ESCROW_METADATA_SNAPSHOT_TABLES) {
-      if (TradeModels.tableExists(conn, table)) {
-        exec(conn, "UPDATE " + table + " SET item_uid=? WHERE item_uid=?", newUid, oldUid);
-      }
-    }
-  }
-
-  private static boolean tableHasUid(Connection conn, String table, String sql, long uid)
-      throws SQLException {
-    if (!TradeModels.tableExists(conn, table)) {
-      return false;
-    }
-    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-      stmt.setLong(1, uid);
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next();
-      }
-    }
-  }
-
-  private record SingleOutcome(
-      int returned, int won, long fee, P12MarketAudit.AbnormalPriceBlockedException blockedAudit) {
-    static final SingleOutcome NONE = new SingleOutcome(0, 0, 0L, null);
-
-    SingleOutcome(int returned, int won, long fee) {
-      this(returned, won, fee, null);
-    }
-  }
-
   public static ExpiryReport settleExpiredListings(Database db, long nowSec) throws Exception {
-    requireEnabled();
-    installSchema(db);
-    long cursor = 0L;
-    int returned = 0;
-    int won = 0;
-    long fees = 0L;
-    while (true) {
-      List<Expiring> page;
-      try (Connection readConn = db.open()) {
-        page = expiredAfter(readConn, nowSec, cursor);
-      }
-      if (page.isEmpty()) {
-        returned += AuctionEscrow.expireListings(db, nowSec, MATERIAL_EXPIRY_BATCH_LIMIT);
-        sweepExpiredCashExchangeSafely(db, nowSec);
-        if (won > 0) {
-          P12MarketAudit.clearArbitrageCache(db);
-        }
-        return new ExpiryReport(returned, won, fees);
-      }
-      for (Expiring candidate : page) {
-        cursor = candidate.listingId();
-        SingleOutcome outcome = settleCandidateSafely(db, candidate, nowSec);
-        returned += outcome.returned();
-        won += outcome.won();
-        fees += outcome.fee();
-      }
-    }
-  }
-
-  private static void sweepExpiredCashExchangeSafely(Database db, long nowSec) {
-    long nowMillis =
-        nowSec > 0L && nowSec <= Long.MAX_VALUE / 1_000L
-            ? nowSec * 1_000L
-            : System.currentTimeMillis();
-    try {
-      int expired = P12CashExchange.expireStaleOrdersIfDue(db, nowMillis);
-      if (expired > 0) {
-        log.info("Settled {} expired cash exchange orders during auction expiry tick", expired);
-      }
-    } catch (RuntimeException failure) {
-      log.warn("Cash exchange periodic expiry sweep failed: {}", failure.getMessage(), failure);
-    }
-  }
-
-  private static SingleOutcome settleCandidateSafely(Database db, Expiring candidate, long nowSec) {
-    try {
-      SingleOutcome outcome =
-          TradeModels.runImmediate(db, conn -> settleSingleExpired(conn, candidate.listingId(), nowSec));
-      if (outcome.blockedAudit() != null) {
-        recordAbnormalPriceBlocked(db, outcome.blockedAudit());
-      }
-      return outcome;
-    } catch (Exception failure) {
-      log.warn(
-          "Auction expiry settlement failed: listingId={} sellerId={} bidderId={} itemUid={} reason={}",
-          candidate.listingId(), candidate.sellerId(), candidate.currentBidderId(),
-          candidate.itemUid(), failure.getMessage(), failure);
-      return SingleOutcome.NONE;
-    }
-  }
-
-  private static SingleOutcome settleSingleExpired(Connection conn, long listingId, long nowSec)
-      throws SQLException {
-    Expiring listing = loadActiveExpiring(conn, listingId, nowSec);
-    if (listing == null) {
-      return SingleOutcome.NONE;
-    }
-    if (listing.currentBidderId() == 0L) {
-      return settleUnbidExpired(conn, listing);
-    }
-    return settleBidExpired(conn, listing, nowSec);
-  }
-
-  private static SingleOutcome settleUnbidExpired(Connection conn, Expiring listing) throws SQLException {
-    if (exec(conn, "UPDATE auction_listings SET status='EXPIRED' WHERE listing_id=? AND status='ACTIVE'",
-        listing.listingId()) != 1) {
-      return SingleOutcome.NONE;
-    }
-    if (!characterExists(conn, listing.sellerId())) {
-      discardEscrowMetadata(conn, listing.itemUid());
-      log.warn("Auction expired listing orphan seller: listingId={} sellerId={} itemUid={}",
-          listing.listingId(), listing.sellerId(), listing.itemUid());
-      return SingleOutcome.NONE;
-    }
-    EscrowedItemSpec spec = loadListingSpec(conn, listing.listingId());
-    EscrowedItemSpec mailSafe = resolveAuctionUidForMail(conn, listing.listingId(), spec);
-    MailService.deliverEscrowedItem(
-        conn, listing.sellerId(), "auction:expire:" + listing.listingId(), "拍卖到期退回",
-        "您的拍卖物品已到期未售出，请及时领取。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", mailSafe);
-    return new SingleOutcome(1, 0, 0L);
-  }
-
-  private static SingleOutcome settleBidExpired(Connection conn, Expiring listing, long nowSec)
-      throws SQLException {
-    boolean bidderActive = isCharacterActive(conn, listing.currentBidderId());
-    boolean sellerExists = characterExists(conn, listing.sellerId());
-    if (bidderActive) {
-      return settleWonExpired(conn, listing, sellerExists, nowSec);
-    }
-    SingleOutcome outcome = expireBidListing(
-        conn, listing, sellerExists, null,
-        "拍卖因竞拍方状态异常流拍，已退回您的竞价金币。",
-        "您的拍卖物品已到期未售出，请及时领取。",
-        null);
-    if (sellerExists) {
-      log.warn("Auction expired orphan bidder reservation: listingId={} sellerId={} bidderId={} itemUid={} reservedBid={}",
-          listing.listingId(), listing.sellerId(), listing.currentBidderId(),
-          listing.itemUid(), listing.currentBid());
-    } else {
-      log.warn("Auction expired orphan seller and bidder: listingId={} sellerId={} bidderId={} itemUid={} reservedBid={}",
-          listing.listingId(), listing.sellerId(), listing.currentBidderId(),
-          listing.itemUid(), listing.currentBid());
-    }
-    return outcome;
-  }
-
-  private static SingleOutcome expireBidListing(
-      Connection conn, Expiring listing, boolean sellerExists, EscrowedItemSpec preloadedSpec,
-      String refundContent, String returnContent,
-      P12MarketAudit.AbnormalPriceBlockedException blockedAudit) throws SQLException {
-    if (exec(conn, "UPDATE auction_listings SET status='EXPIRED' WHERE listing_id=? AND status='ACTIVE'",
-        listing.listingId()) != 1) {
-      return SingleOutcome.NONE;
-    }
-    exec(conn, "UPDATE auction_bids SET status='EXPIRED' WHERE listing_id=? AND status='ACTIVE'",
-        listing.listingId());
-    settleExpiredBidReservation(conn, listing, refundContent);
-    if (sellerExists) {
-      EscrowedItemSpec spec = preloadedSpec != null
-          ? preloadedSpec
-          : loadListingSpec(conn, listing.listingId());
-      EscrowedItemSpec mailSafe = resolveAuctionUidForMail(conn, listing.listingId(), spec);
-      MailService.deliverEscrowedItem(
-          conn, listing.sellerId(), "auction:expire:" + listing.listingId(), "拍卖到期退回",
-          returnContent, 0, 0L, 0L, AUCTION_SENDER, "AUCTION", mailSafe);
-      log.warn("Auction expired orphan bidder reservation: listingId={} sellerId={} bidderId={} itemUid={} reservedBid={}",
-          listing.listingId(), listing.sellerId(), listing.currentBidderId(),
-          mailSafe.itemUid(), listing.currentBid());
-      return new SingleOutcome(1, 0, 0L, blockedAudit);
-    }
-    discardEscrowMetadata(conn, listing.itemUid());
-    return new SingleOutcome(0, 0, 0L, blockedAudit);
-  }
-
-  private static void settleExpiredBidReservation(
-      Connection conn, Expiring listing, String refundContent) throws SQLException {
-    if (listing.currentBid() <= 0L) {
-      return;
-    }
-    if (characterExists(conn, listing.currentBidderId())) {
-      MailService.deliverCurrencyMail(
-          conn, listing.currentBidderId(), "auction:bid-expire-refund:" + listing.listingId(),
-          "拍卖流拍竞价退回", refundContent,
-          Math.toIntExact(listing.currentBid()), 0L, 0L, AUCTION_SENDER, "AUCTION");
-      return;
-    }
-    if (UnifiedGameLedgerRepository.enabled()) {
-      var ledger = new UnifiedGameLedgerRepository(
-          conn, 0x057B, "auction:orphan-bid:" + listing.listingId());
-      ledger.forfeitToOrphanEscrow(
-          "escrow:auction:bid:" + listing.listingId(), "GOLD", listing.currentBid());
-    }
-  }
-
-  private static SingleOutcome settleWonExpired(
-      Connection conn, Expiring listing, boolean sellerExists, long nowSec) throws SQLException {
-    EscrowedItemSpec spec = loadListingSpec(conn, listing.listingId());
-    P12MarketAudit.AbnormalPriceBlockedException blocked = checkAbnormalPriceHardBlock(
-        conn, "AUCTION_BID_WIN", listing.listingId(), listing.sellerId(),
-        listing.currentBidderId(), spec.itemId(), listing.currentBid(), spec.stackCount());
-    if (blocked != null) {
-      log.warn(
-          "Auction won expiry hard-blocked by abnormal price: listingId={} sellerId={} bidderId={} itemId={} bid={} ref={} ratio={}",
-          listing.listingId(), listing.sellerId(), listing.currentBidderId(),
-          blocked.itemId(), listing.currentBid(), blocked.referencePrice(), blocked.deviationRatio());
-      return expireBidListing(
-          conn, listing, sellerExists, spec,
-          "拍卖因成交价异常触发风控拦截流拍，已退回您的竞价金币。",
-          "您的拍卖物品因成交价异常触发风控拦截已流拍，请及时领取。",
-          blocked);
-    }
-    if (exec(conn, "UPDATE auction_listings SET status='SOLD' WHERE listing_id=? AND status='ACTIVE'",
-        listing.listingId()) != 1) {
-      return SingleOutcome.NONE;
-    }
-    long fee = calculateFee(listing.currentBid(), listing.feeBps());
-    long net = Math.subtractExact(listing.currentBid(), fee);
-    exec(conn, "UPDATE auction_bids SET status='WON' WHERE listing_id=? AND status='ACTIVE'", listing.listingId());
-    EscrowedItemSpec mailSafe = resolveAuctionUidForMail(conn, listing.listingId(), spec);
-    MailService.deliverEscrowedItem(
-        conn, listing.currentBidderId(), "auction:win:" + listing.listingId(), "竞拍成功",
-        "恭喜您赢得竞拍，请查收附件物品。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", mailSafe);
-    if (sellerExists) {
-      if (net > 0L) {
-        MailService.deliverCurrencyMail(
-            conn, listing.sellerId(), "auction:proceeds:" + listing.listingId(), "拍卖售出结算",
-            "您的物品已成交，扣除手续费后收益已随信寄出。", Math.toIntExact(net), 0L, 0L, AUCTION_SENDER, "AUCTION");
-      }
-    } else {
-      if (net > 0L && UnifiedGameLedgerRepository.enabled()) {
-        var ledger = new UnifiedGameLedgerRepository(
-            conn, 0x057B, "auction:orphan-proceeds:" + listing.listingId());
-        ledger.forfeitToOrphanEscrow(
-            "escrow:auction:proceeds:" + listing.listingId(), "GOLD", net);
-      }
-      log.warn("Auction sold orphan seller proceeds forfeited to orphan escrow: listingId={} sellerId={} bidderId={} itemUid={} netProceeds={} fee={}",
-          listing.listingId(), listing.sellerId(), listing.currentBidderId(),
-          listing.itemUid(), net, fee);
-    }
-    exec(conn,
-        "INSERT INTO auction_fee_ledger(listing_id,gross_price,fee_amount,net_proceeds,settled_at) VALUES(?,?,?,?,?)",
-        listing.listingId(), listing.currentBid(), fee, net, nowSec);
-    P12MarketAudit.auditAuctionDealPrice(
-        conn, "AUCTION_BID_WIN", listing.listingId(), listing.sellerId(),
-        listing.currentBidderId(), spec.itemId(), listing.currentBid(), spec.stackCount(),
-        nowSec, false);
-    return new SingleOutcome(0, 1, fee);
+    return AuctionExpiry.settle(db, nowSec);
   }
 
   public static Listing getListing(Database db, long listingId) throws Exception {

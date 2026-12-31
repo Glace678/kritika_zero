@@ -10,11 +10,18 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.SplittableRandom;
+import java.util.Random;
+import java.util.List;
+import java.sql.SQLException;
 import org.jfzr.balance.EnhanceService;
 import org.jfzr.data.Database;
 
 public final class ForgeWalReopen {
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && "--ordinary-forge-receipt".equals(args[0])) {
+      ordinaryReceipt(args[1]);
+      return;
+    }
     long seed = Long.parseLong(args[0]);
     try (var report = new PrintWriter(Files.newBufferedWriter(Path.of(args[1]),
              StandardCharsets.US_ASCII, StandardOpenOption.CREATE_NEW));
@@ -24,6 +31,109 @@ public final class ForgeWalReopen {
         throw new IllegalStateException("WAL evidence write failed");
       }
     }
+  }
+
+  private static void ordinaryReceipt(String scenario) throws Exception {
+    try (var fx = new LedgerFixture()) {
+      LedgerSchema.install(fx.observer);
+      boolean succeeds = scenario.equals("legacy-level-rewrite");
+      int quantity = scenario.equals("bless-insert-ignore") ? 1 : 4;
+      long gear = fx.insert(1, 0, 0, 0x400000089L, 3, 1);
+      long stone = fx.insert(1, 3, 9, 0x500000089L, 4, quantity);
+      fx.exec("UPDATE character_inventory SET enhance_level=15 WHERE id=?", gear);
+      if (scenario.startsWith("bless-update")) {
+        fx.exec("INSERT INTO solo_enhance_blessing VALUES(?,1,0)", gear);
+      }
+      var service = new EnhanceService(fx.db, fixedRandom(succeeds));
+      var before = receipt(fx, gear, stone);
+      installFailure(fx, scenario, gear, stone);
+      String failure = failedAttempt(service);
+      boolean rejected = failure != null;
+      boolean unchanged = receipt(fx, gear, stone).equals(before);
+      boolean primary = !scenario.equals("bless-rollback")
+          || rejected && failure.contains("fixture blessing rolled back");
+      System.out.printf("RECEIPT_FAULT %s rejected=%s unchanged=%s primary=%s%n",
+          scenario, rejected, unchanged, primary);
+      fx.check(rejected && unchanged && primary, "enhancement falsely confirmed or masked original fault");
+      fx.exec("DROP TRIGGER ordinary_forge_failure");
+      verifyOrdinaryRetry(fx, service, gear, stone, quantity, succeeds);
+      System.out.printf("RECEIPT_RETRY %s checks=%d%n", scenario, fx.checks());
+    }
+  }
+
+  private static Random fixedRandom(boolean succeeds) {
+    return new Random(0) {
+      @Override public int nextInt(int bound) {
+        return succeeds ? 0 : bound - 1;
+      }
+      @Override public double nextDouble() {
+        return succeeds ? 0.0 : Math.nextDown(1.0);
+      }
+    };
+  }
+
+  private static String failedAttempt(EnhanceService service) {
+    try {
+      service.apply(1, 0, 0, 9, EnhanceService.MATERIAL);
+      return null;
+    } catch (SQLException | IllegalArgumentException | IllegalStateException expected) {
+      return expected.getMessage();
+    }
+  }
+
+  private static List<Long> receipt(LedgerFixture fx, long gear, long stone) throws SQLException {
+    return List.of(
+        fx.value("SELECT gold FROM game_character WHERE id=1"),
+        fx.value("SELECT enhance_level FROM character_inventory WHERE id=?", gear),
+        fx.value("SELECT coalesce((SELECT stack_count FROM character_inventory WHERE id=?),0)", stone),
+        fx.value("SELECT count(*) FROM solo_enhance_blessing WHERE instance_id=?", gear),
+        fx.value("SELECT coalesce((SELECT misses FROM solo_enhance_blessing WHERE instance_id=?),-1)", gear),
+        fx.value("SELECT count(*) FROM economy_enhance_pity"),
+        fx.value("SELECT count(*) FROM economy_ledger_tx"),
+        fx.value("SELECT count(*) FROM economy_double_entry_journal"));
+  }
+
+  private static void installFailure(LedgerFixture fx, String scenario, long gear, long stone)
+      throws SQLException {
+    String fault = switch (scenario) {
+      case "bless-insert-ignore" -> "BEFORE INSERT ON solo_enhance_blessing BEGIN SELECT RAISE(IGNORE); END";
+      case "bless-insert-rewrite" -> "AFTER INSERT ON solo_enhance_blessing BEGIN "
+          + "UPDATE solo_enhance_blessing SET misses=2 WHERE instance_id=NEW.instance_id; END";
+      case "bless-update-ignore" -> "BEFORE UPDATE ON solo_enhance_blessing BEGIN SELECT RAISE(IGNORE); END";
+      case "bless-update-rewrite" -> "AFTER UPDATE ON solo_enhance_blessing BEGIN "
+          + "UPDATE solo_enhance_blessing SET misses=2 WHERE instance_id=NEW.instance_id; END";
+      case "pity-rewrite" -> "AFTER INSERT ON economy_enhance_pity BEGIN "
+          + "UPDATE economy_enhance_pity SET misses=2 WHERE instance_id=NEW.instance_id; END";
+      case "legacy-gold-rewrite" -> "AFTER UPDATE OF gold ON game_character WHEN NEW.id=1 BEGIN "
+          + "UPDATE game_character SET gold=NEW.gold-1 WHERE id=1; END";
+      case "legacy-material-rewrite" -> "AFTER UPDATE OF stack_count ON character_inventory "
+          + "WHEN NEW.id=" + stone + " BEGIN UPDATE character_inventory SET stack_count=NEW.stack_count+1 "
+          + "WHERE id=" + stone + "; END";
+      case "legacy-level-rewrite" -> "AFTER UPDATE OF enhance_level ON character_inventory "
+          + "WHEN NEW.id=" + gear + " BEGIN UPDATE character_inventory SET enhance_level=15 "
+          + "WHERE id=" + gear + "; END";
+      case "bless-rollback" -> "BEFORE INSERT ON solo_enhance_blessing BEGIN "
+          + "SELECT RAISE(ROLLBACK,'fixture blessing rolled back'); END";
+      default -> throw new IllegalArgumentException("Unknown receipt fixture");
+    };
+    fx.exec("CREATE TRIGGER ordinary_forge_failure " + fault);
+  }
+
+  private static void verifyOrdinaryRetry(LedgerFixture fx, EnhanceService service, long gear,
+      long stone, int quantity, boolean succeeds) throws SQLException {
+    var next = service.apply(1, 0, 0, 9, EnhanceService.MATERIAL);
+    int level = succeeds ? 16 : 15;
+    int misses = succeeds ? 0 : 1;
+    long gold = 1_000_000 - org.jfzr.balance.SoloEconomy.enhanceFee(30, 15);
+    fx.check(next.item() == gear && next.level() == level && next.losses() == misses
+        && next.improved() == succeeds && next.gold() == gold, "ordinary retry receipt");
+    var values = receipt(fx, gear, stone);
+    boolean journal = UnifiedGameLedgerRepository.enabled();
+    fx.check(values.get(0) == gold && values.get(1) == level && values.get(2) == quantity - 1
+        && values.get(3) == 1 && values.get(4) == misses, "ordinary retry storage");
+    fx.check(values.get(5) == (journal ? 1L : 0L)
+        && values.get(6) == (journal ? 1L : 0L)
+        && values.get(7) == (journal ? 4L : 0L), "ordinary retry journal cardinality");
   }
 
   private static void exercise(long seed, PrintWriter report, LedgerFixture fx,

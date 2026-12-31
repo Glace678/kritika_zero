@@ -35,6 +35,12 @@ final class AuctionExpiryAndPriceRegression {
       case "--listing-expiry-poison" -> expiryPoisonAndScheduler(db);
       case "--listing-wallet-cap" -> walletCapFallback(db);
       case "--listing-wire-stack-limit" -> wireStackAndUnifiedLimit();
+      case "--listing-expiry-mail-collision" -> AuctionHistoryRegression.staleMailReceipt(db, false);
+      case "--listing-expiry-proceeds-collision" -> AuctionHistoryRegression.staleMailReceipt(db, true);
+      case "--listing-bid-insert-ignored", "--listing-bid-insert-deleted", "--listing-bid-close-ignored",
+          "--listing-bid-listing-rewritten", "--listing-buyout-fee-ignored", "--listing-buyout-bid-ignored",
+          "--listing-expiry-fee-ignored", "--listing-expiry-fee-deleted",
+          "--listing-expiry-status-ignored", "--listing-expiry-status-rewritten" -> AuctionHistoryRegression.atomicHistory(db, operation);
       default -> throw new IllegalArgumentException("Unknown listing regression");
     }
     System.out.println("PASS " + operation);
@@ -684,7 +690,7 @@ final class AuctionExpiryAndPriceRegression {
     return new Packet(opcode, wire);
   }
 
-  private static long count(Database db, String sql) throws SQLException {
+  static long count(Database db, String sql) throws SQLException {
     try (var conn = db.open();
         var stmt = conn.createStatement();
         var rows = stmt.executeQuery(sql)) {
@@ -695,7 +701,7 @@ final class AuctionExpiryAndPriceRegression {
     }
   }
 
-  private static void require(boolean ok, String reason) {
+  static void require(boolean ok, String reason) {
     if (!ok) {
       throw new AssertionError(reason);
     }
