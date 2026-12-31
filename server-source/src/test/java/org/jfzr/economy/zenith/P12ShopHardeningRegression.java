@@ -23,13 +23,18 @@ import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.feature.DyePointService;
+import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
+import org.jfzr.feature.FeatureService;
 import org.jfzr.economy.BuyBackService;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12InventoryTransformService;
@@ -39,6 +44,7 @@ import org.jfzr.feature.WriteTxn;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.TownShopSync;
 import org.jfzr.protocol.ActorInventoryNativeCodec;
+import org.jfzr.protocol.DyePointCodec;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.OpcodeHash;
@@ -56,6 +62,11 @@ public final class P12ShopHardeningRegression {
   private P12ShopHardeningRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 1 && "--replay-idempotency".equals(args[0])) {
+      int checks = verifyScenarioIReplayWindowAndDeterministicLedgerKeys();
+      System.out.println("PASS P12ShopHardeningRegression --replay-idempotency checks=" + checks);
+      return;
+    }
     int checks = verifyAll();
     System.out.println("PASS P12ShopHardeningRegression checks=" + checks);
   }
@@ -75,6 +86,7 @@ public final class P12ShopHardeningRegression {
     total += verifyScenarioHBatchSellFailClosedWhenStockNotApplicable();
     total += verifyScenarioHCashShopEntitlementsAndWalletSync();
     total += verifyScenarioHBatchSaleBuyBackJournalRoundTrip();
+    total += verifyScenarioIReplayWindowAndDeterministicLedgerKeys();
 
     return total;
   }
@@ -1769,5 +1781,296 @@ public final class P12ShopHardeningRegression {
       }
     }
     return out;
+  }
+
+  private static int verifyScenarioIReplayWindowAndDeterministicLedgerKeys() throws Exception {
+    int checks = 0;
+    // 1. ReplayKeyWindow cross-bucket interleaving, sliding expiry, and per-actor cap
+    AtomicLong clock = new AtomicLong(2_990L);
+    CashPointJournal.ReplayKeyWindow replayWindow =
+        new CashPointJournal.ReplayKeyWindow(CashPointJournal.DEFAULT_REPLAY_WINDOW_MS, clock::get);
+    String keyA1 = replayWindow.resolve("shop-c30d", "101", "sess-1", "prodA");
+    clock.set(3_010L);
+    String keyB = replayWindow.resolve("shop-c30d", "101", "sess-1", "prodB");
+    clock.set(3_020L);
+    String keyA2 = replayWindow.resolve("shop-c30d", "101", "sess-1", "prodA");
+    if (!keyA1.equals(keyA2) || keyA1.equals(keyB)) {
+      throw new AssertionError("ReplayKeyWindow cross-bucket interleaving evicted prodA");
+    }
+    checks += 2;
+    clock.set(5_989L);
+    if (!keyA1.equals(replayWindow.resolve("shop-c30d", "101", "sess-1", "prodA"))) {
+      throw new AssertionError("ReplayKeyWindow expired early before createdAt + windowMs");
+    }
+    checks++;
+    clock.set(5_991L);
+    String keyA3 = replayWindow.resolve("shop-c30d", "101", "sess-1", "prodA");
+    if (keyA1.equals(keyA3)) {
+      throw new AssertionError("ReplayKeyWindow failed to issue fresh key after sliding expiry");
+    }
+    checks++;
+    // Per-actor cap (16 active slots): 17th distinct product evicts the earliest-expiring slot
+    String firstFloodKey = null;
+    for (int i = 0; i < 17; i++) {
+      clock.set(10_000L + i);
+      String key = replayWindow.resolve("shop-c30d", "202", "sess-flood", "item-" + i);
+      if (i == 0) {
+        firstFloodKey = key;
+      }
+    }
+    clock.set(10_020L);
+    String reResolvedFirst = replayWindow.resolve("shop-c30d", "202", "sess-flood", "item-0");
+    if (firstFloodKey.equals(reResolvedFirst)) {
+      throw new AssertionError("ReplayKeyWindow did not evict oldest slot when actor exceeded cap");
+    }
+    checks++;
+
+    // 2. 0xE036 DyePointService.purchase replay protection + 3. Deterministic ledger request keys
+    try (var fx = new LedgerFixture()) {
+      fx.db.applySchema();
+      for (String col : List.of("class_id", "level", "exp", "slot_index")) {
+        fx.exec("ALTER TABLE game_character ADD COLUMN " + col + " INTEGER DEFAULT 0");
+      }
+      fx.exec("ALTER TABLE game_character ADD COLUMN created_at TEXT DEFAULT '2026-01-01 00:00:00'");
+      fx.exec("UPDATE game_character SET level=60, class_id=1, slot_index=0 WHERE id=1");
+      fx.exec("ALTER TABLE account ADD COLUMN bound_cash_point INTEGER NOT NULL DEFAULT 0");
+      fx.exec("""
+          INSERT OR REPLACE INTO account(id, login, password_hash, cash_point, bound_cash_point)
+          VALUES (101, 'LedgerAlice', 'test-hash', 2000, 0)
+          """);
+      fx.exec("""
+          CREATE TABLE IF NOT EXISTS direct_purchase_product(
+            oid_product INTEGER PRIMARY KEY,
+            product_id TEXT NOT NULL,
+            price INTEGER NOT NULL,
+            discount_price INTEGER NOT NULL DEFAULT 0,
+            is_cash_usable INTEGER NOT NULL DEFAULT 1,
+            is_gold_usable INTEGER NOT NULL DEFAULT 0,
+            category TEXT NOT NULL DEFAULT 'DIRECT_PURCHASE',
+            purchase_limit INTEGER NOT NULL DEFAULT 0,
+            account_max_quantity INTEGER NOT NULL DEFAULT 0,
+            purchase_interval INTEGER NOT NULL DEFAULT 0,
+            limit_product_count INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1
+          )
+          """);
+      fx.exec("""
+          INSERT INTO direct_purchase_product(
+            oid_product, product_id, price, discount_price, is_cash_usable, is_gold_usable, category, purchase_limit
+          ) VALUES
+            (5001, 'dye_pack_10', 80, 0, 1, 0, 'DYE', 0),
+            (104100301, 'premium_player_slot', 50, 0, 1, 0, 'PLAYER_SLOT', 0)
+          """);
+      fx.exec("CREATE TABLE IF NOT EXISTS dye_point_product(oid_product INTEGER PRIMARY KEY, points INTEGER NOT NULL)");
+      fx.exec("INSERT INTO dye_point_product(oid_product, points) VALUES (5001, 10)");
+      fx.exec("CREATE TABLE IF NOT EXISTS account_dye_point(account_id INTEGER PRIMARY KEY, points INTEGER NOT NULL)");
+      fx.exec("""
+          CREATE TABLE IF NOT EXISTS dye_point_purchase(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id INTEGER NOT NULL,
+            oid_product INTEGER NOT NULL,
+            cash_cost INTEGER NOT NULL,
+            points_added INTEGER NOT NULL,
+            old_points INTEGER NOT NULL,
+            new_points INTEGER NOT NULL
+          )
+          """);
+
+      AtomicLong dyeClock = new AtomicLong(20_000L);
+      CashPointJournal.ReplayKeyWindow dyeWindow =
+          new CashPointJournal.ReplayKeyWindow(CashPointJournal.DEFAULT_REPLAY_WINDOW_MS, dyeClock::get);
+
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        Session alice = new Session("dye-replay-alice", ch, Stage.GAME);
+        alice.account("LedgerAlice");
+        ctx.sessions().claimAccountOwnership(alice);
+        alice.accountId(101L);
+        alice.characterId(1);
+        alice.playerSerial(701);
+        alice.villageEntry(true);
+        alice.combatPlayerHp(100.0);
+
+        Packet dyePacket = new Packet(DyePointCodec.REQUEST, ints(5001));
+
+        // First 0xE036 succeeds
+        drainPackets(ch);
+        DyePointService.purchase(ctx, alice, dyePacket, dyeWindow);
+        List<Packet> firstFrames = drainPackets(ch);
+        Packet firstResult = firstFrames.stream()
+            .filter(p -> p.opcode() == DyePointCodec.RESULT)
+            .findFirst()
+            .orElse(null);
+        fx.check(firstResult != null && new PacketReader(firstResult.body()).u32() == 0L,
+            "first 0xE036 dye purchase returns success");
+        fx.check(fx.value("SELECT cash_point FROM account WHERE id=101") == 1_920L,
+            "first 0xE036 deducts 80 cash");
+        fx.check(fx.value("SELECT points FROM account_dye_point WHERE account_id=101") == 10L,
+            "first 0xE036 grants 10 dye points");
+        fx.check(fx.value("SELECT count(*) FROM economy_cash_ledger_tx WHERE reason_opcode=0xE036 AND request_key LIKE 'dye-e036:%'") == 1L,
+            "first 0xE036 writes deterministic dye-e036 request_key");
+
+        // Second 0xE036 within 3s window is rejected with DyePointCodec.result(false) and zero mutation
+        dyeClock.set(21_500L);
+        drainPackets(ch);
+        DyePointService.purchase(ctx, alice, dyePacket, dyeWindow);
+        List<Packet> dupFrames = drainPackets(ch);
+        fx.check(dupFrames.size() == 1 && dupFrames.getFirst().opcode() == DyePointCodec.RESULT
+            && new PacketReader(dupFrames.getFirst().body()).u32() == 1L,
+            "replayed 0xE036 within window returns DyePointCodec.result(false)");
+        fx.check(fx.value("SELECT cash_point FROM account WHERE id=101") == 1_920L,
+            "replayed 0xE036 does not double-debit cash");
+        fx.check(fx.value("SELECT points FROM account_dye_point WHERE account_id=101") == 10L,
+            "replayed 0xE036 does not double-grant dye points");
+        fx.check(fx.value("SELECT count(*) FROM economy_cash_ledger_tx WHERE reason_opcode=0xE036") == 1L,
+            "replayed 0xE036 writes zero duplicate cash ledger tx rows");
+
+        // Third 0xE036 after sliding window expires succeeds
+        dyeClock.set(23_001L);
+        drainPackets(ch);
+        DyePointService.purchase(ctx, alice, dyePacket, dyeWindow);
+        List<Packet> thirdFrames = drainPackets(ch);
+        Packet thirdResult = thirdFrames.stream()
+            .filter(p -> p.opcode() == DyePointCodec.RESULT)
+            .findFirst()
+            .orElse(null);
+        fx.check(thirdResult != null && new PacketReader(thirdResult.body()).u32() == 0L,
+            "third 0xE036 after window expiry succeeds");
+        fx.check(fx.value("SELECT cash_point FROM account WHERE id=101") == 1_840L,
+            "third 0xE036 deducts 80 cash");
+        fx.check(fx.value("SELECT points FROM account_dye_point WHERE account_id=101") == 20L,
+            "third 0xE036 grants 10 dye points");
+        fx.check(fx.value("SELECT count(*) FROM economy_cash_ledger_tx WHERE reason_opcode=0xE036") == 2L,
+            "third 0xE036 writes second cash ledger tx row");
+
+        // 3a. Entitlement debit deterministic request_key (p12-entitlement:)
+        drainPackets(ch);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx, alice, LedgerFixture.signed(P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT, new byte[0])),
+            "player slot entitlement cash purchase routed");
+        List<Packet> slotFrames = drainPackets(ch);
+        fx.check(slotFrames.stream().anyMatch(p -> p.opcode() == FeaturePackets.OP_CASH_INFO),
+            "player slot entitlement cash purchase emits 61256 cash sync");
+        fx.check(fx.value("SELECT cash_point FROM account WHERE id=101") == 1_790L,
+            "player slot entitlement deducts 50 cash");
+        String entitlementKey = queryString(fx.observer,
+            "SELECT request_key FROM economy_cash_ledger_tx WHERE reason_opcode=? ORDER BY tx_id DESC LIMIT 1",
+            P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT);
+        fx.check(entitlementKey != null && entitlementKey.startsWith("p12-entitlement:"),
+            "entitlement debit records deterministic p12-entitlement request_key");
+        fx.check(fx.value("SELECT count(*) FROM economy_ledger_tx WHERE request_key=?", entitlementKey) == 1L,
+            "entitlement debit also records matching request_key in unified ledger");
+        assertDuplicateCashDebitRejected(fx, entitlementKey, 101L, 1_790L);
+
+        // 3b. Cash shop refund 0x5706 deterministic request_key (cash-refund:)
+        fx.exec("ALTER TABLE ItemInfo ADD COLUMN Name_cn TEXT DEFAULT ''");
+        fx.exec("ALTER TABLE ItemInfo ADD COLUMN IconPath TEXT DEFAULT ''");
+        fx.exec("ALTER TABLE ItemInfo ADD COLUMN IconPathByGrade_value TEXT DEFAULT ''");
+        try (var conn = fx.db.open()) {
+          var layout = Class.forName("org.jfzr.feature.FeatureStorageLayout");
+          var createTables = layout.getDeclaredMethod("createTables", Connection.class);
+          createTables.setAccessible(true);
+          createTables.invoke(null, conn);
+          var addColumns = layout.getDeclaredMethod("addColumns", Connection.class);
+          addColumns.setAccessible(true);
+          addColumns.invoke(null, conn);
+        }
+        fx.exec("""
+            INSERT OR REPLACE INTO cash_product(
+              product_id, oid_product, product_name, category, price_point, on_shelf, product_type,
+              is_cash_usable, is_refundable, item_row_id, item_id, item_count
+            ) VALUES ('prod_refund_200', 2002, 'Refundable Box', 'PACKAGE', 200, 1, 1, 1, 1, 2, 'Potion', 1)
+            """);
+        var featureService = new FeatureService(ctx.features().db());
+        var purchaseRes = featureService.purchase(101L, 1L, "prod_refund_200");
+        fx.check(purchaseRes.ok(),
+            "refundable cash shop purchase succeeds: " + purchaseRes.code() + " " + purchaseRes.message());
+        long storageId = fx.value("SELECT storage_id FROM cash_purchase_order_meta WHERE character_id=1 ORDER BY storage_id DESC LIMIT 1");
+        drainPackets(ch);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx,
+                alice,
+                LedgerFixture.signed(
+                    P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+                    new PacketWriter().u64(storageId).toByteArray())),
+            "0x5706 cancelPurchase routed");
+        drainPackets(ch);
+        String refundKey = queryString(fx.observer,
+            "SELECT request_key FROM economy_cash_ledger_tx WHERE reason_opcode=? ORDER BY tx_id DESC LIMIT 1",
+            P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE);
+        fx.check(("cash-refund:101:" + storageId).equals(refundKey),
+            "0x5706 refund records deterministic cash-refund request_key");
+        long cashAfterRefund = fx.value("SELECT cash_point FROM account WHERE id=101");
+        assertDuplicateCashCreditRejected(fx, refundKey, 101L, cashAfterRefund);
+
+        // 3c. Rebate claim 0x1BAD deterministic request_key (p12-rebate-claim:)
+        fx.exec("""
+            INSERT INTO p12_cashshop_point_ledger(
+              purchase_log_id, account_id, character_id, oid_product, spent_points, rebate_points,
+              status, created_at, claimed_at
+            ) VALUES (9001, 101, 1, 121003953, 500, 50, 'PENDING', 1000, 0)
+            """);
+        long firstPendingId = fx.value("SELECT MIN(ledger_id) FROM p12_cashshop_point_ledger WHERE account_id=101 AND status='PENDING'");
+        long lastPendingId = fx.value("SELECT MAX(ledger_id) FROM p12_cashshop_point_ledger WHERE account_id=101 AND status='PENDING'");
+        long pendingCount = fx.value("SELECT COUNT(*) FROM p12_cashshop_point_ledger WHERE account_id=101 AND status='PENDING'");
+        drainPackets(ch);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx, alice, LedgerFixture.signed(P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST, ints(1))),
+            "0x1BAD rebate claim routed");
+        drainPackets(ch);
+        String rebateKey = queryString(fx.observer,
+            "SELECT request_key FROM economy_cash_ledger_tx WHERE reason_opcode=? ORDER BY tx_id DESC LIMIT 1",
+            P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST);
+        fx.check(("p12-rebate-claim:101:" + firstPendingId + ":" + lastPendingId + ":" + pendingCount).equals(rebateKey),
+            "0x1BAD rebate claim records deterministic p12-rebate-claim request_key, got=" + rebateKey);
+        long cashAfterRebate = fx.value("SELECT cash_point FROM account WHERE id=101");
+        assertDuplicateCashCreditRejected(fx, rebateKey, 101L, cashAfterRebate);
+
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
+      }
+      checks += fx.checks();
+    }
+    return checks;
+  }
+
+  private static String queryString(Connection connection, String sql, long param) throws Exception {
+    try (var stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, param);
+      try (var rows = stmt.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
+      }
+    }
+  }
+
+  private static void assertDuplicateCashDebitRejected(
+      LedgerFixture fx, String duplicateKey, long accountId, long expectedCashAfter) throws Exception {
+    boolean rejected = false;
+    try (var conn = fx.db.open(); var tx = new WriteTxn(conn)) {
+      CashPointJournal.consume(
+          conn, P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, duplicateKey, accountId, "p12_cashshop", 10L, 0L, expectedCashAfter, 0L);
+      tx.commit();
+    } catch (BusinessRejectionException expected) {
+      rejected = true;
+    }
+    fx.check(rejected, "duplicate cash debit with same request_key rejected: " + duplicateKey);
+  }
+
+  private static void assertDuplicateCashCreditRejected(
+      LedgerFixture fx, String duplicateKey, long accountId, long expectedCashAfter) throws Exception {
+    boolean rejected = false;
+    try (var conn = fx.db.open(); var tx = new WriteTxn(conn)) {
+      CashPointJournal.credit(
+          conn, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE, duplicateKey, accountId, "cash_shop", 10L, 0L, expectedCashAfter, 0L);
+      tx.commit();
+    } catch (BusinessRejectionException expected) {
+      rejected = true;
+    }
+    fx.check(rejected, "duplicate cash credit with same request_key rejected: " + duplicateKey);
   }
 }

@@ -19,6 +19,7 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 public final class CashPointJournal {
   public static final long DEFAULT_REPLAY_WINDOW_MS = 3_000L;
   private static final int MAX_REPLAY_ENTRIES = 1024;
+  private static final int MAX_ACTOR_REPLAY_SLOTS = 16;
   private static final String CREATE_TX = """
       CREATE TABLE IF NOT EXISTS economy_cash_ledger_tx (
         tx_id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp_ms INTEGER NOT NULL,
@@ -251,11 +252,13 @@ public final class CashPointJournal {
   }
 
   public static final class ReplayKeyWindow {
-    private record Entry(String scope, String fingerprint, String requestKey, long expiresAtMs) {}
+    private record SlotKey(String prefix, String actorKey, String scope, String fingerprint) {}
+
+    private record Entry(String requestKey, long expiresAtMs) {}
 
     private final long windowMs;
     private final LongSupplier clockMs;
-    private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<SlotKey, Entry> entries = new ConcurrentHashMap<>();
 
     public ReplayKeyWindow() {
       this(DEFAULT_REPLAY_WINDOW_MS, System::currentTimeMillis);
@@ -268,28 +271,79 @@ public final class CashPointJournal {
 
     public String resolve(String prefix, String actorKey, String scope, String fingerprint) {
       long nowMs = this.clockMs.getAsLong();
-      if (this.entries.size() > MAX_REPLAY_ENTRIES) {
-        this.entries.entrySet().removeIf(entry -> nowMs >= entry.getValue().expiresAtMs());
-      }
+      String safePrefix = prefix == null ? "" : prefix;
+      String safeActorKey = actorKey == null ? "" : actorKey;
       String safeScope = scope == null ? "" : scope;
       String safeFingerprint = fingerprint == null ? "" : fingerprint;
-      String mapKey = prefix + ":" + actorKey;
-      long bucket = Math.floorDiv(nowMs, this.windowMs);
+      SlotKey slotKey = new SlotKey(safePrefix, safeActorKey, safeScope, safeFingerprint);
+      if (!this.entries.containsKey(slotKey)) {
+        if (this.entries.size() >= MAX_ACTOR_REPLAY_SLOTS) {
+          evictActorOverflow(safePrefix, safeActorKey, slotKey, nowMs);
+        }
+        if (this.entries.size() >= MAX_REPLAY_ENTRIES) {
+          evictGlobalOverflow(slotKey, nowMs);
+        }
+      }
       Entry active =
           this.entries.compute(
-              mapKey,
+              slotKey,
               (id, previous) -> {
-                if (previous != null
-                    && nowMs < previous.expiresAtMs()
-                    && previous.scope().equals(safeScope)
-                    && previous.fingerprint().equals(safeFingerprint)) {
+                if (previous != null && nowMs < previous.expiresAtMs()) {
                   return previous;
                 }
                 String key =
-                    prefix + ":" + safeScope + ":" + actorKey + ":" + safeFingerprint + ":" + bucket;
-                return new Entry(safeScope, safeFingerprint, key, nowMs + this.windowMs);
+                    safePrefix + ":" + safeScope + ":" + safeActorKey + ":" + safeFingerprint + ":" + nowMs;
+                return new Entry(key, nowMs + this.windowMs);
               });
       return active.requestKey();
+    }
+
+    private void evictActorOverflow(String prefix, String actorKey, SlotKey incoming, long nowMs) {
+      int activeCount = 0;
+      SlotKey oldestKey = null;
+      Entry oldestEntry = null;
+      for (var item : this.entries.entrySet()) {
+        SlotKey key = item.getKey();
+        if (!key.prefix().equals(prefix) || !key.actorKey().equals(actorKey) || key.equals(incoming)) {
+          continue;
+        }
+        Entry value = item.getValue();
+        if (nowMs >= value.expiresAtMs()) {
+          this.entries.remove(key, value);
+          continue;
+        }
+        activeCount++;
+        if (oldestEntry == null || value.expiresAtMs() < oldestEntry.expiresAtMs()) {
+          oldestKey = key;
+          oldestEntry = value;
+        }
+      }
+      if (activeCount >= MAX_ACTOR_REPLAY_SLOTS && oldestKey != null) {
+        this.entries.remove(oldestKey, oldestEntry);
+      }
+    }
+
+    private void evictGlobalOverflow(SlotKey incoming, long nowMs) {
+      this.entries.entrySet().removeIf(entry -> nowMs >= entry.getValue().expiresAtMs());
+      while (this.entries.size() >= MAX_REPLAY_ENTRIES) {
+        SlotKey oldestKey = null;
+        Entry oldestEntry = null;
+        for (var item : this.entries.entrySet()) {
+          SlotKey key = item.getKey();
+          if (key.equals(incoming)) {
+            continue;
+          }
+          Entry value = item.getValue();
+          if (oldestEntry == null || value.expiresAtMs() < oldestEntry.expiresAtMs()) {
+            oldestKey = key;
+            oldestEntry = value;
+          }
+        }
+        if (oldestKey == null) {
+          break;
+        }
+        this.entries.remove(oldestKey, oldestEntry);
+      }
     }
   }
 
