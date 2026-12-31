@@ -410,6 +410,7 @@
 8429	21706	3	PvpSystem	GiveUpPvp	GiveUpPvp	reply	0x014B0D60	0x00c117a0	EMPTY
 9794	0	3	PvpSystem	RefreshCurrentGuildSiegeState	NONE	stateful_ack	none	none	NONE
 9969	36329	3	PvpSystem	RequestTeamBattleRoundStart	TeamBattleRoundStart	reply	0x014B1100	0x01c1fca0	RedTeamPlayerId|i32|0|0;BlueTeamPlayerId|i32|0|0;RedTeamPosition|vec3f|0|0;BlueTeamPosition|vec3f|0|0;RedTeamDirection|vec3f|0|0;BlueTeamDirection|vec3f|0|0
+12058	34069	3	PvpSystem	GetPvpTournamentFinalPlayerIds	GetPvpTournamentFinalPlayerIds	reply	0x014BBDB0	0x01bcc4b0	PrevFinalPlayerIds|struct_hdr|32084|45978;key|wstring|0|0;value|wstring|0|0
 12788	63562	3	PvpSystem	KickGuildSiegeEntry	KickGuildSiegeEntry	reply	0x014B20C0	0x01c1f230	Result|i32|0|0;OidGuild|i64|0|0;PlayerId|wstring|0|0
 14294	2879	3	PvpSystem	RequestJoinRoom	JoinRoomResult	reply	0x014B4760	0x01c390c0	RoomInfo|struct_hdr|45131|43611;RoomSerial|i32|0|0;RoomNumber|u32|0|0;RoomName|wstring|0|0;IsSecret|bool|0|0;IsPlaying|bool|0|0;RequestEntry|bool|0|0;RedTeamScore|u32|0|0;BlueTeamScore|u32|0|0;BattleType|wstring|0|0;FightEndScore|u32|0|0;RoomMaxPlayerCount|u32|0|0;RoomMaxTeamPlayerCount|u32|0|0;JoinPlayerCount|u32|0|0;TotalPlayerCount|u32|0|0;IsRankGame|bool|0|0;RankLimitLow|u32|0|0;RankLimitHigh|u32|0|0;MapId|wstring|0|0;RealMapId|wstring|0|0;PlayerList|array|62305|14652;WinningStreakInfo|struct_hdr|41184|32054;PlayerId|wstring|0|0;WinCount|u32|0|0;Type|i32|0|0;StaticEntryList|map|7364|52878;TimeAttackSeconds|u32|0|0;RedTeamTournamentWinCount|u32|0|0;BlueTeamTournamentWinCount|u32|0|0;GuildSiegeZoneIndex|u32|0|0;GuildSiegePvpType|i32|0|0;Result|wstring|0|0;IsWatchPlayingRoom|bool|0|0;BlockExpiration|date_time|38047|30425
 14546	39582	3	PvpSystem	RequestRoomList	RoomListResult	reply	0x014B0DA0	0x01c419d0	EMPTY
@@ -420,9 +421,12 @@
 23311	0	3	PvpSystem	RequestAddScore	NONE	stateful_ack	none	none	NONE
 23727	17375	3	PvpSystem	RequestPvpTournamentFinalsInfo	RequestPvpTournamentFinalsInfo	reply	0x014B4B50	0x01c3bd40	PlayerInfos|array|50885|14652;Round|u32|0|0
 24768	45162	3	PvpSystem	RequestPvpTournamentMatchList	RequestPvpTournamentMatchList	reply	0x014B4B00	0x01c3af10	FinalsTournamentInfo|map|57463|52878;IsPrevMatchList|bool|0|0
+25998	38744	3	PvpSystem	GetPvpTournamentWinner	GetPvpTournamentWinner	reply	0x014B1480	0x01c1ee00	WinnerPlayerId|wstring|0|0
+26100	11186	3	PvpSystem	UpdatePvpTournamentCancel	UpdatePvpTournamentCancel	reply	0x014B14C0	none	IsCancel|bool|0|0
 26678	59027	3	PvpSystem	RequestPvpTournamentRankingList	RequestPvpTournamentRankingList	reply	0x014B4C60	0x01c3d270	FinalPlayerList|map|63033|52878;PrevRankList|array|16800|14652;TotalCount|u32|0|0;RankingListType|i32|0|0
 26775	6154	3	PvpSystem	RequestPvpRankList	PvpRankListResult	reply	0x014C6ED0	0x01c1db80	Result|i32|0|0;TopRankList|array|21731|14652;MyRankList|array|15353|14652;ListCount|u32|0|0;PvpRecordInfos|map|53545|52878;PvpGradeInfo|struct_hdr|22172|21432;PvpGradeNumber|u32|0|0;BattlePoint|u32|0|0;BattlePointOnline|u32|0|0;PvpRankUpdataTime|date_time|18285|30425
 27587	11257	3	PvpSystem	StartPvp	StartPvp	reply	0x014B2470	0x0091e990	StageHash|i32|0|0;TimeStamp|i32|0|0;SpecialStageType|i32|0|0;Result|i32|0|0;BlockExpiration|date_time|38047|30425
+28089	0	3	PvpSystem	RequestSetPvpAwaiting	NONE	stateful_ack	none	none	NONE
 28515	14109	3	PvpSystem	CancelApplyPvpTournament	CancelApplyPvpTournament	reply	0x014B1BF0	0x01c1e630	Result|i32|0|0
 29689	11438	3	PvpSystem	RequestRevive	ReviveResult	reply	0x014B1910	0x01c36410	Result|i32|0|0;RevivePlayerId|wstring|0|0;RevivePositionIndex|u32|0|0
 31865	0	3	PvpSystem	RequestReady	NONE	stateful_ack	none	none	NONE

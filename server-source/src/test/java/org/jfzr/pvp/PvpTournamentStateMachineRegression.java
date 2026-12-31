@@ -11,6 +11,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -25,8 +26,10 @@ public final class PvpTournamentStateMachineRegression {
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("pvp-tourn-test-");
     Path dbPath = dir.resolve("tourn.db");
+    Path drawDbPath = dir.resolve("tourn_draw.db");
     Path legacyDbPath = dir.resolve("tourn_legacy.db");
     try {
+      testSupportedOpcodesWireSchemaAlignment();
       try (Database db = new Database(dbPath.toString())) {
         P12WaveStateDao dao = new P12WaveStateDao(db);
         testEmptyDbReadOnlyQueries(dao);
@@ -34,15 +37,20 @@ public final class PvpTournamentStateMachineRegression {
         testUnregisteredAndWindowRejections(dao);
         testFullTournamentLifecycle(dao);
       }
+      try (Database drawDb = new Database(drawDbPath.toString())) {
+        seedWalletCharacters(drawDb);
+        testFinalsDrawRematch(new P12WaveStateDao(drawDb));
+      }
       try (Database legacyDb = new Database(legacyDbPath.toString())) {
         testLegacyTableCompatibility(legacyDb);
       }
     } finally {
       Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(drawDbPath);
       Files.deleteIfExists(legacyDbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: PvpTournamentStateMachineRegression (all 5 suites passed)");
+    System.out.println("PASS: PvpTournamentStateMachineRegression (all 7 suites passed)");
   }
 
   private static void seedWalletCharacters(Database db) throws Exception {
@@ -106,7 +114,8 @@ public final class PvpTournamentStateMachineRegression {
     Map<String, Object> finalsRej = send(dao, 1099, "Ghost", PvpMatchService.OP_JOIN_FINALS_ROOM);
     check(Integer.valueOf(1).equals(finalsRej.get("Result")), "unregistered finals join rejected");
     check(Integer.valueOf(0).equals(finalsRej.get("RoomSerial")), "rejected finals join has room 0");
-    verifyReplyEncodes(PvpMatchService.OP_JOIN_FINALS_ROOM, finalsRej);
+    Map<String, Object> decodedRej = verifyFinalsRoomReplyDecodes(finalsRej);
+    check(((List<?>) decodedRej.get("PlayerList")).isEmpty(), "rejected finals decoded PlayerList empty");
     check(Integer.valueOf(1).equals(send(dao, 1099, "Ghost", PvpMatchService.OP_CANCEL_APPLY_TOURN).get("Result")),
         "unregistered cancel apply rejected");
     check(Integer.valueOf(1).equals(send(dao, 1099, "Ghost", PvpMatchService.OP_CANCEL_PRELIM).get("Result")),
@@ -187,7 +196,13 @@ public final class PvpTournamentStateMachineRegression {
     check(finalsRoom > 0, "finals room serial > 0");
     check(String.valueOf(alphaJoin.get("RoomName")).startsWith("TournamentFinals-R1-"), "finals room name");
     check(arraySize(alphaJoin.get("PlayerList")) == 1, "finals room has 1 member");
-    verifyReplyEncodes(PvpMatchService.OP_JOIN_FINALS_ROOM, alphaJoin);
+    Map<String, Object> decodedAlpha = verifyFinalsRoomReplyDecodes(alphaJoin);
+    @SuppressWarnings("unchecked")
+    List<Map<String, Object>> alphaPlayers = (List<Map<String, Object>>) decodedAlpha.get("PlayerList");
+    check(alphaPlayers.size() == 1 && "Alpha".equals(alphaPlayers.get(0).get("PlayerName"))
+            && Long.valueOf(1001L).equals(alphaPlayers.get(0).get("CharacterId"))
+            && Boolean.TRUE.equals(alphaPlayers.get(0).get("IsHost")),
+        "Alpha finals PlayerList Type16 round-trip");
 
     Map<String, Object> gammaJoin = send(dao, 1003, "Gamma", PvpMatchService.OP_JOIN_FINALS_ROOM);
     check(Integer.valueOf(0).equals(gammaJoin.get("Result")), "Gamma joins finals room");
@@ -195,7 +210,12 @@ public final class PvpTournamentStateMachineRegression {
     check(Integer.valueOf(finalsRoom).equals(gammaJoin.get("RoomSerial")), "same finals room serial");
     check(Boolean.TRUE.equals(gammaJoin.get("IsPlaying")), "finals room transitions to PLAYING");
     check(arraySize(gammaJoin.get("PlayerList")) == 2, "finals room has 2 members");
-    verifyReplyEncodes(PvpMatchService.OP_JOIN_FINALS_ROOM, gammaJoin);
+    Map<String, Object> decodedGamma = verifyFinalsRoomReplyDecodes(gammaJoin);
+    @SuppressWarnings("unchecked")
+    List<Map<String, Object>> gammaPlayers = (List<Map<String, Object>>) decodedGamma.get("PlayerList");
+    check(gammaPlayers.size() == 2 && "Alpha".equals(gammaPlayers.get(0).get("PlayerName"))
+            && "Gamma".equals(gammaPlayers.get(1).get("PlayerName")),
+        "Gamma finals PlayerList Type16 round-trip with 2 members");
 
     // 4. 结算决赛并加冕冠军
     PvpMatchService.settleMatch(dao, finalsRoom, 1001, 1003, false);
@@ -281,11 +301,81 @@ public final class PvpTournamentStateMachineRegression {
 
     Map<String, Object> finalIds = send(dao, 1001, "Alpha", PvpMatchService.OP_TOURN_FINAL_IDS);
     check("Alpha".equals(finalIds.get("key")) && "Gamma".equals(finalIds.get("value")), "finalist ids");
+    verifyReplyEncodes(PvpMatchService.OP_TOURN_FINAL_IDS, finalIds);
     verifyS2cEncodes(34069, finalIds);
 
     Map<String, Object> winner = send(dao, 1001, "Alpha", PvpMatchService.OP_TOURN_WINNER);
     check("Alpha".equals(winner.get("WinnerPlayerId")), "winner is Alpha");
+    verifyReplyEncodes(PvpMatchService.OP_TOURN_WINNER, winner);
     verifyS2cEncodes(38744, winner);
+  }
+
+  private static void testFinalsDrawRematch(P12WaveStateDao dao) throws Exception {
+    long now = System.currentTimeMillis();
+    PvpMatchService.configureTournamentSchedule(dao, 1, "REGISTRATION", now - 60_000L, now + 300_000L, 2);
+    for (int[] p : new int[][] {{1001, 0}, {1002, 1}, {1003, 2}, {1004, 3}}) {
+      String name = switch (p[0]) {
+        case 1001 -> "Alpha";
+        case 1002 -> "Beta";
+        case 1003 -> "Gamma";
+        default -> "Delta";
+      };
+      check(Integer.valueOf(0).equals(send(dao, p[0], name, PvpMatchService.OP_APPLY_TOURN).get("Result")),
+          name + " draw-suite apply");
+    }
+    playPrelimPair(dao, 1001, "Alpha", 1002, "Beta");
+    playPrelimPair(dao, 1001, "Alpha", 1002, "Beta");
+    playPrelimPair(dao, 1003, "Gamma", 1004, "Delta");
+    playPrelimPair(dao, 1003, "Gamma", 1004, "Delta");
+
+    Map<String, Object> firstAlpha = send(dao, 1001, "Alpha", PvpMatchService.OP_JOIN_FINALS_ROOM);
+    check(Integer.valueOf(0).equals(firstAlpha.get("Result")), "draw-suite Alpha enters finals room 1");
+    int firstRoom = ((Number) firstAlpha.get("RoomSerial")).intValue();
+    check(firstRoom > 0, "draw-suite first room serial > 0");
+    verifyFinalsRoomReplyDecodes(firstAlpha);
+
+    Map<String, Object> firstGamma = send(dao, 1003, "Gamma", PvpMatchService.OP_JOIN_FINALS_ROOM);
+    check(Integer.valueOf(0).equals(firstGamma.get("Result")), "draw-suite Gamma joins finals room 1");
+    check(Integer.valueOf(firstRoom).equals(firstGamma.get("RoomSerial")), "draw-suite same first room");
+    verifyFinalsRoomReplyDecodes(firstGamma);
+
+    // 决赛平局结算：必须解绑旧房间并将对阵重置为 PENDING
+    PvpMatchService.settleMatch(dao, firstRoom, 1001, 1003, true);
+    check("PENDING".equals(matchState(dao)), "finals draw resets match state to PENDING");
+    check(matchRoomSerial(dao) == 0, "finals draw unbinds match room_serial to 0");
+    check("QUALIFIED_FINALS".equals(entryState(dao, 1001)), "Alpha stays QUALIFIED_FINALS after draw");
+    check("QUALIFIED_FINALS".equals(entryState(dao, 1003)), "Gamma stays QUALIFIED_FINALS after draw");
+    check(entryRoomSerial(dao, 1001) == 0 && entryRoomSerial(dao, 1003) == 0,
+        "finalists entry room_serial cleared after draw");
+
+    // 双方重新进决赛房创建新房间重赛并决出冠军
+    Map<String, Object> rematchAlpha = send(dao, 1001, "Alpha", PvpMatchService.OP_JOIN_FINALS_ROOM);
+    check(Integer.valueOf(0).equals(rematchAlpha.get("Result")), "rematch Alpha creates new finals room");
+    check(Boolean.TRUE.equals(rematchAlpha.get("IsCreate")), "rematch creates fresh finals room");
+    int secondRoom = ((Number) rematchAlpha.get("RoomSerial")).intValue();
+    check(secondRoom > 0 && secondRoom != firstRoom, "rematch allocates distinct room serial");
+    verifyFinalsRoomReplyDecodes(rematchAlpha);
+
+    Map<String, Object> rematchGamma = send(dao, 1003, "Gamma", PvpMatchService.OP_JOIN_FINALS_ROOM);
+    check(Integer.valueOf(0).equals(rematchGamma.get("Result")), "rematch Gamma joins new finals room");
+    check(Boolean.FALSE.equals(rematchGamma.get("IsCreate")), "rematch Gamma joins existing room");
+    check(Integer.valueOf(secondRoom).equals(rematchGamma.get("RoomSerial")), "rematch same second room");
+    check(Boolean.TRUE.equals(rematchGamma.get("IsPlaying")), "rematch room transitions to PLAYING");
+    verifyFinalsRoomReplyDecodes(rematchGamma);
+
+    PvpMatchService.settleMatch(dao, secondRoom, 1003, 1001, false);
+    check("SETTLED".equals(matchState(dao)), "rematch decisive win settles tournament match");
+    check("WINNER".equals(entryState(dao, 1003)), "Gamma crowned WINNER on rematch");
+    check("ELIMINATED".equals(entryState(dao, 1001)), "Alpha marked ELIMINATED on rematch");
+  }
+
+  private static void testSupportedOpcodesWireSchemaAlignment() {
+    for (int opcode : PvpMatchService.SUPPORTED_OPCODES) {
+      var route = P12BinaryWireCodec.route(opcode);
+      check(route != null, "SUPPORTED_OPCODES missing in p12_wire_schemas.tsv: 0x" + Integer.toHexString(opcode));
+      check("PvpSystem".equals(route.systemName()),
+          "SUPPORTED_OPCODES wrong system for 0x" + Integer.toHexString(opcode) + ": " + route.systemName());
+    }
   }
 
   private static void playPrelimPair(
@@ -342,6 +432,16 @@ public final class PvpTournamentStateMachineRegression {
     check(pkt != null && pkt.bodyLength() > 0, "encoded reply non-empty for op " + c2sOp);
   }
 
+  private static Map<String, Object> verifyFinalsRoomReplyDecodes(Map<String, Object> overrides) {
+    var route = P12BinaryWireCodec.route(PvpMatchService.OP_JOIN_FINALS_ROOM);
+    check(route != null && route.emitsReply(), "route exists for OP_JOIN_FINALS_ROOM");
+    Packet pkt = P12BinaryWireCodec.encodeReply(route, overrides);
+    check(pkt != null && pkt.bodyLength() > 0, "encoded OP_JOIN_FINALS_ROOM reply non-empty");
+    Map<String, Object> decoded = PvpMatchService.decodeRoomReply(route, pkt.body());
+    check(decoded != null, "decodeRoomReply succeeded for OP_JOIN_FINALS_ROOM");
+    return decoded;
+  }
+
   private static void verifyS2cEncodes(int s2cOp, Map<String, Object> overrides) {
     Packet pkt = P12BinaryWireCodec.encodeS2c(s2cOp, overrides);
     check(pkt != null && pkt.bodyLength() > 0, "encoded s2c non-empty for op " + s2cOp);
@@ -383,8 +483,37 @@ public final class PvpTournamentStateMachineRegression {
             "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?")) {
       ps.setInt(1, roomSerial);
       try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static int entryRoomSerial(P12WaveStateDao dao, int characterId) throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT room_serial FROM pvp_tournament_entry WHERE season_id=1 AND character_id=?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : -1;
       }
+    }
+  }
+
+  private static String matchState(P12WaveStateDao dao) throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT state FROM pvp_tournament_match WHERE season_id=1 ORDER BY match_id DESC LIMIT 1");
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getString(1) : "";
+    }
+  }
+
+  private static int matchRoomSerial(P12WaveStateDao dao) throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT room_serial FROM pvp_tournament_match WHERE season_id=1 ORDER BY match_id DESC LIMIT 1");
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getInt(1) : -1;
     }
   }
 
