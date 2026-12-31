@@ -317,6 +317,7 @@ public final class AdminControlPlaneRegression {
           verifyReadOnlyBansActiveFilter(sessions);
           verifyBackupsRotationResilience(sessions);
           verifyReadOnlyDenialThrottleIsolationAndSuppressed(db, sessions);
+          verifyUnconfiguredRoleThrottleBucketIsolation(db, sessions);
 
         }
         try (var currentConnection = db.open()) {
@@ -1894,6 +1895,52 @@ public final class AdminControlPlaneRegression {
             emptyBody.contains("\"rows\":[]"),
             "backups endpoint returns 200 with empty rows when .guard directory is removed");
       }
+    } finally {
+      base = savedBase;
+    }
+  }
+
+  private static void verifyUnconfiguredRoleThrottleBucketIsolation(
+      Database db, SessionManager sessions) throws Exception {
+    var adminOnlySecrets = new HashMap<String, char[]>();
+    adminOnlySecrets.put("admin", TEST_PASSWORD.toCharArray());
+    URI savedBase = base;
+    try (var plane = new AdminControlPlane(db, sessions, 0, adminOnlySecrets)) {
+      base = URI.create("http://127.0.0.1:" + plane.port());
+      String wrongPassword = "WrongPassword12345678";
+
+      // 触发 <unknown> 退避桶，并验证随机用户名与大小写变体共用 <unknown> 桶
+      post("/api/login", null, "user=bogus_probe_user_1&password=" + wrongPassword, 401);
+      post("/api/login", null, "user=bogus_probe_user_2&password=" + wrongPassword, 429);
+      post("/api/login", null, "user=Operator&password=" + wrongPassword, 429);
+
+      // 紧接着请求未配置密码的 operator/viewer 与已配置的 admin，均应返回 401 而非 429
+      post("/api/login", null, "user=operator&password=" + wrongPassword, 401);
+      post("/api/login", null, "user=operator&password=" + wrongPassword, 429);
+      post("/api/login", null, "user=viewer&password=" + wrongPassword, 401);
+      post("/api/login", null, "user=viewer&password=" + wrongPassword, 429);
+      post("/api/login", null, "user=admin&password=" + wrongPassword, 401);
+      post("/api/login", null, "user=admin&password=" + wrongPassword, 429);
+
+      // 验证 AdminAuth.throttleKey 对 null 用户名安全回退到 <unknown> 桶
+      Field authField = AdminControlPlane.class.getDeclaredField("auth");
+      authField.setAccessible(true);
+      Object auth = authField.get(plane);
+      Method throttleKeyMethod =
+          auth.getClass().getDeclaredMethod("throttleKey", String.class, String.class);
+      throttleKeyMethod.setAccessible(true);
+      check(
+          "127.0.0.1\0<unknown>".equals(throttleKeyMethod.invoke(auth, "127.0.0.1", null)),
+          "null user falls back to <unknown> bucket without NPE");
+      check(
+          "127.0.0.1\0operator".equals(throttleKeyMethod.invoke(auth, "127.0.0.1", "operator")),
+          "unconfigured operator uses dedicated throttle bucket");
+      check(
+          "127.0.0.1\0viewer".equals(throttleKeyMethod.invoke(auth, "127.0.0.1", "viewer")),
+          "unconfigured viewer uses dedicated throttle bucket");
+      check(
+          "127.0.0.1\0<unknown>".equals(throttleKeyMethod.invoke(auth, "127.0.0.1", " admin ")),
+          "untrimmed user falls back to <unknown> bucket");
     } finally {
       base = savedBase;
     }

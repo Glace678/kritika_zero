@@ -42,6 +42,7 @@ final class AdminAuth {
   private static final int MAX_ATTEMPTS = 4096;
   private static final int MAX_LOGIN_PER_IP = 1;
   private static final String UNKNOWN_USER_BUCKET = "<unknown>";
+  private static final Set<String> KNOWN_USERS = Set.of("admin", "operator", "viewer");
   private final byte[] signing = bytes(32);
   private final Map<String, Login> active = new ConcurrentHashMap<>();
   private final Map<String, Long> issuedOrder = new ConcurrentHashMap<>();
@@ -134,7 +135,7 @@ final class AdminAuth {
 
   private String throttleKey(String address, String user) {
     String normalizedUser =
-        (user != null && credentials.containsKey(user)) ? user : UNKNOWN_USER_BUCKET;
+        (user != null && KNOWN_USERS.contains(user)) ? user : UNKNOWN_USER_BUCKET;
     return address + "\0" + normalizedUser;
   }
 
@@ -233,16 +234,6 @@ final class AdminAuth {
       }
       loginSlots.release();
       releaseIpLoginSlot(address);
-    }
-  }
-
-  private void recordFailedAttempt(String attemptKey) {
-    synchronized (attempts) {
-      if (!attempts.containsKey(attemptKey) && attempts.size() >= 1024) {
-        attempts.remove(attempts.keySet().iterator().next());
-      }
-      int n = Math.min(7, attempts.getOrDefault(attemptKey, new Throttle(0, 0)).n + 1);
-      attempts.put(attemptKey, new Throttle(n, System.nanoTime() + 250_000_000L * (1L << n)));
     }
   }
 
