@@ -329,6 +329,141 @@ public final class L046PreAuthSlowlorisTest {
     System.out.println("L046_case4_authenticated_cancels_deadline_and_full_buffer=PASS");
   }
 
+  // 场景 5：GATEWAY 异步认证（deliverFrame 返回后在 EventLoop 写入 account）后发心跳或静默均不误断，未认证对照仍准时强断。
+  private static void testGatewayAsyncAuthHeartbeatAndSilentSurvivePreAuthDeadline() {
+    testGatewayAsyncAuthWithHeartbeat();
+    testGatewayAsyncAuthSilentPastDeadline();
+    testGatewayUnauthenticatedHeartbeatAndSilentClosed();
+    System.out.println("L046_case5_gateway_async_auth_heartbeat_and_silent=PASS");
+  }
+
+  private static void testGatewayAsyncAuthWithHeartbeat() {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var probe = new ProbeStageHandler(Stage.GATEWAY, false);
+    var now = new AtomicLong();
+    var conn = new ConnectionHandler(sessions, codec, null, Stage.GATEWAY, probe, now::get);
+    long beforeTimeouts = ReadIdleHandler.preAuthTimeoutCount();
+    var pipe = openFrozen(45, 10, now, conn);
+    try {
+      advance(pipe, now, 1);
+      byte[] loginFrame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, OP_LOGIN_SIM, new byte[16]);
+      pipe.writeInbound(Unpooled.wrappedBuffer(loginFrame));
+      require(probe.packets.get() == 1 && probe.connectedSession != null, "async login frame failed");
+
+      // deliverFrame 返回后在 EventLoop 异步写入账号，模拟 GatewayHandler.completeAuthenticatedLogOn。
+      advance(pipe, now, 1);
+      pipe.eventLoop().execute(() -> probe.connectedSession.account("alice"));
+      pipe.runPendingTasks();
+
+      // 发送合法心跳，应同步取消预认证截止器并刷新 45s 读空闲。
+      advance(pipe, now, 3);
+      byte[] hb = FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, FrameCodec.OP_HEARTBEAT, new byte[0]);
+      ByteBuf hbBuf = Unpooled.wrappedBuffer(hb);
+      pipe.writeInbound(hbBuf);
+      require(hbBuf.refCnt() == 0 && pipe.isActive(), "GATEWAY async-auth heartbeat failed");
+
+      // 推进至 11s（超过 10s 预认证截止期），连接存活且预认证超时计数不增长。
+      advance(pipe, now, 6);
+      require(pipe.isActive() && sessions.size() == 1, "GATEWAY async-auth heartbeat closed past 10s");
+      require(
+          ReadIdleHandler.preAuthTimeoutCount() == beforeTimeouts,
+          "GATEWAY async-auth heartbeat incremented preAuthTimeoutCount");
+
+      // 后续 45s 读空闲（自第 5s 心跳起算）正常生效：+38s（共 44s 静默）存活，+1s（45s）断开。
+      advance(pipe, now, 38);
+      require(pipe.isActive() && sessions.size() == 1, "GATEWAY async-auth closed before 45s idle");
+      advance(pipe, now, 1);
+      require(!pipe.isActive() && sessions.size() == 0, "GATEWAY async-auth did not close at 45s idle");
+      require(
+          ReadIdleHandler.preAuthTimeoutCount() == beforeTimeouts,
+          "GATEWAY async-auth idle close incremented preAuthTimeoutCount");
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+  }
+
+  private static void testGatewayAsyncAuthSilentPastDeadline() {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var probe = new ProbeStageHandler(Stage.GATEWAY, false);
+    var now = new AtomicLong();
+    var conn = new ConnectionHandler(sessions, codec, null, Stage.GATEWAY, probe, now::get);
+    long beforeTimeouts = ReadIdleHandler.preAuthTimeoutCount();
+    var pipe = openFrozen(45, 10, now, conn);
+    try {
+      require(probe.connectedSession != null, "GATEWAY session not captured on connect");
+      pipe.eventLoop().execute(() -> probe.connectedSession.account("bob"));
+      pipe.runPendingTasks();
+
+      // 10s 内零入站帧（无业务帧也无心跳），推进至 11s 仍应保持活跃且计数增量为 0。
+      advance(pipe, now, 11);
+      require(pipe.isActive() && sessions.size() == 1, "GATEWAY async-auth silent closed at 10s deadline");
+      require(
+          ReadIdleHandler.preAuthTimeoutCount() == beforeTimeouts,
+          "GATEWAY async-auth silent incremented preAuthTimeoutCount");
+
+      // 继续静默至 45s（44s 存活、45s 由正常读空闲断开）。
+      advance(pipe, now, 33);
+      require(pipe.isActive() && sessions.size() == 1, "GATEWAY async-auth silent closed before 45s idle");
+      advance(pipe, now, 1);
+      require(!pipe.isActive() && sessions.size() == 0, "GATEWAY async-auth silent did not close at 45s idle");
+      require(
+          ReadIdleHandler.preAuthTimeoutCount() == beforeTimeouts,
+          "GATEWAY async-auth silent idle close incremented preAuthTimeoutCount");
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+  }
+
+  private static void testGatewayUnauthenticatedHeartbeatAndSilentClosed() {
+    byte[] hb = FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, FrameCodec.OP_HEARTBEAT, new byte[0]);
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+
+    // 阴性对照 1：未认证 GATEWAY 发送心跳仍在 10s 截止期准时强断。
+    var sessionsHb = new SessionManager();
+    var probeHb = new ProbeStageHandler(Stage.GATEWAY, false);
+    var nowHb = new AtomicLong();
+    var connHb = new ConnectionHandler(sessionsHb, codec, null, Stage.GATEWAY, probeHb, nowHb::get);
+    long beforeHb = ReadIdleHandler.preAuthTimeoutCount();
+    var pipeHb = openFrozen(45, 10, nowHb, connHb);
+    try {
+      for (int i = 0; i < 2; i++) {
+        advance(pipeHb, nowHb, 3);
+        ByteBuf buf = Unpooled.wrappedBuffer(hb);
+        pipeHb.writeInbound(buf);
+        require(buf.refCnt() == 0 && pipeHb.isActive(), "unauth GATEWAY closed before 10s on hb");
+      }
+      advance(pipeHb, nowHb, 4);
+      require(!pipeHb.isActive() && sessionsHb.size() == 0, "unauth GATEWAY hb survived 10s deadline");
+      require(
+          ReadIdleHandler.preAuthTimeoutCount() == beforeHb + 1,
+          "unauth GATEWAY hb did not increment preAuthTimeoutCount");
+    } finally {
+      pipeHb.finishAndReleaseAll();
+    }
+
+    // 阴性对照 2：未认证 GATEWAY 静默在 10s 截止期准时强断。
+    var sessionsSilent = new SessionManager();
+    var probeSilent = new ProbeStageHandler(Stage.GATEWAY, false);
+    var nowSilent = new AtomicLong();
+    var connSilent =
+        new ConnectionHandler(sessionsSilent, codec, null, Stage.GATEWAY, probeSilent, nowSilent::get);
+    long beforeSilent = ReadIdleHandler.preAuthTimeoutCount();
+    var pipeSilent = openFrozen(45, 10, nowSilent, connSilent);
+    try {
+      advance(pipeSilent, nowSilent, 9);
+      require(pipeSilent.isActive(), "unauth GATEWAY silent closed before 10s");
+      advance(pipeSilent, nowSilent, 1);
+      require(!pipeSilent.isActive() && sessionsSilent.size() == 0, "unauth GATEWAY silent survived 10s");
+      require(
+          ReadIdleHandler.preAuthTimeoutCount() == beforeSilent + 1,
+          "unauth GATEWAY silent did not increment preAuthTimeoutCount");
+    } finally {
+      pipeSilent.finishAndReleaseAll();
+    }
+  }
+
   private static void restoreProperty(String key, String previous) {
     if (previous == null) {
       System.clearProperty(key);
@@ -341,6 +476,7 @@ public final class L046PreAuthSlowlorisTest {
     private final Stage stage;
     private final boolean authOnLoginPacket;
     private final AtomicInteger packets = new AtomicInteger();
+    private Session connectedSession;
 
     private ProbeStageHandler(Stage stage, boolean authOnLoginPacket) {
       this.stage = stage;
@@ -353,7 +489,9 @@ public final class L046PreAuthSlowlorisTest {
     }
 
     @Override
-    public void onConnect(Session session) {}
+    public void onConnect(Session session) {
+      this.connectedSession = session;
+    }
 
     @Override
     public void onPacket(Session session, Packet packet) {
@@ -372,6 +510,7 @@ public final class L046PreAuthSlowlorisTest {
     testPreAuthSlowDripDeadlineAndAccCap();
     testReaderIdleSafeFallbackAndForcedInstall();
     testAuthenticatedCancelsDeadlineAndRestoresFullBuffer();
+    testGatewayAsyncAuthHeartbeatAndSilentSurvivePreAuthDeadline();
     System.out.println("L046PreAuthSlowlorisTest ALL PASS");
   }
 }
