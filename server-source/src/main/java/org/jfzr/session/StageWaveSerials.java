@@ -35,14 +35,18 @@ public final class StageWaveSerials {
 
   public void emitted(int serial) {
     requireOwner.run();
-    if (spawned.add(serial)) {
-      publishedCount = spawned.size();
+    synchronized (spawned) {
+      if (spawned.add(serial)) {
+        publishedCount = spawned.size();
+      }
     }
   }
 
   public boolean contains(int serial) {
     requireOwner.run();
-    return spawned.contains(serial);
+    synchronized (spawned) {
+      return spawned.contains(serial);
+    }
   }
 
   public int publishedCount() {
@@ -51,7 +55,16 @@ public final class StageWaveSerials {
 
   public void clearSector() {
     requireOwner.run();
-    spawned.clear();
-    publishedCount = 0;
+    synchronized (spawned) {
+      spawned.clear();
+      publishedCount = 0;
+    }
+  }
+
+  void retire() {
+    synchronized (spawned) {
+      spawned.clear();
+      publishedCount = 0;
+    }
   }
 }
