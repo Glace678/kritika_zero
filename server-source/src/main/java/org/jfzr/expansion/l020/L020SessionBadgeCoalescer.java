@@ -18,6 +18,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 import org.jfzr.expansion.l020.L020FramePrivacyGuard.OutgoingFrame;
 import org.jfzr.expansion.l020.L020FramePrivacyGuard.SessionAudience;
+import org.jfzr.expansion.l020.L020TitleCollectionCodec.ItemCollectionEntry;
+import org.jfzr.expansion.l020.L020TitleCollectionCodec.TitleEntry;
 import org.jfzr.protocol.Packet;
 
 /**
@@ -29,7 +31,11 @@ public final class L020SessionBadgeCoalescer {
   private record CriticalEvent(long eventSeq, Packet packet) {}
 
   private record ActiveTitlesSnapshot(
-      String accountId, String playerId, String groupId, Map<String, String> titles) {}
+      String accountId, String playerId, String groupId, Map<String, TitleEntry> titles) {
+    private ActiveTitlesSnapshot {
+      titles = L020TitleCollectionCodec.copyTitleMap(titles);
+    }
+  }
 
   private static final class SessionBuffer {
     private SessionAudience audience;
@@ -38,7 +44,8 @@ public final class L020SessionBadgeCoalescer {
     private final LinkedHashMap<String, ActiveTitlesSnapshot> dirtyTitleGroups =
         new LinkedHashMap<>();
     private boolean itemCollectionDirty;
-    private final LinkedHashMap<String, Long> itemCollectionEntries = new LinkedHashMap<>();
+    private final LinkedHashMap<String, ItemCollectionEntry> itemCollectionEntries =
+        new LinkedHashMap<>();
     private boolean appearanceCollectionDirty;
     private final LinkedHashSet<String> transformCollection = new LinkedHashSet<>();
     private final LinkedHashSet<String> vehicleCollection = new LinkedHashSet<>();
@@ -156,41 +163,51 @@ public final class L020SessionBadgeCoalescer {
       String accountId,
       String playerId,
       String groupId,
-      Map<String, String> titles) {
+      Map<String, TitleEntry> titles) {
     SessionBuffer buffer = buffers.get(sessionId);
     if (buffer == null) {
       return false;
     }
     String safeGroup = groupId == null ? "" : groupId;
+    Map<String, TitleEntry> safeTitles = L020TitleCollectionCodec.copyTitleMap(titles);
     long now = clockMillis.getAsLong();
     synchronized (buffer) {
       if (!buffer.matchesAudience(accountOid, characterOid)) {
         return false;
       }
       buffer.dirtyTitleGroups.put(
-          safeGroup, new ActiveTitlesSnapshot(accountId, playerId, safeGroup, titles));
+          safeGroup, new ActiveTitlesSnapshot(accountId, playerId, safeGroup, safeTitles));
       buffer.touchWindow(now, windowMillis);
       return true;
     }
   }
 
   public boolean markItemCollectionDirty(
+      String sessionId, long accountOid, int characterOid, ItemCollectionEntry entry) {
+    if (entry == null) {
+      throw new IllegalArgumentException("ItemCollectionEntry must not be null");
+    }
+    return markItemCollectionDirty(sessionId, accountOid, characterOid, List.of(entry));
+  }
+
+  public boolean markItemCollectionDirty(
       String sessionId,
       long accountOid,
       int characterOid,
-      Map<String, Long> deltaEntries) {
+      Collection<ItemCollectionEntry> deltaEntries) {
     SessionBuffer buffer = buffers.get(sessionId);
     if (buffer == null) {
       return false;
     }
+    List<ItemCollectionEntry> safeDelta = copyDeltaEntries(deltaEntries);
     long now = clockMillis.getAsLong();
     synchronized (buffer) {
       if (!buffer.matchesAudience(accountOid, characterOid)) {
         return false;
       }
       buffer.itemCollectionDirty = true;
-      if (deltaEntries != null) {
-        buffer.itemCollectionEntries.putAll(deltaEntries);
+      for (ItemCollectionEntry entry : safeDelta) {
+        buffer.itemCollectionEntries.put(entry.storageKey(), entry);
       }
       buffer.touchWindow(now, windowMillis);
       return true;
@@ -299,9 +316,12 @@ public final class L020SessionBadgeCoalescer {
       out.add(toFrame(target, eventSeqGenerator.incrementAndGet(), packet));
     }
     if (buffer.itemCollectionDirty) {
-      Packet packet =
-          L020TitleCollectionCodec.encodeSyncItemCollectionInfo(buffer.itemCollectionEntries);
-      out.add(toFrame(target, eventSeqGenerator.incrementAndGet(), packet));
+      List<Packet> chunks =
+          L020TitleCollectionCodec.encodeSyncItemCollectionInfoChunked(
+              List.copyOf(buffer.itemCollectionEntries.values()));
+      for (Packet chunk : chunks) {
+        out.add(toFrame(target, eventSeqGenerator.incrementAndGet(), chunk));
+      }
     }
     if (buffer.appearanceCollectionDirty) {
       Packet packet =
@@ -317,6 +337,21 @@ public final class L020SessionBadgeCoalescer {
       out.add(toFrame(target, eventSeqGenerator.incrementAndGet(), packet));
     }
     buffer.clearPending();
+  }
+
+  private static List<ItemCollectionEntry> copyDeltaEntries(
+      Collection<ItemCollectionEntry> deltaEntries) {
+    if (deltaEntries == null || deltaEntries.isEmpty()) {
+      return List.of();
+    }
+    List<ItemCollectionEntry> copy = new ArrayList<>(deltaEntries.size());
+    for (ItemCollectionEntry entry : deltaEntries) {
+      if (entry == null) {
+        throw new IllegalArgumentException("ItemCollectionEntry must not be null");
+      }
+      copy.add(entry);
+    }
+    return List.copyOf(copy);
   }
 
   private static OutgoingFrame toFrame(SessionAudience target, long seq, Packet packet) {

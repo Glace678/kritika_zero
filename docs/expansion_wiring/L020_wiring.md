@@ -18,17 +18,17 @@ scheduler.scheduleAtFixedRate(l020Badges::flushDue, 150L, 150L, java.util.concur
 | `RoleSelection.selectCharacter` | 角色选中并绑定会话后 | `l020Badges.onCharacterSwitch(session.id(), session.accountId(), session.characterId())` | 自动清空旧角色残留脏位并递增绑定纪元，防止跨角色错投 |
 | `SessionGatewayRouter.detachCharacterRuntime` | 会话断线或解绑角色时 | `l020Badges.onSessionUnbind(session.id())` | 立即移除会话绑定与待发缓冲，保证 0 帧残留误投 |
 | 称号分组达成回调（只读） | 称号子分组完成 / 阶段奖励推进 | `l020Badges.publishCompleteTitleSubGroup(...)` / `l020Badges.publishChangeTitleSubGroupStepReward(...)` | 写入关键解锁有序队列（`0x297C`、`0xE4FA`），严禁去重或乱序 |
-| 称号列表刷新钩子（只读） | 角色活跃称号状态变更 | `l020Badges.markActiveTitlesDirty(...)` | 按 `groupId` 在 150ms 窗口内合并最新 `0xEC12` 快照 |
-| 道具/外观/召唤图鉴点亮钩子（只读） | 礼包批量点亮或图鉴计数更新 | `l020Badges.markItemCollectionDirty(...)` / `l020Badges.markAppearanceCollectionDirty(...)` / `l020Badges.markSummonNpcCountDirty(...)` | 150ms 短窗口内同域合帧（`0x9FB5`、`0xE093`、`0xA9EC`），压缩批量推帧冲击 |
+| 称号列表刷新钩子（只读） | 角色活跃称号状态变更 | `l020Badges.markActiveTitlesDirty(sessionId, accountOid, characterOid, accountId, playerId, groupId, Map<String, TitleEntry>)` | 按 `groupId` 在 150ms 窗口内防御性拷贝并合并最新 `0xEC12`（`Apple::Title`）快照 |
+| 道具/外观/召唤图鉴点亮钩子（只读） | 礼包批量点亮或图鉴计数更新 | `l020Badges.markItemCollectionDirty(..., ItemCollectionEntry / Collection<ItemCollectionEntry>)` / `l020Badges.markAppearanceCollectionDirty(...)` / `l020Badges.markSummonNpcCountDirty(...)` | 150ms 短窗口内同域合帧（`0x9FB5` 按 `Apple::ItemCollectionInfo` 对齐 L013 且超 32768 字节自动分片、`0xE093`、`0xA9EC`），压缩批量推帧冲击 |
 
 ## 3. 覆盖的 6 条 S2C 契约（对齐 `p12_s2c_catalog.tsv`）
 
 | Hex | Dec | 协议名 | 合帧策略 |
 | :--- | ---: | :--- | :--- |
-| `0x297C` | 10620 | `TitleSystem::CompleteTitleSubGroup` | 关键解锁有序队列（不丢弃、不乱序） |
-| `0xE4FA` | 58618 | `TitleSystem::ChangeTitleSubGroupStepReward` | 关键解锁有序队列（不丢弃、不乱序） |
-| `0xEC12` | 60434 | `(Root)::PartialListPlayersActiveTitles` | 按 `GroupId` 窗口内最新快照合并 |
-| `0x9FB5` | 40885 | `CollectionSystem::SyncItemCollectionInfo` | 窗口内脏位合并为单帧全量增量映射 |
+| `0x297C` | 10620 | `TitleSystem::CompleteTitleSubGroup` | 关键解锁有序队列（不丢弃、不乱序，拒绝空白 `SubGroupId`） |
+| `0xE4FA` | 58618 | `TitleSystem::ChangeTitleSubGroupStepReward` | 关键解锁有序队列（不丢弃、不乱序，拒绝空白 `SubGroupId`） |
+| `0xEC12` | 60434 | `(Root)::PartialListPlayersActiveTitles` | 按 `GroupId` 窗口内不可变快照合并（`Map<String, Apple::Title>`，含 `item_second_N` 与 `Apple::Title` 子结构） |
+| `0x9FB5` | 40885 | `CollectionSystem::SyncItemCollectionInfo` | 窗口内按 `storageKey` 合并为 `Map<String, Apple::ItemCollectionInfo>`（`VALUE_TYPE_TAG=41342`），对齐 L013 并按 32768 字节自动分片有序出队 |
 | `0xE093` | 57491 | `CollectionSystem::SyncAppearanceChangeCollectionInfo` | 窗口内脏位合并为单帧去重外观数组 |
 | `0xA9EC` | 43500 | `CollectionSystem::SummonNpcCollectCountsChanged` | 按 `NpcId` 压缩为窗口内最新计数值 |
 
@@ -201,17 +201,17 @@ scheduler.scheduleAtFixedRate(l020Badges::flushDue, 150L, 150L, java.util.concur
 | `RoleSelection.selectCharacter` | 角色选中并绑定会话后 | `l020Badges.onCharacterSwitch(session.id(), session.accountId(), session.characterId())` | 自动清空旧角色残留脏位并递增绑定纪元，防止跨角色错投 |
 | `SessionGatewayRouter.detachCharacterRuntime` | 会话断线或解绑角色时 | `l020Badges.onSessionUnbind(session.id())` | 立即移除会话绑定与待发缓冲，保证 0 帧残留误投 |
 | 称号分组达成回调（只读） | 称号子分组完成 / 阶段奖励推进 | `l020Badges.publishCompleteTitleSubGroup(...)` / `l020Badges.publishChangeTitleSubGroupStepReward(...)` | 写入关键解锁有序队列（`0x297C`、`0xE4FA`），严禁去重或乱序 |
-| 称号列表刷新钩子（只读） | 角色活跃称号状态变更 | `l020Badges.markActiveTitlesDirty(...)` | 按 `groupId` 在 150ms 窗口内合并最新 `0xEC12` 快照 |
-| 道具/外观/召唤图鉴点亮钩子（只读） | 礼包批量点亮或图鉴计数更新 | `l020Badges.markItemCollectionDirty(...)` / `l020Badges.markAppearanceCollectionDirty(...)` / `l020Badges.markSummonNpcCountDirty(...)` | 150ms 短窗口内同域合帧（`0x9FB5`、`0xE093`、`0xA9EC`），压缩批量推帧冲击 |
+| 称号列表刷新钩子（只读） | 角色活跃称号状态变更 | `l020Badges.markActiveTitlesDirty(sessionId, accountOid, characterOid, accountId, playerId, groupId, Map<String, TitleEntry>)` | 按 `groupId` 在 150ms 窗口内防御性拷贝并合并最新 `0xEC12`（`Apple::Title`）快照 |
+| 道具/外观/召唤图鉴点亮钩子（只读） | 礼包批量点亮或图鉴计数更新 | `l020Badges.markItemCollectionDirty(..., ItemCollectionEntry / Collection<ItemCollectionEntry>)` / `l020Badges.markAppearanceCollectionDirty(...)` / `l020Badges.markSummonNpcCountDirty(...)` | 150ms 短窗口内同域合帧（`0x9FB5` 按 `Apple::ItemCollectionInfo` 对齐 L013 且超 32768 字节自动分片、`0xE093`、`0xA9EC`），压缩批量推帧冲击 |
 
 ## 3. 覆盖的 6 条 S2C 契约（对齐 `p12_s2c_catalog.tsv`）
 
 | Hex | Dec | 协议名 | 合帧策略 |
 | :--- | ---: | :--- | :--- |
-| `0x297C` | 10620 | `TitleSystem::CompleteTitleSubGroup` | 关键解锁有序队列（不丢弃、不乱序） |
-| `0xE4FA` | 58618 | `TitleSystem::ChangeTitleSubGroupStepReward` | 关键解锁有序队列（不丢弃、不乱序） |
-| `0xEC12` | 60434 | `(Root)::PartialListPlayersActiveTitles` | 按 `GroupId` 窗口内最新快照合并 |
-| `0x9FB5` | 40885 | `CollectionSystem::SyncItemCollectionInfo` | 窗口内脏位合并为单帧全量增量映射 |
+| `0x297C` | 10620 | `TitleSystem::CompleteTitleSubGroup` | 关键解锁有序队列（不丢弃、不乱序，拒绝空白 `SubGroupId`） |
+| `0xE4FA` | 58618 | `TitleSystem::ChangeTitleSubGroupStepReward` | 关键解锁有序队列（不丢弃、不乱序，拒绝空白 `SubGroupId`） |
+| `0xEC12` | 60434 | `(Root)::PartialListPlayersActiveTitles` | 按 `GroupId` 窗口内不可变快照合并（`Map<String, Apple::Title>`，含 `item_second_N` 与 `Apple::Title` 子结构） |
+| `0x9FB5` | 40885 | `CollectionSystem::SyncItemCollectionInfo` | 窗口内按 `storageKey` 合并为 `Map<String, Apple::ItemCollectionInfo>`（`VALUE_TYPE_TAG=41342`），对齐 L013 并按 32768 字节自动分片有序出队 |
 | `0xE093` | 57491 | `CollectionSystem::SyncAppearanceChangeCollectionInfo` | 窗口内脏位合并为单帧去重外观数组 |
 | `0xA9EC` | 43500 | `CollectionSystem::SummonNpcCollectCountsChanged` | 按 `NpcId` 压缩为窗口内最新计数值 |
 
