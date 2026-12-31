@@ -14,6 +14,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import org.jfzr.combat.BuffTickScheduler;
+import org.jfzr.combat.CombatModifiers;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
@@ -186,6 +188,37 @@ public final class L024SpecialTimeAttackService {
       return toClaimOutcome(
           new TxClaimResult(RESULT_REWARD_FAILED, List.of(), List.of(), rejected.getMessage()));
     }
+  }
+
+  /**
+   * Executes {@link #claimReward} inside a single SQLite transaction and, ONLY after transaction
+   * commit succeeds, synchronizes any applied buffs into {@link CombatModifiers} and
+   * {@link BuffTickScheduler}. Rollbacks leave in-memory combat state untouched.
+   */
+  public ClaimOutcome claimRewardAndSync(
+      P12WaveStateDao stateDao,
+      int characterId,
+      String explicitTimeAttackId,
+      String scopeKey,
+      int actorSerial,
+      CombatModifiers modifiers,
+      BuffTickScheduler scheduler,
+      long nowMs,
+      long modifierNow,
+      TimeUnit modifierClockUnit) {
+    ClaimOutcome outcome = claimReward(stateDao, characterId, explicitTimeAttackId, nowMs);
+    if (outcome.succeeded() && !outcome.appliedBuffs().isEmpty()) {
+      buffGate.syncAppliedBuffs(
+          outcome.appliedBuffs(),
+          scopeKey,
+          actorSerial,
+          modifiers,
+          scheduler,
+          nowMs,
+          modifierNow,
+          modifierClockUnit);
+    }
+    return outcome;
   }
 
   /** Explicitly expires the character's latest unrewarded mission (0xE2DB). */

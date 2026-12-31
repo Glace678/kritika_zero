@@ -1,111 +1,79 @@
-# L024 特殊竞速规则引擎与 0x15A9 闭环处理器次日接线文档
+# L024 特殊竞速、探索目录守卫与统一双路 Buff 闸门次日接线文档
 
-## 1. 模块位置（独占包，零存量文件修改）
-
-- `org.jfzr.expansion.l024.L024SpecialTimeAttackConditionEvaluator`：7 类 `SpecialTimeAttackCatalog.Mission` 运行时匹配与累计疲劳判定。
-- `org.jfzr.expansion.l024.L024ExplorationBuffGate`：隐藏词缀 `Rule.buffs()` 白名单、等级上限与互斥组并发上限护栏（独占表 `l024_exploration_buff_state`）。
-- `org.jfzr.expansion.l024.L024SpecialTimeAttackStore`：独占持久化表 `l024_special_time_attack_state`，绝不修改存量 `P12PreventLeavingTimeAttackStore`。
-- `org.jfzr.expansion.l024.L024SpecialTimeAttackService`：零信任 `0x15A9 -> 0x2B70` 单事务领奖闭环与条件 CAS 防重。
-
-## 2. 次日接线代码（2 行）
-
-在 `server-source/src/main/java/org/jfzr/feature/P12EventSessionService.java` 的 `handleWave5` 中替换 `"PreventLeavingSystem"` 分支（第 280-284 行）：
-
-```java
-L024SpecialTimeAttackService l024TimeAttack = new L024SpecialTimeAttackService(stageReferences.missions());
-l024TimeAttack.handle(stateDao, characterId, clientSession, packet, overrides);
-```
-
-## 3. 7 类任务触发源接入说明
-
-在服务端对应权威业务完成回调处调用 `l024TimeAttack.recordMissionEvent(stateDao, characterId, timeAttackId, event)`：
-
-- `START_STAGE`：`MissionEvent.startStage(roleLevel, stage, confirmedTab, nowMs)`
-- `CLEAR_STAGE`：`MissionEvent.clearStage(roleLevel, stage, confirmedTab, fatigueDelta, nowMs)`
-- `FATIGUE`：`MissionEvent.fatigue(roleLevel, fatigueDelta, nowMs)`
-- `ENHANCE`：`MissionEvent.enhance(roleLevel, nowMs)`
-- `MARKET`：`MissionEvent.market(roleLevel, nowMs)`
-- `FISHING`：`MissionEvent.fishing(roleLevel, nowMs)`
-- `AUTOHUNTING`：`MissionEvent.autoHunting(roleLevel, nowMs)`
-
----
-
-<!-- Merged from PR #1048 -->
-
-# L024 探索目录零信任扫描器与解锁白名单门面 — 次日接线清单
-
-## 1. 模块位置与只读契约
-- 独占模块包：`server-source/src/main/java/org/jfzr/expansion/l024/`
-  - `L024EffectPathPolicy`：路径规范化与非玩家前缀（Boss/Monster/NPC/GM/Admin/Debug）策略。
-  - `L024SafeExplorationCatalogScanner`：`toRealPath().startsWith(realRoot)` 根边界校验、符号链接拒绝计数与不可变玩家白名单扫描器。
-  - `L024ExplorationEffectGuard`：带 `characterId` 与只读 SQLite 连接的 `p14_exploration_unlock` (`unlocked = 1`) 零信任解析门面。
-- 回归验证：`server-source/src/test/java/org/jfzr/expansion/L024ExplorationCatalogGuardTest.java`
-- 不修改《疾风之刃》原版 `FALLBACK_EFFECT`（`Effect/Common/Zenith_SafeFallback_Aura.effectInfo`）及 `p14_exploration_unlock` 表结构。
-
-## 2. 次日挂载至 `ZenithPillarHub` 的 2 行注册代码
-
-在 `server-source/src/main/java/org/jfzr/feature/zenith/ZenithPillarHub.java` 中（参考 `explorationCatalog()` 延迟初始化区域，第 132–165 行）：
-
-```java
-private volatile org.jfzr.expansion.l024.L024ExplorationEffectGuard explorationEffectGuard;
-public org.jfzr.expansion.l024.L024ExplorationEffectGuard explorationEffectGuard() { return explorationEffectGuard != null ? explorationEffectGuard : (explorationEffectGuard = initL024Guard()); }
-```
-
-> 说明：推荐在 `ZenithPillarHub` 的 `synchronized (this)` 预热块中调用 `org.jfzr.expansion.l024.L024ExplorationEffectGuard.scanAndCreate(this.resourceRoot)`（与 `ExplorationEffectCatalogService.scan(this.resourceRoot)` 同生命周期），并在读取路径统一通过 `hub.explorationEffectGuard().resolveForCharacter(readOnlyConn, characterId, entryKey, requestedRef)` 执行鉴权解析；若只需最小 2 行挂载，也可直接使用以下两行在 `explorationCatalog()` 激活后同步绑定：
-
-```java
-private volatile org.jfzr.expansion.l024.L024ExplorationEffectGuard l024ExplorationGuard;
-public org.jfzr.expansion.l024.L024ExplorationEffectGuard l024ExplorationGuard() throws java.io.IOException { if (l024ExplorationGuard == null) { synchronized (this) { if (l024ExplorationGuard == null) l024ExplorationGuard = org.jfzr.expansion.l024.L024ExplorationEffectGuard.scanAndCreate(this.resourceRoot); } } return l024ExplorationGuard; }
-```
-
-## 3. 接线后验收检查
-1. 编译服务端：`JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py`（预期 0 错误）。
-2. 运行 L024 回归测试：编译并执行 `org.jfzr.expansion.L024ExplorationCatalogGuardTest`。
-3. 检查 `AdminControlPlane` `/api/view?view=zenith` 中 Pillar II 状态保持 `ACTIVE` 且日志无服务器绝对路径泄露。
-
-## 4. 快速回滚方式
-1. 从 `ZenithPillarHub.java` 删除上述 2 行字段与访问器方法（或 `git revert <wiring-commit>`）。
-2. 将调用方切回只读 `hub.explorationCatalog().resolveEffectOrFallback(...)`。
-3. 由于 L024 模块纯只读、无 DDL 变更且不修改原版资源文件，回滚无需任何数据库迁移或资源恢复，重新执行 `python3 server-source/build.py` 即可生效。
-
----
-
-# L024 双路探索 Buff 互斥组唯一槽与叠层硬上限闸门接线说明
-
-## 1. 模块清单（独占包 `org.jfzr.expansion.l024`）
+## 1. 模块位置（独占包 `org.jfzr.expansion.l024`，零存量文件修改）
 
 | 类 | 职责 |
 |---|---|
-| `L024ExplorationBuffPolicy` | 不可变服务端白名单、互斥组（`mutexGroup`）、权威 `maxStacks`、`maxDurationMs`、单属性/全局封顶目录及 Boss 专用 ID 阻断表 |
-| `L024ExplorationEffectGuard` | 角色探索词缀解锁态缓存与 `ExplorationEffectCatalogService`（`p14_exploration_unlock`）只读同步守卫（失败关闭） |
-| `L024ExplorationBuffGate` | 按 `scopeKey` 分段加锁的互斥组唯一槽索引，提供 `CombatModifiers` 与 `BuffTickScheduler` 双路安全施加及作用域清理 |
+| `L024SpecialTimeAttackConditionEvaluator` | 7 类 `SpecialTimeAttackCatalog.Mission` 运行时匹配与累计疲劳判定 |
+| `L024SpecialTimeAttackStore` | 独占持久化表 `l024_special_time_attack_state`，绝不修改存量 `P12PreventLeavingTimeAttackStore` |
+| `L024SpecialTimeAttackService` | 零信任 `0x15A9 -> 0x2B70` 单事务领奖闭环、条件 CAS 防重及可选事务提交后双路同步 `claimRewardAndSync` |
+| `L024EffectPathPolicy` | 路径规范化与非玩家前缀（Boss/Monster/NPC/GM/Admin/Debug）策略 |
+| `L024SafeExplorationCatalogScanner` | `toRealPath().startsWith(realRoot)` 根边界校验、符号链接拒绝与不可变玩家白名单扫描器 |
+| `L024ExplorationEffectGuard` / `L024ExplorationEffectGuard_PR1064` | 角色探索词缀解锁态（`p14_exploration_unlock`, `unlocked = 1`）零信任只读守卫（失败关闭） |
+| `L024ExplorationBuffPolicy` | 不可变服务端白名单与跨互斥组全局封顶目录；生产接线通过 `fromCatalogs(...)` 动态加载真实 `Rule.buffs()` 与 `ScanCatalog` |
+| `L024ExplorationBuffGate` | **统一权威入口**：事务内写库 `l024_exploration_buff_state` + 按 `actorSerial` 分段加锁的 `CombatModifiers` / `BuffTickScheduler` 双路互斥槽、跨组全局封顶、持久化回放 `hydrateActiveBuffs` 与防泄漏 `evictScope` |
+| `L024SpecialTimeAttackCodec` | S2C `0x2B70` 与 `0x2EB7` 逐字节编解码与 `Apple::DateTime` 微秒转换 |
+| `L024RoleMissionSnapshotBuilder` | 组装 `RoleDynamicNativeCodec` 对齐的 `SpecialTimeAttackMission` 6 字段快照 |
+| `L024TimeAttackExpiryScheduler` | 权威时钟定时过期扫描、C2S `0xE2DB` 幂等清算、`0x2EB7` 推送与 5 级 `Rule.next()` 轮转 |
 
-## 2. 推荐挂载入口（只读接入存量类）
+---
 
-### 2.1 启动期初始化（`ServerListenerRun` / `GameContext` 装配层）
+## 2. 统一 L024 持久化与双路 Buff 闸门接线（生产严禁使用 `defaultPolicy()`）
+
+### 2.1 启动期初始化（`GameContext` / `ServerListenerRun` 装配层）
+
+使用真实目录工厂 `L024ExplorationBuffPolicy.fromCatalogs(...)` 合并 `SpecialTimeAttackCatalog.Rule.buffs()` 与 `L024SafeExplorationCatalogScanner.ScanCatalog`，构造单一权威 `L024ExplorationBuffGate`：
 
 ```java
-L024ExplorationBuffPolicy l024Policy = L024ExplorationBuffPolicy.defaultPolicy();
-L024ExplorationEffectGuard l024UnlockGuard = new L024ExplorationEffectGuard();
-L024ExplorationBuffGate l024BuffGate = new L024ExplorationBuffGate(l024Policy, l024UnlockGuard);
+L024SafeExplorationCatalogScanner.ScanCatalog scanCatalog =
+    L024SafeExplorationCatalogScanner.scan(resourceRoot);
+
+L024ExplorationBuffPolicy l024Policy = L024ExplorationBuffPolicy.fromCatalogs(
+    stageReferences.missions().rules(),
+    scanCatalog,
+    configuredStatDeltasById, // 真实 buffId / effectPath 对应的服务端权威属性增量配置
+    L024ExplorationBuffPolicy.DEFAULT_GLOBAL_STAT_CAPS);
+
+L024ExplorationEffectGuard_PR1064 l024UnlockGuard = new L024ExplorationEffectGuard_PR1064();
+L024ExplorationBuffGate l024BuffGate = new L024ExplorationBuffGate(
+    l024Policy,
+    l024UnlockGuard,
+    L024ExplorationBuffGate.DEFAULT_MAX_ACTIVE_PER_GROUP,
+    L024ExplorationBuffGate.DEFAULT_MAX_TOTAL_ACTIVE);
+
+L024SpecialTimeAttackService l024TimeAttack =
+    new L024SpecialTimeAttackService(stageReferences.missions(), l024BuffGate);
 ```
 
-### 2.2 角色进图 / 探索解锁同步（只读调用 `ExplorationEffectCatalogService`）
+### 2.2 角色进图：解锁同步 + 持久化 Buff 双路回放
 
-在角色进入副本或完成探索节点写入 `p14_exploration_unlock` 后同步至守卫：
-
-```java
-try (Connection conn = database.openConnection()) {
-  l024UnlockGuard.syncFromCatalog(conn, characterId, zenithHub.explorationCatalog());
-}
-```
-
-### 2.3 双路安全施加（`StageCombatState` + `BuffTickScheduler`）
-
-注意：`StageCombatState.modifiers`（`CombatModifiers`）在实时房间内采用 `System.nanoTime()` 纳秒时基，而 `BuffTickScheduler` 采用毫秒时基（`System.currentTimeMillis()`）。接线时使用带时基参数的 `applyDual` 重载，严格忽略客户端传入的任何 `source`、`maxStacks`、属性数值或持续时间：
+在角色进入副本房间时，同步 `p14_exploration_unlock` 解锁态并调用 `hydrateActiveBuffs(...)` 将 `l024_exploration_buff_state` 中未过期的真实词缀按剩余有效期与跨组全局封顶回放到双路战斗引擎：
 
 ```java
 String scopeKey = "char:" + characterId + ":room:" + roomId;
+long nowMs = System.currentTimeMillis();
+long nowNanos = System.nanoTime();
+
+try (Connection conn = database.open()) {
+  l024UnlockGuard.syncFromCatalog(conn, characterId, zenithHub.explorationCatalog());
+  l024BuffGate.hydrateActiveBuffs(
+      conn,
+      characterId,
+      scopeKey,
+      playerSerial,
+      roomModifiers,
+      buffTickScheduler,
+      nowMs,
+      nowNanos,
+      TimeUnit.NANOSECONDS);
+}
+```
+
+### 2.3 实时战斗双路施加（强制显式纳秒时基）
+
+注意：`CombatModifiers` 在实时战斗房间（`StageProjectileContact`）使用 `System.nanoTime()`（`TimeUnit.NANOSECONDS`），而 `BuffTickScheduler` 使用毫秒时基（`System.currentTimeMillis()`）。所有写入 `CombatModifiers` 的公开入口均强制要求显式传入 `modifierNow` 与 `modifierClockUnit`，且内部使用 4 参 `CombatModifiers.put(..., until, now)` 与 `Long.MAX_VALUE - 1L` 封顶以杜绝永久 Buff 溢出：
+
+```java
 long nowMs = System.currentTimeMillis();
 long nowNanos = System.nanoTime();
 
@@ -123,59 +91,38 @@ if (!decision.allowed()) {
 }
 ```
 
-若仅需单路写入：
+单路写入（均需显式时基）：
 - `CombatModifiers` 单路：`l024BuffGate.applyToCombatModifiers(req, roomModifiers, nowNanos, TimeUnit.NANOSECONDS)`
-  - 统一规范化来源键为 `l024:mutex:<mutexGroup>`，同互斥组自动覆写不累加。
 - `BuffTickScheduler` 单路：`l024BuffGate.applyToBuffScheduler(req, buffTickScheduler)`
-  - 自动 `detachById` 清除同 `mutexGroup` 旧 `buffId`，并以服务端权威 `BuffSpec` 调用 `applyBuff`。
 
-### 2.4 切区 / 退房 / 断线清理
+### 2.4 切区 / 退房 / 断线清理（同步清双路 + 零内存泄漏）
 
-在 `StageCombatLoadout` 重置房间或角色离开副本时同步淘汰互斥槽位：
+在 `StageCombatLoadout` 重置房间或角色离房时调用带 `CombatModifiers` 的 7 参 `evictScope(...)`，同步卸载 `BuffTickScheduler`、以 0 增量立即过期条目覆写 L024 槽位（绝不调用 `CombatModifiers.clear()`，不影响 `ChaosTower` 等其他系统）并彻底回收 `actorStates` 与 `scopeActors` 内存索引：
 
 ```java
-l024BuffGate.evictScope(scopeKey, playerSerial, buffTickScheduler, System.currentTimeMillis());
+l024BuffGate.evictScope(
+    scopeKey,
+    playerSerial,
+    roomModifiers,
+    buffTickScheduler,
+    System.currentTimeMillis(),
+    System.nanoTime(),
+    TimeUnit.NANOSECONDS);
 ```
-
-## 3. 安全不变量与验证命令
-
-- **零信任原则**：所有 `maxStacks`、`maxDurationMs`、单属性增量及上限完全取自 `L024ExplorationBuffPolicy`，彻底忽略客户端/外围消息数值。
-- **并发单槽**：按 `scopeKey` 分段加锁，锁序固定为 `ScopeTable -> CombatModifiers / BuffTickScheduler`，无死锁且杜绝多线程并发激活产生竞态双槽。
-- **本地验证**：
-  ```bash
-  JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
-  javac --release 21 -encoding UTF-8 \
-    -cp "server-source/build/server.jar:app/lib/*" \
-    -d server-source/build/test-classes \
-    server-source/src/test/java/org/jfzr/expansion/L024ExplorationBuffGuardTest.java
-  java -Xmx256m \
-    -cp "server-source/build/test-classes:server-source/build/server.jar:app/lib/*" \
-    org.jfzr.expansion.L024ExplorationBuffGuardTest
-  ```
 
 ---
 
-<!-- Merged from r4-wt-4 -->
+## 3. 特殊竞速 0x15A9 / 0xE2DB 与 7 类条件接入
 
-# L024 特殊竞速规则引擎与 0x15A9 闭环处理器次日接线文档
-
-## 1. 模块位置（独占包，零存量文件修改）
-
-- `org.jfzr.expansion.l024.L024SpecialTimeAttackConditionEvaluator`：7 类 `SpecialTimeAttackCatalog.Mission` 运行时匹配与累计疲劳判定。
-- `org.jfzr.expansion.l024.L024ExplorationBuffGate`：隐藏词缀 `Rule.buffs()` 白名单、等级上限与互斥组并发上限护栏（独占表 `l024_exploration_buff_state`）。
-- `org.jfzr.expansion.l024.L024SpecialTimeAttackStore`：独占持久化表 `l024_special_time_attack_state`，绝不修改存量 `P12PreventLeavingTimeAttackStore`。
-- `org.jfzr.expansion.l024.L024SpecialTimeAttackService`：零信任 `0x15A9 -> 0x2B70` 单事务领奖闭环与条件 CAS 防重。
-
-## 2. 次日接线代码（2 行）
-
-在 `server-source/src/main/java/org/jfzr/feature/P12EventSessionService.java` 的 `handleWave5` 中替换 `"PreventLeavingSystem"` 分支（第 280-284 行）：
+### 3.1 `P12EventSessionService.handleWave5`（`PreventLeavingSystem` 分支）
 
 ```java
-L024SpecialTimeAttackService l024TimeAttack = new L024SpecialTimeAttackService(stageReferences.missions());
 l024TimeAttack.handle(stateDao, characterId, clientSession, packet, overrides);
 ```
 
-## 3. 7 类任务触发源接入说明
+若领奖时角色已在副本房间内且需事务提交后立即生效，可调用 `l024TimeAttack.claimRewardAndSync(...)`（仅在 SQLite 事务提交成功后同步双路，回滚零污染）。
+
+### 3.2 7 类任务触发源接入
 
 在服务端对应权威业务完成回调处调用 `l024TimeAttack.recordMissionEvent(stateDao, characterId, timeAttackId, event)`：
 
@@ -189,70 +136,32 @@ l024TimeAttack.handle(stateDao, characterId, clientSession, packet, overrides);
 
 ---
 
-<!-- Merged from PR #1048 -->
+## 4. `ZenithPillarHub` 探索目录只读守卫挂载
 
-# L024 探索目录零信任扫描器与解锁白名单门面 — 次日接线清单
-
-## 1. 模块位置与只读契约
-- 独占模块包：`server-source/src/main/java/org/jfzr/expansion/l024/`
-  - `L024EffectPathPolicy`：路径规范化与非玩家前缀（Boss/Monster/NPC/GM/Admin/Debug）策略。
-  - `L024SafeExplorationCatalogScanner`：`toRealPath().startsWith(realRoot)` 根边界校验、符号链接拒绝计数与不可变玩家白名单扫描器。
-  - `L024ExplorationEffectGuard`：带 `characterId` 与只读 SQLite 连接的 `p14_exploration_unlock` (`unlocked = 1`) 零信任解析门面。
-- 回归验证：`server-source/src/test/java/org/jfzr/expansion/L024ExplorationCatalogGuardTest.java`
-- 不修改《疾风之刃》原版 `FALLBACK_EFFECT`（`Effect/Common/Zenith_SafeFallback_Aura.effectInfo`）及 `p14_exploration_unlock` 表结构。
-
-## 2. 次日挂载至 `ZenithPillarHub` 的 2 行注册代码
-
-在 `server-source/src/main/java/org/jfzr/feature/zenith/ZenithPillarHub.java` 中（参考 `explorationCatalog()` 延迟初始化区域，第 132–165 行）：
-
-```java
-private volatile org.jfzr.expansion.l024.L024ExplorationEffectGuard explorationEffectGuard;
-public org.jfzr.expansion.l024.L024ExplorationEffectGuard explorationEffectGuard() { return explorationEffectGuard != null ? explorationEffectGuard : (explorationEffectGuard = initL024Guard()); }
-```
-
-> 说明：推荐在 `ZenithPillarHub` 的 `synchronized (this)` 预热块中调用 `org.jfzr.expansion.l024.L024ExplorationEffectGuard.scanAndCreate(this.resourceRoot)`（与 `ExplorationEffectCatalogService.scan(this.resourceRoot)` 同生命周期），并在读取路径统一通过 `hub.explorationEffectGuard().resolveForCharacter(readOnlyConn, characterId, entryKey, requestedRef)` 执行鉴权解析；若只需最小 2 行挂载，也可直接使用以下两行在 `explorationCatalog()` 激活后同步绑定：
+在 `server-source/src/main/java/org/jfzr/feature/zenith/ZenithPillarHub.java` 中延迟初始化 `L024ExplorationEffectGuard`：
 
 ```java
 private volatile org.jfzr.expansion.l024.L024ExplorationEffectGuard l024ExplorationGuard;
-public org.jfzr.expansion.l024.L024ExplorationEffectGuard l024ExplorationGuard() throws java.io.IOException { if (l024ExplorationGuard == null) { synchronized (this) { if (l024ExplorationGuard == null) l024ExplorationGuard = org.jfzr.expansion.l024.L024ExplorationEffectGuard.scanAndCreate(this.resourceRoot); } } return l024ExplorationGuard; }
+public org.jfzr.expansion.l024.L024ExplorationEffectGuard l024ExplorationGuard() throws java.io.IOException {
+  if (l024ExplorationGuard == null) {
+    synchronized (this) {
+      if (l024ExplorationGuard == null) {
+        l024ExplorationGuard = org.jfzr.expansion.l024.L024ExplorationEffectGuard.scanAndCreate(this.resourceRoot);
+      }
+    }
+  }
+  return l024ExplorationGuard;
+}
 ```
-
-## 3. 接线后验收检查
-1. 编译服务端：`JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py`（预期 0 错误）。
-2. 运行 L024 回归测试：编译并执行 `org.jfzr.expansion.L024ExplorationCatalogGuardTest`。
-3. 检查 `AdminControlPlane` `/api/view?view=zenith` 中 Pillar II 状态保持 `ACTIVE` 且日志无服务器绝对路径泄露。
-
-## 4. 快速回滚方式
-1. 从 `ZenithPillarHub.java` 删除上述 2 行字段与访问器方法（或 `git revert <wiring-commit>`）。
-2. 将调用方切回只读 `hub.explorationCatalog().resolveEffectOrFallback(...)`。
-3. 由于 L024 模块纯只读、无 DDL 变更且不修改原版资源文件，回滚无需任何数据库迁移或资源恢复，重新执行 `python3 server-source/build.py` 即可生效。
 
 ---
 
-<!-- PR #1065 -->
+## 5. 全生命周期定时过期与登录动态体快照接线
 
-# L024 特殊竞速全生命周期接线清单 (`PreventLeavingSystem`)
-
-本文档列出次日将独占包 `org.jfzr.expansion.l024` 挂载到主干服务端的精确注册位置与代码片段。所有核心逻辑已在 `org.jfzr.expansion.l024` 独立实现并通过 `L024TimeAttackLifecycleTest` 验收。
-
-## 1. 模块清单
-
-| 类名 | 路径 | 职责 |
-| --- | --- | --- |
-| `L024SpecialTimeAttackCodec` | `org/jfzr/expansion/l024/L024SpecialTimeAttackCodec.java` | S2C `0x2B70` 与 `0x2EB7` 逐字节编解码与 `Apple::DateTime` 微秒转换 |
-| `L024SpecialTimeAttackStore` | `org/jfzr/expansion/l024/L024SpecialTimeAttackStore.java` | 角色竞速状态原子缓存与独立表 `l024_special_time_attack_state` 持久化 |
-| `L024RoleMissionSnapshotBuilder` | `org/jfzr/expansion/l024/L024RoleMissionSnapshotBuilder.java` | 组装 `RoleDynamicNativeCodec` 对齐的 `SpecialTimeAttackMission` 6 字段快照 |
-| `L024TimeAttackExpiryScheduler` | `org/jfzr/expansion/l024/L024TimeAttackExpiryScheduler.java` | 权威时钟定时过期扫描、C2S `0xE2DB` 幂等清算、`0x2EB7` 推送与 5 级 `Rule.next()` 轮转 |
-
-## 2. 服务端启动与停机接线 (`GameContext` / `ServerEntry`)
-
-在 `GameContext` 初始化完成后创建并启动单例 `L024SpecialTimeAttackStore` 与 `L024TimeAttackExpiryScheduler`，停机钩子中调用 `scheduler.close()`：
+### 5.1 启动与停机（`GameContext` / `ServerEntry`）
 
 ```java
-// 1. 初始化持久化存储（独立建表 l024_special_time_attack_state，不改动存量表）
 L024SpecialTimeAttackStore l024Store = L024SpecialTimeAttackStore.sqlite(gameContext.database());
-
-// 2. 构建权威时钟过期轮转器（复用 StageReferences 已加载的 SpecialTimeAttackCatalog）
 L024TimeAttackExpiryScheduler l024Scheduler =
     new L024TimeAttackExpiryScheduler(
         l024Store,
@@ -261,20 +170,13 @@ L024TimeAttackExpiryScheduler l024Scheduler =
         (characterId, packet) -> gameContext.sendToCharacter(characterId, packet),
         characterId -> gameContext.onlineRoleLevel(characterId),
         () -> gameContext.onlineCharacterIds());
-
-// 3. 启动后台定时过期扫描（例如每 5 秒扫描一次在线角色）
 l024Scheduler.start(5_000L, 5_000L);
-
-// 4. 停机阶段优雅关闭（确保零线程泄漏）
 Runtime.getRuntime().addShutdownHook(new Thread(l024Scheduler::close, "l024-shutdown"));
 ```
 
-## 3. 登录角色动态体快照接线 (`RoleSaveProjection.java:156`)
-
-在 `RoleSaveProjection` 读取 `RoleProtocolDefaults.dynamic()` 之后、交由 `RoleBusinessFrames` 调用 `RoleDynamicNativeCodec.encode(...)` 之前，填充 `SpecialTimeAttackMission` 6 字段快照：
+### 5.2 登录动态体快照（`RoleSaveProjection.java:156`）
 
 ```java
-// 在 RoleSaveProjection 构建 DynamicInfo 时注入真实竞速快照
 L024RoleMissionSnapshotBuilder.applyToDynamicInfo(
     dynamicInfo,
     gameContext.l024TimeAttackStore(),
@@ -282,37 +184,25 @@ L024RoleMissionSnapshotBuilder.applyToDynamicInfo(
     System.currentTimeMillis());
 ```
 
-## 4. C2S `0xE2DB` / `0x15A9` 路由与疲劳进度接线 (`P12EventSessionService.java:280-284`)
+---
 
-在 `P12EventSessionService` 的 `PreventLeavingSystem` 分支中：
-- `0xE2DB (ExpireSpecialTimeAttack)` 交由 `l024Scheduler.handleClientExpire(characterId)` 执行幂等清算、推送 `0x2EB7` 并按 `Rule.next()` 轮转下轮窗口。
-- `0x15A9 (RequestSpecialTimeAttackReward)` 沿用 `P12PreventLeavingTimeAttackService` 原子发奖后，调用 `l024Scheduler.markRewardClaimedAndRotate(characterId)` 推送 `0x2EB7` 并刷新下一档窗口。
+## 6. 安全不变量与验收命令
 
-```java
-if ("PreventLeavingSystem".equals(systemName)) {
-  if (opcode == P12EventSessionService.OP_PREVENT_LEAVING_EXPIRE) {
-    gameContext.l024TimeAttackScheduler().handleClientExpire(characterId);
-    return;
-  }
-  P12PreventLeavingTimeAttackService.handle(
-      stateDao, characterId, clientSession, packet, overrides);
-  if (Integer.valueOf(0).equals(overrides.get("Result"))) {
-    gameContext.l024TimeAttackScheduler().markRewardClaimedAndRotate(characterId);
-  }
-  return;
-}
-```
-
-副本消耗疲劳结算点（如关卡扣除疲劳后）同步调用：
-
-```java
-gameContext.l024TimeAttackScheduler().recordFatigueProgress(characterId, spentFatigueDelta);
-```
-
-## 5. 验证命令
-
-```bash
-JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
-java -ea -cp "server-source/build/classes:server-source/build/test-classes:server-source/src/main/resources:app/lib/*" \
-  org.jfzr.expansion.L024TimeAttackLifecycleTest
-```
+- **零信任原则**：所有 `maxStacks`、`maxDurationMs`、单属性增量与跨互斥组全局上限完全取自 `L024ExplorationBuffPolicy`。
+- **锁序与防泄漏**：按 `actorSerial` 分段加锁，锁序固定为 `ActorBuffState -> CombatModifiers / BuffTickScheduler`，空槽位与 `evictScope` 同步回收 `actorStates` 与 `scopeActors`。
+- **验收命令**：
+  ```bash
+  JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
+  javac --release 21 -encoding UTF-8 \
+    -cp "server-source/build/server.jar:app/lib/*" \
+    -d server-source/build/test-classes \
+    server-source/src/test/java/org/jfzr/expansion/L024ExplorationBuffGuardTest.java \
+    server-source/src/test/java/org/jfzr/expansion/L024SpecialTimeAttackTest.java
+  java -ea -Xmx256m \
+    -cp "server-source/build/test-classes:server-source/build/server.jar:app/lib/*" \
+    org.jfzr.expansion.L024ExplorationBuffGuardTest
+  java -ea -Xmx256m \
+    -cp "server-source/build/test-classes:server-source/build/server.jar:app/lib/*" \
+    org.jfzr.expansion.L024SpecialTimeAttackTest
+  ```
+- **快速回滚**：全部变更封闭在 `org.jfzr.expansion.l024`、`L024*Test.java` 与本文档，且 `l024_exploration_buff_state` 表结构向后兼容；执行 `git revert <commit>` 并重跑 `JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py` 即可零数据迁移完整回滚。
