@@ -506,13 +506,35 @@ final class StockInventoryTransactions {
     }
   }
 
+  private static final String[] ESCROW_UID_TABLES = {
+    "economy_auction_escrow",
+    "auction_listings",
+    "mail_attachments",
+    "trade_escrow_items",
+    "economy_escrow_enchants",
+    "economy_escrow_pity",
+    "economy_escrow_dye",
+    "economy_escrow_instance_status",
+    "economy_escrow_jewel_sockets",
+    "economy_escrow_star_engrave",
+    "economy_escrow_star_engrave_pieces",
+    "economy_escrow_base_status",
+    "economy_escrow_dice_reforge"
+  };
+
   private static long queryMaxEscrowUid(Connection connection) throws SQLException {
-    if (!TradeModels.tableExists(connection, "economy_auction_escrow")) {
-      return 0L;
+    long maxUid = 0L;
+    for (String table : ESCROW_UID_TABLES) {
+      if (TradeModels.tableExists(connection, table)) {
+        maxUid = Math.max(maxUid, queryMaxItemUid(connection, table));
+      }
     }
+    return maxUid;
+  }
+
+  private static long queryMaxItemUid(Connection connection, String table) throws SQLException {
     String sql =
-        "SELECT COALESCE(MAX(item_uid), 0) FROM economy_auction_escrow "
-            + "WHERE item_uid > 0 AND item_uid < ?";
+        "SELECT COALESCE(MAX(item_uid), 0) FROM " + table + " WHERE item_uid > 0 AND item_uid < ?";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setLong(1, SPLIT_UID_FLOOR);
       try (ResultSet rows = query.executeQuery()) {

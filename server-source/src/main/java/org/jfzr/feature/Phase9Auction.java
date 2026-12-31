@@ -32,6 +32,17 @@ public final class Phase9Auction {
   static final int MAX_ACTIVE_LISTINGS = 32;
   private static final int MATERIAL_EXPIRY_BATCH_LIMIT = 100;
   private static final String AUCTION_SENDER = "拍卖行";
+  private static final String[] ESCROW_METADATA_SNAPSHOT_TABLES = {
+    "economy_escrow_enchants",
+    "economy_escrow_pity",
+    "economy_escrow_dye",
+    "economy_escrow_instance_status",
+    "economy_escrow_jewel_sockets",
+    "economy_escrow_star_engrave",
+    "economy_escrow_star_engrave_pieces",
+    "economy_escrow_base_status",
+    "economy_escrow_dice_reforge"
+  };
 
   public record Listing(
       long listingId,
@@ -400,9 +411,10 @@ public final class Phase9Auction {
     try {
       TradeModels.insertRestoredItem(conn, sellerId, resolved);
     } catch (org.jfzr.data.dao.RewardInventory.Full bagFull) {
+      EscrowedItemSpec mailSafe = resolveAuctionUidForMail(conn, listingId, resolved);
       MailService.deliverEscrowedItem(
           conn, sellerId, "auction:cancel:" + listingId, "拍卖取消退回",
-          "背包已满，已将取消挂牌的物品退回至邮件。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", resolved);
+          "背包已满，已将取消挂牌的物品退回至邮件。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", mailSafe);
     }
     return loadListing(conn, listingId);
   }
@@ -423,6 +435,73 @@ public final class Phase9Auction {
           listingId, spec.itemUid(), resolved.itemUid());
     }
     return resolved;
+  }
+
+  private static EscrowedItemSpec resolveAuctionUidForMail(
+      Connection conn, long listingId, EscrowedItemSpec spec) throws SQLException {
+    if (!TradeModels.mailHasHeldUid(conn, spec.itemUid())) {
+      return spec;
+    }
+    long nextUid;
+    do {
+      nextUid = TradeModels.allocateSplitUid(conn);
+    } while (isUidOccupiedForMail(conn, nextUid));
+    rekeyEscrowMetadata(conn, spec.itemUid(), nextUid);
+    int updated = exec(
+        conn,
+        "UPDATE auction_listings SET item_uid=? WHERE listing_id=?",
+        nextUid, listingId);
+    if (updated != 1) {
+      throw new IllegalStateException("Failed to reallocate colliding auction mail UID: " + listingId);
+    }
+    log.warn(
+        "Reallocated colliding auction mail UID: listingId={} oldUid={} newUid={}",
+        listingId, spec.itemUid(), nextUid);
+    return new EscrowedItemSpec(
+        nextUid, spec.originUid(), spec.itemId(), spec.itemRowId(), spec.grade(),
+        spec.durability(), spec.stackCount(), spec.enhanceLevel(), spec.optionChoice(),
+        spec.tab(), spec.originSlot());
+  }
+
+  private static boolean isUidOccupiedForMail(Connection conn, long uid) throws SQLException {
+    return TradeModels.inventoryHasUid(conn, uid)
+        || TradeModels.mailHasHeldUid(conn, uid)
+        || tableHasUid(conn, "trade_escrow_items",
+            "SELECT 1 FROM trade_escrow_items WHERE item_uid=? AND state='HELD' LIMIT 1", uid)
+        || tableHasUid(conn, "auction_listings",
+            "SELECT 1 FROM auction_listings WHERE item_uid=? AND status='ACTIVE' LIMIT 1", uid)
+        || hasEscrowMetadataSnapshot(conn, uid);
+  }
+
+  private static boolean hasEscrowMetadataSnapshot(Connection conn, long uid) throws SQLException {
+    for (String table : ESCROW_METADATA_SNAPSHOT_TABLES) {
+      if (tableHasUid(conn, table, "SELECT 1 FROM " + table + " WHERE item_uid=? LIMIT 1", uid)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static void rekeyEscrowMetadata(Connection conn, long oldUid, long newUid)
+      throws SQLException {
+    for (String table : ESCROW_METADATA_SNAPSHOT_TABLES) {
+      if (TradeModels.tableExists(conn, table)) {
+        exec(conn, "UPDATE " + table + " SET item_uid=? WHERE item_uid=?", newUid, oldUid);
+      }
+    }
+  }
+
+  private static boolean tableHasUid(Connection conn, String table, String sql, long uid)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, table)) {
+      return false;
+    }
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, uid);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next();
+      }
+    }
   }
 
   private record SingleOutcome(int returned, int won, long fee) {
@@ -510,9 +589,10 @@ public final class Phase9Auction {
       return SingleOutcome.NONE;
     }
     EscrowedItemSpec spec = loadListingSpec(conn, listing.listingId());
+    EscrowedItemSpec mailSafe = resolveAuctionUidForMail(conn, listing.listingId(), spec);
     MailService.deliverEscrowedItem(
         conn, listing.sellerId(), "auction:expire:" + listing.listingId(), "拍卖到期退回",
-        "您的拍卖物品已到期未售出，请及时领取。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", spec);
+        "您的拍卖物品已到期未售出，请及时领取。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", mailSafe);
     return new SingleOutcome(1, 0, 0L);
   }
 
@@ -532,12 +612,13 @@ public final class Phase9Auction {
     settleExpiredBidReservation(conn, listing);
     if (sellerExists) {
       EscrowedItemSpec spec = loadListingSpec(conn, listing.listingId());
+      EscrowedItemSpec mailSafe = resolveAuctionUidForMail(conn, listing.listingId(), spec);
       MailService.deliverEscrowedItem(
           conn, listing.sellerId(), "auction:expire:" + listing.listingId(), "拍卖到期退回",
-          "您的拍卖物品已到期未售出，请及时领取。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", spec);
+          "您的拍卖物品已到期未售出，请及时领取。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", mailSafe);
       log.warn("Auction expired orphan bidder reservation: listingId={} sellerId={} bidderId={} itemUid={} reservedBid={}",
           listing.listingId(), listing.sellerId(), listing.currentBidderId(),
-          listing.itemUid(), listing.currentBid());
+          mailSafe.itemUid(), listing.currentBid());
       return new SingleOutcome(1, 0, 0L);
     }
     discardEscrowMetadata(conn, listing.itemUid());
@@ -577,9 +658,10 @@ public final class Phase9Auction {
     long net = Math.subtractExact(listing.currentBid(), fee);
     exec(conn, "UPDATE auction_bids SET status='WON' WHERE listing_id=? AND status='ACTIVE'", listing.listingId());
     EscrowedItemSpec spec = loadListingSpec(conn, listing.listingId());
+    EscrowedItemSpec mailSafe = resolveAuctionUidForMail(conn, listing.listingId(), spec);
     MailService.deliverEscrowedItem(
         conn, listing.currentBidderId(), "auction:win:" + listing.listingId(), "竞拍成功",
-        "恭喜您赢得竞拍，请查收附件物品。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", spec);
+        "恭喜您赢得竞拍，请查收附件物品。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", mailSafe);
     if (sellerExists) {
       if (net > 0L) {
         MailService.deliverCurrencyMail(
