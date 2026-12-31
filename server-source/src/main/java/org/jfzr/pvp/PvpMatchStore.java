@@ -2627,30 +2627,19 @@ final class PvpMatchStore {
   }
 
   private static boolean isManagedReturnBlockedMode(String mode) {
-    return PvpMatchService.MODE_TOURN_PRELIM.equals(mode)
-        || PvpMatchService.MODE_TOURN_FINALS.equals(mode)
-        || "GUILD_SIEGE".equals(mode);
-  }
-
-  private static int[] findReturnableSettledRoom(Connection conn, int characterId)
-      throws SQLException {
-    String findSql = "SELECT r.room_serial, r.host_id FROM pvp_room r "
-        + "JOIN pvp_room_member m ON m.room_serial=r.room_serial "
-        + "WHERE m.character_id=? AND r.state='SETTLED' AND r.is_ranked=0 "
-        + "AND r.mode NOT IN ('TOURNAMENT_PRELIM','TOURNAMENT_FINALS','GUILD_SIEGE') "
-        + "ORDER BY r.room_serial DESC LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(findSql)) {
-      ps.setInt(1, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next()) {
-          return new int[] {rs.getInt(1), rs.getInt(2)};
-        }
-      }
+    if (mode == null || mode.isEmpty()) {
+      return false;
     }
-    return null;
+    String upper = mode.toUpperCase(Locale.ROOT);
+    return upper.startsWith("RANKED_")
+        || PvpMatchService.MODE_TOURN_PRELIM.equals(upper)
+        || PvpMatchService.MODE_TOURN_FINALS.equals(upper)
+        || "TOURN_PRELIM".equals(upper)
+        || "TOURN_FINALS".equals(upper)
+        || "GUILD_SIEGE".equals(upper);
   }
 
-  private static boolean pruneBusyHistoricalMembers(
+  private static int pruneBusyMembersAndResolveHost(
       Connection conn, int roomSerial, int actorId, int hostId) throws SQLException {
     List<Integer> others;
     try (PreparedStatement ps = conn.prepareStatement(
@@ -2659,22 +2648,22 @@ final class PvpMatchStore {
       ps.setInt(2, actorId);
       others = OrderedResults.read(ps, (rs, pos) -> rs.getInt(1));
     }
-    boolean hostRemoved = false;
+    boolean hostPresent = hostId == actorId;
     for (int memberId : others) {
       if (hasActiveRoomOtherThan(conn, memberId, roomSerial) || isQueued(conn, memberId)) {
         removeRoomMember(conn, roomSerial, memberId);
-        if (memberId == hostId) {
-          hostRemoved = true;
-        }
+      } else if (memberId == hostId) {
+        hostPresent = true;
       }
     }
-    return hostRemoved;
+    return hostPresent ? hostId : actorId;
   }
 
   private static void clearSettledRoomResidue(Connection conn, int roomSerial) throws SQLException {
     deleteRoomResidueTable(conn, roomSerial, "pvp_match_member_stats");
     deleteRoomResidueTable(conn, roomSerial, "pvp_room_round_state");
     deleteRoomResidueTable(conn, roomSerial, "pvp_room_countdown");
+    deleteRoomResidueTable(conn, roomSerial, "pvp_room_watcher");
   }
 
   private static void deleteRoomResidueTable(
@@ -2689,6 +2678,16 @@ final class PvpMatchStore {
     }
   }
 
+  private static void resetReturnedRoomMembers(Connection conn, int roomSerial) throws SQLException {
+    String sql = hasColumn(conn, "pvp_room_member", "entry_order")
+        ? "UPDATE pvp_room_member SET is_ready=0, score=0, kills=0, deaths=0, entry_order=0 WHERE room_serial=?"
+        : "UPDATE pvp_room_member SET is_ready=0, score=0, kills=0, deaths=0 WHERE room_serial=?";
+    try (PreparedStatement upMembers = conn.prepareStatement(sql)) {
+      upMembers.setInt(1, roomSerial);
+      upMembers.executeUpdate();
+    }
+  }
+
   static int returnSettledRoom(Connection conn, int characterId, long now) throws SQLException {
     if (isQueued(conn, characterId)) {
       return 0;
@@ -2697,27 +2696,24 @@ final class PvpMatchStore {
     if (active > 0) {
       RoomMeta meta = loadRoomMeta(conn, active);
       if (meta != null && "WAITING".equals(meta.state())
-          && !meta.ranked() && !isManagedReturnBlockedMode(meta.mode()) && !isReturnBlockedRoom(conn, active, meta)) {
+          && !isReturnBlockedRoom(conn, active, meta)) {
         return active;
       }
       return 0;
     }
-    int[] settled = findReturnableSettledRoom(conn, characterId);
-    if (settled == null || settled[0] <= 0) {
+    int settledRoom = findLatestSettledRoom(conn, characterId);
+    if (settledRoom <= 0) {
       return 0;
     }
-    int settledRoom = settled[0];
-    int hostId = settled[1];
     RoomMeta settledMeta = loadRoomMeta(conn, settledRoom);
-    if (settledMeta == null || isReturnBlockedRoom(conn, settledRoom, settledMeta)) {
+    if (settledMeta == null || !"SETTLED".equals(settledMeta.state())
+        || isReturnBlockedRoom(conn, settledRoom, settledMeta)) {
       return 0;
     }
-    boolean hostRemoved = pruneBusyHistoricalMembers(conn, settledRoom, characterId, hostId);
-    int nextHostId = hostRemoved ? characterId : hostId;
+    int nextHostId = pruneBusyMembersAndResolveHost(conn, settledRoom, characterId, settledMeta.hostId());
     try (PreparedStatement upRoom = conn.prepareStatement(
         "UPDATE pvp_room SET state='WAITING', is_playing=0, red_score=0, blue_score=0, "
-            + "host_id=?, updated_at=? WHERE room_serial=? AND state='SETTLED' "
-            + "AND is_ranked=0 AND mode NOT IN ('TOURNAMENT_PRELIM','TOURNAMENT_FINALS','GUILD_SIEGE')")) {
+            + "host_id=?, updated_at=? WHERE room_serial=? AND state='SETTLED' AND is_ranked=0")) {
       upRoom.setInt(1, nextHostId);
       upRoom.setLong(2, now);
       upRoom.setInt(3, settledRoom);
@@ -2725,13 +2721,8 @@ final class PvpMatchStore {
         return 0;
       }
     }
+    resetReturnedRoomMembers(conn, settledRoom);
     clearSettledRoomResidue(conn, settledRoom);
-    try (PreparedStatement upMembers = conn.prepareStatement(
-        "UPDATE pvp_room_member SET is_ready=0, score=0, kills=0, deaths=0 WHERE room_serial=?")) {
-      upMembers.setInt(1, settledRoom);
-      upMembers.executeUpdate();
-    }
-    clearTransientRoomMatchState(conn, settledRoom);
     return settledRoom;
   }
 
@@ -2749,9 +2740,7 @@ final class PvpMatchStore {
 
   private static boolean isReturnBlockedRoom(Connection conn, int roomSerial, RoomMeta meta)
       throws SQLException {
-    if (meta.ranked()
-        || PvpMatchService.MODE_TOURN_PRELIM.equalsIgnoreCase(meta.mode())
-        || PvpMatchService.MODE_TOURN_FINALS.equalsIgnoreCase(meta.mode())) {
+    if (meta.ranked() || isManagedReturnBlockedMode(meta.mode())) {
       return true;
     }
     if (PvpMatchService.hasTable(conn, "pvp_tournament_match")
@@ -2771,24 +2760,6 @@ final class PvpMatchStore {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
       }
-    }
-  }
-
-  private static void clearTransientRoomMatchState(Connection conn, int roomSerial)
-      throws SQLException {
-    deleteRoomRows(conn, "pvp_match_member_stats", roomSerial);
-    deleteRoomRows(conn, "pvp_room_round_state", roomSerial);
-    deleteRoomRows(conn, "pvp_room_countdown", roomSerial);
-  }
-
-  private static void deleteRoomRows(Connection conn, String table, int roomSerial)
-      throws SQLException {
-    if (!PvpMatchService.hasTable(conn, table)) {
-      return;
-    }
-    try (PreparedStatement ps = conn.prepareStatement("DELETE FROM " + table + " WHERE room_serial=?")) {
-      ps.setInt(1, roomSerial);
-      ps.executeUpdate();
     }
   }
 }
