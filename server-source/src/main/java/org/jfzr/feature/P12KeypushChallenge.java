@@ -141,7 +141,11 @@ public final class P12KeypushChallenge {
     int[] expected = decodeParams(storedParams);
     int validHits = countValidHits(expected, submission.samples(), elapsedMs);
     long rawScore = (long) validHits * POINTS_PER_HIT;
-    return (int) Math.min(P12MinigameEventService.KEYPUSH_MAX_SCORE, rawScore);
+    long rateCap =
+        Math.multiplyExact(elapsedMs, P12MinigameEventService.KEYPUSH_MAX_SCORE_PER_SECOND)
+            / 1_000L;
+    long boundedScore = Math.min(rawScore, rateCap);
+    return (int) Math.min(P12MinigameEventService.KEYPUSH_MAX_SCORE, boundedScore);
   }
 
   private static int countValidHits(int[] expected, List<Sample> samples, long elapsedMs) {
