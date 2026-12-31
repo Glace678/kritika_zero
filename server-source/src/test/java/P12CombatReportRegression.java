@@ -1619,6 +1619,7 @@ public final class P12CombatReportRegression {
     verifyTelemetryMotionChannelPauseAndConcurrency();
     verifyProjectileHitDropAudit();
     verifyVerifiedHitDropAuditAndFairPlayEnforcement();
+    verifyHitDropStripUnblockAndDestroyDeathGate();
     verifyBuffFloorLifecycleCleanup();
     verifyBuffUplinkOwnershipAndFloorOverflowGuards();
     verifyDeathAndActiveDungeonGuards();
@@ -1871,33 +1872,30 @@ public final class P12CombatReportRegression {
         check(castTarget != null && "combat.cast".equals(castTarget.name()), "OP_USE_SKILL routes to combat.cast");
 
         Packet castPacket = new Packet(43422, nativeUseSkillBody(43422, skillHash));
-        // 1) 蓝量不足 (10 < 0.06 * 500 = 30) 被 SkillCast 拒绝时，不得写入 FairPlay 冷却窗口
-        castTarget.action().run(handler, session, castPacket);
-        check(session.combatPlayerMp() == 10.0, "蓝量不足被拒施法不得扣蓝");
-        check(
-            FairPlayReportBridge.lastSignal(session) == Signal.OK,
-            "被 SkillCast 拒绝的施法不得触发 FairPlay 告警");
-
-        // 2) 补满蓝量后立即合法施法，应正常扣蓝 30 (500 -> 470) 且 FairPlay 首次放行无误报
+        // 1) FairPlay 前置冷却命中且 enforceReports=true 时，必须在进入 useSkill 前直接拦截（不扣蓝）
         session.combatPlayerMp(500.0);
+        Signal prime = FairPlayReportBridge.checkSkillCast(db, session, skillHash, 10_000L, 30L);
+        check(prime.allowedEvent(), "首次预置 FairPlay 冷却窗口应放行");
+        castTarget.action().run(handler, session, castPacket);
+        check(
+            FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.COOLDOWN,
+            "施法前置 FairPlay 校验应在 useSkill 前命中 COOLDOWN");
+        check(session.combatPlayerMp() == 500.0, "前置 FairPlay 阻断后不得进入 useSkill 扣蓝");
+
+        // 2) 清空 FairPlay 状态后首次合法施法，应正常扣蓝 30 (500 -> 470) 且 FairPlay 放行
+        FairPlayReportBridge.clear(session);
         castTarget.action().run(handler, session, castPacket);
         check(session.combatPlayerMp() == 470.0, "比例蓝耗 0.06 * 500 应准确扣除 30 MP");
         check(
             FairPlayReportBridge.lastSignal(session).allowedEvent(),
-            "前一次被拒施法未污染冷却窗口，本次合法施法应被 FairPlay 放行");
+            "合法施法应被前置 FairPlay 放行并记录冷却窗口");
 
-        // 3) 冷却期间重复按键被 SkillCast 拒绝时，不得再次上报 FairPlay 制造冷却误报
+        // 3) 冷却期间重复施法被前置 FairPlay 阻断，不扣蓝且记录 COOLDOWN
         castTarget.action().run(handler, session, castPacket);
-        check(session.combatPlayerMp() == 470.0, "冷却期内被拒施法不得扣蓝");
+        check(session.combatPlayerMp() == 470.0, "冷却期内前置 FairPlay 阻断不得扣蓝");
         check(
-            FairPlayReportBridge.lastSignal(session).allowedEvent(),
-            "冷却期内被 SkillCast 拦截的误触不得触发 FairPlay 误报");
-
-        // 4) 验证合法施法已向 FairPlay 写入真实冷却窗口（直接二次上报应命中 COOLDOWN）
-        Signal directReplay = FairPlayReportBridge.checkSkillCast(db, session, skillHash, 10_000L, 30L);
-        check(
-            directReplay.kind() == Signal.Kind.COOLDOWN,
-            "权威施法放行后已记录真实 FairPlay 冷却窗口");
+            FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.COOLDOWN,
+            "冷却期内重复施法应触发前置 FairPlay COOLDOWN");
       }
     } finally {
       org.jfzr.protocol.NpcClassifier.bindDatabase(null);
@@ -5686,6 +5684,205 @@ public final class P12CombatReportRegression {
       }
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void verifyHitDropStripUnblockAndDestroyDeathGate() throws Exception {
+    Path dir = Files.createTempDirectory("p12-hit-drop-strip-gate-");
+    Path dbPath = dir.resolve("strip-gate.sqlite");
+    Path formulaRoot = writeMinimalFormulaFixture();
+    String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    String prevConfig = System.getProperty("jfzr.config");
+    int playerSerial = 719;
+    int monsterOne = 9301;
+    int monsterTwo = 9302;
+    int fakeAttacker = 999888;
+    int zeroAtkMonster = 9303;
+
+    // 1. stripFromPlayerHits 单元测试：剥离 2 条 fromPlayer，仅保留 1 条 toPlayer
+    byte[] mixedTwoFromOneFake = projectileHitEntriesBody(new int[][] {
+        {monsterOne, playerSerial},
+        {monsterTwo, playerSerial},
+        {playerSerial, fakeAttacker}
+    });
+    byte[] stripped = CombatActionRouter.stripFromPlayerHits(mixedTwoFromOneFake, playerSerial);
+    var strippedCounts = CombatActionRouter.parseProjectileHitCounts(stripped, playerSerial);
+    check(
+        StageCombatState.readU32Static(stripped, 4) == 1
+            && strippedCounts.fromPlayer() == 0
+            && strippedCounts.toPlayer() == 1
+            && StageCombatState.readU32Static(stripped, 8 + 12) == fakeAttacker,
+        "stripFromPlayerHits strips all fromPlayer entries and retains only toPlayer");
+
+    byte[] pureFrom = projectileHitEntriesBody(new int[][] {
+        {monsterOne, playerSerial},
+        {monsterTwo, playerSerial}
+    });
+    byte[] strippedEmpty = CombatActionRouter.stripFromPlayerHits(pureFrom, playerSerial);
+    check(
+        StageCombatState.readU32Static(strippedEmpty, 4) == 0 && strippedEmpty.length == 11,
+        "stripFromPlayerHits shrinks pure fromPlayer payload to 0 hits");
+
+    // 2. 死亡态 onDestroyActors (0x8C56 / stage.destroy) 门控验证
+    Method buildRoutes = GameHandler.class.getDeclaredMethod("buildRoutes");
+    buildRoutes.setAccessible(true);
+    UnifiedOpcodeDispatcher<GameHandler> routes =
+        (UnifiedOpcodeDispatcher<GameHandler>) buildRoutes.invoke(null);
+    var destroyTarget = routes.resolve(0x8C56, false, false);
+    check(destroyTarget != null && "stage.destroy".equals(destroyTarget.name()),
+        "0x8C56 routes to stage.destroy");
+    destroyTarget.action().run(null, null, new Packet(0x8C56, new byte[12]));
+
+    Session deadSession = new Session("p12-dead-destroy", null, Stage.GAME);
+    deadSession.villageEntry(false);
+    deadSession.combatPlayerHp(0.0);
+    destroyTarget.action().run(null, deadSession, new Packet(0x8C56, new byte[12]));
+
+    Session aliveSession = new Session("p12-alive-destroy", null, Stage.GAME);
+    aliveSession.villageEntry(false);
+    aliveSession.combatPlayerHp(250.0);
+    check(
+        throwsNpeOnNullHandler(destroyTarget, aliveSession, 0x8C56),
+        "stage.destroy allows alive HP (> 0.0) past death guard");
+
+    // 3. 端到端 onProjectileHit：冻结态混合包剥离 fromPlayer、3 参重载防解封、真实受击扣血解封
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Session session = new Session("p12-e2e-strip-unblock", channel, Stage.GAME);
+    session.accountId(1L);
+    session.characterId(319);
+    session.account("strip_unblock_tester");
+    session.playerSerial(playerSerial);
+    session.villageEntry(false);
+    session.currentStage("S1");
+    session.combatSector("Sec1");
+    session.actorStatusValues(Map.of(
+        "MaxHp", 1000.0, "MaxMp", 500.0, "AttackPower", 120.0, "HitRating", 100.0));
+    session.combatPlayerHp(1000.0);
+
+    try {
+      Path resRoot = dir.resolve("res");
+      Path resFormulaDir = Files.createDirectories(resRoot.resolve("Common/Script/Formula"));
+      Files.copy(
+          Path.of("resource-minimal/Common/Script/Formula/ScoreFomula.lua"),
+          resFormulaDir.resolve("ScoreFomula.lua"));
+      Path cfgFile = dir.resolve("test-config.properties");
+      Files.writeString(
+          cfgFile,
+          "db.path=" + dbPath.toString().replace("\\", "/") + "\n"
+              + "resource.root=" + resRoot.toString().replace("\\", "/") + "\n");
+      System.setProperty("jfzr.config", cfgFile.toString());
+      System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
+      ServerConfig testConfig = ServerConfig.load();
+      Database db = new Database(dbPath.toString(), testConfig.soloBalance());
+      db.applySchema();
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS Sector(row_id INTEGER PRIMARY KEY, Id TEXT,"
+            + " _parent_table TEXT, _parent_row_id TEXT, _ordinal INTEGER)");
+        st.execute("CREATE TABLE IF NOT EXISTS ClassInfo("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, BaseStatusId TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT, value REAL)");
+        st.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement("
+            + "level INTEGER, required_rating REAL)");
+        st.execute("INSERT OR IGNORE INTO StageInfo(row_id, Id) VALUES(1, 'S1')");
+        st.execute("INSERT OR IGNORE INTO Sector(row_id, Id, _parent_table, _parent_row_id, _ordinal)"
+            + " VALUES(1, 'Sec1', 'StageInfo', '1', 0)");
+        st.execute("INSERT OR IGNORE INTO ClassInfo(row_id, Id, ClassType, BaseStatusId)"
+            + " VALUES(1, 'F_WARRIOR', '1', 'WARRIOR')");
+        st.execute("INSERT INTO stage_combat_power_setting(key, value) VALUES"
+            + "('attack_factor', 1.0), ('critical_BaseProbability', 0.05),"
+            + "('critical_DeltaPerValueDiff', 0.05), ('critical_Max', 1.0), ('critical_Min', 0.0),"
+            + "('percent', 100.0), ('primary_linear', 1.0), ('primary_step', 10.0), ('primary_step_bonus', 1.0)");
+        st.execute("INSERT INTO stage_combat_power_critical_requirement(level, required_rating) VALUES(20, 100.0)");
+        st.execute("ALTER TABLE character_progress ADD COLUMN tutorial_end_at TEXT");
+        st.execute("ALTER TABLE account ADD COLUMN bound_cash_point INTEGER NOT NULL DEFAULT 0");
+      }
+      var ctxCtor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctxCtor.setAccessible(true);
+      try (GameContext ctx = ctxCtor.newInstance(testConfig, db);
+          MonsterAiScheduler scheduler = new MonsterAiScheduler(
+              () -> new MonsterAiScheduler.TargetSnapshot(playerSerial, 80.0, 0.0, true), null, null)) {
+        GameHandler handler = new GameHandler(ctx);
+        StageCombatState room = session.stageRoom().combat();
+        FormulaTables tables = FormulaTables.load(formulaRoot);
+        Field engineField = StageCombatState.class.getDeclaredField("damageEngine");
+        engineField.setAccessible(true);
+        engineField.set(room, new DamageFormulaEngine(tables));
+        Field roleLevelField = StageCombatState.class.getDeclaredField("roleLevel");
+        roleLevelField.setAccessible(true);
+        roleLevelField.setInt(room, 1);
+        bindTestOpponent(room, monsterOne, "GoblinA", 1000L, Map.of("AttackPower", 150.0, "HitRating", 100.0));
+        bindTestOpponent(room, monsterTwo, "GoblinB", 1000L, Map.of("AttackPower", 150.0, "HitRating", 100.0));
+        bindTestOpponent(room, zeroAtkMonster, "Dummy0", 1000L, Map.of("AttackPower", 0.0, "HitRating", 100.0));
+
+        scheduler.register(new MonsterAiBrain(monsterOne, MonsterAiBrain.Tier.ELITE, 0, 0, 5000, 0));
+        long nowMs = 0L;
+        while (nowMs < 40_000L) {
+          nowMs += 100L;
+          scheduler.tickOnce(nowMs);
+          var snap = scheduler.attackWindowSnapshot(playerSerial);
+          if (snap.hitWindowCount() >= CombatActionRouter.HIT_DROP_MIN_ATTACK_WINDOWS
+              && snap.lastWindowMs() - snap.firstWindowMs()
+                  >= CombatActionRouter.HIT_DROP_MIN_WINDOW_SPAN_MS) {
+            break;
+          }
+        }
+        var blockedSnap = CombatActionRouter.auditProjectileHit(
+            db, session, 2, 0, MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial));
+        check(blockedSnap.alertCount() == 1L && CombatActionRouter.isHitDropBlocked(session),
+            "session enters hitDropBlocked=true under enforceReports=true");
+
+        var contactTarget = routes.resolve(42680, false, false);
+        byte[] mixedFakeKnown = projectileHitEntriesBody(new int[][] {
+            {monsterOne, playerSerial},
+            {monsterTwo, playerSerial},
+            {playerSerial, zeroAtkMonster}
+        });
+        contactTarget.action().run(handler, session, new Packet(42680, mixedFakeKnown));
+        check(room.monsterHp(monsterOne) == 1000.0 && room.monsterHp(monsterTwo) == 1000.0,
+            "blocked mixed 0xA6B8 strips all fromPlayer hits and deals 0 monster damage");
+        check(session.combatPlayerHp() == 1000.0,
+            "fake zero-ATK toPlayer does not reduce player HP");
+        check(CombatActionRouter.isHitDropBlocked(session),
+            "fake toPlayer with 0 HP drop keeps hitDropBlocked=true");
+
+        // 3 参已废弃重载不得在 hitDropBlocked=true 时用伪造载荷解封
+        byte[] spoofToPlayer = projectileHitEntriesBody(new int[][] {{playerSerial, monsterOne}});
+        @SuppressWarnings("deprecation")
+        var after3Arg = CombatActionRouter.auditProjectileHit(
+            session, spoofToPlayer, MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial));
+        check(CombatActionRouter.isHitDropBlocked(session) && after3Arg.reportedToPlayer() == 0L,
+            "deprecated 3-arg auditProjectileHit cannot clear hitDropBlocked with unverified payload");
+
+        // 真实怪物受击扣血 -> verifiedToPlayer >= 1 -> 正常解封
+        contactTarget.action().run(handler, session, new Packet(42680, spoofToPlayer));
+        check(session.combatPlayerHp() < 1000.0,
+            "real monster toPlayer hit deducts authoritative player HP");
+        check(!CombatActionRouter.isHitDropBlocked(session),
+            "real player HP drop yields verifiedToPlayer >= 1 and clears hitDropBlocked");
+      }
+    } finally {
+      org.jfzr.protocol.NpcClassifier.bindDatabase(null);
+      channel.finishAndReleaseAll();
+      CombatActionRouter.clearHitDropAudit(session);
+      FairPlayReportBridge.clear(session);
+      if (prevEnforce == null) {
+        System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
+      }
+      if (prevConfig == null) {
+        System.clearProperty("jfzr.config");
+      } else {
+        System.setProperty("jfzr.config", prevConfig);
+      }
+      try (var walk = Files.walk(dir)) {
+        walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+      }
+      try (var walk = Files.walk(formulaRoot)) {
+        walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+      }
     }
   }
 }
