@@ -159,9 +159,34 @@ public final class CritBoundsAndNanGuardRegression {
     requireClose(vanilla.effectiveCriticalRate(5.0), 5.0, "vanilla crit passthrough");
     requireClose(p4.effectiveBackAttackRate(2.5), 1.75, "p4 back attack cap");
     requireClose(vanilla.effectiveBackAttackRate(2.5), 2.5, "vanilla back attack passthrough");
+    requireClose(vanilla.effectiveBackAttackRate(-5.0), 1.0, "vanilla back attack lower clamp");
+    requireClose(vanilla.effectiveBackAttackRate(1e300), 25.0, "vanilla back attack upper clamp");
     require(p4.autoGold(1000L, 0.0) == 800L, "p4 autoGold min variance");
     require(p4.autoGold(1000L, 1.0) == 1200L, "p4 autoGold max variance");
     require(vanilla.autoGold(1000L, 0.0) == 1000L, "vanilla autoGold passthrough");
+  }
+
+  private static void verifyScaleFeeGuardsAndOverflow() {
+    SingleplayerBalanceProfile.EconomyFeesBps fees =
+        SingleplayerBalanceProfile.EconomyFeesBps.DEFAULT;
+
+    requireIllegalArgument(() -> fees.scaleFee(1_000_000L, -10_000), "scaleFee negative bps");
+    requireIllegalArgument(() -> fees.scaleFee(1_000_000L, 50_001), "scaleFee bps above max");
+    requireIllegalArgument(() -> fees.scaleFee(0L, -1), "scaleFee zero nativeFee with negative bps");
+    require(
+        fees.scaleFee(Long.MAX_VALUE / 2, 20_000) == 9_223_372_036_854_775_806L,
+        "scaleFee exact large multiplication without intermediate overflow");
+    require(
+        fees.scaleFee(Long.MAX_VALUE, 20_000) == Long.MAX_VALUE,
+        "scaleFee saturates when q * bps exceeds Long.MAX_VALUE");
+    require(
+        fees.scaleFee(Long.MAX_VALUE / 2 + 1, 20_000) == Long.MAX_VALUE,
+        "scaleFee saturates when major + minor exceeds Long.MAX_VALUE");
+    require(fees.scaleFee(1_000L, 0) == 0L, "scaleFee zero bps remains free");
+    require(fees.scaleFee(0L, 10_000) == 0L, "scaleFee zero nativeFee remains zero");
+    require(fees.scaleFee(1L, 1) == 1L, "scaleFee sub-unit positive fee floors at 1");
+    require(fees.scaleFee(1_000L, 10_000) == 1_000L, "scaleFee identity bps");
+    require(fees.scaleFee(1_000L, 5_000) == 500L, "scaleFee half bps");
   }
 
   public static void main(String[] args) {
@@ -169,6 +194,7 @@ public final class CritBoundsAndNanGuardRegression {
     verifyCritValidExtremesAccepted();
     verifyNonFiniteRuntimeFallbacks();
     verifyNormalFinitePathsUnchanged();
+    verifyScaleFeeGuardsAndOverflow();
     System.out.println("PASS CritBoundsAndNanGuardRegression checks=" + checks);
   }
 }
