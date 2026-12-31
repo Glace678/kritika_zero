@@ -1210,6 +1210,7 @@ public final class ZenithLedgerRegression {
       bettingCloseAndSettleRace(fx);
       bettingBigIntegerPayoutBoundaries(fx);
       bettingPartialFailureRollback(fx);
+      bettingCrossPathOverdraftFallbackAndIdempotency(fx);
     } finally {
       if (prevStockSync == null) {
         System.clearProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
@@ -1262,6 +1263,96 @@ public final class ZenithLedgerRegression {
           "legacy bet ledger pair");
       parent.check(fx.value(JOURNAL + " WHERE reason_opcode=?", P12EconomyService.OP_BETTING_REWARD) == 2,
           "legacy claim ledger pair");
+      parent.check(fx.value(JOURNAL + " WHERE sink_account='betting:round:1' AND side=1") == 1,
+          "bridge stake credited betting:round:1");
+      parent.check(fx.value(JOURNAL + " WHERE source_account='betting:round:1' AND side=-1") == 1,
+          "bridge claim debited betting:round:1");
+      parent.check(fx.value(JOURNAL + " WHERE source_account='system:betting' OR sink_account='system:betting'") == 0,
+          "bridge betting no longer writes system:betting");
+      parent.check(fx.value("SELECT count(*) FROM economy_ledger_tx WHERE request_key=?",
+          "bet:stake:1:" + placed.primaryId()) == 1,
+          "bridge stake recorded deterministic request_key");
+      parent.check(fx.value("SELECT count(*) FROM economy_ledger_tx WHERE request_key=?",
+          "bet:payout:ticket:" + claimed.primaryId()) == 1,
+          "bridge claim recorded deterministic request_key");
+      fx.audit();
+    }
+  }
+
+  private static void bettingCrossPathOverdraftFallbackAndIdempotency(LedgerFixture parent) throws Exception {
+    try (var fx = new LedgerFixture()) {
+      var dao = new P12WaveStateDao(fx.db);
+      long aliceGold0 = fx.value("SELECT gold FROM game_character WHERE id=1");
+      long bobGold0 = fx.value("SELECT gold FROM game_character WHERE id=2");
+
+      // 1. Bridge stake + Service payout cross-path double-entry conservation on betting:round:751
+      P12EconomyService.openBettingRound(dao, 751, System.currentTimeMillis() + 60_000L, 0);
+      var aliceBridge = P12StockSaveBridge.placeBettingStakeAtomic(dao, 1, 751, 1, 1000L);
+      var bobBridge = P12StockSaveBridge.placeBettingStakeAtomic(dao, 2, 751, 2, 2000L);
+      parent.check(aliceBridge.applied() && bobBridge.applied(), "bridge stakes committed for round 751");
+      P12EconomyService.settleBettingRound(dao, 751, 1, "CrossPathAlice");
+      var reward = fx.dispatch(fx.alice, P12EconomyService.OP_BETTING_REWARD, new byte[0]);
+      parent.check(Boolean.TRUE.equals(reward.get("IsSucceeded")), "service payout succeeded after bridge stakes");
+      parent.check(fx.value("SELECT gold FROM game_character WHERE id=1") == aliceGold0 - 1000L + 3000L,
+          "cross-path winner received full 3000 payout");
+      parent.check(fx.value("SELECT gold FROM game_character WHERE id=2") == bobGold0 - 2000L,
+          "cross-path loser reflects 2000 stake");
+      parent.check(fx.value(JOURNAL + " WHERE source_account='system:betting' OR sink_account='system:betting'") == 0,
+          "cross-path settlement wrote 0 system:betting rows");
+      long round751Net = fx.value(
+          "SELECT coalesce(sum(case when sink_account='betting:round:751' and side=1 then delta_amount"
+              + " when source_account='betting:round:751' and side=-1 then delta_amount else 0 end),0)"
+              + " FROM economy_double_entry_journal");
+      parent.check(round751Net == 0L, "betting:round:751 net balance conserved at 0");
+
+      // 2. Bridge claim overdraft hard-rejected with full wallet and ticket rollback
+      long aliceBeforeOverdraft = fx.value("SELECT gold FROM game_character WHERE id=1");
+      long journalBeforeOverdraft = fx.value(JOURNAL);
+      fx.exec("INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
+          + " VALUES(1, 752, 1, 900, 'PLACED', 1)");
+      var overdraftClaim = P12StockSaveBridge.claimBettingRewardAtomic(dao, 1);
+      parent.check(overdraftClaim.rejected(), "bridge claim rejected when round pool balance is insufficient");
+      parent.check(fx.value("SELECT gold FROM game_character WHERE id=1") == aliceBeforeOverdraft,
+          "overdraft rejection rolled back wallet");
+      parent.check(fx.value("SELECT count(*) FROM p12_betting_ticket WHERE round_id=752 AND status='PLACED'") == 1,
+          "overdraft rejection rolled back ticket status to PLACED");
+      parent.check(fx.value(JOURNAL) == journalBeforeOverdraft,
+          "overdraft rejection wrote 0 ledger rows (no clamped 0 balance_after)");
+      fx.exec("DELETE FROM p12_betting_ticket WHERE round_id=752");
+
+      // 3. Duplicate request_key triggers idempotency rejection
+      boolean duplicateStakeRejected = false;
+      try {
+        dao.runAtomic(true, conn -> {
+          new UnifiedGameLedgerRepository(
+              conn, P12EconomyService.OP_BETTING_REQUEST, "bet:stake:751:" + aliceBridge.primaryId());
+          return null;
+        });
+      } catch (P12WaveStateDao.BusinessRejectionException expected) {
+        duplicateStakeRejected = true;
+      }
+      parent.check(duplicateStakeRejected, "duplicate betting stake request_key rejected idempotently");
+
+      // 4. -Djfzr.ledger.legacyFallback=true writes 0 ledger rows
+      String prevFallback = System.getProperty("jfzr.ledger.legacyFallback");
+      System.setProperty("jfzr.ledger.legacyFallback", "true");
+      try {
+        long journalBeforeFallback = fx.value(JOURNAL);
+        P12EconomyService.openBettingRound(dao, 753, System.currentTimeMillis() + 60_000L, 0);
+        parent.check(fx.result(fx.alice, P12EconomyService.OP_BETTING_REQUEST, ints(1, 100)) == 1,
+            "legacyFallback=true blocks service betting request");
+        parent.check(P12StockSaveBridge.placeBettingStakeAtomic(dao, 1, 753, 1, 100L).outcome()
+            == P12StockSaveBridge.Outcome.NOT_APPLICABLE,
+            "legacyFallback=true disables bridge betting stake");
+        parent.check(fx.value(JOURNAL) == journalBeforeFallback,
+            "legacyFallback=true writes 0 ledger rows");
+      } finally {
+        if (prevFallback == null) {
+          System.clearProperty("jfzr.ledger.legacyFallback");
+        } else {
+          System.setProperty("jfzr.ledger.legacyFallback", prevFallback);
+        }
+      }
       fx.audit();
     }
   }
