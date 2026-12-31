@@ -670,11 +670,13 @@ public final class SoloRaidDirector {
   }
 
   private static <T> T runReadOnly(P12WaveStateDao dao, P12WaveStateDao.SqlWriteWork<T> work) {
-    if (dao.usesBatchEngine()) {
-      return dao.runRead(work);
-    }
     try (Connection conn = dao.database().open()) {
+      try (Statement st = conn.createStatement()) {
+        st.execute("PRAGMA query_only = ON");
+      }
       return work.execute(conn);
+    } catch (BusinessRejectionException rejected) {
+      throw rejected;
     } catch (SQLException failure) {
       throw new IllegalStateException("Solo raid read failed", failure);
     }

@@ -73,7 +73,8 @@ public final class PartyAndRankActivity {
     }
     int safeLimit = Math.min(200, limit);
     String normalizedActivity = activityId.trim();
-    return stateDao.runRead(
+    return runReadOnly(
+        stateDao,
         conn -> {
           if (!tableExists(conn, "p12_activity_rank")) {
             return List.of();
@@ -108,7 +109,8 @@ public final class PartyAndRankActivity {
       return null;
     }
     String normalizedActivity = activityId.trim();
-    return stateDao.runRead(
+    return runReadOnly(
+        stateDao,
         conn -> {
           if (!tableExists(conn, "p12_activity_rank")) {
             return null;
@@ -119,11 +121,13 @@ public final class PartyAndRankActivity {
 
   private static <T> T runReadOnly(
       P12WaveStateDao stateDao, P12WaveStateDao.SqlWriteWork<T> work) {
-    if (stateDao.usesBatchEngine()) {
-      return stateDao.runRead(work);
-    }
     try (Connection conn = stateDao.database().open()) {
+      try (Statement st = conn.createStatement()) {
+        st.execute("PRAGMA query_only = ON");
+      }
       return work.execute(conn);
+    } catch (BusinessRejectionException rejected) {
+      throw rejected;
     } catch (SQLException failure) {
       throw new IllegalStateException("Activity rank read failed", failure);
     }
