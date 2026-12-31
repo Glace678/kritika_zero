@@ -215,6 +215,8 @@ public final class P12LuckyWave2E2ERegression {
       try {
         seedFullStockSchema(db);
         P12WaveStateDao dao = new P12WaveStateDao(db);
+        P12EventConfigStore.configureWindow(
+            dao, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, true, 0L, 0L);
         Session alice = makeSession(101, 1L, "Alice");
         Session bob = makeSession(102, 2L, "Bob");
 
@@ -427,6 +429,7 @@ public final class P12LuckyWave2E2ERegression {
         verifyEmptyDbSchemaAndFailClosed(tempDir);
         verifyZeroByteFixNotFreeAndDailyReset(tempDir);
         verifySingleEngineParity(db, alice);
+        verifyWindowCapsAndRoundRecovery(tempDir);
 
         System.out.println("{\"p12LuckyWave2E2EAssertions\":" + assertions + ",\"status\":\"PASS\"}");
       } finally {
@@ -467,9 +470,15 @@ public final class P12LuckyWave2E2ERegression {
           "empty DB rank queries return SyncUI=false");
       exec(emptyDb, "INSERT INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,daily_limit,active)"
           + " VALUES(1, 1, 99, 100, 200, 5, 1)");
+      var stillBlocked = ContractAndLuckyService.handleLuckyOp(
+          emptyDb, 201L, ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER, 18, now);
+      check(!stillBlocked.accepted() && "unconfigured".equals(stillBlocked.reason()),
+          "p12_lucky_config alone without P12EventConfigStore window still fails closed");
+      P12EventConfigStore.configureWindow(
+          new P12WaveStateDao(emptyDb), ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, true, 0L, 0L);
       var allowed = ContractAndLuckyService.handleLuckyOp(
           emptyDb, 201L, ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER, 18, now);
-      check(allowed.accepted(), "inserting active p12_lucky_config row enables lucky ops");
+      check(allowed.accepted(), "configuring P12EventConfigStore window + active p12_lucky_config enables lucky ops");
     }
   }
 
@@ -484,6 +493,8 @@ public final class P12LuckyWave2E2ERegression {
           + "(302, 2, 'DailyHero', 10000, 0, NULL, 'now')");
       exec(rdb, "INSERT INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,daily_limit,active)"
           + " VALUES(10, 1, 99, 100, 0, 2, 1)");
+      P12EventConfigStore.configureWindow(
+          new P12WaveStateDao(rdb), ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, true, 0L, 0L);
 
       // 0-byte 0xC15E with 0 gold and 0 tokens MUST be rejected (no free lock)
       long tBefore6 = java.time.ZonedDateTime.of(
@@ -528,5 +539,131 @@ public final class P12LuckyWave2E2ERegression {
     int[][] board = readAffixBoardMap(rr, TAG_BOARD_DATA);
     check(board.length == 4 && board[0][2] == 1 && board[1][2] == 1 && board[2][2] == 0 && board[3][2] == 0,
         "P12WaveRouter 0xCD42 shares exact affix_lock_mask=0b0011 with handleLuckyOp");
+  }
+
+  private static void verifyWindowCapsAndRoundRecovery(Path tempDir) throws Exception {
+    Path guardDbPath = tempDir.resolve("window-caps-recovery.db");
+    try (Database gdb = new Database(guardDbPath.toString())) {
+      try {
+        seedFullStockSchema(gdb);
+        exec(gdb, "UPDATE game_character SET gold=500000 WHERE id IN (101, 102)");
+        exec(gdb, "UPDATE p12_lucky_config SET active=0");
+        ContractAndLuckyService.ensureSchema(gdb);
+        exec(gdb, "INSERT INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,daily_limit,active)"
+            + " VALUES(1, 1, 100, 100, 200, 200, 1)");
+        P12WaveStateDao dao = new P12WaveStateDao(gdb);
+        Session alice = makeSession(101, 1L, "Alice");
+        Session bob = makeSession(102, 2L, "Bob");
+
+        // A. Unconfigured, disabled, and expired P12EventConfigStore windows reject all 5 write ops with 0 gold/inv delta
+        int[] writeOps = {
+          ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER,
+          ContractAndLuckyService.OP_LUCKY_DRAW,
+          ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN,
+          ContractAndLuckyService.OP_LUCKY_FIX_AFFIX,
+          ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX
+        };
+        for (int op : writeOps) {
+          byte[] body = (op == ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER
+              || op == ContractAndLuckyService.OP_LUCKY_FIX_AFFIX)
+              ? new PacketWriter().u32(5).toByteArray()
+              : new byte[0];
+          Packet rep = dispatchReply(gdb, alice, op, body);
+          check(new PacketReader(rep.body()).u32() == 1L,
+              "unconfigured window rejects op=0x" + Integer.toHexString(op));
+        }
+        check(queryLong(gdb, "SELECT gold FROM game_character WHERE id=101") == 500000L,
+            "unconfigured window deducts 0 gold");
+        check(queryLong(gdb, "SELECT COUNT(*) FROM character_inventory WHERE character_id=101") == 0L,
+            "unconfigured window grants 0 items");
+
+        P12EventConfigStore.configureWindow(
+            dao, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, false, 0L, 0L);
+        for (int op : writeOps) {
+          byte[] body = (op == ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER
+              || op == ContractAndLuckyService.OP_LUCKY_FIX_AFFIX)
+              ? new PacketWriter().u32(5).toByteArray()
+              : new byte[0];
+          Packet rep = dispatchReply(gdb, alice, op, body);
+          check(new PacketReader(rep.body()).u32() == 1L,
+              "disabled window rejects op=0x" + Integer.toHexString(op));
+        }
+        long pastEnd = System.currentTimeMillis() - 60_000L;
+        P12EventConfigStore.configureWindow(
+            dao, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, true, 0L, pastEnd);
+        check(new PacketReader(dispatchReply(gdb, alice, ContractAndLuckyService.OP_LUCKY_DRAW, new byte[0]).body()).u32() == 1L,
+            "expired window rejects 0x244C");
+        check(new PacketReader(dispatchReply(gdb, alice, ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN, new byte[0]).body()).u32() == 1L,
+            "expired window rejects 0x42CB");
+        check(queryLong(gdb, "SELECT gold FROM game_character WHERE id=101") == 500000L,
+            "disabled/expired window deducts 0 gold");
+
+        // B. Active window: 100 normal draws + 100 lantern draws succeed; 101st rejected even with daily_limit=200
+        P12EventConfigStore.configureWindow(
+            dao, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, true, 0L, 0L);
+        for (int i = 0; i < ContractAndLuckyService.MAX_LUCKY_DRAWS; i++) {
+          Packet rep = dispatchReply(gdb, alice, ContractAndLuckyService.OP_LUCKY_DRAW, new byte[0]);
+          check(new PacketReader(rep.body()).u32() == 0L, "round 1 normal draw #" + (i + 1) + " succeeds");
+        }
+        long goldAt100 = queryLong(gdb, "SELECT gold FROM game_character WHERE id=101");
+        Packet draw101 = dispatchReply(gdb, alice, ContractAndLuckyService.OP_LUCKY_DRAW, new byte[0]);
+        check(new PacketReader(draw101.body()).u32() == 1L, "101st normal draw rejected");
+        check(queryLong(gdb, "SELECT draw_count FROM e2_lucky_state WHERE character_id=101") == 100L,
+            "draw_count stays 100 after 101st attempt");
+        check(queryLong(gdb, "SELECT gold FROM game_character WHERE id=101") == goldAt100,
+            "101st normal draw deducts 0 gold");
+
+        for (int i = 0; i < ContractAndLuckyService.MAX_LANTERN_DRAWS; i++) {
+          Packet rep = dispatchReply(gdb, alice, ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN, new byte[0]);
+          check(new PacketReader(rep.body()).u32() == 0L, "round 1 lantern draw #" + (i + 1) + " succeeds");
+        }
+        long goldAtLantern100 = queryLong(gdb, "SELECT gold FROM game_character WHERE id=101");
+        Packet lantern101 = dispatchReply(gdb, alice, ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN, new byte[0]);
+        check(new PacketReader(lantern101.body()).u32() == 1L, "101st lantern draw rejected");
+        check(queryLong(gdb, "SELECT lantern_draws FROM e2_lucky_state WHERE character_id=101") == 100L,
+            "lantern_draws stays 100 after 101st attempt");
+        check(queryLong(gdb, "SELECT gold FROM game_character WHERE id=101") == goldAtLantern100,
+            "101st lantern draw deducts 0 gold");
+
+        // Score headroom check on Bob
+        check(new PacketReader(dispatchReply(gdb, bob, ContractAndLuckyService.OP_LUCKY_DRAW, new byte[0]).body()).u32() == 0L,
+            "Bob seed draw succeeds");
+        exec(gdb, "UPDATE e2_lucky_state SET score=" + ContractAndLuckyService.MAX_SCORE_HEADROOM + " WHERE character_id=102");
+        long bobGoldBeforeOverflow = queryLong(gdb, "SELECT gold FROM game_character WHERE id=102");
+        check(new PacketReader(dispatchReply(gdb, bob, ContractAndLuckyService.OP_LUCKY_DRAW, new byte[0]).body()).u32() == 1L,
+            "score at MAX_SCORE_HEADROOM rejects 0x244C");
+        check(queryLong(gdb, "SELECT score FROM e2_lucky_state WHERE character_id=102")
+            <= ContractAndLuckyService.MAX_SCORE_HEADROOM, "score never exceeds MAX_SCORE_HEADROOM");
+        check(queryLong(gdb, "SELECT gold FROM game_character WHERE id=102") == bobGoldBeforeOverflow,
+            "score_overflow deducts 0 gold");
+
+        // C. 0x57F3 blocks round 1, switching to round 2 recovers and resets event_active=1
+        exec(gdb, "UPDATE e2_lucky_state SET score=10 WHERE character_id=102");
+        dispatchAll(gdb, bob, ContractAndLuckyService.OP_LUCKY_EVENT_EXPIRED, new byte[0]);
+        long bobGoldExpired = queryLong(gdb, "SELECT gold FROM game_character WHERE id=102");
+        check(new PacketReader(dispatchReply(gdb, bob, ContractAndLuckyService.OP_LUCKY_DRAW, new byte[0]).body()).u32() == 1L,
+            "0x57F3 blocks Bob in round 1");
+        check(queryLong(gdb, "SELECT gold FROM game_character WHERE id=102") == bobGoldExpired,
+            "blocked round 1 draw deducts 0 gold");
+
+        exec(gdb, "UPDATE p12_lucky_config SET active=0 WHERE round_id=1");
+        exec(gdb, "INSERT INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,daily_limit,active)"
+            + " VALUES(2, 1, 100, 100, 200, 200, 1)");
+        check(new PacketReader(dispatchReply(gdb, bob, ContractAndLuckyService.OP_LUCKY_DRAW, new byte[0]).body()).u32() == 0L,
+            "switching to round 2 recovers Bob 0x244C");
+        check(queryLong(gdb, "SELECT event_active FROM e2_lucky_state WHERE character_id=102") == 1L,
+            "round 2 write resets event_active=1");
+
+        // D. characterId > Integer.MAX_VALUE rejected
+        long overflowCharId = (1L << 32) + 101L;
+        var badCharRes = ContractLuckyEngine.handleWave2Packet(
+            gdb, overflowCharId, new Packet(ContractAndLuckyService.OP_LUCKY_DRAW, new byte[0]),
+            System.currentTimeMillis() / 1000L);
+        check(!badCharRes.accepted() && "invalid_character".equals(badCharRes.reason()),
+            "characterId > Integer.MAX_VALUE rejected with invalid_character");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(gdb);
+      }
+    }
   }
 }

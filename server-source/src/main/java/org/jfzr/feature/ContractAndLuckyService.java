@@ -62,6 +62,7 @@ public final class ContractAndLuckyService {
 
   public static final int MAX_LUCKY_DRAWS = 100;
   public static final int MAX_LANTERN_DRAWS = 100;
+  public static final int MAX_SCORE_HEADROOM = Integer.MAX_VALUE - 200;
 
   public record ActionResult(boolean accepted, String reason, Map<String, Object> fields) {}
   public record ContractRow(String contractId, String kind, String status, long expiresAt) {}
@@ -179,7 +180,7 @@ public final class ContractAndLuckyService {
 
   public static ActionResult handleLuckyOp(
       Database db, long characterId, int opcode, int arg, long nowEpoch) throws SQLException {
-    if (characterId <= 0L) {
+    if (characterId <= 0L || characterId > Integer.MAX_VALUE) {
       return new ActionResult(false, "invalid_character", Map.of("Result", 1));
     }
     if (!ContractLuckyEngine.isLuckyOpcode(opcode)) {

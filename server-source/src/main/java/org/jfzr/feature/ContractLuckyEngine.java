@@ -46,7 +46,7 @@ final class ContractLuckyEngine {
 
   private static final int AFFIX_SLOT_COUNT = ContractAndLuckyService.AFFIX_SLOT_COUNT;
   private static final int AFFIX_ALL_MASK = (1 << AFFIX_SLOT_COUNT) - 1;
-  private static final int MAX_SCORE_HEADROOM = Integer.MAX_VALUE - 200;
+  private static final int MAX_SCORE_HEADROOM = ContractAndLuckyService.MAX_SCORE_HEADROOM;
   private static final int MAX_HISTORY_ENTRIES = 20;
   private static final String LUCKY_LEDGER_SINK = "sink:lucky";
   private static final String QUOTA_DRAW = "lucky_numbers:draw";
@@ -105,7 +105,7 @@ final class ContractLuckyEngine {
 
   static ActionResult handleWave2Packet(Database db, long characterId, Packet packet, long nowEpoch)
       throws SQLException {
-    if (characterId <= 0L) {
+    if (characterId <= 0L || characterId > Integer.MAX_VALUE) {
       return new ActionResult(false, "invalid_character", Map.of("Result", 1));
     }
     int opcode = packet.opcode();
@@ -120,13 +120,16 @@ final class ContractLuckyEngine {
     }
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
       ContractAndLuckySchema.ensure(conn);
-      boolean hasWindow = hasEventConfigRowInTx(conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS);
-      if (hasWindow
-          && !P12EventConfigStore.isEventActiveInTx(
-              conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, nowMillis)) {
-        return new ActionResult(false, "event_expired", Map.of("Result", 1, "EventActive", false));
+      long effectiveNowMillis = P12EventConfigStore.monotonicNowMillis(nowMillis);
+      if (!P12EventConfigStore.isEventActiveInTx(
+          conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, effectiveNowMillis)) {
+        boolean hasWindow = hasEventConfigRowInTx(conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS);
+        return new ActionResult(
+            false,
+            hasWindow ? "event_expired" : "unconfigured",
+            Map.of("Result", 1, "EventActive", false));
       }
-      LuckyConfig cfg = resolveLuckyConfig(conn, hasWindow);
+      LuckyConfig cfg = resolveLuckyConfig(conn, true);
       if (cfg == null) {
         return rejectedResult("unconfigured");
       }
@@ -180,11 +183,10 @@ final class ContractLuckyEngine {
   private static ActionResult handleRankQuery(
       Database db, int characterId, boolean lantern, long nowMillis) throws SQLException {
     try (Connection conn = db.open()) {
-      boolean hasWindow = hasEventConfigRowInTx(conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS);
-      boolean windowOpen = !hasWindow
-          || P12EventConfigStore.isEventActiveInTx(
-              conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, nowMillis);
-      LuckyConfig cfg = windowOpen ? resolveLuckyConfig(conn, hasWindow) : null;
+      long effectiveNowMillis = P12EventConfigStore.monotonicNowMillis(nowMillis);
+      boolean windowOpen = P12EventConfigStore.isEventActiveInTx(
+          conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, effectiveNowMillis);
+      LuckyConfig cfg = windowOpen ? resolveLuckyConfig(conn, true) : null;
       boolean active = windowOpen && cfg != null && !isEventExpiredInTx(conn, characterId, cfg.roundId());
       List<P12EconomyService.LuckyRankEntry> ranks =
           active ? loadLeaderboardInTx(conn, cfg.roundId(), lantern, 20) : List.of();
@@ -206,25 +208,21 @@ final class ContractLuckyEngine {
   private static ActionResult handleEventExpired(
       Database db, int characterId, long nowEpoch, long nowMillis) throws SQLException {
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
-      LuckyConfig cfg = loadActiveLuckyConfig(conn);
+      ContractAndLuckySchema.ensure(conn);
+      boolean hasWindow = hasEventConfigRowInTx(conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS);
+      LuckyConfig cfg = resolveLuckyConfig(conn, hasWindow);
       if (cfg == null) {
         Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("Result", 0);
         fields.put("EventActive", false);
         fields.put("ExpiredRoundId", 0);
         return new ActionResult(true, "expired", fields);
       }
-      ContractAndLuckySchema.ensure(conn);
       ensureLuckyStateRow(conn, characterId, nowEpoch);
-      boolean hasWindow = hasEventConfigRowInTx(conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS);
-      boolean windowOpen = !hasWindow
-          || P12EventConfigStore.isEventActiveInTx(
-              conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, nowMillis);
-      cfg = windowOpen ? resolveLuckyConfig(conn, hasWindow) : cfg;
-      int expiredRound = cfg != null ? cfg.roundId() : -1;
-      int currentActive = readInt(conn, "SELECT event_active FROM e2_lucky_state WHERE character_id=?", characterId);
+      int expiredRound = cfg.roundId();
       int prevExpiredRound = readInt(
           conn, "SELECT expired_round_id FROM e2_lucky_affix_state WHERE character_id=?", characterId);
-      if (currentActive == 0 && prevExpiredRound == expiredRound) {
+      if (prevExpiredRound == expiredRound) {
         return new ActionResult(
             true,
             "already_expired",
@@ -283,15 +281,28 @@ final class ContractLuckyEngine {
       Connection conn, int characterId, LuckyConfig cfg, int opcode, long nowEpoch, long nowMillis)
       throws SQLException {
     boolean lantern = opcode == ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN;
+    int maxRoundDraws = lantern
+        ? ContractAndLuckyService.MAX_LANTERN_DRAWS
+        : ContractAndLuckyService.MAX_LUCKY_DRAWS;
+    if (countRoundDrawsInTx(conn, characterId, cfg.roundId(), lantern) >= maxRoundDraws) {
+      throw new BusinessRejectionException("draw_limit_reached");
+    }
     int currentScore = readInt(
         conn,
         lantern
             ? "SELECT lantern_score FROM e2_lucky_state WHERE character_id=?"
             : "SELECT score FROM e2_lucky_state WHERE character_id=?",
         characterId);
-    if (currentScore > MAX_SCORE_HEADROOM) {
+    if (currentScore >= MAX_SCORE_HEADROOM) {
       throw new BusinessRejectionException("score_overflow");
     }
+    long span = Math.max(1L, cfg.maxNumber() - cfg.minNumber() + 1L);
+    long drawn = cfg.minNumber() + Math.floorMod(LUCKY_RNG.nextLong(), span);
+    long rawGain = Math.max(1L, drawn);
+    if ((long) currentScore + rawGain > MAX_SCORE_HEADROOM) {
+      throw new BusinessRejectionException("score_overflow");
+    }
+    int gain = (int) rawGain;
     String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
     String quotaKey = lantern ? QUOTA_LANTERN : QUOTA_DRAW;
     int dailyLimit = resolveDailyLimit(cfg, lantern);
@@ -303,12 +314,9 @@ final class ContractLuckyEngine {
     LuckyActionCfg actionCfg = loadActionConfigInTx(conn, actionKey);
     PaymentResult payment = chargeActionInTx(conn, characterId, cfg, opcode, actionKey, actionCfg);
 
-    long span = Math.max(1L, cfg.maxNumber() - cfg.minNumber() + 1L);
-    long drawn = cfg.minNumber() + Math.floorMod(LUCKY_RNG.nextLong(), span);
     insertLuckyRowInTx(conn, characterId, cfg.roundId(), (lantern ? "LANTERN:" : "DRAW:") + drawn);
     int myLuckyNumber = readInt(conn, "SELECT lucky_number FROM e2_lucky_state WHERE character_id=?", characterId);
     int tier = computeDrawTier(cfg, lantern, drawn, myLuckyNumber);
-    int gain = (int) Math.min(MAX_SCORE_HEADROOM - currentScore + 200L, Math.max(1L, drawn));
     String stateSql = lantern
         ? "UPDATE e2_lucky_state SET lantern_draws=lantern_draws+1, lantern_score=lantern_score+?,"
             + " event_active=1, updated_at=? WHERE character_id=?"
@@ -1044,28 +1052,29 @@ final class ContractLuckyEngine {
     }
   }
 
+  private static int countRoundDrawsInTx(
+      Connection conn, int characterId, int roundId, boolean lantern) throws SQLException {
+    String prefix = lantern ? "LANTERN:%" : "DRAW:%";
+    return readInt(
+        conn,
+        "SELECT COUNT(*) FROM p12_lucky_numbers WHERE character_id=? AND round_id=? AND numbers_csv LIKE ?",
+        characterId,
+        roundId,
+        prefix);
+  }
+
   private static boolean isEventExpiredInTx(Connection conn, int characterId, int roundId)
       throws SQLException {
-    if (TradeModels.tableExists(conn, "e2_lucky_affix_state")) {
-      String sql = "SELECT expired_round_id FROM e2_lucky_affix_state WHERE character_id = ? LIMIT 1";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, characterId);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (rs.next()) {
-            int expiredRound = rs.getInt(1);
-            return expiredRound > 0 && expiredRound == roundId;
-          }
-        }
-      }
+    if (roundId <= 0 || !TradeModels.tableExists(conn, "e2_lucky_affix_state")) {
+      return false;
     }
-    if (TradeModels.tableExists(conn, "e2_lucky_state")) {
-      String sql = "SELECT event_active FROM e2_lucky_state WHERE character_id = ? LIMIT 1";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, characterId);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (rs.next() && rs.getInt(1) == 0) {
-            return true;
-          }
+    String sql = "SELECT expired_round_id FROM e2_lucky_affix_state WHERE character_id = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          int expiredRound = rs.getInt(1);
+          return expiredRound > 0 && expiredRound == roundId;
         }
       }
     }
