@@ -135,7 +135,8 @@ final class BattlePassRoyalAndReturnService {
 
   private static boolean hasBattlePassPurchaseEntitlement(
       Connection conn, int characterId, String seasonId, long nowMillis) throws SQLException {
-    return BattlePassRewardService.hasActivePaidEntitlement(conn, characterId, seasonId, nowMillis);
+    return BattlePassRewardService.bindActivePaidEntitlement(
+        conn, characterId, seasonId, nowMillis);
   }
   private static String parseOptionalBenefitType(Packet packet) {
     byte[] raw = packet.body();
