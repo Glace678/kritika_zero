@@ -121,7 +121,35 @@ final class P12EntitlementCatalogGuard {
       boolean hasSoldCount,
       boolean hasLimitProductCount,
       boolean directPurchase,
-      long oidProduct) {
+      long oidProduct,
+      long stockOid) {
+    CatalogOffer(
+        EntitlementOffer base,
+        String category,
+        int usableClass,
+        int minLevel,
+        int maxLevel,
+        int isBuyableVip,
+        String salePeriodStart,
+        String salePeriodEnd,
+        long salePeriodMicros,
+        String limitWeek,
+        String limitTime,
+        int purchaseLimit,
+        int accountMaxQuantity,
+        int purchaseInterval,
+        int limitProductCount,
+        boolean hasSoldCount,
+        boolean hasLimitProductCount,
+        boolean directPurchase,
+        long oidProduct) {
+      this(
+          base, category, usableClass, minLevel, maxLevel, isBuyableVip,
+          salePeriodStart, salePeriodEnd, salePeriodMicros, limitWeek, limitTime,
+          purchaseLimit, accountMaxQuantity, purchaseInterval, limitProductCount,
+          hasSoldCount, hasLimitProductCount, directPurchase, oidProduct, oidProduct);
+    }
+
     boolean fromDirectPurchase() {
       return directPurchase;
     }
@@ -430,7 +458,7 @@ final class P12EntitlementCatalogGuard {
         : "UPDATE " + table + " SET sold_count = COALESCE(sold_count, 0) + 1 WHERE " + keyCol + " = ?";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       if (offer.fromDirectCatalog()) {
-        stmt.setLong(1, offer.oidProduct());
+        stmt.setLong(1, offer.stockOid());
       } else {
         stmt.setString(1, offer.base().productId());
       }
@@ -525,7 +553,7 @@ final class P12EntitlementCatalogGuard {
         rows.getString(11), rows.getString(12), 0L, rows.getString(13), rows.getString(14),
         rows.getInt(15), rows.getInt(16), rows.getInt(17), rows.getInt(18),
         cols.contains("sold_count"), cols.contains("limit_product_count"),
-        fromDirectPurchase, oidProduct);
+        fromDirectPurchase, oidProduct, oidProduct);
   }
 
   private static long resolveTieredOid(
@@ -674,7 +702,7 @@ final class P12EntitlementCatalogGuard {
         category, rows.getInt(7), rows.getInt(8), rows.getInt(9), rows.getInt(10),
         rows.getString(11), rows.getString(12), rows.getLong(13), rows.getString(14),
         rows.getString(15), rows.getInt(16), rows.getInt(17), rows.getInt(18), rows.getInt(19),
-        cols.contains("sold_count"), cols.contains("limit_product_count"), true, stockOid);
+        cols.contains("sold_count"), cols.contains("limit_product_count"), true, productOid, stockOid);
   }
 
   private static CatalogOffer lookupCashProductOffer(
@@ -726,7 +754,7 @@ final class P12EntitlementCatalogGuard {
         category, rows.getInt(7), rows.getInt(8), rows.getInt(9), rows.getInt(10),
         rows.getString(11), rows.getString(12), 0L, rows.getString(13), rows.getString(14),
         rows.getInt(15), rows.getInt(16), rows.getInt(17), rows.getInt(18),
-        cols.contains("sold_count"), cols.contains("limit_product_count"), false, 0L);
+        cols.contains("sold_count"), cols.contains("limit_product_count"), false, 0L, 0L);
   }
 
   private static String colOrDefault(Set<String> cols, String name, String fallback) {

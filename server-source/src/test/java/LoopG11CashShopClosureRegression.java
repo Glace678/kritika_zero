@@ -81,6 +81,7 @@ public final class LoopG11CashShopClosureRegression {
     s.accountId(accountId);
     s.playerSerial(charId * 10);
     s.account(name);
+    s.villageEntry(true);
     return s;
   }
 
@@ -992,10 +993,40 @@ public final class LoopG11CashShopClosureRegression {
     check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == cash0 - 596L,
         "0x2263 rejects unregistered oidProduct");
 
-    // 2. 0xA2CB 5-tier VIP step-up: precheck 0x0353 parity + reject skip-tier, accept sequential 1->2->3->4->5->6
+    // 2. 0xA2CB 5-tier VIP step-up: 无有效 VIP 时 fail-closed 拒绝，开通贵族后按序 1->2->3->4->5->6 升阶
+    byte[] heavenOidBody = new PacketWriter().u32((int) OID_HEAVEN_MEMORY).toByteArray();
+    long cashBeforeNoble = queryLong(db, "SELECT cash_point FROM account WHERE id=3");
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(104100501).toByteArray()).get("Result")).intValue() == 1,
+        "0x0353(104100501) rejects VIP step-up when Carol has no active VIP");
+    dispatch(db, carol, P12EconomyService.OP_CASHSHOP_VIP_STEP_UP,
+        new PacketWriter().u32(104100501).toByteArray());
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == cashBeforeNoble
+            && queryLong(db, "SELECT COUNT(*) FROM account_vip WHERE account_id=3") == 0L,
+        "0xA2CB rejects VIP step-up when Carol has no active VIP");
+
+    // 3. 0x2263 noble membership (105000023, 30d, 1500) extends e2_contracts & syncs account_vip.membership_expire
+    dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND,
+        new PacketWriter().u32(105000023).toByteArray());
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == cashBeforeNoble - 1500L,
+        "0x2263 105000023 deducts 1500 cash");
+    String carolMemExp = queryString(db, "SELECT membership_expire FROM account_vip WHERE account_id=3");
+    check(carolMemExp != null && !carolMemExp.isBlank(),
+        "0x2263 noble membership syncs account_vip.membership_expire");
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, heavenOidBody)
+            .get("Result")).intValue() == 0,
+        "0x2263 noble membership activates CashShopCatalogPolicy.hasActiveVip");
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(105000023).toByteArray()).get("Result")).intValue() == 0,
+        "active noble membership 0x0353(105000023) returns buyable=true for renewal stacking");
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(104100211).toByteArray()).get("Result")).intValue() == 0,
+        "active skill instrument 0x0353(104100211) returns buyable=true for contract stacking");
+
+    // 开通贵族后：0x0353 与 0xA2CB 同判，拒绝跳阶、按序 1->2->3->4->5->6 升阶
     check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
             new PacketWriter().u32(104100501).toByteArray()).get("Result")).intValue() == 0,
-        "0x0353(104100501) allows next VIP step-up (1->2) for Carol");
+        "0x0353(104100501) allows next VIP step-up (1->2) for active-VIP Carol");
     check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
             new PacketWriter().u32(104100502).toByteArray()).get("Result")).intValue() == 1,
         "0x0353(104100502) rejects skip-tier VIP step-up (1->3) for Carol");
@@ -1017,11 +1048,6 @@ public final class LoopG11CashShopClosureRegression {
       check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == expectedCash,
           "0xA2CB deducts exact official price " + stepPrices[i]);
     }
-    // Step-up does NOT forge membership_expire / noble_ticket_expire -> VIP remains fail-closed
-    byte[] heavenOidBody = new PacketWriter().u32((int) OID_HEAVEN_MEMORY).toByteArray();
-    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, heavenOidBody)
-            .get("Result")).intValue() == 1,
-        "0xA2CB keeps VIP fail-closed when membership_expire is unset");
 
     // Reject downgrade / repeat at step 6
     dispatch(db, carol, P12EconomyService.OP_CASHSHOP_VIP_STEP_UP,
@@ -1030,30 +1056,12 @@ public final class LoopG11CashShopClosureRegression {
             && queryLong(db, "SELECT cash_point FROM account WHERE id=3") == expectedCash,
         "0xA2CB rejects downgrade/repeat at step 6");
 
-    // Reject insufficient balance for Dave (cash=1000 < 5800)
+    // Reject insufficient balance / non-VIP for Dave (cash=1000 < 5800)
     dispatch(db, dave, P12EconomyService.OP_CASHSHOP_VIP_STEP_UP,
         new PacketWriter().u32(104100501).toByteArray());
     check(queryLong(db, "SELECT cash_point FROM account WHERE id=4") == 1000L
             && queryLong(db, "SELECT COUNT(*) FROM account_vip WHERE account_id=4") == 0L,
         "0xA2CB rejects insufficient balance without mutating account_vip");
-
-    // 3. 0x2263 noble membership (105000023, 30d, 1500) extends e2_contracts & syncs account_vip.membership_expire
-    dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND,
-        new PacketWriter().u32(105000023).toByteArray());
-    check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == expectedCash - 1500L,
-        "0x2263 105000023 deducts 1500 cash");
-    String carolMemExp = queryString(db, "SELECT membership_expire FROM account_vip WHERE account_id=3");
-    check(carolMemExp != null && !carolMemExp.isBlank(),
-        "0x2263 noble membership syncs account_vip.membership_expire");
-    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, heavenOidBody)
-            .get("Result")).intValue() == 0,
-        "0x2263 noble membership activates CashShopCatalogPolicy.hasActiveVip");
-    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
-            new PacketWriter().u32(105000023).toByteArray()).get("Result")).intValue() == 0,
-        "active noble membership 0x0353(105000023) returns buyable=true for renewal stacking");
-    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
-            new PacketWriter().u32(104100211).toByteArray()).get("Result")).intValue() == 0,
-        "active skill instrument 0x0353(104100211) returns buyable=true for contract stacking");
     check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
             new PacketWriter().u32(104100501).toByteArray()).get("Result")).intValue() == 1,
         "0x0353(104100501) rejects already-owned VIP step-up at step 6");
@@ -2978,6 +2986,7 @@ public final class LoopG11CashShopClosureRegression {
       verifyBattlePassDirectOfferWhitelist(dir);
       verifyOrderBoundRefundAndRebateVoidClosure(dir);
       verifyDirectPurchaseGuardParityAndAccountBoostStacking(dir);
+      verifyVipStepUpPointSyncCrossCharBoostAndRelationOid(dir);
 
       seedUnifiedPrecheckSchema(unifiedDb);
       verifyUnifiedPrecheckAndBatchConstraints(unifiedDb);
@@ -2996,6 +3005,182 @@ public final class LoopG11CashShopClosureRegression {
       Files.deleteIfExists(Path.of(unifiedDbPath + "-wal"));
       Files.deleteIfExists(Path.of(unifiedDbPath + "-shm"));
       Files.deleteIfExists(dir);
+    }
+  }
+
+  // 验证 VIP 升阶 fail-closed 与积分门槛同步、跨角色 +30d 续期叠加及关系子商品 OID 归属。
+  private static void verifyVipStepUpPointSyncCrossCharBoostAndRelationOid(Path dir)
+      throws Exception {
+    Path dbPath = dir.resolve("vip_step_boost_relation_oid.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+          + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
+      exec(db, "CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,"
+          + " vip_point INTEGER NOT NULL DEFAULT 0, vip_step INTEGER NOT NULL DEFAULT 1,"
+          + " membership_expire TEXT DEFAULT '', noble_ticket_expire TEXT DEFAULT '',"
+          + " last_daily_grant TEXT DEFAULT '', updated_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+      exec(db, "CREATE TABLE character_vip_reward(character_id INTEGER NOT NULL,"
+          + " step INTEGER NOT NULL, PRIMARY KEY(character_id, step))");
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+          + " name TEXT, class_id INTEGER NOT NULL DEFAULT 1, level INTEGER NOT NULL DEFAULT 70,"
+          + " gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
+          + " delete_at TEXT, updated_at TEXT)");
+      exec(db, "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER,"
+          + " category TEXT DEFAULT '', price_point INTEGER, discount_price INTEGER DEFAULT 0,"
+          + " on_shelf INTEGER, is_cash_usable INTEGER, is_gold_usable INTEGER DEFAULT 0,"
+          + " usable_class INTEGER DEFAULT 0, is_buyable_vip INTEGER DEFAULT 0,"
+          + " sold_count INTEGER DEFAULT 0, limit_product_count INTEGER DEFAULT 0)");
+      exec(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
+          + " price_point INTEGER, cash_point_after INTEGER, result TEXT, created_at TEXT)");
+      exec(db, "CREATE TABLE direct_purchase_product(oid_product INTEGER PRIMARY KEY,"
+          + " product_id TEXT NOT NULL, product_name TEXT NOT NULL, price INTEGER NOT NULL,"
+          + " discount_price INTEGER NOT NULL DEFAULT 0, is_cash_usable INTEGER NOT NULL DEFAULT 1,"
+          + " is_gold_usable INTEGER NOT NULL DEFAULT 0, limit_product_count INTEGER NOT NULL DEFAULT 0,"
+          + " sold_count INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1)");
+      exec(db, "CREATE TABLE direct_purchase_relation(parent_oid_product INTEGER NOT NULL,"
+          + " ordinal INTEGER NOT NULL, oid_product INTEGER NOT NULL, product_id TEXT NOT NULL,"
+          + " product_name TEXT NOT NULL, price INTEGER NOT NULL,"
+          + " discount_price INTEGER NOT NULL DEFAULT 0,"
+          + " PRIMARY KEY(parent_oid_product, ordinal))");
+
+      exec(db, "INSERT INTO account VALUES"
+          + "(61,'NoVipAcct',50000,0),"
+          + "(62,'ExpiredVipAcct',50000,0),"
+          + "(63,'ActiveVipAcct',50000,0),"
+          + "(64,'BoostStackAcct',50000,0)");
+      exec(db, "INSERT INTO game_character VALUES"
+          + "(6101,61,'NoVipChar',1,70,0,0,NULL,'now'),"
+          + "(6201,62,'ExpiredVipChar',1,70,0,0,NULL,'now'),"
+          + "(6301,63,'ActiveVipChar',1,70,0,0,NULL,'now'),"
+          + "(6401,64,'BoostChar1',1,70,0,0,NULL,'now'),"
+          + "(6402,64,'BoostChar2',1,70,0,0,NULL,'now')");
+      exec(db, "INSERT INTO cash_product(product_id,oid_product,price_point,on_shelf,is_cash_usable)"
+          + " VALUES('entitlement_4977',1008,800,1,1)");
+      exec(db, "INSERT INTO direct_purchase_product(oid_product,product_id,product_name,price,"
+          + "discount_price,is_cash_usable,limit_product_count,sold_count,enabled) VALUES"
+          + "(104100501,'#direct#','疾风贵族白银座升级券',5800,5800,1,0,0,1),"
+          + "(104100401,'#direct#','疾风贵族加速秘药（3天）',450,450,1,10,0,1)");
+      exec(db, "INSERT INTO direct_purchase_relation(parent_oid_product,ordinal,oid_product,"
+          + "product_id,product_name,price,discount_price) VALUES"
+          + "(104100401,0,104100403,'#direct#','疾风贵族加速秘药（14天）',2100,2100),"
+          + "(104100401,1,104100402,'#direct#','疾风贵族加速秘药（7天）',1050,1050)");
+
+      DateTimeFormatter vipFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+      String expiredStr = LocalDateTime.now(SERVER_ZONE).minusDays(1).format(vipFmt);
+      String activeStr = LocalDateTime.now(SERVER_ZONE).plusDays(30).format(vipFmt);
+      exec(db, "INSERT INTO account_vip(account_id,vip_point,vip_step,noble_ticket_expire)"
+          + " VALUES(62,0,1,'" + expiredStr + "'),(63,0,1,'" + activeStr + "')");
+
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      byte[] step2Body = new PacketWriter().u32(104100501).toByteArray();
+
+      // 场景 1：无 account_vip 记录或 noble_ticket_expire 已过期时 0xA2CB 均 fail-closed 拒绝
+      Session noVip = makeSession(6101, 61L, "NoVipAcct");
+      Session expiredVip = makeSession(6201, 62L, "ExpiredVipAcct");
+      check(Integer.valueOf(1).equals(dispatchCashShopOverrides(
+              dao, noVip, P12EconomyService.OP_CASHSHOP_VIP_STEP_UP, step2Body).get("Result")),
+          "场景1: 无 account_vip 记录调用 0xA2CB 返回 Result=1");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=61") == 50000L
+              && queryLong(db, "SELECT COUNT(*) FROM account_vip WHERE account_id=61") == 0L,
+          "场景1: 无 VIP 拒买不扣点券且不写 account_vip");
+      check(Integer.valueOf(1).equals(dispatchCashShopOverrides(
+              dao, expiredVip, P12EconomyService.OP_CASHSHOP_VIP_STEP_UP, step2Body).get("Result")),
+          "场景1: 过期 VIP 调用 0xA2CB 返回 Result=1");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=62") == 50000L
+              && queryLong(db, "SELECT vip_step FROM account_vip WHERE account_id=62") == 1L
+              && queryLong(db, "SELECT vip_point FROM account_vip WHERE account_id=62") == 0L,
+          "场景1: 过期 VIP 拒买不扣点券且不改 vip_step/vip_point");
+
+      // 场景 2：有效 VIP 1->2 升阶补齐 vip_point>=100，次日 dailyVipInTxn 结算零回落
+      Session activeVip = makeSession(6301, 63L, "ActiveVipAcct");
+      check(Integer.valueOf(0).equals(dispatchCashShopOverrides(
+              dao, activeVip, P12EconomyService.OP_CASHSHOP_VIP_STEP_UP, step2Body).get("Result")),
+          "场景2: 有效 VIP 调用 0xA2CB 升至 2 阶返回 Result=0");
+      check(queryLong(db, "SELECT vip_step FROM account_vip WHERE account_id=63") == 2L,
+          "场景2: 升阶后 vip_step=2");
+      check(queryLong(db, "SELECT vip_point FROM account_vip WHERE account_id=63")
+              >= FeatureConfig.VIP_STEP_THRESHOLDS[1],
+          "场景2: 升阶后 vip_point 同步补齐至 2 阶门槛(>=100)");
+      FeatureService featureService = new FeatureService(new FeatureDb(db));
+      check(featureService.dailyVip(63L), "场景2: dailyVipInTxn 每日结算执行成功");
+      check(queryLong(db, "SELECT vip_step FROM account_vip WHERE account_id=63") >= 2L,
+          "场景2: 每日结算后 vip_step 保持 >=2 零回落");
+      check(queryLong(db, "SELECT vip_point FROM account_vip WHERE account_id=63")
+              >= FeatureConfig.VIP_STEP_THRESHOLDS[1] + FeatureConfig.DAILY_VIP_POINT,
+          "场景2: 每日结算在升阶门槛积分基础上继续累加");
+
+      // 场景 3：同账号角色 1 与角色 2 连续购入 0x4977(+30d)，严格叠加至 +60d 且回包与落库一致
+      Session char1 = makeSession(6401, 64L, "BoostStackAcct");
+      Session char2 = makeSession(6402, 64L, "BoostStackAcct");
+      long beforeBoostMs = System.currentTimeMillis();
+      Map<String, Object> boost1 =
+          dispatch(db, char1, P12EconomyService.OP_CASHSHOP_VIP_BOOST, new byte[0]);
+      check(((Number) boost1.get("Result")).intValue() == 0, "场景3: 角色1 0x4977 购买成功");
+      String exp1Str = queryString(db, "SELECT noble_ticket_expire FROM account_vip WHERE account_id=64");
+      long exp1Ms = LocalDateTime.parse(exp1Str, vipFmt).atZone(SERVER_ZONE).toInstant().toEpochMilli();
+      long char1EntExp = queryLong(db,
+          "SELECT expires_at FROM p12_cashshop_entitlement WHERE character_id=6401 AND product_key='entitlement_4977'");
+      check(exp1Ms >= beforeBoostMs + MIN_THIRTY_DAYS_DELTA_MS,
+          "场景3: 角色1 购入后 noble_ticket_expire 约为 now+30d");
+      check(((Number) boost1.get("BoostExpiredTime")).longValue() == expectedAppleMicros(char1EntExp)
+              && Math.abs(char1EntExp - exp1Ms) < 2_000L,
+          "场景3: 角色1 回包 BoostExpiredTime 与落库一致");
+
+      Map<String, Object> boost2 =
+          dispatch(db, char2, P12EconomyService.OP_CASHSHOP_VIP_BOOST, new byte[0]);
+      check(((Number) boost2.get("Result")).intValue() == 0, "场景3: 角色2 跨角色 0x4977 续费成功");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=64") == 50000L - 1600L,
+          "场景3: 两角色连续购入共扣 1600 点券");
+      String exp2Str = queryString(db, "SELECT noble_ticket_expire FROM account_vip WHERE account_id=64");
+      long exp2Ms = LocalDateTime.parse(exp2Str, vipFmt).atZone(SERVER_ZONE).toInstant().toEpochMilli();
+      long char2EntExp = queryLong(db,
+          "SELECT expires_at FROM p12_cashshop_entitlement WHERE character_id=6402 AND product_key='entitlement_4977'");
+      check(exp2Ms - exp1Ms >= MIN_THIRTY_DAYS_DELTA_MS,
+          "场景3: 角色2 跨角色续费在角色1到期时间基础上再叠加 +30d (总计 ~60d)");
+      check(((Number) boost2.get("BoostExpiredTime")).longValue() == expectedAppleMicros(char2EntExp)
+              && Math.abs(char2EntExp - exp2Ms) < 2_000L,
+          "场景3: 角色2 回包 BoostExpiredTime 与落库一致");
+
+      Map<String, Object> boost3 =
+          dispatch(db, char2, P12EconomyService.OP_CASHSHOP_VIP_BOOST, new byte[0]);
+      check(((Number) boost3.get("Result")).intValue() == 0, "场景3: 角色2 同角色连续 0x4977 续费成功");
+      String exp3Str = queryString(db, "SELECT noble_ticket_expire FROM account_vip WHERE account_id=64");
+      long exp3Ms = LocalDateTime.parse(exp3Str, vipFmt).atZone(SERVER_ZONE).toInstant().toEpochMilli();
+      check(exp3Ms - exp2Ms >= MIN_THIRTY_DAYS_DELTA_MS,
+          "场景3: 同角色连续续费亦保持 +30d 叠加");
+
+      // 场景 4：关系子商品 104100402 / 104100403 查询返回真实子商品 oidProduct 与 product_id
+      Class<?> guardCls = Class.forName("org.jfzr.feature.P12EntitlementCatalogGuard");
+      var lookupMethod = guardCls.getDeclaredMethod(
+          "lookupEntitlementOffer", Connection.class, int.class, int.class, long.class);
+      lookupMethod.setAccessible(true);
+      try (Connection conn = db.open()) {
+        for (long childOid : new long[] {104100402L, 104100403L}) {
+          Object offer = lookupMethod.invoke(
+              null, conn, 6401, P12EconomyService.OP_CASHSHOP_VIP_BOOST, childOid);
+          check(offer != null, "场景4: 关系子商品 " + childOid + " 查询返回非空");
+          var oidMethod = offer.getClass().getDeclaredMethod("oidProduct");
+          oidMethod.setAccessible(true);
+          var baseMethod = offer.getClass().getDeclaredMethod("base");
+          baseMethod.setAccessible(true);
+          Object base = baseMethod.invoke(offer);
+          var pidMethod = base.getClass().getDeclaredMethod("productId");
+          pidMethod.setAccessible(true);
+          check(((Number) oidMethod.invoke(offer)).longValue() == childOid,
+              "场景4: 关系子商品 " + childOid + " 返回真实 oidProduct=" + childOid);
+          check(("direct_" + childOid).equals(pidMethod.invoke(base)),
+              "场景4: 关系子商品 " + childOid + " 返回真实 product_id=direct_" + childOid);
+        }
+      }
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
     }
   }
 }
