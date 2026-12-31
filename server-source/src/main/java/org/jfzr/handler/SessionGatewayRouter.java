@@ -80,10 +80,8 @@ final class SessionGatewayRouter {
         clientSession.characterId());
     if (clientSession.channel() != null) {
       game.ctx.sendPacketAndClose(clientSession, reply);
-      clientSession.revoke();
       return;
     }
-    clientSession.revoke();
     game.onDisconnect(clientSession);
   }
 
