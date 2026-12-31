@@ -17,6 +17,7 @@ import java.sql.*;
 import java.util.*;
 import java.util.function.BiConsumer;
 import org.jfzr.data.Database;
+import org.jfzr.data.SaveGuardianService;
 import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.Packet;
@@ -79,7 +80,16 @@ public final class LiveGmOperator {
 
   public LiveGmOperator(Database db, SessionManager sessions, SqliteWriteBatchEngine sql)
       throws Exception {
-    this(db, sessions, sql, null, null);
+    this(db, sessions, sql, null, null, null);
+  }
+
+  public LiveGmOperator(
+      Database db,
+      SessionManager sessions,
+      SqliteWriteBatchEngine sql,
+      SaveGuardianService sharedGuardian)
+      throws Exception {
+    this(db, sessions, sql, null, null, sharedGuardian);
   }
 
   LiveGmOperator(
@@ -89,12 +99,24 @@ public final class LiveGmOperator {
       String bindHost,
       String adminHost)
       throws Exception {
+    this(db, sessions, sql, bindHost, adminHost, null);
+  }
+
+  LiveGmOperator(
+      Database db,
+      SessionManager sessions,
+      SqliteWriteBatchEngine sql,
+      String bindHost,
+      String adminHost,
+      SaveGuardianService sharedGuardian)
+      throws Exception {
     this.db = db;
     this.sessions = sessions;
     this.sql = sql;
     setProtectedBindHosts(bindHost, adminHost);
     var services = new GmOperationServices(db, sessions, sql, tuning, mailSeq,
-        () -> noticeBroadcaster, () -> globalNoticeBroadcaster, AUDIT_SELECT, LiveGmOperator::appendAudit);
+        () -> noticeBroadcaster, () -> globalNoticeBroadcaster, AUDIT_SELECT,
+        LiveGmOperator::appendAudit, sharedGuardian);
     this.characters = new GmCharacterOperations(services);
     this.mail = new GmMailOperations(services);
     this.community = new GmCommunityOperations(services);

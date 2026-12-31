@@ -196,7 +196,7 @@ public final class Bootstrap {
         if (guard != null) {
           guard.start();
         }
-        dispatchMode(serverConfig, mode, options, gameContext, guardianClose);
+        dispatchMode(serverConfig, mode, options, gameContext, guard, guardianClose);
       } finally {
         org.jfzr.admin.LiveGmOperator.setGlobalNoticeBroadcaster(null);
         org.jfzr.handler.CombatActionRouter.clearCombatReportListener();
@@ -209,6 +209,7 @@ public final class Bootstrap {
       Mode mode,
       List<String> options,
       GameContext gameContext,
+      org.jfzr.data.SaveGuardianService guard,
       AutoCloseable guardianClose)
       throws Exception {
     switch (mode) {
@@ -216,7 +217,7 @@ public final class Bootstrap {
       case LOCALIZE -> runLocalize(serverConfig, gameContext);
       case RELINK -> runRelink(gameContext);
       case SEED_CHARACTERS -> seedCharacters(gameContext, options);
-      case SERVE -> startListeners(serverConfig, gameContext, guardianClose);
+      case SERVE -> startListeners(serverConfig, gameContext, guard, guardianClose);
       case IMPORT_SDB ->
           throw new IllegalStateException("IMPORT_SDB must be delegated before GameContext creation");
     }
@@ -336,10 +337,13 @@ public final class Bootstrap {
   }
 
   private static void startListeners(
-      ServerConfig config, GameContext context, AutoCloseable guardianClose) throws Exception {
+      ServerConfig config,
+      GameContext context,
+      org.jfzr.data.SaveGuardianService guard,
+      AutoCloseable guardianClose) throws Exception {
     ServerListenerRun.run(config, context, endgameEnabled(),
         boolProp("jfzr.combat.buffScheduler", true), boolProp("jfzr.combat.aiScheduler", true),
         boolProp(ServerListenerRun.AUCTION_EXPIRY_SCHEDULER_PROP, true),
-        ServerListenerRun.auctionExpiryIntervalSec(), guardianClose);
+        ServerListenerRun.auctionExpiryIntervalSec(), guardianClose, guard);
   }
 }

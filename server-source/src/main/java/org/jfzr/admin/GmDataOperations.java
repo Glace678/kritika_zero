@@ -14,6 +14,7 @@ import org.jfzr.fairplay.FairPlayBanStore;
 final class GmDataOperations {
   private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(GmDataOperations.class);
   private final GmOperationServices services;
+  private final Object backupMutex = new Object();
 
   GmDataOperations(GmOperationServices services) { this.services = services; }
 
@@ -440,9 +441,30 @@ final class GmDataOperations {
   }
 
   Map<String, Object> triggerBackup(AdminAuth.Login user) throws Exception {
+    int keep = Integer.getInteger("jfzr.p9.keep", 5);
+    SaveGuardianService shared = services.sharedGuardian();
+    String mode = shared != null ? "shared" : "ephemeral";
+    String requestId = UUID.randomUUID().toString();
+    long startAuditId =
+        services.sql().write(
+            true,
+            connection -> {
+              ensureSchema(connection);
+              return services.audit().append(
+                  connection,
+                  user,
+                  "backup_requested",
+                  "guardian:" + mode,
+                  Map.of(),
+                  Map.of("requestId", requestId, "mode", mode, "keep", keep),
+                  null);
+            });
     String manifest;
-    try (var guard = new SaveGuardianService(services.db().file(), Integer.getInteger("jfzr.p9.keep", 5))) {
-      manifest = guard.snapshot().getFileName().toString();
+    try {
+      manifest = executeBackupSnapshot(shared, keep);
+    } catch (Exception err) {
+      recordBackupFailedAudit(user, mode, requestId, startAuditId, err);
+      throw err;
     }
     long auditId =
         services.sql().write(
@@ -455,10 +477,54 @@ final class GmDataOperations {
                   "backup",
                   manifest,
                   Map.of(),
-                  Map.of("manifest", manifest),
+                  Map.of(
+                      "manifest", manifest,
+                      "requestId", requestId,
+                      "startAuditId", startAuditId),
                   null);
             });
     return Map.of("ok", true, "action", "backup", "manifest", manifest, "auditId", auditId);
+  }
+
+  private String executeBackupSnapshot(SaveGuardianService shared, int keep) throws Exception {
+    if (shared != null) {
+      return shared.snapshot().getFileName().toString();
+    }
+    synchronized (backupMutex) {
+      try (var guard = new SaveGuardianService(services.db().file(), keep)) {
+        return guard.snapshot().getFileName().toString();
+      }
+    }
+  }
+
+  private void recordBackupFailedAudit(
+      AdminAuth.Login user, String mode, String requestId, long startAuditId, Exception err) {
+    String rawType = err.getClass().getSimpleName();
+    String errorType = sanitizeLabel(rawType, 64);
+    if (errorType.isEmpty()) {
+      errorType = "Exception";
+    }
+    String finalErrorType = errorType;
+    try {
+      services.sql().write(
+          true,
+          connection -> {
+            ensureSchema(connection);
+            return services.audit().append(
+                connection,
+                user,
+                "backup_failed",
+                "guardian:" + mode,
+                Map.of(),
+                Map.of(
+                    "requestId", requestId,
+                    "startAuditId", startAuditId,
+                    "errorType", finalErrorType),
+                null);
+          });
+    } catch (Exception auditErr) {
+      log.warn("Failed to persist backup_failed audit requestId={}", requestId, auditErr);
+    }
   }
 
   /** Parses our own flat JSON object strings emitted by AdminSupport.json(Map). */
