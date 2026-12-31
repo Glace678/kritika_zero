@@ -207,10 +207,7 @@ public final class EconomyPacketRouter {
           handleMailMutation(ctx, clientSession, op, owner, envelopeReader(packet, 9, 9));
       case CRAFT -> handleCraft(ctx, clientSession, envelopeReader(packet, 12, 4093));
       case 0x2845 -> handleIdentify(ctx, clientSession, owner, envelopeReader(packet, 7, 7));
-      case 0x6F6B -> {
-        var req = Phase8EconomyCodec.readDisassembly(packet);
-        DisassembleSync.applyNative(ctx, clientSession, req);
-      }
+      case 0x6F6B -> handleDisassembly(ctx, clientSession, owner, packet);
       case 0xCA0C -> handleReassign(ctx, clientSession, owner, packet);
       case 0xDAFF, 0xD73C -> handleReidentify(ctx, clientSession, owner, packet);
       case 0x9F4C, 0x328C -> handleReidentifyConfirm(ctx, clientSession, owner, packet);
@@ -293,6 +290,33 @@ public final class EconomyPacketRouter {
     }
   }
 
+  private static void handleDisassembly(
+      GameContext ctx, Session clientSession, int owner, Packet packet) throws Exception {
+    var req = Phase8EconomyCodec.readDisassembly(packet);
+    var targetIds = collectDisassemblyInstanceIds(ctx, owner, req);
+    DisassembleSync.applyNative(ctx, clientSession, req);
+    if (!targetIds.isEmpty()) {
+      RepairAndOptionService.clearPendingIfExists(ctx.database(), owner, targetIds);
+    }
+  }
+
+  private static List<Long> collectDisassemblyInstanceIds(
+      GameContext ctx, int owner, Phase8EconomyCodec.DisassemblyRequest req) {
+    var inventory = new FeatureDb(ctx.database()).inventory(owner);
+    var ids = new ArrayList<Long>(req.items().size());
+    for (var entry : req.items()) {
+      inventory.stream()
+          .filter(
+              row ->
+                  !row.equipped()
+                      && row.tab() == entry.tabCategory()
+                      && row.slot() == entry.slotIndex())
+          .findFirst()
+          .ifPresent(row -> ids.add(row.id()));
+    }
+    return ids;
+  }
+
   private static void handleReassign(
       GameContext ctx, Session clientSession, int owner, Packet packet) throws Exception {
     var req = Phase8EconomyCodec.readReassignOption(packet);
@@ -320,7 +344,6 @@ public final class EconomyPacketRouter {
                   req.inventorySlotIndex(),
                   req.reidentifyItemId(),
                   ThreadLocalRandom.current().nextLong());
-      optionService(ctx).clearPendingIfExists(owner, result.instance());
       if (EconomySession.same(clientSession, owner)) {
         publishReidentifyResult(
             ctx, clientSession, owner, result.instance(), result.wallet(), result.consumed());

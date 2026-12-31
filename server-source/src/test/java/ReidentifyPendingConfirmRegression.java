@@ -16,6 +16,7 @@ import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.economy.EconomyPacketRouter;
+import org.jfzr.economy.RepairAndOptionService;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
@@ -597,8 +598,12 @@ public final class ReidentifyPendingConfirmRegression {
   }
 
   private static int findReidentifyResult(List<Packet> packets) {
+    return findOpcodeResult(packets, 0x3234);
+  }
+
+  private static int findOpcodeResult(List<Packet> packets, int opcode) {
     for (Packet p : packets) {
-      if (p.opcode() == 0x3234) {
+      if (p.opcode() == opcode) {
         return (int) new PacketReader(p.body()).u32();
       }
     }
@@ -684,10 +689,31 @@ public final class ReidentifyPendingConfirmRegression {
               + "UsableInfo_TargetLimitGrade TEXT, UsableInfo_TargetLimitItemLevel TEXT, "
               + "UsableInfo_LimitLevel TEXT, Grade TEXT, MaxStackCount INTEGER DEFAULT 1, "
               + "MaxPossessionLimit INTEGER DEFAULT 0, src_file TEXT DEFAULT '', "
-              + "EquipInfo_BaseStatusId TEXT DEFAULT '')");
+              + "EquipInfo_BaseStatusId TEXT DEFAULT '', Disassemblable TEXT DEFAULT 'true')");
       st.execute("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL)");
       st.execute("CREATE TABLE IF NOT EXISTS equipment_level_status(level INTEGER, status_key TEXT, factor REAL)");
       st.execute("CREATE TABLE IF NOT EXISTS item_status_by_level(level INTEGER, attack_power REAL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+              + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+              + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,64,0,'GeneralInfo_CN.xml')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, scope TEXT, tab_value INTEGER)");
+      st.execute("DELETE FROM inventory_tab_map");
+      st.execute(
+          "INSERT INTO inventory_tab_map VALUES"
+              + "('EQUIPMENT_TAB','ROLE',0),('CONSUME_TAB','ROLE',1),('MATERIAL_TAB','ROLE',2)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS ItemDisassemblyInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT DEFAULT '')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS DisassemblyOutput("
+              + "row_id INTEGER PRIMARY KEY, _parent_row_id TEXT, _parent_table TEXT, "
+              + "_ordinal TEXT, ItemId TEXT, QuantityRange TEXT)");
+      st.execute("INSERT INTO ItemDisassemblyInfo VALUES(1,'Mat','')");
+      st.execute("INSERT INTO DisassemblyOutput VALUES(1,'1','ItemDisassemblyInfo','0','Mat','(1,1)')");
       st.execute(
           "INSERT INTO ItemInfo VALUES"
               + "(101,'Weapon_Reid_01','EQUIPMENT_TAB','MAIN_WEAPON','60',100.0,'true',NULL,NULL,'','','','','','','','RARE',1,0,'',''),"

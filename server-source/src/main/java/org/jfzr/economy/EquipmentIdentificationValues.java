@@ -479,8 +479,29 @@ final class EquipmentIdentificationValues {
     }
   }
 
+  static List<Long> listPendingInstanceIds(Connection connection, long owner) throws SQLException {
+    if (!TradeModels.tableExists(connection, "pending_reidentify_options")) {
+      return List.of();
+    }
+    var ids = new ArrayList<Long>();
+    String sql =
+        "SELECT instance_id FROM pending_reidentify_options "
+            + "WHERE character_id=? ORDER BY created_at_ms DESC, instance_id DESC";
+    try (var statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, owner);
+      try (var rows = statement.executeQuery()) {
+        while (rows.next()) {
+          ids.add(rows.getLong(1));
+        }
+      }
+    }
+    return ids;
+  }
+
   static int deletePending(Connection connection, long owner, long instanceId) throws SQLException {
-    ensurePendingTable(connection);
+    if (!TradeModels.tableExists(connection, "pending_reidentify_options")) {
+      return 0;
+    }
     return EconomyTransaction.change(
         connection,
         "DELETE FROM pending_reidentify_options WHERE character_id=? AND instance_id=?",
