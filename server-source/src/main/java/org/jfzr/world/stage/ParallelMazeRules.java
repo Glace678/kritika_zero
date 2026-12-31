@@ -7,8 +7,12 @@
 package org.jfzr.world.stage;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.random.RandomGenerator;
 
 public record ParallelMazeRules(
@@ -29,6 +33,15 @@ public record ParallelMazeRules(
       if (kinds.values().stream().filter(kind -> kind.steps().contains(key)).count() != 1) {
         throw new IllegalArgumentException("Missing or ambiguous maze type: " + key);
       }
+    }
+    if (buffs.stream().anyMatch(String::isBlank)) {
+      throw new IllegalArgumentException("Parallel maze buff pool cannot contain blank IDs");
+    }
+    boolean canRollBuffs = ranks.values().stream()
+        .anyMatch(rank -> rank.buffChance() > 0 && rank.buffCount().maximum() > 0);
+    if (canRollBuffs && buffs.isEmpty()) {
+      throw new IllegalArgumentException(
+          "Parallel maze buff pool cannot be empty when a rank can roll buffs");
     }
   }
 
@@ -227,6 +240,10 @@ public record ParallelMazeRules(
       return maze.rules().levels().get(step);
     }
 
+    /**
+     * 无状态静态抽样兼容入口，不追踪当前扇区、已访问集合或 Boss 单次进入锁定。
+     * 单局运行期必须通过 {@link #openSession()} 获取有状态 {@link RouteSession} 推进路线。
+     */
     public StageGraph.Sector next(int confirmedPoints, RandomGenerator random) {
       if (confirmedPoints < 0) {
         throw new IllegalArgumentException("Negative maze points");
@@ -235,6 +252,11 @@ public record ParallelMazeRules(
         return boss;
       }
       return choices.get(random.nextInt(choices.size()));
+    }
+
+    /** 为单局平行迷宫创建有状态路线会话推进器。 */
+    public RouteSession openSession() {
+      return new RouteSession(this);
     }
 
     public boolean timedOut(long elapsedNanos) {
@@ -246,6 +268,69 @@ public record ParallelMazeRules(
 
     public double rewardRate(long elapsedNanos) {
       return timedOut(elapsedNanos) ? maze.rules().timeoutRate() : 1.0;
+    }
+  }
+
+  /**
+   * 单局平行迷宫有状态路线会话推进器，追踪当前扇区、已访问普通扇区集合与 Boss 单次进入锁。
+   * 线程模型：本对象为单局有状态实例，非多线程共享对象，必须由单局事件循环或房间锁串行驱动，不得跨线程复用。
+   */
+  public static final class RouteSession {
+    private final Route route;
+    private StageGraph.Sector currentSector;
+    private final LinkedHashSet<String> visitedSectorIds = new LinkedHashSet<>();
+    private boolean bossEntered;
+
+    private RouteSession(Route route) {
+      this.route = Objects.requireNonNull(route, "route");
+    }
+
+    public StageGraph.Sector currentSector() {
+      return currentSector;
+    }
+
+    public Set<String> visitedSectorIds() {
+      return Collections.unmodifiableSet(new LinkedHashSet<>(visitedSectorIds));
+    }
+
+    public boolean bossEntered() {
+      return bossEntered;
+    }
+
+    public StageGraph.Sector next(int confirmedPoints, RandomGenerator random) {
+      if (confirmedPoints < 0) {
+        throw new IllegalArgumentException("Negative maze points");
+      }
+      Objects.requireNonNull(random, "random");
+      if (bossEntered) {
+        throw new IllegalStateException("Parallel maze boss sector already entered");
+      }
+      if (confirmedPoints >= route.maze().openingPoints()) {
+        bossEntered = true;
+        currentSector = route.boss();
+        return route.boss();
+      }
+      StageGraph.Sector selected = selectNormalSector(random);
+      currentSector = selected;
+      visitedSectorIds.add(selected.id());
+      return selected;
+    }
+
+    private StageGraph.Sector selectNormalSector(RandomGenerator random) {
+      List<StageGraph.Sector> unvisited = route.choices().stream()
+          .filter(sector -> !visitedSectorIds.contains(sector.id()))
+          .toList();
+      if (!unvisited.isEmpty()) {
+        return unvisited.get(random.nextInt(unvisited.size()));
+      }
+      String currentId = currentSector == null ? null : currentSector.id();
+      List<StageGraph.Sector> fallback = route.choices().stream()
+          .filter(sector -> !sector.id().equals(currentId))
+          .toList();
+      if (fallback.isEmpty()) {
+        throw new IllegalStateException("No non-reentrant maze sector available");
+      }
+      return fallback.get(random.nextInt(fallback.size()));
     }
   }
 }
