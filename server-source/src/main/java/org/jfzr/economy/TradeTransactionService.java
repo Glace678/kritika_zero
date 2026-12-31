@@ -228,9 +228,10 @@ public final class TradeTransactionService {
           ensureSchema(connection);
           requireActiveCharacter(connection, initiatorId);
           requireActiveCharacter(connection, partnerId);
+          long now = nowMillis() / 1000L;
+          expireStalePendingInTx(connection, now - pendingTtlSec());
           requireNoActiveTrade(connection, initiatorId);
           requireNoActiveTrade(connection, partnerId);
-          long now = nowMillis() / 1000L;
           String tradeId = "tr-" + initiatorId + "-" + UUID.randomUUID();
           EconomyTransaction.change(
               connection,
@@ -262,7 +263,7 @@ public final class TradeTransactionService {
           if (!accept) {
             return TradeSettlement.returnSession(connection, session);
           }
-          requireNoActiveTrade(connection, partnerId);
+          requireNoActiveTrade(connection, partnerId, tradeId);
           long now = nowMillis() / 1000L;
           int updated =
               EconomyTransaction.change(
@@ -496,11 +497,16 @@ public final class TradeTransactionService {
     }
     return TradeModels.runImmediate(db, connection -> {
       ensureSchema(connection);
-      String tradeId = findActiveTradeId(connection, characterId);
-      if (tradeId == null) {
-        return null;
+      TradeSession firstCancelled = null;
+      String tradeId;
+      while ((tradeId = findActiveTradeId(connection, characterId)) != null) {
+        TradeSession cancelled =
+            TradeSettlement.returnSession(connection, loadSession(connection, tradeId));
+        if (firstCancelled == null) {
+          firstCancelled = cancelled;
+        }
       }
-      return TradeSettlement.returnSession(connection, loadSession(connection, tradeId));
+      return firstCancelled;
     });
   }
 
@@ -646,7 +652,7 @@ public final class TradeTransactionService {
     if (names.isEmpty() || names.getFirst() == null || names.getFirst().isBlank()) {
       return null;
     }
-    String pendingSql = "SELECT trade_id FROM trade_sessions WHERE target_name=? "
+    String pendingSql = "SELECT trade_id FROM trade_sessions WHERE TRIM(target_name)=? "
         + "AND status='PENDING' ORDER BY created_at DESC LIMIT 1";
     List<String> pending = queryStringColumn(conn, pendingSql, names.getFirst().trim());
     return pending.isEmpty() ? null : pending.getFirst();

@@ -1793,7 +1793,7 @@ public final class PhaseDEconomyRegression {
 
   private static void testTradeTimeoutAutoSweep(Database db) throws Exception {
     exec(db, "INSERT INTO game_character(id,name,gold,dia,level) VALUES "
-        + "(4,'Dave',5000,1000,60),(5,'Eve',5000,1000,60)");
+        + "(4,'Dave',5000,1000,60),(5,'Eve',5000,1000,60),(6,'Frank',5000,1000,60)");
     var svc = new TradeTransactionService(db);
     AssetTotals initial = snapshotAssets(db);
     long now = Instant.now().getEpochSecond();
@@ -1805,7 +1805,7 @@ public final class PhaseDEconomyRegression {
     svc.putCurrency(1L, staleOpen.tradeId(), "GOLD", 300L);
     svc.putCurrency(1L, staleOpen.tradeId(), "DIA", 60L);
     svc.putItem(1L, staleOpen.tradeId(), aliceTab, aliceSlot, 1, 1001L);
-    var freshPending = svc.beginTrade(4L, "Eve");
+    var freshPending = svc.beginTrade(5L, "Frank");
 
     exec(db, "UPDATE trade_sessions SET updated_at=" + (now - 120L)
         + " WHERE trade_id='" + stalePending.tradeId() + "'");
@@ -1826,7 +1826,7 @@ public final class PhaseDEconomyRegression {
 
     var second = TradeTransactionService.expireStaleSessions(db, now, 60L, 300L);
     check(second.sessionsRolledBack() == 0, "timeout sweep idempotent");
-    svc.cancelTrade(4L, freshPending.tradeId());
+    svc.cancelTrade(5L, freshPending.tradeId());
   }
 
   @SuppressWarnings("unchecked")
