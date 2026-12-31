@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整装配后仅运行自有合成夹具的正常往返。
 package org.jfzr.crypto;
 
+import java.util.function.IntFunction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -13,36 +14,50 @@ public final class CryptorFactory {
   private CryptorFactory() {}
 
   public static ICryptor clientUplink(int clientUplinkIndex) {
-    try {
-      return SboxCryptor.forClientUplink(clientUplinkIndex);
-    } catch (RuntimeException runtimeException) {
-      log.error(
-          "DefaultCryptor(上行解密) 初始化失败，拒绝明文降级: {}",
-          runtimeException.getMessage(),
-          runtimeException);
-      if (runtimeException instanceof IllegalStateException illegalState) {
-        throw illegalState;
-      }
-      throw new IllegalStateException(
-          "DefaultCryptor(上行解密) 初始化失败: " + runtimeException.getMessage(),
-          runtimeException);
-    }
+    return clientUplink(clientUplinkIndex, SboxCryptor::forClientUplink);
   }
 
   public static ICryptor serverDownlink(int serverDownlinkIndex) {
+    return serverDownlink(serverDownlinkIndex, SboxCryptor::forServerDownlink);
+  }
+
+  static ICryptor clientUplink(int key, IntFunction<ICryptor> supplier) {
+    return create("上行解密", key, supplier);
+  }
+
+  static ICryptor serverDownlink(int key, IntFunction<ICryptor> supplier) {
+    return create("下行加密", key, supplier);
+  }
+
+  private static ICryptor create(String direction, int key, IntFunction<ICryptor> supplier) {
+    if (supplier == null) {
+      log.error("DefaultCryptor({}) 构造器为空，拒绝明文降级", direction);
+      throw new IllegalStateException("DefaultCryptor(" + direction + ") 构造器为空");
+    }
+
+    ICryptor cryptor;
     try {
-      return SboxCryptor.forServerDownlink(serverDownlinkIndex);
+      cryptor = supplier.apply(key);
     } catch (RuntimeException runtimeException) {
       log.error(
-          "DefaultCryptor(下行加密) 初始化失败，拒绝明文降级: {}",
+          "DefaultCryptor({}) 不可用，拒绝明文降级: {}",
+          direction,
           runtimeException.getMessage(),
           runtimeException);
       if (runtimeException instanceof IllegalStateException illegalState) {
         throw illegalState;
       }
       throw new IllegalStateException(
-          "DefaultCryptor(下行加密) 初始化失败: " + runtimeException.getMessage(),
+          "DefaultCryptor(" + direction + ") 不可用: " + runtimeException.getMessage(),
           runtimeException);
     }
+
+    if (cryptor == null || cryptor.isIdentity()) {
+      String detail = cryptor == null ? "返回空实例" : "返回明文转换器(" + cryptor.name() + ")";
+      log.error("DefaultCryptor({}) 非法实现({})，拒绝明文降级", direction, detail);
+      throw new IllegalStateException("DefaultCryptor(" + direction + ") 非法实现: " + detail);
+    }
+
+    return cryptor;
   }
 }
