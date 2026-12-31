@@ -19,6 +19,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
@@ -64,7 +65,9 @@ public final class StageSettlementAtomicOpenRegression {
       verifyScenarioAMissingRunIdFailClosed(sync, session, channel, db);
       verifyScenarioBAtomicRollbackAndErrorSeparation(ctx, sync, dao, session, channel, db);
       verifyScenarioCReplayConcurrencyAndCrossProtocolMutex(sync, dao, session, channel, db);
-      System.out.println("PASS StageSettlementAtomicOpenRegression all scenarios (A/B/C) verified");
+      verifyScenarioDTransientFailureRecoveryAndBoundedRetry(resources, solo);
+      System.out.println(
+          "PASS StageSettlementAtomicOpenRegression all scenarios (A/B/C/D transient retry) verified");
     } finally {
       channel.finishAndReleaseAll();
       if (ctx != null) {
@@ -199,6 +202,237 @@ public final class StageSettlementAtomicOpenRegression {
     require(countWhere(db, "stage_settlement_run",
         "character_id=1 AND run_id='" + runId + "' AND claimed_at IS NOT NULL") == 1,
         "claimed_at must be committed for 0x3BBF cross-protocol mutual exclusion");
+  }
+
+  private static void verifyScenarioDTransientFailureRecoveryAndBoundedRetry(
+      Path resources, SoloBalance solo) throws Exception {
+    verifyD1PendingRecoveryVsConfigNoRetry(resources, solo);
+    verifyD2DelayedAutoOpenWithoutCombatPackets(resources, solo);
+    verifyD3ScheduledRetryInvalidation(resources, solo);
+    verifyD4BoundedRetriesUnderPersistentFailure(resources, solo);
+  }
+
+  private static void verifyD1PendingRecoveryVsConfigNoRetry(Path resources, SoloBalance solo)
+      throws Exception {
+    try (var env = TransientEnv.open(resources, solo)) {
+      StageCombatState combat = env.session.stageRoom().combat();
+      long claim = reserveOnOwner(combat, env.channel);
+      require(claim >= 0, "D1 precondition: initial reserveSettlement must succeed");
+      require(reserveOnOwner(combat, env.channel) < 0,
+          "D1 precondition: pending must be false after reserve");
+
+      env.session.dungeonRunId("run-d1-transient");
+      execSql(env.db, "CREATE TRIGGER abort_d1 BEFORE INSERT ON character_stage_clear "
+          + "BEGIN SELECT RAISE(ABORT,'transient sqlite lock'); END");
+      try {
+        env.sync.open(env.session);
+      } finally {
+        execSql(env.db, "DROP TRIGGER abort_d1");
+      }
+      env.channel.runPendingTasks();
+      require(drainOpcodes(env.channel).isEmpty(), "D1 transient failure must not emit packets");
+      assertZeroSettlementRows(env.db, "D1 transient failure");
+
+      long reclaimed = reserveOnOwner(combat, env.channel, claim);
+      require(reclaimed == claim + 1,
+          "D1 transient failure must restore pending=true at retryEpoch=" + claim
+              + ", got " + reclaimed);
+
+      // B4 RewardConfigurationException must NOT restore pending or schedule retries.
+      env.session.currentStage(STAGE_NO_RULE);
+      env.session.dungeonRunId("run-d1-missing-config");
+      env.sync.open(env.session);
+      List<Integer> configOps = drainOpcodes(env.channel);
+      require(configOps.contains(3695) && !configOps.contains(StageSettlementCodec.CLEAR),
+          "D1 B4 missing config must emit 3695 only, got " + configOps);
+      require(reserveOnOwner(combat, env.channel, reclaimed) < 0,
+          "D1 B4 missing config must NOT restore pending=true");
+      advanceAndRun(env.channel, 2000L);
+      require(drainOpcodes(env.channel).isEmpty(),
+          "D1 B4 missing config must NOT schedule any retry");
+      assertZeroSettlementRows(env.db, "D1 B4 missing config");
+    }
+  }
+
+  private static void verifyD2DelayedAutoOpenWithoutCombatPackets(
+      Path resources, SoloBalance solo) throws Exception {
+    try (var env = TransientEnv.open(resources, solo)) {
+      StageCombatState combat = env.session.stageRoom().combat();
+      long claim = reserveOnOwner(combat, env.channel);
+      require(claim >= 0, "D2 precondition: reserveSettlement must succeed");
+      env.session.dungeonRunId("run-d2-auto-open");
+      env.session.stageRoom().metrics().kill(3000L);
+
+      execSql(env.db, "CREATE TRIGGER abort_d2 BEFORE INSERT ON character_stage_clear "
+          + "BEGIN SELECT RAISE(ABORT,'transient write busy'); END");
+      try {
+        env.sync.open(env.session);
+      } finally {
+        execSql(env.db, "DROP TRIGGER abort_d2");
+      }
+      require(drainOpcodes(env.channel).isEmpty(), "D2 initial failure must emit zero packets");
+      assertZeroSettlementRows(env.db, "D2 initial failure");
+
+      // Advance EmbeddedChannel without sending any combat packets -> delayed retry auto-opens.
+      advanceAndRun(env.channel, 250L);
+      List<Integer> retryOps = drainOpcodes(env.channel);
+      require(retryOps.contains(StageSettlementCodec.CLEAR) && !retryOps.contains(3695),
+          "D2 delayed retry must emit CLEAR without 3695, got " + retryOps);
+      require(countRows(env.db, "stage_settlement_run") == 1,
+          "D2 delayed retry must commit 1 stage_settlement_run");
+      require(countRows(env.db, "character_stage_clear") == 1,
+          "D2 delayed retry must commit 1 character_stage_clear");
+      require(scalar(env.db, "SELECT sum(count) FROM p4_daily_counter") == 1,
+          "D2 delayed retry must increment p4_daily_counter once");
+
+      // Advancing further must not emit duplicate CLEAR packets.
+      advanceAndRun(env.channel, 2000L);
+      require(drainOpcodes(env.channel).isEmpty(), "D2 must not emit duplicate CLEAR after open");
+    }
+  }
+
+  private static void verifyD3ScheduledRetryInvalidation(Path resources, SoloBalance solo)
+      throws Exception {
+    // D3a: External path claims retryEpoch before scheduled retry fires.
+    try (var env = TransientEnv.open(resources, solo)) {
+      StageCombatState combat = env.session.stageRoom().combat();
+      long claim = reserveOnOwner(combat, env.channel);
+      env.session.dungeonRunId("run-d3-external-claim");
+      injectSingleTransientFailure(env, "abort_d3a");
+      require(reserveOnOwner(combat, env.channel, claim) == claim + 1,
+          "D3a external path must be able to claim restored retryEpoch");
+      advanceAndRun(env.channel, 2000L);
+      require(drainOpcodes(env.channel).isEmpty(), "D3a stale retry must emit zero packets");
+      assertZeroSettlementRows(env.db, "D3a external claim");
+    }
+
+    // D3b: dungeonRunId switches before scheduled retry fires.
+    try (var env = TransientEnv.open(resources, solo)) {
+      reserveOnOwner(env.session.stageRoom().combat(), env.channel);
+      env.session.dungeonRunId("run-d3-before-switch");
+      injectSingleTransientFailure(env, "abort_d3b");
+      env.session.dungeonRunId("run-d3-after-switch");
+      advanceAndRun(env.channel, 2000L);
+      require(drainOpcodes(env.channel).isEmpty(), "D3b switched runId retry must emit zero packets");
+      assertZeroSettlementRows(env.db, "D3b runId switch");
+    }
+
+    // D3c: Room replaced (leaveStageRoom / reopen) before scheduled retry fires.
+    try (var env = TransientEnv.open(resources, solo)) {
+      reserveOnOwner(env.session.stageRoom().combat(), env.channel);
+      env.session.dungeonRunId("run-d3-reopen");
+      injectSingleTransientFailure(env, "abort_d3c");
+      env.session.leaveStageRoom();
+      advanceAndRun(env.channel, 2000L);
+      require(drainOpcodes(env.channel).isEmpty(), "D3c left room retry must emit zero packets");
+      assertZeroSettlementRows(env.db, "D3c room reopen");
+    }
+  }
+
+  private static void verifyD4BoundedRetriesUnderPersistentFailure(
+      Path resources, SoloBalance solo) throws Exception {
+    try (var env = TransientEnv.open(resources, solo)) {
+      StageCombatState combat = env.session.stageRoom().combat();
+      long claim = reserveOnOwner(combat, env.channel);
+      env.session.dungeonRunId("run-d4-persistent");
+      execSql(env.db, "CREATE TRIGGER abort_d4 BEFORE INSERT ON character_stage_clear "
+          + "BEGIN SELECT RAISE(ABORT,'persistent sqlite error'); END");
+      try {
+        env.sync.open(env.session);
+        require(combat.settlementEpoch() == claim, "D4 initial failure keeps epoch=" + claim);
+
+        advanceAndRun(env.channel, 250L);
+        require(combat.settlementEpoch() == claim + 1, "D4 retry 1 must advance epoch by 1");
+
+        advanceAndRun(env.channel, 500L);
+        require(combat.settlementEpoch() == claim + 2, "D4 retry 2 must advance epoch by 2");
+
+        advanceAndRun(env.channel, 1000L);
+        require(combat.settlementEpoch() == claim + 3, "D4 retry 3 must advance epoch by 3");
+
+        // Retry budget (MAX_OPEN_RETRIES = 3) exhausted: no more scheduled retries.
+        advanceAndRun(env.channel, 5000L);
+        require(combat.settlementEpoch() == claim + 3,
+            "D4 must stop scheduling after MAX_OPEN_RETRIES, epoch=" + combat.settlementEpoch());
+        require(env.channel.runScheduledPendingTasks() == -1L,
+            "D4 no scheduled tasks may remain after retry budget exhaustion");
+        require(drainOpcodes(env.channel).isEmpty(), "D4 persistent failure must emit zero packets");
+        assertZeroSettlementRows(env.db, "D4 persistent failure");
+        require(reserveOnOwner(combat, env.channel, claim + 3) == claim + 4,
+            "D4 pending=true must remain preserved after retry exhaustion");
+      } finally {
+        execSql(env.db, "DROP TRIGGER abort_d4");
+      }
+    }
+  }
+
+  private static void injectSingleTransientFailure(TransientEnv env, String triggerName)
+      throws Exception {
+    execSql(env.db, "CREATE TRIGGER " + triggerName + " BEFORE INSERT ON character_stage_clear "
+        + "BEGIN SELECT RAISE(ABORT,'transient failure'); END");
+    try {
+      env.sync.open(env.session);
+    } finally {
+      execSql(env.db, "DROP TRIGGER " + triggerName);
+    }
+    require(drainOpcodes(env.channel).isEmpty(), triggerName + " failure must emit zero packets");
+  }
+
+  private static long reserveOnOwner(StageCombatState combat, EmbeddedChannel channel) {
+    return reserveOnOwner(combat, channel, combat.settlementEpoch());
+  }
+
+  private static long reserveOnOwner(StageCombatState combat, EmbeddedChannel channel, long epoch) {
+    long[] result = new long[] {-1L};
+    channel.eventLoop().execute(() -> result[0] = combat.reserveSettlement(epoch));
+    channel.runPendingTasks();
+    return result[0];
+  }
+
+  private static void advanceAndRun(EmbeddedChannel channel, long delayMs) {
+    channel.advanceTimeBy(delayMs, TimeUnit.MILLISECONDS);
+    channel.runScheduledPendingTasks();
+    channel.runPendingTasks();
+  }
+
+  private static final class TransientEnv implements AutoCloseable {
+    final Path dir;
+    final EmbeddedChannel channel;
+    final Database db;
+    final GameContext ctx;
+    final StageSettlementSync sync;
+    final Session session;
+
+    private TransientEnv(Path dir, EmbeddedChannel channel, Database db, GameContext ctx,
+        StageSettlementSync sync, Session session) {
+      this.dir = dir;
+      this.channel = channel;
+      this.db = db;
+      this.ctx = ctx;
+      this.sync = sync;
+      this.session = session;
+    }
+
+    static TransientEnv open(Path resources, SoloBalance solo) throws Exception {
+      Path dir = Files.createTempDirectory("settlement-transient-retry-");
+      Path dbPath = dir.resolve("test.db");
+      EmbeddedChannel channel = new EmbeddedChannel();
+      Database db = new Database(dbPath.toString(), solo);
+      seedMinimalDb(db);
+      ServerConfig config = buildConfig(dbPath, resources.toString(), solo);
+      NpcClassifier.bindSources(resources.toString(), db);
+      GameContext ctx = constructContext(config, db);
+      StageSettlementSync sync = new StageSettlementSync(ctx);
+      Session session = createBossClearedSession(ctx, channel);
+      return new TransientEnv(dir, channel, db, ctx, sync, session);
+    }
+
+    @Override
+    public void close() throws Exception {
+      channel.finishAndReleaseAll();
+      ctx.close();
+      deleteRecursively(dir);
+    }
   }
 
   private static void runConcurrentClaims(StageSettlementDao dao, String runId, int threads)
