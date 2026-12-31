@@ -2374,10 +2374,18 @@ final class P12EntitlementTransactions {
     if (!TradeModels.tableExists(connection, "cash_purchase_log")) {
       return new long[] {0L, 0L};
     }
-    String sql =
-        "SELECT COUNT(*), COALESCE(SUM(price_point), 0)"
-            + " FROM cash_purchase_log WHERE account_id = ? AND result = 'OK'";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+    Set<String> cols = P12EntitlementCatalogGuard.loadColumns(connection, "cash_purchase_log");
+    StringBuilder sql =
+        new StringBuilder(
+            "SELECT COUNT(*), COALESCE(SUM(price_point), 0)"
+                + " FROM cash_purchase_log WHERE account_id = ? AND result = 'OK'");
+    if (cols.contains("refund_storage_id")) {
+      sql.append(" AND refund_storage_id IS NULL");
+    }
+    if (cols.contains("refunded_at")) {
+      sql.append(" AND refunded_at IS NULL");
+    }
+    try (PreparedStatement stmt = connection.prepareStatement(sql.toString())) {
       stmt.setLong(1, accountId);
       try (ResultSet rows = stmt.executeQuery()) {
         return rows.next() ? new long[] {rows.getLong(1), rows.getLong(2)} : new long[] {0L, 0L};
@@ -2395,7 +2403,8 @@ final class P12EntitlementTransactions {
             + " COALESCE(SUM(CASE WHEN status = 'PENDING' THEN rebate_points ELSE 0 END), 0),"
             + " COALESCE(SUM(CASE WHEN status = 'CLAIMED' THEN rebate_points ELSE 0 END), 0),"
             + " COALESCE(MAX(created_at), 0)"
-            + " FROM p12_cashshop_point_ledger WHERE account_id = ? AND status <> 'VOIDED'";
+            + " FROM p12_cashshop_point_ledger"
+            + " WHERE account_id = ? AND status IN ('PENDING', 'CLAIMED')";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
       try (ResultSet rows = stmt.executeQuery()) {
@@ -2539,13 +2548,14 @@ final class P12EntitlementTransactions {
   }
 
   private static int pointLedgerStatusCode(String status) {
-    if ("CLAIMED".equalsIgnoreCase(status)) {
+    String normalized = status == null ? "" : status.trim().toUpperCase(Locale.ROOT);
+    if ("PENDING".equals(normalized)) {
+      return STATUS_PENDING;
+    }
+    if ("CLAIMED".equals(normalized)) {
       return STATUS_CLAIMED;
     }
-    if ("VOIDED".equalsIgnoreCase(status)) {
-      return STATUS_VOIDED;
-    }
-    return STATUS_PENDING;
+    return STATUS_VOIDED;
   }
 
   static P12EconomyService.RebateClaimResult claimPendingRebatesAtomic(
