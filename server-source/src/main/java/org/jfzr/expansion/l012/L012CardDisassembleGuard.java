@@ -1,5 +1,5 @@
-// 【模块职责】统一 0x9510 单卡分解、0xF3B8 批量分解与 0x544F 升星的底卡保底守卫与原子事务扣减。
-// 【上下游】由 L012CardProtocolRouter 或测试入口调用；读写 account_login_card、p9_traits 与 p9_card_deck_summary。
+// 【模块职责】统一 0x9510 单卡分解、0xF3B8 批量分解与 0x544F 升星的底卡保底守卫、协同摘要重算与缓存失效。
+// 【上下游】由 L012CardProtocolRouter 或测试入口调用；委托 L012CardDeckPresetService 刷新摘要并失效 CollectionPassiveService。
 // 【线程模型与不变量】所有写路径在 WriteTxn(BEGIN IMMEDIATE) 串行写锁内执行；始终强制 count>n 保留至少 1 张图鉴底卡，禁止归零 DELETE。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更后执行 L012DisassembleConcurrencyTest 与 LoopG07CollectionSoulRegression。
 package org.jfzr.expansion.l012;
@@ -8,10 +8,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.feature.CardDeckSupport;
 import org.jfzr.feature.CollectionPassiveService;
@@ -28,8 +24,6 @@ public final class L012CardDisassembleGuard {
     "LOW", "MIDDLE", "HIGH", "RARE", "LEGENDARY", "MYTH"
   };
 
-  private record DeckSlotRow(int level, int wins, int draws, int losses, String cardId) {}
-
   private L012CardDisassembleGuard() {}
 
   public static int disassembleCard(
@@ -41,14 +35,16 @@ public final class L012CardDisassembleGuard {
       String resourceRoot)
       throws SQLException {
     require(db != null, "Database must not be null");
+    int result;
     try (Connection connection = db.open();
         WriteTxn tx = WriteTxn.withFiveSecondWait(connection)) {
-      int result =
+      result =
           disassembleCardInTxn(
               connection, ownerCharacterId, accountId, cardId, requestedCount, resourceRoot);
       tx.commit();
-      return result;
     }
+    CollectionPassiveService.invalidateAccount(accountId);
+    return result;
   }
 
   public static int disassembleCardInTxn(
@@ -87,14 +83,16 @@ public final class L012CardDisassembleGuard {
       Database db, long ownerCharacterId, long accountId, int gradeIndex, String resourceRoot)
       throws SQLException {
     require(db != null, "Database must not be null");
+    int result;
     try (Connection connection = db.open();
         WriteTxn tx = WriteTxn.withFiveSecondWait(connection)) {
-      int result =
+      result =
           disassembleAllByGradeInTxn(
               connection, ownerCharacterId, accountId, gradeIndex, resourceRoot);
       tx.commit();
-      return result;
     }
+    CollectionPassiveService.invalidateAccount(accountId);
+    return result;
   }
 
   public static int disassembleAllByGradeInTxn(
@@ -127,12 +125,14 @@ public final class L012CardDisassembleGuard {
       Database db, long accountId, String cardId, int consumeCount, String resourceRoot)
       throws SQLException {
     require(db != null, "Database must not be null");
+    int result;
     try (Connection connection = db.open();
         WriteTxn tx = WriteTxn.withFiveSecondWait(connection)) {
-      int result = upgradeCardStarInTxn(connection, accountId, cardId, consumeCount, resourceRoot);
+      result = upgradeCardStarInTxn(connection, accountId, cardId, consumeCount, resourceRoot);
       tx.commit();
-      return result;
     }
+    CollectionPassiveService.invalidateAccount(accountId);
+    return result;
   }
 
   public static int upgradeCardStarInTxn(
@@ -192,104 +192,7 @@ public final class L012CardDisassembleGuard {
 
   private static void refreshDeckSummaryIfPresent(
       Connection connection, long accountId, String resourceRoot) throws SQLException {
-    if (!tableExists(connection, "p9_card_deck_slot")
-        || !tableExists(connection, "p9_card_deck_summary")) {
-      return;
-    }
-    List<DeckSlotRow> slots = readDeckSlots(connection, accountId);
-    Map<String, Map<String, Double>> catalog = CollectionPassiveService.cardCatalog(resourceRoot);
-    Map<String, Double> passiveTotals = new LinkedHashMap<>();
-    int totalLevel = 0;
-    int totalWins = 0;
-    int totalDraws = 0;
-    int totalLosses = 0;
-    for (DeckSlotRow slot : slots) {
-      totalLevel = Math.addExact(totalLevel, slot.level());
-      totalWins = Math.addExact(totalWins, slot.wins());
-      totalDraws = Math.addExact(totalDraws, slot.draws());
-      totalLosses = Math.addExact(totalLosses, slot.losses());
-      Map<String, Double> stats = catalog.get(slot.cardId());
-      if (stats != null) {
-        mergeFiniteStats(passiveTotals, stats);
-      }
-    }
-    writeDeckSummary(
-        connection, accountId, slots.size(), totalLevel, totalWins, totalDraws, totalLosses,
-        passiveTotals);
-  }
-
-  private static List<DeckSlotRow> readDeckSlots(Connection connection, long accountId)
-      throws SQLException {
-    List<DeckSlotRow> rows = new ArrayList<>();
-    String sql =
-        "SELECT c.level, c.win_count, c.draw_count, c.lose_count, s.card_id"
-            + " FROM p9_card_deck_slot s JOIN account_login_card c"
-            + " ON c.account_id=s.account_id AND c.card_id=s.card_id"
-            + " WHERE s.account_id=? ORDER BY s.slot_index";
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, accountId);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          rows.add(
-              new DeckSlotRow(
-                  rs.getInt(1), rs.getInt(2), rs.getInt(3), rs.getInt(4), rs.getString(5)));
-        }
-      }
-    }
-    return rows;
-  }
-
-  private static void writeDeckSummary(
-      Connection connection,
-      long accountId,
-      int equippedCount,
-      int totalLevel,
-      int totalWins,
-      int totalDraws,
-      int totalLosses,
-      Map<String, Double> passiveTotals)
-      throws SQLException {
-    exec(connection, "DELETE FROM p9_card_deck_summary WHERE account_id=?", accountId);
-    writeMetric(connection, accountId, "equipped_count", equippedCount, 0);
-    writeMetric(connection, accountId, "total_star_level", totalLevel, 0);
-    writeMetric(connection, accountId, "total_wins", totalWins, 0);
-    writeMetric(connection, accountId, "total_draws", totalDraws, 0);
-    writeMetric(connection, accountId, "total_losses", totalLosses, 0);
-    for (var entry : passiveTotals.entrySet()) {
-      writeMetric(connection, accountId, entry.getKey(), entry.getValue(), 1);
-    }
-  }
-
-  private static void mergeFiniteStats(Map<String, Double> target, Map<String, Double> delta) {
-    for (var entry : delta.entrySet()) {
-      double next = target.getOrDefault(entry.getKey(), 0.0) + entry.getValue();
-      require(Double.isFinite(next), "Non-finite passive stat value");
-      target.put(entry.getKey(), next);
-    }
-  }
-
-  private static void writeMetric(
-      Connection connection, long accountId, String key, double value, int isStaticStat)
-      throws SQLException {
-    exec(
-        connection,
-        "INSERT INTO p9_card_deck_summary(account_id,stat_key,stat_value,is_static_stat)"
-            + " VALUES(?,?,?,?)",
-        accountId,
-        key,
-        value,
-        isStaticStat);
-  }
-
-  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
-    try (PreparedStatement ps =
-        connection.prepareStatement(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
-      ps.setString(1, tableName);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
+    L012CardDeckPresetService.refreshDeckSummaryInTxn(connection, accountId, resourceRoot);
   }
 
   private static int exec(Connection connection, String sql, Object... args) throws SQLException {

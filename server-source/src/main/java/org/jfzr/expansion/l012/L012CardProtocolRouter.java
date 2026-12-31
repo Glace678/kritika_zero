@@ -9,6 +9,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import org.jfzr.data.Database;
+import org.jfzr.feature.CollectionPassiveService;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.Phase9Wire;
 
@@ -36,13 +37,16 @@ public final class L012CardProtocolRouter {
     if (!supports(op)) {
       throw new IllegalArgumentException("Unsupported L012 card opcode: 0x" + Integer.toHexString(op));
     }
+    long accountId;
+    int result;
     try (Connection connection = db.open();
         WriteTxn tx = WriteTxn.withFiveSecondWait(connection)) {
-      long accountId = resolveAccountId(connection, ownerCharacterId);
-      int result = dispatchInTxn(connection, ownerCharacterId, accountId, request, resourceRoot);
+      accountId = resolveAccountId(connection, ownerCharacterId);
+      result = dispatchInTxn(connection, ownerCharacterId, accountId, request, resourceRoot);
       tx.commit();
-      return result;
     }
+    CollectionPassiveService.invalidateAccount(accountId);
+    return result;
   }
 
   public static int dispatchInTxn(

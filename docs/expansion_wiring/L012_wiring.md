@@ -82,13 +82,13 @@ L012CardSynergyCalculator.SynergyResult synergy = L012CardDeckPresetService.eval
 
 ## 3. 自动对战 `0x034B` 选牌拥有权守卫挂载（2 行接入）
 
-在 `org.jfzr.pvp.arena.autobattle.CardSelection#select` 校验 `eligible(id)` 之后、写入 `p14_auto_card` 之前接入拥有权与白名单守卫：
+在 `org.jfzr.pvp.arena.autobattle.CardSelection#select` 校验 `eligible(id)` 之后、写入 `p14_auto_card` 之前接入拥有权与白名单守卫（拒绝时通过 `SocialBody.require(...)` 抛出 `BusinessRejectionException`，由 `AutoBattleRooms.apply()` 统一转为协议拒单）：
 
 ```java
-// 1) 传入当前事务连接与玩家 accountId，仅在 add==true 时强制校验 RandomCardInfo 白名单与 account_login_card.count>0
-L012AutoBattleOwnershipGuard.verifySelectionAllowed(connection, player.account(), id, add);
+// 1) 传入当前 RoomSql（或事务 Connection）、玩家 accountId 与 AutoBattleRules 卡池，仅在 add==true 时强制校验白名单与 account_login_card.count>0
+L012AutoBattleOwnershipGuard.verifySelectionAllowed(store, player.account(), id, add, rules.cards().keySet());
 // 2) 若在锁定整副卡组 (finish) 前做全量复核，可批量校验全部已选 cardId
-L012AutoBattleOwnershipGuard.verifyOwnedCards(connection, player.account(), selectedCardIds);
+L012AutoBattleOwnershipGuard.verifyOwnedCards(store, player.account(), mine.stream().map(Placement::cardId).toList(), rules.cards().keySet());
 ```
 
 ## 4. 零数据损回滚指引
