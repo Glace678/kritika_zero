@@ -269,7 +269,7 @@ final class GmMailOperations {
                 + " COALESCE(SUM(m.quantity), 0) AS used_qty"
                 + " FROM p9_gm_mail_dispatches d"
                 + " JOIN track2_mail m ON m.id = d.mail_id"
-                + " WHERE lower(d.actor) = ? AND d.sent_at >= ?",
+                + " WHERE d.actor = ? AND d.sent_at >= ?",
             actorKey,
             windowStartSec);
     if (usageRows.isEmpty()) {
@@ -413,10 +413,11 @@ final class GmMailOperations {
     long batchMilestone = -batchToken;
     String batchId = BATCH_ID_PREFIX + batchToken;
     List<Long> mailIds = new ArrayList<>(recipients.size());
+    String actorKey = GmMailQuota.actorKey(user);
     for (long rid : recipients) {
       mailIds.add(
           insertDispatchedMail(
-              connection, rid, user.user(), batchMilestone, at, title, message, gold, item, qty));
+              connection, rid, actorKey, batchMilestone, at, title, message, gold, item, qty));
     }
     Map<String, Object> after =
         Map.of(

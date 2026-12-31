@@ -516,7 +516,7 @@ public final class LiveGmOperator {
   }
 
   static String normalizeGmAccount(String account) {
-    return GmDataOperations.normalizeGmAccount(account);
+    return normalizeAccountKey(account);
   }
 
   private static int gmRolePrivilegeRank(String role) {
@@ -577,18 +577,22 @@ public final class LiveGmOperator {
       throws Exception {
     ensureSchema(conn);
     String normalizedAccount = normalizeGmAccount(account);
-    var existing =
-        rows(
-            conn,
-            "SELECT account, role FROM p9_gm_roles WHERE LOWER(account)=? "
-                + "ORDER BY granted_at DESC, rowid DESC",
-            normalizedAccount);
-    String beforeRole = selectBeforeRole(existing);
-    update(
-        conn,
-        "DELETE FROM p9_gm_roles WHERE LOWER(account)=? AND account COLLATE BINARY <> ?",
-        normalizedAccount,
-        normalizedAccount);
+    List<Map<String, Object>> matching = new ArrayList<>();
+    for (var row :
+        rows(conn, "SELECT account, role FROM p9_gm_roles ORDER BY granted_at DESC, rowid DESC")) {
+      Object rawAccount = row.get("account");
+      if (rawAccount != null
+          && normalizedAccount.equals(normalizeGmAccount(String.valueOf(rawAccount)))) {
+        matching.add(row);
+      }
+    }
+    String beforeRole = selectBeforeRole(matching);
+    for (var row : matching) {
+      String rawAccount = String.valueOf(row.get("account"));
+      if (!normalizedAccount.equals(rawAccount)) {
+        update(conn, "DELETE FROM p9_gm_roles WHERE account = ?", rawAccount);
+      }
+    }
     update(conn,
         "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?) "
             + "ON CONFLICT(account) DO UPDATE SET role=excluded.role,granted_at=excluded.granted_at,granted_by=excluded.granted_by",
@@ -856,25 +860,35 @@ public final class LiveGmOperator {
     if (normalizedAccount.isEmpty()) {
       return null;
     }
-    return sql.read(
-        conn -> {
-          if (scalar(
-                  conn,
-                  "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_gm_roles'")
-              == 0) {
-            return null;
-          }
-          var found =
-              rows(
-                  conn,
-                  "SELECT role FROM p9_gm_roles WHERE LOWER(account)=? "
-                      + "ORDER BY granted_at DESC, rowid DESC LIMIT 1",
-                  normalizedAccount);
-          if (found.isEmpty()) {
-            return null;
-          }
-          return AdminAuth.Role.valueOf(String.valueOf(found.getFirst().get("role")));
-        });
+    return sql.read(conn -> lookupGmRoleInConn(conn, normalizedAccount));
+  }
+
+  private static AdminAuth.Role lookupGmRoleInConn(Connection conn, String normalizedAccount)
+      throws SQLException {
+    if (scalar(
+            conn,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_gm_roles'")
+        == 0) {
+      return null;
+    }
+    var exact =
+        rows(
+            conn,
+            "SELECT role FROM p9_gm_roles WHERE account = ? "
+                + "ORDER BY granted_at DESC, rowid DESC LIMIT 1",
+            normalizedAccount);
+    if (!exact.isEmpty()) {
+      return AdminAuth.Role.valueOf(String.valueOf(exact.getFirst().get("role")));
+    }
+    for (var row :
+        rows(conn, "SELECT account, role FROM p9_gm_roles ORDER BY granted_at DESC, rowid DESC")) {
+      Object rawAccount = row.get("account");
+      if (rawAccount != null
+          && normalizedAccount.equals(normalizeGmAccount(String.valueOf(rawAccount)))) {
+        return AdminAuth.Role.valueOf(String.valueOf(row.get("role")));
+      }
+    }
+    return null;
   }
 
   private void recordDeniedGmAttempt(String account, long charId, String sub, String raw)
