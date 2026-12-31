@@ -30,6 +30,7 @@ import org.slf4j.LoggerFactory;
 
 public final class AuctionEscrow {
   public static final String AUCTION_FEE_SINK = "auction_fee";
+  private static final String ORPHAN_ESCROW_SINK = "orphan_escrow";
   private static final Logger log = LoggerFactory.getLogger(AuctionEscrow.class);
   private static final String AUCTION_SENDER = "拍卖行";
   private static final String GOLD_DELTA_SQL = """
@@ -365,6 +366,18 @@ public final class AuctionEscrow {
     }
   }
 
+  private static boolean sellerRowExists(Connection conn, long characterId) throws SQLException {
+    if (characterId <= 0L) {
+      return false;
+    }
+    try (var query = conn.prepareStatement("SELECT 1 FROM game_character WHERE id=? LIMIT 1")) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
   private static void release(Connection connection, Lot lot, int left) throws SQLException {
     int prior = lot.stock().qty();
     if (left > 0) {
@@ -388,6 +401,22 @@ public final class AuctionEscrow {
     String posted = "SELECT gold FROM game_character WHERE id=?";
     require(scalar(connection, posted, buyer) == buyerBalance);
     long seller = lot.seller();
+    if (!sellerRowExists(connection, seller)) {
+      ledger.consume(buyer, ORPHAN_ESCROW_SINK, "GOLD", 0, net, buyerBalance + fee);
+      log.warn(
+          "Material auction settled for hard-deleted seller; net proceeds forfeited to orphan escrow: oid={} seller={} buyer={} net={} fee={}",
+          lot.oid(), seller, buyer, net, fee);
+    } else {
+      creditActiveSeller(connection, ledger, lot, buyer, seller, net, fee, buyerBalance, posted);
+    }
+    if (fee > 0) {
+      ledger.consume(buyer, AUCTION_FEE_SINK, "GOLD", 0, fee, buyerBalance);
+    }
+  }
+
+  private static void creditActiveSeller(
+      Connection connection, UnifiedGameLedgerRepository ledger, Lot lot, long buyer,
+      long seller, long net, long fee, long buyerBalance, String posted) throws SQLException {
     String readGoldSql = TradeModels.columnExists(connection, "game_character", "delete_at")
         ? READ_GOLD_ACTIVE_SQL : READ_GOLD_SQL;
     long sellerCurrent = scalar(connection, readGoldSql, seller);
@@ -395,19 +424,16 @@ public final class AuctionEscrow {
       long sellerBalance = scalar(connection, GOLD_DELTA_SQL, net, seller);
       require(scalar(connection, posted, seller) == sellerBalance);
       ledger.transfer(player(buyer), player(seller), "GOLD", 0, net, buyerBalance + fee, sellerBalance);
-    } else {
-      String mailKey = "auction:escrow-proceeds:" + lot.oid() + ":" + lot.stock().qty();
-      long mailId = MailService.deliverCurrencyMail(
-          connection, seller, mailKey, "拍卖售出结算",
-          "您的材料挂单已成交，因钱包余额已达上限，扣除手续费后收益已随信寄出。",
-          Math.toIntExact(net), 0L, 0L, AUCTION_SENDER, "AUCTION");
-      require(mailId > 0);
-      ledger.transfer(player(buyer), "escrow:mail:" + seller + ":" + mailId, "GOLD", 0, net,
-          buyerBalance + fee, net);
+      return;
     }
-    if (fee > 0) {
-      ledger.consume(buyer, AUCTION_FEE_SINK, "GOLD", 0, fee, buyerBalance);
-    }
+    String mailKey = "auction:escrow-proceeds:" + lot.oid() + ":" + lot.stock().qty();
+    long mailId = MailService.deliverCurrencyMail(
+        connection, seller, mailKey, "拍卖售出结算",
+        "您的材料挂单已成交，因钱包余额已达上限，扣除手续费后收益已随信寄出。",
+        Math.toIntExact(net), 0L, 0L, AUCTION_SENDER, "AUCTION");
+    require(mailId > 0);
+    ledger.transfer(player(buyer), "escrow:mail:" + seller + ":" + mailId, "GOLD", 0, net,
+        buyerBalance + fee, net);
   }
 
   private static String deliverStock(
