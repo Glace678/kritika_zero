@@ -303,14 +303,8 @@ final class CashShopStore {
     long purchaseLogId =
         insertPurchaseLogInTx(
             connection, account, character, id, price, cashAfter, "OK", cashCost, boundCost);
-    if (purchaseLogId <= 0L) {
-      throw new SQLException("Missing inserted purchase_log_id");
-    }
-    insertPurchasedStorageInTx(connection, character, id, offer, purchaseLogId);
-    long storageId = P12EntitlementTransactions.lastInsertRowId(connection);
-    if (storageId <= 0L) {
-      throw new IllegalStateException("Failed to resolve purchase order binding ids");
-    }
+    int slot = InventoryStorageStore.nextSlotIndex(connection, character, "PURCHASE");
+    long storageId = insertPurchasedStorageInTx(connection, character, id, offer, purchaseLogId, slot);
     insertOrderMeta(
         connection, storageId, purchaseLogId, account, character, id, price, cashCost, boundCost);
     if (cashCost > 0) {
@@ -326,6 +320,51 @@ final class CashShopStore {
     }
     org.jfzr.economy.zenith.CashPointJournal.consume(
         connection, 0xC30D, requestKey, account, "cash_shop", cashCost, boundCost, cashAfter, boundAfter);
+    requirePurchase(connection, storageId, purchaseLogId, account, character, id, offer, slot,
+        price, cashCost, boundCost, cashAfter, boundAfter);
+  }
+
+  // AFTER triggers run after SQLite returns the inserted row. Re-read the final joined order.
+  private static void requirePurchase(Connection connection, long storageId, long logId, long account,
+      long character, String product, CashShopCatalogPolicy.Offer offer, int slot, int price,
+      int paidCash, int paidBound, int cashAfter, int boundAfter) throws SQLException {
+    String sql = """
+        SELECT 1 FROM cash_purchase_order_meta m
+        JOIN cash_purchase_log l ON l.rowid=m.purchase_log_id AND l.account_id=m.account_id
+          AND l.character_id=m.character_id AND l.product_id=m.product_id AND l.price_point=m.price_point
+        JOIN character_cash_storage s ON s.rowid=m.storage_id AND s.purchase_log_id=l.rowid
+          AND s.character_id=m.character_id AND s.product_id=m.product_id
+        JOIN account a ON a.id=m.account_id
+        JOIN game_character c ON c.id=m.character_id AND c.account_id=a.id
+        WHERE m.storage_id=? AND m.purchase_log_id=? AND m.account_id=? AND m.character_id=?
+          AND m.product_id=? AND s.item_row_id=? AND s.item_id IS ? AND s.slot_index=?
+          AND s.stack_count=? AND s.tab='PURCHASE' AND s.status='STORED'
+          AND m.price_point=? AND m.cash_cost=? AND m.bound_cost=?
+          AND a.cash_point=? AND a.bound_cash_point=? AND l.cash_point_after=a.cash_point
+          AND l.paid_cash_point=m.cash_cost AND l.paid_bound_cash_point=m.bound_cost
+          AND l.result='OK' AND m.refunded_at IS NULL
+        """;
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, storageId);
+      query.setLong(2, logId);
+      query.setLong(3, account);
+      query.setLong(4, character);
+      query.setString(5, product);
+      query.setLong(6, offer.itemRowId());
+      query.setString(7, offer.itemId());
+      query.setInt(8, slot);
+      query.setInt(9, offer.units());
+      query.setInt(10, price);
+      query.setInt(11, paidCash);
+      query.setInt(12, paidBound);
+      query.setInt(13, cashAfter);
+      query.setInt(14, boundAfter);
+      try (var row = query.executeQuery()) {
+        if (!row.next()) {
+          throw new SQLException("Purchase wallet, receipt or delivery differs from the accepted order");
+        }
+      }
+    }
   }
 
   private static long insertPurchaseLogInTx(
@@ -350,7 +389,7 @@ final class CashShopStore {
             + ") VALUES(?,?,?,?,?,?"
             + (hasSplit ? ",?,?" : "")
             + (hasAt ? ",?" : "")
-            + ")";
+            + ") RETURNING rowid";
     try (var insertLog = connection.prepareStatement(sql)) {
       int idx = 1;
       insertLog.setLong(idx++, account);
@@ -366,29 +405,31 @@ final class CashShopStore {
       if (hasAt) {
         insertLog.setString(idx, DailyGrants.now().format(LOG_TS_FORMAT));
       }
-      insertLog.executeUpdate();
+      return insertedId(insertLog, "Purchase history was not stored");
     }
-    return P12EntitlementTransactions.lastInsertRowId(connection);
   }
 
-  private static void insertPurchasedStorageInTx(
+  private static long insertedId(PreparedStatement statement, String message) throws SQLException {
+    try (var row = statement.executeQuery()) {
+      if (!row.next()) {
+        throw new SQLException(message);
+      }
+      return row.getLong(1);
+    }
+  }
+
+  private static long insertPurchasedStorageInTx(
       Connection connection,
       long character,
       String productId,
       CashShopCatalogPolicy.Offer offer,
-      long purchaseLogId)
+      long purchaseLogId, int slot)
       throws SQLException {
-    int slot = InventoryStorageStore.nextSlotIndex(connection, character, "PURCHASE");
-    Set<String> cols = loadTableColumns(connection, "character_cash_storage");
-    boolean hasLogId = cols.contains("purchase_log_id");
-    String sql =
-        hasLogId
-            ? "INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,"
-                + "status,tab,slot_index,stack_count,purchase_log_id)"
-                + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?,?)"
-            : "INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,"
-                + "status,tab,slot_index,stack_count)"
-                + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?)";
+    String sql = """
+        INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,
+          status,tab,slot_index,stack_count,purchase_log_id)
+        VALUES(?,?,?,?,'STORED','PURCHASE',?,?,?) RETURNING rowid
+        """;
     try (var insertStorage = connection.prepareStatement(sql)) {
       insertStorage.setLong(1, character);
       insertStorage.setLong(2, offer.itemRowId());
@@ -396,10 +437,8 @@ final class CashShopStore {
       insertStorage.setString(4, productId);
       insertStorage.setInt(5, slot);
       insertStorage.setInt(6, offer.units());
-      if (hasLogId) {
-        insertStorage.setLong(7, purchaseLogId);
-      }
-      insertStorage.executeUpdate();
+      insertStorage.setLong(7, purchaseLogId);
+      return insertedId(insertStorage, "Purchase delivery was not stored");
     }
   }
 

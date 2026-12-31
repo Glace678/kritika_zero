@@ -10,6 +10,9 @@
 /docs/*
 !/docs/LOCAL_VERIFICATION.md
 !/docs/MEASURED_PERFORMANCE.md
+!/docs/PHASE23_BASELINE.json
+!/docs/PHASE23_ACCEPTANCE_REPORT.md
+!/docs/PHASE23_EVIDENCE.json
 !/docs/local-catalog-audit/
 /docs/local-catalog-audit/*
 !/docs/local-catalog-audit/scheduled-frames.tsv

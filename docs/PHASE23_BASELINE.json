@@ -1,0 +1,77 @@
+{
+  "phase": 23,
+  "station": "DESKTOP-A3D0FEB",
+  "status": "partial; stage 1 has not passed",
+  "server_main": "c76e293b7c4418ee9f28afb345869eede2877633",
+  "client_main": "170e164b8e590ed1affe6875a4d270fb99d1547d",
+  "server_sources": {
+    "metric": "nonblank Java source physical lines outside lexical comments, preserving string and text-block contents",
+    "counter_sha256": "ad83194d29725dfa1205e2955c0d711d3f70fcb196a32873b94038158e9b9171",
+    "java_main": {
+      "files": 1849,
+      "sloc": 476354,
+      "physical_lines": 537365,
+      "over_450_sloc": 155,
+      "ordered_count_list_sha256": "da0f4c9b527ccc13b900dbea15cf015c074266521a7fdf3fb89f0be0cb668e13"
+    },
+    "java_tests": {
+      "files": 1374,
+      "sloc": 503301,
+      "physical_lines": 565396,
+      "over_450_sloc": 251,
+      "ordered_count_list_sha256": "6f6dbdc9f68f964f509331388d23e02bd852c75d9eade43be415df5b7ebdffee"
+    },
+    "tools_py": 460
+  },
+  "frozen_build": {
+    "source_count": 1849,
+    "class_count": 5597,
+    "jar_sha256": "05c9db88657e33f9aced4c1ac7378f3a91b5bf0dc7377d86cde8b67f2777f855"
+  },
+  "isolated_static_data": {
+    "tables_populated": 563,
+    "rows_copied": 2451526,
+    "database_bytes": 914968576,
+    "sha256": "516ad6e8adaeea3915b07efa342b8e72a8ed92acb353877ca7ac20cfa258c232",
+    "player_rows_copied": 0
+  },
+  "diagnostic_startup": [
+    {
+      "profile": "configured-runtime-data",
+      "user_entry": "start-server.cmd",
+      "cleanup_entry": "stop-server.cmd",
+      "startup_exit": 1,
+      "shutdown_exit": 0,
+      "listeners": {},
+      "failure_exit_elapsed_s_not_a_startup_timing": 1.486,
+      "stop_left_no_listeners": true,
+      "failure": "Common/Database/DBList.xml missing",
+      "receipt_file": "startup-stations/frozen-main-diagnostic-result.json",
+      "receipt_sha256": "9c53e60d13e12dd8be3fd0a1d1ac33b811e8c066a21892c30d8d9343fa1bec80"
+    },
+    {
+      "profile": "repository-minimal-diagnostic-only",
+      "user_entry": "start-server.cmd",
+      "cleanup_entry": "stop-server.cmd",
+      "startup_exit": 1,
+      "shutdown_exit": 0,
+      "listeners": {},
+      "failure_exit_elapsed_s_not_a_startup_timing": 15.7577,
+      "stop_left_no_listeners": true,
+      "failure": "Common/Database/ChaosTowerStageInfo.xml missing",
+      "receipt_file": "startup-stations/frozen-main-diagnostic-minimal-result.json",
+      "receipt_sha256": "be84d016f955a782b77a317ab88833df74f207fe2714c3e9c168096b7ccabf6c"
+    }
+  ],
+  "performance_metrics": {
+    "server_cold_start_s": null,
+    "server_warm_start_s": null,
+    "steady_rss_mib": null,
+    "compile_time_s": null,
+    "sqlite_write_tps": null,
+    "sqlite_write_p99_ms": null,
+    "tcp_packets_per_s": null,
+    "tcp_p99_ms": null
+  },
+  "qualification": "No three matched before/after rounds or full original XML here. Null means unmeasured, not zero."
+}
