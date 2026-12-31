@@ -177,15 +177,29 @@ public final class EnhanceService {
         try (ResultSet rs = ps.executeQuery()) {
           if (rs.next()) {
             double raw = rs.getDouble(1);
-            if (!rs.wasNull() && Double.isFinite(raw) && raw > 0.0) {
-              int bps = raw <= 1.0 ? (int) Math.round(raw * 10000.0) : (int) Math.round(raw);
-              return Math.clamp(bps, 1, 10000);
+            if (!rs.wasNull()) {
+              return parseSdbEnhanceChanceBps(raw, level);
             }
           }
         }
       }
     }
     return null;
+  }
+
+  static int parseSdbEnhanceChanceBps(double raw, int level) {
+    if (!Double.isFinite(raw) || raw < 0.0) {
+      throw new IllegalArgumentException(
+          "Invalid SDB enhance success rate for level " + level + ": " + raw);
+    }
+    if (raw == 0.0) {
+      return 0;
+    }
+    double scaled = raw <= 1.0 ? raw * 10000.0 : raw;
+    if (scaled >= 10000.0) {
+      return 10000;
+    }
+    return Math.clamp((int) Math.round(scaled), 1, 10000);
   }
 
   private static String findRateColumn(Connection connection, String table) throws SQLException {
