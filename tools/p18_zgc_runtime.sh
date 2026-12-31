@@ -7,6 +7,12 @@ set -eu
 umask 077
 : "${JDK21_HOME:?choose an installed project JDK 21}"
 : "${P18_CLASSPATH:?choose authorized compiled application and libraries}"
+case "$P18_CLASSPATH" in
+  ''|@*|-*|:*|*:|*::*|*:@*|*:-*|*[[:cntrl:][:space:]]*)
+    printf '%s\n' 'invalid P18_CLASSPATH: must be colon-separated paths without @/- prefixes, empty segments, whitespace, or control characters' >&2
+    exit 2
+    ;;
+esac
 [ -x "$JDK21_HOME/bin/java" ] || { printf '%s\n' "invalid JDK21_HOME: $JDK21_HOME/bin/java is not executable" >&2; exit 2; }
 [ "$#" -ge 1 ] || { printf '%s\n' 'main class required' >&2; exit 2; }
 main_class=$1

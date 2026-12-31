@@ -145,6 +145,65 @@ class P18ZgcRuntimeTests(unittest.TestCase):
             self.assertIsNone(payload["JDK_JAVA_OPTIONS"])
             self.assertEqual(payload["umask"], "0077")
 
+    def test_rejects_malicious_or_malformed_classpath_without_launching_java(self):
+        cases = [
+            "@/tmp/fake.args",
+            "-Dfoo=bar",
+            "-Xmx16g",
+            "build/server.jar:@/tmp/fake.args",
+            "build/server.jar:-Xmx16g",
+            "build/server.jar\n-Xmx16g",
+            "build/server.jar\r-Xmx16g",
+            "build/server.jar -Xmx16g",
+            "build/server.jar\tlibs/a.jar",
+            "build/server.jar\x01libs/a.jar",
+            ":build/server.jar",
+            "build/server.jar:",
+            "build/server.jar::libs/a.jar",
+            ":",
+            "",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jdk_home = make_fake_jdk(root)
+            for idx, classpath in enumerate(cases):
+                probe_out = root / f"probe_cp_bad_{idx}.json"
+                res = run_zgc_script(
+                    jdk_home,
+                    probe_out,
+                    ["org.jfzr.Bootstrap"],
+                    extra_env={"P18_CLASSPATH": classpath},
+                )
+                self.assertNotEqual(res.returncode, 0, f"classpath={classpath!r}")
+                if classpath:
+                    self.assertEqual(res.returncode, 2, f"classpath={classpath!r} stderr={res.stderr!r}")
+                self.assertTrue(res.stderr.strip(), f"expected stderr for classpath={classpath!r}")
+                self.assertFalse(probe_out.exists(), f"java should not launch for {classpath!r}")
+
+    def test_accepts_valid_multi_segment_and_relative_at_classpath(self):
+        cases = [
+            "build/server.jar:libs/a.jar",
+            "server-source/build/server.jar:app/lib/*",
+            "./@foo/a.jar:libs/my-lib-1.0.jar",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jdk_home = make_fake_jdk(root)
+            for idx, classpath in enumerate(cases):
+                probe_out = root / f"probe_cp_ok_{idx}.json"
+                res = run_zgc_script(
+                    jdk_home,
+                    probe_out,
+                    ["org.jfzr.Bootstrap"],
+                    extra_env={"P18_CLASSPATH": classpath},
+                )
+                self.assertEqual(res.returncode, 0, f"classpath={classpath!r} stderr={res.stderr!r}")
+                self.assertTrue(probe_out.exists(), f"fake java probe was not executed for {classpath!r}")
+                payload = json.loads(probe_out.read_text(encoding="utf-8"))
+                argv = payload["argv"]
+                cp_idx = argv.index("-cp")
+                self.assertEqual(argv[cp_idx + 1], classpath)
+
     def test_script_is_executable_and_valid_posix_sh(self):
         mode = ZGC_SCRIPT.stat().st_mode
         self.assertTrue(mode & stat.S_IXUSR)
