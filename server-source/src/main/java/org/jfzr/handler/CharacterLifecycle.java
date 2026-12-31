@@ -16,6 +16,7 @@ import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
+import org.jfzr.util.CharacterNamePolicy;
 import org.jfzr.util.Hex;
 import org.jfzr.util.TextSanitizer;
 import static org.jfzr.handler.GameHandler.log;
@@ -211,6 +212,10 @@ final class CharacterLifecycle {
       game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
       return -1;
     }
+    if (isNpcNameRejected(game, requestedName)) {
+      game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
+      return -1;
+    }
     game.ctx.characters().purgeExpiredByLogin(loginName);
     if (game.ctx.characters().nameExists(loginName, requestedName)) {
       log.warn(
@@ -266,7 +271,25 @@ final class CharacterLifecycle {
       }
       i += Character.charCount(cp);
     }
-    return true;
+    return !CharacterNamePolicy.containsBadWord(name);
+  }
+
+  private static boolean isNpcNameRejected(GameHandler game, String requestedName) {
+    try (var connection = game.ctx.database().open()) {
+      if (CharacterNamePolicy.matchesNpcName(connection, requestedName)) {
+        log.warn(
+            "[Game]   创建被拒：角色名与 NPC 重名 '{}'",
+            sanitizeForLog(requestedName));
+        return true;
+      }
+      return false;
+    } catch (java.sql.SQLException failure) {
+      log.warn(
+          "[Game]   创建被拒：校验 NPC 名称失败 '{}' ({})",
+          sanitizeForLog(requestedName),
+          failure.getMessage());
+      return true;
+    }
   }
 
   private static boolean isAllowedCharacterNameCodePoint(int cp) {

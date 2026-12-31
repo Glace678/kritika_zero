@@ -149,12 +149,16 @@ public final class TownRenameAndEquipGivenNameRegression {
     check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == 1,
         "empty rename packet does not consume ticket");
 
-    // 3. Duplicate active name ("HeroB") -> rejected, ticket untouched
-    Map<String, Object> dupRes =
-        dispatchDecode(db, newSession("accA", 1), P12InventoryTransformService.OP_REQUEST_RENAME,
-            renamePacketBody("HeroB"));
-    check(((Number) dupRes.get("Result")).intValue() != 0, "duplicate name rejected");
-    check("HeroB".equals(dupRes.get("AlterationName")), "duplicate name echoes requested name");
+    // 3. Duplicate active name ("HeroB") & case variant ("herob") -> rejected (ERR_DUPLICATE_NAME=3), ticket untouched
+    for (String dupName : List.of("HeroB", "herob", "HEROB")) {
+      Map<String, Object> dupRes =
+          dispatchDecode(db, newSession("accA", 1), P12InventoryTransformService.OP_REQUEST_RENAME,
+              renamePacketBody(dupName));
+      check(((Number) dupRes.get("Result")).intValue() == 3,
+          "duplicate name rejected with ERR_DUPLICATE_NAME(3): " + dupName);
+      check(dupName.equals(dupRes.get("AlterationName")),
+          "duplicate name echoes requested name: " + dupName);
+    }
     check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == 1,
         "duplicate name does not consume ticket");
     check("剑魔02".equals(queryString(db, "SELECT name FROM game_character WHERE id=1")),
@@ -171,11 +175,14 @@ public final class TownRenameAndEquipGivenNameRegression {
     check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == 1,
         "invalid names do not consume ticket");
 
-    // 5. NPC name collision -> rejected, ticket untouched
-    Map<String, Object> npcRes =
-        dispatchDecode(db, newSession("accA", 1), P12InventoryTransformService.OP_REQUEST_RENAME,
-            renamePacketBody("风狐导师"));
-    check(((Number) npcRes.get("Result")).intValue() != 0, "NPC name collision rejected");
+    // 5. NPC name collision (exact & case-insensitive) -> rejected (ERR_SAME_NPC_NAME=6), ticket untouched
+    for (String npcName : List.of("风狐导师", "klara", "KLARA")) {
+      Map<String, Object> npcRes =
+          dispatchDecode(db, newSession("accA", 1), P12InventoryTransformService.OP_REQUEST_RENAME,
+              renamePacketBody(npcName));
+      check(((Number) npcRes.get("Result")).intValue() == 6,
+          "NPC name collision rejected with ERR_SAME_NPC_NAME(6): " + npcName);
+    }
     check(ticketCount(db, 1, P12TownConvenienceService.RENAME_TICKET_UNBIND) == 1,
         "NPC collision does not consume ticket");
 
@@ -520,6 +527,7 @@ public final class TownRenameAndEquipGivenNameRegression {
                 "INSERT INTO game_character(id, account_id, slot_index, name, class_id, level, exp, gold, dia) "
                     + "VALUES(2, 2, 0, 'HeroB', 1, 60, 0, 1000, 0)");
             st.execute("INSERT INTO FixedNpcInfo(row_id, Id, Name_cn) VALUES(1, 'NPC_FOX', '风狐导师')");
+            st.execute("INSERT INTO FixedNpcInfo(row_id, Id, Name_cn) VALUES(2, 'NPC_KLARA', 'Klara')");
 
             // Friend relation pointing from character 2 -> OldHeroA
             st.execute(

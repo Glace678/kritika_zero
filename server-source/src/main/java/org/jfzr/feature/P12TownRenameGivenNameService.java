@@ -14,9 +14,7 @@ import java.time.LocalDateTime;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -25,6 +23,7 @@ import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
+import org.jfzr.util.CharacterNamePolicy;
 
 /**
  * Town convenience domain service for character rename ({@code 0x9479 -> 0x36FF}) and equipment
@@ -51,9 +50,6 @@ final class P12TownRenameGivenNameService {
 
   private static final String EQUIP_GIVEN_NAME_DELETE_TRIGGER =
       "trg_character_inventory_delete_given_name";
-
-  private static final Set<String> BAD_WORDS =
-      Set.of("gm", "admin", "administrator", "system", "官方", "客服", "管理员", "系统");
 
   private static final int SQLITE_CONSTRAINT_UNIQUE_CODE = 2067;
 
@@ -242,7 +238,8 @@ final class P12TownRenameGivenNameService {
     }
     if (existsQuery(
         conn,
-        "SELECT 1 FROM game_character WHERE name = ? AND delete_at IS NULL AND id <> ? LIMIT 1",
+        "SELECT 1 FROM game_character WHERE LOWER(name) = LOWER(?) "
+            + "AND (delete_at IS NULL OR trim(delete_at) = '') AND id <> ? LIMIT 1",
         newName,
         characterId)) {
       throw new BusinessRejectionException("EXIST_PLAYER_NAME");
@@ -286,11 +283,7 @@ final class P12TownRenameGivenNameService {
   }
 
   private static boolean matchesNpcName(Connection conn, String candidate) throws SQLException {
-    if (!TradeModels.tableExists(conn, "FixedNpcInfo")
-        || !TradeModels.columnExists(conn, "FixedNpcInfo", "Name_cn")) {
-      return false;
-    }
-    return existsQuery(conn, "SELECT 1 FROM FixedNpcInfo WHERE Name_cn = ? LIMIT 1", candidate);
+    return CharacterNamePolicy.matchesNpcName(conn, candidate);
   }
 
   private static InventorySlotSync consumeRenameTicket(Connection conn, int characterId)
@@ -464,13 +457,7 @@ final class P12TownRenameGivenNameService {
         return false;
       }
     }
-    String lower = name.toLowerCase(Locale.ROOT);
-    for (String bad : BAD_WORDS) {
-      if (lower.contains(bad)) {
-        return false;
-      }
-    }
-    return true;
+    return !CharacterNamePolicy.containsBadWord(name);
   }
 
   private static boolean isAllowedNameChar(char ch) {
