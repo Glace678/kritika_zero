@@ -16,7 +16,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.WeakHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntBinaryOperator;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -60,7 +63,12 @@ public final class P12PetTransformBridge {
   private static final int MIN_CHANGE_SHAPE_BYTES = 12;
   private static final int MAX_CHANGE_SHAPE_BYTES = 8 + 4 + MAX_SHAPE_ID_CHARS * 2;
   public static final String STOCK_PET_PROJECTION_SYNC_KEY = "_p12StockPetProjectionSync";
+  public static final int OP_AUTO_FEED_TICK = P12InventoryTransformService.OP_SET_AUTO_PET_FOOD;
   private static final Logger LOG = LoggerFactory.getLogger(P12PetTransformBridge.class);
+  private static final CopyOnWriteArrayList<PetProjectionSyncListener> PROJECTION_LISTENERS =
+      new CopyOnWriteArrayList<>();
+  private static final AtomicBoolean MISSING_CONSUMER_WARNED = new AtomicBoolean(false);
+  private static final AtomicLong UNCONSUMED_PROJECTION_DROPS = new AtomicLong(0L);
   private static final String PET_TRANSFORM_LEDGER_SINK = "pet_transform";
   private static final int MIN_AUTO_PET_FOOD_BYTES = 4;
   private static final int MAX_AUTO_PET_FOOD_BYTES = 516;
@@ -74,13 +82,72 @@ public final class P12PetTransformBridge {
 
   private P12PetTransformBridge() {}
 
+  @FunctionalInterface
+  public interface PetProjectionSyncListener {
+    void onProjectionUpdated(int charId, int opCode, PetProjection projection);
+  }
+
   private record EvolveReq(long petSerial, String newShapeId) {}
   private record TalentReq(long sourcePetSerial, long targetPetSerial) {}
   private record ShapeReq(long petSerial, String newShapeId) {}
   private record PetSlot(int tab, int slot) {}
+  private record TalentOutcome(PetSlot slot, PetInstance targetPet) {}
   private record StackRow(long rowId, int tab, int slot, int stackCount) {}
   private record CostReceipt(boolean goldSpent, List<InventorySlotSync> syncedSlots) {}
   private record TxOutcome<T>(T value, CostReceipt receipt) {}
+
+  public static boolean registerProjectionListener(PetProjectionSyncListener listener) {
+    return listener != null && PROJECTION_LISTENERS.addIfAbsent(listener);
+  }
+
+  public static boolean unregisterProjectionListener(PetProjectionSyncListener listener) {
+    return listener != null && PROJECTION_LISTENERS.remove(listener);
+  }
+
+  public static int registeredProjectionListenerCount() {
+    return PROJECTION_LISTENERS.size();
+  }
+
+  public static long unconsumedProjectionDropCount() {
+    return UNCONSUMED_PROJECTION_DROPS.get();
+  }
+
+  public static boolean hasWarnedMissingProjectionListener() {
+    return MISSING_CONSUMER_WARNED.get();
+  }
+
+  public static void resetProjectionListenersForTest() {
+    PROJECTION_LISTENERS.clear();
+    MISSING_CONSUMER_WARNED.set(false);
+    UNCONSUMED_PROJECTION_DROPS.set(0L);
+  }
+
+  public static Optional<PetProjection> extractProjectionFromOverrides(
+      Map<String, Object> overrides) {
+    if (overrides == null) {
+      return Optional.empty();
+    }
+    Object raw = overrides.get(STOCK_PET_PROJECTION_SYNC_KEY);
+    return raw instanceof PetProjection projection ? Optional.of(projection) : Optional.empty();
+  }
+
+  public static Optional<PetProjection> publishPetProjection(
+      P12WaveStateDao dao,
+      int characterId,
+      long petSerial,
+      int opCode,
+      Map<String, Object> overrides) {
+    Optional<PetProjection> loaded = loadPetProjection(dao, characterId, petSerial);
+    if (loaded.isEmpty()) {
+      return Optional.empty();
+    }
+    PetProjection projection = loaded.get();
+    if (overrides != null) {
+      overrides.put(STOCK_PET_PROJECTION_SYNC_KEY, projection);
+    }
+    dispatchProjectionUpdate(characterId, opCode, projection);
+    return loaded;
+  }
 
   public static LifecycleRules rules() { return activeRules; }
   public static void setRulesForTest(LifecycleRules r) { activeRules = r != null ? r : LifecycleRules.defaultRules(); }
@@ -133,6 +200,16 @@ public final class P12PetTransformBridge {
 
   public static AutoFeedTickResult tickSummonedPetSatietyAndAutoFeed(
       P12WaveStateDao dao, int characterId, int satietyLoss, int satietyGain, long expGain) {
+    return tickSummonedPetSatietyAndAutoFeed(dao, characterId, satietyLoss, satietyGain, expGain, null);
+  }
+
+  public static AutoFeedTickResult tickSummonedPetSatietyAndAutoFeed(
+      P12WaveStateDao dao,
+      int characterId,
+      int satietyLoss,
+      int satietyGain,
+      long expGain,
+      Map<String, Object> overrides) {
     if (dao == null || dao.database() == null || characterId <= 0 || satietyLoss < 0) {
       return new AutoFeedTickResult(
           new AutoFeedResult(AutoFeedStatus.NO_ACTIVE_PET, Optional.empty(), Optional.empty()),
@@ -140,11 +217,23 @@ public final class P12PetTransformBridge {
     }
     ensurePetSchemaCommitted(dao);
     PetAndServantLifecycleService svc = new PetAndServantLifecycleService(dao.database(), activeRules);
-    return dao.runAtomic(
-        true,
-        conn ->
-            svc.tickSummonedPetSatietyAndAutoFeedInTx(
-                conn, characterId, satietyLoss, satietyGain, expGain));
+    AutoFeedTickResult result =
+        dao.runAtomic(
+            true,
+            conn ->
+                svc.tickSummonedPetSatietyAndAutoFeedInTx(
+                    conn, characterId, satietyLoss, satietyGain, expGain));
+    if (result.autoFeed().status() == AutoFeedStatus.FED && result.autoFeed().pet().isPresent()) {
+      PetProjection projection = PetProjection.from(result.autoFeed().pet().get());
+      if (overrides != null) {
+        if (!result.syncedSlots().isEmpty()) {
+          overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, result.syncedSlots());
+        }
+        overrides.put(STOCK_PET_PROJECTION_SYNC_KEY, projection);
+      }
+      dispatchProjectionUpdate(characterId, OP_AUTO_FEED_TICK, projection);
+    }
+    return result;
   }
 
   public static void handleEvolvePet(
@@ -163,7 +252,12 @@ public final class P12PetTransformBridge {
     overrides.put("Result", 0);
     overrides.put("EvolveType", out.value().evolveStage());
     overrides.put("RdbSerial", out.value().petSerial());
-    publishSyncKeys(overrides, out.receipt(), PetProjection.from(out.value()));
+    publishSyncKeys(
+        overrides,
+        out.receipt(),
+        PetProjection.from(out.value()),
+        characterId,
+        P12InventoryTransformService.OP_EVOLVE_PET);
   }
 
   public static void handleTransferPetTalent(
@@ -174,16 +268,23 @@ public final class P12PetTransformBridge {
       rejectTransferTalent(overrides);
       return;
     }
-    TxOutcome<PetSlot> out =
+    TxOutcome<TalentOutcome> out =
         runSafeTx(dao, characterId, conn -> transferTalentTx(conn, characterId, req, activeRules.transformRules()));
     if (out == null) {
       rejectTransferTalent(overrides);
       return;
     }
     overrides.put("Result", 0);
-    overrides.put("InvenTab", out.value().tab());
-    overrides.put("SlotIndex", out.value().slot());
-    publishSyncKeys(overrides, out.receipt());
+    overrides.put("InvenTab", out.value().slot().tab());
+    overrides.put("SlotIndex", out.value().slot().slot());
+    PetProjection projection =
+        out.value().targetPet() != null ? PetProjection.from(out.value().targetPet()) : null;
+    publishSyncKeys(
+        overrides,
+        out.receipt(),
+        projection,
+        characterId,
+        P12InventoryTransformService.OP_TRANSFER_PET_TALENT);
   }
 
   public static void handleRestorePetShape(
@@ -196,7 +297,9 @@ public final class P12PetTransformBridge {
     }
     finishSimple(
         runSafeTx(dao, characterId, conn -> restoreShapeTx(conn, characterId, petSerial, activeRules.transformRules())),
-        overrides);
+        overrides,
+        characterId,
+        P12InventoryTransformService.OP_RESTORE_PET_SHAPE);
   }
 
   public static void handleChangePetShape(
@@ -209,7 +312,9 @@ public final class P12PetTransformBridge {
     }
     finishSimple(
         runSafeTx(dao, characterId, conn -> changeShapeTx(conn, characterId, req, activeRules.transformRules())),
-        overrides);
+        overrides,
+        characterId,
+        P12InventoryTransformService.OP_CHANGE_PET_SHAPE);
   }
 
   public static void handleChangePetStatPct(
@@ -228,7 +333,12 @@ public final class P12PetTransformBridge {
     }
     overrides.put("Result", 0);
     overrides.put("NewPercentage", out.value().statusPercentage());
-    publishSyncKeys(overrides, out.receipt(), PetProjection.from(out.value()));
+    publishSyncKeys(
+        overrides,
+        out.receipt(),
+        PetProjection.from(out.value()),
+        characterId,
+        P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT);
   }
 
   private static TxOutcome<PetInstance> evolveTx(
@@ -255,7 +365,7 @@ public final class P12PetTransformBridge {
     return new TxOutcome<>(updated, receipt);
   }
 
-  private static TxOutcome<PetSlot> transferTalentTx(
+  private static TxOutcome<TalentOutcome> transferTalentTx(
       Connection conn, int characterId, TalentReq req, TransformRules rules) throws SQLException {
     requireConfiguredTransformCost(
         rules,
@@ -277,7 +387,12 @@ public final class P12PetTransformBridge {
             rules.talentTransferMaterialCount());
     PetAndServantLifecycleService.transferPetTalentInTx(
         conn, characterId, req.sourcePetSerial(), req.targetPetSerial(), nowSec());
-    return new TxOutcome<>(resolvePetInventorySlot(conn, characterId, req.targetPetSerial()), receipt);
+    PetInstance updatedTarget =
+        PetAndServantLifecycleService.getPetInTx(conn, characterId, req.targetPetSerial())
+            .orElse(null);
+    return new TxOutcome<>(
+        new TalentOutcome(resolvePetInventorySlot(conn, characterId, req.targetPetSerial()), updatedTarget),
+        receipt);
   }
 
   private static TxOutcome<PetInstance> restoreShapeTx(
@@ -643,21 +758,22 @@ public final class P12PetTransformBridge {
     return serial > 0L ? serial : -1L;
   }
 
-  private static void finishSimple(TxOutcome<PetInstance> out, Map<String, Object> overrides) {
+  private static void finishSimple(
+      TxOutcome<PetInstance> out, Map<String, Object> overrides, int characterId, int opCode) {
     if (out == null) {
       overrides.put("Result", 1);
       return;
     }
     overrides.put("Result", 0);
-    publishSyncKeys(overrides, out.receipt(), PetProjection.from(out.value()));
-  }
-
-  private static void publishSyncKeys(Map<String, Object> overrides, CostReceipt receipt) {
-    publishSyncKeys(overrides, receipt, null);
+    publishSyncKeys(overrides, out.receipt(), PetProjection.from(out.value()), characterId, opCode);
   }
 
   private static void publishSyncKeys(
-      Map<String, Object> overrides, CostReceipt receipt, PetProjection projection) {
+      Map<String, Object> overrides,
+      CostReceipt receipt,
+      PetProjection projection,
+      int characterId,
+      int opCode) {
     if (receipt.goldSpent()) {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
     }
@@ -666,6 +782,38 @@ public final class P12PetTransformBridge {
     }
     if (projection != null) {
       overrides.put(STOCK_PET_PROJECTION_SYNC_KEY, projection);
+      dispatchProjectionUpdate(characterId, opCode, projection);
+    }
+  }
+
+  private static void dispatchProjectionUpdate(
+      int characterId, int opCode, PetProjection projection) {
+    if (projection == null) {
+      return;
+    }
+    if (PROJECTION_LISTENERS.isEmpty()) {
+      UNCONSUMED_PROJECTION_DROPS.incrementAndGet();
+      if (MISSING_CONSUMER_WARNED.compareAndSet(false, true)) {
+        LOG.warn(
+            "No PetProjectionSyncListener registered; pet projection update "
+                + "(charId={}, op=0x{}, petSerial={}) was not consumed by upstream sync",
+            characterId,
+            Integer.toHexString(opCode).toUpperCase(),
+            projection.petSerial());
+      }
+      return;
+    }
+    for (PetProjectionSyncListener listener : PROJECTION_LISTENERS) {
+      try {
+        listener.onProjectionUpdated(characterId, opCode, projection);
+      } catch (RuntimeException failure) {
+        LOG.warn(
+            "PetProjectionSyncListener threw exception for charId={}, op=0x{}, petSerial={}",
+            characterId,
+            Integer.toHexString(opCode).toUpperCase(),
+            projection.petSerial(),
+            failure);
+      }
     }
   }
 
