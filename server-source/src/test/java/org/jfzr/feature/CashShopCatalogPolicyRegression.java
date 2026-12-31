@@ -19,7 +19,9 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
@@ -29,6 +31,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -913,6 +916,210 @@ public final class CashShopCatalogPolicyRegression {
         "consumeGlobalStockInTx handles NULL sold_count without limit_product_count column");
   }
 
+  private static Map<String, Object> dispatchCashShop(
+      P12WaveStateDao stateDao, Session session, int opcode, byte[] body) {
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    P12CashShop.handleCashShop(
+        stateDao, session.characterId(), session, opcode, new Packet(opcode, body), overrides);
+    return overrides;
+  }
+
+  private static void verifyCancelRebateAndSplitRefund(Path dbPath) throws Exception {
+    try (var context = openContext(dbPath, true)) {
+      Database db = context.database();
+      FeatureDb fdb = new FeatureDb(db);
+      P12WaveStateDao stateDao = new P12WaveStateDao(db);
+      try (var c = db.open(); Statement sql = c.createStatement()) {
+        insertProduct(
+            c, "REFUND_CASH_10K", 91001L, "AVATAR", 1, 10000, 0, 0, 1, 0, 0, "", "", "", "", 0, "");
+        sql.execute("UPDATE cash_product SET is_refundable=1 WHERE product_id='REFUND_CASH_10K'");
+        insertProduct(
+            c, "REFUND_SOLO_1K", 91002L, "AVATAR", 1, 1000, 0, 0, 1, 0, 0, "", "", "", "", 0, "");
+        sql.execute("UPDATE cash_product SET is_refundable=1 WHERE product_id='REFUND_SOLO_1K'");
+        sql.execute("DROP VIEW IF EXISTS " + org.jfzr.balance.SoloCatalogPolicy.VIEW);
+        sql.execute(
+            "CREATE VIEW " + org.jfzr.balance.SoloCatalogPolicy.VIEW + " AS"
+                + " SELECT *, CASE WHEN product_id='REFUND_SOLO_1K' THEN 1 ELSE 0 END AS solo_offer"
+                + " FROM cash_product");
+      }
+      var channel = new EmbeddedChannel();
+      Session session = makeSession(channel);
+      try {
+        // 1. 刷返利阻断: cash_point=10000 -> purchase -> 0x5706 cancel -> 0x1BAD(action=1) claim
+        var buy1 = fdb.soloPurchase(1L, 7L, "REFUND_CASH_10K");
+        require(buy1.ok() && buy1.cashAfter() == 0, "scenario 1 purchase succeeds and debits 10000");
+        int storage1 = queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+        int log1 = queryInt(db, "SELECT purchase_log_id FROM character_cash_storage WHERE id=" + storage1);
+        require(log1 > 0, "scenario 1 storage row linked to purchase_log_id");
+        require(
+            queryInt(db, "SELECT cash_cost FROM cash_purchase_log WHERE id=" + log1) == 10000
+                && queryInt(db, "SELECT bound_cost FROM cash_purchase_log WHERE id=" + log1) == 0,
+            "scenario 1 purchase log records cash_cost=10000, bound_cost=0");
+        require(
+            "PENDING".equals(
+                queryText(db, "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id=" + log1)),
+            "scenario 1 rebate starts PENDING");
+
+        Map<String, Object> cancel1 =
+            dispatchCashShop(
+                stateDao,
+                session,
+                P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+                new PacketWriter().u64(storage1).toByteArray());
+        require(((Number) cancel1.get("Result")).intValue() == 0, "scenario 1 0x5706 cancel succeeds");
+        require(
+            "CANCELLED".equals(
+                queryText(db, "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id=" + log1)),
+            "scenario 1 rebate atomically marked CANCELLED");
+        require(
+            queryInt(db, "SELECT cancelled_at > 0 FROM p12_cashshop_point_ledger WHERE purchase_log_id=" + log1) == 1,
+            "scenario 1 rebate cancelled_at recorded");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 10000,
+            "scenario 1 cancel restores cash_point=10000");
+
+        Map<String, Object> claim1 =
+            dispatchCashShop(
+                stateDao,
+                session,
+                P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST,
+                new PacketWriter().u32(1L).toByteArray());
+        require(((Number) claim1.get("Result")).intValue() == 1,
+            "scenario 1 0x1BAD(action=1) fails after cancel");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 10000,
+            "scenario 1 net cash_point delta is 0");
+        var snap1 = P12EntitlementTransactions.loadPointRefundSnapshot(stateDao, 7);
+        require(snap1.pointRefunds().isEmpty(), "scenario 1 cancelled rebate excluded from refund list");
+
+        // 2. 先领后退拦截: cash_point=10000 -> purchase -> 0x1BAD(action=1) claim 500 -> 0x5706 cancel rejected
+        var buy2 = fdb.soloPurchase(1L, 7L, "REFUND_CASH_10K");
+        require(buy2.ok() && buy2.cashAfter() == 0, "scenario 2 purchase succeeds");
+        int storage2 = queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+        Map<String, Object> claim2 =
+            dispatchCashShop(
+                stateDao,
+                session,
+                P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST,
+                new PacketWriter().u32(1L).toByteArray());
+        require(((Number) claim2.get("Result")).intValue() == 0, "scenario 2 rebate claim succeeds");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 500,
+            "scenario 2 claimed 500 rebate");
+
+        Map<String, Object> cancel2 =
+            dispatchCashShop(
+                stateDao,
+                session,
+                P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+                new PacketWriter().u64(storage2).toByteArray());
+        require(((Number) cancel2.get("Result")).intValue() == 1,
+            "scenario 2 0x5706 cancel rejected after rebate claimed");
+        require(
+            "STORED".equals(queryText(db, "SELECT status FROM character_cash_storage WHERE id=" + storage2)),
+            "scenario 2 storage remains STORED");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 500,
+            "scenario 2 cash_point remains 500");
+
+        // 3. 绑定点券零洗白: (cash=200, bound=800) -> purchase 1000 -> 0x5706 cancel -> (200, 800)
+        try (var c = db.open(); Statement sql = c.createStatement()) {
+          sql.execute("UPDATE account SET cash_point=200, bound_cash_point=800 WHERE id=1");
+        }
+        var buy3 = fdb.soloPurchase(1L, 7L, "REFUND_SOLO_1K");
+        require(buy3.ok() && buy3.cashAfter() == 0, "scenario 3 mixed purchase succeeds");
+        require(queryInt(db, "SELECT bound_cash_point FROM account WHERE id=1") == 0,
+            "scenario 3 mixed purchase debits bound_cash_point=800");
+        int storage3 = queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+        int log3 = queryInt(db, "SELECT purchase_log_id FROM character_cash_storage WHERE id=" + storage3);
+        require(
+            queryInt(db, "SELECT cash_cost FROM cash_purchase_log WHERE id=" + log3) == 200
+                && queryInt(db, "SELECT bound_cost FROM cash_purchase_log WHERE id=" + log3) == 800,
+            "scenario 3 purchase log records cash_cost=200, bound_cost=800");
+
+        Map<String, Object> cancel3 =
+            dispatchCashShop(
+                stateDao,
+                session,
+                P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+                new PacketWriter().u64(storage3).toByteArray());
+        require(((Number) cancel3.get("Result")).intValue() == 0, "scenario 3 mixed cancel succeeds");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 200,
+            "scenario 3 cash_point restored to 200 without laundering");
+        require(queryInt(db, "SELECT bound_cash_point FROM account WHERE id=1") == 800,
+            "scenario 3 bound_cash_point restored to 800");
+        require(
+            "CANCELLED".equals(
+                queryText(db, "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id=" + log3)),
+            "scenario 3 mixed purchase rebate marked CANCELLED");
+        require(
+            queryInt(
+                    db,
+                    "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
+                        + " WHERE reason_opcode=22278 AND asset_type='BOUND_CASH'")
+                == 2,
+            "scenario 3 double-entry journal recorded BOUND_CASH refund pair");
+
+        // 4. 纯绑定点券撤单: (cash=0, bound=1000) -> purchase 1000 -> 0x5706 cancel -> (0, 1000), 0 rebates
+        try (var c = db.open(); Statement sql = c.createStatement()) {
+          sql.execute("UPDATE account SET cash_point=0, bound_cash_point=1000 WHERE id=1");
+        }
+        var buy4 = fdb.soloPurchase(1L, 7L, "REFUND_SOLO_1K");
+        require(buy4.ok() && buy4.cashAfter() == 0, "scenario 4 pure bound purchase succeeds");
+        int storage4 = queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+        int log4 = queryInt(db, "SELECT purchase_log_id FROM character_cash_storage WHERE id=" + storage4);
+        require(
+            queryInt(db, "SELECT COUNT(*) FROM p12_cashshop_point_ledger WHERE purchase_log_id=" + log4) == 0,
+            "scenario 4 pure bound purchase creates no rebate");
+
+        Map<String, Object> cancel4 =
+            dispatchCashShop(
+                stateDao,
+                session,
+                P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+                new PacketWriter().u64(storage4).toByteArray());
+        require(((Number) cancel4.get("Result")).intValue() == 0, "scenario 4 pure bound cancel succeeds");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 0,
+            "scenario 4 cash_point remains 0");
+        require(queryInt(db, "SELECT bound_cash_point FROM account WHERE id=1") == 1000,
+            "scenario 4 bound_cash_point restored to 1000");
+
+        // 5. Fail-closed on legacy unlinked storage row and mismatched split
+        try (var c = db.open(); Statement sql = c.createStatement()) {
+          sql.execute(
+              "INSERT INTO character_cash_storage(id,character_id,item_row_id,item_id,product_id,"
+                  + "status,tab,slot_index,stack_count,purchase_log_id)"
+                  + " VALUES(9901,7,101,'ITEM_TEST','REFUND_SOLO_1K','STORED','PURCHASE',90,1,0)");
+          sql.execute(
+              "INSERT INTO cash_purchase_log(id,account_id,character_id,product_id,price_point,"
+                  + "cash_cost,bound_cost,cash_point_after,result)"
+                  + " VALUES(9902,1,7,'REFUND_SOLO_1K',1000,100,100,0,'OK')");
+          sql.execute(
+              "INSERT INTO character_cash_storage(id,character_id,item_row_id,item_id,product_id,"
+                  + "status,tab,slot_index,stack_count,purchase_log_id)"
+                  + " VALUES(9902,7,101,'ITEM_TEST','REFUND_SOLO_1K','STORED','PURCHASE',91,1,9902)");
+        }
+        Map<String, Object> rejectUnlinked =
+            dispatchCashShop(
+                stateDao,
+                session,
+                P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+                new PacketWriter().u64(9901L).toByteArray());
+        require(((Number) rejectUnlinked.get("Result")).intValue() == 1,
+            "fail-closed rejects unlinked storage row");
+        Map<String, Object> rejectMismatch =
+            dispatchCashShop(
+                stateDao,
+                session,
+                P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+                new PacketWriter().u64(9902L).toByteArray());
+        require(((Number) rejectMismatch.get("Result")).intValue() == 1,
+            "fail-closed rejects mismatched cash_cost + bound_cost != price_point");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 0
+                && queryInt(db, "SELECT bound_cash_point FROM account WHERE id=1") == 1000,
+            "fail-closed rejections leave balances unchanged");
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path workDir = args.length > 0 ? Path.of(args[0]) : Files.createTempDirectory("cashshop-policy-");
     Files.createDirectories(workDir);
@@ -921,6 +1128,7 @@ public final class CashShopCatalogPolicyRegression {
     verifyDirectPurchaseVipGate(workDir.resolve("direct-vip.sqlite"));
     verifyP12SaleWindowDelegation();
     verifyP12NullableGlobalStock(workDir.resolve("p12-null-stock.sqlite"));
+    verifyCancelRebateAndSplitRefund(workDir.resolve("cancel-rebate-split.sqlite"));
     System.out.println("PASS cashshop catalog policy, global stock, stack delivery, and strict protocol guards");
   }
 }
