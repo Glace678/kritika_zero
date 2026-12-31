@@ -43,6 +43,11 @@ import java.util.ArrayList;
 import java.util.concurrent.Future;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12InventoryTransformService;
+import org.jfzr.feature.P12PetTransformBridge;
+import org.jfzr.feature.PetAndServantLifecycleService;
+import org.jfzr.feature.PetAndServantLifecycleService.EvolveRule;
+import org.jfzr.feature.PetAndServantLifecycleService.LifecycleRules;
+import org.jfzr.feature.PetAndServantLifecycleService.TransformRules;
 
 public final class ZenithLedgerRegression {
   private static final String JOURNAL = "SELECT count(*) FROM economy_double_entry_journal";
@@ -77,6 +82,7 @@ public final class ZenithLedgerRegression {
       tradeWireConfirmVersion(fx);
       immutable(fx);
       bettingAndJewelLedger(fx);
+      petTransformLedger(fx);
       fx.audit();
       int metadataChecks = fallbackMetadataMigration();
       int exchangeChecks = cashExchangePartialExpiryAndAtomicity();
@@ -2330,5 +2336,117 @@ public final class ZenithLedgerRegression {
       }
     }
     return checks;
+  }
+
+  private static void petTransformLedger(LedgerFixture fx) throws Exception {
+    long petSerial = 990001L;
+    String mat = "Pet_Ledger_Stone";
+    fx.exec("INSERT OR IGNORE INTO ItemInfo(row_id,Id,InventoryTab) VALUES (99,'Pet_Ledger_Stone','MATERIAL_TAB')");
+    LifecycleRules rules =
+        new LifecycleRules(
+            5,
+            List.of(100L, 200L, 300L, 400L),
+            100,
+            80,
+            2,
+            java.util.Map.of(1, new EvolveRule(1, 2, mat, 2, 1000L)),
+            new TransformRules(
+                mat, 1, 600L,
+                mat, 1, 400L,
+                mat, 1, 200L,
+                mat, 1, 500L,
+                50, 150));
+    PetAndServantLifecycleService.ensureSchema(fx.db);
+    PetAndServantLifecycleService lifecycle = new PetAndServantLifecycleService(fx.db, rules);
+    lifecycle.hatchOrAdoptPet(1, petSerial, "Pet_Ledger_Wolf", 80, 100, "Shape_Ledger_Orig");
+    lifecycle.addExperience(1, petSerial, 150L);
+
+    P12PetTransformBridge.setRulesForTest(rules);
+    P12PetTransformBridge.setPercentageRollerForTest((min, max) -> 125);
+    try {
+      long goldStart = fx.value("SELECT gold FROM game_character WHERE id=1");
+      long expiredRow = fx.insert(1, 8, 25, 990101L, 99, 5);
+      fx.exec("UPDATE character_inventory SET expire_time='2000-01-01 00:00:00' WHERE id=?", expiredRow);
+
+      // Expired material must be rejected with 0 ledger rows written
+      fx.check(
+          fx.result(
+                  fx.alice,
+                  P12InventoryTransformService.OP_EVOLVE_PET,
+                  P12PetTransformBridge.encodeEvolvePetRequest(petSerial, "Shape_Ledger_Stage1"))
+              == 1,
+          "expired material rejected on pet evolve");
+      fx.check(
+          fx.value(JOURNAL + " WHERE reason_opcode=0xF6D6") == 0,
+          "rejected pet evolve wrote 0 journal rows");
+      fx.check(fx.value("SELECT gold FROM game_character WHERE id=1") == goldStart, "gold intact on evolve reject");
+
+      // Valid non-expired material stacks
+      long stack1 = fx.insert(1, 8, 26, 990102L, 99, 2);
+      long stack2 = fx.insert(1, 8, 27, 990103L, 99, 3);
+      fx.check(stack1 > 0 && stack2 > 0, "seeded valid pet transform material stacks");
+
+      // 0xF6D6 evolve: 1000 gold + 2 material (deletes stack1) -> 4 journal rows
+      fx.check(
+          fx.result(
+                  fx.alice,
+                  P12InventoryTransformService.OP_EVOLVE_PET,
+                  P12PetTransformBridge.encodeEvolvePetRequest(petSerial, "Shape_Ledger_Stage1"))
+              == 0,
+          "valid pet evolve committed");
+      fx.check(
+          fx.value(JOURNAL + " WHERE reason_opcode=0xF6D6") == 4,
+          "pet evolve wrote 4 balanced double-entry journal rows (gold + material)");
+      fx.check(
+          fx.value("SELECT gold FROM game_character WHERE id=1") == goldStart - 1000L,
+          "pet evolve deducted 1000 gold");
+
+      // 0x27CF change shape: 400 gold + 1 material -> 4 journal rows
+      fx.check(
+          fx.result(
+                  fx.alice,
+                  P12InventoryTransformService.OP_CHANGE_PET_SHAPE,
+                  P12PetTransformBridge.encodeChangePetShapeRequest(petSerial, "Shape_Ledger_Aura"))
+              == 0,
+          "valid pet shape change committed");
+      fx.check(
+          fx.value(JOURNAL + " WHERE reason_opcode=0x27CF") == 4,
+          "pet shape change wrote 4 balanced double-entry journal rows");
+
+      // 0xB1D5 stat reroll: 500 gold + 1 material -> 4 journal rows
+      fx.check(
+          fx.result(
+                  fx.alice,
+                  P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT,
+                  P12PetTransformBridge.encodeChangePetStatPctRequest(petSerial))
+              == 0,
+          "valid pet stat reroll committed");
+      fx.check(
+          fx.value(JOURNAL + " WHERE reason_opcode=0xB1D5") == 4,
+          "pet stat reroll wrote 4 balanced double-entry journal rows");
+      fx.check(
+          fx.value("SELECT gold FROM game_character WHERE id=1") == goldStart - 1900L,
+          "total 1900 gold deducted across pet evolve + shape + reroll");
+      fx.check(
+          fx.value("SELECT stack_count FROM character_inventory WHERE id=?", expiredRow) == 5,
+          "expired stack untouched across all pet transforms");
+      fx.check(
+          fx.value("SELECT stack_count FROM character_inventory WHERE id=?", stack2) == 1,
+          "valid stack2 reduced from 3 to 1");
+      fx.check(
+          fx.value(
+                  "SELECT balance FROM economy_system_account WHERE account='system:pet_transform' AND asset='GOLD'")
+              == 1900L,
+          "system:pet_transform GOLD sink balanced at 1900");
+      fx.check(
+          fx.value(
+                  "SELECT balance FROM economy_system_account WHERE account='system:pet_transform' AND asset=?",
+                  UnifiedGameLedgerRepository.item(mat))
+              == 4L,
+          "system:pet_transform material sink balanced at 4");
+    } finally {
+      P12PetTransformBridge.resetRulesForTest();
+      P12PetTransformBridge.resetPercentageRollerForTest();
+    }
   }
 }

@@ -17,14 +17,17 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.feature.PetAndServantLifecycleService.EvolveRule;
+import org.jfzr.feature.PetAndServantLifecycleService.LifecycleException;
 import org.jfzr.feature.PetAndServantLifecycleService.LifecycleRules;
 import org.jfzr.feature.PetAndServantLifecycleService.PetInstance;
 import org.jfzr.feature.PetAndServantLifecycleService.PetProjection;
+import org.jfzr.feature.PetAndServantLifecycleService.Reason;
 import org.jfzr.feature.PetAndServantLifecycleService.TransformRules;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -105,6 +108,9 @@ public final class P12PetTransformBridgeRegression {
         verifyShapeChangeAndRestoreFlow(db, sessionA, sessionB, lifecycle);
         verifyStatPercentageFlowAndProjection(db, sessionA, sessionB, lifecycle);
         verifyExpeditionMutexBlocksAllFiveOps(db, sessionA, lifecycle);
+        verifyExpiredAndNegativeSlotGuards(db, sessionA, lifecycle);
+        verifyMalformedShapeIdAndAllowlist(db, sessionA, lifecycle, rules);
+        verifyUnconfiguredCostFailClosed(db, sessionA, lifecycle, rules);
         verifyNoFakeProgressionCounters(db);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
@@ -433,6 +439,223 @@ public final class P12PetTransformBridgeRegression {
     require(((Number) r4.get("Result")).intValue() == 1, "expedition blocks restore shape");
     require(((Number) r5.get("Result")).intValue() == 1, "expedition blocks stat reroll");
     require(readGold(db, CHAR_A) == goldBefore, "gold untouched across expedition rejections");
+  }
+
+  private static void verifyExpiredAndNegativeSlotGuards(
+      Database db, Session sessionA, PetAndServantLifecycleService lifecycle) throws Exception {
+    long goldBefore = readGold(db, CHAR_A);
+    int validShapeBefore = countItem(db, CHAR_A, SHAPE_STONE);
+    deleteMaterial(db, CHAR_A, SHAPE_STONE);
+    insertMaterialWithExpiry(db, CHAR_A, 30, SHAPE_STONE, 3, "2000-01-01 00:00:00");
+    insertMaterialWithExpiry(db, CHAR_A, -5, SHAPE_STONE, 4, null);
+
+    Map<String, Object> shapeReject =
+        dispatchAndDecode(
+            db,
+            sessionA,
+            P12InventoryTransformService.OP_CHANGE_PET_SHAPE,
+            P12PetTransformBridge.encodeChangePetShapeRequest(PET_1, "Shape_Should_Fail"));
+    require(((Number) shapeReject.get("Result")).intValue() == 1, "expired/negative-slot shape stone rejected");
+    require(readGold(db, CHAR_A) == goldBefore, "gold untouched on expired/negative-slot reject");
+    require(countItem(db, CHAR_A, SHAPE_STONE) == 7, "expired/negative-slot stacks untouched");
+
+    // PROBE4 on 0xF6D6 evolve: seed expired + negative slot EVOLVE_T2 for stage 2
+    lifecycle.addExperience(CHAR_A, PET_1, 1000L);
+    insertMaterialWithExpiry(db, CHAR_A, 31, EVOLVE_T2, 2, "2000-01-01 00:00:00");
+    insertMaterialWithExpiry(db, CHAR_A, -5, EVOLVE_T2, 2, null);
+    Map<String, Object> evolveReject =
+        dispatchAndDecode(
+            db,
+            sessionA,
+            P12InventoryTransformService.OP_EVOLVE_PET,
+            P12PetTransformBridge.encodeEvolvePetRequest(PET_1, "Shape_Wolf_Stage2"));
+    require(((Number) evolveReject.get("Result")).intValue() == 1, "expired/negative-slot evolve stone rejected");
+    require(readGold(db, CHAR_A) == goldBefore, "gold untouched on expired/negative-slot evolve reject");
+    require(countItem(db, CHAR_A, EVOLVE_T2) == 4, "expired/negative-slot evolve stacks untouched");
+    require(lifecycle.getPet(CHAR_A, PET_1).orElseThrow().evolveStage() == 1, "evolveStage unchanged");
+
+    // Adding a valid non-expired stack at slot >= 0 allows deduction of ONLY the valid stack
+    insertMaterialWithExpiry(db, CHAR_A, 32, SHAPE_STONE, 1, "2099-01-01 00:00:00");
+    Map<String, Object> shapeOk =
+        dispatchAndDecode(
+            db,
+            sessionA,
+            P12InventoryTransformService.OP_CHANGE_PET_SHAPE,
+            P12PetTransformBridge.encodeChangePetShapeRequest(PET_1, "Shape_Valid_Slot"));
+    require(((Number) shapeOk.get("Result")).intValue() == 0, "valid non-expired stack consumed");
+    require(countItem(db, CHAR_A, SHAPE_STONE) == 7, "expired & negative-slot stacks still intact after valid consume");
+
+    // Restore PET_1 shape & test fixtures for reopen check
+    insertMaterial(db, CHAR_A, 33, RESTORE_STONE, 1);
+    Map<String, Object> restoreBack =
+        dispatchAndDecode(
+            db,
+            sessionA,
+            P12InventoryTransformService.OP_RESTORE_PET_SHAPE,
+            P12PetTransformBridge.encodeRestorePetShapeRequest(PET_1));
+    require(((Number) restoreBack.get("Result")).intValue() == 0, "restore shape after guard test");
+    deleteMaterial(db, CHAR_A, EVOLVE_T2);
+    deleteMaterial(db, CHAR_A, SHAPE_STONE);
+    insertMaterial(db, CHAR_A, 11, SHAPE_STONE, validShapeBefore);
+    setGold(db, CHAR_A, goldBefore);
+  }
+
+  private static void verifyMalformedShapeIdAndAllowlist(
+      Database db, Session sessionA, PetAndServantLifecycleService lifecycle, LifecycleRules baseRules)
+      throws Exception {
+    long goldBefore = readGold(db, CHAR_A);
+    String[] malformedShapes = {
+      "'; DROP TABLE p19_pet_instance;--",
+      "Shape Wolf",
+      " Shape_Wolf",
+      "Shape_Wolf ",
+      "Shape_Wolf\nInject",
+      "Shape_Wolf\0Null",
+      "_LeadingUnderscore",
+      "A".repeat(129)
+    };
+    for (String bad : malformedShapes) {
+      Map<String, Object> shapeReply =
+          dispatchAndDecode(
+              db,
+              sessionA,
+              P12InventoryTransformService.OP_CHANGE_PET_SHAPE,
+              P12PetTransformBridge.encodeChangePetShapeRequest(PET_1, bad));
+      require(((Number) shapeReply.get("Result")).intValue() == 1, "0x27CF rejects malformed shape: " + bad);
+
+      Map<String, Object> evolveReply =
+          dispatchAndDecode(
+              db,
+              sessionA,
+              P12InventoryTransformService.OP_EVOLVE_PET,
+              P12PetTransformBridge.encodeEvolvePetRequest(PET_1, bad));
+      require(((Number) evolveReply.get("Result")).intValue() == 1, "0xF6D6 rejects malformed shape: " + bad);
+    }
+    require(readGold(db, CHAR_A) == goldBefore, "gold untouched after malformed shape rejections");
+    require(
+        "Shape_Wolf_Orig".equals(lifecycle.getPet(CHAR_A, PET_1).orElseThrow().shapeId()),
+        "pet shape untouched after malformed shape rejections");
+
+    // Direct transaction layer guard in PetAndServantLifecycleService.changePetShapeInTx
+    try (Connection conn = db.open()) {
+      boolean threw = false;
+      try {
+        PetAndServantLifecycleService.changePetShapeInTx(
+            conn, CHAR_A, PET_1, "'; DROP TABLE p19_pet_instance;--", 1_760_000_000L);
+      } catch (LifecycleException expected) {
+        threw = expected.reason() == Reason.INVALID_ARGUMENT;
+      }
+      require(threw, "changePetShapeInTx rejects SQL-injection shapeId with INVALID_ARGUMENT");
+    }
+
+    // Optional allowlist via TransformRules.withAllowedShapeIds
+    LifecycleRules allowlistRules =
+        new LifecycleRules(
+            baseRules.maxLevel(),
+            baseRules.levelExpThresholds(),
+            baseRules.defaultMaxSatiety(),
+            baseRules.defaultInitialSatiety(),
+            baseRules.maxEvolveStage(),
+            baseRules.evolveRules(),
+            baseRules.transformRules().withAllowedShapeIds(Set.of("Shape_Allowed_01")));
+    P12PetTransformBridge.setRulesForTest(allowlistRules);
+    try {
+      Map<String, Object> blocked =
+          dispatchAndDecode(
+              db,
+              sessionA,
+              P12InventoryTransformService.OP_CHANGE_PET_SHAPE,
+              P12PetTransformBridge.encodeChangePetShapeRequest(PET_1, "Shape_Disallowed_99"));
+      require(((Number) blocked.get("Result")).intValue() == 1, "disallowed shape rejected by allowlist");
+    } finally {
+      P12PetTransformBridge.setRulesForTest(baseRules);
+    }
+  }
+
+  private static void verifyUnconfiguredCostFailClosed(
+      Database db, Session sessionA, PetAndServantLifecycleService lifecycle, LifecycleRules baseRules)
+      throws Exception {
+    P12PetTransformBridge.setRulesForTest(LifecycleRules.defaultRules());
+    try {
+      // Production default (TransformRules.unconfiguredFailClosed) must reject all 4 transforms
+      Map<String, Object> rTalent =
+          dispatchAndDecode(
+              db,
+              sessionA,
+              P12InventoryTransformService.OP_TRANSFER_PET_TALENT,
+              P12PetTransformBridge.encodeTransferPetTalentRequest(PET_1, PET_2));
+      Map<String, Object> rShape =
+          dispatchAndDecode(
+              db,
+              sessionA,
+              P12InventoryTransformService.OP_CHANGE_PET_SHAPE,
+              P12PetTransformBridge.encodeChangePetShapeRequest(PET_1, "Shape_Free_Exploit"));
+      Map<String, Object> rRestore =
+          dispatchAndDecode(
+              db,
+              sessionA,
+              P12InventoryTransformService.OP_RESTORE_PET_SHAPE,
+              P12PetTransformBridge.encodeRestorePetShapeRequest(PET_1));
+      Map<String, Object> rPct =
+          dispatchAndDecode(
+              db,
+              sessionA,
+              P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT,
+              P12PetTransformBridge.encodeChangePetStatPctRequest(PET_1));
+      require(((Number) rTalent.get("Result")).intValue() == 1, "fail-closed rejects unconfigured 0xF92D");
+      require(((Number) rShape.get("Result")).intValue() == 1, "fail-closed rejects unconfigured 0x27CF");
+      require(((Number) rRestore.get("Result")).intValue() == 1, "fail-closed rejects unconfigured 0x0EC0");
+      require(((Number) rPct.get("Result")).intValue() == 1, "fail-closed rejects unconfigured 0xB1D5");
+      require(
+          "Shape_Wolf_Orig".equals(lifecycle.getPet(CHAR_A, PET_1).orElseThrow().shapeId()),
+          "pet shape unchanged under fail-closed default");
+
+      // Direct service call with defaultRules also fails closed
+      PetAndServantLifecycleService defaultSvc =
+          new PetAndServantLifecycleService(db, LifecycleRules.defaultRules());
+      boolean directRejected = false;
+      try {
+        defaultSvc.changePetShape(CHAR_A, PET_1, "Shape_Direct_Free");
+      } catch (LifecycleException expected) {
+        directRejected = expected.reason() == Reason.TRANSFORM_REQUIREMENT_NOT_MET;
+      }
+      require(directRejected, "direct service changePetShape fails closed without configured cost");
+
+      // Explicit zeroCostAllowedForTest permits zero-cost transform for test harnesses
+      LifecycleRules zeroCostRules =
+          new LifecycleRules(
+              baseRules.maxLevel(),
+              baseRules.levelExpThresholds(),
+              baseRules.defaultMaxSatiety(),
+              baseRules.defaultInitialSatiety(),
+              baseRules.maxEvolveStage(),
+              baseRules.evolveRules(),
+              TransformRules.zeroCostAllowedForTest());
+      P12PetTransformBridge.setRulesForTest(zeroCostRules);
+      P12PetTransformBridge.setPercentageRollerForTest((min, max) -> 88);
+      Map<String, Object> zeroOk =
+          dispatchAndDecode(
+              db,
+              sessionA,
+              P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT,
+              P12PetTransformBridge.encodeChangePetStatPctRequest(PET_1));
+      require(((Number) zeroOk.get("Result")).intValue() == 0, "explicit zeroCostAllowedForTest permits 0xB1D5");
+      require(((Number) zeroOk.get("NewPercentage")).intValue() == 88, "zero-cost rolled pct=88");
+    } finally {
+      P12PetTransformBridge.setRulesForTest(baseRules);
+      P12PetTransformBridge.setPercentageRollerForTest((min, max) -> 137);
+      // Restore PET_1 statusPercentage back to 137 for reopen assertion
+      long goldNow = readGold(db, CHAR_A);
+      insertMaterial(db, CHAR_A, 34, REROLL_STONE, 1);
+      Map<String, Object> restorePct =
+          dispatchAndDecode(
+              db,
+              sessionA,
+              P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT,
+              P12PetTransformBridge.encodeChangePetStatPctRequest(PET_1));
+      require(((Number) restorePct.get("Result")).intValue() == 0, "restored pct=137 for reopen check");
+      setGold(db, CHAR_A, goldNow);
+    }
   }
 
   private static void verifyNoFakeProgressionCounters(Database db) throws Exception {
@@ -826,7 +1049,7 @@ public final class P12PetTransformBridgeRegression {
               + "item_id TEXT NOT NULL, stack_count INTEGER NOT NULL DEFAULT 1,"
               + "equipped INTEGER NOT NULL DEFAULT 0, tab INTEGER NOT NULL DEFAULT 8,"
               + "slot_index INTEGER NOT NULL DEFAULT 0, item_serial INTEGER DEFAULT 0,"
-              + "item_serial_hi INTEGER DEFAULT 0)");
+              + "item_serial_hi INTEGER DEFAULT 0, expire_time TEXT)");
       st.execute(
           "CREATE TABLE p9_explore_pet_binding ("
               + "character_id INTEGER NOT NULL, slot_index INTEGER NOT NULL,"
@@ -852,9 +1075,15 @@ public final class P12PetTransformBridgeRegression {
 
   private static void insertMaterial(
       Database db, int characterId, int slotIndex, String itemId, int stackCount) throws Exception {
+    insertMaterialWithExpiry(db, characterId, slotIndex, itemId, stackCount, null);
+  }
+
+  private static void insertMaterialWithExpiry(
+      Database db, int characterId, int slotIndex, String itemId, int stackCount, String expireTime)
+      throws Exception {
     String sql =
-        "INSERT INTO character_inventory(character_id, item_id, stack_count, equipped, tab, slot_index) "
-            + "VALUES (?, ?, ?, 0, ?, ?)";
+        "INSERT INTO character_inventory(character_id, item_id, stack_count, equipped, tab, slot_index, expire_time) "
+            + "VALUES (?, ?, ?, 0, ?, ?, ?)";
     try (Connection conn = db.open();
         PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
@@ -862,6 +1091,7 @@ public final class P12PetTransformBridgeRegression {
       ps.setInt(3, stackCount);
       ps.setInt(4, PetAndServantLifecycleService.PET_MATERIAL_TAB);
       ps.setInt(5, slotIndex);
+      ps.setString(6, expireTime);
       ps.executeUpdate();
     }
   }
