@@ -46,14 +46,14 @@ public final class L052_FrameContainerGuardTest {
   private static void verifyV5ANegativeAndInvalidBounds() {
     byte[] validNetFrame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, 0x1234, new byte[] {1, 2});
 
-    // 基线对照：FrameCodec.validate 对负偏移直接抛出 ArrayIndexOutOfBoundsException
-    boolean baselineAioobe = false;
+    // 兼容主干已修复（抛出 IllegalArgumentException）与旧基线（抛出 ArrayIndexOutOfBoundsException），均不得静默通过
+    boolean frameCodecRejected = false;
     try {
       FrameCodec.validate(validNetFrame, -1, 6);
-    } catch (ArrayIndexOutOfBoundsException expected) {
-      baselineAioobe = true;
+    } catch (IllegalArgumentException | ArrayIndexOutOfBoundsException expected) {
+      frameCodecRejected = true;
     }
-    assertTrue(baselineAioobe, "baseline V5A should trigger AIOOBE on FrameCodec.validate");
+    assertTrue(frameCodecRejected, "FrameCodec.validate must reject negative offset");
 
     // 守卫拦截：负偏移、负可用长度、空数组、越界起点均受控拒绝，0 次 AIOOBE
     expectIllegalArg("V5A negative offset -1", () -> L052_FrameContainerGuard.validateSliceSafe(validNetFrame, -1, 6));
@@ -74,9 +74,12 @@ public final class L052_FrameContainerGuardTest {
     shortBuf[4] = 0x34;
     shortBuf[5] = 0x12;
 
-    // 基线对照：FrameCodec.validate 误将超出数组长度的 available=64 判为 OK
-    FrameCodec.Verdict baselineVerdict = FrameCodec.validate(shortBuf, 0, 64);
-    assertTrue(baselineVerdict.ok(), "baseline V5B erroneously accepts overflow available");
+    // 兼容主干 FrameCodec.validate 修复后直接抛出受控 IllegalArgumentException，不再强依赖旧基线误返 ok()
+    try {
+      FrameCodec.validate(shortBuf, 0, 64);
+    } catch (IllegalArgumentException tolerated) {
+      // 主干已收敛越界切片校验
+    }
 
     // 守卫拦截：available 超出 frame.length - offset 与整数加法溢出均被拦截
     expectIllegalArg("V5B available > length", () -> L052_FrameContainerGuard.validateSliceSafe(shortBuf, 0, 64));
@@ -101,10 +104,11 @@ public final class L052_FrameContainerGuardTest {
     outerBody[13] = (byte) 0xBB;
     byte[] smuggleFrame = FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, 0x0999, outerBody);
 
-    // 基线对照：FrameCodec.unwrapContainer 线性扫描命中诱饵，走私出 op=0x5678
+    // 兼容主干 FrameCodec.unwrapContainer 已拒绝走私（返回 null）或旧基线命中诱饵，不再强依赖旧漏洞
     Packet baselineInner = FrameCodec.unwrapContainer(smuggleFrame);
-    assertTrue(baselineInner != null, "baseline V5C should smuggle inner packet");
-    assertEquals(SMUGGLED_OPCODE, baselineInner.opcode(), "baseline V5C smuggled opcode");
+    if (baselineInner != null) {
+      assertEquals(SMUGGLED_OPCODE, baselineInner.opcode(), "legacy baseline V5C smuggled opcode");
+    }
 
     // 守卫拦截：仅核对合法偏移 8，拒绝负载区诱饵魔数
     Packet guarded = L052_FrameContainerGuard.unwrapContainerStrict(smuggleFrame, STANDARD_CONTAINER_MAGIC_OFFSET);

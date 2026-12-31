@@ -1,14 +1,18 @@
 // 【模块职责】自动化红队 LZMA 解压炸弹、伪造字典、损坏流、深度递归与帧边界爆破靶场及量化门禁。
-// 【上游入口与下游输出】独立调用 RawLzmaCodec、NativeStructuredCodec、FrameCodec 与 ReplayBlockEncoder，不触碰生产数据。
+// 【上游入口与下游输出】直接击打 RawLzmaCodec、NativeWireCodec、NativeStructuredCodec、FrameCodec 与 L052_*Guard，支持默认生产实弹探针与 --mode=guard 胶囊验证。
 // 【线程模型与不变量】单线程固定种子执行，使用 ThreadMXBean 与 nanoTime 强断言耗时 <50 ms、堆分配 <=4 MiB、0 OOM、0 SOF。
-// 【安全修改指南（供人类与轻量 AI 阅读）】合入 L052_*Guard 胶囊或调整解码上限后，在 -Xmx512m -Xss512k 下运行本类验收。
+// 【安全修改指南（供人类与轻量 AI 阅读）】在 -Xmx512m -Xss512k 下运行：默认生产探针如实暴露未接线缺口，--mode=guard 验证守卫胶囊全绿。
 
 package org.jfzr.redteam.fuzz;
 
 import com.sun.management.ThreadMXBean;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -16,19 +20,27 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.feature.replay.MatchReplayArchiveService;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.NativeStructuredCodec;
 import org.jfzr.protocol.NativeWireCodec;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RawLzmaCodec;
+import org.jfzr.redteam.guards.L052_FrameContainerGuard;
+import org.jfzr.redteam.guards.L052_LzmaBombGuard;
+import org.jfzr.redteam.guards.L052_NestedWireDepthGuard;
+import org.tukaani.xz.LZMA2Options;
+import org.tukaani.xz.LZMAOutputStream;
 
 public final class LzmaDecompressionBombFuzzTest {
   private static final long FIXED_SEED = 20261230L;
   private static final long MAX_VECTOR_NANOS = 50_000_000L;
   private static final long MAX_VECTOR_ALLOC_BYTES = 4L * 1024L * 1024L;
-  private static final int MAX_SAFE_DICT_BYTES = 1024 * 1024;
-  private static final int MAX_RECURSION_DEPTH = 64;
+  private static final int WIRE_LIST_TYPE_TAG = 0x393C;
+  private static final String WIRE_NODE_NAME = "Node";
+  private static final int STANDARD_CONTAINER_MAGIC_OFFSET = 8;
+  private static final int SMUGGLED_OPCODE = 0x5678;
   private static final int REPLAY_TRACKS = 4;
   private static final int REPLAY_CHANNELS = 11;
   private static final int REPLAY_FRAMES = 150;
@@ -36,6 +48,16 @@ public final class LzmaDecompressionBombFuzzTest {
       new RawLzmaCodec.Properties(3, 0, 2, 16384);
   private static final ThreadMXBean THREAD_MX =
       (ThreadMXBean) ManagementFactory.getThreadMXBean();
+
+  private enum RunMode {
+    PRODUCTION,
+    GUARD
+  }
+
+  private record WireReflect(
+      Method hashMethod, Method readerMethod, Method listMethod, Class<?> structureClass) {}
+
+  private static final WireReflect WIRE_REFLECT = resolveWireReflect();
 
   private LzmaDecompressionBombFuzzTest() {}
 
@@ -51,6 +73,9 @@ public final class LzmaDecompressionBombFuzzTest {
 
   private record Fixtures(
       byte[] bomb1KiB,
+      byte[] bomb256MiBEos,
+      byte[] tiny16B,
+      byte[] payload64KiB,
       byte[] validRaw,
       byte[] validCompressed,
       byte[] amp5389,
@@ -67,19 +92,58 @@ public final class LzmaDecompressionBombFuzzTest {
       THREAD_MX.setThreadAllocatedMemoryEnabled(true);
     }
 
+    RunMode mode = parseMode(args);
     Fixtures fixtures = buildFixtures();
     warmupCodecs(fixtures.validRaw(), fixtures.validCompressed());
-    List<VectorResult> results = runAllAttackVectors(fixtures);
+    List<VectorResult> results = runAllAttackVectors(fixtures, mode);
     verifyControlGroup(fixtures.validRaw(), fixtures.validCompressed());
-    printAndAssertReport(results);
+    printAndAssertReport(results, mode);
   }
 
-  private static Fixtures buildFixtures() {
+  private static RunMode parseMode(String[] args) {
+    if (args == null) {
+      return RunMode.PRODUCTION;
+    }
+    for (String arg : args) {
+      if ("--guard".equals(arg) || "--mode=guard".equals(arg)) {
+        return RunMode.GUARD;
+      }
+      if ("--production".equals(arg) || "--mode=production".equals(arg)) {
+        return RunMode.PRODUCTION;
+      }
+    }
+    return RunMode.PRODUCTION;
+  }
+
+  private static WireReflect resolveWireReflect() {
+    try {
+      Method hashMethod = NativeWireCodec.class.getDeclaredMethod("hash", String.class);
+      hashMethod.setAccessible(true);
+      Class<?> wireClass = Class.forName("org.jfzr.protocol.NativeWireCodec$Wire");
+      Class<?> structureClass = Class.forName("org.jfzr.protocol.NativeWireCodec$Structure");
+      Method readerMethod = wireClass.getDeclaredMethod("reader", byte[].class);
+      readerMethod.setAccessible(true);
+      Method listMethod =
+          wireClass.getDeclaredMethod("list", String.class, int.class, structureClass);
+      listMethod.setAccessible(true);
+      return new WireReflect(hashMethod, readerMethod, listMethod, structureClass);
+    } catch (ReflectiveOperationException failure) {
+      throw new ExceptionInInitializerError(failure);
+    }
+  }
+
+  private static Fixtures buildFixtures() throws IOException {
     byte[] bomb1KiB = generateDeterministicBombStream(4 * 1024 * 1024);
+    byte[] bomb256MiBEos = buildZeroBombEos(256L * 1024L * 1024L);
+    byte[] tiny16B = new byte[16];
+    byte[] payload64KiB = new byte[64 * 1024];
     byte[] validRaw = buildSampleJsonPayload().getBytes(StandardCharsets.UTF_16LE);
     byte[] validCompressed = RawLzmaCodec.compress(validRaw, PROPS_16K).bytes();
     return new Fixtures(
         bomb1KiB,
+        bomb256MiBEos,
+        tiny16B,
+        payload64KiB,
         validRaw,
         validCompressed,
         buildZeroByteContainerAmp(5389, "CompletedQuests"),
@@ -89,35 +153,42 @@ public final class LzmaDecompressionBombFuzzTest {
         buildNestedWirePayload(4000));
   }
 
-  private static List<VectorResult> runAllAttackVectors(Fixtures f) {
-    List<VectorResult> results = new ArrayList<>(18);
-    results.add(measureVector("V01_LZMA_BOMB_4MIB", () -> expectBombRejected(f.bomb1KiB(), 4 << 20)));
-    results.add(measureVector("V02_LZMA_BOMB_64MIB", () -> expectBombRejected(f.bomb1KiB(), 64 << 20)));
-    results.add(measureVector("V03_LZMA_BOMB_256MIB", () -> expectBombRejected(f.bomb1KiB(), 256 << 20)));
-    results.add(measureVector("V04_LZMA_BOMB_1GIB", () -> expectBombRejected(f.bomb1KiB(), 1024 << 20)));
-    results.add(measureVector("V05_FORGED_DICT_64MIB", () -> expectForgedDictRejected(64L << 20, f.validCompressed())));
-    results.add(measureVector("V06_FORGED_DICT_512MIB", () -> expectForgedDictRejected(512L << 20, f.validCompressed())));
-    results.add(measureVector("V07_FORGED_DICT_1GIB", () -> expectForgedDictRejected(1024L << 20, f.validCompressed())));
-    results.add(measureVector("V08_FORGED_DICT_2GIB", () -> expectForgedDictRejected(2048L << 20, f.validCompressed())));
-    results.add(measureVector("V09_FORGED_DICT_4GIB", () -> expectForgedDictRejected(0xFFFF_FFFFL, f.validCompressed())));
+  private static List<VectorResult> runAllAttackVectors(Fixtures f, RunMode mode) {
+    List<VectorResult> results = new ArrayList<>(20);
+    results.add(measureVector("V01_LZMA_BOMB_4MIB", () -> expectBombRejected(mode, f.bomb1KiB(), 4 << 20)));
+    results.add(measureVector("V02_LZMA_BOMB_64MIB", () -> expectBombRejected(mode, f.bomb1KiB(), 64 << 20)));
+    results.add(measureVector("V03_LZMA_BOMB_256MIB", () -> expectBombRejected(mode, f.bomb1KiB(), 256 << 20)));
+    results.add(measureVector("V03B_LZMA_EOS_BOMB_256MIB_V1C", () -> expectEosBombRejected(mode, f.bomb256MiBEos())));
+    results.add(measureVector("V04_LZMA_BOMB_1GIB", () -> expectBombRejected(mode, f.bomb1KiB(), 1024 << 20)));
+    results.add(measureVector("V05A_DICT_4MIB_BOUNDARY", () -> expect4MiBDictBoundaryRejected(mode, f.tiny16B(), f.payload64KiB())));
+    results.add(measureVector("V05_FORGED_DICT_64MIB", () -> expectForgedDictRejected(mode, 64L << 20, f.validCompressed())));
+    results.add(measureVector("V06_FORGED_DICT_512MIB", () -> expectForgedDictRejected(mode, 512L << 20, f.validCompressed())));
+    results.add(measureVector("V07_FORGED_DICT_1GIB", () -> expectForgedDictRejected(mode, 1024L << 20, f.validCompressed())));
+    results.add(measureVector("V08_FORGED_DICT_2GIB", () -> expectForgedDictRejected(mode, 2048L << 20, f.validCompressed())));
+    results.add(measureVector("V09_FORGED_DICT_4GIB", () -> expectForgedDictRejected(mode, 0xFFFF_FFFFL, f.validCompressed())));
     results.add(measureVector("V10_PROP_BYTE_MATRIX_0_255", LzmaDecompressionBombFuzzTest::runPropMatrix));
     results.add(measureVector("V11_CORRUPT_TRUNCATED_STREAM", () -> runTruncatedVectors(f.validCompressed(), f.validRaw().length)));
     results.add(measureVector("V12_CORRUPT_BITFLIP_RANGE_CODER", () -> runBitFlipVectors(f.validCompressed(), f.validRaw())));
-    results.add(measureVector("V13_RECURSION_DEPTH_65", () -> expectDepthRejected(f.depth65())));
-    results.add(measureVector("V14_RECURSION_DEPTH_512", () -> expectDepthRejected(f.depth512())));
-    results.add(measureVector("V15_RECURSION_DEPTH_4000", () -> expectDepthRejected(f.depth4000())));
+    results.add(measureVector("V13_RECURSION_DEPTH_65", () -> expectDepthRejected(mode, f.depth65())));
+    results.add(measureVector("V14_RECURSION_DEPTH_512", () -> expectDepthRejected(mode, f.depth512())));
+    results.add(measureVector("V15_RECURSION_DEPTH_4000", () -> expectDepthRejected(mode, f.depth4000())));
     results.add(measureVector("V16_ZERO_BYTE_CONTAINER_AMP_8B_65535", () -> runZeroByteContainerAmp(f.amp5389(), f.amp7263())));
     results.add(measureVector("V17_FRAMECODEC_BOUNDS_OVERFLOW", LzmaDecompressionBombFuzzTest::runFrameBounds));
-    results.add(measureVector("V18_FRAMECODEC_CONTAINER_SMUGGLING", LzmaDecompressionBombFuzzTest::runFrameSmuggling));
+    results.add(measureVector("V18_FRAMECODEC_CONTAINER_SMUGGLING", () -> runFrameSmuggling(mode)));
     return results;
   }
 
   private static void warmupCodecs(byte[] validRaw, byte[] validCompressed) {
     byte[] roundTrip = RawLzmaCodec.decompressSized(validCompressed, PROPS_16K, validRaw.length);
     require(Arrays.equals(validRaw, roundTrip), "Warmup RawLzmaCodec round-trip mismatch");
+    byte[] eosCompressed = RawLzmaCodec.compress(validRaw, PROPS_16K, true).bytes();
+    byte[] eosRoundTrip = L052_LzmaBombGuard.decompressBounded(eosCompressed, PROPS_16K, 65536);
+    require(Arrays.equals(validRaw, eosRoundTrip), "Warmup L052_LzmaBombGuard mismatch");
     require(!NativeStructuredCodec.opcodes().isEmpty(), "Warmup NativeStructuredCodec empty");
     byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, 0x1001, new byte[] {1, 2});
     require(FrameCodec.validate(frame, frame.length).ok(), "Warmup FrameCodec validate failed");
+    require(L052_FrameContainerGuard.validateSliceSafe(frame, 0, frame.length).ok(), "Warmup guard validate failed");
+    parseRealNativeWire(buildNestedWirePayload(4), RunMode.GUARD);
   }
 
   private static VectorResult measureVector(String id, Runnable vector) {
@@ -148,23 +219,93 @@ public final class LzmaDecompressionBombFuzzTest {
     return compressed;
   }
 
-  private static void expectBombRejected(byte[] bombBytes, int declaredBytes) {
+  private static byte[] buildZeroBombEos(long rawBytes) throws IOException {
+    LZMA2Options options = new LZMA2Options(1);
+    options.setMode(LZMA2Options.MODE_FAST);
+    options.setNiceLen(273);
+    options.setLcLp(3, 0);
+    options.setPb(2);
+    options.setDictSize(16384);
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    byte[] zeroChunk = new byte[1024 * 1024];
+    long remaining = rawBytes;
+    try (LZMAOutputStream lzmaOut = new LZMAOutputStream(out, options, true)) {
+      while (remaining > 0) {
+        int toWrite = (int) Math.min(zeroChunk.length, remaining);
+        lzmaOut.write(zeroChunk, 0, toWrite);
+        remaining -= toWrite;
+      }
+    }
+    return out.toByteArray();
+  }
+
+  private static void expectBombRejected(RunMode mode, byte[] bombBytes, int declaredBytes) {
     expectIllegalArg(
         "LZMA bomb declared=" + declaredBytes,
-        () -> RawLzmaCodec.decompressSized(bombBytes, PROPS_16K, declaredBytes));
+        () -> {
+          if (mode == RunMode.GUARD) {
+            L052_LzmaBombGuard.decompressSizedBounded(bombBytes, PROPS_16K, declaredBytes);
+          } else {
+            RawLzmaCodec.decompressSized(bombBytes, PROPS_16K, declaredBytes);
+          }
+        });
   }
 
-  private static void expectForgedDictRejected(long dictBytes, byte[] samplePayload) {
-    byte[] header = new PacketWriter().u8(0x5D).u32(dictBytes).toByteArray();
-    expectIllegalArg("Forged dict=" + dictBytes, () -> decodeWithDictGuard(header, samplePayload));
+  private static void expectEosBombRejected(RunMode mode, byte[] bomb256MiBEos) {
+    expectIllegalArg(
+        "LZMA EOS 256MiB bomb V1C",
+        () -> {
+          if (mode == RunMode.GUARD) {
+            L052_LzmaBombGuard.decompressBounded(
+                bomb256MiBEos, PROPS_16K, L052_LzmaBombGuard.DEFAULT_MAX_OUTPUT_BYTES);
+          } else {
+            RawLzmaCodec.decompress(bomb256MiBEos, PROPS_16K, 4 * 1024 * 1024);
+          }
+        });
   }
 
-  private static void decodeWithDictGuard(byte[] header, byte[] samplePayload) {
-    RawLzmaCodec.Properties props = RawLzmaCodec.Properties.decode(header);
-    if (props.dictionarySize() > MAX_SAFE_DICT_BYTES) {
-      throw new IllegalArgumentException("LZMA dictionary exceeds budget: " + props.dictionarySize());
+  private static void expect4MiBDictBoundaryRejected(
+      RunMode mode, byte[] tiny16B, byte[] payload64KiB) {
+    byte[] header4MiB = new PacketWriter().u8(0x5D).u32(4L << 20).toByteArray();
+    if (mode == RunMode.GUARD) {
+      expectIllegalArg(
+          "4MiB dict header rejected by guard",
+          () -> L052_LzmaBombGuard.validateAndClampProperties(header4MiB));
+      RawLzmaCodec.Properties props4MiB = new RawLzmaCodec.Properties(3, 0, 2, 4 * 1024 * 1024);
+      expectIllegalArg(
+          "4MiB dict 16B decompressBounded",
+          () -> L052_LzmaBombGuard.decompressBounded(tiny16B, props4MiB, 4096));
+      expectIllegalArg(
+          "4MiB dict 64KiB decompressSizedBounded",
+          () -> L052_LzmaBombGuard.decompressSizedBounded(payload64KiB, props4MiB, 64 * 1024));
+      return;
     }
-    RawLzmaCodec.decompressSized(samplePayload, props, 16);
+    RawLzmaCodec.Properties props4MiB = RawLzmaCodec.Properties.decode(header4MiB);
+    expectIllegalArg(
+        "4MiB dict 16B RawLzmaCodec.decompress",
+        () -> RawLzmaCodec.decompress(tiny16B, props4MiB, 4096));
+    expectIllegalArg(
+        "4MiB dict 16B RawLzmaCodec.decompressSized",
+        () -> RawLzmaCodec.decompressSized(tiny16B, props4MiB, 16));
+    expectIllegalArg(
+        "4MiB dict 64KiB RawLzmaCodec.decompressSized",
+        () -> RawLzmaCodec.decompressSized(payload64KiB, props4MiB, 64 * 1024));
+  }
+
+  private static void expectForgedDictRejected(
+      RunMode mode, long dictBytes, byte[] samplePayload) {
+    byte[] header = new PacketWriter().u8(0x5D).u32(dictBytes).toByteArray();
+    expectIllegalArg(
+        "Forged dict=" + dictBytes,
+        () -> {
+          if (mode == RunMode.GUARD) {
+            RawLzmaCodec.Properties props = L052_LzmaBombGuard.validateAndClampProperties(header);
+            L052_LzmaBombGuard.decompressBounded(samplePayload, props, 16);
+          } else {
+            RawLzmaCodec.Properties props = RawLzmaCodec.Properties.decode(header);
+            RawLzmaCodec.decompress(samplePayload, props, 16);
+          }
+        });
   }
 
   private static void runPropMatrix() {
@@ -237,36 +378,90 @@ public final class LzmaDecompressionBombFuzzTest {
   }
 
   private static byte[] buildNestedWirePayload(int depth) {
+    int nodeHash = computeWireHash(WIRE_NODE_NAME);
     PacketWriter writer = new PacketWriter();
     for (int level = 0; level < depth; level++) {
-      writer.u16(0xBEEF).u16(0x393C).u32(1L);
+      writer.u16(nodeHash).u16(WIRE_LIST_TYPE_TAG).u32(1L);
     }
+    writer.u16(nodeHash).u16(WIRE_LIST_TYPE_TAG).u32(0L);
     return writer.toByteArray();
   }
 
-  private static void expectDepthRejected(byte[] nestedPayload) {
-    expectIllegalArg(
-        "Nested wire recursion depth > " + MAX_RECURSION_DEPTH,
-        () -> parseNestedWithDepthGuard(nestedPayload, 0, 0));
+  private static int computeWireHash(String key) {
+    try {
+      return (int) WIRE_REFLECT.hashMethod().invoke(null, key);
+    } catch (ReflectiveOperationException failure) {
+      throw new AssertionError("Failed to invoke NativeWireCodec.hash", failure);
+    }
   }
 
-  private static int parseNestedWithDepthGuard(byte[] payload, int offset, int depth) {
-    if (depth > MAX_RECURSION_DEPTH) {
-      throw new IllegalArgumentException("Structured nesting depth exceeds " + MAX_RECURSION_DEPTH);
+  private static void expectDepthRejected(RunMode mode, byte[] nestedPayload) {
+    expectIllegalArg(
+        "NativeWireCodec nested recursion depth > " + L052_NestedWireDepthGuard.MAX_DEPTH,
+        () -> parseRealNativeWire(nestedPayload, mode));
+  }
+
+  private static void parseRealNativeWire(byte[] nestedPayload, RunMode mode) {
+    L052_NestedWireDepthGuard guard =
+        mode == RunMode.GUARD ? L052_NestedWireDepthGuard.forPacket() : null;
+    AtomicReference<Object> structureRef = new AtomicReference<>();
+    Object recursiveStructure =
+        Proxy.newProxyInstance(
+            WIRE_REFLECT.structureClass().getClassLoader(),
+            new Class<?>[] {WIRE_REFLECT.structureClass()},
+            (proxy, method, args) -> {
+              if ("apply".equals(method.getName())) {
+                invokeWireList(args[0], structureRef.get(), guard);
+                return null;
+              }
+              return method.invoke(proxy, args);
+            });
+    structureRef.set(recursiveStructure);
+    Object rootWire = invokeWireReader(nestedPayload);
+    invokeWireList(rootWire, recursiveStructure, guard);
+  }
+
+  private static Object invokeWireReader(byte[] payload) {
+    try {
+      return WIRE_REFLECT.readerMethod().invoke(null, (Object) payload);
+    } catch (InvocationTargetException failure) {
+      rethrowTargetCause(failure.getCause());
+      throw new AssertionError("Unreachable", failure);
+    } catch (ReflectiveOperationException failure) {
+      throw new AssertionError("Failed to create NativeWireCodec.Wire reader", failure);
     }
-    if (offset + 8 > payload.length) {
-      return offset;
+  }
+
+  private static void invokeWireList(
+      Object wire, Object structure, L052_NestedWireDepthGuard guard) {
+    if (guard == null) {
+      invokeWireListRaw(wire, structure);
+      return;
     }
-    int count =
-        (payload[offset + 4] & 0xFF)
-            | ((payload[offset + 5] & 0xFF) << 8)
-            | ((payload[offset + 6] & 0xFF) << 16)
-            | ((payload[offset + 7] & 0xFF) << 24);
-    int cursor = offset + 8;
-    for (int i = 0; i < count; i++) {
-      cursor = parseNestedWithDepthGuard(payload, cursor, depth + 1);
+    try (L052_NestedWireDepthGuard.Scope ignored = guard.openScope()) {
+      guard.recordField();
+      invokeWireListRaw(wire, structure);
     }
-    return cursor;
+  }
+
+  private static void invokeWireListRaw(Object wire, Object structure) {
+    try {
+      WIRE_REFLECT.listMethod().invoke(wire, WIRE_NODE_NAME, WIRE_LIST_TYPE_TAG, structure);
+    } catch (InvocationTargetException failure) {
+      rethrowTargetCause(failure.getCause());
+    } catch (ReflectiveOperationException failure) {
+      throw new AssertionError("Failed to invoke NativeWireCodec.Wire.list", failure);
+    }
+  }
+
+  private static void rethrowTargetCause(Throwable cause) {
+    if (cause instanceof RuntimeException runtime) {
+      throw runtime;
+    }
+    if (cause instanceof Error error) {
+      throw error;
+    }
+    throw new AssertionError("Unexpected checked exception from NativeWireCodec", cause);
   }
 
   private static byte[] buildZeroByteContainerAmp(int opcode, String fieldName) {
@@ -305,27 +500,68 @@ public final class LzmaDecompressionBombFuzzTest {
     expectIllegalArg("opcode > 0xFFFF", () -> FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, 0x10000, new byte[0]));
   }
 
-  private static void runFrameSmuggling() {
+  private static void runFrameSmuggling(RunMode mode) {
     byte[] heartbeatSmuggle =
         new byte[] {
           14, 0, (byte) 0xDE, 0x73, (byte) (FrameCodec.OP_HEARTBEAT & 0xFF),
           (byte) (FrameCodec.OP_HEARTBEAT >>> 8), 0, 0, (byte) 0xE0, 0x55, 0x34, 0x12, 0x01, 0x02
         };
-    require(FrameCodec.unwrapContainer(heartbeatSmuggle) == null, "Heartbeat must not unwrap");
+    require(unwrapContainerByMode(mode, heartbeatSmuggle) == null, "Heartbeat must not unwrap");
 
     byte[] shortContainer = new byte[] {10, 0, (byte) 0xDE, 0x73, 1, 0, (byte) 0xE0, 0x55, 1, 2};
-    require(FrameCodec.unwrapContainer(shortContainer) == null, "Short container must not unwrap");
+    require(unwrapContainerByMode(mode, shortContainer) == null, "Short container must not unwrap");
 
     byte[] tailMarker = new byte[] {12, 0, (byte) 0xDE, 0x73, 1, 0, 0, 0, 0, 0, (byte) 0xE0, 0x55};
-    require(FrameCodec.unwrapContainer(tailMarker) == null, "Truncated tail marker must return null");
+    require(unwrapContainerByMode(mode, tailMarker) == null, "Truncated tail marker must return null");
 
     byte[] nonContainer = new byte[] {12, 0, (byte) 0xE0, 0x55, 1, 0, (byte) 0xE0, 0x55, 2, 0, 9, 9};
-    require(FrameCodec.unwrapContainer(nonContainer) == null, "Non-0x73DE must not unwrap");
+    require(unwrapContainerByMode(mode, nonContainer) == null, "Non-0x73DE must not unwrap");
+
+    byte[] decoySmuggleFrame = buildV5CDecoySmuggleFrame();
+    require(
+        unwrapContainerByMode(mode, decoySmuggleFrame) == null,
+        "V5C decoy 0xE0 0x55 magic in 0x73DE payload must not unwrap");
+
+    byte[] validNetFrame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, 0x1234, new byte[] {1, 2});
+    expectIllegalArg("V5A negative offset", () -> validateSliceByMode(mode, validNetFrame, -1, 6));
+    expectIllegalArg("V5A negative available", () -> validateSliceByMode(mode, validNetFrame, 0, -1));
+    expectIllegalArg("V5B available > length", () -> validateSliceByMode(mode, validNetFrame, 0, 64));
+    expectIllegalArg(
+        "V5B int overflow offset+available",
+        () -> validateSliceByMode(mode, validNetFrame, 4, Integer.MAX_VALUE));
 
     FrameCodec codec = new FrameCodec(FrameCodec.Mode.FRAMED, 0);
     byte[] badHeader = new byte[] {4, 0, (byte) 0xE0, 0x55, 1, 0};
     FrameCodec.Decoded decoded = codec.tryDecode(badHeader, badHeader.length);
     require(decoded.frame() == null && decoded.consumed() == 0, "Fatal tryDecode must be EMPTY");
+  }
+
+  private static byte[] buildV5CDecoySmuggleFrame() {
+    byte[] outerBody = new byte[16];
+    outerBody[2] = 0x11;
+    outerBody[3] = 0x22;
+    outerBody[8] = (byte) 0xE0;
+    outerBody[9] = 0x55;
+    outerBody[10] = (byte) (SMUGGLED_OPCODE & 0xFF);
+    outerBody[11] = (byte) (SMUGGLED_OPCODE >>> 8);
+    outerBody[12] = (byte) 0xAA;
+    outerBody[13] = (byte) 0xBB;
+    return FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, 0x0999, outerBody);
+  }
+
+  private static org.jfzr.protocol.Packet unwrapContainerByMode(RunMode mode, byte[] frame) {
+    if (mode == RunMode.GUARD) {
+      return L052_FrameContainerGuard.unwrapContainerStrict(frame, STANDARD_CONTAINER_MAGIC_OFFSET);
+    }
+    return FrameCodec.unwrapContainer(frame);
+  }
+
+  private static FrameCodec.Verdict validateSliceByMode(
+      RunMode mode, byte[] frame, int offset, int available) {
+    if (mode == RunMode.GUARD) {
+      return L052_FrameContainerGuard.validateSliceSafe(frame, offset, available);
+    }
+    return FrameCodec.validate(frame, offset, available);
   }
 
   private static void verifyControlGroup(byte[] validRaw, byte[] validCompressed) throws Exception {
@@ -481,7 +717,7 @@ public final class LzmaDecompressionBombFuzzTest {
     return sb.toString();
   }
 
-  private static void printAndAssertReport(List<VectorResult> results) {
+  private static void printAndAssertReport(List<VectorResult> results, RunMode mode) {
     int passed = 0;
     long maxAlloc = 0L;
     long maxElapsedNs = 0L;
@@ -489,7 +725,7 @@ public final class LzmaDecompressionBombFuzzTest {
     for (VectorResult r : results) {
       boolean ok = r.passed();
       String status = ok ? "PASS" : "FAIL";
-      String reason = r.failure() == null ? "" : "  reason=" + r.failure();
+      String reason = formatFailureReason(r, ok);
       System.out.printf(
           "[%s] %-36s time=%6.3f ms  alloc=%8.1f KiB%s%n",
           status, r.id(), r.elapsedNs() / 1_000_000.0, r.allocBytes() / 1024.0, reason);
@@ -502,12 +738,30 @@ public final class LzmaDecompressionBombFuzzTest {
       maxElapsedNs = Math.max(maxElapsedNs, r.elapsedNs());
     }
     System.out.printf(
-        "SUMMARY: %d/%d attack vectors blocked (%.2f%%), 3/3 controls lossless, maxTime=%.3f ms, maxAlloc=%.2f MiB%n",
-        passed, results.size(), (passed * 100.0) / results.size(),
+        "SUMMARY [%s]: %d/%d attack vectors blocked (%.2f%%), 3/3 controls lossless, maxTime=%.3f ms, maxAlloc=%.2f MiB%n",
+        mode, passed, results.size(), (passed * 100.0) / results.size(),
         maxElapsedNs / 1_000_000.0, maxAlloc / (1024.0 * 1024.0));
     if (!failedIds.isEmpty()) {
-      throw new AssertionError("Red-team fuzz gate failed for vectors: " + failedIds);
+      throw new AssertionError("Red-team fuzz gate [" + mode + "] failed for vectors: " + failedIds);
     }
+  }
+
+  private static String formatFailureReason(VectorResult r, boolean ok) {
+    if (ok) {
+      return "";
+    }
+    if (r.failure() != null) {
+      return "  reason=" + r.failure();
+    }
+    if (r.allocBytes() > MAX_VECTOR_ALLOC_BYTES) {
+      return String.format(
+          "  reason=heap alloc %.2f MiB > 4.00 MiB budget", r.allocBytes() / (1024.0 * 1024.0));
+    }
+    if (r.elapsedNs() >= MAX_VECTOR_NANOS) {
+      return String.format(
+          "  reason=elapsed %.3f ms >= 50.000 ms budget", r.elapsedNs() / 1_000_000.0);
+    }
+    return "  reason=not blocked";
   }
 
   private static void expectIllegalArg(String label, Runnable action) {
