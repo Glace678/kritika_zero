@@ -1365,6 +1365,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         s1.account("pupil5");
         s1.characterId(6);
         s1.playerSerial(601);
+        ctx.sessions().claimAccountOwnership(s1);
         check(
             Phase9GameplayRouter.handle(ctx, s1, wirePacket(0x402B), null, clock),
             "first session handle accepted");
@@ -1411,6 +1412,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         s2.account("pupil5");
         s2.characterId(6);
         s2.playerSerial(602);
+        ctx.sessions().claimAccountOwnership(s2);
         check(
             Phase9GameplayRouter.handle(ctx, s2, wirePacket(0x402B), null, clock),
             "relog session handle accepted");
@@ -1484,6 +1486,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         s3.account("pupil6");
         s3.characterId(7);
         s3.playerSerial(701);
+        ctx.sessions().claimAccountOwnership(s3);
         check(
             Phase9GameplayRouter.handle(ctx, s3, wirePacket(0x402B), null, clock),
             "full-bag session handle accepted");

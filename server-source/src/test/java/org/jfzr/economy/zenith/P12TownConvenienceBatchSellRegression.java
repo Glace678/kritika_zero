@@ -71,6 +71,7 @@ public final class P12TownConvenienceBatchSellRegression {
       var ch = new EmbeddedChannel();
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session online = makeOnlineSession("case1-a", ch, 1);
+        ctx.sessions().claimAccountOwnership(online);
         drainPackets(ch);
         fx.check(
             P12WaveRouter.tryHandle(
@@ -208,6 +209,7 @@ public final class P12TownConvenienceBatchSellRegression {
       var ch = new EmbeddedChannel();
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session online = makeOnlineSession("case3", ch, 1);
+        ctx.sessions().claimAccountOwnership(online);
         for (int[][] batch : invalidBatches) {
           assertRejectedNoMutation(
               fx, ctx, ch, online, buildBatchSell(vendorHash, batch), 1_000_000L, rollbackBladeId);

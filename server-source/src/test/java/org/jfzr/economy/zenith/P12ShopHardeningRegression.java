@@ -109,6 +109,7 @@ public final class P12ShopHardeningRegression {
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session online = new Session("online-a", ch, Stage.GAME);
         online.account("LedgerAlice");
+        ctx.sessions().claimAccountOwnership(online);
         online.accountId(101L);
         online.characterId(1);
         online.playerSerial(501);
@@ -281,6 +282,7 @@ public final class P12ShopHardeningRegression {
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session online = new Session("online-d", ch, Stage.GAME);
         online.account("LedgerAlice");
+        ctx.sessions().claimAccountOwnership(online);
         online.accountId(101L);
         online.characterId(1);
         online.playerSerial(501);
@@ -305,6 +307,7 @@ public final class P12ShopHardeningRegression {
         // 2. Visible non-shop NPC (not in FixedNpcInfo) -> reject both 0xAFE6 and 0xFA1F
         Session nonShopSession = new Session("online-d-nonshop", ch, Stage.GAME);
         nonShopSession.account("LedgerAlice");
+        ctx.sessions().claimAccountOwnership(nonShopSession);
         nonShopSession.accountId(101L);
         nonShopSession.characterId(1);
         nonShopSession.playerSerial(501);
@@ -327,6 +330,7 @@ public final class P12ShopHardeningRegression {
         // 3. Visible non-canonical shop NPC (ShopInfo.IsCanonical=0) -> reject both 0xAFE6 and 0xFA1F
         Session nonCanonicalSession = new Session("online-d-noncanon", ch, Stage.GAME);
         nonCanonicalSession.account("LedgerAlice");
+        ctx.sessions().claimAccountOwnership(nonCanonicalSession);
         nonCanonicalSession.accountId(101L);
         nonCanonicalSession.characterId(1);
         nonCanonicalSession.playerSerial(501);
@@ -368,6 +372,7 @@ public final class P12ShopHardeningRegression {
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session online = new Session("online-e", ch, Stage.GAME);
         online.account("LedgerAlice");
+        ctx.sessions().claimAccountOwnership(online);
         online.accountId(101L);
         online.characterId(1);
         online.playerSerial(501);
@@ -437,6 +442,7 @@ public final class P12ShopHardeningRegression {
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session online = new Session("online-f", ch, Stage.GAME);
         online.account("LedgerAlice");
+        ctx.sessions().claimAccountOwnership(online);
         online.accountId(101L);
         online.characterId(1);
         online.playerSerial(501);
@@ -730,6 +736,7 @@ public final class P12ShopHardeningRegression {
         online.villageEntry(true);
         online.combatPlayerHp(100.0);
         online.questNpc(10, VENDOR);
+        ctx.sessions().claimAccountOwnership(online);
 
         // 1. Expired single slot in 0xFA1F -> rejected
         assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_SELL_ITEMS,
@@ -801,6 +808,7 @@ public final class P12ShopHardeningRegression {
       var ch = new EmbeddedChannel();
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session online = onlineVillageSession(ch, "online-g-a");
+        ctx.sessions().claimAccountOwnership(online);
         assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_SELL_ITEMS, sellOnePotion);
         fx.wallet(1, 1_000_000L, 10_000L);
         fx.check(fx.value("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0") == 3,
@@ -838,6 +846,7 @@ public final class P12ShopHardeningRegression {
       var ch = new EmbeddedChannel();
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session online = onlineVillageSession(ch, "online-g-b");
+        ctx.sessions().claimAccountOwnership(online);
         assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_SELL_ITEMS, sellOnePotion);
         fx.wallet(1, 1_000_000L, 10_000L);
         fx.check(fx.value("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0") == 3,
@@ -866,6 +875,7 @@ public final class P12ShopHardeningRegression {
       var ch = new EmbeddedChannel();
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session online = onlineVillageSession(ch, "online-g-c");
+        ctx.sessions().claimAccountOwnership(online);
         drainPackets(ch);
         fx.check(
             P12WaveRouter.tryHandle(
