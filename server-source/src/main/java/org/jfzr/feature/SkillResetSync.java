@@ -232,11 +232,64 @@ final class SkillResetSync {
     return new SpendingHistory(before, refund, high, levels, previous);
   }
 
-  private static Integer paidSlot(PreparedStatement query, String skill, int expected)
+  private static boolean matchesAutoGrowth(
+      Connection connection, long characterId, String skill, int expected, int actual)
+      throws SQLException {
+    if (actual <= expected) {
+      return false;
+    }
+    String rule = """
+        SELECT ch.level,s.SkillDetailInfo_MinLevelToLearn,s.SkillDetailInfo_LearnInterval,
+               s.SkillDetailInfo_MaxLevel,s.SkillDetailInfo_AutoLearnSkillLevel,s.SkillDetailInfo_LimitedLevel
+        FROM skill_level_growth_rule rule JOIN Skill s ON s.Id=rule.skill_id
+        JOIN game_character ch ON ch.id=? JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id
+        WHERE rule.enabled=1 AND rule.skill_id=?
+          AND (s.OwnerClassType=ci.Id OR ('|'||s.UsableClassTypeList||'|') LIKE ('%|'||ci.Id||'|%'))
+          AND s.SkillType='PASSIVE' AND CAST(s.SkillDetailInfo_SpToLearn AS INTEGER)=0
+        """;
+    try (var query = connection.prepareStatement(rule)) {
+      query.setLong(1, characterId);
+      query.setString(2, skill);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return false;
+        }
+        int maximum = rows.getInt(4);
+        int limit = rows.getInt(6);
+        int target = SkillGrowthDao.level(
+            rows.getInt(1), rows.getInt(2), rows.getInt(3), maximum, rows.getInt(5),
+            limit == 0 ? maximum : limit);
+        if (target != actual) {
+          return false;
+        }
+      }
+    }
+    String event = """
+        SELECT 1 FROM character_skill_growth_event
+        WHERE character_id=? AND skill_id=? AND new_level=? AND (old_level IS NULL OR old_level>=?)
+        LIMIT 1
+        """;
+    try (var query = connection.prepareStatement(event)) {
+      query.setLong(1, characterId);
+      query.setString(2, skill);
+      query.setInt(3, actual);
+      query.setInt(4, expected);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static Integer paidSlot(
+      Connection connection, long characterId, PreparedStatement query, String skill, int expected)
       throws SQLException {
     query.setString(2, skill);
     try (var rows = query.executeQuery()) {
-      if (!rows.next() || rows.getInt(1) != expected) {
+      if (!rows.next()) {
+        throw new IllegalArgumentException("Skill changed outside paid history");
+      }
+      int actual = rows.getInt(1);
+      if (actual != expected && !matchesAutoGrowth(connection, characterId, skill, expected, actual)) {
         throw new IllegalArgumentException("Skill changed outside paid history");
       }
       int slot = rows.getInt(2);
@@ -257,7 +310,7 @@ final class SkillResetSync {
       delete.setLong(1, characterId);
       for (var skill : history.levels().entrySet()) {
         String name = skill.getKey();
-        Integer slot = paidSlot(read, name, history.previous().get(name));
+        Integer slot = paidSlot(connection, characterId, read, name, history.previous().get(name));
         int base = skill.getValue();
         int changed;
         if (base > 0) {
