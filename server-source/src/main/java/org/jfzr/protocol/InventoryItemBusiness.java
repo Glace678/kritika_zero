@@ -60,9 +60,13 @@ public final class InventoryItemBusiness {
   public static Map<String, Object> inventory(
       Connection connection, FeatureDb.InvRow invRow, int inventoryIndex) {
     InventoryItemBusiness inventoryItemBusiness = bound;
-    if (inventoryItemBusiness != null
+    if (inventoryItemBusiness == null) {
+      throw new IllegalStateException("InventoryItemBusiness database provider is not bound");
+    } else if (connection != null
         && invRow != null
         && invRow.id() > 0L
+        && invRow.itemId() != null
+        && !invRow.itemId().isBlank()
         && inventoryIndex >= 0) {
       return inventoryItemBusiness.read(connection, invRow, inventoryIndex);
     } else {

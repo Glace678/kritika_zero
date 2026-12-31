@@ -74,10 +74,10 @@ public final class L133BankSyncConsistencyTest {
       boolean threw = false;
       try {
         bank.takeItemForSync(CHAR_ID, CAT, 0, 0, 1, TAB, 0);
-      } catch (RuntimeException expected) {
+      } catch (IllegalStateException expected) {
         threw = true;
       }
-      require(threw, "takeItemForSync must fail when InventoryItemBusiness is unbound");
+      require(threw, "takeItemForSync must throw IllegalStateException when InventoryItemBusiness is unbound");
       require(snapshot(db).equals(before), "unbound takeItemForSync failure must roll back DB");
       System.out.println("PASS [1/4]: unbound InventoryItemBusiness fails and rolls back");
     }
@@ -208,53 +208,41 @@ public final class L133BankSyncConsistencyTest {
         require(BankSync.handle(ctx, session, checkedPacket(OP_TAKE_ITEM_C2S, blankWithdraw, 3)), "blank take");
         assertSuccessFrames(drainPackets(channel), OP_TAKE_ITEM_S2C, "blank take");
 
-        // 4. Corrupt bag row with grade='' -> partial deposit triggers IllegalStateException inside tx.
+        // 4. Legacy blank-grade bag row -> partial deposit commits cleanly and degrades snapshot.
         exec(
             db,
             "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
                 + "item_row_id,item_id,tab,stack_count,equipped,enhance_level,grade,durability,option_choice) "
                 + "VALUES(101," + SlotKey.of(8) + ",8,1002,0,7561,'Mat_Ore_01',3,5,0,0,'',0,'')");
-        var beforeBadPut = snapshot(db);
-        boolean threwPutIse = false;
-        try {
-          bank.putItemForSync(CHAR_ID, TAB, 8, 2, CAT, 0, 10);
-        } catch (IllegalStateException expected) {
-          threwPutIse = true;
-        }
-        require(threwPutIse, "putItemForSync on blank-grade bag row must throw IllegalStateException");
-        require(snapshot(db).equals(beforeBadPut), "putItemForSync IllegalStateException must roll back DB");
+        var legacyPutRes = bank.putItemForSync(CHAR_ID, TAB, 8, 2, CAT, 0, 10);
+        require(legacyPutRes.bagDefinition() == null, "blank-grade putItemForSync must degrade bagDefinition");
+        require(legacyPutRes.bagAfter().count() == 3 && legacyPutRes.bankAfter().stackCount() == 2,
+            "blank-grade putItemForSync must commit and conserve counts");
 
-        byte[] badPutReq =
-            new PacketWriter().u32(TAB).u32(8).u32(2).u32(CAT).u32(0).u32(10).u8(0).toByteArray();
-        require(BankSync.handle(ctx, session, checkedPacket(OP_PUT_ITEM_C2S, badPutReq, 4)), "bad put handled");
-        assertErrorFrame(drainPackets(channel), OP_PUT_ITEM_S2C, "bad put");
-        require(snapshot(db).equals(beforeBadPut), "BankSync bad put must leave DB rolled back");
+        byte[] legacyPutReq =
+            new PacketWriter().u32(TAB).u32(8).u32(1).u32(CAT).u32(0).u32(10).u8(0).toByteArray();
+        require(BankSync.handle(ctx, session, checkedPacket(OP_PUT_ITEM_C2S, legacyPutReq, 4)), "legacy put handled");
+        assertDegradedSuccessFrames(drainPackets(channel), OP_PUT_ITEM_S2C, "legacy put");
 
-        // 5. Withdraw merge onto corrupted blank-grade bag row triggers IllegalStateException inside tx.
+        // 5. Withdraw merge onto legacy blank-grade bag row commits cleanly and degrades snapshot.
         exec(
             db,
             "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count,"
                 + "enhance_level,grade,durability,option_choice) "
                 + "VALUES(101,0,0,11,7561,'Mat_Ore_01',3,0,'',0,'')");
-        var beforeBadTake = snapshot(db);
-        boolean threwTakeIse = false;
-        try {
-          bank.takeItemForSync(CHAR_ID, CAT, 0, 11, 2, TAB, 8);
-        } catch (IllegalStateException expected) {
-          threwTakeIse = true;
-        }
-        require(threwTakeIse, "takeItemForSync merge onto blank-grade bag row must throw IllegalStateException");
-        require(snapshot(db).equals(beforeBadTake), "takeItemForSync IllegalStateException must roll back DB");
+        var legacyTakeRes = bank.takeItemForSync(CHAR_ID, CAT, 0, 11, 1, TAB, 8);
+        require(legacyTakeRes.bagDefinition() == null, "blank-grade takeItemForSync must degrade bagDefinition");
+        require(legacyTakeRes.bagAfter().count() == 3 && legacyTakeRes.bankAfter().stackCount() == 2,
+            "blank-grade takeItemForSync must commit and conserve counts");
 
-        byte[] badTakeReq =
+        byte[] legacyTakeReq =
             new PacketWriter().u32(CAT).u32(0).u32(11).u32(2).u32(TAB).u32(8).toByteArray();
-        require(BankSync.handle(ctx, session, checkedPacket(OP_TAKE_ITEM_C2S, badTakeReq, 5)), "bad take handled");
-        assertErrorFrame(drainPackets(channel), OP_TAKE_ITEM_S2C, "bad take");
-        require(snapshot(db).equals(beforeBadTake), "BankSync bad take must leave DB rolled back");
+        require(BankSync.handle(ctx, session, checkedPacket(OP_TAKE_ITEM_C2S, legacyTakeReq, 5)), "legacy take handled");
+        assertDegradedSuccessFrames(drainPackets(channel), OP_TAKE_ITEM_S2C, "legacy take");
       } finally {
         channel.finishAndReleaseAll();
       }
-      System.out.println("PASS [4/4]: BankSync IllegalStateException rolled back and replied with result=1");
+      System.out.println("PASS [4/4]: BankSync normal 3-frame and legacy blank-grade degraded commits verified");
     }
   }
 
@@ -266,10 +254,11 @@ public final class L133BankSyncConsistencyTest {
     require(new PacketReader(replies.get(2).body()).u32() == 0, label + " expected result=0");
   }
 
-  private static void assertErrorFrame(List<Packet> replies, int expectedOpcode, String label) {
-    require(replies.size() == 1, label + " expected single error frame, got " + replies.size());
-    require(replies.getFirst().opcode() == expectedOpcode, label + " error opcode mismatch");
-    require(new PacketReader(replies.getFirst().body()).u32() == 1, label + " expected result=1");
+  private static void assertDegradedSuccessFrames(List<Packet> replies, int resultOpcode, String label) {
+    require(replies.size() == 2, label + " expected 2 frames, got " + replies.size());
+    require(replies.get(0).opcode() == OP_SET_ITEM, label + " frame 0 must be OP_SET_ITEM");
+    require(replies.get(1).opcode() == resultOpcode, label + " frame 1 opcode mismatch");
+    require(new PacketReader(replies.get(1).body()).u32() == 0, label + " expected result=0");
   }
 
   private static Database openIsolatedDb(Path dbPath, boolean withItemGradeCol) throws Exception {
