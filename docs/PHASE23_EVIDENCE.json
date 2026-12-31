@@ -1,56 +1,61 @@
 {
   "phase": 23,
-  "checkpoint": "CP027",
+  "checkpoint": "CP028",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2026-12-31T18:45:53.568990+00:00",
+  "utc": "2026-12-31T18:57:06.324554+00:00",
   "parents": {
-    "kritika_zero": "2b31b1f42f6ed565f985c1829e33cc1fa75ab76f",
-    "kritika123": "5db2e0a8b80123b8600b0c2db7c1609200ec0765"
+    "kritika_zero": "e5e051dc9a3e7df521b20f68b59e2ca5695d328d",
+    "kritika123": "beeca45e29ee765dc953c128cff2fae6a60410a7"
   },
   "previous_index": {
-    "server_commit": "2b31b1f42f6ed565f985c1829e33cc1fa75ab76f",
+    "server_commit": "e5e051dc9a3e7df521b20f68b59e2ca5695d328d",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "080e33b1a270a1651c80ae76fe17adad5a94ac7b1ee98b4871d3d3459c82c8c9"
+    "sha256": "cf240eb96953f62c6e19d083a66fd5ed299f615f214693ec34a5604b0a4fea54"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
     "sha256": "1f3129764a4152915c7dcb6857ed649c1574d7a0efbab22f9ec5d2dfa2dc55da",
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
-  "scope": "Feature branches only. Previous unresolved gates remain; no third-party game or main changed.",
+  "scope": "Authorized feature branches only. Other unsatisfied gates remain open. Stage/collection resource parsing does not imply original game launch or new gameplay acceptance.",
   "current": {
-    "sqlite_batch": {
-      "jar_sha256": [
-        "f19d0358d6859a01a3083348fab9d589b7f3445898835f90fc6698564ba17178",
-        "efe055e40874e9ba614b17ce0b3729a7aebf8c2484d1fb14348adf692fccfcee"
+    "stock_xml_catalogs": {
+      "source_count": 5,
+      "builds": {
+        "stock": {
+          "rc": 0,
+          "jar_sha256": "efe055e40874e9ba614b17ce0b3729a7aebf8c2484d1fb14348adf692fccfcee",
+          "seconds": 1.412
+        },
+        "candidate": {
+          "rc": 0,
+          "jar_sha256": "41e3e45e49296ab088533ed7ffaa01fc295a99ac6bdfff950f9555de2675bbc6",
+          "seconds": 1.319
+        }
+      },
+      "three_stock_and_candidate_trials": "Genuine original field digests match, including truly empty projections. Valid equivalent UTF-16BE used identical body plus correct encoding declaration. Old: 170 collection entries and 403 card metadata went to zero on BE; crest parsing raised. Selected: complete ordered field digests agree on both serializations. Existing permanent synthetic catalog regression failed 3/3 before, passed 3/3 after; known synthetic level-7 metadata regained 7 not 2, overriding only lower explicit minima.",
+      "original_domains": [
+        "DOMAIN collections 170 7bbbf15d5840328bfa5d27f2ae3339f6c5e9f6d12f19c48862f58e5792c6ab2c",
+        "DOMAIN passive-cards 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "DOMAIN synergy-cards 403 b14c97a01f45368e59d95b689d9db548bcd30bebcca612a76ab72c8fdadd994c",
+        "DOMAIN synergy-rules 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "DOMAIN crest 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "DOMAIN enhance 170 1c8d1f38b44c5dbee160b8d9f59787e4e7940e7163e904427cc89f806589e8a2"
       ],
-      "old": "3/3 synchronized/asynchronous queued cancellations still produced both canceled rows and two callbacks. 3/3 started synchronous callers returned before commit.",
-      "selected": "3/3 pending-cancel, 3/3 started-interrupt and 3/3 whole registered transaction suite passed on fully compiled JAR. Once claimed, an interrupted writer waits for actual outcome then restores interrupt. Readers keep query-only and bounded lease/drain semantics.",
-      "production_coordinator_physical_lines": [
-        641,
-        427
-      ],
-      "M15_status": "CP026 direct economic write gate has not changed: P99=108.6455ms, threshold 15ms. This functional queue fix does not turn it green."
+      "stage_and_combat": {
+        "real_stage_xml": 568,
+        "ordered_nodes": 354096,
+        "fingerprint": "STAGES 568 0 354096 d233041bd0d9a5333a44cdfc1bbc5d9d4930f077e9b9f867955abc124659b53e",
+        "three_paired_equal": true,
+        "combat_valid_encodings": 4,
+        "combat_malformed_refusals": 3,
+        "parser_security_and_contracts": "Unchanged; strict combat decoder rejects malformed text. Catalog decoding preserves its pre-existing replacement/prefix contract. Stage retains its special UTF-32 and declared UTF-16 checks."
+      },
+      "stock_scope_limit": "Real catalog has 31 typed crest grades whereas this historical scalar star projection is empty on the original in both builds. Card passive/explicit synergy-rule outputs are also empty on both original builds; not claimed passed as original business semantics. No guessing or conversion of item grades, skill values or effects."
     },
     "M04_M05": {
       "before": {
-        "main": {
-          "files": 1887,
-          "sloc": 479017,
-          "physical_lines": 540581,
-          "over_450_sloc": 141,
-          "ordered_count_list_sha256": "bba0cd71beb2b07f1d53d833c21723f47c9e96443db8917f4f52781711c746fa"
-        },
-        "test": {
-          "files": 1431,
-          "sloc": 513862,
-          "physical_lines": 576985,
-          "over_450_sloc": 255,
-          "ordered_count_list_sha256": "55010c37575a3928baf1fabbe8925f677edf8702a2b119b09b78822e3b7e0858"
-        }
-      },
-      "candidate": {
         "main": {
           "files": 1889,
           "sloc": 479066,
@@ -66,455 +71,198 @@
           "ordered_count_list_sha256": "6a125cbd5f874040cad78e0881c8246eacedf82d96c1b9650f7baa86d7ebdaed"
         }
       },
+      "candidate": {
+        "main": {
+          "files": 1890,
+          "sloc": 478999,
+          "physical_lines": 540577,
+          "over_450_sloc": 140,
+          "ordered_count_list_sha256": "f8dd2f9cae809850270edfe3fd7072c072eb2c9c16a0121e3c529bec29d3bcfb"
+        },
+        "test": {
+          "files": 1432,
+          "sloc": 513994,
+          "physical_lines": 577126,
+          "over_450_sloc": 254,
+          "ordered_count_list_sha256": "0f069f0ce4649b8b0dd0d564471a26643533a5b6c6bfaf93b11f94f0bf16c71a"
+        }
+      },
       "target": {
         "production_sloc_at_most": 357265,
         "test_sloc_at_most": 201320,
         "test_files_at_most": 180
       },
-      "pass": false,
-      "note": "Oversized production and test classes decreased by one each, but total code size grew from new behavior and assertions."
+      "pass": false
     },
-    "M18": {
-      "windows_x86_components": "PASS: physical PE32/WOW64 address pressure, supplied 1000-frame dual-worker queue, and no regression in measured OS foreground-loading/minimized/lifecycle and simulated thermal policies. No full-game FPS, instant foreground wake latency or device watts claim.",
-      "pressure": "Frozen-main and feature pressure source identical after CRLF normalization. Each of 3 paired runs allocated/reserved 256 MiB, committed/read back 4096 pages (16 MiB), released. These are paired observations, not an RSS optimization claim.",
-      "pressure_three_pairs": [
-        {
-          "pair": 1,
-          "side": "baseline",
-          "rc": 0,
-          "all_checks": true,
-          "measure": {
-            "pointer_bytes": 4,
-            "os_is_64_bit": 1,
-            "largest_free_before": 1777950720,
-            "working_set_before": 13594624,
-            "reserved_bytes": 268435456,
-            "committed_bytes": 16777216,
-            "pages_read_back": 4096,
-            "largest_free_during": 1508442112,
-            "working_set_during": 31125504,
-            "largest_free_after_release": 1776877568,
-            "working_set_after_release": 14438400
-          },
-          "log_sha256": "e82eabfbb70acd8f0808466a38f1f75f44e04b5c3036622b844c432cce7b9bf4"
-        },
-        {
-          "pair": 1,
-          "side": "candidate",
-          "rc": 0,
-          "all_checks": true,
-          "measure": {
-            "pointer_bytes": 4,
-            "os_is_64_bit": 1,
-            "largest_free_before": 1779494912,
-            "working_set_before": 13606912,
-            "reserved_bytes": 268435456,
-            "committed_bytes": 16777216,
-            "pages_read_back": 4096,
-            "largest_free_during": 1509949440,
-            "working_set_during": 31125504,
-            "largest_free_after_release": 1778384896,
-            "working_set_after_release": 14434304
-          },
-          "log_sha256": "1fa0292593e12ce1f9f4ac8371e5bbf01f6b4dd9488710d767f482aefa7dcaca"
-        },
-        {
-          "pair": 2,
-          "side": "candidate",
-          "rc": 0,
-          "all_checks": true,
-          "measure": {
-            "pointer_bytes": 4,
-            "os_is_64_bit": 1,
-            "largest_free_before": 1785851904,
-            "working_set_before": 13205504,
-            "reserved_bytes": 268435456,
-            "committed_bytes": 16777216,
-            "pages_read_back": 4096,
-            "largest_free_during": 1516306432,
-            "working_set_during": 30728192,
-            "largest_free_after_release": 1784741888,
-            "working_set_after_release": 14036992
-          },
-          "log_sha256": "1e6f00c628044a76b59e272c3550b4401538b06822ba3dd228d053ecefa5f297"
-        },
-        {
-          "pair": 2,
-          "side": "baseline",
-          "rc": 0,
-          "all_checks": true,
-          "measure": {
-            "pointer_bytes": 4,
-            "os_is_64_bit": 1,
-            "largest_free_before": 1783099392,
-            "working_set_before": 13291520,
-            "reserved_bytes": 268435456,
-            "committed_bytes": 16777216,
-            "pages_read_back": 4096,
-            "largest_free_during": 1513553920,
-            "working_set_during": 30810112,
-            "largest_free_after_release": 1781989376,
-            "working_set_after_release": 14118912
-          },
-          "log_sha256": "9d4cdbb3d8409bc93e87869b1af0557f3d2644aa4028aa91d84f451ba0fa94cd"
-        },
-        {
-          "pair": 3,
-          "side": "baseline",
-          "rc": 0,
-          "all_checks": true,
-          "measure": {
-            "pointer_bytes": 4,
-            "os_is_64_bit": 1,
-            "largest_free_before": 1774645248,
-            "working_set_before": 13242368,
-            "reserved_bytes": 268435456,
-            "committed_bytes": 16777216,
-            "pages_read_back": 4096,
-            "largest_free_during": 1505099776,
-            "working_set_during": 30760960,
-            "largest_free_after_release": 1773535232,
-            "working_set_after_release": 14069760
-          },
-          "log_sha256": "ea907ad78d7d8769c9aa05719b5c34524aecb6d811e0d65a3fe0e765519c4cdd"
-        },
-        {
-          "pair": 3,
-          "side": "candidate",
-          "rc": 0,
-          "all_checks": true,
-          "measure": {
-            "pointer_bytes": 4,
-            "os_is_64_bit": 1,
-            "largest_free_before": 1787097088,
-            "working_set_before": 13209600,
-            "reserved_bytes": 268435456,
-            "committed_bytes": 16777216,
-            "pages_read_back": 4096,
-            "largest_free_during": 1517551616,
-            "working_set_during": 30728192,
-            "largest_free_after_release": 1785987072,
-            "working_set_after_release": 14036992
-          },
-          "log_sha256": "2178749de46c9462145a67fea069bfdc1d490925eefa8093e849af9a6e122a88"
-        }
-      ],
-      "queue_binary_sha256": "dca5f13a76c61f7f58e35eecfc453bbd078035bd53eb67e7ee04e9cb63a9534f",
-      "queue": [
-        {
-          "trial": 1,
-          "frames": 1000,
-          "two_worker_tasks": 32000,
-          "visible_debug_CRT_calls": 0,
-          "positive_controls": {
-            "ordinary": 2,
-            "aligned": 2,
-            "c_runtime": 5,
-            "pointer_bytes": 4
-          },
-          "self_working_set_B": 5279744,
-          "largest_free_B": 1917845504
-        },
-        {
-          "trial": 2,
-          "frames": 1000,
-          "two_worker_tasks": 32000,
-          "visible_debug_CRT_calls": 0,
-          "positive_controls": {
-            "ordinary": 2,
-            "aligned": 2,
-            "c_runtime": 5,
-            "pointer_bytes": 4
-          },
-          "self_working_set_B": 4878336,
-          "largest_free_B": 1915879424
-        },
-        {
-          "trial": 3,
-          "frames": 1000,
-          "two_worker_tasks": 32000,
-          "visible_debug_CRT_calls": 0,
-          "positive_controls": {
-            "ordinary": 2,
-            "aligned": 2,
-            "c_runtime": 5,
-            "pointer_bytes": 4
-          },
-          "self_working_set_B": 4870144,
-          "largest_free_B": 1925447680
-        }
-      ],
-      "geometry": "All 1000 per-frame output masks checked for 2048 rays and 682 analytic blocked hits; 10000 dedicated cross-thread steals per run. No i686 MinGW installed: used MSVC x86 /MTd and separately compiled and ran retained GNU x64 path; x64 not substituted for x86.",
-      "timer_lifecycle": [
-        {
-          "pair": 1,
-          "side": "before",
-          "timer_rc": 1,
-          "real_lease_trace": "bits=32 null=2 acquired_exit=2 exited=2 acquired_dispose=2 released=0 update_after_dispose=2",
-          "pacing_rc": 0,
-          "os_priorities": [
-            "initial_no_window_hot_priority=AboveNormal ok=True",
-            "own_minimized_window=True background_priority=BelowNormal ok=True",
-            "closed_own_window=True loading_priority=AboveNormal ok=True"
-          ]
-        },
-        {
-          "pair": 1,
-          "side": "after",
-          "timer_rc": 0,
-          "real_lease_trace": "bits=32 null=0 acquired_exit=2 exited=0 acquired_dispose=2 released=0 update_after_dispose=0",
-          "pacing_rc": 0,
-          "os_priorities": [
-            "initial_no_window_hot_priority=AboveNormal ok=True",
-            "own_minimized_window=True background_priority=BelowNormal ok=True",
-            "closed_own_window=True loading_priority=AboveNormal ok=True"
-          ]
-        },
-        {
-          "pair": 2,
-          "side": "after",
-          "timer_rc": 0,
-          "real_lease_trace": "bits=32 null=0 acquired_exit=2 exited=0 acquired_dispose=2 released=0 update_after_dispose=0",
-          "pacing_rc": 0,
-          "os_priorities": [
-            "initial_no_window_hot_priority=AboveNormal ok=True",
-            "own_minimized_window=True background_priority=BelowNormal ok=True",
-            "closed_own_window=True loading_priority=AboveNormal ok=True"
-          ]
-        },
-        {
-          "pair": 2,
-          "side": "before",
-          "timer_rc": 1,
-          "real_lease_trace": "bits=32 null=2 acquired_exit=2 exited=2 acquired_dispose=2 released=0 update_after_dispose=2",
-          "pacing_rc": 0,
-          "os_priorities": [
-            "initial_no_window_hot_priority=AboveNormal ok=True",
-            "own_minimized_window=True background_priority=BelowNormal ok=True",
-            "closed_own_window=True loading_priority=AboveNormal ok=True"
-          ]
-        },
-        {
-          "pair": 3,
-          "side": "before",
-          "timer_rc": 1,
-          "real_lease_trace": "bits=32 null=2 acquired_exit=2 exited=2 acquired_dispose=2 released=0 update_after_dispose=2",
-          "pacing_rc": 0,
-          "os_priorities": [
-            "initial_no_window_hot_priority=AboveNormal ok=True",
-            "own_minimized_window=True background_priority=BelowNormal ok=True",
-            "closed_own_window=True loading_priority=AboveNormal ok=True"
-          ]
-        },
-        {
-          "pair": 3,
-          "side": "after",
-          "timer_rc": 0,
-          "real_lease_trace": "bits=32 null=0 acquired_exit=2 exited=0 acquired_dispose=2 released=0 update_after_dispose=0",
-          "pacing_rc": 0,
-          "os_priorities": [
-            "initial_no_window_hot_priority=AboveNormal ok=True",
-            "own_minimized_window=True background_priority=BelowNormal ok=True",
-            "closed_own_window=True loading_priority=AboveNormal ok=True"
-          ]
-        }
-      ],
-      "thermal": "3 canonical runs: 60 manufacturer-prefixed original adapter fixtures, zero mismatches, 17 policy/thread controls. The separate noncanonical vendor-short-name diagnostic continues to mismatch 21, same as CP025. No physical GPU/handheld watts claimed."
-    },
-    "M12": {
-      "scope": "Canonical Windows launch; 10 separately authenticated and selected first-party roles, fresh clocks + OS socket witnesses. No original 3D/city claim. 331s unperturbed working-set, then separate 300s retained-object diagnostic (live jcmd histograms at 0,150,300). Non-generational ZGC does not expose a meaningful old-gen slope. No gc forced to lower natural RSS. Slopes reported; not unlimited leak-proof.",
-      "refs": {
-        "baseline": "c76e293b + single previously attested XML Stage prerequisite A-prime; not pristine main",
-        "candidate": "CP022 96b67d21a6566820b9ee3e04f161707897f53509; default startup, no opt-in CDS"
+    "SBF4_bounded_audit": {
+      "input_count": 258,
+      "bytes": 22839791,
+      "counts": {
+        "verified": 234,
+        "plain_xml": 1,
+        "not_compiled": 1,
+        "needs_source_contract": 22
       },
-      "complete": true,
-      "runs": [
+      "normal_exit": 1,
+      "report_sha256_utf8_lf": "e3b5fb45888d35e60d549da30abeed6d2b253dbdbc2998f217b5740638f0ea32",
+      "normal_median_seconds": {
+        "stock": 2.446,
+        "candidate": 2.548
+      },
+      "diagnostic": {
+        "stock": {
+          "submitted_futures": 258,
+          "peak_unfinished_futures": 258,
+          "parent_python_peak_bytes": 850553
+        },
+        "candidate": {
+          "submitted_futures": 129,
+          "peak_unfinished_futures": 4,
+          "parent_python_peak_bytes": 608725
+        }
+      },
+      "registered_work_queue": [
         {
           "pair": 1,
-          "side": "baseline",
-          "verified_clock_rounds": 33,
-          "natural_steady_rss_MiB": 192.171875,
-          "natural_steady_private_MiB": 169.88671875,
-          "post_collection_live_object_KiB_per_min": -130.40994727626023,
-          "same_ten_connections_still_open": true,
-          "persisted_roles_and_owners": [
-            10,
-            10
-          ],
-          "stop_rc": 0
+          "side": "stock",
+          "rc": 1,
+          "tail": "AssertionError: unconsumed audit chunks: 17"
         },
         {
           "pair": 1,
           "side": "candidate",
-          "verified_clock_rounds": 33,
-          "natural_steady_rss_MiB": 109.53515625,
-          "natural_steady_private_MiB": 169.83203125,
-          "post_collection_live_object_KiB_per_min": -128.8229848054139,
-          "same_ten_connections_still_open": true,
-          "persisted_roles_and_owners": [
-            10,
-            10
-          ],
-          "stop_rc": 0
+          "rc": 0,
+          "tail": "actual bounded pool: 17 files, compile peak=4, audit peak=4"
         },
         {
           "pair": 2,
           "side": "candidate",
-          "verified_clock_rounds": 33,
-          "natural_steady_rss_MiB": 197.83203125,
-          "natural_steady_private_MiB": 171.40625,
-          "post_collection_live_object_KiB_per_min": -129.0470000709501,
-          "same_ten_connections_still_open": true,
-          "persisted_roles_and_owners": [
-            10,
-            10
-          ],
-          "stop_rc": 0
+          "rc": 0,
+          "tail": "actual bounded pool: 17 files, compile peak=4, audit peak=4"
         },
         {
           "pair": 2,
-          "side": "baseline",
-          "verified_clock_rounds": 33,
-          "natural_steady_rss_MiB": 180.5546875,
-          "natural_steady_private_MiB": 169.44921875,
-          "post_collection_live_object_KiB_per_min": -129.4754280802326,
-          "same_ten_connections_still_open": true,
-          "persisted_roles_and_owners": [
-            10,
-            10
-          ],
-          "stop_rc": 0
+          "side": "stock",
+          "rc": 1,
+          "tail": "AssertionError: unconsumed audit chunks: 17"
         },
         {
           "pair": 3,
-          "side": "baseline",
-          "verified_clock_rounds": 33,
-          "natural_steady_rss_MiB": 173.4140625,
-          "natural_steady_private_MiB": 171.6484375,
-          "post_collection_live_object_KiB_per_min": -129.92533867778852,
-          "same_ten_connections_still_open": true,
-          "persisted_roles_and_owners": [
-            10,
-            10
-          ],
-          "stop_rc": 0
+          "side": "stock",
+          "rc": 1,
+          "tail": "AssertionError: unconsumed audit chunks: 17"
         },
         {
           "pair": 3,
           "side": "candidate",
-          "verified_clock_rounds": 33,
-          "natural_steady_rss_MiB": 176.69140625,
-          "natural_steady_private_MiB": 173.1171875,
-          "post_collection_live_object_KiB_per_min": -128.61307017121555,
-          "same_ten_connections_still_open": true,
-          "persisted_roles_and_owners": [
-            10,
-            10
-          ],
-          "stop_rc": 0
+          "rc": 0,
+          "tail": "actual bounded pool: 17 files, compile peak=4, audit peak=4"
         }
       ],
-      "error": null,
-      "full_pass": false,
-      "note": "331s natural working set and a separate 300s retained-object diagnostic, not an old-generation slope or unlimited leak proof. Compatible A-prime vs CP022 default, not pristine main versus CP027. No exclusion of the reversed pair.",
-      "medians_MiB": {
-        "baseline": 180.5546875,
-        "candidate": 176.69140625
+      "interpretation": "Bounded outstanding audit work, not proven throughput gain: sample timing was slower. Real user controller reported same source failures as stock, correctly returned nonzero. Parent Python peak is traced allocation, not process RSS. Full 4653-source audit has its own continuing paired run. Previous full durable W07 (4125+6+522) is not upgraded by read-only audit."
+    },
+    "M16": {
+      "status": "NOT PASSED; no 50-role measurement from this station",
+      "first_aborted_station": "Before registration, its retained input had zero accounts but six pre-existing unowned character rows; origin unknown, no values read or reused.",
+      "clean_replacement": {
+        "sha256": "516ad6e8adaeea3915b07efa342b8e72a8ed92acb353877ca7ac20cfa258c232",
+        "bytes": 914968576,
+        "empty": {
+          "account": 0,
+          "game_character": 0,
+          "character_inventory": 0,
+          "track2_mail": 0,
+          "observed_frame": 0
+        },
+        "retained_static_tables": 563
       },
-      "compatible_median_reduction_pct": 2.14
-    },
-    "W23_04_M16": {
-      "status": "Separate 50-role authenticated mixed shared-SQLite station starts only after six clean memory-cohort stops. Its result is not credited to this checkpoint."
-    },
-    "scoped_clone_survey": {
-      "main": {
-        "files": 1414,
-        "static_methods": 12951,
-        "method_groups": 136,
-        "raw_clone_lines": 1570
-      },
-      "test": {
-        "files": 869,
-        "static_methods": 10643,
-        "method_groups": 249,
-        "raw_clone_lines": 4169
-      }
-    },
-    "scoped_clone_note": "Read-only ordinary-subset method-body text inventory. Identical text does not prove identical dependencies or justify deletion."
+      "actual_registration_attempts_issued": 25,
+      "successful_regular_roles": 2,
+      "HTTP_429": 23,
+      "admission": "HTTP registration limit honored; no bypass, config edits, repeated pressure or counting failed attempts as sockets. No GC pause P99, fifty-account conservation, write latency, or kick rate from this run."
+    }
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
   "receipts": {
-    "cp027-ship-published/build.log": {
-      "bytes": 112,
-      "sha256": "94b44d21e63fe242ea5f72681cf75fe7f949609d05f5d4b628e63a143090a599"
+    "cp028-owned-xml/verified.json": {
+      "bytes": 9771,
+      "sha256": "7faf5935cd43cf68c83c21e3fe5f3ccf227ecd252cdcee02b64e7fd8bf808c70"
     },
-    "cp027-batch-boundary/before.json": {
-      "bytes": 2448,
-      "sha256": "939b83a891fa02b255edfd162491b9922c7762fb13b6d8d34e28eb894d9eb2fe"
+    "cp028-owned-xml/results.json": {
+      "bytes": 13165,
+      "sha256": "eab2b302b6e83a2bb6ff6e8c872b84f765128b745140ca91a583c1ac093c55de"
     },
-    "cp027-batch-boundary/after.json": {
-      "bytes": 4593,
-      "sha256": "d0af9a0816af36f36502faf157dcf2e328be77785c139350844cd22d1cdf2ba9"
+    "cp028-owned-xml/inputs.json": {
+      "bytes": 2316,
+      "sha256": "5404bcd7e536261dad18b10bf948f134c70431c0dbcb402ba3b08443191ac848"
     },
-    "cp027-batch-boundary/run.py": {
-      "bytes": 2037,
-      "sha256": "66eb0276b1db5e5a586fb5e7b4e9d333861df091e97ca4747ce95a327573d043"
+    "cp028-owned-xml/run.py": {
+      "bytes": 2906,
+      "sha256": "4c3ef7f682e280e003ec8366ce5a57138ca3959519dd5852318fdfc622db95ac"
     },
-    "cp027-timer-lifecycle/pairs.json": {
-      "bytes": 4208,
-      "sha256": "f175b3cdeee2c11d6306b1da67b1eb6dd5d8d7b6d4abd2bee4b2e18d7b7be25b"
+    "cp028-owned-xml/StageProof.java": {
+      "bytes": 1603,
+      "sha256": "261367d627fce7c4639367eb5813fa55f49fefd328fa41e91cfc4fef04aa825b"
     },
-    "cp027-timer-lifecycle/TimerLifetime.cs": {
-      "bytes": 2443,
-      "sha256": "244569302fed1dae5fc730f02c729e5dbd143ed4cccd08211612dab140517c7d"
+    "cp028-owned-xml/CatalogProof.java": {
+      "bytes": 3780,
+      "sha256": "8ae718305efa75b6a8c1cf9c223209ea21c4a955b50d598d487e81b64c323ada"
     },
-    "cp027-timer-lifecycle/thermal/canonical.json": {
-      "bytes": 929,
-      "sha256": "e7f3883d51ebf0cfcb572b45dd8ad8e4da57aa19c7192748802751ae9ef2a394"
+    "cp028-owned-xml/CombatTextProof.java": {
+      "bytes": 1086,
+      "sha256": "d9391486daac9229669786cb17700f239163dab8c1d9dbf287354d9997a86c3b"
     },
-    "cp027-timer-lifecycle/thermal/thermal-policy.json": {
-      "bytes": 752,
-      "sha256": "a4e6613605c59c2d3764e03e3186addd09856efcadb34ed73ec3b6fee78fe1ad"
+    "cp028-owned-xml/RegisteredProof.java": {
+      "bytes": 408,
+      "sha256": "fec47e3434f636eed3562449e952c13f52771e3da4ace9cacfef7ab18fa508b2"
     },
-    "cp025-pacing/canonical-60-scenario-input.tsv": {
-      "bytes": 2854,
-      "sha256": "0926cc2f3073ea6e03006b22289d9830cc82c2bb0b6f92cbbdca21e64c949642"
+    "cp028-owned-xml/schema-observations.json": {
+      "bytes": 13579,
+      "sha256": "b43b64f5a3cc974d7890d77a72994aba6845c2c3de1a067c06d42904f1785e0e"
     },
-    "cp027-owned-x86/repository-profile/result.json": {
-      "bytes": 9094,
-      "sha256": "07dd5516d6745410dc8aad99097696adffce11f8089fd915357677c52f262d2b"
+    "cp028-ship-final/build.log": {
+      "bytes": 108,
+      "sha256": "0d88a7ac56dd7ee8c3f445efe3eac3d5049d453c82e92795030e14a768c535d7"
     },
-    "cp027-owned-x86/repository-profile/repository-make-x86.log": {
-      "bytes": 779,
-      "sha256": "f9732af0309eeb24c3f937656d3720bee9245e4e1a3be978672fae53b9a852f8"
-    },
-    "cp027-owned-x86/stock/compile.log": {
-      "bytes": 128,
-      "sha256": "ce36250e9293b524d36b3fe6622dbdd1f4573ea90d8d94c969f494810ee29910"
-    },
-    "cp027-owned-x86/repository-profile/run.py": {
-      "bytes": 4936,
-      "sha256": "1392eaec797d11fdf74074045dddba598c000293701d9662b6c616e4b7581350"
-    },
-    "cp027-owned-sloc/current.json": {
+    "cp028-owned-sloc/current.json": {
       "bytes": 863,
-      "sha256": "7477658e1aecb007c34eb9c2919e051c5f08557989dbe6dc221f983d6a92617b"
+      "sha256": "81895efcc088456125da0292bea0b0bc6d025faa2c4b3448fd81b15ef06fcfd9"
     },
-    "cp027-owned-dup-inventory/report.json": {
-      "bytes": 218689,
-      "sha256": "4afea71fc1255af826705ba071e4c8b5ed460b0c4e34391c9a9be0ac62e48e18"
+    "cp028-audit-queue/results.json": {
+      "bytes": 3728,
+      "sha256": "88e69f9ecde4459b3be1181ab380cf009b4cf0d6076a7ac05aca4d331f95bc46"
     },
-    "cp027-retained-snapshot.json": {
-      "bytes": 3537,
-      "sha256": "bb473ce6d968555136f466c04b02469bb63f4f92789813a6142d17fd5478b8d5"
+    "cp028-audit-queue/bounds.json": {
+      "bytes": 795,
+      "sha256": "3ad730ee3840f91d5deada794a803bfc0560dfa3b161a26a049552e0d90191ea"
     },
-    "cp024-ten-session-retained/run.json": {
-      "bytes": 378287,
-      "sha256": "aa42674e925f0cb9feaaf6259543b8978383bd70a69c7030c2a151fc7c63bc46"
+    "cp028-audit-queue/pairs.py": {
+      "bytes": 2902,
+      "sha256": "b8353ddfd0a041d421b1767b594e65baac808d8fdf6c1e1de6dbcb12a7421e4b"
     },
-    "cp024-ten-session-retained/measure.py": {
-      "bytes": 13924,
-      "sha256": "b704e0eda573751dc2a5469d8989c286f2b984b7754d076d52e68204bf19f3c4"
+    "cp028-audit-queue/probe.py": {
+      "bytes": 1455,
+      "sha256": "c91f30b1105357b5d3b3468d591ec8c2298418923d45e5a3a913ad86217348e9"
+    },
+    "cp028-audit-queue/sample-inputs.json": {
+      "bytes": 36612,
+      "sha256": "603a7ff14c074a0bebf4528c9865fa5da2bd251defb47192719db4fce6338b04"
+    },
+    "cp028-audit-queue/full-at-pair.json": {
+      "bytes": 322,
+      "sha256": "b22b169e81a3af2a55fd84c28c04f0e1a3dd58660710fb866b76ad514c7b6edc"
+    },
+    "cp028-fifty-role-mixed/mix.json": {
+      "bytes": 2621,
+      "sha256": "3f1edf7c5ef1880c3a76441ff0ed8a708156131377fed62cb326f8f49dbeb24d"
+    },
+    "cp027-fifty-role-mixed/mix.json": {
+      "bytes": 730,
+      "sha256": "e6e9373da1fa7aff1ba8221ec83d7c6b92799314a520e465adf4ade946d665f1"
+    },
+    "cp028-fifty-role-mixed/seed-proof.json": {
+      "bytes": 578,
+      "sha256": "1bffb9c967293b08486212cca1f5c79149c38eef6bdf7260223de6ffadcf497a"
     }
   }
 }

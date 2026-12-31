@@ -5,7 +5,6 @@
 package org.jfzr.expansion.l013;
 
 import java.io.StringReader;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -24,6 +23,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.parsers.ParserConfigurationException;
+import org.jfzr.data.ResourceXmlText;
 import org.jfzr.feature.CollectionPassiveService;
 import org.jfzr.feature.CollectionPassiveService.Category;
 import org.jfzr.feature.CollectionPassiveService.Entry;
@@ -241,7 +241,7 @@ final class L013CollectionMetadata {
   private static void parseCategoryEnhanceRequirements(
       DocumentBuilderFactory dbf, Path xmlPath, Category category, Map<String, Integer> out) {
     try {
-      String text = readXmlText(xmlPath);
+      String text = ResourceXmlText.readCatalog(xmlPath);
       Document doc = dbf.newDocumentBuilder().parse(new InputSource(new StringReader(text)));
       var collections = doc.getElementsByTagName("Collections");
       for (int i = 0; i < collections.getLength(); i++) {
@@ -284,23 +284,6 @@ final class L013CollectionMetadata {
       }
     }
     return null;
-  }
-
-  private static String readXmlText(Path xmlPath) throws Exception {
-    byte[] raw = Files.readAllBytes(xmlPath);
-    String text;
-    if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFF && (raw[1] & 0xFF) == 0xFE) {
-      text = new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16LE);
-    } else if (raw.length >= 3
-        && (raw[0] & 0xFF) == 0xEF
-        && (raw[1] & 0xFF) == 0xBB
-        && (raw[2] & 0xFF) == 0xBF) {
-      text = new String(raw, 3, raw.length - 3, StandardCharsets.UTF_8);
-    } else {
-      text = new String(raw, StandardCharsets.UTF_8);
-    }
-    int lt = text.indexOf('<');
-    return lt > 0 ? text.substring(lt) : text;
   }
 
   private static DocumentBuilderFactory secureXmlFactory() {

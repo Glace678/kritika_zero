@@ -6,7 +6,6 @@
 package org.jfzr.feature;
 
 import java.io.StringReader;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -24,6 +23,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.parsers.ParserConfigurationException;
+import org.jfzr.data.ResourceXmlText;
 import org.jfzr.data.Database;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -185,29 +185,6 @@ public final class CollectionPassiveService {
     }
   }
 
-  private static String readCollectionXml(Path xmlPath) throws Exception {
-    byte[] raw = Files.readAllBytes(xmlPath);
-    String text;
-    if ((raw.length >= 2 && (raw[0] & 0xFF) == 0xFF && (raw[1] & 0xFF) == 0xFE)) {
-      text = new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16LE);
-    } else {
-      if ((raw.length >= 3
-          && (raw[0] & 0xFF) == 0xEF
-          && (raw[1] & 0xFF) == 0xBB
-          && (raw[2] & 0xFF) == 0xBF)) {
-        text = new String(raw, 3, raw.length - 3, StandardCharsets.UTF_8);
-      } else {
-        text = new String(raw, StandardCharsets.UTF_8);
-      }
-    }
-
-    int lt = text.indexOf('<');
-    if (lt > 0) {
-      text = text.substring(lt);
-    }
-    return text;
-  }
-
   private static double finiteSum(double current, double next) {
     double sum = current + next;
     if (!Double.isFinite(sum)) {
@@ -238,7 +215,7 @@ public final class CollectionPassiveService {
     }
     Map<String, Map<String, Double>> out = new LinkedHashMap<>();
     try {
-      String text = readCollectionXml(xmlPath);
+      String text = ResourceXmlText.readCatalog(xmlPath);
       var doc = definitionReader().newDocumentBuilder().parse(new InputSource(new StringReader(text)));
       var collections = doc.getElementsByTagName("Collections");
       for (int i = 0; i < collections.getLength(); i++) {
@@ -279,7 +256,7 @@ public final class CollectionPassiveService {
       }
 
       try {
-        String text = readCollectionXml(xmlPath);
+        String text = ResourceXmlText.readCatalog(xmlPath);
         var doc = dbf.newDocumentBuilder().parse(new InputSource(new StringReader(text)));
         if (cat == Category.CREST) {
           out.putAll(CrestCatalogue.parse(doc));

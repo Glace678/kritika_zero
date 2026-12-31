@@ -5,6 +5,7 @@
 package org.jfzr.hardening;
 
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -22,6 +23,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.expansion.l012.L012CardSynergyCalculator;
 import org.jfzr.feature.CardDeckSupport;
 import org.jfzr.feature.CollectionPassiveService;
 import org.jfzr.feature.CollectionPassiveService.Category;
@@ -102,7 +104,7 @@ public final class L149CollectionCacheAndSlotTest {
     return new Packet(op, framed);
   }
 
-  private static Path prepareResources(Path root) throws Exception {
+  static Path prepareResources(Path root) throws Exception {
     Path dbDir = Files.createDirectories(root.resolve("Common/Database"));
     Files.writeString(
         dbDir.resolve("PetCollectionInfo_CN.xml"),
@@ -149,6 +151,23 @@ public final class L149CollectionCacheAndSlotTest {
         </Collections></allm>
         """);
     return root;
+  }
+
+  static void compareBigEndianCatalog(Path root, Path mirror) throws Exception {
+    Path source = root.resolve("Common/Database");
+    Path target = Files.createDirectories(mirror.resolve("Common/Database"));
+    try (var files = Files.list(source)) {
+      for (Path file : files.toList()) {
+        Files.writeString(target.resolve(file.getFileName()), "\uFEFF" + Files.readString(file),
+            StandardCharsets.UTF_16BE);
+      }
+    }
+    var collections = CollectionPassiveService.catalog(root.toString());
+    var cards = L012CardSynergyCalculator.catalog(root.toString());
+    check(!collections.isEmpty() && collections.equals(CollectionPassiveService.catalog(mirror.toString())),
+        "UTF-16BE preserves every collection target and passive");
+    check(!cards.cards().isEmpty() && cards.equals(L012CardSynergyCalculator.catalog(mirror.toString())),
+        "UTF-16BE preserves card metadata and synergy rules");
   }
 
   private static void seedSchema(Database db) throws Exception {
@@ -386,6 +405,7 @@ public final class L149CollectionCacheAndSlotTest {
     Path tmpDir = Files.createTempDirectory("l149-collection-cache-slot-");
     try {
       Path resRoot = prepareResources(tmpDir.resolve("res"));
+      compareBigEndianCatalog(resRoot, tmpDir.resolve("res-be"));
       String dbPath = tmpDir.resolve("l149.db").toString();
       try (Database db = new Database(dbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
         seedSchema(db);

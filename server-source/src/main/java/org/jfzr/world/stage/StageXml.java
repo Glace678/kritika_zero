@@ -23,6 +23,8 @@ import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamException;
 import org.xml.sax.InputSource;
 import org.xml.sax.SAXException;
+import org.jfzr.data.ResourceXmlText;
+import org.jfzr.data.ResourceXmlText.Encoding;
 
 final class StageXml {
   private final StageNode.Reader reader;
@@ -53,7 +55,7 @@ final class StageXml {
       if (encoding != UTF16_LE_XML && encoding != UTF16_BE_XML) {
         input.setEncoding(encoding.charset().name());
       }
-      if (encoding.isUtf32()) {
+      if (encoding.charset().name().startsWith("UTF-32")) {
         checkUtf32Declaration(data, encoding);
         input.setCharacterStream(new InputStreamReader(bytes, encoding.charset().newDecoder()));
       }
@@ -67,12 +69,6 @@ final class StageXml {
       }
       var digest = HexFormat.of().formatHex(sourceDigest.digest(data));
       return new Parsed(container, encoding.charset().name(), digest);
-    }
-  }
-
-  private record Encoding(Charset charset, int prefix) {
-    boolean isUtf32() {
-      return charset.name().startsWith("UTF-32");
     }
   }
 
@@ -113,10 +109,6 @@ final class StageXml {
     }
   }
 
-  private static final Encoding UTF8 = new Encoding(StandardCharsets.UTF_8, 0);
-  private static final Encoding UTF8_BOM = new Encoding(StandardCharsets.UTF_8, 3);
-  private static final Encoding UTF16_LE = new Encoding(StandardCharsets.UTF_16LE, 2);
-  private static final Encoding UTF16_BE = new Encoding(StandardCharsets.UTF_16BE, 2);
   private static final Encoding UTF16_LE_XML = new Encoding(StandardCharsets.UTF_16LE, 0);
   private static final Encoding UTF16_BE_XML = new Encoding(StandardCharsets.UTF_16BE, 0);
   private static final byte[] LE_DECL = "<?xml".getBytes(StandardCharsets.UTF_16LE);
@@ -159,16 +151,7 @@ final class StageXml {
         return UTF32_BE;
       }
     }
-    if (data.length >= 2 && data[0] == (byte) 0xff && data[1] == (byte) 0xfe) {
-      return UTF16_LE;
-    }
-    if (data.length >= 2 && data[0] == (byte) 0xfe && data[1] == (byte) 0xff) {
-      return UTF16_BE;
-    }
-    if (data.length >= 3 && data[0] == (byte) 0xef && data[1] == (byte) 0xbb && data[2] == (byte) 0xbf) {
-      return UTF8_BOM;
-    }
-    return UTF8;
+    return ResourceXmlText.bomOrUtf8(data);
   }
 
   static List<StageNode> children(StageNode parent, String tag) {

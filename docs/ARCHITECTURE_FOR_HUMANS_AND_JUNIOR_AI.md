@@ -29,3 +29,7 @@
 ### CP027：SQLite 队列取消与回执
 
 SqliteWriteBatchEngine 管理队列和事务批次，SqliteBatchReaders 管查询租约，SqliteBatchRequest 决定单条命令是否已领取。排队时可以取消，数据库和提交回调都不动；保存点开始后，中断不等于撤销，调用方等待真实提交结果并恢复中断标记，不中断公共写入线程。
+
+### CP028：原始 XML 的字节序与调用方边界
+
+ResourceXmlText 只识别 BOM 和默认 UTF-8。图鉴保留原前缀/替换语义，战斗表严格解码；StageXml 先识别自己的 UTF-32 和带声明的无 BOM UTF-16，再调用共用 BOM 入口。字段与 DOM 解析仍归各业务模块。

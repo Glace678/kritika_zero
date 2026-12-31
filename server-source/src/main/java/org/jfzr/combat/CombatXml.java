@@ -6,15 +6,12 @@
 package org.jfzr.combat;
 
 import java.io.StringReader;
-import java.nio.ByteBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.Charset;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
+import org.jfzr.data.ResourceXmlText;
 import org.w3c.dom.*;
 import org.xml.sax.ErrorHandler;
 import org.xml.sax.InputSource;
@@ -39,31 +36,6 @@ final class CombatXml {
         }
       };
 
-  // Never manufacture U+FFFD in a skill name, a hashed identifier or a numeric field.
-  private static String decode(byte[] raw, int skip, Charset encoding) throws CharacterCodingException {
-    ByteBuffer bytes = ByteBuffer.wrap(raw, skip, raw.length - skip);
-    return encoding.newDecoder().decode(bytes).toString();
-  }
-
-  private static String decodeBom(byte[] raw) throws CharacterCodingException {
-    if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFF && (raw[1] & 0xFF) == 0xFE) {
-      return decode(raw, 2, StandardCharsets.UTF_16LE);
-    }
-
-    if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFE && (raw[1] & 0xFF) == 0xFF) {
-      return decode(raw, 2, StandardCharsets.UTF_16BE);
-    }
-
-    if (raw.length >= 3
-        && (raw[0] & 0xFF) == 0xEF
-        && (raw[1] & 0xFF) == 0xBB
-        && (raw[2] & 0xFF) == 0xBF) {
-      return decode(raw, 3, StandardCharsets.UTF_8);
-    }
-
-    return decode(raw, 0, StandardCharsets.UTF_8);
-  }
-
   static Element load(Path path) throws Exception {
     return parseBytes(Files.readAllBytes(path));
   }
@@ -77,7 +49,7 @@ final class CombatXml {
     var documentBuilder = documentBuilderFactory.newDocumentBuilder();
     documentBuilder.setErrorHandler(PARSE_ERRORS);
     return documentBuilder
-        .parse(new InputSource(new StringReader(decodeBom(document))))
+        .parse(new InputSource(new StringReader(ResourceXmlText.decodeStrict(document))))
         .getDocumentElement();
   }
 
