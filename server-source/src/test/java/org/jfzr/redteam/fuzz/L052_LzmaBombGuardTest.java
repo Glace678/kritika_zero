@@ -101,6 +101,7 @@ public final class L052_LzmaBombGuardTest {
       0L,
       4095L,
       L052_LzmaBombGuard.DEFAULT_MAX_DICT_BYTES + 1L,
+      4L * 1024L * 1024L,
       64L * 1024L * 1024L,
       512L * 1024L * 1024L,
       1024L * 1024L * 1024L,
@@ -114,14 +115,14 @@ public final class L052_LzmaBombGuardTest {
           () -> L052_LzmaBombGuard.validateAndClampProperties(rawProps));
     }
 
-    RawLzmaCodec.Properties forged64MiBProps = new RawLzmaCodec.Properties(3, 0, 2, 64 * 1024 * 1024);
+    RawLzmaCodec.Properties oversized4MiBProps = new RawLzmaCodec.Properties(3, 0, 2, 4 * 1024 * 1024);
     byte[] tinyPayload = new byte[16];
     assertRejectedWithinBudget(
-        "forged-64MiB-dict-16B-payload (decompressBounded)",
-        () -> L052_LzmaBombGuard.decompressBounded(tinyPayload, forged64MiBProps, 4096));
+        "oversized-4MiB-dict-16B-payload (decompressBounded)",
+        () -> L052_LzmaBombGuard.decompressBounded(tinyPayload, oversized4MiBProps, 4096));
     assertRejectedWithinBudget(
-        "forged-64MiB-dict-16B-payload (decompressSizedBounded)",
-        () -> L052_LzmaBombGuard.decompressSizedBounded(tinyPayload, forged64MiBProps, 16));
+        "oversized-4MiB-dict-16B-payload (decompressSizedBounded)",
+        () -> L052_LzmaBombGuard.decompressSizedBounded(tinyPayload, oversized4MiBProps, 16));
   }
 
   private static void testFullPropertyByteMatrix0To255() {
