@@ -593,12 +593,156 @@ public final class P12MarketAuditAntiWashRegression {
     }
   }
 
+  private static void testOrphanLockedEscrowAndMissingJournalDetection(Path dir) throws Exception {
+    // 1. Standard LedgerSchema economy_cash_escrow: CANCELLED/MATCHED/missing order orphan rows
+    Path orphanDbPath = dir.resolve("orphan-escrow-patrol.db");
+    try (Database db = new Database(orphanDbPath.toString(), SoloBalance.VANILLA)) {
+      exec(db, "CREATE TABLE p12_cash_exchange_order("
+          + "order_id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL,"
+          + " gold_amount INTEGER NOT NULL, exchange_rate REAL NOT NULL,"
+          + " status TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+      exec(db, "CREATE TABLE economy_cash_escrow("
+          + "order_id INTEGER PRIMARY KEY, seller INTEGER NOT NULL,"
+          + " gold INTEGER NOT NULL, dia INTEGER NOT NULL)");
+      exec(db, "INSERT INTO p12_cash_exchange_order VALUES"
+          + "(1001, 101, 500, 10.0, 'LISTED', 1000),"
+          + "(1002, 101, 700, 10.0, 'CANCELLED', 1000),"
+          + "(1003, 101, 800, 10.0, 'MATCHED', 1000)");
+      exec(db, "INSERT INTO economy_cash_escrow VALUES"
+          + "(1001, 101, 500, 50),"
+          + "(1002, 101, 700, 70),"
+          + "(1003, 101, 800, 80),"
+          + "(1004, 101, 900, 90)");
+
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12MarketAudit.ConservationPatrolReport report = P12MarketAudit.runConservationPatrol(dao);
+      check(!report.passed() && report.violations() == 3,
+          "patrol detects CANCELLED, MATCHED, and missing-order orphan cash escrows");
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='CONSERVATION_VIOLATION'"
+              + " AND channel='CASH_EXCHANGE_ORPHAN_ESCROW'") == 3L,
+          "all 3 orphan cash escrows recorded as CONSERVATION_VIOLATION");
+
+      // Periodic scheduling via Phase9Auction.settleExpiredListings: throttled to 10 minutes
+      P12MarketAudit.resetConservationPatrolSchedule(db);
+      long baseSec = 10_000L;
+      Phase9Auction.settleExpiredListings(db, baseSec);
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='CONSERVATION_VIOLATION'"
+              + " AND channel='CASH_EXCHANGE_ORPHAN_ESCROW'") == 6L,
+          "first auction expiry tick triggers periodic conservation patrol");
+      Phase9Auction.settleExpiredListings(db, baseSec + 60L);
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='CONSERVATION_VIOLATION'"
+              + " AND channel='CASH_EXCHANGE_ORPHAN_ESCROW'") == 6L,
+          "subsequent tick within 10-minute interval is throttled");
+      Phase9Auction.settleExpiredListings(db, baseSec + 601L);
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='CONSERVATION_VIOLATION'"
+              + " AND channel='CASH_EXCHANGE_ORPHAN_ESCROW'") == 9L,
+          "tick after 10-minute interval triggers periodic conservation patrol again");
+    }
+
+    // 2. Explicit status='LOCKED' escrow schema: only LOCKED orphan rows flagged
+    Path statusDbPath = dir.resolve("orphan-status-locked-patrol.db");
+    try (Database db = new Database(statusDbPath.toString(), SoloBalance.VANILLA)) {
+      exec(db, "CREATE TABLE p12_cash_exchange_order("
+          + "order_id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL,"
+          + " gold_amount INTEGER NOT NULL, exchange_rate REAL NOT NULL,"
+          + " status TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+      exec(db, "CREATE TABLE economy_cash_escrow("
+          + "order_id INTEGER PRIMARY KEY, seller INTEGER NOT NULL,"
+          + " gold INTEGER NOT NULL, dia INTEGER NOT NULL, status TEXT NOT NULL)");
+      exec(db, "INSERT INTO p12_cash_exchange_order VALUES"
+          + "(2001, 101, 600, 10.0, 'CANCELLED', 1000),"
+          + "(2002, 101, 400, 10.0, 'CANCELLED', 1000)");
+      exec(db, "INSERT INTO economy_cash_escrow VALUES"
+          + "(2001, 101, 600, 60, 'LOCKED'),"
+          + "(2002, 101, 400, 40, 'RELEASED')");
+
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12MarketAudit.ConservationPatrolReport report = P12MarketAudit.runConservationPatrol(dao);
+      check(!report.passed() && report.violations() == 1,
+          "patrol flags LOCKED orphan escrow and ignores RELEASED row");
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='CONSERVATION_VIOLATION'"
+              + " AND channel='CASH_EXCHANGE_ORPHAN_ESCROW' AND ref_id=2001") == 1L,
+          "LOCKED orphan escrow persisted as CONSERVATION_VIOLATION");
+    }
+
+    // 3. Settled betting round with missing economy_double_entry_journal -> JOURNAL_MISSING violation
+    Path journalMissingPath = dir.resolve("betting-journal-missing-patrol.db");
+    try (Database db = new Database(journalMissingPath.toString(), SoloBalance.VANILLA)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12EconomyService.openBettingRound(dao, 77, System.currentTimeMillis() + 60_000L, 500);
+      exec(db, "INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
+          + " VALUES(101, 77, 1, 2000, 'CLAIMED', 1000),(201, 77, 2, 2000, 'LOST', 1000)");
+      P12EconomyService.closeBettingRound(dao, 77);
+      P12EconomyService.settleBettingRound(dao, 77, 1, "Alice");
+
+      P12MarketAudit.ConservationPatrolReport report = P12MarketAudit.runConservationPatrol(dao);
+      check(!report.passed() && report.bettingRoundsChecked() == 1 && report.violations() == 1,
+          "patrol reports JOURNAL_MISSING violation when betting journal table is absent");
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='CONSERVATION_VIOLATION'"
+              + " AND channel='BETTING_JOURNAL_MISSING' AND ref_id=77"
+              + " AND detail LIKE '%JOURNAL_MISSING%'") == 1L,
+          "JOURNAL_MISSING violation persisted in p12_market_audit_log");
+    }
+  }
+
+  private static void testPhase9MarketSellPriceFloorClamp(Path dir) throws Exception {
+    Path dbPath = dir.resolve("p9-market-sellprice-floor.db");
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    Clock clock = Clock.fixed(Instant.ofEpochSecond(36_000L), ZoneOffset.UTC);
+    try (Database db = new Database(dbPath.toString(), SoloBalance.from(props))) {
+      seedFullSchema(db);
+      exec(db, "ALTER TABLE ItemInfo ADD COLUMN SellPrice TEXT DEFAULT '0'");
+      exec(db, "INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MarketCategory,ItemLevel,"
+          + "Grade,MaxStackCount,SellPrice) VALUES"
+          + "(201,'Avatar_HighSell_01','NONE','AVATAR_TAB','050101',60,'RARE',1,'2500'),"
+          + "(202,'Material_HighSell_01','NONE','MATERIAL_TAB','040500',1,'LOW',99,'900'),"
+          + "(203,'Material_LowSell_01','NONE','MATERIAL_TAB','040500',1,'LOW',99,'10'),"
+          + "(204,'Event_Bind_EnhanceStone','NONE','CONSUME_TAB','040500',1,'LOW',99,'0')");
+      Phase9Endgame.install(db);
+      Phase9Endgame ctx = new Phase9Endgame(db, 101L, dir.toString(), clock);
+      List<Phase9Endgame.Offer> offers = Phase9MarketActivities.market(ctx);
+      check(offers.size() >= 4, "p9_market generated offers for seeded items");
+
+      Map<String, Long> sellFloors = Map.of(
+          "Avatar_HighSell_01", 2500L,
+          "Material_HighSell_01", 900L,
+          "Material_LowSell_01", 10L,
+          "Event_Bind_EnhanceStone", 0L);
+      int matched = 0;
+      for (Phase9Endgame.Offer offer : offers) {
+        Long floor = sellFloors.get(offer.item());
+        if (floor != null) {
+          matched++;
+          check(offer.price() >= floor,
+              "p9_market offer " + offer.item() + " price=" + offer.price() + " >= SellPrice=" + floor);
+          if ("Avatar_HighSell_01".equals(offer.item())) {
+            check(offer.price() == 2500L, "Avatar_HighSell_01 clamped to SellPrice 2500");
+          } else if ("Material_HighSell_01".equals(offer.item())) {
+            check(offer.price() == 900L, "Material_HighSell_01 clamped to SellPrice 900");
+          } else if ("Material_LowSell_01".equals(offer.item())) {
+            check(offer.price() >= 42L, "Material_LowSell_01 keeps generated price above low SellPrice");
+          }
+        }
+      }
+      check(matched == sellFloors.size(), "all seeded p9_market test items verified");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-p12-market-audit-");
     testFailClosedAndTtlCache(dir);
     testSameAccountAntiWashAllChannels(dir);
     testAbnormalDealPriceAudit(dir);
     testConservationPatrolDetectsViolations(dir);
+    testOrphanLockedEscrowAndMissingJournalDetection(dir);
+    testPhase9MarketSellPriceFloorClamp(dir);
     testOnlineMarketBuyoutRollbackAuditAndCacheInvalidation(dir);
     System.out.println("PASS P12MarketAuditAntiWashRegression assertions=" + assertions);
   }

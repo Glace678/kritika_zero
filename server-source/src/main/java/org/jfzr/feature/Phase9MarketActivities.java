@@ -63,6 +63,7 @@ final class Phase9MarketActivities {
             return List.copyOf(items);
           }
 
+          boolean hasSellPrice = TradeModels.columnExists(connection, "ItemInfo", "SellPrice");
           try (var findItemInfo =
                   connection.prepareStatement(
                       "WITH products AS (SELECT DISTINCT Id, CASE WHEN Id GLOB 'Avatar_*' THEN 1"
@@ -77,10 +78,12 @@ final class Phase9MarketActivities {
               int index = items.size();
               long oid = epoch * 100 + index + 1;
               boolean avatar = id.startsWith("Avatar_");
-              int price =
-                  (avatar ? 500 : 50)
-                      * (85 + Math.floorMod(31 * id.hashCode() + epoch * 13, 31))
-                      / 100;
+              long generatedPrice =
+                  (avatar ? 500L : 50L)
+                      * (85L + Math.floorMod(31 * id.hashCode() + epoch * 13, 31))
+                      / 100L;
+              long sellPrice = hasSellPrice ? queryMaxItemSellPrice(connection, id) : 0L;
+              long price = sellPrice > 0L ? Math.max(generatedPrice, sellPrice) : generatedPrice;
               exec(
                   connection,
                   "INSERT OR IGNORE INTO p9_market VALUES(?,?,?,?,?)",
@@ -95,6 +98,39 @@ final class Phase9MarketActivities {
           Phase9Endgame.exec(connection, "DELETE FROM p9_market WHERE epoch<?", epoch - 2);
           return List.copyOf(items);
         });
+  }
+
+  private static long queryMaxItemSellPrice(Connection connection, String itemId)
+      throws SQLException {
+    long maxSellPrice = 0L;
+    try (PreparedStatement ps =
+        connection.prepareStatement("SELECT SellPrice FROM ItemInfo WHERE Id = ?")) {
+      ps.setString(1, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          long parsed = parseSellPrice(rs.getString(1));
+          if (parsed > maxSellPrice) {
+            maxSellPrice = parsed;
+          }
+        }
+      }
+    }
+    return maxSellPrice;
+  }
+
+  private static long parseSellPrice(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return 0L;
+    }
+    try {
+      double value = Double.parseDouble(raw.trim());
+      if (!Double.isFinite(value) || value <= 0.0) {
+        return 0L;
+      }
+      return (long) Math.ceil(value);
+    } catch (NumberFormatException ignored) {
+      return 0L;
+    }
   }
 
   static UUID deterministicNonce(long charId, long oid, int qty, long nowSec) {

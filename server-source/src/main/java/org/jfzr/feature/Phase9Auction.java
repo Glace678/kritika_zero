@@ -621,6 +621,7 @@ public final class Phase9Auction {
       if (page.isEmpty()) {
         returned += AuctionEscrow.expireListings(db, nowSec, MATERIAL_EXPIRY_BATCH_LIMIT);
         sweepExpiredCashExchangeSafely(db, nowSec);
+        runConservationPatrolSafely(db, nowSec);
         if (won > 0) {
           P12MarketAudit.clearArbitrageCache(db);
         }
@@ -648,6 +649,25 @@ public final class Phase9Auction {
       }
     } catch (RuntimeException failure) {
       log.warn("Cash exchange periodic expiry sweep failed: {}", failure.getMessage(), failure);
+    }
+  }
+
+  private static void runConservationPatrolSafely(Database db, long nowSec) {
+    long nowMillis =
+        nowSec > 0L && nowSec <= Long.MAX_VALUE / 1_000L
+            ? nowSec * 1_000L
+            : System.currentTimeMillis();
+    try {
+      P12MarketAudit.ConservationPatrolReport report =
+          P12MarketAudit.runConservationPatrolIfDue(db, nowMillis);
+      if (report != null && !report.passed()) {
+        log.warn(
+            "[market-audit] Periodic conservation patrol detected {} violation(s) "
+                + "(cashOrdersChecked={}, bettingRoundsChecked={})",
+            report.violations(), report.cashOrdersChecked(), report.bettingRoundsChecked());
+      }
+    } catch (RuntimeException failure) {
+      log.warn("Periodic conservation patrol failed: {}", failure.getMessage(), failure);
     }
   }
 
