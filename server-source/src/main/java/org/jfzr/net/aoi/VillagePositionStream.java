@@ -10,6 +10,7 @@ import java.util.Collection;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
@@ -310,12 +311,15 @@ public final class VillagePositionStream {
     if (Arrays.equals(position, seat.position) && Arrays.equals(direction, seat.direction)) {
       return false;
     }
-    double x = position[0] / unitsPerMetre;
-    double z = position[2] / unitsPerMetre;
     if (!seat.current(sessions)) {
       forget(seat.session);
       return false;
     }
+    if (!validPoint(position)) {
+      return false;
+    }
+    double x = position[0] / unitsPerMetre;
+    double z = position[2] / unitsPerMetre;
     if (!TieredInterestGrid.usable(x, z)) {
       return false;
     }
@@ -547,15 +551,54 @@ public final class VillagePositionStream {
       return;
     }
     MotionState state = motionStates.get(sender);
-    if (state == null || !state.sameContext(sender) || !validPoint(state.lastAcceptedPos)) {
+    float[] anchor = rollbackAnchor(sender, state);
+    if (!validPoint(anchor)) {
       return;
     }
-    sender.scenePosition(state.lastAcceptedPos.clone());
+    sender.scenePosition(copyPoint(anchor));
     indexMovementPeer(sender);
     Seat actor = existing(sender);
     if (actor != null) {
       refresh(actor);
     }
+  }
+
+  private static boolean sameStageContext(MotionState state, Session sender) {
+    return state != null
+        && state.initialized
+        && state.characterId == sender.characterId()
+        && state.villageEntry == sender.villageEntry()
+        && Objects.equals(state.stage, sender.currentStage())
+        && state.stageRoom == sender.stageRoom();
+  }
+
+  private static float[] sceneSpawnPoint(Session sender) {
+    RoleBusinessFrames.Scene scene = sender.sceneIdentity();
+    if (scene == null) {
+      return null;
+    }
+    return new float[] {scene.x(), scene.y(), scene.z()};
+  }
+
+  private float[] rollbackAnchor(Session sender, MotionState state) {
+    if (sameStageContext(state, sender) && validPoint(state.lastAcceptedPos)) {
+      return state.lastAcceptedPos;
+    }
+    return sceneSpawnPoint(sender);
+  }
+
+  private float[] initialAnchor(Session sender, MotionState state, boolean sameCtx) {
+    if (sameCtx && state.lastAcceptedPos != null) {
+      return state.lastAcceptedPos;
+    }
+    if (sameStageContext(state, sender) && validPoint(state.lastAcceptedPos)) {
+      return state.lastAcceptedPos;
+    }
+    float[] spawn = sceneSpawnPoint(sender);
+    if (spawn != null) {
+      return spawn;
+    }
+    return sender.scenePosition();
   }
 
   private void seedAnchorFromPublished(Session peer, float[] publishedPosition) {
@@ -588,9 +631,7 @@ public final class VillagePositionStream {
     if (!acceptTimestamp(state, sameCtx, kind, stamp)) {
       return false;
     }
-    float[] prev = (sameCtx && state.lastAcceptedPos != null)
-        ? state.lastAcceptedPos
-        : sender.scenePosition();
+    float[] prev = initialAnchor(sender, state, sameCtx);
     if (prev != null && prev.length >= 3) {
       double clamped = MotionLimits.clampElapsed(sameCtx ? (now - state.lastAcceptedNanos) / 1e9 : 0.0);
       double availHoriz = (sameCtx ? state.horizBudget : limits.burstMetres()) + limits.maxSpeedMps() * clamped;
