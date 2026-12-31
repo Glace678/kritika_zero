@@ -54,7 +54,7 @@ final class PartyWireDispatcher {
       return null;
     }
     int count = r.u16();
-    if (count == 0 || r.remaining() < count * 2) {
+    if (count == 0 || count > PartyModels.MAX_WSTRING_CHARS + 1 || r.remaining() < count * 2) {
       return null;
     }
     byte[] raw = r.bytes(count * 2);
