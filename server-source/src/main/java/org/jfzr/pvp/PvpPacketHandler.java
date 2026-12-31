@@ -885,6 +885,10 @@ final class PvpPacketHandler {
       if (room <= 0) {
         return false;
       }
+      PvpMatchStore.RoomMeta meta = PvpMatchStore.loadRoomMeta(conn, room);
+      if (meta == null || PvpMatchStore.isSystemManagedMode(meta.mode())) {
+        return false;
+      }
       try (PreparedStatement ps = conn.prepareStatement(
           "DELETE FROM pvp_room_member WHERE room_serial=? AND player_name=? AND character_id<>? "
               + "AND EXISTS (SELECT 1 FROM pvp_room WHERE room_serial=? AND host_id=? AND state='WAITING')")) {

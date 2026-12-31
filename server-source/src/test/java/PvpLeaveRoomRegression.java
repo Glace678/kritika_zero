@@ -7,6 +7,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.jfzr.data.Database;
@@ -32,11 +33,14 @@ public final class PvpLeaveRoomRegression {
       testWaitingHostTransferAutoBalancesNewJoinerAndCanStart(dao);
       testWaitingPartyHostLeavePromotesNewHostToTeam1WithoutNewJoiner(dao);
       testSpectatorDoesNotBlockCountdownOrForfeit(dao);
+      testGuildSiegeSystemManagedRoomBlocksRegularManagement(dao);
+      testTournamentFinalsSystemManagedRoomBlocksRegularManagement(dao);
+      testCustomRoomRegularManagementStillWorks(dao);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: PvpLeaveRoomRegression (all 7 suites passed)");
+    System.out.println("PASS: PvpLeaveRoomRegression (all 11 suites passed)");
   }
 
   private static void testRankedPlayingLeaveForfeitsAndUnblocks(P12WaveStateDao dao) throws Exception {
@@ -257,9 +261,9 @@ public final class PvpLeaveRoomRegression {
 
   private static void testSpectatorDoesNotBlockCountdownOrForfeit(P12WaveStateDao dao) throws Exception {
     // 1. Custom PLAYING room with spectator: countdown completes for combatants, spectator leave is isolated.
-    int host = 9601;
-    int guest = 9602;
-    int watcher = 9603;
+    int host = 9751;
+    int guest = 9752;
+    int watcher = 9753;
     int customRoom = PvpMatchService.createRoom(dao, host, "CHost", "WatchCustom", "1V1", "Arena01", 2, 3, false);
     check(customRoom > 0, "custom room created");
     check(PvpMatchService.joinRoom(dao, customRoom, guest, "CGuest", 2), "guest joined custom room");
@@ -331,6 +335,193 @@ public final class PvpLeaveRoomRegression {
         "ranked leaver recorded as loser despite spectator");
     check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + rLeaver) < 1500,
         "ranked leaver rating penalized despite spectator");
+  }
+
+  private static void testGuildSiegeSystemManagedRoomBlocksRegularManagement(P12WaveStateDao dao)
+      throws Exception {
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS game_guild ("
+          + "id INTEGER PRIMARY KEY, level INTEGER NOT NULL DEFAULT 10, novice INTEGER NOT NULL DEFAULT 0)");
+      st.execute("INSERT OR REPLACE INTO game_guild(id,level,novice) VALUES(9001,10,0),(9002,10,0)");
+      st.execute("CREATE TABLE IF NOT EXISTS guild_member ("
+          + "character_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, "
+          + "grade TEXT NOT NULL, joined_at INTEGER NOT NULL DEFAULT 0)");
+      st.execute("INSERT OR REPLACE INTO guild_member(character_id,guild_id,grade) VALUES"
+          + "(9801,9001,'NORMAL'),(9802,9002,'NORMAL'),(9803,9001,'MANAGER'),(9804,9001,'NORMAL')");
+    }
+    Map<String, Object> joinA = sendMap(dao, 9801, "SiegeMemberA",
+        PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeJoinBody(1, 9001L, 0));
+    check(Integer.valueOf(0).equals(joinA.get("Result")), "guild A member joins siege zone 1");
+    int room = ((Number) joinA.get("RoomNumber")).intValue();
+    check(room > 0, "siege room created");
+    check(Integer.valueOf(0).equals(send(dao, 9802, "SiegeMemberB",
+        PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeJoinBody(1, 9002L, 0))),
+        "guild B member joins siege zone 1");
+    check(queryInt(dao, "SELECT host_id FROM pvp_room WHERE room_serial=" + room) == 9801,
+        "first joiner recorded as host_id");
+
+    // 全部 6 类常规管理与手动开赛协议均必须被拒绝且不改动数据库。
+    check("FAIL".equals(send(dao, 9801, "SiegeMemberA", PvpMatchService.OP_KICK, writeWstr("SiegeMemberB"))),
+        "siege OP_KICK rejected");
+    check(Integer.valueOf(1).equals(send(dao, 9801, "SiegeMemberA",
+        PvpMatchService.OP_SLOT_CLOSE, slotCloseBody(2, true))), "siege OP_SLOT_CLOSE rejected");
+    check(Integer.valueOf(1).equals(send(dao, 9801, "SiegeMemberA", PvpMatchService.OP_CHANGE_ROOM_INFO,
+        changeRoomInfoBody(1, "Arena99", 9, "LockedSiege", "pw123", true))),
+        "siege OP_CHANGE_ROOM_INFO rejected");
+    check(Integer.valueOf(1).equals(send(dao, 9801, "SiegeMemberA",
+        PvpMatchService.OP_CHANGE_LEADER, writeWstr("SiegeMemberB"))), "siege OP_CHANGE_LEADER rejected");
+    check(Integer.valueOf(1).equals(send(dao, 9801, "SiegeMemberA",
+        PvpMatchService.OP_CHANGE_LIST_TYPE, changeListTypeBody(1, 0, -1))), "siege spectate switch rejected");
+    check(Integer.valueOf(1).equals(send(dao, 9801, "SiegeMemberA",
+        PvpMatchService.OP_CHANGE_LIST_TYPE, changeListTypeBody(0, 2, -1))), "siege team switch rejected");
+    check(Integer.valueOf(1).equals(send(dao, 9801, "SiegeMemberA",
+        PvpMatchService.OP_START_PVP, new byte[0])), "siege OP_START_PVP rejected");
+
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=9802") == 1, "enemy guild member still in siege room");
+    check(queryInt(dao, "SELECT closed_slots_mask FROM pvp_room WHERE room_serial=" + room) == 0,
+        "siege closed_slots_mask unchanged");
+    check(queryInt(dao, "SELECT is_secret FROM pvp_room WHERE room_serial=" + room) == 0,
+        "siege is_secret unchanged");
+    check("SIEGE_Z1".equals(queryStr(dao, "SELECT battle_type FROM pvp_room WHERE room_serial=" + room)),
+        "siege battle_type unchanged");
+    check("WAITING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "siege state remains WAITING");
+
+    // 后续同公会官员与成员仍可正常入场，且同公会官员可通过 OP_KICK_SIEGE_ENTRY 合法踢人。
+    check(Integer.valueOf(0).equals(send(dao, 9803, "SiegeOfficerA",
+        PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeJoinBody(1, 9001L, 0))), "officer joins siege");
+    check(Integer.valueOf(0).equals(send(dao, 9804, "SiegeNormalA2",
+        PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeJoinBody(1, 9001L, 0))), "normal member joins siege");
+    check(Integer.valueOf(0).equals(send(dao, 9803, "SiegeOfficerA",
+        PvpMatchService.OP_KICK_SIEGE_ENTRY, siegeKickBody(1, 9001L, "SiegeNormalA2"))),
+        "same-guild officer OP_KICK_SIEGE_ENTRY succeeds");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=9804") == 0, "kicked guild member removed from siege room");
+  }
+
+  private static void testTournamentFinalsSystemManagedRoomBlocksRegularManagement(P12WaveStateDao dao)
+      throws Exception {
+    int f1 = 9811;
+    int f2 = 9813;
+    qualifyTwoFinalists(dao, PvpMatchService.DEFAULT_SEASON_ID, f1, 9812, f2, 9814);
+    Map<String, Object> f1Join = sendMap(dao, f1, "FinalsP1", PvpMatchService.OP_JOIN_FINALS_ROOM, new byte[0]);
+    check(Integer.valueOf(0).equals(f1Join.get("Result")), "first finalist joined finals room");
+    int room = ((Number) f1Join.get("RoomSerial")).intValue();
+    check(room > 0, "finals room created");
+    int initScore = queryInt(dao, "SELECT fight_end_score FROM pvp_room WHERE room_serial=" + room);
+    String initMap = queryStr(dao, "SELECT map_id FROM pvp_room WHERE room_serial=" + room);
+
+    check("FAIL".equals(send(dao, f1, "FinalsP1", PvpMatchService.OP_KICK, writeWstr("FinalsP2"))),
+        "finals OP_KICK rejected");
+    check(Integer.valueOf(1).equals(send(dao, f1, "FinalsP1",
+        PvpMatchService.OP_SLOT_CLOSE, slotCloseBody(1, true))), "finals OP_SLOT_CLOSE rejected");
+    check(Integer.valueOf(1).equals(send(dao, f1, "FinalsP1", PvpMatchService.OP_CHANGE_ROOM_INFO,
+        changeRoomInfoBody(2, "TamperedMap", 99, "TamperedFinals", "pw", true))),
+        "finals OP_CHANGE_ROOM_INFO rejected");
+    check(Integer.valueOf(1).equals(send(dao, f1, "FinalsP1",
+        PvpMatchService.OP_CHANGE_LEADER, writeWstr("FinalsP2"))), "finals OP_CHANGE_LEADER rejected");
+    check(Integer.valueOf(1).equals(send(dao, f1, "FinalsP1",
+        PvpMatchService.OP_CHANGE_LIST_TYPE, changeListTypeBody(1, 0, -1))), "finals OP_CHANGE_LIST_TYPE rejected");
+    check(Integer.valueOf(1).equals(send(dao, f1, "FinalsP1",
+        PvpMatchService.OP_START_PVP, new byte[0])), "finals OP_START_PVP rejected");
+
+    check(queryInt(dao, "SELECT fight_end_score FROM pvp_room WHERE room_serial=" + room) == initScore,
+        "finals fight_end_score unchanged");
+    check(initMap.equals(queryStr(dao, "SELECT map_id FROM pvp_room WHERE room_serial=" + room)),
+        "finals map_id unchanged");
+    check("WAITING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "finals room remains WAITING before opponent joins");
+
+    Map<String, Object> f2Join = sendMap(dao, f2, "FinalsP2", PvpMatchService.OP_JOIN_FINALS_ROOM, new byte[0]);
+    check(Integer.valueOf(0).equals(f2Join.get("Result")), "second finalist joined finals room");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "finals room auto-transitioned to PLAYING");
+  }
+
+  private static void testCustomRoomRegularManagementStillWorks(P12WaveStateDao dao) throws Exception {
+    int host = 9821;
+    int guest = 9822;
+    int guest2 = 9823;
+    int room = PvpMatchService.createRoom(dao, host, "CHost9821", "CustomRoom", "PARTY", "Arena01", 4, 3, false);
+    check(room > 0, "custom room created");
+    check(PvpMatchService.joinRoom(dao, room, guest, "CGuest9822", 2), "guest joined custom room");
+
+    check(Integer.valueOf(0).equals(send(dao, host, "CHost9821", PvpMatchService.OP_CHANGE_ROOM_INFO,
+        changeRoomInfoBody(4, "Arena02", 5, "UpdatedCustom", "pass", true))),
+        "custom OP_CHANGE_ROOM_INFO succeeds");
+    check("Arena02".equals(queryStr(dao, "SELECT map_id FROM pvp_room WHERE room_serial=" + room)),
+        "custom map_id updated");
+    check(Integer.valueOf(0).equals(send(dao, host, "CHost9821",
+        PvpMatchService.OP_SLOT_CLOSE, slotCloseBody(3, true))), "custom OP_SLOT_CLOSE succeeds");
+    check(queryInt(dao, "SELECT closed_slots_mask FROM pvp_room WHERE room_serial=" + room) == (1 << 3),
+        "custom slot 3 closed");
+    check("SUCCESS".equals(send(dao, host, "CHost9821", PvpMatchService.OP_KICK, writeWstr("CGuest9822"))),
+        "custom OP_KICK succeeds");
+    byte[] joinWithPw = new PacketWriter().u32(room).bytes(writeWstr("pass")).u8(0).u8(2).toByteArray();
+    check("OK".equals(send(dao, guest2, "CGuest9823", PvpMatchService.OP_JOIN_ROOM, joinWithPw)),
+        "guest2 joined password-protected custom room");
+    check(Integer.valueOf(0).equals(send(dao, guest2, "CGuest9823",
+        PvpMatchService.OP_CHANGE_LIST_TYPE, changeListTypeBody(1, 0, -1))),
+        "custom OP_CHANGE_LIST_TYPE to spectator succeeds");
+    check(Integer.valueOf(0).equals(send(dao, guest2, "CGuest9823",
+        PvpMatchService.OP_CHANGE_LIST_TYPE, changeListTypeBody(0, 2, -1))),
+        "custom OP_CHANGE_LIST_TYPE back to combatant succeeds");
+    check(Integer.valueOf(0).equals(send(dao, guest2, "CGuest9823", PvpMatchService.OP_READY, new byte[0])),
+        "guest2 ready");
+    check(Integer.valueOf(0).equals(send(dao, host, "CHost9821", PvpMatchService.OP_START_PVP, new byte[0])),
+        "custom OP_START_PVP succeeds");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "custom room transitioned to PLAYING");
+  }
+
+  private static void qualifyTwoFinalists(
+      P12WaveStateDao dao, int seasonId, int f1, int opp1, int f2, int opp2) {
+    long now = System.currentTimeMillis();
+    PvpMatchService.configureTournamentSchedule(dao, seasonId, "REGISTRATION", now - 60_000L, now + 300_000L, 2);
+    for (int id : new int[] {f1, opp1, f2, opp2}) {
+      check(PvpMatchService.applyTournament(dao, seasonId, id, "TP" + id).success(), "apply tourn " + id);
+    }
+    for (int i = 0; i < 2; i++) {
+      var j1 = PvpMatchService.joinTournamentPrelim(dao, seasonId, f1, "TP" + f1);
+      check(j1.success(), "prelim join f1 ok");
+      var m1 = PvpMatchService.joinTournamentPrelim(dao, seasonId, opp1, "TP" + opp1);
+      check(m1.success() && m1.roomSerial() > 0, "prelim match 1 created");
+      PvpMatchService.settleMatch(dao, m1.roomSerial(), f1, opp1, false);
+      var j2 = PvpMatchService.joinTournamentPrelim(dao, seasonId, f2, "TP" + f2);
+      check(j2.success(), "prelim join f2 ok");
+      var m2 = PvpMatchService.joinTournamentPrelim(dao, seasonId, opp2, "TP" + opp2);
+      check(m2.success() && m2.roomSerial() > 0, "prelim match 2 created");
+      PvpMatchService.settleMatch(dao, m2.roomSerial(), f2, opp2, false);
+    }
+  }
+
+  private static byte[] siegeJoinBody(int zoneIndex, long guildId, int isWatch) {
+    return new PacketWriter().u32(zoneIndex).u64(guildId).u32(isWatch).toByteArray();
+  }
+
+  private static byte[] siegeKickBody(int zoneIndex, long guildId, String targetName) {
+    return new PacketWriter().u32(zoneIndex).u64(guildId).bytes(writeWstr(targetName)).toByteArray();
+  }
+
+  private static byte[] changeRoomInfoBody(
+      int battleTypeCode, String mapId, int fightEndScore, String roomName, String password, boolean secret) {
+    return new PacketWriter()
+        .u32(battleTypeCode)
+        .bytes(writeWstr(mapId))
+        .u32(fightEndScore)
+        .bytes(writeWstr(roomName))
+        .bytes(writeWstr(password))
+        .u8(secret ? 1 : 0)
+        .toByteArray();
+  }
+
+  private static byte[] changeListTypeBody(int listType, int reqTeam, int reqSlot) {
+    return new PacketWriter().u32(listType).u32(reqTeam).u32(reqSlot).toByteArray();
+  }
+
+  private static byte[] slotCloseBody(int slotIndex, boolean close) {
+    return new PacketWriter().u32(slotIndex).u8(close ? 1 : 0).toByteArray();
   }
 
   private static Object send(P12WaveStateDao dao, int id, String account, int op, byte[] body) {
