@@ -15,6 +15,10 @@ public final class StageCatalogColdWitness {
   private StageCatalogColdWitness() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 3 && "--original-portals".equals(args[0])) {
+      inspectOriginalPortals(UniversalStageCatalog.load(Path.of(args[1]), Path.of(args[2])));
+      return;
+    }
     if (args.length == 2 && "--registration".equals(args[0])) {
       describeRegistration(Path.of(args[1]));
       return;
@@ -41,6 +45,33 @@ public final class StageCatalogColdWitness {
     projections(folder, view);
     inspectEmptyWaves(view.catalog());
     System.out.println("Stage catalog projection completed");
+  }
+
+  /** Original 1593 Stage corpus: named unpaired markers are not destinations or self-loops. */
+  private static void inspectOriginalPortals(UniversalStageCatalog catalog) {
+    var markers = new java.util.HashSet<String>();
+    int paired = 0;
+    for (var stage : catalog.records()) {
+      for (var link : stage.links()) {
+        if (link.endpoints().size() == 2) {
+          paired++;
+          continue;
+        }
+        var gate = link.endpoints().get(0);
+        if (StagePortals.destination(stage, gate.sector(), gate.gate()) != null) {
+          throw new AssertionError("fabricated destination for " + gate);
+        }
+        markers.add(gate.stage() + "/" + gate.sector() + "/" + gate.gate());
+      }
+    }
+    var expected = java.util.Set.of("Rg07Stage31/Sector06/Warp02", "Rg07Stage42/Sector21/Warp02",
+        "RgRd01_St05/Sector01/Warp01", "RgRd01_St06/Sector01/Warp01",
+        "RgRd03_St05/Sector01/Warp01", "RgRd03_St06/Sector01/Warp01");
+    if (paired != 1268 || !markers.equals(expected)) {
+      throw new AssertionError("original portal declaration drift: pairs=" + paired + " unpaired=" + markers);
+    }
+    System.out.println("ORIGINAL_PORTALS pairs=" + paired + " named_unpaired=" + markers.size()
+        + " stages=" + catalog.records().size() + " fabricated_destinations=0");
   }
 
   private static void describeRegistration(Path root) {

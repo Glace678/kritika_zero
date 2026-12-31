@@ -52,13 +52,14 @@ final class StageGraphReader {
     var attack = child(stage, "TimeAttack");
     var decrease = field(child(attack, "FailEffect"), "DropCountDecreaseRate");
     var rules = failures(stage);
+    String stageId = required(stage, "Id");
     return new StageGraph(
-        source, required(stage, "Id"), required(stage, "StageType"), field(stage, "StageSelectUIType"),
+        source, stageId, required(stage, "StageType"), field(stage, "StageSelectUIType"),
         number(stage, "Level", 0), required(stage, "StartingSectorId"), limit,
         number(stage, "MaxMonsterCountInSector", -1), number(attack, "Seconds", 0),
         decrease.isEmpty() ? 0 : decimal(decrease), rules.playerDeaths(),
         strings(stage, "StageObjectNpcs"), rules.defended(), rules.deadlines(),
-        difficulties, sectors, readLinks(stage));
+        difficulties, sectors, readLinks(stage, stageId, sectors));
   }
 
   private record Failures(int playerDeaths, Map<String, Integer> defended, Map<String, Long> deadlines) {}
@@ -103,7 +104,7 @@ final class StageGraphReader {
     }
   }
 
-  private static List<Link> readLinks(StageNode stage) {
+  private static List<Link> readLinks(StageNode stage, String stageId, Map<String, Sector> sectors) {
     var links = new ArrayList<Link>();
     for (var pair : rows(stage, "WarpGateLinkInfos")) {
       var endpoints = new ArrayList<Endpoint>();
@@ -111,9 +112,14 @@ final class StageGraphReader {
         endpoints.add(new Endpoint(
             required(gate, "StageId"), required(gate, "SectorId"), required(gate, "WarpGateId")));
       }
-      if (endpoints.size() != 2 || endpoints.get(0).equals(endpoints.get(1))) {
-        throw new IllegalArgumentException(
-            "Invalid warp gate link endpoints: expected 2 distinct endpoints, got " + endpoints.size());
+      if (endpoints.size() == 1) {
+        // Original Stage XML also declares unpaired gates. Keep their identity, never invent a destination.
+        Endpoint only = endpoints.get(0);
+        if (!stageId.equals(only.stage()) || !sectors.containsKey(only.sector())) {
+          throw new IllegalArgumentException("Unpaired warp gate is not in its owning stage and sector: " + only);
+        }
+      } else if (endpoints.size() != 2 || endpoints.get(0).equals(endpoints.get(1))) {
+        throw new IllegalArgumentException("Invalid warp gate link in " + stageId + ": " + endpoints);
       }
       links.add(new Link(endpoints));
     }

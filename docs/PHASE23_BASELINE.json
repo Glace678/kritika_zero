@@ -73,7 +73,7 @@
     "tcp_packets_per_s": null,
     "tcp_p99_ms": null
   },
-  "qualification": "No three matched before/after rounds or full original XML here. Null means unmeasured, not zero.",
+  "qualification": "The full original XML and Lua now exist. The pristine frozen main fails on an actual single-ended Stage declaration before opening any TCP port. Baseline launch, steady RSS, and unmatched benchmark metrics stay null: never infer them from failure elapsed time. A standalone compatible control is explicitly separate.",
   "static_registry_observations": {
     "source": "563-table static-only projection, not raw XML",
     "warp_link_parents": 1314,
@@ -89,11 +89,66 @@
     "endpoint_fields_sha256": "3284dfe2c9ac3aed4d9aaf490eafabf24cfa24ce113ece07059f2a4833fb8814",
     "artifact": "cp006-stage-graph-real-sqlite.json"
   },
-  "resource_root_resolution": {
+  "resource_root_resolution_before_local_delivery": {
     "project_default_absolute": "D:/Resource",
     "default_exists": false,
     "runtime_override_has_full_xml": false,
     "owned_minimal_has_trials_xml": false,
     "record": "cp006-current-authorized-roots.json"
+  },
+  "resource_root_resolution": {
+    "verified_at_utc": "2026-12-31T13:50:34.080390+00:00",
+    "project_default_absolute": "D:/Resource",
+    "resolved_junction": "D:\\KritikaWork\\runtime_data\\Resource",
+    "same_as_runtime_data": true,
+    "DBList_xml_sha256": "f945c5e7502c987f01f3d60ecde2911667728c14ba41bee1e7014e4b03aaeb3e",
+    "input_manifest": {
+      "ordered_path_size_sha256": "7c1b3bcf2f12b3fdfa68b69cb340589e2a1dc6f3791abae23e298bcd1203f90c",
+      "bytes": 2192495879,
+      "files": 6597,
+      "xml": 4653,
+      "lua": 1944
+    },
+    "full_resource_content_digest_definition": "Sort exact relative UTF-8 names under Common by ordinal path, hash (path NUL decimal filesize NUL raw SHA256 digest) over all Database XML and Script Lua. Do not substitute minimal game data.",
+    "source_static_database_bytes": 916750336,
+    "source_static_database_sha256": "6c59cf309ffffe03b4df05b416c69c9d3eb6ef7954414a42fb41ece8d3db8757",
+    "first_party_loopback": true
+  },
+  "original_full_resource_launch_attempts": [
+    {
+      "version": "unmodified frozen main",
+      "jar_sha256": "05c9db88657e33f9aced4c1ac7378f3a91b5bf0dc7377d86cde8b67f2777f855",
+      "tried_at": "2026-12-31T13:40:40.728017+00:00",
+      "start_cmd_exit": 1,
+      "three_ports_ready": false,
+      "failure_exit_elapsed_s_not_startup_metric": 17.183649,
+      "cause": "Original main rejects the original single marker Rg07/Rg07Stage31.xml: expected 2 distinct endpoints, got 1. Stage start never reaches the network.",
+      "stop_cmd_exit": 0,
+      "remaining_listeners": {},
+      "log": "cp013-fullxml-pairs/1-A/cold-proof/console-error.log",
+      "log_sha256": "1472f5a6c241df1f436b5e5a20293676cb72b9f6239f00848852bb4986cedaf5"
+    },
+    {
+      "version": "pre-fix integrated candidate",
+      "jar_sha256": "83ac7e85566c509664c15b217ffad3756333d1d19e1c5af516ad1a984d56be77",
+      "tried_at": "2026-12-31T13:41:19.804226+00:00",
+      "start_cmd_exit": 1,
+      "three_ports_ready": false,
+      "failure_exit_elapsed_s_not_startup_metric": 11.082884,
+      "cause": "Pre-fix PR integration passes the Stage catalog but rejects integral REAL class IDs when checking equipment defaults after import.",
+      "stop_cmd_exit": 0,
+      "remaining_listeners": {},
+      "log": "cp013-fullxml-pairs/1-B/cold-proof/console-error.log",
+      "log_sha256": "dae5518e97de13f548a62b7fc10df96710ca30b9fb259474b2ebc7eead39343b"
+    }
+  ],
+  "compatible_comparison": {
+    "source_control": "frozen c76e293b plus ONLY the six real single-ended Stage declarations compatibility fix; NOT pristine main and NOT a substitute for a pristine measured baseline",
+    "candidate": "combined Phase23 plus original Stage handling and integral-REAL class catalog fix",
+    "candidate_code_tree": "47988fcacfe5b32e3a1f95231878d05a061980e6",
+    "method": "A/B, B/A, A/B; fresh isolated file copy for cold; exact same warmed DB for warm; OS filesystem cache NOT flushed, no hardware cold boot claimed. Normal start/stop cmd, no special Java flags, original stock config identical except resource.root resolved to D:/Resource. CPU/PS startup separately from process-to-three-real-loopback-connects. Steady empty-RSS samples at 30–40 seconds after warm listener readiness; no 10-session or 5-minute claim here.",
+    "raw_file": "cp013-compat-fullxml-pairs/run.json",
+    "status": "Comparison in progress when this checkpoint was frozen: no final three-pair medians claimed here.",
+    "stage_control_fix": "Preserve a same-stage, known-sector lone declaration without creating an invented destination. Frozen main remains unmodified."
   }
 }

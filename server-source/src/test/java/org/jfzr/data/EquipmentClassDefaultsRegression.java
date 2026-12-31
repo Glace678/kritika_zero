@@ -14,7 +14,12 @@ public final class EquipmentClassDefaultsRegression {
     Path root = Files.createDirectory(Path.of(args[0]));
     String mode = args[1];
     try (var db = new Database(root.resolve("fixture.sqlite").toString())) {
-      seed(db);
+      boolean legacy = "legacy-real".equals(mode);
+      seed(db, legacy);
+      if (legacy) {
+        verifyLegacyRealKeys(db, root);
+        return;
+      }
       if ("warm".equals(mode)) {
         verifyWarm(db, root);
         return;
@@ -27,13 +32,30 @@ public final class EquipmentClassDefaultsRegression {
     }
   }
 
-  private static void seed(Database db) throws Exception {
+  private static void seed(Database db, boolean legacy) throws Exception {
+    String affinity = legacy ? "" : " INTEGER";
+    String localId = legacy ? "710.0" : "710";
     execute(db, "CREATE TABLE ClassInfo(ClassType INTEGER,Id TEXT,DefaultEquipment_key TEXT,"
             + "DefaultEquipment_value_key TEXT,DefaultEquipment_value_value TEXT)",
-        "CREATE TABLE class_default_equipment(class_type INTEGER,class_code TEXT,slot TEXT,item_id TEXT,grade TEXT)",
-        "INSERT INTO class_default_equipment VALUES(710,'custom','HEAD','local-hat','LOCAL')",
+        "CREATE TABLE class_default_equipment(class_type" + affinity + ",class_code TEXT,slot TEXT,item_id TEXT,grade TEXT)",
+        "INSERT INTO class_default_equipment VALUES(" + localId + ",'custom','HEAD','local-hat','LOCAL')",
         "INSERT INTO ClassInfo VALUES(710,'source.first','HEAD|MAIN_WEAPON','unused|blade','LOW|HIGH'),"
             + "(711,'source.second','HEAD','hood','LOW'),(712,'bad.shape','HEAD|BODY','ignored','LOW')");
+  }
+
+  private static void verifyLegacyRealKeys(Database db, Path root) throws Exception {
+    execute(db, "INSERT INTO class_default_equipment VALUES(711.5,'fraction','HEAD','fraction','LOCAL')",
+        "INSERT INTO class_default_equipment VALUES('711','text','HEAD','text','LOCAL')");
+    for (int boot = 0; boot < 3; boot++) {
+      EquipmentMigration.apply(db, root.toString());
+      check(count(db, "SELECT count(*) FROM class_default_equipment") == 5, "lost or duplicated legacy rows");
+      check(count(db, "SELECT count(*) FROM class_default_equipment WHERE typeof(class_type)='real' "
+          + "AND class_type=710 AND item_id='local-hat'") == 1, "overrode the original REAL class slot");
+      check(count(db, "SELECT count(*) FROM class_default_equipment WHERE typeof(class_type)='integer' "
+          + "AND class_type=711 AND item_id='hood'") == 1, "aliased a fraction or text to an integer ID");
+      check(count(db, "SELECT count(*) FROM class_default_equipment WHERE item_id IN ('fraction','text')") == 2,
+          "changed unrelated authored keys");
+    }
   }
 
   private static void setupFault(Database db, String mode) throws Exception {

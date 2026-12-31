@@ -80,8 +80,9 @@ public final class EquipmentMigration {
 
   private static List<ClassDefault> installedClassDefaults(Connection connection) throws Exception {
     var installed = new ArrayList<ClassDefault>();
+    // The original untyped table stores whole class IDs as REAL; SQLite treats 1.0 and 1 as the same key.
     String sql = "SELECT class_type,slot,class_code,item_id,grade FROM class_default_equipment "
-        + "WHERE typeof(class_type)='integer'";
+        + "WHERE typeof(class_type) IN ('integer','real') AND class_type=CAST(class_type AS INTEGER)";
     try (var query = connection.createStatement(); var rows = query.executeQuery(sql)) {
       while (rows.next()) {
         var key = new ClassSlot(rows.getLong(1), rows.getString(2));
