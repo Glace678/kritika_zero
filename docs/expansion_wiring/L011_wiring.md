@@ -323,3 +323,51 @@ javac --release 21 -encoding UTF-8 -sourcepath server-source/src/test/java -cp "
   server-source/src/test/java/LoopG07CollectionSoulRegression.java
 LC_ALL=C.UTF-8 java -Xmx512m -cp "/tmp/l011-tc:$CP" LoopG07CollectionSoulRegression
 ```
+
+---
+
+# L011 统一生命周期协调层（L011SoulLifecycleCoordinator）
+
+## 1. 设计目标与零冲突边界
+
+在 `org.jfzr.expansion.l011` 包内新增 `L011SoulLifecycleCoordinator`，统一收敛 `L011SoulSlotStore`、`L011SoulForgeService`、`L011SoulEquipSetStore` 与 `L011SoulLockAndConcurrencyGuard` 的锁、事务、销毁守卫、容量分配与缓存失效逻辑，不触碰任何存量共享 `.java` 文件或 `p9_souls` 原表 DDL：
+
+| 文件路径 | 职责 |
+| --- | --- |
+| `server-source/src/main/java/org/jfzr/expansion/l011/L011SoulLifecycleCoordinator.java` | 共享 `(dbPath, owner)` `ReentrantLock`、按规范化库路径缓存的幂等建表（失败不缓存）、`WriteTxn.withFiveSecondWait` 单事务执行、OID 锁主真相源与空槽锁自愈、全装备页销毁前置守卫与 5 表级联清理、动态容量空槽分配与提交后缓存失效 |
+| `server-source/src/test/java/org/jfzr/expansion/L011SoulLifecycleConsistencyTest.java` | 双向锁互通与空槽自愈、非激活页销毁拦截与 5 表零残留、动态容量合成与多槽穿脱/战力缓存失效、16 线程跨模块并发防 `SQLITE_BUSY`/防双花压测 |
+
+## 2. 核心不变量
+
+1. **共享角色串行锁与单事务**：槽位管理、锻造服务与多页装备写操作共用同一 `(normalizedDbPath, owner)` 锁与 `WriteTxn.withFiveSecondWait`（`PRAGMA busy_timeout=5000`），建表 DDL 仅在业务事务外按库路径执行一次。
+2. **统一 OID 锁真相源与空槽自愈**：`l011_soul_lock(owner, oid, locked, updated_at)` 为主锁真相源，`l011_soul_slot_meta.locked` 同步作为槽位展示镜像；对空槽残留锁定行支持解锁清理与写入/移动自动自愈。
+3. **全页销毁守卫与 5 表原子级联清理**：槽位分解、锻造分解与锻造合成统一在单事务内拦截 `p9_souls.equipped<>0`、锁定态及任意 `page_index` 的 `l011_soul_equip_slot` 穿戴态；成功删除后原子清理 `p9_soul_slot`、`l011_soul_slot_meta`、`l011_soul_lock`、`l011_soul_pity`、`l011_soul_options`（表存在时按 `WHERE owner=? AND oid=?` 清理）。
+4. **动态容量与多槽穿脱委托**：锻造合成受 `L011SoulCapacityPolicy` 动态容量（`[16, 256]`）约束并落入 `[0, unlocked)` 空闲槽；锻造与槽位穿脱委托 `L011SoulEquipSetStore` 在当前激活页单槽穿脱（保留同页其他槽位，卸下兼容历史 `p9_souls.equipped=1` 数据），提交后统一触发 `L011SoulBonusCache.invalidateForCharacter`。
+
+## 3. 回滚与验证命令
+
+- **回滚**：设置 `-Djfzr.l011.soul.enabled=false` 即可秒级切回存量路径，无需数据库迁移回滚。
+- **验收命令**：
+
+```bash
+# 1. 全量编译服务端
+JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
+
+# 2. 编译并运行既有 L011/G07 回归与新增跨模块一致性/并发压测
+CP="server-source/build/server.jar:$(echo app/lib/*.jar | tr ' ' :)"
+mkdir -p /tmp/l011-tc
+javac --release 21 -encoding UTF-8 -sourcepath server-source/src/test/java -cp "$CP" -d /tmp/l011-tc \
+  server-source/src/test/java/org/jfzr/expansion/L011SoulCapacityAndSlotTest.java \
+  server-source/src/test/java/org/jfzr/expansion/L011SoulForgeAndAntiDupeTest.java \
+  server-source/src/test/java/org/jfzr/expansion/L011SoulEquipResonanceAndCombatPowerTest.java \
+  server-source/src/test/java/org/jfzr/expansion/L011SoulProtocolWireTest.java \
+  server-source/src/test/java/org/jfzr/expansion/L011SoulLifecycleConsistencyTest.java \
+  server-source/src/test/java/LoopG07CollectionSoulRegression.java
+
+LC_ALL=C.UTF-8 java -ea -Xmx512m -cp "/tmp/l011-tc:$CP" org.jfzr.expansion.L011SoulCapacityAndSlotTest
+LC_ALL=C.UTF-8 java -ea -Xmx512m -cp "/tmp/l011-tc:$CP" org.jfzr.expansion.L011SoulForgeAndAntiDupeTest
+LC_ALL=C.UTF-8 java -ea -Xmx512m -cp "/tmp/l011-tc:$CP" org.jfzr.expansion.L011SoulEquipResonanceAndCombatPowerTest
+LC_ALL=C.UTF-8 java -ea -Xmx512m -cp "/tmp/l011-tc:$CP" org.jfzr.expansion.L011SoulProtocolWireTest
+LC_ALL=C.UTF-8 java -ea -Xmx512m -cp "/tmp/l011-tc:$CP" org.jfzr.expansion.L011SoulLifecycleConsistencyTest
+LC_ALL=C.UTF-8 java -ea -Xmx512m -cp "/tmp/l011-tc:$CP" LoopG07CollectionSoulRegression
+```

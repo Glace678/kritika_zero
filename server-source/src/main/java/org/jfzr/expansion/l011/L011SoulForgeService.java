@@ -5,7 +5,6 @@
 package org.jfzr.expansion.l011;
 
 import static org.jfzr.expansion.l011.L011SoulLockAndConcurrencyGuard.execUpdate;
-import static org.jfzr.expansion.l011.L011SoulLockAndConcurrencyGuard.findFirstFreeSlot;
 import static org.jfzr.expansion.l011.L011SoulLockAndConcurrencyGuard.require;
 import static org.jfzr.expansion.l011.L011SoulLockAndConcurrencyGuard.requirePositive;
 import static org.jfzr.expansion.l011.L011SoulLockAndConcurrencyGuard.scalarLong;
@@ -15,7 +14,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -31,18 +29,6 @@ import org.jfzr.expansion.l011.L011SoulForgeTables.Grade;
 /** Vanilla-faithful Kritika soul forge state machine with pity, lock protection, and anti-dupe guards. */
 public final class L011SoulForgeService {
   public static final String ENABLED_PROPERTY = "jfzr.l011.soul.enabled";
-
-  private static final String ENHANCE_PITY_DDL =
-      "CREATE TABLE IF NOT EXISTS l011_soul_pity("
-          + "owner INTEGER NOT NULL, oid INTEGER NOT NULL,"
-          + " fail_count INTEGER NOT NULL DEFAULT 0 CHECK(fail_count>=0),"
-          + " updated_at INTEGER NOT NULL, PRIMARY KEY(owner,oid))";
-
-  private static final String COMBINE_PITY_DDL =
-      "CREATE TABLE IF NOT EXISTS l011_soul_combine_pity("
-          + "owner INTEGER NOT NULL, grade TEXT NOT NULL,"
-          + " fail_count INTEGER NOT NULL DEFAULT 0 CHECK(fail_count>=0),"
-          + " updated_at INTEGER NOT NULL, PRIMARY KEY(owner,grade))";
 
   private final Database db;
   private final L011SoulLockAndConcurrencyGuard guard;
@@ -99,39 +85,27 @@ public final class L011SoulForgeService {
 
   public void equipSoul(long owner, long oid) throws SQLException {
     requirePositive(oid, "oid");
-    guard.inWriteTxn(
+    L011SoulLifecycleCoordinator.inCharacterWriteTxn(
         db,
         owner,
+        true,
         connection -> {
-          SoulRow soul = readSoulRow(connection, owner, oid);
-          require(soul.identified() && !soul.equipped(), "Soul must be identified and unequipped");
-          execUpdate(connection, "UPDATE p9_souls SET equipped=0 WHERE owner=?", owner);
-          int updated =
-              execUpdate(
-                  connection,
-                  "UPDATE p9_souls SET equipped=1 WHERE owner=? AND oid=? AND identified=1"
-                      + " AND equipped=0",
-                  owner,
-                  oid);
-          require(updated == 1, "Concurrent equip conflict for soul " + oid);
+          L011SoulEquipSetStore.equipSoulAutoSlotInTxn(
+              connection, owner, oid, L011SoulEquipSetStore.DEFAULT_UNLOCKED_SLOTS);
           return null;
         });
   }
 
   public void unequipSoul(long owner, long oid) throws SQLException {
     requirePositive(oid, "oid");
-    guard.inWriteTxn(
+    L011SoulLifecycleCoordinator.inCharacterWriteTxn(
         db,
         owner,
+        true,
         connection -> {
-          int updated =
-              execUpdate(
-                  connection,
-                  "UPDATE p9_souls SET equipped=0 WHERE owner=? AND oid=? AND identified=1"
-                      + " AND equipped=1",
-                  owner,
-                  oid);
-          require(updated == 1, "Soul is not equipped: " + oid);
+          boolean unequipped =
+              L011SoulEquipSetStore.unequipSoulWithLegacyFallbackInTxn(connection, owner, oid);
+          require(unequipped, "Soul is not equipped: " + oid);
           return null;
         });
   }
@@ -140,11 +114,11 @@ public final class L011SoulForgeService {
   public EnhanceResult enhanceSoul(long owner, long oid) throws SQLException {
     requirePositive(oid, "oid");
     long now = clock.instant().getEpochSecond();
-    return guard.inWriteTxn(
+    return L011SoulLifecycleCoordinator.inCharacterWriteTxn(
         db,
         owner,
+        true,
         connection -> {
-          ensureForgeSchemas(connection);
           SoulRow soul = readSoulRow(connection, owner, oid);
           require(soul.identified(), "Soul must be identified before enhancing");
           require(soul.level() < L011SoulForgeTables.MAX_SOUL_LEVEL, "Soul already at max level");
@@ -168,11 +142,11 @@ public final class L011SoulForgeService {
   public CombineResult combineSouls(long owner, List<Long> materialOids) throws SQLException {
     List<Long> validatedOids = validateDistinctOids(materialOids, 3, 3);
     long now = clock.instant().getEpochSecond();
-    return guard.inWriteTxn(
+    return L011SoulLifecycleCoordinator.inCharacterWriteTxn(
         db,
         owner,
+        true,
         connection -> {
-          ensureForgeSchemas(connection);
           syncMissingSlots(connection, owner);
           List<SoulRow> materials = loadCombineMaterials(connection, owner, validatedOids);
           Grade inputGrade = materials.getFirst().grade();
@@ -180,7 +154,8 @@ public final class L011SoulForgeService {
           boolean allIdentified = materials.stream().allMatch(SoulRow::identified);
           deductGold(connection, owner, rule.goldCost());
           for (SoulRow soul : materials) {
-            deleteSoulConditionally(connection, owner, soul);
+            L011SoulLifecycleCoordinator.deleteSoulForConsumptionOrThrowInTxn(
+                connection, owner, soul.oid(), soul.level());
           }
           int currentPity = readCombinePity(connection, owner, inputGrade);
           boolean pityTriggered = currentPity >= rule.pityThreshold();
@@ -190,7 +165,9 @@ public final class L011SoulForgeService {
           int pityAfter = upgraded ? 0 : currentPity + 1;
           saveCombinePity(connection, owner, inputGrade, pityAfter, now);
           String createdKind = pickRandomKindForGrade(connection, outputGrade);
-          long createdOid = insertCombinedSoul(connection, owner, createdKind, allIdentified);
+          long createdOid =
+              L011SoulLifecycleCoordinator.insertCombinedSoulInTxn(
+                  connection, owner, createdKind, allIdentified);
           return new CombineResult(
               List.copyOf(validatedOids), createdOid, createdKind,
               inputGrade, outputGrade, 0, allIdentified,
@@ -201,18 +178,17 @@ public final class L011SoulForgeService {
   /** Opcode 0x3913: batch disassemble with lock check, conditional optimistic delete, and cleanup. */
   public DisassembleResult disassembleSouls(long owner, List<Long> oids) throws SQLException {
     List<Long> validatedOids = validateDistinctOids(oids, 1, L011SoulForgeTables.MAX_BATCH_SIZE);
-    return guard.inWriteTxn(
+    return L011SoulLifecycleCoordinator.inCharacterWriteTxn(
         db,
         owner,
+        true,
         connection -> {
-          ensureForgeSchemas(connection);
           syncMissingSlots(connection, owner);
           int totalEssence = 0;
           for (long oid : validatedOids) {
             SoulRow soul = readSoulRow(connection, owner, oid);
-            require(!soul.equipped(), "Cannot disassemble equipped soul: " + oid);
-            L011SoulLockAndConcurrencyGuard.requireNotLockedInTxn(connection, owner, oid);
-            deleteSoulConditionally(connection, owner, soul);
+            L011SoulLifecycleCoordinator.deleteSoulForConsumptionOrThrowInTxn(
+                connection, owner, oid, soul.level());
             int gain = L011SoulForgeTables.disassembleEssence(soul.grade(), soul.level());
             totalEssence = Math.addExact(totalEssence, gain);
           }
@@ -235,6 +211,7 @@ public final class L011SoulForgeService {
               L011SoulForgeTables.MAX_SOUL_LEVEL);
       require(updated == 1, "Concurrent modification during enhance for oid=" + soul.oid());
       deleteEnhancePity(connection, owner, soul.oid());
+      L011SoulEquipSetStore.bumpStatusRevisionInTxn(connection, owner);
       return soul.level() + 1;
     }
     require(
@@ -254,7 +231,9 @@ public final class L011SoulForgeService {
     Grade expectedGrade = null;
     for (long oid : validatedOids) {
       SoulRow row = readSoulRow(connection, owner, oid);
-      require(!row.equipped(), "Cannot combine equipped soul: " + oid);
+      require(
+          !row.equipped() && !L011SoulLifecycleCoordinator.isEquippedInAnyPageInTxn(connection, owner, oid),
+          "Cannot combine equipped soul: " + oid);
       L011SoulLockAndConcurrencyGuard.requireNotLockedInTxn(connection, owner, oid);
       if (expectedGrade == null) {
         expectedGrade = row.grade();
@@ -264,41 +243,6 @@ public final class L011SoulForgeService {
       materials.add(row);
     }
     return materials;
-  }
-
-  private void deleteSoulConditionally(Connection connection, long owner, SoulRow soul)
-      throws SQLException {
-    int deleted =
-        execUpdate(
-            connection,
-            "DELETE FROM p9_souls WHERE owner=? AND oid=? AND lvl=? AND equipped=0"
-                + " AND NOT EXISTS ("
-                + "SELECT 1 FROM l011_soul_lock WHERE owner=? AND oid=? AND locked=1)",
-            owner, soul.oid(), soul.level(), owner, soul.oid());
-    require(deleted == 1, "Concurrent modification or lock prevented deleting soul " + soul.oid());
-    execUpdate(connection, "DELETE FROM p9_soul_slot WHERE owner=? AND oid=?", owner, soul.oid());
-    deleteEnhancePity(connection, owner, soul.oid());
-    L011SoulLockAndConcurrencyGuard.deleteLockRowInTxn(connection, owner, soul.oid());
-  }
-
-  private long insertCombinedSoul(
-      Connection connection, long owner, String kind, boolean identified) throws SQLException {
-    long count = scalarLong(connection, "SELECT count(*) FROM p9_souls WHERE owner=?", owner);
-    require(count < L011SoulForgeTables.MAX_SOUL_CAPACITY, "Soul inventory full");
-    execUpdate(
-        connection,
-        "INSERT INTO p9_souls(owner,kind,identified,equipped,lvl) VALUES(?,?,?,0,0)",
-        owner, kind, identified ? 1 : 0);
-    long createdOid = scalarLong(connection, "SELECT last_insert_rowid()");
-    int freeSlot = findFirstFreeSlot(connection, owner);
-    require(freeSlot >= 0, "No free soul slot available");
-    int inserted =
-        execUpdate(
-            connection,
-            "INSERT INTO p9_soul_slot(owner,slot_index,oid) VALUES(?,?,?)",
-            owner, freeSlot, createdOid);
-    require(inserted == 1, "Failed to assign slot for combined soul");
-    return createdOid;
   }
 
   private String pickRandomKindForGrade(Connection connection, Grade grade) throws SQLException {
@@ -314,14 +258,6 @@ public final class L011SoulForgeService {
     }
     require(!candidates.isEmpty(), "No SoulInfo entries for grade: " + grade);
     return candidates.get(L011SoulForgeTables.pickIndex(candidates.size(), randomSource));
-  }
-
-  private static void ensureForgeSchemas(Connection connection) throws SQLException {
-    L011SoulLockAndConcurrencyGuard.ensureLockAndSlotSchema(connection);
-    try (Statement statement = connection.createStatement()) {
-      statement.execute(ENHANCE_PITY_DDL);
-      statement.execute(COMBINE_PITY_DDL);
-    }
   }
 
   private static SoulRow readSoulRow(Connection connection, long owner, long oid)

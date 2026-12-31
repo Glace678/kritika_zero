@@ -15,19 +15,16 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
-import java.util.ArrayList;
+import java.time.Instant;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.TreeMap;
 import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.expansion.l011.L011SoulLifecycleCoordinator.DeleteStatus;
 import org.jfzr.feature.Phase9WireSoulInventory;
 import org.jfzr.feature.SoulInventorySlotSupport;
-import org.jfzr.feature.WriteTxn;
 
 public final class L011SoulSlotStore {
   public static final int MAX_SOUL_LEVEL = SoulInventorySlotSupport.MAX_SOUL_LEVEL;
@@ -61,22 +58,7 @@ public final class L011SoulSlotStore {
     if (db == null) {
       throw new IllegalArgumentException("Database must not be null");
     }
-    try (Connection conn = db.open();
-        WriteTxn tx = new WriteTxn(conn);
-        Statement st = conn.createStatement()) {
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS p9_soul_slot("
-              + "owner INTEGER NOT NULL,"
-              + "slot_index INTEGER NOT NULL CHECK(slot_index>=0 AND slot_index<"
-              + MAX_SOUL_CAPACITY
-              + "),oid INTEGER NOT NULL,PRIMARY KEY(owner,slot_index),UNIQUE(owner,oid))");
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS l011_soul_slot_meta("
-              + "owner INTEGER NOT NULL,slot_index INTEGER NOT NULL,"
-              + "page_index INTEGER NOT NULL DEFAULT 0,locked INTEGER NOT NULL DEFAULT 0,"
-              + "PRIMARY KEY(owner, slot_index))");
-      tx.commit();
-    }
+    L011SoulLifecycleCoordinator.ensureCoreSchemas(db);
   }
 
   public static SlotOpResult storeAtSlot(
@@ -86,7 +68,10 @@ public final class L011SoulSlotStore {
       return SlotOpResult.rejected(BASE_SOUL_CAPACITY, "INVALID_INPUT");
     }
     return runGuardedWrite(
-        db, owner, (conn, unlocked) -> storeInTxn(conn, owner, kind, level, identified, targetSlot, unlocked));
+        db,
+        owner,
+        false,
+        (conn, unlocked) -> storeInTxn(conn, owner, kind, level, identified, targetSlot, unlocked));
   }
 
   public static SlotOpResult allocateFirstFreeSlot(
@@ -97,8 +82,10 @@ public final class L011SoulSlotStore {
     return runGuardedWrite(
         db,
         owner,
+        false,
         (conn, unlocked) -> {
-          int freeSlot = findFirstFreeUnlockedSlot(conn, owner, unlocked);
+          int freeSlot =
+              L011SoulLifecycleCoordinator.findFirstFreeUnlockedSlotInTxn(conn, owner, unlocked);
           if (freeSlot < 0) {
             return SlotOpResult.rejected(unlocked, "NO_FREE_SLOT");
           }
@@ -115,7 +102,10 @@ public final class L011SoulSlotStore {
       return SlotOpResult.rejected(BASE_SOUL_CAPACITY, "SLOT_OUT_OF_RANGE");
     }
     return runGuardedWrite(
-        db, owner, (conn, unlocked) -> executeMoveOrSwapInTxn(conn, owner, fromSlot, toSlot, unlocked));
+        db,
+        owner,
+        false,
+        (conn, unlocked) -> executeMoveOrSwapInTxn(conn, owner, fromSlot, toSlot, unlocked));
   }
 
   public static SlotOpResult disassembleSouls(Database db, long owner, List<Long> oids)
@@ -126,9 +116,12 @@ public final class L011SoulSlotStore {
     return runGuardedWrite(
         db,
         owner,
+        true,
         (conn, unlocked) -> {
           for (long oid : oids) {
-            if (!deleteSingleSoulForDisassemble(conn, owner, oid)) {
+            DeleteStatus status =
+                L011SoulLifecycleCoordinator.deleteSoulForConsumptionInTxn(conn, owner, oid, null);
+            if (status != DeleteStatus.DELETED) {
               return SlotOpResult.rejected(unlocked, "SOUL_NOT_DISASSEMBLABLE");
             }
           }
@@ -152,6 +145,7 @@ public final class L011SoulSlotStore {
     return runGuardedWrite(
         db,
         owner,
+        true,
         (conn, unlocked) ->
             updateEquippedInTxn(conn, owner, oid, equip)
                 ? SlotOpResult.ok(oid, -1, 0, unlocked)
@@ -163,18 +157,14 @@ public final class L011SoulSlotStore {
     if (db == null || owner <= 0 || slotIndex < 0 || slotIndex >= MAX_SOUL_CAPACITY) {
       return SlotOpResult.rejected(BASE_SOUL_CAPACITY, "INVALID_INPUT");
     }
+    long now = Instant.now().getEpochSecond();
     return runGuardedWrite(
         db,
         owner,
-        (conn, unlocked) -> {
-          long oid = readSlotOid(conn, owner, slotIndex);
-          if (oid <= 0L) {
-            return SlotOpResult.rejected(unlocked, "EMPTY_SLOT");
-          }
-          int page = L011SoulCapacityPolicy.pageOfSlot(slotIndex);
-          upsertSlotMeta(conn, owner, slotIndex, page, locked ? 1 : 0);
-          return SlotOpResult.ok(oid, slotIndex, page, unlocked);
-        });
+        false,
+        (conn, unlocked) ->
+            L011SoulLifecycleCoordinator.setSlotLockedInTxn(
+                conn, owner, slotIndex, locked, unlocked, now));
   }
 
   public static Map<Integer, Long> listSlots(Database db, long owner) throws SQLException {
@@ -229,19 +219,19 @@ public final class L011SoulSlotStore {
     }
   }
 
-  private static SlotOpResult runGuardedWrite(Database db, long owner, GuardedWrite op)
+  private static SlotOpResult runGuardedWrite(
+      Database db, long owner, boolean invalidateCacheOnCommit, GuardedWrite op)
       throws SQLException {
-    ensureSchema(db);
-    try (Connection conn = db.open();
-        WriteTxn tx = new WriteTxn(conn)) {
-      int unlocked = L011SoulCapacityPolicy.resolveUnlockedCapacity(conn, owner);
-      syncMissingSlotsInTxn(conn, owner);
-      SlotOpResult result = op.execute(conn, unlocked);
-      if (result.ok()) {
-        tx.commit();
-      }
-      return result;
-    }
+    return L011SoulLifecycleCoordinator.inConditionalWriteTxn(
+        db,
+        owner,
+        SlotOpResult::ok,
+        invalidateCacheOnCommit,
+        conn -> {
+          int unlocked = L011SoulCapacityPolicy.resolveUnlockedCapacity(conn, owner);
+          L011SoulLifecycleCoordinator.syncMissingSlotsInTxn(conn, owner, unlocked);
+          return op.execute(conn, unlocked);
+        });
   }
 
   private static SlotOpResult storeInTxn(
@@ -259,10 +249,10 @@ public final class L011SoulSlotStore {
     if (!L011SoulCapacityPolicy.canAddSouls(currentCount, 1, unlocked)) {
       return SlotOpResult.rejected(unlocked, "CAPACITY_EXCEEDED");
     }
-    if (readSlotOid(conn, owner, targetSlot) > 0L) {
+    if (L011SoulLifecycleCoordinator.readSlotOidInTxn(conn, owner, targetSlot) > 0L) {
       return SlotOpResult.rejected(unlocked, "TARGET_SLOT_OCCUPIED");
     }
-    if (isSlotLocked(conn, owner, targetSlot)) {
+    if (L011SoulLifecycleCoordinator.healEmptySlotLockAndCheckLockedInTxn(conn, owner, targetSlot)) {
       return SlotOpResult.rejected(unlocked, "TARGET_SLOT_LOCKED");
     }
     exec(
@@ -274,7 +264,7 @@ public final class L011SoulSlotStore {
         level);
     long oid = scalarLong(conn, "SELECT last_insert_rowid()");
     exec(conn, "INSERT INTO p9_soul_slot(owner,slot_index,oid) VALUES(?,?,?)", owner, targetSlot, oid);
-    upsertSlotMeta(conn, owner, targetSlot, targetPage, 0);
+    L011SoulLifecycleCoordinator.upsertSlotMetaInTxn(conn, owner, targetSlot, targetPage, 0);
     return SlotOpResult.ok(oid, targetSlot, targetPage, unlocked);
   }
 
@@ -285,16 +275,17 @@ public final class L011SoulSlotStore {
         || !L011SoulCapacityPolicy.isPageUnlocked(toPage, unlocked)) {
       return SlotOpResult.rejected(unlocked, "TARGET_SLOT_EXCEEDS_UNLOCKED_CAPACITY");
     }
-    if (isSlotLocked(conn, owner, fromSlot) || isSlotLocked(conn, owner, toSlot)) {
+    if (L011SoulLifecycleCoordinator.healEmptySlotLockAndCheckLockedInTxn(conn, owner, fromSlot)
+        || L011SoulLifecycleCoordinator.healEmptySlotLockAndCheckLockedInTxn(conn, owner, toSlot)) {
       return SlotOpResult.rejected(unlocked, "SLOT_LOCKED");
     }
-    long sourceOid = readSlotOid(conn, owner, fromSlot);
+    long sourceOid = L011SoulLifecycleCoordinator.readSlotOidInTxn(conn, owner, fromSlot);
     if (sourceOid <= 0L
         || scalarLong(conn, "SELECT count(*) FROM p9_souls WHERE owner=? AND oid=?", owner, sourceOid)
             != 1L) {
       return SlotOpResult.rejected(unlocked, "SOURCE_SLOT_EMPTY");
     }
-    long targetOid = readSlotOid(conn, owner, toSlot);
+    long targetOid = L011SoulLifecycleCoordinator.readSlotOidInTxn(conn, owner, toSlot);
     if (targetOid == 0L) {
       return moveToEmptySlot(conn, owner, fromSlot, toSlot, sourceOid, toPage, unlocked);
     }
@@ -316,7 +307,7 @@ public final class L011SoulSlotStore {
       return SlotOpResult.rejected(unlocked, "MOVE_FAILED");
     }
     exec(conn, "DELETE FROM l011_soul_slot_meta WHERE owner=? AND slot_index=?", owner, fromSlot);
-    upsertSlotMeta(conn, owner, toSlot, toPage, 0);
+    L011SoulLifecycleCoordinator.upsertSlotMetaInTxn(conn, owner, toSlot, toPage, 0);
     return SlotOpResult.ok(sourceOid, toSlot, toPage, unlocked);
   }
 
@@ -345,142 +336,22 @@ public final class L011SoulSlotStore {
     }
     exec(conn, "INSERT INTO p9_soul_slot(owner,slot_index,oid) VALUES(?,?,?)", owner, toSlot, sourceOid);
     exec(conn, "INSERT INTO p9_soul_slot(owner,slot_index,oid) VALUES(?,?,?)", owner, fromSlot, targetOid);
-    upsertSlotMeta(conn, owner, toSlot, toPage, 0);
-    upsertSlotMeta(conn, owner, fromSlot, fromPage, 0);
+    L011SoulLifecycleCoordinator.upsertSlotMetaInTxn(conn, owner, toSlot, toPage, 0);
+    L011SoulLifecycleCoordinator.upsertSlotMetaInTxn(conn, owner, fromSlot, fromPage, 0);
     return SlotOpResult.ok(sourceOid, toSlot, toPage, unlocked);
-  }
-
-  private static boolean deleteSingleSoulForDisassemble(Connection conn, long owner, long oid)
-      throws SQLException {
-    int slot =
-        (int)
-            scalarLong(
-                conn,
-                "SELECT COALESCE(MIN(slot_index), -1) FROM p9_soul_slot WHERE owner=? AND oid=?",
-                owner,
-                oid);
-    if (slot >= 0 && isSlotLocked(conn, owner, slot)) {
-      return false;
-    }
-    if (exec(conn, "DELETE FROM p9_souls WHERE owner=? AND oid=? AND equipped=0", owner, oid) != 1) {
-      return false;
-    }
-    exec(conn, "DELETE FROM p9_soul_slot WHERE owner=? AND oid=?", owner, oid);
-    if (slot >= 0) {
-      exec(conn, "DELETE FROM l011_soul_slot_meta WHERE owner=? AND slot_index=?", owner, slot);
-    }
-    return true;
   }
 
   private static boolean updateEquippedInTxn(Connection conn, long owner, long oid, boolean equip)
       throws SQLException {
     if (!equip) {
-      return exec(
-              conn,
-              "UPDATE p9_souls SET equipped=0 WHERE owner=? AND oid=? AND identified=1 AND equipped=1",
-              owner,
-              oid)
-          == 1;
+      return L011SoulEquipSetStore.unequipSoulWithLegacyFallbackInTxn(conn, owner, oid);
     }
-    long ready =
-        scalarLong(
-            conn,
-            "SELECT count(*) FROM p9_souls WHERE owner=? AND oid=? AND identified=1 AND equipped=0",
-            owner,
-            oid);
-    if (ready != 1L) {
+    try {
+      L011SoulEquipSetStore.equipSoulAutoSlotInTxn(
+          conn, owner, oid, L011SoulEquipSetStore.DEFAULT_UNLOCKED_SLOTS);
+      return true;
+    } catch (IllegalArgumentException | IllegalStateException ex) {
       return false;
     }
-    exec(conn, "UPDATE p9_souls SET equipped=0 WHERE owner=?", owner);
-    return exec(conn, "UPDATE p9_souls SET equipped=1 WHERE owner=? AND oid=? AND identified=1", owner, oid)
-        == 1;
-  }
-
-  private static void syncMissingSlotsInTxn(Connection conn, long owner) throws SQLException {
-    List<Long> missing = findUntrackedSoulOids(conn, owner);
-    if (missing.isEmpty()) {
-      return;
-    }
-    Set<Integer> used = readUsedSlots(conn, owner);
-    int nextSlot = 0;
-    for (long oid : missing) {
-      while (nextSlot < MAX_SOUL_CAPACITY && used.contains(nextSlot)) {
-        nextSlot++;
-      }
-      if (nextSlot >= MAX_SOUL_CAPACITY) {
-        return;
-      }
-      exec(conn, "INSERT INTO p9_soul_slot(owner,slot_index,oid) VALUES(?,?,?)", owner, nextSlot, oid);
-      upsertSlotMeta(conn, owner, nextSlot, L011SoulCapacityPolicy.pageOfSlot(nextSlot), 0);
-      used.add(nextSlot);
-      nextSlot++;
-    }
-  }
-
-  private static int findFirstFreeUnlockedSlot(Connection conn, long owner, int unlocked)
-      throws SQLException {
-    Set<Integer> used = readUsedSlots(conn, owner);
-    for (int slot = 0; slot < unlocked; slot++) {
-      if (!used.contains(slot) && !isSlotLocked(conn, owner, slot)) {
-        return slot;
-      }
-    }
-    return -1;
-  }
-
-  private static void upsertSlotMeta(Connection conn, long owner, int slotIndex, int pageIndex, int locked)
-      throws SQLException {
-    exec(
-        conn,
-        "INSERT INTO l011_soul_slot_meta(owner,slot_index,page_index,locked) VALUES(?,?,?,?)"
-            + " ON CONFLICT(owner,slot_index) DO UPDATE SET"
-            + " page_index=excluded.page_index, locked=excluded.locked",
-        owner,
-        slotIndex,
-        pageIndex,
-        locked);
-  }
-
-  private static boolean isSlotLocked(Connection conn, long owner, int slotIndex) throws SQLException {
-    return scalarLong(
-            conn,
-            "SELECT count(*) FROM l011_soul_slot_meta WHERE owner=? AND slot_index=? AND locked<>0",
-            owner,
-            slotIndex)
-        > 0L;
-  }
-
-  private static long readSlotOid(Connection conn, long owner, int slot) throws SQLException {
-    return scalarLong(conn, "SELECT oid FROM p9_soul_slot WHERE owner=? AND slot_index=?", owner, slot);
-  }
-
-  private static Set<Integer> readUsedSlots(Connection conn, long owner) throws SQLException {
-    Set<Integer> used = new HashSet<>();
-    try (PreparedStatement ps = conn.prepareStatement("SELECT slot_index FROM p9_soul_slot WHERE owner=?")) {
-      ps.setLong(1, owner);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          used.add(rs.getInt(1));
-        }
-      }
-    }
-    return used;
-  }
-
-  private static List<Long> findUntrackedSoulOids(Connection conn, long owner) throws SQLException {
-    List<Long> oids = new ArrayList<>();
-    String sql =
-        "SELECT s.oid FROM p9_souls s LEFT JOIN p9_soul_slot sl"
-            + " ON sl.owner=s.owner AND sl.oid=s.oid"
-            + " WHERE s.owner=? AND sl.oid IS NULL ORDER BY s.oid ASC";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, owner);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          oids.add(rs.getLong(1));
-        }
-      }
-    }
-    return oids;
   }
 }

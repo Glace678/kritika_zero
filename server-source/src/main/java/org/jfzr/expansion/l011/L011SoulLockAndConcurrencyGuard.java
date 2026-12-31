@@ -9,15 +9,8 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.List;
 import java.util.Objects;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.locks.ReentrantLock;
 import org.jfzr.data.Database;
-import org.jfzr.feature.WriteTxn;
 
 /** Per-character memory serialization guard, SQLite WriteTxn runner, lock table, and slot helpers. */
 public final class L011SoulLockAndConcurrencyGuard {
@@ -39,27 +32,14 @@ public final class L011SoulLockAndConcurrencyGuard {
           + "PRIMARY KEY(owner,slot_index),"
           + "UNIQUE(owner,oid))";
 
-  private final ConcurrentHashMap<Long, ReentrantLock> characterLocks = new ConcurrentHashMap<>();
-
   @FunctionalInterface
   public interface SqlWork<T> {
     T run(Connection connection) throws SQLException;
   }
 
   public <T> T inWriteTxn(Database db, long owner, SqlWork<T> work) throws SQLException {
-    Objects.requireNonNull(db, "db");
     Objects.requireNonNull(work, "work");
-    requirePositive(owner, "owner");
-    ReentrantLock lock = characterLocks.computeIfAbsent(owner, ignored -> new ReentrantLock());
-    lock.lock();
-    try (Connection connection = db.open();
-        WriteTxn tx = WriteTxn.withFiveSecondWait(connection)) {
-      T result = work.run(connection);
-      tx.commit();
-      return result;
-    } finally {
-      lock.unlock();
-    }
+    return L011SoulLifecycleCoordinator.inCharacterWriteTxn(db, owner, false, work::run);
   }
 
   public static void ensureLockAndSlotSchema(Connection connection) throws SQLException {
@@ -71,15 +51,7 @@ public final class L011SoulLockAndConcurrencyGuard {
 
   public static boolean isLockedInTxn(Connection connection, long owner, long oid)
       throws SQLException {
-    try (PreparedStatement ps =
-        connection.prepareStatement(
-            "SELECT 1 FROM l011_soul_lock WHERE owner=? AND oid=? AND locked=1")) {
-      ps.setLong(1, owner);
-      ps.setLong(2, oid);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
+    return L011SoulLifecycleCoordinator.isSoulLockedInTxn(connection, owner, oid);
   }
 
   public static void requireNotLockedInTxn(Connection connection, long owner, long oid)
@@ -97,73 +69,22 @@ public final class L011SoulLockAndConcurrencyGuard {
   public boolean setSoulLocked(
       Database db, long owner, long oid, boolean locked, long nowEpochSeconds)
       throws SQLException {
-    requirePositive(owner, "owner");
-    requirePositive(oid, "oid");
-    return inWriteTxn(
-        db,
-        owner,
-        connection -> {
-          ensureLockAndSlotSchema(connection);
-          require(
-              scalarLong(
-                      connection,
-                      "SELECT count(*) FROM p9_souls WHERE owner=? AND oid=?",
-                      owner,
-                      oid)
-                  == 1,
-              "Soul stone not found: owner=" + owner + ", oid=" + oid);
-          if (locked) {
-            upsertLockRow(connection, owner, oid, nowEpochSeconds);
-          } else {
-            deleteLockRowInTxn(connection, owner, oid);
-          }
-          return locked;
-        });
+    return L011SoulLifecycleCoordinator.setSoulLockedByOid(
+        db, owner, oid, locked, nowEpochSeconds);
   }
 
   public boolean isSoulLocked(Database db, long owner, long oid) throws SQLException {
-    Objects.requireNonNull(db, "db");
-    requirePositive(owner, "owner");
-    requirePositive(oid, "oid");
-    try (Connection connection = db.open()) {
-      if (!tableExists(connection, "l011_soul_lock")) {
-        return false;
-      }
-      return isLockedInTxn(connection, owner, oid);
-    }
+    return L011SoulLifecycleCoordinator.isSoulLocked(db, owner, oid);
   }
 
   static void syncMissingSlots(Connection connection, long owner) throws SQLException {
-    List<Long> missing = readUntrackedOids(connection, owner);
-    if (missing.isEmpty()) {
-      return;
-    }
-    Set<Integer> used = readUsedSlots(connection, owner);
-    int nextSlot = 0;
-    for (long oid : missing) {
-      while (nextSlot < L011SoulForgeTables.MAX_SOUL_CAPACITY && used.contains(nextSlot)) {
-        nextSlot++;
-      }
-      require(nextSlot < L011SoulForgeTables.MAX_SOUL_CAPACITY, "Soul inventory slot overflow");
-      execUpdate(
-          connection,
-          "INSERT INTO p9_soul_slot(owner,slot_index,oid) VALUES(?,?,?)",
-          owner,
-          nextSlot,
-          oid);
-      used.add(nextSlot);
-      nextSlot++;
-    }
+    int unlocked = L011SoulCapacityPolicy.resolveUnlockedCapacity(connection, owner);
+    L011SoulLifecycleCoordinator.syncMissingSlotsInTxn(connection, owner, unlocked);
   }
 
   static int findFirstFreeSlot(Connection connection, long owner) throws SQLException {
-    Set<Integer> used = readUsedSlots(connection, owner);
-    for (int slot = 0; slot < L011SoulForgeTables.MAX_SOUL_CAPACITY; slot++) {
-      if (!used.contains(slot)) {
-        return slot;
-      }
-    }
-    return -1;
+    int unlocked = L011SoulCapacityPolicy.resolveUnlockedCapacity(connection, owner);
+    return L011SoulLifecycleCoordinator.findFirstFreeUnlockedSlotInTxn(connection, owner, unlocked);
   }
 
   static int execUpdate(Connection connection, String sql, Object... args) throws SQLException {
@@ -196,61 +117,6 @@ public final class L011SoulLockAndConcurrencyGuard {
   static void require(boolean condition, String message) {
     if (!condition) {
       throw new IllegalArgumentException(message);
-    }
-  }
-
-  private static void upsertLockRow(
-      Connection connection, long owner, long oid, long nowEpochSeconds) throws SQLException {
-    execUpdate(
-        connection,
-        "INSERT INTO l011_soul_lock(owner,oid,locked,updated_at) VALUES(?,?,1,?)"
-            + " ON CONFLICT(owner,oid) DO UPDATE"
-            + " SET locked=1, updated_at=excluded.updated_at",
-        owner,
-        oid,
-        nowEpochSeconds);
-  }
-
-  private static List<Long> readUntrackedOids(Connection connection, long owner)
-      throws SQLException {
-    List<Long> out = new ArrayList<>();
-    String sql =
-        "SELECT s.oid FROM p9_souls s LEFT JOIN p9_soul_slot sl"
-            + " ON sl.owner=s.owner AND sl.oid=s.oid"
-            + " WHERE s.owner=? AND sl.oid IS NULL ORDER BY s.oid ASC";
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, owner);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          out.add(rs.getLong(1));
-        }
-      }
-    }
-    return out;
-  }
-
-  private static Set<Integer> readUsedSlots(Connection connection, long owner) throws SQLException {
-    Set<Integer> used = new HashSet<>();
-    try (PreparedStatement ps =
-        connection.prepareStatement("SELECT slot_index FROM p9_soul_slot WHERE owner=?")) {
-      ps.setLong(1, owner);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          used.add(rs.getInt(1));
-        }
-      }
-    }
-    return used;
-  }
-
-  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
-    try (PreparedStatement ps =
-        connection.prepareStatement(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
-      ps.setString(1, tableName);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
     }
   }
 }
