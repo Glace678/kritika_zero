@@ -116,8 +116,11 @@ public final class StageG12LifecycleBridge {
     int routeIndex = Math.max(0, sectorRenewals - 1);
     boolean pvp = stageName.toLowerCase(Locale.ROOT).contains("pvp");
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    StageLobbyStateStore.observeSession(session);
     StageLobbyStateStore.registerWatchableRoom(
         dao, roomNumber, characterId, stageHash, sectorId, difficulty, routeIndex, pvp);
+    StageLobbyStateStore.broadcastToSpectators(
+        roomNumber, StageLobbyStateStore.buildChangeSectorLoadEndPacket(session));
   }
 
   public static void onStageEnded(Database db, Session session) {
@@ -136,6 +139,8 @@ public final class StageG12LifecycleBridge {
     if (roomNumber <= 0L) {
       return;
     }
+    StageLobbyStateStore.broadcastToSpectators(
+        roomNumber, StageLobbyStateStore.buildStageMoveFinishedPacket(true));
     StageLobbyStateStore.closeWatchableRoom(dao, roomNumber);
   }
 
