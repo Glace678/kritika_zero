@@ -284,10 +284,14 @@ public final class P12WaveStateDao {
         });
   }
 
+  /** 仅限历史测试兼容；新业务请通过 {@code P12CashExchange} 操作托管与挂单表。 */
+  @Deprecated
   public long insertCashExchangeOrder(int characterId, long goldAmount, float rate, String status) {
     return WaveMarketOrders.insertCashExchangeOrder(this, characterId, goldAmount, rate, status);
   }
 
+  /** 仅限历史测试兼容；新业务请通过 {@code P12CashExchange} 操作托管与挂单表。 */
+  @Deprecated
   public boolean updateCashExchangeStatus(long orderId, int characterId, String newStatus) {
     return WaveMarketOrders.updateCashExchangeStatus(this, orderId, characterId, newStatus);
   }
