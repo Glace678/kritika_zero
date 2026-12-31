@@ -24,7 +24,8 @@ import java.util.TreeSet;
 
 final class SdbImportRows {
   static final int MAX_CACHED_STATEMENTS = 128;
-  private static final List<String> PARENT_COLUMNS = List.of("_parent_type", "_parent_row_id", "_ordinal");
+  private static final List<String> PARENT_COLUMNS = List.of("_parent_type", "_parent_table",
+      "_parent_row_id", "_ordinal");
   private static final Set<String> RESERVED_TABLES = Set.of("locale_text", "character_status_def");
   private final Map<String, LinkedHashSet<String>> schema = new LinkedHashMap<>();
   private final Map<String, Integer> rowCount = new LinkedHashMap<>();
@@ -117,8 +118,8 @@ final class SdbImportRows {
     }
 
     String base = colName(raw.replace('/', '_'));
-    if (Set.of("row_id", "src_file", "_parent_type", "_parent_row_id", "_ordinal")
-        .contains(asciiKey(base))) {
+    if (Set.of("row_id", "src_file").contains(asciiKey(base))
+        || PARENT_COLUMNS.contains(asciiKey(base))) {
       base = "f_" + base;
     }
 
@@ -180,16 +181,10 @@ final class SdbImportRows {
       long parentId,
       int ordinal)
       throws SQLException {
-    String proposed = tableNameOf(row.type, "record");
-    validateTargetTableName(proposed);
-    // SQLite treats ASCII case variants as one physical table. All state for
-    // both spellings must therefore share one key, including the source stamp check.
-    String table = canonicalTables.computeIfAbsent(asciiKey(proposed), ignored -> proposed);
+    String table = canonicalTable(connection, row.type);
     var columns =
         this.schema.computeIfAbsent(table, ignored -> new LinkedHashSet<>());
     this.sourceOf.putIfAbsent(table, sourceFile);
-
-    columns.addAll(PARENT_COLUMNS);
 
     boolean firstVisit = this.createdTables.add(table);
     if (firstVisit) {
@@ -201,6 +196,12 @@ final class SdbImportRows {
       }
     }
     var added = new ArrayList<String>();
+    for (String parentColumn : PARENT_COLUMNS) {
+      if (columns.stream().noneMatch(name -> name.equalsIgnoreCase(parentColumn))) {
+        columns.add(parentColumn);
+        added.add(parentColumn);
+      }
+    }
     var fieldColumns = new LinkedHashMap<String, String>();
 
     for (String raw : row.cols.keySet()) {
@@ -222,7 +223,8 @@ final class SdbImportRows {
       Connection connection, Map<String, PreparedStatement> statements, Row row,
       String source, String parentType, long parentId, int ordinal, String table,
       LinkedHashMap<String, String> fields) throws SQLException {
-    var columns = new ArrayList<>(List.of("src_file", "_parent_type", "_parent_row_id", "_ordinal"));
+    var columns = new ArrayList<>(List.of("src_file", "_parent_type", "_parent_table",
+        "_parent_row_id", "_ordinal"));
     columns.addAll(fields.values());
     String signature = table + "|" + String.join(",", columns);
     var insert = statements.get(signature);
@@ -238,9 +240,10 @@ final class SdbImportRows {
 
     insert.setString(1, source);
     insert.setString(2, parentType);
-    insert.setString(3, String.valueOf(parentId));
-    insert.setString(4, String.valueOf(ordinal));
-    int index = 5;
+    insert.setString(3, parentType.isEmpty() ? null : canonicalTable(connection, parentType));
+    insert.setString(4, String.valueOf(parentId));
+    insert.setString(5, String.valueOf(ordinal));
+    int index = 6;
     for (var entry : fields.entrySet()) {
       String normalized = SdbScalarOverrides.normalizeImportedValue(table, entry.getValue(),
           row.cols.get(entry.getKey()));
@@ -254,6 +257,22 @@ final class SdbImportRows {
       rowCount.merge(table, 1, Integer::sum);
       return id;
     }
+  }
+
+  // Keep the physical SQLite spelling for parent joins, even when source types differ by case.
+  private String canonicalTable(Connection connection, String type) throws SQLException {
+    String proposed = tableNameOf(type, "record");
+    validateTargetTableName(proposed);
+    String key = asciiKey(proposed);
+    String existing = canonicalTables.get(key);
+    if (existing == null) {
+      existing = SdbParentTables.physicalTable(connection, proposed);
+      if (existing == null) {
+        existing = proposed;
+      }
+      canonicalTables.put(key, existing);
+    }
+    return existing;
   }
 
   private static String quote(String identifier) {

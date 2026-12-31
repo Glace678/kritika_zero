@@ -79,18 +79,7 @@ final class StageXml {
   // A SAX character stream cannot notice a declaration that contradicts its physical UTF-32 order.
   // Read START_DOCUMENT only; the normal stage parser still validates the complete original stream.
   private static void checkUtf32Declaration(byte[] data, Encoding encoding) throws Exception {
-    String declared = readUtf32Declaration(data, encoding);
-    int prefix = encoding.prefix();
-    if (declared == null) {
-      if (prefix == 0) {
-        throw new SAXException("Unmarked UTF-32 stage XML needs an endian-qualified declaration");
-      }
-      return;
-    }
-    boolean genericWithBom = prefix > 0 && declared.equalsIgnoreCase("UTF-32");
-    if (!genericWithBom && !declared.equalsIgnoreCase(encoding.charset().name())) {
-      throw new SAXException("Stage XML declaration " + declared + " conflicts with " + encoding.charset());
-    }
+    requireUtf32Declaration(readUtf32Declaration(data, encoding), encoding);
   }
 
   private static String readUtf32Declaration(byte[] data, Encoding encoding) throws Exception {
@@ -108,6 +97,19 @@ final class StageXml {
       }
     } catch (XMLStreamException malformed) {
       throw new SAXException("Malformed UTF-32 stage XML declaration", malformed);
+    }
+  }
+
+  private static void requireUtf32Declaration(String declared, Encoding encoding) throws SAXException {
+    if (declared == null) {
+      if (encoding.prefix() == 0) {
+        throw new SAXException("Unmarked UTF-32 stage XML needs an endian-qualified declaration");
+      }
+      return;
+    }
+    boolean genericWithBom = encoding.prefix() > 0 && declared.equalsIgnoreCase("UTF-32");
+    if (!genericWithBom && !declared.equalsIgnoreCase(encoding.charset().name())) {
+      throw new SAXException("Stage XML declaration " + declared + " conflicts with " + encoding.charset());
     }
   }
 

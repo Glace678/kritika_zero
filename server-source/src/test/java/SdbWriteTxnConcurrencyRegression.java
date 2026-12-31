@@ -52,7 +52,7 @@ public final class SdbWriteTxnConcurrencyRegression {
                 check(!results.isEmpty(), "SdbImporter.importAll should import records");
               });
       check(
-          queryLong(db, "SELECT COUNT(*) FROM ShopInfo") == 1L,
+          queryLong(db, "SELECT COUNT(*) FROM ShopInfo") == 2L,
           "ShopInfo committed under concurrent write");
       check(
           queryLong(db, "SELECT COUNT(*) FROM SellItem") == 2L,
@@ -95,6 +95,9 @@ public final class SdbWriteTxnConcurrencyRegression {
       check(
           queryLong(db, "SELECT IsCanonical FROM ShopInfo WHERE Id='SHOP_1'") == 1L,
           "buildDerived populated ShopInfo.IsCanonical");
+      check(queryLong(db, "SELECT COUNT(*) FROM ShopInfo source JOIN ShopInfo catalog"
+          + " ON catalog.row_id=source.SellItems_row_id WHERE source.Id='SHOP_2' AND catalog.Id='SHOP_1'") == 1L,
+          "shop delegation must resolve to the other canonical catalog");
       check(
           queryLong(db, "SELECT COUNT(*) FROM SellItem WHERE RowKind='GOODS'") == 1L,
           "buildDerived populated SellItem GOODS");
@@ -345,12 +348,15 @@ public final class SdbWriteTxnConcurrencyRegression {
             + "<ShopType value=\"NORMAL\"/>"
             + "<TargetVillage value=\"V1\"/>"
             + "<ArenaId value=\"\"/>"
-            + "<SellItems><Id value=\"SHOP_1\"/></SellItems>"
+            + "<SellItems><Id value=\"\"/></SellItems>"
             + "<item type=\"Apple::Sdb::SellItem\">"
             + "<Id value=\"GOODS_1\"/>"
             + "<SellItemId value=\"\"/>"
             + "</item>"
             + "</item>"
+            + "<item type=\"Apple::Sdb::ShopInfo\"><Id value=\"SHOP_2\"/>"
+            + "<ShopType value=\"NORMAL\"/><TargetVillage value=\"V2\"/><ArenaId value=\"\"/>"
+            + "<SellItems><Id value=\"SHOP_1\"/></SellItems></item>"
             + "<item type=\"Apple::Sdb::LimitedNpcShopItemInfo\">"
             + "<Id value=\"SHOP_1\"/>"
             + "<item type=\"Apple::Sdb::SellItem\">"
