@@ -8,6 +8,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.format.DateTimeFormatter;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
@@ -16,6 +17,9 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 
 final class CashShopStore {
+  private static final DateTimeFormatter LOG_TS_FORMAT =
+      DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
   // Embedded single-player currency only. Read ownership, price and delivery capacity inside one
   // lock.
   record PurchaseOwner(int cash, int roleClass, int bound, int level) {}
@@ -161,18 +165,7 @@ final class CashShopStore {
         throw new IllegalStateException("Wallet changed while checking out");
       }
     }
-    try (var insertLog =
-        connection.prepareStatement(
-            "INSERT INTO"
-                + " cash_purchase_log(account_id,character_id,product_id,price_point,cash_point_after,result)"
-                + " VALUES(?,?,?,?,?,'OK')")) {
-      insertLog.setLong(1, account);
-      insertLog.setLong(2, character);
-      insertLog.setString(3, id);
-      insertLog.setInt(4, price);
-      insertLog.setInt(5, cashAfter);
-      insertLog.executeUpdate();
-    }
+    insertCashPurchaseLog(connection, account, character, id, price, cashAfter, "OK");
     long purchaseLogId = P12EntitlementTransactions.lastInsertRowId(connection);
     if (purchaseLogId > 0L && cashCost > 0) {
       long oidProduct = P12EntitlementTransactions.resolveOidProduct(connection, id);
@@ -429,15 +422,36 @@ final class CashShopStore {
       int refundAmount,
       int cashAfter)
       throws SQLException {
+    insertCashPurchaseLog(
+        connection, accountId, characterId, productId, -refundAmount, cashAfter, "REFUND");
+  }
+
+  private static void insertCashPurchaseLog(
+      Connection connection,
+      long accountId,
+      long characterId,
+      String productId,
+      int pricePoint,
+      int cashPointAfter,
+      String result)
+      throws SQLException {
+    boolean hasAt = loadTableColumns(connection, "cash_purchase_log").contains("at");
     String sql =
-        "INSERT INTO cash_purchase_log(account_id, character_id, product_id, price_point,"
-            + " cash_point_after, result) VALUES(?, ?, ?, ?, ?, 'REFUND')";
+        hasAt
+            ? "INSERT INTO cash_purchase_log(account_id, character_id, product_id, price_point,"
+                + " cash_point_after, result, at) VALUES(?, ?, ?, ?, ?, ?, ?)"
+            : "INSERT INTO cash_purchase_log(account_id, character_id, product_id, price_point,"
+                + " cash_point_after, result) VALUES(?, ?, ?, ?, ?, ?)";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
-      stmt.setInt(2, characterId);
+      stmt.setLong(2, characterId);
       stmt.setString(3, productId);
-      stmt.setInt(4, -refundAmount);
-      stmt.setInt(5, cashAfter);
+      stmt.setInt(4, pricePoint);
+      stmt.setInt(5, cashPointAfter);
+      stmt.setString(6, result);
+      if (hasAt) {
+        stmt.setString(7, DailyGrants.now().format(LOG_TS_FORMAT));
+      }
       stmt.executeUpdate();
     }
   }
@@ -470,18 +484,14 @@ final class CashShopStore {
       SqliteTx.withTransaction(
           connection,
           txConn -> {
-            try (PreparedStatement insertCashPurchaseLog =
-                txConn.prepareStatement(
-                    "INSERT INTO cash_purchase_log(account_id, character_id, product_id, price_point,"
-                        + " cash_point_after, result) VALUES(?,?,?,?,?,?)")) {
-              insertCashPurchaseLog.setLong(1, logPurchaseId);
-              insertCashPurchaseLog.setLong(2, inputLogPurchaseId);
-              insertCashPurchaseLog.setString(3, logPurchaseKey);
-              insertCashPurchaseLog.setInt(4, logPurchaseIndex);
-              insertCashPurchaseLog.setInt(5, inputLogPurchaseIndex);
-              insertCashPurchaseLog.setString(6, inputLogPurchaseKey);
-              insertCashPurchaseLog.executeUpdate();
-            }
+            insertCashPurchaseLog(
+                txConn,
+                logPurchaseId,
+                inputLogPurchaseId,
+                logPurchaseKey,
+                logPurchaseIndex,
+                inputLogPurchaseIndex,
+                inputLogPurchaseKey);
             if (recordRebate) {
               long purchaseLogId = P12EntitlementTransactions.lastInsertRowId(txConn);
               long oidProduct = P12EntitlementTransactions.resolveOidProduct(txConn, logPurchaseKey);
