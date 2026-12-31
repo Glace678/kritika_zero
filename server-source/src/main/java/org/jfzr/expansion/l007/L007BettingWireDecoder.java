@@ -49,7 +49,11 @@ public final class L007BettingWireDecoder {
       return null;
     }
     PacketReader reader = new PacketReader(body);
-    int optionId = (int) reader.u32();
+    long rawOptionId = reader.u32();
+    if (rawOptionId <= 0L || rawOptionId > Integer.MAX_VALUE) {
+      return null;
+    }
+    int optionId = (int) rawOptionId;
     if (body.length == 8) {
       return decodeCompact8(optionId, reader);
     }

@@ -20,7 +20,6 @@ import org.jfzr.expansion.l007.L007BettingStore.PlacedTicketRow;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.protocol.Packet;
-import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
 
 /** In-transaction millisecond close-lock and anti-replay risk gateway for L007 betting. */
@@ -129,7 +128,7 @@ public final class L007BettingRiskGateway {
   /** Settles a round strictly from CLOSED and only when close_at <= txNow. */
   public void settleBettingRound(
       P12WaveStateDao stateDao, int roundId, int winningOption, String winPlayer) {
-    if (stateDao == null || roundId <= 0 || winningOption < 0) {
+    if (stateDao == null || roundId <= 0 || winningOption <= 0) {
       throw new BusinessRejectionException("Invalid settlement parameters");
     }
     ensureSchemas(stateDao);
@@ -179,6 +178,7 @@ public final class L007BettingRiskGateway {
       String clientNonce) {
     if (stateDao == null
         || characterId <= 0
+        || optionId <= 0
         || stake <= 0L
         || stake > MAX_BET_STAKE
         || clientNonce == null
@@ -237,11 +237,15 @@ public final class L007BettingRiskGateway {
       overrides.put("Result", 1);
       return true;
     }
-    int optionId = (int) new PacketReader(body).u32();
-    long stake = L007ReplayGuard.readBettingStake(body, MAX_BET_STAKE);
+    L007BettingWireDecoder.DecodedBettingRequest decoded = L007BettingWireDecoder.decode(body);
+    if (decoded == null || decoded.optionId() <= 0 || decoded.stake() > MAX_BET_STAKE) {
+      overrides.put("Result", 1);
+      return true;
+    }
     int seq = Math.max(0, L007ReplayGuard.extractEnvelopeSeq(clientSession, packet));
-    String nonce = L007ReplayGuard.buildPacketNonce(OP_BETTING_REQUEST, seq, body);
-    BetPlacementResult result = placeBet(stateDao, characterId, null, optionId, stake, seq, nonce);
+    String nonce = replayGuard.buildBettingRequestNonce(clientSession, packet, body, overrides);
+    BetPlacementResult result =
+        placeBet(stateDao, characterId, null, decoded.optionId(), decoded.stake(), seq, nonce);
     if (!result.accepted()) {
       overrides.put("Result", 1);
       return true;
@@ -303,12 +307,16 @@ public final class L007BettingRiskGateway {
       throw new BusinessRejectionException("ROUND_CLOSED_BY_CLOCK");
     }
     int roundId = active.roundId();
-    if (!replayGuard.claimPersistentNonceInTx(
-        conn, characterId, OP_BETTING_REQUEST, roundId, clientNonce, seq, txNow)) {
+    if (optionId <= 0) {
+      throw new BusinessRejectionException("INVALID_OPTION");
+    }
+    if (L007BettingOddsAndOptionGuard.hasRoundWhitelistInTx(conn, roundId)) {
+      L007BettingOddsAndOptionGuard.requireAllowedOption(conn, roundId, optionId);
+    }
+    if (!replayGuard.claimPersistentNonceInTx(conn, characterId, OP_BETTING_REQUEST, roundId, clientNonce, seq, txNow)) {
       throw new BusinessRejectionException("PERSISTENT_REPLAY");
     }
-    if (L007BettingStore.countCharacterRoundTickets(conn, characterId, roundId)
-        >= MAX_BET_TICKETS_PER_ROUND) {
+    if (L007BettingStore.countCharacterRoundTickets(conn, characterId, roundId) >= MAX_BET_TICKETS_PER_ROUND) {
       throw new BusinessRejectionException("TICKET_QUOTA_EXCEEDED");
     }
     long nextGold = L007BettingStore.debitGoldInTx(conn, characterId, stake);
@@ -412,19 +420,11 @@ public final class L007BettingRiskGateway {
     if (poolBalance < payout) {
       throw new BusinessRejectionException("POOL_BALANCE_INSUFFICIENT");
     }
-    long nextGold = L007BettingStore.creditGoldInTx(conn, characterId, payout);
     var ledger =
         new UnifiedGameLedgerRepository(
             conn, OP_BETTING_REWARD, "bet:payout:" + roundId + ":" + characterId);
-    ledger.transfer(
-        poolAccount,
-        UnifiedGameLedgerRepository.player(characterId),
-        "GOLD",
-        0L,
-        payout,
-        poolBalance - payout,
-        nextGold);
-    return nextGold;
+    return L007BettingStore.disbursePayoutOrMailInTx(
+        conn, ledger, poolAccount, roundId, characterId, payout, poolBalance);
   }
 
   private static void verifySettlementConservation(long totalPool, long winPool, int feeBps) {

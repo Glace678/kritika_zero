@@ -17,6 +17,7 @@ import org.jfzr.economy.TradeModels;
 
 public final class L007BettingAuditPatrol {
   public static final String LEGACY_SYSTEM_BETTING_ACCOUNT = "system:betting";
+  public static final String LEGACY_TICKET_PAYOUT_KEY_PREFIX = "bet:payout:ticket:";
   private static final String VALID_STATUS_SQL =
       L007BettingConservationEngine.VALID_TICKET_STATUS_SQL;
 
@@ -92,57 +93,96 @@ public final class L007BettingAuditPatrol {
     if (conn == null || !TradeModels.tableExists(conn, "economy_double_entry_journal")) {
       return List.of();
     }
+    boolean hasLedgerTx = TradeModels.tableExists(conn, "economy_ledger_tx");
     String sql =
-        "SELECT tx_id, timestamp_ms, source_account, sink_account, -delta_amount, reason_opcode"
-            + " FROM economy_double_entry_journal"
-            + " WHERE source_account = ? AND side = -1"
-            + " ORDER BY tx_id ASC, pair_no ASC";
+        hasLedgerTx
+            ? "SELECT j.tx_id, j.timestamp_ms, j.source_account, j.sink_account, -j.delta_amount,"
+                + " j.reason_opcode, COALESCE(t.request_key, '')"
+                + " FROM economy_double_entry_journal j"
+                + " LEFT JOIN economy_ledger_tx t ON t.tx_id = j.tx_id"
+                + " WHERE j.side = -1 AND (j.source_account = ? OR t.request_key LIKE ?)"
+                + " ORDER BY j.tx_id ASC, j.pair_no ASC"
+            : "SELECT tx_id, timestamp_ms, source_account, sink_account, -delta_amount,"
+                + " reason_opcode, ''"
+                + " FROM economy_double_entry_journal"
+                + " WHERE source_account = ? AND side = -1"
+                + " ORDER BY tx_id ASC, pair_no ASC";
     List<LegacyBypassAlert> alerts = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, LEGACY_SYSTEM_BETTING_ACCOUNT);
+      if (hasLedgerTx) {
+        ps.setString(2, LEGACY_TICKET_PAYOUT_KEY_PREFIX + "%");
+      }
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
+          String sourceAccount = rs.getString(3);
+          String requestKey = rs.getString(7);
+          String reason = buildBypassReason(sourceAccount, requestKey);
           alerts.add(
               new LegacyBypassAlert(
                   rs.getLong(1),
                   rs.getLong(2),
-                  rs.getString(3),
+                  sourceAccount,
                   rs.getString(4),
                   rs.getLong(5),
                   rs.getInt(6),
-                  "Unauthorized system:betting refund bypass (legacy P12StockSaveBridge.claimBettingRewardAtomic)"));
+                  reason));
         }
       }
     }
     return alerts;
   }
 
+  private static String buildBypassReason(String sourceAccount, String requestKey) {
+    if (LEGACY_SYSTEM_BETTING_ACCOUNT.equals(sourceAccount)) {
+      return "Unauthorized system:betting refund bypass (legacy P12StockSaveBridge.claimBettingRewardAtomic)";
+    }
+    return "Unauthorized "
+        + requestKey
+        + " refund bypass (legacy P12StockSaveBridge.claimBettingRewardAtomic)";
+  }
+
   public static List<LegacyBypassAlert> scanUnsettledClaimedTickets(Connection conn)
       throws SQLException {
-    if (conn == null
-        || !TradeModels.tableExists(conn, "p12_betting_ticket")
-        || !TradeModels.tableExists(conn, "p12_betting_round")) {
+    if (conn == null || !TradeModels.tableExists(conn, "p12_betting_ticket")) {
       return List.of();
     }
+    boolean hasRounds = TradeModels.tableExists(conn, "p12_betting_round");
     String sql =
-        "SELECT t.ticket_id, t.updated_at, t.character_id, t.stake, r.round_id, r.state"
-            + " FROM p12_betting_ticket t"
-            + " JOIN p12_betting_round r ON r.round_id = t.round_id"
-            + " WHERE r.state NOT IN ('SETTLED', 'VOID') AND t.status IN ('CLAIMED', 'REFUNDED')"
-            + " ORDER BY t.ticket_id ASC";
+        hasRounds
+            ? "SELECT t.ticket_id, t.updated_at, t.character_id, t.stake, t.round_id, r.state"
+                + " FROM p12_betting_ticket t"
+                + " LEFT JOIN p12_betting_round r ON r.round_id = t.round_id"
+                + " WHERE t.status IN ('CLAIMED', 'REFUNDED')"
+                + " AND (r.round_id IS NULL OR r.state NOT IN ('SETTLED', 'VOID'))"
+                + " ORDER BY t.ticket_id ASC"
+            : "SELECT ticket_id, updated_at, character_id, stake, round_id, NULL"
+                + " FROM p12_betting_ticket"
+                + " WHERE status IN ('CLAIMED', 'REFUNDED')"
+                + " ORDER BY ticket_id ASC";
     List<LegacyBypassAlert> alerts = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql);
         ResultSet rs = ps.executeQuery()) {
       while (rs.next()) {
+        int ticketRoundId = rs.getInt(5);
+        String roundState = rs.getString(6);
+        String poolAccount =
+            ticketRoundId > 0
+                ? L007BettingConservationEngine.bettingPoolAccount(ticketRoundId)
+                : ("betting:round:" + ticketRoundId);
+        String reason =
+            roundState == null
+                ? ("Orphan claimed/refunded ticket with missing round_id=" + ticketRoundId)
+                : ("Ticket claimed/refunded while round state=" + roundState);
         alerts.add(
             new LegacyBypassAlert(
                 rs.getLong(1),
                 rs.getLong(2),
-                L007BettingConservationEngine.bettingPoolAccount(rs.getInt(5)),
+                poolAccount,
                 "character:" + rs.getInt(3),
                 rs.getLong(4),
                 0,
-                "Ticket claimed/refunded while round state=" + rs.getString(6)));
+                reason));
       }
     }
     return alerts;
@@ -259,7 +299,9 @@ public final class L007BettingAuditPatrol {
             dustTransferred = Math.addExact(dustTransferred, amount);
           } else if (L007BettingConservationEngine.SYSTEM_BETTING_RESERVE_ACCOUNT.equals(sink)) {
             reserveTransferred = Math.addExact(reserveTransferred, amount);
-          } else if (sink.startsWith("character:") || sink.startsWith("escrow:mail:")) {
+          } else if (sink.startsWith("character:")
+              || sink.startsWith("escrow:mail:")
+              || sink.startsWith("mail:character:")) {
             playerDisbursed = Math.addExact(playerDisbursed, amount);
           }
         }
