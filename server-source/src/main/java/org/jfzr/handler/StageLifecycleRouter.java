@@ -18,6 +18,7 @@ import java.util.WeakHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.feature.VehicleValidationService;
 import org.jfzr.game.DungeonEntry;
@@ -125,9 +126,39 @@ final class StageLifecycleRouter {
     }
   }
 
+  static boolean isEntryInProgress(Session clientSession) {
+    return clientSession != null && ENTRY_IN_PROGRESS.contains(clientSession);
+  }
+
   static void clearEntryInProgress(Session clientSession) {
     if (clientSession != null) {
       ENTRY_IN_PROGRESS.remove(clientSession);
+    }
+  }
+
+  static void cancelActiveTradeOnSceneChange(GameHandler game, Session session, String reason) {
+    if (game == null || game.ctx == null || game.ctx.database() == null
+        || session == null || session.characterId() <= 0) {
+      return;
+    }
+    try {
+      var cancelled =
+          P12SocialService.tradeService(game.ctx.database())
+              .cancelActiveTradeForCharacter(session.characterId());
+      if (cancelled != null) {
+        log.info(
+            "[trade] scene-change rolled back trade={} char={} status={} reason={}",
+            cancelled.tradeId(),
+            session.characterId(),
+            cancelled.status(),
+            reason);
+      }
+    } catch (Exception failure) {
+      log.warn(
+          "[trade] scene-change cancel failed char={} reason={}: {}",
+          session.characterId(),
+          reason,
+          failure.getMessage());
     }
   }
 
@@ -288,6 +319,7 @@ final class StageLifecycleRouter {
       state.resetApplied = reset;
     }
     dismountVehicleAfterEntryCommit(game, clientSession, state);
+    cancelActiveTradeOnSceneChange(game, clientSession, "stage-enter-mid");
     if (state.resetApplied) {
       MonsterLootSync.purgeRunIfChanged(
           game.ctx, state.previousCharacterId, state.previousRunId, clientSession.dungeonRunId());
@@ -379,6 +411,7 @@ final class StageLifecycleRouter {
     if (previousRoom != null) {
       previousRoom.transfers().cancel();
     }
+    cancelActiveTradeOnSceneChange(game, clientSession, "return-village");
     clientSession.monsterDeathOpenedDoor(false);
     clientSession.pendingSpawnBodies(null);
     clientSession.loadRound(0);
@@ -625,6 +658,7 @@ final class StageLifecycleRouter {
     if (rejectIfAlreadyEntered(clientSession)) {
       return;
     }
+    cancelActiveTradeOnSceneChange(game, clientSession, "stage-enter");
 
     GameHandler.EntryRoute entryRoute = RoleSelection.resolveEntryRoute(game, currentCharacter);
     String currentStage = entryRoute.stage();
