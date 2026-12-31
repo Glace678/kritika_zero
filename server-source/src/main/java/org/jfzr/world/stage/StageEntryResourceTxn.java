@@ -90,25 +90,29 @@ public final class StageEntryResourceTxn {
   }
 
   public static int fatigueCostForStage(StageInfoDao stageInfos, String stageId) {
-    String specific = stageInfos.optionalSetting("stage.fatigue_cost." + stageId);
-    if (specific != null && !specific.isBlank()) {
-      return Math.max(0, Integer.parseInt(specific.trim()));
+    Integer specific =
+        parseNonNegativeInt(stageInfos.optionalSetting("stage.fatigue_cost." + stageId));
+    if (specific != null) {
+      return specific;
     }
-    String fallback = stageInfos.optionalSetting("dungeon_entry.default_fatigue_cost");
-    if (fallback != null && !fallback.isBlank()) {
-      return Math.max(0, Integer.parseInt(fallback.trim()));
-    }
-    return 1;
+    Integer fallback =
+        parseNonNegativeInt(stageInfos.optionalSetting("dungeon_entry.default_fatigue_cost"));
+    return fallback != null ? fallback : 1;
   }
 
   public static int parsePositiveInt(String raw) {
+    Integer parsed = parseNonNegativeInt(raw);
+    return parsed != null ? parsed : 0;
+  }
+
+  private static Integer parseNonNegativeInt(String raw) {
     if (raw == null || raw.isBlank()) {
-      return 0;
+      return null;
     }
     try {
       return Math.max(0, Integer.parseInt(raw.trim()));
     } catch (NumberFormatException invalid) {
-      return 0;
+      return null;
     }
   }
 
@@ -132,6 +136,18 @@ public final class StageEntryResourceTxn {
   public static Outcome execute(
       Database db, StageInfoDao stageInfos, Request req, BeforeCommitHook beforeCommit)
       throws SQLException {
+    return execute(db, stageInfos, req, beforeCommit, null, null);
+  }
+
+  public static Outcome execute(
+      Database db,
+      StageInfoDao stageInfos,
+      Request req,
+      BeforeCommitHook beforeCommit,
+      Runnable onCommitFailure,
+      Runnable afterCommit)
+      throws SQLException {
+    Outcome outcome;
     try (Connection conn = db.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
       if (req.fatigueCost() > 0
           && (!TradeModels.tableExists(conn, "character_fatigue")
@@ -161,11 +177,42 @@ public final class StageEntryResourceTxn {
       if (beforeCommit != null) {
         beforeCommit.run(conn, entryRecorded);
       }
-      tx.commit();
+      commitWithRollbackHook(tx, onCommitFailure);
       String ticketId = mazeResult.ticketId();
-      return new Outcome(
-          false, !ticketId.isEmpty(), remainingDaily, ticketId, entryRecorded,
-          req.maxDaily() > 0, mazeResult.route());
+      outcome =
+          new Outcome(
+              false,
+              !ticketId.isEmpty(),
+              remainingDaily,
+              ticketId,
+              entryRecorded,
+              req.maxDaily() > 0,
+              mazeResult.route());
+    }
+    if (afterCommit != null) {
+      afterCommit.run();
+    }
+    return outcome;
+  }
+
+  private static void commitWithRollbackHook(WriteTxn tx, Runnable onCommitFailure)
+      throws SQLException {
+    try {
+      tx.commit();
+    } catch (SQLException | RuntimeException | Error failure) {
+      runCommitFailureHook(onCommitFailure, failure);
+      throw failure;
+    }
+  }
+
+  private static void runCommitFailureHook(Runnable onCommitFailure, Throwable failure) {
+    if (onCommitFailure == null) {
+      return;
+    }
+    try {
+      onCommitFailure.run();
+    } catch (RuntimeException | Error hookFailure) {
+      failure.addSuppressed(hookFailure);
     }
   }
 
@@ -201,11 +248,7 @@ public final class StageEntryResourceTxn {
       StageLicenseDao.ReturnPoint returnPoint,
       LocalDate day)
       throws SQLException {
-    if (returnPoint != null
-        && (returnPoint.characterId() != characterId
-            || !returnPoint.village().equals(originVillage))) {
-      throw new IllegalArgumentException("Departure point belongs to another character or village");
-    }
+    validateReturnPoint(returnPoint, characterId, originVillage);
     String stamp = day + " " + LocalTime.now(ZoneOffset.ofHours(8)).format(TIME_FMT);
     int inserted =
         returnPoint != null
@@ -339,6 +382,7 @@ public final class StageEntryResourceTxn {
   private static int insertDailyWithReturn(
       Connection conn, Request req, String stamp, String dayPrefix) throws SQLException {
     StageLicenseDao.ReturnPoint point = req.returnPoint();
+    validateReturnPoint(point, req.characterId(), req.originVillage());
     String sql =
         "INSERT INTO character_dungeon_entry("
             + "character_id,stage_id,difficulty,origin_village,origin_sector,origin_x,origin_y,origin_z,entered_at) "
@@ -359,6 +403,14 @@ public final class StageEntryResourceTxn {
       ps.setString(12, dayPrefix);
       ps.setInt(13, req.maxDaily());
       return ps.executeUpdate();
+    }
+  }
+
+  private static void validateReturnPoint(
+      StageLicenseDao.ReturnPoint point, long characterId, String originVillage) {
+    if (point != null
+        && (point.characterId() != characterId || !point.village().equals(originVillage))) {
+      throw new IllegalArgumentException("Departure point belongs to another character or village");
     }
   }
 
