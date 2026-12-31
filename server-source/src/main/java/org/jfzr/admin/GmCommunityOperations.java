@@ -46,7 +46,12 @@ final class GmCommunityOperations {
     if ("IP".equals(targetType)) {
       String ipRejection = GmEnforcementGuards.validateBanIp(targetValue, protectedBindHosts);
       if (ipRejection != null) {
-        recordDeniedKick(user, "IP:" + targetValue, ipRejection);
+        services.deniedAudit().record(
+            user,
+            "kick_denied",
+            "IP:" + targetValue,
+            Map.of(),
+            Map.of("denied", true, "reason", ipRejection));
         throw new IllegalArgumentException(ipRejection);
       }
       effectiveTarget = GmEnforcementGuards.canonicalizeIpLiteral(targetValue);
@@ -59,6 +64,12 @@ final class GmCommunityOperations {
             connection ->
                 commitKickOrDeny(connection, user, adminAuth, targetType, finalTarget));
     if (outcome.denied()) {
+      services.deniedAudit().record(
+          user,
+          "kick_denied",
+          targetType + ":" + finalTarget,
+          Map.of(),
+          Map.of("denied", true, "reason", "protected_super_admin_target"));
       throw new AdminAuth.Denied(403);
     }
     int kicked =
@@ -67,23 +78,6 @@ final class GmCommunityOperations {
                 services.sessions(), finalTarget, outcome.protectedAccounts())
             : FairPlayBanStore.kickMatching(services.sessions(), targetType, finalTarget);
     return Map.of("ok", true, "action", "kick", "kicked", kicked, "auditId", outcome.auditId());
-  }
-
-  private void recordDeniedKick(AdminAuth.Login user, String target, String reasonCode)
-      throws Exception {
-    services.sql().write(
-        true,
-        connection -> {
-          GmDataOperations.ensureSchema(connection);
-          return services.audit().append(
-              connection,
-              user,
-              "kick_denied",
-              target,
-              Map.of(),
-              Map.of("denied", true, "reason", reasonCode),
-              null);
-        });
   }
 
   private KickOutcome commitKickOrDeny(
@@ -98,14 +92,6 @@ final class GmCommunityOperations {
     if (nonSuperAdmin
         && GmEnforcementGuards.isProtectedTarget(
             connection, services.sessions(), adminAuth, targetType, targetValue)) {
-      services.audit().append(
-          connection,
-          user,
-          "kick_denied",
-          targetType + ":" + targetValue,
-          Map.of(),
-          Map.of("denied", true, "reason", "protected_super_admin_target"),
-          null);
       return new KickOutcome(-1L, true, Set.of());
     }
     Set<String> protectedAccounts =

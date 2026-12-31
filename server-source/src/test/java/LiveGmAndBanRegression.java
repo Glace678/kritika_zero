@@ -175,6 +175,7 @@ public final class LiveGmAndBanRegression {
       verifyBackupAuditFailClosedZeroDiskSideEffects(dir, sessions);
       verifyUnauthFloodDoesNotStarveAuthRbacAudit(dir, sessions);
       verifyLauncherFairPlayBanSingleActiveAndLogout(dir);
+      verifyUnifiedGmDeniedAuditThrottle(dir);
 
     } finally {
       cleanFixture(dir);
@@ -3987,6 +3988,20 @@ public final class LiveGmAndBanRegression {
 
     long kickDeniedBefore = countAuditByAction(db, "kick_denied");
     long kickBefore = countAuditByAction(db, "kick");
+    long opIpKickDeniedBefore;
+    long peerIpKickDeniedBefore;
+    try (var conn = db.open()) {
+      opIpKickDeniedBefore =
+          AdminSupport.scalar(
+              conn,
+              "SELECT COUNT(*) FROM p9_admin_audit_log "
+                  + "WHERE action='kick_denied' AND actor='operator' AND target='IP:10.0.0.5'");
+      peerIpKickDeniedBefore =
+          AdminSupport.scalar(
+              conn,
+              "SELECT COUNT(*) FROM p9_admin_audit_log "
+                  + "WHERE action='kick_denied' AND actor='peer_gm' AND target='IP:10.0.0.5'");
+    }
     try {
       String[] protectedVariants = {
         "10.0.0.5",
@@ -4032,9 +4047,35 @@ public final class LiveGmAndBanRegression {
             "游戏内踢人命令应拒绝并保持 SUPER_ADMIN 会话活跃: " + cmd);
       }
 
+      long opIpKickDeniedAdded;
+      long peerIpKickDeniedAdded;
+      try (var conn = db.open()) {
+        opIpKickDeniedAdded =
+            AdminSupport.scalar(
+                    conn,
+                    "SELECT COUNT(*) FROM p9_admin_audit_log "
+                        + "WHERE action='kick_denied' AND actor='operator' AND target='IP:10.0.0.5'")
+                - opIpKickDeniedBefore;
+        peerIpKickDeniedAdded =
+            AdminSupport.scalar(
+                    conn,
+                    "SELECT COUNT(*) FROM p9_admin_audit_log "
+                        + "WHERE action='kick_denied' AND actor='peer_gm' AND target='IP:10.0.0.5'")
+                - peerIpKickDeniedBefore;
+      }
+      long totalKickDeniedAdded = countAuditByAction(db, "kick_denied") - kickDeniedBefore;
       ok(
-          countAuditByAction(db, "kick_denied") == kickDeniedBefore + protectedVariants.length + 2,
-          "所有被拒的 IP 踢人变体均应写入 kick_denied 审计");
+          opIpKickDeniedAdded >= 1 && opIpKickDeniedAdded <= 3,
+          "同一 operator 对规范化 IP:10.0.0.5 的 5 次被拒踢人应受单键 3 条节流上限约束，实际="
+              + opIpKickDeniedAdded);
+      ok(
+          peerIpKickDeniedAdded >= 1 && peerIpKickDeniedAdded <= 2,
+          "游戏内 peer_gm 对 IP:10.0.0.5 的 2 次被拒踢人应受窗口上限约束，实际="
+              + peerIpKickDeniedAdded);
+      ok(
+          totalKickDeniedAdded == opIpKickDeniedAdded + peerIpKickDeniedAdded
+              && totalKickDeniedAdded <= 5,
+          "被拒 IP 踢人审计总量应受节流上限约束（<=5），实际=" + totalKickDeniedAdded);
       ok(
           countAuditByAction(db, "kick") == kickBefore,
           "被拒的 IP 踢人不应写入 kick 审计");
@@ -8021,6 +8062,232 @@ public final class LiveGmAndBanRegression {
       restoreProperty("jfzr.launcher.key", prevKey);
       restoreProperty("jfzr.launcher.port", prevPort);
       restoreProperty("jfzr.launcher.enabled", prevEnabled);
+    }
+  }
+
+  private static void verifyUnifiedGmDeniedAuditThrottle(Path dir) throws Exception {
+    // 1. Verify DeniedAuditThrottle suppressed counter increments on excess and flushes after window
+    Class<?> throttleClass = Class.forName("org.jfzr.admin.GmDataOperations$DeniedAuditThrottle");
+    var ctor = throttleClass.getDeclaredConstructor();
+    ctor.setAccessible(true);
+    Object throttle = ctor.newInstance();
+    var acquire = throttleClass.getDeclaredMethod("acquire", String.class, long.class);
+    acquire.setAccessible(true);
+    long t0 = 1_000_000_000L;
+    ok(((Long) acquire.invoke(throttle, "op:kick_denied:IP:10.0.0.5", t0)) == 0L, "throttle 1st allowed");
+    ok(((Long) acquire.invoke(throttle, "op:kick_denied:IP:10.0.0.5", t0 + 1L)) == 0L, "throttle 2nd allowed");
+    ok(((Long) acquire.invoke(throttle, "op:kick_denied:IP:10.0.0.5", t0 + 2L)) == 0L, "throttle 3rd allowed");
+    ok(((Long) acquire.invoke(throttle, "op:kick_denied:IP:10.0.0.5", t0 + 3L)) == -1L, "throttle 4th suppressed");
+    ok(((Long) acquire.invoke(throttle, "op:kick_denied:IP:10.0.0.5", t0 + 4L)) == -1L, "throttle 5th suppressed");
+    long flushedSuppressed =
+        (Long) acquire.invoke(throttle, "op:kick_denied:IP:10.0.0.5", t0 + 60_000_000_005L);
+    ok(flushedSuppressed == 2L, "throttle flushes suppressed=2 after window, got=" + flushedSuppressed);
+
+    // 2. End-to-end flood test for all 6 unified GM denial audit paths
+    Path dbFile = dir.resolve("unified-gm-denied-throttle.db");
+    try (Database db = new Database(dbFile.toString())) {
+      db.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(db);
+      seedFixture(db);
+      try (var conn = db.open()) {
+        AdminSupport.update(
+            conn, "INSERT OR IGNORE INTO account(id,login,cash_point) VALUES(3,'root_gm',9999)");
+        AdminSupport.update(
+            conn,
+            "INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,level,class_id,exp,gold) "
+                + "VALUES(35,3,0,'RootHero',70,1,0,10000)");
+      }
+      var secrets =
+          Map.of(
+              "admin", "Adm1n-Strong#2026!Throttle".toCharArray(),
+              "operator", "Oper-Strong#2026!Throttle".toCharArray());
+      var sessions = new SessionManager();
+      try (var plane = new AdminControlPlane(db, sessions, 0, secrets, true)) {
+        LiveGmOperator.grantGmRole(db, "root_gm", "SUPER_ADMIN", "admin");
+        LiveGmOperator.grantGmRole(db, "peer_gm", "GM_OPERATOR", "admin");
+        String base = "http://127.0.0.1:" + plane.port();
+        var opClient = HttpClient.newHttpClient();
+        var opLogin =
+            post(
+                opClient,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "operator", "password", "Oper-Strong#2026!Throttle"));
+        ok(opLogin.statusCode() == 200, "operator login 200 for unified denial throttle test");
+        String opCookie = extractCookie(opLogin);
+        String opCsrf = extractJsonString(opLogin.body(), "csrf");
+
+        // (a) Protected ban_denied flood
+        long banBefore = countAuditByAction(db, "ban_denied");
+        for (int i = 0; i < 10; i++) {
+          var res =
+              post(
+                  opClient,
+                  base + "/api/gm",
+                  opCookie,
+                  opCsrf,
+                  form(
+                      "action", "ban",
+                      "target_type", "ACCOUNT",
+                      "target_value", "root_gm",
+                      "duration", "3600",
+                      "reason", "flood_protected_ban_" + i));
+          ok(res.statusCode() == 403, "protected ban flood rejected 403 at i=" + i);
+        }
+        long banAdded = countAuditByAction(db, "ban_denied") - banBefore;
+        ok(banAdded == 3L, "protected ban_denied flood throttled to 3 rows, got=" + banAdded);
+
+        // (b1) Protected kick_denied flood
+        long kickBefore = countAuditByAction(db, "kick_denied");
+        for (int i = 0; i < 10; i++) {
+          var res =
+              post(
+                  opClient,
+                  base + "/api/gm",
+                  opCookie,
+                  opCsrf,
+                  form("action", "kick", "target_type", "ACCOUNT", "target_value", "root_gm"));
+          ok(res.statusCode() == 403, "protected kick flood rejected 403 at i=" + i);
+        }
+        long kickProtectedAdded = countAuditByAction(db, "kick_denied") - kickBefore;
+        ok(
+            kickProtectedAdded == 3L,
+            "protected kick_denied flood throttled to 3 rows, got=" + kickProtectedAdded);
+
+        // (b2) Reserved IP kick_denied flood
+        long kickIpBefore = countAuditByAction(db, "kick_denied");
+        for (int i = 0; i < 10; i++) {
+          var res =
+              post(
+                  opClient,
+                  base + "/api/gm",
+                  opCookie,
+                  opCsrf,
+                  form("action", "kick", "target_type", "IP", "target_value", "127.0.0.1"));
+          ok(res.statusCode() == 400, "reserved IP kick flood rejected 400 at i=" + i);
+        }
+        long kickIpAdded = countAuditByAction(db, "kick_denied") - kickIpBefore;
+        ok(
+            kickIpAdded == 3L,
+            "reserved IP kick_denied flood throttled to 3 rows, got=" + kickIpAdded);
+
+        // (c) Security policy rate key gm_denied flood
+        long rateDeniedBefore = countAuditByAction(db, "gm_denied");
+        for (int i = 0; i < 10; i++) {
+          var res =
+              post(
+                  opClient,
+                  base + "/api/gm",
+                  opCookie,
+                  opCsrf,
+                  form("action", "rates", "key", "enforce", "value", "0"));
+          ok(res.statusCode() == 403, "security rate key flood rejected 403 at i=" + i);
+        }
+        long rateDeniedAdded = countAuditByAction(db, "gm_denied") - rateDeniedBefore;
+        ok(
+            rateDeniedAdded == 3L,
+            "security rate key gm_denied flood throttled to 3 rows, got=" + rateDeniedAdded);
+
+        var adminClient = HttpClient.newHttpClient();
+        var adminLogin =
+            post(
+                adminClient,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!Throttle"));
+        ok(adminLogin.statusCode() == 200, "admin login 200 for unified denial throttle test");
+        String adminCookie = extractCookie(adminLogin);
+        String adminCsrf = extractJsonString(adminLogin.body(), "csrf");
+
+        // (d1) Over-quota edit_character_denied flood (SUPER_ADMIN via HTTP /api/gm)
+        String prevGoldCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta");
+        System.setProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta", "50000000");
+        try {
+          long editQuotaBefore = countAuditByAction(db, "edit_character_denied");
+          for (int i = 0; i < 10; i++) {
+            var res =
+                post(
+                    adminClient,
+                    base + "/api/gm",
+                    adminCookie,
+                    adminCsrf,
+                    form("action", "edit_character", "id", "10", "gold", "50100001"));
+            ok(res.statusCode() == 400, "over-quota edit_character flood rejected 400 at i=" + i);
+          }
+          long editQuotaAdded = countAuditByAction(db, "edit_character_denied") - editQuotaBefore;
+          ok(
+              editQuotaAdded == 3L,
+              "over-quota edit_character_denied flood throttled to 3 rows, got=" + editQuotaAdded);
+        } finally {
+          restoreProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta", prevGoldCap);
+        }
+
+        // (d2) Protected edit_character_denied flood (defense-in-depth inside GmCharacterOperations)
+        var gmOp = LiveGmOperator.activeInstance();
+        var charsField = LiveGmOperator.class.getDeclaredField("characters");
+        charsField.setAccessible(true);
+        Object gmChars = charsField.get(gmOp);
+        Class<?> loginClass = Class.forName("org.jfzr.admin.AdminAuth$Login");
+        Class<?> roleClass = Class.forName("org.jfzr.admin.AdminAuth$Role");
+        Class<?> deniedClass = Class.forName("org.jfzr.admin.AdminAuth$Denied");
+        Object gmOpRole = Enum.valueOf(roleClass.asSubclass(Enum.class), "GM_OPERATOR");
+        var loginCtor =
+            loginClass.getDeclaredConstructor(
+                String.class, roleClass, String.class, long.class, String.class);
+        loginCtor.setAccessible(true);
+        Object opActor =
+            loginCtor.newInstance("operator", gmOpRole, "", AdminSupport.now(), "127.0.0.1");
+        var editMethod =
+            gmChars.getClass().getDeclaredMethod("editCharacter", loginClass, Map.class);
+        editMethod.setAccessible(true);
+        long editProtBefore = countAuditByAction(db, "edit_character_denied");
+        for (int i = 0; i < 10; i++) {
+          boolean denied403 = false;
+          try {
+            editMethod.invoke(gmChars, opActor, Map.of("id", "35", "gold", "0"));
+          } catch (java.lang.reflect.InvocationTargetException ite) {
+            denied403 = deniedClass.isInstance(ite.getCause());
+          }
+          ok(denied403, "protected edit_character flood threw AdminAuth.Denied at i=" + i);
+        }
+        long editProtAdded = countAuditByAction(db, "edit_character_denied") - editProtBefore;
+        ok(
+            editProtAdded == 3L,
+            "protected edit_character_denied flood throttled to 3 rows, got=" + editProtAdded);
+
+        // (e) In-game /gm audit cooldown gm_audit_denied flood
+        Session gmSession = new Session(sessions.nextId(), null, Stage.GAME);
+        gmSession.account("peer_gm");
+        gmSession.characterId(20);
+        var firstAudit = LiveGmOperator.dispatchInGameGmCommand(gmSession, "/gm audit");
+        ok(Boolean.TRUE.equals(firstAudit.get("ok")), "first /gm audit succeeds");
+
+        long auditDeniedBefore = countAuditByAction(db, "gm_audit_denied");
+        for (int i = 0; i < 10; i++) {
+          var replay = LiveGmOperator.dispatchInGameGmCommand(gmSession, "/gm audit");
+          ok(
+              Boolean.FALSE.equals(replay.get("ok"))
+                  && "audit".equals(replay.get("action"))
+                  && "audit_cooldown".equals(replay.get("error"))
+                  && replay.get("retryAfterMs") instanceof Number n
+                  && n.longValue() > 0L
+                  && !replay.containsKey("auditId"),
+              "cooldown /gm audit replay returns audit_cooldown without fabricated auditId at i="
+                  + i);
+        }
+        long auditDeniedAdded = countAuditByAction(db, "gm_audit_denied") - auditDeniedBefore;
+        ok(
+            auditDeniedAdded == 3L,
+            "gm_audit_denied cooldown flood throttled to 3 rows, got=" + auditDeniedAdded);
+
+        try (var conn = db.open()) {
+          ok(
+              LiveGmOperator.verifyAuditChain(conn),
+              "audit SHA-256 chain remains valid after unified GM denial floods");
+        }
+      }
     }
   }
 
