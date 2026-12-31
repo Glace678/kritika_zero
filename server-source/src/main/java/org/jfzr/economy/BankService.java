@@ -290,12 +290,23 @@ public final class BankService {
       int toPage,
       int toSlot)
       throws Exception {
-    return putItemWithSnapshot(characterId, fromTab, fromSlot, count, toCategory, toPage, toSlot)
+    return putItemWithSnapshot(
+            characterId, fromTab, fromSlot, count, toCategory, toPage, toSlot, false)
         .result();
   }
 
-  public DepositResult putItemForSync(long characterId, int fromTab, int fromSlot, int count, int toCategory, int toPage, int toSlot) throws Exception {
-    return putItem(characterId, fromTab, fromSlot, count, toCategory, toPage, toSlot);
+  public DepositResult putItemForSync(
+      long characterId,
+      int fromTab,
+      int fromSlot,
+      int count,
+      int toCategory,
+      int toPage,
+      int toSlot)
+      throws Exception {
+    return putItemWithSnapshot(
+            characterId, fromTab, fromSlot, count, toCategory, toPage, toSlot, true)
+        .result();
   }
 
   DepositSnapshot putItemWithSnapshot(
@@ -306,6 +317,20 @@ public final class BankService {
       int toCategory,
       int toPage,
       int toSlot)
+      throws Exception {
+    return putItemWithSnapshot(
+        characterId, fromTab, fromSlot, count, toCategory, toPage, toSlot, true);
+  }
+
+  private DepositSnapshot putItemWithSnapshot(
+      long characterId,
+      int fromTab,
+      int fromSlot,
+      int count,
+      int toCategory,
+      int toPage,
+      int toSlot,
+      boolean buildBagDefinition)
       throws Exception {
     if (fromTab < 0
         || fromSlot < 0
@@ -347,7 +372,10 @@ public final class BankService {
                   existing,
                   deposit);
           FeatureDb.InvRow bagAfter = debitBag(connection, characterId, count, bagBefore);
-          byte[] bagDefinition = bagAfter != null ? BackpackSender.buildCommittedDefinition(connection, bagAfter) : null;
+          byte[] bagDefinition =
+              buildBagDefinition && bagAfter != null
+                  ? BackpackSender.buildCommittedDefinition(connection, bagAfter)
+                  : null;
           BankItemStatusPreview afterStatus = readItemStatus(connection, afterBank);
           var result = new DepositResult(bagBefore, bagAfter, existing, afterBank, bagDefinition);
           return new DepositSnapshot(result, beforeStatus, afterStatus);
@@ -363,12 +391,23 @@ public final class BankService {
       int toTab,
       int toSlot)
       throws Exception {
-    return takeItemWithSnapshot(characterId, fromCategory, fromPage, fromSlot, count, toTab, toSlot)
+    return takeItemWithSnapshot(
+            characterId, fromCategory, fromPage, fromSlot, count, toTab, toSlot, false)
         .result();
   }
 
-  public WithdrawResult takeItemForSync(long characterId, int fromCategory, int fromPage, int fromSlot, int count, int toTab, int toSlot) throws Exception {
-    return takeItem(characterId, fromCategory, fromPage, fromSlot, count, toTab, toSlot);
+  public WithdrawResult takeItemForSync(
+      long characterId,
+      int fromCategory,
+      int fromPage,
+      int fromSlot,
+      int count,
+      int toTab,
+      int toSlot)
+      throws Exception {
+    return takeItemWithSnapshot(
+            characterId, fromCategory, fromPage, fromSlot, count, toTab, toSlot, true)
+        .result();
   }
 
   WithdrawSnapshot takeItemWithSnapshot(
@@ -379,6 +418,20 @@ public final class BankService {
       int count,
       int toTab,
       int toSlot)
+      throws Exception {
+    return takeItemWithSnapshot(
+        characterId, fromCategory, fromPage, fromSlot, count, toTab, toSlot, true);
+  }
+
+  private WithdrawSnapshot takeItemWithSnapshot(
+      long characterId,
+      int fromCategory,
+      int fromPage,
+      int fromSlot,
+      int count,
+      int toTab,
+      int toSlot,
+      boolean buildBagDefinition)
       throws Exception {
     if (fromPage < 0
         || fromSlot < 0
@@ -425,7 +478,10 @@ public final class BankService {
                 1);
             bankAfter = findSlot(connection, owner, fromCategory, fromPage, fromSlot);
           }
-          byte[] bagDefinition = bagAfter != null ? BackpackSender.buildCommittedDefinition(connection, bagAfter) : null;
+          byte[] bagDefinition =
+              buildBagDefinition && bagAfter != null
+                  ? BackpackSender.buildCommittedDefinition(connection, bagAfter)
+                  : null;
           BankItemStatusPreview afterStatus = readItemStatus(connection, bankAfter);
           var result = new WithdrawResult(src, bankAfter, bagAfter, toTab, toSlot, bagDefinition);
           return new WithdrawSnapshot(result, beforeStatus, afterStatus);

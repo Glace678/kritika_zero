@@ -159,7 +159,7 @@ final class BankItemTransfers {
         return buildDepositSource(
             connection,
             bag,
-            rows.getLong(13),
+            rows.getLong(14),
             rows.getInt(9),
             rows.getString(10),
             rows.getDouble(11),
