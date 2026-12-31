@@ -868,24 +868,6 @@ final class PvpPacketHandler {
     });
   }
 
-  private static void upsertSiegeEntry(
-      P12WaveStateDao dao, int zoneIndex, int guildId, int characterId, String name, String state) {
-    dao.runAtomic(true, conn -> {
-      PvpMatchService.ensureSchema(conn);
-      String sql = "INSERT INTO pvp_guild_siege_entry(zone_index,guild_id,character_id,player_name,state,updated_at) "
-          + "VALUES(?,?,?,?,?,?) ON CONFLICT(zone_index,character_id) DO UPDATE SET state=excluded.state,updated_at=excluded.updated_at";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, zoneIndex);
-        ps.setInt(2, guildId);
-        ps.setInt(3, characterId);
-        ps.setString(4, name == null ? "" : name);
-        ps.setString(5, state);
-        ps.setLong(6, System.currentTimeMillis());
-        ps.executeUpdate();
-      }
-      return null;
-    });
-  }
   private static List<PvpScoreBoardQueries.ScoreBoardEntry> loadScoreBoardReadOnly(
       P12WaveStateDao dao, int characterId) {
     try (Connection conn = dao.database().open()) {

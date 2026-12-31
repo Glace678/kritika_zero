@@ -240,9 +240,20 @@ public final class PvpSiegeWatchEntryRegression {
       check(PvpMatchService.recordGuildSiegeResult(dao, 2, 5001L, 1200, true, "VICTORY"),
           "record guild siege result");
       verifySiegeRefreshReadOnlySecurity(db, dao, s301, s303, s305);
+      dispatchStateful(db, s303, PvpMatchService.OP_REFRESH_SIEGE,
+          new PacketWriter().u32(2).u64(5001L).u32(300).u32(2).toByteArray());
+      Packet blockedPacket = dispatchSingle(db, s301, PvpMatchService.OP_SIEGE_RESULT,
+          new PacketWriter().u32(2).toByteArray());
+      verifySiegeResultMapWire(blockedPacket.body(), 2, 5001L, 1200, true, "VICTORY");
+      check(queryInt(db, "SELECT step FROM pvp_guild_siege_result WHERE zone_index=2 AND guild_id=5001") == 1,
+          "client OP_REFRESH_SIEGE must not override siege step");
+      check(PvpMatchService.advanceGuildSiegeResult(dao, 2, 5001L, 300, 2),
+          "server-side siege settlement delta succeeds");
       Packet resultPacket = dispatchSingle(db, s301, PvpMatchService.OP_SIEGE_RESULT,
           new PacketWriter().u32(2).toByteArray());
-      verifySiegeResultMapWire(resultPacket.body(), 2, 5001L, 1200, true, "VICTORY");
+      verifySiegeResultMapWire(resultPacket.body(), 2, 5001L, 1500, true, "VICTORY");
+      check(queryInt(db, "SELECT step FROM pvp_guild_siege_result WHERE zone_index=2 AND guild_id=5001") == 2,
+          "server-side siege settlement advances step");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
       db.close();

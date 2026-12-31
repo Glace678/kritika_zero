@@ -1055,6 +1055,18 @@ public final class PvpMatchService {
     });
   }
 
+  public static boolean advanceGuildSiegeResult(
+      P12WaveStateDao dao, int zoneIndex, long guildId, int scoreDelta, int stepOverride) {
+    if (dao == null || zoneIndex < 0 || guildId <= 0L) {
+      return false;
+    }
+    return dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      return PvpMatchStore.applySiegeSettlementDelta(
+          conn, zoneIndex, guildId, scoreDelta, stepOverride, System.currentTimeMillis());
+    });
+  }
+
   public static boolean joinWatchRoom(
       P12WaveStateDao dao, int roomSerial, int characterId, String playerName) {
     if (dao == null || roomSerial <= 0 || characterId <= 0) {
