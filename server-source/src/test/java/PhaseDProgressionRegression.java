@@ -831,7 +831,7 @@ public final class PhaseDProgressionRegression {
             .equals(ovDenied.get("Result"))
         && !ovDenied.containsKey(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
         "battle-pass rejects unlocked grade before server entitlement");
-    stateDao.grantEntitlement(1, "battle_pass:phase_d", 1, 0L);
+    stateDao.grantEntitlement(1, "battle_pass:S1:phase_d", 1, 0L);
     org.jfzr.feature.BattlePassRewardService.unlockGrade(
         stateDao, 1, org.jfzr.feature.BattlePassRewardService.DEFAULT_SEASON, 2, true);
     org.jfzr.feature.BattlePassRewardService.advanceProgress(

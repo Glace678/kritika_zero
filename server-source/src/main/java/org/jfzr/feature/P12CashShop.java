@@ -123,13 +123,20 @@ final class P12CashShop {
     return new P12EntitlementTransactions.QuotaRule("period_package:" + oidProduct, 0, true);
   }
 
+  private record BattlePassSeasonWindow(String seasonId, long expiryMillis) {}
+
   static String entitlementKeyForOpcode(int opcode, long oidProduct) {
+    return entitlementKeyForOpcode(opcode, oidProduct, BattlePassRewardService.DEFAULT_SEASON);
+  }
+
+  static String entitlementKeyForOpcode(int opcode, long oidProduct, String seasonId) {
     return switch (opcode) {
       case OP_CASHSHOP_ADD_PLAYER_SLOT -> "premium_player_slot";
       case OP_CASHSHOP_EXPAND_AVATAR_QS -> "avatar_quickslot_expand";
       case OP_CASHSHOP_EXPAND_SOUL -> "soul_capacity_expand";
       case OP_CASHSHOP_BUY_CUSTOM -> "custom_package";
-      case OP_CASHSHOP_BUY_BATTLE_PASS -> "battle_pass:" + oidProduct;
+      case OP_CASHSHOP_BUY_BATTLE_PASS ->
+          BattlePassRewardService.entitlementKey(seasonId, oidProduct);
       case OP_CASHSHOP_PERIOD_PKG -> "period_package:" + oidProduct;
       default -> "entitlement_" + Integer.toHexString(opcode);
     };
@@ -879,19 +886,27 @@ final class P12CashShop {
 
   private static boolean purchaseBattlePass(
       P12WaveStateDao stateDao, int characterId, long productId, Map<String, Object> overrides) {
-    if (productId <= 0L) {
+    if (stateDao == null || productId <= 0L) {
       overrides.put("Result", 1);
       overrides.put("OidProduct", 0);
       return true;
     }
+    BattlePassSeasonWindow activeWindow = resolveActiveBattlePassWindow(stateDao);
+    if (activeWindow == null) {
+      overrides.put("Result", 1);
+      overrides.put("OidProduct", 0);
+      return true;
+    }
+    String entitlementKey =
+        entitlementKeyForOpcode(OP_CASHSHOP_BUY_BATTLE_PASS, productId, activeWindow.seasonId());
     P12EntitlementTransactions.EntitlementPurchase purchased =
         P12EntitlementTransactions.purchaseEntitlementAtomic(
             stateDao,
             characterId,
             OP_CASHSHOP_BUY_BATTLE_PASS,
             productId,
-            "battle_pass:" + productId,
-            0L,
+            entitlementKey,
+            activeWindow.expiryMillis(),
             null,
             0,
             P12EntitlementTransactions.PreferenceWrite.fixed("battle_pass_purchased", "true"),
@@ -900,7 +915,7 @@ final class P12CashShop {
               BattlePassRewardService.unlockGrade(
                   connection,
                   characterId,
-                  BattlePassRewardService.DEFAULT_SEASON,
+                  activeWindow.seasonId(),
                   BattlePassRewardService.PAID_GRADE,
                   true);
               return null;
@@ -912,6 +927,23 @@ final class P12CashShop {
     }
     overrides.put("OidProduct", (int) productId);
     return true;
+  }
+
+  private static BattlePassSeasonWindow resolveActiveBattlePassWindow(P12WaveStateDao stateDao) {
+    return stateDao.runAtomic(
+        false,
+        connection -> {
+          BattlePassRewardService.SeasonConfig active =
+              BattlePassRewardService.resolveActiveSeason(connection);
+          if (active == null) {
+            return null;
+          }
+          long expiryMillis =
+              BattlePassRewardService.resolveSeasonExpiryEpochSeconds(
+                      connection, active.seasonId())
+                  * 1000L;
+          return new BattlePassSeasonWindow(active.seasonId(), expiryMillis);
+        });
   }
 
   private static long currentBlockExpiration() {

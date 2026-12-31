@@ -93,12 +93,12 @@ final class BattlePassRoyalAndReturnService {
     if (!hasCharacterRow(conn, characterId)) {
       return new RoyalSelectOutcome(false, 0, 0, null);
     }
-    if (!hasBattlePassPurchaseEntitlement(conn, characterId, nowMillis)) {
-      return new RoyalSelectOutcome(false, 0, 0, null);
-    }
     BattlePassRewardService.SeasonConfig activeSeason =
         BattlePassRewardService.resolveActiveSeason(conn);
     if (activeSeason == null) {
+      return new RoyalSelectOutcome(false, 0, 0, null);
+    }
+    if (!hasBattlePassPurchaseEntitlement(conn, characterId, activeSeason.seasonId(), nowMillis)) {
       return new RoyalSelectOutcome(false, 0, 0, null);
     }
     String upsertSql =
@@ -133,8 +133,8 @@ final class BattlePassRoyalAndReturnService {
   }
 
   private static boolean hasBattlePassPurchaseEntitlement(
-      Connection conn, int characterId, long nowMillis) throws SQLException {
-    return BattlePassRewardService.hasActivePaidEntitlement(conn, characterId, nowMillis);
+      Connection conn, int characterId, String seasonId, long nowMillis) throws SQLException {
+    return BattlePassRewardService.hasActivePaidEntitlement(conn, characterId, seasonId, nowMillis);
   }
   private static String parseOptionalBenefitType(Packet packet) {
     byte[] raw = packet.body();
