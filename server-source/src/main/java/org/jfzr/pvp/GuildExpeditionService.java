@@ -622,12 +622,32 @@ public final class GuildExpeditionService {
     List<MemberShare> raw = loadRawContributions(conn, runId, guildId, stageHash, weekKey);
     long totalDamage = raw.stream().mapToLong(MemberShare::damageDealt).sum();
     if (raw.isEmpty() || totalDamage <= 0L) {
-      throw new BusinessRejectionException("No damage contributors to split diamonds");
+      if (loadHistoricalDamage(conn, runId) <= 0L) {
+        throw new BusinessRejectionException("No damage contributors to split diamonds");
+      }
+      markRunCleared(conn, runId, 0L, now);
+      return new DiamondSplitResult(runId, 0L, 0L, List.of());
     }
     List<MemberShare> shares = computeHamiltonSplit(raw, totalDamage, diamondPool);
     for (MemberShare share : shares) {
       awardMemberShare(conn, runId, guildId, stageHash, weekKey, share, now);
     }
+    markRunCleared(conn, runId, diamondPool, now);
+    return new DiamondSplitResult(runId, diamondPool, totalDamage, shares);
+  }
+
+  private static long loadHistoricalDamage(Connection conn, long runId) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT COALESCE(SUM(damage_dealt),0) FROM guild_expedition_contrib WHERE run_id=?")) {
+      ps.setLong(1, runId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static void markRunCleared(Connection conn, long runId, long diamondPool, long now)
+      throws SQLException {
     try (PreparedStatement up = conn.prepareStatement(
         "UPDATE guild_expedition_run SET state='CLEARED', diamond_pool=?, settled=1, completed_at=? WHERE run_id=?")) {
       up.setLong(1, diamondPool);
@@ -635,7 +655,6 @@ public final class GuildExpeditionService {
       up.setLong(3, runId);
       up.executeUpdate();
     }
-    return new DiamondSplitResult(runId, diamondPool, totalDamage, shares);
   }
 
   private static void requireGuildOfficer(Connection conn, int guildId, int actorCharacterId)

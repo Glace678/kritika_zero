@@ -828,17 +828,20 @@ public final class PhaseEPvpRaidRegression {
             + "character_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, "
             + "grade TEXT NOT NULL, joined_at INTEGER NOT NULL)");
         st.execute("INSERT INTO game_character(id, gold, dia) VALUES"
-            + "(701,0,0),(702,0,0),(711,0,0),(712,0,0),(721,0,0),(731,0,0),(732,0,0),(733,0,0),(734,0,0)");
+            + "(701,0,0),(702,0,0),(711,0,0),(712,0,0),(721,0,0),(731,0,0),(732,0,0),(733,0,0),(734,0,0),"
+            + "(741,0,0),(742,0,0),(743,0,0),(744,0,0)");
         st.execute("INSERT INTO guild_member(character_id, guild_id, grade, joined_at) VALUES"
             + "(701,10,'MEMBER',1),(702,10,'MASTER',1),"
             + "(711,11,'MASTER',1),(712,12,'MASTER',1),"
             + "(721,13,'MASTER',1),"
-            + "(731,14,'MASTER',1),(732,14,'MANAGER',1),(733,14,'MEMBER',1),(734,15,'MASTER',1)");
+            + "(731,14,'MASTER',1),(732,14,'MANAGER',1),(733,14,'MEMBER',1),(734,15,'MASTER',1),"
+            + "(741,16,'MEMBER',1),(742,16,'MASTER',1),(743,17,'MASTER',1),(744,18,'MASTER',1)");
       }
       verifyExpeditionExMemberExcludedAtSettlement(dao);
       verifyExpeditionCrossGuildWeeklyClaimLock(dao);
       verifyExpeditionSingleActiveStagePerGuild(dao);
       verifyExpeditionOfficerAuthorityOnSettlement(dao);
+      verifyExpeditionEmptyEligibleContributorsSettlesZeroAndUnlocks(dao);
     } finally {
       Files.deleteIfExists(dbPath);
     }
@@ -920,6 +923,78 @@ public final class PhaseEPvpRaidRegression {
     check(managerSplit.shares().size() == 1 && managerSplit.shares().get(0).diamonds() == 60L,
         "MANAGER settles run2");
     check(queryLong(dao, "SELECT dia FROM game_character WHERE id=733") == 140L, "733 received both pools");
+  }
+
+  private static void verifyExpeditionEmptyEligibleContributorsSettlesZeroAndUnlocks(
+      P12WaveStateDao dao) throws Exception {
+    // (a) 独杀 Boss 的贡献者退会后，会长以 0 钻闭环并解锁同关卡重开
+    long runA = GuildExpeditionService.startExpedition(dao, 16, "Guild16", 9007, 500L);
+    check(runA > 0L, "empty-eligible leaver run started");
+    check(GuildExpeditionService.recordBossDamage(dao, runA, 741, "SoloLeaver", 500L) == 0L,
+        "solo leaver kills boss");
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM guild_member WHERE character_id=741");
+    }
+    check(GuildExpeditionService.startExpedition(dao, 16, "Guild16", 9007, 500L) == 0L,
+        "unsettled run blocks restart before zero-payout settle");
+    var splitA = GuildExpeditionService.settleAndDistributeDiamonds(dao, runA, 200L, 742);
+    check(splitA.diamondPool() == 0L && splitA.totalDamage() == 0L && splitA.shares().isEmpty(),
+        "leaver zero-payout result");
+    check("CLEARED".equals(queryStr(dao, "SELECT state FROM guild_expedition_run WHERE run_id=" + runA))
+        && queryLong(dao, "SELECT diamond_pool FROM guild_expedition_run WHERE run_id=" + runA) == 0L
+        && queryLong(dao, "SELECT settled FROM guild_expedition_run WHERE run_id=" + runA) == 1L,
+        "leaver run marked CLEARED with diamond_pool=0 settled=1");
+    check(queryLong(dao, "SELECT dia FROM game_character WHERE id=741") == 0L
+        && queryLong(dao, "SELECT dia FROM game_character WHERE id=742") == 0L,
+        "leaver and master dia stay 0");
+    check(queryLong(dao, "SELECT COUNT(*) FROM guild_expedition_claim_lock WHERE run_id=" + runA) == 0L,
+        "no claim lock written on zero-payout settle");
+    expectReject(() -> GuildExpeditionService.settleAndDistributeDiamonds(dao, runA, 200L, 742),
+        "double settle rejected after leaver zero-payout");
+    long restartedA = GuildExpeditionService.startExpedition(dao, 16, "Guild16", 9007, 500L);
+    check(restartedA > runA, "stage unlocked for restart after leaver zero-payout");
+
+    // (b) 全部贡献者命中本周跨公会周锁时，官职同样可 0 钻闭环并重开，且二次结算仍被拒绝
+    long runPrev = GuildExpeditionService.startExpedition(dao, 17, "Guild17", 9008, 500L);
+    check(GuildExpeditionService.recordBossDamage(dao, runPrev, 743, "LockedSolo", 500L) == 0L,
+        "743 clears stage 9008 in guild 17");
+    var splitPrev = GuildExpeditionService.settleAndDistributeDiamonds(dao, runPrev, 100L, 743);
+    check(splitPrev.diamondPool() == 100L && splitPrev.shares().size() == 1, "743 claims in guild 17");
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE guild_member SET guild_id=18, grade='MEMBER' WHERE character_id=743");
+    }
+    long runB = GuildExpeditionService.startExpedition(dao, 18, "Guild18", 9008, 500L);
+    check(GuildExpeditionService.recordBossDamage(dao, runB, 743, "LockedSolo", 500L) == 0L,
+        "743 solo kills stage 9008 in guild 18");
+    expectReject(() -> GuildExpeditionService.settleAndDistributeDiamonds(dao, runB, 300L, 743),
+        "non-officer rejected on zero-payout settle");
+    var splitB = GuildExpeditionService.settleAndDistributeDiamonds(dao, runB, 300L, 744);
+    check(splitB.diamondPool() == 0L && splitB.totalDamage() == 0L && splitB.shares().isEmpty(),
+        "weekly-locked zero-payout result");
+    check("CLEARED".equals(queryStr(dao, "SELECT state FROM guild_expedition_run WHERE run_id=" + runB))
+        && queryLong(dao, "SELECT diamond_pool FROM guild_expedition_run WHERE run_id=" + runB) == 0L
+        && queryLong(dao, "SELECT settled FROM guild_expedition_run WHERE run_id=" + runB) == 1L,
+        "weekly-locked run marked CLEARED with diamond_pool=0 settled=1");
+    check(queryLong(dao, "SELECT dia FROM game_character WHERE id=743") == 100L
+        && queryLong(dao, "SELECT dia FROM game_character WHERE id=744") == 0L,
+        "weekly-locked contributor gets no extra dia and master stays 0");
+    expectReject(() -> GuildExpeditionService.settleAndDistributeDiamonds(dao, runB, 300L, 744),
+        "double settle rejected after weekly-locked zero-payout");
+    long restartedB = GuildExpeditionService.startExpedition(dao, 18, "Guild18", 9008, 500L);
+    check(restartedB > runB, "stage unlocked for restart after weekly-locked zero-payout");
+
+    // (c) 真实无历史伤害的异常 BOSS_DEFEATED 局仍抛出 BusinessRejectionException 且不置 settled=1
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO guild_expedition_run(guild_id,guild_name,stage_hash,boss_max_hp,"
+          + "boss_remaining_hp,state,diamond_pool,settled,started_at) "
+          + "VALUES(18,'Guild18',9009,500,0,'BOSS_DEFEATED',0,0,1)");
+    }
+    long anomalousRun = queryLong(dao,
+        "SELECT run_id FROM guild_expedition_run WHERE guild_id=18 AND stage_hash=9009");
+    expectReject(() -> GuildExpeditionService.settleAndDistributeDiamonds(dao, anomalousRun, 100L, 744),
+        "zero historical damage anomaly still rejected");
+    check(queryLong(dao, "SELECT settled FROM guild_expedition_run WHERE run_id=" + anomalousRun) == 0L,
+        "anomalous run stays unsettled");
   }
 
   private static long readExpeditionTotalPoint(P12WaveStateDao dao, int characterId) {
