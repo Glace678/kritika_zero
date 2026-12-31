@@ -38,7 +38,7 @@ final class BattlePassRoyalAndReturnService {
       int characterId,
       Session clientSession,
       Map<String, Object> overrides) {
-    if (characterId <= 0) {
+    if (clientSession == null || characterId <= 0 || characterId != clientSession.characterId()) {
       overrides.put("Result", 1);
       overrides.put("RoyalPlayerSerial", 0L);
       return;
@@ -200,15 +200,14 @@ final class BattlePassRoyalAndReturnService {
   }
 
   private static boolean hasCharacterRow(Connection conn, int characterId) throws SQLException {
-    try (PreparedStatement ps =
-            conn.prepareStatement(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='game_character'");
-        ResultSet rs = ps.executeQuery()) {
-      if (!rs.next()) {
-        return false;
-      }
+    if (!TradeModels.tableExists(conn, "game_character")) {
+      return false;
     }
-    try (PreparedStatement ps = conn.prepareStatement("SELECT 1 FROM game_character WHERE id=?")) {
+    String sql =
+        TradeModels.columnExists(conn, "game_character", "delete_at")
+            ? "SELECT 1 FROM game_character WHERE id = ? AND delete_at IS NULL"
+            : "SELECT 1 FROM game_character WHERE id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
