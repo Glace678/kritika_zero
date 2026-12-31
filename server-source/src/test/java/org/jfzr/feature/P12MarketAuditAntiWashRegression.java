@@ -388,6 +388,120 @@ public final class P12MarketAuditAntiWashRegression {
     }
   }
 
+  private static void testMedianReferenceAndAntiAvgPoisoning(Path dir) throws Exception {
+    Path dbPath = dir.resolve("median-anti-poison.db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      seedFullSchema(db);
+      exec(db, "UPDATE game_character SET gold=1000000 WHERE id IN (101, 201)");
+      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) VALUES"
+          + "(101,0,0,8101,0,'Equip_Cold_01',11,'RARE',100.0,1,0,0),"
+          + "(101,1,1,8102,0,'Equip_Cold_01',11,'RARE',100.0,1,0,0),"
+          + "(101,2,2,8103,0,'Equip_Cold_01',11,'RARE',100.0,1,0,0),"
+          + "(101,3,3,8104,0,'Equip_Cold_01',11,'RARE',100.0,1,0,0),"
+          + "(101,4,4,8105,0,'Equip_Cold_01',11,'RARE',100.0,1,0,0)");
+
+      // Case 3: 3 笔 100 金币正常成交建立基线
+      for (int i = 0; i < 3; i++) {
+        var normal = Phase9Auction.listItem(db, 101L, 0, i, 1, 100L, 10L, 1, 4000L + i);
+        Phase9Auction.buyout(db, 201L, normal.listingId(), 4010L + i);
+      }
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_market_deal_history WHERE item_id='Equip_Cold_01'") == 3L,
+          "3 笔正常成交写入 p12_market_deal_history");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='ABNORMAL_PRICE'") == 0L,
+          "正常基线成交不触发异常告警");
+
+      // 第 1 笔 1000x（100000 金币）默认仅告警模式成交：触发告警且不得写入正常样本表
+      var firstSpike = Phase9Auction.listItem(db, 101L, 0, 3, 1, 100_000L, 10L, 1, 4020L);
+      Phase9Auction.buyout(db, 201L, firstSpike.listingId(), 4021L);
+      long alertsAfterFirst = queryLong(db,
+          "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='ABNORMAL_PRICE'"
+              + " AND item_id='Equip_Cold_01' AND blocked=0");
+      check(alertsAfterFirst == 1L, "第 1 笔 1000x 成交触发 1 条 ABNORMAL_PRICE 告警");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_market_deal_history WHERE item_id='Equip_Cold_01'") == 3L,
+          "触发 ABNORMAL_PRICE 的异常成交不得写入 p12_market_deal_history");
+
+      // 第 2 笔同价 1000x 成交：基线仍为 100，稳定触发 alerts_added == 1
+      var secondSpike = Phase9Auction.listItem(db, 101L, 0, 4, 1, 100_000L, 10L, 1, 4030L);
+      Phase9Auction.buyout(db, 201L, secondSpike.listingId(), 4031L);
+      long alertsAfterSecond = queryLong(db,
+          "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='ABNORMAL_PRICE'"
+              + " AND item_id='Equip_Cold_01' AND blocked=0 AND reference_price=100");
+      check(alertsAfterSecond - alertsAfterFirst == 1L,
+          "第 2 笔 1000x 成交仍稳定触发 ABNORMAL_PRICE（alerts_added == 1，基线保持 100）");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_market_deal_history WHERE item_id='Equip_Cold_01'") == 3L,
+          "连续 2 笔异常成交均不污染正常参考样本");
+
+      // 验证奇/偶样本中位数抗历史极值污染
+      exec(db, "INSERT INTO p12_market_deal_history(channel,ref_id,item_id,unit_price,quantity,seller_id,buyer_id,settled_at) VALUES"
+          + "('AUCTION_BUYOUT',1,'Equip_Median_Odd',100,1,101,201,4100),"
+          + "('AUCTION_BUYOUT',2,'Equip_Median_Odd',100,1,101,201,4101),"
+          + "('AUCTION_BUYOUT',3,'Equip_Median_Odd',100,1,101,201,4102),"
+          + "('AUCTION_BUYOUT',4,'Equip_Median_Odd',100,1,101,201,4103),"
+          + "('AUCTION_BUYOUT',5,'Equip_Median_Odd',100000,1,101,201,4104),"
+          + "('AUCTION_BUYOUT',6,'Equip_Median_Even',100,1,101,201,4105),"
+          + "('AUCTION_BUYOUT',7,'Equip_Median_Even',120,1,101,201,4106),"
+          + "('AUCTION_BUYOUT',8,'Equip_Median_Even',140,1,101,201,4107),"
+          + "('AUCTION_BUYOUT',9,'Equip_Median_Even',100000,1,101,201,4108)");
+      try (Connection conn = db.open()) {
+        check(P12MarketAudit.queryReferenceUnitPrice(conn, "Equip_Median_Odd") == 100L,
+            "奇数样本中位数抵抗单笔 1000x 历史极值");
+        check(P12MarketAudit.queryReferenceUnitPrice(conn, "Equip_Median_Even") == 130L,
+            "偶数样本中位数取中间两数均值 (120+140)/2=130");
+      }
+    }
+  }
+
+  private static void testPureBidHardBlock(Path dir) throws Exception {
+    Path dbPath = dir.resolve("pure-bid-hard-block.db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      seedFullSchema(db);
+      exec(db, "UPDATE game_character SET gold=500000 WHERE id IN (101, 201)");
+      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) VALUES"
+          + "(101,0,0,8201,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0),"
+          + "(101,1,1,8202,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
+
+      // 建立 1000 金币正常基线
+      var refListing = Phase9Auction.listItem(db, 101L, 0, 0, 1, 1000L, 100L, 1, 4500L);
+      Phase9Auction.buyout(db, 201L, refListing.listingId(), 4501L);
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_market_deal_history WHERE item_id='Equip_Blade_01'") == 1L,
+          "基准一口价成交写入 1 条正常历史样本");
+
+      // PROBE D: 纯竞价单（buyoutPrice=0），正常出价放行且不写入成交历史
+      var pureBidListing = Phase9Auction.listItem(db, 101L, 0, 1, 1, 0L, 100L, 1, 4502L);
+      var normalBid = Phase9Auction.placeBid(db, 201L, pureBidListing.listingId(), 1500L, 4503L);
+      check(normalBid.currentBid() == 1500L && normalBid.currentBidderId() == 201L,
+          "纯竞价正常出价放行");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_market_deal_history WHERE item_id='Equip_Blade_01'") == 1L,
+          "出价阶段不得将未成交竞价写入 p12_market_deal_history");
+
+      // 开启 hardBlockPriceRatio=10.0，100x 出价（100000 金币）在 placeBid 阶段即被硬拦截
+      long bobGoldBefore = wallet(db, 201L)[0];
+      System.setProperty(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP, "10.0");
+      try {
+        expectThrows(
+            P12MarketAudit.AbnormalPriceBlockedException.class,
+            () -> Phase9Auction.placeBid(db, 201L, pureBidListing.listingId(), 100_000L, 4504L),
+            "PROBE D: 纯竞价 100x 异常高价在 placeBid 阶段触发硬拦截");
+      } finally {
+        System.clearProperty(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP);
+      }
+      check(wallet(db, 201L)[0] == bobGoldBefore,
+          "纯竞价硬拦截后买家金币余额保持不变");
+      var afterBlock = Phase9Auction.getListing(db, pureBidListing.listingId());
+      check(afterBlock.currentBid() == 1500L && afterBlock.currentBidderId() == 201L,
+          "纯竞价硬拦截后挂单当前最高价维持原出价");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_market_deal_history WHERE item_id='Equip_Blade_01'") == 1L,
+          "纯竞价硬拦截后成交历史表保持 1 条");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='ABNORMAL_PRICE'"
+          + " AND channel='AUCTION_BID' AND ref_id=? AND item_id='Equip_Blade_01'"
+          + " AND unit_price=100000 AND reference_price=1000 AND blocked=1",
+          pureBidListing.listingId()) == 1L,
+          "纯竞价硬拦截持久化 blocked=1 审计事件");
+    }
+  }
+
   private static void testConservationPatrolDetectsViolations(Path dir) throws Exception {
     Path dbPath = dir.resolve("conservation-patrol.db");
     try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
@@ -598,6 +712,8 @@ public final class P12MarketAuditAntiWashRegression {
     testFailClosedAndTtlCache(dir);
     testSameAccountAntiWashAllChannels(dir);
     testAbnormalDealPriceAudit(dir);
+    testMedianReferenceAndAntiAvgPoisoning(dir);
+    testPureBidHardBlock(dir);
     testConservationPatrolDetectsViolations(dir);
     testOnlineMarketBuyoutRollbackAuditAndCacheInvalidation(dir);
     System.out.println("PASS P12MarketAuditAntiWashRegression assertions=" + assertions);

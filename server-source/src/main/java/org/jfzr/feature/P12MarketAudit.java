@@ -11,6 +11,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -305,13 +306,28 @@ public final class P12MarketAudit {
       Connection conn, String channel, long refId, long sellerId, long buyerId,
       String itemId, long grossPrice, int quantity, long settledAt, boolean allowHardBlock)
       throws SQLException {
+    auditAuctionDealPrice(
+        conn, channel, refId, sellerId, buyerId, itemId, grossPrice, quantity,
+        settledAt, allowHardBlock, true);
+  }
+
+  public static void auditAuctionDealPrice(
+      Connection conn, String channel, long refId, long sellerId, long buyerId,
+      String itemId, long grossPrice, int quantity, long settledAt,
+      boolean allowHardBlock, boolean recordHistory)
+      throws SQLException {
     if (conn == null || itemId == null || itemId.isBlank() || grossPrice <= 0L) {
       return;
     }
-    ensureAuditSchema(conn);
+    if (recordHistory) {
+      ensureAuditSchema(conn);
+    } else if (!TradeModels.tableExists(conn, "p12_market_deal_history")) {
+      return;
+    }
     int safeQty = Math.max(1, quantity);
     long unitPrice = Math.max(1L, grossPrice / safeQty);
     long referencePrice = queryReferenceUnitPrice(conn, itemId);
+    boolean abnormal = false;
     if (referencePrice > 0L) {
       double ratio = Math.max(
           (double) unitPrice / (double) referencePrice,
@@ -332,6 +348,7 @@ public final class P12MarketAudit {
             channel, refId, sellerId, buyerId, itemId, unitPrice, referencePrice, ratio);
       }
       if (warnThreshold > 0.0 && ratio >= warnThreshold) {
+        abnormal = true;
         LOG.warn(
             "[market-audit] event=ABNORMAL_PRICE channel={} refId={} item={} unit={} ref={} ratio={}",
             channel, refId, itemId, unitPrice, referencePrice, ratio);
@@ -341,23 +358,38 @@ public final class P12MarketAudit {
             settledAt);
       }
     }
-    recordDealHistoryInTx(conn, channel, refId, itemId, unitPrice, safeQty, sellerId, buyerId, settledAt);
+    if (recordHistory && !abnormal) {
+      recordDealHistoryInTx(
+          conn, channel, refId, itemId, unitPrice, safeQty, sellerId, buyerId, settledAt);
+    }
   }
 
-  private static long queryReferenceUnitPrice(Connection conn, String itemId) throws SQLException {
+  static long queryReferenceUnitPrice(Connection conn, String itemId) throws SQLException {
     String sql =
-        "SELECT AVG(unit_price) FROM ("
-            + "SELECT unit_price FROM p12_market_deal_history WHERE item_id = ?"
-            + " ORDER BY deal_id DESC LIMIT " + PRICE_HISTORY_WINDOW + ")";
+        "SELECT unit_price FROM p12_market_deal_history WHERE item_id = ?"
+            + " ORDER BY deal_id DESC LIMIT " + PRICE_HISTORY_WINDOW;
+    long[] samples = new long[PRICE_HISTORY_WINDOW];
+    int count = 0;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, itemId);
       try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next() || rs.getObject(1) == null) {
-          return 0L;
+        while (rs.next() && count < PRICE_HISTORY_WINDOW) {
+          samples[count++] = rs.getLong(1);
         }
-        return Math.max(0L, Math.round(rs.getDouble(1)));
       }
     }
+    if (count == 0) {
+      return 0L;
+    }
+    Arrays.sort(samples, 0, count);
+    int mid = count / 2;
+    if ((count & 1) == 1) {
+      return Math.max(0L, samples[mid]);
+    }
+    long low = samples[mid - 1];
+    long high = samples[mid];
+    long diff = high - low;
+    return Math.max(0L, low + (diff / 2L) + (diff % 2L));
   }
 
   private static void recordDealHistoryInTx(
