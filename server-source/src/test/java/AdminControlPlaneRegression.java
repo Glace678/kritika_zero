@@ -1,3 +1,4 @@
+import com.sun.net.httpserver.HttpServer;
 import java.io.*;
 import java.lang.reflect.*;
 import java.net.*;
@@ -9,6 +10,7 @@ import java.util.concurrent.*;
 import java.util.regex.*;
 import org.jfzr.admin.*;
 import org.jfzr.admin.AdminConsoleLab;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.session.*;
 
@@ -248,6 +250,18 @@ public final class AdminControlPlaneRegression {
       verifyEntryCidrRejectionChild();
       return;
     }
+    if (args.length > 0 && args[0].equals("--http-race-child")) {
+      verifyHttpServerInitRaceChild();
+      return;
+    }
+    if (args.length > 0 && args[0].equals("--http-override-child")) {
+      verifyHttpServerOverrideChild();
+      return;
+    }
+    if (args.length > 0 && args[0].equals("--http-warn-child")) {
+      verifyHttpServerFallbackWarnChild();
+      return;
+    }
     var dir = Files.createTempDirectory("p9-console-");
     try (var db = new Database(dir.resolve("fixture.db").toString())) {
       try (var connection = db.open();
@@ -307,6 +321,10 @@ public final class AdminControlPlaneRegression {
           verifyEntryCidrRejectionChildProcess();
           verifyStaticQuotaIsolationAndCache(db, sessions);
           verifyLoginAuditFailureDoesNotLeakCookieOrSession(sessions);
+
+          verifyHttpServerInitRaceChildProcess();
+          verifyHttpServerOverrideChildProcess();
+          verifyHttpServerFallbackWarnChildProcess();
         }
         try (var currentConnection = db.open()) {
           check(
@@ -1286,6 +1304,115 @@ public final class AdminControlPlaneRegression {
               + active.size());
     } finally {
       base = savedBase;
+
+  private static String runChildProcess(String flag, List<String> extraJvmArgs) throws Exception {
+    String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+    Path logDir = Files.createTempDirectory("p9-child-logs-");
+    List<String> cmd = new ArrayList<>();
+    cmd.add(javaBin);
+    cmd.add("-Xmx256m");
+    cmd.add("-Djfzr.log.dir=" + logDir);
+    cmd.addAll(extraJvmArgs);
+    cmd.add("-cp");
+    cmd.add(System.getProperty("java.class.path"));
+    cmd.add("AdminControlPlaneRegression");
+    cmd.add(flag);
+    var pb = new ProcessBuilder(cmd);
+    pb.environment().put("P9_ADMIN_PASSWORD", TEST_PASSWORD);
+    pb.redirectErrorStream(true);
+    Process child = pb.start();
+    String output = new String(child.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+    int code = child.waitFor();
+    check(code == 0, flag + " failed (" + code + "): " + output);
+    return output;
+  }
+
+  private static void verifyHttpServerInitRaceChildProcess() throws Exception {
+    String output = runChildProcess("--http-race-child", List.of());
+    check(
+        !output.contains("[admin-http] ServerConfig 未预设"),
+        "ServerConfig 预设后启动管理面不应输出兜底告警: " + output);
+  }
+
+  private static void verifyHttpServerInitRaceChild() throws Exception {
+    ServerConfig.load();
+    check(ServerConfig.isHttpServerDefaultsApplied(), "ServerConfig.load() 应标记已预设 HttpServer 默认值");
+    check("5".equals(System.getProperty("sun.net.httpserver.maxReqTime")), "maxReqTime 默认为 5");
+    check("600".equals(System.getProperty("sun.net.httpserver.maxRspTime")), "maxRspTime 默认为 600");
+    check("128".equals(System.getProperty("jdk.httpserver.maxConnections")), "maxConnections 默认为 128");
+
+    HttpServer launcherSim = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 8);
+    launcherSim.start();
+    var dir = Files.createTempDirectory("p9-http-race-");
+    var secrets = new HashMap<String, char[]>();
+    secrets.put("admin", TEST_PASSWORD.toCharArray());
+    try (var db = new Database(dir.resolve("fixture.db").toString());
+        var api = new AdminControlPlane(db, new SessionManager(), 0, secrets)) {
+      long t0 = System.nanoTime();
+      boolean closedByServer = false;
+      try (var sock = new Socket("127.0.0.1", api.port())) {
+        sock.setSoTimeout(7000);
+        sock.getOutputStream()
+            .write("GET / HTTP/1.1\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        sock.getOutputStream().flush();
+        try {
+          int read = sock.getInputStream().read();
+          closedByServer = (read == -1);
+        } catch (SocketException resetByPeer) {
+          closedByServer = true;
+        }
+      }
+      long heldMs = (System.nanoTime() - t0) / 1_000_000L;
+      check(closedByServer, "不完整请求头应在超时后被服务端主动断开 (heldMs=" + heldMs + ")");
+      check(heldMs >= 4000L && heldMs < 6500L, "超时断开耗时应在约 5-6s 内，实测 heldMs=" + heldMs);
+    } finally {
+      launcherSim.stop(0);
+    }
+  }
+
+  private static void verifyHttpServerOverrideChildProcess() throws Exception {
+    runChildProcess(
+        "--http-override-child",
+        List.of(
+            "-Dsun.net.httpserver.maxReqTime=15",
+            "-Dsun.net.httpserver.maxRspTime=300",
+            "-Djdk.httpserver.maxConnections=256"));
+  }
+
+  private static void verifyHttpServerOverrideChild() {
+    ServerConfig.load();
+    check("15".equals(System.getProperty("sun.net.httpserver.maxReqTime")), "显式 maxReqTime=15 应保留");
+    check("300".equals(System.getProperty("sun.net.httpserver.maxRspTime")), "显式 maxRspTime=300 应保留");
+    check("256".equals(System.getProperty("jdk.httpserver.maxConnections")), "显式 maxConnections=256 应保留");
+
+    System.setProperty("sun.net.httpserver.maxReqTime", "   ");
+    ServerConfig.ensureHttpServerDefaults();
+    check("5".equals(System.getProperty("sun.net.httpserver.maxReqTime")), "空白属性应补齐默认值 5");
+    check("300".equals(System.getProperty("sun.net.httpserver.maxRspTime")), "其余显式属性保持不变");
+    check("256".equals(System.getProperty("jdk.httpserver.maxConnections")), "显式连接上限保持不变");
+  }
+
+  private static void verifyHttpServerFallbackWarnChildProcess() throws Exception {
+    String output = runChildProcess("--http-warn-child", List.of());
+    check(
+        output.contains("WARN")
+            && output.contains("[admin-http] ServerConfig 未预设")
+            && output.contains("sun.net.httpserver.maxReqTime")
+            && output.contains("sun.net.httpserver.maxRspTime")
+            && output.contains("jdk.httpserver.maxConnections"),
+        "绕过 ServerConfig 直接构造管理面应输出结构化 WARN 告警，实际输出: " + output);
+  }
+
+  private static void verifyHttpServerFallbackWarnChild() throws Exception {
+    var dir = Files.createTempDirectory("p9-http-warn-");
+    var secrets = new HashMap<String, char[]>();
+    secrets.put("admin", TEST_PASSWORD.toCharArray());
+    try (var db = new Database(dir.resolve("fixture.db").toString());
+        var api = new AdminControlPlane(db, new SessionManager(), 0, secrets)) {
+      check(api.port() > 0, "直连构造管理面仍可正常启动");
+      check("5".equals(System.getProperty("sun.net.httpserver.maxReqTime")), "兜底补齐 maxReqTime=5");
+      check("600".equals(System.getProperty("sun.net.httpserver.maxRspTime")), "兜底补齐 maxRspTime=600");
+      check("128".equals(System.getProperty("jdk.httpserver.maxConnections")), "兜底补齐 maxConnections=128");
     }
   }
 }
