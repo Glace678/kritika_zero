@@ -21,6 +21,8 @@ public final class L043BossLeashAntiCheeseTest {
     verifyEnrageTargetDeathDisengagesAndReturnsHome();
     verifyTelegraphTargetLossDisengagesAndReturnsHome();
     verifyCooldownDamagePreservedBeforeHomeReset();
+    verifyHighDpsBoundaryKitingSurvivesAndClearsThreat();
+    verifyReturnHomeImmunityAndCooldownLethalClamp();
     System.out.println("{\"status\":\"PASS\",\"suite\":\"L043BossLeashAntiCheeseTest\",\"assertions\":"
         + assertions + "}");
   }
@@ -178,5 +180,78 @@ public final class L043BossLeashAntiCheeseTest {
         "applyDamage still deducts HP during LEASH_DISENGAGE_COOLDOWN_MS");
     check(boss.state() == MonsterAiBrain.State.IDLE && boss.isReturningHome(),
         "boss remains IDLE and returningHome during leash cooldown hits");
+  }
+
+  private static void verifyHighDpsBoundaryKitingSurvivesAndClearsThreat() {
+    MonsterAiBrain boss = new MonsterAiBrain(4306, MonsterAiBrain.Tier.BOSS, 0.0, 0.0, 1000.0, 0L);
+    int attackerSerial = 9001;
+    long now = 0L;
+    int fullHealResets = 0;
+
+    // 界外（x=1800）持续拉脱 1000 HP 领主 60 秒：追击期保持拉怪，归位期以 200 DPS（20/100ms）持续输出。
+    for (int step = 1; step <= 600; step++) {
+      now += 100L;
+      if (boss.isReturningHome()) {
+        boss.applyDamage(attackerSerial, 20.0, now);
+      } else if (step % 5 == 1) {
+        boss.applyDamage(attackerSerial, 20.0, now);
+      }
+      boolean wasReturning = boss.isReturningHome();
+      boss.tick(now, 1800.0, 0.0, true);
+      check(!boss.isDead(), "200 DPS 界外归位集火不能击杀领主 (step=" + step + ")");
+      if (wasReturning && !boss.isReturningHome()) {
+        check(Math.abs(boss.hp() - boss.maxHp()) < 1e-6,
+            "200 DPS 压力下归位完成应恢复满血 (hp=" + boss.hp() + ")");
+        check(boss.threatOf(attackerSerial) == 0.0 && boss.threatTableSize() == 0,
+            "归位完成后仇恨表应彻底清零 (threat=" + boss.threatOf(attackerSerial) + ")");
+        check(boss.currentTargetSerial() == 0,
+            "归位完成后 currentTargetSerial 应归零 (target=" + boss.currentTargetSerial() + ")");
+        fullHealResets++;
+      }
+    }
+    check(fullHealResets >= 2, "60 秒界外 200 DPS 压测应至少完成 2 次归位满血复位 (count=" + fullHealResets + ")");
+    check(!boss.isDead(), "60 秒界外 200 DPS 持续输出结束后领主仍存活");
+  }
+
+  private static void verifyReturnHomeImmunityAndCooldownLethalClamp() {
+    MonsterAiBrain boss = new MonsterAiBrain(4307, MonsterAiBrain.Tier.BOSS, 0.0, 0.0, 1000.0, 0L);
+    int attackerSerial = 9002;
+    long t = 0L;
+    boss.applyDamage(attackerSerial, 20.0, t += 100L);
+    boss.tick(t += 250L, 1800.0, 0.0, true);
+    for (int i = 0; i < 80 && boss.state() != MonsterAiBrain.State.IDLE; i++) {
+      boss.tick(t += 100L, 1800.0, 0.0, true);
+    }
+    check(boss.state() == MonsterAiBrain.State.IDLE && boss.isReturningHome(),
+        "领主到达牵引上限后应进入 IDLE 且 returningHome=true");
+
+    // 脱战冷却窗口内遭受超过当前血量的致命伤害：钳制至 1.0 HP 不致死且不写入仇恨。
+    boss.applyDamage(attackerSerial, 5000.0, t += 200L);
+    check(!boss.isDead() && Math.abs(boss.hp() - 1.0) < 1e-6,
+        "冷却期内归位受致命伤害应钳制在 1.0 HP 且不致死 (hp=" + boss.hp() + ")");
+    check(boss.threatOf(attackerSerial) == 0.0,
+        "冷却期内归位受击不应写入仇恨 (threat=" + boss.threatOf(attackerSerial) + ")");
+
+    // 超过 1500ms 脱战冷却后，归位期间完全免伤且拒收仇恨。
+    for (int i = 0; i < 16; i++) {
+      boss.tick(t += 100L, 1800.0, 0.0, true);
+    }
+    check(boss.isReturningHome(), "超过 1500ms 脱战冷却后领主仍在归位途中");
+    double hpAfterCooldown = boss.hp();
+    boss.applyDamage(attackerSerial, 300.0, t += 100L);
+    check(Math.abs(boss.hp() - hpAfterCooldown) < 1e-6,
+        "冷却期过后归位期间应免疫伤害不扣血 (hp=" + boss.hp() + ")");
+    check(boss.threatOf(attackerSerial) == 0.0,
+        "冷却期过后归位期间应拒收仇恨 (threat=" + boss.threatOf(attackerSerial) + ")");
+
+    // 即使外部显式写入仇恨，归位完成复位时也必须通过 clearThreat() 清空。
+    boss.addThreat(attackerSerial, 150.0);
+    for (int i = 0; i < 100 && boss.isReturningHome(); i++) {
+      boss.tick(t += 100L, 1800.0, 0.0, true);
+    }
+    check(!boss.isReturningHome() && Math.abs(boss.hp() - boss.maxHp()) < 1e-6,
+        "领主归位完成后应恢复满血");
+    check(boss.threatOf(attackerSerial) == 0.0 && boss.currentTargetSerial() == 0,
+        "completeReturnHomeReset 必须清空仇恨表与当前目标");
   }
 }
