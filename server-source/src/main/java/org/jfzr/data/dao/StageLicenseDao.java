@@ -40,7 +40,7 @@ public final class StageLicenseDao {
       if (!hasMissingCandidates(candidates, known)) {
         return list(connection, characterId);
       }
-      return grantMissingLicenses(connection, characterId, candidates);
+      return grantMissingLicenses(connection, characterId);
     } catch (Exception failure) {
       throw new IllegalStateException("Refresh stage licenses failed", failure);
     }
@@ -62,12 +62,17 @@ public final class StageLicenseDao {
     return false;
   }
 
-  private static List<License> grantMissingLicenses(
-      Connection connection, long characterId, List<StageLicenseGrants.Grant> candidates)
+  private static List<License> grantMissingLicenses(Connection connection, long characterId)
       throws Exception {
     try (var tx = WriteTxn.withFiveSecondWait(connection)) {
+      LicenseCharacter currentCharacter = readLicenseCharacter(connection, characterId);
+      if (currentCharacter == null) {
+        return List.of();
+      }
+      var currentCandidates = StageLicenseGrants.forCharacter(
+          connection, characterId, currentCharacter.classCode(), currentCharacter.level());
       var currentKnown = StageLicenseGrants.existing(connection, characterId);
-      for (var candidate : candidates) {
+      for (var candidate : currentCandidates) {
         if (currentKnown.add(candidate.key())) {
           grant(connection, characterId, candidate.stage(), candidate.difficulty(), candidate.source());
         }
