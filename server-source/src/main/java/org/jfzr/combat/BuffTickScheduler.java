@@ -35,7 +35,7 @@ public final class BuffTickScheduler implements AutoCloseable {
   private static final long DEFAULT_TICK_MS = 200L;
   private static final int MAX_FLOORS = 4096;
   private static final int MAX_FLOORS_PER_OWNER = 64;
-  private static final long MAX_FLOOR_DURATION_MS = 600_000L;
+  public static final long MAX_FLOOR_DURATION_MS = 600_000L;
   private static final long WALL_CLOCK_THRESHOLD_MS = 1_000_000_000_000L;
 
   public record BuffSpec(
@@ -359,8 +359,12 @@ public final class BuffTickScheduler implements AutoCloseable {
   }
 
   public synchronized void addFloor(FloorEffect floor) {
-    if (floor == null || !hasFiniteCoords(floor)) {
-      return;
+    tryAddFloor(floor);
+  }
+
+  public synchronized boolean tryAddFloor(FloorEffect floor) {
+    if (floor == null || !hasFiniteCoords(floor) || floor.endTimeMs() <= 0L) {
+      return false;
     }
     FloorKey key = new FloorKey(floor.ownerSerial(), floor.floorSerial());
     if (floor.endTimeMs() <= 0L) {
@@ -372,18 +376,18 @@ public final class BuffTickScheduler implements AutoCloseable {
         || floor.endTimeMs() > saturatingAdd(nowMs, MAX_FLOOR_DURATION_MS)) {
       log.warn("[buff] Floor {} for owner {} rejected due to excessive endTimeMs {} (now={})",
           floor.floorId(), floor.ownerSerial(), floor.endTimeMs(), nowMs);
-      return;
+      return false;
     }
     if (!floors.containsKey(key)) {
       pruneExpiredFloors(nowMs);
       if (countOwnerFloors(floor.ownerSerial()) >= MAX_FLOORS_PER_OWNER) {
         log.warn("[buff] Owner {} floor quota {} reached; dropping floor {}",
             floor.ownerSerial(), MAX_FLOORS_PER_OWNER, floor.floorId());
-        return;
+        return false;
       }
       if (floors.size() >= MAX_FLOORS && !evictFloorForFairness(floor.ownerSerial())) {
         log.warn("[buff] Floor capacity {} reached; dropping floor {}", MAX_FLOORS, floor.floorId());
-        return;
+        return false;
       }
     }
     floors.put(key, floor);

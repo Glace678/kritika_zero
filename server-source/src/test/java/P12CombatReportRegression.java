@@ -1462,6 +1462,7 @@ public final class P12CombatReportRegression {
     verifyProjectileHitDropAudit();
     verifyVerifiedHitDropAuditAndFairPlayEnforcement();
     verifyBuffFloorLifecycleCleanup();
+    verifyBuffUplinkOwnershipAndFloorOverflowGuards();
     verifyHitRateLimitEvictionAndRangeFailClosed();
     verifyProjectileHitEntityWhitelistPreFilter();
     verifyDeathRebirthOwnershipAndRadiusHardening();
@@ -2333,6 +2334,173 @@ public final class P12CombatReportRegression {
     } finally {
       P12CombatReports.clearState(playerB);
       P12CombatReports.bindDefaultBuffScheduler(null);
+  private static void verifyBuffUplinkOwnershipAndFloorOverflowGuards() {
+    Session attacker = new Session("p12-buff-attacker", null, Stage.GAME);
+    attacker.playerSerial(1001);
+    Session victim = new Session("p12-buff-victim", null, Stage.GAME);
+    victim.playerSerial(2001);
+    Session unbound = new Session("p12-buff-unbound", null, Stage.GAME);
+    List<Packet> emitted = new ArrayList<>();
+    try (BuffTickScheduler buffs = new BuffTickScheduler(50L, emitted::add, null)) {
+      long nowMs = System.currentTimeMillis();
+      BuffTickScheduler.BuffSpec normalBuff =
+          new BuffTickScheduler.BuffSpec(
+              "V_Shield", "DEF", 1, 2, 60_000L, 0L, 0.0, 0.0, Map.of(), true, false);
+      BuffTickScheduler.BuffSpec globalBuff =
+          new BuffTickScheduler.BuffSpec(
+              "V_Aura", "GLOBAL", 1, 1, 60_000L, 0L, 0.0, 0.0, Map.of(), true, true);
+      BuffTickScheduler.BuffSnapshot victimShield = buffs.applyBuff(2001, 2001, normalBuff, nowMs);
+      buffs.applyBuff(2001, 2001, globalBuff, nowMs);
+      check(
+          buffs.tryAddFloor(
+              new BuffTickScheduler.FloorEffect(
+                  2001, 10, "V_Floor", 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, nowMs + 60_000L, true)),
+          "victim baseline floor added");
+      int baselineEmitted = emitted.size();
+
+      // 1. Null / unbound sessions (playerSerial <= 0) must be rejected with zero mutation
+      byte[] detachVictimAll = new PacketWriter().u32(2001).u8(1).toByteArray();
+      byte[] addVictimInfFloor =
+          addFloorNativeBody(
+              2001, 10, "HACK", 0, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, Float.POSITIVE_INFINITY);
+      P12CombatReports.handle(null, new Packet(P12CombatReports.OP_DETACH_ALL, detachVictimAll), buffs, null);
+      P12CombatReports.handle(unbound, new Packet(P12CombatReports.OP_DETACH_ALL, detachVictimAll), buffs, null);
+      P12CombatReports.handle(null, new Packet(P12CombatReports.OP_ADD_FLOOR, addVictimInfFloor), buffs, null);
+      P12CombatReports.handle(unbound, new Packet(P12CombatReports.OP_ADD_FLOOR, addVictimInfFloor), buffs, null);
+      check(buffs.activeBuffs(2001, nowMs).size() == 2, "null/unbound sessions cannot detach victim buffs");
+      check(buffs.activeFloors(nowMs).size() == 1, "null/unbound sessions cannot mutate floors");
+      check(emitted.size() == baselineEmitted, "null/unbound rejection emits zero 0x7E42 broadcasts");
+      check(P12CombatReports.stateOf(unbound).buffDetachCount == 0
+          && P12CombatReports.stateOf(unbound).floorOpCount == 0,
+          "null/unbound rejection does not increment counters");
+
+      // 2. Cross-actor IDOR across all 7 buff/floor opcodes (attacker 1001 targeting victim 2001)
+      P12CombatReports.handle(attacker, new Packet(P12CombatReports.OP_DETACH_ALL, detachVictimAll), buffs, null);
+      P12CombatReports.handle(
+          attacker,
+          new Packet(
+              P12CombatReports.OP_DETACH_BY_ID,
+              new PacketWriter().u32(2001).bytes(RoleListBuilder.wstr("V_Shield")).u16(1).toByteArray()),
+          buffs,
+          null);
+      P12CombatReports.handle(
+          attacker,
+          new Packet(
+              P12CombatReports.OP_DETACH,
+              new PacketWriter().u32(2001).u32(victimShield.buffSerial()).toByteArray()),
+          buffs,
+          null);
+      P12CombatReports.handle(
+          attacker,
+          new Packet(
+              P12CombatReports.OP_DETACH_BY_CAT,
+              new PacketWriter().u32(2001).bytes(RoleListBuilder.wstr("DEF")).toByteArray()),
+          buffs,
+          null);
+      P12CombatReports.handle(attacker, new Packet(P12CombatReports.OP_ADD_FLOOR, addVictimInfFloor), buffs, null);
+      P12CombatReports.handle(
+          attacker,
+          new Packet(
+              P12CombatReports.OP_CHANGE_FLOOR,
+              changeFloorNativeBody(2001, 10, 99.0F, 99.0F, 99.0F, 1.0F, 0.0F, 0.0F)),
+          buffs,
+          null);
+      P12CombatReports.handle(
+          attacker,
+          new Packet(P12CombatReports.OP_REMOVE_FLOOR, removeFloorNativeBody(2001, 10)),
+          buffs,
+          null);
+      check(buffs.activeBuffs(2001, nowMs).size() == 2, "cross-actor buff detach opcodes rejected");
+      List<BuffTickScheduler.FloorEffect> victimFloors = buffs.activeFloors(nowMs);
+      check(
+          victimFloors.size() == 1
+              && victimFloors.get(0).ownerSerial() == 2001
+              && victimFloors.get(0).posX() == 0.0F,
+          "cross-actor floor add/change/remove opcodes rejected without modifying victim floor");
+      check(emitted.size() == baselineEmitted, "cross-actor IDOR emits zero 0x7E42 broadcasts");
+      check(P12CombatReports.stateOf(attacker).buffDetachCount == 0
+          && P12CombatReports.stateOf(attacker).floorOpCount == 0,
+          "cross-actor IDOR does not increment attacker counters");
+
+      // 3. Self OP_DETACH_ALL with includeGlobal=1 detaches only non-global buff
+      P12CombatReports.handle(victim, new Packet(P12CombatReports.OP_DETACH_ALL, detachVictimAll), buffs, null);
+      List<BuffTickScheduler.BuffSnapshot> victimRemaining = buffs.activeBuffs(2001, nowMs);
+      check(
+          victimRemaining.size() == 1 && "V_Aura".equals(victimRemaining.get(0).buffId()),
+          "self OP_DETACH_ALL(includeGlobal=1) preserves global buff");
+      check(P12CombatReports.stateOf(victim).buffDetachCount == 1, "self OP_DETACH_ALL counted non-global detach");
+
+      // 4. Rotating 4096 spoofed owners cannot fill global floor pool; victim still writes normally
+      for (int i = 0; i < 4096; i++) {
+        byte[] spoofFloor =
+            addFloorNativeBody(
+                3000 + i, 1, "SPOOF_" + i, 0, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 30.0F);
+        P12CombatReports.handle(attacker, new Packet(P12CombatReports.OP_ADD_FLOOR, spoofFloor), buffs, null);
+      }
+      check(buffs.activeFloors(nowMs).size() == 1, "4096 spoofed-owner floors add zero entries to pool");
+      check(P12CombatReports.stateOf(attacker).floorOpCount == 0, "spoofed-owner floors do not increment floorOpCount");
+
+      byte[] victimLegitFloor =
+          addFloorNativeBody(2001, 11, "V_Floor_2", 0, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 30.0F);
+      P12CombatReports.handle(victim, new Packet(P12CombatReports.OP_ADD_FLOOR, victimLegitFloor), buffs, null);
+      check(buffs.activeFloors(nowMs).size() == 2, "victim legitimate floor succeeds after spoof storm");
+      check(P12CombatReports.stateOf(victim).floorOpCount == 1, "victim legitimate floor increments floorOpCount");
+
+      // 5. Attacker own-serial 64 floor cap: 64 succeed, 65th rejected without incrementing floorOpCount
+      for (int i = 0; i < 64; i++) {
+        byte[] ownFloor =
+            addFloorNativeBody(
+                1001, i, "A_Floor_" + i, 0, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 30.0F);
+        P12CombatReports.handle(attacker, new Packet(P12CombatReports.OP_ADD_FLOOR, ownFloor), buffs, null);
+      }
+      long attackerFloors = buffs.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 1001).count();
+      check(attackerFloors == 64L, "attacker accepted up to 64 own floors");
+      check(P12CombatReports.stateOf(attacker).floorOpCount == 64, "floorOpCount tracks 64 accepted floors");
+
+      byte[] floor65 =
+          addFloorNativeBody(1001, 999, "A_Floor_65", 0, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 30.0F);
+      P12CombatReports.handle(attacker, new Packet(P12CombatReports.OP_ADD_FLOOR, floor65), buffs, null);
+      long attackerFloorsAfter65 =
+          buffs.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 1001).count();
+      check(attackerFloorsAfter65 == 64L, "65th own floor rejected at quota");
+      check(P12CombatReports.stateOf(attacker).floorOpCount == 64, "rejected 65th floor does not increment floorOpCount");
+
+      // 6. Invalid durations (+Inf, -Inf, NaN, -1, 0, 601) and bad floorId rejected without deleting existing floor
+      float[] badDurations = {
+          Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NaN, -1.0F, 0.0F, 601.0F
+      };
+      for (float badDur : badDurations) {
+        byte[] badDurPkt =
+            addFloorNativeBody(
+                1001, 0, "A_Floor_BadDur", 0, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, badDur);
+        P12CombatReports.handle(attacker, new Packet(P12CombatReports.OP_ADD_FLOOR, badDurPkt), buffs, null);
+      }
+      byte[] emptyIdPkt =
+          addFloorNativeBody(1001, 0, "", 0, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 10.0F);
+      byte[] oversizedIdPkt =
+          addFloorNativeBody(1001, 0, "X".repeat(129), 0, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 10.0F);
+      P12CombatReports.handle(attacker, new Packet(P12CombatReports.OP_ADD_FLOOR, emptyIdPkt), buffs, null);
+      P12CombatReports.handle(attacker, new Packet(P12CombatReports.OP_ADD_FLOOR, oversizedIdPkt), buffs, null);
+
+      boolean floorZeroPreserved = buffs.activeFloors(nowMs).stream()
+          .anyMatch(f -> f.ownerSerial() == 1001 && f.floorSerial() == 0 && "A_Floor_0".equals(f.floorId()));
+      check(floorZeroPreserved, "invalid dur/floorId never deletes or overwrites existing floor");
+      check(P12CombatReports.stateOf(attacker).floorOpCount == 64, "invalid dur/floorId never increments floorOpCount");
+
+      // 7. Direct tryAddFloor with endTimeMs <= 0 returns false without deleting existing floor
+      check(
+          !buffs.tryAddFloor(
+              new BuffTickScheduler.FloorEffect(
+                  1001, 0, "A_Floor_Neg", 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, -1L, true)),
+          "tryAddFloor rejects endTimeMs <= 0");
+      check(
+          buffs.activeFloors(nowMs).stream()
+              .anyMatch(f -> f.ownerSerial() == 1001 && f.floorSerial() == 0 && "A_Floor_0".equals(f.floorId())),
+          "tryAddFloor with endTimeMs <= 0 preserves existing floor");
+    } finally {
+      P12CombatReports.clearState(attacker);
+      P12CombatReports.clearState(victim);
+      P12CombatReports.clearState(unbound);
     }
   }
 
@@ -3125,7 +3293,7 @@ public final class P12CombatReportRegression {
           null);
       check(state.buffDetachCount == 3, "OP_DETACH detached specific buffSerial");
 
-      // OP_DETACH_ALL: truncated < 5B ignored, non-global keeps global, global removes remaining
+      // OP_DETACH_ALL: truncated < 5B ignored, client flag=0/1 both keep global buff; server detachAll(true) clears it
       buffs.applyBuff(777, 777, localSpec, nowMs);
       P12CombatReports.handle(
           session, new Packet(P12CombatReports.OP_DETACH_ALL, new byte[4]), buffs, null);
@@ -3144,8 +3312,11 @@ public final class P12CombatReportRegression {
           buffs,
           null);
       check(
-          state.buffDetachCount == 5 && buffs.activeBuffs(777, nowMs).isEmpty(),
-          "OP_DETACH_ALL global clears all buffs");
+          state.buffDetachCount == 4 && buffs.activeBuffs(777, nowMs).size() == 1,
+          "client OP_DETACH_ALL(includeGlobal=1) still preserves global buff");
+      check(
+          buffs.detachAll(777, true, nowMs) == 1 && buffs.activeBuffs(777, nowMs).isEmpty(),
+          "server-side detachAll(includeGlobal=true) clears remaining global buff");
 
       // OP_ADD_FLOOR, OP_CHANGE_FLOOR, OP_REMOVE_FLOOR
       P12CombatReports.handle(
