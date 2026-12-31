@@ -58,12 +58,23 @@ public final class Epa {
         if (gjk.lowerBound() > 0) {
             return new Result(State.SEPARATED, 0, 0, gjk.normal(), 0, 0, 0, 0);
         }
-        List<Vec3> seed = seed(support, gjk.simplex());
-        if (seed == null) {
-            return new Result(State.NO_INTERIOR_SEED, 0, Double.POSITIVE_INFINITY, Vec3.ZERO, 0, 0, 0, 0);
+        List<Vec3> simplex = gjk.simplex();
+        if (simplex == null || simplex.isEmpty()) {
+            return noInteriorSeed();
         }
-        Hull hull = new Hull(seed);
+        List<Vec3> seed = seed(support, simplex);
+        if (seed == null) {
+            return noInteriorSeed();
+        }
+        Hull hull = Hull.create(seed);
+        if (hull == null) {
+            return noInteriorSeed();
+        }
         return hull.refine(support, tolerance);
+    }
+
+    private static Result noInteriorSeed() {
+        return new Result(State.NO_INTERIOR_SEED, 0, Double.POSITIVE_INFINITY, Vec3.ZERO, 0, 0, 0, 0);
     }
 
     private static List<Vec3> seed(Gjk.Support support, List<Vec3> gjkSimplex) {
@@ -92,7 +103,8 @@ public final class Epa {
         }
         Vec3 anchor = simplex.getFirst();
         Vec3 normal = simplex.get(1).minus(anchor).cross(simplex.get(2).minus(anchor));
-        if (!(normal.normSquared() > 0)) {
+        double normSq = normal.normSquared();
+        if (!(normSq > 0) || !Double.isFinite(normSq)) {
             return GRID_DIRECTIONS;
         }
         List<Vec3> directions = new ArrayList<>(2 + GRID_DIRECTIONS.size());
@@ -117,6 +129,9 @@ public final class Epa {
     }
 
     private static List<Vec3> tetraWithNewTip(List<Vec3> vertices) {
+        if (vertices == null || vertices.size() < 4) {
+            return null;
+        }
         int tip = vertices.size() - 1;
         Vec3 fourth = vertices.get(tip);
         for (int first = 0; first < tip - 2; first++) {
@@ -150,18 +165,41 @@ public final class Epa {
         private Topology topology;
         private int expansions;
 
-        Hull(List<Vec3> seed) {
-            vertices = new ArrayList<>(seed);
-            faces = List.of(outwardFace(0, 1, 2), outwardFace(0, 1, 3),
-                    outwardFace(0, 2, 3), outwardFace(1, 2, 3));
-            topology = verifyTopology(faces);
+        private Hull(List<Vec3> vertices, List<Face> faces, Topology topology) {
+            this.vertices = vertices;
+            this.faces = faces;
+            this.topology = topology;
+        }
+
+        static Hull create(List<Vec3> seed) {
+            if (seed == null || seed.size() != 4) {
+                return null;
+            }
+            List<Vec3> vertices = new ArrayList<>(seed);
+            Face f0 = outwardFace(vertices, 0, 1, 2);
+            Face f1 = outwardFace(vertices, 0, 1, 3);
+            Face f2 = outwardFace(vertices, 0, 2, 3);
+            Face f3 = outwardFace(vertices, 1, 2, 3);
+            if (f0 == null || f1 == null || f2 == null || f3 == null) {
+                return null;
+            }
+            List<Face> faces = List.of(f0, f1, f2, f3);
+            Topology topology = verifyTopology(faces);
+            if (topology == null) {
+                return null;
+            }
+            return new Hull(vertices, faces, topology);
         }
 
         Result refine(Gjk.Support support, double tolerance) {
             for (int iteration = 0; iteration <= MAX_EXPANSIONS; iteration++) {
                 Face nearest = faces.stream().min(Comparator.comparingDouble(Face::distance)).orElseThrow();
                 Vec3 point = support.sample(nearest.normal);
-                double upper = Math.max(nearest.distance, point.dot(nearest.normal));
+                double dot = point.dot(nearest.normal);
+                if (Double.isNaN(dot)) {
+                    return result(State.UNRESOLVED, nearest, Double.POSITIVE_INFINITY);
+                }
+                double upper = Math.max(nearest.distance, dot);
                 if (upper - nearest.distance <= tolerance) {
                     return result(State.CONVERGED, nearest, upper);
                 }
@@ -202,7 +240,7 @@ public final class Epa {
 
         private boolean completeExpansion(Set<Edge> horizon, List<Face> kept, int tip) {
             for (Edge edge : horizon) {
-                Face added = face(edge.from, edge.to, tip);
+                Face added = face(vertices, edge.from, edge.to, tip);
                 if (added == null || added.distance <= 0) {
                     return false;
                 }
@@ -217,25 +255,30 @@ public final class Epa {
             return true;
         }
 
-        private Face outwardFace(int first, int second, int third) {
-            Face face = face(first, second, third);
+        private static Face outwardFace(List<Vec3> vertices, int first, int second, int third) {
+            Face face = face(vertices, first, second, third);
             if (face == null) {
-                throw new IllegalArgumentException("degenerate EPA seed");
+                return null;
             }
             if (face.distance < 0) {
-                return face(first, third, second);
+                return face(vertices, first, third, second);
             }
             return face;
         }
 
-        private Face face(int first, int second, int third) {
+        private static Face face(List<Vec3> vertices, int first, int second, int third) {
             Vec3 anchor = vertices.get(first);
             Vec3 normal = vertices.get(second).minus(anchor).cross(vertices.get(third).minus(anchor));
-            if (!(normal.normSquared() > 0)) {
+            double normSq = normal.normSquared();
+            if (!(normSq > 0) || !Double.isFinite(normSq)) {
                 return null;
             }
             Vec3 unit = normal.normalized();
-            return new Face(first, second, third, unit, unit.dot(anchor));
+            double distance = unit.dot(anchor);
+            if (!Double.isFinite(distance)) {
+                return null;
+            }
+            return new Face(first, second, third, unit, distance);
         }
 
         private Result result(State state, Face face, double upper) {
