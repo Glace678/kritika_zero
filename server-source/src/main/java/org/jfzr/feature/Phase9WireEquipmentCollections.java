@@ -129,7 +129,17 @@ public final class Phase9WireEquipmentCollections {
               connection,
               "SELECT Id FROM ItemInfo WHERE UsableInfo_Params_key='CrestId'"
                   + " AND Id GLOB 'CrestMaker_*_Bind' ORDER BY Id LIMIT 1");
-      ctx.game.credit(connection, ctx.data.crest, 1);
+      HomesteadInventoryBridge.grantSingleSourceItem(
+          connection,
+          ctx.game,
+          ctx.owner,
+          ctx.data.crest,
+          1,
+          "CONSUME_TAB",
+          "HIGH",
+          "crest_make:" + ctx.owner + ":" + ctx.now + ":" + ctx.data.crest,
+          "纹章合成结果",
+          "背包空间不足，合成的纹章已通过系统邮件发送。");
       return 1;
     }
     if (op == 0x5B01) {
