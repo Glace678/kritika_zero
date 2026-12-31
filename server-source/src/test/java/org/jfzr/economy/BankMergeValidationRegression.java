@@ -30,10 +30,11 @@ public final class BankMergeValidationRegression {
     verifyFailClosedWithoutItemInfo(work.resolve("bank-merge-no-catalog.sqlite"));
     verifyPartialDepositPityGuard(work.resolve("bank-merge-pity.sqlite"));
     verifyWithdrawExpireTimeGuard(work.resolve("bank-merge-expire.sqlite"));
+    verifyReverseCrossBankSwapPossessionGuard(work.resolve("bank-reverse-swap-limit.sqlite"));
     System.out.println(
         "BANK_MERGE_VALIDATION PASS enhanced_merge=rejected non_stackable=rejected "
             + "attr_mismatch=rejected stack_cap=enforced fail_closed=enforced partial_pity=rejected "
-            + "timed_withdraw_merge=rejected");
+            + "timed_withdraw_merge=rejected reverse_swap_limit=enforced");
   }
 
   private static void verifyMergeAndCapRules(Path dbPath) throws Exception {
@@ -259,6 +260,162 @@ public final class BankMergeValidationRegression {
           "withdraw merge onto blank expire_time bag slot failed");
 
       verifyConcurrentWithdrawConservation(db, bank);
+    }
+  }
+
+  static void verifyReverseCrossBankSwapPossessionGuard(Path dbPath) throws Exception {
+    require(Files.notExists(dbPath), "isolated reverse-swap database already exists");
+    try (var db = new Database(dbPath.toString())) {
+      seedReverseSwapFixtures(db);
+      var bank = new BankService(db);
+      bank.initialize(PLAYER, 0);
+      bank.initialize(PLAYER, 1);
+
+      // 1) At MaxPossessionLimit=2 (bag=1 + personal=1), reverse different-item swap 0->1 must reject.
+      expectRejectedWithMessageUnchanged(
+          db,
+          "reverse different-item swap exceeding cap",
+          "Bank move exceeds max possession limit",
+          () -> bank.moveItem(PLAYER, 0, 0, 0, 2, 1, 0, 0));
+
+      // Fallback item_row_id=0 in shared bank must also enforce MaxPossessionLimit=1.
+      expectRejectedWithMessageUnchanged(
+          db,
+          "reverse different-item fallback swap exceeding cap",
+          "Bank move exceeds max possession limit",
+          () -> bank.moveItem(PLAYER, 0, 0, 2, 1, 1, 0, 2));
+
+      // Same-item increasing reverse swap (2 - 1 + 2 = 3 > 2) must reject.
+      expectRejectedWithMessageUnchanged(
+          db,
+          "reverse same-item increasing swap exceeding cap",
+          "Bank move exceeds max possession limit",
+          () -> bank.moveItem(PLAYER, 0, 0, 1, 1, 1, 0, 1));
+
+      // 2) Partial reverse different-item swap (count=1 < stack_count=2) must reject.
+      expectRejectedWithMessageUnchanged(
+          db,
+          "reverse partial different-item swap",
+          "Partial swap unsupported",
+          () -> bank.moveItem(PLAYER, 0, 0, 0, 1, 1, 0, 0));
+
+      // 3) Same-item equal reverse swap (2 - 1 + 1 = 2 <= 2) & empty-slot partial move succeed and conserve totals.
+      var equalSwap = bank.moveItem(PLAYER, 0, 0, 1, 1, 1, 0, 0);
+      require(
+          equalSwap.fromAfter().stackCount() == 1 && equalSwap.toAfter().stackCount() == 1,
+          "reverse same-item equal swap failed");
+      var emptyPartial = bank.moveItem(PLAYER, 0, 0, 0, 1, 1, 0, 5);
+      require(
+          emptyPartial.fromAfter().stackCount() == 1 && emptyPartial.toAfter().stackCount() == 1,
+          "personal->shared empty-slot partial move failed");
+      long relicPersonal =
+          readBagSlotStack(db, PLAYER, TAB, 0) + readBankSlotStack(db, PLAYER, 0, 0, 1);
+      long relicShared =
+          readBankSlotStack(db, 9L, 1, 0, 0) + readBankSlotStack(db, 9L, 1, 0, 1);
+      require(
+          relicPersonal == 2 && relicShared == 3 && relicPersonal + relicShared == 5,
+          "reverse swap/move violated item conservation");
+
+      // 4) Concurrent double reverse-swap requests against UniqueCrest (MaxPossessionLimit=1).
+      int concurrentOk =
+          runConcurrentPair(
+              () -> bank.moveItem(PLAYER, 0, 0, 10, 1, 1, 0, 10),
+              () -> bank.moveItem(PLAYER, 0, 0, 11, 1, 1, 0, 11));
+      require(concurrentOk == 1, "expected exactly 1 concurrent reverse swap to succeed");
+      long personalCrest =
+          readBankItemCount(db, PLAYER, 0, "UniqueCrest");
+      long sharedCrest =
+          readBankItemCount(db, 9L, 1, "UniqueCrest");
+      require(
+          personalCrest == 1 && sharedCrest == 1 && personalCrest + sharedCrest == 2,
+          "concurrent reverse swap violated MaxPossessionLimit or conservation");
+    }
+  }
+
+  private static void seedReverseSwapFixtures(Database db) throws Exception {
+    executeSql(
+        db,
+        """
+        CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER, gold INTEGER, delete_at);
+        INSERT INTO game_character VALUES(71, 9, 50000, NULL);
+        CREATE TABLE character_inventory (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          character_id INTEGER NOT NULL,
+          item_row_id INTEGER NOT NULL,
+          item_id TEXT NOT NULL,
+          tab INTEGER NOT NULL,
+          slot_index INTEGER NOT NULL,
+          stack_count INTEGER NOT NULL,
+          equipped INTEGER NOT NULL DEFAULT 0,
+          enhance_level INTEGER NOT NULL DEFAULT 0,
+          grade TEXT NOT NULL DEFAULT '',
+          durability REAL NOT NULL DEFAULT 0,
+          option_choice TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE ItemInfo(
+          row_id INTEGER PRIMARY KEY,
+          Id TEXT,
+          MaxStackCount INTEGER,
+          MaxPossessionLimit INTEGER,
+          Grade TEXT,
+          InventoryTab TEXT,
+          BindType TEXT
+        );
+        INSERT INTO ItemInfo VALUES
+          (200, 'LimitedRelic', 5, 2, 'EPIC', 'MATERIAL_TAB', 'NONE'),
+          (201, 'UniqueCrest', 5, 1, 'EPIC', 'MATERIAL_TAB', 'NONE'),
+          (202, 'FallbackUnique', 5, 1, 'EPIC', 'MATERIAL_TAB', 'NONE'),
+          (203, 'UnlimitedGem', 99, 0, 'RARE', 'MATERIAL_TAB', 'NONE');
+        INSERT INTO character_inventory(id,character_id,item_row_id,item_id,tab,slot_index,stack_count)
+        VALUES
+          (101, 71, 200, 'LimitedRelic', 3, 0, 1),
+          (102, 71, 202, 'FallbackUnique', 3, 1, 1);
+        """);
+    new BankService(db).initialize(PLAYER, 0);
+    new BankService(db).initialize(PLAYER, 1);
+    executeSql(
+        db,
+        """
+        INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count,grade,durability,option_choice)
+        VALUES
+          (71, 0, 0, 0, 203, 'UnlimitedGem', 2, 'RARE', 100.0, ''),
+          (71, 0, 0, 1, 200, 'LimitedRelic', 1, 'EPIC', 100.0, ''),
+          (71, 0, 0, 2, 203, 'UnlimitedGem', 1, 'RARE', 100.0, ''),
+          (71, 0, 0, 10, 203, 'UnlimitedGem', 1, 'RARE', 100.0, ''),
+          (71, 0, 0, 11, 203, 'UnlimitedGem', 1, 'RARE', 100.0, ''),
+          (9, 1, 0, 0, 200, 'LimitedRelic', 1, 'EPIC', 100.0, ''),
+          (9, 1, 0, 1, 200, 'LimitedRelic', 2, 'EPIC', 100.0, ''),
+          (9, 1, 0, 2, 0, 'FallbackUnique', 1, 'EPIC', 100.0, ''),
+          (9, 1, 0, 10, 201, 'UniqueCrest', 1, 'EPIC', 100.0, ''),
+          (9, 1, 0, 11, 201, 'UniqueCrest', 1, 'EPIC', 100.0, '');
+        """);
+  }
+
+  private static long readBankItemCount(Database db, long owner, int category, String itemId)
+      throws Exception {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement(
+            "SELECT COALESCE(SUM(stack_count),0) FROM p8_bank_item WHERE owner_id=? AND category=? AND item_id=?")) {
+      ps.setLong(1, owner);
+      ps.setInt(2, category);
+      ps.setString(3, itemId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static void expectRejectedWithMessageUnchanged(
+      Database db, String label, String expectedMsg, BankAction action) throws Exception {
+    List<String> before = snapshot(db);
+    try {
+      action.run();
+      throw new AssertionError("Expected IllegalArgumentException for: " + label);
+    } catch (IllegalArgumentException expected) {
+      require(
+          expectedMsg.equals(expected.getMessage()),
+          label + " unexpected message: " + expected.getMessage());
+      require(before.equals(snapshot(db)), "Database mutated on rejected action: " + label);
     }
   }
 
