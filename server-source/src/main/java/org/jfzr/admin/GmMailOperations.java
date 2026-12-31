@@ -514,46 +514,37 @@ final class GmMailOperations {
     return -positive;
   }
 
-  private static List<Long> loadRecallableBatchMailIds(Connection connection, long milestone)
+  private static final int RECALL_BATCH_CHUNK_SIZE = 500;
+
+  private static List<Long> findRecallableBatchMailIds(Connection connection, long milestone)
       throws SQLException {
-    List<Long> mailIds = new ArrayList<>();
-    for (var row :
-        rows(
-            connection,
-            "SELECT id FROM track2_mail "
-                + "WHERE milestone=? AND claimed=0 AND deleted=0 AND milestone<0 "
-                + "AND id IN (SELECT mail_id FROM p9_gm_mail_dispatches "
-                + "WHERE batch_milestone=? AND recalled_at IS NULL) "
-                + "ORDER BY id ASC",
-            milestone,
-            milestone)) {
+    StringBuilder sql =
+        new StringBuilder(
+            "SELECT m.id FROM track2_mail m "
+                + "INNER JOIN p9_gm_mail_dispatches d ON d.mail_id = m.id "
+                + "WHERE m.milestone=? AND m.claimed=0 AND m.deleted=0 AND m.milestone<0 "
+                + "AND d.batch_milestone=? AND d.recalled_at IS NULL");
+    if (tableExists(connection, "p4_mail_delivery")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM p4_mail_delivery p WHERE p.mail_id = m.id)");
+    }
+    if (tableExists(connection, "mail_currency_meta")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM mail_currency_meta c WHERE c.mail_id = m.id)");
+    }
+    if (tableExists(connection, "mail_attachments")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM mail_attachments a WHERE a.mail_id = m.id)");
+    }
+    if (tableExists(connection, "economy_ledger_tx")) {
+      sql.append(
+          " AND NOT EXISTS (SELECT 1 FROM economy_ledger_tx e "
+              + "WHERE e.request_key = 'ordinary-mail:send:' || m.owner || ':' || m.id)");
+    }
+    sql.append(" ORDER BY m.id ASC");
+    var found = rows(connection, sql.toString(), milestone, milestone);
+    List<Long> mailIds = new ArrayList<>(found.size());
+    for (var row : found) {
       mailIds.add(((Number) row.get("id")).longValue());
     }
     return mailIds;
-  }
-
-  private static List<Long> applyBatchRecall(
-      Connection connection, List<Long> candidateIds, long recalledAt) throws SQLException {
-    List<Long> recalledIds = new ArrayList<>(candidateIds.size());
-    try (var markDeleted =
-            connection.prepareStatement(
-                "UPDATE track2_mail SET deleted=1 WHERE id=? AND claimed=0 AND deleted=0");
-        var stampLedger =
-            connection.prepareStatement(
-                "UPDATE p9_gm_mail_dispatches SET recalled_at=? "
-                    + "WHERE mail_id=? AND recalled_at IS NULL")) {
-      for (long mailId : candidateIds) {
-        markDeleted.setLong(1, mailId);
-        if (markDeleted.executeUpdate() != 1) {
-          continue;
-        }
-        stampLedger.setLong(1, recalledAt);
-        stampLedger.setLong(2, mailId);
-        stampLedger.executeUpdate();
-        recalledIds.add(mailId);
-      }
-    }
-    return recalledIds;
   }
 
   private static Map<String, Object> recallBatchAuditAfter(
@@ -571,6 +562,37 @@ final class GmMailOperations {
     return after;
   }
 
+  private static void markRecallBatchChunk(
+      Connection connection, List<Long> chunk, long milestone, long recalledAt)
+      throws SQLException {
+    String placeholders = String.join(",", Collections.nCopies(chunk.size(), "?"));
+    int mailUpdated =
+        update(
+            connection,
+            "UPDATE track2_mail SET deleted=1 "
+                + "WHERE id IN ("
+                + placeholders
+                + ") AND claimed=0 AND deleted=0",
+            chunk.toArray());
+    check(mailUpdated == chunk.size(), "mail_not_recallable");
+
+    Object[] dispatchArgs = new Object[chunk.size() + 2];
+    dispatchArgs[0] = recalledAt;
+    dispatchArgs[1] = milestone;
+    for (int i = 0; i < chunk.size(); i++) {
+      dispatchArgs[i + 2] = chunk.get(i);
+    }
+    int dispatchUpdated =
+        update(
+            connection,
+            "UPDATE p9_gm_mail_dispatches SET recalled_at=? "
+                + "WHERE batch_milestone=? AND recalled_at IS NULL AND mail_id IN ("
+                + placeholders
+                + ")",
+            dispatchArgs);
+    check(dispatchUpdated == chunk.size(), "mail_not_recallable");
+  }
+
   private Map<String, Object> recallMailBatch(AdminAuth.Login user, String rawBatchId)
       throws Exception {
     String batchId = rawBatchId == null ? "" : rawBatchId.strip();
@@ -579,13 +601,14 @@ final class GmMailOperations {
         true,
         connection -> {
           GmDataOperations.ensureSchema(connection);
-          if (!tableExists(connection, "track2_mail")) {
-            check(false, "mail_batch_not_found");
-          }
-          List<Long> candidateIds = loadRecallableBatchMailIds(connection, milestone);
-          check(!candidateIds.isEmpty(), "mail_not_recallable");
-          List<Long> recalledMailIds = applyBatchRecall(connection, candidateIds, now());
+          check(tableExists(connection, "track2_mail"), "mail_not_recallable");
+          List<Long> recalledMailIds = findRecallableBatchMailIds(connection, milestone);
           check(!recalledMailIds.isEmpty(), "mail_not_recallable");
+          long recalledAt = now();
+          for (int start = 0; start < recalledMailIds.size(); start += RECALL_BATCH_CHUNK_SIZE) {
+            int end = Math.min(start + RECALL_BATCH_CHUNK_SIZE, recalledMailIds.size());
+            markRecallBatchChunk(connection, recalledMailIds.subList(start, end), milestone, recalledAt);
+          }
           int recalledCount = recalledMailIds.size();
           long auditId =
               services.audit().append(

@@ -22,7 +22,23 @@ final class GmCharacterOperations {
 
   private record CharacterFields(long level, long exp, long gold, long cash, long vip) {}
 
-  private record EditOutcome(Map<String, Object> response, int deniedStatus, String errorCode) {}
+  private record EditOutcome(
+      Map<String, Object> response,
+      int deniedStatus,
+      String errorCode,
+      boolean recordQuota,
+      long goldDelta,
+      long cashDelta,
+      long quotaNowNs) {
+    static EditOutcome denied(int status, String errorCode) {
+      return new EditOutcome(null, status, errorCode, false, 0L, 0L, 0L);
+    }
+
+    static EditOutcome committed(
+        Map<String, Object> response, long goldDelta, long cashDelta, long quotaNowNs) {
+      return new EditOutcome(response, 0, null, true, goldDelta, cashDelta, quotaNowNs);
+    }
+  }
 
   List<Map<String, Object>> searchCatalog(String query) throws Exception {
     String currentText = query == null ? "" : query.strip();
@@ -147,12 +163,15 @@ final class GmCharacterOperations {
         rows(
             connection,
             "SELECT g.id,g.account_id,g.name,g.level,g.exp,g.gold,"
+                + "a.id AS resolved_account_id,"
                 + "COALESCE(a.cash_point,0) AS cash_point "
                 + "FROM game_character g LEFT JOIN account a ON a.id=g.account_id "
                 + "WHERE g.id=? AND g.delete_at IS NULL",
             charId);
     check(!existing.isEmpty(), "character_not_found");
+    check(existing.getFirst().get("resolved_account_id") != null, "account_not_found");
     var before = new LinkedHashMap<>(existing.getFirst());
+    before.remove("resolved_account_id");
     boolean hasVipTable =
         scalar(
                 connection,
@@ -266,8 +285,7 @@ final class GmCharacterOperations {
             == 1,
         "character_update_failed");
     check(
-        update(connection, "UPDATE account SET cash_point=? WHERE id=?", values.cash(), accId)
-            == 1,
+        update(connection, "UPDATE account SET cash_point=? WHERE id=?", values.cash(), accId) == 1,
         "account_not_found");
     if (hasVipTable && args.containsKey("vip_step") && !args.get("vip_step").isBlank()) {
       int updatedVip =
@@ -297,6 +315,13 @@ final class GmCharacterOperations {
     return after;
   }
 
+  private static long nonNegativeDelta(long a, long b) {
+    long high = Math.max(a, b);
+    long low = Math.min(a, b);
+    long diff = high - low;
+    return diff < 0L ? Long.MAX_VALUE : diff;
+  }
+
   private EditOutcome denyEditCharacter(
       Connection connection,
       AdminAuth.Login user,
@@ -307,7 +332,7 @@ final class GmCharacterOperations {
       throws Exception {
     services.audit().append(
         connection, user, "edit_character_denied", "char:" + charId, Map.of(), after, null);
-    return new EditOutcome(null, status, errorCode);
+    return EditOutcome.denied(status, errorCode);
   }
 
   private EditOutcome commitEditCharacter(
@@ -334,8 +359,9 @@ final class GmCharacterOperations {
     if (args.get("level") != null && !args.get("level").isBlank()) {
       validateRequestedLevel(connection, values.level());
     }
-    long goldDelta = Math.abs(values.gold() - ((Number) before.get("gold")).longValue());
-    long cashDelta = Math.abs(values.cash() - ((Number) before.get("cash_point")).longValue());
+    long goldDelta = nonNegativeDelta(values.gold(), ((Number) before.get("gold")).longValue());
+    long cashDelta =
+        nonNegativeDelta(values.cash(), ((Number) before.get("cash_point")).longValue());
     long nowNs = System.nanoTime();
     String quotaReason = editQuota.checkRejection(user, goldDelta, cashDelta, nowNs);
     if (quotaReason != null) {
@@ -359,8 +385,8 @@ final class GmCharacterOperations {
     long auditId =
         services.audit().append(
             connection, user, "edit_character", "char:" + charId, before, after, tok);
-    editQuota.record(user, goldDelta, cashDelta, nowNs);
-    return new EditOutcome(characterResponse(after, auditId, tok), 0, null);
+    return EditOutcome.committed(
+        characterResponse(after, auditId, tok), goldDelta, cashDelta, nowNs);
   }
 
   Map<String, Object> editCharacter(AdminAuth.Login user, Map<String, String> args)
@@ -369,7 +395,14 @@ final class GmCharacterOperations {
     String tok = "rb_char_" + AdminAuth.random(12);
     EditOutcome outcome =
         services.sql().write(
-            true, connection -> commitEditCharacter(connection, user, args, charId, tok));
+            true,
+            connection -> commitEditCharacter(connection, user, args, charId, tok),
+            committed -> {
+              if (committed.recordQuota()) {
+                editQuota.record(
+                    user, committed.goldDelta(), committed.cashDelta(), committed.quotaNowNs());
+              }
+            });
     if (outcome.deniedStatus() == 403) {
       throw new AdminAuth.Denied(403);
     }
