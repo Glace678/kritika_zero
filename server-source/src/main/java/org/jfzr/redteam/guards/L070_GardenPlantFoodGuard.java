@@ -57,6 +57,43 @@ public final class L070_GardenPlantFoodGuard {
     Objects.requireNonNull(conn, "conn");
     validateSlotAndCount(tab, invSlot, count);
     boolean hasExpire = hasExpireTimeColumn(conn);
+    return findValidPlantFoodRowInternal(
+        conn, owner, tab, invSlot, count, hasExpire, nowEpochSeconds);
+  }
+
+  public static boolean isPlantFoodItem(String foodItemId) {
+    if (foodItemId == null || foodItemId.isBlank()) {
+      return false;
+    }
+    String lower = foodItemId.toLowerCase(Locale.ROOT);
+    int plantPos = lower.indexOf("plant");
+    return plantPos >= 0 && lower.indexOf("food", plantPos + 5) >= 0;
+  }
+
+  public static void consumeValidPlantFoodAtSlot(
+      Connection conn, long owner, int tab, int invSlot, int count, long nowEpochSeconds)
+      throws SQLException {
+    Objects.requireNonNull(conn, "conn");
+    validateSlotAndCount(tab, invSlot, count);
+    boolean hasExpire = hasExpireTimeColumn(conn);
+    PlantFoodRow row =
+        findValidPlantFoodRowInternal(
+            conn, owner, tab, invSlot, count, hasExpire, nowEpochSeconds);
+    if (row == null || !isPlantFoodItem(row.itemId())) {
+      throw new IllegalArgumentException("Invalid or expired plant food at slot");
+    }
+    deductRow(conn, owner, row, count, hasExpire, nowEpochSeconds);
+  }
+
+  private static PlantFoodRow findValidPlantFoodRowInternal(
+      Connection conn,
+      long owner,
+      int tab,
+      int invSlot,
+      int count,
+      boolean hasExpire,
+      long nowEpochSeconds)
+      throws SQLException {
     boolean useEpochNow = hasExpire && nowEpochSeconds > 0L;
     String sql = buildQueryForSchema(hasExpire, useEpochNow);
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -76,31 +113,15 @@ public final class L070_GardenPlantFoodGuard {
     }
   }
 
-  public static boolean isPlantFoodItem(String foodItemId) {
-    if (foodItemId == null || foodItemId.isBlank()) {
-      return false;
+  private static String resolveExpireClause(boolean hasExpire, boolean useEpochNow) {
+    if (!hasExpire) {
+      return "";
     }
-    String lower = foodItemId.toLowerCase(Locale.ROOT);
-    int plantPos = lower.indexOf("plant");
-    return plantPos >= 0 && lower.indexOf("food", plantPos + 5) >= 0;
-  }
-
-  public static void consumeValidPlantFoodAtSlot(
-      Connection conn, long owner, int tab, int invSlot, int count, long nowEpochSeconds)
-      throws SQLException {
-    PlantFoodRow row = findValidPlantFoodRow(conn, owner, tab, invSlot, count, nowEpochSeconds);
-    if (row == null || !isPlantFoodItem(row.itemId())) {
-      throw new IllegalArgumentException("Invalid or expired plant food at slot");
-    }
-    deductRow(conn, owner, row, count);
+    return useEpochNow ? EXPIRE_EPOCH_CLAUSE : EXPIRE_NOW_CLAUSE;
   }
 
   private static String buildQueryForSchema(boolean hasExpire, boolean useEpochNow) {
-    if (!hasExpire) {
-      return BASE_QUERY + ORDER_LIMIT_CLAUSE;
-    }
-    String expireClause = useEpochNow ? EXPIRE_EPOCH_CLAUSE : EXPIRE_NOW_CLAUSE;
-    return BASE_QUERY + expireClause + ORDER_LIMIT_CLAUSE;
+    return BASE_QUERY + resolveExpireClause(hasExpire, useEpochNow) + ORDER_LIMIT_CLAUSE;
   }
 
   private static void validateSlotAndCount(int tab, int invSlot, int count) {
@@ -112,53 +133,84 @@ public final class L070_GardenPlantFoodGuard {
     }
   }
 
-  private static void deductRow(Connection conn, long owner, PlantFoodRow row, int count)
+  public static void deductRow(
+      Connection conn,
+      long owner,
+      PlantFoodRow row,
+      int count,
+      boolean hasExpire,
+      long nowEpochSeconds)
       throws SQLException {
+    Objects.requireNonNull(conn, "conn");
+    Objects.requireNonNull(row, "row");
+    if (count <= 0 || count > MAX_TOTAL_PLANT_FOOD || count > row.stackCount()) {
+      throw new IllegalArgumentException("Invalid plant food consume count");
+    }
+    boolean useEpochNow = hasExpire && nowEpochSeconds > 0L;
+    String expireClause = resolveExpireClause(hasExpire, useEpochNow);
     if (row.stackCount() == count) {
+      String sql =
+          "DELETE FROM character_inventory"
+              + " WHERE rowid=? AND character_id=? AND equipped=0 AND slot_index>=0"
+              + " AND stack_count=?"
+              + expireClause;
       int deleted =
-          execDelete(
-              conn,
-              "DELETE FROM character_inventory WHERE rowid=? AND character_id=? AND stack_count=?",
-              row.rowId(),
-              owner,
-              count);
+          execDelete(conn, sql, row.rowId(), owner, count, useEpochNow, nowEpochSeconds);
       if (deleted != 1) {
         throw new IllegalArgumentException("Failed to delete exact plant food stack");
       }
       return;
     }
+    String sql =
+        "UPDATE character_inventory SET stack_count=stack_count-?"
+            + " WHERE rowid=? AND character_id=? AND equipped=0 AND slot_index>=0"
+            + " AND stack_count>?"
+            + expireClause;
     int updated =
-        execUpdate(
-            conn,
-            "UPDATE character_inventory SET stack_count=stack_count-?"
-                + " WHERE rowid=? AND character_id=? AND stack_count>?",
-            count,
-            row.rowId(),
-            owner,
-            count);
+        execUpdate(conn, sql, count, row.rowId(), owner, count, useEpochNow, nowEpochSeconds);
     if (updated != 1) {
       throw new IllegalArgumentException("Failed to deduct partial plant food stack");
     }
   }
 
   private static int execDelete(
-      Connection conn, String sql, long rowId, long owner, int expectedCount) throws SQLException {
+      Connection conn,
+      String sql,
+      long rowId,
+      long owner,
+      int expectedCount,
+      boolean useEpochNow,
+      long nowEpochSeconds)
+      throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, rowId);
       ps.setLong(2, owner);
       ps.setInt(3, expectedCount);
+      if (useEpochNow) {
+        ps.setLong(4, nowEpochSeconds);
+      }
       return ps.executeUpdate();
     }
   }
 
   private static int execUpdate(
-      Connection conn, String sql, int count, long rowId, long owner, int minCount)
+      Connection conn,
+      String sql,
+      int count,
+      long rowId,
+      long owner,
+      int minCount,
+      boolean useEpochNow,
+      long nowEpochSeconds)
       throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, count);
       ps.setLong(2, rowId);
       ps.setLong(3, owner);
       ps.setInt(4, minCount);
+      if (useEpochNow) {
+        ps.setLong(5, nowEpochSeconds);
+      }
       return ps.executeUpdate();
     }
   }

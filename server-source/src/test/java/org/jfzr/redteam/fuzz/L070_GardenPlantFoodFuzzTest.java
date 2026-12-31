@@ -38,7 +38,9 @@ public final class L070_GardenPlantFoodFuzzTest {
     testLegacySchemaWithoutExpireColumn();
     testMultiTraceRollbackOnExpiredTrace();
     testSameSlotMultiTraceAndBounds();
-    System.out.println("PASS: L070_GardenPlantFoodFuzzTest (9/9 boundary suites passed)");
+    testDeductRowRejectsEquippedOrNegativeSlotMutation();
+    testDeductRowRejectsExpiredMutation();
+    System.out.println("PASS: L070_GardenPlantFoodFuzzTest (11/11 boundary suites passed)");
   }
 
   private static void testExpiredPlantFoodRejected() throws Exception {
@@ -61,7 +63,18 @@ public final class L070_GardenPlantFoodFuzzTest {
               L070_GardenPlantFoodGuard.consumeValidPlantFoodAtSlot(
                   conn, OWNER, TAB, 0, 1, FIXED_NOW),
           "consuming expired plant food must throw");
+      assertThrowsIllegalArg(
+          () ->
+              L070_GardenPlantFoodGuard.consumeValidPlantFoodAtSlot(
+                  conn, OWNER, TAB, 2, 1, FIXED_NOW),
+          "consuming 2020 expired plant food in epoch mode must throw");
+      assertThrowsIllegalArg(
+          () ->
+              L070_GardenPlantFoodGuard.consumeValidPlantFoodAtSlot(conn, OWNER, TAB, 2, 1, 0L),
+          "consuming 2020 expired plant food in wall-clock mode must throw");
+      assertEq(3, queryRowCount(conn), "expired consumption attempts must leave row count intact");
       assertEq(5, queryStack(conn, 0), "expired row stack must remain untouched");
+      assertEq(2, queryStack(conn, 2), "2020 expired row stack must remain untouched");
     }
   }
 
@@ -83,9 +96,22 @@ public final class L070_GardenPlantFoodFuzzTest {
   private static void testMalformedExpireTimeRejected() throws Exception {
     try (Connection conn = openDb(true)) {
       insertItem(conn, 4, "Item_Plant_Food_BadDate", 2, 0, "not-a-valid-timestamp");
+      insertItem(conn, 5, "Item_Plant_Food_BadCal", 3, 0, "2026-99-99 00:00:00");
       PlantFoodRow row =
           L070_GardenPlantFoodGuard.findValidPlantFoodRow(conn, OWNER, TAB, 4, 1, FIXED_NOW);
       assertNull(row, "unparseable non-empty expire_time must be rejected");
+      assertThrowsIllegalArg(
+          () ->
+              L070_GardenPlantFoodGuard.consumeValidPlantFoodAtSlot(
+                  conn, OWNER, TAB, 4, 1, FIXED_NOW),
+          "consuming malformed timestamp in epoch mode must throw");
+      assertThrowsIllegalArg(
+          () ->
+              L070_GardenPlantFoodGuard.consumeValidPlantFoodAtSlot(conn, OWNER, TAB, 5, 1, 0L),
+          "consuming invalid calendar timestamp in wall-clock mode must throw");
+      assertEq(2, queryRowCount(conn), "malformed expire_time rows must not be deleted");
+      assertEq(2, queryStack(conn, 4), "malformed expire_time stack must remain unchanged");
+      assertEq(3, queryStack(conn, 5), "invalid calendar stack must remain unchanged");
     }
   }
 
@@ -131,14 +157,26 @@ public final class L070_GardenPlantFoodFuzzTest {
       assertTrue(sql.contains("julianday('now')"), "useEpochNow=false must use julianday('now')");
 
       insertItem(conn, 30, "Item_Plant_Food_Old", 2, 0, "2010-01-01 00:00:00");
-      insertItem(conn, 31, "Item_Plant_Food_FarFuture", 2, 0, "2099-12-31 23:59:59");
+      insertItem(conn, 31, "Item_Plant_Food_FarFuture", 3, 0, "2099-12-31 23:59:59");
+      insertItem(conn, 32, "Item_Plant_Food_WallPerm", 3, 0, null);
 
       assertNull(
           L070_GardenPlantFoodGuard.findValidPlantFoodRow(conn, OWNER, TAB, 30, 1, 0L),
           "2010 expired item must be rejected under julianday('now')");
-      assertNotNull(
-          L070_GardenPlantFoodGuard.findValidPlantFoodRow(conn, OWNER, TAB, 31, 1, 0L),
-          "2099 unexpired item must be allowed under julianday('now')");
+      assertThrowsIllegalArg(
+          () -> L070_GardenPlantFoodGuard.consumeValidPlantFoodAtSlot(conn, OWNER, TAB, 30, 1, 0L),
+          "2010 expired item must fail consumption under julianday('now')");
+      assertEq(2, queryStack(conn, 30), "2010 expired stack must remain unchanged");
+
+      L070_GardenPlantFoodGuard.consumeValidPlantFoodAtSlot(conn, OWNER, TAB, 31, 1, 0L);
+      assertEq(2, queryStack(conn, 31), "2099 partial deduction under julianday('now')");
+      L070_GardenPlantFoodGuard.consumeValidPlantFoodAtSlot(conn, OWNER, TAB, 31, 2, 0L);
+      assertEq(0, queryStack(conn, 31), "2099 exact deduction under julianday('now')");
+
+      L070_GardenPlantFoodGuard.consumeValidPlantFoodAtSlot(conn, OWNER, TAB, 32, 1, 0L);
+      assertEq(2, queryStack(conn, 32), "NULL permanent partial deduction under julianday('now')");
+      L070_GardenPlantFoodGuard.consumeValidPlantFoodAtSlot(conn, OWNER, TAB, 32, 2, 0L);
+      assertEq(0, queryStack(conn, 32), "NULL permanent exact deduction under julianday('now')");
     }
   }
 
@@ -213,6 +251,86 @@ public final class L070_GardenPlantFoodFuzzTest {
       assertThrowsIllegalArg(
           () -> L070_GardenPlantFoodGuard.findValidPlantFoodRow(conn, OWNER, TAB, 0, 101, FIXED_NOW),
           "count > 100 must be rejected");
+    }
+  }
+
+  private static void testDeductRowRejectsEquippedOrNegativeSlotMutation() throws Exception {
+    try (Connection conn = openDb(true)) {
+      insertItem(conn, 70, "Item_Plant_Food_EqPart", 5, 0, fmt(FIXED_NOW + 600L));
+      insertItem(conn, 71, "Item_Plant_Food_EqExact", 2, 0, fmt(FIXED_NOW + 600L));
+      insertItem(conn, 72, "Item_Plant_Food_NegPart", 5, 0, fmt(FIXED_NOW + 600L));
+      insertItem(conn, 73, "Item_Plant_Food_NegExact", 2, 0, fmt(FIXED_NOW + 600L));
+
+      PlantFoodRow r70 =
+          L070_GardenPlantFoodGuard.findValidPlantFoodRow(conn, OWNER, TAB, 70, 1, FIXED_NOW);
+      PlantFoodRow r71 =
+          L070_GardenPlantFoodGuard.findValidPlantFoodRow(conn, OWNER, TAB, 71, 2, FIXED_NOW);
+      PlantFoodRow r72 =
+          L070_GardenPlantFoodGuard.findValidPlantFoodRow(conn, OWNER, TAB, 72, 1, FIXED_NOW);
+      PlantFoodRow r73 =
+          L070_GardenPlantFoodGuard.findValidPlantFoodRow(conn, OWNER, TAB, 73, 2, FIXED_NOW);
+
+      execSql(conn, "UPDATE character_inventory SET equipped=1 WHERE rowid=?", r70.rowId());
+      execSql(conn, "UPDATE character_inventory SET equipped=1 WHERE rowid=?", r71.rowId());
+      execSql(conn, "UPDATE character_inventory SET slot_index=-1 WHERE rowid=?", r72.rowId());
+      execSql(conn, "UPDATE character_inventory SET slot_index=-1 WHERE rowid=?", r73.rowId());
+
+      assertThrowsIllegalArg(
+          () -> L070_GardenPlantFoodGuard.deductRow(conn, OWNER, r70, 1, true, FIXED_NOW),
+          "deductRow partial must reject row mutated to equipped=1");
+      assertThrowsIllegalArg(
+          () -> L070_GardenPlantFoodGuard.deductRow(conn, OWNER, r71, 2, true, FIXED_NOW),
+          "deductRow exact must reject row mutated to equipped=1");
+      assertThrowsIllegalArg(
+          () -> L070_GardenPlantFoodGuard.deductRow(conn, OWNER, r72, 1, true, FIXED_NOW),
+          "deductRow partial must reject row mutated to slot_index=-1");
+      assertThrowsIllegalArg(
+          () -> L070_GardenPlantFoodGuard.deductRow(conn, OWNER, r73, 2, true, FIXED_NOW),
+          "deductRow exact must reject row mutated to slot_index=-1");
+
+      assertEq(4, queryRowCount(conn), "mutated rows must not be deleted");
+      assertEq(5, queryStackByRowId(conn, r70.rowId()), "equipped partial stack intact");
+      assertEq(2, queryStackByRowId(conn, r71.rowId()), "equipped exact stack intact");
+      assertEq(5, queryStackByRowId(conn, r72.rowId()), "negative-slot partial stack intact");
+      assertEq(2, queryStackByRowId(conn, r73.rowId()), "negative-slot exact stack intact");
+    }
+  }
+
+  private static void testDeductRowRejectsExpiredMutation() throws Exception {
+    try (Connection conn = openDb(true)) {
+      insertItem(conn, 74, "Item_Plant_Food_ExpPart", 5, 0, fmt(FIXED_NOW + 600L));
+      insertItem(conn, 75, "Item_Plant_Food_ExpExact", 2, 0, fmt(FIXED_NOW + 600L));
+
+      PlantFoodRow r74 =
+          L070_GardenPlantFoodGuard.findValidPlantFoodRow(conn, OWNER, TAB, 74, 1, FIXED_NOW);
+      PlantFoodRow r75 =
+          L070_GardenPlantFoodGuard.findValidPlantFoodRow(conn, OWNER, TAB, 75, 2, FIXED_NOW);
+
+      execSql(
+          conn,
+          "UPDATE character_inventory SET expire_time='2020-01-01 00:00:00' WHERE rowid=?",
+          r74.rowId());
+      execSql(
+          conn,
+          "UPDATE character_inventory SET expire_time='2020-01-01 00:00:00' WHERE rowid=?",
+          r75.rowId());
+
+      assertThrowsIllegalArg(
+          () -> L070_GardenPlantFoodGuard.deductRow(conn, OWNER, r74, 1, true, FIXED_NOW),
+          "deductRow partial epoch mode must reject row mutated to expired");
+      assertThrowsIllegalArg(
+          () -> L070_GardenPlantFoodGuard.deductRow(conn, OWNER, r75, 2, true, FIXED_NOW),
+          "deductRow exact epoch mode must reject row mutated to expired");
+      assertThrowsIllegalArg(
+          () -> L070_GardenPlantFoodGuard.deductRow(conn, OWNER, r74, 1, true, 0L),
+          "deductRow partial wall-clock mode must reject row mutated to expired");
+      assertThrowsIllegalArg(
+          () -> L070_GardenPlantFoodGuard.deductRow(conn, OWNER, r75, 2, true, 0L),
+          "deductRow exact wall-clock mode must reject row mutated to expired");
+
+      assertEq(2, queryRowCount(conn), "expired rows must not be deleted");
+      assertEq(5, queryStackByRowId(conn, r74.rowId()), "expired partial stack intact");
+      assertEq(2, queryStackByRowId(conn, r75.rowId()), "expired exact stack intact");
     }
   }
 
@@ -341,6 +459,30 @@ public final class L070_GardenPlantFoodFuzzTest {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
       }
+    }
+  }
+
+  private static int queryRowCount(Connection conn) throws SQLException {
+    try (Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM character_inventory")) {
+      return rs.next() ? rs.getInt(1) : 0;
+    }
+  }
+
+  private static int queryStackByRowId(Connection conn, long rowId) throws SQLException {
+    try (PreparedStatement ps =
+        conn.prepareStatement("SELECT stack_count FROM character_inventory WHERE rowid=?")) {
+      ps.setLong(1, rowId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static void execSql(Connection conn, String sql, long rowId) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, rowId);
+      ps.executeUpdate();
     }
   }
 
