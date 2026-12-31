@@ -1,0 +1,337 @@
+/* 【模块职责】无头自包含单测：验证传送门二维近距校验原语、关卡图构造/链接不变量与迷宫/限时任务缺文件守卫。
+ * 【上游入口与下游输出】直接驱动 StagePortals、StageGraph、UniversalStageCatalog、ParallelMazeReader 与 SpecialTimeAttackCatalog。
+ * 【线程模型与不变量】全部临时 XML 与目录隔离在 /tmp 下并在 finally 清理，不依赖外部私有资源包或数据库。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】新增门距、图构造或目录完整性规则时同步补齐正反例并重跑本测试。
+ */
+
+package org.jfzr.hardening;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.jfzr.world.stage.ParallelMazeReader;
+import org.jfzr.world.stage.SpecialTimeAttackCatalog;
+import org.jfzr.world.stage.StageGraph;
+import org.jfzr.world.stage.StageGraph.Gate;
+import org.jfzr.world.stage.StageGraph.Point;
+import org.jfzr.world.stage.StageGraph.Sector;
+import org.jfzr.world.stage.StageGraph.Vector;
+import org.jfzr.world.stage.StagePortals;
+import org.jfzr.world.stage.UniversalStageCatalog;
+import org.jfzr.world.stage.WaveDependencies;
+
+public final class L143PortalAndGraphGuardTest {
+  private static int checks;
+
+  private L143PortalAndGraphGuardTest() {}
+
+  public static void main(String[] args) throws Exception {
+    testWithinGateReach();
+    testStageGraphInvariants();
+    testStageGraphReaderLinks();
+    testParallelMazeMissingAndValidSources();
+    testSpecialTimeAttackMissingAndValidSources();
+    System.out.println("PASS L143PortalAndGraphGuardTest checks=" + checks);
+  }
+
+  private static void testWithinGateReach() {
+    var gates = Map.of(
+        "GateStd", new Gate("GateStd", new Point(10.0, 20.0), new Vector(0, 0, 1), 3.0),
+        "GateNullRadius", new Gate("GateNullRadius", new Point(0.0, 0.0), new Vector(0, 0, 1), null),
+        "GateZeroRadius", new Gate("GateZeroRadius", new Point(0.0, 0.0), new Vector(0, 0, 1), 0.0),
+        "GateNegRadius", new Gate("GateNegRadius", new Point(0.0, 0.0), new Vector(0, 0, 1), -1.0));
+    var stage = stageWith("StageReach", "S1", 0, 0, Map.of("S1", sector("S1", gates)));
+
+    check(StagePortals.withinGateReach(stage, "S1", "GateStd", 10.0, 20.0, 0.5),
+        "门中心坐标应在可达范围内");
+    check(StagePortals.withinGateReach(stage, "S1", "GateStd", 13.0, 24.0, 2.0),
+        "欧氏距离恰好等于 radius + tolerance 应通过");
+    check(!StagePortals.withinGateReach(stage, "S1", "GateStd", 13.0, 24.1, 2.0),
+        "超出 radius + tolerance 的坐标应拒绝");
+
+    double fallback = StagePortals.DEFAULT_GATE_RADIUS;
+    check(StagePortals.withinGateReach(stage, "S1", "GateNullRadius", fallback, 0.0, 0.0),
+        "缺省半径应按安全正容差兜底");
+    check(!StagePortals.withinGateReach(stage, "S1", "GateNullRadius", fallback + 0.5, 0.0, 0.0),
+        "缺省半径兜底边界外应拒绝");
+    check(StagePortals.withinGateReach(stage, "S1", "GateZeroRadius", fallback + 0.5, 0.0, 0.5),
+        "零半径应按安全正容差叠加 tolerance 兜底");
+    check(!StagePortals.withinGateReach(stage, "S1", "GateNegRadius", 0.0, 0.0, 5.0),
+        "负半径门几何应直接拒绝");
+
+    check(!StagePortals.withinGateReach(stage, "S1", "GateStd", Double.NaN, 20.0, 1.0),
+        "NaN x 坐标必须拒绝");
+    check(!StagePortals.withinGateReach(stage, "S1", "GateStd", 10.0, Double.POSITIVE_INFINITY, 1.0),
+        "Infinity z 坐标必须拒绝");
+    check(!StagePortals.withinGateReach(stage, "S1", "GateStd", 10.0, 20.0, Double.NaN),
+        "NaN tolerance 必须拒绝");
+    check(!StagePortals.withinGateReach(stage, "S1", "GateStd", 10.0, 20.0, -0.1),
+        "负 tolerance 必须拒绝");
+    check(!StagePortals.withinGateReach(stage, "Unknown", "GateStd", 10.0, 20.0, 1.0),
+        "未知扇区必须拒绝");
+    check(!StagePortals.withinGateReach(stage, "S1", "UnknownGate", 10.0, 20.0, 1.0),
+        "未知门必须拒绝");
+    check(!StagePortals.withinGateReach(null, "S1", "GateStd", 10.0, 20.0, 1.0),
+        "空 StageGraph 必须拒绝");
+  }
+
+  private static void testStageGraphInvariants() {
+    var s1 = sector("S1", Map.of());
+    var valid = stageWith("StageValid", "S1", 0, 0, Map.of("S1", s1));
+    check("S1".equals(valid.start()), "合法 start 扇区应允许构造");
+
+    var emptySectors = stageWith("StageEmpty", "GhostStart", 0, 0, Map.of());
+    check(emptySectors.sectors().isEmpty(), "空扇区测试夹具应兼容 start 判空");
+
+    var blankStart = stageWith("StageBlankStart", "", 0, 0, Map.of("S1", s1));
+    check("".equals(blankStart.start()), "空 start 测试夹具应允许构造");
+
+    expectThrows(IllegalArgumentException.class,
+        () -> stageWith("StageMissingStart", "MissingSector", 0, 0, Map.of("S1", s1)),
+        "缺失 start 扇区应拒绝构造");
+    expectThrows(IllegalArgumentException.class,
+        () -> stageWith("StageNegTime", "S1", -1, 0, Map.of("S1", s1)),
+        "负 timeAttackSeconds 应拒绝构造");
+    expectThrows(IllegalArgumentException.class,
+        () -> stageWith("StageNegDeaths", "S1", 0, -2, Map.of("S1", s1)),
+        "负 fatalPlayerDeaths 应拒绝构造");
+  }
+
+  private static void testStageGraphReaderLinks() throws Exception {
+    String twoEndpoints = """
+        <item><StageId value="LinkStage"/><SectorId value="S1"/><WarpGateId value="G1"/></item>
+        <item><StageId value="LinkStage"/><SectorId value="S2"/><WarpGateId value="G2"/></item>
+        """;
+    var okCatalog = loadTempStageCatalog(stageXml(twoEndpoints));
+    check(okCatalog.stage("LinkStage") != null && okCatalog.stage("LinkStage").links().size() == 1,
+        "合法双端不同端点链接应解析成功");
+
+    String emptyEndpoints = "";
+    expectThrows(IllegalStateException.class,
+        () -> loadTempStageCatalog(stageXml(emptyEndpoints)),
+        "0 端点 WarpGateLinkInfos 应拒绝加载");
+
+    String singleEndpoint = """
+        <item><StageId value="LinkStage"/><SectorId value="S1"/><WarpGateId value="G1"/></item>
+        """;
+    expectThrows(IllegalStateException.class,
+        () -> loadTempStageCatalog(stageXml(singleEndpoint)),
+        "单端点 WarpGateLinkInfos 应拒绝加载");
+
+    String threeEndpoints = """
+        <item><StageId value="LinkStage"/><SectorId value="S1"/><WarpGateId value="G1"/></item>
+        <item><StageId value="LinkStage"/><SectorId value="S2"/><WarpGateId value="G2"/></item>
+        <item><StageId value="LinkStage"/><SectorId value="S2"/><WarpGateId value="G3"/></item>
+        """;
+    expectThrows(IllegalStateException.class,
+        () -> loadTempStageCatalog(stageXml(threeEndpoints)),
+        "3 端点 WarpGateLinkInfos 应拒绝加载");
+
+    String selfLoop = """
+        <item><StageId value="LinkStage"/><SectorId value="S1"/><WarpGateId value="G1"/></item>
+        <item><StageId value="LinkStage"/><SectorId value="S1"/><WarpGateId value="G1"/></item>
+        """;
+    expectThrows(IllegalStateException.class,
+        () -> loadTempStageCatalog(stageXml(selfLoop)),
+        "重复自环 WarpGateLinkInfos 应拒绝加载");
+  }
+
+  private static void testParallelMazeMissingAndValidSources() throws Exception {
+    Path dir = Files.createTempDirectory("l143-maze-guard-");
+    try {
+      check(ParallelMazeReader.missingPointSources(dir).size() == 2,
+          "空目录应报告 2 份缺失的 ParallelMaze 积分源文件");
+      expectThrows(IllegalStateException.class,
+          () -> ParallelMazeReader.requirePointSources(dir),
+          "缺文件时 requirePointSources 应抛出 IllegalStateException");
+      expectThrows(IllegalStateException.class,
+          () -> ParallelMazeReader.readPointsStrict(dir),
+          "缺文件时 readPointsStrict 应抛出 IllegalStateException");
+
+      Path itemDir = dir.resolve("Item");
+      Files.createDirectories(itemDir);
+      Files.writeString(itemDir.resolve("Consume_CN.xml"), consumeXml(), StandardCharsets.UTF_8);
+      check(ParallelMazeReader.missingPointSources(dir).size() == 1,
+          "仅存在 Consume_CN.xml 时应报告 1 份缺失文件");
+      expectThrows(IllegalStateException.class,
+          () -> ParallelMazeReader.readPointsStrict(dir),
+          "仅存在部分文件时 readPointsStrict 仍应拒绝");
+
+      Files.writeString(itemDir.resolve("ItemBundleDropInfo.xml"), bundleDropXml(),
+          StandardCharsets.UTF_8);
+      check(ParallelMazeReader.missingPointSources(dir).isEmpty(),
+          "两份积分 XML 齐备时缺失列表应为空");
+      ParallelMazeReader.requirePointSources(dir);
+      var points = ParallelMazeReader.readPointsStrict(dir);
+      check(points.size() == 1 && points.get("BundlePoint10").value() == 10,
+          "严格读取应解析出固定积分 10 的有效映射");
+    } finally {
+      deleteTempDir(dir);
+    }
+  }
+
+  private static void testSpecialTimeAttackMissingAndValidSources() throws Exception {
+    Path dir = Files.createTempDirectory("l143-sta-guard-");
+    try {
+      var lenient = SpecialTimeAttackCatalog.load(dir, null);
+      check(!lenient.hasLoadedSources() && lenient.rules().isEmpty(),
+          "离线宽松加载缺失目录应保持兼容且标记 hasLoadedSources=false");
+      expectThrows(IllegalStateException.class,
+          lenient::requireLoadedSources,
+          "空载目录调用 requireLoadedSources 应抛出 IllegalStateException");
+      expectThrows(IllegalStateException.class,
+          () -> SpecialTimeAttackCatalog.loadStrict(dir, null),
+          "缺失资源目录调用 loadStrict 应抛出 IllegalStateException");
+
+      Path preventLeave = dir.resolve("PreventLeave");
+      Files.createDirectories(preventLeave);
+      Files.writeString(preventLeave.resolve("SpecialTimeAttackInfo.xml"), specialTimeAttackXml(),
+          StandardCharsets.UTF_8);
+
+      var strict = SpecialTimeAttackCatalog.loadStrict(dir, null);
+      check(strict.hasLoadedSources() && strict.xmlRows() == 1 && strict.rules().containsKey("STA_01"),
+          "存在有效 XML 时 loadStrict 应成功并标记已加载来源");
+      strict.requireLoadedSources();
+    } finally {
+      deleteTempDir(dir);
+    }
+  }
+
+  private static UniversalStageCatalog loadTempStageCatalog(String xml) throws Exception {
+    Path dir = Files.createTempDirectory("l143-stage-link-");
+    try {
+      Path stageDir = dir.resolve("Common/Database/Stage");
+      Files.createDirectories(stageDir);
+      Files.writeString(stageDir.resolve("LinkStage.xml"), xml, StandardCharsets.UTF_8);
+      return UniversalStageCatalog.load(dir, null);
+    } finally {
+      deleteTempDir(dir);
+    }
+  }
+
+  private static StageGraph stageWith(
+      String id, String start, int timeAttackSeconds, int fatalDeaths, Map<String, Sector> sectors) {
+    return new StageGraph("fixture", id, "STAGE", "", 1, start, 0, -1, timeAttackSeconds, 0.0,
+        fatalDeaths, Set.of(), Map.of(), Map.of(), Set.of("normal"), sectors, List.of());
+  }
+
+  private static Sector sector(String id, Map<String, Gate> gates) {
+    return new Sector(id, "Map_" + id, false, 0.0, null, gates, List.of(), Map.of(),
+        new WaveDependencies(List.of(), List.of(), Set.of(), Set.of(), Set.of()));
+  }
+
+  private static String stageXml(String linkItems) {
+    return """
+        <?xml version="1.0" encoding="utf-8"?>
+        <allm><Stage><item type="Apple::Sdb::StageInfo">
+          <Id value="LinkStage"/>
+          <StageType value="STAGE"/>
+          <StartingSectorId value="S1"/>
+          <Sectors>
+            <item type="Apple::Sdb::Sector">
+              <Id value="S1"/><SectorPath value="Map1"/><SectorCenterPosition value="(0,0,0)"/>
+              <WarpGates><item><Id value="G1"/><Position value="(0,0)"/><Direction value="(0,0,1)"/></item></WarpGates>
+            </item>
+            <item type="Apple::Sdb::Sector">
+              <Id value="S2"/><SectorPath value="Map2"/><SectorCenterPosition value="(0,0,0)"/>
+              <WarpGates><item><Id value="G2"/><Position value="(5,0)"/><Direction value="(0,0,1)"/></item></WarpGates>
+            </item>
+          </Sectors>
+          <WarpGateLinkInfos><item><Warpgates>
+        """ + linkItems + """
+          </Warpgates></item></WarpGateLinkInfos>
+        </item></Stage></allm>
+        """;
+  }
+
+  private static String consumeXml() {
+    return """
+        <?xml version="1.0" encoding="utf-8"?>
+        <allm><Consume><item>
+          <Id value="PointItem10"/>
+          <AutoPickUp value="true"/>
+          <AutoUseWhenPickUp value="true"/>
+          <UsableInfo>
+            <UseEffect value="PARALLEL_MAZE_POINT"/>
+            <Params><item><key value="Value"/><value value="10"/></item></Params>
+          </UsableInfo>
+        </item></Consume></allm>
+        """;
+  }
+
+  private static String bundleDropXml() {
+    return """
+        <?xml version="1.0" encoding="utf-8"?>
+        <allm><ItemBundleDropInfo><item>
+          <Id value="BundlePoint10"/>
+          <ItemDrop>
+            <DropCount value="1"/>
+            <DropNothingProbability value="0"/>
+            <SurelyDropItems><item><ItemId value="PointItem10"/></item></SurelyDropItems>
+          </ItemDrop>
+        </item></ItemBundleDropInfo></allm>
+        """;
+  }
+
+  private static String specialTimeAttackXml() {
+    return """
+        <?xml version="1.0" encoding="utf-8"?>
+        <allm><SpecialTimeAttackInfo><item>
+          <Id value="STA_01"/>
+          <Name value="TestMission"/>
+          <Desc value="TestDesc"/>
+          <TimeAttackGroup value="GroupA"/>
+          <Condition>
+            <MissionType value="CLEAR_STAGE"/>
+            <LevelRange value="(1,70)"/>
+            <SpentFatigue value="0"/>
+            <LimitHour value="2"/>
+            <TimeAttackLevel value="1"/>
+          </Condition>
+          <Reward/>
+        </item></SpecialTimeAttackInfo></allm>
+        """;
+  }
+
+  private static void check(boolean condition, String message) {
+    if (!condition) {
+      throw new AssertionError("Assertion failed: " + message);
+    }
+    checks++;
+  }
+
+  @FunctionalInterface
+  private interface ThrowingRunnable {
+    void run() throws Exception;
+  }
+
+  private static void expectThrows(
+      Class<? extends Throwable> expected, ThrowingRunnable action, String message) {
+    try {
+      action.run();
+    } catch (Throwable thrown) {
+      if (expected.isInstance(thrown)) {
+        checks++;
+        return;
+      }
+      throw new AssertionError(
+          message + " (expected " + expected.getSimpleName() + ", got " + thrown + ")", thrown);
+    }
+    throw new AssertionError(message + " (expected " + expected.getSimpleName() + ", got none)");
+  }
+
+  private static void deleteTempDir(Path dir) throws Exception {
+    if (!Files.exists(dir)) {
+      return;
+    }
+    try (var walk = Files.walk(dir)) {
+      for (Path path : walk.sorted(Comparator.reverseOrder()).toList()) {
+        Files.deleteIfExists(path);
+      }
+    }
+  }
+}
