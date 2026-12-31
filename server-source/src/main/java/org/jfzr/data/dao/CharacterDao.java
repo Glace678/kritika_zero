@@ -567,7 +567,8 @@ public final class CharacterDao {
         "UPDATE game_character SET delete_at = NULL, updated_at = ? "
             + "WHERE id = ? AND delete_at = ? "
             + "AND NOT EXISTS (SELECT 1 FROM game_character active "
-            + "WHERE active.name = ? AND active.delete_at IS NULL)";
+            + "WHERE LOWER(active.name) = LOWER(?) "
+            + "AND (active.delete_at IS NULL OR trim(active.delete_at) = ''))";
     try (PreparedStatement update = connection.prepareStatement(sql)) {
       update.setString(1, DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(now));
       update.setLong(2, target.id());
@@ -818,8 +819,8 @@ public final class CharacterDao {
     }
     String sql =
         "SELECT 1 FROM game_character "
-            + "WHERE (name = ? AND (delete_at IS NULL OR trim(delete_at) = '')) "
-            + "OR (account_id = ? AND name = ?) LIMIT 1";
+            + "WHERE (LOWER(name) = LOWER(?) AND (delete_at IS NULL OR trim(delete_at) = '')) "
+            + "OR (account_id = ? AND LOWER(name) = LOWER(?)) LIMIT 1";
     try (Connection currentConnection = this.db.open();
         PreparedStatement currentStatement = currentConnection.prepareStatement(sql)) {
       currentStatement.setString(1, name);
@@ -842,14 +843,14 @@ public final class CharacterDao {
     }
     String sql =
         "SELECT 1 FROM game_character ch "
-            + "WHERE (ch.name = ? AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '')) "
-            + "OR (ch.name = ? AND ch.account_id = (SELECT id FROM account WHERE login = ?)) "
+            + "WHERE (LOWER(ch.name) = LOWER(?) AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '')) "
+            + "OR (LOWER(ch.name) = LOWER(?) AND ch.account_id = (SELECT id FROM account WHERE LOWER(login) = LOWER(?))) "
             + "LIMIT 1";
     try (Connection currentConnection = this.db.open();
         PreparedStatement currentStatement = currentConnection.prepareStatement(sql)) {
       currentStatement.setString(1, name);
       currentStatement.setString(2, name);
-      currentStatement.setString(3, login);
+      currentStatement.setString(3, normalizeLogin(login));
       try (ResultSet currentRows = currentStatement.executeQuery()) {
         return currentRows.next();
       }
