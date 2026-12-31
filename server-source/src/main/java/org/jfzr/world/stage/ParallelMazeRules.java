@@ -154,10 +154,42 @@ public record ParallelMazeRules(
       int requestedAffixLevel,
       boolean requestedIntrusionItem,
       long combatPower) {
+    return verifyEntry(
+        maze,
+        stageId,
+        false,
+        Integer.MAX_VALUE,
+        requestedStep,
+        requestedAffixLevel,
+        requestedIntrusionItem,
+        combatPower);
+  }
+
+  /**
+   * 权威服务端平行迷宫入场校验：校验解锁层上限、目标迷宫预期与未开放参数，默认拒绝。
+   */
+  public static EntryCheck verifyEntry(
+      StageReferences.Maze maze,
+      String stageId,
+      boolean mazeStageExpected,
+      int maxUnlockedStep,
+      int requestedStep,
+      int requestedAffixLevel,
+      boolean requestedIntrusionItem,
+      long combatPower) {
     if (requestedAffixLevel < 0) {
       return new EntryCheck(false, "negative affix level", null, 0, 0, false);
     }
-    boolean isMazeStage = maze != null && maze.id().equals(stageId);
+    if (requestedAffixLevel != 0) {
+      return new EntryCheck(false, "unsupported parallel maze affix level", null, 0, 0, false);
+    }
+    if (requestedIntrusionItem) {
+      return new EntryCheck(false, "unsupported parallel maze intrusion item", null, 0, 0, false);
+    }
+    boolean isMazeStage = maze != null && stageId != null && maze.id().equals(stageId);
+    if (mazeStageExpected && !isMazeStage) {
+      return new EntryCheck(false, "parallel maze configuration unavailable", null, 0, 0, false);
+    }
     if (!isMazeStage) {
       if (requestedStep != 0) {
         return new EntryCheck(false, "parallel maze step on non-maze stage", null, 0, 0, false);
@@ -166,6 +198,9 @@ public record ParallelMazeRules(
     }
     if (requestedStep <= 0 || !maze.steps().contains(requestedStep)) {
       return new EntryCheck(false, "unconfigured parallel maze step", null, 0, 0, false);
+    }
+    if (maxUnlockedStep < 1 || requestedStep > maxUnlockedStep) {
+      return new EntryCheck(false, "parallel maze step exceeds unlocked limit", null, 0, 0, false);
     }
     Step step = maze.rules().levels().get(requestedStep);
     if (step == null) {
