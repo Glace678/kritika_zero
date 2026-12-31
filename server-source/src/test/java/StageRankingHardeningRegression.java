@@ -1000,6 +1000,7 @@ public final class StageRankingHardeningRegression {
       verifyExpeditionAndTournamentReadOnlyQueries(dir);
       verifyRankWireAndPersistence(dir);
       verifyChaosTowerVipAndMentorE2E(dir);
+      verifyG12BridgeBatchCatchUpAndSubSecondClearTime(dir);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
@@ -1447,6 +1448,193 @@ public final class StageRankingHardeningRegression {
           "0x7FA3 mentor my-rank contains graduated mentor entry");
     } finally {
       Files.deleteIfExists(e2eDbPath);
+    }
+  }
+
+  private static void verifyG12BridgeBatchCatchUpAndSubSecondClearTime(Path dir) throws Exception {
+    Path bridgeDbPath = dir.resolve("g12_bridge_batch_subsec.db");
+    try (Database db = new Database(bridgeDbPath.toString())) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE game_character ("
+                + "id INTEGER PRIMARY KEY, name TEXT, class_id INTEGER, level INTEGER)");
+        st.execute(
+            "CREATE TABLE stage_clear_commit("
+                + "character_id INTEGER NOT NULL, run_id TEXT NOT NULL, stage_id TEXT NOT NULL, "
+                + "difficulty TEXT NOT NULL, clear_time_sec REAL NOT NULL, clear_exp INTEGER NOT NULL, "
+                + "clear_gold INTEGER NOT NULL, body_hash TEXT NOT NULL, "
+                + "committed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+                + "PRIMARY KEY(character_id, run_id))");
+        conn.setAutoCommit(false);
+        try (PreparedStatement chPs = conn.prepareStatement(
+                "INSERT INTO game_character(id, name, class_id, level) VALUES (?, ?, ?, ?)");
+            PreparedStatement clrPs = conn.prepareStatement(
+                "INSERT INTO stage_clear_commit "
+                    + "(character_id, run_id, stage_id, difficulty, clear_time_sec, clear_exp, clear_gold, body_hash) "
+                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?)")) {
+          // Dirty rows must not cause infinite loop in batch catch-up
+          clrPs.setInt(1, 0);
+          clrPs.setString(2, "dirty-char-0");
+          clrPs.setString(3, "Arena_Stage01");
+          clrPs.setString(4, "INFINITE_1");
+          clrPs.setDouble(5, 10.0);
+          clrPs.setLong(6, 1000L);
+          clrPs.setLong(7, 1000L);
+          clrPs.setString(8, "h-dirty-0");
+          clrPs.addBatch();
+
+          clrPs.setInt(1, 60_999);
+          clrPs.setString(2, "   ");
+          clrPs.setString(3, "Arena_Stage01");
+          clrPs.setString(4, "INFINITE_1");
+          clrPs.setDouble(5, 10.0);
+          clrPs.setLong(6, 1000L);
+          clrPs.setLong(7, 1000L);
+          clrPs.setString(8, "h-dirty-blank");
+          clrPs.addBatch();
+
+          // 150 filler commits (> SYNC_BATCH_LIMIT=128) ahead of target character
+          for (int i = 1; i <= 150; i++) {
+            int cid = 60_000 + i;
+            chPs.setInt(1, cid);
+            chPs.setString(2, "Filler_" + i);
+            chPs.setInt(3, 1);
+            chPs.setInt(4, 60);
+            chPs.addBatch();
+
+            clrPs.setInt(1, cid);
+            clrPs.setString(2, "filler-run-" + i);
+            clrPs.setString(3, "Ep01Stage01");
+            clrPs.setString(4, "MASTER");
+            clrPs.setDouble(5, 20.0 + i);
+            clrPs.setLong(6, 1000L);
+            clrPs.setLong(7, 500L);
+            clrPs.setString(8, "h-f-" + i);
+            clrPs.addBatch();
+          }
+
+          // Target character appended after 150 filler rows
+          chPs.setInt(1, 61_001);
+          chPs.setString(2, "TailHero");
+          chPs.setInt(3, 2);
+          chPs.setInt(4, 70);
+          chPs.addBatch();
+
+          clrPs.setInt(1, 61_001);
+          clrPs.setString(2, "tail-arena-1");
+          clrPs.setString(3, "Arena_Stage01");
+          clrPs.setString(4, "INFINITE_7");
+          clrPs.setDouble(5, 18.5);
+          clrPs.setLong(6, 5000L);
+          clrPs.setLong(7, 4000L);
+          clrPs.setString(8, "h-tail-a");
+          clrPs.addBatch();
+
+          clrPs.setInt(1, 61_001);
+          clrPs.setString(2, "tail-wave-1");
+          clrPs.setString(3, "MonsterWave_Stage01");
+          clrPs.setString(4, "INFINITE_9");
+          clrPs.setDouble(5, 22.0);
+          clrPs.setLong(6, 6000L);
+          clrPs.setLong(7, 5000L);
+          clrPs.setString(8, "h-tail-w");
+          clrPs.addBatch();
+
+          chPs.executeBatch();
+          clrPs.executeBatch();
+        }
+        conn.commit();
+      }
+
+      // Single syncPendingClears call must catch up all 152 valid rows across batches
+      int syncedFirst = StageG12LifecycleBridge.syncPendingClears(dao, null);
+      check(syncedFirst == 152, "single syncPendingClears caught up 152 rows beyond 128 limit: " + syncedFirst);
+      int syncedAgain = StageG12LifecycleBridge.syncPendingClears(dao, null);
+      check(syncedAgain == 0, "repeat syncPendingClears returns 0 without looping on dirty rows");
+
+      StageRankingStore.StageRankPage tailArena =
+          StageRankingStore.searchPlayer(dao, StageRankingStore.BOARD_ARENA, 61_001, "TailHero", 10);
+      check(tailArena.targetEntry() != null
+          && tailArena.targetEntry().clearSectorCount() == 7
+          && tailArena.targetEntry().clearTimeMs() == 18_500L,
+          "TailHero arena record synced past 128 batch boundary");
+
+      StageRankingStore.StageRankPage tailWave =
+          StageRankingStore.searchPlayer(dao, StageRankingStore.BOARD_MONSTER_WAVE, 61_001, "TailHero", 10);
+      check(tailWave.targetEntry() != null
+          && tailWave.targetEntry().clearSectorCount() == 9
+          && tailWave.targetEntry().clearTimeMs() == 22_000L,
+          "TailHero monster wave record synced past 128 batch boundary");
+
+      // Verify single canonical ARENA_GRADED progress row (no duplicate raw stage_id write)
+      try (Connection conn = db.open();
+          PreparedStatement ps = conn.prepareStatement(
+              "SELECT stage_id, cleared_sectors FROM g12_graded_stage_progress WHERE character_id = 61001");
+          ResultSet rs = ps.executeQuery()) {
+        int rowCount = 0;
+        String gradedStage = "";
+        int gradedSectors = 0;
+        while (rs.next()) {
+          rowCount++;
+          gradedStage = rs.getString(1);
+          gradedSectors = rs.getInt(2);
+        }
+        check(rowCount == 1
+            && StageGradedRewardStore.DEFAULT_GRADED_STAGE.equals(gradedStage)
+            && gradedSectors == 7,
+            "arena clear writes single canonical ARENA_GRADED progress row");
+      }
+
+      // Sub-second (0.45s -> 1000ms), non-positive (<=0 -> 0ms), and overflow (>MAX -> MAX_CLEAR_TIME_MS)
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO game_character(id, name, class_id, level) VALUES "
+                + "(61002, 'SubSecHero', 3, 70), "
+                + "(61003, 'ZeroTimeHero', 1, 65), "
+                + "(61004, 'OverflowTimeHero', 2, 68)");
+        st.execute(
+            "INSERT INTO stage_clear_commit "
+                + "(character_id, run_id, stage_id, difficulty, clear_time_sec, clear_exp, clear_gold, body_hash) VALUES "
+                + "(61002, 'sub-arena', 'Arena_Stage01', 'INFINITE_5', 0.45, 4000, 3000, 'h-sub-a'), "
+                + "(61002, 'sub-wave', 'MonsterWave_Stage01', 'INFINITE_6', 0.45, 5000, 4000, 'h-sub-w'), "
+                + "(61003, 'zero-arena', 'Arena_Stage01', 'INFINITE_3', 0.0, 2000, 1000, 'h-zero-a'), "
+                + "(61003, 'neg-wave', 'MonsterWave_Stage01', 'INFINITE_3', -2.5, 2000, 1000, 'h-neg-w'), "
+                + "(61004, 'huge-arena', 'Arena_Stage01', 'INFINITE_4', 999999.0, 3000, 2000, 'h-huge-a')");
+      }
+
+      int syncedBoundary = StageG12LifecycleBridge.syncPendingClears(dao, null);
+      check(syncedBoundary == 5, "boundary clear_time_sec rows synced: " + syncedBoundary);
+
+      StageRankingStore.StageRankPage subArena =
+          StageRankingStore.searchPlayer(dao, StageRankingStore.BOARD_ARENA, 61_002, "SubSecHero", 10);
+      check(subArena.targetEntry() != null
+          && subArena.targetEntry().clearTimeMs() == StageRankingStore.MIN_VALID_CLEAR_TIME_MS,
+          "0.45s arena clear ranked with clearTimeMs == 1000L");
+
+      StageRankingStore.StageRankPage subWave =
+          StageRankingStore.searchPlayer(dao, StageRankingStore.BOARD_MONSTER_WAVE, 61_002, "SubSecHero", 10);
+      check(subWave.targetEntry() != null
+          && subWave.targetEntry().clearTimeMs() == StageRankingStore.MIN_VALID_CLEAR_TIME_MS,
+          "0.45s monster wave clear ranked with clearTimeMs == 1000L");
+
+      StageRankingStore.StageRankPage zeroArena =
+          StageRankingStore.searchPlayer(dao, StageRankingStore.BOARD_ARENA, 61_003, "ZeroTimeHero", 10);
+      check(zeroArena.targetEntry() != null && zeroArena.targetEntry().clearTimeMs() == 0L,
+          "0.0s arena clear keeps clearTimeMs == 0L");
+
+      StageRankingStore.StageRankPage negWave =
+          StageRankingStore.searchPlayer(dao, StageRankingStore.BOARD_MONSTER_WAVE, 61_003, "ZeroTimeHero", 10);
+      check(negWave.targetEntry() != null && negWave.targetEntry().clearTimeMs() == 0L,
+          "negative monster wave clear keeps clearTimeMs == 0L");
+
+      StageRankingStore.StageRankPage hugeArena =
+          StageRankingStore.searchPlayer(dao, StageRankingStore.BOARD_ARENA, 61_004, "OverflowTimeHero", 10);
+      check(hugeArena.targetEntry() != null
+          && hugeArena.targetEntry().clearTimeMs() == StageRankingStore.MAX_CLEAR_TIME_MS,
+          "overflow arena clear_time_sec clamped to MAX_CLEAR_TIME_MS");
+    } finally {
+      Files.deleteIfExists(bridgeDbPath);
     }
   }
 }

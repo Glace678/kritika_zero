@@ -26,6 +26,7 @@ public final class StageG12LifecycleBridge {
   private static final Logger log = LoggerFactory.getLogger(StageG12LifecycleBridge.class);
   public static final String CHAOS_TOWER_RANK_PROP = "jfzr.ranking.chaosTowerWrite";
   private static final int SYNC_BATCH_LIMIT = 128;
+  private static final int MAX_SYNC_BATCHES = 64;
 
   private static final String CREATE_CURSOR_TABLE_SQL =
       "CREATE TABLE IF NOT EXISTS g12_clear_sync_cursor ("
@@ -149,18 +150,31 @@ public final class StageG12LifecycleBridge {
   }
 
   private static int syncPendingInternal(P12WaveStateDao dao, int filterCharacterId, Session session) {
-    List<PendingClearRow> pending = loadPendingClears(dao, filterCharacterId);
-    if (pending.isEmpty()) {
-      return 0;
-    }
     int synced = 0;
     long nowMs = System.currentTimeMillis();
-    for (PendingClearRow row : pending) {
-      if (applyPendingRow(dao, row, session, nowMs)) {
-        synced++;
+    for (int batch = 0; batch < MAX_SYNC_BATCHES; batch++) {
+      List<PendingClearRow> pending = loadPendingClears(dao, filterCharacterId);
+      if (pending.isEmpty()) {
+        break;
+      }
+      int batchSynced = applyPendingBatch(dao, pending, session, nowMs);
+      synced += batchSynced;
+      if (pending.size() < SYNC_BATCH_LIMIT || batchSynced == 0) {
+        break;
       }
     }
     return synced;
+  }
+
+  private static int applyPendingBatch(
+      P12WaveStateDao dao, List<PendingClearRow> pending, Session session, long nowMs) {
+    int batchSynced = 0;
+    for (PendingClearRow row : pending) {
+      if (applyPendingRow(dao, row, session, nowMs)) {
+        batchSynced++;
+      }
+    }
+    return batchSynced;
   }
 
   private static List<PendingClearRow> loadPendingClears(
@@ -266,9 +280,9 @@ public final class StageG12LifecycleBridge {
       return claimSyncCursor(dao, row.characterId(), row.runId(), nowMs);
     }
     int clearedSectors = deriveClearedSectors(row.difficulty());
-    long clearTimeMs = row.clearTimeSec() > 0.0 ? Math.max(1L, Math.round(row.clearTimeSec() * 1000.0)) : 0L;
+    long clearTimeMs = normalizeClearTimeMs(row.clearTimeSec());
     int scorePoint = deriveScorePoint(clearedSectors, row.clearExp(), row.clearGold());
-    long dps = clearTimeMs > 0L ? Math.max(1L, (scorePoint * 1000L) / Math.max(1000L, clearTimeMs)) : scorePoint;
+    long dps = clearTimeMs > 0L ? Math.max(1L, (scorePoint * 1000L) / clearTimeMs) : scorePoint;
     boolean overcome = isOvercomeDifficulty(row.difficulty(), clearedSectors);
     String playerName = resolvePlayerName(row, session);
     int classType = Math.max(0, row.classType());
@@ -282,19 +296,9 @@ public final class StageG12LifecycleBridge {
           dao, row.characterId(), playerName, classType, level,
           clearedSectors, scorePoint, clearTimeMs, dps, overcome);
     } else if (isChaosTower) {
-      if (Boolean.parseBoolean(System.getProperty(CHAOS_TOWER_RANK_PROP, "true"))) {
-        try {
-          StageRankingStore.recordChaosTowerClear(
-              dao, row.characterId(), playerName, classType, level,
-              clearedSectors, scorePoint, clearTimeMs, dps, overcome);
-        } catch (RuntimeException failure) {
-          log.warn(
-              "[g12] chaos tower ranking write failed char={} stage={}: {}",
-              row.characterId(),
-              stageId,
-              failure.getMessage());
-        }
-      }
+      recordChaosTowerClearSafe(
+          dao, row.characterId(), stageId, playerName, classType, level,
+          clearedSectors, scorePoint, clearTimeMs, dps, overcome);
     } else if (isArena) {
       StageRankingStore.recordArenaClear(
           dao, row.characterId(), playerName, classType, level,
@@ -303,15 +307,43 @@ public final class StageG12LifecycleBridge {
           dao, row.characterId(), StageGradedRewardStore.DEFAULT_GRADED_STAGE,
           clearedSectors, Math.max(1, classType), clearTimeMs);
     }
-    if (!StageGradedRewardStore.DEFAULT_GRADED_STAGE.equals(stageId)) {
-      StageGradedRewardStore.recordGradedClear(
-          dao, row.characterId(), stageId, clearedSectors, Math.max(1, classType), clearTimeMs);
-    }
     boolean claimed = claimSyncCursor(dao, row.characterId(), row.runId(), nowMs);
     if (claimed && isArena) {
       dao.incrementProgressionLevel(row.characterId(), "arena_clear_count", stageId, 1);
     }
     return claimed;
+  }
+
+  private static void recordChaosTowerClearSafe(
+      P12WaveStateDao dao, int characterId, String stageId, String playerName, int classType,
+      int level, int clearedSectors, int scorePoint, long clearTimeMs, long dps, boolean overcome) {
+    if (!Boolean.parseBoolean(System.getProperty(CHAOS_TOWER_RANK_PROP, "true"))) {
+      return;
+    }
+    try {
+      StageRankingStore.recordChaosTowerClear(
+          dao, characterId, playerName, classType, level,
+          clearedSectors, scorePoint, clearTimeMs, dps, overcome);
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[g12] chaos tower ranking write failed char={} stage={}: {}",
+          characterId,
+          stageId,
+          failure.getMessage());
+    }
+  }
+
+  private static long normalizeClearTimeMs(double clearTimeSec) {
+    if (!Double.isFinite(clearTimeSec) || clearTimeSec <= 0.0) {
+      return 0L;
+    }
+    double rawMs = clearTimeSec * 1000.0;
+    if (!Double.isFinite(rawMs) || rawMs >= StageRankingStore.MAX_CLEAR_TIME_MS) {
+      return StageRankingStore.MAX_CLEAR_TIME_MS;
+    }
+    long rounded = Math.round(rawMs);
+    return Math.clamp(
+        rounded, StageRankingStore.MIN_VALID_CLEAR_TIME_MS, StageRankingStore.MAX_CLEAR_TIME_MS);
   }
 
   private static boolean claimSyncCursor(
