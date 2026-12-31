@@ -20,23 +20,36 @@ public final class PvpLeaveRoomRegression {
   private PvpLeaveRoomRegression() {}
 
   public static void main(String[] args) throws Exception {
-    Path dir = Files.createTempDirectory("pvp-leave-room-test-");
+    runSuite("ranked-leave-", PvpLeaveRoomRegression::testRankedPlayingLeaveForfeitsAndUnblocks);
+    runSuite("unranked-leave-", PvpLeaveRoomRegression::testUnrankedPlayingLeaveSettlesWithoutRatingChange);
+    runSuite("waiting-host-", PvpLeaveRoomRegression::testWaitingHostLeaveTransfersHost);
+    runSuite("waiting-last-", PvpLeaveRoomRegression::testWaitingLastMemberLeaveSettlesRoom);
+    runSuite("leave-queue-", PvpLeaveRoomRegression::testLeaveRoomDoesNotDeleteMatchQueue);
+    runSuite("host-balance-", PvpLeaveRoomRegression::testWaitingHostTransferAutoBalancesNewJoinerAndCanStart);
+    runSuite("party-host-", PvpLeaveRoomRegression::testWaitingPartyHostLeavePromotesNewHostToTeam1WithoutNewJoiner);
+    runSuite("spectator-", PvpLeaveRoomRegression::testSpectatorDoesNotBlockCountdownOrForfeit);
+    runSuite("finals-wait-", PvpLeaveRoomRegression::testFinalsWaitingLeaveResetsBindingAndAllowsReentryToCrown);
+    runSuite("finals-dirty-", PvpLeaveRoomRegression::testFinalsDirtySettledRoomBindingSelfHealsOnReentry);
+    runSuite("finals-play-", PvpLeaveRoomRegression::testFinalsPlayingLeaveStillForfeitsAndAdvances);
+    System.out.println("PASS: PvpLeaveRoomRegression (all 11 suites passed)");
+  }
+
+  @FunctionalInterface
+  private interface Suite {
+    void run(P12WaveStateDao dao) throws Exception;
+  }
+
+  private static void runSuite(String prefix, Suite suite) throws Exception {
+    Path dir = Files.createTempDirectory("pvp-leave-room-" + prefix);
     Path dbPath = dir.resolve("pvp_leave_room.db");
     try (Database db = new Database(dbPath.toString())) {
-      P12WaveStateDao dao = new P12WaveStateDao(db);
-      testRankedPlayingLeaveForfeitsAndUnblocks(dao);
-      testUnrankedPlayingLeaveSettlesWithoutRatingChange(dao);
-      testWaitingHostLeaveTransfersHost(dao);
-      testWaitingLastMemberLeaveSettlesRoom(dao);
-      testLeaveRoomDoesNotDeleteMatchQueue(dao);
-      testWaitingHostTransferAutoBalancesNewJoinerAndCanStart(dao);
-      testWaitingPartyHostLeavePromotesNewHostToTeam1WithoutNewJoiner(dao);
-      testSpectatorDoesNotBlockCountdownOrForfeit(dao);
+      suite.run(new P12WaveStateDao(db));
     } finally {
       Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: PvpLeaveRoomRegression (all 7 suites passed)");
   }
 
   private static void testRankedPlayingLeaveForfeitsAndUnblocks(P12WaveStateDao dao) throws Exception {
@@ -331,6 +344,184 @@ public final class PvpLeaveRoomRegression {
         "ranked leaver recorded as loser despite spectator");
     check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + rLeaver) < 1500,
         "ranked leaver rating penalized despite spectator");
+  }
+
+  private static void testFinalsWaitingLeaveResetsBindingAndAllowsReentryToCrown(P12WaveStateDao dao)
+      throws Exception {
+    int season = 91;
+    int playerA = 9801;
+    int playerB = 9802;
+    prepareTwoFinalists(dao, season, playerA, "FinA9801", playerB, "FinB9802", 9811, 9812);
+
+    // 场景 A：A 建房进入 WAITING 后主动离房，随后 B 与 A 二次入场并完赛加冕
+    int room1 = joinFinalsRoom(dao, season, playerA, "FinA9801");
+    check(room1 > 0, "FinA created finals room R1");
+    check("WAITING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room1)),
+        "R1 starts in WAITING");
+
+    check(Integer.valueOf(0).equals(send(dao, playerA, "FinA9801", PvpMatchService.OP_LEAVE_ROOM, new byte[0])),
+        "FinA OP_LEAVE_ROOM returns Result=0");
+    assertFinalsRoomResetAfterWaitingLeave(dao, season, room1, playerA, playerB);
+
+    // B 首次入场创建新房 R2，再模拟断线清理也应同样重置
+    int roomTemp = joinFinalsRoom(dao, season, playerB, "FinB9802");
+    check(roomTemp > 0 && roomTemp != room1, "FinB created new WAITING room after R1 reset");
+    PvpMatchService.onDisconnect(dao, playerB);
+    assertFinalsRoomResetAfterWaitingLeave(dao, season, roomTemp, playerA, playerB);
+
+    // B 与 A 依次二次入场，生成 R2 并切换为 PLAYING
+    int room2ByB = joinFinalsRoom(dao, season, playerB, "FinB9802");
+    check(room2ByB > 0 && room2ByB != room1 && room2ByB != roomTemp, "FinB created fresh room R2");
+    check("WAITING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room2ByB)),
+        "R2 is WAITING with only FinB");
+    int room2ByA = joinFinalsRoom(dao, season, playerA, "FinA9801");
+    check(room2ByA == room2ByB, "FinA joined same R2");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room2ByB)),
+        "R2 transitioned to PLAYING when both finalists entered");
+    check(findActiveRoomSql(dao, playerA) == room2ByB, "findActiveRoom(A) returns R2");
+    check(findActiveRoomSql(dao, playerB) == room2ByB, "findActiveRoom(B) returns R2");
+
+    // 正常结算后产生冠军
+    PvpMatchService.settleMatch(dao, room2ByB, playerB, playerA, false);
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room2ByB)),
+        "R2 settled");
+    check("WINNER".equals(queryStr(dao, "SELECT state FROM pvp_tournament_entry WHERE season_id="
+        + season + " AND character_id=" + playerB)), "FinB crowned WINNER");
+    check("ELIMINATED".equals(queryStr(dao, "SELECT state FROM pvp_tournament_entry WHERE season_id="
+        + season + " AND character_id=" + playerA)), "FinA marked ELIMINATED");
+  }
+
+  private static void testFinalsDirtySettledRoomBindingSelfHealsOnReentry(P12WaveStateDao dao)
+      throws Exception {
+    int season = 92;
+    int playerA = 9821;
+    int playerB = 9822;
+    prepareTwoFinalists(dao, season, playerA, "DirtyA", playerB, "DirtyB", 9831, 9832);
+
+    // 场景 B：人工构造历史脏数据（match.state='IN_ROOM' 指向一个已 SETTLED 的房间）
+    int staleRoom = joinFinalsRoom(dao, season, playerA, "DirtyA");
+    check(staleRoom > 0, "stale room created");
+    execSql(dao, "DELETE FROM pvp_room_member WHERE room_serial=" + staleRoom);
+    execSql(dao, "UPDATE pvp_room SET state='SETTLED', is_playing=0 WHERE room_serial=" + staleRoom);
+    execSql(dao, "UPDATE pvp_tournament_match SET room_serial=" + staleRoom
+        + ", state='IN_ROOM' WHERE season_id=" + season);
+    execSql(dao, "UPDATE pvp_tournament_entry SET room_serial=" + staleRoom
+        + " WHERE season_id=" + season + " AND character_id=" + playerA);
+
+    int rebuiltRoom = joinFinalsRoom(dao, season, playerB, "DirtyB");
+    check(rebuiltRoom > 0 && rebuiltRoom != staleRoom, "dirty binding rebuilt new room: " + rebuiltRoom);
+    check("WAITING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + rebuiltRoom)),
+        "rebuilt room is WAITING");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=" + staleRoom) == 0,
+        "no member inserted into stale SETTLED room");
+    check(queryInt(dao, "SELECT room_serial FROM pvp_tournament_match WHERE season_id=" + season)
+        == rebuiltRoom, "match room_serial updated to rebuilt room");
+    check(queryInt(dao, "SELECT room_serial FROM pvp_tournament_entry WHERE season_id=" + season
+        + " AND character_id=" + playerA) == 0, "other player stale entry room_serial cleared to 0");
+    check(queryInt(dao, "SELECT room_serial FROM pvp_tournament_entry WHERE season_id=" + season
+        + " AND character_id=" + playerB) == rebuiltRoom, "joining player entry room_serial updated");
+
+    int joinedA = joinFinalsRoom(dao, season, playerA, "DirtyA");
+    check(joinedA == rebuiltRoom, "DirtyA joined rebuilt room");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + rebuiltRoom)),
+        "rebuilt room transitioned to PLAYING");
+    check(findActiveRoomSql(dao, playerA) == rebuiltRoom, "findActiveRoom(DirtyA) returns rebuilt room");
+    check(findActiveRoomSql(dao, playerB) == rebuiltRoom, "findActiveRoom(DirtyB) returns rebuilt room");
+  }
+
+  private static void testFinalsPlayingLeaveStillForfeitsAndAdvances(P12WaveStateDao dao)
+      throws Exception {
+    int season = 93;
+    int playerA = 9841;
+    int playerB = 9842;
+    prepareTwoFinalists(dao, season, playerA, "PlayA", playerB, "PlayB", 9851, 9852);
+
+    // 场景 C：双方入场进入 PLAYING 后 A 离房，仍触发 recordResult 判 B 胜并推进赛程
+    int roomA = joinFinalsRoom(dao, season, playerA, "PlayA");
+    int roomB = joinFinalsRoom(dao, season, playerB, "PlayB");
+    check(roomA > 0 && roomA == roomB, "PlayA and PlayB share finals room");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + roomA)),
+        "finals room is PLAYING");
+
+    check(Integer.valueOf(0).equals(send(dao, playerA, "PlayA", PvpMatchService.OP_LEAVE_ROOM, new byte[0])),
+        "PlayA leave during PLAYING returns Result=0");
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + roomA)),
+        "finals room settled on PLAYING leave");
+    check(queryInt(dao, "SELECT winner_id FROM pvp_match_history WHERE room_serial=" + roomA) == playerB,
+        "PlayB recorded as match history winner");
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_tournament_match WHERE season_id="
+        + season)), "finals match settled");
+    check(queryInt(dao, "SELECT winner_character_id FROM pvp_tournament_match WHERE season_id="
+        + season) == playerB, "PlayB recorded as finals match winner");
+    check("WINNER".equals(queryStr(dao, "SELECT state FROM pvp_tournament_entry WHERE season_id="
+        + season + " AND character_id=" + playerB)), "PlayB advanced/crowned WINNER");
+    check("ELIMINATED".equals(queryStr(dao, "SELECT state FROM pvp_tournament_entry WHERE season_id="
+        + season + " AND character_id=" + playerA)), "PlayA marked ELIMINATED");
+  }
+
+  private static void assertFinalsRoomResetAfterWaitingLeave(
+      P12WaveStateDao dao, int season, int settledRoom, int playerA, int playerB) throws Exception {
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + settledRoom)),
+        "empty finals WAITING room marked SETTLED");
+    check(queryInt(dao, "SELECT room_serial FROM pvp_tournament_match WHERE season_id=" + season) == 0,
+        "pvp_tournament_match.room_serial reset to 0");
+    check("PENDING".equals(queryStr(dao, "SELECT state FROM pvp_tournament_match WHERE season_id="
+        + season)), "pvp_tournament_match.state reset to PENDING");
+    check(queryInt(dao, "SELECT room_serial FROM pvp_tournament_entry WHERE season_id=" + season
+        + " AND character_id=" + playerA) == 0, "playerA entry room_serial reset to 0");
+    check(queryInt(dao, "SELECT room_serial FROM pvp_tournament_entry WHERE season_id=" + season
+        + " AND character_id=" + playerB) == 0, "playerB entry room_serial reset to 0");
+  }
+
+  private static void prepareTwoFinalists(
+      P12WaveStateDao dao, int season, int playerA, String nameA, int playerB, String nameB,
+      int dummyA, int dummyB) throws Exception {
+    long now = System.currentTimeMillis();
+    PvpMatchService.configureTournamentSchedule(dao, season, "REGISTRATION", now - 60_000L, now + 600_000L, 1);
+    activateSeason(dao, season);
+    qualifyFinalist(dao, season, playerA, nameA, dummyA, "Dum" + dummyA);
+    qualifyFinalist(dao, season, playerB, nameB, dummyB, "Dum" + dummyB);
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_tournament_match WHERE season_id=" + season
+        + " AND round_number=1") == 1, "1 finals match paired for season " + season);
+  }
+
+  private static void activateSeason(P12WaveStateDao dao, int season) throws Exception {
+    execSql(dao, "INSERT INTO pvp_season_state(season_id,is_ended,ended_at,is_active,started_at) "
+        + "VALUES(" + season + ",0,0,1,1) ON CONFLICT(season_id) DO UPDATE SET is_active=1, is_ended=0");
+    execSql(dao, "UPDATE pvp_season_state SET is_active=0 WHERE season_id<>" + season);
+  }
+
+  private static void qualifyFinalist(
+      P12WaveStateDao dao, int season, int winnerId, String winnerName, int dummyId, String dummyName) {
+    check(PvpMatchService.applyTournament(dao, season, winnerId, winnerName).success(), "apply " + winnerName);
+    check(PvpMatchService.applyTournament(dao, season, dummyId, dummyName).success(), "apply " + dummyName);
+    check(PvpMatchService.joinTournamentPrelim(dao, season, winnerId, winnerName).success(),
+        "join prelim " + winnerName);
+    var res = PvpMatchService.joinTournamentPrelim(dao, season, dummyId, dummyName);
+    check(res.success() && res.roomSerial() > 0, "matched prelim for " + winnerName);
+    PvpMatchService.settleMatch(dao, res.roomSerial(), winnerId, dummyId, false);
+  }
+
+  private static int joinFinalsRoom(P12WaveStateDao dao, int season, int charId, String name)
+      throws Exception {
+    activateSeason(dao, season);
+    Map<String, Object> out = sendMap(dao, charId, name, PvpMatchService.OP_JOIN_FINALS_ROOM, new byte[0]);
+    check(Integer.valueOf(0).equals(out.get("Result")), "OP_JOIN_FINALS_ROOM ok for " + name + ": " + out);
+    return ((Number) out.get("RoomSerial")).intValue();
+  }
+
+  private static int findActiveRoomSql(P12WaveStateDao dao, int characterId) throws Exception {
+    int found = queryInt(dao, "SELECT r.room_serial FROM pvp_room r "
+        + "JOIN pvp_room_member m ON m.room_serial=r.room_serial "
+        + "WHERE m.character_id=" + characterId + " AND r.state<>'SETTLED' "
+        + "ORDER BY r.room_serial DESC LIMIT 1");
+    return Math.max(0, found);
+  }
+
+  private static void execSql(P12WaveStateDao dao, String sql) throws Exception {
+    try (Connection conn = dao.database().open(); PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.executeUpdate();
+    }
   }
 
   private static Object send(P12WaveStateDao dao, int id, String account, int op, byte[] body) {
