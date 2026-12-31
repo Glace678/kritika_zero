@@ -12,11 +12,15 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import jdk.jfr.Category;
 import jdk.jfr.Enabled;
 import jdk.jfr.Event;
@@ -33,11 +37,16 @@ import org.jfzr.physics.authored.ScenePhysics.Vector;
 
 public final class PracticeSceneRecording {
   public static final String EVENT = "org.jfzr.p14.PaidPracticeScene";
-  public static final int SCHEMA_VERSION = 1;
+  public static final int SCHEMA_VERSION = 2;
   public static final int MAX_FRAMES = 64;
   public static final int MAX_SHARDS = 128;
   public static final int MAX_VERTICES_PER_SHARD = 4096;
   public static final int MAX_FACES_PER_SHARD = 8192;
+  public static final String HMAC_KEY_ENV = "JFZR_PRACTICE_RECORDING_HMAC_KEY";
+  public static final String HMAC_KEY_PROP = "jfzr.practice.recording.hmacKey";
+  public static final int MIN_HMAC_KEY_BYTES = 32;
+  private static final String HMAC_ALGORITHM = "HmacSHA256";
+  private static final int TOP_LEVEL_FIELDS = 9;
   private static final String OPERATOR = "paid-practice-scene";
   private static final String SCOPE = "authored local scene";
   private static final int MAX_RECORDING = 64 * 1024 * 1024;
@@ -78,18 +87,23 @@ public final class PracticeSceneRecording {
   }
 
   public static String payload(long castId, Outcome outcome) {
+    return payload(castId, outcome, resolveHmacKey());
+  }
+
+  public static String payload(long castId, Outcome outcome, byte[] hmacKey) {
+    requireHmacKey(hmacKey);
     check(castId >= 0 && outcome != null, "invalid castId or outcome");
     List<Contact> contacts = outcome.contacts();
     List<Shard> shards = outcome.shards();
     check(!contacts.isEmpty() && contacts.size() <= MAX_FRAMES, "frames count out of bounds");
     check(!shards.isEmpty() && shards.size() <= MAX_SHARDS, "shards count out of bounds");
+    TrainingLabLayout.checkFrameCount(contacts.size());
+    TrainingLabLayout.checkShardCount(shards.size());
     List<Map<String, Object>> frames = encodeFrames(contacts, shards.size());
-    List<Map<String, Object>> pieces = new ArrayList<>(shards.size());
-    for (Shard shard : shards) {
-      pieces.add(mesh(shard));
-    }
+    List<Map<String, Object>> pieces = encodeShards(shards);
     Map<String, Object> body = canonicalBody(castId, frames, pieces);
     body.put("payloadSha256", TrainingLabLayout.sha256Hex(AdminSupport.json(body)));
+    body.put("payloadHmacSha256", hmacSha256Hex(AdminSupport.json(body), hmacKey));
     return AdminSupport.json(body);
   }
 
@@ -97,11 +111,13 @@ public final class PracticeSceneRecording {
     List<Map<String, Object>> frames = new ArrayList<>(contacts.size());
     long prevTick = 0;
     int prevPieces = 0;
-    for (Contact c : contacts) {
+    for (int i = 0; i < contacts.size(); i++) {
+      Contact c = contacts.get(i);
       check(c != null && c.kind() != null, "contact and kind required");
       check(c.tick() > prevTick, "frame tick must strictly increase");
       int kind = c.kind().ordinal();
       TrainingLabLayout.checkContact(kind, c.joint(), c.fragments(), prevPieces, shardCount);
+      TrainingLabLayout.checkRecordedFrame(i, c.tick(), kind, c.joint(), c.fragments());
       check(Double.isFinite(c.fraction()), "non-finite fraction");
       checkOptionalVectors(c.point(), c.impulse(), c.torque());
       frames.add(orderedMap("tick", c.tick(), "kind", kind, "joint", c.joint(),
@@ -111,6 +127,17 @@ public final class PracticeSceneRecording {
       prevPieces = c.fragments();
     }
     return frames;
+  }
+
+  private static List<Map<String, Object>> encodeShards(List<Shard> shards) {
+    List<Map<String, Object>> pieces = new ArrayList<>(shards.size());
+    double totalVolume = 0.0;
+    for (Shard shard : shards) {
+      pieces.add(mesh(shard));
+      totalVolume += TrainingLabLayout.checkClosedManifoldVolume(shard.points(), shard.faces());
+    }
+    TrainingLabLayout.checkTotalShardVolume(totalVolume);
+    return pieces;
   }
 
   private static Map<String, Object> mesh(Shard shard) {
@@ -172,35 +199,46 @@ public final class PracticeSceneRecording {
   }
 
   public static String verifyPayload(long expectedCastId, String rawJson) {
+    return verifyPayload(expectedCastId, rawJson, resolveHmacKey());
+  }
+
+  public static String verifyPayload(long expectedCastId, String rawJson, byte[] hmacKey) {
+    requireHmacKey(hmacKey);
     check(expectedCastId >= 0, "castId must be non-negative");
     check(rawJson != null && !rawJson.isEmpty() && rawJson.length() <= MAX_PAYLOAD, "payload size invalid");
     Map<String, Object> root = new JsonReader(rawJson).parseRoot();
-    check(root.size() == 8, "unexpected top-level field count");
+    check(root.size() == TOP_LEVEL_FIELDS, "unexpected top-level field count");
     check(asInt(root.get("schemaVersion"), "schemaVersion") == SCHEMA_VERSION, "unsupported schemaVersion");
     check(TrainingLabLayout.layoutDigest().equals(root.get("layoutDigest")), "layoutDigest mismatch");
     check(OPERATOR.equals(root.get("operator")), "invalid operator");
     check(SCOPE.equals(root.get("scope")), "invalid scope");
     long castId = asLong(root.get("castId"), "castId");
     check(castId == expectedCastId, "castId mismatch");
-    String claimedSha = asSha256(root.get("payloadSha256"));
+    String claimedSha = asHex64(root.get("payloadSha256"), "payloadSha256");
+    String claimedHmac = asHex64(root.get("payloadHmacSha256"), "payloadHmacSha256");
     List<Map<String, Object>> shards = verifyShards(root.get("shards"));
     List<Map<String, Object>> frames = verifyFrames(root.get("frames"), shards.size());
     Map<String, Object> body = canonicalBody(castId, frames, shards);
-    String recomputed = TrainingLabLayout.sha256Hex(AdminSupport.json(body));
-    check(MessageDigest.isEqual(recomputed.getBytes(StandardCharsets.UTF_8),
+    String recomputedSha = TrainingLabLayout.sha256Hex(AdminSupport.json(body));
+    check(MessageDigest.isEqual(recomputedSha.getBytes(StandardCharsets.UTF_8),
         claimedSha.getBytes(StandardCharsets.UTF_8)), "payloadSha256 mismatch");
-    body.put("payloadSha256", recomputed);
+    body.put("payloadSha256", recomputedSha);
+    String recomputedHmac = hmacSha256Hex(AdminSupport.json(body), hmacKey);
+    check(MessageDigest.isEqual(recomputedHmac.getBytes(StandardCharsets.UTF_8),
+        claimedHmac.getBytes(StandardCharsets.UTF_8)), "payloadHmacSha256 mismatch");
+    body.put("payloadHmacSha256", recomputedHmac);
     return AdminSupport.json(body);
   }
 
   private static List<Map<String, Object>> verifyFrames(Object raw, int shardCount) {
     List<Object> items = asList(raw, "frames");
     check(!items.isEmpty() && items.size() <= MAX_FRAMES, "frames count out of bounds");
+    TrainingLabLayout.checkFrameCount(items.size());
     List<Map<String, Object>> out = new ArrayList<>(items.size());
     long prevTick = 0;
     int prevPieces = 0;
-    for (Object item : items) {
-      Map<String, Object> m = asObj(item, "frame");
+    for (int i = 0; i < items.size(); i++) {
+      Map<String, Object> m = asObj(items.get(i), "frame");
       check(m.size() == 6, "unexpected frame field count");
       long tick = asLong(m.get("tick"), "frame.tick");
       check(tick > prevTick, "frame tick must strictly increase");
@@ -208,6 +246,7 @@ public final class PracticeSceneRecording {
       int joint = asInt(m.get("joint"), "frame.joint");
       int pieces = asInt(m.get("pieces"), "frame.pieces");
       TrainingLabLayout.checkContact(kind, joint, pieces, prevPieces, shardCount);
+      TrainingLabLayout.checkRecordedFrame(i, tick, kind, joint, pieces);
       out.add(orderedMap("tick", tick, "kind", kind, "joint", joint, "pieces", pieces,
           "anchor", readVec3(m.get("anchor"), "anchor"),
           "angularDelta", readVec3(m.get("angularDelta"), "angularDelta")));
@@ -220,26 +259,51 @@ public final class PracticeSceneRecording {
   private static List<Map<String, Object>> verifyShards(Object raw) {
     List<Object> items = asList(raw, "shards");
     check(!items.isEmpty() && items.size() <= MAX_SHARDS, "shards count out of bounds");
+    TrainingLabLayout.checkShardCount(items.size());
     List<Map<String, Object>> out = new ArrayList<>(items.size());
+    double totalVolume = 0.0;
     for (Object item : items) {
       Map<String, Object> m = asObj(item, "shard");
       check(m.size() == 4, "unexpected shard field count");
       List<Double> pos = readVec3(m.get("position"), "position");
-      List<Object> rot = asList(m.get("rotation"), "rotation");
-      check(rot.size() == 4, "rotation must have 4 elements");
-      for (int i = 0; i < 4; i++) {
-        check(asInt(rot.get(i), "rotation") == BASIS.get(i), "unexpected rotation");
-      }
-      List<Object> rawPts = asList(m.get("positions"), "positions");
-      check(!rawPts.isEmpty() && rawPts.size() <= MAX_VERTICES_PER_SHARD, "shard vertices out of bounds");
-      List<List<Double>> pts = new ArrayList<>(rawPts.size());
-      for (Object pt : rawPts) {
-        pts.add(readVec3(pt, "positions"));
-      }
+      verifyBasisRotation(m.get("rotation"));
+      List<List<Double>> pts = readPositions(m.get("positions"));
       List<List<Integer>> tris = readTriangles(m.get("triangles"), pts.size());
+      totalVolume += verifyShardVolume(pts, tris);
       out.add(orderedMap("position", pos, "rotation", BASIS, "positions", pts, "triangles", tris));
     }
+    TrainingLabLayout.checkTotalShardVolume(totalVolume);
     return out;
+  }
+
+  private static void verifyBasisRotation(Object raw) {
+    List<Object> rot = asList(raw, "rotation");
+    check(rot.size() == 4, "rotation must have 4 elements");
+    for (int i = 0; i < 4; i++) {
+      check(asInt(rot.get(i), "rotation") == BASIS.get(i), "unexpected rotation");
+    }
+  }
+
+  private static List<List<Double>> readPositions(Object raw) {
+    List<Object> rawPts = asList(raw, "positions");
+    check(!rawPts.isEmpty() && rawPts.size() <= MAX_VERTICES_PER_SHARD, "shard vertices out of bounds");
+    List<List<Double>> pts = new ArrayList<>(rawPts.size());
+    for (Object pt : rawPts) {
+      pts.add(readVec3(pt, "positions"));
+    }
+    return pts;
+  }
+
+  private static double verifyShardVolume(List<List<Double>> pts, List<List<Integer>> tris) {
+    List<Vector> vectors = new ArrayList<>(pts.size());
+    for (List<Double> pt : pts) {
+      vectors.add(new Vector(pt.get(0), pt.get(1), pt.get(2)));
+    }
+    List<Face> faces = new ArrayList<>(tris.size());
+    for (List<Integer> tri : tris) {
+      faces.add(new Face(tri.get(0), tri.get(1), tri.get(2)));
+    }
+    return TrainingLabLayout.checkClosedManifoldVolume(vectors, faces);
   }
 
   private static List<List<Integer>> readTriangles(Object raw, int vertexCount) {
@@ -263,7 +327,12 @@ public final class PracticeSceneRecording {
   }
 
   public static String exportRecording(Path path) throws IOException {
-    check(Files.isRegularFile(path) && Files.size(path) <= MAX_RECORDING,
+    return exportRecording(path, resolveHmacKey());
+  }
+
+  public static String exportRecording(Path path, byte[] hmacKey) throws IOException {
+    requireHmacKey(hmacKey);
+    check(path != null && Files.isRegularFile(path) && Files.size(path) <= MAX_RECORDING,
         "Expected a local recording no larger than 64 MiB.");
     boolean found = false;
     long latestCastId = -1;
@@ -283,7 +352,7 @@ public final class PracticeSceneRecording {
       throw new IllegalStateException("No captured paid exercise scene.");
     }
     check(latest.length() <= MAX_PAYLOAD, "Recorded geometry exceeds 512 KiB limit.");
-    return verifyPayload(latestCastId, latest);
+    return verifyPayload(latestCastId, latest, hmacKey);
   }
 
   public static void main(String[] args) throws Exception {
@@ -291,12 +360,39 @@ public final class PracticeSceneRecording {
     System.out.println(exportRecording(Path.of(args[0])));
   }
 
-  private static String asSha256(Object raw) {
-    check(raw instanceof String s && s.length() == 64, "invalid payloadSha256");
+  private static byte[] resolveHmacKey() {
+    String configured = System.getProperty(HMAC_KEY_PROP);
+    if (configured == null || configured.isEmpty()) {
+      configured = System.getenv(HMAC_KEY_ENV);
+    }
+    check(configured != null && !configured.isBlank(), "Recording HMAC key is not configured");
+    byte[] key = configured.getBytes(StandardCharsets.UTF_8);
+    requireHmacKey(key);
+    return key;
+  }
+
+  private static void requireHmacKey(byte[] hmacKey) {
+    check(hmacKey != null && hmacKey.length >= MIN_HMAC_KEY_BYTES,
+        "Recording HMAC key must be at least 32 bytes");
+  }
+
+  private static String hmacSha256Hex(String input, byte[] hmacKey) {
+    try {
+      Mac mac = Mac.getInstance(HMAC_ALGORITHM);
+      mac.init(new SecretKeySpec(hmacKey, HMAC_ALGORITHM));
+      byte[] digest = mac.doFinal(input.getBytes(StandardCharsets.UTF_8));
+      return HexFormat.of().formatHex(digest);
+    } catch (GeneralSecurityException failure) {
+      throw new IllegalStateException("HmacSHA256 unavailable", failure);
+    }
+  }
+
+  private static String asHex64(Object raw, String label) {
+    check(raw instanceof String s && s.length() == 64, "invalid " + label);
     String value = (String) raw;
     for (int i = 0; i < 64; i++) {
       char c = value.charAt(i);
-      check((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'), "invalid payloadSha256 hex");
+      check((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'), "invalid " + label + " hex");
     }
     return value;
   }
