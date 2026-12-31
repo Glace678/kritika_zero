@@ -197,15 +197,27 @@ final class Phase9Expansion {
 
   String take(Connection connection, int slot, int tab, int n, String pattern) throws Exception {
     require(slot >= 0 && slot < 4096 && n >= 1 && n <= 9999);
+    boolean hasExpireTime = TradeModels.columnExists(connection, "character_inventory", "expire_time");
+    boolean useNow = hasExpireTime && now > 0L;
+    String expireClause = "";
+    if (hasExpireTime) {
+      String nowExpr = useNow ? "julianday(?,'unixepoch')" : "julianday('now')";
+      expireClause =
+          " AND (trim(coalesce(expire_time,''))='' OR julianday(expire_time)>" + nowExpr + ")";
+    }
     String sql =
         "SELECT id,item_id,tab FROM character_inventory WHERE character_id=? AND slot_index=?"
-            + " AND equipped=0 AND stack_count>=? AND item_id GLOB ?";
+            + " AND equipped=0 AND stack_count>=? AND item_id GLOB ?"
+            + expireClause;
     TakenSlot chosen;
     try (var statement = connection.prepareStatement(sql)) {
       statement.setLong(1, owner);
       statement.setInt(2, slot);
       statement.setInt(3, n);
       statement.setString(4, pattern);
+      if (useNow) {
+        statement.setLong(5, now);
+      }
       try (var currentRows = statement.executeQuery()) {
         chosen = matchingSlot(currentRows, tab);
       }
@@ -244,32 +256,6 @@ final class Phase9Expansion {
       take(connection, trace.slot(), trace.tab(), trace.count(), pattern);
     }
     return total;
-  }
-
-  private String resolveBaitItemAtSlots(Connection connection, List<Integer> slots)
-      throws SQLException {
-    int consumeTab = HomesteadInventoryBridge.resolveTabValue(connection, "CONSUME_TAB");
-    String sql =
-        "SELECT item_id FROM character_inventory WHERE character_id=? AND slot_index=?"
-            + " AND tab=? AND equipped=0 AND item_id LIKE '%Bait%' AND stack_count>=1"
-            + " ORDER BY rowid LIMIT 1";
-    for (int slot : slots) {
-      require(slot >= 0 && slot < 4096);
-      try (var statement = connection.prepareStatement(sql)) {
-        statement.setLong(1, owner);
-        statement.setInt(2, slot);
-        statement.setInt(3, consumeTab);
-        try (var rows = statement.executeQuery()) {
-          if (rows.next()) {
-            String itemId = rows.getString(1);
-            if (itemId != null && !itemId.isBlank()) {
-              return itemId;
-            }
-          }
-        }
-      }
-    }
-    throw new IllegalArgumentException("No valid fishing bait at requested slots");
   }
 
   private int fishBait(Phase9Wire.Request request, ServerPhysicsWorld world, int actor, long nanos)
