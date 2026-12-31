@@ -45,6 +45,7 @@ public final class StageProjectileContactAuthorityRegression {
 
       testSectorGenerationResetsContactLedger(resourceRoot, engine);
       testCatalogAndNativeShotProfileContracts(resourceRoot);
+      testCatalogSpecSafetyMergeAndMalformedTightening(scratch);
       System.out.println("PASS StageProjectileContactAuthorityRegression cases=" + passed);
     } finally {
       deleteRecursive(scratch);
@@ -335,6 +336,75 @@ public final class StageProjectileContactAuthorityRegression {
     require(NativeShotProfile.minFlightTimeNanos(1500.0, -50.0, 0L) == 0L, "negative speed -> 0");
     require(NativeShotProfile.minFlightTimeNanos(Double.NaN, 1000.0, 0L) == 0L, "NaN distance -> 0");
     require(NativeShotProfile.minFlightTimeNanos(1e20, 1.0, 0L) == Long.MAX_VALUE, "huge distance clamps");
+    passed++;
+  }
+
+  private static void testCatalogSpecSafetyMergeAndMalformedTightening(Path scratch) throws Exception {
+    // Case A: broken ProjectileList.xml must not throw IllegalStateException and must tighten maxPierce=1
+    Path brokenRoot = Files.createDirectories(scratch.resolve("broken-manifest"));
+    Files.createDirectories(brokenRoot.resolve("Common/Database"));
+    Files.writeString(
+        brokenRoot.resolve("Common/Database/ProjectileList.xml"),
+        "<allm><ProjectileList type='array'>"
+            + "<item type='resource' value='/Database/Projectile/MissingTable.xml'/>"
+            + "</ProjectileList></allm>");
+    var brokenSpec = RegisteredProjectileCatalog.spec(brokenRoot, "TestSkill");
+    require(brokenSpec.maxPierce() == 1, "broken manifest must fail-closed with maxPierce=1");
+
+    // Non-existent root directory matches maxRange() guard and returns DEFAULT
+    var missingDirSpec = RegisteredProjectileCatalog.spec(scratch.resolve("no-such-dir"), "TestSkill");
+    require(
+        missingDirSpec.equals(RegisteredProjectileCatalog.ProjectileSpec.DEFAULT),
+        "missing root directory returns DEFAULT");
+
+    // Malformed projectile XML marks catalog malformed and tightens spec() to maxPierce=1
+    Path malformedRoot = Files.createDirectories(scratch.resolve("malformed-xml"));
+    Path malformedProjDir = Files.createDirectories(malformedRoot.resolve("Common/Database/Projectile"));
+    Files.writeString(
+        malformedRoot.resolve("Common/Database/ProjectileList.xml"),
+        "<allm><ProjectileList type='array'>"
+            + "<item type='resource' value='/Database/Projectile/Broken.xml'/>"
+            + "</ProjectileList></allm>");
+    Files.writeString(malformedProjDir.resolve("Broken.xml"), "<allm><item><broken");
+    var malformedSpec = RegisteredProjectileCatalog.spec(malformedRoot, "AnySkill");
+    require(malformedSpec.maxPierce() == 1, "malformed XML catalog must tighten maxPierce=1");
+
+    // Case B: multi-projectile merge respects explicit fields without default inflation,
+    // aligns omitted Range/MaxRange with configuredRange, and tightens untrusted skills
+    Path mergeRoot = Files.createDirectories(scratch.resolve("multi-merge"));
+    Path mergeProjDir = Files.createDirectories(mergeRoot.resolve("Common/Database/Projectile"));
+    Files.writeString(
+        mergeRoot.resolve("Common/Database/ProjectileList.xml"),
+        "<allm><ProjectileList type='array'>"
+            + "<item type='resource' value='/Database/Projectile/Multi.xml'/>"
+            + "</ProjectileList></allm>");
+    Files.writeString(
+        mergeProjDir.resolve("Multi.xml"),
+        "<allm>"
+            + "<item type='Test::Projectile'><Id value='P_MAIN'/><SkillIds value='MULTI_STRICT'/>"
+            + "<AttackPowerRate value='120'/><MaxHitCount value='1'/><MaxRange value='500'/>"
+            + "<LifeTime value='2.0'/></item>"
+            + "<item type='Test::Projectile'><Id value='P_AUX'/><SkillIds value='MULTI_STRICT'/>"
+            + "<AttackPowerRate value='50'/></item>"
+            + "<item type='Test::Projectile'><Id value='P_DIST'/><SkillIds value='DIST_ONLY'/>"
+            + "<AttackPowerRate value='100'/><MaxDistance value='1200'/></item>"
+            + "<item type='Test::Projectile'><Id value='P_BAD'/><SkillIds value='UNTRUSTED_SKILL'/>"
+            + "<AttackPowerRate value='0'/><MaxHitCount value='6'/></item>"
+            + "</allm>");
+    var merged = RegisteredProjectileCatalog.spec(mergeRoot, "MULTI_STRICT");
+    require(merged.maxPierce() == 1, "merged maxPierce must stay 1, got " + merged.maxPierce());
+    require(merged.maxRange() == 500.0, "merged maxRange must stay 500.0, got " + merged.maxRange());
+    require(merged.lifeTime() == 2.0, "merged lifeTime must stay 2.0, got " + merged.lifeTime());
+    require(merged.speed() == 0.0, "merged omitted speed falls back to 0.0");
+
+    var distOnly = RegisteredProjectileCatalog.spec(mergeRoot, "DIST_ONLY");
+    require(
+        distOnly.maxRange() == RegisteredProjectileCatalog.maxRange(mergeRoot, "DIST_ONLY")
+            && distOnly.maxRange() == 1200.0,
+        "omitted Range/MaxRange aligns with configuredRange=1200.0, got " + distOnly.maxRange());
+
+    var untrusted = RegisteredProjectileCatalog.spec(mergeRoot, "UNTRUSTED_SKILL");
+    require(untrusted.maxPierce() == 1, "untrusted skill must tighten maxPierce=1");
     passed++;
   }
 
