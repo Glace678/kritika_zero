@@ -267,13 +267,7 @@ public final class SahBvh {
         }
 
         private static boolean outsideStationary(double min, double max, double half, double origin) {
-            double low = min - half - origin;
-            double high = max + half - origin;
-            if (!Double.isFinite(low) || !Double.isFinite(high)) {
-                low = min * 0.25 - half * 0.25 - origin * 0.25;
-                high = max * 0.25 + half * 0.25 - origin * 0.25;
-            }
-            return low > 0 || high < 0;
+            return min - half - origin > 0 || max + half - origin < 0;
         }
 
         private double entrySingleAxis(double[] bounds, int index, double limit) {
@@ -297,22 +291,18 @@ public final class SahBvh {
             return entry > exit ? Double.POSITIVE_INFINITY : entry;
         }
 
-        private boolean clipAxis(double min, double max, double half, double origin, double rawVelocity) {
+        private boolean clipAxis(double min, double max, double half, double origin, double velocity) {
             double low = min - half - origin;
             double high = max + half - origin;
-            double velocity = rawVelocity;
-            if (!Double.isFinite(low) || !Double.isFinite(high)) {
-                low = min * 0.25 - half * 0.25 - origin * 0.25;
-                high = max * 0.25 + half * 0.25 - origin * 0.25;
-                velocity = rawVelocity * 0.25;
-            }
-            if (rawVelocity == 0) {
+            if (velocity == 0) {
                 return !(low > 0 || high < 0);
             }
-            double near = rawVelocity > 0 ? low : high;
-            double far = rawVelocity > 0 ? high : low;
-            double first = Bounds3.safeDivide(near, velocity, rawVelocity);
-            double last = Bounds3.safeDivide(far, velocity, rawVelocity);
+            double first = velocity > 0
+                    ? Bounds3.slabTime(low, min, -half, origin, velocity)
+                    : Bounds3.slabTime(high, max, half, origin, velocity);
+            double last = velocity > 0
+                    ? Bounds3.slabTime(high, max, half, origin, velocity)
+                    : Bounds3.slabTime(low, min, -half, origin, velocity);
             if (first > axisEntry) {
                 axisEntry = first;
             }
@@ -324,58 +314,18 @@ public final class SahBvh {
 
         private double entryMultiAxis(double[] bounds, int index, double limit) {
             int offset = index << 3;
-            double entry = 0;
-            double exit = limit;
-            double xLow = bounds[offset] - halfX - originX;
-            double xHigh = bounds[offset + 1] + halfX - originX;
-            if (velocityX == 0) {
-                if (xLow > 0 || xHigh < 0) {
-                    return Double.POSITIVE_INFINITY;
-                }
-            } else {
-                double first = axisEntry(xLow, xHigh, bounds[offset], bounds[offset + 1], halfX, originX, velocityX);
-                double last = axisExit(xLow, xHigh, bounds[offset], bounds[offset + 1], halfX, originX, velocityX);
-                entry = first > entry ? first : entry;
-                exit = last < exit ? last : exit;
-                if (entry > exit) {
-                    return Double.POSITIVE_INFINITY;
-                }
+            axisEntry = 0;
+            axisExit = limit;
+            if (!clipAxis(bounds[offset], bounds[offset + 1], halfX, originX, velocityX)) {
+                return Double.POSITIVE_INFINITY;
             }
-            double yLow = bounds[offset + 2] - halfY - originY;
-            double yHigh = bounds[offset + 3] + halfY - originY;
-            if (velocityY == 0) {
-                if (yLow > 0 || yHigh < 0) {
-                    return Double.POSITIVE_INFINITY;
-                }
-            } else {
-                double first = axisEntry(yLow, yHigh, bounds[offset + 2], bounds[offset + 3], halfY, originY, velocityY);
-                double last = axisExit(yLow, yHigh, bounds[offset + 2], bounds[offset + 3], halfY, originY, velocityY);
-                entry = first > entry ? first : entry;
-                exit = last < exit ? last : exit;
-                if (entry > exit) {
-                    return Double.POSITIVE_INFINITY;
-                }
+            if (!clipAxis(bounds[offset + 2], bounds[offset + 3], halfY, originY, velocityY)) {
+                return Double.POSITIVE_INFINITY;
             }
             if (!clipAxis(bounds[offset + 4], bounds[offset + 5], halfZ, originZ, velocityZ)) {
                 return Double.POSITIVE_INFINITY;
             }
             return axisEntry;
-        }
-
-        private static double axisEntry(double low, double high, double minBound, double maxBound,
-                                        double half, double origin, double speed) {
-            if (speed > 0) {
-                return Bounds3.slabTime(low, minBound, -half, origin, speed);
-            }
-            return Bounds3.slabTime(high, maxBound, half, origin, speed);
-        }
-
-        private static double axisExit(double low, double high, double minBound, double maxBound,
-                                       double half, double origin, double speed) {
-            if (speed > 0) {
-                return Bounds3.slabTime(high, maxBound, half, origin, speed);
-            }
-            return Bounds3.slabTime(low, minBound, -half, origin, speed);
         }
     }
 
