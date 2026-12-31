@@ -30,6 +30,7 @@ public final class L043SchedulerIsolationAndFairnessTest {
     verifyTargetSupplierExceptionIsolation();
     verifySingleMonsterExceptionIsolation();
     verifyRegistrationCap();
+    verifyDeadMonstersDoNotBlockWave2BossOrConsumeBudget();
     verifyTimeSliceBudgetAndThousandMonsterFairness();
     System.out.println("{\"status\":\"PASS\",\"assertions\":" + assertions + "}");
   }
@@ -206,6 +207,63 @@ public final class L043SchedulerIsolationAndFairnessTest {
       check(scheduler.allBrains().isEmpty(), "clear 后清空注册表");
       check(scheduler.register(new MonsterAiBrain(9999, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0)),
           "clear 后可重新注册");
+    }
+  }
+
+  private static void verifyDeadMonstersDoNotBlockWave2BossOrConsumeBudget() {
+    MonsterAiScheduler.TargetSnapshot alive =
+        new MonsterAiScheduler.TargetSnapshot(40, 80.0, 0.0, true);
+    try (MonsterAiScheduler scheduler = new MonsterAiScheduler(() -> alive, null, null)) {
+      int cap = MonsterAiScheduler.DEFAULT_MAX_ACTORS;
+      for (int serial = 1; serial <= cap; serial++) {
+        check(scheduler.register(
+            new MonsterAiBrain(serial, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0)),
+            "注册第一波小怪 " + serial);
+      }
+      check(!scheduler.register(
+          new MonsterAiBrain(cap + 1, MonsterAiBrain.Tier.BOSS, 0, 0, 2000, 0)),
+          "512 只小怪全部存活时应拒绝第 513 号注册");
+
+      for (int serial = 1; serial <= cap; serial++) {
+        MonsterAiBrain.AiEvent death = scheduler.applyDamage(serial, 9999.0, 1000L);
+        check(death != null && death.toState() == MonsterAiBrain.State.DEAD,
+            "第一波小怪应正常击杀进入 DEAD: " + serial);
+      }
+      check(scheduler.brain(1) != null && scheduler.brain(1).isDead(),
+          "未触发容量淘汰前终态死怪仍应可查询");
+
+      MonsterAiBrain wave2Boss =
+          new MonsterAiBrain(cap + 1, MonsterAiBrain.Tier.BOSS, 0, 0, 5000, 1000L);
+      check(scheduler.register(wave2Boss),
+          "512 死怪后注册第 513 号第二波 Boss 应成功返回 true");
+      check(scheduler.brain(cap + 1) == wave2Boss, "第二波 Boss 应写入调度表");
+      check(scheduler.brain(1) == null, "满载按需淘汰应优先移除最旧死怪(serial=1)");
+      check(scheduler.allBrains().size() == cap,
+          "淘汰死怪后总条目数应保持受限于 DEFAULT_MAX_ACTORS");
+
+      List<MonsterAiBrain.AiEvent> wave2Events = scheduler.tickOnce(2000L);
+      check(wave2Events.size() == 1 && wave2Boss.state() == MonsterAiBrain.State.AGGRO,
+          "第二波 Boss 应正常参与调度并进入 AGGRO");
+    }
+    verifyDeadActorsSkipTickBudget(alive);
+  }
+
+  private static void verifyDeadActorsSkipTickBudget(MonsterAiScheduler.TargetSnapshot alive) {
+    try (MonsterAiScheduler tight = new MonsterAiScheduler(
+        100L, 1, MonsterAiScheduler.DEFAULT_MAX_ACTORS, 1_000L, () -> alive, null, null)) {
+      int deadCount = MonsterAiScheduler.DEFAULT_MAX_ACTORS - 1;
+      for (int serial = 1; serial <= deadCount; serial++) {
+        check(tight.register(new MonsterAiBrain(serial, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0)),
+            "注册紧预算死怪 " + serial);
+        tight.applyDamage(serial, 9999.0, 1000L);
+      }
+      MonsterAiBrain survivorBoss =
+          new MonsterAiBrain(deadCount + 1, MonsterAiBrain.Tier.BOSS, 0, 0, 5000, 1000L);
+      check(tight.register(survivorBoss), "注册紧预算唯一存活 Boss");
+
+      List<MonsterAiBrain.AiEvent> events = tight.tickOnce(2000L);
+      check(events.size() == 1 && survivorBoss.state() == MonsterAiBrain.State.AGGRO,
+          "511 只前置死怪不得消耗时间片预算阻断末尾存活 Boss 首帧推进");
     }
   }
 
