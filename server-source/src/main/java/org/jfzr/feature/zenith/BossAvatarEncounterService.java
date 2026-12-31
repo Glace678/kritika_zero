@@ -644,7 +644,8 @@ public final class BossAvatarEncounterService {
       return new AvatarSession(
           auth.sessionId, auth.encounterId, auth.avatarPlayerId,
           auth.challengerCount, auth.maxHp, nextHp, nextArmor,
-          enraged, active, session.skillReadyAtMs(), nextPhase, nextMechanic);
+          enraged, active, session.skillReadyAtMs(), nextPhase, nextMechanic,
+          session.lastEventMs(), session.globalCastReadyAtMs());
     }
   }
 
@@ -664,7 +665,7 @@ public final class BossAvatarEncounterService {
             current.sessionId(), current.encounterId(), current.avatarPlayerId(),
             current.challengerCount(), current.maxHp(), current.currentHp(),
             current.superArmor(), current.enraged(), true, current.skillReadyAtMs(),
-            current.phase(), targetMechanic);
+            current.phase(), targetMechanic, current.lastEventMs(), current.globalCastReadyAtMs());
         sessionsById.put(
             next.sessionId(), auth.withSession(next, auth.firstCastNowMs(), auth.lastCastNowMs()));
         return next;
@@ -692,6 +693,8 @@ public final class BossAvatarEncounterService {
         auth.active = false;
         auth.currentHp = 0.0;
         auth.superArmor = 0.0;
+        activeSessions.remove(auth.sessionId);
+        resetAvatarCharge(auth.avatarPlayerId);
         return new AvatarSession(
             auth.sessionId, auth.encounterId, auth.avatarPlayerId,
             auth.challengerCount, auth.maxHp, 0.0, 0.0, false, false, Map.of(),

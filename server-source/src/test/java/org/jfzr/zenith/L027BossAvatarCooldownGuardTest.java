@@ -69,7 +69,8 @@ public final class L027BossAvatarCooldownGuardTest {
       testSkillOwnershipStrongValidation(svc);
       testServerMonotonicClockOverload(svc);
       testPhaseCooldownFactorAndP14Compatibility(svc);
-      System.out.println("PASS L027BossAvatarCooldownGuardTest (6/6)");
+      testZeroDamageCannotResetGcdOrClock(svc);
+      System.out.println("PASS L027BossAvatarCooldownGuardTest (7/7)");
     } finally {
       try (var stream = Files.walk(tmpDir)) {
         stream.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
@@ -224,5 +225,34 @@ public final class L027BossAvatarCooldownGuardTest {
     p3 = svc.castAvatarSkill(p3, "ROLE_SUPPORTER", 20_000L, 5000L);
     check(p3.skillReadyAtMs().get("Boss_Rg08_DarkPulse") == 24_000L,
         "Phase 3 Enraged keeps 0.80x cooldownFactor (4000ms)");
+  }
+
+  private static void testZeroDamageCannotResetGcdOrClock(BossAvatarEncounterService svc) {
+    AvatarSession s = svc.startEncounter("sess-zero-dmg-gcd", "Rg08_Ed_RolePlay", 9007L, 1, 100_000.0);
+    long castAt = 5000L;
+    long gcd = BossAvatarEncounterService.GLOBAL_CAST_LOCK_MS;
+    AvatarSession afterCast = svc.castAvatarSkill(s, "ROLE_ATTACKER_NEAR", castAt, 3000L);
+    AvatarSession afterZeroHit = svc.applyDamage(afterCast, 0.0, 0.0);
+    check(afterZeroHit.lastEventMs() == castAt,
+        "applyDamage(0, 0) must preserve lastEventMs");
+    check(afterZeroHit.globalCastReadyAtMs() == castAt + gcd,
+        "applyDamage(0, 0) must preserve globalCastReadyAtMs");
+
+    checkThrows(
+        IllegalStateException.class,
+        () -> svc.castAvatarSkill(afterZeroHit, "ROLE_DEFENDER_NEAR", castAt, 3000L),
+        "0-damage hit must not clear same-ms GCD lock");
+    checkThrows(
+        IllegalStateException.class,
+        () -> svc.castAvatarSkill(afterZeroHit, "ROLE_DEFENDER_NEAR", castAt + gcd - 1L, 3000L),
+        "0-damage hit must not clear 500ms GCD window");
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.castAvatarSkill(afterZeroHit, "ROLE_DEFENDER_NEAR", castAt - 1L, 3000L),
+        "0-damage hit must not allow monotonic clock rollback");
+
+    AvatarSession afterGcd = svc.castAvatarSkill(afterZeroHit, "ROLE_DEFENDER_NEAR", castAt + gcd, 3000L);
+    check(afterGcd.lastEventMs() == castAt + gcd,
+        "2nd skill succeeds only after 500ms GCD elapses");
   }
 }
