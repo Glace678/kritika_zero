@@ -491,6 +491,16 @@ public final class AdminReverseProxyOriginRegression {
               "jfzr.p9.adminHost", "admin.example.com",
               "jfzr.p9.adminSecureCookie", "true",
               "jfzr.p9.adminPublicOrigin", "https://other.example.com"));
+      // 127.0.0.1 绑定下 adminHost 与 adminPublicOrigin 主机名冲突也应 fail-fast
+      expectPublicOriginFailure(
+          db,
+          sessions,
+          Map.of(
+              "jfzr.p9.adminPort", "18080",
+              "jfzr.p9.adminBind", "127.0.0.1",
+              "jfzr.p9.adminHost", "admin.example.com",
+              "jfzr.p9.adminSecureCookie", "true",
+              "jfzr.p9.adminPublicOrigin", "https://other.example.com"));
     }
   }
 
