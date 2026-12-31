@@ -40,7 +40,10 @@ public final class StockPetInspector {
       }
     }
     for (var entry : catalog.claimCosts().entrySet()) {
-      if (entry.getKey() == null || entry.getKey().isBlank() || entry.getValue() < 0) {
+      if (entry.getKey() == null
+          || entry.getKey().isBlank()
+          || entry.getValue() == null
+          || entry.getValue() < 0) {
         throw new IllegalArgumentException("invalid special claim cost");
       }
     }

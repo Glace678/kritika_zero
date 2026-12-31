@@ -4,6 +4,7 @@
 // 【修改指南】新增远征规则时同步补充此回归用例，保持原版时长换算与零冲突文件边界。
 package org.jfzr.feature;
 
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -15,6 +16,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -1134,6 +1136,371 @@ public final class Phase9PetExpeditionRegression {
     }
   }
 
+  private static String writeCustomStockFixture(Path dir, String petXml) throws Exception {
+    Path dbDir = Files.createDirectories(dir.resolve("Common/Database"));
+    String regXml =
+        """
+        <allm><DatabaseList>
+          <PetExplorationInfoPath type="resource" value="/Database/PetExplorationInfo.xml"/>
+        </DatabaseList></allm>
+        """;
+    byte[] regBytes = regXml.getBytes(StandardCharsets.UTF_8);
+    byte[] petBytes = petXml.getBytes(StandardCharsets.UTF_8);
+    Files.write(dbDir.resolve("DBList.xml"), regBytes);
+    Files.write(dbDir.resolve("PetExplorationInfo.xml"), petBytes);
+    return sha256Hex(regBytes) + ":" + sha256Hex(petBytes);
+  }
+
+  private static void assertCatalogRejected(String label, String petXml) throws Exception {
+    Path dir = Files.createTempDirectory("p9-invalid-catalog-");
+    String digestPair = writeCustomStockFixture(dir, petXml);
+    String[] parts = digestPair.split(":");
+    rejects(
+        () -> StockPetExpeditions.load(dir, parts[0], parts[1]),
+        "load rejects " + label);
+    rejects(() -> StockPetExpeditions.loadAuto(dir), "loadAuto rejects " + label);
+    System.clearProperty(StockPetExpeditions.CLOCK);
+    try {
+      rejects(
+          () -> StockPetExpeditions.selected(dir.toString()),
+          "selected(auto) rejects " + label);
+      System.setProperty(StockPetExpeditions.CLOCK, digestPair);
+      rejects(
+          () -> StockPetExpeditions.selected(dir.toString()),
+          "selected(explicit) rejects " + label);
+    } finally {
+      System.clearProperty(StockPetExpeditions.CLOCK);
+    }
+  }
+
+  private static void testMultiSlotSpecialTicketAndGameClockExpiry() throws Exception {
+    Path dir = Files.createTempDirectory("p9-multi-slot-ticket-");
+    String digestPair = writeStockFixture(dir);
+    var solo = SoloBalance.from(new Properties());
+    var localClock = new MutableClock();
+    try (var db = new Database(dir.resolve("tickets.sqlite").toString(), solo)) {
+      seedFullSchema(db, 16);
+      try (var connection = db.open();
+          var statement = connection.createStatement()) {
+        statement.execute(
+            "INSERT OR REPLACE INTO p9_traits(owner,k,v) VALUES(1,'pet_charm:Pet_Full',60)");
+        statement.execute(
+            "INSERT INTO character_inventory"
+                + "(character_id,slot_key,slot_index,item_serial,item_id,grade,stack_count,equipped,expire_time,tab)"
+                + " VALUES"
+                + "(1,100,0,7001,'Item_Pet_Special_Ticket','HIGH',2,0,'2025-01-01 00:00:00',1),"
+                + "(1,101,1,7002,'Item_Pet_Special_Ticket','HIGH',2,0,'2025-01-01 00:00:00',1)");
+      }
+      var game = new Phase9Endgame(db, 1, dir.toString(), localClock);
+      System.setProperty(StockPetExpeditions.CLOCK, digestPair);
+      try {
+        // 1) Multi-slot stack deduction succeeds: slot 0 (2) deleted, slot 1 (2) -> 1
+        localClock.sec = 1_730_000_000L; // 2024-10-27 < 2025-01-01
+        ExploreReply d1 = decodeExploreReply(send(game, 0xCCEF, 2, 0, 0));
+        check(d1.status == 0, "multi-slot ticket dispatch area 2 succeeds");
+        localClock.sec += 14401L;
+        ExploreReply c1 = decodeExploreReply(send(game, 0x54C1, 1, Map.of(0, 2)));
+        check(c1.status == 0 && c1.specialRewards.size() == 1, "multi-slot special claim succeeds");
+        check(
+            c1.specialRewards.getFirst().itemHash() == ItemHash.of("Reward_A2")
+                && c1.specialRewards.getFirst().stackCount() == 1,
+            "multi-slot special claim grants Reward_A2 x1");
+        check(
+            scalar(
+                    db,
+                    "SELECT count(*) FROM character_inventory"
+                        + " WHERE character_id=1 AND item_id='Item_Pet_Special_Ticket' AND slot_index=0")
+                == 0L,
+            "slot_index=0 depleted stack deleted");
+        check(
+            scalar(
+                    db,
+                    "SELECT stack_count FROM character_inventory"
+                        + " WHERE character_id=1 AND item_id='Item_Pet_Special_Ticket' AND slot_index=1")
+                == 1L,
+            "slot_index=1 remaining stack_count=1");
+        check(
+            scalar(
+                    db,
+                    "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                        + " WHERE character_id=1 AND item_id='Reward_A2'")
+                == 1L,
+            "Reward_A2 x1 persisted after multi-slot deduction");
+
+        // 2) Insufficient cross-slot total (1 + 1 = 2 < 3) is atomic with zero side effects
+        try (var connection = db.open();
+            var statement = connection.createStatement()) {
+          statement.execute(
+              "DELETE FROM character_inventory WHERE character_id=1 AND item_id='Item_Pet_Special_Ticket'");
+          statement.execute(
+              "INSERT INTO character_inventory"
+                  + "(character_id,slot_key,slot_index,item_serial,item_id,grade,stack_count,equipped,expire_time,tab)"
+                  + " VALUES"
+                  + "(1,100,0,7011,'Item_Pet_Special_Ticket','HIGH',1,0,'2025-01-01 00:00:00',1),"
+                  + "(1,101,1,7012,'Item_Pet_Special_Ticket','HIGH',1,0,'2025-01-01 00:00:00',1)");
+        }
+        ExploreReply d2 = decodeExploreReply(send(game, 0xCCEF, 2, 0, 0));
+        check(d2.status == 0, "insufficient-total dispatch succeeds");
+        localClock.sec += 14401L;
+        rejectsDispatch(db, game, 0x54C1, "insufficient cross-slot tickets rejected", 1, Map.of(0, 2));
+        check(
+            scalar(
+                    db,
+                    "SELECT stack_count FROM character_inventory"
+                        + " WHERE character_id=1 AND item_id='Item_Pet_Special_Ticket' AND slot_index=0")
+                == 1L,
+            "insufficient cross-slot leaves slot_index=0 untouched");
+        check(
+            scalar(
+                    db,
+                    "SELECT stack_count FROM character_inventory"
+                        + " WHERE character_id=1 AND item_id='Item_Pet_Special_Ticket' AND slot_index=1")
+                == 1L,
+            "insufficient cross-slot leaves slot_index=1 untouched");
+        check(
+            scalar(db, "SELECT count(*) FROM p9_explore WHERE owner=1 AND slot=0") == 1L,
+            "insufficient cross-slot preserves p9_explore slot");
+
+        // 3a) Game clock past future expire_time (2099-01-01 > host wall clock) -> rejected
+        try (var connection = db.open();
+            var statement = connection.createStatement()) {
+          statement.execute("DELETE FROM p9_explore WHERE owner=1");
+          statement.execute("DELETE FROM p9_explore_pet_binding WHERE owner=1");
+          statement.execute(
+              "DELETE FROM character_inventory WHERE character_id=1 AND item_id='Item_Pet_Special_Ticket'");
+          statement.execute(
+              "INSERT INTO character_inventory"
+                  + "(character_id,slot_key,slot_index,item_serial,item_id,grade,stack_count,equipped,expire_time,tab)"
+                  + " VALUES"
+                  + "(1,100,0,7021,'Item_Pet_Special_Ticket','HIGH',3,0,'2099-01-01 00:00:00',1)");
+        }
+        localClock.sec = 4_070_900_000L; // shortly before 2099-01-01 00:00:00 UTC (4070908800)
+        ExploreReply d3 = decodeExploreReply(send(game, 0xCCEF, 2, 0, 0));
+        check(d3.status == 0, "future-expiry dispatch succeeds");
+        localClock.sec += 14401L; // now 4070914401 > 2099-01-01 00:00:00 UTC
+        rejectsDispatch(
+            db, game, 0x54C1, "ticket expired by MutableClock rejected despite future wall clock", 1, Map.of(0, 2));
+        check(
+            scalar(
+                    db,
+                    "SELECT stack_count FROM character_inventory"
+                        + " WHERE character_id=1 AND item_id='Item_Pet_Special_Ticket' AND slot_index=0")
+                == 3L,
+            "game-clock expired ticket is not consumed");
+
+        // 3b) Past host wall clock expire_time (2020-01-02) but still valid under MutableClock (2019-12-31) -> accepted
+        try (var connection = db.open();
+            var statement = connection.createStatement()) {
+          statement.execute("DELETE FROM p9_explore WHERE owner=1");
+          statement.execute("DELETE FROM p9_explore_pet_binding WHERE owner=1");
+          statement.execute(
+              "DELETE FROM character_inventory WHERE character_id=1 AND item_id='Item_Pet_Special_Ticket'");
+          statement.execute(
+              "INSERT INTO character_inventory"
+                  + "(character_id,slot_key,slot_index,item_serial,item_id,grade,stack_count,equipped,expire_time,tab)"
+                  + " VALUES"
+                  + "(1,100,0,7031,'Item_Pet_Special_Ticket','HIGH',2,0,'2020-01-02 00:00:00',1),"
+                  + "(1,101,1,7032,'Item_Pet_Special_Ticket','HIGH',2,0,'2020-01-02 00:00:00',1)");
+        }
+        localClock.sec = 1_577_800_000L; // 2019-12-31
+        ExploreReply d4 = decodeExploreReply(send(game, 0xCCEF, 2, 0, 0));
+        check(d4.status == 0, "past-wall-clock valid-game-clock dispatch succeeds");
+        localClock.sec += 14401L; // still < 2020-01-02 00:00:00 UTC (1577923200)
+        ExploreReply c4 = decodeExploreReply(send(game, 0x54C1, 1, Map.of(0, 2)));
+        check(
+            c4.status == 0 && c4.specialRewards.size() == 1,
+            "ticket valid under MutableClock succeeds despite past host wall clock");
+        check(
+            scalar(
+                    db,
+                    "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                        + " WHERE character_id=1 AND item_id='Item_Pet_Special_Ticket'")
+                == 1L,
+            "valid-game-clock claim consumed 3 of 4 tickets");
+      } finally {
+        System.clearProperty(StockPetExpeditions.CLOCK);
+      }
+    }
+  }
+
+  private static void testCatalogRuntimeValidationAlignment() throws Exception {
+    assertCatalogRejected(
+        "negative special claim cost",
+        """
+        <allm><PetExplorationInfo type="Apple::Sdb::PetExplorationInfo">
+          <RepeatFactor value="1"/>
+          <ReceiveSpecialRewardNeedItem value="Item_Pet_Special_Ticket"/>
+          <ReceiveSpecialRewardNeedItemCount>
+            <item><key value="HIGH"/><value value="-1"/></item>
+          </ReceiveSpecialRewardNeedItemCount>
+          <RewardTable>
+            <item><key value="Table_A1"/><value>
+              <item><ItemId value="Reward_A1"/><Count value="1"/><Probability value="1.0"/>
+                <IsSpecial value="false"/><IsShowing value="true"/></item>
+            </value></item>
+          </RewardTable>
+          <Areas>
+            <item><key value="1"/><value>
+              <Duration value="60"/><!-- 분 -->
+              <NeedCharm value="0"/><RewardTableId value="Table_A1"/><Name value="AREA_1"/>
+            </value></item>
+          </Areas>
+        </PetExplorationInfo></allm>
+        """);
+
+    assertCatalogRejected(
+        "negative needCharm",
+        """
+        <allm><PetExplorationInfo type="Apple::Sdb::PetExplorationInfo">
+          <RepeatFactor value="1"/>
+          <ReceiveSpecialRewardNeedItem value="Item_Pet_Special_Ticket"/>
+          <ReceiveSpecialRewardNeedItemCount>
+            <item><key value="HIGH"/><value value="1"/></item>
+          </ReceiveSpecialRewardNeedItemCount>
+          <RewardTable>
+            <item><key value="Table_A1"/><value>
+              <item><ItemId value="Reward_A1"/><Count value="1"/><Probability value="1.0"/>
+                <IsSpecial value="false"/><IsShowing value="true"/></item>
+            </value></item>
+          </RewardTable>
+          <Areas>
+            <item><key value="1"/><value>
+              <Duration value="60"/><!-- 분 -->
+              <NeedCharm value="-1"/><RewardTableId value="Table_A1"/><Name value="AREA_1"/>
+            </value></item>
+          </Areas>
+        </PetExplorationInfo></allm>
+        """);
+
+    assertCatalogRejected(
+        "empty reward table",
+        """
+        <allm><PetExplorationInfo type="Apple::Sdb::PetExplorationInfo">
+          <RepeatFactor value="1"/>
+          <ReceiveSpecialRewardNeedItem value="Item_Pet_Special_Ticket"/>
+          <ReceiveSpecialRewardNeedItemCount>
+            <item><key value="HIGH"/><value value="1"/></item>
+          </ReceiveSpecialRewardNeedItemCount>
+          <RewardTable>
+            <item><key value="Table_A1"/><value/></item>
+          </RewardTable>
+          <Areas>
+            <item><key value="1"/><value>
+              <Duration value="60"/><!-- 분 -->
+              <NeedCharm value="0"/><RewardTableId value="Table_A1"/><Name value="AREA_1"/>
+            </value></item>
+          </Areas>
+        </PetExplorationInfo></allm>
+        """);
+
+    assertCatalogRejected(
+        "empty areas",
+        """
+        <allm><PetExplorationInfo type="Apple::Sdb::PetExplorationInfo">
+          <RepeatFactor value="1"/>
+          <ReceiveSpecialRewardNeedItem value="Item_Pet_Special_Ticket"/>
+          <ReceiveSpecialRewardNeedItemCount>
+            <item><key value="HIGH"/><value value="1"/></item>
+          </ReceiveSpecialRewardNeedItemCount>
+          <RewardTable>
+            <item><key value="Table_A1"/><value>
+              <item><ItemId value="Reward_A1"/><Count value="1"/><Probability value="1.0"/>
+                <IsSpecial value="false"/><IsShowing value="true"/></item>
+            </value></item>
+          </RewardTable>
+          <Areas/>
+        </PetExplorationInfo></allm>
+        """);
+
+    assertCatalogRejected(
+        "blank specialClaimItem",
+        """
+        <allm><PetExplorationInfo type="Apple::Sdb::PetExplorationInfo">
+          <RepeatFactor value="1"/>
+          <ReceiveSpecialRewardNeedItem value="   "/>
+          <ReceiveSpecialRewardNeedItemCount>
+            <item><key value="HIGH"/><value value="1"/></item>
+          </ReceiveSpecialRewardNeedItemCount>
+          <RewardTable>
+            <item><key value="Table_A1"/><value>
+              <item><ItemId value="Reward_A1"/><Count value="1"/><Probability value="1.0"/>
+                <IsSpecial value="false"/><IsShowing value="true"/></item>
+            </value></item>
+          </RewardTable>
+          <Areas>
+            <item><key value="1"/><value>
+              <Duration value="60"/><!-- 분 -->
+              <NeedCharm value="0"/><RewardTableId value="Table_A1"/><Name value="AREA_1"/>
+            </value></item>
+          </Areas>
+        </PetExplorationInfo></allm>
+        """);
+
+    Map<String, Integer> nullCostMap = new HashMap<>();
+    nullCostMap.put("HIGH", null);
+    var nullCostCatalog =
+        new StockPetExpeditions.Catalog(
+            Map.of(1, new StockPetExpeditions.Area(1, 60, 0, "Table_A1", "AREA_1")),
+            Map.of(
+                "Table_A1",
+                List.of(
+                    new StockPetExpeditions.Reward(
+                        "Reward_A1", 1, BigDecimal.ONE, false, true))),
+            "Item_Pet_Special_Ticket",
+            nullCostMap,
+            1);
+    rejects(
+        () -> StockPetInspector.validate(nullCostCatalog),
+        "StockPetInspector.validate rejects null claimCost value with IllegalArgumentException");
+  }
+
+  private static void testDirectNegativeCostCatalogRejected(MutableClock clock) throws Exception {
+    Path dir = Files.createTempDirectory("p9-neg-cost-guard-");
+    var solo = SoloBalance.from(new Properties());
+    var negCostCatalog =
+        new StockPetExpeditions.Catalog(
+            Map.of(1, new StockPetExpeditions.Area(1, 60, 0, "Table_S", "AREA_1")),
+            Map.of(
+                "Table_S",
+                List.of(
+                    new StockPetExpeditions.Reward(
+                        "Reward_Special_Neg", 1, BigDecimal.ONE, true, true))),
+            "Item_Pet_Special_Ticket",
+            Map.of("N", -2),
+            1);
+    try (var db = new Database(dir.resolve("neg.sqlite").toString(), solo)) {
+      seedFullSchema(db, 16);
+      var game = new Phase9Endgame(db, 1, dir.toString(), clock);
+      rejects(
+          () ->
+              game.write(
+                  conn ->
+                      Phase9PetExpeditionLedger.settleSlotRewards(
+                          conn,
+                          game,
+                          negCostCatalog,
+                          1L,
+                          clock.sec,
+                          0,
+                          1,
+                          "Pet_Full",
+                          0L,
+                          0,
+                          Phase9PetExpeditionLedger.CLAIM_MODE_SPECIAL)),
+          "settleSlotRewards rejects negative specialClaimCost");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Reward_Special_Neg'")
+              == 0L,
+          "negative specialClaimCost does not grant special reward to character_inventory");
+      check(
+          game.count("Reward_Special_Neg") == 0L,
+          "negative specialClaimCost does not grant special reward to p9_goods");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("p9-pet-expedition-regression-");
     Path stockDir = Files.createDirectories(dir.resolve("stock-fixture"));
@@ -1157,6 +1524,9 @@ public final class Phase9PetExpeditionRegression {
     testFullBagMailFallbackAndIdempotency(clock);
     testCrossCharacterAccountMutexAndMigration(clock);
     testMinimalSchemaWithoutCharacterInventory(clock);
+    testMultiSlotSpecialTicketAndGameClockExpiry();
+    testCatalogRuntimeValidationAlignment();
+    testDirectNegativeCostCatalogRejected(clock);
     System.out.println("Phase9PetExpeditionRegression PASS assertions=" + assertions);
   }
 }

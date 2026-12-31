@@ -33,6 +33,8 @@ final class Phase9PetExpeditionLedger {
   record SlotRewards(
       List<Phase9ResponseData.RewardItem> normal, List<Phase9ResponseData.RewardItem> special) {}
 
+  private record TicketStack(long rowId, int stackCount) {}
+
   private Phase9PetExpeditionLedger() {}
 
   static boolean tableExists(Connection connection, String table) throws SQLException {
@@ -310,8 +312,89 @@ final class Phase9PetExpeditionLedger {
     return lastPositive;
   }
 
+  private static List<TicketStack> queryInventoryTicketStacks(
+      Connection connection, long owner, String itemId, int cost, long now) throws SQLException {
+    boolean hasEquipped = columnExists(connection, "character_inventory", "equipped");
+    boolean hasExpire = columnExists(connection, "character_inventory", "expire_time");
+    boolean hasSlotIndex = columnExists(connection, "character_inventory", "slot_index");
+    boolean useNow = hasExpire && now > 0L;
+    String equipClause = hasEquipped ? " AND equipped=0" : "";
+    String expireClause = "";
+    if (hasExpire) {
+      String nowExpr = useNow ? "julianday(?,'unixepoch')" : "julianday('now')";
+      expireClause =
+          " AND (trim(coalesce(expire_time,''))='' OR julianday(expire_time)>" + nowExpr + ")";
+    }
+    String orderClause = hasSlotIndex ? " ORDER BY slot_index, rowid" : " ORDER BY rowid";
+    String sql =
+        "SELECT rowid, stack_count FROM character_inventory"
+            + " WHERE character_id=? AND item_id=? AND stack_count>0"
+            + equipClause
+            + expireClause
+            + orderClause;
+    List<TicketStack> stacks = new ArrayList<>();
+    long total = 0L;
+    try (var ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      ps.setString(2, itemId);
+      if (useNow) {
+        ps.setLong(3, now);
+      }
+      try (var rs = ps.executeQuery()) {
+        while (rs.next() && total < cost) {
+          int count = rs.getInt(2);
+          stacks.add(new TicketStack(rs.getLong(1), count));
+          total += count;
+        }
+      }
+    }
+    return total >= cost ? stacks : List.of();
+  }
+
+  private static boolean consumeInventoryTickets(
+      Connection connection, long owner, String itemId, int cost, long now) throws SQLException {
+    if (!tableExists(connection, "character_inventory")
+        || !columnExists(connection, "character_inventory", "character_id")
+        || !columnExists(connection, "character_inventory", "item_id")
+        || !columnExists(connection, "character_inventory", "stack_count")) {
+      return false;
+    }
+    List<TicketStack> stacks = queryInventoryTicketStacks(connection, owner, itemId, cost, now);
+    if (stacks.isEmpty()) {
+      return false;
+    }
+    int remaining = cost;
+    for (TicketStack stack : stacks) {
+      if (remaining <= 0) {
+        break;
+      }
+      int take = Math.min(remaining, stack.stackCount());
+      if (take == stack.stackCount()) {
+        require(
+            exec(
+                    connection,
+                    "DELETE FROM character_inventory WHERE rowid=? AND stack_count=?",
+                    stack.rowId(),
+                    take)
+                == 1);
+      } else {
+        require(
+            exec(
+                    connection,
+                    "UPDATE character_inventory SET stack_count=stack_count-?"
+                        + " WHERE rowid=? AND stack_count>=?",
+                    take,
+                    stack.rowId(),
+                    take)
+                == 1);
+      }
+      remaining -= take;
+    }
+    return remaining == 0;
+  }
+
   private static boolean consumeSpecialTicket(
-      Connection connection, long owner, String itemId, int cost) throws SQLException {
+      Connection connection, long owner, String itemId, int cost, long now) throws SQLException {
     if (itemId == null || itemId.isBlank() || cost <= 0) {
       return false;
     }
@@ -326,7 +409,7 @@ final class Phase9PetExpeditionLedger {
             == 1) {
       return true;
     }
-    return HomesteadInventoryBridge.consumeItemById(connection, owner, itemId, cost);
+    return consumeInventoryTickets(connection, owner, itemId, cost, now);
   }
 
   private static Phase9ResponseData.RewardItem grantCatalogReward(
@@ -417,8 +500,10 @@ final class Phase9PetExpeditionLedger {
     if (!specialPool.isEmpty() && claimMode == CLAIM_MODE_SPECIAL) {
       String grade = resolvePetGrade(connection, owner, petId, petSerial, catalog);
       int cost = catalog.specialClaimCost(grade);
+      require(cost >= 0);
       boolean paid =
-          cost <= 0 || consumeSpecialTicket(connection, owner, catalog.specialClaimItem(), cost);
+          cost == 0
+              || consumeSpecialTicket(connection, owner, catalog.specialClaimItem(), cost, now);
       if (paid) {
         special.add(
             grantCatalogReward(
@@ -431,7 +516,7 @@ final class Phase9PetExpeditionLedger {
                 repeatCount,
                 true,
                 pickWeighted(specialPool, seed ^ 0x9E3779B9L)));
-      } else if (claimMode == CLAIM_MODE_SPECIAL) {
+      } else {
         require(false);
       }
     }
