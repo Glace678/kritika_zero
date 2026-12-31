@@ -2658,12 +2658,19 @@ final class P12EntitlementTransactions {
 
   private static long creditAccountCashPointInTx(
       Connection connection, long accountId, long deltaPoints) throws SQLException {
-    try (PreparedStatement stmt =
-        connection.prepareStatement("UPDATE account SET cash_point = cash_point + ? WHERE id = ?")) {
-      stmt.setLong(1, deltaPoints);
+    if (deltaPoints <= 0L || deltaPoints > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("Account cash balance would overflow");
+    }
+    int delta = (int) deltaPoints;
+    String sql =
+        "UPDATE account SET cash_point = cash_point + ?"
+            + " WHERE id = ? AND cash_point >= 0 AND cash_point <= ?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setInt(1, delta);
       stmt.setLong(2, accountId);
+      stmt.setInt(3, Integer.MAX_VALUE - delta);
       if (stmt.executeUpdate() != 1) {
-        throw new BusinessRejectionException("Account not found for rebate credit");
+        throw new BusinessRejectionException("Account cash balance would overflow");
       }
     }
     return readAccountCashPoint(connection, accountId);
