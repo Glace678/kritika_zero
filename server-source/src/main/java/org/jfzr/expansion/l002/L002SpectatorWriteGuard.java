@@ -8,6 +8,7 @@ package org.jfzr.expansion.l002;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
 
 public final class L002SpectatorWriteGuard {
   private static final int OPCODE_SPACE = 1 << 16;
@@ -90,18 +91,27 @@ public final class L002SpectatorWriteGuard {
    * When rejected, reports a FairPlay violation and enforces high-risk disconnect.
    */
   public static boolean rejectIfSpectating(Session session, int opcode, Database db) {
-    return rejectIfSpectating(L002WatchModeRegistry.shared(), session, opcode, db);
+    return rejectIfSpectating(L002WatchModeRegistry.shared(), session, opcode, db, null);
   }
 
   public static boolean rejectIfSpectating(
       L002WatchModeRegistry registry, Session session, int opcode, Database db) {
+    return rejectIfSpectating(registry, session, opcode, db, null);
+  }
+
+  public static boolean rejectIfSpectating(
+      L002WatchModeRegistry registry,
+      Session session,
+      int opcode,
+      Database db,
+      SessionManager sessions) {
     if (registry == null || session == null || !isBlockedWriteOpcode(opcode)) {
       return false;
     }
     if (!registry.isSpectating(session)) {
       return false;
     }
-    L002FairPlayBridge_PR997.recordSpectatorWriteViolation(db, session, opcode);
+    L002FairPlayBridge_PR997.recordSpectatorWriteViolation(db, sessions, registry, session, opcode);
     return true;
   }
 
@@ -109,15 +119,24 @@ public final class L002SpectatorWriteGuard {
    * Pre-dispatch hook for GameHandler: returns true if dispatch may continue, false if blocked.
    */
   public static boolean beforeDispatch(Session session, Packet packet, Database db) {
-    return beforeDispatch(L002WatchModeRegistry.shared(), session, packet, db);
+    return beforeDispatch(L002WatchModeRegistry.shared(), session, packet, db, null);
   }
 
   public static boolean beforeDispatch(
       L002WatchModeRegistry registry, Session session, Packet packet, Database db) {
+    return beforeDispatch(registry, session, packet, db, null);
+  }
+
+  public static boolean beforeDispatch(
+      L002WatchModeRegistry registry,
+      Session session,
+      Packet packet,
+      Database db,
+      SessionManager sessions) {
     if (packet == null) {
       return true;
     }
-    return !rejectIfSpectating(registry, session, packet.opcode(), db);
+    return !rejectIfSpectating(registry, session, packet.opcode(), db, sessions);
   }
 
   private static boolean[] buildBlockedTable() {

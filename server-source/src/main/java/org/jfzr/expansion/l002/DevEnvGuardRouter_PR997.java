@@ -16,6 +16,7 @@ import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -93,13 +94,25 @@ public final class DevEnvGuardRouter_PR997 {
   public static WatchHandleResult handleRequestWatchMode(
       GameContext ctx, Session session, Packet packet) {
     Database db = ctx == null ? null : ctx.database();
+    SessionManager sessions = ctx == null ? null : ctx.sessions();
     BiConsumer<Session, Packet> sender = ctx == null ? null : ctx::sendPacket;
-    return handleRequestWatchMode(L002WatchModeRegistry.shared(), db, session, packet, sender);
+    return handleRequestWatchMode(
+        L002WatchModeRegistry.shared(), db, sessions, session, packet, sender);
   }
 
   public static WatchHandleResult handleRequestWatchMode(
       L002WatchModeRegistry registry,
       Database db,
+      Session session,
+      Packet packet,
+      BiConsumer<Session, Packet> sender) {
+    return handleRequestWatchMode(registry, db, null, session, packet, sender);
+  }
+
+  public static WatchHandleResult handleRequestWatchMode(
+      L002WatchModeRegistry registry,
+      Database db,
+      SessionManager sessions,
       Session session,
       Packet packet,
       BiConsumer<Session, Packet> sender) {
@@ -109,29 +122,40 @@ public final class DevEnvGuardRouter_PR997 {
     byte[] body = packet == null ? null : packet.body();
     L002WatchModeCodec.WatchModeRequest req = L002WatchModeCodec.decodeRequestWatchMode(body);
     if (req == null) {
-      L002FairPlayBridge_PR997.recordMalformedDevEnvPacket(db, session, OP_REQUEST_WATCH_MODE);
+      L002FairPlayBridge_PR997.recordMalformedDevEnvPacket(
+          db, sessions, registry, session, OP_REQUEST_WATCH_MODE);
       sendSafe(sender, session, L002WatchModeCodec.encodeWatchModeResult(0, false));
       return new WatchHandleResult(false, L002WatchModeRegistry.RejectReason.INVALID_SESSION, null);
     }
     if (!req.enable()) {
       return handleWatchExit(registry, session, req.targetSerial(), sender);
     }
-    return handleWatchEnter(registry, db, session, req, sender);
+    return handleWatchEnter(registry, db, sessions, session, req, sender);
   }
 
   public static boolean handleGuardedDevEnv(GameContext ctx, Session session, Packet packet) {
     Database db = ctx == null ? null : ctx.database();
-    return handleGuardedDevEnv(L002WatchModeRegistry.shared(), db, session, packet);
+    SessionManager sessions = ctx == null ? null : ctx.sessions();
+    return handleGuardedDevEnv(L002WatchModeRegistry.shared(), db, sessions, session, packet);
   }
 
   public static boolean handleGuardedDevEnv(
       L002WatchModeRegistry registry, Database db, Session session, Packet packet) {
+    return handleGuardedDevEnv(registry, db, null, session, packet);
+  }
+
+  public static boolean handleGuardedDevEnv(
+      L002WatchModeRegistry registry,
+      Database db,
+      SessionManager sessions,
+      Session session,
+      Packet packet) {
     if (registry == null || session == null || packet == null) {
       return false;
     }
     if (!registry.isAuthorizedWatcher(db, session)) {
       L002FairPlayBridge_PR997.recordUnauthorizedWatchProbe(
-          db, session, packet.opcode(), "devenv_non_gm");
+          db, sessions, registry, session, packet.opcode(), "devenv_non_gm");
       return false;
     }
     log.debug("[L002-DevEnv] authorized telemetry/cheat op=0x{} account={}",
@@ -175,6 +199,7 @@ public final class DevEnvGuardRouter_PR997 {
   private static WatchHandleResult handleWatchEnter(
       L002WatchModeRegistry registry,
       Database db,
+      SessionManager sessions,
       Session session,
       L002WatchModeCodec.WatchModeRequest req,
       BiConsumer<Session, Packet> sender) {
@@ -183,7 +208,7 @@ public final class DevEnvGuardRouter_PR997 {
     if (!decision.allowed()) {
       if (decision.reportFairPlay()) {
         L002FairPlayBridge_PR997.recordUnauthorizedWatchProbe(
-            db, session, OP_REQUEST_WATCH_MODE, decision.reason().name());
+            db, sessions, registry, session, OP_REQUEST_WATCH_MODE, decision.reason().name());
       }
       sendSafe(sender, session, L002WatchModeCodec.encodeWatchModeResult(req.targetSerial(), false));
       return new WatchHandleResult(false, decision.reason(), null);

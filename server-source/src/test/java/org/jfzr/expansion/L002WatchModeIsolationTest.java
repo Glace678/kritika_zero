@@ -24,12 +24,14 @@ import org.jfzr.expansion.l002.L002SpectatorWriteGuard;
 import org.jfzr.expansion.l002.L002WatchModeCodec;
 import org.jfzr.expansion.l002.L002WatchModeRegistry;
 import org.jfzr.expansion.l002.L002WatchSnapshotBuilder;
+import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
 
 public final class L002WatchModeIsolationTest {
@@ -49,6 +51,10 @@ public final class L002WatchModeIsolationTest {
       testPrivacyPasswordChannelAndLivenessGuards(db);
       testDisconnectAndStageCloseCleanupZeroLeaks(db);
       testDispatcherRegistrationOfAllNineDevEnvRoutes();
+      testBannedGmWatchRejected(db);
+      testBannedRefereeWatchRejected(db);
+      testPreCharacterSessionWatchRejected(db);
+      testFirstSpectatorWriteDisconnectsBansAndUnbindsAtomically(db);
       System.out.println("PASS L002WatchModeIsolationTest checks=" + checks);
     } finally {
       L002WatchModeRegistry.shared().clearAll();
@@ -201,15 +207,35 @@ public final class L002WatchModeIsolationTest {
     };
 
     long beforeEvidence = countEvidenceRows(db, 203L);
-    for (int op : writeOpcodes) {
-      boolean blocked = L002SpectatorWriteGuard.rejectIfSpectating(registry, spec, op, db);
+    for (int i = 0; i < writeOpcodes.length; i++) {
+      int op = writeOpcodes[i];
+      Session writeSpec = (i == 0) ? spec : createClientSession("gm-spec-" + i, "gm_operator", 203, 6003 + i);
+      if (i > 0) {
+        registry.bindSessionChannel(writeSpec, 2);
+        DevEnvGuardRouter_PR997.WatchHandleResult reEntered = DevEnvGuardRouter_PR997.handleRequestWatchMode(
+            registry, db, writeSpec, L002WatchModeCodec.encodeRequestWatchMode(5003, true), (s, p) -> {});
+        check(reEntered.accepted(), "GM_OPERATOR entered watch mode for op 0x" + Integer.toHexString(op));
+      }
+      boolean blocked = L002SpectatorWriteGuard.rejectIfSpectating(registry, writeSpec, op, db);
       check(blocked, "spectator write op 0x" + Integer.toHexString(op) + " must be blocked");
+      check(writeSpec.isRevoked() && !writeSpec.channel().isActive(),
+          "first spectator write op 0x" + Integer.toHexString(op) + " triggers immediate disconnect");
+      check(registry.spectatorCount() == 0 && registry.roomCount() == 0,
+          "first spectator write op 0x" + Integer.toHexString(op) + " atomically unbinds registry");
+
+      Session hookSpec = createClientSession("gm-hook-" + i, "gm_operator", 203, 6103 + i);
+      registry.bindSessionChannel(hookSpec, 2);
+      DevEnvGuardRouter_PR997.WatchHandleResult hookEntered = DevEnvGuardRouter_PR997.handleRequestWatchMode(
+          registry, db, hookSpec, L002WatchModeCodec.encodeRequestWatchMode(5003, true), (s, p) -> {});
+      check(hookEntered.accepted(), "GM_OPERATOR entered watch mode for beforeDispatch 0x" + Integer.toHexString(op));
       boolean allowedByHook = L002SpectatorWriteGuard.beforeDispatch(
-          registry, spec, new Packet(op, new byte[0]), db);
+          registry, hookSpec, new Packet(op, new byte[0]), db);
       check(!allowedByHook, "beforeDispatch returns false for spectator write op 0x" + Integer.toHexString(op));
+      check(hookSpec.isRevoked() && !hookSpec.channel().isActive() && registry.spectatorCount() == 0,
+          "beforeDispatch immediately disconnects and unbinds for op 0x" + Integer.toHexString(op));
     }
     check(countEvidenceRows(db, 203L) > beforeEvidence, "spectator write violations logged to p9_fairplay_evidence");
-    check(spec.isRevoked() || !spec.channel().isActive(), "repeated high-risk spectator writes trigger disconnect");
+    check(spec.isRevoked() && !spec.channel().isActive(), "first spectator write triggers immediate disconnect");
 
     // Non-spectator host is NOT blocked by write guard
     check(
@@ -343,6 +369,135 @@ public final class L002WatchModeIsolationTest {
     }
   }
 
+  private static void testBannedGmWatchRejected(Database db) throws Exception {
+    L002WatchModeRegistry registry = new L002WatchModeRegistry();
+    L002FairPlayBridge_PR997.clearAll();
+    Session host = createLiveHostSession("host-ban-gm", "player_ban_gm", 601, 9101);
+    registry.registerHostRoom(host, 1, false, "", true);
+
+    try (Connection conn = db.open()) {
+      FairPlayBanStore.ban(conn, "ACCOUNT", "gm_banned", 3600L, "test_ban_gm", "admin");
+    }
+
+    Session bannedGm = createClientSession("gm-banned-1", "gm_banned", 602, 9102);
+    registry.bindSessionChannel(bannedGm, 1);
+    List<Packet> sent = new ArrayList<>();
+    Packet req = L002WatchModeCodec.encodeRequestWatchMode(9101, true);
+    DevEnvGuardRouter_PR997.WatchHandleResult res =
+        DevEnvGuardRouter_PR997.handleRequestWatchMode(registry, db, bannedGm, req, (s, p) -> sent.add(p));
+
+    check(!res.accepted(), "banned GM watch request rejected");
+    check(res.rejectReason() == L002WatchModeRegistry.RejectReason.UNAUTHORIZED, "banned GM reason is UNAUTHORIZED");
+    check(!registry.isAuthorizedWatcher(db, bannedGm), "banned GM fails isAuthorizedWatcher");
+    check(!registry.isSpectating(bannedGm) && registry.spectatorCount() == 0, "banned GM not bound to any room");
+    check(sent.size() == 1 && !L002WatchModeCodec.decodeWatchModeResult(sent.get(0)).enable(),
+        "banned GM receives 0xE34F Enable=false");
+  }
+
+  private static void testBannedRefereeWatchRejected(Database db) throws Exception {
+    L002WatchModeRegistry registry = new L002WatchModeRegistry();
+    L002FairPlayBridge_PR997.clearAll();
+    Session host = createLiveHostSession("host-ban-ref", "player_ban_ref", 611, 9111);
+    registry.registerHostRoom(host, 1, false, "", true);
+
+    registry.grantReferee("ref_banned");
+    try (Connection conn = db.open()) {
+      FairPlayBanStore.ban(conn, "ACCOUNT", "ref_banned", 3600L, "test_ban_ref", "admin");
+    }
+
+    Session bannedRef = createClientSession("ref-banned-1", "ref_banned", 612, 9112);
+    registry.bindSessionChannel(bannedRef, 1);
+    List<Packet> sent = new ArrayList<>();
+    Packet req = L002WatchModeCodec.encodeRequestWatchMode(9111, true);
+    DevEnvGuardRouter_PR997.WatchHandleResult res =
+        DevEnvGuardRouter_PR997.handleRequestWatchMode(registry, db, bannedRef, req, (s, p) -> sent.add(p));
+
+    check(!res.accepted(), "banned whitelisted referee watch request rejected");
+    check(res.rejectReason() == L002WatchModeRegistry.RejectReason.UNAUTHORIZED, "banned referee reason is UNAUTHORIZED");
+    check(!registry.isAuthorizedWatcher(db, bannedRef), "banned referee fails isAuthorizedWatcher");
+    check(!registry.isSpectating(bannedRef) && registry.spectatorCount() == 0, "banned referee not bound to any room");
+    check(sent.size() == 1 && !L002WatchModeCodec.decodeWatchModeResult(sent.get(0)).enable(),
+        "banned referee receives 0xE34F Enable=false");
+  }
+
+  private static void testPreCharacterSessionWatchRejected(Database db) {
+    L002WatchModeRegistry registry = new L002WatchModeRegistry();
+    L002FairPlayBridge_PR997.clearAll();
+    Session host = createLiveHostSession("host-prechar", "player_prechar", 621, 9121);
+    registry.registerHostRoom(host, 1, false, "", true);
+    registry.grantReferee("tournament_ref_01");
+
+    Session preCharGm = createClientSession("gm-prechar", "gm_super", 0, 9122);
+    preCharGm.accountId(622);
+    registry.bindSessionChannel(preCharGm, 1);
+    Packet req = L002WatchModeCodec.encodeRequestWatchMode(9121, true);
+    List<Packet> gmSent = new ArrayList<>();
+    DevEnvGuardRouter_PR997.WatchHandleResult gmRes =
+        DevEnvGuardRouter_PR997.handleRequestWatchMode(registry, db, preCharGm, req, (s, p) -> gmSent.add(p));
+    check(!gmRes.accepted(), "characterId==0 GM watch request rejected");
+    check(
+        gmRes.rejectReason() == L002WatchModeRegistry.RejectReason.UNAUTHORIZED
+            || gmRes.rejectReason() == L002WatchModeRegistry.RejectReason.INVALID_SESSION,
+        "characterId==0 GM rejected with UNAUTHORIZED or INVALID_SESSION");
+    check(!registry.isAuthorizedWatcher(db, preCharGm), "characterId==0 GM fails isAuthorizedWatcher");
+    check(!registry.isSpectating(preCharGm) && registry.spectatorCount() == 0, "characterId==0 GM not bound");
+    check(gmSent.size() == 1 && !L002WatchModeCodec.decodeWatchModeResult(gmSent.get(0)).enable(),
+        "characterId==0 GM receives 0xE34F Enable=false");
+
+    Session preCharRef = createClientSession("ref-prechar", "tournament_ref_01", -1, 9123);
+    preCharRef.accountId(623);
+    registry.bindSessionChannel(preCharRef, 1);
+    DevEnvGuardRouter_PR997.WatchHandleResult refRes =
+        DevEnvGuardRouter_PR997.handleRequestWatchMode(registry, db, preCharRef, req, (s, p) -> {});
+    check(!refRes.accepted(), "characterId<0 referee watch request rejected");
+    check(!registry.isAuthorizedWatcher(db, preCharRef), "characterId<0 referee fails isAuthorizedWatcher");
+    check(registry.spectatorCount() == 0, "characterId<0 referee not bound");
+  }
+
+  private static void testFirstSpectatorWriteDisconnectsBansAndUnbindsAtomically(Database db) throws Exception {
+    L002WatchModeRegistry registry = new L002WatchModeRegistry();
+    L002FairPlayBridge_PR997.clearAll();
+    Session host = createLiveHostSession("host-enforce", "player_enforce", 631, 9131);
+    registry.registerHostRoom(host, 3, false, "", true);
+
+    Session violator = createClientSession("gm-violator-1", "gm_write_violator", 632, 9132);
+    SessionManager sessions = new SessionManager();
+    sessions.add(violator);
+    registry.bindSessionChannel(violator, 3);
+
+    Packet enterReq = L002WatchModeCodec.encodeRequestWatchMode(9131, true);
+    DevEnvGuardRouter_PR997.WatchHandleResult entered =
+        DevEnvGuardRouter_PR997.handleRequestWatchMode(registry, db, sessions, violator, enterReq, (s, p) -> {});
+    check(entered.accepted(), "gm_write_violator entered watch mode");
+    check(registry.spectatorCount() == 1 && registry.roomCount() == 1, "1 spectator bound before write violation");
+
+    String prevEnforce = System.getProperty("jfzr.p9.fairplayEnforce");
+    System.setProperty("jfzr.p9.fairplayEnforce", "true");
+    try {
+      long beforeEvidence = countEvidenceRows(db, 632L);
+      boolean blocked = L002SpectatorWriteGuard.rejectIfSpectating(
+          registry, violator, L002SpectatorWriteGuard.OP_INVENTORY_PICKUP, db, sessions);
+      check(blocked, "first spectator write 0x825B blocked immediately");
+      check(countEvidenceRows(db, 632L) > beforeEvidence,
+          "first spectator write persists p9_fairplay_evidence");
+      check(FairPlayBanStore.isBanned(db, "gm_write_violator", 632L, ""),
+          "first spectator write persists ban in p9_fairplay_bans when enforce active");
+      check(violator.isRevoked(), "first spectator write revokes session immediately");
+      check(!violator.channel().isActive(), "first spectator write closes channel immediately");
+      check(registry.spectatorCount() == 0, "spectatorBindings count is 0 immediately after disconnect");
+      check(registry.roomCount() == 0, "roomSpectators count is 0 immediately after disconnect");
+      check(!registry.isSpectating(violator), "violator removed from registry immediately");
+      check(L002FairPlayBridge_PR997.violationCount(violator) == 0,
+          "violation counter cleared immediately on disconnect");
+    } finally {
+      if (prevEnforce == null) {
+        System.clearProperty("jfzr.p9.fairplayEnforce");
+      } else {
+        System.setProperty("jfzr.p9.fairplayEnforce", prevEnforce);
+      }
+    }
+  }
+
   private static Session createLiveHostSession(String id, String account, int charId, int serial) {
     Session s = createClientSession(id, account, charId, serial);
     s.villageEntry(false);
@@ -367,6 +522,8 @@ public final class L002WatchModeIsolationTest {
               + "role TEXT NOT NULL)");
       st.execute("INSERT OR REPLACE INTO p9_gm_roles(account, role) VALUES('gm_super', 'SUPER_ADMIN')");
       st.execute("INSERT OR REPLACE INTO p9_gm_roles(account, role) VALUES('gm_operator', 'GM_OPERATOR')");
+      st.execute("INSERT OR REPLACE INTO p9_gm_roles(account, role) VALUES('gm_banned', 'SUPER_ADMIN')");
+      st.execute("INSERT OR REPLACE INTO p9_gm_roles(account, role) VALUES('gm_write_violator', 'GM_OPERATOR')");
     }
   }
 
