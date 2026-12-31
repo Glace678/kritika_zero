@@ -251,7 +251,8 @@ public final class BuildcraftSynergyService {
     }
     Set<String> authItems =
         catalog.filterAuthoritativeItemsForClass(role, characterLevel, equippedItemIds);
-    Set<String> authSkills = catalog.filterAuthoritativeSkillsForClass(role, equippedSkillIds);
+    Set<String> authSkills =
+        catalog.filterAuthoritativeSkillsForClass(role, characterLevel, equippedSkillIds);
     return evaluateNormalizedRules(authItems, authSkills, rules, role);
   }
 
