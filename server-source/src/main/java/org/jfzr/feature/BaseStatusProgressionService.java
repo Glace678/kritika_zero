@@ -86,11 +86,16 @@ final class BaseStatusProgressionService {
       return;
     }
     byte[] body = EconomyEnvelope.body(clientSession, packet, 16, 512);
-    OverrideRequest req = decodeOverrideRequest(body);
-    Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
+        Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
         BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
-    Map<String, OverrideRule> overrideRules =
-        BaseStatusXmlCatalog.loadOverrideRules(stateDao.database());
+    Map<String, OverrideRule> overrideRules;
+    try {
+      overrideRules = BaseStatusXmlCatalog.loadOverrideRules(stateDao.database());
+    } catch (IllegalStateException invalidCatalog) {
+      overrides.put("Result", 1);
+      return;
+    }
+    OverrideRequest req = decodeOverrideRequest(body, overrideRules);
     if (req == null || baseRuleCatalog.isEmpty() || overrideRules.isEmpty() || characterId <= 0) {
       overrides.put("Result", 1);
       return;
@@ -249,12 +254,12 @@ final class BaseStatusProgressionService {
         consumeOverrideStone(
             conn, characterId, instanceId, req, stoneItemId, overrideRule.materialCount());
     BaseStatusState current = BaseStatusPersistence.loadState(conn, characterId, instanceId);
-    int steps = current != null ? current.increaseSteps() : 0;
+    int nextSteps = nextVal < targetBaseRule.maxValue() ? 0 : targetBaseRule.maxSteps();
     int nextOverrides = (current != null ? current.overrideCount() : 0) + 1;
     long blockExp = current != null ? current.blockExpirationMs() : 0L;
     BaseStatusPersistence.upsertState(
         conn, characterId, instanceId, overrideRule.statusId(), nextVal,
-        steps, nextOverrides, blockExp, nowMs);
+        nextSteps, nextOverrides, blockExp, nowMs);
     BaseStatusPersistence.syncInstanceStatus(conn, instanceId, overrideRule.statusId(), nextVal);
     return new MutationResult(overrideRule.statusId(), nextVal, blockExp, goldSpent, syncedSlots);
   }
@@ -278,6 +283,10 @@ final class BaseStatusProgressionService {
     }
     long instanceId = target.instanceId();
     BaseStatusState current = BaseStatusPersistence.loadState(conn, characterId, instanceId);
+    String currentStatusId = resolveCurrentStatusId(current, tierRules);
+    if (targetRule.statusId().equals(currentStatusId)) {
+      throw new BusinessRejectionException("Target base status is already active");
+    }
     if (current != null && nowMs < current.blockExpirationMs()) {
       throw new BusinessRejectionException("Base status change cooldown active");
     }
@@ -285,19 +294,15 @@ final class BaseStatusProgressionService {
       throw new BusinessRejectionException("Base status change cooldown overflow");
     }
     long nextBlockExp = nowMs + targetRule.cooldownMs();
-    float nextVal =
-        current != null && current.currentValue() > 0f
-            ? Math.min(targetRule.maxValue(), Math.max(targetRule.initialValue(), current.currentValue()))
-            : targetRule.initialValue();
+    float nextVal = targetRule.initialValue();
     boolean goldSpent = BaseStatusPersistence.deductGold(conn, characterId, targetRule.changeGoldCost());
     List<P12StockSaveBridge.InventorySlotSync> syncedSlots =
         BaseStatusPersistence.consumeMaterialById(
             conn, characterId, instanceId, targetRule.changeMaterialItemId(), targetRule.changeMaterialCount());
-    int steps = current != null ? current.increaseSteps() : 0;
     int overridesCount = current != null ? current.overrideCount() : 0;
     BaseStatusPersistence.upsertState(
         conn, characterId, instanceId, targetRule.statusId(), nextVal,
-        steps, overridesCount, nextBlockExp, nowMs);
+        0, overridesCount, nextBlockExp, nowMs);
     BaseStatusPersistence.syncInstanceStatus(conn, instanceId, targetRule.statusId(), nextVal);
     return new MutationResult(targetRule.statusId(), nextVal, nextBlockExp, goldSpent, syncedSlots);
   }
@@ -359,7 +364,8 @@ final class BaseStatusProgressionService {
     return tab >= 0 && tab <= MAX_VALID_TAB && slot >= 0 ? new TargetSlot(tab, slot) : null;
   }
 
-  private static OverrideRequest decodeOverrideRequest(byte[] body) {
+  private static OverrideRequest decodeOverrideRequest(
+      byte[] body, Map<String, OverrideRule> overrideRules) {
     if (body == null || body.length < 16) {
       return null;
     }
@@ -368,18 +374,44 @@ final class BaseStatusProgressionService {
     if (targetTab < 0 || targetTab > MAX_VALID_TAB || targetSlot < 0) {
       return null;
     }
+    String wideStoneId = decodeWideStoneId(body);
     if (body.length == 18) {
+      if (wideStoneId != null && overrideRules != null && overrideRules.containsKey(wideStoneId)) {
+        return new OverrideRequest(targetTab, targetSlot, -1, -1, wideStoneId);
+      }
       int stoneTab = P12WireDecoders.readIntAt(body, 12);
       int stoneSlot = readI16(body, 16);
       if (stoneTab >= 0 && stoneTab <= MAX_VALID_TAB && stoneSlot >= 0) {
         return new OverrideRequest(targetTab, targetSlot, stoneTab, stoneSlot, null);
       }
     }
+    return wideStoneId == null
+        ? null
+        : new OverrideRequest(targetTab, targetSlot, -1, -1, wideStoneId);
+  }
+
+  private static String decodeWideStoneId(byte[] body) {
     if (P12WireDecoders.nextWideStringOffset(body, 12) != body.length) {
       return null;
     }
-    String stoneItemId = P12WireDecoders.tryReadWideStringAt(body, 12);
-    return stoneItemId.isEmpty() ? null : new OverrideRequest(targetTab, targetSlot, -1, -1, stoneItemId);
+    if (readI16(body, body.length - 2) != 0) {
+      return null;
+    }
+    String candidate = P12WireDecoders.tryReadWideStringAt(body, 12);
+    return isValidStoneItemId(candidate) ? candidate : null;
+  }
+
+  private static boolean isValidStoneItemId(String candidate) {
+    if (candidate == null || candidate.isEmpty()) {
+      return false;
+    }
+    for (int i = 0; i < candidate.length(); i++) {
+      char ch = candidate.charAt(i);
+      if (ch <= 0x20 || Character.isISOControl(ch)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static ChangeRequest decodeChangeRequest(byte[] body) {
