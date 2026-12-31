@@ -20,10 +20,12 @@ final class GameFrameJournal {
   private static final Logger log = LoggerFactory.getLogger(GameContext.class);
   private BufferedWriter frameLog;
   private final Object lock = new Object();
+  private boolean closed;
   private boolean writeUnavailable;
 
   void close() {
     synchronized (lock) {
+      closed = true;
       closeWriter();
     }
   }
@@ -52,7 +54,7 @@ final class GameFrameJournal {
     }
 
     synchronized (lock) {
-      if (writeUnavailable) {
+      if (closed || writeUnavailable) {
         return;
       }
       try {
