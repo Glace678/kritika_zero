@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import math
 from pathlib import Path
@@ -20,7 +22,12 @@ THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
+import l102_pcap_reconstructor as l102_mod
 import l108_bandwidth_profiler as profiler_mod
+
+RESOURCES_DIR = THIS_DIR.parents[1] / "server-source" / "src" / "main" / "resources"
+SBOX_ENCODE_PATH = RESOURCES_DIR / "sbox_encode.bin"
+SBOX_DECODE_PATH = RESOURCES_DIR / "sbox_decode.bin"
 
 
 def _make_eth_ipv4_tcp(
@@ -68,6 +75,25 @@ def _write_pcapng(path: Path, packets: list[tuple[float, bytes]]) -> None:
             if pad_len:
                 handle.write(b"\x00" * pad_len)
             handle.write(struct.pack("<I", block_len))
+
+
+def _make_who_are_you_frame(enc_key: int, dec_key: int, gst: int = 1) -> bytes:
+    body = struct.pack(
+        "<IIIHQH",
+        gst,
+        enc_key & 0xFFFFFFFF,
+        dec_key & 0xFFFFFFFF,
+        l102_mod.WHO_ARE_YOU_TIME_TAG,
+        0x123456789ABCDEF0,
+        l102_mod.WHO_ARE_YOU_TAIL,
+    )
+    return _make_wire_frame(profiler_mod.HASH_NETSTREAM, profiler_mod.OP_WHO_ARE_YOU, body)
+
+
+def _encrypt_wire_frame(cipher: l102_mod.SboxStreamCipher, stream_hash: int, opcode: int, body: bytes) -> bytes:
+    raw = bytearray(_make_wire_frame(stream_hash, opcode, body))
+    cipher.transform_in_place(raw, profiler_mod.CRYPT_OFFSET, len(raw) - profiler_mod.CRYPT_OFFSET)
+    return bytes(raw)
 
 
 def _high_entropy_bytes(rng: random.Random, length: int) -> bytes:
@@ -315,6 +341,236 @@ class TestL108BandwidthProfiler(unittest.TestCase):
                 6.0,
                 f"500k-frame streaming benchmark took {elapsed:.3f}s (> 6.0s budget)",
             )
+
+    def test_l102_jsonl_field_contract_and_anomaly_filtering(self) -> None:
+        """L102 real JSONL fields (dir/opcode_hex/plain_len/stream_hash) & ANOMALY/error_code filtering."""
+        records = [
+            {
+                "session_id": "10.0.0.1:39035-10.0.0.2:50001#1",
+                "seq": 1,
+                "ts_ms": 1700000000100,
+                "dir": "S2C",
+                "stream_hash": "0x55E0",
+                "opcode_hex": "0x945D",
+                "opcode_name": "Apple::Protocol::FromServer::SessionSystem::WhoAreYou",
+                "wire_len": 30,
+                "plain_len": 24,
+                "rtt_ms": None,
+                "payload_hex": "01" * 24,
+            },
+            {
+                "session_id": "10.0.0.1:39035-10.0.0.2:50001#1",
+                "seq": 2,
+                "ts_ms": 1700000000120,
+                "dir": "C2S",
+                "stream_hash": "0x55E0",
+                "opcode_hex": "0x008D",
+                "opcode_name": "Apple::Protocol::ToServer::QuestSystem::GiveUp",
+                "wire_len": 18,
+                "plain_len": 12,
+                "rtt_ms": None,
+                "payload_hex": "aa" * 12,
+            },
+            {
+                "session_id": "10.0.0.1:39035-10.0.0.2:50001#1",
+                "seq": 3,
+                "ts_ms": 1700000000130,
+                "dir": "C2S",
+                "stream_hash": "0x73DE",
+                "opcode_hex": "0x0237",
+                "opcode_name": "Heartbeat",
+                "wire_len": 6,
+                "plain_len": 0,
+                "rtt_ms": None,
+                "error_code": None,
+                "payload_hex": "",
+            },
+            {
+                "session_id": "10.0.0.1:39035-10.0.0.2:50001#1",
+                "seq": 4,
+                "ts_ms": 1700000000140,
+                "dir": "S2C",
+                "stream_hash": "0x55E0",
+                "opcode_hex": "0x66DC",
+                "opcode_name": "Apple::Protocol::FromServer::StageSystem::ActionSync",
+                "wire_len": 46,
+                "plain_len": 40,
+                "rtt_ms": 15,
+                "payload_hex": "bb" * 40,
+            },
+            # L102 ANOMALY row (opcode_name == "ANOMALY" + error_code) must be skipped
+            {
+                "session_id": "10.0.0.1:39035-10.0.0.2:50001#1",
+                "seq": 5,
+                "ts_ms": 1700000000150,
+                "dir": "S2C",
+                "stream_hash": "0x0000",
+                "opcode_hex": "0x0000",
+                "opcode_name": "ANOMALY",
+                "wire_len": 6,
+                "plain_len": 0,
+                "rtt_ms": None,
+                "payload_hex": "deadbeef0000",
+                "error_code": "UNKNOWN_STREAM_HASH",
+                "stream_offset": 100,
+            },
+            # Non-empty error_code row without opcode_name=="ANOMALY" must also be skipped
+            {
+                "session_id": "10.0.0.1:39035-10.0.0.2:50001#1",
+                "seq": 6,
+                "ts_ms": 1700000000160,
+                "dir": "C2S",
+                "stream_hash": "0x55E0",
+                "opcode_hex": "0x0000",
+                "opcode_name": "UNKNOWN",
+                "wire_len": 4,
+                "plain_len": 0,
+                "payload_hex": "01020304",
+                "error_code": "TRUNCATED_FRAME",
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            jsonl_path = tmp_dir / "l102_real.jsonl"
+            jsonl_path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            report = profiler_mod.profile_file(jsonl_path, tmp_dir / "out")
+            self.assertEqual(report["summary"]["total_frames"], 4)
+            self.assertEqual(report["summary"]["skipped_anomaly_records"], 2)
+
+            dirs = {row["key"]: row["frames"] for row in report["dimensions"]["by_direction"]}
+            self.assertEqual(dirs, {"C2S": 2, "S2C": 2})
+
+            ops = {(r["direction"], r["opcode"]) for r in report["dimensions"]["by_direction_opcode"]}
+            self.assertEqual(
+                ops,
+                {
+                    ("S2C", "0x945D"),
+                    ("C2S", "0x008D"),
+                    ("C2S", "0x0237"),
+                    ("S2C", "0x66DC"),
+                },
+            )
+            self.assertNotIn(("S2C", "0x0000"), ops)
+            self.assertNotIn(("C2S", "0x0000"), ops)
+
+    def test_encrypted_pcap_sbox_decryption_end_to_end(self) -> None:
+        """Encrypt frames with sbox_encode.bin and verify L108 restores exact opcodes/counts via sbox_decode.bin."""
+        self.assertTrue(SBOX_ENCODE_PATH.is_file(), f"Missing {SBOX_ENCODE_PATH}")
+        self.assertTrue(SBOX_DECODE_PATH.is_file(), f"Missing {SBOX_DECODE_PATH}")
+
+        enc_table = l102_mod.SboxTable.from_file(SBOX_ENCODE_PATH)
+        enc_key = 0x13572468
+        dec_key = 0x86427531
+        c2s_enc = l102_mod.SboxStreamCipher(enc_table, enc_key)
+        s2c_enc = l102_mod.SboxStreamCipher(enc_table, dec_key)
+
+        way_frame = _make_who_are_you_frame(enc_key, dec_key)
+        c2s_f1 = _encrypt_wire_frame(c2s_enc, profiler_mod.HASH_NETSTREAM, 0x008D, b"C2S-QUEST-GIVEUP")
+        s2c_f1 = _encrypt_wire_frame(s2c_enc, profiler_mod.HASH_NETSTREAM, 0x66DC, b"S2C-ACTION-SYNC-BODY")
+        s2c_f2_inner = b"\x00\x00\xe0\x55" + struct.pack("<H", 0xA8B2) + b"S2C-POS-UNWRAPPED"
+        s2c_f2 = _encrypt_wire_frame(s2c_enc, profiler_mod.HASH_COMPRESSED, 0x9999, s2c_f2_inner)
+        c2s_f2 = _encrypt_wire_frame(c2s_enc, profiler_mod.HASH_ADDITIONAL, 0x0462, b"\x11\x22\x33\x44")
+
+        srv_ip, cli_ip = b"\x0a\x00\x00\x01", b"\x0a\x00\x00\x02"
+        packets = [
+            (1000.0, _make_eth_ipv4_tcp(39035, 52000, way_frame, srv_ip, cli_ip)),
+            (1010.0, _make_eth_ipv4_tcp(52000, 39035, c2s_f1[:10], cli_ip, srv_ip)),
+            (1012.0, _make_eth_ipv4_tcp(52000, 39035, c2s_f1[10:] + c2s_f2, cli_ip, srv_ip)),
+            (1020.0, _make_eth_ipv4_tcp(39035, 52000, s2c_f1 + s2c_f2, srv_ip, cli_ip)),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            pcap_path = tmp_dir / "encrypted.pcap"
+            _write_pcap(pcap_path, packets)
+
+            # Both auto-detected sbox_decode.bin and explicit --sbox-decode must produce identical truth
+            for label, sbox_arg in (("auto", None), ("explicit", SBOX_DECODE_PATH)):
+                report = profiler_mod.profile_file(pcap_path, tmp_dir / f"out_{label}", sbox_decode=sbox_arg)
+                self.assertEqual(report["summary"]["total_frames"], 5)
+                self.assertEqual(report["summary"]["warnings"], [])
+                dirs = {row["key"]: row["frames"] for row in report["dimensions"]["by_direction"]}
+                self.assertEqual(dirs, {"S2C": 3, "C2S": 2})
+                ops = {(r["direction"], r["opcode"]) for r in report["dimensions"]["by_direction_opcode"]}
+                self.assertEqual(
+                    ops,
+                    {
+                        ("S2C", "0x945D"),
+                        ("C2S", "0x008D"),
+                        ("C2S", "0x0462"),
+                        ("S2C", "0x66DC"),
+                        ("S2C", "0xA8B2"),
+                    },
+                )
+
+            # Parity check on repository golden encrypted PCAP vs L102 reconstruction
+            golden_pcap = THIS_DIR / "fixtures" / "l101_synthetic_golden.pcap"
+            if golden_pcap.is_file():
+                l102_jsonl = tmp_dir / "golden_l102.jsonl"
+                cat = l102_mod.ProtocolCatalog(RESOURCES_DIR / "opcodes.csv", RESOURCES_DIR / "p12_wire_schemas.tsv")
+                with l102_jsonl.open("w", encoding="utf-8") as out_fp:
+                    l102_mod.StreamingPcapReconstructor(
+                        l102_mod.SboxTable.from_file(SBOX_DECODE_PATH), cat
+                    ).process_file(golden_pcap, out_fp)
+                rep_jsonl = profiler_mod.profile_file(l102_jsonl, tmp_dir / "golden_jsonl_out")
+                rep_pcap = profiler_mod.profile_file(golden_pcap, tmp_dir / "golden_pcap_out")
+                self.assertEqual(rep_pcap["summary"]["total_frames"], rep_jsonl["summary"]["total_frames"])
+                ops_jsonl = {(r["direction"], r["opcode"], r["frames"]) for r in rep_jsonl["dimensions"]["by_direction_opcode"]}
+                ops_pcap = {(r["direction"], r["opcode"], r["frames"]) for r in rep_pcap["dimensions"]["by_direction_opcode"]}
+                self.assertEqual(ops_pcap, ops_jsonl)
+
+    def test_encrypted_pcap_missing_sbox_emits_diagnostic_warning(self) -> None:
+        """Missing sbox_decode.bin on encrypted PCAP or low-match stream emits clear diagnostic warnings."""
+        enc_table = l102_mod.SboxTable.from_file(SBOX_ENCODE_PATH)
+        enc_key, dec_key = 0xAABBCCDD, 0x11223344
+        s2c_enc = l102_mod.SboxStreamCipher(enc_table, dec_key)
+        way_frame = _make_who_are_you_frame(enc_key, dec_key)
+        s2c_enc_frame = _encrypt_wire_frame(s2c_enc, profiler_mod.HASH_NETSTREAM, 0x66DC, b"SECRET-PAYLOAD-DATA")
+
+        rng = random.Random(999)
+        garbage_payload = _high_entropy_bytes(rng, 256)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            missing_sbox = tmp_dir / "does_not_exist_sbox_decode.bin"
+
+            # Case A: WhoAreYou handshake without usable sbox_decode.bin
+            enc_pcap = tmp_dir / "enc_no_sbox.pcap"
+            _write_pcap(
+                enc_pcap,
+                [
+                    (1000.0, _make_eth_ipv4_tcp(39035, 53000, way_frame)),
+                    (1010.0, _make_eth_ipv4_tcp(39035, 53000, s2c_enc_frame)),
+                ],
+            )
+            stderr_a = io.StringIO()
+            with contextlib.redirect_stderr(stderr_a):
+                rep_a = profiler_mod.profile_file(enc_pcap, tmp_dir / "out_a", sbox_decode=missing_sbox)
+            self.assertEqual(rep_a["summary"]["total_frames"], 1)  # Only plaintext WhoAreYou, no fake encrypted opcode
+            self.assertTrue(any("WhoAreYou" in w for w in rep_a["summary"]["warnings"]))
+            self.assertIn("WARNING", stderr_a.getvalue())
+
+            # Case B: Raw non-matching encrypted bytes -> low valid container match ratio warning
+            raw_pcap = tmp_dir / "raw_encrypted.pcap"
+            _write_pcap(raw_pcap, [(2000.0, _make_eth_ipv4_tcp(39035, 53001, garbage_payload))])
+            stderr_b = io.StringIO()
+            with contextlib.redirect_stderr(stderr_b):
+                rep_b = profiler_mod.profile_file(raw_pcap, tmp_dir / "out_b", sbox_decode=missing_sbox)
+            self.assertTrue(any("match ratio" in w for w in rep_b["summary"]["warnings"]))
+            self.assertIn("match ratio", stderr_b.getvalue())
+
+            # Case C: CLI --plaintext-pcap disables S-box decryption without warnings on plaintext PCAP
+            plain_pcap = tmp_dir / "plain.pcap"
+            f_plain = _make_wire_frame(profiler_mod.HASH_NETSTREAM, 0x66DC, b"PLAIN-BODY-1234")
+            _write_pcap(plain_pcap, [(3000.0, _make_eth_ipv4_tcp(9000, 54000, f_plain))])
+            out_c = tmp_dir / "out_c"
+            rc = profiler_mod.main(["--input", str(plain_pcap), "--out-dir", str(out_c), "--plaintext-pcap"])
+            self.assertEqual(rc, 0)
+            rep_c = json.loads((out_c / "bandwidth_profile.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_c["summary"]["total_frames"], 1)
+            self.assertEqual(rep_c["summary"]["warnings"], [])
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import argparse
 from collections import Counter, deque
 import csv
 import html
+import importlib.util
 import json
 import lzma
 import math
@@ -25,7 +26,20 @@ HASH_NETSTREAM = 0x55E0  # 21984
 HASH_COMPRESSED = 0x73DE  # 29662
 HASH_ADDITIONAL = 0xFCAA  # 64682
 OP_HEARTBEAT = 0x0237  # 567
+OP_WHO_ARE_YOU = 0x945D  # 37981
+WHO_ARE_YOU_FRAME_LEN = 30
+CRYPT_OFFSET = 4
 KNOWN_CONTAINERS = (HASH_NETSTREAM, HASH_COMPRESSED, HASH_ADDITIONAL)
+LOW_CONTAINER_MATCH_RATIO_THRESHOLD = 0.25
+LOW_CONTAINER_MATCH_MIN_BYTES = 64
+DEFAULT_SBOX_DECODE_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "server-source"
+    / "src"
+    / "main"
+    / "resources"
+    / "sbox_decode.bin"
+)
 
 CONTAINER_NAMES: dict[int, str] = {
     HASH_NETSTREAM: "0x55E0 (NetStream)",
@@ -62,7 +76,8 @@ MAX_LZMA_SAMPLE_BYTES = 65536
 EXACT_SIM_LIMIT = 256
 SIM_STRIDE = 16
 MAX_TCP_BUFFER = 2 * 1024 * 1024
-DEFAULT_SERVER_PORTS = frozenset({9000, 9100, 9200, 10000, 21000, 25000})
+ENCRYPTED_HANDSHAKE_PORTS = frozenset({39035, 39036})
+DEFAULT_SERVER_PORTS = frozenset({9000, 9100, 9200, 10000, 21000, 25000, 39035, 39036, 39038})
 
 # Built-in server source hotspot map for key opcodes and domains
 ROLE_PARTIAL_OPCODES = frozenset(
@@ -411,6 +426,8 @@ class StreamingBandwidthProfiler:
         self.total_frames = 0
         self.total_wire_bytes = 0
         self.total_payload_bytes = 0
+        self.skipped_anomaly_records = 0
+        self.diagnostics: list[str] = []
         self.min_ts_ms: float | None = None
         self.max_ts_ms: float | None = None
 
@@ -511,6 +528,8 @@ class StreamingBandwidthProfiler:
                 "total_estimated_savable_kbps": round(total_savable_kbps, 4),
                 "distinct_direction_opcodes": len(opcode_entries),
                 "anomaly_count": len(anomalies),
+                "skipped_anomaly_records": self.skipped_anomaly_records,
+                "warnings": list(self.diagnostics),
             },
             "dimensions": {
                 "by_direction": self._format_dim_table(self.by_direction, total_wire, duration_sec),
@@ -787,8 +806,32 @@ def _normalize_ts_ms(rec: dict[str, Any]) -> float:
     return ts
 
 
-def iter_jsonl_frames(path: Path) -> Iterator[tuple[float, str, int, int, bytes, int | None, int | None]]:
-    """Stream-parse L102 plaintext JSONL records."""
+def _first_present(rec: dict[str, Any], *keys: str, default: Any = None) -> Any:
+    for key in keys:
+        if key in rec and rec[key] is not None:
+            return rec[key]
+    return default
+
+
+def _is_l102_anomaly_record(rec: dict[str, Any]) -> bool:
+    op_name = rec.get("opcode_name")
+    if isinstance(op_name, str) and op_name.strip().upper() == "ANOMALY":
+        return True
+    err_code = rec.get("error_code")
+    if err_code is None:
+        return False
+    if isinstance(err_code, str):
+        return bool(err_code.strip())
+    return True
+
+
+def iter_jsonl_frames(
+    path: Path,
+    *,
+    stats: dict[str, int] | None = None,
+    skip_anomalies: bool = True,
+) -> Iterator[tuple[float, str, int, int, bytes, int | None, int | None]]:
+    """Stream-parse L102 plaintext JSONL and legacy L108 synthetic JSONL records."""
     loads = json.loads
     fromhex = bytes.fromhex
     int_cache: dict[Any, int] = {}
@@ -800,23 +843,30 @@ def iter_jsonl_frames(path: Path) -> Iterator[tuple[float, str, int, int, bytes,
             if not s or s.startswith("#"):
                 continue
             rec = loads(s)
-            ts_ms = _normalize_ts_ms(rec)
+            if skip_anomalies and _is_l102_anomaly_record(rec):
+                if stats is not None:
+                    stats["skipped_anomaly_records"] = stats.get("skipped_anomaly_records", 0) + 1
+                continue
 
-            raw_dir = rec.get("direction", "S2C")
+            ts_ms = _normalize_ts_ms(rec)
+            raw_dir = _first_present(rec, "direction", "dir", default="S2C")
             direction = dir_cache.get(raw_dir)
             if direction is None:
                 direction = _normalize_direction(raw_dir)
                 dir_cache[raw_dir] = direction
 
-            raw_container = rec.get("container", rec.get("stream_hash", HASH_NETSTREAM))
+            raw_container = _first_present(rec, "container", "stream_hash", default=HASH_NETSTREAM)
             stream_hash = _parse_int_cached(raw_container, int_cache, HASH_NETSTREAM)
-            opcode = _parse_int_cached(rec.get("opcode", 0), int_cache, 0)
+            raw_opcode = _first_present(rec, "opcode", "opcode_hex", default=0)
+            opcode = _parse_int_cached(raw_opcode, int_cache, 0)
 
-            phex = rec.get("payload_hex", rec.get("payload", ""))
+            phex = _first_present(rec, "payload_hex", "payload", default="")
             payload = fromhex(phex) if phex else b""
 
-            wire_len = rec.get("wire_len", rec.get("compressed_len"))
-            raw_len = rec.get("raw_len", rec.get("uncompressed_len", rec.get("decompressed_len")))
+            wire_len = _first_present(rec, "wire_len", "compressed_len", default=None)
+            raw_len = _first_present(
+                rec, "raw_len", "plain_len", "uncompressed_len", "decompressed_len", default=None
+            )
             wlen_int = int(wire_len) if wire_len is not None else None
             rlen_int = int(raw_len) if raw_len is not None else None
             yield ts_ms, direction, stream_hash, opcode, payload, wlen_int, rlen_int
@@ -1037,36 +1087,316 @@ def _iter_pcapng_raw_packets(path: Path) -> Iterator[tuple[float, int, bytes]]:
                 yield 0.0, link_type, body[4:]
 
 
+_L102_CRYPTO_CACHE: tuple[Any, Any, Any] | None = None
+
+
+def _load_l102_crypto() -> tuple[Any, Any, Any]:
+    """Read-only load of SboxTable, SboxStreamCipher, and _try_parse_who_are_you from L102."""
+    global _L102_CRYPTO_CACHE
+    if _L102_CRYPTO_CACHE is not None:
+        return _L102_CRYPTO_CACHE
+    l102_mod = sys.modules.get("l102_pcap_reconstructor")
+    if l102_mod is None:
+        l102_path = Path(__file__).resolve().with_name("l102_pcap_reconstructor.py")
+        spec = importlib.util.spec_from_file_location("l102_pcap_reconstructor", l102_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Unable to load L102 module from {l102_path}")
+        l102_mod = importlib.util.module_from_spec(spec)
+        sys.modules["l102_pcap_reconstructor"] = l102_mod
+        spec.loader.exec_module(l102_mod)
+    _L102_CRYPTO_CACHE = (
+        l102_mod.SboxTable,
+        l102_mod.SboxStreamCipher,
+        l102_mod._try_parse_who_are_you,
+    )
+    return _L102_CRYPTO_CACHE
+
+
+def _resolve_sbox_decode_table(
+    sbox_decode: Path | str | None,
+    plaintext_pcap: bool,
+    warnings: list[str],
+) -> Any | None:
+    if plaintext_pcap:
+        return None
+    sbox_table_cls, _, _ = _load_l102_crypto()
+    if sbox_decode is not None:
+        sbox_path = Path(sbox_decode)
+        if sbox_path.is_file():
+            return sbox_table_cls.from_file(sbox_path)
+        msg = f"[L108 WARNING] Requested --sbox-decode file not found: {sbox_path}; continuing without S-box decryption."
+        warnings.append(msg)
+        print(msg, file=sys.stderr)
+        return None
+    if DEFAULT_SBOX_DECODE_PATH.is_file():
+        return sbox_table_cls.from_file(DEFAULT_SBOX_DECODE_PATH)
+    return None
+
+
+class _PcapSessionState:
+    """Lightweight bidirectional TCP session state for WhoAreYou + S-box decryption."""
+
+    __slots__ = (
+        "ep_a",
+        "ep_b",
+        "buf_a",
+        "buf_b",
+        "cipher_a",
+        "cipher_b",
+        "last_ts_a",
+        "last_ts_b",
+        "server_ep",
+        "handshake_done",
+        "crypt_enabled",
+        "crypt_missing_key",
+    )
+
+    def __init__(self, ep_a: tuple[bytes, int], ep_b: tuple[bytes, int]) -> None:
+        self.ep_a = ep_a
+        self.ep_b = ep_b
+        self.buf_a = bytearray()
+        self.buf_b = bytearray()
+        self.cipher_a: Any = None
+        self.cipher_b: Any = None
+        self.last_ts_a = 0.0
+        self.last_ts_b = 0.0
+        self.server_ep: tuple[bytes, int] | None = None
+        self.handshake_done = False
+        self.crypt_enabled = False
+        self.crypt_missing_key = False
+
+    def half_for(self, src_ep: tuple[bytes, int]) -> tuple[bytearray, Any]:
+        if src_ep == self.ep_a:
+            return self.buf_a, self.cipher_a
+        return self.buf_b, self.cipher_b
+
+    def peer_ep(self, src_ep: tuple[bytes, int]) -> tuple[bytes, int]:
+        return self.ep_b if src_ep == self.ep_a else self.ep_a
+
+    def set_last_ts(self, src_ep: tuple[bytes, int], ts_ms: float) -> None:
+        if src_ep == self.ep_a:
+            self.last_ts_a = ts_ms
+        else:
+            self.last_ts_b = ts_ms
+
+    def last_ts_for(self, src_ep: tuple[bytes, int]) -> float:
+        return self.last_ts_a if src_ep == self.ep_a else self.last_ts_b
+
+    def direction_for(self, src_ep: tuple[bytes, int], dst_port: int, server_ports: frozenset[int]) -> str:
+        if self.server_ep is not None:
+            return "S2C" if src_ep == self.server_ep else "C2S"
+        src_port = src_ep[1]
+        if dst_port in server_ports:
+            return "C2S"
+        if src_port in server_ports:
+            return "S2C"
+        return "C2S" if dst_port < src_port else "S2C"
+
+    def activate_crypt(
+        self, s2c_src_ep: tuple[bytes, int], enc_key: int, dec_key: int, decode_table: Any, cipher_cls: Any
+    ) -> None:
+        self.server_ep = s2c_src_ep
+        self.handshake_done = True
+        self.crypt_enabled = True
+        s2c_cipher = cipher_cls(decode_table, dec_key)
+        c2s_cipher = cipher_cls(decode_table, enc_key)
+        if s2c_src_ep == self.ep_a:
+            self.cipher_a = s2c_cipher
+            self.cipher_b = c2s_cipher
+        else:
+            self.cipher_b = s2c_cipher
+            self.cipher_a = c2s_cipher
+
+
+def _drain_session_frames(
+    session: _PcapSessionState,
+    src_ep: tuple[bytes, int],
+    dst_port: int,
+    ts_ms: float,
+    server_ports: frozenset[int],
+    decode_table: Any | None,
+    plaintext_pcap: bool,
+    counters: dict[str, int],
+) -> tuple[list[tuple[float, str, int, int, bytes, int | None, int | None]], bool]:
+    """Drain frames from one half-stream with optional WhoAreYou/S-box decryption."""
+    _, cipher_cls, try_parse_who_are_you = _load_l102_crypto()
+    buf, cipher = session.half_for(src_ep)
+    emitted: list[tuple[float, str, int, int, bytes, int | None, int | None]] = []
+    handshake_just_done = False
+    offset = 0
+    buf_len = len(buf)
+
+    while buf_len - offset >= HEADER_LEN:
+        total_len, stream_hash, opcode = struct.unpack_from("<HHH", buf, offset)
+        if total_len < HEADER_LEN or stream_hash not in KNOWN_CONTAINERS:
+            counters["resync_skipped_bytes"] += 1
+            offset += 1
+            continue
+        if buf_len - offset < total_len:
+            break
+        frame = bytearray(buf[offset : offset + total_len])
+        offset += total_len
+        counters["valid_frame_bytes"] += total_len
+
+        if not plaintext_pcap and not session.handshake_done and total_len == WHO_ARE_YOU_FRAME_LEN:
+            parsed_way = try_parse_who_are_you(frame)
+            if parsed_way is not None:
+                _, enc_key, dec_key = parsed_way
+                if decode_table is not None:
+                    session.activate_crypt(src_ep, enc_key, dec_key, decode_table, cipher_cls)
+                    _, cipher = session.half_for(src_ep)
+                    handshake_just_done = True
+                else:
+                    session.server_ep = src_ep
+                    session.handshake_done = True
+                    session.crypt_missing_key = True
+                    counters["whoareyou_without_sbox"] += 1
+                body = bytes(frame[HEADER_LEN:])
+                emitted.append((ts_ms, "S2C", stream_hash, OP_WHO_ARE_YOU, body, total_len, len(body)))
+                continue
+
+        if session.crypt_missing_key:
+            counters["skipped_encrypted_frames"] += 1
+            continue
+        if session.crypt_enabled and cipher is not None:
+            cipher.transform_in_place(frame, CRYPT_OFFSET, total_len - CRYPT_OFFSET)
+            opcode = frame[4] | (frame[5] << 8)
+
+        direction = session.direction_for(src_ep, dst_port, server_ports)
+        body = bytes(frame[HEADER_LEN:])
+        if stream_hash == HASH_COMPRESSED:
+            eff_op, eff_body, raw_len = _unwrap_0x73de_body(opcode, body)
+            emitted.append((ts_ms, direction, stream_hash, eff_op, eff_body, total_len, raw_len))
+        else:
+            emitted.append((ts_ms, direction, stream_hash, opcode, body, total_len, len(body)))
+
+    if offset > 0:
+        del buf[:offset]
+    if len(buf) > MAX_TCP_BUFFER:
+        del buf[: len(buf) - MAX_TCP_BUFFER]
+    return emitted, handshake_just_done
+
+
+def _finalize_pcap_diagnostics(
+    counters: dict[str, int],
+    warnings: list[str],
+    decode_table: Any | None,
+    plaintext_pcap: bool,
+    diagnostics: dict[str, Any] | None,
+) -> None:
+    tcp_bytes = counters["tcp_payload_bytes"]
+    valid_bytes = counters["valid_frame_bytes"]
+    match_ratio = (valid_bytes / tcp_bytes) if tcp_bytes > 0 else 1.0
+
+    if not plaintext_pcap and counters["whoareyou_without_sbox"] > 0:
+        msg = (
+            f"[L108 WARNING] Detected {counters['whoareyou_without_sbox']} encrypted WhoAreYou (0x945D) "
+            f"handshake(s) without usable sbox_decode.bin (skipped {counters['skipped_encrypted_frames']} "
+            f"encrypted frames to avoid fake opcodes). Provide --sbox-decode <path> or --plaintext-pcap."
+        )
+        warnings.append(msg)
+        print(msg, file=sys.stderr)
+
+    if (
+        not plaintext_pcap
+        and tcp_bytes >= LOW_CONTAINER_MATCH_MIN_BYTES
+        and match_ratio < LOW_CONTAINER_MATCH_RATIO_THRESHOLD
+    ):
+        sbox_hint = "no usable sbox_decode.bin" if decode_table is None else "missing WhoAreYou handshake"
+        msg = (
+            f"[L108 WARNING] Very low valid container (0x55E0/0x73DE/0xFCAA) match ratio "
+            f"({match_ratio:.1%}, {valid_bytes}/{tcp_bytes}B) with {sbox_hint}; "
+            f"input PCAP may be encrypted or non-Kritika traffic. Provide --sbox-decode <path> or --plaintext-pcap."
+        )
+        warnings.append(msg)
+        print(msg, file=sys.stderr)
+
+    if diagnostics is not None:
+        diagnostics.update(
+            {
+                "tcp_payload_bytes": tcp_bytes,
+                "valid_frame_bytes": valid_bytes,
+                "resync_skipped_bytes": counters["resync_skipped_bytes"],
+                "valid_container_match_ratio": round(match_ratio, 6),
+                "whoareyou_without_sbox": counters["whoareyou_without_sbox"],
+                "skipped_encrypted_frames": counters["skipped_encrypted_frames"],
+                "sbox_enabled": decode_table is not None,
+                "warnings": warnings,
+            }
+        )
+
+
 def iter_pcap_frames(
-    path: Path, server_ports: frozenset[int] = DEFAULT_SERVER_PORTS
+    path: Path,
+    server_ports: frozenset[int] = DEFAULT_SERVER_PORTS,
+    sbox_decode: Path | str | None = None,
+    plaintext_pcap: bool = False,
+    diagnostics: dict[str, Any] | None = None,
 ) -> Iterator[tuple[float, str, int, int, bytes, int | None, int | None]]:
-    """Stream-parse PCAP or PCAPNG and reassemble FrameCodec 6-byte wire frames."""
+    """Stream-parse PCAP/PCAPNG and reassemble FrameCodec 6-byte frames with optional S-box decryption."""
     with path.open("rb") as probe:
         magic = probe.read(4)
-    if magic == b"\x0a\x0d\x0d\x0a":
-        raw_iter = _iter_pcapng_raw_packets(path)
-    else:
-        raw_iter = _iter_pcap_raw_packets(path)
+    raw_iter = _iter_pcapng_raw_packets(path) if magic == b"\x0a\x0d\x0d\x0a" else _iter_pcap_raw_packets(path)
 
-    streams: dict[tuple[bytes, int, bytes, int], bytearray] = {}
+    warnings: list[str] = []
+    decode_table = _resolve_sbox_decode_table(sbox_decode, plaintext_pcap, warnings)
+    counters = {
+        "tcp_payload_bytes": 0,
+        "valid_frame_bytes": 0,
+        "resync_skipped_bytes": 0,
+        "whoareyou_without_sbox": 0,
+        "skipped_encrypted_frames": 0,
+    }
+    sessions: dict[tuple[tuple[bytes, int], tuple[bytes, int]], _PcapSessionState] = {}
+
     for ts_ms, link_type, pkt in raw_iter:
         extracted = _extract_tcp_from_link(link_type, pkt)
         if extracted is None:
             continue
         src_ip, src_port, dst_ip, dst_port, tcp_payload = extracted
-        if dst_port in server_ports:
-            direction = "C2S"
-        elif src_port in server_ports:
-            direction = "S2C"
-        else:
-            direction = "C2S" if dst_port < src_port else "S2C"
-        flow_key = (src_ip, src_port, dst_ip, dst_port)
-        buf = streams.get(flow_key)
-        if buf is None:
-            buf = bytearray()
-            streams[flow_key] = buf
+        counters["tcp_payload_bytes"] += len(tcp_payload)
+        src_ep = (src_ip, src_port)
+        dst_ep = (dst_ip, dst_port)
+        key = (src_ep, dst_ep) if src_ep <= dst_ep else (dst_ep, src_ep)
+        session = sessions.get(key)
+        if session is None:
+            session = _PcapSessionState(key[0], key[1])
+            sessions[key] = session
+
+        buf, _ = session.half_for(src_ep)
         buf.extend(tcp_payload)
-        yield from _drain_wire_frames(ts_ms, direction, buf)
+        session.set_last_ts(src_ep, ts_ms)
+
+        if not plaintext_pcap and not session.handshake_done and dst_port in ENCRYPTED_HANDSHAKE_PORTS:
+            continue
+
+        emitted, handshake_just_done = _drain_session_frames(
+            session, src_ep, dst_port, ts_ms, server_ports, decode_table, plaintext_pcap, counters
+        )
+        yield from emitted
+        if handshake_just_done:
+            peer_ep = session.peer_ep(src_ep)
+            peer_buf, _ = session.half_for(peer_ep)
+            if peer_buf:
+                peer_ts = session.last_ts_for(peer_ep) or ts_ms
+                peer_emitted, _ = _drain_session_frames(
+                    session, peer_ep, src_port, peer_ts, server_ports, decode_table, plaintext_pcap, counters
+                )
+                yield from peer_emitted
+
+    # Flush any C2S frames buffered on encrypted ports when no WhoAreYou ever arrived
+    for session in sessions.values():
+        if session.handshake_done:
+            continue
+        for ep, peer in ((session.ep_a, session.ep_b), (session.ep_b, session.ep_a)):
+            buf, _ = session.half_for(ep)
+            if buf:
+                emitted, _ = _drain_session_frames(
+                    session, ep, peer[1], session.last_ts_for(ep), server_ports, decode_table, plaintext_pcap, counters
+                )
+                yield from emitted
+
+    _finalize_pcap_diagnostics(counters, warnings, decode_table, plaintext_pcap, diagnostics)
 
 
 def detect_input_format(path: Path) -> str:
@@ -1291,20 +1621,32 @@ def profile_file(
     opcodes_csv: Path | None = None,
     server_ports: frozenset[int] = DEFAULT_SERVER_PORTS,
     top_n: int = 20,
+    sbox_decode: Path | None = None,
+    plaintext_pcap: bool = False,
 ) -> dict[str, Any]:
     """Run full streaming profile on a JSONL, PCAP, or PCAPNG file and write JSON + HTML."""
     catalog = OpcodeCatalogIndex(opcodes_csv)
     profiler = StreamingBandwidthProfiler(catalog=catalog, top_n=top_n)
     fmt = detect_input_format(input_path)
+    jsonl_stats: dict[str, int] = {"skipped_anomaly_records": 0}
+    pcap_diag: dict[str, Any] = {}
     frame_iter = (
-        iter_jsonl_frames(input_path)
+        iter_jsonl_frames(input_path, stats=jsonl_stats)
         if fmt == "jsonl"
-        else iter_pcap_frames(input_path, server_ports=server_ports)
+        else iter_pcap_frames(
+            input_path,
+            server_ports=server_ports,
+            sbox_decode=sbox_decode,
+            plaintext_pcap=plaintext_pcap,
+            diagnostics=pcap_diag,
+        )
     )
     ingest = profiler.ingest
     for ts_ms, direction, stream_hash, opcode, payload, wire_len, raw_len in frame_iter:
         ingest(ts_ms, direction, stream_hash, opcode, payload, wire_len, raw_len)
 
+    profiler.skipped_anomaly_records = jsonl_stats["skipped_anomaly_records"]
+    profiler.diagnostics = list(pcap_diag.get("warnings", []))
     report = profiler.finalize()
     out_dir.mkdir(parents=True, exist_ok=True)
     json_path = out_dir / "bandwidth_profile.json"
@@ -1321,6 +1663,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--input", "-i", required=True, type=Path, help="Input L102 JSONL, PCAP, or PCAPNG file.")
     parser.add_argument("--out-dir", "-o", required=True, type=Path, help="Output directory for JSON and HTML reports.")
     parser.add_argument("--opcodes-csv", type=Path, default=None, help="Optional path to opcodes.csv catalog.")
+    parser.add_argument(
+        "--sbox-decode",
+        type=Path,
+        default=None,
+        help="Optional path to sbox_decode.bin for decrypting encrypted PCAP/PCAPNG streams (auto-detected if omitted).",
+    )
+    parser.add_argument(
+        "--plaintext-pcap",
+        action="store_true",
+        default=False,
+        help="Treat PCAP/PCAPNG input as plaintext and disable S-box decryption.",
+    )
     parser.add_argument(
         "--server-port",
         type=int,
@@ -1345,6 +1699,8 @@ def main(argv: list[str] | None = None) -> int:
         opcodes_csv=args.opcodes_csv,
         server_ports=ports,
         top_n=args.top_n,
+        sbox_decode=args.sbox_decode,
+        plaintext_pcap=args.plaintext_pcap,
     )
     elapsed = time.perf_counter() - t0
     s = report["summary"]
