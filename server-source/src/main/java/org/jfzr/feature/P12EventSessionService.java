@@ -17,6 +17,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.SessionValuesDao;
@@ -41,10 +42,21 @@ public final class P12EventSessionService {
   public static final int OP_UPDATE_CUSTOM_CUT_MENU = 0xC85B;
   public static final int OP_UPDATE_CUSTOM_HUD_OFFSET = 0xDEDD;
   public static final int OP_UPDATE_PLAYER_OPTION = 0x5C9F;
+  public static final int OP_ALIVE = 0x0A45;
+  public static final int OP_ON_NEWBIE_EXPIRED = 0x7411;
+  public static final int OP_LOG_OTP_ON = 0xADFC;
+  public static final int OP_ACCESSED_PLAYER_COUNT = 0xE98A;
+  public static final int OP_REQUEST_USAGE_INFO = 0xF4EF;
   public static final int S2C_PLAYER_OPTION = 0xB554;
   public static final int S2C_SYNC_CUSTOM_CUT_MENU = 0xE9D9;
+  public static final int MAX_ALIVE_PAYLOAD_BYTES = 64;
+  public static final int MAX_SESSION_SIGNAL_PAYLOAD_BYTES = 1024;
+  public static final int MAX_SESSION_TELEMETRY_PAYLOAD_BYTES = 4096;
   private static final int MAX_WIRE_STRING_LEN = 65_534;
   private static final String LEGACY_SAVED_PLACEHOLDER = "SAVED";
+  private record SessionHeartbeatState(long lastAliveAtMs, long aliveCount) {}
+  private static final ConcurrentHashMap<Integer, SessionHeartbeatState> SESSION_HEARTBEATS =
+      new ConcurrentHashMap<>();
   public static final int OP_CREATE_SECOND_PWD = 0x22E7;
   public static final int OP_DELETE_SECOND_PWD_RESET = 0x3B22;
   public static final int OP_RESET_SECOND_PWD = 0x6995;
@@ -154,13 +166,99 @@ public final class P12EventSessionService {
     return loadAnonymityState(stateDao, characterId);
   }
 
+  public static long lastAliveTimestampMs(int characterId) {
+    if (characterId <= 0) {
+      return 0L;
+    }
+    SessionHeartbeatState state = SESSION_HEARTBEATS.get(characterId);
+    return state == null ? 0L : state.lastAliveAtMs();
+  }
+
+  public static long aliveHeartbeatCount(int characterId) {
+    if (characterId <= 0) {
+      return 0L;
+    }
+    SessionHeartbeatState state = SESSION_HEARTBEATS.get(characterId);
+    return state == null ? 0L : state.aliveCount();
+  }
+
+  public static void clearHeartbeatStateForTest() {
+    SESSION_HEARTBEATS.clear();
+  }
+
+  public static boolean loadNewbieExpired(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return false;
+    }
+    String stored = stateDao.getPreferenceReadOnly(characterId, "newbie_expired", "");
+    return stored != null && "true".equalsIgnoreCase(stored.trim());
+  }
+
+  public static boolean loadOtpLoggedOn(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return false;
+    }
+    String stored = stateDao.getPreferenceReadOnly(characterId, "otp_logged_on", "");
+    return stored != null && "true".equalsIgnoreCase(stored.trim());
+  }
+
+  public static long loadOtpLoggedOnAtMs(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return 0L;
+    }
+    return parseNonNegativeLong(
+        stateDao.getPreferenceReadOnly(characterId, "otp_logged_on_at_ms", ""));
+  }
+
+  public static long loadAccessedPlayerCount(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return 0L;
+    }
+    return parseNonNegativeLong(
+        stateDao.getPreferenceReadOnly(characterId, "accessed_player_count_last", ""));
+  }
+
+  public static int loadAccessedPlayerCountReports(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return 0;
+    }
+    return parseNonNegativeInt(
+        stateDao.getPreferenceReadOnly(characterId, "accessed_player_count_reports", ""));
+  }
+
+  public static int loadUsageInfoRequestCount(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return 0;
+    }
+    return parseNonNegativeInt(
+        stateDao.getPreferenceReadOnly(characterId, "usage_info_requests", ""));
+  }
+
+  public static int loadUsageInfoLastBytes(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return 0;
+    }
+    return parseNonNegativeInt(
+        stateDao.getPreferenceReadOnly(characterId, "usage_info_last_bytes", ""));
+  }
+
+  public static long loadUsageInfoLastAtMs(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return 0L;
+    }
+    return parseNonNegativeLong(
+        stateDao.getPreferenceReadOnly(characterId, "usage_info_at_ms", ""));
+  }
+
   public static List<Packet> buildEntryPreferencePackets(
       P12WaveStateDao stateDao, int characterId, String playerName) {
     if (stateDao == null || characterId <= 0) {
       return List.of();
     }
     List<Packet> packets = new ArrayList<>(2);
-    byte[] playerOption = loadPlayerOption(stateDao, characterId);
+    byte[] playerOption =
+        P12SessionPreferenceStore.unwrapNarrowStringPayload(
+            loadPlayerOption(stateDao, characterId));
     if (playerOption.length > 0 && playerOption.length <= MAX_WIRE_STRING_LEN) {
       String compressedOption = new String(playerOption, StandardCharsets.ISO_8859_1);
       packets.add(
@@ -377,9 +475,126 @@ public final class P12EventSessionService {
       saveCustomCutMenu(stateDao, characterId, packet);
       return;
     }
-    if (opcode == OP_UPDATE_CUSTOM_HUD_OFFSET || opcode == OP_UPDATE_PLAYER_OPTION) {
+    if (opcode == OP_UPDATE_CUSTOM_HUD_OFFSET) {
       P12SessionPreferenceStore.saveRawPayload(stateDao, characterId, opcode, packet.body());
+      return;
     }
+    if (opcode == OP_UPDATE_PLAYER_OPTION) {
+      savePlayerOption(stateDao, characterId, packet);
+      return;
+    }
+    if (opcode == OP_ALIVE) {
+      handleAlive(characterId, packet);
+      return;
+    }
+    if (opcode == OP_ON_NEWBIE_EXPIRED) {
+      handleOnNewbieExpired(stateDao, characterId, packet);
+      return;
+    }
+    if (opcode == OP_LOG_OTP_ON) {
+      handleLogOtpOn(stateDao, characterId, packet);
+      return;
+    }
+    if (opcode == OP_ACCESSED_PLAYER_COUNT) {
+      handleAccessedPlayerCount(stateDao, characterId, packet);
+      return;
+    }
+    if (opcode == OP_REQUEST_USAGE_INFO) {
+      handleRequestUsageInfo(stateDao, characterId, packet);
+    }
+  }
+
+  private static void savePlayerOption(P12WaveStateDao stateDao, int characterId, Packet packet) {
+    byte[] body = packet.body();
+    if (body.length > P12SessionPreferenceStore.MAX_RAW_PAYLOAD_BYTES) {
+      log.warn(
+          "Rejecting oversized 0x5C9F UpdatePlayerOption payload for character={} bytes={}",
+          characterId,
+          body.length);
+      return;
+    }
+    byte[] normalized = P12SessionPreferenceStore.unwrapNarrowStringPayload(body);
+    P12SessionPreferenceStore.saveRawPayload(
+        stateDao, characterId, OP_UPDATE_PLAYER_OPTION, normalized);
+  }
+
+  private static void handleAlive(int characterId, Packet packet) {
+    if (packet.bodyLength() > MAX_ALIVE_PAYLOAD_BYTES) {
+      log.warn(
+          "Rejecting oversized 0x0A45 Alive payload for character={} bytes={}",
+          characterId,
+          packet.bodyLength());
+      return;
+    }
+    long nowMs = System.currentTimeMillis();
+    SESSION_HEARTBEATS.compute(
+        characterId,
+        (id, previous) ->
+            new SessionHeartbeatState(nowMs, previous == null ? 1L : previous.aliveCount() + 1L));
+  }
+
+  private static void handleOnNewbieExpired(
+      P12WaveStateDao stateDao, int characterId, Packet packet) {
+    if (packet.bodyLength() > MAX_SESSION_SIGNAL_PAYLOAD_BYTES) {
+      log.warn(
+          "Rejecting oversized 0x7411 OnNewbieExpired payload for character={} bytes={}",
+          characterId,
+          packet.bodyLength());
+      return;
+    }
+    if (!loadNewbieExpired(stateDao, characterId)) {
+      stateDao.putPreference(characterId, "newbie_expired", "true");
+    }
+  }
+
+  private static void handleLogOtpOn(P12WaveStateDao stateDao, int characterId, Packet packet) {
+    if (packet.bodyLength() > MAX_SESSION_SIGNAL_PAYLOAD_BYTES) {
+      log.warn(
+          "Rejecting oversized 0xADFC LogOTPOn payload for character={} bytes={}",
+          characterId,
+          packet.bodyLength());
+      return;
+    }
+    long nowMs = System.currentTimeMillis();
+    stateDao.putPreference(characterId, "otp_logged_on", "true");
+    stateDao.putPreference(characterId, "otp_logged_on_at_ms", Long.toString(nowMs));
+  }
+
+  private static void handleAccessedPlayerCount(
+      P12WaveStateDao stateDao, int characterId, Packet packet) {
+    int length = packet.bodyLength();
+    if (length > MAX_SESSION_TELEMETRY_PAYLOAD_BYTES || (length > 0 && length < 4)) {
+      log.warn(
+          "Rejecting malformed 0xE98A AccessedPlayerCount payload for character={} bytes={}",
+          characterId,
+          length);
+      return;
+    }
+    long reportedCount =
+        length >= 4 ? Integer.toUnsignedLong(P12WireDecoders.readIntAt(packet.body(), 0)) : 0L;
+    int nextReports = loadAccessedPlayerCountReports(stateDao, characterId) + 1;
+    stateDao.putPreference(characterId, "accessed_player_count_last", Long.toString(reportedCount));
+    stateDao.putPreference(
+        characterId, "accessed_player_count_reports", Integer.toString(nextReports));
+    stateDao.putPreference(
+        characterId, "accessed_player_count_at_ms", Long.toString(System.currentTimeMillis()));
+  }
+
+  private static void handleRequestUsageInfo(
+      P12WaveStateDao stateDao, int characterId, Packet packet) {
+    int length = packet.bodyLength();
+    if (length > MAX_SESSION_TELEMETRY_PAYLOAD_BYTES) {
+      log.warn(
+          "Rejecting oversized 0xF4EF RequestUsageInfo payload for character={} bytes={}",
+          characterId,
+          length);
+      return;
+    }
+    int nextRequests = loadUsageInfoRequestCount(stateDao, characterId) + 1;
+    stateDao.putPreference(characterId, "usage_info_requests", Integer.toString(nextRequests));
+    stateDao.putPreference(characterId, "usage_info_last_bytes", Integer.toString(length));
+    stateDao.putPreference(
+        characterId, "usage_info_at_ms", Long.toString(System.currentTimeMillis()));
   }
 
   private static void saveCustomCutMenu(P12WaveStateDao stateDao, int characterId, Packet packet) {
@@ -390,15 +605,33 @@ public final class P12EventSessionService {
           packet.bodyLength());
       return;
     }
-    String menu = P12WireDecoders.tryReadWideString(packet.body());
-    if (menu.isEmpty() || menu.length() > MAX_CUSTOM_CUT_MENU_CHARS) {
+    String menu = decodeStrictWideString(packet.body());
+    if (menu == null || menu.length() > MAX_CUSTOM_CUT_MENU_CHARS) {
       log.warn(
           "Rejecting invalid 0xC85B UpdateCustomCutMenu payload for character={} chars={}",
           characterId,
-          menu.length());
+          menu == null ? -1 : menu.length());
       return;
     }
     stateDao.putPreference(characterId, "custom_cut_menu", menu);
+  }
+
+  private static String decodeStrictWideString(byte[] body) {
+    if (body == null || body.length < 4) {
+      return null;
+    }
+    int codeUnits = (body[0] & 0xFF) | ((body[1] & 0xFF) << 8);
+    int byteEnd = 2 + codeUnits * 2;
+    if (codeUnits < 1 || byteEnd > body.length) {
+      return null;
+    }
+    if (body[byteEnd - 2] != 0 || body[byteEnd - 1] != 0) {
+      return null;
+    }
+    if (codeUnits == 1) {
+      return body.length == 4 ? "" : null;
+    }
+    return new String(body, 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE);
   }
 
   private static boolean isSecondPasswordOpcode(int opcode) {
@@ -694,6 +927,18 @@ public final class P12EventSessionService {
       }
     }
     return Integer.parseInt(raw);
+  }
+
+  private static long parseNonNegativeLong(String raw) {
+    if (raw == null || raw.isEmpty() || raw.length() > 18) {
+      return 0L;
+    }
+    for (int i = 0; i < raw.length(); i++) {
+      if (!Character.isDigit(raw.charAt(i))) {
+        return 0L;
+      }
+    }
+    return Long.parseLong(raw);
   }
 
   private static String sha256Hex(String input) {
