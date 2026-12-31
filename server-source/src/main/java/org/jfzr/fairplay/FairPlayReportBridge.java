@@ -132,6 +132,8 @@ public final class FairPlayReportBridge {
     volatile boolean highRisk;
     double lastGroundedY = Double.NaN;
     volatile Signal lastSignal = Signal.OK;
+    volatile Signal lastMovementSignal = Signal.OK;
+    volatile long lastMovementViolationMs = 0L;
   }
 
   private FairPlayReportBridge() {}
@@ -207,6 +209,38 @@ public final class FairPlayReportBridge {
     return state == null ? Signal.OK : state.lastSignal;
   }
 
+  public static Signal lastMovementSignal(Session session) {
+    SessionState state = STATES.get(sessionKey(session));
+    return state == null ? Signal.OK : state.lastMovementSignal;
+  }
+
+  public static boolean hasActiveMovementViolation(Session session, long nowMs, long cooldownMs) {
+    if (session == null) {
+      return false;
+    }
+    SessionState state = STATES.get(sessionKey(session));
+    if (state == null) {
+      return false;
+    }
+    if (isMovementViolationSignal(state.lastMovementSignal)) {
+      return true;
+    }
+    long violatedMs = state.lastMovementViolationMs;
+    return cooldownMs > 0L && violatedMs > 0L && (nowMs - violatedMs) < cooldownMs;
+  }
+
+  private static boolean isMovementViolationSignal(Signal signal) {
+    if (signal == null || signal.allowedEvent()) {
+      return false;
+    }
+    Signal.Kind kind = signal.kind();
+    return kind == Signal.Kind.DISCONTINUITY
+        || kind == Signal.Kind.SPEED
+        || kind == Signal.Kind.GEOMETRY
+        || kind == Signal.Kind.FLIGHT
+        || kind == Signal.Kind.CLOCK;
+  }
+
   public static boolean isWithinBounds(float[] pos) {
     if (!validPosition(pos)) {
       return false;
@@ -229,7 +263,11 @@ public final class FairPlayReportBridge {
       }
       Signal bad = Signal.issue(Signal.Kind.DISCONTINUITY, 85, Math.max(1.0, distance), 0);
       SessionState state = stateOf(session);
-      state.lastSignal = bad;
+      synchronized (state) {
+        state.lastSignal = bad;
+        state.lastMovementSignal = bad;
+        state.lastMovementViolationMs = nextServerMs(state);
+      }
       recordSignal(db, session, state, bad);
       return bad;
     } catch (Exception ex) {
@@ -245,7 +283,11 @@ public final class FairPlayReportBridge {
     try {
       Signal bad = Signal.issue(Signal.Kind.GEOMETRY, 85, 1, 0);
       SessionState state = stateOf(session);
-      state.lastSignal = bad;
+      synchronized (state) {
+        state.lastSignal = bad;
+        state.lastMovementSignal = bad;
+        state.lastMovementViolationMs = nextServerMs(state);
+      }
       recordSignal(db, session, state, bad);
       return bad;
     } catch (Exception ex) {
@@ -275,6 +317,8 @@ public final class FairPlayReportBridge {
         if (state.telemetry != null) {
           resyncTelemetryState(state, vec, Math.max(1L, nowMs) * 1_000_000L);
         }
+        state.lastMovementSignal = Signal.OK;
+        state.lastMovementViolationMs = 0L;
       }
     } catch (Exception ex) {
       log.warn("[fairplay] warp baseline sync failed: {}", ex.getMessage());
@@ -319,6 +363,10 @@ public final class FairPlayReportBridge {
           samplePositionTelemetry(session, state, vec, nowMs);
         }
         state.lastSignal = signal;
+        state.lastMovementSignal = signal;
+        if (isMovementViolationSignal(signal)) {
+          state.lastMovementViolationMs = nowMs;
+        }
       }
       if (!signal.allowedEvent()) {
         recordSignal(db, session, state, signal);
@@ -1151,6 +1199,8 @@ public final class FairPlayReportBridge {
       state.physicsWorld = world;
       state.movement = new MovementConsistencyValidator(world, SAFE_BOUNDS);
       if (worldChanged) {
+        state.lastMovementSignal = Signal.OK;
+        state.lastMovementViolationMs = 0L;
         float[] authPos = session == null ? null : session.scenePosition();
         if (validPosition(authPos)) {
           Vec baseline = new Vec(authPos[0], authPos[1], authPos[2]);
