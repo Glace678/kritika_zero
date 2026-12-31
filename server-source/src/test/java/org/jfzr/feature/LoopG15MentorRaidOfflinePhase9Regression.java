@@ -1150,12 +1150,12 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             && step1.settledAtEpochSec() == t0,
         "first 45s settle grants 0 without advancing reward watermark");
     check(
-        scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=3") == 0L
+        scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=3") == t0
             && scalar(db, "SELECT high_water_at FROM p9_offline_settlement WHERE owner=3")
                 == t0 + 45L
             && scalar(db, "SELECT total_claimed_seconds FROM p9_offline_settlement WHERE owner=3")
                 == 0L,
-        "sub-minute settle records high_water_at without claiming seconds");
+        "sub-minute settle anchors last_settle_at to rewardBase and records high_water_at without claiming seconds");
 
     // Clock rollback after sub-minute settle is still detected
     clock.epochSec = t0 + 30L;
@@ -1246,6 +1246,122 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         scalar(db, "SELECT gold FROM game_character WHERE id=5") == 2147483647L
             && scalar(db, "SELECT COUNT(*) FROM p9_offline_settlement WHERE owner=5") == 0L,
         "gold cap overflow rolls back settlement watermark write");
+
+    testOfflineCrossEntryAndDirtyRowSelfHeal(dir, db);
+  }
+
+  private static void testOfflineCrossEntryAndDirtyRowSelfHeal(Path dir, Database db)
+      throws Exception {
+    exec(
+        db,
+        "INSERT INTO account(id,login,password_hash) VALUES "
+            + "(3001,'offlineCross1',''),(3002,'offlineDirty1',''),(3003,'offlineOnline1','')");
+    exec(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES "
+            + "(301,3001,0,'OfflineCrossHero',2,30,5000),"
+            + "(302,3002,0,'OfflineDirtyHero',2,30,5000),"
+            + "(303,3003,0,'OfflineOnlineHero',2,30,5000)");
+
+    // 1. Cross-entry: first settleOffline(+30s), then 10x touchAndSettleOnSessionActive(+45s each)
+    // Total elapsed = 30 + 10 * 45 = 480s -> must grant 80 gold and align last_settle_at to t0 + 480
+    MutableClock crossClock = new MutableClock();
+    long t0 = crossClock.epochSec;
+    Phase9Endgame crossGame = new Phase9Endgame(db, 301, dir.toString(), crossClock);
+    crossClock.epochSec = t0 + 30L;
+    var firstSub = Phase9Offline.settleOffline(crossGame, t0);
+    check(
+        !firstSub.clockRollbackDetected()
+            && firstSub.goldGranted() == 0L
+            && firstSub.settledAtEpochSec() == t0,
+        "cross-entry initial +30s settleOffline grants 0 and anchors settledAtEpochSec to t0");
+    check(
+        scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=301") == t0
+            && scalar(db, "SELECT high_water_at FROM p9_offline_settlement WHERE owner=301")
+                == t0 + 30L,
+        "cross-entry initial +30s settleOffline persists last_settle_at=t0 and high_water_at=t0+30");
+
+    long crossGoldSum = 0L;
+    for (int i = 1; i <= 10; i++) {
+      crossClock.epochSec = t0 + 30L + (45L * i);
+      var summary = Phase9Offline.touchAndSettleOnSessionActive(crossGame);
+      check(
+          !summary.initializedWatermark() && !summary.settlement().clockRollbackDetected(),
+          "cross-entry session active step " + i + " settles normally without re-init or rollback");
+      crossGoldSum += summary.settlement().goldGranted();
+    }
+    check(crossGoldSum == 80L, "cross-entry 30s + 10x45s (480s) grants 80 gold total");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=301") == 5080L,
+        "cross-entry DB gold delta equals 80");
+    check(
+        scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=301") == t0 + 480L
+            && scalar(db, "SELECT total_claimed_seconds FROM p9_offline_settlement WHERE owner=301")
+                == 480L,
+        "cross-entry last_settle_at aligns to t0+480 and total_claimed_seconds equals 480");
+
+    // 2. Legacy dirty row self-healing: pre-existing (last_settle_at=0, high_water_at=t0+30)
+    MutableClock dirtyClock = new MutableClock();
+    long dirtyT0 = dirtyClock.epochSec;
+    exec(
+        db,
+        "INSERT INTO p9_offline_settlement(owner,last_settle_at,high_water_at,total_claimed_seconds,updated_at) "
+            + "VALUES(302,0,"
+            + (dirtyT0 + 30L)
+            + ",0,0)");
+    Phase9Endgame dirtyGame = new Phase9Endgame(db, 302, dir.toString(), dirtyClock);
+    dirtyClock.epochSec = dirtyT0 + 75L; // +45s after high_water_at, still < 60s
+    var healStep = Phase9Offline.touchAndSettleOnSessionActive(dirtyGame);
+    check(
+        !healStep.initializedWatermark()
+            && !healStep.settlement().clockRollbackDetected()
+            && healStep.settlement().goldGranted() == 0L
+            && healStep.settlement().settledAtEpochSec() == dirtyT0 + 30L,
+        "dirty row +45s session active grants 0 and anchors settledAtEpochSec to high_water_at");
+    check(
+        scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=302")
+                == dirtyT0 + 30L
+            && scalar(db, "SELECT high_water_at FROM p9_offline_settlement WHERE owner=302")
+                == dirtyT0 + 75L,
+        "dirty row auto-heals last_settle_at to t0+30 while advancing high_water_at to t0+75");
+
+    dirtyClock.epochSec = dirtyT0 + 120L; // +90s after anchored t0+30 -> grants 10 gold, keeps 30s
+    var afterHeal1 = Phase9Offline.touchAndSettleOnSessionActive(dirtyGame);
+    check(
+        !afterHeal1.settlement().clockRollbackDetected()
+            && afterHeal1.settlement().goldGranted() == 10L
+            && afterHeal1.settlement().settledAtEpochSec() == dirtyT0 + 90L,
+        "healed row settles 60s for 10 gold on subsequent +45s step");
+    dirtyClock.epochSec = dirtyT0 + 150L; // +30s remainder completion -> grants another 10 gold
+    var afterHeal2 = Phase9Offline.touchAndSettleOnSessionActive(dirtyGame);
+    check(
+        !afterHeal2.settlement().clockRollbackDetected()
+            && afterHeal2.settlement().goldGranted() == 10L
+            && afterHeal2.settlement().settledAtEpochSec() == dirtyT0 + 150L,
+        "healed row preserves 30s remainder and grants second 10 gold");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=302") == 5020L
+            && scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=302")
+                == dirtyT0 + 150L
+            && scalar(db, "SELECT total_claimed_seconds FROM p9_offline_settlement WHERE owner=302")
+                == 120L,
+        "healed row DB gold, last_settle_at, and total_claimed_seconds are consistent");
+
+    // 3. Online session entry parity: settleOffline(+30s) followed by touchAndSettleForOnlineSession(+45s)
+    MutableClock onlineClock = new MutableClock();
+    long onlineT0 = onlineClock.epochSec;
+    Phase9Endgame onlineGame = new Phase9Endgame(db, 303, dir.toString(), onlineClock);
+    onlineClock.epochSec = onlineT0 + 30L;
+    Phase9Offline.settleOffline(onlineGame, onlineT0);
+    onlineClock.epochSec = onlineT0 + 75L;
+    var onlineRes = Phase9Offline.touchAndSettleForOnlineSession(onlineGame);
+    check(
+        !onlineRes.summary().initializedWatermark()
+            && onlineRes.summary().settlement().goldGranted() == 10L
+            && onlineRes.goldAfter() == 5010L
+            && scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=303")
+                == onlineT0 + 60L,
+        "touchAndSettleForOnlineSession accumulates sub-minute settleOffline without swallowing time");
   }
 
   private static ServerConfig testRouterConfig(Path dbPath, Path resourceRoot, SoloBalance solo) {

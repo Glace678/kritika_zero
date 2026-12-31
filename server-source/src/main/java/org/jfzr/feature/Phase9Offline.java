@@ -192,7 +192,7 @@ public final class Phase9Offline {
     long rawGold = Math.multiplyExact(rewardUnits, GOLD_PER_MINUTE);
     long nextHighWater = Math.max(highWater, now);
     if (rewardUnits == 0L) {
-      upsertSettlement(conn, owner, lastSettleAt, nextHighWater, 0L);
+      upsertSettlement(conn, owner, rewardBase, nextHighWater, 0L);
       return new SettlementResult(rawElapsed, 0L, 0L, rewardBase, false);
     }
     long claimedSeconds = Math.multiplyExact(rewardUnits, SECONDS_PER_REWARD_UNIT);
