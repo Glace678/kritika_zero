@@ -5505,6 +5505,8 @@ public final class P12CombatReportRegression {
     Session playerA = new Session("p12-c15-playerA", null, Stage.GAME);
     playerA.characterId(8101);
     playerA.account("c15_tester_a");
+    playerA.villageEntry(false);
+    playerA.dungeonRunId("c15-run-a");
     playerA.playerSerial(8101);
     playerA.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
     playerA.combatPlayerHp(300.0);

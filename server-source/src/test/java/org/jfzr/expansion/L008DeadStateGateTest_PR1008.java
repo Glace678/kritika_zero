@@ -151,6 +151,8 @@ public final class L008DeadStateGateTest_PR1008 {
     Session session = new Session("l008-floor-sess", null, Stage.GAME);
     session.characterId(702);
     session.playerSerial(1702);
+    session.villageEntry(false);
+    session.dungeonRunId("l008-floor-run");
     session.combatPlayerHp(0.0);
     P12CombatReports.ActorReportState state = P12CombatReports.stateOf(session);
     state.dead = true;
