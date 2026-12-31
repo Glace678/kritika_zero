@@ -126,21 +126,52 @@ public final class GuildCompetitionWire {
     return sb.append(']').toString();
   }
 
+  public static boolean isValidStageId(String stageId) {
+    if (stageId == null || stageId.isEmpty()
+        || stageId.length() > GuildCompetitionStore.MAX_STAGE_ID_LENGTH) {
+      return false;
+    }
+    for (int i = 0; i < stageId.length(); i++) {
+      char c = stageId.charAt(i);
+      boolean ok = (c >= 'A' && c <= 'Z')
+          || (c >= 'a' && c <= 'z')
+          || (c >= '0' && c <= '9')
+          || c == '_' || c == '-' || c == '.';
+      if (!ok) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static int parseRoundNo(long rawRound) {
+    if (rawRound < 1L || rawRound > Integer.MAX_VALUE) {
+      return 0;
+    }
+    return (int) rawRound;
+  }
+
   public static StartStageRequest parseStartStageRequest(byte[] body) {
     if (body == null || body.length < 4) {
       return new StartStageRequest(1, "GuildCompStage01");
     }
     PacketReader reader = new PacketReader(body);
     String firstStr = tryReadWideString(reader);
-    if (firstStr != null && !firstStr.isBlank()) {
-      int roundNo = reader.remaining() >= 4 ? (int) Math.max(1L, reader.u32()) : 1;
+    if (firstStr != null && !firstStr.isEmpty()) {
+      if (!isValidStageId(firstStr)) {
+        return new StartStageRequest(0, "");
+      }
+      int roundNo = reader.remaining() >= 4 ? parseRoundNo(reader.u32()) : 1;
       return new StartStageRequest(roundNo, firstStr);
     }
     PacketReader alt = new PacketReader(body);
-    int roundNo = (int) Math.max(1L, alt.u32());
+    int roundNo = parseRoundNo(alt.u32());
+    if (alt.remaining() == 0) {
+      return new StartStageRequest(roundNo, "GuildCompStage01");
+    }
     String stageId = tryReadWideString(alt);
-    if (stageId == null || stageId.isBlank()) {
-      stageId = "GuildCompStage01";
+    if (!isValidStageId(stageId)) {
+      return new StartStageRequest(roundNo, "");
     }
     return new StartStageRequest(roundNo, stageId);
   }

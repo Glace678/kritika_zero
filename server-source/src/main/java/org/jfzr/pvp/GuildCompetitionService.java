@@ -31,6 +31,7 @@ final class GuildCompetitionService {
   static final int RESULT_NO_AUTHORITY = 3;
   static final int RESULT_THRESHOLD_NOT_MET = 4;
   static final int RESULT_NOT_APPLIED = 5;
+  static final int RESULT_INVALID_STAGE = 6;
 
   private GuildCompetitionService() {}
 
@@ -129,6 +130,10 @@ final class GuildCompetitionService {
   private static void handleStartStage(
       P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
     StartStageRequest req = GuildCompetitionWire.parseStartStageRequest(body);
+    if (req == null || req.roundNo() <= 0 || !GuildCompetitionWire.isValidStageId(req.stageId())) {
+      overrides.put("Result", RESULT_INVALID_STAGE);
+      return;
+    }
     long[] syncedGuildId = {0L};
     int result = dao.runAtomic(true, conn -> {
       GuildActor actor = GuildCompetitionStore.loadActor(conn, characterId);

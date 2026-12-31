@@ -163,6 +163,7 @@ public final class GuildCompetitionAndRankRegression {
         verifyAuthorityAndThresholdRejections(db, session, memberA, lowMaster, soloMaster, noviceMaster);
         verifyApplyBanStartAndQueries(db, session, masterA, memberA, masterB, memberB);
         verifyStageAttemptLimitsAndRoundAggregation(db, session, masterA, memberA);
+        verifyStartStageBoundsAndBoundedReplies(db, session, memberA, masterB);
         verifyLeaderboardsAndContribution(db, session, masterA, memberA, masterB);
         verifyFullRankBeyondTop100AndDissolvedFilter(db, session, acc.id());
         verifyContributionRankFiltersLeftAndDeletedMembers(db, session, acc.id(), masterA, memberA);
@@ -844,6 +845,195 @@ public final class GuildCompetitionAndRankRegression {
     }
     require(r.remaining() == 0, "0xC267 0 unread bytes");
     return members;
+  }
+
+  private static void verifyStartStageBoundsAndBoundedReplies(
+      Database db, Session session, CharacterDao.Character memberA,
+      CharacterDao.Character masterB) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+    session.selectCharacter(memberA);
+    int baseRows = countGuildCompRounds(db, 100L);
+    require(baseRows == 2, "AlphaGuild starts bounds check with 2 rows, got=" + baseRows);
+
+    // 1. Out-of-range roundNo: 0, 11 (> default max 10), and 0xFFFFFFFFL (both wire layouts).
+    for (long badRound : new long[] {0L, 11L, 0xFFFFFFFFL}) {
+      byte[] bodyA = new PacketWriter()
+          .bytes(RoleListBuilder.wstr("CompStage_BadRound")).u32(badRound).toByteArray();
+      require(invokeStartStageResult(dao, memberA.id(), session, bodyA) != 0,
+          "expected non-zero Result for badRound=" + badRound + " (layout A)");
+      byte[] bodyB = new PacketWriter()
+          .u32(badRound).bytes(RoleListBuilder.wstr("CompStage_BadRound")).toByteArray();
+      require(invokeStartStageResult(dao, memberA.id(), session, bodyB) != 0,
+          "expected non-zero Result for badRound=" + badRound + " (layout B)");
+    }
+    require(countGuildCompRounds(db, 100L) == baseRows,
+        "out-of-range roundNo must not insert rows");
+
+    // 2. Illegal stageId characters and over-length (> 64 and > 128) strings.
+    String len65 = "S".repeat(GuildCompetitionStore.MAX_STAGE_ID_LENGTH + 1);
+    String len130 = "L".repeat(130);
+    for (String badStage : List.of("../bad stage\n", "Stage With Space", len65, len130)) {
+      byte[] body = new PacketWriter()
+          .bytes(RoleListBuilder.wstr(badStage)).u32(2).toByteArray();
+      require(invokeStartStageResult(dao, memberA.id(), session, body) != 0,
+          "expected non-zero Result for illegal stageId length=" + badStage.length());
+      byte[] altBody = new PacketWriter()
+          .u32(2).bytes(RoleListBuilder.wstr(badStage)).toByteArray();
+      require(invokeStartStageResult(dao, memberA.id(), session, altBody) != 0,
+          "expected non-zero Result for illegal stageId (layout B) length=" + badStage.length());
+    }
+    require(countGuildCompRounds(db, 100L) == baseRows,
+        "illegal stageId must not insert rows");
+
+    // 3. Optional GuildCompetitionAllowedStages rule whitelist check.
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT OR REPLACE INTO guild_rule(key,value,source) "
+          + "VALUES('GuildCompetitionAllowedStages','CompStage_Allowed','test')");
+    }
+    try {
+      byte[] denied = new PacketWriter()
+          .bytes(RoleListBuilder.wstr("CompStage_Denied")).u32(2).toByteArray();
+      require(invokeStartStageResult(dao, memberA.id(), session, denied) != 0,
+          "stage not in GuildCompetitionAllowedStages must be rejected");
+      require(countGuildCompRounds(db, 100L) == baseRows,
+          "whitelist-rejected stage must not insert rows");
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("DELETE FROM guild_rule WHERE key = 'GuildCompetitionAllowedStages'");
+      }
+    }
+
+    // 4. Fill valid (roundNo, stageId) rows up to MAX_SEASON_ROUND_ROWS (64) and verify cap.
+    int remainingSlots = GuildCompetitionStore.MAX_SEASON_ROUND_ROWS - baseRows;
+    for (int i = 0; i < remainingSlots + 10; i++) {
+      int roundNo = (i % GuildCompetitionStore.DEFAULT_MAX_ROUNDS) + 1;
+      String stageId = "BoundStage_" + i;
+      byte[] body = new PacketWriter()
+          .bytes(RoleListBuilder.wstr(stageId)).u32(roundNo).toByteArray();
+      int res = invokeStartStageResult(dao, memberA.id(), session, body);
+      if (i < remainingSlots) {
+        require(res == 0, "valid stage within cap should succeed at i=" + i + " res=" + res);
+      } else {
+        require(res != 0, "stage beyond MAX_SEASON_ROUND_ROWS must fail at i=" + i);
+      }
+    }
+    int cappedRows = countGuildCompRounds(db, 100L);
+    require(cappedRows == GuildCompetitionStore.MAX_SEASON_ROUND_ROWS,
+        "guild_comp_round must be capped at 64, got=" + cappedRows);
+
+    // 5. Opponent member (masterB) queries 0x2C44 and 0xCEF5; verify clean decode and bounded size.
+    // Also inject 10 dirty rows directly into SQLite to verify loadRounds LIMIT protection.
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "INSERT INTO guild_comp_round(season_key,guild_id,opponent_guild_id,round_no,"
+                + "stage_id,stage_hash,updated_at) VALUES(?,?,200,10,?,0,1000)")) {
+      for (int i = 0; i < 10; i++) {
+        ps.setString(1, GuildCompetitionStore.DEFAULT_SEASON_KEY);
+        ps.setLong(2, 100L);
+        ps.setString(3, "DirtyStage_" + i);
+        ps.executeUpdate();
+      }
+    }
+    require(countGuildCompRounds(db, 100L) == GuildCompetitionStore.MAX_SEASON_ROUND_ROWS + 10,
+        "dirty rows seeded for LIMIT test");
+
+    session.selectCharacter(masterB);
+    Packet oppStageInfo = dispatchRaw(
+        db, session, GuildExpeditionService.OP_GUILD_COMP_STAGE_INFO, new byte[0]);
+    long stageInfoStages = countStagesInStageInfo(oppStageInfo);
+    require(stageInfoStages > 0 && stageInfoStages <= GuildCompetitionStore.MAX_SEASON_ROUND_ROWS,
+        "0x2C44 Stages bounded by MAX_SEASON_ROUND_ROWS, got=" + stageInfoStages);
+
+    Packet oppMatchInfo = dispatchRaw(
+        db, session, GuildExpeditionService.OP_GUILD_COMP_MATCH_INFO, new byte[0]);
+    long matchInfoStages = countStagesInMatchInfo(oppMatchInfo);
+    require(matchInfoStages > 0 && matchInfoStages <= GuildCompetitionStore.MAX_SEASON_ROUND_ROWS,
+        "0xCEF5 Stages bounded by MAX_SEASON_ROUND_ROWS, got=" + matchInfoStages);
+
+    try (Connection conn = db.open()) {
+      var loaded = GuildCompetitionStore.loadRounds(
+          conn, GuildCompetitionStore.DEFAULT_SEASON_KEY, 100L);
+      require(loaded.size() == GuildCompetitionStore.MAX_SEASON_ROUND_ROWS,
+          "loadRounds LIMIT must cap returned rows at 64, got=" + loaded.size());
+    }
+  }
+
+  private static int invokeStartStageResult(
+      P12WaveStateDao dao, long characterId, Session session, byte[] body) {
+    Map<String, Object> overrides = new java.util.LinkedHashMap<>();
+    GuildExpeditionService.handlePacket(
+        dao, (int) characterId, session,
+        new Packet(GuildExpeditionService.OP_GUILD_COMP_START_STAGE, body), overrides);
+    return ((Number) overrides.getOrDefault("Result", -1)).intValue();
+  }
+
+  private static int countGuildCompRounds(Database db, long guildId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT COUNT(*) FROM guild_comp_round WHERE season_key=? AND guild_id=?")) {
+      ps.setString(1, GuildCompetitionStore.DEFAULT_SEASON_KEY);
+      ps.setLong(2, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static long countStagesInStageInfo(Packet reply) {
+    PacketReader r = advanceToRoundResults(reply);
+    long rrCount = r.u32();
+    for (int i = 0; i < rrCount; i++) {
+      r.u32();
+      r.u32();
+    }
+    require(r.u16() == 4857 && r.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "StageLimits hdr");
+    long limCount = r.u32();
+    for (int i = 0; i < limCount; i++) {
+      readWstr(r);
+      r.u32();
+    }
+    require(r.u16() == 51638 && r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "Stages hdr");
+    long stageCount = r.u32();
+    for (int i = 0; i < stageCount; i++) {
+      readWstr(r);
+    }
+    require(r.remaining() == 0, "0xAF7E 0 unread bytes in bounded reply");
+    return stageCount;
+  }
+
+  private static long countStagesInMatchInfo(Packet reply) {
+    require(reply.opcode() == 0x7901, "0xCEF5 replies 0x7901");
+    PacketReader r = new PacketReader(reply.body());
+    require(r.u16() == 44206 && r.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "MyGuildRounds hdr");
+    long myCount = r.u32();
+    for (int i = 0; i < myCount; i++) {
+      r.u32();
+      r.u16();
+      r.u16();
+      readWstr(r);
+      r.u64();
+      r.u32();
+      r.u32();
+    }
+    require(r.u16() == 1021 && r.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "OppRounds hdr");
+    long oppCount = r.u32();
+    for (int i = 0; i < oppCount; i++) {
+      r.u32();
+      r.u16();
+      r.u16();
+      readWstr(r);
+      r.u64();
+      r.u32();
+      r.u32();
+    }
+    r.u8();
+    require(r.u16() == 51638 && r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "Stages hdr");
+    long stageCount = r.u32();
+    for (int i = 0; i < stageCount; i++) {
+      readWstr(r);
+    }
+    require(r.remaining() == 0, "0x7901 0 unread bytes in bounded reply");
+    return stageCount;
   }
 
   private static void require(boolean condition, String message) {
