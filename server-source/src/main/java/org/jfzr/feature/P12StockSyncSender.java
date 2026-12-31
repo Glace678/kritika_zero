@@ -10,7 +10,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.CharacterProgressionDao;
+import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.game.GameContext;
+import org.jfzr.game.TownTravelSync;
+import org.jfzr.protocol.ActorEquipmentStatusSync;
+import org.jfzr.protocol.EquipmentSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.session.Session;
@@ -23,6 +27,8 @@ final class P12StockSyncSender {
     private final List<P12StockSaveBridge.InventorySlotSync> syncedSlots = new ArrayList<>();
     private final List<FeatureDb.InventoryChange> acquiredItems = new ArrayList<>();
     private CharacterProgressionDao.Change progressionChange;
+    private P12StockSaveBridge.VillageTravelSync villageTravel;
+    private long equipStatusRefreshTargetId;
 
     void collect(Map<String, Object> overrides) {
       if (overrides == null) {
@@ -50,6 +56,19 @@ final class P12StockSyncSender {
           && change.applied()) {
         progressionChange = change;
       }
+      if (overrides.get(P12StockSaveBridge.TELEPORT_VILLAGE_SYNC_KEY)
+          instanceof P12StockSaveBridge.VillageTravelSync travel) {
+        villageTravel = travel;
+      }
+      collectEquipStatusRefresh(overrides.get(P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY));
+    }
+
+    private void collectEquipStatusRefresh(Object refreshFlag) {
+      if (refreshFlag instanceof Number targetId && targetId.longValue() > 0L) {
+        equipStatusRefreshTargetId = targetId.longValue();
+      } else if (Boolean.TRUE.equals(refreshFlag)) {
+        equipStatusRefreshTargetId = -1L;
+      }
     }
 
     void flush(GameContext context, Session clientSession) {
@@ -60,7 +79,44 @@ final class P12StockSyncSender {
       if (progressionChange != null && clientSession.characterId() > 0) {
         ProgressionSync.publish(context, clientSession, progressionChange);
       }
+      if (equipStatusRefreshTargetId != 0L && context != null && clientSession != null
+          && clientSession.characterId() > 0) {
+        refreshEquippedStatus(context, clientSession, equipStatusRefreshTargetId);
+      }
+      if (villageTravel != null && context != null && clientSession != null) {
+        TownTravelSync.completeVillageTravel(
+            context, clientSession, villageTravel.targetVillage(), villageTravel.startingSector());
+      }
     }
+  }
+
+  private static void refreshEquippedStatus(
+      GameContext context, Session clientSession, long targetInstanceId) {
+    EquipmentSnapshot snap = context.equipment().snapshot(clientSession.characterId());
+    clientSession.equipmentSnapshot(snap);
+    if (targetInstanceId > 0L && clientSession.playerSerial() != 0) {
+      EquipmentSnapshot.Item worn = findWornItem(snap, targetInstanceId);
+      var role = worn == null ? null : context.characters().findById(clientSession.characterId());
+      if (worn != null && role != null) {
+        context.sendPacket(
+            clientSession,
+            EquipmentSync.delta(snap, role.name(), clientSession.playerSerial(), worn.slot(), true));
+        clientSession.equipmentPublishedRevision(snap.revision());
+      }
+    }
+    ActorEquipmentStatusSync.publish(context, clientSession);
+  }
+
+  private static EquipmentSnapshot.Item findWornItem(EquipmentSnapshot snap, long instanceId) {
+    if (snap == null) {
+      return null;
+    }
+    for (EquipmentSnapshot.Item item : snap.items()) {
+      if (item.inventoryId() == instanceId) {
+        return item;
+      }
+    }
+    return null;
   }
 
   static void syncAfterCommit(

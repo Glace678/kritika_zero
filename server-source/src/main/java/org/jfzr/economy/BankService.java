@@ -10,6 +10,7 @@ import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.economy.BankItemTransfers.DepositSource;
 import org.jfzr.economy.BankLedgerRows.BankItemStatusPreview;
@@ -167,6 +168,19 @@ public final class BankService {
           var statuses = readBankStatusMap(connection, itemIds(items));
           return new InitSnapshot(state, pageCapacity(0, state.capacity()), items, statuses);
         });
+  }
+
+  public List<InventoryActionDao.BankItemLock> activeLocks(long characterId, int category)
+      throws Exception {
+    return activeLocks(characterId, category, System.currentTimeMillis());
+  }
+
+  public List<InventoryActionDao.BankItemLock> activeLocks(
+      long characterId, int category, long nowMillis) throws Exception {
+    try (Connection connection = db.open()) {
+      long owner = ownerKey(connection, characterId, category);
+      return InventoryActionDao.loadActiveBankLocks(connection, owner, category, nowMillis);
+    }
   }
 
   public List<BankItem> pageItems(long characterId, int category, int page) throws Exception {
@@ -354,6 +368,8 @@ public final class BankService {
           if (src == null || count > src.stackCount()) {
             throw new IllegalArgumentException("Bank item unavailable");
           }
+          InventoryActionDao.requireBankItemUnlockedInTx(
+              connection, owner, fromCategory, src.id(), System.currentTimeMillis());
           long resolvedItemRowId =
               validateWithdrawDestination(connection, characterId, src, toTab, toSlot);
           requireWithdrawWithinPossessionLimit(connection, characterId, src, count);
@@ -366,6 +382,7 @@ public final class BankService {
                   connection, characterId, src, resolvedItemRowId, destExisting, toTab, toSlot, count);
           BankItem bankAfter = null;
           if (count == src.stackCount()) {
+            InventoryActionDao.deleteBankItemLockInTx(connection, src.id());
             requireAffected(
                 EconomyTransaction.change(
                     connection, "DELETE FROM p8_bank_item WHERE id=?", src.id()),
@@ -492,15 +509,26 @@ public final class BankService {
         return new MoveSnapshot(result, sourceStatus, sourceStatus, sourceStatus, sourceStatus);
       }
       BankItemStatusPreview targetStatus = readItemStatus(connection, target);
+      long nowMillis = System.currentTimeMillis();
+      InventoryActionDao.requireBankItemUnlockedInTx(
+          connection, fromOwner, fromCat, source.id(), nowMillis);
+      if (target != null) {
+        InventoryActionDao.requireBankItemUnlockedInTx(
+            connection, toOwner, toCat, target.id(), nowMillis);
+      }
       if (fromCat == 0 && toCat >= 1) {
         requireSharedBankable(connection, source);
       } else if (fromCat >= 1 && toCat == 0 && target != null) {
         requireSharedBankable(connection, target);
       }
-      MoveResult result =
-          target == null
-              ? moveToEmptySlot(connection, from, to, source, count)
-              : swapBankSlots(connection, from, to, source, target, count);
+      MoveResult result;
+      if (target == null) {
+        result = moveToEmptySlot(connection, from, to, source, count);
+      } else {
+        InventoryActionDao.deleteBankItemLockInTx(connection, source.id());
+        InventoryActionDao.deleteBankItemLockInTx(connection, target.id());
+        result = swapBankSlots(connection, from, to, source, target, count);
+      }
       BankItemStatusPreview fromAfterStatus = readItemStatus(connection, result.fromAfter());
       BankItemStatusPreview toAfterStatus = readItemStatus(connection, result.toAfter());
       return new MoveSnapshot(result, sourceStatus, fromAfterStatus, targetStatus, toAfterStatus);
@@ -555,8 +583,11 @@ public final class BankService {
             throw new IllegalArgumentException("Bank item missing");
           }
           BankItemStatusPreview beforeStatus = readItemStatus(connection, src);
+          InventoryActionDao.requireBankItemUnlockedInTx(
+              connection, owner, category, src.id(), System.currentTimeMillis());
 
           if (count == src.stackCount()) {
+            InventoryActionDao.deleteBankItemLockInTx(connection, src.id());
             requireAffected(
                 EconomyTransaction.change(
                     connection, "DELETE FROM p8_bank_item WHERE id=?", src.id()),

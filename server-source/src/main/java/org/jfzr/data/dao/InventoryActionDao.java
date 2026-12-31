@@ -10,6 +10,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -254,6 +255,12 @@ public final class InventoryActionDao {
   public record CashOptionTarget(
       long instanceId, String itemId, int tab, int slot, boolean equipped) {}
 
+  public record BankItemLock(long bankItemId, int page, int slot, long unlockAtMs) {
+    public int linearSlot() {
+      return page * 48 + slot;
+    }
+  }
+
   public static void ensureBankItemLockSchema(Connection connection) throws SQLException {
     try (var st = connection.createStatement()) {
       st.execute(
@@ -261,6 +268,63 @@ public final class InventoryActionDao {
               + "bank_item_id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL, "
               + "category INTEGER NOT NULL, unlock_at_ms INTEGER NOT NULL)");
     }
+  }
+
+  public static List<BankItemLock> loadActiveBankLocks(
+      Connection connection, long ownerId, int category, long nowMillis) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_bank_item_lock")
+        || !TradeModels.tableExists(connection, "p8_bank_item")) {
+      return List.of();
+    }
+    String sql =
+        "SELECT b.id, b.page, b.slot, l.unlock_at_ms FROM p12_bank_item_lock l "
+            + "JOIN p8_bank_item b ON b.id = l.bank_item_id "
+            + "AND b.owner_id = l.owner_id AND b.category = l.category "
+            + "WHERE l.owner_id = ? AND l.category = ? AND l.unlock_at_ms > ? "
+            + "ORDER BY b.page, b.slot";
+    List<BankItemLock> locks = new ArrayList<>();
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, ownerId);
+      query.setInt(2, category);
+      query.setLong(3, nowMillis);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          locks.add(
+              new BankItemLock(
+                  rows.getLong(1), rows.getInt(2), rows.getInt(3), rows.getLong(4)));
+        }
+      }
+    }
+    return List.copyOf(locks);
+  }
+
+  public static void requireBankItemUnlockedInTx(
+      Connection connection, long ownerId, int category, long bankItemId, long nowMillis)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_bank_item_lock")) {
+      return;
+    }
+    String sql =
+        "SELECT unlock_at_ms FROM p12_bank_item_lock "
+            + "WHERE bank_item_id = ? AND owner_id = ? AND category = ? LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, bankItemId);
+      query.setLong(2, ownerId);
+      query.setInt(3, category);
+      try (ResultSet rows = query.executeQuery()) {
+        if (rows.next() && rows.getLong(1) > nowMillis) {
+          throw new IllegalArgumentException("Bank item is locked until " + rows.getLong(1));
+        }
+      }
+    }
+  }
+
+  public static void deleteBankItemLockInTx(Connection connection, long bankItemId)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_bank_item_lock")) {
+      return;
+    }
+    execUpdate(connection, "DELETE FROM p12_bank_item_lock WHERE bank_item_id = ?", bankItemId);
   }
 
   public static long unlockExpiredBankItemInTx(

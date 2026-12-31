@@ -11,6 +11,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.economy.BankLedgerRows.BankItemStatusPreview;
 import org.jfzr.feature.BackpackSender;
 import org.jfzr.feature.GoldSender;
@@ -33,6 +34,9 @@ public final class BankSync {
   private static final long NEVER =
       ChronoUnit.MICROS.between(
           LocalDateTime.of(1400, 1, 1, 0, 0), LocalDateTime.of(9999, 12, 31, 0, 0));
+  private static final long UNIX_EPOCH_MICROS =
+      ChronoUnit.MICROS.between(
+          LocalDateTime.of(1400, 1, 1, 0, 0), LocalDateTime.of(1970, 1, 1, 0, 0));
 
   private static final int OP_INIT_C2S = 0xE8DF, OP_INIT_S2C = 0x063B;
   private static final int OP_PUT_GOLD_C2S = 0xA1F5, OP_PUT_GOLD_S2C = 0x36F4;
@@ -108,13 +112,14 @@ public final class BankSync {
     int cat = (int) packetReader.u32();
     var snap = bank.initializeSnapshot(owner, cat);
     var st = snap.state();
+    var locks = bank.activeLocks(owner, cat);
     if (EconomySession.same(clientSession, owner)) {
       ctx.sendPacket(clientSession, setBankCapacity(cat, st.capacity(), st.totalItems()));
       ctx.sendPacket(clientSession, setBankGold(cat, st.gold()));
       ctx.sendPacket(
           clientSession,
           setBankPageItems(cat, 0, snap.pageCapacity(), snap.pageItems(), snap.statuses(), true));
-      ctx.sendPacket(clientSession, initBankResult(0, cat));
+      ctx.sendPacket(clientSession, initBankResult(0, cat, locks));
     }
   }
 
@@ -377,15 +382,36 @@ public final class BankSync {
   }
 
   public static Packet initBankResult(int result, int category) {
-    return new Packet(
-        OP_INIT_S2C,
+    return initBankResult(result, category, List.of());
+  }
+
+  public static Packet initBankResult(
+      int result, int category, List<InventoryActionDao.BankItemLock> locks) {
+    List<InventoryActionDao.BankItemLock> active = locks == null ? List.of() : locks;
+    PacketWriter writer =
         new PacketWriter()
             .u32(result)
             .u32(category)
             .fieldTag("BankItemLockInfo")
             .u16(Phase8EconomyCodec.MAP_TAG)
-            .u32(0)
-            .toByteArray());
+            .u32(active.size());
+    for (int i = 0; i < active.size(); i++) {
+      InventoryActionDao.BankItemLock lock = active.get(i);
+      writer
+          .u32(lock.linearSlot())
+          .fieldTag("item_second_" + i)
+          .u16(Phase8EconomyCodec.DATETIME_TAG)
+          .u64(toAppleMicros(lock.unlockAtMs()));
+    }
+    return new Packet(OP_INIT_S2C, writer.toByteArray());
+  }
+
+  private static long toAppleMicros(long epochMillis) {
+    if (epochMillis <= 0L) {
+      return NO_LOCK;
+    }
+    long maxDelta = (NEVER - UNIX_EPOCH_MICROS) / 1000L;
+    return UNIX_EPOCH_MICROS + Math.min(epochMillis, maxDelta) * 1000L;
   }
 
   public static Packet setBankCapacity(int category, int capacity, int itemCount) {
