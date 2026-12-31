@@ -252,19 +252,20 @@ final class Phase9HomesteadActivities {
     }
   }
 
-  private static void purgeExpiredCastInTx(Connection connection, long owner, long now)
+  private static int purgeExpiredCastInTx(Connection connection, long owner, long now)
       throws SQLException {
     long cutoff = now - FISHING_MAX_SECONDS;
+    int removed = exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at<?", owner, cutoff);
     if (hasFishingBaitTable(connection)) {
       exec(
           connection,
-          "DELETE FROM p9_fishing_bait WHERE owner=?"
-              + " AND NOT EXISTS (SELECT 1 FROM p9_fishing WHERE owner=?)",
+          "DELETE FROM p9_fishing_bait WHERE owner=? AND (at<? OR NOT EXISTS"
+              + " (SELECT 1 FROM p9_fishing WHERE owner=?))",
           owner,
+          cutoff,
           owner);
-      exec(connection, "DELETE FROM p9_fishing_bait WHERE owner=? AND at<?", owner, cutoff);
     }
-    exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at<?", owner, cutoff);
+    return removed;
   }
 
   private static void ensureNoActiveCast(Connection connection, long owner, long now)
@@ -323,15 +324,8 @@ final class Phase9HomesteadActivities {
 
   static boolean purgeExpiredCast(Phase9Endgame ctx) throws Exception {
     synchronized (ownerLock(ctx.who)) {
-      long cutoff = ctx.now() - FISHING_MAX_SECONDS;
-      return ctx.write(
-          connection -> {
-            if (hasFishingBaitTable(connection)) {
-              exec(connection, "DELETE FROM p9_fishing_bait WHERE owner=? AND at<?", ctx.who, cutoff);
-            }
-            return exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at<?", ctx.who, cutoff)
-                > 0;
-          });
+      long now = ctx.now();
+      return ctx.write(connection -> purgeExpiredCastInTx(connection, ctx.who, now) > 0);
     }
   }
 
@@ -625,7 +619,8 @@ final class Phase9HomesteadActivities {
                         now)
                     == 1);
             Phase9Endgame.require(
-                HomesteadInventoryBridge.consumeItemById(connection, ctx.who, foodItemId, count));
+                HomesteadInventoryBridge.consumeItemById(
+                    connection, ctx.who, foodItemId, count, now));
             return one(
                 connection,
                 "SELECT ready FROM p9_garden WHERE owner=? AND slot=?",
@@ -640,6 +635,7 @@ final class Phase9HomesteadActivities {
       throws Exception {
     Phase9Endgame.require(slot >= 0 && slot < MAX_GARDEN_SLOTS);
     Phase9Endgame.require(traces != null && !traces.isEmpty());
+    long now = ctx.now();
     int total = 0;
     for (Phase9Wire.Trace trace : traces) {
       Phase9Endgame.require(
@@ -651,9 +647,8 @@ final class Phase9HomesteadActivities {
               && trace.count() <= 9999);
       total = Math.addExact(total, trace.count());
       Phase9Endgame.require(total <= 100);
-      consumePlantFoodAtSlot(connection, ctx.who, trace.tab(), trace.slot(), trace.count());
+      consumePlantFoodAtSlot(connection, ctx.who, trace.tab(), trace.slot(), trace.count(), now);
     }
-    long now = ctx.now();
     long reductionSeconds = Math.multiplyExact((long) total, PLANT_FOOD_ACCELERATE_SECONDS);
     Phase9Endgame.require(
         exec(
@@ -668,11 +663,36 @@ final class Phase9HomesteadActivities {
     return total;
   }
 
+  private static boolean hasInventoryExpireColumn(Connection connection) throws SQLException {
+    try (Statement st = connection.createStatement();
+        ResultSet rs = st.executeQuery("PRAGMA table_info('character_inventory')")) {
+      while (rs.next()) {
+        if ("expire_time".equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private static String inventoryExpireClause(boolean hasExpire, boolean useNow) {
+    if (!hasExpire) {
+      return "";
+    }
+    String nowExpr = useNow ? "julianday(?,'unixepoch')" : "julianday('now')";
+    return " AND (trim(coalesce(expire_time,''))='' OR julianday(expire_time)>" + nowExpr + ")";
+  }
+
   private static void consumePlantFoodAtSlot(
-      Connection connection, long owner, int tab, int invSlot, int count) throws SQLException {
+      Connection connection, long owner, int tab, int invSlot, int count, long nowEpochSeconds)
+      throws SQLException {
+    boolean hasExpire = hasInventoryExpireColumn(connection);
+    boolean useNow = hasExpire && nowEpochSeconds > 0L;
+    String expireClause = inventoryExpireClause(hasExpire, useNow);
     String sql =
         "SELECT rowid,item_id,stack_count FROM character_inventory"
             + " WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0 AND stack_count>=?"
+            + expireClause
             + " ORDER BY rowid LIMIT 1";
     long rowId;
     String itemId;
@@ -682,6 +702,9 @@ final class Phase9HomesteadActivities {
       ps.setInt(2, tab);
       ps.setInt(3, invSlot);
       ps.setInt(4, count);
+      if (useNow) {
+        ps.setLong(5, nowEpochSeconds);
+      }
       try (ResultSet rs = ps.executeQuery()) {
         Phase9Endgame.require(rs.next());
         rowId = rs.getLong(1);
@@ -691,27 +714,25 @@ final class Phase9HomesteadActivities {
     }
     Phase9Endgame.require(isPlantFoodItem(itemId));
     if (stackCount == count) {
-      Phase9Endgame.require(
-          exec(
-                  connection,
-                  "DELETE FROM character_inventory WHERE rowid=? AND character_id=? AND"
-                      + " stack_count=?",
-                  rowId,
-                  owner,
-                  count)
-              == 1);
+      String deleteSql =
+          "DELETE FROM character_inventory WHERE rowid=? AND character_id=? AND stack_count=?"
+              + expireClause;
+      int deleted =
+          useNow
+              ? exec(connection, deleteSql, rowId, owner, count, nowEpochSeconds)
+              : exec(connection, deleteSql, rowId, owner, count);
+      Phase9Endgame.require(deleted == 1);
       return;
     }
-    Phase9Endgame.require(
-        exec(
-                connection,
-                "UPDATE character_inventory SET stack_count=stack_count-?"
-                    + " WHERE rowid=? AND character_id=? AND stack_count>?",
-                count,
-                rowId,
-                owner,
-                count)
-            == 1);
+    String updateSql =
+        "UPDATE character_inventory SET stack_count=stack_count-?"
+            + " WHERE rowid=? AND character_id=? AND stack_count>?"
+            + expireClause;
+    int updated =
+        useNow
+            ? exec(connection, updateSql, count, rowId, owner, count, nowEpochSeconds)
+            : exec(connection, updateSql, count, rowId, owner, count);
+    Phase9Endgame.require(updated == 1);
   }
 
   static List<GardenSlot> activeSlots(Phase9Endgame ctx) throws Exception {
