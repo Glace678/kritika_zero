@@ -123,6 +123,52 @@ public final class FriendLedger {
         || isAccountBlockedBy(connection, accountB, accountA);
   }
 
+  private static boolean isBlocked(
+      Connection connection,
+      long blockerAccountId,
+      int blockerCharacterId,
+      long blockedAccountId,
+      int blockedCharacterId)
+      throws SQLException {
+    String sql = """
+        SELECT 1 FROM game_character blocker
+        JOIN p12_friend_relation rel ON rel.character_id=blocker.id AND rel.relation_type='BLOCKED'
+        JOIN game_character blocked ON blocked.account_id=? AND blocked.delete_at IS NULL
+          AND (?=0 OR blocked.id=?)
+        WHERE blocker.account_id=? AND blocker.delete_at IS NULL AND (?=0 OR blocker.id=?)
+          AND rel.target_name=blocked.name
+        LIMIT 1
+        """;
+    try (PreparedStatement statement = prepare(
+            connection, sql, blockedAccountId, blockedCharacterId, blockedCharacterId,
+            blockerAccountId, blockerCharacterId, blockerCharacterId);
+        ResultSet rows = statement.executeQuery()) {
+      return rows.next();
+    }
+  }
+
+  long insertOnce(String name, String kind) throws SQLException {
+    ensureBestFriendSchema();
+    require(!hasOwnRelation(kind, name), "relationship already exists");
+    int limit = quotaLimit(kind);
+    require(countByKind(kind) < limit, "relation_limit_reached");
+    long now = System.currentTimeMillis();
+    if (BEST.equals(kind)) {
+      String sql = """
+          INSERT OR IGNORE INTO p12_best_friend_relation(character_id,target_login,memo,updated_at)
+          VALUES(?,?,'',?)
+          RETURNING rowid
+          """;
+      return returningRowId(sql, "relationship already exists", actor.characterId(), name, now);
+    }
+    String sql = """
+        INSERT OR IGNORE INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at)
+        VALUES(?,?,?,'',?)
+        RETURNING rowid
+        """;
+    return returningRowId(sql, "relationship already exists", actor.characterId(), name, kind, now);
+  }
+
   long save(String name, String kind) throws SQLException {
     ensureBestFriendSchema();
     int limit = quotaLimit(kind);

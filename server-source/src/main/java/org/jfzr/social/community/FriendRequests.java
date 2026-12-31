@@ -134,7 +134,7 @@ public final class FriendRequests {
     } else if (opcode == OP_ADD_BEST_FRIEND) {
       ledger.requireInvitationsAllowed(accountId, 0);
     }
-    ledger.save(target, BEST);
+    ledger.insertOnce(target, BEST);
   }
 
   private void cancelBestFriend(String target) throws SQLException {
@@ -489,7 +489,7 @@ public final class FriendRequests {
     switch (opcode) {
       case OP_ADD_FRIEND -> {
         ledger.requireInvitationsAllowed(target.accountId(), targetCharId);
-        long oidApply = ledger.save(name, FRIEND);
+        long oidApply = ledger.insertOnce(name, FRIEND);
         fields.put("OidFriend_Apply", oidApply);
         postCommitPushes.add(
             () -> FriendPushBridge.pushChangeFriendApplyInfo(targetCharId, oidApply, 1, actorName));
@@ -502,7 +502,7 @@ public final class FriendRequests {
         } else {
           ledger.requireIncomingInvite(FRIEND, target.accountId(), targetCharId);
           ledger.requireNotMutuallyBlocked(target.accountId());
-          ledger.save(name, FRIEND);
+          ledger.insertOnce(name, FRIEND);
           populateAcceptedFriendInfo(target);
           postCommitPushes.add(() -> FriendPushBridge.pushChangeFriendInfo(
               targetCharId, actorName, "Add", "", true, 0L));
