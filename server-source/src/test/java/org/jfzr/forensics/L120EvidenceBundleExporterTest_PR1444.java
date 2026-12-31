@@ -18,8 +18,8 @@ import org.jfzr.fairplay.SessionObservations;
 import org.jfzr.fairplay.Signal;
 import org.jfzr.fairplay.telemetry.SequentialMonitor;
 import org.jfzr.fairplay.telemetry.SplitCalibration;
-import static org.jfzr.forensics.L120EvidenceBundleModels.*;
-import org.jfzr.forensics.L120EvidenceBundleModels.*;
+import static org.jfzr.forensics.L120EvidenceBundleModels_PR1444.*;
+import org.jfzr.forensics.L120EvidenceBundleModels_PR1444.*;
 
 /**
  * Unit and benchmark tests for L120 read-only multi-source forensic evidence bundle exporter.
@@ -87,7 +87,7 @@ public final class L120EvidenceBundleExporterTest_PR1444 {
               1_700_003_600_000L,
               RedactionMode.NONE,
               "audit-secret-key");
-      EvidenceBundle bundle = L120EvidenceBundleExporter.export(ro, req);
+      EvidenceBundle bundle = L120EvidenceBundleExporter_PR1444.export(ro, req);
 
       check(!bundle.meta().evidenceTablePresent(), "evidence table absent");
       check(!bundle.meta().bansTablePresent(), "bans table absent");
@@ -103,7 +103,7 @@ public final class L120EvidenceBundleExporterTest_PR1444 {
       check(!bundle.forensicsExtensions().l118DungeonStats().present(), "L118 absent");
       check(!bundle.forensicsExtensions().l119StudioCluster().present(), "L119 absent");
       check(
-          L120EvidenceBundleExporter.verifyIntegrity(bundle, "audit-secret-key"),
+          L120EvidenceBundleExporter_PR1444.verifyIntegrity(bundle, "audit-secret-key"),
           "empty bundle integrity verified");
     }
   }
@@ -154,7 +154,7 @@ public final class L120EvidenceBundleExporterTest_PR1444 {
               winEndMs,
               RedactionMode.NONE,
               "");
-      EvidenceBundle bundle = L120EvidenceBundleExporter.export(ro, req);
+      EvidenceBundle bundle = L120EvidenceBundleExporter_PR1444.export(ro, req);
 
       check(bundle.signals().items().size() == 3, "exact 3 signals in ms window");
       check(bundle.signals().items().get(0).atMs() == winStartMs, "first signal at start boundary");
@@ -188,7 +188,7 @@ public final class L120EvidenceBundleExporterTest_PR1444 {
               winStartMs + 800L,
               RedactionMode.NONE,
               "");
-      EvidenceBundle subSecBundle = L120EvidenceBundleExporter.export(ro, subSecReq);
+      EvidenceBundle subSecBundle = L120EvidenceBundleExporter_PR1444.export(ro, subSecReq);
       check(subSecBundle.signals().items().size() == 1, "sub-second ms signal included");
       check(subSecBundle.bans().items().isEmpty(), "sub-second window excludes earlier sec ban");
 
@@ -226,7 +226,7 @@ public final class L120EvidenceBundleExporterTest_PR1444 {
               baseMs + 500_000L,
               RedactionMode.NONE,
               "");
-      EvidenceBundle full = L120EvidenceBundleExporter.export(ro, defaultLimitReq);
+      EvidenceBundle full = L120EvidenceBundleExporter_PR1444.export(ro, defaultLimitReq);
       check(full.signals().items().size() == 250, "all 250 signals returned without LIMIT 100");
       check(!full.signals().truncated(), "signals not truncated at default 10,000");
       check(full.bans().items().size() == 220, "all 220 bans returned without LIMIT 200");
@@ -242,7 +242,7 @@ public final class L120EvidenceBundleExporterTest_PR1444 {
               RedactionMode.NONE,
               "",
               50);
-      EvidenceBundle capped = L120EvidenceBundleExporter.export(ro, cappedReq);
+      EvidenceBundle capped = L120EvidenceBundleExporter_PR1444.export(ro, cappedReq);
       check(capped.signals().items().size() == 50, "signals capped at 50");
       check(capped.signals().truncated(), "signals truncated flag set");
       check(capped.bans().items().size() == 50, "bans capped at 50");
@@ -288,7 +288,7 @@ public final class L120EvidenceBundleExporterTest_PR1444 {
       check(!maskedReq.toString().contains("top-secret-hmac-key"), "toString hides hmacKey");
 
       EvidenceBundle bundle =
-          L120EvidenceBundleExporter.export(
+          L120EvidenceBundleExporter_PR1444.export(
               ro, maskedReq, new ExportInputs(null, null, List.of(), partialInput));
       check("Se***er".equals(bundle.meta().accountId()), "accountId masked in meta");
       check(
@@ -299,13 +299,13 @@ public final class L120EvidenceBundleExporterTest_PR1444 {
       check(bundle.forensicsExtensions().l118DungeonStats().present(), "L118 present");
       check(!bundle.forensicsExtensions().l119StudioCluster().present(), "L119 absent placeholder");
       check(
-          L120EvidenceBundleExporter.verifyIntegrity(bundle, "top-secret-hmac-key"),
+          L120EvidenceBundleExporter_PR1444.verifyIntegrity(bundle, "top-secret-hmac-key"),
           "HMAC integrity valid");
       check(
-          !L120EvidenceBundleExporter.verifyIntegrity(bundle, "wrong-key"),
+          !L120EvidenceBundleExporter_PR1444.verifyIntegrity(bundle, "wrong-key"),
           "wrong HMAC key rejected");
 
-      String json = L120EvidenceBundleExporter.toJson(bundle);
+      String json = L120EvidenceBundleExporter_PR1444.toJson(bundle);
       check(json.contains("\"forensicsExtensions\""), "JSON contains forensicsExtensions");
       check(json.contains("\"telemetryReview\""), "JSON contains telemetryReview");
       check(json.contains("\"policySnapshot\""), "JSON contains policySnapshot");
@@ -320,7 +320,7 @@ public final class L120EvidenceBundleExporterTest_PR1444 {
               baseMs + 10_000L,
               RedactionMode.HASHED,
               "top-secret-hmac-key");
-      EvidenceBundle hashed = L120EvidenceBundleExporter.export(ro, hashedReq);
+      EvidenceBundle hashed = L120EvidenceBundleExporter_PR1444.export(ro, hashedReq);
       check(hashed.meta().accountId().startsWith("sha256:"), "HASHED mode prefixes sha256:");
       check(!hashed.meta().accountId().contains("SensitivePlayer"), "raw account not in hashed");
     }
@@ -358,7 +358,7 @@ public final class L120EvidenceBundleExporterTest_PR1444 {
                 FairPlayEnforcementEngine.Policy.standard(),
                 List.of(monitor),
                 ForensicsExtensionsInput.empty());
-        EvidenceBundle bundle = L120EvidenceBundleExporter.export(ro, req, inputs);
+        EvidenceBundle bundle = L120EvidenceBundleExporter_PR1444.export(ro, req, inputs);
 
         check(bundle.sessionSummary().available(), "session summary available");
         check(bundle.sessionSummary().totalInMemory() == 3, "3 total in-memory observations");
@@ -471,7 +471,7 @@ public final class L120EvidenceBundleExporterTest_PR1444 {
       try (Connection ro = openReadOnlyQueryConnection(dbPath)) {
         // Warmup
         for (int i = 0; i < 10; i++) {
-          EvidenceBundle warm = L120EvidenceBundleExporter.export(ro, req, inputs);
+          EvidenceBundle warm = L120EvidenceBundleExporter_PR1444.export(ro, req, inputs);
           check(warm.signals().items().size() == 500, "warmup 500 signals");
         }
         // Measured runs
@@ -479,7 +479,7 @@ public final class L120EvidenceBundleExporterTest_PR1444 {
         double[] elapsedMs = new double[runs];
         for (int i = 0; i < runs; i++) {
           long t0 = System.nanoTime();
-          EvidenceBundle bundle = L120EvidenceBundleExporter.export(ro, req, inputs);
+          EvidenceBundle bundle = L120EvidenceBundleExporter_PR1444.export(ro, req, inputs);
           long t1 = System.nanoTime();
           elapsedMs[i] = (t1 - t0) / 1_000_000.0;
           check(bundle.signals().items().size() == 500, "measured 500 signals");

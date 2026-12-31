@@ -441,4 +441,24 @@ public final class FairPlayEnforcementEngine {
     }
     return true;
   }
+
+  synchronized boolean hasActiveRisk(long nowMs) {
+    Policy currentPolicy = policy;
+    if (!violationWindow.isEmpty()
+        && nowMs - violationWindow.peekLast() <= currentPolicy.windowMs) {
+      return true;
+    }
+    return currentRiskScore(nowMs) >= 1.0;
+  }
+
+  synchronized double currentRiskScore(long nowMs) {
+    if (at < 0 || score <= 0.0) {
+      return 0.0;
+    }
+    if (nowMs <= at) {
+      return score;
+    }
+    double decayed = score * Math.pow(0.5, (nowMs - at) / policy.halfLifeMs);
+    return Double.isFinite(decayed) && decayed > 0.0 ? decayed : 0.0;
+  }
 }

@@ -1,19 +1,19 @@
 // 【模块职责】独立离线校验 L120 证据包完整性、确定性重放评分、检测阈值漂移与单证孤立误封风险。
 // 【上游入口与下游输出】接收证据包 JSON、可选 HMAC 密钥与对照策略；输出结构化 VerificationReport。
 // 【线程模型与不变量】全程在全新内存 FairPlayEnforcementEngine 沙箱中执行，不触碰任何现网注册表或存储。
-// 【安全修改指南（供人类与轻量 AI 阅读）】完整性失败必须 fail-closed；修改判定后运行 L120EvidenceBundleExporterTest。
+// 【安全修改指南（供人类与轻量 AI 阅读）】完整性失败必须 fail-closed；修改判定后运行 L120EvidenceBundleExporter_WT6Test。
 
 package org.jfzr.forensics;
 
-import static org.jfzr.forensics.L120EvidenceBundleExporter.SECTION_CROSS;
-import static org.jfzr.forensics.L120EvidenceBundleExporter.SECTION_HEADER;
-import static org.jfzr.forensics.L120EvidenceBundleExporter.SECTION_INTEGRITY;
-import static org.jfzr.forensics.L120EvidenceBundleExporter.SECTION_POLICY;
-import static org.jfzr.forensics.L120EvidenceBundleExporter.SECTION_SIGNALS;
-import static org.jfzr.forensics.L120EvidenceBundleExporter.asStringObjectMap;
-import static org.jfzr.forensics.L120EvidenceBundleExporter.getMap;
-import static org.jfzr.forensics.L120EvidenceBundleExporter.getString;
-import static org.jfzr.forensics.L120EvidenceBundleExporter.parseValidatedBundle;
+import static org.jfzr.forensics.L120EvidenceBundleExporter_WT6.SECTION_CROSS;
+import static org.jfzr.forensics.L120EvidenceBundleExporter_WT6.SECTION_HEADER;
+import static org.jfzr.forensics.L120EvidenceBundleExporter_WT6.SECTION_INTEGRITY;
+import static org.jfzr.forensics.L120EvidenceBundleExporter_WT6.SECTION_POLICY;
+import static org.jfzr.forensics.L120EvidenceBundleExporter_WT6.SECTION_SIGNALS;
+import static org.jfzr.forensics.L120EvidenceBundleExporter_WT6.asStringObjectMap;
+import static org.jfzr.forensics.L120EvidenceBundleExporter_WT6.getMap;
+import static org.jfzr.forensics.L120EvidenceBundleExporter_WT6.getString;
+import static org.jfzr.forensics.L120EvidenceBundleExporter_WT6.parseValidatedBundle;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -24,18 +24,18 @@ import org.jfzr.fairplay.FairPlayEnforcementEngine.Decision;
 import org.jfzr.fairplay.FairPlayEnforcementEngine.Grade;
 import org.jfzr.fairplay.FairPlayEnforcementEngine.Policy;
 import org.jfzr.fairplay.Signal;
-import org.jfzr.forensics.L120EvidenceBundleModels.CrossEvidenceItem;
-import org.jfzr.forensics.L120EvidenceBundleModels.EvidenceBundle;
-import org.jfzr.forensics.L120EvidenceBundleModels.IntegrityManifest;
-import org.jfzr.forensics.L120EvidenceBundleModels.PolicySnapshot;
-import org.jfzr.forensics.L120EvidenceBundleModels.ReplayConfidence;
-import org.jfzr.forensics.L120EvidenceBundleModels.SignalEvidenceRecord;
-import org.jfzr.forensics.L120EvidenceBundleModels.StepReplayDiff;
-import org.jfzr.forensics.L120EvidenceBundleModels.ThresholdDriftReport;
-import org.jfzr.forensics.L120EvidenceBundleModels.VerificationReport;
-import org.jfzr.forensics.L120EvidenceBundleModels.WeightBoundReplay;
-import org.jfzr.forensics.L120EvidenceBundleModels.WeightRange;
-import org.jfzr.forensics.L120EvidenceBundleModels.WeightSource;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.CrossEvidenceItem;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.EvidenceBundle;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.IntegrityManifest;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.PolicySnapshot;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.ReplayConfidence;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.SignalEvidenceRecord;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.StepReplayDiff;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.ThresholdDriftReport;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.VerificationReport;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.WeightBoundReplay;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.WeightRange;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.WeightSource;
 
 /** L120 独立离线重放核验器（4 步流水线：完整性 -> 隔离重放 -> 阈值漂移 -> 单证孤立风险）。 */
 public final class L120EvidenceBundleVerifier {

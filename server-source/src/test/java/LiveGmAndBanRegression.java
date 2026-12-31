@@ -6862,6 +6862,9 @@ public final class LiveGmAndBanRegression {
       } else {
         System.setProperty("jfzr.p9.fairplayEnforce", prevEnforce);
       }
+    }
+  }
+
   private static void verifyEditQuotaRestartRollbackAndExpiryConsistency(
       Path dir, SessionManager sessions) throws Exception {
     var client = HttpClient.newHttpClient();
@@ -7101,6 +7104,9 @@ public final class LiveGmAndBanRegression {
       else System.setProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta", prevGoldCap);
       if (prevCashCap == null) System.clearProperty("jfzr.p9.gmEditSuperAdminMaxCashDelta");
       else System.setProperty("jfzr.p9.gmEditSuperAdminMaxCashDelta", prevCashCap);
+    }
+  }
+
   private static void verifyDualChainIntegrityAuditAndFailFast(Path dir, SessionManager sessions)
       throws Exception {
     Path integrityDbFile = dir.resolve("dual-chain-integrity.db");
@@ -7181,6 +7187,8 @@ public final class LiveGmAndBanRegression {
                 && Boolean.FALSE.equals(bothTampered.get("auditChainOk")),
             "/gm audit detects both tampered chains");
       }
+    }
+  }
 
   private static void verifyUnicodeLegacyDataMigration(Path dir) throws Exception {
     Class<?> dataOpsClass = Class.forName("org.jfzr.admin.GmDataOperations");

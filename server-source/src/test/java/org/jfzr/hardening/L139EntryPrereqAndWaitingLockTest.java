@@ -110,7 +110,9 @@ public final class L139EntryPrereqAndWaitingLockTest {
         PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
         clockNs::get,
         () -> clockNs.get() / 1_000_000L,
-        null);
+        null,
+        null,
+        false);
 
     Session alice = makeSession(sm, 1, "Alice", "TownA");
     Session bob = makeSession(sm, 2, "Bob", "TownA");
@@ -178,7 +180,9 @@ public final class L139EntryPrereqAndWaitingLockTest {
         PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
         System::nanoTime,
         System::currentTimeMillis,
-        null);
+        null,
+        null,
+        false);
 
     Session alice = makeSession(sm, 10, "Alice70", "TownA");
     Session bob = makeSession(sm, 11, "BobAlt", "TownA");
@@ -238,7 +242,9 @@ public final class L139EntryPrereqAndWaitingLockTest {
         PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
         System::nanoTime,
         System::currentTimeMillis,
-        null);
+        null,
+        null,
+        false);
 
     Session alice = makeSession(sm, 20, "Alice", "TownA");
     Session bob = makeSession(sm, 21, "Bob", "TownA");

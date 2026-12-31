@@ -180,6 +180,13 @@ public final class P12TownConvenienceService {
     P12TownRenameGivenNameService.ensureEquipGivenNameSchema(stateDao);
   }
 
+  public static void recordExpSupportProgressInTx(
+      Connection conn, int characterId, long pointDelta, int receivableDelta, long nowMillis)
+      throws SQLException {
+    P12TownParcelSupportService.recordExpSupportProgressInTx(
+        conn, characterId, pointDelta, receivableDelta, nowMillis);
+  }
+
   public static void handleUnlockBankExpired(
       P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
       Map<String, Object> overrides) {

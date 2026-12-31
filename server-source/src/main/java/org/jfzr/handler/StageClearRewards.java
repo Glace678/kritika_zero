@@ -422,6 +422,7 @@ final class StageClearRewards {
           stageId,
           session.characterId(),
           watchCloseFailure);
+    }
     dispatchPostClearRankingAndMentorHooks(game, session, character, stageId, runId);
   }
 

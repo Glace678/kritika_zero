@@ -73,7 +73,7 @@ public final class L087_GuildExpeditionEnterRaceTest {
 
       long scenario3aOrphans = countOrphanActiveRuns(db);
       GuildFixture postBreakupFixture = createGuildFixtures(db, "base_3b", 1).get(0);
-      GuildDao.Change breakup =
+      GuildDao.Dissolution breakup =
           guildDao.breakup(postBreakupFixture.masterCharId(), postBreakupFixture.guildKey());
       require(breakup.changed(), "SCENARIO_3B baseline breakup must succeed");
       long deterministicRunId =
@@ -179,7 +179,7 @@ public final class L087_GuildExpeditionEnterRaceTest {
       Database db, GuildDao guildDao, P12WaveStateDao p12Dao, AtomicInteger sqliteBusy)
       throws Exception {
     GuildFixture fixture = createGuildFixtures(db, "guard_3b", 1).get(0);
-    GuildDao.Change breakup = guildDao.breakup(fixture.masterCharId(), fixture.guildKey());
+    GuildDao.Dissolution breakup = guildDao.breakup(fixture.masterCharId(), fixture.guildKey());
     require(breakup.changed(), "Guarded SCENARIO_3B breakup must succeed");
 
     ExpeditionActionResult enterRes =
@@ -517,7 +517,7 @@ public final class L087_GuildExpeditionEnterRaceTest {
                     () -> {
                       barrier.await();
                       try {
-                        GuildDao.Change change =
+                        GuildDao.Dissolution change =
                             guildDao.breakup(fixture.masterCharId(), fixture.guildKey());
                         require(change.changed(), "Guarded 3A breakup must succeed");
                         cleanupDissolvedGuildActiveRuns(p12Dao, fixture.guildId());

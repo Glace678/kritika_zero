@@ -883,7 +883,7 @@ public final class CashShopCatalogPolicyRegression {
       require(bpStatus.buyable(), "P12 precheck allows NULL sold_count with limit_product_count=1");
       var bpBuy = P12EntitlementTransactions.purchaseEntitlementAtomic(
           dao, 7, P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, 0L,
-          "bp_null_sold", 0L, null, 0, null, null);
+          "bp_null_sold", 0L, null, 0, (P12EntitlementTransactions.QuotaRule) null, null);
       require(bpBuy != null, "P12 purchase succeeds with NULL sold_count and limit_product_count=1");
       require(queryInt(db, "SELECT sold_count FROM cash_product WHERE product_id='entitlement_e58d'") == 1,
           "P12 purchase increments NULL sold_count to 1");
@@ -893,7 +893,7 @@ public final class CashShopCatalogPolicyRegression {
       require(customStatus.buyable(), "P12 precheck allows NULL limit_product_count and NULL sold_count");
       var customBuy = P12EntitlementTransactions.purchaseEntitlementAtomic(
           dao, 7, P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, 0L,
-          "custom_null_limit", 0L, null, 0, null, null);
+          "custom_null_limit", 0L, null, 0, (P12EntitlementTransactions.QuotaRule) null, null);
       require(customBuy != null, "P12 purchase succeeds with NULL limit_product_count");
       require(queryInt(db, "SELECT sold_count FROM cash_product WHERE product_id='entitlement_e0e9'") == 1,
           "P12 purchase increments NULL sold_count when limit_product_count is NULL");

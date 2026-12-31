@@ -2671,6 +2671,9 @@ public final class P12CombatReportRegression {
       P12CombatReports.clearState(attacker);
       P12CombatReports.clearState(victim);
       P12CombatReports.clearState(unbound);
+    }
+  }
+
   private static String watchableRoomState(Database db, long roomNumber) throws Exception {
     try (var conn = db.open();
         var st = conn.createStatement();
@@ -2697,6 +2700,8 @@ public final class P12CombatReportRegression {
       return false;
     } catch (NullPointerException expected) {
       return true;
+    }
+  }
 
   private static void verifySec01ClockSlopeAndResourceWindowHardening() throws Exception {
     // 1. CASE 3A: 20x clock acceleration + 1ms rollback triggers CLOCK in first 6s window

@@ -518,13 +518,6 @@ public final class FairPlayRiskRegistry {
         break;
       }
     }
-    while (bucket.entries.size() >= maxEntries) {
-      String victimKey = selectOverflowVictim(bucket, nowMs);
-      if (victimKey == null) {
-        break;
-      }
-      bucket.entries.remove(victimKey);
-    }
   }
 
   private static String selectOverflowVictim(Bucket bucket, long nowMs) {

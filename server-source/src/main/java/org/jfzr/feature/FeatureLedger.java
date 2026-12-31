@@ -180,9 +180,11 @@ final class FeatureLedger {
   }
 
   static FeatureService.Result purchase(FeatureDb db, long account, long role, String id) {
-    int committedPrice = 0;
-    long purchaseLogId = 0L;
-    FeatureService.Result result;
+    return purchase(db, account, role, id, 0xC30D, null);
+  }
+
+  static FeatureService.Result purchase(
+      FeatureDb db, long account, long role, String id, int opcode, String requestKey) {
     try (var connection = db.database().open();
         var tx = new WriteTxn(connection)) {
       int cash = value(connection, "SELECT cash_point FROM account WHERE id=?", account);
@@ -198,31 +200,25 @@ final class FeatureLedger {
           "UPDATE account SET cash_point=cash_point-? WHERE id=? AND cash_point>=?",
           price, account, price);
       deliverPurchasedProduct(connection, db, account, role, id, offer);
-      purchaseLogId = recordPurchase(connection, account, role, id, price, cashAfter);
+      recordPurchase(connection, account, role, id, price, cashAfter);
       requireSaved(connection, "SELECT 1 FROM account WHERE id=? AND cash_point=?",
           account, cashAfter);
       org.jfzr.economy.zenith.CashPointJournal.consume(
-          connection, 0xC30D, null, account, "cash_shop", price, 0L, cashAfter, 0L);
+          connection, opcode, requestKey, account, "cash_shop", price, 0L, cashAfter, 0L);
       if (org.jfzr.economy.zenith.UnifiedGameLedgerRepository.enabled()) {
         var ledger =
-            new org.jfzr.economy.zenith.UnifiedGameLedgerRepository(connection, 0xC30D, null);
+            new org.jfzr.economy.zenith.UnifiedGameLedgerRepository(connection, opcode, requestKey);
         ledger.consumeAccount(account, "cash_shop", "CASH_POINT", price, cashAfter);
       }
       tx.commit();
-      committedPrice = price;
       String message =
           offer.membership()
               ? "会员续费 " + FeatureService.parseDays(offer.memo()) + " 天"
               : "购买成功";
-      result = new FeatureService.Result(true, "OK", message, cashAfter);
+      return new FeatureService.Result(true, "OK", message, cashAfter);
     } catch (SQLException ex) {
       throw new IllegalStateException("Local checkout rolled back", ex);
     }
-    if (result.ok() && committedPrice > 0) {
-      CashShopStore.recordVipCashUsagePostCommit(
-          db.database(), (int) role, committedPrice, "cashshop:ledger:" + purchaseLogId);
-    }
-    return result;
   }
 
   private static void requireSaved(Connection connection, String sql, Object... args)
@@ -232,7 +228,7 @@ final class FeatureLedger {
     }
   }
 
-  private static long recordPurchase(
+  private static void recordPurchase(
       Connection connection, long account, long role, String id, int price, int cashAfter)
       throws SQLException {
     write(
@@ -241,14 +237,12 @@ final class FeatureLedger {
             + " cash_purchase_log(account_id,character_id,product_id,price_point,cash_point_after,result)"
             + " VALUES(?,?,?,?,?,'OK')",
         account, role, id, price, cashAfter);
-    long logId = P12EntitlementTransactions.lastInsertRowId(connection);
     String saved = """
         SELECT 1 FROM cash_purchase_log WHERE rowid=last_insert_rowid()
         AND account_id=? AND character_id=? AND product_id=? AND price_point=?
         AND cash_point_after=? AND result='OK'
         """;
     requireSaved(connection, saved, account, role, id, price, cashAfter);
-    return logId;
   }
 
   static void extend(FeatureDb db, long account, int days) {

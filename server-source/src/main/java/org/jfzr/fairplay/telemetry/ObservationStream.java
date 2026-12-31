@@ -42,7 +42,6 @@ public final class ObservationStream {
       long epochNanos) {
     this.dynamics = dynamics;
     profession = calibration.profession();
-    this.dynamics = dynamics;
     monitor = new SequentialMonitor(calibration);
     filter = new MotionFilter(dynamics, origin, velocity, epochNanos);
     lastEventNanos = epochNanos;

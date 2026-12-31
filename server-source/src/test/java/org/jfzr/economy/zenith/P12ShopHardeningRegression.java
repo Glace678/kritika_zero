@@ -1062,6 +1062,12 @@ public final class P12ShopHardeningRegression {
         } else {
           System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, prev);
         }
+        ch.finishAndReleaseAll();
+      }
+      return fx.checks();
+    }
+  }
+
   private static int verifyScenarioHBatchSaleBuyBackJournalRoundTrip() throws Exception {
     try (var fx = new LedgerFixture()) {
       prepareOnlineSchema(fx);

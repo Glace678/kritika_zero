@@ -91,6 +91,7 @@ public final class P12CombatReports {
   private static final double MAX_REBIRTH_HORIZONTAL_RADIUS = 500.0;
   private static final double MAX_REBIRTH_VERTICAL_DELTA = 300.0;
   private static final float MAX_FLOOR_DURATION_SEC = 600.0F;
+  public static final int MAX_ACTIVE_FLOORS_PER_PLAYER = 8;
   private static final int ADD_FLOOR_TAIL_BYTES_EMPTY_POINTS = 77;
   private static final float MAX_LOCAL_REBIRTH_RADIUS = 150.0F;
   private static final ConcurrentHashMap<String, ActorReportState> STATES = new ConcurrentHashMap<>();
@@ -468,6 +469,8 @@ public final class P12CombatReports {
 
   private static boolean isOwnedBySession(Session session, int targetSerial) {
     return session != null && session.playerSerial() > 0 && targetSerial == session.playerSerial();
+  }
+
   private static boolean isInActiveDungeon(Session session) {
     return session != null
         && !session.villageEntry()

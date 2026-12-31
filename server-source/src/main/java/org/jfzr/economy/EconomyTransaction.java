@@ -6,45 +6,76 @@
 package org.jfzr.economy;
 
 import java.sql.*;
+import java.util.ArrayList;
+import java.util.List;
 import org.jfzr.data.Database;
+import org.jfzr.fairplay.EconomyAndProtocolValidator;
+import org.jfzr.fairplay.FairPlayReportBridge;
 
 /** Command is evaluated after SQLite has granted the write reservation. No network IO here. */
 public final class EconomyTransaction {
+  private record CurrencyAuditEvent(
+      long characterId,
+      EconomyAndProtocolValidator.Source source,
+      long before,
+      long delta,
+      long after) {}
+
+  private static final ThreadLocal<List<CurrencyAuditEvent>> PENDING_AUDITS = new ThreadLocal<>();
+
   interface Work<T> {
     T run(Connection connection) throws Exception;
   }
 
-  public static String activeCharacterClause(Connection connection, String alias)
-      throws SQLException {
-    if (!TradeModels.columnExists(connection, "game_character", "delete_at")) {
-      return "";
-    }
-    String prefix = alias == null || alias.isBlank() ? "" : alias + ".";
-    return " AND " + prefix + "delete_at IS NULL";
-  }
-
-  public static void requireActiveCharacter(Connection connection, long owner)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, "game_character")) {
-      return;
-    }
-    String sql =
-        "SELECT 1 FROM game_character WHERE id=?" + activeCharacterClause(connection, "");
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, owner);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (!rows.next()) {
-          throw new IllegalArgumentException("Unknown role");
-        }
-      }
-    }
-  }
-
   static <T> T write(Database db, Work<T> work) throws Exception {
+    List<CurrencyAuditEvent> previous = PENDING_AUDITS.get();
+    List<CurrencyAuditEvent> staged = new ArrayList<>(4);
+    PENDING_AUDITS.set(staged);
+    T result;
+    boolean committed = false;
     try (Connection connection = db.open();
         Statement tx = connection.createStatement()) {
       tx.execute("BEGIN IMMEDIATE");
-      return commitOrRollback(connection, tx, work);
+      result = commitOrRollback(connection, tx, work);
+      committed = true;
+    } finally {
+      if (previous == null) {
+        PENDING_AUDITS.remove();
+      } else {
+        PENDING_AUDITS.set(previous);
+      }
+    }
+    if (committed && !staged.isEmpty()) {
+      if (previous != null) {
+        previous.addAll(staged);
+      } else {
+        dispatchCurrencyAudits(db, staged);
+      }
+    }
+    return result;
+  }
+
+  static void recordCurrencyChange(
+      long characterId,
+      EconomyAndProtocolValidator.Source source,
+      long before,
+      long delta,
+      long after) {
+    List<CurrencyAuditEvent> queue = PENDING_AUDITS.get();
+    if (queue == null || characterId <= 0L || delta == 0L) {
+      return;
+    }
+    EconomyAndProtocolValidator.Source safeSource =
+        source == null || source == EconomyAndProtocolValidator.Source.UNSPECIFIED
+            ? EconomyAndProtocolValidator.Source.SHOP
+            : source;
+    queue.add(new CurrencyAuditEvent(characterId, safeSource, before, delta, after));
+  }
+
+  private static void dispatchCurrencyAudits(Database db, List<CurrencyAuditEvent> events) {
+    for (CurrencyAuditEvent event : events) {
+      FairPlayReportBridge.auditCurrencyDelta(
+          db, event.characterId(), event.source(), event.before(), event.delta(), event.after());
     }
   }
 
@@ -95,6 +126,9 @@ public final class EconomyTransaction {
         throw new SQLException("Wallet not updated");
       }
     }
+    if (delta != 0L) {
+      recordCurrencyChange(owner, EconomyAndProtocolValidator.Source.SHOP, old, delta, next);
+    }
     return next;
   }
 
@@ -116,4 +150,32 @@ public final class EconomyTransaction {
   }
 
   private EconomyTransaction() {}
+
+
+
+  public static String activeCharacterClause(Connection connection, String alias)
+      throws SQLException {
+    if (!TradeModels.columnExists(connection, "game_character", "delete_at")) {
+      return "";
+    }
+    String prefix = alias == null || alias.isBlank() ? "" : alias + ".";
+    return " AND " + prefix + "delete_at IS NULL";
+  }
+
+  public static void requireActiveCharacter(Connection connection, long owner)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "game_character")) {
+      return;
+    }
+    String sql =
+        "SELECT 1 FROM game_character WHERE id=?" + activeCharacterClause(connection, "");
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, owner);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Unknown role");
+        }
+      }
+    }
+  }
 }

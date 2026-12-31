@@ -1802,7 +1802,7 @@ public final class FairPlayReportBridge {
     return session == null || session.account() == null ? "" : session.account();
   }
 
-  static FairPlayEnforcementEngine.Policy policyFor(Database db) {
+  public static FairPlayEnforcementEngine.Policy policyFor(Database db) {
     if (db == null) {
       return FairPlayEnforcementEngine.Policy.standard();
     }
@@ -2041,5 +2041,14 @@ public final class FairPlayReportBridge {
 
   private static String sessionKey(Session session) {
     return session == null ? "anonymous" : session.id();
+  }
+
+  public static FairPlayEnforcementEngine.Policy policyFromSnapshot(Map<String, Double> snapshot) {
+    return new FairPlayEnforcementEngine.Policy(
+        snapshot.getOrDefault("observe", 30.0),
+        snapshot.getOrDefault("correct", 60.0),
+        snapshot.getOrDefault("quarantine", 85.0),
+        snapshot.getOrDefault("suspend", 100.0),
+        30000);
   }
 }

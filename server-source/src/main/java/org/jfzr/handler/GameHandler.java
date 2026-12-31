@@ -80,6 +80,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   static final long AUDIT_LOG_WINDOW_MS =
       Math.max(0L, Long.getLong("jfzr.audit.logWindowMs", 5000L));
   private static final int MAX_TRACKED_AUDIT_OPCODES = 256;
+  static final String MAX_CONSECUTIVE_ROUTE_FAILURES_PROP =
+      "jfzr.game.maxConsecutiveRouteFailures";
+  private static final int DEFAULT_MAX_CONSECUTIVE_ROUTE_FAILURES = 5;
   private final AtomicLong isolatedOpcodeHits = new AtomicLong();
   private final AtomicLong unregisteredOpcodeHits = new AtomicLong();
   private final AtomicLong loadingGateBlockedHits = new AtomicLong();
@@ -113,6 +116,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       new org.jfzr.feature.zenith.EndlessRiftSessionService();
   final org.jfzr.party.PartyRuntimeService partyService;
   private final ConcurrentHashMap<String, Session> activeGameSessions = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, AtomicInteger> consecutiveRouteFailures =
+      new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, Session> pendingHandovers = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, Set<Session>> drainingByAccount = new ConcurrentHashMap<>();
   private final Object[] accountLocks = createAccountLocks(64);
@@ -194,8 +199,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   private void dispatchPacketInBatch(Session clientSession, Packet packet) {
     try (GameBatch.Scope scope = GameBatch.forSession(this.ctx, clientSession)) {
-      this.handlePacket(clientSession, packet);
-      if (org.jfzr.session.StageRoom.observationEnabled()) {
+      boolean succeeded = this.handlePacket(clientSession, packet);
+      if (succeeded && org.jfzr.session.StageRoom.observationEnabled()) {
         clientSession.stageRoom().enableObservation();
       }
     }
@@ -557,6 +562,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   }
 
   private void cleanEvictedSharedState(Session oldSession) {
+    clearConsecutiveRouteFailures(oldSession);
     if (!oldSession.tryMarkSharedStateCleaned()) {
       return;
     }
@@ -821,9 +827,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
             org.jfzr.economy.ChatSync.encodeBroadcastToWorld(channel.name(), author, text, design, 0)));
   }
 
-  private void handlePacket(Session session, Packet packet) {
+  private boolean handlePacket(Session session, Packet packet) {
     if (!ensureActiveOwner(session, "packet", packet)) {
-      return;
+      return false;
     }
     int op = packet.opcode();
     boolean solo = ctx.database().solo().enabled();
@@ -833,24 +839,26 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
             && Phase9GameplayRouter.isEnabled();
     var target = UPLINKS.resolve(op, solo, expansion);
     if (target == null) {
-      return;
+      return true;
     }
     if (target.preparation() == Preparation.ISOLATED) {
       recordIsolatedOpcode(session, packet);
-      return;
+      return true;
     }
     if ("binary".equals(target.name()) && !P12WaveRouter.isEnabled()) {
       recordIsolatedOpcode(session, packet);
-      return;
+      return true;
     }
     if (target.preparation() == Preparation.UNREGISTERED) {
-      if (blockNonOwner(session, packet, target) || blockDuringLoading(session, packet, target)) {
-        return;
+      if (blockNonOwner(session, packet, target)) {
+        return false;
       }
-      recordUnregisteredOpcode(session, packet, target);
-      return;
+      if (blockDuringLoading(session, packet, target)) {
+        return true;
+      }
+      return recordUnregisteredOpcode(session, packet, target);
     }
-    dispatchTarget(session, packet, target, solo);
+    return dispatchTarget(session, packet, target, solo);
   }
 
   private boolean blockNonOwner(Session session, Packet packet, Target<GameHandler> target) {
@@ -888,15 +896,15 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     return false;
   }
 
-  void dispatchTarget(
+  boolean dispatchTarget(
       Session session, Packet packet, Target<GameHandler> target, boolean solo) {
     int op = packet.opcode();
     if (!ensureActiveOwner(session, target.name(), packet)) {
-      return;
+      return false;
     }
     if (!OpcodeCatalog.isAllowedBeforeSecondPassword(op)
         && rejectIfSecondPasswordRequired(this, session, op, packet)) {
-      return;
+      return true;
     }
     var activeBan =
         org.jfzr.fairplay.FairPlayBanStore.checkLiveSessionBan(this.ctx.database(), session);
@@ -911,7 +919,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           activeBan.get("reason"));
       session.revoke();
       closeChannelQuietly(session);
-      return;
+      return false;
     }
     if (target.requiresCharacter() && session.characterId() <= 0) {
       log.warn(
@@ -920,19 +928,19 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           packet.opcodeHex(),
           session.id(),
           session.account());
-      return;
+      return true;
     }
     boolean loadingOpen = session.gate() != null && session.gate().isOpen();
     if (blockOrDisconnectLoadingGate(session, packet, target)) {
-      return;
+      return !session.isRevoked();
     }
     if (blockDuringLoading(session, packet, target)) {
-      return;
+      return true;
     }
     ScenePolicy scenePolicy = OpcodeCatalog.scenePolicyFor(op, target.name());
     if (!scenePolicy.allows(session.villageEntry())) {
       recordSceneBlocked(session, packet, target, scenePolicy);
-      return;
+      return true;
     }
     checkRouteProtocolMessage(session, packet, target.name());
     try {
@@ -948,11 +956,70 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         SessionPreparation.prepareSession(this, session, packet);
       }
       target.action().run(this, session, packet);
+      clearConsecutiveRouteFailures(session);
+      return true;
     } catch (Exception failure) {
-      logRouteFailure(session, packet, target, failure);
-      if (session.isRevoked()) {
-        closeChannelQuietly(session);
-      }
+      handleRouteFailure(session, packet, target, loadingOpen, failure);
+      return false;
+    }
+  }
+
+  private void handleRouteFailure(
+      Session session,
+      Packet packet,
+      Target<GameHandler> target,
+      boolean gateWasOpen,
+      Exception failure) {
+    if (!gateWasOpen && session.gate() != null && session.gate().isOpen()) {
+      session.gate().discard("route exception rollback");
+    }
+    logRouteFailure(session, packet, target, failure);
+    int failures = recordConsecutiveRouteFailure(session);
+    int threshold = maxConsecutiveRouteFailures();
+    if (failures >= threshold) {
+      log.warn(
+          "[Game] route failure circuit breaker tripped route={} op={} session={} account={} failures={} threshold={}",
+          target.name(),
+          packet.opcodeHex(),
+          session.id(),
+          session.account(),
+          failures,
+          threshold);
+      session.revoke();
+    }
+    if (session.isRevoked()) {
+      clearConsecutiveRouteFailures(session);
+      closeChannelQuietly(session);
+    }
+  }
+
+  static int maxConsecutiveRouteFailures() {
+    return Math.max(
+        1,
+        Integer.getInteger(
+            MAX_CONSECUTIVE_ROUTE_FAILURES_PROP, DEFAULT_MAX_CONSECUTIVE_ROUTE_FAILURES));
+  }
+
+  int consecutiveRouteFailures(Session session) {
+    if (session == null || session.id() == null) {
+      return 0;
+    }
+    AtomicInteger counter = this.consecutiveRouteFailures.get(session.id());
+    return counter == null ? 0 : counter.get();
+  }
+
+  private int recordConsecutiveRouteFailure(Session session) {
+    if (session == null || session.id() == null) {
+      return 0;
+    }
+    return this.consecutiveRouteFailures
+        .computeIfAbsent(session.id(), ignored -> new AtomicInteger())
+        .incrementAndGet();
+  }
+
+  private void clearConsecutiveRouteFailures(Session session) {
+    if (session != null && session.id() != null) {
+      this.consecutiveRouteFailures.remove(session.id());
     }
   }
 
@@ -1156,7 +1223,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     }
   }
 
-  private void recordUnregisteredOpcode(
+  private boolean recordUnregisteredOpcode(
       Session session, Packet packet, Target<GameHandler> target) {
     long hits = this.unregisteredOpcodeHits.incrementAndGet();
     if (this.unregisteredLogLimiter.tryAcquire(
@@ -1169,12 +1236,14 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           hits);
     }
     if (session == null || session.characterId() <= 0) {
-      return;
+      return true;
     }
     try {
       target.action().run(this, session, packet);
+      return true;
     } catch (Exception failure) {
       logRouteFailure(session, packet, target, failure);
+      return false;
     }
   }
 
@@ -1216,6 +1285,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   @Override
   public void onDisconnect(Session session) {
+    clearConsecutiveRouteFailures(session);
     org.jfzr.fairplay.FairPlayBanStore.clearSessionRecheck(session);
     if (session == null) {
       SessionGatewayRouter.onDisconnect(this, null, false);

@@ -76,7 +76,7 @@ public final class L087_GuildBankDiaDonationRaceTest {
       seedGuildAndAll11Tables(db, guildId, guildKey, masterId, 1002L, INITIAL_TREASURY_DIA, 10);
 
       GuildDao guildDao = new GuildDao(db);
-      GuildDao.Change change = guildDao.breakup(masterId, guildKey);
+      GuildDao.Dissolution change = guildDao.breakup(masterId, guildKey);
       check(change.result() == 0, "baseline S2 breakup returns result 0");
 
       long guildRows = countGuildRows(db, guildId);
@@ -106,7 +106,7 @@ public final class L087_GuildBankDiaDonationRaceTest {
       P12WaveStateDao p12Dao = new P12WaveStateDao(db);
       RaceStats stats = run32ThreadRace(
           () -> {
-            GuildDao.Change c = guildDao.breakup(masterId, guildKey);
+            GuildDao.Dissolution c = guildDao.breakup(masterId, guildKey);
             check(c.result() == 0, "baseline S4 breakup returns result 0");
           },
           () -> GuildExpeditionService.depositGuildTreasuryDia(

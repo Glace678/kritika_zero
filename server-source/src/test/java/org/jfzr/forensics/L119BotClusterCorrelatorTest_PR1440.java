@@ -1,5 +1,5 @@
 // 【模块职责】验证 L119 建边期行为熵门控、低权 IP 辅助上限与网吧亲友团零误伤对抗场景。
-// 【上游入口与下游输出】直接调用 L119BotClusterCorrelator 与 L119CybercafeGuardPolicy，断言误报率与工作室精确率/召回率。
+// 【上游入口与下游输出】直接调用 L119BotClusterCorrelator_PR1440 与 L119CybercafeGuardPolicy，断言误报率与工作室精确率/召回率。
 // 【线程模型与不变量】固定随机种子可复现；不依赖数据库、网络端口或在线会话，纯内存离线回归。
 // 【安全修改指南（供人类与轻量 AI 阅读）】禁止弱化 cybercafeFPR<=0.5%、precision>=98%、recall>=96% 三项验收断言。
 
@@ -52,7 +52,7 @@ public final class L119BotClusterCorrelatorTest_PR1440 {
         "NO_BEHAVIORAL_TRIGGER".equals(noTrigger.rejectReason()),
         "Expected NO_BEHAVIORAL_TRIGGER, got " + noTrigger.rejectReason());
 
-    L119BotClusterCorrelator correlator = new L119BotClusterCorrelator(policy);
+    L119BotClusterCorrelator_PR1440 correlator = new L119BotClusterCorrelator_PR1440(policy);
     CorrelationSummary emptyActions = correlator.correlate(List.of(a, b), List.of(), List.of());
     assertTrue(emptyActions.clusters().isEmpty(), "Pure same-IP profiles must produce 0 clusters");
   }
@@ -98,7 +98,7 @@ public final class L119BotClusterCorrelatorTest_PR1440 {
       transfers.add(new GoldTransfer(donor, "cafe-00", 200_000L, 6_000_000L + i * 1_000L, "MAIL"));
     }
 
-    CorrelationSummary summary = new L119BotClusterCorrelator().correlate(profiles, actions, transfers);
+    CorrelationSummary summary = new L119BotClusterCorrelator_PR1440().correlate(profiles, actions, transfers);
     assertTrue(
         summary.clusters().isEmpty(),
         "High-entropy cybercafe friends with accidental sync + guild donations must yield 0 clusters");
@@ -116,7 +116,7 @@ public final class L119BotClusterCorrelatorTest_PR1440 {
     Set<String> cybercafeAccounts = generateCybercafeCohort(rng, profiles, actions, transfers);
     Set<String> botAccounts = generateThreeBotStudios(rng, profiles, actions, transfers);
 
-    L119BotClusterCorrelator correlator = new L119BotClusterCorrelator();
+    L119BotClusterCorrelator_PR1440 correlator = new L119BotClusterCorrelator_PR1440();
     CorrelationSummary summary = correlator.correlate(profiles, actions, transfers);
 
     Set<String> flaggedAccounts = collectFlaggedAccounts(summary.clusters());

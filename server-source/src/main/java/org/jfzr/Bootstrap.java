@@ -153,7 +153,6 @@ public final class Bootstrap {
       throws Exception {
     int guardianKeep = resolveGuardianKeep();
     boolean protect = Boolean.getBoolean("jfzr.p9.guardian");
-    int guardianKeep = resolveGuardianKeep();
     var rawGuard =
         protect
             ? new org.jfzr.data.SaveGuardianService(

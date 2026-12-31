@@ -15,14 +15,14 @@ import org.jfzr.fairplay.FairPlayEnforcementEngine.Decision;
 import org.jfzr.fairplay.FairPlayEnforcementEngine.Grade;
 import org.jfzr.fairplay.FairPlayEnforcementEngine.Policy;
 import org.jfzr.fairplay.Signal;
-import org.jfzr.forensics.L120EvidenceBundleModels.BundleHeader;
-import org.jfzr.forensics.L120EvidenceBundleModels.CrossEvidenceItem;
-import org.jfzr.forensics.L120EvidenceBundleModels.PolicySnapshot;
-import org.jfzr.forensics.L120EvidenceBundleModels.ReplayConfidence;
-import org.jfzr.forensics.L120EvidenceBundleModels.SignalEvidenceRecord;
-import org.jfzr.forensics.L120EvidenceBundleModels.StepReplayDiff;
-import org.jfzr.forensics.L120EvidenceBundleModels.VerificationReport;
-import org.jfzr.forensics.L120EvidenceBundleModels.WeightSource;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.BundleHeader;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.CrossEvidenceItem;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.PolicySnapshot;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.ReplayConfidence;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.SignalEvidenceRecord;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.StepReplayDiff;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.VerificationReport;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.WeightSource;
 
 /** L120 证据包导出器与离线重放核验器回归测试套件。 */
 public final class L120EvidenceBundleExporterTest_PR1437 {
@@ -58,11 +58,11 @@ public final class L120EvidenceBundleExporterTest_PR1437 {
     List<CrossEvidenceItem> cross =
         List.of(new CrossEvidenceItem("L117_COMBAT", 160_000L, "战斗伤害上限超限 23x", "abc123"));
     String bundleJson =
-        L120EvidenceBundleExporter.exportFromDecisions(
+        L120EvidenceBundleExporter_WT6.exportFromDecisions(
             "CASE-MULTI-001", owner, 200_000L, snapshot, decisions, cross, TEST_HMAC_KEY);
 
     VerificationReport report =
-        L120EvidenceBundleExporter.verifyAndReplay(bundleJson, TEST_HMAC_KEY, customPolicy);
+        L120EvidenceBundleExporter_WT6.verifyAndReplay(bundleJson, TEST_HMAC_KEY, customPolicy);
     assertTrue(report.integrityValid(), "合法证据包完整性校验必须通过");
     assertTrue(report.hmacVerified(), "合法 HMAC 必须通过");
     assertTrue(report.tamperedSections().isEmpty(), "合法证据包不应有被篡改节");
@@ -88,14 +88,14 @@ public final class L120EvidenceBundleExporterTest_PR1437 {
     Decision d2 = engine.assessMonotonic(owner, 8_000L, new Signal(Signal.Kind.HP, 85, 5000.0, 3000.0, false));
 
     String bundleJson =
-        L120EvidenceBundleExporter.exportFromDecisions(
+        L120EvidenceBundleExporter_WT6.exportFromDecisions(
             "CASE-TAMPER-001", owner, 10_000L, snapshot, List.of(d1, d2), List.of(), TEST_HMAC_KEY);
 
     // 2a: 篡改 JSON 中的 recordedScore
     String tamperedJson = bundleJson.replace("\"recordedScore\":65.0", "\"recordedScore\":99.5");
     assertFalse(tamperedJson.equals(bundleJson), "测试需确实修改了 JSON 文本");
     VerificationReport tamperedReport =
-        L120EvidenceBundleExporter.verifyAndReplay(tamperedJson, TEST_HMAC_KEY, policy);
+        L120EvidenceBundleExporter_WT6.verifyAndReplay(tamperedJson, TEST_HMAC_KEY, policy);
     assertFalse(tamperedReport.integrityValid(), "篡改 signals 必须导致 integrityValid=false");
     assertFalse(tamperedReport.replayMatched(), "完整性失败不得误报 replayMatched=true");
     assertEquals(ReplayConfidence.INVALID_INTEGRITY, tamperedReport.replayConfidence(), "应标记 INVALID_INTEGRITY");
@@ -104,7 +104,7 @@ public final class L120EvidenceBundleExporterTest_PR1437 {
     // 2b: 错误 HMAC 密钥
     byte[] wrongKey = "wrong-hmac-secret".getBytes(StandardCharsets.UTF_8);
     VerificationReport wrongHmacReport =
-        L120EvidenceBundleExporter.verifyAndReplay(bundleJson, wrongKey, policy);
+        L120EvidenceBundleExporter_WT6.verifyAndReplay(bundleJson, wrongKey, policy);
     assertFalse(wrongHmacReport.integrityValid(), "错误 HMAC 密钥必须拒绝通过");
     assertFalse(wrongHmacReport.hmacVerified(), "hmacVerified 应为 false");
     assertTrue(wrongHmacReport.tamperedSections().contains("hmacSha256"), "应标记 hmacSha256 失败");
@@ -115,14 +115,14 @@ public final class L120EvidenceBundleExporterTest_PR1437 {
         new SignalEvidenceRecord(
             5_000L, owner, Signal.Kind.DAMAGE, 65, 900.0, 500.0, false, 95.0, Grade.QUARANTINE, WeightSource.EXACT_SIGNAL);
     String forgedBundle =
-        L120EvidenceBundleExporter.exportFromRecords(
-            new BundleHeader(L120EvidenceBundleModels.SCHEMA_VERSION, "CASE-FORGED-001", owner, 10_000L),
+        L120EvidenceBundleExporter_WT6.exportFromRecords(
+            new BundleHeader(L120EvidenceBundleModels_WT6.SCHEMA_VERSION, "CASE-FORGED-001", owner, 10_000L),
             snapshot,
             List.of(forged),
             List.of(),
             TEST_HMAC_KEY);
     VerificationReport forgedReport =
-        L120EvidenceBundleExporter.verifyAndReplay(forgedBundle, TEST_HMAC_KEY, policy);
+        L120EvidenceBundleExporter_WT6.verifyAndReplay(forgedBundle, TEST_HMAC_KEY, policy);
     assertTrue(forgedReport.integrityValid(), "重新签名的伪造包哈希本身合法");
     assertFalse(forgedReport.replayMatched(), "离线重放必须检出伪造的 recordedScore/recordedVerdict");
     assertTrue(forgedReport.maxScoreDelta() > 29.0, "应检出约 30 分偏差");
@@ -138,12 +138,12 @@ public final class L120EvidenceBundleExporterTest_PR1437 {
     assertEquals(Grade.AUTO_SUSPEND, d1.grade(), "严苛策略下 85 分应触发 AUTO_SUSPEND");
 
     String bundleJson =
-        L120EvidenceBundleExporter.exportFromDecisions(
+        L120EvidenceBundleExporter_WT6.exportFromDecisions(
             "CASE-DRIFT-RELAX", owner, 5_000L, strictSnap, List.of(d1), List.of());
 
     // 用热改后的宽松对照策略（standard: quarantine=85, suspend=100）
     VerificationReport relaxedDrift =
-        L120EvidenceBundleExporter.verifyAndReplay(bundleJson, Policy.standard());
+        L120EvidenceBundleExporter_WT6.verifyAndReplay(bundleJson, Policy.standard());
     assertTrue(relaxedDrift.replayMatched(), "按包内原策略重放必须通过");
     assertTrue(relaxedDrift.thresholdDriftDetected(), "宽松对照策略下必须检出阈值漂移");
     assertEquals(Grade.AUTO_SUSPEND, relaxedDrift.thresholdDrift().originalFinalGrade(), "原裁决为 AUTO_SUSPEND");
@@ -156,7 +156,7 @@ public final class L120EvidenceBundleExporterTest_PR1437 {
     Decision dRelaxed =
         relaxedEngine.assessMonotonic(owner, 2_000L, new Signal(Signal.Kind.DAMAGE, 65, 800.0, 500.0, false));
     String relaxedBundle =
-        L120EvidenceBundleExporter.exportFromDecisions(
+        L120EvidenceBundleExporter_WT6.exportFromDecisions(
             "CASE-DRIFT-STRICT",
             owner,
             6_000L,
@@ -165,7 +165,7 @@ public final class L120EvidenceBundleExporterTest_PR1437 {
             List.of());
     Policy stricterBaseline = new Policy(15.0, 30.0, 50.0, 65.0, 30000.0);
     VerificationReport strictDrift =
-        L120EvidenceBundleExporter.verifyAndReplay(relaxedBundle, stricterBaseline);
+        L120EvidenceBundleExporter_WT6.verifyAndReplay(relaxedBundle, stricterBaseline);
     assertTrue(strictDrift.thresholdDriftDetected(), "严苛对照策略下必须检出阈值漂移");
     assertEquals(Grade.CORRECT, strictDrift.thresholdDrift().originalFinalGrade(), "原裁决为 CORRECT");
     assertEquals(Grade.AUTO_SUSPEND, strictDrift.thresholdDrift().baselineFinalGrade(), "严苛基线下变为 AUTO_SUSPEND");
@@ -183,9 +183,9 @@ public final class L120EvidenceBundleExporterTest_PR1437 {
 
     // 4a: 仅 1 条硬信号且无交叉证据 -> singleEvidenceIsolationRisk == true
     String isolatedBundle =
-        L120EvidenceBundleExporter.exportFromDecisions(
+        L120EvidenceBundleExporter_WT6.exportFromDecisions(
             "CASE-ISOLATED-001", owner, 12_000L, snap, List.of(hardOnly), List.of());
-    VerificationReport isolatedReport = L120EvidenceBundleExporter.verifyAndReplay(isolatedBundle);
+    VerificationReport isolatedReport = L120EvidenceBundleExporter_WT6.verifyAndReplay(isolatedBundle);
     assertTrue(isolatedReport.replayMatched(), "单硬信号包重放应匹配");
     assertTrue(isolatedReport.singleEvidenceIsolationRisk(), "单硬信号且无交叉证据必须告警");
     assertFalse(isolatedReport.isolationDiagnosis().isBlank(), "必须提供单证孤立诊断说明");
@@ -194,9 +194,9 @@ public final class L120EvidenceBundleExporterTest_PR1437 {
     List<CrossEvidenceItem> cross =
         List.of(new CrossEvidenceItem("L118_ECONOMY", 10_000L, "同期异常产出审计命中", "e9988"));
     String corroboratedBundle =
-        L120EvidenceBundleExporter.exportFromDecisions(
+        L120EvidenceBundleExporter_WT6.exportFromDecisions(
             "CASE-CORROB-001", owner, 12_000L, snap, List.of(hardOnly), cross);
-    VerificationReport corroboratedReport = L120EvidenceBundleExporter.verifyAndReplay(corroboratedBundle);
+    VerificationReport corroboratedReport = L120EvidenceBundleExporter_WT6.verifyAndReplay(corroboratedBundle);
     assertFalse(corroboratedReport.singleEvidenceIsolationRisk(), "补充 L116-L119 交叉证据后告警应解除");
 
     // 4c: 补充第二类违规信号 -> singleEvidenceIsolationRisk == false
@@ -204,9 +204,9 @@ public final class L120EvidenceBundleExporterTest_PR1437 {
     Decision s1 = engine2.assessMonotonic(owner, 9_000L, new Signal(Signal.Kind.SPEED, 34, 20.0, 10.0, false));
     Decision s2 = engine2.assessMonotonic(owner, 10_000L, new Signal(Signal.Kind.DAMAGE, 100, 99999.0, 1000.0, true));
     String multiSignalBundle =
-        L120EvidenceBundleExporter.exportFromDecisions(
+        L120EvidenceBundleExporter_WT6.exportFromDecisions(
             "CASE-MULTI-SIG-001", owner, 12_000L, snap, List.of(s1, s2), List.of());
-    VerificationReport multiSignalReport = L120EvidenceBundleExporter.verifyAndReplay(multiSignalBundle);
+    VerificationReport multiSignalReport = L120EvidenceBundleExporter_WT6.verifyAndReplay(multiSignalBundle);
     assertFalse(multiSignalReport.singleEvidenceIsolationRisk(), "补充第二类违规信号后告警应解除");
   }
 
@@ -227,10 +227,10 @@ public final class L120EvidenceBundleExporterTest_PR1437 {
           conn, engA.assessMonotonic(ownerUnambiguous, 6_000L, new Signal(Signal.Kind.HP, 85, 5000.0, 3000.0, false)));
 
       String legacyExactBundle =
-          L120EvidenceBundleExporter.exportFromLegacyDb(
+          L120EvidenceBundleExporter_WT6.exportFromLegacyDb(
               conn, "CASE-LEGACY-EXACT", ownerUnambiguous, 10_000L, snap, List.of());
       assertTrue(legacyExactBundle.contains("INFERRED_FROM_DB"), "历史库导出必须标注 INFERRED_FROM_DB");
-      VerificationReport exactLegacyReport = L120EvidenceBundleExporter.verifyAndReplay(legacyExactBundle);
+      VerificationReport exactLegacyReport = L120EvidenceBundleExporter_WT6.verifyAndReplay(legacyExactBundle);
       assertTrue(exactLegacyReport.replayMatched(), "无权重歧义的历史记录应精确重放通过");
       assertEquals(ReplayConfidence.EXACT, exactLegacyReport.replayConfidence(), "无歧义历史记录置信度为 EXACT");
       assertTrue(exactLegacyReport.maxScoreDelta() <= 1e-9, "无歧义历史记录误差应 <= 1e-9");
@@ -244,9 +244,9 @@ public final class L120EvidenceBundleExporterTest_PR1437 {
           conn, engB.assessMonotonic(ownerAmbiguous, 4_000L, new Signal(Signal.Kind.SPEED, 34, 14.0, 10.0, false)));
 
       String legacyAmbiguousBundle =
-          L120EvidenceBundleExporter.exportFromLegacyDb(
+          L120EvidenceBundleExporter_WT6.exportFromLegacyDb(
               conn, "CASE-LEGACY-AMBIG", ownerAmbiguous, 10_000L, snap, List.of());
-      VerificationReport ambigReport = L120EvidenceBundleExporter.verifyAndReplay(legacyAmbiguousBundle);
+      VerificationReport ambigReport = L120EvidenceBundleExporter_WT6.verifyAndReplay(legacyAmbiguousBundle);
       assertTrue(ambigReport.integrityValid(), "历史歧义包完整性应合法");
       assertFalse(ambigReport.replayMatched(), "多权重歧义历史记录绝不可静默伪造精确匹配");
       assertEquals(
@@ -279,17 +279,17 @@ public final class L120EvidenceBundleExporterTest_PR1437 {
     // 预热
     for (int i = 0; i < 5; i++) {
       String warm =
-          L120EvidenceBundleExporter.exportFromDecisions(
+          L120EvidenceBundleExporter_WT6.exportFromDecisions(
               "CASE-WARM", owner, 50_000L, snap, decisions, List.of(), TEST_HMAC_KEY);
-      L120EvidenceBundleExporter.verifyAndReplay(warm, TEST_HMAC_KEY, policy);
+      L120EvidenceBundleExporter_WT6.verifyAndReplay(warm, TEST_HMAC_KEY, policy);
     }
 
     long start = System.nanoTime();
     String bundle =
-        L120EvidenceBundleExporter.exportFromDecisions(
+        L120EvidenceBundleExporter_WT6.exportFromDecisions(
             "CASE-PERF-001", owner, 50_000L, snap, decisions, List.of(), TEST_HMAC_KEY);
     VerificationReport report =
-        L120EvidenceBundleExporter.verifyAndReplay(bundle, TEST_HMAC_KEY, policy);
+        L120EvidenceBundleExporter_WT6.verifyAndReplay(bundle, TEST_HMAC_KEY, policy);
     long elapsedMs = (System.nanoTime() - start) / 1_000_000L;
 
     assertTrue(report.replayMatched(), "性能样本重放必须通过");

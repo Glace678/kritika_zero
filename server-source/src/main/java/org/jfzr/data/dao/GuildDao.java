@@ -807,7 +807,7 @@ public final class GuildDao {
     }
   }
 
-  private static boolean hasColumn(Connection conn, String table, String column)
+  static boolean hasColumn(Connection conn, String table, String column)
       throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement("PRAGMA table_info(" + table + ")");
         ResultSet rs = ps.executeQuery()) {

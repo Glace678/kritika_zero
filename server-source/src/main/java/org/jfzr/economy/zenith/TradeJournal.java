@@ -11,13 +11,17 @@ import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.scalar;
 
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.util.Set;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.P12SocialService.TradeEscrowState;
 
 public final class TradeJournal {
+  public record TransferredItem(
+      long fromCharacterId, long toCharacterId, String itemId, long itemUid, int stackCount) {}
+
   private final UnifiedGameLedgerRepository ledger;
   private final String escrow;
   private final TradeEscrowState trade;
@@ -61,54 +65,98 @@ public final class TradeJournal {
         && before.initiatorId() != before.partnerId();
   }
 
+  public static void recordLiveSettlement(
+      Connection connection,
+      String tradeId,
+      long initiatorId,
+      long partnerId,
+      long[] offerA,
+      long[] offerB,
+      long[] startA,
+      long[] startB,
+      long[] endA,
+      long[] endB,
+      List<TransferredItem> items)
+      throws SQLException {
+    if (tradeId == null || tradeId.isBlank() || initiatorId <= 0 || partnerId <= 0
+        || initiatorId == partnerId) {
+      throw new BusinessRejectionException("Invalid live trade settlement identity");
+    }
+    boolean empty = (items == null || items.isEmpty())
+        && offerA[0] == 0 && offerA[1] == 0 && offerB[0] == 0 && offerB[1] == 0;
+    if (empty) {
+      throw new BusinessRejectionException("Cannot record empty live trade settlement");
+    }
+    String liveEscrow = "trade:" + tradeId;
+    var liveLedger = new UnifiedGameLedgerRepository(connection, 0x5005, liveEscrow);
+    settleWallets(connection, liveLedger, liveEscrow, initiatorId, partnerId,
+        offerA, offerB, startA, startB, endA, endB);
+    if (items != null) {
+      for (TransferredItem transferred : items) {
+        recordItemTransfer(connection, liveLedger, transferred);
+      }
+    }
+  }
+
   public void wallet(
       Connection connection, long[] walletA, long[] walletB, long[] afterA, long[] afterB)
       throws SQLException {
-    StockIdentity.assertWallet(connection, trade.initiatorId(), afterA[0], afterA[1]);
-    StockIdentity.assertWallet(connection, trade.partnerId(), afterB[0], afterB[1]);
-    settle("GOLD", trade.gold(), trade.partnerGold(), walletA[0], walletB[0], afterA[0], afterB[0]);
-    settle("DIA", trade.dia(), trade.partnerDia(), walletA[1], walletB[1], afterA[1], afterB[1]);
+    settleWallets(connection, ledger, escrow, trade.initiatorId(), trade.partnerId(),
+        new long[] {trade.gold(), trade.dia()},
+        new long[] {trade.partnerGold(), trade.partnerDia()},
+        walletA, walletB, afterA, afterB);
   }
 
-  private void settle(
-      String asset, long a, long b, long startA, long startB, long endA, long endB) throws SQLException {
-    if (a < 0L || b < 0L || startA < 0L || startB < 0L || endA < 0L || endB < 0L) {
-      throw new BusinessRejectionException("Negative trade amount or wallet balance");
-    }
-    if (startA < a || startB < b) {
-      throw new BusinessRejectionException("Insufficient trade balance");
-    }
-    String source = player(trade.initiatorId());
-    String partner = player(trade.partnerId());
-    long netA;
-    long netB;
-    long afterEscrowA;
-    long afterEscrowB;
-    long totalEscrow;
-    long fees;
-    long escrowAfterNetA;
-    try {
-      netA = "DIA".equals(asset) ? Math.subtractExact(a, a / 20L) : a;
-      netB = "DIA".equals(asset) ? Math.subtractExact(b, b / 20L) : b;
-      afterEscrowA = Math.subtractExact(startA, a);
-      afterEscrowB = Math.subtractExact(startB, b);
-      if (Math.addExact(afterEscrowA, netB) != endA || Math.addExact(afterEscrowB, netA) != endB) {
-        throw new BusinessRejectionException("Unbalanced trade");
-      }
-      totalEscrow = Math.addExact(a, b);
-      fees = Math.subtractExact(totalEscrow, Math.addExact(netA, netB));
-      escrowAfterNetA = Math.addExact(netB, fees);
-    } catch (ArithmeticException overflow) {
-      throw new BusinessRejectionException("Trade currency overflow");
+  private static void settleWallets(
+      Connection connection,
+      UnifiedGameLedgerRepository ledger,
+      String escrow,
+      long initiatorId,
+      long partnerId,
+      long[] offerA,
+      long[] offerB,
+      long[] startA,
+      long[] startB,
+      long[] endA,
+      long[] endB)
+      throws SQLException {
+    StockIdentity.assertWallet(connection, initiatorId, endA[0], endA[1]);
+    StockIdentity.assertWallet(connection, partnerId, endB[0], endB[1]);
+    settleCurrencyAsset(ledger, escrow, initiatorId, partnerId, "GOLD",
+        offerA[0], offerB[0], startA[0], startB[0], endA[0], endB[0]);
+    settleCurrencyAsset(ledger, escrow, initiatorId, partnerId, "DIA",
+        offerA[1], offerB[1], startA[1], startB[1], endA[1], endB[1]);
+  }
+
+  private static void settleCurrencyAsset(
+      UnifiedGameLedgerRepository ledger,
+      String escrow,
+      long initiatorId,
+      long partnerId,
+      String asset,
+      long a,
+      long b,
+      long startA,
+      long startB,
+      long endA,
+      long endB)
+      throws SQLException {
+    String source = player(initiatorId);
+    String partner = player(partnerId);
+    long netA = "DIA".equals(asset) ? a - a / 20 : a;
+    long netB = "DIA".equals(asset) ? b - b / 20 : b;
+    if (startA - a + netB != endA || startB - b + netA != endB) {
+      throw new BusinessRejectionException("Unbalanced trade");
     }
     if (a > 0) {
-      ledger.transfer(source, escrow, asset, 0, a, afterEscrowA, a);
+      ledger.transfer(source, escrow, asset, 0, a, startA - a, a);
     }
     if (b > 0) {
-      ledger.transfer(partner, escrow, asset, 0, b, afterEscrowB, totalEscrow);
+      ledger.transfer(partner, escrow, asset, 0, b, startB - b, a + b);
     }
+    long fees = a + b - netA - netB;
     if (netA > 0) {
-      ledger.transfer(escrow, partner, asset, 0, netA, escrowAfterNetA, endB);
+      ledger.transfer(escrow, partner, asset, 0, netA, netB + fees, endB);
     }
     if (netB > 0) {
       ledger.transfer(escrow, source, asset, 0, netB, fees, endA);
@@ -116,6 +164,16 @@ public final class TradeJournal {
     if (fees > 0) {
       ledger.fee(escrow, fees);
     }
+  }
+
+  private static void recordItemTransfer(
+      Connection connection, UnifiedGameLedgerRepository ledger, TransferredItem transferred)
+      throws SQLException {
+    StockIdentity.assertStack(connection, transferred.toCharacterId(), transferred.itemUid(),
+        transferred.itemId(), transferred.stackCount());
+    ledger.transfer(player(transferred.fromCharacterId()), player(transferred.toCharacterId()),
+        UnifiedGameLedgerRepository.item(transferred.itemId()), transferred.itemUid(),
+        transferred.stackCount(), 0, transferred.stackCount());
   }
 
   private static final String[][] ITEM_METADATA_TABLES = {
