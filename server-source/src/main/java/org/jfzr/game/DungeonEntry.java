@@ -6,6 +6,8 @@
 package org.jfzr.game;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDate;
 import java.util.Collections;
@@ -25,6 +27,7 @@ import org.jfzr.protocol.StartStagePacket;
 import org.jfzr.session.Session;
 import org.jfzr.world.stage.ParallelMazeRules;
 import org.jfzr.world.stage.StageEntryResourceTxn;
+import org.jfzr.world.stage.StageReferences;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -41,7 +44,25 @@ public final class DungeonEntry {
       int remainingDailyCount,
       String ticketId,
       boolean entryRecorded,
-      boolean dailyLimited) {
+      boolean dailyLimited,
+      ParallelMazeRules.Route mazeRoute) {
+    public Consumption(
+        boolean usedFatigueTicket,
+        boolean usedPlayCountTicket,
+        int remainingDailyCount,
+        String ticketId,
+        boolean entryRecorded,
+        boolean dailyLimited) {
+      this(
+          usedFatigueTicket,
+          usedPlayCountTicket,
+          remainingDailyCount,
+          ticketId,
+          entryRecorded,
+          dailyLimited,
+          null);
+    }
+
     static final Consumption NONE = new Consumption(false, false, 0, "", false, false);
   }
 
@@ -181,7 +202,7 @@ public final class DungeonEntry {
       return null;
     }
     var maze = gameContext.stageInfos().catalog().references().maze();
-    var mazeCheck = ParallelMazeRules.verifyEntry(maze, stageId, 0, 0, false, 0L);
+    var mazeCheck = ParallelMazeRules.verifyEntry(maze, stageId, false, 0, 0, 0, false, 0L);
     if (!mazeCheck.allowed()) {
       reject(gameContext, clientSession, character, 15, mazeCheck.reason());
       return null;
@@ -390,6 +411,7 @@ public final class DungeonEntry {
     public StageLicenseDao.Stage stage() { return destination; }
     public boolean entryRecorded() { return consumption.entryRecorded(); }
     public Consumption consumption() { return consumption; }
+    public ParallelMazeRules.Route mazeRoute() { return consumption.mazeRoute(); }
     int verifiedMazeStep() { return verifiedMazeStep; }
     int verifiedAffixLevel() { return verifiedAffixLevel; }
     boolean verifiedIntrusionItem() { return verifiedIntrusionItem; }
@@ -414,12 +436,55 @@ public final class DungeonEntry {
       GameContext game, Session session, CharacterDao.Character character,
       String stageId, StartStagePacket.Result request) {
     var maze = game.stageInfos().catalog().references().maze();
+    boolean isMazeStage = maze != null && maze.id().equals(stageId);
+    int maxUnlockedStep = 0;
     long combatPower = 0L;
-    if (maze != null && maze.id().equals(stageId)) {
+    if (isMazeStage) {
+      maxUnlockedStep = resolveMaxUnlockedMazeStep(game, character.id(), maze);
       combatPower = serverCombatPower(game, session, character);
     }
     return ParallelMazeRules.verifyEntry(
-        maze, stageId, request.parallelMazeStep(), request.affixLevel(), request.intrusionItem(), combatPower);
+        maze,
+        stageId,
+        isMazeStage,
+        maxUnlockedStep,
+        request.parallelMazeStep(),
+        request.affixLevel(),
+        request.intrusionItem(),
+        combatPower);
+  }
+
+  static int resolveMaxUnlockedMazeStep(
+      GameContext game, long characterId, StageReferences.Maze maze) {
+    int baseline = ParallelMazeRules.initialUnlockedStep(maze);
+    if (game == null || game.database() == null || characterId <= 0 || maze == null) {
+      return baseline;
+    }
+    String tableSql =
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='party_maze_progress' LIMIT 1";
+    String stepSql = "SELECT max_unlocked_step FROM party_maze_progress WHERE character_id = ?";
+    try (Connection conn = game.database().open()) {
+      try (PreparedStatement tableCheck = conn.prepareStatement(tableSql);
+          ResultSet tableRows = tableCheck.executeQuery()) {
+        if (!tableRows.next()) {
+          return baseline;
+        }
+      }
+      try (PreparedStatement stepQuery = conn.prepareStatement(stepSql)) {
+        stepQuery.setLong(1, characterId);
+        try (ResultSet rows = stepQuery.executeQuery()) {
+          if (rows.next()) {
+            return Math.max(baseline, rows.getInt(1));
+          }
+        }
+      }
+    } catch (SQLException | RuntimeException failure) {
+      log.warn(
+          "[dungeon-entry] maze progress lookup failed char={}: {}",
+          characterId,
+          failure.getMessage());
+    }
+    return baseline;
   }
 
   private static long serverCombatPower(
@@ -466,7 +531,7 @@ public final class DungeonEntry {
       }
       var summary = new Consumption(
           out.usedFatigueTicket(), out.usedPlayCountTicket(), out.remainingDailyCount(),
-          out.ticketId(), out.entryRecorded(), out.dailyLimited());
+          out.ticketId(), out.entryRecorded(), out.dailyLimited(), out.mazeRoute());
       RECEIPTS.put(session, new EntryReceipt((int) character.id(), stageId, summary));
       return summary;
     } catch (SQLException | RuntimeException failure) {

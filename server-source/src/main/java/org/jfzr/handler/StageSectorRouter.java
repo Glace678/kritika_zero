@@ -9,6 +9,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.game.MonsterExperienceSync;
@@ -23,6 +24,8 @@ import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.jfzr.util.Hex;
+import org.jfzr.world.stage.ParallelMazeRules;
+import org.jfzr.world.stage.StageGraph;
 import static org.jfzr.handler.GameHandler.log;
 
 public final class StageSectorRouter {
@@ -296,6 +299,11 @@ public final class StageSectorRouter {
           room.sectorEntryGeneration());
       return;
     }
+    var mazeRouteSession = session.stageRoom().mazeRouteSession();
+    if (mazeRouteSession != null) {
+      advanceMazeSector(game, session, stage, sector, gate, mazeRouteSession);
+      return;
+    }
     var previous = session.stageRoom().transfers().previous(session, gate);
     var destination = game.ctx.stageInfos().destination(stage, sector, gate, previous);
     if (destination == null) {
@@ -310,6 +318,39 @@ public final class StageSectorRouter {
       return;
     }
     useSectorLink(game, session, stage, sector, gate, destination);
+  }
+
+  private static void advanceMazeSector(
+      GameHandler game,
+      Session session,
+      String stage,
+      String sector,
+      String gate,
+      ParallelMazeRules.RouteSession mazeRouteSession) {
+    // 单人迷宫尚未接入服务端权威战斗积分累计，按 0 传入且不信任客户端上报积分。
+    int confirmedPoints = 0;
+    StageGraph.Sector nextSector;
+    try {
+      nextSector = mazeRouteSession.next(confirmedPoints, ThreadLocalRandom.current());
+    } catch (IllegalStateException blocked) {
+      log.warn(
+          "[Game] Parallel maze sector transition rejected char={} stage={} sector={} gate={}: {}",
+          session.characterId(), stage, sector, gate, blocked.getMessage());
+      return;
+    }
+    String targetGate = resolveMazeTargetGate(nextSector, gate);
+    var destination = new StageInfoDao.Destination(stage, nextSector.id(), targetGate);
+    useSectorLink(game, session, stage, sector, gate, destination);
+  }
+
+  private static String resolveMazeTargetGate(StageGraph.Sector nextSector, String requestedGate) {
+    if (nextSector.gates().containsKey(requestedGate)) {
+      return requestedGate;
+    }
+    if (!nextSector.gates().isEmpty()) {
+      return nextSector.gates().keySet().iterator().next();
+    }
+    return requestedGate;
   }
 
   static boolean tableExists(Connection conn, String tableName) throws SQLException {

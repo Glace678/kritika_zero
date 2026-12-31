@@ -14,6 +14,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.game.VerifiedPracticeEntry;
+import org.jfzr.world.stage.ParallelMazeRules;
 import org.jfzr.world.stage.StageObservation;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.world.stage.StageTransferHistory;
@@ -42,6 +43,7 @@ public final class StageRoom {
   private volatile StageCombatState.EntryRoster initialRoster;
   private volatile VerifiedPracticeEntry.RoomProof practice;
   private volatile AuthoredPracticeScene authoredScene;
+  private volatile ParallelMazeRules.RouteSession mazeRouteSession;
   private static final boolean OBSERVE = Boolean.getBoolean("jfzr.zenith.observeStage");
   private static final long SAMPLE_NANOS = 16_666_667L;
   private volatile StageObservation observation;
@@ -209,6 +211,7 @@ public final class StageRoom {
     observedSector = null;
     practice = null;
     authoredScene = null;
+    mazeRouteSession = null;
   }
 
   private void retireState() {
@@ -302,6 +305,18 @@ public final class StageRoom {
   public void bindPractice(VerifiedPracticeEntry.RoomProof proof) {
     requireOwnerLane();
     practice = Objects.requireNonNull(proof);
+  }
+
+  public void bindMazeRoute(ParallelMazeRules.Route route) {
+    requireOwnerLane();
+    mazeRouteSession = Objects.requireNonNull(route, "route").openSession();
+  }
+
+  public ParallelMazeRules.RouteSession mazeRouteSession() {
+    if (retired.get() || owner.stageRoom() != this) {
+      return null;
+    }
+    return mazeRouteSession;
   }
 
   public void scheduleAuthoredPractice(org.jfzr.physics.authored.PracticeSceneBackend backend) {
