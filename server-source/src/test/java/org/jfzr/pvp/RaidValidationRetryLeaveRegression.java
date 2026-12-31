@@ -38,12 +38,13 @@ public final class RaidValidationRetryLeaveRegression {
       testRaidFailResetLeaveDisconnectAndRetry(dao);
       testUnifiedLastMemberLeaveSemantics(dao);
       testTerminalStateGuardsRetryCleanupAndDelayedStart(dao);
+      testRgRd02StrictGatesAndAuthoritativeProfileSync(dao);
     } finally {
       Files.deleteIfExists(dbWithProfile);
       Files.deleteIfExists(dbMinimal);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: RaidValidationRetryLeaveRegression (all 6 suites passed)");
+    System.out.println("PASS: RaidValidationRetryLeaveRegression (all 8 suites passed)");
   }
 
   private static void seedProfileTables(P12WaveStateDao dao) throws Exception {
@@ -192,6 +193,8 @@ public final class RaidValidationRetryLeaveRegression {
       throws Exception {
     check(Integer.valueOf(0).equals(sendRegisterRequester(dao, 105, "ABYSS_RAID", 2).get("Result")),
         "qualified 105 registered via 0xE520");
+    check(Integer.valueOf(0).equals(sendJoinRaid(dao, 105, raidSerial).get("Result")),
+        "qualified 105 applied to raid via OP_REQ_JOIN_RAID");
     check(Integer.valueOf(0).equals(sendAnswerJoin(dao, 101, 105L, 1).get("Result")),
         "qualified 105 approved via 0xFD46");
     check(Integer.valueOf(0).equals(sendInviteRequester(dao, 101, 106L).get("Result")),
@@ -503,6 +506,13 @@ public final class RaidValidationRetryLeaveRegression {
     }
     check(Boolean.TRUE.equals(sendSimpleOp(dao, 401, RaidInstanceService.OP_RAID_FAIL).get("IsSuccess")),
         "guardRaid failed");
+    check(queryInt(dao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + guardRaid) == 0,
+        "OP_RAID_FAIL cleared active raid_kick_vote");
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT OR REPLACE INTO raid_kick_vote("
+          + "raid_serial,initiator_id,target_id,yes_voters,no_voters,started_at,expires_at) "
+          + "VALUES(" + guardRaid + ",401,402,'401','',1000,999999)");
+    }
     check(queryInt(dao, "SELECT COUNT(*) FROM raid_stage_state WHERE raid_serial=" + guardRaid) > 0,
         "stale raid_stage_state exists before retry");
     check(queryInt(dao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + guardRaid) == 1,
@@ -530,6 +540,105 @@ public final class RaidValidationRetryLeaveRegression {
     RaidInstanceService.handlePacket(
         dao, characterId, null, new Packet(RaidInstanceService.OP_CREATE_RAID, pw.toByteArray()), ov);
     return ov;
+  }
+
+  private static void testRgRd02StrictGatesAndAuthoritativeProfileSync(P12WaveStateDao dao)
+      throws Exception {
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO game_character(id, level) VALUES"
+          + "(3001,70),(3002,1),(3003,1),(3004,70)");
+      st.execute("INSERT INTO rank_combat_power VALUES"
+          + "(3001,'RgLead',1,70,'G',120000,1),"
+          + "(3002,'LowInv',2,1,'G',0,1),"
+          + "(3003,'LowReq',3,1,'G',0,1),"
+          + "(3004,'AuthMate',2,70,'G',120000,1)");
+    }
+    RaidInstanceService.configureEntryRequirement(dao, "RgRd02", 70, 100000L);
+    Map<String, Object> createOv = sendCreateRaid(dao, 3001, "RgRd02Strict", "RgRd02");
+    check(Integer.valueOf(0).equals(createOv.get("Result")), "3001 created RgRd02 raid");
+    int raidSerial = ((Number) createOv.get("Serial")).intValue();
+
+    // 1) 团长 3001 邀请 1 级 0 战力 3002 -> 拒绝且无 raid_join_invite 记录
+    assertRejectedEntry(sendInviteRequester(dao, 3001, 3002L),
+        RaidInstanceService.COND_LEVEL_TOO_LOW, "RgRd02 0x490E low level 3002");
+    check(queryInt(dao, "SELECT count(*) FROM raid_join_invite WHERE target_character_id=3002") == 0,
+        "no invite row written for 3002");
+
+    // 2) 手工插入 PENDING 邀请后，3002 发送 0x6B4A 接受 -> 拒绝且不写入 raid_member
+    long now = System.currentTimeMillis();
+    try (Connection conn = dao.database().open()) {
+      RaidInstanceStore.upsertJoinInvite(
+          conn, raidSerial, 3002, 3001, 3001L, "RgLead", "RgRd02", now, now + 60_000L);
+    }
+    assertRejectedEntry(sendAnswerRequesterInvite(dao, 3002, raidSerial, 1),
+        RaidInstanceService.COND_LEVEL_TOO_LOW, "RgRd02 0x6B4A manual PENDING invite 3002");
+    check(queryInt(dao, "SELECT count(*) FROM raid_member WHERE raid_serial=" + raidSerial
+        + " AND character_id=3002") == 0, "3002 not inserted into raid_member");
+
+    // 3) 1 级 0 战力 3003 登记 0xE520 被拒；手工插入 raid_serial=0 后 0xFD46 审批被拒
+    assertRejectedEntry(sendRegisterRequester(dao, 3003, "RgRd02", 3),
+        RaidInstanceService.COND_LEVEL_TOO_LOW, "RgRd02 0xE520 low level 3003");
+    try (Connection conn = dao.database().open()) {
+      RaidInstanceStore.upsertJoinRequester(conn, 0, 3003, 3003L, "LowReq", "RgRd02", 1, 3, now);
+    }
+    check(Integer.valueOf(1).equals(sendAnswerJoin(dao, 3001, 3003L, 1).get("Result")),
+        "RgRd02 0xFD46 rejects manual raid_serial=0 requester 3003");
+    check(queryInt(dao, "SELECT count(*) FROM raid_member WHERE raid_serial=" + raidSerial
+        + " AND character_id=3003") == 0, "3003 not inserted into raid_member");
+
+    // 4) 已入团成员 3004 发送 0x57F0 伪造 level=99, overPower=999999, isReady=1, inWaiting=1 -> 服务端权威回填
+    check(Integer.valueOf(0).equals(sendJoinRaid(dao, 3004, raidSerial).get("Result")),
+        "qualified 3004 applied to RgRd02");
+    check(Integer.valueOf(0).equals(sendAnswerJoin(dao, 3001, 3004L, 1).get("Result")),
+        "leader 3001 approved 3004");
+    PacketWriter spoof = new PacketWriter();
+    spoof.u32(99).u64(77777L).u32(999999).u8(1).u8(1);
+    Map<String, Object> updOv = new LinkedHashMap<>();
+    RaidInstanceService.handlePacket(
+        dao, 3004, null,
+        new Packet(RaidInstanceService.OP_UPDATE_MEMBER_INFO, spoof.toByteArray()), updOv);
+    check(Integer.valueOf(0).equals(updOv.get("Result")), "0x57F0 returned Result=0");
+    check(queryInt(dao, "SELECT level FROM raid_member WHERE raid_serial=" + raidSerial
+        + " AND character_id=3004") == 70, "0x57F0 wrote authoritative level=70");
+    check(queryInt(dao, "SELECT over_power FROM raid_member WHERE raid_serial=" + raidSerial
+        + " AND character_id=3004") == 120000, "0x57F0 wrote authoritative over_power=120000");
+    check(queryInt(dao, "SELECT village_dps FROM raid_member WHERE raid_serial=" + raidSerial
+        + " AND character_id=3004") == 77777, "0x57F0 persisted clamped village_dps");
+    check(queryInt(dao, "SELECT is_ready FROM raid_member WHERE raid_serial=" + raidSerial
+        + " AND character_id=3004") == 0, "0x57F0 did not tamper is_ready");
+    check(queryInt(dao, "SELECT in_waiting_village FROM raid_member WHERE raid_serial=" + raidSerial
+        + " AND character_id=3004") == 0, "0x57F0 did not tamper in_waiting_village");
+
+    // 5) 严格开团兜底：入团后等级或战力被下调，0xC4F9 必须拦截并维持 RECRUITING
+    check(Integer.valueOf(0).equals(sendSimpleOp(dao, 3004, RaidInstanceService.OP_CHANGE_READY).get("Result")),
+        "3004 ready");
+    check(Integer.valueOf(0).equals(sendSimpleOp(dao, 3004, RaidInstanceService.OP_JOIN_WAITING).get("Result")),
+        "3004 waiting");
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE game_character SET level=50 WHERE id=3004");
+    }
+    assertRejectedEntry(sendSimpleOp(dao, 3001, RaidInstanceService.OP_START_RAID),
+        RaidInstanceService.COND_LEVEL_TOO_LOW, "RgRd02 0xC4F9 after level drop");
+    check("RECRUITING".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raidSerial)),
+        "RgRd02 stays RECRUITING after level drop");
+
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE game_character SET level=70 WHERE id=3004");
+    }
+    updateCombatPower(dao, 3004, 50000L);
+    assertRejectedEntry(sendSimpleOp(dao, 3001, RaidInstanceService.OP_START_RAID),
+        RaidInstanceService.COND_OVERPOWER_TOO_LOW, "RgRd02 0xC4F9 after OverPower drop");
+    check("RECRUITING".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raidSerial)),
+        "RgRd02 stays RECRUITING after OverPower drop");
+
+    updateCombatPower(dao, 3004, 120000L);
+    check(Integer.valueOf(0).equals(sendSimpleOp(dao, 3001, RaidInstanceService.OP_START_RAID).get("Result")),
+        "RgRd02 0xC4F9 succeeds after restoring authoritative stats");
+    check("IN_PROGRESS".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raidSerial)),
+        "RgRd02 transitioned to IN_PROGRESS");
+
+    RaidInstanceService.onDisconnect(dao, 3001);
+    RaidInstanceService.onDisconnect(dao, 3004);
   }
 
   private static Map<String, Object> sendJoinRaid(
