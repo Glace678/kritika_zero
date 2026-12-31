@@ -62,6 +62,7 @@ public final class AbilityLedger {
       int remaining = spend(connection, characterId, ownerId, effectId);
       int level = advance(connection, characterId, "ability:" + effectId, effectId, maxLevel);
       advance(connection, characterId, "ability_level", effectId, Integer.MAX_VALUE);
+      syncEquippedSlotLevel(connection, characterId, effectId, level, System.currentTimeMillis());
       return Map.of("EffectId", effectId, "Level", level, "AbilityPoint", remaining);
     });
     reply.putAll(receipt);
@@ -112,12 +113,24 @@ public final class AbilityLedger {
 
   public static List<EquippedAbility> loadEquipped(Connection connection, int characterId)
       throws SQLException {
-    if (connection == null
-        || characterId <= 0
-        || !TradeModels.tableExists(connection, "p12_progression_state")) {
+    if (!hasProgressionState(connection, characterId)) {
       return List.of();
     }
     return readEquippedSlots(connection, characterId);
+  }
+
+  public static int loadPoolPoints(Connection connection, int characterId) throws SQLException {
+    if (!hasProgressionState(connection, characterId)) {
+      return 0;
+    }
+    return readPoolPoints(connection, characterId);
+  }
+
+  private static boolean hasProgressionState(Connection connection, int characterId)
+      throws SQLException {
+    return connection != null
+        && characterId > 0
+        && TradeModels.tableExists(connection, "p12_progression_state");
   }
 
   /**
@@ -185,7 +198,8 @@ public final class AbilityLedger {
         ResultSet rows = statement.executeQuery()) {
       require(rows.next(), "missing character directory");
     }
-    String ownerSql = "SELECT 1 FROM game_character WHERE id=? AND account_id=?";
+    String ownerSql =
+        "SELECT 1 FROM game_character WHERE id=? AND account_id=? AND delete_at IS NULL";
     try (PreparedStatement statement = connection.prepareStatement(ownerSql)) {
       statement.setInt(1, characterId);
       statement.setLong(2, accountId);
@@ -244,12 +258,32 @@ public final class AbilityLedger {
     }
   }
 
+  private static void syncEquippedSlotLevel(
+      Connection connection, int characterId, String effectId, int level, long nowMillis)
+      throws SQLException {
+    String sql = "UPDATE p12_progression_state SET level_value=?, updated_at=? "
+        + "WHERE character_id=? AND state_key LIKE ? ESCAPE '\\' AND state_value=?";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, level);
+      statement.setLong(2, nowMillis);
+      statement.setInt(3, characterId);
+      statement.setString(4, EQUIP_SLOT_LIKE);
+      statement.setString(5, effectId);
+      statement.executeUpdate();
+    }
+  }
+
   private static List<EquippedAbility> readEquippedSlots(Connection connection, int characterId)
       throws SQLException {
     String sql = """
-        SELECT state_key, state_value, level_value FROM p12_progression_state
-        WHERE character_id=? AND state_key LIKE ? ESCAPE '\\'
-          AND typeof(level_value)='integer' AND level_value > 0
+        SELECT slot.state_key, slot.state_value,
+               CASE WHEN typeof(auth.level_value)='integer' THEN auth.level_value
+                    WHEN typeof(slot.level_value)='integer' THEN slot.level_value
+                    ELSE 0 END
+        FROM p12_progression_state slot
+        LEFT JOIN p12_progression_state auth
+          ON auth.character_id = slot.character_id AND auth.state_key = 'ability:' || slot.state_value
+        WHERE slot.character_id=? AND slot.state_key LIKE ? ESCAPE '\\'
         """;
     List<EquippedAbility> slots = new ArrayList<>();
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
@@ -259,8 +293,9 @@ public final class AbilityLedger {
         while (rows.next()) {
           int slotIndex = parseSlotIndex(rows.getString(1));
           String effectId = rows.getString(2);
-          if (slotIndex >= 0 && effectId != null && !effectId.isBlank()) {
-            slots.add(new EquippedAbility(slotIndex, effectId, rows.getInt(3)));
+          int level = rows.getInt(3);
+          if (slotIndex >= 0 && effectId != null && !effectId.isBlank() && level > 0) {
+            slots.add(new EquippedAbility(slotIndex, effectId, level));
           }
         }
       }
