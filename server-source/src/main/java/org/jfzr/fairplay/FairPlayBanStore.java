@@ -11,6 +11,8 @@ import java.net.InetSocketAddress;
 import java.sql.*;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.telemetry.ReviewFamily;
 import org.jfzr.feature.WriteTxn;
@@ -47,8 +49,39 @@ public final class FairPlayBanStore {
   private static final Map<String, WeakReference<Database>> DB_BY_URL = new ConcurrentHashMap<>();
   private static final Set<Database> REGISTERED_URLS =
       Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+  private static final CopyOnWriteArrayList<Consumer<String>> ACCOUNT_BAN_LISTENERS =
+      new CopyOnWriteArrayList<>();
 
   private FairPlayBanStore() {}
+
+  public static void addAccountBanListener(Consumer<String> listener) {
+    if (listener != null) {
+      ACCOUNT_BAN_LISTENERS.addIfAbsent(listener);
+    }
+  }
+
+  public static void removeAccountBanListener(Consumer<String> listener) {
+    if (listener != null) {
+      ACCOUNT_BAN_LISTENERS.remove(listener);
+    }
+  }
+
+  private static void notifyAccountBanned(String targetType, String targetValue) {
+    if (targetType == null || targetValue == null || !"ACCOUNT".equalsIgnoreCase(targetType.trim())) {
+      return;
+    }
+    String normalized = targetValue.trim().toLowerCase(Locale.ROOT);
+    if (normalized.isEmpty()) {
+      return;
+    }
+    for (Consumer<String> listener : ACCOUNT_BAN_LISTENERS) {
+      try {
+        listener.accept(normalized);
+      } catch (Exception failure) {
+        log.warn("[FairPlay] account ban listener failed account={}", normalized, failure);
+      }
+    }
+  }
 
   static void registerDatabase(Database db) {
     if (db == null || db.file() == null) {
@@ -99,7 +132,6 @@ public final class FairPlayBanStore {
     WeakReference<Database> ref = DB_BY_URL.get(url);
     return ref == null ? null : ref.get();
   }
-
   private static Object writeLock(Database db) {
     return WRITE_LOCKS.computeIfAbsent(db, unused -> new Object());
   }
@@ -193,7 +225,9 @@ public final class FairPlayBanStore {
       String actor)
       throws SQLException {
     ensureSchema(connection);
-    return banInTxn(connection, targetType, targetValue, durationSeconds, reason, actor);
+    long banId = banInTxn(connection, targetType, targetValue, durationSeconds, reason, actor);
+    notifyAccountBanned(targetType, targetValue);
+    return banId;
   }
 
   private static long banInTxn(
@@ -758,6 +792,7 @@ public final class FairPlayBanStore {
 
     SessionObservations.add(db, decision);
     if (shouldBan) {
+      notifyAccountBanned(targetType, targetVal);
       SessionManager activeSessions = sessions != null ? sessions : SESSIONS.get(db);
       kickMatching(activeSessions, targetType, targetVal);
       if (decision.owner() > 0 && "ACCOUNT".equals(targetType)) {
