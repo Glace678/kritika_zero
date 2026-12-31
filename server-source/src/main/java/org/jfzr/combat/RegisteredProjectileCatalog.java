@@ -19,9 +19,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.w3c.dom.Element;
 
 public final class RegisteredProjectileCatalog {
+  private static final Logger LOG = LoggerFactory.getLogger(RegisteredProjectileCatalog.class);
   static final double MAX_PROJECTILE_RATE = 100_000.0;
   public static final double DEFAULT_SPEED = 0.0;
   public static final double DEFAULT_LIFE_TIME = 5.0;
@@ -35,13 +38,45 @@ public final class RegisteredProjectileCatalog {
   public record ProjectileSpec(double speed, double lifeTime, int maxPierce, double maxRange) {
     public static final ProjectileSpec DEFAULT =
         new ProjectileSpec(DEFAULT_SPEED, DEFAULT_LIFE_TIME, DEFAULT_MAX_PIERCE, DEFAULT_MAX_RANGE);
+    public static final ProjectileSpec RESTRICTED =
+        new ProjectileSpec(DEFAULT_SPEED, DEFAULT_LIFE_TIME, 1, DEFAULT_MAX_RANGE);
+  }
 
-    ProjectileSpec merge(ProjectileSpec other) {
-      return new ProjectileSpec(
-          Math.max(speed, other.speed),
-          Math.max(lifeTime, other.lifeTime),
+  private record PartialSpec(double speed, double lifeTime, int maxPierce, double maxRange) {
+    PartialSpec merge(PartialSpec other) {
+      return new PartialSpec(
+          maxPresent(speed, other.speed),
+          maxPresent(lifeTime, other.lifeTime),
           Math.max(maxPierce, other.maxPierce),
-          Math.max(maxRange, other.maxRange));
+          maxPresent(maxRange, other.maxRange));
+    }
+
+    ProjectileSpec toSpec(double configuredRange) {
+      return new ProjectileSpec(
+          Double.isFinite(speed) ? speed : DEFAULT_SPEED,
+          Double.isFinite(lifeTime) ? lifeTime : DEFAULT_LIFE_TIME,
+          maxPierce > 0 ? maxPierce : DEFAULT_MAX_PIERCE,
+          resolveRange(maxRange, configuredRange));
+    }
+
+    private static double maxPresent(double left, double right) {
+      if (!Double.isFinite(left)) {
+        return right;
+      }
+      if (!Double.isFinite(right)) {
+        return left;
+      }
+      return Math.max(left, right);
+    }
+
+    private static double resolveRange(double explicitRange, double configuredRange) {
+      if (Double.isFinite(explicitRange)) {
+        return explicitRange;
+      }
+      if (Double.isFinite(configuredRange) && configuredRange > 0.0) {
+        return Math.min(configuredRange, MAX_ALLOWED_RANGE);
+      }
+      return DEFAULT_MAX_RANGE;
     }
   }
 
@@ -126,10 +161,23 @@ public final class RegisteredProjectileCatalog {
   }
 
   public static ProjectileSpec spec(Path root, String skillId) {
-    if (root == null || skillId == null || skillId.isBlank()) {
+    if (root == null || skillId == null || skillId.isBlank() || !Files.isDirectory(root)) {
       return ProjectileSpec.DEFAULT;
     }
-    return load(root).specs().getOrDefault(skillId, ProjectileSpec.DEFAULT);
+    Catalog catalog;
+    try {
+      catalog = load(root);
+    } catch (IllegalStateException failure) {
+      LOG.warn("Projectile spec catalog unavailable for {}; applying restricted spec: {}",
+          skillId, failure.getMessage());
+      return ProjectileSpec.RESTRICTED;
+    }
+    if (catalog.malformed() || catalog.untrusted().contains(skillId)) {
+      LOG.warn("Projectile spec catalog untrusted or malformed for {}; applying restricted spec",
+          skillId);
+      return ProjectileSpec.RESTRICTED;
+    }
+    return catalog.specs().getOrDefault(skillId, ProjectileSpec.DEFAULT);
   }
 
   static boolean isUntrusted(Path root, String skillId) {
@@ -157,13 +205,13 @@ public final class RegisteredProjectileCatalog {
 
   private static Catalog readProjectileCatalog(Path inputPath) {
     Map<String, List<Double>> all = new HashMap<>();
-    Map<String, ProjectileSpec> specs = new HashMap<>();
+    Map<String, PartialSpec> partials = new HashMap<>();
     Map<String, Double> maxRanges = new HashMap<>();
     Set<String> untrusted = new HashSet<>();
     boolean malformed = false;
     try {
       for (Path path : projectileFiles(inputPath)) {
-        if (!readProjectileFile(path, all, specs, maxRanges, untrusted)) {
+        if (!readProjectileFile(path, all, partials, maxRanges, untrusted)) {
           malformed = true;
         }
       }
@@ -171,14 +219,25 @@ public final class RegisteredProjectileCatalog {
       throw new IllegalStateException("Cannot read configured projectiles", failure);
     }
     all.replaceAll((skillId, entries) -> List.copyOf(entries));
+    Map<String, ProjectileSpec> specs = finalizeSpecs(partials, maxRanges);
     return new Catalog(
         Map.copyOf(all), Map.copyOf(specs), Map.copyOf(maxRanges), Set.copyOf(untrusted), malformed);
+  }
+
+  private static Map<String, ProjectileSpec> finalizeSpecs(
+      Map<String, PartialSpec> partials, Map<String, Double> maxRanges) {
+    Map<String, ProjectileSpec> specs = new HashMap<>(partials.size());
+    for (var entry : partials.entrySet()) {
+      double configuredRange = maxRanges.getOrDefault(entry.getKey(), Double.NaN);
+      specs.put(entry.getKey(), entry.getValue().toSpec(configuredRange));
+    }
+    return specs;
   }
 
   private static boolean readProjectileFile(
       Path path,
       Map<String, List<Double>> all,
-      Map<String, ProjectileSpec> specs,
+      Map<String, PartialSpec> partials,
       Map<String, Double> maxRanges,
       Set<String> untrusted) {
     Element doc;
@@ -194,7 +253,7 @@ public final class RegisteredProjectileCatalog {
     }
     var items = doc.getElementsByTagName("item");
     for (int i = 0; i < items.getLength(); i++) {
-      addProjectile((Element) items.item(i), all, specs, maxRanges, untrusted);
+      addProjectile((Element) items.item(i), all, partials, maxRanges, untrusted);
     }
     return true;
   }
@@ -202,7 +261,7 @@ public final class RegisteredProjectileCatalog {
   private static void addProjectile(
       Element currentElement,
       Map<String, List<Double>> all,
-      Map<String, ProjectileSpec> specs,
+      Map<String, PartialSpec> partials,
       Map<String, Double> maxRanges,
       Set<String> untrusted) {
     String projectileId = CombatXml.val(currentElement, "Id");
@@ -231,12 +290,12 @@ public final class RegisteredProjectileCatalog {
 
     double rate = parseDoubleOrNaN(CombatXml.val(currentElement, "AttackPowerRate"));
     boolean invalidRate = !isValidRate(rate);
-    ProjectileSpec parsedSpec = parseSpec(currentElement);
+    PartialSpec parsedSpec = parseSpec(currentElement);
     double configuredRange = parseProjectileRange(currentElement);
     for (String id : matched) {
       if (!id.isBlank()) {
         all.computeIfAbsent(id, unused -> new ArrayList<>()).add(rate);
-        specs.merge(id, parsedSpec, ProjectileSpec::merge);
+        partials.merge(id, parsedSpec, PartialSpec::merge);
         if (Double.isFinite(configuredRange) && configuredRange > 0.0) {
           maxRanges.merge(id, configuredRange, Math::max);
         }
@@ -247,17 +306,19 @@ public final class RegisteredProjectileCatalog {
     }
   }
 
-  private static ProjectileSpec parseSpec(Element element) {
-    double speed = parsePositiveBound(element, MAX_ALLOWED_SPEED, DEFAULT_SPEED, "Speed");
+  private static PartialSpec parseSpec(Element element) {
+    double speed = parsePositiveBound(element, MAX_ALLOWED_SPEED, Double.NaN, "Speed");
     double lifeTime =
-        parsePositiveBound(element, MAX_ALLOWED_LIFE_TIME, DEFAULT_LIFE_TIME, "LifeTime", "Duration");
+        parsePositiveBound(element, MAX_ALLOWED_LIFE_TIME, Double.NaN, "LifeTime", "Duration");
     double rawPierce =
         parsePositiveBound(
-            element, MAX_ALLOWED_PIERCE, DEFAULT_MAX_PIERCE, "MaxHitCount", "PierceCount", "PenetrateCount");
-    int maxPierce = (int) Math.clamp(Math.round(rawPierce), 1L, MAX_ALLOWED_PIERCE);
+            element, MAX_ALLOWED_PIERCE, Double.NaN, "MaxHitCount", "PierceCount", "PenetrateCount");
+    int maxPierce = Double.isFinite(rawPierce)
+        ? (int) Math.clamp(Math.round(rawPierce), 1L, MAX_ALLOWED_PIERCE)
+        : 0;
     double maxRange =
-        parsePositiveBound(element, MAX_ALLOWED_RANGE, DEFAULT_MAX_RANGE, "Range", "MaxRange");
-    return new ProjectileSpec(speed, lifeTime, maxPierce, maxRange);
+        parsePositiveBound(element, MAX_ALLOWED_RANGE, Double.NaN, "Range", "MaxRange");
+    return new PartialSpec(speed, lifeTime, maxPierce, maxRange);
   }
 
   private static double parsePositiveBound(
