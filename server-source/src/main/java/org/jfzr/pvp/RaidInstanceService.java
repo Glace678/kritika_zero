@@ -586,12 +586,21 @@ public final class RaidInstanceService {
     });
   }
 
+  // 边界外集成点说明：生产战斗主链路调用 advancePhase 与 settleCombatClear 属于战斗关卡模块接线，需由战斗主链路归属方在关卡结算处接入。
   public static int advancePhase(P12WaveStateDao dao, int raidSerial, int progressDelta) {
-    return advancePhase(dao, raidSerial, progressDelta, "");
+    return advancePhaseInternal(dao, raidSerial, 0, progressDelta, "");
   }
 
-  private static int advancePhase(
-      P12WaveStateDao dao, int raidSerial, int progressDelta, String stageId) {
+  public static int advancePhase(
+      P12WaveStateDao dao, int raidSerial, int expectedPhase, int progressDelta, String stageId) {
+    if (expectedPhase <= 0) {
+      return -1;
+    }
+    return advancePhaseInternal(dao, raidSerial, expectedPhase, progressDelta, stageId);
+  }
+
+  private static int advancePhaseInternal(
+      P12WaveStateDao dao, int raidSerial, int expectedPhase, int progressDelta, String stageId) {
     if (dao == null || raidSerial <= 0) {
       return -1;
     }
@@ -614,20 +623,27 @@ public final class RaidInstanceService {
           progress = rs.getInt(4);
         }
       }
-      if (!"IN_PROGRESS".equals(state)) {
+      if (!"IN_PROGRESS".equals(state) || current >= max) {
+        return new AdvanceResult(-1, List.of());
+      }
+      if (expectedPhase > 0 && current != expectedPhase) {
         return new AdvanceResult(-1, List.of());
       }
       int delta = Math.max(0, progressDelta);
-      int next = current < max ? current + 1 : max;
+      int next = current + 1;
       long now = System.currentTimeMillis();
       try (PreparedStatement up = conn.prepareStatement(
           "UPDATE raid_instance SET current_phase=?, progress_point=progress_point+?, "
-              + "updated_at=? WHERE raid_serial=?")) {
+              + "updated_at=? WHERE raid_serial=? AND state='IN_PROGRESS' "
+              + "AND current_phase=? AND current_phase < max_phases")) {
         up.setInt(1, next);
         up.setInt(2, delta);
         up.setLong(3, now);
         up.setInt(4, raidSerial);
-        up.executeUpdate();
+        up.setInt(5, current);
+        if (up.executeUpdate() != 1) {
+          return new AdvanceResult(-1, List.of());
+        }
       }
       int completedPhase = Math.max(1, current);
       RaidInstanceStore.upsertStageState(conn, raidSerial, completedPhase, stageId, 2, progress + delta, now);
@@ -653,13 +669,14 @@ public final class RaidInstanceService {
 
   public static StageStateSnapshot completeCurrentStage(
       P12WaveStateDao dao, int raidSerial, String stageId, int progressDelta) {
-    int next = advancePhase(dao, raidSerial, Math.max(1, progressDelta), stageId);
+    int next = advancePhaseInternal(dao, raidSerial, 0, Math.max(1, progressDelta), stageId);
     if (next < 0) {
       return null;
     }
     return syncStageStates(dao, raidSerial);
   }
 
+  // 边界外集成点说明：生产战斗主链路调用 settleCombatClear 属于战斗关卡模块接线，需由战斗主链路归属方在最终关卡结算处接入。
   public static RaidClearOutcome settleCombatClear(
       P12WaveStateDao dao, int raidSerial, String weekKey,
       long goldPool, long diaPool, String bossItemId) {
@@ -792,7 +809,9 @@ public final class RaidInstanceService {
         inventoryFullMembers.add(id);
       }
     }
-    if (grants.isEmpty()) {
+    if (!inventoryFullMembers.isEmpty()) {
+      log.warn("[raid] clear rolled back due to full inventory: raidSerial={} region={} fullMembers={}",
+          raidSerial, region, inventoryFullMembers);
       throw new BusinessRejectionException("raid_inventory_full");
     }
     try (PreparedStatement up = conn.prepareStatement(
@@ -1373,11 +1392,12 @@ public final class RaidInstanceService {
         return null;
       }
       RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, active);
-      if (detail == null || detail.leaderId() != actorId) {
+      if (detail == null || detail.leaderId() != actorId
+          || (!"RECRUITING".equals(detail.state()) && !"IN_PROGRESS".equals(detail.state()))) {
         return null;
       }
       RaidInstanceStore.MemberDetail target = RaidInstanceStore.loadMemberDetail(conn, active, targetId);
-      if (target == null) {
+      if (target == null || target.isDelayed()) {
         return null;
       }
       RaidInstanceStore.transferLeader(
@@ -1414,7 +1434,7 @@ public final class RaidInstanceService {
         return 0;
       }
       RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, active);
-      if (detail == null || detail.leaderId() != actorId) {
+      if (detail == null || detail.leaderId() != actorId || !"RECRUITING".equals(detail.state())) {
         return 0;
       }
       return RaidInstanceStore.setMemberParty(conn, active, targetId, partyIndex) ? active : 0;
@@ -1926,6 +1946,7 @@ public final class RaidInstanceService {
     RaidInstanceStore.RaidDetail[] completedDetail = new RaidInstanceStore.RaidDetail[1];
     StageStateSnapshot[] stageSnap = new StageStateSnapshot[1];
     RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
+    boolean[] wasRetry = {false};
     RaidActionResult outcome = dao.runAtomic(true, conn -> {
       if (!hasRaidTable(conn)) {
         return RaidActionResult.fail(0, COND_INVALID_STATE, "Raid table not initialized");
@@ -1939,6 +1960,7 @@ public final class RaidInstanceService {
       if (op == OP_START_RAID) {
         RaidInstanceStore.RaidStateInfo info = RaidInstanceStore.loadRaidStateInfo(conn, active);
         if (info != null && "FAILED".equals(info.state())) {
+          wasRetry[0] = true;
           res = RaidInstanceStore.retryFailedRaid(conn, active, characterId, now)
               ? RaidActionResult.ok(active)
               : RaidActionResult.fail(active, COND_INVALID_STATE, "Only leader can retry failed raid");
@@ -1980,9 +2002,13 @@ public final class RaidInstanceService {
         overrides.put("Message", outcome.message());
         overrides.put("RaidSystemMessage", outcome.message());
       } else if (outcome.success() && snapOut[0] != null) {
-        broadcastToMembers(
-            snapOut[0].memberIds(), characterId, encodeStartRaid(), encodeSetRaidInfo(snapOut[0]));
-        emitEvent(RaidEventType.STARTED, outcome.raidSerial(), characterId, 0, wk);
+        if (wasRetry[0]) {
+          broadcastToMembers(snapOut[0].memberIds(), characterId, encodeSetRaidInfo(snapOut[0]));
+        } else {
+          broadcastToMembers(
+              snapOut[0].memberIds(), characterId, encodeStartRaid(), encodeSetRaidInfo(snapOut[0]));
+          emitEvent(RaidEventType.STARTED, outcome.raidSerial(), characterId, 0, wk);
+        }
       }
       return;
     }
@@ -2052,6 +2078,10 @@ public final class RaidInstanceService {
       }
       int active = req.raidSerial() > 0 ? req.raidSerial() : RaidInstanceStore.findActiveRaid(conn, characterId);
       if (active <= 0 || !RaidInstanceStore.isMember(conn, active, characterId)) {
+        return false;
+      }
+      RaidInstanceStore.RaidStateInfo info = RaidInstanceStore.loadRaidStateInfo(conn, active);
+      if (info == null || !"RECRUITING".equals(info.state())) {
         return false;
       }
       serialOut[0] = active;
@@ -2143,6 +2173,10 @@ public final class RaidInstanceService {
       }
       int active = RaidInstanceStore.findActiveRaid(conn, characterId);
       if (active <= 0) {
+        return false;
+      }
+      RaidInstanceStore.RaidStateInfo info = RaidInstanceStore.loadRaidStateInfo(conn, active);
+      if (info == null || !"RECRUITING".equals(info.state())) {
         return false;
       }
       RaidInstanceStore.MemberRow row = RaidInstanceStore.loadMember(conn, active, characterId);
@@ -2267,7 +2301,7 @@ public final class RaidInstanceService {
       }
       int active = RaidInstanceStore.findActiveRaid(conn, characterId);
       RaidInstanceStore.RaidStateInfo info = active > 0 ? RaidInstanceStore.loadRaidStateInfo(conn, active) : null;
-      return info != null && info.leaderId() == characterId
+      return info != null && info.leaderId() == characterId && "RECRUITING".equals(info.state())
           && RaidInstanceStore.updateMemberParty(conn, active, (int) req.oidPlayer(), req.newPartyType());
     });
     overrides.put("Result", ok ? 0 : 1);

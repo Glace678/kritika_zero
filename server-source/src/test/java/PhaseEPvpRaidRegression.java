@@ -247,26 +247,37 @@ public final class PhaseEPvpRaidRegression {
     check(queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + qtyRaid) == 2,
         "loot log matches granted members");
 
-    // 2. Partial inventory full: 683 has free slots, 684 has full bag -> SAVEPOINT isolates 684
+    // 2. Partial inventory full: 683 has free slots, 684 has full bag -> whole clear rolls back atomically
     fillConsumeTab(dao, 684);
     int partialRaid = prepareTwoMemberRaid(dao, 683, 684, "PARTIAL_FULL_RAID", wk);
-    var partial = RaidInstanceService.completeRaidClear(dao, partialRaid, wk, 1001L, 101L, "BossCore", 2);
-    check(partial.grants().size() == 1 && partial.grants().get(0).characterId() == 683,
-        "only non-full member 683 granted");
-    check(partial.grants().get(0).goldReward() == 501L && partial.grants().get(0).diaReward() == 51L,
-        "fixed quota preserved without transferring full member share");
-    check(partial.inventoryFullMembers().equals(List.of(684)),
-        "full member 684 reported in inventoryFullMembers");
-    check(countInventoryItem(dao, 683, "BossCore") == 2L
-        && RaidInstanceService.isLockedOut(dao, 683, "PARTIAL_FULL_RAID", wk),
-        "683 received item and weekly lock");
-    check(countInventoryItem(dao, 684, "BossCore") == 0L
+    expectRejectCode(
+        () -> RaidInstanceService.completeRaidClear(dao, partialRaid, wk, 1001L, 101L, "BossCore", 2),
+        "raid_inventory_full", "single full member triggers atomic rollback");
+    verifyRaidPhaseAndProgress(dao, partialRaid, "IN_PROGRESS", 2, 100);
+    check(countInventoryItem(dao, 683, "BossCore") == 0L
+        && countInventoryItem(dao, 684, "BossCore") == 0L
+        && !RaidInstanceService.isLockedOut(dao, 683, "PARTIAL_FULL_RAID", wk)
         && !RaidInstanceService.isLockedOut(dao, 684, "PARTIAL_FULL_RAID", wk)
-        && queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + partialRaid
-            + " AND character_id=684") == 0
+        && queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + partialRaid) == 0
+        && queryLong(dao, "SELECT gold + dia FROM game_character WHERE id=683") == 0L
         && queryLong(dao, "SELECT gold + dia FROM game_character WHERE id=684") == 0L,
-        "684 rolled back cleanly without lockout, loot log, wallet credit, or item");
+        "partial full rollback leaves both 683 and 684 without lockout, loot log, wallet credit, or item");
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM character_inventory WHERE character_id=684");
+    }
+    var partialRetried = RaidInstanceService.completeRaidClear(
+        dao, partialRaid, wk, 1001L, 101L, "BossCore", 2);
+    check(partialRetried.grants().size() == 2 && partialRetried.inventoryFullMembers().isEmpty()
+        && countInventoryItem(dao, 683, "BossCore") == 2L
+        && countInventoryItem(dao, 684, "BossCore") == 2L
+        && RaidInstanceService.isLockedOut(dao, 683, "PARTIAL_FULL_RAID", wk)
+        && RaidInstanceService.isLockedOut(dao, 684, "PARTIAL_FULL_RAID", wk),
+        "after clearing 684 bag, retry grants full pool and weekly lock to both members");
     verifyRaidPhaseAndProgress(dao, partialRaid, "CLEARED", 2, 100);
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM character_inventory WHERE character_id=684");
+    }
+    fillConsumeTab(dao, 684);
 
     // 3. All members full: 684 still full slots, 685 at MaxPossessionLimit -> whole tx rolls back
     dao.runAtomic(true, conn -> {

@@ -152,9 +152,59 @@ public final class SoloRaidDirector {
       new java.util.concurrent.ConcurrentHashMap<>();
 
   private static volatile Path defaultResourceRoot;
+  private static volatile Path detectedResourceRoot;
+  private static volatile boolean resourceRootDetected;
 
   public static void setDefaultResourceRoot(Path root) {
     defaultResourceRoot = root == null ? null : root.toAbsolutePath().normalize();
+    detectedResourceRoot = null;
+    resourceRootDetected = false;
+  }
+
+  private static Path effectiveResourceRoot() {
+    Path explicit = defaultResourceRoot;
+    if (explicit != null) {
+      return explicit;
+    }
+    if (resourceRootDetected) {
+      return detectedResourceRoot;
+    }
+    Path probed = detectResourceRoot();
+    detectedResourceRoot = probed;
+    resourceRootDetected = true;
+    return probed;
+  }
+
+  private static Path detectResourceRoot() {
+    List<Path> candidates = new ArrayList<>();
+    String envRoot = System.getenv("JFZR_RESOURCE_ROOT");
+    if (envRoot == null || envRoot.isBlank()) {
+      envRoot = System.getProperty("JFZR_RESOURCE_ROOT", System.getProperty("jfzr.resource.root", ""));
+    }
+    if (envRoot != null && !envRoot.isBlank()) {
+      candidates.add(Path.of(envRoot.trim()));
+    }
+    Path cwd = Path.of("").toAbsolutePath().normalize();
+    candidates.add(cwd.resolve("resource-minimal"));
+    candidates.add(cwd.resolve("Resource"));
+    Path parent = cwd.getParent();
+    if (parent != null) {
+      candidates.add(parent.resolve("resource-minimal"));
+      candidates.add(parent.resolve("Resource"));
+    }
+    for (Path candidate : candidates) {
+      Path normalized = candidate.toAbsolutePath().normalize();
+      if (Files.isRegularFile(normalized.resolve("Common/Database/RaidInfo_CN.xml"))) {
+        return normalized;
+      }
+    }
+    for (Path candidate : candidates) {
+      Path normalized = candidate.toAbsolutePath().normalize();
+      if (Files.isDirectory(normalized.resolve("Common/Script/Formula"))) {
+        return normalized;
+      }
+    }
+    return null;
   }
   public static Map<String, Rule> catalog(Path root) {
     return CACHE.computeIfAbsent(root.toAbsolutePath().normalize(), SoloRaidDirector::parse);
@@ -187,7 +237,7 @@ public final class SoloRaidDirector {
   public static RegionMetadata resolveRegionMetadata(String regionId) {
     String normalized = normalizeRegionId(regionId);
     String safeRegion = normalized == null ? "RgRd01" : normalized;
-    Path root = defaultResourceRoot;
+    Path root = effectiveResourceRoot();
     if (root != null) {
       RegionMetadata configured = regionCatalog(root).get(safeRegion);
       if (configured != null) {
@@ -426,6 +476,19 @@ public final class SoloRaidDirector {
     NormalizedKey key = requireKey(dao, characterId, regionId, weekKey);
     if (maxPhases < 1 || maxPhases > 16) {
       throw new BusinessRejectionException("invalid_solo_raid_phases");
+    }
+    Path root = effectiveResourceRoot();
+    if (root != null) {
+      Map<String, RegionMetadata> catalog = regionCatalog(root);
+      if (!catalog.isEmpty()) {
+        RegionMetadata meta = catalog.get(key.regionId());
+        if (meta == null) {
+          throw new BusinessRejectionException("unknown_solo_raid_region");
+        }
+        if (maxPhases > meta.maxPhases()) {
+          throw new BusinessRejectionException("solo_raid_phases_mismatch");
+        }
+      }
     }
     return dao.runAtomic(true, conn -> {
       ensureSoloRaidSchema(conn);

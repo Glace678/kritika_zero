@@ -204,6 +204,28 @@ public final class RaidAsyncBroadcastRegression {
           RaidInstanceService.S2C_RAID_FAIL, bFail.get(0).body());
       check(Boolean.TRUE.equals(failFields.get("IsSuccess")), "RaidFail IsSuccess=true");
       check(drainFrames(chA, null).isEmpty(), "actor A excluded from RaidFail broadcast");
+
+      // New leader A retries FAILED raid via OP_START_RAID -> B receives ONLY SetRaidInfo (no StartRaid, no STARTED event)
+      List<RaidInstanceService.RaidEvent> retryEvents = new ArrayList<>();
+      RaidInstanceService.setEventListener(retryEvents::add);
+      try {
+        ov.clear();
+        RaidInstanceService.handlePacket(
+            dao, 1002, sA, new Packet(RaidInstanceService.OP_START_RAID, new byte[0]), ov);
+        check(Integer.valueOf(0).equals(ov.get("Result")), "new leader retry via OP_START_RAID succeeded");
+        List<Packet> bRetry = drainFrames(chB, null);
+        check(bRetry.size() == 1
+            && bRetry.get(0).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+            "FAILED retry broadcast contains only SetRaidInfo without StartRaid");
+        Map<String, Object> retryInfo = P12BinaryWireCodec.decodeS2c(
+            RaidInstanceService.S2C_SET_RAID_INFO, bRetry.get(0).body());
+        check(Long.valueOf(0L).equals(retryInfo.get("RaidState")),
+            "retry SetRaidInfo reports RECRUITING state (0)");
+        check(retryEvents.stream().noneMatch(e -> e.type() == RaidInstanceService.RaidEventType.STARTED),
+            "FAILED retry did not emit RaidEventType.STARTED");
+      } finally {
+        RaidInstanceService.setEventListener(null);
+      }
     } finally {
       RaidInstanceService.onDisconnect(dao, 1001);
       RaidInstanceService.onDisconnect(dao, 1002);

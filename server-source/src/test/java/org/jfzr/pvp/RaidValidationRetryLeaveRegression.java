@@ -36,12 +36,13 @@ public final class RaidValidationRetryLeaveRegression {
       testStrictStartRaidValidation(dao);
       testRaidFailResetLeaveDisconnectAndRetry(dao);
       testUnifiedLastMemberLeaveSemantics(dao);
+      testTerminalStateGuardsRetryCleanupAndDelayedStart(dao);
     } finally {
       Files.deleteIfExists(dbWithProfile);
       Files.deleteIfExists(dbMinimal);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: RaidValidationRetryLeaveRegression (all 5 suites passed)");
+    System.out.println("PASS: RaidValidationRetryLeaveRegression (all 6 suites passed)");
   }
 
   private static void seedProfileTables(P12WaveStateDao dao) throws Exception {
@@ -345,6 +346,102 @@ public final class RaidValidationRetryLeaveRegression {
         "RECRUITING last member leave sets DISBANDED");
     check(queryInt(dao, "SELECT is_recruit FROM raid_instance WHERE raid_serial=" + recRaid) == 0,
         "RECRUITING last member leave sets is_recruit=0");
+  }
+
+  private static void testTerminalStateGuardsRetryCleanupAndDelayedStart(P12WaveStateDao dao)
+      throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.now());
+    // 1) Terminal CLEARED raid must never be overwritten to DISBANDED by explicit LeaveRaid(raidSerial)
+    int clearedRaid = RaidInstanceService.createRaid(dao, 401, 401L, "Lead401", "TermClear", "TERM_C", 1);
+    check(RaidInstanceService.startRaid(dao, clearedRaid, 401, wk), "term clear raid started");
+    check(RaidInstanceService.recordMemberDamage(dao, clearedRaid, 401, 2000L), "term clear dmg");
+    RaidInstanceService.completeRaidClear(dao, clearedRaid, wk, 100L, 10L, "");
+    check("CLEARED".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + clearedRaid)),
+        "raid is CLEARED before leave");
+    Map<String, Object> leaveCleared = new LinkedHashMap<>();
+    RaidInstanceService.handlePacket(dao, 401, null,
+        new Packet(RaidInstanceService.OP_LEAVE_RAID, new PacketWriter().u32(clearedRaid).toByteArray()),
+        leaveCleared);
+    check(Integer.valueOf(1).equals(leaveCleared.get("Result")), "LeaveRaid on CLEARED rejected");
+    check("CLEARED".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + clearedRaid)),
+        "CLEARED terminal state preserved after LeaveRaid");
+
+    // 2) IN_PROGRESS state guards: EditRaid(isRecruit=true), waiting/ready/party rejected; delayed target changeLeader rejected
+    int guardRaid = RaidInstanceService.createRaid(dao, 401, 401L, "Lead401", "GuardRaid", "GUARD_R", 2);
+    check(RaidInstanceService.joinRaid(dao, guardRaid, 402, 402L, "Mate402", 2, wk), "402 joined guardRaid");
+    sendSimpleOp(dao, 402, RaidInstanceService.OP_CHANGE_READY);
+    sendSimpleOp(dao, 402, RaidInstanceService.OP_JOIN_WAITING);
+    // Delayed member blocks STRICT OP_START_RAID
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE raid_member SET is_delayed=1, logout_time_ms=12345 WHERE raid_serial="
+          + guardRaid + " AND character_id=402");
+    }
+    check(Integer.valueOf(1).equals(
+        sendSimpleOp(dao, 401, RaidInstanceService.OP_START_RAID).get("Result")),
+        "STRICT start raid rejected while member is_delayed=1");
+    // ChangeLeader rejected toward delayed member
+    Map<String, Object> delayLead = new LinkedHashMap<>();
+    RaidInstanceService.handlePacket(dao, 401, null,
+        new Packet(RaidInstanceService.OP_CHANGE_LEADER, new PacketWriter().u32(402).toByteArray()),
+        delayLead);
+    check(Integer.valueOf(1).equals(delayLead.get("Result")), "ChangeLeader to delayed member rejected");
+    // Clear delay and start raid
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE raid_member SET is_delayed=0, logout_time_ms=0 WHERE raid_serial="
+          + guardRaid + " AND character_id=402");
+    }
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 401, RaidInstanceService.OP_START_RAID).get("Result")),
+        "STRICT start raid succeeds after clearing delay");
+    // IN_PROGRESS: EditRaid(isRecruit=true) rejected, EditRaid(isRecruit=false) allowed
+    PacketWriter editTrue = new PacketWriter();
+    editTrue.bytes(RoleListBuilder.wstr("TryReopen"));
+    editTrue.u8(1);
+    Map<String, Object> editTrueOv = new LinkedHashMap<>();
+    RaidInstanceService.handlePacket(dao, 401, null,
+        new Packet(RaidInstanceService.OP_EDIT_RAID, editTrue.toByteArray()), editTrueOv);
+    check(Integer.valueOf(1).equals(editTrueOv.get("Result")), "IN_PROGRESS EditRaid(isRecruit=true) rejected");
+    check(queryInt(dao, "SELECT is_recruit FROM raid_instance WHERE raid_serial=" + guardRaid) == 0,
+        "is_recruit remains 0 in IN_PROGRESS");
+    check(Integer.valueOf(1).equals(
+        sendSimpleOp(dao, 402, RaidInstanceService.OP_CHANGE_READY).get("Result")),
+        "ChangeReady rejected in IN_PROGRESS");
+    check(Integer.valueOf(1).equals(
+        sendSimpleOp(dao, 402, RaidInstanceService.OP_JOIN_WAITING).get("Result")),
+        "JoinWaitingVillage rejected in IN_PROGRESS");
+    Map<String, Object> partyOv = new LinkedHashMap<>();
+    RaidInstanceService.handlePacket(dao, 401, null,
+        new Packet(RaidInstanceService.OP_SET_RAID_PARTY, new PacketWriter().u32(402).u32(1).toByteArray()),
+        partyOv);
+    check(Integer.valueOf(1).equals(partyOv.get("Result")), "SetRaidParty rejected in IN_PROGRESS");
+
+    // 3) FAILED retry cleans raid_stage_state, raid_kick_vote, is_delayed, logout_time_ms
+    check(RaidInstanceService.advancePhase(dao, guardRaid, 1, 50, "S1") == 2, "guardRaid advanced to phase 2");
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE raid_member SET is_delayed=1, logout_time_ms=98765 WHERE raid_serial="
+          + guardRaid + " AND character_id=402");
+      st.execute("INSERT OR REPLACE INTO raid_kick_vote("
+          + "raid_serial,initiator_id,target_id,yes_voters,no_voters,started_at,expires_at) "
+          + "VALUES(" + guardRaid + ",401,402,'401','',1000,999999)");
+    }
+    check(Boolean.TRUE.equals(sendSimpleOp(dao, 401, RaidInstanceService.OP_RAID_FAIL).get("IsSuccess")),
+        "guardRaid failed");
+    check(queryInt(dao, "SELECT COUNT(*) FROM raid_stage_state WHERE raid_serial=" + guardRaid) > 0,
+        "stale raid_stage_state exists before retry");
+    check(queryInt(dao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + guardRaid) == 1,
+        "stale raid_kick_vote exists before retry");
+    check(Integer.valueOf(0).equals(
+        sendSimpleOp(dao, 401, RaidInstanceService.OP_START_RAID).get("Result")),
+        "leader OP_START_RAID retried FAILED raid");
+    check("RECRUITING".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + guardRaid)),
+        "retried raid back to RECRUITING");
+    check(queryInt(dao, "SELECT COUNT(*) FROM raid_stage_state WHERE raid_serial=" + guardRaid) == 0,
+        "retry cleared raid_stage_state");
+    check(queryInt(dao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + guardRaid) == 0,
+        "retry cleared raid_kick_vote");
+    check(queryInt(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + guardRaid
+        + " AND (is_delayed<>0 OR logout_time_ms<>0)") == 0,
+        "retry cleared is_delayed and logout_time_ms");
   }
 
   private static Map<String, Object> sendCreateRaid(

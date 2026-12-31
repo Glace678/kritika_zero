@@ -415,14 +415,44 @@ public final class RaidManagementRegression {
 
       check(RaidInstanceService.completeCurrentStage(dao, raid, "RgRd02_St02", 25).currentPhase() == 3,
           "phase 3");
-      check(RaidInstanceService.completeCurrentStage(dao, raid, "RgRd02_St03", 25).currentPhase() == 4,
-          "phase 4");
+      // CAS expectedPhase mismatch replay returns -1 without incrementing progress_point
+      long progressBeforeCas = scalarLong(
+          dao, "SELECT progress_point FROM raid_instance WHERE raid_serial=" + raid);
+      check(RaidInstanceService.advancePhase(dao, raid, 1, 99, "RgRd02_St01") == -1,
+          "stale expectedPhase=1 replay rejected");
+      check(scalarLong(dao, "SELECT progress_point FROM raid_instance WHERE raid_serial=" + raid)
+          == progressBeforeCas, "stale CAS replay did not increment progress_point");
+      check(RaidInstanceService.advancePhase(dao, raid, 3, 25, "RgRd02_St03") == 4,
+          "CAS expectedPhase=3 advanced to phase 4");
+      long progressAtMax = scalarLong(
+          dao, "SELECT progress_point FROM raid_instance WHERE raid_serial=" + raid);
+      check(RaidInstanceService.advancePhase(dao, raid, 50) == -1,
+          "3-arg advancePhase at max_phases returns -1");
+      check(scalarLong(dao, "SELECT progress_point FROM raid_instance WHERE raid_serial=" + raid)
+          == progressAtMax, "max_phases replay did not increment progress_point");
+      // 5-arg SoloRaidDirector.startRun enforces XML catalog when defaultResourceRoot is active
+      boolean unknownRegionRejected = false;
+      try {
+        SoloRaidDirector.startRun(dao, 7601L, "RgRd99", 2, wk);
+      } catch (P12WaveStateDao.BusinessRejectionException ex) {
+        unknownRegionRejected = "unknown_solo_raid_region".equals(ex.getMessage());
+      }
+      check(unknownRegionRejected, "5-arg startRun rejects unknown region when XML catalog loaded");
+      boolean overflowPhaseRejected = false;
+      try {
+        SoloRaidDirector.startRun(dao, 7601L, "RgRd02", 5, wk);
+      } catch (P12WaveStateDao.BusinessRejectionException ex) {
+        overflowPhaseRejected = "solo_raid_phases_mismatch".equals(ex.getMessage());
+      }
+      check(overflowPhaseRejected, "5-arg startRun rejects maxPhases exceeding XML");
       var clear = RaidInstanceService.settleCombatClear(dao, raid, wk, 1000L, 100L, "RgRd02Core");
       check(clear.grants().size() == 2, "settleCombatClear distributed loot to both contributors");
       check(events.stream().anyMatch(e -> e.type() == RaidInstanceService.RaidEventType.STARTED)
           && events.stream().anyMatch(e -> e.type() == RaidInstanceService.RaidEventType.STAGE_ADVANCED)
           && events.stream().anyMatch(e -> e.type() == RaidInstanceService.RaidEventType.CLEARED),
           "RaidEventListener received lifecycle events");
+      // Auto-detect JFZR_RESOURCE_ROOT env var when defaultResourceRoot is null (verified via child JVM)
+      verifySoloRaidEnvAutoDetect(resRoot);
     } finally {
       RaidInstanceService.setEventListener(null);
       SoloRaidDirector.setDefaultResourceRoot(null);
@@ -483,6 +513,43 @@ public final class RaidManagementRegression {
         ResultSet rs = ps.executeQuery()) {
       check(rs.next(), "scalar missing for " + sql);
       return rs.getLong(1);
+    }
+  }
+
+  private static void verifySoloRaidEnvAutoDetect(Path resRoot) throws Exception {
+    SoloRaidDirector.setDefaultResourceRoot(null);
+    String prevProp = System.getProperty("JFZR_RESOURCE_ROOT");
+    try {
+      System.setProperty("JFZR_RESOURCE_ROOT", resRoot.toString());
+      SoloRaidDirector.RegionMetadata propMeta = SoloRaidDirector.resolveRegionMetadata("RgRd02");
+      check(propMeta.maxPhases() == 4 && propMeta.maxMembers() == 6,
+          "resolveRegionMetadata auto-detected XML via JFZR_RESOURCE_ROOT property");
+    } finally {
+      if (prevProp == null) {
+        System.clearProperty("JFZR_RESOURCE_ROOT");
+      } else {
+        System.setProperty("JFZR_RESOURCE_ROOT", prevProp);
+      }
+      SoloRaidDirector.setDefaultResourceRoot(null);
+    }
+    String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+    String cp = System.getProperty("java.class.path");
+    ProcessBuilder pb = new ProcessBuilder(
+        javaBin, "-cp", cp, EnvAutoDetectProbe.class.getName(), "RgRd02");
+    pb.environment().put("JFZR_RESOURCE_ROOT", resRoot.toString());
+    pb.redirectErrorStream(true);
+    Process proc = pb.start();
+    String out = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+    int exit = proc.waitFor();
+    check(exit == 0 && "4:6".equals(out),
+        "child JVM JFZR_RESOURCE_ROOT env auto-detect returned 4:6 (exit=" + exit + ", out=" + out + ")");
+  }
+
+  public static final class EnvAutoDetectProbe {
+    public static void main(String[] args) {
+      SoloRaidDirector.setDefaultResourceRoot(null);
+      SoloRaidDirector.RegionMetadata meta = SoloRaidDirector.resolveRegionMetadata(args[0]);
+      System.out.println(meta.maxPhases() + ":" + meta.maxMembers());
     }
   }
 
