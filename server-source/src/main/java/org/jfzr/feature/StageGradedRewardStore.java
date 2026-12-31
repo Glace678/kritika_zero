@@ -21,6 +21,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.social.community.SocialBody;
 
 public final class StageGradedRewardStore {
   public static final String DEFAULT_GRADED_STAGE = "ARENA_GRADED";
@@ -66,7 +67,14 @@ public final class StageGradedRewardStore {
         + "item_count INTEGER NOT NULL DEFAULT 0, "
         + "exp_granted INTEGER NOT NULL DEFAULT 0, "
         + "updated_at INTEGER NOT NULL, "
-        + "PRIMARY KEY (stage_id, reward_tier))"
+        + "PRIMARY KEY (stage_id, reward_tier))",
+    "CREATE TABLE IF NOT EXISTS p12_progression_state ("
+        + "character_id INTEGER NOT NULL, "
+        + "state_key TEXT NOT NULL, "
+        + "state_value TEXT NOT NULL DEFAULT '', "
+        + "level_value INTEGER NOT NULL DEFAULT 0, "
+        + "updated_at INTEGER NOT NULL, "
+        + "PRIMARY KEY (character_id, state_key))"
   };
 
   private StageGradedRewardStore() {}
@@ -238,11 +246,22 @@ public final class StageGradedRewardStore {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
-    if (dao == null || characterId <= 0) {
+    if (dao == null
+        || characterId <= 0
+        || clientSession == null
+        || clientSession.characterId() != characterId
+        || packet == null) {
       rejectGradedReward(overrides);
       return;
     }
-    byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
+    Packet business;
+    try {
+      business = SocialBody.businessPacket(clientSession, packet);
+    } catch (BusinessRejectionException rejected) {
+      rejectGradedReward(overrides);
+      return;
+    }
+    byte[] body = business.body() == null ? new byte[0] : business.body();
     String parsedStage = P12WireDecoders.tryReadWideStringAt(body, 0).trim();
     int requestedTier = parseGradedTier(body, parsedStage);
     String stageId = resolveGradedStageId(parsedStage, clientSession);
@@ -265,17 +284,14 @@ public final class StageGradedRewardStore {
       rejectGradedReward(overrides);
       return;
     }
-    applyGrantedOverrides(dao, characterId, stageId, clientSession, outcome, overrides);
+    applyGrantedOverrides(characterId, clientSession, outcome, overrides);
   }
 
   private static void applyGrantedOverrides(
-      P12WaveStateDao dao,
       int characterId,
-      String stageId,
       Session clientSession,
       GradedClaimOutcome outcome,
       Map<String, Object> overrides) {
-    dao.upsertProgressionState(characterId, "graded_reward_last_tier", stageId, outcome.tier());
     String playerId = P12CombatStageService.safeAccount(clientSession);
     overrides.put("MvpPlayerId", playerId);
     overrides.put("MvpPlayerClass", outcome.mvpClass());
@@ -322,14 +338,33 @@ public final class StageGradedRewardStore {
             conn, characterId, reward.itemId(), reward.itemCount());
     CharacterProgressionDao.Change expChange =
         StageGradedRewardExp.applyInTx(conn, characterId, stageId, targetTier, reward.expGranted());
-    long actualExp =
-        expChange != null && expChange.applied() ? expChange.amount() : reward.expGranted();
+    long actualExp = (expChange != null && expChange.applied()) ? expChange.amount() : 0L;
     String actualItemId = changes.isEmpty() ? "" : reward.itemId();
     int actualItemCount = changes.isEmpty() ? 0 : reward.itemCount();
     insertRewardLedger(
         conn, characterId, stageId, targetTier, actualExp, actualItemId, actualItemCount, now);
+    upsertGradedLastTier(conn, characterId, stageId, targetTier, now);
     return new GradedClaimOutcome(
         true, targetTier, mvpClass, actualExp, actualItemId, actualItemCount, changes, expChange);
+  }
+
+  private static void upsertGradedLastTier(
+      Connection conn, int characterId, String stageId, int tier, long now) throws SQLException {
+    String sql =
+        "INSERT INTO p12_progression_state "
+            + "(character_id, state_key, state_value, level_value, updated_at) "
+            + "VALUES (?, 'graded_reward_last_tier', ?, ?, ?) "
+            + "ON CONFLICT(character_id, state_key) DO UPDATE SET "
+            + "state_value = excluded.state_value, "
+            + "level_value = MAX(level_value, excluded.level_value), "
+            + "updated_at = excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, stageId);
+      ps.setInt(3, tier);
+      ps.setLong(4, now);
+      ps.executeUpdate();
+    }
   }
 
   private static int[] loadGradedProgress(Connection conn, int characterId, String stageId)
@@ -396,8 +431,9 @@ public final class StageGradedRewardStore {
   }
 
   private static ContainerPayload encodeSingleMap(String key, long value) {
+    long clamped = Math.max(0L, Math.min(0xFFFFFFFFL, value));
     byte[] keyBytes = RoleListBuilder.wstr(key);
-    byte[] valBytes = new PacketWriter().u32(value).toByteArray();
+    byte[] valBytes = new PacketWriter().u32(clamped).toByteArray();
     return ContainerPayload.mapOf(List.of(Map.entry(keyBytes, valBytes)));
   }
 
@@ -429,12 +465,12 @@ public final class StageGradedRewardStore {
     if (upper.contains("MONSTERWAVE")
         || upper.contains("MONSTER_WAVE")
         || upper.startsWith("WAVE")
-        || upper.contains("_WAVE")) {
+        || upper.contains("_WAVE")
+        || upper.contains("CHAOS")
+        || upper.contains("TOWER")) {
       return null;
     }
     if (upper.contains("ARENA")
-        || upper.contains("CHAOS")
-        || upper.contains("TOWER")
         || upper.contains("GRADED")
         || upper.contains("INFINITE")) {
       return DEFAULT_GRADED_STAGE;
