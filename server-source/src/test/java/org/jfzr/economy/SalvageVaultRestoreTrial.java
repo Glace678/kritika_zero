@@ -56,6 +56,12 @@ public final class SalvageVaultRestoreTrial {
       runEnchantAndJewelRegression(resource);
       return;
     }
+    if ((args.length == 1 || args.length == 2) && args[0].equals("--expired-material-regression")) {
+      Path resource = (args.length == 2 ? Path.of(args[1]) : Path.of("resource-minimal"))
+          .toAbsolutePath().normalize();
+      expiredMaterialRegression(resource);
+      return;
+    }
     if (args.length == 5 && args[0].equals("--identify-write-fault")) {
       Path resource = Path.of(args[3]).toRealPath();
       Path file = copyPinnedSeed(Path.of(args[1]), Path.of(args[2]), resource,
@@ -611,72 +617,271 @@ public final class SalvageVaultRestoreTrial {
         INSERT INTO inventory_tab_map(code,tab_value,scope)
         VALUES('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE'),('MATERIAL_TAB',3,'ROLE')
         """);
-    statement.execute("""
-        CREATE TABLE IF NOT EXISTS character_inventory_expansion(
-          character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER
-        )
-        """);
-    statement.execute("""
-        CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo(
-          ExpandLevel INT, SlotSize INT, CashInventoryNumber INT, src_file TEXT
-        )
-        """);
+    statement.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion(character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER)");
+    statement.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo(ExpandLevel INT, SlotSize INT, CashInventoryNumber INT, src_file TEXT)");
     statement.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,24,0,'GeneralInfo_CN.xml')");
+    statement.execute("CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ItemLevel INTEGER, Grade TEXT, InventoryTab TEXT, EquipInfo_EquipPart TEXT, Disassemblable TEXT, MaxStackCount INTEGER, MaxPossessionLimit INTEGER, EquipInfo_MaxDurability REAL, src_file TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT)");
+    statement.execute("INSERT INTO ItemInfo VALUES (1,'EQ_BlueSpring_75_01_Sword_00',75,'RARE','EQUIPMENT_TAB','MAIN_WEAPON','true',1,0,100.0,'Item/Weapon.xml','AttackPower','120'), (2,'material_Lapisium_Shard',1,'LOW','MATERIAL_TAB','','false',999,0,100.0,'Item/Material.xml',NULL,NULL), (3,'Event_Bind_EnhanceStone',1,'LOW','CONSUME_TAB','','false',999,0,100.0,'Item/Consume.xml',NULL,NULL)");
+    statement.execute("CREATE TABLE IF NOT EXISTS ItemDisassemblyInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT)");
+    statement.execute("CREATE TABLE IF NOT EXISTS DisassemblyOutput(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, ItemId TEXT, QuantityRange TEXT)");
+    var quote = new SalvageFormulas(resource).quote(GEAR, 75, "RARE", "EQUIPMENT_TAB", "MAIN_WEAPON", new SplittableRandom(0));
+    try (var ps = connection.prepareStatement("INSERT INTO ItemDisassemblyInfo VALUES(1,?,?)")) { ps.setString(1, quote.outputKey()); ps.setString(2, "ItemDisassemblyInfo.xml"); ps.executeUpdate(); }
+    statement.execute("INSERT INTO DisassemblyOutput VALUES(1,'ItemDisassemblyInfo','1','0','" + SHARD + "','(2,2)')");
+    statement.execute("CREATE TABLE IF NOT EXISTS solo_enhance_blessing(instance_id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, misses INTEGER NOT NULL DEFAULT 0)");
+    if (withEnchants) { EnchantService.ensureSchema(connection); }
+    if (withJewels) { statement.execute("CREATE TABLE IF NOT EXISTS p12_item_jewel_sockets(character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, socket_count INTEGER NOT NULL DEFAULT 0 CHECK(socket_count BETWEEN 0 AND 2), primary_socket_shape_id TEXT NOT NULL DEFAULT '', secondary_socket_shape_id TEXT NOT NULL DEFAULT '', primary_jewel_id TEXT NOT NULL DEFAULT '', secondary_jewel_id TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, item_row_id))"); }
+    seedItem(statement, GEAR, 0, 5, 1, 13);
+  }
+
+  private static void expiredMaterialRegression(Path resource) throws Exception {
+    SoloBalance solo = SoloBalance.from(new Properties());
+    require(solo.enabled() && Boolean.getBoolean("jfzr.p14.salvageRecoveryVault"), "explicit opt-in");
+    Path tempDir = Files.createTempDirectory("jfzr-salvage-expire-regression-");
+    verifyExpiredStackSkippedOnRestore(tempDir.resolve("expired-preceding.db"), resource, solo);
+    verifyExpiredOnlyRejectedAndRolledBack(tempDir.resolve("expired-only.db"), resource, solo);
+    verifyUnexpiredTimeLimitedMaterialRestored(tempDir.resolve("unexpired-timed.db"), resource, solo);
+    verifyLegacySchemaWithoutExpireTimeRestored(tempDir.resolve("legacy-no-expire.db"), resource, solo);
+    System.out.println(
+        "PASS SalvageVaultRestoreTrial expiredSkipped=true expiredOnlyRejected=true "
+            + "unexpiredTimedRestored=true legacyNoExpireRestored=true");
+  }
+
+  private static void verifyExpiredStackSkippedOnRestore(
+      Path dbFile, Path resource, SoloBalance solo) throws Exception {
+    try (var database = openOfflineDb(dbFile, resource, solo, true);
+        var connection = database.open();
+        var statement = connection.createStatement()) {
+      seedTimedStone(statement, 0, 5, 200050, "2000-01-01 00:00:00");
+      var before = new Snapshot(item(connection), attributes(statement));
+      long goldBefore = gold(statement);
+      disassembleOffline(database, resource);
+      var vault = new SalvageRecoveryVault(database);
+      long ticket = vault.offers(OWNER).getFirst().ticket();
+      var recovered = vault.restore(OWNER, ticket);
+      require(recovered.item().id() == 1, "restored gear id mismatch");
+      verifyOfflineRestored(connection, statement, before, goldBefore);
+      long expiredCount = number(statement,
+          "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0"
+              + " AND item_id='" + STONE + "' AND expire_time='2000-01-01 00:00:00'");
+      require(expiredCount == 5, "expired material stack must remain untouched");
+    }
+  }
+
+  private static void verifyExpiredOnlyRejectedAndRolledBack(
+      Path dbFile, Path resource, SoloBalance solo) throws Exception {
+    try (var database = openOfflineDb(dbFile, resource, solo, true);
+        var connection = database.open();
+        var statement = connection.createStatement()) {
+      seedTimedStone(statement, 0, 5, 200051, "2000-01-01 00:00:00");
+      disassembleOffline(database, resource);
+      try (var tx = new WriteTxn(connection)) {
+        RewardInventory.remove(connection, OWNER, STONE, 1);
+        tx.commit();
+      }
+      require(quantity(connection, STONE) == 0 && quantity(connection, SHARD) == 2, "only expired stone remains");
+      var vault = new SalvageRecoveryVault(database);
+      long ticket = vault.offers(OWNER).getFirst().ticket();
+      long goldAfterDisassemble = gold(statement);
+      long ledgerBefore = number(statement, LEDGER_QUERY);
+      requireRefusal(vault, ticket, "Missing granted materials to return");
+      require(quantity(connection, SHARD) == 2, "shard debit must roll back");
+      require(number(statement,
+          "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0"
+              + " AND item_id='" + STONE + "'") == 5, "expired stone must not be deducted");
+      require(gold(statement) == goldAfterDisassemble && number(statement, LEDGER_QUERY) == ledgerBefore,
+          "wallet and ledger must roll back");
+      require(number(statement, "SELECT count(*) FROM character_inventory WHERE id=1") == 0,
+          "gear must not be restored on shortage");
+      var offers = vault.offers(OWNER);
+      require(offers.size() == 1 && offers.getFirst().ticket() == ticket, "ticket must remain active");
+    }
+  }
+
+  private static void verifyUnexpiredTimeLimitedMaterialRestored(
+      Path dbFile, Path resource, SoloBalance solo) throws Exception {
+    try (var database = openOfflineDb(dbFile, resource, solo, true);
+        var connection = database.open();
+        var statement = connection.createStatement()) {
+      seedTimedStone(statement, 0, 1, 200052, "2099-12-31 23:59:59");
+      var before = new Snapshot(item(connection), attributes(statement));
+      long goldBefore = gold(statement);
+      disassembleOffline(database, resource);
+      int removedPermanent = statement.executeUpdate(
+          "DELETE FROM character_inventory WHERE character_id=1 AND item_id='" + STONE
+              + "' AND coalesce(expire_time,'')=''");
+      require(removedPermanent == 1 && quantity(connection, STONE) == 1, "only unexpired timed stone remains");
+      var vault = new SalvageRecoveryVault(database);
+      long ticket = vault.offers(OWNER).getFirst().ticket();
+      var recovered = vault.restore(OWNER, ticket);
+      require(recovered.item().id() == 1, "unexpired timed material restore failed");
+      verifyOfflineRestored(connection, statement, before, goldBefore);
+      require(number(statement,
+          "SELECT count(*) FROM character_inventory WHERE item_id='" + STONE + "'") == 0,
+          "unexpired timed stone should be consumed");
+    }
+  }
+
+  private static void verifyLegacySchemaWithoutExpireTimeRestored(
+      Path dbFile, Path resource, SoloBalance solo) throws Exception {
+    try (var database = openOfflineDb(dbFile, resource, solo, false);
+        var connection = database.open();
+        var statement = connection.createStatement()) {
+      require(!TradeModels.columnExists(connection, "character_inventory", "expire_time"),
+          "legacy schema must omit expire_time");
+      List<String> attributesBefore = attributes(statement);
+      long goldBefore = gold(statement);
+      disassembleOffline(database, resource);
+      var vault = new SalvageRecoveryVault(database);
+      long ticket = vault.offers(OWNER).getFirst().ticket();
+      var recovered = vault.restore(OWNER, ticket);
+      require(recovered.item().id() == 1, "legacy restore gear id mismatch");
+      require(number(statement,
+          "SELECT count(*) FROM character_inventory WHERE id=1 AND item_id='" + GEAR
+              + "' AND slot_index=5 AND tab=0 AND enhance_level=13") == 1,
+          "legacy restored gear row mismatch");
+      verifyOfflineRestoredState(connection, statement, attributesBefore, goldBefore);
+    }
+  }
+
+  private static Database openOfflineDb(
+      Path dbFile, Path resource, SoloBalance solo, boolean withExpireTime) throws Exception {
+    var database = new Database(dbFile.toString(), solo);
+    if (withExpireTime) {
+      database.applySchema();
+      EquipmentMigration.apply(database, resource.toString());
+    }
+    bind(database, resource);
+    try (var connection = database.open(); var statement = connection.createStatement()) {
+      createOfflineTables(statement, withExpireTime);
+      seedOfflineFixture(connection, statement, resource);
+    }
+    return database;
+  }
+
+  private static void createOfflineTables(Statement statement, boolean withExpireTime) throws Exception {
+    String expireDef = withExpireTime ? "expire_time TEXT," : "";
+    statement.execute("CREATE TABLE IF NOT EXISTS account(id INTEGER PRIMARY KEY,login TEXT,password_hash TEXT)");
+    statement.execute("""
+        CREATE TABLE IF NOT EXISTS game_character(
+          id INTEGER PRIMARY KEY,account_id INTEGER,slot_index INTEGER,
+          name TEXT,class_id INTEGER,level INTEGER,gold INTEGER)
+        """);
+    statement.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
+        + "slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,"
+        + "item_serial INTEGER NOT NULL,item_serial_hi INTEGER DEFAULT 0,"
+        + "item_id TEXT NOT NULL,item_row_id INTEGER DEFAULT 0,"
+        + "grade TEXT DEFAULT 'LOW',durability REAL DEFAULT 100,"
+        + "stack_count INTEGER DEFAULT 1,equipped INTEGER DEFAULT 0,"
+        + "enhance_level INTEGER NOT NULL DEFAULT 0,"
+        + "created_at TEXT DEFAULT CURRENT_TIMESTAMP,option_choice TEXT,"
+        + expireDef + "tab INTEGER NOT NULL DEFAULT 0)");
+    statement.execute("CREATE TABLE IF NOT EXISTS character_equipment("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER,slot TEXT,equip_id INTEGER,instance_id INTEGER)");
+    statement.execute("CREATE TABLE IF NOT EXISTS p3_worn(instance INTEGER PRIMARY KEY REFERENCES character_inventory(id))");
+    statement.execute("""
+        CREATE TABLE IF NOT EXISTS equipment_instance_status(
+          instance_id INTEGER NOT NULL,kind TEXT NOT NULL,status_key TEXT NOT NULL,
+          value REAL NOT NULL,source TEXT NOT NULL,PRIMARY KEY(instance_id,kind,status_key))
+        """);
+    statement.execute("""
+        CREATE TABLE IF NOT EXISTS solo_enhance_blessing(
+          instance_id INTEGER PRIMARY KEY REFERENCES character_inventory(id) ON DELETE CASCADE,
+          character_id INTEGER NOT NULL,misses INTEGER NOT NULL DEFAULT 0)
+        """);
+    statement.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT,tab_value INTEGER,scope TEXT)");
+    statement.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion(character_id INTEGER PRIMARY KEY,paid_expand_level INTEGER)");
+    statement.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo(ExpandLevel INT,SlotSize INT,CashInventoryNumber INT,src_file TEXT)");
     statement.execute("""
         CREATE TABLE IF NOT EXISTS ItemInfo(
-          row_id INTEGER PRIMARY KEY, Id TEXT, ItemLevel INTEGER, Grade TEXT,
-          InventoryTab TEXT, EquipInfo_EquipPart TEXT, Disassemblable TEXT,
-          MaxStackCount INTEGER, MaxPossessionLimit INTEGER, EquipInfo_MaxDurability REAL,
-          src_file TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT
-        )
+          row_id INTEGER PRIMARY KEY,Id TEXT,ItemLevel INTEGER,Grade TEXT,InventoryTab TEXT,
+          EquipInfo_EquipPart TEXT,Disassemblable TEXT,MaxStackCount INTEGER,
+          MaxPossessionLimit INTEGER,EquipInfo_MaxDurability REAL,src_file TEXT,
+          EquipInfo_Status_key TEXT,EquipInfo_Status_value TEXT)
         """);
+    statement.execute("CREATE TABLE IF NOT EXISTS ItemDisassemblyInfo(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT)");
+    statement.execute("""
+        CREATE TABLE IF NOT EXISTS DisassemblyOutput(
+          row_id INTEGER PRIMARY KEY,_parent_table TEXT,_parent_row_id TEXT,
+          _ordinal TEXT,ItemId TEXT,QuantityRange TEXT)
+        """);
+  }
+
+  private static void seedOfflineFixture(Connection connection, Statement statement, Path resource)
+      throws Exception {
+    statement.executeUpdate("INSERT INTO account(id,login,password_hash) VALUES(1,'offline-regression','')");
+    statement.executeUpdate("""
+        INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold)
+        VALUES(1,1,0,'OfflineHero',0,75,500000)
+        """);
+    statement.execute("""
+        INSERT INTO inventory_tab_map(code,tab_value,scope)
+        VALUES('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE'),('MATERIAL_TAB',3,'ROLE')
+        """);
+    statement.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,24,0,'GeneralInfo_CN.xml')");
     statement.execute("""
         INSERT INTO ItemInfo VALUES
           (1,'EQ_BlueSpring_75_01_Sword_00',75,'RARE','EQUIPMENT_TAB','MAIN_WEAPON','true',1,0,100.0,'Item/Weapon.xml','AttackPower','120'),
           (2,'material_Lapisium_Shard',1,'LOW','MATERIAL_TAB','','false',999,0,100.0,'Item/Material.xml',NULL,NULL),
           (3,'Event_Bind_EnhanceStone',1,'LOW','CONSUME_TAB','','false',999,0,100.0,'Item/Consume.xml',NULL,NULL)
         """);
-    statement.execute("""
-        CREATE TABLE IF NOT EXISTS ItemDisassemblyInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT)
-        """);
-    statement.execute("""
-        CREATE TABLE IF NOT EXISTS DisassemblyOutput(
-          row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,
-          _ordinal TEXT, ItemId TEXT, QuantityRange TEXT
-        )
-        """);
     var quote = new SalvageFormulas(resource)
         .quote(GEAR, 75, "RARE", "EQUIPMENT_TAB", "MAIN_WEAPON", new SplittableRandom(0));
-    try (var ps = connection.prepareStatement("INSERT INTO ItemDisassemblyInfo VALUES(1,?,?)")) {
-      ps.setString(1, quote.outputKey());
-      ps.setString(2, "ItemDisassemblyInfo.xml");
-      ps.executeUpdate();
+    try (var insert = connection.prepareStatement("INSERT INTO ItemDisassemblyInfo VALUES(1,?,?)")) {
+      insert.setString(1, quote.outputKey());
+      insert.setString(2, "ItemDisassemblyInfo.xml");
+      insert.executeUpdate();
     }
     statement.execute("INSERT INTO DisassemblyOutput VALUES(1,'ItemDisassemblyInfo','1','0','" + SHARD + "','(2,2)')");
-    statement.execute("""
-        CREATE TABLE IF NOT EXISTS solo_enhance_blessing(
-          instance_id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, misses INTEGER NOT NULL DEFAULT 0
-        )
-        """);
-    if (withEnchants) {
-      EnchantService.ensureSchema(connection);
-    }
-    if (withJewels) {
-      statement.execute("""
-          CREATE TABLE IF NOT EXISTS p12_item_jewel_sockets (
-            character_id INTEGER NOT NULL,
-            item_row_id INTEGER NOT NULL,
-            socket_count INTEGER NOT NULL DEFAULT 0 CHECK(socket_count BETWEEN 0 AND 2),
-            primary_socket_shape_id TEXT NOT NULL DEFAULT '',
-            secondary_socket_shape_id TEXT NOT NULL DEFAULT '',
-            primary_jewel_id TEXT NOT NULL DEFAULT '',
-            secondary_jewel_id TEXT NOT NULL DEFAULT '',
-            updated_at INTEGER NOT NULL,
-            PRIMARY KEY (character_id, item_row_id)
-          )
-          """);
-    }
     seedItem(statement, GEAR, 0, 5, 1, 13);
+    statement.executeUpdate("""
+        INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source)
+        VALUES(1,'STATUS','AttackPower',120.0,'p3:SDB-identify')
+        """);
+    if (TradeModels.tableExists(connection, "item_serial_seq")) {
+      statement.executeUpdate("UPDATE item_serial_seq SET next_serial=200100 WHERE id=1");
+    }
+  }
+
+  private static void seedTimedStone(
+      Statement statement, int slot, int count, long serial, String expireTime) throws Exception {
+    String sql = """
+        INSERT INTO character_inventory(character_id,item_row_id,item_id,tab,slot_key,slot_index,
+          item_serial,item_serial_hi,stack_count,grade,durability,enhance_level,expire_time)
+        SELECT 1,row_id,Id,1,%d,%d,%d,0,%d,COALESCE(Grade,'LOW'),100.0,0,'%s'
+        FROM ItemInfo WHERE Id='%s'
+        """.formatted(slot, slot, serial, count, expireTime, STONE);
+    require(statement.executeUpdate(sql) == 1, "failed to seed timed stone");
+  }
+
+  private static void disassembleOffline(Database database, Path resource) throws Exception {
+    var service = new DisassembleService(database, new SalvageFormulas(resource), new SplittableRandom(0));
+    var result = service.execute(OWNER, List.of(new DisassembleService.Slot(0, 5)));
+    require(result.fee() > 0, "expected positive disassembly fee");
+  }
+
+  private static void verifyOfflineRestored(
+      Connection connection, Statement statement, Snapshot before, long goldBefore) throws Exception {
+    require(Arrays.equals(before.wire(), item(connection)), "all original native bytes restored");
+    verifyOfflineRestoredState(connection, statement, before.attributes(), goldBefore);
+  }
+
+  private static void verifyOfflineRestoredState(
+      Connection connection, Statement statement, List<String> attributesBefore, long goldBefore)
+      throws Exception {
+    require(number(statement, STOCK_QUERY) == STOCK_UID, "original physical UID restored");
+    require(attributesBefore.equals(attributes(statement)), "all raw authority rows restored");
+    require(gold(statement) == goldBefore, "exact gold refund");
+    require(quantity(connection, SHARD) == 0 && quantity(connection, STONE) == 0, "valid materials returned");
+    require(number(statement, "SELECT count(*) FROM p14_salvage_recovery") == 0, "offer consumed");
+    require(number(statement, LEDGER_QUERY) == 2, "committed disassembly and restore ledger tx");
+    require(number(statement,
+        "SELECT COALESCE(SUM(delta_amount),0) FROM economy_double_entry_journal") == 0,
+        "double-entry journal must sum to zero");
+    require(number(statement,
+        "SELECT count(*) FROM economy_system_account WHERE account='system:salvage' AND balance<>0") == 0,
+        "salvage system account must balance to zero");
+
   }
 
   private static List<String> readEnchants(Statement statement, long inventoryId) throws Exception {

@@ -21,6 +21,8 @@ public final class SalvageRecoveryVault {
   private static final String ENABLED = "jfzr.p14.salvageRecoveryVault";
   private static final int ORIGINAL_SALVAGE_REASON = 0x6F6B;
   private static final String LEDGER_ACCOUNT = "salvage";
+  private static final String NOT_EXPIRED =
+      "(coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))";
   private final Database db;
 
   public record Offer(long ticket, String item, int plus, int originalFee) {}
