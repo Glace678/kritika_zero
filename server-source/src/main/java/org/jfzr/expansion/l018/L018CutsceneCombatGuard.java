@@ -1,5 +1,5 @@
 // 【模块职责】在过场无敌锁期间阻断技能释放、弹道命中与伤害上报包，并生成 CombatConsistencyValidator 兼容风控信号。
-// 【上游入口与下游输出】CombatActionRouter 战斗入口调用本守卫；读取 L018CutsceneLockManager_PR869 权威状态并输出 org.jfzr.fairplay.Signal 告警。
+// 【上游入口与下游输出】CombatActionRouter 战斗入口调用本守卫；读取 L018CutsceneLockManager 权威状态并输出 org.jfzr.fairplay.Signal 告警。
 // 【线程模型与不变量】无锁原子计数搭配并发告警表，线程安全；非战斗协议不拦截，超时自动释放后立即恢复放行。
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改后运行 L018CutsceneLockTest 与 server-source/build.py，保持操作码常量与 OpcodeCatalog 一致。
 
@@ -27,20 +27,24 @@ public final class L018CutsceneCombatGuard {
   public static final int CUTSCENE_COMBAT_ALERT_WEIGHT = 85;
 
   private static final L018CutsceneCombatGuard SHARED =
-      new L018CutsceneCombatGuard(L018CutsceneLockManager_PR869.shared());
+      new L018CutsceneCombatGuard(L018CutsceneLockManager.shared());
 
-  private final L018CutsceneLockManager_PR869 lockManager;
+  private final L018CutsceneLockManager lockManager;
   private final BiConsumer<Long, Signal> alertSink;
   private final ConcurrentHashMap<Long, AtomicLong> blockedByCharacter = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<Long, Signal> lastAlertByCharacter = new ConcurrentHashMap<>();
   private final AtomicLong totalBlocked = new AtomicLong();
 
-  public L018CutsceneCombatGuard(L018CutsceneLockManager_PR869 lockManager) {
+  public L018CutsceneCombatGuard() {
+    this(L018CutsceneLockManager.shared(), null);
+  }
+
+  public L018CutsceneCombatGuard(L018CutsceneLockManager lockManager) {
     this(lockManager, null);
   }
 
   public L018CutsceneCombatGuard(
-      L018CutsceneLockManager_PR869 lockManager, BiConsumer<Long, Signal> alertSink) {
+      L018CutsceneLockManager lockManager, BiConsumer<Long, Signal> alertSink) {
     this.lockManager = Objects.requireNonNull(lockManager, "lockManager");
     this.alertSink = alertSink;
   }
@@ -77,14 +81,14 @@ public final class L018CutsceneCombatGuard {
   }
 
   public Signal verifyInvincibilityWindow(long characterId, long nowMs) {
-    Optional<L018CutsceneLockManager_PR869.CutsceneLock> active =
+    Optional<L018CutsceneLockManager.CutsceneLock> active =
         lockManager.activeLock(characterId, nowMs);
     if (active.isEmpty()) {
       return Signal.OK;
     }
     long deadline = active.get().hardDeadlineMs();
     return CombatConsistencyValidator.health(
-        100L, 100L, 0L, 0L, deadline, nowMs, L018CutsceneLockManager_PR869.MAX_HARD_TIMEOUT_MS);
+        100L, 100L, 0L, 0L, deadline, nowMs, L018CutsceneLockManager.MAX_HARD_TIMEOUT_MS);
   }
 
   public long blockedCount(long characterId) {

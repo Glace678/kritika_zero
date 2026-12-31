@@ -1,5 +1,5 @@
 /* 【模块职责】在 0x90A7(TeleportToVillage) 提交前执行任务授权村庄白名单、过场锁定态互斥与重放限流三道权威校验。
- * 【上游入口与下游输出】由 0x90A7 路由前调用，只读查询 QuestRulesDao.Rule 与 L018CutsceneLockManager_PR883，输出放行判定或拒绝异常。
+ * 【上游入口与下游输出】由 0x90A7 路由前调用，只读查询 QuestRulesDao.Rule 与 L018CutsceneLockManager，输出放行判定或拒绝异常。
  * 【线程模型与不变量】按 (characterId, questId) 使用 ConcurrentHashMap.compute 原子扣减额度；未配置传送目标或校验失败严格 fail-closed 且不消耗额度。
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改后运行 python3 server-source/build.py 并执行 org.jfzr.expansion.L018VillageTeleportGuardTest。
  */
@@ -90,16 +90,16 @@ public final class L018VillageTeleportGuard {
 
   private record UsageState(int usedCount, long lastTeleportAtMs) {}
 
-  private final L018CutsceneLockManager_PR883 cutsceneLockManager;
+  private final L018CutsceneLockManager cutsceneLockManager;
   private final Policy defaultPolicy;
   private final ConcurrentHashMap<TeleportKey, UsageState> usageByQuest =
       new ConcurrentHashMap<>();
 
   public L018VillageTeleportGuard() {
-    this(L018CutsceneLockManager_PR883.shared(), Policy.DEFAULT);
+    this(L018CutsceneLockManager.shared(), Policy.DEFAULT);
   }
 
-  public L018VillageTeleportGuard(L018CutsceneLockManager_PR883 cutsceneLockManager, Policy policy) {
+  public L018VillageTeleportGuard(L018CutsceneLockManager cutsceneLockManager, Policy policy) {
     this.cutsceneLockManager = Objects.requireNonNull(cutsceneLockManager, "cutsceneLockManager");
     this.defaultPolicy = Objects.requireNonNull(policy, "policy");
   }
@@ -174,7 +174,7 @@ public final class L018VillageTeleportGuard {
           0,
           effectivePolicy.maxUsesPerQuest());
     }
-    if (cutsceneLockManager.isCharacterLocked(characterId, nowMs)) {
+    if (cutsceneLockManager.isLocked(characterId, nowMs)) {
       return Decision.reject(
           RejectReason.CUTSCENE_LOCKED,
           "village teleport blocked during cutscene lock",

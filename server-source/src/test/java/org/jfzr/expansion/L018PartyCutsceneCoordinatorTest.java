@@ -172,24 +172,29 @@ public final class L018PartyCutsceneCoordinatorTest {
   }
 
   private static void testPollAllTimeoutsSweepsExpiredRunsOnly() {
-    L018PartyCutsceneCoordinator coordinator = new L018PartyCutsceneCoordinator();
-    coordinator.beginPartyCutscene("run-short", 51, List.of(501, 502), "s51", 1_000L, 10_000L);
-    coordinator.beginPartyCutscene("run-long", 52, List.of(503, 504), "s52", 1_000L, 50_000L);
+    L018CutsceneLockManager.shared().clear();
+    try {
+      L018PartyCutsceneCoordinator coordinator = new L018PartyCutsceneCoordinator();
+      coordinator.beginPartyCutscene("run-short", 51, List.of(501, 502), "s51", 1_000L, 10_000L);
+      coordinator.beginPartyCutscene("run-long", 52, List.of(503, 504), "s52", 1_000L, 50_000L);
 
-    List<CoordinatorResult> swept = coordinator.pollAllTimeouts(15_000L);
-    check(swept.size() == 1, "only expired run should be swept");
-    check(
-        swept.get(0).decision() == CutsceneDecision.RELEASED_HARD_TIMEOUT
-            && "run-short".equals(swept.get(0).snapshot().dungeonRunId()),
-        "run-short must be force-released by pollAllTimeouts");
-    check(coordinator.activeSession("run-short").isEmpty(), "run-short must be removed");
-    check(coordinator.activeSession("run-long").isPresent(), "run-long must remain active");
-    check(
-        !coordinator.lockManager().isLocked(501) && !coordinator.lockManager().isLocked(502),
-        "run-short locks must be released");
-    check(
-        coordinator.lockManager().isLocked(503) && coordinator.lockManager().isLocked(504),
-        "run-long locks must remain held");
+      List<CoordinatorResult> swept = coordinator.pollAllTimeouts(15_000L);
+      check(swept.size() == 1, "only expired run should be swept");
+      check(
+          swept.get(0).decision() == CutsceneDecision.RELEASED_HARD_TIMEOUT
+              && "run-short".equals(swept.get(0).snapshot().dungeonRunId()),
+          "run-short must be force-released by pollAllTimeouts");
+      check(coordinator.activeSession("run-short").isEmpty(), "run-short must be removed");
+      check(coordinator.activeSession("run-long").isPresent(), "run-long must remain active");
+      check(
+          !coordinator.lockManager().isLocked(501) && !coordinator.lockManager().isLocked(502),
+          "run-short locks must be released");
+      check(
+          coordinator.lockManager().isLocked(503) && coordinator.lockManager().isLocked(504),
+          "run-long locks must remain held");
+    } finally {
+      L018CutsceneLockManager.shared().clear();
+    }
   }
 
   public static void main(String[] args) {

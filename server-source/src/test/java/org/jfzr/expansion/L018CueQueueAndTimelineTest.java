@@ -1,5 +1,5 @@
 // 【模块职责】回归验证 L018 过场去重队列、断线重连演出锁释放及多轨 removals 时间轴投影与 120,000ms 封顶保护。
-// 【上游入口与下游输出】独立运行校验 L018CueQueueManager、L018CutsceneLockManager_PR874 与 L018MultiLaneTimelineProjector。
+// 【上游入口与下游输出】独立运行校验 L018CueQueueManager、L018CutsceneLockManager 与 L018MultiLaneTimelineProjector。
 // 【线程模型与不变量】单 JVM 纯内存可控时钟测试；零数据库与网络依赖，所有断言失败即抛 AssertionError。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更 L018 队列或时间轴规则后复跑本测试，保留去重、解锁与封顶回归。
 
@@ -18,7 +18,7 @@ import org.jfzr.expansion.l018.L018CueQueueManager.CueStatus;
 import org.jfzr.expansion.l018.L018CueQueueManager.EnqueueOutcome;
 import org.jfzr.expansion.l018.L018CueQueueManager.QueuedCue;
 import org.jfzr.expansion.l018.L018CueQueueManager.ReconnectSummary;
-import org.jfzr.expansion.l018.L018CutsceneLockManager_PR874;
+import org.jfzr.expansion.l018.L018CutsceneLockManager;
 import org.jfzr.expansion.l018.L018MultiLaneTimelineProjector;
 import org.jfzr.expansion.l018.L018MultiLaneTimelineProjector.ProjectedTimeline;
 import org.jfzr.expansion.l018.L018MultiLaneTimelineProjector.TimelineFrame;
@@ -73,7 +73,7 @@ public final class L018CueQueueAndTimelineTest {
 
   private static void testDeduplicationAndFifoSerialDispatch() {
     var clock = new MutableClock(1_000_000L);
-    var lockManager = new L018CutsceneLockManager_PR874(clock);
+    var lockManager = new L018CutsceneLockManager(clock);
     var dispatched = new ArrayList<QueuedCue>();
     var queue = new L018CueQueueManager(lockManager, dispatched::add, clock, 60_000L);
 
@@ -115,7 +115,7 @@ public final class L018CueQueueAndTimelineTest {
 
   private static void testDisconnectAndReconnectRecovery() {
     var clock = new MutableClock(2_000_000L);
-    var lockManager = new L018CutsceneLockManager_PR874(clock);
+    var lockManager = new L018CutsceneLockManager(clock);
     var dispatched = new ArrayList<QueuedCue>();
     var queue = new L018CueQueueManager(lockManager, dispatched::add, clock, 60_000L);
 
@@ -158,7 +158,7 @@ public final class L018CueQueueAndTimelineTest {
 
   private static void testExpiredTownCueDiscardedOnReconnect() {
     var clock = new MutableClock(3_000_000L);
-    var lockManager = new L018CutsceneLockManager_PR874(clock);
+    var lockManager = new L018CutsceneLockManager(clock);
     var dispatched = new ArrayList<QueuedCue>();
     var queue = new L018CueQueueManager(lockManager, dispatched::add, clock, 10_000L);
 
@@ -179,7 +179,7 @@ public final class L018CueQueueAndTimelineTest {
 
   private static void testThrowingDispatcherDoesNotLeakLock() {
     var clock = new MutableClock(4_000_000L);
-    var lockManager = new L018CutsceneLockManager_PR874(clock);
+    var lockManager = new L018CutsceneLockManager(clock);
     var failFirst = new AtomicBoolean(true);
     var delivered = new ArrayList<String>();
     var queue = new L018CueQueueManager(lockManager, cue -> {
