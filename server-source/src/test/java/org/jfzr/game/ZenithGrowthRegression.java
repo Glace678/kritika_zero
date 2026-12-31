@@ -4,6 +4,11 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改要求时核对原始规格，不能只更改测试来跳过失配。
 package org.jfzr.game;
 
+import java.util.List;
+import java.util.Map;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.data.dao.EquipmentSnapshot;
+
 public final class ZenithGrowthRegression {
   private static final int[][] ANCHORS = {
     {1, 85, 1200}, {15, 310, 4500}, {16, 350, 5000}, {35, 1280, 16500},
@@ -17,9 +22,52 @@ public final class ZenithGrowthRegression {
     verifyAnchors();
     verifyDegrees();
     verifyInvalid();
+    verifyZeroDurabilityHonorGuard();
     for (int level = 1; level <= 150; level++) {
       ZenithGrowth.Baseline row = ZenithGrowth.at(level);
       System.out.printf("%d,%d,%d%n", level, row.attack(), row.hp());
+    }
+  }
+
+  private static void verifyZeroDurabilityHonorGuard() {
+    String prevZenith = System.getProperty("jfzr.p14.zenithDamage");
+    String prevPhase4 = System.getProperty("singleplayer.rebalance.phase4.enabled");
+    try {
+      System.setProperty("jfzr.p14.zenithDamage", "true");
+      System.setProperty("singleplayer.rebalance.phase4.enabled", "true");
+      SoloBalance policy = new SoloBalance(true, 0, 0, 0, 1, 1, 300);
+      EquipmentSnapshot broken =
+          new EquipmentSnapshot(1L, List.of(weaponItem(15, 0.0F, 100.0F)), "broken");
+      EquipmentSnapshot negative =
+          new EquipmentSnapshot(1L, List.of(weaponItem(15, -1.0F, 100.0F)), "negative");
+      EquipmentSnapshot broken13 =
+          new EquipmentSnapshot(1L, List.of(weaponItem(13, 0.0F, 100.0F)), "broken13");
+      EquipmentSnapshot active =
+          new EquipmentSnapshot(1L, List.of(weaponItem(15, 1.0F, 100.0F)), "active");
+      EquipmentSnapshot noCap =
+          new EquipmentSnapshot(1L, List.of(weaponItem(15, 0.0F, 0.0F)), "noCap");
+      require(ZenithWeaponCurve.steps(policy, broken) == 0, "broken +15 weapon must yield 0 steps");
+      require(ZenithWeaponCurve.steps(policy, negative) == 0, "negative durability weapon must yield 0 steps");
+      require(ZenithWeaponCurve.steps(policy, broken13) == 0, "broken +13 weapon must yield 0 steps");
+      require(ZenithWeaponCurve.steps(policy, active) == 3, "active 1/100 +15 weapon must yield 3 steps");
+      require(ZenithWeaponCurve.steps(policy, noCap) == 3, "durability-less +15 weapon must yield 3 steps");
+    } finally {
+      restoreProperty("jfzr.p14.zenithDamage", prevZenith);
+      restoreProperty("singleplayer.rebalance.phase4.enabled", prevPhase4);
+    }
+  }
+
+  private static EquipmentSnapshot.Item weaponItem(int enhanceLevel, float durability, float maxDurability) {
+    return new EquipmentSnapshot.Item(
+        "MAIN_WEAPON", 101L, 201L, "ZENITH_SWORD", 500.0, 1, 1L, 70, "LEGEND",
+        durability, 1, Map.of("AttackPower", 500.0F), Map.of(), maxDurability, enhanceLevel, Map.of());
+  }
+
+  private static void restoreProperty(String key, String previous) {
+    if (previous == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, previous);
     }
   }
 

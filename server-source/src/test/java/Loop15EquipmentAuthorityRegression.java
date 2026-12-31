@@ -287,6 +287,97 @@ public final class Loop15EquipmentAuthorityRegression {
     System.out.println("PASS: INV-2 zero-durability helmet contributes 0.0 and restores on repair");
   }
 
+  private static void verifyInv2ZeroDurabilityZenithHonorBand(
+      Path tempDir, Path resourceRoot) throws Exception {
+    String prevZenith = System.getProperty("jfzr.p14.zenithDamage");
+    String prevPhase4 = System.getProperty("singleplayer.rebalance.phase4.enabled");
+    try {
+      System.setProperty("jfzr.p14.zenithDamage", "true");
+      System.setProperty("singleplayer.rebalance.phase4.enabled", "true");
+      Path dbPath = tempDir.resolve("inv2-zenith-honor.db");
+      try (Database db = openSoloDb(dbPath)) {
+        seedFullSchema(db);
+        seedCatalogItems(db);
+        exec(
+            db,
+            "UPDATE DefaultStatusData SET StatusType='Int' WHERE Key='AttackPower'",
+            "INSERT INTO DefaultStatusData VALUES(6,'DamagePlusRate','Float','')",
+            "INSERT INTO item_detail VALUES"
+                + "(110,'ZENITH_BROKEN_SWORD',30,'LEGEND',500.0,NULL),"
+                + "(111,'ZENITH_NODURA_SWORD',30,'LEGEND',500.0,NULL)",
+            "INSERT INTO ItemInfo(row_id,Id,src_file,EquipInfo_Status_key,EquipInfo_Status_value,"
+                + "EquipInfo_BaseStatusId,EquipInfo_MaxDurability,EquipInfo_EquipCategory,"
+                + "EquipInfo_LimitLevel) VALUES"
+                + "(110,'ZENITH_BROKEN_SWORD',NULL,'AttackPower','500.0',NULL,100.0,'SWORD','(1,70)'),"
+                + "(111,'ZENITH_NODURA_SWORD',NULL,'AttackPower','500.0',NULL,0.0,'SWORD','(1,70)')");
+
+        EquipmentDao eqDao = new EquipmentDao(db, resourceRoot.toString());
+        PlayerStatusCalculator calc = new PlayerStatusCalculator(db, resourceRoot.toString());
+
+        Map<String, Double> basePanel = calc.calculate("DEFAULT", 30, eqDao.snapshot(1L)).values();
+        double baseAtk = basePanel.getOrDefault("AttackPower", 0.0);
+        double baseRate = basePanel.getOrDefault("DamagePlusRate", 0.0);
+        check(baseAtk > 0.0, "INV-2 zenith: baseline AttackPower must be positive, got " + baseAtk);
+
+        // Equip +15 MAIN_WEAPON with durability=0.0, maxDurability=100.0 -> must NOT trigger honor band.
+        exec(
+            db,
+            "INSERT INTO character_inventory VALUES"
+                + "(25,1,4,-1,0,2025,0,'ZENITH_BROKEN_SWORD',110,'LEGEND',0.0,1,1,15,NULL)",
+            "INSERT INTO character_equipment VALUES(1,'MAIN_WEAPON',110,25,'test')");
+        Map<String, Double> brokenPanel = calc.calculate("DEFAULT", 30, eqDao.snapshot(1L)).values();
+        check(Math.abs(brokenPanel.getOrDefault("AttackPower", 0.0) - baseAtk) < 1e-6,
+            "INV-2 zenith: broken +15 weapon must not amplify AttackPower, base="
+                + baseAtk + " got=" + brokenPanel.getOrDefault("AttackPower", 0.0));
+        check(Math.abs(brokenPanel.getOrDefault("DamagePlusRate", 0.0) - baseRate) < 1e-9,
+            "INV-2 zenith: broken +15 weapon must not alter DamagePlusRate, base="
+                + baseRate + " got=" + brokenPanel.getOrDefault("DamagePlusRate", 0.0));
+
+        // Repair to durability=1.0/100.0 -> must restore weapon attack AND 3-step honor band (~+7.69%).
+        exec(db, "UPDATE character_inventory SET durability=1.0 WHERE id=25");
+        double repairedAtk = calc.calculate("DEFAULT", 30, eqDao.snapshot(1L))
+            .values().getOrDefault("AttackPower", 0.0);
+        double plainPlus12Weapon = db.solo().equipment("AttackPower", 12, 500.0);
+        check(repairedAtk > baseAtk + plainPlus12Weapon + 10.0,
+            "INV-2 zenith: active 1/100 +15 weapon must receive honor band boost, got " + repairedAtk);
+
+        // Runtime break back to 0.0 -> snapshot revision updates and cache must not keep honorSteps=3.
+        exec(db, "UPDATE character_inventory SET durability=0.0 WHERE id=25");
+        Map<String, Double> rebrokenPanel = calc.calculate("DEFAULT", 30, eqDao.snapshot(1L)).values();
+        check(Math.abs(rebrokenPanel.getOrDefault("AttackPower", 0.0) - baseAtk) < 1e-6,
+            "INV-2 zenith: re-broken +15 weapon must immediately drop honor band, got "
+                + rebrokenPanel.getOrDefault("AttackPower", 0.0));
+        check(Math.abs(rebrokenPanel.getOrDefault("DamagePlusRate", 0.0) - baseRate) < 1e-9,
+            "INV-2 zenith: re-broken +15 weapon must restore baseline DamagePlusRate");
+
+        // Control: durability-less +15 weapon (maxDurability=0.0, durability=0.0) must keep steps=3.
+        exec(
+            db,
+            "DELETE FROM character_equipment WHERE character_id=1",
+            "INSERT INTO character_inventory VALUES"
+                + "(26,1,4,-1,0,2026,0,'ZENITH_NODURA_SWORD',111,'LEGEND',0.0,1,1,15,NULL)",
+            "INSERT INTO character_equipment VALUES(1,'MAIN_WEAPON',111,26,'test')");
+        double noCapAtk = calc.calculate("DEFAULT", 30, eqDao.snapshot(1L))
+            .values().getOrDefault("AttackPower", 0.0);
+        check(Math.abs(noCapAtk - repairedAtk) < 1e-6,
+            "INV-2 zenith: durability-less +15 weapon must match active +15 honor AttackPower, expected="
+                + repairedAtk + " got=" + noCapAtk);
+      }
+      System.out.println("PASS: INV-2 zero-durability +15 weapon blocks ZenithWeaponCurve honor band");
+    } finally {
+      if (prevZenith == null) {
+        System.clearProperty("jfzr.p14.zenithDamage");
+      } else {
+        System.setProperty("jfzr.p14.zenithDamage", prevZenith);
+      }
+      if (prevPhase4 == null) {
+        System.clearProperty("singleplayer.rebalance.phase4.enabled");
+      } else {
+        System.setProperty("singleplayer.rebalance.phase4.enabled", prevPhase4);
+      }
+    }
+  }
+
   private static void verifyInv3DuplicateUidAndSerial(
       Path tempDir, Path resourceRoot) throws Exception {
     Path dbPath = tempDir.resolve("inv3-dedup.db");
@@ -447,6 +538,7 @@ public final class Loop15EquipmentAuthorityRegression {
     try {
       verifyInv1ExpiryAndCacheInvalidation(tempDir, resourceRoot);
       verifyInv2ZeroDurability(tempDir, resourceRoot);
+      verifyInv2ZeroDurabilityZenithHonorBand(tempDir, resourceRoot);
       verifyInv3DuplicateUidAndSerial(tempDir, resourceRoot);
       verifyInv4SlotAndClassAdmission(tempDir, resourceRoot);
       verifyMinimalSchemaDegradation(tempDir, resourceRoot);
