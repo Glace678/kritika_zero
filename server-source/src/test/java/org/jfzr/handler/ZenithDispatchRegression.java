@@ -49,6 +49,7 @@ public final class ZenithDispatchRegression {
   private static final BitSet PRE_CHARACTER = codes(
       4761, 0xD102, 0xF707, 46725, 58300, 52247, 36015, 27262, 14686, 43611, 48859,
       0x22E7, 0x3B22, 0x6995, 0x85BE, 0x9E2C, 0xD30B,
+      0x3E07, 0xE411,
       0x97DB, 0x7B9C, 30099, 0x80EA);
   private static final BitSet LOADING_ALLOWED = codes(
       65175, 36188, 36915, 2828, 53775, 37951, 43611, 4761, 0xD102, 0xF707, 46725, 58300, 0x97DB, 0x7B9C);
@@ -125,6 +126,16 @@ public final class ZenithDispatchRegression {
     if (INDEX.resolve(-1, false, false) != null || INDEX.resolve(SPACE, false, false) != null) {
       throw new AssertionError("out-of-range alias");
     }
+    for (int slotOp : new int[] {OpcodeCatalog.OP_SWAP_SELECT_SLOT, OpcodeCatalog.OP_SORT_SELECT_SLOT}) {
+      if (!OpcodeCatalog.isPreCharacterBinaryAllowed(slotOp)
+          || OpcodeCatalog.isPreCharacterSecondPassword(slotOp)) {
+        throw new AssertionError("unexpected pre-character binary classification: " + slotOp);
+      }
+      var target = INDEX.resolve(slotOp, false, false);
+      if (!"binary".equals(target.name()) || target.requiresCharacter() || target.allowDuringLoading()) {
+        throw new AssertionError("unexpected select-slot route flags: " + slotOp);
+      }
+    }
   }
 
   private static String phase21Owner(int op) {
@@ -197,7 +208,7 @@ public final class ZenithDispatchRegression {
       }
       if (allowPreChar) {
         boolean allowedBinary =
-            "binary".equals(kind) && OpcodeCatalog.isPreCharacterSecondPassword(op);
+            "binary".equals(kind) && OpcodeCatalog.isPreCharacterBinaryAllowed(op);
         if (!"direct".equals(kind) && !allowedBinary) {
           throw new AssertionError("pre-character opcode is not direct: " + op);
         }
