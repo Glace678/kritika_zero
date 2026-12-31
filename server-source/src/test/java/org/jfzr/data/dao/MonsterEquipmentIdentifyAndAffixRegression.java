@@ -12,6 +12,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import org.jfzr.balance.EnhanceService;
+import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.NpcClassifier;
 
@@ -35,6 +37,10 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
       verifyMissingIdentifiedColumnDefaultsToSafeUnidentified(tempDir.resolve("case1b_no_col"));
       verifyIdentifiedHighGradeDropRollsSdbAffixes(tempDir.resolve("case2_sdb_affix"));
       verifyIdentifiedWithoutPoolKeepsBaseStatusesOnly(tempDir.resolve("case3_no_pool"));
+      verifySoloBossPityUnidentifiedDropHasZeroConflict(tempDir.resolve("caseA_solo_unid"));
+      verifySoloBossPityIdentifiedDropRollsCriticalAffix(tempDir.resolve("caseB_solo_id_crit"));
+      verifySoloBossPityIdentifiedWithoutPoolKeepsBaseOnly(tempDir.resolve("caseC_solo_nopool"));
+      verifySoloBossPityMissingIdentifiedColumnDefaultsSafe(tempDir.resolve("caseD_solo_nocol"));
       System.out.println("PASS: MonsterEquipmentIdentifyAndAffixRegression all checks passed");
     } finally {
       NpcClassifier.bindDatabase(null);
@@ -136,6 +142,228 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
           "expected AttackPower=" + expectedAtk + " via item_status_by_level fallback, got " + stats);
       System.out.println("  [OK] Case 3: identified drop without SDB pool keeps exact base stats only");
     }
+  }
+
+  private static void verifySoloBossPityUnidentifiedDropHasZeroConflict(Path dir) throws Exception {
+    Files.createDirectories(dir);
+    Path dbPath = dir.resolve("solo_unidentified.db");
+    try (var db = new Database(dbPath.toString(), soloEnabled())) {
+      seedSoloBossSchema(db, true, "false");
+      NpcClassifier.bindDatabase(db);
+      var dao = new MonsterLootDao(db, new Random(401));
+      var drops = dao.death(11L, "run-solo-unid", "St60", "NORMAL", "sec1", 801, "Boss60", 10f, 0f, 10f);
+      MonsterLootDao.Ground drop = findItemDrop(drops, ITEM_ID);
+      check(drop.item().status().isEmpty(),
+          "solo boss pity unidentified drop must not prewrite status, got " + drop.item().status());
+      check(scalar(db, "SELECT count(*) FROM monster_ground_status") == 0,
+          "monster_ground_status must be empty for solo boss pity unidentified drop");
+
+      var claim = dao.claim(11L, "run-solo-unid", "sec1", drop.serial());
+      check(claim.result() == 0 && !claim.replay() && claim.changes().size() == 1,
+          "solo boss pity claim failed: result=" + claim.result());
+      long instanceId = claim.changes().get(0).item().id();
+      check(scalar(db, "SELECT count(*) FROM equipment_instance_status WHERE instance_id="
+              + instanceId + " AND source='monster-loot'") == 0,
+          "equipment_instance_status must have 0 monster-loot rows for solo boss pity unidentified gear");
+
+      simulateIdentifyReplace(db, instanceId, "AttackPower", 320.0);
+      check(scalar(db, "SELECT count(*) FROM equipment_instance_status WHERE instance_id="
+              + instanceId + " AND kind='STATUS' AND status_key='AttackPower'"
+              + " AND source='p3:SDB-identify'") == 1,
+          "p3:SDB-identify AttackPower row must be persisted cleanly for solo boss pity gear");
+      System.out.println("  [OK] Case A: solo boss pity unidentified drop->claim->identify has zero PK conflict");
+    }
+  }
+
+  private static void verifySoloBossPityIdentifiedDropRollsCriticalAffix(Path dir) throws Exception {
+    Files.createDirectories(dir);
+    writeSoloCriticalSdbIdentifyOptions(dir);
+    Path dbPath = dir.resolve("solo_identified_crit.db");
+    try (var db = new Database(dbPath.toString(), soloEnabled())) {
+      seedSoloBossSchema(db, true, "true");
+      NpcClassifier.bindDatabase(db);
+      var dao = new MonsterLootDao(db, new Random(402));
+      var drops = dao.death(11L, "run-solo-crit", "St60", "NORMAL", "sec1", 802, "Boss60", 10f, 0f, 10f);
+      MonsterLootDao.Ground drop = findItemDrop(drops, ITEM_ID);
+      Map<String, Double> stats = drop.item().status();
+      double expectedBaseAtk = BASE_WEIGHT * BASE_ATTACK_FACTOR;
+      check(stats.size() == 2 && stats.containsKey("AttackPower") && stats.containsKey("Critical"),
+          "solo boss pity identified drop must contain base AttackPower and Critical affix, got " + stats);
+      check(Math.abs(stats.get("AttackPower") - expectedBaseAtk) < 1e-6,
+          "expected base AttackPower=" + expectedBaseAtk + ", got " + stats.get("AttackPower"));
+      double crit = stats.get("Critical");
+      check(crit >= 5.0 * AFFIX_CRIT_FACTOR - 1e-6 && crit <= 25.0 * AFFIX_CRIT_FACTOR + 1e-6,
+          "solo boss pity Critical affix out of SDB range: " + crit);
+      System.out.println("  [OK] Case B: solo boss pity identified drop preserves AttackPower and rolls SDB Critical=" + crit);
+    }
+  }
+
+  private static void verifySoloBossPityIdentifiedWithoutPoolKeepsBaseOnly(Path dir) throws Exception {
+    Files.createDirectories(dir);
+    Path dbPath = dir.resolve("solo_identified_nopool.db");
+    try (var db = new Database(dbPath.toString(), soloEnabled())) {
+      seedSoloBossSchema(db, true, "true");
+      NpcClassifier.bindDatabase(db);
+      var dao = new MonsterLootDao(db, new Random(403));
+      var drops = dao.death(11L, "run-solo-nopool", "St60", "NORMAL", "sec1", 803, "Boss60", 10f, 0f, 10f);
+      MonsterLootDao.Ground drop = findItemDrop(drops, ITEM_ID);
+      Map<String, Double> stats = drop.item().status();
+      double expectedAtk = BASE_WEIGHT * BASE_ATTACK_FACTOR;
+      check(stats.size() == 1 && stats.containsKey("AttackPower"),
+          "solo boss pity without SDB pool must keep base AttackPower only, got " + stats);
+      check(Math.abs(stats.get("AttackPower") - expectedAtk) < 1e-6,
+          "expected base AttackPower=" + expectedAtk + ", got " + stats);
+      System.out.println("  [OK] Case C: solo boss pity identified drop without SDB pool keeps base AttackPower only");
+    }
+  }
+
+  private static void verifySoloBossPityMissingIdentifiedColumnDefaultsSafe(Path dir) throws Exception {
+    Files.createDirectories(dir);
+    writeSoloCriticalSdbIdentifyOptions(dir);
+    Path dbPath = dir.resolve("solo_missing_col.db");
+    try (var db = new Database(dbPath.toString(), soloEnabled())) {
+      seedSoloBossSchema(db, false, null);
+      NpcClassifier.bindDatabase(db);
+      var dao = new MonsterLootDao(db, new Random(404));
+      var drops = dao.death(11L, "run-solo-nocol", "St60", "NORMAL", "sec1", 804, "Boss60", 10f, 0f, 10f);
+      MonsterLootDao.Ground drop = findItemDrop(drops, ITEM_ID);
+      check(drop.item().status().isEmpty(),
+          "solo boss pity with missing EquipInfo_Identified column must default to zero-prewrite, got "
+              + drop.item().status());
+      check(scalar(db, "SELECT count(*) FROM monster_ground_status") == 0,
+          "monster_ground_status must be empty when EquipInfo_Identified column is missing");
+      System.out.println("  [OK] Case D: solo boss pity missing EquipInfo_Identified defaults to safe zero-prewrite");
+    }
+  }
+
+  private static SoloBalance soloEnabled() {
+    return new SoloBalance(true, 12, 8, 12, 2, 12, 300);
+  }
+
+  private static MonsterLootDao.Ground findItemDrop(List<MonsterLootDao.Ground> drops, String itemId) {
+    for (var drop : drops) {
+      if (itemId.equals(drop.item().id())) {
+        return drop;
+      }
+    }
+    throw new AssertionError("expected drop for item " + itemId + ", got " + drops);
+  }
+
+  private static void writeSoloCriticalSdbIdentifyOptions(Path dir) throws Exception {
+    Path sdbDir = Files.createDirectories(dir.resolve("Resource/Common/Database"));
+    Files.writeString(sdbDir.resolve("IdentifyOptionList.xml"),
+        "<root><list><item value=\"/Database/IdentifyOptionSoloBoss.xml\"/></list></root>");
+    StringBuilder xml = new StringBuilder("<root><list>");
+    for (String grade : List.of("LEGENDARY", "MYTH", "RARE", "HIGH")) {
+      xml.append("<item><EquipPart value=\"").append(PART).append("\"/><Grade value=\"")
+          .append(grade).append("\"/><EquipCategory value=\"\"/><Id value=\"\"/>")
+          .append("<OptionDetails type=\"array\"><item><LevelRange value=\"(50, 70)\"/>")
+          .append("<StatusCountRange value=\"(1, 1)\"/><EventOptionCountRange value=\"(0, 0)\"/>")
+          .append("<MasteryStatusCountRange value=\"(0, 0)\"/><Statuses type=\"array\">")
+          .append("<item><Id value=\"Critical\"/><IncreaseType value=\"ADD\"/>")
+          .append("<ValueRange value=\"(5, 25)\"/><Probability value=\"1.0\"/></item>")
+          .append("</Statuses></item></OptionDetails></item>");
+    }
+    xml.append("</list></root>");
+    Files.writeString(sdbDir.resolve("IdentifyOptionSoloBoss.xml"), xml.toString());
+  }
+
+  private static void seedSoloBossSchema(
+      Database db, boolean withIdentifiedColumn, String identifiedValue) throws Exception {
+    String npcXml = "<item><Rank value=\"BOSS\"/><ClassType value=\"WARRIOR\"/><Level value=\"60\"/>"
+        + "<DropItemWhenDie value=\"true\"/><ItemDropInfo><DropByType value=\"NONE\"/>"
+        + "</ItemDropInfo></item>";
+    String itemTable = withIdentifiedColumn
+        ? "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT,"
+            + "EquipInfo_EquipPart TEXT,ItemLevel INTEGER,EquipInfo_Identified TEXT,"
+            + "EquipInfo_EquipCategory TEXT,EquipInfo_LimitLevel TEXT,StatusCondition_key TEXT,"
+            + "MaxStackCount INTEGER,MaxPossessionLimit INTEGER,Grade TEXT,"
+            + "InventoryTab TEXT,EquipInfo_MaxDurability INTEGER)"
+        : "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT,"
+            + "EquipInfo_EquipPart TEXT,ItemLevel INTEGER,"
+            + "EquipInfo_EquipCategory TEXT,EquipInfo_LimitLevel TEXT,StatusCondition_key TEXT,"
+            + "MaxStackCount INTEGER,MaxPossessionLimit INTEGER,Grade TEXT,"
+            + "InventoryTab TEXT,EquipInfo_MaxDurability INTEGER)";
+    String gearInsert = withIdentifiedColumn
+        ? "INSERT INTO ItemInfo VALUES(1,'" + ITEM_ID + "','Item/Equipment_Random.xml','"
+            + PART + "'," + ITEM_LEVEL + ",'" + identifiedValue
+            + "','SWORD','(1, 100)','',1,0,'LEGENDARY','BAG',100)"
+        : "INSERT INTO ItemInfo VALUES(1,'" + ITEM_ID + "','Item/Equipment_Random.xml','"
+            + PART + "'," + ITEM_LEVEL
+            + ",'SWORD','(1, 100)','',1,0,'LEGENDARY','BAG',100)";
+    String stoneInsert = withIdentifiedColumn
+        ? "INSERT INTO ItemInfo VALUES(2,'" + EnhanceService.MATERIAL
+            + "','Item/Consume.xml','',1,'true','','','',999,0,'HIGH','BAG',0)"
+        : "INSERT INTO ItemInfo VALUES(2,'" + EnhanceService.MATERIAL
+            + "','Item/Consume.xml','',1,'','','',999,0,'HIGH','BAG',0)";
+    String potionInsert = withIdentifiedColumn
+        ? "INSERT INTO ItemInfo VALUES(3,'ep_1_manapotion_1','Item/Consume.xml','',1,'true','','','',999,0,'LOW','BAG',0)"
+        : "INSERT INTO ItemInfo VALUES(3,'ep_1_manapotion_1','Item/Consume.xml','',1,'','','',999,0,'LOW','BAG',0)";
+
+    exec(db,
+        "CREATE TABLE game_character(id INTEGER PRIMARY KEY,gold INTEGER,level INTEGER,class_id INTEGER)",
+        "INSERT INTO game_character VALUES(11, 1000, 60, 1)",
+        "CREATE TABLE class_equip_category(class_type INTEGER,category TEXT)",
+        "INSERT INTO class_equip_category VALUES(1,'SWORD')",
+        "CREATE TABLE solo_loot_pity(character_id INTEGER PRIMARY KEY,misses INTEGER NOT NULL)",
+        "INSERT INTO solo_loot_pity VALUES(11, 100)",
+        itemTable,
+        gearInsert,
+        stoneInsert,
+        potionInsert,
+        "CREATE TABLE ItemGrade(Id TEXT,src_file TEXT,BonusItemLevel INTEGER)",
+        "INSERT INTO ItemGrade VALUES('LEGENDARY','Item/ItemGrade.xml',5),"
+            + "('MYTH','Item/ItemGrade.xml',5),('RARE','Item/ItemGrade.xml',5),('HIGH','Item/ItemGrade.xml',5)",
+        "CREATE TABLE stage_settlement_template_status(item_id TEXT,status_key TEXT,weight REAL)",
+        "INSERT INTO stage_settlement_template_status VALUES('" + ITEM_ID + "','AttackPower'," + BASE_WEIGHT + ")",
+        "CREATE TABLE equipment_level_status(level INTEGER,status_key TEXT,factor REAL,source TEXT,"
+            + "PRIMARY KEY(level,status_key))",
+        "INSERT INTO equipment_level_status VALUES(" + (ITEM_LEVEL + 5) + ",'AttackPower',"
+            + BASE_ATTACK_FACTOR + ",'test'),"
+            + "(" + ITEM_LEVEL + ",'AttackPower'," + AFFIX_ATTACK_FACTOR + ",'test'),"
+            + "(" + ITEM_LEVEL + ",'Critical'," + AFFIX_CRIT_FACTOR + ",'test')",
+        "CREATE TABLE item_status_by_level(level INTEGER PRIMARY KEY,attack_power REAL)",
+        "INSERT INTO item_status_by_level VALUES(" + (ITEM_LEVEL + 5) + "," + BASE_ATTACK_FACTOR + "),"
+            + "(" + ITEM_LEVEL + "," + AFFIX_ATTACK_FACTOR + ")",
+        "CREATE TABLE inventory_tab_map(code TEXT,tab_value INTEGER,scope TEXT)",
+        "INSERT INTO inventory_tab_map VALUES('BAG',1,'ACCOUNT')",
+        "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER,"
+            + "slot_key INTEGER,slot_index INTEGER,item_serial INTEGER,item_serial_hi INTEGER,"
+            + "item_id TEXT,item_row_id INTEGER,grade TEXT,durability INTEGER,stack_count INTEGER,"
+            + "equipped INTEGER,tab INTEGER,option_choice TEXT,enhance_level INTEGER DEFAULT 0)",
+        "CREATE TABLE equipment_instance_status(instance_id INTEGER,kind TEXT,status_key TEXT,"
+            + "value REAL,source TEXT,PRIMARY KEY(instance_id,kind,status_key))",
+        "CREATE TABLE character_quest(character_id INTEGER,quest_id TEXT,state TEXT)",
+        "CREATE TABLE quest_rule_definition(quest_id TEXT,category TEXT,level INTEGER,definition_xml TEXT)",
+        "CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY,Id TEXT,Level INTEGER,"
+            + "ItemDropRule_Id TEXT,ItemDropRule_EquipableItemLevelRange TEXT)",
+        "INSERT INTO StageInfo VALUES(1,'St60',60,'R60','(60,60)')",
+        "CREATE TABLE Npc(row_id INTEGER PRIMARY KEY,Id TEXT,RaceId TEXT,Ignorable TEXT,"
+            + "AiScript TEXT,HpGaugeLine TEXT)",
+        "INSERT INTO Npc VALUES(1,'Boss60','Demon','false','AI_Boss','5')",
+        "CREATE TABLE monster_loot_rank(rank TEXT PRIMARY KEY,wire_rank INTEGER)",
+        "INSERT INTO monster_loot_rank VALUES('BOSS',4)",
+        "CREATE TABLE monster_loot_gold(key TEXT PRIMARY KEY,value REAL)",
+        "INSERT INTO monster_loot_gold VALUES('Basis',10),('Increment',5),('WARRIOR',1),('BossRate',2)",
+        "CREATE TABLE monster_loot_npc_definition(npc_id TEXT PRIMARY KEY,definition_xml TEXT)",
+        "CREATE TABLE monster_loot_npc(npc_id TEXT PRIMARY KEY,definition_xml TEXT)",
+        "INSERT INTO monster_loot_npc_definition VALUES('Boss60','" + npcXml + "')",
+        "INSERT INTO monster_loot_npc VALUES('Boss60','" + npcXml + "')",
+        "CREATE TABLE monster_loot_death(character_id INTEGER NOT NULL,run_id TEXT NOT NULL,"
+            + "sector_id TEXT NOT NULL,npc_serial INTEGER NOT NULL,npc_id TEXT NOT NULL,"
+            + "PRIMARY KEY(character_id,run_id,sector_id,npc_serial))",
+        "CREATE TABLE monster_ground_loot(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            + "character_id INTEGER NOT NULL,run_id TEXT NOT NULL,sector_id TEXT NOT NULL,"
+            + "npc_serial INTEGER NOT NULL,ordinal INTEGER NOT NULL,run_serial INTEGER,"
+            + "item_id TEXT NOT NULL,quantity INTEGER NOT NULL,gold INTEGER NOT NULL,"
+            + "grade TEXT NOT NULL,status_xml TEXT NOT NULL,x REAL NOT NULL,y REAL NOT NULL,"
+            + "z REAL NOT NULL,npc_rank INTEGER NOT NULL,enhance_level INTEGER NOT NULL DEFAULT 0,"
+            + "state TEXT NOT NULL DEFAULT 'GROUND',inventory_id INTEGER,"
+            + "UNIQUE(character_id,run_id,sector_id,npc_serial,ordinal),"
+            + "UNIQUE(character_id,run_id,run_serial))",
+        "CREATE TABLE monster_ground_status(loot_id INTEGER NOT NULL REFERENCES"
+            + " monster_ground_loot(id) ON DELETE CASCADE,status_key TEXT NOT NULL,"
+            + "value REAL NOT NULL,PRIMARY KEY(loot_id,status_key))");
   }
 
   private static void validateAffixBounds(Map<String, Double> stats, double baseAtk) {
