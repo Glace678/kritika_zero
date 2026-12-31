@@ -375,6 +375,30 @@ public final class WorldBossService {
     }
   }
 
+  public static Optional<BossInstance> latestUnclaimedRewardInstance(
+      Connection conn, long characterId, Instant now) throws SQLException {
+    if (!hasSchema(conn) || characterId <= 0L) {
+      return Optional.empty();
+    }
+    String sql =
+        SELECT_INST
+            + "i WHERE (i.status IN ('KILLED','EXPIRED')"
+            + " OR (i.status='ACTIVE' AND i.window_end <= ?))"
+            + " AND EXISTS (SELECT 1 FROM wb_damage_log d"
+            + " WHERE d.instance_id=i.instance_id AND d.character_id=? AND d.total_damage > 0)"
+            + " AND NOT EXISTS (SELECT 1 FROM wb_reward_claims c"
+            + " WHERE c.instance_id=i.instance_id AND c.character_id=?)"
+            + " ORDER BY i.instance_id DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, now.getEpochSecond());
+      ps.setLong(2, characterId);
+      ps.setLong(3, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? Optional.of(mapInstance(rs)) : Optional.empty();
+      }
+    }
+  }
+
   public static DamageResult recordDamage(
       Database db,
       long instanceId,

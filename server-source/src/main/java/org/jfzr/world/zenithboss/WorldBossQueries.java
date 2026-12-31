@@ -119,7 +119,11 @@ public final class WorldBossQueries {
 
   public static Packet rewardPacket(Database db, long characterId, Instant now) {
     try (Connection conn = db.open()) {
-      Optional<WorldBossService.BossInstance> opt = WorldBossService.latestInstance(conn, now);
+      Optional<WorldBossService.BossInstance> opt =
+          WorldBossService.latestUnclaimedRewardInstance(conn, characterId, now);
+      if (opt.isEmpty()) {
+        opt = WorldBossService.latestInstance(conn, now);
+      }
       if (opt.isEmpty()) {
         return Phase8EconomyCodec.worldBossRewardEmpty();
       }
