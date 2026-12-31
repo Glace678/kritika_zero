@@ -25,6 +25,7 @@ public final class CharacterDao {
   private final Database db;
   public static final int DELETE_GRACE_HOURS = 72;
   public static final int MAX_ROLE_PER_ACCOUNT = 8;
+  public static final int MAX_EXTRA_ROLE_SLOTS = 8;
 
   public CharacterDao(Database inputDb) {
     this.db = inputDb;
@@ -132,7 +133,8 @@ public final class CharacterDao {
       int[] parts,
       int[] colors)
       throws java.sql.SQLException {
-    if (slot < 0 || slot >= MAX_ROLE_PER_ACCOUNT) {
+    int maxSlots = maxCharacterSlotsInTx(inputConnection, owner);
+    if (slot < 0 || slot >= maxSlots) {
       return null;
     }
 
@@ -446,8 +448,63 @@ public final class CharacterDao {
 
   private record ExpiredRow(long id, long accountId, String deleteAt) {}
 
+  public int maxCharacterSlots(String loginName) {
+    if (loginName == null || loginName.isBlank()) {
+      return MAX_ROLE_PER_ACCOUNT;
+    }
+    try (Connection connection = this.db.open()) {
+      if (!tableExists(connection, "p12_cashshop_entitlement")) {
+        return MAX_ROLE_PER_ACCOUNT;
+      }
+      String sql =
+          "SELECT COALESCE(SUM(e.quantity), 0) FROM p12_cashshop_entitlement e "
+              + "JOIN game_character ch ON ch.id = e.character_id "
+              + "JOIN account a ON a.id = ch.account_id "
+              + "WHERE a.login = ? AND e.product_key = 'premium_player_slot'";
+      try (PreparedStatement query = connection.prepareStatement(sql)) {
+        query.setString(1, loginName);
+        try (ResultSet rows = query.executeQuery()) {
+          int extraSlots = rows.next() ? Math.max(0, rows.getInt(1)) : 0;
+          return MAX_ROLE_PER_ACCOUNT + Math.min(MAX_EXTRA_ROLE_SLOTS, extraSlots);
+        }
+      }
+    } catch (java.sql.SQLException failure) {
+      log.warn("读取账号扩展槽位上限失败 login={}: {}", loginName, failure.toString());
+      return MAX_ROLE_PER_ACCOUNT;
+    }
+  }
+
+  private static int maxCharacterSlotsInTx(Connection connection, long accountId)
+      throws java.sql.SQLException {
+    if (accountId <= 0L || !tableExists(connection, "p12_cashshop_entitlement")) {
+      return MAX_ROLE_PER_ACCOUNT;
+    }
+    String sql =
+        "SELECT COALESCE(SUM(e.quantity), 0) FROM p12_cashshop_entitlement e "
+            + "JOIN game_character ch ON ch.id = e.character_id "
+            + "WHERE ch.account_id = ? AND e.product_key = 'premium_player_slot'";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, accountId);
+      try (ResultSet rows = query.executeQuery()) {
+        int extraSlots = rows.next() ? Math.max(0, rows.getInt(1)) : 0;
+        return MAX_ROLE_PER_ACCOUNT + Math.min(MAX_EXTRA_ROLE_SLOTS, extraSlots);
+      }
+    }
+  }
+
+  private static boolean tableExists(Connection connection, String tableName)
+      throws java.sql.SQLException {
+    String sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, tableName);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
   public int nextFreeSlot(String nextFreeSlotKey) {
-    boolean[] booleanArray = new boolean[8];
+    boolean[] booleanArray = new boolean[maxCharacterSlots(nextFreeSlotKey)];
 
     for (CharacterDao.Character currentCharacter : this.listByLogin(nextFreeSlotKey)) {
       if (currentCharacter.slot() >= 0 && currentCharacter.slot() < booleanArray.length) {

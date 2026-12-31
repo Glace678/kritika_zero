@@ -128,7 +128,8 @@ final class P12CashShop {
       case OP_CASHSHOP_ADD_PLAYER_SLOT -> "premium_player_slot";
       case OP_CASHSHOP_EXPAND_AVATAR_QS -> "avatar_quickslot_expand";
       case OP_CASHSHOP_EXPAND_SOUL -> "soul_capacity_expand";
-      case OP_CASHSHOP_BUY_CUSTOM -> "custom_package";
+      case OP_CASHSHOP_BUY_CUSTOM ->
+          oidProduct > 0L ? "custom_package:" + oidProduct : "custom_package";
       case OP_CASHSHOP_BUY_BATTLE_PASS -> "battle_pass:" + oidProduct;
       case OP_CASHSHOP_PERIOD_PKG -> "period_package:" + oidProduct;
       default -> "entitlement_" + Integer.toHexString(opcode);
@@ -146,6 +147,26 @@ final class P12CashShop {
     return entitlementKeyForOpcode(opcode, oidProduct);
   }
 
+  private static String resolveExpectedAccount(Session clientSession) {
+    if (clientSession == null) {
+      return null;
+    }
+    String account = clientSession.account();
+    return account == null || account.isBlank() ? null : account;
+  }
+
+  private static void markWalletSync(
+      Map<String, Object> overrides, P12EntitlementTransactions.EntitlementPurchase purchased) {
+    if (overrides == null || purchased == null) {
+      return;
+    }
+    if (purchased.cashCurrency()) {
+      overrides.put(P12StockSaveBridge.STOCK_CASH_SYNC_KEY, Boolean.TRUE);
+    } else {
+      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+    }
+  }
+
   static void handleCashShop(
       P12WaveStateDao stateDao,
       int characterId,
@@ -153,11 +174,13 @@ final class P12CashShop {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
+    String expectedAccount = resolveExpectedAccount(clientSession);
     if (opcode == OP_CASHSHOP_PERIOD_PKG_REWARD) {
       claimPeriodPackageReward(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
-    if (handleCashShopEntitlements(stateDao, characterId, opcode, packet, overrides)) {
+    if (handleCashShopEntitlements(
+        stateDao, characterId, expectedAccount, opcode, packet, overrides)) {
       return;
     }
     if (opcode == OP_CASHSHOP_BOOKMARK_FONT && packet.bodyLength() >= 5) {
@@ -172,13 +195,14 @@ final class P12CashShop {
     if (opcode == OP_CASHSHOP_RENEW_INTRUSION) {
       P12EntitlementTransactions.EntitlementPurchase purchased =
           P12EntitlementTransactions.renewIntrusionShopAtomic(
-              stateDao, characterId, INTRUSION_RENEW_QUOTA);
+              stateDao, characterId, INTRUSION_RENEW_QUOTA, expectedAccount);
       if (purchased == null) {
         overrides.put("Result", 1);
         return;
       }
       overrides.put("Result", 0);
       overrides.put("RenewalCount", purchased.progressedValue());
+      markWalletSync(overrides, purchased);
       return;
     }
     if (opcode == OP_CASHSHOP_HOT_LIST
@@ -208,7 +232,7 @@ final class P12CashShop {
       return;
     }
     if (opcode == OP_CASHSHOP_RESET_GACHA_BOARD) {
-      handleResetGachaBoard(stateDao, characterId, packet, overrides);
+      handleResetGachaBoard(stateDao, characterId, expectedAccount, packet, overrides);
       return;
     }
     if (opcode == OP_CASHSHOP_POINT_REFUND_LIST) {
@@ -347,6 +371,9 @@ final class P12CashShop {
     }
     boolean refunded = CashShopStore.cancelPurchase(stateDao, 0L, characterId, storageId);
     overrides.put("Result", refunded ? 0 : 1);
+    if (refunded) {
+      overrides.put(P12StockSaveBridge.STOCK_CASH_SYNC_KEY, Boolean.TRUE);
+    }
   }
 
   private static void handleHotList(
@@ -465,12 +492,19 @@ final class P12CashShop {
   }
 
   private static void handleResetGachaBoard(
-      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      String expectedAccount,
+      Packet packet,
+      Map<String, Object> overrides) {
     long oidProduct = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
     boolean ok =
         P12EntitlementTransactions.resetGachaBoardAtomic(
-            stateDao, characterId, oidProduct, P12GachaBoardService.DEFAULT_EVENT_ID);
+            stateDao, characterId, oidProduct, P12GachaBoardService.DEFAULT_EVENT_ID, expectedAccount);
     overrides.put("Result", ok ? 0 : 1);
+    if (ok) {
+      overrides.put(P12StockSaveBridge.STOCK_CASH_SYNC_KEY, Boolean.TRUE);
+    }
   }
 
   private static boolean handleFailClosedExtendedRoutes(
@@ -511,6 +545,7 @@ final class P12CashShop {
   private static boolean handleCashShopEntitlements(
       P12WaveStateDao stateDao,
       int characterId,
+      String expectedAccount,
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
@@ -540,67 +575,107 @@ final class P12CashShop {
       return true;
     }
     if (opcode == OP_CASHSHOP_BUY_CUSTOM) {
-      return purchaseCustomPackage(stateDao, characterId, packet, overrides);
+      return purchaseCustomPackage(stateDao, characterId, expectedAccount, packet, overrides);
     }
     if (opcode == OP_CASHSHOP_EXPAND_SOUL) {
-      return purchaseSoulExpansion(stateDao, characterId, overrides);
+      return purchaseSoulExpansion(stateDao, characterId, expectedAccount, overrides);
     }
     if (opcode == OP_CASHSHOP_BUY_BATTLE_PASS) {
       long productId = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
-      return purchaseBattlePass(stateDao, characterId, productId, overrides);
+      return purchaseBattlePass(stateDao, characterId, expectedAccount, productId, overrides);
     }
-    return handleCashShopExtraEntitlements(stateDao, characterId, opcode, packet, overrides);
+    return handleCashShopExtraEntitlements(
+        stateDao, characterId, expectedAccount, opcode, packet, overrides);
   }
 
   private static boolean handleCashShopExtraEntitlements(
       P12WaveStateDao stateDao,
       int characterId,
+      String expectedAccount,
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
     if (opcode == OP_CASHSHOP_ADD_PLAYER_SLOT) {
       P12EntitlementTransactions.EntitlementPurchase purchased =
           P12EntitlementTransactions.purchaseEntitlementAtomic(
-              stateDao, characterId, opcode, 0L, "premium_player_slot", 0L, null, 0, PLAYER_SLOT_QUOTA);
+              stateDao,
+              characterId,
+              opcode,
+              0L,
+              "premium_player_slot",
+              0L,
+              null,
+              0,
+              PLAYER_SLOT_QUOTA,
+              expectedAccount);
       if (purchased == null) {
         overrides.put("Result", 1);
         return true;
       }
       overrides.put("PremiumPlayerSlot", (long) purchased.quantity());
+      markWalletSync(overrides, purchased);
       return true;
     }
     if (opcode == OP_CASHSHOP_EXPAND_AVATAR_QS) {
-      return purchaseAvatarQuickSlotExpand(stateDao, characterId, overrides);
+      return purchaseAvatarQuickSlotExpand(stateDao, characterId, expectedAccount, overrides);
     }
     if (opcode == OP_CASHSHOP_BANK_EXPAND) {
       return purchaseSimpleQuotaEntitlement(
-          stateDao, characterId, opcode, 0L, "bank_capacity", 8, BANK_EXPAND_QUOTA, overrides);
+          stateDao,
+          characterId,
+          expectedAccount,
+          opcode,
+          0L,
+          "bank_capacity",
+          8,
+          BANK_EXPAND_QUOTA,
+          overrides);
     }
     if (opcode == OP_CASHSHOP_PLANT_SLOT) {
       return purchaseSimpleQuotaEntitlement(
-          stateDao, characterId, opcode, 0L, "plant_slot_capacity", 1, PLANT_SLOT_QUOTA, overrides);
+          stateDao,
+          characterId,
+          expectedAccount,
+          opcode,
+          0L,
+          "plant_slot_capacity",
+          1,
+          PLANT_SLOT_QUOTA,
+          overrides);
     }
     if (opcode == OP_CASHSHOP_MULTI_PET) {
       return purchaseSimpleQuotaEntitlement(
-          stateDao, characterId, opcode, 0L, null, 0, MULTI_PET_QUOTA, overrides);
+          stateDao,
+          characterId,
+          expectedAccount,
+          opcode,
+          0L,
+          null,
+          0,
+          MULTI_PET_QUOTA,
+          overrides);
     }
     if (opcode == OP_CASHSHOP_CONTRACT_EXTEND) {
-      return purchaseContractExtend(stateDao, characterId, packet, overrides);
+      return purchaseContractExtend(stateDao, characterId, expectedAccount, packet, overrides);
     }
     if (opcode == OP_CASHSHOP_VIP_STEP_UP) {
-      return purchaseVipStepUp(stateDao, characterId, packet, overrides);
+      return purchaseVipStepUp(stateDao, characterId, expectedAccount, packet, overrides);
     }
     if (opcode == OP_CASHSHOP_VIP_BOOST) {
-      return purchaseVipBoost(stateDao, characterId, packet, overrides);
+      return purchaseVipBoost(stateDao, characterId, expectedAccount, packet, overrides);
     }
     if (opcode == OP_CASHSHOP_PERIOD_PKG) {
-      return purchasePeriodPackage(stateDao, characterId, packet, overrides);
+      return purchasePeriodPackage(stateDao, characterId, expectedAccount, packet, overrides);
     }
     return false;
   }
 
   private static boolean purchaseContractExtend(
-      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      String expectedAccount,
+      Packet packet,
+      Map<String, Object> overrides) {
     long oidProduct = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
     var spec = P12EntitlementCatalogGuard.directSpecFor(OP_CASHSHOP_CONTRACT_EXTEND, oidProduct);
     if (spec == null) {
@@ -629,13 +704,19 @@ final class P12CashShop {
                 long vipExpMs = Math.max(effectiveExpiresAt, Math.multiplyExact(contractExpSec, 1000L));
                 syncAccountVipExpireInTx(conn, accountId, vipExpMs, false);
               }
-            });
+            },
+            expectedAccount);
     overrides.put("Result", purchased == null ? 1 : 0);
+    markWalletSync(overrides, purchased);
     return true;
   }
 
   private static boolean purchaseVipStepUp(
-      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      String expectedAccount,
+      Packet packet,
+      Map<String, Object> overrides) {
     long oidProduct = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
     var spec = P12EntitlementCatalogGuard.directSpecFor(OP_CASHSHOP_VIP_STEP_UP, oidProduct);
     if (spec == null) {
@@ -651,13 +732,19 @@ final class P12CashShop {
             "vip_step_up:" + oidProduct,
             0L,
             null,
-            (conn, accountId, ignoredExp) -> upgradeVipStepInTx(conn, accountId, spec.targetVipStep()));
+            (conn, accountId, ignoredExp) -> upgradeVipStepInTx(conn, accountId, spec.targetVipStep()),
+            expectedAccount);
     overrides.put("Result", purchased == null ? 1 : 0);
+    markWalletSync(overrides, purchased);
     return true;
   }
 
   private static boolean purchasePeriodPackage(
-      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      String expectedAccount,
+      Packet packet,
+      Map<String, Object> overrides) {
     long oidProduct = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
     var spec = P12EntitlementCatalogGuard.periodPackageSpec(oidProduct);
     if (spec == null) {
@@ -675,8 +762,10 @@ final class P12CashShop {
               P12EntitlementTransactions.insertPeriodPackageScheduleInTx(
                   connection, characterId, oidProduct, spec, now);
               return null;
-            });
+            },
+            expectedAccount);
     overrides.put("Result", purchased == null ? 1 : 0);
+    markWalletSync(overrides, purchased);
     return true;
   }
 
@@ -724,7 +813,11 @@ final class P12CashShop {
   }
 
   private static boolean purchaseVipBoost(
-      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      String expectedAccount,
+      Packet packet,
+      Map<String, Object> overrides) {
     long oidProduct = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
     long durationMs = THIRTY_DAYS_MS;
     if (oidProduct > 0L) {
@@ -747,7 +840,8 @@ final class P12CashShop {
             durationMs,
             VIP_BOOST_QUOTA,
             (conn, accountId, effectiveExpiresAt) ->
-                syncAccountVipExpireInTx(conn, accountId, effectiveExpiresAt, true));
+                syncAccountVipExpireInTx(conn, accountId, effectiveExpiresAt, true),
+            expectedAccount);
     if (purchased == null) {
       overrides.put("Result", 1);
       overrides.put("BoostExpiredTime", 0L);
@@ -755,6 +849,7 @@ final class P12CashShop {
     }
     overrides.put("Result", 0);
     overrides.put("BoostExpiredTime", toAppleDateTimeMicros(purchased.expiresAt()));
+    markWalletSync(overrides, purchased);
     return true;
   }
 
@@ -848,6 +943,7 @@ final class P12CashShop {
   private static boolean purchaseSimpleQuotaEntitlement(
       P12WaveStateDao stateDao,
       int characterId,
+      String expectedAccount,
       int opcode,
       long expiresAt,
       String progKey,
@@ -857,39 +953,64 @@ final class P12CashShop {
     String key = "entitlement_" + Integer.toHexString(opcode);
     P12EntitlementTransactions.EntitlementPurchase purchased =
         P12EntitlementTransactions.purchaseEntitlementAtomic(
-            stateDao, characterId, opcode, 0L, key, expiresAt, progKey, progDelta, quotaRule);
+            stateDao,
+            characterId,
+            opcode,
+            0L,
+            key,
+            expiresAt,
+            progKey,
+            progDelta,
+            quotaRule,
+            expectedAccount);
     overrides.put("Result", purchased == null ? 1 : 0);
+    markWalletSync(overrides, purchased);
     return true;
   }
 
   private static boolean purchaseCustomPackage(
-      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      String expectedAccount,
+      Packet packet,
+      Map<String, Object> overrides) {
     if (!P12MarketAudit.enforceRuntimeArbitrageGuard(stateDao)) {
       overrides.put("Result", "ARBITRAGE_BLOCKED");
       return true;
     }
     long oid = packet.bodyLength() >= 4 ? new PacketReader(packet.body()).u32() : 0L;
+    if (oid <= 0L) {
+      overrides.put("Result", "PAYMENT_REQUIRED");
+      return true;
+    }
     P12EntitlementTransactions.EntitlementPurchase purchased =
         P12EntitlementTransactions.purchaseEntitlementAtomic(
             stateDao,
             characterId,
             OP_CASHSHOP_BUY_CUSTOM,
             oid,
-            "custom_package",
+            entitlementKeyForOpcode(OP_CASHSHOP_BUY_CUSTOM, oid),
             0L,
             null,
             0,
-            P12EntitlementTransactions.PreferenceWrite.fixed("cashshop_custom_pkg", "PURCHASED"));
+            P12EntitlementTransactions.PreferenceWrite.fixed("cashshop_custom_pkg", "PURCHASED"),
+            null,
+            expectedAccount);
     if (purchased == null) {
       overrides.put("Result", "PAYMENT_REQUIRED");
       return true;
     }
     overrides.put("Result", "OK");
+    markWalletSync(overrides, purchased);
     return true;
   }
 
   private static boolean purchaseBattlePass(
-      P12WaveStateDao stateDao, int characterId, long productId, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      String expectedAccount,
+      long productId,
+      Map<String, Object> overrides) {
     if (stateDao == null || characterId <= 0 || productId <= 0L) {
       overrides.put("Result", 1);
       overrides.put("OidProduct", 0);
@@ -928,13 +1049,15 @@ final class P12CashShop {
                   BattlePassRewardService.PAID_GRADE,
                   true);
               return null;
-            });
+            },
+            expectedAccount);
     if (purchased == null) {
       overrides.put("Result", 1);
       overrides.put("OidProduct", 0);
       return true;
     }
     overrides.put("OidProduct", (int) productId);
+    markWalletSync(overrides, purchased);
     return true;
   }
 
@@ -943,7 +1066,10 @@ final class P12CashShop {
   }
 
   private static boolean purchaseSoulExpansion(
-      P12WaveStateDao stateDao, int characterId, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      String expectedAccount,
+      Map<String, Object> overrides) {
     long blockExpiration = currentBlockExpiration();
     P12EntitlementTransactions.PreferenceWrite preference =
         P12EntitlementTransactions.PreferenceWrite.fromProgress("soul_capacity", 16, 8);
@@ -963,7 +1089,8 @@ final class P12CashShop {
               P12EntitlementTransactions.syncSoulCapacityInTx(
                   connection, characterId, 16, blockExpiration);
               return null;
-            });
+            },
+            expectedAccount);
     if (purchased == null) {
       overrides.put("Result", 1);
       overrides.put("BlockExpiration", 0L);
@@ -972,11 +1099,15 @@ final class P12CashShop {
     overrides.put("Result", 0);
     overrides.put("SoulCapacity", (long) (16 + purchased.progressedValue()));
     overrides.put("BlockExpiration", blockExpiration);
+    markWalletSync(overrides, purchased);
     return true;
   }
 
   private static boolean purchaseAvatarQuickSlotExpand(
-      P12WaveStateDao stateDao, int characterId, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      String expectedAccount,
+      Map<String, Object> overrides) {
     long blockExpiration = currentBlockExpiration();
     P12EntitlementTransactions.EntitlementPurchase purchased =
         P12EntitlementTransactions.purchaseEntitlementAtomic(
@@ -989,7 +1120,8 @@ final class P12CashShop {
             "avatar_quickslot_capacity",
             8,
             null,
-            AVATAR_QS_QUOTA);
+            AVATAR_QS_QUOTA,
+            expectedAccount);
     if (purchased == null) {
       overrides.put("Result", 1);
       overrides.put("BlockExpiration", 0L);
@@ -997,6 +1129,7 @@ final class P12CashShop {
     }
     overrides.put("Result", 0);
     overrides.put("BlockExpiration", blockExpiration);
+    markWalletSync(overrides, purchased);
     return true;
   }
 
@@ -1016,6 +1149,9 @@ final class P12CashShop {
         P12EconomyService.RebateClaimResult claim =
             P12EntitlementTransactions.claimPendingRebatesAtomic(stateDao, characterId, targetLedgerId);
         resultCode = claim.resultCode();
+        if (claim.claimed()) {
+          overrides.put(P12StockSaveBridge.STOCK_CASH_SYNC_KEY, Boolean.TRUE);
+        }
       }
     }
     P12EntitlementTransactions.PointRefundSnapshot snapshot =
