@@ -24,8 +24,10 @@ import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.zenith.PetFoodSelection;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.feature.PetAndServantLifecycleService.AutoFeedResult;
 import org.jfzr.feature.PetAndServantLifecycleService.AutoFeedStatus;
+import org.jfzr.feature.PetAndServantLifecycleService.AutoFeedTickResult;
 import org.jfzr.feature.PetAndServantLifecycleService.EvolveRule;
 import org.jfzr.feature.PetAndServantLifecycleService.LifecycleRules;
 import org.jfzr.feature.PetAndServantLifecycleService.PetInstance;
@@ -179,9 +181,78 @@ public final class PetAutoFeedRegression {
       require(countItem(reopened, CHAR_ALICE, FOOD_ID) == 1, "relogin reads back food stack consistently");
     }
 
+    verifyCombinedTickEntry(rules);
+
     System.out.println(
         "PetAutoFeedRegression PASS: PetFoodSelection CRUD, 0xC452 wire/close contracts, "
-            + "auto-feed threshold/exhaustion/disable, and relogin consistency verified");
+            + "auto-feed threshold/exhaustion/disable, combined tick, and relogin consistency verified");
+  }
+
+  private static void verifyCombinedTickEntry(LifecycleRules rules) throws Exception {
+    Path tickDb = Files.createTempFile("p19-pet-autofeed-tick-", ".db");
+    P12PetTransformBridge.setRulesForTest(rules);
+    try (Database db = new Database(tickDb.toString(), SoloBalance.VANILLA)) {
+      bootstrapTables(db);
+      P12WaveStateDao stateDao = new P12WaveStateDao(db);
+      PetAndServantLifecycleService service = new PetAndServantLifecycleService(db, rules);
+      PetAndServantLifecycleService.ensureSchema(db);
+      Session alice = testSession(CHAR_ALICE, "Alice");
+
+      // Expired food in slot 0, negative-slot food in slot -1, valid food in slot 2 (tab=9, count=1)
+      insertItemWithExpire(db, CHAR_ALICE, 0, FOOD_ID, 5, 5, 9, "2000-01-01 00:00:00");
+      insertItemWithExpire(db, CHAR_ALICE, -1, FOOD_ID, 5, 5, 9, "");
+      insertItemWithExpire(db, CHAR_ALICE, 2, FOOD_ID, 5, 1, 9, "");
+
+      service.hatchOrAdoptPet(CHAR_ALICE, PET_SERIAL, "Pet_Wolf_Tick");
+      service.setSummoned(CHAR_ALICE, PET_SERIAL, true);
+      assertDispatch(stateDao, alice, RoleListBuilder.wstr(FOOD_ID), 0, FOOD_ID, "tick select food");
+
+      // 1. Above threshold: 60 -> 45 (>= 40%)
+      AutoFeedTickResult above =
+          P12PetTransformBridge.tickSummonedPetSatietyAndAutoFeed(stateDao, CHAR_ALICE, 15);
+      require(above.autoFeed().status() == AutoFeedStatus.ABOVE_THRESHOLD, "tick above threshold");
+      require(above.autoFeed().pet().orElseThrow().satiety() == 45, "tick deducted 60 -> 45");
+      require(above.syncedSlots().isEmpty(), "no synced slots above threshold");
+
+      // 2. Below threshold: 45 -> 35 (< 40%) -> consumes valid slot 2, skips expired/negative slots -> 35 + 30 = 65
+      AutoFeedTickResult fed =
+          P12PetTransformBridge.tickSummonedPetSatietyAndAutoFeed(stateDao, CHAR_ALICE, 10);
+      require(fed.autoFeed().status() == AutoFeedStatus.FED, "tick auto-fed below threshold");
+      require(fed.autoFeed().pet().orElseThrow().satiety() == 65, "tick restored 35 + 30 = 65");
+      require(
+          fed.syncedSlots().equals(List.of(new InventorySlotSync(9, 2, 0))),
+          "tick synced exact valid food slot (tab=9, slot=2)");
+
+      // 3. Idempotent re-tick with 0 loss does not double-feed
+      AutoFeedTickResult idempotent =
+          P12PetTransformBridge.tickSummonedPetSatietyAndAutoFeed(stateDao, CHAR_ALICE, 0);
+      require(idempotent.autoFeed().status() == AutoFeedStatus.ABOVE_THRESHOLD, "idempotent 0-loss tick");
+      require(idempotent.autoFeed().pet().orElseThrow().satiety() == 65, "satiety unchanged on idempotent tick");
+      require(idempotent.syncedSlots().isEmpty(), "no synced slots on idempotent tick");
+
+      // 4. Exhausted valid food (only expired & negative-slot rows remain): 65 -> 30 -> INSUFFICIENT_FOOD
+      AutoFeedTickResult insufficient =
+          P12PetTransformBridge.tickSummonedPetSatietyAndAutoFeed(stateDao, CHAR_ALICE, 35);
+      require(
+          insufficient.autoFeed().status() == AutoFeedStatus.INSUFFICIENT_FOOD,
+          "tick returns INSUFFICIENT_FOOD when only expired/negative slots remain");
+      require(insufficient.autoFeed().pet().orElseThrow().satiety() == 30, "satiety 65 -> 30 persisted");
+      require(insufficient.syncedSlots().isEmpty(), "no synced slots on insufficient food");
+
+      // 5. Restock valid food & clear auto-feed config -> NOT_CONFIGURED, restocked food untouched
+      insertItemWithExpire(db, CHAR_ALICE, 3, FOOD_ID, 5, 2, 9, "");
+      assertDispatch(stateDao, alice, RoleListBuilder.wstr(""), 0, "", "tick clear auto food");
+      AutoFeedTickResult cleared =
+          P12PetTransformBridge.tickSummonedPetSatietyAndAutoFeed(stateDao, CHAR_ALICE, 5);
+      require(cleared.autoFeed().status() == AutoFeedStatus.NOT_CONFIGURED, "tick returns NOT_CONFIGURED after clear");
+      require(cleared.autoFeed().pet().orElseThrow().satiety() == 25, "satiety 30 -> 25 persisted");
+      require(cleared.syncedSlots().isEmpty(), "no synced slots after clear");
+    } finally {
+      P12PetTransformBridge.resetRulesForTest();
+      Files.deleteIfExists(tickDb);
+      Files.deleteIfExists(Path.of(tickDb + "-wal"));
+      Files.deleteIfExists(Path.of(tickDb + "-shm"));
+    }
   }
 
   private static void assertDispatch(
@@ -233,7 +304,8 @@ public final class PetAutoFeedRegression {
             durability REAL NOT NULL DEFAULT 100.0,
             stack_count INTEGER NOT NULL,
             equipped INTEGER NOT NULL DEFAULT 0,
-            tab INTEGER NOT NULL DEFAULT 0
+            tab INTEGER NOT NULL DEFAULT 0,
+            expire_time TEXT DEFAULT ''
           )
           """);
       st.execute(
@@ -259,10 +331,23 @@ public final class PetAutoFeedRegression {
   private static void insertItem(
       Database db, int characterId, int slotIndex, String itemId, int itemRowId, int count, int tab)
       throws Exception {
+    insertItemWithExpire(db, characterId, slotIndex, itemId, itemRowId, count, tab, "");
+  }
+
+  private static void insertItemWithExpire(
+      Database db,
+      int characterId,
+      int slotIndex,
+      String itemId,
+      int itemRowId,
+      int count,
+      int tab,
+      String expireTime)
+      throws Exception {
     String sql =
         """
-        INSERT INTO character_inventory(character_id, slot_index, item_id, item_row_id, stack_count, equipped, tab)
-        VALUES (?, ?, ?, ?, ?, 0, ?)
+        INSERT INTO character_inventory(character_id, slot_index, item_id, item_row_id, stack_count, equipped, tab, expire_time)
+        VALUES (?, ?, ?, ?, ?, 0, ?, ?)
         """;
     try (Connection conn = db.open();
         PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -272,6 +357,7 @@ public final class PetAutoFeedRegression {
       ps.setInt(4, itemRowId);
       ps.setInt(5, count);
       ps.setInt(6, tab);
+      ps.setString(7, expireTime);
       ps.executeUpdate();
     }
   }
