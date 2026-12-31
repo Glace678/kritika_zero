@@ -449,7 +449,7 @@ public final class InventoryActionDao {
     cleanupOrphanEquipGivenNamesInTx(connection, characterId);
   }
 
-  private static void cleanupOrphanEquipGivenNamesInTx(Connection connection, int characterId)
+  private static void cleanupOrphanEquipGivenNamesInTx(Connection connection, long characterId)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "p12_equipment_given_name")
         || !TradeModels.tableExists(connection, "character_inventory")

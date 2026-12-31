@@ -659,7 +659,7 @@ public final class AdminControlPlaneRegression {
             200);
 
         post("/api/login", null, "user=admin&password=" + TEST_PASSWORD, httpsOrigin, 403);
-        String httpsGet = rawHttpGet(port, "127.0.0.1:" + port, httpsOrigin);
+        httpsGet = rawHttpGet(port, "127.0.0.1:" + port, httpsOrigin);
         check(httpsGet.startsWith("HTTP/1.1 403"), "default secureCookie=false rejects https origin");
         check(
             rawHttpGet(port, "127.0.0.1", null).startsWith("HTTP/1.1 403"),

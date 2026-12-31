@@ -132,7 +132,7 @@ public final class AdminControlPlane implements AutoCloseable {
     check(port >= 1024 && port <= 65535, "port_range");
     check(isValidIpv4(bind), "bind_host");
     String allowCidr = resolveAllowCidr(bind);
-    String adminHost = resolveAdminHost(bind);
+    String adminHost = resolveAdminHost(bind, secureCookie);
     PublicOrigin publicOrigin = resolvePublicOrigin(bind, adminHost, secureCookie);
     var secrets = new HashMap<String, char[]>();
     for (String name : List.of("admin", "operator", "viewer")) {

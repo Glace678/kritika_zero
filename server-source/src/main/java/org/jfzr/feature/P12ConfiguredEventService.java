@@ -209,7 +209,7 @@ public final class P12ConfiguredEventService {
       grantedQty = itemQty;
     }
     boolean goldUpdated =
-        P12EventRewardSupport.grantGoldIfSupported(connection, characterId, goldReward);
+        P12EventRewardSupport.grantGoldStrict(connection, characterId, goldReward);
     if (!changes.isEmpty() || goldUpdated) {
       P12EventRewardSupport.insertRewardLedger(
           connection,
@@ -369,49 +369,5 @@ public final class P12ConfiguredEventService {
     }
     int tier = Math.max(1, (level + 9) / 10);
     return Math.min(DEFAULT_PRESENT_DAILY_LIMIT, tier);
-  }
-
-  private FatigueOutcome executeFatigueSupplyInTx(
-      Connection connection, int characterId, String businessDay, long nowMillis)
-      throws SQLException {
-    boolean claimed =
-        P12EventRewardSupport.consumeDailyQuota(
-            connection,
-            characterId,
-            P12EventConfigStore.EVENT_KEY_FATIGUE,
-            businessDay,
-            1,
-            1,
-            nowMillis);
-    if (!claimed) {
-      return new FatigueOutcome(false, List.of(), false);
-    }
-    List<FeatureDb.InventoryChange> changes = List.of();
-    String grantedItem = "";
-    int grantedQty = 0;
-    String usableItem =
-        P12EventRewardSupport.findFirstUsableItem(connection, FATIGUE_SUPPLY_CANDIDATES);
-    if (!usableItem.isEmpty()) {
-      changes = P12EventRewardSupport.grantItemStrict(connection, characterId, usableItem, 1);
-      grantedItem = usableItem;
-      grantedQty = 1;
-    }
-    boolean goldUpdated =
-        P12EventRewardBridge.grantGoldStrictInTx(connection, characterId, FATIGUE_SUPPLY_GOLD);
-    if (changes.isEmpty() && !goldUpdated) {
-      throw new BusinessRejectionException("fatigue event reward catalog unavailable");
-    }
-    P12EventRewardSupport.insertRewardLedger(
-        connection,
-        characterId,
-        P12EventSessionService.OP_EVENT_FATIGUE,
-        P12EventConfigStore.EVENT_KEY_FATIGUE,
-        0L,
-        1,
-        grantedItem,
-        grantedQty,
-        P12EventRewardSupport.STATUS_GRANTED,
-        nowMillis);
-    return new FatigueOutcome(true, changes, goldUpdated);
   }
 }

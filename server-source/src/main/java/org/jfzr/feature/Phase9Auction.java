@@ -795,7 +795,6 @@ public final class Phase9Auction {
     long fee = calculateFee(listing.currentBid(), listing.feeBps());
     long net = Math.subtractExact(listing.currentBid(), fee);
     exec(conn, "UPDATE auction_bids SET status='WON' WHERE listing_id=? AND status='ACTIVE'", listing.listingId());
-    EscrowedItemSpec spec = loadListingSpec(conn, listing.listingId());
     EscrowedItemSpec mailSafe = resolveAuctionUidForMail(conn, listing.listingId(), spec);
     MailService.deliverEscrowedItem(
         conn, listing.currentBidderId(), "auction:win:" + listing.listingId(), "竞拍成功",

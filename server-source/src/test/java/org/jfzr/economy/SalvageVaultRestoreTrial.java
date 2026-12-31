@@ -54,6 +54,8 @@ public final class SalvageVaultRestoreTrial {
           ? Path.of(args[1]).toAbsolutePath().normalize()
           : Path.of("resource-minimal").toAbsolutePath().normalize();
       runEnchantAndJewelRegression(resource);
+      return;
+    }
     if (args.length == 0
         || ((args.length == 1 || args.length == 2) && args[0].equals("--expired-material-filter"))) {
       Path resource = (args.length == 2 ? Path.of(args[1]) : Path.of("resource-minimal"))

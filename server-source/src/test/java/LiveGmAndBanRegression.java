@@ -5842,6 +5842,9 @@ public final class LiveGmAndBanRegression {
       ok(
           FairPlayRiskRegistry.size(dbA) == 1,
           "FP-4 char unban resets char:<id> entry while preserving other account entry");
+    }
+  }
+
   private static void verifyEditQuotaRestartRollbackAndExpiryConsistency(
       Path dir, SessionManager sessions) throws Exception {
     var client = HttpClient.newHttpClient();

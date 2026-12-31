@@ -359,11 +359,7 @@ public final class SahBvh {
             if (!clipAxis(bounds[offset + 4], bounds[offset + 5], halfZ, originZ, velocityZ)) {
                 return Double.POSITIVE_INFINITY;
             }
-            double first = axisEntry(zLow, zHigh, bounds[offset + 4], bounds[offset + 5], halfZ, originZ, velocityZ);
-            double last = axisExit(zLow, zHigh, bounds[offset + 4], bounds[offset + 5], halfZ, originZ, velocityZ);
-            entry = first > entry ? first : entry;
-            exit = last < exit ? last : exit;
-            return entry > exit ? Double.POSITIVE_INFINITY : entry;
+            return axisEntry;
         }
 
         private static double axisEntry(double low, double high, double minBound, double maxBound,

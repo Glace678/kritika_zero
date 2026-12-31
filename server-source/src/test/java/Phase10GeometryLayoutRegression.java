@@ -20,6 +20,8 @@ import org.jfzr.physics.geometry.Vec3;
  */
 public final class Phase10GeometryLayoutRegression {
   // 修复 ±Double.MAX_VALUE 跨零差值溢出后，verifyAxisEdges 中 4 条极值跨零用例由误判 +Infinity 修正为精确命中 2.0，其余 48,060 条逐比特不变。
+  private static final String REGULAR_SCENES_LAYOUT =
+      "14e61ea95701d99b79d02d8b80463e1e4e30fa40c7928e67267d002f9062d737";
   private static final String INITIAL_LAYOUT =
       "b028ff7542a9bfc15a13b86e7e2a58ffce6d9faa35e7551eb60d5e6c1e0c6408";
   private static final ByteBuffer ONE = ByteBuffer.allocate(Long.BYTES);

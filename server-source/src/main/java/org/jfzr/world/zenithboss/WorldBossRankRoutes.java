@@ -11,6 +11,8 @@ import java.nio.ByteOrder;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -53,6 +55,7 @@ public final class WorldBossRankRoutes {
   private static volatile CatalogSnapshot cachedCatalog;
 
   private record CatalogSnapshot(Path root, Optional<WorldBossCatalog> catalog) {}
+  private record GuildRankSummary(int rank, long totalGuilds, long contribution) {}
 
   private WorldBossRankRoutes() {}
 
@@ -203,42 +206,32 @@ public final class WorldBossRankRoutes {
     WorldBossService.BossInstance inst = opt.get();
     long clampedHp = Math.min(inst.currentHp(), 0xFFFF_FFFFL);
     overrides.put("Hp", clampedHp);
-    WorldBossCatalog catalog = loadConfiguredCatalog().orElse(null);
-    if (catalog == null || !catalog.enabled()) {
+    WorldBossCatalog activeCatalog = catalog != null ? catalog : loadConfiguredCatalog().orElse(null);
+    if (activeCatalog == null || !activeCatalog.enabled()) {
       overrides.put("Result", WorldBossQueries.ERR_CATALOG_UNAVAILABLE);
       return;
     }
     try {
       WorldBossService.RewardClaimResult res =
-          WorldBossService.claimReward(db, inst.instanceId(), characterId, catalog, now);
-      overrides.put("Result", mapClaimResultCode(res));
+          WorldBossService.claimReward(db, inst.instanceId(), characterId, activeCatalog, now);
+      if (res.claimed()) {
+        putClaimResult(overrides, WorldBossQueries.RESULT_OK, clampedHp);
+      } else if ("no_contribution".equals(res.reason()) && superseded) {
+        putClaimResult(overrides, WorldBossQueries.ERR_WINDOW_SUPERSEDED, clampedHp);
+      } else {
+        putClaimResult(overrides, mapClaimResultCode(res), clampedHp);
+      }
     } catch (SQLException | IllegalArgumentException failure) {
       log.warn("WorldBoss reward claim failed char={} inst={}", characterId, inst.instanceId(), failure);
-      overrides.put("Result", 6);
+      putClaimResult(overrides, WorldBossQueries.ERR_INTERNAL, clampedHp);
     }
-    WorldBossService.RewardClaimResult res =
-        WorldBossService.claimReward(db, inst.instanceId(), characterId, catalog, now);
+  }
+
+  private static int mapClaimResultCode(WorldBossService.RewardClaimResult res) {
     if (res.claimed()) {
-      putClaimResult(overrides, WorldBossQueries.RESULT_OK, clampedHp);
-      return;
+      return WorldBossQueries.RESULT_OK;
     }
-    if ("no_contribution".equals(res.reason()) && superseded) {
-      putClaimResult(overrides, WorldBossQueries.ERR_WINDOW_SUPERSEDED, clampedHp);
-      return;
-    }
-    if ("not_finished".equals(res.reason())) {
-      return 3;
-    }
-    if ("no_contribution".equals(res.reason())) {
-      return 4;
-    }
-    if ("inventory_full".equals(res.reason())) {
-      return 5;
-    }
-    if ("catalog_unavailable".equals(res.reason())) {
-      return WorldBossQueries.ERR_CATALOG_UNAVAILABLE;
-    }
-    return 1;
+    return mapClaimErrorCode(res.reason());
   }
 
   private static void fillContributionList(
@@ -287,10 +280,10 @@ public final class WorldBossRankRoutes {
       overrides.put("ClassType", inst.finishClassType());
       overrides.put("IsOvercome", "KILLED".equals(inst.status()));
       overrides.put("UpdateTime", WorldBossQueries.toDotNetTicks(updateEpoch));
-      overrides.put("Rank_10", (long) WorldBossRewards.contributionRank(conn, instanceId, cid));
+      overrides.put("Rank_10", (long) WorldBossRewards.contributionRank(conn, instanceId, characterId));
       overrides.put("TotalRank_11", WorldBossService.contributorCount(conn, instanceId));
-      overrides.put("Contribute_12", WorldBossService.playerDamage(conn, instanceId, cid));
-      long guildId = WorldBossService.playerGuildId(conn, instanceId, cid);
+      overrides.put("Contribute_12", WorldBossService.playerDamage(conn, instanceId, characterId));
+      long guildId = WorldBossService.playerGuildId(conn, instanceId, characterId);
       WorldBossService.GuildDamageEntry guildRank =
           WorldBossService.guildRankFor(conn, instanceId, guildId);
       overrides.put("Rank_14", guildRank == null ? 0L : (long) guildRank.rank());
@@ -405,31 +398,20 @@ public final class WorldBossRankRoutes {
     Optional<Path> rootOpt = resolveResourceRoot();
     if (rootOpt.isEmpty()) {
       log.warn("WorldBoss catalog unavailable: resource root is not configured");
-  static Optional<WorldBossCatalog> loadConfiguredCatalog() {
-    String rootProp = System.getProperty("jfzr.resourceRoot");
-    if (rootProp == null || rootProp.isBlank()) {
-      rootProp = System.getProperty("jfzr.resource.root");
-    }
-    if (rootProp == null || rootProp.isBlank()) {
       return Optional.empty();
     }
     Path normalized = rootOpt.get();
-    Optional<WorldBossCatalog> cached = cachedCatalog;
-    if (normalized.equals(cachedCatalogRoot) && cached.isPresent()) {
-      return cached;
+    CatalogSnapshot snapshot = cachedCatalog;
+    if (snapshot != null && normalized.equals(snapshot.root())) {
+      return snapshot.catalog();
     }
     synchronized (CATALOG_LOCK) {
-      if (normalized.equals(cachedCatalogRoot) && cachedCatalog.isPresent()) {
-        return cachedCatalog;
+      snapshot = cachedCatalog;
+      if (snapshot != null && normalized.equals(snapshot.root())) {
+        return snapshot.catalog();
       }
       Optional<WorldBossCatalog> loaded = loadCatalogFromRoot(normalized);
-      if (loaded.isPresent() && loaded.get().enabled()) {
-        cachedCatalogRoot = normalized;
-        cachedCatalog = loaded;
-      } else if (normalized.equals(cachedCatalogRoot)) {
-        cachedCatalogRoot = null;
-        cachedCatalog = Optional.empty();
-      }
+      cachedCatalog = new CatalogSnapshot(normalized, loaded);
       return loaded;
     }
   }
@@ -475,6 +457,25 @@ public final class WorldBossRankRoutes {
     byte[] body = packet == null ? null : packet.body();
     if (body == null || body.length < 4) {
       return 0L;
+    }
+    return Integer.toUnsignedLong(ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN).getInt(0));
+  }
+
+  static ContainerPayload encodeIndividualRanks(List<WorldBossService.DamageEntry> rows) {
+    List<byte[]> items = new ArrayList<>(rows.size());
+    for (WorldBossService.DamageEntry row : rows) {
+      if (row.totalDamage() <= 0L) {
+        continue;
+      }
+      String name = row.playerName() == null ? "" : row.playerName();
+      items.add(new PacketWriter()
+          .u32(row.rank())
+          .u64(row.characterId())
+          .bytes(RoleListBuilder.wstr(name))
+          .u32(row.classType())
+          .u64(row.totalDamage())
+          .u64(row.guildId())
+          .toByteArray());
     }
     return items.isEmpty()
         ? ContainerPayload.arrayOf(List.of(), 0)

@@ -220,7 +220,7 @@ final class TradeSettlements {
         return existing;
       }
       expectedHash[0] = LOCKED_SNAPSHOT_HASH.get(id);
-      return evaluateTradeCommit(existing, beforeSnap, outcome, resultCode);
+      return evaluateTradeCommit(existing, expectedHash[0], beforeSnap, outcome, resultCode);
     });
     if (outcome[0] == null) {
       overrides.put("Result", resultCode[0]);
@@ -277,13 +277,10 @@ final class TradeSettlements {
       overrides.put("Result", resultCode);
       return;
     }
-    P12StockSaveBridge.Outcome stockOutcome = commitWithSnapshotHash(
-        stateDao, beforeSnap, outcome, quantities, expectedHash);
     P12StockSaveBridge.Outcome stockOutcome;
     try {
-      stockOutcome = P12StockSaveBridge.commitBilateralTradeAtomic(stateDao, beforeSnap, outcome,
-          TradeEscrowBook.joinUids(outcome.itemsA()), TradeEscrowBook.joinUids(outcome.itemsB()),
-          quantities);
+      stockOutcome = commitWithSnapshotHash(
+          stateDao, beforeSnap, outcome, quantities, expectedHash);
     } catch (RuntimeException | Error failure) {
       overrides.put("Result", 1);
       rollbackEscrowOnCommitFailure(stateDao, beforeSnap, failure);
@@ -323,6 +320,9 @@ final class TradeSettlements {
           quantities);
     } finally {
       LOCKED_SNAPSHOT_HASH.remove(beforeSnap.tradeId(), expectedHash);
+    }
+  }
+
   private static void rollbackEscrowOnCommitFailure(
       P12WaveStateDao stateDao, TradeEscrowState beforeSnap, Throwable primaryFailure) {
     try {

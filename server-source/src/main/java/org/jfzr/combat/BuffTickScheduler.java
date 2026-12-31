@@ -369,7 +369,7 @@ public final class BuffTickScheduler implements AutoCloseable {
     FloorKey key = new FloorKey(floor.ownerSerial(), floor.floorSerial());
     if (floor.endTimeMs() <= 0L) {
       removeFloorKey(key);
-      return;
+      return false;
     }
     long nowMs = effectiveNowMs();
     if (floor.endTimeMs() == Long.MAX_VALUE
@@ -392,6 +392,7 @@ public final class BuffTickScheduler implements AutoCloseable {
     }
     floors.put(key, floor);
     recordFloorOwnerActivity(floor.ownerSerial(), nowMs);
+    return true;
   }
 
   public synchronized boolean removeFloor(int ownerSerial, int floorSerial) {

@@ -91,6 +91,30 @@ public record Bounds3(Vec3 min, Vec3 max) {
         if (outsideStationary(xLow, xHigh, rawVx)) {
             return Double.POSITIVE_INFINITY;
         }
+        double yLow = min.y() - sweep.halfExtent.y() - sweep.origin.y();
+        double yHigh = max.y() + sweep.halfExtent.y() - sweep.origin.y();
+        double rawVy = sweep.velocity.y();
+        double vy = rawVy;
+        if (!Double.isFinite(yLow) || !Double.isFinite(yHigh)) {
+            yLow = min.y() * 0.25 - sweep.halfExtent.y() * 0.25 - sweep.origin.y() * 0.25;
+            yHigh = max.y() * 0.25 + sweep.halfExtent.y() * 0.25 - sweep.origin.y() * 0.25;
+            vy = rawVy * 0.25;
+        }
+        if (outsideStationary(yLow, yHigh, rawVy)) {
+            return Double.POSITIVE_INFINITY;
+        }
+        double zLow = min.z() - sweep.halfExtent.z() - sweep.origin.z();
+        double zHigh = max.z() + sweep.halfExtent.z() - sweep.origin.z();
+        double rawVz = sweep.velocity.z();
+        double vz = rawVz;
+        if (!Double.isFinite(zLow) || !Double.isFinite(zHigh)) {
+            zLow = min.z() * 0.25 - sweep.halfExtent.z() * 0.25 - sweep.origin.z() * 0.25;
+            zHigh = max.z() * 0.25 + sweep.halfExtent.z() * 0.25 - sweep.origin.z() * 0.25;
+            vz = rawVz * 0.25;
+        }
+        if (outsideStationary(zLow, zHigh, rawVz)) {
+            return Double.POSITIVE_INFINITY;
+        }
         double entry = Math.max(0, Math.max(
                 entryAxis(xLow, xHigh, min.x(), max.x(), sweep.halfExtent.x(), sweep.origin.x(), vx),
                 Math.max(
@@ -149,6 +173,17 @@ public record Bounds3(Vec3 min, Vec3 max) {
         return (scaledDiff > 0.0) == (speed > 0.0)
                 ? Double.POSITIVE_INFINITY
                 : Double.NEGATIVE_INFINITY;
+    }
+
+    static double safeDivide(double numerator, double denominator, double rawDenominator) {
+        if (denominator != 0.0) {
+            return numerator / denominator;
+        }
+        if (numerator == 0.0) {
+            return 0.0;
+        }
+        return (numerator > 0.0) == (rawDenominator > 0.0)
+                ? Double.POSITIVE_INFINITY : Double.NEGATIVE_INFINITY;
     }
 
     public record Sweep(Vec3 origin, Vec3 velocity, Vec3 halfExtent, double duration) {

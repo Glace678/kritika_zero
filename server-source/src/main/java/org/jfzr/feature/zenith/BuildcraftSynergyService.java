@@ -25,6 +25,8 @@ public final class BuildcraftSynergyService {
 
   public static boolean isValidNativeId(String id) {
     return id != null && SAFE_ID_PATTERN.matcher(id).matches();
+  }
+
   private static final Pattern VALID_ID_PATTERN =
       Pattern.compile("[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}");
 
@@ -143,6 +145,7 @@ public final class BuildcraftSynergyService {
           throw new IllegalArgumentException("ArchetypeRule requiredClassId must be a valid original ID");
         }
         requiredClassId = trimmedClass;
+      }
       if (activationBonus == null
           || !isWithinBonusBound(activationBonus.attackPower(), MAX_TOTAL_ATTACK_POWER)
           || !isWithinBonusBound(activationBonus.critRate(), MAX_CRIT_RATE)
@@ -224,7 +227,6 @@ public final class BuildcraftSynergyService {
     Set<String> items = normalizeIds(equippedItemIds);
     Set<String> skills = normalizeIds(equippedSkillIds);
     return evaluateNormalizedRules(items, skills, rules, null);
-    return evaluateNormalized(null, items, skills, rules);
   }
 
   public List<ArchetypeActivation> evaluateArchetypesAuthoritative(
@@ -243,15 +245,6 @@ public final class BuildcraftSynergyService {
     }
     if (characterLevel < 1 || characterLevel > 150) {
       throw new IllegalArgumentException("invalid character level");
-      StockBuildCatalog catalog) throws SQLException {
-    if (catalog == null) {
-      throw new IllegalArgumentException("StockBuildCatalog must not be null");
-    }
-    if (!isValidId(role) || !catalog.isClassRegistered(role)) {
-      throw new IllegalArgumentException("unknown or invalid character class: " + role);
-    }
-    if (characterLevel < 1 || characterLevel > 150) {
-      throw new IllegalArgumentException("characterLevel must be between 1 and 150");
     }
     if (rules == null || rules.isEmpty()) {
       return List.of();
@@ -264,19 +257,9 @@ public final class BuildcraftSynergyService {
 
   private static List<ArchetypeActivation> evaluateNormalizedRules(
       Set<String> items, Set<String> skills, List<ArchetypeRule> rules, String enforcedRole) {
-    Set<String> items =
-        catalog.filterAuthoritativeItemsForClass(role, characterLevel, equippedItemIds);
-    Set<String> skills = catalog.filterAuthoritativeSkillsForClass(role, equippedSkillIds);
-    return evaluateNormalized(role, items, skills, rules);
-  }
-
-  private List<ArchetypeActivation> evaluateNormalized(
-      String role, Set<String> items, Set<String> skills, List<ArchetypeRule> rules) {
     if (rules.size() > MAX_RULES) {
       throw new IllegalArgumentException("rules exceeds max size " + MAX_RULES);
     }
-    Set<String> items = normalizeIds(equippedItemIds, MAX_EQUIPPED_ITEMS, "equippedItemIds");
-    Set<String> skills = normalizeIds(equippedSkillIds, MAX_EQUIPPED_SKILLS, "equippedSkillIds");
     Set<String> seenRuleIds = new HashSet<>(rules.size());
     List<ArchetypeActivation> out = new ArrayList<>(rules.size());
     for (ArchetypeRule rule : rules) {
@@ -298,28 +281,12 @@ public final class BuildcraftSynergyService {
       boolean hasCondition = reqItems > 0 || reqSkills > 0;
       boolean activated =
           classMatched && hasCondition && matchedItems >= reqItems && matchedSkills >= reqSkills;
-      boolean classMatches =
-          role == null || rule.requiredClassId() == null || rule.requiredClassId().equals(role);
-      boolean hasCondition = reqItems > 0 || reqSkills > 0;
-      boolean activated =
-          classMatches && hasCondition && matchedItems >= reqItems && matchedSkills >= reqSkills;
       StatDelta bonus = activated ? sanitizeDelta(rule.activationBonus()) : StatDelta.ZERO;
       out.add(new ArchetypeActivation(
           rule.archetypeId(), rule.displayName(), activated,
           matchedItems, reqItems, matchedSkills, reqSkills, bonus));
     }
     return List.copyOf(out);
-  }
-
-  public BuildSnapshot evaluateWithRules(
-      Map<Dimension, StatDelta> inputs,
-      AppearanceSpec appearance,
-      Set<String> equippedItemIds,
-      Set<String> equippedSkillIds,
-      List<ArchetypeRule> rules) {
-    List<ArchetypeActivation> activations =
-        evaluateArchetypes(equippedItemIds, equippedSkillIds, rules);
-    return evaluateWithArchetypes(inputs, appearance, activations);
   }
 
   public BuildSnapshot evaluateWithArchetypes(
@@ -406,6 +373,9 @@ public final class BuildcraftSynergyService {
   }
 
   static Set<String> normalizeIds(Set<String> raw) {
+    return normalizeIds(raw, MAX_EQUIPPED_SKILLS, "ids");
+  }
+
   static Set<String> normalizeIds(Set<String> raw, int maxSize, String label) {
     if (raw == null || raw.isEmpty()) {
       return Set.of();
@@ -438,12 +408,6 @@ public final class BuildcraftSynergyService {
     return normalized;
   }
 
-  private static int countOverlap(Set<String> equipped, Set<String> required) {
-    if (equipped == null || equipped.isEmpty()) {
-      return 0;
-    }
-    Set<String> normalizedRequired = normalizeIds(required);
-    if (normalizedRequired.isEmpty()) {
   private static int countOverlap(Set<String> equipped, Set<String> normalizedRequired) {
     if (equipped == null || equipped.isEmpty()
         || normalizedRequired == null || normalizedRequired.isEmpty()) {

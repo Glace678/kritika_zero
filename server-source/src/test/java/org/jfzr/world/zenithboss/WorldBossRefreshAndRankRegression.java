@@ -409,7 +409,7 @@ public final class WorldBossRefreshAndRankRegression {
 
       // WorldBossRankRoutes path (uses wall clock, which is > end) must also anchor to windowEndEpoch.
       Map<String, Object> routeResOv = new LinkedHashMap<>();
-      WorldBossRankRoutes.handleRankSystemPacket(dao, 101, null, resReq, routeResOv);
+      WorldBossRankRoutes.handleRankSystemPacket(dao, 101, null, resReq, routeResOv, catalog, end.plusSeconds(300), false);
       var routeResDec = roundTrip(WorldBossQueries.OP_WB_RESULT, routeResOv);
       check(Long.valueOf(expectedTicks).equals(routeResDec.get("UpdateTime")),
           "WorldBossRankRoutes 0xB010 unkilled UpdateTime must equal toDotNetTicks(windowEndEpoch)");
@@ -431,7 +431,7 @@ public final class WorldBossRefreshAndRankRegression {
 
       // 0x7C2B WorldBossRankRoutes path also encodes Hp=5000 (Result=2 already claimed).
       Map<String, Object> routeClaimOv = new LinkedHashMap<>();
-      WorldBossRankRoutes.handleRankSystemPacket(dao, 101, null, claimReq, routeClaimOv);
+      WorldBossRankRoutes.handleRankSystemPacket(dao, 101, null, claimReq, routeClaimOv, catalog, end.plusSeconds(10), false);
       var routeClaimDec = roundTrip(WorldBossQueries.OP_WB_DMG_REWARD, routeClaimOv);
       check(Long.valueOf(5_000L).equals(routeClaimDec.get("Hp")),
           "0x7C2B WorldBossRankRoutes must encode Hp=5000, got " + routeClaimDec);

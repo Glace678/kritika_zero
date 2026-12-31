@@ -80,7 +80,7 @@ final class P12EntitlementCatalogGuard {
     if (!TradeModels.tableExists(connection, "direct_purchase_product")) {
       return null;
     }
-    CatalogOffer offer = lookupDirectOffer(connection, oidProduct).offer();
+    CatalogOffer offer = lookupDirectOffer(connection, 0, oidProduct).offer();
     if (offer == null || !offer.base().cashCurrency()) {
       return null;
     }

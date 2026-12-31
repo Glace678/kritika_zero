@@ -81,7 +81,7 @@ public final class SdbImporter {
         }
       } catch (Exception failure) {
         rows = committedRows;
-        rollbackImport(connection, failure);
+        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
         throw failure;
       }
     } catch (Exception failure) {

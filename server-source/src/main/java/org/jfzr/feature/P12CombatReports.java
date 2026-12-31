@@ -450,6 +450,8 @@ public final class P12CombatReports {
 
   private static boolean isOwnedBySession(Session session, int targetSerial) {
     return session != null && session.playerSerial() > 0 && targetSerial == session.playerSerial();
+  }
+
   private static void clearOwnerFloors(Session session, BuffTickScheduler buffs, long nowMs) {
     if (session == null || session.playerSerial() <= 0) {
       return;
@@ -483,24 +485,18 @@ public final class P12CombatReports {
       return false;
     }
     if (session == null || session.playerSerial() <= 0) {
-      CombatFloorEffects.warnOwnershipMismatch(opcode, 0, -1);
+      warnOwnershipMismatch(opcode, 0, -1);
       return true;
     }
-    int ownerSerial = session.playerSerial();
     PacketReader reader = new PacketReader(body);
     switch (opcode) {
-      case OP_DETACH_ALL -> applyDetachAll(reader, ownerSerial, state, buffs, nowMs);
-      case OP_DETACH_BY_ID ->
-          CombatFloorEffects.applyDetachById(reader, ownerSerial, state, buffs, nowMs);
-      case OP_DETACH -> applyDetachBySerial(reader, ownerSerial, state, buffs, nowMs);
-      case OP_DETACH_BY_CAT ->
-          CombatFloorEffects.applyDetachByCategory(reader, ownerSerial, state, buffs, nowMs);
-      case OP_REMOVE_FLOOR ->
-          CombatFloorEffects.applyRemoveFloor(reader, ownerSerial, state, buffs);
-      case OP_ADD_FLOOR ->
-          CombatFloorEffects.applyAddFloor(reader, ownerSerial, state, buffs, nowMs);
-      case OP_CHANGE_FLOOR ->
-          CombatFloorEffects.applyChangeFloor(reader, ownerSerial, state, buffs);
+      case OP_DETACH_ALL -> applyDetachAll(reader, session, state, buffs, nowMs);
+      case OP_DETACH_BY_ID -> applyDetachById(reader, session, state, buffs, nowMs);
+      case OP_DETACH -> applyDetachBySerial(reader, session, state, buffs, nowMs);
+      case OP_DETACH_BY_CAT -> applyDetachByCategory(reader, session, state, buffs, nowMs);
+      case OP_REMOVE_FLOOR -> applyRemoveFloor(reader, session, state, buffs);
+      case OP_ADD_FLOOR -> applyAddFloor(reader, session, state, buffs, nowMs);
+      case OP_CHANGE_FLOOR -> applyChangeFloor(reader, session, state, buffs);
       default -> {
         return false;
       }
@@ -508,9 +504,14 @@ public final class P12CombatReports {
     return true;
   }
 
+  private static void warnOwnershipMismatch(int opcode, int expected, int got) {
+    log.warn("[combat] Rejected buff/floor uplink 0x{}: expected owner={} got={}",
+        Integer.toHexString(opcode), expected, got);
+  }
+
   private static void applyDetachAll(
       PacketReader reader,
-      int ownerSerial,
+      Session session,
       ActorReportState state,
       BuffTickScheduler buffs,
       long nowMs) {
@@ -518,31 +519,141 @@ public final class P12CombatReports {
       return;
     }
     int targetSerial = (int) reader.u32();
-    reader.u8();
-    if (targetSerial != ownerSerial) {
-      CombatFloorEffects.warnOwnershipMismatch(OP_DETACH_ALL, ownerSerial, targetSerial);
-      return;
+    boolean detachGlobal = reader.u8() != 0;
+    if (isOwnedBySession(session, targetSerial)) {
+      state.buffDetachCount += buffs.detachAll(targetSerial, detachGlobal, nowMs);
+    } else {
+      warnOwnershipMismatch(OP_DETACH_ALL, session.playerSerial(), targetSerial);
     }
-    state.buffDetachCount += buffs.detachAll(ownerSerial, false, nowMs);
   }
 
-  private static void applyDetachBySerial(
+  private static void applyDetachById(
       PacketReader reader,
-      int ownerSerial,
+      Session session,
       ActorReportState state,
       BuffTickScheduler buffs,
       long nowMs) {
+    if (reader.remaining() < 6) {
+      return;
+    }
+    int targetSerial = (int) reader.u32();
+    if (!isOwnedBySession(session, targetSerial)) {
+      warnOwnershipMismatch(OP_DETACH_BY_ID, session.playerSerial(), targetSerial);
+      return;
+    }
+    String buffId = CombatReportValues.readWstrStrict(reader);
+    if (buffId == null) {
+      return;
+    }
+    int count = reader.remaining() >= 2 ? reader.u16() : 1;
+    state.buffDetachCount += buffs.detachById(targetSerial, buffId, Math.max(1, count), nowMs);
+  }
+
+  private static void applyDetachBySerial(
+      PacketReader reader, Session session, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
     if (reader.remaining() < 8) {
       return;
     }
     int targetSerial = (int) reader.u32();
     int buffSerial = (int) reader.u32();
-    if (targetSerial != ownerSerial) {
-      CombatFloorEffects.warnOwnershipMismatch(OP_DETACH, ownerSerial, targetSerial);
+    if (!isOwnedBySession(session, targetSerial)) {
+      warnOwnershipMismatch(OP_DETACH, session.playerSerial(), targetSerial);
       return;
     }
-    if (buffs.detachBySerial(ownerSerial, buffSerial, nowMs)) {
+    if (buffs.detachBySerial(targetSerial, buffSerial, nowMs)) {
       state.buffDetachCount++;
+    }
+  }
+
+  private static void applyDetachByCategory(
+      PacketReader reader, Session session, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
+    if (reader.remaining() < 6) {
+      return;
+    }
+    int targetSerial = (int) reader.u32();
+    if (!isOwnedBySession(session, targetSerial)) {
+      warnOwnershipMismatch(OP_DETACH_BY_CAT, session.playerSerial(), targetSerial);
+      return;
+    }
+    String category = CombatReportValues.readWstrStrict(reader);
+    if (category != null) {
+      state.buffDetachCount += buffs.detachByCategory(targetSerial, category, nowMs);
+    }
+  }
+
+  private static void applyRemoveFloor(
+      PacketReader reader, Session session, ActorReportState state, BuffTickScheduler buffs) {
+    if (reader.remaining() < 12) {
+      return;
+    }
+    reader.u32();
+    int creator = (int) reader.u32();
+    int serial = (int) reader.u32();
+    if (isOwnedBySession(session, creator) && buffs.removeFloor(creator, serial)) {
+      state.floorOpCount++;
+    } else if (!isOwnedBySession(session, creator)) {
+      warnOwnershipMismatch(OP_REMOVE_FLOOR, session.playerSerial(), creator);
+    }
+  }
+
+  private static void applyChangeFloor(
+      PacketReader reader, Session session, ActorReportState state, BuffTickScheduler buffs) {
+    if (reader.remaining() < 36) {
+      return;
+    }
+    reader.u32();
+    int creator = (int) reader.u32();
+    int serial = (int) reader.u32();
+    if (!isOwnedBySession(session, creator)) {
+      warnOwnershipMismatch(OP_CHANGE_FLOOR, session.playerSerial(), creator);
+      return;
+    }
+    float[] pos = readVec3(reader);
+    float[] dir = readVec3(reader);
+    if (CombatReportValues.isFiniteVec3(pos) && CombatReportValues.isFiniteVec3(dir)
+        && buffs.updateFloor(creator, serial, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2])) {
+      state.floorOpCount++;
+    }
+  }
+
+  private static void applyAddFloor(
+      PacketReader reader, Session session, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
+    if (reader.remaining() < 18) {
+      return;
+    }
+    reader.u32();
+    int creator = (int) reader.u32();
+    int serial = (int) reader.u32();
+    if (!isOwnedBySession(session, creator)) {
+      warnOwnershipMismatch(OP_ADD_FLOOR, session.playerSerial(), creator);
+      return;
+    }
+    reader.u32();
+    String infoId = CombatReportValues.readWstrStrict(reader);
+    if (infoId == null || reader.remaining() < ADD_FLOOR_TAIL_BYTES_EMPTY_POINTS) {
+      return;
+    }
+    reader.u32();
+    reader.u32();
+    long floorPointCount = reader.u32();
+    if (floorPointCount != 0L) {
+      return;
+    }
+    reader.bytes(24);
+    float[] pos = readVec3(reader);
+    float[] dir = readVec3(reader);
+    reader.bytes(13);
+    float dur = CombatReportValues.readFiniteF32(reader);
+    if (!CombatReportValues.isFiniteVec3(pos) || !CombatReportValues.isFiniteVec3(dir)
+        || !Float.isFinite(dur) || dur <= 0.0F) {
+      return;
+    }
+    float clampedDur = Math.min(dur, MAX_FLOOR_DURATION_SEC);
+    long durMs = Math.max(1L, Math.round(clampedDur * 1000.0D));
+    long endMs = nowMs > Long.MAX_VALUE - durMs ? Long.MAX_VALUE - 1L : nowMs + durMs;
+    if (buffs.tryAddFloor(new BuffTickScheduler.FloorEffect(
+        creator, serial, infoId, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2], endMs, true))) {
+      state.floorOpCount++;
     }
   }
 

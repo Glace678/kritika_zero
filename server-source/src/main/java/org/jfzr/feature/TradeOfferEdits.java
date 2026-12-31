@@ -7,6 +7,7 @@ package org.jfzr.feature;
 
 import static org.jfzr.feature.TradeEscrowBook.PENDING_BY_TARGET;
 
+import static org.jfzr.feature.TradeEscrowBook.LOCKED_SNAPSHOT_HASH;
 import static org.jfzr.feature.TradeEscrowBook.TRADES_BY_ID;
 
 import java.util.LinkedHashSet;

@@ -294,6 +294,11 @@ public final class WorldBossLifecycleRegression {
           && afterClaim.receivable() == 0 && afterClaim.claimed() == 0,
           "after claiming overdue instance, rewardPacket must fall back to instance 2, got: "
               + afterClaim);
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
   private static void verifyFinishedClaimableWithFuturePrecreate() throws Exception {
     WorldBossCatalog catalog = buildPercentileCatalog(
         "<item><ConditionRange value='(0,100)'/><RewardId value='Pct100'/></item>");
@@ -365,6 +370,11 @@ public final class WorldBossLifecycleRegression {
         deleteTree(futureOnlyDir);
       }
       System.out.println("Case 5 (finished A claimable before future B, superseded at B.windowStart): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
   private static void verifyConflictingSameStartWindowRejected() throws Exception {
     Path tmpDir = Files.createTempDirectory("wb-lifecycle-conflict-end-");
     try (Database db = openTempDb(tmpDir)) {

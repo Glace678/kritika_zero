@@ -6,6 +6,8 @@
 
 package org.jfzr.combat;
 
+import org.jfzr.game.PlayerStatusCalculator;
+
 import java.util.HashMap;
 import java.util.Map;
 import org.jfzr.combat.DamageFormulaEngine.Actor;

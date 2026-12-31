@@ -231,7 +231,7 @@ public final class CharacterAppearanceService {
       var worn = readWorn(conn, characterId);
       var instanceIds = worn.stream().map(Phase3Gear.Worn::instance).toList();
       var palettes = readPalettes(conn, instanceIds);
-      var parts = buildDisplayedParts(worn, palettes, catalog);
+      var parts = buildDisplayedParts(worn, palettes, Map.of(), catalog);
       var visibility = readAvatarVisibility(conn, characterId, worn);
       var hidden = readHiddenEquipments(conn, characterId);
       var preset = new AppearancePreset(presetId, normalizedName, visibility, hidden, parts);

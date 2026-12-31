@@ -131,11 +131,13 @@ public final class CombatModifiers {
   }
 
   public synchronized void putPermanent(String source, Map<String, Double> delta) {
-    store(source, delta, 0L, true, System.nanoTime(), true);
+    store(source, delta, 0L, true);
   }
 
   public synchronized void putPermanent(String source, Map<String, Double> delta, long now) {
-    store(source, delta, 0L, true, now, true);
+    observeNow(now);
+    pruneExpired(now);
+    store(source, delta, 0L, true);
   }
 
   public synchronized Map<String, Double> apply(Map<String, Double> original, long now) {

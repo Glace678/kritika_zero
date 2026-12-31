@@ -6,6 +6,8 @@
 
 package org.jfzr.protocol;
 
+import org.jfzr.feature.Phase8GameplayRouter;
+
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
@@ -75,8 +77,8 @@ public final class CombatHandler {
     synchronized (combat) {
     int playerSerial = clientSession != null ? clientSession.playerSerial() : 0;
     long exBefore = combat.casts.exContactsTaken();
-    try {
     int[] playerAttackHits = new int[1];
+    try {
     BiConsumer<Integer, byte[]> trackingEmit =
         (opcode, body) -> {
           if (isPlayerAttackHpFrame(playerSerial, opcode, body)) {
