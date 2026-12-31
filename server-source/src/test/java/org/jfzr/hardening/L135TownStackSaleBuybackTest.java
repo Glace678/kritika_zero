@@ -18,6 +18,7 @@ import org.jfzr.data.Database;
 import org.jfzr.data.EquipmentMigration;
 import org.jfzr.data.dao.EquipmentDao;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.BuyBackService;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.TownStackSaleJournal;
@@ -52,6 +53,7 @@ public final class L135TownStackSaleBuybackTest {
         runner.case3BatchSellInsufficientGoldRejected(db, obs);
         runner.case4CaptureValidationAndFeatureSwitch(db, obs);
         runner.case5LegacyUnjournaledTicketReturnsNull(db, obs);
+        runner.case6AssertStackCustodyGuard(obs);
         runner.auditBalancedAndForeignKeys(obs);
         System.out.printf(
             "PASS L135TownStackSaleBuybackTest assertions=%d wallet=%d%n",
@@ -137,9 +139,9 @@ public final class L135TownStackSaleBuybackTest {
     check(res.outcome() == Outcome.COMMITTED, "case1 0xFA1F batch sell committed");
     check(res.primaryId() == 1350L, "case1 batch sell total gold 600+750=1350");
     check(
-        scalar(obs, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xFA1F AND request_key IS NULL")
-            == 1,
-        "case1 0xFA1F tx recorded with null request_key");
+        scalar(obs, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xFA1F")
+            == 2,
+        "case1 0xFA1F tracked batch sell recorded 2 per-ticket txs");
 
     var buyBack = new BuyBackService(db);
     List<BuyBackService.Offer> offers = buyBack.list(OWNER, VENDOR);
@@ -235,6 +237,54 @@ public final class L135TownStackSaleBuybackTest {
   private void case5LegacyUnjournaledTicketReturnsNull(Database db, Connection obs) throws Exception {
     var legacyLot = new TownStackSaleJournal.Lot(OWNER, VENDOR, 8888L, 7501L, "Mat_L135_Stack", 2, 240L, true);
     check(TownStackSaleJournal.tracked(obs, db, legacyLot) == null, "case5 unjournaled ticket returns null");
+  }
+
+  private void case6AssertStackCustodyGuard(Connection obs) throws Exception {
+    long dupUid = 7601L;
+    insertBag(obs, 406L, 3, 3, dupUid, 1, 5);
+    update(
+        obs,
+        """
+        INSERT INTO track2_merchant_sale(
+          owner,vendor,sold_for,original_instance,was_full,original_tab,original_slot,
+          item_id,item_row_id,serial_lo,serial_hi,grade,durability,enhance_level,amount,misses)
+        VALUES(?,?,600,406,1,3,3,'Mat_L135_Stack',1,?,?,'MIDDLE',100.0,0,5,0)
+        """,
+        OWNER,
+        VENDOR,
+        dupUid & 0xffffffffL,
+        dupUid >>> 32);
+    assertRejected(
+        () -> StockIdentity.assertStack(obs, OWNER, dupUid, "Mat_L135_Stack", 0, 1),
+        "case6 lingering bag row + was_full=1 ticket (custody=2) must reject assertStack(..., 0, 1)");
+    assertRejected(
+        () -> StockIdentity.assertStack(obs, OWNER, dupUid, "Mat_L135_Stack", 0, -1),
+        "case6 negative expectedCustody must reject");
+    assertRejected(
+        () -> StockIdentity.assertStack(obs, OWNER, dupUid, "Mat_L135_Stack", 5, 0),
+        "case6 remaining>0 with expectedCustody=0 must reject");
+    update(obs, "DELETE FROM character_inventory WHERE id=?", 406L);
+    StockIdentity.assertStack(obs, OWNER, dupUid, "Mat_L135_Stack", 0, 1);
+    checks++;
+    assertRejected(
+        () -> StockIdentity.assertStack(obs, OWNER, dupUid, "Mat_L135_Stack", 0),
+        "case6 default 5-arg assertStack(..., 0) still rejects when was_full=1 ticket exists");
+    update(obs, "DELETE FROM track2_merchant_sale WHERE owner=? AND original_instance=?", OWNER, 406L);
+  }
+
+  private void assertRejected(SqlAction action, String label) throws SQLException {
+    boolean threw = false;
+    try {
+      action.run();
+    } catch (BusinessRejectionException expected) {
+      threw = true;
+    }
+    check(threw, label);
+  }
+
+  @FunctionalInterface
+  private interface SqlAction {
+    void run() throws SQLException;
   }
 
   private void assertCaptureIllegalArg(

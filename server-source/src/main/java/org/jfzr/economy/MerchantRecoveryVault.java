@@ -95,7 +95,7 @@ public final class MerchantRecoveryVault {
         || Math.addExact(EconomyTransaction.wallet(connection, sale.owner()), sale.price()) != wallet) {
       throw new SQLException("Merchant recovery sale projection or balance diverged");
     }
-    StockIdentity.assertStack(connection, sale.owner(), saved.uid(), saved.item().itemId(), 0);
+    StockIdentity.assertStack(connection, sale.owner(), saved.uid(), saved.item().itemId(), 0, 2);
     cleanupSoldCompanionRows(connection, sale.owner(), saved.item().id());
     SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection, """
         INSERT INTO p14_merchant_recovery(ticket,legacy_sale,vendor,price) VALUES(?,?,?,?)
@@ -248,6 +248,7 @@ public final class MerchantRecoveryVault {
     ledger.grant(owner, ACCOUNT, itemAsset, item.uid(), 1, 1);
     SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection,
         "DELETE FROM p14_salvage_recovery WHERE ticket=? AND character_id=?", entry.ticket(), owner));
+    StockIdentity.assertStack(connection, owner, item.uid(), item.item().itemId(), 1);
     return new BuyBackService.Restored(item.item().id(), item.item().tab(), item.item().slot(), wallet);
   }
 
