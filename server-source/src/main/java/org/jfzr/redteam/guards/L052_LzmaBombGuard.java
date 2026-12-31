@@ -151,7 +151,13 @@ public final class L052_LzmaBombGuard {
       ByteArrayInputStream sourceStream = new ByteArrayInputStream(payload);
       try (LZMAInputStream lzmaIn =
           new LZMAInputStream(sourceStream, (long) expectedOutputBytes, propByte, effectiveDict)) {
-        return readExactChunksBounded(lzmaIn, sourceStream, expectedOutputBytes);
+        return readExactChunksBounded(
+            lzmaIn,
+            sourceStream,
+            payload.length,
+            expectedOutputBytes,
+            maxExpansionRatio,
+            maxRatioBytes);
       }
     } catch (IOException ioException) {
       throw new IllegalArgumentException("Cannot decode sized LZMA stream", ioException);
@@ -212,12 +218,8 @@ public final class L052_LzmaBombGuard {
       if (nextTotal > maxOutputBytes) {
         throw new IllegalArgumentException("LZMA output exceeds allowed size");
       }
-      long consumed = Math.max(1L, (long) payloadLength - sourceStream.available());
-      long liveLimit = computeRatioLimit(consumed, maxExpansionRatio) + MIN_RATIO_CHECK_BYTES;
-      if (nextTotal > MIN_RATIO_CHECK_BYTES
-          && (nextTotal > maxRatioBytes || nextTotal > liveLimit)) {
-        throw new IllegalArgumentException("LZMA expansion ratio exceeds allowed limit");
-      }
+      checkLiveExpansionRatio(
+          nextTotal, payloadLength, sourceStream, maxExpansionRatio, maxRatioBytes);
       chunks.add(Arrays.copyOf(scratch, read));
       totalRead = (int) nextTotal;
     }
@@ -228,7 +230,12 @@ public final class L052_LzmaBombGuard {
   }
 
   private static byte[] readExactChunksBounded(
-      LZMAInputStream lzmaIn, ByteArrayInputStream sourceStream, int expectedOutputBytes)
+      LZMAInputStream lzmaIn,
+      ByteArrayInputStream sourceStream,
+      int payloadLength,
+      int expectedOutputBytes,
+      int maxExpansionRatio,
+      long maxRatioBytes)
       throws IOException {
     List<byte[]> chunks = new ArrayList<>();
     byte[] scratch = new byte[STREAM_CHUNK_BYTES];
@@ -238,16 +245,33 @@ public final class L052_LzmaBombGuard {
       if (read == 0) {
         continue;
       }
-      if (read > expectedOutputBytes - totalRead) {
+      long nextTotal = (long) totalRead + read;
+      if (nextTotal > expectedOutputBytes) {
         throw new IllegalArgumentException("LZMA stream size differs from expected raw size");
       }
+      checkLiveExpansionRatio(
+          nextTotal, payloadLength, sourceStream, maxExpansionRatio, maxRatioBytes);
       chunks.add(Arrays.copyOf(scratch, read));
-      totalRead += read;
+      totalRead = (int) nextTotal;
     }
     if (totalRead != expectedOutputBytes || sourceStream.available() != 0) {
       throw new IllegalArgumentException("LZMA stream size differs from expected raw size");
     }
     return mergeChunks(chunks, totalRead);
+  }
+
+  private static void checkLiveExpansionRatio(
+      long nextTotal,
+      int payloadLength,
+      ByteArrayInputStream sourceStream,
+      int maxExpansionRatio,
+      long maxRatioBytes) {
+    long consumed = Math.max(1L, (long) payloadLength - sourceStream.available());
+    long liveLimit = computeRatioLimit(consumed, maxExpansionRatio) + MIN_RATIO_CHECK_BYTES;
+    if (nextTotal > MIN_RATIO_CHECK_BYTES
+        && (nextTotal > maxRatioBytes || nextTotal > liveLimit)) {
+      throw new IllegalArgumentException("LZMA expansion ratio exceeds allowed limit");
+    }
   }
 
   private static byte[] mergeChunks(List<byte[]> chunks, int totalBytes) {

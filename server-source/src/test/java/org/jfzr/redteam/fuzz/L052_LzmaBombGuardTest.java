@@ -30,6 +30,7 @@ public final class L052_LzmaBombGuardTest {
     warmup();
     testHighExpansionDeterministicBombs();
     testForgedOversizedDictionaries();
+    testFourMiBDictionaryAnd64KBoundaryVectors();
     testFullPropertyByteMatrix0To255();
     testTruncatedAndCorruptedRangeCoderStreams();
     testLegitimateRoundTripsAndEdgeCases();
@@ -78,10 +79,17 @@ public final class L052_LzmaBombGuardTest {
             L052_LzmaBombGuard.decompressSizedBounded(
                 bomb64MiBSized, PROD_PROPS, 4 * 1024 * 1024));
     assertRejectedWithinBudget(
-        "256MiB-EOS-bomb (decompressBounded)",
+        "V1C-256MiB-EOS-bomb (decompressBounded)",
         () ->
             L052_LzmaBombGuard.decompressBounded(
                 bomb256MiBEos, PROD_PROPS, L052_LzmaBombGuard.DEFAULT_MAX_OUTPUT_BYTES));
+    assertRejectedWithinBudget(
+        "V1C-256MiB-EOS-bomb-1MiB-dict (decompressBounded)",
+        () ->
+            L052_LzmaBombGuard.decompressBounded(
+                bomb256MiBEos,
+                new RawLzmaCodec.Properties(3, 0, 2, L052_LzmaBombGuard.DEFAULT_MAX_DICT_BYTES),
+                L052_LzmaBombGuard.DEFAULT_MAX_OUTPUT_BYTES));
     assertRejectedWithinBudget(
         "1GiB-EOS-bomb (decompressBounded)",
         () ->
@@ -114,14 +122,63 @@ public final class L052_LzmaBombGuardTest {
           () -> L052_LzmaBombGuard.validateAndClampProperties(rawProps));
     }
 
-    RawLzmaCodec.Properties forged64MiBProps = new RawLzmaCodec.Properties(3, 0, 2, 64 * 1024 * 1024);
+    assertRejectedWithinBudget(
+        "forged-64MiB-dict-constructor",
+        () -> new RawLzmaCodec.Properties(3, 0, 2, 64 * 1024 * 1024));
+
+    RawLzmaCodec.Properties dict4MiB =
+        new RawLzmaCodec.Properties(3, 0, 2, L052_LzmaBombGuard.DEFAULT_MAX_OUTPUT_BYTES);
     byte[] tinyPayload = new byte[16];
     assertRejectedWithinBudget(
-        "forged-64MiB-dict-16B-payload (decompressBounded)",
-        () -> L052_LzmaBombGuard.decompressBounded(tinyPayload, forged64MiBProps, 4096));
+        "forged-4MiB-dict-16B-payload (decompressBounded)",
+        () -> L052_LzmaBombGuard.decompressBounded(tinyPayload, dict4MiB, 4096));
     assertRejectedWithinBudget(
-        "forged-64MiB-dict-16B-payload (decompressSizedBounded)",
-        () -> L052_LzmaBombGuard.decompressSizedBounded(tinyPayload, forged64MiBProps, 16));
+        "forged-4MiB-dict-16B-payload (decompressSized)",
+        () -> L052_LzmaBombGuard.decompressSizedBounded(tinyPayload, dict4MiB, 16));
+  }
+
+  private static void testFourMiBDictionaryAnd64KBoundaryVectors() throws IOException {
+    int fourMiB = L052_LzmaBombGuard.DEFAULT_MAX_OUTPUT_BYTES;
+    int oneMiB = L052_LzmaBombGuard.DEFAULT_MAX_DICT_BYTES;
+    RawLzmaCodec.Properties dict4MiB = new RawLzmaCodec.Properties(3, 0, 2, fourMiB);
+    RawLzmaCodec.Properties dict1MiB = new RawLzmaCodec.Properties(3, 0, 2, oneMiB);
+
+    require(
+        L052_LzmaBombGuard.clampDictionarySize(dict4MiB, fourMiB, 4096) == 4096,
+        "4 MiB dict with 4096 B effective limit must clamp to 4096 B");
+    require(
+        L052_LzmaBombGuard.clampDictionarySize(dict4MiB, fourMiB, 16) == 4096,
+        "4 MiB dict with 16 B budget must clamp to MIN_DICT_BYTES");
+
+    byte[] tiny16B = new byte[16];
+    assertRejectedWithinBudget(
+        "NEW_4MIB_DICT_ON_16B_PAYLOAD_DECOMPRESS (default)",
+        () -> L052_LzmaBombGuard.decompressBounded(tiny16B, dict4MiB, fourMiB));
+    assertRejectedWithinBudget(
+        "NEW_4MIB_DICT_ON_16B_PAYLOAD_DECOMPRESS (4MiB cap)",
+        () ->
+            L052_LzmaBombGuard.decompressBounded(
+                tiny16B, dict4MiB, fourMiB, L052_LzmaBombGuard.DEFAULT_MAX_EXPANSION_RATIO, fourMiB));
+
+    byte[] paddedBomb64K = Arrays.copyOf(buildZeroBomb(64L * 1024L * 1024L, false), 65_536);
+    byte[] paddedEosBomb64K = Arrays.copyOf(buildZeroBomb(64L * 1024L * 1024L, true), 65_536);
+
+    assertRejectedWithinBudget(
+        "NEW_4MIB_DICT_64K_PAYLOAD_4MIB_CLAIM_SIZED (4MiB)",
+        () -> L052_LzmaBombGuard.decompressSizedBounded(paddedBomb64K, dict4MiB, fourMiB));
+    assertRejectedWithinBudget(
+        "NEW_4MIB_DICT_64K_PAYLOAD_4MIB_CLAIM_SIZED (1MiB)",
+        () -> L052_LzmaBombGuard.decompressSizedBounded(paddedBomb64K, dict1MiB, fourMiB));
+    assertRejectedWithinBudget(
+        "NEW_4MIB_DICT_64K_PAYLOAD_4MIB_CLAIM_SIZED (16K)",
+        () -> L052_LzmaBombGuard.decompressSizedBounded(paddedBomb64K, PROD_PROPS, fourMiB));
+
+    assertRejectedWithinBudget(
+        "NEW_DECOMPRESS_64K_PAYLOAD_4MIB_BOUNDARY (1MiB)",
+        () -> L052_LzmaBombGuard.decompressBounded(paddedEosBomb64K, dict1MiB, fourMiB));
+    assertRejectedWithinBudget(
+        "NEW_DECOMPRESS_64K_PAYLOAD_4MIB_BOUNDARY (16K)",
+        () -> L052_LzmaBombGuard.decompressBounded(paddedEosBomb64K, PROD_PROPS, fourMiB));
   }
 
   private static void testFullPropertyByteMatrix0To255() {
