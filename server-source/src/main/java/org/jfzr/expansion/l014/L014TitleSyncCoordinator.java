@@ -1,29 +1,23 @@
-// 【模块职责】统一委托只读 RoleSnapshotProjector 生成 0x23B5/8002 称号帧，并处理 0x9484 即时卸载与状态刷新。
+// 【模块职责】统一委托只读 RoleSnapshotProjector 生成 0x23B5/8002 称号帧，并处理 0x9484 即时卸载与全量状态刷新契约。
 // 【上游入口与下游输出】供 L014 扩展层及后续 QuestAuxiliarySync/RoleBusinessFrames/P12ProgressionMiscService 接入。
-// 【线程模型与不变量】按角色并发安全节流（默认 5 秒防抖）；仅当真实卸载过期槽位时才触发状态重算与同步包生成。
-// 【安全修改指南（供人类与轻量 AI 阅读）】变更后运行 L014TitleLifecycleGuardTest 与 LoopG09TitleSnapshotCombatPowerRegression。
+// 【线程模型与不变量】有界 LRU 并发安全节流（真实裁剪默认 5 秒、同秒空刷 1 秒、时钟回拨自动重置）；复用传入 Connection 且不构造残缺 StatusBundle。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更后运行 L014TitleSyncAndMetaGuardTest 与 L014TitleLifecycleGuardTest。
 
 package org.jfzr.expansion.l014;
 
-import java.net.URI;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Properties;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
-import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.feature.TitleSelection;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.game.GameContext;
+import org.jfzr.game.PlayerStatusCalculator;
 import org.jfzr.protocol.ActorEquipmentStatusSync;
 import org.jfzr.protocol.Packet;
-import org.jfzr.protocol.RolePartialNativeCodec;
-import org.jfzr.protocol.RoleProtocolDefaults;
 import org.jfzr.protocol.RoleSnapshotProjector;
 import org.jfzr.protocol.StatusBundleCodec;
 import org.jfzr.session.Session;
@@ -34,43 +28,84 @@ public final class L014TitleSyncCoordinator {
   public static final int OPCODE_STATUS_BUNDLE = StatusBundleCodec.OPCODE;
   public static final int OPCODE_TITLE_EXPIRED_NOTIFY = 0x9484;
   public static final long DEFAULT_DEBOUNCE_SECONDS = 5L;
+  public static final long EMPTY_CHECK_DEBOUNCE_SECONDS = 1L;
+  public static final int DEFAULT_MAX_THROTTLE_ENTRIES = 8192;
+
+  private static final long UNSET_SEC = Long.MIN_VALUE;
 
   private final long debounceSeconds;
-  private final ConcurrentHashMap<Long, Long> lastExpireCheckSec = new ConcurrentHashMap<>();
+  private final int maxThrottleEntries;
+  private final Object throttleLock = new Object();
+  private final LinkedHashMap<Long, ThrottleState> throttleStates;
 
   public record ExpireSyncResult(
       boolean throttled,
       List<String> prunedTitleIds,
       List<Packet> packets,
-      Map<String, Double> activeBonuses) {
+      Map<String, Double> activeBonuses,
+      boolean requiresFullStatusPublish) {
+    public ExpireSyncResult(
+        boolean throttled,
+        List<String> prunedTitleIds,
+        List<Packet> packets,
+        Map<String, Double> activeBonuses) {
+      this(throttled, prunedTitleIds, packets, activeBonuses, false);
+    }
+
     static ExpireSyncResult throttledResult() {
-      return new ExpireSyncResult(true, List.of(), List.of(), Map.of());
+      return new ExpireSyncResult(true, List.of(), List.of(), Map.of(), false);
     }
 
     static ExpireSyncResult noChangeResult() {
-      return new ExpireSyncResult(false, List.of(), List.of(), Map.of());
+      return new ExpireSyncResult(false, List.of(), List.of(), Map.of(), false);
     }
   }
 
-  private record RoleIdentity(String accountId, String playerId, int playerSerial) {}
+  private record ThrottleState(long lastPruneSec, long lastEmptyCheckSec) {}
 
   public L014TitleSyncCoordinator() {
-    this(DEFAULT_DEBOUNCE_SECONDS);
+    this(DEFAULT_DEBOUNCE_SECONDS, DEFAULT_MAX_THROTTLE_ENTRIES);
   }
 
   public L014TitleSyncCoordinator(long debounceSeconds) {
+    this(debounceSeconds, DEFAULT_MAX_THROTTLE_ENTRIES);
+  }
+
+  public L014TitleSyncCoordinator(long debounceSeconds, int maxThrottleEntries) {
     if (debounceSeconds < 0L) {
       throw new IllegalArgumentException("Invalid debounceSeconds: " + debounceSeconds);
     }
+    if (maxThrottleEntries <= 0) {
+      throw new IllegalArgumentException("Invalid maxThrottleEntries: " + maxThrottleEntries);
+    }
     this.debounceSeconds = debounceSeconds;
+    this.maxThrottleEntries = maxThrottleEntries;
+    int initialCapacity = Math.min(256, maxThrottleEntries);
+    this.throttleStates =
+        new LinkedHashMap<>(initialCapacity, 0.75f, true) {
+          @Override
+          protected boolean removeEldestEntry(Map.Entry<Long, ThrottleState> eldest) {
+            return size() > L014TitleSyncCoordinator.this.maxThrottleEntries;
+          }
+        };
   }
 
   public void clearThrottle(long characterId) {
-    lastExpireCheckSec.remove(characterId);
+    synchronized (throttleLock) {
+      throttleStates.remove(characterId);
+    }
   }
 
   public void clearAllThrottles() {
-    lastExpireCheckSec.clear();
+    synchronized (throttleLock) {
+      throttleStates.clear();
+    }
+  }
+
+  public int throttleEntryCount() {
+    synchronized (throttleLock) {
+      return throttleStates.size();
+    }
   }
 
   public static List<Packet> buildActiveTitlePackets(
@@ -92,25 +127,18 @@ public final class L014TitleSyncCoordinator {
     if (db == null || characterId <= 0L) {
       throw new IllegalArgumentException("Invalid character target for 8002 frame");
     }
-    String safeAccount = accountId == null ? "" : accountId;
-    String safePlayer = playerId == null ? "" : playerId;
-    byte[] body =
-        RolePartialNativeCodec.encode(
-            OPCODE_SELECTED_TITLES,
-            RoleProtocolDefaults.map(
-                "AccountId",
-                safeAccount,
-                "PlayerId",
-                safePlayer,
-                "SelectedTitles",
-                RoleSnapshotProjector.selectedTitleValuesAt(db, characterId, nowEpochSec)));
-    return new Packet(OPCODE_SELECTED_TITLES, body);
+    List<Map<String, Object>> selected =
+        RoleSnapshotProjector.selectedTitleValuesAt(db, characterId, nowEpochSec);
+    return L014TitleConnectionSync.encodeSelectedTitlesPacket(accountId, playerId, selected);
   }
 
   public static Packet buildStatusBundlePacket(
-      int playerSerial, Map<String, Double> statusValues) {
-    Map<String, Double> safeValues = statusValues == null ? Map.of() : statusValues;
-    return new Packet(OPCODE_STATUS_BUNDLE, StatusBundleCodec.build(playerSerial, safeValues));
+      int playerSerial, PlayerStatusCalculator.Result fullStatus) {
+    if (fullStatus == null || fullStatus.values() == null) {
+      throw new IllegalArgumentException("Missing full player status for 0x221A frame");
+    }
+    return new Packet(
+        OPCODE_STATUS_BUNDLE, StatusBundleCodec.build(playerSerial, fullStatus.values()));
   }
 
   public ExpireSyncResult handleTitleExpired0x9484(
@@ -118,16 +146,24 @@ public final class L014TitleSyncCoordinator {
     if (conn == null || characterId <= 0L) {
       throw new IllegalArgumentException("Invalid connection or characterId");
     }
-    RoleIdentity identity = resolveIdentity(conn, characterId);
-    try (Database db = openSoloDatabase(conn)) {
-      return handleTitleExpired0x9484(
-          db,
-          characterId,
-          identity.accountId(),
-          identity.playerId(),
-          identity.playerSerial(),
-          nowSec);
+    if (isThrottled(characterId, nowSec)) {
+      return ExpireSyncResult.throttledResult();
     }
+    var scan = L014TitleConnectionSync.scanSelected(conn, characterId, nowSec);
+    if (scan.expiredSlots().isEmpty()) {
+      recordThrottle(characterId, nowSec, false);
+      return ExpireSyncResult.noChangeResult();
+    }
+    L014TitleConnectionSync.deleteExpiredSlotsInSavepoint(conn, characterId, scan.expiredSlots());
+    recordThrottle(characterId, nowSec, true);
+    WriteTxn.onRollback(c -> clearThrottle(characterId));
+    var identity = L014TitleConnectionSync.resolveIdentity(conn, characterId);
+    var selectedValues = L014TitleConnectionSync.buildSelectedTitleValues(scan.activeSlots());
+    Packet selectedPacket =
+        L014TitleConnectionSync.encodeSelectedTitlesPacket(
+            identity.accountId(), identity.playerId(), selectedValues);
+    return new ExpireSyncResult(
+        false, scan.expiredIds(), List.of(selectedPacket), scan.activeBonuses(), true);
   }
 
   public ExpireSyncResult handleTitleExpired0x9484(
@@ -146,19 +182,20 @@ public final class L014TitleSyncCoordinator {
     if (db == null || characterId <= 0L) {
       throw new IllegalArgumentException("Invalid database or characterId");
     }
-    if (isThrottledAndRecord(characterId, nowSec)) {
+    if (isThrottled(characterId, nowSec)) {
       return ExpireSyncResult.throttledResult();
     }
-    List<String> pruned = TitleSelection.pruneExpiredAt(db, characterId, nowSec);
+    TitleSelection.BonusSummary summary = TitleSelection.bonusSummary(db, characterId, nowSec);
+    List<String> pruned = summary.expiredUnequipped();
     if (pruned.isEmpty()) {
+      recordThrottle(characterId, nowSec, false);
       return ExpireSyncResult.noChangeResult();
     }
+    recordThrottle(characterId, nowSec, true);
     Packet selectedPacket =
         buildSelectedTitlesPacket(db, characterId, accountId, playerId, nowSec);
-    Map<String, Double> activeBonuses = TitleSelection.bonusesAt(db, characterId, nowSec);
-    Packet statusPacket = buildStatusBundlePacket(playerSerial, activeBonuses);
     return new ExpireSyncResult(
-        false, pruned, List.of(selectedPacket, statusPacket), activeBonuses);
+        false, pruned, List.of(selectedPacket), summary.totalBonuses(), true);
   }
 
   public ExpireSyncResult handleTitleExpired0x9484(
@@ -167,14 +204,17 @@ public final class L014TitleSyncCoordinator {
       return ExpireSyncResult.noChangeResult();
     }
     long characterId = session.characterId();
-    if (isThrottledAndRecord(characterId, nowSec)) {
+    if (isThrottled(characterId, nowSec)) {
       return ExpireSyncResult.throttledResult();
     }
-    List<String> pruned =
-        TitleSelection.pruneExpiredAt(context.database(), characterId, nowSec);
+    TitleSelection.BonusSummary summary =
+        TitleSelection.bonusSummary(context.database(), characterId, nowSec);
+    List<String> pruned = summary.expiredUnequipped();
     if (pruned.isEmpty()) {
+      recordThrottle(characterId, nowSec, false);
       return ExpireSyncResult.noChangeResult();
     }
+    recordThrottle(characterId, nowSec, true);
     var character = context.characters().findById(characterId);
     String playerName = character == null ? "" : character.name();
     Packet selectedPacket =
@@ -182,90 +222,69 @@ public final class L014TitleSyncCoordinator {
             context.database(), characterId, session.account(), playerName, nowSec);
     context.sendPacket(session, selectedPacket);
     ActorEquipmentStatusSync.publish(context, session);
-    Map<String, Double> activeBonuses =
-        TitleSelection.bonusesAt(context.database(), characterId, nowSec);
-    return new ExpireSyncResult(false, pruned, List.of(selectedPacket), activeBonuses);
+    return new ExpireSyncResult(
+        false, pruned, List.of(selectedPacket), summary.totalBonuses(), false);
   }
 
-  private boolean isThrottledAndRecord(long characterId, long nowSec) {
+  private boolean isThrottled(long characterId, long nowSec) {
     if (debounceSeconds == 0L) {
-      lastExpireCheckSec.put(characterId, nowSec);
       return false;
     }
-    AtomicBoolean throttled = new AtomicBoolean(false);
-    lastExpireCheckSec.compute(
-        characterId,
-        (id, last) -> {
-          if (last != null && nowSec >= last && (nowSec - last) < debounceSeconds) {
-            throttled.set(true);
-            return last;
-          }
-          return nowSec;
-        });
-    return throttled.get();
-  }
-
-  private static Database openSoloDatabase(Connection conn) throws SQLException {
-    String url = conn.getMetaData().getURL();
-    String dbPath = extractSqlitePath(url);
-    Properties props = new Properties();
-    props.setProperty("singleplayer.rebalance.phase4.enabled", "true");
-    return new Database(dbPath, SoloBalance.from(props));
-  }
-
-  private static String extractSqlitePath(String jdbcUrl) {
-    if (jdbcUrl == null || !jdbcUrl.startsWith("jdbc:sqlite:")) {
-      throw new IllegalArgumentException("Unsupported JDBC URL: " + jdbcUrl);
-    }
-    String raw = jdbcUrl.substring("jdbc:sqlite:".length());
-    int queryIdx = raw.indexOf('?');
-    if (queryIdx >= 0) {
-      raw = raw.substring(0, queryIdx);
-    }
-    if (raw.startsWith("file:")) {
-      return URI.create(raw).getPath();
-    }
-    if (raw.isBlank() || ":memory:".equals(raw)) {
-      throw new IllegalArgumentException("File-backed SQLite database required for 0x9484 sync");
-    }
-    return raw;
-  }
-
-  private static RoleIdentity resolveIdentity(Connection conn, long characterId)
-      throws SQLException {
-    String fallbackName = "char_" + characterId;
-    int serial = (int) characterId;
-    boolean hasName = hasColumn(conn, "game_character", "name");
-    boolean hasAccount = hasColumn(conn, "game_character", "account");
-    if (!hasName && !hasAccount) {
-      return new RoleIdentity("", fallbackName, serial);
-    }
-    String cols =
-        (hasAccount ? "account" : "''") + "," + (hasName ? "name" : "''");
-    String sql = "SELECT " + cols + " FROM game_character WHERE id=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return new RoleIdentity("", fallbackName, serial);
-        }
-        String account = rs.getString(1);
-        String name = rs.getString(2);
-        String safeAccount = account == null ? "" : account;
-        String safeName = (name == null || name.isBlank()) ? fallbackName : name;
-        return new RoleIdentity(safeAccount, safeName, serial);
+    synchronized (throttleLock) {
+      ThrottleState state = throttleStates.get(characterId);
+      if (state == null) {
+        return false;
       }
+      long lastPrune = state.lastPruneSec();
+      long lastEmpty = state.lastEmptyCheckSec();
+      boolean rolledBack = false;
+      if (lastPrune != UNSET_SEC && nowSec < lastPrune) {
+        lastPrune = UNSET_SEC;
+        rolledBack = true;
+      }
+      if (lastEmpty != UNSET_SEC && nowSec < lastEmpty) {
+        lastEmpty = UNSET_SEC;
+        rolledBack = true;
+      }
+      if (rolledBack) {
+        updateOrRemoveThrottleLocked(characterId, lastPrune, lastEmpty);
+      }
+      long emptyWindow = Math.min(debounceSeconds, EMPTY_CHECK_DEBOUNCE_SECONDS);
+      return isWithinWindow(nowSec, lastPrune, debounceSeconds)
+          || isWithinWindow(nowSec, lastEmpty, emptyWindow);
     }
   }
 
-  private static boolean hasColumn(Connection conn, String table, String column)
-      throws SQLException {
-    String sql = "SELECT 1 FROM pragma_table_info('" + table + "') WHERE name=? COLLATE NOCASE";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, column);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
+  private void recordThrottle(long characterId, long nowSec, boolean pruned) {
+    if (debounceSeconds == 0L) {
+      return;
     }
+    synchronized (throttleLock) {
+      ThrottleState previous = throttleStates.get(characterId);
+      long lastPrune = previous == null ? UNSET_SEC : previous.lastPruneSec();
+      long lastEmpty = previous == null ? UNSET_SEC : previous.lastEmptyCheckSec();
+      if (pruned) {
+        lastPrune = nowSec;
+      } else {
+        lastEmpty = nowSec;
+      }
+      throttleStates.put(characterId, new ThrottleState(lastPrune, lastEmpty));
+    }
+  }
+
+  private void updateOrRemoveThrottleLocked(long characterId, long lastPrune, long lastEmpty) {
+    if (lastPrune == UNSET_SEC && lastEmpty == UNSET_SEC) {
+      throttleStates.remove(characterId);
+    } else {
+      throttleStates.put(characterId, new ThrottleState(lastPrune, lastEmpty));
+    }
+  }
+
+  private static boolean isWithinWindow(long nowSec, long lastSec, long windowSec) {
+    if (lastSec == UNSET_SEC || windowSec <= 0L || nowSec < lastSec) {
+      return false;
+    }
+    long elapsed = nowSec - lastSec;
+    return elapsed >= 0L && elapsed < windowSec;
   }
 }
