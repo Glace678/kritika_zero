@@ -35,6 +35,7 @@ import org.jfzr.expansion.l010.L010DailyTodoResetService.RejectReason;
 import org.jfzr.expansion.l010.L010DailyTodoResetService.ResetOutcome;
 import org.jfzr.expansion.l010.L010DailyTodoWireCodec;
 import org.jfzr.expansion.l010.L010DailyTodoWireCodec.ConditionSnapshot;
+import org.jfzr.expansion.l010.L010ExpansionRouter;
 import org.jfzr.feature.DailyMissionRules;
 import org.jfzr.feature.DailyMissionService;
 import org.jfzr.game.GameContext;
@@ -150,7 +151,11 @@ public final class L010DailyTodoWorkflowTest {
       expect(readGold(h.db, h.owner) == 300L, "gold after claim");
 
       seedUnclaimed(h.db, h.owner, "2026-12-24", List.of("Daily_Stage_B", "Daily_Stage_C"));
-      expect(svc.tryHandle(h.context, h.session, checkedEnvelope(0x4719, new byte[0])), "0x4719 handled");
+      Clock fixedClock = Clock.fixed(FIXED_NOW, ZoneOffset.UTC);
+      expect(
+          L010ExpansionRouter.tryHandle(
+              h.context, h.session, checkedEnvelope(0x4719, new byte[0]), fixedClock),
+          "0x4719 handled via L010ExpansionRouter");
       var pkts = drain(h.channel);
       expect(pkts.size() == 3 && pkts.get(0).opcode() == 0x8671 && pkts.get(1).opcode() == 0x0069
           && pkts.get(2).opcode() == 0x0E58, "reset packet order 0x8671 -> 0x0069 -> 0x0E58");
@@ -167,7 +172,10 @@ public final class L010DailyTodoWorkflowTest {
       try (var conn = h.db.open()) {
         RewardInventory.give(conn, h.owner, "Daily_Reset_Ticket", 1);
       }
-      expect(svc.tryHandle(h.context, h.session, checkedEnvelope(0x4719, new byte[0])), "ticket reset");
+      expect(
+          L010ExpansionRouter.tryHandle(
+              h.context, h.session, checkedEnvelope(0x4719, new byte[0]), fixedClock),
+          "ticket reset via L010ExpansionRouter");
       var ticketPkts = drain(h.channel);
       expect(ticketPkts.size() == 3 && ticketPkts.get(2).opcode() == 0x0E58, "ticket reset pushes 0x0E58");
       expect(readGold(h.db, h.owner) == 200L && itemCount(h.db, h.owner, "Daily_Reset_Ticket") == 0L,
@@ -193,16 +201,26 @@ public final class L010DailyTodoWorkflowTest {
           h.context, h.session, h.owner, "inh_1", DailyMissionRules.Event.INHERIT_ENHANCE, "*");
       drain(h.channel);
 
-      expect(svc.tryHandle(h.context, h.session, buildClaimPacket(2, List.of("Once_Level_1", "Daily_Enhance_1"))),
-          "0xD3DA lane 2 handled");
+      Clock fixedClock = Clock.fixed(FIXED_NOW, ZoneOffset.UTC);
+      expect(
+          L010ExpansionRouter.tryHandle(
+              h.context,
+              h.session,
+              buildClaimPacket(2, List.of("Once_Level_1", "Daily_Enhance_1")),
+              fixedClock),
+          "0xD3DA lane 2 handled via L010ExpansionRouter");
       var lane2Pkts = drain(h.channel);
       expect(decodeCompleteIds(findPacket(lane2Pkts, 0x5584)).equals(List.of("Daily_Enhance_1")),
           "lane 2 rejects Once_Level_1");
       expect(findPacket(lane2Pkts, 0x0E58) != null, "lane 2 pushes 0x0E58");
 
-      expect(svc.tryHandle(h.context, h.session,
-          buildClaimPacket(1, List.of("Daily_Inherit_1", "DailyBox_1", "Once_Level_1"))),
-          "0xD3DA lane 1 handled");
+      expect(
+          L010ExpansionRouter.tryHandle(
+              h.context,
+              h.session,
+              buildClaimPacket(1, List.of("Daily_Inherit_1", "DailyBox_1", "Once_Level_1")),
+              fixedClock),
+          "0xD3DA lane 1 handled via L010ExpansionRouter");
       var lane1Pkts = drain(h.channel);
       expect(decodeCompleteIds(findPacket(lane1Pkts, 0x5584)).equals(List.of("Once_Level_1")),
           "lane 1 rejects GROUP/DailyBox");
