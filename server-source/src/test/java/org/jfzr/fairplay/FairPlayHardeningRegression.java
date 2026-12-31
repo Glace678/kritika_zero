@@ -6,6 +6,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -16,6 +17,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.jfzr.admin.AdminSupport;
 import org.jfzr.admin.ServerTuning;
 import org.jfzr.data.Database;
 import org.jfzr.session.Session;
@@ -39,6 +41,9 @@ public final class FairPlayHardeningRegression {
     verifyFailClosedKickAndNonSwallowedSignalsOnDbWriteFailure();
     verifyStatesIdleTtlClosedChannelAndCapacityCap();
     verifyRiskRegistryAntiWashoutAndTieredEviction();
+    verifyOfflineUnbanClearsPersistedRisk();
+    verifyLongWindowResetAndRestartPersistence();
+    verifyLegacyRiskTableSchemaUpgrade();
     System.out.println("FairPlayHardeningRegression PASS assertions=" + assertions);
   }
 
@@ -459,6 +464,153 @@ public final class FairPlayHardeningRegression {
       check(
           FairPlayRiskRegistry.size(fullDb) == 1,
           "all idle entries including high-risk are evicted after idleTtlMs");
+    } finally {
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyOfflineUnbanClearsPersistedRisk() throws Exception {
+    Path dir = Files.createTempDirectory("fp-offline-unban-");
+    Path dbPath = dir.resolve("offline-unban.sqlite");
+    FairPlayEnforcementEngine.Policy policy = FairPlayEnforcementEngine.Policy.standard();
+    long baseMs = System.currentTimeMillis();
+    long banId;
+    try {
+      try (Database db1 = new Database(dbPath.toString())) {
+        FairPlayEnforcementEngine engine =
+            FairPlayRiskRegistry.engineFor(db1, "offline_unban_player", 601L, policy);
+        Signal hard = new Signal(Signal.Kind.SPEED, 100, 1800.0, 600.0, true);
+        FairPlayEnforcementEngine.Decision suspended = engine.assessMonotonic(601L, baseMs, hard);
+        check(
+            suspended.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND,
+            "封禁前达到 AUTO_SUSPEND");
+        FairPlayRiskRegistry.persist(db1, "offline_unban_player", 601L, engine);
+        try (Connection conn = db1.open()) {
+          banId = FairPlayBanStore.ban(conn, "ACCOUNT", "offline_unban_player", 0L, "cheat", "sys");
+        }
+      }
+
+      // 模拟重启（新 Database 实例，内存 bucket == null）后离线解封
+      try (Database db2 = new Database(dbPath.toString())) {
+        boolean unbanned = FairPlayBanStore.unban(db2, banId, "gm_admin");
+        check(unbanned, "重启后离线 unban 返回 true");
+        try (Connection conn = db2.open()) {
+          long remaining =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_fairplay_risk_state WHERE account_key=?",
+                  "offline_unban_player");
+          check(remaining == 0L, "离线解封后 SQLite 风险残留行必须为 0，实际=" + remaining);
+        }
+        FairPlayEnforcementEngine relogin =
+            FairPlayRiskRegistry.engineFor(db2, "offline_unban_player", 601L, policy);
+        Signal mild = new Signal(Signal.Kind.SPEED, 25, 900.0, 600.0, false);
+        FairPlayEnforcementEngine.Decision afterRelogin =
+            relogin.assessMonotonic(601L, baseMs + 5_000L, mild);
+        check(
+            afterRelogin.grade() == FairPlayEnforcementEngine.Grade.PASS
+                || afterRelogin.grade() == FairPlayEnforcementEngine.Grade.OBSERVE,
+            "解封重登单次 score=25 轻微信号应为 PASS/OBSERVE，实际=" + afterRelogin.grade());
+      }
+    } finally {
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyLongWindowResetAndRestartPersistence() throws Exception {
+    Path dir = Files.createTempDirectory("fp-long-window-");
+    Path dbPath = dir.resolve("long-window.sqlite");
+    FairPlayEnforcementEngine.Policy policy = FairPlayEnforcementEngine.Policy.standard();
+    long baseMs = System.currentTimeMillis();
+    try {
+      FairPlayEnforcementEngine engine = new FairPlayEnforcementEngine(policy);
+      Signal drip = new Signal(Signal.Kind.SPEED, 25, 900.0, 600.0, false);
+      for (int i = 0; i < 11; i++) {
+        engine.assessMonotonic(602L, baseMs + i * 180_000L, drip);
+      }
+      check(
+          engine.snapshot().longViolationEntries().size() == 11,
+          "reset 前 longViolationWindow 应为 11");
+      engine.reset();
+      check(
+          engine.snapshot().longViolationEntries().isEmpty(),
+          "reset 后 longViolationWindow 必须归零");
+      check(engine.isLowRisk(), "reset 后 isLowRisk 必须为 true");
+
+      try (Database db1 = new Database(dbPath.toString())) {
+        FairPlayEnforcementEngine slowDrip =
+            FairPlayRiskRegistry.engineFor(db1, "slow_drip_cheater", 603L, policy);
+        for (int i = 0; i < 10; i++) {
+          slowDrip.assessMonotonic(603L, baseMs + i * 180_000L, drip);
+          FairPlayRiskRegistry.persist(db1, "slow_drip_cheater", 603L, slowDrip);
+        }
+        check(
+            slowDrip.snapshot().longViolationEntries().size() == 10,
+            "重启前 longViolationWindow 应为 10");
+      }
+
+      try (Database db2 = new Database(dbPath.toString())) {
+        FairPlayEnforcementEngine reloaded =
+            FairPlayRiskRegistry.engineFor(db2, "slow_drip_cheater", 603L, policy);
+        int reloadedSize = reloaded.snapshot().longViolationEntries().size();
+        check(
+            reloadedSize == 10,
+            "跨重启重载后 longViolationWindow 必须保持 10，实际=" + reloadedSize);
+      }
+    } finally {
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyLegacyRiskTableSchemaUpgrade() throws Exception {
+    Path dir = Files.createTempDirectory("fp-legacy-schema-");
+    Path dbPath = dir.resolve("legacy.sqlite");
+    FairPlayEnforcementEngine.Policy policy = FairPlayEnforcementEngine.Policy.standard();
+    long baseMs = System.currentTimeMillis();
+    try (Database db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open()) {
+        AdminSupport.update(
+            conn,
+            "CREATE TABLE p9_fairplay_risk_state("
+                + "account_key TEXT PRIMARY KEY,"
+                + "score REAL NOT NULL,"
+                + "last_at_ms INTEGER NOT NULL,"
+                + "violation_window_csv TEXT NOT NULL,"
+                + "updated_at INTEGER NOT NULL)");
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_fairplay_risk_state"
+                + "(account_key,score,last_at_ms,violation_window_csv,updated_at) "
+                + "VALUES(?,?,?,?,?)",
+            "legacy_player",
+            40.0,
+            baseMs,
+            Long.toString(baseMs),
+            baseMs);
+      }
+      FairPlayEnforcementEngine restored =
+          FairPlayRiskRegistry.engineFor(db, "legacy_player", 604L, policy);
+      check(
+          restored.snapshot().longViolationEntries().isEmpty(),
+          "旧表读取兼容且 longViolationWindow 初始为空");
+      try (Connection conn = db.open()) {
+        FairPlayRiskRegistry.ensureSchema(conn);
+        FairPlayRiskRegistry.ensureSchema(conn);
+      }
+      restored.assessMonotonic(
+          604L, baseMs + 10_000L, new Signal(Signal.Kind.SPEED, 25, 900.0, 600.0, false));
+      FairPlayRiskRegistry.persist(db, "legacy_player", 604L, restored);
+      try (Connection conn = db.open()) {
+        var row =
+            AdminSupport.rows(
+                conn,
+                "SELECT long_violation_window_csv FROM p9_fairplay_risk_state WHERE account_key=?",
+                "legacy_player");
+        check(!row.isEmpty(), "旧表升级后写入记录存在");
+        check(
+            !String.valueOf(row.getFirst().get("long_violation_window_csv")).isBlank(),
+            "旧表升级后成功写入 long_violation_window_csv");
+      }
     } finally {
       deleteTree(dir);
     }

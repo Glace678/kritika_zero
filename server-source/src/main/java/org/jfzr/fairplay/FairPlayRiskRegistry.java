@@ -62,7 +62,29 @@ public final class FairPlayRiskRegistry {
             + "score REAL NOT NULL,"
             + "last_at_ms INTEGER NOT NULL,"
             + "violation_window_csv TEXT NOT NULL,"
+            + "long_violation_window_csv TEXT NOT NULL DEFAULT '',"
             + "updated_at INTEGER NOT NULL)");
+    ensureLongViolationWindowColumn(connection);
+  }
+
+  private static boolean hasLongViolationWindowColumn(Connection connection) throws SQLException {
+    List<Map<String, Object>> columns =
+        rows(connection, "PRAGMA table_info(p9_fairplay_risk_state)");
+    for (Map<String, Object> col : columns) {
+      if ("long_violation_window_csv".equalsIgnoreCase(Objects.toString(col.get("name"), ""))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static void ensureLongViolationWindowColumn(Connection connection) throws SQLException {
+    if (!hasLongViolationWindowColumn(connection)) {
+      update(
+          connection,
+          "ALTER TABLE p9_fairplay_risk_state "
+              + "ADD COLUMN long_violation_window_csv TEXT NOT NULL DEFAULT ''");
+    }
   }
 
   public static String identityKey(String account, long characterId) {
@@ -152,54 +174,30 @@ public final class FairPlayRiskRegistry {
     if ((account != null && !account.isBlank()) || characterId > 0) {
       removed |= resetKey(db, key);
     }
-    deletePersistedRisk(db, key);
     return removed;
   }
 
-  private static void deletePersistedRisk(Database db, String key) {
+  private static int deletePersistedRisk(Database db, String key) {
     if (db.isReadOnlySnapshot()) {
-      return;
+      return 0;
     }
     try {
       synchronized (writeLock(db)) {
         try (Connection connection = db.open()) {
           if (!hasRiskTable(db, connection)) {
-            return;
+            return 0;
           }
           try (WriteTxn txn = WriteTxn.withFiveSecondWait(connection)) {
-            update(connection, "DELETE FROM p9_fairplay_risk_state WHERE account_key=?", key);
+            int deleted =
+                update(connection, "DELETE FROM p9_fairplay_risk_state WHERE account_key=?", key);
             txn.commit();
+            return deleted;
           }
         }
       }
     } catch (SQLException failure) {
       log.warn("[FairPlay] 重置账号风险快照失败 key={}: {}", key, failure.getMessage());
-    }
-  }
-
-  static boolean resetByTarget(Database db, String targetType, String targetValue) {
-    if (db == null || targetType == null || targetValue == null) {
-      return false;
-    }
-    String type = targetType.trim().toUpperCase(Locale.ROOT);
-    String val = targetValue.trim();
-    if (val.isEmpty()) {
-      return false;
-    }
-    String key;
-    if ("ACCOUNT".equals(type)) {
-      key = val.toLowerCase(Locale.ROOT);
-    } else if ("CHARACTER".equals(type)) {
-      key = "char:" + val;
-    } else {
-      return false;
-    }
-    Bucket bucket = existingBucket(db);
-    if (bucket == null) {
-      return false;
-    }
-    synchronized (bucket) {
-      return bucket.entries.remove(key) != null;
+      return 0;
     }
   }
 
@@ -240,24 +238,20 @@ public final class FairPlayRiskRegistry {
   }
 
   private static boolean resetKey(Database db, String key) {
-    Bucket bucket;
-    synchronized (TABLE) {
-      bucket = TABLE.get(db);
+    Bucket bucket = existingBucket(db);
+    Entry removed = null;
+    if (bucket != null) {
+      synchronized (bucket) {
+        removed = bucket.entries.remove(key);
+        bucket.persistedKeys.remove(key);
+      }
     }
-    if (bucket == null) {
-      return false;
-    }
-    Entry removed;
-    synchronized (bucket) {
-      removed = bucket.entries.remove(key);
-      bucket.persistedKeys.remove(key);
-    }
-    deletePersistedRisk(db, key);
+    int deletedRows = deletePersistedRisk(db, key);
     if (removed != null) {
       removed.engine.reset();
       return true;
     }
-    return false;
+    return deletedRows > 0;
   }
 
   public static void persist(
@@ -266,11 +260,14 @@ public final class FairPlayRiskRegistry {
       return;
     }
     FairPlayEnforcementEngine.RiskSnapshot snap = engine.snapshot();
-    if (snap.score() <= 0.0 && snap.violationTimestamps().isEmpty()) {
+    if (snap.score() <= 0.0
+        && snap.violationTimestamps().isEmpty()
+        && snap.longViolationEntries().isEmpty()) {
       return;
     }
     String key = identityKey(account, owner);
     String csv = encodeWindowCsv(snap.violationTimestamps());
+    String longCsv = encodeLongWindowCsv(snap.longViolationEntries());
     long updatedAt = System.currentTimeMillis();
     try {
       synchronized (writeLock(db)) {
@@ -280,17 +277,19 @@ public final class FairPlayRiskRegistry {
           update(
               connection,
               "INSERT INTO p9_fairplay_risk_state"
-                  + "(account_key,score,last_at_ms,violation_window_csv,updated_at) "
-                  + "VALUES(?,?,?,?,?) "
+                  + "(account_key,score,last_at_ms,violation_window_csv,long_violation_window_csv,updated_at) "
+                  + "VALUES(?,?,?,?,?,?) "
                   + "ON CONFLICT(account_key) DO UPDATE SET "
                   + "score=excluded.score,"
                   + "last_at_ms=excluded.last_at_ms,"
                   + "violation_window_csv=excluded.violation_window_csv,"
+                  + "long_violation_window_csv=excluded.long_violation_window_csv,"
                   + "updated_at=excluded.updated_at",
               key,
               snap.score(),
               snap.at(),
               csv,
+              longCsv,
               updatedAt);
           txn.commit();
         }
@@ -416,12 +415,14 @@ public final class FairPlayRiskRegistry {
           return;
         }
       }
-      List<Map<String, Object>> hit =
-          rows(
-              connection,
-              "SELECT score,last_at_ms,violation_window_csv FROM p9_fairplay_risk_state "
-                  + "WHERE account_key=? LIMIT 1",
-              key);
+      boolean includeLongCol = isInitialized(db) || hasLongViolationWindowColumn(connection);
+      String selectSql =
+          includeLongCol
+              ? "SELECT score,last_at_ms,violation_window_csv,long_violation_window_csv "
+                  + "FROM p9_fairplay_risk_state WHERE account_key=? LIMIT 1"
+              : "SELECT score,last_at_ms,violation_window_csv "
+                  + "FROM p9_fairplay_risk_state WHERE account_key=? LIMIT 1";
+      List<Map<String, Object>> hit = rows(connection, selectSql, key);
       if (hit.isEmpty()) {
         return;
       }
@@ -429,9 +430,17 @@ public final class FairPlayRiskRegistry {
       double score = ((Number) row.get("score")).doubleValue();
       long lastAtMs = ((Number) row.get("last_at_ms")).longValue();
       String csv = Objects.toString(row.get("violation_window_csv"), "");
-      engine.restore(lastAtMs, score, decodeWindowCsv(csv));
+      String longCsv =
+          includeLongCol ? Objects.toString(row.get("long_violation_window_csv"), "") : "";
+      engine.restore(lastAtMs, score, decodeWindowCsv(csv), decodeLongWindowCsv(longCsv));
     } catch (Exception failure) {
       log.warn("[FairPlay] 恢复账号风险快照失败 key={}: {}", key, failure.getMessage());
+    }
+  }
+
+  private static boolean isInitialized(Database db) {
+    synchronized (INIT_LOCK) {
+      return INITIALIZED.contains(db);
     }
   }
 
@@ -486,6 +495,51 @@ public final class FairPlayRiskRegistry {
         parsed.add(Long.parseLong(trimmed));
       } catch (NumberFormatException ignored) {
         log.debug("[FairPlay] 跳过非法违规窗口时间戳片段: {}", trimmed);
+      }
+    }
+    return parsed;
+  }
+
+  private static String encodeLongWindowCsv(
+      List<FairPlayEnforcementEngine.WeightedViolation> entries) {
+    if (entries == null || entries.isEmpty()) {
+      return "";
+    }
+    StringBuilder sb = new StringBuilder(entries.size() * 20);
+    for (int i = 0; i < entries.size(); i++) {
+      if (i > 0) {
+        sb.append(',');
+      }
+      FairPlayEnforcementEngine.WeightedViolation entry = entries.get(i);
+      sb.append(entry.atMs()).append(':').append(entry.weight());
+    }
+    return sb.toString();
+  }
+
+  private static List<FairPlayEnforcementEngine.WeightedViolation> decodeLongWindowCsv(String csv) {
+    if (csv == null || csv.isBlank()) {
+      return List.of();
+    }
+    String[] parts = csv.split(",");
+    List<FairPlayEnforcementEngine.WeightedViolation> parsed = new ArrayList<>(parts.length);
+    for (String part : parts) {
+      String trimmed = part.trim();
+      if (trimmed.isEmpty()) {
+        continue;
+      }
+      int sep = trimmed.indexOf(':');
+      if (sep <= 0 || sep >= trimmed.length() - 1 || trimmed.indexOf(':', sep + 1) >= 0) {
+        log.debug("[FairPlay] 跳过非法长窗口违规片段: {}", trimmed);
+        continue;
+      }
+      try {
+        long atMs = Long.parseLong(trimmed.substring(0, sep).trim());
+        double weight = Double.parseDouble(trimmed.substring(sep + 1).trim());
+        if (atMs >= 0L && Double.isFinite(weight) && weight >= 0.0) {
+          parsed.add(new FairPlayEnforcementEngine.WeightedViolation(atMs, weight));
+        }
+      } catch (NumberFormatException ignored) {
+        log.debug("[FairPlay] 跳过非法长窗口违规片段: {}", trimmed);
       }
     }
     return parsed;
