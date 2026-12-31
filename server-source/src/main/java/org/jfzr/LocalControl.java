@@ -6,8 +6,11 @@ package org.jfzr;
 
 import java.io.*;
 import java.net.*;
+import java.nio.channels.FileChannel;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -28,6 +31,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class LocalControl implements AutoCloseable {
   private static final System.Logger log = System.getLogger(LocalControl.class.getName());
   private static final int MAX_REQUEST_BYTES = 256;
+  private static final int MAX_STATE_FILE_BYTES = 4096;
+  private static final Set<PosixFilePermission> DIR_PERMISSIONS =
+      PosixFilePermissions.fromString("rwx------");
+  private static final Set<PosixFilePermission> FILE_PERMISSIONS =
+      PosixFilePermissions.fromString("rw-------");
   private static final int MAX_WORKERS = 4;
   private static final int MAX_PENDING_CONNECTIONS = 4;
   private static final long WORKER_KEEP_ALIVE_SECONDS = 30L;
@@ -57,7 +65,7 @@ final class LocalControl implements AutoCloseable {
   private final ServerSocket server;
   private final Path state;
   private final Path lockPath;
-  private final java.nio.channels.FileChannel ownership;
+  private final FileChannel ownership;
   private final String token;
   private final byte[] tokenBytes;
   private final Runnable stop;
@@ -68,12 +76,15 @@ final class LocalControl implements AutoCloseable {
   private final AtomicBoolean stopTriggered = new AtomicBoolean();
   private final Object authLock = new Object();
   private final Object backoffLock = new Object();
+  private final Object overloadLogLock = new Object();
   private volatile boolean closed;
   private int consecutiveFailures;
   private long blockedUntilNanos;
   private int suppressedFailures;
   private long lastAlertNanos;
   private boolean hasAlerted;
+  private long lastOverloadAlertNanos;
+  private boolean hasOverloadAlerted;
 
   LocalControl(String filename, Runnable stop) throws IOException {
     this(filename, stop, DEFAULT_ALERT_SUMMARY_MS);
@@ -87,34 +98,30 @@ final class LocalControl implements AutoCloseable {
     new SecureRandom().nextBytes(random);
     token = HexFormat.of().formatHex(random);
     tokenBytes = token.getBytes(StandardCharsets.US_ASCII);
-    state = Path.of(filename).toAbsolutePath();
-    lockPath = state.resolveSibling(state.getFileName() + ".lock");
+    state = Path.of(filename).toAbsolutePath().normalize();
     Path parent = state.getParent();
-    rejectSymbolicLink(parent);
-    rejectSymbolicLink(state);
-    rejectSymbolicLink(lockPath);
-    if (parent != null) {
-      Files.createDirectories(parent);
-      rejectSymbolicLink(parent);
-      applyOwnerOnlyPermissions(parent, DIR_PERMISSIONS);
+    Path fileName = state.getFileName();
+    if (parent == null || fileName == null) {
+      throw new IOException("Control path must include a parent directory and file name");
     }
-    rejectSymbolicLink(state);
-    rejectSymbolicLink(lockPath);
-    ownership =
-        java.nio.channels.FileChannel.open(
-            lockPath,
-            StandardOpenOption.CREATE,
-            StandardOpenOption.WRITE);
+    lockPath = state.resolveSibling(fileName + ".lock");
+    validateNoSymlinkAncestors(state);
+    ensureParentDirectories(parent);
+    validateRegularOrMissing(state);
+    validateRegularOrMissing(lockPath);
+    ownership = openLockChannel(lockPath);
     ServerSocket opened = null;
     boolean lockAcquired = false;
     try {
       acquireOwnershipLock();
       lockAcquired = true;
-      rejectSymbolicLink(lockPath);
+      validateNoSymlinkAncestors(state);
+      validateRegularOrMissing(lockPath);
+      validateRegularOrMissing(state);
       applyOwnerOnlyPermissions(lockPath, FILE_PERMISSIONS);
       opened = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
       server = opened;
-      publishStateFile(parent);
+      writeStateFile(parent);
     } catch (IOException | RuntimeException ex) {
       closeAfterFailedStart(opened, lockAcquired, ex);
       throw ex;
@@ -202,6 +209,126 @@ final class LocalControl implements AutoCloseable {
     return thread;
   }
 
+  private void writeStateFile(Path parent) throws IOException {
+    Path temporary = createOwnerOnlyTempFile(parent);
+    try {
+      String json =
+          "{\"pid\":"
+              + ProcessHandle.current().pid()
+              + ",\"port\":"
+              + server.getLocalPort()
+              + ",\"token\":\""
+              + token
+              + "\"}";
+      Files.writeString(temporary, json, StandardCharsets.UTF_8);
+      setPosixPermissionsIfSupported(temporary, FILE_PERMISSIONS);
+      validateRegularOrMissing(state);
+      moveStateFile(temporary, state);
+      setPosixPermissionsIfSupported(state, FILE_PERMISSIONS);
+    } finally {
+      Files.deleteIfExists(temporary);
+    }
+  }
+
+  private static void validateNoSymlinkAncestors(Path target) throws IOException {
+    Path parent = target.toAbsolutePath().normalize().getParent();
+    if (parent == null || parent.getRoot() == null) {
+      throw new IOException("Control path ancestor is unsafe");
+    }
+    Path cursor = parent.getRoot();
+    for (Path part : parent) {
+      cursor = cursor.resolve(part);
+      BasicFileAttributes attrs = readAttributesNoFollow(cursor);
+      if (attrs == null) {
+        return;
+      }
+      if (attrs.isSymbolicLink() || !attrs.isDirectory()) {
+        throw new IOException("Control path ancestor is unsafe");
+      }
+    }
+  }
+
+  private static void ensureParentDirectories(Path parent) throws IOException {
+    Path cursor = parent.getRoot();
+    if (cursor == null) {
+      throw new IOException("Control path ancestor is unsafe");
+    }
+    for (Path part : parent) {
+      cursor = cursor.resolve(part);
+      BasicFileAttributes attrs = readAttributesNoFollow(cursor);
+      if (attrs == null) {
+        createOwnerOnlyDirectory(cursor);
+      } else if (attrs.isSymbolicLink() || !attrs.isDirectory()) {
+        throw new IOException("Control path ancestor is unsafe");
+      }
+    }
+  }
+
+  private static void createOwnerOnlyDirectory(Path dir) throws IOException {
+    try {
+      Files.createDirectory(dir, PosixFilePermissions.asFileAttribute(DIR_PERMISSIONS));
+      setPosixPermissionsIfSupported(dir, DIR_PERMISSIONS);
+    } catch (UnsupportedOperationException nonPosix) {
+      Files.createDirectory(dir);
+    } catch (FileAlreadyExistsException race) {
+      BasicFileAttributes attrs = readAttributesNoFollow(dir);
+      if (attrs == null || attrs.isSymbolicLink() || !attrs.isDirectory()) {
+        throw new IOException("Control path ancestor is unsafe", race);
+      }
+    }
+  }
+
+  private static void validateRegularOrMissing(Path target) throws IOException {
+    BasicFileAttributes attrs = readAttributesNoFollow(target);
+    if (attrs != null && (attrs.isSymbolicLink() || !attrs.isRegularFile())) {
+      throw new IOException("Control target path is unsafe");
+    }
+  }
+
+  private static BasicFileAttributes readAttributesNoFollow(Path path) throws IOException {
+    try {
+      return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+    } catch (NoSuchFileException missing) {
+      return null;
+    }
+  }
+
+  private static FileChannel openLockChannel(Path lockPath) throws IOException {
+    Set<OpenOption> options =
+        Set.of(StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+    FileChannel channel;
+    try {
+      channel =
+          FileChannel.open(lockPath, options, PosixFilePermissions.asFileAttribute(FILE_PERMISSIONS));
+    } catch (UnsupportedOperationException nonPosix) {
+      channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+    }
+    setPosixPermissionsIfSupported(lockPath, FILE_PERMISSIONS);
+    return channel;
+  }
+
+  private static Path createOwnerOnlyTempFile(Path parent) throws IOException {
+    try {
+      return Files.createTempFile(
+          parent, ".control-", ".tmp", PosixFilePermissions.asFileAttribute(FILE_PERMISSIONS));
+    } catch (UnsupportedOperationException nonPosix) {
+      return Files.createTempFile(parent, ".control-", ".tmp");
+    }
+  }
+
+  private static void setPosixPermissionsIfSupported(
+      Path path, Set<PosixFilePermission> permissions) throws IOException {
+    BasicFileAttributes attrs = readAttributesNoFollow(path);
+    if (attrs == null || attrs.isSymbolicLink()) {
+      return;
+    }
+    try {
+      Files.setPosixFilePermissions(path, permissions);
+    } catch (UnsupportedOperationException nonPosix) {
+      // Non-POSIX filesystems (e.g. Windows) do not support POSIX permission bits.
+    }
+  }
+
   private void closeAfterFailedStart(
       ServerSocket opened, boolean lockAcquired, Throwable startupFailure) {
     try {
@@ -211,7 +338,16 @@ final class LocalControl implements AutoCloseable {
     } catch (IOException cleanupFailure) {
       startupFailure.addSuppressed(cleanupFailure);
     }
-
+    if (lockAcquired) {
+      try {
+        BasicFileAttributes attrs = readAttributesNoFollow(lockPath);
+        if (attrs != null && !attrs.isSymbolicLink() && attrs.isRegularFile()) {
+          Files.deleteIfExists(lockPath);
+        }
+      } catch (IOException cleanupFailure) {
+        startupFailure.addSuppressed(cleanupFailure);
+      }
+    }
     try {
       ownership.close();
     } catch (IOException cleanupFailure) {
@@ -244,6 +380,11 @@ final class LocalControl implements AutoCloseable {
             failure.getClass().getSimpleName());
         continue;
       }
+      if (!isLoopbackClient(socket)) {
+        log.log(System.Logger.Level.WARNING, "Local control rejected non-loopback connection");
+        closeQuietly(socket);
+        continue;
+      }
       dispatchConnection(socket);
     }
   }
@@ -256,8 +397,31 @@ final class LocalControl implements AutoCloseable {
     try {
       workers.execute(() -> serveConnection(socket));
     } catch (RejectedExecutionException overloaded) {
+      logWorkerOverload();
       closeQuietly(socket);
     }
+  }
+
+  private void logWorkerOverload() {
+    long now = System.nanoTime();
+    boolean shouldLog = false;
+    synchronized (overloadLogLock) {
+      if (!hasOverloadAlerted || (now - lastOverloadAlertNanos) >= alertSummaryIntervalNanos) {
+        hasOverloadAlerted = true;
+        lastOverloadAlertNanos = now;
+        shouldLog = true;
+      }
+    }
+    if (shouldLog) {
+      log.log(
+          System.Logger.Level.WARNING,
+          "Local control worker pool overloaded; connection rejected");
+    }
+  }
+
+  private static boolean isLoopbackClient(Socket socket) {
+    InetAddress remote = socket.getInetAddress();
+    return remote != null && remote.isLoopbackAddress();
   }
 
   private void serveConnection(Socket socket) {
@@ -298,6 +462,10 @@ final class LocalControl implements AutoCloseable {
   }
 
   private boolean handleConnection(Socket socket) throws IOException {
+    if (!isLoopbackClient(socket)) {
+      log.log(System.Logger.Level.WARNING, "Local control rejected non-loopback connection");
+      return false;
+    }
     byte[] line;
     try {
       line = readLine(socket);
@@ -546,9 +714,15 @@ final class LocalControl implements AutoCloseable {
       warnCleanup("state file", failure);
     } finally {
       try {
-        ownership.close();
+        deleteLockFileIfSafe();
       } catch (IOException failure) {
-        warnCleanup("owner lock", failure);
+        warnCleanup("owner lock file", failure);
+      } finally {
+        try {
+          ownership.close();
+        } catch (IOException failure) {
+          warnCleanup("owner lock", failure);
+        }
       }
       try {
         if (!Files.isSymbolicLink(lockPath)) {
@@ -573,9 +747,58 @@ final class LocalControl implements AutoCloseable {
     }
   }
 
+  private void deleteOwnedStateFile() throws IOException {
+    BasicFileAttributes attrs = readAttributesNoFollow(state);
+    if (attrs == null) {
+      return;
+    }
+    if (attrs.isSymbolicLink() || !attrs.isRegularFile() || attrs.size() > MAX_STATE_FILE_BYTES) {
+      warnCleanup("state file", "skipped unsafe or oversized file");
+      return;
+    }
+    byte[] buffer = new byte[MAX_STATE_FILE_BYTES + 1];
+    int total = 0;
+    try (InputStream in = Files.newInputStream(state, LinkOption.NOFOLLOW_LINKS)) {
+      while (total < buffer.length) {
+        int read = in.read(buffer, total, buffer.length - total);
+        if (read < 0) {
+          break;
+        }
+        total += read;
+      }
+    }
+    if (total > MAX_STATE_FILE_BYTES) {
+      warnCleanup("state file", "skipped oversized file");
+      return;
+    }
+    String content = new String(buffer, 0, total, StandardCharsets.UTF_8);
+    if (content.contains(token)) {
+      Files.deleteIfExists(state);
+    }
+  }
+
+  private void deleteLockFileIfSafe() throws IOException {
+    BasicFileAttributes attrs = readAttributesNoFollow(lockPath);
+    if (attrs == null) {
+      return;
+    }
+    if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
+      warnCleanup("owner lock file", "skipped unsafe lock file");
+      return;
+    }
+    Files.deleteIfExists(lockPath);
+  }
+
   private static void warnCleanup(String operation, IOException failure) {
     // Keep the control token and local paths out of the lifecycle log.
-    log.log(System.Logger.Level.WARNING, "Local control cleanup ({0}): {1}",
-        operation, failure.getClass().getSimpleName());
+    log.log(
+        System.Logger.Level.WARNING,
+        "Local control cleanup ({0}): {1}",
+        operation,
+        failure.getClass().getSimpleName());
+  }
+
+  private static void warnCleanup(String operation, String reason) {
+    log.log(System.Logger.Level.WARNING, "Local control cleanup ({0}): {1}", operation, reason);
   }
 }
