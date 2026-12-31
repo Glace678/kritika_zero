@@ -316,6 +316,188 @@ class TestL108BandwidthProfiler(unittest.TestCase):
                 f"500k-frame streaming benchmark took {elapsed:.3f}s (> 6.0s budget)",
             )
 
+    def test_real_jsonl_500k_frames_profile_file_under_6_seconds(self) -> None:
+        """End-to-end 500,000-frame real JSONL disk file profile_file() + HTML/SVG <= 6.0s."""
+        total_target = 500_000
+        payload_a = bytes(range(32))
+        payload_b = b"\x00" * 64
+        payload_c = bytes((i * 17 + 3) & 0xFF for i in range(48))
+        raw_payloads = (payload_a, payload_b, payload_c)
+        hex_payloads = tuple(p.hex() for p in raw_payloads)
+        opcodes = ("0x66DC", "0xA8B2", "0xBBF5", "0x07D5")
+
+        # Independently compute exact expected Shannon entropy per opcode
+        from collections import Counter
+
+        per_op_counts: dict[str, Counter[int]] = {op: Counter() for op in opcodes}
+        per_op_total: dict[str, int] = {op: 0 for op in opcodes}
+        # Pattern repeats every lcm(4, 3) = 12 frames; 500_000 = 41666 * 12 + 8
+        full_cycles, rem = divmod(total_target, 12)
+        for j in range(12):
+            op = opcodes[j & 3]
+            p = raw_payloads[j % 3]
+            mult = full_cycles + (1 if j < rem else 0)
+            for b, cnt in Counter(p).items():
+                per_op_counts[op][b] += cnt * mult
+            per_op_total[op] += len(p) * mult
+        expected_entropy = {
+            op: profiler_mod.shannon_entropy_from_counts(per_op_counts[op], per_op_total[op])
+            for op in opcodes
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            jsonl_path = tmp_dir / "real_500k.jsonl"
+            out_dir = tmp_dir / "out_500k"
+
+            # Write 500,000 real JSONL lines to disk (outside timed profiling window)
+            with jsonl_path.open("w", encoding="utf-8") as handle:
+                handle.write("# L108 500k real JSONL end-to-end gate fixture\n\n")
+                chunk: list[str] = []
+                for i in range(total_target):
+                    direction = "S2C" if (i & 3) != 3 else "C2S"
+                    op = opcodes[i & 3]
+                    phex = hex_payloads[i % 3]
+                    chunk.append(
+                        f'{{"timestamp_ms":{i * 0.5},"direction":"{direction}",'
+                        f'"container":"0x55E0","opcode":"{op}","payload_hex":"{phex}"}}\n'
+                    )
+                    if len(chunk) >= 10_000:
+                        handle.writelines(chunk)
+                        chunk.clear()
+                if chunk:
+                    handle.writelines(chunk)
+
+            t0 = time.perf_counter()
+            report = profiler_mod.profile_file(jsonl_path, out_dir)
+            elapsed = time.perf_counter() - t0
+
+            self.assertEqual(report["summary"]["total_frames"], total_target)
+            for entry in report["dimensions"]["by_direction_opcode"]:
+                op_hex = entry["opcode"]
+                self.assertIn(op_hex, expected_entropy)
+                self.assertLess(
+                    abs(entry["shannon_entropy"] - expected_entropy[op_hex]),
+                    1e-6,
+                    f"Shannon entropy mismatch for {op_hex}: got {entry['shannon_entropy']} "
+                    f"vs expected {expected_entropy[op_hex]}",
+                )
+
+            json_out = out_dir / "bandwidth_profile.json"
+            html_out = (out_dir / "bandwidth_profile.html").read_text(encoding="utf-8")
+            self.assertTrue(json_out.is_file())
+            self.assertIn("<svg", html_out)
+            self.assertIn("KB/s", html_out)
+            self.assertIn("VillagePositionStream.java", html_out)
+            self.assertLessEqual(
+                elapsed,
+                6.0,
+                f"500k-frame real JSONL profile_file() took {elapsed:.3f}s (> 6.0s budget)",
+            )
+
+    def test_jsonl_edge_cases_comments_blank_lines_and_heterogeneous_keys(self) -> None:
+        """Verify blank lines, # comments, mixed L102/legacy keys, empty payloads, and tail buffer flush."""
+        tail_payload = b"\x00" * 100 + b"\xff" * 300
+        expected_tail_h = -(0.25 * math.log2(0.25) + 0.75 * math.log2(0.75))
+
+        lines = [
+            "# leading comment",
+            "   # indented comment",
+            "",
+            "   ",
+            # Row 1: standard L102 5-key schema (activates fast path)
+            json.dumps(
+                {
+                    "timestamp_ms": 1000.0,
+                    "direction": "S2C",
+                    "container": "0x55E0",
+                    "opcode": "0x66DC",
+                    "payload_hex": "01020304",
+                }
+            ),
+            # Row 2: heterogeneous legacy keys (Unix epoch ts in seconds, int stream_hash, payload, wire_len, raw_len)
+            json.dumps(
+                {
+                    "ts": 1_700_000_001.5,
+                    "direction": "RX",
+                    "stream_hash": 0x55E0,
+                    "opcode": 0x66DC,
+                    "payload": "05060708",
+                    "wire_len": 14,
+                    "raw_len": 4,
+                }
+            ),
+            # Row 3: empty payload_hex (must avoid fromhex overhead and record 0 payload bytes)
+            json.dumps(
+                {
+                    "timestamp_ms": 1005.0,
+                    "direction": "C2S",
+                    "container": "0x55E0",
+                    "opcode": "0x0237",
+                    "payload_hex": "",
+                }
+            ),
+            # Row 4: ts_ms, named container, compressed_len/decompressed_len, direction alias
+            json.dumps(
+                {
+                    "ts_ms": 1010.0,
+                    "direction": "CLIENT_TO_SERVER",
+                    "container": "CompressedNetStream",
+                    "opcode": "0x1F93",
+                    "payload_hex": "aabbccdd",
+                    "compressed_len": 10,
+                    "decompressed_len": 3,
+                }
+            ),
+            # Row 5: missing optional fields -> defaults (S2C, 0x55E0, empty payload)
+            json.dumps({"timestamp_ms": 1015.0, "opcode": "0x0237"}),
+            # Row 6: tail bytes smaller than BYTE_BUF_FLUSH_LIMIT -> must flush completely in finalize()
+            json.dumps(
+                {
+                    "timestamp_ms": 1020.0,
+                    "direction": "S2C",
+                    "container": "0x55E0",
+                    "opcode": "0xABCD",
+                    "payload_hex": tail_payload.hex(),
+                }
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            jsonl_path = tmp_dir / "edge_cases.jsonl"
+            jsonl_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            # Verify iter_jsonl_frames() directly
+            parsed = list(profiler_mod.iter_jsonl_frames(jsonl_path))
+            self.assertEqual(len(parsed), 6)
+            self.assertAlmostEqual(parsed[1][0], 1_700_000_001_500.0, places=3)
+            self.assertEqual(parsed[1][1], "S2C")
+            self.assertEqual(parsed[1][4], b"\x05\x06\x07\x08")
+            self.assertEqual(parsed[1][5], 14)
+            self.assertEqual(parsed[1][6], 4)
+            self.assertEqual(parsed[2][4], b"")
+            self.assertEqual(parsed[3][1], "C2S")
+            self.assertEqual(parsed[3][2], profiler_mod.HASH_COMPRESSED)
+            self.assertEqual(parsed[3][5], 10)
+            self.assertEqual(parsed[3][6], 3)
+            self.assertEqual(parsed[4][1], "S2C")
+            self.assertEqual(parsed[4][2], profiler_mod.HASH_NETSTREAM)
+            self.assertEqual(parsed[4][4], b"")
+
+            # Verify profile_file() produces identical results and exact tail-buffer Shannon entropy
+            report = profiler_mod.profile_file(jsonl_path, tmp_dir / "out")
+            self.assertEqual(report["summary"]["total_frames"], 6)
+            by_op = {
+                (e["direction"], e["opcode"]): e
+                for e in report["dimensions"]["by_direction_opcode"]
+            }
+            tail_entry = by_op[("S2C", "0xABCD")]
+            self.assertEqual(tail_entry["payload_bytes"], 400)
+            self.assertLess(abs(tail_entry["shannon_entropy"] - expected_tail_h), 1e-6)
+            self.assertAlmostEqual(tail_entry["zero_fill_ratio"], 0.25, places=6)
+            self.assertEqual(by_op[("C2S", "0x0237")]["payload_bytes"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

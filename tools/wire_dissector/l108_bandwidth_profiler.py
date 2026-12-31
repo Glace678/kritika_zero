@@ -7,12 +7,13 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter, deque
+from collections import Counter
 import csv
 import html
 import json
 import lzma
 import math
+import operator
 from pathlib import Path
 import struct
 import sys
@@ -56,7 +57,7 @@ DUP_STREAK_THRESHOLD = 3
 # Bounded-memory limits
 EXACT_SIZE_LIMIT = 4096
 SIZE_BUCKET_STEP = 64
-BYTE_BUF_FLUSH_LIMIT = 32768
+BYTE_BUF_FLUSH_LIMIT = 131072
 MAX_LZMA_SAMPLES = 12
 MAX_LZMA_SAMPLE_BYTES = 65536
 EXACT_SIM_LIMIT = 256
@@ -231,6 +232,9 @@ def simulate_raw_lzma(payload: bytes) -> int:
     return len(lzma.compress(payload, format=lzma.FORMAT_RAW, filters=RAW_LZMA_FILTERS))
 
 
+_EQ = operator.eq
+
+
 def byte_diff_similarity(prev_data: bytes, curr_data: bytes) -> float:
     """Compute byte-position match ratio in [0.0, 1.0] between two adjacent payloads."""
     if prev_data == curr_data:
@@ -238,8 +242,7 @@ def byte_diff_similarity(prev_data: bytes, curr_data: bytes) -> float:
     max_len = max(len(prev_data), len(curr_data))
     if max_len == 0:
         return 1.0
-    matches = sum(a == b for a, b in zip(prev_data, curr_data))
-    return matches / max_len
+    return sum(map(_EQ, prev_data, curr_data)) / max_len
 
 
 def percentile_from_histogram(size_hist: dict[int, int], total_count: int, q: float) -> int:
@@ -259,6 +262,20 @@ def _bucket_size(size: int) -> int:
     if size <= EXACT_SIZE_LIMIT:
         return size
     return ((size + SIZE_BUCKET_STEP - 1) // SIZE_BUCKET_STEP) * SIZE_BUCKET_STEP
+
+
+def _flush_byte_buf(buf: bytearray, hist: Counter[int]) -> None:
+    """Flush buffered payload bytes into exact byte-frequency Counter."""
+    if len(buf) >= 1024 and len(set(buf[:256])) <= 80 and len(set(buf[-256:])) <= 80:
+        uniq = set(buf)
+        if len(uniq) <= 96:
+            cnt = buf.count
+            for b in uniq:
+                hist[b] += cnt(b)
+            buf.clear()
+            return
+    hist.update(buf)
+    buf.clear()
 
 
 class OpcodeAccumulator:
@@ -282,11 +299,13 @@ class OpcodeAccumulator:
         "dup_transitions",
         "sim_sum",
         "sim_samples",
-        "win_deque",
+        "_win_ring",
         "win_total",
         "peak_100ms_count",
+        "_win_last_ms",
         "lzma_samples",
         "lzma_sample_bytes",
+        "_lzma_samples_len",
         "neg_comp_frames",
         "explicit_raw_frames",
         "explicit_compressed_bytes",
@@ -311,11 +330,13 @@ class OpcodeAccumulator:
         self.dup_transitions = 0
         self.sim_sum = 0.0
         self.sim_samples = 0
-        self.win_deque: deque[list[int]] = deque()
+        self._win_ring: list[int] = [0] * 100
         self.win_total = 0
         self.peak_100ms_count = 0
+        self._win_last_ms = -(1 << 62)
         self.lzma_samples: list[bytes] = []
         self.lzma_sample_bytes = 0
+        self._lzma_samples_len = 0
         self.neg_comp_frames = 0
         self.explicit_raw_frames = 0
         self.explicit_compressed_bytes = 0
@@ -330,7 +351,8 @@ class OpcodeAccumulator:
         raw_len: int | None,
     ) -> None:
         plen = len(payload)
-        self.frames += 1
+        frames = self.frames + 1
+        self.frames = frames
         self.wire_bytes += wire_len
         self.payload_bytes += plen
         self.raw_bytes += raw_len if raw_len is not None else plen
@@ -343,31 +365,40 @@ class OpcodeAccumulator:
                 if plen > raw_len:
                     self.neg_comp_frames += 1
 
-        self.container_counts[stream_hash] = self.container_counts.get(stream_hash, 0) + 1
-        bsz = plen if plen <= EXACT_SIZE_LIMIT else _bucket_size(plen)
-        self.size_hist[bsz] = self.size_hist.get(bsz, 0) + 1
+        cc = self.container_counts
+        try:
+            cc[stream_hash] += 1
+        except KeyError:
+            cc[stream_hash] = 1
 
-        # Batched byte histogram update (100% exact, C-speed Counter.update)
+        bsz = plen if plen <= EXACT_SIZE_LIMIT else _bucket_size(plen)
+        sh = self.size_hist
+        try:
+            sh[bsz] += 1
+        except KeyError:
+            sh[bsz] = 1
+
+        # Batched byte histogram update (100% exact)
         if plen:
             buf = self._byte_buf
             buf.extend(payload)
             if len(buf) >= BYTE_BUF_FLUSH_LIMIT:
-                self.byte_hist.update(buf)
-                buf.clear()
+                _flush_byte_buf(buf, self.byte_hist)
 
         # Adjacent similarity & consecutive duplicate tracking
         prev = self.prev_payload
         if prev is not None:
             if payload == prev:
                 self.dup_transitions += 1
-                self.cur_dup_streak += 1
-                if self.cur_dup_streak > self.max_dup_streak:
-                    self.max_dup_streak = self.cur_dup_streak
+                streak = self.cur_dup_streak + 1
+                self.cur_dup_streak = streak
+                if streak > self.max_dup_streak:
+                    self.max_dup_streak = streak
                 self.sim_sum += 1.0
                 self.sim_samples += 1
             else:
                 self.cur_dup_streak = 1
-                if self.sim_samples < EXACT_SIM_LIMIT or (self.frames & (SIM_STRIDE - 1)) == 0:
+                if self.sim_samples < EXACT_SIM_LIMIT or (frames & (SIM_STRIDE - 1)) == 0:
                     self.sim_sum += byte_diff_similarity(prev, payload)
                     self.sim_samples += 1
         else:
@@ -375,31 +406,51 @@ class OpcodeAccumulator:
             self.max_dup_streak = 1
         self.prev_payload = payload
 
-        # Bounded 100ms sliding-window peak PPS (1ms integer buckets -> <= 100 entries)
+        # Bounded 100ms sliding-window peak PPS (100-slot 1ms ring buffer, zero per-ms allocation)
         ms_int = int(ts_ms)
-        dq = self.win_deque
-        if dq and dq[-1][0] == ms_int:
-            dq[-1][1] += 1
-            self.win_total += 1
-        elif not dq or ms_int > dq[-1][0]:
-            dq.append([ms_int, 1])
-            self.win_total += 1
-            cutoff = ms_int - 99
-            while dq and dq[0][0] < cutoff:
-                self.win_total -= dq.popleft()[1]
-        if self.win_total > self.peak_100ms_count:
-            self.peak_100ms_count = self.win_total
+        last_ms = self._win_last_ms
+        if ms_int == last_ms:
+            self._win_ring[ms_int % 100] += 1
+            win_total = self.win_total + 1
+            self.win_total = win_total
+            if win_total > self.peak_100ms_count:
+                self.peak_100ms_count = win_total
+        elif ms_int > last_ms:
+            ring = self._win_ring
+            diff = ms_int - last_ms
+            if diff == 1:
+                idx = ms_int % 100
+                win_total = self.win_total + 1 - ring[idx]
+                ring[idx] = 1
+            elif diff >= 100:
+                ring = [0] * 100
+                ring[ms_int % 100] = 1
+                self._win_ring = ring
+                win_total = 1
+            else:
+                win_total = self.win_total
+                for t in range(last_ms + 1, ms_int):
+                    idx = t % 100
+                    win_total -= ring[idx]
+                    ring[idx] = 0
+                idx = ms_int % 100
+                win_total += 1 - ring[idx]
+                ring[idx] = 1
+            self._win_last_ms = ms_int
+            self.win_total = win_total
+            if win_total > self.peak_100ms_count:
+                self.peak_100ms_count = win_total
 
-        # Bounded LZMA sample reservoir (first K + periodic replacement)
-        if plen > 0 and self.lzma_sample_bytes + plen <= MAX_LZMA_SAMPLE_BYTES:
-            if len(self.lzma_samples) < MAX_LZMA_SAMPLES:
+        # Bounded LZMA sample reservoir (first K samples within byte cap)
+        if self._lzma_samples_len < MAX_LZMA_SAMPLES and plen > 0:
+            if self.lzma_sample_bytes + plen <= MAX_LZMA_SAMPLE_BYTES:
                 self.lzma_samples.append(payload)
                 self.lzma_sample_bytes += plen
+                self._lzma_samples_len += 1
 
     def finalize_byte_hist(self) -> None:
         if self._byte_buf:
-            self.byte_hist.update(self._byte_buf)
-            self._byte_buf.clear()
+            _flush_byte_buf(self._byte_buf, self.byte_hist)
 
 
 class StreamingBandwidthProfiler:
@@ -415,8 +466,28 @@ class StreamingBandwidthProfiler:
         self.max_ts_ms: float | None = None
 
         self.by_dir_op: dict[tuple[str, int], OpcodeAccumulator] = {}
+        self._s2c_ops: dict[int, OpcodeAccumulator] = {}
+        self._c2s_ops: dict[int, OpcodeAccumulator] = {}
+        self._dir_op_fast: dict[str, dict[int, OpcodeAccumulator]] = {
+            "S2C": self._s2c_ops,
+            "C2S": self._c2s_ops,
+        }
         self.by_direction: dict[str, list[int]] = {}
         self.by_container: dict[int, list[int]] = {}
+        self._last_cont_hash = -1
+        self._last_cont_stat: list[int] | None = None
+
+    def _get_or_create_acc(self, direction: str, opcode: int) -> OpcodeAccumulator:
+        dir_map = self._dir_op_fast.get(direction)
+        if dir_map is None:
+            dir_map = {}
+            self._dir_op_fast[direction] = dir_map
+        acc = dir_map.get(opcode)
+        if acc is None:
+            acc = OpcodeAccumulator(direction, opcode)
+            dir_map[opcode] = acc
+            self.by_dir_op[(direction, opcode)] = acc
+        return acc
 
     def ingest(
         self,
@@ -436,32 +507,43 @@ class StreamingBandwidthProfiler:
         self.total_wire_bytes += wlen
         self.total_payload_bytes += plen
 
-        if self.min_ts_ms is None or ts_ms < self.min_ts_ms:
+        min_ts = self.min_ts_ms
+        if min_ts is None or ts_ms < min_ts:
             self.min_ts_ms = ts_ms
-        if self.max_ts_ms is None or ts_ms > self.max_ts_ms:
+        max_ts = self.max_ts_ms
+        if max_ts is None or ts_ms > max_ts:
             self.max_ts_ms = ts_ms
 
-        d_stat = self.by_direction.get(direction)
-        if d_stat is None:
-            self.by_direction[direction] = [1, wlen, plen]
+        if stream_hash == self._last_cont_hash:
+            c_stat = self._last_cont_stat
+            c_stat[0] += 1  # type: ignore[index]
+            c_stat[1] += wlen  # type: ignore[index]
+            c_stat[2] += plen  # type: ignore[index]
         else:
-            d_stat[0] += 1
-            d_stat[1] += wlen
-            d_stat[2] += plen
+            by_cont = self.by_container
+            c_stat = by_cont.get(stream_hash)
+            if c_stat is None:
+                c_stat = [1, wlen, plen]
+                by_cont[stream_hash] = c_stat
+            else:
+                c_stat[0] += 1
+                c_stat[1] += wlen
+                c_stat[2] += plen
+            self._last_cont_hash = stream_hash
+            self._last_cont_stat = c_stat
 
-        c_stat = self.by_container.get(stream_hash)
-        if c_stat is None:
-            self.by_container[stream_hash] = [1, wlen, plen]
+        if direction == "S2C":
+            try:
+                acc = self._s2c_ops[opcode]
+            except KeyError:
+                acc = self._get_or_create_acc(direction, opcode)
+        elif direction == "C2S":
+            try:
+                acc = self._c2s_ops[opcode]
+            except KeyError:
+                acc = self._get_or_create_acc(direction, opcode)
         else:
-            c_stat[0] += 1
-            c_stat[1] += wlen
-            c_stat[2] += plen
-
-        key = (direction, opcode)
-        acc = self.by_dir_op.get(key)
-        if acc is None:
-            acc = OpcodeAccumulator(direction, opcode)
-            self.by_dir_op[key] = acc
+            acc = self._get_or_create_acc(direction, opcode)
         acc.add_frame(ts_ms, stream_hash, payload, wlen, raw_len)
 
     def finalize(self) -> dict[str, Any]:
@@ -473,11 +555,20 @@ class StreamingBandwidthProfiler:
         total_wire = max(1, self.total_wire_bytes)
 
         opcode_entries: list[dict[str, Any]] = []
+        dir_agg: dict[str, list[int]] = {}
         domain_agg: dict[str, list[int]] = {}
         anomalies: list[dict[str, Any]] = []
 
         for acc in self.by_dir_op.values():
             acc.finalize_byte_hist()
+            d_stat = dir_agg.get(acc.direction)
+            if d_stat is None:
+                dir_agg[acc.direction] = [acc.frames, acc.wire_bytes, acc.payload_bytes]
+            else:
+                d_stat[0] += acc.frames
+                d_stat[1] += acc.wire_bytes
+                d_stat[2] += acc.payload_bytes
+
             entry, entry_anomalies = self._build_opcode_entry(acc, total_wire, duration_sec)
             opcode_entries.append(entry)
             anomalies.extend(entry_anomalies)
@@ -490,6 +581,8 @@ class StreamingBandwidthProfiler:
                 d_agg[0] += acc.frames
                 d_agg[1] += acc.wire_bytes
                 d_agg[2] += acc.payload_bytes
+
+        self.by_direction = dir_agg
 
         opcode_entries.sort(key=lambda item: (-item["wire_bytes"], item["direction"], item["opcode_int"]))
         top_opcodes = opcode_entries[: self.top_n]
@@ -743,11 +836,14 @@ class StreamingBandwidthProfiler:
 
 
 def _parse_int_cached(value: Any, cache: dict[Any, int], default: int = 0) -> int:
-    if isinstance(value, int):
+    if type(value) is int:
+        cache[value] = value
         return value
     hit = cache.get(value)
     if hit is not None:
         return hit
+    if isinstance(value, bool):
+        return int(value)
     if isinstance(value, str):
         text = value.strip()
         if text == "NetStream":
@@ -780,46 +876,381 @@ def _normalize_ts_ms(rec: dict[str, Any]) -> float:
         return float(rec["timestamp_ms"])
     if "ts_ms" in rec:
         return float(rec["ts_ms"])
-    ts = float(rec.get("ts", 0.0))
-    # Heuristic: Unix epoch seconds (1e9..1e11) -> convert to ms
-    if 1_000_000_000.0 <= ts < 100_000_000_000.0:
-        return ts * 1000.0
-    return ts
+    if "ts" in rec:
+        ts = float(rec["ts"])
+        # Heuristic: Unix epoch seconds (1e9..1e11) -> convert to ms
+        if 1_000_000_000.0 <= ts < 100_000_000_000.0:
+            return ts * 1000.0
+        return ts
+    return 0.0
+
+
+def _first_present_key(rec: dict[str, Any], candidates: tuple[str, ...]) -> str | None:
+    for key in candidates:
+        if key in rec:
+            return key
+    return None
+
+
+def _detect_jsonl_schema(
+    rec: dict[str, Any],
+) -> tuple[str, str, str, str, str, str | None, str | None, int, bool] | None:
+    """Detect exact homogeneous schema from the first JSONL record, or None to use generic parsing."""
+    if not isinstance(rec, dict):
+        return None
+    ts_key = _first_present_key(rec, ("timestamp_ms", "ts_ms", "ts"))
+    dir_key = "direction" if "direction" in rec else None
+    cont_key = _first_present_key(rec, ("container", "stream_hash"))
+    op_key = "opcode" if "opcode" in rec else None
+    pay_key = _first_present_key(rec, ("payload_hex", "payload"))
+    if ts_key is None or dir_key is None or cont_key is None or op_key is None or pay_key is None:
+        return None
+
+    wire_key = _first_present_key(rec, ("wire_len", "compressed_len"))
+    raw_key = _first_present_key(rec, ("raw_len", "uncompressed_len", "decompressed_len"))
+
+    matched = 5
+    if wire_key is not None:
+        matched += 1
+    if raw_key is not None:
+        matched += 1
+    if len(rec) != matched:
+        return None
+    return ts_key, dir_key, cont_key, op_key, pay_key, wire_key, raw_key, matched, ts_key == "ts"
+
+
+def _parse_jsonl_record_generic(
+    rec: dict[str, Any],
+    cont_cache: dict[Any, int],
+    op_cache: dict[Any, int],
+    dir_cache: dict[Any, str],
+    fromhex: Any,
+) -> tuple[float, str, int, int, bytes, int | None, int | None]:
+    """General-purpose fallback parser for heterogeneous or partial JSONL records."""
+    ts_ms = _normalize_ts_ms(rec)
+
+    raw_dir = rec.get("direction", "S2C")
+    direction = dir_cache.get(raw_dir)
+    if direction is None:
+        direction = _normalize_direction(raw_dir)
+        dir_cache[raw_dir] = direction
+
+    if "container" in rec:
+        raw_container = rec["container"]
+    elif "stream_hash" in rec:
+        raw_container = rec["stream_hash"]
+    else:
+        raw_container = HASH_NETSTREAM
+    stream_hash = cont_cache.get(raw_container)
+    if stream_hash is None:
+        stream_hash = _parse_int_cached(raw_container, cont_cache, HASH_NETSTREAM)
+
+    raw_op = rec.get("opcode", 0)
+    opcode = op_cache.get(raw_op)
+    if opcode is None:
+        opcode = _parse_int_cached(raw_op, op_cache, 0)
+
+    if "payload_hex" in rec:
+        phex = rec["payload_hex"]
+    elif "payload" in rec:
+        phex = rec["payload"]
+    else:
+        phex = ""
+    payload = fromhex(phex) if phex else b""
+
+    if "wire_len" in rec:
+        wire_len = rec["wire_len"]
+    elif "compressed_len" in rec:
+        wire_len = rec["compressed_len"]
+    else:
+        wire_len = None
+
+    if "raw_len" in rec:
+        raw_len = rec["raw_len"]
+    elif "uncompressed_len" in rec:
+        raw_len = rec["uncompressed_len"]
+    elif "decompressed_len" in rec:
+        raw_len = rec["decompressed_len"]
+    else:
+        raw_len = None
+
+    wlen_int = int(wire_len) if wire_len is not None else None
+    rlen_int = int(raw_len) if raw_len is not None else None
+    return ts_ms, direction, stream_hash, opcode, payload, wlen_int, rlen_int
+
+
+def _iter_jsonl_dicts(path: Path) -> Iterator[dict[str, Any]]:
+    """Fast streaming JSON object reader for JSONL with comment/blank-line skipping."""
+    loads = json.loads
+    scan_once = getattr(json.JSONDecoder(), "scan_once", None)
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if line[0] == "{" and scan_once is not None:
+                try:
+                    rec, end = scan_once(line, 0)
+                    n = len(line)
+                    if end == n or (end + 1 == n and line[end] == "\n"):
+                        yield rec
+                        continue
+                except StopIteration:
+                    pass
+                yield loads(line)
+                continue
+            s = line.strip()
+            if not s or s[0] == "#":
+                continue
+            yield loads(s)
 
 
 def iter_jsonl_frames(path: Path) -> Iterator[tuple[float, str, int, int, bytes, int | None, int | None]]:
-    """Stream-parse L102 plaintext JSONL records."""
-    loads = json.loads
+    """Stream-parse L102 plaintext JSONL records with first-line schema adaptation."""
     fromhex = bytes.fromhex
-    int_cache: dict[Any, int] = {}
+    cont_cache: dict[Any, int] = {}
+    op_cache: dict[Any, int] = {}
     dir_cache: dict[Any, str] = {}
+    cont_get = cont_cache.get
+    op_get = op_cache.get
+    dir_get = dir_cache.get
+
+    schema_checked = False
+    ts_key = dir_key = cont_key = op_key = pay_key = ""
+    wire_key: str | None = None
+    raw_key: str | None = None
+    expected_len = -1
+    ts_epoch_check = False
+
+    for rec in _iter_jsonl_dicts(path):
+        if not schema_checked:
+            schema_checked = True
+            detected = _detect_jsonl_schema(rec)
+            if detected is not None:
+                ts_key, dir_key, cont_key, op_key, pay_key, wire_key, raw_key, expected_len, ts_epoch_check = detected
+
+        if len(rec) == expected_len:
+            try:
+                raw_ts = rec[ts_key]
+                ts_ms = raw_ts if type(raw_ts) is float else float(raw_ts)
+                if ts_epoch_check and 1_000_000_000.0 <= ts_ms < 100_000_000_000.0:
+                    ts_ms *= 1000.0
+
+                raw_dir = rec[dir_key]
+                direction = dir_get(raw_dir)
+                if direction is None:
+                    direction = _normalize_direction(raw_dir)
+                    dir_cache[raw_dir] = direction
+
+                raw_cont = rec[cont_key]
+                stream_hash = cont_get(raw_cont)
+                if stream_hash is None:
+                    stream_hash = _parse_int_cached(raw_cont, cont_cache, HASH_NETSTREAM)
+
+                raw_op = rec[op_key]
+                opcode = op_get(raw_op)
+                if opcode is None:
+                    opcode = _parse_int_cached(raw_op, op_cache, 0)
+
+                phex = rec[pay_key]
+                payload = fromhex(phex) if phex else b""
+
+                wlen_int = None
+                if wire_key is not None:
+                    raw_w = rec[wire_key]
+                    if raw_w is not None:
+                        wlen_int = int(raw_w)
+
+                rlen_int = None
+                if raw_key is not None:
+                    raw_r = rec[raw_key]
+                    if raw_r is not None:
+                        rlen_int = int(raw_r)
+
+                yield ts_ms, direction, stream_hash, opcode, payload, wlen_int, rlen_int
+                continue
+            except (KeyError, TypeError, ValueError):
+                pass
+
+        yield _parse_jsonl_record_generic(rec, cont_cache, op_cache, dir_cache, fromhex)
+
+
+def _ingest_jsonl_file(path: Path, profiler: StreamingBandwidthProfiler) -> None:
+    """Direct JSONL-to-profiler fast path avoiding per-frame generator and ingest call overhead."""
+    loads = json.loads
+    scan_once = getattr(json.JSONDecoder(), "scan_once", None)
+    fromhex = bytes.fromhex
+    cont_cache: dict[Any, int] = {}
+    op_cache: dict[Any, int] = {}
+    dir_cache: dict[Any, str] = {}
+    cont_get = cont_cache.get
+    op_get = op_cache.get
+    dir_get = dir_cache.get
+    ingest = profiler.ingest
+    s2c_ops = profiler._s2c_ops
+    c2s_ops = profiler._c2s_ops
+    s2c_raw: dict[Any, Any] = {}
+    c2s_raw: dict[Any, Any] = {}
+    get_or_create_acc = profiler._get_or_create_acc
+    by_cont = profiler.by_container
+
+    total_frames = profiler.total_frames
+    total_wire = profiler.total_wire_bytes
+    total_pay = profiler.total_payload_bytes
+    min_ts = profiler.min_ts_ms
+    max_ts = profiler.max_ts_ms
+    last_cont_hash = profiler._last_cont_hash
+    last_cont_stat = profiler._last_cont_stat
+    last_raw_cont: Any = object()
+
+    schema_checked = False
+    ts_key = dir_key = cont_key = op_key = pay_key = ""
+    wire_key: str | None = None
+    raw_key: str | None = None
+    expected_len = -1
+    ts_epoch_check = False
+    has_opt_lens = False
 
     with path.open("r", encoding="utf-8") as handle:
         for line in handle:
-            s = line.strip()
-            if not s or s.startswith("#"):
-                continue
-            rec = loads(s)
-            ts_ms = _normalize_ts_ms(rec)
+            if line[0] == "{" and scan_once is not None:
+                try:
+                    rec, end = scan_once(line, 0)
+                    try:
+                        if line[end] != "\n":
+                            rec = loads(line)
+                    except IndexError:
+                        pass
+                except StopIteration:
+                    rec = loads(line)
+            else:
+                s = line.strip()
+                if not s or s[0] == "#":
+                    continue
+                rec = loads(s)
 
-            raw_dir = rec.get("direction", "S2C")
-            direction = dir_cache.get(raw_dir)
-            if direction is None:
-                direction = _normalize_direction(raw_dir)
-                dir_cache[raw_dir] = direction
+            if not schema_checked:
+                schema_checked = True
+                detected = _detect_jsonl_schema(rec)
+                if detected is not None:
+                    (
+                        ts_key,
+                        dir_key,
+                        cont_key,
+                        op_key,
+                        pay_key,
+                        wire_key,
+                        raw_key,
+                        expected_len,
+                        ts_epoch_check,
+                    ) = detected
+                    has_opt_lens = wire_key is not None or raw_key is not None
 
-            raw_container = rec.get("container", rec.get("stream_hash", HASH_NETSTREAM))
-            stream_hash = _parse_int_cached(raw_container, int_cache, HASH_NETSTREAM)
-            opcode = _parse_int_cached(rec.get("opcode", 0), int_cache, 0)
+            if len(rec) == expected_len and not has_opt_lens:
+                try:
+                    raw_ts = rec[ts_key]
+                    raw_dir = rec[dir_key]
+                    raw_cont = rec[cont_key]
+                    raw_op = rec[op_key]
+                    phex = rec[pay_key]
 
-            phex = rec.get("payload_hex", rec.get("payload", ""))
-            payload = fromhex(phex) if phex else b""
+                    ts_ms = raw_ts if type(raw_ts) is float else float(raw_ts)
+                    if ts_epoch_check and 1_000_000_000.0 <= ts_ms < 100_000_000_000.0:
+                        ts_ms *= 1000.0
 
-            wire_len = rec.get("wire_len", rec.get("compressed_len"))
-            raw_len = rec.get("raw_len", rec.get("uncompressed_len", rec.get("decompressed_len")))
-            wlen_int = int(wire_len) if wire_len is not None else None
-            rlen_int = int(raw_len) if raw_len is not None else None
-            yield ts_ms, direction, stream_hash, opcode, payload, wlen_int, rlen_int
+                    payload = fromhex(phex) if phex else b""
+                    plen = len(payload)
+                    wlen = plen + HEADER_LEN
+
+                    if raw_dir == "S2C":
+                        try:
+                            acc_add = s2c_raw[raw_op]
+                        except KeyError:
+                            opcode = op_get(raw_op)
+                            if opcode is None:
+                                opcode = _parse_int_cached(raw_op, op_cache, 0)
+                            acc = s2c_ops.get(opcode) or get_or_create_acc("S2C", opcode)
+                            acc_add = acc.add_frame
+                            s2c_raw[raw_op] = acc_add
+                    elif raw_dir == "C2S":
+                        try:
+                            acc_add = c2s_raw[raw_op]
+                        except KeyError:
+                            opcode = op_get(raw_op)
+                            if opcode is None:
+                                opcode = _parse_int_cached(raw_op, op_cache, 0)
+                            acc = c2s_ops.get(opcode) or get_or_create_acc("C2S", opcode)
+                            acc_add = acc.add_frame
+                            c2s_raw[raw_op] = acc_add
+                    else:
+                        direction = dir_get(raw_dir)
+                        if direction is None:
+                            direction = _normalize_direction(raw_dir)
+                            dir_cache[raw_dir] = direction
+                        opcode = op_get(raw_op)
+                        if opcode is None:
+                            opcode = _parse_int_cached(raw_op, op_cache, 0)
+                        acc_add = get_or_create_acc(direction, opcode).add_frame
+
+                    if raw_cont == last_raw_cont:
+                        stream_hash = last_cont_hash
+                        last_cont_stat[0] += 1  # type: ignore[index]
+                        last_cont_stat[1] += wlen  # type: ignore[index]
+                        last_cont_stat[2] += plen  # type: ignore[index]
+                    else:
+                        stream_hash = cont_get(raw_cont)
+                        if stream_hash is None:
+                            stream_hash = _parse_int_cached(raw_cont, cont_cache, HASH_NETSTREAM)
+                        c_stat = by_cont.get(stream_hash)
+                        if c_stat is None:
+                            c_stat = [1, wlen, plen]
+                            by_cont[stream_hash] = c_stat
+                        else:
+                            c_stat[0] += 1
+                            c_stat[1] += wlen
+                            c_stat[2] += plen
+                        last_raw_cont = raw_cont
+                        last_cont_hash = stream_hash
+                        last_cont_stat = c_stat
+
+                    total_frames += 1
+                    total_wire += wlen
+                    total_pay += plen
+                    if min_ts is None or ts_ms < min_ts:
+                        min_ts = ts_ms
+                    if max_ts is None or ts_ms > max_ts:
+                        max_ts = ts_ms
+
+                    acc_add(ts_ms, stream_hash, payload, wlen, None)
+                    continue
+                except (KeyError, TypeError, ValueError):
+                    pass
+
+            profiler.total_frames = total_frames
+            profiler.total_wire_bytes = total_wire
+            profiler.total_payload_bytes = total_pay
+            profiler.min_ts_ms = min_ts
+            profiler.max_ts_ms = max_ts
+            profiler._last_cont_hash = last_cont_hash
+            profiler._last_cont_stat = last_cont_stat
+
+            ts_ms, direction, stream_hash, opcode, payload, wlen_int, rlen_int = _parse_jsonl_record_generic(
+                rec, cont_cache, op_cache, dir_cache, fromhex
+            )
+            ingest(ts_ms, direction, stream_hash, opcode, payload, wlen_int, rlen_int)
+
+            total_frames = profiler.total_frames
+            total_wire = profiler.total_wire_bytes
+            total_pay = profiler.total_payload_bytes
+            min_ts = profiler.min_ts_ms
+            max_ts = profiler.max_ts_ms
+            last_cont_hash = profiler._last_cont_hash
+            last_cont_stat = profiler._last_cont_stat
+
+    profiler.total_frames = total_frames
+    profiler.total_wire_bytes = total_wire
+    profiler.total_payload_bytes = total_pay
+    profiler.min_ts_ms = min_ts
+    profiler.max_ts_ms = max_ts
+    profiler._last_cont_hash = last_cont_hash
+    profiler._last_cont_stat = last_cont_stat
 
 
 def _extract_tcp_from_link(link_type: int, pkt: bytes) -> tuple[bytes, int, bytes, int, bytes] | None:
@@ -1296,14 +1727,14 @@ def profile_file(
     catalog = OpcodeCatalogIndex(opcodes_csv)
     profiler = StreamingBandwidthProfiler(catalog=catalog, top_n=top_n)
     fmt = detect_input_format(input_path)
-    frame_iter = (
-        iter_jsonl_frames(input_path)
-        if fmt == "jsonl"
-        else iter_pcap_frames(input_path, server_ports=server_ports)
-    )
-    ingest = profiler.ingest
-    for ts_ms, direction, stream_hash, opcode, payload, wire_len, raw_len in frame_iter:
-        ingest(ts_ms, direction, stream_hash, opcode, payload, wire_len, raw_len)
+    if fmt == "jsonl":
+        _ingest_jsonl_file(input_path, profiler)
+    else:
+        ingest = profiler.ingest
+        for ts_ms, direction, stream_hash, opcode, payload, wire_len, raw_len in iter_pcap_frames(
+            input_path, server_ports=server_ports
+        ):
+            ingest(ts_ms, direction, stream_hash, opcode, payload, wire_len, raw_len)
 
     report = profiler.finalize()
     out_dir.mkdir(parents=True, exist_ok=True)
