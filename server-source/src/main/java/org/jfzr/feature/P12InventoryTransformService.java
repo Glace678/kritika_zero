@@ -429,6 +429,11 @@ public final class P12InventoryTransformService {
       return true;
     }
     if (opcode == OP_REQUEST_RENAME) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        overrides.put("AlterationName", "");
+        return true;
+      }
       P12TownConvenienceService.handleCharacterRename(
           stateDao, characterId, clientSession, packet, overrides);
       return true;
