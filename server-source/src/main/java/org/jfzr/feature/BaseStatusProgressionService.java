@@ -15,6 +15,7 @@ import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.EconomyEnvelope;
 import org.jfzr.feature.BaseStatusPersistence.BaseStatusState;
 import org.jfzr.feature.BaseStatusPersistence.OwnedEquipment;
 import org.jfzr.feature.BaseStatusXmlCatalog.BaseStatusRule;
@@ -52,7 +53,8 @@ final class BaseStatusProgressionService {
       overrides.put("Result", 1);
       return;
     }
-    TargetSlot req = decodeIncreaseRequest(packet.body());
+    byte[] body = EconomyEnvelope.body(clientSession, packet, 12, 12);
+    TargetSlot req = decodeIncreaseRequest(body);
     Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
         BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
     if (req == null || baseRuleCatalog.isEmpty() || characterId <= 0) {
@@ -83,7 +85,8 @@ final class BaseStatusProgressionService {
       overrides.put("Result", 1);
       return;
     }
-    OverrideRequest req = decodeOverrideRequest(packet.body());
+    byte[] body = EconomyEnvelope.body(clientSession, packet, 16, 512);
+    OverrideRequest req = decodeOverrideRequest(body);
     Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
         BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
     Map<String, OverrideRule> overrideRules =
@@ -122,7 +125,8 @@ final class BaseStatusProgressionService {
       stateDao.upsertProgressionState(characterId, "base_status_id", safeId, 1);
       return;
     }
-    ChangeRequest req = decodeChangeRequest(packet.body());
+    byte[] body = EconomyEnvelope.body(clientSession, packet, 16, 512);
+    ChangeRequest req = decodeChangeRequest(body);
     Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
         BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
     if (req == null || baseRuleCatalog.isEmpty() || characterId <= 0) {
@@ -280,16 +284,16 @@ final class BaseStatusProgressionService {
     if (targetRule.cooldownMs() <= 0L || nowMs > Long.MAX_VALUE - targetRule.cooldownMs()) {
       throw new BusinessRejectionException("Base status change cooldown overflow");
     }
+    if (current != null && targetRule.statusId().equals(current.baseStatusId())) {
+      throw new BusinessRejectionException("Base status already active");
+    }
     long nextBlockExp = nowMs + targetRule.cooldownMs();
-    float nextVal =
-        current != null && current.currentValue() > 0f
-            ? Math.min(targetRule.maxValue(), Math.max(targetRule.initialValue(), current.currentValue()))
-            : targetRule.initialValue();
+    float nextVal = targetRule.initialValue();
     boolean goldSpent = BaseStatusPersistence.deductGold(conn, characterId, targetRule.changeGoldCost());
     List<P12StockSaveBridge.InventorySlotSync> syncedSlots =
         BaseStatusPersistence.consumeMaterialById(
             conn, characterId, instanceId, targetRule.changeMaterialItemId(), targetRule.changeMaterialCount());
-    int steps = current != null ? current.increaseSteps() : 0;
+    int steps = 0;
     int overridesCount = current != null ? current.overrideCount() : 0;
     BaseStatusPersistence.upsertState(
         conn, characterId, instanceId, targetRule.statusId(), nextVal,

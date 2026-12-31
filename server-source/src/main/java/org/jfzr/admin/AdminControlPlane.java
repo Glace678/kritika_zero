@@ -14,6 +14,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
+import org.jfzr.data.SaveGuardianService;
 import org.jfzr.session.SessionManager;
 
 /**
@@ -26,6 +27,10 @@ public final class AdminControlPlane implements AutoCloseable {
   private static final int MAX_STATIC_PER_IP = 4;
   private static final int MAX_STATIC_TOTAL = 8;
   private static final long BODY_READ_TIMEOUT_MS = 2000L;
+  private static final String HTTP_MAX_REQ_TIME_PROP = "sun.net.httpserver.maxReqTime";
+  private static final String HTTP_MAX_RSP_TIME_PROP = "sun.net.httpserver.maxRspTime";
+  private static final String DEFAULT_HTTP_MAX_REQ_TIME = "5";
+  private static final String DEFAULT_HTTP_MAX_RSP_TIME = "600";
   private static final org.slf4j.Logger log =
       org.slf4j.LoggerFactory.getLogger(AdminControlPlane.class);
   private static final Map<String, String> CONTENT =
@@ -65,9 +70,11 @@ public final class AdminControlPlane implements AutoCloseable {
   private final AdminAuth auth;
   private final ConsoleData data;
   private final Cidr allowed;
+  private final Cidr trustedProxy;
   private final String bindHost;
   private final String adminHost;
   private final boolean secureCookie;
+  private final PublicOrigin publicOrigin;
   private static final int MAX_USER_STREAMS = 2;
   private final Semaphore inFlight = new Semaphore(48);
   private final Semaphore unauthInFlight = new Semaphore(MAX_UNAUTH_TOTAL);
@@ -104,22 +111,57 @@ public final class AdminControlPlane implements AutoCloseable {
     return pool;
   }
 
-  private static void configureHttpTimeouts() {
-    if (System.getProperty("sun.net.httpserver.maxReqTime") == null) {
-      System.setProperty("sun.net.httpserver.maxReqTime", "5");
+  public static void ensureHttpTimeoutsConfigured() {
+    if (System.getProperty(HTTP_MAX_REQ_TIME_PROP) == null) {
+      System.setProperty(HTTP_MAX_REQ_TIME_PROP, DEFAULT_HTTP_MAX_REQ_TIME);
     }
-    if (System.getProperty("sun.net.httpserver.maxRspTime") == null) {
-      System.setProperty("sun.net.httpserver.maxRspTime", "600");
+    if (System.getProperty(HTTP_MAX_RSP_TIME_PROP) == null) {
+      System.setProperty(HTTP_MAX_RSP_TIME_PROP, DEFAULT_HTTP_MAX_RSP_TIME);
+    }
+  }
+
+  private static void verifyHttpTimeoutProperty(String propertyName) {
+    String raw = System.getProperty(propertyName);
+    if (raw == null || raw.isBlank()) {
+      log.warn(
+          "Admin HTTP timeout protection disabled: {}={} (expected positive integer seconds)",
+          propertyName,
+          raw);
+      return;
+    }
+    try {
+      long value = Long.parseLong(raw.strip());
+      if (value <= 0L) {
+        log.warn(
+            "Admin HTTP timeout protection disabled: {}={} (expected positive integer seconds)",
+            propertyName,
+            raw);
+      }
+    } catch (NumberFormatException ex) {
+      log.warn(
+          "Admin HTTP timeout protection disabled: {}={} (invalid integer: {})",
+          propertyName,
+          raw,
+          ex.getMessage());
     }
   }
 
   public static AdminControlPlane configured(Database db, SessionManager sessions)
       throws Exception {
-    return configured(db, sessions, null);
+    return configured(db, sessions, null, null);
   }
 
   public static AdminControlPlane configured(
       Database db, SessionManager sessions, SqliteWriteBatchEngine observed) throws Exception {
+    return configured(db, sessions, observed, null);
+  }
+
+  public static AdminControlPlane configured(
+      Database db,
+      SessionManager sessions,
+      SqliteWriteBatchEngine observed,
+      SaveGuardianService sharedGuardian)
+      throws Exception {
     int port = Integer.getInteger("jfzr.p9.adminPort", 0);
     if (port == 0) {
       return null;
@@ -132,6 +174,8 @@ public final class AdminControlPlane implements AutoCloseable {
     check(isValidIpv4(bind), "bind_host");
     String allowCidr = resolveAllowCidr(bind);
     String adminHost = resolveAdminHost(bind);
+    PublicOrigin publicOrigin = resolvePublicOrigin(bind, adminHost, secureCookie);
+    Cidr trustedProxy = resolveTrustedProxyCidr();
     var secrets = new HashMap<String, char[]>();
     for (String name : List.of("admin", "operator", "viewer")) {
       var value = System.getenv("P9_" + name.toUpperCase(Locale.ROOT) + "_PASSWORD");
@@ -149,7 +193,15 @@ public final class AdminControlPlane implements AutoCloseable {
     }
     return new AdminControlPlane(
         db, sessions, port, secrets, null, observed, writes, bind, allowCidr, adminHost,
-        secureCookie);
+        secureCookie, publicOrigin, trustedProxy, sharedGuardian);
+  }
+
+  private static Cidr resolveTrustedProxyCidr() {
+    String raw = System.getProperty("jfzr.p9.adminTrustedProxyCidr");
+    if (raw == null || raw.isBlank()) {
+      return null;
+    }
+    return Cidr.parse(raw.strip());
   }
 
   private static String resolveAllowCidr(String bind) {
@@ -175,6 +227,19 @@ public final class AdminControlPlane implements AutoCloseable {
     return host;
   }
 
+  private static PublicOrigin resolvePublicOrigin(
+      String bind, String adminHost, boolean secureCookie) {
+    String rawOrigin = System.getProperty("jfzr.p9.adminPublicOrigin");
+    if (rawOrigin == null || rawOrigin.isBlank()) {
+      return null;
+    }
+    PublicOrigin origin = parsePublicOrigin(rawOrigin.strip(), secureCookie);
+    if ("0.0.0.0".equals(bind) && adminHost != null) {
+      check(origin.host().equals(adminHost.toLowerCase(Locale.ROOT)), "admin_public_origin");
+    }
+    return origin;
+  }
+
   public AdminControlPlane(
       Database db, SessionManager sessions, int port, Map<String, char[]> secrets)
       throws Exception {
@@ -184,9 +249,20 @@ public final class AdminControlPlane implements AutoCloseable {
   public AdminControlPlane(
       Database db, SessionManager sessions, int port, Map<String, char[]> secrets, boolean writes)
       throws Exception {
+    this(db, sessions, port, secrets, writes, null);
+  }
+
+  public AdminControlPlane(
+      Database db,
+      SessionManager sessions,
+      int port,
+      Map<String, char[]> secrets,
+      boolean writes,
+      SaveGuardianService sharedGuardian)
+      throws Exception {
     this(
         db, sessions, port, secrets, null, null, writes, "127.0.0.1", "127.0.0.1/32", null,
-        Boolean.getBoolean("jfzr.p9.adminSecureCookie"));
+        Boolean.getBoolean("jfzr.p9.adminSecureCookie"), null, resolveTrustedProxyCidr(), sharedGuardian);
   }
 
   AdminControlPlane(
@@ -194,7 +270,7 @@ public final class AdminControlPlane implements AutoCloseable {
       throws Exception {
     this(
         db, sessions, port, secrets, lab, null, false, "127.0.0.1", "127.0.0.1/32", null,
-        Boolean.getBoolean("jfzr.p9.adminSecureCookie"));
+        Boolean.getBoolean("jfzr.p9.adminSecureCookie"), null, resolveTrustedProxyCidr(), null);
   }
 
   private AdminControlPlane(
@@ -208,7 +284,10 @@ public final class AdminControlPlane implements AutoCloseable {
       String bind,
       String allowCidr,
       String adminHost,
-      boolean secureCookie)
+      boolean secureCookie,
+      PublicOrigin publicOrigin,
+      Cidr trustedProxy,
+      SaveGuardianService sharedGuardian)
       throws Exception {
     check(lab == null || port == 0, "ephemeral_only");
     check(lab == null || !writes, "lab_or_live_only");
@@ -216,14 +295,18 @@ public final class AdminControlPlane implements AutoCloseable {
     bindHost = bind;
     this.adminHost = adminHost;
     this.secureCookie = secureCookie;
+    this.publicOrigin = publicOrigin;
+    this.trustedProxy = trustedProxy;
     allowed = Cidr.parse(allowCidr);
     auth = new AdminAuth(secrets);
     engine = new SqliteWriteBatchEngine(db, 8, 3);
-    gm = writes ? new LiveGmOperator(db, sessions, engine, bindHost, adminHost) : null;
+    gm = writes ? new LiveGmOperator(db, sessions, engine, bindHost, adminHost, auth, sharedGuardian) : null;
     data = new ConsoleData(db, sessions, engine, observed, gm);
     try {
       staticAssets = loadStaticAssets();
-      configureHttpTimeouts();
+      ensureHttpTimeoutsConfigured();
+      verifyHttpTimeoutProperty(HTTP_MAX_REQ_TIME_PROP);
+      verifyHttpTimeoutProperty(HTTP_MAX_RSP_TIME_PROP);
       server = HttpServer.create(new InetSocketAddress(bind, port), 128);
       server.setExecutor(tasks);
       server.createContext("/", this::handle);
@@ -402,6 +485,12 @@ public final class AdminControlPlane implements AutoCloseable {
     }
   }
 
+  private String resolveClientAddress(HttpExchange httpExchange) {
+    String peerAddr = httpExchange.getRemoteAddress().getAddress().getHostAddress();
+    return extractForwardedClientIp(
+        httpExchange.getRequestHeaders().get("X-Forwarded-For"), trustedProxy, peerAddr);
+  }
+
   private void handle(HttpExchange httpExchange) throws IOException {
     try (httpExchange) {
       var currentHeaders = httpExchange.getResponseHeaders();
@@ -413,13 +502,20 @@ public final class AdminControlPlane implements AutoCloseable {
           "Content-Security-Policy",
           "default-src 'self'; frame-ancestors 'none'; "
               + "base-uri 'none'; object-src 'none'; form-action 'self'");
-      String addr = httpExchange.getRemoteAddress().getAddress().getHostAddress();
-      if (!allowed.contains(addr)) {
+      String peerAddr = httpExchange.getRemoteAddress().getAddress().getHostAddress();
+      if (!allowed.contains(peerAddr)) {
         currentHeaders.set("Connection", "close");
-        recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, "cidr_denied", 403);
+        recordDenial(
+            GmDataOperations.DenialTier.UNAUTH,
+            peerAddr,
+            "anonymous",
+            AdminAuth.Role.VIEWER,
+            "cidr_denied",
+            403);
         reply(httpExchange, 403, Map.of("error", "access_denied"));
         return;
       }
+      String addr = resolveClientAddress(httpExchange);
       QuotaBucket bucket;
       try {
         bucket = classifyQuota(httpExchange, addr);
@@ -465,29 +561,72 @@ public final class AdminControlPlane implements AutoCloseable {
     httpExchange.getResponseBody().write(bytes);
   }
 
-  private boolean isAllowedHost(String host) {
-    if (host == null) {
-      return false;
-    }
-    String suffix = ":" + port();
+  private boolean isAllowedDirectHostName(String normalizedHost) {
     if ("127.0.0.1".equals(bindHost)) {
-      return host.equals("127.0.0.1" + suffix) || host.equals("localhost" + suffix);
+      return "127.0.0.1".equals(normalizedHost) || "localhost".equals(normalizedHost);
     }
     if ("0.0.0.0".equals(bindHost)) {
-      return host.equals(adminHost + suffix) || host.equals("127.0.0.1" + suffix);
+      return (adminHost != null && normalizedHost.equals(adminHost.toLowerCase(Locale.ROOT)))
+          || "127.0.0.1".equals(normalizedHost);
     }
-    return host.equals(bindHost + suffix);
+    return normalizedHost.equals(bindHost.toLowerCase(Locale.ROOT));
+  }
+
+  private boolean matchesPublicOriginHost(HostPort parsed) {
+    if (publicOrigin == null || !parsed.host().equals(publicOrigin.host())) {
+      return false;
+    }
+    if (publicOrigin.isDefaultPort()) {
+      return parsed.port() == -1 || parsed.port() == publicOrigin.port();
+    }
+    return parsed.port() == publicOrigin.port();
+  }
+
+  private boolean isAllowedHost(String host) {
+    HostPort parsed = parseHostPort(host);
+    if (parsed == null) {
+      return false;
+    }
+    if (parsed.port() == port()) {
+      if (isAllowedDirectHostName(parsed.host())) {
+        return true;
+      }
+      if (publicOrigin != null && parsed.host().equals(publicOrigin.host())) {
+        return true;
+      }
+    }
+    if (matchesPublicOriginHost(parsed)) {
+      return true;
+    }
+    if (publicOrigin == null && secureCookie && isAllowedDirectHostName(parsed.host())) {
+      return parsed.port() == -1 || parsed.port() == 443;
+    }
+    return false;
   }
 
   private boolean isAllowedOrigin(String origin, String host) {
     if (origin == null) {
       return true;
     }
-    if (host == null) {
+    PublicOrigin parsedOrigin = parseOriginOrNull(origin);
+    if (parsedOrigin == null) {
       return false;
     }
-    String expectedScheme = secureCookie ? "https://" : "http://";
-    return origin.equals(expectedScheme + host);
+    if (publicOrigin != null) {
+      return parsedOrigin.canonicalOrigin().equals(publicOrigin.canonicalOrigin());
+    }
+    HostPort parsedHost = parseHostPort(host);
+    if (parsedHost == null || !parsedOrigin.host().equals(parsedHost.host())) {
+      return false;
+    }
+    if (secureCookie) {
+      return "https".equals(parsedOrigin.scheme())
+          && (parsedOrigin.port() == 443
+              || (parsedHost.port() != -1 && parsedOrigin.port() == parsedHost.port()));
+    }
+    return "http".equals(parsedOrigin.scheme())
+        && parsedHost.port() != -1
+        && parsedOrigin.port() == parsedHost.port();
   }
 
   private String sessionCookie(String value, int maxAge) {
@@ -499,13 +638,19 @@ public final class AdminControlPlane implements AutoCloseable {
   }
 
   private void dispatch(HttpExchange httpExchange) throws Exception {
-    String addr = httpExchange.getRemoteAddress().getAddress().getHostAddress();
+    String addr = resolveClientAddress(httpExchange);
     var headers = httpExchange.getRequestHeaders();
     String host = headers.getFirst("Host");
     String origin = headers.getFirst("Origin");
     boolean hostOk = isAllowedHost(host);
     if (!hostOk || !isAllowedOrigin(origin, host)) {
-      recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, "origin_or_host", 403);
+      recordDenial(
+          GmDataOperations.DenialTier.UNAUTH,
+          addr,
+          "anonymous",
+          AdminAuth.Role.VIEWER,
+          "origin_or_host",
+          403);
       throw new AdminAuth.Denied(403);
     }
 
@@ -528,7 +673,13 @@ public final class AdminControlPlane implements AutoCloseable {
     try {
       user = auth.validate(token, addr, headers.getFirst("X-P9-CSRF"), post);
     } catch (AdminAuth.Denied ex) {
-      recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, path, ex.status);
+      recordDenial(
+          GmDataOperations.DenialTier.UNAUTH,
+          addr,
+          "anonymous",
+          AdminAuth.Role.VIEWER,
+          path,
+          ex.status);
       throw ex;
     }
     if (post && path.equals("/api/logout")) {
@@ -545,12 +696,16 @@ public final class AdminControlPlane implements AutoCloseable {
     }
     if (post && gm != null && path.equals("/api/gm")) {
       var res = gm.execute(user, body(httpExchange));
+      if ("backup".equals(res.get("action"))) {
+        data.invalidateBackupsCache();
+      }
       data.record(user.user(), user.role(), "gm:" + res.getOrDefault("action", "op"));
       reply(httpExchange, 200, res);
       return;
     }
     if (post) {
-      recordDenial(addr, user.user(), user.role(), path, 403);
+      recordDenial(
+          GmDataOperations.DenialTier.AUTH_RBAC, addr, user.user(), user.role(), path, 403);
       throw new AdminAuth.Denied(403);
     }
 
@@ -558,12 +713,17 @@ public final class AdminControlPlane implements AutoCloseable {
   }
 
   private void recordDenial(
-      String addr, String actor, AdminAuth.Role role, String action, int status) {
+      GmDataOperations.DenialTier tier,
+      String addr,
+      String actor,
+      AdminAuth.Role role,
+      String action,
+      int status) {
     if (status != 401 && status != 403 && status != 429) {
       return;
     }
     try {
-      data.recordSecurityDenial(addr, actor, role, action, status);
+      data.recordSecurityDenial(tier, addr, actor, role, action, status);
     } catch (Exception err) {
       log.warn("Failed to record security denial status={} action={}", status, action, err);
     }
@@ -576,11 +736,20 @@ public final class AdminControlPlane implements AutoCloseable {
     try {
       id = auth.login(addr, rawUser, input.getOrDefault("password", "").toCharArray());
     } catch (AdminAuth.Denied ex) {
-      recordDenial(addr, rawUser, AdminAuth.Role.VIEWER, "login", ex.status);
+      recordDenial(
+          GmDataOperations.DenialTier.UNAUTH,
+          addr,
+          rawUser,
+          AdminAuth.Role.VIEWER,
+          "login",
+          ex.status);
       throw ex;
     }
     try {
       data.record(id.profile().user(), id.profile().role(), "login");
+      if (gm != null && id.profile().role() == AdminAuth.Role.SUPER_ADMIN) {
+        gm.recordSuperAdminIp(id.profile().address(), id.profile().user());
+      }
     } catch (Exception ex) {
       auth.logout(id.token());
       throw ex;
@@ -602,7 +771,13 @@ public final class AdminControlPlane implements AutoCloseable {
         try {
           out = data.view(key, lookup, user.role());
         } catch (AdminAuth.Denied ex) {
-          recordDenial(addr, user.user(), user.role(), "view:" + key, ex.status);
+          recordDenial(
+              GmDataOperations.DenialTier.AUTH_RBAC,
+              addr,
+              user.user(),
+              user.role(),
+              "view:" + key,
+              ex.status);
           throw ex;
         }
         boolean shouldAudit =

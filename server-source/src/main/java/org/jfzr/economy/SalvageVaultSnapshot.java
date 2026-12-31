@@ -269,6 +269,20 @@ final class SalvageVaultSnapshot {
         """, ticket, instance, owner);
   }
 
+  static void purgeSnapshottedAttributes(Connection connection, long owner, long instance)
+      throws SQLException {
+    if (TradeModels.tableExists(connection, "character_item_enchants")) {
+      EconomyTransaction.change(connection,
+          "DELETE FROM character_item_enchants WHERE inventory_id=? AND character_id=?",
+          instance, owner);
+    }
+    if (TradeModels.tableExists(connection, "p12_item_jewel_sockets")) {
+      EconomyTransaction.change(connection,
+          "DELETE FROM p12_item_jewel_sockets WHERE item_row_id=? AND character_id=?",
+          instance, owner);
+    }
+  }
+
   static Ticket stored(Connection connection, long owner, long ticket) throws SQLException {
     String sql = "SELECT uid,fee,id,slot_index,tab,item_row_id,item_id,option_choice,native_bytes "
         + "FROM p14_salvage_recovery WHERE ticket=? AND character_id=?";
@@ -338,6 +352,8 @@ final class SalvageVaultSnapshot {
     if (!TradeModels.tableExists(connection, "character_item_enchants")) {
       throw new SQLException("Missing character_item_enchants table for recovery");
     }
+    EconomyTransaction.change(connection,
+        "DELETE FROM character_item_enchants WHERE inventory_id=?", stored.item().id());
     int restored = EconomyTransaction.change(connection, """
         INSERT INTO character_item_enchants(
           character_id,inventory_id,slot_index,enchant_id,scroll_item_id,grade,stat_key,
@@ -363,6 +379,9 @@ final class SalvageVaultSnapshot {
     if (!TradeModels.tableExists(connection, "p12_item_jewel_sockets")) {
       throw new SQLException("Missing p12_item_jewel_sockets table for recovery");
     }
+    EconomyTransaction.change(connection,
+        "DELETE FROM p12_item_jewel_sockets WHERE character_id=? AND item_row_id=?",
+        stored.owner(), stored.item().id());
     int restored = EconomyTransaction.change(connection, """
         INSERT INTO p12_item_jewel_sockets(
           character_id,item_row_id,socket_count,primary_socket_shape_id,
@@ -500,7 +519,7 @@ final class SalvageVaultSnapshot {
     return values;
   }
 
-  private static boolean hasExpireTime(Connection connection) throws SQLException {
+  static boolean hasExpireTime(Connection connection) throws SQLException {
     try (var statement = connection.createStatement();
         var rows = statement.executeQuery("PRAGMA table_info(character_inventory)")) {
       while (rows.next()) {

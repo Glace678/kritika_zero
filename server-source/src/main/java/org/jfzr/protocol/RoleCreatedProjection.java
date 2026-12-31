@@ -7,6 +7,7 @@ package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -15,6 +16,7 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.QuestDao;
 import org.jfzr.feature.P12EventSessionService;
+import org.jfzr.feature.P12TownConvenienceService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.RoleBusinessFrames.Snapshot;
@@ -213,7 +215,7 @@ public final class RoleCreatedProjection {
             "MentorInfo",
             absentMentor(),
             "AvatarQuickSlots",
-            List.of(),
+            avatarQuickSlots(this.ctx.database(), inputSnapshot.character().id()),
             "DamageFontInfo",
             List.of(),
             "PetStorageInfos",
@@ -300,6 +302,30 @@ public final class RoleCreatedProjection {
         0L,
         "ExpiredTime",
         micros);
+  }
+
+  public static List<Map<String, Object>> avatarQuickSlots(Database db, long characterId) {
+    Map<Integer, Map<Integer, Long>> persisted =
+        P12TownConvenienceService.loadAvatarQuickSlots(db, characterId);
+    if (persisted.isEmpty()) {
+      return List.of();
+    }
+    List<Map<String, Object>> outer = new ArrayList<>(persisted.size());
+    for (Map.Entry<Integer, Map<Integer, Long>> slotEntry : persisted.entrySet()) {
+      if (slotEntry.getValue().isEmpty()) {
+        continue;
+      }
+      List<Map<String, Object>> inner = new ArrayList<>(slotEntry.getValue().size());
+      for (Map.Entry<Integer, Long> partEntry : slotEntry.getValue().entrySet()) {
+        inner.add(
+            RoleAppearanceValues.m(
+                "Key", partEntry.getKey().longValue(), "Value", partEntry.getValue()));
+      }
+      outer.add(
+          RoleAppearanceValues.m(
+              "Key", slotEntry.getKey().longValue(), "Value", List.copyOf(inner)));
+    }
+    return List.copyOf(outer);
   }
 
   static List<Map<String, Object>> customHudOffsets(Database db, long characterId) {

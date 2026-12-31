@@ -124,7 +124,7 @@ public final class AccountDao {
       try (Connection connection = this.db.open();
           PreparedStatement updateAccount =
               connection.prepareStatement(
-                  "UPDATE account SET cash_point = MAX(0, cash_point + ?) WHERE id = ?"); ) {
+                  "UPDATE account SET cash_point = MIN(2147483647, MAX(0, cash_point + ?)) WHERE id = ?"); ) {
         updateAccount.setInt(1, adjustCashPointIndex);
         updateAccount.setLong(2, adjustCashPointId);
         updateAccount.executeUpdate();

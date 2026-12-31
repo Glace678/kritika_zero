@@ -157,6 +157,46 @@ public final class P12ConfiguredEventServiceRegression {
     return new LuckyDrawWireReply(result, eventId, List.copyOf(indexes));
   }
 
+  private static void testFailClosedUnconfigured(Database db) throws Exception {
+    Session alice = makeSession(101, 1001L, "Alice");
+    long inv101 = invTotal(db, 101);
+    long inv102 = invTotal(db, 102);
+    long gold101 = goldOf(db, 101);
+    long gold102 = goldOf(db, 102);
+
+    Map<String, Object> v1 = dispatchAndDecode(
+        db, alice, P12EventSessionService.OP_SCHOOL_ATTENDANCE_V1, new byte[0]);
+    check(((Number) v1.get("Result")).intValue() != 0, "unconfigured 0xD634 rejected");
+
+    for (String compatSchool : List.of("Campus", "P12_SCHOOL_ATTENDANCE_DEFAULT")) {
+      Map<String, Object> v2 = dispatchAndDecode(
+          db, alice, P12EventSessionService.OP_SCHOOL_ATTENDANCE_V2, RoleListBuilder.wstr(compatSchool));
+      check(((Number) v2.get("Result")).intValue() != 0,
+          "unconfigured 0x8E56(" + compatSchool + ") rejected");
+    }
+
+    for (String compatDraw : List.of("record", "P12_LUCKY_DRAW_DEFAULT")) {
+      byte[] draw1 = new PacketWriter().bytes(RoleListBuilder.wstr(compatDraw)).u32(1).toByteArray();
+      LuckyDrawWireReply drawReply = decodeLuckyDrawReply(
+          dispatchRaw(db, alice, P12EventSessionService.OP_EVENT_LUCKY_DRAW, draw1).body());
+      check(drawReply.result() != 0 && drawReply.rewardIndexes().isEmpty(),
+          "unconfigured 0x6008(" + compatDraw + ") rejected");
+    }
+
+    byte[] present1 = new PacketWriter().u64(102L).u32(1).toByteArray();
+    Map<String, Object> presentReply = dispatchAndDecode(
+        db, alice, P12EventSessionService.OP_EVENT_PRESENT_READY, present1);
+    check(((Number) presentReply.get("Result")).intValue() != 0, "unconfigured 0x1E9B rejected");
+
+    check(invTotal(db, 101) == inv101 && invTotal(db, 102) == inv102,
+        "fail-closed rejections wrote 0 inventory");
+    check(goldOf(db, 101) == gold101 && goldOf(db, 102) == gold102,
+        "fail-closed rejections wrote 0 gold");
+    check(queryLong(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN "
+        + "('p12_event_config','p14_school_attendance','p12_event_daily_participation','p12_event_reward_ledger')") == 0,
+        "fail-closed rejections created 0 event tables");
+  }
+
   private static void testSchoolAttendance(Database db) throws Exception {
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
     Session alice = makeSession(101, 1001L, "Alice");
@@ -194,7 +234,9 @@ public final class P12ConfiguredEventServiceRegression {
     check(queryLong(db, "SELECT count(*) FROM p14_school_attendance WHERE account_id=1003") == 0,
         "0x8E56 rollback kept p14_school_attendance clean");
 
-    // V1 0xD634 grants real reward & deduplicates.
+    // V1 0xD634 requires explicit school:default window, grants real reward & deduplicates.
+    P12EventConfigStore.configureWindow(
+        dao, P12ConfiguredEventService.SCHOOL_DEFAULT_KEY, true, now - 60_000L, now + 60_000L);
     long v1InvBefore = invTotal(db, 101);
     long v1GoldBefore = goldOf(db, 101);
     Map<String, Object> v1Reply = dispatchAndDecode(
@@ -265,6 +307,9 @@ public final class P12ConfiguredEventServiceRegression {
         exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT, level INTEGER, gold INTEGER)");
         exec(db, "INSERT INTO game_character VALUES(201, 2001, 'NoCatalogHero', 40, 1000)");
         Session hero = makeSession(201, 2001L, "NoCatalog");
+        P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        long now = System.currentTimeMillis();
+        P12EventConfigStore.configureWindow(dao, "lucky_draw:record", true, now - 60_000L, now + 60_000L);
         byte[] draw1 = new PacketWriter().bytes(RoleListBuilder.wstr("record")).u32(1).toByteArray();
         LuckyDrawWireReply reply = decodeLuckyDrawReply(
             dispatchRaw(db, hero, P12EventSessionService.OP_EVENT_LUCKY_DRAW, draw1).body());
@@ -283,6 +328,9 @@ public final class P12ConfiguredEventServiceRegression {
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
     Session alice = makeSession(101, 1001L, "Alice");
     Session bob = makeSession(102, 1002L, "Bob");
+    long now = System.currentTimeMillis();
+    P12EventConfigStore.configureWindow(
+        dao, P12ConfiguredEventService.PRESENT_READY_EVENT_KEY, true, now - 60_000L, now + 60_000L);
 
     // Request 5 -> server-authoritative daily cap 3; ReceiveCount == invDelta == ledger == 3.
     long bobInvBefore = invTotal(db, 102);
@@ -313,7 +361,6 @@ public final class P12ConfiguredEventServiceRegression {
         "0x1E9B rollback kept progress=0");
 
     // Explicitly disabled in P12EventConfigStore -> rejected.
-    long now = System.currentTimeMillis();
     P12EventConfigStore.configureWindow(
         dao, P12ConfiguredEventService.PRESENT_READY_EVENT_KEY, false, now - 60_000L, now + 60_000L);
     Map<String, Object> disabled = dispatchAndDecode(
@@ -321,19 +368,20 @@ public final class P12ConfiguredEventServiceRegression {
     check(((Number) disabled.get("Result")).intValue() != 0, "0x1E9B disabled event rejected");
   }
 
-  private static void testFatigueEventDailyRollover(Database db) throws Exception {
+  private static void testFatigueEventReadOnly(Database db) throws Exception {
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
     Instant beforeCut = Instant.parse("2026-04-01T21:59:59Z"); // 2026-04-02 05:59:59 CST
     Instant afterCut = Instant.parse("2026-04-01T22:00:00Z");  // 2026-04-02 06:00:00 CST
     MutableClock clock = new MutableClock(beforeCut);
     P12ConfiguredEventService service = new P12ConfiguredEventService(clock);
+    Packet emptyFatigue = new Packet(P12EventSessionService.OP_EVENT_FATIGUE, new byte[0]);
 
     // Inactive default: strictly read-only.
     Map<String, Object> inactiveOverrides = new LinkedHashMap<>();
-    service.handleFatigueEvent(dao, 102, inactiveOverrides);
+    service.handleFatigueEvent(dao, 102, emptyFatigue, inactiveOverrides);
     check(Boolean.FALSE.equals(inactiveOverrides.get("IsActive")), "0x0F7C inactive IsActive=false");
 
-    // Active window covering both beforeCut and afterCut.
+    // Active window covering both beforeCut and afterCut: read-only across 06:00 CST rollover.
     P12EventConfigStore.configureWindow(
         dao,
         P12EventConfigStore.EVENT_KEY_FATIGUE,
@@ -341,30 +389,48 @@ public final class P12ConfiguredEventServiceRegression {
         beforeCut.toEpochMilli() - 60_000L,
         afterCut.toEpochMilli() + 60_000L);
 
-    long inv0 = invTotal(db, 102);
-    long gold0 = goldOf(db, 102);
+    long inv102Before = invTotal(db, 102);
+    long gold102Before = goldOf(db, 102);
     Map<String, Object> firstOverrides = new LinkedHashMap<>();
-    service.handleFatigueEvent(dao, 102, firstOverrides);
-    check(Boolean.TRUE.equals(firstOverrides.get("IsActive")), "0x0F7C active first IsActive=true");
-    check(Boolean.TRUE.equals(firstOverrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)), "0x0F7C gold sync flag set");
-    check(firstOverrides.get(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY) instanceof List<?> items && !items.isEmpty(),
-        "0x0F7C item sync flag set");
-    long inv1 = invTotal(db, 102);
-    long gold1 = goldOf(db, 102);
-    check(inv1 - inv0 == 1 && gold1 - gold0 > 0, "0x0F7C granted 1 fatigue potion + gold on first call");
+    service.handleFatigueEvent(dao, 102, emptyFatigue, firstOverrides);
+    check(Boolean.TRUE.equals(firstOverrides.get("IsActive")), "0x0F7C active IsActive=true");
+    check(!firstOverrides.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY), "0x0F7C no gold sync flag");
+    check(!firstOverrides.containsKey(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY), "0x0F7C no item sync flag");
+    check(invTotal(db, 102) == inv102Before && goldOf(db, 102) == gold102Before,
+        "0x0F7C active query wrote 0 inventory and 0 gold");
 
-    // Same business day (05:59:59 CST) -> IsActive=true, zero extra reward.
-    Map<String, Object> sameDayOverrides = new LinkedHashMap<>();
-    service.handleFatigueEvent(dao, 102, sameDayOverrides);
-    check(Boolean.TRUE.equals(sameDayOverrides.get("IsActive")), "0x0F7C same-day IsActive=true");
-    check(invTotal(db, 102) == inv1 && goldOf(db, 102) == gold1, "0x0F7C same-day deduplicated");
-
-    // Advance past 06:00:00 CST -> resets and grants again!
     clock.set(afterCut);
     Map<String, Object> nextDayOverrides = new LinkedHashMap<>();
-    service.handleFatigueEvent(dao, 102, nextDayOverrides);
+    service.handleFatigueEvent(dao, 102, emptyFatigue, nextDayOverrides);
     check(Boolean.TRUE.equals(nextDayOverrides.get("IsActive")), "0x0F7C next-day IsActive=true");
-    check(invTotal(db, 102) - inv1 == 1 && goldOf(db, 102) > gold1, "0x0F7C next 06:00 CST day granted again");
+    check(invTotal(db, 102) == inv102Before && goldOf(db, 102) == gold102Before,
+        "0x0F7C next-day query remained strictly read-only");
+
+    // Active window at wall-clock now: full-inventory character 103 gets Result=0, IsActive=true and 0 writes.
+    long now = System.currentTimeMillis();
+    P12EventConfigStore.configureWindow(
+        dao, P12EventConfigStore.EVENT_KEY_FATIGUE, true, now - 60_000L, now + 60_000L);
+    Session charlie = makeSession(103, 1003L, "Charlie");
+    long inv103Before = invTotal(db, 103);
+    long gold103Before = goldOf(db, 103);
+    Map<String, Object> fullReply = dispatchAndDecode(
+        db, charlie, P12EventSessionService.OP_EVENT_FATIGUE, new byte[0]);
+    check(((Number) fullReply.get("Result")).intValue() == 0, "0x0F7C full-bag char 103 Result=0");
+    check(Boolean.TRUE.equals(fullReply.get("IsActive")), "0x0F7C full-bag char 103 IsActive=true");
+    check(invTotal(db, 103) == inv103Before && goldOf(db, 103) == gold103Before,
+        "0x0F7C full-bag char 103 wrote 0 inventory and 0 gold");
+    check(queryLong(db, "SELECT count(*) FROM p12_event_daily_participation WHERE event_key='"
+        + P12EventConfigStore.EVENT_KEY_FATIGUE + "'") == 0,
+        "0x0F7C wrote 0 rows to p12_event_daily_participation");
+    check(queryLong(db, "SELECT count(*) FROM p12_event_reward_ledger WHERE opcode="
+        + P12EventSessionService.OP_EVENT_FATIGUE) == 0,
+        "0x0F7C wrote 0 rows to p12_event_reward_ledger");
+
+    // Malformed non-empty 0x0F7C request with trailing bytes rejected.
+    Map<String, Object> malformedReply = dispatchAndDecode(
+        db, charlie, P12EventSessionService.OP_EVENT_FATIGUE, new byte[] {0x01});
+    check(((Number) malformedReply.get("Result")).intValue() != 0,
+        "0x0F7C trailing bytes rejected");
   }
 
   private static void deleteTempDb(Path dir, Path dbPath) throws Exception {
@@ -380,10 +446,11 @@ public final class P12ConfiguredEventServiceRegression {
     try (Database db = new Database(dbPath.toString())) {
       try {
         seedFullSchema(db);
+        testFailClosedUnconfigured(db);
         testSchoolAttendance(db);
         testLuckyDraw(db);
         testPresentReady(db);
-        testFatigueEventDailyRollover(db);
+        testFatigueEventReadOnly(db);
         P12WaveRouter.flushBatchEngine(db);
         check(P12WaveRouter.batchEngineFor(db).errors() == 0L, "batchEngine errors()==0");
       } finally {

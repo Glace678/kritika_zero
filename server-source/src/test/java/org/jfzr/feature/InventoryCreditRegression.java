@@ -4,6 +4,7 @@
 // 【修改指南】修改物品、槽位或事务时，同时核对已提交目录、堆叠、无空间及提交失败。
 package org.jfzr.feature;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -12,6 +13,7 @@ import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -29,8 +31,12 @@ import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.InventoryActionCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.RoleProtocolDefaults;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -70,6 +76,7 @@ public final class InventoryCreditRegression {
       checkInventoryActions(db, inventory, "both");
       checkConsumptionWrite(db, false);
       checkConsumptionWrite(db, true);
+      checkDiscardAuxTablesCleanupAndRollback(db);
       checkCapChangedBeforeCredit(db);
       checkNormalCredit(db);
       checkStorageTransfer(db, inventory);
@@ -78,6 +85,8 @@ public final class InventoryCreditRegression {
       checkFreshViewsAndNewlyAvailableSlot(db, inventory);
     }
     checkDirectPurchaseHardening(root);
+    checkMembershipSameDayPrecision(root.resolve("membership-precision.sqlite"));
+    checkSoloMembershipPurchasePush(root.resolve("solo-membership-push.sqlite"));
     System.out.println("PASS actual inventory credit snapshot, stable slots, storage transfer and rollback");
   }
 
@@ -368,6 +377,140 @@ public final class InventoryCreditRegression {
     require(retried.ok() && retried.remaining() == expected, "ordinary remove retry");
     require(stacks(db, owner).equals(exhaust ? List.of() : List.of(2)), "retry applied the wrong count");
     System.out.println("PASS ignored " + action + " keeps three; normal retry " + expected);
+  }
+
+  private static void checkDiscardAuxTablesCleanupAndRollback(Database db) throws Exception {
+    long owner = 94L;
+    long targetId = 9401L;
+    long siblingId = 9402L;
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      createAllAuxTables(sql);
+      sql.execute(
+          "INSERT INTO character_inventory VALUES(" + targetId + "," + owner
+              + ",0,0,9401,0,'Ore',1,'LOW',100,3,0,1,NULL)");
+      sql.execute(
+          "INSERT INTO character_inventory VALUES(" + siblingId + "," + owner
+              + ",1,1,9402,0,'Ore',1,'LOW',100,2,0,1,NULL)");
+      seedAllAuxRows(sql, owner, targetId, 9401L);
+      seedAllAuxRows(sql, owner, siblingId, 9402L);
+    }
+
+    var actions = new InventoryActionDao(db);
+    // 部分丢弃（remaining > 0）必须保留全部 10 张附属表记录。
+    var partial = actions.remove(owner, "BAG", 0, 1);
+    require(partial.ok() && partial.remaining() == 2, "partial discard failed for 10-aux case");
+    try (var conn = db.open()) {
+      assertAllAuxCounts(conn, owner, targetId, 1, "partial discard deleted target aux row");
+      assertAllAuxCounts(conn, owner, siblingId, 1, "partial discard touched sibling aux row");
+    }
+
+    // 全栈丢弃被 BEFORE DELETE RAISE(IGNORE) 拦截时，父表与 10 张附属表一并原子回滚。
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute(
+          "CREATE TRIGGER block_full_discard BEFORE DELETE ON character_inventory "
+              + "WHEN OLD.id=" + targetId + " BEGIN SELECT RAISE(IGNORE); END");
+      try {
+        actions.remove(owner, "BAG", 0, 2);
+        throw new AssertionError("blocked full discard returned normally");
+      } catch (IllegalStateException expected) {
+        require(expected.getCause() instanceof IllegalStateException
+            && expected.getCause().getMessage().contains("Removal row changed"),
+            "unexpected full discard rollback failure: " + expected.getCause());
+      }
+      require(stacks(db, owner).equals(List.of(2, 2)), "rollback changed character_inventory stacks");
+      assertAllAuxCounts(conn, owner, targetId, 1, "rollback did not restore target aux row");
+      assertAllAuxCounts(conn, owner, siblingId, 1, "rollback touched sibling aux row");
+      sql.execute("DROP TRIGGER block_full_discard");
+    }
+
+    // 正常全栈丢弃后，目标实例 10 张附属表全部清零，同角色其他实例记录不受影响。
+    var full = actions.remove(owner, "BAG", 0, 2);
+    require(full.ok() && full.remaining() == 0, "full discard failed for 10-aux case");
+    require(stacks(db, owner).equals(List.of(2)), "sibling stack missing after target full discard");
+    try (var conn = db.open()) {
+      assertAllAuxCounts(conn, owner, targetId, 0, "full discard left orphan aux row");
+      assertAllAuxCounts(conn, owner, siblingId, 1, "full discard deleted sibling aux row");
+    }
+    System.out.println("PASS discard 10-table aux cleanup, trigger rollback and sibling isolation");
+  }
+
+  private static void createAllAuxTables(java.sql.Statement sql) throws SQLException {
+    sql.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status("
+        + "instance_id INTEGER, kind TEXT, status_key TEXT, value REAL, source TEXT)");
+    sql.execute("CREATE TABLE IF NOT EXISTS economy_enhance_pity("
+        + "instance_id INTEGER PRIMARY KEY, item_uid INTEGER NOT NULL, level INTEGER NOT NULL, misses INTEGER NOT NULL)");
+    sql.execute("CREATE TABLE IF NOT EXISTS p3_dye("
+        + "instance INTEGER NOT NULL REFERENCES character_inventory(id) ON DELETE CASCADE, "
+        + "channel INTEGER NOT NULL, color INTEGER NOT NULL, PRIMARY KEY(instance, channel))");
+    sql.execute("CREATE TABLE IF NOT EXISTS character_item_enchants("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, inventory_id INTEGER NOT NULL, "
+        + "slot_index INTEGER NOT NULL, enchant_id TEXT NOT NULL, scroll_item_id TEXT NOT NULL, "
+        + "grade TEXT NOT NULL DEFAULT '', stat_key TEXT NOT NULL DEFAULT '', "
+        + "increase_type TEXT NOT NULL DEFAULT 'PLUS', stat_value REAL NOT NULL DEFAULT 0.0, "
+        + "relative_rate REAL NOT NULL DEFAULT 0.0, market_product_id INTEGER NOT NULL DEFAULT 0, "
+        + "applied_at INTEGER NOT NULL, UNIQUE(inventory_id, slot_index))");
+    sql.execute("CREATE TABLE IF NOT EXISTS solo_enhance_blessing("
+        + "instance_id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, misses INTEGER NOT NULL)");
+    sql.execute("CREATE TABLE IF NOT EXISTS p12_item_jewel_sockets("
+        + "character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, socket_count INTEGER NOT NULL DEFAULT 0, "
+        + "primary_socket_shape_id TEXT NOT NULL DEFAULT '', secondary_socket_shape_id TEXT NOT NULL DEFAULT '', "
+        + "primary_jewel_id TEXT NOT NULL DEFAULT '', secondary_jewel_id TEXT NOT NULL DEFAULT '', "
+        + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, item_row_id))");
+    sql.execute("CREATE TABLE IF NOT EXISTS p12_item_star_engrave("
+        + "character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, star_level INTEGER NOT NULL DEFAULT 0, "
+        + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, item_row_id))");
+    sql.execute("CREATE TABLE IF NOT EXISTS p12_item_star_engrave_pieces("
+        + "character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, piece_slot INTEGER NOT NULL, "
+        + "active INTEGER NOT NULL DEFAULT 0, attempt_count INTEGER NOT NULL DEFAULT 0, "
+        + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, item_row_id, piece_slot))");
+    sql.execute("CREATE TABLE IF NOT EXISTS p12_base_status_state("
+        + "character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, base_status_id TEXT NOT NULL, "
+        + "current_value REAL NOT NULL DEFAULT 0, increase_steps INTEGER NOT NULL DEFAULT 0, "
+        + "override_count INTEGER NOT NULL DEFAULT 0, block_expiration_ms INTEGER NOT NULL DEFAULT 0, "
+        + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, instance_id))");
+    sql.execute("CREATE TABLE IF NOT EXISTS p12_dice_reforge_state("
+        + "character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, option_slot INTEGER NOT NULL, "
+        + "event_option_id TEXT NOT NULL, reforge_count INTEGER NOT NULL DEFAULT 1, "
+        + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, instance_id, option_slot))");
+  }
+
+  private static void seedAllAuxRows(java.sql.Statement sql, long owner, long rowId, long itemUid)
+      throws SQLException {
+    sql.execute("INSERT INTO equipment_instance_status VALUES(" + rowId + ",'OPTION','ATK',25.0,'ROLL')");
+    sql.execute("INSERT INTO economy_enhance_pity VALUES(" + rowId + "," + itemUid + ",5,2)");
+    sql.execute("INSERT INTO p3_dye VALUES(" + rowId + ",0,1122867)");
+    sql.execute("INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+        + "scroll_item_id,stat_key,stat_value,applied_at) VALUES(" + owner + "," + rowId
+        + ",0,'ENC_ATK','SCROLL_1','ATK',15.0,1000)");
+    sql.execute("INSERT INTO solo_enhance_blessing VALUES(" + rowId + "," + owner + ",3)");
+    sql.execute("INSERT INTO p12_item_jewel_sockets VALUES(" + owner + "," + rowId
+        + ",2,'ROUND','SQUARE','JEWEL_A','JEWEL_B',1000)");
+    sql.execute("INSERT INTO p12_item_star_engrave VALUES(" + owner + "," + rowId + ",4,1000)");
+    sql.execute("INSERT INTO p12_item_star_engrave_pieces VALUES(" + owner + "," + rowId + ",0,1,2,1000)");
+    sql.execute("INSERT INTO p12_base_status_state VALUES(" + owner + "," + rowId
+        + ",'BASE_ATK',120.0,3,1,0,1000)");
+    sql.execute("INSERT INTO p12_dice_reforge_state VALUES(" + owner + "," + rowId
+        + ",0,'OPT_CRIT',2,1000)");
+  }
+
+  private static void assertAllAuxCounts(
+      Connection conn, long owner, long rowId, int expected, String context) throws SQLException {
+    String[][] checks = {
+      {"equipment_instance_status", "SELECT COUNT(*) FROM equipment_instance_status WHERE instance_id=" + rowId},
+      {"economy_enhance_pity", "SELECT COUNT(*) FROM economy_enhance_pity WHERE instance_id=" + rowId},
+      {"p3_dye", "SELECT COUNT(*) FROM p3_dye WHERE instance=" + rowId},
+      {"character_item_enchants", "SELECT COUNT(*) FROM character_item_enchants WHERE inventory_id=" + rowId},
+      {"solo_enhance_blessing", "SELECT COUNT(*) FROM solo_enhance_blessing WHERE character_id=" + owner + " AND instance_id=" + rowId},
+      {"p12_item_jewel_sockets", "SELECT COUNT(*) FROM p12_item_jewel_sockets WHERE character_id=" + owner + " AND item_row_id=" + rowId},
+      {"p12_item_star_engrave", "SELECT COUNT(*) FROM p12_item_star_engrave WHERE character_id=" + owner + " AND item_row_id=" + rowId},
+      {"p12_item_star_engrave_pieces", "SELECT COUNT(*) FROM p12_item_star_engrave_pieces WHERE character_id=" + owner + " AND item_row_id=" + rowId},
+      {"p12_base_status_state", "SELECT COUNT(*) FROM p12_base_status_state WHERE character_id=" + owner + " AND instance_id=" + rowId},
+      {"p12_dice_reforge_state", "SELECT COUNT(*) FROM p12_dice_reforge_state WHERE character_id=" + owner + " AND instance_id=" + rowId}
+    };
+    for (String[] check : checks) {
+      int actual = scalarInt(conn, check[1]);
+      require(actual == expected, context + " [" + check[0] + "] expected=" + expected + " actual=" + actual);
+    }
   }
 
   private static void checkOriginalFailure(String expected, Runnable operation) {
@@ -850,6 +993,193 @@ public final class InventoryCreditRegression {
     LocalTime end = now.plusHours(3);
     DateTimeFormatter hm = DateTimeFormatter.ofPattern("HH:mm");
     return start.format(hm) + "-" + end.format(hm);
+  }
+
+  private static ServerConfig loadIsolatedConfig(Path dbPath, boolean soloEnabled) throws Exception {
+    Path cfgPath = dbPath.resolveSibling(dbPath.getFileName() + ".properties");
+    Properties props = new Properties();
+    props.setProperty("db.path", dbPath.toString());
+    props.setProperty("singleplayer.rebalance.enabled", Boolean.toString(soloEnabled));
+    try (var out = Files.newOutputStream(cfgPath)) {
+      props.store(out, "membership regression");
+    }
+    String previous = System.getProperty("jfzr.config");
+    try {
+      System.setProperty("jfzr.config", cfgPath.toString());
+      return ServerConfig.load();
+    } finally {
+      if (previous == null) {
+        System.clearProperty("jfzr.config");
+      } else {
+        System.setProperty("jfzr.config", previous);
+      }
+    }
+  }
+
+  private static List<Packet> drainOutboundPackets(EmbeddedChannel channel) {
+    List<Packet> packets = new ArrayList<>();
+    channel.runPendingTasks();
+    for (ByteBuf data = channel.readOutbound(); data != null; data = channel.readOutbound()) {
+      try {
+        int length = data.readUnsignedShortLE();
+        require(data.readUnsignedShortLE() == FrameCodec.HASH_NETSTREAM, "native frame signature");
+        int opcode = data.readUnsignedShortLE();
+        require(length == data.readableBytes() + FrameCodec.HEADER_LEN, "native frame length");
+        byte[] body = new byte[data.readableBytes()];
+        data.readBytes(body);
+        packets.add(new Packet(opcode, body));
+      } finally {
+        data.release();
+      }
+    }
+    return packets;
+  }
+
+  private static void initMembershipSchema(Connection conn) throws Exception {
+    try (var sql = conn.createStatement()) {
+      sql.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY)");
+      sql.execute("CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,Name_cn TEXT,"
+          + "InventoryTab TEXT,EquipInfo_EquipPart TEXT,IconPath TEXT,IconPathByGrade_value TEXT)");
+    }
+    FeatureStorageLayout.createTables(conn);
+    FeatureStorageLayout.addColumns(conn);
+  }
+
+  private static void checkMembershipSameDayPrecision(Path dbPath) throws Exception {
+    ServerConfig config = loadIsolatedConfig(dbPath, false);
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      db.applySchema();
+      LocalDateTime now = LocalDateTime.now().withNano(0);
+      LocalDateTime expire = now.getHour() >= 22 ? now.plusMinutes(10) : now.plusHours(2);
+      if (!expire.toLocalDate().equals(now.toLocalDate())) {
+        expire = now.toLocalDate().atTime(23, 59, 59);
+      }
+      String expireText = expire.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+      try (var conn = db.open(); var sql = conn.createStatement()) {
+        initMembershipSchema(conn);
+        sql.execute("INSERT OR REPLACE INTO account(id,login,password_hash,cash_point) VALUES(7,'buyer','',500)");
+        sql.execute("INSERT OR REPLACE INTO account_vip(account_id,vip_point,vip_step,membership_expire)"
+            + " VALUES(7,0,1,'" + expireText + "')");
+      }
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      GameContext ctx = ctor.newInstance(config, db);
+      FeatureHandler handler = ctx.features();
+      EmbeddedChannel channel = new EmbeddedChannel();
+      try {
+        Session session = new Session("vip-precision-1", channel, Stage.GAME);
+        session.account("buyer");
+        session.accountId(7L);
+        session.characterId(1);
+        session.playerSerial(12345);
+        handler.pushMembership(session);
+        List<Packet> sent = drainOutboundPackets(channel);
+        Packet vipPacket = sent.stream()
+            .filter(p -> p.opcode() == FeaturePackets.OP_MEMBERSHIP)
+            .findFirst()
+            .orElse(null);
+        require(vipPacket != null, "pushMembership did not emit 0x4637");
+        PacketReader rd = new PacketReader(vipPacket.body());
+        require(rd.u32() == 12345L, "unexpected playerSerial in 0x4637");
+        require(rd.u8() == 1, "same-day future membership was reported inactive");
+        require(rd.u16() == 20336 && rd.u16() == 8, "unexpected timestamp tag/length in 0x4637");
+        long actualMicros = rd.u64();
+        long expectedMicros = ChronoUnit.MICROS.between(FeatureConfig.MEMBERSHIP_EPOCH, expire);
+        long startOfDayMicros =
+            ChronoUnit.MICROS.between(FeatureConfig.MEMBERSHIP_EPOCH, expire.toLocalDate().atStartOfDay());
+        require(actualMicros == expectedMicros, "0x4637 timestamp lost HH:mm:ss precision");
+        require(actualMicros != startOfDayMicros, "0x4637 timestamp collapsed to 00:00:00");
+      } finally {
+        channel.finishAndReleaseAll();
+        ctx.close();
+      }
+    }
+    System.out.println("PASS membership same-day HH:mm:ss precision in pushMembership");
+  }
+
+  private static void checkSoloMembershipPurchasePush(Path dbPath) throws Exception {
+    ServerConfig config = loadIsolatedConfig(dbPath, true);
+    SoloBalance solo = new SoloBalance(true, 12, 8, 12, 2, 12, 300);
+    try (Database db = new Database(dbPath.toString(), solo)) {
+      db.applySchema();
+      try (var conn = db.open(); var sql = conn.createStatement()) {
+        initMembershipSchema(conn);
+        sql.execute("INSERT OR REPLACE INTO account(id,login,password_hash,cash_point) VALUES(7,'buyer','',500)");
+        sql.execute("INSERT OR REPLACE INTO game_character(id,account_id,slot_index,name,class_id,level)"
+            + " VALUES(1,7,0,'Hero1',1,5)");
+        sql.execute("INSERT OR REPLACE INTO cash_product(id,product_id,item_row_id,item_id,category,"
+            + "price_point,on_shelf,memo,oid_product,product_name,item_count,discount_price,product_type,"
+            + "is_cash_usable) VALUES(901,'JFZR_Membership_30D',0,'','MEMBERSHIP',100,1,'30',9001,"
+            + "'30D Membership',1,0,1,1)");
+      }
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      GameContext ctx = ctor.newInstance(config, db);
+      FeatureHandler handler = ctx.features();
+      FeatureDb featureDb = handler.db();
+      FeatureService service = new FeatureService(featureDb);
+      FeatureCatalogRequests catalog = new FeatureCatalogRequests(ctx, featureDb, handler);
+      FeatureShopPurchases purchases = new FeatureShopPurchases(ctx, featureDb, service, handler, catalog);
+      byte[] buyBody =
+          new PacketWriter()
+              .u32(9001L)
+              .bytes(RoleListBuilder.wstr(""))
+              .u32(1L)
+              .u64(0L)
+              .u32(100L)
+              .toByteArray();
+      EmbeddedChannel channel = new EmbeddedChannel();
+      try {
+        // In-world character (playerSerial != 0): must emit 0x0591, 0xEF48, and character-scoped 0x4637.
+        Session session = new Session("solo-vip-1", channel, Stage.GAME);
+        session.account("buyer");
+        session.accountId(7L);
+        session.characterId(1);
+        session.playerSerial(54321);
+        purchases.onPurchase(session, new Packet(FeatureHandler.OP_PURCHASE_PRODUCT, buyBody));
+        List<Packet> sent = drainOutboundPackets(channel);
+        Packet resultPkt = sent.stream()
+            .filter(p -> p.opcode() == FeaturePackets.OP_PURCHASE_RESULT)
+            .findFirst()
+            .orElse(null);
+        Packet cashPkt = sent.stream()
+            .filter(p -> p.opcode() == FeaturePackets.OP_CASH_INFO)
+            .findFirst()
+            .orElse(null);
+        Packet vipPkt = sent.stream()
+            .filter(p -> p.opcode() == FeaturePackets.OP_MEMBERSHIP)
+            .findFirst()
+            .orElse(null);
+        require(resultPkt != null && new PacketReader(resultPkt.body()).u32() == 0L,
+            "solo membership purchase missing successful 0x0591");
+        require(cashPkt != null, "solo membership purchase missing 0xEF48 cash refresh");
+        require(vipPkt != null, "solo membership purchase missing 0x4637 push");
+        PacketReader vipRd = new PacketReader(vipPkt.body());
+        require(vipRd.u32() == 54321L && vipRd.u8() == 1,
+            "solo membership 0x4637 serial/active mismatch");
+
+        // Lobby state (playerSerial == 0): must fall back to account-scoped 0x4637 (serial == 0, active == 1).
+        Session lobby = new Session("solo-vip-lobby", channel, Stage.GAME);
+        lobby.account("buyer");
+        lobby.accountId(7L);
+        lobby.characterId(1);
+        lobby.playerSerial(0);
+        purchases.onPurchase(lobby, new Packet(FeatureHandler.OP_PURCHASE_PRODUCT, buyBody));
+        List<Packet> lobbySent = drainOutboundPackets(channel);
+        Packet lobbyVip = lobbySent.stream()
+            .filter(p -> p.opcode() == FeaturePackets.OP_MEMBERSHIP)
+            .findFirst()
+            .orElse(null);
+        require(lobbyVip != null, "solo lobby membership purchase missing 0x4637 push");
+        PacketReader lobbyRd = new PacketReader(lobbyVip.body());
+        require(lobbyRd.u32() == 0L && lobbyRd.u8() == 1,
+            "solo lobby membership 0x4637 serial/active mismatch");
+      } finally {
+        channel.finishAndReleaseAll();
+        ctx.close();
+      }
+    }
+    System.out.println("PASS solo-mode 0xC30D membership purchase pushes 0x0591, 0xEF48, and 0x4637");
   }
 
   private static int scalarInt(Connection conn, String sql) throws SQLException {

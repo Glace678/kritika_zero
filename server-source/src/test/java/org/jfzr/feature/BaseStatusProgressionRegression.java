@@ -9,6 +9,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -22,7 +23,9 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.game.GameContext;
+import org.jfzr.protocol.ActorInventoryNativeCodec;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -57,12 +60,15 @@ public final class BaseStatusProgressionRegression {
         verifyConcurrentIncreaseCap(db, session);
         verifyNonOwnerAndMalformedRejected(db, session);
         verifyNonEquipmentEquippedAndExpiredRejected(db, session);
+        verifyOnlineEnvelopeRoundTripAndRejection(db);
         verifyMalformedAndOverflowXmlFailClosed(db, session, tempRoot.resolve("MalformedResource"), resourceRoot);
         verifyExpiredAndInvalidMaterialOrStoneRejected(db, session);
         verifyInventorySyncOverridesAnd60812Push(tempRoot.resolve("SyncRun"), resourceRoot);
         verifyLegacySchemaWithoutExpireOrTab(tempRoot.resolve("LegacyRun"), resourceRoot);
         verifyConcurrentIncreaseNoOverDeduction(db, session);
+        verifyCrossStatusResetCapAndSameStatusRejection(db, session);
         verifyMissingXmlFailClosed(db, session, tempRoot.resolve("EmptyResource"));
+        verifyInventorySlotSyncAndWire60812(tempRoot.resolve("sync.db"), resourceRoot);
         P12WaveRouter.shutdownBatchEngine(db);
       }
       System.out.println("BaseStatusProgressionRegression PASS");
@@ -322,6 +328,92 @@ public final class BaseStatusProgressionRegression {
         "Cooldown rejection must not deduct gold");
     check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003") == 2L,
         "Cooldown rejection must not deduct material");
+  }
+
+  private static void verifyCrossStatusResetCapAndSameStatusRejection(Database db, Session session)
+      throws Exception {
+    // 场景 A：跨量纲目录上界收紧与高量纲切低量纲重置初始值及步数
+    Map<String, BaseStatusXmlCatalog.BaseStatusRule> mixedTier =
+        BaseStatusXmlCatalog.loadBaseStatusRules(db).get("TIER_MIXED_SCALE");
+    check(mixedTier != null, "TIER_MIXED_SCALE must exist in catalog");
+    BaseStatusXmlCatalog.BaseStatusRule critRule = mixedTier.get("CRIT_RATE");
+    BaseStatusXmlCatalog.BaseStatusRule atkRule = mixedTier.get("ATK");
+    check(critRule != null && atkRule != null, "TIER_MIXED_SCALE must contain ATK and CRIT_RATE");
+    check(Math.abs(critRule.maxValue() - 50.0f) < 0.001f,
+        "Outer MaxValue=1000 must not widen CRIT_RATE maxValue beyond 50.0, got " + critRule.maxValue());
+    check(Math.abs(atkRule.maxValue() - 1000.0f) < 0.001f,
+        "ATK maxValue expected 1000.0, got " + atkRule.maxValue());
+
+    exec(db, "UPDATE game_character SET gold = 100000 WHERE id = " + CHAR_ID);
+    exec(
+        db,
+        "INSERT OR REPLACE INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
+            + "VALUES (5002, 1001, 0, 10002, 'MAT_BASE_UP', 30, 0, 1)");
+    exec(
+        db,
+        "INSERT OR REPLACE INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
+            + "VALUES (5003, 1001, 1, 10003, 'MAT_BASE_CHG', 10, 0, 1)");
+
+    Map<String, Object> toAtk =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 28, "ATK"));
+    check(asInt(toAtk.get("Result")) == 0, "Initial 0xEF6B to ATK must succeed");
+    check(Math.abs(queryDouble(db, "SELECT current_value FROM p12_base_status_state WHERE instance_id = 5028") - 500.0) < 0.001,
+        "ATK initial current_value expected 500.0");
+
+    // 清除冷却后由高量纲 ATK 切向低量纲 CRIT_RATE
+    exec(db, "UPDATE p12_base_status_state SET block_expiration_ms = 0 WHERE instance_id = 5028");
+    Map<String, Object> toCrit =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 28, "CRIT_RATE"));
+    check(asInt(toCrit.get("Result")) == 0, "Cross-status 0xEF6B ATK -> CRIT_RATE must succeed");
+    check(Math.abs(queryDouble(db, "SELECT current_value FROM p12_base_status_state WHERE instance_id = 5028") - 10.0) < 0.001,
+        "ATK -> CRIT_RATE must reset current_value to 10.0");
+    check(queryLong(db, "SELECT increase_steps FROM p12_base_status_state WHERE instance_id = 5028") == 0L,
+        "ATK -> CRIT_RATE must reset increase_steps to 0");
+    check(Math.abs(queryDouble(db, "SELECT value FROM equipment_instance_status WHERE instance_id = 5028 AND kind = 'STATUS' AND status_key = 'CRIT_RATE'") - 10.0) < 0.001,
+        "ATK -> CRIT_RATE must sync equipment_instance_status.value to 10.0");
+
+    // 场景 B：低量纲升满 maxSteps 后反向切换不锁死，后续 0x3028 正常推进
+    for (int i = 0; i < 8; i++) {
+      Map<String, Object> inc =
+          dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 28));
+      check(asInt(inc.get("Result")) == 0, "CRIT_RATE 0x3028 step " + (i + 1) + " must succeed");
+    }
+    check(queryLong(db, "SELECT increase_steps FROM p12_base_status_state WHERE instance_id = 5028") == 8L,
+        "CRIT_RATE must reach maxSteps=8");
+    Map<String, Object> capReject =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 28));
+    check(asInt(capReject.get("Result")) != 0, "CRIT_RATE 0x3028 beyond maxSteps=8 must fail-closed");
+
+    exec(db, "UPDATE p12_base_status_state SET block_expiration_ms = 0 WHERE instance_id = 5028");
+    Map<String, Object> backToAtk =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 28, "ATK"));
+    check(asInt(backToAtk.get("Result")) == 0, "Reverse 0xEF6B CRIT_RATE -> ATK must succeed");
+    check(Math.abs(queryDouble(db, "SELECT current_value FROM p12_base_status_state WHERE instance_id = 5028") - 500.0) < 0.001,
+        "Reverse CRIT_RATE -> ATK must reset current_value to 500.0");
+    check(queryLong(db, "SELECT increase_steps FROM p12_base_status_state WHERE instance_id = 5028") == 0L,
+        "Reverse CRIT_RATE -> ATK must reset increase_steps to 0");
+
+    Map<String, Object> atkInc =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 28));
+    check(asInt(atkInc.get("Result")) == 0, "0x3028 after reverse switch to ATK must succeed without step lock");
+    check(Math.abs(((Number) atkInc.get("Value")).floatValue() - 505.0f) < 0.001f,
+        "ATK first 0x3028 Value expected 505.0, got " + atkInc.get("Value"));
+    check(queryLong(db, "SELECT increase_steps FROM p12_base_status_state WHERE instance_id = 5028") == 1L,
+        "ATK increase_steps after first 0x3028 expected 1");
+
+    // 场景 C：冷却结束后同词条重复切换被拒绝，且不扣金币/材料、不刷新冷却
+    exec(db, "UPDATE p12_base_status_state SET block_expiration_ms = 0 WHERE instance_id = 5028");
+    long goldBeforeSame = queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID);
+    long matBeforeSame = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003");
+    Map<String, Object> sameReject =
+        dispatchDecode(db, session, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 28, "ATK"));
+    check(asInt(sameReject.get("Result")) == 1, "Same-status 0xEF6B ATK -> ATK must return Result=1");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == goldBeforeSame,
+        "Same-status rejection must not deduct gold");
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003") == matBeforeSame,
+        "Same-status rejection must not deduct material");
+    check(queryLong(db, "SELECT block_expiration_ms FROM p12_base_status_state WHERE instance_id = 5028") == 0L,
+        "Same-status rejection must not refresh cooldown");
   }
 
   private static void verifyNonOwnerAndMalformedRejected(Database db, Session session)
@@ -623,12 +715,19 @@ public final class BaseStatusProgressionRegression {
       session.accountId(acctId);
       session.selectCharacter(role);
       session.playerSerial(syncCharId);
+      context.sessions().claimAccountOwnership(session);
 
       // 1) Direct overrides check for multi-stack deduction (2 slots: tab=1 slot=4 depleted + tab=1 slot=5 decremented)
       P12WaveStateDao dao = new P12WaveStateDao(db);
       Map<String, Object> incOverrides = new LinkedHashMap<>();
       BaseStatusProgressionService.handleIncrease(
-          dao, syncCharId, session, new Packet(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0)), incOverrides);
+          dao,
+          syncCharId,
+          session,
+          new Packet(
+              P12InventoryTransformService.OP_INCREASE_BASE_STATUS,
+              signedBody(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0))),
+          incOverrides);
       check(asInt(incOverrides.get("Result")) == 0, "Multi-stack 0x3028 must succeed");
       Object syncObj = incOverrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY);
       check(syncObj instanceof List<?> list
@@ -639,19 +738,33 @@ public final class BaseStatusProgressionRegression {
 
       // 2) End-to-end P12WaveRouter.tryHandle -> 60812 push for 0x3028, 0x3161, 0xEF6B
       boolean handledInc = P12WaveRouter.tryHandle(
-          context, session, new Packet(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0)));
+          context,
+          session,
+          new Packet(
+              P12InventoryTransformService.OP_INCREASE_BASE_STATUS,
+              signedBody(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0))));
       check(handledInc, "P12WaveRouter.tryHandle must handle 0x3028");
       List<Packet> incPackets = drainChannel(channel);
       check(countOpcode(incPackets, 60812) >= 1, "0x3028 via P12WaveRouter must push 60812 inventory sync");
 
       boolean handledOvr = P12WaveRouter.tryHandle(
-          context, session, new Packet(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideSlotBody(0, 0, 1, 2)));
+          context,
+          session,
+          new Packet(
+              P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS,
+              signedBody(
+                  P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS,
+                  overrideSlotBody(0, 0, 1, 2))));
       check(handledOvr, "P12WaveRouter.tryHandle must handle 0x3161");
       List<Packet> ovrPackets = drainChannel(channel);
       check(countOpcode(ovrPackets, 60812) == 1, "0x3161 via P12WaveRouter must push 60812 for stone slot");
 
       boolean handledChg = P12WaveRouter.tryHandle(
-          context, session, new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "AGI")));
+          context,
+          session,
+          new Packet(
+              P12InventoryTransformService.OP_CHANGE_BASE_STATUS,
+              signedBody(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "AGI"))));
       check(handledChg, "P12WaveRouter.tryHandle must handle 0xEF6B");
       List<Packet> chgPackets = drainChannel(channel);
       check(countOpcode(chgPackets, 60812) == 1, "0xEF6B via P12WaveRouter must push 60812 for change material");
@@ -902,6 +1015,88 @@ public final class BaseStatusProgressionRegression {
         "Missing XML must not deduct gold");
   }
 
+  private static void verifyOnlineEnvelopeRoundTripAndRejection(Database db) throws Exception {
+    exec(db, "UPDATE game_character SET gold = 50000 WHERE id = " + CHAR_ID);
+    exec(db, "UPDATE character_inventory SET stack_count = 10 WHERE id = 5002");
+    exec(db, "UPDATE character_inventory SET stack_count = 10 WHERE id = 5003");
+    exec(db, "UPDATE character_inventory SET stack_count = 10 WHERE id = 5004");
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session online = makeOnlineSession(CHAR_ID, "tester", channel);
+
+      byte[] incRaw = increaseBody(0, 27);
+      byte[] incSigned = signedBody(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, incRaw);
+      check(incSigned.length == 15, "Signed 0x3028 packet must be 15 bytes");
+      Map<String, Object> incOk =
+          dispatchDecode(db, online, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, incSigned);
+      check(asInt(incOk.get("Result")) == 0, "Online signed 0x3028 must succeed");
+      check(Math.abs(((Number) incOk.get("Value")).floatValue() - 15.0f) < 0.001f,
+          "Online 0x3028 Value expected 15.0, got " + incOk.get("Value"));
+      check("STR".equals(queryString(db, "SELECT base_status_id FROM p12_base_status_state WHERE instance_id = 5027")),
+          "Online 0x3028 must persist STR state");
+      check(queryLong(db, "SELECT COUNT(*) FROM equipment_instance_status WHERE instance_id = 5027 AND kind = 'BASE'") == 0L,
+          "Online 0x3028 must never write kind='BASE'");
+
+      byte[] ovrSlotRaw = overrideSlotBody(0, 27, 1, 2);
+      byte[] ovrSlotSigned = signedBody(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrSlotRaw);
+      check(ovrSlotSigned.length == 21, "Signed slot 0x3161 packet must be 21 bytes");
+      Map<String, Object> ovrSlotOk =
+          dispatchDecode(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrSlotSigned);
+      check(asInt(ovrSlotOk.get("Result")) == 0, "Online signed slot 0x3161 must succeed");
+      check("INT".equals(ovrSlotOk.get("StatusId")), "Online slot 0x3161 StatusId expected INT");
+
+      byte[] ovrWideRaw = overrideWideStringBody(0, 27, "STONE_INT_40");
+      byte[] ovrWideSigned = signedBody(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrWideRaw);
+      Map<String, Object> ovrWideOk =
+          dispatchDecode(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrWideSigned);
+      check(asInt(ovrWideOk.get("Result")) == 0, "Online signed wide-string 0x3161 must succeed");
+      check("INT".equals(ovrWideOk.get("StatusId")), "Online wide-string 0x3161 StatusId expected INT");
+
+      byte[] chgRaw = changeBody(0, 27, "AGI");
+      byte[] chgSigned = signedBody(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, chgRaw);
+      Map<String, Object> chgOk =
+          dispatchDecode(db, online, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, chgSigned);
+      check(asInt(chgOk.get("Result")) == 0, "Online signed 0xEF6B must succeed");
+      check("AGI".equals(chgOk.get("ChangedBaseStatusId")), "Online 0xEF6B ChangedBaseStatusId expected AGI");
+
+      exec(db, "UPDATE p12_base_status_state SET increase_steps = 0, block_expiration_ms = 0 WHERE instance_id = 5027");
+      long goldSnap = queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID);
+      long upMatSnap = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5002");
+      long chgMatSnap = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003");
+      long stoneSnap = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5004");
+      long updatedAtSnap = queryLong(db, "SELECT updated_at FROM p12_base_status_state WHERE instance_id = 5027");
+
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, incRaw, "Bare 0x3028");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, tamperLastByte(incSigned), "Tampered 0x3028");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrSlotRaw, "Bare slot 0x3161");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, tamperLastByte(ovrSlotSigned), "Tampered slot 0x3161");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrWideRaw, "Bare wide 0x3161");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, tamperLastByte(ovrWideSigned), "Tampered wide 0x3161");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, chgRaw, "Bare 0xEF6B");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, tamperLastByte(chgSigned), "Tampered 0xEF6B");
+
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == goldSnap,
+          "Rejected online envelope must not mutate gold");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5002") == upMatSnap,
+          "Rejected online envelope must not mutate increase material");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003") == chgMatSnap,
+          "Rejected online envelope must not mutate change material");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5004") == stoneSnap,
+          "Rejected online envelope must not mutate override stone");
+      check(queryLong(db, "SELECT updated_at FROM p12_base_status_state WHERE instance_id = 5027") == updatedAtSnap,
+          "Rejected online envelope must not mutate p12_base_status_state");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void assertOnlineEnvelopeRejected(
+      Database db, Session online, int opcode, byte[] body, String label) {
+    Map<String, Object> reply = dispatchDecode(db, online, opcode, body);
+    check(asInt(reply.get("Result")) == 1, label + " must fail-closed with Result=1");
+  }
+
   private static void writeXmlFixtures(Path resourceRoot) throws Exception {
     Path itemUpper = resourceRoot.resolve("Common/Database/Item");
     Path itemLower = resourceRoot.resolve("Common/Database/item");
@@ -956,6 +1151,23 @@ public final class BaseStatusProgressionRegression {
             <IncreaseStep value="50"/>
             <MaxValue value="500"/>
             <MaxSteps value="3"/>
+            <IncreaseGoldCost value="1000"/>
+            <IncreaseMaterialItemId value="MAT_BASE_UP"/>
+            <IncreaseMaterialCount value="1"/>
+            <ChangeGoldCost value="2000"/>
+            <ChangeMaterialItemId value="MAT_BASE_CHG"/>
+            <ChangeMaterialCount value="1"/>
+            <CooldownSeconds value="3600"/>
+          </item>
+          <item type="Apple::Sdb::BaseStatusOptionDetail">
+            <Id value="TIER_MIXED_SCALE"/>
+            <Statuses>
+              <item><Id value="ATK"/><ValueRange value="(500,1000)"/></item>
+              <item><Id value="CRIT_RATE"/><ValueRange value="(10,50)"/></item>
+            </Statuses>
+            <IncreaseStep value="5"/>
+            <MaxValue value="1000"/>
+            <MaxSteps value="8"/>
             <IncreaseGoldCost value="1000"/>
             <IncreaseMaterialItemId value="MAT_BASE_UP"/>
             <IncreaseMaterialCount value="1"/>
@@ -1093,6 +1305,12 @@ public final class BaseStatusProgressionRegression {
       st.execute(
           "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
               + "VALUES (9, 'WEAPON_EMPTY_BASE_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', '', '100')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (10, 'WEAPON_ONLINE_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'BASE_OPT_MAIN', '100')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (11, 'WEAPON_MIXED_SCALE_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'TIER_MIXED_SCALE', '100')");
       st.execute("INSERT INTO item_detail(equip_id, item_def_id, item_level, grade) VALUES (1, 'WEAPON_TEST_01', 60, 'RARE')");
       st.execute(
           "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
@@ -1128,6 +1346,12 @@ public final class BaseStatusProgressionRegression {
           "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
               + "VALUES (5024, 1001, 24, 10024, 'WEAPON_TIER_LOW_01', 6, 1, 0, 0)");
       st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES (5027, 1001, 27, 10027, 'WEAPON_ONLINE_01', 10, 1, 0, 0)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES (5028, 1001, 28, 10028, 'WEAPON_MIXED_SCALE_01', 11, 1, 0, 0)");
+      st.execute(
           "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
               + "VALUES (5002, 1001, 0, 10002, 'MAT_BASE_UP', 5, 0, 1)");
       st.execute(
@@ -1154,6 +1378,54 @@ public final class BaseStatusProgressionRegression {
     session.playerSerial(characterId);
     session.account(account);
     return session;
+  }
+
+  private static Session makeOnlineSession(
+      int characterId, String account, EmbeddedChannel channel) {
+    Session session = new Session("base-status-online-" + characterId, channel, null);
+    session.characterId(characterId);
+    session.playerSerial(characterId);
+    session.account(account);
+    return session;
+  }
+
+  private static byte[] overrideWideStringBody(int targetTab, int targetSlot, String stoneItemId) {
+    return new PacketWriter()
+        .u32(0)
+        .u16(1)
+        .u32(targetTab)
+        .u16(targetSlot)
+        .bytes(RoleListBuilder.wstr(stoneItemId))
+        .toByteArray();
+  }
+
+  private static byte[] signedBody(int opcode, byte[] payload) {
+    byte[] wire = Arrays.copyOf(payload, payload.length + 3);
+    byte[] frame =
+        new PacketWriter()
+            .u16(FrameCodec.HEADER_LEN + wire.length)
+            .u16(FrameCodec.HASH_NETSTREAM)
+            .u16(opcode)
+            .bytes(payload)
+            .u8(0)
+            .toByteArray();
+    int crc = 0;
+    for (byte part : frame) {
+      crc ^= (part & 0xFF) << 8;
+      for (int i = 0; i < 8; i++) {
+        int poly = (crc & 0x8000) != 0 ? 0x8005 : 0;
+        crc = ((crc << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    wire[wire.length - 2] = (byte) (crc >>> 8);
+    wire[wire.length - 1] = (byte) crc;
+    return wire;
+  }
+
+  private static byte[] tamperLastByte(byte[] signed) {
+    byte[] bad = Arrays.copyOf(signed, signed.length);
+    bad[bad.length - 1] ^= (byte) 0xFF;
+    return bad;
   }
 
   private static byte[] increaseBody(int tab, int slot) {
@@ -1203,6 +1475,22 @@ public final class BaseStatusProgressionRegression {
     }
   }
 
+  private static String queryString(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getString(1) : null;
+    }
+  }
+
+  private static double queryDouble(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getDouble(1) : Double.NaN;
+    }
+  }
+
   private static long queryRevision(Database db, int characterId) throws Exception {
     long rev = queryLong(db, "SELECT revision FROM p3_status_revision WHERE character_id = " + characterId);
     return Math.max(0L, rev);
@@ -1210,6 +1498,160 @@ public final class BaseStatusProgressionRegression {
 
   private static int asInt(Object value) {
     return ((Number) value).intValue();
+  }
+
+  private static void verifyInventorySlotSyncAndWire60812(Path dbPath, Path resourceRoot)
+      throws Exception {
+    Path syncResourceRoot = dbPath.getParent().resolve("sync-resources");
+    writeXmlFixtures(syncResourceRoot);
+    Path baseXmlPath = syncResourceRoot.resolve("Common/Database/Item/BaseStatusOptionInfo.xml");
+    String updatedXml = Files.readString(baseXmlPath)
+        .replaceFirst("<ChangeMaterialCount value=\"1\"/>", "<ChangeMaterialCount value=\"2\"/>");
+    Files.writeString(baseXmlPath, updatedXml);
+    System.setProperty("jfzr.resourceRoot", syncResourceRoot.toString());
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (Database db = new Database(dbPath.toString());
+        GameContext ctx = openGameContext(dbPath, db)) {
+      try {
+        seedStockSchema(db);
+        exec(db, "DROP TABLE game_character");
+        exec(db, "CREATE TABLE game_character("
+            + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL DEFAULT 1, slot_index INTEGER NOT NULL DEFAULT 0, "
+            + "name TEXT DEFAULT 'tester', class_id INTEGER NOT NULL DEFAULT 1, level INTEGER NOT NULL DEFAULT 60, "
+            + "exp INTEGER NOT NULL DEFAULT 0, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0, "
+            + "part_head INTEGER DEFAULT 0, part_upper INTEGER DEFAULT 0, part_lower INTEGER DEFAULT 0, "
+            + "part_hand INTEGER DEFAULT 0, part_foot INTEGER DEFAULT 0, part_face INTEGER DEFAULT 0, part_eye INTEGER DEFAULT 0, "
+            + "color_head INTEGER DEFAULT 0, color_upper INTEGER DEFAULT 0, color_lower INTEGER DEFAULT 0, "
+            + "color_hand INTEGER DEFAULT 0, color_foot INTEGER DEFAULT 0, color_face INTEGER DEFAULT 0, color_eye INTEGER DEFAULT 0, "
+            + "updated_at TEXT)");
+        exec(db, "INSERT INTO game_character(id, gold, dia) VALUES (1001, 50000, 100)");
+        exec(db, "ALTER TABLE character_inventory ADD COLUMN option_choice TEXT");
+        exec(db, "ALTER TABLE ItemInfo ADD COLUMN ItemLevel INTEGER");
+        exec(db, "UPDATE character_inventory SET stack_count = 1 WHERE id = 5003");
+        exec(db, "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
+            + "VALUES (5006, 1001, 6, 10006, 'MAT_BASE_CHG', 2, 0, 1)");
+        Session online = new Session("base-online-1001", channel, Stage.GAME);
+        online.characterId(CHAR_ID);
+        online.playerSerial(CHAR_ID);
+        online.account("tester");
+
+        // 1. 0x3028 increase: partial deduction at (tab=1, slot=0: 5 -> 4)
+        drainPackets(channel);
+        check(P12WaveRouter.tryHandle(ctx, online,
+            new Packet(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0))),
+            "online 0x3028 tryHandle succeeds");
+        List<Packet> incInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+        check(incInv.size() == 1, "0x3028 emits 1 60812 frame");
+        assertSlotSync60812(incInv.get(0), 1, 0, 4);
+
+        // 2. 0x3161 override by slot: partial deduction at (tab=1, slot=2: 2 -> 1)
+        drainPackets(channel);
+        check(P12WaveRouter.tryHandle(ctx, online,
+            new Packet(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideSlotBody(0, 0, 1, 2))),
+            "online 0x3161 slot override tryHandle succeeds");
+        List<Packet> ovSlotInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+        check(ovSlotInv.size() == 1, "0x3161 slot override emits 1 60812 frame");
+        assertSlotSync60812(ovSlotInv.get(0), 1, 2, 1);
+
+        // 3. 0x3161 override by itemId: full depletion at (tab=1, slot=3: 1 -> deleted)
+        byte[] overrideById = new PacketWriter()
+            .u32(0).u16(1).u32(0).u16(0).bytes(RoleListBuilder.wstr("STONE_VIT_35")).toByteArray();
+        drainPackets(channel);
+        check(P12WaveRouter.tryHandle(ctx, online,
+            new Packet(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideById)),
+            "online 0x3161 itemId override tryHandle succeeds");
+        List<Packet> ovIdInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+        check(ovIdInv.size() == 1, "0x3161 itemId override emits 1 60812 empty frame");
+        assertSlotSync60812(ovIdInv.get(0), 1, 3, 0);
+
+        // 4. 0xEF6B change: cross-slot deduction (tab=1, slot=1: 1->deleted, tab=1, slot=6: 2->1)
+        drainPackets(channel);
+        check(P12WaveRouter.tryHandle(ctx, online,
+            new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "STR"))),
+            "online 0xEF6B cross-slot tryHandle succeeds");
+        List<Packet> chgInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+        check(chgInv.size() == 2, "0xEF6B cross-slot emits 2 60812 frames");
+        assertSlotSync60812(chgInv.get(0), 1, 1, 0);
+        assertSlotSync60812(chgInv.get(1), 1, 6, 1);
+
+        // 5. Cooldown rejection emits no STOCK_INVENTORY_SYNC_KEY and zero 60812 frames
+        P12WaveStateDao dao = new P12WaveStateDao(db);
+        Map<String, Object> failOverrides = new LinkedHashMap<>();
+        BaseStatusProgressionService.handleChange(
+            dao, CHAR_ID, online,
+            new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "INT")),
+            failOverrides);
+        check(Integer.valueOf(1).equals(failOverrides.get("Result")), "cooldown 0xEF6B fails");
+        check(!failOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+            "failed 0xEF6B omits STOCK_INVENTORY_SYNC_KEY");
+        drainPackets(channel);
+        P12WaveRouter.tryHandle(ctx, online,
+            new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "INT")));
+        check(drainPackets(channel).stream().noneMatch(p -> p.opcode() == 60812),
+            "failed 0xEF6B emits zero 60812 frames");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static GameContext openGameContext(Path dbPath, Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS character_quest("
+          + "character_id INTEGER, quest_id TEXT, on_notice INTEGER NOT NULL DEFAULT 0, notice_order INTEGER)");
+    }
+    String prevDb = System.getProperty("jfzr.db.path");
+    System.setProperty("jfzr.db.path", dbPath.toString());
+    try {
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      return ctor.newInstance(ServerConfig.load(), db);
+    } finally {
+      if (prevDb == null) {
+        System.clearProperty("jfzr.db.path");
+      } else {
+        System.setProperty("jfzr.db.path", prevDb);
+      }
+    }
+  }
+
+  private static List<Packet> drainPackets(EmbeddedChannel ch) {
+    ch.runPendingTasks();
+    List<Packet> out = new ArrayList<>();
+    Object msg;
+    while ((msg = ch.readOutbound()) != null) {
+      if (msg instanceof ByteBuf buf) {
+        try {
+          byte[] raw = new byte[buf.readableBytes()];
+          buf.readBytes(raw);
+          int pos = 0;
+          while (pos + FrameCodec.HEADER_LEN <= raw.length) {
+            int len = (raw[pos] & 0xFF) | ((raw[pos + 1] & 0xFF) << 8);
+            int op = (raw[pos + 4] & 0xFF) | ((raw[pos + 5] & 0xFF) << 8);
+            out.add(new Packet(op, Arrays.copyOfRange(raw, pos + FrameCodec.HEADER_LEN, pos + len)));
+            pos += len;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    return out;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void assertSlotSync60812(Packet packet, int expectedTab, int expectedSlot, int expectedStack) {
+    Map<String, Object> decoded = ActorInventoryNativeCodec.decode(60812, packet.body()).values();
+    check(((Number) decoded.get("TabIndex")).intValue() == expectedTab, "60812 TabIndex=" + expectedTab);
+    check(((Number) decoded.get("SlotIndex")).intValue() == expectedSlot, "60812 SlotIndex=" + expectedSlot);
+    Map<String, Object> itemInfo = (Map<String, Object>) decoded.get("ItemInfo");
+    if (expectedStack == 0) {
+      check(((Number) itemInfo.get("ItemHash")).longValue() == 0L, "60812 empty slot ItemHash=0");
+    } else {
+      check(((Number) itemInfo.get("StackCount")).intValue() == expectedStack, "60812 StackCount=" + expectedStack);
+    }
   }
 
   private static void check(boolean condition, String message) {

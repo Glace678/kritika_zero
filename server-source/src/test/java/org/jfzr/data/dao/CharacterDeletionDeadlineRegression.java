@@ -30,19 +30,23 @@ public final class CharacterDeletionDeadlineRegression {
     Path missingTableFixture = workDir.resolve("character-deletion-missing-table.fixture.db");
     Path lifecycleFixture = workDir.resolve("character-deletion-lifecycle.fixture.db");
     Path boundaryFixture = workDir.resolve("character-deletion-boundary.fixture.db");
+    Path shadowingFixture = workDir.resolve("character-deletion-shadowing.fixture.db");
     try {
       checkDeadlineStates(fixture);
       checkMissingTableFault(missingTableFixture);
       checkLifecycleTransitionsAndPurge(lifecycleFixture);
       checkBoundaryAndConcurrentRace(boundaryFixture);
+      checkSameAccountCooldownAndShadowingDisambiguation(shadowingFixture);
       System.out.println(
           "CHARACTER_DELETION_DEADLINE_OK: null, blank, missing, future, past, malformed, "
-              + "missing-table, lifecycle, purge, 8-slot-reclaim, boundary, concurrent-race");
+              + "missing-table, lifecycle, purge, 8-slot-reclaim, boundary, concurrent-race, "
+              + "same-account-cooldown, shadowing-disambiguation");
     } finally {
       deleteDbFiles(fixture);
       deleteDbFiles(missingTableFixture);
       deleteDbFiles(lifecycleFixture);
       deleteDbFiles(boundaryFixture);
+      deleteDbFiles(shadowingFixture);
       if (ownDir) {
         Files.deleteIfExists(workDir);
       }
@@ -368,6 +372,66 @@ public final class CharacterDeletionDeadlineRegression {
       return;
     }
     throw new AssertionError(label + " must throw IllegalStateException");
+  }
+
+  private static void checkSameAccountCooldownAndShadowingDisambiguation(Path fixture)
+      throws Exception {
+    try (var db = new Database(fixture.toString())) {
+      db.applySchema();
+      String login = "shadow_acc";
+      long accId = new AccountDao(db).findOrCreate(login, "").id();
+      CharacterDao dao = new CharacterDao(db);
+
+      // 1. 同账号软删冷静期内再次创建同名角色必须被查重与原子插入阻断
+      CharacterDao.Character original = dao.create(accId, 0, "Hero", 1);
+      require(original != null, "seed Hero failed");
+      require(dao.markDeleted(login, "Hero"), "markDeleted Hero must succeed");
+      require(dao.nameExistsForAccount(accId, "Hero"), "同账号待删角色名必须被 nameExistsForAccount 拦住");
+      require(dao.nameExists(login, "Hero"), "同账号待删角色名必须被 nameExists(login, name) 拦住");
+      require(!dao.nameExists("Hero"), "全服活跃查重不应被待删角色阻塞");
+      require(dao.create(accId, 1, "Hero", 1) == null, "CharacterDao.create(accountId) 必须拒绝同账号待删重名");
+      require(
+          dao.create(login, 1, "Hero", 1, 1, null, null) == null,
+          "CharacterDao.create(login) 必须拒绝同账号待删重名");
+
+      // 2. 手工构造历史数据：slot=0 软删 Hero + slot=1 活跃 Hero，验证活跃优先与按 ID 消歧
+      long activeId = insertRawActiveRow(db, accId, 1, "Hero");
+      CharacterDao.Character byLoginAndName = dao.findByLoginAndName(login, "Hero");
+      CharacterDao.Character byName = dao.findByName(login, "Hero");
+      CharacterDao.Character pendingRow = dao.findPendingDeletedByLoginAndName(login, "Hero");
+      require(
+          byLoginAndName != null && byLoginAndName.id() == activeId,
+          "findByLoginAndName 必须优先返回活跃角色 id=" + activeId);
+      require(
+          byName != null && byName.id() == activeId,
+          "findByName 必须优先返回活跃角色 id=" + activeId);
+      require(
+          pendingRow != null && pendingRow.id() == original.id(),
+          "findPendingDeletedByLoginAndName 必须返回待删角色 id=" + original.id());
+
+      require(!dao.isDeletePendingById(activeId), "新活跃角色按 ID 判定 isDeletePendingById 必须为 false");
+      require(!dao.isDeleteExpiredById(activeId), "新活跃角色按 ID 判定 isDeleteExpiredById 必须为 false");
+      require(dao.deleteRemainingSecondsById(activeId) == 0L, "新活跃角色剩余删除秒数必须为 0");
+      require(dao.isDeletePendingById(original.id()), "旧软删角色按 ID 判定 isDeletePendingById 必须为 true");
+      require(!dao.isDeleteExpiredById(original.id()), "旧软删角色未到期时 isDeleteExpiredById 必须为 false");
+      require(dao.deleteRemainingSecondsById(original.id()) > 0L, "旧软删角色剩余删除秒数必须大于 0");
+    }
+  }
+
+  private static long insertRawActiveRow(Database db, long accId, int slot, String name)
+      throws SQLException {
+    String sql =
+        "INSERT INTO game_character(account_id, slot_index, name, class_id, level, exp, gold, dia)"
+            + " VALUES (?, ?, ?, 1, 1, 0, 0, 0) RETURNING id";
+    try (var conn = db.open(); var ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, accId);
+      ps.setInt(2, slot);
+      ps.setString(3, name);
+      try (var rs = ps.executeQuery()) {
+        require(rs.next(), "insertRawActiveRow failed");
+        return rs.getLong(1);
+      }
+    }
   }
 
   private static void deleteDbFiles(Path dbPath) throws Exception {

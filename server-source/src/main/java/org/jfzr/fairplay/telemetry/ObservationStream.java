@@ -27,9 +27,11 @@ public final class ObservationStream {
     }
   }
 
-  private final MotionFilter filter;
+  private final MotionFilter.Dynamics dynamics;
+  private MotionFilter filter;
   private final SequentialMonitor monitor;
   private final String profession;
+  private long lastEventNanos;
   private long droppedFrames;
 
   public ObservationStream(
@@ -38,13 +40,20 @@ public final class ObservationStream {
       Vec origin,
       Vec velocity,
       long epochNanos) {
+    this.dynamics = dynamics;
     profession = calibration.profession();
     monitor = new SequentialMonitor(calibration);
     filter = new MotionFilter(dynamics, origin, velocity, epochNanos);
+    lastEventNanos = epochNanos;
+  }
+
+  public void resetMotionEpoch(Vec origin, Vec velocity, long epochNanos) {
+    filter = new MotionFilter(dynamics, origin, velocity, epochNanos);
+    lastEventNanos = epochNanos;
   }
 
   public Optional<Innovation> add(Frame frame, Window sample) {
-    if (monitor.observations() == SequentialMonitor.HORIZON || sample == null) {
+    if (monitor.observations() >= SequentialMonitor.HORIZON || sample == null) {
       throw new IllegalStateException("Missing window or exhausted error budget");
     }
     if (frame == null) {
@@ -52,6 +61,7 @@ public final class ObservationStream {
     }
     Optional<Innovation> update = filter.observe(frame);
     if (update.isPresent()) {
+      lastEventNanos = frame.eventNanos();
       double distance = update.get().squaredDistance();
       monitor.add(
           profession, new Reading(distance, sample.interval, sample.damageRate, sample.goldRate));
@@ -59,6 +69,71 @@ public final class ObservationStream {
       droppedFrames++;
     }
     return update;
+  }
+
+  public Optional<Innovation> addMotion(Frame frame, double interval) {
+    if (monitor.observations() >= SequentialMonitor.HORIZON) {
+      throw new IllegalStateException("Exhausted error budget");
+    }
+    if (frame == null || !(interval >= 0.0) || !Double.isFinite(interval)) {
+      throw new IllegalArgumentException("Invalid motion frame or interval");
+    }
+    Optional<Innovation> update = filter.observe(frame);
+    if (update.isPresent()) {
+      lastEventNanos = frame.eventNanos();
+      monitor.addMotionOnly(profession, update.get().squaredDistance(), interval);
+    } else {
+      droppedFrames++;
+    }
+    return update;
+  }
+
+  public Optional<Innovation> addMotionOnly(Frame frame, double intervalSec) {
+    return addMotion(frame, intervalSec);
+  }
+
+  public Optional<Innovation> observeMotionOnly(Frame frame) {
+    if (monitor.observations() == SequentialMonitor.HORIZON) {
+      throw new IllegalStateException("Exhausted error budget");
+    }
+    if (frame == null) {
+      throw new IllegalArgumentException("Missing motion frame");
+    }
+    Optional<Innovation> update = filter.observe(frame);
+    if (update.isPresent()) {
+      lastEventNanos = frame.eventNanos();
+      monitor.addMotionOnly(profession, update.get().squaredDistance());
+    } else {
+      droppedFrames++;
+    }
+    return update;
+  }
+
+  public Optional<Innovation> addMotion(Frame frame) {
+    if (monitor.observations() == SequentialMonitor.HORIZON) {
+      throw new IllegalStateException("Exhausted error budget");
+    }
+    if (frame == null) {
+      throw new IllegalArgumentException("Missing motion frame");
+    }
+    Optional<Innovation> update = filter.observe(frame);
+    if (update.isPresent()) {
+      double interval = (frame.eventNanos() - lastEventNanos) * 1e-9;
+      lastEventNanos = frame.eventNanos();
+      monitor.addMotionOnly(profession, update.get().squaredDistance(), interval);
+    } else {
+      droppedFrames++;
+    }
+    return update;
+  }
+
+  public void resyncFilter(Vec origin, Vec velocity, long epochNanos) {
+    filter = new MotionFilter(dynamics, origin, velocity, epochNanos);
+    lastEventNanos = epochNanos;
+  }
+
+  public void recordExtremeMotionTail() {
+    monitor.recordExtremeMotionTail(profession);
   }
 
   public long droppedFrames() {

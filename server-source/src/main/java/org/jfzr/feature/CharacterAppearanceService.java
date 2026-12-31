@@ -17,7 +17,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
-import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
 
 /** Aggregates immutable character appearance views, quick presets, and AOI observer snapshots. */
@@ -35,9 +34,6 @@ public final class CharacterAppearanceService {
           PRIMARY KEY(character_id, preset_id))
       """;
   private static final int DYE_BATCH_SIZE = 200;
-
-  private final ConcurrentHashMap<Long, ConcurrentHashMap<Integer, AppearancePreset>> presets =
-      new ConcurrentHashMap<>();
 
   public record RgbaColor(float r, float g, float b, float a) {
     public RgbaColor {
@@ -228,17 +224,18 @@ public final class CharacterAppearanceService {
     validateCharacter(db, characterId);
     validatePresetId(presetId);
     String normalizedName = normalizePresetName(name);
-    var current = snapshot(db, characterId);
-    var preset =
-        new AppearancePreset(
-            presetId,
-            normalizedName,
-            current.avatarVisibility(),
-            current.hiddenEquipments(),
-            current.displayedParts());
+    var catalog = resolveCatalog(db);
     try (var conn = db.open();
         var txn = new WriteTxn(conn)) {
-      requireActiveCharacter(conn, characterId);
+      requireActiveCharacterName(conn, characterId);
+      var worn = readWorn(conn, characterId);
+      var instanceIds = worn.stream().map(Phase3Gear.Worn::instance).toList();
+      var palettes = readPalettes(conn, instanceIds);
+      var givenNames = P12TownConvenienceService.loadEquipGivenNames(conn, characterId);
+      var parts = buildDisplayedParts(worn, palettes, givenNames, catalog);
+      var visibility = readAvatarVisibility(conn, characterId, worn);
+      var hidden = readHiddenEquipments(conn, characterId);
+      var preset = new AppearancePreset(presetId, normalizedName, visibility, hidden, parts);
       ensurePresetTable(conn);
       upsertPreset(conn, characterId, preset);
       txn.commit();
@@ -332,26 +329,6 @@ public final class CharacterAppearanceService {
     } catch (SQLException failure) {
       throw new IllegalStateException("Clear appearance presets", failure);
     }
-  }
-
-  public List<AppearancePreset> listPresets(long characterId) {
-    var charPresets = presets.get(characterId);
-    if (charPresets == null || charPresets.isEmpty()) {
-      return List.of();
-    }
-    return charPresets.values().stream()
-        .sorted(Comparator.comparingInt(AppearancePreset::presetId))
-        .toList();
-  }
-
-  public boolean deletePreset(long characterId, int presetId) {
-    validatePresetId(presetId);
-    var charPresets = presets.get(characterId);
-    return charPresets != null && charPresets.remove(presetId) != null;
-  }
-
-  public void clearPresets(long characterId) {
-    presets.remove(characterId);
   }
 
   private static void validateCharacter(Database db, long characterId) {
@@ -714,6 +691,7 @@ public final class CharacterAppearanceService {
   private static List<Phase3Gear.Worn> readWorn(Connection connection, long characterId)
       throws SQLException {
     var wornList = new ArrayList<Phase3Gear.Worn>();
+    String expireCondition = WardrobeStatusBonuses.activeExpireCondition(connection, "v");
     String sql =
         """
         SELECT f.tab,f.slot,v.id,i.row_id,i.Id,v.grade,v.durability,v.item_serial,
@@ -727,8 +705,9 @@ public final class CharacterAppearanceService {
         LEFT JOIN p4_avatar_visibility p
           ON p.character_id=f.character_id AND p.tab=f.tab AND p.slot=f.slot
         WHERE f.character_id=?
-        ORDER BY f.tab,f.slot
-        """;
+        """
+            + expireCondition
+            + "\nORDER BY f.tab,f.slot\n";
     try (var ps = connection.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       try (var rows = ps.executeQuery()) {

@@ -19,6 +19,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.pvp.PvpMatchService.PvpRankRow;
 import org.jfzr.pvp.arena.PvpScoreBoardQueries.ScoreBoardEntry;
@@ -269,6 +270,31 @@ public final class PvpScoringLedgerRegression {
     check(carry.kills() == 1 && carry.damageDealt() == 50000L && carry.score() == 1, "RedCarry stats: " + carry);
   }
 
+  private static void verifySpectatorNotSelectedAsLoser(Database db, P12WaveStateDao dao)
+      throws Exception {
+    int room = PvpMatchService.createRoom(dao, 5301, "SpecWin", "SpecLedger", "1V1", "Arena01", 2, 1, false);
+    check(room > 0, "custom spectator ledger room created");
+    check(PvpMatchService.joinRoom(dao, room, 5302, "SpecLose", 2), "opponent joined");
+    dispatchRaw(db, makeSession(5302, "SpecLose"), PvpMatchService.OP_READY, EMPTY);
+    Map<String, Object> start = dispatchDecoded(db, makeSession(5301, "SpecWin"), PvpMatchService.OP_START_PVP);
+    check(((Number) start.get("Result")).intValue() == 0, "custom spectator ledger room started");
+
+    // Join a spectator whose character_id (100) is lower than the real opponent (5302).
+    byte[] watchBody = new PacketWriter().u32(room).u16(0).u8(1).toByteArray();
+    Packet watchReply = dispatchRaw(db, makeSession(100, "LowIdWatcher"), PvpMatchService.OP_JOIN_ROOM, watchBody);
+    check(watchReply != null, "low-id spectator join reply received");
+    check(queryInt(db, "SELECT list_type FROM pvp_room_member WHERE room_serial=? AND character_id=?",
+        room, 100) == 1, "low-id spectator joined with list_type=1");
+
+    long now = System.currentTimeMillis();
+    var subWin = PvpMatchService.recordAuthoritativeSubstageWin(dao, room, 5301, now);
+    check(subWin.accepted() && subWin.settled(), "substage win settled room with spectator");
+    check(queryInt(db, "SELECT winner_id FROM pvp_match_history WHERE room_serial=?", room) == 5301,
+        "history winner_id is 5301");
+    check(queryInt(db, "SELECT loser_id FROM pvp_match_history WHERE room_serial=?", room) == 5302,
+        "history loser_id must be real opponent 5302, not low-id spectator 100");
+  }
+
   private static String queryStr(Database db, String sql, Object... args) throws Exception {
     try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
       for (int i = 0; i < args.length; i++) {
@@ -289,6 +315,7 @@ public final class PvpScoringLedgerRegression {
       verifyEmptyBoardAndRankList(db);
       verifyRankedMatchFullLifecycle(db, dao);
       verifyTeamSubstageWinAndMvpSelection(db, dao);
+      verifySpectatorNotSelectedAsLoser(db, dao);
       System.out.println("PASS: PvpScoringLedgerRegression (ledger, ScoreBoard, MVP, Revive, RankList, anti-cheat)");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);

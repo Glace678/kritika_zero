@@ -45,9 +45,12 @@ public final class ReforgeDiceService {
 
   private record ExistingState(Map<Integer, String> optionsBySlot, int maxReforgeCount) {}
 
-  private record MaterialStack(long rowId, int stackCount) {}
+  private record MaterialStack(long rowId, int tab, int slotIndex, int stackCount) {}
 
-  private record ReforgeOutcome(Map<Integer, String> optionsBySlot, boolean goldDeducted) {}
+  private record ReforgeOutcome(
+      Map<Integer, String> optionsBySlot,
+      boolean goldDeducted,
+      List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {}
 
   public static void handleReforgeDice(
       P12WaveStateDao stateDao,
@@ -55,7 +58,7 @@ public final class ReforgeDiceService {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
-    if (stateDao == null || clientSession == null || packet == null || characterId <= 0) {
+    if (!isEntryAllowed(stateDao, characterId, clientSession, packet)) {
       overrides.put("Result", 1);
       return;
     }
@@ -78,9 +81,22 @@ public final class ReforgeDiceService {
       if (outcome.goldDeducted()) {
         overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
       }
+      if (!outcome.syncedSlots().isEmpty()) {
+        overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, outcome.syncedSlots());
+      }
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", 1);
     }
+  }
+
+  private static boolean isEntryAllowed(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet) {
+    return stateDao != null
+        && characterId > 0
+        && clientSession != null
+        && packet != null
+        && P12StockSaveBridge.isEnabled()
+        && clientSession.characterId() == characterId;
   }
 
   public static Map<Integer, String> loadDiceEventOptions(
@@ -105,6 +121,32 @@ public final class ReforgeDiceService {
       }
     }
     return Collections.unmodifiableMap(result);
+  }
+
+  public static Map<Long, Map<Integer, String>> loadCharacterDiceEventOptions(
+      Connection connection, int characterId) throws SQLException {
+    return ReforgeDiceSchema.loadCharacterDiceEventOptions(connection, characterId);
+  }
+
+  public static Map<Long, Map<Integer, String>> loadCharacterDiceEventOptions(
+      P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || stateDao.database() == null || characterId <= 0) {
+      return Map.of();
+    }
+    if (stateDao.usesBatchEngine()) {
+      stateDao.flush();
+    }
+    try (Connection connection = stateDao.database().open()) {
+      return loadCharacterDiceEventOptions(connection, characterId);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to batch load dice event options", failure);
+    }
+  }
+
+  public static Map<String, Float> resolveEventOptionBonuses(
+      org.jfzr.data.Database database, String eventOptionId) {
+    ReforgeDiceCatalog catalog = ReforgeDiceCatalog.loadConfigured(database);
+    return catalog == null ? Map.of() : catalog.optionStatusBonuses(eventOptionId);
   }
 
   private static ReforgeRequest decodeRequest(byte[] payload) {
@@ -158,14 +200,15 @@ public final class ReforgeDiceService {
           if (rule.goldCost() > 0L) {
             StockLedgerRows.adjustCharacterWallet(connection, characterId, -rule.goldCost(), 0L);
           }
-          if (rule.materialCount() > 0) {
-            deductMaterialsInTx(
-                connection, characterId, target.instanceId(), rule.materialItemId(), rule.materialCount());
-          }
+          List<P12StockSaveBridge.InventorySlotSync> syncedSlots =
+              rule.materialCount() > 0
+                  ? deductMaterialsInTx(
+                      connection, characterId, target.instanceId(), rule.materialItemId(), rule.materialCount())
+                  : List.of();
           Map<Integer, String> rolled = rollOptions(rule, request.lockedSlots(), existing.optionsBySlot());
           persistOptionsInTx(
               connection, characterId, target.instanceId(), rolled, existing.maxReforgeCount() + 1, nowMillis);
-          return new ReforgeOutcome(rolled, rule.goldCost() > 0L);
+          return new ReforgeOutcome(rolled, rule.goldCost() > 0L, syncedSlots);
         });
   }
 
@@ -277,10 +320,11 @@ public final class ReforgeDiceService {
     }
   }
 
-  private static void deductMaterialsInTx(
+  private static List<P12StockSaveBridge.InventorySlotSync> deductMaterialsInTx(
       Connection connection, int characterId, long targetInstanceId, String materialItemId, int need)
       throws SQLException {
     List<MaterialStack> stacks = loadMaterialStacks(connection, characterId, targetInstanceId, materialItemId);
+    Set<P12StockSaveBridge.InventorySlotSync> synced = new LinkedHashSet<>();
     int remaining = need;
     for (MaterialStack stack : stacks) {
       if (remaining <= 0) {
@@ -288,18 +332,21 @@ public final class ReforgeDiceService {
       }
       int take = Math.min(remaining, stack.stackCount());
       applyMaterialRowDeduction(connection, characterId, stack.rowId(), stack.stackCount(), take);
+      synced.add(new P12StockSaveBridge.InventorySlotSync(stack.tab(), stack.slotIndex(), 0));
       remaining -= take;
     }
     if (remaining > 0) {
       throw new BusinessRejectionException("Insufficient reforge material: " + materialItemId);
     }
+    return List.copyOf(synced);
   }
 
   private static List<MaterialStack> loadMaterialStacks(
       Connection connection, int characterId, long targetInstanceId, String materialItemId)
       throws SQLException {
+    String tabExpr = StockLedgerRows.hasColumn(connection, "character_inventory", "tab") ? "tab" : "0";
     String sql =
-        "SELECT id, stack_count FROM character_inventory "
+        "SELECT id, " + tabExpr + ", slot_index, stack_count FROM character_inventory "
             + "WHERE character_id = ? AND item_id = ? AND equipped = 0 AND id != ? AND stack_count > 0"
             + unexpiredClause(connection)
             + " ORDER BY slot_index ASC, id ASC";
@@ -310,7 +357,8 @@ public final class ReforgeDiceService {
       query.setLong(3, targetInstanceId);
       try (ResultSet rows = query.executeQuery()) {
         while (rows.next()) {
-          stacks.add(new MaterialStack(rows.getLong(1), rows.getInt(2)));
+          stacks.add(
+              new MaterialStack(rows.getLong(1), rows.getInt(2), rows.getInt(3), rows.getInt(4)));
         }
       }
     }
@@ -417,5 +465,13 @@ public final class ReforgeDiceService {
       entries.add(Map.entry(keyBytes, valueBytes));
     }
     return P12BinaryWireCodec.ContainerPayload.mapOf(entries);
+  }
+
+  public static boolean matchesReforgePayload(Session clientSession, Packet packet) {
+    if (clientSession == null || packet == null) {
+      return false;
+    }
+    byte[] payload = EconomyEnvelope.body(clientSession, packet, MIN_BODY_BYTES, MAX_BODY_BYTES);
+    return decodeRequest(payload) != null;
   }
 }

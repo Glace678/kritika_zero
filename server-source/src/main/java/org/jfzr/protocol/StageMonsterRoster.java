@@ -27,9 +27,15 @@ final class StageMonsterRoster {
    * phase.
    */
   final java.util.Set<Integer> phaseStarted = new java.util.HashSet<>();
+  static final int DEFAULT_MAX_SUMMON_REVIVES =
+      Math.max(1, Integer.getInteger("jfzr.maxSummonRevives", 1));
   final Map<Integer, String> summonedStages = new ConcurrentHashMap<>();
+  final Map<Integer, String> summonedDeadStages = new java.util.HashMap<>();
+  final Map<Integer, Integer> summonedReviveCounts = new java.util.HashMap<>();
   final java.util.Set<Integer> summonedDeadSerials = new java.util.HashSet<>();
   final java.util.List<String> summonedDeaths = new java.util.ArrayList<>();
+  final Map<Integer, String> intrusionNpcs = new ConcurrentHashMap<>();
+  final Map<Integer, String> transformedForms = new ConcurrentHashMap<>();
 
   StageMonsterRoster(StageCombatState room) {
     this.room = room;
@@ -418,7 +424,211 @@ final class StageMonsterRoster {
   void noteSummonedDeath(int serial) {
     String stageId = summonedStages.remove(serial);
     if (stageId != null && summonedDeadSerials.add(serial)) {
+      summonedDeadStages.put(serial, stageId);
       summonedDeaths.add(stageId);
+      room.sectors.alive.remove(serial);
+      destroyed.put(serial, Boolean.TRUE);
+    }
+  }
+
+  void recordSummonedDeath(int serial) {
+    if (serial <= 0) {
+      return;
+    }
+    if (!room.detached) {
+      room.monsterHealth.requireOwner();
+      noteSummonedDeath(serial);
+      return;
+    }
+    synchronized (room) {
+      noteSummonedDeath(serial);
+    }
+  }
+
+  List<Integer> deadSummonedSerials() {
+    if (!room.detached) {
+      room.monsterHealth.requireOwner();
+      return readDeadSummonedSerials();
+    }
+    synchronized (room) {
+      return readDeadSummonedSerials();
+    }
+  }
+
+  private List<Integer> readDeadSummonedSerials() {
+    if (summonedDeadSerials.isEmpty()) {
+      return List.of();
+    }
+    var sorted = new java.util.ArrayList<>(summonedDeadSerials);
+    java.util.Collections.sort(sorted);
+    return List.copyOf(sorted);
+  }
+
+  List<Integer> reviveDeadSummonedNpcs(String stageId, int maxRevivesPerActor) {
+    int cap = Math.max(0, maxRevivesPerActor);
+    if (cap <= 0) {
+      return List.of();
+    }
+    if (!room.detached) {
+      room.monsterHealth.requireOwner();
+      return reviveDeadSummonsOnWriter(stageId, cap);
+    }
+    synchronized (room) {
+      return reviveDeadSummonsOnWriter(stageId, cap);
+    }
+  }
+
+  private List<Integer> reviveDeadSummonsOnWriter(String stageId, int maxRevivesPerActor) {
+    if (summonedDeadSerials.isEmpty()) {
+      return List.of();
+    }
+    var candidates = new java.util.ArrayList<>(summonedDeadSerials);
+    java.util.Collections.sort(candidates);
+    var revived = new java.util.ArrayList<Integer>();
+    for (int serial : candidates) {
+      String deadStage = summonedDeadStages.get(serial);
+      if (stageId != null && !stageId.isBlank() && deadStage != null && !stageId.equals(deadStage)) {
+        continue;
+      }
+      int used = summonedReviveCounts.getOrDefault(serial, 0);
+      if (used >= maxRevivesPerActor) {
+        continue;
+      }
+      summonedDeadSerials.remove(serial);
+      destroyed.remove(serial);
+      summonedReviveCounts.put(serial, used + 1);
+      String restoreStage = (deadStage != null && !deadStage.isBlank()) ? deadStage : stageId;
+      if (restoreStage != null && !restoreStage.isBlank()) {
+        summonedStages.put(serial, restoreStage);
+      }
+      double maxHp = room.monsterHealth.maximum(serial);
+      double restoredHp = maxHp > 0.0 ? maxHp : 1000.0;
+      room.monsterHealth.setMaximum(serial, restoredHp);
+      room.monsterHealth.setRemaining(serial, restoredHp);
+      room.sectors.alive.put(serial, Boolean.TRUE);
+      revived.add(serial);
+    }
+    return List.copyOf(revived);
+  }
+
+  int registerIntrusionNpc(Session clientSession, String npcId) {
+    if (npcId == null || npcId.isBlank()) {
+      return 0;
+    }
+    if (!room.detached) {
+      room.monsterHealth.requireOwner();
+      return registerIntrusionOnWriter(clientSession, npcId);
+    }
+    synchronized (room) {
+      return registerIntrusionOnWriter(clientSession, npcId);
+    }
+  }
+
+  private int registerIntrusionOnWriter(Session clientSession, String npcId) {
+    int serial = room.waveSerials.next();
+    namesBySerial.put(serial, "intrusion#" + npcId);
+    intrusionNpcs.put(serial, npcId);
+    if (clientSession != null) {
+      clientSession.questNpc(serial, npcId);
+    }
+    double maxHp = resolveNpcMaxHp(npcId, 0.0, 0);
+    destroyed.remove(serial);
+    room.monsterHealth.setMaximum(serial, maxHp);
+    room.monsterHealth.setRemaining(serial, maxHp);
+    registerAlive(serial, npcId);
+    room.sectors.alive.put(serial, Boolean.TRUE);
+    bindOpponentIfAvailable(serial, npcId);
+    return serial;
+  }
+
+  Map<Integer, String> intrusionNpcs() {
+    if (!room.detached) {
+      room.monsterHealth.requireOwner();
+      return Map.copyOf(intrusionNpcs);
+    }
+    synchronized (room) {
+      return Map.copyOf(intrusionNpcs);
+    }
+  }
+
+  boolean applyMonsterTransform(int serial, String targetNpcId, double profileMaxHp, int profileLevel) {
+    if (serial <= 0 || targetNpcId == null || targetNpcId.isBlank()) {
+      return false;
+    }
+    if (!room.detached) {
+      room.monsterHealth.requireOwner();
+      return applyTransformOnWriter(serial, targetNpcId, profileMaxHp, profileLevel);
+    }
+    synchronized (room) {
+      return applyTransformOnWriter(serial, targetNpcId, profileMaxHp, profileLevel);
+    }
+  }
+
+  private boolean applyTransformOnWriter(
+      int serial, String targetNpcId, double profileMaxHp, int profileLevel) {
+    if (destroyed.containsKey(serial)) {
+      return false;
+    }
+    boolean aliveInRoom =
+        room.sectors.alive.containsKey(serial) || room.monsterHealth.remaining(serial) > 0.0;
+    if (!aliveInRoom) {
+      return false;
+    }
+    double oldMax = room.monsterHealth.maximum(serial);
+    double oldCur = room.monsterHealth.remaining(serial);
+    double ratio = 1.0;
+    if (oldMax > 0.0 && oldCur > 0.0) {
+      ratio = Math.clamp(oldCur / oldMax, 0.0, 1.0);
+    }
+    double targetMaxHp = resolveNpcMaxHp(targetNpcId, profileMaxHp, profileLevel);
+    if (targetMaxHp <= 0.0) {
+      targetMaxHp = oldMax > 0.0 ? oldMax : 1000.0;
+    }
+    double nextCur = Math.max(1.0, Math.round(targetMaxHp * ratio));
+    room.monsterHealth.setMaximum(serial, targetMaxHp);
+    room.monsterHealth.setRemaining(serial, nextCur);
+    transformedForms.put(serial, targetNpcId);
+    bindOpponentIfAvailable(serial, targetNpcId);
+    return true;
+  }
+
+  String transformedForm(int serial) {
+    if (!room.detached) {
+      room.monsterHealth.requireOwner();
+      return transformedForms.get(serial);
+    }
+    synchronized (room) {
+      return transformedForms.get(serial);
+    }
+  }
+
+  private double resolveNpcMaxHp(String npcId, double profileMaxHp, int profileLevel) {
+    if (room.formulas != null) {
+      var stats = room.formulas.get(npcId);
+      if (stats.isPresent() && stats.get().maxHp() > 0L) {
+        return (double) stats.get().maxHp();
+      }
+    }
+    if (Double.isFinite(profileMaxHp) && profileMaxHp > 0.0) {
+      return profileMaxHp;
+    }
+    long waveHp = WaveSpawner.hpOf(npcId);
+    if (waveHp > 0L) {
+      return (double) waveHp;
+    }
+    if (profileLevel > 0) {
+      return Math.max(1000.0, profileLevel * 100.0);
+    }
+    return 1000.0;
+  }
+
+  private void bindOpponentIfAvailable(int serial, String npcId) {
+    if (room.formulas == null) {
+      return;
+    }
+    var found = room.formulas.get(npcId);
+    if (found.isPresent()) {
+      opponents.put(serial, new Opponent(npcId, found.get()));
     }
   }
 

@@ -6,6 +6,7 @@
 
 package org.jfzr.world.stage;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -77,12 +78,29 @@ final class StageObjectTimeline {
     if (loaded || !current.getAsBoolean()) {
       return;
     }
-    loaded = true;
-    for (var entry : initial.entrySet()) {
-      arm(entry.getKey(), entry.getValue());
+    var armed = new ArrayList<Integer>(initial.size());
+    try {
+      for (var entry : initial.entrySet()) {
+        arm(entry.getKey(), entry.getValue());
+        armed.add(entry.getKey());
+      }
+    } catch (RuntimeException failure) {
+      rollbackArmed(armed);
+      throw failure;
     }
     initial.clear();
+    loaded = true;
     changed.run();
+  }
+
+  private void rollbackArmed(List<Integer> armed) {
+    for (int serial : armed) {
+      var future = pending.remove(serial);
+      if (future != null) {
+        future.cancel(false);
+      }
+      timers.remove(serial);
+    }
   }
 
   void emitted(int serial, String npc, String action) {
@@ -103,8 +121,14 @@ final class StageObjectTimeline {
   }
 
   private void schedule(StageObjectPermit token, long nanos) {
-    var future = owner.channel().eventLoop().schedule(() -> expire(token), nanos, TimeUnit.NANOSECONDS);
-    pending.put(token.serial(), future);
+    try {
+      var future = owner.channel().eventLoop().schedule(() -> expire(token), nanos, TimeUnit.NANOSECONDS);
+      pending.put(token.serial(), future);
+    } catch (RuntimeException failure) {
+      timers.remove(token.serial(), token);
+      pending.remove(token.serial());
+      throw failure;
+    }
   }
 
   boolean current(Session session, StageObjectPermit token) {
@@ -122,12 +146,17 @@ final class StageObjectTimeline {
       schedule(token, remaining);
       return;
     }
-    if (owner.stageRoom().combat().retireScriptedActor(owner, token)) {
-      timers.remove(token.serial());
+    boolean retired = false;
+    try {
+      retired = owner.stageRoom().combat().retireScriptedActor(owner, token);
+    } finally {
+      timers.remove(token.serial(), token);
       pending.remove(token.serial());
-      scripted.add(token.npc());
-      changed.run();
     }
+    if (retired) {
+      scripted.add(token.npc());
+    }
+    changed.run();
   }
 
   void cancel() {

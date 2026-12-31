@@ -180,7 +180,7 @@ public final class EquipmentActionDao {
     if (source == null || source.count() != 1) {
       throw new IllegalArgumentException("No single equipment instance at source");
     }
-    validate(connection, role, source, slot);
+    boolean bindOnEquip = validate(connection, role, source, slot);
     if (previous != null) {
       moveToBag(connection, role, previous, tab, bagSlot);
     }
@@ -188,8 +188,15 @@ public final class EquipmentActionDao {
         org.jfzr.economy.TradeModels.columnExists(connection, "character_inventory", "expire_time")
             ? " AND (coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))"
             : "";
+    String bindClause =
+        bindOnEquip
+                && org.jfzr.economy.TradeModels.columnExists(
+                    connection, "character_inventory", "is_bound")
+            ? ",is_bound=1"
+            : "";
     try (var update = connection.prepareStatement(
         "UPDATE character_inventory SET equipped=1,slot_index=-1,slot_key=0"
+            + bindClause
             + " WHERE id=? AND character_id=? AND equipped=0"
             + expireClause)) {
       update.setLong(1, source.id());
@@ -230,16 +237,22 @@ public final class EquipmentActionDao {
     }
   }
 
-  private static void validate(
+  private static boolean validate(
       Connection connection, long validateId, FeatureDb.InvRow invRow, String validateKey)
       throws Exception {
     String expireClause =
         org.jfzr.economy.TradeModels.columnExists(connection, "character_inventory", "expire_time")
             ? " AND (coalesce(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
             : "";
+    String bindColumn =
+        org.jfzr.economy.TradeModels.columnExists(connection, "ItemInfo", "BindType")
+            ? ",i.BindType"
+            : ",''";
     try (PreparedStatement findCharacterInventory =
         connection.prepareStatement(
-            "SELECT i.EquipInfo_EquipPart,i.EquipInfo_EquipCategory,i.EquipInfo_LimitLevel,i.StatusCondition_key,ch.level,ci.EquipCategories FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id JOIN game_character ch ON ch.id=v.character_id JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE v.id=? AND v.character_id=?"
+            "SELECT i.EquipInfo_EquipPart,i.EquipInfo_EquipCategory,i.EquipInfo_LimitLevel,i.StatusCondition_key,ch.level,ci.EquipCategories"
+                + bindColumn
+                + " FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id JOIN game_character ch ON ch.id=v.character_id JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE v.id=? AND v.character_id=?"
                 + expireClause)) {
       findCharacterInventory.setLong(1, invRow.id());
       findCharacterInventory.setLong(2, validateId);
@@ -249,6 +262,8 @@ public final class EquipmentActionDao {
           throw new IllegalArgumentException("Equipment part mismatch");
         }
         validateRequirements(rows, validateKey);
+        String bindType = rows.getString(7);
+        return bindType != null && "BIND_ON_EQUIP".equalsIgnoreCase(bindType.trim());
       }
     }
   }

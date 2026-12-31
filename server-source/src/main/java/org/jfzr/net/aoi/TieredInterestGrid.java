@@ -15,6 +15,8 @@ final class TieredInterestGrid {
   static final int CELL_METRES = 12;
   private static final double BAND = 2.5;
   private static final int OUTER = 90;
+  static final double EVICT_DIST = 120.0;
+  static final double EVICT_DIST_SQ = EVICT_DIST * EVICT_DIST;
   private static final int SPAN = (int) Math.ceil((OUTER + BAND) / CELL_METRES);
   private static final int[] PERIOD = {0, 0, 12, 3, 1};
 
@@ -37,6 +39,12 @@ final class TieredInterestGrid {
   private final long[] visited;
   private final long[] lastTick;
   private final boolean[] pending;
+  private final int[] subList;
+  private final int[] subPos;
+  private final int[] drainCursor;
+  private final int[] nearBuf;
+  private final int[] midBuf;
+  private final int[] farBuf;
 
   TieredInterestGrid(int capacity) {
     if (capacity < 2 || capacity > 512) {
@@ -61,6 +69,12 @@ final class TieredInterestGrid {
     visited = new long[tier.length];
     lastTick = new long[tier.length];
     pending = new boolean[size];
+    subList = emptyList(tier.length);
+    subPos = emptyList(tier.length);
+    drainCursor = new int[size];
+    nearBuf = new int[size];
+    midBuf = new int[size];
+    farBuf = new int[size];
   }
 
   private static int[] emptyList(int capacity) {
@@ -70,7 +84,7 @@ final class TieredInterestGrid {
   }
 
   static boolean usable(double x, double z) {
-    return Math.abs(x) <= 1e7 && Math.abs(z) <= 1e7;
+    return Double.isFinite(x) && Double.isFinite(z) && Math.abs(x) <= 1e7 && Math.abs(z) <= 1e7;
   }
 
   private int hash(int column, int row) {
@@ -132,6 +146,41 @@ final class TieredInterestGrid {
     index(actor);
   }
 
+  private void addSubscription(int viewer, int other, int key) {
+    int pos = subscriptions[viewer];
+    int base = viewer * size;
+    subList[base + pos] = other;
+    subPos[key] = pos;
+    subscriptions[viewer] = pos + 1;
+  }
+
+  private void unlinkSubscription(int viewer, int other, int key) {
+    if (tier[key] == UNKNOWN) {
+      return;
+    }
+    tier[key] = UNKNOWN;
+    delivered[key] = 0;
+    visited[key] = 0;
+    lastTick[key] = 0;
+    int base = viewer * size;
+    int pos = subPos[key];
+    int lastIdx = subscriptions[viewer] - 1;
+    if (pos >= 0 && pos <= lastIdx) {
+      int lastPeer = subList[base + lastIdx];
+      subList[base + pos] = lastPeer;
+      subPos[base + lastPeer] = pos;
+      subList[base + lastIdx] = -1;
+    }
+    subPos[key] = -1;
+    subscriptions[viewer] = lastIdx;
+    if (lastIdx == 0) {
+      drainCursor[viewer] = 0;
+      pending[viewer] = false;
+    } else if (drainCursor[viewer] >= lastIdx) {
+      drainCursor[viewer] = 0;
+    }
+  }
+
   void forget(int actor) {
     if (bucket[actor] < 0) {
       return;
@@ -139,14 +188,17 @@ final class TieredInterestGrid {
     unlink(actor);
     villages[actor] = null;
     sectors[actor] = null;
-    Arrays.fill(tier, actor * size, (actor + 1) * size, UNKNOWN);
-    subscriptions[actor] = 0;
+    int base = actor * size;
+    for (int i = subscriptions[actor] - 1; i >= 0; i--) {
+      int target = subList[base + i];
+      unlinkSubscription(actor, target, base + target);
+    }
+    drainCursor[actor] = 0;
     pending[actor] = false;
     for (int viewer = 0; viewer < size; viewer++) {
       int link = viewer * size + actor;
       if (tier[link] != UNKNOWN) {
-        tier[link] = UNKNOWN;
-        subscriptions[viewer]--;
+        unlinkSubscription(viewer, actor, link);
       }
     }
   }
@@ -198,16 +250,43 @@ final class TieredInterestGrid {
     return dx * dx + dz * dz;
   }
 
-  boolean introduce(int viewer, int other, long tick) {
-    if (tick < 0 || viewer == other || bucket[viewer] < 0 || bucket[other] < 0) {
+  private boolean sameScene(int first, int second) {
+    return bucket[first] >= 0 && bucket[second] >= 0
+        && villages[first] != null && villages[first].equals(villages[second])
+        && sectors[first] != null && sectors[first].equals(sectors[second]);
+  }
+
+  boolean evictIfFar(int viewer, int other) {
+    int key = viewer * size + other;
+    if (tier[key] == UNKNOWN) {
       return false;
     }
-    if (!villages[viewer].equals(villages[other]) || !sectors[viewer].equals(sectors[other])) {
+    if (!sameScene(viewer, other) || distanceSquared(viewer, other) > EVICT_DIST_SQ) {
+      unlinkSubscription(viewer, other, key);
+      return true;
+    }
+    return false;
+  }
+
+  void evictFarForActor(int actor) {
+    int base = actor * size;
+    for (int i = subscriptions[actor] - 1; i >= 0; i--) {
+      evictIfFar(actor, subList[base + i]);
+    }
+    for (int viewer = 0; viewer < size; viewer++) {
+      if (tier[viewer * size + actor] != UNKNOWN) {
+        evictIfFar(viewer, actor);
+      }
+    }
+  }
+
+  boolean introduce(int viewer, int other, long tick) {
+    if (tick < 0 || viewer == other || !sameScene(viewer, other)) {
       return false;
     }
     int key = viewer * size + other;
     if (tier[key] == UNKNOWN) {
-      subscriptions[viewer]++;
+      addSubscription(viewer, other, key);
     }
     tier[key] = band(distanceSquared(viewer, other), UNKNOWN);
     delivered[key] = revision[other];
@@ -267,6 +346,82 @@ final class TieredInterestGrid {
       for (int j = cellZ[viewer] - SPAN; j <= cellZ[viewer] + SPAN; j++) {
         count = append(viewer, i, j, tick, result, count);
       }
+    }
+    return count;
+  }
+
+  private byte evaluateBand(int viewer, int other, int key) {
+    byte before = tier[key];
+    if (visited[key] != scan[viewer] - 1) {
+      before = ASLEEP;
+    }
+    visited[key] = scan[viewer];
+    byte now = band(distanceSquared(viewer, other), before);
+    tier[key] = now;
+    return now;
+  }
+
+  private int packTier(int viewer, long tick, int[] buf, int bufCount, int[] result, int count, int budget) {
+    int base = viewer * size;
+    for (int i = 0; i < bufCount && count < budget; i++) {
+      int peer = buf[i];
+      int key = base + peer;
+      delivered[key] = revision[peer];
+      lastTick[key] = tick;
+      result[count++] = peer;
+    }
+    return count;
+  }
+
+  int drain(int viewer, long tick, int[] result, int maxEntries) {
+    if (maxEntries < 1 || result.length < Math.min(size, maxEntries) || tick < 0) {
+      throw new IllegalArgumentException("invalid output or clock");
+    }
+    pending[viewer] = false;
+    if (!watching(viewer) || bucket[viewer] < 0) {
+      return 0;
+    }
+    int base = viewer * size;
+    for (int i = subscriptions[viewer] - 1; i >= 0; i--) {
+      evictIfFar(viewer, subList[base + i]);
+    }
+    int subCount = subscriptions[viewer];
+    if (subCount == 0) {
+      return 0;
+    }
+    scan[viewer]++;
+    int start = drainCursor[viewer] % subCount;
+    int nearCount = 0;
+    int midCount = 0;
+    int farCount = 0;
+    for (int step = 0; step < subCount; step++) {
+      int peer = subList[base + (start + step) % subCount];
+      int key = base + peer;
+      byte now = evaluateBand(viewer, peer, key);
+      if (now == ASLEEP || delivered[key] == revision[peer]) {
+        continue;
+      }
+      if (tick - lastTick[key] < PERIOD[now]) {
+        pending[viewer] = true;
+        continue;
+      }
+      if (now == NEAR) {
+        nearBuf[nearCount++] = peer;
+      } else if (now == MID) {
+        midBuf[midCount++] = peer;
+      } else {
+        farBuf[farCount++] = peer;
+      }
+    }
+    int budget = Math.min(maxEntries, result.length);
+    int count = packTier(viewer, tick, nearBuf, nearCount, result, 0, budget);
+    count = packTier(viewer, tick, midBuf, midCount, result, count, budget);
+    count = packTier(viewer, tick, farBuf, farCount, result, count, budget);
+    if (nearCount + midCount + farCount > count) {
+      pending[viewer] = true;
+    }
+    if (count > 0) {
+      drainCursor[viewer] = (start + count) % subCount;
     }
     return count;
   }

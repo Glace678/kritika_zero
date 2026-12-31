@@ -140,6 +140,8 @@ public final class P12MinigameEventService {
   private record KeypushStartOutcome(
       int playCount, boolean goldChanged, P12KeypushChallenge.ChallengeSpec challenge) {}
 
+  private record GenericPlayOutcome(int playCount, boolean goldChanged) {}
+
   private record ValueSyncOutcome(int value, List<InventorySlotSync> syncedSlots) {}
 
   private record ClaimSync(boolean goldUpdated, List<FeatureDb.InventoryChange> items) {}
@@ -308,9 +310,14 @@ public final class P12MinigameEventService {
     requireEventActive(stateDao, EVENT_KEY_GENERIC_MINIGAME, nowMillis);
     ensureSchemaCommitted(stateDao);
     String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
-    stateDao.runAtomic(
-        true, connection -> runGenericPlayTx(connection, characterId, mode, businessDay, nowMillis));
+    GenericPlayOutcome outcome =
+        stateDao.runAtomic(
+            true,
+            connection -> runGenericPlayTx(connection, characterId, mode, businessDay, nowMillis));
     overrides.put("Result", 0);
+    if (outcome.goldChanged()) {
+      P12EventRewardBridge.markGoldSync(overrides);
+    }
   }
 
   public static void handleMiniGameReward(
@@ -491,7 +498,7 @@ public final class P12MinigameEventService {
     return new ValueSyncOutcome(bestFloor, syncedSlots);
   }
 
-  private static int runGenericPlayTx(
+  private static GenericPlayOutcome runGenericPlayTx(
       Connection connection, int characterId, int mode, String businessDay, long nowMillis)
       throws SQLException {
     MinigameState prev = selectState(connection, characterId, GAME_GENERIC);
@@ -504,14 +511,15 @@ public final class P12MinigameEventService {
         >= GENERIC_DAILY_LIMIT) {
       throw new BusinessRejectionException("daily minigame limit reached");
     }
-    consumeEntryCost(connection, characterId, TICKET_GENERIC, 1, GENERIC_GOLD_COST, nowMillis);
+    boolean goldChanged =
+        consumeEntryCost(connection, characterId, TICKET_GENERIC, 1, GENERIC_GOLD_COST, nowMillis);
     int nextPlayCount = prev == null ? 1 : Math.addExact(prev.playCount(), 1);
     int prevBest = prev == null ? 0 : prev.bestScore();
     int prevJackpots = prev == null ? 0 : prev.jackpotCount();
     MinigameState next = new MinigameState(
         nextPlayCount, mode, prevBest, true, prevJackpots, effectiveDay, nowMillis);
     upsertState(connection, characterId, GAME_GENERIC, next);
-    return nextPlayCount;
+    return new GenericPlayOutcome(nextPlayCount, goldChanged);
   }
 
   private static ClaimSync runGenericRewardTx(

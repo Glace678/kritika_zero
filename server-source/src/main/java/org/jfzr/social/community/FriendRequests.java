@@ -15,13 +15,14 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -37,8 +38,11 @@ import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 
 public final class FriendRequests {
+  private static final int ACCOUNT_PROGRESS_SCOPE_ID = 0;
   private static final String STACK_PREFIX = "best_friend_stack:";
+  private static final String STACK_ACCT_PREFIX = "best_friend_stack_acct:";
   private static final String STACK_CLAIMED_PREFIX = "best_friend_stack_claimed:";
+  private static final String STACK_CLAIMED_ACCT_PREFIX = "best_friend_stack_claimed_acct:";
   private static final String DEFAULT_STACK_EVENT_ID = "default";
   private static final int MAX_FRIENDSHIP_POINTS = 30_000;
 
@@ -111,13 +115,13 @@ public final class FriendRequests {
       }
     }
     body.done();
+    if (opcode == OP_CANCEL_BEST_FRIEND) {
+      cancelBestFriend(target);
+      return;
+    }
     long accountId = accountFields(target);
     require(claimed == 0 || claimed == accountId, "account identity mismatch");
     if (opcode == OP_SEARCH_ACCOUNT) {
-      return;
-    }
-    if (opcode == OP_CANCEL_BEST_FRIEND) {
-      ledger.removeBestFriend(target, accountId);
       return;
     }
     if (opcode == OP_RESP_ADD_BEST_FRIEND) {
@@ -130,7 +134,19 @@ public final class FriendRequests {
     } else if (opcode == OP_ADD_BEST_FRIEND) {
       ledger.requireInvitationsAllowed(accountId, 0);
     }
-    ledger.save(target, BEST);
+    ledger.insertOnce(target, BEST);
+  }
+
+  private void cancelBestFriend(String target) throws SQLException {
+    OptionalLong targetAccountId = CommunityIdentity.findAccountAnyStatus(connection, target);
+    if (targetAccountId.isPresent()) {
+      require(targetAccountId.getAsLong() != actor.accountId(), "self relationship");
+    }
+    fields.put("TargetAccountId", target);
+    fields.put("TargetOidAccount", targetAccountId.orElse(0L));
+    fields.put("RequesterAccountId", actor.login());
+    fields.put("RequesterOidAccount", actor.accountId());
+    ledger.removeBestFriendAnyStatus(target, targetAccountId);
   }
 
   private long accountFields(String target) throws SQLException {
@@ -175,14 +191,18 @@ public final class FriendRequests {
       return;
     }
     body.done();
-    fields.put("BestFriendStackCount", ledger.readProgress(actor.characterId(), STACK_PREFIX + eventId));
+    fields.put(
+        "BestFriendStackCount",
+        ledger.readAccountStackProgress(
+            ACCOUNT_PROGRESS_SCOPE_ID, accountStackKey(eventId), STACK_PREFIX + eventId));
     fields.put("RewardStackList", encodeClaimedStackTiers(eventId));
   }
 
   private void claimBestFriendStack(String eventId, int targetTier) throws SQLException {
     RewardSpec reward = resolveStackReward(eventId, targetTier);
     require(reward != null, "missing_stack_reward_config");
-    int stackCount = ledger.readProgress(actor.characterId(), STACK_PREFIX + eventId);
+    int stackCount = ledger.readAccountStackProgress(
+        ACCOUNT_PROGRESS_SCOPE_ID, accountStackKey(eventId), STACK_PREFIX + eventId);
     require(stackCount >= targetTier, "stack_count_insufficient");
     claimTierOnce(eventId, targetTier);
     settleReward(reward);
@@ -190,36 +210,19 @@ public final class FriendRequests {
   }
 
   private void claimTierOnce(String eventId, int targetTier) throws SQLException {
-    String sql = """
-        INSERT OR IGNORE INTO p12_event_progress(character_id,event_key,progress_value,updated_at)
-        VALUES(?,?,1,?)
-        """;
-    try (PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setInt(1, actor.characterId());
-      statement.setString(2, STACK_CLAIMED_PREFIX + eventId + ":" + targetTier);
-      statement.setLong(3, System.currentTimeMillis());
-      require(statement.executeUpdate() == 1, "stack_reward_already_claimed");
-    }
+    String legacyKey = STACK_CLAIMED_PREFIX + eventId + ":" + targetTier;
+    require(!ledger.hasAccountProgress(legacyKey), "stack_reward_already_claimed");
+    String accountKey = accountClaimedPrefix(eventId) + targetTier;
+    require(
+        ledger.claimProgressOnce(ACCOUNT_PROGRESS_SCOPE_ID, accountKey),
+        "stack_reward_already_claimed");
+    int anchor = ledger.accountStackAnchor();
+    require(ledger.claimProgressOnce(anchor, legacyKey), "stack_reward_already_claimed");
   }
 
   private ContainerPayload encodeClaimedStackTiers(String eventId) throws SQLException {
-    String prefix = STACK_CLAIMED_PREFIX + eventId + ":";
-    String sql = """
-        SELECT event_key FROM p12_event_progress
-        WHERE character_id=? AND progress_value>0 AND substr(event_key,1,?)=?
-        """;
-    List<Integer> tiers = new ArrayList<>();
-    try (PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setInt(1, actor.characterId());
-      statement.setInt(2, prefix.length());
-      statement.setString(3, prefix);
-      try (ResultSet rows = statement.executeQuery()) {
-        while (rows.next()) {
-          parsePositiveTier(rows.getString(1).substring(prefix.length()), tiers);
-        }
-      }
-    }
-    Collections.sort(tiers);
+    Set<Integer> tiers = ledger.listAccountClaimedStackTiers(
+        ACCOUNT_PROGRESS_SCOPE_ID, accountClaimedPrefix(eventId), STACK_CLAIMED_PREFIX + eventId + ":");
     List<byte[]> items = new ArrayList<>(tiers.size());
     for (int tier : tiers) {
       items.add(new PacketWriter().u32(tier).toByteArray());
@@ -227,22 +230,26 @@ public final class FriendRequests {
     return ContainerPayload.arrayOf(items, 0);
   }
 
-  private static void parsePositiveTier(String suffix, List<Integer> tiers) {
-    try {
-      int tier = Integer.parseInt(suffix);
-      if (tier > 0) {
-        tiers.add(tier);
-      }
-    } catch (NumberFormatException ignored) {
-      // Ignore malformed legacy keys outside numeric tier namespace.
+  private void advanceBestFriendStack() throws SQLException {
+    int anchor = ledger.accountStackAnchor();
+    Set<String> eventIds = resolveActiveStackEventIds();
+    for (String eventId : eventIds) {
+      String accountKey = accountStackKey(eventId);
+      String legacyKey = STACK_PREFIX + eventId;
+      int current = ledger.readAccountStackProgress(ACCOUNT_PROGRESS_SCOPE_ID, accountKey, legacyKey);
+      require(current < Integer.MAX_VALUE, "gift count overflow");
+      int next = current + 1;
+      ledger.writeProgress(ACCOUNT_PROGRESS_SCOPE_ID, accountKey, next);
+      ledger.writeProgress(anchor, legacyKey, next);
     }
   }
 
-  private void advanceBestFriendStack() throws SQLException {
-    Set<String> eventIds = resolveActiveStackEventIds();
-    for (String eventId : eventIds) {
-      ledger.increment(actor.characterId(), STACK_PREFIX + eventId);
-    }
+  private String accountStackKey(String eventId) {
+    return STACK_ACCT_PREFIX + actor.accountId() + ":" + eventId;
+  }
+
+  private String accountClaimedPrefix(String eventId) {
+    return STACK_CLAIMED_ACCT_PREFIX + actor.accountId() + ":" + eventId + ":";
   }
 
   private Set<String> resolveActiveStackEventIds() throws SQLException {
@@ -437,6 +444,10 @@ public final class FriendRequests {
       require(actor.name().equals(body.id()), "not the requesting character");
     }
     body.done();
+    if (opcode == OP_DELETE_FRIEND || opcode == OP_CANCEL_ADD_FRIEND || opcode == OP_DELETE_BLOCKING) {
+      cleanupPlayerRelation(opcode, name);
+      return;
+    }
     CommunityIdentity target = CommunityIdentity.player(connection, name);
     require(target.accountId() != actor.accountId(), "self relationship");
     fields.put("TargetPlayerId", target.name());
@@ -449,6 +460,28 @@ public final class FriendRequests {
     applyPlayer(opcode, response, target);
   }
 
+  private void cleanupPlayerRelation(int opcode, String name) throws SQLException {
+    require(!actor.name().equals(name), "self relationship");
+    fields.put("TargetPlayerId", name);
+    fields.put("RequesterPlayerId", actor.name());
+    fields.put("CharacterName", name);
+    switch (opcode) {
+      case OP_DELETE_FRIEND -> {
+        OptionalInt activePeer = ledger.findActivePeerCharacterId(name);
+        ledger.removeFriendByName(name);
+        if (activePeer.isPresent()) {
+          int peerCharId = activePeer.getAsInt();
+          String actorName = actor.name();
+          postCommitPushes.add(() -> FriendPushBridge.pushChangeFriendInfo(
+              peerCharId, actorName, "Delete", "", false, 0L));
+        }
+      }
+      case OP_CANCEL_ADD_FRIEND -> ledger.cancelPendingFriendByName(name);
+      case OP_DELETE_BLOCKING -> ledger.remove(name, BLOCKED);
+      default -> throw new BusinessRejectionException("unrecognised friend operation");
+    }
+  }
+
   private void applyPlayer(int opcode, int response, CommunityIdentity target) throws SQLException {
     String name = target.name();
     String actorName = actor.name();
@@ -456,7 +489,7 @@ public final class FriendRequests {
     switch (opcode) {
       case OP_ADD_FRIEND -> {
         ledger.requireInvitationsAllowed(target.accountId(), targetCharId);
-        long oidApply = ledger.save(name, FRIEND);
+        long oidApply = ledger.insertOnce(name, FRIEND);
         fields.put("OidFriend_Apply", oidApply);
         postCommitPushes.add(
             () -> FriendPushBridge.pushChangeFriendApplyInfo(targetCharId, oidApply, 1, actorName));
@@ -469,7 +502,7 @@ public final class FriendRequests {
         } else {
           ledger.requireIncomingInvite(FRIEND, target.accountId(), targetCharId);
           ledger.requireNotMutuallyBlocked(target.accountId());
-          ledger.save(name, FRIEND);
+          ledger.insertOnce(name, FRIEND);
           populateAcceptedFriendInfo(target);
           postCommitPushes.add(() -> FriendPushBridge.pushChangeFriendInfo(
               targetCharId, actorName, "Add", "", true, 0L));
@@ -480,13 +513,6 @@ public final class FriendRequests {
         ledger.clearFriendlyRelationsOnBlock(target);
         ledger.breakMentorBindings(target.accountId());
       }
-      case OP_DELETE_FRIEND -> {
-        ledger.removeFriend(target);
-        postCommitPushes.add(() -> FriendPushBridge.pushChangeFriendInfo(
-            targetCharId, actorName, "Delete", "", false, 0L));
-      }
-      case OP_CANCEL_ADD_FRIEND -> ledger.cancelPendingFriend(target);
-      case OP_DELETE_BLOCKING -> ledger.remove(name, BLOCKED);
       case OP_CHANGE_MEMO -> ledger.memo(name, FRIEND, (String) fields.get("Memo"));
       case OP_CHANGE_BLOCKING ->
           fields.put("OidFriend_Block", ledger.memo(name, BLOCKED, (String) fields.get("Memo")));
@@ -515,7 +541,10 @@ public final class FriendRequests {
     fields.put("IsParty", live.map(OnlineCharacterPresence::inParty).orElse(false));
     fields.put("RankValue1", 0L);
     fields.put("RankValue2", 0L);
-    fields.put("LastUpdateDate", meta.map(FriendQueries.RelationMeta::updatedAt).orElse(0L));
+    fields.put(
+        "LastUpdateDate",
+        FriendPushBridge.toAppleMicrosFromMillis(
+            meta.map(FriendQueries.RelationMeta::updatedAt).orElse(0L)));
     fields.put("PvpGradeNumber", live.map(OnlineCharacterPresence::pvpGradeNumber).orElse(0));
     fields.put("OidFriend_Present_Send", 0L);
     fields.put("PresentSendDateTime", 0L);

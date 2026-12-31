@@ -9,6 +9,7 @@ package org.jfzr.world.stage;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 
 public final class StageObservation {
   public static final int CAPACITY = 600;
@@ -36,8 +37,10 @@ public final class StageObservation {
     cursor.index = (int) (frames++ % CAPACITY);
     initial[cursor.index] = entry;
     timestamps[cursor.index] = now;
+    totals[cursor.index] = 0;
     Arrays.fill(ids, cursor.index * SLOTS, cursor.index * SLOTS + SLOTS, 0);
     Arrays.fill(xyz, cursor.index * 3, cursor.index * 3 + 3, Double.NaN);
+    Arrays.fill(vitals, cursor.index * SLOTS * 3, (cursor.index + 1) * SLOTS * 3, 0.0);
     return cursor;
   }
 
@@ -78,8 +81,14 @@ public final class StageObservation {
     }
 
     public void select(int id) {
+      if (id == 0) {
+        return;
+      }
       int start = index * SLOTS;
       for (int slot = start; slot < start + SLOTS; slot++) {
+        if (ids[slot] == id) {
+          return;
+        }
         if (ids[slot] == 0 || Integer.compareUnsigned(id, ids[slot]) < 0) {
           System.arraycopy(ids, slot, ids, slot + 1, start + SLOTS - slot - 1);
           ids[slot] = id;
@@ -89,10 +98,12 @@ public final class StageObservation {
     }
 
     public int serial(int slot) {
+      Objects.checkIndex(slot, SLOTS);
       return ids[index * SLOTS + slot];
     }
 
     public void values(int slot, double max, double hp, double gauge) {
+      Objects.checkIndex(slot, SLOTS);
       int at = (index * SLOTS + slot) * 3;
       vitals[at] = max;
       vitals[at + 1] = hp;

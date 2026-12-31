@@ -58,6 +58,8 @@ public final class QuickSlotDao {
         TransactionRollback.statement(transaction, failure);
         throw failure;
       }
+    } catch (IllegalArgumentException failure) {
+      throw failure;
     } catch (Exception failure) {
       throw new IllegalStateException("Set quick slot failed", failure);
     }

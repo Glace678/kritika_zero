@@ -50,8 +50,8 @@ public final class L134PendingReidentifyLifecycleTest {
       var staged =
           service.reidentifyWithModifiers(
               OWNER, 0, 0, "Cat_AllGood",
-              new RepairAndOptionService.ReidentifyModifiers("", "", Map.of()), 101L);
-      req(staged.instance() == 101L, "staged target must be 101");
+              new RepairAndOptionService.ReidentifyModifiers("Prot_Keep", "", Map.of()), 101L);
+      req(staged.instance() == 101L && staged.pending(), "staged target must be 101 and pending");
       req(pendingCount(db, OWNER, 101L) == 1, "0xD73C stage must persist pending row");
 
       var reassigned = service.reassignNative(OWNER, 101L, 202L, 202L);
@@ -79,12 +79,9 @@ public final class L134PendingReidentifyLifecycleTest {
 
       repairSvc.reidentifyWithModifiers(
           OWNER, 0, 0, "Cat_AllGood",
-          new RepairAndOptionService.ReidentifyModifiers("", "", Map.of()), 301L);
+          new RepairAndOptionService.ReidentifyModifiers("Prot_Keep", "", Map.of()), 301L);
       exec(db, "UPDATE pending_reidentify_options SET created_at_ms=1000 WHERE instance_id=101");
-      repairSvc.reidentifyWithModifiers(
-          OWNER, 0, 1, "Cat_AllGood",
-          new RepairAndOptionService.ReidentifyModifiers("", "", Map.of()), 302L);
-      exec(db, "UPDATE pending_reidentify_options SET created_at_ms=2000 WHERE instance_id=102");
+      insertPending(db, OWNER, 102L, "{\"GoodOpt\":50.0}", 2000L);
       req(pendingCount(db, OWNER, 101L) == 1 && pendingCount(db, OWNER, 102L) == 1,
           "both weapons must have pending rows before craft");
 
@@ -97,7 +94,8 @@ public final class L134PendingReidentifyLifecycleTest {
           "craft must keep unrelated weapon 101 pending row intact");
 
       var confirmed = repairSvc.confirmPendingReidentify(OWNER, null, true);
-      req(confirmed != null && confirmed.instance() == 101L && confirmed.confirmed(),
+      req(confirmed != null && confirmed.instance() == 101L && confirmed.confirmed()
+          && confirmed.status() == RepairAndOptionService.PendingConfirmStatus.APPLIED,
           "confirming remaining weapon 101 must succeed without being blocked");
       req(pendingCount(db, OWNER, 101L) == 0, "weapon 101 pending row deleted after confirm");
       req(queryStats(db, 101L).contains("GoodOpt=50.0"),
@@ -163,36 +161,43 @@ public final class L134PendingReidentifyLifecycleTest {
       // Stage valid pending on weapon 101 (older), then inject newer historical orphan 999999.
       service.reidentifyWithModifiers(
           OWNER, 0, 0, "Cat_AllGood",
-          new RepairAndOptionService.ReidentifyModifiers("", "", Map.of()), 401L);
+          new RepairAndOptionService.ReidentifyModifiers("Prot_Keep", "", Map.of()), 401L);
       exec(db, "UPDATE pending_reidentify_options SET created_at_ms=1000 WHERE instance_id=101");
       insertPending(db, OWNER, 999999L, "{\"GoodOpt\":50.0}", 9000L);
 
       var cancelled = service.confirmPendingReidentify(OWNER, null, false);
       req(cancelled != null && cancelled.instance() == 999999L
-          && !cancelled.confirmed() && cancelled.worn() == null && cancelled.appliedOptions().isEmpty(),
-          "confirm=false must delete orphan and return cancel result");
+          && !cancelled.confirmed()
+          && cancelled.status() == RepairAndOptionService.PendingConfirmStatus.STALE_CLEARED
+          && cancelled.worn() == null && cancelled.appliedOptions().isEmpty(),
+          "confirm=false must delete orphan and return STALE_CLEARED result");
       req(pendingCount(db, OWNER, 999999L) == 0, "orphan 999999 must be deleted on cancel");
 
       var confirmed101 = service.confirmPendingReidentify(OWNER, null, true);
-      req(confirmed101 != null && confirmed101.instance() == 101L && confirmed101.confirmed(),
+      req(confirmed101 != null && confirmed101.instance() == 101L && confirmed101.confirmed()
+          && confirmed101.status() == RepairAndOptionService.PendingConfirmStatus.APPLIED,
           "weapon 101 confirm must succeed once orphan is cleared");
 
-      // Also verify confirm=true on a newer orphan deletes the orphan before rejecting, unblocking 102.
+      // Also verify confirm=true on a newer orphan deletes the orphan and returns STALE_CLEARED, unblocking 102.
       service.reidentifyWithModifiers(
           OWNER, 0, 1, "Cat_AllGood",
-          new RepairAndOptionService.ReidentifyModifiers("", "", Map.of()), 402L);
+          new RepairAndOptionService.ReidentifyModifiers("Prot_Keep", "", Map.of()), 402L);
       exec(db, "UPDATE pending_reidentify_options SET created_at_ms=1000 WHERE instance_id=102");
       insertPending(db, OWNER, 888888L, "{\"GoodOpt\":50.0}", 9500L);
 
-      expectReject(
-          () -> service.confirmPendingReidentify(OWNER, null, true),
-          "Not owned equipment");
+      var staleOnConfirm = service.confirmPendingReidentify(OWNER, null, true);
+      req(staleOnConfirm != null && staleOnConfirm.instance() == 888888L
+          && !staleOnConfirm.confirmed()
+          && staleOnConfirm.status() == RepairAndOptionService.PendingConfirmStatus.STALE_CLEARED
+          && staleOnConfirm.worn() == null && staleOnConfirm.appliedOptions().isEmpty(),
+          "confirm=true on orphan must delete orphan and return STALE_CLEARED");
       req(pendingCount(db, OWNER, 888888L) == 0,
-          "confirm=true on orphan must persist orphan deletion before rejecting");
+          "confirm=true on orphan must persist orphan deletion");
 
       var confirmed102 = service.confirmPendingReidentify(OWNER, null, true);
-      req(confirmed102 != null && confirmed102.instance() == 102L && confirmed102.confirmed(),
-          "weapon 102 confirm must succeed after orphan deletion on rejected confirm=true");
+      req(confirmed102 != null && confirmed102.instance() == 102L && confirmed102.confirmed()
+          && confirmed102.status() == RepairAndOptionService.PendingConfirmStatus.APPLIED,
+          "weapon 102 confirm must succeed after orphan deletion on STALE_CLEARED confirm=true");
     }
     System.out.println("PASS [4/4]: Pre-seeded historical orphan self-heals on confirm=false and confirm=true");
   }
@@ -295,13 +300,15 @@ public final class L134PendingReidentifyLifecycleTest {
         + "(2,'Wep_B','EQUIPMENT_TAB','MAIN_WEAPON','','60',100.0,'true',NULL,NULL,'','','','','','','','RARE',1),"
         + "(3,'Craft_Out','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','','','','','','','RARE',99),"
         + "(10,'Cat_AllGood','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99),"
-        + "(11,'Cat_Normal','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99)");
+        + "(11,'Cat_Normal','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99),"
+        + "(12,'Prot_Keep','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99)");
     exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
         + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time) VALUES"
         + "(101,1,0,0,1001,1,'Wep_A',1,'RARE',100.0,1,0,0,'p3:SDB-identify',NULL),"
         + "(102,1,1,1,1002,1,'Wep_B',2,'RARE',100.0,1,0,0,'p3:SDB-identify',NULL),"
         + "(201,1,0,0,2001,1,'Cat_AllGood',10,'RARE',0.0,5,0,1,NULL,'2099-01-01 00:00:00'),"
-        + "(202,1,1,1,2002,1,'Cat_Normal',11,'RARE',0.0,5,0,1,NULL,'2099-01-01 00:00:00')");
+        + "(202,1,1,1,2002,1,'Cat_Normal',11,'RARE',0.0,5,0,1,NULL,'2099-01-01 00:00:00'),"
+        + "(203,1,2,2,2003,1,'Prot_Keep',12,'RARE',0.0,10,0,1,NULL,'2099-01-01 00:00:00')");
     exec(db, "INSERT INTO equipment_instance_status VALUES"
         + "(101,'STATUS','AttackPower',99.0,'p3:SDB-identify'),"
         + "(102,'STATUS','AttackPower',88.0,'p3:SDB-identify')");

@@ -38,7 +38,7 @@ public final class SkillGrowthDao {
       FROM skill_level_growth_rule rule JOIN Skill s ON s.Id=rule.skill_id
       JOIN game_character ch ON ch.id=? JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id
       WHERE rule.enabled=1 AND (s.OwnerClassType=ci.Id OR
-        ('|'||s.UsableClassTypeList||'|') LIKE ('%|'||ci.Id||'|%'))
+        instr(lower('|' || COALESCE(s.UsableClassTypeList, '') || '|'), lower('|' || ci.Id || '|')) > 0)
         AND s.SkillType='PASSIVE' AND CAST(s.SkillDetailInfo_SpToLearn AS INTEGER)=0
       ORDER BY s.Id
       """;

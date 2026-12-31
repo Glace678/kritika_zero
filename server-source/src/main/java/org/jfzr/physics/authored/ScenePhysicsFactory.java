@@ -7,6 +7,8 @@ package org.jfzr.physics.authored;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Modifier;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.Objects;
 
@@ -19,7 +21,7 @@ public final class ScenePhysicsFactory {
         if (!enabled) {
             return null;
         }
-        Objects.requireNonNull(deploymentDirectory, "Explicit deployment directory required");
+        Path validatedDirectory = validateDeploymentDirectory(deploymentDirectory);
         try {
             Class<?> provider = Class.forName(PROVIDER, false, ScenePhysicsFactory.class.getClassLoader());
             if (!ScenePhysics.class.isAssignableFrom(provider)) {
@@ -29,7 +31,7 @@ public final class ScenePhysicsFactory {
             if (!Modifier.isStatic(method.getModifiers()) || method.getReturnType() != ScenePhysics.class) {
                 throw new IOException("Incompatible optional authored physics factory");
             }
-            return Objects.requireNonNull((ScenePhysics) method.invoke(null, deploymentDirectory));
+            return Objects.requireNonNull((ScenePhysics) method.invoke(null, validatedDirectory));
         } catch (UnsupportedClassVersionError ex) {
             throw new IOException("Authored physics requires Java 21 preview; launch with --enable-preview", ex);
         } catch (ClassNotFoundException ex) {
@@ -39,6 +41,38 @@ public final class ScenePhysicsFactory {
         } catch (ReflectiveOperationException ex) {
             throw new IOException("Cannot call the optional authored physics factory", ex);
         }
+    }
+
+    private static Path validateDeploymentDirectory(Path deploymentDirectory) {
+        if (deploymentDirectory == null) {
+            throw new IllegalArgumentException("Explicit deployment directory required");
+        }
+        if (!deploymentDirectory.isAbsolute()) {
+            throw new IllegalArgumentException("Deployment directory must be an absolute path: " + deploymentDirectory);
+        }
+        Path normalized = deploymentDirectory.normalize();
+        if (!deploymentDirectory.equals(normalized)) {
+            throw new IllegalArgumentException("Deployment directory must be normalized: " + deploymentDirectory);
+        }
+        if (!Files.exists(normalized, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IllegalArgumentException("Deployment directory does not exist: " + normalized);
+        }
+        if (Files.isSymbolicLink(normalized)) {
+            throw new IllegalArgumentException("Deployment directory must not be a symbolic link: " + normalized);
+        }
+        if (!Files.isDirectory(normalized, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IllegalArgumentException("Deployment directory must be a real directory: " + normalized);
+        }
+        Path realPath;
+        try {
+            realPath = normalized.toRealPath();
+        } catch (IOException ex) {
+            throw new IllegalArgumentException("Deployment directory cannot be resolved: " + normalized, ex);
+        }
+        if (!normalized.equals(realPath)) {
+            throw new IllegalArgumentException("Deployment directory must not traverse symbolic links: " + normalized);
+        }
+        return realPath;
     }
 
     private static IOException startupFailure(Throwable cause) {

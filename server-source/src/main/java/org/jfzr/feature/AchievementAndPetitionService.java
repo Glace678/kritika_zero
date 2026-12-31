@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
+import org.jfzr.util.TextSanitizer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -33,6 +34,13 @@ public final class AchievementAndPetitionService {
   public record PetitionTicket(
       long id, long owner, long createdAt, String title, String content,
       int category, String status, String resolution) {}
+
+  private static final int MAX_PETITION_TITLE_CODE_POINTS = 120;
+  private static final int MAX_PETITION_TITLE_UTF8_BYTES = 360;
+  private static final int MAX_PETITION_CONTENT_CODE_POINTS = 2000;
+  private static final int MAX_PETITION_CONTENT_UTF8_BYTES = 6000;
+  private static final int MAX_PETITION_RESOLUTION_CODE_POINTS = 500;
+  private static final int MAX_PETITION_RESOLUTION_UTF8_BYTES = 1500;
 
   private static final String TICKET_SELECT =
       "SELECT t.id,t.owner,t.created,t.title,t.content,t.category,"
@@ -289,12 +297,12 @@ public final class AchievementAndPetitionService {
     if (db == null || owner <= 0 || title == null || title.isBlank() || content == null || content.isBlank()) {
       throw new IllegalArgumentException("Invalid petition submission");
     }
-    if (title.indexOf('\0') >= 0 || content.indexOf('\0') >= 0) {
-      throw new IllegalArgumentException("Petition field contains NUL byte");
-    }
-    if (title.length() > 120 || content.length() > 2000 || category < 0 || category > 100) {
+    if (category < 0 || category > 100) {
       throw new IllegalArgumentException("Petition field out of bounds");
     }
+    TextSanitizer.validateText(title, MAX_PETITION_TITLE_CODE_POINTS, MAX_PETITION_TITLE_UTF8_BYTES);
+    TextSanitizer.validateText(
+        content, MAX_PETITION_CONTENT_CODE_POINTS, MAX_PETITION_CONTENT_UTF8_BYTES, true);
     ensureSchemaOnce(db);
     String cleanTitle = title.trim();
     String cleanContent = content.trim();
@@ -380,13 +388,12 @@ public final class AchievementAndPetitionService {
     if (db == null || ticketId <= 0 || (!isGm && requesterId <= 0)) {
       throw new IllegalArgumentException("Invalid petition close request");
     }
-    if (resolution != null && resolution.indexOf('\0') >= 0) {
-      throw new IllegalArgumentException("Resolution contains NUL byte");
+    if (resolution != null && TextSanitizer.hasDisallowedCodePoint(resolution, true)) {
+      throw new IllegalArgumentException("Resolution contains disallowed character");
     }
     String text = resolution == null ? "" : resolution.trim();
-    if (text.length() > 500) {
-      throw new IllegalArgumentException("Resolution too long");
-    }
+    TextSanitizer.validateText(
+        text, MAX_PETITION_RESOLUTION_CODE_POINTS, MAX_PETITION_RESOLUTION_UTF8_BYTES, true);
     ensureSchemaOnce(db);
     try (Connection conn = db.open();
         WriteTxn tx = new WriteTxn(conn)) {

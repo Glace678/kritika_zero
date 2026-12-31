@@ -8,8 +8,11 @@ package org.jfzr.data;
 import io.netty.util.concurrent.DefaultEventExecutor;
 import io.netty.util.concurrent.EventExecutor;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -20,7 +23,10 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -47,6 +53,11 @@ public final class DatabaseLeaseLifecycleRegression {
       verifyClosedDatabaseCollectibleOnLiveEventLoop(root);
       verifyReadOnlySnapshotPragmasAndWriteTxnGuard(root.resolve("readonly-snapshot.db"));
       verifyPrepareStatementNullRetiresLease(root.resolve("null-sql.db"));
+      verifyApplySchemaWaitsForConcurrentWriteLock(root.resolve("apply-schema-lock.db"));
+      verifyApplySchemaRollbackAndLeaseCleanupOnFailure(root.resolve("apply-schema-rollback.db"));
+      verifyApplySchemaRejectedOnReadOnlySnapshot(root.resolve("apply-schema-ro.db"));
+      verifyCorruptConstructorDoesNotLeakTerminationListener(root.resolve("corrupt-ctor.db"));
+      verifyFailedOpenDoesNotLeakTurnOrTerminationListener(root);
       System.out.println("DatabaseLeaseLifecycleRegression passed");
     } finally {
       deleteTree(root);
@@ -465,9 +476,99 @@ public final class DatabaseLeaseLifecycleRegression {
       runOnLoop(loop, () -> assertSnapshotBlocksSetAutoCommit(snapshot));
       expectCounts(
           snapshot, 0, 0, 0, "blocked setAutoCommit(false) must retire lease and leave zero counts");
+      verifySnapshotBypassVectorsBlocked(loop, snapshot);
+      runOnLoop(loop, () -> assertSnapshotPragmasAndReads(snapshot));
+      expectCounts(
+          snapshot, 0, 1, 1, "read-only SELECT must remain reusable after blocked attempts");
+      long beforeHits = snapshot.statementCacheHits();
+      runOnLoop(loop, () -> runSelectQuery(snapshot));
+      expect(
+          snapshot.statementCacheHits() > beforeHits,
+          "expected statement cache hit on read-only snapshot after blocked attempts");
+      expectCounts(snapshot, 0, 1, 1, "read-only snapshot cache should stay warm");
+      runOnLoop(loop, () -> assertSnapshotEdgeReads(snapshot));
+      expectCounts(snapshot, 0, 1, 1, "read-only snapshot SELECT should warm cache again");
     } finally {
       loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
     }
+  }
+
+  private static void verifySnapshotBypassVectorsBlocked(EventExecutor loop, Database snapshot)
+      throws Exception {
+    String[] blockedExecSql = {
+      "PRAGMA query_only = OFF",
+      "PRAGMA query_only(0)",
+      "PRAGMA trusted_schema = ON",
+      "PRAGMA main.query_only = 0",
+      "PRAGMA temp.query_only(0)",
+      "/* comment */ BEGIN",
+      "/* a */ -- b\nBEGIN",
+      "/* comment */ SAVEPOINT sp1",
+      "SELECT 1; PRAGMA query_only = OFF",
+      "/* unclosed comment"
+    };
+    for (String sql : blockedExecSql) {
+      runOnLoop(loop, () -> assertSnapshotBlocksStatementSql(snapshot, sql));
+      expectCounts(snapshot, 0, 0, 0, "blocked SQL must retire lease: " + sql);
+    }
+    runOnLoop(loop, () -> assertSnapshotBlocksPreparedSql(snapshot, "-- comment\nBEGIN"));
+    expectCounts(snapshot, 0, 0, 0, "blocked PreparedStatement comment BEGIN must retire lease");
+    runOnLoop(
+        loop, () -> assertSnapshotBlocksConnectionCall(snapshot, conn -> conn.setSavepoint("sp")));
+    expectCounts(snapshot, 0, 0, 0, "blocked setSavepoint must retire lease");
+    runOnLoop(
+        loop,
+        () ->
+            assertSnapshotBlocksConnectionCall(
+                snapshot, conn -> conn.unwrap(Connection.class)));
+    expectCounts(snapshot, 0, 0, 0, "blocked unwrap must retire lease");
+    runOnLoop(
+        loop, () -> assertSnapshotBlocksConnectionCall(snapshot, conn -> conn.setReadOnly(false)));
+    expectCounts(snapshot, 0, 0, 0, "blocked setReadOnly(false) must retire lease");
+    runOnLoop(
+        loop,
+        () -> assertSnapshotBlocksConnectionCall(snapshot, conn -> conn.prepareCall("SELECT 1")));
+    expectCounts(snapshot, 0, 0, 0, "blocked prepareCall must retire lease");
+  }
+
+  private static void assertSnapshotBlocksStatementSql(Database snapshot, String sql)
+      throws SQLException {
+    try (Connection roConn = snapshot.open();
+        Statement stmt = roConn.createStatement()) {
+      expectThrows(SQLException.class, () -> stmt.execute(sql));
+    }
+  }
+
+  private static void assertSnapshotBlocksPreparedSql(Database snapshot, String sql)
+      throws SQLException {
+    try (Connection roConn = snapshot.open()) {
+      expectThrows(SQLException.class, () -> roConn.prepareStatement(sql));
+    }
+  }
+
+  private static void assertSnapshotBlocksConnectionCall(
+      Database snapshot, ConnectionAction action) throws SQLException {
+    try (Connection roConn = snapshot.open()) {
+      expectThrows(SQLException.class, () -> action.run(roConn));
+    }
+  }
+
+  private static void assertSnapshotEdgeReads(Database snapshot) throws SQLException {
+    try (Connection roConn = snapshot.open();
+        Statement stmt = roConn.createStatement()) {
+      try (ResultSet rs = stmt.executeQuery("SELECT 'a;b'")) {
+        expect(rs.next() && "a;b".equals(rs.getString(1)), "string literal semicolon must succeed");
+      }
+      try (ResultSet rs = stmt.executeQuery("SELECT 1;")) {
+        expect(rs.next() && rs.getInt(1) == 1, "single trailing semicolon SELECT must succeed");
+      }
+    }
+    runSelectQuery(snapshot);
+  }
+
+  @FunctionalInterface
+  private interface ConnectionAction {
+    void run(Connection conn) throws Throwable;
   }
 
   private static void assertSnapshotPragmasAndReads(Database snapshot) throws SQLException {
@@ -521,6 +622,265 @@ public final class DatabaseLeaseLifecycleRegression {
       expectCounts(db, 0, 0, 0, "prepareStatement(null) must retire dirty lease without reusing it");
     } finally {
       loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+    }
+  }
+
+  private static void verifyApplySchemaWaitsForConcurrentWriteLock(Path dbFile) throws Exception {
+    try (Database db = new Database(dbFile.toString())) {
+      prepareLegacyCharacterSchema(db);
+      CountDownLatch lockAcquired = new CountDownLatch(1);
+      ExecutorService holderPool = Executors.newSingleThreadExecutor();
+      try {
+        Future<Throwable> holder = holderPool.submit(() -> holdWriteLock(db, lockAcquired, 300L));
+        expect(lockAcquired.await(5, TimeUnit.SECONDS), "并发写锁未按期获取");
+        long startedNs = System.nanoTime();
+        db.applySchema();
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs);
+        Throwable holderFailure = holder.get(5, TimeUnit.SECONDS);
+        expect(holderFailure == null, "并发写锁持有线程异常: " + holderFailure);
+        expect(elapsedMs >= 200L, "applySchema 应等待并发写锁释放而非立即返回，实际耗时(ms)=" + elapsedMs);
+        expect(hasColumn(db, "game_character", "delete_at"), "applySchema 后缺少 game_character.delete_at 列");
+        expect(hasIndex(db, "idx_character_active_name"), "applySchema 后缺少 idx_character_active_name 索引");
+        expectCounts(db, 0, 0, 0, "applySchema 成功后租约计数必须归零");
+      } finally {
+        holderPool.shutdownNow();
+      }
+    }
+  }
+
+  private static void prepareLegacyCharacterSchema(Database db) throws SQLException {
+    db.applySchema();
+    try (Connection conn = db.open();
+        WriteTxn txn = new WriteTxn(conn);
+        Statement stmt = conn.createStatement()) {
+      stmt.execute("PRAGMA foreign_keys=OFF");
+      stmt.execute("DROP INDEX IF EXISTS idx_character_active_name");
+      stmt.execute("DROP TABLE game_character");
+      stmt.execute(
+          "CREATE TABLE game_character("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+              + "account_id INTEGER NOT NULL, "
+              + "slot_index INTEGER NOT NULL, "
+              + "name TEXT NOT NULL)");
+      txn.commit();
+    }
+    expect(!hasColumn(db, "game_character", "delete_at"), "前置旧表不应包含 delete_at 列");
+    expect(!hasIndex(db, "idx_character_active_name"), "前置旧表不应包含 idx_character_active_name 索引");
+  }
+
+  private static Throwable holdWriteLock(Database db, CountDownLatch lockAcquired, long holdMs) {
+    try (Connection conn = db.open();
+        WriteTxn txn = new WriteTxn(conn);
+        Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE IF NOT EXISTS lock_probe(id INTEGER PRIMARY KEY)");
+      stmt.execute("INSERT OR REPLACE INTO lock_probe(id) VALUES (1)");
+      lockAcquired.countDown();
+      Thread.sleep(holdMs);
+      txn.commit();
+      return null;
+    } catch (Throwable failure) {
+      lockAcquired.countDown();
+      return failure;
+    }
+  }
+
+  private static void verifyApplySchemaRollbackAndLeaseCleanupOnFailure(Path dbFile)
+      throws Exception {
+    EventExecutor loop = new DefaultEventExecutor();
+    try (Database db = new Database(dbFile.toString())) {
+      runOnLoop(loop, () -> runSelectQuery(db));
+      expectCounts(db, 0, 1, 1, "注入迁移异常前应存在预热空闲读租约");
+      String brokenScript =
+          "CREATE TABLE schema_rollback_probe(id INTEGER PRIMARY KEY);\n"
+              + "THIS IS NOT VALID SQL;\n";
+      runOnLoop(
+          loop,
+          () -> {
+            IllegalStateException failure =
+                expectThrows(IllegalStateException.class, () -> db.applySchemaSql(brokenScript));
+            expect(
+                failure.getCause() instanceof SQLException,
+                "applySchemaSql 失败原因必须包装 SQLException: " + failure.getCause());
+          });
+      expectCounts(db, 0, 0, 0, "applySchemaSql 异常回滚后必须退役脏连接且计数归零");
+      expect(!hasTable(db, "schema_rollback_probe"), "迁移异常后新建表必须完整回滚");
+      try (Connection fresh = db.open()) {
+        expect(fresh.getAutoCommit(), "回滚后新租约必须保持 autoCommit=true");
+      }
+      runOnLoop(loop, () -> runSelectQuery(db));
+      expectCounts(db, 0, 1, 1, "回滚后事件循环后续读租约必须恢复正常复用");
+    }
+  }
+
+  private static void verifyCorruptConstructorDoesNotLeakTerminationListener(Path corruptFile)
+      throws Exception {
+    Files.writeString(corruptFile, "not a sqlite database file", StandardCharsets.UTF_8);
+    EventExecutor loop = new DefaultEventExecutor();
+    try {
+      int before = terminationListenerCount(loop);
+      runOnLoop(
+          loop,
+          () ->
+              expectThrows(
+                  IllegalStateException.class, () -> new Database(corruptFile.toString())));
+      int after = terminationListenerCount(loop);
+      expect(
+          after == before,
+          "corrupt Database constructor leaked termination listener: before="
+              + before
+              + " after="
+              + after);
+    } finally {
+      loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+    }
+  }
+
+  private static void verifyApplySchemaRejectedOnReadOnlySnapshot(Path dbFile) throws Exception {
+    try (Database writer = new Database(dbFile.toString())) {
+      writer.applySchema();
+    }
+    try (Database snapshot = Database.readOnlySnapshot(dbFile, SoloBalance.VANILLA)) {
+      IllegalStateException failure = expectThrows(IllegalStateException.class, snapshot::applySchema);
+      Throwable cause = failure.getCause();
+      expect(
+          cause instanceof SQLException
+              && cause.getMessage() != null
+              && cause.getMessage().contains("Read-only snapshot does not allow write transactions"),
+          "只读快照调用 applySchema 应返回写事务拒绝错误: " + cause);
+      expect(
+          cause.getSuppressed().length == 0,
+          "未开启事务即失败时不应执行额外 ROLLBACK 产生 suppressed 异常");
+      expectCounts(snapshot, 0, 0, 0, "只读快照 applySchema 失败后租约计数必须归零");
+    }
+  }
+
+  private static boolean hasTable(Database db, String tableName) throws SQLException {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?")) {
+      ps.setString(1, tableName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean hasIndex(Database db, String indexName) throws SQLException {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?")) {
+      ps.setString(1, indexName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean hasColumn(Database db, String tableName, String columnName)
+      throws SQLException {
+    String sql =
+        "SELECT 1 FROM sqlite_schema s, pragma_table_info(s.name) p "
+            + "WHERE s.type='table' AND s.name=? COLLATE NOCASE AND lower(p.name)=?";
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, tableName);
+      ps.setString(2, columnName.toLowerCase(java.util.Locale.ROOT));
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static void verifyFailedOpenDoesNotLeakTurnOrTerminationListener(Path root)
+      throws Exception {
+    EventExecutor loop = new DefaultEventExecutor();
+    try {
+      int baseline = terminationListenerCount(loop);
+      Path healthyFile = root.resolve("healthy-listener-probe.db");
+      try (Database healthy = new Database(healthyFile.toString())) {
+        runOnLoop(loop, () -> runSelectQuery(healthy));
+        expect(
+            terminationListenerCount(loop) == baseline + 1,
+            "expected healthy event-loop open() to register one termination listener");
+        expect(turnCount(healthy) == 1, "expected healthy event-loop open() to register one turn");
+      }
+      expect(
+          terminationListenerCount(loop) == baseline,
+          "closing healthy Database must restore termination listener count");
+
+      Path missingSnapshot = root.resolve("missing-snapshot.db");
+      try (Database missingDb = Database.readOnlySnapshot(missingSnapshot, SoloBalance.VANILLA)) {
+        runOnLoop(loop, () -> expectThrows(SQLException.class, missingDb::open));
+        expect(
+            terminationListenerCount(loop) == baseline,
+            "failed open() on missing read-only snapshot leaked termination listener");
+        expect(turnCount(missingDb) == 0, "failed open() on missing snapshot must leave zero turns");
+        expectCounts(missingDb, 0, 0, 0, "failed open() on missing snapshot must leave zero counts");
+      }
+
+      Path dirSnapshot = Files.createDirectory(root.resolve("dir-snapshot"));
+      try (Database dirDb = Database.readOnlySnapshot(dirSnapshot, SoloBalance.VANILLA)) {
+        runOnLoop(loop, () -> expectThrows(SQLException.class, dirDb::open));
+        expect(
+            terminationListenerCount(loop) == baseline,
+            "failed open() on directory read-only snapshot leaked termination listener");
+        expect(turnCount(dirDb) == 0, "failed open() on directory snapshot must leave zero turns");
+        expectCounts(dirDb, 0, 0, 0, "failed open() on directory snapshot must leave zero counts");
+      }
+    } finally {
+      loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+    }
+  }
+
+  private static int terminationListenerCount(EventExecutor loop) throws Exception {
+    io.netty.util.concurrent.Future<?> future = loop.terminationFuture();
+    synchronized (future) {
+      int count = 0;
+      Field singleField = findFieldOrNull(future.getClass(), "listener");
+      if (singleField != null) {
+        singleField.setAccessible(true);
+        if (singleField.get(future) != null) {
+          count++;
+        }
+      }
+      Field multiField = findField(future.getClass(), "listeners");
+      multiField.setAccessible(true);
+      Object listeners = multiField.get(future);
+      if (listeners instanceof io.netty.util.concurrent.GenericFutureListener<?>) {
+        count++;
+      } else if (listeners != null) {
+        Method sizeMethod = listeners.getClass().getDeclaredMethod("size");
+        sizeMethod.setAccessible(true);
+        count += (Integer) sizeMethod.invoke(listeners);
+      }
+      return count;
+    }
+  }
+
+  private static Field findFieldOrNull(Class<?> type, String name) {
+    for (Class<?> current = type; current != null; current = current.getSuperclass()) {
+      try {
+        return current.getDeclaredField(name);
+      } catch (NoSuchFieldException ignored) {
+        // Continue walking superclasses.
+      }
+    }
+    return null;
+  }
+
+  private static Field findField(Class<?> type, String name) throws NoSuchFieldException {
+    Field found = findFieldOrNull(type, name);
+    if (found == null) {
+      throw new NoSuchFieldException(name + " on " + type.getName());
+    }
+    return found;
+  }
+
+  private static int turnCount(Database db) throws Exception {
+    Field field = Database.class.getDeclaredField("turns");
+    field.setAccessible(true);
+    synchronized (db) {
+      return ((java.util.Map<?, ?>) field.get(db)).size();
     }
   }
 

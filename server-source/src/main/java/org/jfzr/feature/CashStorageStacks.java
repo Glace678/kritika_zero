@@ -10,7 +10,6 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -72,8 +71,11 @@ final class CashStorageStacks {
   static int mergeCashStorageStacks(
       Connection db, long characterId, int tab, long itemRow, String itemId, int capacity,
       int cap, int remaining, List<StorageGrant> grants) throws Exception {
+    if (remaining <= 0) {
+      return remaining;
+    }
     var partial = partialStacks(db, characterId, tab, itemRow, itemId, capacity, cap);
-    if (remaining == 0 || partial.isEmpty()) {
+    if (partial.isEmpty()) {
       return remaining;
     }
     String updateSql = "UPDATE character_inventory SET stack_count=?"
@@ -83,7 +85,7 @@ final class CashStorageStacks {
     try (var update = db.prepareStatement(updateSql);
         var backfill = db.prepareStatement(backfillSql)) {
       for (var stack : partial) {
-        if (remaining == 0) {
+        if (remaining <= 0) {
           break;
         }
         int added = Math.min(remaining, cap - stack.count());
@@ -253,7 +255,7 @@ final class CashStorageStacks {
         "SELECT id, " + tabExpr + ", " + expireExpr + ", " + purchasedExpr + ", " + productExpr
             + " FROM character_cash_storage WHERE character_id = ? AND status = 'STORED'";
     LocalDateTime nowTime =
-        LocalDateTime.ofInstant(Instant.ofEpochMilli(nowMillis), ZoneId.systemDefault());
+        LocalDateTime.ofInstant(Instant.ofEpochMilli(nowMillis), DailyGrants.ZONE);
     List<Long> expiredIds = new ArrayList<>();
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setInt(1, characterId);

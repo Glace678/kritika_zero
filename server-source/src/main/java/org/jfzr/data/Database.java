@@ -56,10 +56,22 @@ public final class Database implements AutoCloseable {
         currentStatement.execute("PRAGMA foreign_keys=ON");
       }
 
+      this.initialized = true;
       log.info("SQLite \u5c31\u7eea: {}", this.file);
     } catch (Exception currentFailure) {
+      closeOnInitFailure(currentFailure);
       throw new IllegalStateException(
           "\u6253\u5f00\u6570\u636e\u5e93\u5931\u8d25: " + text, currentFailure);
+    }
+  }
+
+  private void closeOnInitFailure(Exception primary) {
+    try {
+      close();
+    } catch (Throwable closeFailure) {
+      if (closeFailure != primary) {
+        primary.addSuppressed(closeFailure);
+      }
     }
   }
 
@@ -142,6 +154,7 @@ public final class Database implements AutoCloseable {
   }
 
   private boolean closed;
+  private boolean initialized;
   private final java.util.Properties connectOptions;
 
   private static java.util.Properties options() {
@@ -174,14 +187,14 @@ public final class Database implements AutoCloseable {
   public Connection open() throws SQLException {
     io.netty.util.concurrent.EventExecutor executor =
         io.netty.util.internal.ThreadExecutorMap.currentExecutor();
-    ReadTurn turn;
+    ReadTurn turn = null;
     Connection physical = null;
     synchronized (this) {
       if (closed) {
         throw new SQLException("Database is closed");
       }
 
-      turn = readerTurn(executor);
+      turn = existingReaderTurn(executor);
       if (turn != null && turn.idle != null) {
         physical = turn.idle;
         turn.idle = null;
@@ -202,9 +215,17 @@ public final class Database implements AutoCloseable {
         closePhysical(physical);
         throw new SQLException("Database is closed");
       }
+      turn = readerTurn(executor);
       checkedOut.add(physical);
     }
     return new DatabaseLease(this, turn, physical).connection;
+  }
+
+  private ReadTurn existingReaderTurn(io.netty.util.concurrent.EventExecutor executor) {
+    if (executor == null || !executor.inEventLoop() || executor.isShuttingDown()) {
+      return null;
+    }
+    return turns.get(executor);
   }
 
   private static void verifyReadOnly(Connection physical) throws SQLException {
@@ -366,7 +387,7 @@ public final class Database implements AutoCloseable {
       }
       prepared.clear();
     }
-    if (!readOnlySnapshot) {
+    if (!readOnlySnapshot && initialized) {
       checkpoint();
     }
   }
@@ -387,7 +408,7 @@ public final class Database implements AutoCloseable {
 
   /** After Netty shutdown has drained our handles, request SQLite's own atomic WAL truncation. */
   private void checkpoint() {
-    if (!Files.isRegularFile(this.file)) {
+    if (this.file == null || !Files.isRegularFile(this.file)) {
       return;
     }
 
@@ -421,19 +442,18 @@ public final class Database implements AutoCloseable {
       throw new IllegalStateException("\u8bfb\u53d6 schema.sql \u5931\u8d25", currentFailure);
     }
 
-    try (Connection connection = open()) {
-      connection.setAutoCommit(false);
-      try {
-        installSchema(connection, text);
-        connection.commit();
-      } catch (SQLException | RuntimeException failure) {
-        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+    applySchemaSql(text);
+    log.info("schema \u5df2\u5e94\u7528");
+  }
+
+  void applySchemaSql(String text) {
+    try (Connection connection = open();
+        org.jfzr.feature.WriteTxn txn = new org.jfzr.feature.WriteTxn(connection)) {
+      installSchema(connection, text);
+      txn.commit();
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("\u5e94\u7528 schema \u5931\u8d25", sqlFailure);
     }
-    log.info("schema \u5df2\u5e94\u7528");
   }
 
   private static void installSchema(Connection connection, String text) throws SQLException {
@@ -453,6 +473,7 @@ public final class Database implements AutoCloseable {
           java.util.Set.of("name", "delete_at"),
           "CREATE UNIQUE INDEX IF NOT EXISTS idx_character_active_name"
               + " ON game_character(name) WHERE delete_at IS NULL");
+      ensureCaseInsensitiveActiveCharacterNameIndex(connection);
       ensureCatalogIndex(
           connection,
           "ClassInfo",
@@ -472,6 +493,30 @@ public final class Database implements AutoCloseable {
         ensureQuestMembershipIndex(statement, questColumns,
             "AcceptCondition_PrecedingQuests", "idx_quest_prerequisite_members");
       }
+    }
+  }
+
+  private static void ensureCaseInsensitiveActiveCharacterNameIndex(Connection connection)
+      throws SQLException {
+    if (!catalogColumns(connection, "game_character").containsAll(java.util.Set.of("name", "delete_at"))) {
+      return;
+    }
+    String conflictSql =
+        "SELECT LOWER(name), COUNT(*) FROM game_character WHERE delete_at IS NULL "
+            + "GROUP BY LOWER(name) HAVING COUNT(*) > 1 LIMIT 1";
+    try (Statement statement = connection.createStatement();
+        ResultSet rows = statement.executeQuery(conflictSql)) {
+      if (rows.next()) {
+        log.warn(
+            "跳过创建 idx_character_active_name_nocase：检测到存量活跃角色大小写重名冲突"
+                + " (sample='{}', count={})，增量冲突仍由应用层 LOWER(name) 查重拦截",
+            rows.getString(1),
+            rows.getInt(2));
+        return;
+      }
+      statement.execute(
+          "CREATE UNIQUE INDEX IF NOT EXISTS idx_character_active_name_nocase"
+              + " ON game_character(LOWER(name)) WHERE delete_at IS NULL");
     }
   }
 

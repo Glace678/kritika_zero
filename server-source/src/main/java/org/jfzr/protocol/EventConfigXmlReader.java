@@ -22,6 +22,7 @@ import static org.jfzr.protocol.EventConfigurationCodec.ValueType;
 import static org.jfzr.protocol.EventConfigurationCodec.XmlDefaults;
 import static org.jfzr.protocol.EventConfigurationCodec.array;
 import static org.jfzr.protocol.EventConfigurationCodec.conditional;
+import static org.jfzr.protocol.EventConfigurationCodec.integer;
 import static org.jfzr.protocol.EventConfigurationCodec.invalid;
 import static org.jfzr.protocol.EventConfigurationCodec.map;
 import static org.jfzr.protocol.EventConfigurationCodec.object;
@@ -196,8 +197,21 @@ final class EventConfigXmlReader {
 
     return switch (currentKind) {
       case "string" -> attribute;
-      case "int" -> Long.parseLong(attribute);
-      case "float", "double" -> Double.parseDouble(attribute);
+      case "int" -> integer(Long.parseLong(attribute));
+      case "float" -> {
+        double value = Double.parseDouble(attribute);
+        if (!Float.isFinite((float) value)) {
+          throw invalid("finite float");
+        }
+        yield value;
+      }
+      case "double" -> {
+        double value = Double.parseDouble(attribute);
+        if (!Double.isFinite(value)) {
+          throw invalid("finite double");
+        }
+        yield value;
+      }
       case "bool" -> EventConfigLiterals.bool(attribute);
       default -> throw invalid("known XML scalar");
     };

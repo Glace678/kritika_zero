@@ -757,10 +757,10 @@ public final class Phase8PlayabilityRegression {
       boolean overflowRejected = false;
       try {
         Phase8GameplayRouter.disassembleImprinting(db, 101, "Imp_Seq", 0, 2);
-      } catch (IllegalStateException expected) {
+      } catch (IllegalArgumentException expected) {
         overflowRejected = true;
       }
-      req(overflowRejected, "disassemble exceeding Integer.MAX_VALUE coins must throw IllegalStateException");
+      req(overflowRejected, "disassemble exceeding Integer.MAX_VALUE coins must throw IllegalArgumentException");
       req(
           queryLong(db, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=101")
               == (long) Integer.MAX_VALUE - 1L,
@@ -778,10 +778,10 @@ public final class Phase8PlayabilityRegression {
       boolean directOverflowRejected = false;
       try {
         Phase8GameplayRouter.updateImprintingCoins(db, 101, 1);
-      } catch (IllegalStateException expected) {
+      } catch (IllegalArgumentException expected) {
         directOverflowRejected = true;
       }
-      req(directOverflowRejected, "direct coin credit past Integer.MAX_VALUE must throw IllegalStateException");
+      req(directOverflowRejected, "direct coin credit past Integer.MAX_VALUE must throw IllegalArgumentException");
       req(
           queryLong(db, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=101")
               == (long) Integer.MAX_VALUE,

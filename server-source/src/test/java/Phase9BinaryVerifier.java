@@ -340,7 +340,7 @@ final class Phase9BinaryVerifier {
         flag();
         ok(l() > 0);
       }
-      case 0xC50F -> ok(b.getFloat() == 60);
+      case 0xC50F -> ok(i() == 60);
       default -> {
         return false;
       }

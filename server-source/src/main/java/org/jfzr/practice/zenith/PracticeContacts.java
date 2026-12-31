@@ -14,6 +14,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -82,7 +84,12 @@ public final class PracticeContacts {
     }
     try {
       if (eligible(session)) {
-        ACTIVE.append(new Window(now, until, cooldown, level, before, cost, after, mapped, contacts));
+        Window window = new Window(now, until, cooldown, level, before, cost, after, mapped, contacts);
+        if (!isValidWindow(window)) {
+          ACTIVE.incomplete = true;
+          return;
+        }
+        ACTIVE.append(window);
       }
     } catch (RuntimeException | LinkageError unavailable) {
       ACTIVE.incomplete = true;
@@ -96,18 +103,76 @@ public final class PracticeContacts {
     }
     try {
       if (eligible(session)) {
-        ACTIVE.append(new Hit(now, contact, damage, remaining));
+        Hit hit = new Hit(now, contact, damage, remaining);
+        if (!isValidHit(hit)) {
+          ACTIVE.incomplete = true;
+          return;
+        }
+        ACTIVE.append(hit);
       }
     } catch (RuntimeException | LinkageError unavailable) {
       ACTIVE.incomplete = true;
     }
   }
 
+  private static List<Contact> freezeContacts(List<Contact> contacts) {
+    if (contacts == null) {
+      return null;
+    }
+    for (Contact part : contacts) {
+      if (part == null) {
+        return Collections.unmodifiableList(new ArrayList<>(contacts));
+      }
+    }
+    return List.copyOf(contacts);
+  }
+
+  private static boolean isFiniteNonNegative(double value) {
+    return Double.isFinite(value) && value >= 0.0;
+  }
+
+  private static boolean isValidWindow(Window value) {
+    if (value.now() < 0 || value.until() < value.now() || value.cooldown() < 0 || value.level() < 0) {
+      return false;
+    }
+    if (!isFiniteNonNegative(value.before())
+        || !isFiniteNonNegative(value.cost())
+        || !isFiniteNonNegative(value.after())) {
+      return false;
+    }
+    List<Contact> contacts = value.contacts();
+    if (contacts == null || contacts.isEmpty() || contacts.size() > 256) {
+      return false;
+    }
+    int ordinal = 0;
+    for (Contact part : contacts) {
+      if (part == null || !isFiniteNonNegative(part.rate()) || part.segment() != ordinal) {
+        return false;
+      }
+      ordinal++;
+    }
+    return true;
+  }
+
+  private static boolean isValidHit(Hit value) {
+    if (value.now() < 0
+        || !isFiniteNonNegative(value.amount())
+        || !isFiniteNonNegative(value.remaining())) {
+      return false;
+    }
+    Contact contact = value.contact();
+    return contact == null || isFiniteNonNegative(contact.rate());
+  }
+
   sealed interface Event permits Window, Hit {}
 
   record Window(
       long now, long until, long cooldown, int level, double before, double cost, double after,
-      boolean mapped, List<Contact> contacts) implements Event {}
+      boolean mapped, List<Contact> contacts) implements Event {
+    Window {
+      contacts = freezeContacts(contacts);
+    }
+  }
 
   record Hit(long now, Contact contact, double amount, double remaining) implements Event {}
 
@@ -153,13 +218,30 @@ public final class PracticeContacts {
       }
     }
 
+    private record Origin(int row, long openedAt) {}
+
+    private static void requireFiniteNonNegative(double value) throws IOException {
+      if (!isFiniteNonNegative(value)) {
+        throw new IOException("invalid numeric observation");
+      }
+    }
+
+    private static void requireValidWindowTiming(Window value) throws IOException {
+      if (value.now() < 0 || value.until() < value.now() || value.cooldown() < 0 || value.level() < 0) {
+        throw new IOException("invalid window timing");
+      }
+      requireFiniteNonNegative(value.before());
+      requireFiniteNonNegative(value.cost());
+      requireFiniteNonNegative(value.after());
+    }
+
     void encode(Appendable target) throws IOException {
       int count = next.get();
       if (incomplete || count > rows.length()) {
         throw new IOException("incomplete observations");
       }
       target.append("local-contacts-v1\t").append(Integer.toString(count)).append('\n');
-      var source = new IdentityHashMap<Contact, Integer>();
+      var source = new IdentityHashMap<Contact, Origin>();
       for (int row = 0; row < count; row++) {
         Event event = rows.get(row);
         if (event instanceof Window window) {
@@ -177,17 +259,27 @@ public final class PracticeContacts {
     }
 
     private static void recordWindow(
-        Appendable target, Window value, IdentityHashMap<Contact, Integer> source, int row)
+        Appendable target, Window value, IdentityHashMap<Contact, Origin> source, int row)
         throws IOException {
-      if (value.contacts().isEmpty() || value.contacts().size() > 256) {
+      requireValidWindowTiming(value);
+      List<Contact> contacts = value.contacts();
+      if (contacts == null) {
+        throw new IOException("invalid contacts");
+      }
+      if (contacts.isEmpty() || contacts.size() > 256) {
         throw new IOException("invalid segment count");
       }
       target.append("C\t" + value.now() + "\t" + value.until() + "\t" + value.cooldown()
           + "\t" + value.level() + "\t" + value.before() + "\t" + value.cost()
           + "\t" + value.after() + "\t" + value.mapped());
       int ordinal = 0;
-      for (Contact part : value.contacts()) {
-        if (part.segment() != ordinal || source.put(part, row) != null) {
+      Origin origin = new Origin(row, value.now());
+      for (Contact part : contacts) {
+        if (part == null) {
+          throw new IOException("invalid contacts");
+        }
+        requireFiniteNonNegative(part.rate());
+        if (part.segment() != ordinal || source.put(part, origin) != null) {
           throw new IOException("ambiguous contact");
         }
         target.append('\t').append(Double.toString(part.rate()));
@@ -197,17 +289,25 @@ public final class PracticeContacts {
     }
 
     private static void recordHit(
-        Appendable target, Hit value, IdentityHashMap<Contact, Integer> source) throws IOException {
+        Appendable target, Hit value, IdentityHashMap<Contact, Origin> source) throws IOException {
+      if (value.now() < 0) {
+        throw new IOException("invalid hit timestamp");
+      }
+      requireFiniteNonNegative(value.amount());
+      requireFiniteNonNegative(value.remaining());
       Contact contact = value.contact();
       if (contact == null) {
         target.append("B\t" + value.now() + "\t" + value.amount() + "\t" + value.remaining() + "\n");
         return;
       }
-      Integer origin = source.remove(contact);
+      Origin origin = source.remove(contact);
       if (origin == null) {
         throw new IOException("unowned or repeated contact");
       }
-      target.append("H\t" + value.now() + "\t" + origin + "\t" + contact.segment()
+      if (value.now() < origin.openedAt()) {
+        throw new IOException("hit precedes window");
+      }
+      target.append("H\t" + value.now() + "\t" + origin.row() + "\t" + contact.segment()
           + "\t" + contact.rate() + "\t" + value.amount() + "\t" + value.remaining() + "\n");
     }
   }

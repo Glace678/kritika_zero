@@ -9,9 +9,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.PriorityQueue;
+import java.util.TreeMap;
 import java.util.function.Function;
 import java.util.function.ToDoubleFunction;
 
@@ -63,6 +66,17 @@ public final class WaterNavigation {
         }
     }
 
+    /** Deterministic upper bounds on per-state frontier size, label expansions, and completed routes. */
+    public record SearchBudget(int maxLabelsPerState, int maxExpandedLabels, int maxCompletedRoutes) {
+        public static final SearchBudget DEFAULT = new SearchBudget(64, 100_000, 32);
+
+        public SearchBudget {
+            if (maxLabelsPerState < 1 || maxExpandedLabels < 1 || maxCompletedRoutes < 1) {
+                throw new IllegalArgumentException("Search budget limits must be positive");
+            }
+        }
+    }
+
     public static List<Route> pareto(NavigationMesh mesh, Point2 start, Point2 finish, Policy policy,
                                      ToDoubleFunction<Triangle> depthFunction) {
         return paretoWithSurfaces(mesh, start, finish, policy, triangle ->
@@ -71,19 +85,32 @@ public final class WaterNavigation {
 
     public static List<Route> paretoWithSurfaces(NavigationMesh mesh, Point2 start, Point2 finish, Policy policy,
                                                   Function<Triangle, Surface> profile) {
+        return paretoWithSurfaces(mesh, start, finish, policy, profile, SearchBudget.DEFAULT);
+    }
+
+    public static List<Route> paretoWithSurfaces(NavigationMesh mesh, Point2 start, Point2 finish, Policy policy,
+                                                  Function<Triangle, Surface> profile, SearchBudget budget) {
+        Objects.requireNonNull(budget, "Search budget");
         Map<Triangle, Surface> surfaces = new HashMap<>();
         NavigationMesh allowed = mesh.keepFaces(triangle -> {
             Surface surface = profile.apply(triangle);
             surfaces.put(triangle, surface);
             return surface.canWade(policy.maximumDepth);
         });
-        Search search = new Search(allowed, finish, policy, surfaces);
         if (!PathSafety.clearsWalls(allowed, start, start, policy.radius)
             || !PathSafety.clearsWalls(allowed, finish, finish, policy.radius)) {
             return List.of();
         }
-        for (Triangle triangle : allowed.locate(start)) {
-            search.offer(new Label(new State(triangle, start), 0, 0, null));
+        List<Triangle> startTriangles = allowed.locate(start);
+        if (startTriangles.isEmpty()) {
+            return List.of();
+        }
+        if (start.equals(finish)) {
+            return List.of(new Route(List.of(start), List.of(startTriangles.getFirst()), 0.0, 0.0));
+        }
+        Search search = new Search(allowed, finish, policy, surfaces, budget);
+        for (Triangle triangle : startTriangles) {
+            search.offer(search.createLabel(new State(triangle, start), 0.0, 0.0, null));
         }
         return search.run();
     }
@@ -96,17 +123,104 @@ public final class WaterNavigation {
         private final double time;
         private final double wet;
         private final Label parent;
+        private final long sequence;
+        private boolean dominated;
 
-        Label(State state, double time, double wet, Label parent) {
+        Label(State state, double time, double wet, Label parent, long sequence) {
             this.state = state;
             this.time = time;
             this.wet = wet;
             this.parent = parent;
+            this.sequence = sequence;
+        }
+    }
+
+    /** Ordered Pareto front with strictly increasing time and strictly decreasing wetted length. */
+    private static final class LabelFront {
+        private final TreeMap<Double, Label> byTime = new TreeMap<>();
+
+        boolean dominatesOrEquals(Label candidate) {
+            Map.Entry<Double, Label> floor = byTime.floorEntry(candidate.time);
+            return floor != null && floor.getValue().wet <= candidate.wet;
         }
 
-        boolean dominatesOrEquals(Label other) {
-            return time <= other.time && wet <= other.wet;
+        boolean insert(Label candidate, int maxSize) {
+            if (dominatesOrEquals(candidate)) {
+                return false;
+            }
+            removeDominated(candidate);
+            byTime.put(candidate.time, candidate);
+            if (byTime.size() > maxSize) {
+                evictOne();
+            }
+            return !candidate.dominated;
         }
+
+        private void removeDominated(Label candidate) {
+            Iterator<Map.Entry<Double, Label>> iterator = byTime.tailMap(candidate.time, true).entrySet().iterator();
+            while (iterator.hasNext()) {
+                Label existing = iterator.next().getValue();
+                if (candidate.wet > existing.wet) {
+                    break;
+                }
+                existing.dominated = true;
+                iterator.remove();
+            }
+        }
+
+        private void evictOne() {
+            if (byTime.size() <= 2) {
+                Map.Entry<Double, Label> removed = byTime.pollLastEntry();
+                if (removed != null) {
+                    removed.getValue().dominated = true;
+                }
+                return;
+            }
+            Label victim = selectThinningVictim();
+            byTime.remove(victim.time);
+            victim.dominated = true;
+        }
+
+        private Label selectThinningVictim() {
+            Label previous = null;
+            Label middle = null;
+            Label victim = null;
+            double smallestGap = Double.POSITIVE_INFINITY;
+            double smallestSpan = Double.POSITIVE_INFINITY;
+            for (Label next : byTime.values()) {
+                if (previous != null && middle != null) {
+                    double gap = Math.min(middle.time - previous.time, next.time - middle.time);
+                    double span = next.time - previous.time;
+                    if (gap < smallestGap || (gap == smallestGap && span < smallestSpan)) {
+                        smallestGap = gap;
+                        smallestSpan = span;
+                        victim = middle;
+                    }
+                }
+                previous = middle;
+                middle = next;
+            }
+            return victim;
+        }
+
+        int size() {
+            return byTime.size();
+        }
+
+        double minTime() {
+            return byTime.firstEntry().getValue().time;
+        }
+
+        double minWet() {
+            return byTime.lastEntry().getValue().wet;
+        }
+
+        List<Label> orderedLabels() {
+            return new ArrayList<>(byTime.values());
+        }
+    }
+
+    private record Portal(Triangle neighbor, Point2 sample) {
     }
 
     private static final class Search {
@@ -114,42 +228,54 @@ public final class WaterNavigation {
         private final Point2 goal;
         private final Policy policy;
         private final Map<Triangle, Surface> surfaces;
-        private final Map<State, List<Label>> labels = new HashMap<>();
-        private final List<Label> completed = new ArrayList<>();
+        private final SearchBudget budget;
+        private final Map<State, LabelFront> labels = new HashMap<>();
+        private final Map<Triangle, List<Portal>> portalCache = new HashMap<>();
+        private final LabelFront completed = new LabelFront();
         private final PriorityQueue<Label> pending;
+        private long nextSequence;
 
-        Search(NavigationMesh mesh, Point2 goal, Policy policy, Map<Triangle, Surface> surfaces) {
+        Search(NavigationMesh mesh, Point2 goal, Policy policy, Map<Triangle, Surface> surfaces, SearchBudget budget) {
             this.mesh = mesh;
             this.goal = goal;
             this.policy = policy;
             this.surfaces = surfaces;
-            pending = new PriorityQueue<>(Comparator.comparingDouble(this::priority));
+            this.budget = budget;
+            pending = new PriorityQueue<>(Comparator.comparingDouble(this::priority)
+                .thenComparingDouble(label -> label.time)
+                .thenComparingDouble(label -> label.wet)
+                .thenComparingLong(label -> label.sequence));
+        }
+
+        Label createLabel(State state, double time, double wet, Label parent) {
+            return new Label(state, time, wet, parent, nextSequence++);
         }
 
         List<Route> run() {
+            int expandedLabels = 0;
+            boolean expansionStopped = false;
             while (!pending.isEmpty()) {
                 Label current = pending.remove();
-                if (!labels.get(current.state).contains(current) || boundedByCompleted(current)) {
+                if (current.dominated || completed.dominatesOrEquals(current)) {
                     continue;
                 }
                 if (current.state.triangle.contains(goal) && permitted(current, goal)) {
-                    insert(completed, transition(current, current.state.triangle, goal));
+                    completed.insert(transition(current, current.state.triangle, goal), budget.maxCompletedRoutes);
                 }
+                if (expansionStopped || expandedLabels >= budget.maxExpandedLabels || completedSaturated(current)) {
+                    expansionStopped = true;
+                    continue;
+                }
+                expandedLabels++;
                 visitNeighbors(current);
             }
-            return completed.stream().sorted(Comparator.comparingDouble(label -> label.time))
-                .map(Search::trace).toList();
+            return completed.orderedLabels().stream().map(Search::trace).toList();
         }
 
-        private boolean boundedByCompleted(Label current) {
-            // Adding nonnegative rounded costs is monotone. Do not use an approximate
-            // floating heuristic to prune a route that might only differ by one ulp.
-            for (Label finish : completed) {
-                if (finish.time <= current.time && finish.wet <= current.wet) {
-                    return true;
-                }
-            }
-            return false;
+        private boolean completedSaturated(Label current) {
+            return completed.size() >= budget.maxCompletedRoutes
+                && completed.minTime() <= priority(current)
+                && completed.minWet() == 0.0;
         }
 
         private double priority(Label label) {
@@ -157,25 +283,36 @@ public final class WaterNavigation {
         }
 
         private void visitNeighbors(Label current) {
-            for (Edge edge : current.state.triangle.edges()) {
-                if (mesh.boundaries().contains(edge)) {
-                    continue;
-                }
-                for (Triangle neighbor : mesh.adjacency().get(edge)) {
-                    if (!neighbor.equals(current.state.triangle)) {
-                        visitPortal(current, edge, neighbor);
-                    }
+            List<Portal> portals = portalCache.computeIfAbsent(current.state.triangle, this::buildPortals);
+            for (Portal portal : portals) {
+                if (PathSafety.clearsWalls(mesh, current.state.position, portal.sample, policy.radius)) {
+                    offer(transition(current, portal.neighbor, portal.sample));
                 }
             }
         }
 
-        private void visitPortal(Label current, Edge edge, Triangle neighbor) {
+        private List<Portal> buildPortals(Triangle triangle) {
+            List<Portal> result = new ArrayList<>();
+            for (Edge edge : triangle.edges()) {
+                if (mesh.boundaries().contains(edge)) {
+                    continue;
+                }
+                for (Triangle neighbor : mesh.adjacency().get(edge)) {
+                    if (!neighbor.equals(triangle)) {
+                        appendPortalSamples(triangle, edge, neighbor, result);
+                    }
+                }
+            }
+            return List.copyOf(result);
+        }
+
+        private static void appendPortalSamples(Triangle triangle, Edge edge, Triangle neighbor, List<Portal> out) {
             Point2 midpoint = new Point2(edge.first().x() * 0.5 + edge.second().x() * 0.5,
                 edge.first().y() * 0.5 + edge.second().y() * 0.5);
             for (Point2 sample : List.of(edge.first(), midpoint, edge.second())) {
                 // Rounded midpoint can leave the actual segment; reject rather than trust a tiny tolerance.
-                if (Planar.onSegment(sample, edge.first(), edge.second()) && permitted(current, sample)) {
-                    offer(transition(current, neighbor, sample));
+                if (Planar.onSegment(sample, edge.first(), edge.second()) && triangle.contains(sample)) {
+                    out.add(new Portal(neighbor, sample));
                 }
             }
         }
@@ -187,6 +324,9 @@ public final class WaterNavigation {
 
         private Label transition(Label from, Triangle next, Point2 point) {
             double length = from.state.position.distance(point);
+            if (length == 0.0) {
+                return createLabel(new State(next, point), from.time, from.wet, from);
+            }
             Surface surface = surfaces.get(from.state.triangle);
             double time = from.time + length / surface.speed(policy.landSpeed);
             double wet = from.wet;
@@ -196,25 +336,14 @@ public final class WaterNavigation {
             if (!Double.isFinite(time) || !Double.isFinite(wet)) {
                 throw new IllegalArgumentException("Route cost outside finite binary64 range");
             }
-            return new Label(new State(next, point), time, wet, from);
+            return createLabel(new State(next, point), time, wet, from);
         }
 
         void offer(Label candidate) {
-            List<Label> bucket = labels.computeIfAbsent(candidate.state, unused -> new ArrayList<>());
-            if (insert(bucket, candidate)) {
+            LabelFront front = labels.computeIfAbsent(candidate.state, unused -> new LabelFront());
+            if (front.insert(candidate, budget.maxLabelsPerState)) {
                 pending.add(candidate);
             }
-        }
-
-        private static boolean insert(List<Label> bucket, Label candidate) {
-            for (Label earlier : bucket) {
-                if (earlier.dominatesOrEquals(candidate)) {
-                    return false;
-                }
-            }
-            bucket.removeIf(candidate::dominatesOrEquals);
-            bucket.add(candidate);
-            return true;
         }
 
         private static Route trace(Label goal) {

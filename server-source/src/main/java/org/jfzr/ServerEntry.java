@@ -7,6 +7,7 @@ package org.jfzr;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import org.jfzr.admin.AdminControlPlane;
 import org.jfzr.combat.FloorCatalog;
 import org.jfzr.combat.PetFloorActions;
 import org.jfzr.config.ServerConfig;
@@ -24,6 +25,7 @@ public final class ServerEntry {
   private ServerEntry() {}
 
   public static void main(String[] args) throws Exception {
+    AdminControlPlane.ensureHttpTimeoutsConfigured();
     if (Arrays.asList(args).contains("--preview-coop-correction")) {
       CoopCorrectionPreview.run(args, System.out);
       return;
@@ -69,62 +71,134 @@ public final class ServerEntry {
     Path root = Path.of(config.effectiveResourceRoot()).toAbsolutePath().normalize();
     Path catalog = root.resolve("Common/Database");
     if (!Files.isDirectory(catalog)) {
-      throw new IllegalArgumentException("Missing resource catalog: " + catalog);
+      throw new IllegalArgumentException("Missing resource catalog: <redacted>/Common/Database");
     }
 
     Path target = Path.of(config.databasePath()).toAbsolutePath().normalize();
-    Files.createDirectories(target.getParent());
+    Path targetParent = target.getParent();
+    if (targetParent == null) {
+      throw new IllegalArgumentException("Invalid database target directory");
+    }
+    verifySafeAncestorDirectories(targetParent, false);
+    Files.createDirectories(targetParent);
+    verifySafeAncestorDirectories(targetParent, true);
     requireUnused(target);
-    Path staging = Files.createTempDirectory(target.getParent(), ".sdb-build-");
+
+    Path staging = Files.createTempDirectory(targetParent, ".sdb-build-");
     Path staged = staging.resolve("catalog.db");
-    Database db = new Database(staged.toString(), config.soloBalance());
+    boolean keepStaging = "true".equals(System.getProperty("jfzr.import.keepStagingOnError"));
     try {
+      importIntoStaging(config, root, catalog, staged);
+      Path wal = staging.resolve("catalog.db-wal");
+      if (Files.exists(wal) && Files.size(wal) > 0) {
+        throw new IllegalStateException("Uncheckpointed database in staging directory");
+      }
+      requireUnused(target);
+      Files.createLink(target, staged);
+      Files.delete(staged);
+      Files.deleteIfExists(wal);
+      Files.deleteIfExists(staging.resolve("catalog.db-shm"));
+      Files.delete(staging);
+      System.out.println("Validated catalog written to " + target.getFileName());
+    } catch (Exception ex) {
+      Exception toThrow = wrapImportFailure(ex, keepStaging);
+      if (!keepStaging) {
+        cleanupStaging(staging, toThrow);
+      }
+      throw toThrow;
+    }
+  }
+
+  private static void importIntoStaging(
+      ServerConfig config, Path root, Path catalog, Path staged) throws Exception {
+    try (Database db = new Database(staged.toString(), config.soloBalance())) {
       db.applySchema();
       var imported = new SdbImporter(db).importAll(catalog);
       if (imported.isEmpty()) {
         throw new IllegalStateException("No catalog rows were imported");
       }
-
       Locale.load(root.toString());
       new LocalizeImporter(db).localizeAll();
       new RelationBuilder(db).build();
-      try (var connection = db.open();
-          var sql = connection.createStatement()) {
-        try (var check = sql.executeQuery("PRAGMA integrity_check")) {
-          if (!check.next() || !"ok".equals(check.getString(1))) {
-            throw new IllegalStateException("Catalog integrity check failed");
-          }
-        }
-      }
+      verifyIntegrity(db);
       System.out.println("Catalog tables imported: " + imported.size());
-    } catch (Exception ex) {
-      throw new IllegalStateException("Import failed; work retained in " + staging, ex);
-    } finally {
-      db.close();
     }
-    // Never promote uncheckpointed WAL changes or overwrite an existing save.
-    Path wal = staging.resolve("catalog.db-wal");
-    if (Files.exists(wal) && Files.size(wal) > 0) {
-      throw new IllegalStateException("Uncheckpointed database: " + staging);
-    }
+  }
 
-    requireUnused(target);
-    // Both names are on the same volume. Hard-link publication is atomic and cannot replace a race
-    // winner.
-    Files.createLink(target, staged);
-    Files.delete(staged);
-    Files.deleteIfExists(wal);
-    Files.deleteIfExists(staging.resolve("catalog.db-shm"));
-    Files.delete(staging);
-    System.out.println("Validated catalog written to " + target);
+  private static void verifyIntegrity(Database db) throws Exception {
+    try (var connection = db.open();
+        var sql = connection.createStatement();
+        var check = sql.executeQuery("PRAGMA integrity_check")) {
+      if (!check.next() || !"ok".equals(check.getString(1))) {
+        throw new IllegalStateException("Catalog integrity check failed");
+      }
+    }
+  }
+
+  private static Exception wrapImportFailure(Exception ex, boolean keepStaging) {
+    if (ex instanceof java.nio.file.FileAlreadyExistsException) {
+      return ex;
+    }
+    String message =
+        keepStaging ? "Import failed; staging retained for diagnostics" : "Import failed";
+    return new IllegalStateException(message, ex);
+  }
+
+  private static void verifySafeAncestorDirectories(Path directory, boolean requireAllExist)
+      throws Exception {
+    Path normalized = directory.toAbsolutePath().normalize();
+    Path cursor = normalized.getRoot();
+    if (cursor == null || !checkSafeDirectoryNode(cursor, true)) {
+      throw new IllegalArgumentException("Unsafe database target parent directory");
+    }
+    for (Path part : normalized) {
+      cursor = cursor.resolve(part);
+      if (!checkSafeDirectoryNode(cursor, requireAllExist)) {
+        if (!requireAllExist && !Files.exists(cursor, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+          return;
+        }
+        throw new IllegalArgumentException("Unsafe database target parent directory");
+      }
+    }
+  }
+
+  private static boolean checkSafeDirectoryNode(Path node, boolean requireExist) throws Exception {
+    try {
+      var attrs =
+          Files.readAttributes(
+              node,
+              java.nio.file.attribute.BasicFileAttributes.class,
+              java.nio.file.LinkOption.NOFOLLOW_LINKS);
+      return !attrs.isSymbolicLink() && attrs.isDirectory();
+    } catch (java.nio.file.NoSuchFileException missing) {
+      return !requireExist;
+    }
+  }
+
+  private static void cleanupStaging(Path staging, Throwable primary) {
+    if (staging == null || !Files.exists(staging, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+      return;
+    }
+    try (var stream = Files.walk(staging)) {
+      for (Path path : stream.sorted(java.util.Comparator.reverseOrder()).toList()) {
+        Files.deleteIfExists(path);
+      }
+    } catch (Exception cleanupFailure) {
+      primary.addSuppressed(cleanupFailure);
+    }
   }
 
   private static void requireUnused(Path target) throws Exception {
     for (String suffix : new String[] {"", "-wal", "-shm", "-journal"}) {
       Path candidate = Path.of(target.toString() + suffix);
       if (Files.exists(candidate, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-        throw new java.nio.file.FileAlreadyExistsException(candidate.toString());
+        throw new java.nio.file.FileAlreadyExistsException(maskedFileName(candidate));
       }
     }
+  }
+
+  private static String maskedFileName(Path path) {
+    Path fileName = path == null ? null : path.getFileName();
+    return fileName == null ? "<redacted>" : "<redacted>/" + fileName;
   }
 }

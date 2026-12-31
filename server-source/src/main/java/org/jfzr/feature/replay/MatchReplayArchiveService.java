@@ -1,17 +1,29 @@
-// 【模块职责】逐帧写入本工程 KD2 v1：每五秒重置为完整状态，附可随机寻位的 Zstd 块索引。
-// 【上下游】主动授权的匿名整数帧和新目标文件；观测源自己决定哪些字段有依据。
-// 【不变量】不接旧私有录像，不读网络包或身份资料；未封存时不发布半个文件。
+// 【模块职责】逐帧写入本工程 KD2 v1：每五秒重置为完整状态，附可随机寻位的 Zstd 块索引与目录隔离配额。
+// 【上下游】主动授权的匿名整数帧与受控归档根目录；观测源自己决定哪些字段有依据。
+// 【不变量】拒绝软链穿越与路径逃逸，单文件含尾块不超过 128 MiB；未封存或失败时不留半成品与临时目录。
 // 【修改指南】十一通道依次 xyz 毫单位、朝向百分度、技能 ID、HP、MP、韧性、承伤、标志、造成伤害；缺值用 UNKNOWN。
 package org.jfzr.feature.replay;
 
 import java.io.*;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Objects;
+import java.util.regex.Pattern;
 import java.util.zip.CRC32;
 
 public final class MatchReplayArchiveService implements AutoCloseable {
   public static final int UNKNOWN = Integer.MIN_VALUE;
+  public static final long MAX_ARCHIVE_BYTES = 128L * 1024 * 1024;
+  public static final long DEFAULT_DIRECTORY_QUOTA_BYTES = 512L * 1024 * 1024;
+  public static final int DEFAULT_DIRECTORY_MAX_FILES = 256;
+
+  private static final int INDEX_TRAILER_HEADER_BYTES = 4;
+  private static final int INDEX_ENTRY_BYTES = 24;
+  private static final String ARCHIVE_SUFFIX = ".kd2";
+  private static final Pattern REPLAY_ID_PATTERN = Pattern.compile("[A-Za-z0-9._-]{1,96}");
 
   public enum Source {
     CONTROLLED_FIXTURE,
@@ -21,6 +33,11 @@ public final class MatchReplayArchiveService implements AutoCloseable {
 
   private record Block(long offset, int compressed, int raw, int crc, int frames) {}
 
+  private record ArchiveEntry(Path path, long size, long lastModifiedMillis, String name) {}
+
+  private final Path archiveRoot;
+  private final long directoryQuotaBytes;
+  private final int directoryMaxFiles;
   private final Path destination, scratch, stage;
   private final RandomAccessFile file;
   private final ReplayCompression zstd;
@@ -33,22 +50,105 @@ public final class MatchReplayArchiveService implements AutoCloseable {
 
   public MatchReplayArchiveService(
       Path target, Path compressor, Source source, int rate, int actors) throws IOException {
+    this(validateStandaloneTarget(target), null, 0L, 0, compressor, source, rate, actors);
+  }
+
+  public MatchReplayArchiveService(
+      Path archiveRoot,
+      String replayId,
+      Path compressor,
+      Source source,
+      int rate,
+      int actors,
+      long maxDirectoryBytes,
+      int maxDirectoryFiles)
+      throws IOException {
+    this(
+        resolveReplayPath(archiveRoot, replayId),
+        resolveRealDirectory(archiveRoot),
+        requirePositiveBytes(maxDirectoryBytes),
+        requirePositiveFiles(maxDirectoryFiles),
+        compressor,
+        source,
+        rate,
+        actors);
+  }
+
+  public static MatchReplayArchiveService openInRoot(
+      Path archiveRoot, String replayId, Path compressor, Source source, int rate, int actors)
+      throws IOException {
+    return openInRoot(
+        archiveRoot,
+        replayId,
+        compressor,
+        source,
+        rate,
+        actors,
+        DEFAULT_DIRECTORY_QUOTA_BYTES,
+        DEFAULT_DIRECTORY_MAX_FILES);
+  }
+
+  public static MatchReplayArchiveService openInRoot(
+      Path archiveRoot,
+      String replayId,
+      Path compressor,
+      Source source,
+      int rate,
+      int actors,
+      long maxDirectoryBytes,
+      int maxDirectoryFiles)
+      throws IOException {
+    return new MatchReplayArchiveService(
+        archiveRoot,
+        replayId,
+        compressor,
+        source,
+        rate,
+        actors,
+        maxDirectoryBytes,
+        maxDirectoryFiles);
+  }
+
+  public static Path resolveReplayPath(Path archiveRoot, String replayId) throws IOException {
+    String fileName = validateReplayId(replayId);
+    Path realRoot = resolveRealDirectory(archiveRoot);
+    Path candidate = realRoot.resolve(fileName).normalize();
+    if (!realRoot.equals(candidate.getParent()) || !candidate.startsWith(realRoot)) {
+      throw new IOException("replay path escapes archive root");
+    }
+    if (targetExistsOrSymlink(candidate)) {
+      throw new IOException("new replay target required");
+    }
+    return candidate;
+  }
+
+  public static int enforceDirectoryQuota(Path archiveRoot, long maxTotalBytes, int maxFiles)
+      throws IOException {
+    requirePositiveBytes(maxTotalBytes);
+    requirePositiveFiles(maxFiles);
+    Path realRoot = resolveRealDirectory(archiveRoot);
+    return enforceDirectoryQuotaInternal(realRoot, maxTotalBytes, maxFiles);
+  }
+
+  private MatchReplayArchiveService(
+      Path resolvedDestination,
+      Path controlledRoot,
+      long maxDirectoryBytes,
+      int maxDirectoryFiles,
+      Path compressor,
+      Source source,
+      int rate,
+      int actors)
+      throws IOException {
     if (rate < 1 || rate > 120 || actors < 1 || actors > 16) {
       throw new IllegalArgumentException("bounded replay rate and tracks required");
     }
-    Objects.requireNonNull(target);
     Objects.requireNonNull(source);
-    Path normalized = target.toAbsolutePath().normalize();
-    Path parent = normalized.getParent();
-    if (parent == null || !Files.isDirectory(parent) || Files.exists(normalized)) {
-      throw new IOException("new replay target required");
-    }
-    Path realParent = parent.toRealPath();
-    destination = realParent.resolve(normalized.getFileName());
-    if (Files.exists(destination)) {
-      throw new IOException("new replay target required");
-    }
-    scratch = Files.createTempDirectory(realParent, ".p18-record-");
+    archiveRoot = controlledRoot;
+    directoryQuotaBytes = maxDirectoryBytes;
+    directoryMaxFiles = maxDirectoryFiles;
+    destination = resolvedDestination;
+    scratch = Files.createTempDirectory(destination.getParent(), ".p18-record-");
     stage = scratch.resolve("record.part");
     try {
       zstd = new ReplayCompression(compressor, scratch);
@@ -59,6 +159,10 @@ public final class MatchReplayArchiveService implements AutoCloseable {
     }
     encoder = new ReplayBlockEncoder(actors);
     span = rate * 5;
+    writeHeader(source, actors, rate);
+  }
+
+  private void writeHeader(Source source, int actors, int rate) throws IOException {
     try {
       file.write(new byte[] {'K', 'D', '2', 'P', '1', '8', 1, 10});
       file.writeByte(source.ordinal());
@@ -98,7 +202,8 @@ public final class MatchReplayArchiveService implements AutoCloseable {
       byte[] compressed = zstd.compress(raw);
       CRC32 crc = new CRC32();
       crc.update(raw);
-      if (file.length() + compressed.length > 128L * 1024 * 1024) {
+      long trailerBytes = INDEX_TRAILER_HEADER_BYTES + INDEX_ENTRY_BYTES * (index.size() + 1L);
+      if (file.length() + compressed.length + trailerBytes > MAX_ARCHIVE_BYTES) {
         throw new IOException("replay size limit reached");
       }
       index.add(
@@ -126,26 +231,65 @@ public final class MatchReplayArchiveService implements AutoCloseable {
       if (encoder.count() > 0) {
         writeBlock();
       }
-      long offset = file.getFilePointer();
-      file.writeInt(0x49445831);
-      for (var row : index) {
-        writeEntry(row);
+      writeIndexAndSync();
+      if (archiveRoot != null) {
+        long incomingBytes = Files.size(stage);
+        if (incomingBytes > directoryQuotaBytes) {
+          throw new IOException("replay archive exceeds directory quota");
+        }
+        enforceDirectoryQuotaInternal(
+            archiveRoot, directoryQuotaBytes - incomingBytes, directoryMaxFiles - 1);
       }
-      file.seek(16);
-      file.writeInt(frames);
-      file.writeInt(index.size());
-      file.writeLong(offset);
-      file.getFD().sync();
-      file.close();
+      Path published = publishStage();
       closed = true;
-      try {
-        return Files.move(stage, destination);
-      } finally {
-        cleanup();
-      }
+      cleanup();
+      return published;
     } catch (IOException | RuntimeException e) {
       failed = true;
+      abortAfterFailure(e);
       throw e;
+    }
+  }
+
+  private void writeIndexAndSync() throws IOException {
+    long offset = file.getFilePointer();
+    file.writeInt(0x49445831);
+    for (var row : index) {
+      writeEntry(row);
+    }
+    file.seek(16);
+    file.writeInt(frames);
+    file.writeInt(index.size());
+    file.writeLong(offset);
+    file.getFD().sync();
+    file.close();
+  }
+
+  private Path publishStage() throws IOException {
+    if (Files.isSymbolicLink(destination.getParent()) || targetExistsOrSymlink(destination)) {
+      throw new IOException("new replay target required");
+    }
+    try {
+      return Files.move(stage, destination, StandardCopyOption.ATOMIC_MOVE);
+    } catch (AtomicMoveNotSupportedException e) {
+      if (Files.isSymbolicLink(destination.getParent()) || targetExistsOrSymlink(destination)) {
+        throw new IOException("new replay target required", e);
+      }
+      return Files.move(stage, destination);
+    }
+  }
+
+  private void abortAfterFailure(Throwable primary) {
+    closed = true;
+    try {
+      file.close();
+    } catch (IOException | RuntimeException secondary) {
+      primary.addSuppressed(secondary);
+    }
+    try {
+      cleanup();
+    } catch (IOException | RuntimeException secondary) {
+      primary.addSuppressed(secondary);
     }
   }
 
@@ -177,6 +321,11 @@ public final class MatchReplayArchiveService implements AutoCloseable {
     Files.deleteIfExists(scratch);
   }
 
+  public static ReplayBlockDecoder.DecodedReplay readArchive(Path archive, Path compressor)
+      throws IOException {
+    return ReplayBlockDecoder.decode(archive, compressor);
+  }
+
   @Override
   public void close() throws IOException {
     if (closed) {
@@ -188,5 +337,133 @@ public final class MatchReplayArchiveService implements AutoCloseable {
     } finally {
       cleanup();
     }
+  }
+
+  private static Path validateStandaloneTarget(Path target) throws IOException {
+    Objects.requireNonNull(target);
+    Path normalized = target.toAbsolutePath().normalize();
+    Path parent = normalized.getParent();
+    Path fileName = normalized.getFileName();
+    if (parent == null || fileName == null || targetExistsOrSymlink(normalized)) {
+      throw new IOException("new replay target required");
+    }
+    if (Files.isSymbolicLink(parent)
+        || !Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IOException("new replay target required");
+    }
+    Path realParent = parent.toRealPath();
+    Path resolved = realParent.resolve(fileName).normalize();
+    if (!realParent.equals(resolved.getParent()) || targetExistsOrSymlink(resolved)) {
+      throw new IOException("new replay target required");
+    }
+    return resolved;
+  }
+
+  private static Path resolveRealDirectory(Path archiveRoot) throws IOException {
+    Objects.requireNonNull(archiveRoot, "archiveRoot");
+    Path normalizedRoot = archiveRoot.toAbsolutePath().normalize();
+    if (Files.isSymbolicLink(normalizedRoot)
+        || !Files.isDirectory(normalizedRoot, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IOException("archive root must be a real directory");
+    }
+    return normalizedRoot.toRealPath();
+  }
+
+  private static String validateReplayId(String replayId) throws IOException {
+    if (replayId == null || replayId.isEmpty()) {
+      throw new IOException("invalid replay id");
+    }
+    if (replayId.equals(".")
+        || replayId.equals("..")
+        || replayId.contains("..")
+        || replayId.equals(ARCHIVE_SUFFIX)
+        || !REPLAY_ID_PATTERN.matcher(replayId).matches()) {
+      throw new IOException("invalid replay id");
+    }
+    return replayId.endsWith(ARCHIVE_SUFFIX) ? replayId : replayId + ARCHIVE_SUFFIX;
+  }
+
+  private static boolean targetExistsOrSymlink(Path path) {
+    return Files.exists(path, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(path);
+  }
+
+  private static long requirePositiveBytes(long maxTotalBytes) {
+    if (maxTotalBytes < 1L) {
+      throw new IllegalArgumentException("bounded directory quota required");
+    }
+    return maxTotalBytes;
+  }
+
+  private static int requirePositiveFiles(int maxFiles) {
+    if (maxFiles < 1) {
+      throw new IllegalArgumentException("bounded directory file limit required");
+    }
+    return maxFiles;
+  }
+
+  private static int enforceDirectoryQuotaInternal(
+      Path realRoot, long maxTotalBytes, int maxFiles) throws IOException {
+    List<ArchiveEntry> archives = collectArchives(realRoot);
+    archives.sort(
+        Comparator.comparingLong(ArchiveEntry::lastModifiedMillis)
+            .thenComparing(ArchiveEntry::name));
+    long totalBytes = 0L;
+    for (ArchiveEntry entry : archives) {
+      totalBytes += entry.size();
+    }
+    int remainingFiles = archives.size();
+    int evicted = 0;
+    for (ArchiveEntry victim : archives) {
+      if (totalBytes <= maxTotalBytes && remainingFiles <= maxFiles) {
+        break;
+      }
+      if (evictRegularArchive(victim.path())) {
+        totalBytes -= victim.size();
+        remainingFiles--;
+        evicted++;
+      }
+    }
+    return evicted;
+  }
+
+  private static List<ArchiveEntry> collectArchives(Path realRoot) throws IOException {
+    List<ArchiveEntry> archives = new ArrayList<>();
+    try (var stream = Files.list(realRoot)) {
+      var iterator = stream.iterator();
+      while (iterator.hasNext()) {
+        ArchiveEntry entry = inspectArchiveEntry(realRoot, iterator.next());
+        if (entry != null) {
+          archives.add(entry);
+        }
+      }
+    }
+    return archives;
+  }
+
+  private static ArchiveEntry inspectArchiveEntry(Path realRoot, Path entry) throws IOException {
+    if (!realRoot.equals(entry.getParent())) {
+      return null;
+    }
+    String name = entry.getFileName().toString();
+    if (!name.endsWith(ARCHIVE_SUFFIX)) {
+      return null;
+    }
+    try {
+      BasicFileAttributes attrs =
+          Files.readAttributes(entry, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+      if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
+        return null;
+      }
+      return new ArchiveEntry(entry, attrs.size(), attrs.lastModifiedTime().toMillis(), name);
+    } catch (NoSuchFileException vanished) {
+      return null;
+    }
+  }
+
+  private static boolean evictRegularArchive(Path path) throws IOException {
+    if (Files.isSymbolicLink(path) || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+      return false;
+    }
+    return Files.deleteIfExists(path);
   }
 }

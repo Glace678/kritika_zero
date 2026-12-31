@@ -237,6 +237,10 @@ public final class P12BinaryWireCodec {
     return P12ValueFields.decodeFields(routeSchema.s2cOpcode(), routeSchema.fields(), body);
   }
 
+  public static Map<String, Object> decodeReply(int s2cOpcode, byte[] body) {
+    return decodeS2c(s2cOpcode, body);
+  }
+
   public static Map<String, Object> decodeS2c(int s2cOpcode, byte[] body) {
     S2cSchema schema = s2cSchema(s2cOpcode);
     if (schema == null) {

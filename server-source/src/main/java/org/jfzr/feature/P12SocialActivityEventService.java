@@ -19,7 +19,6 @@ import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
-import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
@@ -403,53 +402,15 @@ public final class P12SocialActivityEventService {
   private static RewardSync deliverActivityRewardInTx(
       Connection connection, int characterId, String itemId, int count, long goldReward)
       throws SQLException {
-    boolean goldUpdated = false;
-    List<FeatureDb.InventoryChange> items = List.of();
-    if (hasStockCharacter(connection, characterId)) {
-      if (goldReward > 0L) {
-        StockLedgerRows.adjustCharacterWallet(connection, characterId, goldReward, 0L);
-        goldUpdated = true;
-      }
-      if (canGrantStockItem(connection, itemId)) {
-        try {
-          items = RewardInventory.give(connection, characterId, itemId, count);
-        } catch (RewardInventory.Full full) {
-          throw new BusinessRejectionException("inventory full for activity reward");
-        } catch (SQLException sqlFailure) {
-          throw sqlFailure;
-        } catch (Exception failure) {
-          throw new BusinessRejectionException("activity reward grant failed: " + failure.getMessage());
-        }
-      }
-    }
-    return new RewardSync(goldUpdated, items);
-  }
-
-  private static boolean hasStockCharacter(Connection connection, int characterId) throws SQLException {
-    return P12StockSaveBridge.isEnabled()
-        && TradeModels.tableExists(connection, "game_character")
-        && TradeModels.columnExists(connection, "game_character", "gold")
-        && StockLedgerRows.hasStockCharacter(connection, characterId);
-  }
-
-  private static boolean canGrantStockItem(Connection connection, String itemId) throws SQLException {
-    if (itemId == null || itemId.isBlank()
-        || !TradeModels.tableExists(connection, "character_inventory")
-        || !TradeModels.tableExists(connection, "character_inventory_expansion")
-        || !TradeModels.tableExists(connection, "InventoryExtendLevelInfo")
-        || !TradeModels.tableExists(connection, "ItemInfo")
-        || !TradeModels.tableExists(connection, "inventory_tab_map")) {
-      return false;
-    }
-    String sql =
-        "SELECT 1 FROM ItemInfo i JOIN inventory_tab_map m ON m.code = i.InventoryTab "
-            + "AND m.code <> 'PENDING' WHERE i.Id = ? LIMIT 1";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setString(1, itemId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next();
-      }
-    }
+    P12EventRewardBridge.RewardBundleSync granted =
+        P12EventRewardBridge.grantRewardBundleStrictInTx(
+            connection,
+            characterId,
+            goldReward,
+            itemId,
+            count,
+            "inventory full for activity reward");
+    return new RewardSync(granted.goldUpdated(), granted.changes());
   }
 
   private static void applyStockSync(Map<String, Object> overrides, RewardSync sync) {

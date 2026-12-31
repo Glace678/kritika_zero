@@ -1,0 +1,182 @@
+// 【模块职责】对抗验证 Funnel.pull 强制执行简单三角走廊与非空契约。
+// 【上游入口与下游输出】独立测试 main 构造自相邻、折返、绕洞闭环、空值与合法简单走廊并调用 Funnel.pull。
+// 【线程模型与不变量】纯内存几何测试；无外部文件或全局状态副作用。
+// 【安全修改指南（供人类与轻量 AI 阅读）】修改 Funnel 门户或校验逻辑后运行本测试及 Phase10NavigationRegression。
+
+package org.jfzr.zenith;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+import org.jfzr.physics.navigation.ConstrainedDelaunay;
+import org.jfzr.physics.navigation.Funnel;
+import org.jfzr.physics.navigation.NavigationMesh;
+import org.jfzr.physics.navigation.NavigationMesh.Edge;
+import org.jfzr.physics.navigation.NavigationMesh.Triangle;
+import org.jfzr.physics.navigation.PathSafety;
+import org.jfzr.physics.navigation.Point2;
+import org.jfzr.physics.navigation.WaterNavigation;
+
+public final class L039FunnelCorridorTest {
+    private L039FunnelCorridorTest() {
+    }
+
+    public static void main(String[] args) {
+        rejectSelfAdjacentCorridor();
+        rejectBacktrackingCorridor();
+        rejectHoleCycleCorridor();
+        rejectNullAndExistingInvalidCorridors();
+        verifySingleTriangleCorridor();
+        verifySimpleMultiSegmentAndDoglegCorridors();
+        System.out.println("L039FunnelCorridorTest PASS");
+    }
+
+    private static void rejectSelfAdjacentCorridor() {
+        Triangle t0 = new Triangle(point(0, 0), point(6, 0), point(3, 6));
+        Triangle t0Rotated = new Triangle(point(6, 0), point(3, 6), point(0, 0));
+        Point2 start = point(1, 1);
+        Point2 goal = point(5, 1);
+        reject(() -> Funnel.pull(List.of(t0, t0), start, goal),
+            "Self-adjacent corridor [T0, T0] must be rejected");
+        reject(() -> Funnel.pull(List.of(t0, t0Rotated), start, goal),
+            "Self-adjacent corridor with rotated vertices must be rejected");
+    }
+
+    private static void rejectBacktrackingCorridor() {
+        Triangle t0 = new Triangle(point(0, 0), point(4, 0), point(2, 4));
+        Triangle t1 = new Triangle(point(4, 0), point(6, 4), point(2, 4));
+        Point2 start = point(1, 1);
+        Point2 goal = point(3, 1);
+        reject(() -> Funnel.pull(List.of(t0, t1, t0), start, goal),
+            "Backtracking corridor [T0, T1, T0] must be rejected");
+    }
+
+    private static void rejectHoleCycleCorridor() {
+        List<Point2> outer = rectangle(0, 0, 10, 10);
+        List<Point2> hole = rectangle(3, 3, 7, 7);
+        NavigationMesh mesh = ConstrainedDelaunay.build(outer, List.of(hole), List.of());
+        List<Triangle> cycle = buildHoleCycle(mesh);
+        require(cycle.size() == 9, "Expected closed hole cycle of length 9, got " + cycle.size());
+        require(cycle.getFirst().equals(cycle.getLast()), "Cycle must start and end on the same triangle");
+        Point2 start = cycle.getFirst().centroid();
+        Point2 goal = cycle.getLast().centroid();
+        reject(() -> Funnel.pull(cycle, start, goal),
+            "Closed hole cycle corridor (cycleLen=9) must be rejected");
+    }
+
+    private static List<Triangle> buildHoleCycle(NavigationMesh mesh) {
+        Triangle start = mesh.triangles().getFirst();
+        List<Triangle> cycle = new ArrayList<>();
+        cycle.add(start);
+        Triangle previous = null;
+        Triangle current = start;
+        for (int step = 0; step < mesh.triangles().size(); step++) {
+            Triangle next = nextNeighbor(mesh, current, previous);
+            cycle.add(next);
+            if (next.equals(start)) {
+                return cycle;
+            }
+            previous = current;
+            current = next;
+        }
+        throw new AssertionError("Failed to close triangle cycle around hole");
+    }
+
+    private static Triangle nextNeighbor(NavigationMesh mesh, Triangle current, Triangle previous) {
+        for (Edge edge : current.edges()) {
+            List<Triangle> faces = mesh.adjacency().get(edge);
+            if (faces == null || faces.size() != 2) {
+                continue;
+            }
+            Triangle candidate = faces.getFirst().equals(current) ? faces.getLast() : faces.getFirst();
+            if (!candidate.equals(previous)) {
+                return candidate;
+            }
+        }
+        throw new AssertionError("Hole ring face has no next neighbor");
+    }
+
+    private static void rejectNullAndExistingInvalidCorridors() {
+        Triangle t0 = new Triangle(point(0, 0), point(4, 0), point(2, 4));
+        Triangle t1 = new Triangle(point(4, 0), point(6, 4), point(2, 4));
+        Triangle t2 = new Triangle(point(10, 0), point(14, 0), point(12, 4));
+        Point2 start = point(1, 1);
+        Point2 goal = point(12, 1);
+
+        reject(() -> Funnel.pull(null, start, goal), "Null corridor must be rejected");
+        reject(() -> Funnel.pull(List.of(t0), null, point(2, 1)), "Null start must be rejected");
+        reject(() -> Funnel.pull(List.of(t0), start, null), "Null finish must be rejected");
+        reject(() -> Funnel.pull(Arrays.asList(null, t0), start, point(2, 1)),
+            "Corridor with leading null must be rejected");
+        reject(() -> Funnel.pull(Arrays.asList(t0, null, t1), start, point(4, 2)),
+            "Corridor with middle null must be rejected");
+        reject(() -> Funnel.pull(Arrays.asList(t0, null), start, point(2, 1)),
+            "Corridor with trailing null must be rejected");
+
+        reject(() -> Funnel.pull(List.of(), start, goal), "Empty corridor must be rejected");
+        reject(() -> Funnel.pull(List.of(t0), point(-1, -1), point(2, 1)),
+            "Start outside first triangle must be rejected");
+        reject(() -> Funnel.pull(List.of(t0), start, point(10, 10)),
+            "Goal outside last triangle must be rejected");
+        reject(() -> Funnel.pull(List.of(t0, t2), start, goal),
+            "Non-adjacent corridor faces must be rejected");
+    }
+
+    private static void verifySingleTriangleCorridor() {
+        Triangle t0 = new Triangle(point(0, 0), point(6, 0), point(3, 6));
+        Point2 start = point(1, 1);
+        Point2 goal = point(5, 1);
+        List<Point2> direct = Funnel.pull(List.of(t0), start, goal);
+        require(direct.equals(List.of(start, goal)), "Single triangle corridor must return [start, goal]: " + direct);
+        List<Point2> degenerate = Funnel.pull(List.of(t0), start, start);
+        require(degenerate.equals(List.of(start)), "Identical endpoints must return [start]: " + degenerate);
+    }
+
+    private static void verifySimpleMultiSegmentAndDoglegCorridors() {
+        Triangle t0 = new Triangle(point(0, 0), point(4, 0), point(2, 4));
+        Triangle t1 = new Triangle(point(4, 0), point(6, 4), point(2, 4));
+        Triangle t2 = new Triangle(point(4, 0), point(8, 0), point(6, 4));
+        Point2 start = point(1, 1);
+        Point2 goal = point(7, 1);
+        List<Point2> straight = Funnel.pull(List.of(t0, t1, t2), start, goal);
+        require(straight.equals(List.of(start, goal)),
+            "Straight simple 3-triangle corridor must pull directly: " + straight);
+
+        List<Point2> doglegOuter = List.of(
+            point(0, 0), point(6, 0), point(6, 2), point(2, 2), point(2, 6), point(0, 6));
+        NavigationMesh doglegMesh = ConstrainedDelaunay.build(doglegOuter, List.of(), List.of());
+        Point2 doglegStart = point(5, 1);
+        Point2 doglegGoal = point(1, 5);
+        WaterNavigation.Route route = WaterNavigation.pareto(doglegMesh, doglegStart, doglegGoal,
+            new WaterNavigation.Policy(1, 0, 0, 0), triangle -> 0).getFirst();
+        List<Point2> pulled = Funnel.pull(route.corridor(), doglegStart, doglegGoal);
+        require(pulled.equals(List.of(doglegStart, point(2, 2), doglegGoal)),
+            "Dogleg corridor must turn at reflex corner (2, 2): " + pulled);
+        require(PathSafety.hasClearance(doglegMesh, pulled, 0),
+            "Pulled dogleg path must remain inside walkable domain");
+    }
+
+    private static void reject(Runnable operation, String message) {
+        try {
+            operation.run();
+        } catch (IllegalArgumentException expected) {
+            return;
+        }
+        throw new AssertionError(message);
+    }
+
+    private static List<Point2> rectangle(double minX, double minY, double maxX, double maxY) {
+        return List.of(point(minX, minY), point(maxX, minY), point(maxX, maxY), point(minX, maxY));
+    }
+
+    private static Point2 point(double x, double y) {
+        return new Point2(x, y);
+    }
+
+    private static void require(boolean condition, String message) {
+        if (!condition) {
+            throw new AssertionError(message);
+        }
+    }
+}

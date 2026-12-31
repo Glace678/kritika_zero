@@ -23,12 +23,17 @@ import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.BankService;
+import org.jfzr.economy.BankSync;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.ItemHash;
+import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.Phase8EconomyCodec;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -239,6 +244,105 @@ public final class P12TownConvenienceRegression {
                 dao, 1, online, 2, 0, 1002L, "CashOpt_Atk_100", new HashMap<>()),
             "empty cash slot rejected");
 
+        // 3b. Equipped target (equipped=1): refreshes equipmentSnapshot and emits 0x221A (8730)
+        exec(
+            db,
+            "CREATE TABLE IF NOT EXISTS character_equipment("
+                + "character_id INTEGER NOT NULL, slot TEXT NOT NULL, equip_id INTEGER NOT NULL, "
+                + "instance_id INTEGER, source TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP, "
+                + "PRIMARY KEY(character_id, slot))");
+        exec(
+            db,
+            "CREATE TABLE IF NOT EXISTS weapon_display_config("
+                + "equip_id INTEGER PRIMARY KEY, panel_attack_power REAL)");
+        exec(
+            db,
+            "CREATE TABLE IF NOT EXISTS DefaultStatusData("
+                + "row_id INTEGER PRIMARY KEY, Key TEXT, StatusType TEXT, Range TEXT)");
+        exec(
+            db,
+            "INSERT OR REPLACE INTO DefaultStatusData(row_id,Key,StatusType,Range) "
+                + "VALUES(1,'AttackPower','Float',''),(2,'MaxHp','Float',''),(3,'AttackSpeed','Float','')");
+        exec(
+            db,
+            "CREATE TABLE IF NOT EXISTS class_actor_status_default("
+                + "class_id TEXT, status_key TEXT, status_type TEXT, value TEXT)");
+        exec(
+            db,
+            "CREATE TABLE IF NOT EXISTS vip_effect_status("
+                + "status_key TEXT, status_value REAL, vip_step TEXT, step_level INTEGER)");
+        exec(
+            db,
+            "CREATE TABLE IF NOT EXISTS vip_level_rule("
+                + "level INTEGER, min_point INTEGER, tier TEXT, sub INTEGER)");
+        exec(
+            db,
+            "CREATE TABLE IF NOT EXISTS vip_scene_step_enum(tier TEXT PRIMARY KEY, wire_value INTEGER)");
+        exec(
+            db,
+            "CREATE TABLE IF NOT EXISTS account_vip("
+                + "account_id INTEGER, membership_expire INTEGER, vip_point INTEGER)");
+        exec(
+            db,
+            "CREATE TABLE IF NOT EXISTS character_quest_permanent_stat("
+                + "character_id INTEGER, status_key TEXT, value INTEGER)");
+        exec(db, "CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT, value TEXT)");
+        exec(
+            db,
+            "INSERT INTO stage_combat_power_setting(key,value) VALUES"
+                + "('attack_factor','1.0'),('critical_BaseProbability','0.05'),"
+                + "('critical_DeltaPerValueDiff','0.01'),('critical_Max','1.0'),"
+                + "('critical_Min','0.0'),('percent','100.0'),"
+                + "('primary_linear','1.0'),('primary_step','10.0'),('primary_step_bonus','0.0')");
+        exec(
+            db,
+            "CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement("
+                + "level INTEGER, required_rating REAL)");
+        exec(db, "INSERT INTO stage_combat_power_critical_requirement(level,required_rating) VALUES(60,100.0)");
+        exec(
+            db,
+            "INSERT INTO character_inventory(id,character_id,tab,slot_index,slot_key,item_serial,item_row_id,item_id,stack_count,equipped,option_choice) "
+                + "VALUES(1004,1,0,2,2,1004,20,'Weapon_01',1,1,''),"
+                + "(1006,1,2,1,1,1006,10,'CashTicket_Atk',1,0,'')");
+        exec(
+            db,
+            "INSERT OR REPLACE INTO item_detail(equip_id,item_def_id,item_level,grade,attack_power,src_file) "
+                + "VALUES(20,'Weapon_01',60,'MIDDLE',0.0,'Item.xml')");
+        exec(
+            db,
+            "INSERT OR REPLACE INTO character_equipment(character_id,slot,equip_id,instance_id,source) "
+                + "VALUES(1,'MAIN_WEAPON',20,1004,'TEST')");
+        drainPackets(ch);
+        Map<String, Object> equipOverrides = new HashMap<>();
+        check(
+            P12TownConvenienceService.applyCashOption(
+                dao, 1, online, 2, 1, 1004L, "CashOpt_Atk_100", equipOverrides),
+            "0xD388 equipped target apply succeeds");
+        check(
+            Long.valueOf(1004L).equals(equipOverrides.get(P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY)),
+            "0xD388 equipped target queues STOCK_EQUIP_STATUS_REFRESH_KEY");
+        @SuppressWarnings("unchecked")
+        List<P12StockSaveBridge.InventorySlotSync> equipSynced =
+            (List<P12StockSaveBridge.InventorySlotSync>)
+                equipOverrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY);
+        check(equipSynced != null && equipSynced.size() == 1,
+            "0xD388 equipped target only queues consumed cash slot for 60812");
+        P12StockSyncSender.PostCommitSync equipPostSync = new P12StockSyncSender.PostCommitSync();
+        equipPostSync.collect(equipOverrides);
+        equipPostSync.flush(ctx, online);
+        List<Packet> equipFrames = drainPackets(ch);
+        check(online.equipmentSnapshot() != null && online.equipmentSnapshot().mainWeapon() != null,
+            "0xD388 equipped target refreshes session equipmentSnapshot");
+        check(
+            Float.valueOf(100.0F).equals(online.equipmentSnapshot().mainWeapon().status().get("AttackPower")),
+            "0xD388 equipped snapshot reflects CashOption AttackPower");
+        check(
+            equipFrames.stream().filter(p -> p.opcode() == 8730).count() == 1L,
+            "0xD388 equipped target emits 0x221A (8730) actor status bundle");
+        check(
+            equipFrames.stream().filter(p -> p.opcode() == 60812).count() == 1L,
+            "0xD388 equipped target emits 1 consumed 60812 frame");
+
         // 4. Missing static table fails closed
         exec(db, "DROP TABLE CashOption");
         exec(db, "INSERT INTO character_inventory(id,character_id,tab,slot_index,slot_key,item_serial,item_row_id,item_id,stack_count,equipped,option_choice) "
@@ -277,24 +381,72 @@ public final class P12TownConvenienceRegression {
     var ch = new EmbeddedChannel();
     try (var db = new Database(dbPath.toString())) {
       seedBaseStockSchema(db);
+      var bank = new BankService(db);
+      bank.initialize(1, 0);
+      bank.initialize(2, 0);
+      // Verify zero-exception compatibility when p12_bank_item_lock table does not yet exist
+      check(bank.activeLocks(1, 0).isEmpty(), "activeLocks returns empty when lock table absent");
+
       try (Connection c = db.open()) {
         InventoryActionDao.ensureBankItemLockSchema(c);
       }
-      exec(db,
-          "CREATE TABLE p8_bank_item(id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL, "
-              + "category INTEGER NOT NULL, page INTEGER NOT NULL, slot INTEGER NOT NULL, "
-              + "item_row_id INTEGER NOT NULL, item_id TEXT NOT NULL, stack_count INTEGER NOT NULL)");
-      exec(db, "INSERT INTO p8_bank_item VALUES(501,1,0,0,0,20,'Sword_01',1)");
-      exec(db, "INSERT INTO p8_bank_item VALUES(502,1,0,0,1,20,'Sword_02',1)");
-      exec(db, "INSERT INTO p8_bank_item VALUES(503,2,0,0,0,20,'Other_01',1)");
+      exec(
+          db,
+          "INSERT INTO p8_bank_item(id,owner_id,category,page,slot,item_row_id,item_id,stack_count,enhance_level,grade,durability,option_choice) "
+              + "VALUES(501,1,0,0,0,20,'Weapon_01',1,0,'MIDDLE',100.0,''),"
+              + "(502,1,0,0,1,20,'Weapon_01',1,0,'MIDDLE',100.0,''),"
+              + "(503,2,0,0,0,20,'Weapon_01',1,0,'MIDDLE',100.0,'')");
+      long futureLockMs = System.currentTimeMillis() + 600_000L;
       exec(db, "INSERT INTO p12_bank_item_lock VALUES(501,1,0,1000)");
-      exec(db, "INSERT INTO p12_bank_item_lock VALUES(502,1,0,999999999)");
+      exec(db, "INSERT INTO p12_bank_item_lock VALUES(502,1,0," + futureLockMs + ")");
       exec(db, "INSERT INTO p12_bank_item_lock VALUES(503,2,0,1000)");
+
+      // Unexpired lock blocks BankService takeItem, moveItem, removeItem
+      boolean takeBlocked = false;
+      try {
+        bank.takeItem(1, 0, 0, 1, 1, 0, 5);
+      } catch (IllegalArgumentException expected) {
+        takeBlocked = true;
+      }
+      check(takeBlocked, "unexpired lock blocks BankService.takeItem");
+      boolean moveBlocked = false;
+      try {
+        bank.moveItem(1, 0, 0, 1, 1, 0, 0, 2);
+      } catch (IllegalArgumentException expected) {
+        moveBlocked = true;
+      }
+      check(moveBlocked, "unexpired lock blocks BankService.moveItem");
+      boolean removeBlocked = false;
+      try {
+        bank.removeItem(1, 0, 0, 1, 1);
+      } catch (IllegalArgumentException expected) {
+        removeBlocked = true;
+      }
+      check(removeBlocked, "unexpired lock blocks BankService.removeItem");
+      check(queryLong(db, "SELECT COUNT(*) FROM p8_bank_item WHERE id=502") == 1L,
+          "locked bank item untouched after rejected ops");
+
+      // BankSync.initBankResult encodes active unexpired BankItemLockInfo entry
+      List<InventoryActionDao.BankItemLock> activeLocks = bank.activeLocks(1, 0);
+      check(activeLocks.size() == 1 && activeLocks.getFirst().bankItemId() == 502L,
+          "activeLocks returns only unexpired lock for owner+category");
+      Packet initPkt = BankSync.initBankResult(0, 0, activeLocks);
+      PacketReader lockReader = new PacketReader(initPkt.body());
+      check(lockReader.u32() == 0L, "initBankResult result=0");
+      check(lockReader.u32() == 0L, "initBankResult category=0");
+      check(lockReader.u16() == OpcodeHash.hash16("BankItemLockInfo"), "initBankResult fieldTag");
+      check(lockReader.u16() == Phase8EconomyCodec.MAP_TAG, "initBankResult MAP_TAG");
+      check(lockReader.u32() == 1L, "initBankResult lock count=1");
+      check(lockReader.u32() == 1L, "initBankResult linearSlot=1");
+      check(lockReader.u16() == OpcodeHash.hash16("item_second_0"), "initBankResult item_second_0");
+      check(lockReader.u16() == Phase8EconomyCodec.DATETIME_TAG, "initBankResult DATETIME_TAG");
+      check(lockReader.u64() > 0L, "initBankResult unlock datetime > 0");
+      check(lockReader.remaining() == 0, "initBankResult no trailing bytes");
 
       var dao = new P12WaveStateDao(db);
       Session online = makeOnlineSession(ch, 1, "Alice");
 
-      // 1. Expired lock succeeds
+      // 1. Expired lock succeeds via 0x2D13 and subsequent BankService.takeItem succeeds
       Map<String, Object> okRes = new HashMap<>();
       check(
           P12TownConvenienceService.unlockBankExpired(dao, 1, online, 0, 0, 0, 5000L, okRes),
@@ -302,6 +454,9 @@ public final class P12TownConvenienceRegression {
       check(Integer.valueOf(0).equals(okRes.get("Result")), "expired unlock Result=0");
       check(queryLong(db, "SELECT COUNT(*) FROM p12_bank_item_lock WHERE bank_item_id=501") == 0L,
           "expired lock row cleared");
+      bank.takeItem(1, 0, 0, 0, 1, 0, 5);
+      check(queryLong(db, "SELECT COUNT(*) FROM p8_bank_item WHERE id=501") == 0L,
+          "unlocked bank item withdrawn successfully");
 
       // 2. Unexpired lock rejected
       Map<String, Object> earlyRes = new HashMap<>();
@@ -343,45 +498,79 @@ public final class P12TownConvenienceRegression {
       var dao = new P12WaveStateDao(db);
       Session online = makeOnlineSession(ch, 1, "Alice");
       online.currentStage("Ep01Village01");
+      online.villageASent(true);
+      online.villageCSent(true);
+      online.identityFrameSent(true);
+      online.loadRound(2);
+      online.postEnterSent(true);
       online.questNpc(10, "WarpVendor");
       online.questNpc(11, "LockedVendor");
       online.questNpc(12, "NoTargetVendor");
 
-      // 1. Unlocked village via visible canonical shop NPC succeeds
-      Map<String, Object> okRes = new HashMap<>();
-      check(
-          P12TownConvenienceService.shopTeleportVillage(
-              dao, 1, online, ItemHash.of("WarpVendor"), okRes),
-          "shop teleport to unlocked village succeeds");
-      check(Integer.valueOf(0).equals(okRes.get("Result")), "shop teleport Result=0");
-      check("Ep02Village01".equals(online.currentStage()), "session currentStage updated to Ep02Village01");
-      check(
-          "Ep02Village01".equals(queryString(db, "SELECT current_village FROM character_progress WHERE character_id=1")),
-          "character_progress.current_village persisted");
+      try (var ctx = openGameContext(dbPath, db)) {
+        // 1. Unlocked village via visible canonical shop NPC succeeds + PostCommitSync triggers TownTravelSync
+        var roomBefore = online.stageRoom();
+        Map<String, Object> okRes = new HashMap<>();
+        check(
+            P12TownConvenienceService.shopTeleportVillage(
+                dao, 1, online, ItemHash.of("WarpVendor"), okRes),
+            "shop teleport to unlocked village succeeds");
+        check(Integer.valueOf(0).equals(okRes.get("Result")), "shop teleport Result=0");
+        check(
+            okRes.get(P12StockSaveBridge.TELEPORT_VILLAGE_SYNC_KEY)
+                instanceof P12StockSaveBridge.VillageTravelSync,
+            "shop teleport queues TELEPORT_VILLAGE_SYNC_KEY");
+        P12StockSyncSender.PostCommitSync postSync = new P12StockSyncSender.PostCommitSync();
+        postSync.collect(okRes);
+        postSync.flush(ctx, online);
+        List<Packet> tpFrames = drainPackets(ch);
+        check("Ep02Village01".equals(online.currentStage()), "session currentStage updated to Ep02Village01");
+        check(!online.villageASent() && !online.villageCSent() && !online.identityFrameSent()
+            && online.loadRound() == 0 && !online.postEnterSent(),
+            "village travel state flags reset");
+        check(online.stageRoom() != roomBefore, "leaveStageRoom triggered on shop teleport");
+        check(tpFrames.stream().filter(p -> p.opcode() == 18557).count() == 1L,
+            "shop teleport emits single 0x487D (18557) frame");
+        check(
+            "Ep02Village01".equals(queryString(db, "SELECT current_village FROM character_progress WHERE character_id=1")),
+            "character_progress.current_village persisted");
 
-      // 2. Locked village fails closed
-      Map<String, Object> lockedRes = new HashMap<>();
-      check(
-          !P12TownConvenienceService.shopTeleportVillage(
-              dao, 1, online, ItemHash.of("LockedVendor"), lockedRes),
-          "shop teleport to locked village rejected");
-      check(Integer.valueOf(1).equals(lockedRes.get("Result")), "locked village Result=1");
-      check("Ep02Village01".equals(online.currentStage()), "session stage unchanged on locked village");
+        // 2. Locked village fails closed -> stays in original room, no 0x487D emitted
+        var roomAfterSuccess = online.stageRoom();
+        Map<String, Object> lockedRes = new HashMap<>();
+        check(
+            !P12TownConvenienceService.shopTeleportVillage(
+                dao, 1, online, ItemHash.of("LockedVendor"), lockedRes),
+            "shop teleport to locked village rejected");
+        check(Integer.valueOf(1).equals(lockedRes.get("Result")), "locked village Result=1");
+        P12StockSyncSender.PostCommitSync lockedSync = new P12StockSyncSender.PostCommitSync();
+        lockedSync.collect(lockedRes);
+        lockedSync.flush(ctx, online);
+        check(drainPackets(ch).isEmpty(), "locked village emits no 0x487D");
+        check(online.stageRoom() == roomAfterSuccess, "session remains in original room on locked village");
+        check("Ep02Village01".equals(online.currentStage()), "session stage unchanged on locked village");
 
-      // 3. Invisible/non-shop NPC fails closed
-      check(
-          !P12TownConvenienceService.shopTeleportVillage(
-              dao, 1, online, ItemHash.of("InvisibleNpc"), new HashMap<>()),
-          "invisible NPC rejected");
+        // 3. Invisible/non-shop NPC fails closed
+        Map<String, Object> invRes = new HashMap<>();
+        check(
+            !P12TownConvenienceService.shopTeleportVillage(
+                dao, 1, online, ItemHash.of("InvisibleNpc"), invRes),
+            "invisible NPC rejected");
+        P12StockSyncSender.PostCommitSync invSync = new P12StockSyncSender.PostCommitSync();
+        invSync.collect(invRes);
+        invSync.flush(ctx, online);
+        check(drainPackets(ch).isEmpty(), "invisible NPC emits no 0x487D");
+        check(online.stageRoom() == roomAfterSuccess, "session remains in original room on invisible NPC");
 
-      // 4. Shop missing TargetVillage fails closed
-      check(
-          !P12TownConvenienceService.shopTeleportVillage(
-              dao, 1, online, ItemHash.of("NoTargetVendor"), new HashMap<>()),
-          "shop without TargetVillage rejected");
-      check(
-          "Ep02Village01".equals(queryString(db, "SELECT current_village FROM character_progress WHERE character_id=1")),
-          "current_village unchanged after rejections");
+        // 4. Shop missing TargetVillage fails closed
+        check(
+            !P12TownConvenienceService.shopTeleportVillage(
+                dao, 1, online, ItemHash.of("NoTargetVendor"), new HashMap<>()),
+            "shop without TargetVillage rejected");
+        check(
+            "Ep02Village01".equals(queryString(db, "SELECT current_village FROM character_progress WHERE character_id=1")),
+            "current_village unchanged after rejections");
+      }
     } finally {
       ch.finishAndReleaseAll();
     }
@@ -410,6 +599,8 @@ public final class P12TownConvenienceRegression {
 
   private static void seedBaseStockSchema(Database db) throws Exception {
     db.applySchema();
+    exec(db, "CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, ClassType TEXT, Id TEXT, BaseStatusId TEXT DEFAULT 'STR')");
+    exec(db, "INSERT OR IGNORE INTO ClassInfo(row_id, ClassType, Id, BaseStatusId) VALUES(1, '1', 'WARRIOR', 'STR')");
     exec(db, "INSERT OR IGNORE INTO account(id,login,password_hash) VALUES(101,'Alice','x'),(102,'Bob','x')");
     exec(db,
         "INSERT OR IGNORE INTO game_character(id,account_id,name,class_id,level,exp,gold,dia,slot_index) "
@@ -419,8 +610,13 @@ public final class P12TownConvenienceRegression {
             + "InventoryTab TEXT DEFAULT 'NORMAL', BindType TEXT DEFAULT 'NONE', "
             + "ItemLevel INTEGER DEFAULT 60, Grade TEXT DEFAULT 'MIDDLE', "
             + "EquipInfo_EquipPart TEXT, EquipInfo_MaxDurability REAL DEFAULT 100.0, "
+            + "EquipInfo_BaseStatusId TEXT DEFAULT '', "
             + "src_file TEXT DEFAULT 'Item.xml', EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT)");
-    exec(db, "CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL DEFAULT 0)");
+    exec(db,
+        "CREATE TABLE IF NOT EXISTS item_detail("
+            + "equip_id INTEGER PRIMARY KEY, item_def_id TEXT DEFAULT '', "
+            + "item_level INTEGER DEFAULT 60, grade TEXT DEFAULT 'MIDDLE', "
+            + "attack_power REAL DEFAULT 0, src_file TEXT DEFAULT 'Item.xml')");
     exec(db, "CREATE TABLE IF NOT EXISTS equipment_level_status(level INTEGER, status_key TEXT, factor REAL)");
     exec(db, "CREATE TABLE IF NOT EXISTS item_status_by_level(level INTEGER, attack_power REAL)");
     exec(db,
@@ -483,7 +679,11 @@ public final class P12TownConvenienceRegression {
 
   private static GameContext openGameContext(Path dbPath, Database db) throws Exception {
     String prevDb = System.getProperty("jfzr.db.path");
+    String prevResource = System.getProperty("jfzr.resource.root");
     System.setProperty("jfzr.db.path", dbPath.toString());
+    if (prevResource == null && Files.isDirectory(Path.of("../resource-minimal"))) {
+      System.setProperty("jfzr.resource.root", Path.of("../resource-minimal").toAbsolutePath().normalize().toString());
+    }
     try {
       ServerConfig config = ServerConfig.load();
       var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
@@ -494,6 +694,11 @@ public final class P12TownConvenienceRegression {
         System.clearProperty("jfzr.db.path");
       } else {
         System.setProperty("jfzr.db.path", prevDb);
+      }
+      if (prevResource == null) {
+        System.clearProperty("jfzr.resource.root");
+      } else {
+        System.setProperty("jfzr.resource.root", prevResource);
       }
     }
   }

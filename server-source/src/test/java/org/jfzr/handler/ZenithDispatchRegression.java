@@ -4,16 +4,28 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增绑定须检查旧归属、载荷重叠和开关兼容；不得把二进制登记冒充业务成功。
 package org.jfzr.handler;
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.io.BufferedWriter;
 import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.DriverManager;
 import java.util.BitSet;
+import org.jfzr.config.ServerConfig;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.AccountDao;
+import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.game.GameContext;
+import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Preparation;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Target;
+import org.jfzr.protocol.ClientUplinkTable;
 import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.Packet;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class ZenithDispatchRegression {
   // Independent frozen op sets from the previous handler precedence, not extracted from the new index.
@@ -24,16 +36,16 @@ public final class ZenithDispatchRegression {
       0x59d4, 0x5be6, 0x6309, 0x63dd, 0x65d5, 0x67b6, 0x67ee, 0x6a7e, 0x6f91, 0x7171,
       0x7593, 0x75aa, 0x7672, 0x78a0, 0x7b9c, 0x7d77, 0x80ea, 0x81e7, 0x825b, 0x82c2, 0x8c56,
       0x8caf, 0x8d5c, 0x8fbc, 0x9033, 0x943f, 0x9587, 0x96c4, 0x97db, 0x9be5, 0x9cc7,
-      0x9ccc, 0xa02f, 0xa605, 0xa6b8, 0xa84e, 0xa99e, 0xaa2e, 0xaa5b, 0xb11e, 0xb41a,
+      0x9ccc, 0x9f50, 0xa02f, 0xa605, 0xa6b8, 0xa84e, 0xa99e, 0xaa2e, 0xaa5b, 0xb11e, 0xb41a,
       0xb566, 0xb685, 0xb9dc, 0xbb91, 0xbbc1, 0xbe87, 0xbedb, 0xbf61, 0xbf6a, 0xc1a1,
       0xc269, 0xc30d, 0xc43a, 0xc660, 0xc752, 0xc89d, 0xcc17, 0xd04f, 0xd102, 0xd20f,
       0xd559, 0xd67a, 0xd753, 0xe036, 0xe3bc, 0xe417, 0xe4da, 0xe61e, 0xe760, 0x44af,
       0xecb5, 0xee28, 0xefde, 0xf150, 0xf395, 0xf707, 0xf8f0, 0xf969, 0xfe97, 0xfeda,
       0xff23);
   private static final BitSet SOLO = codes(
-      0x0641, 0x1089, 0x1537, 0x1803, 0x1996, 0x1c9a, 0x1f72, 0x2427, 0x27e2, 0x2845,
+      0x0641, 0x1089, 0x1537, 0x1996, 0x1c9a, 0x1f72, 0x27e2, 0x2845,
       0x2d1e, 0x2f1a, 0x31ba, 0x328c, 0x4bb9, 0x4df6, 0x60ed, 0x61e5, 0x6258,
-      0x6f6b, 0x746b, 0x7c2a, 0x8d61, 0x9f4c, 0x9f50, 0xa135, 0xa1f5, 0xa6b6, 0xadd9, 0xbd4d,
+      0x6f6b, 0x746b, 0x7c2a, 0x8d61, 0x9f4c, 0xa135, 0xa1f5, 0xa6b6, 0xadd9, 0xbd4d,
       0xbf00, 0xc356, 0xc9d5, 0xca0c, 0xcea8, 0xd1e1, 0xd3da, 0xd73c, 0xd823, 0xd84b, 0xdaff,
       0xde4f,
       0xe060, 0xe2a8, 0xe4e4, 0xe8df, 0xff24, 0xff4c);
@@ -49,9 +61,10 @@ public final class ZenithDispatchRegression {
   private static final BitSet PRE_CHARACTER = codes(
       4761, 0xD102, 0xF707, 46725, 58300, 52247, 36015, 27262, 14686, 43611, 48859,
       0x22E7, 0x3B22, 0x6995, 0x85BE, 0x9E2C, 0xD30B,
+      0x3E07, 0xE411,
       0x97DB, 0x7B9C, 30099, 0x80EA);
   private static final BitSet LOADING_ALLOWED = codes(
-      65175, 36188, 36915, 2828, 53775, 37951, 43611, 4761, 0xD102, 0xF707, 46725, 58300, 0x97DB, 0x7B9C);
+      65175, 36188, 36915, 2828, 53775, 37951, 43611, 0x7B9C);
   private static final int SPACE = 65536;
   private static final UnifiedOpcodeDispatcher<GameHandler> INDEX = GameHandler.buildRoutes();
   private static volatile int digest;
@@ -125,6 +138,59 @@ public final class ZenithDispatchRegression {
     if (INDEX.resolve(-1, false, false) != null || INDEX.resolve(SPACE, false, false) != null) {
       throw new AssertionError("out-of-range alias");
     }
+    checkBuilderScopedFallback(guard);
+    for (int slotOp : new int[] {OpcodeCatalog.OP_SWAP_SELECT_SLOT, OpcodeCatalog.OP_SORT_SELECT_SLOT}) {
+      if (!OpcodeCatalog.isPreCharacterBinaryAllowed(slotOp)
+          || OpcodeCatalog.isPreCharacterSecondPassword(slotOp)) {
+        throw new AssertionError("unexpected pre-character binary classification: " + slotOp);
+      }
+      var target = INDEX.resolve(slotOp, false, false);
+      if (!"binary".equals(target.name()) || target.requiresCharacter() || target.allowDuringLoading()) {
+        throw new AssertionError("unexpected select-slot route flags: " + slotOp);
+      }
+    }
+  }
+
+  private static void checkBuilderScopedFallback(UnifiedOpcodeDispatcher.Action<GameHandler> guard) {
+    var scopedBuilder = new UnifiedOpcodeDispatcher.Builder<GameHandler>(DENY::get);
+    scopedBuilder.register(Scope.SOLO, "solo-only", Preparation.POSITION, guard, 10);
+    scopedBuilder.register(Scope.ENDGAME, "endgame-only", Preparation.IMMEDIATE, guard, 11);
+    scopedBuilder.register(Scope.VANILLA, "vanilla-only", Preparation.SESSION, guard, 12);
+    var wire = new Target<>("binary", Preparation.SESSION, guard);
+    var unknown = new Target<>("unregistered", Preparation.UNREGISTERED, guard);
+    var table =
+        scopedBuilder.freeze(
+            n -> n >= 10 && n <= 14,
+            n -> n == 14,
+            n -> false,
+            wire,
+            unknown);
+    if (table.resolve(10, false, false).preparation() != Preparation.UNREGISTERED
+        || table.resolve(10, false, true).preparation() != Preparation.UNREGISTERED
+        || !"solo-only".equals(table.resolve(10, true, false).name())
+        || !"solo-only".equals(table.resolve(10, true, true).name())) {
+      throw new AssertionError("SOLO-scoped opcode leaked to VANILLA binary fallback");
+    }
+    if (table.resolve(11, false, false).preparation() != Preparation.UNREGISTERED
+        || table.resolve(11, true, false).preparation() != Preparation.UNREGISTERED
+        || !"endgame-only".equals(table.resolve(11, true, true).name())) {
+      throw new AssertionError("ENDGAME-scoped opcode leaked to VANILLA/SOLO binary fallback");
+    }
+    if (!"vanilla-only".equals(table.resolve(12, false, false).name())
+        || table.resolve(12, true, false).preparation() != Preparation.UNREGISTERED
+        || table.resolve(12, true, true).preparation() != Preparation.UNREGISTERED) {
+      throw new AssertionError("VANILLA-scoped opcode leaked to SOLO/ENDGAME binary fallback");
+    }
+    if (!"binary".equals(table.resolve(13, false, false).name())
+        || !"binary".equals(table.resolve(13, true, false).name())
+        || !"binary".equals(table.resolve(13, true, true).name())
+        || !table.resolve(13, false, false).requiresCharacter()) {
+      throw new AssertionError("pure binary opcode must resolve to binary in all modes");
+    }
+    if (!"binary".equals(table.resolve(14, false, false).name())
+        || table.resolve(14, false, false).requiresCharacter()) {
+      throw new AssertionError("pre-character pure binary opcode must keep gate and binary route");
+    }
   }
 
   private static String phase21Owner(int op) {
@@ -149,6 +215,9 @@ public final class ZenithDispatchRegression {
     }
     if (phase21Owner(op) != null || ALWAYS.get(op) || solo && (SOLO.get(op) || expansion && EXPANSION.get(op))) {
       return "direct";
+    }
+    if (SOLO.get(op) || EXPANSION.get(op)) {
+      return "unregistered";
     }
     if (P12BinaryWireCodec.supportsC2s(op)) {
       return "binary";
@@ -197,7 +266,7 @@ public final class ZenithDispatchRegression {
       }
       if (allowPreChar) {
         boolean allowedBinary =
-            "binary".equals(kind) && OpcodeCatalog.isPreCharacterSecondPassword(op);
+            "binary".equals(kind) && OpcodeCatalog.isPreCharacterBinaryAllowed(op);
         if (!"direct".equals(kind) && !allowedBinary) {
           throw new AssertionError("pre-character opcode is not direct: " + op);
         }
@@ -244,6 +313,164 @@ public final class ZenithDispatchRegression {
         solo, expansion, direct, schema, isolated, preCharacter, loadingAllowed);
   }
 
+  private static void verifyScopedModeMatrix() {
+    int pureBinary = 0;
+    for (int op = 0; op < SPACE; op++) {
+      var vanilla = INDEX.resolve(op, false, false);
+      var vanillaExp = INDEX.resolve(op, false, true);
+      var solo = INDEX.resolve(op, true, false);
+      var endgame = INDEX.resolve(op, true, true);
+      boolean soloOrEndgameDirect = "direct".equals(actual(solo)) || "direct".equals(actual(endgame));
+      if (soloOrEndgameDirect && ("binary".equals(actual(vanilla)) || "binary".equals(actual(vanillaExp)))) {
+        throw new AssertionError("scoped opcode fell back to binary in VANILLA: 0x" + Integer.toHexString(op));
+      }
+      if (SOLO.get(op) || EXPANSION.get(op)) {
+        if (!isRejectedPreparation(vanilla.preparation()) || !isRejectedPreparation(vanillaExp.preparation())) {
+          throw new AssertionError("SOLO/ENDGAME opcode not rejected in VANILLA: 0x" + Integer.toHexString(op));
+        }
+      }
+      if (EXPANSION.get(op) && !SOLO.get(op) && !isRejectedPreparation(solo.preparation())) {
+        throw new AssertionError("ENDGAME opcode not rejected in SOLO: 0x" + Integer.toHexString(op));
+      }
+      if (!DENY.get(op) && phase21Owner(op) == null && !ALWAYS.get(op)
+          && !SOLO.get(op) && !EXPANSION.get(op) && P12BinaryWireCodec.supportsC2s(op)) {
+        if (!"binary".equals(actual(vanilla)) || !"binary".equals(actual(solo)) || !"binary".equals(actual(endgame))) {
+          throw new AssertionError("pure binary opcode broken: 0x" + Integer.toHexString(op));
+        }
+        pureBinary++;
+      }
+    }
+    if (pureBinary == 0) {
+      throw new AssertionError("expected at least one pure binary opcode");
+    }
+    for (int op : new int[] {0x9F50, 0xD73C}) {
+      if (INDEX.resolve(op, false, false).preparation() != Preparation.UNREGISTERED
+          || INDEX.resolve(op, false, true).preparation() != Preparation.UNREGISTERED) {
+        throw new AssertionError("expected UNREGISTERED in VANILLA for 0x" + Integer.toHexString(op));
+      }
+      if (!"economy.order".equals(INDEX.resolve(op, true, false).name())
+          || !"economy.order".equals(INDEX.resolve(op, true, true).name())) {
+        throw new AssertionError("expected economy.order in SOLO/ENDGAME for 0x" + Integer.toHexString(op));
+      }
+    }
+  }
+
+  private static boolean isRejectedPreparation(Preparation preparation) {
+    return preparation == Preparation.UNREGISTERED || preparation == Preparation.ISOLATED;
+  }
+
+  private static void verifyVanillaScopedRejection() throws Exception {
+    String prevDb = System.getProperty("jfzr.db.path");
+    String prevRes = System.getProperty("jfzr.resource.root");
+    String prevResCamel = System.getProperty("jfzr.resourceRoot");
+    String prevSolo = System.getProperty("singleplayer.rebalance.enabled");
+    String prevFrame = System.getProperty("jfzr.frame.mode");
+    Path work = Files.createTempDirectory("zenith-vanilla-scope-");
+    Path dbPath = work.resolve("vanilla.sqlite");
+    try {
+      Path resourceRoot = prepareMinimalResourceRoot(work);
+      System.setProperty("jfzr.db.path", dbPath.toString());
+      System.setProperty("jfzr.resource.root", resourceRoot.toString());
+      System.setProperty("jfzr.resourceRoot", resourceRoot.toString());
+      System.setProperty("singleplayer.rebalance.enabled", "false");
+      System.setProperty("jfzr.frame.mode", "framed");
+      try (var ctx = openContext(ServerConfig.load())) {
+        if (ctx.database().solo().enabled()) {
+          throw new AssertionError("VANILLA fixture must disable solo mode");
+        }
+        var account = new AccountDao(ctx.database()).findOrCreate("vanilla_scope_fixture", "");
+        var actor = new CharacterDao(ctx.database()).create(account.id(), 0, "VanillaHero", 1);
+        var handler = new GameHandler(ctx);
+        var channel = new EmbeddedChannel();
+        try {
+          var session = new Session("vanilla-scope-session", channel, Stage.GAME);
+          session.account("vanilla_scope_fixture");
+          session.selectCharacter(actor);
+          session.villageEntry(true);
+          handler.onPacket(session, new Packet(0x9F50, new byte[16]));
+          handler.onPacket(session, new Packet(0xD73C, new byte[16]));
+          if (handler.unregisteredOpcodeHits() != 2L) {
+            throw new AssertionError("expected 2 unregistered hits, got " + handler.unregisteredOpcodeHits());
+          }
+          if (!channel.outboundMessages().isEmpty()) {
+            throw new AssertionError("VANILLA rejection must not emit outbound packets");
+          }
+        } finally {
+          channel.finishAndReleaseAll();
+        }
+      }
+      assertZeroProgressionStateRows(dbPath);
+    } finally {
+      restoreProperty("jfzr.db.path", prevDb);
+      restoreProperty("jfzr.resource.root", prevRes);
+      restoreProperty("jfzr.resourceRoot", prevResCamel);
+      restoreProperty("singleplayer.rebalance.enabled", prevSolo);
+      restoreProperty("jfzr.frame.mode", prevFrame);
+      deleteRecursively(work);
+    }
+  }
+
+  private static void assertZeroProgressionStateRows(Path dbPath) throws Exception {
+    try (var conn = DriverManager.getConnection("jdbc:sqlite:" + dbPath);
+        var check = conn.prepareStatement(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'p12_progression_state'");
+        var exists = check.executeQuery()) {
+      if (!exists.next()) {
+        return;
+      }
+      try (var countStmt = conn.prepareStatement("SELECT COUNT(*) FROM p12_progression_state");
+          var rs = countStmt.executeQuery()) {
+        if (rs.next() && rs.getLong(1) != 0L) {
+          throw new AssertionError("p12_progression_state must have 0 rows, got " + rs.getLong(1));
+        }
+      }
+    }
+  }
+
+  private static Path prepareMinimalResourceRoot(Path work) throws Exception {
+    Path resourceRoot = work.resolve("Resource");
+    Path formula = resourceRoot.resolve("Common/Script/Formula/ScoreFomula.lua");
+    Files.createDirectories(formula.getParent());
+    Files.writeString(
+        formula,
+        "function CalculateScore(avgChainkill, avgMultikill)\n"
+            + "  return avgChainkill * 1.0 + avgMultikill * 1.0\n"
+            + "end\n");
+    return resourceRoot;
+  }
+
+  private static GameContext openContext(ServerConfig config) throws Exception {
+    var database = new Database(config.databasePath(), config.soloBalance());
+    try {
+      database.applySchema();
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      return ctor.newInstance(config, database);
+    } catch (Exception failure) {
+      database.close();
+      throw failure;
+    }
+  }
+
+  private static void restoreProperty(String key, String value) {
+    if (value == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, value);
+    }
+  }
+
+  private static void deleteRecursively(Path root) throws Exception {
+    if (!Files.exists(root)) {
+      return;
+    }
+    try (var stream = Files.walk(root)) {
+      for (Path p : stream.sorted((a, b) -> b.compareTo(a)).toList()) {
+        Files.deleteIfExists(p);
+      }
+    }
+  }
+
   private static void sweep(int times) {
     int value = 0;
     int op = 271;
@@ -283,8 +510,92 @@ public final class ZenithDispatchRegression {
     }
   }
 
+  private static void checkAllowlistTable() {
+    int[] loadingBlocked = {0x97DB, 0x1299, 0xB685, 0xD102, 0xF707, 0xE3BC};
+    for (int op : loadingBlocked) {
+      if (OpcodeCatalog.isAllowedDuringLoading(op)
+          || INDEX.resolve(op, true, false).allowDuringLoading()) {
+        throw new AssertionError("loading gate must block op=0x" + Integer.toHexString(op));
+      }
+    }
+    int[] loadingAllowed = {0xFE97, 0x8D5C, 0x9033, 0x0B0C, 0xAA5B, 0xD20F, 37951};
+    for (int op : loadingAllowed) {
+      if (!OpcodeCatalog.isAllowedDuringLoading(op)
+          || !INDEX.resolve(op, true, false).allowDuringLoading()) {
+        throw new AssertionError("loading gate must allow op=0x" + Integer.toHexString(op));
+      }
+    }
+    int[] preCharBlocked = {0x97DB, 0x7593};
+    for (int op : preCharBlocked) {
+      if (OpcodeCatalog.isPreCharacterAllowed(op)
+          || !INDEX.resolve(op, true, false).requiresCharacter()) {
+        throw new AssertionError("pre-character gate must block op=0x" + Integer.toHexString(op));
+      }
+    }
+    int[] preCharAllowed = {0x1299, 0x80EA};
+    for (int op : preCharAllowed) {
+      if (!OpcodeCatalog.isPreCharacterAllowed(op)
+          || INDEX.resolve(op, true, false).requiresCharacter()) {
+        throw new AssertionError("pre-character gate must allow op=0x" + Integer.toHexString(op));
+      }
+    }
+  }
+
+  private static final int[] DIRECT_OWNED_OVERLAP = {
+      0x082F, 0x22E3, 0x327F, 0x4063, 0x4247, 0x4350, 0x6ED8, 0x6FCB,
+      0x77D2, 0x8192, 0x8674, 0x8712, 0xA12B, 0xC01A, 0xC3A1, 0xEA01,
+      0xF0B6, 0x67B6, 0xA84E, 0xFE79
+  };
+
+  private static void verifyP12DirectOwnedOverlap() {
+    int count = 0;
+    for (int op : DIRECT_OWNED_OVERLAP) {
+      if (!P12WaveRouter.isDirectOwnedOverlap(op)) {
+        throw new AssertionError("missing P12 DIRECT_OWNED_OVERLAP entry: 0x" + Integer.toHexString(op));
+      }
+      if (P12WaveRouter.isRedlineOpcode(op)) {
+        throw new AssertionError("direct-owned overlap must not be redlined: 0x" + Integer.toHexString(op));
+      }
+      var target = INDEX.resolve(op, true, true);
+      if (!"direct".equals(actual(target))) {
+        throw new AssertionError("overlap opcode must resolve to direct route: 0x" + Integer.toHexString(op));
+      }
+      count++;
+    }
+    if (count != 20) {
+      throw new AssertionError("expected 20 direct-owned overlap opcodes, got " + count);
+    }
+  }
+
+  private static void verifyClientUplinkTableAlignment() {
+    var all = ClientUplinkTable.all();
+    for (var entry : all.entrySet()) {
+      int op = entry.getKey();
+      int disposition = (Integer) entry.getValue()[0];
+      var target = INDEX.resolve(op, true, true);
+      boolean routed =
+          target.preparation() != Preparation.UNREGISTERED
+              && target.preparation() != Preparation.ISOLATED;
+      int expectedDisposition = routed ? ClientUplinkTable.REPLY : ClientUplinkTable.RECORD;
+      if (disposition != expectedDisposition) {
+        throw new AssertionError(
+            "ClientUplinkTable mismatch op=0x"
+                + Integer.toHexString(op)
+                + " route="
+                + target.name()
+                + " disposition="
+                + disposition
+                + " expected="
+                + expectedDisposition);
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     checkBuilder();
+    checkAllowlistTable();
+    verifyP12DirectOwnedOverlap();
+    verifyClientUplinkTableAlignment();
     if (args.length != 1) {
       throw new IllegalArgumentException("provide a new report path");
     }
@@ -294,6 +605,8 @@ public final class ZenithDispatchRegression {
       verifyMode(true, false, file);
       verifyMode(true, true, file);
     }
+    verifyScopedModeMatrix();
+    verifyVanillaScopedRejection();
     measure();
   }
 }

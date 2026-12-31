@@ -1,6 +1,16 @@
 package org.jfzr.balance.equilibrium;
 
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.io.StringWriter;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.stream.Stream;
+import org.jfzr.balance.WorldTuning;
 
 /**
  * 离线经济均衡求解器与验收门禁的 NaN / Infinity fail-closed 定向回归测试。
@@ -17,6 +27,7 @@ public final class EquilibriumNanGuardRegression {
         testEconomyPlanBandAndDecodeGates();
         testEconomyPlanCertificateAndTailGates();
         testEconomyWorkbenchFailClosedGates();
+        testLootTuningBoundsGuards();
         System.out.printf("PASS EquilibriumNanGuardRegression assertions=%d%n", assertions);
     }
 
@@ -59,17 +70,25 @@ public final class EquilibriumNanGuardRegression {
         EconomyPlan.Band healthyBand = new EconomyPlan.Band(anchor, 1000.0, 300.0, 500.0, 160.0, 0.20, 6);
         EconomyPlan.checkBand(healthyBand);
 
-        EconomyPlan.Band nanInflow = new EconomyPlan.Band(anchor, Double.NaN, 300.0, 500.0, 160.0, 0.20, 6);
-        EconomyPlan.Band zeroInflow = new EconomyPlan.Band(anchor, 0.0, 300.0, 500.0, 160.0, 0.20, 6);
-        EconomyPlan.Band nanDrop = new EconomyPlan.Band(anchor, 1000.0, 300.0, 500.0, 160.0, Double.NaN, 6);
-        EconomyPlan.Band nanShop = new EconomyPlan.Band(anchor, 1000.0, Double.NaN, 500.0, 160.0, 0.20, 6);
-        EconomyPlan.Band infEnhance = new EconomyPlan.Band(
-            anchor, 1000.0, 300.0, Double.POSITIVE_INFINITY, 160.0, 0.20, 6);
-        fails(ArithmeticException.class, () -> EconomyPlan.checkBand(nanInflow), "checkBand 拒绝 NaN inflow");
-        fails(ArithmeticException.class, () -> EconomyPlan.checkBand(zeroInflow), "checkBand 拒绝 0 inflow");
-        fails(ArithmeticException.class, () -> EconomyPlan.checkBand(nanDrop), "checkBand 拒绝 NaN dropRate");
-        fails(ArithmeticException.class, () -> EconomyPlan.checkBand(nanShop), "checkBand 拒绝 NaN shop");
-        fails(ArithmeticException.class, () -> EconomyPlan.checkBand(infEnhance), "checkBand 拒绝 Infinity enhance");
+        fails(IllegalArgumentException.class,
+            () -> new EconomyPlan.Band(anchor, Double.NaN, 300.0, 500.0, 160.0, 0.20, 6),
+            "Band 构造器拒绝 NaN inflow");
+        fails(IllegalArgumentException.class,
+            () -> new EconomyPlan.Band(anchor, 0.0, 300.0, 500.0, 160.0, 0.20, 6),
+            "Band 构造器拒绝 0 inflow");
+        fails(IllegalArgumentException.class,
+            () -> new EconomyPlan.Band(anchor, 1000.0, 300.0, 500.0, 160.0, Double.NaN, 6),
+            "Band 构造器拒绝 NaN dropRate");
+        fails(IllegalArgumentException.class,
+            () -> new EconomyPlan.Band(anchor, 1000.0, Double.NaN, 500.0, 160.0, 0.20, 6),
+            "Band 构造器拒绝 NaN shop");
+        fails(IllegalArgumentException.class,
+            () -> new EconomyPlan.Band(anchor, 1000.0, 300.0, Double.POSITIVE_INFINITY, 160.0, 0.20, 6),
+            "Band 构造器拒绝 Infinity enhance");
+
+        EconomyPlan.Band lowDropBand = new EconomyPlan.Band(anchor, 1000.0, 300.0, 500.0, 160.0, 0.01, 6);
+        fails(ArithmeticException.class, () -> EconomyPlan.checkBand(lowDropBand),
+            "checkBand 拒绝低于保底前自然掉落阈值的解");
 
         EconomyPlan.Band decoded = EconomyPlan.decode(anchor, validDecisionVector());
         EconomyPlan.checkBand(decoded);
@@ -96,7 +115,6 @@ public final class EquilibriumNanGuardRegression {
     }
 
     private static void testEconomyPlanCertificateAndTailGates() {
-        EconomyPlan.Anchor anchor = sampleAnchor();
         check(!EconomyPlan.requiresTailCut(0.03), "良态尾部净流入占比应通过门禁");
 
         RevisedSimplex.Solution nanKktSolution = new RevisedSimplex.Solution(
@@ -110,10 +128,8 @@ public final class EquilibriumNanGuardRegression {
         fails(ArithmeticException.class, () -> EconomyPlan.verifyCertifiedSolution(infKktSolution),
             "certifiedSolution 拒绝 kkt=Infinity 的伪 OPTIMAL");
 
-        EconomyPlan.Band nanInflow = new EconomyPlan.Band(anchor, Double.NaN, 300.0, 500.0, 160.0, 0.20, 6);
-        double propagatedTail = EconomyPlan.upperExpectedNetShare(nanInflow, new double[]{1.0});
-        fails(ArithmeticException.class, () -> EconomyPlan.requiresTailCut(propagatedTail),
-            "optimizeWithTailCuts 尾部检查拒绝传播的 NaN");
+        fails(ArithmeticException.class, () -> EconomyPlan.requiresTailCut(Double.NaN),
+            "optimizeWithTailCuts 尾部检查拒绝 NaN");
         fails(ArithmeticException.class, () -> EconomyPlan.requiresTailCut(Double.POSITIVE_INFINITY),
             "optimizeWithTailCuts 尾部检查拒绝 Infinity");
     }
@@ -139,9 +155,9 @@ public final class EquilibriumNanGuardRegression {
         CareerMonteCarlo.Report infNetShare = new CareerMonteCarlo.Report(
             100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
             List.of(healthyBand), 4000.0, 3880.0, Double.POSITIVE_INFINITY, 10.0);
-        fails(ArithmeticException.class, () -> EconomyWorkbench.checkPrimaryRun(nanNetShare),
+        fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(nanNetShare),
             "checkPrimaryRun 拒绝 netShare=NaN");
-        fails(ArithmeticException.class, () -> EconomyWorkbench.checkPrimaryRun(infNetShare),
+        fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(infNetShare),
             "checkPrimaryRun 拒绝 netShare=Infinity");
 
         CareerMonteCarlo.Quantile nanQuantile = new CareerMonteCarlo.Quantile(
@@ -153,7 +169,7 @@ public final class EquilibriumNanGuardRegression {
         CareerMonteCarlo.Report nanQuantileReport = new CareerMonteCarlo.Report(
             100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
             List.of(nanQuantileBand), 4000.0, 3880.0, 0.03, 10.0);
-        fails(ArithmeticException.class, () -> EconomyWorkbench.checkPrimaryRun(nanQuantileReport),
+        fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(nanQuantileReport),
             "checkPrimaryRun 拒绝 relativeQuantileError=NaN");
 
         CareerMonteCarlo.Quantile infQuantile = new CareerMonteCarlo.Quantile(
@@ -165,8 +181,217 @@ public final class EquilibriumNanGuardRegression {
         CareerMonteCarlo.Report infQuantileReport = new CareerMonteCarlo.Report(
             100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
             List.of(infQuantileBand), 4000.0, 3880.0, 0.03, 10.0);
-        fails(ArithmeticException.class, () -> EconomyWorkbench.checkPrimaryRun(infQuantileReport),
+        fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(infQuantileReport),
             "checkPrimaryRun 拒绝 relativeQuantileError=Infinity");
+
+        testC24CombinedNonFiniteAndWriteRowGuards(passingMetric, passingQuantile, healthyBand);
+    }
+
+    private static void testC24CombinedNonFiniteAndWriteRowGuards(CareerMonteCarlo.Metric passingMetric,
+                                                                  CareerMonteCarlo.Quantile passingQuantile,
+                                                                  CareerMonteCarlo.BandMetrics healthyBand) {
+        CareerMonteCarlo.Metric infReductionMetric = new CareerMonteCarlo.Metric(
+            100.0, 100.0, 100.0, 0.0005, 0.1, 0.04, Double.POSITIVE_INFINITY, 2.0);
+        CareerMonteCarlo.BandMetrics c24Band = new CareerMonteCarlo.BandMetrics(
+            infReductionMetric, passingMetric, passingMetric, passingMetric,
+            4.0, 4.0, 6, 1000.0, 970.0, Double.NaN, 100.0, 0.0, 10.0, 10.0,
+            List.of(passingQuantile));
+        CareerMonteCarlo.Report c24Report = new CareerMonteCarlo.Report(
+            100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
+            List.of(c24Band), Double.POSITIVE_INFINITY, Double.NaN, 0.03, Double.NaN);
+        fails(IllegalStateException.class, () -> EconomyWorkbench.validateReportFinite(c24Report),
+            "C24: validateReportFinite 拒绝含 +Infinity 方差缩减比与 NaN 统计字段的 Report");
+        fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(c24Report),
+            "C24: checkPrimaryRun 拒绝含 +Infinity 方差缩减比与 NaN 统计字段的 Report");
+
+        CareerMonteCarlo.BandMetrics infReductionOnlyBand = new CareerMonteCarlo.BandMetrics(
+            infReductionMetric, passingMetric, passingMetric, passingMetric,
+            4.0, 4.0, 6, 1000.0, 970.0, 0.03, 100.0, 0.0, 10.0, 10.0,
+            List.of(passingQuantile));
+        CareerMonteCarlo.Report infReductionOnlyReport = new CareerMonteCarlo.Report(
+            100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
+            List.of(infReductionOnlyBand), 4000.0, 3880.0, 0.03, 10.0);
+        fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(infReductionOnlyReport),
+            "checkPrimaryRun 拒绝 combinedVarianceReduction=+Infinity");
+
+        CareerMonteCarlo.Report nanMeanSinkReport = new CareerMonteCarlo.Report(
+            100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
+            List.of(healthyBand), 4000.0, Double.NaN, 0.03, 10.0);
+        fails(IllegalStateException.class, () -> EconomyWorkbench.validateReportFinite(nanMeanSinkReport),
+            "validateReportFinite 拒绝 meanSink=NaN");
+
+        check(EconomyWorkbench.validateCareers(EconomyWorkbench.MAX_CAREERS) == EconomyWorkbench.MAX_CAREERS,
+            "validateCareers 允许等于上限的偶数样本量");
+        fails(IllegalArgumentException.class,
+            () -> EconomyWorkbench.validateCareers(EconomyWorkbench.MAX_CAREERS + 2),
+            "validateCareers 拒绝超过上限的样本量");
+        fails(IllegalArgumentException.class, () -> EconomyWorkbench.validateCareers(5),
+            "validateCareers 拒绝奇数样本量");
+
+        assertWriteRowRejects("SUMMARY", Double.NaN);
+        assertWriteRowRejects("SUMMARY", Double.POSITIVE_INFINITY);
+        assertWriteRowRejects("SUMMARY", Double.NEGATIVE_INFINITY);
+        assertWriteRowRejects("SUMMARY", Float.NaN);
+        assertWriteRowRejects("SUMMARY", Float.POSITIVE_INFINITY);
+        StringWriter okBuffer = new StringWriter();
+        try (BufferedWriter writer = new BufferedWriter(okBuffer)) {
+            EconomyWorkbench.writeRow(writer, "SUMMARY", 100, 0.03, 1.5f);
+        } catch (IOException error) {
+            throw new AssertionError("正常 writeRow 不应抛出 IOException", error);
+        }
+        check(okBuffer.toString().startsWith("SUMMARY\t100\t0.03\t1.5"),
+            "正常 writeRow 应保持 TSV 格式不变");
+    }
+
+    private static void assertWriteRowRejects(Object... cells) {
+        StringWriter buffer = new StringWriter();
+        fails(IllegalStateException.class, () -> {
+            try (BufferedWriter writer = new BufferedWriter(buffer)) {
+                EconomyWorkbench.writeRow(writer, cells);
+            } catch (IOException error) {
+                throw new AssertionError("writeRow 有限性拒绝测试不应触发 IOException", error);
+            }
+        }, "writeRow 必须拒绝非有限浮点单元格");
+        check(buffer.toString().isEmpty(), "writeRow 拒绝非有限行时不得写出半行脏数据");
+    }
+
+    private static void testLootTuningBoundsGuards() {
+        check(WorldTuning.MIN_SMART_PERCENT == 50 && WorldTuning.MAX_SMART_PERCENT == 95,
+            "WorldTuning smartPercent 权威边界应为 [50, 95]");
+        check(WorldTuning.MIN_PITY_LIMIT == 3 && WorldTuning.MAX_PITY_LIMIT == 100,
+            "WorldTuning pityLimit 权威边界应为 [3, 100]");
+
+        int[][] invalidPairs = {
+            {-1000, -500},
+            {2, 75},
+            {101, 75},
+            {12, 49},
+            {12, 96},
+            {Integer.MAX_VALUE, 75},
+            {12, Integer.MAX_VALUE},
+            {Integer.MAX_VALUE, Integer.MAX_VALUE}
+        };
+        CareerInputs validInputs = sampleCareerInputs();
+        fails(NullPointerException.class, () -> EconomyPlan.solve(null, 12, 75),
+            "EconomyPlan.solve 必须拒绝 null CareerInputs");
+        for (int[] pair : invalidPairs) {
+            int pity = pair[0];
+            int bias = pair[1];
+            fails(IllegalArgumentException.class, () -> WorldTuning.validateLootTuning(bias, pity),
+                "WorldTuning.validateLootTuning 必须拒绝越界配置 pity=" + pity + ", bias=" + bias);
+            fails(IllegalArgumentException.class, () -> EconomyPlan.solve(validInputs, pity, bias),
+                "EconomyPlan.solve 必须拒绝越界配置 pity=" + pity + ", bias=" + bias);
+        }
+
+        int[][] validPairs = {
+            {3, 50},
+            {12, 75},
+            {100, 95}
+        };
+        for (int[] pair : validPairs) {
+            int pity = pair[0];
+            int bias = pair[1];
+            WorldTuning.validateLootTuning(bias, pity);
+            assertions++;
+            WorldTuning tuning = new WorldTuning(60, 48, 44, 48, bias, pity, 15, 6);
+            check(tuning.smartPercent() == bias && tuning.pityLimit() == pity,
+                "WorldTuning 构造器应接受合法边界 pity=" + pity + ", bias=" + bias);
+            EconomyPlan.Plan plan = EconomyPlan.solve(validInputs, pity, bias);
+            check(plan.bands().size() == CareerInputs.BRACKETS,
+                "EconomyPlan.solve 应接受合法边界并求解 pity=" + pity + ", bias=" + bias);
+        }
+
+        testEconomyWorkbenchCliRejectsInvalidLootBounds(validInputs);
+    }
+
+    private static void testEconomyWorkbenchCliRejectsInvalidLootBounds(CareerInputs inputs) {
+        Path tempDir = null;
+        try {
+            tempDir = Files.createTempDirectory("economy-workbench-bounds-");
+            Path catalogDir = Files.createDirectory(tempDir.resolve("catalog"));
+            writeCatalogFixture(catalogDir, inputs);
+            Path configFile = tempDir.resolve("bad-config.properties");
+            Files.writeString(configFile,
+                "singleplayer.rebalance.loot.pity-limit=-1000\n"
+                    + "singleplayer.rebalance.loot.smart-percent=-500\n");
+            Path outputDir = tempDir.resolve("out");
+            fails(IllegalArgumentException.class, () -> runWorkbench(catalogDir, configFile, outputDir),
+                "EconomyWorkbench.main 必须拒绝负数越界配置");
+            check(!Files.exists(outputDir), "越界配置失败时不应创建输出目录");
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        } finally {
+            deleteRecursively(tempDir);
+        }
+    }
+
+    private static void runWorkbench(Path catalogDir, Path configFile, Path outputDir) {
+        try {
+            EconomyWorkbench.main(new String[]{
+                catalogDir.toString(), configFile.toString(), outputDir.toString(), "10", "1"
+            });
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
+    }
+
+    private static CareerInputs sampleCareerInputs() {
+        List<CareerInputs.Clear> route = new ArrayList<>();
+        int[][] segments = {
+            {1, 3}, {3, 6}, {6, 9}, {9, 12}, {12, 14}, {14, 16},
+            {16, 19}, {19, 22}, {22, 25}, {25, 28}, {28, 32}, {32, 36},
+            {36, 39}, {39, 42}, {42, 45}, {45, 48}, {48, 52}, {52, 56},
+            {56, 58}, {58, 60}, {60, 62}, {62, 64}, {64, 67}, {67, 70}
+        };
+        for (int index = 0; index < segments.length; index++) {
+            int start = segments[index][0];
+            int end = segments[index][1];
+            route.add(new CareerInputs.Clear(
+                start, end, "STAGE_" + index, start, 1000L, 1000, 1000, 0.5, 2, 1000, 20, 2000));
+        }
+        List<CareerInputs.Gear> gear = List.of(
+            new CareerInputs.Gear(15, 1, "RARE", "GEAR_15", 1, 10, 5, 2),
+            new CareerInputs.Gear(35, 1, "RARE", "GEAR_35", 1, 10, 5, 2),
+            new CareerInputs.Gear(55, 1, "RARE", "GEAR_55", 1, 10, 5, 2),
+            new CareerInputs.Gear(70, 1, "RARE", "GEAR_70", 1, 10, 5, 2));
+        return new CareerInputs(route, gear);
+    }
+
+    private static void writeCatalogFixture(Path catalogDir, CareerInputs inputs) throws IOException {
+        StringBuilder routeTsv = new StringBuilder(
+            "level\tachieved\tstage\tstageLevel\txp\tlow\thigh\tprobability\tdraws\tbonus\tstones\tseconds\n");
+        for (CareerInputs.Clear clear : inputs.route()) {
+            routeTsv.append(clear.start()).append('\t').append(clear.end()).append('\t')
+                .append(clear.stage()).append('\t').append(clear.stageLevel()).append('\t')
+                .append(clear.xp()).append('\t').append(clear.low()).append('\t')
+                .append(clear.high()).append('\t').append(clear.cardChance()).append('\t')
+                .append(clear.draws()).append('\t').append(clear.bonus()).append('\t')
+                .append(clear.stones()).append('\t').append(clear.seconds()).append('\n');
+        }
+        Files.writeString(catalogDir.resolve("route.tsv"), routeTsv.toString());
+
+        StringBuilder gearTsv = new StringBuilder(
+            "itemLevel\ttarget\tgrade\titem\tsamples\tsalvageGold\trepairFixtureGold\tsalvageStones\n");
+        for (CareerInputs.Gear gear : inputs.equipment()) {
+            gearTsv.append(gear.level()).append('\t').append(gear.target()).append('\t')
+                .append(gear.grade()).append('\t').append(gear.item()).append('\t')
+                .append(gear.catalogSamples()).append('\t').append(gear.salvageGold()).append('\t')
+                .append(gear.repairFixtureGold()).append('\t').append(gear.salvageStones()).append('\n');
+        }
+        Files.writeString(catalogDir.resolve("gear.tsv"), gearTsv.toString());
+    }
+
+    private static void deleteRecursively(Path root) {
+        if (root == null || !Files.exists(root)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(root)) {
+            for (Path path : walk.sorted(Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(path);
+            }
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
     }
 
     private static EconomyPlan.Anchor sampleAnchor() {

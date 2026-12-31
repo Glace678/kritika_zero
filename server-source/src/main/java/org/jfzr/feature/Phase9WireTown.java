@@ -9,10 +9,13 @@ import static org.jfzr.feature.Phase9Endgame.*;
 import java.sql.*;
 import java.util.*;
 import org.jfzr.protocol.*;
+import org.jfzr.util.TextSanitizer;
 
 final class Phase9WireTown {
   private static final int MAX_PETITION_TITLE_LEN = 120;
+  private static final int MAX_PETITION_TITLE_UTF8_BYTES = 360;
   private static final int MAX_PETITION_CONTENT_LEN = 2000;
+  private static final int MAX_PETITION_CONTENT_UTF8_BYTES = 6000;
   private static final int MAX_PETITION_CATEGORY = 100;
 
   private Phase9WireTown() {}
@@ -31,12 +34,11 @@ final class Phase9WireTown {
                 && content != null
                 && !title.isBlank()
                 && !content.isBlank()
-                && title.length() <= MAX_PETITION_TITLE_LEN
-                && content.length() <= MAX_PETITION_CONTENT_LEN
-                && title.indexOf('\0') < 0
-                && content.indexOf('\0') < 0
                 && category >= 0
                 && category <= MAX_PETITION_CATEGORY);
+        TextSanitizer.validateText(title, MAX_PETITION_TITLE_LEN, MAX_PETITION_TITLE_UTF8_BYTES);
+        TextSanitizer.validateText(
+            content, MAX_PETITION_CONTENT_LEN, MAX_PETITION_CONTENT_UTF8_BYTES, true);
         require(
             one(
                     connection,

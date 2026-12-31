@@ -8,21 +8,40 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.sql.Types;
+import java.util.Locale;
 import java.util.Objects;
+import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.feature.WriteTxn;
 
 final class StageEntryHistory {
+  private static final String CREATE_ENTRY_INDEX_SQL =
+      "CREATE INDEX IF NOT EXISTS idx_character_dungeon_entry_char_id"
+          + " ON character_dungeon_entry(character_id, id DESC)";
+  private static final String ENTRY_TABLE_EXISTS_SQL =
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='character_dungeon_entry' LIMIT 1";
+  private static final WeakHashMap<Database, IndexState> INDEX_STATES = new WeakHashMap<>();
   private static final String LAST_DEPARTURE = """
       FROM character_dungeon_entry
       WHERE character_id=? AND origin_village IS NOT NULL AND origin_village<>''
       ORDER BY id DESC LIMIT 1
       """;
   private final Database database;
+  private final IndexState indexState;
 
   StageEntryHistory(Database database) {
     this.database = database;
+    this.indexState = indexStateFor(database);
+  }
+
+  private static synchronized IndexState indexStateFor(Database database) {
+    return INDEX_STATES.computeIfAbsent(database, ignored -> new IndexState());
+  }
+
+  private void ensureIndex() {
+    indexState.ensure(database);
   }
 
   public void recordEntry(long character, String stage, String difficulty, String village) {
@@ -34,6 +53,7 @@ final class StageEntryHistory {
     if (point != null && (point.characterId() != character || !point.village().equals(village))) {
       throw new IllegalArgumentException("Departure point belongs to another character or village");
     }
+    ensureIndex();
     String sql = """
         INSERT INTO character_dungeon_entry(
             character_id,stage_id,difficulty,origin_village,origin_sector,origin_x,origin_y,origin_z)
@@ -70,6 +90,7 @@ final class StageEntryHistory {
   }
 
   public StageLicenseDao.ReturnPoint latestOriginPoint(long character, String village) {
+    ensureIndex();
     String sql = "SELECT origin_village,origin_sector,origin_x,origin_y,origin_z " + LAST_DEPARTURE;
     try (var connection = database.open(); var find = connection.prepareStatement(sql)) {
       find.setLong(1, character);
@@ -86,6 +107,7 @@ final class StageEntryHistory {
   }
 
   public String latestOriginVillage(long character) {
+    ensureIndex();
     String sql = "SELECT origin_village " + LAST_DEPARTURE;
     try (var connection = database.open(); var find = connection.prepareStatement(sql)) {
       find.setLong(1, character);
@@ -126,5 +148,63 @@ final class StageEntryHistory {
   private static float coordinate(ResultSet row, int column) throws SQLException {
     Object stored = row.getObject(column);
     return stored instanceof Number number ? number.floatValue() : Float.NaN;
+  }
+
+  private static final class IndexState {
+    private volatile boolean ensured;
+
+    void ensure(Database database) {
+      if (!ensured) {
+        ensureOnce(database);
+      }
+    }
+
+    private synchronized void ensureOnce(Database database) {
+      if (ensured) {
+        return;
+      }
+      try (Connection connection = database.open()) {
+        if (!entryTableExists(connection)) {
+          return;
+        }
+        if (database.isReadOnlySnapshot()) {
+          ensured = true;
+          return;
+        }
+        createEntryIndex(connection);
+        ensured = true;
+      } catch (SQLException failure) {
+        if (isReadOnlyError(failure)) {
+          ensured = true;
+          return;
+        }
+        throw new IllegalStateException("Ensure dungeon entry index failed", failure);
+      }
+    }
+
+    private static boolean entryTableExists(Connection connection) throws SQLException {
+      try (Statement statement = connection.createStatement();
+          ResultSet rows = statement.executeQuery(ENTRY_TABLE_EXISTS_SQL)) {
+        return rows.next();
+      }
+    }
+
+    private static void createEntryIndex(Connection connection) throws SQLException {
+      try (WriteTxn txn = new WriteTxn(connection);
+          Statement statement = connection.createStatement()) {
+        statement.execute(CREATE_ENTRY_INDEX_SQL);
+        txn.commit();
+      }
+    }
+
+    private static boolean isReadOnlyError(SQLException failure) {
+      for (Throwable current = failure; current != null; current = current.getCause()) {
+        String message = current.getMessage();
+        if (message != null && message.toLowerCase(Locale.ROOT).contains("readonly")) {
+          return true;
+        }
+      }
+      return false;
+    }
   }
 }

@@ -30,7 +30,7 @@ public final class ReviveDao {
       try {
         return executeClaim(connection, tx, id, run, death);
       } catch (Exception failure) {
-        tx.execute("ROLLBACK");
+        TransactionRollback.statement(tx, failure);
         throw failure;
       }
     } catch (SQLException sqlFailure) {

@@ -138,9 +138,21 @@ public final class P12WaveHandlers {
       Map<String, Object> overrides,
       java.util.concurrent.atomic.AtomicBoolean stockWalletDirty,
       java.util.List<FeatureDb.InventoryChange> acquiredItems) {
+    collectStockSync(overrides, stockWalletDirty, null, acquiredItems);
+  }
+
+  static void collectStockSync(
+      Map<String, Object> overrides,
+      java.util.concurrent.atomic.AtomicBoolean stockWalletDirty,
+      java.util.concurrent.atomic.AtomicBoolean stockCashDirty,
+      java.util.List<FeatureDb.InventoryChange> acquiredItems) {
     if (stockWalletDirty != null
         && Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY))) {
       stockWalletDirty.set(true);
+    }
+    if (stockCashDirty != null
+        && Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.STOCK_CASH_SYNC_KEY))) {
+      stockCashDirty.set(true);
     }
     if (acquiredItems != null
         && overrides.get(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY) instanceof java.util.List<?> items) {
@@ -157,11 +169,23 @@ public final class P12WaveHandlers {
       Session clientSession,
       boolean goldDirty,
       java.util.List<FeatureDb.InventoryChange> acquiredItems) {
+    syncStockAssets(context, clientSession, goldDirty, false, acquiredItems);
+  }
+
+  static void syncStockAssets(
+      org.jfzr.game.GameContext context,
+      Session clientSession,
+      boolean goldDirty,
+      boolean cashDirty,
+      java.util.List<FeatureDb.InventoryChange> acquiredItems) {
     for (FeatureDb.InventoryChange change : acquiredItems) {
       context.sendPacket(clientSession, new Packet(60812, BackpackSender.buildAcquired(change)));
     }
     if (goldDirty) {
       GoldSender.sendVerbatim(context, clientSession);
+    }
+    if (cashDirty) {
+      P12StockSyncSender.sendCashInfo(context, clientSession);
     }
   }
 

@@ -21,6 +21,7 @@ import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.data.dao.VipEffectsDao;
+import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.GuildSync;
 import org.jfzr.game.StageCombatPowerCalculator;
@@ -161,6 +162,10 @@ final class RoleSaveProjection {
                 this.ctx.database(),
                 org.jfzr.feature.P12WaveRouter.batchEngineFor(this.ctx.database())),
             (int) inputCharacter.id()));
+    lookup2.put(
+        "AvatarQuickSlotPremiumCount",
+        RoleProtocolDefaults.avatarQuickSlotPremiumCount(
+            this.ctx.database(), inputCharacter.id()));
     lookup2.put("GameLv", (long) inputCharacter.level());
     lookup2.put("GameXp", inputCharacter.exp());
     lookup2.put("Gold", inputCharacter.gold());
@@ -187,6 +192,10 @@ final class RoleSaveProjection {
     lookup2.put("ResetDaily", RoleAppearanceValues.date(currentLookup.get("daily_time")));
     lookup2.put("LastUpdateTime", RoleAppearanceValues.date(currentLookup.get("updated_at")));
     CharacterProgressionDao.State state = this.ctx.progression().state(inputCharacter.id());
+    P12ProgressionMiscService.SkillTabState skillTab =
+        P12ProgressionMiscService.loadSkillTabState(connection, (int) inputCharacter.id());
+    lookup2.put("SelectedSkillTabIndex", (long) skillTab.selectedTabIndex());
+    lookup2.put("IsExtendSkillTab", skillTab.extendSkillTab() ? 1L : 0L);
     lookup2.put("GameSps", List.of(
         RoleAppearanceValues.m("Value", (long) state.skillPoints()), RoleAppearanceValues.m("Value", 0L)));
     long tierAttackPower =

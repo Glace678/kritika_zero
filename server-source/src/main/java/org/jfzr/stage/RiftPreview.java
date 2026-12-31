@@ -5,16 +5,28 @@
 package org.jfzr.stage;
 
 import java.io.PrintStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.Locale;
 import java.util.SplittableRandom;
 
 public final class RiftPreview {
   static final int SIZE = 6;
   static final int CELLS = SIZE * SIZE;
+  public static final int MIN_FLOOR = 1;
+  public static final int MAX_FLOOR = 1000;
   private static final int ALL_TILES = 0xffff;
   private static final int[] OPEN_TILES = {0xaaaa, 0xcccc, 0xf0f0, 0xff00};
+  private static final long GOLDEN_GAMMA = 0x9E3779B97F4A7C15L;
+  private static final long FLOOR_MIX_SALT = 0xD1B54A32D192ED03L;
+  private static final byte[] DIGEST_DOMAIN = "rift-floor-seed-v2:".getBytes(StandardCharsets.UTF_8);
+
+  public record FloorScaling(int floor, double hpMultiplier, double attackMultiplier) {}
 
   private RiftPreview() {}
 
@@ -24,15 +36,58 @@ public final class RiftPreview {
     }
     long seed = Long.parseLong(args[1]);
     int layers = Integer.parseInt(args[2]);
-    if (layers < 1 || layers > 1000) {
+    if (layers < MIN_FLOOR || layers > MAX_FLOOR) {
       throw new IllegalArgumentException("Expected 1..1000 layers");
     }
-    var seeds = new SplittableRandom(seed);
-    out.println("rift-topology-v1 " + SIZE + " " + seed);
-    for (int layer = 1; layer <= layers; layer++) {
-      long floorSeed = seeds.nextLong();
-      byte[] doors = generate(new SplittableRandom(floorSeed));
-      out.println(layer + " " + floorSeed + " " + HexFormat.of().formatHex(doors));
+    HexFormat hex = HexFormat.of();
+    out.println("rift-topology-v2 " + SIZE + " " + seed);
+    for (int layer = MIN_FLOOR; layer <= layers; layer++) {
+      long floorSeed = deriveFloorSeed(seed, layer);
+      byte[] doors = generateTopology(floorSeed);
+      FloorScaling scaling = floorScaling(layer);
+      out.printf(
+          Locale.ROOT,
+          "%d %s %s hp=%.3f atk=%.3f%n",
+          layer,
+          redactedSeedDigest(floorSeed),
+          hex.formatHex(doors),
+          scaling.hpMultiplier(),
+          scaling.attackMultiplier());
+    }
+  }
+
+  public static long deriveFloorSeed(long runSeed, int floor) {
+    validateFloor(floor);
+    long z = (runSeed + (floor * GOLDEN_GAMMA)) ^ FLOOR_MIX_SALT;
+    z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
+    z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
+    return z ^ (z >>> 31);
+  }
+
+  public static FloorScaling floorScaling(int floor) {
+    validateFloor(floor);
+    int step = floor - 1;
+    double hpMultiplier = Math.round((1.0 + step * 0.15) * 1000.0) / 1000.0;
+    double attackMultiplier = Math.round((1.0 + step * 0.08) * 1000.0) / 1000.0;
+    return new FloorScaling(floor, hpMultiplier, attackMultiplier);
+  }
+
+  public static String redactedSeedDigest(long floorSeed) {
+    try {
+      MessageDigest md = MessageDigest.getInstance("SHA-256");
+      md.update(DIGEST_DOMAIN);
+      md.update(ByteBuffer.allocate(Long.BYTES).putLong(floorSeed).array());
+      byte[] hash = md.digest();
+      return "sha256:" + HexFormat.of().formatHex(hash, 0, 8);
+    } catch (NoSuchAlgorithmException unavailable) {
+      throw new IllegalStateException("SHA-256 algorithm unavailable", unavailable);
+    }
+  }
+
+  private static void validateFloor(int floor) {
+    if (floor < MIN_FLOOR || floor > MAX_FLOOR) {
+      throw new IllegalArgumentException(
+          "Rift floor must be in range " + MIN_FLOOR + ".." + MAX_FLOOR + ": " + floor);
     }
   }
 
