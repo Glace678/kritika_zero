@@ -264,9 +264,24 @@ public final class P12AttendanceRouletteRegression {
       // Day 1 spin credits gold and inventory item atomically.
       Map<String, Object> day1 =
           call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
+      P12AttendanceRouletteService.RouletteReward day1Reward =
+          P12AttendanceRouletteService.rewardForPosition(1);
       check(intVal(day1, "Result") == 0, "stock day1 Result=0");
       check(Boolean.TRUE.equals(day1.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)), "gold sync flag");
-      long expectedGold = 1000L + P12AttendanceRouletteService.rewardForPosition(1).gold();
+      check(
+          !day1.containsKey(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY),
+          "stock day1 does not set duplicate STOCK_ITEMS_SYNC_KEY");
+      check(
+          day1.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> slots
+              && !slots.isEmpty()
+              && slots.stream()
+                  .filter(P12StockSaveBridge.InventorySlotSync.class::isInstance)
+                  .map(P12StockSaveBridge.InventorySlotSync.class::cast)
+                  .mapToInt(P12StockSaveBridge.InventorySlotSync::acquiredDelta)
+                  .sum()
+                  == day1Reward.count(),
+          "stock day1 sets non-empty STOCK_INVENTORY_SYNC_KEY with matching acquiredDelta");
+      long expectedGold = 1000L + day1Reward.gold();
       check(
           scalarInt(db, "SELECT gold FROM game_character WHERE id=6001") == (int) expectedGold,
           "stock gold credited");
@@ -275,22 +290,47 @@ public final class P12AttendanceRouletteRegression {
                   db,
                   "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=6001"
                       + " AND item_id='Event_Bind_EnhanceStone'")
-              == P12AttendanceRouletteService.rewardForPosition(1).count(),
+              == day1Reward.count(),
           "stock item credited");
       check(
           "STOCK_INVENTORY_AND_WALLET".equals(
               scalarText(db, "SELECT delivery_mode FROM p12_attendance_roulette_reward_log")),
           "delivery_mode=STOCK_INVENTORY_AND_WALLET");
 
+      // Same-day duplicate spin must not set inventory or gold sync keys.
+      Map<String, Object> dup =
+          call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
+      check(
+          intVal(dup, "Result") == P12AttendanceRouletteService.RESULT_ALREADY_ATTENDED_TODAY,
+          "stock same-day duplicate returns Result=2");
+      check(
+          !dup.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+          "stock duplicate does not set STOCK_INVENTORY_SYNC_KEY");
+      check(
+          !dup.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+          "stock duplicate does not set STOCK_GOLD_SYNC_KEY");
+
       // Day 2: maxPossessionLimit = 1 is already reached -> RewardInventory.Full rolls back gold + state.
       clock.advanceDays(1);
+      Map<String, Object> day2Overrides = new LinkedHashMap<>();
       boolean rejected = false;
       try {
-        call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
+        service.handle(
+            dao,
+            actorId,
+            P12EventSessionService.OP_EVENT_ATTEND_ROULETTE,
+            new Packet(P12EventSessionService.OP_EVENT_ATTEND_ROULETTE, EMPTY),
+            day2Overrides);
       } catch (BusinessRejectionException expected) {
         rejected = true;
       }
       check(rejected, "full inventory rejects day2 spin");
+      check(
+          !day2Overrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+          "full inventory rollback does not set STOCK_INVENTORY_SYNC_KEY");
+      check(
+          !day2Overrides.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+          "full inventory rollback does not set STOCK_GOLD_SYNC_KEY");
       check(
           scalarInt(db, "SELECT gold FROM game_character WHERE id=6001") == (int) expectedGold,
           "full inventory rolled back gold");
