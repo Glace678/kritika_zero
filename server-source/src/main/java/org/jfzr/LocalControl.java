@@ -61,6 +61,7 @@ final class LocalControl implements AutoCloseable {
   private final Path state;
   private final Path lockPath;
   private final FileChannel ownership;
+  private final Object lockFileKey;
   private final String token;
   private final byte[] tokenBytes;
   private final Runnable stop;
@@ -107,9 +108,11 @@ final class LocalControl implements AutoCloseable {
     ownership = openLockChannel(lockPath);
     ServerSocket opened = null;
     boolean lockAcquired = false;
+    Object acquiredLockFileKey = null;
     try {
       acquireOwnershipLock();
       lockAcquired = true;
+      acquiredLockFileKey = readLockFileKey(lockPath);
       validateNoSymlinkAncestors(state);
       validateRegularOrMissing(lockPath);
       validateRegularOrMissing(state);
@@ -118,9 +121,10 @@ final class LocalControl implements AutoCloseable {
       server = opened;
       writeStateFile(parent);
     } catch (IOException | RuntimeException ex) {
-      closeAfterFailedStart(opened, lockAcquired, ex);
+      closeAfterFailedStart(opened, lockAcquired, acquiredLockFileKey, ex);
       throw ex;
     }
+    this.lockFileKey = acquiredLockFileKey;
     workers = createWorkerPool();
     Thread thread = new Thread(this::serve, "local-control");
     thread.setDaemon(true);
@@ -137,38 +141,11 @@ final class LocalControl implements AutoCloseable {
     }
   }
 
-  private void publishStateFile(Path parent) throws IOException {
-    Path temporary = Files.createTempFile(parent, ".control-", ".tmp");
-    try {
-      applyOwnerOnlyPermissions(temporary, FILE_PERMISSIONS);
-      String json =
-          "{\"pid\":"
-              + ProcessHandle.current().pid()
-              + ",\"port\":"
-              + server.getLocalPort()
-              + ",\"token\":\""
-              + token
-              + "\"}";
-      Files.writeString(temporary, json, StandardCharsets.UTF_8);
-      rejectSymbolicLink(state);
-      moveStateFile(temporary, state);
-      applyOwnerOnlyPermissions(state, FILE_PERMISSIONS);
-    } finally {
-      Files.deleteIfExists(temporary);
-    }
-  }
-
   private static void moveStateFile(Path source, Path target) throws IOException {
     try {
       Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     } catch (AtomicMoveNotSupportedException fallback) {
       Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
-    }
-  }
-
-  private static void rejectSymbolicLink(Path path) throws IOException {
-    if (path != null && Files.isSymbolicLink(path)) {
-      throw new IOException("Control path must not be a symbolic link");
     }
   }
 
@@ -324,8 +301,19 @@ final class LocalControl implements AutoCloseable {
     }
   }
 
+  private static Object readLockFileKey(Path path) throws IOException {
+    BasicFileAttributes attrs = readAttributesNoFollow(path);
+    if (attrs == null || attrs.isSymbolicLink() || !attrs.isRegularFile()) {
+      return null;
+    }
+    return attrs.fileKey();
+  }
+
   private void closeAfterFailedStart(
-      ServerSocket opened, boolean lockAcquired, Throwable startupFailure) {
+      ServerSocket opened,
+      boolean lockAcquired,
+      Object acquiredLockFileKey,
+      Throwable startupFailure) {
     try {
       if (opened != null) {
         opened.close();
@@ -335,10 +323,7 @@ final class LocalControl implements AutoCloseable {
     }
     if (lockAcquired) {
       try {
-        BasicFileAttributes attrs = readAttributesNoFollow(lockPath);
-        if (attrs != null && !attrs.isSymbolicLink() && attrs.isRegularFile()) {
-          Files.deleteIfExists(lockPath);
-        }
+        deleteLockFileIfSafe(acquiredLockFileKey);
       } catch (IOException cleanupFailure) {
         startupFailure.addSuppressed(cleanupFailure);
       }
@@ -347,16 +332,6 @@ final class LocalControl implements AutoCloseable {
       ownership.close();
     } catch (IOException cleanupFailure) {
       startupFailure.addSuppressed(cleanupFailure);
-    }
-
-    if (lockAcquired) {
-      try {
-        if (!Files.isSymbolicLink(lockPath)) {
-          Files.deleteIfExists(lockPath);
-        }
-      } catch (IOException cleanupFailure) {
-        startupFailure.addSuppressed(cleanupFailure);
-      }
     }
   }
 
@@ -709,22 +684,18 @@ final class LocalControl implements AutoCloseable {
       warnCleanup("state file", failure);
     } finally {
       try {
-        deleteLockFileIfSafe();
+        deleteLockFileIfSafe(lockFileKey);
       } catch (IOException failure) {
-        warnCleanup("owner lock file", failure);
+        log.log(
+            System.Logger.Level.DEBUG,
+            "Local control cleanup (owner lock file): {0}",
+            failure.getClass().getSimpleName());
       } finally {
         try {
           ownership.close();
         } catch (IOException failure) {
           warnCleanup("owner lock", failure);
         }
-      }
-      try {
-        if (!Files.isSymbolicLink(lockPath)) {
-          Files.deleteIfExists(lockPath);
-        }
-      } catch (IOException failure) {
-        warnCleanup("lock file", failure);
       }
     }
   }
@@ -759,13 +730,17 @@ final class LocalControl implements AutoCloseable {
     }
   }
 
-  private void deleteLockFileIfSafe() throws IOException {
+  private void deleteLockFileIfSafe(Object expectedFileKey) throws IOException {
     BasicFileAttributes attrs = readAttributesNoFollow(lockPath);
     if (attrs == null) {
       return;
     }
     if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
       warnCleanup("owner lock file", "skipped unsafe lock file");
+      return;
+    }
+    if (expectedFileKey != null && !expectedFileKey.equals(attrs.fileKey())) {
+      warnCleanup("owner lock file", "skipped replaced lock file");
       return;
     }
     Files.deleteIfExists(lockPath);
