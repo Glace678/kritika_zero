@@ -418,6 +418,9 @@ public final class StageSectorRouter {
     clientSession.pendingLoadEndBody(
         CombatHandler.buildChangeSectorLoadEnd(
             clientSession.playerSerial(), spawn[0], spawn[1], spawn[2], spawn[3], 0.0F, spawn[4]));
+    if (!wasCleared && !clientSession.villageEntry()) {
+      game.questSync.dispatchSectorCinematic(clientSession, false);
+    }
     logTransfer(currentStage, combatSector, gateName, destination, wasCleared);
   }
 

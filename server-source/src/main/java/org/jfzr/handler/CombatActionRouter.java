@@ -16,6 +16,7 @@ import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.MonsterExperienceSync;
 import org.jfzr.game.MonsterLootSync;
+import org.jfzr.game.QuestSceneSync;
 import org.jfzr.game.ReviveSync;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.protocol.CombatHandler;
@@ -537,6 +538,11 @@ public final class CombatActionRouter {
   }
 
   static void sendWarpGateOpen(GameHandler game, Session clientSession, String trigger) {
+    sendWarpGateOpen(game, clientSession, trigger, true);
+  }
+
+  static void sendWarpGateOpen(
+      GameHandler game, Session clientSession, String trigger, boolean freshClear) {
     if (GameHandler.OFFICIAL_ONLY) {
       log.info(
           "[Game] \uff08Phase 1\uff1a\u8df3\u8fc7\u81ea\u52a0\u5e27"
@@ -545,22 +551,29 @@ public final class CombatActionRouter {
       return;
     }
 
+    String moviePath = QuestSceneSync.sectorClearMoviePath(game.ctx, clientSession, freshClear);
     game.ctx.sendPacket(
-        clientSession, new Packet(15710, CombatHandler.buildSectorClear(0, "", false)));
+        clientSession, new Packet(15710, CombatHandler.buildSectorClear(0, moviePath, false)));
     game.ctx.sendPacket(
         clientSession,
         new Packet(17361, CombatHandler.buildEnableWarpGate(CombatHandler.WARP_GATE_RESULT)));
-    String currentStage = clientSession.currentStage();
-    List<String> sectors =
-        currentStage == null ? List.of() : game.ctx.stageInfos().sectors(currentStage);
-    if (!sectors.isEmpty()
-        && sectors.stream()
-            .allMatch(
-                sectorId ->
-                    clientSession
-                        .clearedSectors()
-                        .contains(currentStage + "/" + sectorId))) {
-      game.questSync.stageEvent(clientSession, true, true);
+    if (freshClear) {
+      String currentStage = clientSession.currentStage();
+      List<String> sectors =
+          currentStage == null ? List.of() : game.ctx.stageInfos().sectors(currentStage);
+      boolean allCleared =
+          !sectors.isEmpty()
+              && sectors.stream()
+                  .allMatch(
+                      sectorId ->
+                          clientSession
+                              .clearedSectors()
+                              .contains(currentStage + "/" + sectorId));
+      if (allCleared) {
+        game.questSync.stageEvent(clientSession, true, true);
+      } else {
+        game.questSync.dispatchSectorCinematic(clientSession, true);
+      }
     }
 
     log.info(
