@@ -1913,7 +1913,9 @@ final class P12EntitlementTransactions {
     if (spentPoints <= 0L || rateBps <= 0) {
       return 0L;
     }
-    return (spentPoints * rateBps) / BPS_DENOMINATOR;
+    return Math.addExact(
+        Math.multiplyExact(spentPoints / BPS_DENOMINATOR, (long) rateBps),
+        ((spentPoints % BPS_DENOMINATOR) * rateBps) / BPS_DENOMINATOR);
   }
 
   static void ensurePointLedgerSchema(P12WaveStateDao stateDao) {

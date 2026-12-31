@@ -1692,9 +1692,10 @@ public final class GuildExpeditionService {
       throw new BusinessRejectionException("TARGET_NOT_FOUND");
     }
     try (PreparedStatement ps = conn.prepareStatement(
-        "UPDATE game_character SET dia = dia + ? WHERE id = ?")) {
+        "UPDATE game_character SET dia = dia + ? WHERE id = ? AND dia + ? <= 2147483647")) {
       ps.setLong(1, amount);
       ps.setInt(2, targetCharacterId);
+      ps.setLong(3, amount);
       if (ps.executeUpdate() != 1) {
         throw new BusinessRejectionException("TARGET_NOT_FOUND");
       }

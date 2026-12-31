@@ -155,9 +155,9 @@ final class TradeSettlement {
         refundCurrencyOrMail(conn, tradeId, row.ownerId(), row.asset(), row.amount());
       }
       if (isGold) {
-        gold += row.amount();
+        gold = Math.addExact(gold, row.amount());
       } else {
-        diamonds += row.amount();
+        diamonds = Math.addExact(diamonds, row.amount());
       }
     }
     EconomyTransaction.change(conn,

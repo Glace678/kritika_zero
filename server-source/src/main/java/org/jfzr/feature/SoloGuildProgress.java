@@ -202,14 +202,16 @@ public final class SoloGuildProgress {
         if (!rs.next()) {
           return new Progress(0, "", 0, 0);
         }
-        int cost = rs.getInt(6),
-            rank =
-                cost > 0
-                    ? Math.min(
+        int cost = rs.getInt(6);
+        int rank =
+            cost > 0
+                ? Math.max(
+                    0,
+                    Math.min(
                         rs.getInt(5),
-                        Math.multiplyExact(Math.max(0, rs.getInt(3) - 1), rs.getInt(4)) / cost)
-                    : 0;
-        return new Progress(rs.getInt(1), rs.getString(2), rank, rank * cost);
+                        Math.multiplyExact(Math.max(0, rs.getInt(3) - 1), rs.getInt(4)) / cost))
+                : 0;
+        return new Progress(rs.getInt(1), rs.getString(2), rank, Math.multiplyExact(rank, cost));
       }
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Guild progress", sqlFailure);
@@ -346,12 +348,12 @@ public final class SoloGuildProgress {
       return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(3, actor.id(), actor.playerName(), 0L);
     }
     int stepCost = Math.max(1, spec.spToLearn());
-    if (sumUsedSp(conn, actor.oid()) + stepCost > totalGuildSp(conn, actor.level())) {
+    if (Math.addExact(sumUsedSp(conn, actor.oid()), stepCost) > totalGuildSp(conn, actor.level())) {
       return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(4, actor.id(), actor.playerName(), 0L);
     }
     long baseExp = current == null ? 0L : current.expirationTimeMs();
     long nextExp = baseExp > nowMs ? baseExp : nowMs + org.jfzr.data.dao.GuildDao.skillDurationMs(conn);
-    int nextSpCost = (current == null ? 0 : current.spCost()) + stepCost;
+    int nextSpCost = Math.addExact(current == null ? 0 : current.spCost(), stepCost);
     upsertSkillState(conn, actor.oid(), skillId, nextLevel, nextSpCost, nextExp, 1, nowMs);
     return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(0, actor.id(), actor.playerName(), nextExp);
   }
