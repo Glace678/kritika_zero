@@ -1098,6 +1098,7 @@ public final class P12CombatReportRegression {
     verifyCombatReportValuesBoundaries();
     verifyAuthoritativeCriticalAndLiveNpcBackAttack();
     verifyCombatFeedbackCritPoseAirborneCombo();
+    verifyNpcFacingStabilityAndFeedbackContracts();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }
@@ -3468,11 +3469,158 @@ public final class P12CombatReportRegression {
           !org.jfzr.protocol.StageCombatCoordinator.isNpcCounterWindowActive(room, npcSerial, System.nanoTime()),
           "dead NPC counter window auto-clears");
 
-      // Sector reset clears comboCount
+      // Sector reset clears comboCount and maxCombo
       room.resetSectorClear();
+      var resetSnap =
+          org.jfzr.protocol.StageCombatCoordinator.comboSnapshot(room, System.nanoTime());
+      check(resetSnap.comboCount() == 0, "sector reset clears comboCount");
+      check(resetSnap.maxCombo() == 0, "sector reset clears maxCombo");
+    } finally {
+      deleteTree(formulaRoot);
+    }
+  }
+
+  private static void verifyNpcFacingStabilityAndFeedbackContracts() throws Exception {
+    Path formulaRoot = writeMinimalFormulaFixture();
+    try {
+      var tables = org.jfzr.combat.FormulaTables.load(formulaRoot);
+      var engine = new org.jfzr.combat.DamageFormulaEngine(tables);
+      StageCombatState room = new StageCombatState();
+      Field engineField = StageCombatState.class.getDeclaredField("damageEngine");
+      engineField.setAccessible(true);
+      engineField.set(room, engine);
+      Field levelField = StageCombatState.class.getDeclaredField("roleLevel");
+      levelField.setAccessible(true);
+      levelField.setInt(room, 1);
+      Field geometryField = StageCombatState.class.getDeclaredField("geometry");
+      geometryField.setAccessible(true);
+      var geometry = (org.jfzr.combat.EncounterGeometry) geometryField.get(room);
+
+      int playerSerial = 701;
+      int npcSerial = 801;
+      Session session = new Session("p12-facing-contract-session", null, Stage.GAME);
+      session.playerSerial(playerSerial);
+      session.identityFrameSent(true);
+      session.villageEntry(false);
+      session.scenePosition(new float[] {-15f, 0f, 0f});
+      session.sceneDirection(new float[] {1f, 0f, 0f});
+      session.actorStatusValues(
+          Map.of("MaxHp", 10000.0, "AttackPower", 1000.0, "CriticalBonusRate", -10.0));
+      session.combatPlayerHp(10000.0);
+
+      // 注册初始朝向 (+1, 0) 的怪物位于非零坐标 (10, 0, 0)，玩家绕背至 (-10, 0, 0) 面向 +X
+      byte[] spawnFrame =
+          org.jfzr.protocol.NpcSpawnCodec.encode(
+              org.jfzr.protocol.NpcSpawnCodec.wave(
+                  "JitterGoblin", "", npcSerial, 0, 10f, 0f, 1f, 0f, 0f, 10000L, 1f, 1f, 1f));
+      room.noteFrame(session, 1, org.jfzr.protocol.NpcSpawnCodec.CREATE_NPC, spawnFrame);
+      bindTestOpponent(
+          room, npcSerial, "JitterGoblin", 10000L, Map.of("AttackPower", 100.0, "Armor", 0.0));
+      room.observeMotion(
+          session,
+          new Packet(
+              P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, -15f, 0f, 0f, 100)));
+      room.observeMotion(
+          session,
+          new Packet(
+              P12CombatReports.OP_POSITION_SYNC, positionSyncBody(playerSerial, -10f, 0f, 0f, 150)));
+      check(geometry.behind(npcSerial, System.nanoTime()), "玩家在初始 (+1,0) 怪物身后应判定为背击");
+
+      // 连续发送反方向 0.05 微小抖动（<= 0.5）：不翻转朝向，但同步刷新 lootPosition
+      room.observeMotion(
+          session,
+          new Packet(
+              P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 9.95f, 0f, 0f, 200)));
+      room.observeMotion(
+          session,
+          new Packet(
+              P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 9.90f, 0f, 0f, 250)));
+      check(geometry.behind(npcSerial, System.nanoTime()), "位移 <= 0.5 的微小抖动不应翻转怪物朝向");
+      float[] jitterPos = session.lootPosition(npcSerial);
       check(
-          org.jfzr.protocol.StageCombatCoordinator.comboSnapshot(room, System.nanoTime()).comboCount() == 0,
-          "sector reset clears comboCount");
+          jitterPos != null && Math.abs(jitterPos[0] - 9.90f) < 1e-4f,
+          "微小抖动仍应同步刷新 clientSession.lootPosition");
+
+      // 发送反方向 1.0 有效位移（> 0.5）：朝向翻转为 (-1, 0)，原背后玩家变为正面
+      room.observeMotion(
+          session,
+          new Packet(
+              P12CombatReports.OP_POSITION_SYNC, positionSyncBody(npcSerial, 8.90f, 0f, 0f, 300)));
+      check(!geometry.behind(npcSerial, System.nanoTime()), "位移 > 0.5 后怪物朝向应正确翻转为 (-1,0)");
+      float[] movedPos = session.lootPosition(npcSerial);
+      check(
+          movedPos != null && Math.abs(movedPos[0] - 8.90f) < 1e-4f,
+          "有效位移后应同步刷新 clientSession.lootPosition");
+
+      // 验证 openNpcCounterWindow 持续时长生命周期与非正时长关闭
+      long baseNow = 10_000_000_000L;
+      org.jfzr.protocol.StageCombatCoordinator.openNpcCounterWindow(
+          room, npcSerial, baseNow, 500_000_000L);
+      check(
+          org.jfzr.protocol.StageCombatCoordinator.isNpcCounterWindowActive(
+              room, npcSerial, baseNow + 499_999_999L),
+          "openNpcCounterWindow 在持续时长内应保持激活");
+      check(
+          !org.jfzr.protocol.StageCombatCoordinator.isNpcCounterWindowActive(
+              room, npcSerial, baseNow + 500_000_000L),
+          "openNpcCounterWindow 到期后应自动失效");
+      org.jfzr.protocol.StageCombatCoordinator.openNpcCounterWindow(
+          room, npcSerial, baseNow, 500_000_000L);
+      org.jfzr.protocol.StageCombatCoordinator.openNpcCounterWindow(room, npcSerial, baseNow, 0L);
+      check(
+          !org.jfzr.protocol.StageCombatCoordinator.isNpcCounterWindowActive(room, npcSerial, baseNow),
+          "openNpcCounterWindow 传入非正时长应立即关闭窗口");
+
+      // 验证 drainComboUpdate 单次消费语义与跨扇区重置
+      check(
+          org.jfzr.protocol.StageCombatCoordinator.drainComboUpdate(room, System.nanoTime()) == null,
+          "初始无连击变化时 drainComboUpdate 应返回 null");
+      dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      var drainedHit =
+          org.jfzr.protocol.StageCombatCoordinator.drainComboUpdate(room, System.nanoTime());
+      check(
+          drainedHit != null && drainedHit.comboCount() == 1 && drainedHit.maxCombo() == 1,
+          "命中后 drainComboUpdate 应返回最新连击快照");
+      check(
+          org.jfzr.protocol.StageCombatCoordinator.drainComboUpdate(room, System.nanoTime()) == null,
+          "无新增变化时重复调用 drainComboUpdate 应返回 null");
+
+      dispatchAndDecodeHit(room, session, playerSerial, npcSerial);
+      var drainedDamaged =
+          org.jfzr.protocol.StageCombatCoordinator.drainComboUpdate(room, System.nanoTime());
+      check(
+          drainedDamaged != null
+              && drainedDamaged.comboCount() == 0
+              && drainedDamaged.maxCombo() == 1,
+          "玩家受击归零后 drainComboUpdate 应返回归零快照");
+      check(
+          org.jfzr.protocol.StageCombatCoordinator.drainComboUpdate(room, System.nanoTime()) == null,
+          "受击归零消费后重复调用 drainComboUpdate 应返回 null");
+
+      dispatchAndDecodeHit(room, session, npcSerial, playerSerial);
+      var preDecay =
+          org.jfzr.protocol.StageCombatCoordinator.drainComboUpdate(room, System.nanoTime());
+      check(preDecay != null && preDecay.comboCount() == 1, "再次命中应恢复连击数 1");
+      var drainedDecay =
+          org.jfzr.protocol.StageCombatCoordinator.drainComboUpdate(
+              room,
+              preDecay.lastHitNanos()
+                  + org.jfzr.protocol.StageCombatCoordinator.COMBO_DECAY_NANOS);
+      check(
+          drainedDecay != null && drainedDecay.comboCount() == 0 && drainedDecay.maxCombo() == 1,
+          "连击超时衰减后 drainComboUpdate 应返回归零快照");
+
+      room.resetSectorClear();
+      var sectorResetSnap =
+          org.jfzr.protocol.StageCombatCoordinator.comboSnapshot(room, System.nanoTime());
+      check(
+          sectorResetSnap.comboCount() == 0
+              && sectorResetSnap.maxCombo() == 0
+              && sectorResetSnap.lastHitNanos() == 0L,
+          "切换扇区后 comboCount、maxCombo 与 lastHitNanos 均应归零");
+      check(
+          org.jfzr.protocol.StageCombatCoordinator.drainComboUpdate(room, System.nanoTime()) == null,
+          "切换扇区后不应残留旧扇区连击脏状态");
     } finally {
       deleteTree(formulaRoot);
     }
