@@ -162,7 +162,7 @@ public final class AdminControlPlane implements AutoCloseable {
       SqliteWriteBatchEngine observed,
       SaveGuardianService sharedGuardian)
       throws Exception {
-    int port = Integer.getInteger("jfzr.p9.adminPort", 0);
+    int port = parseAdminPort(System.getProperty("jfzr.p9.adminPort"));
     if (port == 0) {
       return null;
     }
@@ -194,6 +194,25 @@ public final class AdminControlPlane implements AutoCloseable {
     return new AdminControlPlane(
         db, sessions, port, secrets, null, observed, writes, bind, allowCidr, adminHost,
         secureCookie, publicOrigin, trustedProxy, sharedGuardian);
+  }
+
+  private static int parseAdminPort(String raw) {
+    if (raw == null || raw.isEmpty()) {
+      return 0;
+    }
+    int start = raw.charAt(0) == '-' ? 1 : 0;
+    check(start < raw.length(), "admin_port");
+    for (int i = start; i < raw.length(); i++) {
+      char c = raw.charAt(i);
+      check(c >= '0' && c <= '9', "admin_port");
+    }
+    try {
+      int port = Integer.parseInt(raw);
+      check(port != 0 || "0".equals(raw), "admin_port");
+      return port;
+    } catch (NumberFormatException ex) {
+      throw new IllegalArgumentException("admin_port", ex);
+    }
   }
 
   private static Cidr resolveTrustedProxyCidr() {
