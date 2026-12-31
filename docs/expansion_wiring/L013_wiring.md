@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `server-source/src/main/java/org/jfzr/expansion/l013/L013CrestOwnershipResolver.java` | 只读联合校验 `p4_account_collection(account_id,'CREST',crest)` 账号级解锁权威源与角色独享 `p9_traits` 进阶读取 | 仅只读 SQLite (`game_character` / `p4_account_collection` / `p9_traits`) |
 | `server-source/src/main/java/org/jfzr/expansion/l013/L013CrestProgressionService.java` | 基于账号解锁门禁执行角色独享 `0x2267`（强化）、`0xAA10`（成长）与 `0x70E6`（重置成长）并递增角色层版本戳 | 依赖 `L013CrestOwnershipResolver`、`L013ScopedPassiveCache` |
-| `server-source/src/main/java/org/jfzr/expansion/l013/L013ScopedPassiveCache.java` | 账号共享图鉴层 `(dbFile, resourceRoot, accountId, accountEpoch)` + 角色独享纹章层 `(dbFile, resourceRoot, accountId, characterId, charEpoch)` 双层缓存与原子 `compute` CAS | 只读委派 `CollectionPassiveService.bonuses(...)` 与 `CollectionPassiveService.invalidateAccount(...)` |
+| `server-source/src/main/java/org/jfzr/expansion/l013/L013ScopedPassiveCache.java` | 账号共享图鉴/纹章进阶层 `(dbFile, resourceRoot, accountId, accountEpoch)` + 角色独享兼容层 `(dbFile, resourceRoot, accountId, characterId, charEpoch)` 双层缓存与原子 `compute` CAS | 通过 `L013CrestPassiveAggregator.baseCollectionBonuses(...)` 与 `crestAdvancementBonuses(...)` 统一产出标准战斗属性，杜绝重复累加 |
 | `server-source/src/test/java/org/jfzr/expansion/L013CrestOwnershipTest.java` | 验证角色 101 登记后同账号小号 102 执行 `0x2267`/`0xAA10`/`0x70E6`、跨账号拒绝与旧库降级 | 独立隔离 SQLite 夹具 |
 | `server-source/src/test/java/org/jfzr/expansion/L013PassiveCacheIsolationTest.java` | 16 线程交错读写/切角/版本失效压测、陈旧快照 CAS 拒绝验证、服务端重启重算零偏差校验 | 独立隔离 SQLite + 临时 XML 目录 |
 
@@ -31,9 +31,9 @@
      - `0x5B01` 成功后调用 `L013ScopedPassiveCache.shared().onCollectionChanged(accountId)`；
      - `0x2267` / `0xAA10` / `0x70E6` 成功后调用 `L013ScopedPassiveCache.shared().onCharacterCrestChanged(accountId, characterId)`。
 
-### 入口 B：角色面板属性汇总接入双层缓存
+### 入口 B：角色面板属性汇总接入双层缓存（唯一权威被动汇总入口）
 - **目标文件**：`server-source/src/main/java/org/jfzr/game/PlayerStatusCalculator.java`
-- **精确位置**：`applyCharacterBonuses(...)` 第 `340–342` 行
+- **精确位置**：`applyCharacterBonuses(...)` 第 `344–346` 行
 - **挂载动作**：
   - 将：
     ```java
@@ -47,7 +47,7 @@
         .resolveMergedBonuses(db, resourceRoot, equipmentSnapshot.characterId())
         .forEach((calculateKey4, v) -> extra.merge(calculateKey4, v, Double::sum));
     ```
-  - 说明：`L013ScopedPassiveCache` 内部只读委派 `CollectionPassiveService.bonuses(...)` 作为账号共享图鉴层，并叠加当前角色独享纹章层，通过纯函数 `mergeLayers` 杜绝重复累加。
+  - **单一汇总约束**：本入口是 L013 图鉴与纹章进阶被动（标准战斗属性 `AttackPower` / `CriticalRating` / `CriticalDamageRate` / `MaxHp`）的**唯一**面板接线点；`L013ScopedPassiveCache` 内部已通过 `L013CrestPassiveAggregator.baseCollectionBonuses(...)` 与 `crestAdvancementBonuses(...)` 完成 1x 合并，且账号指纹已覆盖 `p4_account_collection`、`p9_card_deck_summary` 与 `l013_crest_advancement`。**严禁**再在 `CollectionPassiveService.bonuses(...)` 中重复挂载 `mergeInto`。
 
 ### 入口 C：切角色登录时递增角色层版本戳
 - **目标文件**：`server-source/src/main/java/org/jfzr/session/Session.java`
@@ -196,7 +196,7 @@ if (inputPacket.opcode() == org.jfzr.expansion.l013.L013ItemCollectionRegisterHa
 ```
 
 > 说明：
-> - 上述 2 行代码将 `0xE990`（`RegisterItemCollection`）直接委派给 `L013ItemCollectionRegisterHandler.tryHandle(...)`，完整保留 `(collectionId, category, tab, slot)` 参数，在单事务 `WriteTxn` 内完成精准槽位核验、锁定/强化门槛检查、原子扣减与双分录账本写入、`p4_account_collection` 落盘、里程碑推进与 `p3_status_revision` 递增，提交后显式触发 `CollectionPassiveService.invalidateAccount(accountId)` 并通过 `ActorEquipmentStatusSync.publish(ctx, session)` 即时刷新面板。
+> - 上述 2 行代码将 `0xE990`（`RegisterItemCollection`）直接委派给 `L013ItemCollectionRegisterHandler.tryHandle(...)`，完整保留 `(collectionId, category, tab, slot)` 参数，在单事务 `WriteTxn` 内完成精准槽位核验、锁定/强化门槛检查、原子扣减与双分录账本写入、`p4_account_collection` 落盘、里程碑推进与 `p3_status_revision` 递增，提交后显式触发 `L013ScopedPassiveCache.shared().onCollectionChanged(accountId)`（同步递增账号 epoch 并失效 `CollectionPassiveService`）且通过 `ActorEquipmentStatusSync.publish(ctx, session)` 即时刷新面板。
 > - 如需在 `FeatureCommandRouter.bindFeatures(...)` 单独注册 `0xE990` 亦可直接替换为上述 `tryHandle` 委派，保持 `0x39E2` 回包格式与 `0x221A` 面板回推完全兼容。
 
 ## 3. 接线后验收命令
@@ -226,12 +226,10 @@ JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
    ```
 2. 在 `Phase9GameplayRouter.STATUS_SYNC_OPCODES` 白名单中补入纹章进阶协议号（`0x2267, 0xAA10, 0x70E6`），确保状态同步通道与在线回推一致。
 
-## 2. 被动属性汇总与面板精算接入（`CollectionPassiveService.java`）
+## 2. 被动属性汇总与面板精算接入（已统一收口至上方「入口 B」）
 
-在 `CollectionPassiveService.bonuses(Database db, String resourceRoot, long characterId)` 返回前合并 L013 纹章强化/成长阶梯被动（非递归调用）：
-```java
-return org.jfzr.expansion.l013.L013CrestPassiveAggregator.mergeInto(db, characterId, CollectionPassiveCache.resolveBonuses(db, resourceRoot, characterId));
-```
+- **无需修改 `CollectionPassiveService.java`**：被动汇总已统一收口至上方「入口 B」（`PlayerStatusCalculator.java` 调用 `L013ScopedPassiveCache.shared().resolveMergedBonuses(...)`），避免在 `PlayerStatusCalculator` 与 `CollectionPassiveService` 双路同时叠加。
+- `L013CrestPassiveAggregator.mergeInto(...)`、`aggregate(...)` 与 `projectPlayerStatus(...)` 已内置线程局部防重入哨兵与幂等标记，仅供离线精算校验或单点工具调用，严格保证 1x 叠加。
 
 ## 3. 启动建表与触发器安装（可选，Handler 首次写事务亦会幂等建表）
 

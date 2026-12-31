@@ -16,7 +16,6 @@ import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.expansion.l013.L013ItemEligibilityValidator.ValidatedSlotItem;
 import org.jfzr.expansion.l013.L013ItemEligibilityValidator.ValidationException;
-import org.jfzr.feature.CollectionPassiveService;
 import org.jfzr.feature.CollectionPassiveService.Category;
 import org.jfzr.feature.CollectionPassiveService.Entry;
 import org.jfzr.feature.EquipmentCollectionSupport.CategoryProgress;
@@ -229,7 +228,7 @@ public final class L013ItemCollectionRegisterHandler {
               connection, resourceRoot, characterId, request, entry, requiredEnhance, milestones, nowSec);
       tx.commit();
     }
-    CollectionPassiveService.invalidateAccount(committed.accountId());
+    L013ScopedPassiveCache.shared().onCollectionChanged(committed.accountId());
     return committed;
   }
 

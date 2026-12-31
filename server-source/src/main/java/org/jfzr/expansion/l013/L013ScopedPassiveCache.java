@@ -26,11 +26,6 @@ import org.jfzr.feature.CollectionPassiveService;
  * </ul>
  */
 public final class L013ScopedPassiveCache {
-  public static final String STAT_CREST_ENHANCE_POWER = "L013_CrestEnhancePower";
-  public static final String STAT_CREST_GROWTH_POWER = "L013_CrestGrowthPower";
-  public static final double ENHANCE_LEVEL_WEIGHT = 2.0;
-  public static final double GROWTH_LEVEL_WEIGHT = 1.5;
-
   private static final int MAX_EPOCH_RETRIES = 4;
   private static final L013ScopedPassiveCache SHARED = new L013ScopedPassiveCache();
 
@@ -185,6 +180,7 @@ public final class L013ScopedPassiveCache {
         resolveAccountLayer(db, dbFile, resourceRoot, rootPath, accountId, characterId);
     CharacterEntry characterEntry =
         resolveCharacterLayer(db, dbFile, rootPath, accountId, characterId);
+    L013CrestPassiveAggregator.markCrestAppliedInScope();
     Map<String, Double> merged = mergeLayers(accountEntry.bonuses(), characterEntry.bonuses());
     return new ScopedBonusSnapshot(
         accountId,
@@ -294,8 +290,7 @@ public final class L013ScopedPassiveCache {
         return cached;
       }
       accountMisses.incrementAndGet();
-      Map<String, Double> computed =
-          Map.copyOf(CollectionPassiveService.bonuses(db, resourceRoot, characterId));
+      Map<String, Double> computed = computeAccountLayerBonuses(db, resourceRoot, characterId);
       AccountLayerStamp stamp =
           new AccountLayerStamp(dbFile, rootPath, accountId, epochBefore, fingerprint);
       if (commitAccountSnapshot(stamp, computed)) {
@@ -304,11 +299,19 @@ public final class L013ScopedPassiveCache {
     }
     long finalEpoch = accountEpoch(accountId);
     long finalFingerprint = L013PassiveFingerprints.readAccountFingerprint(db, accountId);
-    Map<String, Double> computed =
-        Map.copyOf(CollectionPassiveService.bonuses(db, resourceRoot, characterId));
+    Map<String, Double> computed = computeAccountLayerBonuses(db, resourceRoot, characterId);
     AccountLayerStamp stamp =
         new AccountLayerStamp(dbFile, rootPath, accountId, finalEpoch, finalFingerprint);
     return new AccountEntry(stamp, computed);
+  }
+
+  private static Map<String, Double> computeAccountLayerBonuses(
+      Database db, String resourceRoot, long characterId) {
+    Map<String, Double> base =
+        L013CrestPassiveAggregator.baseCollectionBonuses(db, resourceRoot, characterId);
+    Map<String, Double> crest =
+        L013CrestPassiveAggregator.crestAdvancementBonuses(db, characterId);
+    return mergeLayers(base, crest);
   }
 
   private CharacterEntry resolveCharacterLayer(

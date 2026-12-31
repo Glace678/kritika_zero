@@ -13,7 +13,6 @@ import java.util.List;
 import java.util.OptionalLong;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
-import org.jfzr.feature.CollectionPassiveService;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.ActorEquipmentStatusSync;
 import org.jfzr.protocol.TownCombatPowerSync;
@@ -135,7 +134,9 @@ public final class L013StatusRevisionHook {
       long statusRevision,
       GameContext gameContext,
       Session session) {
-    CollectionPassiveService.invalidateAccount(accountId);
+    L013ScopedPassiveCache cache = L013ScopedPassiveCache.shared();
+    cache.onCollectionChanged(accountId);
+    cache.onCharacterCrestChanged(accountId, characterId);
     OptionalLong combatPower = OptionalLong.empty();
     if (gameContext != null && session != null && session.characterId() == characterId) {
       try {

@@ -11,11 +11,14 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.AbstractMap;
 import java.util.Collections;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.Supplier;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.feature.CollectionPassiveService;
@@ -24,6 +27,9 @@ import org.jfzr.game.StageCombatPowerCalculator;
 
 /** Deterministic aggregator for base collection passives plus L013 crest advancement passives. */
 public final class L013CrestPassiveAggregator {
+  private static final ThreadLocal<Integer> SUPPRESS_CREST_MERGE = new ThreadLocal<>();
+  private static final ThreadLocal<boolean[]> CREST_APPLIED_TRACKER = new ThreadLocal<>();
+
   public record PassiveBreakdown(
       Map<String, Double> baseCollectionBonuses,
       Map<String, Double> crestAdvancementBonuses,
@@ -35,7 +41,69 @@ public final class L013CrestPassiveAggregator {
       float combatPower,
       String revision) {}
 
+  private static final class CrestMergedMap extends AbstractMap<String, Double> {
+    private final Map<String, Double> delegate;
+
+    CrestMergedMap(Map<String, Double> delegate) {
+      this.delegate = delegate;
+    }
+
+    @Override
+    public Set<Entry<String, Double>> entrySet() {
+      return delegate.entrySet();
+    }
+
+    @Override
+    public Double get(Object key) {
+      return delegate.get(key);
+    }
+
+    @Override
+    public boolean containsKey(Object key) {
+      return delegate.containsKey(key);
+    }
+
+    @Override
+    public int size() {
+      return delegate.size();
+    }
+  }
+
   private L013CrestPassiveAggregator() {}
+
+  /**
+   * Reads pure base account collection bonuses without triggering crest advancement merging even if
+   * CollectionPassiveService.bonuses(...) is wired to mergeInto(...).
+   */
+  public static Map<String, Double> baseCollectionBonuses(
+      Database db, String resourceRoot, long characterId) {
+    if (db == null || !db.solo().enabled() || characterId <= 0) {
+      return Map.of();
+    }
+    Integer prev = SUPPRESS_CREST_MERGE.get();
+    SUPPRESS_CREST_MERGE.set(prev == null ? 1 : prev + 1);
+    try {
+      return CollectionPassiveService.bonuses(db, resourceRoot, characterId);
+    } finally {
+      if (prev == null) {
+        SUPPRESS_CREST_MERGE.remove();
+      } else {
+        SUPPRESS_CREST_MERGE.set(prev);
+      }
+    }
+  }
+
+  static void markCrestAppliedInScope() {
+    boolean[] tracker = CREST_APPLIED_TRACKER.get();
+    if (tracker != null) {
+      tracker[0] = true;
+    }
+  }
+
+  private static boolean isMergeSuppressed() {
+    Integer depth = SUPPRESS_CREST_MERGE.get();
+    return depth != null && depth > 0;
+  }
 
   /** Computes deterministic crest enhance + per-slot growth bonuses for the character's account. */
   public static Map<String, Double> crestAdvancementBonuses(Database db, long characterId) {
@@ -57,9 +125,9 @@ public final class L013CrestPassiveAggregator {
     }
   }
 
-  /** Computes "account collection base passives + crest enhance/growth stepped passives". */
+  /** Computes "account collection base passives + crest enhance/growth stepped passives" (1x). */
   public static PassiveBreakdown aggregate(Database db, String resourceRoot, long characterId) {
-    Map<String, Double> base = CollectionPassiveService.bonuses(db, resourceRoot, characterId);
+    Map<String, Double> base = baseCollectionBonuses(db, resourceRoot, characterId);
     Map<String, Double> crest = crestAdvancementBonuses(db, characterId);
     TreeMap<String, Double> total = new TreeMap<>();
     mergeFinite(total, base);
@@ -79,24 +147,36 @@ public final class L013CrestPassiveAggregator {
   }
 
   /**
-   * Non-recursive merge helper for wiring inside CollectionPassiveService.bonuses(...) after
-   * resolving base account collection bonuses.
+   * Idempotent, non-recursive merge helper for wiring inside CollectionPassiveService.bonuses(...)
+   * after resolving base account collection bonuses. Consecutive or nested calls strictly apply
+   * crest advancement bonuses at most once (1x).
    */
   public static Map<String, Double> mergeInto(
       Database db, long characterId, Map<String, Double> baseBonuses) {
+    Map<String, Double> safeBase = baseBonuses == null ? Map.of() : baseBonuses;
+    if (isMergeSuppressed()) {
+      return safeBase;
+    }
+    if (safeBase instanceof CrestMergedMap) {
+      markCrestAppliedInScope();
+      return safeBase;
+    }
     Map<String, Double> crest = crestAdvancementBonuses(db, characterId);
+    markCrestAppliedInScope();
     if (crest.isEmpty()) {
-      return baseBonuses == null ? Map.of() : baseBonuses;
+      return new CrestMergedMap(Collections.unmodifiableMap(new LinkedHashMap<>(safeBase)));
     }
     TreeMap<String, Double> merged = new TreeMap<>();
-    mergeFinite(merged, baseBonuses);
+    mergeFinite(merged, safeBase);
     mergeFinite(merged, crest);
-    return Collections.unmodifiableMap(merged);
+    return new CrestMergedMap(Collections.unmodifiableMap(merged));
   }
 
   /**
    * Projects authoritative PlayerStatusCalculator output merged with L013 crest passives and
-   * computes deterministic StageCombatPowerCalculator combat power with zero drift.
+   * computes deterministic StageCombatPowerCalculator combat power with zero drift. Automatically
+   * detects whether crest passives were already merged during statusCalculator.calculate(...) to
+   * guarantee strictly 1x application.
    */
   public static ProjectedStatus projectPlayerStatus(
       Database db,
@@ -108,19 +188,91 @@ public final class L013CrestPassiveAggregator {
     if (db == null || statusCalculator == null || equipmentSnapshot == null) {
       throw new IllegalArgumentException("Missing status projection inputs");
     }
-    PlayerStatusCalculator.Result baseResult =
-        statusCalculator.calculate(classCode, level, equipmentSnapshot);
-    Map<String, Double> crestDelta = crestAdvancementBonuses(db, equipmentSnapshot.characterId());
+    return projectPlayerStatus(
+        db,
+        classCode,
+        level,
+        equipmentSnapshot.characterId(),
+        () -> statusCalculator.calculate(classCode, level, equipmentSnapshot));
+  }
+
+  /**
+   * Explicit projection overload allowing callers to declare whether statusCalculator already
+   * includes crest advancement bonuses (e.g. wired CollectionPassiveService or scoped cache).
+   */
+  public static ProjectedStatus projectPlayerStatus(
+      Database db,
+      String resourceRoot,
+      PlayerStatusCalculator statusCalculator,
+      String classCode,
+      int level,
+      EquipmentSnapshot equipmentSnapshot,
+      boolean crestAlreadyApplied) {
+    if (db == null || statusCalculator == null || equipmentSnapshot == null) {
+      throw new IllegalArgumentException("Missing status projection inputs");
+    }
+    if (crestAlreadyApplied) {
+      PlayerStatusCalculator.Result baseResult =
+          statusCalculator.calculate(classCode, level, equipmentSnapshot);
+      return buildProjectedStatus(
+          db, classCode, level, equipmentSnapshot.characterId(), baseResult, true);
+    }
+    return projectPlayerStatus(
+        db,
+        classCode,
+        level,
+        equipmentSnapshot.characterId(),
+        () -> statusCalculator.calculate(classCode, level, equipmentSnapshot));
+  }
+
+  /**
+   * Projects a status calculation supplier with thread-local re-entrancy detection so crest
+   * passives are applied strictly once (1x) regardless of upstream wiring state.
+   */
+  public static ProjectedStatus projectPlayerStatus(
+      Database db,
+      String classCode,
+      int level,
+      long characterId,
+      Supplier<PlayerStatusCalculator.Result> statusSupplier) {
+    if (db == null || statusSupplier == null) {
+      throw new IllegalArgumentException("Missing status projection inputs");
+    }
+    boolean[] prev = CREST_APPLIED_TRACKER.get();
+    boolean[] current = new boolean[] {false};
+    CREST_APPLIED_TRACKER.set(current);
+    PlayerStatusCalculator.Result baseResult;
+    try {
+      baseResult = statusSupplier.get();
+    } finally {
+      if (current[0] && prev != null) {
+        prev[0] = true;
+      }
+      if (prev == null) {
+        CREST_APPLIED_TRACKER.remove();
+      } else {
+        CREST_APPLIED_TRACKER.set(prev);
+      }
+    }
+    return buildProjectedStatus(db, classCode, level, characterId, baseResult, current[0]);
+  }
+
+  private static ProjectedStatus buildProjectedStatus(
+      Database db,
+      String classCode,
+      int level,
+      long characterId,
+      PlayerStatusCalculator.Result baseResult,
+      boolean alreadyApplied) {
+    Map<String, Double> crestDelta = crestAdvancementBonuses(db, characterId);
     TreeMap<String, Double> merged = new TreeMap<>(baseResult.values());
-    mergeFinite(merged, crestDelta);
-    float combatPower =
-        new StageCombatPowerCalculator(db).calculate(classCode, level, merged);
+    if (!alreadyApplied) {
+      mergeFinite(merged, crestDelta);
+    }
+    float combatPower = new StageCombatPowerCalculator(db).calculate(classCode, level, merged);
     String combinedDigest = sha256Hex(baseResult.revision() + "|l013|" + crestDelta);
     return new ProjectedStatus(
-        Collections.unmodifiableMap(merged),
-        crestDelta,
-        combatPower,
-        combinedDigest);
+        Collections.unmodifiableMap(merged), crestDelta, combatPower, combinedDigest);
   }
 
   private static String sha256Hex(String input) {
