@@ -654,3 +654,275 @@ lookup2.putAll(l025Store.buildRoleDynamicOverrides(connection, (int) inputCharac
 ```
 
 输出结构严格对齐 `RoleDynamicNativeCodec.java:L233-L237`（`NightmareStageSpecificInfo`）与 `L324-L334`（`ParallelMazeInfos`）。
+
+---
+
+# L025 生产准入加固与角色级活跃锁无编译错误接线指南（2026-12 更新）
+
+本节汇总针对当前主干源码精确行号与签名的 **4 处生产入口无编译错误挂载代码**，配合 `L025PartyMazeAtomicStarter`（双表角色级活跃锁 + 同连接 `TransactionalPowerResolver` + `CODE_NON_MAZE` 拦截）与 `L025MazeMathGuard.saturatingAddPoints` 彻底关闭卸装绕过、`maze == null` Fail-Open、6 参 `verifyEntry` 跳阶及 32 位积分溢出。
+
+> **前置初始化**：在 `GameContext` 启动引导阶段（写事务外）幂等执行一次：
+> ```java
+> org.jfzr.expansion.l025.L025PartyMazeAtomicStarter.ensureSchema(ctx.database());
+> ```
+
+---
+
+## 1. `PartyRuntimeService.validateMazeEntryLocked`（`maze == null` Fail-Closed）与 `resolveMemberEligibility`
+
+- **目标文件**：`server-source/src/main/java/org/jfzr/party/PartyRuntimeService.java`（`L1636-L1676`、`L1699-L1706`）
+- **现状问题**：
+  - `L1642-L1644` 当 `maze == null` 直接 `return null`（Fail-Open），缺失 `ParallelMazeInfo.xml` 时放行任意阶梯；
+  - `L1699-L1706` 当 `precomputed` 缺键时回退至 `new MemberMazeEligibility(member.dps, MemberMazeEligibility.UNLIMITED_STEP)`，导致陈旧战力与无限阶梯绕过。
+- **无编译错误替换代码**：
+
+```java
+// 引入：
+// import org.jfzr.expansion.l025.L025ParallelMazeEntryGuard;
+
+// 替换 PartyRuntimeService.java:L1636-L1676
+private ActionResult validateMazeEntryLocked(
+    MutableParty p, int parallelMazeStep, Map<Integer, MemberMazeEligibility> precomputed) {
+  if (parallelMazeStep < 0) {
+    return new ActionResult(Status.INVALID_STATE, 9, "MAZE_ENTRY_DENIED:negative_step", p.snapshot());
+  }
+  StageReferences.Maze maze = state.maze;
+  boolean mazeExpected =
+      (maze != null && maze.id().equals(p.stageId))
+          || L025ParallelMazeEntryGuard.isMazeStageIdentifier(p.stageId);
+  if (maze == null) {
+    if (parallelMazeStep != 0 || mazeExpected) {
+      return new ActionResult(
+          Status.INVALID_STATE,
+          9,
+          "MAZE_ENTRY_DENIED:" + L025ParallelMazeEntryGuard.CODE_MAZE_CATALOG_UNAVAILABLE,
+          p.snapshot());
+    }
+    return null;
+  }
+  if (!maze.id().equals(p.stageId)) {
+    ParallelMazeRules.EntryCheck check =
+        ParallelMazeRules.verifyEntry(
+            maze, p.stageId, mazeExpected, 0, parallelMazeStep, 0, false, 0L);
+    if (!check.allowed()) {
+      return new ActionResult(
+          Status.INVALID_STATE, 9, "MAZE_ENTRY_DENIED:" + check.reason(), p.snapshot());
+    }
+    return null;
+  }
+  for (MutableMember m : p.members.values()) {
+    Session memberSession = state.findSessionByCharId(m.charId);
+    if (memberSession == null) {
+      return new ActionResult(
+          Status.INVALID_STATE, 9, "MAZE_MEMBER_OFFLINE:" + m.name, p.snapshot());
+    }
+    MemberMazeEligibility elig = resolveMemberEligibility(m, memberSession, precomputed);
+    ParallelMazeRules.EntryCheck check =
+        ParallelMazeRules.verifyEntry(
+            maze, p.stageId, true, elig.maxUnlockedStep(), parallelMazeStep, 0, false, elig.combatPower());
+    if (!check.allowed()) {
+      return new ActionResult(
+          Status.INVALID_STATE, 9, "MAZE_ENTRY_DENIED:" + m.name + ":" + check.reason(), p.snapshot());
+    }
+  }
+  return null;
+}
+
+// 替换 PartyRuntimeService.java:L1699-L1706（严禁回退 member.dps + UNLIMITED_STEP）
+private MemberMazeEligibility resolveMemberEligibility(
+    MutableMember member, Session memberSession, Map<Integer, MemberMazeEligibility> precomputed) {
+  MemberMazeEligibility provided = precomputed == null ? null : precomputed.get(member.charId);
+  if (provided != null) {
+    return provided;
+  }
+  if (memberEligibility != null && memberSession != null) {
+    MemberMazeEligibility live = memberEligibility.apply(memberSession);
+    if (live != null) {
+      return live;
+    }
+  }
+  return new MemberMazeEligibility(0L, 0);
+}
+```
+
+---
+
+## 2. `PartyRuntimeService.tryCompleteEnterWaitingLocked`（禁止传 `Map.of()` 并接入双锁原子开本）
+
+- **目标文件**：`server-source/src/main/java/org/jfzr/party/PartyRuntimeService.java`（`L2102-L2155`）
+- **现状问题**：`L2131` 传入 `Map.of()` 触发陈旧 `member.dps` + `UNLIMITED_STEP` 回退，允许成员在 `setReady` 后卸装绕过战力复核。
+- **无编译错误替换代码**：
+
+```java
+// 1) 在 PartyRuntimeService.java:L2130-L2135，禁止向 validateMazeEntryLocked 传 Map.of()，
+//    先为全员构建最新权威资格映射（无提供器时默认 Fail-Closed (0L, 0)）：
+Map<Integer, MemberMazeEligibility> freshEligibility = new LinkedHashMap<>();
+for (MutableMember m : p.members.values()) {
+  Session memberSession = state.findSessionByCharId(m.charId);
+  if (memberSession != null && memberEligibility != null) {
+    MemberMazeEligibility elig = memberEligibility.apply(memberSession);
+    if (elig != null) {
+      freshEligibility.put(m.charId, elig);
+    }
+  }
+}
+if (!validateAllMembersForEnterLocked(p)
+    || validateMazeEntryLocked(p, p.parallelMazeStep, freshEligibility) != null
+    || validateAllMembersEntryPrereqsLocked(p, p.parallelMazeStep) != null) {
+  resetEnterWaitingLocked(p);
+  return new EnterCompletion(p.snapshot(), null, pruned, leaderChanged, true);
+}
+
+// 2) 当目标关卡为平行迷宫时，在释放 synchronized(state) 锁后（finishEnterWaiting / 异步开本桥接阶段），
+//    调用 L025PartyMazeAtomicStarter 执行角色级+队伍级双锁联动与单事务原子扣费：
+var starter = new org.jfzr.expansion.l025.L025PartyMazeAtomicStarter(ctx.database());
+var startReq = new org.jfzr.expansion.l025.L025PartyMazeAtomicStarter.PartyStartRequest(
+    launchSnap.partySerial(),
+    launchSnap.stageId(),
+    launchSnap.parallelMazeStep(),
+    candidates);
+// 推荐使用同连接只读查询回调（或在事务外预计算战力后传入），杜绝在 BEGIN IMMEDIATE 内另开 SQLite 连接：
+var outcome = starter.tryStartAtomic(
+    state.maze,
+    startReq,
+    (conn, charId) -> resolveAuthoritativePowerOnConn(conn, ctx, state.findSessionByCharId((int) charId), charId));
+if (!outcome.started()) {
+  // CODE_CHARACTER_ACTIVE_LOCK / CODE_ACTIVE_LOCK / CODE_NON_MAZE / 战力或资源不足均 0 扣费回滚
+  state.broadcast(launchSnap, PartyModels.encodeCancelWaiting(), -1);
+  return;
+}
+// 副本通关或中止收尾时，同步释放队伍锁表与角色锁表：
+starter.releaseRunLock(
+    outcome.lockedRoute().runId(),
+    org.jfzr.expansion.l025.L025PartyMazeAtomicStarter.STATUS_COMPLETED);
+```
+
+---
+
+## 3. 单人与再挑战 8 参 `ParallelMazeRules.verifyEntry` 接线
+
+### 3.1 `DungeonEntry.verifyMaze`
+
+- **目标文件**：`server-source/src/main/java/org/jfzr/game/DungeonEntry.java`（`L413-L423`）
+- **现状问题**：`L421-L422` 调用 6 参 `ParallelMazeRules.verifyEntry`，内部硬编码 `mazeStageExpected=false`、`maxUnlockedStep=Integer.MAX_VALUE`，导致跳阶与 `maze == null` Fail-Open。
+- **无编译错误替换代码**：
+
+```java
+// 引入：
+// import java.sql.SQLException;
+// import org.jfzr.expansion.l025.L025ParallelMazeEntryGuard;
+
+private static ParallelMazeRules.EntryCheck verifyMaze(
+    GameContext game, Session session, CharacterDao.Character character,
+    String stageId, StartStagePacket.Result request) {
+  var maze = game.stageInfos().catalog().references().maze();
+  boolean mazeExpected =
+      (maze != null && maze.id().equals(stageId))
+          || L025ParallelMazeEntryGuard.isMazeStageIdentifier(stageId);
+  long combatPower = 0L;
+  int maxUnlockedStep = 0;
+  if (maze != null && maze.id().equals(stageId)) {
+    combatPower = serverCombatPower(game, session, character);
+    try {
+      int persistedMaxClear =
+          L025ParallelMazeEntryGuard.readMaxClearStep(game.database(), character.id());
+      maxUnlockedStep = L025ParallelMazeEntryGuard.maxAllowedStep(maze.rules(), persistedMaxClear);
+    } catch (SQLException failure) {
+      log.warn("[dungeon-entry] maze progress read failed char={}: {}", character.id(), failure.getMessage());
+      return new ParallelMazeRules.EntryCheck(false, "maze progress unavailable", null, 0, 0, false);
+    }
+  }
+  return ParallelMazeRules.verifyEntry(
+      maze,
+      stageId,
+      mazeExpected,
+      maxUnlockedStep,
+      request.parallelMazeStep(),
+      request.affixLevel(),
+      request.intrusionItem(),
+      combatPower);
+}
+```
+
+### 3.2 `StageLobbyStateStore.verifyRechallengeMaze`
+
+- **目标文件**：`server-source/src/main/java/org/jfzr/feature/StageLobbyStateStore.java`（`L751-L764`）
+- **现状问题**：`L757-L759` 在 `maze == null` 时直接放行；`L762-L763` 调用 6 参 `ParallelMazeRules.verifyEntry`，缺失阶梯解锁上限校验。
+- **无编译错误替换代码**：
+
+```java
+// 引入：
+// import java.sql.SQLException;
+// import org.jfzr.expansion.l025.L025ParallelMazeEntryGuard;
+
+private static ParallelMazeRules.EntryCheck verifyRechallengeMaze(
+    GameContext context,
+    Session clientSession,
+    int characterId,
+    String stageContext,
+    StageReferences.Maze maze) {
+  boolean mazeExpected =
+      (maze != null && maze.id().equals(stageContext))
+          || L025ParallelMazeEntryGuard.isMazeStageIdentifier(stageContext);
+  if (!mazeExpected) {
+    return new ParallelMazeRules.EntryCheck(true, "non-maze", null, 0, 0, false);
+  }
+  if (maze == null || context == null) {
+    return ParallelMazeRules.verifyEntry(null, stageContext, true, 0, 0, 0, false, 0L);
+  }
+  int requestedStep = resolveRechallengeMazeStep(clientSession, maze);
+  long combatPower = computeRechallengeCombatPower(context, clientSession, characterId);
+  int maxUnlockedStep;
+  try {
+    int persistedMaxClear =
+        L025ParallelMazeEntryGuard.readMaxClearStep(context.database(), characterId);
+    maxUnlockedStep = L025ParallelMazeEntryGuard.maxAllowedStep(maze.rules(), persistedMaxClear);
+  } catch (SQLException failure) {
+    return new ParallelMazeRules.EntryCheck(false, "maze progress unavailable", null, 0, 0, false);
+  }
+  return ParallelMazeRules.verifyEntry(
+      maze, stageContext, true, maxUnlockedStep, requestedStep, 0, false, combatPower);
+}
+```
+
+---
+
+## 4. `PartyDungeonSync` 32 位积分溢出防护（最新行号对齐）
+
+- **目标文件**：`server-source/src/main/java/org/jfzr/party/PartyDungeonSync.java`（`L416`、`L426`、`L611`）
+- **引入**：`import org.jfzr.expansion.l025.L025MazeMathGuard;`
+- **无编译错误单行替换**：
+
+```java
+// PartyDungeonSync.java:L416 (advanceMazeStage)
+int nextPoints =
+    L025MazeMathGuard.saturatingAddPoints(ms.confirmedPoints, gainedPoints, rules.maximumPoints());
+
+// PartyDungeonSync.java:L426 (advanceMazeStage，防空 Buff 池异常)
+List<String> drawnBuffs = collectDrawnBuffs(L025MazeMathGuard.safeDrawGroup(rules, random));
+
+// PartyDungeonSync.java:L611 (settleMazeRun)
+ms.confirmedPoints =
+    L025MazeMathGuard.saturatingAddPoints(ms.confirmedPoints, clearBonus, rules.maximumPoints());
+```
+
+---
+
+## 5. 验证命令
+
+```bash
+JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
+mkdir -p /tmp/l025_test_classes
+javac --release 21 -encoding UTF-8 \
+  -cp "server-source/build/server.jar:app/lib/*" \
+  -d /tmp/l025_test_classes \
+  server-source/src/test/java/org/jfzr/expansion/l025/L025ParallelMazeEntryGuardTest.java \
+  server-source/src/test/java/org/jfzr/expansion/l025/L025PartyMazeAtomicStarterTest.java \
+  server-source/src/test/java/org/jfzr/expansion/L025MazeMathGuardTest.java
+LC_ALL=C.UTF-8 java -Xmx512m -cp "/tmp/l025_test_classes:server-source/build/server.jar:app/lib/*" \
+  org.jfzr.expansion.l025.L025ParallelMazeEntryGuardTest
+LC_ALL=C.UTF-8 java -Xmx512m -cp "/tmp/l025_test_classes:server-source/build/server.jar:app/lib/*" \
+  org.jfzr.expansion.l025.L025PartyMazeAtomicStarterTest
+LC_ALL=C.UTF-8 java -Xmx512m -cp "/tmp/l025_test_classes:server-source/build/server.jar:app/lib/*" \
+  org.jfzr.expansion.L025MazeMathGuardTest
+```

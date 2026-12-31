@@ -14,6 +14,7 @@ import java.sql.Statement;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -42,6 +43,7 @@ public final class L025PartyMazeAtomicStarter {
   public static final String CODE_MEMBER_NOT_READY = "MEMBER_NOT_READY";
   public static final String CODE_DUPLICATE_MEMBER = "DUPLICATE_PARTY_MEMBER";
   public static final String CODE_ACTIVE_LOCK = "ACTIVE_MAZE_RUN_LOCKED";
+  public static final String CODE_CHARACTER_ACTIVE_LOCK = "CHARACTER_ACTIVE_MAZE_RUN_LOCKED";
   public static final String CODE_INSUFFICIENT_FATIGUE = "INSUFFICIENT_FATIGUE";
   public static final String CODE_INSUFFICIENT_GOLD = "INSUFFICIENT_GOLD";
   public static final String CODE_INSUFFICIENT_TICKET = "INSUFFICIENT_TICKET";
@@ -64,6 +66,17 @@ public final class L025PartyMazeAtomicStarter {
       "CREATE INDEX IF NOT EXISTS idx_l025_party_maze_lock_party_status "
           + "ON l025_party_maze_run_lock(party_serial, status)";
 
+  private static final String CREATE_CHAR_LOCK_TABLE_SQL =
+      "CREATE TABLE IF NOT EXISTS l025_character_maze_run_lock("
+          + "character_id INTEGER PRIMARY KEY,"
+          + "party_serial INTEGER NOT NULL,"
+          + "run_id TEXT NOT NULL,"
+          + "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)";
+
+  private static final String CREATE_CHAR_LOCK_INDEX_SQL =
+      "CREATE INDEX IF NOT EXISTS idx_l025_char_maze_lock_run_id "
+          + "ON l025_character_maze_run_lock(run_id)";
+
   private static final VipEffectsDao.Active NO_VIP =
       new VipEffectsDao.Active(1, "BRONZE", false, Map.of());
 
@@ -77,6 +90,11 @@ public final class L025PartyMazeAtomicStarter {
   public L025PartyMazeAtomicStarter(Database database, RandomGenerator random) {
     this.database = Objects.requireNonNull(database, "database");
     this.random = Objects.requireNonNull(random, "random");
+  }
+
+  @FunctionalInterface
+  public interface TransactionalPowerResolver {
+    long resolvePower(Connection conn, long characterId) throws SQLException;
   }
 
   public record MemberCandidate(
@@ -127,11 +145,13 @@ public final class L025PartyMazeAtomicStarter {
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
       st.execute(CREATE_LOCK_TABLE_SQL);
       st.execute(CREATE_LOCK_INDEX_SQL);
+      st.execute(CREATE_CHAR_LOCK_TABLE_SQL);
+      st.execute(CREATE_CHAR_LOCK_INDEX_SQL);
     }
   }
 
   /**
-   * 全员 setReady 后执行二次权威战力复核、进度锁校验、单事务全队扣费并写入 run_id 锁定路线与词缀。
+   * 兼容重载：在开启写事务前预计算权威战力，避免外部查询在 BEGIN IMMEDIATE 写锁内另开 SQLite 连接。
    */
   public StartOutcome tryStartAtomic(
       StageReferences.Maze maze,
@@ -141,15 +161,44 @@ public final class L025PartyMazeAtomicStarter {
     if (precheck != null) {
       return precheck;
     }
-    List<MemberCandidate> ordered = new ArrayList<>(request.members());
-    ordered.sort(Comparator.comparingLong(MemberCandidate::characterId));
+    List<MemberCandidate> ordered = sortedMembers(request);
+    Map<Long, Long> precomputedPowers = new HashMap<>(ordered.size());
+    for (MemberCandidate member : ordered) {
+      precomputedPowers.put(member.characterId(), authoritativePowerResolver.applyAsLong(member.characterId()));
+    }
+    return tryStartAtomicInternal(
+        maze, request, ordered, (conn, charId) -> precomputedPowers.getOrDefault(charId, 0L));
+  }
 
+  /**
+   * 推荐重载：使用当前写事务的同一 Connection 执行只读战力复核、双锁联动与单事务原子扣费。
+   */
+  public StartOutcome tryStartAtomic(
+      StageReferences.Maze maze,
+      PartyStartRequest request,
+      TransactionalPowerResolver sameConnPowerResolver) throws SQLException {
+    StartOutcome precheck = validateRequestShape(request, sameConnPowerResolver);
+    if (precheck != null) {
+      return precheck;
+    }
+    return tryStartAtomicInternal(maze, request, sortedMembers(request), sameConnPowerResolver);
+  }
+
+  private StartOutcome tryStartAtomicInternal(
+      StageReferences.Maze maze,
+      PartyStartRequest request,
+      List<MemberCandidate> ordered,
+      TransactionalPowerResolver powerResolver) throws SQLException {
     try (Connection conn = database.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
       LockedRoute activeLock = findActiveRunLock(conn, request.partySerial());
       if (activeLock != null) {
         return failed(CODE_ACTIVE_LOCK, "active run=" + activeLock.runId(), 0L, activeLock);
       }
-      VerificationBatch verified = verifyAllMembersLocked(conn, maze, request, ordered, authoritativePowerResolver);
+      StartOutcome charLockErr = findActiveCharacterLockFailure(conn, ordered);
+      if (charLockErr != null) {
+        return charLockErr;
+      }
+      VerificationBatch verified = verifyAllMembersLocked(conn, maze, request, ordered, powerResolver);
       if (verified.failure() != null) {
         return verified.failure();
       }
@@ -169,27 +218,57 @@ public final class L025PartyMazeAtomicStarter {
     }
   }
 
-  public boolean updateRunLockStatus(String runId, String newStatus) throws SQLException {
-    if (runId == null || runId.isBlank() || newStatus == null || newStatus.isBlank()) {
-      return false;
+  public String findActiveCharacterRunId(long characterId) throws SQLException {
+    if (characterId <= 0L) {
+      return null;
     }
-    try (Connection conn = database.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
-      String sql = "UPDATE l025_party_maze_run_lock SET status=? WHERE run_id=? AND status=?";
+    try (Connection conn = database.open()) {
+      String sql = "SELECT run_id FROM l025_character_maze_run_lock WHERE character_id=?";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setString(1, newStatus);
-        ps.setString(2, runId);
-        ps.setString(3, STATUS_ACTIVE);
-        int updated = ps.executeUpdate();
-        tx.commit();
-        return updated == 1;
+        ps.setLong(1, characterId);
+        try (ResultSet rs = ps.executeQuery()) {
+          return rs.next() ? rs.getString(1) : null;
+        }
       }
     }
   }
 
+  public boolean releaseRunLock(String runId) throws SQLException {
+    return releaseRunLock(runId, STATUS_COMPLETED);
+  }
+
+  public boolean releaseRunLock(String runId, String finalStatus) throws SQLException {
+    if (runId == null || runId.isBlank() || finalStatus == null || finalStatus.isBlank()
+        || STATUS_ACTIVE.equals(finalStatus)) {
+      return false;
+    }
+    try (Connection conn = database.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
+      int updated;
+      String updateSql = "UPDATE l025_party_maze_run_lock SET status=? WHERE run_id=? AND status=?";
+      try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+        ps.setString(1, finalStatus);
+        ps.setString(2, runId);
+        ps.setString(3, STATUS_ACTIVE);
+        updated = ps.executeUpdate();
+      }
+      int deletedChars;
+      String deleteSql = "DELETE FROM l025_character_maze_run_lock WHERE run_id=?";
+      try (PreparedStatement ps = conn.prepareStatement(deleteSql)) {
+        ps.setString(1, runId);
+        deletedChars = ps.executeUpdate();
+      }
+      tx.commit();
+      return updated == 1 || deletedChars > 0;
+    }
+  }
+
+  public boolean updateRunLockStatus(String runId, String newStatus) throws SQLException {
+    return releaseRunLock(runId, newStatus);
+  }
+
   private record VerificationBatch(ParallelMazeRules.Step stepRule, StartOutcome failure) {}
 
-  private StartOutcome validateRequestShape(
-      PartyStartRequest request, LongUnaryOperator powerResolver) {
+  private StartOutcome validateRequestShape(PartyStartRequest request, Object powerResolver) {
     if (request == null || powerResolver == null || request.partySerial() <= 0
         || request.stageId() == null || request.stageId().isBlank() || request.members().isEmpty()) {
       return failed(CODE_INVALID_REQUEST, "missing party start parameters", 0L, null);
@@ -214,16 +293,26 @@ public final class L025PartyMazeAtomicStarter {
       StageReferences.Maze maze,
       PartyStartRequest request,
       List<MemberCandidate> ordered,
-      LongUnaryOperator powerResolver) throws SQLException {
+      TransactionalPowerResolver powerResolver) throws SQLException {
     ParallelMazeRules.Step stepRule = null;
     for (MemberCandidate member : ordered) {
       int persistedMaxClear = L025ParallelMazeEntryGuard.readMaxClearStep(conn, member.characterId());
-      long livePower = powerResolver.applyAsLong(member.characterId());
+      long livePower = powerResolver.resolvePower(conn, member.characterId());
       var decision = L025ParallelMazeEntryGuard.verifyEntryStrict(
           maze, request.stageId(), request.requestedStep(), livePower, persistedMaxClear);
       if (!decision.allowed()) {
         return new VerificationBatch(
             null, failed(decision.code(), member.characterName() + ":" + decision.detail(), member.characterId(), null));
+      }
+      if (decision.step() == null
+          || L025ParallelMazeEntryGuard.CODE_NON_MAZE.equals(decision.code())) {
+        return new VerificationBatch(
+            null,
+            failed(
+                L025ParallelMazeEntryGuard.CODE_NON_MAZE,
+                member.characterName() + ":" + decision.detail(),
+                member.characterId(),
+                null));
       }
       stepRule = decision.step();
     }
@@ -373,17 +462,12 @@ public final class L025PartyMazeAtomicStarter {
       PartyStartRequest request,
       List<MemberCandidate> ordered) throws SQLException {
     String runId = UUID.randomUUID().toString();
-    String branchStageId = request.stageId();
-    String bossSectorId = "";
-    String initialSectorId = "S1";
-    List<String> buffs = List.of();
-    if (maze != null && request.requestedStep() > 0 && maze.id().equals(request.stageId())) {
-      StageReferences.Branch branch = maze.draw(request.requestedStep(), random);
-      branchStageId = branch.sourceStage();
-      bossSectorId = branch.boss();
-      initialSectorId = branch.available().getFirst();
-      buffs = collectDrawnBuffs(maze.rules().drawGroup(random));
-    }
+    StageReferences.Branch branch = maze.draw(request.requestedStep(), random);
+    String branchStageId = branch.sourceStage();
+    String bossSectorId = branch.boss();
+    String initialSectorId = branch.available().getFirst();
+    List<String> buffs = collectDrawnBuffs(L025MazeMathGuard.safeDrawGroup(maze.rules(), random));
+    insertCharacterRunLocks(conn, request.partySerial(), runId, ordered);
     String joinedMembers = joinMemberIds(ordered);
     String joinedBuffs = String.join(",", buffs);
     String sql =
@@ -408,6 +492,51 @@ public final class L025PartyMazeAtomicStarter {
         branchStageId, bossSectorId, initialSectorId, buffs, STATUS_ACTIVE);
   }
 
+  private void insertCharacterRunLocks(
+      Connection conn, int partySerial, String runId, List<MemberCandidate> ordered)
+      throws SQLException {
+    String sql =
+        "INSERT INTO l025_character_maze_run_lock(character_id,party_serial,run_id) VALUES(?,?,?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (MemberCandidate member : ordered) {
+        ps.setLong(1, member.characterId());
+        ps.setInt(2, partySerial);
+        ps.setString(3, runId);
+        ps.executeUpdate();
+      }
+    }
+  }
+
+  private StartOutcome findActiveCharacterLockFailure(
+      Connection conn, List<MemberCandidate> ordered) throws SQLException {
+    String sql =
+        "SELECT c.party_serial,c.run_id,p.stage_id,p.maze_step,p.branch_stage_id,"
+            + "p.boss_sector_id,p.initial_sector_id,p.affix_buffs,p.status "
+            + "FROM l025_character_maze_run_lock c "
+            + "LEFT JOIN l025_party_maze_run_lock p ON p.run_id=c.run_id "
+            + "WHERE c.character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (MemberCandidate member : ordered) {
+        ps.setLong(1, member.characterId());
+        try (ResultSet rs = ps.executeQuery()) {
+          if (!rs.next()) {
+            continue;
+          }
+          int activeParty = rs.getInt(1);
+          String activeRunId = rs.getString(2);
+          LockedRoute route = rs.getString(3) == null
+              ? null : mapLockedRoute(activeRunId, activeParty, rs, 3);
+          return failed(
+              CODE_CHARACTER_ACTIVE_LOCK,
+              "char=" + member.characterId() + " active run=" + activeRunId + " party=" + activeParty,
+              member.characterId(),
+              route);
+        }
+      }
+    }
+    return null;
+  }
+
   private LockedRoute findActiveRunLock(Connection conn, int partySerial) throws SQLException {
     String sql =
         "SELECT run_id,stage_id,maze_step,branch_stage_id,boss_sector_id,"
@@ -421,14 +550,26 @@ public final class L025PartyMazeAtomicStarter {
         if (!rs.next()) {
           return null;
         }
-        String rawBuffs = rs.getString(7);
-        List<String> buffs = rawBuffs == null || rawBuffs.isBlank()
-            ? List.of() : List.of(rawBuffs.split(","));
-        return new LockedRoute(
-            rs.getString(1), partySerial, rs.getString(2), rs.getInt(3),
-            rs.getString(4), rs.getString(5), rs.getString(6), buffs, rs.getString(8));
+        return mapLockedRoute(rs.getString(1), partySerial, rs, 2);
       }
     }
+  }
+
+  private static LockedRoute mapLockedRoute(String runId, int partySerial, ResultSet rs, int offset)
+      throws SQLException {
+    String rawBuffs = rs.getString(offset + 5);
+    List<String> buffs = rawBuffs == null || rawBuffs.isBlank()
+        ? List.of() : List.of(rawBuffs.split(","));
+    return new LockedRoute(
+        runId, partySerial, rs.getString(offset), rs.getInt(offset + 1),
+        rs.getString(offset + 2), rs.getString(offset + 3), rs.getString(offset + 4),
+        buffs, rs.getString(offset + 6));
+  }
+
+  private static List<MemberCandidate> sortedMembers(PartyStartRequest request) {
+    List<MemberCandidate> ordered = new ArrayList<>(request.members());
+    ordered.sort(Comparator.comparingLong(MemberCandidate::characterId));
+    return ordered;
   }
 
   private static List<String> collectDrawnBuffs(List<ParallelMazeRules.Draw> draws) {
