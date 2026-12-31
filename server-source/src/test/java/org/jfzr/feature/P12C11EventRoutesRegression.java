@@ -322,9 +322,22 @@ public final class P12C11EventRoutesRegression {
 
     long goldBefore = readGold(database, CHAR_HERO);
     int itemsBefore = readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC);
-    Map<String, Object> rewardOverrides = P12WaveHandlers.applyBusinessLogic(
+    Map<String, Object> instantReward = P12WaveHandlers.applyBusinessLogic(
         dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_REWARD),
         new Packet(P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(800)));
+    check(intVal(instantReward, "Result") == 1, "0x3458 rejects 0ms submission before minimum elapsed time");
+    check(readGold(database, CHAR_HERO) == goldBefore, "0x3458 0ms rejection grants no gold");
+
+    P12MinigameEventService.MinigameState activeGeneric = P12MinigameEventService.loadState(
+        dao, CHAR_HERO, P12MinigameEventService.GAME_GENERIC);
+    check(activeGeneric != null && activeGeneric.activeSession(), "0xBFD4 active session persists");
+    Map<String, Object> rewardOverrides = new LinkedHashMap<>();
+    P12MinigameEventService.handleMiniGameReward(
+        dao,
+        CHAR_HERO,
+        new Packet(P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(800)),
+        rewardOverrides,
+        activeGeneric.updatedAt() + 4_000L);
     check(intVal(rewardOverrides, "Result") == 0, "0x3458 reward Result=0");
     check(
         Boolean.TRUE.equals(rewardOverrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
@@ -339,15 +352,27 @@ public final class P12C11EventRoutesRegression {
         readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC) == itemsBefore + 1,
         "0x3458 granted item");
 
-    // Grant a generic minigame ticket and verify ticket-funded 0xBFD4 play does not set gold sync.
-    grantEventProgress(database, CHAR_HERO, P12MinigameEventService.TICKET_GENERIC, 1);
-    long goldBeforeTicketPlay = readGold(database, CHAR_HERO);
-    Map<String, Object> play2 = P12WaveHandlers.applyBusinessLogic(
+    // Same-day second play for CHAR_HERO must be rejected without deducting gold or locking active_session.
+    long goldAfterClaim = readGold(database, CHAR_HERO);
+    Map<String, Object> secondPlay = P12WaveHandlers.applyBusinessLogic(
         dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_PLAY),
         new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)));
-    check(intVal(play2, "Result") == 0, "0xBFD4 second play with ticket succeeds");
+    check(intVal(secondPlay, "Result") == 1, "0xBFD4 rejects same-day second play after claim");
+    check(readGold(database, CHAR_HERO) == goldAfterClaim, "rejected second 0xBFD4 deducts no gold");
+    P12MinigameEventService.MinigameState afterReject = P12MinigameEventService.loadState(
+        dao, CHAR_HERO, P12MinigameEventService.GAME_GENERIC);
+    check(afterReject != null && !afterReject.activeSession(), "rejected second 0xBFD4 keeps active_session=0");
+
+    // Grant a generic minigame ticket to CHAR_HERO_ALT and verify ticket-funded 0xBFD4 play does not set gold sync.
+    Session heroAlt = makeSession(CHAR_HERO_ALT, 2001L, "HeroAcc");
+    grantEventProgress(database, CHAR_HERO_ALT, P12MinigameEventService.TICKET_GENERIC, 1);
+    long goldBeforeTicketPlay = readGold(database, CHAR_HERO_ALT);
+    Map<String, Object> play2 = P12WaveHandlers.applyBusinessLogic(
+        dao, heroAlt, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_PLAY),
+        new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)));
+    check(intVal(play2, "Result") == 0, "0xBFD4 ticket play succeeds for fresh character");
     check(
-        readGold(database, CHAR_HERO) == goldBeforeTicketPlay,
+        readGold(database, CHAR_HERO_ALT) == goldBeforeTicketPlay,
         "0xBFD4 with ticket does not deduct gold");
     check(
         !play2.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
