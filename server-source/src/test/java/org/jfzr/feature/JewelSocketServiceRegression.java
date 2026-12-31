@@ -5,6 +5,7 @@
 
 package org.jfzr.feature;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.util.HashMap;
 import java.nio.file.Files;
@@ -15,12 +16,17 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.ActorInventoryNativeCodec;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -45,6 +51,7 @@ public final class JewelSocketServiceRegression {
       verifyNegativeAndAtomicRollbackCases();
       verifyOnlineEnvelopedFullLifecycle();
       verifyOnlineEmptyCombineAndTamperedEnvelopeRejected();
+      verifyInventorySlotSyncAndWire60812();
       verifyOnlineP12GuardsAndEmptyCc18Block();
       verifyOnlineEnvelopeValidation();
       verifySingleStackOverwriteAndStrictOccupiedUpgrade();
@@ -1533,6 +1540,228 @@ public final class JewelSocketServiceRegression {
     assertions++;
     if (!cond) {
       throw new AssertionError("JewelSocketServiceRegression failed: " + label);
+    }
+  }
+
+  private static void verifyInventorySlotSyncAndWire60812() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-jewel-sync60812-");
+    Path dbPath = dir.resolve("sync.db");
+    Path xmlRoot = writeXmlFixture(dir);
+    Files.writeString(
+        xmlRoot.resolve("Item/EnchantJewelCombineInfo.xml"),
+        """
+        <EnchantJewelCombineInfo>
+          <Recipe RecipeId="Combine_Ruby_1_to_2" InputJewelId="Jewel_Ruby_Lv1" InputCount="2"
+                  MaterialItemId="Mat_Catalyst_01" MaterialCount="1" GoldCost="1200"
+                  OutputJewelId="Jewel_Ruby_Lv2" OutputCount="1" OutputTab="JEWEL_TAB"/>
+          <Recipe RecipeId="Combine_Same_Slot" InputJewelId="Jewel_Self_Lv1" InputCount="1"
+                  MaterialItemId="Jewel_Self_Lv1" MaterialCount="1" GoldCost="500"
+                  OutputJewelId="Jewel_Ruby_Lv2" OutputCount="1" OutputTab="JEWEL_TAB"/>
+        </EnchantJewelCombineInfo>
+        """);
+    JewelRuleCatalog.setTestOverride(JewelRuleCatalog.loadFromDirectory(xmlRoot));
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (Database db = new Database(dbPath.toString());
+        GameContext ctx = openGameContext(dbPath, db)) {
+      seedStockTables(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("DROP TABLE game_character");
+        st.execute("CREATE TABLE game_character("
+            + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL DEFAULT 1, slot_index INTEGER NOT NULL DEFAULT 0, "
+            + "name TEXT DEFAULT 'SyncHero', class_id INTEGER NOT NULL DEFAULT 1, level INTEGER NOT NULL DEFAULT 60, "
+            + "exp INTEGER NOT NULL DEFAULT 0, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0, "
+            + "part_head INTEGER DEFAULT 0, part_upper INTEGER DEFAULT 0, part_lower INTEGER DEFAULT 0, "
+            + "part_hand INTEGER DEFAULT 0, part_foot INTEGER DEFAULT 0, part_face INTEGER DEFAULT 0, part_eye INTEGER DEFAULT 0, "
+            + "color_head INTEGER DEFAULT 0, color_upper INTEGER DEFAULT 0, color_lower INTEGER DEFAULT 0, "
+            + "color_hand INTEGER DEFAULT 0, color_foot INTEGER DEFAULT 0, color_face INTEGER DEFAULT 0, color_eye INTEGER DEFAULT 0, "
+            + "updated_at TEXT)");
+        st.execute("ALTER TABLE character_inventory ADD COLUMN enhance_level INTEGER NOT NULL DEFAULT 0");
+        st.execute("ALTER TABLE character_inventory ADD COLUMN option_choice TEXT");
+        st.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, ItemLevel INTEGER, EquipInfo_EquipPart TEXT, "
+            + "src_file TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, EquipInfo_MaxDurability TEXT)");
+        st.execute("INSERT INTO ItemInfo(row_id, Id, InventoryTab, ItemLevel, EquipInfo_EquipPart) "
+            + "VALUES (1, 'Weapon_Test_01', 'EQUIPMENT_TAB', 60, 'WEAPON')");
+        st.execute("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL)");
+        st.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status("
+            + "instance_id INTEGER NOT NULL, kind TEXT NOT NULL, status_key TEXT NOT NULL, "
+            + "value REAL NOT NULL, source TEXT NOT NULL)");
+      }
+      insertCharacter(db, 501, "SyncHero", 50_000L);
+      insertItem(db, 501, EQUIP_TAB, 0, "Weapon_Test_01", 1, 0);
+      insertItem(db, 501, MATERIAL_TAB, 0, "Mat_Drill_01", 3, 0);
+      insertItem(db, 501, MATERIAL_TAB, 1, "Mat_Polish_01", 1, 0);
+      insertItem(db, 501, MATERIAL_TAB, 2, "Mat_Catalyst_01", 2, 0);
+      insertItem(db, 501, JEWEL_TAB, 0, "Jewel_Ruby_Lv1", 4, 0);
+      insertItem(db, 501, JEWEL_TAB, 3, "Jewel_Self_Lv1", 2, 0);
+
+      Session online = new Session("jewel-online-501", channel, Stage.GAME);
+      online.characterId(501);
+      online.account("SyncHero");
+      online.villageEntry(true);
+      online.combatPlayerHp(100.0);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+
+      // 1. 0x0459 partial deduction (3 -> 2) via P12WaveRouter.tryHandle emits 60812 remaining=2
+      drainPackets(channel);
+      check(P12WaveRouter.tryHandle(ctx, online, new Packet(
+          P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+              JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 0), 1))),
+          "0x0459 partial tryHandle succeeds");
+      List<Packet> makePartial = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+      check(makePartial.size() == 1, "0x0459 partial emits 1 60812 frame");
+      assertSlotSync60812(makePartial.get(0), MATERIAL_TAB, 0, 2);
+
+      // 2. 0x0459 full depletion (2 -> deleted) emits 60812 empty slot
+      drainPackets(channel);
+      check(P12WaveRouter.tryHandle(ctx, online, new Packet(
+          P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+              JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 1, MATERIAL_TAB, 0), 2))),
+          "0x0459 full depletion tryHandle succeeds");
+      List<Packet> makeEmpty = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+      check(makeEmpty.size() == 1, "0x0459 depletion emits 1 60812 frame");
+      assertSlotSync60812(makeEmpty.get(0), MATERIAL_TAB, 0, 0);
+
+      // 3. 0x8CA4 upgrade socket (1 -> deleted) emits 60812 empty slot
+      drainPackets(channel);
+      check(P12WaveRouter.tryHandle(ctx, online, new Packet(
+          P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET,
+              JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 1), 3))),
+          "0x8CA4 tryHandle succeeds");
+      List<Packet> upFrames = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+      check(upFrames.size() == 1, "0x8CA4 emits 1 60812 frame");
+      assertSlotSync60812(upFrames.get(0), MATERIAL_TAB, 1, 0);
+
+      // 4. 0xCC18 combine into new free slot (JEWEL_TAB, 1)
+      drainPackets(channel);
+      check(P12WaveRouter.tryHandle(ctx, online, new Packet(
+          P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM,
+              JewelSocketService.encodeCombineRequest(JEWEL_TAB, 0, MATERIAL_TAB, 2), 4))),
+          "0xCC18 new-slot combine tryHandle succeeds");
+      List<Packet> combNew = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+      check(combNew.size() == 3, "0xCC18 new-slot combine emits 3 60812 frames");
+      assertSlotSync60812(combNew.get(0), JEWEL_TAB, 0, 2);
+      assertSlotSync60812(combNew.get(1), MATERIAL_TAB, 2, 1);
+      assertSlotSync60812(combNew.get(2), JEWEL_TAB, 1, 1);
+
+      // 5. 0xCC18 combine merging into existing stack (JEWEL_TAB, 1: 1 -> 2), depleting input & catalyst
+      drainPackets(channel);
+      check(P12WaveRouter.tryHandle(ctx, online, new Packet(
+          P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM,
+              JewelSocketService.encodeCombineRequest(JEWEL_TAB, 0, MATERIAL_TAB, 2), 5))),
+          "0xCC18 merge-stack combine tryHandle succeeds");
+      List<Packet> combMerge = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+      check(combMerge.size() == 3, "0xCC18 merge-stack combine emits 3 60812 frames");
+      assertSlotSync60812(combMerge.get(0), JEWEL_TAB, 0, 0);
+      assertSlotSync60812(combMerge.get(1), MATERIAL_TAB, 2, 0);
+      assertSlotSync60812(combMerge.get(2), JEWEL_TAB, 1, 2);
+
+      // 6. 0xCC18 same-slot input+material dedupe via overrides inspection
+      Map<String, Object> sameSlotOverrides = new LinkedHashMap<>();
+      JewelSocketService.upgradeJewelItem(dao, 501, online, new Packet(
+          P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM,
+              JewelSocketService.encodeCombineRequest(JEWEL_TAB, 3, JEWEL_TAB, 3), 6)), sameSlotOverrides);
+      check(Integer.valueOf(0).equals(sameSlotOverrides.get("Result")), "same-slot combine succeeds");
+      check(List.of(
+          new InventorySlotSync(JEWEL_TAB, 3, 0),
+          new InventorySlotSync(JEWEL_TAB, 1, 1))
+          .equals(sameSlotOverrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY)),
+          "same-slot combine deduplicates consumed slot and includes granted slot");
+
+      // 7. 0xF1D8 insert jewel (3 -> 2) syncs only jewel slot, never equipment slot
+      drainPackets(channel);
+      check(P12WaveRouter.tryHandle(ctx, online, new Packet(
+          P12InventoryTransformService.OP_INSERT_JEWEL_ITEM,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_INSERT_JEWEL_ITEM,
+              JewelSocketService.encodeInsertRequest(EQUIP_TAB, 0, 0, JEWEL_TAB, 1), 7))),
+          "0xF1D8 insert tryHandle succeeds");
+      List<Packet> insFrames = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+      check(insFrames.size() == 1, "0xF1D8 emits 1 60812 frame (jewel slot only)");
+      assertSlotSync60812(insFrames.get(0), JEWEL_TAB, 1, 2);
+
+      // 8. Failure rollback emits no STOCK_INVENTORY_SYNC_KEY and zero 60812 frames
+      Map<String, Object> failOverrides = new LinkedHashMap<>();
+      JewelSocketService.makeJewelSocket(dao, 501, online, new Packet(
+          P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+              JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 0), 8)), failOverrides);
+      check(Integer.valueOf(1).equals(failOverrides.get("Result")), "failed 0x0459 returns Result=1");
+      check(!failOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+          "failed 0x0459 omits STOCK_INVENTORY_SYNC_KEY");
+      drainPackets(channel);
+      P12WaveRouter.tryHandle(ctx, online, new Packet(
+          P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+              JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 0), 9)));
+      check(drainPackets(channel).stream().noneMatch(p -> p.opcode() == 60812),
+          "failed 0x0459 emits zero 60812 frames");
+    } finally {
+      channel.finishAndReleaseAll();
+      JewelRuleCatalog.clearTestOverride();
+      cleanupDir(dir);
+    }
+  }
+
+  private static GameContext openGameContext(Path dbPath, Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS character_quest("
+          + "character_id INTEGER, quest_id TEXT, on_notice INTEGER NOT NULL DEFAULT 0, notice_order INTEGER)");
+    }
+    String prevDb = System.getProperty("jfzr.db.path");
+    System.setProperty("jfzr.db.path", dbPath.toString());
+    try {
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      return ctor.newInstance(ServerConfig.load(), db);
+    } finally {
+      if (prevDb == null) {
+        System.clearProperty("jfzr.db.path");
+      } else {
+        System.setProperty("jfzr.db.path", prevDb);
+      }
+    }
+  }
+
+  private static List<Packet> drainPackets(EmbeddedChannel ch) {
+    ch.runPendingTasks();
+    List<Packet> out = new ArrayList<>();
+    Object msg;
+    while ((msg = ch.readOutbound()) != null) {
+      if (msg instanceof ByteBuf buf) {
+        try {
+          byte[] raw = new byte[buf.readableBytes()];
+          buf.readBytes(raw);
+          int pos = 0;
+          while (pos + FrameCodec.HEADER_LEN <= raw.length) {
+            int len = (raw[pos] & 0xFF) | ((raw[pos + 1] & 0xFF) << 8);
+            int op = (raw[pos + 4] & 0xFF) | ((raw[pos + 5] & 0xFF) << 8);
+            out.add(new Packet(op, Arrays.copyOfRange(raw, pos + FrameCodec.HEADER_LEN, pos + len)));
+            pos += len;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    return out;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void assertSlotSync60812(Packet packet, int expectedTab, int expectedSlot, int expectedStack) {
+    Map<String, Object> decoded = ActorInventoryNativeCodec.decode(60812, packet.body()).values();
+    check(((Number) decoded.get("TabIndex")).intValue() == expectedTab, "60812 TabIndex=" + expectedTab);
+    check(((Number) decoded.get("SlotIndex")).intValue() == expectedSlot, "60812 SlotIndex=" + expectedSlot);
+    Map<String, Object> itemInfo = (Map<String, Object>) decoded.get("ItemInfo");
+    if (expectedStack == 0) {
+      check(((Number) itemInfo.get("ItemHash")).longValue() == 0L, "60812 empty slot ItemHash=0");
+    } else {
+      check(((Number) itemInfo.get("StackCount")).intValue() == expectedStack, "60812 StackCount=" + expectedStack);
     }
   }
 
