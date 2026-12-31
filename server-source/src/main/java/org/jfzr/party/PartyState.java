@@ -115,6 +115,7 @@ final class PartyState {
     int leaderCharId;
     boolean enterWaiting;
     long enterWaitingStartedAtNs;
+    long enterWaitingEpoch;
     int parallelMazeStep;
     String benefitType = "";
     final LinkedHashMap<Integer, MutableMember> members = new LinkedHashMap<>();
