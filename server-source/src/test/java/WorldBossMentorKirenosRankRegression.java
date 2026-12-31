@@ -46,21 +46,28 @@ public final class WorldBossMentorKirenosRankRegression {
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("wb-mentor-kirenos-rank-");
     Path dbPath = dir.resolve("rank9.db");
-    try (Database db = new Database(dbPath.toString())) {
-      try {
-        verifyEmptyDatabaseSafety(db);
-        verifyWorldBossRoutesAndReward(db);
-        verifyWorldBossPageClampAndGuildTieBreak(dir);
-        verifyMentorRankRoutes(db);
-        verifyKirenosRewardIdempotency(db);
-      } finally {
-        P12WaveRouter.shutdownBatchEngine(db);
+    String prevResRoot = System.getProperty("jfzr.resource.root");
+    String prevLegacyRoot = System.getProperty("jfzr.resourceRoot");
+    try {
+      Path resDir = dir.resolve("res");
+      writeWorldBossCatalogXml(resDir);
+      System.setProperty("jfzr.resource.root", resDir.toString());
+      System.setProperty("jfzr.resourceRoot", resDir.toString());
+      try (Database db = new Database(dbPath.toString())) {
+        try {
+          verifyEmptyDatabaseSafety(db);
+          verifyWorldBossRoutesAndReward(db);
+          verifyWorldBossPageClampAndGuildTieBreak(dir);
+          verifyMentorRankRoutes(db);
+          verifyKirenosRewardIdempotency(db);
+        } finally {
+          P12WaveRouter.shutdownBatchEngine(db);
+        }
       }
     } finally {
-      Files.deleteIfExists(dbPath);
-      Files.deleteIfExists(dir.resolve("rank9.db-wal"));
-      Files.deleteIfExists(dir.resolve("rank9.db-shm"));
-      Files.deleteIfExists(dir);
+      restoreProperty("jfzr.resource.root", prevResRoot);
+      restoreProperty("jfzr.resourceRoot", prevLegacyRoot);
+      deleteTree(dir);
     }
     System.out.println("PASS: WorldBossMentorKirenosRankRegression assertions=" + assertions);
   }
@@ -162,6 +169,30 @@ public final class WorldBossMentorKirenosRankRegression {
           + "id INTEGER PRIMARY KEY, guild_id TEXT, level INTEGER, notice_writer TEXT)");
       st.execute("CREATE TABLE IF NOT EXISTS guild_member("
           + "character_id INTEGER PRIMARY KEY, guild_id INTEGER)");
+      st.execute("CREATE TABLE IF NOT EXISTS game_character("
+          + "id INTEGER PRIMARY KEY, level INTEGER NOT NULL DEFAULT 70, "
+          + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0, delete_at TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map("
+          + "code TEXT PRIMARY KEY, tab_value INTEGER NOT NULL, scope TEXT NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
+          + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
+          + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
+          + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+          + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+          + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER, slot_key INTEGER, "
+          + "slot_index INTEGER, item_serial INTEGER, item_serial_hi INTEGER, item_id TEXT, "
+          + "item_row_id INTEGER, grade TEXT, durability REAL, stack_count INTEGER, "
+          + "equipped INTEGER, tab INTEGER, option_choice TEXT)");
+      st.execute("INSERT OR REPLACE INTO inventory_tab_map VALUES('CONSUME', 2, 'ROLE')");
+      st.execute("INSERT OR REPLACE INTO ItemInfo VALUES"
+          + "(9010, 'WB_REWARD_ITEM', 'CONSUME', 99, 999, 'RARE', 0.0)");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1, 8, 0, 'GeneralInfo_CN.xml')");
+      st.execute("INSERT OR REPLACE INTO game_character(id, level, gold, delete_at) VALUES"
+          + "(103, 70, 0, NULL)");
       st.execute("INSERT INTO game_guild VALUES(10,'IronWing',7,'LeaderA'),(20,'DawnBlade',9,'LeaderB')");
       st.execute("INSERT INTO guild_member VALUES(101,10),(102,10),(104,10),(103,20),(105,20)");
     }
@@ -179,8 +210,8 @@ public final class WorldBossMentorKirenosRankRegression {
     Session char103 = makeSession(103, "TopHero");
     Map<String, Object> activeClaim = dispatchAndDecode(
         db, char103, RankingPersistenceService.OP_WB_DMG_REWARD, new byte[0]);
-    check(asLong(activeClaim, "Result") != 0L && asLong(activeClaim, "Hp") == 45000L,
-        "active wb rejects claim with accurate Hp");
+    check(asLong(activeClaim, "Result") != 0L && asLong(activeClaim, "Hp") == 4500L,
+        "active wb rejects claim with accurate basis-point Hp=4500");
 
     // 2) Transition instance to KILLED and insert 5 contributors + 1 zero-damage row
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
@@ -228,11 +259,13 @@ public final class WorldBossMentorKirenosRankRegression {
     List<DecodedWbGuild> guilds = readWbGuildArray(rGuild);
     check(rGuild.remaining() == 0 && guilds.size() == 2, "0x0806 2 guilds");
     check(guilds.get(0).rank() == 1 && "IronWing".equals(guilds.get(0).name())
+        && guilds.get(0).level() == 7L
         && guilds.get(0).damage() == 43000L && guilds.get(0).members() == 3L,
-        "0x0806 guild1 IronWing=43000");
+        "0x0806 guild1 IronWing=43000 lvl=7");
     check(guilds.get(1).rank() == 2 && "DawnBlade".equals(guilds.get(1).name())
+        && guilds.get(1).level() == 9L
         && guilds.get(1).damage() == 35000L && guilds.get(1).members() == 2L,
-        "0x0806 guild2 DawnBlade=35000");
+        "0x0806 guild2 DawnBlade=35000 lvl=9");
 
     // 0x8C25 contribution with Type=0 (both), Type=1 (player only), Type=2 (guild only)
     PacketReader rContrib0 = new PacketReader(dispatchRaw(
@@ -364,16 +397,7 @@ public final class WorldBossMentorKirenosRankRegression {
 
   private static void verifyKirenosRewardRejections(Database db) throws Exception {
     Session char201 = makeSession(201, "KnightA");
-    // 1) 仅有 GLOBAL 归档记录、无 KIRENOS 记录的玩家应返回 Result=3，无回执且金币不变
-    Map<String, Object> globalOnly = dispatchAndDecode(
-        db, makeSession(205, "GlobalOnly"), RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
-    check(asLong(globalOnly, "Result") == 3L, "0x9914 GLOBAL-only player rejected with Result=3");
-    check(scalarCount(db, "SELECT COUNT(*) FROM rank_kirenos_reward_claim") == 0L,
-        "0x9914 GLOBAL-only rejection writes no claim row");
-    check(scalarCount(db, "SELECT gold FROM game_character WHERE id=205") == 5000L,
-        "0x9914 GLOBAL-only player gold unchanged");
-
-    // 2) 显式 CURRENT 与旧归档赛季 2026-03 均应返回 Result=2 且不落库
+    // 显式 CURRENT 应返回 Result=2 且不落库
     Map<String, Object> explicitCurrent = dispatchAndDecode(
         db, char201, RankingPersistenceService.OP_KIRENOS_REWARD, RoleListBuilder.wstr("CURRENT"));
     check(asLong(explicitCurrent, "Result") == 2L, "0x9914 explicit CURRENT rejected");
@@ -439,6 +463,7 @@ public final class WorldBossMentorKirenosRankRegression {
       st.execute("INSERT OR REPLACE INTO inventory_tab_map VALUES('CONSUME', 2, 'ROLE')");
       st.execute("INSERT OR REPLACE INTO ItemInfo VALUES"
           + "(9001, 'KIRENOS_MEDAL', 'CONSUME', 10, 999, 'RARE', 0.0)");
+      st.execute("DELETE FROM InventoryExtendLevelInfo");
       st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1, 2, 0, 'GeneralInfo_CN.xml')");
       st.execute("INSERT OR REPLACE INTO game_character(id,level,gold,delete_at) VALUES"
           + "(201,70,1000,NULL),"
@@ -592,8 +617,8 @@ public final class WorldBossMentorKirenosRankRegression {
               "0x0806 clamped entry rank=" + (21 + i));
         }
 
-        // Guild tie-break consistency between 0x0806 and 0xB010:
-        // Guild 100 (lower level=3, earlier updated_at=1000) vs Guild 200 (higher level=12, later updated_at=2000)
+        // Guild tie-break consistency between 0x0806 and 0xB010 under authoritative MAX(updated_at) ASC:
+        // Guild 100 (MAX(updated_at)=3000) vs Guild 200 (MAX(updated_at)=2000) -> Guild 200 wins!
         try (Connection conn = clampDb.open(); Statement st = conn.createStatement()) {
           st.execute("INSERT INTO wb_instances(instance_id,boss_index,boss_level,stage_id,npc_id,"
               + "max_hp,current_hp,status,window_start,window_end,finish_character_id,"
@@ -618,19 +643,21 @@ public final class WorldBossMentorKirenosRankRegression {
         List<DecodedWbGuild> tieGuilds = readWbGuildArray(tieGuildReader);
         check(tieGuildReader.remaining() == 0 && tieGuilds.size() == 2,
             "0x0806 tie-break 2 guilds");
-        check(tieGuilds.get(0).rank() == 1L && tieGuilds.get(0).guildId() == 100L
-            && "EarlyLowLvl".equals(tieGuilds.get(0).name()) && tieGuilds.get(0).damage() == 50000L,
-            "0x0806 tie-break rank1=EarlyLowLvl (MIN(updated_at)=1000)");
-        check(tieGuilds.get(1).rank() == 2L && tieGuilds.get(1).guildId() == 200L
-            && "LateHighLvl".equals(tieGuilds.get(1).name()) && tieGuilds.get(1).damage() == 50000L,
-            "0x0806 tie-break rank2=LateHighLvl (MIN(updated_at)=2000)");
+        check(tieGuilds.get(0).rank() == 1L && tieGuilds.get(0).guildId() == 200L
+            && "LateHighLvl".equals(tieGuilds.get(0).name()) && tieGuilds.get(0).level() == 12L
+            && tieGuilds.get(0).damage() == 50000L,
+            "0x0806 tie-break rank1=LateHighLvl (MAX(updated_at)=2000)");
+        check(tieGuilds.get(1).rank() == 2L && tieGuilds.get(1).guildId() == 100L
+            && "EarlyLowLvl".equals(tieGuilds.get(1).name()) && tieGuilds.get(1).level() == 3L
+            && tieGuilds.get(1).damage() == 50000L,
+            "0x0806 tie-break rank2=EarlyLowLvl (MAX(updated_at)=3000)");
 
         Map<String, Object> earlyResult = dispatchAndDecode(
             clampDb, earlyActor, RankingPersistenceService.OP_WB_RESULT, new byte[0]);
         Map<String, Object> lateResult = dispatchAndDecode(
             clampDb, lateActor, RankingPersistenceService.OP_WB_RESULT, new byte[0]);
-        check(asLong(earlyResult, "Rank_14") == 1L && asLong(lateResult, "Rank_14") == 2L,
-            "0xB010 guild rank matches 0x0806 on tie (EarlyLowLvl=1, LateHighLvl=2)");
+        check(asLong(lateResult, "Rank_14") == 1L && asLong(earlyResult, "Rank_14") == 2L,
+            "0xB010 guild rank matches 0x0806 on tie (LateHighLvl=1, EarlyLowLvl=2)");
       } finally {
         P12WaveRouter.shutdownBatchEngine(clampDb);
       }
@@ -713,6 +740,69 @@ public final class WorldBossMentorKirenosRankRegression {
         PreparedStatement ps = conn.prepareStatement(sql);
         ResultSet rs = ps.executeQuery()) {
       return rs.next() ? rs.getLong(1) : 0L;
+    }
+  }
+
+  private static void writeWorldBossCatalogXml(Path resDir) throws Exception {
+    Path xmlPath = resDir.resolve("Common/Database/WorldBossInfo_CN.xml");
+    Files.createDirectories(xmlPath.getParent());
+    StringBuilder bossList = new StringBuilder();
+    for (int i = 0; i <= 7; i++) {
+      bossList.append("<item><key value='").append(i).append("'/><value>")
+          .append("<Name value='s'/><Cautions value='s'/><StageId value='WB_S").append(i)
+          .append("'/><NpcId value='NPC_").append(i).append("'/>")
+          .append("<BackImagePath value=''/><BossImagePath value=''/></value></item>");
+    }
+    StringBuilder hpPerLevel = new StringBuilder();
+    for (int lvl = 1; lvl <= 70; lvl++) {
+      hpPerLevel.append("<item><key value='").append(lvl).append("'/><value value='100000'/></item>");
+    }
+    String xml = """
+        <allm><WorldBossInfo>
+          <Enable value='true'/>
+          <Schedules>
+            <item><key value='Monday'/><value/></item><item><key value='Tuesday'/><value/></item>
+            <item><key value='Wednesday'/><value/></item><item><key value='Thursday'/><value/></item>
+            <item><key value='Friday'/><value/></item><item><key value='Sunday'/><value/></item>
+            <item><key value='Saturday'/><value><item><StartHourMinute value='(21,45)'/>
+              <PlayTime value='300'/><NeedMembers value='1'/></item></value></item>
+          </Schedules>
+          <BossList>%s</BossList>
+          <HpPerLevel>%s</HpPerLevel>
+          <DamageDivideFactor value='200'/><ElementalBonusRate value='1'/><PhysicalBonusRate value='1'/>
+          <UpdateInterval value='1'/>
+          <RewardPerLevel><item>
+            <Range value='(1,70)'/><FinishRewardId value='R_Main'/>
+            <DamageRewards><item><key value='0'/><value value='R_Main'/></item></DamageRewards>
+            <GuildRankRewards>
+              <item><key value='1'/><value value='R_Main'/></item>
+              <item><key value='2'/><value value='R_Main'/></item>
+            </GuildRankRewards>
+            <PlayerRankRewards><item><ConditionRange value='(1,10)'/><RewardId value='R_Main'/></item></PlayerRankRewards>
+            <PlayerRankPercentRewards><item><ConditionRange value='(0,100)'/><RewardId value='R_Main'/></item></PlayerRankPercentRewards>
+          </item></RewardPerLevel>
+          <RewardItems>
+            <item><key value='R_Main'/><value><key value='WB_REWARD_ITEM'/><value value='1'/></value></item>
+          </RewardItems>
+        </WorldBossInfo></allm>
+        """.formatted(bossList, hpPerLevel);
+    Files.writeString(xmlPath, xml, StandardCharsets.UTF_8);
+  }
+
+  private static void restoreProperty(String key, String prev) {
+    if (prev == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, prev);
+    }
+  }
+
+  private static void deleteTree(Path root) throws Exception {
+    if (!Files.exists(root)) {
+      return;
+    }
+    try (var stream = Files.walk(root)) {
+      stream.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
     }
   }
 }

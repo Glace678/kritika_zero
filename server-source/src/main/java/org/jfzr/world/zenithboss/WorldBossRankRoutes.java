@@ -6,8 +6,6 @@
 
 package org.jfzr.world.zenithboss;
 
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -16,6 +14,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -55,7 +55,7 @@ public final class WorldBossRankRoutes {
   private static volatile CatalogSnapshot cachedCatalog;
 
   private record CatalogSnapshot(Path root, Optional<WorldBossCatalog> catalog) {}
-  private record GuildRankSummary(int rank, long totalGuilds, long contribution) {}
+  private record GuildMeta(String name, int level) {}
 
   private WorldBossRankRoutes() {}
 
@@ -128,7 +128,9 @@ public final class WorldBossRankRoutes {
       }
       int effectivePage = (int) Math.min(reqPage, pageCount);
       var page = WorldBossService.guildLeaderboardPage(conn, instanceId, effectivePage, pageSize);
-      putPageOverrides(overrides, effectivePage, pageCount, total, encodeGuildRanks(page.items()));
+      Map<Long, GuildMeta> guildMeta = loadGuildMeta(conn, page.items());
+      putPageOverrides(overrides, effectivePage, pageCount, total,
+          encodeGuildRanks(page.items(), guildMeta));
     } catch (SQLException failure) {
       log.warn("WorldBoss guild rank failed", failure);
       overrides.put("Result", WorldBossQueries.ERR_INTERNAL);
@@ -204,26 +206,30 @@ public final class WorldBossRankRoutes {
       return;
     }
     WorldBossService.BossInstance inst = opt.get();
-    long clampedHp = Math.min(inst.currentHp(), 0xFFFF_FFFFL);
-    overrides.put("Hp", clampedHp);
+    long encodedHp = WorldBossQueries.encodeBossHpU32(inst.currentHp(), inst.maxHp());
+    overrides.put("Hp", encodedHp);
     WorldBossCatalog activeCatalog = catalog != null ? catalog : loadConfiguredCatalog().orElse(null);
     if (activeCatalog == null || !activeCatalog.enabled()) {
       overrides.put("Result", WorldBossQueries.ERR_CATALOG_UNAVAILABLE);
+      return;
+    }
+    if (!inst.claimableAt(now) && !hasLatestDamage && superseded) {
+      putClaimResult(overrides, WorldBossQueries.ERR_WINDOW_SUPERSEDED, encodedHp);
       return;
     }
     try {
       WorldBossService.RewardClaimResult res =
           WorldBossService.claimReward(db, inst.instanceId(), characterId, activeCatalog, now);
       if (res.claimed()) {
-        putClaimResult(overrides, WorldBossQueries.RESULT_OK, clampedHp);
+        putClaimResult(overrides, WorldBossQueries.RESULT_OK, encodedHp);
       } else if ("no_contribution".equals(res.reason()) && superseded) {
-        putClaimResult(overrides, WorldBossQueries.ERR_WINDOW_SUPERSEDED, clampedHp);
+        putClaimResult(overrides, WorldBossQueries.ERR_WINDOW_SUPERSEDED, encodedHp);
       } else {
-        putClaimResult(overrides, mapClaimResultCode(res), clampedHp);
+        putClaimResult(overrides, mapClaimResultCode(res), encodedHp);
       }
     } catch (SQLException | IllegalArgumentException failure) {
       log.warn("WorldBoss reward claim failed char={} inst={}", characterId, inst.instanceId(), failure);
-      putClaimResult(overrides, WorldBossQueries.ERR_INTERNAL, clampedHp);
+      putClaimResult(overrides, WorldBossQueries.ERR_INTERNAL, encodedHp);
     }
   }
 
@@ -252,7 +258,8 @@ public final class WorldBossRankRoutes {
       }
       if (type != 1) {
         var guilds = WorldBossService.guildLeaderboard(conn, instanceId, MAX_PAGE_SIZE);
-        overrides.put("GuildRank", encodeGuildRanks(guilds));
+        Map<Long, GuildMeta> guildMeta = loadGuildMeta(conn, guilds);
+        overrides.put("GuildRank", encodeGuildRanks(guilds, guildMeta));
       }
     } catch (SQLException failure) {
       log.warn("WorldBoss contribution query failed", failure);
@@ -294,94 +301,45 @@ public final class WorldBossRankRoutes {
     }
   }
 
-  private static void populateResultRankings(
-      Connection conn, long instanceId, long characterId, Map<String, Object> overrides)
-      throws SQLException {
-    int indivRank = WorldBossRewards.contributionRank(conn, instanceId, characterId);
-    long indivTotal = countContributors(conn, instanceId);
-    long indivDamage = WorldBossService.playerDamage(conn, instanceId, characterId);
-    overrides.put("Rank_10", (long) indivRank);
-    overrides.put("TotalRank_11", indivTotal);
-    overrides.put("Contribute_12", indivDamage);
-
-    GuildRankSummary guild = queryGuildRankSummary(conn, instanceId, characterId);
-    overrides.put("Rank_14", (long) guild.rank());
-    overrides.put("TotalRank_15", guild.totalGuilds());
-    overrides.put("Contribute_16", guild.contribution());
-  }
-
-  private static GuildRankSummary queryGuildRankSummary(
-      Connection conn, long instanceId, long characterId) throws SQLException {
-    long totalGuilds = countContributingGuilds(conn, instanceId);
-    if (totalGuilds == 0L || characterId <= 0L) {
-      return new GuildRankSummary(0, totalGuilds, 0L);
+  private static Map<Long, GuildMeta> loadGuildMeta(
+      Connection conn, List<WorldBossService.GuildDamageEntry> rows) throws SQLException {
+    if (rows == null || rows.isEmpty() || !hasTable(conn, "game_guild")) {
+      return Map.of();
     }
-    long guildId = resolvePlayerGuildId(conn, instanceId, characterId);
-    if (guildId <= 0L) {
-      return new GuildRankSummary(0, totalGuilds, 0L);
+    Set<Long> guildIds = new LinkedHashSet<>();
+    for (WorldBossService.GuildDamageEntry row : rows) {
+      if (row.totalDamage() > 0L && row.guildId() > 0L) {
+        guildIds.add(row.guildId());
+      }
     }
-    String sql = "SELECT guild_id, SUM(total_damage) AS guild_dmg "
-        + "FROM wb_damage_log WHERE instance_id=? AND guild_id>0 AND total_damage>0 "
-        + "GROUP BY guild_id ORDER BY guild_dmg DESC, MIN(updated_at) ASC, guild_id ASC";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, instanceId);
+    if (guildIds.isEmpty()) {
+      return Map.of();
+    }
+    StringBuilder sql = new StringBuilder(
+        "SELECT id, guild_id, level FROM game_guild WHERE id IN (");
+    int count = guildIds.size();
+    for (int i = 0; i < count; i++) {
+      if (i > 0) {
+        sql.append(',');
+      }
+      sql.append('?');
+    }
+    sql.append(')');
+    Map<Long, GuildMeta> meta = new HashMap<>(count);
+    try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+      int idx = 1;
+      for (Long gid : guildIds) {
+        ps.setLong(idx++, gid);
+      }
       try (ResultSet rs = ps.executeQuery()) {
-        int rank = 1;
         while (rs.next()) {
-          if (rs.getLong(1) == guildId) {
-            return new GuildRankSummary(rank, totalGuilds, rs.getLong(2));
-          }
-          rank++;
+          String name = rs.getString(2);
+          int level = Math.max(0, rs.getInt(3));
+          meta.put(rs.getLong(1), new GuildMeta(name == null ? "" : name, level));
         }
       }
     }
-    return new GuildRankSummary(0, totalGuilds, 0L);
-  }
-
-  private static long resolvePlayerGuildId(Connection conn, long instanceId, long characterId)
-      throws SQLException {
-    String sql = "SELECT guild_id FROM wb_damage_log WHERE instance_id=? AND character_id=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, instanceId);
-      ps.setLong(2, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next() && rs.getLong(1) > 0L) {
-          return rs.getLong(1);
-        }
-      }
-    }
-    if (!hasTable(conn, "guild_member")) {
-      return 0L;
-    }
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT guild_id FROM guild_member WHERE character_id=? LIMIT 1")) {
-      ps.setLong(1, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
-      }
-    }
-  }
-
-  private static long countContributors(Connection conn, long instanceId) throws SQLException {
-    String sql = "SELECT COUNT(*) FROM wb_damage_log WHERE instance_id=? AND total_damage>0";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, instanceId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
-  }
-
-  private static long countContributingGuilds(Connection conn, long instanceId)
-      throws SQLException {
-    String sql = "SELECT COUNT(DISTINCT guild_id) FROM wb_damage_log "
-        + "WHERE instance_id=? AND guild_id>0 AND total_damage>0";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, instanceId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
+    return meta;
   }
 
   private static boolean hasTable(Connection conn, String tableName) throws SQLException {
@@ -453,14 +411,6 @@ public final class WorldBossRankRoutes {
     }
   }
 
-  private static long readLeadingU32(Packet packet) {
-    byte[] body = packet == null ? null : packet.body();
-    if (body == null || body.length < 4) {
-      return 0L;
-    }
-    return Integer.toUnsignedLong(ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN).getInt(0));
-  }
-
   static ContainerPayload encodeIndividualRanks(List<WorldBossService.DamageEntry> rows) {
     List<byte[]> items = new ArrayList<>(rows.size());
     for (WorldBossService.DamageEntry row : rows) {
@@ -483,16 +433,25 @@ public final class WorldBossRankRoutes {
   }
 
   static ContainerPayload encodeGuildRanks(List<WorldBossService.GuildDamageEntry> rows) {
+    return encodeGuildRanks(rows, Map.of());
+  }
+
+  static ContainerPayload encodeGuildRanks(
+      List<WorldBossService.GuildDamageEntry> rows, Map<Long, GuildMeta> metaByGuildId) {
+    Map<Long, GuildMeta> meta = metaByGuildId == null ? Map.of() : metaByGuildId;
     List<byte[]> items = new ArrayList<>(rows.size());
     for (WorldBossService.GuildDamageEntry row : rows) {
       if (row.totalDamage() <= 0L || row.guildId() <= 0L) {
         continue;
       }
+      GuildMeta info = meta.get(row.guildId());
+      String guildName = info == null ? "" : info.name();
+      int guildLevel = info == null ? 0 : info.level();
       items.add(new PacketWriter()
           .u32(row.rank())
           .u64(row.guildId())
-          .bytes(RoleListBuilder.wstr(""))
-          .u32(0)
+          .bytes(RoleListBuilder.wstr(guildName))
+          .u32(guildLevel)
           .u64(row.totalDamage())
           .u32(row.memberCount())
           .toByteArray());
@@ -514,6 +473,7 @@ public final class WorldBossRankRoutes {
       case "already_claimed" -> WorldBossQueries.ERR_ALREADY_CLAIMED;
       case "inventory_full" -> WorldBossQueries.ERR_INVENTORY_FULL;
       case "window_superseded" -> WorldBossQueries.ERR_WINDOW_SUPERSEDED;
+      case "catalog_unavailable" -> WorldBossQueries.ERR_CATALOG_UNAVAILABLE;
       default -> WorldBossQueries.ERR_INTERNAL;
     };
   }

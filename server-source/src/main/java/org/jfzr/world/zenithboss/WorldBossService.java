@@ -951,12 +951,32 @@ public final class WorldBossService {
     if (!hasSchema(conn) || guildId <= 0L) {
       return null;
     }
-    for (GuildDamageEntry entry : guildLeaderboard(conn, instanceId, Integer.MAX_VALUE)) {
-      if (entry.guildId() == guildId) {
-        return entry;
+    String sql =
+        "WITH agg AS ("
+            + " SELECT guild_id, SUM(total_damage) AS guild_damage, COUNT(*) AS member_count,"
+            + " MAX(updated_at) AS last_updated_at FROM wb_damage_log"
+            + " WHERE instance_id=? AND guild_id IS NOT NULL AND guild_id != ''"
+            + " AND guild_id > 0 AND total_damage > 0 GROUP BY guild_id"
+            + ") SELECT 1 + (SELECT COUNT(*) FROM agg better WHERE"
+            + " better.guild_damage > mine.guild_damage OR ("
+            + " better.guild_damage = mine.guild_damage AND ("
+            + " better.last_updated_at < mine.last_updated_at OR ("
+            + " better.last_updated_at = mine.last_updated_at"
+            + " AND better.guild_id < mine.guild_id)))),"
+            + " mine.guild_damage, mine.member_count"
+            + " FROM agg mine WHERE mine.guild_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, instanceId);
+      ps.setLong(2, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        long rankRaw = rs.getLong(1);
+        int rank = rankRaw > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) rankRaw;
+        return new GuildDamageEntry(rank, guildId, rs.getLong(2), rs.getInt(3));
       }
     }
-    return null;
   }
 
   static boolean hasSupersededUnclaimedContribution(
