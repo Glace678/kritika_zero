@@ -1136,6 +1136,8 @@ public final class PartyRuntimeService implements AutoCloseable {
   }
 
   public ActionResult kick(Session leader, String targetName) {
+    Map<Integer, MemberMazeEligibility> precomputed =
+        precomputeMazeEligibilityIfWaiting(leader.characterId());
     PartySnapshot before = null;
     PartySnapshot after = null;
     EnterCompletion completed = null;
@@ -1164,7 +1166,7 @@ public final class PartyRuntimeService implements AutoCloseable {
           state.clearPendingForMemberInParty(p.serial, removed.charId);
           state.bridgeLeaveRoom(removed.charId);
           state.dungeonSync.removeDisconnectedMember(p.serial, removed.charId);
-          completed = tryCompleteEnterWaitingLocked(p);
+          completed = tryCompleteEnterWaitingLocked(p, precomputed);
           after = completed != null && completed.party() != null ? completed.party() : p.snapshot();
           if (completed == null || !completed.launched()) {
             state.dungeonSync.syncPartyState(p.serial, after);
@@ -1203,6 +1205,7 @@ public final class PartyRuntimeService implements AutoCloseable {
     boolean reconnected = false;
     PartyDungeonSync.RunTermination runTermination = null;
     int charId = member.characterId();
+    Map<Integer, MemberMazeEligibility> precomputed = precomputeMazeEligibilityIfWaiting(charId);
     synchronized (state) {
       if (disconnectGuard) {
         Session replacement = state.findOtherActiveSessionForChar(member, charId);
@@ -1258,7 +1261,7 @@ public final class PartyRuntimeService implements AutoCloseable {
               leaderChanged = true;
               state.clearPendingInvitesByInviter(p.serial, oldLeaderCharId);
             }
-            completed = tryCompleteEnterWaitingLocked(p);
+            completed = tryCompleteEnterWaitingLocked(p, precomputed);
             after = completed != null && completed.party() != null ? completed.party() : p.snapshot();
             nextLeader = after.leaderName();
             if (completed == null || !completed.launched()) {
@@ -1402,6 +1405,8 @@ public final class PartyRuntimeService implements AutoCloseable {
   }
 
   public ActionResult setReady(Session member, boolean ready) {
+    Map<Integer, MemberMazeEligibility> precomputed =
+        ready ? precomputeMazeEligibilityIfWaiting(member.characterId()) : Map.of();
     PartySnapshot snap;
     PartySnapshot timedOutWaiting;
     EnterCompletion completed;
@@ -1418,7 +1423,7 @@ public final class PartyRuntimeService implements AutoCloseable {
       }
       m.ready = ready;
       state.bridgeReadyRoom(m.charId, ready);
-      completed = ready ? tryCompleteEnterWaitingLocked(p) : null;
+      completed = ready ? tryCompleteEnterWaitingLocked(p, precomputed) : null;
       snap = completed != null && completed.party() != null ? completed.party() : p.snapshot();
     }
     broadcastWaitingTimeout(timedOutWaiting);
@@ -1543,6 +1548,24 @@ public final class PartyRuntimeService implements AutoCloseable {
         initialSample.partySerial());
   }
 
+  private Map<Integer, MemberMazeEligibility> precomputeMazeEligibilityIfWaiting(int actorCharId) {
+    if (memberEligibility == null || state.maze == null) {
+      return Map.of();
+    }
+    List<Session> sessions;
+    synchronized (state) {
+      MutableParty p = state.byMember.get(actorCharId);
+      if (p == null || !p.enterWaiting || !requiresLockFreeMazeEligibility(p, p.parallelMazeStep)) {
+        return Map.of();
+      }
+      sessions = collectMemberSessionsLocked(p);
+    }
+    Map<Integer, MemberMazeEligibility> precomputed = new LinkedHashMap<>();
+    Set<Integer> evaluatedCharIds = new LinkedHashSet<>();
+    evaluateEligibilityUnlocked(sessions, precomputed, evaluatedCharIds);
+    return precomputed;
+  }
+
   private void evaluateEligibilityUnlocked(
       List<Session> sessions,
       Map<Integer, MemberMazeEligibility> precomputed,
@@ -1597,7 +1620,7 @@ public final class PartyRuntimeService implements AutoCloseable {
     p.enterWaiting = true;
     p.enterWaitingStartedAtNs = nowNs;
     p.parallelMazeStep = parallelMazeStep;
-    EnterCompletion completed = tryCompleteEnterWaitingLocked(p);
+    EnterCompletion completed = tryCompleteEnterWaitingLocked(p, precomputed);
     PartySnapshot snap = completed != null && completed.party() != null ? completed.party() : p.snapshot();
     return new StartEnterOutcome(snap, pruned, completed, null, false, p.serial);
   }
@@ -1658,7 +1681,7 @@ public final class PartyRuntimeService implements AutoCloseable {
         return new ActionResult(
             Status.INVALID_STATE, 9, "MAZE_MEMBER_OFFLINE:" + m.name, p.snapshot());
       }
-      MemberMazeEligibility elig = resolveMemberEligibility(m, precomputed);
+      MemberMazeEligibility elig = resolveMemberEligibility(m, memberSession, precomputed);
       ParallelMazeRules.EntryCheck check =
           ParallelMazeRules.verifyEntry(maze, p.stageId, parallelMazeStep, 0, false, elig.combatPower());
       if (!check.allowed()) {
@@ -1697,10 +1720,18 @@ public final class PartyRuntimeService implements AutoCloseable {
   }
 
   private MemberMazeEligibility resolveMemberEligibility(
-      MutableMember member, Map<Integer, MemberMazeEligibility> precomputed) {
+      MutableMember member,
+      Session memberSession,
+      Map<Integer, MemberMazeEligibility> precomputed) {
     MemberMazeEligibility provided = precomputed == null ? null : precomputed.get(member.charId);
     if (provided != null) {
       return provided;
+    }
+    if (memberEligibility != null && memberSession != null) {
+      MemberMazeEligibility live = memberEligibility.apply(memberSession);
+      if (live != null) {
+        return live;
+      }
     }
     return new MemberMazeEligibility(member.dps, MemberMazeEligibility.UNLIMITED_STEP);
   }
@@ -2099,7 +2130,8 @@ public final class PartyRuntimeService implements AutoCloseable {
     }
   }
 
-  private EnterCompletion tryCompleteEnterWaitingLocked(MutableParty p) {
+  private EnterCompletion tryCompleteEnterWaitingLocked(
+      MutableParty p, Map<Integer, MemberMazeEligibility> precomputed) {
     if (!p.enterWaiting || p.members.isEmpty()) {
       return null;
     }
@@ -2128,7 +2160,7 @@ public final class PartyRuntimeService implements AutoCloseable {
       return new EnterCompletion(p.snapshot(), null, pruned, leaderChanged, false);
     }
     if (!validateAllMembersForEnterLocked(p)
-        || validateMazeEntryLocked(p, p.parallelMazeStep, Map.of()) != null
+        || validateMazeEntryLocked(p, p.parallelMazeStep, precomputed) != null
         || validateAllMembersEntryPrereqsLocked(p, p.parallelMazeStep) != null) {
       resetEnterWaitingLocked(p);
       return new EnterCompletion(p.snapshot(), null, pruned, leaderChanged, true);
