@@ -1487,14 +1487,14 @@ public final class LoopG11CashShopClosureRegression {
     exec(db, "UPDATE account SET cash_point=10000 WHERE id=1");
     exec(db, "INSERT INTO cash_purchase_log(id,account_id,character_id,product_id,price_point,"
         + "cash_point_after,result) VALUES"
-        + "(9001,1,101,'CN_Avatar_01',900,10000,'OK'),"
-        + "(9002,1,101,'CN_Avatar_01',900,10000,'OK'),"
-        + "(9003,1,101,'CN_Consumable_01',600,10000,'OK')");
-    exec(db, "INSERT INTO character_cash_storage(id,character_id,item_row_id,product_id,status,tab,stack_count)"
+        + "(9501,1,101,'CN_Avatar_01',900,10000,'OK'),"
+        + "(9502,1,101,'CN_Avatar_01',900,10000,'OK'),"
+        + "(9503,1,101,'CN_Consumable_01',600,10000,'OK')");
+    exec(db, "INSERT INTO character_cash_storage(id,character_id,item_row_id,product_id,status,tab,stack_count,purchase_log_id)"
         + " VALUES"
-        + "(501,101,1,'CN_Avatar_01','STORED','PURCHASE',1),"
-        + "(502,101,1,'CN_Avatar_01','CLAIMED','PURCHASE',1),"
-        + "(503,101,1,'CN_Consumable_01','STORED','PURCHASE',5)");
+        + "(501,101,1,'CN_Avatar_01','STORED','PURCHASE',1,9501),"
+        + "(502,101,1,'CN_Avatar_01','CLAIMED','PURCHASE',1,9502),"
+        + "(503,101,1,'CN_Consumable_01','STORED','PURCHASE',5,9503)");
     exec(db, "CREATE TABLE IF NOT EXISTS cash_purchase_order_meta("
         + "storage_id INTEGER PRIMARY KEY, purchase_log_id INTEGER NOT NULL UNIQUE,"
         + " account_id INTEGER NOT NULL, character_id INTEGER NOT NULL,"
@@ -1504,9 +1504,9 @@ public final class LoopG11CashShopClosureRegression {
     exec(db, "INSERT INTO cash_purchase_order_meta("
         + "storage_id,purchase_log_id,account_id,character_id,product_id,price_point,cash_cost,bound_cost)"
         + " VALUES"
-        + "(501,9001,1,101,'CN_Avatar_01',900,900,0),"
-        + "(502,9002,1,101,'CN_Avatar_01',900,900,0),"
-        + "(503,9003,1,101,'CN_Consumable_01',600,600,0)");
+        + "(501,9501,1,101,'CN_Avatar_01',900,900,0),"
+        + "(502,9502,1,101,'CN_Avatar_01',900,900,0),"
+        + "(503,9503,1,101,'CN_Consumable_01',600,600,0)");
 
     // 1. Cross-owner cancel rejected
     Map<String, Object> crossOwner =

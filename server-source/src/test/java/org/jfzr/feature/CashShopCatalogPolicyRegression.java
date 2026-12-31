@@ -20,6 +20,7 @@ import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
@@ -28,7 +29,9 @@ import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -913,14 +916,164 @@ public final class CashShopCatalogPolicyRegression {
         "consumeGlobalStockInTx handles NULL sold_count without limit_product_count column");
   }
 
+
+  private static int dispatchCancel0x5706(Database db, Session session, long storageId) {
+    List<Packet> sink = new ArrayList<>();
+    P12WaveRouter.dispatch(
+        db,
+        session,
+        new Packet(
+            P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+            new PacketWriter().u64(storageId).toByteArray()),
+        sink::add);
+    require(!sink.isEmpty(), "0x5706 must emit a reply packet");
+    Map<String, Object> decoded =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE),
+            sink.get(0).body());
+    return ((Number) decoded.get("Result")).intValue();
+  }
+
+  private static void verifyPurchaseLogIdRefundClosure(Path dbPath) throws Exception {
+    try (var ctx = openContext(dbPath, true)) {
+      var db = ctx.database();
+      var service = ctx.features().service();
+      var stateDao = new P12WaveStateDao(db);
+      try (var c = db.open(); var s = c.createStatement()) {
+        insertProduct(c, "refund_item_a", 4001, "CONSUME", 1, 100, 0, 0, 1, 0, 0, "", "", "", "", 0, "");
+        s.execute("UPDATE cash_product SET is_refundable=1 WHERE product_id='refund_item_a'");
+        s.execute("UPDATE account SET cash_point=10000, bound_cash_point=0 WHERE id=1");
+      }
+
+      var channel = new EmbeddedChannel();
+      try {
+        var session = makeSession(channel);
+
+        // 1. Price-change arbitrage prevention: buy at 100 (#1), raise price to 500, buy at 500 (#2),
+        // cancel #1 -> exact +100, cancel #2 -> exact +500, net refund == 600 == net paid.
+        require(service.purchase(1, 7, "refund_item_a").ok(), "promo purchase at 100 ok");
+        long storage1 =
+            queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+        long log1 =
+            queryInt(
+                db,
+                "SELECT purchase_log_id FROM character_cash_storage WHERE id=" + storage1);
+        require(log1 > 0, "storage #1 linked to positive purchase_log_id");
+
+        try (var c = db.open(); var s = c.createStatement()) {
+          s.execute("UPDATE cash_product SET price_point=500 WHERE product_id='refund_item_a'");
+        }
+        require(service.purchase(1, 7, "refund_item_a").ok(), "full-price purchase at 500 ok");
+        long storage2 =
+            queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+        long log2 =
+            queryInt(
+                db,
+                "SELECT purchase_log_id FROM character_cash_storage WHERE id=" + storage2);
+        require(log2 > log1, "storage #2 linked to distinct purchase_log_id");
+        require(
+            queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 9400,
+            "total debited after 100 + 500 purchases is 600");
+
+        require(
+            dispatchCancel0x5706(db, session, storage1) == 0,
+            "cancel storage #1 (100) returns Result=0");
+        require(
+            queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 9500,
+            "cancelling storage #1 refunds exact 100 (not 500)");
+
+        require(
+            dispatchCancel0x5706(db, session, storage2) == 0,
+            "cancel storage #2 (500) returns Result=0");
+        require(
+            queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 10000,
+            "cancelling storage #2 refunds exact 500 (total refunded == 600)");
+
+        // 2. Free reward cash-out prevention: buy at 500 and mark CLAIMED, then grant free reward
+        // with the same product_id via grantStorageRewardInTx; 0x5706 cancel must be rejected.
+        require(service.purchase(1, 7, "refund_item_a").ok(), "paid purchase at 500 before reward ok");
+        long paidStorage =
+            queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+        try (var c = db.open(); var s = c.createStatement()) {
+          s.execute("UPDATE character_cash_storage SET status='CLAIMED' WHERE id=" + paidStorage);
+          CashShopStore.grantStorageRewardInTx(c, 7L, 101L, "ITEM_TEST", "refund_item_a", 1);
+        }
+        long freeStorage =
+            queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+        require(
+            queryText(
+                    db,
+                    "SELECT purchase_log_id FROM character_cash_storage WHERE id=" + freeStorage)
+                == null,
+            "free storage reward persists purchase_log_id IS NULL");
+        int cashBeforeFreeCancel = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+        require(cashBeforeFreeCancel == 9500, "cash balance before free reward cancel is 9500");
+        require(
+            dispatchCancel0x5706(db, session, freeStorage) == 1,
+            "0x5706 rejects free reward storage entry with Result=1");
+        require(
+            !CashShopStore.cancelPurchase(stateDao, 1L, 7, freeStorage),
+            "CashShopStore.cancelPurchase rejects free reward storage entry");
+        require(
+            queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeFreeCancel,
+            "rejected free reward cancel leaves cash_point unchanged");
+        require(
+            "STORED".equals(
+                queryText(db, "SELECT status FROM character_cash_storage WHERE id=" + freeStorage)),
+            "rejected free reward remains STORED");
+
+        // 3. Legacy unlinked record fail-closed: STORED row with purchase_log_id IS NULL must fail
+        // even when an unrefunded OK purchase log exists for the same product.
+        try (var c = db.open(); var s = c.createStatement()) {
+          s.execute(
+              "INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,"
+                  + "status,tab,slot_index,stack_count,purchase_log_id)"
+                  + " VALUES(7,101,'ITEM_TEST','refund_item_a','STORED','PURCHASE',99,1,NULL)");
+        }
+        long legacyStorage =
+            queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+        require(
+            dispatchCancel0x5706(db, session, legacyStorage) == 1,
+            "legacy purchase_log_id IS NULL entry rejected fail-closed");
+        require(
+            queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeFreeCancel,
+            "rejected legacy cancel leaves cash_point unchanged");
+
+        // 4. Duplicate refund prevention for the same purchase_log_id: another STORED row pointing
+        // to an already-refunded purchase_log_id must be rejected.
+        try (var c = db.open(); var s = c.createStatement()) {
+          s.execute(
+              "INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,"
+                  + "status,tab,slot_index,stack_count,purchase_log_id)"
+                  + " VALUES(7,101,'ITEM_TEST','refund_item_a','STORED','PURCHASE',100,1,"
+                  + log2 + ")");
+        }
+        long dupLinkStorage =
+            queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+        require(
+            dispatchCancel0x5706(db, session, dupLinkStorage) == 1,
+            "already-refunded purchase_log_id cannot be refunded twice");
+        require(
+            queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeFreeCancel,
+            "duplicate purchase_log_id cancel leaves cash_point unchanged");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+        channel.finishAndReleaseAll();
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path workDir = args.length > 0 ? Path.of(args[0]) : Files.createTempDirectory("cashshop-policy-");
     Files.createDirectories(workDir);
     verifySoloSuite(workDir.resolve("solo.sqlite"));
     verifyVanillaSuite(workDir.resolve("vanilla.sqlite"));
     verifyDirectPurchaseVipGate(workDir.resolve("direct-vip.sqlite"));
-    verifyP12SaleWindowDelegation();
+     verifyP12SaleWindowDelegation();
     verifyP12NullableGlobalStock(workDir.resolve("p12-null-stock.sqlite"));
     System.out.println("PASS cashshop catalog policy, global stock, stack delivery, and strict protocol guards");
+
+    verifyPurchaseLogIdRefundClosure(workDir.resolve("refund-log-id.sqlite"));
+    System.out.println("PASS cashshop catalog policy, global stock, stack delivery, refund log-id closure, and strict protocol guards");
   }
 }
