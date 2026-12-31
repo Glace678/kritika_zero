@@ -6,12 +6,16 @@
 
 package org.jfzr.feature;
 
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
+import org.jfzr.economy.RebuyWire;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.TownTravelSync;
 import org.jfzr.protocol.ActorEquipmentStatusSync;
@@ -31,6 +35,7 @@ final class P12StockSyncSender {
     private CharacterProgressionDao.Change progressionChange;
     private P12StockSaveBridge.VillageTravelSync villageTravel;
     private long equipStatusRefreshTargetId;
+    private String rebuyVendor;
 
     void collect(Map<String, Object> overrides) {
       if (overrides == null) {
@@ -66,6 +71,10 @@ final class P12StockSyncSender {
         villageTravel = travel;
       }
       collectEquipStatusRefresh(overrides.get(P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY));
+      if (overrides.get(P12StockSaveBridge.STOCK_REBUY_VENDOR_SYNC_KEY) instanceof String vendor
+          && !vendor.isBlank()) {
+        rebuyVendor = vendor;
+      }
     }
 
     private void collectEquipStatusRefresh(Object refreshFlag) {
@@ -92,6 +101,30 @@ final class P12StockSyncSender {
         TownTravelSync.completeVillageTravel(
             context, clientSession, villageTravel.targetVillage(), villageTravel.startingSector());
       }
+      if (rebuyVendor != null
+          && context != null
+          && clientSession != null
+          && context.database() != null
+          && context.database().solo().enabled()) {
+        publishRebuy(context, clientSession, rebuyVendor);
+      }
+    }
+  }
+
+  private static void publishRebuy(
+      GameContext context, Session clientSession, String vendor) {
+    try (Connection connection = context.database().open()) {
+      if (!TradeModels.tableExists(connection, "track2_merchant_sale")
+          || !TradeModels.tableExists(connection, "track2_merchant_preview")) {
+        return;
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to verify rebuy preview tables", failure);
+    }
+    try {
+      RebuyWire.publish(context, clientSession, vendor);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to publish rebuy preview after batch sale", failure);
     }
   }
 

@@ -20,6 +20,7 @@ import org.jfzr.economy.zenith.TownStackSaleJournal;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.*;
 import org.jfzr.protocol.*;
+import org.jfzr.redteam.guards.L066_DualRouteShopParityGuard;
 import org.jfzr.session.Session;
 
 /** Ordinary local NPCs, normal gold offers only; special currencies/limited events fail closed. */
@@ -237,8 +238,7 @@ public final class TownShopSync {
   private record Sale(long gold, TownStackSaleJournal.Sale journal, long ticket) {}
 
   private static boolean isUnsellableFlag(String flag) {
-    return flag != null
-        && Set.of("false", "no", "n", "0").contains(flag.trim().toLowerCase(Locale.ROOT));
+    return L066_DualRouteShopParityGuard.isUnsellableFlag(flag);
   }
 
   private static Sale sellInventorySlot(
@@ -312,11 +312,10 @@ public final class TownShopSync {
 
   private static void verifySellPriceWithinBuyFloor(
       Connection connection, String itemId, long sellPrice) throws SQLException {
-    OptionalLong minUnitBuyGold =
-        P12ContentCatalogDao.findMinUnitBuyGoldInConnection(connection, itemId);
-    if (minUnitBuyGold.isPresent() && sellPrice > minUnitBuyGold.getAsLong()) {
-      throw new BusinessRejectionException("Sell price exceeds shop buy price");
-    }
+    L066_DualRouteShopParityGuard.enforceUnifiedAntiArbitrage(
+        itemId,
+        sellPrice,
+        P12ContentCatalogDao.findMinUnitBuyGoldInConnection(connection, itemId));
   }
 
   private static void updateSoldInventory(
