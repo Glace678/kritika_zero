@@ -415,7 +415,7 @@ public final class TownShopSync {
   private static void sendSoldSlot(
       GameContext ctx, Session clientSession, String vendor, int tab, int slot) throws Exception {
     var remaining = new FeatureDb(ctx.database()).inventory(clientSession.characterId()).stream()
-        .filter(item -> item.tab() == tab && item.slot() == slot)
+        .filter(item -> !item.equipped() && item.tab() == tab && item.slot() == slot)
         .findFirst();
     byte[] update = remaining.isEmpty()
         ? BackpackSender.buildEmpty(tab, slot)
