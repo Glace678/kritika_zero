@@ -327,4 +327,23 @@ final class GuildCompetitionService {
       throw new IllegalStateException("Failed to read guild contribution rank", failure);
     }
   }
+
+  static void settleRoundAtomic(
+      Connection conn, String seasonKey, long guildId, long opponentGuildId, int roundNo,
+      String stageId, long clearTimeMs, int myScore, int opponentScore, int resultCode,
+      String victoryGuild, int ratingDelta, int warPointDelta, int actorCharacterId,
+      String players, long nowMs) throws SQLException {
+    GuildCompetitionStore.recordRoundResultAtomic(
+        conn, seasonKey, guildId, opponentGuildId, roundNo, stageId,
+        clearTimeMs, myScore, opponentScore, resultCode, victoryGuild,
+        ratingDelta, warPointDelta, nowMs);
+    if (clearTimeMs > 0L) {
+      GuildRankStore.recordStageClearAtomic(conn, guildId, 0, stageId, clearTimeMs, players, nowMs);
+    }
+    if (actorCharacterId > 0 && warPointDelta > 0) {
+      String weekKey = RaidInstanceService.weekKey(java.time.Instant.ofEpochMilli(nowMs));
+      GuildRankStore.addMemberWeeklyWarPointAtomic(
+          conn, weekKey, guildId, actorCharacterId, warPointDelta, nowMs);
+    }
+  }
 }

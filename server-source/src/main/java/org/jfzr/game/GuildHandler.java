@@ -385,17 +385,14 @@ public final class GuildHandler {
       return new GuildExpeditionService.ExpeditionActionResult(
           GuildExpeditionService.RESULT_INVALID_STATE, 0L, 0L, null, "No active character");
     }
-    GuildDao.ExpeditionEligibility eligibility =
-        this.dao.expeditionEligibility(characterId, GuildExpeditionService.MIN_EXPEDITION_GUILD_LEVEL);
-    if (!eligibility.eligible()) {
-      return new GuildExpeditionService.ExpeditionActionResult(
-          eligibility.resultCode(), 0L, 0L, null, "Guild not eligible for expedition");
-    }
     P12WaveStateDao p12Dao = new P12WaveStateDao(this.ctx.database());
     var result = GuildExpeditionService.enterExpeditionStage(
         p12Dao, Math.toIntExact(characterId), stageHash, bossMaxHp);
-    if (result.ok() && eligibility.guild() != null) {
-      GuildSync.syncExpeditionState(this.ctx, eligibility.guild().oid());
+    if (result.ok()) {
+      GuildDao.Guild guild = this.dao.current(characterId);
+      if (guild != null) {
+        GuildSync.syncExpeditionState(this.ctx, guild.oid());
+      }
     }
     return result;
   }
@@ -441,6 +438,87 @@ public final class GuildHandler {
       }
     }
     return result;
+  }
+
+  public GuildExpeditionService.CombatSettlementReceipt settleExpeditionCombat(
+      Session clientSession, String settlementId, long runId, long diamondPool,
+      String stageId, long clearDurationMs, String players, long treasuryDiaBonus) {
+    long characterId = clientSession == null ? 0L : clientSession.characterId();
+    if (characterId <= 0L) {
+      return new GuildExpeditionService.CombatSettlementReceipt(
+          false, false, settlementId == null ? "" : settlementId, "GUILD_EXPEDITION",
+          0, 0, 0L, "No active character");
+    }
+    P12WaveStateDao p12Dao = new P12WaveStateDao(this.ctx.database());
+    var receipt = GuildExpeditionService.settleExpeditionCombat(
+        p12Dao, settlementId, runId, Math.toIntExact(characterId), diamondPool,
+        stageId, clearDurationMs, players, treasuryDiaBonus, System.currentTimeMillis());
+    if (receipt.ok() && !receipt.duplicate() && receipt.guildId() > 0) {
+      GuildSync.syncExpeditionState(this.ctx, receipt.guildId());
+    }
+    return receipt;
+  }
+
+  public GuildExpeditionService.CombatSettlementReceipt settleGuildBossBattle(
+      Session clientSession, String battleId, long damage,
+      long treasuryDiaBonus, long weeklyWarPointDelta) {
+    long characterId = clientSession == null ? 0L : clientSession.characterId();
+    GuildDao.Guild guild = characterId > 0L ? this.dao.current(characterId) : null;
+    if (guild == null) {
+      return new GuildExpeditionService.CombatSettlementReceipt(
+          false, false, battleId == null ? "" : battleId, "GUILD_BOSS",
+          0, (int) Math.max(0L, characterId), 0L, "Character is not in a guild");
+    }
+    P12WaveStateDao p12Dao = new P12WaveStateDao(this.ctx.database());
+    var receipt = GuildExpeditionService.settleGuildBossBattle(
+        p12Dao, battleId, Math.toIntExact(guild.oid()), Math.toIntExact(characterId),
+        damage, treasuryDiaBonus, weeklyWarPointDelta, System.currentTimeMillis());
+    if (receipt.ok() && !receipt.duplicate()) {
+      GuildSync.refreshGuild(this.ctx, guild.oid());
+    }
+    return receipt;
+  }
+
+  public GuildExpeditionService.CombatSettlementReceipt settleSiegeZoneBattle(
+      Session clientSession, String battleId, int zoneId, boolean isAttackWin,
+      List<Integer> attendeeCharacterIds, long treasuryDiaReward, long memberWarPointDelta) {
+    long characterId = clientSession == null ? 0L : clientSession.characterId();
+    GuildDao.Guild guild = characterId > 0L ? this.dao.current(characterId) : null;
+    if (guild == null) {
+      return new GuildExpeditionService.CombatSettlementReceipt(
+          false, false, battleId == null ? "" : battleId, "GUILD_SIEGE",
+          0, (int) Math.max(0L, characterId), 0L, "Character is not in a guild");
+    }
+    P12WaveStateDao p12Dao = new P12WaveStateDao(this.ctx.database());
+    var receipt = GuildExpeditionService.settleSiegeZoneBattle(
+        p12Dao, battleId, Math.toIntExact(guild.oid()), zoneId, isAttackWin,
+        attendeeCharacterIds, treasuryDiaReward, memberWarPointDelta, System.currentTimeMillis());
+    if (receipt.ok() && !receipt.duplicate()) {
+      GuildSync.refreshGuild(this.ctx, guild.oid());
+    }
+    return receipt;
+  }
+
+  public GuildExpeditionService.CombatSettlementReceipt settleCompetitionRound(
+      Session clientSession, String roundId, String seasonKey, long opponentGuildId,
+      int roundNo, String stageId, long clearTimeMs, int myScore, int opponentScore,
+      int resultCode, String victoryGuild, int ratingDelta, int warPointDelta, String players) {
+    long characterId = clientSession == null ? 0L : clientSession.characterId();
+    GuildDao.Guild guild = characterId > 0L ? this.dao.current(characterId) : null;
+    if (guild == null) {
+      return new GuildExpeditionService.CombatSettlementReceipt(
+          false, false, roundId == null ? "" : roundId, "GUILD_COMPETITION",
+          0, (int) Math.max(0L, characterId), 0L, "Character is not in a guild");
+    }
+    P12WaveStateDao p12Dao = new P12WaveStateDao(this.ctx.database());
+    var receipt = GuildExpeditionService.settleCompetitionRound(
+        p12Dao, roundId, seasonKey, guild.oid(), opponentGuildId, roundNo, stageId,
+        clearTimeMs, myScore, opponentScore, resultCode, victoryGuild, ratingDelta,
+        warPointDelta, Math.toIntExact(characterId), players, System.currentTimeMillis());
+    if (receipt.ok() && !receipt.duplicate()) {
+      GuildSync.refreshGuild(this.ctx, guild.oid());
+    }
+    return receipt;
   }
 
 }
