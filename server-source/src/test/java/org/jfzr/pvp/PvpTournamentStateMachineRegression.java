@@ -261,6 +261,39 @@ public final class PvpTournamentStateMachineRegression {
     check(walletTotal(dao, 1002) == 5050L, "Beta prelim reward credited");
     check(Integer.valueOf(1).equals(send(dao, 1002, "Beta", PvpMatchService.OP_TOURN_PART_REWARD).get("Result")),
         "Beta repeat reward rejected");
+
+    // 7. 钱包接近 32 位上限时锦标赛领奖自动回滚，清理空间后可正常重领
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE game_character SET gold=2147483600, dia=0 WHERE id=1004");
+    }
+    var deltaDirectOverflow = PvpMatchService.claimTournamentParticipationReward(dao, 1, 1004);
+    check(!deltaDirectOverflow.claimed() && deltaDirectOverflow.goldReward() == 0L,
+        "Delta direct tournament reward rejected on overflow: " + deltaDirectOverflow);
+    check(Integer.valueOf(1).equals(send(dao, 1004, "Delta", PvpMatchService.OP_TOURN_PART_REWARD).get("Result")),
+        "Delta OP_TOURN_PART_REWARD returns Result=1 on overflow");
+    check(entryRewardClaimed(dao, 1004) == 0, "Delta reward_claimed rolled back to 0");
+    check(walletTotal(dao, 1004) == 2147483600L, "Delta wallet unchanged on overflow");
+
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE game_character SET gold=1000, dia=0 WHERE id=1004");
+    }
+    check(Integer.valueOf(0).equals(send(dao, 1004, "Delta", PvpMatchService.OP_TOURN_PART_REWARD).get("Result")),
+        "Delta OP_TOURN_PART_REWARD succeeds after freeing wallet space");
+    check(entryRewardClaimed(dao, 1004) == 1, "Delta reward_claimed set to 1 after retry");
+    check(walletTotal(dao, 1004) == 1000L + 5050L, "Delta tournament reward credited accurately after retry");
+    check(Integer.valueOf(1).equals(send(dao, 1004, "Delta", PvpMatchService.OP_TOURN_PART_REWARD).get("Result")),
+        "Delta repeat reward rejected after retry");
+  }
+
+  private static int entryRewardClaimed(P12WaveStateDao dao, int characterId) throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT reward_claimed FROM pvp_tournament_entry WHERE season_id=1 AND character_id=?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : -1;
+      }
+    }
   }
 
   private static void verifyPopulatedQueries(P12WaveStateDao dao, int finalsRoom) {

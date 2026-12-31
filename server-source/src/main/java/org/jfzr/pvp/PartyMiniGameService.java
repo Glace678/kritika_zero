@@ -1010,30 +1010,40 @@ public final class PartyMiniGameService {
       if (!slots.isEmpty()) {
         syncedByChar.put(row.characterId(), slots);
       }
-      persistPlayerSettlementRow(conn, matchId, row, grantedStones, nowMillis);
+      long creditedGold = row.rewardGold();
+      boolean rewardClaimed = true;
       if (creditWallets && row.rewardGold() > 0L) {
-        PvpMatchStore.creditWalletIfPresent(conn, row.characterId(), row.rewardGold(), 0L);
+        try {
+          PvpMatchStore.creditWalletIfPresent(conn, row.characterId(), row.rewardGold(), 0L);
+        } catch (P12WaveStateDao.BusinessRejectionException rejected) {
+          creditedGold = 0L;
+          rewardClaimed = false;
+        }
       }
+      persistPlayerSettlementRow(
+          conn, matchId, row, creditedGold, grantedStones, rewardClaimed, nowMillis);
       finalRows.add(new PlayerFinalRow(
           row.rank(), row.characterId(), row.playerName(), row.score(), row.lapTimeMs(),
-          row.rewardGold(), grantedStones));
+          creditedGold, grantedStones));
     }
     return new SettlementOutcome(List.copyOf(finalRows), Map.copyOf(syncedByChar));
   }
 
   private static void persistPlayerSettlementRow(
-      Connection conn, long matchId, PlayerFinalRow row, int grantedStones, long nowMillis)
+      Connection conn, long matchId, PlayerFinalRow row, long creditedGold,
+      int grantedStones, boolean rewardClaimed, long nowMillis)
       throws SQLException {
     try (PreparedStatement up = conn.prepareStatement(
         "UPDATE minigame_player SET rank_order=?, reward_gold=?, pending_tile_stones=0, "
-            + "granted_tile_stones=?, reward_claimed=1, updated_at=? "
+            + "granted_tile_stones=?, reward_claimed=?, updated_at=? "
             + "WHERE match_id=? AND character_id=?")) {
       up.setInt(1, row.rank());
-      up.setLong(2, row.rewardGold());
+      up.setLong(2, creditedGold);
       up.setInt(3, grantedStones);
-      up.setLong(4, nowMillis);
-      up.setLong(5, matchId);
-      up.setInt(6, row.characterId());
+      up.setInt(4, rewardClaimed ? 1 : 0);
+      up.setLong(5, nowMillis);
+      up.setLong(6, matchId);
+      up.setInt(7, row.characterId());
       up.executeUpdate();
     }
   }

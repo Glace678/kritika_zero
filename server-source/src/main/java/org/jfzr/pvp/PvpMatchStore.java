@@ -15,6 +15,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.pvp.arena.PracticeRating;
 import org.jfzr.pvp.arena.PvpScoreBoardQueries;
 
@@ -1258,6 +1259,9 @@ final class PvpMatchStore {
     }
     long safeGold = Math.max(0L, gold);
     long safeDia = Math.max(0L, dia);
+    if (safeGold == 0L && safeDia == 0L) {
+      return;
+    }
     try (PreparedStatement ps = conn.prepareStatement(
         "UPDATE game_character SET gold=gold+?, dia=dia+? "
             + "WHERE id=? AND gold+?<=2147483647 AND dia+?<=2147483647")) {
@@ -1266,7 +1270,10 @@ final class PvpMatchStore {
       ps.setInt(3, characterId);
       ps.setLong(4, safeGold);
       ps.setLong(5, safeDia);
-      ps.executeUpdate();
+      int updated = ps.executeUpdate();
+      if (updated != 1) {
+        throw new P12WaveStateDao.BusinessRejectionException("WALLET_CREDIT_REJECTED");
+      }
     }
   }
 
