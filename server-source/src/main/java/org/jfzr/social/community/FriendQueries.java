@@ -208,7 +208,7 @@ public final class FriendQueries {
         String memo = rows.getString(4);
         long updatedAt = rows.getLong(5);
         int acceptType = rows.getInt(6) == 1 ? 2 : 1;
-        int giftCount = readBestGiftCount(connection, anchorCharId);
+        int giftCount = readBestGiftCount(connection, accountId, anchorCharId);
         return Optional.of(new BestFriendSnapshot(
             peerAccountId, peerLogin, acceptType, giftCount, memo, updatedAt));
       }
@@ -294,9 +294,24 @@ public final class FriendQueries {
         rows.getLong(7));
   }
 
-  private static int readBestGiftCount(Connection connection, int anchorCharId) throws SQLException {
+  private static int readBestGiftCount(
+      Connection connection, long accountId, int anchorCharId) throws SQLException {
     if (!CommunityIdentity.hasTables(connection, "p12_event_progress")) {
       return 0;
+    }
+    String acctSql = """
+        SELECT progress_value FROM p12_event_progress
+        WHERE character_id=? AND event_key=?
+        LIMIT 1
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(acctSql)) {
+      statement.setInt(1, FriendLedger.ACCOUNT_PROGRESS_OWNER_ID);
+      statement.setString(2, FriendLedger.accountKey(accountId, "best_friend_gifts"));
+      try (ResultSet rows = statement.executeQuery()) {
+        if (rows.next()) {
+          return rows.getInt(1);
+        }
+      }
     }
     String sql = """
         SELECT event_key, progress_value FROM p12_event_progress
