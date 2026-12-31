@@ -25,6 +25,7 @@ import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
@@ -724,11 +725,15 @@ public final class CashShopCatalogPolicyRegression {
         sql.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level)"
             + " VALUES(7,1,0,'VipDirectRole',1,5)");
         sql.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,24,0,'GeneralInfo_CN.xml'),"
-            + "(1001,56,1,'GeneralInfo_CN.xml'),(1002,64,2,'GeneralInfo_CN.xml')");
-        sql.execute("INSERT INTO inventory_expansion_product VALUES(1001,501),(1002,502)");
+            + "(1001,56,1,'GeneralInfo_CN.xml'),(1002,64,2,'GeneralInfo_CN.xml'),"
+            + "(1003,72,3,'GeneralInfo_CN.xml')");
+        sql.execute("INSERT INTO inventory_expansion_product VALUES(1001,501),(1002,502),(1003,503)");
         sql.execute("INSERT INTO direct_purchase_product(oid_product,price,discount_price,product_type,"
             + "enabled,is_cash_usable,is_buyable_vip) VALUES(501,100,0,5,1,1,1),(502,150,0,6,1,1,1),"
             + "(601,80,0,1,1,1,1)");
+        sql.execute("INSERT INTO direct_purchase_product(oid_product,price,discount_price,product_type,"
+            + "enabled,is_cash_usable,is_buyable_vip,limit_product_count,sold_count)"
+            + " VALUES(503,90,0,7,1,1,0,1,NULL)");
         sql.execute("INSERT INTO dye_point_product VALUES(601,10)");
       }
 
@@ -801,7 +806,111 @@ public final class CashShopCatalogPolicyRegression {
           "direct dye fails closed when account_vip lacks expiry columns");
       require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 590,
           "fail-closed direct dye rejections zero debit");
+
+      // Nullable direct_purchase_product.sold_count with limit_product_count=1 must succeed once.
+      var nullSoldExp = capacity.purchase(7, 1, "direct-null-sold-count-1");
+      require(nullSoldExp.ok() && nullSoldExp.changed() && nullSoldExp.state().slots() == 72
+              && nullSoldExp.cash() == 500,
+          "direct expansion with NULL sold_count and limit_product_count=1 succeeds");
+      require(queryInt(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=503") == 1,
+          "direct expansion increments NULL sold_count to 1");
+      try (var c = db.open(); var s = c.createStatement()) {
+        s.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level)"
+            + " VALUES(8,1,1,'VipDirectRole2',1,5)");
+        s.execute("INSERT INTO character_inventory_expansion(character_id,paid_expand_level) VALUES(8,1002)");
+      }
+      var soldOutExp = capacity.purchase(8, 1, "direct-null-sold-count-2");
+      require(!soldOutExp.ok() && "UNAVAILABLE".equals(soldOutExp.code()) && !soldOutExp.changed(),
+          "direct expansion rejected once limit_product_count=1 is exhausted");
+      require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 500,
+          "sold-out direct expansion zero debit");
     }
+  }
+
+  private static void verifyP12SaleWindowDelegation() {
+    LocalDateTime endMidday = LocalDateTime.of(2026, 6, 1, 12, 0, 0);
+    LocalDateTime endLastSec = LocalDateTime.of(2026, 6, 1, 23, 59, 59);
+    LocalDateTime afterEnd = LocalDateTime.of(2026, 6, 2, 0, 0, 0);
+    require(P12EntitlementCatalogGuard.isWithinSaleWindow("2026-06-01", "2026-06-01", "", "", endMidday),
+        "pure-date sale_period_end allows 12:00:00 on end day");
+    require(P12EntitlementCatalogGuard.isWithinSaleWindow("2026-06-01", "2026-06-01", "", "", endLastSec),
+        "pure-date sale_period_end allows 23:59:59 on end day");
+    require(!P12EntitlementCatalogGuard.isWithinSaleWindow("2026-06-01", "2026-06-01", "", "", afterEnd),
+        "pure-date sale_period_end rejects after 23:59:59");
+
+    LocalDateTime wedMorning = LocalDateTime.of(2026, 6, 3, 10, 30, 0);
+    LocalDateTime wedLate = LocalDateTime.of(2026, 6, 3, 23, 59, 59);
+    LocalDateTime wedMid = LocalDateTime.of(2026, 6, 3, 15, 0, 0);
+    LocalDateTime satMorning = LocalDateTime.of(2026, 6, 6, 10, 30, 0);
+    String multiWindow = "09:00~12:00,22:00-24:00";
+    require(P12EntitlementCatalogGuard.isWithinSaleWindow("", "", "MON-FRI", multiWindow, wedMorning),
+        "MON-FRI and ~ time window accepted");
+    require(P12EntitlementCatalogGuard.isWithinSaleWindow("", "", "MON-FRI", multiWindow, wedLate),
+        "MON-FRI and 24:00 upper bound accepted");
+    require(!P12EntitlementCatalogGuard.isWithinSaleWindow("", "", "MON-FRI", multiWindow, wedMid),
+        "outside multi-window time rejected");
+    require(!P12EntitlementCatalogGuard.isWithinSaleWindow("", "", "MON-FRI", multiWindow, satMorning),
+        "Saturday rejected for MON-FRI");
+    require(!P12EntitlementCatalogGuard.isWithinSaleWindow("", "", "WED,BAD_DAY", "", wedMorning),
+        "invalid weekday token fails closed");
+    require(!P12EntitlementCatalogGuard.isWithinSaleWindow("", "", "", "09:00-12:00,BAD_TIME", wedMorning),
+        "invalid time token fails closed");
+  }
+
+  private static void verifyP12NullableGlobalStock(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      try (var c = db.open(); var sql = c.createStatement()) {
+        sql.execute("CREATE TABLE account(id INTEGER PRIMARY KEY,cash_point INTEGER,bound_cash_point INTEGER DEFAULT 0)");
+        sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER,"
+            + "class_id INTEGER DEFAULT 1,level INTEGER DEFAULT 40,gold INTEGER DEFAULT 0,delete_at TEXT)");
+        sql.execute("CREATE TABLE cash_product(product_id TEXT PRIMARY KEY,oid_product INTEGER,"
+            + "category TEXT,price_point INTEGER,discount_price INTEGER DEFAULT 0,"
+            + "is_cash_usable INTEGER DEFAULT 1,is_gold_usable INTEGER DEFAULT 0,"
+            + "on_shelf INTEGER DEFAULT 1,limit_product_count INTEGER,sold_count INTEGER)");
+        sql.execute("INSERT INTO account(id,cash_point) VALUES(1,1000)");
+        sql.execute("INSERT INTO game_character(id,account_id,class_id,level) VALUES(7,1,1,40)");
+        sql.execute("INSERT INTO cash_product(product_id,oid_product,category,price_point,"
+            + "limit_product_count,sold_count) VALUES"
+            + "('entitlement_e58d',8001,'BATTLE_PASS',100,1,NULL),"
+            + "('entitlement_e0e9',8002,'CUSTOM_PACKAGE',120,NULL,NULL)");
+      }
+      var dao = new P12WaveStateDao(db);
+      var bpStatus = P12EntitlementTransactions.checkBuyableStatus(
+          dao, 7, P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, 0L, null);
+      require(bpStatus.buyable(), "P12 precheck allows NULL sold_count with limit_product_count=1");
+      var bpBuy = P12EntitlementTransactions.purchaseEntitlementAtomic(
+          dao, 7, P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, 0L,
+          "bp_null_sold", 0L, null, 0, null, null);
+      require(bpBuy != null, "P12 purchase succeeds with NULL sold_count and limit_product_count=1");
+      require(queryInt(db, "SELECT sold_count FROM cash_product WHERE product_id='entitlement_e58d'") == 1,
+          "P12 purchase increments NULL sold_count to 1");
+
+      var customStatus = P12EntitlementTransactions.checkBuyableStatus(
+          dao, 7, P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, 0L, null);
+      require(customStatus.buyable(), "P12 precheck allows NULL limit_product_count and NULL sold_count");
+      var customBuy = P12EntitlementTransactions.purchaseEntitlementAtomic(
+          dao, 7, P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, 0L,
+          "custom_null_limit", 0L, null, 0, null, null);
+      require(customBuy != null, "P12 purchase succeeds with NULL limit_product_count");
+      require(queryInt(db, "SELECT sold_count FROM cash_product WHERE product_id='entitlement_e0e9'") == 1,
+          "P12 purchase increments NULL sold_count when limit_product_count is NULL");
+
+      verifyP12ConsumeSoldCountWithoutLimitColumn(db);
+    }
+  }
+
+  private static void verifyP12ConsumeSoldCountWithoutLimitColumn(Database db) throws Exception {
+    try (var c = db.open(); var sql = c.createStatement()) {
+      sql.execute("DROP TABLE cash_product");
+      sql.execute("CREATE TABLE cash_product(product_id TEXT PRIMARY KEY,sold_count INTEGER)");
+      sql.execute("INSERT INTO cash_product(product_id,sold_count) VALUES('entitlement_legacy',NULL)");
+      var offer = new P12EntitlementCatalogGuard.CatalogOffer(
+          new P12EntitlementTransactions.EntitlementOffer("entitlement_legacy", 100L, true),
+          "CONSUME", 0, 0, "", "", "", "", 0, 0, 0, true, false);
+      P12EntitlementCatalogGuard.consumeGlobalStockInTx(c, offer);
+    }
+    require(queryInt(db, "SELECT sold_count FROM cash_product WHERE product_id='entitlement_legacy'") == 1,
+        "consumeGlobalStockInTx handles NULL sold_count without limit_product_count column");
   }
 
   public static void main(String[] args) throws Exception {
@@ -810,6 +919,8 @@ public final class CashShopCatalogPolicyRegression {
     verifySoloSuite(workDir.resolve("solo.sqlite"));
     verifyVanillaSuite(workDir.resolve("vanilla.sqlite"));
     verifyDirectPurchaseVipGate(workDir.resolve("direct-vip.sqlite"));
+    verifyP12SaleWindowDelegation();
+    verifyP12NullableGlobalStock(workDir.resolve("p12-null-stock.sqlite"));
     System.out.println("PASS cashshop catalog policy, global stock, stack delivery, and strict protocol guards");
   }
 }
