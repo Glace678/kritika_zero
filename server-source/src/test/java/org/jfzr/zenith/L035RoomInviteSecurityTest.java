@@ -166,11 +166,150 @@ public final class L035RoomInviteSecurityTest {
     check(joinMapSize <= 4096, "joinFailures 限流表必须有容量上限保护，实际=" + joinMapSize);
   }
 
+  private static void testDuplicateInviteReplacesPreviousToken() throws Exception {
+    var svc = new RoomInviteLobbyService();
+    long t = 6_000_000_000L;
+    var created = svc.createPrivate(601, "StageDup", ANY_STAGE, t);
+    check("CREATED".equals(created.status()), "创建私密房应成功");
+
+    var first = svc.issueInvite(601, 602, t + 1);
+    check("INVITED".equals(first.status()), "首次签发令牌应成功");
+    String token1 = first.code();
+    check(mapSize(svc, "invites") == 1, "首次签发后 invites 应为 1");
+
+    var second = svc.issueInvite(601, 602, t + 2);
+    check("INVITED".equals(second.status()), "对同一目标再次签发令牌应成功");
+    String token2 = second.code();
+    check(!token1.equals(token2), "重签令牌应与旧令牌不同");
+    check(mapSize(svc, "invites") == 1, "同目标重签应覆盖旧令牌，invites 仍为 1");
+
+    var staleJoin = svc.act(602, "/room join " + token1, ANY_STAGE, t + 3);
+    check("NOT_AVAILABLE".equals(staleJoin.status()),
+        "被覆盖的旧令牌必须立即失效，实际=" + staleJoin.status());
+
+    var validJoin = svc.act(602, "/room join " + token2, ANY_STAGE, t + 4);
+    check("JOINED".equals(validJoin.status()), "最新令牌应可正常入房，实际=" + validJoin.status());
+    check(mapSize(svc, "invites") == 0, "入房核销后 invites 应清空");
+  }
+
+  private static void testKickAndAdmitRevokeResidualTargetTokens() throws Exception {
+    var svc = new RoomInviteLobbyService();
+    long t = 7_000_000_000L;
+    var created = svc.createPrivate(701, "StageKick", ANY_STAGE, t);
+    check("CREATED".equals(created.status()), "创建私密房应成功");
+    String roomCode = created.code();
+
+    // 为目标 702 连续签发两张令牌，并为无关目标 703 签发一张令牌。
+    String tok1 = svc.issueInvite(701, 702, t + 1).code();
+    String tok2 = svc.issueInvite(701, 702, t + 2).code();
+    String otherTok = svc.issueInvite(701, 703, t + 3).code();
+    check(mapSize(svc, "invites") == 2, "同目标覆盖后应仅保留 702 与 703 各一张令牌");
+
+    // 702 持最新令牌入房后被房主踢出，历史两张令牌均不可重入，且 703 令牌不受影响。
+    check("JOINED".equals(svc.act(702, "/room join " + tok2, ANY_STAGE, t + 4).status()),
+        "702 持最新令牌应成功入房");
+    check("KICKED".equals(svc.act(701, "/room kick 2", ANY_STAGE, t + 5).status()),
+        "房主踢出 702 应成功");
+    check("NOT_AVAILABLE".equals(svc.act(702, "/room join " + tok1, ANY_STAGE, t + 6).status()),
+        "被踢成员持第一张历史令牌不得重入");
+    check("NOT_AVAILABLE".equals(svc.act(702, "/room join " + tok2, ANY_STAGE, t + 7).status()),
+        "被踢成员持已核销令牌不得重入");
+    check(mapSize(svc, "invites") == 1, "踢出 702 不应误删 703 的待核销令牌");
+
+    // 若 702 获发令牌后通过公开 6 位码入房再被锁房踢出，原待核销令牌亦须被同步吊销。
+    String pendingTok = svc.issueInvite(701, 702, t + 8).code();
+    check(mapSize(svc, "invites") == 2, "应同时存在 702 与 703 两张待核销令牌");
+    check("UNLOCKED".equals(svc.act(701, "/room lock off", ANY_STAGE, t + 9).status()),
+        "解锁房间应成功");
+    check("JOINED".equals(svc.act(702, "/room join " + roomCode, ANY_STAGE, t + 10).status()),
+        "702 通过公开房码入房应成功");
+    check(mapSize(svc, "invites") == 1, "702 入房时应吊销其未核销令牌，仅剩 703 令牌");
+    check("LOCKED".equals(svc.act(701, "/room lock", ANY_STAGE, t + 11).status()),
+        "重新锁房应成功");
+    check("KICKED".equals(svc.act(701, "/room kick 2", ANY_STAGE, t + 12).status()),
+        "再次踢出 702 应成功");
+    check("NOT_AVAILABLE".equals(svc.act(702, "/room join " + pendingTok, ANY_STAGE, t + 13).status()),
+        "被踢成员不得凭入房前残留令牌重入私密房");
+    check("JOINED".equals(svc.act(703, "/room join " + otherTok, ANY_STAGE, t + 14).status()),
+        "无关目标 703 的令牌仍应有效");
+    check(mapSize(svc, "invites") == 0, "所有令牌核销后 invites 应为 0");
+  }
+
+  private static void testLeaderTransferRevokesPendingInvites() throws Exception {
+    var svc = new RoomInviteLobbyService();
+    long t = 8_000_000_000L;
+    check("CREATED".equals(svc.createPrivate(801, "StageTransfer", ANY_STAGE, t).status()),
+        "创建私密房应成功");
+
+    String join802 = svc.issueInvite(801, 802, t + 1).code();
+    check("JOINED".equals(svc.act(802, "/room join " + join802, ANY_STAGE, t + 2).status()),
+        "802 入房应成功");
+    String preTransferTok = svc.issueInvite(801, 803, t + 3).code();
+    check(mapSize(svc, "invites") == 1, "移交前应有 1 条待核销令牌");
+
+    var transferred = svc.act(801, "/room transfer 2", ANY_STAGE, t + 4);
+    check("TRANSFERRED".equals(transferred.status()), "房主移交给 2 号席应成功");
+    check(mapSize(svc, "invites") == 0, "房主移交后 invites 表必须清空");
+    check("NOT_AVAILABLE".equals(svc.act(803, "/room join " + preTransferTok, ANY_STAGE, t + 5).status()),
+        "旧房主在 transfer 前签发的令牌必须立即返回 NOT_AVAILABLE");
+
+    // 新房主踢出旧房主后重新签发令牌，目标可正常加入。
+    check("KICKED".equals(svc.act(802, "/room kick 1", ANY_STAGE, t + 6).status()),
+        "新房主踢出旧房主应成功");
+    String newLeaderTok = svc.issueInvite(802, 803, t + 7).code();
+    check("JOINED".equals(svc.act(803, "/room join " + newLeaderTok, ANY_STAGE, t + 8).status()),
+        "新房主重签的令牌应可正常入房");
+    check(mapSize(svc, "invites") == 0, "核销后 invites 应无残留");
+  }
+
+  private static void testLeaderLeaveSuccessionRevokesPendingInvites() throws Exception {
+    var svc = new RoomInviteLobbyService();
+    long t = 9_000_000_000L;
+    check("CREATED".equals(svc.createPrivate(901, "StageSuccession", ANY_STAGE, t).status()),
+        "创建私密房应成功");
+
+    String join902 = svc.issueInvite(901, 902, t + 1).code();
+    check("JOINED".equals(svc.act(902, "/room join " + join902, ANY_STAGE, t + 2).status()),
+        "902 入房应成功");
+    String pendingBeforeLeave = svc.issueInvite(901, 903, t + 3).code();
+    check(mapSize(svc, "invites") == 1, "应有 1 条待核销令牌");
+
+    // 非房主离房不应吊销房主的待核销令牌。
+    check("LEFT".equals(svc.act(902, "/room leave", ANY_STAGE, t + 4).status()),
+        "非房主离房应成功");
+    check(mapSize(svc, "invites") == 1, "非房主离房不应吊销房主的待核销令牌");
+
+    String rejoin902 = svc.issueInvite(901, 902, t + 5).code();
+    check("JOINED".equals(svc.act(902, "/room join " + rejoin902, ANY_STAGE, t + 6).status()),
+        "902 再次入房应成功");
+    check(mapSize(svc, "invites") == 1, "903 的待核销令牌仍应存在");
+
+    // 原房主离房触发顺位继任时必须吊销全部待核销令牌。
+    check("LEFT".equals(svc.act(901, "/room leave", ANY_STAGE, t + 7).status()),
+        "原房主离房触发顺位继任应成功");
+    check(mapSize(svc, "invites") == 0, "房主离房顺位继任后 invites 表必须清空");
+    check("NOT_AVAILABLE".equals(svc.act(903, "/room join " + pendingBeforeLeave, ANY_STAGE, t + 8).status()),
+        "原房主离房前签发的令牌必须立即返回 NOT_AVAILABLE");
+
+    // 继任新房主 902 仍在房内，且可按意愿签发新令牌。
+    var statusAfter = svc.act(902, "/room status", ANY_STAGE, t + 9);
+    check("STATUS".equals(statusAfter.status()) && statusAfter.seats().size() == 1
+        && statusAfter.seats().get(0).leader(), "902 应继任房主并保留在房内");
+    String successorTok = svc.issueInvite(902, 903, t + 10).code();
+    check("JOINED".equals(svc.act(903, "/room join " + successorTok, ANY_STAGE, t + 11).status()),
+        "继任房主重签的令牌应可正常入房");
+    check(mapSize(svc, "invites") == 0, "核销后 invites 应无残留");
+  }
+
   public static void main(String[] args) throws Exception {
     testJoinBruteForceRateLimitAndRecovery();
     testTargetBoundOneTimeInviteTokenLifecycle();
     testLockToggleAndRoomCleanupDestroysTokens();
     testCreateFloodProtectionAndBoundedRateMaps();
+    testDuplicateInviteReplacesPreviousToken();
+    testKickAndAdmitRevokeResidualTargetTokens();
+    testLeaderTransferRevokesPendingInvites();
+    testLeaderLeaveSuccessionRevokesPendingInvites();
     System.out.println("PASS: L035RoomInviteSecurityTest");
   }
 }

@@ -145,8 +145,7 @@ public final class RoomInviteLobbyService {
   private void drop(Room r) {
     rooms.remove(r.code);
     r.members.keySet().forEach(id -> membership.remove(id, r));
-    r.inviteTokens.forEach(invites::remove);
-    r.inviteTokens.clear();
+    revokeAllInvites(r);
   }
 
   private Room fresh(Room r, long now) {
@@ -299,6 +298,7 @@ public final class RoomInviteLobbyService {
       return View.empty("NOT_AVAILABLE");
     }
     pruneExpiredInvites(own, now);
+    revokeInvitesForTarget(own, targetCharacterId);
     if (own.inviteTokens.size() >= MAX_INVITES_PER_ROOM || invites.size() >= MAX_TOTAL_INVITES) {
       return View.empty("RATE_LIMITED");
     }
@@ -434,6 +434,22 @@ public final class RoomInviteLobbyService {
     }
   }
 
+  private void revokeInvitesForTarget(Room r, int targetCharacterId) {
+    r.inviteTokens.removeIf(tok -> {
+      InviteToken inv = invites.get(tok);
+      if (inv == null || inv.targetCharacterId == targetCharacterId) {
+        invites.remove(tok);
+        return true;
+      }
+      return false;
+    });
+  }
+
+  private void revokeAllInvites(Room r) {
+    r.inviteTokens.forEach(invites::remove);
+    r.inviteTokens.clear();
+  }
+
   private View tryAdmitMember(Room r, int actor, InviteToken inv, long now) {
     int seat = r.freeSeat();
     if (seat == 0) {
@@ -442,6 +458,7 @@ public final class RoomInviteLobbyService {
     if (inv != null) {
       removeInvite(inv);
     }
+    revokeInvitesForTarget(r, actor);
     joinFailures.remove(actor);
     r.members.put(actor, new Member(seat));
     membership.put(actor, r);
@@ -458,6 +475,7 @@ public final class RoomInviteLobbyService {
       drop(r);
     } else if (actor == r.leader) {
       r.leader = r.members.keySet().iterator().next();
+      revokeAllInvites(r);
     }
     return View.empty("LEFT");
   }
@@ -521,12 +539,13 @@ public final class RoomInviteLobbyService {
     }
     r.members.remove(target);
     membership.remove(target, r);
+    revokeInvitesForTarget(r, target);
     r.touched = now;
     r.revision++;
     return r.view("KICKED");
   }
 
-  private static View transfer(Room r, int actor, String arg, long now) {
+  private View transfer(Room r, int actor, String arg, long now) {
     if (actor != r.leader) {
       return View.empty("LEADER_ONLY");
     }
@@ -538,6 +557,7 @@ public final class RoomInviteLobbyService {
       return View.empty("INVALID_TARGET");
     }
     r.leader = target;
+    revokeAllInvites(r);
     r.touched = now;
     r.revision++;
     return r.view("TRANSFERRED");
