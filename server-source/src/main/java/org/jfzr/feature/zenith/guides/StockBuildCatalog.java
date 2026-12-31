@@ -113,26 +113,51 @@ public final class StockBuildCatalog implements AutoCloseable {
     return AdminSupport.scalar(db, "SELECT count(*) FROM native_class WHERE id=?", role) == 1;
   }
 
+  /** 仅校验技能是否存在且属于该职业；流派权威判定应使用带 {@code level} 参数的重载。 */
   public boolean isSkillUsableByClass(String role, String skillId) throws SQLException {
     requireValidRole(role);
-    return isSkillUsableVerified(role, skillId);
+    return isSkillUsableVerified(role, skillId, null);
   }
 
-  private boolean isSkillUsableVerified(String role, String skillId) throws SQLException {
+  /** 校验技能在原表中唯一存在、属于该职业且角色等级满足原表 {@code skill.min_level}。 */
+  public boolean isSkillUsableByClass(String role, String skillId, int level) throws SQLException {
+    requireValidRole(role);
+    GuideDocument.require(level >= 1 && level <= 150, "invalid character level");
+    return isSkillUsableVerified(role, skillId, level);
+  }
+
+  private boolean isSkillUsableVerified(String role, String skillId, Integer level)
+      throws SQLException {
     if (!isValidId(skillId)) {
       return false;
     }
-    var rows = AdminSupport.rows(db, "SELECT src FROM skill WHERE id=?", skillId);
+    String sql =
+        level == null
+            ? "SELECT src FROM skill WHERE id=?"
+            : "SELECT src, min_level FROM skill WHERE id=?";
+    var rows = AdminSupport.rows(db, sql, skillId);
     if (rows.size() != 1) {
+      return false;
+    }
+    var row = rows.getFirst();
+    if (level != null && !meetsMinLevel(row.get("min_level"), level)) {
       return false;
     }
     return AdminSupport.scalar(
             db,
             "SELECT count(*) FROM usable WHERE id=? AND src=? AND class_id=?",
             skillId,
-            rows.getFirst().get("src"),
+            row.get("src"),
             role)
         > 0;
+  }
+
+  private static boolean meetsMinLevel(Object rawMinLevel, int level) {
+    if (!(rawMinLevel instanceof Integer || rawMinLevel instanceof Long)) {
+      return false;
+    }
+    long minLevel = ((Number) rawMinLevel).longValue();
+    return minLevel >= 0 && level >= minLevel;
   }
 
   public Optional<String> resolveEquipSlotForClass(String role, String itemId, int level)
@@ -192,16 +217,30 @@ public final class StockBuildCatalog implements AutoCloseable {
     return accepted.isEmpty() ? Set.of() : Collections.unmodifiableSet(accepted);
   }
 
+  /** 仅校验技能是否存在且属于该职业；流派权威判定应使用带 {@code level} 参数的重载。 */
   public Set<String> filterAuthoritativeSkillsForClass(String role, Set<String> skillIds)
       throws SQLException {
     requireValidRole(role);
+    return filterSkillsVerified(role, null, skillIds);
+  }
+
+  /** 按职业与角色等级过滤权威技能白名单，剔除未达原表 {@code skill.min_level} 或非法条目。 */
+  public Set<String> filterAuthoritativeSkillsForClass(
+      String role, int level, Set<String> skillIds) throws SQLException {
+    requireValidRole(role);
+    GuideDocument.require(level >= 1 && level <= 150, "invalid character level");
+    return filterSkillsVerified(role, level, skillIds);
+  }
+
+  private Set<String> filterSkillsVerified(String role, Integer level, Set<String> skillIds)
+      throws SQLException {
     List<String> candidates = normalizedSortedIds(skillIds);
     if (candidates.isEmpty()) {
       return Set.of();
     }
     Set<String> accepted = new LinkedHashSet<>();
     for (String id : candidates) {
-      if (isSkillUsableVerified(role, id)) {
+      if (isSkillUsableVerified(role, id, level)) {
         accepted.add(id);
       }
     }

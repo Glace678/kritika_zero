@@ -74,7 +74,8 @@ public final class BuildCoachService {
     GuideDocument.require(characterLevel >= 1 && characterLevel <= 150, "invalid character level");
     Set<String> authItems =
         catalog.filterAuthoritativeItemsForClass(role, characterLevel, equippedItems);
-    Set<String> authSkills = catalog.filterAuthoritativeSkillsForClass(role, equippedSkills);
+    Set<String> authSkills =
+        catalog.filterAuthoritativeSkillsForClass(role, characterLevel, equippedSkills);
     boolean classMatched =
         rule.requiredClassId() == null || rule.requiredClassId().equals(role);
     return buildDiagnosis(rule, authItems, authSkills, classMatched);
