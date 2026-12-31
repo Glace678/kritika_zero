@@ -1,0 +1,466 @@
+{
+  "schema_version": "l106-scene-policy-drift-v1",
+  "readonly_audit_only": true,
+  "scene_ownership_firewall_wired": false,
+  "dispatcher_alive_hp_guard_present": false,
+  "drift_route_count": 5,
+  "drift_opcode_count": 12,
+  "drifts_by_route": {
+    "character.mail": 5,
+    "endgame.Petition": 4,
+    "inventory.pickup": 1,
+    "quest.place": 1,
+    "stage.warp": 1
+  },
+  "dispatcher_probe": {
+    "present": true,
+    "source_file": "server-source/src/main/java/org/jfzr/handler/GameHandler.java",
+    "dispatch_target_start_line": 900,
+    "dispatch_target_end_line": 965,
+    "scene_ownership_firewall_wired": false,
+    "dispatcher_alive_hp_guard_present": false,
+    "uses_opcode_catalog_scene_policy": true,
+    "uses_target_scene_policy": false,
+    "scene_ownership_calls": [],
+    "alive_hp_guard_lines": []
+  },
+  "drifted_routes": [
+    {
+      "route_name": "character.mail",
+      "declared_policy": "TOWN_ONLY",
+      "runtime_policy": "ANY",
+      "scene_ownership_source": "server-source/src/main/java/org/jfzr/gateway/SceneOwnership.java:206",
+      "opcode_catalog_fallback_line": 277,
+      "illegal_fsm_edge": "IN_STAGE -> TOWN_ASSET_MUTATION",
+      "shortest_attack_path": [
+        "CONNECTED",
+        "AUTHED",
+        "LOBBY",
+        "STAGE_LOADING",
+        "IN_STAGE",
+        "TOWN_ASSET_MUTATION"
+      ],
+      "opcode_count": 5,
+      "opcodes": [
+        {
+          "opcode": 10486,
+          "opcode_hex": "0x28F6",
+          "symbol": "DELETE",
+          "binding_source": "server-source/src/main/java/org/jfzr/economy/EconomyPacketRouter.java:66"
+        },
+        {
+          "opcode": 12438,
+          "opcode_hex": "0x3096",
+          "symbol": "CLAIM",
+          "binding_source": "server-source/src/main/java/org/jfzr/economy/EconomyPacketRouter.java:66"
+        },
+        {
+          "opcode": 22996,
+          "opcode_hex": "0x59D4",
+          "symbol": "0x59d4",
+          "binding_source": "server-source/src/main/java/org/jfzr/economy/EconomyPacketRouter.java:65"
+        },
+        {
+          "opcode": 40140,
+          "opcode_hex": "0x9CCC",
+          "symbol": "0x9ccc",
+          "binding_source": "server-source/src/main/java/org/jfzr/economy/EconomyPacketRouter.java:65"
+        },
+        {
+          "opcode": 61776,
+          "opcode_hex": "0xF150",
+          "symbol": "0xf150",
+          "binding_source": "server-source/src/main/java/org/jfzr/economy/EconomyPacketRouter.java:65"
+        }
+      ]
+    },
+    {
+      "route_name": "endgame.Petition",
+      "declared_policy": "TOWN_ONLY",
+      "runtime_policy": "ANY",
+      "scene_ownership_source": "server-source/src/main/java/org/jfzr/gateway/SceneOwnership.java:215",
+      "opcode_catalog_fallback_line": 277,
+      "illegal_fsm_edge": "IN_STAGE -> TOWN_ASSET_MUTATION",
+      "shortest_attack_path": [
+        "CONNECTED",
+        "AUTHED",
+        "LOBBY",
+        "STAGE_LOADING",
+        "IN_STAGE",
+        "TOWN_ASSET_MUTATION"
+      ],
+      "opcode_count": 4,
+      "opcodes": [
+        {
+          "opcode": 21697,
+          "opcode_hex": "0x54C1",
+          "symbol": "CompletePetExplore",
+          "binding_source": "server-source/src/main/java/org/jfzr/protocol/Phase9Wire.java:79"
+        },
+        {
+          "opcode": 50447,
+          "opcode_hex": "0xC50F",
+          "symbol": "RequestSendPetition",
+          "binding_source": "server-source/src/main/java/org/jfzr/protocol/Phase9Wire.java:82"
+        },
+        {
+          "opcode": 52463,
+          "opcode_hex": "0xCCEF",
+          "symbol": "ExplorePet",
+          "binding_source": "server-source/src/main/java/org/jfzr/protocol/Phase9Wire.java:81"
+        },
+        {
+          "opcode": 57226,
+          "opcode_hex": "0xDF8A",
+          "symbol": "DeletePetStorage",
+          "binding_source": "server-source/src/main/java/org/jfzr/protocol/Phase9Wire.java:80"
+        }
+      ]
+    },
+    {
+      "route_name": "inventory.pickup",
+      "declared_policy": "DUNGEON_ONLY",
+      "runtime_policy": "ANY",
+      "scene_ownership_source": "server-source/src/main/java/org/jfzr/gateway/SceneOwnership.java:218",
+      "opcode_catalog_fallback_line": 277,
+      "illegal_fsm_edge": "IN_TOWN -> IN_STAGE",
+      "shortest_attack_path": [
+        "CONNECTED",
+        "AUTHED",
+        "LOBBY",
+        "IN_TOWN",
+        "IN_STAGE"
+      ],
+      "opcode_count": 1,
+      "opcodes": [
+        {
+          "opcode": 33371,
+          "opcode_hex": "0x825B",
+          "symbol": "OP_INVENTORY_PICKUP",
+          "binding_source": "server-source/src/main/java/org/jfzr/handler/TownServiceRouter.java:56"
+        }
+      ]
+    },
+    {
+      "route_name": "quest.place",
+      "declared_policy": "DUNGEON_ONLY",
+      "runtime_policy": "ANY",
+      "scene_ownership_source": "server-source/src/main/java/org/jfzr/gateway/SceneOwnership.java:218",
+      "opcode_catalog_fallback_line": 277,
+      "illegal_fsm_edge": "IN_TOWN -> IN_STAGE",
+      "shortest_attack_path": [
+        "CONNECTED",
+        "AUTHED",
+        "LOBBY",
+        "IN_TOWN",
+        "IN_STAGE"
+      ],
+      "opcode_count": 1,
+      "opcodes": [
+        {
+          "opcode": 54906,
+          "opcode_hex": "0xD67A",
+          "symbol": "OP_LOCATION_CONDITION",
+          "binding_source": "server-source/src/main/java/org/jfzr/handler/FeatureCommandRouter.java:67"
+        }
+      ]
+    },
+    {
+      "route_name": "stage.warp",
+      "declared_policy": "DUNGEON_ONLY",
+      "runtime_policy": "ANY",
+      "scene_ownership_source": "server-source/src/main/java/org/jfzr/gateway/SceneOwnership.java:190",
+      "opcode_catalog_fallback_line": 277,
+      "illegal_fsm_edge": "IN_TOWN -> IN_STAGE",
+      "shortest_attack_path": [
+        "CONNECTED",
+        "AUTHED",
+        "LOBBY",
+        "IN_TOWN",
+        "IN_STAGE"
+      ],
+      "opcode_count": 1,
+      "opcodes": [
+        {
+          "opcode": 26069,
+          "opcode_hex": "0x65D5",
+          "symbol": "OP_STAGE_WARP",
+          "binding_source": "server-source/src/main/java/org/jfzr/handler/StageLifecycleRouter.java:159"
+        }
+      ]
+    }
+  ],
+  "scene_policy_drifts": [
+    {
+      "route_name": "character.mail",
+      "opcode": 10486,
+      "opcode_hex": "0x28F6",
+      "declared_policy": "TOWN_ONLY",
+      "runtime_policy": "ANY",
+      "scene_ownership_source": "server-source/src/main/java/org/jfzr/gateway/SceneOwnership.java:206",
+      "scene_ownership_line": 206,
+      "opcode_catalog_line": 277,
+      "route_binding_source": "server-source/src/main/java/org/jfzr/economy/EconomyPacketRouter.java:66",
+      "route_binding_line": 66,
+      "illegal_fsm_edge": "IN_STAGE -> TOWN_ASSET_MUTATION",
+      "shortest_attack_path": [
+        "CONNECTED",
+        "AUTHED",
+        "LOBBY",
+        "STAGE_LOADING",
+        "IN_STAGE",
+        "TOWN_ASSET_MUTATION"
+      ],
+      "symbol": "DELETE"
+    },
+    {
+      "route_name": "character.mail",
+      "opcode": 12438,
+      "opcode_hex": "0x3096",
+      "declared_policy": "TOWN_ONLY",
+      "runtime_policy": "ANY",
+      "scene_ownership_source": "server-source/src/main/java/org/jfzr/gateway/SceneOwnership.java:206",
+      "scene_ownership_line": 206,
+      "opcode_catalog_line": 277,
+      "route_binding_source": "server-source/src/main/java/org/jfzr/economy/EconomyPacketRouter.java:66",
+      "route_binding_line": 66,
+      "illegal_fsm_edge": "IN_STAGE -> TOWN_ASSET_MUTATION",
+      "shortest_attack_path": [
+        "CONNECTED",
+        "AUTHED",
+        "LOBBY",
+        "STAGE_LOADING",
+        "IN_STAGE",
+        "TOWN_ASSET_MUTATION"
+      ],
+      "symbol": "CLAIM"
+    },
+    {
+      "route_name": "character.mail",
+      "opcode": 22996,
+      "opcode_hex": "0x59D4",
+      "declared_policy": "TOWN_ONLY",
+      "runtime_policy": "ANY",
+      "scene_ownership_source": "server-source/src/main/java/org/jfzr/gateway/SceneOwnership.java:206",
+      "scene_ownership_line": 206,
+      "opcode_catalog_line": 277,
+      "route_binding_source": "server-source/src/main/java/org/jfzr/economy/EconomyPacketRouter.java:65",
+      "route_binding_line": 65,
+      "illegal_fsm_edge": "IN_STAGE -> TOWN_ASSET_MUTATION",
+      "shortest_attack_path": [
+        "CONNECTED",
+        "AUTHED",
+        "LOBBY",
+        "STAGE_LOADING",
+        "IN_STAGE",
+        "TOWN_ASSET_MUTATION"
+      ],
+      "symbol": "0x59d4"
+    },
+    {
+      "route_name": "character.mail",
+      "opcode": 40140,
+      "opcode_hex": "0x9CCC",
+      "declared_policy": "TOWN_ONLY",
+      "runtime_policy": "ANY",
+      "scene_ownership_source": "server-source/src/main/java/org/jfzr/gateway/SceneOwnership.java:206",
+      "scene_ownership_line": 206,
+      "opcode_catalog_line": 277,
+      "route_binding_source": "server-source/src/main/java/org/jfzr/economy/EconomyPacketRouter.java:65",
+      "route_binding_line": 65,
+      "illegal_fsm_edge": "IN_STAGE -> TOWN_ASSET_MUTATION",
+      "shortest_attack_path": [
+        "CONNECTED",
+        "AUTHED",
+        "LOBBY",
+        "STAGE_LOADING",
+        "IN_STAGE",
+        "TOWN_ASSET_MUTATION"
+      ],
+      "symbol": "0x9ccc"
+    },
+    {
+      "route_name": "character.mail",
+      "opcode": 61776,
+      "opcode_hex": "0xF150",
+      "declared_policy": "TOWN_ONLY",
+      "runtime_policy": "ANY",
+      "scene_ownership_source": "server-source/src/main/java/org/jfzr/gateway/SceneOwnership.java:206",
+      "scene_ownership_line": 206,
+      "opcode_catalog_line": 277,
+      "route_binding_source": "server-source/src/main/java/org/jfzr/economy/EconomyPacketRouter.java:65",
+      "route_binding_line": 65,
+      "illegal_fsm_edge": "IN_STAGE -> TOWN_ASSET_MUTATION",
+      "shortest_attack_path": [
+        "CONNECTED",
+        "AUTHED",
+        "LOBBY",
+        "STAGE_LOADING",
+        "IN_STAGE",
+        "TOWN_ASSET_MUTATION"
+      ],
+      "symbol": "0xf150"
+    },
+    {
+      "route_name": "endgame.Petition",
+      "opcode": 21697,
+      "opcode_hex": "0x54C1",
+      "declared_policy": "TOWN_ONLY",
+      "runtime_policy": "ANY",
+      "scene_ownership_source": "server-source/src/main/java/org/jfzr/gateway/SceneOwnership.java:215",
+      "scene_ownership_line": 215,
+      "opcode_catalog_line": 277,
+      "route_binding_source": "server-source/src/main/java/org/jfzr/protocol/Phase9Wire.java:79",
+      "route_binding_line": 79,
+      "illegal_fsm_edge": "IN_STAGE -> TOWN_ASSET_MUTATION",
+      "shortest_attack_path": [
+        "CONNECTED",
+        "AUTHED",
+        "LOBBY",
+        "STAGE_LOADING",
+        "IN_STAGE",
+        "TOWN_ASSET_MUTATION"
+      ],
+      "symbol": "CompletePetExplore"
+    },
+    {
+      "route_name": "endgame.Petition",
+      "opcode": 50447,
+      "opcode_hex": "0xC50F",
+      "declared_policy": "TOWN_ONLY",
+      "runtime_policy": "ANY",
+      "scene_ownership_source": "server-source/src/main/java/org/jfzr/gateway/SceneOwnership.java:215",
+      "scene_ownership_line": 215,
+      "opcode_catalog_line": 277,
+      "route_binding_source": "server-source/src/main/java/org/jfzr/protocol/Phase9Wire.java:82",
+      "route_binding_line": 82,
+      "illegal_fsm_edge": "IN_STAGE -> TOWN_ASSET_MUTATION",
+      "shortest_attack_path": [
+        "CONNECTED",
+        "AUTHED",
+        "LOBBY",
+        "STAGE_LOADING",
+        "IN_STAGE",
+        "TOWN_ASSET_MUTATION"
+      ],
+      "symbol": "RequestSendPetition"
+    },
+    {
+      "route_name": "endgame.Petition",
+      "opcode": 52463,
+      "opcode_hex": "0xCCEF",
+      "declared_policy": "TOWN_ONLY",
+      "runtime_policy": "ANY",
+      "scene_ownership_source": "server-source/src/main/java/org/jfzr/gateway/SceneOwnership.java:215",
+      "scene_ownership_line": 215,
+      "opcode_catalog_line": 277,
+      "route_binding_source": "server-source/src/main/java/org/jfzr/protocol/Phase9Wire.java:81",
+      "route_binding_line": 81,
+      "illegal_fsm_edge": "IN_STAGE -> TOWN_ASSET_MUTATION",
+      "shortest_attack_path": [
+        "CONNECTED",
+        "AUTHED",
+        "LOBBY",
+        "STAGE_LOADING",
+        "IN_STAGE",
+        "TOWN_ASSET_MUTATION"
+      ],
+      "symbol": "ExplorePet"
+    },
+    {
+      "route_name": "endgame.Petition",
+      "opcode": 57226,
+      "opcode_hex": "0xDF8A",
+      "declared_policy": "TOWN_ONLY",
+      "runtime_policy": "ANY",
+      "scene_ownership_source": "server-source/src/main/java/org/jfzr/gateway/SceneOwnership.java:215",
+      "scene_ownership_line": 215,
+      "opcode_catalog_line": 277,
+      "route_binding_source": "server-source/src/main/java/org/jfzr/protocol/Phase9Wire.java:80",
+      "route_binding_line": 80,
+      "illegal_fsm_edge": "IN_STAGE -> TOWN_ASSET_MUTATION",
+      "shortest_attack_path": [
+        "CONNECTED",
+        "AUTHED",
+        "LOBBY",
+        "STAGE_LOADING",
+        "IN_STAGE",
+        "TOWN_ASSET_MUTATION"
+      ],
+      "symbol": "DeletePetStorage"
+    },
+    {
+      "route_name": "inventory.pickup",
+      "opcode": 33371,
+      "opcode_hex": "0x825B",
+      "declared_policy": "DUNGEON_ONLY",
+      "runtime_policy": "ANY",
+      "scene_ownership_source": "server-source/src/main/java/org/jfzr/gateway/SceneOwnership.java:218",
+      "scene_ownership_line": 218,
+      "opcode_catalog_line": 277,
+      "route_binding_source": "server-source/src/main/java/org/jfzr/handler/TownServiceRouter.java:56",
+      "route_binding_line": 56,
+      "illegal_fsm_edge": "IN_TOWN -> IN_STAGE",
+      "shortest_attack_path": [
+        "CONNECTED",
+        "AUTHED",
+        "LOBBY",
+        "IN_TOWN",
+        "IN_STAGE"
+      ],
+      "symbol": "OP_INVENTORY_PICKUP"
+    },
+    {
+      "route_name": "quest.place",
+      "opcode": 54906,
+      "opcode_hex": "0xD67A",
+      "declared_policy": "DUNGEON_ONLY",
+      "runtime_policy": "ANY",
+      "scene_ownership_source": "server-source/src/main/java/org/jfzr/gateway/SceneOwnership.java:218",
+      "scene_ownership_line": 218,
+      "opcode_catalog_line": 277,
+      "route_binding_source": "server-source/src/main/java/org/jfzr/handler/FeatureCommandRouter.java:67",
+      "route_binding_line": 67,
+      "illegal_fsm_edge": "IN_TOWN -> IN_STAGE",
+      "shortest_attack_path": [
+        "CONNECTED",
+        "AUTHED",
+        "LOBBY",
+        "IN_TOWN",
+        "IN_STAGE"
+      ],
+      "symbol": "OP_LOCATION_CONDITION"
+    },
+    {
+      "route_name": "stage.warp",
+      "opcode": 26069,
+      "opcode_hex": "0x65D5",
+      "declared_policy": "DUNGEON_ONLY",
+      "runtime_policy": "ANY",
+      "scene_ownership_source": "server-source/src/main/java/org/jfzr/gateway/SceneOwnership.java:190",
+      "scene_ownership_line": 190,
+      "opcode_catalog_line": 277,
+      "route_binding_source": "server-source/src/main/java/org/jfzr/handler/StageLifecycleRouter.java:159",
+      "route_binding_line": 159,
+      "illegal_fsm_edge": "IN_TOWN -> IN_STAGE",
+      "shortest_attack_path": [
+        "CONNECTED",
+        "AUTHED",
+        "LOBBY",
+        "IN_TOWN",
+        "IN_STAGE"
+      ],
+      "symbol": "OP_STAGE_WARP"
+    }
+  ],
+  "explicit_any_exemptions": [
+    {
+      "route_name": "town.service",
+      "opcode": 50784,
+      "opcode_hex": "0xC660",
+      "declared_policy": "TOWN_ONLY",
+      "runtime_policy": "ANY",
+      "reason": "explicit_any_exemption_in_OpcodeCatalog.scenePolicyFor"
+    }
+  ]
+}

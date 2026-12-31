@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import sys
 import tempfile
 import unittest
@@ -129,9 +130,9 @@ class TestL106FsmGraphAudit(unittest.TestCase):
         report = audit.run_audit(REPO_ROOT)
         summary = report["summary"]
 
-        self.assertEqual(summary["p12_route_count"], 482)
-        self.assertEqual(summary["p12_service_file_count"], 47)
-        self.assertEqual(summary["high_risk_shortcut_count"], 255)
+        self.assertEqual(summary["p12_route_count"], 489)
+        self.assertEqual(summary["p12_service_file_count"], 49)
+        self.assertEqual(summary["high_risk_shortcut_count"], 258)
         self.assertGreater(summary["core_overlap_count"], 0)
         self.assertEqual(
             summary["unified_route_count"],
@@ -158,7 +159,7 @@ class TestL106FsmGraphAudit(unittest.TestCase):
         self.assertFalse(event_entry["has_alive_hp_guard"])
         self.assertFalse(event_entry["has_second_password_guard"])
         self.assertTrue(event_entry["second_password_setter_only"])
-        self.assertEqual(event_entry["second_password_setter_calls"], 4)
+        self.assertEqual(event_entry["second_password_setter_calls"], 6)
 
         self.assertEqual(
             report["shortest_attack_paths"]["in_stage_shortcut"],
@@ -174,6 +175,268 @@ class TestL106FsmGraphAudit(unittest.TestCase):
         self.assertIn('color="red", style="dashed"', dot_text)
         self.assertIn('"IN_STAGE" -> "TOWN_ASSET_MUTATION"', dot_text)
         self.assertIn('"DEAD" -> "TOWN_ASSET_MUTATION"', dot_text)
+        self.assertIn('"IN_TOWN" -> "IN_STAGE"', dot_text)
+
+        mermaid_text = audit.render_mermaid(dot_edges)
+        self.assertTrue(mermaid_text.startswith("flowchart LR\n"))
+        for route_name in (
+            "character.mail",
+            "endgame.Petition",
+            "inventory.pickup",
+            "quest.place",
+            "stage.warp",
+        ):
+            self.assertIn(f"POLICY_DRIFT {route_name}", dot_text)
+            self.assertIn(f"POLICY_DRIFT {route_name}", mermaid_text)
+
+    def test_real_repo_scene_policy_drift_and_dispatcher_gates(self) -> None:
+        report = audit.run_audit(REPO_ROOT)
+        policy_drift = report["policy_drift"]
+
+        self.assertFalse(report["scene_ownership_firewall_wired"])
+        self.assertFalse(report["dispatcher_alive_hp_guard_present"])
+        self.assertFalse(policy_drift["scene_ownership_firewall_wired"])
+        self.assertFalse(policy_drift["dispatcher_alive_hp_guard_present"])
+
+        self.assertEqual(policy_drift["drift_route_count"], 5)
+        self.assertEqual(policy_drift["drift_opcode_count"], 12)
+        self.assertEqual(
+            policy_drift["drifts_by_route"],
+            {
+                "character.mail": 5,
+                "endgame.Petition": 4,
+                "inventory.pickup": 1,
+                "quest.place": 1,
+                "stage.warp": 1,
+            },
+        )
+
+        drifted_hex = {item["opcode_hex"] for item in report["scene_policy_drifts"]}
+        self.assertEqual(
+            drifted_hex,
+            {
+                "0x28F6",
+                "0x3096",
+                "0x59D4",
+                "0x9CCC",
+                "0xF150",
+                "0x54C1",
+                "0xC50F",
+                "0xCCEF",
+                "0xDF8A",
+                "0x825B",
+                "0xD67A",
+                "0x65D5",
+            },
+        )
+
+        manifest_path = AUDITOR_DIR / "l106_scene_policy_drift_manifest.json"
+        self.assertTrue(manifest_path.is_file())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["drift_route_count"], 5)
+        self.assertEqual(manifest["drift_opcode_count"], 12)
+        self.assertEqual(manifest["drifts_by_route"], policy_drift["drifts_by_route"])
+        self.assertFalse(manifest["scene_ownership_firewall_wired"])
+        self.assertFalse(manifest["dispatcher_alive_hp_guard_present"])
+
+    def test_synthetic_policy_drift_positive_aligned_and_wired_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_synthetic_policy_drift_repo(
+                root,
+                aligned=False,
+                wire_firewall=None,
+                add_alive_guard=False,
+            )
+            drifted = audit.run_audit(root)
+            self.assertEqual(drifted["policy_drift"]["drift_route_count"], 2)
+            self.assertEqual(drifted["policy_drift"]["drift_opcode_count"], 3)
+            self.assertEqual(
+                drifted["policy_drift"]["drifts_by_route"],
+                {"character.mail": 2, "stage.warp": 1},
+            )
+            self.assertFalse(drifted["scene_ownership_firewall_wired"])
+            self.assertFalse(drifted["dispatcher_alive_hp_guard_present"])
+
+            # Align OpcodeCatalog with SceneOwnership -> drift count must drop to zero
+            _write_synthetic_policy_drift_repo(
+                root,
+                aligned=True,
+                wire_firewall="evaluate",
+                add_alive_guard=True,
+            )
+            aligned = audit.run_audit(root)
+            self.assertEqual(aligned["policy_drift"]["drift_route_count"], 0)
+            self.assertEqual(aligned["policy_drift"]["drift_opcode_count"], 0)
+            self.assertEqual(aligned["scene_policy_drifts"], [])
+            self.assertTrue(aligned["scene_ownership_firewall_wired"])
+            self.assertTrue(aligned["dispatcher_alive_hp_guard_present"])
+
+            # SceneOwnership.allows should also mark firewall wired
+            _write_synthetic_policy_drift_repo(
+                root,
+                aligned=True,
+                wire_firewall="allows",
+                add_alive_guard=False,
+            )
+            allows_report = audit.run_audit(root)
+            self.assertTrue(allows_report["scene_ownership_firewall_wired"])
+            self.assertFalse(allows_report["dispatcher_alive_hp_guard_present"])
+
+            # Commented-out firewall & HP checks must NOT trigger false positives
+            _write_synthetic_policy_drift_repo(
+                root,
+                aligned=True,
+                wire_firewall="commented",
+                add_alive_guard="commented",
+            )
+            commented_report = audit.run_audit(root)
+            self.assertFalse(commented_report["scene_ownership_firewall_wired"])
+            self.assertFalse(commented_report["dispatcher_alive_hp_guard_present"])
+
+    def test_cli_outputs_dot_mermaid_and_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            out_dir = Path(tmp) / "out"
+            _write_synthetic_policy_drift_repo(
+                root,
+                aligned=False,
+                wire_firewall=None,
+                add_alive_guard=False,
+            )
+            rc = audit.main(
+                [
+                    "--repo-root",
+                    str(root),
+                    "--output",
+                    str(out_dir / "report.json"),
+                    "--dot-output",
+                    str(out_dir / "graph.dot"),
+                    "--mermaid-output",
+                    str(out_dir / "graph.mmd"),
+                    "--manifest-output",
+                    str(out_dir / "l106_scene_policy_drift_manifest.json"),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            manifest = json.loads(
+                (out_dir / "l106_scene_policy_drift_manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["drift_route_count"], 2)
+            self.assertEqual(manifest["drift_opcode_count"], 3)
+            self.assertIn("POLICY_DRIFT character.mail", (out_dir / "graph.dot").read_text(encoding="utf-8"))
+            self.assertIn("POLICY_DRIFT stage.warp", (out_dir / "graph.mmd").read_text(encoding="utf-8"))
+
+
+def _write_synthetic_policy_drift_repo(
+    root: Path,
+    *,
+    aligned: bool,
+    wire_firewall: object,
+    add_alive_guard: object,
+) -> None:
+    _write_synthetic_repo(root)
+    gateway_dir = root / "server-source/src/main/java/org/jfzr/gateway"
+    handler_dir = root / "server-source/src/main/java/org/jfzr/handler"
+    economy_dir = root / "server-source/src/main/java/org/jfzr/economy"
+    gateway_dir.mkdir(parents=True, exist_ok=True)
+    economy_dir.mkdir(parents=True, exist_ok=True)
+
+    (gateway_dir / "SceneOwnership.java").write_text(
+        "package org.jfzr.gateway;\n"
+        "public final class SceneOwnership {\n"
+        "  public static ScenePolicy defaultPolicyForDomain(String routeName, boolean r, boolean l) {\n"
+        '    if (routeName.startsWith("town.")) { return ScenePolicy.TOWN_ONLY; }\n'
+        '    if (routeName.startsWith("combat.")) { return ScenePolicy.DUNGEON_ONLY; }\n'
+        "    return domainPolicy(routeName, r, l);\n"
+        "  }\n"
+        "  private static ScenePolicy stagePolicy(String routeName, boolean l) {\n"
+        "    return switch (routeName) {\n"
+        '      case "stage.warp" -> ScenePolicy.DUNGEON_ONLY;\n'
+        "      default -> ScenePolicy.DENY_ALL;\n"
+        "    };\n"
+        "  }\n"
+        "  private static ScenePolicy domainPolicy(String routeName, boolean r, boolean l) {\n"
+        "    return switch (routeName) {\n"
+        '      case "character.mail" -> ScenePolicy.TOWN_ONLY;\n'
+        "      default -> ScenePolicy.DENY_ALL;\n"
+        "    };\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    extra_dungeon = ', "stage.warp"' if aligned else ""
+    extra_town = ', "character.mail"' if aligned else ""
+    (handler_dir / "OpcodeCatalog.java").write_text(
+        "package org.jfzr.handler;\n"
+        "final class OpcodeCatalog {\n"
+        "  static final int OP_AUTH_SECOND_PWD = 0x9E2C;\n"
+        "  static final int OP_SWITCH_CHANNEL = 0x0019;\n"
+        "  static final int OP_STAGE_WARP = 0x65D5;\n"
+        "  static ScenePolicy scenePolicyFor(int opcode, String routeName) {\n"
+        "    return scenePolicyByRoute(routeName);\n"
+        "  }\n"
+        "  private static ScenePolicy scenePolicyByRoute(String routeName) {\n"
+        "    return switch (routeName) {\n"
+        f'      case "stage.clear"{extra_dungeon} -> ScenePolicy.DUNGEON_ONLY;\n'
+        f'      case "character.bank"{extra_town} -> ScenePolicy.TOWN_ONLY;\n'
+        "      default -> ScenePolicy.ANY;\n"
+        "    };\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    (economy_dir / "EconomyPacketRouter.java").write_text(
+        "package org.jfzr.economy;\n"
+        "public final class EconomyPacketRouter {\n"
+        "  private static final int CLAIM = 0x3096, DELETE = 0x28F6;\n"
+        "  public static void register(RequestGroup.Registrar target) {\n"
+        '    target.bind("character.mail", Scope.ALL, EconomyPacketRouter::tx, CLAIM, DELETE);\n'
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    (handler_dir / "StageLifecycleRouter.java").write_text(
+        "package org.jfzr.handler;\n"
+        "final class StageLifecycleRouter {\n"
+        "  static void register(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {\n"
+        '    index.game("stage.warp", StageSectorRouter::onWarp, OP_STAGE_WARP);\n'
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    if wire_firewall == "evaluate":
+        fw_line = "    if (!SceneOwnership.evaluate(session, target).allowed()) { return true; }\n"
+    elif wire_firewall == "allows":
+        fw_line = "    if (!SceneOwnership.allows(session, target)) { return true; }\n"
+    elif wire_firewall == "commented":
+        fw_line = "    // SceneOwnership.evaluate(session, target);\n"
+    else:
+        fw_line = "    ScenePolicy scenePolicy = OpcodeCatalog.scenePolicyFor(op, target.name());\n"
+
+    if add_alive_guard is True:
+        hp_line = "    if (session.combatPlayerHp() <= 0) { return true; }\n"
+    elif add_alive_guard == "commented":
+        hp_line = "    /* if (session.combatPlayerHp() > 0) {} */\n"
+    else:
+        hp_line = ""
+
+    (handler_dir / "GameHandler.java").write_text(
+        "package org.jfzr.handler;\n"
+        "public final class GameHandler {\n"
+        "  boolean dispatchTarget(Session session, Packet packet, Target<GameHandler> target, boolean solo) {\n"
+        "    int op = packet.opcode();\n"
+        f"{fw_line}"
+        f"{hp_line}"
+        "    return true;\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
 
 
 if __name__ == "__main__":
