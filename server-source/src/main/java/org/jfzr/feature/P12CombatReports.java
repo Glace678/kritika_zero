@@ -88,6 +88,7 @@ public final class P12CombatReports {
   private static final double MAX_REBIRTH_HORIZONTAL_RADIUS = 500.0;
   private static final double MAX_REBIRTH_VERTICAL_DELTA = 300.0;
   private static final float MAX_FLOOR_DURATION_SEC = 600.0F;
+  public static final int MAX_ACTIVE_FLOORS_PER_PLAYER = 8;
   private static final int ADD_FLOOR_TAIL_BYTES_EMPTY_POINTS = 77;
   private static final ConcurrentHashMap<String, ActorReportState> STATES = new ConcurrentHashMap<>();
   private static volatile BuffTickScheduler defaultBuffScheduler = new BuffTickScheduler(null, null);
@@ -173,6 +174,12 @@ public final class P12CombatReports {
   public static void clearState(Session session) {
     STATES.remove(sessionKey(session));
     FairPlayReportBridge.clear(session);
+    BuffTickScheduler buffs = defaultBuffScheduler;
+    if (session != null && session.playerSerial() > 0 && buffs != null) {
+      long nowMs = System.currentTimeMillis();
+      clearOwnerFloors(session, buffs, nowMs);
+      buffs.detachAll(session.playerSerial(), false, nowMs);
+    }
   }
 
   public static boolean supports(int opcode) {
@@ -422,6 +429,8 @@ public final class P12CombatReports {
       }
       case OP_STAGE_FAIL -> {
         state.stageFailed = true;
+        state.activeProjectiles.clear();
+        clearOwnerFloors(session, buffs, nowMs);
         if (db != null) {
           StageG12LifecycleBridge.onStageEnded(db, session);
         }
@@ -625,6 +634,14 @@ public final class P12CombatReports {
         || dur <= 0.0F) {
       return;
     }
+    if (countOtherActiveFloors(buffs, creator, serial, nowMs) >= MAX_ACTIVE_FLOORS_PER_PLAYER) {
+      log.warn(
+          "[combat] Rejected OP_ADD_FLOOR for creator={} serial={}: active floor limit {} reached",
+          creator,
+          serial,
+          MAX_ACTIVE_FLOORS_PER_PLAYER);
+      return;
+    }
     float clampedDur = Math.min(dur, MAX_FLOOR_DURATION_SEC);
     long durMs = Math.max(1L, Math.round(clampedDur * 1000.0D));
     long endMs = nowMs > Long.MAX_VALUE - durMs ? Long.MAX_VALUE - 1L : nowMs + durMs;
@@ -632,6 +649,17 @@ public final class P12CombatReports {
         new BuffTickScheduler.FloorEffect(
             creator, serial, infoId, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2], endMs, true));
     state.floorOpCount++;
+  }
+
+  private static int countOtherActiveFloors(
+      BuffTickScheduler buffs, int creator, int serial, long nowMs) {
+    int count = 0;
+    for (BuffTickScheduler.FloorEffect floor : buffs.activeFloors(nowMs)) {
+      if (floor.ownerSerial() == creator && floor.floorSerial() != serial) {
+        count++;
+      }
+    }
+    return count;
   }
 
   private static float[] readVec3(PacketReader reader) {
@@ -721,26 +749,23 @@ public final class P12CombatReports {
     if (report == null) {
       return;
     }
-    if (report.deltaHp() > 0L && state.dead) {
-      FairPlayReportBridge.checkHeal(db, session, report.serial(), report.deltaHp(), true);
+    long deltaHp = report.deltaHp();
+    if (deltaHp == 0L) {
       return;
     }
-    if (report.deltaHp() <= 0L) {
+    if (deltaHp < 0L) {
+      FairPlayReportBridge.checkHeal(db, session, report.serial(), Long.MAX_VALUE, state.dead);
+      return;
+    }
+    if (state.dead) {
+      FairPlayReportBridge.checkHeal(db, session, report.serial(), deltaHp, true);
       return;
     }
     state.healReportCount++;
     if (session == null || report.serial() != (session.playerSerial() & 0xFFFFFFFFL)) {
       return;
     }
-    Signal signal = FairPlayReportBridge.checkHeal(db, session, report.serial(), report.deltaHp(), false);
-    if (!signal.allowedEvent() && FairPlayReportBridge.enforceReportsEnabled()) {
-      return;
-    }
-    double maxHp = session.actorStatusValues().getOrDefault("MaxHp", 0.0);
-    double curHp = session.combatPlayerHp();
-    if (maxHp > 0.0 && curHp > 0.0) {
-      session.combatPlayerHp(Math.min(maxHp, curHp + report.deltaHp()));
-    }
+    FairPlayReportBridge.checkHeal(db, session, report.serial(), deltaHp, false);
   }
 
   private static void applyRebirthPose(
@@ -856,7 +881,6 @@ public final class P12CombatReports {
       return;
     }
     int count = (int) rawCount;
-    state.mpBatchCount += count;
     if (session == null) {
       return;
     }
@@ -865,6 +889,8 @@ public final class P12CombatReports {
     long totalPlayerPositiveDelta = 0L;
     boolean hasPlayerEntry = false;
     int playerSerial = session.playerSerial();
+    long totalPositivePlayerDelta = 0L;
+    int maxPositivePlayerDelta = 0;
     for (int i = 0; i < count; i++) {
       int serial = (int) r.u32();
       int deltaMp = (int) r.u32();
@@ -882,12 +908,29 @@ public final class P12CombatReports {
       if (!signal.allowedEvent() && enforce) {
         return;
       }
+      if (serial == session.playerSerial() && deltaMp > 0) {
+        totalPositivePlayerDelta = saturatingAddPositive(totalPositivePlayerDelta, deltaMp);
+        if (deltaMp > maxPositivePlayerDelta) {
+          maxPositivePlayerDelta = deltaMp;
+        }
+      }
     }
-    double maxMp = session.actorStatusValues().getOrDefault("MaxMp", 0.0);
-    double curMp = session.combatPlayerMp();
-    if (hasPlayerEntry && maxMp > 0.0 && curMp >= 0.0) {
-      session.combatPlayerMp(Math.clamp(curMp + totalPlayerDelta, 0.0, maxMp));
+    if (totalPositivePlayerDelta > maxPositivePlayerDelta) {
+      int clampedTotal =
+          totalPositivePlayerDelta > Integer.MAX_VALUE
+              ? Integer.MAX_VALUE
+              : (int) totalPositivePlayerDelta;
+      Signal totalSignal =
+          FairPlayReportBridge.checkMpDelta(db, session, session.playerSerial(), clampedTotal);
+      if (!totalSignal.allowedEvent() && enforce) {
+        return;
+      }
     }
+    state.mpBatchCount += count;
+  }
+
+  private static long saturatingAddPositive(long acc, int delta) {
+    return acc > Long.MAX_VALUE - delta ? Long.MAX_VALUE : acc + delta;
   }
 
   private static String sessionKey(Session session) {

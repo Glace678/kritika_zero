@@ -1036,7 +1036,9 @@ public final class PhaseCCombatAiRegression {
       check(P12CombatReports.stateOf(s).deadlyGauge == 50, "valid deadly gauge updated");
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_HEAL,
           new PacketWriter().u32(700).u64(250).u8(1).toByteArray()), buffs, null);
-      check(s.combatPlayerHp() == 750.0, "heal updated player HP");
+      check(
+          s.combatPlayerHp() == 500.0 && P12CombatReports.stateOf(s).healReportCount == 1,
+          "heal report audits without overwriting authoritative player HP");
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
       check(!P12CombatReports.stateOf(s).dead, "alive LocalPlayerDead rejected");
       check(buffs.activeBuffs(700, 100L).size() == 2, "alive LocalPlayerDead preserves buffs");
