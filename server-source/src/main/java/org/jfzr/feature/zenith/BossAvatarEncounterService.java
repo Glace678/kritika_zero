@@ -443,6 +443,11 @@ public final class BossAvatarEncounterService {
 
   private AvatarSession createInitialSession(
       String sessionId, String encounterId, long avatarPlayerId, int challengerCount, double baseBossHp) {
+    return buildValidatedSession(sessionId, encounterId, avatarPlayerId, challengerCount, baseBossHp);
+  }
+
+  private AvatarSession buildValidatedSession(
+      String sessionId, String encounterId, long avatarPlayerId, int challengerCount, double baseBossHp) {
     definition(encounterId);
     if (sessionId == null || sessionId.isBlank() || avatarPlayerId <= 0L
         || challengerCount < 1 || challengerCount > 4
@@ -452,6 +457,10 @@ public final class BossAvatarEncounterService {
     ScalingProfile scale = scalingFor(challengerCount);
     double scaledHp = baseBossHp * scale.hpMultiplier();
     double superArmor = scaledHp * scale.superArmorRatio();
+    if (!Double.isFinite(scaledHp) || scaledHp <= 0.0
+        || !Double.isFinite(superArmor) || superArmor < 0.0) {
+      throw new IllegalArgumentException("Invalid boss avatar encounter parameters");
+    }
     return new AvatarSession(
         sessionId, encounterId, avatarPlayerId, challengerCount,
         scaledHp, scaledHp, superArmor, false, true, Map.of(),
@@ -812,22 +821,12 @@ public final class BossAvatarEncounterService {
 
   private AvatarSession buildInitialSession(
       String sessionId, String encounterId, long avatarPlayerId, int challengerCount, double baseBossHp) {
-    definition(encounterId);
-    if (sessionId == null || sessionId.isBlank() || avatarPlayerId <= 0L
-        || challengerCount < 1 || challengerCount > 4
-        || !Double.isFinite(baseBossHp) || baseBossHp <= 0.0) {
-      throw new IllegalArgumentException("Invalid boss avatar encounter parameters");
-    }
+    AvatarSession session =
+        buildValidatedSession(sessionId, encounterId, avatarPlayerId, challengerCount, baseBossHp);
     if (sessionsById.containsKey(sessionId)) {
       throw new IllegalArgumentException("Duplicate boss avatar sessionId: " + sessionId);
     }
-    ScalingProfile scale = scalingFor(challengerCount);
-    double scaledHp = baseBossHp * scale.hpMultiplier();
-    double superArmor = scaledHp * scale.superArmorRatio();
-    return new AvatarSession(
-        sessionId, encounterId, avatarPlayerId, challengerCount,
-        scaledHp, scaledHp, superArmor, false, true, Map.of(),
-        BossPhase.PHASE_1_NORMAL, PhaseMechanic.STANDARD_ASSAULT);
+    return session;
   }
 
   private AvatarSession registerActiveSession(AvatarSession initial) {
@@ -982,19 +981,7 @@ public final class BossAvatarEncounterService {
 
   private AvatarSession createSession(
       String sessionId, String encounterId, long avatarPlayerId, int challengerCount, double baseBossHp) {
-    definition(encounterId);
-    if (sessionId == null || sessionId.isBlank() || avatarPlayerId <= 0L
-        || challengerCount < 1 || challengerCount > 4
-        || !Double.isFinite(baseBossHp) || baseBossHp <= 0.0) {
-      throw new IllegalArgumentException("Invalid boss avatar encounter parameters");
-    }
-    ScalingProfile scale = scalingFor(challengerCount);
-    double scaledHp = baseBossHp * scale.hpMultiplier();
-    double superArmor = scaledHp * scale.superArmorRatio();
-    return new AvatarSession(
-        sessionId, encounterId, avatarPlayerId, challengerCount,
-        scaledHp, scaledHp, superArmor, false, true, Map.of(),
-        BossPhase.PHASE_1_NORMAL, PhaseMechanic.STANDARD_ASSAULT);
+    return buildValidatedSession(sessionId, encounterId, avatarPlayerId, challengerCount, baseBossHp);
   }
 
   private void consumeQuota(Database db, long avatarPlayerId, String encounterId, String cycleKey) {
