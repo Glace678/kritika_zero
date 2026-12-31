@@ -714,7 +714,7 @@ final class P12EntitlementTransactions {
                 inferred,
                 oidProduct,
                 P12CashShop.quotaRuleForOpcode(inferred),
-                P12CashShop.entitlementKeyForOpcode(inferred, oidProduct));
+                P12CashShop.entitlementKeyForOpcode(session.connection, inferred, oidProduct));
         return evaluateCatalogRowInSession(session, characterId, cashRow, target);
       }
       return evaluateCatalogRowInSession(session, characterId, cashRow, null);
@@ -729,7 +729,7 @@ final class P12EntitlementTransactions {
               inferred == P12EconomyService.OP_CASHSHOP_PERIOD_PKG
                   ? P12CashShop.periodPackageQuotaRule(oidProduct)
                   : P12CashShop.quotaRuleForOpcode(inferred),
-              P12CashShop.entitlementKeyForOpcode(inferred, oidProduct))
+              P12CashShop.entitlementKeyForOpcode(session.connection, inferred, oidProduct))
           : null;
       return evaluateCatalogRowInSession(session, characterId, directRow, target);
     }
@@ -1127,12 +1127,13 @@ final class P12EntitlementTransactions {
           requestedOpcode,
           oidProduct,
           rule,
-          P12CashShop.entitlementKeyForOpcode(requestedOpcode, oidProduct));
+          P12CashShop.entitlementKeyForOpcode(connection, requestedOpcode, oidProduct));
     }
     if (oidProduct <= 0L) {
       int opcode = P12EconomyService.OP_CASHSHOP_PERIOD_PKG;
       QuotaRule rule = defaultRule != null ? defaultRule : P12CashShop.quotaRuleForOpcode(opcode);
-      return new BuyableTarget(opcode, 0L, rule, P12CashShop.entitlementKeyForOpcode(opcode, 0L));
+      return new BuyableTarget(
+          opcode, 0L, rule, P12CashShop.entitlementKeyForOpcode(connection, opcode, 0L));
     }
     return resolveTargetByOid(connection, oidProduct);
   }
@@ -1145,7 +1146,7 @@ final class P12EntitlementTransactions {
           op,
           oidProduct,
           P12CashShop.periodPackageQuotaRule(oidProduct),
-          P12CashShop.entitlementKeyForOpcode(op, oidProduct));
+          P12CashShop.entitlementKeyForOpcode(connection, op, oidProduct));
     }
     int directOpcode = P12EntitlementCatalogGuard.inferOpcodeFromDirectOid(oidProduct);
     if (directOpcode > 0 && TradeModels.tableExists(connection, "direct_purchase_product")) {
@@ -1153,7 +1154,7 @@ final class P12EntitlementTransactions {
           directOpcode,
           oidProduct,
           P12CashShop.quotaRuleForOpcode(directOpcode),
-          P12CashShop.entitlementKeyForOpcode(directOpcode, oidProduct));
+          P12CashShop.entitlementKeyForOpcode(connection, directOpcode, oidProduct));
     }
     if (TradeModels.tableExists(connection, "cash_product")) {
       boolean hasCategory = hasTableColumn(connection, "cash_product", "category");
@@ -1175,7 +1176,7 @@ final class P12EntitlementTransactions {
                 inferred,
                 oidProduct,
                 P12CashShop.quotaRuleForOpcode(inferred),
-                P12CashShop.entitlementKeyForOpcode(inferred, oidProduct));
+                P12CashShop.entitlementKeyForOpcode(connection, inferred, oidProduct));
           }
         }
       }
@@ -1186,7 +1187,7 @@ final class P12EntitlementTransactions {
           asOpcode,
           0L,
           P12CashShop.quotaRuleForOpcode(asOpcode),
-          P12CashShop.entitlementKeyForOpcode(asOpcode, 0L));
+          P12CashShop.entitlementKeyForOpcode(connection, asOpcode, 0L));
     }
     return null;
   }

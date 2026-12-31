@@ -833,7 +833,7 @@ public final class PhaseDProgressionRegression {
             .equals(ovDenied.get("Result"))
         && !ovDenied.containsKey(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
         "battle-pass rejects unlocked grade before server entitlement");
-    stateDao.grantEntitlement(1, "battle_pass:phase_d", 1, 0L);
+    stateDao.grantEntitlement(1, "battle_pass:S1:phase_d", 1, System.currentTimeMillis() + 3_600_000L);
     org.jfzr.feature.BattlePassRewardService.unlockGrade(
         stateDao, 1, org.jfzr.feature.BattlePassRewardService.DEFAULT_SEASON, 2, true);
     org.jfzr.feature.BattlePassRewardService.advanceProgress(
@@ -852,7 +852,88 @@ public final class PhaseDProgressionRegression {
         && !ov2.containsKey(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
         "battle-pass grants real reward once with sync key and blocks dup");
     check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") > goldBefore, "gold increased from real grants");
+    verifyBattlePassCrossSeasonAndPurchaseGating(db, stateDao, session, bpPkt);
     System.out.println("PASS real level/daily/point/battle-pass item & gold grants + duplicate prevention");
+  }
+
+  private static void verifyBattlePassCrossSeasonAndPurchaseGating(
+      Database db, P12WaveStateDao stateDao, Session session, Packet bpPkt) throws Exception {
+    exec(db, "CREATE TABLE IF NOT EXISTS account("
+        + "id INTEGER PRIMARY KEY, login TEXT, cash_point INTEGER NOT NULL DEFAULT 0)");
+    exec(db, "ALTER TABLE game_character ADD COLUMN account_id INTEGER NOT NULL DEFAULT 1");
+    exec(db, "ALTER TABLE game_character ADD COLUMN delete_at INTEGER");
+    exec(db, "CREATE TABLE IF NOT EXISTS cash_product("
+        + "product_id TEXT PRIMARY KEY, oid_product INTEGER NOT NULL DEFAULT 0,"
+        + " category TEXT NOT NULL DEFAULT '', price_point INTEGER NOT NULL DEFAULT 0,"
+        + " discount_price INTEGER NOT NULL DEFAULT 0, on_shelf INTEGER NOT NULL DEFAULT 1,"
+        + " is_cash_usable INTEGER NOT NULL DEFAULT 1, is_gold_usable INTEGER NOT NULL DEFAULT 0,"
+        + " purchase_limit INTEGER NOT NULL DEFAULT 0, account_max_quantity INTEGER NOT NULL DEFAULT 0,"
+        + " limit_product_count INTEGER NOT NULL DEFAULT 0, sold_count INTEGER NOT NULL DEFAULT 0)");
+    exec(db, "CREATE TABLE IF NOT EXISTS cash_purchase_log("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER,"
+        + " character_id INTEGER, product_id TEXT, price_point INTEGER,"
+        + " cash_point_after INTEGER, result TEXT)");
+    exec(db, "INSERT OR REPLACE INTO account(id,login,cash_point) VALUES(1,'phase_d_user',2000)");
+    exec(db, "INSERT OR REPLACE INTO cash_product("
+        + "product_id,oid_product,category,price_point,on_shelf,is_cash_usable) "
+        + "VALUES('bp_phase_d_9101',9101,'BATTLE_PASS',500,1,1)");
+    org.jfzr.feature.BattlePassRewardService.configureSeason(stateDao, "S1", true, 50, 2);
+    byte[] buyBody = new PacketWriter().u32(9101).toByteArray();
+    Packet buyPkt = new Packet(org.jfzr.feature.P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, buyBody);
+    Map<String, Object> buyS1 = new java.util.LinkedHashMap<>();
+    org.jfzr.feature.P12EconomyService.handleWave2(stateDao, 1, session, "CashShopSystem", buyPkt, buyS1);
+    check(Integer.valueOf(9101).equals(buyS1.get("OidProduct"))
+        && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 1500L,
+        "S1 0xE58D purchase succeeds and deducts 500");
+
+    org.jfzr.feature.BattlePassRewardService.configureSeason(stateDao, "S1", false, 50, 2);
+    org.jfzr.feature.BattlePassRewardService.configureSeason(stateDao, "S2", true, 50, 2);
+    org.jfzr.feature.BattlePassRewardService.advanceProgress(stateDao, 1, "S2", 5);
+    Packet royalPkt = new Packet(P12ProgressionMiscService.OP_SELECT_BP_ROYAL, new byte[0]);
+    Map<String, Object> s2RoyalDenied = new java.util.LinkedHashMap<>();
+    P12ProgressionMiscService.handleWave4(stateDao, 1, session, "DailyTodoSystem", royalPkt, s2RoyalDenied);
+    Map<String, Object> s2ClaimDenied = new java.util.LinkedHashMap<>();
+    P12ProgressionMiscService.handleWave4(stateDao, 1, session, "DailyTodoSystem", bpPkt, s2ClaimDenied);
+    check(Integer.valueOf(1).equals(s2RoyalDenied.get("Result"))
+        && queryLong(db, "SELECT royal_unlocked FROM battle_pass_progress WHERE character_id=1 AND season_id='S2'") == 0L
+        && Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_GRADE_LOCKED)
+            .equals(s2ClaimDenied.get("Result")),
+        "S1 battle pass entitlement must not unlock S2 royal or paid claims");
+
+    long beforeS2Buy = System.currentTimeMillis();
+    Map<String, Object> buyS2 = new java.util.LinkedHashMap<>();
+    org.jfzr.feature.P12EconomyService.handleWave2(stateDao, 1, session, "CashShopSystem", buyPkt, buyS2);
+    Map<String, Object> s2ClaimOk = new java.util.LinkedHashMap<>();
+    P12ProgressionMiscService.handleWave4(stateDao, 1, session, "DailyTodoSystem", bpPkt, s2ClaimOk);
+    check(Integer.valueOf(9101).equals(buyS2.get("OidProduct"))
+        && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 1000L
+        && queryLong(db, "SELECT expires_at FROM p12_cashshop_entitlement "
+            + "WHERE character_id=1 AND product_key='battle_pass:S2:9101'") > beforeS2Buy
+        && Integer.valueOf(0).equals(s2ClaimOk.get("Result"))
+        && Boolean.TRUE.equals(s2ClaimOk.get("RewardGranted")),
+        "S2 repurchase with same productId succeeds and unlocks S2 paid claim");
+
+    exec(db, "UPDATE p12_cashshop_entitlement SET expires_at=" + (System.currentTimeMillis() - 60_000L)
+        + " WHERE character_id=1 AND product_key='battle_pass:S2:9101'");
+    org.jfzr.feature.BattlePassRewardService.advanceProgress(stateDao, 1, "S2", 6);
+    Map<String, Object> s2RoyalExpired = new java.util.LinkedHashMap<>();
+    P12ProgressionMiscService.handleWave4(stateDao, 1, session, "DailyTodoSystem", royalPkt, s2RoyalExpired);
+    Packet bpStep6Pkt = new Packet(
+        P12ProgressionMiscService.OP_REWARD_BATTLE_PASS, new PacketWriter().u32(2).u32(6).toByteArray());
+    Map<String, Object> s2ClaimExpired = new java.util.LinkedHashMap<>();
+    P12ProgressionMiscService.handleWave4(stateDao, 1, session, "DailyTodoSystem", bpStep6Pkt, s2ClaimExpired);
+    check(Integer.valueOf(1).equals(s2RoyalExpired.get("Result"))
+        && Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_GRADE_LOCKED)
+            .equals(s2ClaimExpired.get("Result")),
+        "expired S2 entitlement rejects 0xF250 and 0x9ECF paid claim");
+
+    org.jfzr.feature.BattlePassRewardService.configureSeason(stateDao, "S2", false, 50, 2);
+    Map<String, Object> buyInactive = new java.util.LinkedHashMap<>();
+    org.jfzr.feature.P12EconomyService.handleWave2(stateDao, 1, session, "CashShopSystem", buyPkt, buyInactive);
+    check(Integer.valueOf(1).equals(buyInactive.get("Result"))
+        && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 1000L,
+        "0xE58D rejected with zero debit when no active season exists");
+    org.jfzr.feature.BattlePassRewardService.configureSeason(stateDao, "S1", true, 50, 2);
   }
 
   private static void verifyWaveStorage(Path folder, boolean batched) throws Exception {
