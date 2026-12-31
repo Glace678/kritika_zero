@@ -171,12 +171,18 @@ public final class SkillActions {
         }
       }
     } catch (RuntimeException runtimeException) {
-      if (!(runtimeException instanceof IllegalArgumentException)
-          && !(runtimeException instanceof IndexOutOfBoundsException)) {
+      if (!isRejectedQuickSlot(runtimeException)) {
         throw runtimeException;
       }
 
       log.debug("[quick-slot] Rejected selector for an authenticated character");
     }
+  }
+
+  private static boolean isRejectedQuickSlot(RuntimeException failure) {
+    return failure instanceof IllegalArgumentException
+        || failure instanceof IndexOutOfBoundsException
+        || (failure instanceof IllegalStateException
+            && failure.getCause() instanceof IllegalArgumentException);
   }
 }
