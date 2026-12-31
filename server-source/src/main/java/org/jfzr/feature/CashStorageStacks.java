@@ -182,10 +182,41 @@ final class CashStorageStacks {
     return true;
   }
 
+  private static long countOwnedUnexpired(Connection db, long characterId, String itemId)
+      throws SQLException {
+    String expireFilter =
+        hasInventoryColumn(db, "expire_time")
+            ? " AND (TRIM(COALESCE(expire_time,''))='' OR julianday(expire_time)>julianday('now'))"
+            : "";
+    String sql = "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory"
+        + " WHERE character_id=? AND item_id=?" + expireFilter;
+    try (var query = db.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      query.setString(2, itemId);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static boolean exceedsPossessionLimit(
+      Connection db, long characterId, String itemId, int number, int maxPossessionLimit)
+      throws SQLException {
+    if (maxPossessionLimit <= 0) {
+      return false;
+    }
+    long currentOwned = Math.max(0L, countOwnedUnexpired(db, characterId, itemId));
+    return (long) number > (long) maxPossessionLimit - currentOwned;
+  }
+
   static List<StorageGrant> transferStorageStacksWithSerials(FeatureDb owner,
       Connection connection, long claimToInventoryId, long identifier, String text, int number)
       throws Exception {
     var item = InventoryBagStore.itemForCredit(connection, identifier);
+    if (exceedsPossessionLimit(
+        connection, claimToInventoryId, text, number, item.maxPossessionLimit())) {
+      return null;
+    }
     int tab = item.tab();
     int capacity = InventoryCapacityDao.capacity(connection, claimToInventoryId, tab);
     int cap = item.stackCap();

@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.InventorySerialAllocator;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.util.SlotKey;
 
 final class InventoryBagStore {
@@ -106,18 +107,24 @@ final class InventoryBagStore {
     }
   }
 
-  record CreditItem(int tab, int stackCap) {}
+  record CreditItem(int tab, int stackCap, int maxPossessionLimit) {}
 
   static CreditItem itemForCredit(Connection db, long itemRow) throws java.sql.SQLException {
-    String sql = """
-        SELECT m.tab_value,i.MaxStackCount FROM ItemInfo i JOIN inventory_tab_map m ON m.code=i.InventoryTab
-        WHERE i.row_id=? AND m.code<>'PENDING'
-        """;
+    String limitExpr =
+        TradeModels.columnExists(db, "ItemInfo", "MaxPossessionLimit")
+            ? "COALESCE(CAST(i.MaxPossessionLimit AS INTEGER),0)"
+            : "0";
+    String sql =
+        "SELECT m.tab_value,i.MaxStackCount,"
+            + limitExpr
+            + " FROM ItemInfo i JOIN inventory_tab_map m ON m.code=i.InventoryTab"
+            + " WHERE i.row_id=? AND m.code<>'PENDING'";
     try (var query = db.prepareStatement(sql)) {
       query.setLong(1, itemRow);
       try (var rows = query.executeQuery()) {
         if (rows.next()) {
-          return new CreditItem(rows.getInt(1), Math.max(1, rows.getInt(2)));
+          return new CreditItem(
+              rows.getInt(1), Math.max(1, rows.getInt(2)), Math.max(0, rows.getInt(3)));
         }
         throw new IllegalStateException("No verified inventory tab for item " + itemRow);
       }
