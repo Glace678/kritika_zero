@@ -89,29 +89,150 @@ public final class P12SessionSecurityAndLogoffRegression {
   }
 
   private static void testSecurityKeyboardLosslessSeed(Database db) {
-    Session actor = makeSession(401, "SecKbHero");
-    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
-    Set<Integer> distinctSeeds = new HashSet<>();
-    for (int i = 0; i < 32; i++) {
-      Map<String, Object> reply =
-          dispatchAndDecode(db, actor, P12EventSessionService.OP_CREATE_SECURITY_KB, new byte[0]);
-      check(((Number) reply.get("Result")).intValue() == 0, "0x841D Result=0");
-      float wireSeed = ((Number) reply.get("Seed")).floatValue();
-      int intSeed = (int) wireSeed;
-      check((float) intSeed == wireSeed, "0x841D f32 seed must be lossless integer");
-      check(intSeed >= 1 && intSeed <= 0x00FFFFFF, "0x841D seed must be within 24-bit positive range");
-      P12WaveRouter.flushBatchEngine(db);
-      String stored = dao.getPreference(401, "sec_kb_seed", "");
-      check(Integer.toString(intSeed).equals(stored), "0x841D wire seed must match persisted sec_kb_seed");
-      distinctSeeds.add(intSeed);
-    }
-    check(distinctSeeds.size() >= 24, "0x841D SecureRandom seeds must have high entropy");
+    P12EventSessionService.clearSecurityKeyboardStateForTest();
+    try {
+      Session actor = makeSession(401, "SecKbHero");
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      Set<Integer> distinctSeeds = new HashSet<>();
+      for (int i = 0; i < 32; i++) {
+        Map<String, Object> reply =
+            dispatchAndDecode(db, actor, P12EventSessionService.OP_CREATE_SECURITY_KB, new byte[0]);
+        check(((Number) reply.get("Result")).intValue() == 0, "0x841D Result=0");
+        float wireSeed = ((Number) reply.get("Seed")).floatValue();
+        int intSeed = (int) wireSeed;
+        check((float) intSeed == wireSeed, "0x841D f32 seed must be lossless integer");
+        check(intSeed >= 1 && intSeed <= 0x00FFFFFF, "0x841D seed must be within 24-bit positive range");
+        check(
+            P12EventSessionService.activeSecurityKeyboardSeed(actor) == intSeed,
+            "0x841D wire seed must match active in-memory session seed");
+        P12WaveRouter.flushBatchEngine(db);
+        check(
+            dao.getPreference(401, "sec_kb_seed", "").isEmpty(),
+            "0x841D must not persist write-only sec_kb_seed in role preferences");
+        distinctSeeds.add(intSeed);
+      }
+      check(distinctSeeds.size() >= 24, "0x841D SecureRandom seeds must have high entropy");
 
-    Session noChar = new Session("p12-sec-nochar", null, Stage.GAME);
-    noChar.account("NoChar");
-    Map<String, Object> failReply =
-        dispatchAndDecode(db, noChar, P12EventSessionService.OP_CREATE_SECURITY_KB, new byte[0]);
-    check(((Number) failReply.get("Result")).intValue() != 0, "0x841D fails closed without characterId");
+      Session unbound = new Session("p12-sec-unbound", null, Stage.GAME);
+      Map<String, Object> failReply =
+          dispatchAndDecode(db, unbound, P12EventSessionService.OP_CREATE_SECURITY_KB, new byte[0]);
+      check(((Number) failReply.get("Result")).intValue() != 0, "0x841D fails closed on unbound session");
+      check(((Number) failReply.get("Seed")).floatValue() == 0.0f, "0x841D unbound Seed=0");
+      check(
+          P12EventSessionService.activeSecurityKeyboardSeed(unbound) == 0,
+          "0x841D unbound session stores no seed");
+    } finally {
+      P12EventSessionService.clearSecurityKeyboardStateForTest();
+    }
+  }
+
+  private static void testPreCharacterSecurityKeyboardLifecycle(Database db) {
+    AtomicLong fakeNow = new AtomicLong(1_700_000_000_000L);
+    P12EventSessionService.setSecurityKeyboardClockForTest(fakeNow::get);
+    P12EventSessionService.clearSecurityKeyboardStateForTest();
+    try {
+      Session preChar = new Session("p12-prechar-kb", null, Stage.GAME);
+      preChar.characterId(0);
+      preChar.accountId(4100L);
+      preChar.account("PreCharKbUser");
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+
+      // Create second password pre-character without prior 0x841D (backward compatibility).
+      Map<String, Object> created =
+          dispatchAndDecode(
+              db, preChar, P12EventSessionService.OP_CREATE_SECOND_PWD, RoleListBuilder.wstr("135790"));
+      check(((Number) created.get("Result")).intValue() == 0, "pre-char 0x22E7 create succeeds");
+
+      // Issue 0x841D pre-character (characterId == 0, accountId > 0).
+      Map<String, Object> kbReply1 =
+          dispatchAndDecode(db, preChar, P12EventSessionService.OP_CREATE_SECURITY_KB, new byte[0]);
+      check(((Number) kbReply1.get("Result")).intValue() == 0, "pre-char 0x841D Result=0");
+      int seed1 = ((Number) kbReply1.get("Seed")).intValue();
+      check(seed1 >= 1 && seed1 <= 0x00FFFFFF, "pre-char 0x841D seed in [1, 0x00FFFFFF]");
+      check(
+          P12EventSessionService.activeSecurityKeyboardSeed(preChar) == seed1,
+          "pre-char 0x841D seed tracked in memory");
+      P12WaveRouter.flushBatchEngine(db);
+      check(
+          dao.getPreference(0, "sec_kb_seed", "").isEmpty(),
+          "pre-char 0x841D must not write sec_kb_seed preference");
+
+      // Submitting 0x9E2C consumes the issued seed and authenticates the session.
+      Map<String, Object> authOk =
+          dispatchAndDecode(
+              db, preChar, P12EventSessionService.OP_AUTH_SECOND_PWD, RoleListBuilder.wstr("135790"));
+      check(((Number) authOk.get("Result")).intValue() == 0, "pre-char 0x9E2C with valid seed succeeds");
+      check(preChar.secondPasswordAuthenticated(), "pre-char 0x9E2C sets secondPasswordAuthenticated=true");
+      check(
+          P12EventSessionService.activeSecurityKeyboardSeed(preChar) == 0,
+          "pre-char 0x9E2C consumes active security keyboard seed");
+
+      // Expired seed must be rejected and cleared without authenticating the session.
+      preChar.secondPasswordAuthenticated(false);
+      Map<String, Object> kbReply2 =
+          dispatchAndDecode(db, preChar, P12EventSessionService.OP_CREATE_SECURITY_KB, new byte[0]);
+      check(((Number) kbReply2.get("Result")).intValue() == 0, "second pre-char 0x841D succeeds");
+      check(
+          P12EventSessionService.activeSecurityKeyboardSeed(preChar) > 0,
+          "second pre-char 0x841D seed active before expiry");
+      fakeNow.addAndGet(6L * 60L * 1000L);
+      Map<String, Object> authExpired =
+          dispatchAndDecode(
+              db, preChar, P12EventSessionService.OP_AUTH_SECOND_PWD, RoleListBuilder.wstr("135790"));
+      check(((Number) authExpired.get("Result")).intValue() != 0, "expired seed rejects 0x9E2C");
+      check(!preChar.secondPasswordAuthenticated(), "expired seed must not authenticate session");
+      check(
+          P12EventSessionService.activeSecurityKeyboardSeed(preChar) == 0,
+          "expired seed is cleared after rejection");
+
+      // Re-issuing 0x841D after expiry allows 0x9E2C to succeed again.
+      Map<String, Object> kbReply3 =
+          dispatchAndDecode(db, preChar, P12EventSessionService.OP_CREATE_SECURITY_KB, new byte[0]);
+      check(((Number) kbReply3.get("Result")).intValue() == 0, "re-issued 0x841D succeeds");
+      Map<String, Object> authReissued =
+          dispatchAndDecode(
+              db, preChar, P12EventSessionService.OP_AUTH_SECOND_PWD, RoleListBuilder.wstr("135790"));
+      check(((Number) authReissued.get("Result")).intValue() == 0, "0x9E2C succeeds with fresh seed");
+      check(preChar.secondPasswordAuthenticated(), "fresh seed authenticates session");
+
+      // Live EmbeddedChannel pre-character 0x841D requires valid NativeRequestEnvelope.
+      EmbeddedChannel liveChannel = new EmbeddedChannel();
+      try {
+        Session livePreChar = new Session("p12-prechar-live-kb", liveChannel, Stage.GAME);
+        livePreChar.characterId(0);
+        livePreChar.accountId(4101L);
+        livePreChar.account("PreCharLiveKb");
+
+        Map<String, Object> noEnv =
+            dispatchAndDecode(
+                db, livePreChar, P12EventSessionService.OP_CREATE_SECURITY_KB, new byte[0]);
+        check(((Number) noEnv.get("Result")).intValue() != 0, "live 0x841D without envelope rejected");
+        check(
+            P12EventSessionService.activeSecurityKeyboardSeed(livePreChar) == 0,
+            "rejected live 0x841D stores no seed");
+
+        byte[] validEnv = wrapNativeEnvelope(P12EventSessionService.OP_CREATE_SECURITY_KB, new byte[0]);
+        byte[] badCrc = java.util.Arrays.copyOf(validEnv, validEnv.length);
+        badCrc[badCrc.length - 1] ^= 0x01;
+        Map<String, Object> badEnv =
+            dispatchAndDecode(db, livePreChar, P12EventSessionService.OP_CREATE_SECURITY_KB, badCrc);
+        check(((Number) badEnv.get("Result")).intValue() != 0, "live 0x841D tampered CRC rejected");
+
+        Map<String, Object> okEnv =
+            dispatchAndDecode(db, livePreChar, P12EventSessionService.OP_CREATE_SECURITY_KB, validEnv);
+        check(((Number) okEnv.get("Result")).intValue() == 0, "live 0x841D valid envelope accepted");
+        int liveSeed = ((Number) okEnv.get("Seed")).intValue();
+        check(liveSeed >= 1 && liveSeed <= 0x00FFFFFF, "live 0x841D seed in 24-bit range");
+        check(
+            P12EventSessionService.activeSecurityKeyboardSeed(livePreChar) == liveSeed,
+            "live 0x841D stores active seed");
+      } finally {
+        liveChannel.finishAndReleaseAll();
+      }
+    } finally {
+      P12EventSessionService.setSecurityKeyboardClockForTest(null);
+      P12EventSessionService.clearSecurityKeyboardStateForTest();
+    }
   }
 
   private static void testCaptchaStatefulLifecycle(Database db) {
@@ -431,6 +552,7 @@ public final class P12SessionSecurityAndLogoffRegression {
     try (Database unitDb = new Database(unitDbPath.toString())) {
       try {
         testSecurityKeyboardLosslessSeed(unitDb);
+        testPreCharacterSecurityKeyboardLifecycle(unitDb);
         testCaptchaStatefulLifecycle(unitDb);
         testRefreshLicenseDeadStubCleaned(unitDb);
         P12WaveRouter.flushBatchEngine(unitDb);

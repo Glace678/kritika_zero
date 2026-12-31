@@ -23,6 +23,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.data.dao.SessionValuesDao.SecondPasswordOutcome;
 import org.jfzr.game.GameContext;
+import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -68,7 +69,14 @@ public final class P12EventSessionService {
   public static final int OP_VALIDATE_CAPTCHA = 0xABA7;
   public static final int OP_LOGOFF = 0x7B9C;
   private static final int SECURITY_KB_MAX_LOSSLESS_SEED = 0x00FFFFFF;
+  private static final long SECURITY_KB_SEED_TTL_MS = 5L * 60L * 1000L;
+  private static final int MAX_SECURITY_KB_SEEDS = 16_384;
   private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+  private static final ConcurrentHashMap<String, SecurityKeyboardSeed> SECURITY_KB_SEEDS =
+      new ConcurrentHashMap<>();
+  private static volatile LongSupplier securityKbClockMs = System::currentTimeMillis;
+
+  private record SecurityKeyboardSeed(int seed, long issuedAtMs, long expiresAtMs) {}
 
   public static final int OP_EVENT_RESET_BOARD = 0x06B3;
   public static final int OP_EVENT_ATTEND_ROULETTE = 0x06D8;
@@ -338,6 +346,40 @@ public final class P12EventSessionService {
     P12SessionCaptchaStore.clearAllForTest();
   }
 
+  public static int activeSecurityKeyboardSeed(Session clientSession) {
+    if (clientSession == null || clientSession.isRevoked()) {
+      return 0;
+    }
+    String key = securityKeyboardKey(clientSession);
+    if (key.isEmpty()) {
+      return 0;
+    }
+    SecurityKeyboardSeed entry = SECURITY_KB_SEEDS.get(key);
+    if (entry == null) {
+      return 0;
+    }
+    if (securityKbClockMs.getAsLong() > entry.expiresAtMs()) {
+      SECURITY_KB_SEEDS.remove(key, entry);
+      return 0;
+    }
+    return entry.seed();
+  }
+
+  public static void clearSecurityKeyboardSeed(Session clientSession) {
+    String key = securityKeyboardKey(clientSession);
+    if (!key.isEmpty()) {
+      SECURITY_KB_SEEDS.remove(key);
+    }
+  }
+
+  public static void setSecurityKeyboardClockForTest(LongSupplier customClock) {
+    securityKbClockMs = customClock == null ? System::currentTimeMillis : customClock;
+  }
+
+  public static void clearSecurityKeyboardStateForTest() {
+    SECURITY_KB_SEEDS.clear();
+  }
+
   public static void handleWave5(
       P12WaveStateDao stateDao,
       int characterId,
@@ -348,19 +390,19 @@ public final class P12EventSessionService {
     int opcode = packet.opcode();
     try {
       SocialBody.require(clientSession != null, "missing session");
-      if ("SessionSystem".equals(systemName) && isSecondPasswordOpcode(opcode)) {
+      if ("SessionSystem".equals(systemName) && isPreCharacterSessionOpcode(opcode)) {
         boolean validActor =
             (characterId > 0 && characterId == clientSession.characterId())
                 || (characterId == 0
                     && clientSession.characterId() <= 0
                     && (clientSession.accountId() > 0L || !clientSession.account().isBlank()));
         SocialBody.require(validActor, "missing actor");
-        if (clientSession.channel() != null) {
-          SocialBody.require(
-              clientSession.accountId() > 0L || !clientSession.account().isBlank(),
-              "unbound session");
+        packet = unwrapPreCharacterBusinessPacket(clientSession, packet);
+        if (opcode == OP_CREATE_SECURITY_KB) {
+          handleCreateSecurityKeyboard(clientSession, overrides);
+        } else {
+          handleSecondPassword(stateDao, characterId, clientSession, opcode, packet, overrides);
         }
-        handleSecondPassword(stateDao, characterId, clientSession, opcode, packet, overrides);
         return;
       }
       SocialBody.require(
@@ -410,12 +452,9 @@ public final class P12EventSessionService {
     }
     if (opcode == OP_LOGOFF && clientSession != null) {
       clientSession.secondPasswordAuthenticated(false);
+      clearSecurityKeyboardSeed(clientSession);
     }
     if (characterId <= 0) {
-      return;
-    }
-    if (opcode == OP_CREATE_SECURITY_KB) {
-      handleCreateSecurityKeyboard(stateDao, characterId, overrides);
       return;
     }
     if (opcode == OP_VALIDATE_CAPTCHA) {
@@ -425,17 +464,87 @@ public final class P12EventSessionService {
     handleSessionPreferences(stateDao, characterId, clientSession, opcode, packet);
   }
 
+  private static boolean isPreCharacterSessionOpcode(int opcode) {
+    return isSecondPasswordOpcode(opcode) || opcode == OP_CREATE_SECURITY_KB;
+  }
+
+  private static Packet unwrapPreCharacterBusinessPacket(Session clientSession, Packet packet) {
+    SocialBody.require(packet.body() != null, "missing application payload");
+    if (clientSession.channel() == null) {
+      return packet;
+    }
+    SocialBody.require(
+        clientSession.accountId() > 0L || !clientSession.account().isBlank(), "unbound session");
+    try {
+      byte[] payload = NativeRequestEnvelope.payload(packet, 0, 65526);
+      return new Packet(packet.opcode(), payload);
+    } catch (IllegalArgumentException invalid) {
+      throw new BusinessRejectionException("invalid native request envelope");
+    }
+  }
+
   private static void handleCreateSecurityKeyboard(
-      P12WaveStateDao stateDao, int characterId, Map<String, Object> overrides) {
-    if (characterId <= 0) {
+      Session clientSession, Map<String, Object> overrides) {
+    String key = securityKeyboardKey(clientSession);
+    if (clientSession == null || clientSession.isRevoked() || key.isEmpty()) {
+      clearSecurityKeyboardSeed(clientSession);
       overrides.put("Result", 1);
       overrides.put("Seed", 0.0f);
       return;
     }
+    long nowMs = securityKbClockMs.getAsLong();
+    evictSecurityKeyboardSeedsIfOversized(nowMs);
     int seed = 1 + SECURE_RANDOM.nextInt(SECURITY_KB_MAX_LOSSLESS_SEED);
+    SECURITY_KB_SEEDS.put(
+        key, new SecurityKeyboardSeed(seed, nowMs, nowMs + SECURITY_KB_SEED_TTL_MS));
     overrides.put("Result", 0);
     overrides.put("Seed", (float) seed);
-    stateDao.putPreference(characterId, "sec_kb_seed", Integer.toString(seed));
+  }
+
+  private static String securityKeyboardKey(Session clientSession) {
+    if (clientSession == null) {
+      return "";
+    }
+    String sessionId = clientSession.id() == null ? "" : clientSession.id();
+    if (clientSession.accountId() > 0L) {
+      return sessionId + "#acc:" + clientSession.accountId();
+    }
+    if (!clientSession.account().isBlank()) {
+      return sessionId + "#login:" + clientSession.account();
+    }
+    if (clientSession.characterId() > 0) {
+      return sessionId + "#char:" + clientSession.characterId();
+    }
+    return "";
+  }
+
+  private static void evictSecurityKeyboardSeedsIfOversized(long nowMs) {
+    if (SECURITY_KB_SEEDS.size() < MAX_SECURITY_KB_SEEDS) {
+      return;
+    }
+    SECURITY_KB_SEEDS.entrySet().removeIf(entry -> nowMs > entry.getValue().expiresAtMs());
+    if (SECURITY_KB_SEEDS.size() < MAX_SECURITY_KB_SEEDS) {
+      return;
+    }
+    int toRemove = SECURITY_KB_SEEDS.size() - MAX_SECURITY_KB_SEEDS + 1;
+    var iterator = SECURITY_KB_SEEDS.keySet().iterator();
+    while (toRemove > 0 && iterator.hasNext()) {
+      iterator.next();
+      iterator.remove();
+      toRemove--;
+    }
+  }
+
+  private static boolean consumeSecurityKeyboardSeedIfPresent(Session clientSession, long nowMs) {
+    String key = securityKeyboardKey(clientSession);
+    if (key.isEmpty()) {
+      return true;
+    }
+    SecurityKeyboardSeed issued = SECURITY_KB_SEEDS.remove(key);
+    if (issued == null) {
+      return true;
+    }
+    return !clientSession.isRevoked() && nowMs <= issued.expiresAtMs();
   }
 
   private static void handleSessionPreferences(
@@ -652,6 +761,11 @@ public final class P12EventSessionService {
       Map<String, Object> overrides) {
     if (!isSecondPasswordOpcode(opcode)) {
       return false;
+    }
+    if (opcode == OP_RESET_SECOND_PWD || opcode == OP_DELETE_SECOND_PWD_RESET) {
+      clearSecurityKeyboardSeed(clientSession);
+    } else if (!consumeSecurityKeyboardSeedIfPresent(clientSession, securityKbClockMs.getAsLong())) {
+      throw new BusinessRejectionException("expired security keyboard seed");
     }
     long nowMs = System.currentTimeMillis();
     SecondPasswordOutcome outcome =

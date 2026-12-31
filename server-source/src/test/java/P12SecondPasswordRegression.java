@@ -165,10 +165,27 @@ public final class P12SecondPasswordRegression {
     return packets;
   }
 
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = 0;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
+  }
+
   private static Map<String, Object> sendAndDecode(
       GameHandler handler, EmbeddedChannel channel, Session session, int c2sOpcode, byte[] body) {
     drainPackets(channel);
-    handler.onPacket(session, new Packet(c2sOpcode, body));
+    handler.onPacket(session, new Packet(c2sOpcode, wrapNativeEnvelope(c2sOpcode, body)));
     List<Packet> replies = drainPackets(channel);
     var route = P12BinaryWireCodec.route(c2sOpcode);
     Packet matched = null;
@@ -597,7 +614,9 @@ public final class P12SecondPasswordRegression {
         handler.onPacket(
             unauth,
             new Packet(
-                P12EventSessionService.OP_CREATE_SECOND_PWD, RoleListBuilder.wstr("112233")));
+                P12EventSessionService.OP_CREATE_SECOND_PWD,
+                wrapNativeEnvelope(
+                    P12EventSessionService.OP_CREATE_SECOND_PWD, RoleListBuilder.wstr("112233"))));
         check(
             drainPackets(unauthChannel).isEmpty(),
             "pre-character second password packet with accountId<=0 must be blocked");
@@ -611,6 +630,164 @@ public final class P12SecondPasswordRegression {
           countInvalidPreferenceRows(db) == 0L,
           "p12_player_preferences must have 0 rows with character_id <= 0");
     } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyLiveChannelNativeEnvelopeEnforcement(
+      GameContext ctx, GameHandler handler, Database db, long accountId, String login)
+      throws Exception {
+    SessionValuesDao dao = new SessionValuesDao(db);
+    EmbeddedChannel channel = new EmbeddedChannel();
+    P12EventSessionService.clearSecurityKeyboardStateForTest();
+    try {
+      Session session = new Session("pre-char-env", channel, Stage.GAME);
+      session.account(login);
+      session.accountId(accountId);
+      ctx.sessions().add(session);
+      ctx.sessions().claimAccountOwnership(session);
+
+      // 1. 0x22E7 without envelope, truncated (<3B), and tampered CRC-16 must be rejected without DB mutation.
+      byte[] createPayload = RoleListBuilder.wstr("246810");
+      byte[] tamperedCreate = wrapNativeEnvelope(P12EventSessionService.OP_CREATE_SECOND_PWD, createPayload);
+      tamperedCreate[tamperedCreate.length - 1] ^= 0x01;
+      for (byte[] badBody : new byte[][] {createPayload, new byte[] {0x01, 0x02}, tamperedCreate}) {
+        drainPackets(channel);
+        handler.onPacket(session, new Packet(P12EventSessionService.OP_CREATE_SECOND_PWD, badBody));
+        List<Packet> replies = drainPackets(channel);
+        check(replies.size() == 1, "bad envelope 0x22E7 emits rejection reply");
+        Map<String, Object> decoded =
+            P12BinaryWireCodec.decodeReply(
+                P12BinaryWireCodec.route(P12EventSessionService.OP_CREATE_SECOND_PWD),
+                replies.get(0).body());
+        check(((Number) decoded.get("Result")).intValue() != 0, "bad envelope 0x22E7 Result!=0");
+        check(
+            dao.secondPasswordState(accountId) == SessionValuesDao.SECOND_PASSWORD_STATE_NOT_CONFIGURED,
+            "bad envelope 0x22E7 must not configure password");
+      }
+
+      // Configure password with valid envelope, then test bad envelopes on remaining 5 opcodes.
+      Map<String, Object> createOk =
+          sendAndDecode(
+              handler, channel, session, P12EventSessionService.OP_CREATE_SECOND_PWD, createPayload);
+      check(((Number) createOk.get("Result")).intValue() == 0, "valid envelope 0x22E7 succeeds");
+      String hashBefore =
+          queryString(
+              db, "SELECT password_hash FROM account_secondary_password_state WHERE account_id=?", accountId);
+
+      // 2. 0x9E2C, 0x85BE, 0xD30B bad envelopes must return Result!=0 and keep auth/hash untouched.
+      byte[] changePayload =
+          new PacketWriter()
+              .bytes(RoleListBuilder.wstr("246810"))
+              .bytes(RoleListBuilder.wstr("112233"))
+              .toByteArray();
+      int[] resultOpcodes = {
+        P12EventSessionService.OP_AUTH_SECOND_PWD,
+        P12EventSessionService.OP_CHANGE_SECOND_PWD,
+        P12EventSessionService.OP_DELETE_SECOND_PWD
+      };
+      byte[][] resultPayloads = {createPayload, changePayload, createPayload};
+      for (int i = 0; i < resultOpcodes.length; i++) {
+        int op = resultOpcodes[i];
+        byte[] raw = resultPayloads[i];
+        byte[] tampered = wrapNativeEnvelope(op, raw);
+        tampered[tampered.length - 1] ^= 0x01;
+        for (byte[] badBody : new byte[][] {raw, new byte[] {0x05}, tampered}) {
+          drainPackets(channel);
+          handler.onPacket(session, new Packet(op, badBody));
+          List<Packet> replies = drainPackets(channel);
+          check(replies.size() == 1, "bad envelope 0x" + Integer.toHexString(op) + " emits reply");
+          Map<String, Object> decoded =
+              P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(op), replies.get(0).body());
+          check(
+              ((Number) decoded.get("Result")).intValue() != 0,
+              "bad envelope 0x" + Integer.toHexString(op) + " rejected");
+          check(!session.secondPasswordAuthenticated(), "bad envelope keeps session unauthenticated");
+          check(
+              hashBefore.equals(
+                  queryString(
+                      db,
+                      "SELECT password_hash FROM account_secondary_password_state WHERE account_id=?",
+                      accountId)),
+              "bad envelope preserves password_hash");
+        }
+      }
+
+      // 3. 0x6995 and 0x3B22 bad envelopes must be rejected (suppressed on live channel) without DB mutation.
+      for (int op :
+          new int[] {
+            P12EventSessionService.OP_RESET_SECOND_PWD,
+            P12EventSessionService.OP_DELETE_SECOND_PWD_RESET
+          }) {
+        byte[] tampered = wrapNativeEnvelope(op, new byte[0]);
+        tampered[tampered.length - 1] ^= 0x01;
+        for (byte[] badBody : new byte[][] {new byte[0], new byte[] {0x01, 0x02}, tampered}) {
+          drainPackets(channel);
+          handler.onPacket(session, new Packet(op, badBody));
+          check(
+              drainPackets(channel).isEmpty(),
+              "bad envelope 0x" + Integer.toHexString(op) + " suppresses unresolved live reply");
+          check(
+              queryString(
+                      db,
+                      "SELECT second_password_reset FROM account_login_profile WHERE account_id=?",
+                      accountId)
+                  == null,
+              "bad envelope 0x" + Integer.toHexString(op) + " must not schedule reset");
+          check(
+              hashBefore.equals(
+                  queryString(
+                      db,
+                      "SELECT password_hash FROM account_secondary_password_state WHERE account_id=?",
+                      accountId)),
+              "bad envelope 0x" + Integer.toHexString(op) + " preserves password_hash");
+        }
+      }
+
+      // 4. 0x841D over live channel (via P12WaveRouter.dispatch): rejects bad envelopes, accepts valid envelope.
+      byte[] validKb = wrapNativeEnvelope(P12EventSessionService.OP_CREATE_SECURITY_KB, new byte[0]);
+      byte[] tamperedKb = Arrays.copyOf(validKb, validKb.length);
+      tamperedKb[tamperedKb.length - 1] ^= 0x01;
+      for (byte[] badKb : new byte[][] {new byte[0], new byte[] {0x01, 0x02}, tamperedKb}) {
+        List<Packet> kbSink = new ArrayList<>();
+        P12WaveRouter.dispatch(
+            db, session, new Packet(P12EventSessionService.OP_CREATE_SECURITY_KB, badKb), kbSink::add);
+        check(kbSink.size() == 1, "bad envelope 0x841D emits rejection reply");
+        Map<String, Object> kbReply =
+            P12BinaryWireCodec.decodeReply(
+                P12BinaryWireCodec.route(P12EventSessionService.OP_CREATE_SECURITY_KB),
+                kbSink.get(0).body());
+        check(((Number) kbReply.get("Result")).intValue() != 0, "bad envelope 0x841D Result!=0");
+        check(
+            P12EventSessionService.activeSecurityKeyboardSeed(session) == 0,
+            "bad envelope 0x841D must not store active seed");
+      }
+
+      List<Packet> okKbSink = new ArrayList<>();
+      P12WaveRouter.dispatch(
+          db, session, new Packet(P12EventSessionService.OP_CREATE_SECURITY_KB, validKb), okKbSink::add);
+      check(okKbSink.size() == 1, "valid envelope 0x841D emits reply");
+      Map<String, Object> okKbReply =
+          P12BinaryWireCodec.decodeReply(
+              P12BinaryWireCodec.route(P12EventSessionService.OP_CREATE_SECURITY_KB),
+              okKbSink.get(0).body());
+      check(((Number) okKbReply.get("Result")).intValue() == 0, "valid envelope 0x841D Result=0");
+      int kbSeed = ((Number) okKbReply.get("Seed")).intValue();
+      check(kbSeed >= 1 && kbSeed <= 0x00FFFFFF, "valid envelope 0x841D seed in 24-bit range");
+      check(
+          P12EventSessionService.activeSecurityKeyboardSeed(session) == kbSeed,
+          "valid envelope 0x841D stores active seed for session");
+
+      // Clean up password with valid envelope.
+      Map<String, Object> cleanDel =
+          sendAndDecode(
+              handler, channel, session, P12EventSessionService.OP_DELETE_SECOND_PWD, createPayload);
+      check(((Number) cleanDel.get("Result")).intValue() == 0, "cleanup 0xD30B succeeds and consumes seed");
+      check(
+          P12EventSessionService.activeSecurityKeyboardSeed(session) == 0,
+          "0xD30B consumes active security keyboard seed");
+    } finally {
+      P12EventSessionService.clearSecurityKeyboardStateForTest();
       channel.finishAndReleaseAll();
     }
   }
@@ -643,6 +820,7 @@ public final class P12SecondPasswordRegression {
           verifySaltedPbkdf2AndNoEmptyBypass(db, acc1.id(), acc2.id());
           verifyPreCharacterFullLifecycleAndGuards(
               ctx, handler, db, acc1.id(), acc1.login(), char1, char2);
+          verifyLiveChannelNativeEnvelopeEnforcement(ctx, handler, db, acc1.id(), acc1.login());
           P12WaveRouter.flushBatchEngine(db);
           check(
               P12WaveRouter.batchEngineFor(db).errors() == 0L,
