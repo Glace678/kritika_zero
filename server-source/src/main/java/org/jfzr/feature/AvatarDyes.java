@@ -166,6 +166,22 @@ public final class AvatarDyes {
     return cost;
   }
 
+  private static final String EXPIRE_FILTER_CLAUSE =
+      " AND (trim(coalesce(v.expire_time,''), ' ' || char(9) || char(10) || char(13))=''"
+          + " OR julianday(v.expire_time) > julianday('now'))";
+
+  private static boolean hasInventoryExpireTimeColumn(Connection connection) throws SQLException {
+    try (var statement = connection.prepareStatement("PRAGMA table_info(character_inventory)");
+        var rows = statement.executeQuery()) {
+      while (rows.next()) {
+        if ("expire_time".equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private static int applyDyeRows(
       java.sql.Connection connection,
       long cid,
