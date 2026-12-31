@@ -36,6 +36,8 @@ import org.jfzr.expansion.l013.L013CrestCurveTable.GrowthCost;
 import org.jfzr.expansion.l013.L013CrestPassiveAggregator;
 import org.jfzr.expansion.l013.L013CrestPassiveAggregator.PassiveBreakdown;
 import org.jfzr.expansion.l013.L013CrestPassiveAggregator.ProjectedStatus;
+import org.jfzr.expansion.l013.L013PartialCrestSnapshotBuilder;
+import org.jfzr.expansion.l013.L013PartialCrestSnapshotBuilder.CrestInfo;
 import org.jfzr.expansion.l013.L013StatusRevisionHook;
 import org.jfzr.expansion.l013.L013StatusRevisionHook.SyncSignal;
 import org.jfzr.feature.CollectionPassiveService;
@@ -73,6 +75,7 @@ public final class L013CrestAdvancementTest {
         testEnhanceProgressionAndCap(db, root);
         testPerSlotGrowthAndPaidResetZeroDrift(db, root);
         testConcurrentReplayEnhanceAndGrowth(db, root);
+        testCrossCharacterSnapshotAndResetZeroDirty(db, root);
       }
       System.out.println("PASS L013CrestAdvancementTest assertions=" + assertions);
     } finally {
@@ -443,6 +446,93 @@ public final class L013CrestAdvancementTest {
         scalar(db, "SELECT count(*) FROM l013_crest_audit_log WHERE request_key='same-replay-key'")
             == 1,
         "audit log recorded replay key exactly once");
+  }
+
+  private static void testCrossCharacterSnapshotAndResetZeroDirty(Database db, String root)
+      throws Exception {
+    execSql(db, "INSERT INTO account VALUES(1000, 'l013_shared_acc')");
+    execSql(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES"
+            + "(101, 1000, 0, 'Main101', 1, 60, 10000000),"
+            + "(102, 1000, 1, 'Alt102', 1, 60, 10000000)");
+    execSql(db, "INSERT INTO p4_account_collection VALUES(1000, 'CREST', 'Crest_Star1')");
+    execSql(
+        db,
+        "INSERT INTO character_inventory(character_id,tab,slot_index,item_id,stack_count) VALUES"
+            + "(101,3,1,'Material_Crest_NormalGrowth',200),"
+            + "(101,3,2,'Material_Crest_AdvancedGrowth',200)");
+    execSql(db, "INSERT INTO p9_goods(owner,item,n) VALUES(101,'P9_Essence',500),(102,'P9_Essence',500)");
+
+    // Char 101 enhances Crest_Star1 to enhance=5 and grows to total growth=3
+    for (int lv = 0; lv < 5; lv++) {
+      EnhanceCost cost = L013CrestCurveTable.enhanceCost(1, lv);
+      int matSlot = cost.toLevel() >= 5 ? 2 : 1;
+      DispatchResult enh =
+          L013CrestAdvancementHandler.dispatch(
+              db,
+              root,
+              101L,
+              buildEnhancePacket(
+                  List.of(new Phase9Wire.Trace(3, matSlot, cost.materialCount())), "Crest_Star1"),
+              FIXED_CLOCK,
+              "shared-enh-" + lv);
+      check(enh.succeeded(), "char 101 enhance lv " + lv + " succeeded");
+    }
+    DispatchResult grow0 =
+        L013CrestAdvancementHandler.dispatch(
+            db, root, 101L, buildGrowthPacket("Crest_Star1", 0, 1), FIXED_CLOCK, "shared-grow-0");
+    DispatchResult grow1 =
+        L013CrestAdvancementHandler.dispatch(
+            db, root, 101L, buildGrowthPacket("Crest_Star1", 1, 2), FIXED_CLOCK, "shared-grow-1");
+    check(grow0.succeeded() && grow1.succeeded(), "char 101 growth to total=3 succeeded");
+
+    // Verify char 102 loadCrestInfos and 0xA78D encode/decode roundtrip return enhance=5, growth=3
+    List<CrestInfo> altInfos = L013PartialCrestSnapshotBuilder.loadCrestInfos(db, 1000L, 102L);
+    check(altInfos.size() == 1, "char 102 loadCrestInfos size=1");
+    check(
+        "Crest_Star1".equals(altInfos.get(0).crestId())
+            && altInfos.get(0).enhanceLevel() == 5
+            && altInfos.get(0).growthStage() == 3,
+        "char 102 loadCrestInfos returns enhance=5 growth=3");
+    Packet altPacket =
+        L013PartialCrestSnapshotBuilder.buildPacket(db, 1000L, 102L, "l013_shared_acc", "Alt102");
+    CrestInfo altDecoded = L013PartialCrestSnapshotBuilder.decode(altPacket).crestInfos().get(0);
+    check(
+        altDecoded.enhanceLevel() == 5 && altDecoded.growthStage() == 3,
+        "char 102 0xA78D roundtrip returns enhance=5 growth=3");
+    check(
+        scalar(db, "SELECT v FROM p9_traits WHERE owner=102 AND k='enhance:Crest_Star1'") == 5
+            && scalar(db, "SELECT v FROM p9_traits WHERE owner=102 AND k='growth:Crest_Star1'") == 3,
+        "char 102 p9_traits mirror synced with char 101");
+
+    // Char 102 executes 0x70E6 paid reset
+    DispatchResult reset =
+        L013CrestAdvancementHandler.dispatch(
+            db, root, 102L, buildResetPacket("Crest_Star1"), FIXED_CLOCK, "shared-reset-102");
+    check(reset.succeeded(), "char 102 0x70E6 reset succeeded");
+
+    // Both char 101 and char 102 0xA78D snapshots must have growthStage=0 and enhanceLevel=5
+    Packet mainAfterPacket =
+        L013PartialCrestSnapshotBuilder.buildPacket(db, 1000L, 101L, "l013_shared_acc", "Main101");
+    Packet altAfterPacket =
+        L013PartialCrestSnapshotBuilder.buildPacket(db, 1000L, 102L, "l013_shared_acc", "Alt102");
+    CrestInfo mainAfter = L013PartialCrestSnapshotBuilder.decode(mainAfterPacket).crestInfos().get(0);
+    CrestInfo altAfter = L013PartialCrestSnapshotBuilder.decode(altAfterPacket).crestInfos().get(0);
+    check(
+        mainAfter.enhanceLevel() == 5 && mainAfter.growthStage() == 0,
+        "char 101 0xA78D growthStage=0 enhanceLevel=5 after char 102 reset");
+    check(
+        altAfter.enhanceLevel() == 5 && altAfter.growthStage() == 0,
+        "char 102 0xA78D growthStage=0 enhanceLevel=5 after char 102 reset");
+    check(
+        scalar(db, "SELECT count(*) FROM p9_traits WHERE owner IN (101,102) AND k='growth:Crest_Star1'")
+            == 0,
+        "p9_traits growth mirror cleared for both char 101 and char 102");
+    check(
+        scalar(db, "SELECT v FROM p9_traits WHERE owner=101 AND k='enhance:Crest_Star1'") == 5
+            && scalar(db, "SELECT v FROM p9_traits WHERE owner=102 AND k='enhance:Crest_Star1'") == 5,
+        "p9_traits enhance mirror preserved for both char 101 and char 102");
   }
 
   private static void verifyZeroDrift(

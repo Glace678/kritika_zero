@@ -212,8 +212,10 @@ public final class L013PassiveCacheIsolationTest {
         "alt enhance power = 8.0");
     check(Double.compare(liveAlt.get(L013ScopedPassiveCache.STAT_CREST_GROWTH_POWER), 3.0) == 0,
         "alt growth power = 3.0");
-    check(Double.compare(liveMain.get(L013ScopedPassiveCache.STAT_CREST_ENHANCE_POWER), 20.0) == 0,
-        "main enhance power remains 20.0");
+    check(Double.compare(liveMain.get(L013ScopedPassiveCache.STAT_CREST_ENHANCE_POWER), 8.0) == 0,
+        "main enhance power synced to account value 8.0");
+    check(Double.compare(liveMain.get(L013ScopedPassiveCache.STAT_CREST_GROWTH_POWER), 3.0) == 0,
+        "main growth power synced to account value 3.0");
 
     // 模拟服务端重启：清空上游缓存并构造全新双层缓存实例重算
     CollectionPassiveService.invalidateAll();
