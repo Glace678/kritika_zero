@@ -16,6 +16,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -23,8 +24,10 @@ import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.zenith.AuctionEscrow;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase9Wire;
 import org.jfzr.session.Session;
@@ -593,6 +596,119 @@ public final class P12MarketAuditAntiWashRegression {
     }
   }
 
+  private static Packet signedWire0x3356(long displayedOid, int qty) {
+    byte[] payload = Phase9Wire.encode(onlineBuyRequest(displayedOid, qty));
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    int crc = 0;
+    byte[] header =
+        new PacketWriter()
+            .u16(FrameCodec.HEADER_LEN + body.length)
+            .u16(FrameCodec.HASH_NETSTREAM)
+            .u16(0x3356)
+            .bytes(payload)
+            .u8(0)
+            .toByteArray();
+    for (byte v : header) {
+      crc ^= (v & 255) << 8;
+      for (int i = 0; i < 8; i++) {
+        crc = ((crc << 1) ^ ((crc & 32768) != 0 ? 0x8005 : 0)) & 65535;
+      }
+    }
+    body[body.length - 2] = (byte) (crc >>> 8);
+    body[body.length - 1] = (byte) crc;
+    return new Packet(0x3356, body);
+  }
+
+  private static long[] snapshotThreePartyAssets(Database db) throws Exception {
+    return new long[] {
+        wallet(db, 101L)[0],
+        wallet(db, 102L)[0],
+        wallet(db, 201L)[0],
+        queryLong(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=101"),
+        queryLong(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=102"),
+        queryLong(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=201")
+    };
+  }
+
+  private static void testWire0x3356HardBlockRc1AndThreePartyConservation(Path dir)
+      throws Exception {
+    Path dbPath = dir.resolve("wire-0x3356-audit.db");
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    long fixedEpoch = 6_000L;
+    Clock clock = Clock.fixed(Instant.ofEpochSecond(fixedEpoch), ZoneOffset.UTC);
+    try (Database db = new Database(dbPath.toString(), SoloBalance.from(props))) {
+      seedFullSchema(db);
+      Phase9Endgame.install(db);
+      try (Connection conn = db.open()) {
+        P12MarketAudit.ensureAuditSchema(conn);
+      }
+      exec(db, "UPDATE game_character SET gold=500000 WHERE id IN (101, 102, 201)");
+      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) VALUES"
+          + "(101,0,0,9301,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0),"
+          + "(101,1,1,9302,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0),"
+          + "(101,0,0,9401,0,'Material_Ore_01',13,'LOW',100.0,10,0,3)");
+
+      Phase9Endgame aliceAlt = new Phase9Endgame(db, 102L, dir.toString(), clock);
+      Phase9Endgame bobMain = new Phase9Endgame(db, 201L, dir.toString(), clock);
+
+      // 1. 全品类挂单同账号买断：线协议 0x3356 返回 rc=1、三方资产零变动、审计表精确 +1 条
+      var fullListing = Phase9Auction.listItem(db, 101L, 0, 0, 1, 1000L, 100L, 1, fixedEpoch);
+      long fullOid = -AuctionMarket.FULL_LISTING_OFFSET - fullListing.listingId();
+      long[] snap1 = snapshotThreePartyAssets(db);
+      long auditBefore1 = queryLong(db, "SELECT COUNT(*) FROM p12_market_audit_log WHERE blocked=1");
+      Packet r1 = Phase9GameplayRouter.dispatch(aliceAlt, signedWire0x3356(fullOid, 1), null, 102, 1L);
+      check(new PacketReader(r1.body()).u32() == 1L, "wire 0x3356 same-account full buyout returns rc=1");
+      check(Arrays.equals(snap1, snapshotThreePartyAssets(db)),
+          "wire 0x3356 same-account full buyout preserves 3-party wallets and items");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_market_audit_log WHERE blocked=1") == auditBefore1 + 1L,
+          "wire 0x3356 same-account full buyout increments blocked audit count by exactly 1");
+
+      // 2. 材料托管挂单同账号买断：线协议 0x3356 返回 rc=1、三方资产零变动、审计表精确 +1 条
+      long matRow = queryLong(db, "SELECT id FROM character_inventory WHERE character_id=101 AND item_serial=9401");
+      long escrowOid;
+      try (Connection conn = db.open()) {
+        AuctionEscrow.register(conn, 101L, matRow, 5, 200L, fixedEpoch + 3600L);
+        escrowOid = queryLong(db, "SELECT oid FROM p9_trades WHERE owner=101 ORDER BY oid DESC LIMIT 1");
+      }
+      long[] snap2 = snapshotThreePartyAssets(db);
+      long auditBefore2 = queryLong(db, "SELECT COUNT(*) FROM p12_market_audit_log WHERE blocked=1");
+      Packet r2 = Phase9GameplayRouter.dispatch(aliceAlt, signedWire0x3356(-escrowOid, 2), null, 102, 2L);
+      check(new PacketReader(r2.body()).u32() == 1L, "wire 0x3356 same-account escrow buyout returns rc=1");
+      check(Arrays.equals(snap2, snapshotThreePartyAssets(db)),
+          "wire 0x3356 same-account escrow buyout preserves 3-party wallets and items");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_market_audit_log WHERE blocked=1") == auditBefore2 + 1L,
+          "wire 0x3356 same-account escrow buyout increments blocked audit count by exactly 1");
+
+      // 3. hardBlockPriceRatio=5.0 下 100 倍异常价硬拦截：线协议 0x3356 返回 rc=1、三方资产零变动、审计表精确 +1 条
+      Packet baseReply = Phase9GameplayRouter.dispatch(bobMain, signedWire0x3356(fullOid, 1), null, 201, 3L);
+      check(new PacketReader(baseReply.body()).u32() == 0L, "wire 0x3356 baseline deal establishes 1000 reference price");
+      var extremeListing = Phase9Auction.listItem(db, 101L, 0, 1, 1, 100_000L, 100L, 1, fixedEpoch);
+      long extremeOid = -AuctionMarket.FULL_LISTING_OFFSET - extremeListing.listingId();
+      long[] snap3 = snapshotThreePartyAssets(db);
+      long auditBefore3 = queryLong(db, "SELECT COUNT(*) FROM p12_market_audit_log WHERE blocked=1");
+      System.setProperty(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP, "5.0");
+      try {
+        Packet r3 = Phase9GameplayRouter.dispatch(bobMain, signedWire0x3356(extremeOid, 1), null, 201, 4L);
+        check(new PacketReader(r3.body()).u32() == 1L, "wire 0x3356 100x abnormal price hard-block returns rc=1");
+      } finally {
+        System.clearProperty(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP);
+      }
+      check(Arrays.equals(snap3, snapshotThreePartyAssets(db)),
+          "wire 0x3356 100x abnormal price hard-block preserves 3-party wallets and items");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_market_audit_log WHERE blocked=1") == auditBefore3 + 1L,
+          "wire 0x3356 100x abnormal price hard-block increments blocked audit count by exactly 1");
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='ABNORMAL_PRICE'"
+              + " AND channel='AUCTION_BUYOUT' AND ref_id=? AND seller_id=101 AND buyer_id=201"
+              + " AND item_id='Equip_Blade_01' AND unit_price=100000 AND reference_price=1000"
+              + " AND deviation_ratio>=99.9 AND blocked=1",
+          extremeListing.listingId()) == 1L,
+          "wire 0x3356 100x abnormal price hard-block records exact deviation details");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-p12-market-audit-");
     testFailClosedAndTtlCache(dir);
@@ -600,6 +716,7 @@ public final class P12MarketAuditAntiWashRegression {
     testAbnormalDealPriceAudit(dir);
     testConservationPatrolDetectsViolations(dir);
     testOnlineMarketBuyoutRollbackAuditAndCacheInvalidation(dir);
+    testWire0x3356HardBlockRc1AndThreePartyConservation(dir);
     System.out.println("PASS P12MarketAuditAntiWashRegression assertions=" + assertions);
   }
 }

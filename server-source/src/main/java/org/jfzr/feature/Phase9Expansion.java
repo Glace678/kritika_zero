@@ -324,17 +324,11 @@ final class Phase9Expansion {
       }
       return result;
     } catch (P12MarketAudit.SameAccountTradeException blocked) {
-      P12MarketAudit.recordAuditEvent(
-          game.db, "SAME_ACCOUNT_BLOCK", blocked.channel(), blocked.refId(),
-          blocked.sellerId(), blocked.buyerId(), "", 0L, 0L, 0.0, true,
-          "same-account auction buyout blocked");
+      P12MarketAudit.recordSameAccountBlocked(
+          game.db, blocked, "same-account auction buyout blocked");
       throw blocked;
     } catch (P12MarketAudit.AbnormalPriceBlockedException blocked) {
-      P12MarketAudit.recordAuditEvent(
-          game.db, "ABNORMAL_PRICE", blocked.channel(), blocked.refId(),
-          blocked.sellerId(), blocked.buyerId(), blocked.itemId(),
-          blocked.unitPrice(), blocked.referencePrice(), blocked.deviationRatio(), true,
-          "hard-blocked by price deviation threshold");
+      P12MarketAudit.recordAbnormalPriceBlocked(game.db, blocked);
       throw blocked;
     }
   }

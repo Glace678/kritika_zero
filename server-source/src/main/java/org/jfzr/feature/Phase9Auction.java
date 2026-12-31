@@ -248,13 +248,10 @@ public final class Phase9Auction {
       return TradeModels.runImmediate(
           db, conn -> executeBid(conn, bidderId, listingId, bidAmount, nowSec));
     } catch (P12MarketAudit.SameAccountTradeException blocked) {
-      P12MarketAudit.recordAuditEvent(
-          db, "SAME_ACCOUNT_BLOCK", blocked.channel(), blocked.refId(),
-          blocked.sellerId(), blocked.buyerId(), "", 0L, 0L, 0.0, true,
-          "same-account auction bid blocked");
+      P12MarketAudit.recordSameAccountBlocked(db, blocked, "same-account auction bid blocked");
       throw blocked;
     } catch (P12MarketAudit.AbnormalPriceBlockedException blocked) {
-      recordAbnormalPriceBlocked(db, blocked);
+      P12MarketAudit.recordAbnormalPriceBlocked(db, blocked);
       throw blocked;
     }
   }
@@ -336,24 +333,12 @@ public final class Phase9Auction {
       P12MarketAudit.clearArbitrageCache(db);
       return settlement;
     } catch (P12MarketAudit.SameAccountTradeException blocked) {
-      P12MarketAudit.recordAuditEvent(
-          db, "SAME_ACCOUNT_BLOCK", blocked.channel(), blocked.refId(),
-          blocked.sellerId(), blocked.buyerId(), "", 0L, 0L, 0.0, true,
-          "same-account auction buyout blocked");
+      P12MarketAudit.recordSameAccountBlocked(db, blocked, "same-account auction buyout blocked");
       throw blocked;
     } catch (P12MarketAudit.AbnormalPriceBlockedException blocked) {
-      recordAbnormalPriceBlocked(db, blocked);
+      P12MarketAudit.recordAbnormalPriceBlocked(db, blocked);
       throw blocked;
     }
-  }
-
-  private static void recordAbnormalPriceBlocked(
-      Database db, P12MarketAudit.AbnormalPriceBlockedException blocked) {
-    P12MarketAudit.recordAuditEvent(
-        db, "ABNORMAL_PRICE", blocked.channel(), blocked.refId(),
-        blocked.sellerId(), blocked.buyerId(), blocked.itemId(),
-        blocked.unitPrice(), blocked.referencePrice(), blocked.deviationRatio(), true,
-        "hard-blocked by price deviation threshold");
   }
 
   private record PriceDeviation(long unitPrice, long referencePrice, double ratio) {}
@@ -656,7 +641,7 @@ public final class Phase9Auction {
       SingleOutcome outcome =
           TradeModels.runImmediate(db, conn -> settleSingleExpired(conn, candidate.listingId(), nowSec));
       if (outcome.blockedAudit() != null) {
-        recordAbnormalPriceBlocked(db, outcome.blockedAudit());
+        P12MarketAudit.recordAbnormalPriceBlocked(db, outcome.blockedAudit());
       }
       return outcome;
     } catch (Exception failure) {
