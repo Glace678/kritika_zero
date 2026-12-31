@@ -288,13 +288,16 @@ final class CashShopCatalogPolicy {
     if (product == null
         || product.onShelf() != 1
         || product.isCashUsable() != 1
-        || product.price() <= 0) {
+        || effectivePrice(product.price(), product.discountPrice()) <= 0) {
       return false;
     }
-    if (product.usableClass() != 0 && roleClass > 0 && product.usableClass() != roleClass) {
+    if (product.usableClass() != 0 && product.usableClass() != roleClass) {
       return false;
     }
     if (product.purchaseInterval() != 0) {
+      return false;
+    }
+    if (product.limitProductCount() < 0) {
       return false;
     }
     if (product.limitProductCount() > 0 && product.soldCount() >= product.limitProductCount()) {
@@ -324,7 +327,10 @@ final class CashShopCatalogPolicy {
       int roleLimit,
       int accountLimit)
       throws SQLException {
-    if (roleLimit <= 0 && accountLimit <= 0) {
+    if (roleLimit < 0 || accountLimit < 0) {
+      return false;
+    }
+    if (roleLimit == 0 && accountLimit == 0) {
       return true;
     }
     String sql =
@@ -352,7 +358,7 @@ final class CashShopCatalogPolicy {
     String sql =
         "UPDATE cash_product SET sold_count = COALESCE(sold_count, 0) + 1"
             + " WHERE product_id = ?"
-            + " AND (COALESCE(limit_product_count, 0) <= 0"
+            + " AND (COALESCE(limit_product_count, 0) = 0"
             + " OR COALESCE(sold_count, 0) < limit_product_count)";
     try (var statement = connection.prepareStatement(sql)) {
       statement.setString(1, productId);
