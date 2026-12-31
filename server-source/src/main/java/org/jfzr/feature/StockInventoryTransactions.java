@@ -17,6 +17,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.InventoryDao;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
@@ -453,15 +454,12 @@ final class StockInventoryTransactions {
 
   private static long countOwnedItemInTx(Connection connection, int characterId, String itemId)
       throws SQLException {
-    String sql =
-        "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory "
-            + "WHERE character_id = ? AND item_id = ?";
-    try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setInt(1, characterId);
-      query.setString(2, itemId);
-      try (ResultSet rows = query.executeQuery()) {
-        return rows.next() ? rows.getLong(1) : 0L;
-      }
+    try {
+      return RewardInventory.totalCount(connection, characterId, itemId);
+    } catch (SQLException failure) {
+      throw failure;
+    } catch (Exception failure) {
+      throw new SQLException("Failed to count owned items for item " + itemId, failure);
     }
   }
 
