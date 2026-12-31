@@ -24,7 +24,6 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.RolePartialNativeCodec;
 import org.jfzr.protocol.RoleSnapshotProjector;
-import org.jfzr.protocol.StatusBundleCodec;
 
 public final class L014TitleLifecycleGuardTest {
   private static final long BASE_NOW = 1_760_000_000L;
@@ -316,22 +315,15 @@ public final class L014TitleLifecycleGuardTest {
       check(
           firstResult.prunedTitleIds().equals(List.of("Title_3600Sec")),
           "0x9484 必须即时卸载过期槽位 Title_3600Sec");
-      check(firstResult.packets().size() == 2, "0x9484 卸载后必须返回 8002 + 0x221A 两个同步帧");
+      check(firstResult.requiresFullStatusPublish(), "Connection 重载卸载后必须标记 requiresFullStatusPublish=true");
+      check(firstResult.packets().size() == 1, "Connection 重载仅返回 8002 帧，禁止构造残缺 0x221A 覆盖面板");
       check(
           firstResult.packets().get(0).opcode() == L014TitleSyncCoordinator.OPCODE_SELECTED_TITLES,
-          "第 1 帧必须为 0x1F42 (8002)");
-      check(
-          firstResult.packets().get(1).opcode() == L014TitleSyncCoordinator.OPCODE_STATUS_BUNDLE,
-          "第 2 帧必须为 0x221A (8730)");
+          "唯一同步帧必须为 0x1F42 (8002)");
 
       var decoded8002 =
           RolePartialNativeCodec.decode(8002, firstResult.packets().get(0).body());
       check(decoded8002.opcode() == 8002, "8002 帧必须可被 RolePartialNativeCodec 正确解码");
-
-      var decodedStatus = StatusBundleCodec.parse(firstResult.packets().get(1).body());
-      double syncedAp =
-          decodedStatus.values().getOrDefault(StatusBundleCodec.statusKey("AttackPower"), 0.0);
-      check(Double.compare(syncedAp, 100.0) == 0, "0x221A 刷新后 AttackPower 必须回落至 100.0");
 
       double powerAfter = PlayerStatusCalculator.zenithPower(firstResult.activeBonuses());
       check(

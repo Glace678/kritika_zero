@@ -2,8 +2,10 @@
 
 ## 1. Scope & File-Lock Compliance
 - **Isolated package**: `org.jfzr.expansion.l014` (`L014TitleMetaGuard.java`, `L014TitleSyncCoordinator.java`)
-- **Regression test**: `server-source/src/test/java/org/jfzr/expansion/L014TitleLifecycleGuardTest.java`
-- **Zero-conflict guarantee**: No existing `.java` files modified; Astra off-limits files (`DailyTimer.java`, `QuestAuxiliaryDao.java`) remain untouched.
+- **Regression tests**:
+  - `server-source/src/test/java/org/jfzr/expansion/L014TitleLifecycleGuardTest.java`
+  - `server-source/src/test/java/org/jfzr/expansion/L014TitleSyncAndMetaGuardTest.java`
+- **Zero-conflict guarantee**: No existing `.java` files modified; Astra off-limits files (`DailyTimer.java`, `QuestAuxiliaryDao.java`, `TitleLifecycle.java`, `P12ProgressionMiscService.java`) remain untouched.
 
 ## 2. Next-Day Wiring Points
 
@@ -17,6 +19,7 @@
     L014TitleMetaGuard.saveTitleMeta(
         conn, owner, titleId, def, System.currentTimeMillis() / 1000L);
     ```
+  - All saturation caps (`addClamped`, `parsePeriodExpiry`, `upsertTitleMeta`) are aligned to `TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC` (`Long.MAX_VALUE / 1000L`) to prevent downstream millisecond overflow.
   - Remove legacy `QuestAuxiliaryDao.parsePeriodExpiry`.
 
 ### 2.2 `QuestAuxiliarySync.java` (lines 56-62) & `QuestAuxiliaryCodec.java` (lines 16-34)
@@ -35,18 +38,19 @@
 - **Current issue**:
   - `"TitleSystem"` (`0x9484`) only writes `title_expired_checked=CHECKED` without calling `TitleSelection.pruneExpiredAt` or refreshing `8002` + `0x221A`, causing up to 60s delay.
 - **Wiring target**:
-  - Hold a shared `L014TitleSyncCoordinator` instance (default 5-second per-character debounce).
+  - Hold a shared `L014TitleSyncCoordinator` instance (bounded LRU throttle table, default 8192 entries; 5-second debounce after real prune, 1-second debounce on same-second empty probes so a pre-expiry probe 1s earlier never blocks expiry pruning, with automatic clock-rollback recovery).
   - On `"TitleSystem"` (`0x9484`), invoke:
     ```java
     titleSyncCoordinator.handleTitleExpired0x9484(
         gameContext, clientSession, Instant.now().getEpochSecond());
     ```
-  - Only when expired slots are actually pruned will `8002` and `0x221A` (`ActorEquipmentStatusSync.publish`) be dispatched, preventing client-forged `0x9484` refresh storms.
+  - Only when expired slots are actually pruned will `8002` and full `0x221A` (`ActorEquipmentStatusSync.publish`) be dispatched, preventing client-forged `0x9484` refresh storms.
+  - Lower-level `Database`/`Connection` overloads reuse the caller's `Connection` directly via SQLite `SAVEPOINT` (safe inside outer `WriteTxn` and `:memory:` DBs), never construct partial `0x221A` `StatusBundle` packets, and return `requiresFullStatusPublish = true` when the session layer must publish full stats via `ActorEquipmentStatusSync.publish`.
 
 ## 3. Verification Commands
 ```bash
 JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
-# Compile & run L014TitleLifecycleGuardTest, TitleLifecycleFailClosedRegression, LoopG09TitleSnapshotCombatPowerRegression
+# Compile & run L014TitleSyncAndMetaGuardTest, L014TitleLifecycleGuardTest, TitleLifecycleFailClosedRegression, LoopG09TitleSnapshotCombatPowerRegression
 ```
 
 ---

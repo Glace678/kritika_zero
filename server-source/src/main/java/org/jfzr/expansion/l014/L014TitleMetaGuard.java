@@ -11,6 +11,7 @@ import java.sql.SQLException;
 import java.util.List;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
 import org.jfzr.data.dao.QuestRulesDao;
+import org.jfzr.feature.TitleLifecycle;
 
 public final class L014TitleMetaGuard {
   public static final long MISSING_TIMED_EXPIRY = -1L;
@@ -59,7 +60,9 @@ public final class L014TitleMetaGuard {
     }
     long days = readPositiveNumber(periodNode, "Days");
     if (days > 0L) {
-      long duration = days > Long.MAX_VALUE / SECONDS_PER_DAY ? Long.MAX_VALUE : days * SECONDS_PER_DAY;
+      long maxDays = TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC / SECONDS_PER_DAY;
+      long duration =
+          days > maxDays ? TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC : days * SECONDS_PER_DAY;
       return addClamped(nowEpochSec, duration);
     }
     String text = periodNode.text().trim();
@@ -107,19 +110,21 @@ public final class L014TitleMetaGuard {
     if (expiresAt < 0L) {
       throw new IllegalArgumentException("Invalid title expiry: " + expiresAt);
     }
+    long safeExpiresAt = Math.min(expiresAt, TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC);
     List<String> safeEvents = eventOptions == null ? List.of() : eventOptions;
-    executeGuardedUpsert(conn, characterId, titleId, safeEvents, expiresAt);
+    executeGuardedUpsert(conn, characterId, titleId, safeEvents, safeExpiresAt);
   }
 
   private static void executeGuardedUpsert(
       Connection conn, long characterId, String titleId, List<String> events, long expiresAt)
       throws SQLException {
+    long safeExpiresAt = Math.min(expiresAt, TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC);
     QuestAuxiliaryDao.ensureExtSchema(conn);
     try (PreparedStatement ps = conn.prepareStatement(UPSERT_META_SQL)) {
       ps.setLong(1, characterId);
       ps.setString(2, titleId);
       ps.setString(3, String.join("|", events));
-      ps.setLong(4, expiresAt);
+      ps.setLong(4, safeExpiresAt);
       ps.executeUpdate();
     }
   }
@@ -153,7 +158,7 @@ public final class L014TitleMetaGuard {
     try {
       long raw = Long.parseLong(text);
       if (raw > EPOCH_THRESHOLD_SEC) {
-        return raw;
+        return Math.min(raw, TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC);
       }
       return addClamped(nowEpochSec, raw);
     } catch (NumberFormatException overflow) {
@@ -162,8 +167,9 @@ public final class L014TitleMetaGuard {
   }
 
   private static long addClamped(long base, long delta) {
-    if (base > Long.MAX_VALUE - delta) {
-      return Long.MAX_VALUE;
+    if (base >= TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC
+        || delta >= TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC - base) {
+      return TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC;
     }
     return base + delta;
   }
