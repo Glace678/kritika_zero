@@ -373,7 +373,7 @@ public final class Session {
       }
       if (account.isBlank() || role == null || role.accountId() <= 0
           || role.id() <= 0 || role.id() > Integer.MAX_VALUE
-          || role.slot() < 0 || role.slot() >= CharacterDao.MAX_ROLE_PER_ACCOUNT) {
+          || role.slot() < 0 || role.slot() >= CharacterDao.MAX_TOTAL_ROLE_SLOTS) {
         throw new IllegalArgumentException("Invalid character seat");
       }
       if (this.accountId > 0L && role.accountId() != this.accountId) {

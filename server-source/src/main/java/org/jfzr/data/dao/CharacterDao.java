@@ -35,6 +35,7 @@ public final class CharacterDao {
   public static final int DELETE_GRACE_HOURS = 72;
   public static final int MAX_ROLE_PER_ACCOUNT = 8;
   public static final int MAX_EXTRA_ROLE_SLOTS = 8;
+  public static final int MAX_TOTAL_ROLE_SLOTS = MAX_ROLE_PER_ACCOUNT + MAX_EXTRA_ROLE_SLOTS;
 
   public CharacterDao(Database inputDb) {
     this.db = inputDb;
