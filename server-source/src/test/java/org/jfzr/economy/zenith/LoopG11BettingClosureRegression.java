@@ -64,6 +64,7 @@ public final class LoopG11BettingClosureRegression {
     s.accountId(accountId);
     s.playerSerial(charId * 10);
     s.account(name);
+    s.villageEntry(true);
     return s;
   }
 
@@ -834,6 +835,7 @@ public final class LoopG11BettingClosureRegression {
       onlineAlice.accountId(1L);
       onlineAlice.playerSerial(1010);
       onlineAlice.account("Alice");
+      onlineAlice.villageEntry(true);
       byte[] p8 = new PacketWriter().u32(1).u32(100).toByteArray();
       byte[] p12 = new PacketWriter().u32(1).u32(0).u32(200).toByteArray();
       byte[] p16 = new PacketWriter().u32(1).u32(0).u64(300L).toByteArray();
@@ -1051,6 +1053,139 @@ public final class LoopG11BettingClosureRegression {
     verifyJournalBalanced(db);
   }
 
+  private static long ledgerAccountNet(Database db, String account) throws Exception {
+    return queryLong(db,
+        "SELECT COALESCE(SUM(CASE WHEN sink_account = ? AND side = 1 THEN delta_amount"
+            + " WHEN source_account = ? AND side = -1 THEN delta_amount ELSE 0 END), 0)"
+            + " FROM economy_double_entry_journal",
+        account, account);
+  }
+
+  private static long orphanSystemBalance(Database db) throws Exception {
+    long exists = queryLong(db,
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'economy_system_account'");
+    if (exists == 0L) {
+      return 0L;
+    }
+    return queryLong(db,
+        "SELECT COALESCE(SUM(balance), 0) FROM economy_system_account"
+            + " WHERE account = 'system:orphan_escrow' AND asset = 'GOLD'");
+  }
+
+  private static void verifyProbe3OrphanTicketForfeitClosure() throws Exception {
+    Path dir = Files.createTempDirectory("loop-g11-probe3-orphan-");
+    Path dbPath = dir.resolve("probe3.db");
+    try (Database db = new Database(dbPath.toString())) {
+      try {
+        seedSchema(db);
+        P12WaveStateDao dao = new P12WaveStateDao(db);
+        Session alice = makeSession(101, 1L, "Alice");
+        Session bob = makeSession(102, 2L, "Bob");
+        Session carol = makeSession(103, 3L, "Carol");
+
+        // Case 1 (PROBE 3 exact): Alice bets 5000 in round 201, soft-deleted before settle -> pool 5000 -> 0
+        P12EconomyService.openBettingRound(dao, 201, System.currentTimeMillis() + 60_000L, 0);
+        check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+            new PacketWriter().u32(1).u32(5000).toByteArray())) == 0,
+            "PROBE3 Alice bets 5000 on opt1 in round 201");
+        check(ledgerAccountNet(db, "betting:round:201") == 5000L,
+            "PROBE3 betting:round:201 holds 5000 before settlement");
+        exec(db, "UPDATE game_character SET delete_at = '2026-12-30T00:00:00Z' WHERE id = 101");
+        long orphanSysBefore = orphanSystemBalance(db);
+        long orphanNetBefore = ledgerAccountNet(db, "system:orphan_escrow");
+
+        P12EconomyService.settleBettingRound(dao, 201, 1, "Probe3Champ");
+
+        check(ledgerAccountNet(db, "betting:round:201") == 0L,
+            "PROBE3 betting:round:201 drained from 5000 to 0 after orphan forfeit");
+        check(orphanSystemBalance(db) - orphanSysBefore == 5000L,
+            "PROBE3 economy_system_account system:orphan_escrow increased by exact 5000");
+        check(ledgerAccountNet(db, "system:orphan_escrow") - orphanNetBefore == 5000L,
+            "PROBE3 journal system:orphan_escrow increased by exact 5000");
+        check(queryLong(db, "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = 201 AND status = 'FORFEITED'") == 1L,
+            "PROBE3 soft-deleted winner ticket marked FORFEITED");
+        check(!P12EconomyService.hasPendingBettingTickets(dao, 101L),
+            "PROBE3 forfeited orphan ticket no longer pending");
+        try (Connection conn = db.open()) {
+          check(P12EconomyService.forfeitOrphanTicketsForRound(conn, 201L) == 0L,
+              "PROBE3 repeat forfeitOrphanTicketsForRound is idempotent (0 forfeited)");
+        }
+        // Restoring delete_at after terminal settlement must not allow double-claim
+        long aliceGoldAfterDelete = goldOf(db, 101);
+        exec(db, "UPDATE game_character SET delete_at = NULL WHERE id = 101");
+        check(Boolean.FALSE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+            .get("IsSucceeded")), "PROBE3 restored character cannot double-claim forfeited ticket");
+        check(goldOf(db, 101) == aliceGoldAfterDelete,
+            "PROBE3 restored character wallet unchanged after rejected double-claim");
+        verifyJournalBalanced(db);
+        check(P12EconomyService.runConservationPatrol(dao).passed(),
+            "PROBE3 conservation patrol passes after round 201 orphan forfeit");
+
+        // Case 2: Mixed alive winner (Alice) + soft-deleted winner (Bob) + hard-deleted loser (Carol), fee 5%
+        long aliceGoldBefore202 = goldOf(db, 101);
+        P12EconomyService.openBettingRound(dao, 202, System.currentTimeMillis() + 60_000L, 500);
+        check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+            new PacketWriter().u32(1).u32(1000).toByteArray())) == 0, "round 202 Alice bets 1000 opt1");
+        check(resultCode(dispatch(db, bob, P12EconomyService.OP_BETTING_REQUEST,
+            new PacketWriter().u32(1).u32(1000).toByteArray())) == 0, "round 202 Bob bets 1000 opt1");
+        check(resultCode(dispatch(db, carol, P12EconomyService.OP_BETTING_REQUEST,
+            new PacketWriter().u32(2).u32(2000).toByteArray())) == 0, "round 202 Carol bets 2000 opt2");
+        exec(db, "UPDATE game_character SET delete_at = '2026-12-30T00:00:00Z' WHERE id = 102");
+        exec(db, "DELETE FROM game_character WHERE id = 103");
+
+        long orphanBefore202 = orphanSystemBalance(db);
+        P12EconomyService.settleBettingRound(dao, 202, 1, "MixedChamp");
+        check(orphanSystemBalance(db) - orphanBefore202 == 1900L,
+            "round 202 soft-deleted winner Bob share 1900 forfeited to system:orphan_escrow");
+        check(queryLong(db, "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = 202 AND character_id = 103 AND status = 'LOST'") == 1L,
+            "round 202 hard-deleted loser Carol ticket settled as LOST");
+        check(ledgerAccountNet(db, "betting:round:202") == 2100L,
+            "round 202 pool retains Alice 1900 share + 200 fee before Alice claim");
+        check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+            .get("IsSucceeded")), "round 202 alive winner Alice claims unaffected");
+        check(goldOf(db, 101) == aliceGoldBefore202 - 1000L + 1900L,
+            "round 202 Alice received exact 1900 payout");
+        check(ledgerAccountNet(db, "betting:round:202") == 200L,
+            "round 202 pool retains exact 200 fee after alive claim and orphan forfeit");
+
+        // Case 3: Post-settlement hard-delete on zero-winner round cleared by direct forfeitOrphanTicketsForRound
+        exec(db, "UPDATE game_character SET delete_at = NULL WHERE id = 102");
+        long aliceGoldBefore203 = goldOf(db, 101);
+        P12EconomyService.openBettingRound(dao, 203, System.currentTimeMillis() + 60_000L, 500);
+        check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+            new PacketWriter().u32(1).u32(1000).toByteArray())) == 0, "round 203 Alice bets 1000 opt1");
+        check(resultCode(dispatch(db, bob, P12EconomyService.OP_BETTING_REQUEST,
+            new PacketWriter().u32(2).u32(2000).toByteArray())) == 0, "round 203 Bob bets 2000 opt2");
+        P12EconomyService.settleBettingRound(dao, 203, 9, "ZeroWinnerPostDelete");
+        check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+            .get("IsSucceeded")), "round 203 alive Alice claims 1000 refund");
+        check(goldOf(db, 101) == aliceGoldBefore203, "round 203 Alice receives full 1000 refund");
+        exec(db, "DELETE FROM game_character WHERE id = 102");
+
+        long orphanBefore203 = orphanSystemBalance(db);
+        long forfeited203;
+        try (Connection conn = db.open()) {
+          forfeited203 = P12EconomyService.forfeitOrphanTicketsForRound(conn, 203L);
+        }
+        check(forfeited203 == 2000L, "round 203 post-settlement hard-deleted Bob refund 2000 forfeited");
+        check(ledgerAccountNet(db, "betting:round:203") == 0L,
+            "round 203 pool balance drains to 0 after post-settlement orphan forfeit");
+        check(orphanSystemBalance(db) - orphanBefore203 == 2000L,
+            "round 203 system:orphan_escrow increased by exact 2000");
+        verifyJournalBalanced(db);
+        check(P12EconomyService.runConservationPatrol(dao).passed(),
+            "conservation patrol passes across all PROBE 3 orphan scenarios");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     String prevStockSync = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
     System.clearProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
@@ -1077,6 +1212,7 @@ public final class LoopG11BettingClosureRegression {
         verifyOnlineEnvelopeAndReplayProtection(db, dao);
         verifyCrossPathUnifiedPoolFallbackAndIdempotency(db, dao);
         verifyRoundImmutabilityAndSoftDeleteGuard(db, dao);
+        verifyProbe3OrphanTicketForfeitClosure();
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }

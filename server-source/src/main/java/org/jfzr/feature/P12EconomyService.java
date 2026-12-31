@@ -34,8 +34,11 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class P12EconomyService {
+  private static final Logger LOG = LoggerFactory.getLogger(P12EconomyService.class);
   public static final int OP_CASH_EXCHANGE_UNREGISTER = 0x057A;
   public static final int OP_CASH_EXCHANGE_MY_LIST = 0xB13B;
   public static final int OP_CASH_EXCHANGE_REGISTER = 0xBB33;
@@ -96,7 +99,7 @@ public final class P12EconomyService {
   private static final int MAX_BET_TICKETS_PER_ROUND = 10;
   private static final long MAX_BET_STAKE = 10_000_000L;
   private static final int MAX_BETTING_PAYLOAD_BYTES = 4096;
-  private static final String VALID_TICKET_STATUS_SQL = "('PLACED','CLAIMED','LOST','REFUNDED')";
+  private static final String VALID_TICKET_STATUS_SQL = "('PLACED','CLAIMED','LOST','REFUNDED','FORFEITED')";
   public static final int BETTING_CASE_ENTRY_TYPE16 = OpcodeHash.hash16("Apple::BettingCaseInfo");
   public static final int GUILD_COMP_BETTING_INFO_TYPE16 =
       OpcodeHash.hash16("Apple::GuildCompetitionBettingInfo");
@@ -333,6 +336,7 @@ public final class P12EconomyService {
           throw new BusinessRejectionException("Betting pool conservation check failed on settlement");
         }
       }
+      int updated;
       try (PreparedStatement ps = conn.prepareStatement(
           "UPDATE p12_betting_round SET state = 'SETTLED', winning_option = ?, win_player_name = ?,"
               + " settled_total_pool = ?, settled_win_pool = ?, updated_at = ?"
@@ -343,10 +347,133 @@ public final class P12EconomyService {
         ps.setLong(4, pools[1]);
         ps.setLong(5, System.currentTimeMillis());
         ps.setInt(6, roundId);
-        ps.executeUpdate();
+        updated = ps.executeUpdate();
+      }
+      if (updated == 1) {
+        forfeitOrphanTicketsForRound(conn, roundId);
       }
       return null;
     });
+  }
+
+  public static long forfeitOrphanTicketsForRound(Connection conn, long roundId) throws SQLException {
+    Objects.requireNonNull(conn, "connection");
+    if (roundId <= 0L || roundId > Integer.MAX_VALUE) {
+      return 0L;
+    }
+    if (!TradeModels.tableExists(conn, "p12_betting_round")
+        || !TradeModels.tableExists(conn, "p12_betting_ticket")
+        || !TradeModels.tableExists(conn, "game_character")) {
+      return 0L;
+    }
+    int roundIdInt = (int) roundId;
+    BettingRound round = loadBettingRoundById(conn, roundIdInt);
+    if (round == null || !"SETTLED".equals(round.state())) {
+      return 0L;
+    }
+    List<long[]> orphans = loadOrphanPlacedTickets(conn, roundIdInt);
+    if (orphans.isEmpty()) {
+      return 0L;
+    }
+    long[] pools = resolveSettledRoundPools(conn, round);
+    long totalPool = pools[0];
+    long winPool = pools[1];
+    long distributable = computeDistributablePool(totalPool, round.feeBps());
+    boolean refundAll = winPool == 0L && totalPool > 0L;
+    long feeCollected = winPool == 0L ? 0L : Math.subtractExact(totalPool, distributable);
+    long priorPayout = P12MarketAudit.queryRoundJournalPayout(conn, roundIdInt);
+    long totalForfeited = 0L;
+    long now = System.currentTimeMillis();
+    for (long[] ticket : orphans) {
+      long forfeited = forfeitSingleOrphanTicketInTx(
+          conn, roundIdInt, ticket, round.winningOption(), refundAll, totalPool,
+          distributable, winPool, feeCollected, priorPayout, now);
+      if (forfeited > 0L) {
+        priorPayout = Math.addExact(priorPayout, forfeited);
+        totalForfeited = Math.addExact(totalForfeited, forfeited);
+      }
+    }
+    return totalForfeited;
+  }
+
+  private static List<long[]> loadOrphanPlacedTickets(Connection conn, int roundId) throws SQLException {
+    boolean hasDeleteAt = hasColumn(conn, "game_character", "delete_at");
+    String orphanFilter = hasDeleteAt
+        ? "(c.id IS NULL OR c.delete_at IS NOT NULL)"
+        : "c.id IS NULL";
+    String sql = "SELECT t.ticket_id, t.character_id, t.option_id, t.stake"
+        + " FROM p12_betting_ticket t"
+        + " LEFT JOIN game_character c ON c.id = t.character_id"
+        + " WHERE t.round_id = ? AND t.status = 'PLACED' AND " + orphanFilter
+        + " ORDER BY t.ticket_id ASC";
+    List<long[]> out = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roundId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          out.add(new long[] {rs.getLong(1), rs.getLong(2), rs.getInt(3), rs.getLong(4)});
+        }
+      }
+    }
+    return out;
+  }
+
+  private static long forfeitSingleOrphanTicketInTx(
+      Connection conn, int roundId, long[] ticket, int winOpt, boolean refundAll,
+      long totalPool, long distributable, long winPool, long feeCollected,
+      long priorPayout, long now) throws SQLException {
+    long ticketId = ticket[0];
+    long charId = ticket[1];
+    int optionId = (int) ticket[2];
+    long stake = ticket[3];
+    boolean won = !refundAll && optionId == winOpt && winPool > 0L;
+    String nextStatus = (refundAll || won) ? "FORFEITED" : "LOST";
+    try (PreparedStatement up = conn.prepareStatement(
+        "UPDATE p12_betting_ticket SET status = ?, updated_at = ? WHERE ticket_id = ? AND status = 'PLACED'")) {
+      up.setString(1, nextStatus);
+      up.setLong(2, now);
+      up.setLong(3, ticketId);
+      if (up.executeUpdate() != 1) {
+        return 0L;
+      }
+    }
+    long forfeitAmount = 0L;
+    if (refundAll) {
+      forfeitAmount = stake;
+    } else if (won) {
+      forfeitAmount = computeTicketPayout(stake, distributable, winPool);
+    }
+    if (forfeitAmount > 0L) {
+      long cumulativePayout = Math.addExact(priorPayout, forfeitAmount);
+      if (!P12MarketAudit.verifyBettingPoolConservation(totalPool, cumulativePayout, feeCollected)) {
+        throw new BusinessRejectionException("Betting pool conservation check failed on orphan forfeit");
+      }
+      recordBettingOrphanForfeitLedgerInTx(conn, roundId, ticketId, forfeitAmount);
+    }
+    LOG.warn(
+        "[p12-betting] event=ORPHAN_TICKET_FORFEITED roundId={} ticketId={} charId={} amount={} status={}",
+        roundId, ticketId, charId, forfeitAmount, nextStatus);
+    return forfeitAmount;
+  }
+
+  private static void recordBettingOrphanForfeitLedgerInTx(
+      Connection conn, int roundId, long ticketId, long amount) throws SQLException {
+    if (!UnifiedGameLedgerRepository.enabled()) {
+      return;
+    }
+    String poolAccount = bettingPoolAccount(roundId);
+    long poolBalance = queryBettingPoolBalance(conn, poolAccount);
+    if (poolBalance < amount) {
+      throw new BusinessRejectionException("Insufficient betting pool balance");
+    }
+    String requestKey = "bet:orphan:" + roundId + ":" + ticketId;
+    var ledger = new UnifiedGameLedgerRepository(conn, OP_BETTING_REWARD, requestKey);
+    long remaining = amount;
+    while (remaining > 0L) {
+      long chunk = Math.min(remaining, (long) Integer.MAX_VALUE);
+      ledger.forfeitToOrphanEscrow(poolAccount, "GOLD", chunk);
+      remaining -= chunk;
+    }
   }
 
   public static BettingPoolSummary loadBettingPoolSummary(P12WaveStateDao stateDao, int roundId, int characterId) {
