@@ -26,6 +26,9 @@ final class WorldBossRewards {
   static WorldBossService.RewardClaimResult claimTx(Connection conn, long instanceId,
       long characterId, WorldBossCatalog catalog, Instant now)
       throws SQLException, RewardInventory.Full {
+    if (catalog == null || !catalog.enabled()) {
+      return empty("catalog_unavailable", false);
+    }
     Optional<WorldBossService.BossInstance> opt = WorldBossService.findById(conn, instanceId);
     if (opt.isEmpty()) {
       return empty("not_found", false);
