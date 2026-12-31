@@ -120,15 +120,32 @@ final class StockPetCatalog {
       long tierAttackPower,
       boolean online)
       throws SQLException {
-    PetOffer fromContent = findInContentShop(connection, itemHash);
-    if (fromContent != null) {
-      return fromContent;
+    if (allowedShopRowIds != null && allowedShopRowIds.isEmpty()) {
+      throw new BusinessRejectionException("Empty allowed shop filter for pet catalog");
     }
-    PetOffer fromStock =
-        findInStockShop(
-            connection, characterId, itemHash, allowedShopRowIds, tierAttackPower, online);
-    if (fromStock != null) {
-      return fromStock;
+    if (online && allowedShopRowIds == null) {
+      throw new BusinessRejectionException("Missing allowed shop filter for online pet");
+    }
+    boolean hasSellItemTable = TradeModels.tableExists(connection, "SellItem");
+    if (hasSellItemTable) {
+      PetOffer fromStock =
+          findInStockShop(
+              connection, characterId, itemHash, allowedShopRowIds, tierAttackPower, online);
+      if (fromStock != null) {
+        return fromStock;
+      }
+      if (online) {
+        throw new BusinessRejectionException("Unregistered pet catalog itemHash: " + itemHash);
+      }
+    }
+    if (online && !TradeModels.tableExists(connection, "inventory_tab_map")) {
+      throw new BusinessRejectionException("Missing inventory_tab_map for online pet shop");
+    }
+    if (online || allowedShopRowIds == null) {
+      PetOffer fromContent = findInContentShop(connection, itemHash);
+      if (fromContent != null) {
+        return fromContent;
+      }
     }
     throw new BusinessRejectionException("Unregistered pet catalog itemHash: " + itemHash);
   }
@@ -168,6 +185,9 @@ final class StockPetCatalog {
       long tierAttackPower,
       boolean online)
       throws SQLException {
+    if (allowedShopRowIds != null && allowedShopRowIds.isEmpty()) {
+      return null;
+    }
     if (!TradeModels.tableExists(connection, "SellItem")
         || !TradeModels.tableExists(connection, "ItemInfo")
         || !TradeModels.tableExists(connection, "ShopInfo")) {
@@ -219,7 +239,7 @@ final class StockPetCatalog {
             + "AND COALESCE(CAST(si.Price_Mileage AS INTEGER), 0) = 0 "
             + "ORDER BY si.row_id";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
-      if (allowedShopRowIds != null) {
+      if (allowedShopRowIds != null && !allowedShopRowIds.isEmpty()) {
         for (int index = 0; index < allowedShopRowIds.size(); index++) {
           query.setInt(index + 1, allowedShopRowIds.get(index));
         }
@@ -255,6 +275,9 @@ final class StockPetCatalog {
   private static String buildShopFilterClause(List<Integer> allowedShopRowIds) {
     if (allowedShopRowIds == null) {
       return "";
+    }
+    if (allowedShopRowIds.isEmpty()) {
+      return "AND 1 = 0 ";
     }
     StringBuilder clause = new StringBuilder("AND si.Shop_row_id IN (");
     for (int index = 0; index < allowedShopRowIds.size(); index++) {
