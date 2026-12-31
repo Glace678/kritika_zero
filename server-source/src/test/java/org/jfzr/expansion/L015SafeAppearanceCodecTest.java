@@ -20,6 +20,8 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.RoleListBuilder;
 
 public final class L015SafeAppearanceCodecTest {
+  private static final String PROP_LEGACY_UPLINKS = "jfzr.test.legacyUplinks";
+
   private L015SafeAppearanceCodecTest() {}
 
   public static void main(String[] args) throws Exception {
@@ -27,6 +29,7 @@ public final class L015SafeAppearanceCodecTest {
     verifyPatchStatusFloatBoundaries();
     verifyWardrobeColorsSafeFallback();
     verifyDecodeDyeProductSafeCrc16();
+    verifyDecodeDyeProductSafeLegacyUplinksGate();
     System.out.println("l015_safe_appearance_codec: all checks passed");
   }
 
@@ -171,51 +174,109 @@ public final class L015SafeAppearanceCodecTest {
   }
 
   private static void verifyDecodeDyeProductSafeCrc16() {
-    long expectedProduct = 0x10203040L;
-    byte[] raw4 = u32Bytes(expectedProduct);
+    String previousLegacy = System.getProperty(PROP_LEGACY_UPLINKS);
+    try {
+      System.clearProperty(PROP_LEGACY_UPLINKS);
+      long expectedProduct = 0x10203040L;
+      byte[] raw4 = u32Bytes(expectedProduct);
+      Packet rawPacket = new Packet(DyePointCodec.REQUEST, raw4);
 
-    // Valid 4-byte trailer-less internal test packet is accepted.
-    Packet rawPacket = new Packet(DyePointCodec.REQUEST, raw4);
-    assertEqualsLong(
-        expectedProduct,
-        L015SafeAppearanceCodec.decodeDyeProductSafe(rawPacket),
-        "valid 4B dye packet");
+      // Default mode MUST reject 4-byte trailer-less packets without CRC-16.
+      expectIllegalArg(
+          "4B raw dye packet rejected by default",
+          () -> L015SafeAppearanceCodec.decodeDyeProductSafe(rawPacket));
 
-    // Valid 7-byte packet with genuine CRC-16 trailer is accepted.
-    byte[] framed7 = withValidNativeTrailer(DyePointCodec.REQUEST, raw4);
-    assertEquals(7, framed7.length, "framed dye packet length");
-    Packet validFramed = new Packet(DyePointCodec.REQUEST, framed7);
-    assertEqualsLong(
-        expectedProduct,
-        L015SafeAppearanceCodec.decodeDyeProductSafe(validFramed),
-        "valid 7B CRC-16 dye packet");
-    assertEqualsLong(
-        DyePointCodec.product(framed7),
-        L015SafeAppearanceCodec.decodeDyeProductSafe(validFramed),
-        "valid 7B parity with DyePointCodec.product");
+      // Valid 7-byte packet with genuine CRC-16 trailer is accepted.
+      byte[] framed7 = withValidNativeTrailer(DyePointCodec.REQUEST, raw4);
+      assertEquals(7, framed7.length, "framed dye packet length");
+      Packet validFramed = new Packet(DyePointCodec.REQUEST, framed7);
+      assertEqualsLong(
+          expectedProduct,
+          L015SafeAppearanceCodec.decodeDyeProductSafe(validFramed),
+          "valid 7B CRC-16 dye packet");
+      assertEqualsLong(
+          DyePointCodec.product(framed7),
+          L015SafeAppearanceCodec.decodeDyeProductSafe(validFramed),
+          "valid 7B parity with DyePointCodec.product");
 
-    // Tampered CRC-16 trailer on 7-byte packet MUST be rejected.
-    byte[] tampered7 = Arrays.copyOf(framed7, framed7.length);
-    tampered7[tampered7.length - 1] ^= 0x01;
-    expectIllegalArg(
-        "tampered 7B CRC-16 dye packet",
-        () -> L015SafeAppearanceCodec.decodeDyeProductSafe(new Packet(DyePointCodec.REQUEST, tampered7)));
+      // Tampered CRC-16 trailer on 7-byte packet MUST be rejected.
+      byte[] tampered7 = Arrays.copyOf(framed7, framed7.length);
+      tampered7[tampered7.length - 1] ^= 0x01;
+      expectIllegalArg(
+          "tampered 7B CRC-16 dye packet",
+          () ->
+              L015SafeAppearanceCodec.decodeDyeProductSafe(
+                  new Packet(DyePointCodec.REQUEST, tampered7)));
 
-    // Zero product ID must be rejected for both 4B and valid-CRC 7B packets.
-    byte[] zero4 = u32Bytes(0L);
-    expectIllegalArg(
-        "zero product 4B packet",
-        () -> L015SafeAppearanceCodec.decodeDyeProductSafe(new Packet(DyePointCodec.REQUEST, zero4)));
-    byte[] zero7 = withValidNativeTrailer(DyePointCodec.REQUEST, zero4);
-    expectIllegalArg(
-        "zero product 7B packet",
-        () -> L015SafeAppearanceCodec.decodeDyeProductSafe(new Packet(DyePointCodec.REQUEST, zero7)));
+      // Zero product ID and invalid lengths (including trailing garbage) MUST be rejected.
+      byte[] zero7 = withValidNativeTrailer(DyePointCodec.REQUEST, u32Bytes(0L));
+      expectIllegalArg(
+          "zero product 7B packet",
+          () -> L015SafeAppearanceCodec.decodeDyeProductSafe(new Packet(DyePointCodec.REQUEST, zero7)));
+      byte[] trailingGarbage8 = Arrays.copyOf(framed7, 8);
+      trailingGarbage8[7] = (byte) 0xFF;
+      expectIllegalArg(
+          "7B valid packet with trailing garbage byte",
+          () ->
+              L015SafeAppearanceCodec.decodeDyeProductSafe(
+                  new Packet(DyePointCodec.REQUEST, trailingGarbage8)));
+      assertInvalidDyePacketLengthsRejected();
+    } finally {
+      restoreSystemProperty(PROP_LEGACY_UPLINKS, previousLegacy);
+    }
+  }
 
-    // Invalid lengths and null packet must be rejected.
+  private static void verifyDecodeDyeProductSafeLegacyUplinksGate() {
+    String previousLegacy = System.getProperty(PROP_LEGACY_UPLINKS);
+    try {
+      long expectedProduct = 12345L;
+      byte[] raw4 = u32Bytes(expectedProduct);
+      Packet rawPacket = new Packet(DyePointCodec.REQUEST, raw4);
+      byte[] framed7 = withValidNativeTrailer(DyePointCodec.REQUEST, raw4);
+
+      // Explicit false MUST still reject 4-byte raw packets.
+      System.setProperty(PROP_LEGACY_UPLINKS, "false");
+      expectIllegalArg(
+          "4B raw dye packet rejected when legacyUplinks=false",
+          () -> L015SafeAppearanceCodec.decodeDyeProductSafe(rawPacket));
+
+      // Explicit true enables legacy 4-byte test fixture fallback while keeping strict checks.
+      System.setProperty(PROP_LEGACY_UPLINKS, "true");
+      assertEqualsLong(
+          expectedProduct,
+          L015SafeAppearanceCodec.decodeDyeProductSafe(rawPacket),
+          "valid 4B dye packet accepted when legacyUplinks=true");
+      expectIllegalArg(
+          "zero product 4B packet rejected even when legacyUplinks=true",
+          () ->
+              L015SafeAppearanceCodec.decodeDyeProductSafe(
+                  new Packet(DyePointCodec.REQUEST, u32Bytes(0L))));
+      assertEqualsLong(
+          expectedProduct,
+          L015SafeAppearanceCodec.decodeDyeProductSafe(new Packet(DyePointCodec.REQUEST, framed7)),
+          "valid 7B CRC-16 dye packet still accepted when legacyUplinks=true");
+
+      byte[] tampered7 = Arrays.copyOf(framed7, framed7.length);
+      tampered7[tampered7.length - 1] ^= 0x01;
+      expectIllegalArg(
+          "tampered 7B CRC-16 dye packet rejected even when legacyUplinks=true",
+          () ->
+              L015SafeAppearanceCodec.decodeDyeProductSafe(
+                  new Packet(DyePointCodec.REQUEST, tampered7)));
+      assertInvalidDyePacketLengthsRejected();
+    } finally {
+      restoreSystemProperty(PROP_LEGACY_UPLINKS, previousLegacy);
+    }
+  }
+
+  private static void assertInvalidDyePacketLengthsRejected() {
     expectIllegalArg("null packet", () -> L015SafeAppearanceCodec.decodeDyeProductSafe(null));
     expectIllegalArg(
         "null body",
         () -> L015SafeAppearanceCodec.decodeDyeProductSafe(new Packet(DyePointCodec.REQUEST, null)));
+    expectIllegalArg(
+        "0B packet",
+        () -> L015SafeAppearanceCodec.decodeDyeProductSafe(new Packet(DyePointCodec.REQUEST, new byte[0])));
     expectIllegalArg(
         "3B packet",
         () -> L015SafeAppearanceCodec.decodeDyeProductSafe(new Packet(DyePointCodec.REQUEST, new byte[3])));
@@ -223,8 +284,19 @@ public final class L015SafeAppearanceCodecTest {
         "5B packet",
         () -> L015SafeAppearanceCodec.decodeDyeProductSafe(new Packet(DyePointCodec.REQUEST, new byte[5])));
     expectIllegalArg(
+        "6B packet",
+        () -> L015SafeAppearanceCodec.decodeDyeProductSafe(new Packet(DyePointCodec.REQUEST, new byte[6])));
+    expectIllegalArg(
         "8B packet",
         () -> L015SafeAppearanceCodec.decodeDyeProductSafe(new Packet(DyePointCodec.REQUEST, new byte[8])));
+  }
+
+  private static void restoreSystemProperty(String key, String previousValue) {
+    if (previousValue == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, previousValue);
+    }
   }
 
   private static byte[] u32Bytes(long value) {
