@@ -373,6 +373,8 @@ public final class L145AuctionLegacyFallbackTest {
       verifySameAccountBlocked(db, aliceAlt);
       verifyAbnormalPriceHardBlock(db, bobMain);
       verifyRegisterExpiresOverflow(db, aliceMain);
+      verifyProbeCFiveThousandTaxAndFullWalletFallback(db, bobMain);
+      verifyLegacyExpirySweepAndReturn(db);
       System.out.println("PASS: L145AuctionLegacyFallbackTest assertions=" + assertions);
     } finally {
       if (prevFallback == null) {
@@ -386,5 +388,121 @@ public final class L145AuctionLegacyFallbackTest {
         System.setProperty(Phase9Auction.AUCTION_FEE_BPS_PROP, prevFeeBps);
       }
     }
+  }
+
+  private static void verifyProbeCFiveThousandTaxAndFullWalletFallback(
+      Database db, Phase9Endgame buyer) throws Exception {
+    long expires = FIXED_EPOCH_SEC + 3600L;
+    // 1. Exact PROBE C 5000 gold buy -> 250 fee, 4750 net to seller
+    exec(
+        db,
+        "INSERT INTO p9_trades(oid,owner,item,qty,price,expires) VALUES "
+            + "(20,101,'Material_Ore',5,1000," + expires + ")");
+    long sellerBefore = scalar(db, "SELECT gold FROM game_character WHERE id=101");
+    long buyerBefore = scalar(db, "SELECT gold FROM game_character WHERE id=201");
+    Packet buy5k = Phase9GameplayRouter.dispatch(buyer, wirePacket(0x3356, -20L, 5), null, 201, 4L);
+    check(buy5k != null && buy5k.opcode() == 0x5380 && new PacketReader(buy5k.body()).u32() == 0L,
+        "PROBE C 5000 gold legacy buy succeeds");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=201") == buyerBefore - 5_000L,
+        "PROBE C buyer pays 5000 gold");
+    check(scalar(db, "SELECT gold FROM game_character WHERE id=101") == sellerBefore + 4_750L,
+        "PROBE C seller receives 4750 gold after 250 (5%) fee");
+
+    // 2. Seller full wallet -> proceeds delivered via AUCTION currency mail
+    exec(db, "UPDATE game_character SET gold=" + Integer.MAX_VALUE + " WHERE id=101");
+    exec(
+        db,
+        "INSERT INTO p9_trades(oid,owner,item,qty,price,expires) VALUES "
+            + "(21,101,'Material_Ore',5,1000," + expires + ")");
+    long buyerBeforeFull = scalar(db, "SELECT gold FROM game_character WHERE id=201");
+    Packet buyFull =
+        Phase9GameplayRouter.dispatch(buyer, wirePacket(0x3356, -21L, 5), null, 201, 5L);
+    check(
+        buyFull != null && buyFull.opcode() == 0x5380 && new PacketReader(buyFull.body()).u32() == 0L,
+        "legacy buy succeeds when seller wallet is at Integer.MAX_VALUE");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=201") == buyerBeforeFull - 5_000L,
+        "buyer pays 5000 gold on full-wallet seller buy");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=101") == Integer.MAX_VALUE,
+        "full-wallet seller balance remains capped at Integer.MAX_VALUE");
+    long mailId =
+        scalar(
+            db,
+            "SELECT m.id FROM track2_mail m JOIN mail_currency_meta c ON c.mail_id=m.id "
+                + "WHERE m.owner=101 AND m.gold=4750 AND m.claimed=0 AND c.mail_kind='AUCTION' "
+                + "AND c.sender_name='拍卖行'");
+    check(mailId > 0L, "full-wallet seller receives 4750 gold AUCTION currency mail");
+    exec(db, "UPDATE game_character SET gold=10000 WHERE id=101");
+    var claim = new MailService(db).claim(101L, mailId);
+    check(claim.wallet() == 14_750L, "seller claims 4750 gold currency mail into wallet");
+
+    // 3. Hard-deleted seller -> buy succeeds and proceeds forfeited (no mail, no crash)
+    exec(
+        db,
+        "INSERT INTO p9_trades(oid,owner,item,qty,price,expires) VALUES "
+            + "(22,999,'Material_Ore',2,1000," + expires + ")");
+    long buyerBeforeOrphan = scalar(db, "SELECT gold FROM game_character WHERE id=201");
+    Packet buyOrphan =
+        Phase9GameplayRouter.dispatch(buyer, wirePacket(0x3356, -22L, 2), null, 201, 6L);
+    check(
+        buyOrphan != null
+            && buyOrphan.opcode() == 0x5380
+            && new PacketReader(buyOrphan.body()).u32() == 0L,
+        "legacy buy from hard-deleted seller succeeds with orphan forfeiture");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=201") == buyerBeforeOrphan - 2_000L,
+        "buyer pays 2000 gold on hard-deleted seller buy");
+    check(
+        scalar(db, "SELECT count(*) FROM track2_mail WHERE owner=999") == 0L,
+        "no mail created for hard-deleted seller");
+  }
+
+  private static void verifyLegacyExpirySweepAndReturn(Database db) throws Exception {
+    exec(
+        db,
+        "INSERT INTO p9_trades(oid,owner,item,qty,price,expires) VALUES "
+            + "(30,101,'Material_Ore',3,1000," + (FIXED_EPOCH_SEC - 60L) + "),"
+            + "(31,101,'Material_Ore',2,1000," + FIXED_EPOCH_SEC + "),"
+            + "(32,101,'Material_Ore',4,1000," + (FIXED_EPOCH_SEC + 3600L) + "),"
+            + "(33,999,'Material_Ore',1,1000," + (FIXED_EPOCH_SEC - 10L) + ")");
+    var report = Phase9Auction.settleExpiredListings(db, FIXED_EPOCH_SEC);
+    check(
+        report.expiredReturned() == 2,
+        "PROBE C expiry sweep returns 2 expired legacy listings, got " + report.expiredReturned());
+    check(
+        scalar(db, "SELECT count(*) FROM p9_trades WHERE oid IN (30,31,33)") == 0L,
+        "expired legacy p9_trades rows deleted");
+    check(
+        scalar(db, "SELECT qty FROM p9_trades WHERE oid=32") == 4L,
+        "unexpired legacy p9_trades row preserved");
+    check(
+        scalar(db, "SELECT count(*) FROM track2_mail WHERE owner=999") == 0L,
+        "hard-deleted seller expired legacy listing creates no mail");
+    long mail30 =
+        scalar(
+            db,
+            "SELECT mail_id FROM p4_mail_delivery WHERE owner=101 AND source_key='auction:material-expire:30'");
+    long mail31 =
+        scalar(
+            db,
+            "SELECT mail_id FROM p4_mail_delivery WHERE owner=101 AND source_key='auction:material-expire:31'");
+    check(mail30 > 0L && mail31 > 0L, "expired legacy listings delivered via AUCTION return mail");
+    long invBefore =
+        scalar(
+            db,
+            "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
+                + "WHERE character_id=101 AND item_id='Material_Ore'");
+    var mailService = new MailService(db);
+    mailService.claim(101L, mail30);
+    mailService.claim(101L, mail31);
+    long invAfter =
+        scalar(
+            db,
+            "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
+                + "WHERE character_id=101 AND item_id='Material_Ore'");
+    check(invAfter - invBefore == 5L, "seller recovers all 5 expired materials from return mails");
+    var replay = Phase9Auction.settleExpiredListings(db, FIXED_EPOCH_SEC);
+    check(replay.expiredReturned() == 0, "replayed legacy expiry sweep is idempotent");
   }
 }
