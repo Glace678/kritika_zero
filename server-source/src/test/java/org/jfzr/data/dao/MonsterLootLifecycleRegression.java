@@ -902,9 +902,22 @@ public final class MonsterLootLifecycleRegression {
       org.jfzr.game.MonsterLootSync.pickup(ctx, quests, sessionB, request);
       checkRejectedFrame(channelB, serial, "session guard teleport pickup");
 
-      sessionB.scenePosition(new float[] {200_000f, 5f, 5000f});
+      boolean oobThrew = false;
+      try {
+        sessionB.scenePosition(new float[] {200_000f, 5f, 5000f});
+      } catch (IllegalArgumentException expected) {
+        oobThrew = true;
+      }
+      check(oobThrew, "sessionB.scenePosition must reject out-of-bounds coordinates");
+      checkPositionEquals(
+          sessionB.scenePosition(), 5000f, 5f, 5000f,
+          "out-of-bounds scenePosition must not mutate authoritative position");
+
+      sessionB.scenePosition(new float[] {50_000f, 5f, 5000f});
       org.jfzr.game.MonsterLootSync.pickup(ctx, quests, sessionB, request);
-      checkRejectedFrame(channelB, serial, "out-of-bounds pickup scenePosition");
+      checkRejectedFrame(channelB, serial, "in-bounds distant teleport pickup scenePosition");
+
+      verifyA8B2GatingUnderDefaultEnforceReportsFalse(ctx, db);
 
       check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 100L,
           "teleport pickup must not grant gold");
@@ -922,6 +935,101 @@ public final class MonsterLootLifecycleRegression {
       } else {
         db.close();
       }
+    }
+  }
+
+  private static void verifyA8B2GatingUnderDefaultEnforceReportsFalse(
+      org.jfzr.game.GameContext ctx, Database db) throws Exception {
+    check(!org.jfzr.fairplay.FairPlayReportBridge.enforceReportsEnabled(),
+        "0xA8B2 gating test requires default enforceReports=false");
+    var channel = new io.netty.channel.embedded.EmbeddedChannel();
+    org.jfzr.session.Session session = null;
+    try {
+      session = newCombatSession("adv-a8b2-gate", channel, 11, 2003, "run-adv-tp", "St1", "sec1");
+      session.account("adv_a8b2_gate_acct");
+      ctx.sessions().add(session);
+      ctx.sessions().claimAccountOwnership(session);
+
+      var gameHandler = new org.jfzr.handler.GameHandler(ctx);
+      var handlePacket =
+          org.jfzr.handler.GameHandler.class.getDeclaredMethod(
+              "handlePacket", org.jfzr.session.Session.class, org.jfzr.protocol.Packet.class);
+      handlePacket.setAccessible(true);
+      var routeFailures =
+          org.jfzr.handler.GameHandler.class.getDeclaredMethod(
+              "consecutiveRouteFailures", org.jfzr.session.Session.class);
+      routeFailures.setAccessible(true);
+
+      // Baseline valid 0xA8B2 commits both scenePosition and P12CombatReports.lastPosition.
+      var anchorPkt = org.jfzr.net.aoi.VillagePositionStream.encodePositionSync(
+          2003, new float[] {100f, 5f, 100f}, 1000);
+      boolean anchorDispatched = (boolean) handlePacket.invoke(gameHandler, session, anchorPkt);
+      check(anchorDispatched, "baseline 0xA8B2 must dispatch cleanly");
+      check((int) routeFailures.invoke(gameHandler, session) == 0,
+          "baseline 0xA8B2 must not increment consecutiveRouteFailures");
+      checkPositionEquals(session.scenePosition(), 100f, 5f, 100f,
+          "baseline 0xA8B2 must update session.scenePosition");
+      checkPositionEquals(org.jfzr.feature.P12CombatReports.stateOf(session).lastPosition,
+          100f, 5f, 100f, "baseline 0xA8B2 must update P12CombatReports.lastPosition");
+
+      // Direct P12CombatReports guard rejects out-of-bounds and non-finite without throwing or polluting.
+      org.jfzr.feature.P12CombatReports.recordVerifiedPositionSync(
+          session, new float[] {200_000f, 5f, 5000f}, 1020L);
+      org.jfzr.feature.P12CombatReports.recordVerifiedPositionSync(
+          session, new float[] {Float.NaN, 5f, 100f}, 1030L);
+      checkPositionEquals(session.scenePosition(), 100f, 5f, 100f,
+          "recordVerifiedPositionSync must reject invalid coords without mutating scenePosition");
+      checkPositionEquals(org.jfzr.feature.P12CombatReports.stateOf(session).lastPosition,
+          100f, 5f, 100f,
+          "recordVerifiedPositionSync must reject invalid coords without polluting lastPosition");
+
+      // Out-of-bounds 0xA8B2 through GameHandler route & direct checkAndDispatchAoiMovement.
+      var oobPkt = org.jfzr.net.aoi.VillagePositionStream.encodePositionSync(
+          2003, new float[] {200_000f, 5f, 5000f}, 1050);
+      boolean oobDispatched = (boolean) handlePacket.invoke(gameHandler, session, oobPkt);
+      check(oobDispatched, "out-of-bounds 0xA8B2 must not throw or fail route");
+      check((int) routeFailures.invoke(gameHandler, session) == 0,
+          "out-of-bounds 0xA8B2 must not increment consecutiveRouteFailures");
+      check(!session.isRevoked(), "out-of-bounds 0xA8B2 must not revoke session");
+      org.jfzr.handler.GameHandler.checkAndDispatchAoiMovement(db, session, oobPkt, null, null);
+      checkPositionEquals(session.scenePosition(), 100f, 5f, 100f,
+          "out-of-bounds 0xA8B2 must preserve authoritative scenePosition");
+      checkPositionEquals(org.jfzr.feature.P12CombatReports.stateOf(session).lastPosition,
+          100f, 5f, 100f,
+          "out-of-bounds 0xA8B2 must preserve P12CombatReports.lastPosition");
+
+      // In-bounds teleport 0xA8B2 through GameHandler route & direct checkAndDispatchAoiMovement.
+      var tpPkt = org.jfzr.net.aoi.VillagePositionStream.encodePositionSync(
+          2003, new float[] {50_000f, 5f, 50_000f}, 1100);
+      boolean tpDispatched = (boolean) handlePacket.invoke(gameHandler, session, tpPkt);
+      check(tpDispatched, "in-bounds teleport 0xA8B2 must not throw or fail route");
+      check((int) routeFailures.invoke(gameHandler, session) == 0,
+          "in-bounds teleport 0xA8B2 must not increment consecutiveRouteFailures");
+      org.jfzr.handler.GameHandler.checkAndDispatchAoiMovement(db, session, tpPkt, null, null);
+      checkPositionEquals(session.scenePosition(), 100f, 5f, 100f,
+          "in-bounds teleport 0xA8B2 must preserve authoritative scenePosition");
+      checkPositionEquals(org.jfzr.feature.P12CombatReports.stateOf(session).lastPosition,
+          100f, 5f, 100f,
+          "in-bounds teleport 0xA8B2 must preserve P12CombatReports.lastPosition");
+
+      // Normal in-bounds walk 0xA8B2 still commits cleanly.
+      var walkPkt = org.jfzr.net.aoi.VillagePositionStream.encodePositionSync(
+          2003, new float[] {105f, 5f, 100f}, 1200);
+      boolean walkDispatched = (boolean) handlePacket.invoke(gameHandler, session, walkPkt);
+      check(walkDispatched, "normal walk 0xA8B2 must dispatch cleanly");
+      check((int) routeFailures.invoke(gameHandler, session) == 0,
+          "normal walk 0xA8B2 must keep consecutiveRouteFailures at 0");
+      checkPositionEquals(session.scenePosition(), 105f, 5f, 100f,
+          "normal walk 0xA8B2 must update session.scenePosition");
+      checkPositionEquals(org.jfzr.feature.P12CombatReports.stateOf(session).lastPosition,
+          105f, 5f, 100f,
+          "normal walk 0xA8B2 must update P12CombatReports.lastPosition");
+    } finally {
+      if (session != null) {
+        org.jfzr.feature.P12CombatReports.clearState(session);
+        ctx.sessions().remove(session);
+      }
+      channel.finishAndReleaseAll();
     }
   }
 

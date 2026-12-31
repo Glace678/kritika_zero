@@ -716,10 +716,12 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       return false;
     }
 
+    boolean movementAllowed = false;
     if (validDecode) {
       org.jfzr.fairplay.Signal signal =
           org.jfzr.fairplay.FairPlayReportBridge.checkPosition(db, session, pos, clientTs);
-      if (!signal.allowedEvent() && org.jfzr.fairplay.FairPlayReportBridge.enforceReportsEnabled()) {
+      movementAllowed = signal.allowedEvent();
+      if (!movementAllowed && org.jfzr.fairplay.FairPlayReportBridge.enforceReportsEnabled()) {
         float[] lastValid = session.scenePosition();
         if (pullbackSender != null
             && lastValid != null
@@ -737,7 +739,10 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     if (villagePositions != null) {
       villagePositions.onMovementUplink(session, packet);
     }
-    if (opcode == org.jfzr.net.aoi.VillagePositionStream.OP_POSITION_SYNC && validDecode) {
+    if (opcode == org.jfzr.net.aoi.VillagePositionStream.OP_POSITION_SYNC
+        && validDecode
+        && movementAllowed
+        && org.jfzr.fairplay.FairPlayReportBridge.isWithinBounds(pos)) {
       org.jfzr.feature.P12CombatReports.recordVerifiedPositionSync(session, pos, clientTs);
     }
     return true;

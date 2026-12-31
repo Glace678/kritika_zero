@@ -17,6 +17,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.fairplay.Signal;
 import org.jfzr.game.GameContext;
+import org.jfzr.net.aoi.VillageMotionFields;
 import org.jfzr.protocol.P12ConditionalS2cCodec;
 import org.jfzr.protocol.P12ItemWireHelper;
 import org.jfzr.protocol.Packet;
@@ -165,7 +166,7 @@ public final class P12CombatReports {
   }
 
   public static void recordVerifiedPositionSync(Session session, float[] pos, long clientTs) {
-    if (!ENABLED || pos == null || pos.length < 3) {
+    if (!ENABLED || !VillageMotionFields.isWithinWorldBounds(pos)) {
       return;
     }
     ActorReportState state = stateOf(session);
