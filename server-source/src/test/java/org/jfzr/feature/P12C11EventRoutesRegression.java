@@ -256,7 +256,7 @@ public final class P12C11EventRoutesRegression {
         !inactive.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
         "0xA5C7 inactive does not set STOCK_INVENTORY_SYNC_KEY");
 
-    P12EventConfigStore.configureWindow(dao, "PUZZLE_C11", true, 0L, 0L);
+    P12PuzzleEventService.configureEventWindow(dao, "PUZZLE_C11", true, 0L, 0L);
     int piecesBefore = readItemCount(database, CHAR_HERO, P12PuzzleEventService.ATTENDANCE_REWARD_ITEM_ID);
     Map<String, Object> first = P12WaveHandlers.applyBusinessLogic(
         dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE),
@@ -280,9 +280,13 @@ public final class P12C11EventRoutesRegression {
 
     long nextDayMs = ZonedDateTime.now(SHANGHAI).plusDays(1).withHour(7).toInstant().toEpochMilli();
     Map<String, Object> nextDay = new LinkedHashMap<>();
-    P12PuzzleEventService.handleActivePuzzleAttendance(
-        dao, CHAR_HERO, new Packet(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, eventBody),
-        nextDay, nextDayMs);
+    try {
+      P12PuzzleEventService.handleActivePuzzleAttendance(
+          dao, CHAR_HERO, new Packet(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, eventBody),
+          nextDay, nextDayMs);
+    } finally {
+      P12EventConfigStore.resetHighWaterForTesting();
+    }
     check(intVal(nextDay, "Result") == 0, "0xA5C7 next 06:00 CST day succeeds");
     check(totalAcquiredDelta(nextDay) == 1, "0xA5C7 next-day claim sets STOCK_INVENTORY_SYNC_KEY delta=1");
   }

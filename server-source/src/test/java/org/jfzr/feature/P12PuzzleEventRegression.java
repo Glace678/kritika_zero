@@ -12,6 +12,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -66,6 +68,7 @@ public final class P12PuzzleEventRegression {
       verifyExpiredPuzzleItemFiltering(tempDir.resolve("puzzle-expiry.db"));
       verifyAtomicRollbacks(dbPath);
       verifyMalformedRejection(dbPath);
+      verifyPuzzleAttendance0xA5C7SecurityAndSync();
       System.out.println("{\"p12PuzzleAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       Files.deleteIfExists(dbPath);
@@ -536,7 +539,9 @@ public final class P12PuzzleEventRegression {
             "puzzle eventConfigKey does not bypass existing prefix");
         String[] foreignKeys = {
           P12EventConfigStore.EVENT_KEY_FATIGUE,
+          "attendance_roulette:DEFAULT",
           "minigame:paper_airplane",
+          "bingo:B1",
           "bingo:EVT_1",
           "EVT_BARE_PUZZLE",
           P12PuzzleEventService.DEFAULT_EVENT_ID
@@ -557,6 +562,9 @@ public final class P12PuzzleEventRegression {
             "cross-ns never grants piece reward");
         try (Connection conn = database.open()) {
           check(!TradeModels.tableExists(conn, "p12_puzzle_board"), "cross-ns never creates board table");
+          check(
+              !TradeModels.tableExists(conn, "p12_puzzle_attendance"),
+              "cross-ns 0xA5C7 never creates attendance table");
         }
         verifyZeroBatchErrors(database);
       } finally {
@@ -601,6 +609,266 @@ public final class P12PuzzleEventRegression {
     check(useRejected, "direct handleUsePuzzleItem throws BusinessRejectionException for " + key);
     Map<String, Object> useReply = usePuzzle(database, session, key, 1, PUZZLE_ITEM_ID);
     check(asInt(useReply.get("Result")) == 1, "0xFC22 rejected for " + key);
+
+    Map<String, Object> attendOverrides = new HashMap<>();
+    boolean attendRejected = false;
+    try {
+      P12PuzzleEventService.handleActivePuzzleAttendance(
+          dao,
+          actorId,
+          new Packet(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, infoBody),
+          attendOverrides);
+    } catch (BusinessRejectionException expected) {
+      attendRejected = true;
+    }
+    check(
+        attendRejected,
+        "direct handleActivePuzzleAttendance throws BusinessRejectionException for " + key);
+    check(
+        !attendOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "rejected 0xA5C7 does not set STOCK_INVENTORY_SYNC_KEY for " + key);
+    Packet attendReply =
+        dispatchSingle(database, session, P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, infoBody);
+    Map<String, Object> decodedAttend =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE),
+            attendReply.body());
+    check(asInt(decodedAttend.get("Result")) == 1, "0xA5C7 wire rejected for " + key);
+  }
+
+  private static void verifyPuzzleAttendance0xA5C7SecurityAndSync() throws Exception {
+    verifyAttendanceCrossNamespaceAndDoublePrefixBlocked();
+    verifyAttendanceWindowExpiryAndClockRollback();
+    verifyAttendanceMissingInventoryFailClosed();
+  }
+
+  private static void verifyAttendanceCrossNamespaceAndDoublePrefixBlocked() throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-p12-puzzle-att-ns-");
+    Path dbPath = tempDir.resolve("puzzle-att-ns.db");
+    try (Database database = new Database(dbPath.toString())) {
+      try {
+        seedInventorySchema(database);
+        int actorId = 9211;
+        Session session = makeSession(actorId, 6211, "AttendNsTester");
+        P12WaveStateDao dao = new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
+        P12EventConfigStore.configureWindow(dao, "attendance_roulette:DEFAULT", true, 0L, 0L);
+        P12EventConfigStore.configureWindow(dao, "bingo:B1", true, 0L, 0L);
+        P12PuzzleEventService.configureEventWindow(dao, "EVT_1", true, 0L, 0L);
+
+        String[] forgedKeys = {
+          "attendance_roulette:DEFAULT", "bingo:B1", "puzzle:EVT_1", "EVT_UNREGISTERED"
+        };
+        for (String forged : forgedKeys) {
+          Packet reply =
+              dispatchSingle(
+                  database,
+                  session,
+                  P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE,
+                  RoleListBuilder.wstr(forged));
+          Map<String, Object> decoded =
+              P12BinaryWireCodec.decodeReply(
+                  P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE),
+                  reply.body());
+          check(asInt(decoded.get("Result")) == 1, "0xA5C7 rejects forged key " + forged);
+        }
+        check(
+            itemCount(database, actorId, PUZZLE_ITEM_ID) == 0,
+            "forged 0xA5C7 keys grant zero Event_Puzzle_Piece");
+        try (Connection conn = database.open()) {
+          check(
+              !TradeModels.tableExists(conn, "p12_puzzle_attendance"),
+              "forged 0xA5C7 keys do not create p12_puzzle_attendance");
+        }
+        verifyZeroBatchErrors(database);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(database);
+      }
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
+  private static void verifyAttendanceWindowExpiryAndClockRollback() throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-p12-puzzle-att-clk-");
+    Path dbPath = tempDir.resolve("puzzle-att-clk.db");
+    ZoneId shanghai = ZoneId.of("Asia/Shanghai");
+    try (Database database = new Database(dbPath.toString())) {
+      try {
+        seedInventorySchema(database);
+        int actorId = 9212;
+        P12WaveStateDao dao = new P12WaveStateDao(database);
+        long day1 = ZonedDateTime.of(2026, 7, 10, 10, 0, 0, 0, shanghai).toInstant().toEpochMilli();
+        long day2 = ZonedDateTime.of(2026, 7, 11, 10, 0, 0, 0, shanghai).toInstant().toEpochMilli();
+        long day3Expired =
+            ZonedDateTime.of(2026, 7, 12, 10, 0, 0, 0, shanghai).toInstant().toEpochMilli();
+        P12PuzzleEventService.configureEventWindow(
+            dao, "EVT_ATTEND", true, day1 - 60_000L, day2 + 60_000L);
+        byte[] body = RoleListBuilder.wstr("EVT_ATTEND");
+
+        P12EventConfigStore.resetHighWaterForTesting();
+        Map<String, Object> first = new LinkedHashMap<>();
+        P12PuzzleEventService.handleActivePuzzleAttendance(
+            dao, actorId, new Packet(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, body),
+            first, day1);
+        check(asInt(first.get("Result")) == 0, "0xA5C7 day1 claim Result=0");
+        check(totalAcquiredDelta(first) == 1, "0xA5C7 day1 sets STOCK_INVENTORY_SYNC_KEY delta=1");
+        check(itemCount(database, actorId, PUZZLE_ITEM_ID) == 1, "0xA5C7 day1 granted 1 piece");
+
+        Map<String, Object> dupSameDay = new LinkedHashMap<>();
+        boolean dupRejected = false;
+        try {
+          P12PuzzleEventService.handleActivePuzzleAttendance(
+              dao, actorId, new Packet(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, body),
+              dupSameDay, day1 + 5_000L);
+        } catch (BusinessRejectionException expected) {
+          dupRejected = true;
+        }
+        check(dupRejected, "0xA5C7 same-day duplicate rejected");
+        check(
+            !dupSameDay.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+            "0xA5C7 duplicate does not set STOCK_INVENTORY_SYNC_KEY");
+
+        Map<String, Object> second = new LinkedHashMap<>();
+        P12PuzzleEventService.handleActivePuzzleAttendance(
+            dao, actorId, new Packet(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, body),
+            second, day2);
+        check(asInt(second.get("Result")) == 0, "0xA5C7 day2 claim Result=0");
+        check(totalAcquiredDelta(second) == 1, "0xA5C7 day2 sets STOCK_INVENTORY_SYNC_KEY delta=1");
+        check(itemCount(database, actorId, PUZZLE_ITEM_ID) == 2, "0xA5C7 day2 granted 2nd piece");
+
+        // Clock rollback to day1 (with high-water reset to simulate process restart) must be blocked
+        // by MAX(business_day).
+        P12EventConfigStore.resetHighWaterForTesting();
+        Map<String, Object> rollbackDay = new LinkedHashMap<>();
+        boolean rollbackDayRejected = false;
+        try {
+          P12PuzzleEventService.handleActivePuzzleAttendance(
+              dao, actorId, new Packet(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, body),
+              rollbackDay, day1 - 30_000L);
+        } catch (BusinessRejectionException expected) {
+          rollbackDayRejected = true;
+        }
+        check(rollbackDayRejected, "0xA5C7 historical business_day rollback rejected by MAX(business_day)");
+        check(itemCount(database, actorId, PUZZLE_ITEM_ID) == 2, "rollback grants no extra piece");
+
+        // Advance monotonic high-water past window end, then attempt clock rollback into window.
+        P12EventConfigStore.monotonicNowMillis(day3Expired);
+        Map<String, Object> expiredRollback = new LinkedHashMap<>();
+        boolean expiredRejected = false;
+        try {
+          P12PuzzleEventService.handleActivePuzzleAttendance(
+              dao, actorId, new Packet(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, body),
+              expiredRollback, day2 + 10_000L);
+        } catch (BusinessRejectionException expected) {
+          expiredRejected = true;
+        }
+        check(
+            expiredRejected,
+            "0xA5C7 clock rollback into expired window rejected by monotonicNowMillis");
+        check(
+            !expiredRollback.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+            "0xA5C7 expired rejection sets no inventory sync");
+        check(itemCount(database, actorId, PUZZLE_ITEM_ID) == 2, "expired rollback grants no piece");
+      } finally {
+        P12EventConfigStore.resetHighWaterForTesting();
+        P12WaveRouter.shutdownBatchEngine(database);
+      }
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
+  private static void verifyAttendanceMissingInventoryFailClosed() throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-p12-puzzle-att-noinv-");
+    Path dbPath = tempDir.resolve("puzzle-att-noinv.db");
+    try (Database database = new Database(dbPath.toString())) {
+      try {
+        int actorId = 9213;
+        P12WaveStateDao dao = new P12WaveStateDao(database);
+        P12PuzzleEventService.configureEventWindow(dao, "EVT_NOINV", true, 0L, 0L);
+        byte[] body = RoleListBuilder.wstr("EVT_NOINV");
+
+        Map<String, Object> failedOverrides = new LinkedHashMap<>();
+        boolean missingInvRejected = false;
+        try {
+          P12PuzzleEventService.handleActivePuzzleAttendance(
+              dao,
+              actorId,
+              new Packet(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, body),
+              failedOverrides);
+        } catch (BusinessRejectionException expected) {
+          missingInvRejected = true;
+        }
+        check(missingInvRejected, "0xA5C7 fails closed when character_inventory table is missing");
+        check(
+            !failedOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+            "0xA5C7 missing inventory sets no sync marker");
+        check(
+            readAttendanceRowCount(database, actorId, "EVT_NOINV") == 0,
+            "0xA5C7 missing inventory rolls back p12_puzzle_attendance row");
+
+        // After inventory table becomes available, the same-day quota must still be claimable.
+        seedInventorySchema(database);
+        Map<String, Object> recoveredOverrides = new LinkedHashMap<>();
+        P12PuzzleEventService.handleActivePuzzleAttendance(
+            dao,
+            actorId,
+            new Packet(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, body),
+            recoveredOverrides);
+        check(asInt(recoveredOverrides.get("Result")) == 0, "0xA5C7 succeeds after inventory restored");
+        check(
+            totalAcquiredDelta(recoveredOverrides) == 1,
+            "0xA5C7 restored claim sets STOCK_INVENTORY_SYNC_KEY delta=1");
+        check(
+            readAttendanceRowCount(database, actorId, "EVT_NOINV") == 1,
+            "0xA5C7 persisted 1 attendance row after recovery");
+        check(itemCount(database, actorId, PUZZLE_ITEM_ID) == 1, "0xA5C7 granted 1 piece after recovery");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(database);
+      }
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
+  private static int readAttendanceRowCount(Database database, int characterId, String eventId)
+      throws Exception {
+    try (Connection conn = database.open()) {
+      if (!TradeModels.tableExists(conn, "p12_puzzle_attendance")) {
+        return 0;
+      }
+      String sql =
+          "SELECT COUNT(*) FROM p12_puzzle_attendance WHERE character_id = ? AND event_id = ?";
+      try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+        stmt.setInt(1, characterId);
+        stmt.setString(2, eventId);
+        try (ResultSet rows = stmt.executeQuery()) {
+          return rows.next() ? rows.getInt(1) : 0;
+        }
+      }
+    }
+  }
+
+  private static int totalAcquiredDelta(Map<String, Object> overrides) {
+    if (!(overrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> slots)) {
+      return 0;
+    }
+    int total = 0;
+    for (Object entry : slots) {
+      if (entry instanceof P12StockSaveBridge.InventorySlotSync sync) {
+        total += sync.acquiredDelta();
+      }
+    }
+    return total;
   }
 
   private static void verifyAtomicRollbacks(Path dbPath) throws Exception {
