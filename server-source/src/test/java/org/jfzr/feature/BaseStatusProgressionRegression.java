@@ -504,11 +504,11 @@ public final class BaseStatusProgressionRegression {
       EquipmentDao equipmentDao = new EquipmentDao(db, resourceRoot.toString());
       EquipmentSnapshot snapshot = equipmentDao.snapshot(CHAR_ID);
       check(snapshot.items().size() == 1, "Snapshot must load 1 equipped weapon without IllegalStateException");
-      Float val = snapshot.items().get(0).status().get(expectedKey);
+      Float val = snapshot.items().get(0).baseStatus().get(expectedKey);
       check(val != null && Math.abs(val - expectedVal) < 0.001f,
-          "Snapshot must reflect updated " + expectedKey + "=" + expectedVal + ", got " + val);
+          "Snapshot baseStatus must reflect updated " + expectedKey + "=" + expectedVal + ", got " + val);
       if (absentKey != null) {
-        check(snapshot.items().get(0).status().get(absentKey) == null,
+        check(snapshot.items().get(0).baseStatus().get(absentKey) == null,
             "Old P12_BASE_STATUS " + absentKey + " entry must be cleaned");
       }
     } finally {

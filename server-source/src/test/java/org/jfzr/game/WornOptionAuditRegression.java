@@ -33,6 +33,8 @@ public final class WornOptionAuditRegression {
       verifyDefaultEnabledWithoutConsole();
       verifyMultiSourceAuditCoverage(db);
       verifyNonFiniteAndExtremeFailClosed(db);
+      verifyP12BaseStatusWeaponWithPanelAttackPower(db);
+      verifySnapshotMismatchStillAuditsOutOfBoundsSnapshot(db);
       verifyMetadataConvertAntiSaturation();
       verifyExplicitRangeAndPositiveMinItemBonus(db);
     }
@@ -70,16 +72,16 @@ public final class WornOptionAuditRegression {
     }
 
     Map<String, Float> statusMap = new LinkedHashMap<>();
-    statusMap.put("Strength", 15.0f);
     statusMap.put("Armor", 42.0f);
     statusMap.put("Dexterity", 18.5f);
     statusMap.put("Intelligence", 23.0f);
     statusMap.put("Vitality", 9.0f);
+    Map<String, Float> baseStatusMap = Map.of("Strength", 15.0f);
     Map<String, Float> enhanceMap = Map.of("AttackPower", 1.15f);
 
     EquipmentSnapshot.Item item = new EquipmentSnapshot.Item(
         "MAIN_WEAPON", 1, ITEM_MULTI_SRC, "WPN_AUDIT", null, 1, 1L, 70, "RARE",
-        100f, 1, statusMap, Map.of(), 100f, 10, enhanceMap);
+        100f, 1, statusMap, baseStatusMap, 100f, 10, enhanceMap);
     EquipmentSnapshot snapshot = new EquipmentSnapshot(CHAR_ID, List.of(item), "rev-1");
     PlayerStatusCalculator.Result published = new PlayerStatusCalculator.Result(
         Map.of("Strength", 115.0, "Armor", 142.0, "Dexterity", 118.5,
@@ -177,6 +179,87 @@ public final class WornOptionAuditRegression {
     check(Math.abs(stats.getOrDefault("Armor", 0.0) - 30.0) < 1e-6, "Valid Armor=30 must be retained");
     check(Math.abs(stats.getOrDefault("Vitality", 0.0) - 12.0) < 1e-6, "Valid Vitality=12 must be retained");
     check(Math.abs(stats.getOrDefault("Strength", 0.0) - 20.0) < 1e-6, "Valid BaseStatus Strength=20 must be retained");
+  }
+
+  private static void verifyP12BaseStatusWeaponWithPanelAttackPower(Database db) throws Exception {
+    long instanceId = 8003L;
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO character_inventory(id, character_id, equipped) VALUES (8003, 7001, 1)");
+      st.execute("INSERT INTO equipment_instance_status VALUES (8003, 'STATUS', 'STR', 15.0, 'P12_BASE_STATUS')");
+      st.execute("INSERT INTO equipment_instance_status VALUES (8003, 'STATUS', 'AttackPower', 250.0, 'P12_BASE_STATUS')");
+    }
+
+    Map<String, Float> statusMap = Map.of("STR", 100.0f);
+    Map<String, Float> baseStatusMap = new LinkedHashMap<>();
+    baseStatusMap.put("STR", 15.0f);
+    baseStatusMap.put("AttackPower", 250.0f);
+
+    EquipmentSnapshot.Item weapon = new EquipmentSnapshot.Item(
+        "MAIN_WEAPON", 3, instanceId, "WPN_PANEL_P12", 1000.0, 3, 3L, 70, "EPIC",
+        100f, 1, statusMap, baseStatusMap, 100f, 0, Map.of());
+    EquipmentSnapshot snapshot = new EquipmentSnapshot(CHAR_ID, List.of(weapon), "rev-p12-panel");
+    PlayerStatusCalculator.Result published = new PlayerStatusCalculator.Result(
+        Map.of("STR", 115.0, "AttackPower", 1250.0), "panel-p12");
+
+    WornOptionAudit.AuditReport report = WornOptionAudit.audit(db, snapshot, published);
+    check(!report.hasAnomalies(),
+        "P12_BASE_STATUS weapon with panel_attack_power must have 0 anomalies, got " + report.anomalies());
+    check(report.entries().size() == 2,
+        "Expected 2 audited P12_BASE_STATUS entries, got " + report.entries().size());
+
+    Map<String, WornOptionAudit.Entry> byStat = report.entries().stream()
+        .collect(Collectors.toMap(WornOptionAudit.Entry::stat, e -> e));
+    check(byStat.containsKey("STR")
+            && Math.abs(byStat.get("STR").panelContribution() - 15.0) < 1e-6
+            && byStat.get("STR").status() == WornOptionAudit.Status.OK,
+        "Expected valid P12_BASE_STATUS STR=15.0 entry, got " + byStat.get("STR"));
+    check(byStat.containsKey("AttackPower")
+            && Math.abs(byStat.get("AttackPower").panelContribution() - 250.0) < 1e-6
+            && byStat.get("AttackPower").status() == WornOptionAudit.Status.OK,
+        "Expected valid P12_BASE_STATUS AttackPower=250.0 entry, got " + byStat.get("AttackPower"));
+
+    Map<String, Double> stats = new HashMap<>();
+    Map<String, String> types = Map.of("STR", "Float", "AttackPower", "Float");
+    new StatusItemProjection(db).apply(CHAR_ID, stats, Map.of(), types, weapon, 0);
+    check(Math.abs(stats.getOrDefault("AttackPower", 0.0) - 1250.0) < 1e-6,
+        "Expected AttackPower=1250.0 (1000 panel + 250 P12_BASE_STATUS), got " + stats.get("AttackPower"));
+    check(Math.abs(stats.getOrDefault("STR", 0.0) - 115.0) < 1e-6,
+        "Expected STR=115.0 (100 ItemInfo + 15 P12_BASE_STATUS), got " + stats.get("STR"));
+  }
+
+  private static void verifySnapshotMismatchStillAuditsOutOfBoundsSnapshot(Database db)
+      throws Exception {
+    long instanceId = 8004L;
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO character_inventory(id, character_id, equipped) VALUES (8004, 7001, 1)");
+      st.execute("INSERT INTO equipment_instance_status VALUES (8004, 'STATUS', 'STR', 25.0, 'p3:SDB-identify')");
+      st.execute("INSERT INTO equipment_instance_status VALUES (8004, 'STATUS', 'AttackPower', 50.0, 'P12_BASE_STATUS')");
+    }
+
+    EquipmentSnapshot.Item item = new EquipmentSnapshot.Item(
+        "MAIN_WEAPON", 4, instanceId, "WPN_MISMATCH_OOB", 1000.0, 4, 4L, 70, "EPIC",
+        100f, 1, Map.of("STR", 1e12f), Map.of("AttackPower", 1e12f), 100f, 0, Map.of());
+    EquipmentSnapshot snapshot = new EquipmentSnapshot(CHAR_ID, List.of(item), "rev-mismatch-oob");
+    WornOptionAudit.AuditReport report = WornOptionAudit.audit(
+        db, snapshot, new PlayerStatusCalculator.Result(Map.of(), "panel-empty"));
+
+    Set<WornOptionAudit.Status> strStatuses = report.anomalies().stream()
+        .filter(a -> "STR".equals(a.stat()))
+        .map(WornOptionAudit.Anomaly::status)
+        .collect(Collectors.toSet());
+    check(strStatuses.contains(WornOptionAudit.Status.SNAPSHOT_MISMATCH)
+            && strStatuses.contains(WornOptionAudit.Status.OUT_OF_BOUNDS),
+        "STATUS mismatch with OOB snapshot must report both SNAPSHOT_MISMATCH and OUT_OF_BOUNDS, got "
+            + report.anomalies());
+
+    Set<WornOptionAudit.Status> atkStatuses = report.anomalies().stream()
+        .filter(a -> "AttackPower".equals(a.stat()) && !"PANEL".equals(a.kind()))
+        .map(WornOptionAudit.Anomaly::status)
+        .collect(Collectors.toSet());
+    check(atkStatuses.contains(WornOptionAudit.Status.SNAPSHOT_MISMATCH)
+            && atkStatuses.contains(WornOptionAudit.Status.OUT_OF_BOUNDS),
+        "P12_BASE_STATUS mismatch with OOB baseStatus must report both SNAPSHOT_MISMATCH and OUT_OF_BOUNDS, got "
+            + report.anomalies());
   }
 
   private static void verifyMetadataConvertAntiSaturation() {

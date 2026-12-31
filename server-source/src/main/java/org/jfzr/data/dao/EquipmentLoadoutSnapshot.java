@@ -24,6 +24,7 @@ import org.jfzr.protocol.ItemHash;
 final class EquipmentLoadoutSnapshot {
   private static final Pattern LEVEL_RANGE = Pattern.compile("\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)");
   private static final Pattern LEVEL_MIN = Pattern.compile("\\d+");
+  private static final String P12_BASE_STATUS_SOURCE = "P12_BASE_STATUS";
 
   private record CharacterClassInfo(int level, Set<String> allowedCategories) {}
 
@@ -319,7 +320,7 @@ final class EquipmentLoadoutSnapshot {
             .values());
     TreeMap localSortedLookup = new TreeMap();
     long instanceId = localRows.getLong("instance_id");
-    EquipmentDefinitionStatus.readInstanceStatus(
+    readEquippedInstanceStatus(
         connection, instanceId, sortedLookup, currentSortedLookup, localSortedLookup);
     long itemSerialHi =
         localRows.getLong("item_serial_hi") << 32 | localRows.getLong("item_serial") & 4294967295L;
@@ -337,6 +338,59 @@ final class EquipmentLoadoutSnapshot {
         localRows.getInt("enhance_level"), localSortedLookup);
     currentEntries.add(currentItem);
     textBuilder.append('|').append(currentItem).append('|').append(definitionStatus.stamp());
+  }
+
+  private static void readEquippedInstanceStatus(
+      Connection connection,
+      long instanceId,
+      Map<String, Float> status,
+      Map<String, Float> baseStatus,
+      Map<String, Float> enhance)
+      throws Exception {
+    boolean hasSource = TradeModels.columnExists(connection, "equipment_instance_status", "source");
+    String sql = hasSource
+        ? "SELECT kind,status_key,value,source FROM equipment_instance_status WHERE instance_id=? ORDER BY kind,status_key"
+        : "SELECT kind,status_key,value,'' FROM equipment_instance_status WHERE instance_id=? ORDER BY kind,status_key";
+    TreeMap<String, Float> resolvedBaseStatus = new TreeMap<>();
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, instanceId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        while (rows.next()) {
+          applyEquippedInstanceStatusRow(rows, instanceId, status, resolvedBaseStatus, enhance);
+        }
+      }
+    }
+    if (!resolvedBaseStatus.isEmpty()) {
+      baseStatus.clear();
+      baseStatus.putAll(resolvedBaseStatus);
+    }
+  }
+
+  private static void applyEquippedInstanceStatusRow(
+      ResultSet rows,
+      long instanceId,
+      Map<String, Float> status,
+      Map<String, Float> resolvedBaseStatus,
+      Map<String, Float> enhance)
+      throws Exception {
+    String kind = rows.getString(1);
+    String statusKey = rows.getString(2);
+    float value = rows.getFloat(3);
+    String source = rows.getString(4);
+    if ("BASE".equals(kind)) {
+      throw new IllegalStateException(
+          "BASE deltas are not a full Apple::Item field; persist the resolved final"
+              + " value as STATUS for instance " + instanceId);
+    }
+    if ("ENHANCE".equals(kind)) {
+      enhance.put(statusKey, value);
+      return;
+    }
+    if ("STATUS".equals(kind) && P12_BASE_STATUS_SOURCE.equals(source)) {
+      resolvedBaseStatus.put(statusKey, value);
+      return;
+    }
+    status.put(statusKey, value);
   }
 
   static EquipmentSnapshot snapshotWithoutDefinitions(

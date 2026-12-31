@@ -22,6 +22,7 @@ import org.jfzr.data.dao.QuestAuxiliaryDao;
 import org.jfzr.feature.SoloGuildProgress;
 import org.jfzr.feature.TitleSelection;
 import org.jfzr.game.PlayerStatusCalculator;
+import org.jfzr.game.WornOptionAudit;
 
 public final class Loop15EquipmentAuthorityRegression {
   private static final DateTimeFormatter SQLITE_UTC =
@@ -428,6 +429,82 @@ public final class Loop15EquipmentAuthorityRegression {
     System.out.println("PASS: minimal schema graceful degradation");
   }
 
+  private static void verifyP12BaseStatusChannelAndAudit(Path tempDir, Path resourceRoot)
+      throws Exception {
+    Path dbPath = tempDir.resolve("p12-base-status-audit.db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      seedFullSchema(db);
+      exec(
+          db,
+          "INSERT INTO DefaultStatusData VALUES(6,'STR','Float','')",
+          "INSERT INTO item_detail VALUES(201,'PANEL_P12_SWORD',30,'EPIC',NULL,NULL)",
+          "INSERT INTO weapon_display_config VALUES(201,1000.0)",
+          "INSERT INTO ItemInfo(row_id,Id,src_file,EquipInfo_Status_key,EquipInfo_Status_value,"
+              + "EquipInfo_BaseStatusId,EquipInfo_MaxDurability,EquipInfo_EquipCategory,"
+              + "EquipInfo_LimitLevel) VALUES"
+              + "(201,'PANEL_P12_SWORD',NULL,'STR','100.0',NULL,100.0,'SWORD','(1,70)')",
+          "INSERT INTO character_inventory VALUES"
+              + "(50,1,4,-1,0,5050,0,'PANEL_P12_SWORD',201,'EPIC',100.0,1,1,0,NULL)",
+          "INSERT INTO character_equipment VALUES(1,'MAIN_WEAPON',201,50,'test')",
+          "INSERT INTO equipment_instance_status VALUES"
+              + "(50,'STATUS','STR',15.0,'P12_BASE_STATUS'),"
+              + "(50,'STATUS','AttackPower',250.0,'P12_BASE_STATUS')");
+
+      EquipmentDao eqDao = new EquipmentDao(db, resourceRoot.toString());
+      PlayerStatusCalculator calc = new PlayerStatusCalculator(db, resourceRoot.toString());
+      EquipmentSnapshot emptySnap = eqDao.snapshot(2L);
+      Map<String, Double> basePanel = calc.calculate("DEFAULT", 30, emptySnap).values();
+      double baseAtk = basePanel.getOrDefault("AttackPower", 0.0);
+      double baseStr = basePanel.getOrDefault("STR", 0.0);
+
+      EquipmentSnapshot snap = eqDao.snapshot(1L);
+      check(snap.items().size() == 1, "Expected 1 equipped weapon in snapshot");
+      EquipmentSnapshot.Item weapon = snap.items().get(0);
+      check(Math.abs(weapon.status().getOrDefault("STR", 0.0f) - 100.0f) < 1e-6,
+          "ItemInfo STR=100 must remain in status(), got " + weapon.status());
+      check(Math.abs(weapon.baseStatus().getOrDefault("STR", 0.0f) - 15.0f) < 1e-6
+              && Math.abs(weapon.baseStatus().getOrDefault("AttackPower", 0.0f) - 250.0f) < 1e-6,
+          "P12_BASE_STATUS rows must load into baseStatus(), got " + weapon.baseStatus());
+
+      PlayerStatusCalculator.Result published = calc.calculate("DEFAULT", 30, snap);
+      double atkDelta = published.values().getOrDefault("AttackPower", 0.0) - baseAtk;
+      double strDelta = published.values().getOrDefault("STR", 0.0) - baseStr;
+      check(Math.abs(atkDelta - 1250.0) < 1e-6,
+          "panel_attack_power(1000) + P12_BASE_STATUS AttackPower(250) must yield 1250.0, got "
+              + atkDelta);
+      check(Math.abs(strDelta - 115.0) < 1e-6,
+          "ItemInfo STR(100) + P12_BASE_STATUS STR(15) must yield 115.0, got " + strDelta);
+
+      WornOptionAudit.AuditReport cleanReport = WornOptionAudit.audit(db, snap, published);
+      check(!cleanReport.hasAnomalies(),
+          "Valid P12_BASE_STATUS weapon must produce 0 anomalies, got " + cleanReport.anomalies());
+      check(cleanReport.entries().size() == 2,
+          "Expected 2 audited entries for STR and AttackPower, got " + cleanReport.entries().size());
+
+      // SNAPSHOT_MISMATCH with out-of-bounds snapshot value must report both anomalies.
+      EquipmentSnapshot.Item tamperedWeapon = new EquipmentSnapshot.Item(
+          weapon.slot(), weapon.equipId(), weapon.inventoryId(), weapon.definitionId(),
+          weapon.panelAttackPower(), weapon.itemHash(), weapon.serial(), weapon.level(),
+          weapon.grade(), weapon.durability(), weapon.stackCount(),
+          weapon.status(), Map.of("STR", 15.0f, "AttackPower", 1e12f),
+          weapon.maxDurability(), weapon.enhanceLevel(), weapon.enhanceFactors());
+      EquipmentSnapshot tamperedSnap =
+          new EquipmentSnapshot(1L, List.of(tamperedWeapon), "tampered-rev", snap.slotIndices());
+      WornOptionAudit.AuditReport tamperedReport =
+          WornOptionAudit.audit(db, tamperedSnap, published);
+      boolean hasMismatch = tamperedReport.anomalies().stream()
+          .anyMatch(a -> "AttackPower".equals(a.stat())
+              && a.status() == WornOptionAudit.Status.SNAPSHOT_MISMATCH);
+      boolean hasOob = tamperedReport.anomalies().stream()
+          .anyMatch(a -> "AttackPower".equals(a.stat())
+              && a.status() == WornOptionAudit.Status.OUT_OF_BOUNDS);
+      check(hasMismatch && hasOob,
+          "Tampered snapshot must report both SNAPSHOT_MISMATCH and OUT_OF_BOUNDS, got "
+              + tamperedReport.anomalies());
+    }
+    System.out.println("PASS: P12_BASE_STATUS channel separation, panel projection, and audit");
+  }
+
   private static void deleteRecursively(Path root) throws Exception {
     if (!Files.exists(root)) {
       return;
@@ -450,6 +527,7 @@ public final class Loop15EquipmentAuthorityRegression {
       verifyInv3DuplicateUidAndSerial(tempDir, resourceRoot);
       verifyInv4SlotAndClassAdmission(tempDir, resourceRoot);
       verifyMinimalSchemaDegradation(tempDir, resourceRoot);
+      verifyP12BaseStatusChannelAndAudit(tempDir, resourceRoot);
       System.out.println("ALL PASS: Loop15EquipmentAuthorityRegression");
     } finally {
       deleteRecursively(tempDir);
