@@ -6,6 +6,7 @@
 
 package org.jfzr.feature;
 
+import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -15,7 +16,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.DoubleSupplier;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -35,9 +35,9 @@ import org.jfzr.session.Session;
 public final class StarEngraveService {
   private static final int MAKE_PIECE_PAYLOAD_BYTES = 12;
   private static final int LEVEL_UP_PAYLOAD_BYTES = 8;
+  private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
-  private static volatile DoubleSupplier randomRollSupplier =
-      () -> ThreadLocalRandom.current().nextDouble();
+  private static volatile DoubleSupplier randomRollSupplier = SECURE_RANDOM::nextDouble;
 
   private StarEngraveService() {}
 
@@ -54,11 +54,11 @@ public final class StarEngraveService {
   private record LevelUpOutcome(int result, boolean goldDeducted) {}
 
   static void setRandomRollSupplierForTest(DoubleSupplier supplier) {
-    randomRollSupplier = supplier != null ? supplier : () -> ThreadLocalRandom.current().nextDouble();
+    randomRollSupplier = supplier != null ? supplier : SECURE_RANDOM::nextDouble;
   }
 
   static void resetRandomRollSupplierForTest() {
-    randomRollSupplier = () -> ThreadLocalRandom.current().nextDouble();
+    randomRollSupplier = SECURE_RANDOM::nextDouble;
   }
 
   public static byte[] encodeMakePieceRequest(long itemRowId, int pieceSlot) {
