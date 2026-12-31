@@ -11,6 +11,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -37,6 +38,9 @@ final class P12PreventLeavingTimeAttackStore {
       FROM p12_prevent_leaving_time_attack
       WHERE character_id = ? AND business_day_cst = ?
       """;
+
+  private static final String SELECT_ANY_HISTORY_SQL =
+      "SELECT 1 FROM p12_prevent_leaving_time_attack WHERE character_id = ? LIMIT 1";
 
   private static final String INSERT_STATE_SQL = """
       INSERT INTO p12_prevent_leaving_time_attack (
@@ -184,17 +188,39 @@ final class P12PreventLeavingTimeAttackStore {
     }
   }
 
-  static String readCompatState(Connection connection, int characterId) throws SQLException {
-    if (!TradeModels.tableExists(connection, "p12_progression_state")) {
+  static boolean hasAnyHistory(Connection connection, int characterId) throws SQLException {
+    try (PreparedStatement statement = connection.prepareStatement(SELECT_ANY_HISTORY_SQL)) {
+      statement.setInt(1, characterId);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  static String readCompatState(Connection connection, int characterId, String businessDay)
+      throws SQLException {
+    if (businessDay == null
+        || businessDay.isBlank()
+        || !TradeModels.tableExists(connection, "p12_progression_state")) {
       return "";
     }
     String sql =
-        "SELECT state_value FROM p12_progression_state WHERE character_id = ? AND state_key = ?";
+        "SELECT state_value, updated_at FROM p12_progression_state "
+            + "WHERE character_id = ? AND state_key = ?";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       statement.setString(2, STATE_KEY_COMPAT);
       try (ResultSet rows = statement.executeQuery()) {
-        return rows.next() ? rows.getString(1) : "";
+        if (!rows.next()) {
+          return "";
+        }
+        String stateValue = rows.getString(1);
+        long updatedAtMs = rows.getLong(2);
+        if (stateValue == null || stateValue.isBlank() || updatedAtMs <= 0L) {
+          return "";
+        }
+        String compatDay = DailyGrants.businessDay(Instant.ofEpochMilli(updatedAtMs)).toString();
+        return businessDay.equals(compatDay) ? stateValue : "";
       }
     }
   }

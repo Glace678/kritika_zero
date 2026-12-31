@@ -42,7 +42,13 @@ public final class P12PreventLeavingTimeAttackService {
       long claimedAtMs) {}
 
   private record ClaimOutcome(
-      boolean goldUpdated, List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {}
+      boolean timedOut,
+      boolean goldUpdated,
+      List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {
+    static ClaimOutcome expired() {
+      return new ClaimOutcome(true, false, List.of());
+    }
+  }
 
   private P12PreventLeavingTimeAttackService() {}
 
@@ -175,6 +181,9 @@ public final class P12PreventLeavingTimeAttackService {
             true,
             connection ->
                 claimRewardInTx(connection, characterId, businessDay, onlineQualified, nowMillis));
+    if (outcome.timedOut()) {
+      throw new BusinessRejectionException("time attack expired");
+    }
     overrides.put("Result", 0);
     if (outcome.goldUpdated()) {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
@@ -197,8 +206,13 @@ public final class P12PreventLeavingTimeAttackService {
       state = lazyInitReadyInTx(connection, characterId, businessDay, onlineQualified, nowMillis);
     }
     SocialBody.require(STATE_READY.equals(state.state()), "challenge not ready or already closed");
-    SocialBody.require(
-        state.expireAtMs() <= 0L || nowMillis <= state.expireAtMs(), "time attack expired");
+    if (state.expireAtMs() > 0L && nowMillis > state.expireAtMs()) {
+      P12PreventLeavingTimeAttackStore.markExpiredInTx(
+          connection, characterId, businessDay, nowMillis);
+      P12PreventLeavingTimeAttackStore.syncCompatState(
+          connection, characterId, STATE_EXPIRED, 0, nowMillis);
+      return ClaimOutcome.expired();
+    }
     ClaimOutcome granted = grantRewardsInTx(connection, characterId);
     P12PreventLeavingTimeAttackStore.markClaimedInTx(
         connection, characterId, businessDay, nowMillis);
@@ -214,7 +228,7 @@ public final class P12PreventLeavingTimeAttackService {
       boolean onlineQualified,
       long nowMillis)
       throws SQLException {
-    String compat = P12PreventLeavingTimeAttackStore.readCompatState(connection, characterId);
+    String compat = readCompatFallbackInTx(connection, characterId, businessDay);
     boolean eligible = STATE_READY.equals(compat) || onlineQualified;
     SocialBody.require(eligible, "time attack challenge not ready");
     long expireAtMs = Math.addExact(nowMillis, DEFAULT_CHALLENGE_WINDOW_MS);
@@ -233,7 +247,7 @@ public final class P12PreventLeavingTimeAttackService {
             DEFAULT_REWARD_ITEM,
             DEFAULT_REWARD_COUNT,
             "inventory full for prevent leaving reward");
-    return new ClaimOutcome(granted.goldUpdated(), granted.syncedSlots());
+    return new ClaimOutcome(false, granted.goldUpdated(), granted.syncedSlots());
   }
 
   private static void handleExpire(P12WaveStateDao stateDao, int characterId, long nowMillis) {
@@ -248,7 +262,7 @@ public final class P12PreventLeavingTimeAttackService {
     TimeAttackState state =
         P12PreventLeavingTimeAttackStore.selectState(connection, characterId, businessDay);
     if (state == null) {
-      String compat = P12PreventLeavingTimeAttackStore.readCompatState(connection, characterId);
+      String compat = readCompatFallbackInTx(connection, characterId, businessDay);
       boolean canExpireCompat = STATE_READY.equals(compat) || STATE_ACTIVE.equals(compat);
       SocialBody.require(canExpireCompat, "challenge not active or ready");
       P12PreventLeavingTimeAttackStore.insertState(
@@ -258,11 +272,24 @@ public final class P12PreventLeavingTimeAttackService {
       return true;
     }
     SocialBody.require(!STATE_CLAIMED.equals(state.state()), "claimed time attack cannot expire");
+    if (STATE_EXPIRED.equals(state.state())) {
+      P12PreventLeavingTimeAttackStore.syncCompatState(
+          connection, characterId, STATE_EXPIRED, 0, nowMillis);
+      return true;
+    }
     P12PreventLeavingTimeAttackStore.markExpiredInTx(
         connection, characterId, businessDay, nowMillis);
     P12PreventLeavingTimeAttackStore.syncCompatState(
         connection, characterId, STATE_EXPIRED, 0, nowMillis);
     return true;
+  }
+
+  private static String readCompatFallbackInTx(
+      Connection connection, int characterId, String businessDay) throws SQLException {
+    if (P12PreventLeavingTimeAttackStore.hasAnyHistory(connection, characterId)) {
+      return "";
+    }
+    return P12PreventLeavingTimeAttackStore.readCompatState(connection, characterId, businessDay);
   }
 
   private static void requireEventActive(P12WaveStateDao stateDao, long nowMillis) {
