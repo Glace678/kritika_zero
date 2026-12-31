@@ -874,6 +874,8 @@ public final class LoopG06HomesteadLifecycleRegression {
       testBridgeCapacityTabAndMultiStack(dir);
       testSlotUnlockAccelerationAndMultiSlot(dir, db);
       testOnlinePlantRouterLifecycle(dir, db);
+      testExpiredPlantFoodAcceleration(dir);
+      testFishingCastPurgeOrder(dir);
     }
     testOfflineMaturityReopen(dir, dbFile, props);
     try (Database _noop = null) {
@@ -1291,6 +1293,143 @@ public final class LoopG06HomesteadLifecycleRegression {
       clock.sec += 125;
       Phase9Offline.dispatch(game, new String[] {"1", "harvest", "0"});
       check(game.activeGardenSlots().isEmpty(), "Phase9Offline sow/harvest CLI compatibility preserved");
+    }
+  }
+
+  private static void insertInvWithExpire(
+      Database db, long charId, int tab, int slot, String itemId, int stack, String expireTime)
+      throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+                    + "item_id,grade,stack_count,equipped,tab,expire_time) "
+                    + "VALUES(?,?,?,(SELECT coalesce(max(item_serial),0)+1 FROM character_inventory),"
+                    + "?,'LOW',?,0,?,?)")) {
+      ps.setLong(1, charId);
+      ps.setInt(2, SlotKey.of(slot));
+      ps.setInt(3, slot);
+      ps.setString(4, itemId);
+      ps.setInt(5, stack);
+      ps.setInt(6, tab);
+      ps.setString(7, expireTime);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void testExpiredPlantFoodAcceleration(Path dir) throws Exception {
+    Path subDir = Files.createDirectories(dir.resolve("expired-plant-food"));
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database db =
+        new Database(subDir.resolve("expired-food.db").toString(), SoloBalance.from(props))) {
+      seed(subDir, db);
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("ALTER TABLE character_inventory ADD COLUMN expire_time TEXT");
+      }
+      TestClock clock = new TestClock(); // 1740000000 = 2025-02-19 21:20:00 UTC
+      Phase9Endgame game = new Phase9Endgame(db, 1, subDir.toString(), clock);
+      int consumeTab = InventoryTabIndex.of("CONSUME_TAB");
+      game.sow("Plant_Low_Herb", 0);
+      insertInvWithExpire(db, 1, consumeTab, 0, "CN_ACBindCash_Plant_Food_01", 3, "2025-02-19 21:19:59");
+      insertInvWithExpire(db, 1, consumeTab, 1, "CN_ACBindCash_Plant_Food_02", 2, "2025-02-19 21:20:00");
+      insertInvWithExpire(db, 1, consumeTab, 2, "CN_ACBindCash_Plant_Food_03", 2, "2025-02-19 21:21:00");
+      insertInvWithExpire(db, 1, consumeTab, 3, "CN_ACBindCash_Plant_Food_04", 2, null);
+      long readyBefore = scalar(db, "SELECT ready FROM p9_garden WHERE owner=1 AND slot=0");
+
+      Packet expired =
+          Phase9GameplayRouter.dispatch(
+              game, wireEnvelope(0xB4D4, List.of(new Phase9Wire.Trace(consumeTab, 0, 1)), 0), null, 1, 1L);
+      check(expired.opcode() == 0xAC03 && expired.body()[0] == 1, "0xB4D4 rejects expired PlantFood");
+      check(scalar(db, "SELECT ready FROM p9_garden WHERE owner=1 AND slot=0") == readyBefore, "expired PlantFood preserves ready");
+      check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND slot_index=0") == 3, "expired PlantFood preserves stack");
+
+      Packet boundary =
+          Phase9GameplayRouter.dispatch(
+              game, wireEnvelope(0xB4D4, List.of(new Phase9Wire.Trace(consumeTab, 1, 1)), 0), null, 1, 2L);
+      check(boundary.opcode() == 0xAC03 && boundary.body()[0] == 1, "0xB4D4 rejects exact-boundary PlantFood");
+      check(scalar(db, "SELECT ready FROM p9_garden WHERE owner=1 AND slot=0") == readyBefore, "boundary PlantFood preserves ready");
+      check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND slot_index=1") == 2, "boundary PlantFood preserves stack");
+
+      Packet future =
+          Phase9GameplayRouter.dispatch(
+              game, wireEnvelope(0xB4D4, List.of(new Phase9Wire.Trace(consumeTab, 2, 1)), 0), null, 1, 3L);
+      check(future.opcode() == 0xAC03 && future.body()[0] == 0, "0xB4D4 accepts unexpired PlantFood");
+      check(scalar(db, "SELECT ready FROM p9_garden WHERE owner=1 AND slot=0") == readyBefore - 15L, "unexpired PlantFood reduces ready by 15s");
+      check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND slot_index=2") == 1, "unexpired PlantFood deducted by 1");
+
+      Packet permanent =
+          Phase9GameplayRouter.dispatch(
+              game, wireEnvelope(0xB4D4, List.of(new Phase9Wire.Trace(consumeTab, 3, 1)), 0), null, 1, 4L);
+      check(permanent.opcode() == 0xAC03 && permanent.body()[0] == 0, "0xB4D4 accepts permanent PlantFood");
+      check(scalar(db, "SELECT ready FROM p9_garden WHERE owner=1 AND slot=0") == readyBefore - 30L, "permanent PlantFood reduces ready by 15s");
+
+      clock.sec += 60; // Advance ctx.now() to 2025-02-19 21:21:00 UTC -> slot 2 is now expired
+      Packet nowExpired =
+          Phase9GameplayRouter.dispatch(
+              game, wireEnvelope(0xB4D4, List.of(new Phase9Wire.Trace(consumeTab, 2, 1)), 0), null, 1, 5L);
+      check(nowExpired.opcode() == 0xAC03 && nowExpired.body()[0] == 1, "0xB4D4 rejects PlantFood after ctx.now() passes expire_time");
+      check(scalar(db, "SELECT ready FROM p9_garden WHERE owner=1 AND slot=0") == readyBefore - 30L, "newly expired PlantFood preserves ready");
+      check(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND slot_index=2") == 1, "newly expired PlantFood preserves stack");
+    }
+  }
+
+  private static void testFishingCastPurgeOrder(Path dir) throws Exception {
+    Path subDir = Files.createDirectories(dir.resolve("fishing-purge-order"));
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database db =
+        new Database(subDir.resolve("purge-order.db").toString(), SoloBalance.from(props))) {
+      seed(subDir, db);
+      TestClock clock = new TestClock();
+      Phase9Endgame game = new Phase9Endgame(db, 1, subDir.toString(), clock);
+      ServerPhysicsWorld world = createWaterWorld(subDir);
+      int consumeTab = InventoryTabIndex.of("CONSUME_TAB");
+      insertInv(db, 1, consumeTab, 0, "Consume_Fishing_Bait_01", 5);
+
+      // t=0: prepare cast (p9_fishing.at = t0)
+      world.observe(7, "town", new Vec(3, 1, 3), 100L);
+      Packet prep0 = Phase9GameplayRouter.dispatch(game, wireEnvelope(0x5A69), world, 7, 101L);
+      check(prep0.opcode() == 0x99D6 && prep0.body()[0] == 0, "t=0 0x5A69 prepare succeeds");
+
+      // t=15: confirm cast via 0x3C1B([]) (p9_fishing_bait.at = t0 + 15)
+      clock.sec += 15;
+      world.observe(7, "town", new Vec(3, 1, 3), 15_000_000_100L);
+      Packet confirm15 =
+          Phase9GameplayRouter.dispatch(game, wireEnvelope(0x3C1B, List.of(), 0, 0), world, 7, 15_000_000_101L);
+      check(confirm15.opcode() == 0x7899 && confirm15.body()[0] == 0, "t=15 0x3C1B([]) confirm succeeds");
+      check(scalar(db, "SELECT count(*) FROM p9_fishing_bait WHERE owner=1") == 1, "t=15 p9_fishing_bait inserted");
+
+      // t=25: p9_fishing expired (25-0>20) while p9_fishing_bait is not (25-15=10<=20); re-cast must purge both
+      clock.sec += 10;
+      world.observe(7, "town", new Vec(3, 1, 3), 25_000_000_100L);
+      Packet recast25 = Phase9GameplayRouter.dispatch(game, wireEnvelope(0x5A69), world, 7, 25_000_000_101L);
+      check(recast25.opcode() == 0x99D6 && recast25.body()[0] == 0, "t=25 re-cast 0x5A69 succeeds");
+      check(scalar(db, "SELECT at FROM p9_fishing WHERE owner=1") == clock.sec, "t=25 fresh p9_fishing recorded");
+      check(scalar(db, "SELECT count(*) FROM p9_fishing_bait WHERE owner=1") == 0, "t=25 orphaned p9_fishing_bait purged");
+
+      // t=26: confirm new cast via 0x3C1B([]) must NOT be blocked by stale p9_fishing_bait
+      clock.sec += 1;
+      world.observe(7, "town", new Vec(3, 1, 3), 26_000_000_100L);
+      Packet confirm26 =
+          Phase9GameplayRouter.dispatch(game, wireEnvelope(0x3C1B, List.of(), 0, 0), world, 7, 26_000_000_101L);
+      check(confirm26.opcode() == 0x7899 && confirm26.body()[0] == 0, "t=26 0x3C1B([]) confirm succeeds");
+      check(scalar(db, "SELECT at FROM p9_fishing_bait WHERE owner=1") == clock.sec, "t=26 fresh p9_fishing_bait recorded");
+
+      // t=46: p9_fishing(t=25) expired (cutoff=26) while p9_fishing_bait(t=26) not <26; purgeExpiredCast clears both
+      clock.sec += 20;
+      check(Phase9HomesteadActivities.purgeExpiredCast(game), "t=46 purgeExpiredCast returns true");
+      check(scalar(db, "SELECT count(*) FROM p9_fishing WHERE owner=1") == 0, "t=46 p9_fishing cleared");
+      check(scalar(db, "SELECT count(*) FROM p9_fishing_bait WHERE owner=1") == 0, "t=46 orphaned p9_fishing_bait cleared");
+
+      // Subsequent prepare + 0xCB98 cancelPrepare is not blocked
+      world.observe(7, "town", new Vec(3, 1, 3), 46_000_000_100L);
+      Packet prep46 = Phase9GameplayRouter.dispatch(game, wireEnvelope(0x5A69), world, 7, 46_000_000_101L);
+      check(prep46.opcode() == 0x99D6 && prep46.body()[0] == 0, "t=46 0x5A69 prepare succeeds");
+      Packet cancel46 = Phase9GameplayRouter.dispatch(game, wireEnvelope(0xCB98), world, 7, 46_000_000_102L);
+      check(cancel46.opcode() == 0x5D21 && cancel46.body()[0] == 0, "t=46 0xCB98 cancelPrepare succeeds");
+      check(scalar(db, "SELECT count(*) FROM p9_fishing WHERE owner=1") == 0, "t=46 0xCB98 cleared prepared cast");
     }
   }
 }
