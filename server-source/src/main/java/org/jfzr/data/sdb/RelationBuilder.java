@@ -280,8 +280,10 @@ public final class RelationBuilder {
       } else if (tableExists(connection, "ShopInfo")) {
         log.debug("跳过 ShopInfo 规范行分类（缺少必需列 row_id/Id/src_file）");
       }
-      if (tableExists(connection, "SellItem")) {
+      if (hasAllColumns(connection, "SellItem", "_parent_table")) {
         updateSellItemRowKind(connection);
+      } else if (tableExists(connection, "SellItem")) {
+        log.debug("跳过 SellItem.RowKind 派生列填充（缺少必需列 _parent_table）");
       }
       tx.commit();
     }

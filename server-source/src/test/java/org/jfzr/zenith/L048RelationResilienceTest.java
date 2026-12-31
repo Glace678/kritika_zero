@@ -21,7 +21,13 @@ public final class L048RelationResilienceTest {
     Path workspace = Files.createTempDirectory("l048-relation-resilience-");
     verifySellItemWithoutShopTablesSkipsSafely(workspace.resolve("poc05-partial-sellitem.db"));
     verifyMinimalSellItemMissingParentTableSkipsSafely(workspace.resolve("poc06-min-sellitem.db"));
+    verifySellItemMissingParentTableDoesNotRollbackShopInfo(
+        workspace.resolve("poc06-sellitem-no-rollback.db"));
     verifyMinimalShopInfoMissingSrcFileSkipsSafely(workspace.resolve("poc06-min-shopinfo.db"));
+    verifyMissingIsCanonicalSkipsFilteredLookupAndFallsBack(
+        workspace.resolve("poc06-missing-iscanonical-pointer.db"));
+    verifyCaseInsensitivePointerLookupAndMissingRowIdGuards(
+        workspace.resolve("poc06-case-and-rowid-guards.db"));
     verifyMalformedParentRowIdsRejected(workspace.resolve("poc07-bad-parent-row-id.db"));
     verifyNpcSelfLoopBlockedAndRolledBack(workspace.resolve("poc08-npc-self-loop.db"));
     verifyNpcTwoNodeCycleBlockedAndRolledBack(workspace.resolve("poc08-npc-two-cycle.db"));
@@ -73,6 +79,89 @@ public final class L048RelationResilienceTest {
       requireZeroLeases(db, "poc06 minimal ShopInfo");
       require(report.failedStages() == 0 && !report.hasFailures(),
           "简化 ShopInfo 缺 src_file 时 buildStrict 不应失败: " + report);
+    }
+  }
+
+  private static void verifySellItemMissingParentTableDoesNotRollbackShopInfo(Path dbPath)
+      throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE ShopInfo (row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT)");
+        stmt.execute("INSERT INTO ShopInfo VALUES (1, 'SHOP_1', 'Shop_BASE.xml')");
+        stmt.execute("INSERT INTO ShopInfo VALUES (2, 'SHOP_1', 'Shop_CN.xml')");
+        stmt.execute("CREATE TABLE SellItem (row_id INTEGER PRIMARY KEY, Id TEXT)");
+        stmt.execute("INSERT INTO SellItem VALUES (10, 'ITEM_ONLY')");
+      }
+      var report = new RelationBuilder(db).build();
+      requireZeroLeases(db, "poc06 SellItem missing _parent_table with ShopInfo");
+      require(hasColumn(db, "ShopInfo", "IsCanonical") && hasColumn(db, "ShopInfo", "Region"),
+          "SellItem 缺 _parent_table 不应回滚同事务的 ShopInfo.IsCanonical/Region");
+      require(scalar(db, "SELECT COUNT(*) FROM ShopInfo WHERE Region = 'CN' AND IsCanonical = 1") == 1L,
+          "ShopInfo 规范行分类结果应成功提交");
+      require(!hasColumn(db, "SellItem", "RowKind"),
+          "SellItem 缺 _parent_table 时应跳过 RowKind 填充");
+      require(report.failedStages() == 1,
+          "仅应因 v_shop 视图缺列记录 1 个失败阶段，派生列阶段不应失败: " + report);
+    }
+  }
+
+  private static void verifyMissingIsCanonicalSkipsFilteredLookupAndFallsBack(Path dbPath)
+      throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute(
+            "CREATE TABLE ShopInfo (row_id INTEGER PRIMARY KEY, Id TEXT, SellItems_Id TEXT)");
+        stmt.execute("INSERT INTO ShopInfo VALUES (1, 'SHOP_A', 'SHOP_A')");
+        stmt.execute("CREATE TABLE LimitedNpcShopItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT)");
+        stmt.execute("INSERT INTO LimitedNpcShopItemInfo VALUES (20, 'SHOP_A')");
+        stmt.execute("CREATE TABLE FixedNpcInfo (row_id INTEGER PRIMARY KEY, Id TEXT, ShopId TEXT)");
+        stmt.execute("INSERT INTO FixedNpcInfo VALUES (30, 'NPC_1', 'SHOP_A')");
+      }
+      var report = new RelationBuilder(db).buildStrict();
+      requireZeroLeases(db, "poc06 missing IsCanonical pointer fallback");
+      require(report.failedStages() == 0 && !report.hasFailures(),
+          "ShopInfo 缺 src_file 导致无 IsCanonical 列时 buildStrict 应零失败通过: " + report);
+      require(
+          scalar(db, "SELECT COUNT(*) FROM FixedNpcInfo WHERE Shop_row_id = 20 AND Shop_table = 'LimitedNpcShopItemInfo'")
+              == 1L,
+          "跳过缺少 IsCanonical 的 ShopInfo lookup 后，FixedNpcInfo 应继续回退命中 LimitedNpcShopItemInfo");
+      require(
+          scalar(db, "SELECT COUNT(*) FROM LimitedNpcShopItemInfo WHERE Shop_row_id IS NOT NULL") == 0L,
+          "缺少 IsCanonical 时 LimitedNpcShopItemInfo.Shop_row_id 应安全保持为空");
+      require(
+          scalar(db, "SELECT COUNT(*) FROM ShopInfo WHERE SellItems_row_id IS NOT NULL") == 0L,
+          "缺少 IsCanonical 时 ShopInfo.SellItems_row_id 应安全保持为空");
+    }
+  }
+
+  private static void verifyCaseInsensitivePointerLookupAndMissingRowIdGuards(Path dbPath)
+      throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE ItemInfo (ROW_ID INTEGER PRIMARY KEY, id TEXT)");
+        stmt.execute("INSERT INTO ItemInfo VALUES (7, 'ITEM_CASE')");
+        stmt.execute("CREATE TABLE ExchangeItem (row_id INTEGER PRIMARY KEY, itemid TEXT)");
+        stmt.execute("INSERT INTO ExchangeItem VALUES (1, 'ITEM_CASE')");
+        stmt.execute("CREATE TABLE FixedNpcInfo (Id TEXT)");
+        stmt.execute("INSERT INTO FixedNpcInfo VALUES ('NPC_NO_ROWID')");
+        stmt.execute("CREATE TABLE FixedNpc (row_id INTEGER PRIMARY KEY, Id TEXT)");
+        stmt.execute("INSERT INTO FixedNpc VALUES (2, 'NPC_NO_ROWID')");
+        stmt.execute("CREATE TABLE Npc (Id TEXT, BaseNpcId TEXT)");
+        stmt.execute("INSERT INTO Npc VALUES ('NPC_SELF', 'NPC_SELF')");
+      }
+      var report = new RelationBuilder(db).buildStrict();
+      requireZeroLeases(db, "poc06 case-insensitive and missing row_id guards");
+      require(report.failedStages() == 0 && !report.hasFailures(),
+          "大小写变体列与缺 row_id 目标/自引用表场景下 buildStrict 应零失败通过: " + report);
+      require(
+          scalar(db, "SELECT Item_row_id FROM ExchangeItem WHERE row_id = 1") == 7L,
+          "大小写无关列校验应正常解析 ExchangeItem.itemid -> ItemInfo.id");
+      require(
+          scalar(db, "SELECT COUNT(*) FROM FixedNpc WHERE Info_row_id IS NOT NULL") == 0L,
+          "目标表 FixedNpcInfo 缺 row_id 时应安全跳过查找");
+      require(
+          scalar(db, "SELECT COUNT(*) FROM Npc WHERE BaseNpc_row_id IS NOT NULL") == 0L,
+          "自引用源表 Npc 缺 row_id 时应安全跳过查找与环路检测");
     }
   }
 

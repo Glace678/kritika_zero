@@ -15,15 +15,24 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.jfzr.data.sdb.SdbRelationLayout.Pointer;
 import org.jfzr.feature.WriteTxn;
 
 final class SdbRelationPointers {
+  private static final Pattern TARGET_FILTER_COLUMN_PATTERN =
+      Pattern.compile("(?i)\\bz\\.(?:\"((?:[^\"]|\"\")+)\"|([A-Za-z_][A-Za-z0-9_]*))");
+
   private SdbRelationPointers() {}
 
   static long fill(Connection connection, Pointer pointer) throws Exception {
     String source = pointer.table();
-    if (!tableExists(connection, source) || !columnsOf(connection, source).contains(pointer.column())) {
+    if (!tableExists(connection, source)) {
+      return 0L;
+    }
+    List<String> sourceColumns = columnsOf(connection, source);
+    if (!hasColumn(sourceColumns, pointer.column())) {
       return 0L;
     }
     // Clearing stale rows is part of the replacement. An interrupted target lookup must keep the old mapping.
@@ -37,14 +46,14 @@ final class SdbRelationPointers {
       write.executeUpdate("UPDATE " + quote(source) + " SET " + quote(pointer.as()) + " = NULL" + secondary);
       boolean hasTarget = false;
       for (String[] lookup : pointer.lookups()) {
-        if (tableExists(connection, lookup[0]) && columnsOf(connection, lookup[0]).contains(lookup[1])) {
+        if (hasLookupColumns(connection, lookup)) {
           String filter = lookup.length > 2 && lookup[2] != null ? " AND (" + lookup[2] + ")" : "";
           write.executeUpdate(buildRemainingPointerSql(pointer, lookup[0], lookup[1], filter));
           hasTarget = true;
         }
       }
       if (hasTarget) {
-        if (hasSelfLookup(pointer)) {
+        if (hasSelfLookup(pointer) && hasColumn(sourceColumns, "row_id")) {
           verifyNoSelfReferenceCycle(connection, pointer);
         }
         index(write, source, pointer.as());
@@ -55,6 +64,42 @@ final class SdbRelationPointers {
       transaction.commit();
       return matched;
     }
+  }
+
+  private static boolean hasLookupColumns(Connection connection, String[] lookup)
+      throws SQLException {
+    if (!tableExists(connection, lookup[0])) {
+      return false;
+    }
+    List<String> targetColumns = columnsOf(connection, lookup[0]);
+    if (!hasColumn(targetColumns, "row_id") || !hasColumn(targetColumns, lookup[1])) {
+      return false;
+    }
+    if (lookup.length <= 2 || lookup[2] == null) {
+      return true;
+    }
+    for (String filterColumn : extractFilterColumns(lookup[2])) {
+      if (!hasColumn(targetColumns, filterColumn)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static List<String> extractFilterColumns(String filterClause) {
+    var columns = new ArrayList<String>();
+    if (filterClause == null || filterClause.isBlank()) {
+      return columns;
+    }
+    Matcher matcher = TARGET_FILTER_COLUMN_PATTERN.matcher(filterClause);
+    while (matcher.find()) {
+      String quoted = matcher.group(1);
+      String column = quoted != null ? quoted.replace("\"\"", "\"") : matcher.group(2);
+      if (column != null && !column.isEmpty()) {
+        columns.add(column);
+      }
+    }
+    return columns;
   }
 
   private static void index(Statement write, String table, String column) throws Exception {
