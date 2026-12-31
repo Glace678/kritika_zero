@@ -51,11 +51,12 @@ public final class AutoBattleForfeitAndReceiptRegression {
       verifyOwnerDisconnectPreservesGuestPendingReceipt(work.resolve("owner-disconnect.db"));
       verifyKickAndReadyRejectedWhilePendingReceipt(work.resolve("kick-ready-guard.db"));
       verifySoftDeletedOwnerGhostRoomCleanup(work.resolve("deleted-owner-ghost.db"));
+      verifyDeletedOwnerDoesNotSoftlockGuest(work.resolve("deleted-owner.db"));
       verifyPrematureEndBattleRejected(work.resolve("premature-end.db"));
       verifyFullRoundStateAndRoomListIsPlaying(work.resolve("is-playing.db"));
       verifyMultiRoundCostProgression(work.resolve("multi-round.db"), work.resolve("res-multi"));
       verifyTeleportToVillageCleanup(work.resolve("teleport.db"));
-      System.out.println("PASS: AutoBattleForfeitAndReceiptRegression (11/11 passed)");
+      System.out.println("PASS: AutoBattleForfeitAndReceiptRegression (12/12 passed)");
     } finally {
       if (prevRoot == null) {
         System.clearProperty("jfzr.resourceRoot");
@@ -253,6 +254,63 @@ public final class AutoBattleForfeitAndReceiptRegression {
       check("1".equals(scalar(db, "SELECT count(*) FROM p14_auto_seat WHERE character_id=202 AND room_id=" + roomB)),
           "guest must join roomB cleanly");
     }
+  }
+
+  private static void verifyDeletedOwnerDoesNotSoftlockGuest(Path dbPath) throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session owner = actor(201, 2001L, "OwnerA");
+      Session guest = actor(202, 2002L, "GuestA");
+      int roomId = createAndJoin(dao, owner, guest);
+
+      // (a) Soft-delete owner; guest KICK still rejects, guest LEAVE purges zombie room and projects LEFT.
+      softDeleteCharacter(db, 201);
+      assertRejected(dao, guest, KICK,
+          new PacketWriter().bytes(RoleListBuilder.wstr("HeroOwner")).toByteArray(),
+          "guest kick on deleted-owner room must still reject");
+
+      Map<Integer, String> leaveChanges = applyOkChanges(dao, guest, OP_AUTOBATTLE_LEAVE, EMPTY);
+      check("LEFT".equals(leaveChanges.get(202)), "leave changes must project guest LEFT");
+      check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_room WHERE id=" + roomId)),
+          "zombie room must be deleted on guest leave");
+      check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_seat")),
+          "zombie seats must be cascaded on guest leave");
+      check("LEFT".equals(scalar(db, "SELECT status FROM p12_autobattle_session WHERE character_id=202")),
+          "guest session must project LEFT after zombie room leave");
+
+      // (b) Second scenario: soft-delete owner; guest OP_AUTOBATTLE_CREATE auto-unbinds and creates.
+      restoreCharacter(db, 201);
+      int zombieRoomId = createAndJoin(dao, owner, guest);
+      softDeleteCharacter(db, 201);
+      Map<String, Object> created = applyOk(dao, guest, OP_AUTOBATTLE_CREATE, createRoomBody("GuestRoom"));
+      int newRoomId = ((Number) created.get("RoomNumber")).intValue();
+      check(newRoomId > 0 && newRoomId != zombieRoomId, "guest must create a fresh room");
+      check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_room WHERE id=" + zombieRoomId)),
+          "zombie room must be deleted on guest create");
+      check("1".equals(scalar(db, "SELECT count(*) FROM p14_auto_room WHERE id=" + newRoomId + " AND owner_id=202")),
+          "guest new room must exist");
+      check("ROOM_OPEN".equals(scalar(db, "SELECT status FROM p12_autobattle_session WHERE character_id=202")),
+          "guest session must project ROOM_OPEN after creating new room");
+
+      // (c) Normal live-owner room remains protected by requireFree and normal leave.
+      restoreCharacter(db, 201);
+      applyOk(dao, owner, OP_AUTOBATTLE_JOIN,
+          new PacketWriter().u32(newRoomId).bytes(RoleListBuilder.wstr("")).toByteArray());
+      assertRejected(dao, owner, OP_AUTOBATTLE_CREATE, createRoomBody("Blocked"),
+          "seated guest in live-owner room must still be rejected by requireFree");
+      applyOk(dao, owner, OP_AUTOBATTLE_LEAVE, EMPTY);
+      check("1".equals(scalar(db, "SELECT count(*) FROM p14_auto_room WHERE id=" + newRoomId)),
+          "live-owner room must remain open after guest leaves");
+    }
+  }
+
+  private static int createAndJoin(P12WaveStateDao dao, Session owner, Session guest) {
+    Map<String, Object> created = applyOk(dao, owner, OP_AUTOBATTLE_CREATE, createRoomBody("Room"));
+    int roomId = ((Number) created.get("RoomNumber")).intValue();
+    check(roomId > 0, "room id must be positive");
+    applyOk(dao, guest, OP_AUTOBATTLE_JOIN,
+        new PacketWriter().u32(roomId).bytes(RoleListBuilder.wstr("")).toByteArray());
+    return roomId;
   }
 
   private static String settleAsOwnerLeavingGuestPending(
@@ -506,6 +564,18 @@ public final class AutoBattleForfeitAndReceiptRegression {
     Map<String, Object> reply = new HashMap<>();
     AutoBattleRooms.apply(dao, session.characterId(), session, new Packet(opcode, body), reply);
     return reply;
+  }
+
+  private static Map<Integer, String> applyOkChanges(
+      P12WaveStateDao dao, Session session, int opcode, byte[] body) {
+    Map<String, Object> reply = new HashMap<>();
+    Map<Integer, String> changes =
+        AutoBattleRooms.apply(dao, session.characterId(), session, new Packet(opcode, body), reply);
+    Object result = reply.get("Result");
+    boolean rejected = result instanceof Number n && n.intValue() != 0
+        || Boolean.FALSE.equals(result);
+    check(!rejected, "unexpected rejection for opcode 0x" + Integer.toHexString(opcode) + ": " + reply);
+    return changes;
   }
 
   private static void assertRejected(

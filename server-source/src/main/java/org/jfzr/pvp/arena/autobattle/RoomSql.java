@@ -180,7 +180,7 @@ final class RoomSql {
   }
 
   Room room(int number) throws SQLException {
-    purgeDeletedOwnerRoom(number);
+    require(!purgeDeletedOwnerRoom(number), "no live owner");
     purgeDeletedGuests(number);
     String members = """
         SELECT s.character_id,s.account_id,ch.name,ch.level,s.state,s.seat FROM p14_auto_seat s
@@ -220,11 +220,13 @@ final class RoomSql {
       return false;
     }
     String stageId = deadStages.getFirst();
-    List<Integer> seats = read(
-        "SELECT character_id FROM p14_auto_seat WHERE room_id=?",
-        rows -> rows.getInt(1), roomId);
-    for (int seatCharId : seats) {
-      project(seatCharId, stageId, "LEFT");
+    String liveSeatsSql = """
+        SELECT s.character_id FROM p14_auto_seat s
+        JOIN game_character ch ON ch.id=s.character_id AND ch.account_id=s.account_id
+        WHERE s.room_id=? AND ch.delete_at IS NULL
+        """;
+    for (int liveCharacter : read(liveSeatsSql, rows -> rows.getInt(1), roomId)) {
+      project(liveCharacter, stageId, "LEFT");
     }
     update("DELETE FROM p14_auto_room WHERE id=?", roomId);
     return true;
