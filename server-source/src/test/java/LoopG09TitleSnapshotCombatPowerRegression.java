@@ -1264,6 +1264,116 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
     return summaryRef.get();
   }
 
+  private static void testActiveOwnedTitleCatalogGuardsAndRowIsolation(Path tempDir)
+      throws Exception {
+    long now = 1_760_000_000L;
+
+    // 1. Valid title mixed with ungrouped titles (missing subgroup & subgroup missing parent group).
+    Path ungroupedDbPath = tempDir.resolve("title-row-skip-ungrouped.db");
+    try (Database db = openSoloDb(ungroupedDbPath)) {
+      seedTitleSchema(db);
+      exec(
+          db,
+          "INSERT INTO TitleSubGroupInfo VALUES(2,'SG_ORPHAN','Title_OrphanSubgroup','Title/TitleSubGroupInfo_CN.xml')");
+      exec(
+          db,
+          "INSERT INTO quest_title_definition VALUES"
+              + "('Title_Ungrouped','<item><Status type=\"associative_array\">"
+              + "<item type=\"pair\"><key value=\"AttackPower\"/><value value=\"30\"/></item>"
+              + "</Status></item>'),"
+              + "('Title_OrphanSubgroup','<item><Status type=\"associative_array\">"
+              + "<item type=\"pair\"><key value=\"AttackPower\"/><value value=\"40\"/></item>"
+              + "</Status></item>')");
+      exec(
+          db,
+          "INSERT INTO character_quest_title(character_id, title_id, source_quest) VALUES"
+              + "(1, 'Title_Ungrouped', 'Q_UNGROUPED'),"
+              + "(1, 'Title_OrphanSubgroup', 'Q_ORPHAN')");
+      exec(
+          db,
+          "INSERT INTO character_quest_title_meta(character_id, title_id, event_options, expires_at)"
+              + " VALUES(1, 'Title_Timed', 'Rare_Drop_05', "
+              + (now + 3600L)
+              + ")");
+
+      var views = RoleSnapshotProjector.activeOwnedTitleViews(db, 1L, now);
+      var legacyTitles = RoleSnapshotProjector.activeOwnedTitles(db, 1L, now);
+      check(
+          views.size() == 2
+              && "Title_Perm".equals(views.get(0).id())
+              && "Title_Timed".equals(views.get(1).id()),
+          "ungrouped titles must be skipped while retaining valid owned titles, got " + views);
+      check(
+          legacyTitles.size() == 2
+              && "Title_Perm".equals(legacyTitles.get(0).id())
+              && "Title_Timed".equals(legacyTitles.get(1).id()),
+          "activeOwnedTitles must match activeOwnedTitleViews when skipping ungrouped titles");
+    }
+
+    // 2. Valid title mixed with corrupted definition_xml title.
+    Path corruptXmlDbPath = tempDir.resolve("title-row-skip-corrupt-xml.db");
+    try (Database db = openSoloDb(corruptXmlDbPath)) {
+      seedTitleSchema(db);
+      exec(
+          db,
+          "UPDATE TitleSubGroupInfo SET TitleList='Title_Perm|Title_Timed|Title_Other|Title_BrokenXml'"
+              + " WHERE Id='SG_1'");
+      exec(
+          db,
+          "INSERT INTO quest_title_definition VALUES('Title_BrokenXml','<item><unclosed>')");
+      exec(
+          db,
+          "INSERT INTO character_quest_title(character_id, title_id, source_quest) VALUES"
+              + "(1, 'Title_BrokenXml', 'Q_BROKEN')");
+      exec(
+          db,
+          "INSERT INTO character_quest_title_meta(character_id, title_id, event_options, expires_at)"
+              + " VALUES(1, 'Title_Timed', 'Rare_Drop_05', "
+              + (now + 3600L)
+              + ")");
+
+      var views = RoleSnapshotProjector.activeOwnedTitleViews(db, 1L, now);
+      var legacyTitles = RoleSnapshotProjector.activeOwnedTitles(db, 1L, now);
+      check(
+          views.size() == 2
+              && "Title_Perm".equals(views.get(0).id())
+              && "Title_Timed".equals(views.get(1).id()),
+          "corrupted XML title must be skipped while retaining valid owned titles, got " + views);
+      check(
+          legacyTitles.size() == 2
+              && "Title_Perm".equals(legacyTitles.get(0).id())
+              && "Title_Timed".equals(legacyTitles.get(1).id()),
+          "activeOwnedTitles must match activeOwnedTitleViews when skipping corrupted XML title");
+
+      // When all owned rows are invalid, return empty list cleanly without throwing.
+      exec(
+          db,
+          "DELETE FROM character_quest_title WHERE character_id=1 AND title_id IN ('Title_Perm','Title_Timed')");
+      check(
+          RoleSnapshotProjector.activeOwnedTitleViews(db, 1L, now).isEmpty(),
+          "all-invalid owned titles must return empty list without throwing");
+    }
+
+    // 3. Missing TitleSubGroupInfo, TitleGroupInfo, or quest_title_definition catalog tables.
+    for (String tableToDrop :
+        List.of("TitleSubGroupInfo", "TitleGroupInfo", "quest_title_definition")) {
+      Path missingTableDbPath = tempDir.resolve("title-missing-" + tableToDrop + ".db");
+      try (Database db = openSoloDb(missingTableDbPath)) {
+        seedTitleSchema(db);
+        exec(db, "DROP TABLE " + tableToDrop);
+        check(
+            RoleSnapshotProjector.activeOwnedTitleViews(db, 1L, now).isEmpty(),
+            "missing " + tableToDrop + " must return empty list from activeOwnedTitleViews");
+        check(
+            RoleSnapshotProjector.activeOwnedTitles(db, 1L, now).isEmpty(),
+            "missing " + tableToDrop + " must return empty list from activeOwnedTitles");
+      }
+    }
+
+    System.out.println(
+        "PASS active owned title guards & row isolation: ungrouped skip, corrupt XML skip, missing catalog tables");
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("loop-g09-reg-");
     try {
@@ -1274,6 +1384,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
       testCombatPowerPrecisionAndBounds(tempDir);
       testSnapshotProjectionAndReloginParity(tempDir);
       testExpiryClampAndMissingMetaFallback(tempDir);
+      testActiveOwnedTitleCatalogGuardsAndRowIsolation(tempDir);
       testDailyTodoBusinessDayAndWeeklyRewardsProjection(tempDir);
       System.out.println("ALL LOOP G09 REGRESSION CHECKS PASSED");
     } finally {
