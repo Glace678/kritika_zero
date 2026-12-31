@@ -305,7 +305,7 @@ public final class EnchantIsolationRegression {
         "scroll missing SDB enchant definition must be rejected without AttackPower fallback");
 
     // Weapon-only fire orb succeeds on MAIN_WEAPON with exact SDB fields.
-    var fireRes = svc.applyEnchant(1L, 405L, 401L, 1, new Random(77));
+    var fireRes = svc.applyEnchant(1L, 405L, 401L, 0, new Random(77));
     check("Elemental_SoulFire".equals(fireRes.entry().enchantId())
         && "WeaponElemental_Fire".equals(fireRes.entry().statKey())
         && "ADD".equals(fireRes.entry().increaseType())
@@ -341,7 +341,7 @@ public final class EnchantIsolationRegression {
     EnchantService xmlSvc = new EnchantService(db, xmlRoot);
     assertApplyRejected(db, xmlSvc, 1L, 400L, 404L,
         "XML weapon-only fire orb must be rejected on FOOT");
-    var xmlRes = xmlSvc.applyEnchant(1L, 405L, 404L, 2, new Random(99));
+    var xmlRes = xmlSvc.applyEnchant(1L, 405L, 404L, 0, new Random(99));
     check("XmlTail_Fire".equals(xmlRes.entry().enchantId())
         && "ElementalEnchantFire".equals(xmlRes.entry().statKey())
         && "ADD".equals(xmlRes.entry().increaseType())
@@ -417,9 +417,28 @@ public final class EnchantIsolationRegression {
 
     // 2. Unequipped negative slot_index=-1 must be rejected, while equipped=1, slot_index=-1 still works.
     assertApplyRejected(db, svc, 1L, 307L, 200L, "unequipped slot_index=-1 must be rejected");
-    var equippedExtra = svc.applyEnchant(1L, 101L, 200L, 1, new Random(68));
-    check(equippedExtra.entry().inventoryId() == 101L && equippedExtra.entry().slotIndex() == 1,
-        "equipped item with slot_index=-1 must remain enchantable");
+    var equippedExtra = svc.applyEnchant(1L, 101L, 200L, 0, new Random(68));
+    check(equippedExtra.entry().inventoryId() == 101L && equippedExtra.entry().slotIndex() == 0,
+        "equipped item with slot_index=-1 must remain enchantable at slot 0");
+
+    // Non-zero enchant slots (1..3) must be rejected without consuming scrolls or mutating DB.
+    long scrollBeforeMultiSlot = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=200");
+    long enchantsBeforeMultiSlot =
+        queryLong(db, "SELECT COUNT(*) FROM character_item_enchants WHERE inventory_id=101");
+    for (int badSlot = 1; badSlot < EnchantService.MAX_ENCHANT_SLOTS; badSlot++) {
+      boolean rejected = false;
+      try {
+        svc.applyEnchant(1L, 101L, 200L, badSlot, new Random(70 + badSlot));
+      } catch (IllegalArgumentException expected) {
+        rejected = true;
+      }
+      check(rejected, "applyEnchant must reject non-zero slotIndex=" + badSlot);
+    }
+    check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=200") == scrollBeforeMultiSlot,
+        "rejected non-zero slotIndex must not consume scroll");
+    check(queryLong(db, "SELECT COUNT(*) FROM character_item_enchants WHERE inventory_id=101")
+            == enchantsBeforeMultiSlot,
+        "rejected non-zero slotIndex must not add enchant rows");
 
     // 3. Expiration check must compare against UTC regardless of non-UTC JVM default timezone.
     DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");

@@ -451,6 +451,8 @@ public final class Bootstrap {
   private static void installCoreServices(GameContext gameContext) throws Exception {
     var db = gameContext.database();
     org.jfzr.economy.EnchantService.installDefaultDatabase(db);
+    org.jfzr.economy.EnchantService.installDefaultResourceRoot(
+        Path.of(gameContext.config().effectiveResourceRoot()));
     org.jfzr.economy.TradeTransactionService.installSchema(db);
     var recovered = org.jfzr.economy.TradeTransactionService.recoverPendingEscrows(db);
     if (recovered.sessionsRolledBack() > 0) {

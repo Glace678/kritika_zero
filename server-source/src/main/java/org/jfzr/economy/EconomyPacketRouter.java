@@ -511,11 +511,11 @@ public final class EconomyPacketRouter {
         || targetTab > Integer.MAX_VALUE
         || scrollTab > Integer.MAX_VALUE
         || wornFlag > 1
-        || enchantSlot >= EnchantService.MAX_ENCHANT_SLOTS) {
+        || enchantSlot != 0) {
       throw new IllegalArgumentException("Invalid enchant request payload");
     }
     var result =
-        new EnchantService(ctx.database())
+        new EnchantService(ctx.database(), Path.of(ctx.config().effectiveResourceRoot()))
             .applyEnchantAtSlot(
                 owner,
                 (int) targetTab,
