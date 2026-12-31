@@ -14,6 +14,7 @@ public final class L034BlackboxIsolationTest {
     testAnonymousLegacyIsolation();
     testPerOwnerQuotaAndAntiEviction();
     testReadOnlyArchiveAndSealStateMachine();
+    testNullAndBlankSessionIdGuards();
     System.out.println("PASS L034BlackboxIsolationTest");
   }
 
@@ -108,11 +109,14 @@ public final class L034BlackboxIsolationTest {
   private static void testReadOnlyArchiveAndSealStateMachine() {
     var bb = new TimeTravelBlackboxService(32, 16, 8);
 
-    // 1. READ_ONLY_ARCHIVE: monotonic record allowed before seal; rewind always rejected
+    // 1. READ_ONLY_ARCHIVE: monotonic record allowed before seal; rewind & closePractice always rejected
     bb.openSession("ownerA", "match-ro", SessionMode.READ_ONLY_ARCHIVE);
     bb.record("ownerA", "match-ro", frame(1L, 1000, 5000));
     bb.record("ownerA", "match-ro", frame(2L, 800, 4500));
     expectIse(() -> bb.rewind("ownerA", "match-ro", 1L), "READ_ONLY_ARCHIVE rejects rewind before seal");
+    expectIse(
+        () -> bb.closePractice("ownerA", "match-ro"),
+        "READ_ONLY_ARCHIVE rejects closePractice before seal");
 
     bb.sealReadOnly("ownerA", "match-ro");
     expectIse(() -> bb.rewind("ownerA", "match-ro", 1L), "Sealed READ_ONLY_ARCHIVE rejects rewind");
@@ -120,6 +124,18 @@ public final class L034BlackboxIsolationTest {
     expectIse(
         () -> bb.openSession("ownerA", "match-ro", SessionMode.PRACTICE_MUTABLE),
         "Sealed session cannot be reopened as mutable");
+    expectIse(
+        () -> bb.closePractice("ownerA", "match-ro"),
+        "Sealed READ_ONLY_ARCHIVE rejects closePractice");
+    expectSecurity(
+        () -> bb.closePractice("ownerB", "match-ro"),
+        "Cross-owner closePractice on sealed READ_ONLY_ARCHIVE still throws SecurityException");
+    expectIse(
+        () -> bb.openSession("ownerA", "match-ro", SessionMode.PRACTICE_MUTABLE),
+        "Sealed READ_ONLY_ARCHIVE still cannot be reopened after rejected closePractice");
+    expectIse(
+        () -> bb.rewind("ownerA", "match-ro", 1L),
+        "Sealed READ_ONLY_ARCHIVE remains non-rewindable after rejected closePractice");
 
     ReadOnlyReplay replay = bb.openReadOnlyReplay("ownerA", "match-ro");
     GhostTape exported = bb.exportGhostTape("ownerA", "match-ro");
@@ -139,8 +155,56 @@ public final class L034BlackboxIsolationTest {
     bb.sealReadOnly("ownerA", "prac-1");
     expectIse(() -> bb.rewind("ownerA", "prac-1", 1L), "Sealed practice rejects rewind");
     expectIse(() -> bb.record("ownerA", "prac-1", frame(3L, 950, 3000)), "Sealed practice rejects record");
+    expectIse(
+        () -> bb.closePractice("ownerA", "prac-1"),
+        "Sealed practice rejects closePractice");
+    expectSecurity(
+        () -> bb.closePractice("ownerB", "prac-1"),
+        "Cross-owner closePractice on sealed practice still throws SecurityException");
+    expectIse(
+        () -> bb.rewind("ownerA", "prac-1", 1L),
+        "Sealed practice remains non-rewindable after rejected closePractice");
     List<TickFrame> sealedFrames = bb.openReadOnlyReplay("ownerA", "prac-1").frames();
     check(sealedFrames.size() == 2 && sealedFrames.get(1).playerHp() == 950, "Sealed practice data preserved");
+
+    // 3. Unsealed PRACTICE_MUTABLE can still be closed; missing session returns false
+    bb.openSession("ownerA", "prac-closeable", SessionMode.PRACTICE_MUTABLE);
+    bb.record("ownerA", "prac-closeable", frame(1L, 1000, 5000));
+    check(bb.closePractice("ownerA", "prac-closeable"), "Unsealed practice can be closed");
+    check(!bb.closePractice("ownerA", "prac-closeable"), "Closing unknown session returns false");
+  }
+
+  private static void testNullAndBlankSessionIdGuards() {
+    var bb = new TimeTravelBlackboxService(32, 16, 8);
+    expectIae(() -> bb.frameCount("ownerA", null), "frameCount(ownerId, null) throws IAE");
+    expectIae(() -> bb.frameCount("ownerA", "   "), "frameCount(ownerId, blank) throws IAE");
+    expectIae(() -> bb.frameCount(null), "frameCount(null) throws IAE");
+
+    expectIae(() -> bb.rewind("ownerA", null, 1L), "rewind(ownerId, null, tick) throws IAE");
+    expectIae(() -> bb.rewind("ownerA", "   ", 1L), "rewind(ownerId, blank, tick) throws IAE");
+    expectIae(() -> bb.rewind(null, 1L), "rewind(null, tick) throws IAE");
+
+    expectIae(() -> bb.exportGhostTape("ownerA", null), "exportGhostTape(ownerId, null) throws IAE");
+    expectIae(() -> bb.exportGhostTape("ownerA", "   "), "exportGhostTape(ownerId, blank) throws IAE");
+    expectIae(() -> bb.exportGhostTape(null), "exportGhostTape(null) throws IAE");
+
+    expectIae(
+        () -> bb.openReadOnlyReplay("ownerA", null),
+        "openReadOnlyReplay(ownerId, null) throws IAE");
+    expectIae(
+        () -> bb.openReadOnlyReplay("ownerA", "   "),
+        "openReadOnlyReplay(ownerId, blank) throws IAE");
+    expectIae(() -> bb.openReadOnlyReplay(null), "openReadOnlyReplay(null) throws IAE");
+
+    expectIae(
+        () -> bb.forkCounterfactual("ownerA", null, "branch-1", 1L),
+        "forkCounterfactual(ownerId, null, branch, tick) throws IAE");
+    expectIae(
+        () -> bb.forkCounterfactual("ownerA", "   ", "branch-1", 1L),
+        "forkCounterfactual(ownerId, blank, branch, tick) throws IAE");
+    expectIae(
+        () -> bb.forkCounterfactual(null, "branch-1", 1L),
+        "forkCounterfactual(null, branch, tick) throws IAE");
   }
 
   private static TickFrame frame(long tick, int playerHp, int bossHp) {
