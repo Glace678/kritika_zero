@@ -1248,6 +1248,8 @@ public final class LoopG12StageRankingEventRegression {
       }
 
       // Watchable room auto-registration on OP_RENEW_SECTOR and auto-close on OP_STAGE_FAIL & town return
+      alpha.villageEntry(false);
+      alpha.dungeonRunId("bridge-watch-run-1");
       alpha.currentStage("Ep03Stage02");
       alpha.combatSector("Sector02");
       alpha.dungeonDifficulty(4);
@@ -1271,7 +1273,8 @@ public final class LoopG12StageRankingEventRegression {
           dispatchAndDecode(bridgeDb, beta, P12CombatStageService.OP_WATCH_STAGE, watchBody);
       check(asLong(watchAfterFail, "RoomNumber") == 0L, "OP_STAGE_FAIL closes watchable room");
 
-      // Re-register and verify OP_JOIN_TEST_VILLAGE closes watchable room too
+      // Re-register on a new dungeon run and verify OP_JOIN_TEST_VILLAGE closes watchable room too
+      alpha.dungeonRunId("bridge-watch-run-2");
       P12CombatReports.handle(bridgeDb, alpha, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), null, null);
       Map<String, Object> watchReopened =
           dispatchAndDecode(bridgeDb, beta, P12CombatStageService.OP_WATCH_STAGE, watchBody);
