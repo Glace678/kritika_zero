@@ -6,16 +6,22 @@
 
 package org.jfzr.feature;
 
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.CharacterProgressionDao;
+import org.jfzr.economy.RebuyWire;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class P12StockSyncSender {
+  private static final Logger log = LoggerFactory.getLogger(P12StockSyncSender.class);
+
   private P12StockSyncSender() {}
 
   static final class PostCommitSync {
@@ -23,6 +29,7 @@ final class P12StockSyncSender {
     private final List<P12StockSaveBridge.InventorySlotSync> syncedSlots = new ArrayList<>();
     private final List<FeatureDb.InventoryChange> acquiredItems = new ArrayList<>();
     private CharacterProgressionDao.Change progressionChange;
+    private String rebuyVendor;
 
     void collect(Map<String, Object> overrides) {
       if (overrides == null) {
@@ -50,16 +57,39 @@ final class P12StockSyncSender {
           && change.applied()) {
         progressionChange = change;
       }
+      if (overrides.get(P12StockSaveBridge.STOCK_REBUY_VENDOR_SYNC_KEY) instanceof String vendor
+          && !vendor.isBlank()) {
+        rebuyVendor = vendor;
+      }
     }
 
     void flush(GameContext context, Session clientSession) {
       syncAfterCommit(context, clientSession, walletDirty, syncedSlots);
+      publishRebuyAfterCommit(context, clientSession, rebuyVendor);
       if (!acquiredItems.isEmpty()) {
         P12WaveHandlers.syncStockAssets(context, clientSession, false, acquiredItems);
       }
       if (progressionChange != null && clientSession.characterId() > 0) {
         ProgressionSync.publish(context, clientSession, progressionChange);
       }
+    }
+  }
+
+  private static void publishRebuyAfterCommit(
+      GameContext context, Session clientSession, String rebuyVendor) {
+    if (rebuyVendor == null
+        || rebuyVendor.isBlank()
+        || !context.database().solo().enabled()) {
+      return;
+    }
+    try {
+      RebuyWire.publish(context, clientSession, rebuyVendor);
+    } catch (SQLException | IllegalArgumentException failure) {
+      log.error(
+          "Failed to publish 0x1561 rebuy list for character {} vendor {}",
+          clientSession.characterId(),
+          rebuyVendor,
+          failure);
     }
   }
 

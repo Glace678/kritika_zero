@@ -387,6 +387,23 @@ public final class InventoryActionDao {
         execUpdate(connection, spec[1], characterId, rowId);
       }
     }
+    deleteEquipmentGivenNameInTx(connection, characterId, rowId);
+  }
+
+  private static void deleteEquipmentGivenNameInTx(
+      Connection connection, long characterId, long rowId) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_equipment_given_name")
+        || !TradeModels.columnExists(connection, "character_inventory", "item_serial")) {
+      return;
+    }
+    String sql =
+        TradeModels.columnExists(connection, "character_inventory", "item_serial_hi")
+            ? "DELETE FROM p12_equipment_given_name WHERE character_id = ? AND item_serial IN ("
+                + "SELECT item_serial FROM character_inventory "
+                + "WHERE id = ? AND character_id = ? AND COALESCE(item_serial_hi, 0) = 0)"
+            : "DELETE FROM p12_equipment_given_name WHERE character_id = ? AND item_serial IN ("
+                + "SELECT item_serial FROM character_inventory WHERE id = ? AND character_id = ?)";
+    execUpdate(connection, sql, characterId, rowId, characterId);
   }
 
   public static CashOptionTarget applyCashOptionStatusInTx(
