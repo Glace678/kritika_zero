@@ -948,6 +948,29 @@ public final class LoopG11CashExchangeClosureRegression {
         check(rejectedReplay, "已领取 0xCB21 钻石邮件重放 bookedEscrow 被拒绝");
       }
 
+      // 1b) 0xCB21 部分买断满钱包钻石转信领取：托管同样归零且角色 DIA 账本增量等于实表增量
+      Map<String, Object> regPartial = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
+          new PacketWriter().u32(1000).u32(500).u32(24).toByteArray());
+      long orderPartial = ((Number) regPartial.get("CashExchangeSerial")).longValue();
+      exec(db, "UPDATE game_character SET dia=" + ((long) Integer.MAX_VALUE - 10L) + " WHERE id=201");
+      Map<String, Object> buyPartial = dispatch(db, buyer, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
+          new PacketWriter().u64(orderPartial).u32(400).u32(200).toByteArray());
+      check(((Number) buyPartial.get("Result")).intValue() == 0, "0xCB21 部分买断满钱包钻石转信成交成功");
+      long partialDiaMailId = queryLong(db,
+          "SELECT m.id FROM track2_mail m JOIN mail_currency_meta c ON c.mail_id=m.id"
+              + " WHERE m.owner=201 AND m.gold=0 AND c.dia=200 AND c.mail_kind='CASH_EXCHANGE'"
+              + " ORDER BY m.id DESC LIMIT 1");
+      check(partialDiaMailId > 0L && accountDiaNet(db, "escrow:mail:201:" + partialDiaMailId) == 200L,
+          "部分买断领取前 escrow:mail 持有 +200 DIA");
+      exec(db, "UPDATE game_character SET dia=150 WHERE id=201");
+      long sellerPartialDiaNetBefore = accountDiaNet(db, "character:201");
+      mail.claimDetailed(201L, partialDiaMailId);
+      check(wallet(db, 201)[1] == 350L, "领取部分买断 0xCB21 钻石邮件后实表 dia 增加 +200");
+      check(accountDiaNet(db, "escrow:mail:201:" + partialDiaMailId) == 0L,
+          "领取部分买断 0xCB21 钻石邮件后 escrow:mail DIA 净额归零");
+      check(accountDiaNet(db, "character:201") - sellerPartialDiaNetBefore == 200L,
+          "领取部分买断 0xCB21 钻石邮件后 character:201 DIA 账本增量等于 +200");
+
       // 2) 0xCB21 未领钻石转信角色清理清算：托管归零并转入 system:orphan_escrow
       Map<String, Object> regLiq = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER,
           new PacketWriter().u32(1000).u32(300).u32(24).toByteArray());

@@ -25,7 +25,6 @@ public final class OrdinaryMailJournal {
   private static final int AUCTION_BUY = 0x3356;
   private static final int AUCTION_CANCEL = 0x9E6C;
   private static final int BETTING_REWARD = 0xA89C;
-  private static final int EXCHANGE_SETTLE = 0xCB21;
 
   private static final String SEND_PROOF = """
       SELECT t.reason_opcode,j.source_account,j.sink_account,j.asset_type,j.item_uid,j.delta_amount,
@@ -136,8 +135,9 @@ public final class OrdinaryMailJournal {
     if (returnProof != null) {
       return returnProof;
     }
-    if (mail.gold() > 0 || dia > 0L || !byUid.isEmpty()) {
-      return readSystemEscrowProof(connection, recipient, mail, dia, byUid, sink);
+    int expectedItemCount = heldItems == null ? 0 : heldItems.size();
+    if (mail.gold() > 0 || dia > 0L || expectedItemCount > 0) {
+      return readSystemEscrowProof(connection, recipient, mail, dia, expectedItemCount, byUid, sink);
     }
     return null;
   }
@@ -214,6 +214,7 @@ public final class OrdinaryMailJournal {
       long recipient,
       Message mail,
       long expectedDia,
+      int expectedItemCount,
       Map<Long, EscrowedItemSpec> heldByUid,
       String sink)
       throws SQLException {
@@ -224,7 +225,8 @@ public final class OrdinaryMailJournal {
         if (!rows.next()) {
           return null;
         }
-        booked = parseSystemProofRows(rows, recipient, sink, mail, expectedDia, heldByUid);
+        booked = parseSystemProofRows(
+            rows, recipient, sink, mail, expectedDia, expectedItemCount, heldByUid);
       }
     }
     require(!hasOutboundSettlement(connection, sink));
@@ -237,6 +239,7 @@ public final class OrdinaryMailJournal {
       String sink,
       Message mail,
       long expectedDia,
+      int expectedItemCount,
       Map<Long, EscrowedItemSpec> heldByUid)
       throws SQLException {
     int opcode = rows.getInt(1);
@@ -250,7 +253,12 @@ public final class OrdinaryMailJournal {
       lastPairNo = pairNo;
       legs.add(readSystemPair(rows, opcode, recipient, source, sink, txId, pairNo));
     } while (rows.next());
-    return buildBookedEscrow(sink, legs, mail, expectedDia, heldByUid);
+    BookedEscrow booked = buildBookedEscrow(sink, legs, mail, expectedDia, heldByUid);
+    require(booked.gold() == mail.gold()
+        && booked.dia() == expectedDia
+        && booked.items().size() == expectedItemCount
+        && booked.items().size() == heldByUid.size());
+    return booked;
   }
 
   private static BookedItem readSystemPair(
@@ -278,14 +286,16 @@ public final class OrdinaryMailJournal {
       return "GOLD".equals(asset) && source.matches("exchange:[1-9][0-9]{0,18}");
     }
     if (opcode == CASH_EXCHANGE_BUY_GOLD) {
+      if (source.matches(CHARACTER_PATTERN)
+          && !source.equals(UnifiedGameLedgerRepository.player(recipient))) {
+        return "DIA".equals(asset);
+      }
       return ("DIA".equals(asset) || "GOLD".equals(asset))
-          && ((source.matches("character:[1-9][0-9]{0,18}")
-              && !source.equals(UnifiedGameLedgerRepository.player(recipient)))
-              || source.matches("escrow:cash:[1-9][0-9]{0,18}(:[1-9][0-9]{0,18})?"));
+          && source.matches("escrow:cash:[1-9][0-9]{0,18}(:[1-9][0-9]{0,18})?");
     }
     if (opcode == AUCTION_BUY) {
       return "GOLD".equals(asset)
-          && source.matches("character:[1-9][0-9]{0,18}")
+          && source.matches(CHARACTER_PATTERN)
           && !source.equals(UnifiedGameLedgerRepository.player(recipient));
     }
     if (opcode == AUCTION_CANCEL) {
@@ -377,7 +387,7 @@ public final class OrdinaryMailJournal {
           && !source.equals(sink));
       return;
     }
-    require(source != null && source.matches("character:[1-9][0-9]{0,18}")
+    require(source != null && source.matches(CHARACTER_PATTERN)
         && !source.equals(UnifiedGameLedgerRepository.player(recipient)));
   }
 
