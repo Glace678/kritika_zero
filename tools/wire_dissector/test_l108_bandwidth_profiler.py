@@ -316,6 +316,161 @@ class TestL108BandwidthProfiler(unittest.TestCase):
                 f"500k-frame streaming benchmark took {elapsed:.3f}s (> 6.0s budget)",
             )
 
+    def test_five_source_catalog_144_hot_opcodes_and_login_batch_zero_unknown(self) -> None:
+        repo_root = THIS_DIR.parents[1]
+        resources_dir = repo_root / "server-source" / "src" / "main" / "resources"
+        schedule_path = resources_dir / "server_frame_schedule.tsv"
+        login_batch_path = resources_dir / "login_batch.json"
+
+        catalog = profiler_mod.OpcodeCatalogIndex()
+        meta = catalog.metadata()
+        self.assertEqual(meta["mode"], "five_source_catalog")
+        self.assertEqual(meta["catalog_sources_missing"], [])
+        self.assertEqual(len(meta["catalog_sources_loaded"]), 5)
+
+        # 144 active hot opcodes: 140 from server_frame_schedule.tsv union 5 builtin hot opcodes
+        schedule_ops: set[int] = set()
+        for line in schedule_path.read_text(encoding="utf-8").splitlines():
+            text = line.strip()
+            if not text or text.startswith("#"):
+                continue
+            schedule_ops.add(int(text.split("\t")[1]))
+        hardcoded_hot = {0x0F20, 0xA8B2, 0x66DC, 0x1379, 0x0237}
+        active_hot = schedule_ops | hardcoded_hot
+        self.assertEqual(len(active_hot), 144)
+
+        resolved_count = 0
+        for op in active_hot:
+            name, domain, _source = catalog.resolve("S2C", op)
+            if domain != "UnknownSystem" and not name.startswith("Opcode_0x"):
+                resolved_count += 1
+        self.assertEqual(resolved_count, 144)
+
+        # Explicit 0x0F20 heartbeat/batch check
+        name_0f20, domain_0f20, src_0f20 = catalog.resolve("S2C", 0x0F20)
+        self.assertEqual(domain_0f20, "StageSystem")
+        self.assertIn("VillagePositionStream.java", src_0f20)
+        self.assertFalse(name_0f20.startswith("Opcode_0x"))
+
+        # login_batch.json 17/17 frames -> 0 unknown frames, 0 unknown bytes
+        login_records = json.loads(login_batch_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(login_records), 17)
+        profiler = profiler_mod.StreamingBandwidthProfiler(catalog=catalog)
+        for idx, rec in enumerate(login_records):
+            op = int(rec["op"])
+            payload = bytes.fromhex(rec.get("hex", ""))
+            profiler.ingest(idx * 10.0, "S2C", profiler_mod.HASH_NETSTREAM, op, payload)
+        # Also ingest a same-direction collision opcode (0x3DD6 S2C) to verify metadata preservation
+        profiler.ingest(500.0, "S2C", profiler_mod.HASH_NETSTREAM, 0x3DD6, b"\x01\x02\x03\x04")
+        report = profiler.finalize()
+
+        by_domain = {row["key"]: row for row in report["dimensions"]["by_system_domain"]}
+        self.assertNotIn("UnknownSystem", by_domain)
+
+        by_op = {row["opcode"]: row for row in report["dimensions"]["by_direction_opcode"]}
+        self.assertIn("0x6C70", by_op)
+        self.assertEqual(by_op["0x6C70"]["system_domain"], "EventSystem")
+        self.assertIn("EventConfigurationCodec.java", by_op["0x6C70"]["source_location"])
+
+        collisions = report["catalog_metadata"]["same_direction_collisions"]
+        hit_3dd6 = [c for c in collisions if c["opcode"] == "0x3DD6" and c["direction"] == "S2C"]
+        self.assertEqual(len(hit_3dd6), 1)
+        cand_names = {c["name"] for c in hit_3dd6[0]["candidates"]}
+        self.assertEqual(cand_names, {"BreakMentorAgreeRequest", "SetLeader"})
+
+        # Graceful fallback mode when tools/l108_opcode_catalog.py is unavailable
+        fallback_catalog = profiler_mod.OpcodeCatalogIndex(allow_five_source=False)
+        self.assertEqual(fallback_catalog.metadata()["mode"], "csv_fallback")
+        fb_name, fb_domain, fb_src = fallback_catalog.resolve("S2C", 0x0F20)
+        self.assertEqual(fb_domain, "StageSystem")
+        self.assertIn("VillagePositionStream.java", fb_src)
+        self.assertFalse(fb_name.startswith("Opcode_0x"))
+
+    def test_unwrap_0x73de_skips_decoy_e055_and_validates_boundaries(self) -> None:
+        known = {0x3C49, 0x57B6, 0x0462}
+
+        # 1. Heartbeat 0x0237 must never be unwrapped
+        hb_op, hb_body, hb_raw = profiler_mod._unwrap_0x73de_body(
+            profiler_mod.OP_HEARTBEAT, b"\xe0\x55\x49\x3c\x00\x00\x00\x00", known_opcodes=known
+        )
+        self.assertEqual(hb_op, profiler_mod.OP_HEARTBEAT)
+        self.assertEqual(hb_raw, len(hb_body))
+
+        # 2. Decoy E0 55 FE FE prefix followed by valid inner 0x55E0 frame for 0x3C49 (4B payload)
+        inner_frame = _make_wire_frame(profiler_mod.HASH_NETSTREAM, 0x3C49, b"\x00\x00\x00\x00")
+        decoy_body = b"\xaa\xbb\xe0\x55\xfe\xfe\xcc" + inner_frame
+        for known_arg in (known, None):
+            eff_op, eff_body, raw_len = profiler_mod._unwrap_0x73de_body(
+                0x1111, decoy_body, known_opcodes=known_arg
+            )
+            self.assertEqual(eff_op, 0x3C49)
+            self.assertNotEqual(eff_op, 0xFEFE)
+            self.assertEqual(eff_body, b"\x00\x00\x00\x00")
+            self.assertEqual(raw_len, 4)
+
+        # 3. Direct offset-0 E0 55 without preceding 2-byte length
+        dir_op, dir_body, dir_raw = profiler_mod._unwrap_0x73de_body(
+            0x1112, b"\xe0\x55\x62\x04\x12\x34", known_opcodes=known
+        )
+        self.assertEqual(dir_op, 0x0462)
+        self.assertEqual(dir_body, b"\x12\x34")
+        self.assertEqual(dir_raw, 2)
+
+        # 4. False E0 55 with mismatched inner length must NOT unwrap
+        false_body = b"\x11\x22\x99\x00\xe0\x55\x49\x3c\xde\xad\xbe\xef"
+        bad_op, bad_body, bad_raw = profiler_mod._unwrap_0x73de_body(
+            0x2222, false_body, known_opcodes=known
+        )
+        self.assertEqual(bad_op, 0x2222)
+        self.assertEqual(bad_body, false_body)
+        self.assertIsNone(bad_raw)
+
+        # 5. End-to-end PCAP parsing skips decoy E0 55 and attributes to 0x3C49
+        container = _make_wire_frame(profiler_mod.HASH_COMPRESSED, 0x1111, decoy_body)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            pcap_path = tmp_dir / "decoy.pcap"
+            _write_pcap(pcap_path, [(100.0, _make_eth_ipv4_tcp(9000, 51234, container))])
+            report = profiler_mod.profile_file(pcap_path, tmp_dir / "out")
+            ops = {row["opcode"]: row for row in report["dimensions"]["by_direction_opcode"]}
+            self.assertIn("0x3C49", ops)
+            self.assertNotIn("0xFEFE", ops)
+            self.assertEqual(ops["0x3C49"]["payload_bytes"], 4)
+
+    def test_negative_compression_0x73de_dual_cause_classification(self) -> None:
+        repo_root = THIS_DIR.parents[1]
+        login_batch_path = repo_root / "server-source" / "src" / "main" / "resources" / "login_batch.json"
+        login_records = json.loads(login_batch_path.read_text(encoding="utf-8"))
+        by_raw_op = {int(rec["op"]): bytes.fromhex(rec.get("hex", "")) for rec in login_records}
+
+        payload_6c70 = by_raw_op[0x6C70]
+        payload_3c49 = by_raw_op[0x3C49]
+        self.assertEqual(len(payload_6c70), 11620)
+        self.assertEqual(len(payload_3c49), 4)
+
+        profiler = profiler_mod.StreamingBandwidthProfiler()
+        profiler.ingest(1000.0, "S2C", profiler_mod.HASH_COMPRESSED, 0x6C70, payload_6c70)
+        profiler.ingest(1100.0, "S2C", profiler_mod.HASH_COMPRESSED, 0x3C49, payload_3c49)
+        report = profiler.finalize()
+
+        neg_alerts = {
+            a["opcode"]: a for a in report["anomalies"] if a["type"] == "negative_compression_0x73de"
+        }
+        self.assertIn("0x6C70", neg_alerts)
+        self.assertIn("0x3C49", neg_alerts)
+
+        alert_6c70 = neg_alerts["0x6C70"]
+        self.assertEqual(alert_6c70["cause"], "high_entropy_incompressible")
+        self.assertIn("high_entropy_incompressible", alert_6c70["detail"])
+
+        alert_3c49 = neg_alerts["0x3C49"]
+        self.assertEqual(alert_3c49["cause"], "small_payload_overhead")
+        self.assertIn("small_payload_overhead", alert_3c49["detail"])
+
+        entries = {row["opcode"]: row for row in report["dimensions"]["by_direction_opcode"]}
+        self.assertTrue(any("double-compression" in r for r in entries["0x6C70"]["recommendations"]))
+        self.assertTrue(any("header overhead" in r for r in entries["0x3C49"]["recommendations"]))
+
 
 if __name__ == "__main__":
     unittest.main()

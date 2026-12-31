@@ -48,6 +48,7 @@ RAW_LZMA_FILTERS = [
 
 # Anomaly thresholds
 LOW_ENTROPY_THRESHOLD = 4.5
+HIGH_ENTROPY_THRESHOLD = 6.5
 LARGE_PACKET_THRESHOLD = 512
 HIGH_FREQ_PPS_THRESHOLD = 30.0
 DUP_SIMILARITY_THRESHOLD = 0.95
@@ -71,7 +72,7 @@ ROLE_PARTIAL_OPCODES = frozenset(
         5473, 32568, 10667, 54275, 42575, 42893, 8568, 10406, 21030, 45706, 39371,
     }
 )
-VILLAGE_STREAM_OPCODES = frozenset({0x66DC, 0xA8B2, 0x1379, 0xF8A2, 0xD7F6})
+VILLAGE_STREAM_OPCODES = frozenset({0x0F20, 0x66DC, 0xA8B2, 0x1379, 0xF8A2, 0xD7F6})
 CONDITIONAL_S2C_OPCODES = frozenset(
     {
         0xB308, 0x3EEC, 0x927A, 0xBD89, 0x1F93, 0x2571, 0x27A1, 0x84E4,
@@ -80,6 +81,11 @@ CONDITIONAL_S2C_OPCODES = frozenset(
 )
 
 BUILTIN_OPCODE_META: dict[int, tuple[str, str, str]] = {
+    0x0F20: (
+        "Apple::Protocol::FromServer::StageSystem::PositionBatch",
+        "StageSystem",
+        "server-source/src/main/java/org/jfzr/net/aoi/VillagePositionStream.java",
+    ),
     0x66DC: (
         "Apple::Protocol::FromServer::StageSystem::ActionSync",
         "StageSystem",
@@ -123,25 +129,75 @@ DOMAIN_SOURCE_MAP: dict[str, str] = {
 }
 
 
-class OpcodeCatalogIndex:
-    """Opcode name, system domain, and server source hotspot resolver."""
+def _try_import_five_source_catalog() -> Any | None:
+    """Attempt read-only import of sibling tools/l108_opcode_catalog.py."""
+    tools_dir = Path(__file__).resolve().parent.parent
+    catalog_file = tools_dir / "l108_opcode_catalog.py"
+    if not catalog_file.is_file():
+        return None
+    tools_dir_str = str(tools_dir)
+    if tools_dir_str not in sys.path:
+        sys.path.insert(0, tools_dir_str)
+    try:
+        import l108_opcode_catalog as five_source_mod
+    except ImportError:
+        return None
+    return five_source_mod
 
-    def __init__(self, csv_path: Path | None = None) -> None:
+
+class OpcodeCatalogIndex:
+    """Opcode name, system domain, collision metadata, and server source hotspot resolver."""
+
+    def __init__(
+        self,
+        csv_path: Path | None = None,
+        resources_dir: Path | None = None,
+        allow_five_source: bool = True,
+    ) -> None:
         self._by_dir_op: dict[tuple[str, int], tuple[str, str]] = {}
         self._by_op: dict[int, tuple[str, str]] = {}
-        if csv_path is None:
-            candidate = (
-                Path(__file__).resolve().parents[2]
-                / "server-source"
-                / "src"
-                / "main"
-                / "resources"
-                / "opcodes.csv"
-            )
-            if candidate.is_file():
-                csv_path = candidate
-        if csv_path is not None and csv_path.is_file():
+        self._fallback_collisions: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        self._five_source: Any | None = None
+        self._mode = "csv_fallback"
+
+        if allow_five_source:
+            self._init_five_source(csv_path, resources_dir)
+
+        if self._five_source is None:
+            resolved_csv = self._resolve_fallback_csv(csv_path, resources_dir)
+            if resolved_csv is not None and resolved_csv.is_file():
+                self._load_csv(resolved_csv)
+        elif csv_path is not None and csv_path.is_file() and csv_path.name != "opcodes.csv":
             self._load_csv(csv_path)
+
+    def _init_five_source(self, csv_path: Path | None, resources_dir: Path | None) -> None:
+        mod = _try_import_five_source_catalog()
+        if mod is None:
+            return
+        if resources_dir is not None:
+            res_dir = resources_dir
+        elif csv_path is not None:
+            res_dir = csv_path.parent
+        else:
+            res_dir = mod.default_resources_dir()
+        self._five_source = mod.OpcodeCatalog(resources_dir=res_dir)
+        self._mode = "five_source_catalog"
+
+    def _resolve_fallback_csv(self, csv_path: Path | None, resources_dir: Path | None) -> Path | None:
+        if csv_path is not None:
+            return csv_path
+        if resources_dir is not None:
+            candidate = resources_dir / "opcodes.csv"
+            return candidate if candidate.is_file() else None
+        candidate = (
+            Path(__file__).resolve().parents[2]
+            / "server-source"
+            / "src"
+            / "main"
+            / "resources"
+            / "opcodes.csv"
+        )
+        return candidate if candidate.is_file() else None
 
     def _load_csv(self, csv_path: Path) -> None:
         with csv_path.open("r", encoding="utf-8", errors="replace") as handle:
@@ -160,11 +216,85 @@ class OpcodeCatalogIndex:
                 direction = row[2].strip().upper() if len(row) > 2 else ""
                 domain = extract_system_domain(name)
                 if direction in ("C2S", "S2C"):
-                    self._by_dir_op.setdefault((direction, op_id), (name, domain))
+                    self._record_csv_directional(direction, op_id, name, domain)
                 self._by_op.setdefault(op_id, (name, domain))
+
+    def _record_csv_directional(self, direction: str, op_id: int, name: str, domain: str) -> None:
+        key = (direction, op_id)
+        existing = self._by_dir_op.get(key)
+        if existing is None:
+            self._by_dir_op[key] = (name, domain)
+            return
+        if existing[0] == name:
+            return
+        bucket = self._fallback_collisions.setdefault(
+            key,
+            [
+                {
+                    "opcode": op_id,
+                    "opcode_hex": f"0x{op_id:04X}",
+                    "direction": direction,
+                    "system": existing[1],
+                    "name": existing[0].split("::")[-1],
+                    "full_name": existing[0],
+                    "source": "opcodes.csv",
+                }
+            ],
+        )
+        if all(item["full_name"] != name for item in bucket):
+            bucket.append(
+                {
+                    "opcode": op_id,
+                    "opcode_hex": f"0x{op_id:04X}",
+                    "direction": direction,
+                    "system": domain,
+                    "name": name.split("::")[-1],
+                    "full_name": name,
+                    "source": "opcodes.csv",
+                }
+            )
+
+    @property
+    def known_opcodes(self) -> set[int]:
+        ops = set(BUILTIN_OPCODE_META.keys()) | set(self._by_op.keys())
+        if self._five_source is not None:
+            ops |= self._five_source.unique_opcodes
+        return ops
+
+    def get_ambiguous_candidates(self, direction: str, opcode: int) -> list[dict[str, Any]]:
+        """Return preserved same-direction collision candidates for (direction, opcode)."""
+        if self._five_source is not None:
+            entry = self._five_source.lookup(opcode, direction)
+            if entry is not None and entry.ambiguous_candidates:
+                return [cand.to_dict() for cand in entry.ambiguous_candidates]
+        return list(self._fallback_collisions.get((direction, opcode), ()))
+
+    def metadata(self) -> dict[str, Any]:
+        """Return catalog source and coverage metadata."""
+        if self._five_source is not None:
+            meta = dict(self._five_source.metadata())
+            meta["mode"] = self._mode
+            return meta
+        return {
+            "mode": self._mode,
+            "catalog_sources_loaded": ["opcodes.csv", "builtin_opcode_meta"] if self._by_op else ["builtin_opcode_meta"],
+            "catalog_sources_missing": [] if self._by_op else ["opcodes.csv"],
+            "unique_opcode_count": len(self.known_opcodes),
+            "directional_entry_count": len(self._by_dir_op),
+        }
 
     def resolve(self, direction: str, opcode: int) -> tuple[str, str, str]:
         """Return (opcode_name, system_domain, source_location)."""
+        if self._five_source is not None:
+            entry = self._five_source.lookup(opcode, direction) or self._five_source.lookup(opcode, None)
+            if entry is not None:
+                name = entry.full_name
+                domain = entry.system
+                if entry.source_locations:
+                    source = " & ".join(entry.source_locations)
+                else:
+                    source = resolve_source_location(opcode, domain, direction)
+                return name, domain, source
         hit = self._by_dir_op.get((direction, opcode)) or self._by_op.get(opcode)
         if hit is not None:
             name, domain = hit
@@ -475,12 +605,23 @@ class StreamingBandwidthProfiler:
         opcode_entries: list[dict[str, Any]] = []
         domain_agg: dict[str, list[int]] = {}
         anomalies: list[dict[str, Any]] = []
+        same_dir_collisions: list[dict[str, Any]] = []
 
         for acc in self.by_dir_op.values():
             acc.finalize_byte_hist()
             entry, entry_anomalies = self._build_opcode_entry(acc, total_wire, duration_sec)
             opcode_entries.append(entry)
             anomalies.extend(entry_anomalies)
+            if entry["ambiguous_candidates"]:
+                same_dir_collisions.append(
+                    {
+                        "direction": entry["direction"],
+                        "opcode": entry["opcode"],
+                        "opcode_int": entry["opcode_int"],
+                        "primary_name": entry["opcode_name"],
+                        "candidates": entry["ambiguous_candidates"],
+                    }
+                )
 
             dom = entry["system_domain"]
             d_agg = domain_agg.get(dom)
@@ -492,6 +633,7 @@ class StreamingBandwidthProfiler:
                 d_agg[2] += acc.payload_bytes
 
         opcode_entries.sort(key=lambda item: (-item["wire_bytes"], item["direction"], item["opcode_int"]))
+        same_dir_collisions.sort(key=lambda item: (item["direction"], item["opcode_int"]))
         top_opcodes = opcode_entries[: self.top_n]
 
         optimization_priorities = sorted(
@@ -499,6 +641,8 @@ class StreamingBandwidthProfiler:
             key=lambda item: (-item["estimated_savable_kbps"], -item["wire_bytes"]),
         )
         total_savable_kbps = sum(e["estimated_savable_kbps"] for e in optimization_priorities)
+        catalog_meta = self.catalog.metadata()
+        catalog_meta["same_direction_collisions"] = same_dir_collisions
 
         return {
             "summary": {
@@ -512,6 +656,7 @@ class StreamingBandwidthProfiler:
                 "distinct_direction_opcodes": len(opcode_entries),
                 "anomaly_count": len(anomalies),
             },
+            "catalog_metadata": catalog_meta,
             "dimensions": {
                 "by_direction": self._format_dim_table(self.by_direction, total_wire, duration_sec),
                 "by_container": self._format_container_table(self.by_container, total_wire, duration_sec),
@@ -610,7 +755,7 @@ class StreamingBandwidthProfiler:
             )
             recommendations.append("Throttle / coalesce updates in 50-100ms outbound window")
 
-        # Rule 4: 0x73DE negative-compression small packet
+        # Rule 4: 0x73DE negative compression (dual-cause: small_payload_overhead vs high_entropy_incompressible)
         neg_comp_ratio = sim_lzma_ratio
         if acc.explicit_raw_frames > 0 and acc.explicit_raw_bytes > 0:
             neg_comp_ratio = acc.explicit_compressed_bytes / acc.explicit_raw_bytes
@@ -619,6 +764,7 @@ class StreamingBandwidthProfiler:
             and acc.opcode != OP_HEARTBEAT
             and (acc.neg_comp_frames > 0 or neg_comp_ratio > 1.0)
         ):
+            cause, detail, rec_text = _classify_neg_comp_0x73de(mean_payload, entropy, neg_comp_ratio)
             entry_anomalies.append(
                 self._make_anomaly(
                     "negative_compression_0x73de",
@@ -627,10 +773,11 @@ class StreamingBandwidthProfiler:
                     op_name,
                     domain,
                     source_loc,
-                    f"0x73DE container expands small payload (ratio={neg_comp_ratio:.3f}, mean={mean_payload:.1f}B)",
+                    detail,
+                    cause=cause,
                 )
             )
-            recommendations.append("Bypass 0x73DE compression for small/high-entropy payloads and send via 0x55E0")
+            recommendations.append(rec_text)
 
         # Estimate savable KB/s
         lzma_saved_bytes = 0.0
@@ -652,6 +799,7 @@ class StreamingBandwidthProfiler:
         best_saved_bytes = max(lzma_saved_bytes, dedup_saved_bytes, neg_comp_saved_bytes, throttle_saved_bytes)
         savable_kbps = (best_saved_bytes / 1024.0) / duration_sec
 
+        ambiguous_candidates = self.catalog.get_ambiguous_candidates(acc.direction, acc.opcode)
         entry = {
             "direction": acc.direction,
             "opcode": f"0x{acc.opcode:04X}",
@@ -679,6 +827,7 @@ class StreamingBandwidthProfiler:
             "anomalies": [a["type"] for a in entry_anomalies],
             "recommendations": recommendations or ["Monitor baseline"],
             "source_location": source_loc,
+            "ambiguous_candidates": ambiguous_candidates,
         }
         return entry, entry_anomalies
 
@@ -691,8 +840,9 @@ class StreamingBandwidthProfiler:
         domain: str,
         source_loc: str,
         detail: str,
+        cause: str | None = None,
     ) -> dict[str, Any]:
-        return {
+        record: dict[str, Any] = {
             "type": rule_type,
             "severity": severity,
             "direction": acc.direction,
@@ -705,6 +855,9 @@ class StreamingBandwidthProfiler:
             "detail": detail,
             "source_location": source_loc,
         }
+        if cause is not None:
+            record["cause"] = cause
+        return record
 
     def _format_dim_table(
         self, agg: dict[str, list[int]], total_wire: int, duration_sec: float
@@ -740,6 +893,27 @@ class StreamingBandwidthProfiler:
                 }
             )
         return rows
+
+
+def _classify_neg_comp_0x73de(
+    mean_payload: float, entropy: float, neg_comp_ratio: float
+) -> tuple[str, str, str]:
+    """Distinguish high-entropy large payloads from small-packet compression header overhead."""
+    if entropy > HIGH_ENTROPY_THRESHOLD and mean_payload > LARGE_PACKET_THRESHOLD:
+        cause = "high_entropy_incompressible"
+        detail = (
+            f"0x73DE container expands high-entropy incompressible large payload "
+            f"[{cause}] (ratio={neg_comp_ratio:.3f}, mean={mean_payload:.1f}B, entropy={entropy:.4f} bits/byte)"
+        )
+        rec = "Payload is already compressed or high-entropy; bypass 0x73DE double-compression and send via 0x55E0"
+        return cause, detail, rec
+    cause = "small_payload_overhead"
+    detail = (
+        f"0x73DE container expands small payload due to compression header overhead "
+        f"[{cause}] (ratio={neg_comp_ratio:.3f}, mean={mean_payload:.1f}B, entropy={entropy:.4f} bits/byte)"
+    )
+    rec = "Bypass 0x73DE compression for small payloads (header overhead exceeds savings) and send via 0x55E0"
+    return cause, detail, rec
 
 
 def _parse_int_cached(value: Any, cache: dict[Any, int], default: int = 0) -> int:
@@ -893,16 +1067,50 @@ def _extract_tcp_from_link(link_type: int, pkt: bytes) -> tuple[bytes, int, byte
     return src_ip, src_port, dst_ip, dst_port, tcp_payload
 
 
-def _unwrap_0x73de_body(opcode: int, body: bytes) -> tuple[int, bytes, int | None]:
+def _scan_0x73de_inner_body(
+    body: bytes, known_opcodes: set[int] | frozenset[int] | None
+) -> tuple[int, bytes] | None:
+    """Scan 0x73DE body for a boundary-validated inner 0x55E0 frame, skipping decoy E0 55 bytes."""
+    body_len = len(body)
+    limit = body_len - 4
+    pos = 0
+    fallback_match: tuple[int, bytes] | None = None
+    while pos <= limit:
+        marker_idx = body.find(b"\xe0\x55", pos, body_len - 2)
+        if marker_idx == -1 or marker_idx > limit:
+            break
+        inner_op = struct.unpack_from("<H", body, marker_idx + 2)[0]
+        valid_op = known_opcodes is None or inner_op in known_opcodes
+        if marker_idx >= 2 and valid_op:
+            inner_len = struct.unpack_from("<H", body, marker_idx - 2)[0]
+            if inner_len == body_len - (marker_idx - 2):
+                return inner_op, body[marker_idx + 4 :]
+            if (
+                fallback_match is None
+                and marker_idx == 2
+                and inner_len == 0
+                and known_opcodes is not None
+            ):
+                fallback_match = (inner_op, body[marker_idx + 4 :])
+        elif marker_idx == 0 and valid_op and fallback_match is None:
+            fallback_match = (inner_op, body[marker_idx + 4 :])
+        pos = marker_idx + 1
+    return fallback_match
+
+
+def _unwrap_0x73de_body(
+    opcode: int,
+    body: bytes,
+    known_opcodes: set[int] | frozenset[int] | None = None,
+) -> tuple[int, bytes, int | None]:
     """Unwrap 0x73DE container per FrameCodec.unwrapContainer or Raw LZMA header."""
     if opcode == OP_HEARTBEAT or len(body) < 6:
         return opcode, body, len(body)
 
-    # FrameCodec.unwrapContainer: scan for inner 0x55E0 marker (0xE0, 0x55)
-    marker_idx = body.find(b"\xe0\x55")
-    if marker_idx != -1 and marker_idx + 4 <= len(body):
-        inner_op = struct.unpack_from("<H", body, marker_idx + 2)[0]
-        inner_body = body[marker_idx + 4 :]
+    # FrameCodec.unwrapContainer: boundary-validated scan for inner 0x55E0 marker (0xE0, 0x55)
+    inner_hit = _scan_0x73de_inner_body(body, known_opcodes)
+    if inner_hit is not None:
+        inner_op, inner_body = inner_hit
         return inner_op, inner_body, len(inner_body)
 
     # Optional Raw LZMA block: [5-byte props][u32 raw_len][lzma_stream]
@@ -925,7 +1133,10 @@ def _unwrap_0x73de_body(opcode: int, body: bytes) -> tuple[int, bytes, int | Non
 
 
 def _drain_wire_frames(
-    ts_ms: float, direction: str, buf: bytearray
+    ts_ms: float,
+    direction: str,
+    buf: bytearray,
+    known_opcodes: set[int] | frozenset[int] | None = None,
 ) -> Iterator[tuple[float, str, int, int, bytes, int | None, int | None]]:
     """Parse 6-byte LE FrameCodec frames from a reassembled TCP stream buffer."""
     offset = 0
@@ -941,7 +1152,7 @@ def _drain_wire_frames(
         body = bytes(buf[offset + HEADER_LEN : offset + total_len])
         offset += total_len
         if stream_hash == HASH_COMPRESSED:
-            eff_op, eff_body, raw_len = _unwrap_0x73de_body(opcode, body)
+            eff_op, eff_body, raw_len = _unwrap_0x73de_body(opcode, body, known_opcodes=known_opcodes)
             yield ts_ms, direction, stream_hash, eff_op, eff_body, total_len, raw_len
         else:
             yield ts_ms, direction, stream_hash, opcode, body, total_len, len(body)
@@ -1038,7 +1249,9 @@ def _iter_pcapng_raw_packets(path: Path) -> Iterator[tuple[float, int, bytes]]:
 
 
 def iter_pcap_frames(
-    path: Path, server_ports: frozenset[int] = DEFAULT_SERVER_PORTS
+    path: Path,
+    server_ports: frozenset[int] = DEFAULT_SERVER_PORTS,
+    known_opcodes: set[int] | frozenset[int] | None = None,
 ) -> Iterator[tuple[float, str, int, int, bytes, int | None, int | None]]:
     """Stream-parse PCAP or PCAPNG and reassemble FrameCodec 6-byte wire frames."""
     with path.open("rb") as probe:
@@ -1066,7 +1279,7 @@ def iter_pcap_frames(
             buf = bytearray()
             streams[flow_key] = buf
         buf.extend(tcp_payload)
-        yield from _drain_wire_frames(ts_ms, direction, buf)
+        yield from _drain_wire_frames(ts_ms, direction, buf, known_opcodes=known_opcodes)
 
 
 def detect_input_format(path: Path) -> str:
@@ -1299,7 +1512,11 @@ def profile_file(
     frame_iter = (
         iter_jsonl_frames(input_path)
         if fmt == "jsonl"
-        else iter_pcap_frames(input_path, server_ports=server_ports)
+        else iter_pcap_frames(
+            input_path,
+            server_ports=server_ports,
+            known_opcodes=catalog.known_opcodes,
+        )
     )
     ingest = profiler.ingest
     for ts_ms, direction, stream_hash, opcode, payload, wire_len, raw_len in frame_iter:
