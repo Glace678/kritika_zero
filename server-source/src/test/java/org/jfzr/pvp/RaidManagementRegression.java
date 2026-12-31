@@ -796,12 +796,20 @@ public final class RaidManagementRegression {
       check(Integer.valueOf(1).equals(
           dispatch(testDao, 8105, RaidInstanceService.OP_REG_REQUESTER, wstrAndInt("Region_A", 2)).get("Result")),
           "low-OverPower 8105 rejected on OP_REG_REQUESTER");
-      check(Integer.valueOf(1).equals(
-          dispatch(testDao, 8101, RaidInstanceService.OP_INVITE_REQUESTER, u64Bytes(8104L)).get("Result")),
-          "low-level 8104 rejected on OP_INVITE_REQUESTER");
-      check(Integer.valueOf(1).equals(
-          dispatch(testDao, 8101, RaidInstanceService.OP_INVITE_REQUESTER, u64Bytes(8105L)).get("Result")),
-          "low-OverPower 8105 rejected on OP_INVITE_REQUESTER");
+      Map<String, Object> inv8104 = dispatch(
+          testDao, 8101, RaidInstanceService.OP_INVITE_REQUESTER, u64Bytes(8104L));
+      check(Integer.valueOf(1).equals(inv8104.get("Result"))
+          && Integer.valueOf(RaidInstanceService.COND_LEVEL_TOO_LOW).equals(inv8104.get("ConditionResult"))
+          && inv8104.get("BlockReason") instanceof String s1 && !s1.isEmpty(),
+          "low-level 8104 rejected on OP_INVITE_REQUESTER with COND_LEVEL_TOO_LOW");
+      Map<String, Object> inv8105 = dispatch(
+          testDao, 8101, RaidInstanceService.OP_INVITE_REQUESTER, u64Bytes(8105L));
+      check(Integer.valueOf(1).equals(inv8105.get("Result"))
+          && Integer.valueOf(RaidInstanceService.COND_OVERPOWER_TOO_LOW).equals(inv8105.get("ConditionResult"))
+          && inv8105.get("BlockReason") instanceof String s2 && !s2.isEmpty(),
+          "low-OverPower 8105 rejected on OP_INVITE_REQUESTER with COND_OVERPOWER_TOO_LOW");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_join_invite WHERE target_character_id IN (8104,8105)") == 0L,
+          "rejected OP_INVITE_REQUESTER left no invite rows");
 
       // Even if stale requester/invite rows exist, EntryPolicy.STRICT rejects low-level/low-cp on AnswerJoinRaid & AnswerJoinRaidRequester
       long now = System.currentTimeMillis();
@@ -811,18 +819,32 @@ public final class RaidManagementRegression {
         RaidInstanceStore.upsertJoinInvite(conn, raidA, 8104, 8101, 81010L, "LeadA", "Region_A", now, now + 60_000L);
         RaidInstanceStore.upsertJoinInvite(conn, raidA, 8105, 8101, 81010L, "LeadA", "Region_A", now, now + 60_000L);
       }
-      check(Integer.valueOf(1).equals(
-          dispatch(testDao, 8101, RaidInstanceService.OP_ANSWER_JOIN, u64AndInt(8104L, 1)).get("Result")),
-          "AnswerJoinRaid rejects low-level 8104 via EntryPolicy.STRICT");
-      check(Integer.valueOf(1).equals(
-          dispatch(testDao, 8101, RaidInstanceService.OP_ANSWER_JOIN, u64AndInt(8105L, 1)).get("Result")),
-          "AnswerJoinRaid rejects low-OverPower 8105 via EntryPolicy.STRICT");
-      check(Integer.valueOf(1).equals(
-          dispatch(testDao, 8104, RaidInstanceService.OP_ANSWER_REQUESTER, twoInts(raidA, 1)).get("Result")),
-          "AnswerJoinRaidRequester rejects low-level 8104 via EntryPolicy.STRICT");
-      check(Integer.valueOf(1).equals(
-          dispatch(testDao, 8105, RaidInstanceService.OP_ANSWER_REQUESTER, twoInts(raidA, 1)).get("Result")),
-          "AnswerJoinRaidRequester rejects low-OverPower 8105 via EntryPolicy.STRICT");
+      Map<String, Object> ansJoin8104 = dispatch(
+          testDao, 8101, RaidInstanceService.OP_ANSWER_JOIN, u64AndInt(8104L, 1));
+      check(Integer.valueOf(1).equals(ansJoin8104.get("Result"))
+          && Integer.valueOf(RaidInstanceService.COND_LEVEL_TOO_LOW).equals(ansJoin8104.get("ConditionResult"))
+          && ansJoin8104.get("BlockReason") instanceof String s3 && !s3.isEmpty(),
+          "AnswerJoinRaid rejects low-level 8104 via EntryPolicy.STRICT with condition code");
+      Map<String, Object> ansJoin8105 = dispatch(
+          testDao, 8101, RaidInstanceService.OP_ANSWER_JOIN, u64AndInt(8105L, 1));
+      check(Integer.valueOf(1).equals(ansJoin8105.get("Result"))
+          && Integer.valueOf(RaidInstanceService.COND_OVERPOWER_TOO_LOW).equals(ansJoin8105.get("ConditionResult"))
+          && ansJoin8105.get("BlockReason") instanceof String s4 && !s4.isEmpty(),
+          "AnswerJoinRaid rejects low-OverPower 8105 via EntryPolicy.STRICT with condition code");
+      Map<String, Object> ansReq8104 = dispatch(
+          testDao, 8104, RaidInstanceService.OP_ANSWER_REQUESTER, twoInts(raidA, 1));
+      check(Integer.valueOf(1).equals(ansReq8104.get("Result"))
+          && Integer.valueOf(RaidInstanceService.COND_LEVEL_TOO_LOW).equals(ansReq8104.get("ConditionResult"))
+          && ansReq8104.get("BlockReason") instanceof String s5 && !s5.isEmpty()
+          && ansReq8104.get("RaidSystemMessage") instanceof String sm5 && !sm5.isEmpty(),
+          "AnswerJoinRaidRequester rejects low-level 8104 via EntryPolicy.STRICT with condition code");
+      Map<String, Object> ansReq8105 = dispatch(
+          testDao, 8105, RaidInstanceService.OP_ANSWER_REQUESTER, twoInts(raidA, 1));
+      check(Integer.valueOf(1).equals(ansReq8105.get("Result"))
+          && Integer.valueOf(RaidInstanceService.COND_OVERPOWER_TOO_LOW).equals(ansReq8105.get("ConditionResult"))
+          && ansReq8105.get("BlockReason") instanceof String s6 && !s6.isEmpty()
+          && ansReq8105.get("Message") instanceof String m6 && !m6.isEmpty(),
+          "AnswerJoinRaidRequester rejects low-OverPower 8105 via EntryPolicy.STRICT with condition code");
 
       // Qualified 8106 registers, gets invited, and accepts via single-tx AnswerJoinRaidRequester with real Level > 0
       check(Integer.valueOf(0).equals(
@@ -844,6 +866,35 @@ public final class RaidManagementRegression {
           "8106 requester row cleared in same tx");
       check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_join_invite WHERE target_character_id=8106") == 0L,
           "8106 invite row cleared in same tx");
+
+      // Post-join level/OverPower drop blocks OP_START_RAID under StartRaidPolicy.STRICT; restoring allows start
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8106, RaidInstanceService.OP_CHANGE_READY, new byte[0]).get("Result")),
+          "8106 ready for strict start check");
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8106, RaidInstanceService.OP_JOIN_WAITING, new byte[0]).get("Result")),
+          "8106 entered waiting village");
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE game_character SET level=45 WHERE id=8106");
+      }
+      Map<String, Object> startLowLvl = dispatch(testDao, 8101, RaidInstanceService.OP_START_RAID, new byte[0]);
+      check(Integer.valueOf(1).equals(startLowLvl.get("Result"))
+          && Integer.valueOf(RaidInstanceService.COND_LEVEL_TOO_LOW).equals(startLowLvl.get("ConditionResult")),
+          "OP_START_RAID rejects member whose level dropped below threshold");
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE game_character SET level=70 WHERE id=8106");
+        st.execute("UPDATE rank_combat_power SET combat_power=5000 WHERE character_id=8106");
+      }
+      Map<String, Object> startLowCp = dispatch(testDao, 8101, RaidInstanceService.OP_START_RAID, new byte[0]);
+      check(Integer.valueOf(1).equals(startLowCp.get("Result"))
+          && Integer.valueOf(RaidInstanceService.COND_OVERPOWER_TOO_LOW).equals(startLowCp.get("ConditionResult")),
+          "OP_START_RAID rejects member whose OverPower dropped below threshold");
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE rank_combat_power SET combat_power=25000 WHERE character_id=8106");
+      }
+      Map<String, Object> startOk = dispatch(testDao, 8101, RaidInstanceService.OP_START_RAID, new byte[0]);
+      check(Integer.valueOf(0).equals(startOk.get("Result")),
+          "OP_START_RAID succeeds once all members satisfy entry thresholds");
 
       RaidInstanceService.onDisconnect(testDao, 8101);
       RaidInstanceService.onDisconnect(testDao, 8102);
