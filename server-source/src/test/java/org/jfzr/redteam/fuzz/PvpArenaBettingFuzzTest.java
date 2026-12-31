@@ -169,7 +169,38 @@ public final class PvpArenaBettingFuzzTest {
     L073_BettingEscrowGuard.verifyPoolConservation(149_995L, 0L, 149_995L);
   }
 
-  /** P5 live probe: reproduces 0xAB57 vs 0xA89C mail escrow lock, then verifies 0xA89C alignment unlocks claim. */
+  private static long ledgerNetBalance(Database db, String account) throws Exception {
+    return queryLong(db,
+        "SELECT COALESCE(SUM(CASE WHEN sink_account = ? AND side = 1 THEN delta_amount"
+            + " WHEN source_account = ? AND side = -1 THEN delta_amount ELSE 0 END), 0)"
+            + " FROM economy_double_entry_journal",
+        account, account);
+  }
+
+  private static void expectInvalidSettlement(ThrowingRunnable action, String label) {
+    assertions++;
+    try {
+      action.run();
+    } catch (SQLException expected) {
+      if (expected.getMessage() != null
+          && expected.getMessage().contains("Invalid booked ordinary mail settlement")) {
+        return;
+      }
+      throw new AssertionError("PvpArenaBettingFuzzTest failed: " + label
+          + " unexpected SQLException=" + expected.getMessage(), expected);
+    } catch (Exception unexpected) {
+      throw new AssertionError("PvpArenaBettingFuzzTest failed: " + label
+          + " unexpected exception=" + unexpected, unexpected);
+    }
+    throw new AssertionError("PvpArenaBettingFuzzTest failed: " + label + " did not throw SQLException");
+  }
+
+  @FunctionalInterface
+  private interface ThrowingRunnable {
+    void run() throws Exception;
+  }
+
+  /** P5 live probe: verifies 0xAB57 overflow payout claim & conservation, forfeit liquidation, 0xA89C legacy compat, and fail-closed negatives. */
   private static void probeP5MailOpcodeMismatchLockAndAlignment(Database db, P12WaveStateDao dao) throws Exception {
     Session alice = makeSession(201, 1L, "Alice");
     Session bob = makeSession(202, 2L, "Bob");
@@ -185,45 +216,129 @@ public final class PvpArenaBettingFuzzTest {
     exec(db, "UPDATE game_character SET gold = " + nearCap + " WHERE id = 201");
     check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
         .get("IsSucceeded")), "P5 overflow payout delivered via mail");
-    long lockedMailId = queryLong(db,
+    long payoutMailId = queryLong(db,
         "SELECT mail_id FROM p4_mail_delivery WHERE owner = 201 AND source_key = ?",
         "betting:payout:7303:201:1");
-    check(lockedMailId > 0L, "P5 overflow mail id recorded");
+    check(payoutMailId > 0L, "P5 overflow mail id recorded");
+    String payoutEscrow = "escrow:mail:201:" + payoutMailId;
+    check(ledgerNetBalance(db, "betting:round:7303") == 0L
+        && ledgerNetBalance(db, payoutEscrow) == 3000L,
+        "P5 0xAB57 overflow mail booked 3000 gold from betting:round:7303 to escrow:mail");
 
-    // Player frees wallet headroom and attempts to claim the escrowed mail
+    // 1. 0xAB57 overflow payout claims cleanly via MailService.claimDetailed with exact conservation
     exec(db, "UPDATE game_character SET gold = " + savedAliceGold + " WHERE id = 201");
     MailService mailService = new MailService(db);
-    boolean lockedByOpcodeMismatch = false;
-    try {
-      mailService.claim(201L, lockedMailId);
-    } catch (SQLException expected) {
-      lockedByOpcodeMismatch = expected.getMessage() != null
-          && expected.getMessage().contains("Invalid booked ordinary mail settlement");
-    }
-    check(lockedByOpcodeMismatch,
-        "P5 reproduced: 0xAB57 vs 0xA89C mismatch locks overflow payout mail with SQLException");
+    MailService.ClaimDetail payoutClaim = mailService.claimDetailed(201L, payoutMailId);
+    check(payoutClaim.gold() == savedAliceGold + 3000L && goldOf(db, 201) == savedAliceGold + 3000L,
+        "P5 0xAB57 overflow payout mail claims cleanly with exact 3000 gold");
+    check(ledgerNetBalance(db, payoutEscrow) == 0L,
+        "P5 0xAB57 escrow:mail net balance zeroes after claim");
+    check(ledgerNetBalance(db, "betting:round:7303") + (goldOf(db, 201) - savedAliceGold)
+        + ledgerNetBalance(db, payoutEscrow) == 3000L,
+        "P5 0xAB57 betting:round + wallet delta + escrow:mail strictly conserved");
 
-    // Guarded alignment: resolveOrdinaryMailSettlementOpcode(0xAB57) -> 0xA89C allows MailService.claim to succeed
-    check(!L073_BettingEscrowGuard.isOrdinaryMailOpcodeAligned(P12EconomyService.OP_BETTING_REWARD),
-        "L073 guard detects OP_BETTING_REWARD=0xAB57 mismatch");
-    int alignedOpcode = L073_BettingEscrowGuard.resolveOrdinaryMailSettlementOpcode(
-        P12EconomyService.OP_BETTING_REWARD);
-    check(alignedOpcode == 0xA89C, "L073 guard resolves 0xAB57 to 0xA89C");
-
-    long alignedMailId;
+    // 2. 0xAB57 betting fallback mail liquidates cleanly via returnUnclaimedPlayerMailForCharacter to orphan_escrow
+    long orphanBefore = ledgerNetBalance(db, "system:orphan_escrow");
+    long forfeitMailId;
     try (Connection conn = db.open()) {
       conn.setAutoCommit(false);
-      alignedMailId = MailService.deliverCurrencyMail(
-          conn, 201L, "betting:payout:7304:201:1", "竞猜奖金发放", "L073对齐测试",
-          3000, 0L, 0L, "竞猜系统", "BETTING");
-      var ledger = new UnifiedGameLedgerRepository(conn, alignedOpcode, "bet:payout:7304:201");
-      ledger.transfer("betting:round:7304", "escrow:mail:201:" + alignedMailId, "GOLD", 0L, 3000L, 0L, 3000L);
+      forfeitMailId = MailService.deliverCurrencyMail(
+          conn, 203L, "betting:void:73031:203:1", "竞猜流局全额退款", "0xAB57到期清退测试",
+          5000, 0L, 0L, "竞猜系统", "BETTING_VOID");
+      var ledger = new UnifiedGameLedgerRepository(
+          conn, P12EconomyService.OP_BETTING_REWARD, "bet:void:73031:203");
+      ledger.transfer("betting:round:73031", "escrow:mail:203:" + forfeitMailId,
+          "GOLD", 0L, 5000L, 0L, 5000L);
       conn.commit();
     }
-    long beforeClaim = goldOf(db, 201);
-    MailService.Claim claim = mailService.claim(201L, alignedMailId);
-    check(claim.wallet() == beforeClaim + 3000L && goldOf(db, 201) == beforeClaim + 3000L,
-        "P5-guarded: aligned 0xA89C mail claims cleanly with exact 3000 gold");
+    try (Connection conn = db.open()) {
+      conn.setAutoCommit(false);
+      MailService.returnUnclaimedPlayerMailForCharacter(conn, 203L);
+      conn.commit();
+    }
+    check(queryLong(db, "SELECT deleted FROM track2_mail WHERE id = ?", forfeitMailId) == 1L,
+        "P5 0xAB57 liquidated mail marked deleted=1");
+    check(ledgerNetBalance(db, "escrow:mail:203:" + forfeitMailId) == 0L,
+        "P5 0xAB57 liquidated escrow:mail net balance zeroes");
+    check(ledgerNetBalance(db, "system:orphan_escrow") == orphanBefore + 5000L,
+        "P5 0xAB57 liquidated 5000 gold credited to system:orphan_escrow");
+
+    // 3. Legacy 0xA89C compatibility still claims cleanly and zeroes escrow
+    int legacyOpcode = L073_BettingEscrowGuard.resolveOrdinaryMailSettlementOpcode(
+        P12EconomyService.OP_BETTING_REWARD);
+    check(legacyOpcode == 0xA89C, "L073 guard resolves 0xAB57 to legacy 0xA89C");
+    long legacyMailId;
+    try (Connection conn = db.open()) {
+      conn.setAutoCommit(false);
+      legacyMailId = MailService.deliverCurrencyMail(
+          conn, 201L, "betting:payout:7304:201:1", "竞猜奖金发放", "0xA89C历史兼容测试",
+          3000, 0L, 0L, "竞猜系统", "BETTING");
+      var ledger = new UnifiedGameLedgerRepository(conn, legacyOpcode, "bet:payout:7304:201");
+      ledger.transfer("betting:round:7304", "escrow:mail:201:" + legacyMailId,
+          "GOLD", 0L, 3000L, 0L, 3000L);
+      conn.commit();
+    }
+    long beforeLegacyClaim = goldOf(db, 201);
+    MailService.ClaimDetail legacyClaim = mailService.claimDetailed(201L, legacyMailId);
+    check(legacyClaim.gold() == beforeLegacyClaim + 3000L && goldOf(db, 201) == beforeLegacyClaim + 3000L,
+        "P5 legacy 0xA89C mail claims cleanly with exact 3000 gold");
+    check(ledgerNetBalance(db, "escrow:mail:201:" + legacyMailId) == 0L,
+        "P5 legacy 0xA89C escrow:mail net balance zeroes after claim");
+
+    // 4. Fail-closed negative controls: unknown opcode (0x1234), forged source, non-GOLD asset
+    long badOpcodeMailId;
+    long badSourceMailId;
+    long badAssetMailId;
+    try (Connection conn = db.open()) {
+      conn.setAutoCommit(false);
+      badOpcodeMailId = MailService.deliverCurrencyMail(
+          conn, 202L, "betting:badop:73041:202:1", "非法操作码", "negative",
+          1000, 0L, 0L, "竞猜系统", "BETTING");
+      new UnifiedGameLedgerRepository(conn, 0x1234, "bet:badop:73041:202")
+          .transfer("betting:round:73041", "escrow:mail:202:" + badOpcodeMailId,
+              "GOLD", 0L, 1000L, 0L, 1000L);
+
+      badSourceMailId = MailService.deliverCurrencyMail(
+          conn, 202L, "betting:badsrc:73042:202:1", "伪造来源", "negative",
+          1000, 0L, 0L, "竞猜系统", "BETTING");
+      new UnifiedGameLedgerRepository(conn, P12EconomyService.OP_BETTING_REWARD, "bet:badsrc:73042:202")
+          .transfer("character:201", "escrow:mail:202:" + badSourceMailId,
+              "GOLD", 0L, 1000L, 0L, 1000L);
+
+      badAssetMailId = MailService.deliverCurrencyMail(
+          conn, 202L, "betting:baddia:73043:202:1", "非法资产DIA", "negative",
+          0, 50L, 0L, "竞猜系统", "BETTING");
+      new UnifiedGameLedgerRepository(conn, P12EconomyService.OP_BETTING_REWARD, "bet:baddia:73043:202")
+          .transfer("betting:round:73043", "escrow:mail:202:" + badAssetMailId,
+              "DIA", 0L, 50L, 0L, 50L);
+      conn.commit();
+    }
+    long bobGoldBeforeNeg = goldOf(db, 202);
+    long bobDiaBeforeNeg = queryLong(db, "SELECT dia FROM game_character WHERE id = 202");
+    expectInvalidSettlement(() -> mailService.claimDetailed(202L, badOpcodeMailId),
+        "reject unknown opcode 0x1234 on claimDetailed");
+    expectInvalidSettlement(() -> mailService.claimDetailed(202L, badSourceMailId),
+        "reject forged source character:201 with 0xAB57 on claimDetailed");
+    expectInvalidSettlement(() -> mailService.claimDetailed(202L, badAssetMailId),
+        "reject non-GOLD asset DIA with 0xAB57 on claimDetailed");
+    expectInvalidSettlement(() -> {
+      try (Connection conn = db.open()) {
+        conn.setAutoCommit(false);
+        try {
+          MailService.returnUnclaimedPlayerMailForCharacter(conn, 202L);
+          conn.commit();
+        } catch (SQLException ex) {
+          conn.rollback();
+          throw ex;
+        }
+      }
+    }, "reject invalid betting proofs on returnUnclaimedPlayerMailForCharacter");
+    check(goldOf(db, 202) == bobGoldBeforeNeg
+        && queryLong(db, "SELECT dia FROM game_character WHERE id = 202") == bobDiaBeforeNeg,
+        "P5 fail-closed negative controls leave Bob wallet untouched");
+    // Clean up negative test mails so subsequent tests are unaffected
+    exec(db, "UPDATE track2_mail SET deleted = 1 WHERE id IN ("
+        + badOpcodeMailId + "," + badSourceMailId + "," + badAssetMailId + ")");
   }
 
   /** P9 & P10 negative controls: closed/overflow bets and double-claim/double-refund remain 100% blocked. */
