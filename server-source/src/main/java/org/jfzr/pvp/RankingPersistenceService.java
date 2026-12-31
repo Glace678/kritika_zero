@@ -86,7 +86,7 @@ public final class RankingPersistenceService {
   private static final long DOTNET_EPOCH_OFFSET_MILLIS = 62_135_596_800_000L;
   private static final long TICKS_PER_MILLI = 10_000L;
   private static final int MAX_THROTTLE_CACHE_SIZE = 10_000;
-  private static final ConcurrentHashMap<Integer, Long> COMBAT_REPORT_LAST_WRITE_MS =
+  private static final ConcurrentHashMap<String, Long> COMBAT_REPORT_LAST_WRITE_MS =
       new ConcurrentHashMap<>();
 
   public static final int GUILD_COMP_RANK_ELEM_TYPE16 = 5252;
@@ -517,7 +517,8 @@ public final class RankingPersistenceService {
       if (!safeTx.isEmpty() && !claimVipTxKey(conn, safeTx, characterId, deltaCashAmount, now)) {
         return false;
       }
-      upsertVipCashRecord(conn, characterId, safeName, deltaCashAmount, now);
+      String resolvedName = safeName.isEmpty() ? loadCharacterName(conn, characterId) : safeName;
+      upsertVipCashRecord(conn, characterId, resolvedName, deltaCashAmount, now);
       return true;
     });
   }
@@ -871,7 +872,8 @@ public final class RankingPersistenceService {
       return false;
     }
     String stage = normalizeStageGroup(stageGroupId, STAGE_GROUP_GLOBAL);
-    if (!isValidStageGroup(stage) || !allowCombatReportWrite(characterId, nowMs, throttleWindowMs)) {
+    if (!isValidStageGroup(stage)
+        || !allowCombatReportWrite(characterId, stage, nowMs, throttleWindowMs)) {
       return false;
     }
     long writeTs = nowMs > 0L ? nowMs : System.currentTimeMillis();
@@ -1292,19 +1294,59 @@ public final class RankingPersistenceService {
   }
 
   private static boolean allowCombatReportWrite(
-      int characterId, long nowMs, long throttleWindowMs) {
+      int characterId, String stageGroup, long nowMs, long throttleWindowMs) {
     if (throttleWindowMs <= 0L) {
       return true;
     }
-    if (COMBAT_REPORT_LAST_WRITE_MS.size() >= MAX_THROTTLE_CACHE_SIZE) {
-      COMBAT_REPORT_LAST_WRITE_MS.clear();
+    String throttleKey = characterId + ":" + stageGroup;
+    boolean[] allowed = {false};
+    COMBAT_REPORT_LAST_WRITE_MS.compute(
+        throttleKey,
+        (ignored, prev) -> {
+          if (prev != null && nowMs >= prev && (nowMs - prev) < throttleWindowMs) {
+            return prev;
+          }
+          allowed[0] = true;
+          return nowMs;
+        });
+    if (allowed[0] && COMBAT_REPORT_LAST_WRITE_MS.size() > MAX_THROTTLE_CACHE_SIZE) {
+      evictExpiredThrottleEntries(nowMs, throttleWindowMs);
     }
-    Long prev = COMBAT_REPORT_LAST_WRITE_MS.get(characterId);
-    if (prev != null && nowMs >= prev && (nowMs - prev) < throttleWindowMs) {
-      return false;
+    return allowed[0];
+  }
+
+  private static void evictExpiredThrottleEntries(long nowMs, long throttleWindowMs) {
+    COMBAT_REPORT_LAST_WRITE_MS.entrySet().removeIf(
+        entry -> {
+          Long ts = entry.getValue();
+          return ts == null || (nowMs >= ts && (nowMs - ts) >= throttleWindowMs);
+        });
+    int excess = COMBAT_REPORT_LAST_WRITE_MS.size() - MAX_THROTTLE_CACHE_SIZE;
+    if (excess <= 0) {
+      return;
     }
-    COMBAT_REPORT_LAST_WRITE_MS.put(characterId, nowMs);
-    return true;
+    var iterator = COMBAT_REPORT_LAST_WRITE_MS.entrySet().iterator();
+    while (excess > 0 && iterator.hasNext()) {
+      iterator.next();
+      iterator.remove();
+      excess--;
+    }
+  }
+
+  private static String loadCharacterName(Connection conn, int characterId) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "game_character")) {
+      return "";
+    }
+    try (PreparedStatement ps =
+        conn.prepareStatement("SELECT name FROM game_character WHERE id=? LIMIT 1")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next() && rs.getString(1) != null) {
+          return rs.getString(1).trim();
+        }
+      }
+    }
+    return "";
   }
 
   private static CharacterMeta loadCharacterMeta(

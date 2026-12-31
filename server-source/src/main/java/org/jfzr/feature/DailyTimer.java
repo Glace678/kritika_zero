@@ -7,11 +7,16 @@ package org.jfzr.feature;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.time.temporal.WeekFields;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.pvp.RankingPersistenceService;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -19,6 +24,7 @@ import org.slf4j.LoggerFactory;
 public final class DailyTimer {
   private static final Logger log = LoggerFactory.getLogger(DailyTimer.class);
   static final long TITLE_EXPIRY_SWEEP_INTERVAL_SECONDS = 60L;
+  public static final String RANKING_ARCHIVE_PROP = "jfzr.ranking.autoArchive";
 
   private DailyTimer() {}
 
@@ -108,12 +114,38 @@ public final class DailyTimer {
       }
     }
 
+    if (weeklyReset && gameContext != null && gameContext.database() != null) {
+      archiveSeasonForBusinessDay(
+          gameContext.database(), DailyGrants.businessDay(now).minusDays(1));
+    }
+
     log.info(
         "[daily] \u26056 \u70b9\u5b9a\u65f6\u8865\u53d1\u5b8c\u6210\uff1a\u6210\u529f {} \u4e2a\uff0c\u5931\u8d25 {} \u4e2a\uff0c\u5468\u5207={}",
         succeeded,
         failed,
         weeklyReset);
     return succeeded;
+  }
+
+  public static int archiveSeasonForBusinessDay(Database db, LocalDate completedBusinessDay) {
+    if (!Boolean.parseBoolean(System.getProperty(RANKING_ARCHIVE_PROP, "true"))
+        || db == null
+        || completedBusinessDay == null) {
+      return 0;
+    }
+    WeekFields iso = WeekFields.ISO;
+    int weekYear = completedBusinessDay.get(iso.weekBasedYear());
+    int weekNumber = completedBusinessDay.get(iso.weekOfWeekBasedYear());
+    String seasonKey = String.format("%04d-W%02d", weekYear, weekNumber);
+    try {
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      int archived = RankingPersistenceService.archiveCurrentSeason(dao, seasonKey);
+      log.info("[daily] ranking season archived season={} rows={}", seasonKey, archived);
+      return archived;
+    } catch (RuntimeException failure) {
+      log.warn("[daily] ranking season archive failed season={}: {}", seasonKey, failure.getMessage());
+      return 0;
+    }
   }
 
   private static void refreshSession(

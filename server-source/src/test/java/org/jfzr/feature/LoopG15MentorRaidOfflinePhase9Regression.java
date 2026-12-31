@@ -269,7 +269,11 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             && scalar(db, "SELECT n FROM p9_goods WHERE owner=2 AND item='P9_Essence'") == 2L,
         "re-bound case-variant attempts do not grant extra essence");
 
-    // 2. Graduation rollback on gold cap, then success, then anti-rebind graduation prevention
+    // 2. Graduation requires apprentice level >= 60, then rollback on gold cap, then success
+    check(
+        !MentorGraduation.claim(dao, b2),
+        "apprentice below level 60 cannot bypass graduation level gate");
+    exec(db, "UPDATE game_character SET level=60 WHERE id=2");
     long mGoldBeforeGrad = scalar(db, "SELECT gold FROM game_character WHERE id=1");
     long pGoldBeforeGrad = scalar(db, "SELECT gold FROM game_character WHERE id=2");
     exec(
@@ -1764,9 +1768,17 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     check(
         scalar(db, "SELECT milestone_points FROM p12_mentor_binding WHERE id=?", stageBind) == 50L,
         "milestone_points incremented once to 50");
+    // Level < 60 apprentice reaches 100 milestone points on stage clear -> points saved, NOT graduated
     check(
         P12SocialService.onPartyStageCleared(dao, List.of(201L, 202L), 50, "stage-inst-2") == 1,
-        "second stage-inst-2 advances pair to 100 and auto-graduates");
+        "second stage-inst-2 advances pair to 100");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE' AND graduation_claimed=0", stageBind) == 1,
+        "low-level apprentice cannot bypass GRADUATION_LEVEL on party stage clear");
+    exec(db, "UPDATE game_character SET level=60 WHERE id=202");
+    check(
+        P12SocialService.onPartyStageCleared(dao, List.of(201L, 202L), 10, "stage-inst-3") == 1,
+        "stage clear after apprentice reaches level 60 auto-graduates");
     check(
         scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", stageBind) == 1,
         "stage clear auto-graduation transitioned binding to GRADUATED");

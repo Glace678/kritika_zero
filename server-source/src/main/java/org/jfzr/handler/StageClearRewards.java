@@ -12,9 +12,13 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.Set;
 import org.jfzr.balance.StageLedger;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.StageLicenseClear;
 import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.economy.zenith.StageGoldJournal;
@@ -22,6 +26,9 @@ import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.DailyMissionSync;
 import org.jfzr.feature.DailyMissionRules;
 import org.jfzr.feature.DailyMissionService;
+import org.jfzr.feature.P12SocialService;
+import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.feature.StageG12LifecycleBridge;
 import org.jfzr.game.StageLicenseSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
@@ -75,7 +82,7 @@ final class StageClearRewards {
     var result = commitStageClear(game, character.id(), runId, stageId,
         resolveDifficultyName(game, session.dungeonDifficulty()), clearTimeSec, ackBody);
     if (result.committed()) {
-      publishClearUpdates(game, session, character, stageId, result);
+      publishClearUpdates(game, session, character, stageId, runId, result);
       return ackBody;
     }
     return result.alreadyCleared() ? ackBody : null;
@@ -381,6 +388,7 @@ final class StageClearRewards {
       Session session,
       CharacterDao.Character character,
       String stageId,
+      String runId,
       ClearCommitResult result) {
     if (result.goldAfter() != result.goldBefore()) {
       game.ctx.sendRaw(
@@ -404,6 +412,60 @@ final class StageClearRewards {
             stageId,
             notification);
       }
+    }
+    dispatchPostClearRankingAndMentorHooks(game, session, character, stageId, runId);
+  }
+
+  private static void dispatchPostClearRankingAndMentorHooks(
+      GameHandler game,
+      Session session,
+      CharacterDao.Character character,
+      String stageId,
+      String runId) {
+    if (game == null || game.ctx == null || game.ctx.database() == null || character == null) {
+      return;
+    }
+    P12WaveStateDao stateDao =
+        new P12WaveStateDao(
+            game.ctx.database(), P12WaveRouter.batchEngineFor(game.ctx.database()));
+    try {
+      StageG12LifecycleBridge.syncPendingClearsForCharacter(
+          stateDao, (int) character.id(), session);
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[Game] Stage-clear G12 ranking sync failed char={} stage={}: {}",
+          character.id(),
+          stageId,
+          failure.getMessage());
+    }
+    if (!Boolean.parseBoolean(System.getProperty("jfzr.ranking.mentorHookWrite", "true"))
+        || game.partyService == null
+        || runId == null
+        || runId.isBlank()) {
+      return;
+    }
+    Set<Integer> partyMemberIds = game.partyService.memberIdsOf((int) character.id());
+    if (partyMemberIds.size() < 2) {
+      return;
+    }
+    List<Long> members = new ArrayList<>(partyMemberIds.size());
+    for (Integer id : partyMemberIds) {
+      if (id != null && id > 0) {
+        members.add((long) id);
+      }
+    }
+    if (members.size() < 2) {
+      return;
+    }
+    String clearKey = "stage-clear:" + stageId + ":" + runId;
+    try {
+      P12SocialService.onPartyStageCleared(stateDao, members, 10, clearKey);
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[Game] Stage-clear mentor milestone hook failed char={} clearKey={}: {}",
+          character.id(),
+          clearKey,
+          failure.getMessage());
     }
   }
 

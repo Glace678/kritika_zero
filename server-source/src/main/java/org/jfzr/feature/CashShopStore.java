@@ -16,11 +16,17 @@ import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.pvp.RankingPersistenceService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class CashShopStore {
+  private static final Logger log = LoggerFactory.getLogger(CashShopStore.class);
   // Embedded single-player currency only. Read ownership, price and delivery capacity inside one
   // lock.
   record PurchaseOwner(int cash, int roleClass, int bound, int level) {}
+  private record SoloPurchaseOutcome(
+      FeatureService.Result result, long cashCost, long purchaseLogId) {}
 
   record CustomPackageItem(long oidProduct, String productId, int itemCount) {}
 
@@ -165,7 +171,7 @@ final class CashShopStore {
     }
   }
 
-  private static void deliverAndDebit(
+  private static long deliverAndDebit(
       Connection connection,
       long account,
       long character,
@@ -237,9 +243,16 @@ final class CashShopStore {
     }
     org.jfzr.economy.zenith.CashPointJournal.consume(
         connection, 0xC30D, null, account, "cash_shop", cashCost, boundCost, cashAfter, boundAfter);
+    return purchaseLogId;
   }
 
   static FeatureService.Result performSoloPurchase(
+      FeatureDb owner, Connection connection, long account, long character, String id)
+      throws Exception {
+    return performSoloPurchaseDetailed(owner, connection, account, character, id).result();
+  }
+
+  private static SoloPurchaseOutcome performSoloPurchaseDetailed(
       FeatureDb owner, Connection connection, long account, long character, String id)
       throws Exception {
     var buyer = loadPurchaseOwner(connection, account, character);
@@ -247,25 +260,39 @@ final class CashShopStore {
     var offer = CashShopCatalogPolicy.loadOffer(owner, connection, id);
     if (!CashShopCatalogPolicy.isOfferAvailable(
         connection, offer, account, buyer.roleClass(), DailyGrants.now())) {
-      return new FeatureService.Result(false, "UNAVAILABLE", "此商品不适用于当前角色或活动。", cash);
+      return new SoloPurchaseOutcome(
+          new FeatureService.Result(false, "UNAVAILABLE", "此商品不适用于当前角色或活动。", cash), 0L, 0L);
     }
     int price = offer.effectivePrice();
     int boundCost = offer.allowBound() ? Math.min(Math.max(0, buyer.bound()), price) : 0;
     int cashCost = price - boundCost;
     if (price < 1 || cash < cashCost) {
-      return new FeatureService.Result(false, "NO_CASH", "点券不足或商品配置无效。", cash);
+      return new SoloPurchaseOutcome(
+          new FeatureService.Result(false, "NO_CASH", "点券不足或商品配置无效。", cash), 0L, 0L);
     }
     if (storageFull(connection, character, buyer.level())
         || !CashShopCatalogPolicy.withinPurchaseLimits(
             connection, account, character, id, offer.purchaseLimit(), offer.accountMaxQuantity())
         || !CashShopCatalogPolicy.reserveGlobalStock(connection, id)) {
-      return new FeatureService.Result(false, "LIMIT", "保存箱已满或超出购买限额。", cash);
+      return new SoloPurchaseOutcome(
+          new FeatureService.Result(false, "LIMIT", "保存箱已满或超出购买限额。", cash), 0L, 0L);
     }
     int cashAfter = cash - cashCost;
     int boundAfter = buyer.bound() - boundCost;
-    deliverAndDebit(
-        connection, account, character, id, offer, price, cashCost, boundCost, cashAfter, boundAfter);
-    return new FeatureService.Result(true, "OK", "购买成功", cashAfter);
+    long purchaseLogId =
+        deliverAndDebit(
+            connection,
+            account,
+            character,
+            id,
+            offer,
+            price,
+            cashCost,
+            boundCost,
+            cashAfter,
+            boundAfter);
+    return new SoloPurchaseOutcome(
+        new FeatureService.Result(true, "OK", "购买成功", cashAfter), cashCost, purchaseLogId);
   }
 
   static FeatureService.Result soloPurchase(
@@ -274,13 +301,41 @@ final class CashShopStore {
       throw new IllegalStateException("Solo purchase requires the solo profile");
     }
     P12EntitlementTransactions.ensurePointLedgerSchema(owner.db);
+    SoloPurchaseOutcome outcome;
     try (var connection = owner.db.open()) {
-      return SqliteTx.withTransaction(
-          connection,
-          c -> performSoloPurchase(owner, c, account, character, id),
-          FeatureService.Result::ok);
+      outcome =
+          SqliteTx.withTransaction(
+              connection,
+              c -> performSoloPurchaseDetailed(owner, c, account, character, id),
+              o -> o.result().ok());
     } catch (Exception failure) {
       throw new IllegalStateException("Local-currency checkout failed", failure);
+    }
+    if (outcome.result().ok() && outcome.cashCost() > 0L) {
+      recordVipCashUsagePostCommit(
+          owner.db, (int) character, outcome.cashCost(), "cashshop:solo:" + outcome.purchaseLogId());
+    }
+    return outcome.result();
+  }
+
+  static void recordVipCashUsagePostCommit(
+      org.jfzr.data.Database db, int characterId, long cashSpent, String txKey) {
+    if (!Boolean.parseBoolean(System.getProperty("jfzr.ranking.vipCashWrite", "true"))
+        || db == null
+        || characterId <= 0
+        || cashSpent <= 0L) {
+      return;
+    }
+    try {
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      RankingPersistenceService.recordVipCashUsage(dao, characterId, "", cashSpent, txKey);
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[vip-rank] post-commit cash usage record failed char={} amount={} tx={}: {}",
+          characterId,
+          cashSpent,
+          txKey,
+          failure.getMessage());
     }
   }
 
