@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.Packet;
@@ -39,8 +40,9 @@ final class WorldBossRankRoutes {
   private static final Logger log = LoggerFactory.getLogger(WorldBossRankRoutes.class);
   private static final long PAGE_SIZE = 10L;
   private static final Object CATALOG_LOCK = new Object();
-  private static volatile Path cachedCatalogRoot;
-  private static volatile Optional<WorldBossCatalog> cachedCatalog = Optional.empty();
+  private static volatile CatalogSnapshot cachedCatalog;
+
+  private record CatalogSnapshot(Path root, Optional<WorldBossCatalog> catalog) {}
 
   private record GuildRankSummary(int rank, long totalGuilds, long contribution) {}
 
@@ -155,6 +157,10 @@ final class WorldBossRankRoutes {
     overrides.put("Hp", clampedHp);
     try {
       WorldBossCatalog catalog = loadConfiguredCatalog().orElse(null);
+      if (catalog == null || !catalog.enabled()) {
+        overrides.put("Result", WorldBossQueries.ERR_CATALOG_UNAVAILABLE);
+        return;
+      }
       WorldBossService.RewardClaimResult res =
           WorldBossService.claimReward(db, inst.instanceId(), characterId, catalog, now);
       overrides.put("Result", mapClaimResultCode(res));
@@ -179,6 +185,9 @@ final class WorldBossRankRoutes {
     }
     if ("inventory_full".equals(res.reason())) {
       return 5;
+    }
+    if ("catalog_unavailable".equals(res.reason())) {
+      return WorldBossQueries.ERR_CATALOG_UNAVAILABLE;
     }
     return 1;
   }
@@ -320,18 +329,20 @@ final class WorldBossRankRoutes {
     }
   }
 
-  private static Optional<WorldBossCatalog> loadConfiguredCatalog() {
-    String rootProp = System.getProperty("jfzr.resourceRoot");
-    if (rootProp == null || rootProp.isBlank()) {
+  static Optional<WorldBossCatalog> loadConfiguredCatalog() {
+    Optional<Path> rootOpt = resolveResourceRoot();
+    if (rootOpt.isEmpty()) {
       return Optional.empty();
     }
-    Path normalized = Path.of(rootProp).toAbsolutePath().normalize();
-    if (normalized.equals(cachedCatalogRoot)) {
-      return cachedCatalog;
+    Path normalized = rootOpt.get();
+    CatalogSnapshot snapshot = cachedCatalog;
+    if (snapshot != null && normalized.equals(snapshot.root())) {
+      return snapshot.catalog();
     }
     synchronized (CATALOG_LOCK) {
-      if (normalized.equals(cachedCatalogRoot)) {
-        return cachedCatalog;
+      snapshot = cachedCatalog;
+      if (snapshot != null && normalized.equals(snapshot.root())) {
+        return snapshot.catalog();
       }
       Optional<WorldBossCatalog> loaded;
       try {
@@ -340,9 +351,32 @@ final class WorldBossRankRoutes {
         log.warn("WorldBoss catalog unavailable at {}: {}", normalized, invalid.getMessage());
         loaded = Optional.empty();
       }
-      cachedCatalogRoot = normalized;
-      cachedCatalog = loaded;
+      cachedCatalog = new CatalogSnapshot(normalized, loaded);
       return loaded;
+    }
+  }
+
+  private static Optional<Path> resolveResourceRoot() {
+    String rootProp = System.getProperty("jfzr.resourceRoot");
+    if (rootProp == null || rootProp.isBlank()) {
+      rootProp = System.getProperty("jfzr.resource.root");
+    }
+    if (rootProp == null || rootProp.isBlank()) {
+      try {
+        rootProp = ServerConfig.load().effectiveResourceRoot();
+      } catch (RuntimeException failure) {
+        log.warn("WorldBoss catalog resource root fallback failed: {}", failure.getMessage());
+        return Optional.empty();
+      }
+    }
+    if (rootProp == null || rootProp.isBlank()) {
+      return Optional.empty();
+    }
+    try {
+      return Optional.of(Path.of(rootProp.trim()).toAbsolutePath().normalize());
+    } catch (IllegalArgumentException invalid) {
+      log.warn("WorldBoss catalog resource root invalid '{}': {}", rootProp, invalid.getMessage());
+      return Optional.empty();
     }
   }
 
