@@ -71,7 +71,7 @@ public final class BattlePassRoyalAndReturnRegression {
       st.execute(
           "INSERT OR IGNORE INTO ItemInfo VALUES("
               + "1,'Event_Bind_EnhanceStone','MATERIAL_TAB',999,999,'NORMAL',0,'','1','','','')");
-      for (int id = 101; id <= 125; id++) {
+      for (int id = 101; id <= 128; id++) {
         st.execute(
             "INSERT INTO account(id,login,cash_point) VALUES(" + id + ",'bp_user_" + id + "',2000)");
         st.execute(
@@ -129,6 +129,7 @@ public final class BattlePassRoyalAndReturnRegression {
     testRoyalActivationBindsActiveSeasonAndRejectsNoActiveSeason();
     testCrossSeasonEntitlementIsolationRepurchaseAndInactiveSeasonPurchaseReject();
     testCrossSeasonEntitlementAndDailyPointsIsolation();
+    testOnlineBattlePassPurchaseEmitsSyncPushAndOfflineSingleFrame();
   }
 
   private void testUnpaidRoyalRejected() throws Exception {
@@ -716,7 +717,8 @@ public final class BattlePassRoyalAndReturnRegression {
 
   private void testRoyalSelectSyncsDailyPointsAndPush() throws Exception {
     ensureDailyMissionTable();
-    insertDailyMission(116L, "daily_r1", "2026-12-29", 1_700_000_000L, 1_700_000_300L, 520);
+    long nowSec = System.currentTimeMillis() / 1000L;
+    insertDailyMission(116L, "daily_r1", "2026-12-29", nowSec, nowSec + 10L, 520);
     dao.grantEntitlement(116, "battle_pass:S1:4001", 1, System.currentTimeMillis() + 3_600_000L);
     Session royalUser = offlineSession(116, 1016);
 
@@ -930,7 +932,8 @@ public final class BattlePassRoyalAndReturnRegression {
   private void testOnlineChannelEmitsSyncPushAndDowngradesOnExpiry() throws Exception {
     ensureDailyMissionTable();
     long now = System.currentTimeMillis();
-    insertDailyMission(124L, "daily_online_1", "2026-12-29", 1_700_000_000L, 1_700_000_500L, 520);
+    long nowSec = now / 1000L;
+    insertDailyMission(124L, "daily_online_1", "2026-12-29", nowSec, nowSec + 10L, 520);
     dao.grantEntitlement(124, "battle_pass:6001", 1, now + 3_600_000L);
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
@@ -1164,10 +1167,10 @@ public final class BattlePassRoyalAndReturnRegression {
             + " WHERE season_id='S1'",
         nowSec - 7_200L);
 
-    Session veteran = offlineSession(124, 1024);
-    dao.grantEntitlement(124, "battle_pass:S1:8001", 1, nowMillis + 86_400_000L);
-    dao.grantEntitlement(124, "battle_pass:8002", 1, 0L);
-    insertDailyMission(124L, "s1_daily_hist", "2026-12-28", nowSec - 3_700L, nowSec - 3_600L, 5000);
+    Session veteran = offlineSession(128, 1028);
+    dao.grantEntitlement(128, "battle_pass:S1:8001", 1, nowMillis + 86_400_000L);
+    dao.grantEntitlement(128, "battle_pass:8002", 1, 0L);
+    insertDailyMission(128L, "s1_daily_hist", "2026-12-28", nowSec - 3_700L, nowSec - 3_600L, 5000);
 
     BattlePassRewardService.configureSeason(dao, "S1", false, 50, 2);
     BattlePassRewardService.configureSeason(dao, "S2", true, 50, 2);
@@ -1176,11 +1179,11 @@ public final class BattlePassRoyalAndReturnRegression {
             + " WHERE season_id='S2'",
         nowSec - 60L);
 
-    long goldBefore = queryGold(124);
+    long goldBefore = queryGold(128);
     long stonesBefore =
         countRows(
             "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
-                + "WHERE character_id=124 AND item_id='Event_Bind_EnhanceStone'");
+                + "WHERE character_id=128 AND item_id='Event_Bind_EnhanceStone'");
 
     Map<String, Object> crossRoyal = decodeSingleReply(veteran, OP_ROYAL, EMPTY);
     check(intVal(crossRoyal, "Result") == 1, "S1/unscoped entitlement must not unlock S2 0xF250");
@@ -1188,19 +1191,19 @@ public final class BattlePassRoyalAndReturnRegression {
     check(
         countRows(
                 "SELECT count(*) FROM battle_pass_progress "
-                    + "WHERE character_id=124 AND season_id='S2' AND royal_unlocked=1")
+                    + "WHERE character_id=128 AND season_id='S2' AND royal_unlocked=1")
             == 0,
         "cross-season 0xF250 must not unlock S2 paid grade");
 
     byte[] paidStep50 = new PacketWriter().u32(2).u32(50).toByteArray();
-    Map<String, Object> crossPaid = invokeDirect(veteran, 124, OP_REWARD, paidStep50);
+    Map<String, Object> crossPaid = invokeDirect(veteran, 128, OP_REWARD, paidStep50);
     check(
         intVal(crossPaid, "Result") == BattlePassRewardService.RESULT_GRADE_LOCKED
             && Boolean.FALSE.equals(crossPaid.get("RewardGranted")),
         "S1 entitlement must return RESULT_GRADE_LOCKED on S2 grade=2 step=50");
 
     byte[] freeStep1 = new PacketWriter().u32(1).u32(1).toByteArray();
-    Map<String, Object> crossFree = invokeDirect(veteran, 124, OP_REWARD, freeStep1);
+    Map<String, Object> crossFree = invokeDirect(veteran, 128, OP_REWARD, freeStep1);
     check(
         intVal(crossFree, "Result") == BattlePassRewardService.RESULT_STEP_LOCKED
             && Boolean.FALSE.equals(crossFree.get("RewardGranted")),
@@ -1208,14 +1211,14 @@ public final class BattlePassRoyalAndReturnRegression {
     check(
         countRows(
                 "SELECT COALESCE(MAX(unlocked_step),0) FROM battle_pass_progress "
-                    + "WHERE character_id=124 AND season_id='S2'")
+                    + "WHERE character_id=128 AND season_id='S2'")
             == 0,
         "S2 unlocked_step must remain 0 after cross-season sync");
-    check(queryGold(124) == goldBefore, "cross-season rejections leave gold unchanged");
+    check(queryGold(128) == goldBefore, "cross-season rejections leave gold unchanged");
     check(
         countRows(
                 "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
-                    + "WHERE character_id=124 AND item_id='Event_Bind_EnhanceStone'")
+                    + "WHERE character_id=128 AND item_id='Event_Bind_EnhanceStone'")
             == stonesBefore,
         "cross-season rejections leave enhance stones unchanged");
 
@@ -1223,7 +1226,7 @@ public final class BattlePassRoyalAndReturnRegression {
     Map<String, Object> buyOut = new LinkedHashMap<>();
     P12EconomyService.handleWave2(
         dao,
-        124,
+        128,
         veteran,
         "CashShopSystem",
         new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, buyBody),
@@ -1232,12 +1235,12 @@ public final class BattlePassRoyalAndReturnRegression {
     check(
         countRows(
                 "SELECT count(*) FROM p12_cashshop_entitlement "
-                    + "WHERE character_id=124 AND product_key='battle_pass:S2:9099' "
+                    + "WHERE character_id=128 AND product_key='battle_pass:S2:9099' "
                     + "AND expires_at > " + nowMillis)
             == 1,
         "S2 0xE58D writes battle_pass:S2:9099 with future expires_at");
 
-    insertDailyMission(124L, "s2_daily_new", "2026-12-30", nowSec, nowSec + 10L, 100);
+    insertDailyMission(128L, "s2_daily_new", "2026-12-30", nowSec, nowSec + 10L, 200);
     BattlePassRewardService.configureSeason(dao, "S2", true, 50, 2);
     check(
         countRows("SELECT started_at FROM battle_pass_season WHERE season_id='S2'")
@@ -1246,13 +1249,20 @@ public final class BattlePassRoyalAndReturnRegression {
 
     Map<String, Object> s2Royal = decodeSingleReply(veteran, OP_ROYAL, EMPTY);
     check(intVal(s2Royal, "Result") == 0, "0xF250 succeeds after S2 purchase");
+    byte[] freeStep2 = new PacketWriter().u32(1).u32(2).toByteArray();
+    Map<String, Object> s2Free = invokeDirect(veteran, 128, OP_REWARD, freeStep2);
+    check(
+        intVal(s2Free, "Result") == BattlePassRewardService.RESULT_OK
+            && Boolean.TRUE.equals(s2Free.get("RewardGranted"))
+            && intVal(s2Free, BattlePassRewardService.OVERRIDE_SYNC_BP_POINTS) == 200,
+        "0x9ECF(grade=1, step=2) succeeds with bp=200 after S2 daily mission");
     byte[] paidStep1 = new PacketWriter().u32(2).u32(1).toByteArray();
-    Map<String, Object> s2Paid = invokeDirect(veteran, 124, OP_REWARD, paidStep1);
+    Map<String, Object> s2Paid = invokeDirect(veteran, 128, OP_REWARD, paidStep1);
     check(
         intVal(s2Paid, "Result") == BattlePassRewardService.RESULT_OK
             && Boolean.TRUE.equals(s2Paid.get("RewardGranted")),
         "0x9ECF(grade=2, step=1) succeeds after S2 purchase and S2 daily mission");
-    check(queryGold(124) > goldBefore, "S2 legitimate paid claim credits gold");
+    check(queryGold(128) > goldBefore, "S2 legitimate paid claim credits gold");
 
     BattlePassRewardService.configureSeason(dao, "S2", false, 50, 2);
     Session noSeasonBuyer = offlineSession(125, 1025);
@@ -1271,6 +1281,66 @@ public final class BattlePassRoyalAndReturnRegression {
     check(
         countRows("SELECT cash_point FROM account WHERE id=125") == cashBefore,
         "inactive season 0xE58D does not deduct cash_point");
+  }
+
+  private void testOnlineBattlePassPurchaseEmitsSyncPushAndOfflineSingleFrame() throws Exception {
+    ensureDailyMissionTable();
+    long nowSec = System.currentTimeMillis() / 1000L;
+    long s3Start = nowSec - 120L;
+    BattlePassRewardService.configureSeason(dao, "S1", false, 50, 2);
+    BattlePassRewardService.configureSeason(dao, "S2", false, 50, 2);
+    BattlePassRewardService.configureSeason(dao, "S3", true, 50, 2, s3Start);
+
+    // Pre-season daily points must be excluded; in-season points (250) must be included.
+    insertDailyMission(126L, "s3_old_daily", "2026-12-28", s3Start - 400L, s3Start - 300L, 400);
+    insertDailyMission(126L, "s3_new_daily", "2026-12-30", s3Start + 10L, s3Start + 30L, 250);
+
+    byte[] buyBody = new PacketWriter().u32(9099).toByteArray();
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session onlineBuyer = onlineSession(126, 1026, channel);
+      onlineBuyer.villageEntry(true);
+      List<Packet> buyFrames =
+          dispatch(onlineBuyer, P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, buyBody);
+      check(buyFrames.size() == 2, "online 0xE58D emits 2 frames [mainReply, 0xF95E]");
+      P12BinaryWireCodec.RouteSchema buyRoute =
+          P12BinaryWireCodec.route(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS);
+      check(
+          buyFrames.get(0).opcode() == buyRoute.s2cOpcode(),
+          "online 0xE58D frame[0] matches main S2C opcode");
+      Map<String, Object> buyReply =
+          P12BinaryWireCodec.decodeReply(buyRoute, buyFrames.get(0).body());
+      check(intVal(buyReply, "OidProduct") == 9099, "online 0xE58D reply OidProduct=9099");
+      check(buyFrames.get(1).opcode() == 0xF95E, "online 0xE58D frame[1] is 0xF95E");
+      verifySyncBattlePassWire(buyFrames.get(1).body(), 250L, 2L, Map.of(), 126L);
+      check(
+          countRows(
+                  "SELECT unlocked_step FROM battle_pass_progress "
+                      + "WHERE character_id=126 AND season_id='S3'")
+              == 2,
+          "online 0xE58D syncs S3 unlocked_step=2 from in-window daily points only");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+
+    // Mid-season config update preserves S3 started_at and daily points.
+    BattlePassRewardService.configureSeason(dao, "S3", true, 50, 2);
+    check(
+        queryLong("SELECT started_at FROM battle_pass_season WHERE season_id='S3'") == s3Start,
+        "mid-season configureSeason preserves S3 started_at");
+    BattlePassRewardService.DailySyncResult afterConfig =
+        BattlePassRewardService.syncProgressFromDailyTodo(dao, 126L, null);
+    check(
+        afterConfig.bpPoints() == 250 && afterConfig.unlockedStep() == 2,
+        "mid-season configureSeason keeps S3 bp=250 and unlocked_step=2");
+
+    // Offline 0xE58D must emit only the single main reply frame.
+    Session offlineBuyer = offlineSession(127, 1027);
+    Map<String, Object> offlineBuyReply =
+        decodeSingleReply(offlineBuyer, P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, buyBody);
+    check(
+        intVal(offlineBuyReply, "OidProduct") == 9099,
+        "offline 0xE58D emits single reply frame with OidProduct=9099");
   }
 
   private void execUpdate(String sql, Long longParam) throws Exception {

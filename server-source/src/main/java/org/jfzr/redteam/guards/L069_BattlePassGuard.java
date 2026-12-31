@@ -242,16 +242,25 @@ public final class L069_BattlePassGuard {
     if (!TradeModels.tableExists(conn, "battle_pass_season") || isSeasonTableEmpty(conn)) {
       return defaultSeason();
     }
+    boolean hasWindowCols =
+        TradeModels.columnExists(conn, "battle_pass_season", "started_at")
+            && TradeModels.columnExists(conn, "battle_pass_season", "ends_at");
     String sql =
-        "SELECT season_id, max_step, max_grade, updated_at FROM battle_pass_season "
-            + "WHERE active = 1 ORDER BY updated_at DESC, season_id DESC LIMIT 1";
+        hasWindowCols
+            ? "SELECT season_id, max_step, max_grade, started_at, ends_at, updated_at "
+                + "FROM battle_pass_season WHERE active = 1 ORDER BY updated_at DESC, season_id DESC LIMIT 1"
+            : "SELECT season_id, max_step, max_grade, updated_at "
+                + "FROM battle_pass_season WHERE active = 1 ORDER BY updated_at DESC, season_id DESC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql);
         ResultSet rs = ps.executeQuery()) {
       if (!rs.next()) {
         return null;
       }
+      long startedAt = hasWindowCols ? rs.getLong(4) : 0L;
+      long endsAt = hasWindowCols ? rs.getLong(5) : 0L;
+      long updatedAt = hasWindowCols ? rs.getLong(6) : rs.getLong(4);
       return toUnexpiredSeason(
-          rs.getString(1), rs.getInt(2), rs.getInt(3), rs.getLong(4), nowEpochSeconds);
+          rs.getString(1), rs.getInt(2), rs.getInt(3), startedAt, endsAt, updatedAt, nowEpochSeconds);
     }
   }
 
@@ -263,11 +272,24 @@ public final class L069_BattlePassGuard {
   }
 
   private static SeasonConfig toUnexpiredSeason(
-      String seasonId, int rawMaxStep, int rawMaxGrade, long updatedAt, long nowEpochSeconds) {
+      String seasonId,
+      int rawMaxStep,
+      int rawMaxGrade,
+      long startedAt,
+      long endsAt,
+      long updatedAt,
+      long nowEpochSeconds) {
     if (seasonId == null || seasonId.isBlank() || updatedAt <= 0L) {
       return null;
     }
-    if (isExpired(updatedAt, nowEpochSeconds)) {
+    long expiryBase = startedAt > 0L ? startedAt : updatedAt;
+    long endEpoch =
+        endsAt > 0L
+            ? endsAt
+            : (expiryBase > Long.MAX_VALUE - SEASON_DURATION_SECONDS
+                ? Long.MAX_VALUE
+                : expiryBase + SEASON_DURATION_SECONDS);
+    if (endEpoch <= nowEpochSeconds) {
       return null;
     }
     int maxStep = Math.max(1, Math.min(rawMaxStep, BattlePassRewardService.MAX_STEP));
@@ -275,14 +297,8 @@ public final class L069_BattlePassGuard {
         Math.max(
             BattlePassRewardService.FREE_GRADE,
             Math.min(rawMaxGrade, BattlePassRewardService.MAX_GRADE));
-    return new SeasonConfig(seasonId.trim(), maxStep, maxGrade);
-  }
-
-  private static boolean isExpired(long updatedAt, long nowEpochSeconds) {
-    if (updatedAt > Long.MAX_VALUE - SEASON_DURATION_SECONDS) {
-      return false;
-    }
-    return updatedAt + SEASON_DURATION_SECONDS <= nowEpochSeconds;
+    long windowStart = startedAt > 0L ? startedAt : 0L;
+    return new SeasonConfig(seasonId.trim(), maxStep, maxGrade, windowStart, endEpoch);
   }
 
   private static SeasonConfig defaultSeason() {
