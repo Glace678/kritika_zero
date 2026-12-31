@@ -21,8 +21,12 @@ import java.util.Random;
 import java.util.Set;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.data.LoginProtocolMigration;
+import org.jfzr.expansion.l012.L012AccountPointLedger;
+import org.jfzr.expansion.l012.L012AccountPointLedger.PointTrack;
 import org.jfzr.expansion.l012.L012CardDrawStateMachine;
 import org.jfzr.expansion.l012.L012CardExpirationCodec;
+import org.jfzr.expansion.l012.L012CardProtocolRouter;
 import org.jfzr.expansion.l012.L012CardProtocolRouter_PR994;
 import org.jfzr.feature.Phase9Endgame;
 import org.jfzr.protocol.FrameCodec;
@@ -77,8 +81,9 @@ public final class L012PendingDrawClosureTest {
         scalar(db, "SELECT count(*) FROM account_login_card WHERE account_id=1") == 0,
         "account_login_card remains empty before decision");
     check(
-        scalar(db, "SELECT v FROM p9_traits WHERE owner=101 AND k='points'") == 85,
-        "5-pull deducted 15 points (100 -> 85)");
+        scalar(db, "SELECT card_collection_gold_point FROM account_login_profile WHERE account_id=1")
+            == 85,
+        "5-pull RARE deducted 15 gold points (100 -> 85)");
 
     Set<Integer> distinctHashes = new HashSet<>();
     List<L012CardDrawStateMachine.PendingCard> snapshotBeforeReconnect =
@@ -114,19 +119,22 @@ public final class L012PendingDrawClosureTest {
             == 1,
         "redraw_count incremented to 1");
     check(
-        scalar(db, "SELECT v FROM p9_traits WHERE owner=101 AND k='points'") == 84,
-        "redraw deducted 1 point (85 -> 84)");
+        scalar(db, "SELECT card_collection_gold_point FROM account_login_profile WHERE account_id=1")
+            == 84,
+        "RARE redraw deducted 1 gold point (85 -> 84)");
 
-    // Confirm all remaining RARE cards via 0x1CDC (grade index 3 = RARE)
+    // Confirm all 5 RARE cards via 0x1CDC (grade index 3 = RARE) - strict same-grade keeps all 5 RARE
     Packet confirmAllReply =
-        L012CardProtocolRouter_PR994.dispatch(db, 101L, wirePacket(0x1CDC, 3), FIXED_CLOCK);
+        L012CardProtocolRouter.dispatchPacket(db, 101L, wirePacket(0x1CDC, 3), FIXED_CLOCK);
     check(confirmAllReply.opcode() == 0xEBB3, "0x1CDC reply opcode is 0xEBB3");
-    check(readStatus(confirmAllReply) == 0, "0x1CDC confirms active RARE pending cards");
+    check(readStatus(confirmAllReply) == 0, "0x1CDC confirms all 5 active RARE pending cards");
     check(
-        scalar(db, "SELECT coalesce(sum(count),0) FROM account_login_card WHERE account_id=1") >= 4,
-        "confirmed cards minted into account_login_card");
+        scalar(db, "SELECT coalesce(sum(count),0) FROM account_login_card WHERE account_id=1") == 5,
+        "all 5 confirmed RARE cards minted into account_login_card with zero cross-grade drift");
+    check(
+        scalar(db, "SELECT count(*) FROM account_login_redraw_card WHERE account_id=1") == 0,
+        "all 5 RARE pending rows cleared after 0x1CDC");
 
-    // Clean up any remaining pending row (if redraw rolled a non-RARE card) and reset account 1
     execSql(db, "DELETE FROM account_login_redraw_card WHERE account_id=1");
     execSql(db, "DELETE FROM account_login_card WHERE account_id=1");
   }
@@ -160,11 +168,12 @@ public final class L012PendingDrawClosureTest {
 
     // 3) Expired ISO expiration -> 0x9077, 0x1CDC, 0xB5E2 all reject with status=1 and zero mint
     insertPending(db, 1L, 5003L, hashMyth, "2026-12-29T07:00:00", 0);
-    long pointsBefore = scalar(db, "SELECT v FROM p9_traits WHERE owner=101 AND k='points'");
-    Packet expiredDec = L012CardProtocolRouter_PR994.dispatch(db, 101L, wirePacket(0x9077, 5003L), FIXED_CLOCK);
-    Packet expiredAll = L012CardProtocolRouter_PR994.dispatch(db, 101L, wirePacket(0x1CDC, 5), FIXED_CLOCK);
+    long mythPointsBefore =
+        scalar(db, "SELECT card_collection_myth_point FROM account_login_profile WHERE account_id=1");
+    Packet expiredDec = L012CardProtocolRouter.dispatchPacket(db, 101L, wirePacket(0x9077, 5003L), FIXED_CLOCK);
+    Packet expiredAll = L012CardProtocolRouter.dispatchPacket(db, 101L, wirePacket(0x1CDC, 5), FIXED_CLOCK);
     Packet expiredRedraw =
-        L012CardProtocolRouter_PR994.dispatch(db, 101L, wirePacket(0xB5E2, 5003L), FIXED_CLOCK);
+        L012CardProtocolRouter.dispatchPacket(db, 101L, wirePacket(0xB5E2, 5003L), FIXED_CLOCK);
     check(readStatus(expiredDec) == 1, "0x9077 rejects expired ISO timestamp");
     check(readStatus(expiredAll) == 1, "0x1CDC rejects expired ISO timestamp");
     check(readStatus(expiredRedraw) == 1, "0xB5E2 rejects expired ISO timestamp");
@@ -173,7 +182,8 @@ public final class L012PendingDrawClosureTest {
             == 0,
         "expired pending row never mints into account_login_card");
     check(
-        scalar(db, "SELECT v FROM p9_traits WHERE owner=101 AND k='points'") == pointsBefore,
+        scalar(db, "SELECT card_collection_myth_point FROM account_login_profile WHERE account_id=1")
+            == mythPointsBefore,
         "rejected expired redraw deducts zero points");
 
     // 4) Legacy NULL expiration_time remains consumable
@@ -315,10 +325,14 @@ public final class L012PendingDrawClosureTest {
             + " oid_card INTEGER NOT NULL, card_hash INTEGER NOT NULL, expiration_time TEXT,"
             + " redraw_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,oid_card))");
     execSql(db, "CREATE TABLE RandomCardInfo (Id TEXT, Grade TEXT)");
+    LoginProtocolMigration.apply(db, "local-world");
     Phase9Endgame.install(db);
     execSql(db, "INSERT INTO account VALUES (1,'alice'),(2,'bob')");
     execSql(db, "INSERT INTO game_character VALUES (101,1,'HeroA',60,50000),(102,2,'HeroB',60,50000)");
-    execSql(db, "INSERT INTO p9_traits(owner,k,v) VALUES (101,'points',100),(102,'points',2)");
+    L012AccountPointLedger.adjust(db, 1L, PointTrack.NORMAL, 100);
+    L012AccountPointLedger.adjust(db, 1L, PointTrack.GOLD, 100);
+    L012AccountPointLedger.adjust(db, 1L, PointTrack.MYTH, 20);
+    L012AccountPointLedger.adjust(db, 2L, PointTrack.GOLD, 2);
     execSql(
         db,
         "INSERT INTO RandomCardInfo(Id,Grade) VALUES"
