@@ -142,40 +142,77 @@ LC_ALL=C.UTF-8 java -Xmx512m \
 
 # L020 日常待办与战令实时推帧挂钩清单
 
-本清单登记 `org.jfzr.expansion.l020.L020DailyBattlePassPushModule` 在共享链路中的 2 处只读挂钩点。按照 200 路并发零冲突写锁约束，本批次不修改存量共享 `.java` 文件及任何 Astra 禁区文件（如 `DailyTimer.java`），集成阶段仅需在以下 2 个位置接入 1 行只读调用。
+本清单登记 `org.jfzr.expansion.l020.L020DailyBattlePassPushModule` 在共享链路中的只读挂钩点与会话生命周期接线。按照 200 路并发零冲突写锁约束，本批次不修改存量共享 `.java` 文件及任何 Astra 禁区文件（如 `DailyTimer.java`），集成阶段仅需按以下真实符号接入只读调用。
 
-## 挂钩点 1：副本通关结算后实时推送（`0x0E58` / `0x5584` / `0xF95E`）
-
-- **目标文件**：`server-source/src/main/java/org/jfzr/feature/DailyMissionSync.java`
-- **位置**：`stageCleared(GameContext, Session, String, String)` 第 271 行 `service(gameContext).record(...)` 落库成功之后（同时覆盖 `StageSettlementSync.java:79` 与 `StageClearRewards.java:140` 结算完成回调）。
-- **只读挂钩代码（1 行）**：
+## 启动期装配与统一调度（禁止在定时器线程同步读 SQLite）
 
 ```java
-l020Push.onStageCleared(gameContext, clientSession, playerId, changedStates, newlyCompletedIds, pointsChanged);
+// 默认 autoSchedule = false，不自建隐藏守护线程；由外部统一调度器周期调用 flushDue()
+// 可选注入独立只读 Executor（例如 battlePassReadExecutor），将 0xF95E 的 SQLite 只读查询与定时器刷出彻底解耦
+org.jfzr.expansion.l020.L020DailyBattlePassPushModule l020Push =
+    new org.jfzr.expansion.l020.L020DailyBattlePassPushModule(
+        org.jfzr.expansion.l020.L020DailyBattlePassCoalescer.DEFAULT_WINDOW_MILLIS,
+        java.time.Clock.systemUTC(),
+        gameContext::sendPacket,
+        new org.jfzr.expansion.l020.L020FramePrivacyGuard(),
+        false,
+        battlePassReadExecutor,
+        org.jfzr.expansion.l020.L020DailyBattlePassPushModule::buildBattlePassSyncPacket);
+scheduler.scheduleAtFixedRate(l020Push::flushDue, 50L, 50L, java.util.concurrent.TimeUnit.MILLISECONDS);
+```
+
+## 挂钩点 1：副本结算提交后实时推送（上游真实调用 `DailyMissionSync.forStageSettlement`）
+
+生产链路不调用 `DailyMissionSync.stageCleared`（零调用死入口），实际副本结算通过 `DailyMissionSync.forStageSettlement` 在事务内写入日常进度，存在两处真实上游入口：
+
+1. **`server-source/src/main/java/org/jfzr/game/StageSettlementSync.java`**
+   - **上游调用链**：`prepareAtomicOpen(...)` 第 79 行调用 `DailyMissionSync.forStageSettlement(context)` 并在 `rewards.prepareOpen(...)` 事务中提交日常进度。
+   - **挂钩位置**：`open(Session session)` 第 66 行 `var character = context.characters().findById(role);` 之后（事务已提交）。
+   - **可编译只读挂钩代码（仅引用真实在域变量 `context`、`session`、`character`）**：
+
+```java
+l020Push.onStageSettlementCommitted(context, session, character != null ? character.name() : "", true);
+```
+
+2. **`server-source/src/main/java/org/jfzr/handler/StageClearRewards.java`**
+   - **上游调用链**：`commitStageClear(...)` 第 148 行调用 `var daily = DailyMissionSync.forStageSettlement(game.ctx);` 并在 `commit(...)` 事务中记录 `STAGE_CLEAR` 日常进度。
+   - **挂钩位置**：`publishClearUpdates(GameHandler game, Session session, CharacterDao.Character character, String stageId, String runId, ClearCommitResult result)` 第 426 行 `dispatchPostClearRankingAndMentorHooks(...)` 之后（仅在 `result.committed()` 为 `true` 时触发）。
+   - **可编译只读挂钩代码（仅引用真实在域变量 `game`、`session`、`character`）**：
+
+```java
+l020Push.onStageSettlementCommitted(game.ctx, session, character.name(), true);
 ```
 
 - **契约与不变量**：
-  - 仅在副本进度事务已提交后调用，对 SQLite 保持 100% 只读（复用 `BattlePassRewardService.buildSyncBattlePassPush` 构造 `0xF95E`）。
-  - 内部经 `SocialBadgePushDispatcher` 按会话短窗口合帧，同一会话保证 `0x0E58` / `0x5584` 严格先于合并后的 `0xF95E` 送达。
+  - 仅在副本进度事务已提交后调用，对 SQLite 保持 100% 只读（`BattlePassRewardService.buildSyncBattlePassPush` 在业务工作线程或独立只读 `Executor` 执行，绝不在 `flushDue()` 定时线程同步读库）。
+  - 内部经无竞态 `L020DailyBattlePassCoalescer`（`batches.compute` 同桶原子临界区）按会话 50ms 短窗口合帧，并经 `L020FramePrivacyGuard` 校验 `(sessionId, accountId, characterId, bindingEpoch)` 与 `!session.isRevoked()`，单会话严格保序 `0x8F32 -> 0x0E58 -> 0x5584 -> 0xF95E`。
 
-## 挂钩点 2：日常待办领奖/点数变动后实时刷新战令（`0x0E58` / `0x5584` / `0xF95E`）
+## 挂钩点 2：日常待办领奖后仅刷新战令（严禁重复下发 `0x5584`）
 
 - **目标文件**：`server-source/src/main/java/org/jfzr/feature/DailyMissionSync.java`
-- **位置**：`claimDailyMissions(GameContext, Session, DailyMissionService, long, int, List<String>)` 第 114 行发送 `achievementPacket` 之后（若发生点数变动或待办完成）。
-- **只读挂钩代码（1 行）**：
+- **位置**：`claimDailyMissions(GameContext gameContext, Session clientSession, DailyMissionService missions, long owner, int missionType, java.util.List<String> ids)`（第 84-115 行），第 114 行 `gameContext.sendPacket(clientSession, achievementPacket(missions.achievement(owner)));` 之后。
+- **可编译只读挂钩代码（仅引用真实在域变量 `complete`、`gameContext`、`clientSession`）**：
 
 ```java
-l020Push.onDailyTodoClaimed(gameContext, clientSession, playerId, changedStates, complete, missions.now());
+if (!complete.isEmpty()) {
+  l020Push.onDailyTodoClaimed(gameContext, clientSession);
+}
 ```
 
 - **契约与不变量**：
-  - 仅在领奖落库成功且 `complete` 非空时入队，不改写既有 `0x5584` / `0x0069` 协议逻辑。
-  - 短窗口内一键连续完成多条待办时，多次 `0x0E58` 与 `0xF95E` 自动合并为最新单帧，同时完整保留全部 `0x5584` 完成列表及顺序。
+  - `claimDailyMissions` 第 113 行已直发 `DailyMissionWire.complete(complete, missions.now())`（`0x5584`），因此 `l020Push.onDailyTodoClaimed(...)` 内部强制传入 `completedIds = List.of()`，**仅入队 `0xF95E` 战令刷新**（必要时附带变更后的 `0x0E58`），彻底消除重复 `0x5584`。
+  - 短窗口内连续领取多条待办时，多次 `0xF95E` 自动合并为最新单帧，不阻塞定时刷出线程。
 
-## 会话生命周期与回滚
+## 职责边界：`onDailyAccepted`（`0x8F32`）与 `DailyMissionSync.tryHandle:L235-L237`
 
-- **会话断开清理**：会话关闭时调用 `l020Push.clearSession(session)` 释放未刷出脏位，防止内存滞留。
-- **回滚方式**：移除上述 2 行只读调用并删除 `org/jfzr/expansion/l020/` 即可完全恢复至挂钩前状态，无任何数据库 Schema 或共享类副作用。
+- `DailyMissionSync.tryHandle` 第 235-237 行在收到客户端 `0xff4c` 接取请求时，已直接执行 `gameContext.sendPacket(clientSession, DailyMissionWire.accepted(accepted))` 下发 `0x8F32`。
+- 因此**严禁**在第 237 行之后重复挂载 `l020Push.onDailyAccepted(...)`；`onDailyAccepted` 仅用于服务端自动接取/周期激活等未直发 `0x8F32` 的增量推帧场景（或未来显式替换直发路径时使用）。
+
+## 会话生命周期、隐私门禁与回滚
+
+- **角色绑定 / 切角**：角色选中完成（`accountId > 0 && characterId > 0`）后调用 `l020Push.bindSession(session)`；切角时调用 `l020Push.onCharacterSwitch(session)`（清空旧角色待发批次并递增 `bindingEpoch`，防止 50ms 窗口内跨角色错投）。
+- **会话断开 / 解绑**：断线或解绑角色时调用 `l020Push.onSessionUnbind(session)`（同时解除 `L020FramePrivacyGuard` 活跃绑定并清空未刷出脏位）。
+- **回滚方式**：移除上述只读调用并执行 `git revert` 即可完全恢复至挂钩前状态，无任何数据库 Schema 或存量共享 `.java` 文件副作用。
 
 ---
 
