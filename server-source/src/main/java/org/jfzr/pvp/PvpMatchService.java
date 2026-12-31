@@ -476,7 +476,8 @@ public final class PvpMatchService {
       return new StartMatchResult(false, 0, 0, 0, 0, 0);
     }
     PvpMatchStore.RoomMeta meta = PvpMatchStore.loadRoomMeta(conn, room);
-    if (meta == null || !"WAITING".equals(meta.state()) || meta.hostId() != characterId) {
+    if (meta == null || !"WAITING".equals(meta.state()) || meta.hostId() != characterId
+        || PvpMatchStore.isSystemManagedMode(meta.mode())) {
       return new StartMatchResult(false, room, 0, 0, 0, 0);
     }
     if (!PvpMatchStore.canStartRoom(conn, room, characterId, meta.trial())) {

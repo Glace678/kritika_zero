@@ -661,13 +661,7 @@ final class PvpMatchStore {
   }
 
   private static boolean isSystemManagedRoom(JoinRoomRow row) {
-    if (row.isRanked()) {
-      return true;
-    }
-    String mode = row.mode();
-    return PvpMatchService.MODE_TOURN_PRELIM.equals(mode)
-        || PvpMatchService.MODE_TOURN_FINALS.equals(mode)
-        || "GUILD_SIEGE".equals(mode);
+    return row.isRanked() || isSystemManagedMode(row.mode());
   }
 
   private static JoinRoomRow loadJoinRoomRow(Connection conn, int room) throws SQLException {
@@ -2381,7 +2375,8 @@ final class PvpMatchStore {
       int fightEndScore, String roomName, String password, Boolean isSecret, long now)
       throws SQLException {
     RoomMeta meta = loadRoomMeta(conn, roomSerial);
-    if (meta == null || !"WAITING".equals(meta.state()) || meta.hostId() != actorId) {
+    if (meta == null || !"WAITING".equals(meta.state()) || meta.hostId() != actorId
+        || isSystemManagedMode(meta.mode())) {
       return false;
     }
     String sql = "UPDATE pvp_room SET "
@@ -2434,7 +2429,8 @@ final class PvpMatchStore {
       Connection conn, int roomSerial, int actorId, String targetName, int targetCharId, long now)
       throws SQLException {
     RoomMeta meta = loadRoomMeta(conn, roomSerial);
-    if (meta == null || !"WAITING".equals(meta.state()) || meta.hostId() != actorId) {
+    if (meta == null || !"WAITING".equals(meta.state()) || meta.hostId() != actorId
+        || isSystemManagedMode(meta.mode())) {
       return false;
     }
     int nextHost = resolveMemberId(conn, roomSerial, actorId, targetName, targetCharId);
@@ -2486,7 +2482,7 @@ final class PvpMatchStore {
       Connection conn, int roomSerial, int actorId, int listType, int reqTeam, int reqSlot)
       throws SQLException {
     JoinRoomRow room = loadJoinRoomRow(conn, roomSerial);
-    if (room == null || !"WAITING".equals(room.state())) {
+    if (room == null || !"WAITING".equals(room.state()) || isSystemManagedMode(room.mode())) {
       return new ListTypeOutcome(false, 0, 0, 0);
     }
     var members = roomSeats(conn, roomSerial);
@@ -2564,7 +2560,8 @@ final class PvpMatchStore {
       Connection conn, int roomSerial, int actorId, int slotIndex, Boolean closeFlag, long now)
       throws SQLException {
     RoomMeta meta = loadRoomMeta(conn, roomSerial);
-    if (meta == null || !"WAITING".equals(meta.state()) || meta.hostId() != actorId) {
+    if (meta == null || !"WAITING".equals(meta.state()) || meta.hostId() != actorId
+        || isSystemManagedMode(meta.mode())) {
       return false;
     }
     JoinRoomRow room = loadJoinRoomRow(conn, roomSerial);
@@ -2626,7 +2623,7 @@ final class PvpMatchStore {
     }
   }
 
-  private static boolean isManagedReturnBlockedMode(String mode) {
+  static boolean isSystemManagedMode(String mode) {
     return PvpMatchService.MODE_TOURN_PRELIM.equals(mode)
         || PvpMatchService.MODE_TOURN_FINALS.equals(mode)
         || "GUILD_SIEGE".equals(mode);
@@ -2697,7 +2694,7 @@ final class PvpMatchStore {
     if (active > 0) {
       RoomMeta meta = loadRoomMeta(conn, active);
       if (meta != null && "WAITING".equals(meta.state())
-          && !meta.ranked() && !isManagedReturnBlockedMode(meta.mode()) && !isReturnBlockedRoom(conn, active, meta)) {
+          && !meta.ranked() && !isSystemManagedMode(meta.mode()) && !isReturnBlockedRoom(conn, active, meta)) {
         return active;
       }
       return 0;
