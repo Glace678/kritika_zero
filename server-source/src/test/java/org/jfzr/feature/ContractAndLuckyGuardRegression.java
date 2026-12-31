@@ -6,6 +6,9 @@
 
 package org.jfzr.feature;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
@@ -36,8 +39,9 @@ public final class ContractAndLuckyGuardRegression {
       testLuckyAffixFixAndReroll(db);
       testServantGates(db);
       testSchemaCheckConstraints(db);
+      testFixAffixTokenCheckFailureDoesNotFallbackToGold();
       System.out.println("ContractAndLuckyGuardRegression PASS: lucky_expiry=OK draw_limits=OK"
-          + " affix=OK servant=OK schema_checks=OK");
+          + " affix=OK servant=OK schema_checks=OK token_check_error=OK");
     } finally {
       Files.deleteIfExists(file);
     }
@@ -239,6 +243,82 @@ public final class ContractAndLuckyGuardRegression {
     assertSqlRejected(db, "INSERT INTO e2_servant_state(character_id,mounted,updated_at) VALUES(506,2,1)");
     assertSqlRejected(db, "INSERT INTO e2_special_attack_state(character_id,target_serial,updated_at) VALUES(507,-1,1)");
     assertSqlRejected(db, "INSERT INTO e2_special_attack_state(character_id,trigger_count,updated_at) VALUES(508,-1,1)");
+  }
+
+  private static void testFixAffixTokenCheckFailureDoesNotFallbackToGold() throws Exception {
+    var file = Files.createTempFile("contract-lucky-token-err-", ".db");
+    try (var db = new Database(file.toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL,"
+            + " banned INTEGER NOT NULL DEFAULT 0)");
+        st.execute("CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+            + " name TEXT UNIQUE NOT NULL, level INTEGER NOT NULL DEFAULT 60, gold INTEGER NOT NULL DEFAULT 10000)");
+        st.execute("CREATE TABLE character_inventory (id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL)");
+        st.execute("CREATE TABLE p12_lucky_config (round_id INTEGER PRIMARY KEY, min_number INTEGER,"
+            + " max_number INTEGER, draw_cost_gold INTEGER, fix_cost_gold INTEGER, active INTEGER)");
+        st.execute("INSERT INTO account(id,login,banned) VALUES (1,'token_err_user',0)");
+        st.execute("INSERT INTO game_character(id,account_id,name,gold) VALUES (201,1,'HeroTokenErr',10000)");
+        st.execute("INSERT INTO p12_lucky_config VALUES (60, 1, 100, 500, 0, 1)");
+      }
+      P12EventConfigStore.configureWindow(
+          new P12WaveStateDao(db), ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, true, 0L, 0L);
+
+      boolean sqlThrown = false;
+      try {
+        ContractAndLuckyService.handleLuckyOp(
+            db, 201L, ContractAndLuckyService.OP_LUCKY_FIX_AFFIX, 1, 1_700_003_000L);
+      } catch (SQLException expected) {
+        sqlThrown = true;
+      }
+      require(sqlThrown, "broken character_inventory must throw SQLException instead of falling back to gold");
+      require(readSingleInt(db, "SELECT gold FROM game_character WHERE id=?", 201L) == 10000,
+          "gold must remain untouched when token check throws SQLException");
+
+      verifyNonSqlExceptionWrappedInTokenCheck(db);
+    } finally {
+      Files.deleteIfExists(file);
+    }
+  }
+
+  private static void verifyNonSqlExceptionWrappedInTokenCheck(Database db) throws Exception {
+    try (Connection realConn = db.open()) {
+      Connection failingConn = (Connection) Proxy.newProxyInstance(
+          Connection.class.getClassLoader(),
+          new Class<?>[] {Connection.class},
+          (proxy, method, args) -> {
+            if ("prepareStatement".equals(method.getName()) && args != null && args.length > 0
+                && String.valueOf(args[0]).contains("SUM(stack_count)")) {
+              throw new IllegalStateException("injected_non_sql_token_failure");
+            }
+            try {
+              return method.invoke(realConn, args);
+            } catch (InvocationTargetException wrapped) {
+              throw wrapped.getCause();
+            }
+          });
+      Class<?> actionCfgClass = Class.forName("org.jfzr.feature.ContractLuckyEngine$LuckyActionCfg");
+      var actionCfgCtor = actionCfgClass.getDeclaredConstructor(
+          boolean.class, String.class, int.class, String.class, int.class, long.class);
+      actionCfgCtor.setAccessible(true);
+      Object actionCfg = actionCfgCtor.newInstance(
+          false, ContractAndLuckyService.DEFAULT_FIX_AFFIX_TOKEN_ID, 1, "", 0, 0L);
+      Method hasEnough = ContractLuckyEngine.class.getDeclaredMethod(
+          "hasEnoughTokensInTx", Connection.class, int.class, actionCfgClass);
+      hasEnough.setAccessible(true);
+      try {
+        hasEnough.invoke(null, failingConn, 201, actionCfg);
+        throw new AssertionError("Expected SQLException wrapping non-SQLException in hasEnoughTokensInTx");
+      } catch (InvocationTargetException wrapped) {
+        Throwable cause = wrapped.getCause();
+        require(cause instanceof SQLException
+                && cause.getMessage() != null
+                && cause.getMessage().contains("Lucky token check failed")
+                && cause.getCause() instanceof IllegalStateException,
+            "non-SQLException must be wrapped in SQLException rather than swallowed: " + cause);
+      }
+      require(readSingleInt(db, "SELECT gold FROM game_character WHERE id=?", 201L) == 10000,
+          "gold must remain untouched after non-SQLException token check failure");
+    }
   }
 
   private static ContractAndLuckyService.ActionResult sendSpecialPacket(

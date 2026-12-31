@@ -338,6 +338,10 @@ final class ContractLuckyEngine {
     boolean rewardGoldGranted =
         reward.rewardGold() > 0L
             && P12EventRewardSupport.grantGoldStrict(conn, characterId, reward.rewardGold());
+    if (rewardGoldGranted) {
+      long goldAfter = readLong(conn, "SELECT gold FROM game_character WHERE id=?", characterId);
+      recordLuckyGoldGrantInTx(conn, characterId, opcode, cfg.roundId(), drawn, reward.rewardGold(), goldAfter);
+    }
 
     return buildDrawReplyInTx(
         conn, characterId, cfg, lantern, drawn, gain, lanternCounts, reward,
@@ -669,8 +673,8 @@ final class ContractLuckyEngine {
       return RewardInventory.count(conn, characterId, cfg.tokenItemId()) >= cfg.tokenCost();
     } catch (SQLException failure) {
       throw failure;
-    } catch (Exception ignored) {
-      return false;
+    } catch (Exception failure) {
+      throw new SQLException("Lucky token check failed: " + cfg.tokenItemId(), failure);
     }
   }
 
@@ -888,8 +892,34 @@ final class ContractLuckyEngine {
     MailService.deliverEscrowedItem(
         conn, characterId, sourceKey, "幸运活动奖励",
         "背包已满，幸运活动奖励已通过系统邮件发送。", 0, 0L, 0L, "幸运活动系统", "SYSTEM", spec);
+    recordLuckyMailRewardGrantInTx(
+        conn, characterId, roundId, opcode, drawnNumber, seq, reward, itemUid);
     recordRewardLedgerInTx(conn, characterId, roundId, opcode, drawnNumber, reward, "MAIL_FALLBACK", nowEpoch);
     return List.of();
+  }
+
+  private static void recordLuckyMailRewardGrantInTx(
+      Connection conn,
+      int characterId,
+      int roundId,
+      int opcode,
+      long drawnNumber,
+      long seq,
+      RewardSpec reward,
+      long itemUid)
+      throws SQLException {
+    if (reward.quantity() <= 0 || !UnifiedGameLedgerRepository.enabled()) {
+      return;
+    }
+    String requestKey = "lucky:reward:mail:" + characterId + ":" + roundId + ":" + drawnNumber + ":" + seq;
+    var ledger = new UnifiedGameLedgerRepository(conn, opcode, requestKey);
+    ledger.grant(
+        characterId,
+        LUCKY_LEDGER_SINK,
+        UnifiedGameLedgerRepository.item(reward.itemId()),
+        itemUid,
+        reward.quantity(),
+        reward.quantity());
   }
 
   private static void recordRewardLedgerInTx(
@@ -1224,6 +1254,24 @@ final class ContractLuckyEngine {
     ledger.consume(characterId, LUCKY_LEDGER_SINK, "GOLD", 0L, amount, goldAfter);
   }
 
+  private static void recordLuckyGoldGrantInTx(
+      Connection conn,
+      int characterId,
+      int opcode,
+      int roundId,
+      long drawnNumber,
+      long amount,
+      long goldAfter)
+      throws SQLException {
+    if (amount <= 0L || !UnifiedGameLedgerRepository.enabled()) {
+      return;
+    }
+    String requestKey = "lucky:reward:gold:" + characterId + ":" + roundId + ":"
+        + drawnNumber + ":" + LUCKY_LEDGER_SEQ.incrementAndGet();
+    var ledger = new UnifiedGameLedgerRepository(conn, opcode, requestKey);
+    ledger.grant(characterId, LUCKY_LEDGER_SINK, "GOLD", 0L, amount, goldAfter);
+  }
+
   private static ContainerPayload encodeLuckyRankPayload(
       List<P12EconomyService.LuckyRankEntry> ranks, boolean lantern) {
     if (ranks.isEmpty()) {
@@ -1342,6 +1390,17 @@ final class ContractLuckyEngine {
       }
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static long readLong(Connection conn, String sql, Object... args) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
       }
     }
   }
