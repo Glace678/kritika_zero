@@ -98,6 +98,7 @@ public final class P12ShopHardeningRegression {
           ) VALUES
             (1010, 10, 'GOODS', NULL, 'P12_Pet_47', '500', '', '', '', '0', '(1,70)', '', 'WARRIOR', '0', '0', '0', '0', '0', '0', '0', '0', '0')
           """);
+      fx.exec("UPDATE p12_content_shop_item SET shop_id='CanonPetShop' WHERE shop_entry_id='pet:47'");
       fx.insert(1, 1, 0, 5001L, 2, 3);
       fx.insert(1, 1, 1, 5002L, 2, 5);
       int vendorHash = ItemHash.of(VENDOR);
