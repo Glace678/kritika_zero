@@ -642,6 +642,10 @@ final class P12CashShop {
           "bank_capacity",
           8,
           BANK_EXPAND_QUOTA,
+          connection -> {
+            P12EntitlementTransactions.syncBankCapacityInTx(connection, characterId, 8);
+            return null;
+          },
           overrides);
     }
     if (opcode == OP_CASHSHOP_PLANT_SLOT) {
@@ -654,6 +658,10 @@ final class P12CashShop {
           "plant_slot_capacity",
           1,
           PLANT_SLOT_QUOTA,
+          connection -> {
+            P12EntitlementTransactions.syncGardenSlotsInTx(connection, characterId, 1);
+            return null;
+          },
           overrides);
     }
     if (opcode == OP_CASHSHOP_MULTI_PET) {
@@ -984,6 +992,30 @@ final class P12CashShop {
       int progDelta,
       P12EntitlementTransactions.QuotaRule quotaRule,
       Map<String, Object> overrides) {
+    return purchaseSimpleQuotaEntitlement(
+        stateDao,
+        characterId,
+        expectedAccount,
+        opcode,
+        expiresAt,
+        progKey,
+        progDelta,
+        quotaRule,
+        null,
+        overrides);
+  }
+
+  private static boolean purchaseSimpleQuotaEntitlement(
+      P12WaveStateDao stateDao,
+      int characterId,
+      String expectedAccount,
+      int opcode,
+      long expiresAt,
+      String progKey,
+      int progDelta,
+      P12EntitlementTransactions.QuotaRule quotaRule,
+      P12WaveStateDao.SqlWriteWork<Void> postHook,
+      Map<String, Object> overrides) {
     String key = "entitlement_" + Integer.toHexString(opcode);
     P12EntitlementTransactions.EntitlementPurchase purchased =
         P12EntitlementTransactions.purchaseEntitlementAtomic(
@@ -995,7 +1027,9 @@ final class P12CashShop {
             expiresAt,
             progKey,
             progDelta,
+            null,
             quotaRule,
+            postHook,
             expectedAccount);
     overrides.put("Result", purchased == null ? 1 : 0);
     markWalletSync(overrides, purchased);
