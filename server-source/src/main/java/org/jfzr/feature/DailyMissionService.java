@@ -271,7 +271,7 @@ public final class DailyMissionService {
         return new Claimed(false, -1, null, List.of());
       }
       boolean accepted = unclaimed(connection, owner, id, period);
-      if (!accepted && !isPointRule(rule)) {
+      if (!accepted && !canClaimWithoutAcceptedRow(rule)) {
         throw new IllegalArgumentException("Daily mission is not claimable");
       }
       if (!accepted && !isEligible(connection, owner, rule, level, day)) {
@@ -387,6 +387,10 @@ public final class DailyMissionService {
     return (rule.period() == DailyMissionRules.Period.DAY
             || rule.period() == DailyMissionRules.Period.WEEK)
         && !isPointRule(rule);
+  }
+
+  private static boolean canClaimWithoutAcceptedRow(DailyMissionRules.Rule rule) {
+    return isPointRule(rule) || (isPeriodicActivatable(rule) && rule.event() == null);
   }
 
   private static boolean matchesLevelAndDay(DailyMissionRules.Rule rule, int level, LocalDate day) {
