@@ -1494,3 +1494,47 @@ org.jfzr.expansion.l008.L008RebirthTokenRegistry.issueToken(session);
 
 - 如次日合流后遇到特殊客户端兼容场景需紧急降级，仅需撤销第 1 节与第 2 节中的 **2 行路由替换**，立即恢复直通 `P12CombatReports.handle` 与 `StageSettlementSync.claim`。
 - 本模块不修改数据库表结构、不写入持久状态，回滚零数据迁移、零副作用。
+
+---
+
+# L008 事务补偿、单入口令牌联动、存活掉落权威归属与死亡态守卫加固 — 补充接线清单
+
+## 1. 团本复活协调器组队服务绑定（替代旧版 `partySerial = 0`）
+
+在 `GameHandler` 初始化完成后，使用 `bindPartyRuntimeService` 替代仅绑定 `PartyDungeonSync` 的旧写法：
+
+```java
+L008RaidReviveCoordinator.forDatabase(ctx.database()).bindPartyRuntimeService(partyService);
+```
+
+- **行为**：同时绑定 `partyService.dungeonSync()` 与基于 `partyService.getMyPartyInfo(charId)` 的 `partySerial` 解析器；静态入口 `L008RaidReviveCoordinator.handle` 与 `handlePacket(..., 0)` 均会自动解析真实 `partySerial` 并同步 `PartyDungeonSync.syncMemberVitals`。
+- **令牌闭环**：`completePersonalClaim` 在 `ReviveDao.claim` 成功后自动联合调用 `L008RebirthTokenRegistry.issueToken(clientSession)` 与 `P12CombatReports.authorizeRebirth(clientSession)`，与 `L008P12ReportGuard` 的 `OP_REBIRTH_POS (2408)` 一次性消费形成闭环。
+- **跨事务自愈**：`l008_raid_revive_claim` 新增向后兼容列 `phase_number INTEGER NOT NULL DEFAULT 0`；预占或显式调用 `store.reconcileStaleReservations(...)` 时只读核验 `solo_revive_history`，已落库则幂等推进为 `COMMITTED` 防止双扣，未落库且超过 `15_000ms` TTL 则回滚为 `ROLLED_BACK` 并释放配额。
+
+## 2. 组队存活掉落权威归属查询与清理接线（次日接线必要前提）
+
+受 200-way 零冲突写锁约束，本次未修改 `PartyDungeonSync.java`。当队伍存在死亡在线成员且拾取规则非 `FREE_FOR_ALL` 时，`L008RaidCombatLootProxy.assignAlivePartyDrop` 不再向 `PartyDungeonSync.run.drops` 写入死亡归属，而是在存活候选集中选出归属并托管于代理侧 `AUTHORITATIVE_DROPS`：
+
+1. **下游拾取处理器必须统一经由代理读取与校验归属**（严禁绕过代理直接读取 `partyDungeonSync.snapshot(partySerial).drops()`）：
+   ```java
+   PartyDungeonSync.DropAssignment drop =
+       L008RaidCombatLootProxy.resolveEffectiveDrop(partyDungeonSync, partySerial, dropId);
+   boolean allowed =
+       L008RaidCombatLootProxy.canClaimDrop(partyDungeonSync, partySerial, dropId, pickerSession);
+   ```
+2. **启动期挂载副本结束自动清理监听器**（回收 `AUTHORITATIVE_DROPS` 与 `ALIVE_RR_CURSORS`）：
+   ```java
+   partyService.addDungeonEventListener(L008RaidCombatLootProxy.createRunCleanupListener());
+   ```
+
+## 3. P12 死亡态守卫加固项
+
+- `L008P12ReportGuard.DEAD_BLOCKED_OPCODES` 新增 `P12CombatReports.OP_RENEW_SECTOR (27871)`，阻断死亡态切区生命周期刷新。
+- `OP_LOCAL_DEAD (3165)` 入口严格要求 `Double.isFinite(hp) && hp == 0.0` 且非城镇会话，拦截 `-1.0` 满血哨兵或 `hp > 0.0` 伪造死亡上报并计入 `invalidLocalDeadRejectedCount()`。
+- `OP_STAGE_FAIL`、`OP_DETACH_*` 与 `OP_REMOVE_FLOOR` 白名单继续原样透传。
+
+## 4. 回滚步骤
+
+1. 撤销 `CombatActionRouter`、`GameHandler` 与 `PartyRuntimeService` 的 L008 接线行即可瞬时回退至存量逻辑。
+2. `l008_raid_revive_claim.phase_number` 带 `DEFAULT 0`，向后兼容旧查询且不影响任何存量表结构，回滚无需数据库迁移。
+

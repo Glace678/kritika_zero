@@ -33,6 +33,7 @@ import org.jfzr.expansion.l008.L008RaidCombatLootProxy;
 import org.jfzr.expansion.l008.L008RebirthTokenRegistry;
 import org.jfzr.expansion.l008.L008SettlementClaimGuard;
 import org.jfzr.feature.P12CombatReports;
+import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.StageSettlementSync;
 import org.jfzr.party.PartyDungeonSync;
@@ -169,18 +170,22 @@ public final class L008DeadStateGateTest {
               P12CombatReports.OP_CHANGE_FLOOR,
               changeFloorBody(2003, 101, 15.0F, 0.0F, 25.0F));
       Packet deadlyGauge =
-          new Packet(P12CombatReports.OP_DEADLY_GAUGE, deadlyGaugeBody(2003, 0, 50));
+          new Packet(P12CombatReports.OP_DEADLY_GAUGE, deadlyGaugeBody(2003, 100, 50));
+      Packet renewSector =
+          new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]);
 
-      // 死亡态全部阻断
+      // 死亡态全部阻断（含 OP_RENEW_SECTOR）
       require(!L008P12ReportGuard.handle(session, addFloor, buffs, null), "dead OP_ADD_FLOOR blocked");
       require(!L008P12ReportGuard.handle(session, changeFloor, buffs, null), "dead OP_CHANGE_FLOOR blocked");
       require(!L008P12ReportGuard.handle(session, deadlyGauge, buffs, null), "dead OP_DEADLY_GAUGE blocked");
+      require(!L008P12ReportGuard.handle(session, renewSector, buffs, null), "dead OP_RENEW_SECTOR blocked");
       P12CombatReports.ActorReportState state = P12CombatReports.stateOf(session);
       require(state.floorOpCount == 0, "dead floorOpCount must remain 0");
       require(state.deadlyGauge == 0, "dead deadlyGauge must remain 0");
+      require(state.sectorRenewals == 0, "dead sectorRenewals must remain 0");
       require(
-          L008P12ReportGuard.deadCombatReportRejectedCount() == 3L,
-          "dead report rejection counter must be 3");
+          L008P12ReportGuard.deadCombatReportRejectedCount() == 4L,
+          "dead report rejection counter must be 4");
 
       // 死亡态白名单透传：OP_STAGE_FAIL 与 OP_DETACH_ALL 必须放行
       require(
@@ -198,16 +203,53 @@ public final class L008DeadStateGateTest {
               null),
           "dead OP_DETACH_ALL whitelist must pass through");
 
-      // 恢复存活态后，同一批报文正常递增
+      // 恢复存活态后，同一批报文正常递增；OP_DEADLY_GAUGE 须满足服务端权威觉醒槽上限
       session.combatPlayerHp(500.0);
       state.dead = false;
       require(L008AliveStateGate.isSessionAlive(session), "revived session must be alive");
       require(L008P12ReportGuard.handle(session, addFloor, buffs, null), "alive OP_ADD_FLOOR allowed");
       require(L008P12ReportGuard.handle(session, changeFloor, buffs, null), "alive OP_CHANGE_FLOOR allowed");
+      Phase8GameplayRouter.chargeServerAwakeningGauge(1003, 100L);
       require(L008P12ReportGuard.handle(session, deadlyGauge, buffs, null), "alive OP_DEADLY_GAUGE allowed");
       require(state.floorOpCount == 2, "alive floorOpCount must increment to 2");
       require(state.deadlyGauge == 50, "alive deadlyGauge must update to 50");
+
+      // 负例：上报 new=200 > serverGauge(50) 被权威校验拒绝，rejectedGaugeSpikes 递增且 deadlyGauge 不变
+      long prevSpikes = state.rejectedGaugeSpikes;
+      Packet forgedSpike =
+          new Packet(P12CombatReports.OP_DEADLY_GAUGE, deadlyGaugeBody(2003, 50, 200));
+      L008P12ReportGuard.handle(session, forgedSpike, buffs, null);
+      require(
+          state.rejectedGaugeSpikes == prevSpikes + 1,
+          "forged deadly gauge spike must increment rejectedGaugeSpikes");
+      require(state.deadlyGauge == 50, "deadlyGauge must stay 50 after forged spike rejection");
+
+      // 负例：-1.0 满血哨兵伪造 OP_LOCAL_DEAD 必须被拦截，state.dead 与 deathOrdinal 均不变
+      Session sentinelSession =
+          newSession("l008-c3-sentinel", 1004, 2004, "run-c3-s", -1.0, 10.0F, 0.0F, 10.0F);
+      try {
+        P12CombatReports.clearState(sentinelSession);
+        int ordinalBefore = L008RebirthTokenRegistry.currentDeathOrdinal(sentinelSession);
+        long invalidBefore = L008P12ReportGuard.invalidLocalDeadRejectedCount();
+        boolean forgedDeadAccepted =
+            L008P12ReportGuard.handle(
+                sentinelSession, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+        require(!forgedDeadAccepted, "forged OP_LOCAL_DEAD with -1.0 sentinel HP must be rejected");
+        require(
+            !P12CombatReports.stateOf(sentinelSession).dead,
+            "state.dead must stay false for -1.0 sentinel HP");
+        require(
+            L008RebirthTokenRegistry.currentDeathOrdinal(sentinelSession) == ordinalBefore,
+            "deathOrdinal must not advance for -1.0 sentinel HP");
+        require(
+            L008P12ReportGuard.invalidLocalDeadRejectedCount() == invalidBefore + 1L,
+            "invalidLocalDeadRejectedCount must increment for -1.0 sentinel HP");
+      } finally {
+        P12CombatReports.clearState(sentinelSession);
+        L008RebirthTokenRegistry.clear(sentinelSession);
+      }
     } finally {
+      Phase8GameplayRouter.clearAwakeningState(1003);
       P12CombatReports.clearState(session);
       L008RebirthTokenRegistry.clear(session);
     }
@@ -321,7 +363,9 @@ public final class L008DeadStateGateTest {
               == null,
           "dead killer drop assignment must return null");
 
-      // 存活队员击杀时，ROUND_ROBIN 首个槽位本应轮到 7001（已死），代理层必须改派给存活的 7002
+      // 存活队员击杀时，ROUND_ROBIN 首个槽位本应轮到 7001（已死），代理层必须改派给存活的 7002 且不污染 sync.drops
+      L008RaidCombatLootProxy.clearPartyDrops(99);
+      sync.addListener(L008RaidCombatLootProxy.createRunCleanupListener());
       PartyDungeonSync.DropAssignment assigned =
           L008RaidCombatLootProxy.assignAlivePartyDrop(
               sync, 99, "drop-rr-1", "ItemEpic", 1, aliveMemberSession, sessions);
@@ -330,7 +374,34 @@ public final class L008DeadStateGateTest {
           assigned.ownerCharId() == 7002,
           "dead member 7001 must not receive drop; expected alive owner 7002, got "
               + assigned.ownerCharId());
+      require(
+          sync.snapshot(99).drops().isEmpty(),
+          "PartyDungeonSync.run.drops must not be polluted with dead owner when dead member exists");
+      PartyDungeonSync.DropAssignment resolved =
+          L008RaidCombatLootProxy.resolveEffectiveDrop(sync, 99, "drop-rr-1");
+      require(
+          resolved != null && resolved.ownerCharId() == 7002,
+          "resolveEffectiveDrop must return authoritative alive owner 7002");
+      require(
+          L008RaidCombatLootProxy.canClaimDrop(sync, 99, "drop-rr-1", aliveMemberSession),
+          "alive owner 7002 must pass canClaimDrop");
+      require(
+          !L008RaidCombatLootProxy.canClaimDrop(sync, 99, "drop-rr-1", deadLeaderSession),
+          "dead member 7001 must be rejected by canClaimDrop");
+      // 幂等重复调用返回同一归属
+      PartyDungeonSync.DropAssignment idempotent =
+          L008RaidCombatLootProxy.assignAlivePartyDrop(
+              sync, 99, "drop-rr-1", "ItemEpic", 1, aliveMemberSession, sessions);
+      require(
+          idempotent != null && idempotent.ownerCharId() == 7002,
+          "idempotent assignAlivePartyDrop must return same assignment");
+      // 清理后归属表清空
+      L008RaidCombatLootProxy.clearPartyDrops(99);
+      require(
+          L008RaidCombatLootProxy.resolveEffectiveDrop(sync, 99, "drop-rr-1") == null,
+          "clearPartyDrops must remove authoritative drop entry");
     } finally {
+      L008RaidCombatLootProxy.clearPartyDrops(99);
       P12CombatReports.clearState(deadLeaderSession);
       P12CombatReports.clearState(aliveMemberSession);
     }

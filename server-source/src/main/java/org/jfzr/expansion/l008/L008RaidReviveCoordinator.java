@@ -7,6 +7,7 @@ package org.jfzr.expansion.l008;
 
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.IntConsumer;
+import java.util.function.IntUnaryOperator;
 import java.util.function.LongSupplier;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.ConsumableUseDao$Resources;
@@ -17,6 +18,7 @@ import org.jfzr.feature.P12CombatReports;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.game.GameContext;
 import org.jfzr.party.PartyDungeonSync;
+import org.jfzr.party.PartyRuntimeService;
 import org.jfzr.protocol.ConsumableResourceSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ReviveCodec;
@@ -24,13 +26,17 @@ import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.pvp.RaidInstanceService;
 import org.jfzr.session.Session;
 import org.jfzr.world.stage.StageGraph;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Two-phase raid revive coordinator enforcing server-authoritative cooldowns, SQLite atomic
  * raid/phase quotas, personal resource conservation, rebirth authorization, and auto-wipe.
  */
 public final class L008RaidReviveCoordinator {
+  private static final Logger log = LoggerFactory.getLogger(L008RaidReviveCoordinator.class);
   private static final int SYSTEM_NOTICE_OPCODE = 3695;
+  private static final int COMMIT_MAX_ATTEMPTS = 3;
   private static final ConcurrentHashMap<Database, L008RaidReviveCoordinator> DEFAULT_INSTANCES =
       new ConcurrentHashMap<>();
 
@@ -69,6 +75,7 @@ public final class L008RaidReviveCoordinator {
   private final LongSupplier clockMs;
   private final ConcurrentHashMap<Integer, CooldownState> cooldowns = new ConcurrentHashMap<>();
   private volatile PartyDungeonSync partyDungeonSync;
+  private volatile IntUnaryOperator partySerialResolver;
   private volatile IntConsumer wipeNotifier;
 
   public L008RaidReviveCoordinator(Database db, P12WaveStateDao dao) {
@@ -99,6 +106,24 @@ public final class L008RaidReviveCoordinator {
     this.partyDungeonSync = sync;
   }
 
+  public void bindPartyRuntimeService(PartyRuntimeService service) {
+    if (service == null) {
+      this.partyDungeonSync = null;
+      this.partySerialResolver = null;
+      return;
+    }
+    this.partyDungeonSync = service.dungeonSync();
+    this.partySerialResolver =
+        charId -> {
+          var info = service.getMyPartyInfo(charId);
+          return info == null ? 0 : info.partySerial();
+        };
+  }
+
+  public void bindPartySerialResolver(IntUnaryOperator resolver) {
+    this.partySerialResolver = resolver;
+  }
+
   public void setWipeNotifier(IntConsumer notifier) {
     this.wipeNotifier = notifier;
   }
@@ -109,7 +134,8 @@ public final class L008RaidReviveCoordinator {
       return;
     }
     L008RaidReviveCoordinator coordinator = forDatabase(ctx.database());
-    coordinator.handlePacket(ctx, clientSession, bytes, 0);
+    int partySerial = coordinator.resolvePartySerial(clientSession.characterId());
+    coordinator.handlePacket(ctx, clientSession, bytes, partySerial);
   }
 
   public static L008RaidReviveCoordinator forDatabase(Database db) {
@@ -124,6 +150,11 @@ public final class L008RaidReviveCoordinator {
     return store.initQuota(raidSerial, phaseNumber, raidLimit, phaseLimit, clockMs.getAsLong());
   }
 
+  /**
+   * Records death timestamp for server-authoritative revive cooldowns. Shares {@code deathOrdinal}
+   * semantics with {@link L008P12ReportGuard}, which authoritatively increments {@code deathOrdinal}
+   * on {@code OP_LOCAL_DEAD} to prevent double-incrementing rebirth token ordinals.
+   */
   public void recordPlayerDeath(int characterId) {
     if (characterId <= 0) {
       return;
@@ -135,6 +166,8 @@ public final class L008RaidReviveCoordinator {
   /**
    * Records a player death inside a raid and evaluates auto-wipe conditions (quota exhausted with
    * zero alive members, or stage deaths reaching {@code StageGraph.fatalPlayerDeaths}).
+   * Note: {@code deathOrdinal} is authoritatively advanced by {@link L008P12ReportGuard} on
+   * {@code OP_LOCAL_DEAD}; this hook intentionally does not increment it again.
    */
   public boolean onPlayerDeath(
       int raidSerial,
@@ -193,6 +226,17 @@ public final class L008RaidReviveCoordinator {
       initializeRaidPhase(
           raidSerial, phaseNumber, policy.defaultRaidLimit(), policy.defaultPhaseLimit());
     }
+    int effectivePartySerial =
+        partySerial > 0 ? partySerial : resolvePartySerial(clientSession.characterId());
+    long deathCount = clientSession.stageRoom().metrics().deathCount();
+    int fatalPlayerDeaths = readFatalPlayerDeaths(ctx, clientSession);
+    if (raidSerial > 0 && fatalPlayerDeaths > 0 && deathCount >= fatalPlayerDeaths) {
+      evaluateWipeCondition(raidSerial, phaseNumber, 0, deathCount, fatalPlayerDeaths);
+      ReviveDecision wiped =
+          rejected(Status.RAID_WIPED, "团本已达致死阵亡上限，触发团灭，无法继续复活。");
+      publishPacketOutcome(ctx, clientSession, resources, effectivePartySerial, wiped);
+      return wiped;
+    }
     ReviveDecision decision =
         tryClaimRevive(
             raidSerial,
@@ -200,13 +244,10 @@ public final class L008RaidReviveCoordinator {
             clientSession.characterId(),
             role.name(),
             clientSession.dungeonRunId(),
-            clientSession.stageRoom().metrics().deathCount(),
+            deathCount,
             request.instant(),
             clientSession);
-    publishPacketOutcome(ctx, clientSession, resources, partySerial, decision);
-    if (raidSerial > 0 && decision.succeeded()) {
-      checkFatalDeathsFromContext(ctx, clientSession, raidSerial, phaseNumber);
-    }
+    publishPacketOutcome(ctx, clientSession, resources, effectivePartySerial, decision);
     return decision;
   }
 
@@ -237,7 +278,15 @@ public final class L008RaidReviveCoordinator {
     }
     if (raidSerial > 0) {
       L008RaidReviveStore.ReserveOutcome reserve =
-          store.reserveQuota(raidSerial, phaseNumber, characterId, runId, deathOrdinal, nowMs);
+          store.reserveQuota(
+              raidSerial,
+              phaseNumber,
+              characterId,
+              runId,
+              deathOrdinal,
+              nowMs,
+              L008RaidReviveStore.DEFAULT_RESERVATION_TTL_MS,
+              policy.reviveCooldownMs());
       if (reserve != L008RaidReviveStore.ReserveOutcome.RESERVED) {
         return mapReserveFailure(reserve);
       }
@@ -269,10 +318,11 @@ public final class L008RaidReviveCoordinator {
     long cooldownWindowMs = raidSerial > 0 ? policy.reviveCooldownMs() : policy.nonRaidCooldownMs();
     long blockExpirationMs = nowMs + cooldownWindowMs;
     if (raidSerial > 0) {
-      store.commitReservation(raidSerial, characterId, runId, deathOrdinal, blockExpirationMs);
+      commitReservationWithRetry(raidSerial, characterId, runId, deathOrdinal, blockExpirationMs);
     }
     updateCooldownAfterRevive(characterId, blockExpirationMs);
     if (clientSession != null) {
+      L008RebirthTokenRegistry.issueToken(clientSession);
       P12CombatReports.authorizeRebirth(clientSession);
     }
     long remaining = (long) receipt.freeLeft() + receipt.daily() + receipt.owned();
@@ -341,6 +391,36 @@ public final class L008RaidReviveCoordinator {
     state.lastDeathMs = 0L;
   }
 
+  private void commitReservationWithRetry(
+      int raidSerial, int characterId, String runId, long deathOrdinal, long blockExpirationMs) {
+    RuntimeException lastFailure = null;
+    for (int attempt = 1; attempt <= COMMIT_MAX_ATTEMPTS; attempt++) {
+      try {
+        store.commitReservation(raidSerial, characterId, runId, deathOrdinal, blockExpirationMs);
+        return;
+      } catch (RuntimeException ex) {
+        lastFailure = ex;
+        log.warn(
+            "[l008] commitReservation attempt {}/{} failed raid={} char={} run={} ordinal={}: {}",
+            attempt,
+            COMMIT_MAX_ATTEMPTS,
+            raidSerial,
+            characterId,
+            runId,
+            deathOrdinal,
+            ex.getMessage());
+      }
+    }
+    log.error(
+        "[l008] commitReservation exhausted retries after ReviveDao.claim succeeded; "
+            + "keeping RESERVED for solo_revive_history reconciliation raid={} char={} run={} ordinal={}",
+        raidSerial,
+        characterId,
+        runId,
+        deathOrdinal,
+        lastFailure);
+  }
+
   private void rollbackIfRaid(
       int raidSerial,
       int phaseNumber,
@@ -348,9 +428,29 @@ public final class L008RaidReviveCoordinator {
       String runId,
       long deathOrdinal,
       long nowMs) {
-    if (raidSerial > 0) {
-      store.rollbackReservation(raidSerial, phaseNumber, characterId, runId, deathOrdinal, nowMs);
+    if (raidSerial <= 0) {
+      return;
     }
+    try {
+      store.rollbackReservation(raidSerial, phaseNumber, characterId, runId, deathOrdinal, nowMs);
+    } catch (RuntimeException ex) {
+      log.warn(
+          "[l008] rollbackReservation failed raid={} phase={} char={} run={} ordinal={}: {}",
+          raidSerial,
+          phaseNumber,
+          characterId,
+          runId,
+          deathOrdinal,
+          ex.getMessage());
+    }
+  }
+
+  private int resolvePartySerial(int characterId) {
+    IntUnaryOperator resolver = this.partySerialResolver;
+    if (resolver == null || characterId <= 0) {
+      return 0;
+    }
+    return Math.max(0, resolver.applyAsInt(characterId));
   }
 
   private boolean triggerWipe(int raidSerial) {
@@ -366,20 +466,16 @@ public final class L008RaidReviveCoordinator {
     return true;
   }
 
-  private void checkFatalDeathsFromContext(
-      GameContext ctx, Session session, int raidSerial, int phaseNumber) {
-    if (ctx.stageInfos() == null || ctx.stageInfos().catalog() == null) {
-      return;
+  private static int readFatalPlayerDeaths(GameContext ctx, Session session) {
+    if (ctx == null || ctx.stageInfos() == null || ctx.stageInfos().catalog() == null) {
+      return 0;
     }
     String stageId = session.currentStage();
     if (stageId == null || stageId.isBlank()) {
-      return;
+      return 0;
     }
     StageGraph graph = ctx.stageInfos().catalog().stage(stageId);
-    if (graph != null && graph.fatalPlayerDeaths() > 0) {
-      long deaths = session.stageRoom().metrics().deathCount();
-      evaluateWipeCondition(raidSerial, phaseNumber, 1, deaths, graph.fatalPlayerDeaths());
-    }
+    return graph == null ? 0 : graph.fatalPlayerDeaths();
   }
 
   private static ReviveDecision mapReserveFailure(L008RaidReviveStore.ReserveOutcome outcome) {
@@ -398,11 +494,17 @@ public final class L008RaidReviveCoordinator {
 
   private static boolean isEligibleSession(Session session, ReviveCodec.Request request) {
     return request != null
+        && session != null
         && session.characterId() > 0
         && !session.villageEntry()
         && session.dungeonRunId() != null
         && session.playerSerial() != 0
-        && session.combatPlayerHp() == 0.0;
+        && session.combatPlayerHp() == 0.0
+        && session.stageRoom() != null
+        && session.stageRoom().combat() != null
+        && session.stageRoom().metrics() != null
+        && !session.stageRoom().combat().settlementDone()
+        && !P12CombatReports.stateOf(session).stageFailed;
   }
 
   private static boolean hasValidResources(ConsumableUseDao$Resources resources) {
