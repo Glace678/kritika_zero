@@ -42,26 +42,30 @@ final class GmCommunityOperations {
             && VALID_KICK_TYPES.contains(targetType),
         "invalid_target_type");
     String targetValue = text(args, "target_value", 96);
+    String effectiveTarget = targetValue;
     if ("IP".equals(targetType)) {
       String ipRejection = GmEnforcementGuards.validateBanIp(targetValue, protectedBindHosts);
       if (ipRejection != null) {
         recordDeniedKick(user, "IP:" + targetValue, ipRejection);
         throw new IllegalArgumentException(ipRejection);
       }
+      effectiveTarget = GmEnforcementGuards.canonicalizeIpLiteral(targetValue);
+      check(effectiveTarget != null, "invalid_ip_target");
     }
+    String finalTarget = effectiveTarget;
     KickOutcome outcome =
         services.sql().write(
             true,
             connection ->
-                commitKickOrDeny(connection, user, adminAuth, targetType, targetValue));
+                commitKickOrDeny(connection, user, adminAuth, targetType, finalTarget));
     if (outcome.denied()) {
       throw new AdminAuth.Denied(403);
     }
     int kicked =
         (user.role() != AdminAuth.Role.SUPER_ADMIN && "IP".equals(targetType))
             ? GmEnforcementGuards.kickNonProtectedIpSessions(
-                services.sessions(), targetValue, outcome.protectedAccounts())
-            : FairPlayBanStore.kickMatching(services.sessions(), targetType, targetValue);
+                services.sessions(), finalTarget, outcome.protectedAccounts())
+            : FairPlayBanStore.kickMatching(services.sessions(), targetType, finalTarget);
     return Map.of("ok", true, "action", "kick", "kicked", kicked, "auditId", outcome.auditId());
   }
 
@@ -318,6 +322,9 @@ final class GmCommunityOperations {
           adminAuth);
     } catch (AdminAuth.Denied ex) {
       return Map.of("ok", false, "error", "access_denied");
+    } catch (IllegalArgumentException ex) {
+      String code = ex.getMessage();
+      return Map.of("ok", false, "error", code == null || code.isBlank() ? "invalid_request" : code);
     }
   }
 
