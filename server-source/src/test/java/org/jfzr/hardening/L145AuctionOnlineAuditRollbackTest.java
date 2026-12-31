@@ -20,6 +20,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.economy.zenith.AuctionEscrow;
@@ -46,6 +47,7 @@ public final class L145AuctionOnlineAuditRollbackTest {
     try {
       verifyOnlineFullListingHardBlocks(root.resolve("full-listing.db"));
       verifyOnlineEscrowMaterialHardBlocks(root.resolve("escrow-material.db"));
+      verifyBatchedOnlineFullListingHardBlocks(root.resolve("batched-full-listing.db"));
       verifyWriteTxnCommitClearsCallbacksAndThreadLocal(root.resolve("txn-commit-clear.db"));
       verifyWriteTxnRollbackCallbackFailureDoesNotMaskPrimary(root.resolve("txn-masking.db"));
       System.out.println("PASS L145AuctionOnlineAuditRollbackTest assertions=" + assertions);
@@ -228,6 +230,87 @@ public final class L145AuctionOnlineAuditRollbackTest {
                   extremeOrder)
               == 1L,
           "材料托管异常成交价在线硬拦截必须精准持久化 1 条 blocked=1 审计记录");
+    } finally {
+      restoreProp("jfzr.p9.auction.enabled", prevEnabled);
+    }
+  }
+
+  private static void verifyBatchedOnlineFullListingHardBlocks(Path dbFile) throws Exception {
+    String prevEnabled = System.getProperty("jfzr.p9.auction.enabled");
+    System.setProperty("jfzr.p9.auction.enabled", "true");
+    try (Database db = new Database(dbFile.toString(), SoloBalance.from(new Properties()));
+        SqliteWriteBatchEngine engine = new SqliteWriteBatchEngine(db, 5, 1)) {
+      seedOnlineAuctionSchema(db);
+      Clock clock = Clock.fixed(Instant.ofEpochSecond(FIXED_EPOCH_SEC), ZoneOffset.UTC);
+      String rootDir = dbFile.getParent().toString();
+
+      exec(
+          db,
+          "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+              + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) VALUES"
+              + "(101,0,0,8101,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0),"
+              + "(101,1,1,8102,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
+
+      var listing1 = Phase9Auction.listItem(db, 101L, 0, 0, 1, 2000L, 500L, 1, FIXED_EPOCH_SEC);
+      long displayedId1 = -FULL_LISTING_OFFSET - listing1.listingId();
+      long aliceMainGold0 = goldOf(db, 101L);
+      long aliceAltGold0 = goldOf(db, 102L);
+
+      Phase9Endgame aliceAltGame = new Phase9Endgame(db, 102L, rootDir, clock, engine);
+      Packet sameAccReply =
+          Phase9GameplayRouter.dispatch(
+              aliceAltGame, wirePacket(0x3356, displayedId1, 1), null, 102, 30L);
+      check(statusOf(sameAccReply) == 1L, "批量模式下同账号在线 0x3356 购买必须返回 status=1");
+      check(
+          goldOf(db, 101L) == aliceMainGold0 && goldOf(db, 102L) == aliceAltGold0,
+          "批量模式下同账号硬拦截后双方金币必须完全回滚");
+      check(
+          scalar(
+                  db,
+                  "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='SAME_ACCOUNT_BLOCK'"
+                      + " AND channel='AUCTION_BUYOUT' AND ref_id=? AND seller_id=101"
+                      + " AND buyer_id=102 AND blocked=1"
+                      + " AND detail='same-account online auction blocked'",
+                  listing1.listingId())
+              == 1L,
+          "批量模式下同账号在线硬拦截必须通过 WriteTxn.onRollback 精准持久化 1 条 blocked=1 记录");
+
+      Phase9Endgame bobGame = new Phase9Endgame(db, 201L, rootDir, clock, engine);
+      Packet baselineReply =
+          Phase9GameplayRouter.dispatch(
+              bobGame, wirePacket(0x3356, displayedId1, 1), null, 201, 31L);
+      check(statusOf(baselineReply) == 0L, "批量模式下跨账号正常在线购买应成功建立参考价");
+
+      var extremeListing =
+          Phase9Auction.listItem(db, 101L, 0, 1, 1, 20000L, 1000L, 1, FIXED_EPOCH_SEC);
+      long extremeDisplayedId = -FULL_LISTING_OFFSET - extremeListing.listingId();
+      long bobGoldBefore = goldOf(db, 201L);
+      long aliceGoldBefore = goldOf(db, 101L);
+
+      String prevHardBlock = System.getProperty(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP);
+      System.setProperty(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP, "5.0");
+      try {
+        Packet abnormalReply =
+            Phase9GameplayRouter.dispatch(
+                bobGame, wirePacket(0x3356, extremeDisplayedId, 1), null, 201, 32L);
+        check(statusOf(abnormalReply) == 1L, "批量模式下异常成交价在线 0x3356 必须返回 status=1");
+      } finally {
+        restoreProp(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP, prevHardBlock);
+      }
+
+      check(
+          goldOf(db, 201L) == bobGoldBefore && goldOf(db, 101L) == aliceGoldBefore,
+          "批量模式下异常成交价硬拦截后双方金币必须完全回滚");
+      check(
+          scalar(
+                  db,
+                  "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='ABNORMAL_PRICE'"
+                      + " AND channel='AUCTION_BUYOUT' AND ref_id=? AND item_id='Equip_Blade_01'"
+                      + " AND seller_id=101 AND buyer_id=201 AND blocked=1 AND created_at=?",
+                  extremeListing.listingId(),
+                  FIXED_EPOCH_SEC)
+              == 1L,
+          "批量模式下异常成交价在线硬拦截必须通过 WriteTxn.onRollback 精准持久化 1 条 blocked=1 记录");
     } finally {
       restoreProp("jfzr.p9.auction.enabled", prevEnabled);
     }

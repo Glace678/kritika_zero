@@ -30,11 +30,18 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     final CompletableFuture<T> future = new CompletableFuture<>();
     T value;
     Throwable failure;
+    List<WriteTxn.SqlConnectionConsumer> rollbackCallbacks;
 
     Work(Job<T> fn, boolean urgent, Consumer<T> onCommit) {
       this.fn = fn;
       this.urgent = urgent;
       this.onCommit = onCommit;
+    }
+
+    List<WriteTxn.SqlConnectionConsumer> detachRollbackCallbacks() {
+      List<WriteTxn.SqlConnectionConsumer> callbacks = rollbackCallbacks;
+      rollbackCallbacks = null;
+      return callbacks;
     }
 
     void run(Connection connection) throws Exception {
@@ -418,12 +425,11 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       connection = writer;
       statement = connection.createStatement();
       for (var job : items) {
-        runSavepoint(connection, statement, job);
+        runSavepoint(tx, connection, statement, job);
       }
       tx.commit();
       committed = true;
       commits.increment();
-      committed = true;
     } catch (Throwable problem) {
       if (!committed) {
         rollbackQuietly(tx, problem);
@@ -439,7 +445,10 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       cleanupBatchResources(statement, connection, committed);
     }
     if (committed) {
+      runDetachedRollbackCallbacks(connection, items, true);
       runCommitCallbacks(items);
+    } else {
+      runDetachedRollbackCallbacks(connection, items, false);
     }
     for (var job : items) {
       job.done();
@@ -531,8 +540,55 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     }
   }
 
-  private void runSavepoint(Connection connection, Statement transaction, Work<?> job)
+  private static boolean hasDetachedRollbackCallbacks(List<Work<?>> items) {
+    for (var job : items) {
+      if (job.rollbackCallbacks != null && !job.rollbackCallbacks.isEmpty()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private void runDetachedRollbackCallbacks(
+      Connection connection, List<Work<?>> items, boolean committed) {
+    if (!hasDetachedRollbackCallbacks(items)) {
+      return;
+    }
+    Connection target = resolveCallbackConnection(connection, committed);
+    if (target == null) {
+      clearDetachedRollbackCallbacks(items);
+      return;
+    }
+    for (var job : items) {
+      List<WriteTxn.SqlConnectionConsumer> callbacks = job.detachRollbackCallbacks();
+      if (callbacks != null && !callbacks.isEmpty()) {
+        WriteTxn.runRollbackCallbacks(target, callbacks);
+      }
+    }
+  }
+
+  private Connection resolveCallbackConnection(Connection connection, boolean committed) {
+    try {
+      if (committed && connection != null && !connection.isClosed()) {
+        return connection;
+      }
+      return ensureWriter();
+    } catch (Throwable failure) {
+      log.warn("Could not obtain healthy SQLite writer connection for post-rollback callbacks", failure);
+      return null;
+    }
+  }
+
+  private static void clearDetachedRollbackCallbacks(List<Work<?>> items) {
+    for (var job : items) {
+      job.rollbackCallbacks = null;
+    }
+  }
+
+  private void runSavepoint(WriteTxn tx, Connection connection, Statement transaction, Work<?> job)
       throws Throwable {
+    int callbackMark = tx.rollbackCallbackMark();
+    boolean rolledBackRequest = false;
     transaction.execute("SAVEPOINT p9_request");
     try {
       job.run(connection);
@@ -540,11 +596,17 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       job.failure = rejected;
       rollbackRequest(transaction, rejected);
       recordSqlFailure(rejected);
+      rolledBackRequest = true;
     } catch (Throwable fatal) {
       rollbackFatal(transaction, fatal);
       throw fatal;
     }
     transaction.execute("RELEASE p9_request");
+    if (rolledBackRequest) {
+      job.rollbackCallbacks = tx.drainRollbackCallbacksFrom(callbackMark);
+    } else {
+      tx.discardRollbackCallbacksFrom(callbackMark);
+    }
   }
 
   private static void rollbackFatal(Statement transaction, Throwable fatal) {
