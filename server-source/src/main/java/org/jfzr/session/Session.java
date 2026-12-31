@@ -120,6 +120,12 @@ public final class Session {
   public void identityFrameSent(boolean inputIdentityFrameSent) {
     village.identityFrameSent(inputIdentityFrameSent);
   }
+  public boolean hasTownTravelStamp() { return village.hasTownTravelStamp(); }
+  public long lastTownTravelNanos() { return village.lastTownTravelNanos(); }
+  public void recordTownTravelNanos(long nowNanos) { village.recordTownTravelNanos(nowNanos); }
+  public boolean shouldLogInvalidTownTravel(long nowNanos, long minIntervalNanos) {
+    return village.shouldLogInvalidTownTravel(nowNanos, minIntervalNanos);
+  }
 
   // Room-scoped actors, combat health, drop positions and award queues.
   public void trialMentor(int mentorSerial) { actors.trialMentor(mentorSerial); }
