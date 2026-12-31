@@ -304,13 +304,18 @@ public final class RelationBuilder {
     }
   }
 
+  private static final String CN_SHOP_FILE_PREDICATE = "src_file LIKE '%\\_CN%' ESCAPE '\\'";
+
   private record ShopChoice(long row, boolean canonical) {}
 
   private static void classifyShops(Connection connection) throws Exception {
     addColumn(connection, "ShopInfo", "Region", "TEXT");
     addColumn(connection, "ShopInfo", "IsCanonical", "INTEGER");
     try (var sql = connection.createStatement()) {
-      sql.executeUpdate("UPDATE ShopInfo SET Region = CASE WHEN src_file LIKE '%_CN%' THEN 'CN' ELSE 'BASE' END");
+      sql.executeUpdate(
+          "UPDATE ShopInfo SET Region = CASE WHEN "
+              + CN_SHOP_FILE_PREDICATE
+              + " THEN 'CN' ELSE 'BASE' END");
       sql.executeUpdate("UPDATE ShopInfo SET IsCanonical = 0");
     }
     var choices = selectShops(connection);
@@ -327,7 +332,10 @@ public final class RelationBuilder {
   }
 
   private static List<ShopChoice> selectShops(Connection connection) throws SQLException {
-    String sql = "SELECT row_id, Id FROM ShopInfo ORDER BY Id, (src_file LIKE '%_CN%') DESC, row_id";
+    String sql =
+        "SELECT row_id, Id FROM ShopInfo ORDER BY Id, ("
+            + CN_SHOP_FILE_PREDICATE
+            + ") DESC, row_id";
     var choices = new ArrayList<ShopChoice>();
     var seen = new HashSet<String>();
     try (var query = connection.createStatement(); var rows = query.executeQuery(sql)) {
