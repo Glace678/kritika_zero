@@ -194,6 +194,58 @@ public final class PartyAndRankReadOnlyRegression {
     }
   }
 
+  private static void testEmptyDbBatchModeNoSchemaCreationAndNoWriteBlock(Path dir)
+      throws Exception {
+    Path dbPath = dir.resolve("empty_batch.db");
+    try (Database db = new Database(dbPath.toString());
+        SqliteWriteBatchEngine engine = new SqliteWriteBatchEngine(db, 10, 2)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db, engine);
+      check(countTables(db) == 0L, "fresh batch db starts with 0 tables");
+
+      var top = PartyAndRankActivity.topActivityRanks(dao, "EVENT_EMPTY_BATCH", 10);
+      var mine = PartyAndRankActivity.queryMyActivityRank(dao, "EVENT_EMPTY_BATCH", 101);
+      var runState = SoloRaidDirector.queryRunState(dao, 101L, "Raid_Region_A", "2026-W18");
+      boolean locked = SoloRaidDirector.isWeeklyLocked(dao, 101L, "Raid_Region_A", "2026-W18");
+
+      check(top.isEmpty(), "empty batch db topActivityRanks returns empty list");
+      check(mine == null, "empty batch db queryMyActivityRank returns null");
+      check(runState == null, "empty batch db queryRunState returns null");
+      check(!locked, "empty batch db isWeeklyLocked returns false");
+      check(countTables(db) == 0L, "batch mode read-only queries must not create tables on empty db");
+
+      CountDownLatch writerBusy = new CountDownLatch(1);
+      CountDownLatch releaseWriter = new CountDownLatch(1);
+      CompletableFuture<Void> blockingWrite =
+          engine.submit(
+              true,
+              conn -> {
+                writerBusy.countDown();
+                releaseWriter.await(2, TimeUnit.SECONDS);
+                return null;
+              });
+      try {
+        check(writerBusy.await(5, TimeUnit.SECONDS), "batch writer thread entered blocking job (empty db)");
+
+        long startNanos = System.nanoTime();
+        var busyTop = PartyAndRankActivity.topActivityRanks(dao, "EVENT_EMPTY_BATCH", 10);
+        var busyMine = PartyAndRankActivity.queryMyActivityRank(dao, "EVENT_EMPTY_BATCH", 101);
+        var busyRunState = SoloRaidDirector.queryRunState(dao, 101L, "Raid_Region_A", "2026-W18");
+        boolean busyLocked = SoloRaidDirector.isWeeklyLocked(dao, 101L, "Raid_Region_A", "2026-W18");
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+        check(elapsedMs < 500L, "empty batch db reads did not block on busy writer (" + elapsedMs + "ms)");
+        check(busyTop.isEmpty(), "busy writer empty batch db topActivityRanks returns empty list");
+        check(busyMine == null, "busy writer empty batch db queryMyActivityRank returns null");
+        check(busyRunState == null, "busy writer empty batch db queryRunState returns null");
+        check(!busyLocked, "busy writer empty batch db isWeeklyLocked returns false");
+        check(countTables(db) == 0L, "busy writer empty batch db read-only queries created 0 tables");
+      } finally {
+        releaseWriter.countDown();
+        blockingWrite.get(5, TimeUnit.SECONDS);
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tmpDir = Files.createTempDirectory("party-rank-ro-reg-");
     try {
@@ -201,6 +253,7 @@ public final class PartyAndRankReadOnlyRegression {
       testDirectWalWriteLockDoesNotBlockReads(tmpDir);
       testBatchEngineBusyWriterUsesReadPool(tmpDir);
       testRankingOrderingTiesConsistencyAndLimitCap(tmpDir);
+      testEmptyDbBatchModeNoSchemaCreationAndNoWriteBlock(tmpDir);
       System.out.println("PartyAndRankReadOnlyRegression PASSED (" + assertions + " assertions)");
     } finally {
       try (var walk = Files.walk(tmpDir)) {
