@@ -18,6 +18,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import org.jfzr.expansion.l022.CelestialEvent;
 import org.jfzr.expansion.l022.L022StormGuard;
 import org.jfzr.expansion.l022.L022TownWeatherSyncHub;
 import org.jfzr.expansion.l022.L022TownWeatherSyncHub.BroadcastReport;
@@ -29,6 +30,7 @@ import org.jfzr.expansion.l022.L022WeatherSnapshotCache.CachedWindowSnapshot;
 import org.jfzr.expansion.l022.L022WeatherSnapshotCache.PreviewOverride;
 import org.jfzr.feature.zenith.TownWeatherClockService;
 import org.jfzr.feature.zenith.TownWeatherClockService.Weather;
+import org.jfzr.protocol.PacketReader;
 
 public final class L022TownWeatherSyncTest {
   private static void check(boolean condition, String message) {
@@ -79,10 +81,32 @@ public final class L022TownWeatherSyncTest {
     check(a.cacheBucket() == b.cacheBucket(), "cacheBucket mismatch at " + ts);
     check(a.inTransition() == b.inTransition(), "inTransition mismatch at " + ts);
     check(a.atmosphere().equals(b.atmosphere()), "atmosphere mismatch at " + ts);
+    check(a.celestialEvent() == b.celestialEvent(), "celestialEvent mismatch at " + ts);
     check(a.previousWeather() == b.previousWeather(), "previousWeather mismatch at " + ts);
     check(a.dayPhase() == b.dayPhase(), "dayPhase mismatch at " + ts);
     check(Float.compare(a.transitionProgress(), b.transitionProgress()) == 0, "progress mismatch");
-    check(Arrays.equals(a.payloadCopy(), b.payloadCopy()), "payload bytes mismatch at " + ts);
+    byte[] payloadA = a.payloadCopy();
+    check(Arrays.equals(payloadA, b.payloadCopy()), "payload bytes mismatch at " + ts);
+    assertValidV2Frame(payloadA, a.celestialEvent());
+  }
+
+  private static void assertValidV2Frame(byte[] payload, CelestialEvent expectedEvent) {
+    check(
+        payload.length == L022WeatherSnapshotCache.FRAME_V2_PAYLOAD_LENGTH,
+        "v2 payload length must be "
+            + L022WeatherSnapshotCache.FRAME_V2_PAYLOAD_LENGTH
+            + ", got "
+            + payload.length);
+    PacketReader reader = new PacketReader(payload);
+    check(
+        reader.u32() == Integer.toUnsignedLong(L022WeatherSnapshotCache.FRAME_MAGIC),
+        "v2 frame magic mismatch");
+    check(
+        reader.u16() == L022WeatherSnapshotCache.FRAME_PROTOCOL_VERSION,
+        "v2 frame protocol version must be 2");
+    check(
+        L022WeatherSnapshotCache.decodeCelestialEvent(payload) == expectedEvent,
+        "v2 frame trailing celestialEventId mismatch: expected " + expectedEvent);
   }
 
   private static void testZeroAllocationCacheAndStormGuard() {
@@ -226,11 +250,15 @@ public final class L022TownWeatherSyncTest {
     check(normal.previewVersion() == L022WeatherSnapshotCache.NO_PREVIEW_VERSION,
         "Initial snapshot must have no GM preview");
 
-    activeOverride.set(new PreviewOverride(42L, Weather.AURORA, stableTs + 120_000L));
+    activeOverride.set(
+        new PreviewOverride(42L, Weather.AURORA, CelestialEvent.BLOOD_MOON, stableTs + 120_000L));
     CachedWindowSnapshot preview = cache.getOrRefresh(stableTs + 1_000L);
     check(preview != normal, "GM preview version change must atomically refresh cache slot");
     check(preview.previewVersion() == 42L && preview.atmosphere().weather() == Weather.AURORA,
         "Preview snapshot must reflect overridden AURORA weather");
+    check(preview.celestialEvent() == CelestialEvent.BLOOD_MOON,
+        "Preview snapshot must reflect overridden BLOOD_MOON celestial event");
+    assertValidV2Frame(preview.payloadCopy(), CelestialEvent.BLOOD_MOON);
     check(preview.snapshotVersion() != normal.snapshotVersion(),
         "Preview snapshot must have a distinct snapshotVersion");
 

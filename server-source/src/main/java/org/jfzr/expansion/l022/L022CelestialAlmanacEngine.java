@@ -107,6 +107,22 @@ public final class L022CelestialAlmanacEngine {
     return rawWeather;
   }
 
+  public static L022ClampedAtmosphere computeAtmosphere(
+      double gameHour,
+      double solarElevationDeg,
+      Weather weather,
+      CelestialEvent event) {
+    Objects.requireNonNull(weather, "weather required");
+    CelestialEvent safeEvent = event == null ? CelestialEvent.NONE : event;
+    double daylight = daylightFactor(gameHour);
+    double wetness = weather.wetness + safeEvent.wetnessOffset();
+    double ambientR = daylight * weather.tintR * safeEvent.tintScaleR();
+    double ambientG = daylight * weather.tintG * safeEvent.tintScaleG();
+    double ambientB = daylight * weather.tintB * safeEvent.tintScaleB();
+    return new L022ClampedAtmosphere(
+        gameHour, solarElevationDeg, weather, safeEvent, wetness, ambientR, ambientG, ambientB);
+  }
+
   L022ClampedAtmosphere sampleWindowAt(
       long windowIndex, long eventAnchorEpochMillis, long solarEpochMillis) {
     TownAtmosphere solarSample = clockService.sampleAt(solarEpochMillis);
@@ -114,20 +130,8 @@ public final class L022CelestialAlmanacEngine {
     Weather gatedWeather = gateWeather(rawWeather, windowIndex, solarSample.solarElevationDeg());
     CelestialEvent event =
         resolveCelestialEvent(eventAnchorEpochMillis, solarSample.solarElevationDeg());
-    double daylight = daylightFactor(solarSample.gameHour());
-    double wetness = gatedWeather.wetness + event.wetnessOffset();
-    double ambientR = daylight * gatedWeather.tintR * event.tintScaleR();
-    double ambientG = daylight * gatedWeather.tintG * event.tintScaleG();
-    double ambientB = daylight * gatedWeather.tintB * event.tintScaleB();
-    return new L022ClampedAtmosphere(
-        solarSample.gameHour(),
-        solarSample.solarElevationDeg(),
-        gatedWeather,
-        event,
-        wetness,
-        ambientR,
-        ambientG,
-        ambientB);
+    return computeAtmosphere(
+        solarSample.gameHour(), solarSample.solarElevationDeg(), gatedWeather, event);
   }
 
   private CelestialEvent resolveNocturnalEvent(long epochMillis, MonthDay monthDay) {

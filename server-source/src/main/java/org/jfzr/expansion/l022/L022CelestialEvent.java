@@ -43,6 +43,29 @@ public enum L022CelestialEvent {
     return tintScaleB;
   }
 
+  public CelestialEvent toCanonical() {
+    return switch (this) {
+      case NONE, SOLAR_ECLIPSE -> CelestialEvent.NONE;
+      case BLOOD_MOON -> CelestialEvent.BLOOD_MOON;
+      case METEOR_SHOWER -> CelestialEvent.METEOR_SHOWER;
+      case AURORA_BOREALIS -> CelestialEvent.WINTER_SOLSTICE_AURORA;
+      case STARFALL -> CelestialEvent.ANNIVERSARY_STARFALL;
+    };
+  }
+
+  public static L022CelestialEvent fromCanonical(CelestialEvent canonical) {
+    if (canonical == null) {
+      return NONE;
+    }
+    return switch (canonical) {
+      case BLOOD_MOON -> BLOOD_MOON;
+      case METEOR_SHOWER -> METEOR_SHOWER;
+      case WINTER_SOLSTICE_AURORA -> AURORA_BOREALIS;
+      case ANNIVERSARY_STARFALL -> STARFALL;
+      case NONE, SPRING_EQUINOX, SUMMER_SOLSTICE, AUTUMN_EQUINOX, FULL_MOON -> NONE;
+    };
+  }
+
   public static L022CelestialEvent parseOrNull(String rawName) {
     if (rawName == null || rawName.isBlank()) {
       return null;

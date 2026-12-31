@@ -33,6 +33,7 @@ public final class L022WeatherObservabilityView {
     snapshot.put("baseWeather", sky.baseWeather().name());
     snapshot.put("effectiveWeather", sky.effectiveWeather().name());
     snapshot.put("activeCelestialEvent", sky.activeCelestialEvent().name());
+    snapshot.put("canonicalCelestialEvent", sky.canonicalCelestialEvent().name());
     snapshot.put("wetness", atmosphere.wetness());
     snapshot.put("tintR", atmosphere.tintR());
     snapshot.put("tintG", atmosphere.tintG());

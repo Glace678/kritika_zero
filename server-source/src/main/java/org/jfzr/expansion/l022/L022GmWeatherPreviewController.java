@@ -37,10 +37,40 @@ public final class L022GmWeatherPreviewController {
       L022ClampedAtmosphere_PR1052 atmosphere,
       boolean gmPreviewActive,
       long remainingTtlSeconds,
-      ActivePreview activePreview) {}
+      ActivePreview activePreview,
+      CelestialEvent canonicalCelestialEvent,
+      L022ClampedAtmosphere canonicalAtmosphere) {
+    public ResolvedSkyState(
+        long authoritativeUtcEpochMs,
+        TownWeatherClockService.DayPhase dayPhase,
+        double solarElevationDeg,
+        TownWeatherClockService.Weather baseWeather,
+        TownWeatherClockService.Weather effectiveWeather,
+        L022CelestialEvent activeCelestialEvent,
+        L022ClampedAtmosphere_PR1052 atmosphere,
+        boolean gmPreviewActive,
+        long remainingTtlSeconds,
+        ActivePreview activePreview) {
+      this(
+          authoritativeUtcEpochMs,
+          dayPhase,
+          solarElevationDeg,
+          baseWeather,
+          effectiveWeather,
+          activeCelestialEvent,
+          atmosphere,
+          gmPreviewActive,
+          remainingTtlSeconds,
+          activePreview,
+          CelestialEvent.fromLegacy(activeCelestialEvent),
+          atmosphere.toCanonical(
+              0.0, solarElevationDeg, effectiveWeather, CelestialEvent.fromLegacy(activeCelestialEvent)));
+    }
+  }
 
   private final Clock timeSource;
   private final TownWeatherClockService calendarClock;
+  private final L022CelestialAlmanacEngine almanacEngine;
   private final int stormBurstLimitPerSecond;
   private final AtomicReference<ActivePreview> activePreview = new AtomicReference<>();
   private final AtomicLong previewVersion = new AtomicLong(0L);
@@ -60,11 +90,22 @@ public final class L022GmWeatherPreviewController {
   }
 
   public L022GmWeatherPreviewController(Clock clock, int stormBurstLimitPerSecond) {
+    this(clock, stormBurstLimitPerSecond, null, null);
+  }
+
+  public L022GmWeatherPreviewController(
+      Clock clock,
+      int stormBurstLimitPerSecond,
+      TownWeatherClockService calendarClock,
+      L022CelestialAlmanacEngine almanacEngine) {
     if (stormBurstLimitPerSecond < 1) {
       throw new IllegalArgumentException("stormBurstLimitPerSecond must be >= 1");
     }
     this.timeSource = Objects.requireNonNull(clock, "clock required").withZone(ZoneOffset.UTC);
-    this.calendarClock = new TownWeatherClockService(this.timeSource);
+    this.calendarClock =
+        calendarClock != null ? calendarClock : new TownWeatherClockService(this.timeSource);
+    this.almanacEngine =
+        almanacEngine != null ? almanacEngine : new L022CelestialAlmanacEngine(this.calendarClock);
     this.stormBurstLimitPerSecond = stormBurstLimitPerSecond;
     this.observabilityView = new L022WeatherObservabilityView(this);
   }
@@ -185,40 +226,64 @@ public final class L022GmWeatherPreviewController {
     return current;
   }
 
-  public ResolvedSkyState resolveSky(long nowEpochMs) {
-    TownWeatherClockService.TownAtmosphere base = calendarClock.sampleAt(nowEpochMs);
-    TownWeatherClockService.DayPhase phase = calendarClock.dayPhaseAt(base.gameHour());
+  public L022WeatherSnapshotCache.PreviewOverride activeOverrideAt(long nowEpochMs) {
     ActivePreview active = currentActivePreview(nowEpochMs);
     if (active == null) {
-      L022ClampedAtmosphere_PR1052 clamped =
-          L022ClampedAtmosphere_PR1052.compute(base, base.weather(), L022CelestialEvent.NONE);
+      return null;
+    }
+    return new L022WeatherSnapshotCache.PreviewOverride(
+        active.version(),
+        active.weather(),
+        active.celestialEvent().toCanonical(),
+        active.expiresAtEpochMs());
+  }
+
+  public ResolvedSkyState resolveSky(long nowEpochMs) {
+    L022ClampedAtmosphere baseCanonical = almanacEngine.sampleAt(nowEpochMs);
+    TownWeatherClockService.DayPhase phase = calendarClock.dayPhaseAt(baseCanonical.gameHour());
+    ActivePreview active = currentActivePreview(nowEpochMs);
+    if (active == null) {
+      L022CelestialEvent legacyEvent = L022CelestialEvent.fromCanonical(baseCanonical.celestialEvent());
+      L022ClampedAtmosphere_PR1052 legacyAtmo =
+          L022ClampedAtmosphere_PR1052.fromCanonical(baseCanonical);
       return new ResolvedSkyState(
           nowEpochMs,
           phase,
-          base.solarElevationDeg(),
-          base.weather(),
-          base.weather(),
-          L022CelestialEvent.NONE,
-          clamped,
+          baseCanonical.solarElevationDeg(),
+          baseCanonical.weather(),
+          baseCanonical.weather(),
+          legacyEvent,
+          legacyAtmo,
           false,
           0L,
-          null);
+          null,
+          baseCanonical.celestialEvent(),
+          baseCanonical);
     }
+    CelestialEvent previewCanonicalEvent = active.celestialEvent().toCanonical();
+    L022ClampedAtmosphere previewCanonical =
+        L022CelestialAlmanacEngine.computeAtmosphere(
+            baseCanonical.gameHour(),
+            baseCanonical.solarElevationDeg(),
+            active.weather(),
+            previewCanonicalEvent);
     L022ClampedAtmosphere_PR1052 clamped =
-        L022ClampedAtmosphere_PR1052.compute(base, active.weather(), active.celestialEvent());
+        L022ClampedAtmosphere_PR1052.fromCanonical(previewCanonical);
     long remainingMs = Math.max(0L, active.expiresAtEpochMs() - nowEpochMs);
     long remainingSec = (remainingMs + 999L) / 1_000L;
     return new ResolvedSkyState(
         nowEpochMs,
         phase,
-        base.solarElevationDeg(),
-        base.weather(),
+        baseCanonical.solarElevationDeg(),
+        baseCanonical.weather(),
         active.weather(),
         active.celestialEvent(),
         clamped,
         true,
         remainingSec,
-        active);
+        active,
+        previewCanonicalEvent,
+        previewCanonical);
   }
 
   public L022WeatherObservabilityView observabilityView() {

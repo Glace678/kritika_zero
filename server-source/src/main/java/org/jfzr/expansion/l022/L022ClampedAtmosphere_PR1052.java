@@ -28,6 +28,24 @@ public record L022ClampedAtmosphere_PR1052(double wetness, double tintR, double 
     return value;
   }
 
+  public static L022ClampedAtmosphere_PR1052 fromCanonical(L022ClampedAtmosphere canonical) {
+    Objects.requireNonNull(canonical, "canonical atmosphere required");
+    return new L022ClampedAtmosphere_PR1052(
+        canonical.surfaceWetness(),
+        canonical.ambientR(),
+        canonical.ambientG(),
+        canonical.ambientB());
+  }
+
+  public L022ClampedAtmosphere toCanonical(
+      double gameHour,
+      double solarElevationDeg,
+      TownWeatherClockService.Weather weather,
+      CelestialEvent celestialEvent) {
+    return L022ClampedAtmosphere.ofSanitized(
+        gameHour, solarElevationDeg, weather, celestialEvent, wetness, tintR, tintG, tintB);
+  }
+
   public static L022ClampedAtmosphere_PR1052 compute(
       TownWeatherClockService.TownAtmosphere baseAtmosphere,
       TownWeatherClockService.Weather effectiveWeather,
