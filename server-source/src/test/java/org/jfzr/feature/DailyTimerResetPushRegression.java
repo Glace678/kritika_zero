@@ -4,22 +4,41 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】编译后运行 java org.jfzr.feature.DailyTimerResetPushRegression，并联动既有日常回归。
 package org.jfzr.feature;
 
+import io.netty.bootstrap.Bootstrap;
+import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
+import io.netty.channel.ChannelPromise;
+import io.netty.channel.DefaultEventLoopGroup;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.channel.local.LocalAddress;
+import io.netty.channel.local.LocalChannel;
+import io.netty.channel.local.LocalServerChannel;
 import java.lang.reflect.Constructor;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
@@ -61,8 +80,11 @@ public final class DailyTimerResetPushRegression {
         seedSchema(db);
         ctx = constructContext(config, db);
         verifySessionIsolationAndBoundaryPushes(ctx, resourceDir);
+        verifyNullChannelSessionSkipped(ctx);
+        verifyEarlyWakeupReschedule();
         verifyLoginAchievementPush(ctx, resourceDir);
         verifyOnlineExpiredTitleSweep(ctx);
+        verifyExpiredTitleSweepEventLoopAndCharacterSwitch(ctx);
         verifySchedulerShutdownStopsSweep();
       } finally {
         if (ctx != null) {
@@ -112,9 +134,17 @@ public final class DailyTimerResetPushRegression {
 
       Packet friAch = findAfterOpcode(friPackets, 0xBB7E, 0x0069);
       expect(friAch != null, "healthy session missing 0x0069 after 0xBB7E on weekday cut");
+      expect(
+          countByOpcode(friPackets, 0x0069) == 1,
+          "weekday cut must send strictly 1 0x0069, got " + countByOpcode(friPackets, 0x0069));
       int[] friPoints = decodeAchievementPoints(friAch);
       expect(friPoints[0] == 0 && friPoints[1] == 2,
           "weekday 0x0069 should have dayPoint=0 weekPoint=2, got " + Arrays.toString(friPoints));
+      String[] friDailyRecord = queryCharacterDailyRecord(ctx.database(), healthyCharId);
+      expect(
+          "2026-12-25".equals(friDailyRecord[0]) && "2026-12-25 06:00:00".equals(friDailyRecord[1]),
+          "weekday DailyGrants record must match fixedInstant (Asia/Shanghai), got "
+              + Arrays.toString(friDailyRecord));
 
       // 2) Thursday 06:00 (weekly reset): ResetAccountMissionList=true, AccountResetType=2, both points=0.
       int thuOk = DailyTimer.fire(ctx, ctx.features(), NEXT_THU_AT_CUT);
@@ -129,9 +159,17 @@ public final class DailyTimerResetPushRegression {
 
       Packet thuAch = findAfterOpcode(thuPackets, 0xBB7E, 0x0069);
       expect(thuAch != null, "healthy session missing 0x0069 after 0xBB7E on Thursday cut");
+      expect(
+          countByOpcode(thuPackets, 0x0069) == 1,
+          "Thursday cut must send strictly 1 0x0069, got " + countByOpcode(thuPackets, 0x0069));
       int[] thuPoints = decodeAchievementPoints(thuAch);
       expect(thuPoints[0] == 0 && thuPoints[1] == 0,
           "Thursday 0x0069 should have dayPoint=0 weekPoint=0, got " + Arrays.toString(thuPoints));
+      String[] thuDailyRecord = queryCharacterDailyRecord(ctx.database(), healthyCharId);
+      expect(
+          "2026-12-31".equals(thuDailyRecord[0]) && "2026-12-31 06:00:00".equals(thuDailyRecord[1]),
+          "Thursday DailyGrants record must match fixedInstant (Asia/Shanghai), got "
+              + Arrays.toString(thuDailyRecord));
 
       ctx.sessions().remove(broken);
       ctx.sessions().remove(healthy);
@@ -274,6 +312,253 @@ public final class DailyTimerResetPushRegression {
     } finally {
       healthyChannel.finishAndReleaseAll();
       brokenChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyNullChannelSessionSkipped(GameContext ctx) {
+    var healthyChannel = new EmbeddedChannel();
+    Session nullChannelSession = null;
+    Session healthy = null;
+    try {
+      nullChannelSession = new Session(ctx.sessions().nextId(), null, Stage.GAME);
+      long nullAccountId = ctx.accounts().findOrCreate("timer-null-channel", "").id();
+      nullChannelSession.account("timer-null-channel");
+      nullChannelSession.accountId(nullAccountId);
+      var nullRole = ctx.characters().create(nullAccountId, 0, "空通道角色", 1);
+      expect(nullRole != null, "failed to create null-channel test character");
+      nullChannelSession.selectCharacter(nullRole);
+      ctx.sessions().add(nullChannelSession);
+
+      healthy = registerSession(ctx, healthyChannel, "timer-null-peer", "同伴正常角色");
+      drainPackets(healthyChannel);
+
+      int refreshed = DailyTimer.fire(ctx, ctx.features(), FRI_AT_CUT);
+      expect(
+          refreshed == 1,
+          "null-channel session must be safely skipped while healthy session refreshes, got "
+              + refreshed);
+      List<Packet> packets = drainPackets(healthyChannel);
+      expect(
+          countByOpcode(packets, 0x0069) == 1,
+          "healthy peer should receive strictly 1 0x0069, got " + countByOpcode(packets, 0x0069));
+    } finally {
+      if (nullChannelSession != null) {
+        ctx.sessions().remove(nullChannelSession);
+      }
+      if (healthy != null) {
+        ctx.sessions().remove(healthy);
+      }
+      healthyChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyEarlyWakeupReschedule() throws Exception {
+    Instant thuEarly1 = Instant.parse("2026-12-23T21:59:59.900Z"); // 2026-12-24 05:59:59.900+08:00
+    Instant thuEarly2 = Instant.parse("2026-12-23T21:59:59.960Z"); // 2026-12-24 05:59:59.960+08:00
+    Instant thuAtCut = Instant.parse("2026-12-23T22:00:00.000Z"); // 2026-12-24 06:00:00.000+08:00
+    LocalDate thuTarget = LocalDate.of(2026, 12, 24);
+
+    expect(
+        DailyTimer.delayMillisToDayStart(thuEarly1, thuTarget) == 100L,
+        "expected 100ms补齐 delay at 05:59:59.900+08:00, got "
+            + DailyTimer.delayMillisToDayStart(thuEarly1, thuTarget));
+    expect(
+        DailyTimer.delayMillisToDayStart(thuEarly2, thuTarget) == 40L,
+        "expected 40ms补齐 delay at 05:59:59.960+08:00, got "
+            + DailyTimer.delayMillisToDayStart(thuEarly2, thuTarget));
+
+    AtomicInteger clockReads = new AtomicInteger(0);
+    List<Instant> firedInstants = new CopyOnWriteArrayList<>();
+    CountDownLatch firedLatch = new CountDownLatch(1);
+    Runnable stop =
+        DailyTimer.scheduleAt(
+            firedAt -> {
+              firedInstants.add(firedAt);
+              firedLatch.countDown();
+            },
+            null,
+            () -> {
+              int step = clockReads.getAndIncrement();
+              if (step == 0) {
+                return thuEarly1;
+              }
+              if (step == 1) {
+                return thuEarly2;
+              }
+              return thuAtCut;
+            });
+    try {
+      expect(
+          firedLatch.await(3, TimeUnit.SECONDS),
+          "early-wakeup self-rescheduling timer did not fire after crossing 06:00:00");
+      expect(
+          clockReads.get() >= 3,
+          "expected at least 3 clock reads (initial + early reschedule + cut fire), got "
+              + clockReads.get());
+      expect(
+          firedInstants.size() == 1 && thuAtCut.equals(firedInstants.get(0)),
+          "expected single fire at Thursday 06:00:00, got " + firedInstants);
+      boolean weeklyReset =
+          DailyGrants.businessDay(firedInstants.get(0)).getDayOfWeek()
+              == DailyGrants.WEEKLY_RESET_DAY;
+      expect(weeklyReset, "fired Thursday 06:00:00 instant must trigger weeklyReset=true");
+    } finally {
+      stop.run();
+    }
+  }
+
+  private static void verifyExpiredTitleSweepEventLoopAndCharacterSwitch(GameContext ctx)
+      throws Exception {
+    DefaultEventLoopGroup group = new DefaultEventLoopGroup(2);
+    Channel serverChannel = null;
+    Channel clientChannel = null;
+    Session session = null;
+    try {
+      LocalAddress address =
+          new LocalAddress("daily-timer-title-sweep-" + System.nanoTime());
+      serverChannel =
+          new ServerBootstrap()
+              .group(group)
+              .channel(LocalServerChannel.class)
+              .childHandler(
+                  new ChannelInitializer<LocalChannel>() {
+                    @Override
+                    protected void initChannel(LocalChannel ch) {
+                      // Sink peer for LocalChannel loopback.
+                    }
+                  })
+              .bind(address)
+              .sync()
+              .channel();
+
+      List<Integer> outboundOpcodes = new CopyOnWriteArrayList<>();
+      AtomicReference<Boolean> seenInEventLoop = new AtomicReference<>(null);
+      AtomicReference<Thread> writeThread = new AtomicReference<>(null);
+      AtomicReference<CountDownLatch> opcode8002Latch =
+          new AtomicReference<>(new CountDownLatch(1));
+
+      clientChannel =
+          new Bootstrap()
+              .group(group)
+              .channel(LocalChannel.class)
+              .handler(
+                  new ChannelInitializer<LocalChannel>() {
+                    @Override
+                    protected void initChannel(LocalChannel ch) {
+                      ch.pipeline()
+                          .addFirst(
+                              "capture",
+                              new ChannelOutboundHandlerAdapter() {
+                                @Override
+                                public void write(
+                                    ChannelHandlerContext handlerCtx,
+                                    Object msg,
+                                    ChannelPromise promise)
+                                    throws Exception {
+                                  if (msg instanceof ByteBuf buf) {
+                                    byte[] bytes = new byte[buf.readableBytes()];
+                                    buf.getBytes(buf.readerIndex(), bytes);
+                                    for (int offset = 0; offset + 6 <= bytes.length; ) {
+                                      int length =
+                                          (bytes[offset] & 255)
+                                              | ((bytes[offset + 1] & 255) << 8);
+                                      if (length < 6 || length > bytes.length - offset) {
+                                        break;
+                                      }
+                                      int opcode =
+                                          (bytes[offset + 4] & 255)
+                                              | ((bytes[offset + 5] & 255) << 8);
+                                      outboundOpcodes.add(opcode);
+                                      if (opcode == 8002) {
+                                        seenInEventLoop.set(ch.eventLoop().inEventLoop());
+                                        writeThread.set(Thread.currentThread());
+                                        opcode8002Latch.get().countDown();
+                                      }
+                                      offset += length;
+                                    }
+                                  }
+                                  super.write(handlerCtx, msg, promise);
+                                }
+                              });
+                    }
+                  })
+              .connect(address)
+              .sync()
+              .channel();
+
+      expect(
+          !clientChannel.eventLoop().inEventLoop(),
+          "caller thread must not be the LocalChannel EventLoop thread");
+
+      session = new Session(ctx.sessions().nextId(), clientChannel, Stage.GAME);
+      long accountId = ctx.accounts().findOrCreate("title-evloop", "").id();
+      session.account("title-evloop");
+      session.accountId(accountId);
+      var roleA = ctx.characters().create(accountId, 0, "事件循环角色A", 1);
+      var roleB = ctx.characters().create(accountId, 1, "事件循环角色B", 1);
+      var roleC = ctx.characters().create(accountId, 2, "事件循环角色C", 1);
+      expect(roleA != null && roleB != null && roleC != null, "failed to create eventloop test roles");
+
+      long baseNow = Instant.now().getEpochSecond();
+      long timedExpiry = baseNow + 3600L;
+      seedTitleDataForSweep(ctx.database(), roleA.id(), roleB.id(), timedExpiry);
+      TitleSelection.setAt(ctx.database(), roleA.id(), 0, "Sweep_Timed", baseNow);
+      TitleSelection.setAt(ctx.database(), roleB.id(), 0, "Sweep_Timed", baseNow);
+
+      // Part A: Sweep from non-EventLoop thread must publish 8002 on channel.eventLoop().
+      session.selectCharacter(roleA);
+      ctx.sessions().add(session);
+      int refreshedA = DailyTimer.sweepExpiredTitles(ctx, Instant.ofEpochSecond(timedExpiry + 10L));
+      expect(refreshedA == 1, "expected 1 session scheduled for title expiry publish, got " + refreshedA);
+      expect(
+          opcode8002Latch.get().await(3, TimeUnit.SECONDS),
+          "timed out waiting for EventLoop 8002 publish");
+      expect(
+          Boolean.TRUE.equals(seenInEventLoop.get())
+              && writeThread.get() != null
+              && writeThread.get() != Thread.currentThread(),
+          "8002 publish must run on channel.eventLoop() thread, thread=" + writeThread.get());
+
+      // Part B: If characterId switches before EventLoop callback executes, publish must be skipped.
+      outboundOpcodes.clear();
+      session.selectCharacter(roleB);
+      CountDownLatch eventLoopBlocked = new CountDownLatch(1);
+      CountDownLatch releaseEventLoop = new CountDownLatch(1);
+      clientChannel
+          .eventLoop()
+          .execute(
+              () -> {
+                eventLoopBlocked.countDown();
+                try {
+                  releaseEventLoop.await(3, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                  Thread.currentThread().interrupt();
+                }
+              });
+      expect(
+          eventLoopBlocked.await(3, TimeUnit.SECONDS),
+          "timed out waiting for EventLoop barrier");
+
+      int refreshedB = DailyTimer.sweepExpiredTitles(ctx, Instant.ofEpochSecond(timedExpiry + 10L));
+      expect(refreshedB == 1, "expected 1 session scheduled for roleB prune, got " + refreshedB);
+      session.selectCharacter(roleC);
+      releaseEventLoop.countDown();
+      clientChannel.eventLoop().submit(() -> {}).sync();
+
+      expect(
+          !outboundOpcodes.contains(8002),
+          "switched character must skip stale 8002 publish, saw opcodes=" + outboundOpcodes);
+    } finally {
+      if (session != null) {
+        ctx.sessions().remove(session);
+      }
+      if (clientChannel != null) {
+        clientChannel.close().syncUninterruptibly();
+      }
+      if (serverChannel != null) {
+        serverChannel.close().syncUninterruptibly();
+      }
+      group.shutdownGracefully().syncUninterruptibly();
     }
   }
 
@@ -503,6 +788,30 @@ public final class DailyTimerResetPushRegression {
       }
     }
     return packets;
+  }
+
+  private static int countByOpcode(List<Packet> packets, int opcode) {
+    int count = 0;
+    for (Packet packet : packets) {
+      if (packet.opcode() == opcode) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  private static String[] queryCharacterDailyRecord(Database db, long characterId)
+      throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT revive_daily_date, daily_time FROM game_character WHERE id=?")) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        expect(rs.next(), "character row missing for id=" + characterId);
+        return new String[] {rs.getString(1), rs.getString(2)};
+      }
+    }
   }
 
   private static Packet findLastByOpcode(List<Packet> packets, int opcode) {
