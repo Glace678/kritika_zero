@@ -202,17 +202,34 @@ public final class L011SoulPassiveBonusEngine {
     return val == null ? "" : val.trim();
   }
 
+  static String resolveSetKey(Connection connection, String kind) throws SQLException {
+    boolean hasSoulInfo =
+        connection != null && L011SoulBonusCache.tableExists(connection, "SoulInfo");
+    String setCol = null;
+    if (hasSoulInfo) {
+      Set<String> infoCols = L011SoulEquipSetStore.readColumns(connection, "SoulInfo");
+      setCol =
+          L011SoulEquipSetStore.pickColumn(
+              infoCols, "SetId", "SoulSetId", "CategorySetId", "Category");
+    }
+    return resolveSetKey(connection, hasSoulInfo, setCol, kind);
+  }
+
+  static String resolveSetKeyFallback(String kind) {
+    int idx = kind == null ? -1 : kind.lastIndexOf('_');
+    if (idx > 0) {
+      return kind.substring(0, idx);
+    }
+    return kind == null ? "" : kind.trim();
+  }
+
   private static String resolveSetKey(
       Connection connection, boolean hasSoulInfo, String setCol, String kind) throws SQLException {
     String explicit = readInfoColumn(connection, hasSoulInfo, setCol, kind);
     if (!explicit.isBlank()) {
       return explicit;
     }
-    int idx = kind == null ? -1 : kind.lastIndexOf('_');
-    if (idx > 0) {
-      return kind.substring(0, idx);
-    }
-    return kind == null ? "" : kind.trim();
+    return resolveSetKeyFallback(kind);
   }
 
   private static void accumulateStoneBonuses(
@@ -272,6 +289,33 @@ public final class L011SoulPassiveBonusEngine {
       applySetResonanceTiers(
           connection, hasCatalog, entry.getKey(), entry.getValue(), resonanceBonuses, activeTiers);
     }
+  }
+
+  static Map<String, Double> computeSetResonanceBonuses(
+      Connection connection, String setKey, int pieceCount) throws SQLException {
+    if (setKey == null || setKey.isBlank() || pieceCount < RESONANCE_THRESHOLDS[0]) {
+      return Map.of();
+    }
+    boolean hasCatalog =
+        connection != null && L011SoulBonusCache.tableExists(connection, "SoulCategorySetList");
+    Map<String, Double> resonanceBonuses = new LinkedHashMap<>();
+    Set<String> activeTiers = new LinkedHashSet<>();
+    applySetResonanceTiers(
+        connection, hasCatalog, setKey, pieceCount, resonanceBonuses, activeTiers);
+    return Collections.unmodifiableMap(resonanceBonuses);
+  }
+
+  static Map<String, Double> computeDefaultSetResonanceBonuses(int pieceCount) {
+    if (pieceCount < RESONANCE_THRESHOLDS[0]) {
+      return Map.of();
+    }
+    Map<String, Double> resonanceBonuses = new LinkedHashMap<>();
+    for (int threshold : RESONANCE_THRESHOLDS) {
+      if (pieceCount >= threshold) {
+        mergeInto(resonanceBonuses, defaultResonanceTierBonus(threshold));
+      }
+    }
+    return Collections.unmodifiableMap(resonanceBonuses);
   }
 
   private static void applySetResonanceTiers(

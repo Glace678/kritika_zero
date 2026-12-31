@@ -234,29 +234,53 @@ public final class L011SoulEquipSetStore {
       throws SQLException {
     require(db != null && owner > 0 && pageIndex >= 0, "invalid query parameters");
     try (Connection connection = db.open()) {
-      if (!L011SoulBonusCache.tableExists(connection, "l011_soul_equip_slot")
-          || !L011SoulBonusCache.tableExists(connection, "p9_souls")) {
-        return List.of();
-      }
-      List<EquippedSlot> out = new ArrayList<>();
-      String sql =
-          "SELECT sl.page_index, sl.equip_slot, sl.oid, sl.series_key, s.kind, s.lvl"
-              + " FROM l011_soul_equip_slot sl"
-              + " JOIN p9_souls s ON s.owner = sl.owner AND s.oid = sl.oid"
-              + " WHERE sl.owner = ? AND sl.page_index = ? ORDER BY sl.equip_slot ASC";
-      try (PreparedStatement ps = connection.prepareStatement(sql)) {
-        ps.setLong(1, owner);
-        ps.setInt(2, pageIndex);
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            out.add(new EquippedSlot(
-                rs.getInt(1), rs.getInt(2), rs.getLong(3),
-                rs.getString(4), rs.getString(5), rs.getInt(6)));
+      return listEquippedSlots(connection, owner, pageIndex);
+    }
+  }
+
+  static List<EquippedSlot> listEquippedSlots(Connection connection, long owner, int pageIndex)
+      throws SQLException {
+    require(connection != null && owner > 0 && pageIndex >= 0, "invalid query parameters");
+    if (!L011SoulBonusCache.tableExists(connection, "l011_soul_equip_slot")
+        || !L011SoulBonusCache.tableExists(connection, "p9_souls")) {
+      return List.of();
+    }
+    List<EquippedSlot> out = new ArrayList<>();
+    Set<Long> seenOids = new HashSet<>();
+    Set<String> seenSeries = new HashSet<>();
+    String sql =
+        "SELECT sl.page_index, sl.equip_slot, sl.oid, sl.series_key, s.kind, s.lvl"
+            + " FROM l011_soul_equip_slot sl"
+            + " JOIN p9_souls s ON s.owner = sl.owner AND s.oid = sl.oid"
+            + " WHERE sl.owner = ? AND sl.page_index = ? AND s.identified = 1"
+            + " ORDER BY sl.equip_slot ASC";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      ps.setInt(2, pageIndex);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          long oid = rs.getLong(3);
+          String seriesKey = rs.getString(4);
+          if (!seenOids.add(oid) || !seenSeries.add(seriesKey)) {
+            continue;
           }
+          out.add(
+              new EquippedSlot(
+                  rs.getInt(1), rs.getInt(2), oid, seriesKey, rs.getString(5), rs.getInt(6)));
         }
       }
-      return Collections.unmodifiableList(out);
     }
+    return Collections.unmodifiableList(out);
+  }
+
+  static boolean hasEquipPageState(Connection connection, long owner) throws SQLException {
+    if (L011SoulBonusCache.tableExists(connection, "l011_soul_active_page")
+        && count(connection, "SELECT count(*) FROM l011_soul_active_page WHERE owner=?", owner)
+            > 0) {
+      return true;
+    }
+    return L011SoulBonusCache.tableExists(connection, "l011_soul_equip_slot")
+        && count(connection, "SELECT count(*) FROM l011_soul_equip_slot WHERE owner=?", owner) > 0;
   }
 
   private static void validatePageAndSlot(

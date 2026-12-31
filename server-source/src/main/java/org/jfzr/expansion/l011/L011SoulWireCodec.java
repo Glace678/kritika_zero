@@ -266,10 +266,9 @@ public final class L011SoulWireCodec {
 
   public static Packet projectPartialListPlayersEquipSouls(
       Connection conn, String accountId, String playerId, long owner) throws SQLException {
-    List<L011SoulOptionStore.PersistedSoul> persisted =
-        L011SoulOptionStore.loadEquippedSouls(conn, owner);
+    List<L011SoulOptionStore.PersistedSoul> persisted = loadProjectedEquippedSouls(conn, owner);
     List<SoulRecord> equipSouls = persisted.stream().map(SoulRecord::fromPersisted).toList();
-    List<SoulEquipSetRecord> sets = deriveEquipSets(persisted);
+    List<SoulEquipSetRecord> sets = deriveEquipSets(conn, persisted);
     return encodePartialListPlayersEquipSoulsPacket(accountId, playerId, equipSouls, sets);
   }
 
@@ -282,43 +281,106 @@ public final class L011SoulWireCodec {
 
   public static Packet projectChangeSoulEquipSets(
       Connection conn, String playerId, int serial, long owner) throws SQLException {
-    List<L011SoulOptionStore.PersistedSoul> persisted =
-        L011SoulOptionStore.loadEquippedSouls(conn, owner);
-    List<SoulEquipSetRecord> sets = deriveEquipSets(persisted);
+    List<L011SoulOptionStore.PersistedSoul> persisted = loadProjectedEquippedSouls(conn, owner);
+    List<SoulEquipSetRecord> sets = deriveEquipSets(conn, persisted);
     return encodeChangeSoulEquipSetsPacket(playerId, serial, sets);
   }
 
+  private static List<L011SoulOptionStore.PersistedSoul> loadProjectedEquippedSouls(
+      Connection conn, long owner) throws SQLException {
+    if (!L011SoulBonusCache.tableExists(conn, "l011_soul_equip_slot")) {
+      return L011SoulOptionStore.loadEquippedSouls(conn, owner);
+    }
+    int activePage = L011SoulEquipSetStore.activePage(conn, owner);
+    List<L011SoulEquipSetStore.EquippedSlot> slots =
+        L011SoulEquipSetStore.listEquippedSlots(conn, owner, activePage);
+    if (slots.isEmpty()) {
+      if (L011SoulEquipSetStore.hasEquipPageState(conn, owner)) {
+        return List.of();
+      }
+      return L011SoulOptionStore.loadEquippedSouls(conn, owner);
+    }
+    Map<Long, List<L011SoulOptionStore.SoulOption>> optionsByOid =
+        L011SoulOptionStore.loadOptionsByOwner(conn, owner);
+    List<L011SoulOptionStore.PersistedSoul> projected = new ArrayList<>(slots.size());
+    for (L011SoulEquipSetStore.EquippedSlot slot : slots) {
+      projected.add(
+          new L011SoulOptionStore.PersistedSoul(
+              slot.oid(),
+              owner,
+              slot.kind(),
+              slot.level(),
+              true,
+              true,
+              optionsByOid.getOrDefault(slot.oid(), List.of())));
+    }
+    return List.copyOf(projected);
+  }
+
   /**
-   * Derives active {@link SoulEquipSetRecord} entries from persisted equipped souls by grouping
-   * them by kind prefix/name and aggregating their identified options.
+   * Derives active {@link SoulEquipSetRecord} entries using {@link L011SoulPassiveBonusEngine} set
+   * key resolution and 2/4/6-piece resonance calculation.
+   */
+  public static List<SoulEquipSetRecord> deriveEquipSets(
+      Connection conn, List<L011SoulOptionStore.PersistedSoul> equippedSouls) throws SQLException {
+    if (equippedSouls == null || equippedSouls.isEmpty()) {
+      return List.of();
+    }
+    Map<String, Integer> countsBySet = new LinkedHashMap<>();
+    for (L011SoulOptionStore.PersistedSoul soul : equippedSouls) {
+      String setId = L011SoulPassiveBonusEngine.resolveSetKey(conn, soul.kind());
+      if (setId != null && !setId.isBlank()) {
+        countsBySet.merge(setId, 1, Integer::sum);
+      }
+    }
+    List<SoulEquipSetRecord> sets = new ArrayList<>(countsBySet.size());
+    for (Map.Entry<String, Integer> entry : countsBySet.entrySet()) {
+      Map<String, Double> resonance =
+          L011SoulPassiveBonusEngine.computeSetResonanceBonuses(
+              conn, entry.getKey(), entry.getValue());
+      sets.add(
+          new SoulEquipSetRecord(entry.getKey(), entry.getValue(), toOptionRecords(resonance)));
+    }
+    return List.copyOf(sets);
+  }
+
+  /**
+   * In-memory fallback overload deriving active {@link SoulEquipSetRecord} entries using prefix set
+   * key resolution and default 2/4/6-piece resonance bonuses.
    */
   public static List<SoulEquipSetRecord> deriveEquipSets(
       List<L011SoulOptionStore.PersistedSoul> equippedSouls) {
     if (equippedSouls == null || equippedSouls.isEmpty()) {
       return List.of();
     }
-    Map<String, List<L011SoulOptionStore.PersistedSoul>> bySet = new LinkedHashMap<>();
+    Map<String, Integer> countsBySet = new LinkedHashMap<>();
     for (L011SoulOptionStore.PersistedSoul soul : equippedSouls) {
-      String setId = "SoulSet_" + soul.kind();
-      bySet.computeIfAbsent(setId, ignored -> new ArrayList<>()).add(soul);
+      String setId = L011SoulPassiveBonusEngine.resolveSetKeyFallback(soul.kind());
+      if (setId != null && !setId.isBlank()) {
+        countsBySet.merge(setId, 1, Integer::sum);
+      }
     }
-    List<SoulEquipSetRecord> sets = new ArrayList<>(bySet.size());
-    for (Map.Entry<String, List<L011SoulOptionStore.PersistedSoul>> entry : bySet.entrySet()) {
-      Map<String, Double> mergedStats = new LinkedHashMap<>();
-      for (L011SoulOptionStore.PersistedSoul soul : entry.getValue()) {
-        for (L011SoulOptionStore.SoulOption opt : soul.options()) {
-          mergedStats.merge(opt.statKey(), opt.statValue(), Double::sum);
-        }
-      }
-      List<SoulOptionRecord> bonuses = new ArrayList<>(mergedStats.size());
-      for (Map.Entry<String, Double> stat : mergedStats.entrySet()) {
-        bonuses.add(
-            new SoulOptionRecord(
-                stat.getKey(), DEFAULT_INCREASE_TYPE, stat.getValue().floatValue(), 0.0f));
-      }
-      sets.add(new SoulEquipSetRecord(entry.getKey(), entry.getValue().size(), bonuses));
+    List<SoulEquipSetRecord> sets = new ArrayList<>(countsBySet.size());
+    for (Map.Entry<String, Integer> entry : countsBySet.entrySet()) {
+      Map<String, Double> resonance =
+          L011SoulPassiveBonusEngine.computeDefaultSetResonanceBonuses(entry.getValue());
+      sets.add(
+          new SoulEquipSetRecord(entry.getKey(), entry.getValue(), toOptionRecords(resonance)));
     }
     return List.copyOf(sets);
+  }
+
+  private static List<SoulOptionRecord> toOptionRecords(Map<String, Double> stats) {
+    if (stats == null || stats.isEmpty()) {
+      return List.of();
+    }
+    List<SoulOptionRecord> bonuses = new ArrayList<>(stats.size());
+    for (Map.Entry<String, Double> stat : stats.entrySet()) {
+      bonuses.add(
+          new SoulOptionRecord(
+              stat.getKey(), DEFAULT_INCREASE_TYPE, stat.getValue().floatValue(), 0.0f));
+    }
+    return List.copyOf(bonuses);
   }
 
   // ---- Low-level Apple::Soul / Apple::SoulEquipSet / Apple::IncreaseStatus wire helpers ----
