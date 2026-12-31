@@ -169,9 +169,22 @@ final class WaterZoneJsonCursor {
     if (length - cursor < 4) {
       throw new IllegalArgumentException("bad unicode");
     }
-    char value = (char) Integer.parseInt(json, cursor, cursor + 4, 16);
+    int value = 0;
+    for (int i = 0; i < 4; i++) {
+      char ch = json.charAt(cursor + i);
+      if (!isHexDigit(ch)) {
+        throw new IllegalArgumentException("bad unicode");
+      }
+      value = (value << 4) | Character.digit(ch, 16);
+    }
     cursor += 4;
-    return value;
+    return (char) value;
+  }
+
+  private static boolean isHexDigit(char ch) {
+    return (ch >= '0' && ch <= '9')
+        || (ch >= 'a' && ch <= 'f')
+        || (ch >= 'A' && ch <= 'F');
   }
 
   void lit(String word) {
