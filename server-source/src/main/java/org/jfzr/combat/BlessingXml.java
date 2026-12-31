@@ -5,6 +5,7 @@
 package org.jfzr.combat;
 
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -31,7 +32,9 @@ final class BlessingXml {
       throws Exception {
     require(file.matches("[A-Za-z0-9_/]+[.]xml"));
     Path path = base.resolve(file).normalize();
-    require(path.startsWith(base) && path.equals(path.toRealPath()) && Files.isRegularFile(path));
+    require(path.startsWith(base)
+        && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
+        && path.equals(path.toRealPath()));
     require(Files.size(path) <= 8L * 1024 * 1024);
     Element parent = only(CombatXml.load(path), collection);
     var rows = CombatXml.children(parent, "item").stream()
