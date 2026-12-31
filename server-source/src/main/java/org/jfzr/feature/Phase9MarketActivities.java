@@ -191,32 +191,60 @@ final class Phase9MarketActivities {
 
   private static boolean tryGiveRewardInventory(
       Connection connection, long owner, String item, int n) throws Exception {
-    Savepoint sp = connection.setSavepoint("p9_mkt_inv");
+    execSavepoint(connection, "SAVEPOINT p9_mkt_inv");
     try {
       RewardInventory.give(connection, owner, item, n);
-      connection.releaseSavepoint(sp);
+      execSavepoint(connection, "RELEASE SAVEPOINT p9_mkt_inv");
       return true;
     } catch (RewardInventory.Full full) {
-      connection.rollback(sp);
-      connection.releaseSavepoint(sp);
+      rollbackAndReleaseSavepoint(connection, "p9_mkt_inv");
       return false;
+    } catch (Throwable ex) {
+      rollbackAndReleaseSavepoint(connection, "p9_mkt_inv", ex);
+      throw ex;
     }
   }
 
   private static boolean tryGiveBridgeInventory(
       Connection connection, long owner, String item, int n) throws Exception {
-    Savepoint sp = connection.setSavepoint("p9_mkt_bridge");
+    execSavepoint(connection, "SAVEPOINT p9_mkt_bridge");
     try {
       HomesteadInventoryBridge.grantItem(connection, owner, item, defaultTabCode(item), "LOW", n);
-      connection.releaseSavepoint(sp);
+      execSavepoint(connection, "RELEASE SAVEPOINT p9_mkt_bridge");
       return true;
-    } catch (IllegalArgumentException full) {
-      if (full.getMessage() == null || !full.getMessage().startsWith("INVENTORY_FULL")) {
-        throw full;
+    } catch (IllegalArgumentException ex) {
+      if (ex.getMessage() != null && ex.getMessage().startsWith("INVENTORY_FULL")) {
+        rollbackAndReleaseSavepoint(connection, "p9_mkt_bridge");
+        return false;
       }
-      connection.rollback(sp);
-      connection.releaseSavepoint(sp);
-      return false;
+      rollbackAndReleaseSavepoint(connection, "p9_mkt_bridge", ex);
+      throw ex;
+    } catch (Throwable ex) {
+      rollbackAndReleaseSavepoint(connection, "p9_mkt_bridge", ex);
+      throw ex;
+    }
+  }
+
+  private static void execSavepoint(Connection connection, String sql) throws SQLException {
+    try (Statement st = connection.createStatement()) {
+      st.execute(sql);
+    }
+  }
+
+  private static void rollbackAndReleaseSavepoint(Connection connection, String name)
+      throws SQLException {
+    execSavepoint(connection, "ROLLBACK TO SAVEPOINT " + name);
+    execSavepoint(connection, "RELEASE SAVEPOINT " + name);
+  }
+
+  private static void rollbackAndReleaseSavepoint(
+      Connection connection, String name, Throwable primary) {
+    try {
+      rollbackAndReleaseSavepoint(connection, name);
+    } catch (Throwable cleanupEx) {
+      if (cleanupEx != primary) {
+        primary.addSuppressed(cleanupEx);
+      }
     }
   }
 
@@ -283,6 +311,8 @@ final class Phase9MarketActivities {
     return TradeModels.tableExists(connection, "character_inventory")
         && TradeModels.tableExists(connection, "inventory_tab_map")
         && TradeModels.tableExists(connection, "ItemInfo")
+        && TradeModels.tableExists(connection, "character_inventory_expansion")
+        && TradeModels.tableExists(connection, "InventoryExtendLevelInfo")
         && TradeModels.columnExists(connection, "character_inventory", "slot_key")
         && TradeModels.columnExists(connection, "character_inventory", "item_serial")
         && TradeModels.columnExists(connection, "ItemInfo", "row_id")
