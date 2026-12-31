@@ -67,8 +67,19 @@ final class ConsoleData {
   void recordSecurityDenial(
       String ip, String actor, AdminAuth.Role role, String actionName, int status)
       throws Exception {
+    recordSecurityDenial(ip, actor, role, actionName, status, false);
+  }
+
+  void recordSecurityDenial(
+      String ip,
+      String actor,
+      AdminAuth.Role role,
+      String actionName,
+      int status,
+      boolean authenticated)
+      throws Exception {
     if (gm != null) {
-      gm.recordSecurityDenial(ip, actor, role, actionName, status);
+      gm.recordSecurityDenial(ip, actor, role, actionName, status, authenticated);
       return;
     }
     String safeIp = GmDataOperations.sanitizeLabel(ip, 45);
@@ -78,7 +89,7 @@ final class ConsoleData {
       safeAction = "unknown";
     }
     String key = safeIp + ":" + safeActor + ":" + safeAction + ":" + status;
-    if (readOnlyDeniedThrottle.acquire(key, System.nanoTime()) < 0L) {
+    if (readOnlyDeniedThrottle.acquire(key, System.nanoTime(), authenticated) < 0L) {
       return;
     }
     String event = status == 403 ? "access_denied" : "auth_denied";
