@@ -48,33 +48,42 @@ public final class GuildRankStore {
     if (dao == null || guildId <= 0L || durationMs <= 0L) {
       return;
     }
+    dao.runAtomic(true, conn -> {
+      recordStageClearAtomic(conn, guildId, stageHash, stageId, durationMs, players, achievedAt);
+      return null;
+    });
+  }
+
+  public static void recordStageClearAtomic(
+      Connection conn, long guildId, int stageHash, String stageId,
+      long durationMs, String players, long achievedAt) throws SQLException {
+    if (conn == null || guildId <= 0L || durationMs <= 0L) {
+      return;
+    }
     String safeStage = stageId == null ? "" : stageId;
     int resolvedHash = stageHash != 0 ? stageHash : OpcodeHash.hash16(safeStage);
     String safePlayers = players == null ? "" : players;
     long ts = achievedAt > 0L ? achievedAt : System.currentTimeMillis();
-    dao.runAtomic(true, conn -> {
-      GuildCompetitionStore.ensureSchema(conn);
-      String sql = "INSERT INTO guild_stage_clear_record("
-          + "guild_id,stage_hash,stage_id,best_duration_ms,players,achieved_at) "
-          + "VALUES(?,?,?,?,?,?) ON CONFLICT(guild_id,stage_hash) DO UPDATE SET "
-          + "stage_id=CASE WHEN excluded.stage_id<>'' THEN excluded.stage_id ELSE stage_id END, "
-          + "best_duration_ms=CASE WHEN excluded.best_duration_ms < best_duration_ms "
-          + "THEN excluded.best_duration_ms ELSE best_duration_ms END, "
-          + "players=CASE WHEN excluded.best_duration_ms < best_duration_ms "
-          + "THEN excluded.players ELSE players END, "
-          + "achieved_at=CASE WHEN excluded.best_duration_ms < best_duration_ms "
-          + "THEN excluded.achieved_at ELSE achieved_at END";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, guildId);
-        ps.setInt(2, resolvedHash);
-        ps.setString(3, safeStage);
-        ps.setLong(4, durationMs);
-        ps.setString(5, safePlayers);
-        ps.setLong(6, ts);
-        ps.executeUpdate();
-      }
-      return null;
-    });
+    GuildCompetitionStore.ensureSchema(conn);
+    String sql = "INSERT INTO guild_stage_clear_record("
+        + "guild_id,stage_hash,stage_id,best_duration_ms,players,achieved_at) "
+        + "VALUES(?,?,?,?,?,?) ON CONFLICT(guild_id,stage_hash) DO UPDATE SET "
+        + "stage_id=CASE WHEN excluded.stage_id<>'' THEN excluded.stage_id ELSE stage_id END, "
+        + "best_duration_ms=CASE WHEN excluded.best_duration_ms < best_duration_ms "
+        + "THEN excluded.best_duration_ms ELSE best_duration_ms END, "
+        + "players=CASE WHEN excluded.best_duration_ms < best_duration_ms "
+        + "THEN excluded.players ELSE players END, "
+        + "achieved_at=CASE WHEN excluded.best_duration_ms < best_duration_ms "
+        + "THEN excluded.achieved_at ELSE achieved_at END";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, guildId);
+      ps.setInt(2, resolvedHash);
+      ps.setString(3, safeStage);
+      ps.setLong(4, durationMs);
+      ps.setString(5, safePlayers);
+      ps.setLong(6, ts);
+      ps.executeUpdate();
+    }
   }
 
   public static void addMemberWeeklyWarPoint(
@@ -82,25 +91,36 @@ public final class GuildRankStore {
     if (dao == null || guildId <= 0L || characterId <= 0L || delta <= 0L) {
       return;
     }
-    String safeWeek = weekKey == null || weekKey.isBlank() ? currentWeekKey() : weekKey;
+    long now = System.currentTimeMillis();
     dao.runAtomic(true, conn -> {
-      GuildCompetitionStore.ensureSchema(conn);
-      String sql = "INSERT INTO guild_member_weekly_war("
-          + "week_key,guild_id,character_id,weekly_contribution_war_point,updated_at) "
-          + "VALUES(?,?,?,?,?) ON CONFLICT(week_key,guild_id,character_id) DO UPDATE SET "
-          + "weekly_contribution_war_point="
-          + "weekly_contribution_war_point+excluded.weekly_contribution_war_point, "
-          + "updated_at=excluded.updated_at";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setString(1, safeWeek);
-        ps.setLong(2, guildId);
-        ps.setLong(3, characterId);
-        ps.setLong(4, delta);
-        ps.setLong(5, System.currentTimeMillis());
-        ps.executeUpdate();
-      }
+      addMemberWeeklyWarPointAtomic(conn, weekKey, guildId, characterId, delta, now);
       return null;
     });
+  }
+
+  public static void addMemberWeeklyWarPointAtomic(
+      Connection conn, String weekKey, long guildId, long characterId, long delta, long nowMs)
+      throws SQLException {
+    if (conn == null || guildId <= 0L || characterId <= 0L || delta <= 0L) {
+      return;
+    }
+    String safeWeek = weekKey == null || weekKey.isBlank() ? currentWeekKey() : weekKey;
+    long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
+    GuildCompetitionStore.ensureSchema(conn);
+    String sql = "INSERT INTO guild_member_weekly_war("
+        + "week_key,guild_id,character_id,weekly_contribution_war_point,updated_at) "
+        + "VALUES(?,?,?,?,?) ON CONFLICT(week_key,guild_id,character_id) DO UPDATE SET "
+        + "weekly_contribution_war_point="
+        + "weekly_contribution_war_point+excluded.weekly_contribution_war_point, "
+        + "updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, safeWeek);
+      ps.setLong(2, guildId);
+      ps.setLong(3, characterId);
+      ps.setLong(4, delta);
+      ps.setLong(5, ts);
+      ps.executeUpdate();
+    }
   }
 
   public static List<StageClearRankRow> loadStageClearTops(Connection conn) throws SQLException {
