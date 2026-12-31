@@ -19,6 +19,7 @@ public final class L004GuildScoreAttributionStore {
   public static final String TABLE_LEGACY_COMP = "p12_guild_competition";
   public static final String MODE_GUILD_BOSS = "GUILD_BOSS";
   public static final String MODE_GUILD_COMPETITION = "COMPETITION";
+  public static final String MODE_GUILD_WAR_POINT = "WAR_POINT";
   public static final String DEFAULT_SEASON_KEY = "CURRENT";
 
   private static final Set<String> ALLOWED_INSPECT_TABLES = Set.of(

@@ -7,6 +7,7 @@
 package org.jfzr.expansion.l004;
 
 import java.util.List;
+import org.jfzr.expansion.l004.L004PageGuard.PageWindow;
 
 public final class L004WorldBossModels {
   private L004WorldBossModels() {}
@@ -71,6 +72,46 @@ public final class L004WorldBossModels {
 
     public static ContributionResponseView empty(int type) {
       return new ContributionResponseView(type, List.of(), List.of());
+    }
+  }
+
+  public record GuildSnapshotPage(
+      List<GuildSnapshotEntry> entries,
+      PageWindow window,
+      long totalCount,
+      long totalPages) {
+    public GuildSnapshotPage {
+      entries = entries == null ? List.of() : List.copyOf(entries);
+    }
+
+    public static GuildSnapshotPage empty(int pageSize) {
+      return new GuildSnapshotPage(List.of(), L004PageGuard.clampWindow(1, pageSize, 0L), 0L, 0L);
+    }
+  }
+
+  public record ContributionPageView(
+      int type,
+      List<IndividualRankEntry> playerRanks,
+      PageWindow playerWindow,
+      long playerTotalCount,
+      long playerTotalPages,
+      List<GuildSnapshotEntry> guildRanks,
+      PageWindow guildWindow,
+      long guildTotalCount,
+      long guildTotalPages) {
+    public ContributionPageView {
+      playerRanks = playerRanks == null ? List.of() : List.copyOf(playerRanks);
+      guildRanks = guildRanks == null ? List.of() : List.copyOf(guildRanks);
+    }
+
+    public static ContributionPageView empty(int type, int pageSize) {
+      PageWindow emptyWindow = L004PageGuard.clampWindow(1, pageSize, 0L);
+      return new ContributionPageView(
+          type, List.of(), emptyWindow, 0L, 0L, List.of(), emptyWindow, 0L, 0L);
+    }
+
+    public ContributionResponseView toResponseView() {
+      return new ContributionResponseView(type, playerRanks, guildRanks);
     }
   }
 }

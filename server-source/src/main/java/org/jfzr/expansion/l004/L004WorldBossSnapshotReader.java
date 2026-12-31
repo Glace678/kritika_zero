@@ -18,12 +18,15 @@ import java.util.Optional;
 import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.expansion.l004.L004PageGuard.L004PageRequest;
+import org.jfzr.expansion.l004.L004PageGuard.PageWindow;
+import org.jfzr.expansion.l004.L004WorldBossModels.ContributionPageView;
 import org.jfzr.expansion.l004.L004WorldBossModels.ContributionResponseView;
 import org.jfzr.expansion.l004.L004WorldBossModels.GuildSnapshotEntry;
+import org.jfzr.expansion.l004.L004WorldBossModels.GuildSnapshotPage;
 import org.jfzr.expansion.l004.L004WorldBossModels.IndividualRankEntry;
 import org.jfzr.expansion.l004.L004WorldBossModels.WorldBossResultView;
 import org.jfzr.protocol.Packet;
-import org.jfzr.protocol.PacketReader;
 import org.jfzr.world.zenithboss.WorldBossService;
 
 public final class L004WorldBossSnapshotReader {
@@ -81,11 +84,20 @@ public final class L004WorldBossSnapshotReader {
     if (overrides == null) {
       return;
     }
-    int type = readOptionalU32(requestBody);
-    ContributionResponseView view = readContribution(db, type, MAX_CONTRIB_LIST_SIZE, now);
-    overrides.put("Type", view.type());
-    overrides.put("PlayerRank", L004WireCodec.toIndividualContainerPayload(view.playerRanks()));
-    overrides.put("GuildRank", L004WireCodec.toGuildContainerPayload(view.guildRanks()));
+    int type = L004PageGuard.readOptionalInt(requestBody, 0, 0);
+    L004PageRequest req = L004PageRequest.fromPacketBody(requestBody, 4, 8);
+    ContributionPageView page = readContributionPage(db, type, req, now);
+    boolean playerOnly = page.type() == 1;
+    overrides.put("Result", 0);
+    overrides.put("Type", page.type());
+    overrides.put("PlayerRank", L004WireCodec.toIndividualContainerPayload(page.playerRanks()));
+    overrides.put("GuildRank", L004WireCodec.toGuildContainerPayload(page.guildRanks()));
+    overrides.put("PlayerTotalCount", page.playerTotalCount());
+    overrides.put("GuildTotalCount", page.guildTotalCount());
+    overrides.put("PageIndex", (long) (playerOnly
+        ? page.playerWindow().pageIndex()
+        : page.guildWindow().pageIndex()));
+    overrides.put("PageCount", playerOnly ? page.playerTotalPages() : page.guildTotalPages());
   }
 
   public static WorldBossResultView readWorldBossResult(
@@ -112,26 +124,54 @@ public final class L004WorldBossSnapshotReader {
 
   public static ContributionResponseView readContribution(
       Database db, int type, int limit, Instant now) {
+    return readContribution(db, type, L004PageRequest.of(1, limit), now);
+  }
+
+  public static ContributionResponseView readContribution(
+      Database db, int type, L004PageRequest request, Instant now) {
+    return readContributionPage(db, type, request, now).toResponseView();
+  }
+
+  public static ContributionPageView readContributionPage(
+      Database db, int type, L004PageRequest request, Instant now) {
+    int safeSize = request == null
+        ? L004PageGuard.DEFAULT_PAGE_SIZE
+        : L004PageGuard.clampPageSize(request.requestedPageSize());
     if (db == null) {
-      return ContributionResponseView.empty(type);
+      return ContributionPageView.empty(type, safeSize);
     }
-    int safeLimit = Math.max(1, Math.min(MAX_CONTRIB_LIST_SIZE, limit));
     Instant clock = now == null ? Instant.now() : now;
     try {
       Optional<WorldBossService.BossInstance> opt = loadLatestInstance(db, clock);
       if (opt.isEmpty()) {
-        return ContributionResponseView.empty(type);
+        return ContributionPageView.empty(type, safeSize);
       }
       WorldBossService.BossInstance inst = opt.get();
-      List<IndividualRankEntry> players = type == 2
-          ? List.of()
-          : readIndividualRankings(db, inst.instanceId(), safeLimit);
-      List<GuildSnapshotEntry> guilds = type == 1
-          ? List.of()
-          : sliceGuilds(L004WorldBossSnapshotStore.readGuildRankings(db, inst, clock), safeLimit);
-      return new ContributionResponseView(type, players, guilds);
+      IndividualPageSlice players = type == 2
+          ? IndividualPageSlice.empty(safeSize)
+          : readIndividualPage(db, inst.instanceId(), request, safeSize);
+      GuildSnapshotPage guilds = type == 1
+          ? GuildSnapshotPage.empty(safeSize)
+          : L004WorldBossSnapshotStore.readGuildRankingsPage(db, inst, request, clock);
+      return new ContributionPageView(
+          type,
+          players.entries(),
+          players.window(),
+          players.totalCount(),
+          players.totalPages(),
+          guilds.entries(),
+          guilds.window(),
+          guilds.totalCount(),
+          guilds.totalPages());
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to read L004 world boss contribution snapshot", failure);
+    }
+  }
+
+  private record IndividualPageSlice(
+      List<IndividualRankEntry> entries, PageWindow window, long totalCount, long totalPages) {
+    static IndividualPageSlice empty(int pageSize) {
+      return new IndividualPageSlice(List.of(), L004PageGuard.clampWindow(1, pageSize, 0L), 0L, 0L);
     }
   }
 
@@ -192,21 +232,28 @@ public final class L004WorldBossSnapshotReader {
     }
   }
 
-  private static List<IndividualRankEntry> readIndividualRankings(
-      Database db, long instanceId, int limit) throws SQLException {
+  private static IndividualPageSlice readIndividualPage(
+      Database db, long instanceId, L004PageRequest request, int safeSize) throws SQLException {
     try (Connection conn = db.open()) {
       if (!L004WorldBossSnapshotStore.hasTable(conn, "wb_damage_log")) {
-        return List.of();
+        return IndividualPageSlice.empty(safeSize);
       }
+      long total = queryContributorCount(conn, instanceId);
+      if (total <= 0L) {
+        return IndividualPageSlice.empty(safeSize);
+      }
+      PageWindow window = L004PageGuard.resolve(request, total);
+      long totalPages = L004PageGuard.computeTotalPages(total, window.pageSize());
       String sql = "SELECT character_id, player_name, class_type, total_damage, guild_id"
           + " FROM wb_damage_log WHERE instance_id=? AND total_damage>0"
-          + " ORDER BY total_damage DESC, updated_at ASC, character_id ASC LIMIT ?";
-      List<IndividualRankEntry> out = new ArrayList<>();
+          + " ORDER BY total_damage DESC, updated_at ASC, character_id ASC LIMIT ? OFFSET ?";
+      List<IndividualRankEntry> out = new ArrayList<>(window.pageSize());
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setLong(1, instanceId);
-        ps.setInt(2, limit);
+        ps.setInt(2, window.pageSize());
+        ps.setLong(3, window.offset());
         try (ResultSet rs = ps.executeQuery()) {
-          int rank = 1;
+          int rank = window.rankStart();
           while (rs.next()) {
             out.add(new IndividualRankEntry(
                 rank++,
@@ -218,7 +265,7 @@ public final class L004WorldBossSnapshotReader {
           }
         }
       }
-      return List.copyOf(out);
+      return new IndividualPageSlice(List.copyOf(out), window, total, totalPages);
     }
   }
 
@@ -290,21 +337,6 @@ public final class L004WorldBossSnapshotReader {
       }
     }
     return null;
-  }
-
-  private static List<GuildSnapshotEntry> sliceGuilds(List<GuildSnapshotEntry> all, int limit) {
-    if (all.size() <= limit) {
-      return all;
-    }
-    return List.copyOf(all.subList(0, limit));
-  }
-
-  private static int readOptionalU32(byte[] body) {
-    if (body == null || body.length < 4) {
-      return 0;
-    }
-    long raw = new PacketReader(body).u32();
-    return raw > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) raw;
   }
 
   static long toDotNetTicks(long epochSeconds) {

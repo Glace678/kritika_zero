@@ -1,7 +1,7 @@
 // 【模块职责】提供 L004 榜单防 DoS 统一分页请求解析与不可变边界钳制窗口。
 // 【上游入口与下游输出】接收客户端分页体或显式页码/页大小，输出经 long 运算防溢出的 PageWindow 供 5 榜 SQL 下推使用。
 // 【线程模型与不变量】纯无状态工具类与不可变记录，线程安全；保证 1<=pageSize<=50、1<=pageIndex<=min(totalPages,200)、rankStart 永不溢出。
-// 【安全修改指南（供人类与轻量 AI 阅读）】修改边界常量后运行 L004PaginationDosDefenseTest 核验全量溢出与极端值用例。
+// 【安全修改指南（供人类与轻量 AI 阅读）】修改边界常量后运行 L004PaginationAndIsolationTest 核验全量溢出与极端值用例。
 package org.jfzr.expansion.l004;
 
 public final class L004PageGuard {
