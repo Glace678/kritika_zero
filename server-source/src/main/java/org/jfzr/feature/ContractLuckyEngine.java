@@ -116,7 +116,7 @@ final class ContractLuckyEngine {
       return handleRankQuery(db, charId, opcode == ContractAndLuckyService.OP_LUCKY_LANTERN_RANK, nowMillis);
     }
     if (opcode == ContractAndLuckyService.OP_LUCKY_EVENT_EXPIRED) {
-      return handleEventExpired(db, charId, nowEpoch, nowMillis);
+      return handleEventExpired(db, charId, nowEpoch);
     }
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
       ContractAndLuckySchema.ensure(conn);
@@ -203,27 +203,26 @@ final class ContractLuckyEngine {
     }
   }
 
-  private static ActionResult handleEventExpired(
-      Database db, int characterId, long nowEpoch, long nowMillis) throws SQLException {
+  private static ActionResult handleEventExpired(Database db, int characterId, long nowEpoch)
+      throws SQLException {
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
-      LuckyConfig cfg = loadActiveLuckyConfig(conn);
-      if (cfg == null) {
-        Map<String, Object> fields = new LinkedHashMap<>();
-        fields.put("EventActive", false);
-        fields.put("ExpiredRoundId", 0);
-        return new ActionResult(true, "expired", fields);
-      }
       ContractAndLuckySchema.ensure(conn);
+      boolean hasWindow =
+          hasEventConfigRowInTx(conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS);
+      LuckyConfig cfg = resolveLuckyConfig(conn, hasWindow);
+      if (cfg == null) {
+        return new ActionResult(
+            true, "expired", Map.of("Result", 0, "EventActive", false, "ExpiredRoundId", 0));
+      }
       ensureLuckyStateRow(conn, characterId, nowEpoch);
-      boolean hasWindow = hasEventConfigRowInTx(conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS);
-      boolean windowOpen = !hasWindow
-          || P12EventConfigStore.isEventActiveInTx(
-              conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, nowMillis);
-      cfg = windowOpen ? resolveLuckyConfig(conn, hasWindow) : cfg;
-      int expiredRound = cfg != null ? cfg.roundId() : -1;
-      int currentActive = readInt(conn, "SELECT event_active FROM e2_lucky_state WHERE character_id=?", characterId);
-      int prevExpiredRound = readInt(
-          conn, "SELECT expired_round_id FROM e2_lucky_affix_state WHERE character_id=?", characterId);
+      int expiredRound = cfg.roundId();
+      int currentActive =
+          readInt(conn, "SELECT event_active FROM e2_lucky_state WHERE character_id=?", characterId);
+      int prevExpiredRound =
+          readInt(
+              conn,
+              "SELECT expired_round_id FROM e2_lucky_affix_state WHERE character_id=?",
+              characterId);
       if (currentActive == 0 && prevExpiredRound == expiredRound) {
         return new ActionResult(
             true,
@@ -245,11 +244,8 @@ final class ContractLuckyEngine {
           expiredRound,
           nowEpoch);
       tx.commit();
-      Map<String, Object> fields = new LinkedHashMap<>();
-      fields.put("Result", 0);
-      fields.put("EventActive", false);
-      fields.put("ExpiredRoundId", expiredRound);
-      return new ActionResult(true, "expired", fields);
+      return new ActionResult(
+          true, "expired", Map.of("Result", 0, "EventActive", false, "ExpiredRoundId", expiredRound));
     }
   }
 

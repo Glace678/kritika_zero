@@ -1145,7 +1145,8 @@ public final class P12EconomyService {
         || opcode == OP_LUCKY_DRAW
         || opcode == OP_LUCKY_DRAW_LANTERN
         || opcode == OP_LUCKY_FIX_AFFIX
-        || opcode == OP_LUCKY_REROLL_AFFIX;
+        || opcode == OP_LUCKY_REROLL_AFFIX
+        || opcode == OP_LUCKY_EVENT_EXPIRED;
   }
 
   static byte[] verifyLuckyWriteEnvelope(Session clientSession, int opcode, Packet packet) {
