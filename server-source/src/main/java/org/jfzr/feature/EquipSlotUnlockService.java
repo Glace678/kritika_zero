@@ -9,6 +9,7 @@ package org.jfzr.feature;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -20,9 +21,11 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.EconomyEnvelope;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
@@ -30,11 +33,15 @@ import org.slf4j.LoggerFactory;
 
 public final class EquipSlotUnlockService {
   public static final String RESOURCE_DIR_PROP = "jfzr.resource.dir";
+  public static final String RESOURCE_ROOT_CAMEL_PROP = "jfzr.resourceRoot";
+  public static final String RESOURCE_ROOT_DOT_PROP = "jfzr.resource.root";
+  public static final String RESOURCE_ROOT_ENV = "JFZR_RESOURCE_ROOT";
   public static final String COST_TABLE_FILE = "equip_slot_unlock_costs.tsv";
 
   private static final Logger log = LoggerFactory.getLogger(EquipSlotUnlockService.class);
   private static final String DIRECT_UNLOCK_SOURCE = "DIRECT_UNLOCK";
   private static final String SUB_PATH_PREFIX = "Common/Database";
+  private static final String DEFAULT_RESOURCE_ROOT = "../Resource";
   private static final int MIN_UNLOCK_BODY_BYTES = 12;
   private static final String EXPIRE_FILTER_SQL =
       " AND (COALESCE(expire_time, '') = '' OR julianday(expire_time) > julianday('now'))";
@@ -65,17 +72,17 @@ public final class EquipSlotUnlockService {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
-    byte[] body = packet == null ? null : packet.body();
-    int tabIndex = decodeTabIndex(body);
-    int slotIndex = decodeSlotIndex(body);
-    overrides.put("TabIndex", tabIndex);
-    overrides.put("SlotIndex", slotIndex);
+    overrides.put("TabIndex", 0);
+    overrides.put("SlotIndex", 0);
     if (stateDao == null || stateDao.database() == null) {
       overrides.put("Result", 1);
       return;
     }
     TableMode mode = detectTableMode(stateDao, clientSession);
     if (mode == TableMode.ISOLATED_COMPAT) {
+      byte[] rawBody = packet == null ? null : packet.body();
+      overrides.put("TabIndex", decodeTabIndex(rawBody));
+      overrides.put("SlotIndex", decodeSlotIndex(rawBody));
       stateDao.incrementProgressionLevel(characterId, "unlocked_equip_slots", "UNLOCKED", 1);
       return;
     }
@@ -84,11 +91,24 @@ public final class EquipSlotUnlockService {
       overrides.put("Result", 1);
       return;
     }
-    EquipSlotUnlockSchema.ensureEquipSlotUnlockSchema(stateDao);
+    byte[] body =
+        packet == null
+            ? null
+            : EconomyEnvelope.body(
+                clientSession, packet, MIN_UNLOCK_BODY_BYTES, MIN_UNLOCK_BODY_BYTES);
+    if (body == null) {
+      overrides.put("Result", 1);
+      return;
+    }
+    int tabIndex = decodeTabIndex(body);
+    int slotIndex = decodeSlotIndex(body);
+    overrides.put("TabIndex", tabIndex);
+    overrides.put("SlotIndex", slotIndex);
     if (!isValidRequest(body, tabIndex, slotIndex, characterId)) {
       overrides.put("Result", 1);
       return;
     }
+    EquipSlotUnlockSchema.ensureEquipSlotUnlockSchema(stateDao);
     executeAuthoritativeUnlock(stateDao, characterId, tabIndex, slotIndex, overrides);
   }
 
@@ -98,13 +118,15 @@ public final class EquipSlotUnlockService {
       int tabIndex,
       int slotIndex,
       Map<String, Object> overrides) {
+    Database database = stateDao.database();
     long nowMillis = System.currentTimeMillis();
     try {
       UnlockTxResult txResult =
           stateDao.runAtomic(
               true,
               connection ->
-                  unlockInTransaction(connection, characterId, tabIndex, slotIndex, nowMillis));
+                  unlockInTransaction(
+                      database, connection, characterId, tabIndex, slotIndex, nowMillis));
       overrides.put("Result", 0);
       if (txResult.goldSpent() > 0L) {
         overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
@@ -124,11 +146,16 @@ public final class EquipSlotUnlockService {
   }
 
   private static UnlockTxResult unlockInTransaction(
-      Connection connection, int characterId, int tabIndex, int slotIndex, long nowMillis)
+      Database database,
+      Connection connection,
+      int characterId,
+      int tabIndex,
+      int slotIndex,
+      long nowMillis)
       throws SQLException {
     String equipPart = resolveRequiredUnlockPart(connection, tabIndex, slotIndex);
     ensureNotAlreadyUnlocked(connection, characterId, equipPart);
-    UnlockCostRule rule = requireExternalCostRule(equipPart);
+    UnlockCostRule rule = requireExternalCostRule(database, equipPart);
     verifyCharacterLevel(connection, characterId, rule.requiredLevel());
     if (rule.goldCost() > 0L) {
       StockLedgerRows.adjustCharacterWallet(connection, characterId, -rule.goldCost(), 0L);
@@ -351,21 +378,26 @@ public final class EquipSlotUnlockService {
     }
   }
 
-  private static UnlockCostRule requireExternalCostRule(String equipPart) {
-    Map<String, UnlockCostRule> rules = loadExternalCostRules();
+  private static UnlockCostRule requireExternalCostRule(Database database, String equipPart) {
+    Map<String, UnlockCostRule> rules = loadExternalCostRules(database);
     UnlockCostRule rule = rules.get(equipPart);
     if (rule == null) {
+      String envState = firstNonBlank(System.getenv(RESOURCE_ROOT_ENV)) == null ? "<unset>" : "<set>";
       log.warn(
-          "[equip-unlock] Fail-closed: missing external unlock cost rule for equipPart={} (jfzr.resource.dir={})",
+          "[equip-unlock] Fail-closed: missing external unlock cost rule for equipPart={} "
+              + "(jfzr.resource.dir={}, jfzr.resourceRoot={}, jfzr.resource.root={}, env={})",
           equipPart,
-          System.getProperty(RESOURCE_DIR_PROP, "<unset>"));
+          System.getProperty(RESOURCE_DIR_PROP, "<unset>"),
+          System.getProperty(RESOURCE_ROOT_CAMEL_PROP, "<unset>"),
+          System.getProperty(RESOURCE_ROOT_DOT_PROP, "<unset>"),
+          envState);
       throw new BusinessRejectionException("Missing external unlock cost rule: " + equipPart);
     }
     return rule;
   }
 
-  private static Map<String, UnlockCostRule> loadExternalCostRules() {
-    Path configPath = resolveCostConfigPath();
+  private static Map<String, UnlockCostRule> loadExternalCostRules(Database database) {
+    Path configPath = resolveCostConfigPath(database);
     if (configPath == null) {
       return Map.of();
     }
@@ -390,18 +422,59 @@ public final class EquipSlotUnlockService {
     return parsed;
   }
 
-  private static Path resolveCostConfigPath() {
-    String dirProp = System.getProperty(RESOURCE_DIR_PROP, "").trim();
-    if (dirProp.isEmpty()) {
+  private static Path resolveCostConfigPath(Database database) {
+    try {
+      String explicit =
+          firstNonBlank(
+              System.getProperty(RESOURCE_DIR_PROP),
+              System.getProperty(RESOURCE_ROOT_CAMEL_PROP),
+              System.getProperty(RESOURCE_ROOT_DOT_PROP),
+              System.getenv(RESOURCE_ROOT_ENV));
+      if (explicit != null) {
+        return resolveInRoot(Path.of(explicit));
+      }
+      if (database != null && database.file() != null && database.file().getParent() != null) {
+        Path derived = resolveInRoot(database.file().getParent().resolve("../../Resource"));
+        if (derived != null) {
+          return derived;
+        }
+      }
+      return resolveInRoot(Path.of(DEFAULT_RESOURCE_ROOT));
+    } catch (InvalidPathException failure) {
+      log.warn("[equip-unlock] Invalid resource root path: {}", failure.getMessage());
       return null;
     }
-    Path root = Path.of(dirProp);
-    Path direct = root.resolve(COST_TABLE_FILE);
-    if (Files.isRegularFile(direct)) {
+  }
+
+  private static Path resolveInRoot(Path root) {
+    if (root == null) {
+      return null;
+    }
+    Path normalizedRoot = root.toAbsolutePath().normalize();
+    if (!Files.isDirectory(normalizedRoot)) {
+      return null;
+    }
+    Path direct = normalizedRoot.resolve(COST_TABLE_FILE).normalize();
+    if (isSafeRegularFile(normalizedRoot, direct)) {
       return direct;
     }
-    Path nested = root.resolve(SUB_PATH_PREFIX).resolve(COST_TABLE_FILE);
-    return Files.isRegularFile(nested) ? nested : null;
+    Path nested = normalizedRoot.resolve(SUB_PATH_PREFIX).resolve(COST_TABLE_FILE).normalize();
+    return isSafeRegularFile(normalizedRoot, nested) ? nested : null;
+  }
+
+  private static boolean isSafeRegularFile(Path normalizedRoot, Path candidate) {
+    return candidate.startsWith(normalizedRoot)
+        && !Files.isSymbolicLink(candidate)
+        && Files.isRegularFile(candidate);
+  }
+
+  private static String firstNonBlank(String... values) {
+    for (String value : values) {
+      if (value != null && !value.isBlank()) {
+        return value.trim();
+      }
+    }
+    return null;
   }
 
   private static Map<String, UnlockCostRule> parseCostConfig(Path configPath) {
@@ -473,7 +546,7 @@ public final class EquipSlotUnlockService {
 
   private static boolean isValidRequest(byte[] body, int tabIndex, int slotIndex, int characterId) {
     return body != null
-        && body.length >= MIN_UNLOCK_BODY_BYTES
+        && body.length == MIN_UNLOCK_BODY_BYTES
         && tabIndex >= 0
         && slotIndex >= 0
         && characterId > 0;
