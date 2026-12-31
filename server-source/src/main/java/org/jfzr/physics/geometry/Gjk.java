@@ -31,6 +31,7 @@ public final class Gjk {
     }
 
     private static final int MAX_ITERATIONS = 64;
+    private static final double RELATIVE_ULP_GUARD = 16.0 * Math.ulp(1.0);
 
     private Gjk() {
     }
@@ -74,7 +75,9 @@ public final class Gjk {
                 bestNormal = normal;
             }
             double lower = Math.min(bestLower, upper);
-            if (lower > 0 && upper - lower <= tolerance) {
+            double effectiveTolerance = Math.max(tolerance,
+                    Math.max(1.0, upper) * RELATIVE_ULP_GUARD);
+            if (Double.isFinite(upper) && lower > 0 && upper - lower <= effectiveTolerance) {
                 return new Result(State.SEPARATED, upper, lower,
                         bestNormal, projected.feature(), iteration);
             }
