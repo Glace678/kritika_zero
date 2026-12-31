@@ -25,7 +25,17 @@ final class DojoSpace {
     }
 
     double norm() {
-      return Math.sqrt(x * x + y * y + z * z);
+      double ax = Math.abs(x);
+      double ay = Math.abs(y);
+      double az = Math.abs(z);
+      double max = Math.max(ax, Math.max(ay, az));
+      if (max == 0) {
+        return 0;
+      }
+      double sx = ax / max;
+      double sy = ay / max;
+      double sz = az / max;
+      return max * Math.sqrt(sx * sx + sy * sy + sz * sz);
     }
 
     double distance(Point b) {
@@ -33,11 +43,14 @@ final class DojoSpace {
     }
 
     Point limited(double maximum) {
+      if (!Double.isFinite(maximum) || maximum < 0) {
+        throw new IllegalArgumentException("finite non-negative limit required");
+      }
       double length = norm();
       if (length == 0 || length <= maximum) {
         return this;
       }
-      return times(maximum / length);
+      return new Point((x / length) * maximum, (y / length) * maximum, (z / length) * maximum);
     }
 
     Point floorUnit() {
@@ -61,17 +74,27 @@ final class DojoSpace {
   }
 
   boolean sight(Point a, Point b) {
+    if (a == null || b == null) {
+      return false;
+    }
     return !wall || !blocked(a, b, 0);
   }
 
   boolean free(Point from, Point to, double radius) {
-    if (Math.abs(to.x()) + radius > 16
-        || Math.abs(to.z()) + radius > 16
-        || to.y() < 0
-        || to.y() > 6) {
+    if (from == null || to == null || !Double.isFinite(radius) || radius < 0) {
+      return false;
+    }
+    if (!inBounds(from, radius) || !inBounds(to, radius)) {
       return false;
     }
     return !wall || !blocked(from, to, radius);
+  }
+
+  private static boolean inBounds(Point p, double radius) {
+    return Math.abs(p.x()) + radius <= 16
+        && Math.abs(p.z()) + radius <= 16
+        && p.y() >= 0
+        && p.y() <= 6;
   }
 
   // 教学墙体是 x=[2,2.35]、z=[-1.1,1.1]、y=[0,2]，线段正好穿墙才挡住。

@@ -20,9 +20,11 @@ import org.jfzr.protocol.ItemHash;
 public final class SpecialTimeAttackCatalog {
   public enum Mission { START_STAGE, CLEAR_STAGE, FATIGUE, ENHANCE, MARKET, FISHING, AUTOHUNTING }
 
+  public enum LoadStatus { MISSING_SOURCES, XML_ONLY, BINARY_ONLY, VERIFIED_BOTH }
+
   public record Award(String id, int count) {
     public Award {
-      if (id.isBlank() || count < 1) {
+      if (id == null || id.isBlank() || count < 1) {
         throw new IllegalArgumentException("Invalid special time-attack award");
       }
     }
@@ -32,6 +34,9 @@ public final class SpecialTimeAttackCatalog {
       Mission mission, List<String> stages, List<String> tabs, int spentFatigue, int hours,
       int tier, int minimumLevel, int maximumLevel) {
     public Condition {
+      if (mission == null || hasBlank(stages) || hasBlank(tabs)) {
+        throw new IllegalArgumentException("Invalid special time-attack condition");
+      }
       stages = List.copyOf(stages);
       tabs = List.copyOf(tabs);
       if (hours <= 0 || tier <= 0 || minimumLevel < 1 || maximumLevel < minimumLevel || spentFatigue < 0) {
@@ -55,10 +60,28 @@ public final class SpecialTimeAttackCatalog {
       if (action != Mission.START_STAGE && action != Mission.CLEAR_STAGE) {
         return false;
       }
+      if (stages.isEmpty() && tabs.isEmpty()) {
+        return false;
+      }
       if (!stages.isEmpty() && !stages.contains(stage.id())) {
         return false;
       }
       return tabs.isEmpty() || confirmedTab != null && tabs.contains(confirmedTab);
+    }
+
+    public boolean matchesActivity(
+        Mission action, int spentFatigueAmount, int roleLevel, long elapsedNanos) {
+      if (action == null || action != mission
+          || action == Mission.START_STAGE || action == Mission.CLEAR_STAGE) {
+        return false;
+      }
+      if (spentFatigueAmount < 0 || !eligible(roleLevel) || !inWindow(elapsedNanos)) {
+        return false;
+      }
+      if (mission == Mission.FATIGUE) {
+        return spentFatigue > 0 && spentFatigueAmount >= spentFatigue;
+      }
+      return spentFatigue == 0 || spentFatigueAmount >= spentFatigue;
     }
   }
 
@@ -66,6 +89,11 @@ public final class SpecialTimeAttackCatalog {
       String id, String name, String description, String group, List<String> next, Condition condition,
       List<Award> buffs, List<Award> items) {
     public Rule {
+      if (id == null || id.isBlank() || group == null || group.isBlank()
+          || condition == null || name == null || description == null
+          || hasBlank(next) || buffs == null || items == null) {
+        throw new IllegalArgumentException("Invalid special time-attack rule");
+      }
       next = List.copyOf(next);
       buffs = List.copyOf(buffs);
       items = List.copyOf(items);
@@ -75,11 +103,13 @@ public final class SpecialTimeAttackCatalog {
   private final Map<String, Rule> rules;
   private final int binaryRows;
   private final int xmlRows;
+  private final LoadStatus loadStatus;
 
-  private SpecialTimeAttackCatalog(Map<String, Rule> source, int xml, int binary) {
+  private SpecialTimeAttackCatalog(Map<String, Rule> source, int xml, int binary, LoadStatus status) {
     rules = StageGraph.ordered(source);
     binaryRows = binary;
     xmlRows = xml;
+    loadStatus = status;
     for (var rule : rules.values()) {
       for (var successor : rule.next()) {
         var next = rules.get(successor);
@@ -102,6 +132,25 @@ public final class SpecialTimeAttackCatalog {
     return xmlRows;
   }
 
+  public boolean hasLoadedSources() {
+    return xmlRows + binaryRows > 0;
+  }
+
+  public void requireLoadedSources() {
+    if (!hasLoadedSources()) {
+      throw new IllegalStateException(
+          "SpecialTimeAttackInfo sources missing: neither XML nor binary database loaded");
+    }
+  }
+
+  public LoadStatus loadStatus() {
+    return loadStatus;
+  }
+
+  public boolean loaded() {
+    return loadStatus != LoadStatus.MISSING_SOURCES;
+  }
+
   public List<Rule> eligibleNext(String currentRule, int level) {
     var rule = rules.get(currentRule);
     if (rule == null) {
@@ -110,7 +159,23 @@ public final class SpecialTimeAttackCatalog {
     return rule.next().stream().map(rules::get).filter(row -> row.condition().eligible(level)).toList();
   }
 
+  public static SpecialTimeAttackCatalog load(Path root, Path stageList) throws Exception {
+    return load(root, stageList, StageXml.newReader(), false);
+  }
+
+  public static SpecialTimeAttackCatalog loadStrict(Path root, Path stageList) throws Exception {
+    return load(root, stageList, StageXml.newReader(), true);
+  }
+
   static SpecialTimeAttackCatalog load(Path root, Path stageList, StageXml parser) throws Exception {
+    return load(root, stageList, parser, false);
+  }
+
+  static SpecialTimeAttackCatalog load(Path root, Path stageList, StageXml parser, boolean strict)
+      throws Exception {
+    if (root == null) {
+      throw new IllegalArgumentException("SpecialTimeAttackInfo root path must not be null");
+    }
     Path source = root.resolve("PreventLeave/SpecialTimeAttackInfo.xml");
     Path packed = stageList == null ? root.resolve("Sdb/SpecialTimeAttackInfo.db")
         : stageList.resolveSibling("SpecialTimeAttackInfo.db");
@@ -130,7 +195,45 @@ public final class SpecialTimeAttackCatalog {
         throw new IllegalArgumentException("SpecialTimeAttackInfo sources disagree");
       }
     }
-    return new SpecialTimeAttackCatalog(xml.isEmpty() ? binary : xml, xml.size(), binary.size());
+    if (strict && xml.isEmpty() && binary.isEmpty()) {
+      throw new IllegalStateException(
+          "Missing SpecialTimeAttackInfo sources: neither " + source + " nor " + packed + " exists");
+    }
+    LoadStatus status = resolveStatus(xml.size(), binary.size());
+    return new SpecialTimeAttackCatalog(xml.isEmpty() ? binary : xml, xml.size(), binary.size(), status);
+  }
+
+  static SpecialTimeAttackCatalog loadRequired(Path root, Path stageList, StageXml parser) throws Exception {
+    SpecialTimeAttackCatalog catalog = load(root, stageList, parser);
+    if (!catalog.loaded()) {
+      throw new IllegalStateException("Missing SpecialTimeAttackInfo XML and DB sources");
+    }
+    return catalog;
+  }
+
+  private static LoadStatus resolveStatus(int xmlCount, int binaryCount) {
+    if (xmlCount > 0 && binaryCount > 0) {
+      return LoadStatus.VERIFIED_BOTH;
+    }
+    if (xmlCount > 0) {
+      return LoadStatus.XML_ONLY;
+    }
+    if (binaryCount > 0) {
+      return LoadStatus.BINARY_ONLY;
+    }
+    return LoadStatus.MISSING_SOURCES;
+  }
+
+  private static boolean hasBlank(List<String> values) {
+    if (values == null) {
+      return true;
+    }
+    for (String value : values) {
+      if (value == null || value.isBlank()) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static void insert(Map<String, Rule> table, Rule row) {

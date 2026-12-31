@@ -10,6 +10,9 @@ import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
+import org.jfzr.data.dao.InventoryActionDao;
+import org.jfzr.economy.BankLedgerRows.BankItemStatusPreview;
 import org.jfzr.feature.BackpackSender;
 import org.jfzr.feature.GoldSender;
 import org.jfzr.game.GameContext;
@@ -31,6 +34,9 @@ public final class BankSync {
   private static final long NEVER =
       ChronoUnit.MICROS.between(
           LocalDateTime.of(1400, 1, 1, 0, 0), LocalDateTime.of(9999, 12, 31, 0, 0));
+  private static final long UNIX_EPOCH_MICROS =
+      ChronoUnit.MICROS.between(
+          LocalDateTime.of(1400, 1, 1, 0, 0), LocalDateTime.of(1970, 1, 1, 0, 0));
 
   private static final int OP_INIT_C2S = 0xE8DF, OP_INIT_S2C = 0x063B;
   private static final int OP_PUT_GOLD_C2S = 0xA1F5, OP_PUT_GOLD_S2C = 0x36F4;
@@ -93,6 +99,13 @@ public final class BankSync {
           owner,
           failure);
       sendError(ctx, clientSession, op);
+    } catch (IllegalStateException failure) {
+      log.error(
+          "Local bank state operation failed: opcode=0x{}, characterId={}",
+          Integer.toHexString(op),
+          owner,
+          failure);
+      sendError(ctx, clientSession, op);
     } catch (Exception failure) {
       throw new IllegalStateException("Local bank operation failed", failure);
     }
@@ -104,16 +117,16 @@ public final class BankSync {
       throws Exception {
     var packetReader = new PacketReader(NativeRequestEnvelope.payload(packet, 4, 4));
     int cat = (int) packetReader.u32();
-    var st = bank.initialize(owner, cat);
-    var items = bank.pageItems(owner, cat, 0);
+    var snap = bank.initializeSnapshot(owner, cat);
+    var st = snap.state();
+    var locks = bank.activeLocks(owner, cat);
     if (EconomySession.same(clientSession, owner)) {
       ctx.sendPacket(clientSession, setBankCapacity(cat, st.capacity(), st.totalItems()));
       ctx.sendPacket(clientSession, setBankGold(cat, st.gold()));
       ctx.sendPacket(
           clientSession,
-          setBankPageItems(
-              cat, 0, Math.min(BankService.SLOTS_PER_PAGE, st.capacity()), items, true));
-      ctx.sendPacket(clientSession, initBankResult(0, cat));
+          setBankPageItems(cat, 0, snap.pageCapacity(), snap.pageItems(), snap.statuses(), true));
+      ctx.sendPacket(clientSession, initBankResult(0, cat, locks));
     }
   }
 
@@ -160,7 +173,8 @@ public final class BankSync {
       throw new IllegalArgumentException("Invalid IsTransportToAcBank flag");
     }
 
-    var res = bank.putItem(owner, fromTab, fromSlot, count, toCat, toPage, toSlot);
+    var snap = bank.putItemWithSnapshot(owner, fromTab, fromSlot, count, toCat, toPage, toSlot);
+    var res = snap.result();
     if (EconomySession.same(clientSession, owner)) {
       ctx.sendPacket(
           clientSession,
@@ -168,10 +182,18 @@ public final class BankSync {
               60812,
               res.bagAfter() == null
                   ? BackpackSender.buildEmpty(fromTab, fromSlot)
-                  : BackpackSender.buildDefinition(res.bagAfter(), res.bagAfter().count())));
+                  : res.bagDefinition()));
       ctx.sendPacket(
           clientSession,
-          setBankItem(toCat, toPage, toSlot, res.bankBefore(), res.bankAfter(), "INPUT_ITEM"));
+          setBankItem(
+              toCat,
+              toPage,
+              toSlot,
+              res.bankBefore(),
+              res.bankAfter(),
+              snap.bankBeforeStatus(),
+              snap.bankAfterStatus(),
+              "INPUT_ITEM"));
       ctx.sendPacket(clientSession, resultWithBlock(OP_PUT_ITEM_S2C, 0));
     }
   }
@@ -185,16 +207,21 @@ public final class BankSync {
         fromSlot = (int) packetReader3.u32(),
         count = (int) packetReader3.u32();
     int toTab = (int) packetReader3.u32(), toSlot = (int) packetReader3.u32();
-    var res = bank.takeItem(owner, fromCat, fromPage, fromSlot, count, toTab, toSlot);
+    var snap = bank.takeItemWithSnapshot(owner, fromCat, fromPage, fromSlot, count, toTab, toSlot);
+    var res = snap.result();
     if (EconomySession.same(clientSession, owner)) {
-      ctx.sendPacket(
-          clientSession,
-          new Packet(
-              60812, BackpackSender.buildDefinition(res.bagAfter(), res.bagAfter().count())));
+      ctx.sendPacket(clientSession, new Packet(60812, res.bagDefinition()));
       ctx.sendPacket(
           clientSession,
           setBankItem(
-              fromCat, fromPage, fromSlot, res.bankBefore(), res.bankAfter(), "OUTPUT_ITEM"));
+              fromCat,
+              fromPage,
+              fromSlot,
+              res.bankBefore(),
+              res.bankAfter(),
+              snap.bankBeforeStatus(),
+              snap.bankAfterStatus(),
+              "OUTPUT_ITEM"));
       ctx.sendPacket(clientSession, resultWithBlock(OP_TAKE_ITEM_S2C, 0));
     }
   }
@@ -210,13 +237,33 @@ public final class BankSync {
     int toCat = (int) packetReader4.u32(),
         toPage = (int) packetReader4.u32(),
         toSlot = (int) packetReader4.u32();
-    var res = bank.moveItem(owner, fromCat, fromPage, fromSlot, count, toCat, toPage, toSlot);
+    var snap =
+        bank.moveItemWithSnapshot(
+            owner, fromCat, fromPage, fromSlot, count, toCat, toPage, toSlot);
+    var res = snap.result();
     if (EconomySession.same(clientSession, owner)) {
       ctx.sendPacket(
           clientSession,
-          setBankItem(fromCat, fromPage, fromSlot, res.fromBefore(), res.fromAfter(), "MOVE"));
+          setBankItem(
+              fromCat,
+              fromPage,
+              fromSlot,
+              res.fromBefore(),
+              res.fromAfter(),
+              snap.fromBeforeStatus(),
+              snap.fromAfterStatus(),
+              "MOVE"));
       ctx.sendPacket(
-          clientSession, setBankItem(toCat, toPage, toSlot, res.toBefore(), res.toAfter(), "MOVE"));
+          clientSession,
+          setBankItem(
+              toCat,
+              toPage,
+              toSlot,
+              res.toBefore(),
+              res.toAfter(),
+              snap.toBeforeStatus(),
+              snap.toAfterStatus(),
+              "MOVE"));
       ctx.sendPacket(
           clientSession, new Packet(OP_MOVE_ITEM_S2C, new PacketWriter().u32(0).toByteArray()));
     }
@@ -227,10 +274,11 @@ public final class BankSync {
       throws Exception {
     var packetReader5 = new PacketReader(NativeRequestEnvelope.payload(packet, 8, 8));
     int cat = (int) packetReader5.u32(), page = (int) packetReader5.u32();
-    var items = bank.pageItems(owner, cat, page);
+    var snap = bank.pageSnapshot(owner, cat, page);
     if (EconomySession.same(clientSession, owner)) {
       ctx.sendPacket(
-          clientSession, setBankPageItems(cat, page, BankService.SLOTS_PER_PAGE, items, true));
+          clientSession,
+          setBankPageItems(cat, page, snap.pageCapacity(), snap.items(), snap.statuses(), true));
       ctx.sendPacket(
           clientSession,
           new Packet(OP_REFRESH_S2C, new PacketWriter().u32(0).u32(page).toByteArray()));
@@ -242,10 +290,11 @@ public final class BankSync {
       throws Exception {
     var packetReader6 = new PacketReader(NativeRequestEnvelope.payload(packet, 8, 8));
     int cat = (int) packetReader6.u32(), page = (int) packetReader6.u32();
-    var items = bank.rearrangePage(owner, cat, page);
+    var snap = bank.rearrangePageSnapshot(owner, cat, page);
     if (EconomySession.same(clientSession, owner)) {
       ctx.sendPacket(
-          clientSession, setBankPageItems(cat, page, BankService.SLOTS_PER_PAGE, items, true));
+          clientSession,
+          setBankPageItems(cat, page, snap.pageCapacity(), snap.items(), snap.statuses(), true));
       ctx.sendPacket(
           clientSession,
           new Packet(OP_REARRANGE_S2C, new PacketWriter().u32(0).u32(cat).toByteArray()));
@@ -257,9 +306,12 @@ public final class BankSync {
       throws Exception {
     var packetReader7 = new PacketReader(NativeRequestEnvelope.payload(packet, 4, 4));
     int cat = (int) packetReader7.u32();
-    var st = bank.expand(owner, cat);
+    var res = bank.expandWithWallet(owner, cat);
     if (EconomySession.same(clientSession, owner)) {
-      ctx.sendPacket(clientSession, setBankCapacity(cat, st.capacity(), st.totalItems()));
+      GoldSender.send(ctx, clientSession, res.walletGold());
+      ctx.sendPacket(
+          clientSession,
+          setBankCapacity(cat, res.state().capacity(), res.state().totalItems()));
       ctx.sendPacket(
           clientSession,
           new Packet(
@@ -282,9 +334,19 @@ public final class BankSync {
         page = (int) packetReader8.u32(),
         slot = (int) packetReader8.u32(),
         count = (int) packetReader8.u32();
-    var after = bank.removeItem(owner, cat, page, slot, count);
+    var snap = bank.removeItemWithSnapshot(owner, cat, page, slot, count);
     if (EconomySession.same(clientSession, owner)) {
-      ctx.sendPacket(clientSession, setBankItem(cat, page, slot, null, after, "REMOVE"));
+      ctx.sendPacket(
+          clientSession,
+          setBankItem(
+              cat,
+              page,
+              slot,
+              snap.before(),
+              snap.after(),
+              snap.beforeStatus(),
+              snap.afterStatus(),
+              "REMOVE"));
       ctx.sendPacket(clientSession, resultWithBlock(OP_REMOVE_S2C, 0));
     }
   }
@@ -324,15 +386,36 @@ public final class BankSync {
   }
 
   public static Packet initBankResult(int result, int category) {
-    return new Packet(
-        OP_INIT_S2C,
+    return initBankResult(result, category, List.of());
+  }
+
+  public static Packet initBankResult(
+      int result, int category, List<InventoryActionDao.BankItemLock> locks) {
+    List<InventoryActionDao.BankItemLock> active = locks == null ? List.of() : locks;
+    PacketWriter writer =
         new PacketWriter()
             .u32(result)
             .u32(category)
             .fieldTag("BankItemLockInfo")
             .u16(Phase8EconomyCodec.MAP_TAG)
-            .u32(0)
-            .toByteArray());
+            .u32(active.size());
+    for (int i = 0; i < active.size(); i++) {
+      InventoryActionDao.BankItemLock lock = active.get(i);
+      writer
+          .u32(lock.linearSlot())
+          .fieldTag("item_second_" + i)
+          .u16(Phase8EconomyCodec.DATETIME_TAG)
+          .u64(toAppleMicros(lock.unlockAtMs()));
+    }
+    return new Packet(OP_INIT_S2C, writer.toByteArray());
+  }
+
+  private static long toAppleMicros(long epochMillis) {
+    if (epochMillis <= 0L) {
+      return NO_LOCK;
+    }
+    long maxDelta = (NEVER - UNIX_EPOCH_MICROS) / 1000L;
+    return UNIX_EPOCH_MICROS + Math.min(epochMillis, maxDelta) * 1000L;
   }
 
   public static Packet setBankCapacity(int category, int capacity, int itemCount) {
@@ -342,9 +425,16 @@ public final class BankSync {
   }
 
   public static Packet setBankGold(int category, long gold) {
+    if (gold > Integer.MAX_VALUE) {
+      log.warn(
+          "Clamping legacy bank gold above signed i32 max: category={}, gold={}",
+          category,
+          gold);
+    }
+    long clamped = Math.max(0L, Math.min(gold, Integer.MAX_VALUE));
     return new Packet(
         OP_SET_GOLD,
-        new PacketWriter().u32(category).u32(Math.min(gold, 0xFFFFFFFFL)).toByteArray());
+        new PacketWriter().u32(category).u32(clamped).toByteArray());
   }
 
   public static Packet setBankItem(
@@ -354,6 +444,26 @@ public final class BankSync {
       BankService.BankItem oldItem,
       BankService.BankItem newItem,
       String changeType) {
+    return setBankItem(
+        category,
+        page,
+        slot,
+        oldItem,
+        newItem,
+        BankItemStatusPreview.EMPTY,
+        BankItemStatusPreview.EMPTY,
+        changeType);
+  }
+
+  static Packet setBankItem(
+      int category,
+      int page,
+      int slot,
+      BankService.BankItem oldItem,
+      BankService.BankItem newItem,
+      BankItemStatusPreview oldStatus,
+      BankItemStatusPreview newStatus,
+      String changeType) {
     return new Packet(
         OP_SET_ITEM,
         new PacketWriter()
@@ -361,21 +471,32 @@ public final class BankSync {
             .u32(page)
             .u32(slot)
             .fieldTag("OldItem")
-            .bytes(encodeItem(oldItem))
+            .bytes(encodeItem(oldItem, oldStatus))
             .fieldTag("NewItem")
-            .bytes(encodeItem(newItem))
+            .bytes(encodeItem(newItem, newStatus))
             .bytes(RoleListBuilder.wstr(changeType))
             .toByteArray());
   }
 
   public static Packet setBankPageItems(
       int category, int page, int pageCapacity, List<BankService.BankItem> items, boolean isEnd) {
+    return setBankPageItems(category, page, pageCapacity, items, Map.of(), isEnd);
+  }
+
+  static Packet setBankPageItems(
+      int category,
+      int page,
+      int pageCapacity,
+      List<BankService.BankItem> items,
+      Map<Long, BankItemStatusPreview> statuses,
+      boolean isEnd) {
     var bySlot = new BankService.BankItem[pageCapacity];
     for (var it : items) {
       if (it.slot() >= 0 && it.slot() < pageCapacity) {
         bySlot[it.slot()] = it;
       }
     }
+    var statusMap = statuses == null ? Map.<Long, BankItemStatusPreview>of() : statuses;
     var packetWriter =
         new PacketWriter()
             .u32(category)
@@ -385,18 +506,22 @@ public final class BankSync {
             .u16(Phase8EconomyCodec.ARRAY_TAG)
             .u32(pageCapacity);
     for (int i = 0; i < pageCapacity; i++) {
-      packetWriter.fieldTag("item_" + i).bytes(encodeItem(bySlot[i]));
+      BankService.BankItem slotItem = bySlot[i];
+      BankItemStatusPreview preview =
+          slotItem == null ? BankItemStatusPreview.EMPTY : statusMap.get(slotItem.id());
+      packetWriter.fieldTag("item_" + i).bytes(encodeItem(slotItem, preview));
     }
     packetWriter.u8(isEnd ? 1 : 0);
     return new Packet(OP_SET_PAGE_ITEMS, packetWriter.toByteArray());
   }
 
-  private static byte[] encodeItem(BankService.BankItem it) {
+  private static byte[] encodeItem(BankService.BankItem it, BankItemStatusPreview preview) {
     if (it == null) {
       return NativeItemCodec.encode(InventoryItemBusiness.empty());
     }
 
     float currentDurability = (float) it.durability();
+    Map<String, Float> status = preview == null ? Map.of() : preview.status();
     var map =
         NativeItemCodec.basic(
             ItemHash.of(it.itemId()),
@@ -405,12 +530,22 @@ public final class BankSync {
             it.grade() == null ? "" : it.grade(),
             currentDurability,
             currentDurability,
-            Map.of(),
+            status,
             NO_LOCK,
             NEVER);
     // The bank row has no catalog maximum; retain the existing preview fallback.
     map.put("EnhanceLevel", (long) it.enhanceLevel());
+    if (preview != null && !preview.enhanceFactors().isEmpty()) {
+      map.put("EnhanceFactors", floatEntries(preview.enhanceFactors()));
+    }
     return NativeItemCodec.encode(map);
+  }
+
+  private static List<Map<String, Object>> floatEntries(Map<String, Float> lookup) {
+    return new TreeMap<>(lookup)
+        .entrySet().stream()
+            .map(entry -> Map.<String, Object>of("Key", entry.getKey(), "Value", entry.getValue()))
+            .toList();
   }
 
   private static Packet resultWithBlock(int opcode, int result) {

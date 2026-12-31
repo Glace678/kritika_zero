@@ -318,9 +318,9 @@ final class AuctionExpiryAndPriceRegression {
     long inv7001 = count(db, "SELECT id FROM character_inventory WHERE item_serial=7001");
     long inv7002 = count(db, "SELECT id FROM character_inventory WHERE item_serial=7002");
     long inv7003 = count(db, "SELECT id FROM character_inventory WHERE item_serial=7003");
-    seedEnchantAndPity(db, 7L, inv7001, "ENCH_ORPHAN_UNBID");
-    seedEnchantAndPity(db, 7L, inv7002, "ENCH_ORPHAN_WON");
-    seedEnchantAndPity(db, 8L, inv7003, "ENCH_ORPHAN_BOTH");
+    seedEnchantAndPity(db, 7L, inv7001, 7001L, "ENCH_ORPHAN_UNBID", "OrphanUnbid");
+    seedEnchantAndPity(db, 7L, inv7002, 7002L, "ENCH_ORPHAN_WON", "OrphanWon");
+    seedEnchantAndPity(db, 8L, inv7003, 7003L, "ENCH_ORPHAN_BOTH", "OrphanBoth");
 
     long bobBefore = count(db, "SELECT gold FROM game_character WHERE id=2");
     // 1. Hard-deleted seller unbid expiry -> EXPIRED + escrow metadata discarded.
@@ -334,6 +334,9 @@ final class AuctionExpiryAndPriceRegression {
 
     require(count(db, "SELECT count(*) FROM economy_escrow_enchants WHERE item_uid IN (7001,7002,7003)") == 3L,
         "all three listed items must have escrow enchant snapshots before expiry");
+    require(count(db, "SELECT count(*) FROM economy_escrow_dice_reforge WHERE item_uid IN (7001,7002,7003)") == 3L
+        && count(db, "SELECT count(*) FROM economy_escrow_given_name WHERE item_uid IN (7001,7002,7003)") == 3L,
+        "all three listed items must have dice_reforge and given_name snapshots before expiry");
     exec(db, "DELETE FROM game_character WHERE id IN (7,8,9)");
 
     long orphanBefore = queryOrphanGold(db);
@@ -348,9 +351,23 @@ final class AuctionExpiryAndPriceRegression {
         "hard-deleted both listing must be EXPIRED");
     require(count(db, "SELECT count(*) FROM track2_mail WHERE owner IN (7,8,9)") == 0L,
         "no mail may be created for hard-deleted characters");
-    require(count(db, "SELECT count(*) FROM economy_escrow_enchants WHERE item_uid IN (7001,7003)") == 0L
-        && count(db, "SELECT count(*) FROM economy_escrow_pity WHERE item_uid IN (7001,7003)") == 0L,
-        "forfeited hard-deleted listings must discard all escrow metadata snapshots");
+    String[] allEscrowTables = {
+        "economy_escrow_enchants", "economy_escrow_pity", "economy_escrow_dye",
+        "economy_escrow_instance_status", "economy_escrow_jewel_sockets",
+        "economy_escrow_star_engrave", "economy_escrow_star_engrave_pieces",
+        "economy_escrow_base_status", "economy_escrow_dice_reforge",
+        "economy_escrow_given_name"
+    };
+    for (String table : allEscrowTables) {
+      require(count(db, "SELECT count(*) FROM " + table + " WHERE item_uid IN (7001,7003)") == 0L,
+          "forfeited hard-deleted listings must discard all snapshots in " + table);
+    }
+
+    // Re-escrowing a discarded UID (7001) must succeed without throwing IllegalStateException.
+    insertBlade(db, 3, 25, 25, 7001);
+    var reEscrow = Phase9Auction.listItem(db, 3L, 0, 25, 1, 500L, 0L, 1, 250_010L);
+    Phase9Auction.cancelListing(db, 3L, reEscrow.listingId(), 250_020L);
+    exec(db, "DELETE FROM character_inventory WHERE character_id=3 AND item_serial=7001");
 
     long orphanAfter = queryOrphanGold(db);
     require(orphanAfter - orphanBefore == 1900L + 500L,
@@ -370,9 +387,17 @@ final class AuctionExpiryAndPriceRegression {
     require(count(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=" + bobItemRow
         + " AND enchant_id='ENCH_ORPHAN_WON'") == 1L,
         "Bob must preserve enchant metadata on won item from hard-deleted seller");
-    require(count(db, "SELECT count(*) FROM economy_escrow_enchants WHERE item_uid=7002") == 0L
-        && count(db, "SELECT count(*) FROM economy_escrow_pity WHERE item_uid=7002") == 0L,
-        "claimed item escrow metadata must be consumed with zero residual");
+    require(count(db, "SELECT count(*) FROM p12_dice_reforge_state WHERE character_id=2 AND instance_id="
+        + bobItemRow) == 1L,
+        "Bob must preserve dice_reforge metadata on won item from hard-deleted seller");
+    require(count(db, "SELECT count(*) FROM p12_equipment_given_name WHERE character_id=2 AND item_serial=7002"
+        + " AND given_name='OrphanWon'") == 1L
+        && count(db, "SELECT count(*) FROM p12_equipment_given_name WHERE character_id=7 AND item_serial=7002") == 0L,
+        "Bob must preserve given_name metadata on won item with zero seller orphan");
+    for (String table : allEscrowTables) {
+      require(count(db, "SELECT count(*) FROM " + table + " WHERE item_uid=7002") == 0L,
+          "claimed item escrow metadata must be consumed with zero residual in " + table);
+    }
     long bobDelta = count(db, "SELECT gold FROM game_character WHERE id=2") - bobBefore;
     require(bobDelta == -2000L && bobDelta + 100L + 1900L == 0L,
         "hard-deleted seller won auction must conserve gold (buyer + fee + orphanEscrow == 0)");
@@ -385,7 +410,8 @@ final class AuctionExpiryAndPriceRegression {
         "replay scan must not duplicate orphan escrow credits");
   }
 
-  private static void seedEnchantAndPity(Database db, long ownerId, long invId, String enchantId)
+  private static void seedEnchantAndPity(
+      Database db, long ownerId, long invId, long serial, String enchantId, String givenName)
       throws SQLException {
     exec(db, "CREATE TABLE IF NOT EXISTS character_item_enchants ("
         + "character_id INTEGER NOT NULL, inventory_id INTEGER NOT NULL, slot_index INTEGER NOT NULL,"
@@ -397,11 +423,24 @@ final class AuctionExpiryAndPriceRegression {
     exec(db, "CREATE TABLE IF NOT EXISTS solo_enhance_blessing ("
         + "character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, misses INTEGER NOT NULL,"
         + "PRIMARY KEY(character_id, instance_id))");
+    exec(db, "CREATE TABLE IF NOT EXISTS p12_dice_reforge_state ("
+        + "character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, option_slot INTEGER NOT NULL,"
+        + "event_option_id TEXT NOT NULL, reforge_count INTEGER NOT NULL DEFAULT 1,"
+        + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, instance_id, option_slot))");
+    exec(db, "CREATE TABLE IF NOT EXISTS p12_equipment_given_name ("
+        + "character_id INTEGER NOT NULL, item_serial INTEGER NOT NULL,"
+        + "given_name TEXT NOT NULL, updated_at INTEGER NOT NULL,"
+        + "PRIMARY KEY(character_id, item_serial))");
     exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
         + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,market_product_id,applied_at) "
         + "VALUES(" + ownerId + "," + invId + ",0,'" + enchantId + "','SCROLL_TEST','RARE','ATK','PLUS',42.0,0.1,1,1700000000)");
     exec(db, "INSERT INTO solo_enhance_blessing(character_id,instance_id,misses) VALUES("
         + ownerId + "," + invId + ",3)");
+    exec(db, "INSERT INTO p12_dice_reforge_state(character_id,instance_id,option_slot,"
+        + "event_option_id,reforge_count,updated_at) VALUES("
+        + ownerId + "," + invId + ",0,'EVT_ORPHAN_CRIT',2,1700000001)");
+    exec(db, "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) "
+        + "VALUES(" + ownerId + "," + serial + ",'" + givenName + "',1700000002)");
   }
 
   private static long queryOrphanGold(Database db) throws SQLException {

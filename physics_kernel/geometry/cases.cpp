@@ -146,6 +146,12 @@ int orientations() {
                 return 1;
             }
         }
+        for (const pg::Vec& point : points) {
+            if (!pg::isFinite(point)) {
+                std::cerr << "non-finite orientation point\n";
+                return 1;
+            }
+        }
         std::cout << pg::orient3(points[0], points[1], points[2], points[3]) << '\n';
     }
     if (!std::cin.eof()) {
@@ -159,17 +165,27 @@ int main(int argc, const char* argv[]) {
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
     std::cout << std::setprecision(17);
-    if (argc > 1 && std::string_view(argv[1]) == "--orient") {
-        return orientations();
-    }
-    int scenario;
-    double parameter;
-    double variation;
-    double extent;
-    while (std::cin >> scenario >> parameter >> variation >> extent) {
-        compute(fixture(scenario, parameter, variation, extent));
-    }
-    if (!std::cin.eof()) {
+    try {
+        if (argc > 1 && std::string_view(argv[1]) == "--orient") {
+            return orientations();
+        }
+        int scenario;
+        double parameter;
+        double variation;
+        double extent;
+        while (std::cin >> scenario >> parameter >> variation >> extent) {
+            if (!std::isfinite(parameter) || !std::isfinite(variation) || !std::isfinite(extent)) {
+                std::cerr << "non-finite input parameter\n";
+                return 1;
+            }
+            compute(fixture(scenario, parameter, variation, extent));
+        }
+        if (!std::cin.eof()) {
+            return 1;
+        }
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
         return 1;
     }
 }

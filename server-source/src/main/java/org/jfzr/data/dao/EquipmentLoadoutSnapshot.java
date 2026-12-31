@@ -85,10 +85,6 @@ final class EquipmentLoadoutSnapshot {
   static void normalizeIfNeeded(EquipmentDao owner, Connection connection, long who)
       throws Exception {
     // The shared case (a previously prepared character) never reserves a writer.
-    // 跨边界协同项：若同一角色同时存在待归一化的普通装备槽位（命中下方第一段 EXISTS），
-    // 将进入 EquipmentInstances.prepareInstances() -> EquipmentInstances.clearStaleEquipped()
-    // （server-source/src/main/java/org/jfzr/data/dao/EquipmentInstances.java:L73-L102），
-    // 后者位于本次独占边界之外且尚缺 p8_imprinting_slot 过滤条件，需另行协同审批排期补齐。
     String p3WornFilter = EquipmentDefinitionStatus.hasTable(connection, "p3_worn")
         ? " AND NOT EXISTS(SELECT 1 FROM p3_worn f WHERE f.character_id=i.character_id AND"
             + " f.instance=i.id)"

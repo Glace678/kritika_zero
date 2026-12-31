@@ -108,7 +108,7 @@ final class ImprintingStore {
       prepareImprintingTxn(connection, owner);
       requireImprintingCatalog(connection, id);
       reconcileLegacySlots(connection, owner);
-      ImprintingInventory.consumeUnequippedItems(connection, owner, id, grade, count, false);
+      ImprintingInventory.consumeUnequippedItems(connection, owner, id, grade, count, true);
       int coins = ImprintingCoins.creditImprintingCoinsInTx(connection, owner, rewardCoins);
       txn.commit();
       return coins;

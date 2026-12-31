@@ -18,6 +18,7 @@ import org.jfzr.session.Session;
 public final class StageCombatCoordinator {
   public static final long COMBO_DECAY_NANOS = 4_000_000_000L;
   private static final int OP_REBIRTH_POS = 0x0968;
+  private static final double NPC_FACING_THRESHOLD = 0.5;
   private static final WeakHashMap<StageCombatState, RoomFeedbackState> FEEDBACK_STATES =
       new WeakHashMap<>();
 
@@ -51,6 +52,7 @@ public final class StageCombatCoordinator {
     int comboCount;
     int maxCombo;
     long lastHitNanos;
+    boolean comboDirty;
 
     RoomFeedbackState(long entryGeneration) {
       this.entryGeneration = entryGeneration;
@@ -61,7 +63,9 @@ public final class StageCombatCoordinator {
       npcPoses.clear();
       counterWindows.clear();
       comboCount = 0;
+      maxCombo = 0;
       lastHitNanos = 0L;
+      comboDirty = false;
     }
   }
 
@@ -155,6 +159,10 @@ public final class StageCombatCoordinator {
     }
   }
 
+  /**
+   * 更新指定怪物的动态破招窗口状态。
+   * 当 {@code active} 为 {@code false}，或目标已死亡/销毁时立即清除窗口。
+   */
   public static void updateNpcCounterWindow(
       StageCombatState room, int npcSerial, boolean active, long expiresAtNanos) {
     RoomFeedbackState state = feedbackState(room);
@@ -172,6 +180,22 @@ public final class StageCombatCoordinator {
     }
   }
 
+  /**
+   * 按持续时长开启指定怪物的动态破招窗口，供边界外 AI 调度器在攻击前摇阶段调用。
+   * 当 {@code durationNanos <= 0} 时直接关闭窗口。
+   */
+  public static void openNpcCounterWindow(
+      StageCombatState room, int npcSerial, long now, long durationNanos) {
+    if (durationNanos <= 0L) {
+      updateNpcCounterWindow(room, npcSerial, false, 0L);
+      return;
+    }
+    updateNpcCounterWindow(room, npcSerial, true, now + durationNanos);
+  }
+
+  /**
+   * 查询指定怪物在 {@code now} 时刻是否处于有效动态破招窗口内；若已过期或死亡则自动清理。
+   */
   public static boolean isNpcCounterWindowActive(
       StageCombatState room, int npcSerial, long now) {
     RoomFeedbackState state = feedbackState(room);
@@ -210,6 +234,7 @@ public final class StageCombatCoordinator {
         state.maxCombo = state.comboCount;
       }
       state.lastHitNanos = now;
+      state.comboDirty = true;
       return new ComboSnapshot(state.comboCount, state.maxCombo, state.lastHitNanos);
     }
   }
@@ -220,11 +245,17 @@ public final class StageCombatCoordinator {
       return;
     }
     synchronized (state) {
+      if (state.comboCount != 0) {
+        state.comboDirty = true;
+      }
       state.comboCount = 0;
       state.lastHitNanos = 0L;
     }
   }
 
+  /**
+   * 获取当前扇区的只读连击快照，并在超时后按 {@link #COMBO_DECAY_NANOS} 衰减当前连击数。
+   */
   public static ComboSnapshot comboSnapshot(StageCombatState room, long now) {
     RoomFeedbackState state = feedbackState(room);
     if (state == null) {
@@ -233,7 +264,30 @@ public final class StageCombatCoordinator {
     synchronized (state) {
       if (state.comboCount > 0 && now - state.lastHitNanos >= COMBO_DECAY_NANOS) {
         state.comboCount = 0;
+        state.comboDirty = true;
       }
+      return new ComboSnapshot(state.comboCount, state.maxCombo, state.lastHitNanos);
+    }
+  }
+
+  /**
+   * 消费一次尚未下发的连击状态变更快照，供边界外协议编解码层在命中结算后广播原生连击/评价帧。
+   * 无新增变化时返回 {@code null}。
+   */
+  public static ComboSnapshot drainComboUpdate(StageCombatState room, long now) {
+    RoomFeedbackState state = feedbackState(room);
+    if (state == null) {
+      return null;
+    }
+    synchronized (state) {
+      if (state.comboCount > 0 && now - state.lastHitNanos >= COMBO_DECAY_NANOS) {
+        state.comboCount = 0;
+        state.comboDirty = true;
+      }
+      if (!state.comboDirty) {
+        return null;
+      }
+      state.comboDirty = false;
       return new ComboSnapshot(state.comboCount, state.maxCombo, state.lastHitNanos);
     }
   }
@@ -250,66 +304,90 @@ public final class StageCombatCoordinator {
     java.util.List<LootPositionCodec.Position> positions;
     try {
       positions = LootPositionCodec.read(packet.opcode(), packet.body());
-    } catch (IllegalArgumentException ignored) {
-      // Malformed position frame is ignored without mutating authoritative NPC pose.
+    } catch (IllegalArgumentException invalid) {
+      CombatHandler.log.debug(
+          "[combat] 忽略无效 NPC 位置上报 op=0x{} len={}: {}",
+          Integer.toHexString(packet.opcode()),
+          packet.bodyLength(),
+          invalid.getMessage());
       return;
     }
     RoomFeedbackState state = feedbackState(room);
     if (state == null || positions.isEmpty()) {
       return;
     }
-    int playerSerial = clientSession.playerSerial();
     for (LootPositionCodec.Position pt : positions) {
-      if (pt.serial() == playerSerial
-          || !room.roster.opponents.containsKey(pt.serial())
-          || room.roster.destroyed.containsKey(pt.serial())
-          || room.roster.monsterHp(pt.serial()) == 0.0
-          || !Double.isFinite(pt.x())
-          || !Double.isFinite(pt.y())
-          || !Double.isFinite(pt.z())) {
+      if (!isKnownHostileNpc(room, clientSession, pt.serial())
+          || !Float.isFinite(pt.x())
+          || !Float.isFinite(pt.y())
+          || !Float.isFinite(pt.z())) {
         continue;
       }
-      applyNpcPositionSample(room, state, pt, now);
+      applyNpcPositionSample(room, clientSession, state, pt, now);
     }
   }
 
   private static void applyNpcPositionSample(
       StageCombatState room,
+      Session clientSession,
       RoomFeedbackState state,
       LootPositionCodec.Position pt,
       long now) {
+    float[] previous = clientSession.lootPosition(pt.serial());
     EncounterGeometry.Pose updatedPose = null;
     synchronized (state) {
       NpcPoseState pose = state.npcPoses.get(pt.serial());
       if (pose == null) {
-        pose = new NpcPoseState(pt.x(), pt.y(), pt.z(), Double.NaN, Double.NaN);
-        pose.updatedAtNanos = now;
+        pose = seedNpcPose(previous, pt, now);
         state.npcPoses.put(pt.serial(), pose);
-        return;
       }
-      if (Double.isFinite(pose.x) && Double.isFinite(pose.z)) {
-        double dx = pt.x() - pose.x;
-        double dz = pt.z() - pose.z;
-        double norm = Math.hypot(dx, dz);
-        if (norm > 0.5) {
-          pose.faceX = dx / norm;
-          pose.faceZ = dz / norm;
-        }
-      }
-      pose.x = pt.x();
-      pose.z = pt.z();
-      pose.currentY = pt.y();
-      pose.groundY = Double.isFinite(pose.groundY) ? Math.min(pose.groundY, pt.y()) : pt.y();
-      pose.updatedAtNanos = now;
-      if (Double.isFinite(pose.faceX)
-          && Double.isFinite(pose.faceZ)
-          && Math.hypot(pose.faceX, pose.faceZ) > 0.01) {
-        updatedPose = new EncounterGeometry.Pose(pt.x(), pt.z(), pose.faceX, pose.faceZ);
-      }
+      updatedPose = updateNpcPoseLocked(pose, pt, now);
     }
+    clientSession.lootPosition(pt.serial(), pt.vector());
     if (updatedPose != null) {
       room.geometry.npc(pt.serial(), updatedPose);
     }
+  }
+
+  private static NpcPoseState seedNpcPose(
+      float[] previous, LootPositionCodec.Position pt, long now) {
+    if (previous != null
+        && previous.length >= 3
+        && Float.isFinite(previous[0])
+        && Float.isFinite(previous[2])) {
+      double prevY = Float.isFinite(previous[1]) ? previous[1] : pt.y();
+      NpcPoseState seeded =
+          new NpcPoseState(previous[0], prevY, previous[2], Double.NaN, Double.NaN);
+      seeded.updatedAtNanos = now;
+      return seeded;
+    }
+    NpcPoseState fresh = new NpcPoseState(pt.x(), pt.y(), pt.z(), Double.NaN, Double.NaN);
+    fresh.updatedAtNanos = now;
+    return fresh;
+  }
+
+  private static EncounterGeometry.Pose updateNpcPoseLocked(
+      NpcPoseState pose, LootPositionCodec.Position pt, long now) {
+    if (Double.isFinite(pose.x) && Double.isFinite(pose.z)) {
+      double dx = pt.x() - pose.x;
+      double dz = pt.z() - pose.z;
+      double norm = Math.hypot(dx, dz);
+      if (Double.isFinite(norm) && norm > NPC_FACING_THRESHOLD) {
+        pose.faceX = dx / norm;
+        pose.faceZ = dz / norm;
+      }
+    }
+    pose.x = pt.x();
+    pose.z = pt.z();
+    pose.currentY = pt.y();
+    pose.groundY = Double.isFinite(pose.groundY) ? Math.min(pose.groundY, pt.y()) : pt.y();
+    pose.updatedAtNanos = now;
+    if (Double.isFinite(pose.faceX)
+        && Double.isFinite(pose.faceZ)
+        && Math.hypot(pose.faceX, pose.faceZ) > 0.01) {
+      return new EncounterGeometry.Pose(pt.x(), pt.z(), pose.faceX, pose.faceZ);
+    }
+    return null;
   }
 
   static Runnable writerFor(StageCombatState room, Runnable liveWriter) {
@@ -342,13 +420,10 @@ public final class StageCombatCoordinator {
     }
   }
 
-  private static final double MIN_NPC_FACING_STEP = 0.01;
-
   static org.jfzr.physics.Vec recordMotion(StageCombatState room, Session clientSession, Packet packet) {
     long now = System.nanoTime();
     room.geometry.observe(clientSession, packet, now);
     observeNpcMotion(room, clientSession, packet, now);
-    refreshNpcPoses(room, clientSession, packet);
     var point = room.geometry.acceptedPosition(now);
     if (room.physics.enabled() && point != null && room.activePreload != null) {
       var sector = room.activePreload.get(clientSession.currentStage(),
@@ -360,55 +435,6 @@ public final class StageCombatCoordinator {
       }
     }
     return point;
-  }
-
-  private static void refreshNpcPoses(StageCombatState room, Session clientSession, Packet packet) {
-    if (clientSession == null
-        || packet == null
-        || clientSession.villageEntry()
-        || packet.opcode() == OP_REBIRTH_POS
-        || !LootPositionCodec.supports(packet.opcode())) {
-      return;
-    }
-    try {
-      for (LootPositionCodec.Position sample : LootPositionCodec.read(packet.opcode(), packet.body())) {
-        refreshNpcPose(room, clientSession, sample);
-      }
-    } catch (IllegalArgumentException invalid) {
-      CombatHandler.log.debug(
-          "[combat] 忽略无效 NPC 位置上报 op=0x{} len={}: {}",
-          Integer.toHexString(packet.opcode()),
-          packet.bodyLength(),
-          invalid.getMessage());
-    }
-  }
-
-  private static void refreshNpcPose(
-      StageCombatState room, Session clientSession, LootPositionCodec.Position sample) {
-    if (!isKnownHostileNpc(room, clientSession, sample.serial())
-        || !Float.isFinite(sample.x())
-        || !Float.isFinite(sample.y())
-        || !Float.isFinite(sample.z())) {
-      return;
-    }
-    float[] previous = clientSession.lootPosition(sample.serial());
-    if (previous == null
-        || previous.length < 3
-        || !Float.isFinite(previous[0])
-        || !Float.isFinite(previous[2])) {
-      clientSession.lootPosition(sample.serial(), sample.vector());
-      return;
-    }
-    double dx = sample.x() - previous[0];
-    double dz = sample.z() - previous[2];
-    double distance = Math.hypot(dx, dz);
-    if (Double.isFinite(distance) && distance > MIN_NPC_FACING_STEP) {
-      room.geometry.npc(
-          sample.serial(),
-          new org.jfzr.combat.EncounterGeometry.Pose(
-              sample.x(), sample.z(), dx / distance, dz / distance));
-      clientSession.lootPosition(sample.serial(), sample.vector());
-    }
   }
 
   private static boolean isKnownHostileNpc(StageCombatState room, Session clientSession, int serial) {

@@ -19,11 +19,13 @@ import org.jfzr.combat.NativeShotProfile;
 import org.jfzr.combat.NpcCombatStatsResolver;
 import org.jfzr.combat.RegisteredProjectileCatalog;
 import org.jfzr.combat.SkillCast;
+import org.jfzr.feature.P12CombatReports;
 import org.jfzr.session.Session;
 
 public final class StageProjectileContactAuthorityRegression {
   private static final int PLAYER_SERIAL = 1001;
   private static final int OPCODE_CHANGE_HP = 59254;
+  private static final int OPCODE_PROJECTILE_HIT = P12ConditionalS2cCodec.OP_PROJECTILE_HIT;
   private static int passed;
 
   private StageProjectileContactAuthorityRegression() {}
@@ -39,6 +41,9 @@ public final class StageProjectileContactAuthorityRegression {
       testPierceBudgetEnforcement(resourceRoot, engine);
       testMovingProjectileMinFlightTime(resourceRoot, engine);
       testLegitimateMeleeAndMonsterCounterAttack(resourceRoot, engine);
+      testLegacy22bProjectileHitGateDefaultOffAndOptIn(resourceRoot, engine);
+
+      testSectorGenerationResetsContactLedger(resourceRoot, engine);
       testCatalogAndNativeShotProfileContracts(resourceRoot);
       System.out.println("PASS StageProjectileContactAuthorityRegression cases=" + passed);
     } finally {
@@ -48,7 +53,7 @@ public final class StageProjectileContactAuthorityRegression {
 
   private static void testProbe03UnregisteredMultiHit(Path root, DamageFormulaEngine engine) {
     StageCombatState room = createRoom(root, engine);
-    Session session = createSession(new float[] {0.0f, 0.0f, 0.0f});
+    Session session = createSession(room, new float[] {0.0f, 0.0f, 0.0f});
     int[] targets = {2001, 2002, 2003};
     registerMonster(room, session, 2001, new float[] {1500.0f, 0.0f, 0.0f});
     registerMonster(room, session, 2002, new float[] {1500.0f, 50.0f, 0.0f});
@@ -70,7 +75,7 @@ public final class StageProjectileContactAuthorityRegression {
 
   private static void testPierceBudgetEnforcement(Path root, DamageFormulaEngine engine) throws Exception {
     StageCombatState room = createRoom(root, engine);
-    Session session = createSession(new float[] {100.0f, 0.0f, 0.0f});
+    Session session = createSession(room, new float[] {100.0f, 0.0f, 0.0f});
     int[] targets = {3001, 3002, 3003, 3004};
     for (int i = 0; i < targets.length; i++) {
       registerMonster(room, session, targets[i], new float[] {300.0f + i * 20.0f, 0.0f, 0.0f});
@@ -93,12 +98,12 @@ public final class StageProjectileContactAuthorityRegression {
   private static void testMovingProjectileMinFlightTime(Path root, DamageFormulaEngine engine)
       throws Exception {
     StageCombatState room = createRoom(root, engine);
-    Session session = createSession(new float[] {100.0f, 0.0f, 0.0f});
+    long t0 = System.nanoTime();
+    Session session = createSession(room, new float[] {100.0f, 0.0f, 0.0f}, t0);
     registerMonster(room, session, 4001, new float[] {150.0f, 0.0f, 0.0f});
     registerMonster(room, session, 4002, new float[] {1650.0f, 0.0f, 0.0f});
     installCastWindow(room.casts, "MOVING_SHOT", 202L, 4);
 
-    long t0 = System.nanoTime();
     long minFlight =
         NativeShotProfile.minFlightTimeNanos(
             1500.0, 1000.0, StageProjectileContact.FLIGHT_LATENCY_TOLERANCE_NANOS);
@@ -125,7 +130,7 @@ public final class StageProjectileContactAuthorityRegression {
   private static void testLegitimateMeleeAndMonsterCounterAttack(
       Path root, DamageFormulaEngine engine) {
     StageCombatState room = createRoom(root, engine);
-    Session session = createSession(new float[] {100.0f, 0.0f, 0.0f});
+    Session session = createSession(room, new float[] {100.0f, 0.0f, 0.0f});
     registerMonster(room, session, 5001, new float[] {200.0f, 0.0f, 0.0f});
 
     List<Integer> opcodes = new ArrayList<>();
@@ -133,12 +138,165 @@ public final class StageProjectileContactAuthorityRegression {
     int meleeApplied = room.onHitReport(session, meleePayload, (op, body) -> opcodes.add(op));
     require(meleeApplied == 1, "legitimate melee basic attack must succeed");
     require(room.monsterHp(5001) < 1000.0, "melee target must take damage");
+    require(opcodes.contains(OPCODE_CHANGE_HP), "melee hit emits 0xE776 ChangeHpResult");
+    require(!opcodes.contains(OPCODE_PROJECTILE_HIT), "default mode must not emit legacy 22B 0xCC65");
 
     double playerHpBefore = session.combatPlayerHp();
     byte[] monsterPayload = buildHitReportPayload(5001, new int[] {PLAYER_SERIAL});
     int monsterApplied = room.onHitReport(session, monsterPayload, (op, body) -> opcodes.add(op));
     require(monsterApplied == 1, "monster counter-attack must succeed");
     require(session.combatPlayerHp() < playerHpBefore, "player must take damage from monster");
+    passed++;
+  }
+
+  private static void testLegacy22bProjectileHitGateDefaultOffAndOptIn(
+      Path root, DamageFormulaEngine engine) {
+    String prev = System.getProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP);
+    try {
+      StageCombatState room = createRoom(root, engine);
+      Session session = createSession(room, new float[] {100.0f, 0.0f, 0.0f});
+      int npcSerial = 6001;
+      registerMonster(room, session, npcSerial, new float[] {200.0f, 0.0f, 0.0f});
+      long now = System.nanoTime();
+
+      // Default (unset): emits 0xE776 ChangeHpResult and blocks legacy 22B 0xCC65.
+      System.clearProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP);
+      List<Packet> defaultPackets = new ArrayList<>();
+      boolean okDefault =
+          StageProjectileContact.finishProjectileContact(
+              room,
+              session,
+              (op, body) -> defaultPackets.add(new Packet(op, body)),
+              npcSerial,
+              PLAYER_SERIAL,
+              true,
+              npcSerial,
+              null,
+              true,
+              true,
+              true,
+              true,
+              now,
+              150.0);
+      require(okDefault, "default finishProjectileContact succeeds");
+      require(
+          defaultPackets.stream().anyMatch(p -> p.opcode() == OPCODE_CHANGE_HP),
+          "default finishProjectileContact emits 0xE776 (59254)");
+      require(
+          defaultPackets.stream().noneMatch(p -> p.opcode() == OPCODE_PROJECTILE_HIT),
+          "default finishProjectileContact must not emit 0xCC65 (52325)");
+
+      // Explicit false: still blocks legacy 22B 0xCC65.
+      System.setProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP, "false");
+      List<Packet> falsePackets = new ArrayList<>();
+      boolean okFalse =
+          StageProjectileContact.finishProjectileContact(
+              room,
+              session,
+              (op, body) -> falsePackets.add(new Packet(op, body)),
+              npcSerial,
+              PLAYER_SERIAL,
+              true,
+              npcSerial,
+              null,
+              false,
+              false,
+              false,
+              false,
+              now + 1L,
+              100.0);
+      require(okFalse, "explicit false finishProjectileContact succeeds");
+      require(
+          falsePackets.stream().anyMatch(p -> p.opcode() == OPCODE_CHANGE_HP),
+          "explicit false finishProjectileContact emits 0xE776");
+      require(
+          falsePackets.stream().noneMatch(p -> p.opcode() == OPCODE_PROJECTILE_HIT),
+          "explicit false finishProjectileContact must not emit 0xCC65");
+
+      // Explicit opt-in true: emits both 0xE776 and 22B 0xCC65 with intact hitFlags.
+      System.setProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP, "true");
+      List<Packet> optInPackets = new ArrayList<>();
+      boolean okOptIn =
+          StageProjectileContact.finishProjectileContact(
+              room,
+              session,
+              (op, body) -> optInPackets.add(new Packet(op, body)),
+              npcSerial,
+              PLAYER_SERIAL,
+              true,
+              npcSerial,
+              null,
+              true,
+              true,
+              true,
+              true,
+              now + 2L,
+              800.0);
+      require(okOptIn, "opt-in lethal finishProjectileContact succeeds");
+      require(
+          optInPackets.stream().anyMatch(p -> p.opcode() == OPCODE_CHANGE_HP),
+          "opt-in finishProjectileContact emits 0xE776");
+      Packet hitPkt =
+          optInPackets.stream()
+              .filter(p -> p.opcode() == OPCODE_PROJECTILE_HIT)
+              .findFirst()
+              .orElse(null);
+      require(hitPkt != null, "opt-in finishProjectileContact emits 0xCC65 (52325)");
+      var decoded = P12ConditionalS2cCodec.decodeProjectileHit(hitPkt.body());
+      require(decoded.hits().size() == 1, "opt-in 0xCC65 contains single 22B HitInfoEntry");
+      var entry = decoded.hits().get(0);
+      int expectedFlags =
+          StageProjectileContact.FLAG_KILL
+              | StageProjectileContact.FLAG_COUNTER
+              | StageProjectileContact.FLAG_AIRBORNE;
+      require(
+          entry.targetSerial() == npcSerial
+              && entry.attackerSerial() == PLAYER_SERIAL
+              && entry.damage() == 800L
+              && entry.critical()
+              && entry.backAttack()
+              && (entry.hitFlags() & expectedFlags) == expectedFlags,
+          "opt-in 0xCC65 entry fields and hitFlags match contract");
+      passed++;
+    } finally {
+      if (prev == null) {
+        System.clearProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP);
+      } else {
+        System.setProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP, prev);
+      }
+    }
+  }
+
+  private static void testSectorGenerationResetsContactLedger(Path root, DamageFormulaEngine engine)
+      throws Exception {
+    StageCombatState room = createRoom(root, engine);
+    Session session = createSession(room, new float[] {100.0f, 0.0f, 0.0f});
+    registerMonster(room, session, 6001, new float[] {200.0f, 0.0f, 0.0f});
+    room.monsterHp(6001, 10_000.0);
+    long t0 = System.nanoTime();
+    List<Integer> opcodes = new ArrayList<>();
+
+    for (int i = 0; i < StageProjectileContact.MAX_UNREGISTERED_MELEE_HITS_PER_WINDOW; i++) {
+      require(invokeValidatedHit(room, session, 6001, true, t0, opcodes), "melee hit " + (i + 1) + " allowed");
+    }
+    require(!invokeValidatedHit(room, session, 6001, true, t0, opcodes), "4th melee hit in same window blocked");
+
+    installCastWindow(room.casts, "PIERCE_TWO", 303L, 4);
+    require(invokeValidatedHit(room, session, 6001, true, t0, opcodes), "pierce hit 1 allowed");
+    require(invokeValidatedHit(room, session, 6001, true, t0, opcodes), "pierce hit 2 allowed");
+    require(!invokeValidatedHit(room, session, 6001, true, t0, opcodes), "pierce hit 3 blocked before reset");
+
+    room.sectors.entryGeneration++;
+    room.casts.clearWindow();
+    registerMonster(room, session, 6002, new float[] {200.0f, 0.0f, 0.0f});
+    require(
+        invokeValidatedHit(room, session, 6002, true, t0, opcodes),
+        "melee window resets after sector entryGeneration increment");
+
+    installCastWindow(room.casts, "PIERCE_TWO", 303L, 2);
+    require(
+        invokeValidatedHit(room, session, 6002, true, t0, opcodes),
+        "cast ledger resets after sector entryGeneration increment");
     passed++;
   }
 
@@ -213,15 +371,35 @@ public final class StageProjectileContactAuthorityRegression {
     return room;
   }
 
-  private static Session createSession(float[] pos) {
+  private static Session createSession(StageCombatState room, float[] pos) {
+    return createSession(room, pos, System.nanoTime());
+  }
+
+  private static Session createSession(StageCombatState room, float[] pos, long now) {
     Session session = new Session("test-authority", null, null);
     session.playerSerial(PLAYER_SERIAL);
     session.villageEntry(false);
+    session.identityFrameSent(true);
     session.combatPlayerHp(1000.0);
     session.scenePosition(pos);
+    session.sceneDirection(new float[] {1.0f, 0.0f, 0.0f});
     session.actorStatusValues(
         Map.of("MaxHp", 1000.0, "AttackPower", 250.0, "Armor", 10.0, "HitRating", 100.0));
+    Packet p1 = new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(PLAYER_SERIAL, pos, 1000));
+    Packet p2 = new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(PLAYER_SERIAL, pos, 1050));
+    room.geometry.observe(session, p1, now - 50_000_000L);
+    room.geometry.observe(session, p2, now);
     return session;
+  }
+
+  private static byte[] positionSyncBody(int serial, float[] pos, int ts) {
+    ByteBuffer buf = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN);
+    buf.putInt(serial);
+    buf.putFloat(pos[0]);
+    buf.putFloat(pos[1]);
+    buf.putFloat(pos[2]);
+    buf.putInt(ts);
+    return buf.array();
   }
 
   private static void registerMonster(

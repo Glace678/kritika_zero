@@ -240,6 +240,35 @@ public final class EnchantIsolationRegression {
     System.out.println("PASS EARRING/NECKLACE + expiry/tab validation + market bind isolation");
   }
 
+  private static void testReadOnlySnapshotQueries(Path emptyDbPath, Path populatedDbPath)
+      throws Exception {
+    try (Database emptyRo = Database.readOnlySnapshot(emptyDbPath, SoloBalance.VANILLA)) {
+      EnchantService.installDefaultDatabase(emptyRo);
+      EnchantService roSvc = new EnchantService(emptyRo);
+      check(roSvc.queryEnchants(1L, 100L).isEmpty(),
+          "read-only snapshot without character_item_enchants must return empty queryEnchants");
+      check(EnchantService.loadMarketEnchantIds(-88L).isEmpty(),
+          "read-only snapshot without character_item_enchants must return empty market enchants");
+    } finally {
+      EnchantService.clearDefaultDatabase();
+    }
+
+    try (Database populatedRo = Database.readOnlySnapshot(populatedDbPath, SoloBalance.VANILLA)) {
+      EnchantService.installDefaultDatabase(populatedRo);
+      EnchantService roSvc = new EnchantService(populatedRo);
+      var enchants = roSvc.queryEnchants(1L, 100L);
+      check(enchants.size() == 3 && "Enchant_Attack_Rare".equals(enchants.get(0).enchantId()),
+          "read-only snapshot with table must return persisted enchants via queryEnchants");
+      var marketEnchants = EnchantService.loadMarketEnchantIds(-88L);
+      check(marketEnchants.size() == 1
+              && "Enchant_Attack_Rare".equals(marketEnchants.get(0)),
+          "read-only snapshot with table must return persisted market enchant IDs");
+    } finally {
+      EnchantService.clearDefaultDatabase();
+    }
+    System.out.println("PASS read-only snapshot queries (missing table + populated table)");
+  }
+
   private static void testSdbPartValidationStatsAndReadOnlyAggregation(
       Path dir, Database db, EnchantService svc) throws Exception {
     exec(db, "CREATE TABLE EnchantInfo(row_id INTEGER PRIMARY KEY, Id TEXT, AvailableEquipPartInfos TEXT)");
@@ -263,7 +292,8 @@ public final class EnchantIsolationRegression {
         + "(401,1,11,11,8002,0,'Orb_WeaponFire',21,'RARE',0.0,3,0,1,0,NULL),"
         + "(402,1,12,12,8003,0,'Orb_MissingSdb',22,'RARE',0.0,2,0,1,0,NULL),"
         + "(403,1,13,13,8004,0,'Orb_BootSpeedRate',23,'RARE',0.0,2,0,1,0,NULL),"
-        + "(404,1,14,14,8005,0,'Orb_XmlTailFire',24,'RARE',0.0,2,0,1,0,NULL)");
+        + "(404,1,14,14,8005,0,'Orb_XmlTailFire',24,'RARE',0.0,2,0,1,0,NULL),"
+        + "(405,1,15,15,8006,0,'Sword_A',1,'RARE',100.0,1,0,0,0,NULL)");
 
     // Weapon-only fire orb must be strictly rejected on FOOT without consuming scroll.
     assertApplyRejected(db, svc, 1L, 400L, 401L,
@@ -274,14 +304,26 @@ public final class EnchantIsolationRegression {
     assertApplyRejected(db, svc, 1L, 100L, 402L,
         "scroll missing SDB enchant definition must be rejected without AttackPower fallback");
 
-    // Weapon-only fire orb succeeds on MAIN_WEAPON with exact SDB fields.
-    var fireRes = svc.applyEnchant(1L, 100L, 401L, 1, new Random(77));
+    // Weapon-only fire orb succeeds on MAIN_WEAPON at slot 0 with exact SDB fields.
+    var fireRes = svc.applyEnchant(1L, 405L, 401L, 0, new Random(77));
     check("Elemental_SoulFire".equals(fireRes.entry().enchantId())
         && "WeaponElemental_Fire".equals(fireRes.entry().statKey())
         && "ADD".equals(fireRes.entry().increaseType())
         && fireRes.entry().statValue() == 1.0f
         && fireRes.entry().relativeRate() == 0.0f,
         "weapon fire orb must persist exact SDB WeaponElemental_Fire/ADD/1.0");
+
+    // Non-zero slotIndex must be rejected without consuming scroll (single-slot enforcement).
+    long orbBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=401");
+    boolean nonZeroRejected = false;
+    try {
+      svc.applyEnchant(1L, 405L, 401L, 1, new Random(78));
+    } catch (IllegalArgumentException expected) {
+      nonZeroRejected = true;
+    }
+    check(nonZeroRejected
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=401") == orbBefore,
+        "non-zero slotIndex=1 must be rejected without consuming scroll");
 
     // RATE + (min, max) range + RelativeRate on FOOT.
     var bootRes = svc.applyEnchant(1L, 400L, 403L, 0, new Random(88));
@@ -311,12 +353,20 @@ public final class EnchantIsolationRegression {
     EnchantService xmlSvc = new EnchantService(db, xmlRoot);
     assertApplyRejected(db, xmlSvc, 1L, 400L, 404L,
         "XML weapon-only fire orb must be rejected on FOOT");
-    var xmlRes = xmlSvc.applyEnchant(1L, 100L, 404L, 2, new Random(99));
+    var xmlRes = xmlSvc.applyEnchant(1L, 405L, 404L, 0, new Random(99));
     check("XmlTail_Fire".equals(xmlRes.entry().enchantId())
         && "ElementalEnchantFire".equals(xmlRes.entry().statKey())
         && "ADD".equals(xmlRes.entry().increaseType())
         && xmlRes.entry().statValue() == 18.0f,
         "XML trailing-fragment EnchantInfo must resolve exact SDB stat");
+
+    // Legacy multi-slot rows remain readable via queryEnchantsByInstanceIds for backward compatibility.
+    exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+        + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,applied_at) "
+        + "VALUES(1,405,1,'Legacy_Slot1','Orb_WeaponFire','RARE','AttackPower','ADD',10.0,0.0,1)");
+    var legacyBatch = svc.queryEnchantsByInstanceIds(1L, List.of(405L));
+    check(legacyBatch.containsKey(405L) && legacyBatch.get(405L).size() == 2,
+        "queryEnchantsByInstanceIds must remain compatible with historical multi-slot rows");
 
     // Read-only connection on empty DB without character_item_enchants must not write DDL.
     Path roDbPath = dir.resolve("ro-empty.db");
@@ -374,8 +424,8 @@ public final class EnchantIsolationRegression {
 
     // 2. Unequipped negative slot_index=-1 must be rejected, while equipped=1, slot_index=-1 still works.
     assertApplyRejected(db, svc, 1L, 307L, 200L, "unequipped slot_index=-1 must be rejected");
-    var equippedExtra = svc.applyEnchant(1L, 101L, 200L, 1, new Random(68));
-    check(equippedExtra.entry().inventoryId() == 101L && equippedExtra.entry().slotIndex() == 1,
+    var equippedExtra = svc.applyEnchant(1L, 101L, 200L, 0, new Random(68));
+    check(equippedExtra.entry().inventoryId() == 101L && equippedExtra.entry().slotIndex() == 0,
         "equipped item with slot_index=-1 must remain enchantable");
 
     // 3. Expiration check must compare against UTC regardless of non-UTC JVM default timezone.
@@ -402,18 +452,87 @@ public final class EnchantIsolationRegression {
     System.out.println("PASS market escrow guard + unequipped negative slot guard + UTC expiry check");
   }
 
+  private static void testSoftDeleteAndCatalogJoinMismatch(Path dir) throws Exception {
+    Path softDbPath = dir.resolve("soft-delete-catalog.db");
+    try (Database db = new Database(softDbPath.toString())) {
+      seedSchema(db);
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, delete_at TEXT)");
+      exec(db, "INSERT INTO game_character VALUES(1, NULL), (2, '2026-01-01 00:00:00')");
+      exec(db, "INSERT INTO character_inventory("
+          + "id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,"
+          + "grade,durability,stack_count,equipped,tab,enhance_level,expire_time) VALUES"
+          + "(501,1,15,15,9001,0,'Spoofed_Sword',1,'RARE',100.0,1,0,0,0,NULL),"
+          + "(502,1,16,16,9002,0,'Spoofed_Scroll',2,'RARE',0.0,3,0,1,0,NULL),"
+          + "(503,2,1,1,9003,0,'Enchant_Attack_Rare',2,'RARE',0.0,3,0,1,0,NULL)");
+      EnchantService svc = new EnchantService(db);
+      try (Connection conn = db.open()) {
+        EnchantService.ensureSchema(conn);
+      }
+      exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+          + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,applied_at) "
+          + "VALUES(2,50,0,'Enchant_Attack_Rare','Enchant_Attack_Rare','RARE','AttackPower','ADD',120.0,0.0,1)");
+
+      // item_row_id vs item_id mismatch must be rejected for both target and scroll.
+      assertApplyRejected(db, svc, 1L, 501L, 200L,
+          "readOwnedItem must reject target with mismatched item_row_id and item_id");
+      assertApplyRejected(db, svc, 1L, 100L, 502L,
+          "readOwnedItem must reject scroll with mismatched item_row_id and item_id");
+      check(svc.queryEnchants(1L, 100L).isEmpty() && svc.queryEnchants(1L, 501L).isEmpty(),
+          "mismatched item_row_id/item_id rejections must not persist enchants");
+
+      // Soft-deleted character (id=2) must be rejected on apply, replace, and remove.
+      assertApplyRejected(db, svc, 2L, 50L, 503L,
+          "soft-deleted character must be rejected by applyEnchant");
+      long char2ScrollBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=503");
+      boolean replaceRejected = false;
+      try {
+        svc.replaceEnchant(2L, 50L, 503L, 0, new Random(71));
+      } catch (IllegalArgumentException expected) {
+        replaceRejected = true;
+      }
+      boolean removeRejected = false;
+      try {
+        svc.removeEnchant(2L, 50L, 0);
+      } catch (IllegalArgumentException expected) {
+        removeRejected = true;
+      }
+      check(replaceRejected && removeRejected
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=503") == char2ScrollBefore
+          && svc.queryEnchants(2L, 50L).size() == 1,
+          "soft-deleted character replaceEnchant/removeEnchant must throw and preserve scroll and enchant");
+
+      // Active character (id=1, delete_at IS NULL) must still succeed on apply and remove.
+      var ok = svc.applyEnchant(1L, 100L, 200L, 0, new Random(72));
+      check(ok.entry().inventoryId() == 100L && svc.removeEnchant(1L, 100L, 0),
+          "active character with delete_at IS NULL must still apply and remove enchant");
+      System.out.println("PASS soft-deleted character block + item_row_id/item_id join mismatch rejection");
+    } finally {
+      Files.deleteIfExists(softDbPath);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("enchant-isolation-reg-");
     Path dbPath = dir.resolve("test.db");
-    try (Database db = new Database(dbPath.toString())) {
-      seedSchema(db);
-      EnchantService.installDefaultDatabase(db);
-      InventoryItemBusiness.bind(db, new EquipmentDao(db));
-      EnchantService svc = new EnchantService(db);
-      testCrossCharAndHighSerialIsolation(db, svc);
-      testAccessoriesExpiryTabsAndMarketBind(db, svc);
-      testSdbPartValidationStatsAndReadOnlyAggregation(dir, db, svc);
-      testMarketEscrowSlotAndUtcExpiry(db, svc);
+    Path emptyDbPath = dir.resolve("empty.db");
+    try {
+      try (Database emptyDb = new Database(emptyDbPath.toString())) {
+        seedSchema(emptyDb);
+      }
+      try (Database db = new Database(dbPath.toString())) {
+        seedSchema(db);
+        EnchantService.installDefaultDatabase(db);
+        InventoryItemBusiness.bind(db, new EquipmentDao(db));
+        EnchantService svc = new EnchantService(db);
+        testCrossCharAndHighSerialIsolation(db, svc);
+        testAccessoriesExpiryTabsAndMarketBind(db, svc);
+        testSdbPartValidationStatsAndReadOnlyAggregation(dir, db, svc);
+        testMarketEscrowSlotAndUtcExpiry(db, svc);
+      } finally {
+        EnchantService.clearDefaultDatabase();
+      }
+      testReadOnlySnapshotQueries(emptyDbPath, dbPath);
+      testSoftDeleteAndCatalogJoinMismatch(dir);
       System.out.println("ALL ENCHANT ISOLATION REGRESSION CHECKS PASSED");
     } finally {
       EnchantService.clearDefaultDatabase();

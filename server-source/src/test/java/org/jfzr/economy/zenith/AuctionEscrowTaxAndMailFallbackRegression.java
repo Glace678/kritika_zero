@@ -6,13 +6,17 @@
 
 package org.jfzr.economy.zenith;
 
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.economy.MailService;
+import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.TradeModels.EscrowedItemSpec;
 
 public final class AuctionEscrowTaxAndMailFallbackRegression {
   private static final String FEE_SQL =
@@ -26,6 +30,7 @@ public final class AuctionEscrowTaxAndMailFallbackRegression {
     total += testFivePercentTaxAndRounding();
     total += testFullWalletCurrencyMailFallback();
     total += testFullBagCancelItemMailFallback();
+    total += testExpiredItemMailSettlementAndLiquidation();
     total += testConcurrentBuyAndCancelMutex();
     System.out.printf("PASS AuctionEscrowTaxAndMailFallbackRegression checks=%d%n", total);
   }
@@ -74,20 +79,20 @@ public final class AuctionEscrowTaxAndMailFallbackRegression {
           WHERE sink_account='system:auction_fee' AND asset_type='GOLD' AND delta_amount=50 AND side=1
           """) == 1L, "复式账本应记录 +50 手续费贷方分录");
 
-      // 低额取整验证：19 金币 -> floor(19 * 5%) = 0；39 金币 -> floor(39 * 5%) = 1
+      // 低额取整验证：19 金币 -> ceil(19 * 5%) = 1；39 金币 -> ceil(39 * 5%) = 2
       fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 0, 19L, 0, 1) == 0, "挂牌 19 金币材料成功");
       long oidLow = fx.value("SELECT oid FROM p9_trades");
-      fx.check(fx.market(fx.marketB, 0x3356, -oidLow, 1) == 0, "19 金币零税边界成交成功");
-      fx.wallet(1, 1_000_969L, 10_000L);
+      fx.check(fx.market(fx.marketB, 0x3356, -oidLow, 1) == 0, "19 金币最低 1 金币税边界成交成功");
+      fx.wallet(1, 1_000_968L, 10_000L);
       fx.wallet(2, 998_981L, 10_000L);
-      fx.check(fx.value(FEE_SQL) == 50L, "19 金币按 floor 取整手续费为 0");
+      fx.check(fx.value(FEE_SQL) == 51L, "19 金币按 ceil 取整手续费为 1");
 
       fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 0, 39L, 0, 1) == 0, "挂牌 39 金币材料成功");
-      long oidFloor = fx.value("SELECT oid FROM p9_trades");
-      fx.check(fx.market(fx.marketB, 0x3356, -oidFloor, 1) == 0, "39 金币成交成功");
-      fx.wallet(1, 1_001_007L, 10_000L);
+      long oidCeil = fx.value("SELECT oid FROM p9_trades");
+      fx.check(fx.market(fx.marketB, 0x3356, -oidCeil, 1) == 0, "39 金币成交成功");
+      fx.wallet(1, 1_001_005L, 10_000L);
       fx.wallet(2, 998_942L, 10_000L);
-      fx.check(fx.value(FEE_SQL) == 51L, "39 金币按 floor 取整手续费应为 1");
+      fx.check(fx.value(FEE_SQL) == 53L, "39 金币按 ceil 取整手续费应为 2");
       fx.audit();
       return fx.checks();
     }
@@ -167,16 +172,104 @@ public final class AuctionEscrowTaxAndMailFallbackRegression {
           WHERE sink_account=? AND asset_type='ITEM:Material_Accessory_01' AND item_uid=73001 AND delta_amount=5 AND side=1
           """, "escrow:mail:1:" + mailId) == 1L, "撤单转邮件应记录完整复式分录");
 
-      // 腾出一个材料格后领取邮件，原 UID 完整恢复回背包
+      // 腾出一个材料格后领取邮件，原 UID 完整恢复回背包并核销托管账本
+      String cancelAsset = "ITEM:" + LedgerFixture.MATERIAL;
+      fx.check(accountItemNet(fx, "escrow:mail:1:" + mailId, cancelAsset, 73001L) == 5L,
+          "领取前 escrow:mail 持有 +5 个撤单材料");
+      long sellerItemBefore = accountItemNet(fx, "character:1", cancelAsset, 73001L);
       fx.exec("DELETE FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=0");
       var claim = new MailService(fx.db).claim(1L, mailId);
       fx.check(claim.grants().size() == 1 && claim.grants().getFirst().added() == 5, "领取撤单邮件应恢复 5 个材料");
       StockIdentity.assertStack(fx.observer, 1L, 73001L, LedgerFixture.MATERIAL, 5);
       fx.check(fx.value("SELECT count(*) FROM mail_attachments WHERE mail_id=? AND state='CLAIMED'", mailId) == 1L,
           "附件状态应更新为 CLAIMED");
+      fx.check(accountItemNet(fx, "escrow:mail:1:" + mailId, cancelAsset, 73001L) == 0L,
+          "领取撤单邮件后 escrow:mail 物品净额归零");
+      fx.check(accountItemNet(fx, "character:1", cancelAsset, 73001L) - sellerItemBefore == 5L,
+          "领取撤单邮件后 character:1 物品净额增加 +5");
+      fx.check(fx.value("SELECT count(*) FROM economy_ledger_tx WHERE request_key=?",
+          "ordinary-mail:claim:1:" + mailId) == 1L, "领取撤单邮件应写入 ordinary-mail:claim 分录");
+      try (Connection conn = fx.db.open()) {
+        var claimedMsg = new MailService.Message(mailId, "t", "c", 0L, 0, LedgerFixture.MATERIAL, 5, true, true);
+        var spec = new EscrowedItemSpec(
+            73001L, 73001L, LedgerFixture.MATERIAL, 1L, "MIDDLE", 80.25, 5, 0, null, 3, 0);
+        boolean rejectedReplay = false;
+        try {
+          OrdinaryMailJournal.bookedEscrow(conn, 1L, claimedMsg, 0L, List.of(spec));
+        } catch (SQLException expected) {
+          rejectedReplay = "Invalid booked ordinary mail settlement".equals(expected.getMessage());
+        }
+        fx.check(rejectedReplay, "已领取撤单物品邮件重放 bookedEscrow 应被拒绝");
+      }
+      assertBalancedJournal(fx);
       fx.audit();
       return fx.checks();
     }
+  }
+
+  private static int testExpiredItemMailSettlementAndLiquidation() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      installMailTables(fx);
+      String asset = "ITEM:" + LedgerFixture.MATERIAL;
+
+      // 1) 材料拍卖到期退回（0x9E6C）领取后托管归零、角色账本入账
+      fx.insert(1, 3, 0, 77001L, 1, 4);
+      fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 0, 300L, 0, 4) == 0, "到期领取用例挂牌 4 个材料成功");
+      fx.check(AuctionEscrow.expireListings(fx.db, 1_900_000_000L, 10) == 1, "到期扫描退回 1 笔材料挂单");
+      long expireMailId = fx.value("SELECT mail_id FROM mail_attachments WHERE item_uid=77001 AND state='HELD'");
+      fx.check(expireMailId > 0L && accountItemNet(fx, "escrow:mail:1:" + expireMailId, asset, 77001L) == 4L,
+          "到期退回领取前 escrow:mail 持有 +4 个材料");
+      long sellerItemBefore = accountItemNet(fx, "character:1", asset, 77001L);
+      var claim = new MailService(fx.db).claim(1L, expireMailId);
+      fx.check(claim.grants().size() == 1 && claim.grants().getFirst().added() == 4, "领取到期邮件恢复 4 个材料");
+      StockIdentity.assertStack(fx.observer, 1L, 77001L, LedgerFixture.MATERIAL, 4);
+      fx.check(accountItemNet(fx, "escrow:mail:1:" + expireMailId, asset, 77001L) == 0L,
+          "领取到期邮件后 escrow:mail 物品净额归零");
+      fx.check(accountItemNet(fx, "character:1", asset, 77001L) - sellerItemBefore == 4L,
+          "领取到期邮件后 character:1 物品净额增加 +4");
+      fx.check(fx.value("SELECT count(*) FROM economy_ledger_tx WHERE request_key=?",
+          "ordinary-mail:claim:1:" + expireMailId) == 1L, "领取到期邮件应写入 ordinary-mail:claim 分录");
+
+      // 2) 材料拍卖到期退回未领邮件进入角色清理清算：托管归零并转入 system:orphan_escrow
+      fx.insert(1, 3, 1, 77002L, 1, 3);
+      fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 1, 300L, 0, 3) == 0, "到期清算用例挂牌 3 个材料成功");
+      fx.check(AuctionEscrow.expireListings(fx.db, 1_900_000_000L, 10) == 1, "到期扫描退回待清算材料挂单");
+      long liqMailId = fx.value("SELECT mail_id FROM mail_attachments WHERE item_uid=77002 AND state='HELD'");
+      fx.check(liqMailId > 0L && accountItemNet(fx, "escrow:mail:1:" + liqMailId, asset, 77002L) == 3L,
+          "清算前 escrow:mail 持有 +3 个到期材料");
+      long orphanBefore = accountItemNet(fx, "system:orphan_escrow", asset, 77002L);
+      int liquidated = TradeModels.runImmediate(
+          fx.db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 1L));
+      fx.check(liquidated == 1, "清理 1 封未领拍卖到期退回物品邮件");
+      fx.check(accountItemNet(fx, "escrow:mail:1:" + liqMailId, asset, 77002L) == 0L,
+          "清算后 escrow:mail 物品净额归零");
+      fx.check(accountItemNet(fx, "system:orphan_escrow", asset, 77002L) - orphanBefore == 3L,
+          "清算后 system:orphan_escrow 物品净额增加 +3");
+      fx.check(fx.value("SELECT count(*) FROM economy_double_entry_journal WHERE source_account=?",
+          "escrow:mail:orphan:1:" + liqMailId) == 0L, "清算未写入错配的 escrow:mail:orphan 借方分录");
+      assertBalancedJournal(fx);
+      fx.audit();
+      return fx.checks();
+    }
+  }
+
+  private static long accountItemNet(LedgerFixture fx, String account, String asset, long itemUid)
+      throws SQLException {
+    return fx.value("""
+        SELECT COALESCE(SUM(CASE WHEN sink_account=? AND side=1 THEN delta_amount
+            WHEN source_account=? AND side=-1 THEN delta_amount ELSE 0 END), 0)
+        FROM economy_double_entry_journal
+        WHERE asset_type=? AND item_uid=?
+        """, account, account, asset, itemUid);
+  }
+
+  private static void assertBalancedJournal(LedgerFixture fx) throws SQLException {
+    fx.check(fx.value("""
+        SELECT COUNT(*) FROM (
+          SELECT tx_id, pair_no FROM economy_double_entry_journal
+          GROUP BY tx_id, pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0
+        )
+        """) == 0L, "全库双录借贷严格配平");
   }
 
   private static int testConcurrentBuyAndCancelMutex() throws Exception {

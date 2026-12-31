@@ -144,6 +144,19 @@ final class MonsterAiOutbox {
     return item;
   }
 
+  synchronized void clear() {
+    pending.clear();
+    draining = false;
+  }
+
+  synchronized int pendingSize() {
+    return pending.size();
+  }
+
+  synchronized long droppedCount() {
+    return droppedCount;
+  }
+
   static P12ConditionalS2cCodec.ActionSyncData snapshot(
       MonsterAiBrain brain, int actionSerial, float nowSec) {
     Map<String, String> params =

@@ -21,7 +21,7 @@ import org.jfzr.data.sdb.SdbRelationLayout.ViewSpec;
 import java.util.LinkedHashSet;
 import java.util.List;
 import org.jfzr.data.Database;
-import org.jfzr.data.dao.TransactionRollback;
+import org.jfzr.feature.WriteTxn;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -116,7 +116,7 @@ public final class RelationBuilder {
     try {
       return SdbRelationPointers.fill(connection, pointer);
     } catch (Exception failure) {
-      log.debug("指针 {}.{} 失败: {}", pointer.table(), pointer.column(), failure.toString());
+      log.warn("指针 {}.{} 失败: {}", pointer.table(), pointer.column(), failure.toString());
       return -1L;
     }
   }
@@ -150,8 +150,9 @@ public final class RelationBuilder {
     try {
       List<String> missingTables = missingRequiredTables(connection, spec.requiredTables());
       if (!missingTables.isEmpty()) {
+        dropView(connection, spec.name());
         log.debug(
-            "视图 {} 跳过重建（缺少依赖表: {}）",
+            "视图 {} 跳过重建并清理既有视图（缺少依赖表: {}）",
             spec.name(),
             String.join(", ", missingTables));
         return ViewOutcome.SKIPPED;
@@ -175,9 +176,17 @@ public final class RelationBuilder {
     return missing;
   }
 
+  private static void dropView(Connection connection, String name) throws SQLException {
+    try (var tx = new org.jfzr.feature.WriteTxn(connection);
+        Statement statement = connection.createStatement()) {
+      statement.executeUpdate("DROP VIEW IF EXISTS " + quote(name));
+      tx.commit();
+    }
+  }
+
   private static void replaceView(Connection connection, String name, String definition)
       throws SQLException {
-    try (var tx = new org.jfzr.feature.WriteTxn(connection);
+    try (var tx = new WriteTxn(connection);
         Statement statement = connection.createStatement()) {
       statement.executeUpdate("DROP VIEW IF EXISTS " + quote(name));
       statement.executeUpdate(definition);
@@ -190,7 +199,7 @@ public final class RelationBuilder {
   }
 
   private ParentCounts rebuildParents() {
-    try (Connection connection = db.open(); var tx = new org.jfzr.feature.WriteTxn(connection)) {
+    try (Connection connection = db.open(); var tx = new WriteTxn(connection)) {
       try (var ddl = connection.createStatement()) {
         ddl.executeUpdate("CREATE TABLE IF NOT EXISTS sdb_type_map (parent_type TEXT PRIMARY KEY, table_name TEXT)");
       }
@@ -249,7 +258,7 @@ public final class RelationBuilder {
 
   private static boolean indexChildren(Connection connection, String name) throws SQLException {
     String table = quote(name);
-    String linked = "_parent_row_id IS NOT NULL AND _parent_row_id NOT IN ('0','')";
+    String linked = positiveParentRowIdSql("_parent_row_id");
     if (scalar(connection, "SELECT EXISTS(SELECT 1 FROM " + table + " WHERE " + linked + ")") == 0) {
       return false;
     }
@@ -265,20 +274,16 @@ public final class RelationBuilder {
   }
 
   private void buildDerived() throws Exception {
-    try (var connection = db.open()) {
-      connection.setAutoCommit(false);
-      try {
-        if (tableExists(connection, "ShopInfo")) {
-          classifyShops(connection);
-        }
-        if (tableExists(connection, "SellItem")) {
-          updateSellItemRowKind(connection);
-        }
-        connection.commit();
-      } catch (Exception failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
+    try (var connection = db.open(); var tx = new WriteTxn(connection)) {
+      if (hasAllColumns(connection, "ShopInfo", "row_id", "Id", "src_file")) {
+        classifyShops(connection);
+      } else if (tableExists(connection, "ShopInfo")) {
+        log.debug("跳过 ShopInfo 规范行分类（缺少必需列 row_id/Id/src_file）");
       }
+      if (tableExists(connection, "SellItem")) {
+        updateSellItemRowKind(connection);
+      }
+      tx.commit();
     }
   }
 
@@ -291,13 +296,18 @@ public final class RelationBuilder {
     }
   }
 
+  private static final String CN_SHOP_FILE_PREDICATE = "src_file LIKE '%\\_CN%' ESCAPE '\\'";
+
   private record ShopChoice(long row, boolean canonical) {}
 
   private static void classifyShops(Connection connection) throws Exception {
     addColumn(connection, "ShopInfo", "Region", "TEXT");
     addColumn(connection, "ShopInfo", "IsCanonical", "INTEGER");
     try (var sql = connection.createStatement()) {
-      sql.executeUpdate("UPDATE ShopInfo SET Region = CASE WHEN src_file LIKE '%_CN%' THEN 'CN' ELSE 'BASE' END");
+      sql.executeUpdate(
+          "UPDATE ShopInfo SET Region = CASE WHEN "
+              + CN_SHOP_FILE_PREDICATE
+              + " THEN 'CN' ELSE 'BASE' END");
       sql.executeUpdate("UPDATE ShopInfo SET IsCanonical = 0");
     }
     var choices = selectShops(connection);
@@ -314,7 +324,10 @@ public final class RelationBuilder {
   }
 
   private static List<ShopChoice> selectShops(Connection connection) throws SQLException {
-    String sql = "SELECT row_id, Id FROM ShopInfo ORDER BY Id, (src_file LIKE '%_CN%') DESC, row_id";
+    String sql =
+        "SELECT row_id, Id FROM ShopInfo ORDER BY Id, ("
+            + CN_SHOP_FILE_PREDICATE
+            + ") DESC, row_id";
     var choices = new ArrayList<ShopChoice>();
     var seen = new HashSet<String>();
     try (var query = connection.createStatement(); var rows = query.executeQuery(sql)) {
@@ -327,45 +340,66 @@ public final class RelationBuilder {
 
   private long buildContextualSellItem() throws Exception {
     try (Connection connection = this.db.open()) {
-      if (!tableExists(connection, "SellItem")) {
+      if (!hasContextualSellItemSchema(connection)) {
+        log.debug("跳过 SellItem 商品上下文指针重建（缺少依赖表或必需列）");
         return 0L;
       }
 
-      connection.setAutoCommit(false);
-      try {
+      long currentScalar;
+      long localScalar;
+      long scalar2;
+      try (var tx = new WriteTxn(connection)) {
         populateContextualSellItem(connection);
-        long currentScalar =
+        currentScalar =
             scalar(connection, "SELECT COUNT(*) FROM SellItem WHERE RowKind = 'GOODS'");
-        long localScalar =
+        localScalar =
             scalar(connection, "SELECT COUNT(*) FROM SellItem WHERE RowKind = 'LIMIT'");
-        long scalar2 =
+        scalar2 =
             scalar(
                 connection,
                 "SELECT COUNT(*) FROM SellItem WHERE RowKind = 'LIMIT' AND SellItemRef_row_id IS NOT NULL");
-        connection.commit();
-        log.info(
-            "  SellItem: \u5546\u54c1={} \u9650\u8d2d={}\uff08\u540c\u5e97\u89e3\u6790 {}\uff09",
-            new Object[] {currentScalar, localScalar, scalar2});
-        return scalar2;
-      } catch (Exception failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
+        tx.commit();
       }
+      log.info(
+          "  SellItem: \u5546\u54c1={} \u9650\u8d2d={}\uff08\u540c\u5e97\u89e3\u6790 {}\uff09",
+          new Object[] {currentScalar, localScalar, scalar2});
+      return scalar2;
     }
+  }
+
+  private static boolean hasContextualSellItemSchema(Connection connection) throws SQLException {
+    return hasAllColumns(
+            connection, "SellItem", "row_id", "Id", "SellItemId",
+            "_parent_table", "_parent_type", "_parent_row_id", "RowKind")
+        && hasAllColumns(connection, "LimitedNpcShopItemInfo", "row_id", "Id", "Shop_row_id")
+        && hasAllColumns(connection, "ShopInfo", "row_id", "Id", "IsCanonical");
   }
 
   private static void populateContextualSellItem(Connection connection) throws Exception {
     addColumn(connection, "SellItem", "Shop_row_id", "INTEGER");
     addColumn(connection, "SellItem", "SellItemRef_row_id", "INTEGER");
     addColumn(connection, "SellItem", "SellItemRef_shop_id", "TEXT");
+    String validParent = positiveParentRowIdSql("_parent_row_id");
+    String validChildParent = positiveParentRowIdSql("si._parent_row_id");
 
     try (Statement statement = connection.createStatement()) {
       statement.executeUpdate(
-          "UPDATE SellItem SET Shop_row_id = CASE WHEN _parent_table = 'ShopInfo' THEN CAST(_parent_row_id AS INTEGER) ELSE (SELECT l.Shop_row_id FROM LimitedNpcShopItemInfo l WHERE l.row_id = CAST(SellItem._parent_row_id AS INTEGER)) END");
+          "UPDATE SellItem SET Shop_row_id = CASE WHEN " + validParent
+              + " THEN CASE WHEN _parent_table = 'ShopInfo' THEN CAST(_parent_row_id AS INTEGER)"
+              + " ELSE (SELECT l.Shop_row_id FROM LimitedNpcShopItemInfo l"
+              + " WHERE l.row_id = CAST(SellItem._parent_row_id AS INTEGER)) END ELSE NULL END");
       statement.executeUpdate(
-          "UPDATE SellItem SET SellItemRef_shop_id = (SELECT l.Id FROM LimitedNpcShopItemInfo l WHERE l.row_id = CAST(SellItem._parent_row_id AS INTEGER))");
+          "UPDATE SellItem SET SellItemRef_shop_id = CASE WHEN _parent_table = 'LimitedNpcShopItemInfo' AND " + validParent
+              + " THEN (SELECT l.Id FROM LimitedNpcShopItemInfo l"
+              + " WHERE l.row_id = CAST(SellItem._parent_row_id AS INTEGER)) ELSE NULL END");
       statement.executeUpdate(
-          "UPDATE SellItem SET SellItemRef_row_id = (SELECT si.row_id FROM SellItem si JOIN ShopInfo sp ON CAST(si._parent_row_id AS INTEGER) = sp.row_id WHERE si._parent_type = 'Apple::Sdb::ShopInfo'   AND sp.Id = SellItem.SellItemRef_shop_id   AND si.Id = SellItem.SellItemId ORDER BY (sp.IsCanonical = 1) DESC, si.row_id LIMIT 1) WHERE SellItemId IS NOT NULL AND SellItemId <> ''");
+          "UPDATE SellItem SET SellItemRef_row_id = CASE WHEN _parent_table = 'LimitedNpcShopItemInfo' AND " + validParent
+              + " AND SellItemId IS NOT NULL AND SellItemId <> '' THEN ("
+              + "SELECT si.row_id FROM SellItem si"
+              + " JOIN ShopInfo sp ON CAST(si._parent_row_id AS INTEGER) = sp.row_id"
+              + " WHERE si._parent_type = 'Apple::Sdb::ShopInfo' AND " + validChildParent
+              + " AND sp.Id = SellItem.SellItemRef_shop_id AND si.Id = SellItem.SellItemId"
+              + " ORDER BY (sp.IsCanonical = 1) DESC, si.row_id LIMIT 1) ELSE NULL END");
       statement.executeUpdate(
           "CREATE INDEX IF NOT EXISTS idx_SellItem_Shop_row_id ON SellItem (Shop_row_id)");
       statement.executeUpdate(

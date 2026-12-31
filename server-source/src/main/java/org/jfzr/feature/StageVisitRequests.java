@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.game.GameContext;
 import org.jfzr.data.dao.QuestRulesDao;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
@@ -226,6 +227,17 @@ final class StageVisitRequests {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
+    handleStageMisc(null, stateDao, characterId, clientSession, opcode, packet, overrides);
+  }
+
+  static void handleStageMisc(
+      GameContext context,
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
     StageLobbyStateStore.observeSession(clientSession);
     if (opcode == OP_SELECT_CHAOS_DIFFICULTY) {
       StageLobbyStateStore.handleSelectChaosDifficulty(stateDao, characterId, packet);
@@ -259,10 +271,11 @@ final class StageVisitRequests {
       return;
     }
     handleStageNavigationAndCounters(
-        stateDao, characterId, clientSession, opcode, packet, overrides);
+        context, stateDao, characterId, clientSession, opcode, packet, overrides);
   }
 
   static void handleStageNavigationAndCounters(
+      GameContext context,
       P12WaveStateDao stateDao,
       int characterId,
       Session clientSession,
@@ -283,7 +296,7 @@ final class StageVisitRequests {
     }
     if (opcode == OP_REQUEST_RECHALLENGE) {
       StageLobbyStateStore.handleRequestRechallenge(
-          stateDao, characterId, clientSession, overrides);
+          context, stateDao, characterId, clientSession, overrides);
       if (Integer.valueOf(0).equals(overrides.get("Result"))) {
         StageG12LifecycleBridge.closeWatchableRoom(stateDao, clientSession, characterId);
       }
@@ -443,22 +456,31 @@ final class StageVisitRequests {
       overrides.put("Result", 1);
       return;
     }
-    if (rule.probability() < 1.0 && INTRUSION_RNG.nextDouble() >= rule.probability()) {
-      overrides.put("Result", 1);
-      return;
-    }
     String runKey = StageLobbyStateStore.resolveStageRunKey(clientSession);
-    boolean recorded = StageLobbyStateStore.recordRunIntrusion(
-        stateDao, characterId, runKey, stageId, rule.npcId(), rule.dropId());
-    overrides.put("Result", recorded ? 0 : 1);
+    boolean triggered = StageLobbyStateStore.claimAndRollRunIntrusion(
+        stateDao,
+        characterId,
+        runKey,
+        stageId,
+        rule.npcId(),
+        rule.dropId(),
+        rule.probability(),
+        () -> StageLobbyStateStore.nextIntrusionRoll(INTRUSION_RNG));
+    if (triggered && StageLobbyStateStore.isCombatReadable(clientSession)) {
+      clientSession.stageRoom().combat().registerIntrusionNpc(clientSession, rule.npcId());
+    }
+    overrides.put("Result", triggered ? 0 : 1);
   }
 
   private static void handleRenewNpcSummon(Session clientSession, Map<String, Object> overrides) {
-    if (!StageLobbyStateStore.isInCombatDungeon(clientSession)) {
+    if (!StageLobbyStateStore.isInCombatDungeon(clientSession)
+        || !StageLobbyStateStore.isCombatReadable(clientSession)) {
       overrides.put("ReviveActorIds", ContainerPayload.arrayOf(List.of(), 0));
       return;
     }
-    List<Integer> actorSerials = StageLobbyStateStore.collectAliveCombatSerials(clientSession);
+    String stageId = clientSession.currentStage().trim();
+    List<Integer> actorSerials =
+        clientSession.stageRoom().combat().reviveDeadSummonedNpcs(stageId);
     if (actorSerials.isEmpty()) {
       overrides.put("ReviveActorIds", ContainerPayload.arrayOf(List.of(), 0));
       return;

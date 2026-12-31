@@ -44,6 +44,11 @@ public final class Phase9Offline {
       int readyExpeditionCount,
       int matureGardenCount) {}
 
+  public record OnlineSessionSettlement(
+      SessionActiveSummary summary,
+      long goldAfter,
+      List<FeatureDb.InventoryChange> inventoryChanges) {}
+
   private record GoodsEntry(String item, int count) {}
 
   private enum RedeemOutcome {
@@ -91,7 +96,7 @@ public final class Phase9Offline {
       throw new IllegalArgumentException("Invalid offline settlement request");
     }
     return game.write(
-        conn -> settleOfflineOnConnection(conn, game.who, lastLogoutEpochSec, game.now()));
+        conn -> settleOfflineOnConnection(conn, game.who, lastLogoutEpochSec, game.now(), false, 0L));
   }
 
   public static SessionActiveSummary touchAndSettleOnSessionActive(Phase9Endgame game)
@@ -117,17 +122,61 @@ public final class Phase9Offline {
       settlement = new SettlementResult(0L, 0L, 0L, nowEpochSec, false);
       initialized = true;
     } else {
-      settlement = settleOfflineOnConnection(connection, owner, baseline, nowEpochSec);
+      settlement = settleOfflineOnConnection(connection, owner, baseline, nowEpochSec, false, 0L);
     }
-    int redeemed = redeemLegacyGoods(connection, owner);
+    int redeemed = redeemLegacyGoods(connection, owner, null);
     int readyExpeditions = countReady(connection, "p9_explore", owner, nowEpochSec);
     int matureGardens = countReady(connection, "p9_garden", owner, nowEpochSec);
     return new SessionActiveSummary(
         settlement, initialized, redeemed, readyExpeditions, matureGardens);
   }
 
+  public static OnlineSessionSettlement touchAndSettleForOnlineSession(Phase9Endgame game)
+      throws Exception {
+    if (game == null) {
+      throw new IllegalArgumentException("Invalid session settlement request");
+    }
+    return game.write(conn -> touchAndSettleForOnlineSession(conn, game.who, game.now()));
+  }
+
+  public static OnlineSessionSettlement touchAndSettleForOnlineSession(
+      Connection connection, long owner, long nowEpochSec) throws Exception {
+    if (connection == null || owner <= 0 || nowEpochSec <= 0) {
+      throw new IllegalArgumentException("Invalid session settlement request");
+    }
+    ensureOfflineSchema(connection);
+    long currentGold = loadGold(connection, owner);
+    long[] marks = loadWatermarks(connection, owner);
+    long baseline = marks[0] > 0L ? marks[0] : marks[1];
+    SettlementResult settlement;
+    boolean initialized = false;
+    if (baseline <= 0L) {
+      upsertSettlement(connection, owner, nowEpochSec, nowEpochSec, 0L);
+      settlement = new SettlementResult(0L, 0L, 0L, nowEpochSec, false);
+      initialized = true;
+    } else {
+      settlement =
+          settleOfflineOnConnection(connection, owner, baseline, nowEpochSec, true, currentGold);
+    }
+    List<FeatureDb.InventoryChange> changes = new ArrayList<>();
+    int redeemed = redeemLegacyGoods(connection, owner, changes);
+    int readyExpeditions = countReady(connection, "p9_explore", owner, nowEpochSec);
+    int matureGardens = countReady(connection, "p9_garden", owner, nowEpochSec);
+    var summary =
+        new SessionActiveSummary(
+            settlement, initialized, redeemed, readyExpeditions, matureGardens);
+    return new OnlineSessionSettlement(
+        summary, currentGold + settlement.goldGranted(), List.copyOf(changes));
+  }
+
   private static SettlementResult settleOfflineOnConnection(
-      Connection conn, long owner, long lastLogoutEpochSec, long now) throws SQLException {
+      Connection conn,
+      long owner,
+      long lastLogoutEpochSec,
+      long now,
+      boolean capGold,
+      long currentGold)
+      throws SQLException {
     ensureOfflineSchema(conn);
     long[] marks = loadWatermarks(conn, owner);
     long lastSettleAt = marks[0];
@@ -140,18 +189,32 @@ public final class Phase9Offline {
     long effectiveSeconds =
         effectiveOfflineSeconds(lastLogoutEpochSec, lastSettleAt, now, MAX_OFFLINE_SECONDS);
     long rewardUnits = effectiveSeconds / SECONDS_PER_REWARD_UNIT;
-    long gold = Math.multiplyExact(rewardUnits, GOLD_PER_MINUTE);
+    long rawGold = Math.multiplyExact(rewardUnits, GOLD_PER_MINUTE);
     long nextHighWater = Math.max(highWater, now);
     if (rewardUnits == 0L) {
       upsertSettlement(conn, owner, lastSettleAt, nextHighWater, 0L);
       return new SettlementResult(rawElapsed, 0L, 0L, rewardBase, false);
     }
     long claimedSeconds = Math.multiplyExact(rewardUnits, SECONDS_PER_REWARD_UNIT);
-    long nextSettleAt =
-        rawElapsed >= MAX_OFFLINE_SECONDS ? now : rewardBase + claimedSeconds;
+    long nextSettleAt = rawElapsed >= MAX_OFFLINE_SECONDS ? now : rewardBase + claimedSeconds;
+    long creditableGold =
+        capGold ? Math.min(rawGold, Math.max(0L, (long) Integer.MAX_VALUE - currentGold)) : rawGold;
     upsertSettlement(conn, owner, nextSettleAt, nextHighWater, claimedSeconds);
-    creditGold(conn, owner, gold);
-    return new SettlementResult(rawElapsed, claimedSeconds, gold, nextSettleAt, false);
+    if (!capGold || creditableGold > 0L) {
+      creditGold(conn, owner, creditableGold);
+    }
+    return new SettlementResult(rawElapsed, claimedSeconds, creditableGold, nextSettleAt, false);
+  }
+
+  private static long loadGold(Connection conn, long owner) throws SQLException {
+    try (PreparedStatement ps =
+        conn.prepareStatement("SELECT gold FROM game_character WHERE id=?")) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        Phase9Endgame.require(rs.next());
+        return rs.getLong(1);
+      }
+    }
   }
 
   private static void creditGold(Connection conn, long owner, long delta) throws SQLException {
@@ -180,7 +243,9 @@ public final class Phase9Offline {
     }
   }
 
-  private static int redeemLegacyGoods(Connection conn, long owner) throws Exception {
+  private static int redeemLegacyGoods(
+      Connection conn, long owner, List<FeatureDb.InventoryChange> collectedChanges)
+      throws Exception {
     if (!tableExists(conn, "p9_goods")
         || !tableExists(conn, "ItemInfo")
         || !tableExists(conn, "inventory_tab_map")
@@ -191,7 +256,8 @@ public final class Phase9Offline {
     List<GoodsEntry> entries = loadRedeemableGoods(conn, owner);
     int totalRedeemed = 0;
     for (GoodsEntry entry : entries) {
-      totalRedeemed += redeemItemWithFallback(conn, owner, entry.item(), entry.count());
+      totalRedeemed +=
+          redeemItemWithFallback(conn, owner, entry.item(), entry.count(), collectedChanges);
     }
     return totalRedeemed;
   }
@@ -216,13 +282,18 @@ public final class Phase9Offline {
   }
 
   private static int redeemItemWithFallback(
-      Connection conn, long owner, String item, int totalCount) throws Exception {
+      Connection conn,
+      long owner,
+      String item,
+      int totalCount,
+      List<FeatureDb.InventoryChange> collectedChanges)
+      throws Exception {
     int remaining = totalCount;
     int redeemed = 0;
     int maxBatch = REDEEM_BATCH_LIMIT;
     while (remaining > 0) {
       int batch = Math.min(remaining, maxBatch);
-      RedeemOutcome outcome = redeemSingleBatch(conn, owner, item, batch);
+      RedeemOutcome outcome = redeemSingleBatch(conn, owner, item, batch, collectedChanges);
       if (outcome == RedeemOutcome.OK) {
         redeemed += batch;
         remaining -= batch;
@@ -236,7 +307,12 @@ public final class Phase9Offline {
   }
 
   private static RedeemOutcome redeemSingleBatch(
-      Connection conn, long owner, String item, int batch) throws Exception {
+      Connection conn,
+      long owner,
+      String item,
+      int batch,
+      List<FeatureDb.InventoryChange> collectedChanges)
+      throws Exception {
     execSavepoint(conn, "SAVEPOINT p9_auto_redeem");
     try {
       int updated =
@@ -248,8 +324,11 @@ public final class Phase9Offline {
               item,
               batch);
       Phase9Endgame.require(updated == 1);
-      RewardInventory.give(conn, owner, item, batch);
+      List<FeatureDb.InventoryChange> batchChanges = RewardInventory.give(conn, owner, item, batch);
       execSavepoint(conn, "RELEASE SAVEPOINT p9_auto_redeem");
+      if (collectedChanges != null) {
+        collectedChanges.addAll(batchChanges);
+      }
       return RedeemOutcome.OK;
     } catch (RewardInventory.Full full) {
       rollbackSavepoint(conn);

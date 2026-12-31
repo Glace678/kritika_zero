@@ -12,7 +12,9 @@ import org.jfzr.admin.AdminSupport;
 import org.jfzr.combat.*;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.*;
+import org.jfzr.feature.P12CombatReports;
 import org.jfzr.physics.*;
+import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
 
@@ -159,7 +161,7 @@ public final class FairPlayValidatorRegression {
     record(connection, damage(maximum * 10, maximum), DAMAGE, Grade.AUTO_SUSPEND);
     var combatConsistencyValidator = new CombatConsistencyValidator(50);
     check(combatConsistencyValidator.cast(1, 40, 600, 10).allowedEvent(), "cast");
-    record(connection, combatConsistencyValidator.cast(1, 600, 600, 10), COOLDOWN, Grade.CORRECT);
+    record(connection, combatConsistencyValidator.cast(1, 500, 600, 10), COOLDOWN, Grade.CORRECT);
     check(combatConsistencyValidator.energy() == 40, "no double debit");
     check(
         combatConsistencyValidator.cast(1, 640, 450, 5).allowedEvent()
@@ -291,8 +293,13 @@ public final class FairPlayValidatorRegression {
     verifyNullSignalAtomicity();
     verifyCadenceWindowCap();
     verifyMonotonicEpochAndJournal();
+    verifyV1MigrationAndTamperDetection();
+    verifyAdversarialBypassesAndCooldownJitter();
+
     int[] values = normal(damageFormulaEngine, actor, npc, atk, cap);
     verifyBridgeAndNoCeilingSelfCheck();
+    verifyHardeningBypassAndJitterRegressions();
+    verifyRiskAwareRegistryEviction();
     var out = new LinkedHashMap<String, Object>();
     out.put("scope", "in-process policy recommendations; no account action");
     out.put("cases", categories);
@@ -513,6 +520,113 @@ public final class FairPlayValidatorRegression {
     }
   }
 
+  private static void verifyV1MigrationAndTamperDetection() throws Exception {
+    Path dir = Files.createTempDirectory("p9-v1-v2-journal-");
+    try {
+      // 1. Legacy v1 table: verify before migration, migrate idempotently, append v2 row
+      Path dbPath = dir.resolve("mixed.sqlite");
+      try (var db = new Database(dbPath.toString());
+          var conn = db.open()) {
+        AdminSupport.update(
+            conn,
+            "CREATE TABLE p9_fairplay_evidence(id INTEGER PRIMARY KEY,at INTEGER NOT NULL,"
+                + "owner INTEGER NOT NULL,category TEXT NOT NULL,score REAL NOT NULL,"
+                + "verdict TEXT NOT NULL,detail TEXT NOT NULL,previous TEXT NOT NULL,"
+                + "digest TEXT UNIQUE NOT NULL)");
+        String prev = "0".repeat(64);
+        String detail = AdminSupport.json(List.of(50000.0, 1000.0, true));
+        String v1Digest =
+            AdminSupport.sha(
+                AdminSupport.json(
+                    List.of(2_000_000L, 42L, "DAMAGE", 100.0, "AUTO_SUSPEND", detail, prev)));
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_fairplay_evidence(at,owner,category,score,verdict,detail,previous,digest)"
+                + " VALUES(?,?,?,?,?,?,?,?)",
+            2_000_000L,
+            42L,
+            "DAMAGE",
+            100.0,
+            "AUTO_SUSPEND",
+            detail,
+            prev,
+            v1Digest);
+        check(verifyJournal(conn), "unmigrated v1 table verifies read-only");
+        createJournal(conn);
+        createJournal(conn); // idempotent second call
+        var decision = fresh().assess(43L, 1_500_000L, damage(50_000, 1_000));
+        journal(conn, decision);
+        check(verifyJournal(conn), "mixed v1+v2 chain verifies after migration");
+        var v2Row =
+            AdminSupport.rows(conn, "SELECT at, digest_ver FROM p9_fairplay_evidence WHERE id=2")
+                .getFirst();
+        check(((Number) v2Row.get("at")).longValue() == 2_000_000L, "v2 write clamps monotonic at");
+        check(((Number) v2Row.get("digest_ver")).intValue() == 2, "v2 row records digest_ver=2");
+      }
+
+      // 2. Backdated timestamp row (even with valid digest) must fail verifyJournal
+      Path backdatePath = dir.resolve("backdate.sqlite");
+      try (var db = new Database(backdatePath.toString());
+          var conn = db.open()) {
+        createJournal(conn);
+        journal(conn, fresh().assess(1L, 2_000_000L, damage(50_000, 1_000)));
+        String prev =
+            String.valueOf(
+                AdminSupport.rows(conn, "SELECT digest FROM p9_fairplay_evidence WHERE id=1")
+                    .getFirst()
+                    .get("digest"));
+        String detail = AdminSupport.json(List.of(50000.0, 1000.0, true));
+        String backdatedDigest =
+            AdminSupport.sha(
+                AdminSupport.json(
+                    List.of(
+                        2, 1_000_000L, 2L, "DAMAGE", 100.0, "AUTO_SUSPEND", detail, "", "", 0L,
+                        prev)));
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_fairplay_evidence(at,owner,category,score,verdict,detail,previous,digest,"
+                + "account,ip,ban_id,digest_ver) VALUES(?,?,?,?,?,?,?,?,?,?,?,2)",
+            1_000_000L,
+            2L,
+            "DAMAGE",
+            100.0,
+            "AUTO_SUSPEND",
+            detail,
+            prev,
+            backdatedDigest,
+            "",
+            "",
+            0L);
+        check(!verifyJournal(conn), "backdated timestamp row rejected");
+      }
+
+      // 3. Dropped-trigger tampering on verdict/account/ip/ban_id/digest_ver must fail verifyJournal
+      String[] tamperSqls = {
+        "UPDATE p9_fairplay_evidence SET verdict='PASS' WHERE id=1",
+        "UPDATE p9_fairplay_evidence SET account='tampered' WHERE id=1",
+        "UPDATE p9_fairplay_evidence SET ip='1.2.3.4' WHERE id=1",
+        "UPDATE p9_fairplay_evidence SET ban_id=999 WHERE id=1",
+        "UPDATE p9_fairplay_evidence SET digest_ver=1 WHERE id=1"
+      };
+      for (int i = 0; i < tamperSqls.length; i++) {
+        Path tamperPath = dir.resolve("tamper-" + i + ".sqlite");
+        try (var db = new Database(tamperPath.toString());
+            var conn = db.open()) {
+          createJournal(conn);
+          journal(conn, fresh().assess(10L + i, 3_000_000L, damage(50_000, 1_000)));
+          check(verifyJournal(conn), "clean journal before tamper #" + i);
+          AdminSupport.update(conn, "DROP TRIGGER p9_evidence_no_UPDATE");
+          AdminSupport.update(conn, tamperSqls[i]);
+          check(!verifyJournal(conn), "tampered journal rejected #" + i);
+        }
+      }
+    } finally {
+      try (var stream = Files.walk(dir)) {
+        stream.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+      }
+    }
+  }
+
   private static void verifyBridgeAndNoCeilingSelfCheck() throws Exception {
     Path dir = Files.createTempDirectory("p9-bridge-check-");
     Path dbPath = dir.resolve("bridge.sqlite");
@@ -560,4 +674,471 @@ public final class FairPlayValidatorRegression {
           "StageProjectileContact keeps real range check");
     }
   }
+
+  private static void verifyHardeningBypassAndJitterRegressions() throws Exception {
+    verifyClockRollbackAndAlternatingBypass();
+    verifyGravityAndStationaryClimbHardening();
+    verifyRecoverySplitAndMpBatchHardening();
+    verifyCooldownJitterToleranceNoFalseBan();
+    verifyAdversarialBypassesAndCooldownJitter();
+  }
+
+  private static void verifyClockRollbackAndAlternatingBypass() {
+    // Case 2A：前跳 +600s 后在 6s 漂移窗发送 1ms 回滚不再跳过漂移检查
+    var rollbackSingle = motion(false);
+    check(
+        rollbackSingle.observe(100, 600_100, Vec.ZERO, 0, SPEEDS, Transition.NONE).allowedEvent(),
+        "Case 2A 单包前跳基线");
+    Signal rollbackDrift =
+        rollbackSingle.observe(6100, 600_099, Vec.ZERO, 0, SPEEDS, Transition.NONE);
+    check(rollbackDrift.kind() == CLOCK, "Case 2A 1ms 回滚跨 6s 窗触发 CLOCK");
+
+    // Case 2A：同窗高频 1ms 回滚触发 CLOCK，正常 10ms/100ms 乱序仍放行
+    var rollbackBurst = motion(false);
+    check(
+        rollbackBurst.observe(100, 5000, Vec.ZERO, 0, SPEEDS, Transition.NONE).allowedEvent(),
+        "Case 2A 乱序基线");
+    check(
+        rollbackBurst.observe(150, 4990, Vec.ZERO, 0, SPEEDS, Transition.NONE).allowedEvent(),
+        "Case 2A 正常 10ms 乱序放行");
+    check(
+        rollbackBurst.observe(200, 4900, Vec.ZERO, 0, SPEEDS, Transition.NONE).allowedEvent(),
+        "Case 2A 正常 100ms 乱序放行");
+    Signal burstResult = Signal.OK;
+    for (int step = 0; step < 10; step++) {
+      burstResult =
+          rollbackBurst.observe(250 + step * 50L, 4999, Vec.ZERO, 0, SPEEDS, Transition.NONE);
+      if (!burstResult.allowedEvent()) {
+        break;
+      }
+    }
+    check(burstResult.kind() == CLOCK, "Case 2A 连续 1ms 回滚触发 CLOCK");
+
+    // Case 2B：10x/1x 交替窗口首窗即被极端倍速直判拦截
+    var extremeAlt = motion(false);
+    Signal first10x = extremeAlt.observe(6000, 60_000, Vec.ZERO, 0, SPEEDS, Transition.NONE);
+    check(first10x.kind() == CLOCK && first10x.hard(), "Case 2B 首窗 10x 加速直判 CLOCK");
+
+    // Case 2B：1.8x/1.0x 低幅交替（低于 2x 单窗直判且每双窗衰减 drift）被 30s 长窗拦截
+    var subtleAlt = motion(false);
+    long serverMs = 0L;
+    long clientMs = 0L;
+    Signal longWindowHit = Signal.OK;
+    for (int win = 0; win < 6; win++) {
+      serverMs += 6000L;
+      clientMs += (win % 2 == 0) ? 10_800L : 6000L;
+      longWindowHit = subtleAlt.observe(serverMs, clientMs, Vec.ZERO, 0, SPEEDS, Transition.NONE);
+      if (!longWindowHit.allowedEvent()) {
+        break;
+      }
+    }
+    check(longWindowHit.kind() == CLOCK && longWindowHit.hard(), "Case 2B 1.8x/1x 交替触发 30s 长窗 CLOCK");
+  }
+
+  private static void verifyGravityAndStationaryClimbHardening() {
+    // Case 2C：原地 dx=0, dz=0 连续 dy=+0.29 垂直升空不再抬升 lastGroundedY 并触发 FLIGHT
+    Session climbSession = new Session("fp-case2c-climb", null, null);
+    climbSession.characterId(9001);
+    climbSession.account("climb_tester");
+    climbSession.playerSerial(9001);
+    try {
+      check(
+          FairPlayReportBridge.checkPosition(null, climbSession, new float[] {0f, 0f, 0f}, 1000L)
+              .allowedEvent(),
+          "Case 2C 基线位置通过");
+      Signal climbSignal = Signal.OK;
+      for (int i = 1; i <= 700; i++) {
+        climbSignal =
+            FairPlayReportBridge.checkPosition(
+                null, climbSession, new float[] {0f, i * 0.29f, 0f}, 1000L + i * 20L);
+        if (!climbSignal.allowedEvent()) {
+          break;
+        }
+      }
+      check(climbSignal.kind() == FLIGHT, "Case 2C 原地 dy=+0.29 垂直升空触发 FLIGHT");
+    } finally {
+      FairPlayReportBridge.clear(climbSession);
+    }
+
+    // Case 2C 对照：满足 planar >= dy * 2.0 的正常斜坡行走不误报
+    Session slopeSession = new Session("fp-case2c-slope", null, null);
+    slopeSession.characterId(9002);
+    slopeSession.account("slope_tester");
+    slopeSession.playerSerial(9002);
+    try {
+      check(
+          FairPlayReportBridge.checkPosition(null, slopeSession, new float[] {0f, 0f, 0f}, 1000L)
+              .allowedEvent(),
+          "Case 2C 斜坡基线通过");
+      for (int i = 1; i <= 200; i++) {
+        Signal step =
+            FairPlayReportBridge.checkPosition(
+                null, slopeSession, new float[] {i * 1.0f, i * 0.29f, 0f}, 1000L + i * 20L);
+        check(step.allowedEvent(), "Case 2C 正常斜坡行走不应误报 step=" + i);
+      }
+    } finally {
+      FairPlayReportBridge.clear(slopeSession);
+    }
+
+    // Case 2D：世界单位重力下 y=5000 悬停首包即触发 FLIGHT
+    Session hoverSession = new Session("fp-case2d-hover", null, null);
+    hoverSession.characterId(9003);
+    hoverSession.account("hover_tester");
+    hoverSession.playerSerial(9003);
+    try {
+      check(
+          FairPlayReportBridge.checkPosition(null, hoverSession, new float[] {0f, 0f, 0f}, 1000L)
+              .allowedEvent(),
+          "Case 2D 悬停基线通过");
+      Signal hover =
+          FairPlayReportBridge.checkPosition(null, hoverSession, new float[] {0f, 5000f, 0f}, 1050L);
+      check(hover.kind() == FLIGHT, "Case 2D y=5000 悬停首包即触发 FLIGHT");
+    } finally {
+      FairPlayReportBridge.clear(hoverSession);
+    }
+
+    // Case 2D 低空滞空上限（<=3s）与 Case 2E（2000 u/s 平面加速触发 SPEED）对照
+    var worldBounds =
+        new Bounds(new Vec(-100_000, -10_000, -100_000), new Vec(100_000, 10_000, 100_000));
+    var worldAuth = new Authority(600.0, 1.5, 1.2, 200.0, 600.0, 1000L, 981.0);
+    var hoverValidator = new MovementConsistencyValidator(physics(false), worldBounds);
+    check(
+        hoverValidator.observe(0, 0, Vec.ZERO, 0, worldAuth, Transition.STAGE_ENTRY).allowedEvent(),
+        "Case 2D 低空基线");
+    check(
+        hoverValidator.observe(100, 100, new Vec(0, 100, 0), 0, worldAuth, Transition.NONE).allowedEvent(),
+        "Case 2D 合法起跳高度");
+    Signal airTimeout =
+        hoverValidator.observe(2800, 2800, new Vec(0, 100, 0), 0, worldAuth, Transition.NONE);
+    check(airTimeout.kind() == FLIGHT, "Case 2D 世界单位重力 <=3s 滞空触发 FLIGHT");
+
+    var speedValidator = new MovementConsistencyValidator(physics(false), worldBounds);
+    check(
+        speedValidator.observe(0, 0, Vec.ZERO, 0, worldAuth, Transition.STAGE_ENTRY).allowedEvent(),
+        "Case 2E 平面加速基线");
+    Signal speedSignal = Signal.OK;
+    for (int step = 1; step <= 10; step++) {
+      speedSignal =
+          speedValidator.observe(
+              step * 100L, step * 100L, new Vec(step * 200.0, 0, 0), 0, worldAuth, Transition.NONE);
+      if (!speedSignal.allowedEvent()) {
+        break;
+      }
+    }
+    check(speedSignal.kind() == SPEED, "Case 2E 2000 u/s 平面加速持续触发 SPEED");
+  }
+
+  private static void verifyRecoverySplitAndMpBatchHardening() throws Exception {
+    String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    Session session = new Session("fp-case3ab-recovery", null, null);
+    session.characterId(9004);
+    session.account("recovery_tester");
+    session.playerSerial(9004);
+    session.actorStatusValues(Map.of("MaxHp", 10_000.0, "MaxMp", 1_000.0));
+    session.combatPlayerHp(1_000.0);
+    session.combatPlayerMp(100.0);
+    try {
+      System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
+      // Case 3A：0ms 双包各 5000 回血，第二包触发 HP 滑动窗信号
+      Signal heal1 = FairPlayReportBridge.checkHeal(null, session, 9004L, 5000L, false);
+      check(heal1.allowedEvent(), "Case 3A 第一包 50% 回血通过");
+      Signal heal2 = FairPlayReportBridge.checkHeal(null, session, 9004L, 5000L, false);
+      check(heal2.kind() == HP, "Case 3A 0ms 第二包 50% 回血触发 HP 滑动窗拦截");
+
+      // Case 3B：单包 OP_CHANGE_MP_RESULTS 含 4 条 500 MP（合计 200% MaxMp），汇总后触发 RESOURCE 并阻断写回
+      byte[] mpBody = new byte[8 + 4 * 8];
+      putLe32(mpBody, 0, 1);
+      putLe32(mpBody, 4, 4);
+      for (int i = 0; i < 4; i++) {
+        putLe32(mpBody, 8 + i * 8, 9004);
+        putLe32(mpBody, 12 + i * 8, 500);
+      }
+      P12CombatReports.handle(
+          null, session, new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, mpBody), null, null);
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == RESOURCE,
+          "Case 3B 单包 4x500 MP 汇总触发 RESOURCE");
+      check(session.combatPlayerMp() == 100.0, "Case 3B enforceReports=true 阻断 combatPlayerMp 越界写回");
+    } finally {
+      P12CombatReports.clearState(session);
+      if (prevEnforce == null) {
+        System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
+      }
+    }
+  }
+
+  private static void verifyCooldownJitterToleranceNoFalseBan() throws Exception {
+    // 确定性验证 5 参 cast 的抖动容差与防漂移锚定
+    var cdValidator = new CombatConsistencyValidator(500L);
+    check(cdValidator.cast(1, 1000L, 500L, 10L, 80L).allowedEvent(), "Case 3C 首次施法通过");
+    check(cdValidator.cast(1, 1480L, 500L, 10L, 80L).allowedEvent(), "Case 3C 提前 20ms 抖动通过");
+    check(cdValidator.cast(1, 1981L, 500L, 10L, 80L).allowedEvent(), "Case 3C 提前 19ms 抖动通过");
+    check(
+        cdValidator.cast(1, 2400L, 500L, 10L, 80L).kind() == COOLDOWN,
+        "Case 3C 提前 100ms 突破 80ms 容差触发 COOLDOWN");
+
+    // 防止持续吃满 80ms 容差实现施法加速
+    check(cdValidator.cast(2, 1000L, 500L, 10L, 80L).allowedEvent(), "Case 3C 防漂移首次施法");
+    check(cdValidator.cast(2, 1420L, 500L, 10L, 80L).allowedEvent(), "Case 3C 防漂移单次边界 80ms 通过");
+    check(
+        cdValidator.cast(2, 1840L, 500L, 10L, 80L).kind() == COOLDOWN,
+        "Case 3C 连续提前 80ms 被锚定就绪时间拦截");
+
+    // 端到端验证：开启 -Djfzr.p9.fairplayEnforce=true 下，500ms 冷却两次提前 ~20ms 到达不触发封禁
+    Path dir = Files.createTempDirectory("p9-case3c-jitter-");
+    Path dbPath = dir.resolve("jitter.sqlite");
+    String prevFairplayEnforce = System.getProperty("jfzr.p9.fairplayEnforce");
+    Session session = new Session("fp-case3c-session", null, null);
+    session.characterId(9005);
+    session.account("jitter_normal_player");
+    session.playerSerial(9005);
+    try (Database db = new Database(dbPath.toString())) {
+      System.setProperty("jfzr.p9.fairplayEnforce", "true");
+      check(
+          FairPlayReportBridge.checkSkillCast(db, session, 0x7777, 500L, 10L).allowedEvent(),
+          "Case 3C 桥接首次施法通过");
+      Thread.sleep(480L);
+      check(
+          FairPlayReportBridge.checkSkillCast(db, session, 0x7777, 500L, 10L).allowedEvent(),
+          "Case 3C 桥接第一次 ~20ms 早到通过");
+      Thread.sleep(480L);
+      check(
+          FairPlayReportBridge.checkSkillCast(db, session, 0x7777, 500L, 10L).allowedEvent(),
+          "Case 3C 桥接第二次 ~20ms 早到通过");
+      check(!session.isRevoked(), "Case 3C 正常网络抖动不触发账号封禁");
+      check(
+          SessionObservations.list(db).stream().noneMatch(r -> COOLDOWN.equals(r.get("category"))),
+          "Case 3C 正常网络抖动不产生 COOLDOWN 观测记录");
+
+      // 对照：0ms 连续重复施法仍触发 COOLDOWN
+      Signal rapid = FairPlayReportBridge.checkSkillCast(db, session, 0x7777, 500L, 10L);
+      check(rapid.kind() == COOLDOWN, "Case 3C 0ms 连发对照仍触发 COOLDOWN");
+    } finally {
+      FairPlayReportBridge.clear(session);
+      if (prevFairplayEnforce == null) {
+        System.clearProperty("jfzr.p9.fairplayEnforce");
+      } else {
+        System.setProperty("jfzr.p9.fairplayEnforce", prevFairplayEnforce);
+      }
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void putLe32(byte[] buf, int offset, int value) {
+    buf[offset] = (byte) (value & 0xFF);
+    buf[offset + 1] = (byte) ((value >>> 8) & 0xFF);
+    buf[offset + 2] = (byte) ((value >>> 16) & 0xFF);
+    buf[offset + 3] = (byte) ((value >>> 24) & 0xFF);
+  }
+  private static void verifyRiskAwareRegistryEviction() throws Exception {
+    var engineForMethod =
+        FairPlayRiskRegistry.class.getDeclaredMethod(
+            "engineFor",
+            Database.class,
+            String.class,
+            long.class,
+            Policy.class,
+            long.class,
+            int.class,
+            long.class);
+    engineForMethod.setAccessible(true);
+
+    Path dir = Files.createTempDirectory("p9-risk-evict-");
+    Path dbPath = dir.resolve("risk-evict.sqlite");
+    Path dbAllRiskPath = dir.resolve("risk-all-active.sqlite");
+    Policy policy = Policy.standard();
+    long baseMs = 1_750_000_000_000L;
+    long ttlMs = 60L * 60L * 1000L;
+
+    try (Database db = new Database(dbPath.toString());
+        Database allRiskDb = new Database(dbAllRiskPath.toString())) {
+      FairPlayEnforcementEngine cheater =
+          (FairPlayEnforcementEngine)
+              engineForMethod.invoke(null, db, "cheater_acct", 9001L, policy, baseMs, 100, ttlMs);
+      cheater.assessMonotonic(9001L, baseMs, new Signal(DAMAGE, 40, 1400, 1000, false));
+      var beforeFlood =
+          cheater.assessMonotonic(9001L, baseMs + 100L, new Signal(DAMAGE, 40, 1500, 1000, false));
+      check(
+          beforeFlood.score() >= 75.0 && beforeFlood.grade() == Grade.CORRECT,
+          "cheater accumulated high risk score before normal traffic flood");
+
+      for (int i = 0; i < 100; i++) {
+        FairPlayEnforcementEngine normalEngine =
+            (FairPlayEnforcementEngine)
+                engineForMethod.invoke(
+                    null,
+                    db,
+                    "normal_acct_" + i,
+                    10_000L + i,
+                    policy,
+                    baseMs + 1_000L + i,
+                    100,
+                    ttlMs);
+        normalEngine.assessMonotonic(10_000L + i, baseMs + 1_000L + i, Signal.OK);
+      }
+      check(FairPlayRiskRegistry.size(db) == 100, "registry enforces maxEntries=100 cap");
+
+      FairPlayEnforcementEngine cheaterAfterFlood =
+          (FairPlayEnforcementEngine)
+              engineForMethod.invoke(
+                  null, db, "cheater_acct", 9001L, policy, baseMs + 2_000L, 100, ttlMs);
+      check(
+          cheaterAfterFlood == cheater,
+          "high-risk cheater engine preserved across 100 zero-risk normal accounts");
+      var escalated =
+          cheaterAfterFlood.assessMonotonic(
+              9001L, baseMs + 2_000L, new Signal(DAMAGE, 20, 1300, 1000, false));
+      check(
+          escalated.grade() == Grade.QUARANTINE && escalated.score() >= 85.0,
+          "preserved cheater reaches QUARANTINE on subsequent violation");
+
+      // All-active-risk fallback: lowest decayed score is evicted while keeping maxEntries bound
+      FairPlayEnforcementEngine high =
+          (FairPlayEnforcementEngine)
+              engineForMethod.invoke(null, allRiskDb, "risk_high", 1L, policy, baseMs, 3, ttlMs);
+      high.assessMonotonic(1L, baseMs, new Signal(DAMAGE, 80, 2000, 1000, false));
+      FairPlayEnforcementEngine low =
+          (FairPlayEnforcementEngine)
+              engineForMethod.invoke(
+                  null, allRiskDb, "risk_low", 2L, policy, baseMs + 10L, 3, ttlMs);
+      low.assessMonotonic(2L, baseMs + 10L, new Signal(DAMAGE, 30, 1200, 1000, false));
+      FairPlayEnforcementEngine mid =
+          (FairPlayEnforcementEngine)
+              engineForMethod.invoke(
+                  null, allRiskDb, "risk_mid", 3L, policy, baseMs + 20L, 3, ttlMs);
+      mid.assessMonotonic(3L, baseMs + 20L, new Signal(DAMAGE, 60, 1600, 1000, false));
+      engineForMethod.invoke(null, allRiskDb, "risk_new", 4L, policy, baseMs + 30L, 3, ttlMs);
+      check(FairPlayRiskRegistry.size(allRiskDb) == 3, "all-active bucket keeps maxEntries=3");
+      FairPlayEnforcementEngine highCheck =
+          (FairPlayEnforcementEngine)
+              engineForMethod.invoke(
+                  null, allRiskDb, "risk_high", 1L, policy, baseMs + 40L, 3, ttlMs);
+      FairPlayEnforcementEngine midCheck =
+          (FairPlayEnforcementEngine)
+              engineForMethod.invoke(
+                  null, allRiskDb, "risk_mid", 3L, policy, baseMs + 40L, 3, ttlMs);
+      FairPlayEnforcementEngine lowCheck =
+          (FairPlayEnforcementEngine)
+              engineForMethod.invoke(
+                  null, allRiskDb, "risk_low", 2L, policy, baseMs + 40L, 3, ttlMs);
+      check(highCheck == high && midCheck == mid, "higher-risk engines retained on all-active overflow");
+      check(lowCheck != low, "lowest-risk engine evicted on all-active overflow");
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dbAllRiskPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifyAdversarialBypassesAndCooldownJitter() throws Exception {
+    verifyAlternatingClockBypass();
+    verifyResourceSlidingWindowBypass();
+    verifyLongWindowWeightedFloor();
+    verifyCooldownJitterTolerance();
+  }
+
+  private static void verifyAlternatingClockBypass() {
+    check(
+        runAlternatingClockCycles(12000L, 6000L, 10) > 0,
+        "INV-4 alternating 2x speedhack triggers CLOCK");
+    check(
+        runAlternatingClockCycles(7500L, 6000L, 10) > 0,
+        "INV-4 alternating 1.25x speedhack triggers CLOCK");
+  }
+
+  private static int runAlternatingClockCycles(long fastStepMs, long normalStepMs, int cycles) {
+    var validator = motion(false);
+    long serverMs = 0L;
+    long clientMs = 0L;
+    int clockSignals = 0;
+    for (int cycle = 0; cycle < cycles; cycle++) {
+      serverMs += 6000L;
+      clientMs += fastStepMs;
+      if (validator.observe(serverMs, clientMs, Vec.ZERO, 0, SPEEDS, Transition.NONE).kind()
+          == CLOCK) {
+        clockSignals++;
+      }
+      serverMs += 6000L;
+      clientMs += normalStepMs;
+      if (validator.observe(serverMs, clientMs, Vec.ZERO, 0, SPEEDS, Transition.NONE).kind()
+          == CLOCK) {
+        clockSignals++;
+      }
+    }
+    return clockSignals;
+  }
+
+  private static void verifyResourceSlidingWindowBypass() throws Exception {
+    Session session = new Session("fp-inv5-window", null, null);
+    session.characterId(303);
+    session.account("inv5_tester");
+    session.playerSerial(3001);
+    session.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 1000.0));
+    session.combatPlayerHp(100.0);
+    session.combatPlayerMp(100.0);
+    try {
+      Signal h1 = FairPlayReportBridge.checkHeal(null, session, 3001L, 490L, false);
+      Signal h2 = FairPlayReportBridge.checkHeal(null, session, 3001L, 490L, false);
+      Signal m1 = FairPlayReportBridge.checkMpDelta(null, session, 3001, 490);
+      Signal m2 = FairPlayReportBridge.checkMpDelta(null, session, 3001, 490);
+      check(h1 == Signal.OK, "INV-5 first 49% heal allowed");
+      check(h2.kind() == HP, "INV-5 second 49% heal within 3s triggers HP");
+      check(m1 == Signal.OK, "INV-5 first 49% mp allowed");
+      check(m2.kind() == RESOURCE, "INV-5 second 49% mp within 3s triggers RESOURCE");
+      Thread.sleep(3_050L);
+      Signal h3 = FairPlayReportBridge.checkHeal(null, session, 3001L, 490L, false);
+      Signal m3 = FairPlayReportBridge.checkMpDelta(null, session, 3001, 490);
+      check(h3 == Signal.OK, "INV-5 single 49% heal allowed after 3s window expires");
+      check(m3 == Signal.OK, "INV-5 single 49% mp allowed after 3s window expires");
+    } finally {
+      FairPlayReportBridge.clear(session);
+    }
+  }
+
+  private static void verifyLongWindowWeightedFloor() {
+    var slowEngine = fresh();
+    var cooldownSignal = new Signal(COOLDOWN, 60, 200, 0, false);
+    Decision eighth = null;
+    Decision fifteenth = null;
+    Grade maxGrade = Grade.PASS;
+    for (int step = 0; step < 20; step++) {
+      Decision d = slowEngine.assess(404L, step * 181_000L, cooldownSignal);
+      if (d.grade().ordinal() > maxGrade.ordinal()) {
+        maxGrade = d.grade();
+      }
+      if (step == 7) {
+        eighth = d;
+      } else if (step == 14) {
+        fifteenth = d;
+      }
+    }
+    check(
+        eighth != null && eighth.grade() == Grade.QUARANTINE && eighth.score() >= 85.0,
+        "INV-6 8th slow COOLDOWN reaches QUARANTINE");
+    check(
+        fifteenth != null && fifteenth.grade() == Grade.AUTO_SUSPEND && fifteenth.score() >= 100.0,
+        "INV-6 15th slow COOLDOWN reaches AUTO_SUSPEND");
+    check(
+        maxGrade.ordinal() >= Grade.QUARANTINE.ordinal(),
+        "INV-6 maxGrade reaches at least QUARANTINE");
+  }
+
+  private static void verifyCooldownJitterTolerance() {
+    var jitterValidator = new CombatConsistencyValidator(500);
+    check(jitterValidator.cast(7, 10_000L, 1000L, 10L).allowedEvent(), "FP-2 first cast ok");
+    check(
+        jitterValidator.cast(7, 10_950L, 1000L, 10L).allowedEvent(),
+        "FP-2 50ms early jitter cast allowed");
+    Signal stacked = jitterValidator.cast(7, 11_900L, 1000L, 10L);
+    check(
+        stacked.kind() == COOLDOWN,
+        "FP-2 stacked early cast (100ms early vs anchor) triggers COOLDOWN");
+    check(
+        jitterValidator.cast(7, 12_000L, 1000L, 10L).allowedEvent(),
+        "FP-2 cast at anchored ready time succeeds");
+  }
+
 }

@@ -10,6 +10,7 @@ import java.util.*;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.InventorySerialAllocator;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.TownStackSaleJournal;
 import org.jfzr.util.SlotKey;
@@ -20,10 +21,13 @@ import org.jfzr.util.SlotKey;
  */
 public final class BuyBackService {
   public static final int LIMIT = 16;
-  private static final String UNEXPIRED_INVENTORY =
-      " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))";
-  private static final String UNEXPIRED_SALE =
-      " AND (COALESCE(expire_time,'')='' OR julianday(expire_time)>julianday('now'))";
+  private static final String UNEXPIRED_INVENTORY = unexpiredPredicate("v.expire_time");
+  private static final String UNEXPIRED_SALE = unexpiredPredicate("expire_time");
+  static final String UNEXPIRED_SALE_S = unexpiredPredicate("s.expire_time");
+
+  private static String unexpiredPredicate(String column) {
+    return " AND (COALESCE(" + column + ",'')='' OR julianday(" + column + ")>julianday('now'))";
+  }
 
   public record Offer(long ticket, String item, int count, int plus, long total) {}
 
@@ -198,24 +202,28 @@ public final class BuyBackService {
   }
 
   private static void checkLimits(Connection connection, long owner, long ticket, int count)
-      throws SQLException {
-    try (var findCharacterInventory =
+      throws Exception {
+    long maxPossessionLimit;
+    String itemId;
+    try (var findItem =
         connection.prepareStatement(
             """
-          SELECT CAST(i.MaxPossessionLimit AS INTEGER),CAST(i.MaxStackCount AS INTEGER),
-              (SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=? AND item_id=i.Id)
+          SELECT CAST(i.MaxPossessionLimit AS INTEGER),CAST(i.MaxStackCount AS INTEGER),i.Id
           FROM track2_merchant_sale s JOIN ItemInfo i ON i.row_id=s.item_row_id AND i.Id=s.item_id
           WHERE s.id=?""")) {
-      findCharacterInventory.setLong(1, owner);
-      findCharacterInventory.setLong(2, ticket);
-      try (var currentRows = findCharacterInventory.executeQuery()) {
-        if (!currentRows.next()
-            || count > Math.max(1, currentRows.getInt(2))
-            || (currentRows.getLong(1) > 0
-                && Math.addExact(currentRows.getLong(3), count) > currentRows.getLong(1))) {
+      findItem.setLong(1, ticket);
+      try (var currentRows = findItem.executeQuery()) {
+        if (!currentRows.next() || count > Math.max(1, currentRows.getInt(2))) {
           throw new IllegalArgumentException("Item definition or quantity limit changed");
         }
+        maxPossessionLimit = currentRows.getLong(1);
+        itemId = currentRows.getString(3);
       }
+    }
+    if (maxPossessionLimit > 0
+        && Math.addExact(RewardInventory.totalCount(connection, owner, itemId), count)
+            > maxPossessionLimit) {
+      throw new IllegalArgumentException("Item definition or quantity limit changed");
     }
   }
 

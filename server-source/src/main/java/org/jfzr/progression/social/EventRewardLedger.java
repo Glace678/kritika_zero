@@ -14,12 +14,16 @@ import java.sql.Statement;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.feature.DailyGrants;
 
 /** Transactional ledger and real inventory reward grantor for 0x6008 and 0x1E9B. */
 public final class EventRewardLedger {
   public static final String DEFAULT_REWARD_ITEM = "Event_Bind_EnhanceStone";
   public static final String STATUS_GRANTED = "GRANTED";
   public static final String STATUS_LEDGER_ONLY = "LEDGER_ONLY";
+
+  private static final String TABLE_LEDGER = "p12_event_reward_ledger";
+  private static final String COL_IDEMPOTENCY_KEY = "idempotency_key";
 
   private static final String CREATE_LEDGER_SQL =
       "CREATE TABLE IF NOT EXISTS p12_event_reward_ledger ("
@@ -32,19 +36,42 @@ public final class EventRewardLedger {
           + "reward_item_id TEXT NOT NULL DEFAULT '',"
           + "reward_qty INTEGER NOT NULL DEFAULT 0,"
           + "grant_status TEXT NOT NULL,"
-          + "created_at INTEGER NOT NULL)";
+          + "created_at INTEGER NOT NULL,"
+          + "idempotency_key TEXT)";
+
+  private static final String ALTER_ADD_IDEMPOTENCY_SQL =
+      "ALTER TABLE p12_event_reward_ledger ADD COLUMN idempotency_key TEXT";
+
+  private static final String CREATE_IDEMPOTENCY_INDEX_SQL =
+      "CREATE UNIQUE INDEX IF NOT EXISTS uq_p12_event_reward_ledger_idempotency "
+          + "ON p12_event_reward_ledger(character_id, opcode, event_key, idempotency_key)";
 
   private static final String INSERT_LEDGER_SQL =
-      "INSERT INTO p12_event_reward_ledger "
+      "INSERT OR IGNORE INTO p12_event_reward_ledger "
           + "(character_id, opcode, event_key, recipient_oid, claim_count, "
-          + "reward_item_id, reward_qty, grant_status, created_at) "
-          + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+          + "reward_item_id, reward_qty, grant_status, created_at, idempotency_key) "
+          + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
   private EventRewardLedger() {}
 
   /**
-   * Records a reward ledger entry inside the caller's active SQLite transaction and grants real
-   * inventory items when the full inventory and item catalog tables are available.
+   * Ensures the reward ledger table exists, upgrades legacy tables by adding {@code idempotency_key}
+   * if missing, and creates the unique idempotency index.
+   */
+  public static void ensureSchema(Connection connection) throws SQLException {
+    try (Statement statement = connection.createStatement()) {
+      statement.execute(CREATE_LEDGER_SQL);
+      if (!hasColumn(connection, TABLE_LEDGER, COL_IDEMPOTENCY_KEY)) {
+        statement.execute(ALTER_ADD_IDEMPOTENCY_SQL);
+      }
+      statement.execute(CREATE_IDEMPOTENCY_INDEX_SQL);
+    }
+  }
+
+  /**
+   * Records a reward ledger entry inside the caller's active SQLite transaction using a daily
+   * idempotency key and grants real inventory items. Fails closed if the target or inventory schema
+   * is unavailable.
    */
   public static void recordAndGrant(
       Connection connection,
@@ -55,39 +82,75 @@ public final class EventRewardLedger {
       int count,
       long nowMillis)
       throws SQLException {
-    ensureLedgerTable(connection);
-    long targetOwner = recipientOid > 0L ? recipientOid : characterId;
-    if (canGrantInventory(connection, targetOwner, DEFAULT_REWARD_ITEM)) {
-      grantInventoryItem(connection, targetOwner, DEFAULT_REWARD_ITEM, count);
-      insertLedgerRow(
-          connection,
-          characterId,
-          opcode,
-          eventKey,
-          recipientOid,
-          count,
-          DEFAULT_REWARD_ITEM,
-          count,
-          STATUS_GRANTED,
-          nowMillis);
-      return;
-    }
-    insertLedgerRow(
-        connection,
-        characterId,
-        opcode,
-        eventKey,
-        recipientOid,
-        count,
-        "",
-        0,
-        STATUS_LEDGER_ONLY,
-        nowMillis);
+    String defaultKey = DailyGrants.businessDay().toString() + ":" + recipientOid + ":" + count;
+    recordAndGrant(
+        connection, characterId, opcode, eventKey, defaultKey, recipientOid, count, nowMillis);
   }
 
-  private static void ensureLedgerTable(Connection connection) throws SQLException {
-    try (Statement statement = connection.createStatement()) {
-      statement.execute(CREATE_LEDGER_SQL);
+  /**
+   * Atomically claims the idempotency slot in {@code p12_event_reward_ledger} and grants real
+   * inventory items inside the caller's active SQLite transaction. Throws {@link
+   * BusinessRejectionException} on duplicate idempotency key, invalid/deleted/banned target, or
+   * unavailable inventory so the entire enclosing transaction rolls back.
+   */
+  public static void recordAndGrant(
+      Connection connection,
+      int characterId,
+      int opcode,
+      String eventKey,
+      String idempotencyKey,
+      long recipientOid,
+      int count,
+      long nowMillis)
+      throws SQLException {
+    validateGrantArgs(characterId, eventKey, idempotencyKey, count);
+    ensureSchema(connection);
+    long targetOwner = recipientOid > 0L ? recipientOid : characterId;
+    if (!canGrantInventory(connection, targetOwner, DEFAULT_REWARD_ITEM)) {
+      throw new BusinessRejectionException("event reward target or inventory unavailable");
+    }
+    int claimed =
+        insertLedgerRow(
+            connection,
+            characterId,
+            opcode,
+            eventKey,
+            recipientOid,
+            count,
+            DEFAULT_REWARD_ITEM,
+            count,
+            STATUS_GRANTED,
+            nowMillis,
+            idempotencyKey);
+    if (claimed != 1) {
+      throw new BusinessRejectionException("duplicate event reward claim");
+    }
+    grantInventoryItem(connection, targetOwner, DEFAULT_REWARD_ITEM, count);
+  }
+
+  private static void validateGrantArgs(
+      int characterId, String eventKey, String idempotencyKey, int count) {
+    if (characterId <= 0 || count <= 0) {
+      throw new BusinessRejectionException("invalid event reward arguments");
+    }
+    if (eventKey == null || eventKey.isBlank()) {
+      throw new BusinessRejectionException("missing event key");
+    }
+    if (idempotencyKey == null || idempotencyKey.isBlank()) {
+      throw new BusinessRejectionException("missing idempotency key");
+    }
+  }
+
+  private static boolean hasColumn(Connection connection, String table, String column)
+      throws SQLException {
+    try (PreparedStatement statement = connection.prepareStatement("PRAGMA table_info(" + table + ")");
+        ResultSet rows = statement.executeQuery()) {
+      while (rows.next()) {
+        if (column.equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 
@@ -100,7 +163,8 @@ public final class EventRewardLedger {
   }
 
   private static boolean hasFullInventorySchema(Connection connection) throws SQLException {
-    return TradeModels.tableExists(connection, "game_character")
+    return TradeModels.tableExists(connection, "account")
+        && TradeModels.tableExists(connection, "game_character")
         && TradeModels.tableExists(connection, "character_inventory")
         && TradeModels.tableExists(connection, "ItemInfo")
         && TradeModels.tableExists(connection, "inventory_tab_map")
@@ -109,7 +173,10 @@ public final class EventRewardLedger {
   }
 
   private static boolean characterExists(Connection connection, long ownerId) throws SQLException {
-    String sql = "SELECT 1 FROM game_character WHERE id = ? LIMIT 1";
+    String sql =
+        "SELECT 1 FROM game_character ch "
+            + "JOIN account a ON a.id = ch.account_id "
+            + "WHERE ch.id = ? AND ch.delete_at IS NULL AND a.banned = 0 LIMIT 1";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setLong(1, ownerId);
       try (ResultSet rows = statement.executeQuery()) {
@@ -144,7 +211,7 @@ public final class EventRewardLedger {
     }
   }
 
-  private static void insertLedgerRow(
+  private static int insertLedgerRow(
       Connection connection,
       int characterId,
       int opcode,
@@ -154,7 +221,8 @@ public final class EventRewardLedger {
       String rewardItemId,
       int rewardQty,
       String grantStatus,
-      long createdAt)
+      long createdAt,
+      String idempotencyKey)
       throws SQLException {
     try (PreparedStatement statement = connection.prepareStatement(INSERT_LEDGER_SQL)) {
       statement.setInt(1, characterId);
@@ -166,7 +234,8 @@ public final class EventRewardLedger {
       statement.setInt(7, rewardQty);
       statement.setString(8, grantStatus);
       statement.setLong(9, createdAt);
-      statement.executeUpdate();
+      statement.setString(10, idempotencyKey);
+      return statement.executeUpdate();
     }
   }
 }

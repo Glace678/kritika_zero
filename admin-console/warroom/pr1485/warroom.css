@@ -1,0 +1,692 @@
+/* 四视口只读反外挂作战大屏样式表（零外链字体、高对比暗色主题、CSS Grid 同屏布局） */
+:root {
+  --bg-root: #070b12;
+  --bg-surface: #0e1522;
+  --bg-panel: #121c2d;
+  --bg-elevated: #18253b;
+  --bg-hover: #1e2f4a;
+  --border-subtle: #22324d;
+  --border-strong: #324a70;
+  --text-primary: #e6eefb;
+  --text-secondary: #98acc9;
+  --text-muted: #697f9e;
+  --accent-cyan: #22d3ee;
+  --accent-blue: #3b82f6;
+  --sev-pass: #22c55e;
+  --sev-observe: #38bdf8;
+  --sev-correct: #facc15;
+  --sev-quarantine: #fb923c;
+  --sev-suspend: #f43f5e;
+  --font-sans: system-ui, "Microsoft YaHei", "PingFang SC", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  --radius-sm: 4px;
+  --radius-md: 8px;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg-root);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow: hidden;
+}
+
+button, input, select {
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.warroom-app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+}
+
+/* 顶部作战指挥栏 */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  flex: 0 0 auto;
+  min-height: 48px;
+}
+
+.topbar-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.brand-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--accent-cyan);
+  box-shadow: 0 0 10px rgba(34, 211, 238, 0.75);
+  flex-shrink: 0;
+}
+
+.brand-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  white-space: nowrap;
+}
+
+.brand-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.topbar-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  white-space: nowrap;
+}
+
+.badge-readonly {
+  border-color: rgba(34, 197, 94, 0.55);
+  color: #86efac;
+  background: rgba(34, 197, 94, 0.12);
+}
+
+.badge-mock {
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.badge-live {
+  border-color: rgba(244, 63, 94, 0.6);
+  color: #fda4af;
+  background: rgba(244, 63, 94, 0.14);
+}
+
+.badge-warn {
+  border-color: rgba(250, 204, 21, 0.55);
+  color: #fde047;
+  background: rgba(250, 204, 21, 0.12);
+}
+
+.btn {
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+  white-space: nowrap;
+}
+
+.btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent-cyan);
+}
+
+.btn-primary {
+  border-color: rgba(34, 211, 238, 0.6);
+  background: rgba(34, 211, 238, 0.14);
+  color: #cffafe;
+}
+
+.btn-small {
+  padding: 2px 7px;
+  font-size: 11px;
+}
+
+.btn-active {
+  border-color: var(--accent-cyan);
+  background: rgba(34, 211, 238, 0.22);
+}
+
+.hidden-input, [hidden] {
+  display: none !important;
+}
+
+/* 降级/连接状态提示条 */
+.status-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 14px;
+  background: #101b2e;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--text-secondary);
+  flex: 0 0 auto;
+}
+
+.status-banner.is-warn {
+  background: rgba(250, 204, 21, 0.12);
+  border-bottom-color: rgba(250, 204, 21, 0.4);
+  color: #fef08a;
+}
+
+.status-banner.is-error {
+  background: rgba(244, 63, 94, 0.15);
+  border-bottom-color: rgba(244, 63, 94, 0.45);
+  color: #fecdd3;
+}
+
+.status-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* CSS Grid 四视口主网格 */
+.warroom-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.15fr);
+  grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  padding: 10px;
+  overflow: hidden;
+}
+
+.viewport {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.viewport-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  flex: 0 0 auto;
+}
+
+.viewport-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.viewport-index {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--accent-cyan);
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  background: rgba(34, 211, 238, 0.12);
+}
+
+.viewport-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+
+/* 视口一：全服风险态势热力仪 */
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.kpi-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  min-width: 0;
+}
+
+.kpi-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kpi-value {
+  font-family: var(--font-mono);
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-primary);
+  margin-top: 2px;
+}
+
+.kpi-sub {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+
+.heatmap-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+  overflow-y: auto;
+  align-content: start;
+}
+
+.heat-cell {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--sev-pass);
+  border-radius: var(--radius-sm);
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.heat-cell[data-level="observe"] { border-left-color: var(--sev-observe); }
+.heat-cell[data-level="correct"] { border-left-color: var(--sev-correct); }
+.heat-cell[data-level="quarantine"] { border-left-color: var(--sev-quarantine); }
+.heat-cell[data-level="suspend"] { border-left-color: var(--sev-suspend); background: rgba(244, 63, 94, 0.08); }
+
+.heat-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.heat-name {
+  font-weight: 600;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.heat-score {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.heat-bar-track {
+  height: 5px;
+  border-radius: 3px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.heat-bar-fill {
+  height: 100%;
+  background: var(--accent-cyan);
+  transition: width 0.2s ease;
+}
+
+/* 视口二：实时外挂告警流 */
+.filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: 0 0 auto;
+}
+
+.filter-select, .filter-input {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 3px 7px;
+  color: var(--text-primary);
+}
+
+.alert-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-right: 2px;
+}
+
+.alert-row {
+  display: grid;
+  grid-template-columns: 62px 86px 1fr 72px 88px;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+}
+
+.alert-row:hover, .alert-row.is-selected {
+  border-color: var(--accent-cyan);
+  background: var(--bg-elevated);
+}
+
+.alert-row.is-linked {
+  box-shadow: inset 3px 0 0 var(--accent-cyan);
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+.sev-pill {
+  display: inline-block;
+  text-align: center;
+  padding: 2px 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+}
+
+.sev-PASS { background: rgba(34, 197, 94, 0.16); color: #86efac; }
+.sev-OBSERVE { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
+.sev-CORRECT { background: rgba(250, 204, 21, 0.18); color: #fde047; }
+.sev-QUARANTINE { background: rgba(251, 146, 60, 0.2); color: #fdba74; }
+.sev-AUTO_SUSPEND { background: rgba(244, 63, 94, 0.24); color: #fda4af; }
+
+/* 视口三：黑金资金拓扑容器 */
+.topo-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 0 0 auto;
+}
+
+.topo-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.topo-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  cursor: pointer;
+  color: var(--text-secondary);
+}
+
+.topo-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: radial-gradient(circle at 50% 45%, #122038 0%, #09101d 100%);
+  overflow: hidden;
+}
+
+.topo-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.topo-status {
+  position: absolute;
+  left: 8px;
+  bottom: 6px;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  background: rgba(7, 11, 18, 0.78);
+  border: 1px solid var(--border-subtle);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+  pointer-events: none;
+}
+
+/* 视口四：FairPlay 策略健康度面板 */
+.policy-layout {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  overflow: hidden;
+}
+
+.sub-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.sub-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.grade-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.grade-row {
+  display: grid;
+  grid-template-columns: 94px 1fr 40px;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.grade-track {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.grade-fill {
+  height: 100%;
+  border-radius: 4px;
+}
+
+.fill-PASS { background: var(--sev-pass); }
+.fill-OBSERVE { background: var(--sev-observe); }
+.fill-CORRECT { background: var(--sev-correct); }
+.fill-QUARANTINE { background: var(--sev-quarantine); }
+.fill-AUTO_SUSPEND { background: var(--sev-suspend); }
+
+.threshold-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.threshold-item {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 4px 6px;
+  display: flex;
+  justify-content: space-between;
+}
+
+.metric-note {
+  font-size: 11px;
+  color: var(--text-secondary);
+  padding: 5px 7px;
+  border-radius: var(--radius-sm);
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px dashed var(--border-strong);
+  font-family: var(--font-mono);
+}
+
+.ban-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ban-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  font-size: 11px;
+}
+
+/* L120 证据链侧边抽屉 */
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(3, 7, 15, 0.62);
+  display: none;
+  justify-content: flex-end;
+  z-index: 40;
+}
+
+.drawer-backdrop.is-open {
+  display: flex;
+}
+
+.drawer-panel {
+  width: min(460px, 92vw);
+  height: 100%;
+  background: var(--bg-surface);
+  border-left: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: -8px 0 32px rgba(0, 0, 0, 0.55);
+}
+
+.drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.drawer-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.kv-table {
+  display: grid;
+  grid-template-columns: 110px 1fr;
+  gap: 6px 10px;
+  font-size: 12px;
+}
+
+.kv-key {
+  color: var(--text-muted);
+}
+
+.kv-val {
+  font-family: var(--font-mono);
+  word-break: break-all;
+}
+
+.hash-box {
+  background: var(--bg-root);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  word-break: break-all;
+}
+
+@media (max-width: 1200px) {
+  html, body {
+    overflow: auto;
+  }
+  .warroom-app {
+    height: auto;
+    min-height: 100vh;
+  }
+  .warroom-grid {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto;
+    overflow: visible;
+  }
+  .viewport {
+    min-height: 360px;
+  }
+}

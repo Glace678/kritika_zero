@@ -179,10 +179,13 @@ public final class AuthoredScene implements AutoCloseable {
             MemorySegment shards = call.allocate(MemoryLayout.sequenceLayout(SHARDS, SHARD));
             encode(scene, geometry);
             for (int i = 0; i < rig.size(); ++i) {
-                encode(at(bones, JOINT, i), rig.get(i));
+                encode(at(bones, JOINT, i), rig.get(i), i);
             }
+            long previousTick = -1L;
             for (int i = 0; i < motion.size(); ++i) {
-                encode(at(steps, CONTROL, i), motion.get(i));
+                Control step = motion.get(i);
+                encode(at(steps, CONTROL, i), step, previousTick);
+                previousTick = step.tick();
             }
             callChecked(scene, bones, rig.size(), steps, motion.size(), hits, shards);
             return decode(hits, motion.size(), shards);
@@ -261,6 +264,11 @@ public final class AuthoredScene implements AutoCloseable {
     }
 
     private static void encode(MemorySegment s, Geometry g) {
+        requireFiniteVector(g.center(), "Geometry.center");
+        requireValidRotation(g.attitude(), "Geometry.attitude");
+        requirePositiveVector(g.half(), "Geometry.half");
+        requireFiniteVector(g.rigOrigin(), "Geometry.rigOrigin");
+        requireValidRotation(g.rigAttitude(), "Geometry.rigAttitude");
         set(field(s, GEOMETRY, "center"), g.center());
         set(field(s, GEOMETRY, "attitude"), g.attitude());
         set(field(s, GEOMETRY, "half"), g.half());
@@ -269,21 +277,75 @@ public final class AuthoredScene implements AutoCloseable {
         s.set(JAVA_INT, offset(GEOMETRY, "seed"), g.seed());
     }
 
-    private static void encode(MemorySegment s, Joint j) {
+    private static void encode(MemorySegment s, Joint j, int index) {
+        if (j.parent() < -1 || j.parent() >= index) {
+            throw new IllegalArgumentException("Joint parent index out of range: " + j.parent());
+        }
+        requireFiniteVector(j.point(), "Joint.point");
+        if (!Double.isFinite(j.radius()) || j.radius() < 0.0
+            || !Double.isFinite(j.inverseInertia()) || j.inverseInertia() < 0.0) {
+            throw new IllegalArgumentException("Joint radius and inverseInertia must be finite and >= 0");
+        }
         s.set(JAVA_INT, offset(JOINT, "parent"), j.parent());
         set(field(s, JOINT, "local_point"), j.point());
         s.set(JAVA_DOUBLE, offset(JOINT, "radius"), j.radius());
         s.set(JAVA_DOUBLE, offset(JOINT, "inverse_inertia"), j.inverseInertia());
     }
 
-    private static void encode(MemorySegment s, Control c) {
+    private static void encode(MemorySegment s, Control c, long previousTick) {
         if (c.tick() < 0 || c.tick() > 0xffffffffL) {
             throw new IllegalArgumentException("Tick does not fit uint32");
+        }
+        if (c.tick() <= previousTick) {
+            throw new IllegalArgumentException("Control ticks must be strictly increasing");
+        }
+        requireFiniteVector(c.from(), "Control.from");
+        requireFiniteVector(c.to(), "Control.to");
+        double dist = Math.hypot(
+            Math.hypot(c.to().x() - c.from().x(), c.to().y() - c.from().y()),
+            c.to().z() - c.from().z());
+        if (!Double.isFinite(dist) || dist <= 1e-9) {
+            throw new IllegalArgumentException("Control sweep direction must be non-zero");
+        }
+        if (!Double.isFinite(c.impulse()) || c.impulse() <= 0.0) {
+            throw new IllegalArgumentException("Control impulse must be finite and positive");
         }
         s.set(JAVA_INT, offset(CONTROL, "tick"), (int) c.tick());
         set(field(s, CONTROL, "from"), c.from());
         set(field(s, CONTROL, "to"), c.to());
         s.set(JAVA_DOUBLE, offset(CONTROL, "impulse"), c.impulse());
+    }
+
+    private static void requireFiniteVector(Vector v, String name) {
+        if (v == null || !Double.isFinite(v.x()) || !Double.isFinite(v.y()) || !Double.isFinite(v.z())) {
+            throw new IllegalArgumentException(name + " must be non-null and finite");
+        }
+    }
+
+    private static void requirePositiveVector(Vector v, String name) {
+        requireFiniteVector(v, name);
+        if (v.x() <= 0.0 || v.y() <= 0.0 || v.z() <= 0.0) {
+            throw new IllegalArgumentException(name + " components must be positive");
+        }
+    }
+
+    private static void requireValidRotation(Rotation q, String name) {
+        if (q == null || !Double.isFinite(q.w()) || !Double.isFinite(q.x())
+            || !Double.isFinite(q.y()) || !Double.isFinite(q.z())) {
+            throw new IllegalArgumentException(name + " must be non-null and finite");
+        }
+        double norm = Math.hypot(Math.hypot(q.w(), q.x()), Math.hypot(q.y(), q.z()));
+        if (!Double.isFinite(norm) || norm <= 1e-9) {
+            throw new IllegalArgumentException(name + " norm must exceed 1e-9");
+        }
+    }
+
+    private static Vector decodedVector(MemorySegment s) {
+        Vector v = vector(s);
+        if (!Double.isFinite(v.x()) || !Double.isFinite(v.y()) || !Double.isFinite(v.z())) {
+            throw new IllegalStateException("Native vector contains non-finite value");
+        }
+        return v;
     }
 
     private static Outcome decode(MemorySegment hits, int count, MemorySegment shards) {
@@ -303,12 +365,21 @@ public final class AuthoredScene implements AutoCloseable {
     }
 
     private static Contact contact(MemorySegment s) {
-        int kind = s.get(JAVA_INT, offset(HIT, "kind"));
-        return new Contact(Integer.toUnsignedLong(s.get(JAVA_INT, offset(HIT, "tick"))), Kind.values()[kind],
-            s.get(JAVA_INT, offset(HIT, "joint")), s.get(JAVA_INT, offset(HIT, "shard_count")),
-            s.get(JAVA_DOUBLE, offset(HIT, "fraction")), vector(field(s, HIT, "point")),
-            vector(field(s, HIT, "impulse")), vector(field(s, HIT, "anchor")),
-            vector(field(s, HIT, "torque")), vector(field(s, HIT, "angular_delta")));
+        int kindIndex = s.get(JAVA_INT, offset(HIT, "kind"));
+        Kind[] kinds = Kind.values();
+        if (kindIndex < 0 || kindIndex >= kinds.length) {
+            throw new IllegalStateException("Native contact kind outside ABI: " + kindIndex);
+        }
+        int fragments = s.get(JAVA_INT, offset(HIT, "shard_count"));
+        double fraction = s.get(JAVA_DOUBLE, offset(HIT, "fraction"));
+        if (fragments < 0 || !Double.isFinite(fraction) || fraction < 0.0 || fraction > 1.0) {
+            throw new IllegalStateException("Native contact scalar fields outside ABI");
+        }
+        return new Contact(Integer.toUnsignedLong(s.get(JAVA_INT, offset(HIT, "tick"))), kinds[kindIndex],
+            s.get(JAVA_INT, offset(HIT, "joint")), fragments, fraction,
+            decodedVector(field(s, HIT, "point")), decodedVector(field(s, HIT, "impulse")),
+            decodedVector(field(s, HIT, "anchor")), decodedVector(field(s, HIT, "torque")),
+            decodedVector(field(s, HIT, "angular_delta")));
     }
 
     private static Shard shard(MemorySegment s) {
@@ -322,11 +393,17 @@ public final class AuthoredScene implements AutoCloseable {
         MemorySegment xyz = field(s, SHARD, "xyz");
         MemorySegment ids = field(s, SHARD, "faces");
         for (int i = 0; i < vertices; ++i) {
-            points.add(vector(at(xyz, VECTOR, i)));
+            points.add(decodedVector(at(xyz, VECTOR, i)));
         }
         for (int i = 0; i < faces; ++i) {
             long base = 3L * i;
-            triangles.add(new Face(id(ids, base), id(ids, base + 1), id(ids, base + 2)));
+            int a = id(ids, base);
+            int b = id(ids, base + 1);
+            int c = id(ids, base + 2);
+            if (a >= vertices || b >= vertices || c >= vertices || a == b || b == c || a == c) {
+                throw new IllegalStateException("Native shard face index invalid");
+            }
+            triangles.add(new Face(a, b, c));
         }
         return new Shard(points, triangles);
     }

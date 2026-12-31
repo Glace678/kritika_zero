@@ -10,6 +10,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +33,7 @@ final class StagePracticeHandlers {
   private static final int STATUSES_FIELD_TAG = 31937;
   private static final int BUFF_IMMUNE_BODY_LEN = 20;
   private static final int CHANGE_MP_BODY_LEN = 13;
+  private static final int NATIVE_TRAILER_BYTES = 3;
 
   private record StatusRule(String name, double min, double max) {}
 
@@ -69,7 +71,7 @@ final class StagePracticeHandlers {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
-    List<Integer> optionIds = parseOptionIds(packet.body());
+    List<Integer> optionIds = parseOptionIds(packet.body(), clientSession);
     if (optionIds.isEmpty()) {
       overrides.put("Results", ContainerPayload.arrayOf(List.of(), 0));
       return;
@@ -82,29 +84,49 @@ final class StagePracticeHandlers {
     overrides.put("Results", ContainerPayload.arrayOf(results, 0));
   }
 
-  private static List<Integer> parseOptionIds(byte[] body) {
-    if (body == null || body.length < 4) {
+  static byte[] stripNativeTrailerIfNeeded(byte[] body, Session clientSession) {
+    if (body == null || body.length == 0) {
+      return new byte[0];
+    }
+    if (body.length >= 8 && readU16(body, 2) == P12BinaryWireCodec.ARRAY_TYPE_TAG) {
+      int count = P12WireDecoders.readIntAt(body, 4);
+      long expectedLen = 8L + (long) count * 4L;
+      if (count >= 0 && count <= MAX_VERIFY_OPTIONS && expectedLen <= body.length) {
+        return expectedLen == body.length ? body : Arrays.copyOf(body, (int) expectedLen);
+      }
+    }
+    int effectiveLen = body.length - NATIVE_TRAILER_BYTES;
+    if (body.length >= 7 && body.length % 4 != 0 && effectiveLen % 4 == 0) {
+      return Arrays.copyOf(body, effectiveLen);
+    }
+    return body;
+  }
+
+  private static List<Integer> parseOptionIds(byte[] body, Session clientSession) {
+    byte[] effective = stripNativeTrailerIfNeeded(body, clientSession);
+    if (effective.length < 4) {
       return List.of();
     }
     int offset = 0;
     int count;
-    if (body.length >= 8 && readU16(body, 2) == P12BinaryWireCodec.ARRAY_TYPE_TAG) {
-      count = P12WireDecoders.readIntAt(body, 4);
+    if (effective.length >= 8 && readU16(effective, 2) == P12BinaryWireCodec.ARRAY_TYPE_TAG) {
+      count = P12WireDecoders.readIntAt(effective, 4);
       offset = 8;
-    } else if (body.length >= 8 && 4 + P12WireDecoders.readIntAt(body, 0) * 4 == body.length) {
-      count = P12WireDecoders.readIntAt(body, 0);
+    } else if (effective.length >= 8
+        && 4L + (long) P12WireDecoders.readIntAt(effective, 0) * 4L == effective.length) {
+      count = P12WireDecoders.readIntAt(effective, 0);
       offset = 4;
-    } else if (body.length % 4 == 0) {
-      count = body.length / 4;
+    } else if (effective.length % 4 == 0) {
+      count = effective.length / 4;
     } else {
       return List.of();
     }
-    if (count <= 0 || count > MAX_VERIFY_OPTIONS || offset + count * 4 > body.length) {
+    if (count <= 0 || count > MAX_VERIFY_OPTIONS || (long) offset + (long) count * 4L > effective.length) {
       return List.of();
     }
     List<Integer> ids = new ArrayList<>(count);
     for (int i = 0; i < count; i++) {
-      ids.add(P12WireDecoders.readIntAt(body, offset + i * 4));
+      ids.add(P12WireDecoders.readIntAt(effective, offset + i * 4));
     }
     return ids;
   }
@@ -126,12 +148,18 @@ final class StagePracticeHandlers {
       return false;
     }
     try (Connection conn = stateDao.database().open()) {
-      if (!tableExists(conn, "character_item_event_option")) {
+      if (!tableExists(conn, "p12_dice_reforge_state")) {
         return false;
       }
-      try (PreparedStatement stmt =
-          conn.prepareStatement(
-              "SELECT 1 FROM character_item_event_option WHERE character_id = ? AND event_option_id = ? LIMIT 1")) {
+      boolean hasInventory = tableExists(conn, "character_inventory");
+      String sql =
+          hasInventory
+              ? "SELECT 1 FROM p12_dice_reforge_state r "
+                  + "JOIN character_inventory inv ON inv.character_id = r.character_id AND inv.id = r.instance_id "
+                  + "WHERE r.character_id = ? AND r.event_option_id = ? LIMIT 1"
+              : "SELECT 1 FROM p12_dice_reforge_state r "
+                  + "WHERE r.character_id = ? AND r.event_option_id = ? LIMIT 1";
+      try (PreparedStatement stmt = conn.prepareStatement(sql)) {
         stmt.setInt(1, characterId);
         stmt.setString(2, Integer.toString(optionId));
         try (ResultSet rs = stmt.executeQuery()) {
@@ -216,7 +244,7 @@ final class StagePracticeHandlers {
       return;
     }
     byte[] body = packet.body() == null ? new byte[0] : packet.body();
-    if (body.length == 0) {
+    if (body.length == 0 || (clientSession.channel() != null && body.length == NATIVE_TRAILER_BYTES)) {
       overrides.put("Statuses", ContainerPayload.mapOf(List.of()));
       return;
     }

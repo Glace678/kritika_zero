@@ -43,6 +43,8 @@ import org.jfzr.economy.ChatSync;
 import org.jfzr.economy.ChatSync.Channel;
 import org.jfzr.economy.ChatSync.ChatRequest;
 import org.jfzr.economy.ChatSync.Status;
+import org.jfzr.fairplay.FairPlayReportBridge;
+import org.jfzr.fairplay.Signal;
 import org.jfzr.feature.room.RoomInviteLobbyService;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.game.GameContext;
@@ -586,6 +588,12 @@ public final class PhaseCMultiplayerRegression {
     check(last == Status.RATE_LIMITED, "normal rate limit enforced at 5th msg in 5s");
     check(ChatSync.sendChat(db, sm, carol, new ChatRequest(Channel.GLOBAL, "", "x".repeat(500), ""),
         sink).status() == Status.INVALID_TEXT, "length guard");
+    Signal carolOverlong = FairPlayReportBridge.lastSignal(carol);
+    check(carolOverlong.kind() == Signal.Kind.PHASE
+        && carolOverlong.observed() == 500.0
+        && carolOverlong.allowed() == ChatSync.MAX_RAW_LENGTH,
+        "overlong raw chat must trigger FairPlay PHASE signal: " + carolOverlong);
+    testChatProtocolRawLengthFairPlay(db, sm, alice, bob, carol, dave, sink);
 
     List<Packet> worldPackets = new ArrayList<>();
     Packet megaPkt = ChatSync.encodeUseMegaphone(1, 0, "LFG Boss!", "standard");
@@ -607,6 +615,79 @@ public final class PhaseCMultiplayerRegression {
         "0x4E4A emitted to all 4 peers x2");
 
     testMegaphonePrecheckConsumableAndGpGuard(db, sm, alice, bob, carol, dave, sink);
+  }
+
+  private static void testChatProtocolRawLengthFairPlay(
+      Database db, SessionManager sm, Session alice, Session bob, Session carol, Session dave,
+      ChatSync.ChannelDelivery sink) {
+    FairPlayReportBridge.clear(dave);
+    try {
+      var amp97 = ChatSync.sendChat(db, sm, dave,
+          new ChatRequest(Channel.GLOBAL, "", "&".repeat(97), ""), sink);
+      drain(alice, bob, carol, dave);
+      check(amp97.status() == Status.OK
+          && amp97.safeText().equals("&amp;".repeat(97))
+          && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
+          "97 ampersands escaped to 485 chars must succeed with Signal.OK");
+
+      var amp120 = ChatSync.sendChat(db, sm, dave,
+          new ChatRequest(Channel.GLOBAL, "", "&".repeat(120), ""), sink);
+      drain(alice, bob, carol, dave);
+      check(amp120.status() == Status.OK
+          && amp120.safeText().equals("&amp;".repeat(120))
+          && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
+          "120 ampersands escaped to 600 chars must succeed with Signal.OK");
+
+      var angles = ChatSync.sendChat(db, sm, dave,
+          new ChatRequest(Channel.GLOBAL, "", "<>".repeat(60), ""), sink);
+      drain(alice, bob, carol, dave);
+      check(angles.status() == Status.OK
+          && angles.safeText().equals("&lt;&gt;".repeat(60))
+          && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
+          "120 angle brackets escaped to 480 chars must succeed with Signal.OK");
+
+      var mixed = ChatSync.sendChat(db, sm, dave,
+          new ChatRequest(Channel.GLOBAL, "", "&<>".repeat(40), ""), sink);
+      drain(alice, bob, carol, dave);
+      check(mixed.status() == Status.OK
+          && mixed.safeText().equals("&amp;&lt;&gt;".repeat(40))
+          && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
+          "mixed markup escaped to 520 chars must succeed with Signal.OK");
+
+      // Non-overlong invalid inputs must be rejected without triggering PHASE.
+      check(ChatSync.sendChat(db, sm, dave, new ChatRequest(Channel.GLOBAL, "", "", ""), sink)
+          .status() == Status.INVALID_TEXT && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
+          "empty chat rejected without PHASE");
+      check(ChatSync.sendChat(db, sm, dave,
+          new ChatRequest(Channel.GLOBAL, "", "a".repeat(121), ""), sink)
+          .status() == Status.INVALID_TEXT && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
+          "codepoint-overlong but raw<=480 chat rejected without PHASE");
+      check(ChatSync.sendChat(db, sm, dave,
+          new ChatRequest(Channel.GLOBAL, "", "ok", "d".repeat(500)), sink)
+          .status() == Status.INVALID_TEXT && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
+          "overlong designType with short rawText rejected without PHASE");
+
+      // Genuine overlong raw inputs (> 480) must be rejected and observed as PHASE.
+      var over500 = ChatSync.sendChat(db, sm, dave,
+          new ChatRequest(Channel.GLOBAL, "", "x".repeat(500), ""), sink);
+      Signal sig500 = FairPlayReportBridge.lastSignal(dave);
+      check(over500.status() == Status.INVALID_TEXT
+          && sig500.kind() == Signal.Kind.PHASE
+          && sig500.observed() == 500.0
+          && sig500.allowed() == ChatSync.MAX_RAW_LENGTH,
+          "500-char raw chat must return INVALID_TEXT and PHASE(500/480): " + sig500);
+
+      var over481Pad = ChatSync.sendChat(db, sm, dave,
+          new ChatRequest(Channel.GLOBAL, "", " " + "x".repeat(480), ""), sink);
+      Signal sig481 = FairPlayReportBridge.lastSignal(dave);
+      check(over481Pad.status() == Status.INVALID_TEXT
+          && sig481.kind() == Signal.Kind.PHASE
+          && sig481.observed() == 481.0
+          && sig481.allowed() == ChatSync.MAX_RAW_LENGTH,
+          "481-char padded raw chat must return INVALID_TEXT and PHASE(481/480): " + sig481);
+    } finally {
+      FairPlayReportBridge.clear(dave);
+    }
   }
 
   private static void testMegaphonePrecheckConsumableAndGpGuard(
@@ -1162,7 +1243,13 @@ public final class PhaseCMultiplayerRegression {
     testSameAccountDisplacementViaGameHandlerOnDisconnect();
     testSameCharReconnectDisconnectDoesNotKickActiveSession();
     testTransferLeaderOfflineRejectedAndGhostLeaderSelfHealing();
+    testCancelEnterWaitingOfflineLeaderSelfHealing();
+    testAcceptJoinOfflineLeaderSelfHealing();
+    testSetLootRuleOfflineLeaderSelfHealing();
+    testDisbandPartyOfflineLeaderSelfHealing();
+    testRespondInviteOfflineLeaderSelfHealing();
     testConcurrentLeaderDisconnectAndTeammateOps();
+    testConcurrentLeaderDisconnectAndFourGatedOps();
   }
 
   private static void testMemberUnbindDoesNotBlockEnterWaiting() {
@@ -1547,6 +1634,472 @@ public final class PhaseCMultiplayerRegression {
       }
     } catch (Exception ex) {
       throw new AssertionError("testConcurrentLeaderDisconnectAndTeammateOps failed", ex);
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static void testCancelEnterWaitingOfflineLeaderSelfHealing() {
+    // 1. Successor Bob cancels enterWaiting after Alice silently revokes (must not auto-start dungeon).
+    SessionManager sm1 = new SessionManager();
+    Map<Integer, List<Integer>> rx1 = new HashMap<>();
+    PartyRuntimeService p1 = new PartyRuntimeService(sm1, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> rx1.computeIfAbsent(peer.characterId(),
+            k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice1 = makeSession(sm1, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob1 = makeSession(sm1, 2, "Bob", "TownA", "S1", 5f, 0f);
+    int serial1 = p1.createParty(alice1, "CancelHeal1", "TownA", 101, "Stage1", 1, 4, "", false)
+        .party().partySerial();
+    p1.invite(alice1, "Bob");
+    p1.respondInvite(bob1, 0);
+    p1.setReady(bob1, true);
+    check(p1.startEnterWaiting(alice1, 1).status() == PartyModels.Status.NOT_READY,
+        "cancelHeal1 enters waiting while Alice unready");
+    rx1.clear();
+    alice1.revoke();
+
+    var cancelRes = p1.cancelEnterWaiting(bob1);
+    check(cancelRes.status() == PartyModels.Status.OK && "CANCELLED".equals(cancelRes.message()),
+        "cancelHeal1 Bob self-heals and cancels waiting, got " + cancelRes);
+    var after1 = p1.getPartyInfo(serial1);
+    check(after1 != null && after1.leaderCharId() == 2 && !after1.enterWaiting()
+            && !memberReady(after1, 2) && p1.getMyPartyInfo(1) == null,
+        "cancelHeal1 Alice pruned, Bob leader, waiting & ready cleared");
+    check(p1.dungeonSync().snapshot(serial1) == null,
+        "cancelHeal1 must not accidentally launch dungeon on offline leader prune");
+    List<Integer> bobOps1 = rx1.getOrDefault(2, List.of());
+    int idxLeave = bobOps1.indexOf(PartyModels.OP_S2C_LEAVE);
+    int idxLeader = bobOps1.indexOf(PartyModels.OP_S2C_SET_LEADER);
+    int idxCancel = bobOps1.indexOf(PartyModels.OP_S2C_CANCEL_ENTER_WAITING);
+    check(idxLeave >= 0 && idxLeader > idxLeave && idxCancel > idxLeader,
+        "cancelHeal1 broadcast order LEAVE -> SET_LEADER -> CANCEL_ENTER_WAITING, got " + bobOps1);
+
+    // 2. Non-successor Carol triggers self-heal to Bob, gets LEADER_ONLY, waiting stays true.
+    SessionManager sm2 = new SessionManager();
+    Map<Integer, List<Integer>> rx2 = new HashMap<>();
+    PartyRuntimeService p2 = new PartyRuntimeService(sm2, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> rx2.computeIfAbsent(peer.characterId(),
+            k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice2 = makeSession(sm2, 11, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob2 = makeSession(sm2, 12, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol2 = makeSession(sm2, 13, "Carol", "TownA", "S1", 8f, 0f);
+    int serial2 = p2.createParty(alice2, "CancelHeal2", "TownA", 101, "Stage1", 1, 4, "", false)
+        .party().partySerial();
+    p2.invite(alice2, "Bob");
+    p2.respondInvite(bob2, 0);
+    p2.invite(alice2, "Carol");
+    p2.respondInvite(carol2, 0);
+    p2.startEnterWaiting(alice2, 1);
+    rx2.clear();
+    alice2.revoke();
+
+    var nonSucc = p2.cancelEnterWaiting(carol2);
+    check(nonSucc.status() == PartyModels.Status.LEADER_ONLY && nonSucc.code() == 3,
+        "cancelHeal2 non-successor Carol gets LEADER_ONLY, got " + nonSucc);
+    var after2 = p2.getPartyInfo(serial2);
+    check(after2 != null && after2.leaderCharId() == 12 && after2.enterWaiting(),
+        "cancelHeal2 Bob promoted and waiting kept true");
+    check(rx2.getOrDefault(12, List.of()).contains(PartyModels.OP_S2C_LEAVE)
+            && rx2.getOrDefault(12, List.of()).contains(PartyModels.OP_S2C_SET_LEADER)
+            && !rx2.getOrDefault(12, List.of()).contains(PartyModels.OP_S2C_CANCEL_ENTER_WAITING),
+        "cancelHeal2 Bob received handover without cancel frame");
+
+    // 3. All inactive -> NOT_IN_PARTY and empty party reclaimed.
+    bob2.revoke();
+    carol2.revoke();
+    var allDead = p2.cancelEnterWaiting(bob2);
+    check(allDead.status() == PartyModels.Status.NOT_IN_PARTY && allDead.code() == 1
+            && p2.getPartyInfo(serial2) == null && p2.getMyPartyInfo(12) == null,
+        "cancelHeal3 all-inactive reclaims empty party and returns NOT_IN_PARTY(1)");
+  }
+
+  private static void testAcceptJoinOfflineLeaderSelfHealing() {
+    // 1. Successor Bob approves Carol's pending join after Alice revokes.
+    SessionManager sm1 = new SessionManager();
+    Map<Integer, List<Packet>> rx1 = new HashMap<>();
+    PartyRuntimeService p1 = new PartyRuntimeService(sm1, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> rx1.computeIfAbsent(peer.characterId(),
+            k -> new ArrayList<>()).add(pkt));
+    Session alice1 = makeSession(sm1, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob1 = makeSession(sm1, 2, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol1 = makeSession(sm1, 3, "Carol", "TownA", "S1", 8f, 0f);
+    int serial1 = p1.createParty(alice1, "AccHeal1", "TownA", 101, "Stage1", 1, 4, "", false)
+        .party().partySerial();
+    p1.invite(alice1, "Bob");
+    p1.respondInvite(bob1, 0);
+    check(p1.requestJoinParty(carol1, "Alice", "").status() == PartyModels.Status.OK,
+        "accHeal1 Carol requests join");
+    rx1.clear();
+    alice1.revoke();
+
+    var accRes = p1.acceptJoinParty(bob1, "Carol", true);
+    check(accRes.status() == PartyModels.Status.OK && "JOINED".equals(accRes.message()),
+        "accHeal1 Bob self-heals and accepts Carol, got " + accRes);
+    check(p1.getMyPartyInfo(1) == null && p1.getPartyInfo(serial1).leaderCharId() == 2
+            && p1.memberIdsOf(2).equals(Set.of(2, 3)),
+        "accHeal1 Alice pruned, Bob leader, Carol joined");
+    List<Integer> bobOps = rx1.getOrDefault(2, List.of()).stream().map(Packet::opcode).toList();
+    int iLeave = bobOps.indexOf(PartyModels.OP_S2C_LEAVE);
+    int iLead = bobOps.indexOf(PartyModels.OP_S2C_SET_LEADER);
+    int iAcc = bobOps.indexOf(PartyModels.OP_S2C_ACCEPT_JOIN_PARTY_RESULT);
+    int iAdd = bobOps.indexOf(PartyModels.OP_S2C_ADD);
+    check(iLeave >= 0 && iLead > iLeave && iAcc > iLead && iAdd > iAcc,
+        "accHeal1 Bob frame order LEAVE -> SET_LEADER -> ACCEPT_RESULT -> ADD, got " + bobOps);
+    Packet accPkt = rx1.get(2).get(iAcc);
+    check(new PacketReader(accPkt.body()).u32() == 0, "accHeal1 ACCEPT_JOIN_PARTY_RESULT code=0");
+
+    // 2. Full 2-member party frees slot when offline Alice is pruned, allowing Carol to join.
+    SessionManager sm2 = new SessionManager();
+    PartyRuntimeService p2 = new PartyRuntimeService(sm2, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> {});
+    Session alice2 = makeSession(sm2, 11, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob2 = makeSession(sm2, 12, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol2 = makeSession(sm2, 13, "Carol", "TownA", "S1", 8f, 0f);
+    int serial2 = p2.createParty(alice2, "AccHealFull", "TownA", 101, "Stage1", 1, 2, "", false)
+        .party().partySerial();
+    check(p2.requestJoinParty(carol2, "Alice", "").status() == PartyModels.Status.OK,
+        "accHeal2 Carol queues join while 1/2");
+    p2.invite(alice2, "Bob");
+    p2.respondInvite(bob2, 0); // Party now full 2/2.
+    alice2.revoke();
+    var fullAcc = p2.acceptJoinParty(bob2, "Carol", true);
+    check(fullAcc.status() == PartyModels.Status.OK && "JOINED".equals(fullAcc.message())
+            && p2.memberIdsOf(12).equals(Set.of(12, 13))
+            && p2.getPartyInfo(serial2).leaderCharId() == 12,
+        "accHeal2 pruned Alice frees slot so Carol joins full party, got " + fullAcc);
+
+    // 3. Non-successor Carol gets LEADER_ONLY, Bob promoted, pending join preserved; all-inactive -> NOT_IN_PARTY(1).
+    SessionManager sm3 = new SessionManager();
+    Map<Integer, List<Integer>> rx3 = new HashMap<>();
+    PartyRuntimeService p3 = new PartyRuntimeService(sm3, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> rx3.computeIfAbsent(peer.characterId(),
+            k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice3 = makeSession(sm3, 21, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob3 = makeSession(sm3, 22, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol3 = makeSession(sm3, 23, "Carol", "TownA", "S1", 8f, 0f);
+    Session dave3 = makeSession(sm3, 24, "Dave", "TownA", "S1", 12f, 0f);
+    int serial3 = p3.createParty(alice3, "AccHeal3", "TownA", 101, "Stage1", 1, 4, "", false)
+        .party().partySerial();
+    p3.invite(alice3, "Bob");
+    p3.respondInvite(bob3, 0);
+    p3.invite(alice3, "Carol");
+    p3.respondInvite(carol3, 0);
+    check(p3.requestJoinParty(dave3, "Alice", "").status() == PartyModels.Status.OK,
+        "accHeal3 Dave requests join");
+    rx3.clear();
+    alice3.revoke();
+    var carolDeny = p3.acceptJoinParty(carol3, "Dave", true);
+    check(carolDeny.status() == PartyModels.Status.LEADER_ONLY && carolDeny.code() == 3,
+        "accHeal3 non-successor Carol gets LEADER_ONLY(3), got " + carolDeny);
+    check(p3.getPartyInfo(serial3).leaderCharId() == 22 && p3.getMyPartyInfo(24) == null
+            && rx3.getOrDefault(22, List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "accHeal3 Bob promoted and Dave not yet joined");
+    check(p3.acceptJoinParty(bob3, "Dave", true).status() == PartyModels.Status.OK
+            && p3.getMyPartyInfo(24) != null,
+        "accHeal3 preserved pending join approved by new leader Bob");
+
+    bob3.revoke();
+    carol3.revoke();
+    dave3.revoke();
+    var deadAcc = p3.acceptJoinParty(carol3, "Nobody", true);
+    check(deadAcc.status() == PartyModels.Status.NOT_IN_PARTY && deadAcc.code() == 1
+            && p3.getPartyInfo(serial3) == null,
+        "accHeal4 all-inactive returns NOT_IN_PARTY(1) and reclaims party");
+  }
+
+  private static void testSetLootRuleOfflineLeaderSelfHealing() {
+    // 1. Active dungeon run: Alice revokes, Bob updates loot rule to LEADER_MASTER -> dungeonSync synced.
+    SessionManager sm1 = new SessionManager();
+    Map<Integer, List<Integer>> rx1 = new HashMap<>();
+    PartyRuntimeService p1 = new PartyRuntimeService(sm1, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> rx1.computeIfAbsent(peer.characterId(),
+            k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice1 = makeSession(sm1, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob1 = makeSession(sm1, 2, "Bob", "TownA", "S1", 5f, 0f);
+    int serial1 = p1.createParty(alice1, "LootHeal1", "TownA", 101, "Stage1", 1, 4, "", false)
+        .party().partySerial();
+    p1.invite(alice1, "Bob");
+    p1.respondInvite(bob1, 0);
+    p1.setReady(alice1, true);
+    p1.setReady(bob1, true);
+    check(p1.startEnterWaiting(alice1, 1).status() == PartyModels.Status.OK, "lootHeal1 start run");
+    rx1.clear();
+    alice1.revoke();
+
+    var lootRes = p1.setLootRule(bob1, LootRule.LEADER_MASTER);
+    check(lootRes.status() == PartyModels.Status.OK && "LOOT_RULE_UPDATED".equals(lootRes.message()),
+        "lootHeal1 Bob self-heals and sets LEADER_MASTER, got " + lootRes);
+    var snap1 = p1.getPartyInfo(serial1);
+    check(snap1 != null && snap1.leaderCharId() == 2 && snap1.lootRule() == LootRule.LEADER_MASTER,
+        "lootHeal1 party updated to Bob + LEADER_MASTER");
+    var drop = p1.dungeonSync().assignDrop(serial1, "heal-drop-1", "Relic_Heal", 1, 2);
+    check(drop != null && drop.rule() == LootRule.LEADER_MASTER && drop.ownerCharId() == 2,
+        "lootHeal1 dungeonSync assigns LEADER_MASTER drop to new leader Bob, got " + drop);
+    List<Integer> bobOps = rx1.getOrDefault(2, List.of());
+    int iLeave = bobOps.indexOf(PartyModels.OP_S2C_LEAVE);
+    int iLead = bobOps.indexOf(PartyModels.OP_S2C_SET_LEADER);
+    int iInfo = bobOps.indexOf(PartyModels.OP_S2C_PARTY_INFO_RESULT);
+    check(iLeave >= 0 && iLead > iLeave && iInfo > iLead,
+        "lootHeal1 broadcast order LEAVE -> SET_LEADER -> PARTY_INFO, got " + bobOps);
+
+    // 2. Non-successor Carol gets LEADER_ONLY, Bob promoted, loot rule unchanged; all-inactive -> NOT_IN_PARTY.
+    SessionManager sm2 = new SessionManager();
+    Map<Integer, List<Integer>> rx2 = new HashMap<>();
+    PartyRuntimeService p2 = new PartyRuntimeService(sm2, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> rx2.computeIfAbsent(peer.characterId(),
+            k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice2 = makeSession(sm2, 11, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob2 = makeSession(sm2, 12, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol2 = makeSession(sm2, 13, "Carol", "TownA", "S1", 8f, 0f);
+    int serial2 = p2.createParty(alice2, "LootHeal2", "TownA", 101, "Stage1", 1, 4, "", false)
+        .party().partySerial();
+    p2.invite(alice2, "Bob");
+    p2.respondInvite(bob2, 0);
+    p2.invite(alice2, "Carol");
+    p2.respondInvite(carol2, 0);
+    rx2.clear();
+    alice2.revoke();
+
+    var carolLoot = p2.setLootRule(carol2, LootRule.LEADER_MASTER);
+    check(carolLoot.status() == PartyModels.Status.LEADER_ONLY && carolLoot.code() == 3,
+        "lootHeal2 Carol gets LEADER_ONLY(3), got " + carolLoot);
+    var snap2 = p2.getPartyInfo(serial2);
+    check(snap2.leaderCharId() == 12 && snap2.lootRule() == LootRule.FREE_FOR_ALL
+            && !rx2.getOrDefault(12, List.of()).contains(PartyModels.OP_S2C_PARTY_INFO_RESULT)
+            && rx2.getOrDefault(12, List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "lootHeal2 Bob promoted, loot rule unchanged, no PARTY_INFO broadcast");
+
+    bob2.revoke();
+    carol2.revoke();
+    var deadLoot = p2.setLootRule(bob2, LootRule.ROUND_ROBIN);
+    check(deadLoot.status() == PartyModels.Status.NOT_IN_PARTY && deadLoot.code() == 1
+            && p2.getPartyInfo(serial2) == null,
+        "lootHeal3 all-inactive returns NOT_IN_PARTY(1) and reclaims party");
+  }
+
+  private static void testDisbandPartyOfflineLeaderSelfHealing() {
+    // 1. 2-member party: Alice revokes, sole survivor Bob disbands -> cleaned, no duplicate LEAVE.
+    SessionManager sm1 = new SessionManager();
+    Map<Integer, List<Integer>> rx1 = new HashMap<>();
+    PartyRuntimeService p1 = new PartyRuntimeService(sm1, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> rx1.computeIfAbsent(peer.characterId(),
+            k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice1 = makeSession(sm1, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob1 = makeSession(sm1, 2, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol1 = makeSession(sm1, 3, "Carol", "TownA", "S1", 8f, 0f);
+    int serial1 = p1.createParty(alice1, "Disband1", "TownA", 101, "Stage1", 1, 4, "", false)
+        .party().partySerial();
+    p1.invite(alice1, "Bob");
+    p1.respondInvite(bob1, 0);
+    p1.requestJoinParty(carol1, "Alice", "");
+    p1.setReady(alice1, true);
+    p1.setReady(bob1, true);
+    p1.startEnterWaiting(alice1, 1);
+    rx1.clear();
+    alice1.revoke();
+
+    var dis1 = p1.disbandParty(bob1);
+    check(dis1.status() == PartyModels.Status.OK && "DISBANDED".equals(dis1.message()),
+        "disband1 sole survivor Bob disbands, got " + dis1);
+    check(p1.getPartyInfo(serial1) == null && p1.getMyPartyInfo(1) == null
+            && p1.getMyPartyInfo(2) == null && p1.dungeonSync().snapshot(serial1) == null,
+        "disband1 party, byMember, dungeonSync all cleared");
+    List<Integer> bobOps1 = rx1.getOrDefault(2, List.of());
+    check(java.util.Collections.frequency(bobOps1, PartyModels.OP_S2C_LEAVE) == 2
+            && bobOps1.indexOf(PartyModels.OP_S2C_LEAVE) < bobOps1.indexOf(PartyModels.OP_S2C_SET_LEADER)
+            && bobOps1.lastIndexOf(PartyModels.OP_S2C_LEAVE) > bobOps1.indexOf(PartyModels.OP_S2C_SET_LEADER),
+        "disband1 Bob receives LEAVE(Alice) -> SET_LEADER(Bob) -> LEAVE(Bob) with no duplicate, got " + bobOps1);
+
+    // 2. 3-member party: Alice revokes, Bob disbands -> 3 LEAVE total (1 pruned + 2 disband).
+    SessionManager sm2 = new SessionManager();
+    Map<Integer, List<Integer>> rx2 = new HashMap<>();
+    PartyRuntimeService p2 = new PartyRuntimeService(sm2, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> rx2.computeIfAbsent(peer.characterId(),
+            k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice2 = makeSession(sm2, 11, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob2 = makeSession(sm2, 12, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol2 = makeSession(sm2, 13, "Carol", "TownA", "S1", 8f, 0f);
+    int serial2 = p2.createParty(alice2, "Disband2", "TownA", 101, "Stage1", 1, 4, "", false)
+        .party().partySerial();
+    p2.invite(alice2, "Bob");
+    p2.respondInvite(bob2, 0);
+    p2.invite(alice2, "Carol");
+    p2.respondInvite(carol2, 0);
+    rx2.clear();
+    alice2.revoke();
+
+    var dis2 = p2.disbandParty(bob2);
+    check(dis2.status() == PartyModels.Status.OK && p2.getPartyInfo(serial2) == null
+            && p2.getMyPartyInfo(11) == null && p2.getMyPartyInfo(12) == null
+            && p2.getMyPartyInfo(13) == null,
+        "disband2 3-member disband clears all state");
+    check(java.util.Collections.frequency(rx2.getOrDefault(12, List.of()), PartyModels.OP_S2C_LEAVE) == 3,
+        "disband2 Bob receives 3 LEAVE frames total (no duplicate for Alice)");
+
+    // 3. 3-member party: Alice revokes, non-successor Carol gets LEADER_ONLY, party survives; all-inactive -> NOT_IN_PARTY.
+    SessionManager sm3 = new SessionManager();
+    Map<Integer, List<Integer>> rx3 = new HashMap<>();
+    PartyRuntimeService p3 = new PartyRuntimeService(sm3, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> rx3.computeIfAbsent(peer.characterId(),
+            k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice3 = makeSession(sm3, 21, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob3 = makeSession(sm3, 22, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol3 = makeSession(sm3, 23, "Carol", "TownA", "S1", 8f, 0f);
+    int serial3 = p3.createParty(alice3, "Disband3", "TownA", 101, "Stage1", 1, 4, "", false)
+        .party().partySerial();
+    p3.invite(alice3, "Bob");
+    p3.respondInvite(bob3, 0);
+    p3.invite(alice3, "Carol");
+    p3.respondInvite(carol3, 0);
+    rx3.clear();
+    alice3.revoke();
+
+    var dis3 = p3.disbandParty(carol3);
+    check(dis3.status() == PartyModels.Status.LEADER_ONLY && dis3.code() == 3,
+        "disband3 Carol gets LEADER_ONLY(3), got " + dis3);
+    check(p3.getPartyInfo(serial3) != null && p3.getPartyInfo(serial3).leaderCharId() == 22
+            && rx3.getOrDefault(22, List.of()).contains(PartyModels.OP_S2C_LEAVE)
+            && rx3.getOrDefault(22, List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "disband3 party survives with Bob promoted and broadcast");
+
+    rx3.clear();
+    bob3.revoke();
+    carol3.revoke();
+    var dis4 = p3.disbandParty(bob3);
+    check(dis4.status() == PartyModels.Status.NOT_IN_PARTY && dis4.code() == 1
+            && p3.getPartyInfo(serial3) == null && rx3.isEmpty(),
+        "disband4 all-inactive returns NOT_IN_PARTY(1), reclaims party, no broadcast");
+  }
+
+  private static void testRespondInviteOfflineLeaderSelfHealing() {
+    // 1. Single-member party: Alice invites Carol, Alice revokes -> Carol accept destroys zombie party & gets PARTY_NOT_FOUND.
+    SessionManager sm1 = new SessionManager();
+    PartyRuntimeService p1 = new PartyRuntimeService(sm1, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> {});
+    Session alice1 = makeSession(sm1, 1, "Alice", "TownA", "S1", 0f, 0f);
+    Session carol1 = makeSession(sm1, 3, "Carol", "TownA", "S1", 8f, 0f);
+    int serial1 = p1.createParty(alice1, "InvHeal1", "TownA", 101, "Stage1", 1, 4, "", false)
+        .party().partySerial();
+    p1.invite(alice1, "Carol");
+    alice1.revoke();
+
+    var res1 = p1.respondInvite(carol1, 0);
+    check(res1.status() == PartyModels.Status.PARTY_NOT_FOUND && res1.code() == 1
+            && p1.getPartyInfo(serial1) == null && p1.getMyPartyInfo(3) == null,
+        "invHeal1 single-member offline party destroyed and returns PARTY_NOT_FOUND(1), got " + res1);
+
+    // 2. Multi-member party: Alice+Bob, Alice invites Carol, Alice revokes -> Bob promoted & broadcast, Carol gets LEADER_CHANGED.
+    SessionManager sm2 = new SessionManager();
+    Map<Integer, List<Integer>> rx2 = new HashMap<>();
+    PartyRuntimeService p2 = new PartyRuntimeService(sm2, new RoomInviteLobbyService(),
+        st -> true, (peer, pkt) -> rx2.computeIfAbsent(peer.characterId(),
+            k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice2 = makeSession(sm2, 11, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob2 = makeSession(sm2, 12, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol2 = makeSession(sm2, 13, "Carol", "TownA", "S1", 8f, 0f);
+    int serial2 = p2.createParty(alice2, "InvHeal2", "TownA", 101, "Stage1", 1, 4, "", false)
+        .party().partySerial();
+    p2.invite(alice2, "Bob");
+    p2.respondInvite(bob2, 0);
+    p2.invite(alice2, "Carol");
+    rx2.clear();
+    alice2.revoke();
+
+    var res2 = p2.respondInvite(carol2, 0);
+    check(res2.status() == PartyModels.Status.INVALID_STATE && res2.code() == 9
+            && "LEADER_CHANGED".equals(res2.message()) && p2.getMyPartyInfo(13) == null,
+        "invHeal2 multi-member offline leader returns INVALID_STATE(LEADER_CHANGED), got " + res2);
+    check(p2.getPartyInfo(serial2).leaderCharId() == 12 && p2.getMyPartyInfo(11) == null
+            && rx2.getOrDefault(12, List.of()).contains(PartyModels.OP_S2C_LEAVE)
+            && rx2.getOrDefault(12, List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "invHeal2 Bob promoted and received LEAVE + SET_LEADER");
+
+    // 3. Expired invite must NOT trigger reconciliation on target party.
+    SessionManager sm3 = new SessionManager();
+    AtomicLong clockNs = new AtomicLong(1_000_000_000L);
+    Map<Integer, List<Integer>> rx3 = new HashMap<>();
+    PartyRuntimeService p3 = makePartyServiceWithClock(sm3,
+        (peer, pkt) -> rx3.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()),
+        clockNs::get);
+    Session alice3 = makeSession(sm3, 21, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob3 = makeSession(sm3, 22, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol3 = makeSession(sm3, 23, "Carol", "TownA", "S1", 8f, 0f);
+    int serial3 = p3.createParty(alice3, "InvHeal3", "TownA", 101, "Stage1", 1, 4, "", false)
+        .party().partySerial();
+    p3.invite(alice3, "Bob");
+    p3.respondInvite(bob3, 0);
+    p3.invite(alice3, "Carol");
+    clockNs.addAndGet(PartyModels.INVITE_TTL_NS + 1L);
+    rx3.clear();
+    alice3.revoke();
+
+    var res3 = p3.respondInvite(carol3, 0);
+    check(res3.status() == PartyModels.Status.NO_PENDING_INVITE
+            && "INVITE_EXPIRED".equals(res3.message()) && p3.getMyPartyInfo(23) == null,
+        "invHeal3 expired invite returns NO_PENDING_INVITE(INVITE_EXPIRED), got " + res3);
+    check(p3.getPartyInfo(serial3).leaderCharId() == 21
+            && !rx3.getOrDefault(22, List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "invHeal3 expired invite must not trigger target party reconciliation");
+  }
+
+  private static void testConcurrentLeaderDisconnectAndFourGatedOps() {
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      for (int round = 0; round < 50; round++) {
+        SessionManager sessions = new SessionManager();
+        PartyRuntimeService parties = new PartyRuntimeService(sessions, new RoomInviteLobbyService(),
+            st -> true, (peer, pkt) -> {});
+        Session alice = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+        Session bob = makeSession(sessions, 102, "Bob", "TownA", "S1", 5f, 0f);
+        Session carol = makeSession(sessions, 103, "Carol", "TownA", "S1", 8f, 0f);
+        int serial = parties.createParty(alice, "Race4-" + round, "TownA", 101, "Stage1", 1, 4, "", false)
+            .party().partySerial();
+        parties.invite(alice, "Bob");
+        parties.respondInvite(bob, 0);
+        int mode = round % 4;
+        if (mode == 0) {
+          parties.setReady(bob, true);
+          parties.startEnterWaiting(alice, 1);
+        } else if (mode == 1) {
+          parties.requestJoinParty(carol, "Alice", "");
+        }
+
+        alice.revoke();
+        CountDownLatch start = new CountDownLatch(1);
+        Future<?> t1 = pool.submit(() -> {
+          awaitLatch(start);
+          parties.onDisconnect(alice);
+        });
+        Future<?> t2 = pool.submit(() -> {
+          awaitLatch(start);
+          switch (mode) {
+            case 0 -> parties.cancelEnterWaiting(bob);
+            case 1 -> parties.acceptJoinParty(bob, "Carol", true);
+            case 2 -> parties.setLootRule(bob, LootRule.LEADER_MASTER);
+            default -> parties.disbandParty(bob);
+          }
+        });
+        start.countDown();
+        t1.get(5, TimeUnit.SECONDS);
+        t2.get(5, TimeUnit.SECONDS);
+
+        check(parties.getMyPartyInfo(101) == null, "race4 round " + round + ": Alice removed");
+        var snap = parties.getPartyInfo(serial);
+        if (mode == 3) {
+          check(snap == null && parties.getMyPartyInfo(102) == null,
+              "race4 round " + round + ": disband cleared party and Bob byMember");
+        } else {
+          check(snap != null && snap.leaderCharId() == 102,
+              "race4 round " + round + ": Bob is unique online leader");
+          for (var m : snap.members()) {
+            var byM = parties.getMyPartyInfo(m.characterId());
+            check(byM != null && byM.partySerial() == serial,
+                "race4 round " + round + ": byMember consistent for " + m.characterId());
+          }
+        }
+      }
+    } catch (Exception ex) {
+      throw new AssertionError("testConcurrentLeaderDisconnectAndFourGatedOps failed", ex);
     } finally {
       pool.shutdownNow();
     }
@@ -2660,6 +3213,7 @@ public final class PhaseCMultiplayerRegression {
   private static void testPartyDungeonRuntimeSyncAndConcurrency() {
     testRuntimeLeaderTransferLeaveAndDropSync();
     testRuntimeCombatOutsiderAndDepartedGuard();
+    testRuntimeDropAndVitalsGuards();
     testRuntimeLootRuleAndConfigJoinGuards();
     testConcurrentEnterWaitingSingleRunId();
     testConcurrentMemberMutationWithDropsAndDamage();
@@ -2764,6 +3318,101 @@ public final class PhaseCMultiplayerRegression {
     var bobHit = ds.applyMonsterDamage(partySerial, 9001, 120L, bob.characterId());
     check(bobHit != null && bobHit.hp() == 380L && hpEvents.get() == 1,
         "syncB in-party Bob(102) damage succeeds with HP=380");
+  }
+
+  private static void testRuntimeDropAndVitalsGuards() {
+    SessionManager sessions = new SessionManager();
+    PartyRuntimeService parties =
+        new PartyRuntimeService(sessions, new RoomInviteLobbyService(), st -> true, (p, pk) -> {});
+    Session alice = makeSession(sessions, 101, "Alice", "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sessions, 102, "Bob", "TownA", "S1", 5f, 0f);
+    Session carol = makeSession(sessions, 103, "Carol", "TownA", "S1", 8f, 0f);
+    Session dave = makeSession(sessions, 104, "Dave", "TownA", "S1", 12f, 0f);
+    Session eve = makeSession(sessions, 105, "Eve", "TownA", "S1", 16f, 0f);
+    int partySerial =
+        parties.createParty(alice, "GuardRun", "TownA", 101, "TownA", 2, 4, "", false).party().partySerial();
+    parties.invite(alice, "Bob");
+    parties.respondInvite(bob, 0);
+    parties.invite(alice, "Carol");
+    parties.respondInvite(carol, 0);
+    parties.invite(alice, "Dave");
+    parties.respondInvite(dave, 0);
+    check(parties.setLootRule(alice, LootRule.ROUND_ROBIN).status() == PartyModels.Status.OK,
+        "guard set ROUND_ROBIN");
+    parties.setReady(alice, true);
+    parties.setReady(bob, true);
+    parties.setReady(carol, true);
+    parties.setReady(dave, true);
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.OK, "guard start run");
+
+    PartyDungeonSync ds = parties.dungeonSync();
+    AtomicInteger dropEvents = new AtomicInteger();
+    AtomicInteger vitalsEvents = new AtomicInteger();
+    ds.setListener(new PartyDungeonSync.DungeonEventListener() {
+      @Override public void onDropAssigned(
+          PartyDungeonSync.RunSnapshot run, PartyDungeonSync.DropAssignment drop) {
+        dropEvents.incrementAndGet();
+      }
+      @Override public void onMemberVitalsChanged(
+          PartyDungeonSync.RunSnapshot run, PartyDungeonSync.MemberVitals vitals) {
+        vitalsEvents.incrementAndGet();
+      }
+    });
+
+    check(parties.kick(alice, "Carol").status() == PartyModels.Status.OK, "guard kick Carol");
+    check(parties.leave(dave).status() == PartyModels.Status.OK, "guard Dave leaves");
+
+    var firstDrop = ds.assignDrop(partySerial, "guard-drop-1", "Sword_G", 1, alice.characterId());
+    var dupDrop = ds.assignDrop(partySerial, "guard-drop-1", "Sword_G", 1, bob.characterId());
+    check(firstDrop != null && firstDrop.ownerCharId() == 101 && dupDrop != null
+        && dupDrop.ownerCharId() == 101 && dropEvents.get() == 1,
+        "guard active drop and idempotent replay");
+
+    check(ds.assignDrop(partySerial, "guard-kick", "Gem", 1, carol.characterId()) == null,
+        "guard kicked Carol assignDrop rejected");
+    check(ds.assignDrop(partySerial, "guard-leave", "Gem", 1, dave.characterId()) == null,
+        "guard departed Dave assignDrop rejected");
+    check(ds.assignDrop(partySerial, "guard-outsider", "Gem", 1, eve.characterId()) == null,
+        "guard outsider Eve assignDrop rejected");
+    check(ds.assignDrop(partySerial, "guard-drop-1", "Sword_G", 1, eve.characterId()) == null,
+        "guard outsider replay of existing dropId rejected");
+    check(dropEvents.get() == 1 && ds.snapshot(partySerial).drops().size() == 1,
+        "guard rejected assignDrop writes no drop and fires 0 callbacks");
+
+    var secondDrop = ds.assignDrop(partySerial, "guard-drop-2", "Shield_G", 1, bob.characterId());
+    check(secondDrop != null && secondDrop.ownerCharId() == 102 && dropEvents.get() == 2,
+        "guard roundRobinCursor not advanced by rejected callers");
+
+    var activeVitals = ds.syncMemberVitals(partySerial, alice.characterId(), 800L, 1000L, 300, 500);
+    check(activeVitals != null && activeVitals.hp() == 800L && vitalsEvents.get() == 1,
+        "guard active syncMemberVitals succeeds");
+
+    check(ds.completeRun(partySerial).completed(), "guard completeRun");
+    var frozenSnap = ds.snapshot(partySerial);
+    int dropsAfterComplete = dropEvents.get();
+    int vitalsAfterComplete = vitalsEvents.get();
+
+    check(ds.assignDrop(partySerial, "guard-post-new", "Orb_G", 1, alice.characterId()) == null,
+        "guard post-complete new assignDrop rejected");
+    check(ds.assignDrop(partySerial, "guard-drop-1", "Sword_G", 1, alice.characterId()) == null,
+        "guard post-complete existing dropId assignDrop rejected");
+    check(ds.syncMemberVitals(partySerial, alice.characterId(), 120L, 1000L, 40, 500) == null,
+        "guard post-complete syncMemberVitals rejected");
+    var snapAfterRejected = ds.snapshot(partySerial);
+    check(dropEvents.get() == dropsAfterComplete && vitalsEvents.get() == vitalsAfterComplete
+        && snapAfterRejected.drops().equals(frozenSnap.drops())
+        && snapAfterRejected.memberVitals().equals(frozenSnap.memberVitals()),
+        "guard post-complete drops and vitals remain frozen with 0 callbacks");
+
+    var updatedParty = parties.syncMemberInfo(alice, 650L, 1000L, 210, 500, 35, 3);
+    var aliceMember = updatedParty.members().stream()
+        .filter(m -> m.characterId() == alice.characterId()).findFirst().orElse(null);
+    check(aliceMember != null && aliceMember.hp() == 650L && aliceMember.mp() == 210
+        && aliceMember.level() == 35 && aliceMember.classType() == 3,
+        "guard post-complete syncMemberInfo still updates PartySnapshot");
+    check(vitalsEvents.get() == vitalsAfterComplete
+        && ds.snapshot(partySerial).memberVitals().equals(frozenSnap.memberVitals()),
+        "guard post-complete syncMemberInfo does not mutate run vitals or fire callback");
   }
 
   private static void testRuntimeLootRuleAndConfigJoinGuards() {
@@ -3403,9 +4052,13 @@ public final class PhaseCMultiplayerRegression {
         && nonMazeRes.message().startsWith("MAZE_ENTRY_DENIED:"),
         "non-maze stage rejected non-zero parallelMazeStep");
     check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting stayed false on non-maze rejection");
-    check(rx.getOrDefault(1, List.of()).stream()
-        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_START_ENTER_WAITING),
-        "leader received S2C rejection block on non-maze step");
+    List<Packet> nonMazeLeaderPkts = rx.getOrDefault(1, List.of());
+    check(nonMazeLeaderPkts.stream()
+        .noneMatch(p -> p.opcode() == PartyModels.OP_S2C_START_ENTER_WAITING),
+        "leader must NOT receive 0xBF48 on non-maze rejection");
+    check(nonMazeLeaderPkts.stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING && p.body().length == 0),
+        "leader received 0-byte 0x79B2 cancel waiting frame on non-maze step");
 
     // Switch to parallel maze stage.
     check(parties.changePartyInfo(alice, serial, "MazeGate", "TownA", 30001, 1, 4, "", false)
@@ -3428,12 +4081,13 @@ public final class PhaseCMultiplayerRegression {
         "low DPS member Bob rejected with clear reason: " + lowDps.message());
     check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting stayed false on low DPS");
     List<Packet> leaderPkts = rx.getOrDefault(1, List.of());
+    check(leaderPkts.stream()
+        .noneMatch(p -> p.opcode() == PartyModels.OP_S2C_START_ENTER_WAITING),
+        "leader must NOT receive 0xBF48 on low DPS rejection");
     check(!leaderPkts.isEmpty()
-        && leaderPkts.get(leaderPkts.size() - 1).opcode() == PartyModels.OP_S2C_START_ENTER_WAITING,
-        "leader received S2C error packet on low DPS");
-    PacketReader errReader = new PacketReader(leaderPkts.get(leaderPkts.size() - 1).body());
-    check(errReader.u32() == 9L && PartyModels.readWString(errReader).contains("Bob"),
-        "S2C error packet payload carries code=9 and failing member Bob");
+        && leaderPkts.get(leaderPkts.size() - 1).opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING
+        && leaderPkts.get(leaderPkts.size() - 1).body().length == 0,
+        "leader received 0-byte 0x79B2 cancel waiting frame on low DPS");
 
     // Step 10 requires unlock step 10: Bob has DPS 60000 but maxUnlockedStep=2 -> rejected.
     eligMap.put(2, new PartyRuntimeService.MemberMazeEligibility(60_000L, 2));

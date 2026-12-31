@@ -154,6 +154,14 @@ std::vector<Vec> tetraWithNewTip(const std::vector<Vec>& vertices) {
     return {};
 }
 
+Vec sampleSupport(const Support& support, Vec direction) {
+    Vec point = support(direction);
+    if (!isFinite(point)) {
+        throw std::invalid_argument("non-finite support point");
+    }
+    return point;
+}
+
 std::vector<Vec> seed(const Support& support, const std::vector<Vec>& simplex) {
     std::vector<Vec> vertices(simplex);
     std::vector<Vec> found = tetraWithNewTip(vertices);
@@ -161,7 +169,7 @@ std::vector<Vec> seed(const Support& support, const std::vector<Vec>& simplex) {
         return found;
     }
     for (Vec direction : seedDirections(simplex)) {
-        Vec corner = support(direction);
+        Vec corner = sampleSupport(support, direction);
         if (contains(vertices, corner)) {
             continue;
         }
@@ -176,9 +184,30 @@ std::vector<Vec> seed(const Support& support, const std::vector<Vec>& simplex) {
 
 class Hull {
 public:
-    explicit Hull(std::vector<Vec> seed) : vertices_(std::move(seed)) {
-        faces_ = {outwardFace(0, 1, 2), outwardFace(0, 1, 3), outwardFace(0, 2, 3), outwardFace(1, 2, 3)};
-        topology_ = verifyTopology(faces_).value();
+    static std::optional<Hull> create(std::vector<Vec> seed) {
+        if (seed.size() < 4) {
+            return {};
+        }
+        Hull hull(std::move(seed));
+        std::array<std::optional<Face>, 4> initial = {
+            hull.outwardFace(0, 1, 2),
+            hull.outwardFace(0, 1, 3),
+            hull.outwardFace(0, 2, 3),
+            hull.outwardFace(1, 2, 3)
+        };
+        hull.faces_.reserve(4);
+        for (const std::optional<Face>& candidate : initial) {
+            if (!candidate || !(candidate->distance > 0)) {
+                return {};
+            }
+            hull.faces_.push_back(*candidate);
+        }
+        std::optional<Topology> topology = verifyTopology(hull.faces_);
+        if (!topology) {
+            return {};
+        }
+        hull.topology_ = *topology;
+        return hull;
     }
 
     EpaResult refine(const Support& support, double tolerance) {
@@ -188,7 +217,7 @@ public:
                 return first.distance < second.distance;
             };
             Face nearest = *std::min_element(faces_.begin(), faces_.end(), lessDistance);
-            Vec point = support(nearest.normal);
+            Vec point = sampleSupport(support, nearest.normal);
             double upper = std::max(nearest.distance, point.dot(nearest.normal));
             if (upper - nearest.distance <= tolerance) {
                 return result(EpaState::converged, nearest, upper);
@@ -201,6 +230,8 @@ public:
     }
 
 private:
+    explicit Hull(std::vector<Vec> seed) : vertices_(std::move(seed)) {}
+
     std::vector<Vec> vertices_;
     std::vector<Face> faces_;
     Topology topology_{};
@@ -250,10 +281,13 @@ private:
         return true;
     }
 
-    Face outwardFace(int first, int second, int third) const {
-        Face value = face(first, second, third).value();
-        if (value.distance < 0) {
-            return face(first, third, second).value();
+    std::optional<Face> outwardFace(int first, int second, int third) const {
+        std::optional<Face> value = face(first, second, third);
+        if (!value) {
+            return {};
+        }
+        if (value->distance < 0) {
+            return face(first, third, second);
         }
         return value;
     }
@@ -277,8 +311,19 @@ private:
 }
 
 EpaResult penetration(const Support& support, const GjkResult& gjk, double tolerance) {
+    if (!support) {
+        throw std::invalid_argument("null support");
+    }
     if (!(tolerance > 0) || !std::isfinite(tolerance)) {
         throw std::invalid_argument("invalid penetration tolerance");
+    }
+    if (!std::isfinite(gjk.lowerBound)) {
+        throw std::invalid_argument("non-finite gjk lower bound");
+    }
+    for (const Vec& vertex : gjk.simplex) {
+        if (!isFinite(vertex)) {
+            throw std::invalid_argument("non-finite gjk simplex");
+        }
     }
     if (gjk.lowerBound > 0) {
         return {EpaState::separated, 0, 0, gjk.normal, 0, 0, 0, 0};
@@ -287,8 +332,11 @@ EpaResult penetration(const Support& support, const GjkResult& gjk, double toler
     if (tetrahedron.empty()) {
         return {EpaState::noInteriorSeed, 0, infinity, {}, 0, 0, 0, 0};
     }
-    Hull hull(std::move(tetrahedron));
-    return hull.refine(support, tolerance);
+    std::optional<Hull> hull = Hull::create(std::move(tetrahedron));
+    if (!hull) {
+        return {EpaState::noInteriorSeed, 0, infinity, {}, 0, 0, 0, 0};
+    }
+    return hull->refine(support, tolerance);
 }
 
 }

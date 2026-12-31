@@ -88,6 +88,7 @@ public final class Loop15CombatPowerAuthorityRegression {
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
       Session session = makeSession(1, 1L, STAGE_VILLAGE, channel);
+      ctx.sessions().claimAccountOwnership(session);
       OptionalLong authOpt =
           TownCombatPowerSync.computeAuthoritativeCombatPower(ctx, session, character);
       check(authOpt.isPresent() && authOpt.getAsLong() > 0L,
@@ -165,6 +166,7 @@ public final class Loop15CombatPowerAuthorityRegression {
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
       Session session = makeSession(2, 2L, STAGE_VILLAGE, channel);
+      ctx.sessions().claimAccountOwnership(session);
 
       // 1. Equip high-power weapon in DB and compute authoritative high combat power.
       equipWeapon(ctx, 2L);
@@ -273,7 +275,7 @@ public final class Loop15CombatPowerAuthorityRegression {
   }
 
   private static Session makeSession(int charId, long accountId, String stage, EmbeddedChannel ch) {
-    Session s = new Session("loop15-" + charId, ch, null);
+    Session s = new Session("loop15-" + charId, ch, org.jfzr.session.Stage.GAME);
     s.characterId(charId);
     s.accountId(accountId);
     s.playerSerial(charId * 100);

@@ -116,6 +116,7 @@ public final class P12AttendanceRouletteRegression {
     P12AttendanceRouletteService service = new P12AttendanceRouletteService(clock);
     int actorId = 5001;
     try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, actorId, 999);
       P12WaveStateDao dao = new P12WaveStateDao(db);
 
       // 1. Read-only queries before any attendance return zeros without creating rows.
@@ -264,9 +265,24 @@ public final class P12AttendanceRouletteRegression {
       // Day 1 spin credits gold and inventory item atomically.
       Map<String, Object> day1 =
           call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
+      P12AttendanceRouletteService.RouletteReward day1Reward =
+          P12AttendanceRouletteService.rewardForPosition(1);
       check(intVal(day1, "Result") == 0, "stock day1 Result=0");
       check(Boolean.TRUE.equals(day1.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)), "gold sync flag");
-      long expectedGold = 1000L + P12AttendanceRouletteService.rewardForPosition(1).gold();
+      check(
+          !day1.containsKey(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY),
+          "stock day1 does not set duplicate STOCK_ITEMS_SYNC_KEY");
+      check(
+          day1.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> slots
+              && !slots.isEmpty()
+              && slots.stream()
+                  .filter(P12StockSaveBridge.InventorySlotSync.class::isInstance)
+                  .map(P12StockSaveBridge.InventorySlotSync.class::cast)
+                  .mapToInt(P12StockSaveBridge.InventorySlotSync::acquiredDelta)
+                  .sum()
+                  == day1Reward.count(),
+          "stock day1 sets non-empty STOCK_INVENTORY_SYNC_KEY with matching acquiredDelta");
+      long expectedGold = 1000L + day1Reward.gold();
       check(
           scalarInt(db, "SELECT gold FROM game_character WHERE id=6001") == (int) expectedGold,
           "stock gold credited");
@@ -275,22 +291,47 @@ public final class P12AttendanceRouletteRegression {
                   db,
                   "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=6001"
                       + " AND item_id='Event_Bind_EnhanceStone'")
-              == P12AttendanceRouletteService.rewardForPosition(1).count(),
+              == day1Reward.count(),
           "stock item credited");
       check(
           "STOCK_INVENTORY_AND_WALLET".equals(
               scalarText(db, "SELECT delivery_mode FROM p12_attendance_roulette_reward_log")),
           "delivery_mode=STOCK_INVENTORY_AND_WALLET");
 
+      // Same-day duplicate spin must not set inventory or gold sync keys.
+      Map<String, Object> dup =
+          call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
+      check(
+          intVal(dup, "Result") == P12AttendanceRouletteService.RESULT_ALREADY_ATTENDED_TODAY,
+          "stock same-day duplicate returns Result=2");
+      check(
+          !dup.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+          "stock duplicate does not set STOCK_INVENTORY_SYNC_KEY");
+      check(
+          !dup.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+          "stock duplicate does not set STOCK_GOLD_SYNC_KEY");
+
       // Day 2: maxPossessionLimit = 1 is already reached -> RewardInventory.Full rolls back gold + state.
       clock.advanceDays(1);
+      Map<String, Object> day2Overrides = new LinkedHashMap<>();
       boolean rejected = false;
       try {
-        call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
+        service.handle(
+            dao,
+            actorId,
+            P12EventSessionService.OP_EVENT_ATTEND_ROULETTE,
+            new Packet(P12EventSessionService.OP_EVENT_ATTEND_ROULETTE, EMPTY),
+            day2Overrides);
       } catch (BusinessRejectionException expected) {
         rejected = true;
       }
       check(rejected, "full inventory rejects day2 spin");
+      check(
+          !day2Overrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+          "full inventory rollback does not set STOCK_INVENTORY_SYNC_KEY");
+      check(
+          !day2Overrides.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+          "full inventory rollback does not set STOCK_GOLD_SYNC_KEY");
       check(
           scalarInt(db, "SELECT gold FROM game_character WHERE id=6001") == (int) expectedGold,
           "full inventory rolled back gold");
@@ -306,6 +347,11 @@ public final class P12AttendanceRouletteRegression {
   }
 
   private static void seedStockTables(Database db, int actorId) throws SQLException {
+    seedStockTables(db, actorId, 1);
+  }
+
+  private static void seedStockTables(Database db, int actorId, int maxPossessionLimit)
+      throws SQLException {
     try (Connection conn = db.open();
         Statement st = conn.createStatement()) {
       st.execute(
@@ -342,9 +388,10 @@ public final class P12AttendanceRouletteRegression {
               + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
               + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
               + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
-      // MaxPossessionLimit = 1 allows Day 1 (count=1) and triggers RewardInventory.Full on Day 2.
       st.execute(
-          "INSERT INTO ItemInfo VALUES (101, 'Event_Bind_EnhanceStone', 'MATERIAL', 99, 1, 'RARE', 100.0)");
+          "INSERT INTO ItemInfo VALUES (101, 'Event_Bind_EnhanceStone', 'MATERIAL', 99, "
+              + maxPossessionLimit
+              + ", 'RARE', 100.0)");
     }
   }
 
@@ -352,6 +399,7 @@ public final class P12AttendanceRouletteRegression {
     Path dbPath = tempDir.resolve("roulette-wire.db");
     try (Database db = new Database(dbPath.toString())) {
       try {
+        seedStockTables(db, 7701, 999);
         Session session = new Session("roulette-wire", null, null);
         session.characterId(7701);
         session.playerSerial(17701);
@@ -418,6 +466,7 @@ public final class P12AttendanceRouletteRegression {
     P12AttendanceRouletteService service = new P12AttendanceRouletteService(clock);
     int actorId = 8101;
     try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, actorId, 999);
       P12WaveStateDao dao = new P12WaveStateDao(db);
       P12AttendanceRouletteService.configureEventWindow(dao, true, 0L, 0L);
 
@@ -498,6 +547,7 @@ public final class P12AttendanceRouletteRegression {
     int actorId = 8201;
     int threads = 6;
     try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, actorId, 999);
       P12WaveStateDao dao = new P12WaveStateDao(db);
       P12AttendanceRouletteService.configureEventWindow(dao, true, 0L, 0L);
       P12AttendanceRouletteService.ensureSchema(dao);
@@ -699,6 +749,48 @@ public final class P12AttendanceRouletteRegression {
     Files.deleteIfExists(Path.of(dbPath + "-shm"));
   }
 
+  private static void verifyMissingStockAndCatalogFailClosed(Path tempDir) throws Exception {
+    Path noStockDb = tempDir.resolve("roulette-nostock.db");
+    Path missingItemDb = tempDir.resolve("roulette-noitem.db");
+    MutableClock clock = new MutableClock(LocalDate.of(2026, 6, 1), ZoneOffset.UTC);
+    P12AttendanceRouletteService service = new P12AttendanceRouletteService(clock);
+    int actorId = 9101;
+    try (Database db = new Database(noStockDb.toString())) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12AttendanceRouletteService.configureEventWindow(dao, true, 0L, 0L);
+      assertSpinRejected(service, dao, actorId, "missing stock tables");
+      check(
+          scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette") == 0,
+          "missing stock tables rolls back p12_attendance_roulette");
+      check(
+          scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette_reward_log") == 0,
+          "missing stock tables rolls back reward log");
+    } finally {
+      deleteDbFiles(noStockDb);
+    }
+    try (Database db = new Database(missingItemDb.toString())) {
+      seedStockTables(db, actorId, 999);
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("DELETE FROM ItemInfo WHERE Id = 'Event_Bind_EnhanceStone'");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12AttendanceRouletteService.configureEventWindow(dao, true, 0L, 0L);
+      assertSpinRejected(service, dao, actorId, "missing ItemInfo catalog row");
+      check(
+          scalarInt(db, "SELECT gold FROM game_character WHERE id=" + actorId) == 1000,
+          "missing ItemInfo rolls back gold");
+      check(
+          scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette") == 0,
+          "missing ItemInfo rolls back p12_attendance_roulette");
+      check(
+          scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette_reward_log") == 0,
+          "missing ItemInfo rolls back reward log");
+    } finally {
+      deleteDbFiles(missingItemDb);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-attendance-roulette-");
     try {
@@ -708,6 +800,7 @@ public final class P12AttendanceRouletteRegression {
       verifyBusinessDayBoundaryRollbackAndCorruptedDate(tempDir);
       verifyConcurrentSameDaySpinsGrantOnce(tempDir);
       verifyEventWindowFailClosed(tempDir);
+      verifyMissingStockAndCatalogFailClosed(tempDir);
       System.out.println(
           "{\"p12AttendanceRouletteAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {

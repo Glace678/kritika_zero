@@ -5,7 +5,6 @@
 
 package org.jfzr.feature;
 
-import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.concurrent.TimeUnit;
 import org.jfzr.data.dao.AccountDao;
@@ -215,14 +214,9 @@ public final class FeatureHandler {
       try {
         long accountId = this.resolveAccountId(clientSession);
         FeatureDb.Vip currentVip = this.db.vip(accountId);
-        LocalDateTime localDateTime = null;
-        boolean enabled = false;
-        String shown = this.db.displayMembership(currentVip);
-        if (shown != null && shown.length() >= 10) {
-          localDateTime = LocalDate.parse(shown.substring(0, 10)).atStartOfDay();
-          enabled = localDateTime.isAfter(LocalDateTime.now());
-        }
-
+        LocalDateTime localDateTime =
+            FeaturePackets.parseExpire(this.db.displayMembership(currentVip));
+        boolean enabled = localDateTime != null && localDateTime.isAfter(LocalDateTime.now());
         byte[] membership =
             FeaturePackets.membership(clientSession.playerSerial(), enabled, localDateTime);
         this.ctx.sendPacket(clientSession, new Packet(17975, membership));

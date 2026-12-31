@@ -8,9 +8,6 @@ package org.jfzr.data.sdb;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -24,10 +21,8 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.stream.Stream;
 import javax.xml.XMLConstants;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamConstants;
@@ -35,111 +30,79 @@ import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
 import org.jfzr.data.Database;
 import org.jfzr.data.sdb.SdbImportRows.Row;
+import org.jfzr.feature.WriteTxn;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class SdbImporter {
   private static final Logger log = LoggerFactory.getLogger(SdbImporter.class);
   private final Database db;
+  private final SdbImportLimits limits;
   private SdbImportRows rows = new SdbImportRows();
 
   public SdbImporter(Database database) {
+    this(database, SdbImportLimits.DEFAULT);
+  }
+
+  SdbImporter(Database database, SdbImportLimits limits) {
     this.db = database;
+    this.limits = limits == null ? SdbImportLimits.DEFAULT : limits;
   }
 
   public List<TableResult> importAll(Path directory) {
-    Path realRoot = resolveRealRoot(directory);
+    return importAll(directory, null);
+  }
+
+  public List<TableResult> importAll(Path directory, Map<String, String> expectedSha256ByFile) {
+    Path realRoot = SdbImportLimits.resolveRealRoot(directory);
+    SdbManifestVerifier manifest = SdbManifestVerifier.resolve(realRoot, expectedSha256ByFile);
     rows = new SdbImportRows();
-    List<Path> files = collectXmlFiles(realRoot);
+    List<Path> files = limits.collectXmlFiles(realRoot);
     log.info("发现 {} 个 XML 文件", files.size());
     if (!files.isEmpty()) {
-      importFiles(realRoot, files);
+      importFiles(realRoot, files, manifest);
     }
     return rows.report();
   }
 
-  private static Path resolveRealRoot(Path directory) {
-    Path normalized = directory.toAbsolutePath().normalize();
-    if (!Files.isDirectory(normalized)) {
-      throw new IllegalArgumentException("不是目录: " + normalized);
-    }
-    try {
-      Path realRoot = normalized.toRealPath();
-      if (!Files.isDirectory(realRoot, LinkOption.NOFOLLOW_LINKS)) {
-        throw new IllegalArgumentException("不是目录: " + realRoot);
-      }
-      return realRoot;
-    } catch (IOException failure) {
-      throw new IllegalArgumentException("无法解析真实目录: " + normalized, failure);
-    }
-  }
-
-  private static List<Path> collectXmlFiles(Path realRoot) {
-    List<Path> files = new ArrayList<>();
-    try (Stream<Path> walk = Files.walk(realRoot)) {
-      for (Path path : (Iterable<Path>) walk::iterator) {
-        if (Files.isSymbolicLink(path)) {
-          throw new IllegalArgumentException("SDB 目录不允许符号链接: " + path);
-        }
-        if (isXmlRegularFile(path)) {
-          files.add(verifySafeFile(realRoot, path));
-        }
-      }
-    } catch (IOException | UncheckedIOException failure) {
-      throw new IllegalStateException("枚举目录失败: " + realRoot, failure);
-    }
-    Collections.sort(files);
-    return files;
-  }
-
-  private static boolean isXmlRegularFile(Path path) {
-    return Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
-        && path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".xml");
-  }
-
-  private static Path verifySafeFile(Path realRoot, Path file) throws IOException {
-    if (Files.isSymbolicLink(file)) {
-      throw new IllegalArgumentException("SDB 源文件不允许符号链接: " + file);
-    }
-    Path realFile = file.toRealPath();
-    if (!realFile.startsWith(realRoot)
-        || !Files.isRegularFile(realFile, LinkOption.NOFOLLOW_LINKS)) {
-      throw new IllegalArgumentException("SDB 源文件越界或非常规文件: " + file);
-    }
-    return realFile;
-  }
-
   // The staging database is private to this import. Keep one session, but commit each source.
-  private void importFiles(Path realRoot, List<Path> files) {
+  private void importFiles(Path realRoot, List<Path> files, SdbManifestVerifier manifest) {
     String sourceName = realRoot.relativize(files.getFirst()).toString().replace('\\', '/');
+    SdbImportRows committedRows = rows.snapshot();
     try (var connection = db.open()) {
-      connection.setAutoCommit(false);
-      SdbImportRows committedRows = rows.snapshot();
-      try {
+      try (var tx = new WriteTxn(connection)) {
         createImportMetadataTables(connection);
-        var factory = sourceFactory();
+        var factory = sourceFactory(limits);
         for (Path file : files) {
           sourceName = realRoot.relativize(file).toString().replace('\\', '/');
-          importFile(connection, realRoot, file, sourceName, factory);
+          importFile(connection, realRoot, file, sourceName, factory, manifest);
           connection.commit();
           committedRows = rows.snapshot();
         }
       } catch (Exception failure) {
         rows = committedRows;
-        rollbackImport(connection, failure);
+        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
         throw failure;
       }
     } catch (Exception failure) {
+      rows = committedRows;
       throw new IllegalStateException("SDB import stopped at " + sourceName, failure);
     }
   }
 
-  private static XMLInputFactory sourceFactory() {
+  private static XMLInputFactory sourceFactory(SdbImportLimits limits) {
     XMLInputFactory factory = XMLInputFactory.newDefaultFactory();
+    if (factory.isPropertySupported(XMLConstants.FEATURE_SECURE_PROCESSING)) {
+      factory.setProperty(XMLConstants.FEATURE_SECURE_PROCESSING, Boolean.TRUE);
+    }
     factory.setProperty(XMLInputFactory.IS_COALESCING, Boolean.TRUE);
     factory.setProperty(XMLInputFactory.SUPPORT_DTD, Boolean.FALSE);
     factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, Boolean.FALSE);
     factory.setProperty(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+    factory.setProperty(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
+    setIfSupported(factory, "jdk.xml.maxElementDepth", limits.maxElementDepth());
+    setIfSupported(factory, "jdk.xml.entityExpansionLimit", 1);
+    setIfSupported(factory, "jdk.xml.totalEntitySizeLimit", 1024);
     factory.setXMLResolver(
         (publicId, systemId, baseUri, namespace) -> {
           throw new XMLStreamException("External XML references are forbidden");
@@ -147,28 +110,38 @@ public final class SdbImporter {
     return factory;
   }
 
-  static byte[] readRegularFileBytes(Path safeFile) throws IOException {
-    try (var input = Files.newInputStream(safeFile, LinkOption.NOFOLLOW_LINKS)) {
-      return input.readAllBytes();
+  private static void setIfSupported(XMLInputFactory factory, String property, Object value) {
+    if (factory.isPropertySupported(property)) {
+      factory.setProperty(property, value);
     }
   }
 
+  static byte[] readRegularFileBytes(Path safeFile) throws IOException {
+    return SdbImportLimits.readRegularFileBytes(safeFile, SdbImportLimits.DEFAULT.maxFileBytes());
+  }
+
   private void importFile(
-      Connection connection, Path realRoot, Path file, String sourceFile, XMLInputFactory factory)
+      Connection connection,
+      Path realRoot,
+      Path file,
+      String sourceFile,
+      XMLInputFactory factory,
+      SdbManifestVerifier manifest)
       throws Exception {
-    Path safeFile = verifySafeFile(realRoot, file);
-    byte[] bytes = readRegularFileBytes(safeFile);
+    Path safeFile = SdbImportLimits.verifySafeFile(realRoot, file);
+    byte[] bytes = SdbImportLimits.readRegularFileBytes(safeFile, limits.maxFileBytes());
     String digest = java.util.HexFormat.of()
         .formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
+    manifest.verify(sourceFile, digest);
     if (sourceAlreadyImported(connection, sourceFile, digest)) {
       return;
     }
 
-    var statementsByShape = new LinkedHashMap<String, PreparedStatement>();
+    var statementsByShape = new LinkedHashMap<String, PreparedStatement>(16, 0.75f, true);
     var reader = createSourceReader(factory, new ByteArrayInputStream(bytes), bytes);
     try (AutoCloseable statements = () -> closeStatements(statementsByShape.values());
         AutoCloseable source = reader::close) {
-      var scanner = new RecordScanner();
+      var scanner = new RecordScanner(limits);
       scanner.read(reader);
       writeSourceRows(connection, statementsByShape, scanner.entries, sourceFile);
       stampImportedSource(connection, sourceFile, digest);
@@ -256,14 +229,6 @@ public final class SdbImporter {
     }
   }
 
-  private static void rollbackImport(Connection connection, Exception failure) {
-    try {
-      connection.rollback();
-    } catch (Exception rollbackEx) {
-      failure.addSuppressed(rollbackEx);
-    }
-  }
-
   // Preserve the original parse failure while still closing every statement in the batch.
   static void closeStatements(Iterable<? extends AutoCloseable> statements) throws Exception {
     Exception first = null;
@@ -310,10 +275,15 @@ public final class SdbImporter {
 
   /** Owns only the XML state for one source; records remain in parent-first on-disk order. */
   private static final class RecordScanner {
+    private final SdbImportLimits limits;
     private final Map<String, Integer> rootCounts = new HashMap<>();
     private final Deque<RecordFrame> openRecords = new ArrayDeque<>();
     private final List<RecordFrame> entries = new ArrayList<>();
     private int elementDepth;
+
+    RecordScanner(SdbImportLimits limits) {
+      this.limits = limits;
+    }
 
     void read(XMLStreamReader reader) throws XMLStreamException {
       while (reader.hasNext()) {
@@ -329,8 +299,12 @@ public final class SdbImporter {
       }
     }
 
-    private void handleStart(XMLStreamReader reader) {
+    private void handleStart(XMLStreamReader reader) throws XMLStreamException {
       elementDepth++;
+      if (elementDepth > limits.maxElementDepth()) {
+        throw new XMLStreamException(
+            "XML 元素嵌套深度超出上限: " + elementDepth + " > " + limits.maxElementDepth());
+      }
       String localName = reader.getLocalName();
       String type = attr(reader, "type");
       String value = attr(reader, "value");
@@ -342,8 +316,12 @@ public final class SdbImporter {
       }
     }
 
-    private void startItem(RecordFrame record, String type, String value) {
+    private void startItem(RecordFrame record, String type, String value)
+        throws XMLStreamException {
       if (type != null && type.contains("::")) {
+        if (entries.size() >= limits.maxRecordsPerFile()) {
+          throw new XMLStreamException("SDB 单文件记录数超出上限: > " + limits.maxRecordsPerFile());
+        }
         String parentType = record == null ? "" : record.row.type;
         var siblings = record == null ? rootCounts : record.childCounts;
         int ordinal = siblings.merge(type, 1, Integer::sum) - 1;
@@ -353,17 +331,27 @@ public final class SdbImporter {
         entries.add(child);
       } else if (record != null) {
         record.row.append(pathKey(record.fieldPath), value);
+        enforceFieldLimit(record.row);
       }
     }
 
-    private void startField(RecordFrame record, String localName, String value) {
+    private void startField(RecordFrame record, String localName, String value)
+        throws XMLStreamException {
       Deque<String> deque = record.fieldPath;
       if (value != null) {
         String prefix = deque.isEmpty() ? "" : pathKey(deque) + "/";
         record.row.put(prefix + localName, value);
+        enforceFieldLimit(record.row);
         deque.push("\u0000skip:" + localName);
       } else {
         deque.push(localName);
+      }
+    }
+
+    private void enforceFieldLimit(Row row) throws XMLStreamException {
+      if (row.cols.size() > limits.maxFieldsPerRow()) {
+        throw new XMLStreamException(
+            "SDB 单行字段数超出上限: " + row.cols.size() + " > " + limits.maxFieldsPerRow());
       }
     }
 
@@ -416,27 +404,29 @@ public final class SdbImporter {
     if (separator >= 0) {
       text = text.substring(separator + 2);
     }
-
     String table = colName(text);
-    return table.isEmpty() ? "unknown" : table;
+    String resolved = table.isEmpty() ? "unknown" : table;
+    SdbImportRows.validateTargetTableName(resolved);
+    return resolved;
+  }
+
+  static boolean isAsciiIdentChar(char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+        || (ch >= '0' && ch <= '9') || ch == '_';
   }
 
   static String colName(String rawName) {
     StringBuilder name = new StringBuilder(rawName.length());
-
-    for (char character : rawName.toCharArray()) {
-      name.append(
-          !Character.isLetterOrDigit(character) && character != '_' ? '_' : character);
+    for (int i = 0; i < rawName.length(); i++) {
+      char ch = rawName.charAt(i);
+      name.append(isAsciiIdentChar(ch) ? ch : '_');
     }
-
     if (name.length() == 0) {
       name.append('_');
     }
-
-    if (Character.isDigit(name.charAt(0))) {
+    if (name.charAt(0) >= '0' && name.charAt(0) <= '9') {
       name.insert(0, '_');
     }
-
     return name.toString();
   }
 
@@ -445,5 +435,4 @@ public final class SdbImporter {
   }
 
   public static record TableResult(String table, String sourceFile, int rows, int columns) {}
-
 }

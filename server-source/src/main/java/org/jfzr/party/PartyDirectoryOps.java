@@ -189,14 +189,13 @@ final class PartyDirectoryOps {
       MemberProfile candidateProfile) {
     MutableParty p = state.byMember.get(leader.characterId());
     if (p == null) {
-      var rej = new ActionResult(Status.NOT_IN_PARTY, 3, "DENIED", null);
+      var rej = new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null);
       return new AcceptAttempt(rej, null, null, null, null, null, null, LeaderReconcile.NONE);
     }
     LeaderReconcile reconcile = PartyRuntimeService.reconcileLeaderIfOfflineLocked(state, p);
-    if (!p.members.containsKey(leader.characterId()) || p.leaderCharId != leader.characterId()) {
-      Status st = p.members.containsKey(leader.characterId()) ? Status.LEADER_ONLY : Status.NOT_IN_PARTY;
-      var rej = new ActionResult(st, 3, "DENIED", null);
-      return new AcceptAttempt(rej, null, null, null, null, null, null, reconcile);
+    ActionResult error = PartyRuntimeService.requireLeaderLocked(p, leader.characterId());
+    if (error != null) {
+      return new AcceptAttempt(error, null, null, null, null, null, null, reconcile);
     }
     long nowNs = state.nowNs();
     PartySnapshot timedOut = PartyRuntimeService.reconcileEnterWaitingTimeoutLocked(state, p, nowNs);
@@ -367,11 +366,14 @@ final class PartyDirectoryOps {
     List<Session> candidates = new ArrayList<>();
     synchronized (state) {
       for (Session candidate : state.sessions.byStage(Stage.GAME)) {
-        if (!PartyState.isActiveGameSession(candidate) || candidate.characterId() == requesterCharId) {
+        if (!PartyState.isActiveGameSession(candidate)
+            || candidate.characterId() == requesterCharId
+            || state.byMember.containsKey(candidate.characterId())) {
           continue;
         }
-        if (!state.byMember.containsKey(candidate.characterId())) {
-          candidates.add(candidate);
+        candidates.add(candidate);
+        if (candidates.size() >= PartyModels.MAX_INVITE_CANDIDATES) {
+          break;
         }
       }
     }
@@ -389,6 +391,8 @@ final class PartyDirectoryOps {
     }
     PartySnapshot snap = null;
     LeaderReconcile reconcile = LeaderReconcile.NONE;
+    PartySnapshot timedOutWaiting = null;
+    PartyDungeonSync.RunTermination staleRun = null;
     ActionResult error = null;
     synchronized (state) {
       MutableParty p = state.byMember.get(leader.characterId());
@@ -401,12 +405,25 @@ final class PartyDirectoryOps {
       } else if (p.leaderCharId != leader.characterId()) {
         error = new ActionResult(Status.LEADER_ONLY, 3, "LEADER_ONLY", p.snapshot());
       } else {
-        p.lootRule = rule;
-        snap = p.snapshot();
-        state.dungeonSync.syncPartyState(p.serial, snap);
+        long nowNs = state.nowNs();
+        timedOutWaiting = PartyRuntimeService.reconcileEnterWaitingTimeoutLocked(state, p, nowNs);
+        staleRun = PartyRuntimeService.reconcileActiveRunLocked(state, p, nowNs);
+        if (state.dungeonSync.hasActiveRun(p.serial)) {
+          error = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
+        } else if (p.enterWaiting) {
+          error = new ActionResult(Status.INVALID_STATE, 9, "ENTER_WAITING", p.snapshot());
+        } else {
+          p.lootRule = rule;
+          snap = p.snapshot();
+          state.dungeonSync.syncPartyState(p.serial, snap);
+        }
       }
     }
     state.broadcastLeaderReconcile(reconcile);
+    state.dungeonSync.notifyRunTermination(staleRun);
+    if (timedOutWaiting != null) {
+      state.broadcast(timedOutWaiting, PartyModels.encodeCancelWaiting(), -1);
+    }
     if (error != null) {
       return error;
     }

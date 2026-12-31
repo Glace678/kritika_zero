@@ -4,9 +4,23 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
 package org.jfzr.handler;
 
-
+import org.jfzr.protocol.P12BinaryWireCodec;
 
 final class OpcodeCatalog {
+  enum ScenePolicy {
+    ANY,
+    TOWN_ONLY,
+    DUNGEON_ONLY;
+
+    boolean allows(boolean inTown) {
+      return switch (this) {
+        case ANY -> true;
+        case TOWN_ONLY -> inTown;
+        case DUNGEON_ONLY -> !inTown;
+      };
+    }
+  }
+
   static final int OP_SWITCH_CHANNEL = 46725;
   static final int OP_REQUEST_SWITCH_CHANNEL = 4761;
   static final int OP_SECOND_PASSWORD = 48859;
@@ -34,6 +48,7 @@ final class OpcodeCatalog {
   static final int F_DELETE_PLAYER = 43570;
   static final int F_RESTORE_PLAYER = 11629;
   static final int OP_SELECT_PLAYER = 36015;
+  static final int F_SELECT_PLAYER = 5564;
   static final int OP_RETURN_VILLAGE = 37951;
   static final int F_RETURN_VILLAGE = 41973;
   static final int OP_STAGE_CLEAR = 15295;
@@ -116,6 +131,8 @@ final class OpcodeCatalog {
   static final int OP_CHANGE_SECOND_PWD = 0x85BE;
   static final int OP_AUTH_SECOND_PWD = 0x9E2C;
   static final int OP_DELETE_SECOND_PWD = 0xD30B;
+  static final int OP_SWAP_SELECT_SLOT = 0x3E07;
+  static final int OP_SORT_SELECT_SLOT = 0xE411;
 
   static boolean isPreCharacterSecondPassword(int opcode) {
     return switch (opcode) {
@@ -125,6 +142,41 @@ final class OpcodeCatalog {
           OP_CHANGE_SECOND_PWD,
           OP_AUTH_SECOND_PWD,
           OP_DELETE_SECOND_PWD -> true;
+      default -> false;
+    };
+  }
+
+  static boolean isPreCharacterSelectSlot(int opcode) {
+    return opcode == OP_SWAP_SELECT_SLOT || opcode == OP_SORT_SELECT_SLOT;
+  }
+
+  static boolean isPreCharacterBinary(int opcode) {
+    return isPreCharacterBinaryAllowed(opcode);
+  }
+
+  static boolean isPreCharacterBinaryAllowed(int opcode) {
+    return isPreCharacterSecondPassword(opcode) || isPreCharacterSelectSlot(opcode);
+  }
+
+  static boolean isAllowedBeforeSecondPassword(int opcode) {
+    return switch (opcode) {
+      case OP_REQUEST_SWITCH_CHANNEL,
+          OP_GATEWAY_SELECTION_D102,
+          OP_GATEWAY_SELECTION_F707,
+          OP_SWITCH_CHANNEL,
+          OP_LIST_PLAYERS,
+          OP_REQUEST_SERVER_TIME,
+          OP_SECOND_PASSWORD,
+          OP_CREATE_SECOND_PWD,
+          OP_DELETE_SECOND_PWD_RESET,
+          OP_RESET_SECOND_PWD,
+          OP_CHANGE_SECOND_PWD,
+          OP_AUTH_SECOND_PWD,
+          OP_DELETE_SECOND_PWD,
+          OP_GATEWAY_COMMAND,
+          OP_LOGOFF,
+          OP_CASH_PRODUCT_LIST,
+          0x80EA -> true;
       default -> false;
     };
   }
@@ -148,9 +200,10 @@ final class OpcodeCatalog {
           OP_CHANGE_SECOND_PWD,
           OP_AUTH_SECOND_PWD,
           OP_DELETE_SECOND_PWD,
+          OP_SWAP_SELECT_SLOT,
+          OP_SORT_SELECT_SLOT,
           OP_GATEWAY_COMMAND,
           OP_LOGOFF,
-          OP_CASH_PRODUCT_LIST,
           0x80EA -> true;
       default -> false;
     };
@@ -165,13 +218,89 @@ final class OpcodeCatalog {
           OP_STAGE_ENTER_MID,
           OP_RETURN_VILLAGE,
           OP_REQUEST_SERVER_TIME,
-          OP_REQUEST_SWITCH_CHANNEL,
-          OP_GATEWAY_SELECTION_D102,
-          OP_GATEWAY_SELECTION_F707,
-          OP_SWITCH_CHANNEL,
-          OP_LIST_PLAYERS,
-          OP_GATEWAY_COMMAND,
           OP_LOGOFF -> true;
+      default -> false;
+    };
+  }
+
+  static ScenePolicy scenePolicyFor(int opcode, String routeName) {
+    if (opcode == OP_STAGE_ENTER_MID
+        || opcode == OP_RETURN_VILLAGE
+        || opcode == OP_TOWN_SERVICE
+        || opcode == OP_CHARACTER_CONSUMABLE) {
+      return ScenePolicy.ANY;
+    }
+    ScenePolicy byOpcode = scenePolicyByOpcode(opcode);
+    if (byOpcode != null) {
+      return byOpcode;
+    }
+    if (routeName == null || routeName.isEmpty()) {
+      return ScenePolicy.ANY;
+    }
+    if (routeName.startsWith("combat.")) {
+      return ScenePolicy.DUNGEON_ONLY;
+    }
+    if ("binary".equals(routeName)) {
+      return scenePolicyForP12Binary(opcode);
+    }
+    return scenePolicyByRoute(routeName);
+  }
+
+  private static ScenePolicy scenePolicyByOpcode(int opcode) {
+    return switch (opcode) {
+      case 0x4DF6 -> ScenePolicy.DUNGEON_ONLY;
+      case 0x1089, 0x2D1E, 0xD823, 0xDE4F, 0x1C9A -> ScenePolicy.TOWN_ONLY;
+      default -> null;
+    };
+  }
+
+  private static ScenePolicy scenePolicyByRoute(String routeName) {
+    return switch (routeName) {
+      case "stage.sector",
+          "stage.wave",
+          "stage.clear",
+          "stage.reward",
+          "stage.destroy",
+          "stage.gate",
+          "stage.tower" -> ScenePolicy.DUNGEON_ONLY;
+      case "endgame.Market",
+          "endgame.Fishing",
+          "endgame.Plant",
+          "endgame.Collection",
+          "endgame.Force",
+          "economy.shop",
+          "economy.enhance",
+          "economy.dye",
+          "economy.order",
+          "character.bank",
+          "town.travel" -> ScenePolicy.TOWN_ONLY;
+      default -> ScenePolicy.ANY;
+    };
+  }
+
+  private static ScenePolicy scenePolicyForP12Binary(int opcode) {
+    P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(opcode);
+    if (schema == null) {
+      return ScenePolicy.ANY;
+    }
+    if (schema.wave() == 1) {
+      return ScenePolicy.DUNGEON_ONLY;
+    }
+    if (schema.wave() == 2 && isTownOnlyP12Wave2System(schema.systemName())) {
+      return ScenePolicy.TOWN_ONLY;
+    }
+    return ScenePolicy.ANY;
+  }
+
+  private static boolean isTownOnlyP12Wave2System(String systemName) {
+    return switch (systemName) {
+      case "BankSystem",
+          "BettingSystem",
+          "CashExchangeSystem",
+          "CashShopSystem",
+          "ItemTransformSystem",
+          "LuckyNumbersSystem",
+          "ShopSystem" -> true;
       default -> false;
     };
   }

@@ -197,15 +197,27 @@ final class Phase9Expansion {
 
   String take(Connection connection, int slot, int tab, int n, String pattern) throws Exception {
     require(slot >= 0 && slot < 4096 && n >= 1 && n <= 9999);
+    boolean hasExpireTime = TradeModels.columnExists(connection, "character_inventory", "expire_time");
+    boolean useNow = hasExpireTime && now > 0L;
+    String expireClause = "";
+    if (hasExpireTime) {
+      String nowExpr = useNow ? "julianday(?,'unixepoch')" : "julianday('now')";
+      expireClause =
+          " AND (trim(coalesce(expire_time,''))='' OR julianday(expire_time)>" + nowExpr + ")";
+    }
     String sql =
         "SELECT id,item_id,tab FROM character_inventory WHERE character_id=? AND slot_index=?"
-            + " AND equipped=0 AND stack_count>=? AND item_id GLOB ?";
+            + " AND equipped=0 AND stack_count>=? AND item_id GLOB ?"
+            + expireClause;
     TakenSlot chosen;
     try (var statement = connection.prepareStatement(sql)) {
       statement.setLong(1, owner);
       statement.setInt(2, slot);
       statement.setInt(3, n);
       statement.setString(4, pattern);
+      if (useNow) {
+        statement.setLong(5, now);
+      }
       try (var currentRows = statement.executeQuery()) {
         chosen = matchingSlot(currentRows, tab);
       }
@@ -244,32 +256,6 @@ final class Phase9Expansion {
       take(connection, trace.slot(), trace.tab(), trace.count(), pattern);
     }
     return total;
-  }
-
-  private String resolveBaitItemAtSlots(Connection connection, List<Integer> slots)
-      throws SQLException {
-    int consumeTab = HomesteadInventoryBridge.resolveTabValue(connection, "CONSUME_TAB");
-    String sql =
-        "SELECT item_id FROM character_inventory WHERE character_id=? AND slot_index=?"
-            + " AND tab=? AND equipped=0 AND item_id LIKE '%Bait%' AND stack_count>=1"
-            + " ORDER BY rowid LIMIT 1";
-    for (int slot : slots) {
-      require(slot >= 0 && slot < 4096);
-      try (var statement = connection.prepareStatement(sql)) {
-        statement.setLong(1, owner);
-        statement.setInt(2, slot);
-        statement.setInt(3, consumeTab);
-        try (var rows = statement.executeQuery()) {
-          if (rows.next()) {
-            String itemId = rows.getString(1);
-            if (itemId != null && !itemId.isBlank()) {
-              return itemId;
-            }
-          }
-        }
-      }
-    }
-    throw new IllegalArgumentException("No valid fishing bait at requested slots");
   }
 
   private int fishBait(Phase9Wire.Request request, ServerPhysicsWorld world, int actor, long nanos)
@@ -317,15 +303,40 @@ final class Phase9Expansion {
       case 0x38E8:
         return claimNpcSummonReward(request);
     }
+    if ("Market".equals(request.shape().system())) {
+      return executeMarketTrade(request);
+    }
     return game.write(
         connection2 ->
             switch (request.shape().system()) {
               case "Collection" -> collection(connection2, request);
-              case "Market" -> Phase9WireTown.trade(this, connection2, request);
               case "Plant" -> Phase9WirePetGarden.garden(this, connection2, request);
               case "Petition" -> Phase9WireTown.petition(this, connection2, request);
               default -> throw new IllegalArgumentException("unsupported endgame operation");
             });
+  }
+
+  private int executeMarketTrade(Phase9Wire.Request request) throws Exception {
+    try {
+      int result = game.write(connection2 -> Phase9WireTown.trade(this, connection2, request));
+      if (request.shape().opcode() == 0x3356) {
+        P12MarketAudit.clearArbitrageCache(game.db);
+      }
+      return result;
+    } catch (P12MarketAudit.SameAccountTradeException blocked) {
+      P12MarketAudit.recordAuditEvent(
+          game.db, "SAME_ACCOUNT_BLOCK", blocked.channel(), blocked.refId(),
+          blocked.sellerId(), blocked.buyerId(), "", 0L, 0L, 0.0, true,
+          "same-account auction buyout blocked");
+      throw blocked;
+    } catch (P12MarketAudit.AbnormalPriceBlockedException blocked) {
+      P12MarketAudit.recordAuditEvent(
+          game.db, "ABNORMAL_PRICE", blocked.channel(), blocked.refId(),
+          blocked.sellerId(), blocked.buyerId(), blocked.itemId(),
+          blocked.unitPrice(), blocked.referencePrice(), blocked.deviationRatio(), true,
+          "hard-blocked by price deviation threshold");
+      throw blocked;
+    }
   }
 
   private static void validateActiveCubeRequest(

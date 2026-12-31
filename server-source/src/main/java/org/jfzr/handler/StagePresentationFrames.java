@@ -241,13 +241,19 @@ final class StagePresentationFrames {
   }
 
   static long resolveDbAccountId(GameHandler game, Session session) {
-    if (session == null || session.account() == null || session.account().isBlank()) {
+    if (session == null) {
+      return -1L;
+    }
+    if (session.accountId() > 0L) {
+      return session.accountId();
+    }
+    if (session.account() == null || session.account().isBlank()) {
       return -1L;
     }
     try (java.sql.Connection conn = game.ctx.database().open();
         java.sql.PreparedStatement ps =
-            conn.prepareStatement("SELECT id FROM account WHERE login=? LIMIT 1")) {
-      ps.setString(1, session.account());
+            conn.prepareStatement("SELECT id FROM account WHERE LOWER(login)=? LIMIT 1")) {
+      ps.setString(1, session.account().toLowerCase(java.util.Locale.ROOT));
       try (java.sql.ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getLong(1) : -1L;
       }

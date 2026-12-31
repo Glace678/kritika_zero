@@ -15,6 +15,9 @@ public final class StockBuildCatalog implements AutoCloseable {
   private final Connection db;
 
   public StockBuildCatalog(Path source, String expected) throws IOException, SQLException {
+    GuideDocument.require(
+        source != null && expected != null && expected.matches("[0-9a-f]{64}"),
+        "invalid private build catalog source or SHA-256");
     if (Files.isSymbolicLink(source)
         || !Files.isRegularFile(source)
         || Files.size(source) > 32 * 1024 * 1024L
@@ -52,6 +55,14 @@ public final class StockBuildCatalog implements AutoCloseable {
     }
   }
 
+  private String requireNativeRole(String role) throws SQLException {
+    String clean = GuideDocument.safeId(role);
+    GuideDocument.require(
+        AdminSupport.scalar(db, "SELECT count(*) FROM native_class WHERE id=?", clean) == 1,
+        "unknown or ambiguous original class");
+    return clean;
+  }
+
   public List<String> roles() throws SQLException {
     return AdminSupport.rows(
             db, "SELECT id FROM native_class GROUP BY id HAVING count(*)=1 ORDER BY id")
@@ -62,6 +73,7 @@ public final class StockBuildCatalog implements AutoCloseable {
 
   /** 普通用户选择技能时只给出本职业当前能学、且单段系数已登记的选项。 */
   public List<String> diagnosticSkills(String role, int level) throws SQLException {
+    String cleanRole = requireNativeRole(role);
     GuideDocument.require(level >= 1 && level <= 150, "invalid character level");
     String query = """
         SELECT s.id FROM skill s
@@ -71,65 +83,228 @@ public final class StockBuildCatalog implements AutoCloseable {
                      WHERE u.id=s.id AND u.src=s.src AND u.class_id=?)
         ORDER BY CASE WHEN s.owner=? THEN 0 ELSE 1 END, s.min_level DESC, s.id
         """;
-    return AdminSupport.rows(db, query, level, role, role).stream()
+    return AdminSupport.rows(db, query, level, cleanRole, cleanRole).stream()
         .map(row -> (String) row.get("id"))
         .toList();
   }
 
   public String preset(String role) throws SQLException {
-    var rows = AdminSupport.rows(db, "SELECT card FROM preset WHERE role=?", role);
+    String cleanRole = requireNativeRole(role);
+    var rows = AdminSupport.rows(db, "SELECT card FROM preset WHERE role=?", cleanRole);
     GuideDocument.require(rows.size() == 1, "no original reference card for this class");
     return (String) rows.get(0).get("card");
+  }
+
+  private static boolean isValidId(String id) {
+    return id != null && id.matches("[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}");
+  }
+
+  private void requireValidRole(String role) throws SQLException {
+    GuideDocument.safeId(role);
+    GuideDocument.require(
+        AdminSupport.scalar(db, "SELECT count(*) FROM native_class WHERE id=?", role) == 1,
+        "unknown or ambiguous original class");
+  }
+
+  public boolean isClassRegistered(String role) throws SQLException {
+    if (!isValidId(role)) {
+      return false;
+    }
+    return AdminSupport.scalar(db, "SELECT count(*) FROM native_class WHERE id=?", role) == 1;
+  }
+
+  public boolean isSkillUsableByClass(String role, String skillId) throws SQLException {
+    requireValidRole(role);
+    return isSkillUsableVerified(role, skillId);
+  }
+
+  private boolean isSkillUsableVerified(String role, String skillId) throws SQLException {
+    if (!isValidId(skillId)) {
+      return false;
+    }
+    var rows = AdminSupport.rows(db, "SELECT src FROM skill WHERE id=?", skillId);
+    if (rows.size() != 1) {
+      return false;
+    }
+    return AdminSupport.scalar(
+            db,
+            "SELECT count(*) FROM usable WHERE id=? AND src=? AND class_id=?",
+            skillId,
+            rows.getFirst().get("src"),
+            role)
+        > 0;
+  }
+
+  public Optional<String> resolveEquipSlotForClass(String role, String itemId, int level)
+      throws SQLException {
+    requireValidRole(role);
+    GuideDocument.require(level >= 1 && level <= 150, "invalid character level");
+    return resolveEquipSlotVerified(role, itemId, level);
+  }
+
+  private Optional<String> resolveEquipSlotVerified(String role, String itemId, int level)
+      throws SQLException {
+    if (!isValidId(itemId)) {
+      return Optional.empty();
+    }
+    var rows =
+        AdminSupport.rows(
+            db, "SELECT part,category,min_level,max_level FROM item WHERE id=?", itemId);
+    if (rows.size() != 1) {
+      return Optional.empty();
+    }
+    var row = rows.getFirst();
+    if (!(row.get("part") instanceof String part) || part.isBlank()) {
+      return Optional.empty();
+    }
+    if (!(row.get("min_level") instanceof Number minN)
+        || !(row.get("max_level") instanceof Number maxN)) {
+      return Optional.empty();
+    }
+    if (level < minN.intValue() || level > maxN.intValue()) {
+      return Optional.empty();
+    }
+    long linked =
+        AdminSupport.scalar(
+            db,
+            "SELECT count(*) FROM class_link WHERE class_id=? AND kind='category' AND target=?",
+            role,
+            row.get("category"));
+    return linked > 0 ? Optional.of(part) : Optional.empty();
+  }
+
+  public Set<String> filterAuthoritativeItemsForClass(String role, int level, Set<String> itemIds)
+      throws SQLException {
+    requireValidRole(role);
+    GuideDocument.require(level >= 1 && level <= 150, "invalid character level");
+    List<String> candidates = normalizedSortedIds(itemIds);
+    if (candidates.isEmpty()) {
+      return Set.of();
+    }
+    Set<String> occupiedSlots = new HashSet<>();
+    Set<String> accepted = new LinkedHashSet<>();
+    for (String id : candidates) {
+      Optional<String> slot = resolveEquipSlotVerified(role, id, level);
+      if (slot.isPresent() && occupiedSlots.add(slot.get())) {
+        accepted.add(id);
+      }
+    }
+    return accepted.isEmpty() ? Set.of() : Collections.unmodifiableSet(accepted);
+  }
+
+  public Set<String> filterAuthoritativeSkillsForClass(String role, Set<String> skillIds)
+      throws SQLException {
+    requireValidRole(role);
+    List<String> candidates = normalizedSortedIds(skillIds);
+    if (candidates.isEmpty()) {
+      return Set.of();
+    }
+    Set<String> accepted = new LinkedHashSet<>();
+    for (String id : candidates) {
+      if (isSkillUsableVerified(role, id)) {
+        accepted.add(id);
+      }
+    }
+    return accepted.isEmpty() ? Set.of() : Collections.unmodifiableSet(accepted);
+  }
+
+  private static List<String> normalizedSortedIds(Set<String> raw) {
+    if (raw == null || raw.isEmpty()) {
+      return List.of();
+    }
+    Set<String> unique = new TreeSet<>();
+    for (String id : raw) {
+      if (id != null && !id.isBlank()) {
+        unique.add(id.strip());
+      }
+    }
+    return unique.isEmpty() ? List.of() : List.copyOf(unique);
   }
 
   public GuideDocument verify(String selectedRole, String source) throws SQLException {
     var g = GuideDocument.parse(db, source);
     GuideDocument.require(g.role().equals(selectedRole), "guide belongs to a different class");
-    GuideDocument.require(
-        AdminSupport.scalar(db, "SELECT count(*) FROM native_class WHERE id=?", g.role()) == 1,
-        "unknown or ambiguous original class");
-    new NativeGuideVerifier(db, g.role()).verify(g.stages());
+    String cleanRole = requireNativeRole(g.role());
+    new NativeGuideVerifier(db, cleanRole).verify(g.stages());
     return g;
   }
 
   /** 导师只用明确登记、能在当前职业／等级学的技能；不推断 projectile 的分段倍率。 */
   public org.jfzr.combat.SkillCast.Definition ability(String role, String id, int rank, int level)
       throws SQLException {
-    var rows = AdminSupport.rows(db, "SELECT * FROM skill WHERE id=?", GuideDocument.safeId(id));
+    String cleanRole = requireNativeRole(role);
+    String cleanId = GuideDocument.safeId(id);
+    var rows = AdminSupport.rows(db, "SELECT * FROM skill WHERE id=?", cleanId);
     GuideDocument.require(rows.size() == 1, "unknown or ambiguous original skill");
     var row = rows.getFirst();
+    Set<String> usableClasses = usableClasses(cleanId, row.get("src"));
     GuideDocument.require(
-        AdminSupport.scalar(
-                db,
-                "SELECT count(*) FROM usable WHERE id=? AND src=? AND class_id=?",
-                id,
-                row.get("src"),
-                role)
-            > 0,
-        "skill not registered for this class");
-    int max = field(row, "max_rank").intValue();
+        usableClasses.contains(cleanRole), "skill not registered for this class");
+    int max = intField(row, "max_rank");
+    int minLevel = intField(row, "min_level");
+    int learnInterval = intField(row, "learn_interval");
+    int hits = intField(row, "hits");
+    GuideDocument.require(
+        max >= 1 && minLevel >= 0 && learnInterval >= 0 && hits >= 1,
+        "invalid native skill bounds");
     GuideDocument.require(
         rank >= 1 && rank <= max && level >= 1 && level <= 150, "invalid rank or level");
-    int minimum = field(row, "min_level").intValue();
-    if (rank > 1) {
-      minimum += (rank - 1) * field(row, "learn_interval").intValue();
-    }
+    long minimum =
+        Math.addExact((long) minLevel, Math.multiplyExact(rank - 1L, (long) learnInterval));
     GuideDocument.require(level >= minimum, "rank not available at this level");
+    double powerRate = finiteField(row, "power_rate");
+    double powerGrowth = finiteField(row, "power_growth");
+    double mp = finiteField(row, "mp");
+    double cooldown = finiteField(row, "cooldown");
+    GuideDocument.require(
+        powerRate > 0 && mp >= 0 && cooldown >= 0, "invalid native skill numeric values");
+    Object owner = row.get("owner");
+    String ownerClassType = owner == null ? "" : owner.toString();
     return new org.jfzr.combat.SkillCast.Definition(
-        id,
+        cleanId,
         max,
-        field(row, "hits").intValue(),
-        field(row, "power_rate").doubleValue(),
-        field(row, "power_growth").doubleValue(),
-        field(row, "mp").doubleValue(),
-        field(row, "cooldown").doubleValue(),
+        hits,
+        powerRate,
+        powerGrowth,
+        mp,
+        cooldown,
         nativeAttr(row, "element"),
-        nativeAttr(row, "physical"));
+        nativeAttr(row, "physical"),
+        ownerClassType,
+        usableClasses,
+        minLevel,
+        learnInterval);
+  }
+
+  private Set<String> usableClasses(String id, Object src) throws SQLException {
+    var classes = new LinkedHashSet<String>();
+    for (var u :
+        AdminSupport.rows(db, "SELECT class_id FROM usable WHERE id=? AND src=?", id, src)) {
+      Object cls = u.get("class_id");
+      if (cls != null && !cls.toString().isBlank()) {
+        classes.add(cls.toString());
+      }
+    }
+    return Set.copyOf(classes);
   }
 
   private static Number field(Map<String, Object> row, String key) {
     GuideDocument.require(row.get(key) instanceof Number, "missing native skill field: " + key);
     return (Number) row.get(key);
+  }
+
+  private static int intField(Map<String, Object> row, String key) {
+    long value = field(row, key).longValue();
+    GuideDocument.require(
+        value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE,
+        "native skill integer field out of range: " + key);
+    return (int) value;
+  }
+
+  private static double finiteField(Map<String, Object> row, String key) {
+    double value = field(row, key).doubleValue();
+    GuideDocument.require(Double.isFinite(value), "non-finite native skill field: " + key);
+    return value;
   }
 
   private static String nativeAttr(Map<String, Object> row, String key) {

@@ -6,6 +6,7 @@
 package org.jfzr.game;
 
 import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.channel.local.LocalChannel;
 import io.netty.channel.local.LocalIoHandler;
 import java.nio.file.Files;
@@ -33,6 +34,7 @@ import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.GuildCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.pvp.GuildExpeditionService;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -222,6 +224,9 @@ public final class GuildDiaLedgerAuthorityRegression {
 
     P12WaveStateDao dao = new P12WaveStateDao(db);
 
+    // 0. New guild before first 0xCA1A (even before table exists) returns full default authority matrix
+    verifyDefaultAuthorityWireBeforeTable(db, guildId);
+
     // 1. Empty payload on 0xDABA before treasury exists: rejects with non-OK string and zero DB writes
     Map<String, Object> emptyDia = new LinkedHashMap<>();
     GuildExpeditionService.handlePacket(dao, (int) master.id(), null,
@@ -313,13 +318,14 @@ public final class GuildDiaLedgerAuthorityRegression {
     check(GuildExpeditionService.readMemberReceivedDia(db, guildId, member.id()) == 400L,
         "member ReceivedDia strictly conserved at 400 after concurrent race");
 
-    // 5. 0xCA1A empty payload and non-MASTER calls preserve Result=1 + suppressUnresolvedReply=true
+    // 5. 0xCA1A empty payload, non-MASTER, and invalid keyId/mask emit explicit 0x976E without suppression
     Map<String, Object> emptyAuth = new LinkedHashMap<>();
     GuildExpeditionService.handlePacket(dao, (int) master.id(), null,
         new Packet(GuildExpeditionService.OP_GUILD_UPDATE_AUTH, new byte[0]), emptyAuth);
     check(Integer.valueOf(1).equals(emptyAuth.get("Result"))
-        && Boolean.TRUE.equals(emptyAuth.get("zenith.suppressUnresolvedReply")),
-        "empty 0xCA1A retains Result=1 and suppressUnresolvedReply=true");
+        && !Boolean.TRUE.equals(emptyAuth.get("zenith.suppressUnresolvedReply"))
+        && emptyAuth.get("ManagementAuthorityList") != null,
+        "empty 0xCA1A returns Result=1 without suppression and includes ManagementAuthorityList");
 
     Map<Integer, Integer> matrix = new LinkedHashMap<>();
     matrix.put(GuildExpeditionService.AUTH_KEY_KICK, GuildExpeditionService.AUTH_MASK_MASTER);
@@ -332,16 +338,28 @@ public final class GuildDiaLedgerAuthorityRegression {
     GuildExpeditionService.handlePacket(dao, (int) manager.id(), null,
         new Packet(GuildExpeditionService.OP_GUILD_UPDATE_AUTH, authBody), mgrAuth);
     check(Integer.valueOf(1).equals(mgrAuth.get("Result"))
-        && Boolean.TRUE.equals(mgrAuth.get("zenith.suppressUnresolvedReply")),
-        "non-MASTER 0xCA1A retains Result=1 and suppressUnresolvedReply=true");
+        && !Boolean.TRUE.equals(mgrAuth.get("zenith.suppressUnresolvedReply"))
+        && mgrAuth.get("ManagementAuthorityList") != null,
+        "non-MASTER 0xCA1A returns Result=1 without suppression and includes ManagementAuthorityList");
+    verifyInvalidAuthorityPayloadsRejected(dao, (int) master.id());
     check(tableRowCount(db, "guild_management_authority") == 0L,
         "rejected 0xCA1A performs zero DB writes");
 
-    // 6. Online 0xCA1A via P12WaveRouter with non-null LocalChannel emits 0x976E reply
+    // 6. Online 0xCA1A via P12WaveRouter with non-null LocalChannel emits 0x976E reply (both fail & success)
     var loop = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
     var channel = new LocalChannel();
     loop.register(channel).syncUninterruptibly();
     try {
+      Session mgrOnline = new Session("guild-auth-mgr", channel, Stage.GAME);
+      mgrOnline.account("guild_manager_acc");
+      mgrOnline.characterId((int) manager.id());
+      List<Packet> rejectedReplies = new ArrayList<>();
+      check(P12WaveRouter.dispatch(
+          db, mgrOnline, new Packet(GuildExpeditionService.OP_GUILD_UPDATE_AUTH, authBody),
+          rejectedReplies::add), "P12WaveRouter handled rejected 0xCA1A");
+      check(rejectedReplies.size() == 1 && rejectedReplies.get(0).opcode() == 0x976E,
+          "non-MASTER online 0xCA1A explicitly emits 0x976E without suppression");
+
       Session onlineSession = new Session("guild-auth-online", channel, Stage.GAME);
       onlineSession.account("guild_master_acc");
       onlineSession.characterId((int) master.id());
@@ -427,7 +445,219 @@ public final class GuildDiaLedgerAuthorityRegression {
       byte[] encoded21060 = GuildCodec.encode(
           21060, GuildSync.m("Result", 0L, "MyGuild", guildWire));
       check(encoded21060.length > 0, "GuildSync 21060 packet encodes cleanly with real authority list");
+
+      // 9b. Unmodified guild (OtherGuild) that never called 0xCA1A receives full default matrix in GuildSync
+      verifyDefaultGuildSyncSnapshot(ctx, guildDao, outsider.id());
+
+      // 10. Unified authority matrix enforcement across all 6 bypasses, AUTH_MASK_NORMAL, and sync refresh
+      verifyUnifiedMatrixEnforcementAndNormalMask(
+          db, ctx, guildDao, dao, guildId, master, manager, member, accounts, characters);
     }
+  }
+
+  private static void verifyDefaultAuthorityWireBeforeTable(Database db, int guildId)
+      throws Exception {
+    Map<Integer, Integer> expected = GuildExpeditionService.defaultAuthorityMatrix();
+    List<Map<String, Object>> wire =
+        GuildExpeditionService.readGuildManagementAuthorityWire(db, guildId);
+    check(wire.size() == expected.size(),
+        "readGuildManagementAuthorityWire returns full default matrix before table exists");
+    for (Map<String, Object> item : wire) {
+      int k = ((Number) item.get("Key")).intValue();
+      int v = ((Number) item.get("Value")).intValue();
+      check(Integer.valueOf(v).equals(expected.get(k)),
+          "default wire mask for key " + k + " matches backend default");
+    }
+    check(tableRowCount(db, "guild_management_authority") == 0L,
+        "default authority wire read performs zero DB writes");
+  }
+
+  private static void verifyDefaultGuildSyncSnapshot(
+      GameContext ctx, GuildDao guildDao, long masterId) {
+    GuildDao.Guild untouchedGuild = guildDao.current(masterId);
+    Map<String, Object> guildWire = GuildSync.guild(ctx, untouchedGuild);
+    @SuppressWarnings("unchecked")
+    List<Map<String, Object>> authList =
+        (List<Map<String, Object>>) guildWire.get("GuildManagementAuthorityList");
+    Map<Integer, Integer> expected = GuildExpeditionService.defaultAuthorityMatrix();
+    check(authList != null && authList.size() == expected.size(),
+        "new guild GuildSync has full default authority matrix (" + expected.size() + " entries)");
+    for (Map<String, Object> item : authList) {
+      int k = ((Number) item.get("Key")).intValue();
+      int v = ((Number) item.get("Value")).intValue();
+      check(Integer.valueOf(v).equals(expected.get(k)),
+          "default GuildSync mask for key " + k + " matches backend default");
+    }
+  }
+
+  private static void verifyInvalidAuthorityPayloadsRejected(P12WaveStateDao dao, int masterId) {
+    int[][] badPairs = {{0, 1}, {8, 3}, {999, 1}, {1, -1}, {1, 8}, {5, 16}};
+    for (int[] pair : badPairs) {
+      byte[] body = new PacketWriter().u32(1).u32(pair[0]).u32(pair[1]).toByteArray();
+      Map<String, Object> ov = new LinkedHashMap<>();
+      GuildExpeditionService.handlePacket(dao, masterId, null,
+          new Packet(GuildExpeditionService.OP_GUILD_UPDATE_AUTH, body), ov);
+      check(Integer.valueOf(1).equals(ov.get("Result"))
+          && !Boolean.TRUE.equals(ov.get("zenith.suppressUnresolvedReply"))
+          && ov.get("ManagementAuthorityList") != null,
+          "invalid 0xCA1A pair (" + pair[0] + "," + pair[1] + ") returns Result=1 without suppression");
+    }
+  }
+
+  private static void verifyUnifiedMatrixEnforcementAndNormalMask(
+      Database db, GameContext ctx, GuildDao guildDao, P12WaveStateDao dao, int guildId,
+      CharacterDao.Character master, CharacterDao.Character manager, CharacterDao.Character member,
+      AccountDao accounts, CharacterDao characters) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE game_guild SET level=5 WHERE id=" + guildId);
+    }
+    var applicantAcc = accounts.findOrCreate("guild_applicant_acc", "");
+    var applicant = characters.create(applicantAcc.id(), 0, "GuildApplicant", 11);
+    var inviteeAcc = accounts.findOrCreate("guild_invitee_acc", "");
+    var invitee = characters.create(inviteeAcc.id(), 0, "GuildInvitee", 11);
+
+    // Revoke MANAGER on RECRUIT, PROMOTION, SIEGE via 0xCA1A
+    Map<Integer, Integer> revokeMgr = new LinkedHashMap<>();
+    revokeMgr.put(GuildExpeditionService.AUTH_KEY_RECRUIT, GuildExpeditionService.AUTH_MASK_MASTER);
+    revokeMgr.put(GuildExpeditionService.AUTH_KEY_PROMOTION, GuildExpeditionService.AUTH_MASK_MASTER);
+    revokeMgr.put(GuildExpeditionService.AUTH_KEY_SIEGE, GuildExpeditionService.AUTH_MASK_MASTER);
+    updateAuthority(dao, (int) master.id(), revokeMgr);
+
+    // Verify GuildSync.afterPacket(0x976E) refreshes online guild members after 0xCA1A success
+    EmbeddedChannel masterCh = new EmbeddedChannel();
+    EmbeddedChannel managerCh = new EmbeddedChannel();
+    Session masterSess = new Session("sync-master", masterCh, Stage.GAME);
+    masterSess.account("guild_master_acc");
+    masterSess.selectCharacter(master);
+    Session mgrSess = new Session("sync-mgr", managerCh, Stage.GAME);
+    mgrSess.account("guild_manager_acc");
+    mgrSess.selectCharacter(manager);
+    ctx.sessions().add(masterSess);
+    ctx.sessions().add(mgrSess);
+    try {
+      drainChannel(masterCh);
+      drainChannel(managerCh);
+      GuildSync.afterPacket(ctx, masterSess, new Packet(0x976E, new byte[0]));
+      check(drainChannel(managerCh) > 0, "0xCA1A success triggers GuildSync refresh to online members");
+      check(drainChannel(masterCh) > 0, "0xCA1A success triggers GuildSync refresh to master");
+
+      // Bypass 1: GuildApplications.applicants & notifyApplicants deny MANAGER after RECRUIT revocation
+      GuildApplications apps = new GuildApplications(ctx, guildDao);
+      var appAcc = new EmbeddedChannel();
+      Session appSess = new Session("sync-app", appAcc, Stage.GAME);
+      appSess.account("guild_applicant_acc");
+      appSess.selectCharacter(applicant);
+      apps.submitGuildApplication(appSess, applicant.id(),
+          GuildSync.m("OidGuild", (long) guildId, "TargetGuildID", "ZenithGuild", "Memo", "Hi"));
+      check(drainChannel(masterCh) > 0, "MASTER still receives applicant notification");
+      check(drainChannel(managerCh) == 0, "MANAGER does NOT receive applicant notification after revoke");
+      apps.publishGuildApplicants(mgrSess, GuildSync.m("GuildId", "ZenithGuild"));
+      check(drainChannel(managerCh) > 0, "MANAGER receives 48053 denial frame");
+      appAcc.finishAndReleaseAll();
+    } finally {
+      ctx.sessions().remove(masterSess);
+      ctx.sessions().remove(mgrSess);
+      masterCh.finishAndReleaseAll();
+      managerCh.finishAndReleaseAll();
+    }
+
+    // Bypass 2: GuildDao.invite & acceptInvite deny MANAGER after RECRUIT revocation
+    check(guildDao.invite(manager.id(), "ZenithGuild", "GuildManager", "GuildInvitee").result() == 5,
+        "MANAGER invite denied after RECRUIT revocation");
+    updateAuthority(dao, (int) master.id(), Map.of(
+        GuildExpeditionService.AUTH_KEY_RECRUIT,
+        GuildExpeditionService.AUTH_MASK_MASTER | GuildExpeditionService.AUTH_MASK_MANAGER));
+    check(guildDao.invite(manager.id(), "ZenithGuild", "GuildManager", "GuildInvitee").result() == 0,
+        "MANAGER invite succeeds when RECRUIT granted");
+    updateAuthority(dao, (int) master.id(), Map.of(
+        GuildExpeditionService.AUTH_KEY_RECRUIT, GuildExpeditionService.AUTH_MASK_MASTER));
+    check(guildDao.acceptInvite(invitee.id(), "ZenithGuild", guildId, "GuildManager",
+        manager.id(), "GuildInvitee", true).result() == 5,
+        "acceptInvite denied after inviter MANAGER loses RECRUIT authority");
+
+    // Bypass 3: GuildDao.loadOfficerGuild denies MANAGER after PROMOTION revocation
+    try (Connection conn = db.open()) {
+      check(GuildDao.loadOfficerGuild(conn, manager.id(), "ZenithGuild") == null,
+          "loadOfficerGuild returns null for MANAGER after PROMOTION revocation");
+      check(GuildDao.loadOfficerGuild(conn, master.id(), "ZenithGuild") != null,
+          "loadOfficerGuild still allows MASTER");
+    }
+
+    // Bypass 4: GuildCompetitionService denies MANAGER after SIEGE revocation
+    Map<String, Object> compOv = new LinkedHashMap<>();
+    GuildExpeditionService.handlePacket(dao, (int) manager.id(), null,
+        new Packet(GuildExpeditionService.OP_GUILD_COMP_APPLY, new byte[0]), compOv);
+    check(Integer.valueOf(3).equals(compOv.get("Result")),
+        "MANAGER competition apply denied after SIEGE revocation");
+
+    // Bypass 5: GuildExpeditionService.requireGuildOfficer denies MANAGER after SIEGE revocation
+    long runId = GuildExpeditionService.startExpedition(dao, guildId, "ZenithGuild", 7771, 100L);
+    check(runId > 0L, "expedition started");
+    GuildExpeditionService.recordBossDamage(dao, runId, (int) member.id(), "GuildMember", 100L);
+    var mgrSettle = GuildExpeditionService.settleExpeditionByOfficer(dao, runId, 50L, (int) manager.id());
+    check(mgrSettle.resultCode() == GuildExpeditionService.RESULT_PERMISSION_DENIED,
+        "MANAGER expedition settlement denied after SIEGE revocation");
+
+    // Bypass 6: GuildExpeditionService.handleSummonGuildBoss denies MANAGER after SIEGE revocation
+    Map<String, Object> bossOv = new LinkedHashMap<>();
+    GuildExpeditionService.handlePacket(dao, (int) manager.id(), null,
+        new Packet(GuildExpeditionService.OP_SUMMON_GUILD_BOSS, new byte[0]), bossOv);
+    check(Integer.valueOf(5).equals(bossOv.get("Result")),
+        "MANAGER boss summon denied after SIEGE revocation");
+
+    // AUTH_MASK_NORMAL (4) enables NORMAL member for DistributeDia and Siege officer ops
+    updateAuthority(dao, (int) master.id(), Map.of(
+        GuildExpeditionService.AUTH_KEY_DISTRIBUTE_DIA,
+        GuildExpeditionService.AUTH_MASK_MASTER | GuildExpeditionService.AUTH_MASK_NORMAL,
+        GuildExpeditionService.AUTH_KEY_SIEGE,
+        GuildExpeditionService.AUTH_MASK_MASTER | GuildExpeditionService.AUTH_MASK_NORMAL));
+    Map<String, Object> normalDiaOv = new LinkedHashMap<>();
+    GuildExpeditionService.handlePacket(dao, (int) member.id(), null,
+        new Packet(GuildExpeditionService.OP_GUILD_DISTRIBUTE_DIA,
+            GuildExpeditionService.encodeDistributeDiaRequest((int) manager.id(), 10L, "req-normal-dia")),
+        normalDiaOv);
+    check("OK".equals(normalDiaOv.get("Result")),
+        "NORMAL member distributes dia after AUTH_MASK_NORMAL grant");
+    Map<String, Object> normalSiegeOv = new LinkedHashMap<>();
+    byte[] bidBody = new PacketWriter().u32(101).u32(500).toByteArray();
+    GuildExpeditionService.handlePacket(dao, (int) member.id(), null,
+        new Packet(GuildExpeditionService.OP_GUILD_BID_SIEGE, bidBody), normalSiegeOv);
+    check(Integer.valueOf(0).equals(normalSiegeOv.get("Result")),
+        "NORMAL member bids siege after AUTH_MASK_NORMAL grant");
+
+    // Revoking AUTH_MASK_NORMAL immediately blocks NORMAL member again
+    updateAuthority(dao, (int) master.id(), Map.of(
+        GuildExpeditionService.AUTH_KEY_DISTRIBUTE_DIA, GuildExpeditionService.AUTH_MASK_MASTER,
+        GuildExpeditionService.AUTH_KEY_SIEGE, GuildExpeditionService.AUTH_MASK_MASTER));
+    assertDiaRejected(dao, (int) member.id(), (int) manager.id(), 10L, "req-normal-dia-revoked",
+        "NORMAL member rejected on DistributeDia after revoke");
+    Map<String, Object> normalSiegeRevoked = new LinkedHashMap<>();
+    GuildExpeditionService.handlePacket(dao, (int) member.id(), null,
+        new Packet(GuildExpeditionService.OP_GUILD_BID_SIEGE,
+            new PacketWriter().u32(101).u32(600).toByteArray()),
+        normalSiegeRevoked);
+    check(!Integer.valueOf(0).equals(normalSiegeRevoked.get("Result")),
+        "NORMAL member rejected on BidSiege after revoke");
+  }
+
+  private static void updateAuthority(
+      P12WaveStateDao dao, int masterId, Map<Integer, Integer> matrix) {
+    Map<String, Object> ov = new LinkedHashMap<>();
+    GuildExpeditionService.handlePacket(dao, masterId, null,
+        new Packet(GuildExpeditionService.OP_GUILD_UPDATE_AUTH,
+            GuildExpeditionService.encodeUpdateAuthorityRequest(matrix)),
+        ov);
+    check(Integer.valueOf(0).equals(ov.get("Result")), "MASTER 0xCA1A update succeeds");
+  }
+
+  private static int drainChannel(EmbeddedChannel ch) {
+    int count = 0;
+    Object msg;
+    while ((msg = ch.readOutbound()) != null) {
+      io.netty.util.ReferenceCountUtil.release(msg);
+      count++;
+    }
+    return count;
   }
 
   private static void assertDiaRejected(

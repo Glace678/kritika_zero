@@ -7,7 +7,9 @@ package org.jfzr.game;
 import java.sql.SQLException;
 import java.time.Clock;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
@@ -21,23 +23,23 @@ import org.slf4j.LoggerFactory;
 final class ReturneeExitObserver implements AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(ReturneeExitObserver.class);
   private static final int MAX_SESSIONS = 16_384;
+  private static final int MAX_QUEUED_WRITES = 4_096;
+  private static final long WARN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(30);
   private final Database database;
   private final Clock clock;
   private final String runId = UUID.randomUUID().toString();
-  private final ThreadPoolExecutor worker = new ThreadPoolExecutor(
-      1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(1024),
-      task -> {
-        Thread thread = new Thread(task, "returnee-exit-observer");
-        thread.setDaemon(true);
-        return thread;
-      });
+  private final ThreadPoolExecutor worker;
   private final Map<String, Long> sessions = new HashMap<>();
   private final Map<Long, AccountPresence> accounts = new HashMap<>();
   private volatile boolean accepting = true;
+  private long lastRejectWarnNanos;
+  private long suppressedRejects;
+  private long lastFailureWarnNanos;
+  private long suppressedFailures;
 
   private static final class AccountPresence {
     private int connections;
-    private boolean selectedCharacter;
+    private final Set<String> selectedSessions = new HashSet<>();
   }
 
   static ReturneeExitObserver create(ServerConfig config, Database database) {
@@ -54,8 +56,19 @@ final class ReturneeExitObserver implements AutoCloseable {
   }
 
   ReturneeExitObserver(Database database, Clock clock) throws SQLException {
+    this(database, clock, MAX_QUEUED_WRITES);
+  }
+
+  ReturneeExitObserver(Database database, Clock clock, int queueCapacity) throws SQLException {
     this.database = database;
     this.clock = clock;
+    this.worker = new ThreadPoolExecutor(
+        1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(Math.max(1, queueCapacity)),
+        task -> {
+          Thread thread = new Thread(task, "returnee-exit-observer");
+          thread.setDaemon(true);
+          return thread;
+        });
     try (var connection = database.open(); var statement = connection.createStatement()) {
       statement.execute("""
           CREATE TABLE IF NOT EXISTS p14_returnee_exit_observation (
@@ -94,13 +107,12 @@ final class ReturneeExitObserver implements AutoCloseable {
     if (sessions.size() >= MAX_SESSIONS) {
       throw new IllegalStateException("Returnee observation session cap reached");
     }
-    store(owner, null);
     sessions.put(sessionId, owner);
     AccountPresence presence = accounts.computeIfAbsent(owner, ignored -> new AccountPresence());
     presence.connections++;
   }
 
-  private void recordSelection(String sessionId, long owner) {
+  private void recordSelection(String sessionId, long owner) throws SQLException {
     Long acceptedOwner = sessions.get(sessionId);
     if (acceptedOwner == null) {
       return;
@@ -108,7 +120,12 @@ final class ReturneeExitObserver implements AutoCloseable {
     if (acceptedOwner != owner) {
       throw new IllegalStateException("Selected character belongs to another account");
     }
-    accounts.get(owner).selectedCharacter = true;
+    AccountPresence presence = accounts.get(owner);
+    if (presence == null || presence.selectedSessions.contains(sessionId)) {
+      return;
+    }
+    store(owner, null);
+    presence.selectedSessions.add(sessionId);
   }
 
   private void recordExit(String sessionId, long closedAt) throws SQLException {
@@ -117,12 +134,16 @@ final class ReturneeExitObserver implements AutoCloseable {
       return;
     }
     AccountPresence presence = accounts.get(owner);
-    presence.connections--;
-    if (presence.connections != 0) {
+    if (presence == null) {
       return;
     }
-    accounts.remove(owner);
-    if (presence.selectedCharacter && accepting) {
+    presence.connections--;
+    boolean wasSelected = presence.selectedSessions.remove(sessionId);
+    boolean shouldPersistExit = wasSelected && presence.selectedSessions.isEmpty() && accepting;
+    if (presence.connections <= 0) {
+      accounts.remove(owner);
+    }
+    if (shouldPersistExit) {
       store(owner, closedAt);
     }
   }
@@ -169,7 +190,7 @@ final class ReturneeExitObserver implements AutoCloseable {
     try {
       worker.execute(() -> apply(write));
     } catch (RejectedExecutionException failure) {
-      disable(failure);
+      warnRejected(failure);
     }
   }
 
@@ -180,20 +201,42 @@ final class ReturneeExitObserver implements AutoCloseable {
     try {
       write.run();
     } catch (SQLException | RuntimeException failure) {
-      disable(failure);
+      warnFailure(failure);
     }
   }
 
-  private synchronized void disable(Exception failure) {
-    if (accepting) {
-      LOG.warn("Returnee exit observation stopped: {}", failure.getClass().getSimpleName());
+  private void warnRejected(RejectedExecutionException failure) {
+    long now = System.nanoTime();
+    if (lastRejectWarnNanos != 0L && now - lastRejectWarnNanos < WARN_INTERVAL_NANOS) {
+      suppressedRejects++;
+      return;
     }
-    stopAccepting();
-    worker.shutdown();
+    long suppressed = suppressedRejects;
+    suppressedRejects = 0L;
+    lastRejectWarnNanos = now;
+    LOG.warn("Returnee exit observation dropped event (suppressed={}): {}",
+        suppressed, failure.getClass().getSimpleName());
+  }
+
+  private void warnFailure(Exception failure) {
+    long now = System.nanoTime();
+    if (lastFailureWarnNanos != 0L && now - lastFailureWarnNanos < WARN_INTERVAL_NANOS) {
+      suppressedFailures++;
+      return;
+    }
+    long suppressed = suppressedFailures;
+    suppressedFailures = 0L;
+    lastFailureWarnNanos = now;
+    LOG.warn("Returnee exit observation event failed (suppressed={}): {}",
+        suppressed, failure.getClass().getSimpleName());
   }
 
   synchronized void stopAccepting() {
     accepting = false;
+  }
+
+  int queuedCount() {
+    return worker.getQueue().size();
   }
 
   @Override

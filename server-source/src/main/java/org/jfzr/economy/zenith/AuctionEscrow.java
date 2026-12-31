@@ -32,7 +32,6 @@ public final class AuctionEscrow {
   public static final String AUCTION_FEE_SINK = "auction_fee";
   private static final Logger log = LoggerFactory.getLogger(AuctionEscrow.class);
   private static final String AUCTION_SENDER = "拍卖行";
-  private static final String ORPHAN_ESCROW_ACCOUNT = "system:orphan_escrow";
   private static final String GOLD_DELTA_SQL = """
       UPDATE game_character SET gold=gold+?1 WHERE id=?2 AND typeof(gold)='integer'
         AND gold BETWEEN 0 AND 2147483647 AND gold+?1 BETWEEN 0 AND 2147483647 RETURNING gold
@@ -41,14 +40,31 @@ public final class AuctionEscrow {
       SELECT gold FROM game_character WHERE id=? AND typeof(gold)='integer'
         AND gold BETWEEN 0 AND 2147483647
       """;
-  private static final String SYSTEM_BALANCE_SQL = """
-      INSERT INTO economy_system_account(account,asset,balance) VALUES(?,?,?)
-      ON CONFLICT(account,asset) DO UPDATE SET balance=balance+excluded.balance
-      RETURNING balance
+  private static final String READ_GOLD_ACTIVE_SQL = READ_GOLD_SQL + " AND delete_at IS NULL";
+  private static final String DRIFTED_EXPIRED_SQL = """
+      SELECT count(*)
+      FROM economy_auction_escrow e
+      LEFT JOIN p9_trades t ON t.oid=e.oid AND t.owner=e.seller
+        AND t.item=e.item_id AND t.qty=e.qty AND t.price=e.price AND t.expires=e.expires AND t.qty>0
+      WHERE e.expires<=? AND t.oid IS NULL
       """;
 
+  private static final String LOT_SQL = """
+      SELECT e.seller,e.price,e.expires,e.item_uid,e.origin_uid,e.item_id,e.qty,e.item_row_id,
+             e.grade,e.durability,e.tab,e.origin_slot
+      FROM economy_auction_escrow e JOIN p9_trades t ON e.oid=t.oid AND e.seller=t.owner
+      WHERE e.oid=? AND e.qty=t.qty AND e.item_id=t.item AND e.price=t.price AND e.expires=t.expires
+      """;
+
+  private record Candidate(long expires, long oid) {}
+
   private record Stock(long uid, long originUid, String definition, int qty, long catalog,
-      String grade, double durability, int tab, int slot) {}
+      String grade, double durability, int tab, int slot) {
+    EscrowedItemSpec toSpec(long targetUid, int units) {
+      return new EscrowedItemSpec(targetUid, originUid, definition, catalog, grade, durability,
+          units, 0, null, tab, slot);
+    }
+  }
 
   private record Lot(long oid, long seller, long price, long expires, Stock stock) {
     String account() {
@@ -181,16 +197,22 @@ public final class AuctionEscrow {
   }
 
   private static Lot loadLot(Connection connection, long order) throws SQLException {
-    String sql = """
-        SELECT e.seller,e.price,e.expires,e.item_uid,e.origin_uid,e.item_id,e.qty,e.item_row_id,
-               e.grade,e.durability,e.tab,e.origin_slot
-        FROM economy_auction_escrow e JOIN p9_trades t ON e.oid=t.oid AND e.seller=t.owner
-        WHERE e.oid=? AND e.qty=t.qty AND e.item_id=t.item AND e.price=t.price AND e.expires=t.expires
-        """;
-    try (var statement = connection.prepareStatement(sql)) {
+    Lot lot = queryLot(connection, LOT_SQL, order, null);
+    require(lot != null);
+    return lot;
+  }
+
+  private static Lot queryLot(Connection conn, String sql, long order, Long maxExpires)
+      throws SQLException {
+    try (var statement = conn.prepareStatement(sql)) {
       statement.setLong(1, order);
+      if (maxExpires != null) {
+        statement.setLong(2, maxExpires);
+      }
       try (var rows = statement.executeQuery()) {
-        require(rows.next());
+        if (!rows.next()) {
+          return null;
+        }
         var stock = new Stock(rows.getLong(4), rows.getLong(5), rows.getString(6), rows.getInt(7),
             rows.getLong(8), rows.getString(9), rows.getDouble(10), rows.getInt(11), rows.getInt(12));
         return new Lot(order, rows.getLong(1), rows.getLong(2), rows.getLong(3), stock);
@@ -202,41 +224,82 @@ public final class AuctionEscrow {
     if (db == null || limit <= 0) {
       return 0;
     }
-    List<Long> candidates = loadExpiredCandidates(db, nowEpochSec, limit);
+    long lastExpires = Long.MIN_VALUE;
+    long lastOid = Long.MIN_VALUE;
+    int settled = 0;
     int returned = 0;
-    for (long oid : candidates) {
-      returned += expireSingleSafely(db, oid, nowEpochSec);
+    boolean firstPage = true;
+    while (settled < limit) {
+      int remaining = limit - settled;
+      List<Candidate> candidates =
+          loadExpiredCandidates(db, nowEpochSec, lastExpires, lastOid, remaining, firstPage);
+      firstPage = false;
+      if (candidates.isEmpty()) {
+        break;
+      }
+      for (Candidate candidate : candidates) {
+        lastExpires = candidate.expires();
+        lastOid = candidate.oid();
+        int outcome = expireSingleSafely(db, candidate.oid(), nowEpochSec);
+        if (outcome != 0) {
+          settled++;
+        }
+        if (outcome > 0) {
+          returned++;
+        }
+      }
+      if (candidates.size() < remaining) {
+        break;
+      }
     }
     return returned;
   }
 
-  private static List<Long> loadExpiredCandidates(Database db, long nowEpochSec, int limit)
+  private static List<Candidate> loadExpiredCandidates(
+      Database db, long nowEpochSec, long lastExpires, long lastOid, int limit, boolean logDrifted)
       throws SQLException {
     try (Connection readConn = db.open()) {
       if (!StockIdentity.table(readConn, "p9_trades")
           || !StockIdentity.table(readConn, "economy_auction_escrow")) {
         return List.of();
       }
-      String sql = """
-          SELECT e.oid
-          FROM economy_auction_escrow e
-          JOIN p9_trades t ON e.oid=t.oid AND e.seller=t.owner
-          WHERE t.qty>0 AND t.expires<=? AND e.expires<=?
-          ORDER BY e.oid LIMIT ?
-          """;
-      var oids = new ArrayList<Long>();
-      try (var statement = readConn.prepareStatement(sql)) {
-        statement.setLong(1, nowEpochSec);
-        statement.setLong(2, nowEpochSec);
-        statement.setInt(3, limit);
-        try (var rows = statement.executeQuery()) {
-          while (rows.next()) {
-            oids.add(rows.getLong(1));
-          }
+      if (logDrifted) {
+        long drifted = scalar(readConn, DRIFTED_EXPIRED_SQL, nowEpochSec);
+        if (drifted > 0L) {
+          log.warn("Skipped {} drifted expired material auction escrow rows (nowEpochSec={})",
+              drifted, nowEpochSec);
         }
       }
-      return oids;
+      return queryCandidates(readConn, nowEpochSec, lastExpires, lastOid, limit);
     }
+  }
+
+  private static List<Candidate> queryCandidates(
+      Connection readConn, long nowEpochSec, long lastExpires, long lastOid, int limit)
+      throws SQLException {
+    String sql = """
+        SELECT e.expires, e.oid
+        FROM economy_auction_escrow e
+        JOIN p9_trades t ON t.oid=e.oid AND t.owner=e.seller
+          AND t.item=e.item_id AND t.qty=e.qty AND t.price=e.price AND t.expires=e.expires
+        WHERE t.qty>0 AND e.expires<=?
+          AND (e.expires>? OR (e.expires=? AND e.oid>?))
+        ORDER BY e.expires, e.oid LIMIT ?
+        """;
+    var candidates = new ArrayList<Candidate>();
+    try (var statement = readConn.prepareStatement(sql)) {
+      statement.setLong(1, nowEpochSec);
+      statement.setLong(2, lastExpires);
+      statement.setLong(3, lastExpires);
+      statement.setLong(4, lastOid);
+      statement.setInt(5, limit);
+      try (var rows = statement.executeQuery()) {
+        while (rows.next()) {
+          candidates.add(new Candidate(rows.getLong(1), rows.getLong(2)));
+        }
+      }
+    }
+    return candidates;
   }
 
   private static int expireSingleSafely(Database db, long oid, long nowEpochSec) {
@@ -250,7 +313,7 @@ public final class AuctionEscrow {
 
   private static int expireSingle(Connection conn, long oid, long nowEpochSec) throws SQLException {
     LedgerSchema.install(conn);
-    Lot lot = loadExpiringLot(conn, oid, nowEpochSec);
+    Lot lot = queryLot(conn, LOT_SQL + " AND t.qty>0 AND e.expires<=?", oid, nowEpochSec);
     if (lot == null) {
       return 0;
     }
@@ -263,38 +326,14 @@ public final class AuctionEscrow {
       return 1;
     }
     forfeitOrphanMaterial(conn, lot, stock);
-    return 0;
-  }
-
-  private static Lot loadExpiringLot(Connection conn, long oid, long nowEpochSec) throws SQLException {
-    String sql = """
-        SELECT e.seller,e.price,e.expires,e.item_uid,e.origin_uid,e.item_id,e.qty,e.item_row_id,
-               e.grade,e.durability,e.tab,e.origin_slot
-        FROM economy_auction_escrow e JOIN p9_trades t ON e.oid=t.oid AND e.seller=t.owner
-        WHERE e.oid=? AND t.qty>0 AND e.qty=t.qty AND e.item_id=t.item
-          AND e.price=t.price AND e.expires=t.expires AND e.expires<=?
-        """;
-    try (var statement = conn.prepareStatement(sql)) {
-      statement.setLong(1, oid);
-      statement.setLong(2, nowEpochSec);
-      try (var rows = statement.executeQuery()) {
-        if (!rows.next()) {
-          return null;
-        }
-        var stock = new Stock(rows.getLong(4), rows.getLong(5), rows.getString(6), rows.getInt(7),
-            rows.getLong(8), rows.getString(9), rows.getDouble(10), rows.getInt(11), rows.getInt(12));
-        return new Lot(oid, rows.getLong(1), rows.getLong(2), rows.getLong(3), stock);
-      }
-    }
+    return -1;
   }
 
   private static void returnToSellerMail(Connection conn, Lot lot, Stock stock) throws SQLException {
-    var spec = new EscrowedItemSpec(
-        stock.uid(), stock.originUid(), stock.definition(), stock.catalog(),
-        stock.grade(), stock.durability(), stock.qty(), 0, null, stock.tab(), stock.slot());
     long mailId = MailService.deliverEscrowedItem(
         conn, lot.seller(), "auction:material-expire:" + lot.oid(), "拍卖到期退回",
-        "您的拍卖材料已到期未售出，请及时领取。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", spec);
+        "您的拍卖材料已到期未售出，请及时领取。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION",
+        stock.toSpec(stock.uid(), stock.qty()));
     var ledger = new UnifiedGameLedgerRepository(
         conn, 0x9E6C, "auction:expire:" + lot.oid() + ":" + stock.qty());
     ledger.transfer(
@@ -305,11 +344,9 @@ public final class AuctionEscrow {
   private static void forfeitOrphanMaterial(Connection conn, Lot lot, Stock stock) throws SQLException {
     var ledger = new UnifiedGameLedgerRepository(
         conn, 0x9E6C, "auction:orphan-expire:" + lot.oid() + ":" + stock.qty());
-    String asset = item(stock.definition());
-    long total = scalar(conn, SYSTEM_BALANCE_SQL, ORPHAN_ESCROW_ACCOUNT, asset, stock.qty());
-    ledger.transfer(lot.account(), ORPHAN_ESCROW_ACCOUNT, asset, stock.uid(), stock.qty(), 0, total);
+    ledger.forfeitToOrphanEscrow(lot.account(), item(stock.definition()), stock.uid(), stock.qty());
     log.warn(
-        "Material auction expired for hard-deleted seller; forfeited to orphan escrow: oid={} seller={} item={} qty={} itemUid={}",
+        "Material auction expired for deleted seller; forfeited to orphan escrow: oid={} seller={} item={} qty={} itemUid={}",
         lot.oid(), lot.seller(), stock.definition(), stock.qty(), stock.uid());
   }
 
@@ -317,7 +354,10 @@ public final class AuctionEscrow {
     if (characterId <= 0L) {
       return false;
     }
-    try (var query = conn.prepareStatement("SELECT 1 FROM game_character WHERE id=? LIMIT 1")) {
+    String sql = TradeModels.columnExists(conn, "game_character", "delete_at")
+        ? "SELECT 1 FROM game_character WHERE id=? AND delete_at IS NULL LIMIT 1"
+        : "SELECT 1 FROM game_character WHERE id=? LIMIT 1";
+    try (var query = conn.prepareStatement(sql)) {
       query.setLong(1, characterId);
       try (var rows = query.executeQuery()) {
         return rows.next();
@@ -348,7 +388,9 @@ public final class AuctionEscrow {
     String posted = "SELECT gold FROM game_character WHERE id=?";
     require(scalar(connection, posted, buyer) == buyerBalance);
     long seller = lot.seller();
-    long sellerCurrent = scalar(connection, READ_GOLD_SQL, seller);
+    String readGoldSql = TradeModels.columnExists(connection, "game_character", "delete_at")
+        ? READ_GOLD_ACTIVE_SQL : READ_GOLD_SQL;
+    long sellerCurrent = scalar(connection, readGoldSql, seller);
     if (net <= (long) Integer.MAX_VALUE - sellerCurrent) {
       long sellerBalance = scalar(connection, GOLD_DELTA_SQL, net, seller);
       require(scalar(connection, posted, seller) == sellerBalance);
@@ -380,13 +422,10 @@ public final class AuctionEscrow {
       return player(owner);
     }
     require(cancel);
-    var spec = new EscrowedItemSpec(
-        uid, stock.originUid(), stock.definition(), stock.catalog(), stock.grade(),
-        stock.durability(), units, 0, null, stock.tab(), stock.slot());
     long mailId = MailService.deliverEscrowedItem(
         connection, owner, "auction:escrow-cancel:" + lot.oid(), "拍卖取消退回",
         "背包已满，已将取消挂牌的材料退回至邮件。",
-        0, 0L, 0L, AUCTION_SENDER, "AUCTION", spec);
+        0, 0L, 0L, AUCTION_SENDER, "AUCTION", stock.toSpec(uid, units));
     require(mailId > 0);
     StockIdentity.verify(connection, uid, 0);
     return "escrow:mail:" + owner + ":" + mailId;

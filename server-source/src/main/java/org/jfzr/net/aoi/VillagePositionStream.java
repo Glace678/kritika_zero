@@ -6,13 +6,16 @@ package org.jfzr.net.aoi;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
+import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.net.aoi.VillageMotionFields.MotionLimits;
 import org.jfzr.net.aoi.VillageMotionFields.MotionState;
@@ -23,18 +26,25 @@ import org.jfzr.protocol.StageLifecycleNativeCodec;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class VillagePositionStream {
+  private static final Logger log = LoggerFactory.getLogger(VillagePositionStream.class);
   public static final int OP_ACTION_SYNC = 0x66DC;
   public static final int OP_POSITION_SYNC = 0xA8B2;
   public static final int OP_DIRECTION_SYNC = 0x1379;
+  private static final int MIN_CAPACITY = 2;
   private static final int CAPACITY = 512;
+  private static final long OVERFLOW_LOG_INTERVAL_NANOS = 10_000_000_000L;
   private static final double OUTER_METRES = 90.0;
   private static final double FANOUT_CELL_METRES = 30.0;
   private static final int FANOUT_CELL_SPAN = (int) Math.ceil(OUTER_METRES / FANOUT_CELL_METRES);
   private static final int DEFAULT_MAX_FANOUT_PEERS = 20;
+  private static final int DEFAULT_MAX_DRAIN_ENTRIES = 20;
   private static final long DEFAULT_FANOUT_MIN_INTERVAL_MS = 50L;
   private static final long DEFAULT_ACTION_MIN_INTERVAL_MS = 50L;
+  private static final long DEFAULT_PULLBACK_MIN_INTERVAL_MS = 200L;
   private static final long MILLIS_TO_NANOS = 1_000_000L;
   private static final long SECOND = 1_000_000_000L;
   private static final int PENDING_FAST_CHECK_LIMIT = 16;
@@ -46,21 +56,27 @@ public final class VillagePositionStream {
   private final MotionLimits limits;
   private final long origin;
   private final int maxFanoutPeers;
+  private final int maxDrainEntries;
   private final long fanoutMinIntervalNanos;
   private final long actionMinIntervalNanos;
-  private final TieredInterestGrid grid = new TieredInterestGrid(CAPACITY);
+  private final long pullbackMinIntervalNanos;
+  private final TieredInterestGrid grid;
   private final SpatialAoiGrid<Session> movementGrid = new SpatialAoiGrid<>(FANOUT_CELL_METRES);
   private final IdentityHashMap<Session, long[]> fanoutTimestamps = new IdentityHashMap<>();
-  private final SpatialAoiGrid.Scenes spatial;
+  private final IdentityHashMap<Session, FanoutThrottle> fanoutThrottles = new IdentityHashMap<>();
   private final IdentityHashMap<Session, Seat> active = new IdentityHashMap<>();
   private final IdentityHashMap<Session, MotionState> motionStates = new IdentityHashMap<>();
-  private final Seat[] members = new Seat[CAPACITY];
-  private final int[] selected = new int[CAPACITY];
+  private final Seat[] members;
+  private final int[] selected;
   private final ArrayList<Session> pendingGameSessions = new ArrayList<>();
+  private final ArrayList<Session> trackedNonGameSessions = new ArrayList<>();
   private long lastPendingCheckNanos = Long.MIN_VALUE;
-  private int lastSyncedSessionCount = -1;
+  private int lastSyncedGameCount = -1;
+  private long lastSyncedGameHash;
   private boolean allGameSessionsIndexed;
   private int coldSyncCount;
+  private long seatOverflowDrops;
+  private long lastOverflowLogNanos = Long.MIN_VALUE;
 
   private static final class Seat {
     final Session session;
@@ -96,6 +112,35 @@ public final class VillagePositionStream {
 
   private record Frame(Seat owner, Map<String, Object> values) {}
 
+  private static final class FanoutThrottle {
+    long lastPosNanos = Long.MIN_VALUE;
+    long lastDirNanos = Long.MIN_VALUE;
+    long lastActNanos = Long.MIN_VALUE;
+    long lastWakeNanos = Long.MIN_VALUE;
+    long windowStartNanos = Long.MIN_VALUE;
+    int windowDelivered;
+
+    long lastForOpcode(int opcode) {
+      if (opcode == OP_POSITION_SYNC) {
+        return lastPosNanos;
+      }
+      if (opcode == OP_DIRECTION_SYNC) {
+        return lastDirNanos;
+      }
+      return lastActNanos;
+    }
+
+    void recordOpcode(int opcode, long now) {
+      if (opcode == OP_POSITION_SYNC) {
+        lastPosNanos = now;
+      } else if (opcode == OP_DIRECTION_SYNC) {
+        lastDirNanos = now;
+      } else {
+        lastActNanos = now;
+      }
+    }
+  }
+
   public static boolean isEnabled() {
     return Boolean.parseBoolean(System.getProperty("jfzr.p14.aoi.enabled", "true"));
   }
@@ -130,16 +175,44 @@ public final class VillagePositionStream {
     send = sink;
     this.clock = clock;
     unitsPerMetre = scale;
-    this.spatial = new SpatialAoiGrid.Scenes(scale);
+    int seatCapacity = configuredSeatCapacity();
+    this.grid = new TieredInterestGrid(seatCapacity);
+    this.members = new Seat[seatCapacity];
+    this.selected = new int[seatCapacity];
     limits = VillageMotionFields.MotionLimits.fromProperties(scale);
     origin = clock.getAsLong();
     maxFanoutPeers = readIntProp("jfzr.p14.aoi.fanout.maxPeers", DEFAULT_MAX_FANOUT_PEERS, 1);
+    maxDrainEntries = readIntProp("jfzr.p14.aoi.drain.maxEntries", DEFAULT_MAX_DRAIN_ENTRIES, 1);
     fanoutMinIntervalNanos =
         readLongProp("jfzr.p14.aoi.fanout.minIntervalMs", DEFAULT_FANOUT_MIN_INTERVAL_MS, 0L)
             * MILLIS_TO_NANOS;
     actionMinIntervalNanos =
         readLongProp("jfzr.p14.aoi.fanout.actionMinIntervalMs", DEFAULT_ACTION_MIN_INTERVAL_MS, 0L)
             * MILLIS_TO_NANOS;
+    pullbackMinIntervalNanos =
+        readLongProp("jfzr.p14.aoi.pullback.minIntervalMs", DEFAULT_PULLBACK_MIN_INTERVAL_MS, 0L)
+            * MILLIS_TO_NANOS;
+  }
+
+  private static int configuredSeatCapacity() {
+    String raw = System.getProperty("jfzr.aoi.maxVillageSeats");
+    if (raw == null || raw.isBlank()) {
+      return CAPACITY;
+    }
+    int parsed = Integer.parseInt(raw.trim());
+    return Math.max(MIN_CAPACITY, Math.min(parsed, CAPACITY));
+  }
+
+  public int seatCapacity() {
+    return members.length;
+  }
+
+  public synchronized int activeSeatCount() {
+    return active.size();
+  }
+
+  public synchronized long seatOverflowDrops() {
+    return seatOverflowDrops;
   }
 
   private static int readIntProp(String key, int fallback, int min) {
@@ -177,14 +250,19 @@ public final class VillagePositionStream {
   }
 
   public synchronized void forget(Session session) {
+    if (session == null) {
+      return;
+    }
     movementGrid.remove(session);
     pendingGameSessions.remove(session);
+    trackedNonGameSessions.remove(session);
     fanoutTimestamps.remove(session);
+    fanoutThrottles.remove(session);
     motionStates.remove(session);
-    spatial.forget(session);
     allGameSessionsIndexed = false;
     Seat seat = active.remove(session);
     if (seat != null) {
+      seat.scheduled = false;
       grid.forget(seat.slot);
       members[seat.slot] = null;
     }
@@ -200,6 +278,9 @@ public final class VillagePositionStream {
   }
 
   private Seat ensure(Session session) {
+    if (session == null) {
+      return null;
+    }
     Seat seat = existing(session);
     if (seat != null) {
       return seat;
@@ -213,14 +294,38 @@ public final class VillagePositionStream {
     if (reclaimed >= 0) {
       return register(session, reclaimed);
     }
+    recordSeatOverflow(session);
     return null;
+  }
+
+  private void recordSeatOverflow(Session session) {
+    seatOverflowDrops++;
+    long now = clock.getAsLong();
+    if (lastOverflowLogNanos != Long.MIN_VALUE
+        && now - lastOverflowLogNanos < OVERFLOW_LOG_INTERVAL_NANOS) {
+      return;
+    }
+    lastOverflowLogNanos = now;
+    log.warn(
+        "村庄位置流槽位已满 ({}/{}), 拒绝入座 session={}, 累计溢出={}",
+        active.size(),
+        members.length,
+        session.id(),
+        seatOverflowDrops);
   }
 
   private int reclaimStaleSeats() {
     int firstFree = -1;
     for (int slot = 0; slot < members.length; slot++) {
       Seat candidate = members[slot];
-      if (candidate != null && !candidate.current(sessions)) {
+      if (candidate == null) {
+        continue;
+      }
+      boolean stale =
+          !candidate.current(sessions)
+              || candidate.session.scenePosition() == null
+              || candidate.session.sceneDirection() == null;
+      if (stale) {
         forget(candidate.session);
         if (firstFree < 0) {
           firstFree = slot;
@@ -243,19 +348,29 @@ public final class VillagePositionStream {
   private boolean refresh(Seat seat) {
     float[] position = seat.session.scenePosition();
     float[] direction = seat.session.sceneDirection();
-    if (position == null || direction == null) {
+    if (position == null || position.length < 3 || direction == null || direction.length < 3) {
       forget(seat.session);
+      return false;
+    }
+    if (!validPoint(position) || !withinAnchorTolerance(seat.session, position)) {
       return false;
     }
     if (Arrays.equals(position, seat.position) && Arrays.equals(direction, seat.direction)) {
       return false;
     }
-    double x = position[0] / unitsPerMetre;
-    double z = position[2] / unitsPerMetre;
+    if (!Float.isFinite(position[0]) || !Float.isFinite(position[1]) || !Float.isFinite(position[2])
+        || !Float.isFinite(direction[0]) || !Float.isFinite(direction[1]) || !Float.isFinite(direction[2])) {
+      return false;
+    }
     if (!seat.current(sessions)) {
       forget(seat.session);
       return false;
     }
+    if (!validPoint(position)) {
+      return false;
+    }
+    double x = position[0] / unitsPerMetre;
+    double z = position[2] / unitsPerMetre;
     if (!TieredInterestGrid.usable(x, z)) {
       return false;
     }
@@ -266,33 +381,48 @@ public final class VillagePositionStream {
     return true;
   }
 
-  public synchronized void introduced(Session viewer, Session peer, RoleBusinessFrames.Scene published,
+  public synchronized boolean introduced(Session viewer, Session peer, RoleBusinessFrames.Scene published,
       float[] publishedPosition, float[] publishedDirection) {
+    if (peer != null && published != null && peer.sceneIdentity() == published) {
+      seedAnchorFromPublished(peer, publishedPosition);
+    }
     indexMovementPeer(peer);
     indexMovementPeer(viewer);
     Seat actor = ensure(peer);
     Seat receiver = ensure(viewer);
     if (actor == null || receiver == null || actor.identity != published) {
-      return;
+      return false;
     }
-    seedAnchorFromPublished(peer, publishedPosition);
     long now = tick(clock.getAsLong() - origin);
     if (!grid.introduce(receiver.slot, actor.slot, now)) {
-      return;
+      return false;
     }
     if (!Arrays.equals(publishedPosition, actor.position)
         || !Arrays.equals(publishedDirection, actor.direction)) {
       grid.invalidate(receiver.slot, actor.slot);
       wake(receiver);
     }
+    return true;
   }
 
   public synchronized void changed(Session session) {
+    if (session == null) {
+      return;
+    }
+    float[] position = session.scenePosition();
+    if (position != null && !validPoint(position)) {
+      return;
+    }
     indexMovementPeer(session);
     Seat actor = existing(session);
     if (actor == null || !refresh(actor)) {
       return;
     }
+    grid.evictFarForActor(actor.slot);
+    wakeFollowingViewers(actor);
+  }
+
+  private void wakeFollowingViewers(Seat actor) {
     for (Seat viewer : members) {
       if (viewer == null) {
         continue;
@@ -325,7 +455,7 @@ public final class VillagePositionStream {
       return List.of();
     }
     viewer.scheduled = false;
-    int count = grid.drain(viewer.slot, tick(clock.getAsLong() - origin), selected);
+    int count = grid.drain(viewer.slot, tick(clock.getAsLong() - origin), selected, maxDrainEntries);
     if (grid.deferred(viewer.slot)) {
       wake(viewer);
     }
@@ -374,14 +504,14 @@ public final class VillagePositionStream {
       return 0;
     }
     if (!canBroadcast(sender)) {
-      rollbackToLastAccepted(sender);
+      rollbackToLastAccepted(sender, "cannot_broadcast", null);
       return 0;
     }
     try {
       if (packet.opcode() == OP_POSITION_SYNC) {
         PositionSync p = decodePositionSync(packet.body());
         if (p.serial() != sender.playerSerial()) {
-          rollbackToLastAccepted(sender);
+          rollbackToLastAccepted(sender, "position_serial_mismatch", new float[] {p.x(), p.y(), p.z()});
           return 0;
         }
         return broadcastPositionSync(sender, new float[] {p.x(), p.y(), p.z()}, p.timeStamp());
@@ -389,7 +519,7 @@ public final class VillagePositionStream {
       if (packet.opcode() == OP_DIRECTION_SYNC) {
         DirectionSync d = decodeDirectionSync(packet.body());
         if (d.serial() != sender.playerSerial()) {
-          rollbackToLastAccepted(sender);
+          rollbackToLastAccepted(sender, "direction_serial_mismatch", new float[] {d.x(), d.y(), d.z()});
           return 0;
         }
         return broadcastDirectionSync(
@@ -397,64 +527,105 @@ public final class VillagePositionStream {
       }
       ActionSync a = decodeActionSync(packet.body());
       if (a.serial() != sender.playerSerial()) {
-        rollbackToLastAccepted(sender);
+        rollbackToLastAccepted(sender, "action_serial_mismatch", new float[] {a.x(), a.y(), a.z()});
         return 0;
       }
       return broadcastActionSync(sender, a);
     } catch (IllegalArgumentException badWire) {
-      rollbackToLastAccepted(sender);
+      rollbackToLastAccepted(sender, "bad_wire:" + badWire.getMessage(), null);
       return 0;
     }
   }
 
   public int broadcastPositionSync(Session sender, float[] pos, int timeStamp) {
-    if (!canBroadcast(sender) || !validPoint(pos) || !acceptMotion(sender, pos, StampKind.POSITION, timeStamp)) {
-      rollbackToLastAccepted(sender);
+    if (!canBroadcast(sender)) {
+      rollbackToLastAccepted(sender, "position_cannot_broadcast", pos);
+      return 0;
+    }
+    if (!validPoint(pos)) {
+      rollbackToLastAccepted(sender, "position_invalid_point", pos);
+      return 0;
+    }
+    if (!acceptMotion(sender, pos, StampKind.POSITION, timeStamp)) {
+      rollbackToLastAccepted(sender, "position_motion_rejected", pos);
       return 0;
     }
     sender.scenePosition(pos);
+    recordVillageReturnPosition(sender, pos);
     indexMovementPeer(sender);
     changed(sender);
+    int budget = prepareMovementFanout(sender, OP_POSITION_SYNC);
+    if (budget <= 0) {
+      return 0;
+    }
     return fanoutMovement(
-        sender, OP_POSITION_SYNC, pos, encodePositionSync(sender.playerSerial(), pos, timeStamp));
+        sender, OP_POSITION_SYNC, pos, encodePositionSync(sender.playerSerial(), pos, timeStamp), budget);
   }
 
   public int broadcastDirectionSync(
       Session sender, float[] pos, short dirX, short dirY, short moveX, short moveY) {
-    if (!canBroadcast(sender) || !validPoint(pos) || !acceptMotion(sender, pos, StampKind.NONE, 0)) {
-      rollbackToLastAccepted(sender);
+    if (!canBroadcast(sender)) {
+      rollbackToLastAccepted(sender, "direction_cannot_broadcast", pos);
+      return 0;
+    }
+    if (!validPoint(pos)) {
+      rollbackToLastAccepted(sender, "direction_invalid_point", pos);
+      return 0;
+    }
+    if (!acceptMotion(sender, pos, StampKind.NONE, 0)) {
+      rollbackToLastAccepted(sender, "direction_motion_rejected", pos);
       return 0;
     }
     sender.scenePosition(pos);
+    recordVillageReturnPosition(sender, pos);
     float dx = dirX;
     float dz = dirY;
     float len = (float) Math.hypot(dx, dz);
     if (len > 0f) {
       sender.sceneDirection(new float[] {dx / len, 0f, dz / len});
     }
-    indexMovementPeer(sender);
-    changed(sender);
+    int budget = prepareMovementFanout(sender, OP_DIRECTION_SYNC);
+    if (budget <= 0) {
+      return 0;
+    }
     Packet pkt = encodeDirectionSync(sender.playerSerial(), pos, dirX, dirY, moveX, moveY);
-    return fanoutMovement(sender, OP_DIRECTION_SYNC, pos, pkt);
+    return fanoutMovement(sender, OP_DIRECTION_SYNC, pos, pkt, budget);
   }
 
   public int broadcastActionSync(Session sender, ActionSync action) {
     if (action == null
         || !canBroadcast(sender)
-        || !VillageMotionFields.validActionParams(action.params())) {
-      rollbackToLastAccepted(sender);
+        || !VillageMotionFields.validActionParams(action.params())
+        || !VillageMotionFields.validFiniteTimeBits(action.clientTime())
+        || !VillageMotionFields.validFiniteTimeBits(action.prevActionPlayTime())) {
+      rollbackToLastAccepted(sender, "action_invalid_fields", null);
       return 0;
     }
     float[] pos = new float[] {action.x(), action.y(), action.z()};
-    if (!validPoint(pos) || !acceptMotion(sender, pos, StampKind.ACTION, action.clientTime())) {
-      rollbackToLastAccepted(sender);
+    if (!validPoint(pos)) {
+      rollbackToLastAccepted(sender, "action_invalid_point", pos);
+      return 0;
+    }
+    if (!acceptMotion(sender, pos, StampKind.ACTION, action.clientTime())) {
+      rollbackToLastAccepted(sender, "action_motion_rejected", pos);
       return 0;
     }
     sender.scenePosition(pos);
+    recordVillageReturnPosition(sender, pos);
     indexMovementPeer(sender);
     changed(sender);
-    return fanoutMovement(
-        sender, OP_ACTION_SYNC, pos, encodeActionSync(sender.playerSerial(), action));
+    int budget = prepareMovementFanout(sender, OP_ACTION_SYNC);
+    if (budget <= 0) {
+      return 0;
+    }
+    ActionSync sanitized = action.skipValidation() ? new ActionSync(action.serial(), action.actionSerial(), action.actionHash(), action.params(), action.x(), action.y(), action.z(), action.dirX(), action.dirY(), action.moveX(), action.moveY(), action.clientTime(), action.randomSeed(), action.prevActionSerial(), action.prevActionPlayTime(), false) : action;
+    return fanoutMovement(sender, OP_ACTION_SYNC, pos, encodeActionSync(sender.playerSerial(), sanitized), budget);
+  }
+
+  private static void recordVillageReturnPosition(Session sender, float[] pos) {
+    if (sender.villageEntry() && sender.identityFrameSent() && sender.playerSerial() != 0 && sender.characterId() > 0 && sender.currentStage() != null && !sender.currentStage().isBlank() && sender.combatSector() != null && !sender.combatSector().isBlank()) {
+      sender.recordVillagePosition(new StageLicenseDao.ReturnPoint((long) sender.characterId(), sender.currentStage(), sender.combatSector(), pos[0], pos[1], pos[2]));
+    }
   }
 
   public synchronized void syncAuthoritativePosition(Session session, float[] pos) {
@@ -468,33 +639,121 @@ public final class VillagePositionStream {
     }
     if (!state.sameContext(session)) {
       state.resetContext(session, limits);
-      fanoutTimestamps.remove(session);
+      fanoutThrottles.remove(session);
     }
     float[] anchor = copyPoint(pos);
     state.lastAcceptedPos = anchor;
     state.lastAcceptedNanos = clock.getAsLong();
+    state.rejectedStreak = 0;
     session.scenePosition(anchor.clone());
     indexMovementPeer(session);
     Seat actor = existing(session);
-    if (actor != null) {
-      refresh(actor);
+    if (actor != null && refresh(actor)) {
+      grid.evictFarForActor(actor.slot);
     }
   }
 
-  synchronized void rollbackToLastAccepted(Session sender) {
-    if (sender == null) {
-      return;
+  void rollbackToLastAccepted(Session sender) {
+    rollbackToLastAccepted(sender, "rejected", null);
+  }
+
+  private void rollbackToLastAccepted(Session sender, String reason, float[] attemptedPos) {
+    Packet pullback = prepareRollback(sender, reason, attemptedPos);
+    if (pullback != null) {
+      send.accept(sender, pullback);
+    }
+  }
+
+  private synchronized Packet prepareRollback(Session sender, String reason, float[] attemptedPos) {
+    if (sender == null || !canBroadcast(sender)) {
+      return null;
     }
     MotionState state = motionStates.get(sender);
-    if (state == null || !state.sameContext(sender) || !validPoint(state.lastAcceptedPos)) {
-      return;
+    float[] anchor = null;
+    if (state != null && state.sameContext(sender) && validPoint(state.lastAcceptedPos)) {
+      anchor = state.lastAcceptedPos;
+    } else if (canBroadcast(sender)
+        && (state == null || state.sceneIdentity != sender.sceneIdentity())) {
+      float[] identityAnchor = sceneIdentityAnchor(sender);
+      if (identityAnchor != null) {
+        state = seedAnchor(sender, state, false, identityAnchor, clock.getAsLong());
+        anchor = state.lastAcceptedPos;
+      }
     }
-    sender.scenePosition(state.lastAcceptedPos.clone());
+    if (anchor == null) {
+      return null;
+    }
+    sender.scenePosition(anchor.clone());
     indexMovementPeer(sender);
     Seat actor = existing(sender);
     if (actor != null) {
       refresh(actor);
     }
+    state.rejectedStreak++;
+    long now = clock.getAsLong();
+    boolean pullbackDue = state.lastPullbackNanos == Long.MIN_VALUE
+        || now - state.lastPullbackNanos >= pullbackMinIntervalNanos;
+    if (!pullbackDue) {
+      return null;
+    }
+    state.lastPullbackNanos = now;
+    int pullbackStamp = state.hasPositionTimestamp ? state.lastPositionTimestamp : 0;
+    log.warn(
+        "Village movement rejected & pullback sent: charId={} serial={} stage={} sector={} reason={} streak={} anchor=({}, {}, {}) attempted={}",
+        sender.characterId(),
+        sender.playerSerial(),
+        sender.currentStage(),
+        sender.combatSector(),
+        reason,
+        state.rejectedStreak,
+        anchor[0], anchor[1], anchor[2],
+        formatAttemptedPos(attemptedPos));
+    return encodePositionSync(sender.playerSerial(), anchor, pullbackStamp);
+  }
+
+  private static String formatAttemptedPos(float[] pos) {
+    if (pos == null || pos.length < 3) {
+      return "n/a";
+    }
+    return "(" + pos[0] + ", " + pos[1] + ", " + pos[2] + ")";
+  }
+
+  private static boolean sameStageContext(MotionState state, Session sender) {
+    return state != null
+        && state.initialized
+        && state.characterId == sender.characterId()
+        && state.villageEntry == sender.villageEntry()
+        && Objects.equals(state.stage, sender.currentStage())
+        && state.stageRoom == sender.stageRoom();
+  }
+
+  private static float[] sceneSpawnPoint(Session sender) {
+    RoleBusinessFrames.Scene scene = sender.sceneIdentity();
+    if (scene == null) {
+      return null;
+    }
+    return new float[] {scene.x(), scene.y(), scene.z()};
+  }
+
+  private float[] rollbackAnchor(Session sender, MotionState state) {
+    if (sameStageContext(state, sender) && validPoint(state.lastAcceptedPos)) {
+      return state.lastAcceptedPos;
+    }
+    return sceneSpawnPoint(sender);
+  }
+
+  private float[] initialAnchor(Session sender, MotionState state, boolean sameCtx) {
+    if (sameCtx && state.lastAcceptedPos != null) {
+      return state.lastAcceptedPos;
+    }
+    if (sameStageContext(state, sender) && validPoint(state.lastAcceptedPos)) {
+      return state.lastAcceptedPos;
+    }
+    float[] spawn = sceneSpawnPoint(sender);
+    if (spawn != null) {
+      return spawn;
+    }
+    return sender.scenePosition();
   }
 
   private void seedAnchorFromPublished(Session peer, float[] publishedPosition) {
@@ -505,15 +764,55 @@ public final class VillagePositionStream {
     if (state != null && state.sameContext(peer) && state.lastAcceptedPos != null) {
       return;
     }
-    if (state == null) {
-      state = new MotionState();
-      motionStates.put(peer, state);
+    seedAnchor(peer, state, state != null && state.sameContext(peer), publishedPosition, clock.getAsLong());
+  }
+
+  private MotionState seedAnchor(
+      Session session, MotionState state, boolean sameCtx, float[] anchor, long now) {
+    MotionState resolved = ensureMotionState(session, state, sameCtx);
+    resolved.lastAcceptedPos = copyPoint(anchor);
+    resolved.lastAcceptedNanos = now;
+    return resolved;
+  }
+
+  private float[] sceneIdentityAnchor(Session session) {
+    if (session == null) {
+      return null;
     }
-    if (!state.sameContext(peer)) {
-      state.resetContext(peer, limits);
+    RoleBusinessFrames.Scene identity = session.sceneIdentity();
+    if (identity == null || identity.village() != session.villageEntry()) {
+      return null;
     }
-    state.lastAcceptedPos = copyPoint(publishedPosition);
-    state.lastAcceptedNanos = clock.getAsLong();
+    float[] anchor = new float[] {identity.x(), identity.y(), identity.z()};
+    return validPoint(anchor) ? anchor : null;
+  }
+
+  private boolean withinAnchorTolerance(Session session, float[] position) {
+    MotionState state = motionStates.get(session);
+    boolean sameCtx = state != null && state.sameContext(session);
+    float[] anchor;
+    double elapsedSeconds;
+    if (sameCtx && validPoint(state.lastAcceptedPos)) {
+      anchor = state.lastAcceptedPos;
+      elapsedSeconds = MotionLimits.clampElapsed((clock.getAsLong() - state.lastAcceptedNanos) / 1e9);
+    } else {
+      if (state != null && state.sceneIdentity == session.sceneIdentity()) {
+        return true;
+      }
+      anchor = sceneIdentityAnchor(session);
+      if (anchor == null) {
+        return true;
+      }
+      elapsedSeconds = 0.0;
+    }
+    double maxHoriz = (sameCtx ? state.horizBudget : limits.burstMetres()) + limits.maxSpeedMps() * elapsedSeconds;
+    double maxClimb = (sameCtx ? state.climbBudget : limits.climbBurstMetres()) + limits.maxClimbSpeedMps() * elapsedSeconds;
+    double maxFall = (sameCtx ? state.fallBudget : limits.fallBurstMetres()) + limits.maxFallSpeedMps() * elapsedSeconds;
+    double horiz = Math.hypot(position[0] - anchor[0], position[2] - anchor[2]) / unitsPerMetre;
+    double dy = (position[1] - anchor[1]) / unitsPerMetre;
+    double climb = Math.max(0.0, dy);
+    double fall = Math.max(0.0, -dy);
+    return horiz <= maxHoriz && climb <= maxClimb && fall <= maxFall;
   }
 
   private static float[] copyPoint(float[] pos) {
@@ -527,9 +826,16 @@ public final class VillagePositionStream {
     if (!acceptTimestamp(state, sameCtx, kind, stamp)) {
       return false;
     }
-    float[] prev = (sameCtx && state.lastAcceptedPos != null)
-        ? state.lastAcceptedPos
-        : sender.scenePosition();
+    float[] identityAnchor = null;
+    float[] prev;
+    if (sameCtx && validPoint(state.lastAcceptedPos)) {
+      prev = state.lastAcceptedPos;
+    } else {
+      if (state == null || state.sceneIdentity != sender.sceneIdentity()) {
+        identityAnchor = sceneIdentityAnchor(sender);
+      }
+      prev = identityAnchor != null ? identityAnchor : sender.scenePosition();
+    }
     if (prev != null && prev.length >= 3) {
       double clamped = MotionLimits.clampElapsed(sameCtx ? (now - state.lastAcceptedNanos) / 1e9 : 0.0);
       double availHoriz = (sameCtx ? state.horizBudget : limits.burstMetres()) + limits.maxSpeedMps() * clamped;
@@ -540,6 +846,9 @@ public final class VillagePositionStream {
       double climb = Math.max(0.0, dy);
       double fall = Math.max(0.0, -dy);
       if (horiz > availHoriz || climb > availClimb || fall > availFall) {
+        if (identityAnchor != null) {
+          seedAnchor(sender, state, sameCtx, identityAnchor, now);
+        }
         return false;
       }
       state = ensureMotionState(sender, state, sameCtx);
@@ -551,6 +860,7 @@ public final class VillagePositionStream {
       state = ensureMotionState(sender, state, sameCtx);
     }
     state.lastAcceptedPos = copyPoint(pos);
+    state.rejectedStreak = 0;
     recordAcceptedStamp(state, now, kind, stamp);
     return true;
   }
@@ -576,7 +886,7 @@ public final class VillagePositionStream {
     }
     if (!sameCtx) {
       state.resetContext(sender, limits);
-      fanoutTimestamps.remove(sender);
+      fanoutThrottles.remove(sender);
     }
     return state;
   }
@@ -619,38 +929,67 @@ public final class VillagePositionStream {
     return new MovementRoomKey(village, sector, stageRoom);
   }
 
-  private void indexMovementPeer(Session session) {
+  private synchronized void indexMovementPeer(Session session) {
+    indexMovementPeer(session, true);
+  }
+
+  private void indexMovementPeer(Session session, boolean invalidateOnSpaceChange) {
     if (session == null) {
       return;
     }
     float[] pos = session.scenePosition();
     if (!canBroadcast(session)
-        || !validPoint(pos)
         || (!session.villageEntry() && session.stageRoom() == null)) {
-      movementGrid.remove(session);
-      return;
-    }
-    movementGrid.put(
-        session,
-        session.currentStage(),
-        movementRoomKey(session),
-        pos[0] / unitsPerMetre,
-        pos[2] / unitsPerMetre);
-  }
-
-  private synchronized void ensureMovementGridSynced() {
-    int currentCount = sessions.size();
-    if (allGameSessionsIndexed && movementGrid.size() > 0 && currentCount == lastSyncedSessionCount) {
-      if (!pendingGameSessions.isEmpty()) {
-        promoteReadyPendingSessions();
+      if (movementGrid.contains(session)) {
+        movementGrid.remove(session);
+        if (invalidateOnSpaceChange) {
+          allGameSessionsIndexed = false;
+        }
       }
       return;
     }
-    coldSyncCount++;
-    pendingGameSessions.clear();
-    boolean allIndexed = true;
-    for (Session peer : sessions.byStage(Stage.GAME)) {
-      if (movementGrid.contains(peer)) {
+    String stage = session.currentStage();
+    MovementRoomKey roomKey = movementRoomKey(session);
+    boolean spaceChanged =
+        invalidateOnSpaceChange
+            && movementGrid.contains(session)
+            && !movementGrid.matchesSpace(session, stage, roomKey);
+    movementGrid.put(
+        session,
+        stage,
+        roomKey,
+        pos[0] / unitsPerMetre,
+        pos[2] / unitsPerMetre);
+    if (spaceChanged) {
+      allGameSessionsIndexed = false;
+    }
+  }
+
+  private boolean nonGameSessionsChanged() {
+    for (int i = 0; i < trackedNonGameSessions.size(); i++) {
+      Session peer = trackedNonGameSessions.get(i);
+      if (peer.stage() == Stage.GAME || sessions.get(peer.id()) != peer) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static long gameSessionsHash(List<Session> gameSessions) {
+    long hash = 0L;
+    for (Session peer : gameSessions) {
+      long mixed = System.identityHashCode(peer) * 0x9E3779B97F4A7C15L;
+      hash += mixed ^ (mixed >>> 32);
+    }
+    return hash;
+  }
+
+  private void relocateDriftedMovementPeers(List<Session> gameSessions) {
+    for (Session peer : gameSessions) {
+      if (!movementGrid.contains(peer)) {
+        continue;
+      }
+      if (movementGrid.matchesSpace(peer, peer.currentStage(), movementRoomKey(peer))) {
         continue;
       }
       indexMovementPeer(peer);
@@ -660,12 +999,57 @@ public final class VillagePositionStream {
       if (!canBroadcast(peer) || !validPoint(peer.scenePosition())) {
         pendingGameSessions.add(peer);
       } else {
+        allGameSessionsIndexed = false;
+      }
+    }
+  }
+
+  private synchronized void ensureMovementGridSynced() {
+    List<Session> gameSessions = sessions.byStage(Stage.GAME);
+    int gameCount = gameSessions.size();
+    long gameHash = gameSessionsHash(gameSessions);
+    if (allGameSessionsIndexed
+        && movementGrid.size() > 0
+        && gameCount == lastSyncedGameCount
+        && gameHash == lastSyncedGameHash) {
+      if (!pendingGameSessions.isEmpty()) {
+        promoteReadyPendingSessions();
+      }
+      relocateDriftedMovementPeers(gameSessions);
+      return;
+    }
+    coldSyncCount++;
+    pendingGameSessions.clear();
+    trackedNonGameSessions.clear();
+    Collection<Session> snapshot = sessions.all();
+    int indexedGameCount = 0;
+    boolean allIndexed = true;
+    for (Session peer : gameSessions) {
+      MovementRoomKey roomKey = movementRoomKey(peer);
+      if (movementGrid.contains(peer)
+          && movementGrid.matchesSpace(peer, peer.currentStage(), roomKey)) {
+        indexedGameCount++;
+        continue;
+      }
+      indexMovementPeer(peer, false);
+      if (movementGrid.matchesSpace(peer, peer.currentStage(), roomKey)) {
+        indexedGameCount++;
+        continue;
+      }
+      if (!canBroadcast(peer) || !validPoint(peer.scenePosition())) {
+        pendingGameSessions.add(peer);
+      } else {
         allIndexed = false;
       }
     }
+    if (movementGrid.size() > indexedGameCount) {
+      movementGrid.removeIf(
+          peer -> peer == null || peer.stage() != Stage.GAME || sessions.get(peer.id()) != peer);
+    }
     lastPendingCheckNanos = clock.getAsLong();
     allGameSessionsIndexed = allIndexed;
-    lastSyncedSessionCount = currentCount;
+    lastSyncedGameCount = gameCount;
+    lastSyncedGameHash = gameHash;
   }
 
   private void promoteReadyPendingSessions() {
@@ -679,15 +1063,16 @@ public final class VillagePositionStream {
     }
     for (int i = pendingGameSessions.size() - 1; i >= 0; i--) {
       Session peer = pendingGameSessions.get(i);
-      if (movementGrid.contains(peer)) {
+      MovementRoomKey roomKey = movementRoomKey(peer);
+      if (movementGrid.matchesSpace(peer, peer.currentStage(), roomKey)) {
         removePendingAt(i);
         continue;
       }
       if (!canBroadcast(peer) || !validPoint(peer.scenePosition())) {
         continue;
       }
-      indexMovementPeer(peer);
-      if (movementGrid.contains(peer)) {
+      indexMovementPeer(peer, false);
+      if (movementGrid.matchesSpace(peer, peer.currentStage(), roomKey)) {
         removePendingAt(i);
       }
     }
@@ -705,55 +1090,104 @@ public final class VillagePositionStream {
     return coldSyncCount;
   }
 
-  private synchronized boolean canFanout(Session sender, int opcode) {
-    long minInterval = opcode == OP_ACTION_SYNC ? actionMinIntervalNanos : fanoutMinIntervalNanos;
-    if (minInterval <= 0L) {
-      return true;
+  private long aggregateCooldownNanos() {
+    return Math.min(fanoutMinIntervalNanos, actionMinIntervalNanos);
+  }
+
+  private synchronized int prepareMovementFanout(Session sender, int opcode) {
+    indexMovementPeer(sender);
+    Seat actor = existing(sender);
+    boolean moved = actor != null && refresh(actor);
+    if (moved) {
+      grid.evictFarForActor(actor.slot);
     }
-    int slot = opcodeSlot(opcode);
-    long[] stamps = fanoutTimestamps.get(sender);
-    if (stamps == null) {
+    int budget = remainingFanoutBudget(sender, opcode);
+    if (budget <= 0) {
+      return 0;
+    }
+    if (moved && canWakeChanged(sender)) {
+      wakeFollowingViewers(actor);
+    }
+    return budget;
+  }
+
+  private boolean canWakeChanged(Session sender) {
+    long aggWindow = aggregateCooldownNanos();
+    if (aggWindow <= 0L) {
       return true;
     }
     long now = clock.getAsLong();
-    return stamps[slot] == Long.MIN_VALUE || now - stamps[slot] >= minInterval;
+    FanoutThrottle throttle = fanoutThrottles.computeIfAbsent(sender, ignored -> new FanoutThrottle());
+    if (throttle.lastWakeNanos != Long.MIN_VALUE && now - throttle.lastWakeNanos < aggWindow) {
+      return false;
+    }
+    throttle.lastWakeNanos = now;
+    return true;
   }
 
-  private synchronized void recordFanout(Session sender, int opcode) {
+  private synchronized int remainingFanoutBudget(Session sender, int opcode) {
     long minInterval = opcode == OP_ACTION_SYNC ? actionMinIntervalNanos : fanoutMinIntervalNanos;
-    if (minInterval <= 0L) {
+    long aggWindow = aggregateCooldownNanos();
+    if (minInterval <= 0L && aggWindow <= 0L) {
+      return maxFanoutPeers;
+    }
+    FanoutThrottle throttle = fanoutThrottles.get(sender);
+    if (throttle == null) {
+      return maxFanoutPeers;
+    }
+    long now = clock.getAsLong();
+    if (minInterval > 0L) {
+      long last = throttle.lastForOpcode(opcode);
+      if (last != Long.MIN_VALUE && now - last < minInterval) {
+        return 0;
+      }
+    }
+    if (aggWindow > 0L
+        && throttle.windowStartNanos != Long.MIN_VALUE
+        && now - throttle.windowStartNanos < aggWindow) {
+      return Math.max(0, maxFanoutPeers - throttle.windowDelivered);
+    }
+    return maxFanoutPeers;
+  }
+
+  private synchronized void recordFanout(Session sender, int opcode, int delivered) {
+    long minInterval = opcode == OP_ACTION_SYNC ? actionMinIntervalNanos : fanoutMinIntervalNanos;
+    long aggWindow = aggregateCooldownNanos();
+    if (minInterval <= 0L && aggWindow <= 0L) {
       return;
     }
-    int slot = opcodeSlot(opcode);
-    long[] stamps = fanoutTimestamps.get(sender);
-    if (stamps == null) {
-      stamps = new long[] {Long.MIN_VALUE, Long.MIN_VALUE, Long.MIN_VALUE};
-      fanoutTimestamps.put(sender, stamps);
+    long now = clock.getAsLong();
+    FanoutThrottle throttle = fanoutThrottles.computeIfAbsent(sender, ignored -> new FanoutThrottle());
+    if (minInterval > 0L) {
+      throttle.recordOpcode(opcode, now);
     }
-    stamps[slot] = clock.getAsLong();
+    if (aggWindow > 0L) {
+      if (throttle.windowStartNanos == Long.MIN_VALUE || now - throttle.windowStartNanos >= aggWindow) {
+        throttle.windowStartNanos = now;
+        throttle.windowDelivered = delivered;
+      } else {
+        throttle.windowDelivered += delivered;
+      }
+    }
   }
 
-  private static int opcodeSlot(int opcode) {
-    if (opcode == OP_POSITION_SYNC) {
-      return 0;
-    }
-    if (opcode == OP_DIRECTION_SYNC) {
-      return 1;
-    }
-    return 2;
-  }
-
-  private int fanoutMovement(Session sender, int opcode, float[] pos, Packet pkt) {
-    if (!canFanout(sender, opcode)) {
+  private int fanoutMovement(Session sender, int opcode, float[] pos, Packet pkt, int budget) {
+    if (budget <= 0) {
       return 0;
     }
     ensureMovementGridSynced();
     double maxDistSq = (OUTER_METRES * unitsPerMetre) * (OUTER_METRES * unitsPerMetre);
-    Session[] nearest = new Session[maxFanoutPeers];
-    double[] nearestDistSq = new double[maxFanoutPeers];
+    Session[] nearest = new Session[budget];
+    double[] nearestDistSq = new double[budget];
     int delivered = 0;
     for (Session peer : movementGrid.nearby(sender, FANOUT_CELL_SPAN)) {
-      if (peer == sender || !canBroadcast(peer) || !sameTownAndSector(sender, peer)) {
+      if (peer == sender) {
+        continue;
+      }
+      if (!canBroadcast(peer)
+          || sessions.get(peer.id()) != peer
+          || !sameTownAndSector(sender, peer)) {
+        reconcileStalePeer(peer);
         continue;
       }
       double distSq = distanceSq(pos, peer.scenePosition());
@@ -763,12 +1197,24 @@ public final class VillagePositionStream {
       delivered = insertNearest(nearest, nearestDistSq, delivered, peer, distSq);
     }
     if (delivered > 0) {
-      recordFanout(sender, opcode);
+      recordFanout(sender, opcode, delivered);
     }
     for (int i = 0; i < delivered; i++) {
       send.accept(nearest[i], pkt);
     }
     return delivered;
+  }
+
+  private synchronized void reconcileStalePeer(Session peer) {
+    if (peer == null) {
+      return;
+    }
+    if (sessions.get(peer.id()) != peer) {
+      movementGrid.remove(peer);
+      allGameSessionsIndexed = false;
+      return;
+    }
+    indexMovementPeer(peer, true);
   }
 
   private static int insertNearest(

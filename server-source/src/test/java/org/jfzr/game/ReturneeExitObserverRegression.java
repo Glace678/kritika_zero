@@ -61,13 +61,14 @@ public final class ReturneeExitObserverRegression {
       long beta = accounts.findOrCreate("hot54_fixture_beta", "").id();
       try (var observer = new ReturneeExitObserver(db, clock)) {
         observer.accepted("before-game", "hot54_fixture_alpha");
-        await(db, alpha, row -> row != null && row.exitAt() == null);
         observer.disconnected("before-game");
         observer.accepted("failed-game-selection", "hot54_fixture_alpha");
         observer.disconnected("failed-game-selection");
         observer.accepted("barrier-1", "hot54_fixture_beta");
-        await(db, beta, row -> row != null);
-        assertState(read(db, alpha).exitAt() == null,
+        observer.selected("barrier-1", beta);
+        await(db, beta, row -> row != null && row.exitAt() == null);
+        Observation alphaBeforeSelect = read(db, alpha);
+        assertState(alphaBeforeSelect == null || alphaBeforeSelect.exitAt() == null,
             "gateway or game with no owned selection must not mark exit");
         observer.accepted("a", "hot54_fixture_alpha");
         observer.selected("a", alpha);
@@ -87,9 +88,13 @@ public final class ReturneeExitObserverRegression {
         clock.now += 7 * DAY;
         observer.disconnected("b");
         observer.accepted("new", "hot54_fixture_beta");
+        observer.selected("new", beta);
         await(db, beta, row -> row != null && row.exitAt() == null);
         assertState(old.equals(read(db, alpha)), "duplicate exit changed timestamp");
       }
+      verifyFaultIsolation(db, accounts, clock);
+      verifyBackpressureIsolation(db, accounts, clock);
+      verifySelectedDisconnectBeforeUnselected(db, accounts, clock);
     }
     try (var reopened = new Database(path.toString()); var observer = new ReturneeExitObserver(reopened, clock)) {
       assertState(old.equals(read(reopened, alpha)), "old exit is only an audit receipt");
@@ -103,6 +108,125 @@ public final class ReturneeExitObserverRegression {
       assertState(read(reopened, alpha).exitAt() == null, "server shutdown forged an exit timestamp");
     }
     System.out.println("returnee observed exit isolation PASS");
+  }
+
+  private static void verifyFaultIsolation(Database db, AccountDao accounts, MutableClock clock)
+      throws Exception {
+    long bad = accounts.findOrCreate("hot54_fault_bad", "").id();
+    long good = accounts.findOrCreate("hot54_fault_good", "").id();
+    try (var observer = new ReturneeExitObserver(db, clock)) {
+      try (var con = db.open(); var stmt = con.createStatement()) {
+        stmt.execute("CREATE TRIGGER fail_returnee_bad_insert BEFORE INSERT ON "
+            + "p14_returnee_exit_observation WHEN NEW.account_id = " + bad
+            + " BEGIN SELECT RAISE(ABORT, 'injected_sql_failure'); END");
+      }
+      try {
+        observer.accepted("unknown-session", "hot54_no_such_login");
+        observer.accepted("bad-session", "hot54_fault_bad");
+        observer.selected("bad-session", bad);
+        observer.accepted("good-session", "hot54_fault_good");
+        observer.selected("good-session", good);
+        await(db, good, row -> row != null && row.exitAt() == null);
+        clock.now += DAY;
+        observer.disconnected("good-session");
+        await(db, good, row -> row != null && Long.valueOf(clock.now).equals(row.exitAt()));
+        assertState(read(db, bad) == null, "sql-failing account unexpectedly persisted");
+      } finally {
+        try (var con = db.open(); var stmt = con.createStatement()) {
+          stmt.execute("DROP TRIGGER IF EXISTS fail_returnee_bad_insert");
+        }
+      }
+    }
+  }
+
+  private static void verifyBackpressureIsolation(
+      Database db, AccountDao accounts, MutableClock clock) throws Exception {
+    long holder = accounts.findOrCreate("hot54_bp_holder", "").id();
+    long healthy = accounts.findOrCreate("hot54_bp_healthy", "").id();
+    try (var observer = new ReturneeExitObserver(db, clock, 4)) {
+      try (var writer = db.open(); var lock = writer.createStatement()) {
+        lock.execute("BEGIN IMMEDIATE");
+        observer.accepted("bp-hold", "hot54_bp_holder");
+        observer.selected("bp-hold", holder);
+        awaitWorkerInStore();
+        for (int i = 0; i < 24; i++) {
+          observer.accepted("bp-flood-" + i, "hot54_bp_holder");
+        }
+        assertState(observer.queuedCount() == 4, "backpressure test did not saturate queue");
+        lock.execute("ROLLBACK");
+      }
+      await(db, holder, row -> row != null && row.exitAt() == null);
+      awaitQueueDrained(observer);
+      observer.accepted("bp-good", "hot54_bp_healthy");
+      observer.selected("bp-good", healthy);
+      await(db, healthy, row -> row != null && row.exitAt() == null);
+      clock.now += DAY;
+      observer.disconnected("bp-good");
+      await(db, healthy, row -> row != null && Long.valueOf(clock.now).equals(row.exitAt()));
+    }
+  }
+
+  private static void verifySelectedDisconnectBeforeUnselected(
+      Database db, AccountDao accounts, MutableClock clock) throws Exception {
+    long target = accounts.findOrCreate("hot54_split_target", "").id();
+    long barrier = accounts.findOrCreate("hot54_split_barrier", "").id();
+    try (var observer = new ReturneeExitObserver(db, clock)) {
+      observer.accepted("split-sel", "hot54_split_target");
+      observer.selected("split-sel", target);
+      await(db, target, row -> row != null && row.exitAt() == null);
+      observer.accepted("split-unsel", "hot54_split_target");
+      clock.now += DAY;
+      long selectedClosedAt = clock.now;
+      observer.disconnected("split-sel");
+      await(db, target, row -> row != null && Long.valueOf(selectedClosedAt).equals(row.exitAt()));
+      clock.now += 2 * DAY;
+      observer.disconnected("split-unsel");
+      observer.accepted("split-login-only", "hot54_split_target");
+      observer.disconnected("split-login-only");
+      observer.accepted("split-b1", "hot54_split_barrier");
+      observer.selected("split-b1", barrier);
+      await(db, barrier, row -> row != null && row.exitAt() == null);
+      Observation persisted = read(db, target);
+      assertState(persisted != null && Long.valueOf(selectedClosedAt).equals(persisted.exitAt()),
+          "unselected connection delayed or overwrote selected session exit timestamp");
+    }
+  }
+
+  private static void awaitQueueDrained(ReturneeExitObserver observer) throws Exception {
+    long deadline = System.nanoTime() + 2_000_000_000L;
+    while (System.nanoTime() < deadline) {
+      if (observer.queuedCount() == 0) {
+        return;
+      }
+      Thread.sleep(2);
+    }
+    throw new AssertionError("observer queue did not drain");
+  }
+
+  private static void awaitWorkerInStore() throws Exception {
+    long deadline = System.nanoTime() + 2_000_000_000L;
+    while (System.nanoTime() < deadline) {
+      if (isWorkerInStore()) {
+        return;
+      }
+      Thread.sleep(2);
+    }
+    throw new AssertionError("observer worker did not block in store");
+  }
+
+  private static boolean isWorkerInStore() {
+    for (var entry : Thread.getAllStackTraces().entrySet()) {
+      if (!"returnee-exit-observer".equals(entry.getKey().getName())) {
+        continue;
+      }
+      for (var frame : entry.getValue()) {
+        if ("store".equals(frame.getMethodName())
+            && frame.getClassName().endsWith(".ReturneeExitObserver")) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private static void crashWitness(Path path, String option) throws Exception {

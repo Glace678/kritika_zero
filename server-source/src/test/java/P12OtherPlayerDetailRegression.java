@@ -126,13 +126,18 @@ public final class P12OtherPlayerDetailRegression {
       st.execute("INSERT INTO character_tolerance VALUES (2002, 1, 350), (2002, 2, 420)");
       st.execute("CREATE TABLE character_quest_permanent_stat(character_id INTEGER, status_key TEXT, value INTEGER)");
       st.execute("INSERT INTO character_quest_permanent_stat VALUES (2002, 'OverPower', 888)");
+      st.execute("CREATE TABLE p12_equipment_given_name(character_id INTEGER NOT NULL,"
+          + " item_serial INTEGER NOT NULL, given_name TEXT NOT NULL, updated_at INTEGER NOT NULL,"
+          + " PRIMARY KEY(character_id, item_serial))");
+      st.execute("INSERT INTO p12_equipment_given_name VALUES (2002, 777, '星穹法杖', 1000)");
     }
   }
 
   private record DecodedDetail(
       int result, String playerId, int serial, String classType, long gameLevel,
       long tierAttackPower, float attackPowerForSecond, Map<Integer, Integer> tolerances,
-      Map<String, Float> defaultStatus, Map<String, String> equipItems, int equipColorCount,
+      Map<String, Float> defaultStatus, Map<String, String> equipItems,
+      Map<String, String> equipGivenNames, int equipColorCount,
       List<String> customParts, long skinColorIndex, Map<Integer, Map<Integer, Boolean>> avatarVis,
       boolean pcCafe, Map<Integer, List<Integer>> unlockedSlots, List<String> selectedTitles,
       float viability, String nameDisplayType, int nameDisplayColor, float totalAttackPower,
@@ -151,7 +156,8 @@ public final class P12OtherPlayerDetailRegression {
     Map<Integer, Integer> tolerances = readIntMap(r, 30407);
     Map<String, Float> defaultStatus = readStringFloatMap(r, 26817);
     Map<String, String> equipItems = new LinkedHashMap<>();
-    int colorCount = readEquipInfoMap(r, 61345, equipItems);
+    Map<String, String> equipGivenNames = new LinkedHashMap<>();
+    int colorCount = readEquipInfoMap(r, 61345, equipItems, equipGivenNames);
     check(r.u16() == 41549 && r.u16() == 16305, "CustomizingData struct_hdr");
     List<String> customParts = readCustomParts(r, 11413);
     long skinIdx = r.u32();
@@ -173,7 +179,7 @@ public final class P12OtherPlayerDetailRegression {
     long overPower = r.u32();
     check(r.remaining() == 0, "0 unread bytes in 0x2F5A, remaining=" + r.remaining());
     return new DecodedDetail(result, playerId, serial, classType, gameLevel, tierAtk, dps,
-        tolerances, defaultStatus, equipItems, colorCount, customParts, skinIdx, avatarVis,
+        tolerances, defaultStatus, equipItems, equipGivenNames, colorCount, customParts, skinIdx, avatarVis,
         pcCafe, unlockedSlots, selectedTitles, viability, nameType, nameColor, totalAtk,
         baseRate, vipPoint, vipStep, overcome, overPower);
   }
@@ -205,7 +211,8 @@ public final class P12OtherPlayerDetailRegression {
     return out;
   }
 
-  private static int readEquipInfoMap(PacketReader r, int tag, Map<String, String> out) {
+  private static int readEquipInfoMap(
+      PacketReader r, int tag, Map<String, String> out, Map<String, String> givenNamesOut) {
     check(r.u16() == tag && r.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "EquipInfo hdr");
     long count = r.u32();
     int totalColors = 0;
@@ -218,6 +225,7 @@ public final class P12OtherPlayerDetailRegression {
       int slot = r.u16();
       check(r.u16() == P12BinaryWireCodec.mapValueTag16(i) && r.u16() == renderType, "EquipInfo val");
       String itemId = readWstr(r);
+      String givenName = "";
       if (!itemId.isEmpty()) {
         readWstr(r);
         r.u32();
@@ -225,7 +233,7 @@ public final class P12OtherPlayerDetailRegression {
         r.u8();
         r.u8();
         readWstr(r);
-        readWstr(r);
+        givenName = readWstr(r);
         check(r.u16() == colorTag && r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "ChannelColors hdr");
         long cCount = r.u32();
         totalColors += (int) cCount;
@@ -236,6 +244,7 @@ public final class P12OtherPlayerDetailRegression {
         r.u32();
       }
       out.put(tab + ":" + slot, itemId);
+      givenNamesOut.put(tab + ":" + slot, givenName);
     }
     return totalColors;
   }
@@ -328,7 +337,9 @@ public final class P12OtherPlayerDetailRegression {
         check(d.overcome() && d.overPower() == 888L && d.pcCafe(), "Overcome/OverPower/PcCafe");
         check(d.skinColorIndex() == 4L, "SelectedSkinColorIndex == 4");
         check("Weapon_Mage_70".equals(d.equipItems().get("1:1")), "EquipInfo has worn weapon avatar");
+        check("星穹法杖".equals(d.equipGivenNames().get("1:1")), "EquipInfo propagates non-empty GivenName");
         check("Avatar_Hat_01".equals(d.equipItems().get("1:0")), "EquipInfo has avatar hat");
+        check("".equals(d.equipGivenNames().get("1:0")), "EquipInfo keeps empty GivenName for un-engraved item");
         check(d.equipColorCount() >= 1, "EquipInfo carries dyed ChannelColors");
         check(d.customParts().equals(List.of("HEAD", "UPPER", "EYE")), "CustomizingPartDatas matches");
         check(Boolean.TRUE.equals(d.avatarVis().get(1).get(0)), "AvatarVisibleInfo matches");

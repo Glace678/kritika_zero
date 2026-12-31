@@ -38,14 +38,19 @@ public final class LoopG11LuckyClosureRegression {
 
   private record WireRankReply(boolean syncUi, List<WireRankRow> rows) {}
 
+  private static final int LUCKY_HISTORY_TYPE16 =
+      org.jfzr.protocol.OpcodeHash.hash16("Apple::LuckyNumbersHistoryInfo");
+  private static final int LUCKY_LANTERN_RESULT_TYPE16 =
+      org.jfzr.protocol.OpcodeHash.hash16("Apple::LuckyLanternDrawResult");
+
   private static Map<String, Object> decodeDrawWireReply(Packet reply) {
     PacketReader reader = new PacketReader(reply.body());
     int result = (int) reader.u32();
     List<Long> numbers = readU32Array(reader, 24972);
-    List<Long> history = readU32Array(reader, 732);
+    int historyCount = readHistoryArrayCount(reader, 732, LUCKY_HISTORY_TYPE16);
     List<WireRankRow> ranks = readRankArray(reader, TAG_LUCKY_NUMBERS_RANKS, P12EconomyService.LUCKY_RANK_ENTRY_TYPE16);
     check(reader.remaining() == 0, "0x244C draw reply has 0 unread wire bytes");
-    return Map.of("Result", result, "Numbers", numbers, "History", history, "Ranks", ranks);
+    return Map.of("Result", result, "Numbers", numbers, "HistoryCount", historyCount, "Ranks", ranks);
   }
 
   private static Map<String, Object> decodeLanternDrawWireReply(Packet reply) {
@@ -53,14 +58,14 @@ public final class LoopG11LuckyClosureRegression {
     int result = (int) reader.u32();
     long luckyCount = reader.u32();
     List<Long> successCounts = readU32Array(reader, 51530);
-    List<Long> drawResults = readU32Array(reader, 20979);
+    int drawResultsCount = readHistoryArrayCount(reader, 20979, LUCKY_LANTERN_RESULT_TYPE16);
     List<WireRankRow> ranks = readRankArray(reader, 59689, P12EconomyService.LUCKY_LANTERN_RANK_ENTRY_TYPE16);
     check(reader.remaining() == 0, "0x42CB lantern draw reply has 0 unread wire bytes");
     return Map.of(
         "Result", result,
         "LuckyCount", luckyCount,
         "SuccessCounts", successCounts,
-        "DrawResults", drawResults,
+        "DrawResultsCount", drawResultsCount,
         "Ranks", ranks);
   }
 
@@ -68,7 +73,7 @@ public final class LoopG11LuckyClosureRegression {
     PacketReader reader = new PacketReader(reply.body());
     int result = (int) reader.u32();
     long type = reader.u32();
-    int boardEntries = readU32MapSize(reader, 50771);
+    int boardEntries = readAffixBoardMapSize(reader, 50771);
     check(reader.u16() == 15191 && reader.u16() == 63617, "0xCD42 BoardInfo struct_hdr");
     boolean isFixed = reader.u8() == 1;
     boolean recvBoth = reader.u8() == 1;
@@ -81,8 +86,8 @@ public final class LoopG11LuckyClosureRegression {
     int rewardEntries = readU32MapSize(reader, 53179);
     check(reader.remaining() == 0, "0xCD42 reroll reply has 0 unread wire bytes");
     if (result == 0) {
-      check(boardEntries > 0 && rewardEntries > 0 && updateTime > 0L,
-          "0xCD42 populates BoardData, RewardData, and UpdateTime");
+      check(boardEntries == 4 && rewardEntries > 0 && updateTime >= 1_000_000_000_000_000L,
+          "0xCD42 populates 4-slot BoardData, RewardData, and microsecond UpdateTime");
     } else {
       check(boardEntries == 0 && rewardEntries == 0 && updateTime == 0L,
           "rejected 0xCD42 leaves BoardData, RewardData, and UpdateTime empty");
@@ -97,6 +102,33 @@ public final class LoopG11LuckyClosureRegression {
         "RerollCount", rerollCount,
         "RewardRerollCount", rewardRerollCount,
         "UpdateTime", updateTime);
+  }
+
+  private static int readHistoryArrayCount(PacketReader reader, int expectedFieldTag, int expectedElemType) {
+    check(reader.u16() == expectedFieldTag, "history array field tag " + expectedFieldTag);
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "history array container type tag");
+    int count = (int) reader.u32();
+    for (int i = 0; i < count; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i), "history item tag " + i);
+      check(reader.u16() == expectedElemType, "history item type16 " + i);
+      reader.u64(); // history_id
+      reader.u32(); // drawn_number
+      reader.u32(); // success_tier
+      reader.u64(); // created_at
+    }
+    return count;
+  }
+
+  private static int readAffixBoardMapSize(PacketReader reader, int expectedFieldTag) {
+    check(reader.u16() == expectedFieldTag, "board map field tag " + expectedFieldTag);
+    check(reader.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "board map container type tag");
+    int count = (int) reader.u32();
+    for (int i = 0; i < count; i++) {
+      reader.u32(); // slot index
+      reader.u32(); // affix id
+      reader.u8();  // locked flag
+    }
+    return count;
   }
 
   private static List<Long> readU32Array(PacketReader reader, int expectedFieldTag) {
@@ -360,28 +392,36 @@ public final class LoopG11LuckyClosureRegression {
           "duplicate 0xC15E does not increment lock count");
       verifyJournalBalanced(db, 3L, 400L);
 
-      // 4. Reroll (0xCD42) deducts 100 gold, records ledger, unlocks board -> subsequent lock succeeds
+      // 4. Reroll (0xCD42) deducts 100 gold, records ledger, PRESERVES lock -> explicit unlock then re-lock succeeds
       Map<String, Object> reroll = dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_REROLL_AFFIX, new byte[0]);
       check(((Number) reroll.get("Result")).intValue() == 0, "0xCD42 reroll succeeds");
-      check(Boolean.FALSE.equals(reroll.get("IsFixed")), "0xCD42 unlocks affix board");
+      check(Boolean.TRUE.equals(reroll.get("IsFixed")), "0xCD42 preserves affix board lock");
       check(((Number) reroll.get("RerollCount")).longValue() == 1L, "0xCD42 increments RerollCount");
       check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == 48440L,
           "0xCD42 deducted 100 gold");
       verifyJournalBalanced(db, 4L, 500L);
 
+      // Explicit unlock (mask=0) costs 0 gold, then locking mask=3 deducts 200 gold
+      Map<String, Object> unlock = dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_FIX_AFFIX,
+          new PacketWriter().u32(0).toByteArray());
+      check(((Number) unlock.get("Result")).intValue() == 0 && Boolean.FALSE.equals(unlock.get("IsFixed")),
+          "explicit 0xC15E unlock clears IsFixed with 0 gold");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == 48440L,
+          "explicit unlock deducts 0 gold");
+
       Map<String, Object> fixAfterReroll = dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_FIX_AFFIX,
-          new PacketWriter().u32(1).toByteArray());
-      check(((Number) fixAfterReroll.get("Result")).intValue() == 0, "0xC15E succeeds after reroll unlock");
+          new PacketWriter().u32(3).toByteArray());
+      check(((Number) fixAfterReroll.get("Result")).intValue() == 0, "0xC15E succeeds after explicit unlock");
       check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == 48240L,
-          "0xC15E after reroll deducted 200 gold");
+          "0xC15E after unlock deducted 200 gold");
       check(queryLong(db, "SELECT level_value FROM p12_progression_state"
           + " WHERE character_id=101 AND state_key='lucky_affix_lock_count'") == 2L,
           "lucky_affix_lock_count == 2 after second valid lock");
       verifyJournalBalanced(db, 5L, 700L);
 
-      // Duplicate lock again still rejected
+      // Duplicate lock with same mask=3 still rejected
       Map<String, Object> fixDupAgain = dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_FIX_AFFIX,
-          new PacketWriter().u32(1).toByteArray());
+          new PacketWriter().u32(3).toByteArray());
       check(((Number) fixDupAgain.get("Result")).intValue() == 1, "re-locked duplicate 0xC15E rejected");
       check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == 48240L,
           "re-locked duplicate 0xC15E deducts 0 gold");

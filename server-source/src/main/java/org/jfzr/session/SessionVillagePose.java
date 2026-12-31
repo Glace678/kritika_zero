@@ -7,9 +7,11 @@
 package org.jfzr.session;
 
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.net.aoi.VillageMotionFields;
 import org.jfzr.protocol.RoleBusinessFrames;
 
 final class SessionVillagePose {
+  static final float MAX_SCENE_COORD = (float) VillageMotionFields.DEFAULT_MAX_WORLD_COORD;
   private volatile int playerSerial;
   private volatile float[] scenePosition;
   private volatile float[] sceneDirection;
@@ -25,6 +27,10 @@ final class SessionVillagePose {
   private volatile boolean villageEntry;
   private volatile boolean villageASent;
   private volatile boolean villageCSent;
+  private volatile boolean hasTownTravelStamp;
+  private volatile long lastTownTravelNanos;
+  private volatile boolean hasInvalidTownWarnStamp;
+  private volatile long lastInvalidTownWarnNanos;
 
   StageLicenseDao.ReturnPoint pendingVillageReturn() {
     return this.pendingVillageReturn;
@@ -112,17 +118,19 @@ final class SessionVillagePose {
   private static float[] sceneVector(float[] components) {
     if (components == null) {
       return null;
-    } else if (components.length != 3) {
-      throw new IllegalArgumentException("Scene vector requires three coordinates");
-    } else {
-      for (float component : components) {
-        if (!Float.isFinite(component)) {
-          throw new IllegalArgumentException("Nonfinite scene coordinate");
-        }
-      }
-
-      return (float[]) components.clone();
     }
+    if (components.length != 3) {
+      throw new IllegalArgumentException("Scene vector requires three coordinates");
+    }
+    for (float component : components) {
+      if (!Float.isFinite(component)) {
+        throw new IllegalArgumentException("Nonfinite scene coordinate");
+      }
+      if (Math.abs(component) > MAX_SCENE_COORD) {
+        throw new IllegalArgumentException("Scene coordinate out of world bounds");
+      }
+    }
+    return components.clone();
   }
 
   int playerSerial() {
@@ -171,5 +179,52 @@ final class SessionVillagePose {
 
   void identityFrameSent(boolean inputIdentityFrameSent) {
     this.identityFrameSent = inputIdentityFrameSent;
+  }
+
+  void resetForCharacterSwitch() {
+    this.playerSerial = 0;
+    this.sceneIdentity = null;
+    this.scenePosition = null;
+    this.sceneDirection = null;
+    this.identityFrameSent = false;
+    this.enter151Pending = false;
+    this.villageEntry = false;
+    this.villageASent = false;
+    this.villageCSent = false;
+    this.pendingVillageReturn = null;
+    this.clearTownTravelState();
+    this.clearVillagePositionReports();
+  }
+
+  boolean hasTownTravelStamp() {
+    return this.hasTownTravelStamp;
+  }
+
+  long lastTownTravelNanos() {
+    return this.lastTownTravelNanos;
+  }
+
+  void recordTownTravelNanos(long nowNanos) {
+    this.lastTownTravelNanos = nowNanos;
+    this.hasTownTravelStamp = true;
+  }
+
+  boolean shouldLogInvalidTownTravel(long nowNanos, long minIntervalNanos) {
+    if (this.hasInvalidTownWarnStamp) {
+      long elapsed = nowNanos - this.lastInvalidTownWarnNanos;
+      if (elapsed >= 0L && elapsed < minIntervalNanos) {
+        return false;
+      }
+    }
+    this.lastInvalidTownWarnNanos = nowNanos;
+    this.hasInvalidTownWarnStamp = true;
+    return true;
+  }
+
+  void clearTownTravelState() {
+    this.hasTownTravelStamp = false;
+    this.lastTownTravelNanos = 0L;
+    this.hasInvalidTownWarnStamp = false;
+    this.lastInvalidTownWarnNanos = 0L;
   }
 }

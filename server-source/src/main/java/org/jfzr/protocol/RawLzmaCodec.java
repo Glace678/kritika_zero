@@ -1,6 +1,6 @@
 /* 【模块职责】压缩及解包原生 raw LZMA 字节，不替上层写封包。
  * 【上游入口与下游输出】为 EventConfigurationCodec 提供压缩器；Phase4LocalChecks 回读属性与原始长度。
- * 【线程模型与不变量】单次处理不共享流状态；字典、属性和 64 MiB 输出上限必须配套。
+ * 【线程模型与不变量】单次处理不共享流状态；字典与默认解压上限收紧至 4 MiB，属性与限额必须配套。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改属性或终止规则后跑 Phase4LocalChecks，再核对事件配置原字节。
  */
 
@@ -17,6 +17,7 @@ import org.tukaani.xz.LZMAOutputStream;
 public final class RawLzmaCodec {
   private static final int MAX_BYTES = 67108864;
   static final int DEFAULT_MAX_DECOMPRESS_BYTES = 4 * 1024 * 1024;
+  static final int DEFAULT_MAX_DICTIONARY_BYTES = 4 * 1024 * 1024;
   static final int DEFAULT_MAX_EXPANSION_RATIO = 64;
   static final int MIN_RATIO_CHECK_BYTES = 4096;
   private static final int STREAM_CHUNK_BYTES = 8192;
@@ -66,39 +67,55 @@ public final class RawLzmaCodec {
       byte[] payload, RawLzmaCodec.Properties inputProperties, int decompressIndex) {
     if (payload == null
         || payload.length == 0
-        || payload.length > 67108864
+        || payload.length > MAX_BYTES
         || decompressIndex < 0
-        || decompressIndex > 67108864) {
+        || decompressIndex > DEFAULT_MAX_DECOMPRESS_BYTES) {
       throw new IllegalArgumentException("Invalid LZMA input limits");
     }
     Objects.requireNonNull(inputProperties);
+    if (inputProperties.dictionarySize() > DEFAULT_MAX_DICTIONARY_BYTES) {
+      throw new IllegalArgumentException("LZMA dictionary size exceeds allowed limit");
+    }
 
     try {
       ByteArrayInputStream sourceStream = new ByteArrayInputStream(payload);
-      ByteArrayOutputStream payloadStream =
-          new ByteArrayOutputStream(Math.min(decompressIndex, 65536));
       try (LZMAInputStream lzmaInputStream =
           new LZMAInputStream(
               sourceStream, -1L, inputProperties.encode()[0], inputProperties.dictionarySize())) {
-        byte[] buffer = new byte[8192];
-
-        int number;
-        while ((number = lzmaInputStream.read(buffer)) >= 0) {
-          if (number > decompressIndex - payloadStream.size()) {
-            throw new IllegalArgumentException("LZMA output exceeds allowed size");
-          }
-
-          payloadStream.write(buffer, 0, number);
-        }
-
-        if (sourceStream.available() != 0) {
-          throw new IllegalArgumentException("Unread compressed suffix");
-        }
+        return readBounded(lzmaInputStream, sourceStream, payload.length, decompressIndex);
       }
-      return payloadStream.toByteArray();
     } catch (IOException ioException) {
       throw new IllegalArgumentException("Cannot decode LZMA stream", ioException);
     }
+  }
+
+  private static byte[] readBounded(
+      LZMAInputStream lzmaInputStream,
+      ByteArrayInputStream sourceStream,
+      int compressedLength,
+      int maxOutputBytes)
+      throws IOException {
+    ByteArrayOutputStream payloadStream =
+        new ByteArrayOutputStream(Math.min(maxOutputBytes, STREAM_CHUNK_BYTES));
+    byte[] buffer = new byte[STREAM_CHUNK_BYTES];
+    long maxExpandedBytes = (long) compressedLength * (long) DEFAULT_MAX_EXPANSION_RATIO;
+    int totalRead = 0;
+    int number;
+    while ((number = lzmaInputStream.read(buffer)) >= 0) {
+      if (number > maxOutputBytes - totalRead) {
+        throw new IllegalArgumentException("LZMA output exceeds allowed size");
+      }
+      int nextTotal = totalRead + number;
+      if (nextTotal > MIN_RATIO_CHECK_BYTES && nextTotal > maxExpandedBytes) {
+        throw new IllegalArgumentException("LZMA expansion ratio exceeds allowed limit");
+      }
+      payloadStream.write(buffer, 0, number);
+      totalRead = nextTotal;
+    }
+    if (sourceStream.available() != 0) {
+      throw new IllegalArgumentException("Unread compressed suffix");
+    }
+    return payloadStream.toByteArray();
   }
 
   public static byte[] decompressSized(
@@ -210,7 +227,7 @@ public final class RawLzmaCodec {
           && pb >= 0
           && pb <= 4
           && dictionarySize >= 4096
-          && dictionarySize <= 67108864) {
+          && dictionarySize <= DEFAULT_MAX_DICTIONARY_BYTES) {
         this.lc = lc;
         this.lp = lp;
         this.pb = pb;
@@ -233,7 +250,7 @@ public final class RawLzmaCodec {
         PacketReader packetReader = new PacketReader(payload);
         packetReader.u8();
         long u32 = packetReader.u32();
-        if (number < 225 && u32 <= 67108864L) {
+        if (number < 225 && u32 <= (long) DEFAULT_MAX_DICTIONARY_BYTES) {
           return new RawLzmaCodec.Properties(number % 9, number / 9 % 5, number / 45, (int) u32);
         } else {
           throw new IllegalArgumentException("Invalid LZMA property block");

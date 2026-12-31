@@ -9,20 +9,33 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import org.jfzr.economy.TradeModels;
 
 final class EquipmentInstances {
   static long replacementInstance(Connection connection, long owner, String item, String slot)
       throws Exception {
-    String sql =
-        "SELECT i.id FROM character_inventory i WHERE i.character_id=? AND i.item_id=? AND i.id NOT"
-            + " IN (SELECT instance_id FROM character_equipment WHERE instance_id IS NOT NULL AND"
-            + " NOT(character_id=? AND slot=?))"
-            + (EquipmentDefinitionStatus.hasTable(connection, "p3_worn")
-                ? " AND NOT EXISTS(SELECT 1 FROM p3_worn w WHERE w.character_id=i.character_id AND"
-                    + " w.instance=i.id)"
-                : "")
-            + " ORDER BY i.equipped DESC,i.id LIMIT 1";
-    try (var statement = connection.prepareStatement(sql)) {
+    StringBuilder sql =
+        new StringBuilder(
+            "SELECT i.id FROM character_inventory i WHERE i.character_id=? AND i.item_id=?"
+                + " AND i.stack_count = 1 AND i.id NOT IN (SELECT instance_id FROM"
+                + " character_equipment WHERE instance_id IS NOT NULL AND NOT(character_id=? AND"
+                + " slot=?))");
+    if (EquipmentDefinitionStatus.hasTable(connection, "p3_worn")) {
+      sql.append(
+          " AND NOT EXISTS(SELECT 1 FROM p3_worn w WHERE w.character_id=i.character_id AND"
+              + " w.instance=i.id)");
+    }
+    if (EquipmentDefinitionStatus.hasTable(connection, "p8_imprinting_slot")) {
+      sql.append(
+          " AND NOT EXISTS(SELECT 1 FROM p8_imprinting_slot p WHERE p.character_id=i.character_id"
+              + " AND p.instance_id=i.id)");
+    }
+    if (TradeModels.columnExists(connection, "character_inventory", "expire_time")) {
+      sql.append(
+          " AND (coalesce(i.expire_time,'')='' OR julianday(i.expire_time)>julianday('now'))");
+    }
+    sql.append(" ORDER BY i.equipped DESC,i.id LIMIT 1");
+    try (var statement = connection.prepareStatement(sql.toString())) {
       statement.setLong(1, owner);
       statement.setString(2, item);
       statement.setLong(3, owner);
@@ -73,15 +86,22 @@ final class EquipmentInstances {
   static void clearStaleEquipped(Connection connection, long clearStaleEquippedId)
       throws Exception {
     ArrayList currentEntries = new ArrayList();
-
-    try (PreparedStatement findCharacterInventory =
-        connection.prepareStatement(
+    StringBuilder sql =
+        new StringBuilder(
             "SELECT id FROM character_inventory WHERE character_id=? AND equipped<>0 AND id NOT IN"
                 + " (SELECT instance_id FROM character_equipment WHERE character_id=? AND"
-                + " instance_id IS NOT NULL)"
-                + (EquipmentDefinitionStatus.hasTable(connection, "p3_worn")
-                    ? " AND id NOT IN (SELECT instance FROM p3_worn)"
-                    : ""))) {
+                + " instance_id IS NOT NULL)");
+    if (EquipmentDefinitionStatus.hasTable(connection, "p3_worn")) {
+      sql.append(" AND id NOT IN (SELECT instance FROM p3_worn)");
+    }
+    if (EquipmentDefinitionStatus.hasTable(connection, "p8_imprinting_slot")) {
+      sql.append(
+          " AND NOT EXISTS(SELECT 1 FROM p8_imprinting_slot p WHERE"
+              + " p.character_id=character_inventory.character_id AND"
+              + " p.instance_id=character_inventory.id)");
+    }
+
+    try (PreparedStatement findCharacterInventory = connection.prepareStatement(sql.toString())) {
       findCharacterInventory.setLong(1, clearStaleEquippedId);
       findCharacterInventory.setLong(2, clearStaleEquippedId);
 
@@ -177,7 +197,7 @@ final class EquipmentInstances {
       }
 
       ensureSerial(connection, identifier);
-      if (identifier > 0L) {
+      if (currentIdentifier > 0L && currentIdentifier != identifier) {
         try (PreparedStatement updateCharacterInventory =
             connection.prepareStatement(
                 "UPDATE character_inventory SET equipped=0 WHERE id=? AND character_id=?")) {
@@ -197,7 +217,8 @@ final class EquipmentInstances {
       }
 
       try (PreparedStatement currentUpdateCharacterInventory =
-          connection.prepareStatement("UPDATE character_inventory SET equipped=1 WHERE id=?")) {
+          connection.prepareStatement(
+              "UPDATE character_inventory SET equipped=1, slot_index=-1, slot_key=0 WHERE id=?")) {
         currentUpdateCharacterInventory.setLong(1, identifier);
         currentUpdateCharacterInventory.executeUpdate();
       }

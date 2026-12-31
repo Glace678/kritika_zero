@@ -5,6 +5,7 @@
 
 package org.jfzr.protocol;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 import static org.jfzr.protocol.P12ConditionalS2cCodec.ActionSyncData;
 import static org.jfzr.protocol.P12ConditionalS2cCodec.OP_ACTION_SYNC;
@@ -16,6 +17,11 @@ import static org.jfzr.protocol.P12ConditionalS2cCodec.TAG_VILLAGE_ACTION_SYNC;
 import static org.jfzr.protocol.P12ConditionalS2cCodec.TYPE_VILLAGE_ACTION_SYNC;
 
 final class ConditionalMovementMessages {
+  static final float MAX_WORLD_COORD = 100_000.0F;
+  static final int MAX_ACTION_PARAM_COUNT = 16;
+  static final int MAX_ACTION_PARAM_CHARS = 128;
+  static final int MAX_ACTION_PARAMS_TOTAL_BYTES = 4096;
+
   private ConditionalMovementMessages() {}
 
   static Packet encodeActionSync(int s2cOpcode, ActionSyncData data) {
@@ -62,7 +68,7 @@ final class ConditionalMovementMessages {
     writer.u32(Integer.toUnsignedLong(data.actionHash()));
     writer.u8(data.existParams() ? 1 : 0);
     if (data.existParams()) {
-      P12ItemWireHelper.writeStringMap(writer, "Params", data.params());
+      P12ItemWireHelper.writeStringMap(writer, "Params", validateActionParams(data.params()));
     }
   }
 
@@ -71,8 +77,7 @@ final class ConditionalMovementMessages {
     int actionSerial = (int) reader.u32();
     int actionHash = (int) reader.u32();
     boolean existParams = P12ItemWireHelper.readBool(reader);
-    Map<String, String> params =
-        existParams ? P12ItemWireHelper.readStringMap(reader, "Params") : Map.of();
+    Map<String, String> params = existParams ? readActionParams(reader) : Map.of();
     return new ActionSyncData(
         serial, actionSerial, actionHash, existParams, params,
         0.0F, 0.0F, 0.0F, (short) 0, (short) 0, (short) 0, (short) 0, 0.0F,
@@ -81,22 +86,24 @@ final class ConditionalMovementMessages {
 
   private static void writeVillageAction(PacketWriter writer, ActionSyncData data) {
     writePassiveAction(writer, data);
-    writer.f32(data.posX()).f32(data.posY()).f32(data.posZ());
+    writer.f32(requireFiniteCoord(data.posX(), "posX"))
+        .f32(requireFiniteCoord(data.posY(), "posY"))
+        .f32(requireFiniteCoord(data.posZ(), "posZ"));
     writer.u16(data.directionX() & 0xFFFF).u16(data.directionY() & 0xFFFF);
     writer.u16(data.movingDirectionX() & 0xFFFF).u16(data.movingDirectionY() & 0xFFFF);
-    writer.f32(data.clientAbsoluteTime());
+    writer.f32(requireFiniteTime(data.clientAbsoluteTime(), "clientAbsoluteTime"));
   }
 
   private static ActionSyncData readVillageAction(PacketReader reader) {
     ActionSyncData base = readPassiveAction(reader);
-    float posX = P12ItemWireHelper.readF32(reader);
-    float posY = P12ItemWireHelper.readF32(reader);
-    float posZ = P12ItemWireHelper.readF32(reader);
+    float posX = requireFiniteCoord(P12ItemWireHelper.readF32(reader), "posX");
+    float posY = requireFiniteCoord(P12ItemWireHelper.readF32(reader), "posY");
+    float posZ = requireFiniteCoord(P12ItemWireHelper.readF32(reader), "posZ");
     short dirX = (short) reader.u16();
     short dirY = (short) reader.u16();
     short movX = (short) reader.u16();
     short movY = (short) reader.u16();
-    float absTime = P12ItemWireHelper.readF32(reader);
+    float absTime = requireFiniteTime(P12ItemWireHelper.readF32(reader), "clientAbsoluteTime");
     return new ActionSyncData(
         base.serial(), base.actionSerial(), base.actionHash(), base.existParams(), base.params(),
         posX, posY, posZ, dirX, dirY, movX, movY, absTime,
@@ -107,7 +114,7 @@ final class ConditionalMovementMessages {
     writeVillageAction(writer, data);
     writer.u32(Integer.toUnsignedLong(data.randomSeed()));
     writer.u32(Integer.toUnsignedLong(data.prevActionSerial()));
-    writer.f32(data.prevActionPlayTime());
+    writer.f32(requireFiniteTime(data.prevActionPlayTime(), "prevActionPlayTime"));
     writer.u8(data.skipValidation() ? 1 : 0);
   }
 
@@ -115,7 +122,7 @@ final class ConditionalMovementMessages {
     ActionSyncData base = readVillageAction(reader);
     int seed = (int) reader.u32();
     int prevSerial = (int) reader.u32();
-    float prevTime = P12ItemWireHelper.readF32(reader);
+    float prevTime = requireFiniteTime(P12ItemWireHelper.readF32(reader), "prevActionPlayTime");
     boolean skip = P12ItemWireHelper.readBool(reader);
     return new ActionSyncData(
         base.serial(), base.actionSerial(), base.actionHash(), base.existParams(), base.params(),
@@ -142,5 +149,68 @@ final class ConditionalMovementMessages {
         base.movingDirectionX(), base.movingDirectionY(), base.clientAbsoluteTime(),
         base.randomSeed(), base.prevActionSerial(), base.prevActionPlayTime(), base.skipValidation(),
         skillId, skillLevel, skipRepeat);
+  }
+
+  private static float requireFiniteCoord(float value, String fieldName) {
+    if (!Float.isFinite(value) || Math.abs(value) > MAX_WORLD_COORD) {
+      throw new IllegalArgumentException(
+          "Invalid movement coordinate " + fieldName + ": " + value);
+    }
+    return value;
+  }
+
+  private static float requireFiniteTime(float value, String fieldName) {
+    if (!Float.isFinite(value)) {
+      throw new IllegalArgumentException("Nonfinite movement time " + fieldName + ": " + value);
+    }
+    return value;
+  }
+
+  private static Map<String, String> validateActionParams(Map<String, String> params) {
+    Map<String, String> safe = params == null ? Map.of() : params;
+    if (safe.size() > MAX_ACTION_PARAM_COUNT) {
+      throw new IllegalArgumentException("ActionSync Params count exceeds limit: " + safe.size());
+    }
+    int totalBytes = 0;
+    for (Map.Entry<String, String> entry : safe.entrySet()) {
+      String key = entry.getKey() == null ? "" : entry.getKey();
+      String value = entry.getValue() == null ? "" : entry.getValue();
+      if (key.length() > MAX_ACTION_PARAM_CHARS || value.length() > MAX_ACTION_PARAM_CHARS) {
+        throw new IllegalArgumentException("ActionSync Params string length exceeds limit");
+      }
+      totalBytes += (key.length() + 1) * 2 + (value.length() + 1) * 2;
+      if (totalBytes > MAX_ACTION_PARAMS_TOTAL_BYTES) {
+        throw new IllegalArgumentException("ActionSync Params total bytes exceeds limit");
+      }
+    }
+    return safe;
+  }
+
+  private static Map<String, String> readActionParams(PacketReader reader) {
+    int count = P12ItemWireHelper.readContainerSize(reader, "Params", P12ItemWireHelper.MAP_TAG);
+    if (count > MAX_ACTION_PARAM_COUNT) {
+      throw new IllegalArgumentException("ActionSync Params count exceeds limit: " + count);
+    }
+    Map<String, String> values = new LinkedHashMap<>(Math.max(4, count * 2));
+    int totalBytes = 0;
+    for (int index = 0; index < count; index++) {
+      String key = readBoundedParamWstr(reader);
+      String value = readBoundedParamWstr(reader);
+      totalBytes += (key.length() + 1) * 2 + (value.length() + 1) * 2;
+      if (totalBytes > MAX_ACTION_PARAMS_TOTAL_BYTES) {
+        throw new IllegalArgumentException("ActionSync Params total bytes exceeds limit");
+      }
+      values.put(key, value);
+    }
+    return Map.copyOf(values);
+  }
+
+  private static String readBoundedParamWstr(PacketReader reader) {
+    String text = P12ItemWireHelper.readWstr(reader);
+    if (text.length() > MAX_ACTION_PARAM_CHARS) {
+      throw new IllegalArgumentException(
+          "ActionSync Params string length exceeds limit: " + text.length());
+    }
+    return text;
   }
 }

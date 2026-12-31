@@ -462,7 +462,7 @@ public final class L134ReidentifySecurityTest {
 
   private static int findReidentifyResult(List<Packet> packets) {
     for (Packet p : packets) {
-      if (p.opcode() == 0x3234) {
+      if (p.opcode() == 0x3234 || p.opcode() == 0xE45E) {
         return (int) new PacketReader(p.body()).u32();
       }
     }

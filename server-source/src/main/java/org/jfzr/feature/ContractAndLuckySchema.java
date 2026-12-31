@@ -7,6 +7,7 @@ package org.jfzr.feature;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
+import org.jfzr.economy.TradeModels;
 
 final class ContractAndLuckySchema {
   private ContractAndLuckySchema() {}
@@ -41,6 +42,39 @@ final class ContractAndLuckySchema {
           + "round_id INTEGER NOT NULL, opcode INTEGER NOT NULL, drawn_number INTEGER NOT NULL,"
           + "item_id TEXT NOT NULL, quantity INTEGER NOT NULL, grant_mode TEXT NOT NULL,"
           + "created_at INTEGER NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS p12_lucky_config ("
+          + "round_id INTEGER PRIMARY KEY,"
+          + "min_number INTEGER NOT NULL DEFAULT 1,"
+          + "max_number INTEGER NOT NULL DEFAULT 99,"
+          + "draw_cost_gold INTEGER NOT NULL DEFAULT 100,"
+          + "fix_cost_gold INTEGER NOT NULL DEFAULT 200,"
+          + "daily_limit INTEGER NOT NULL DEFAULT 100,"
+          + "active INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS p12_lucky_reward_pool ("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + "round_id INTEGER NOT NULL DEFAULT 0,"
+          + "opcode INTEGER NOT NULL DEFAULT 0,"
+          + "item_id TEXT NOT NULL,"
+          + "quantity INTEGER NOT NULL DEFAULT 1,"
+          + "tier_code INTEGER NOT NULL DEFAULT 1,"
+          + "active INTEGER NOT NULL DEFAULT 1)");
+      st.execute("CREATE TABLE IF NOT EXISTS e2_lucky_config ("
+          + "config_key TEXT PRIMARY KEY, token_item_id TEXT NOT NULL,"
+          + "token_cost INTEGER NOT NULL DEFAULT 1,"
+          + "reward_item_id TEXT NOT NULL DEFAULT '', reward_qty INTEGER NOT NULL DEFAULT 1,"
+          + "reward_gold INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS e2_lucky_history ("
+          + "history_id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + "kind TEXT NOT NULL, drawn_number INTEGER NOT NULL,"
+          + "success_tier INTEGER NOT NULL DEFAULT 0,"
+          + "reward_item_id TEXT NOT NULL DEFAULT '', reward_qty INTEGER NOT NULL DEFAULT 0,"
+          + "reward_gold INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS p12_event_daily_participation ("
+          + "character_id INTEGER NOT NULL, event_key TEXT NOT NULL,"
+          + "business_day TEXT NOT NULL,"
+          + "play_count INTEGER NOT NULL DEFAULT 0 CHECK(play_count >= 0),"
+          + "updated_at INTEGER NOT NULL,"
+          + "PRIMARY KEY(character_id, event_key, business_day)) WITHOUT ROWID");
       st.execute("CREATE TABLE IF NOT EXISTS p12_lucky_numbers ("
           + "ticket_id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
           + "round_id INTEGER NOT NULL, numbers_csv TEXT NOT NULL,"
@@ -69,6 +103,29 @@ final class ContractAndLuckySchema {
           + "character_id INTEGER NOT NULL, product_key TEXT NOT NULL, input_code TEXT NOT NULL,"
           + "quantity INTEGER NOT NULL CHECK(quantity > 0), status TEXT NOT NULL, created_at INTEGER NOT NULL,"
           + "UNIQUE(character_id, input_code))");
+    }
+    ensureLuckyColumns(conn);
+  }
+
+  private static void ensureLuckyColumns(Connection conn) throws SQLException {
+    addColumnIfMissing(conn, "e2_lucky_state", "affix_lock_mask", "INTEGER NOT NULL DEFAULT 0");
+    addColumnIfMissing(conn, "e2_lucky_state", "affix_slots", "TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing(conn, "e2_lucky_state", "reroll_count", "INTEGER NOT NULL DEFAULT 0");
+    addColumnIfMissing(conn, "e2_lucky_state", "reward_reroll_count", "INTEGER NOT NULL DEFAULT 0");
+    addColumnIfMissing(conn, "e2_lucky_state", "jackpot_flags", "INTEGER NOT NULL DEFAULT 0");
+    addColumnIfMissing(conn, "e2_lucky_state", "lantern_success_counts", "TEXT NOT NULL DEFAULT '0,0,0,0'");
+    addColumnIfMissing(conn, "e2_lucky_affix_state", "affix_slots", "TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing(conn, "e2_lucky_affix_state", "affix_lock_mask", "INTEGER NOT NULL DEFAULT 0");
+    addColumnIfMissing(conn, "p12_lucky_config", "fix_cost_gold", "INTEGER NOT NULL DEFAULT 0");
+    addColumnIfMissing(conn, "p12_lucky_config", "daily_limit", "INTEGER NOT NULL DEFAULT 100");
+  }
+
+  private static void addColumnIfMissing(Connection conn, String table, String column, String def)
+      throws SQLException {
+    if (TradeModels.tableExists(conn, table) && !TradeModels.columnExists(conn, table, column)) {
+      try (Statement st = conn.createStatement()) {
+        st.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + def);
+      }
     }
   }
 }

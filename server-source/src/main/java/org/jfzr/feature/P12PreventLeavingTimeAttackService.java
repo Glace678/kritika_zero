@@ -9,12 +9,10 @@ package org.jfzr.feature;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
-import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.SocialBody;
@@ -227,41 +225,15 @@ public final class P12PreventLeavingTimeAttackService {
 
   private static ClaimOutcome grantRewardsInTx(Connection connection, int characterId)
       throws SQLException {
-    if (!P12PreventLeavingTimeAttackStore.hasStockCharacter(connection, characterId)) {
-      return new ClaimOutcome(false, List.of());
-    }
-    boolean goldUpdated = false;
-    if (DEFAULT_REWARD_GOLD > 0L) {
-      StockLedgerRows.adjustCharacterWallet(connection, characterId, DEFAULT_REWARD_GOLD, 0L);
-      goldUpdated = true;
-    }
-    List<P12StockSaveBridge.InventorySlotSync> syncedSlots = List.of();
-    if (P12PreventLeavingTimeAttackStore.canGrantStockItem(connection, DEFAULT_REWARD_ITEM)) {
-      syncedSlots = deliverStockItem(connection, characterId);
-    }
-    return new ClaimOutcome(goldUpdated, syncedSlots);
-  }
-
-  private static List<P12StockSaveBridge.InventorySlotSync> deliverStockItem(
-      Connection connection, int characterId) throws SQLException {
-    try {
-      List<FeatureDb.InventoryChange> changes =
-          RewardInventory.give(connection, characterId, DEFAULT_REWARD_ITEM, DEFAULT_REWARD_COUNT);
-      List<P12StockSaveBridge.InventorySlotSync> slots = new ArrayList<>(changes.size());
-      for (FeatureDb.InventoryChange change : changes) {
-        slots.add(
-            new P12StockSaveBridge.InventorySlotSync(
-                change.item().tab(), change.item().slot(), change.added()));
-      }
-      return List.copyOf(slots);
-    } catch (RewardInventory.Full full) {
-      throw new BusinessRejectionException("inventory full for prevent leaving reward");
-    } catch (SQLException sqlFailure) {
-      throw sqlFailure;
-    } catch (Exception failure) {
-      throw new BusinessRejectionException(
-          "prevent leaving reward grant failed: " + failure.getMessage());
-    }
+    P12EventRewardBridge.RewardBundleSync granted =
+        P12EventRewardBridge.grantRewardBundleStrictInTx(
+            connection,
+            characterId,
+            DEFAULT_REWARD_GOLD,
+            DEFAULT_REWARD_ITEM,
+            DEFAULT_REWARD_COUNT,
+            "inventory full for prevent leaving reward");
+    return new ClaimOutcome(granted.goldUpdated(), granted.syncedSlots());
   }
 
   private static void handleExpire(P12WaveStateDao stateDao, int characterId, long nowMillis) {

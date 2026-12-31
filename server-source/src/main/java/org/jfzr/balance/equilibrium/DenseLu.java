@@ -11,35 +11,74 @@ package org.jfzr.balance.equilibrium;
  * Always check the residual on the original system. A small pivot is not reliable at arbitrary scales.
  */
 public final class DenseLu {
-    private static final double MIN_RELATIVE_PIVOT = 1e-15;
+    private static final double MIN_RELATIVE_PIVOT = 1e-12;
+    private static final double MAX_RELATIVE_RESIDUAL = 1e-10;
+    private static final double MAX_CONDITION_NUMBER = 1e12;
+    private final double[][] original;
     private final double[][] factors;
     private final int[] permutation;
+    private final double matrixInfNorm;
 
     public DenseLu(double[][] matrix) {
+        if (matrix == null) {
+            throw new IllegalArgumentException("Matrix must not be null");
+        }
         int size = matrix.length;
         if (size == 0) {
             throw new IllegalArgumentException("Empty system");
         }
+        original = new double[size][];
         factors = new double[size][];
         permutation = new int[size];
-        double scale = 0.0;
-        for (int row = 0; row < size; row++) {
-            if (matrix[row].length != size) {
-                throw new IllegalArgumentException("Matrix must be square");
-            }
-            factors[row] = matrix[row].clone();
-            permutation[row] = row;
-            for (double value : factors[row]) {
-                if (!Double.isFinite(value)) {
-                    throw new IllegalArgumentException("Non-finite matrix value");
-                }
-                scale = Math.max(scale, Math.abs(value));
-            }
+        double scale = copyAndMeasureScale(matrix, size);
+        if (!Double.isFinite(scale) || scale < Double.MIN_NORMAL) {
+            throw new IllegalArgumentException("Matrix scale is zero or subnormal");
         }
         for (int column = 0; column < size; column++) {
             pivot(column, scale);
             eliminate(column);
         }
+        matrixInfNorm = infinityNorm(original);
+    }
+
+    private double copyAndMeasureScale(double[][] matrix, int size) {
+        double scale = 0.0;
+        for (int row = 0; row < size; row++) {
+            if (matrix[row] == null) {
+                throw new IllegalArgumentException("Matrix row must not be null");
+            }
+            if (matrix[row].length != size) {
+                throw new IllegalArgumentException("Matrix must be square");
+            }
+            original[row] = matrix[row].clone();
+            factors[row] = matrix[row].clone();
+            permutation[row] = row;
+            scale = Math.max(scale, maxAbsFinite(factors[row], "Non-finite matrix value"));
+        }
+        return scale;
+    }
+
+    private static double maxAbsFinite(double[] values, String errorMessage) {
+        double maxAbs = 0.0;
+        for (double value : values) {
+            if (!Double.isFinite(value)) {
+                throw new IllegalArgumentException(errorMessage);
+            }
+            maxAbs = Math.max(maxAbs, Math.abs(value));
+        }
+        return maxAbs;
+    }
+
+    private static double infinityNorm(double[][] matrix) {
+        double maxRowSum = 0.0;
+        for (double[] row : matrix) {
+            double rowSum = 0.0;
+            for (double value : row) {
+                rowSum += Math.abs(value);
+            }
+            maxRowSum = Math.max(maxRowSum, rowSum);
+        }
+        return maxRowSum;
     }
 
     private void pivot(int column, double scale) {
@@ -57,7 +96,8 @@ public final class DenseLu {
             }
         }
         double pivotAbs = Math.abs(factors[best][column]);
-        if (!Double.isFinite(pivotAbs) || !(pivotAbs > scale * MIN_RELATIVE_PIVOT)) {
+        double pivotFloor = Math.max(scale * MIN_RELATIVE_PIVOT, Double.MIN_NORMAL);
+        if (!Double.isFinite(pivotAbs) || !(pivotAbs > pivotFloor)) {
             throw new ArithmeticException("Singular or numerically rank-deficient basis");
         }
         double[] savedRow = factors[column];
@@ -86,15 +126,14 @@ public final class DenseLu {
     }
 
     public double[] solve(double[] rhs) {
+        if (rhs == null) {
+            throw new IllegalArgumentException("RHS must not be null");
+        }
         int size = factors.length;
         if (rhs.length != size) {
             throw new IllegalArgumentException("RHS dimension mismatch");
         }
-        for (double entry : rhs) {
-            if (!Double.isFinite(entry)) {
-                throw new IllegalArgumentException("Non-finite RHS value");
-            }
-        }
+        double rhsNorm = maxAbsFinite(rhs, "Non-finite RHS value");
         double[] solution = new double[size];
         for (int row = 0; row < size; row++) {
             double value = rhs[permutation[row]];
@@ -117,7 +156,40 @@ public final class DenseLu {
             }
             solution[row] = solved;
         }
+        verifySolution(rhs, solution, rhsNorm);
         return solution;
+    }
+
+    private void verifySolution(double[] rhs, double[] solution, double rhsNorm) {
+        double solutionNorm = maxAbsFinite(solution, "Non-finite linear system solution");
+        double residualNorm = maxResidual(rhs, solution);
+        if (!Double.isFinite(residualNorm)) {
+            throw new IllegalArgumentException("Linear system residual is non-finite");
+        }
+        double denominator = matrixInfNorm * solutionNorm + rhsNorm;
+        if (residualNorm > 0.0 && denominator > 0.0) {
+            if (!Double.isFinite(denominator) || residualNorm / denominator > MAX_RELATIVE_RESIDUAL) {
+                throw new IllegalArgumentException("Linear system relative residual exceeded threshold");
+            }
+        }
+        if (rhsNorm > 0.0) {
+            double amplification = matrixInfNorm * (solutionNorm / rhsNorm);
+            if (!Double.isFinite(amplification) || amplification > MAX_CONDITION_NUMBER) {
+                throw new IllegalArgumentException("Linear system condition number exceeded threshold");
+            }
+        }
+    }
+
+    private double maxResidual(double[] rhs, double[] solution) {
+        double maxResidual = 0.0;
+        for (int row = 0; row < original.length; row++) {
+            double product = 0.0;
+            for (int column = 0; column < original.length; column++) {
+                product += original[row][column] * solution[column];
+            }
+            maxResidual = Math.max(maxResidual, Math.abs(product - rhs[row]));
+        }
+        return maxResidual;
     }
 
     public double[][] inverse() {

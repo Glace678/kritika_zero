@@ -9,8 +9,13 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Collections;
+import java.util.Objects;
+import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.handler.StageSectorRouter.WarpGateState;
 import org.jfzr.session.Session;
 import static org.jfzr.handler.GameHandler.log;
@@ -21,6 +26,9 @@ final class StageWarpPresence {
   private record Presence(WeakReference<Session> owner, WarpGateState state) {}
 
   private static final ConcurrentHashMap<Long, Presence> ACTIVE = new ConcurrentHashMap<>();
+  private static final ConcurrentHashMap<Long, Presence> LAST_EXIT = new ConcurrentHashMap<>();
+  private static final Set<Database> INITIALIZED_DATABASES =
+      Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
 
   private StageWarpPresence() {}
 
@@ -45,9 +53,11 @@ final class StageWarpPresence {
     if (owner == null) {
       return;
     }
+    long characterId = owner.characterId();
     ACTIVE.computeIfPresent(
-        (long) owner.characterId(),
-        (id, presence) -> presence.owner().get() == owner ? null : presence);
+        characterId, (id, presence) -> presence.owner().get() == owner ? null : presence);
+    LAST_EXIT.computeIfPresent(
+        characterId, (id, presence) -> presence.owner().get() == owner ? null : presence);
   }
 
   static void clearCharacter(Database database, Session owner) {
@@ -77,6 +87,9 @@ final class StageWarpPresence {
   }
 
   static boolean store(Database database, Session owner, WarpGateState state) {
+    if (isConfirmedDuplicate(owner, state)) {
+      return true;
+    }
     try {
       persist(database, state);
     } catch (SQLException failure) {
@@ -89,11 +102,43 @@ final class StageWarpPresence {
     }
     if (state.stepIn()) {
       ACTIVE.put(state.characterId(), new Presence(new WeakReference<>(owner), state));
+      LAST_EXIT.remove(state.characterId());
     } else {
       ACTIVE.computeIfPresent(
           state.characterId(), (id, current) -> leaving(current, owner, state) ? null : current);
+      LAST_EXIT.put(state.characterId(), new Presence(new WeakReference<>(owner), state));
     }
     return true;
+  }
+
+  private static boolean isConfirmedDuplicate(Session owner, WarpGateState state) {
+    if (owner == null) {
+      return false;
+    }
+    if (state.stepIn()) {
+      return sameConfirmed(ACTIVE.get(state.characterId()), owner, state);
+    }
+    Presence current = ACTIVE.get(state.characterId());
+    if (current != null && leaving(current, owner, state)) {
+      return false;
+    }
+    return sameConfirmed(LAST_EXIT.get(state.characterId()), owner, state);
+  }
+
+  private static boolean sameConfirmed(Presence presence, Session owner, WarpGateState state) {
+    if (presence == null || presence.owner().get() != owner) {
+      return false;
+    }
+    if (owner.characterId() != state.characterId()
+        || !state.stageId().equals(owner.currentStage())
+        || !state.sectorId().equals(owner.combatSector())) {
+      return false;
+    }
+    WarpGateState confirmed = presence.state();
+    return confirmed.stageId().equals(state.stageId())
+        && confirmed.sectorId().equals(state.sectorId())
+        && confirmed.gateId().equals(state.gateId())
+        && Objects.equals(confirmed.locationEffect(), state.locationEffect());
   }
 
   private static boolean leaving(Presence current, Session owner, WarpGateState exit) {
@@ -106,11 +151,22 @@ final class StageWarpPresence {
 
   private static void persist(Database database, WarpGateState state) throws SQLException {
     try (Connection conn = database.open()) {
-      ensureTable(conn);
-      pruneOtherSectors(conn, state);
-      upsertGate(conn, state);
-      enforceCharacterLimit(conn, state.characterId());
+      ensureTableOnce(database, conn);
+      try (WriteTxn txn = WriteTxn.withFiveSecondWait(conn)) {
+        pruneOtherSectors(conn, state);
+        upsertGate(conn, state);
+        enforceCharacterLimit(conn, state.characterId());
+        txn.commit();
+      }
     }
+  }
+
+  private static void ensureTableOnce(Database database, Connection conn) throws SQLException {
+    if (INITIALIZED_DATABASES.contains(database)) {
+      return;
+    }
+    ensureTable(conn);
+    INITIALIZED_DATABASES.add(database);
   }
 
   private static void ensureTable(Connection conn) throws SQLException {

@@ -23,7 +23,8 @@ public final class UnifiedOpcodeDispatcher<T> {
       Preparation preparation,
       Action<T> action,
       boolean requiresCharacter,
-      boolean allowDuringLoading) {
+      boolean allowDuringLoading,
+      SceneOwnership.ScenePolicy scenePolicy) {
     public Target(String name, Preparation preparation, Action<T> action) {
       this(name, preparation, action, true, false);
     }
@@ -31,6 +32,21 @@ public final class UnifiedOpcodeDispatcher<T> {
     public Target(
         String name, Preparation preparation, Action<T> action, boolean requiresCharacter) {
       this(name, preparation, action, requiresCharacter, false);
+    }
+
+    public Target(
+        String name,
+        Preparation preparation,
+        Action<T> action,
+        boolean requiresCharacter,
+        boolean allowDuringLoading) {
+      this(
+          name,
+          preparation,
+          action,
+          requiresCharacter,
+          allowDuringLoading,
+          resolveTargetPolicy(name, preparation, requiresCharacter, allowDuringLoading, null));
     }
 
     public Target {
@@ -41,13 +57,39 @@ public final class UnifiedOpcodeDispatcher<T> {
       if ((preparation == Preparation.ISOLATED) != (action == null)) {
         throw new IllegalArgumentException("isolated targets must have no executable behavior");
       }
+      scenePolicy =
+          resolveTargetPolicy(name, preparation, requiresCharacter, allowDuringLoading, scenePolicy);
+    }
+
+    private static SceneOwnership.ScenePolicy resolveTargetPolicy(
+        String name,
+        Preparation preparation,
+        boolean requiresCharacter,
+        boolean allowDuringLoading,
+        SceneOwnership.ScenePolicy explicitPolicy) {
+      if (preparation == Preparation.ISOLATED || preparation == Preparation.UNREGISTERED) {
+        return SceneOwnership.ScenePolicy.DENY_ALL;
+      }
+      if (explicitPolicy != null) {
+        return explicitPolicy;
+      }
+      return SceneOwnership.defaultPolicyForDomain(name, requiresCharacter, allowDuringLoading);
     }
 
     Target<T> withGate(boolean required, boolean allowLoading) {
       if (this.requiresCharacter == required && this.allowDuringLoading == allowLoading) {
         return this;
       }
-      return new Target<>(name, preparation, action, required, allowLoading);
+      SceneOwnership.ScenePolicy nextPolicy = this.scenePolicy;
+      if (this.preparation == Preparation.ISOLATED
+          || this.preparation == Preparation.UNREGISTERED) {
+        nextPolicy = SceneOwnership.ScenePolicy.DENY_ALL;
+      } else if (this.scenePolicy
+          == SceneOwnership.defaultPolicyForDomain(
+              this.name, this.requiresCharacter, this.allowDuringLoading)) {
+        nextPolicy = SceneOwnership.defaultPolicyForDomain(this.name, required, allowLoading);
+      }
+      return new Target<>(name, preparation, action, required, allowLoading, nextPolicy);
     }
   }
 
@@ -95,6 +137,24 @@ public final class UnifiedOpcodeDispatcher<T> {
     public void register(Scope scope, String name, Preparation prepare, Action<T> action, int... ops) {
       Objects.requireNonNull(scope);
       Target<T> value = new Target<>(name, prepare, Objects.requireNonNull(action));
+      bindAll(scope, value, ops);
+    }
+
+    public void register(
+        Scope scope,
+        String name,
+        Preparation prepare,
+        Action<T> action,
+        SceneOwnership.ScenePolicy scenePolicy,
+        int... ops) {
+      Objects.requireNonNull(scope);
+      Objects.requireNonNull(scenePolicy);
+      Target<T> value =
+          new Target<>(name, prepare, Objects.requireNonNull(action), true, false, scenePolicy);
+      bindAll(scope, value, ops);
+    }
+
+    private void bindAll(Scope scope, Target<T> value, int... ops) {
       for (int op : ops) {
         if (op < 0 || op >= SPACE || isolation.test(op)) {
           throw new IllegalArgumentException("invalid or isolated opcode: " + op);
@@ -166,31 +226,33 @@ public final class UnifiedOpcodeDispatcher<T> {
         Slot<T> fallback = binary.test(op) ? schema : vacant;
         boolean requiresCharacter = !preCharacterAllowed.test(op);
         boolean allowDuringLoading = loadingAllowed.test(op);
-        frozen[op] = finalizeSlot(op, fallback, requiresCharacter, allowDuringLoading);
+        frozen[op] = finalizeSlot(op, fallback, vacant, requiresCharacter, allowDuringLoading);
       }
       return new UnifiedOpcodeDispatcher<>(frozen);
     }
 
     private Slot<T> finalizeSlot(
-        int op, Slot<T> fallback, boolean requiresCharacter, boolean allowDuringLoading) {
-      if (vanilla[op] == null
-          && solo[op] == null
-          && endgame[op] == null
-          && requiresCharacter
-          && !allowDuringLoading) {
+        int op,
+        Slot<T> fallback,
+        Slot<T> vacant,
+        boolean requiresCharacter,
+        boolean allowDuringLoading) {
+      boolean scoped = vanilla[op] != null || solo[op] != null || endgame[op] != null;
+      if (!scoped && requiresCharacter && !allowDuringLoading) {
         return fallback;
       }
+      Slot<T> emptySlot = scoped ? vacant : fallback;
       return new Slot<>(
           applyGate(
-              Objects.requireNonNullElse(vanilla[op], fallback.vanilla()),
+              Objects.requireNonNullElse(vanilla[op], emptySlot.vanilla()),
               requiresCharacter,
               allowDuringLoading),
           applyGate(
-              Objects.requireNonNullElse(solo[op], fallback.solo()),
+              Objects.requireNonNullElse(solo[op], emptySlot.solo()),
               requiresCharacter,
               allowDuringLoading),
           applyGate(
-              Objects.requireNonNullElse(endgame[op], fallback.endgame()),
+              Objects.requireNonNullElse(endgame[op], emptySlot.endgame()),
               requiresCharacter,
               allowDuringLoading));
     }

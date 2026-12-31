@@ -4,11 +4,29 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】仅在隔离临时库运行，不触碰真实存档；修改 GameHandler 切线逻辑后须复跑本用例。
 package org.jfzr.handler;
 
+import io.netty.bootstrap.Bootstrap;
+import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
+import io.netty.channel.ChannelPromise;
 import io.netty.channel.DefaultEventLoopGroup;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.channel.local.LocalAddress;
+import io.netty.channel.local.LocalChannel;
+import io.netty.channel.local.LocalIoHandler;
+import io.netty.channel.local.LocalServerChannel;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.net.ServerSocket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,19 +35,30 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.game.GameContext;
+import org.jfzr.game.SessionSelectionSync;
+import org.jfzr.launcher.LauncherAccounts;
+import org.jfzr.launcher.LauncherApi;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.session.AccountRegistry;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
+import org.jfzr.session.StageRoom;
+import org.jfzr.world.stage.StageGraph;
+import org.jfzr.world.stage.StageWaveRuntime;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -61,6 +90,15 @@ public final class GameSessionUniquenessRegression {
       testMultiEventLoopConcurrentSwitchRace(ctx, handler);
       testTakeoverCleansPvpQueueAndSharedState(ctx, handler);
       testDispatchTargetOwnershipGate(ctx, handler);
+      testMixedCaseAccountTakeoverEvictsOldOwner(ctx, handler);
+      testAccountRegistryMixedCaseQuotaEnforcement();
+      testMixedCaseCharacterDaoAndLauncherTicket(ctx, dir);
+      testCrossEventLoopTakeoverRetiresWavesAndSerializesHandover(ctx, handler);
+      testCrossEventLoopBidirectionalTakeoverNoDeadlock(ctx, handler);
+      testThirdConnectionSupersedesPendingHandover(ctx, handler);
+      testRevokedSessionSkipsCheckEquipment(ctx, handler);
+      testNormalSwitchDisconnectKeepsTicketValid(ctx, handler);
+      testTakeoverRevokesPreIssuedSwitchTicket(dir);
       System.out.println("PASS GameSessionUniquenessRegression checks=" + checks);
     } finally {
       if (ctx != null) {
@@ -555,6 +593,663 @@ public final class GameSessionUniquenessRegression {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getString(1) : "";
       }
+    }
+  }
+
+  private static void testMixedCaseAccountTakeoverEvictsOldOwner(
+      GameContext ctx, GameHandler handler) {
+    ctx.accounts().findOrCreate("Alice", "");
+    var ch1 = new EmbeddedChannel();
+    var ch2 = new EmbeddedChannel();
+    try {
+      Session s1 = registerGameSession(ctx, "case-s1", ch1);
+      handler.onPacket(s1, issueSwitchPacket(ctx, "alice"));
+      check(!s1.isRevoked() && ch1.isOpen(), "alice session active after initial switch");
+      check("Alice".equals(s1.account()), "claimSwitch backfills canonical DB login 'Alice' for 'alice'");
+      check(ctx.sessions().isActiveAccountOwner(s1), "s1 is active owner");
+
+      Session s2 = registerGameSession(ctx, "case-s2", ch2);
+      handler.onPacket(s2, issueSwitchPacket(ctx, "Alice"));
+      check(s1.isRevoked() && !ch1.isOpen(), "old 'alice' session evicted by 'Alice' login");
+      check(!s2.isRevoked() && ch2.isOpen(), "new 'Alice' session remains active");
+      check("Alice".equals(s2.account()), "s2 bound to canonical DB login 'Alice'");
+      check(handler.activeGameSession("alice") == s2, "activeGameSession('alice') resolves to s2");
+      check(handler.activeGameSession("ALICE") == s2, "activeGameSession('ALICE') resolves to s2");
+      check(ctx.sessions().isActiveAccountOwner(s2), "SessionManager owner is s2");
+      check(!ctx.sessions().isActiveAccountOwner(s1), "SessionManager no longer owned by s1");
+
+      ctx.sessions().remove(s1);
+      ctx.sessions().remove(s2);
+      handler.onDisconnect(s2);
+    } finally {
+      ch1.finishAndReleaseAll();
+      ch2.finishAndReleaseAll();
+    }
+  }
+
+  private static Packet extractSwitchPacket(Packet allowPacket) {
+    PacketReader reader = new PacketReader(allowPacket.body());
+    reader.u32(); // result
+    String channelId = readWide(reader);
+    String accountId = readWide(reader);
+    String sessionKey = readWide(reader);
+    PacketWriter writer = new PacketWriter();
+    writeWide(writer, channelId);
+    writeWide(writer, accountId);
+    writeWide(writer, sessionKey);
+    return new Packet(OpcodeCatalog.OP_SWITCH_CHANNEL, writer.toByteArray());
+  }
+
+  private static Packet readOutboundPacket(EmbeddedChannel channel, FrameCodec codec) {
+    channel.runPendingTasks();
+    ByteBuf out = channel.readOutbound();
+    check(out != null, "expected outbound frame on EmbeddedChannel");
+    try {
+      byte[] raw = new byte[out.readableBytes()];
+      out.readBytes(raw);
+      Packet inner = FrameCodec.unwrapContainer(raw);
+      if (inner != null) {
+        return inner;
+      }
+      FrameCodec.Decoded decoded = codec.tryDecode(raw, raw.length);
+      check(decoded.frame() != null, "outbound frame must decode cleanly");
+      return decoded.frame();
+    } finally {
+      out.release();
+    }
+  }
+
+  private static void testNormalSwitchDisconnectKeepsTicketValid(
+      GameContext ctx, GameHandler handler) {
+    String account = "acct_normal_switch_ok";
+    var ch1 = new EmbeddedChannel();
+    var ch2 = new EmbeddedChannel();
+    try {
+      Session s1 = registerGameSession(ctx, "sw-1", ch1);
+      handler.onPacket(s1, issueSwitchPacket(ctx, account));
+      drainOutbound(ch1);
+
+      s1.identityFrameSent(true);
+      check(
+          SessionSelectionSync.onPacket(
+              ctx, s1, new Packet(OpcodeCatalog.OP_REQUEST_SWITCH_CHANNEL, new byte[0])),
+          "OP_REQUEST_SWITCH_CHANNEL 签发切频票据");
+      check(s1.switchPending(), "正常切频请求必须设置 switchPending=true");
+      Packet allowPacket = readOutboundPacket(ch1, ctx.frameCodec());
+      Packet reconnectPacket = extractSwitchPacket(allowPacket);
+
+      ctx.sessions().remove(s1);
+      handler.onDisconnect(s1);
+
+      Session s2 = registerGameSession(ctx, "sw-2", ch2);
+      handler.onPacket(s2, reconnectPacket);
+      check(!s2.isRevoked() && ch2.isOpen(), "正常切频断开旧连接后，新连接使用该票据必须成功");
+      check(ctx.sessions().isActiveAccountOwner(s2), "新连接应获得账号所有权");
+      ctx.sessions().remove(s2);
+      handler.onDisconnect(s2);
+    } finally {
+      ch1.finishAndReleaseAll();
+      ch2.finishAndReleaseAll();
+    }
+  }
+
+  private static void testCrossEventLoopTakeoverRetiresWavesAndSerializesHandover(
+      GameContext ctx, GameHandler handler) throws Exception {
+    String account = "acct_xloop_handover";
+    long accId = ctx.accounts().findOrCreate(account, "").id();
+    CharacterDao.Character hero = ctx.characters().create(accId, 0, "XLoopHero", 1);
+    var worker1 = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var worker2 = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var accepting = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var addr = new LocalAddress("takeover-xloop-drain");
+    Channel listener = null;
+    Channel ch1 = null;
+    Channel ch2 = null;
+    Session s1 = null;
+    Session s2 = null;
+    try {
+      listener = bindLocalServer(accepting, addr);
+      ch1 = connectLocal(worker1, addr);
+      ch2 = connectLocal(worker2, addr);
+
+      var s2OutboundCount = new AtomicInteger();
+      var s2FirstWriteNs = new AtomicLong();
+      var s2ReplyLatch = new CountDownLatch(1);
+      ch2.pipeline().addFirst(outboundObserver(s2OutboundCount, s2FirstWriteNs, s2ReplyLatch));
+
+      s1 = new Session("xl-old", ch1, Stage.GAME);
+      ctx.sessions().add(s1);
+      s2 = new Session("xl-new", ch2, Stage.GAME);
+      ctx.sessions().add(s2);
+
+      final Session oldSess = s1;
+      final Channel oldCh = ch1;
+      final Packet switch1 = issueSwitchPacket(ctx, account);
+      final StageRoom[] oldRoomRef = new StageRoom[1];
+      final ScheduledFuture<?>[] waveFutureRef = new ScheduledFuture<?>[1];
+      oldCh.eventLoop().submit(() -> {
+        handler.onPacket(oldSess, switch1);
+        oldSess.selectCharacter(hero);
+        oldSess.currentStage("Ep01Stage01");
+        oldSess.combatSector("Sec1");
+        oldRoomRef[0] = oldSess.stageRoom();
+        waveFutureRef[0] = oldCh.eventLoop().schedule(() -> {}, 60, TimeUnit.SECONDS);
+        putPendingWave(oldRoomRef[0].waves(), new StageGraph.Key(1, 1), waveFutureRef[0]);
+      }).syncUninterruptibly();
+
+      var inFlightStarted = new CountDownLatch(1);
+      var releaseInFlight = new CountDownLatch(1);
+      var inFlightFinishedNs = new AtomicLong();
+      oldCh.eventLoop().execute(() -> {
+        inFlightStarted.countDown();
+        try {
+          releaseInFlight.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+        }
+        inFlightFinishedNs.set(System.nanoTime());
+      });
+      check(inFlightStarted.await(5, TimeUnit.SECONDS), "old EventLoop entered in-flight task");
+
+      final Session newSess = s2;
+      final Packet switch2 = issueSwitchPacket(ctx, account);
+      ch2.eventLoop().submit(() -> {
+        check(!oldCh.eventLoop().inEventLoop(), "new session runs on a different EventLoop");
+        handler.onPacket(newSess, switch2);
+      }).syncUninterruptibly();
+
+      check(oldSess.isRevoked(), "old session revoked immediately on cross-loop takeover");
+      check(!ctx.sessions().isActiveAccountOwner(newSess),
+          "new session does not claim ownership before old EventLoop drains");
+      check(s2OutboundCount.get() == 0,
+          "new session switch response deferred until old EventLoop drains");
+      check(!waveFutureRef[0].isCancelled(),
+          "old wave timer not touched cross-thread before owner EventLoop drains");
+
+      releaseInFlight.countDown();
+      check(oldCh.closeFuture().await(5, TimeUnit.SECONDS), "old channel closed on owner loop");
+      check(s2ReplyLatch.await(5, TimeUnit.SECONDS), "new session received switch response after drain");
+      ch2.eventLoop().submit(() -> {}).syncUninterruptibly();
+
+      check(waveFutureRef[0].isCancelled(),
+          "StageRoom.retireWavesOnOwner cancelled wave timer on old owner EventLoop");
+      check(oldSess.stageRoom() != oldRoomRef[0], "old session rotated StageRoom on owner loop");
+      check(oldSess.characterId() == -1 && oldSess.isSharedStateCleaned(),
+          "old session unbound and cleaned on owner loop");
+      check(ctx.sessions().isActiveAccountOwner(newSess), "new session owns account after drain");
+      check(activeGameSession(handler, account) == newSess, "activeGameSessions points to new session");
+      check(s2FirstWriteNs.get() >= inFlightFinishedNs.get(),
+          "new session handover response strictly after old EventLoop in-flight work completed");
+    } finally {
+      if (s1 != null) {
+        ctx.sessions().remove(s1);
+        handler.onDisconnect(s1);
+      }
+      if (s2 != null) {
+        ctx.sessions().remove(s2);
+        handler.onDisconnect(s2);
+      }
+      closeQuietly(ch1, ch2, listener);
+      worker1.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+      worker2.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+      accepting.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+    }
+  }
+
+  private static void testCrossEventLoopBidirectionalTakeoverNoDeadlock(
+      GameContext ctx, GameHandler handler) throws Exception {
+    String acctA = "acct_bidir_a";
+    String acctB = "acct_bidir_b";
+    var worker1 = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var worker2 = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var accepting = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var addr = new LocalAddress("takeover-xloop-bidir");
+    Channel listener = null;
+    Channel chA1 = null, chA2 = null, chB1 = null, chB2 = null;
+    Session sA1 = null, sA2 = null, sB1 = null, sB2 = null;
+    try {
+      listener = bindLocalServer(accepting, addr);
+      chA1 = connectLocal(worker1, addr);
+      chB2 = connectLocal(worker1, addr);
+      chB1 = connectLocal(worker2, addr);
+      chA2 = connectLocal(worker2, addr);
+
+      var a2Latch = new CountDownLatch(1);
+      var b2Latch = new CountDownLatch(1);
+      chA2.pipeline().addFirst(outboundObserver(new AtomicInteger(), new AtomicLong(), a2Latch));
+      chB2.pipeline().addFirst(outboundObserver(new AtomicInteger(), new AtomicLong(), b2Latch));
+
+      sA1 = new Session("bi-a1", chA1, Stage.GAME);
+      sA2 = new Session("bi-a2", chA2, Stage.GAME);
+      sB1 = new Session("bi-b1", chB1, Stage.GAME);
+      sB2 = new Session("bi-b2", chB2, Stage.GAME);
+      ctx.sessions().add(sA1);
+      ctx.sessions().add(sA2);
+      ctx.sessions().add(sB1);
+      ctx.sessions().add(sB2);
+
+      final Session fa1 = sA1, fa2 = sA2, fb1 = sB1, fb2 = sB2;
+      final Packet pA1 = issueSwitchPacket(ctx, acctA);
+      final Packet pB1 = issueSwitchPacket(ctx, acctB);
+      chA1.eventLoop().submit(() -> handler.onPacket(fa1, pA1)).syncUninterruptibly();
+      chB1.eventLoop().submit(() -> handler.onPacket(fb1, pB1)).syncUninterruptibly();
+
+      final Packet pA2 = issueSwitchPacket(ctx, acctA);
+      final Packet pB2 = issueSwitchPacket(ctx, acctB);
+      var barrier = new CyclicBarrier(2);
+      var failure = new AtomicReference<Throwable>();
+      Future<?> f1 = chA2.eventLoop().submit(() -> {
+        try {
+          barrier.await(5, TimeUnit.SECONDS);
+          handler.onPacket(fa2, pA2);
+        } catch (Throwable ex) {
+          failure.compareAndSet(null, ex);
+        }
+      });
+      Future<?> f2 = chB2.eventLoop().submit(() -> {
+        try {
+          barrier.await(5, TimeUnit.SECONDS);
+          handler.onPacket(fb2, pB2);
+        } catch (Throwable ex) {
+          failure.compareAndSet(null, ex);
+        }
+      });
+      f1.get(5, TimeUnit.SECONDS);
+      f2.get(5, TimeUnit.SECONDS);
+      if (failure.get() != null) {
+        throw new AssertionError("bidirectional takeover threw exception", failure.get());
+      }
+      check(chA1.closeFuture().await(5, TimeUnit.SECONDS), "bidir chA1 closed without deadlock");
+      check(chB1.closeFuture().await(5, TimeUnit.SECONDS), "bidir chB1 closed without deadlock");
+      check(a2Latch.await(5, TimeUnit.SECONDS), "bidir sA2 completed handover");
+      check(b2Latch.await(5, TimeUnit.SECONDS), "bidir sB2 completed handover");
+      check(ctx.sessions().isActiveAccountOwner(sA2), "bidir sA2 owns acctA");
+      check(ctx.sessions().isActiveAccountOwner(sB2), "bidir sB2 owns acctB");
+    } finally {
+      for (Session s : new Session[] {sA1, sA2, sB1, sB2}) {
+        if (s != null) {
+          ctx.sessions().remove(s);
+          handler.onDisconnect(s);
+        }
+      }
+      closeQuietly(chA1, chA2, chB1, chB2, listener);
+      worker1.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+      worker2.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+      accepting.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+    }
+  }
+
+  private static void testThirdConnectionSupersedesPendingHandover(
+      GameContext ctx, GameHandler handler) throws Exception {
+    String account = "acct_third_supersede";
+    var worker1 = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var worker2 = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var accepting = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var addr = new LocalAddress("takeover-xloop-third");
+    Channel listener = null;
+    Channel ch1 = null, ch2 = null, ch3 = null;
+    Session s1 = null, s2 = null, s3 = null;
+    try {
+      listener = bindLocalServer(accepting, addr);
+      ch1 = connectLocal(worker1, addr);
+      ch2 = connectLocal(worker2, addr);
+      ch3 = connectLocal(worker2, addr);
+
+      var s2OutboundCount = new AtomicInteger();
+      var s3ReplyLatch = new CountDownLatch(1);
+      ch2.pipeline().addFirst(outboundObserver(s2OutboundCount, new AtomicLong(), new CountDownLatch(1)));
+      ch3.pipeline().addFirst(outboundObserver(new AtomicInteger(), new AtomicLong(), s3ReplyLatch));
+
+      s1 = new Session("th-1", ch1, Stage.GAME);
+      s2 = new Session("th-2", ch2, Stage.GAME);
+      s3 = new Session("th-3", ch3, Stage.GAME);
+      ctx.sessions().add(s1);
+      ctx.sessions().add(s2);
+      ctx.sessions().add(s3);
+
+      final Session f1 = s1, f2 = s2, f3 = s3;
+      final Packet p1 = issueSwitchPacket(ctx, account);
+      ch1.eventLoop().submit(() -> handler.onPacket(f1, p1)).syncUninterruptibly();
+
+      var inFlightStarted = new CountDownLatch(1);
+      var releaseInFlight = new CountDownLatch(1);
+      ch1.eventLoop().execute(() -> {
+        inFlightStarted.countDown();
+        try {
+          releaseInFlight.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+        }
+      });
+      check(inFlightStarted.await(5, TimeUnit.SECONDS), "third-conn test old loop blocked");
+
+      final Packet p2 = issueSwitchPacket(ctx, account);
+      final Packet p3 = issueSwitchPacket(ctx, account);
+      ch2.eventLoop().submit(() -> handler.onPacket(f2, p2)).syncUninterruptibly();
+      ch3.eventLoop().submit(() -> handler.onPacket(f3, p3)).syncUninterruptibly();
+
+      check(f2.isRevoked(), "pending s2 revoked when s3 takes over");
+      check(ch2.closeFuture().await(5, TimeUnit.SECONDS), "pending s2 channel closed when s3 takes over");
+
+      releaseInFlight.countDown();
+      check(ch1.closeFuture().await(5, TimeUnit.SECONDS), "s1 closed on owner loop");
+      check(s3ReplyLatch.await(5, TimeUnit.SECONDS), "s3 received switch response after s1 drained");
+      ch3.eventLoop().submit(() -> {}).syncUninterruptibly();
+
+      check(s2OutboundCount.get() == 0, "superseded pending s2 received zero outbound frames");
+      check(ctx.sessions().isActiveAccountOwner(f3), "s3 is active owner");
+      check(activeGameSession(handler, account) == f3, "activeGameSessions points to s3");
+    } finally {
+      for (Session s : new Session[] {s1, s2, s3}) {
+        if (s != null) {
+          ctx.sessions().remove(s);
+          handler.onDisconnect(s);
+        }
+      }
+      closeQuietly(ch1, ch2, ch3, listener);
+      worker1.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+      worker2.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+      accepting.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+    }
+  }
+
+  private static void testRevokedSessionSkipsCheckEquipment(GameContext ctx, GameHandler handler) {
+    String account = "acct_revoked_equip";
+    long accId = ctx.accounts().findOrCreate(account, "").id();
+    CharacterDao.Character hero = ctx.characters().create(accId, 0, "EquipGuardHero", 1);
+    var ch = new EmbeddedChannel();
+    try {
+      Session session = registerGameSession(ctx, "eq-revoked", ch);
+      handler.onPacket(session, issueSwitchPacket(ctx, account));
+      drainOutbound(ch);
+      session.selectCharacter(hero);
+      session.equipmentPublishedRevision("stale-rev");
+
+      session.revoke();
+      RoleEquipmentFrames.checkEquipment(handler, session);
+      check(drainOutbound(ch) == 0, "revoked session checkEquipment emits no outbound frames");
+      check("stale-rev".equals(session.equipmentPublishedRevision()),
+          "revoked session checkEquipment does not mutate equipmentPublishedRevision");
+
+      ctx.sessions().remove(session);
+      handler.onDisconnect(session);
+    } finally {
+      ch.finishAndReleaseAll();
+    }
+  }
+
+  private static Channel bindLocalServer(MultiThreadIoEventLoopGroup accepting, LocalAddress addr) {
+    return new ServerBootstrap()
+        .group(accepting)
+        .channel(LocalServerChannel.class)
+        .childHandler(
+            new ChannelInitializer<LocalChannel>() {
+              @Override
+              protected void initChannel(LocalChannel child) {
+                child.pipeline().addLast(new ChannelInboundHandlerAdapter());
+              }
+            })
+        .bind(addr)
+        .syncUninterruptibly()
+        .channel();
+  }
+
+  private static Channel connectLocal(MultiThreadIoEventLoopGroup group, LocalAddress address) {
+    return new Bootstrap()
+        .group(group)
+        .channel(LocalChannel.class)
+        .handler(new ChannelInboundHandlerAdapter())
+        .connect(address)
+        .syncUninterruptibly()
+        .channel();
+  }
+
+  private static ChannelOutboundHandlerAdapter outboundObserver(
+      AtomicInteger counter, AtomicLong firstWriteNs, CountDownLatch firstWriteLatch) {
+    return new ChannelOutboundHandlerAdapter() {
+      @Override
+      public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise)
+          throws Exception {
+        firstWriteNs.compareAndSet(0L, System.nanoTime());
+        counter.incrementAndGet();
+        firstWriteLatch.countDown();
+        super.write(ctx, msg, promise);
+      }
+    };
+  }
+
+  private static void closeQuietly(Channel... channels) {
+    for (Channel ch : channels) {
+      if (ch != null) {
+        ch.close().syncUninterruptibly();
+      }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void testAccountRegistryMixedCaseQuotaEnforcement() throws Exception {
+    AccountRegistry registry = new AccountRegistry();
+    String t1 = registry.issue("local-game", "alice");
+    String t2 = registry.issue("local-game", "Alice");
+    String t3 = registry.issue("local-game", "ALICE");
+
+    Field awaitingField = AccountRegistry.class.getDeclaredField("awaiting");
+    awaitingField.setAccessible(true);
+    Map<String, ?> awaiting = (Map<String, ?>) awaitingField.get(registry);
+    Field outstandingField = AccountRegistry.class.getDeclaredField("outstanding");
+    outstandingField.setAccessible(true);
+    Map<String, Integer> outstanding = (Map<String, Integer>) outstandingField.get(registry);
+
+    check(awaiting.size() == 1, "AccountRegistry awaiting pool stays bounded at 1 across case variants");
+    check(outstanding.size() == 1, "AccountRegistry outstanding has single normalized key");
+    check(outstanding.getOrDefault("alice", 0) == 1, "AccountRegistry outstanding count <= perAccount (1)");
+    check(!registry.claim("local-game", "alice", t1), "evicted t1 cannot be claimed");
+    check(!registry.claim("local-game", "Alice", t2), "evicted t2 cannot be claimed");
+    check(registry.claim("local-game", "alice", t3), "latest t3 can be claimed case-insensitively");
+    check(awaiting.isEmpty() && outstanding.isEmpty(), "AccountRegistry empty after claiming t3");
+  }
+
+  private static void testMixedCaseCharacterDaoAndLauncherTicket(GameContext ctx, Path tempDir)
+      throws Exception {
+    String canonical = "AliceCaseTest";
+    String lower = "alicecasetest";
+    LauncherAccounts accounts = new LauncherAccounts(ctx.database());
+    accounts.register(canonical, "StrongPass1!");
+
+    GatewayHandler gatewayHandler = new GatewayHandler(ctx);
+    var gwChannel = new EmbeddedChannel();
+    try {
+      Session gwSession = new Session("gw-case", gwChannel, Stage.GATEWAY);
+      gatewayHandler.onPacket(gwSession, buildLogonPacket(lower, "StrongPass1!"));
+      check(!gwSession.isRevoked() && gwChannel.isOpen(), "GatewayHandler accepts lowercase login for mixed-case account");
+      check(canonical.equals(gwSession.account()), "GatewayHandler backfills canonical DB login 'AliceCaseTest'");
+    } finally {
+      gwChannel.finishAndReleaseAll();
+    }
+
+    CharacterDao.Character created =
+        ctx.characters().create(lower, 0, "AliceCaseHero", 1, 1, null, null);
+    check(created != null, "CharacterDao.create('alicecasetest', ...) matches canonical 'AliceCaseTest'");
+    check(
+        ctx.characters().listByLogin(lower).size() == 1,
+        "CharacterDao.listByLogin('alicecasetest') returns created character");
+    check(
+        ctx.characters().countVisible(lower) == 1,
+        "CharacterDao.countVisible('alicecasetest') returns 1");
+    check(
+        ctx.characters().findByName(lower, "AliceCaseHero") != null,
+        "CharacterDao.findByName('alicecasetest', ...) finds character");
+
+    Path keyFile = tempDir.resolve("launcher.key");
+    String controlSecret = "test-launcher-control-key-0123456789abcdef0123456789";
+    Files.writeString(keyFile, controlSecret, StandardCharsets.UTF_8);
+    int port;
+    try (ServerSocket socket = new ServerSocket(0)) {
+      port = socket.getLocalPort();
+    }
+    String prevKey = System.getProperty("jfzr.launcher.key");
+    String prevPort = System.getProperty("jfzr.launcher.port");
+    System.setProperty("jfzr.launcher.key", keyFile.toString());
+    System.setProperty("jfzr.launcher.port", Integer.toString(port));
+    try (LauncherApi ignored = new LauncherApi(ctx)) {
+      HttpClient client = HttpClient.newHttpClient();
+      HttpRequest loginReq =
+          HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/login"))
+              .header("X-JFZR-Control", controlSecret)
+              .POST(HttpRequest.BodyPublishers.ofString("account=" + lower + "&password=StrongPass1!"))
+              .build();
+      HttpResponse<String> loginRes = client.send(loginReq, HttpResponse.BodyHandlers.ofString());
+      check(loginRes.statusCode() == 200, "LauncherApi /api/login with lowercase returns 200");
+      check(
+          loginRes.body().contains("\"account\":\"" + canonical + "\""),
+          "LauncherApi /api/login returns canonical DB login");
+      String sessionToken = extractJsonString(loginRes.body(), "session");
+      check(!sessionToken.isEmpty(), "LauncherApi /api/login returned session token");
+
+      HttpRequest ticketReq =
+          HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/ticket"))
+              .header("X-JFZR-Control", controlSecret)
+              .POST(HttpRequest.BodyPublishers.ofString("session=" + sessionToken))
+              .build();
+      HttpResponse<String> ticketRes = client.send(ticketReq, HttpResponse.BodyHandlers.ofString());
+      check(ticketRes.statusCode() == 200, "LauncherApi /api/ticket returns 200 instead of 401");
+      String ticket = extractJsonString(ticketRes.body(), "ticket");
+      check(!ticket.isEmpty(), "LauncherApi /api/ticket returned ticket");
+      check(
+          LauncherApi.acceptNativeLogon(lower, ticket, false),
+          "LauncherApi.acceptNativeLogon accepts lowercase account for canonical ticket");
+    } finally {
+      restoreProperty("jfzr.launcher.key", prevKey);
+      restoreProperty("jfzr.launcher.port", prevPort);
+      Files.deleteIfExists(keyFile);
+    }
+  }
+
+  private static Packet buildLogonPacket(String account, String loginKey) {
+    PacketWriter w = new PacketWriter();
+    writeWide(w, account);
+    w.u16(1);
+    w.u16(0);
+    byte[] keyBytes = loginKey.getBytes(StandardCharsets.ISO_8859_1);
+    w.u16(keyBytes.length + 1);
+    w.bytes(keyBytes);
+    w.u8(0);
+    w.u8(0);
+    w.u8(0);
+    w.u16(4);
+    w.bytes("sig".getBytes(StandardCharsets.ISO_8859_1));
+    w.u8(0);
+    return new Packet(28971, w.toByteArray());
+  }
+
+  private static String extractJsonString(String json, String key) {
+    String prefix = "\"" + key + "\":\"";
+    int start = json.indexOf(prefix);
+    if (start < 0) {
+      return "";
+    }
+    int from = start + prefix.length();
+    int end = json.indexOf('"', from);
+    return end > from ? json.substring(from, end) : "";
+  }
+
+  private static void restoreProperty(String key, String previous) {
+    if (previous == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, previous);
+    }
+  }
+
+  private static void putPendingWave(
+      StageWaveRuntime waves, StageGraph.Key key, ScheduledFuture<?> future) {
+    try {
+      Field field = StageWaveRuntime.class.getDeclaredField("pending");
+      field.setAccessible(true);
+      ((Map<StageGraph.Key, ScheduledFuture<?>>) field.get(waves)).put(key, future);
+    } catch (ReflectiveOperationException failure) {
+      throw new AssertionError("Failed to seed pending wave task", failure);
+    }
+  }
+
+  private static void testTakeoverRevokesPreIssuedSwitchTicket(Path parentDir) throws Exception {
+    String prevProp = System.getProperty("jfzr.gateway.pendingPerAccount");
+    System.setProperty("jfzr.gateway.pendingPerAccount", "4");
+    Path subDir = Files.createTempDirectory(parentDir, "takeover-ticket-");
+    var config = buildConfig(subDir.resolve("test.db"), subDir.toString());
+    var db = new Database(config.databasePath(), SoloBalance.VANILLA);
+    GameContext ctx = null;
+    var chA = new EmbeddedChannel();
+    var chB = new EmbeddedChannel();
+    var chReplay = new EmbeddedChannel();
+    var chBNext = new EmbeddedChannel();
+    try {
+      seedTempDb(db);
+      ctx = constructContext(config, db);
+      var handler = new GameHandler(ctx);
+      String account = "acct_takeover_revoke_ticket";
+
+      Session sA = registerGameSession(ctx, "tk-a", chA);
+      handler.onPacket(sA, issueSwitchPacket(ctx, account));
+      drainOutbound(chA);
+
+      // 会话 B 先从网关拿到合法登录票据，同时在线旧会话 A 预囤切频票据。
+      Packet packetB = issueSwitchPacket(ctx, account);
+      sA.identityFrameSent(true);
+      check(
+          SessionSelectionSync.onPacket(
+              ctx, sA, new Packet(OpcodeCatalog.OP_REQUEST_SWITCH_CHANNEL, new byte[0])),
+          "旧会话 A 预囤切频票据成功");
+      Packet hoardedByA = extractSwitchPacket(readOutboundPacket(chA, ctx.frameCodec()));
+
+      // 会话 B 使用网关票据顶号接管，必须在接管瞬间作废 A 预囤的旧票据。
+      Session sB = registerGameSession(ctx, "tk-b", chB);
+      handler.onPacket(sB, packetB);
+      check(sA.isRevoked() && !chA.isOpen(), "顶号后旧会话 A 被撤销并关闭");
+      check(!sB.isRevoked() && chB.isOpen(), "顶号后合法新会话 B 保持活跃");
+      drainOutbound(chB);
+
+      Session replayA = registerGameSession(ctx, "tk-replay-a", chReplay);
+      handler.onPacket(replayA, hoardedByA);
+      check(replayA.isRevoked() && !chReplay.isOpen(), "旧会话 A 预囤票据已被即时作废，无法反踢 B");
+      check(!sB.isRevoked() && chB.isOpen(), "合法新会话 B 不受作废票据重放影响");
+      check(ctx.sessions().isActiveAccountOwner(sB), "账号所有权仍归属会话 B");
+
+      // 合法会话 B 申请正常切频后，被驱逐旧会话 A 的延迟 onDisconnect 不得误删 B 的新票据。
+      sB.identityFrameSent(true);
+      check(
+          SessionSelectionSync.onPacket(
+              ctx, sB, new Packet(OpcodeCatalog.OP_REQUEST_SWITCH_CHANNEL, new byte[0])),
+          "会话 B 正常申请切频票据");
+      Packet nextForB = extractSwitchPacket(readOutboundPacket(chB, ctx.frameCodec()));
+
+      ctx.sessions().remove(sA);
+      handler.onDisconnect(sA);
+
+      Session sBNext = registerGameSession(ctx, "tk-b-next", chBNext);
+      handler.onPacket(sBNext, nextForB);
+      check(!sBNext.isRevoked() && chBNext.isOpen(), "旧会话 A 延迟断连不得误吊销会话 B 的新切频票据");
+
+      ctx.sessions().remove(replayA);
+      ctx.sessions().remove(sB);
+      ctx.sessions().remove(sBNext);
+      handler.onDisconnect(sBNext);
+    } finally {
+      if (prevProp == null) {
+        System.clearProperty("jfzr.gateway.pendingPerAccount");
+      } else {
+        System.setProperty("jfzr.gateway.pendingPerAccount", prevProp);
+      }
+      chA.finishAndReleaseAll();
+      chB.finishAndReleaseAll();
+      chReplay.finishAndReleaseAll();
+      chBNext.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        db.close();
+      }
+      deleteTempDb(subDir);
     }
   }
 }
