@@ -186,12 +186,19 @@ public final class MonsterAiBrain {
       return null;
     }
     long eventNowMs = clampEventTime(nowMs);
+    boolean passiveState = state == State.IDLE || state == State.PATROL;
+    boolean inLeashCooldown = isInLeashCooldown(eventNowMs);
+    if (passiveState && returningHome) {
+      if (inLeashCooldown) {
+        hp = Math.max(1.0, hp - amount);
+      }
+      return null;
+    }
     hp = Math.max(0.0, hp - amount);
     if (hp <= 0.0) {
       return transition(State.DEAD, eventNowMs);
     }
-    boolean passiveState = state == State.IDLE || state == State.PATROL;
-    if (passiveState && (isInLeashCooldown(eventNowMs) || returningHome)) {
+    if (passiveState && inLeashCooldown) {
       return null;
     }
     AiEvent enrageEvent = checkBossEnrage(eventNowMs);
@@ -226,10 +233,19 @@ public final class MonsterAiBrain {
   }
 
   public AiEvent applyDamage(int attackerSerial, double amount, long nowMs) {
-    if (state != State.DEAD && Double.isFinite(amount) && amount > 0.0) {
+    if (state == State.DEAD || !Double.isFinite(amount) || amount <= 0.0) {
+      return null;
+    }
+    long eventNowMs = clampEventTime(nowMs);
+    if (!isPassiveDamageSuppressed(eventNowMs)) {
       addThreat(attackerSerial, amount);
     }
     return applyDamage(amount, nowMs);
+  }
+
+  private boolean isPassiveDamageSuppressed(long eventNowMs) {
+    boolean passiveState = state == State.IDLE || state == State.PATROL;
+    return passiveState && (isInLeashCooldown(eventNowMs) || returningHome);
   }
 
   public void addThreat(int targetSerial, double amount) {
@@ -801,6 +817,7 @@ public final class MonsterAiBrain {
       interruptWindow = false;
       counterWindow = false;
       currentSkillId = "";
+      clearThreat();
     }
   }
 
