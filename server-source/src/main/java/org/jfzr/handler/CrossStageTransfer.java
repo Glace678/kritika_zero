@@ -426,12 +426,15 @@ final class CrossStageTransfer {
     long previousCharacterId = session.characterId();
     String nextRunId = toVillage ? null : UUID.randomUUID().toString();
     StageLifecycleRouter.resetRunCombatState(session, toVillage, nextRunId);
+    session.loadRound(0);
+    session.tutorialASent(false);
+    session.round1TailSent(false);
+    session.postEnterSent(false);
     session.nextStageEntry(false);
     session.identityFrameSent(false);
     session.currentStage(dest.stageId());
     session.villageEntry(toVillage);
     session.pendingVillageReturn(null);
-    session.nextStageEntry(false);
     session.entrySector(dest.sectorId());
     session.pendingSectorName(null);
     session.pendingSectorTail(null);
@@ -449,14 +452,9 @@ final class CrossStageTransfer {
       session.stageRoom().combat().enterSectorAfterGate(session, dest.sectorId());
       session.combatBossSector(game.ctx.stageInfos().bossSector(dest.stageId(), dest.sectorId()));
       session.sectorResetStage(dest.stageId());
-      session.loadRound(0);
-      session.tutorialASent(false);
-      session.round1TailSent(false);
-      session.postEnterSent(false);
       session.pendingLoadEndBody(
           CombatHandler.buildChangeSectorLoadEnd(
               session.playerSerial(), s[0], s[1], s[2], s[3], 0.0F, s[4]));
-      session.pendingSectorName(null);
     }
     MonsterLootSync.purgeRunIfChanged(game.ctx, previousCharacterId, previousRunId, nextRunId);
     if (session.gate() != null) {
