@@ -263,12 +263,12 @@ public final class P12KriPetEventRegression {
     GrowthState afterEarly = P12KriPetEventService.loadGrowthState(dao, alice.characterId(), 1);
     check(afterEarly.stage() == 0 && afterEarly.exp() == 50, "state unchanged after premature evolve");
 
-    // Overfeed PetIndex=1 with 2 cards (50 + 100 -> capped at 100)
+    // Overfeed PetIndex=1 with 2 cards (50/100 only needs 1 card -> caps at 100, preserves 1 card)
     Map<String, Object> feedCap = dispatchAndDecode(database, alice, OP_FEED, feedBody(1, 2));
     check(asInt(feedCap, "Result") == P12KriPetEventService.RESULT_OK, "overfeed succeeds and caps");
     check(asInt(feedCap, "ResultExp") == 100, "exp capped at stage max_exp=100");
     check(asInt(feedCap, "MaxExp") == 100, "max_exp stays 100");
-    check(countExpCards(database, alice.characterId()) == 0, "remaining 2 cards deducted across stacks");
+    check(countExpCards(database, alice.characterId()) == 1, "only 1 needed card deducted, 1 excess preserved");
 
     // Feeding when already full rejected without consuming cards
     addExpCards(database, alice.characterId(), 2);
@@ -276,7 +276,7 @@ public final class P12KriPetEventRegression {
     check(
         asInt(alreadyFull, "Result") == P12KriPetEventService.RESULT_EXP_ALREADY_FULL,
         "feeding full pet rejected");
-    check(countExpCards(database, alice.characterId()) == 2, "cards not consumed when exp already full");
+    check(countExpCards(database, alice.characterId()) == 3, "cards not consumed when exp already full");
   }
 
   private static void verifyEvolutionCurveAndMaxStage(
@@ -828,6 +828,69 @@ public final class P12KriPetEventRegression {
     }
   }
 
+  private static void verifySlotZeroIsolationAndOnDemandDeduction(Path tempDir) throws Exception {
+    Path slotZeroDbPath = tempDir.resolve("kripet-slot-zero.db");
+    try (Database database = new Database(slotZeroDbPath.toString())) {
+      try {
+        seedInventoryTable(database);
+        try (Connection connection = database.open();
+            Statement statement = connection.createStatement()) {
+          statement.execute(
+              "CREATE TABLE IF NOT EXISTS p9_explore_pet_binding ("
+                  + "owner INTEGER NOT NULL,"
+                  + "slot INTEGER NOT NULL,"
+                  + "pet_id TEXT NOT NULL,"
+                  + "pet_serial INTEGER NOT NULL,"
+                  + "repeat_count INTEGER NOT NULL DEFAULT 0,"
+                  + "PRIMARY KEY(owner, slot))");
+        }
+        Session frank = makeSession(206, "KriPetFrank");
+        P12WaveStateDao dao =
+            new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
+        P12EventConfigStore.configureWindow(dao, P12KriPetEventService.EVENT_KEY, true, 0L, 0L);
+
+        // Bind a collection-only pet (pet_serial = 0) in expedition for the same character
+        try (Connection connection = database.open();
+            PreparedStatement ps =
+                connection.prepareStatement(
+                    "INSERT INTO p9_explore_pet_binding(owner, slot, pet_id, pet_serial, repeat_count) "
+                        + "VALUES (?, 0, 'Pet_Collection_Zero', 0, 0)")) {
+          ps.setInt(1, frank.characterId());
+          ps.executeUpdate();
+        }
+        addExpCards(database, frank.characterId(), 5);
+
+        // Bulk overfeed petIndex=0 with 5 cards when stage 0 needs only 2 cards (100 / 50)
+        Map<String, Object> feedSlotZero =
+            dispatchAndDecode(database, frank, OP_FEED, feedBody(0, 5));
+        check(
+            asInt(feedSlotZero, "Result") == P12KriPetEventService.RESULT_OK,
+            "petIndex=0 feed not blocked by pet_serial=0 collection expedition");
+        check(asInt(feedSlotZero, "ResultExp") == 100, "petIndex=0 exp capped at 100");
+        check(
+            countExpCards(database, frank.characterId()) == 3,
+            "bulk overfeed on petIndex=0 deducts only 2 needed cards and preserves 3");
+
+        // Evolve petIndex=0 must also succeed while pet_serial=0 collection expedition is active
+        Map<String, Object> evolveSlotZero =
+            dispatchAndDecode(database, frank, OP_EVOLVE, evolveBody(0));
+        check(
+            asInt(evolveSlotZero, "Result") == P12KriPetEventService.RESULT_OK,
+            "petIndex=0 evolve not blocked by pet_serial=0 collection expedition");
+        GrowthState slotZeroAfter = P12KriPetEventService.loadGrowthState(dao, frank.characterId(), 0);
+        check(
+            slotZeroAfter.stage() == 1 && slotZeroAfter.exp() == 0 && slotZeroAfter.maxExp() == 250,
+            "petIndex=0 evolved to stage 1");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(database);
+      }
+    } finally {
+      Files.deleteIfExists(slotZeroDbPath);
+      Files.deleteIfExists(Path.of(slotZeroDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(slotZeroDbPath + "-shm"));
+    }
+  }
+
   private static void seedFullRewardSchema(Database database, int characterId) throws Exception {
     try (Connection conn = database.open();
         Statement st = conn.createStatement()) {
@@ -901,6 +964,7 @@ public final class P12KriPetEventRegression {
       verifyReloginAndRollback(dbPath);
       verifyRealEvolutionRewardAndFullBagRollback(tempDir);
       verifySlotExpireAndExpeditionHardening(tempDir);
+      verifySlotZeroIsolationAndOnDemandDeduction(tempDir);
       System.out.println("{\"p12KriPetAssertions\":" + assertions.get() + ",\"status\":\"PASS\"}");
     } finally {
       Files.deleteIfExists(dbPath);

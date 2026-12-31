@@ -1038,12 +1038,24 @@ public final class PetAndServantLifecycleService {
     validateFeedArgs(characterId, petSerial, foodItemId, foodCount, satietyGain, expGain);
     long now = nowEpochSeconds();
     PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
-    if (isPetInExpedition(connection, characterId, current.petId(), petSerial)) {
-      throw new LifecycleException(
-          Reason.PET_ON_EXPEDITION,
-          "Pet is currently bound to an active expedition: " + petSerial);
-    }
+    requireNotInExpedition(connection, characterId, current.petId(), petSerial);
     validatePetFoodItemInTx(connection, foodItemId);
+    boolean satietyFull = current.satiety() >= current.maxSatiety();
+    boolean maxLevel = current.level() >= rules.maxLevel();
+    if ((maxLevel && satietyFull)
+        || (expGain == 0L && satietyFull)
+        || (satietyGain == 0 && maxLevel)) {
+      throw new LifecycleException(
+          Reason.INVALID_ARGUMENT,
+          "Pet cannot benefit from feeding (level="
+              + current.level()
+              + ", satiety="
+              + current.satiety()
+              + "/"
+              + current.maxSatiety()
+              + "): "
+              + petSerial);
+    }
     deductInventoryItemInTx(connection, characterId, foodItemId, foodCount);
     return applyFeedStatsInTx(connection, current, satietyGain, expGain, now);
   }
@@ -1316,6 +1328,7 @@ public final class PetAndServantLifecycleService {
     }
     long now = nowEpochSeconds();
     PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
+    requireNotInExpedition(connection, characterId, current.petId(), petSerial);
     LevelProgress progress = applyExperience(current.level(), current.exp(), expGain);
     String sql =
         """
@@ -1804,11 +1817,7 @@ public final class PetAndServantLifecycleService {
     return inWriteTxn(
         connection -> {
           PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
-          if (isPetInExpedition(connection, characterId, current.petId(), petSerial)) {
-            throw new LifecycleException(
-                Reason.PET_ON_EXPEDITION,
-                "Pet is currently bound to an active expedition: " + petSerial);
-          }
+          requireNotInExpedition(connection, characterId, current.petId(), petSerial);
           touchPetUpdatedAtInTx(connection, characterId, petSerial, now);
           upsertTransformStateInTx(
               connection,
@@ -2967,22 +2976,27 @@ public final class PetAndServantLifecycleService {
   }
 
   private static String expeditionExistsExpr(Connection connection) throws SQLException {
+    String serialMatch =
+        "(b.pet_serial > 0 AND (b.pet_serial = p.pet_serial"
+            + " OR b.pet_serial = (p.pet_serial & 4294967295)))";
     if (hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "owner")
         && hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "pet_id")) {
       return "CASE WHEN EXISTS (SELECT 1 FROM p9_explore_pet_binding b "
           + "WHERE b.owner = p.character_id "
-          + "AND (b.pet_id = p.pet_id OR (b.pet_serial > 0 AND b.pet_serial = p.pet_serial))) "
-          + "THEN 1 ELSE 0 END ";
+          + "AND (b.pet_id = p.pet_id OR "
+          + serialMatch
+          + ")) THEN 1 ELSE 0 END ";
     }
     if (hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "character_id")) {
       return "CASE WHEN EXISTS (SELECT 1 FROM p9_explore_pet_binding b "
-          + "WHERE b.character_id = p.character_id "
-          + "AND b.pet_serial > 0 AND b.pet_serial = p.pet_serial) "
-          + "THEN 1 ELSE 0 END ";
+          + "WHERE b.character_id = p.character_id AND "
+          + serialMatch
+          + ") THEN 1 ELSE 0 END ";
     }
     return "CASE WHEN EXISTS (SELECT 1 FROM p9_explore_pet_binding b "
-        + "WHERE b.pet_serial > 0 AND b.pet_serial = p.pet_serial) "
-        + "THEN 1 ELSE 0 END ";
+        + "WHERE "
+        + serialMatch
+        + ") THEN 1 ELSE 0 END ";
   }
 
   private static boolean isPetInExpedition(Connection connection, long petSerial)
@@ -3002,10 +3016,19 @@ public final class PetAndServantLifecycleService {
         }
       }
     }
+    String activeClause =
+        hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "state")
+            ? " AND UPPER(COALESCE(state, '')) = 'ACTIVE'"
+            : "";
+    long low32 = petSerial & 0xFFFFFFFFL;
     String fallbackSql =
-        "SELECT 1 FROM p9_explore_pet_binding WHERE pet_serial > 0 AND pet_serial = ? LIMIT 1";
+        "SELECT 1 FROM p9_explore_pet_binding"
+            + " WHERE pet_serial > 0 AND (pet_serial = ? OR pet_serial = ?)"
+            + activeClause
+            + " LIMIT 1";
     try (PreparedStatement ps = connection.prepareStatement(fallbackSql)) {
       ps.setLong(1, petSerial);
+      ps.setLong(2, low32);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
       }
@@ -3021,6 +3044,7 @@ public final class PetAndServantLifecycleService {
         hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "state")
             ? " AND UPPER(COALESCE(state, '')) = 'ACTIVE'"
             : "";
+    long low32 = petSerial & 0xFFFFFFFFL;
     boolean hasPetId =
         hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "pet_id")
             && petId != null
@@ -3029,11 +3053,12 @@ public final class PetAndServantLifecycleService {
       return queryExpeditionMatch(
           connection,
           "SELECT 1 FROM p9_explore_pet_binding"
-              + " WHERE ((pet_serial > 0 AND pet_serial = ?)"
+              + " WHERE ((pet_serial > 0 AND (pet_serial = ? OR (owner_character_id = ? AND pet_serial = ?)))"
               + " OR (pet_serial = 0 AND owner_character_id = ? AND pet_id = ?))"
               + activeClause
               + " LIMIT 1",
           petSerial,
+          low32,
           characterId,
           petId);
     }
@@ -3041,11 +3066,12 @@ public final class PetAndServantLifecycleService {
       return queryExpeditionMatch(
           connection,
           "SELECT 1 FROM p9_explore_pet_binding"
-              + " WHERE ((pet_serial > 0 AND pet_serial = ?)"
+              + " WHERE ((pet_serial > 0 AND (pet_serial = ? OR (owner = ? AND pet_serial = ?)))"
               + " OR (owner = ? AND pet_id = ?))"
               + activeClause
               + " LIMIT 1",
           petSerial,
+          low32,
           characterId,
           petId);
     }
@@ -3053,34 +3079,38 @@ public final class PetAndServantLifecycleService {
       return queryExpeditionMatch(
           connection,
           "SELECT 1 FROM p9_explore_pet_binding"
-              + " WHERE ((pet_serial > 0 AND pet_serial = ?)"
+              + " WHERE ((pet_serial > 0 AND (pet_serial = ? OR (character_id = ? AND pet_serial = ?)))"
               + " OR (pet_serial = 0 AND character_id = ? AND pet_id = ?))"
               + activeClause
               + " LIMIT 1",
           petSerial,
+          low32,
           characterId,
           petId);
     }
     if (hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "character_id")) {
       String legacySql =
           "SELECT 1 FROM p9_explore_pet_binding"
-              + " WHERE character_id = ? AND pet_serial > 0 AND pet_serial = ?"
+              + " WHERE character_id = ? AND pet_serial > 0 AND (pet_serial = ? OR pet_serial = ?)"
               + activeClause
               + " LIMIT 1";
       try (PreparedStatement ps = connection.prepareStatement(legacySql)) {
         ps.setLong(1, characterId);
         ps.setLong(2, petSerial);
+        ps.setLong(3, low32);
         try (ResultSet rs = ps.executeQuery()) {
           return rs.next();
         }
       }
     }
     String fallbackSql =
-        "SELECT 1 FROM p9_explore_pet_binding WHERE pet_serial > 0 AND pet_serial = ?"
+        "SELECT 1 FROM p9_explore_pet_binding"
+            + " WHERE pet_serial > 0 AND (pet_serial = ? OR pet_serial = ?)"
             + activeClause
             + " LIMIT 1";
     try (PreparedStatement ps = connection.prepareStatement(fallbackSql)) {
       ps.setLong(1, petSerial);
+      ps.setLong(2, low32);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
       }
@@ -3088,12 +3118,19 @@ public final class PetAndServantLifecycleService {
   }
 
   private static boolean queryExpeditionMatch(
-      Connection connection, String sql, long petSerial, long characterId, String petId)
+      Connection connection,
+      String sql,
+      long petSerial,
+      long low32,
+      long characterId,
+      String petId)
       throws SQLException {
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setLong(1, petSerial);
       ps.setLong(2, characterId);
-      ps.setString(3, petId);
+      ps.setLong(3, low32);
+      ps.setLong(4, characterId);
+      ps.setString(5, petId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
       }

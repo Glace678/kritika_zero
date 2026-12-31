@@ -222,13 +222,22 @@ public final class P12KriPetEventService {
       rejectCode.set(RESULT_EXP_ALREADY_FULL);
       throw new BusinessRejectionException("kripet exp already at stage cap");
     }
+    int remainingExp = current.maxExp() - current.exp();
+    int neededCards =
+        (int) (((long) remainingExp + DEFAULT_CARD_EXP - 1L) / DEFAULT_CARD_EXP);
+    int effectiveCards = Math.min(request.cardCount(), neededCards);
     List<InventorySlotSync> syncedSlots = List.of();
     if (TradeModels.tableExists(connection, "character_inventory")) {
       syncedSlots =
           consumeExpCardsInTx(
-              connection, characterId, request.itemId(), request.cardCount(), rejectCode);
+              connection,
+              characterId,
+              request.itemId(),
+              request.cardCount(),
+              effectiveCards,
+              rejectCode);
     }
-    long gain = (long) request.cardCount() * DEFAULT_CARD_EXP;
+    long gain = (long) effectiveCards * DEFAULT_CARD_EXP;
     int cappedExp = (int) Math.min(current.maxExp(), current.exp() + gain);
     GrowthState next = new GrowthState(current.stage(), cappedExp, current.maxExp());
     upsertGrowthInTx(connection, characterId, request.petIndex(), next);
@@ -333,7 +342,8 @@ public final class P12KriPetEventService {
       Connection connection,
       int characterId,
       String itemId,
-      int needed,
+      int requested,
+      int effective,
       AtomicInteger rejectCode)
       throws SQLException {
     List<StackRow> stacks = queryExpCardStacks(connection, characterId, itemId);
@@ -341,12 +351,12 @@ public final class P12KriPetEventService {
     for (StackRow row : stacks) {
       owned += row.stackCount();
     }
-    if (owned < needed) {
+    if (owned < requested) {
       rejectCode.set(RESULT_INSUFFICIENT_EXP_CARD);
       throw new BusinessRejectionException("insufficient kripet exp cards");
     }
     List<InventorySlotSync> synced = new ArrayList<>();
-    int remaining = needed;
+    int remaining = effective;
     for (StackRow row : stacks) {
       if (remaining <= 0) {
         break;
@@ -481,7 +491,7 @@ public final class P12KriPetEventService {
 
   private static boolean isPetInExpedition(
       Connection connection, int characterId, int petIndex) throws SQLException {
-    if (!TradeModels.tableExists(connection, "p9_explore_pet_binding")) {
+    if (petIndex <= 0 || !TradeModels.tableExists(connection, "p9_explore_pet_binding")) {
       return false;
     }
     String ownerCol = null;
@@ -492,8 +502,10 @@ public final class P12KriPetEventService {
     }
     String sql =
         ownerCol != null
-            ? "SELECT 1 FROM p9_explore_pet_binding WHERE " + ownerCol + " = ? AND pet_serial = ? LIMIT 1"
-            : "SELECT 1 FROM p9_explore_pet_binding WHERE pet_serial = ? LIMIT 1";
+            ? "SELECT 1 FROM p9_explore_pet_binding WHERE "
+                + ownerCol
+                + " = ? AND pet_serial > 0 AND pet_serial = ? LIMIT 1"
+            : "SELECT 1 FROM p9_explore_pet_binding WHERE pet_serial > 0 AND pet_serial = ? LIMIT 1";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       if (ownerCol != null) {
         statement.setInt(1, characterId);

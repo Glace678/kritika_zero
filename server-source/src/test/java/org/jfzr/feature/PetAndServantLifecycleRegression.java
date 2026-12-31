@@ -435,6 +435,7 @@ public final class PetAndServantLifecycleRegression {
     // 9. Read-only SQLite connection (?mode=ro) projection check: must perform zero writes
     verifyReadOnlyConnectionProjection(dbFile, rules);
     verifyHardenedItemPredicates(rules, clock);
+    verifyLoop25MutexAndFeedHardening(rules, clock);
 
     System.out.println(
         "PetAndServantLifecycleRegression PASS: hatch, feed, rollback, evolve, transform state,"
@@ -727,6 +728,160 @@ public final class PetAndServantLifecycleRegression {
       Files.deleteIfExists(hardenedDb);
       Files.deleteIfExists(Path.of(hardenedDb + "-wal"));
       Files.deleteIfExists(Path.of(hardenedDb + "-shm"));
+    }
+  }
+
+  private static void verifyLoop25MutexAndFeedHardening(LifecycleRules rules, MutableClock clock)
+      throws Exception {
+    Path loop25Db = Files.createTempFile("p19-loop25-mutex-feed-", ".db");
+    try (Database db = new Database(loop25Db.toString(), SoloBalance.VANILLA)) {
+      bootstrapSupportingTables(db);
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            """
+            CREATE TABLE IF NOT EXISTS p4_account_collection (
+              account_id INTEGER NOT NULL,
+              category TEXT NOT NULL,
+              collection_id TEXT NOT NULL,
+              PRIMARY KEY (account_id, category, collection_id)
+            )
+            """);
+        st.execute(
+            """
+            CREATE TABLE IF NOT EXISTS p9_explore_pet_binding (
+              owner INTEGER NOT NULL,
+              slot INTEGER NOT NULL,
+              pet_id TEXT NOT NULL,
+              pet_serial INTEGER NOT NULL,
+              repeat_count INTEGER NOT NULL DEFAULT 0,
+              PRIMARY KEY (owner, slot)
+            )
+            """);
+      }
+      PetAndServantLifecycleService service = new PetAndServantLifecycleService(db, rules);
+      PetAndServantLifecycleService.ensureSchema(db);
+
+      // 1) Collection expedition (pet_serial = 0) blocks isPetInExpeditionInTx, addExperienceInTx, setPetTalent
+      long colPetSerial = 950001L;
+      service.hatchOrAdoptPet(CHAR_A, colPetSerial, "Pet_Col_Alpha", 50, 100, "Shape_Col");
+      try (Connection conn = db.open();
+          PreparedStatement ps =
+              conn.prepareStatement(
+                  "INSERT INTO p9_explore_pet_binding(owner, slot, pet_id, pet_serial, repeat_count)"
+                      + " VALUES (?, 0, 'Pet_Col_Alpha', 0, 0)")) {
+        ps.setLong(1, CHAR_A);
+        ps.executeUpdate();
+      }
+      try (Connection conn = db.open()) {
+        require(
+            PetAndServantLifecycleService.isPetInExpeditionInTx(conn, colPetSerial),
+            "2-arg isPetInExpeditionInTx detects collection expedition (pet_serial=0)");
+      }
+      expectFailure(
+          () -> service.addExperience(CHAR_A, colPetSerial, 50L),
+          Reason.PET_ON_EXPEDITION,
+          "addExperience blocked during collection expedition");
+      expectFailure(
+          () -> service.setPetTalent(CHAR_A, colPetSerial, "Talent_Blocked"),
+          Reason.PET_ON_EXPEDITION,
+          "setPetTalent blocked during collection expedition");
+      PetInstance colUnchanged = service.getPet(CHAR_A, colPetSerial).orElseThrow();
+      require(
+          colUnchanged.level() == 1 && colUnchanged.exp() == 0L && colUnchanged.talentData().isEmpty(),
+          "collection expedition pet unchanged after blocked ops");
+
+      // 2) High-32-bit non-zero pet serial bound via low-32-bit truncated pet_serial in expedition
+      long low32 = 7777L;
+      long high64Serial = (1L << 32) | low32;
+      service.hatchOrAdoptPet(CHAR_A, high64Serial, "Pet_High64_Beta", 50, 100, "Shape_High64");
+      try (Connection conn = db.open();
+          PreparedStatement ps =
+              conn.prepareStatement(
+                  "INSERT INTO p9_explore_pet_binding(owner, slot, pet_id, pet_serial, repeat_count)"
+                      + " VALUES (?, 1, 'Pet_Other_Template', ?, 0)")) {
+        ps.setLong(1, CHAR_A);
+        ps.setLong(2, low32);
+        ps.executeUpdate();
+      }
+      try (Connection conn = db.open()) {
+        require(
+            PetAndServantLifecycleService.isPetInExpeditionInTx(conn, high64Serial),
+            "2-arg isPetInExpeditionInTx detects low-32-bit truncated expedition binding");
+      }
+      require(
+          service.queryPetProjection(CHAR_A, high64Serial).orElseThrow().onExpedition(),
+          "projection detects low-32-bit truncated expedition binding");
+      expectFailure(
+          () -> service.addExperience(CHAR_A, high64Serial, 50L),
+          Reason.PET_ON_EXPEDITION,
+          "addExperience blocked on low-32-bit truncated expedition binding");
+      expectFailure(
+          () -> service.setPetTalent(CHAR_A, high64Serial, "Talent_Blocked64"),
+          Reason.PET_ON_EXPEDITION,
+          "setPetTalent blocked on low-32-bit truncated expedition binding");
+
+      // 3) 64-bit item_serial_hi validation in matchesInventorySerialOrCollectionOnly
+      long hiPart = 3L;
+      long loPart = 12345L;
+      long fullInvSerial = (hiPart << 32) | loPart;
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO p4_account_collection VALUES(7001, 'SERVANT', 'Servant_Hi64')");
+        st.execute(
+            "INSERT INTO character_inventory("
+                + "character_id, slot_index, item_serial, item_serial_hi, item_id, stack_count, equipped, tab)"
+                + " VALUES (1001, 20, "
+                + loPart
+                + ", "
+                + hiPart
+                + ", 'Servant_Hi64', 1, 0, 6)");
+      }
+      expectFailure(
+          () -> service.mountServant(CHAR_A, "Servant_Hi64", loPart),
+          Reason.SERVANT_NOT_AUTHORIZED,
+          "truncated low-32-bit serial rejected when item_serial_hi is non-zero");
+      ServantRideState hi64Mount = service.mountServant(CHAR_A, "Servant_Hi64", fullInvSerial);
+      require(
+          hi64Mount.riding() && hi64Mount.servantSerial() == fullInvSerial,
+          "full 64-bit (item_serial_hi << 32 | item_serial) mounts cleanly");
+      service.dismountServant(CHAR_A);
+
+      // 4) Max-level & max-satiety feed rejection with 0 inventory food loss
+      long feedPetSerial = 950003L;
+      service.hatchOrAdoptPet(CHAR_A, feedPetSerial, "Pet_Feed_Guard", 100, 100, "Shape_Feed");
+      insertInventoryStack(db, CHAR_A, 30, FOOD_ITEM_ID, 5);
+
+      // Below max level, full satiety, expGain == 0 -> rejected with 0 food loss
+      expectFailure(
+          () -> service.feedPet(CHAR_A, feedPetSerial, FOOD_ITEM_ID, 1, 10, 0L),
+          Reason.INVALID_ARGUMENT,
+          "expGain==0 with full satiety rejected without deducting food");
+      require(countInventoryItem(db, CHAR_A, FOOD_ITEM_ID) == 5, "food untouched on no-benefit feed");
+
+      // Below max level, full satiety, expGain > 0 -> succeeds (still gains exp)
+      PetInstance fedForExp = service.feedPet(CHAR_A, feedPetSerial, FOOD_ITEM_ID, 1, 10, 50L);
+      require(fedForExp.exp() == 50L, "non-max pet with full satiety can still gain exp");
+      require(countInventoryItem(db, CHAR_A, FOOD_ITEM_ID) == 4, "1 food consumed for exp gain");
+
+      // Level up to maxLevel (5) with full satiety (100/100) -> feed rejected with 0 food loss
+      PetInstance maxed = service.addExperience(CHAR_A, feedPetSerial, 2000L);
+      require(maxed.level() == rules.maxLevel() && maxed.satiety() == 100, "pet is max level & full satiety");
+      expectFailure(
+          () -> service.feedPet(CHAR_A, feedPetSerial, FOOD_ITEM_ID, 2, 20, 100L),
+          Reason.INVALID_ARGUMENT,
+          "max-level and max-satiety pet feed rejected");
+      require(countInventoryItem(db, CHAR_A, FOOD_ITEM_ID) == 4, "0 food deducted on max-level full-satiety reject");
+
+      // Max level with non-full satiety -> feeding with satietyGain > 0 still succeeds
+      service.consumeSatiety(CHAR_A, feedPetSerial, 30);
+      PetInstance refed = service.feedPet(CHAR_A, feedPetSerial, FOOD_ITEM_ID, 1, 20, 0L);
+      require(refed.satiety() == 90, "max-level pet with < max satiety can still restore satiety");
+      require(countInventoryItem(db, CHAR_A, FOOD_ITEM_ID) == 3, "1 food consumed for satiety restore");
+    } finally {
+      Files.deleteIfExists(loop25Db);
+      Files.deleteIfExists(Path.of(loop25Db + "-wal"));
+      Files.deleteIfExists(Path.of(loop25Db + "-shm"));
     }
   }
 
