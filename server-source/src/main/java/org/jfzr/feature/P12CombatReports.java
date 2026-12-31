@@ -422,28 +422,8 @@ public final class P12CombatReports {
         }
         clearAwakeningAndSpecialAttack(db, session, nowMs);
       }
-      case OP_RENEW_SECTOR -> {
-        state.sectorRenewals++;
-        state.activeProjectiles.clear();
-        if (session != null && session.playerSerial() > 0) {
-          buffs.removeFloorsByOwner(session.playerSerial());
-        }
-        if (db != null) {
-          StageG12LifecycleBridge.onSectorRenewed(db, session, state.sectorRenewals);
-        }
-        clearAwakeningAndSpecialAttack(db, session, nowMs);
-      }
-      case OP_STAGE_FAIL -> {
-        state.stageFailed = true;
-        if (session != null && session.playerSerial() > 0) {
-          buffs.detachAll(session.playerSerial(), false, nowMs);
-          buffs.removeFloorsByOwner(session.playerSerial());
-        }
-        if (db != null) {
-          StageG12LifecycleBridge.onStageEnded(db, session);
-        }
-        clearAwakeningAndSpecialAttack(db, session, nowMs);
-      }
+      case OP_RENEW_SECTOR -> applyRenewSector(db, session, state, buffs, nowMs);
+      case OP_STAGE_FAIL -> applyStageFail(db, session, state, buffs, nowMs);
       case OP_UPDATE_DPS -> state.dpsUpdates++;
 
       case OP_STOP_POPUP_SCORE -> state.popupScoreActive = false;
@@ -482,16 +462,29 @@ public final class P12CombatReports {
     return session != null && !session.villageEntry() && session.combatPlayerHp() == 0.0;
   }
 
+  public static boolean isStageFailedForCurrentRun(Session session) {
+    if (!isInActiveDungeon(session)) {
+      return false;
+    }
+    ActorReportState state = stateOf(session);
+    syncDungeonRunState(session, state);
+    return state.stageFailed && session.dungeonRunId().equals(state.activeDungeonRunId);
+  }
+
   private static void syncDungeonRunState(Session session, ActorReportState state) {
     String runId = session.dungeonRunId();
     if (state.activeDungeonRunId != null && !state.activeDungeonRunId.equals(runId)) {
       state.stageFailed = false;
+      state.rebirthAuthorized = false;
     }
     state.activeDungeonRunId = runId;
   }
 
   private static void applyRenewSector(
       Database db, Session session, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
+    if (session != null && session.playerSerial() > 0 && buffs != null) {
+      buffs.removeFloorsByOwner(session.playerSerial());
+    }
     if (!isInActiveDungeon(session)) {
       return;
     }
@@ -501,7 +494,6 @@ public final class P12CombatReports {
     }
     state.sectorRenewals++;
     state.activeProjectiles.clear();
-    clearOwnerFloors(session, buffs, nowMs);
     if (db != null) {
       StageG12LifecycleBridge.onSectorRenewed(db, session, state.sectorRenewals);
     }
@@ -509,7 +501,11 @@ public final class P12CombatReports {
   }
 
   private static void applyStageFail(
-      Database db, Session session, ActorReportState state, long nowMs) {
+      Database db, Session session, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
+    if (session != null && session.playerSerial() > 0 && buffs != null) {
+      buffs.detachAll(session.playerSerial(), false, nowMs);
+      buffs.removeFloorsByOwner(session.playerSerial());
+    }
     if (!isInActiveDungeon(session)) {
       return;
     }

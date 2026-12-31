@@ -22,7 +22,7 @@ public final class ReviveSync {
         || clientSession.playerSerial() == 0
         || clientSession.combatPlayerHp() != 0
         || clientSession.stageRoom().combat().settlementDone()
-        || P12CombatReports.stateOf(clientSession).stageFailed) {
+        || P12CombatReports.isStageFailedForCurrentRun(clientSession)) {
       return;
     }
 
@@ -61,7 +61,6 @@ public final class ReviveSync {
       ReviveDao.Receipt receipt) {
     P12CombatReports.authorizeRebirth(clientSession);
     long remaining = (long) receipt.freeLeft() + receipt.daily() + receipt.owned();
-    P12CombatReports.authorizeRebirth(clientSession);
     ctx.sendRaw(
         clientSession,
         new Packet(

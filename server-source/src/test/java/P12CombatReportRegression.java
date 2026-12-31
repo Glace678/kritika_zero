@@ -2350,6 +2350,84 @@ public final class P12CombatReportRegression {
           check(
               stonesAfterSettle[0] == stonesBefore[0] && stonesAfterSettle[1] == stonesBefore[1],
               "副本已结算态不扣减复活石");
+
+          // 5. 跨局复位：run-revive-failed 失败拦截后切换至新局 run-revive-next，直接调用 ReviveSync.handle 应自动复位并成功复活
+          failedStagePlayer.equipmentSnapshot(emptyEquip);
+          failedStagePlayer.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
+          failedStagePlayer.scenePosition(new float[] {100f, 0f, 100f});
+          failedStagePlayer.dungeonRunId("run-revive-next");
+          failedStagePlayer.combatPlayerHp(0.0);
+          failedStagePlayer.stageRoom().metrics().hitTaken(true);
+          check(
+              P12CombatReports.stateOf(failedStagePlayer).stageFailed,
+              "切换新局后在首次局同步前旧 stageFailed 仍残留");
+          ReviveSync.handle(ctx, failedStagePlayer, reviveRequestBody("ReviveHero"));
+          check(
+              !P12CombatReports.stateOf(failedStagePlayer).stageFailed
+                  && "run-revive-next".equals(P12CombatReports.stateOf(failedStagePlayer).activeDungeonRunId),
+              "ReviveSync.handle 触发局代次同步并清除旧局 stageFailed");
+          check(failedStagePlayer.combatPlayerHp() > 0.0, "跨局重开新副本后复活恢复权威血量");
+          check(P12CombatReports.stateOf(failedStagePlayer).rebirthAuthorized, "跨局新副本复活签发凭证");
+          check(
+              queryReviveHistoryCount(db, 1) == historyBefore + 1,
+              "跨局新副本复活正常扣减并写入复活历史");
+          failedStagePlayer.dungeonRunId("run-revive-third");
+          check(
+              !P12CombatReports.isStageFailedForCurrentRun(failedStagePlayer)
+                  && !P12CombatReports.stateOf(failedStagePlayer).rebirthAuthorized,
+              "再次切换新局时自动复位上一局遗留的 rebirthAuthorized");
+
+          // 6. 非活跃态隔离：null dungeonRunId 与城镇态 OP_STAGE_FAIL 不得污染 stageFailed 或阻断后续新局复活
+          Session inactiveFailPlayer = new Session("p12-inactive-stage-fail", ch, Stage.GAME);
+          try {
+            inactiveFailPlayer.characterId(1);
+            inactiveFailPlayer.account("revive_acc");
+            inactiveFailPlayer.playerSerial(714);
+            inactiveFailPlayer.equipmentSnapshot(emptyEquip);
+            inactiveFailPlayer.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
+            inactiveFailPlayer.scenePosition(new float[] {100f, 0f, 100f});
+
+            inactiveFailPlayer.villageEntry(false);
+            inactiveFailPlayer.dungeonRunId(null);
+            P12CombatReports.handle(
+                db, inactiveFailPlayer, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), null, null);
+            check(!P12CombatReports.stateOf(inactiveFailPlayer).stageFailed, "null dungeonRunId 的 OP_STAGE_FAIL 不置位 stageFailed");
+
+            inactiveFailPlayer.villageEntry(true);
+            inactiveFailPlayer.dungeonRunId("run-town-fake");
+            P12CombatReports.handle(
+                db, inactiveFailPlayer, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), null, null);
+            check(!P12CombatReports.stateOf(inactiveFailPlayer).stageFailed, "城镇态 OP_STAGE_FAIL 不置位 stageFailed");
+            check(!P12CombatReports.isStageFailedForCurrentRun(inactiveFailPlayer), "城镇态 isStageFailedForCurrentRun 返回 false");
+
+            int historyBeforeInactiveRun = queryReviveHistoryCount(db, 1);
+            inactiveFailPlayer.villageEntry(false);
+            inactiveFailPlayer.dungeonRunId("run-after-inactive-fail");
+            inactiveFailPlayer.combatPlayerHp(0.0);
+            inactiveFailPlayer.stageRoom().metrics().hitTaken(true);
+            ReviveSync.handle(ctx, inactiveFailPlayer, reviveRequestBody("ReviveHero"));
+            check(inactiveFailPlayer.combatPlayerHp() > 0.0, "非活跃态伪造 OP_STAGE_FAIL 后新副本复活不受影响");
+            check(
+                queryReviveHistoryCount(db, 1) == historyBeforeInactiveRun + 1,
+                "非活跃态伪造 OP_STAGE_FAIL 后新副本复活正常记录扣减");
+          } finally {
+            P12CombatReports.clearState(inactiveFailPlayer);
+          }
+
+          // 7. 静态校验 ReviveSync.publishReviveSuccess 仅调用一次 authorizeRebirth
+          Path reviveSyncSource = Path.of("server-source/src/main/java/org/jfzr/game/ReviveSync.java");
+          if (!Files.exists(reviveSyncSource)) {
+            reviveSyncSource = Path.of("src/main/java/org/jfzr/game/ReviveSync.java");
+          }
+          if (Files.exists(reviveSyncSource)) {
+            String src = Files.readString(reviveSyncSource, StandardCharsets.UTF_8);
+            int methodStart = src.indexOf("publishReviveSuccess(");
+            check(methodStart >= 0, "ReviveSync.java 包含 publishReviveSuccess");
+            String body = src.substring(methodStart);
+            int firstCall = body.indexOf("P12CombatReports.authorizeRebirth(");
+            int secondCall = firstCall >= 0 ? body.indexOf("P12CombatReports.authorizeRebirth(", firstCall + 1) : -1;
+            check(firstCall >= 0 && secondCall < 0, "publishReviveSuccess 仅调用一次 authorizeRebirth");
+          }
         }
       }
     } finally {
