@@ -19,13 +19,19 @@ import java.sql.ResultSet;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.StringJoiner;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import java.util.function.LongSupplier;
+import org.jfzr.data.Database;
 import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.game.GameContext;
 import org.jfzr.session.SessionManager;
@@ -36,16 +42,29 @@ public final class LauncherApi implements AutoCloseable {
   public static final String ADMIN_TOKEN_HEADER = "X-JFZR-Admin-Token";
   public static final String ADMIN_TOKEN_PROP = "jfzr.launcher.adminToken";
   public static final String ADMIN_TOKEN_ENV = "JFZR_LAUNCHER_ADMIN_TOKEN";
+  public static final int MAX_BACKOFF_ENTRIES = 4096;
+  public static final int ACCOUNT_FAILURE_THRESHOLD = 5;
+  public static final int IP_FAILURE_THRESHOLD = 15;
+  public static final long BASE_BACKOFF_MS = 2_000L;
+  public static final long MAX_BACKOFF_MS = 60_000L;
+  public static final long BACKOFF_IDLE_TTL_MS = 15 * 60_000L;
+  private static final int AUTH_CONCURRENCY_PERMITS = 2;
 
   private static final Logger log = LoggerFactory.getLogger(LauncherApi.class);
   private static final SecureRandom RANDOM = new SecureRandom();
   private static volatile LauncherApi active;
   private final HttpServer server;
   private final ExecutorService executor = Executors.newFixedThreadPool(4);
-  private final GameContext ctx;
+  private final Database db;
   private final String secret;
+  private final GameContext ctx;
   private final String adminToken;
   private final Runnable shutdownAction;
+  private final LongSupplier clockMillis;
+  private final Semaphore authSlots = new Semaphore(AUTH_CONCURRENCY_PERMITS);
+  private final BackoffTable ipBackoff = new BackoffTable(MAX_BACKOFF_ENTRIES, IP_FAILURE_THRESHOLD);
+  private final BackoffTable accountBackoff =
+      new BackoffTable(MAX_BACKOFF_ENTRIES, ACCOUNT_FAILURE_THRESHOLD);
   private final ConcurrentMap<String, LauncherApi.Credential> sessions = new ConcurrentHashMap<>();
   private final ConcurrentMap<String, LauncherApi.Credential> tickets = new ConcurrentHashMap<>();
   private final ConcurrentMap<String, String> localLaunches = new ConcurrentHashMap<>();
@@ -55,7 +74,30 @@ public final class LauncherApi implements AutoCloseable {
   }
 
   public LauncherApi(GameContext inputCtx, Runnable shutdownAction) throws Exception {
+    this(
+        Objects.requireNonNull(inputCtx, "ctx"),
+        inputCtx.database(),
+        System::currentTimeMillis,
+        shutdownAction);
+  }
+
+  public LauncherApi(Database inputDb, LongSupplier inputClockMillis) throws Exception {
+    this(
+        null,
+        Objects.requireNonNull(inputDb, "db"),
+        Objects.requireNonNull(inputClockMillis, "clockMillis"),
+        () -> System.exit(0));
+  }
+
+  private LauncherApi(
+      GameContext inputCtx,
+      Database inputDb,
+      LongSupplier inputClockMillis,
+      Runnable shutdownAction)
+      throws Exception {
     this.ctx = inputCtx;
+    this.db = inputDb;
+    this.clockMillis = inputClockMillis;
     this.shutdownAction = shutdownAction != null ? shutdownAction : () -> System.exit(0);
     this.secret =
         Files.readString(Path.of(System.getProperty("jfzr.launcher.key", "data/launcher.key")))
@@ -140,16 +182,14 @@ public final class LauncherApi implements AutoCloseable {
     if (!enabled) {
       return false;
     }
-    String text = launcherApi.localLaunches.remove(acceptNativeLogonKey.toLowerCase(Locale.ROOT));
+    String text = launcherApi.localLaunches.remove(SessionManager.accountKey(acceptNativeLogonKey));
     return text != null && accept(acceptNativeLogonKey, text);
   }
 
   private String issue(
       ConcurrentMap<String, LauncherApi.Credential> concurrentMap, String issueKey, long issueId) {
     long currentTimeMillis = System.currentTimeMillis();
-    concurrentMap
-        .entrySet()
-        .removeIf(entry -> entry.getValue().expires() < currentTimeMillis);
+    concurrentMap.entrySet().removeIf(entry -> entry.getValue().expires() < currentTimeMillis);
     if (concurrentMap.size() > 4096) {
       throw new IllegalArgumentException("登录请求过多，请稍后重试");
     }
@@ -190,16 +230,11 @@ public final class LauncherApi implements AutoCloseable {
     }
 
     if (path.equals("/api/status") && httpExchange.getRequestMethod().equals("GET")) {
-      try (Connection connection = this.ctx.database().open()) {
+      try (Connection connection = this.db.open()) {
         reply(
-            httpExchange,
-            200,
-            "status",
-            "ready",
-            "multiplier",
-            ExperiencePolicy.get(connection),
-            "pid",
-            ProcessHandle.current().pid());
+            httpExchange, 200, "status", "ready",
+            "multiplier", ExperiencePolicy.get(connection),
+            "pid", ProcessHandle.current().pid());
         return;
       }
     }
@@ -234,52 +269,136 @@ public final class LauncherApi implements AutoCloseable {
 
   private void handlePost(HttpExchange httpExchange, String path, HashMap<String, String> lookup)
       throws Exception {
-    LauncherAccounts launcherAccounts = new LauncherAccounts(this.ctx.database());
+    LauncherAccounts launcherAccounts = new LauncherAccounts(this.db);
     switch (path) {
-      case "/api/register":
-        launcherAccounts.register(
-            lookup.getOrDefault("account", ""), lookup.getOrDefault("password", ""));
-        reply(httpExchange, 200, "message", "注册成功，请登录");
-        return;
-      case "/api/login":
-        handleLogin(httpExchange, launcherAccounts, lookup);
-        return;
-      case "/api/ticket":
-        replyWithTicket(httpExchange, lookup);
-        return;
-      case "/api/experience":
-        handleExperience(httpExchange, lookup);
-        return;
-      case "/api/shutdown":
-        handleShutdown(httpExchange);
-        return;
-      default:
-        reply(httpExchange, 404, "error", "接口不存在");
+      case "/api/register" -> handleRegister(httpExchange, lookup, launcherAccounts);
+      case "/api/login" -> handleLogin(httpExchange, lookup, launcherAccounts);
+      case "/api/ticket" -> replyWithTicket(httpExchange, lookup);
+      case "/api/experience" -> handleExperience(httpExchange, lookup);
+      case "/api/shutdown" -> handleShutdown(httpExchange);
+      default -> reply(httpExchange, 404, "error", "接口不存在");
+    }
+  }
+
+  private boolean acquireAuthGuard(HttpExchange httpExchange, String remoteIp, String account)
+      throws Exception {
+    long retryAfter = checkRateLimitSeconds(remoteIp, account);
+    if (retryAfter > 0L) {
+      replyRateLimited(httpExchange, retryAfter);
+      return false;
+    }
+    if (!this.authSlots.tryAcquire()) {
+      replyRateLimited(httpExchange, 1L);
+      return false;
+    }
+    return true;
+  }
+
+  private void handleRegister(
+      HttpExchange httpExchange, HashMap<String, String> lookup, LauncherAccounts launcherAccounts)
+      throws Exception {
+    String remoteIp = remoteIp(httpExchange);
+    String account = lookup.getOrDefault("account", "");
+    if (!acquireAuthGuard(httpExchange, remoteIp, account)) {
+      return;
+    }
+    try {
+      launcherAccounts.register(account, lookup.getOrDefault("password", ""));
+      clearAccountFailure(remoteIp, account);
+      reply(httpExchange, 200, "message", "注册成功，请登录");
+    } catch (IllegalArgumentException invalid) {
+      recordAuthFailure(remoteIp, account);
+      throw invalid;
+    } finally {
+      this.authSlots.release();
     }
   }
 
   private void handleLogin(
-      HttpExchange httpExchange,
-      LauncherAccounts launcherAccounts,
-      HashMap<String, String> lookup)
+      HttpExchange httpExchange, HashMap<String, String> lookup, LauncherAccounts launcherAccounts)
       throws Exception {
+    String remoteIp = remoteIp(httpExchange);
     String currentAccount = lookup.getOrDefault("account", "");
-    if (!launcherAccounts.authenticate(currentAccount, lookup.getOrDefault("password", ""))) {
-      reply(httpExchange, 401, "error", "账号或密码错误，或账号已停用");
+    if (!acquireAuthGuard(httpExchange, remoteIp, currentAccount)) {
       return;
     }
-    String canonicalAccount = resolveCanonicalLogin(currentAccount);
-    if (canonicalAccount == null) {
-      reply(httpExchange, 401, "error", "账号或密码错误，或账号已停用");
-      return;
+    try {
+      LauncherAccounts.AuthOutcome outcome =
+          launcherAccounts.authenticateDetailed(
+              currentAccount, lookup.getOrDefault("password", ""));
+      if (outcome.authenticated()) {
+        String canonicalAccount = resolveCanonicalLogin(currentAccount);
+        if (canonicalAccount == null) {
+          recordAuthFailure(remoteIp, currentAccount);
+          reply(httpExchange, 401, "error", "账号或密码错误，或账号已停用");
+          return;
+        }
+        clearAccountFailure(remoteIp, currentAccount);
+        reply(
+            httpExchange,
+            200,
+            "session",
+            this.issue(this.sessions, canonicalAccount, 86400000L),
+            "account",
+            canonicalAccount);
+        return;
+      }
+      recordAuthFailure(remoteIp, currentAccount);
+      reply(httpExchange, 401, "error", outcome.message());
+    } finally {
+      this.authSlots.release();
     }
-    reply(
-        httpExchange,
-        200,
-        "session",
-        this.issue(this.sessions, canonicalAccount, 86400000L),
-        "account",
-        canonicalAccount);
+  }
+
+  public long checkRateLimitSeconds(String remoteIp, String login) {
+    long now = this.clockMillis.getAsLong();
+    long ipRetry = this.ipBackoff.retryAfterSeconds(normalizeIp(remoteIp), now);
+    long accountRetry = this.accountBackoff.retryAfterSeconds(accountKey(remoteIp, login), now);
+    return Math.max(ipRetry, accountRetry);
+  }
+
+  public void recordAuthFailure(String remoteIp, String login) {
+    long now = this.clockMillis.getAsLong();
+    this.ipBackoff.recordFailure(normalizeIp(remoteIp), now);
+    this.accountBackoff.recordFailure(accountKey(remoteIp, login), now);
+  }
+
+  public void clearAccountFailure(String remoteIp, String login) {
+    this.accountBackoff.clear(accountKey(remoteIp, login));
+  }
+
+  public int ipBackoffSize() {
+    return this.ipBackoff.size();
+  }
+
+  public int accountBackoffSize() {
+    return this.accountBackoff.size();
+  }
+
+  private static String normalizeIp(String remoteIp) {
+    return remoteIp == null || remoteIp.isBlank() ? "unknown" : remoteIp.trim();
+  }
+
+  private static String accountKey(String remoteIp, String login) {
+    return normalizeIp(remoteIp) + "|" + Objects.toString(login, "").trim().toLowerCase(Locale.ROOT);
+  }
+
+  private static String remoteIp(HttpExchange exchange) {
+    InetSocketAddress remote = exchange.getRemoteAddress();
+    if (remote == null) {
+      return "unknown";
+    }
+    if (remote.getAddress() != null) {
+      return remote.getAddress().getHostAddress();
+    }
+    return normalizeIp(remote.getHostString());
+  }
+
+  private static void replyRateLimited(HttpExchange httpExchange, long retryAfterSeconds)
+      throws Exception {
+    long headerSeconds = Math.max(1L, retryAfterSeconds);
+    httpExchange.getResponseHeaders().set("Retry-After", Long.toString(headerSeconds));
+    reply(httpExchange, 429, "error", "Too many authentication attempts. Please retry later.");
   }
 
   private void handleExperience(HttpExchange httpExchange, HashMap<String, String> lookup)
@@ -290,7 +409,7 @@ public final class LauncherApi implements AutoCloseable {
     }
     int currentMultiplier = Integer.parseInt(lookup.getOrDefault("multiplier", "0"));
     int oldMultiplier;
-    try (Connection currentConnection = this.ctx.database().open()) {
+    try (Connection currentConnection = this.db.open()) {
       oldMultiplier =
           ExperiencePolicy.setMultiplier(currentConnection, currentMultiplier, sourceIp);
     }
@@ -337,16 +456,6 @@ public final class LauncherApi implements AutoCloseable {
     return false;
   }
 
-  private static String remoteIp(HttpExchange httpExchange) {
-    InetSocketAddress remote = httpExchange.getRemoteAddress();
-    if (remote == null) {
-      return "unknown";
-    }
-    return remote.getAddress() != null
-        ? remote.getAddress().getHostAddress()
-        : remote.getHostString();
-  }
-
   private void replyWithTicket(HttpExchange httpExchange, HashMap<String, String> lookup)
       throws Exception {
     String sessionToken = lookup.getOrDefault("session", "");
@@ -377,7 +486,7 @@ public final class LauncherApi implements AutoCloseable {
     if (login == null || login.isBlank()) {
       return null;
     }
-    try (Connection connection = this.ctx.database().open();
+    try (Connection connection = this.db.open();
         PreparedStatement findAccount =
             connection.prepareStatement(
                 "SELECT login FROM account WHERE LOWER(login) = LOWER(?)")) {
@@ -392,15 +501,14 @@ public final class LauncherApi implements AutoCloseable {
     if (accountsEnabledKey == null || accountsEnabledKey.isBlank()) {
       return false;
     }
-    if (FairPlayBanStore.activeBan(this.ctx.database(), accountsEnabledKey, 0L, "") != null) {
+    if (FairPlayBanStore.activeBan(this.db, accountsEnabledKey, 0L, "") != null) {
       return false;
     }
-    try (Connection connection = this.ctx.database().open();
+    try (Connection connection = this.db.open();
         PreparedStatement findAccount =
             connection.prepareStatement(
                 "SELECT banned FROM account WHERE LOWER(login) = LOWER(?)")) {
       findAccount.setString(1, accountsEnabledKey);
-
       try (ResultSet rows = findAccount.executeQuery()) {
         return rows.next() && rows.getInt(1) == 0;
       }
@@ -426,12 +534,10 @@ public final class LauncherApi implements AutoCloseable {
   private static void reply(HttpExchange httpExchange, int replyIndex, Object... arguments)
       throws Exception {
     StringJoiner stringJoiner = new StringJoiner(",", "{", "}");
-    for (byte flag = 0; flag < arguments.length; flag += 2) {
-      Object val = arguments[flag + 1];
-      stringJoiner.add(
-          quote(arguments[flag].toString())
-              + ":"
-              + (val instanceof Number ? val : quote(val.toString())));
+    for (int idx = 0; idx < arguments.length; idx += 2) {
+      Object val = arguments[idx + 1];
+      String rendered = val instanceof Number ? val.toString() : quote(val.toString());
+      stringJoiner.add(quote(arguments[idx].toString()) + ":" + rendered);
     }
     byte[] payload = stringJoiner.toString().getBytes(StandardCharsets.UTF_8);
     httpExchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
@@ -457,7 +563,77 @@ public final class LauncherApi implements AutoCloseable {
     this.sessions.clear();
     this.tickets.clear();
     this.localLaunches.clear();
+    this.ipBackoff.clearAll();
+    this.accountBackoff.clearAll();
   }
 
   private static record Credential(String account, long expires) {}
+
+  private static record BackoffState(int failures, long lockedUntilMs, long lastUpdatedMs) {
+    boolean isExpired(long nowMs) {
+      return nowMs >= lockedUntilMs && (nowMs - lastUpdatedMs) >= BACKOFF_IDLE_TTL_MS;
+    }
+  }
+
+  private static final class BackoffTable {
+    private final int maxEntries;
+    private final int threshold;
+    private final LinkedHashMap<String, BackoffState> entries = new LinkedHashMap<>();
+
+    BackoffTable(int maxEntries, int threshold) {
+      this.maxEntries = maxEntries;
+      this.threshold = threshold;
+    }
+
+    synchronized long retryAfterSeconds(String key, long nowMs) {
+      BackoffState state = this.entries.get(key);
+      if (state == null) {
+        return 0L;
+      }
+      if (state.isExpired(nowMs)) {
+        this.entries.remove(key);
+        return 0L;
+      }
+      long remainingMs = state.lockedUntilMs() - nowMs;
+      return remainingMs > 0L ? (remainingMs + 999L) / 1000L : 0L;
+    }
+
+    synchronized void recordFailure(String key, long nowMs) {
+      BackoffState previous = this.entries.remove(key);
+      int nextFailures =
+          previous == null || previous.isExpired(nowMs) ? 1 : previous.failures() + 1;
+      long lockedUntilMs = 0L;
+      if (nextFailures >= this.threshold) {
+        int shift = Math.min(nextFailures - this.threshold, 10);
+        long backoffMs = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS << shift);
+        lockedUntilMs = nowMs + backoffMs;
+      }
+      evictIfNeeded(nowMs);
+      this.entries.put(key, new BackoffState(nextFailures, lockedUntilMs, nowMs));
+    }
+
+    synchronized void clear(String key) {
+      this.entries.remove(key);
+    }
+
+    synchronized void clearAll() {
+      this.entries.clear();
+    }
+
+    synchronized int size() {
+      return this.entries.size();
+    }
+
+    private void evictIfNeeded(long nowMs) {
+      if (this.entries.size() < this.maxEntries) {
+        return;
+      }
+      this.entries.values().removeIf(state -> state.isExpired(nowMs));
+      Iterator<Map.Entry<String, BackoffState>> it = this.entries.entrySet().iterator();
+      while (this.entries.size() >= this.maxEntries && it.hasNext()) {
+        it.next();
+        it.remove();
+      }
+    }
+  }
 }
