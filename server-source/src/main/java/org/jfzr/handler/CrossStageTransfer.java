@@ -10,6 +10,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.UUID;
+import org.jfzr.combat.ChaosTower;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.feature.Phase8GameplayRouter;
@@ -30,42 +31,75 @@ final class CrossStageTransfer {
 
   private record CrossStageTarget(String stageType, float[] spawn) {}
 
+  private static final String CROSS_STAGE_LINK_SQL =
+      "SELECT DISTINCT target.StageId, target.SectorId, target.WarpGateId"
+          + " FROM WarpGate origin"
+          + " JOIN WarpGateLinkInfo link ON origin._parent_table='WarpGateLinkInfo'"
+          + " AND origin._parent_row_id=CAST(link.row_id AS TEXT)"
+          + " JOIN WarpGate target ON target._parent_table='WarpGateLinkInfo'"
+          + " AND target._parent_row_id=origin._parent_row_id AND target.row_id<>origin.row_id"
+          + " JOIN StageInfo originStage ON originStage.Id=origin.StageId"
+          + " JOIN Sector originSector ON originSector._parent_table='StageInfo'"
+          + " AND originSector._parent_row_id=CAST(originStage.row_id AS TEXT)"
+          + " AND originSector.Id=origin.SectorId"
+          + " JOIN WarpGate originGate ON originGate._parent_table='Sector'"
+          + " AND originGate._parent_row_id=CAST(originSector.row_id AS TEXT)"
+          + " AND originGate.Id=origin.WarpGateId"
+          + " JOIN StageInfo targetStage ON targetStage.Id=target.StageId"
+          + " JOIN Sector targetSector ON targetSector._parent_table='StageInfo'"
+          + " AND targetSector._parent_row_id=CAST(targetStage.row_id AS TEXT)"
+          + " AND targetSector.Id=target.SectorId"
+          + " JOIN WarpGate targetGate ON targetGate._parent_table='Sector'"
+          + " AND targetGate._parent_row_id=CAST(targetSector.row_id AS TEXT)"
+          + " AND targetGate.Id=target.WarpGateId"
+          + " WHERE origin.StageId=? AND origin.SectorId=? AND origin.WarpGateId=?"
+          + " AND origin.StageId<>target.StageId"
+          + " AND (SELECT COUNT(*) FROM WarpGate ep"
+          + " WHERE ep._parent_table='WarpGateLinkInfo'"
+          + " AND ep._parent_row_id=CAST(link.row_id AS TEXT))=2"
+          + " ORDER BY target.StageId, target.SectorId, target.WarpGateId LIMIT 2";
+
   static StageInfoDao.Destination findCrossStageWarpGate(
       GameHandler game, String stage, String sector, String gate) {
-    String sql =
-        "SELECT DISTINCT target.StageId, target.SectorId, target.WarpGateId"
-            + " FROM WarpGate origin"
-            + " JOIN WarpGateLinkInfo link ON origin._parent_table='WarpGateLinkInfo'"
-            + " AND origin._parent_row_id=CAST(link.row_id AS TEXT)"
-            + " JOIN WarpGate target ON target._parent_table='WarpGateLinkInfo'"
-            + " AND target._parent_row_id=origin._parent_row_id AND target.row_id<>origin.row_id"
-            + " WHERE origin.StageId=? AND origin.SectorId=? AND origin.WarpGateId=?"
-            + " AND origin.StageId<>target.StageId"
-            + " ORDER BY target.StageId, target.SectorId, target.WarpGateId LIMIT 2";
+    if (isBlank(stage) || isBlank(sector) || isBlank(gate)) {
+      return null;
+    }
     try (Connection conn = game.ctx.database().open()) {
-      if (!StageSectorRouter.tableExists(conn, "WarpGate") || !StageSectorRouter.tableExists(conn, "WarpGateLinkInfo")) {
+      if (!hasCrossStagePortalTables(conn)) {
         return null;
       }
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setString(1, stage);
-        ps.setString(2, sector);
-        ps.setString(3, gate);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (!rs.next()) {
-            return null;
-          }
-          StageInfoDao.Destination dest =
-              new StageInfoDao.Destination(rs.getString(1), rs.getString(2), rs.getString(3));
-          if (rs.next()) {
-            log.warn("[Game] Ambiguous cross-stage portal link: {}/{}/{}", stage, sector, gate);
-            return null;
-          }
-          return dest;
-        }
-      }
+      return queryCrossStageDestination(conn, stage, sector, gate);
     } catch (SQLException ex) {
       log.warn("[Game] cross-stage portal query failed {}/{}/{}: {}", stage, sector, gate, ex.getMessage());
       return null;
+    }
+  }
+
+  private static boolean hasCrossStagePortalTables(Connection conn) throws SQLException {
+    return StageSectorRouter.tableExists(conn, "WarpGate")
+        && StageSectorRouter.tableExists(conn, "WarpGateLinkInfo")
+        && StageSectorRouter.tableExists(conn, "StageInfo")
+        && StageSectorRouter.tableExists(conn, "Sector");
+  }
+
+  private static StageInfoDao.Destination queryCrossStageDestination(
+      Connection conn, String stage, String sector, String gate) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(CROSS_STAGE_LINK_SQL)) {
+      ps.setString(1, stage);
+      ps.setString(2, sector);
+      ps.setString(3, gate);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        StageInfoDao.Destination dest =
+            new StageInfoDao.Destination(rs.getString(1), rs.getString(2), rs.getString(3));
+        if (rs.next()) {
+          log.warn("[Game] Ambiguous cross-stage portal link: {}/{}/{}", stage, sector, gate);
+          return null;
+        }
+        return dest;
+      }
     }
   }
 
@@ -133,27 +167,14 @@ final class CrossStageTransfer {
   }
 
   private static CrossStageTarget resolveCrossStageTarget(GameHandler game, StageInfoDao.Destination dest) {
-    if (dest.stageId() == null || dest.stageId().isBlank() || dest.sectorId() == null || dest.sectorId().isBlank()) {
+    if (dest == null || isBlank(dest.stageId()) || isBlank(dest.sectorId()) || isBlank(dest.gateId())) {
       return null;
     }
-    String stageType = null;
-    String sql =
-        "SELECT t.StageType FROM StageInfo t"
-            + " JOIN Sector s ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS TEXT)"
-            + " WHERE t.Id=? AND s.Id=? ORDER BY t.row_id LIMIT 1";
-    try (Connection conn = game.ctx.database().open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, dest.stageId());
-      ps.setString(2, dest.sectorId());
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return null;
-        }
-        stageType = rs.getString(1);
-      }
-    } catch (SQLException ex) {
-      log.warn("[Game] verify cross-stage target failed {}: {}", dest.stageId(), ex.getMessage());
+    if (ChaosTower.ID.equalsIgnoreCase(dest.stageId())) {
+      log.warn("[Game] Cross-stage warp denied (ChaosTower template stage): target={}", dest.stageId());
       return null;
     }
+    String stageType = verifyTargetStageAndGate(game, dest);
     if (!"VILLAGE".equalsIgnoreCase(stageType) && !"STAGE".equalsIgnoreCase(stageType)) {
       return null;
     }
@@ -167,10 +188,68 @@ final class CrossStageTransfer {
     return spawn == null ? null : new CrossStageTarget(stageType.toUpperCase(), spawn);
   }
 
+  private static String verifyTargetStageAndGate(GameHandler game, StageInfoDao.Destination dest) {
+    String sql =
+        "SELECT t.StageType FROM StageInfo t"
+            + " JOIN Sector s ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS TEXT)"
+            + " WHERE t.Id=? AND s.Id=? ORDER BY t.row_id LIMIT 1";
+    try (Connection conn = game.ctx.database().open()) {
+      String stageType = queryStageType(conn, sql, dest);
+      if (stageType == null) {
+        return null;
+      }
+      if (!targetGateExists(game, conn, dest)) {
+        log.warn("[Game] Cross-stage warp denied (missing target warp gate): target={}/{}/{}",
+            dest.stageId(), dest.sectorId(), dest.gateId());
+        return null;
+      }
+      return stageType;
+    } catch (SQLException ex) {
+      log.warn("[Game] verify cross-stage target failed {}: {}", dest.stageId(), ex.getMessage());
+      return null;
+    }
+  }
+
+  private static String queryStageType(
+      Connection conn, String sql, StageInfoDao.Destination dest) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, dest.stageId());
+      ps.setString(2, dest.sectorId());
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
+      }
+    }
+  }
+
+  private static boolean targetGateExists(
+      GameHandler game, Connection conn, StageInfoDao.Destination dest) throws SQLException {
+    var graph = game.ctx.stageInfos().catalog().stage(dest.stageId());
+    if (graph != null) {
+      var sector = graph.sectors().get(dest.sectorId());
+      return sector != null && sector.gates().containsKey(dest.gateId());
+    }
+    if (!StageSectorRouter.tableExists(conn, "WarpGate")) {
+      return false;
+    }
+    String sql =
+        "SELECT 1 FROM WarpGate g"
+            + " JOIN Sector s ON g._parent_table='Sector' AND g._parent_row_id=CAST(s.row_id AS TEXT)"
+            + " JOIN StageInfo t ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS TEXT)"
+            + " WHERE t.Id=? AND s.Id=? AND g.Id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, dest.stageId());
+      ps.setString(2, dest.sectorId());
+      ps.setString(3, dest.gateId());
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
   private static float[] resolveCrossStageSpawn(GameHandler game, StageInfoDao.Destination dest) {
     try {
       float[] portalSpawn = game.ctx.stageInfos().spawn(dest);
-      if (portalSpawn != null && portalSpawn.length >= 5) {
+      if (allFinite(portalSpawn, 5)) {
         return portalSpawn;
       }
     } catch (RuntimeException ex) {
@@ -178,13 +257,31 @@ final class CrossStageTransfer {
     }
     try {
       float[] start = game.ctx.stageInfos().startingPosition(dest.stageId());
-      if (start != null && start.length >= 3) {
+      if (allFinite(start, 3)) {
         return new float[] {start[0], start[1], start[2], 0.0F, 1.0F};
       }
     } catch (RuntimeException ex) {
       log.debug("[Game] cross-stage starting position missing for {}: {}", dest.stageId(), ex.getMessage());
     }
-    return new float[] {0.0F, 0.0F, 0.0F, 0.0F, 1.0F};
+    log.warn("[Game] Cross-stage warp denied (missing or non-finite spawn): target={}/{}/{}",
+        dest.stageId(), dest.sectorId(), dest.gateId());
+    return null;
+  }
+
+  private static boolean allFinite(float[] values, int count) {
+    if (values == null || values.length < count) {
+      return false;
+    }
+    for (int i = 0; i < count; i++) {
+      if (!Float.isFinite(values[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean isBlank(String value) {
+    return value == null || value.isBlank();
   }
 
   private static boolean persistCrossStageTransition(
