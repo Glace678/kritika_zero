@@ -1007,6 +1007,9 @@ public final class ZenithSocialRegression {
     expect(south, 0xA682, response, true);
     check(hasBestFriend(2, "p14qa_north"), "reciprocal row");
     System.out.printf("{\"friend_business_sha256\":\"%s\",\"counts\":[%s,%s,%s]}%n", hash, before, denied, after);
+    long now = System.currentTimeMillis();
+    P12EventConfigStore.configureWindow(
+        dao, P12ConfiguredEventService.SCHOOL_DEFAULT_KEY, true, now - 60_000L, now + 60_000L);
     var firstVisit = expect(north, 0xD634, EMPTY, true);
     expect(north, 0xD634, EMPTY, false);
     check(number(firstVisit, "AccountAttendCount") == 1,
@@ -1017,6 +1020,11 @@ public final class ZenithSocialRegression {
   }
 
   private void events() throws Exception {
+    long now = System.currentTimeMillis();
+    P12EventConfigStore.configureWindow(dao, "lucky_draw:record", true, now - 60_000L, now + 60_000L);
+    P12EventConfigStore.configureWindow(
+        dao, P12ConfiguredEventService.PRESENT_READY_EVENT_KEY, true, now - 60_000L, now + 60_000L);
+    P12EventConfigStore.configureWindow(dao, "school:Campus", true, now - 60_000L, now + 60_000L);
     expect(alice, 0x6008, EMPTY, false);
     expect(alice, 0x6008, wide("record"), false);
     for (int bad : new int[] {0, -1, Integer.MIN_VALUE, 100}) {

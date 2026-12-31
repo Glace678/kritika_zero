@@ -941,7 +941,7 @@ public final class P12EventSessionService {
     }
     if (opcode == OP_EVENT_FATIGUE) {
       P12ConfiguredEventService.defaultInstance()
-          .handleFatigueEvent(stateDao, characterId, overrides);
+          .handleFatigueEvent(stateDao, characterId, packet, overrides);
       return true;
     }
     return P12SocialActivityEventService.handle(stateDao, characterId, opcode, packet, overrides);

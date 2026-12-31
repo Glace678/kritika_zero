@@ -26,7 +26,9 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12CombatStageService;
+import org.jfzr.feature.P12ConfiguredEventService;
 import org.jfzr.feature.P12EconomyService;
+import org.jfzr.feature.P12EventConfigStore;
 import org.jfzr.feature.P12EventSessionService;
 import org.jfzr.feature.P12FriendMentorService;
 import org.jfzr.feature.P12InventoryTransformService;
@@ -1758,6 +1760,9 @@ public final class P12AllWavesRegression {
 
   private static void verifyBinaryC2sWireDecodersWave3To5(
       Database database, Session clientSession, P12WaveStateDao stateDao) {
+    long now = System.currentTimeMillis();
+    P12EventConfigStore.configureWindow(
+        stateDao, P12ConfiguredEventService.PRESENT_READY_EVENT_KEY, true, now - 60_000L, now + 60_000L);
     List<Packet> sink = new ArrayList<>();
     byte[] presentBody = new PacketWriter().u64(556677L).u32(3).toByteArray();
     P12WaveRouter.dispatch(
