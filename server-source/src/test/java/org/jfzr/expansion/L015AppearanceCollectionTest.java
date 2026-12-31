@@ -27,6 +27,7 @@ import org.jfzr.feature.Phase3Gear;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.Phase9Wire;
 import org.jfzr.protocol.QuestCodec;
 
 public final class L015AppearanceCollectionTest {
@@ -46,6 +47,10 @@ public final class L015AppearanceCollectionTest {
       testActivationCooldownAndExpiryCleanup(db);
       testLegacySelectionReadOnlyMigration(db);
       testWornVisualExpiryFilter(db);
+      testVehicleUnlockRegisterAndDispatch31E4(db);
+      testCooldownSurvivesTempSlotExpiry(db);
+      testInjectedClockExpiryBoundary(db);
+      testMissingExpireTimeColumnCompatibility(tempDir);
     } finally {
       deleteRecursively(tempDir);
     }
@@ -346,6 +351,198 @@ public final class L015AppearanceCollectionTest {
     check(
         filtered.size() == 1 && "Avatar_Valid_Coat".equals(filtered.getFirst().id()),
         "expired p3_worn visual filtered out while valid item kept");
+  }
+
+  private static void testVehicleUnlockRegisterAndDispatch31E4(Database db) throws Exception {
+    long owner = 303L;
+    long accountId = 1003L;
+    exec(db, "INSERT INTO account(id,login) VALUES(1003,'vehicle_tester')");
+    exec(
+        db,
+        "INSERT INTO game_character(id,account_id,name,class_id,gender) VALUES(303,1003,'BikeRider',1,1)");
+    exec(
+        db,
+        "INSERT INTO ItemInfo(row_id,Id,EquipInfo_EquipCategory,UsableInfo_Params_key,UsableInfo_Params_value) VALUES"
+            + "(10,'Item_Vehicle_Bike02','','AppearanceId','Veh_Bike01'),"
+            + "(11,'Item_Vehicle_Bike02','','RegisterType','1'),"
+            + "(12,'Item_Vehicle_TempMoto','','AppearanceId','Veh_TempMoto01'),"
+            + "(13,'Item_Vehicle_TempMoto','','RegisterType','1'),"
+            + "(14,'Item_Vehicle_TempMoto','','DurationSec','5')");
+    exec(
+        db,
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_id,stack_count,equipped,expire_time,tab)"
+            + " VALUES(7001,?,20,20,9201,'Item_Vehicle_Bike02',1,0,'2099-01-01 00:00:00',1),"
+            + "(7002,?,21,21,9202,'Potion_HP_Small',2,0,'',1),"
+            + "(7003,?,22,22,9203,'Item_Vehicle_TempMoto',1,0,'',1)",
+        owner,
+        owner,
+        owner);
+
+    DispatchResult nonAppearance =
+        L015AppearanceCollectionHandler.handleUseAppearanceItem(db, owner, 21, BASE_NOW);
+    check(!nonAppearance.accepted() && nonAppearance.status() == 1, "non-appearance item rejected");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE id=7002") == 2L,
+        "non-appearance item stack untouched");
+
+    DispatchResult unlockVehicle =
+        L015AppearanceCollectionHandler.handleUseAppearanceItem(db, owner, 20, BASE_NOW);
+    check(
+        unlockVehicle.accepted() && unlockVehicle.status() == 0,
+        "PROBE2_USE_ITEM_WITHOUT_TRANSFORM_IN_NAME_ACCEPTED=true");
+    check(
+        scalar(
+                db,
+                "SELECT count(*) FROM p4_account_collection "
+                    + "WHERE account_id=? AND category='VEHICLE' AND collection_id='Veh_Bike01'",
+                accountId)
+            == 1L,
+        "vehicle unlock wrote VEHICLE category to p4_account_collection");
+    check(
+        scalar(
+                db,
+                "SELECT count(*) FROM p4_account_collection "
+                    + "WHERE account_id=? AND category='TRANSFORM' AND collection_id='Veh_Bike01'",
+                accountId)
+            == 0L,
+        "vehicle unlock did not pollute TRANSFORM category");
+
+    SyncSnapshot snap =
+        L015AppearanceCollectionHandler.loadLoginSyncSnapshot(db, owner, BASE_NOW);
+    check(
+        List.of("Veh_Bike01").equals(snap.vehicleCollection()),
+        "PROBE2_SYNC_VEHICLES=[Veh_Bike01]");
+
+    Packet syncPkt = L015AppearanceCollectionHandler.encodeSyncPacket(db, owner, BASE_NOW);
+    DecodedSyncCollection decoded = L015AppearanceSyncCodec.decodeSyncCollectionPacket(syncPkt);
+    check(
+        List.of("Veh_Bike01").equals(decoded.vehicleCollection()),
+        "encodeSyncPacket 0xE093 contains Veh_Bike01");
+
+    DispatchResult regVehicle =
+        L015AppearanceCollectionHandler.handleRegisterSlot(
+            db, owner, "Veh_Bike01", L015AppearanceCollectionStore.REGISTER_TYPE_VEHICLE, 0, BASE_NOW);
+    check(
+        regVehicle.accepted() && regVehicle.status() == 0,
+        "PROBE2_REGISTER_VEHICLE_AFTER_UNLOCK_ACCEPTED=true");
+
+    Phase9Wire.Shape shape31E4 =
+        new Phase9Wire.Shape(0x31E4, "Collection", "RegisterAppearanceChangeSlotByUseItem", "I", 0xE5EA);
+    Phase9Wire.Request req31E4 = new Phase9Wire.Request(shape31E4, List.of(22, 2));
+    DispatchResult res31E4 =
+        L015AppearanceCollectionHandler.dispatch(db, owner, 8899, req31E4, BASE_NOW);
+    check(res31E4.accepted() && res31E4.status() == 0, "0x31E4 dispatch accepted vehicle temp item");
+    try (Connection conn = db.open()) {
+      AppearanceSlot tempSlot =
+          L015AppearanceCollectionStore.findSlot(
+                  conn, owner, L015AppearanceCollectionStore.REGISTER_TYPE_VEHICLE, 2, BASE_NOW)
+              .orElseThrow();
+      check(
+          "Veh_TempMoto01".equals(tempSlot.appearanceId())
+              && tempSlot.expiresAt() == BASE_NOW + 5L,
+          "0x31E4 dispatch decoded slotIndex=2 and used resolved VEHICLE registerType");
+    }
+  }
+
+  private static void testCooldownSurvivesTempSlotExpiry(Database db) throws Exception {
+    long owner = 303L;
+    int actorSerial = 8899;
+    DispatchResult activateTemp =
+        L015AppearanceCollectionHandler.handleChangeAppearance(
+            db, owner, 1, L015AppearanceCollectionStore.REGISTER_TYPE_VEHICLE, 2, actorSerial, BASE_NOW, 30L);
+    check(activateTemp.accepted() && activateTemp.status() == 0, "5s temp vehicle slot activated");
+    check(
+        scalar(db, "SELECT cooldown_end_at FROM l015_appearance_cooldowns WHERE owner=?", owner)
+            == BASE_NOW + 30L,
+        "independent cooldown persisted in l015_appearance_cooldowns");
+
+    int purged = L015AppearanceCollectionHandler.purgeExpiredOnLifecycle(db, owner, BASE_NOW + 6L);
+    check(purged == 1, "5s temp slot purged at +6s");
+    check(
+        scalar(db, "SELECT cooldown_end_at FROM l015_appearance_cooldowns WHERE owner=?", owner)
+            == BASE_NOW + 30L,
+        "l015_appearance_cooldowns retained after temp slot purge");
+
+    DispatchResult bypassAttempt =
+        L015AppearanceCollectionHandler.handleChangeAppearance(
+            db, owner, 1, L015AppearanceCollectionStore.REGISTER_TYPE_VEHICLE, 0, actorSerial, BASE_NOW + 6L, 30L);
+    check(
+        !bypassAttempt.accepted() && bypassAttempt.status() == 1,
+        "PROBE2B_COOLDOWN_BYPASSED_AFTER_TEMP_EXPIRY=false");
+
+    DispatchResult afterCooldown =
+        L015AppearanceCollectionHandler.handleChangeAppearance(
+            db, owner, 1, L015AppearanceCollectionStore.REGISTER_TYPE_VEHICLE, 0, actorSerial, BASE_NOW + 31L, 30L);
+    check(afterCooldown.accepted() && afterCooldown.status() == 0, "switch allowed after 30s cooldown");
+  }
+
+  private static void testInjectedClockExpiryBoundary(Database db) throws Exception {
+    long owner = 303L;
+    String exactBaseNowUtc =
+        java.time.LocalDateTime.ofEpochSecond(BASE_NOW, 0, java.time.ZoneOffset.UTC)
+            .toString()
+            .replace('T', ' ');
+    exec(
+        db,
+        "INSERT INTO ItemInfo(row_id,Id,EquipInfo_EquipCategory,UsableInfo_Params_key,UsableInfo_Params_value) VALUES"
+            + "(15,'Item_Vehicle_Boundary','','AppearanceId','Veh_Boundary01'),"
+            + "(16,'Item_Vehicle_Boundary','','RegisterType','1')");
+    exec(
+        db,
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_id,stack_count,equipped,expire_time,tab)"
+            + " VALUES(7010,?,25,25,9210,'Item_Vehicle_Boundary',1,0,?,1)",
+        owner,
+        exactBaseNowUtc);
+
+    DispatchResult atExactExpiry =
+        L015AppearanceCollectionHandler.handleUseAppearanceItem(db, owner, 25, BASE_NOW);
+    check(!atExactExpiry.accepted() && atExactExpiry.status() == 1, "item expired at exact nowEpochSec rejected");
+    DispatchResult afterExpiry =
+        L015AppearanceCollectionHandler.handleUseAppearanceItem(db, owner, 25, BASE_NOW + 1L);
+    check(!afterExpiry.accepted() && afterExpiry.status() == 1, "item expired after nowEpochSec rejected");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE id=7010") == 1L,
+        "rejected boundary checks preserved stack_count");
+
+    DispatchResult beforeExpiry =
+        L015AppearanceCollectionHandler.handleUseAppearanceItem(db, owner, 25, BASE_NOW - 1L);
+    check(beforeExpiry.accepted() && beforeExpiry.status() == 0, "item accepted 1s before injected expiry");
+  }
+
+  private static void testMissingExpireTimeColumnCompatibility(Path tempDir) throws Exception {
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database db =
+        new Database(tempDir.resolve("l015_no_expire_col.db").toString(), SoloBalance.from(props))) {
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL)");
+        st.execute(
+            "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT,"
+                + " UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT)");
+        st.execute(
+            "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + " character_id INTEGER NOT NULL, slot_index INTEGER NOT NULL,"
+                + " item_id TEXT NOT NULL, stack_count INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0)");
+        st.execute(
+            "CREATE TABLE p4_account_collection(account_id INTEGER NOT NULL, category TEXT NOT NULL,"
+                + " collection_id TEXT NOT NULL, PRIMARY KEY(account_id, category, collection_id))");
+      }
+      exec(db, "INSERT INTO game_character(id,account_id) VALUES(404,1004)");
+      exec(
+          db,
+          "INSERT INTO ItemInfo(row_id,Id,UsableInfo_Params_key,UsableInfo_Params_value) VALUES"
+              + "(1,'Item_Vehicle_NoCol','AppearanceId','Veh_NoCol01'),"
+              + "(2,'Item_Vehicle_NoCol','RegisterType','1')");
+      exec(
+          db,
+          "INSERT INTO character_inventory(character_id,slot_index,item_id,stack_count,equipped)"
+              + " VALUES(404,3,'Item_Vehicle_NoCol',1,0)");
+
+      DispatchResult res =
+          L015AppearanceCollectionHandler.handleUseAppearanceItem(db, 404L, 3, BASE_NOW);
+      check(res.accepted() && res.status() == 0, "works when character_inventory lacks expire_time column");
+    }
   }
 
   private record ParsedChangeReply(

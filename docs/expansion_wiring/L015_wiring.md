@@ -328,21 +328,28 @@ LC_ALL=C.UTF-8 java -Xmx512m -Djfzr.test.legacyUplinks=true \
 ## 2. 次日挂载代码（2 行路由 + 登录/切图生命周期钩子）
 
 ### 2.1 上行变身协议族路由（`Phase9GameplayRouter.dispatchOutcome`）
-在 `Phase9GameplayRouter.java` 解析 `var request = Phase9Wire.decode(inputPacket);` 之后插入 1 行分发拦截，将 `0xE292` / `0xE9F1` / `0x31E4` / `0x9631` / `0x70F6` 交由 `L015AppearanceCollectionHandler` 处理，并在 `syncRequired()` 时附带下发 `0xE093`（以及可选的 `aoiBroadcastPacket` 交房间广播）：
+在 `Phase9GameplayRouter.java` 解析 `var request = Phase9Wire.decode(inputPacket);` 之后插入 1 行分发拦截，将 `0xE292` / `0xE9F1` / `0x31E4` / `0x9631` / `0x70F6` 交由 `L015AppearanceCollectionHandler` 处理，并在 `0x9631` / `0xE9F1` / `0x31E4` 成功后下发 `0xE093` 同步包（`0x9631` 直接复用 `l015.syncPacket()`，`0xE9F1`/`0x31E4` 可通过 `encodeSyncPacket` 生成；`0xE292`/`0x70F6` 的 `aoiBroadcastPacket` 交房间广播）：
 
 ```java
 if (org.jfzr.expansion.l015.L015AppearanceCollectionHandler.supportsOpcode(inputPacket.opcode())) {
   var l015 = org.jfzr.expansion.l015.L015AppearanceCollectionHandler.dispatch(game.db, game.who, actor, request, game.now());
-  return new DispatchOutcome(l015.syncRequired() ? List.of(l015.reply(), l015.syncPacket()) : List.of(l015.reply()), l015.accepted());
+  boolean pushE093 = l015.accepted() && (l015.syncRequired() || inputPacket.opcode() == 0xE9F1 || inputPacket.opcode() == 0x31E4);
+  Packet syncE093 = l015.syncPacket() != null ? l015.syncPacket()
+      : (pushE093 ? org.jfzr.expansion.l015.L015AppearanceCollectionHandler.encodeSyncPacket(game.db, game.who, game.now()) : null);
+  return new DispatchOutcome(syncE093 != null ? List.of(l015.reply(), syncE093) : List.of(l015.reply()), l015.accepted());
 }
 ```
 
 ### 2.2 登录与切图自动到期清理及 `0xE093` 初始同步钩子
-在角色登录激活（`Phase9GameplayRouter.settleSessionIfNeeded` 或 `SessionGatewayRouter` 选角进城）及切图切换时插入 1 行生命周期同步与清理调用：
+在角色登录激活（`Phase9GameplayRouter.settleSessionIfNeeded` 或 `SessionGatewayRouter` 选角进城）及切图切换时插入生命周期同步与清理调用（仅需发送 `0xE093` 时可直接调用便捷入口 `L015AppearanceCollectionHandler.encodeSyncPacket(db, characterId, nowEpochSec)`）：
 
 ```java
+// 登录完整同步（0xE093 图鉴 + 当前激活外观 0x7E74）：
 var l015Snap = org.jfzr.expansion.l015.L015AppearanceCollectionHandler.loadLoginSyncSnapshot(ctx.database(), clientSession.characterId(), clock.instant().getEpochSecond());
 org.jfzr.expansion.l015.L015AppearanceSyncCodec.encodeLoginSyncBundle(l015Snap, clientSession.playerSerial()).forEach(p -> ctx.sendPacket(clientSession, p));
+
+// 仅推送 0xE093 图鉴同步（登录 / 0x9631 / 0xE9F1 / 0x31E4 成功后通用便捷入口）：
+ctx.sendPacket(clientSession, org.jfzr.expansion.l015.L015AppearanceCollectionHandler.encodeSyncPacket(ctx.database(), clientSession.characterId(), clock.instant().getEpochSecond()));
 ```
 
 - 场景层（`StageRoom`）AOI 广播与 `p3_worn` 外观投影过滤按需消费：
@@ -352,7 +359,7 @@ org.jfzr.expansion.l015.L015AppearanceSyncCodec.encodeLoginSyncBundle(l015Snap, 
 
 ## 3. 回滚路径
 1. 移除上述 `Phase9GameplayRouter` 路由拦截与登录/切图钩子的 2 处调用即可无损回退至存量行为。
-2. 独立扩展表 `l015_appearance_slots` 不修改存量 `p9_selection` 与 `p4_account_collection` 表结构，无需逆向 DDL 迁移。
+2. 独立扩展表 `l015_appearance_slots` 与角色独立冷却表 `l015_appearance_cooldowns` 均由 `ensureSchema` 幂等自建，不修改存量 `p9_selection`、`p4_account_collection` 或任何 `data/*Migration.java`，无需逆向 DDL 迁移。
 
 ---
 
