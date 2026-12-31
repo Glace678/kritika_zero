@@ -363,19 +363,19 @@ public final class AuthoritativeTimeAttackController {
 
   private List<Packet> collectMilestonePacketsLocked(long nowNanos) {
     long remaining = deadlineNanos - nowNanos;
-    List<Packet> packets = null;
+    boolean crossedAny = false;
     while (nextMilestoneIndex < milestonesSeconds.length) {
       long thresholdNanos = milestonesSeconds[nextMilestoneIndex] * NANOS_PER_SECOND;
       if (remaining > thresholdNanos) {
         break;
       }
       nextMilestoneIndex++;
-      if (packets == null) {
-        packets = new ArrayList<>(2);
-      }
-      packets.add(buildSpecialChangePacket(CHANGE_TYPE_MILESTONE, false, false));
+      crossedAny = true;
     }
-    return packets == null ? Collections.emptyList() : packets;
+    if (!crossedAny) {
+      return Collections.emptyList();
+    }
+    return List.of(buildSpecialChangePacket(CHANGE_TYPE_MILESTONE, false, false));
   }
 
   private Packet buildSpecialChangePacket(int changeType, boolean complete, boolean reward) {

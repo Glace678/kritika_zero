@@ -47,7 +47,8 @@ public final class L021HiddenWavePushTest {
     verifyZeroDelayWarningBeforeSpawn();
     verifyTenHitSingleFrameIdempotency();
     verifyRoomIsolationAndCancellation();
-    System.out.println("L021HiddenWavePushTest: ALL PASS (7 suites)");
+    verifyRoomRetirementGatePendingWarningAndBoundedEviction();
+    System.out.println("L021HiddenWavePushTest: ALL PASS (8 suites)");
   }
 
   private static void verifyAllSixS2cCodecs() {
@@ -322,6 +323,63 @@ public final class L021HiddenWavePushTest {
 
     scheduler.clearRoom("room-A");
     assertTrue(!scheduler.isSlotClaimed(r1.handle().slotKey()), "clearRoom releases claimed slots");
+  }
+
+  private static void verifyRoomRetirementGatePendingWarningAndBoundedEviction() {
+    VirtualClockScheduler clock = new VirtualClockScheduler(60_000L * SEC);
+    HiddenWaveWarningScheduler scheduler =
+        new HiddenWaveWarningScheduler(clock, clock::nowNanos, 4);
+    AtomicInteger retiredEvents = new AtomicInteger();
+
+    WaveSlotKey slot = new WaveSlotKey("room-retire", 3L, "hidden_slot");
+    ScheduleResult initial =
+        scheduler.scheduleHiddenWave(
+            slot,
+            5L * SEC,
+            retiredEvents::incrementAndGet,
+            retiredEvents::incrementAndGet);
+    assertTrue(initial.accepted(), "initial wave before retirement must be accepted");
+
+    HiddenWaveWarningScheduler.PendingWarning pending = scheduler.pendingWarning("room-retire");
+    assertTrue(pending != null, "pendingWarning must be recorded while wave is pending");
+    assertEq(3L, pending.waveIndex(), "pendingWarning waveIndex");
+    assertEq(60_005L * SEC, pending.spawnAtNanos(), "pendingWarning spawnAtNanos");
+
+    assertEq(1, scheduler.retireRoom("room-retire"), "retireRoom cancels pending task");
+    assertTrue(scheduler.isRoomRetired("room-retire"), "room-retire must be marked retired");
+    assertTrue(!scheduler.isSlotClaimed(slot), "retireRoom must release claimedSlots");
+    assertTrue(scheduler.pendingWarning("room-retire") == null, "retireRoom must clear pendingWarning");
+
+    WaveSlotKey lateSlot = new WaveSlotKey("room-retire", 4L, "late_hit_slot");
+    ScheduleResult late =
+        scheduler.scheduleHiddenWave(
+            lateSlot,
+            4L * SEC,
+            retiredEvents::incrementAndGet,
+            retiredEvents::incrementAndGet);
+    assertTrue(!late.accepted(), "late scheduleHiddenWave after retireRoom must be rejected");
+    assertTrue(late.handle() == null, "rejected schedule must return null handle");
+    assertTrue(!scheduler.isSlotClaimed(lateSlot), "rejected late slot must not be claimed");
+
+    clock.advanceTo(60_020L * SEC);
+    assertEq(0, retiredEvents.get(), "retired room must execute zero callbacks");
+
+    // Verify pendingWarning clears automatically after normal spawn.
+    WaveSlotKey normalSlot = new WaveSlotKey("room-live", 2L, "live_slot");
+    ScheduleResult liveRes =
+        scheduler.scheduleHiddenWave(normalSlot, 4L * SEC, () -> {}, () -> {});
+    assertTrue(liveRes.accepted(), "live room wave accepted");
+    assertTrue(scheduler.pendingWarning("room-live") != null, "live pendingWarning present");
+    clock.advanceTo(60_025L * SEC);
+    assertTrue(scheduler.pendingWarning("room-live") == null, "pendingWarning cleared on spawn");
+
+    // Verify bounded retired room eviction (maxRetiredRooms = 4).
+    for (int i = 1; i <= 6; i++) {
+      scheduler.retireRoom("evict-" + i);
+    }
+    assertEq(4, scheduler.retiredRoomCount(), "retiredRooms must stay bounded at maxRetiredRooms");
+    assertTrue(scheduler.isRoomRetired("evict-6"), "most recent retired room must remain tracked");
+    assertTrue(!scheduler.isRoomRetired("evict-1"), "oldest retired room must be evicted");
   }
 
   private static void assertEq(Object expected, Object actual, String message) {
