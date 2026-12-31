@@ -120,14 +120,15 @@ final class PvpMatchViews {
       if (!PvpMatchService.hasTable(conn, "pvp_player_rating")) {
         return RankListSnapshot.empty();
       }
-      List<PvpRankRow> topRanks = queryTopRanks(conn, PACKET_PAGE_SIZE);
-      long updateTimeMs = queryLatestUpdateMs(conn);
-      PvpRankRow myRow = characterId > 0 ? queryPersonalRank(conn, characterId) : null;
+      int seasonId = PvpMatchStore.readActiveSeasonIdReadOnly(conn);
+      List<PvpRankRow> topRanks = queryTopRanks(conn, seasonId, PACKET_PAGE_SIZE);
+      long updateTimeMs = queryLatestUpdateMs(conn, seasonId);
+      PvpRankRow myRow = characterId > 0 ? queryPersonalRank(conn, seasonId, characterId) : null;
       if (myRow == null) {
         return new RankListSnapshot(
             topRanks.size(), 0, 0, topRanks, List.of(), List.of(), updateTimeMs);
       }
-      List<PvpModeRecord> records = queryPersonalRecords(conn, characterId, myRow);
+      List<PvpModeRecord> records = queryPersonalRecords(conn, seasonId, characterId, myRow);
       return new RankListSnapshot(topRanks.size(), myRow.rating(), myRow.gradeNumber(),
           topRanks, List.of(myRow), records, updateTimeMs);
     } catch (SQLException failure) {
@@ -135,12 +136,13 @@ final class PvpMatchViews {
     }
   }
 
-  private static List<PvpRankRow> queryTopRanks(Connection conn, int limit) throws SQLException {
+  private static List<PvpRankRow> queryTopRanks(Connection conn, int seasonId, int limit)
+      throws SQLException {
     String sql = "SELECT character_id, player_name, rating, wins, losses, draws, streak, tier "
         + "FROM pvp_player_rating WHERE season_id=? "
         + "ORDER BY rating DESC, wins DESC, character_id ASC LIMIT ?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, PvpMatchService.DEFAULT_SEASON_ID);
+      ps.setInt(1, seasonId);
       ps.setInt(2, Math.min(200, limit));
       return OrderedResults.read(ps, (row, rank) -> {
         int rating = Math.max(0, row.getInt(3));
@@ -151,12 +153,13 @@ final class PvpMatchViews {
     }
   }
 
-  private static PvpRankRow queryPersonalRank(Connection conn, int characterId) throws SQLException {
+  private static PvpRankRow queryPersonalRank(Connection conn, int seasonId, int characterId)
+      throws SQLException {
     String sql = "SELECT player_name, rating, wins, losses, draws, streak, tier "
         + "FROM pvp_player_rating WHERE character_id=? AND season_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
-      ps.setInt(2, PvpMatchService.DEFAULT_SEASON_ID);
+      ps.setInt(2, seasonId);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           return null;
@@ -168,7 +171,7 @@ final class PvpMatchViews {
         int draws = rs.getInt(5);
         int streak = rs.getInt(6);
         String tier = rs.getString(7);
-        int rank = queryGlobalRankPosition(conn, rawRating, wins, characterId);
+        int rank = queryGlobalRankPosition(conn, seasonId, rawRating, wins, characterId);
         int rating = Math.max(0, rawRating);
         return new PvpRankRow(rank, characterId, name == null ? "" : name, rating,
             wins, losses, draws, streak, tier, PvpMatchService.gradeForRating(rating));
@@ -177,11 +180,12 @@ final class PvpMatchViews {
   }
 
   private static int queryGlobalRankPosition(
-      Connection conn, int rawRating, int wins, int characterId) throws SQLException {
+      Connection conn, int seasonId, int rawRating, int wins, int characterId)
+      throws SQLException {
     String sql = "SELECT 1 + COUNT(*) FROM pvp_player_rating WHERE season_id=? AND ("
         + "rating > ? OR (rating = ? AND wins > ?) OR (rating = ? AND wins = ? AND character_id < ?))";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, PvpMatchService.DEFAULT_SEASON_ID);
+      ps.setInt(1, seasonId);
       ps.setInt(2, rawRating);
       ps.setInt(3, rawRating);
       ps.setInt(4, wins);
@@ -195,8 +199,8 @@ final class PvpMatchViews {
   }
 
   private static List<PvpModeRecord> queryPersonalRecords(
-      Connection conn, int characterId, PvpRankRow myRow) throws SQLException {
-    int maxStreak = queryMaxStreak(conn, characterId);
+      Connection conn, int seasonId, int characterId, PvpRankRow myRow) throws SQLException {
+    int maxStreak = queryMaxStreak(conn, seasonId, characterId);
     List<PvpModeRecord> records = new ArrayList<>();
     records.add(new PvpModeRecord(
         "RANKED", myRow.wins(), myRow.losses(), myRow.draws(), myRow.rating(), maxStreak));
@@ -212,7 +216,7 @@ final class PvpMatchViews {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       ps.setInt(2, characterId);
-      ps.setInt(3, PvpMatchService.DEFAULT_SEASON_ID);
+      ps.setInt(3, seasonId);
       ps.setInt(4, characterId);
       ps.setInt(5, characterId);
       try (ResultSet rs = ps.executeQuery()) {
@@ -228,21 +232,22 @@ final class PvpMatchViews {
     return List.copyOf(records);
   }
 
-  private static int queryMaxStreak(Connection conn, int characterId) throws SQLException {
+  private static int queryMaxStreak(Connection conn, int seasonId, int characterId)
+      throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(
         "SELECT max_streak FROM pvp_player_rating WHERE character_id=? AND season_id=?")) {
       ps.setInt(1, characterId);
-      ps.setInt(2, PvpMatchService.DEFAULT_SEASON_ID);
+      ps.setInt(2, seasonId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? Math.max(0, rs.getInt(1)) : 0;
       }
     }
   }
 
-  private static long queryLatestUpdateMs(Connection conn) throws SQLException {
+  private static long queryLatestUpdateMs(Connection conn, int seasonId) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(
         "SELECT COALESCE(MAX(updated_at), 0) FROM pvp_player_rating WHERE season_id=?")) {
-      ps.setInt(1, PvpMatchService.DEFAULT_SEASON_ID);
+      ps.setInt(1, seasonId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
       }
@@ -1166,6 +1171,9 @@ final class PvpMatchViews {
     try (Connection conn = dao.database().open()) {
       Set<Integer> busyChars = loadBusyRoomCharacters(conn);
       boolean hasRatings = PvpMatchService.hasTable(conn, "pvp_player_rating");
+      int seasonId = hasRatings
+          ? PvpMatchStore.readActiveSeasonIdReadOnly(conn)
+          : PvpMatchService.DEFAULT_SEASON_ID;
       List<InviteCandidate> candidates = new ArrayList<>();
       Set<Integer> seen = new HashSet<>();
       for (Session s : onlineSessions) {
@@ -1178,7 +1186,7 @@ final class PvpMatchViews {
             || busyChars.contains(cid) || !seen.add(cid)) {
           continue;
         }
-        int rating = hasRatings ? readOptionalRating(conn, cid) : 0;
+        int rating = hasRatings ? readOptionalRating(conn, seasonId, cid) : 0;
         int grade = rating > 0 ? PvpMatchService.gradeForRating(rating) : 0;
         candidates.add(new InviteCandidate(cid, account, rating, grade));
       }
@@ -1204,10 +1212,12 @@ final class PvpMatchViews {
     return busy;
   }
 
-  private static int readOptionalRating(Connection conn, int characterId) throws SQLException {
-    String sql = "SELECT rating FROM pvp_player_rating WHERE character_id=?";
+  private static int readOptionalRating(Connection conn, int seasonId, int characterId)
+      throws SQLException {
+    String sql = "SELECT rating FROM pvp_player_rating WHERE season_id=? AND character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, characterId);
+      ps.setInt(1, seasonId);
+      ps.setInt(2, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? Math.max(0, rs.getInt(1)) : 0;
       }

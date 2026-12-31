@@ -698,12 +698,16 @@ public final class PvpMatchService {
     PvpMatchStore.RoomMeta roomMeta = PvpMatchStore.loadRoomMeta(conn, roomSerial);
     PvpMatchStore.markRoomSettled(conn, roomSerial, now);
     if (roomMeta != null && MODE_TOURN_PRELIM.equals(roomMeta.mode())) {
-      applyPrelimSettlement(conn, DEFAULT_SEASON_ID, winnerId, loserId, draw, now);
+      applyPrelimSettlement(conn, seasonId, winnerId, loserId, draw, now);
     } else if (roomMeta != null && MODE_TOURN_FINALS.equals(roomMeta.mode())) {
       applyFinalsSettlement(conn, roomSerial, winnerId, loserId, draw, now);
     }
     return new MatchSettlement(matchId, roomSerial, winnerId, loserId, draw,
         wBefore, wAfter, lBefore, lAfter, tierForRating(wAfter), tierForRating(lAfter));
+  }
+
+  public static int activeSeasonId(Connection conn) throws SQLException {
+    return conn == null ? DEFAULT_SEASON_ID : PvpMatchStore.readActiveSeasonIdReadOnly(conn);
   }
 
   public static int activeSeasonId(P12WaveStateDao dao) {

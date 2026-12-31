@@ -292,13 +292,160 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
     return q2.roomSerial();
   }
 
+  private static Session makeSession(String id, int charId, String name) {
+    Session s = new Session(id, null, null);
+    s.characterId(charId);
+    s.account(name);
+    return s;
+  }
+
+  private static Map<String, Object> sendOp(
+      P12WaveStateDao dao, int charId, Session session, int opcode) {
+    Map<String, Object> out = new LinkedHashMap<>();
+    PvpMatchService.handlePacket(dao, charId, session, new Packet(opcode, new byte[0]), out);
+    return out;
+  }
+
+  private static String queryString(Database db, String sql, Object... args) throws Exception {
+    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : "";
+      }
+    }
+  }
+
+  private static void verifyCrossSeasonRankInviteScoreBoardAndPrelim(Path dir) throws Exception {
+    Path dbFile = dir.resolve("cross_season_context.sqlite");
+    try (Database db = new Database(dbFile.toString())) {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_character("
+            + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, "
+            + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+        st.execute("INSERT INTO game_character VALUES(301,31,0,0),(302,32,0,0),(303,33,0,0)");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      long t1 = Instant.parse("2026-12-28T10:00:00Z").toEpochMilli();
+      // Season 1: 301 连胜 2 场建立显著高于 Season 2 的旧赛季积分与连胜
+      PvpMatchService.settleMatch(dao, matchPair(dao, 301, "S1Champ", 302, "S1Runner"), 301, 302, false, t1);
+      PvpMatchService.settleMatch(dao, matchPair(dao, 301, "S1Champ", 302, "S1Runner"), 301, 302, false, t1 + 60_000L);
+      var s1Champ = PvpMatchService.playerSeasonRating(dao, 301, 1);
+      check(s1Champ != null && s1Champ.wins() == 2 && s1Champ.streak() == 2,
+          "season 1 stats seeded: " + s1Champ);
+
+      // 轮换至 Season 2 并完成 1 场 Season 2 排位赛（301 胜 302，当季胜场=1、连胜=1）
+      long t2 = Instant.parse("2026-12-29T01:00:00Z").toEpochMilli();
+      var rot = PvpMatchService.rotateSeason(dao, t2);
+      check(rot.rotated() && rot.newSeasonId() == 2, "rotated to season 2: " + rot);
+      int s2Room = matchPair(dao, 301, "S1Champ", 302, "S1Runner");
+      PvpMatchService.settleMatch(dao, s2Room, 301, 302, false, t2 + 60_000L);
+
+      var s2Champ = PvpMatchService.playerSeasonRating(dao, 301, 2);
+      var s2Runner = PvpMatchService.playerSeasonRating(dao, 302, 2);
+      check(s2Champ != null && s2Runner != null && s2Champ.rating() != s1Champ.rating(),
+          "season 2 ratings distinct from season 1");
+
+      verifySeason2RankInviteAndScoreBoard(dao, s2Champ, s2Runner);
+      verifySeason2TournamentPrelimProgression(db, dao, t2 + 120_000L);
+    } finally {
+      PvpMatchService.setOnlineSessionSupplier(List::of);
+      Files.deleteIfExists(dbFile);
+    }
+  }
+
+  private static void verifySeason2RankInviteAndScoreBoard(
+      P12WaveStateDao dao,
+      PvpMatchService.SeasonRatingSnapshot s2Champ,
+      PvpMatchService.SeasonRatingSnapshot s2Runner) {
+    Session s301 = makeSession("cs-301", 301, "S1Champ");
+    Session s302 = makeSession("cs-302", 302, "S1Runner");
+    Session s303 = makeSession("cs-303", 303, "S1Guest");
+
+    // OP_RANK_LIST 与当季 summary / playerSeasonRating 100% 一致
+    var summary301 = PvpMatchViews.summary(dao, 301);
+    var rankSnap = PvpMatchViews.rankListSnapshot(dao, 301);
+    Map<String, Object> rankOut = sendOp(dao, 301, s301, PvpMatchService.OP_RANK_LIST);
+    check(Integer.valueOf(0).equals(rankOut.get("Result")), "OP_RANK_LIST succeeded");
+    check(Long.valueOf(s2Champ.rating()).equals(rankOut.get("BattlePoint")),
+        "OP_RANK_LIST BattlePoint matches Season 2: " + rankOut.get("BattlePoint"));
+    check(summary301.rating() == s2Champ.rating() && rankSnap.rating() == s2Champ.rating()
+        && rankSnap.grade() == summary301.grade()
+        && !rankSnap.myRanks().isEmpty() && rankSnap.myRanks().getFirst().wins() == 1
+        && !rankSnap.recordInfos().isEmpty() && rankSnap.recordInfos().getFirst().maxStreak() == 1,
+        "rankListSnapshot matches Season 2 without Season 1 bleed: " + rankSnap);
+
+    // OP_INVITE_PLAYER_LIST 返回 Season 2 候选评分
+    PvpMatchService.setOnlineSessionSupplier(() -> List.of(s301, s302, s303));
+    Map<String, Object> inviteOut = sendOp(dao, 303, s303, PvpMatchService.OP_INVITE_PLAYER_LIST);
+    check(Integer.valueOf(0).equals(inviteOut.get("Result"))
+        && Long.valueOf(2L).equals(inviteOut.get("TotalCount")),
+        "OP_INVITE_PLAYER_LIST returned 2 candidates: " + inviteOut);
+    var candidates = PvpMatchViews.listInvitablePlayers(dao, 303, List.of(s301, s302, s303));
+    for (var c : candidates) {
+      int expected = c.characterId() == 301 ? s2Champ.rating() : s2Runner.rating();
+      check(c.rating() == expected, "invite candidate uses Season 2 rating: " + c);
+    }
+
+    // OP_SCORE_BOARD 与 OP_MVP 严格使用 Season 2 胜场与连胜（1/1 而非 Season 1 的 2/2）
+    Map<String, Object> sbOut = sendOp(dao, 301, s301, PvpMatchService.OP_SCORE_BOARD);
+    check(Integer.valueOf(0).equals(sbOut.get("Result")) && sbOut.get("Players") != null,
+        "OP_SCORE_BOARD succeeded: " + sbOut);
+    Map<String, Object> mvpOut = sendOp(dao, 301, s301, PvpMatchService.OP_MVP);
+    check(Integer.valueOf(0).equals(mvpOut.get("Result"))
+        && Integer.valueOf(1).equals(mvpOut.get("WinningStreak"))
+        && Long.valueOf(1L).equals(mvpOut.get("WinCount")),
+        "OP_MVP returns Season 2 streak=1 wins=1 (no Season 1 bleed): " + mvpOut);
+  }
+
+  private static void verifySeason2TournamentPrelimProgression(
+      Database db, P12WaveStateDao dao, long nowMs) throws Exception {
+    Session s301 = makeSession("t2-301", 301, "S1Champ");
+    Session s302 = makeSession("t2-302", 302, "S1Runner");
+    check(Integer.valueOf(0).equals(sendOp(dao, 301, s301, PvpMatchService.OP_APPLY_TOURN).get("Result")),
+        "301 apply Season 2 tournament");
+    check(Integer.valueOf(0).equals(sendOp(dao, 302, s302, PvpMatchService.OP_APPLY_TOURN).get("Result")),
+        "302 apply Season 2 tournament");
+
+    // 预赛第 1 场结算后：301 回到 REGISTERED 且 prelim_wins=1, room_serial=0
+    sendOp(dao, 301, s301, PvpMatchService.OP_JOIN_PRELIM);
+    Map<String, Object> p1 = sendOp(dao, 302, s302, PvpMatchService.OP_JOIN_PRELIM);
+    int prelimRoom1 = ((Number) p1.get("RoomSerial")).intValue();
+    check(prelimRoom1 > 0, "Season 2 prelim match 1 paired");
+    PvpMatchService.settleMatch(dao, prelimRoom1, 301, 302, false, nowMs);
+    check("REGISTERED".equals(queryString(db,
+        "SELECT state FROM pvp_tournament_entry WHERE season_id=2 AND character_id=301")),
+        "Season 2 prelim winner returned to REGISTERED");
+    check(queryInt(db, "SELECT prelim_wins FROM pvp_tournament_entry WHERE season_id=2 AND character_id=301") == 1
+        && queryInt(db, "SELECT room_serial FROM pvp_tournament_entry WHERE season_id=2 AND character_id=301") == 0,
+        "Season 2 prelim winner wins=1 and room_serial=0");
+    check("REGISTERED".equals(queryString(db,
+        "SELECT state FROM pvp_tournament_entry WHERE season_id=2 AND character_id=302"))
+        && queryInt(db, "SELECT room_serial FROM pvp_tournament_entry WHERE season_id=2 AND character_id=302") == 0,
+        "Season 2 prelim loser returned to REGISTERED with room_serial=0");
+
+    // 预赛第 2 场继续匹配并结算：301 晋级 QUALIFIED_FINALS 且 room_serial=0
+    sendOp(dao, 301, s301, PvpMatchService.OP_JOIN_PRELIM);
+    Map<String, Object> p2 = sendOp(dao, 302, s302, PvpMatchService.OP_JOIN_PRELIM);
+    int prelimRoom2 = ((Number) p2.get("RoomSerial")).intValue();
+    check(prelimRoom2 > 0 && prelimRoom2 != prelimRoom1, "Season 2 prelim match 2 paired");
+    PvpMatchService.settleMatch(dao, prelimRoom2, 301, 302, false, nowMs + 60_000L);
+    check("QUALIFIED_FINALS".equals(queryString(db,
+        "SELECT state FROM pvp_tournament_entry WHERE season_id=2 AND character_id=301"))
+        && queryInt(db, "SELECT prelim_wins FROM pvp_tournament_entry WHERE season_id=2 AND character_id=301") == 2
+        && queryInt(db, "SELECT room_serial FROM pvp_tournament_entry WHERE season_id=2 AND character_id=301") == 0,
+        "Season 2 prelim winner promoted to QUALIFIED_FINALS with wins=2 and room_serial=0");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("pvp-multi-season-daily-");
     try {
       verifySoftResetFormulaBounds();
       verifyLegacySinglePkMigrationAndSeasonRotation(dir);
       verifyDailyPvpRewardsIdempotencyAndRollover(dir);
-      System.out.println("PASS: PvpMultiSeasonAndDailyRewardRegression (migration, rotation, soft-reset, daily rewards)");
+      verifyCrossSeasonRankInviteScoreBoardAndPrelim(dir);
+      System.out.println("PASS: PvpMultiSeasonAndDailyRewardRegression (migration, rotation, soft-reset, daily rewards, cross-season context)");
     } finally {
       Files.deleteIfExists(dir);
     }
