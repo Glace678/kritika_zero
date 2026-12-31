@@ -19,6 +19,7 @@ import java.util.Set;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard.VerifiedEnvelope;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -87,6 +88,15 @@ public final class ContractAndLuckyService {
 
   static boolean handleWave2Lucky(
       Database db, int characterId, Packet packet, Map<String, Object> overrides) {
+    return handleWave2Lucky(db, characterId, packet, null, overrides);
+  }
+
+  static boolean handleWave2Lucky(
+      Database db,
+      int characterId,
+      Packet packet,
+      VerifiedEnvelope envelope,
+      Map<String, Object> overrides) {
     if (packet == null || !isLuckyOpcode(packet.opcode())) {
       return false;
     }
@@ -97,7 +107,7 @@ public final class ContractAndLuckyService {
     try {
       ActionResult res =
           ContractLuckyEngine.handleWave2Packet(
-              db, characterId, packet, System.currentTimeMillis() / 1000L);
+              db, characterId, packet, System.currentTimeMillis() / 1000L, envelope);
       overrides.put("Result", res.accepted() ? 0 : 1);
       overrides.putAll(res.fields());
       return true;
@@ -131,12 +141,18 @@ public final class ContractAndLuckyService {
 
   public static ActionResult handlePacket(Database db, long characterId, Packet packet, long nowEpoch)
       throws SQLException {
+    return handlePacket(db, characterId, packet, nowEpoch, null);
+  }
+
+  static ActionResult handlePacket(
+      Database db, long characterId, Packet packet, long nowEpoch, VerifiedEnvelope envelope)
+      throws SQLException {
     if (characterId <= 0L || packet == null || !supports(packet.opcode())) {
       return new ActionResult(false, "unsupported", Map.of());
     }
     int op = packet.opcode();
     if (ContractLuckyEngine.isLuckyOpcode(op)) {
-      return ContractLuckyEngine.handleWave2Packet(db, characterId, packet, nowEpoch);
+      return ContractLuckyEngine.handleWave2Packet(db, characterId, packet, nowEpoch, envelope);
     }
     PacketReader r = new PacketReader(packet.body() == null ? new byte[0] : packet.body());
     if (op == OP_CONTRACT_EXPIRED || op == OP_CONTRACT_REMOVE

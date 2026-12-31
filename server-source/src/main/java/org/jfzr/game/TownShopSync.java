@@ -14,6 +14,8 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.MerchantRecoveryVault;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard.VerifiedEnvelope;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.TownPurchaseJournal;
 import org.jfzr.economy.zenith.TownStackSaleJournal;
@@ -43,17 +45,25 @@ public final class TownShopSync {
    */
   public static long sell(Database db, long owner, String vendor, int tab, int slot, int count)
       throws Exception {
-    return trade(db, owner, 0d, vendor, false, tab, slot, count).gold();
+    return trade(db, owner, 0d, vendor, false, tab, slot, count, null).gold();
   }
 
   /** Normal purchase for an authenticated role and the server-resolved local merchant. */
   static Result buy(Database db, long owner, double tier, String vendor, int offer, int quantity)
       throws Exception {
-    return trade(db, owner, tier, vendor, true, offer, 0, quantity);
+    return trade(db, owner, tier, vendor, true, offer, 0, quantity, null);
   }
 
   private static Result trade(
-      Database db, long id, double tier, String vendor, boolean buy, int a, int b, int n)
+      Database db,
+      long id,
+      double tier,
+      String vendor,
+      boolean buy,
+      int a,
+      int b,
+      int n,
+      VerifiedEnvelope envelope)
       throws Exception {
     if (n < 1 || n > 1000) {
       throw new IllegalArgumentException("Unsupported trade quantity");
@@ -61,7 +71,7 @@ public final class TownShopSync {
 
     try (var connection = db.open();
         var tx = connection.createStatement()) {
-      return tradeInConnection(connection, tx, db, id, tier, vendor, buy, a, b, n);
+      return tradeInConnection(connection, tx, db, id, tier, vendor, buy, a, b, n, envelope);
     }
   }
 
@@ -76,12 +86,16 @@ public final class TownShopSync {
       boolean buy,
       int a,
       int b,
-      int n)
+      int n,
+      VerifiedEnvelope envelope)
       throws Exception {
     tx.execute("BEGIN IMMEDIATE");
     try {
       if (!P12EconomyService.enforceRuntimeArbitrageGuard(new P12WaveStateDao(db))) {
         throw new BusinessRejectionException("Runtime shop arbitrage guard active");
+      }
+      if (!EconomyWriteReplayGuard.claimPersistentInTx(connection, id, envelope)) {
+        throw new BusinessRejectionException("Duplicate town shop write replay");
       }
       ShopActor actor = readShopActor(connection, id);
       int shop = readCanonicalShop(connection, vendor);
@@ -365,12 +379,15 @@ public final class TownShopSync {
     }
 
     int len = buy ? 12 : 16;
-    byte[] body = packet.body();
-    if (body.length != len && body.length != len + 3) {
+    VerifiedEnvelope envelope =
+        EconomyWriteReplayGuard.verifyEnvelope(clientSession, packet, len, len);
+    if (envelope == null) {
+      ctx.sendPacket(
+          clientSession, new Packet(3695, RoleListBuilder.wstr("该物品当前不可交易，或金币、背包空间不足。")));
       return true;
     }
 
-    var packetReader = new PacketReader(body);
+    var packetReader = new PacketReader(envelope.payload());
     String vendor = clientSession.visibleNpc((int) packetReader.u32());
     if (vendor == null) {
       return true;
@@ -388,8 +405,8 @@ public final class TownShopSync {
       int owner = clientSession.characterId();
       double tier = clientSession.actorStatusValues().getOrDefault("TierAttackPower", 0.0);
       Result result = buy
-          ? buy(database, owner, tier, vendor, x, n)
-          : trade(database, owner, tier, vendor, false, x, y, n);
+          ? trade(database, owner, tier, vendor, true, x, 0, n, envelope)
+          : trade(database, owner, tier, vendor, false, x, y, n, envelope);
       for (var item : result.additions()) {
         ctx.sendPacket(clientSession, new Packet(60812, BackpackSender.buildAcquired(item)));
       }

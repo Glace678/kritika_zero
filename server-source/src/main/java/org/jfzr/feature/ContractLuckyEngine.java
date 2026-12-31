@@ -26,6 +26,8 @@ import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard.VerifiedEnvelope;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.ContractAndLuckyService.ActionResult;
@@ -105,6 +107,12 @@ final class ContractLuckyEngine {
 
   static ActionResult handleWave2Packet(Database db, long characterId, Packet packet, long nowEpoch)
       throws SQLException {
+    return handleWave2Packet(db, characterId, packet, nowEpoch, null);
+  }
+
+  static ActionResult handleWave2Packet(
+      Database db, long characterId, Packet packet, long nowEpoch, VerifiedEnvelope envelope)
+      throws SQLException {
     if (characterId <= 0L) {
       return new ActionResult(false, "invalid_character", Map.of("Result", 1));
     }
@@ -119,6 +127,9 @@ final class ContractLuckyEngine {
       return handleEventExpired(db, charId, nowEpoch, nowMillis);
     }
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+      if (!EconomyWriteReplayGuard.claimPersistentInTx(conn, charId, envelope)) {
+        return rejectedResult("replay_rejected");
+      }
       ContractAndLuckySchema.ensure(conn);
       boolean hasWindow = hasEventConfigRowInTx(conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS);
       if (hasWindow

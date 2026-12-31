@@ -24,6 +24,8 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.BuyBackService;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard.VerifiedEnvelope;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.TownStackSaleJournal;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
@@ -243,6 +245,16 @@ public final class P12TownConvenienceService {
       List<SellItemRequest> items,
       String visibleNpcId,
       boolean online) {
+    return sellInventoryItemsAtomic(stateDao, characterId, items, visibleNpcId, online, null);
+  }
+
+  static StockActionResult sellInventoryItemsAtomic(
+      P12WaveStateDao stateDao,
+      int characterId,
+      List<SellItemRequest> items,
+      String visibleNpcId,
+      boolean online,
+      VerifiedEnvelope envelope) {
     if (!P12StockSaveBridge.isEnabled() || stateDao == null || characterId <= 0) {
       Outcome outcome = online ? Outcome.REJECTED : Outcome.NOT_APPLICABLE;
       return new StockActionResult(outcome, 0L, 0L);
@@ -258,7 +270,8 @@ public final class P12TownConvenienceService {
       return stateDao.runAtomic(
           true,
           connection ->
-              executeBatchSaleInTx(connection, characterId, items, visibleNpcId, online, nowMillis));
+              executeBatchSaleInTx(
+                  connection, characterId, items, visibleNpcId, online, nowMillis, envelope));
     } catch (BusinessRejectionException rejected) {
       return new StockActionResult(Outcome.REJECTED, 0L, 0L);
     }
@@ -270,8 +283,12 @@ public final class P12TownConvenienceService {
       List<SellItemRequest> items,
       String visibleNpcId,
       boolean online,
-      long nowMillis)
+      long nowMillis,
+      VerifiedEnvelope envelope)
       throws SQLException {
+    if (!EconomyWriteReplayGuard.claimPersistentInTx(connection, characterId, envelope)) {
+      throw new BusinessRejectionException("Duplicate batch sell replay");
+    }
     if (!TradeModels.tableExists(connection, "game_character")) {
       if (online) {
         throw new BusinessRejectionException("Missing game_character table for online sale");

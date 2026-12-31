@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.FrameCodec;
@@ -194,6 +195,7 @@ public final class LoopG11LuckyClosureRegression {
     s.accountId(accountId);
     s.playerSerial(charId * 10);
     s.account(name);
+    s.villageEntry(true);
     return s;
   }
 
@@ -546,6 +548,58 @@ public final class LoopG11LuckyClosureRegression {
       check(queryLong(db, "SELECT gold FROM game_character WHERE id=102") == bobGold - 500L,
           "online 0x42CB deducted 100 gold");
       verifyJournalBalanced(db, 11L, 1400L);
+
+      // 交替序号重放（跨 opcode 1 -> 2 -> 1 / 2 -> 5 -> 2）必须拦截且零扣费
+      long goldBeforeAlt = queryLong(db, "SELECT gold FROM game_character WHERE id=102");
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_CHANGE_NUMBER, okPick7)
+          .get("Result")).intValue() == 1, "alternating cross-opcode replay seq=1 rejected");
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_DRAW, okDraw)
+          .get("Result")).intValue() == 1, "alternating cross-opcode replay seq=2 rejected");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=102") == goldBeforeAlt,
+          "alternating lucky replay leaves gold unchanged");
+
+      // 255 -> 0 -> 1 跨边界递进放行
+      EconomyWriteReplayGuard.resetSession(onlineBob);
+      for (int wrapSeq : new int[] {255, 0, 1}) {
+        byte[] wrapDraw = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_DRAW, new byte[0], wrapSeq);
+        check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_DRAW, wrapDraw)
+            .get("Result")).intValue() == 0, "wraparound lucky draw seq=" + wrapSeq + " accepted");
+      }
+
+      // 断线重连新建 Session 在短窗 TTL 内重放 seq=88 拦截，新 seq=89 与超 TTL 后 seq=88 放行
+      EmbeddedChannel ch2 = new EmbeddedChannel();
+      EmbeddedChannel ch3 = new EmbeddedChannel();
+      String prevTtl = System.getProperty(EconomyWriteReplayGuard.TTL_PROPERTY);
+      try {
+        System.setProperty(EconomyWriteReplayGuard.TTL_PROPERTY, "80");
+        byte[] drawSeq88 = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_DRAW, new byte[0], 88);
+        check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_DRAW, drawSeq88)
+            .get("Result")).intValue() == 0, "fresh lucky draw seq=88 accepted");
+        long goldAfter88 = queryLong(db, "SELECT gold FROM game_character WHERE id=102");
+
+        Session reconnected = makeOnlineSession(ch2, 102, 2L, "Bob");
+        check(((Number) dispatchDecoded(db, reconnected, P12EconomyService.OP_LUCKY_DRAW, drawSeq88)
+            .get("Result")).intValue() == 1, "reconnect short-window replay lucky draw seq=88 rejected");
+        check(queryLong(db, "SELECT gold FROM game_character WHERE id=102") == goldAfter88,
+            "reconnect replay lucky draw leaves gold unchanged");
+
+        byte[] drawSeq89 = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_DRAW, new byte[0], 89);
+        check(((Number) dispatchDecoded(db, reconnected, P12EconomyService.OP_LUCKY_DRAW, drawSeq89)
+            .get("Result")).intValue() == 0, "reconnect new seq=89 lucky draw accepted");
+
+        Thread.sleep(110L);
+        Session reconnected3 = makeOnlineSession(ch3, 102, 2L, "Bob");
+        check(((Number) dispatchDecoded(db, reconnected3, P12EconomyService.OP_LUCKY_DRAW, drawSeq88)
+            .get("Result")).intValue() == 0, "post-TTL lucky draw seq=88 accepted");
+      } finally {
+        if (prevTtl == null) {
+          System.clearProperty(EconomyWriteReplayGuard.TTL_PROPERTY);
+        } else {
+          System.setProperty(EconomyWriteReplayGuard.TTL_PROPERTY, prevTtl);
+        }
+        ch2.finishAndReleaseAll();
+        ch3.finishAndReleaseAll();
+      }
     } finally {
       ch.finishAndReleaseAll();
     }

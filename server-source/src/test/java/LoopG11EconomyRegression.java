@@ -3,6 +3,7 @@
 // 【线程模型与不变量】单测独占临时库，验证托管守恒、封盘拒注、原子派彩防重领、灯笼词条锁定扣费与无套利环。
 // 【安全修改指南】以 java -ea LoopG11EconomyRegression 运行，不得读写正式玩家存档或篡改原版经济数值。
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -10,20 +11,24 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class LoopG11EconomyRegression {
   private static int assertions;
@@ -416,6 +421,120 @@ public final class LoopG11EconomyRegression {
     check(fair.offersAudited() == 1 && !fair.arbitrageDetected(), "fair shop has zero arbitrage cycle");
   }
 
+  private static Session makeOnlineSession(EmbeddedChannel ch, int charId, long accountId, String name) {
+    Session s = new Session("g11-online-" + charId, ch, Stage.GAME);
+    s.characterId(charId);
+    s.accountId(accountId);
+    s.playerSerial(charId * 10);
+    s.account(name);
+    s.villageEntry(true);
+    return s;
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int seq) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) (seq & 0xFF);
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int crc = 0;
+    for (int i = 0; i < frame.length - 2; i++) {
+      crc ^= Byte.toUnsignedInt(frame[i]) << 8;
+      for (int bit = 0; bit < 8; bit++) {
+        crc = ((crc << 1) ^ ((crc & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (crc >>> 8);
+    body[payload.length + 2] = (byte) crc;
+    return body;
+  }
+
+  private static void verifyOnlineBettingReplayGuard(Database db, P12WaveStateDao dao) throws Exception {
+    P12EconomyService.openBettingRound(dao, 9201, System.currentTimeMillis() + 60_000L, 500);
+    byte[] betPayload = new PacketWriter().u32(1).u32(100).toByteArray();
+    EmbeddedChannel ch1 = new EmbeddedChannel();
+    EmbeddedChannel ch2 = new EmbeddedChannel();
+    EmbeddedChannel ch3 = new EmbeddedChannel();
+    String prevTtl = System.getProperty(EconomyWriteReplayGuard.TTL_PROPERTY);
+    try {
+      System.setProperty(EconomyWriteReplayGuard.TTL_PROPERTY, "80");
+      Session online = makeOnlineSession(ch1, 101, 1L, "Alice");
+      long gold0 = queryLong(db, "SELECT gold FROM game_character WHERE id=101");
+
+      // 在线裸包与篡改 CRC16 拒绝
+      check(((Number) dispatch(db, online, P12EconomyService.OP_BETTING_REQUEST, betPayload)
+          .get("Result")).intValue() == 1, "online bare 0x30A2 rejected");
+      byte[] badBet = wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, betPayload, 1);
+      badBet[badBet.length - 1] ^= 0x11;
+      check(((Number) dispatch(db, online, P12EconomyService.OP_BETTING_REQUEST, badBet)
+          .get("Result")).intValue() == 1, "online tampered CRC16 0x30A2 rejected");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == gold0,
+          "invalid online 0x30A2 leaves gold unchanged");
+
+      // 交替序号 1 -> 2 -> 1 拦截
+      byte[] betSeq1 = wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, betPayload, 1);
+      byte[] betSeq2 = wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, betPayload, 2);
+      check(((Number) dispatch(db, online, P12EconomyService.OP_BETTING_REQUEST, betSeq1)
+          .get("Result")).intValue() == 0, "online 0x30A2 seq=1 accepted");
+      check(((Number) dispatch(db, online, P12EconomyService.OP_BETTING_REQUEST, betSeq2)
+          .get("Result")).intValue() == 0, "online 0x30A2 seq=2 accepted");
+      long goldAfter2 = queryLong(db, "SELECT gold FROM game_character WHERE id=101");
+      check(goldAfter2 == gold0 - 200L, "two online bets deducted 200 gold");
+      check(((Number) dispatch(db, online, P12EconomyService.OP_BETTING_REQUEST, betSeq1)
+          .get("Result")).intValue() == 1, "alternating replay 0x30A2 seq 1->2->1 rejected");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == goldAfter2,
+          "alternating replay 0x30A2 leaves gold unchanged");
+
+      // 255 -> 0 -> 1 跨边界递进放行
+      EconomyWriteReplayGuard.resetSession(online);
+      for (int wrapSeq : new int[] {255, 0, 1}) {
+        byte[] wrapPayload = new PacketWriter().u32(1).u32(101).toByteArray();
+        check(((Number) dispatch(
+            db, online, P12EconomyService.OP_BETTING_REQUEST,
+            wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, wrapPayload, wrapSeq))
+            .get("Result")).intValue() == 0, "wraparound 0x30A2 seq=" + wrapSeq + " accepted");
+      }
+
+      // 断线重连新建 Session 在短窗 TTL 内重放 seq=55 拦截，新 seq=56 与超 TTL 后 seq=55 放行
+      byte[] betSeq55 = wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, betPayload, 55);
+      check(((Number) dispatch(db, online, P12EconomyService.OP_BETTING_REQUEST, betSeq55)
+          .get("Result")).intValue() == 0, "fresh 0x30A2 seq=55 accepted");
+      long goldAfter55 = queryLong(db, "SELECT gold FROM game_character WHERE id=101");
+
+      Session reconnected = makeOnlineSession(ch2, 101, 1L, "Alice");
+      check(((Number) dispatch(db, reconnected, P12EconomyService.OP_BETTING_REQUEST, betSeq55)
+          .get("Result")).intValue() == 1, "reconnect short-window replay 0x30A2 seq=55 rejected");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == goldAfter55,
+          "reconnect replay 0x30A2 leaves gold unchanged");
+
+      byte[] betSeq56 = wrapNativeEnvelope(P12EconomyService.OP_BETTING_REQUEST, betPayload, 56);
+      check(((Number) dispatch(db, reconnected, P12EconomyService.OP_BETTING_REQUEST, betSeq56)
+          .get("Result")).intValue() == 0, "reconnect new seq=56 accepted");
+
+      Thread.sleep(110L);
+      Session reconnected3 = makeOnlineSession(ch3, 101, 1L, "Alice");
+      check(((Number) dispatch(db, reconnected3, P12EconomyService.OP_BETTING_REQUEST, betSeq55)
+          .get("Result")).intValue() == 0, "post-TTL 0x30A2 seq=55 accepted");
+
+      // 结算后测试 0xAB57 领奖在线信封拒绝裸包、放行签名包并防重放
+      P12EconomyService.settleBettingRound(dao, 9201, 1, "Alice");
+      check(Boolean.FALSE.equals(dispatch(db, reconnected3, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+          .get("IsSucceeded")), "online bare 0xAB57 rejected");
+      byte[] rewardSeq57 = wrapNativeEnvelope(P12EconomyService.OP_BETTING_REWARD, new byte[0], 57);
+      check(Boolean.TRUE.equals(dispatch(db, reconnected3, P12EconomyService.OP_BETTING_REWARD, rewardSeq57)
+          .get("IsSucceeded")), "valid online 0xAB57 seq=57 accepted");
+      check(Boolean.FALSE.equals(dispatch(db, reconnected3, P12EconomyService.OP_BETTING_REWARD, rewardSeq57)
+          .get("IsSucceeded")), "replayed online 0xAB57 seq=57 rejected");
+    } finally {
+      if (prevTtl == null) {
+        System.clearProperty(EconomyWriteReplayGuard.TTL_PROPERTY);
+      } else {
+        System.setProperty(EconomyWriteReplayGuard.TTL_PROPERTY, prevTtl);
+      }
+      ch1.finishAndReleaseAll();
+      ch2.finishAndReleaseAll();
+      ch3.finishAndReleaseAll();
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     String prevStockSync = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
     System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "true");
@@ -427,6 +546,7 @@ public final class LoopG11EconomyRegression {
       P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
       verifyCashExchangeLoop(db, dao);
       verifyBettingLoop(db, dao);
+      verifyOnlineBettingReplayGuard(db, dao);
       verifyLuckyNumbersLoop(db, dao);
       verifyCashShopQuotas(db, dao);
       verifyArbitrageAudit(db);

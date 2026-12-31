@@ -8,6 +8,7 @@ package org.jfzr.feature;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard.VerifiedEnvelope;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -113,18 +114,23 @@ public final class P12WaveHandlers {
       return true;
     }
     Packet dispatchPacket = packet;
+    VerifiedEnvelope envelope = null;
     if (P12EconomyService.isLuckyWriteOpcode(opcode)) {
-      byte[] stripped = P12EconomyService.verifyLuckyWriteEnvelope(clientSession, opcode, packet);
-      if (stripped == null) {
+      envelope = P12EconomyService.verifyLuckyWriteEnvelope(clientSession, opcode, packet);
+      if (envelope == null) {
         overrides.put("Result", 1);
         return true;
       }
-      dispatchPacket = new Packet(opcode, stripped);
+      dispatchPacket = new Packet(opcode, envelope.payload());
     }
     try {
       var res =
           ContractAndLuckyService.handlePacket(
-              stateDao.database(), characterId, dispatchPacket, System.currentTimeMillis() / 1000L);
+              stateDao.database(),
+              characterId,
+              dispatchPacket,
+              System.currentTimeMillis() / 1000L,
+              envelope);
       overrides.put("Result", res.accepted() ? 0 : 1);
       overrides.putAll(res.fields());
       return true;

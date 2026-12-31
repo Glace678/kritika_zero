@@ -6,7 +6,12 @@
 
 package org.jfzr.protocol;
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.util.Arrays;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard.VerifiedEnvelope;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class NativeRequestEnvelopeRegression {
   private static final int SAMPLE_OPCODE = 0x1234;
@@ -19,6 +24,7 @@ public final class NativeRequestEnvelopeRegression {
     verifyLegacyBypassDisabled();
     verifyValidEnvelopeAndBoundaries();
     verifyLengthBoundsAndTampering();
+    verifyEconomyWriteReplayGuardWindow();
     System.out.println("native_request_envelope: all checks passed");
   }
 
@@ -122,6 +128,82 @@ public final class NativeRequestEnvelopeRegression {
     expectIllegalArg(
         "mismatched opcode",
         () -> NativeRequestEnvelope.payload(new Packet(SAMPLE_OPCODE + 1, body), 0, 10));
+  }
+
+  private static void verifyEconomyWriteReplayGuardWindow() {
+    // 离线无通道会话保持精确长度兼容且不被滑动窗口误拦
+    Session offline = new Session("offline-guard", null, Stage.GAME);
+    offline.characterId(11);
+    Packet bare = new Packet(0x2878, SAMPLE_PAYLOAD);
+    VerifiedEnvelope off1 = EconomyWriteReplayGuard.verifyEnvelope(offline, bare, 4, 4);
+    VerifiedEnvelope off2 = EconomyWriteReplayGuard.verifyEnvelope(offline, bare, 4, 4);
+    if (off1 == null || off2 == null || off1.online() || !Arrays.equals(SAMPLE_PAYLOAD, off1.payload())) {
+      throw new AssertionError("offline exact-length payload must remain compatible");
+    }
+
+    EmbeddedChannel ch = new EmbeddedChannel();
+    try {
+      Session online = new Session("online-guard", ch, Stage.GAME);
+      online.account("guard-user");
+      online.characterId(11);
+
+      // 裸包在线连接必须拒绝
+      if (EconomyWriteReplayGuard.verifyEnvelope(online, bare, 4, 4) != null) {
+        throw new AssertionError("online bare packet must be rejected");
+      }
+
+      // 交替序号 1 -> 2 -> 1（跨 opcode）必须拦截
+      Packet p1 = new Packet(0x2878, withValidTrailer(0x2878, SAMPLE_PAYLOAD, (byte) 1));
+      Packet p2 = new Packet(0xBE87, withValidTrailer(0xBE87, SAMPLE_PAYLOAD, (byte) 2));
+      VerifiedEnvelope v1 = EconomyWriteReplayGuard.verifyEnvelope(online, p1, 4, 4);
+      VerifiedEnvelope v2 = EconomyWriteReplayGuard.verifyEnvelope(online, p2, 4, 4);
+      if (v1 == null || !v1.online() || v1.seq() != 1 || v2 == null || v2.seq() != 2) {
+        throw new AssertionError("seq=1 and seq=2 must be accepted");
+      }
+      if (EconomyWriteReplayGuard.verifyEnvelope(online, p1, 4, 4) != null) {
+        throw new AssertionError("alternating replay seq 1->2->1 must be rejected");
+      }
+
+      // 窗口内未消费乱序 5 -> 4 放行，二次 4 拒绝
+      Packet p5 = new Packet(0x2878, withValidTrailer(0x2878, SAMPLE_PAYLOAD, (byte) 5));
+      Packet p4 = new Packet(0x2878, withValidTrailer(0x2878, SAMPLE_PAYLOAD, (byte) 4));
+      if (EconomyWriteReplayGuard.verifyEnvelope(online, p5, 4, 4) == null
+          || EconomyWriteReplayGuard.verifyEnvelope(online, p4, 4, 4) == null) {
+        throw new AssertionError("unconsumed in-window seq=4 must be accepted");
+      }
+      if (EconomyWriteReplayGuard.verifyEnvelope(online, p4, 4, 4) != null) {
+        throw new AssertionError("replayed in-window seq=4 must be rejected");
+      }
+
+      // 跨越 255 -> 0 -> 1 边界递进必须放行，且已消费的 255/254 回放必须拦截
+      EconomyWriteReplayGuard.resetSession(online);
+      for (int seq : new int[] {254, 255, 0, 1}) {
+        Packet wrapped = new Packet(0x2878, withValidTrailer(0x2878, SAMPLE_PAYLOAD, (byte) seq));
+        VerifiedEnvelope ok = EconomyWriteReplayGuard.verifyEnvelope(online, wrapped, 4, 4);
+        if (ok == null || ok.seq() != seq) {
+          throw new AssertionError("wraparound seq=" + seq + " must be accepted");
+        }
+      }
+      for (int replayed : new int[] {255, 254, 0, 1}) {
+        Packet dup = new Packet(0x2878, withValidTrailer(0x2878, SAMPLE_PAYLOAD, (byte) replayed));
+        if (EconomyWriteReplayGuard.verifyEnvelope(online, dup, 4, 4) != null) {
+          throw new AssertionError("replayed wraparound seq=" + replayed + " must be rejected");
+        }
+      }
+
+      // 超出窗口宽度回退（highSeq=100, seq=20, delta=-80）必须拦截
+      EconomyWriteReplayGuard.resetSession(online);
+      Packet p100 = new Packet(0x2878, withValidTrailer(0x2878, SAMPLE_PAYLOAD, (byte) 100));
+      Packet p20 = new Packet(0x2878, withValidTrailer(0x2878, SAMPLE_PAYLOAD, (byte) 20));
+      if (EconomyWriteReplayGuard.verifyEnvelope(online, p100, 4, 4) == null) {
+        throw new AssertionError("initial seq=100 must be accepted");
+      }
+      if (EconomyWriteReplayGuard.verifyEnvelope(online, p20, 4, 4) != null) {
+        throw new AssertionError("out-of-window rollback seq=100->20 must be rejected");
+      }
+    } finally {
+      ch.finishAndReleaseAll();
+    }
   }
 
   private static byte[] withValidTrailer(int opcode, byte[] payload, byte seq) {

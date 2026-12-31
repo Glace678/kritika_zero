@@ -31,6 +31,8 @@ import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.FeaturePackets;
 import org.jfzr.economy.BuyBackService;
+import org.jfzr.economy.EconomyPacketRouter;
+import org.jfzr.economy.RebuyWire;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12InventoryTransformService;
 import org.jfzr.feature.P12StockSaveBridge;
@@ -75,6 +77,7 @@ public final class P12ShopHardeningRegression {
     total += verifyScenarioHBatchSellFailClosedWhenStockNotApplicable();
     total += verifyScenarioHCashShopEntitlementsAndWalletSync();
     total += verifyScenarioHBatchSaleBuyBackJournalRoundTrip();
+    total += verifyScenarioIReplayGuardForAdoptBatchSellAndRebuy();
 
     return total;
   }
@@ -570,6 +573,7 @@ public final class P12ShopHardeningRegression {
       var ch = new EmbeddedChannel();
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session online = onlineVillageSession(ch, "online-f-bank");
+        ctx.sessions().claimAccountOwnership(online);
         byte[] adoptUnique = ints(ItemHash.of("Pet_UniqueLimit1"));
 
         assertOnlineRejected(
@@ -646,6 +650,7 @@ public final class P12ShopHardeningRegression {
         // 1. Standing next to canonical non-pet shop NPC (Blacksmith, Shop 11) -> reject all 0xAFE6
         Session nonPetVendor = new Session("online-g-blacksmith", ch, Stage.GAME);
         nonPetVendor.account("LedgerAlice");
+        ctx.sessions().claimAccountOwnership(nonPetVendor);
         nonPetVendor.accountId(101L);
         nonPetVendor.characterId(1);
         nonPetVendor.playerSerial(501);
@@ -664,6 +669,7 @@ public final class P12ShopHardeningRegression {
         // 2. Standing next to canonical pet shop NPC (Gilbert, Shop 10) but failing tier/level/class gates or content-only
         Session petVendor = new Session("online-g-gilbert", ch, Stage.GAME);
         petVendor.account("LedgerAlice");
+        ctx.sessions().claimAccountOwnership(petVendor);
         petVendor.accountId(101L);
         petVendor.characterId(1);
         petVendor.playerSerial(501);
@@ -942,6 +948,7 @@ public final class P12ShopHardeningRegression {
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session online = new Session("online-g-cashshop", ch, Stage.GAME);
         online.account("LedgerAlice");
+        ctx.sessions().claimAccountOwnership(online);
         online.accountId(101L);
         online.characterId(1);
         online.playerSerial(501);
@@ -1039,6 +1046,7 @@ public final class P12ShopHardeningRegression {
       String prev = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session online = onlineVillageSession(ch, "online-h-disabled");
+        ctx.sessions().claimAccountOwnership(online);
         System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "false");
         for (byte[] body : List.of(validSell, emptySell)) {
           assertDirectHandleFailClosed(
@@ -1092,6 +1100,7 @@ public final class P12ShopHardeningRegression {
       var ch = new EmbeddedChannel();
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session online = onlineVillageSession(ch, "online-h-buyback");
+        ctx.sessions().claimAccountOwnership(online);
 
         // 1. Atomic rollback when one slot in a buyback-enabled batch is invalid
         assertOnlineRejected(
@@ -1537,6 +1546,43 @@ public final class P12ShopHardeningRegression {
             (122000932, 'custom_package_spoof', 150, 0, 1, 0, 'CUSTOM_PACKAGE', 1),
             (104100301, 'premium_player_slot', 50, 0, 1, 0, 'PLAYER_SLOT', 0)
           """);
+      fx.exec("""
+          CREATE TABLE IF NOT EXISTS direct_purchase_package(
+            parent_oid_product INTEGER NOT NULL,
+            ordinal INTEGER NOT NULL,
+            oid_product INTEGER NOT NULL,
+            product_id TEXT NOT NULL,
+            product_name TEXT NOT NULL,
+            grade TEXT NOT NULL,
+            expire_product INTEGER NOT NULL,
+            item_count INTEGER NOT NULL,
+            PRIMARY KEY(parent_oid_product, ordinal)
+          )
+          """);
+      fx.exec("""
+          INSERT INTO direct_purchase_package(
+            parent_oid_product, ordinal, oid_product, product_id, product_name, grade, expire_product, item_count
+          ) VALUES
+            (121003953, 0, 121003953, 'Potion', 'Potion', 'COMMON', 0, 1),
+            (121003956, 0, 121003956, 'Potion', 'Potion', 'COMMON', 0, 1),
+            (122000932, 0, 122000932, 'Potion', 'Potion', 'COMMON', 0, 1)
+          """);
+      fx.exec("""
+          CREATE TABLE IF NOT EXISTS character_cash_storage(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            character_id INTEGER NOT NULL,
+            item_row_id INTEGER NOT NULL,
+            item_id TEXT,
+            product_id TEXT,
+            status TEXT NOT NULL DEFAULT 'STORED',
+            purchased_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            claimed_at TEXT,
+            tab TEXT NOT NULL DEFAULT 'PURCHASE',
+            slot_index INTEGER NOT NULL DEFAULT -1,
+            stack_count INTEGER NOT NULL DEFAULT 1,
+            purchase_log_id INTEGER
+          )
+          """);
 
       var chAlice = new EmbeddedChannel();
       var chAlt = new EmbeddedChannel();
@@ -1544,21 +1590,26 @@ public final class P12ShopHardeningRegression {
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session alice = new Session("cashshop-alice", chAlice, Stage.GAME);
         alice.account("LedgerAlice");
+        ctx.sessions().claimAccountOwnership(alice);
         alice.accountId(101L);
         alice.characterId(1);
         alice.playerSerial(601);
+        alice.villageEntry(true);
 
         Session aliceAlt = new Session("cashshop-alice-alt", chAlt, Stage.GAME);
         aliceAlt.account("LedgerAlice");
         aliceAlt.accountId(101L);
         aliceAlt.characterId(11);
         aliceAlt.playerSerial(602);
+        aliceAlt.villageEntry(true);
 
         Session spoofBob = new Session("cashshop-spoof", chSpoof, Stage.GAME);
         spoofBob.account("LedgerBob");
+        ctx.sessions().claimAccountOwnership(spoofBob);
         spoofBob.accountId(102L);
         spoofBob.characterId(1); // Owned by LedgerAlice (101), not LedgerBob (102)
         spoofBob.playerSerial(603);
+        spoofBob.villageEntry(true);
 
         var customRoute = P12BinaryWireCodec.route(P12EconomyService.OP_CASHSHOP_BUY_CUSTOM);
         var slotRoute = P12BinaryWireCodec.route(P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT);
@@ -1584,9 +1635,14 @@ public final class P12ShopHardeningRegression {
                 ctx, alice, LedgerFixture.signed(P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, ints(121003953))),
             "custom package 121003953 routed");
         List<Packet> cashPkgFrames = drainPackets(chAlice);
+        Packet cashPkgReply = cashPkgFrames.stream()
+            .filter(p -> p.opcode() == customRoute.s2cOpcode())
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("missing custom package reply frame"));
+        Object cashPkgResult = P12BinaryWireCodec.decodeReply(customRoute, cashPkgReply.body()).get("Result");
         fx.check(
-            "OK".equals(P12BinaryWireCodec.decodeReply(customRoute, cashPkgFrames.getFirst().body()).get("Result")),
-            "first custom package returns OK");
+            "OK".equals(cashPkgResult),
+            "first custom package returns OK, got=" + cashPkgResult);
         fx.check(fx.value("SELECT cash_point FROM account WHERE id=101") == 900L, "cash custom package deducts 100 cash");
         Packet cashSync = cashPkgFrames.stream()
             .filter(p -> p.opcode() == FeaturePackets.OP_CASH_INFO)
@@ -1620,8 +1676,12 @@ public final class P12ShopHardeningRegression {
                 ctx, alice, LedgerFixture.signed(P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, ints(121003956))),
             "second custom package 121003956 routed");
         List<Packet> goldPkgFrames = drainPackets(chAlice);
+        Packet goldPkgReply = goldPkgFrames.stream()
+            .filter(p -> p.opcode() == customRoute.s2cOpcode())
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("missing gold custom package reply frame"));
         fx.check(
-            "OK".equals(P12BinaryWireCodec.decodeReply(customRoute, goldPkgFrames.getFirst().body()).get("Result")),
+            "OK".equals(P12BinaryWireCodec.decodeReply(customRoute, goldPkgReply.body()).get("Result")),
             "second distinct custom package returns OK");
         fx.check(fx.value("SELECT gold FROM game_character WHERE id=1") == 997_500L, "gold custom package deducts 2500 gold");
         fx.check(
@@ -1645,12 +1705,17 @@ public final class P12ShopHardeningRegression {
                   ctx, alice, LedgerFixture.signed(P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT, new byte[0])),
               "alice player slot purchase " + i);
           List<Packet> frames = drainPackets(chAlice);
+          Packet slotReply = frames.stream()
+              .filter(p -> p.opcode() == slotRoute.s2cOpcode())
+              .findFirst()
+              .orElseThrow(() -> new AssertionError("missing player slot reply frame"));
           fx.check(
-              ((Number) P12BinaryWireCodec.decodeReply(slotRoute, frames.getFirst().body()).get("PremiumPlayerSlot")).longValue() == i + 1L,
+              ((Number) P12BinaryWireCodec.decodeReply(slotRoute, slotReply.body()).get("PremiumPlayerSlot")).longValue() == i + 1L,
               "alice player slot quantity increments");
           fx.check(frames.stream().anyMatch(p -> p.opcode() == FeaturePackets.OP_CASH_INFO),
               "player slot purchase emits 61256 cash sync");
         }
+        ctx.sessions().claimAccountOwnership(aliceAlt);
         for (int i = 0; i < 3; i++) {
           drainPackets(chAlt);
           fx.check(
@@ -1658,8 +1723,12 @@ public final class P12ShopHardeningRegression {
                   ctx, aliceAlt, LedgerFixture.signed(P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT, new byte[0])),
               "aliceAlt player slot purchase " + i);
           List<Packet> frames = drainPackets(chAlt);
+          Packet slotReply = frames.stream()
+              .filter(p -> p.opcode() == slotRoute.s2cOpcode())
+              .findFirst()
+              .orElseThrow(() -> new AssertionError("missing alt player slot reply frame"));
           fx.check(
-              ((Number) P12BinaryWireCodec.decodeReply(slotRoute, frames.getFirst().body()).get("PremiumPlayerSlot")).longValue() == i + 1L,
+              ((Number) P12BinaryWireCodec.decodeReply(slotRoute, slotReply.body()).get("PremiumPlayerSlot")).longValue() == i + 1L,
               "aliceAlt player slot quantity increments");
         }
         fx.check(fx.value("SELECT cash_point FROM account WHERE id=101") == 500L, "8 player slots deduct 400 cash");
@@ -1678,6 +1747,7 @@ public final class P12ShopHardeningRegression {
         fx.check(fx.value("SELECT cash_point FROM account WHERE id=101") == 500L, "9th player slot zero deduction");
 
         // 0x0353 checkBuyableStatus must reflect account-level exhaustion
+        ctx.sessions().claimAccountOwnership(alice);
         drainPackets(chAlice);
         fx.check(
             P12WaveRouter.tryHandle(
@@ -1724,6 +1794,197 @@ public final class P12ShopHardeningRegression {
         chAlice.finishAndReleaseAll();
         chAlt.finishAndReleaseAll();
         chSpoof.finishAndReleaseAll();
+      }
+      return fx.checks();
+    }
+  }
+
+  private static int verifyScenarioIReplayGuardForAdoptBatchSellAndRebuy() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      fx.db.applySchema();
+      for (String col : List.of(
+          "class_id", "level", "exp", "slot_index",
+          "part_head", "part_upper", "part_lower", "part_hand", "part_foot", "part_face", "part_eye",
+          "color_head", "color_upper", "color_lower", "color_hand", "color_foot", "color_face", "color_eye")) {
+        fx.exec("ALTER TABLE game_character ADD COLUMN " + col + " INTEGER DEFAULT 0");
+      }
+      fx.exec("ALTER TABLE game_character ADD COLUMN created_at TEXT DEFAULT '2026-01-01 00:00:00'");
+      fx.exec("INSERT OR REPLACE INTO account(id, login, password_hash) VALUES (101, 'LedgerAlice', 'test-hash')");
+      fx.exec("UPDATE game_character SET level=60, class_id=1 WHERE id=1");
+      fx.exec("ALTER TABLE character_inventory ADD COLUMN created_at TEXT DEFAULT '2026-01-01'");
+      fx.exec("ALTER TABLE ItemInfo ADD COLUMN PriceCategory TEXT DEFAULT ''");
+      fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_MaxDurability REAL DEFAULT 100.0");
+      fx.exec("ALTER TABLE ItemInfo ADD COLUMN src_file TEXT DEFAULT 'Item.xml'");
+      fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_key TEXT");
+      fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_value TEXT");
+      fx.exec("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL DEFAULT 0)");
+      fx.exec("CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER, kind TEXT, status_key TEXT, value REAL, source TEXT)");
+      fx.exec("CREATE TABLE IF NOT EXISTS character_inventory_expansion(character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      fx.exec("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo(ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      fx.exec("INSERT INTO InventoryExtendLevelInfo(ExpandLevel,SlotSize,CashInventoryNumber,src_file) VALUES (1,32,0,'GeneralInfo_CN.xml')");
+      try (var tx = new WriteTxn(fx.observer)) {
+        LedgerSchema.install(fx.observer);
+        tx.commit();
+      }
+      seedCanonicalShopCatalog(fx);
+      seedSellItemPetCatalog(fx);
+      fx.exec("""
+          INSERT INTO ItemInfo(row_id, Id, InventoryTab, Grade, MaxStackCount, MaxPossessionLimit)
+          VALUES (47, 'P12_Pet_47', 'PET_TAB', 'RARE', 1, 0)
+          """);
+      fx.exec("""
+          INSERT INTO SellItem(
+            row_id, Shop_row_id, RowKind, SellItemRef_row_id, OutputItemId, Price_Gold,
+            RegisterTime, UnRegisterTime, RequiredGuildLevelRange, RequiredKirenosLevel,
+            RequiredLevelRange, RequiredTierAttackPowerRange, VisibleClassType,
+            Price_FriendPoint, Price_GuildCoin, Price_ImprintingCoin, Price_WarPoint,
+            Price_MemberSiegeCoin, Price_DestinyPoint, Price_MentorPoint, Price_MenteePoint, Price_Mileage
+          ) VALUES
+            (1010, 10, 'GOODS', NULL, 'P12_Pet_47', '500', '', '', '', '0', '(1,70)', '', 'WARRIOR', '0', '0', '0', '0', '0', '0', '0', '0', '0')
+          """);
+      fx.exec("UPDATE ItemInfo SET SellPrice=250, CanSellTotheShop='true' WHERE row_id=2");
+      fx.insert(1, 1, 0, 5101L, 2, 10);
+      int vendorHash = ItemHash.of(VENDOR);
+      byte[] sellOne = buildBatchSell(vendorHash, new int[][] {{1, 0, 1}});
+      byte[] adopt47 = ints(47);
+      byte[] rebuy0 = new PacketWriter().u32(0).u32(0).toByteArray();
+
+      var ch = new EmbeddedChannel();
+      String prevTtl = System.getProperty(EconomyWriteReplayGuard.TTL_PROPERTY);
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        System.setProperty(EconomyWriteReplayGuard.TTL_PROPERTY, "80");
+        Session online = new Session("online-replay-i", ch, Stage.GAME);
+        online.account("LedgerAlice");
+        ctx.sessions().claimAccountOwnership(online);
+        online.accountId(101L);
+        online.selectCharacter(ctx.characters().findById(1));
+        online.characterId(1);
+        online.playerSerial(501);
+        online.villageEntry(true);
+        online.combatPlayerHp(100.0);
+        online.questNpc(10, VENDOR);
+
+        // 1. 0xFA1F seq=1 -> 0xAFE6 seq=2 -> 重放 0xFA1F seq=1 必须被滑动窗口拦截
+        Packet sellSeq1 = LedgerFixture.signed(P12InventoryTransformService.OP_SHOP_SELL_ITEMS, sellOne, 1);
+        Packet adoptSeq2 = LedgerFixture.signed(P12InventoryTransformService.OP_SHOP_ADOPT_PET, adopt47, 2);
+        fx.check(P12WaveRouter.tryHandle(ctx, online, sellSeq1), "0xFA1F seq=1 handled");
+        drainPackets(ch);
+        fx.check(P12WaveRouter.tryHandle(ctx, online, adoptSeq2), "0xAFE6 seq=2 handled");
+        drainPackets(ch);
+        long goldAfterSeq2 = fx.value("SELECT gold FROM game_character WHERE id=1");
+        long journalAfterSeq2 = fx.value(JOURNAL);
+
+        fx.check(P12WaveRouter.tryHandle(ctx, online, sellSeq1), "replayed 0xFA1F seq=1 handled");
+        List<Packet> replaySellFrames = drainPackets(ch);
+        fx.check(replaySellFrames.stream().noneMatch(p -> p.opcode() == 9317),
+            "alternating replay 0xFA1F seq 1->2->1 must not emit gold sync");
+        fx.check(fx.value("SELECT gold FROM game_character WHERE id=1") == goldAfterSeq2,
+            "alternating replay 0xFA1F must not change gold");
+        fx.check(fx.value(JOURNAL) == journalAfterSeq2,
+            "alternating replay 0xFA1F must not write ledger");
+
+        // 2. 0xBF00 回购：seq=3 成功，同会话重放 seq=2 必须拦截；255 -> 0 -> 1 放行
+        org.jfzr.game.TownShopSync.sell(fx.db, 1L, VENDOR, 1, 0, 1);
+        RebuyWire.publish(ctx, online, VENDOR);
+        drainPackets(ch);
+        Packet rebuySeq3 = LedgerFixture.signed(0xBF00, rebuy0, 3);
+        fx.check(EconomyPacketRouter.tryHandle(ctx, online, rebuySeq3), "0xBF00 seq=3 handled");
+        List<Packet> rebuyFrames = drainPackets(ch);
+        fx.check(rebuyFrames.stream().anyMatch(p -> p.opcode() == 0xBF00 && Arrays.equals(p.body(), new byte[8])),
+            "valid 0xBF00 seq=3 must succeed");
+
+        // 再次卖出一件生成新回购票据，但重放旧 seq=2 必须拦截
+        org.jfzr.game.TownShopSync.sell(fx.db, 1L, VENDOR, 1, 0, 1);
+        RebuyWire.publish(ctx, online, VENDOR);
+        drainPackets(ch);
+        long goldBeforeRebuyReplay = fx.value("SELECT gold FROM game_character WHERE id=1");
+        long journalBeforeRebuyReplay = fx.value(JOURNAL);
+        fx.check(
+            EconomyPacketRouter.tryHandle(ctx, online, LedgerFixture.signed(0xBF00, rebuy0, 2)),
+            "replayed 0xBF00 seq=2 handled");
+        List<Packet> rebuyRejectFrames = drainPackets(ch);
+        fx.check(rebuyRejectFrames.stream().anyMatch(p -> p.opcode() == 3695),
+            "replayed 0xBF00 seq=2 must emit 3695 rejection");
+        fx.check(fx.value("SELECT gold FROM game_character WHERE id=1") == goldBeforeRebuyReplay
+            && fx.value(JOURNAL) == journalBeforeRebuyReplay,
+            "replayed 0xBF00 must not mutate gold or ledger");
+
+        // 3. 255 -> 0 -> 1 跨边界递进放行
+        EconomyWriteReplayGuard.resetSession(online);
+        for (int wrapSeq : new int[] {255, 0, 1}) {
+          fx.check(
+              P12WaveRouter.tryHandle(
+                  ctx, online, LedgerFixture.signed(P12InventoryTransformService.OP_SHOP_ADOPT_PET, adopt47, wrapSeq)),
+              "wraparound 0xAFE6 seq=" + wrapSeq + " handled");
+          List<Packet> wrapFrames = drainPackets(ch);
+          fx.check(wrapFrames.stream().anyMatch(p -> p.opcode() == 9317),
+              "wraparound 0xAFE6 seq=" + wrapSeq + " must succeed");
+        }
+
+        // 4. 断线重连新建 Session，在短窗 TTL 内重放 0xAFE6 seq=42 拦截，新 seq=43 与超 TTL 后 seq=42 放行
+        var ch2 = new EmbeddedChannel();
+        var ch3 = new EmbeddedChannel();
+        try {
+          Packet adoptSeq42 = LedgerFixture.signed(P12InventoryTransformService.OP_SHOP_ADOPT_PET, adopt47, 42);
+          fx.check(P12WaveRouter.tryHandle(ctx, online, adoptSeq42), "fresh 0xAFE6 seq=42 handled");
+          fx.check(drainPackets(ch).stream().anyMatch(p -> p.opcode() == 9317), "fresh 0xAFE6 seq=42 succeeds");
+          long goldAfter42 = fx.value("SELECT gold FROM game_character WHERE id=1");
+          long journalAfter42 = fx.value(JOURNAL);
+
+          Session reconnected = new Session("online-replay-i-2", ch2, Stage.GAME);
+          reconnected.account("LedgerAlice");
+          ctx.sessions().claimAccountOwnership(reconnected);
+          reconnected.accountId(101L);
+          reconnected.characterId(1);
+          reconnected.playerSerial(501);
+          reconnected.villageEntry(true);
+          reconnected.combatPlayerHp(100.0);
+          reconnected.questNpc(10, VENDOR);
+
+          fx.check(P12WaveRouter.tryHandle(ctx, reconnected, adoptSeq42), "reconnect replay 0xAFE6 seq=42 handled");
+          fx.check(drainPackets(ch2).stream().noneMatch(p -> p.opcode() == 9317),
+              "reconnect short-window replay 0xAFE6 seq=42 must be rejected");
+          fx.check(fx.value("SELECT gold FROM game_character WHERE id=1") == goldAfter42
+              && fx.value(JOURNAL) == journalAfter42,
+              "reconnect replay 0xAFE6 must not mutate gold or ledger");
+
+          // 新 seq=43 成功
+          fx.check(
+              P12WaveRouter.tryHandle(
+                  ctx, reconnected, LedgerFixture.signed(P12InventoryTransformService.OP_SHOP_ADOPT_PET, adopt47, 43)),
+              "reconnect new seq=43 handled");
+          fx.check(drainPackets(ch2).stream().anyMatch(p -> p.opcode() == 9317),
+              "reconnect new seq=43 must succeed");
+
+          // 等待超过短窗 TTL 后新建 Session 重放 seq=42 放行
+          Thread.sleep(110L);
+          Session reconnected3 = new Session("online-replay-i-3", ch3, Stage.GAME);
+          reconnected3.account("LedgerAlice");
+          ctx.sessions().claimAccountOwnership(reconnected3);
+          reconnected3.accountId(101L);
+          reconnected3.characterId(1);
+          reconnected3.playerSerial(501);
+          reconnected3.villageEntry(true);
+          reconnected3.combatPlayerHp(100.0);
+          reconnected3.questNpc(10, VENDOR);
+          fx.check(P12WaveRouter.tryHandle(ctx, reconnected3, adoptSeq42), "post-TTL 0xAFE6 seq=42 handled");
+          fx.check(drainPackets(ch3).stream().anyMatch(p -> p.opcode() == 9317),
+              "post-TTL 0xAFE6 seq=42 must succeed");
+        } finally {
+          ch2.finishAndReleaseAll();
+          ch3.finishAndReleaseAll();
+        }
+
+        fx.audit();
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        if (prevTtl == null) {
+          System.clearProperty(EconomyWriteReplayGuard.TTL_PROPERTY);
+        } else {
+          System.setProperty(EconomyWriteReplayGuard.TTL_PROPERTY, prevTtl);
+        }
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
       }
       return fx.checks();
     }

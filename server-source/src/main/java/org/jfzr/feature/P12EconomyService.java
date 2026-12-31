@@ -25,7 +25,8 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
-import org.jfzr.economy.zenith.EconomyEnvelope;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard.VerifiedEnvelope;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.protocol.OpcodeHash;
@@ -111,8 +112,6 @@ public final class P12EconomyService {
 
   private static final BigInteger FEE_BPS_DENOMINATOR = BigInteger.valueOf(10000L);
   private static final Map<Database, Boolean> BETTING_SCHEMA_READY =
-      Collections.synchronizedMap(new WeakHashMap<>());
-  private static final Map<Session, Integer> LAST_ENVELOPE_SEQ =
       Collections.synchronizedMap(new WeakHashMap<>());
 
   private record BettingRound(
@@ -375,27 +374,9 @@ public final class P12EconomyService {
     }
   }
 
-  private static byte[] verifyWriteEnvelope(
+  private static VerifiedEnvelope verifyWriteEnvelope(
       Session clientSession, Packet packet, int minBytes, int maxBytes) {
-    if (packet == null) {
-      return null;
-    }
-    byte[] body = EconomyEnvelope.body(clientSession, packet, minBytes, maxBytes);
-    if (body == null) {
-      return null;
-    }
-    if (clientSession != null && clientSession.channel() != null) {
-      byte[] raw = packet.body();
-      int seq = Byte.toUnsignedInt(raw[raw.length - 3]);
-      synchronized (LAST_ENVELOPE_SEQ) {
-        Integer prev = LAST_ENVELOPE_SEQ.get(clientSession);
-        if (prev != null && prev == seq) {
-          return null;
-        }
-        LAST_ENVELOPE_SEQ.put(clientSession, seq);
-      }
-    }
-    return body;
+    return EconomyWriteReplayGuard.verifyEnvelope(clientSession, packet, minBytes, maxBytes);
   }
 
   private static boolean handleBettingAndLucky(
@@ -421,16 +402,21 @@ public final class P12EconomyService {
       return false;
     }
     Packet dispatchPacket = packet;
+    VerifiedEnvelope envelope = null;
     if (isLuckyWriteOpcode(opcode)) {
-      byte[] stripped = verifyLuckyWriteEnvelope(clientSession, opcode, packet);
-      if (stripped == null) {
+      envelope = verifyLuckyWriteEnvelope(clientSession, opcode, packet);
+      if (envelope == null) {
         overrides.put("Result", 1);
         return true;
       }
-      dispatchPacket = new Packet(opcode, stripped);
+      dispatchPacket = new Packet(opcode, envelope.payload());
     }
     return ContractAndLuckyService.handleWave2Lucky(
-        stateDao == null ? null : stateDao.database(), characterId, dispatchPacket, overrides);
+        stateDao == null ? null : stateDao.database(),
+        characterId,
+        dispatchPacket,
+        envelope,
+        overrides);
   }
 
   private static int bettingStateCode(String state) {
@@ -659,11 +645,13 @@ public final class P12EconomyService {
       overrides.put("Result", 1);
       return true;
     }
-    byte[] body = verifyWriteEnvelope(clientSession, packet, 8, MAX_BETTING_PAYLOAD_BYTES);
-    if (body == null || body.length < 8) {
+    VerifiedEnvelope envelope =
+        verifyWriteEnvelope(clientSession, packet, 8, MAX_BETTING_PAYLOAD_BYTES);
+    if (envelope == null || envelope.payload().length < 8) {
       overrides.put("Result", 1);
       return true;
     }
+    byte[] body = envelope.payload();
     int bettingType = (int) new PacketReader(body).u32();
     long stake = readBettingStake(body);
     if (stake <= 0L) {
@@ -671,7 +659,7 @@ public final class P12EconomyService {
       return true;
     }
     ensureBettingSchema(stateDao);
-    if (!placeBettingStakeAtomic(stateDao, characterId, bettingType, stake)) {
+    if (!placeBettingStakeAtomic(stateDao, characterId, bettingType, stake, envelope)) {
       overrides.put("Result", 1);
       return true;
     }
@@ -681,7 +669,11 @@ public final class P12EconomyService {
   }
 
   private static boolean placeBettingStakeAtomic(
-      P12WaveStateDao stateDao, int characterId, int optionId, long stake) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      int optionId,
+      long stake,
+      VerifiedEnvelope envelope) {
     if (stateDao == null || characterId <= 0 || stake <= 0L || stake > Integer.MAX_VALUE) {
       return false;
     }
@@ -691,14 +683,22 @@ public final class P12EconomyService {
     long now = System.currentTimeMillis();
     try {
       return stateDao.runAtomic(true, conn ->
-          placeBettingStakeInTx(conn, characterId, optionId, stake, now));
+          placeBettingStakeInTx(conn, characterId, optionId, stake, now, envelope));
     } catch (BusinessRejectionException rejected) {
       return false;
     }
   }
 
   private static boolean placeBettingStakeInTx(
-      Connection conn, int characterId, int optionId, long stake, long now) throws SQLException {
+      Connection conn,
+      int characterId,
+      int optionId,
+      long stake,
+      long now,
+      VerifiedEnvelope envelope) throws SQLException {
+    if (!EconomyWriteReplayGuard.claimPersistentInTx(conn, characterId, envelope)) {
+      return false;
+    }
     if (!hasStockWallet(conn, characterId)) {
       return false;
     }
@@ -784,7 +784,8 @@ public final class P12EconomyService {
       overrides.put("Result", 1);
       return true;
     }
-    if (verifyWriteEnvelope(clientSession, packet, 0, 0) == null) {
+    VerifiedEnvelope envelope = verifyWriteEnvelope(clientSession, packet, 0, 0);
+    if (envelope == null) {
       overrides.put("IsSucceeded", false);
       overrides.put("Result", 1);
       return true;
@@ -796,7 +797,7 @@ public final class P12EconomyService {
       overrides.put("Result", 1);
       return true;
     }
-    long payout = claimSettledBettingPayoutAtomic(stateDao, characterId);
+    long payout = claimSettledBettingPayoutAtomic(stateDao, characterId, envelope);
     if (payout <= 0L) {
       overrides.put("IsSucceeded", false);
       overrides.put("Result", 1);
@@ -808,10 +809,14 @@ public final class P12EconomyService {
     return true;
   }
 
-  private static long claimSettledBettingPayoutAtomic(P12WaveStateDao stateDao, int characterId) {
+  private static long claimSettledBettingPayoutAtomic(
+      P12WaveStateDao stateDao, int characterId, VerifiedEnvelope envelope) {
     long now = System.currentTimeMillis();
     try {
       return stateDao.runAtomic(true, conn -> {
+        if (!EconomyWriteReplayGuard.claimPersistentInTx(conn, characterId, envelope)) {
+          return 0L;
+        }
         if (!hasStockWallet(conn, characterId)) {
           return 0L;
         }
@@ -1148,13 +1153,17 @@ public final class P12EconomyService {
         || opcode == OP_LUCKY_REROLL_AFFIX;
   }
 
-  static byte[] verifyLuckyWriteEnvelope(Session clientSession, int opcode, Packet packet) {
+  static VerifiedEnvelope verifyLuckyWriteEnvelope(Session clientSession, int opcode, Packet packet) {
     if (opcode == OP_LUCKY_CHANGE_NUMBER) {
       return verifyWriteEnvelope(clientSession, packet, 4, 4);
     }
     if (opcode == OP_LUCKY_FIX_AFFIX) {
-      byte[] body = verifyWriteEnvelope(clientSession, packet, 0, 4);
-      return body != null && (body.length == 0 || body.length == 4) ? body : null;
+      VerifiedEnvelope envelope = verifyWriteEnvelope(clientSession, packet, 0, 4);
+      if (envelope == null) {
+        return null;
+      }
+      int len = envelope.payload().length;
+      return len == 0 || len == 4 ? envelope : null;
     }
     return verifyWriteEnvelope(clientSession, packet, 0, 0);
   }
