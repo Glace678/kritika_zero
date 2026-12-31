@@ -47,6 +47,19 @@ public final class SoloLootPolicy {
     };
   }
 
+  public static int towerDifficultyWeight(int clearedTier) {
+    if (clearedTier <= 1) {
+      return 0;
+    }
+    if (clearedTier == 2) {
+      return 1;
+    }
+    if (clearedTier == 3) {
+      return 2;
+    }
+    return 3;
+  }
+
   public static int rank(String rankKey) {
     return switch (String.valueOf(rankKey).toUpperCase(Locale.ROOT)) {
       case "A" -> 1;

@@ -8,6 +8,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import org.jfzr.combat.ChaosTower;
 import org.jfzr.feature.DailyMissionRules;
 import org.jfzr.feature.DailyMissionService;
 
@@ -45,15 +46,12 @@ final class StageSettlementPreparation {
       tx.execute("BEGIN IMMEDIATE");
       try {
         var board = loadOrCreateBoard(owner, db, role, run, stage, difficulty, rank, cards, stats, true);
-        var outcome = StageLicenseClear.record(db, role, run, stage, difficulty);
-        if (outcome == StageLicenseClear.Result.UNCONFIGURED) {
-          throw new IllegalArgumentException("Unconfigured cleared difficulty: " + stage + "/" + difficulty);
-        }
+        boolean licenseRecorded = recordStageLicenseClear(db, role, run, stage, difficulty);
         if (daily != null) {
           daily.record(db, role, "clear:" + run, DailyMissionRules.Event.STAGE_CLEAR, stage);
         }
         tx.execute("COMMIT");
-        return new StageSettlementDao.PreparedOpen(board, outcome == StageLicenseClear.Result.RECORDED);
+        return new StageSettlementDao.PreparedOpen(board, licenseRecorded);
       } catch (Exception failure) {
         TransactionRollback.statement(tx, failure);
         throw failure;
@@ -63,6 +61,18 @@ final class StageSettlementPreparation {
     } catch (Exception failure) {
       throw new IllegalStateException("Prepare stage settlement failed", failure);
     }
+  }
+
+  private static boolean recordStageLicenseClear(
+      Connection db, long role, String run, String stage, String difficulty) throws Exception {
+    if (ChaosTower.ID.equals(stage)) {
+      return false;
+    }
+    var outcome = StageLicenseClear.record(db, role, run, stage, difficulty);
+    if (outcome == StageLicenseClear.Result.UNCONFIGURED) {
+      throw new IllegalArgumentException("Unconfigured cleared difficulty: " + stage + "/" + difficulty);
+    }
+    return outcome == StageLicenseClear.Result.RECORDED;
   }
 
   private static void validateRunIdentity(String run, int cards) {
