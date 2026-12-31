@@ -126,6 +126,14 @@ final class SessionEncounterActors {
     }
   }
 
+  void retryLootDeath(int defeatedSerial) {
+    synchronized (actorLock) {
+      if (!this.lootDeaths.contains(defeatedSerial)) {
+        this.lootDeaths.add(defeatedSerial);
+      }
+    }
+  }
+
   void questNpc(int npcSerial, String npcId) {
     if (npcSerial != 0 && npcId != null && !npcId.isBlank()) {
       synchronized (actorLock) {

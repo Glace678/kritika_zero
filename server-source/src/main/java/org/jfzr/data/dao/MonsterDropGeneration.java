@@ -40,6 +40,8 @@ final class MonsterDropGeneration {
       }
       txn.commit();
       return drops;
+    } catch (IllegalArgumentException invalid) {
+      throw invalid;
     } catch (Exception failure) {
       throw new IllegalStateException("Generate configured monster loot failed: " + stage + "/" + npc, failure);
     }

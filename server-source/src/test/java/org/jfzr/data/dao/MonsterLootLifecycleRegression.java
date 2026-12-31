@@ -50,6 +50,12 @@ public final class MonsterLootLifecycleRegression {
       verifyGroundLootStackGradeEnhanceAndStatusIsolation(
           tempDir.resolve("case13_stack_isolation.db"));
       verifyCombinedBypassChainBlocked(tempDir.resolve("case14_combined_bypass"));
+      verifyDrainGuardPreservesQueueUntilDungeonReady(tempDir.resolve("case15_drain_guard"));
+      verifyTransientDbFailureRequeuesAndRetriesOnce(tempDir.resolve("case16_transient_retry"));
+      verifyDeterministicConfigErrorDoesNotRequeueAndSends3695(
+          tempDir.resolve("case17_config_error"));
+      verifyEmitFailureAfterCommitDoesNotRequeueOrDuplicate(
+          tempDir.resolve("case18_emit_isolation"));
       System.out.println("PASS: MonsterLootLifecycleRegression all checks passed");
     } finally {
       NpcClassifier.bindDatabase(null);
@@ -1347,6 +1353,255 @@ public final class MonsterLootLifecycleRegression {
             "slot " + slot + " stack_count mismatch: " + rs.getInt(4));
         check(scalar(db, "SELECT count(*) FROM equipment_instance_status WHERE instance_id=" + id)
             == expectedStatusCount, "slot " + slot + " status count mismatch");
+      }
+    }
+  }
+
+  private static void verifyDrainGuardPreservesQueueUntilDungeonReady(Path dir) throws Exception {
+    Files.createDirectories(dir);
+    Path dbPath = dir.resolve("drain_guard.db");
+    Path resDir = Files.createDirectories(dir.resolve("res"));
+    var db = new Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+    var channelVillage = new io.netty.channel.embedded.EmbeddedChannel();
+    var channelNoRun = new io.netty.channel.embedded.EmbeddedChannel();
+    var channelNoChar = new io.netty.channel.embedded.EmbeddedChannel();
+    org.jfzr.game.GameContext ctx = null;
+    try {
+      seedEntryContextSchema(db);
+      NpcClassifier.bindDatabase(db);
+      ctx = newGameContext(dbPath, resDir, db);
+
+      // null session must return cleanly without throwing.
+      org.jfzr.game.MonsterLootSync.drain(ctx, null);
+
+      // (a) villageEntry == true preserves lootDeaths until dungeon state is active.
+      var sVillage = newCombatSession("guard-village", channelVillage, 11, 4001, "run-guard", "St1", "sec1");
+      sVillage.villageEntry(true);
+      sVillage.questNpc(8001, "Mob1");
+      sVillage.lootPosition(8001, new float[] {100f, 5f, 100f});
+      sVillage.noteQuestDeath(8001);
+      org.jfzr.game.MonsterLootSync.drain(ctx, sVillage);
+      check(scalar(db, "SELECT count(*) FROM monster_loot_death WHERE npc_serial=8001") == 0L,
+          "villageEntry=true must not persist loot");
+      check(drainOpcodes(channelVillage).isEmpty(), "villageEntry=true must not emit packets");
+      sVillage.villageEntry(false);
+      org.jfzr.game.MonsterLootSync.drain(ctx, sVillage);
+      check(scalar(db, "SELECT count(*) FROM monster_loot_death WHERE npc_serial=8001") == 1L,
+          "restored dungeon state after villageEntry must persist queued death");
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE npc_serial=8001") >= 1L,
+          "restored dungeon state after villageEntry must generate ground loot");
+      check(sVillage.takeLootDeaths().isEmpty(), "queue must be empty after successful drain");
+      check(drainOpcodes(channelVillage).contains(GroundLootCodec.DROP),
+          "restored dungeon state must emit DROP packet");
+
+      // (b) dungeonRunId == null preserves lootDeaths until runId is bound.
+      var sNoRun = newCombatSession("guard-norun", channelNoRun, 11, 4002, "run-guard", "St1", "sec1");
+      sNoRun.dungeonRunId(null);
+      sNoRun.questNpc(8002, "Mob1");
+      sNoRun.lootPosition(8002, new float[] {120f, 5f, 120f});
+      sNoRun.noteQuestDeath(8002);
+      org.jfzr.game.MonsterLootSync.drain(ctx, sNoRun);
+      check(scalar(db, "SELECT count(*) FROM monster_loot_death WHERE npc_serial=8002") == 0L,
+          "null dungeonRunId must not persist loot");
+      sNoRun.dungeonRunId("run-guard");
+      org.jfzr.game.MonsterLootSync.drain(ctx, sNoRun);
+      check(scalar(db, "SELECT count(*) FROM monster_loot_death WHERE npc_serial=8002") == 1L,
+          "restored dungeonRunId must persist queued death");
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE npc_serial=8002") >= 1L,
+          "restored dungeonRunId must generate ground loot");
+      check(sNoRun.takeLootDeaths().isEmpty(), "queue must be empty after runId recovery drain");
+
+      // (c) characterId <= 0 preserves lootDeaths untouched.
+      var sNoChar = new org.jfzr.session.Session("guard-nochar", channelNoChar, org.jfzr.session.Stage.GAME);
+      sNoChar.villageEntry(false);
+      sNoChar.dungeonRunId("run-guard");
+      sNoChar.currentStage("St1");
+      sNoChar.combatSector("sec1");
+      sNoChar.questNpc(8003, "Mob1");
+      sNoChar.lootPosition(8003, new float[] {140f, 5f, 140f});
+      sNoChar.noteQuestDeath(8003);
+      org.jfzr.game.MonsterLootSync.drain(ctx, sNoChar);
+      check(scalar(db, "SELECT count(*) FROM monster_loot_death WHERE npc_serial=8003") == 0L,
+          "characterId<=0 must not persist loot");
+      check(sNoChar.takeLootDeaths().equals(List.of(8003)),
+          "characterId<=0 must preserve queued death serial 8003");
+      System.out.println("  [OK] Case 15: drain guard preserves lootDeaths until dungeon state is ready");
+    } finally {
+      channelVillage.finishAndReleaseAll();
+      channelNoRun.finishAndReleaseAll();
+      channelNoChar.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        db.close();
+      }
+    }
+  }
+
+  private static void verifyTransientDbFailureRequeuesAndRetriesOnce(Path dir) throws Exception {
+    Files.createDirectories(dir);
+    Path dbPath = dir.resolve("transient_retry.db");
+    Path resDir = Files.createDirectories(dir.resolve("res"));
+    var db = new Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+    var channel = new io.netty.channel.embedded.EmbeddedChannel();
+    org.jfzr.game.GameContext ctx = null;
+    try {
+      seedEntryContextSchema(db);
+      NpcClassifier.bindDatabase(db);
+      ctx = newGameContext(dbPath, resDir, db);
+      var session = newCombatSession("loot-transient", channel, 11, 4010, "run-transient", "St1", "sec1");
+      session.questNpc(8101, "Mob1");
+      session.lootPosition(8101, new float[] {100f, 5f, 100f});
+      session.noteQuestDeath(8101);
+
+      exec(db, "CREATE TRIGGER loot_transient_fault BEFORE INSERT ON monster_loot_death"
+          + " BEGIN SELECT RAISE(ROLLBACK,'transient-db-lock'); END");
+      try {
+        org.jfzr.game.MonsterLootSync.drain(ctx, session);
+      } finally {
+        exec(db, "DROP TRIGGER loot_transient_fault");
+      }
+
+      check(scalar(db, "SELECT count(*) FROM monster_loot_death WHERE npc_serial=8101") == 0L,
+          "rolled-back loot death must not persist");
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE npc_serial=8101") == 0L,
+          "rolled-back ground loot must not leave dirty rows");
+      var faultOpcodes = drainOpcodes(channel);
+      check(!faultOpcodes.contains(3695),
+          "transient DB fault must NOT send 3695 config error, got " + faultOpcodes);
+      List<Integer> requeued = session.takeLootDeaths();
+      check(requeued.equals(List.of(8101)),
+          "transient DB fault must requeue serial 8101, got " + requeued);
+
+      // Re-enqueue twice to verify retryLootDeath deduplication, then drain after fault clears.
+      session.retryLootDeath(8101);
+      session.retryLootDeath(8101);
+      org.jfzr.game.MonsterLootSync.drain(ctx, session);
+      check(scalar(db, "SELECT count(*) FROM monster_loot_death WHERE npc_serial=8101") == 1L,
+          "retry drain must persist death once");
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE npc_serial=8101") == 1L,
+          "retry drain must generate ground loot once");
+      check(session.takeLootDeaths().isEmpty(), "queue must be empty after successful retry");
+      var retryOpcodes = drainOpcodes(channel);
+      check(retryOpcodes.contains(GroundLootCodec.DROP) && !retryOpcodes.contains(3695),
+          "retry drain must emit DROP without 3695, got " + retryOpcodes);
+      System.out.println("  [OK] Case 16: transient DB failure requeues without 3695 and succeeds once on retry");
+    } finally {
+      channel.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        db.close();
+      }
+    }
+  }
+
+  private static void verifyDeterministicConfigErrorDoesNotRequeueAndSends3695(Path dir)
+      throws Exception {
+    Files.createDirectories(dir);
+    Path dbPath = dir.resolve("config_error.db");
+    Path resDir = Files.createDirectories(dir.resolve("res"));
+    var db = new Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+    var channelNpc = new io.netty.channel.embedded.EmbeddedChannel();
+    var channelStage = new io.netty.channel.embedded.EmbeddedChannel();
+    org.jfzr.game.GameContext ctx = null;
+    try {
+      seedEntryContextSchema(db);
+      exec(db,
+          "CREATE TABLE IF NOT EXISTS NamedNpc("
+              + "row_id INTEGER PRIMARY KEY,Id TEXT,BaseNpcId TEXT,Rank TEXT,Ignorable TEXT)",
+          "INSERT OR REPLACE INTO Npc VALUES(2,'MobMissingDef','Goblin','false','AI_Normal','1')");
+      NpcClassifier.bindDatabase(db);
+      ctx = newGameContext(dbPath, resDir, db);
+
+      // Direct DAO contract: deterministic config error propagates IllegalArgumentException directly.
+      var dao = new MonsterLootDao(db, new Random(17));
+      boolean threwDirectIae = false;
+      try {
+        dao.death(11L, "run-cfg", "St1", "NORMAL", "sec1", 8200, "MobMissingDef", 10f, 5f, 10f);
+      } catch (IllegalArgumentException expected) {
+        threwDirectIae = true;
+      }
+      check(threwDirectIae, "MonsterDropGeneration.death must propagate IllegalArgumentException directly");
+
+      // (a) Missing NPC drop definition -> no requeue, sends 3695.
+      var sNpc = newCombatSession("loot-cfg-npc", channelNpc, 11, 4021, "run-cfg", "St1", "sec1");
+      sNpc.questNpc(8201, "MobMissingDef");
+      sNpc.lootPosition(8201, new float[] {100f, 5f, 100f});
+      sNpc.noteQuestDeath(8201);
+      org.jfzr.game.MonsterLootSync.drain(ctx, sNpc);
+      check(sNpc.takeLootDeaths().isEmpty(), "missing NPC definition must NOT requeue");
+      check(scalar(db, "SELECT count(*) FROM monster_loot_death WHERE npc_serial=8201") == 0L,
+          "missing NPC definition must not persist death");
+      var npcOpcodes = drainOpcodes(channelNpc);
+      check(npcOpcodes.contains(3695),
+          "missing NPC definition must send 3695 notice, got " + npcOpcodes);
+
+      // (b) Unknown stage -> no requeue, sends 3695.
+      var sStage = newCombatSession("loot-cfg-stage", channelStage, 11, 4022, "run-cfg", "StUnknown404", "sec1");
+      sStage.questNpc(8202, "Mob1");
+      sStage.lootPosition(8202, new float[] {100f, 5f, 100f});
+      sStage.noteQuestDeath(8202);
+      org.jfzr.game.MonsterLootSync.drain(ctx, sStage);
+      check(sStage.takeLootDeaths().isEmpty(), "unknown stage must NOT requeue");
+      check(scalar(db, "SELECT count(*) FROM monster_loot_death WHERE npc_serial=8202") == 0L,
+          "unknown stage must not persist death");
+      var stageOpcodes = drainOpcodes(channelStage);
+      check(stageOpcodes.contains(3695),
+          "unknown stage must send 3695 notice, got " + stageOpcodes);
+      System.out.println("  [OK] Case 17: deterministic config error does not requeue and keeps 3695 notice");
+    } finally {
+      channelNpc.finishAndReleaseAll();
+      channelStage.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        db.close();
+      }
+    }
+  }
+
+  private static void verifyEmitFailureAfterCommitDoesNotRequeueOrDuplicate(Path dir)
+      throws Exception {
+    Files.createDirectories(dir);
+    Path dbPath = dir.resolve("emit_isolation.db");
+    Path resDir = Files.createDirectories(dir.resolve("res"));
+    var db = new Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+    org.jfzr.game.GameContext ctx = null;
+    try {
+      seedEntryContextSchema(db);
+      NpcClassifier.bindDatabase(db);
+      ctx = newGameContext(dbPath, resDir, db);
+
+      // Null channel triggers NullPointerException inside emit/sendPacket after DB commit.
+      var session = newCombatSession("loot-emit-fail", null, 11, 4030, "run-emit", "St1", "sec1");
+      session.questNpc(8301, "Mob1");
+      session.lootPosition(8301, new float[] {100f, 5f, 100f});
+      session.noteQuestDeath(8301);
+
+      org.jfzr.game.MonsterLootSync.drain(ctx, session);
+
+      check(scalar(db, "SELECT count(*) FROM monster_loot_death WHERE npc_serial=8301") == 1L,
+          "death receipt must remain persisted when emit fails");
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE npc_serial=8301") == 1L,
+          "ground loot must remain persisted when emit fails");
+      check(session.takeLootDeaths().isEmpty(),
+          "emit failure after commit must NOT requeue actor");
+
+      // Repeated drain (even if manually re-triggered) must not create duplicate ground loot.
+      org.jfzr.game.MonsterLootSync.drain(ctx, session);
+      session.retryLootDeath(8301);
+      org.jfzr.game.MonsterLootSync.drain(ctx, session);
+      check(scalar(db, "SELECT count(*) FROM monster_loot_death WHERE npc_serial=8301") == 1L,
+          "repeated drain must keep single death receipt");
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE npc_serial=8301") == 1L,
+          "repeated drain must not generate duplicate ground loot");
+      System.out.println("  [OK] Case 18: emit failure after commit preserves DB rows without requeue or duplicates");
+    } finally {
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        db.close();
       }
     }
   }
