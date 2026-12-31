@@ -12,6 +12,7 @@ import java.util.List;
 import org.jfzr.data.Database;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.redteam.guards.L066_RebuyPreviewAndVaultGuard;
 
 /** Opt-in merchant sidecar for the existing shared recovery snapshots. */
 public final class MerchantRecoveryVault {
@@ -49,7 +50,9 @@ public final class MerchantRecoveryVault {
 
   /** Invoked only after normal price and owned bag identity were resolved by TownShopSync. */
   public static Pending capture(Connection connection, Database db, SaleIntent sale) throws SQLException {
-    if (!enabled(db) || sale.quantity() != 1 || !singleton(connection, sale)) {
+    if (!enabled(db) || sale.quantity() != 1 || !singleton(connection, sale)
+        || L066_RebuyPreviewAndVaultGuard.hasUnsupportedSnapshotState(
+            connection, sale.owner(), sale.instance())) {
       return null;
     }
     SalvageRecoveryVault.prepare(connection, sale.owner(), 1);
