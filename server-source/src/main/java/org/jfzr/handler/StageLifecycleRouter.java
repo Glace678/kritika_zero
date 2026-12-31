@@ -276,6 +276,9 @@ final class StageLifecycleRouter {
         resetRunState(clientSession);
       }
       configureStageSector(game, clientSession, clientSession.stageRoom().combat(), route, reset);
+      if (accepted != null && accepted.mazeRoute() != null) {
+        clientSession.stageRoom().bindMazeRoute(accepted.mazeRoute());
+      }
       state.resetApplied = reset;
       dismountVehicleAfterEntryCommit(game, clientSession, state);
       cancelActiveTradeOnSceneChange(game, clientSession, "stage-enter-mid");
