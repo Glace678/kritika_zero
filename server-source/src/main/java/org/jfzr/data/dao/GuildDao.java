@@ -19,6 +19,7 @@ import org.jfzr.data.Database;
 
 public final class GuildDao {
   public static final long DEFAULT_SKILL_DURATION_MS = 30L * 24L * 60L * 60L * 1000L;
+  public static final long DEFAULT_MAX_SKILL_DURATION_MS = 3L * DEFAULT_SKILL_DURATION_MS;
   public static final long DEFAULT_RENAME_COOLDOWN_MS = 7L * 24L * 60L * 60L * 1000L;
   public static final int AUTH_MASK_MASTER = 1;
   public static final int AUTH_MASK_MANAGER = 2;
@@ -31,6 +32,7 @@ public final class GuildDao {
   public static final String AUTH_KEY_SIEGE = "SIEGE";
   public static final String AUTH_KEY_DISTRIBUTE_DIA = "DISTRIBUTE_DIA";
   public static final String AUTH_KEY_MEMO = "MEMO";
+  public static final String RULE_SKILL_MAX_EXPIRATION_DAYS = "GuildSkillMaxExpirationDays";
   public static final String RULE_SKILL_EXTEND_GOLD_COST = "GuildSkillExtendGoldCost";
   public static final String RULE_SKILL_RESET_GOLD_COST = "GuildSkillResetGoldCost";
   public static final String RULE_RENAME_GOLD_COST = "GuildRenameGoldCost";
@@ -710,6 +712,29 @@ public final class GuildDao {
     return actor;
   }
 
+  public static ActorGuild loadAuthorizedGuild(
+      Connection conn,
+      long characterId,
+      String requestedGuildId,
+      String authorityKey,
+      boolean defaultManagerAllowed)
+      throws SQLException {
+    ActorGuild actor = loadActorGuild(conn, characterId);
+    if (actor == null || actor.novice()) {
+      return null;
+    }
+    if (requestedGuildId != null && !requestedGuildId.isBlank() && !actor.id().equals(requestedGuildId)) {
+      return null;
+    }
+    if ("MASTER".equalsIgnoreCase(actor.grade()) && actor.master() != characterId) {
+      return null;
+    }
+    if (!hasAuthority(conn, actor.oid(), actor.grade(), authorityKey, defaultManagerAllowed)) {
+      return null;
+    }
+    return actor;
+  }
+
   public static ActorGuild loadActorGuild(Connection conn, long characterId) throws SQLException {
     if (characterId <= 0L || !hasTable(conn, "game_guild") || !hasTable(conn, "guild_member")) {
       return null;
@@ -735,7 +760,21 @@ public final class GuildDao {
 
   public static long skillDurationMs(Connection conn) throws SQLException {
     int days = readRuleInt(conn, "GuildSkillExpirationDays", 0);
-    return days > 0 ? days * 86_400_000L : DEFAULT_SKILL_DURATION_MS;
+    if (days <= 0) {
+      return DEFAULT_SKILL_DURATION_MS;
+    }
+    return days > Long.MAX_VALUE / 86_400_000L ? Long.MAX_VALUE : days * 86_400_000L;
+  }
+
+  public static long maxSkillDurationMs(Connection conn) throws SQLException {
+    long singleMs = skillDurationMs(conn);
+    long minCapMs = singleMs > Long.MAX_VALUE / 2L ? Long.MAX_VALUE : singleMs * 2L;
+    int maxDays = readRuleInt(conn, RULE_SKILL_MAX_EXPIRATION_DAYS, 0);
+    long configuredMs = DEFAULT_MAX_SKILL_DURATION_MS;
+    if (maxDays > 0) {
+      configuredMs = maxDays > Long.MAX_VALUE / 86_400_000L ? Long.MAX_VALUE : maxDays * 86_400_000L;
+    }
+    return Math.max(configuredMs, minCapMs);
   }
 
   private static long loadRenameBlockExpiration(Connection conn, long guildId) throws SQLException {
@@ -807,7 +846,7 @@ public final class GuildDao {
     }
   }
 
-  static boolean hasColumn(Connection conn, String table, String column)
+  public static boolean hasColumn(Connection conn, String table, String column)
       throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement("PRAGMA table_info(" + table + ")");
         ResultSet rs = ps.executeQuery()) {

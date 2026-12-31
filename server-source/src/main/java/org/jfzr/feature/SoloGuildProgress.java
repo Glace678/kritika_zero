@@ -460,19 +460,30 @@ public final class SoloGuildProgress {
     return new SkillSnapshot(xp, List.copyOf(skills), usedSp, maxExpMs, List.copyOf(buffs));
   }
 
+  public static final long MAX_SAFE_APPLE_EPOCH_MS = 253_402_300_799_999L;
+
   public static long toAppleMicros(long epochMs) {
     if (epochMs <= 0L) {
       return 0L;
     }
+    long clamped = Math.min(epochMs, MAX_SAFE_APPLE_EPOCH_MS);
     var utc = java.time.LocalDateTime.ofInstant(
-        java.time.Instant.ofEpochMilli(epochMs), java.time.ZoneOffset.UTC);
+        java.time.Instant.ofEpochMilli(clamped), java.time.ZoneOffset.UTC);
     return org.jfzr.protocol.LoginProtocolCodec.appleMicroseconds(utc);
+  }
+
+  private static long safeAddEpochMs(long baseMs, long deltaMs) {
+    long safeBase = Math.max(0L, baseMs);
+    long safeDelta = Math.max(0L, deltaMs);
+    long sum = safeBase > Long.MAX_VALUE - safeDelta ? Long.MAX_VALUE : safeBase + safeDelta;
+    return Math.min(sum, MAX_SAFE_APPLE_EPOCH_MS);
   }
 
   public static org.jfzr.data.dao.GuildDao.SkillLifecycleResult learnSkill(
       Connection conn, long characterId, String requestedGuildId, String skillId, long nowMs)
       throws SQLException {
-    var actor = org.jfzr.data.dao.GuildDao.loadOfficerGuild(conn, characterId, requestedGuildId);
+    var actor = org.jfzr.data.dao.GuildDao.loadAuthorizedGuild(
+        conn, characterId, requestedGuildId, "SKILL", true);
     if (actor == null || skillId == null || skillId.isBlank()) {
       return failLifecycle(actor);
     }
@@ -491,7 +502,9 @@ public final class SoloGuildProgress {
       return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(4, actor.id(), actor.playerName(), 0L);
     }
     long baseExp = current == null ? 0L : current.expirationTimeMs();
-    long nextExp = baseExp > nowMs ? baseExp : nowMs + org.jfzr.data.dao.GuildDao.skillDurationMs(conn);
+    long nextExp = baseExp > nowMs
+        ? Math.min(baseExp, MAX_SAFE_APPLE_EPOCH_MS)
+        : safeAddEpochMs(nowMs, org.jfzr.data.dao.GuildDao.skillDurationMs(conn));
     int nextSpCost = Math.addExact(current == null ? 0 : current.spCost(), stepCost);
     upsertSkillState(conn, actor.oid(), skillId, nextLevel, nextSpCost, nextExp, 1, nowMs);
     return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(0, actor.id(), actor.playerName(), nextExp);
@@ -500,7 +513,8 @@ public final class SoloGuildProgress {
   public static org.jfzr.data.dao.GuildDao.SkillLifecycleResult extendSkillExpiration(
       Connection conn, long characterId, String requestedGuildId, String skillId, long nowMs)
       throws SQLException {
-    var actor = org.jfzr.data.dao.GuildDao.loadOfficerGuild(conn, characterId, requestedGuildId);
+    var actor = org.jfzr.data.dao.GuildDao.loadAuthorizedGuild(
+        conn, characterId, requestedGuildId, "SKILL", true);
     if (actor == null) {
       return failLifecycle(org.jfzr.data.dao.GuildDao.loadActorGuild(conn, characterId));
     }
@@ -510,23 +524,49 @@ public final class SoloGuildProgress {
       return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(
           2, actor.id(), actor.playerName(), maxActiveExpiration(conn, actor.oid(), nowMs));
     }
-    long unitCost = org.jfzr.data.dao.GuildDao.skillExtendGoldCost(conn);
-    if (unitCost > 0L) {
-      long totalCost = unitCost > Long.MAX_VALUE / targets.size()
-          ? Long.MAX_VALUE : unitCost * targets.size();
-      if (!org.jfzr.data.dao.GuildDao.debitCharacterGold(conn, characterId, totalCost)) {
-        return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(
-            5, actor.id(), actor.playerName(), maxActiveExpiration(conn, actor.oid(), nowMs));
-      }
-    }
     long extendMs = org.jfzr.data.dao.GuildDao.skillDurationMs(conn);
-    long maxNewExp = 0L;
+    long maxAllowedExp = safeAddEpochMs(nowMs, org.jfzr.data.dao.GuildDao.maxSkillDurationMs(conn));
+    List<org.jfzr.data.dao.GuildDao.SkillStateRow> extendable = new ArrayList<>();
+    List<Long> nextExps = new ArrayList<>();
     for (var row : targets) {
-      long newExp = Math.max(nowMs, row.expirationTimeMs()) + extendMs;
+      if (row.buffActive() && row.expirationTimeMs() >= maxAllowedExp) {
+        continue;
+      }
+      long base = Math.max(nowMs, row.expirationTimeMs());
+      extendable.add(row);
+      nextExps.add(Math.min(safeAddEpochMs(base, extendMs), maxAllowedExp));
+    }
+    if (extendable.isEmpty()) {
+      return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(
+          3, actor.id(), actor.playerName(), maxActiveExpiration(conn, actor.oid(), nowMs));
+    }
+    if (!debitOptionalExtendGold(conn, characterId, extendable.size())) {
+      return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(
+          4, actor.id(), actor.playerName(), maxActiveExpiration(conn, actor.oid(), nowMs));
+    }
+    long maxNewExp = 0L;
+    for (int i = 0; i < extendable.size(); i++) {
+      var row = extendable.get(i);
+      long newExp = nextExps.get(i);
       upsertSkillState(conn, actor.oid(), row.skillId(), row.level(), row.spCost(), newExp, 1, nowMs);
       maxNewExp = Math.max(maxNewExp, newExp);
     }
-    return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(0, actor.id(), actor.playerName(), maxNewExp);
+    long resultExp = Math.max(maxNewExp, maxActiveExpiration(conn, actor.oid(), nowMs));
+    return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(0, actor.id(), actor.playerName(), resultExp);
+  }
+
+  private static boolean debitOptionalExtendGold(Connection conn, long characterId, int targetCount)
+      throws SQLException {
+    long unitCost = org.jfzr.data.dao.GuildDao.skillExtendGoldCost(conn);
+    if (unitCost <= 0L || targetCount <= 0) {
+      return true;
+    }
+    if (!org.jfzr.data.dao.GuildDao.hasTable(conn, "game_character")
+        || !org.jfzr.data.dao.GuildDao.hasColumn(conn, "game_character", "gold")) {
+      return true;
+    }
+    long totalCost = unitCost > Long.MAX_VALUE / targetCount ? Long.MAX_VALUE : unitCost * targetCount;
+    return org.jfzr.data.dao.GuildDao.debitCharacterGold(conn, characterId, totalCost);
   }
 
   public static org.jfzr.data.dao.GuildDao.SkillLifecycleResult expireGuildSkills(
@@ -567,12 +607,16 @@ public final class SoloGuildProgress {
 
   public static org.jfzr.data.dao.GuildDao.SkillLifecycleResult resetGuildSkills(
       Connection conn, long characterId, String requestedGuildId, long nowMs) throws SQLException {
-    var actor = org.jfzr.data.dao.GuildDao.loadOfficerGuild(conn, characterId, requestedGuildId);
+    var actor = org.jfzr.data.dao.GuildDao.loadAuthorizedGuild(
+        conn, characterId, requestedGuildId, "SKILL_RESET", false);
     if (actor == null) {
-      return failLifecycle(null);
+      return failLifecycle(org.jfzr.data.dao.GuildDao.loadActorGuild(conn, characterId));
     }
     long resetCost = org.jfzr.data.dao.GuildDao.skillResetGoldCost(conn);
-    if (resetCost > 0L && !org.jfzr.data.dao.GuildDao.debitCharacterGold(conn, characterId, resetCost)) {
+    if (resetCost > 0L
+        && org.jfzr.data.dao.GuildDao.hasTable(conn, "game_character")
+        && org.jfzr.data.dao.GuildDao.hasColumn(conn, "game_character", "gold")
+        && !org.jfzr.data.dao.GuildDao.debitCharacterGold(conn, characterId, resetCost)) {
       return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(
           5, actor.id(), actor.playerName(), 0L);
     }
