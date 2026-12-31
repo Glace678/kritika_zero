@@ -404,7 +404,8 @@ public final class MonsterAiBrain {
 
   private AiEvent startTelegraph(long nowMs) {
     boolean skillReady =
-        profile.skillCooldownMs() > 0L && nowMs - lastSkillMs >= profile.skillCooldownMs();
+        profile.skillCooldownMs() > 0L
+            && (lastSkillMs == NO_TIMESTAMP_MS || nowMs - lastSkillMs >= profile.skillCooldownMs());
     if (skillReady) {
       lastSkillMs = nowMs;
       currentSkillId =
@@ -563,6 +564,7 @@ public final class MonsterAiBrain {
   void rebaseClock(long normalizedNowMs) {
     this.stateEnteredMs = normalizedNowMs;
     this.lastTickMs = normalizedNowMs;
+    this.lastSkillMs = NO_TIMESTAMP_MS;
     this.lastDamagedMs = NO_TIMESTAMP_MS;
     this.lastLeashDisengageMs = NO_TIMESTAMP_MS;
   }
