@@ -26,7 +26,6 @@ import org.jfzr.feature.P12EventConfigStore;
 import org.jfzr.feature.P12EventSessionService;
 import org.jfzr.feature.P12SessionPreferenceStore;
 import org.jfzr.feature.P12WaveRouter;
-import org.jfzr.progression.social.EventRewardLedger;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -680,9 +679,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
     // MaxPossessionLimit = 5 lets us deterministically trigger RewardInventory.Full to prove atomic rollback.
     exec(
         db,
-        "INSERT INTO ItemInfo VALUES(5, '"
-            + EventRewardLedger.DEFAULT_REWARD_ITEM
-            + "', 'CONSUME_TAB', 99, 5, 'MIDDLE', 0.0)");
+        "INSERT INTO ItemInfo VALUES(5, 'Event_Bind_EnhanceStone', 'CONSUME_TAB', 99, 5, 'MIDDLE', 0.0)");
   }
 
   private static void testEventRewardsFullDb(Database db) throws Exception {
@@ -701,9 +698,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
         queryLong(
                 db,
                 "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
-                    + "WHERE character_id=101 AND item_id='"
-                    + EventRewardLedger.DEFAULT_REWARD_ITEM
-                    + "'")
+                    + "WHERE character_id=101 AND item_id='Event_Bind_EnhanceStone'")
             == 3,
         "0x6008 real inventory granted 3 items");
     check(
@@ -725,9 +720,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
         db,
         "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
             + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,"
-            + "option_choice) VALUES(103,1,0,9001,0,'"
-            + EventRewardLedger.DEFAULT_REWARD_ITEM
-            + "',5,'MIDDLE',0.0,5,0,1,'')");
+            + "option_choice) VALUES(103,1,0,9001,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,1,'')");
     LuckyDrawWireReply fullReply = dispatchLuckyDraw(db, fullChar, drawReq);
     check(fullReply.result() != 0, "0x6008 full inventory rejected");
     check(
