@@ -34,6 +34,7 @@ public final class WorldBossCatalogFailClosedRegression {
   private static void verifyResourceRootAndConfigFallback() throws Exception {
     String prevLegacy = System.getProperty("jfzr.resourceRoot");
     String prevModern = System.getProperty("jfzr.resource.root");
+    String prevShort = System.getProperty("resource.root");
     String prevConfig = System.getProperty("jfzr.config");
     Path tmpDir = Files.createTempDirectory("wb-catalog-resolve-");
     try (Database db = openDb(tmpDir)) {
@@ -41,6 +42,8 @@ public final class WorldBossCatalogFailClosedRegression {
       writeCatalogXml(resA, true, "Item_WB_Potion", 2);
       Path resB = tmpDir.resolve("res-cfg");
       writeCatalogXml(resB, true, "Item_WB_Potion", 3);
+      Path resC = tmpDir.resolve("res-short");
+      writeCatalogXml(resC, true, "Item_WB_Potion", 4);
       Path cfgFile = tmpDir.resolve("test-config.properties");
       String cfgContent = Files.readString(
           Path.of("server-source/src/main/resources/config.properties"), StandardCharsets.UTF_8);
@@ -48,12 +51,20 @@ public final class WorldBossCatalogFailClosedRegression {
       Files.writeString(cfgFile, cfgContent, StandardCharsets.UTF_8);
 
       Instant now = Instant.now();
-      long instanceId = spawnAndKillTwoPlayers(db, 101L, 102L, now);
-      seedInventorySchema(db, new long[] {101L, 102L});
+      WorldBossService.ensureSchema(db);
+      var inst = WorldBossService.spawnInstance(
+          db, 0, 1, "S", "N", 1000L, now.minusSeconds(60), now.plusSeconds(300), now);
+      long instanceId = inst.instanceId();
+      WorldBossService.recordDamage(db, instanceId, 101L, "Hero101", 0L, 1, 300L, now);
+      WorldBossService.recordDamage(db, instanceId, 103L, "Hero103", 0L, 1, 200L, now);
+      var kill = WorldBossService.recordDamage(db, instanceId, 102L, "Hero102", 0L, 1, 500L, now);
+      check(kill.applied() && kill.killedNow(), "世界领主夹具应被击杀");
+      seedInventorySchema(db, new long[] {101L, 102L, 103L});
       P12WaveStateDao dao = new P12WaveStateDao(db);
 
-      // 1a) 清除 jfzr.resourceRoot，仅设置 jfzr.resource.root
+      // 1a) 清除 jfzr.resourceRoot 与 resource.root，仅设置 jfzr.resource.root
       System.clearProperty("jfzr.resourceRoot");
+      System.clearProperty("resource.root");
       System.setProperty("jfzr.resource.root", resA.toString());
       Map<String, Object> ov1 = invokeDamageReward(dao, 101);
       check(Integer.valueOf(0).equals(ov1.get("Result")),
@@ -63,8 +74,19 @@ public final class WorldBossCatalogFailClosedRegression {
       check(receipt1 != null && receipt1.contains("Item_WB_Potion:"),
           "wb_reward_claims.reward_items 不应为空, got " + receipt1);
 
-      // 1b) 同时清除 jfzr.resourceRoot 与 jfzr.resource.root，回退 config.properties
+      // 1b) 清除 jfzr.resourceRoot 与 jfzr.resource.root，仅设置 resource.root
       System.clearProperty("jfzr.resource.root");
+      System.setProperty("resource.root", resC.toString());
+      Map<String, Object> ovShort = invokeDamageReward(dao, 103);
+      check(Integer.valueOf(0).equals(ovShort.get("Result")),
+          "resource.root 应成功加载目录并返回 Result=0, got " + ovShort);
+      check(inventoryTotalStack(db, 103L, "Item_WB_Potion") > 0, "角色 103 背包应收到世界领主奖励物品");
+      String receiptShort = queryRewardItems(db, instanceId, 103L);
+      check(receiptShort != null && receiptShort.contains("Item_WB_Potion:"),
+          "resource.root 回执 reward_items 不应为空, got " + receiptShort);
+
+      // 1c) 清除全部系统属性，回退 config.properties
+      System.clearProperty("resource.root");
       System.setProperty("jfzr.config", cfgFile.toString());
       Map<String, Object> ov2 = invokeDamageReward(dao, 102);
       check(Integer.valueOf(0).equals(ov2.get("Result")),
@@ -73,10 +95,11 @@ public final class WorldBossCatalogFailClosedRegression {
       String receipt2 = queryRewardItems(db, instanceId, 102L);
       check(receipt2 != null && receipt2.contains("Item_WB_Potion:"),
           "回退 config.properties 后 reward_items 不应为空, got " + receipt2);
-      System.out.println("Case 1 (jfzr.resource.root & config.properties fallback): PASS");
+      System.out.println("Case 1 (jfzr.resource.root, resource.root & config.properties fallback): PASS");
     } finally {
       restoreProperty("jfzr.resourceRoot", prevLegacy);
       restoreProperty("jfzr.resource.root", prevModern);
+      restoreProperty("resource.root", prevShort);
       restoreProperty("jfzr.config", prevConfig);
       deleteTree(tmpDir);
     }
@@ -142,6 +165,7 @@ public final class WorldBossCatalogFailClosedRegression {
     try (Database db = openDb(tmpDir)) {
       Instant now = Instant.parse("2026-12-22T12:00:00Z");
       long instanceId = spawnAndKillTwoPlayers(db, 301L, 302L, now);
+      seedInventorySchema(db, new long[] {301L, 302L});
 
       WorldBossService.RewardClaimResult nullRes =
           WorldBossService.claimReward(db, instanceId, 301L, null, now.plusSeconds(30));
@@ -149,6 +173,7 @@ public final class WorldBossCatalogFailClosedRegression {
               && "catalog_unavailable".equals(nullRes.reason()),
           "null catalog 必须返回 catalog_unavailable, got " + nullRes);
       check(claimCount(db, instanceId) == 0, "null catalog 不得写入 wb_reward_claims");
+      check(inventoryTotalStack(db, 301L, "Item_WB_Potion") == 0, "null catalog 不得发放任何道具");
 
       WorldBossCatalog disabled = WorldBossXml.read(
           catalogXml(false, "Item_WB_Potion", 2).getBytes(StandardCharsets.UTF_8));
@@ -158,6 +183,7 @@ public final class WorldBossCatalogFailClosedRegression {
               && "catalog_unavailable".equals(disabledRes.reason()),
           "disabled catalog 必须返回 catalog_unavailable, got " + disabledRes);
       check(claimCount(db, instanceId) == 0, "disabled catalog 不得写入 wb_reward_claims");
+      check(inventoryTotalStack(db, 301L, "Item_WB_Potion") == 0, "disabled catalog 不得发放任何道具");
       System.out.println("Case 4 (direct WorldBossService.claimReward fail-closed): PASS");
     } finally {
       deleteTree(tmpDir);
