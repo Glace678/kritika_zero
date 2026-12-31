@@ -10,6 +10,7 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
@@ -58,7 +59,8 @@ public final class AbilityEquipLedgerRegression {
           "INSERT INTO account(id,login) VALUES(4294967353,'Alice'),(4294967371,'Bob')");
       statement.execute(
           "INSERT INTO game_character(id,account_id,slot_index,name,level) VALUES"
-              + "(101,4294967353,0,'Wind',47),(102,4294967371,0,'Snow',33)");
+              + "(101,4294967353,0,'Wind',47),(102,4294967371,0,'Snow',33),"
+              + "(103,4294967353,1,'Gale',50)");
     }
     dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
   }
@@ -302,10 +304,24 @@ public final class AbilityEquipLedgerRegression {
     int afterCap = dao.runAtomic(true, conn ->
         AbilityLedger.grantAbilityPoints(conn, 102, 10, 5, "maze_clear_2"));
     check(afterCap == 5, "pool grant must respect maxPointsCap=5, got " + afterCap);
+    try (Connection conn = db.open()) {
+      check(AbilityLedger.loadPoolPoints(conn, 102) == 5, "loadPoolPoints expected 5 after cap");
+      check(AbilityLedger.loadPoolPoints(null, 102) == 0, "loadPoolPoints(null) expected 0");
+      check(AbilityLedger.loadPoolPoints(conn, 0) == 0, "loadPoolPoints(0) expected 0");
+      check(AbilityLedger.loadPoolPoints(conn, -1) == 0, "loadPoolPoints(-1) expected 0");
+    }
+    try (Connection emptyConn = DriverManager.getConnection("jdbc:sqlite::memory:")) {
+      check(
+          AbilityLedger.loadPoolPoints(emptyConn, 102) == 0,
+          "loadPoolPoints without p12_progression_state table expected 0");
+    }
 
     checkUpgradeResult(bob, EFFECT_C, 0, 1, 4);
     checkUpgradeResult(bob, EFFECT_C, 0, 2, 3);
     checkUpgradeResult(bob, EFFECT_D, 0, 1, 2);
+    try (Connection conn = db.open()) {
+      check(AbilityLedger.loadPoolPoints(conn, 102) == 2, "loadPoolPoints expected 2 after spend");
+    }
 
     int afterSpentCap = dao.runAtomic(true, conn ->
         AbilityLedger.grantAbilityPoints(conn, 102, 2, 5, "maze_clear_3"));
@@ -379,6 +395,73 @@ public final class AbilityEquipLedgerRegression {
     check(((Number) decoded.get("Result")).intValue() == 1, context + ": expected Result=1");
   }
 
+  private void verifyUpgradeSyncsEquippedSlotAndSoftDelete() throws Exception {
+    Session gale = actor(103, FIRST_ACCOUNT, "Alice");
+    int granted = dao.runAtomic(true, conn ->
+        AbilityLedger.grantAbilityPoints(conn, 103, 3, 10, "sync_seed_1"));
+    check(granted == 3, "gale pool grant expected 3, got " + granted);
+    try (Connection conn = db.open()) {
+      check(AbilityLedger.loadPoolPoints(conn, 103) == 3, "gale loadPoolPoints expected 3");
+    }
+
+    checkUpgradeResult(gale, EFFECT_A, 0, 1, 2);
+    byte[] equipReq = encodeEquipPayload(new int[] {0}, new String[] {EFFECT_A});
+    List<EquippedAbility> initialEquipped = expectEquipSuccess(gale, equipReq, "gale initial equip");
+    check(
+        List.of(new EquippedAbility(0, EFFECT_A, 1)).equals(initialEquipped),
+        "gale initial equip expected level 1");
+
+    // Upgrade equipped ability without re-sending 0xB95D: slot row and loadEquipped must sync to 2.
+    checkUpgradeResult(gale, EFFECT_A, 0, 2, 1);
+    check(
+        List.of(new EquippedAbility(0, EFFECT_A, 2)).equals(AbilityLedger.loadEquipped(dao, 103)),
+        "upgrade must sync loadEquipped level to 2 without re-equip");
+    check(
+        "2".equals(scalar(
+            "SELECT level_value FROM p12_progression_state "
+                + "WHERE character_id=103 AND state_key='ability_equip_slot:0'")),
+        "upgrade must update ability_equip_slot:0.level_value to 2 in DB");
+    try (Connection conn = db.open()) {
+      check(AbilityLedger.loadPoolPoints(conn, 103) == 1, "gale loadPoolPoints expected 1");
+    }
+
+    // Historical stale slot row: ability:<effectId>=3 while ability_equip_slot:0=1; plus dirty <=0 slot.
+    dao.upsertProgressionState(103, "ability:" + EFFECT_A, EFFECT_A, 3);
+    dao.upsertProgressionState(103, "ability_equip_slot:0", EFFECT_A, 1);
+    dao.upsertProgressionState(103, "ability_equip_slot:1", EFFECT_LOCKED, 0);
+    check(
+        List.of(new EquippedAbility(0, EFFECT_A, 3)).equals(AbilityLedger.loadEquipped(dao, 103)),
+        "readEquippedSlots must prefer authoritative ability:<effectId> level 3 and filter <=0");
+
+    // Soft-deleted character must be rejected on both 0x3BAC and 0xB95D with zero DB mutations.
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("UPDATE game_character SET delete_at='2026-12-30T00:00:00Z' WHERE id=103");
+    }
+    List<EquippedAbility> slotsBeforeDelete = AbilityLedger.loadEquipped(dao, 103);
+    int levelBeforeDelete = dao.loadProgressionLevel(103, "ability:" + EFFECT_A, -1);
+    int pointsBeforeDelete;
+    try (Connection conn = db.open()) {
+      pointsBeforeDelete = AbilityLedger.loadPoolPoints(conn, 103);
+    }
+    checkUpgradeRejected(gale, EFFECT_A, "soft-deleted character 0x3BAC");
+    expectEquipRejected(
+        gale,
+        new PacketWriter().u32(0).toByteArray(),
+        "soft-deleted character 0xB95D");
+    try (Connection conn = db.open()) {
+      check(
+          AbilityLedger.loadPoolPoints(conn, 103) == pointsBeforeDelete,
+          "soft-deleted 0x3BAC must not mutate points");
+    }
+    check(
+        dao.loadProgressionLevel(103, "ability:" + EFFECT_A, -1) == levelBeforeDelete,
+        "soft-deleted 0x3BAC must not mutate ability level");
+    check(
+        slotsBeforeDelete.equals(AbilityLedger.loadEquipped(dao, 103)),
+        "soft-deleted 0xB95D must not mutate equipped slots");
+  }
+
   private void run() throws Exception {
     verifyLockedAbilityRejected();
     verifyUpgradeAndEquip();
@@ -387,6 +470,7 @@ public final class AbilityEquipLedgerRegression {
     verifyCrossAccountAndAtomicRollback();
     verifyNativeEnvelopePath();
     verifyPoolGrantMultiEffectAndProjection();
+    verifyUpgradeSyncsEquippedSlotAndSoftDelete();
     verifyAbilityLevelCapAndCatalog();
     P12WaveRouter.flushBatchEngine(db);
     check(P12WaveRouter.batchEngineFor(db).errors() == 0L, "batch engine reported SQL errors");

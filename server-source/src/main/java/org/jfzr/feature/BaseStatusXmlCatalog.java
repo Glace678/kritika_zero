@@ -96,6 +96,10 @@ final class BaseStatusXmlCatalog {
       Map<String, OverrideRule> parsed = parseOverrideFile(file);
       OVERRIDE_CACHE.put(key, new CachedOverrideRules(stamp, parsed));
       return parsed;
+    } catch (IllegalStateException duplicate) {
+      LOG.warn("Failed to load OverrideItemBaseStatusInfo.xml from {}: {}", file, duplicate.getMessage());
+      OVERRIDE_CACHE.remove(key);
+      throw duplicate;
     } catch (Exception failure) {
       LOG.warn("Failed to load OverrideItemBaseStatusInfo.xml from {}: {}", file, failure.getMessage());
       OVERRIDE_CACHE.remove(key);
@@ -291,7 +295,7 @@ final class BaseStatusXmlCatalog {
       return null;
     }
     float initial = bounds[0];
-    float maxVal = explicitMax;
+    float maxVal = Math.min(bounds[1], explicitMax);
     float step = resolveStep(hasExplicitStep, explicitStep, maxSteps, initial, maxVal);
     boolean badVal = !Float.isFinite(initial) || !Float.isFinite(maxVal) || !Float.isFinite(step)
         || initial < 0f || maxVal < initial || step <= 0f;
@@ -347,6 +351,10 @@ final class BaseStatusXmlCatalog {
     String statusId = firstField(fields, "", "StatusId", "BaseStatusId");
     if (stoneItemId.isBlank() || statusId.isBlank()) {
       return;
+    }
+    if (rules.containsKey(stoneItemId)) {
+      throw new IllegalStateException(
+          "Duplicate override stoneItemId in OverrideItemBaseStatusInfo.xml: " + stoneItemId);
     }
     OverrideRule rule = buildOverrideRule(stoneItemId, statusId, fields);
     if (rule != null) {

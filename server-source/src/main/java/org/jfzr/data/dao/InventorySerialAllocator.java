@@ -1,7 +1,7 @@
 /* 【模块职责】维护全局单调递增的低 32 位物品序列号持久化状态，并跨表探测 UID 占用防止删装或托管回退撞号。
  * 【上游入口与下游输出】EquipmentMigration 启动建表；RewardInventory、InventoryBagStore 与 BuyBackService 在写事务内取号与判重。
  * 【线程模型与不变量】须在调用方已持有的 SQLite 写事务内调用；序列严格单调递增且不低于现存表最大低位，超过 0xFFFFFFFF 时拒绝分配。
- * 【安全修改指南（供人类与轻量 AI 阅读）】不向 character_inventory 增列或加外键；同步核对 SalvageSerialMonotonicRegression 与 InventorySerialAllocationRegression。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】不向 character_inventory 增列或加外键；同步核对 SalvageSerialMonotonicRegression、InventorySerialAllocationRegression 与 L131SerialAllocatorContractTest。
  */
 
 package org.jfzr.data.dao;
@@ -96,15 +96,34 @@ public final class InventorySerialAllocator {
     if (serial <= 0L || serial > MAX_LOW_SERIAL) {
       throw new IllegalArgumentException("Inventory serial limit");
     }
+    long nextValue = serial == MAX_LOW_SERIAL ? MAX_LOW_SERIAL + 1L : serial + 1L;
     try (var update = connection.prepareStatement(
         "UPDATE item_serial_seq SET next_serial=? WHERE id=1 AND next_serial=?")) {
-      update.setLong(1, serial + 1L);
+      update.setLong(1, nextValue);
       update.setLong(2, current);
       if (update.executeUpdate() != 1) {
         throw new SQLException("Inventory serial sequence update was not persisted");
       }
     }
     return serial;
+  }
+
+  public static long allocateUniqueLowSerial(Connection connection) throws SQLException {
+    long serial = nextLowSerial(connection);
+    if (isUidOccupied(connection, 0L, serial)) {
+      throw new IllegalStateException("Inventory serial already occupied: " + serial);
+    }
+    return serial;
+  }
+
+  public static long peekNextLowSerial(Connection connection) throws SQLException {
+    long liveFloor = computeLiveNext(connection);
+    Long current = StockIdentity.table(connection, "item_serial_seq") ? readCurrent(connection) : null;
+    long candidate = current == null ? Math.max(BASE_FLOOR + 1L, liveFloor) : Math.max(current, liveFloor);
+    if (candidate <= 0L || candidate > MAX_LOW_SERIAL) {
+      throw new IllegalArgumentException("Inventory serial limit");
+    }
+    return candidate;
   }
 
   public static boolean isUidOccupied(Connection connection, long serialHi, long serialLo)

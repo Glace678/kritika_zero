@@ -9,6 +9,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -76,6 +77,27 @@ final class CollectionPassiveCache {
     return MISSES.get();
   }
 
+  private static final class ReadSnapshot implements AutoCloseable {
+    private final Connection connection;
+    private boolean active;
+
+    ReadSnapshot(Connection connection, boolean allowSnapshot) throws SQLException {
+      this.connection = connection;
+      if (allowSnapshot && connection.getAutoCommit()) {
+        executeSql(connection, "BEGIN DEFERRED");
+        this.active = true;
+      }
+    }
+
+    @Override
+    public void close() throws SQLException {
+      if (active) {
+        active = false;
+        executeSql(connection, "ROLLBACK");
+      }
+    }
+  }
+
   static Map<String, Double> resolveBonuses(Database db, String resourceRoot, long characterId) {
     if (resourceRoot == null || resourceRoot.isBlank()) {
       return Map.of();
@@ -83,21 +105,8 @@ final class CollectionPassiveCache {
     Path dbFile = db.file().toAbsolutePath().normalize();
     Path rootPath = Path.of(resourceRoot).toAbsolutePath().normalize();
     try (Connection connection = db.open()) {
-      long accountId = resolveAccountId(connection, characterId);
-      if (accountId <= 0) {
-        return Map.of();
-      }
-      StateVersion version = readVersion(connection, accountId);
-      CacheKey key = new CacheKey(dbFile, rootPath, accountId);
-      CachedBonuses cached = CACHE.get(key);
-      if (cached != null && cached.version().equals(version)) {
-        HITS.incrementAndGet();
-        return cached.bonuses();
-      }
-      MISSES.incrementAndGet();
-      Map<String, Double> computed = computeBonuses(connection, resourceRoot, accountId);
-      CACHE.put(key, new CachedBonuses(version, computed));
-      return computed;
+      return resolveBonusesOnConnection(
+          connection, dbFile, rootPath, resourceRoot, characterId, !db.isReadOnlySnapshot());
     } catch (SQLException ex) {
       log.error(
           "[collection-cache] failed resolving passive bonuses for character={}: {}",
@@ -106,6 +115,49 @@ final class CollectionPassiveCache {
           ex);
       throw new IllegalStateException(
           "Resolve collection passive bonuses failed for character: " + characterId, ex);
+    }
+  }
+
+  static Map<String, Double> resolveBonusesOnConnection(
+      Connection connection,
+      Path dbFile,
+      Path rootPath,
+      String resourceRoot,
+      long characterId,
+      boolean allowReadSnapshot)
+      throws SQLException {
+    try (ReadSnapshot ignored = new ReadSnapshot(connection, allowReadSnapshot)) {
+      return resolveInCurrentSnapshot(connection, dbFile, rootPath, resourceRoot, characterId);
+    }
+  }
+
+  private static Map<String, Double> resolveInCurrentSnapshot(
+      Connection connection,
+      Path dbFile,
+      Path rootPath,
+      String resourceRoot,
+      long characterId)
+      throws SQLException {
+    long accountId = resolveAccountId(connection, characterId);
+    if (accountId <= 0) {
+      return Map.of();
+    }
+    StateVersion version = readVersion(connection, accountId);
+    CacheKey key = new CacheKey(dbFile, rootPath, accountId);
+    CachedBonuses cached = CACHE.get(key);
+    if (cached != null && cached.version().equals(version)) {
+      HITS.incrementAndGet();
+      return cached.bonuses();
+    }
+    MISSES.incrementAndGet();
+    Map<String, Double> computed = computeBonuses(connection, resourceRoot, accountId);
+    CACHE.put(key, new CachedBonuses(version, computed));
+    return computed;
+  }
+
+  private static void executeSql(Connection connection, String sql) throws SQLException {
+    try (Statement statement = connection.createStatement()) {
+      statement.execute(sql);
     }
   }
 

@@ -18,10 +18,10 @@ final class SessionDungeonProgress {
   private volatile boolean tutorialASent;
   private volatile String currentStage;
   private volatile int dungeonDifficulty = 1;
-  private String dungeonRunId;
-  private long dungeonRunStartedAtMillis;
-  private long stageLicenseCharacterId = -1L;
-  private Map<String, Integer> stageLicenseWires = Map.of();
+  private volatile String dungeonRunId;
+  private volatile long dungeonRunStartedAtMillis;
+  private volatile long stageLicenseCharacterId = -1L;
+  private volatile Map<String, Integer> stageLicenseWires = Map.of();
   private volatile boolean nextStageEntry;
   private volatile int loadRound;
   private volatile boolean postEnterSent;
@@ -40,7 +40,7 @@ final class SessionDungeonProgress {
   private volatile boolean availableAllScanned;
   private volatile boolean monsterDeathOpenedDoor;
   private volatile String combatSector;
-  private boolean combatBossSector;
+  private volatile boolean combatBossSector;
 
   SessionDungeonProgress(SessionEncounterActors actors) {
     this.actors = actors;
@@ -71,8 +71,20 @@ final class SessionDungeonProgress {
   }
 
   void dungeonRunId(String inputDungeonRunId) {
-    if (!java.util.Objects.equals(this.dungeonRunId, inputDungeonRunId)) {
+    if (!Objects.equals(this.dungeonRunId, inputDungeonRunId)) {
       actors.stageRoom().metrics().reset();
+      this.clearedSectors.clear();
+      this.waveAckCounts.clear();
+      this.pendingLoadEndBody = null;
+      this.pendingReopenGate = null;
+      this.pendingSectorName = null;
+      this.pendingSectorTail = null;
+      this.pendingSpawnBodies = null;
+      this.monsterDeathOpenedDoor = false;
+      this.changeSectorLoadEndSent = false;
+      this.availableAllScanned = false;
+      this.loadRound = 0;
+      this.gate.discard("dungeon run change");
     }
 
     this.dungeonRunId = inputDungeonRunId;

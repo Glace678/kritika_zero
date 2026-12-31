@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -29,6 +30,7 @@ import javax.xml.parsers.DocumentBuilderFactory;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.protocol.Packet;
@@ -40,6 +42,8 @@ import org.w3c.dom.Node;
 
 final class P12TownQuizSlotService {
   public static final String RESOURCE_DIR_PROP = "jfzr.resource.dir";
+  public static final String QUIZ_SESSION_TTL_PROP = "jfzr.quiz.sessionTtlMs";
+  private static final long DEFAULT_QUIZ_SESSION_TTL_MS = 600_000L;
   private static final Logger log = LoggerFactory.getLogger(P12TownQuizSlotService.class);
   private static final String SUB_PATH_PREFIX = "Common/Database";
   private static final long MAX_XML_BYTES = 4L * 1024L * 1024L;
@@ -53,6 +57,7 @@ final class P12TownQuizSlotService {
           + "updated_at INTEGER NOT NULL)";
 
   private static final Set<Database> ENSURED_DBS = Collections.newSetFromMap(new WeakHashMap<>());
+  private static final Set<String> WARNED_MISSING_XML = ConcurrentHashMap.newKeySet();
   private static final AtomicReference<CachedFile<Map<String, SlotGameRule>>> SLOT_CACHE = new AtomicReference<>();
   private static final AtomicReference<CachedFile<Map<String, String>>> QUIZ_INFO_CACHE = new AtomicReference<>();
   private static final AtomicReference<CachedFile<Map<String, RewardEntry>>> QUIZ_REWARD_CACHE = new AtomicReference<>();
@@ -65,17 +70,21 @@ final class P12TownQuizSlotService {
   private record SlotRequest(int tab, int slot) {}
   private record AnswerRequest(String quizId, String answer) {}
   private record InvSlotRow(long rowId, String itemId, int stackCount, int tab, int slot) {}
-  private record RewardEntry(String itemId, int count, int weight, String grade, int tab, boolean jackpot) {}
+  private record RewardEntry(
+      String itemId, int count, int weight, String grade, int tab, boolean jackpot, long gold) {}
   private record SlotGameRule(String itemId, int consumeCount, List<RewardEntry> rewards, long totalWeight) {}
   private record QuizTableRule(String boxItemId, String tableId, String rewardTableId, String levelTableId, List<String> quizIds) {}
   private record LevelRange(int minLevel, int maxLevel) {}
-  private record QuizSessionRow(String boxItemId, String rewardTableId, String quizId, String status) {}
+  private record QuizSessionRow(
+      String boxItemId, String rewardTableId, String quizId, String status, long updatedAt) {}
   private record QuizCatalog(
       Map<String, QuizTableRule> tables,
       Map<String, String> answers,
       Map<String, RewardEntry> rewards,
       Map<String, LevelRange> levels) {}
-  private record QuizOutcome(String quizId, boolean jackpot, List<InventorySlotSync> syncedSlots) {}
+  private record SlotOutcome(List<InventorySlotSync> syncedSlots, boolean goldGranted) {}
+  private record QuizOutcome(
+      String quizId, boolean jackpot, List<InventorySlotSync> syncedSlots, boolean goldGranted) {}
 
   static void handlePlayMiniSlotGame(
       P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet, Map<String, Object> overrides) {
@@ -89,11 +98,14 @@ final class P12TownQuizSlotService {
       return;
     }
     try {
-      List<InventorySlotSync> synced =
+      SlotOutcome outcome =
           stateDao.runAtomic(true, conn -> playSlotInTx(conn, characterId, request, rules));
       overrides.put("ValidateResult", 0);
       overrides.put("Result", 0);
-      overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, synced);
+      overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, outcome.syncedSlots());
+      if (outcome.goldGranted()) {
+        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      }
     } catch (BusinessRejectionException rejected) {
       log.debug("[mini-slot] Rejected char={}: {}", characterId, rejected.getMessage());
       setSlotFailure(overrides);
@@ -137,6 +149,10 @@ final class P12TownQuizSlotService {
     long now = System.currentTimeMillis();
     try {
       QuizOutcome out = stateDao.runAtomic(true, conn -> answerQuizInTx(conn, characterId, request, catalog, now));
+      if (out == null) {
+        setQuizFailure(overrides);
+        return;
+      }
       applyQuizSuccess(overrides, out);
     } catch (BusinessRejectionException rejected) {
       log.debug("[quiz-box] Answer rejected char={}: {}", characterId, rejected.getMessage());
@@ -150,6 +166,9 @@ final class P12TownQuizSlotService {
     overrides.put("IsJackpot", out.jackpot());
     if (!out.syncedSlots().isEmpty()) {
       overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, out.syncedSlots());
+    }
+    if (out.goldGranted()) {
+      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
     }
   }
 
@@ -165,7 +184,7 @@ final class P12TownQuizSlotService {
     }
   }
 
-  private static List<InventorySlotSync> playSlotInTx(
+  private static SlotOutcome playSlotInTx(
       Connection conn, int characterId, SlotRequest request, Map<String, SlotGameRule> rules) throws SQLException {
     readCharacterLevel(conn, characterId);
     InvSlotRow slotRow = loadInventorySlot(conn, characterId, request);
@@ -175,20 +194,21 @@ final class P12TownQuizSlotService {
     }
     deductInventoryStack(conn, characterId, slotRow, rule.consumeCount());
     RewardEntry reward = pickWeightedReward(rule);
-    StockInventoryTransactions.GrantedItem granted =
-        StockInventoryTransactions.grantInventoryItemWithSlotInTx(
-            conn, characterId, reward.itemId(), 0L, reward.grade(), reward.count(), reward.tab(), 0);
-    return List.of(
-        new InventorySlotSync(slotRow.tab(), slotRow.slot(), 0),
-        new InventorySlotSync(granted.tab(), granted.slot(), reward.count()));
+    List<InventorySlotSync> synced = new ArrayList<>();
+    synced.add(new InventorySlotSync(slotRow.tab(), slotRow.slot(), 0));
+    boolean goldGranted = grantRewardInTx(conn, characterId, reward, synced);
+    return new SlotOutcome(List.copyOf(synced), goldGranted);
   }
 
   private static QuizOutcome openQuizBoxInTx(
       Connection conn, int characterId, SlotRequest request, QuizCatalog catalog, long now) throws SQLException {
     int level = readCharacterLevel(conn, characterId);
     QuizSessionRow existing = loadQuizSession(conn, characterId);
-    if (existing != null && "OPEN".equals(existing.status()) && !existing.quizId().isEmpty()) {
-      return new QuizOutcome(existing.quizId(), false, List.of());
+    if (existing != null
+        && "OPEN".equals(existing.status())
+        && !existing.quizId().isEmpty()
+        && !isQuizSessionExpired(existing, now)) {
+      return new QuizOutcome(existing.quizId(), false, List.of(), false);
     }
     InvSlotRow slotRow = loadInventorySlot(conn, characterId, request);
     QuizTableRule table = catalog.tables().get(slotRow.itemId());
@@ -203,7 +223,7 @@ final class P12TownQuizSlotService {
     String quizId = validIds.get(ThreadLocalRandom.current().nextInt(validIds.size()));
     deductInventoryStack(conn, characterId, slotRow, 1);
     upsertQuizSession(conn, characterId, table.boxItemId(), table.rewardTableId(), quizId, now);
-    return new QuizOutcome(quizId, false, List.of(new InventorySlotSync(slotRow.tab(), slotRow.slot(), 0)));
+    return new QuizOutcome(quizId, false, List.of(new InventorySlotSync(slotRow.tab(), slotRow.slot(), 0)), false);
   }
 
   private static QuizOutcome answerQuizInTx(
@@ -213,6 +233,10 @@ final class P12TownQuizSlotService {
     if (session == null || !"OPEN".equals(session.status()) || !session.quizId().equals(request.quizId())) {
       throw new BusinessRejectionException("No matching open quiz session");
     }
+    if (isQuizSessionExpired(session, now)) {
+      expireQuizSession(conn, characterId, session.quizId(), now);
+      return null;
+    }
     String expected = catalog.answers().get(session.quizId());
     if (expected == null || !expected.equalsIgnoreCase(request.answer())) {
       throw new BusinessRejectionException("Wrong quiz answer for quizId=" + session.quizId());
@@ -221,12 +245,93 @@ final class P12TownQuizSlotService {
     if (reward == null) {
       throw new BusinessRejectionException("Missing quiz reward entry for quizId=" + session.quizId());
     }
+    List<InventorySlotSync> synced = new ArrayList<>();
+    boolean goldGranted = grantRewardInTx(conn, characterId, reward, synced);
+    closeQuizSession(conn, characterId, session.quizId(), now);
+    return new QuizOutcome(session.quizId(), reward.jackpot(), List.copyOf(synced), goldGranted);
+  }
+
+  private static boolean grantRewardInTx(
+      Connection conn, int characterId, RewardEntry reward, List<InventorySlotSync> syncedSlots)
+      throws SQLException {
+    if (!reward.itemId().isEmpty()) {
+      grantRewardItemInTx(conn, characterId, reward, syncedSlots);
+    }
+    if (reward.gold() > 0L) {
+      StockLedgerRows.adjustCharacterWallet(conn, characterId, reward.gold(), 0L);
+      return true;
+    }
+    return false;
+  }
+
+  private static void grantRewardItemInTx(
+      Connection conn, int characterId, RewardEntry reward, List<InventorySlotSync> syncedSlots)
+      throws SQLException {
+    if (canUseRewardInventory(conn, reward.itemId())) {
+      try {
+        List<FeatureDb.InventoryChange> changes =
+            RewardInventory.give(
+                conn, characterId, reward.itemId(), reward.count(), reward.grade(), 0, true);
+        for (FeatureDb.InventoryChange change : changes) {
+          syncedSlots.add(
+              new InventorySlotSync(change.item().tab(), change.item().slot(), change.added()));
+        }
+        return;
+      } catch (RewardInventory.Full full) {
+        throw new BusinessRejectionException("Inventory full or possession limit exceeded for " + reward.itemId());
+      } catch (SQLException failure) {
+        throw failure;
+      } catch (RuntimeException failure) {
+        throw failure;
+      } catch (Exception failure) {
+        throw new SQLException("Failed to grant minigame reward via RewardInventory", failure);
+      }
+    }
+    long itemRowId = lookupItemRowId(conn, reward.itemId());
+    String effectiveGrade = reward.grade().isEmpty() ? "COMMON" : reward.grade();
     StockInventoryTransactions.GrantedItem granted =
         StockInventoryTransactions.grantInventoryItemWithSlotInTx(
-            conn, characterId, reward.itemId(), 0L, reward.grade(), reward.count(), reward.tab(), 0);
-    closeQuizSession(conn, characterId, session.quizId(), now);
-    return new QuizOutcome(
-        session.quizId(), reward.jackpot(), List.of(new InventorySlotSync(granted.tab(), granted.slot(), reward.count())));
+            conn, characterId, reward.itemId(), itemRowId, effectiveGrade, reward.count(), reward.tab(), 0);
+    syncedSlots.add(new InventorySlotSync(granted.tab(), granted.slot(), reward.count()));
+  }
+
+  private static boolean canUseRewardInventory(Connection conn, String itemId) throws SQLException {
+    if (!TradeModels.tableExists(conn, "ItemInfo")
+        || !TradeModels.tableExists(conn, "inventory_tab_map")
+        || !StockLedgerRows.hasColumn(conn, "character_inventory", "option_choice")) {
+      return false;
+    }
+    String sql =
+        "SELECT m.scope FROM ItemInfo i JOIN inventory_tab_map m "
+            + "ON m.code = i.InventoryTab AND m.code <> 'PENDING' "
+            + "WHERE i.Id = ? ORDER BY i.row_id LIMIT 1";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setString(1, itemId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return false;
+        }
+        String scope = rows.getString(1);
+        if ("ROLE".equals(scope)) {
+          return TradeModels.tableExists(conn, "character_inventory_expansion")
+              && TradeModels.tableExists(conn, "InventoryExtendLevelInfo");
+        }
+        return true;
+      }
+    }
+  }
+
+  private static long lookupItemRowId(Connection conn, String itemId) throws SQLException {
+    if (itemId == null || itemId.isEmpty() || !TradeModels.tableExists(conn, "ItemInfo")) {
+      return 0L;
+    }
+    String sql = "SELECT row_id FROM ItemInfo WHERE Id = ? ORDER BY row_id LIMIT 1";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setString(1, itemId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
   }
 
   private static int readCharacterLevel(Connection conn, int characterId) throws SQLException {
@@ -320,14 +425,46 @@ final class P12TownQuizSlotService {
   }
 
   private static QuizSessionRow loadQuizSession(Connection conn, int characterId) throws SQLException {
-    String sql = "SELECT box_item_id, reward_table_id, quiz_id, status FROM p12_quiz_session WHERE character_id = ? LIMIT 1";
+    String sql =
+        "SELECT box_item_id, reward_table_id, quiz_id, status, updated_at FROM p12_quiz_session WHERE character_id = ? LIMIT 1";
     try (PreparedStatement stmt = conn.prepareStatement(sql)) {
       stmt.setInt(1, characterId);
       try (ResultSet rows = stmt.executeQuery()) {
         return rows.next()
-            ? new QuizSessionRow(rows.getString(1), rows.getString(2), rows.getString(3), rows.getString(4))
+            ? new QuizSessionRow(
+                rows.getString(1), rows.getString(2), rows.getString(3), rows.getString(4), rows.getLong(5))
             : null;
       }
+    }
+  }
+
+  private static long quizSessionTtlMs() {
+    String raw = System.getProperty(QUIZ_SESSION_TTL_PROP);
+    if (raw == null || raw.isBlank()) {
+      return DEFAULT_QUIZ_SESSION_TTL_MS;
+    }
+    try {
+      long parsed = Long.parseLong(raw.trim());
+      return parsed <= 0L ? 0L : parsed;
+    } catch (NumberFormatException invalid) {
+      return DEFAULT_QUIZ_SESSION_TTL_MS;
+    }
+  }
+
+  private static boolean isQuizSessionExpired(QuizSessionRow session, long now) {
+    long ttlMs = quizSessionTtlMs();
+    return ttlMs > 0L && (now - session.updatedAt()) >= ttlMs;
+  }
+
+  private static void expireQuizSession(Connection conn, int characterId, String quizId, long now) throws SQLException {
+    String sql =
+        "UPDATE p12_quiz_session SET status = 'EXPIRED', updated_at = ? "
+            + "WHERE character_id = ? AND status = 'OPEN' AND quiz_id = ?";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, now);
+      stmt.setInt(2, characterId);
+      stmt.setString(3, quizId);
+      stmt.executeUpdate();
     }
   }
 
@@ -522,15 +659,23 @@ final class P12TownQuizSlotService {
     String grade = readField(node, "Grade");
     int tab = parseInt(readField(node, "Tab", "TabIndex"), 0);
     boolean jackpot = Boolean.parseBoolean(readField(node, "IsJackpot", "Jackpot"));
-    if (itemId.isEmpty() || count <= 0 || tab < 0) {
+    long gold = parseLong(readField(node, "Gold", "RewardGold"), 0L);
+    if (tab < 0 || gold < 0L) {
       return null;
     }
-    return new RewardEntry(itemId, count, weight, grade.isEmpty() ? "COMMON" : grade, tab, jackpot);
+    if (itemId.isEmpty() && gold <= 0L) {
+      return null;
+    }
+    if (!itemId.isEmpty() && count <= 0) {
+      return null;
+    }
+    return new RewardEntry(itemId, count, weight, grade, tab, jackpot, gold);
   }
 
   private static Path resolveXmlFile(String fileName) {
     String dirProp = System.getProperty(RESOURCE_DIR_PROP, "").trim();
     if (dirProp.isEmpty()) {
+      warnMissingXmlOnce(fileName, dirProp);
       return null;
     }
     Path root = Path.of(dirProp).toAbsolutePath().normalize();
@@ -539,7 +684,22 @@ final class P12TownQuizSlotService {
       return nested;
     }
     Path direct = root.resolve(fileName).normalize();
-    return (direct.startsWith(root) && !Files.isSymbolicLink(direct) && Files.isRegularFile(direct)) ? direct : null;
+    if (direct.startsWith(root) && !Files.isSymbolicLink(direct) && Files.isRegularFile(direct)) {
+      return direct;
+    }
+    warnMissingXmlOnce(fileName, dirProp);
+    return null;
+  }
+
+  private static void warnMissingXmlOnce(String fileName, String dirProp) {
+    if (WARNED_MISSING_XML.add(fileName)) {
+      log.warn(
+          "[town-convenience] Missing external SDB XML '{}' ({}={}); mount authentic Resource/Common/Database/ via -D{}=<path> (fail-closed)",
+          fileName,
+          RESOURCE_DIR_PROP,
+          dirProp.isEmpty() ? "<unset>" : dirProp,
+          RESOURCE_DIR_PROP);
+    }
   }
 
   private static Element parseXml(Path file) throws Exception {
@@ -592,7 +752,7 @@ final class P12TownQuizSlotService {
   }
 
   private static SlotRequest decodeSlotRequest(byte[] body) {
-    if (body == null || body.length < 4) {
+    if (body == null || (body.length != 4 && body.length != 6 && body.length != 8)) {
       return null;
     }
     if (body.length == 4) {
@@ -638,6 +798,17 @@ final class P12TownQuizSlotService {
       return Integer.parseInt(raw);
     } catch (NumberFormatException invalid) {
       return -1;
+    }
+  }
+
+  private static long parseLong(String raw, long fallback) {
+    if (raw == null || raw.isEmpty()) {
+      return fallback;
+    }
+    try {
+      return Long.parseLong(raw);
+    } catch (NumberFormatException invalid) {
+      return -1L;
     }
   }
 

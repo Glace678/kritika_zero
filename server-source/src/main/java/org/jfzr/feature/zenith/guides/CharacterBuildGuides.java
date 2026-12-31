@@ -60,6 +60,9 @@ public final class CharacterBuildGuides implements AutoCloseable {
 
   public boolean submit(CharacterDao.Character owner, EquipmentSnapshot equipped,
       String text, Consumer<List<String>> reply) {
+    if (owner == null || owner.id() <= 0) {
+      return false;
+    }
     try {
       worker.execute(() -> respond(owner, equipped, text, reply));
       return true;
@@ -84,6 +87,7 @@ public final class CharacterBuildGuides implements AutoCloseable {
 
   private List<String> command(CharacterDao.Character owner, EquipmentSnapshot gear, String text)
       throws Exception {
+    GuideDocument.require(owner != null && owner.id() > 0, "有效角色身份未就绪");
     if (text.equals("/build") || text.equals("/coach") || text.equals("/build help")) {
       return HELP;
     }
@@ -121,7 +125,8 @@ public final class CharacterBuildGuides implements AutoCloseable {
       case "list" -> listing(shelf, role, arg);
       case "pin" -> List.of("已置顶 " + shelf.pin(role, GuideDocument.safeId(arg)));
       case "like", "unlike" -> {
-        shelf.like(role, GuideDocument.safeId(arg), verb.equals("like"));
+        shelf.toggleLike(role, GuideDocument.safeId(arg), owner.id(),
+            verb.equals("like"), System.currentTimeMillis());
         yield List.of("已保存本角色的偏好：" + arg);
       }
       case "show" -> {
@@ -219,8 +224,37 @@ public final class CharacterBuildGuides implements AutoCloseable {
     GuideDocument.require(gear != null && gear.characterId() == owner.id(), "当前角色装备快照尚未就绪");
   }
 
-  private static String chatLine(String text) {
-    String clean = text.replaceAll("[\\p{Cc}\\p{Cf}]+", " ");
+  public static String chatLine(String text) {
+    if (text == null || text.isEmpty()) {
+      return "";
+    }
+    StringBuilder out = new StringBuilder(text.length());
+    boolean lastWasReplaced = false;
+    for (int i = 0; i < text.length(); ) {
+      int cp = text.codePointAt(i);
+      i += Character.charCount(cp);
+      int type = Character.getType(cp);
+      if (Character.isISOControl(cp)
+          || type == Character.FORMAT
+          || type == Character.SURROGATE
+          || cp == 0x2028
+          || cp == 0x2029) {
+        if (!lastWasReplaced) {
+          out.append(' ');
+          lastWasReplaced = true;
+        }
+        continue;
+      }
+      lastWasReplaced = false;
+      if (cp == '<') {
+        out.append("&lt;");
+      } else if (cp == '>') {
+        out.append("&gt;");
+      } else {
+        out.appendCodePoint(cp);
+      }
+    }
+    String clean = out.toString();
     if (clean.codePointCount(0, clean.length()) <= 115) {
       return clean;
     }

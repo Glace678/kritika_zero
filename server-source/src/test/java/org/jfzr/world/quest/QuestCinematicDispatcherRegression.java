@@ -183,28 +183,46 @@ public final class QuestCinematicDispatcherRegression {
       session.combatSector(SECTOR_CLEAR);
       need(MOVIE_PATH.equals(QuestSceneSync.moviePathForSectorClear(game, role.id(), STAGE_ID, SECTOR_CLEAR, 1)),
           "expected sector clear moviePath");
+      need(MOVIE_PATH.equals(QuestSceneSync.sectorClearMoviePath(game, session, true)),
+          "freshClear=true must return sector clear moviePath");
+      need(QuestSceneSync.sectorClearMoviePath(game, session, false).isEmpty(),
+          "freshClear=false must return empty moviePath");
+      session.villageEntry(true);
+      need(QuestSceneSync.sectorClearMoviePath(game, session, true).isEmpty(),
+          "villageEntry=true must return empty moviePath");
+      session.villageEntry(false);
       need(QuestSceneSync.moviePathForSectorClear(game, role.id(), STAGE_ID, SECTOR_ENTER, 1).isEmpty(),
           "wrong sector must return empty moviePath");
       need(QuestSceneSync.moviePathForSectorClear(game, role.id(), STAGE_ID, SECTOR_CLEAR, 4).isEmpty(),
           "wrong difficulty must return empty moviePath");
-      sync.stageEvent(session, true, false);
+
+      // Read-only dispatchSectorCinematic must not write p3_quest_stage_event
+      int stageEventsBefore = countStageEvents(game, role.id());
+      sync.dispatchSectorCinematic(session, true);
       need(recorded.size() == 4 && recorded.getLast().phase() == When.CLEAR_SECTOR
+          && "CD_Ep04_Clear".equals(recorded.getLast().scriptId())
+          && MOVIE_PATH.equals(recorded.getLast().moviePath()), "expected read-only CLEAR_SECTOR cue");
+      need(countStageEvents(game, role.id()) == stageEventsBefore,
+          "dispatchSectorCinematic must not modify p3_quest_stage_event");
+
+      sync.stageEvent(session, true, false);
+      need(recorded.size() == 5 && recorded.getLast().phase() == When.CLEAR_SECTOR
           && "CD_Ep04_Clear".equals(recorded.getLast().scriptId())
           && MOVIE_PATH.equals(recorded.getLast().moviePath()), "expected CLEAR_SECTOR cue");
 
       // 5. Complete quest -> COMPLETED
       session.villageEntry(true);
       sync.complete(session, RoleListBuilder.wstr(QUEST_FULL));
-      need(recorded.size() == 5 && recorded.getLast().phase() == When.COMPLETED
+      need(recorded.size() == 6 && recorded.getLast().phase() == When.COMPLETED
           && "CD_Ep04_Complete".equals(recorded.getLast().scriptId()), "expected COMPLETED cue");
 
       // Duplicate complete -> no duplicate event
       sync.complete(session, RoleListBuilder.wstr(QUEST_FULL));
-      need(recorded.size() == 5, "duplicate complete must not emit");
+      need(recorded.size() == 6, "duplicate complete must not emit");
 
       // Batch complete -> no cinematic event
       sync.completeBatch(session, RoleListBuilder.wstr(QUEST_BATCH));
-      need(recorded.size() == 5, "batch complete must not emit cinematic");
+      need(recorded.size() == 6, "batch complete must not emit cinematic");
       need(game.quests().completedHistory(role.id()).contains(QUEST_BATCH),
           "batch quest should be completed");
     } finally {
@@ -331,6 +349,17 @@ public final class QuestCinematicDispatcherRegression {
       try (var rs = ps.executeQuery()) {
         need(rs.next() && rs.getLong(1) == expectedExp && rs.getLong(2) == expectedGold,
             "reward mismatch after throwing sink");
+      }
+    }
+  }
+
+  private static int countStageEvents(GameContext game, long charId) throws Exception {
+    try (Connection conn = game.database().open();
+        var ps = conn.prepareStatement(
+            "SELECT COUNT(*) FROM p3_quest_stage_event WHERE character_id=?")) {
+      ps.setLong(1, charId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
       }
     }
   }

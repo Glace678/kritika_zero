@@ -230,10 +230,25 @@ public final class PhaseFLifeGmRegression {
     } catch (P12WaveStateDao.BusinessRejectionException ex) {
       check("blocked_by_mentor".equals(ex.getMessage()), "mentor blocklist rejection reason");
     }
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=3");
+      st.executeUpdate(
+          "INSERT INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at) "
+              + "VALUES(3,'DeletedPupil','BLOCKED','',1)");
+      st.executeUpdate(
+          "DELETE FROM p12_friend_relation WHERE character_id=1 AND target_name='PupilTwo' AND relation_type='BLOCKED'");
+    }
+    try {
+      P12FriendMentorService.applyMentor(dao, r1, 1, 2);
+      throw new AssertionError("Expected blocked_by_mentor rejection with soft-deleted blocker/blocked");
+    } catch (P12WaveStateDao.BusinessRejectionException ex) {
+      check("blocked_by_mentor".equals(ex.getMessage()), "soft-deleted mentor blocklist rejection reason");
+    }
     check(scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding") == 0, "blocked mentor apply inserts no binding");
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
       st.executeUpdate(
-          "DELETE FROM p12_friend_relation WHERE character_id=1 AND target_name='PupilTwo' AND relation_type='BLOCKED'");
+          "DELETE FROM p12_friend_relation WHERE character_id=3 AND target_name='DeletedPupil' AND relation_type='BLOCKED'");
+      st.executeUpdate("UPDATE game_character SET delete_at=NULL WHERE id=3");
     }
     long applyId = P12FriendMentorService.applyMentor(dao, r1, 1, 2);
     check(P12FriendMentorService.replyMentor(dao, 1, applyId, true), "mentor accept binding");
@@ -244,6 +259,9 @@ public final class PhaseFLifeGmRegression {
     var m1 = P12FriendMentorService.recordMilestone(dao, applyId, 60);
     check(m1.milestonePoints() == 60 && !P12FriendMentorService.claimGraduation(dao, applyId), "cannot graduate early");
     P12FriendMentorService.recordMilestone(dao, applyId, 40);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate("UPDATE game_character SET level=60 WHERE id=2");
+    }
     requireMentorGoldRoom(db, dao, applyId, mentorGoldBefore, pupilGoldBefore);
     check(P12FriendMentorService.claimGraduation(dao, applyId), "graduate once milestone reached");
     check(!P12FriendMentorService.claimGraduation(dao, applyId), "cannot double-claim graduation");

@@ -60,7 +60,20 @@ public final class JewelRuleCatalog {
       String jewelId,
       Set<String> compatibleShapes,
       Set<String> compatibleEquipIds,
-      long insertGoldCost) {}
+      long insertGoldCost,
+      Map<String, Float> statusBonuses) {
+    public JewelSpec(
+        String jewelId,
+        Set<String> compatibleShapes,
+        Set<String> compatibleEquipIds,
+        long insertGoldCost) {
+      this(jewelId, compatibleShapes, compatibleEquipIds, insertGoldCost, Map.of());
+    }
+
+    public JewelSpec {
+      statusBonuses = statusBonuses == null ? Map.of() : Collections.unmodifiableMap(new java.util.LinkedHashMap<>(statusBonuses));
+    }
+  }
 
   public record CombineRecipe(
       String recipeId,
@@ -223,9 +236,44 @@ public final class JewelRuleCatalog {
       Set<String> shapes = splitCsv(field(entry, "CompatibleShapes"));
       Set<String> equips = splitCsv(field(entry, "CompatibleEquipIds"));
       long gold = parseLong(field(entry, "InsertGoldCost"), 0L);
+      Map<String, Float> bonuses = parseStatusBonuses(entry);
       if (!jewelId.isEmpty() && !shapes.isEmpty() && gold >= 0L) {
-        jewels.put(jewelId, new JewelSpec(jewelId, shapes, equips, gold));
+        jewels.put(jewelId, new JewelSpec(jewelId, shapes, equips, gold, bonuses));
       }
+    }
+  }
+
+  private static Map<String, Float> parseStatusBonuses(Element entry) {
+    Map<String, Float> bonuses = new java.util.LinkedHashMap<>();
+    String singleKey = field(entry, "StatusKey");
+    String singleVal = field(entry, "StatusValue");
+    if (!singleKey.isEmpty() && !singleVal.isEmpty()) {
+      putFiniteBonus(bonuses, singleKey, singleVal);
+    }
+    for (Element child : directChildElements(entry)) {
+      String tag = child.getTagName();
+      if ("Status".equals(tag)) {
+        putFiniteBonus(bonuses, field(child, "Key"), field(child, "Value"));
+      } else if ("Statuses".equals(tag) || "StatusBonuses".equals(tag)) {
+        for (Element item : directChildElements(child)) {
+          putFiniteBonus(bonuses, field(item, "Key"), field(item, "Value"));
+        }
+      }
+    }
+    return bonuses.isEmpty() ? Map.of() : Collections.unmodifiableMap(bonuses);
+  }
+
+  private static void putFiniteBonus(Map<String, Float> out, String key, String rawVal) {
+    if (key == null || key.isEmpty() || rawVal == null || rawVal.isEmpty()) {
+      return;
+    }
+    try {
+      float parsed = Float.parseFloat(rawVal);
+      if (Float.isFinite(parsed)) {
+        out.merge(key, parsed, Float::sum);
+      }
+    } catch (NumberFormatException ignored) {
+      // ignore unparseable optional status value
     }
   }
 

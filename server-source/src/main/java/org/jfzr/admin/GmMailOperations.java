@@ -14,10 +14,15 @@ final class GmMailOperations {
   static final long MAX_BATCH_GOLD = 10_000_000_000L;
   static final long MAX_BATCH_ITEM_QTY = 100_000L;
   private static final String BATCH_ID_PREFIX = "mail_batch_";
+  private static final long IDEMPOTENCY_TTL_SECONDS = 2_592_000L;
   private static final String IDEMPOTENCY_KEY_PATTERN = "^[A-Za-z0-9_.:-]{1,64}$";
   private static final String REQUIRE_IDEMPOTENCY_KEY_PROP = "jfzr.p9.requireMailIdempotencyKey";
 
-  private record SendOutcome(Map<String, Object> response, String quotaError) {}
+  private record DeniedMailAudit(
+      String target, int recipients, String reason, long totalGold, long totalQty) {}
+
+  private record SendOutcome(
+      Map<String, Object> response, String quotaError, DeniedMailAudit deniedAudit) {}
 
   private final GmOperationServices services;
 
@@ -265,7 +270,7 @@ final class GmMailOperations {
                 + " COALESCE(SUM(m.quantity), 0) AS used_qty"
                 + " FROM p9_gm_mail_dispatches d"
                 + " JOIN track2_mail m ON m.id = d.mail_id"
-                + " WHERE lower(d.actor) = ? AND d.sent_at >= ?",
+                + " WHERE d.actor = ? AND d.sent_at >= ?",
             actorKey,
             windowStartSec);
     if (usageRows.isEmpty()) {
@@ -356,6 +361,10 @@ final class GmMailOperations {
       throws SQLException {
     update(
         connection,
+        "DELETE FROM p9_gm_mail_idempotency WHERE created_at < ?",
+        createdAt - IDEMPOTENCY_TTL_SECONDS);
+    update(
+        connection,
         "INSERT INTO p9_gm_mail_idempotency("
             + "idempotency_key, actor, payload_hash, batch_id, batch_milestone, "
             + "audit_id, sent_count, created_at) VALUES(?,?,?,?,?,?,?,?)",
@@ -386,7 +395,7 @@ final class GmMailOperations {
       Map<String, Object> replay =
           findIdempotentReplay(connection, user, idempotencyKey, payloadHash);
       if (replay != null) {
-        return new SendOutcome(replay, null);
+        return new SendOutcome(replay, null, null);
       }
     }
     requireKnownItem(connection, item);
@@ -400,28 +409,20 @@ final class GmMailOperations {
     long at = now();
     String quotaReason = checkMailQuota(connection, user, recipients.size(), totalGold, totalQty, at);
     if (quotaReason != null) {
-      services.audit().append(
-          connection,
-          user,
-          "send_mail_denied",
-          target,
-          Map.of("recipients", recipients.size()),
-          Map.of(
-              "error", "mail_quota_exceeded",
-              "reason", quotaReason,
-              "totalGold", totalGold,
-              "totalQty", totalQty),
-          null);
-      return new SendOutcome(null, "mail_quota_exceeded");
+      return new SendOutcome(
+          null,
+          "mail_quota_exceeded",
+          new DeniedMailAudit(target, recipients.size(), quotaReason, totalGold, totalQty));
     }
     long batchToken = allocateBatchToken(connection, at);
     long batchMilestone = -batchToken;
     String batchId = BATCH_ID_PREFIX + batchToken;
     List<Long> mailIds = new ArrayList<>(recipients.size());
+    String actorKey = GmMailQuota.actorKey(user);
     for (long rid : recipients) {
       mailIds.add(
           insertDispatchedMail(
-              connection, rid, user.user(), batchMilestone, at, title, message, gold, item, qty));
+              connection, rid, actorKey, batchMilestone, at, title, message, gold, item, qty));
     }
     Map<String, Object> after =
         Map.of(
@@ -449,12 +450,16 @@ final class GmMailOperations {
           mailIds.size(),
           at);
     }
-    return new SendOutcome(mailResponse(mailIds, auditId, batchId), null);
+    return new SendOutcome(mailResponse(mailIds, auditId, batchId), null, null);
   }
 
   Map<String, Object> sendMail(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
-    long owner = number(args, "owner", 0, Integer.MAX_VALUE); // 0 = all active characters
+    long owner = requiredNumber(args, "owner", 0, Integer.MAX_VALUE); // 0 = all active characters
+    if (owner == 0) {
+      String confirm = args.get("confirm_broadcast");
+      check(confirm != null && "true".equals(confirm.strip()), "broadcast_confirmation_required");
+    }
     final String title = mailField(args, "title", "GM 发放奖励", 80, false);
     final String message = mailField(args, "message", "来自自建服管理员发放", 300, true);
     long gold = number(args, "gold", 0, 1_000_000_000L);
@@ -483,6 +488,19 @@ final class GmMailOperations {
                     idempotencyKey,
                     payloadHash));
     if (outcome.quotaError() != null) {
+      DeniedMailAudit denied = outcome.deniedAudit();
+      if (denied != null) {
+        services.deniedAudit().record(
+            user,
+            "send_mail_denied",
+            denied.target(),
+            Map.of("recipients", denied.recipients()),
+            Map.of(
+                "error", "mail_quota_exceeded",
+                "reason", denied.reason(),
+                "totalGold", denied.totalGold(),
+                "totalQty", denied.totalQty()));
+      }
       throw new IllegalArgumentException(outcome.quotaError());
     }
     return outcome.response();
@@ -502,6 +520,85 @@ final class GmMailOperations {
     return -positive;
   }
 
+  private static final int RECALL_BATCH_CHUNK_SIZE = 500;
+
+  private static List<Long> findRecallableBatchMailIds(Connection connection, long milestone)
+      throws SQLException {
+    StringBuilder sql =
+        new StringBuilder(
+            "SELECT m.id FROM track2_mail m "
+                + "INNER JOIN p9_gm_mail_dispatches d ON d.mail_id = m.id "
+                + "WHERE m.milestone=? AND m.claimed=0 AND m.deleted=0 AND m.milestone<0 "
+                + "AND d.batch_milestone=? AND d.recalled_at IS NULL");
+    if (tableExists(connection, "p4_mail_delivery")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM p4_mail_delivery p WHERE p.mail_id = m.id)");
+    }
+    if (tableExists(connection, "mail_currency_meta")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM mail_currency_meta c WHERE c.mail_id = m.id)");
+    }
+    if (tableExists(connection, "mail_attachments")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM mail_attachments a WHERE a.mail_id = m.id)");
+    }
+    if (tableExists(connection, "economy_ledger_tx")) {
+      sql.append(
+          " AND NOT EXISTS (SELECT 1 FROM economy_ledger_tx e "
+              + "WHERE e.request_key = 'ordinary-mail:send:' || m.owner || ':' || m.id)");
+    }
+    sql.append(" ORDER BY m.id ASC");
+    var found = rows(connection, sql.toString(), milestone, milestone);
+    List<Long> mailIds = new ArrayList<>(found.size());
+    for (var row : found) {
+      mailIds.add(((Number) row.get("id")).longValue());
+    }
+    return mailIds;
+  }
+
+  private static Map<String, Object> recallBatchAuditAfter(
+      String batchId, List<Long> recalledMailIds) {
+    Map<String, Object> after = new LinkedHashMap<>();
+    after.put("deleted", 1);
+    after.put("batchId", batchId);
+    after.put("recalledCount", recalledMailIds.size());
+    if (recalledMailIds.size() <= MAX_BROADCAST_RECIPIENTS) {
+      after.put("mailIds", recalledMailIds);
+    } else {
+      after.put("mailIds", recalledMailIds.subList(0, MAX_BROADCAST_RECIPIENTS));
+      after.put("mailIdsTruncated", true);
+    }
+    return after;
+  }
+
+  private static void markRecallBatchChunk(
+      Connection connection, List<Long> chunk, long milestone, long recalledAt)
+      throws SQLException {
+    String placeholders = String.join(",", Collections.nCopies(chunk.size(), "?"));
+    int mailUpdated =
+        update(
+            connection,
+            "UPDATE track2_mail SET deleted=1 "
+                + "WHERE id IN ("
+                + placeholders
+                + ") AND claimed=0 AND deleted=0",
+            chunk.toArray());
+    check(mailUpdated == chunk.size(), "mail_not_recallable");
+
+    Object[] dispatchArgs = new Object[chunk.size() + 2];
+    dispatchArgs[0] = recalledAt;
+    dispatchArgs[1] = milestone;
+    for (int i = 0; i < chunk.size(); i++) {
+      dispatchArgs[i + 2] = chunk.get(i);
+    }
+    int dispatchUpdated =
+        update(
+            connection,
+            "UPDATE p9_gm_mail_dispatches SET recalled_at=? "
+                + "WHERE batch_milestone=? AND recalled_at IS NULL AND mail_id IN ("
+                + placeholders
+                + ")",
+            dispatchArgs);
+    check(dispatchUpdated == chunk.size(), "mail_not_recallable");
+  }
+
   private Map<String, Object> recallMailBatch(AdminAuth.Login user, String rawBatchId)
       throws Exception {
     String batchId = rawBatchId == null ? "" : rawBatchId.strip();
@@ -510,22 +607,15 @@ final class GmMailOperations {
         true,
         connection -> {
           GmDataOperations.ensureSchema(connection);
-          int recalledCount =
-              update(
-                  connection,
-                  "UPDATE track2_mail SET deleted=1 "
-                      + "WHERE milestone=? AND claimed=0 AND deleted=0 AND milestone<0 "
-                      + "AND id IN (SELECT mail_id FROM p9_gm_mail_dispatches WHERE recalled_at IS NULL)",
-                  milestone);
-          check(recalledCount >= 1, "mail_not_recallable");
-          update(
-              connection,
-              "UPDATE p9_gm_mail_dispatches SET recalled_at=? "
-                  + "WHERE batch_milestone=? AND recalled_at IS NULL "
-                  + "AND mail_id IN (SELECT id FROM track2_mail WHERE milestone=? AND deleted=1)",
-              now(),
-              milestone,
-              milestone);
+          check(tableExists(connection, "track2_mail"), "mail_not_recallable");
+          List<Long> recalledMailIds = findRecallableBatchMailIds(connection, milestone);
+          check(!recalledMailIds.isEmpty(), "mail_not_recallable");
+          long recalledAt = now();
+          for (int start = 0; start < recalledMailIds.size(); start += RECALL_BATCH_CHUNK_SIZE) {
+            int end = Math.min(start + RECALL_BATCH_CHUNK_SIZE, recalledMailIds.size());
+            markRecallBatchChunk(connection, recalledMailIds.subList(start, end), milestone, recalledAt);
+          }
+          int recalledCount = recalledMailIds.size();
           long auditId =
               services.audit().append(
                   connection,
@@ -533,7 +623,7 @@ final class GmMailOperations {
                   "recall_mail",
                   "batch:" + batchId,
                   Map.of("deleted", 0, "batchId", batchId),
-                  Map.of("deleted", 1, "batchId", batchId, "recalledCount", recalledCount),
+                  recallBatchAuditAfter(batchId, recalledMailIds),
                   null);
           return Map.of(
               "ok",
@@ -600,8 +690,9 @@ final class GmMailOperations {
 
   Map<String, Object> recallMail(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
-    if (args.containsKey("batch_id")) {
-      return recallMailBatch(user, args.get("batch_id"));
+    String rawBatchId = args.get("batch_id");
+    if (rawBatchId != null && !rawBatchId.isBlank()) {
+      return recallMailBatch(user, rawBatchId);
     }
     long mailId = number(args, "mail_id", 1, Integer.MAX_VALUE);
     return services.sql().write(

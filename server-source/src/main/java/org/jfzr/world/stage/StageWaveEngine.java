@@ -126,7 +126,7 @@ public final class StageWaveEngine {
       var condition = trigger.condition();
       if (trigger.key().info() == state.info() && trigger.repeats() > 0
           && condition.quest().isEmpty() && condition.startEvent().isEmpty()
-          && trigger.hasCapacity(0, stage.maxActive())) {
+          && hasCapacity(trigger, state)) {
         result.add(new Front(condition, state.usedKills()));
       }
     }
@@ -146,6 +146,11 @@ public final class StageWaveEngine {
     if (limit != null && elapsed >= limit) {
       return Reason.DEADLINE;
     }
+    return failureWithoutDeadline(stage, playerDeaths, defeated);
+  }
+
+  static Reason failureWithoutDeadline(
+      StageGraph stage, long playerDeaths, Map<String, Integer> defeated) {
     if (stage.fatalPlayerDeaths() > 0 && playerDeaths >= stage.fatalPlayerDeaths()) {
       return Reason.PLAYER_DEATHS;
     }
@@ -264,12 +269,34 @@ public final class StageWaveEngine {
     return Math.max(0, Math.max(activation, minimum));
   }
 
+  private boolean poolFits(Trigger trigger, int index, int alive) {
+    return trigger.ignoreSectorLimit() || stage.maxActive() < 0
+        || trigger.pools().get(index).population().size() <= stage.maxActive() - alive;
+  }
+
+  private boolean hasCapacity(Trigger trigger, Cursor state) {
+    for (int i = 0; i < trigger.pools().size(); i++) {
+      if (eligible(trigger, state, 0, i)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private boolean hasUnusedFittingPool(Trigger trigger, Set<Integer> usedPools) {
+    for (int i = 0; i < trigger.pools().size(); i++) {
+      if (!usedPools.contains(i) && poolFits(trigger, i, 0)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private boolean eligible(Trigger trigger, Cursor state, int alive, int index) {
     if (trigger.withoutReplacement() && state.usedPools().contains(index)) {
       return false;
     }
-    return trigger.ignoreSectorLimit() || stage.maxActive() < 0
-        || trigger.pools().get(index).population().size() <= stage.maxActive() - alive;
+    return poolFits(trigger, index, alive);
   }
 
   private int choose(Trigger trigger, Cursor state, int alive, DoubleSupplier random) {
@@ -303,7 +330,7 @@ public final class StageWaveEngine {
     return last;
   }
 
-  private static Cursor advance(Trigger trigger, Cursor state, Facts facts, int pool) {
+  private Cursor advance(Trigger trigger, Cursor state, Facts facts, int pool) {
     var kills = new HashMap<>(state.usedKills());
     int needed = trigger.condition().killCount();
     if (needed > 0) {
@@ -327,7 +354,7 @@ public final class StageWaveEngine {
     var usedPools = new HashSet<>(state.usedPools());
     if (trigger.withoutReplacement()) {
       usedPools.add(pool);
-      if (usedPools.size() == trigger.pools().size()) {
+      if (!hasUnusedFittingPool(trigger, usedPools)) {
         usedPools.clear();
       }
     }

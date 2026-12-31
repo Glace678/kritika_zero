@@ -36,7 +36,7 @@ public final class RuntimePoolWitness {
     if (b1 == null || b2 == null || b1 == b2) {
       throw new AssertionError("distinct slots expected");
     }
-    expectThrows(IllegalArgumentException.class, () -> p.release(null));
+    expectThrows(IllegalArgumentException.class, () -> p.release((int[][]) null));
     expectThrows(IllegalArgumentException.class, () -> p.release(new int[1][1]));
     expectThrows(IllegalArgumentException.class, () -> p.release(new int[2][11]));
 
@@ -87,21 +87,329 @@ public final class RuntimePoolWitness {
     }
   }
 
+  private static void verifyLeaseAbaAndOwnership() {
+    var p = new ArenaPacketPool(1, 2, 11);
+    var l1 = p.tryBorrowLease();
+    if (l1 == null || l1.buffer() == null) {
+      throw new AssertionError("initial lease expected");
+    }
+    l1.close();
+    var l2 = p.tryBorrowLease();
+    if (l2 == null || l2.buffer() != l1.buffer()) {
+      throw new AssertionError("single slot should be reused after close");
+    }
+    l1.close();
+    if (p.tryBorrowLease() != null) {
+      throw new AssertionError("ABA alias observed after repeated l1.close()");
+    }
+    expectThrows(IllegalStateException.class, () -> p.release(l1));
+    if (p.tryBorrowLease() != null) {
+      throw new AssertionError("ABA alias observed after stale release(l1)");
+    }
+    l2.close();
+    try (var l3 = p.tryBorrowLease()) {
+      if (l3 == null) {
+        throw new AssertionError("slot should be available after l2.close()");
+      }
+    }
+    verifyLeaseStaleGenerationAndOwnership(p);
+  }
+
+  private static void verifyLeaseStaleGenerationAndOwnership(ArenaPacketPool p) {
+    var l4 = p.tryBorrowLease();
+    p.release(l4.buffer());
+    var l5 = p.tryBorrowLease();
+    if (l5 == null) {
+      throw new AssertionError("slot should be re-borrowed after raw release");
+    }
+    expectThrows(IllegalStateException.class, () -> p.release(l4));
+    if (p.tryBorrowLease() != null) {
+      throw new AssertionError("stale release(l4) must not free active l5 slot");
+    }
+    l5.close();
+
+    var l6 = p.tryBorrowLease();
+    p.release(l6.buffer());
+    var l7 = p.tryBorrowLease();
+    l6.close();
+    if (p.tryBorrowLease() != null) {
+      throw new AssertionError("stale l6.close() must not free active l7 slot");
+    }
+    l7.close();
+
+    expectThrows(IllegalArgumentException.class, () -> p.release((ArenaPacketPool.Lease) null));
+    var other = new ArenaPacketPool(1, 2, 11);
+    var otherLease = other.tryBorrowLease();
+    expectThrows(IllegalArgumentException.class, () -> p.release(otherLease));
+    other.release(otherLease);
+    expectThrows(IllegalStateException.class, () -> other.release(otherLease));
+  }
+
+  private static void verifyConcurrentLeaseClose() throws Exception {
+    var p = new ArenaPacketPool(1, 2, 11);
+    var lease = p.tryBorrowLease();
+    var gate = new CountDownLatch(1);
+    try (var exec = Executors.newFixedThreadPool(2)) {
+      Runnable closeTask =
+          () -> {
+            try {
+              gate.await();
+              lease.close();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          };
+      Future<?> f1 = exec.submit(closeTask);
+      Future<?> f2 = exec.submit(closeTask);
+      gate.countDown();
+      f1.get();
+      f2.get();
+    }
+    var reborrowed = p.tryBorrowLease();
+    if (reborrowed == null || p.tryBorrowLease() != null) {
+      throw new AssertionError("concurrent lease.close() must return slot exactly once");
+    }
+    reborrowed.close();
+  }
+
+  private static void runLeaseIteration(
+      ArenaPacketPool p,
+      ConcurrentHashMap<int[][], Boolean> active,
+      AtomicInteger aliases,
+      AtomicInteger errors,
+      int workerId,
+      int iter) {
+    try (var lease = p.tryBorrowLease()) {
+      if (lease == null) {
+        Thread.onSpinWait();
+        return;
+      }
+      int[][] buf = lease.buffer();
+      if (active.putIfAbsent(buf, Boolean.TRUE) != null) {
+        aliases.incrementAndGet();
+        return;
+      }
+      try {
+        int token = (workerId << 16) ^ iter;
+        buf[0][0] = token;
+        Thread.onSpinWait();
+        if (buf[0][0] != token) {
+          aliases.incrementAndGet();
+        }
+        if (iter % 3 == 0) {
+          throw new IllegalStateException("simulated exception path");
+        }
+      } finally {
+        active.remove(buf);
+      }
+      if (iter % 5 == 0) {
+        lease.close();
+      }
+    } catch (IllegalStateException expected) {
+      if (!"simulated exception path".equals(expected.getMessage())) {
+        errors.incrementAndGet();
+      }
+    } catch (Throwable unexpected) {
+      errors.incrementAndGet();
+    }
+  }
+
+  private static void runLeaseWorker(
+      ArenaPacketPool p,
+      ConcurrentHashMap<int[][], Boolean> active,
+      AtomicInteger aliases,
+      AtomicInteger errors,
+      int workerId,
+      int iterations) {
+    for (int i = 0; i < iterations; i++) {
+      runLeaseIteration(p, active, aliases, errors, workerId, i);
+    }
+  }
+
+  private static void verifyConcurrentLeaseStressAndExceptionClose() throws Exception {
+    verifyConcurrentLeaseClose();
+    int slots = 4;
+    var p = new ArenaPacketPool(slots, 2, 11);
+    var active = new ConcurrentHashMap<int[][], Boolean>();
+    var aliases = new AtomicInteger();
+    var errors = new AtomicInteger();
+    int threads = 8;
+    var futures = new ArrayList<Future<?>>();
+    try (var exec = Executors.newFixedThreadPool(threads)) {
+      for (int t = 0; t < threads; t++) {
+        int workerId = t;
+        futures.add(exec.submit(() -> runLeaseWorker(p, active, aliases, errors, workerId, 2000)));
+      }
+      for (var f : futures) {
+        f.get();
+      }
+    }
+    if (aliases.get() != 0 || errors.get() != 0) {
+      throw new AssertionError(
+          "concurrent lease stress failed: aliases=" + aliases.get() + " errors=" + errors.get());
+    }
+    var drained = new ArrayList<ArenaPacketPool.Lease>();
+    var seen = new IdentityHashMap<int[][], Boolean>();
+    for (int i = 0; i < slots; i++) {
+      var lease = p.tryBorrowLease();
+      if (lease == null || seen.put(lease.buffer(), Boolean.TRUE) != null) {
+        throw new AssertionError("slot leak or alias detected after concurrent stress");
+      }
+      drained.add(lease);
+    }
+    if (p.tryBorrowLease() != null) {
+      throw new AssertionError("pool capacity exceeded after concurrent stress");
+    }
+    drained.forEach(ArenaPacketPool.Lease::close);
+  }
+
   private static void verifyTelemetryFailureClose() {
     var closed = new AtomicBoolean();
+    var heldLockOnClose = new AtomicBoolean();
     expectThrows(
         IllegalStateException.class,
         () ->
             RuntimeTelemetry.startIfRequested(
                 r -> {
-                  r.onClose(() -> closed.set(true));
+                  if (Thread.holdsLock(RuntimeTelemetry.class)) {
+                    throw new AssertionError("starter must not hold RuntimeTelemetry.class");
+                  }
+                  r.onClose(
+                      () -> {
+                        boolean held = Thread.holdsLock(RuntimeTelemetry.class);
+                        heldLockOnClose.set(held);
+                        closed.set(true);
+                        if (held) {
+                          throw new AssertionError("onClose must not hold RuntimeTelemetry.class");
+                        }
+                      });
                   throw new IllegalStateException("simulated jfr start failure");
                 }));
     if (!closed.get()) {
       throw new AssertionError("failed RecordingStream was not closed");
     }
+    if (heldLockOnClose.get()) {
+      throw new AssertionError("closeQuietly held RuntimeTelemetry.class during onClose");
+    }
+    if (!RuntimeTelemetry.isShutdownHookRegistered()) {
+      throw new AssertionError("shutdown hook should be registered before starting stream");
+    }
     if (Boolean.TRUE.equals(RuntimeTelemetry.snapshot().get("gc_stream_started"))) {
       throw new AssertionError("stream should remain unstarted after failure");
+    }
+  }
+
+  private static void verifyTelemetryFailureAfterStartAsync() {
+    var closed = new AtomicBoolean();
+    var heldLockOnClose = new AtomicBoolean();
+    expectThrows(
+        IllegalStateException.class,
+        () ->
+            RuntimeTelemetry.startIfRequested(
+                r -> {
+                  r.onClose(
+                      () -> {
+                        boolean held = Thread.holdsLock(RuntimeTelemetry.class);
+                        heldLockOnClose.set(held);
+                        closed.set(true);
+                        if (held) {
+                          throw new AssertionError("onClose must not hold RuntimeTelemetry.class");
+                        }
+                      });
+                  r.startAsync();
+                  throw new IllegalStateException("simulated failure after startAsync");
+                }));
+    if (!closed.get()) {
+      throw new AssertionError("started RecordingStream was not closed on failure");
+    }
+    if (heldLockOnClose.get()) {
+      throw new AssertionError("closeQuietly held RuntimeTelemetry.class after startAsync");
+    }
+    if (Boolean.TRUE.equals(RuntimeTelemetry.snapshot().get("gc_stream_started"))) {
+      throw new AssertionError("gc_stream_started should remain false after startAsync failure");
+    }
+    if (!RuntimeTelemetry.startIfRequested()) {
+      throw new AssertionError("stream should start cleanly after previous failure");
+    }
+    if (!Boolean.TRUE.equals(RuntimeTelemetry.snapshot().get("gc_stream_started"))) {
+      throw new AssertionError("gc_stream_started should be true after restart");
+    }
+    RuntimeTelemetry.stop();
+  }
+
+  private static void verifyTelemetryConcurrentStopDuringStart() throws Exception {
+    var enteredStarter = new CountDownLatch(1);
+    var stopCompleted = new CountDownLatch(1);
+    var closed = new AtomicBoolean();
+    var heldLockOnClose = new AtomicBoolean();
+    try (var exec = Executors.newSingleThreadExecutor()) {
+      Future<Boolean> startFuture =
+          exec.submit(
+              () ->
+                  RuntimeTelemetry.startIfRequested(
+                      r -> {
+                        r.onClose(
+                            () -> {
+                              boolean held = Thread.holdsLock(RuntimeTelemetry.class);
+                              heldLockOnClose.set(held);
+                              closed.set(true);
+                            });
+                        r.startAsync();
+                        enteredStarter.countDown();
+                        awaitLatch(stopCompleted);
+                      }));
+      if (!enteredStarter.await(5, TimeUnit.SECONDS)) {
+        throw new AssertionError("starter did not run in time");
+      }
+      RuntimeTelemetry.stop();
+      stopCompleted.countDown();
+      if (startFuture.get(5, TimeUnit.SECONDS)) {
+        throw new AssertionError("startIfRequested should return false when cancelled by stop()");
+      }
+    }
+    if (!closed.get() || heldLockOnClose.get()) {
+      throw new AssertionError("cancelled stream must close outside RuntimeTelemetry.class lock");
+    }
+    if (Boolean.TRUE.equals(RuntimeTelemetry.snapshot().get("gc_stream_started"))) {
+      throw new AssertionError("gc_stream_started should be false after concurrent stop");
+    }
+  }
+
+  private static void verifyTelemetryConcurrentStart() throws Exception {
+    var gate = new CountDownLatch(1);
+    var starterCalls = new AtomicInteger();
+    try (var exec = Executors.newFixedThreadPool(2)) {
+      Callable<Boolean> task =
+          () -> {
+            gate.await();
+            return RuntimeTelemetry.startIfRequested(
+                r -> {
+                  starterCalls.incrementAndGet();
+                  r.startAsync();
+                });
+          };
+      Future<Boolean> f1 = exec.submit(task);
+      Future<Boolean> f2 = exec.submit(task);
+      gate.countDown();
+      if (!f1.get(5, TimeUnit.SECONDS) || !f2.get(5, TimeUnit.SECONDS)) {
+        throw new AssertionError("both concurrent startIfRequested calls should return true");
+      }
+    } finally {
+      RuntimeTelemetry.stop();
+    }
+    if (starterCalls.get() != 1) {
+      throw new AssertionError("expected exactly 1 stream start, got " + starterCalls.get());
+    }
+  }
+
+  private static void awaitLatch(CountDownLatch latch) {
+    try {
+      if (!latch.await(5, TimeUnit.SECONDS)) {
+        throw new AssertionError("timed out waiting for latch");
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError("interrupted waiting for latch", e);
     }
   }
 
@@ -164,6 +472,8 @@ public final class RuntimePoolWitness {
     }
     try {
       verifyPoolOwnershipAndDoubleRelease();
+      verifyLeaseAbaAndOwnership();
+      verifyConcurrentLeaseStressAndExceptionClose();
       long bytes = measureZeroAllocRecycle();
       verifyTelemetryFailureClose();
       if (!RuntimeTelemetry.startIfRequested()) {
@@ -196,7 +506,7 @@ public final class RuntimePoolWitness {
           "actual_collector",
           ManagementFactory.getGarbageCollectorMXBeans().stream().map(c -> c.getName()).toList());
       System.out.println(AdminSupport.json(metrics));
-      verifyTelemetryIdempotentStop();
+      verifyTelemetryLifecycle();
     } finally {
       RuntimeTelemetry.stop();
       if (prevGcPhases == null) {
@@ -205,5 +515,12 @@ public final class RuntimePoolWitness {
         System.setProperty("p18.telemetry.gcPhases", prevGcPhases);
       }
     }
+  }
+
+  private static void verifyTelemetryLifecycle() throws Exception {
+    verifyTelemetryIdempotentStop();
+    verifyTelemetryFailureAfterStartAsync();
+    verifyTelemetryConcurrentStopDuringStart();
+    verifyTelemetryConcurrentStart();
   }
 }

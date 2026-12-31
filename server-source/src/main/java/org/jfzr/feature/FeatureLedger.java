@@ -180,6 +180,11 @@ final class FeatureLedger {
   }
 
   static FeatureService.Result purchase(FeatureDb db, long account, long role, String id) {
+    return purchase(db, account, role, id, 0xC30D, null);
+  }
+
+  static FeatureService.Result purchase(
+      FeatureDb db, long account, long role, String id, int opcode, String requestKey) {
     try (var connection = db.database().open();
         var tx = new WriteTxn(connection)) {
       int cash = value(connection, "SELECT cash_point FROM account WHERE id=?", account);
@@ -199,7 +204,12 @@ final class FeatureLedger {
       requireSaved(connection, "SELECT 1 FROM account WHERE id=? AND cash_point=?",
           account, cashAfter);
       org.jfzr.economy.zenith.CashPointJournal.consume(
-          connection, 0xC30D, null, account, "cash_shop", price, 0L, cashAfter, 0L);
+          connection, opcode, requestKey, account, "cash_shop", price, 0L, cashAfter, 0L);
+      if (org.jfzr.economy.zenith.UnifiedGameLedgerRepository.enabled()) {
+        var ledger =
+            new org.jfzr.economy.zenith.UnifiedGameLedgerRepository(connection, opcode, requestKey);
+        ledger.consumeAccount(account, "cash_shop", "CASH_POINT", price, cashAfter);
+      }
       tx.commit();
       String message =
           offer.membership()

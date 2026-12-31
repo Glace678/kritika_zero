@@ -11,9 +11,24 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 
 final class CatalogProductSeeds {
+  private static final String DEV_OVERRIDES_PROP = "jfzr.catalog.allowDevOverrides";
+
   private CatalogProductSeeds() {}
 
+  static boolean allowDevOverrides() {
+    return Boolean.getBoolean(DEV_OVERRIDES_PROP);
+  }
+
   static void applyCashOnlyUsable(Connection connection) throws Exception {
+    if (!allowDevOverrides()) {
+      log.info(
+          "[feature] 跳过全表强制点券支付覆写（applyCashOnlyUsable），如需调试请设置 -D{}=true",
+          DEV_OVERRIDES_PROP);
+      return;
+    }
+    log.warn(
+        "[feature] 已启用开发覆盖开关 -D{}=true，执行全表强制点券支付覆写（applyCashOnlyUsable）",
+        DEV_OVERRIDES_PROP);
     try (Statement statement = connection.createStatement()) {
       int executeUpdate =
           statement.executeUpdate(
@@ -61,6 +76,15 @@ final class CatalogProductSeeds {
   }
 
   static void applyUserSalePolicy(Connection connection) throws Exception {
+    if (!allowDevOverrides()) {
+      log.info(
+          "[feature] 跳过全表改价与限购覆写（applyUserSalePolicy），如需调试请设置 -D{}=true",
+          DEV_OVERRIDES_PROP);
+      return;
+    }
+    log.warn(
+        "[feature] 已启用开发覆盖开关 -D{}=true，执行全表改价与限购覆写（applyUserSalePolicy）",
+        DEV_OVERRIDES_PROP);
     try (Statement statement = connection.createStatement()) {
       int executeUpdate =
           statement.executeUpdate(
@@ -221,6 +245,21 @@ final class CatalogProductSeeds {
   }
 
   static void seedGenericProduct(Connection connection) throws Exception {
+    if (!allowDevOverrides()) {
+      try (Statement statement = connection.createStatement()) {
+        int offShelf =
+            statement.executeUpdate(
+                "UPDATE cash_product SET on_shelf = 0 WHERE source = 'GenericTest' AND on_shelf"
+                    + " <> 0");
+        if (offShelf > 0) {
+          log.info("[feature] 生产安全模式已自动下架历史 GenericTest 测试商品：{} 行", offShelf);
+        }
+      }
+      return;
+    }
+    log.warn(
+        "[feature] 已启用开发覆盖开关 -D{}=true，允许播种 GenericTest 测试商品",
+        DEV_OVERRIDES_PROP);
     try (Statement statement = connection.createStatement()) {
       int changedRows =
           statement.executeUpdate(
@@ -255,7 +294,28 @@ final class CatalogProductSeeds {
     }
   }
 
+  private static void offShelfLegacyTestMembership(Connection connection) throws Exception {
+    try (Statement statement = connection.createStatement()) {
+      int offShelf =
+          statement.executeUpdate(
+              "UPDATE cash_product SET on_shelf = 0 WHERE source = 'generated' AND category ="
+                  + " 'MEMBERSHIP' AND price_point <= 1 AND on_shelf = 1");
+      if (offShelf > 0) {
+        log.info("[feature] 生产安全模式已自动下架历史低价会员占位商品：{} 行", offShelf);
+      }
+    }
+  }
+
   static void seedMembership(Connection connection) throws Exception {
+    boolean devOverrides = allowDevOverrides();
+    if (!devOverrides) {
+      offShelfLegacyTestMembership(connection);
+    } else {
+      log.warn(
+          "[feature] 已启用开发覆盖开关 -D{}=true，会员种子将以 on_shelf=1 写入",
+          DEV_OVERRIDES_PROP);
+    }
+
     long identifier;
     String text;
     try (Statement statement = connection.createStatement();
@@ -274,30 +334,33 @@ final class CatalogProductSeeds {
       text = currentRows.getString(2);
     }
 
+    insertMembershipPlaceholders(connection, identifier, text, devOverrides ? 1 : 0);
+  }
+
+  private static void insertMembershipPlaceholders(
+      Connection connection, long identifier, String text, int onShelf) throws Exception {
     String[][] stringArray =
         new String[][] {
           {"JFZR_Membership_30D", "30"},
           {"JFZR_Membership_180D", "180"},
           {"JFZR_Membership_365D", "365"}
         };
-
     try (PreparedStatement insertCashProduct =
         connection.prepareStatement(
             "INSERT OR IGNORE INTO cash_product(product_id, source, cash_option_id, item_row_id,"
                 + " item_id, category, sub_category, price_point, on_shelf, purchase_limit,"
                 + " featured, memo, sort) VALUES(?, 'generated', 'MemberShip', ?, ?, 'MEMBERSHIP',"
-                + " 'MEMBERSHIP', 1, 1, 0, 0, ?, ?)")) {
-      int changedRows = 900000;
-
+                + " 'MEMBERSHIP', 1, ?, 0, 0, ?, ?)")) {
+      int sort = 900000;
       for (String[] parts : stringArray) {
         insertCashProduct.setString(1, parts[0]);
         insertCashProduct.setLong(2, identifier);
         insertCashProduct.setString(3, text);
-        insertCashProduct.setString(4, parts[1]);
-        insertCashProduct.setInt(5, changedRows++);
+        insertCashProduct.setInt(4, onShelf);
+        insertCashProduct.setString(5, parts[1]);
+        insertCashProduct.setInt(6, sort++);
         insertCashProduct.addBatch();
       }
-
       insertCashProduct.executeBatch();
     }
   }

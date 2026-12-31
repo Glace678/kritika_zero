@@ -23,6 +23,12 @@ public final class LocaleTextCatalog {
   private LocaleTextCatalog() {}
 
   public static void ensurePresent(Database database, String resourceRoot) {
+    if (database == null) {
+      throw new IllegalArgumentException("database must not be null");
+    }
+    if (resourceRoot == null || resourceRoot.isBlank()) {
+      throw new IllegalArgumentException("resourceRoot must not be null or blank");
+    }
     try (var connection = database.open()) {
       if (hasCatalog(connection)) {
         return;
@@ -46,9 +52,19 @@ public final class LocaleTextCatalog {
 
   private static boolean hasCatalog(Connection connection) throws SQLException {
     String sql = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='locale_text'";
+    boolean exists;
     try (var check = connection.prepareStatement(sql); var row = check.executeQuery()) {
-      return row.next();
+      exists = row.next();
     }
+    if (!exists) {
+      return false;
+    }
+    var columns = SdbRelationSql.columnsOf(connection, "locale_text");
+    if (!SdbRelationSql.hasColumn(columns, "key") || !SdbRelationSql.hasColumn(columns, "zh")) {
+      throw new IllegalStateException(
+          "Corrupted locale_text schema: missing required columns key/zh");
+    }
+    return true;
   }
 
   static void write(Connection connection, Map<String, String> translations) throws SQLException {
@@ -67,11 +83,19 @@ public final class LocaleTextCatalog {
 
   private static void insertTranslations(Connection connection, Map<String, String> translations)
       throws SQLException {
+    if (translations == null || translations.isEmpty()) {
+      return;
+    }
     try (var upsert = connection.prepareStatement(UPSERT)) {
       int queued = 0;
       for (var translation : translations.entrySet()) {
-        upsert.setString(1, translation.getKey());
-        upsert.setString(2, translation.getValue());
+        String key = translation.getKey();
+        String value = translation.getValue();
+        if (key == null || key.isBlank() || value == null) {
+          continue;
+        }
+        upsert.setString(1, key);
+        upsert.setString(2, value);
         upsert.addBatch();
         if (++queued == 20_000) {
           upsert.executeBatch();

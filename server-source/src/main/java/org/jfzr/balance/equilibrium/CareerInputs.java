@@ -24,8 +24,8 @@ public record CareerInputs(List<Clear> route, List<Gear> equipment) {
     public record Clear(int start, int end, String stage, int stageLevel, long xp, int low, int high,
                         double cardChance, int draws, int bonus, int stones, int seconds) {
         public Clear {
-            if (start < 1 || end < start || end > TERMINAL_LEVEL || stage.isBlank() || stageLevel < 1
-                || xp < 0 || low < 0 || high < low || high == Integer.MAX_VALUE
+            if (start < 1 || end < start || end > TERMINAL_LEVEL || stage == null || stage.isBlank()
+                || stageLevel < 1 || xp < 0 || low < 0 || high < low || high == Integer.MAX_VALUE
                 || !Double.isFinite(cardChance) || cardChance < 0 || cardChance > 1 || draws < 1
                 || draws > 16 || bonus < 0 || stones < 0 || seconds <= 0) {
                 throw new IllegalArgumentException("Invalid clear input " + stage);
@@ -49,8 +49,8 @@ public record CareerInputs(List<Clear> route, List<Gear> equipment) {
                        int repairFixtureGold, int salvageStones) {
         public Gear {
             if (level < 1 || level > TERMINAL_LEVEL || target < 1 || target > EnhancementChain.TARGET_LEVEL
-                || grade.isBlank() || item.isBlank() || catalogSamples < 1 || salvageGold < 0
-                || repairFixtureGold < 0 || salvageStones < 0) {
+                || grade == null || grade.isBlank() || item == null || item.isBlank()
+                || catalogSamples < 1 || salvageGold < 0 || repairFixtureGold < 0 || salvageStones < 0) {
                 throw new IllegalArgumentException("Invalid gear input " + item);
             }
         }
@@ -91,12 +91,15 @@ public record CareerInputs(List<Clear> route, List<Gear> equipment) {
     }
 
     public static int bandOf(int level) {
+        if (level < 1) {
+            throw new IllegalArgumentException("Level outside modeled route: " + level);
+        }
         for (int band = 0; band < MILESTONES.length; band++) {
             if (level <= MILESTONES[band]) {
                 return band;
             }
         }
-        throw new IllegalArgumentException("Level outside modeled route");
+        throw new IllegalArgumentException("Level outside modeled route: " + level);
     }
 
     public static CareerInputs read(Path directory) throws IOException {

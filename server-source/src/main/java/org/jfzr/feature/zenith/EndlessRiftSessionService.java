@@ -6,20 +6,25 @@
 
 package org.jfzr.feature.zenith;
 
+import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.SplittableRandom;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 import org.jfzr.data.Database;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.Packet;
@@ -50,6 +55,10 @@ public final class EndlessRiftSessionService {
 
   public static final int MAX_BLESSINGS = 6;
   public static final int BLESSING_OFFER_SIZE = 3;
+  public static final int MAX_FLOOR = RiftPreview.MAX_FLOOR;
+  public static final long RESUME_TIMEOUT_MS = 15L * 60L * 1000L;
+  public static final long DEFAULT_RUN_DURATION_MS = 30L * 60L * 1000L;
+  private static final int MAX_DODGE_HISTORY = 64;
 
   private static final List<String> BLESSING_POOL = List.of(
       "BLESS_CRIT_SURGE", "BLESS_ARMOR_PIERCE", "BLESS_HASTE_STEP",
@@ -98,7 +107,6 @@ public final class EndlessRiftSessionService {
     final long characterId;
     final long seed;
     final long weekId;
-    final SplittableRandom floorRng;
     final FisherPolicy bossPolicy = new FisherPolicy();
     int floor;
     int currentCell;
@@ -112,23 +120,59 @@ public final class EndlessRiftSessionService {
     List<String> pendingBlessings = List.of();
     final Set<String> ownedBlessings = new LinkedHashSet<>();
     final Set<Integer> claimedFloors = ConcurrentHashMap.newKeySet();
+    final ArrayDeque<Integer> dodgeHistory = new ArrayDeque<>(MAX_DODGE_HISTORY);
+    long startedAt;
+    long remainingMs;
+    int deathCount;
+    long lastUpdatedAt;
 
     MutableSession(long characterId, long seed, long weekId) {
+      this(characterId, seed, weekId, RiftPreview.MIN_FLOOR);
+    }
+
+    MutableSession(long characterId, long seed, long weekId, int initialFloor) {
       this.characterId = characterId;
       this.seed = seed;
       this.weekId = weekId;
-      this.floorRng = new SplittableRandom(seed);
-      advanceFloorLocked();
+      long now = System.currentTimeMillis();
+      this.startedAt = now;
+      this.remainingMs = DEFAULT_RUN_DURATION_MS;
+      this.deathCount = 0;
+      this.lastUpdatedAt = now;
+      loadFloorLocked(initialFloor);
+    }
+
+    void recordDodgeLocked(int dodgeLane) {
+      if (dodgeHistory.size() >= MAX_DODGE_HISTORY) {
+        dodgeHistory.removeFirst();
+      }
+      dodgeHistory.addLast(dodgeLane);
+    }
+
+    long deductElapsedLocked(long now) {
+      long elapsed = Math.max(0L, now - lastUpdatedAt);
+      remainingMs = Math.max(0L, remainingMs - elapsed);
+      lastUpdatedAt = now;
+      return remainingMs;
     }
 
     void advanceFloorLocked() {
-      this.floor++;
-      this.doorMasks = RiftPreview.generateTopology(floorRng.nextLong());
+      int nextFloor = this.floor + 1;
+      if (nextFloor <= 0 || nextFloor > MAX_FLOOR) {
+        throw new IllegalStateException("Rift floor out of bounds: " + nextFloor);
+      }
+      loadFloorLocked(nextFloor);
+    }
+
+    void loadFloorLocked(int targetFloor) {
+      long floorSeed = RiftPreview.deriveFloorSeed(seed, targetFloor);
+      this.floor = targetFloor;
+      this.doorMasks = RiftPreview.generateTopology(floorSeed);
       this.currentCell = 0;
       this.bossCell = GRID * GRID - 1;
       this.cleared = false;
       this.phase = FloorPhase.EXPLORING;
-      this.affixes = resolveAffixes(weekId, seed, floor);
+      this.affixes = resolveAffixes(weekId, seed, targetFloor);
     }
 
     RiftFloorState snapshot() {
@@ -138,7 +182,23 @@ public final class EndlessRiftSessionService {
     }
   }
 
+  private record LockedRunSeed(long weekId, long seed) {}
+
+  private static final SecureRandom SECURE_RANDOM = new SecureRandom();
   private final Map<Long, MutableSession> sessions = new ConcurrentHashMap<>();
+  private final Map<Long, LockedRunSeed> unclearedExitedSeeds = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<Long, Object> characterLocks = new ConcurrentHashMap<>();
+
+  private <T> T withCharacterLock(long characterId, Supplier<T> action) {
+    while (true) {
+      Object lock = characterLocks.computeIfAbsent(characterId, ignored -> new Object());
+      synchronized (lock) {
+        if (characterLocks.get(characterId) == lock) {
+          return action.get();
+        }
+      }
+    }
+  }
 
   public static boolean supports(int opcode) {
     return SUPPORTED_OPCODES.contains(opcode);
@@ -161,7 +221,13 @@ public final class EndlessRiftSessionService {
               + "max_cleared_floor INTEGER NOT NULL DEFAULT 0,"
               + "floor_phase TEXT NOT NULL DEFAULT 'EXPLORING',"
               + "pending_blessings TEXT NOT NULL DEFAULT '',"
-              + "active INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)");
+              + "active INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL,"
+              + "started_at INTEGER NOT NULL DEFAULT 0,"
+              + "remaining_ms INTEGER NOT NULL DEFAULT " + DEFAULT_RUN_DURATION_MS + ","
+              + "death_count INTEGER NOT NULL DEFAULT 0,"
+              + "boss_policy_csv TEXT NOT NULL DEFAULT '',"
+              + "dodge_history_csv TEXT NOT NULL DEFAULT '')");
+      ensureRiftSessionColumns(conn);
       st.execute(
           "CREATE TABLE IF NOT EXISTS rift_reward_claims ("
               + "character_id INTEGER NOT NULL, floor INTEGER NOT NULL,"
@@ -180,9 +246,34 @@ public final class EndlessRiftSessionService {
     }
   }
 
+  private static void ensureRiftSessionColumns(Connection conn) throws SQLException {
+    Set<String> columns = new HashSet<>();
+    try (Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery("PRAGMA table_info(rift_sessions)")) {
+      while (rs.next()) {
+        columns.add(rs.getString("name").toLowerCase(Locale.ROOT));
+      }
+    }
+    try (Statement st = conn.createStatement()) {
+      addMissingColumn(st, columns, "started_at", "INTEGER NOT NULL DEFAULT 0");
+      addMissingColumn(st, columns, "remaining_ms",
+          "INTEGER NOT NULL DEFAULT " + DEFAULT_RUN_DURATION_MS);
+      addMissingColumn(st, columns, "death_count", "INTEGER NOT NULL DEFAULT 0");
+      addMissingColumn(st, columns, "boss_policy_csv", "TEXT NOT NULL DEFAULT ''");
+      addMissingColumn(st, columns, "dodge_history_csv", "TEXT NOT NULL DEFAULT ''");
+    }
+  }
+
+  private static void addMissingColumn(
+      Statement st, Set<String> columns, String name, String definition) throws SQLException {
+    if (!columns.contains(name)) {
+      st.execute("ALTER TABLE rift_sessions ADD COLUMN " + name + " " + definition);
+    }
+  }
+
   public static List<RiftAffix> resolveAffixes(long weekId, long runSeed, int floor) {
-    if (floor <= 0) {
-      throw new IllegalArgumentException("Rift floor must be positive: " + floor);
+    if (floor <= 0 || floor > MAX_FLOOR) {
+      throw new IllegalArgumentException("Rift floor must be within 1.." + MAX_FLOOR + ": " + floor);
     }
     int targetCount = 1;
     if (floor >= 6) {
@@ -219,103 +310,195 @@ public final class EndlessRiftSessionService {
   }
 
   public RiftFloorState startRun(long characterId, long seed, long weekId) {
-    MutableSession s = new MutableSession(characterId, seed, weekId);
-    sessions.put(characterId, s);
-    return s.snapshot();
+    return withCharacterLock(characterId, () -> {
+      MutableSession s = new MutableSession(characterId, seed, weekId);
+      sessions.put(characterId, s);
+      return s.snapshot();
+    });
+  }
+
+  public RiftFloorState startDeterministicRunForTest(long characterId, long seed, long weekId) {
+    return startRun(characterId, seed, weekId);
   }
 
   public FloorPhase floorPhase(long characterId) {
+    return withCharacterLock(characterId, () -> {
+      MutableSession s = require(characterId);
+      synchronized (s) {
+        return s.phase;
+      }
+    });
+  }
+
+  public static RiftPreview.FloorScaling floorScaling(int floor) {
+    return RiftPreview.floorScaling(floor);
+  }
+
+  public RiftPreview.FloorScaling currentFloorScaling(long characterId) {
     MutableSession s = require(characterId);
     synchronized (s) {
-      return s.phase;
+      return RiftPreview.floorScaling(s.floor);
     }
   }
 
   public List<RiftAffix> currentAffixes(long characterId) {
-    MutableSession s = require(characterId);
-    synchronized (s) {
-      return s.affixes;
-    }
+    return withCharacterLock(characterId, () -> {
+      MutableSession s = require(characterId);
+      synchronized (s) {
+        return s.affixes;
+      }
+    });
   }
 
   public List<String> pendingBlessingChoices(long characterId) {
-    MutableSession s = require(characterId);
-    synchronized (s) {
-      return s.pendingBlessings;
-    }
+    return withCharacterLock(characterId, () -> {
+      MutableSession s = require(characterId);
+      synchronized (s) {
+        return s.pendingBlessings;
+      }
+    });
   }
 
   public List<String> ownedBlessings(long characterId) {
-    MutableSession s = require(characterId);
-    synchronized (s) {
-      return List.copyOf(s.ownedBlessings);
-    }
+    return withCharacterLock(characterId, () -> {
+      MutableSession s = require(characterId);
+      synchronized (s) {
+        return List.copyOf(s.ownedBlessings);
+      }
+    });
+  }
+
+  public long remainingMs(long characterId) {
+    return withCharacterLock(characterId, () -> {
+      MutableSession s = require(characterId);
+      synchronized (s) {
+        long elapsed = Math.max(0L, System.currentTimeMillis() - s.lastUpdatedAt);
+        return Math.max(0L, s.remainingMs - elapsed);
+      }
+    });
+  }
+
+  public int deathCount(long characterId) {
+    return withCharacterLock(characterId, () -> {
+      MutableSession s = require(characterId);
+      synchronized (s) {
+        return s.deathCount;
+      }
+    });
+  }
+
+  public int recordDeath(long characterId) {
+    return recordDeath(null, characterId);
+  }
+
+  public int recordDeath(Database db, long characterId) {
+    return withCharacterLock(characterId, () -> {
+      if (db != null && !sessions.containsKey(characterId)) {
+        resumeRunLocked(db, characterId);
+      }
+      MutableSession s = require(characterId);
+      int updatedDeaths;
+      synchronized (s) {
+        if (s.phase == FloorPhase.EXITED) {
+          throw new IllegalStateException("Rift session already exited");
+        }
+        s.deathCount++;
+        updatedDeaths = s.deathCount;
+      }
+      persistSession(db, s, true, false);
+      return updatedDeaths;
+    });
   }
 
   public RiftFloorState moveDirection(long characterId, int dir) {
-    MutableSession s = require(characterId);
-    synchronized (s) {
-      if (s.phase == FloorPhase.EXITED) {
-        throw new IllegalStateException("Rift session already exited");
+    return withCharacterLock(characterId, () -> {
+      MutableSession s = require(characterId);
+      synchronized (s) {
+        if (s.phase == FloorPhase.EXITED || s.phase == FloorPhase.FLOOR_CLEARED) {
+          throw new IllegalStateException("Rift session cannot move in phase " + s.phase);
+        }
+        if (dir < 0 || dir > 3 || (s.doorMasks[s.currentCell] & (1 << dir)) == 0) {
+          throw new IllegalArgumentException("Door closed in direction " + dir);
+        }
+        int r = s.currentCell / GRID + DIR_DR[dir];
+        int c = s.currentCell % GRID + DIR_DC[dir];
+        s.currentCell = r * GRID + c;
+        if (s.currentCell == s.bossCell) {
+          s.phase = FloorPhase.BOSS_READY;
+        } else if (s.phase == FloorPhase.BOSS_READY) {
+          s.phase = FloorPhase.EXPLORING;
+        }
+        return s.snapshot();
       }
-      if (dir < 0 || dir > 3 || (s.doorMasks[s.currentCell] & (1 << dir)) == 0) {
-        throw new IllegalArgumentException("Door closed in direction " + dir);
-      }
-      int r = s.currentCell / GRID + DIR_DR[dir];
-      int c = s.currentCell % GRID + DIR_DC[dir];
-      s.currentCell = r * GRID + c;
-      if (s.currentCell == s.bossCell) {
-        s.phase = FloorPhase.BOSS_READY;
-      }
-      return s.snapshot();
-    }
+    });
   }
 
   public RiftFloorState observePlayerDodgeAndAdvance(long characterId, int dodgeLane, boolean bossDefeated) {
-    MutableSession s = require(characterId);
-    synchronized (s) {
-      if (s.phase == FloorPhase.EXITED) {
-        throw new IllegalStateException("Rift session already exited");
+    return withCharacterLock(characterId, () -> {
+      MutableSession s = require(characterId);
+      synchronized (s) {
+        if (s.phase == FloorPhase.EXITED) {
+          throw new IllegalStateException("Rift session already exited");
+        }
+        if (bossDefeated && (s.phase != FloorPhase.BOSS_READY || s.currentCell != s.bossCell)) {
+          throw new IllegalStateException(
+              "Cannot clear rift floor before reaching boss cell: phase=" + s.phase + ", cell=" + s.currentCell);
+        }
+        FisherPolicy.Update u = s.bossPolicy.observe(dodgeLane);
+        s.lastEntropy = u.entropy();
+        s.recordDodgeLocked(dodgeLane);
+        if (bossDefeated) {
+          int clearedFloor = s.floor;
+          s.cleared = true;
+          s.phase = FloorPhase.FLOOR_CLEARED;
+          s.maxClearedFloor = Math.max(s.maxClearedFloor, clearedFloor);
+          s.pendingBlessings = rollBlessingChoices(s.seed, clearedFloor, s.ownedBlessings);
+          if (clearedFloor < MAX_FLOOR) {
+            s.advanceFloorLocked();
+          }
+        }
+        return s.snapshot();
       }
-      FisherPolicy.Update u = s.bossPolicy.observe(dodgeLane);
-      s.lastEntropy = u.entropy();
-      if (bossDefeated) {
-        int clearedFloor = s.floor;
-        s.cleared = true;
-        s.phase = FloorPhase.FLOOR_CLEARED;
-        s.maxClearedFloor = Math.max(s.maxClearedFloor, clearedFloor);
-        s.pendingBlessings = rollBlessingChoices(s.seed, clearedFloor, s.ownedBlessings);
-        s.advanceFloorLocked();
-      }
-      return s.snapshot();
-    }
+    });
   }
 
   public List<String> chooseBlessing(Database db, long characterId, String blessingId) {
-    MutableSession s = require(characterId);
-    synchronized (s) {
-      if (blessingId == null || !s.pendingBlessings.contains(blessingId)) {
-        throw new IllegalArgumentException("Blessing not in current 3-pick-1 offer: " + blessingId);
+    return withCharacterLock(characterId, () -> {
+      MutableSession s = require(characterId);
+      synchronized (s) {
+        if (blessingId == null || !s.pendingBlessings.contains(blessingId)) {
+          throw new IllegalArgumentException("Blessing not in current 3-pick-1 offer: " + blessingId);
+        }
+        if (s.ownedBlessings.contains(blessingId)) {
+          throw new IllegalStateException("Duplicate blessing rejected: " + blessingId);
+        }
+        if (s.ownedBlessings.size() >= MAX_BLESSINGS) {
+          throw new IllegalStateException("Blessing capacity limit reached");
+        }
+        int acquiredFloor = Math.max(1, s.maxClearedFloor);
+        persistBlessingChoice(db, s, blessingId, acquiredFloor);
+        s.ownedBlessings.add(blessingId);
+        s.pendingBlessings = List.of();
+        return List.copyOf(s.ownedBlessings);
       }
-      if (s.ownedBlessings.contains(blessingId)) {
-        throw new IllegalStateException("Duplicate blessing rejected: " + blessingId);
-      }
-      if (s.ownedBlessings.size() >= MAX_BLESSINGS) {
-        throw new IllegalStateException("Blessing capacity limit reached");
-      }
-      int acquiredFloor = Math.max(1, s.maxClearedFloor);
-      persistBlessingChoice(db, s, blessingId, acquiredFloor);
-      s.ownedBlessings.add(blessingId);
-      s.pendingBlessings = List.of();
-      return List.copyOf(s.ownedBlessings);
-    }
+    });
   }
 
   public void disconnectSession(long characterId) {
-    sessions.remove(characterId);
+    withCharacterLock(characterId, () -> {
+      sessions.remove(characterId);
+      return null;
+    });
   }
 
   public Optional<RiftFloorState> resumeRun(Database db, long characterId) {
+    if (characterId <= 0L) {
+      return Optional.empty();
+    }
+    return withCharacterLock(characterId, () -> resumeRunLocked(db, characterId));
+  }
+
+  private Optional<RiftFloorState> resumeRunLocked(Database db, long characterId) {
     MutableSession active = sessions.get(characterId);
     if (active != null) {
       synchronized (active) {
@@ -343,7 +526,7 @@ public final class EndlessRiftSessionService {
     }
     PacketReader reader = new PacketReader(packet.body() == null ? new byte[0] : packet.body());
     return switch (packet.opcode()) {
-      case OP_RIFT_ENTER -> handleEnterPacket(db, characterId, reader);
+      case OP_RIFT_ENTER -> handleEnterPacket(db, characterId);
       case OP_RIFT_MOVE -> handleMove(db, characterId, reader.remaining() >= 4 ? (int) reader.u32() : -1);
       case OP_RIFT_PROGRESS -> handleProgressFloor(
           db, characterId,
@@ -357,10 +540,8 @@ public final class EndlessRiftSessionService {
     };
   }
 
-  private Packet handleEnterPacket(Database db, long characterId, PacketReader reader) {
-    long seed = reader.remaining() >= 8 ? reader.u64() : System.nanoTime();
-    long weekId = reader.remaining() >= 8 ? reader.u64() : currentUtcWeekId();
-    return handleEnter(db, characterId, seed, weekId);
+  private Packet handleEnterPacket(Database db, long characterId) {
+    return handleEnter(db, characterId, SECURE_RANDOM.nextLong(), currentUtcWeekId());
   }
 
   private static long currentUtcWeekId() {
@@ -375,61 +556,164 @@ public final class EndlessRiftSessionService {
     if (characterId <= 0L) {
       return statusPacket(S2C_RIFT_ENTER, 1, null);
     }
-    RiftFloorState state = startRun(characterId, seed, weekId);
-    persistSession(db, sessions.get(characterId), true, true);
-    return statusPacket(S2C_RIFT_ENTER, 0, state);
+    return withCharacterLock(characterId, () -> {
+      if (db != null && !characterExists(db, characterId)) {
+        return statusPacket(S2C_RIFT_ENTER, 1, null);
+      }
+      long authoritativeWeekId = weekId > 0L ? weekId : currentUtcWeekId();
+      RiftFloorState existing = findActiveSessionForWeek(db, characterId, authoritativeWeekId);
+      if (existing != null) {
+        return statusPacket(S2C_RIFT_ENTER, 0, existing);
+      }
+      long resolvedSeed = resolveRunSeed(db, characterId, seed, authoritativeWeekId);
+      RiftFloorState state = startRun(characterId, resolvedSeed, authoritativeWeekId);
+      unclearedExitedSeeds.remove(characterId);
+      persistSession(db, sessions.get(characterId), true, true);
+      return statusPacket(S2C_RIFT_ENTER, 0, state);
+    });
+  }
+
+  private static boolean characterExists(Database db, long characterId) {
+    String sql = "SELECT 1 FROM game_character WHERE id=?";
+    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("EndlessRift character lookup failed", failure);
+    }
+  }
+
+  private RiftFloorState findActiveSessionForWeek(Database db, long characterId, long weekId) {
+    MutableSession active = sessions.get(characterId);
+    if (active != null) {
+      synchronized (active) {
+        if (active.phase != FloorPhase.EXITED && active.weekId == weekId) {
+          return active.snapshot();
+        }
+      }
+    }
+    if (db == null) {
+      return null;
+    }
+    MutableSession restored = loadActiveSession(db, characterId);
+    if (restored != null && restored.phase != FloorPhase.EXITED && restored.weekId == weekId) {
+      sessions.put(characterId, restored);
+      return restored.snapshot();
+    }
+    return null;
+  }
+
+  private long resolveRunSeed(Database db, long characterId, long candidateSeed, long weekId) {
+    if (db != null) {
+      Long lockedDbSeed = findLockedUnclearedSeedDb(db, characterId, weekId);
+      if (lockedDbSeed != null) {
+        return lockedDbSeed;
+      }
+    }
+    LockedRunSeed lockedMem = unclearedExitedSeeds.get(characterId);
+    if (lockedMem != null && lockedMem.weekId() == weekId) {
+      return lockedMem.seed();
+    }
+    return candidateSeed;
+  }
+
+  private static Long findLockedUnclearedSeedDb(Database db, long characterId, long weekId) {
+    String sql = "SELECT seed FROM rift_sessions"
+        + " WHERE character_id=? AND active=0 AND week_id=? AND max_cleared_floor=0";
+    try (Connection conn = db.open()) {
+      ensureSchema(conn);
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, characterId);
+        ps.setLong(2, weekId);
+        try (ResultSet rs = ps.executeQuery()) {
+          return rs.next() ? rs.getLong(1) : null;
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("EndlessRift locked seed lookup failed", failure);
+    }
   }
 
   public Packet handleMove(Database db, long characterId, int dir) {
-    try {
-      if (db != null && !sessions.containsKey(characterId)) {
-        resumeRun(db, characterId);
+    return withCharacterLock(characterId, () -> {
+      try {
+        if (db != null && !sessions.containsKey(characterId)) {
+          resumeRunLocked(db, characterId);
+        }
+        RiftFloorState state = moveDirection(characterId, dir);
+        persistSession(db, sessions.get(characterId), true, false);
+        return statusPacket(S2C_RIFT_MOVE, 0, state);
+      } catch (IllegalArgumentException | IllegalStateException rejected) {
+        return statusPacket(S2C_RIFT_MOVE, 1, null);
       }
-      RiftFloorState state = moveDirection(characterId, dir);
-      persistSession(db, sessions.get(characterId), true, false);
-      return statusPacket(S2C_RIFT_MOVE, 0, state);
-    } catch (IllegalArgumentException | IllegalStateException rejected) {
-      return statusPacket(S2C_RIFT_MOVE, 1, null);
-    }
+    });
   }
 
   public Packet handleProgressFloor(Database db, long characterId, int dodgeLane, boolean bossDefeated) {
-    try {
-      if (db != null && !sessions.containsKey(characterId)) {
-        resumeRun(db, characterId);
+    return withCharacterLock(characterId, () -> {
+      try {
+        if (db != null && !sessions.containsKey(characterId)) {
+          resumeRunLocked(db, characterId);
+        }
+        RiftFloorState state = observePlayerDodgeAndAdvance(characterId, dodgeLane, bossDefeated);
+        persistSession(db, sessions.get(characterId), true, false);
+        return statusPacket(S2C_RIFT_PROGRESS, 0, state);
+      } catch (IllegalArgumentException | IllegalStateException rejected) {
+        return statusPacket(S2C_RIFT_PROGRESS, 1, null);
       }
-      RiftFloorState state = observePlayerDodgeAndAdvance(characterId, dodgeLane, bossDefeated);
-      persistSession(db, sessions.get(characterId), true, false);
-      return statusPacket(S2C_RIFT_PROGRESS, 0, state);
-    } catch (IllegalArgumentException | IllegalStateException rejected) {
-      return statusPacket(S2C_RIFT_PROGRESS, 1, null);
-    }
+    });
   }
 
   public RiftReward claimReward(Database db, long characterId, int floor) {
-    MutableSession s = sessions.get(characterId);
-    if (s == null && db != null) {
-      resumeRun(db, characterId);
-      s = sessions.get(characterId);
-    }
-    if (s == null || floor <= 0 || floor > s.maxClearedFloor) {
+    if (characterId <= 0L || floor < 1 || floor > MAX_FLOOR) {
       return new RiftReward(false, false, floor, 0, 0);
     }
-    int gold = 100 * floor;
-    int shards = 2 + floor;
-    if (db != null) {
-      return claimRewardDb(db, characterId, s.seed, floor, gold, shards);
-    }
-    if (!s.claimedFloors.add(floor)) {
-      return new RiftReward(false, true, floor, 0, 0);
-    }
-    return new RiftReward(true, false, floor, gold, shards);
+    return withCharacterLock(characterId, () -> {
+      MutableSession s = sessions.get(characterId);
+      if (s == null && db != null) {
+        resumeRunLocked(db, characterId);
+        s = sessions.get(characterId);
+      }
+      if (s == null) {
+        return new RiftReward(false, false, floor, 0, 0);
+      }
+      int maxCleared;
+      long seed;
+      synchronized (s) {
+        maxCleared = s.maxClearedFloor;
+        seed = s.seed;
+      }
+      if (floor > maxCleared) {
+        return new RiftReward(false, false, floor, 0, 0);
+      }
+      int gold;
+      int shards;
+      try {
+        gold = Math.multiplyExact(100, floor);
+        shards = Math.addExact(2, floor);
+      } catch (ArithmeticException overflow) {
+        return new RiftReward(false, false, floor, 0, 0);
+      }
+      if (db != null) {
+        RiftReward reward = claimRewardDb(db, characterId, seed, floor, gold, shards);
+        if (reward.claimed() || reward.alreadyClaimed()) {
+          s.claimedFloors.add(floor);
+        }
+        return reward;
+      }
+      if (!s.claimedFloors.add(floor)) {
+        return new RiftReward(false, true, floor, 0, 0);
+      }
+      return new RiftReward(true, false, floor, gold, shards);
+    });
   }
 
   private RiftReward claimRewardDb(
       Database db, long characterId, long seed, int floor, int gold, int shards) {
     long now = System.currentTimeMillis();
-    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+    try (Connection conn = db.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
       ensureSchema(conn);
       String sql = "INSERT INTO rift_reward_claims"
           + "(character_id,floor,gold_reward,shard_reward,claimed_at) VALUES(?,?,?,?,?)"
@@ -553,31 +837,60 @@ public final class EndlessRiftSessionService {
   }
 
   public Packet handleQueryStatus(Database db, long characterId) {
-    MutableSession s = sessions.get(characterId);
-    if (s == null && db != null) {
-      resumeRun(db, characterId);
-      s = sessions.get(characterId);
-    }
-    if (s == null) {
-      return statusPacket(S2C_RIFT_STATUS, 1, null);
-    }
-    synchronized (s) {
-      return statusPacket(S2C_RIFT_STATUS, 0, s.snapshot());
-    }
+    return withCharacterLock(characterId, () -> {
+      MutableSession s = sessions.get(characterId);
+      if (s == null && db != null) {
+        resumeRunLocked(db, characterId);
+        s = sessions.get(characterId);
+      }
+      if (s == null) {
+        return statusPacket(S2C_RIFT_STATUS, 1, null);
+      }
+      synchronized (s) {
+        return statusPacket(S2C_RIFT_STATUS, 0, s.snapshot());
+      }
+    });
   }
 
   public Packet handleExit(Database db, long characterId) {
+    while (true) {
+      Object lock = characterLocks.computeIfAbsent(characterId, ignored -> new Object());
+      synchronized (lock) {
+        if (characterLocks.get(characterId) != lock) {
+          continue;
+        }
+        try {
+          return handleExitLocked(db, characterId);
+        } finally {
+          if (!sessions.containsKey(characterId)) {
+            characterLocks.remove(characterId, lock);
+          }
+        }
+      }
+    }
+  }
+
+  private Packet handleExitLocked(Database db, long characterId) {
     if (db != null && !sessions.containsKey(characterId)) {
-      resumeRun(db, characterId);
+      resumeRunLocked(db, characterId);
     }
     MutableSession removed = sessions.remove(characterId);
     if (removed == null) {
       return new Packet(S2C_RIFT_EXIT, new PacketWriter().u32(1).u32(0).toByteArray());
     }
     int maxCleared;
+    long exitWeekId;
+    long exitSeed;
     synchronized (removed) {
       removed.phase = FloorPhase.EXITED;
       maxCleared = removed.maxClearedFloor;
+      exitWeekId = removed.weekId;
+      exitSeed = removed.seed;
+    }
+    if (maxCleared == 0) {
+      unclearedExitedSeeds.put(characterId, new LockedRunSeed(exitWeekId, exitSeed));
+    } else {
+      unclearedExitedSeeds.remove(characterId);
     }
     persistSession(db, removed, false, false);
     return new Packet(S2C_RIFT_EXIT, new PacketWriter().u32(0).u32(maxCleared).toByteArray());
@@ -587,7 +900,7 @@ public final class EndlessRiftSessionService {
     if (db == null || s == null) {
       return;
     }
-    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+    try (Connection conn = db.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
       ensureSchema(conn);
       if (resetRun) {
         try (PreparedStatement del = conn.prepareStatement(
@@ -606,28 +919,44 @@ public final class EndlessRiftSessionService {
   private static void writeSessionRow(
       Connection conn, MutableSession s, boolean active, boolean resetRun, String pendingCsvOverride)
       throws SQLException {
+    long now = System.currentTimeMillis();
     RiftFloorState st;
     int maxCleared;
     String phaseName;
     String pendingCsv;
+    long startedAt;
+    long remainingMs;
+    int deathCount;
+    String bossPolicyCsv;
+    String dodgeHistoryCsv;
     synchronized (s) {
+      remainingMs = s.deductElapsedLocked(now);
       st = s.snapshot();
       maxCleared = s.maxClearedFloor;
       phaseName = s.phase.name();
       pendingCsv = pendingCsvOverride != null ? pendingCsvOverride : String.join(",", s.pendingBlessings);
+      startedAt = s.startedAt;
+      deathCount = s.deathCount;
+      bossPolicyCsv = formatPolicyCsv(st.bossPolicy());
+      dodgeHistoryCsv = formatDodgeHistoryCsv(s.dodgeHistory);
     }
     String maxClearedExpr = resetRun
         ? "max_cleared_floor=excluded.max_cleared_floor"
         : "max_cleared_floor=max(max_cleared_floor,excluded.max_cleared_floor)";
     String sql = "INSERT INTO rift_sessions"
         + "(character_id,seed,week_id,current_floor,current_cell,max_cleared_floor,"
-        + "floor_phase,pending_blessings,active,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)"
+        + "floor_phase,pending_blessings,active,updated_at,started_at,remaining_ms,"
+        + "death_count,boss_policy_csv,dodge_history_csv)"
+        + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
         + " ON CONFLICT(character_id) DO UPDATE SET"
         + " seed=excluded.seed,week_id=excluded.week_id,current_floor=excluded.current_floor,"
         + " current_cell=excluded.current_cell,"
         + " " + maxClearedExpr + ","
         + " floor_phase=excluded.floor_phase,pending_blessings=excluded.pending_blessings,"
-        + " active=excluded.active,updated_at=excluded.updated_at";
+        + " active=excluded.active,updated_at=excluded.updated_at,"
+        + " started_at=excluded.started_at,remaining_ms=excluded.remaining_ms,"
+        + " death_count=excluded.death_count,boss_policy_csv=excluded.boss_policy_csv,"
+        + " dodge_history_csv=excluded.dodge_history_csv";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, st.characterId());
       ps.setLong(2, st.seed());
@@ -638,7 +967,12 @@ public final class EndlessRiftSessionService {
       ps.setString(7, phaseName);
       ps.setString(8, pendingCsv);
       ps.setInt(9, active ? 1 : 0);
-      ps.setLong(10, System.currentTimeMillis());
+      ps.setLong(10, now);
+      ps.setLong(11, startedAt);
+      ps.setLong(12, remainingMs);
+      ps.setInt(13, deathCount);
+      ps.setString(14, bossPolicyCsv);
+      ps.setString(15, dodgeHistoryCsv);
       ps.executeUpdate();
     }
   }
@@ -649,7 +983,7 @@ public final class EndlessRiftSessionService {
     }
     String sql = "INSERT INTO rift_session_blessings(character_id,blessing_id,floor_acquired,acquired_at)"
         + " VALUES(?,?,?,?)";
-    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+    try (Connection conn = db.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
       ensureSchema(conn);
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setLong(1, s.characterId);
@@ -667,39 +1001,138 @@ public final class EndlessRiftSessionService {
 
   private MutableSession loadActiveSession(Database db, long characterId) {
     String sql = "SELECT seed,week_id,current_floor,current_cell,max_cleared_floor,"
-        + "floor_phase,pending_blessings FROM rift_sessions WHERE character_id=? AND active=1";
-    try (Connection conn = db.open()) {
+        + "floor_phase,pending_blessings,updated_at,started_at,remaining_ms,"
+        + "death_count,dodge_history_csv FROM rift_sessions WHERE character_id=? AND active=1";
+    long now = System.currentTimeMillis();
+    try (Connection conn = db.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
       ensureSchema(conn);
-      MutableSession restored = readSessionRow(conn, sql, characterId);
-      if (restored != null) {
-        loadBlessingsAndClaims(conn, characterId, restored);
+      MutableSession restored = readSessionRow(conn, sql, characterId, now);
+      if (restored == null) {
+        tx.commit();
+        return null;
       }
+      loadBlessingsAndClaims(conn, characterId, restored);
+      refreshResumedSessionRow(conn, characterId, restored.remainingMs, now);
+      tx.commit();
       return restored;
     } catch (SQLException failure) {
       throw new IllegalStateException("EndlessRift session resume failed", failure);
     }
   }
 
-  private static MutableSession readSessionRow(Connection conn, String sql, long characterId)
-      throws SQLException {
+  private static MutableSession readSessionRow(
+      Connection conn, String sql, long characterId, long now) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           return null;
         }
-        MutableSession s = new MutableSession(characterId, rs.getLong(1), rs.getLong(2));
-        int savedFloor = Math.max(1, rs.getInt(3));
-        while (s.floor < savedFloor) {
-          s.advanceFloorLocked();
+        long updatedAt = rs.getLong(8);
+        long savedRemainingMs = rs.getLong(10);
+        long offlineMs = Math.max(0L, now - updatedAt);
+        long remainingAfterOffline = savedRemainingMs - offlineMs;
+        if (offlineMs > RESUME_TIMEOUT_MS || remainingAfterOffline <= 0L) {
+          expireSessionRow(conn, characterId, now);
+          return null;
         }
+        int savedFloor = rs.getInt(3);
+        if (savedFloor <= 0 || savedFloor > MAX_FLOOR) {
+          throw new IllegalStateException("Invalid persisted rift floor: " + savedFloor);
+        }
+        int savedMaxCleared = rs.getInt(5);
+        if (savedMaxCleared < 0 || savedMaxCleared > MAX_FLOOR) {
+          throw new IllegalStateException("Invalid persisted max cleared rift floor: " + savedMaxCleared);
+        }
+        MutableSession s = new MutableSession(characterId, rs.getLong(1), rs.getLong(2), savedFloor);
         s.currentCell = Math.clamp(rs.getInt(4), 0, GRID * GRID - 1);
-        s.maxClearedFloor = Math.max(0, rs.getInt(5));
+        s.maxClearedFloor = savedMaxCleared;
         s.phase = parsePhase(rs.getString(6));
         s.pendingBlessings = parseCsv(rs.getString(7));
+        long savedStartedAt = rs.getLong(9);
+        s.startedAt = savedStartedAt > 0L ? savedStartedAt : updatedAt;
+        s.remainingMs = remainingAfterOffline;
+        s.deathCount = Math.max(0, rs.getInt(11));
+        s.lastUpdatedAt = now;
+        replayDodgeHistory(s, rs.getString(12));
         return s;
       }
     }
+  }
+
+  private static void expireSessionRow(Connection conn, long characterId, long now)
+      throws SQLException {
+    String sql = "UPDATE rift_sessions SET active=0, floor_phase='EXITED', remaining_ms=0,"
+        + " updated_at=? WHERE character_id=? AND active=1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, now);
+      ps.setLong(2, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void refreshResumedSessionRow(
+      Connection conn, long characterId, long remainingMs, long now) throws SQLException {
+    String sql = "UPDATE rift_sessions SET remaining_ms=?, updated_at=?"
+        + " WHERE character_id=? AND active=1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, remainingMs);
+      ps.setLong(2, now);
+      ps.setLong(3, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void replayDodgeHistory(MutableSession s, String dodgeHistoryCsv) {
+    if (dodgeHistoryCsv == null || dodgeHistoryCsv.isBlank()) {
+      return;
+    }
+    for (String part : dodgeHistoryCsv.split(",")) {
+      String trimmed = part.trim();
+      if (trimmed.isEmpty()) {
+        continue;
+      }
+      try {
+        int lane = Integer.parseInt(trimmed);
+        if (lane >= 0 && lane < 3) {
+          FisherPolicy.Update u = s.bossPolicy.observe(lane);
+          s.lastEntropy = u.entropy();
+          s.recordDodgeLocked(lane);
+        }
+      } catch (NumberFormatException ignored) {
+        log.warn("Ignoring malformed dodge history token '{}' for character {}", trimmed, s.characterId);
+      }
+    }
+  }
+
+  private static String formatPolicyCsv(double[] policy) {
+    if (policy == null || policy.length == 0) {
+      return "";
+    }
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < policy.length; i++) {
+      if (i > 0) {
+        sb.append(',');
+      }
+      sb.append(String.format(Locale.ROOT, "%.17g", policy[i]));
+    }
+    return sb.toString();
+  }
+
+  private static String formatDodgeHistoryCsv(ArrayDeque<Integer> dodgeHistory) {
+    if (dodgeHistory.isEmpty()) {
+      return "";
+    }
+    StringBuilder sb = new StringBuilder(dodgeHistory.size() * 2);
+    boolean first = true;
+    for (int lane : dodgeHistory) {
+      if (!first) {
+        sb.append(',');
+      }
+      sb.append(lane);
+      first = false;
+    }
+    return sb.toString();
   }
 
   private static void loadBlessingsAndClaims(Connection conn, long characterId, MutableSession s)

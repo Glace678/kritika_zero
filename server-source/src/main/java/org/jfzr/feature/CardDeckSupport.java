@@ -140,6 +140,7 @@ public final class CardDeckSupport {
             consumeCount);
     require(updated == 1);
     refreshSummaryIfPresent(connection, accountId, resourceRoot);
+    CollectionPassiveService.invalidateAccount(accountId);
   }
 
   static void equipSlot(
@@ -227,6 +228,7 @@ public final class CardDeckSupport {
       refreshSummaryIfPresent(connection, accountId, resourceRoot);
       tx.commit();
     }
+    CollectionPassiveService.invalidateAccount(accountId);
   }
 
   static boolean isEquipped(Connection connection, long accountId, String cardId)

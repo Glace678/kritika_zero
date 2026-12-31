@@ -462,6 +462,14 @@ public final class TradeModels {
     EscrowMetadataSnapshot.restore(connection, ownerId, newRowId, item.itemUid());
   }
 
+  public static void discardEscrowMetadata(Connection connection, long itemUid)
+      throws SQLException {
+    if (itemUid <= 0L) {
+      return;
+    }
+    EscrowMetadataSnapshot.discard(connection, itemUid);
+  }
+
   public static EscrowedItemSpec extractItemForEscrow(
       Connection connection, long ownerId, int tab, int slotIndex, int count, long expectedUid)
       throws SQLException {
@@ -574,6 +582,8 @@ public final class TradeModels {
     if (updated != 1) {
       throw new IllegalStateException("Concurrent wallet update for " + column);
     }
+    EconomyTransaction.recordCurrencyChange(
+        ownerId, org.jfzr.fairplay.EconomyAndProtocolValidator.Source.MARKET, current, delta, next);
     return next;
   }
 

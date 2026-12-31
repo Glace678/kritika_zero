@@ -99,17 +99,30 @@ public final class StageInfoDao {
   }
 
   public StageActionCatalog scriptedActions(Connection connection, String stage, String sector) {
+    if (stage == null || sector == null) {
+      return compileScriptedActions(connection, stage, sector);
+    }
+    var scope = new SectorScope(stage, sector);
+    var cached = actions.get(scope);
+    if (cached != null) {
+      return cached;
+    }
+    var graph = catalog().stage(stage);
+    if (graph == null || !graph.sectors().containsKey(sector)) {
+      return compileScriptedActions(connection, stage, sector);
+    }
     return actions.computeIfAbsent(
-        new SectorScope(stage, sector),
-        scope -> {
-          try {
-            return StageActionCatalog.compileSector(
-                connection, catalog(), scope.stage(), scope.sector());
-          } catch (Exception failure) {
-            throw new IllegalStateException(
-                "Cannot verify scripted stage objects: " + stage + "/" + sector, failure);
-          }
-        });
+        scope, key -> compileScriptedActions(connection, key.stage(), key.sector()));
+  }
+
+  private StageActionCatalog compileScriptedActions(
+      Connection connection, String stage, String sector) {
+    try {
+      return StageActionCatalog.compileSector(connection, catalog(), stage, sector);
+    } catch (Exception failure) {
+      throw new IllegalStateException(
+          "Cannot verify scripted stage objects: " + stage + "/" + sector, failure);
+    }
   }
 
   /**

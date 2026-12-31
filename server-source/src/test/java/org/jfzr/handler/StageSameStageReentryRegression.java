@@ -83,7 +83,10 @@ public final class StageSameStageReentryRegression {
       verifyConsecutiveRestartIsolationAndFirstSectorCombat(ctx, handler, session, channel);
       verifyDuplicateStageLoadedIdempotencyAndLoadRequestGate(ctx, handler, session, channel);
       verifyLoadingPeriodDuplicateD20FBlocked(handler, session, channel, db);
-      System.out.println("PASS StageSameStageReentryRegression all 15 scenarios verified");
+      verifyOutOfOrderFirstRoundLoadGated(ctx, handler, session, channel);
+      verifyOutOfOrderSectorChangeLoadGated(ctx, handler, session, channel);
+      verifyVillageStageLoadedIdempotency(handler, session, channel);
+      System.out.println("PASS StageSameStageReentryRegression all 18 scenarios verified");
     } finally {
       channel.finishAndReleaseAll();
       if (ctx != null) {
@@ -870,6 +873,208 @@ public final class StageSameStageReentryRegression {
     completeStageLoad(handler, session, channel);
   }
 
+  private static void verifyOutOfOrderFirstRoundLoadGated(
+      GameContext ctx, GameHandler handler, Session session, EmbeddedChannel channel)
+      throws Exception {
+    // 场景 16：首轮进本乱序 0x9033/0x8D5C 先于 0xFE97 到达时被忽略，不写 LOADED_MARKS/不关 gate/不释放 ENTRY_IN_PROGRESS；
+    // 随后正常 0xFE97 -> 0x9033 放行 1 次 0x15F7 并启动 StageObjectTimeline。
+    session.villageEntry(true);
+    session.currentStage(VILLAGE);
+    dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    require(session.loadRound() == 0, "precondition: loadRound must be 0 before 0xFE97");
+    require(isEntryInProgress(session), "precondition: ENTRY_IN_PROGRESS must be held before 0xFE97");
+    require(!hasLoadedMark(session), "precondition: LOADED_MARKS must be empty after 0xD20F");
+
+    require(session.gate().open("guard-early-round0-9033"), "precondition: LoadingGate must open");
+    dispatch(handler, session, channel, new Packet(0x9033, new byte[0]));
+    dispatch(handler, session, channel, new Packet(0x8D5C, new byte[0]));
+    channel.advanceTimeBy(100, TimeUnit.MILLISECONDS);
+    List<Integer> earlyOps = drainScheduledOpcodes(channel);
+    require(countOpcode(earlyOps, 0x15F7) == 0,
+        "out-of-order round-0 0x9033/0x8D5C must not emit 0x15F7, got " + earlyOps);
+    require(session.gate().isOpen(),
+        "out-of-order round-0 0x9033/0x8D5C must not close LoadingGate");
+    require(!hasLoadedMark(session),
+        "out-of-order round-0 0x9033/0x8D5C must not write LOADED_MARKS");
+    require(isEntryInProgress(session),
+        "out-of-order round-0 0x9033/0x8D5C must not clear ENTRY_IN_PROGRESS");
+
+    // 正常补发 0xFE97（推进 loadRound=1 并注册脚本时间线）后再发 0x9033。
+    session.identityFrameSent(true);
+    session.equipmentSnapshot(new EquipmentSnapshot(1L, List.of(), "rev-order-test"));
+    setField(session.stageRoom().combat(), "playerSerial", session.playerSerial());
+    dispatch(handler, session, channel, new Packet(0xFE97, new byte[0]));
+    require(session.loadRound() == 1, "0xFE97 must advance loadRound to 1");
+    require(!isEntryInProgress(session), "0xFE97 round 1 must clear ENTRY_IN_PROGRESS");
+    Object timelineBeforeLoaded = readField(session.stageRoom().waves(), "objects");
+    require(timelineBeforeLoaded != null,
+        "0xFE97 must register StageObjectTimeline via StageBaseRoster");
+    require(!((boolean) readField(timelineBeforeLoaded, "loaded")),
+        "StageObjectTimeline must not be marked loaded before valid 0x9033");
+
+    dispatch(handler, session, channel, new Packet(0x9033, new byte[0]));
+    channel.advanceTimeBy(100, TimeUnit.MILLISECONDS);
+    List<Integer> validOps = drainScheduledOpcodes(channel);
+    require(countOpcode(validOps, 0x15F7) == 1,
+        "valid 0xFE97 -> 0x9033 after early packet must emit 0x15F7 once, got " + validOps);
+    require(hasLoadedMark(session), "valid 0x9033 must record LOADED_MARKS");
+    require((boolean) readField(timelineBeforeLoaded, "loaded"),
+        "valid 0x9033 must trigger StageObjectTimeline.loaded()");
+  }
+
+  private static void verifyOutOfOrderSectorChangeLoadGated(
+      GameContext ctx, GameHandler handler, Session session, EmbeddedChannel channel)
+      throws Exception {
+    // 场景 17：换区后 pendingSectorTail != null 时先发 0x9033 被忽略且不消费 pendingSectorName/LoadingGate/LOADED_MARKS；
+    // 随后 0xFE97 消费 pendingSectorTail 并注册新扇区脚本时间线，再发 0x9033 放行 1 次 0x15F7 且启动时间线；
+    // 同代次再次重复发 0x9033/0x8D5C 被去重丢弃。
+    session.villageEntry(true);
+    session.currentStage(VILLAGE);
+    dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    completeStageLoad(handler, session, channel);
+    channel.advanceTimeBy(100, TimeUnit.MILLISECONDS);
+    drainScheduledOpcodes(channel);
+
+    Object markBeforeSectorChange = readLoadedMark(session);
+    require(markBeforeSectorChange != null, "precondition: Sector01 LOADED_MARKS must exist");
+
+    // 模拟合法换区（进入 Sector02，挂起 pendingSectorTail 与 pendingSectorName，打开 LoadingGate）。
+    setField(session.stageRoom().combat(), "playerSerial", session.playerSerial());
+    session.stageRoom().combat().enterSectorAfterGate(session, BOSS_SECTOR);
+    channel.eventLoop().execute(() -> {
+      session.stageRoom().waves().reset(session);
+      session.stageRoom().waves().bind(session, ctx.stageInfos().catalog(), System.nanoTime());
+    });
+    channel.runPendingTasks();
+    session.pendingSectorName(BOSS_SECTOR);
+    session.pendingSectorTail(new int[] {0, 0, 0, 0, 1, -1});
+    require(session.gate().open("guard-early-sector-9033"),
+        "precondition: LoadingGate must open before sector-change 0xFE97");
+
+    // 在 0xFE97 到达前乱序发送 0x9033/0x8D5C。
+    dispatch(handler, session, channel, new Packet(0x9033, new byte[0]));
+    dispatch(handler, session, channel, new Packet(0x8D5C, new byte[0]));
+    channel.advanceTimeBy(100, TimeUnit.MILLISECONDS);
+    List<Integer> earlySectorOps = drainScheduledOpcodes(channel);
+    require(countOpcode(earlySectorOps, 0x15F7) == 0,
+        "out-of-order sector-change 0x9033/0x8D5C must not emit 0x15F7, got " + earlySectorOps);
+    require(BOSS_SECTOR.equals(session.pendingSectorName()),
+        "out-of-order sector-change 0x9033 must not consume pendingSectorName");
+    require(session.pendingSectorTail() != null,
+        "out-of-order sector-change 0x9033 must not consume pendingSectorTail");
+    require(session.gate().isOpen(),
+        "out-of-order sector-change 0x9033 must not close LoadingGate");
+    require(markBeforeSectorChange.equals(readLoadedMark(session)),
+        "out-of-order sector-change 0x9033 must not overwrite LOADED_MARKS");
+
+    // 正常发送 0xFE97 消费 pendingSectorTail 并注册新扇区脚本时间线。
+    dispatch(handler, session, channel, new Packet(0xFE97, new byte[0]));
+    require(session.pendingSectorTail() == null,
+        "0xFE97 must consume pendingSectorTail");
+    require(BOSS_SECTOR.equals(session.pendingSectorName()),
+        "0xFE97 must preserve pendingSectorName until 0x9033");
+    Object sectorTimeline = readField(session.stageRoom().waves(), "objects");
+    require(sectorTimeline != null,
+        "sector-change 0xFE97 must register new StageObjectTimeline");
+    require(!((boolean) readField(sectorTimeline, "loaded")),
+        "new sector StageObjectTimeline must wait for 0x9033");
+
+    // 正常发送 0x9033，断言 0x15F7 下发 1 次且新扇区时间线启动。
+    dispatch(handler, session, channel, new Packet(0x9033, new byte[0]));
+    channel.advanceTimeBy(100, TimeUnit.MILLISECONDS);
+    List<Integer> validSectorOps = drainScheduledOpcodes(channel);
+    require(countOpcode(validSectorOps, 0x15F7) == 1,
+        "sector-change 0xFE97 -> 0x9033 must emit 0x15F7 once, got " + validSectorOps);
+    require(session.pendingSectorName() == null,
+        "valid sector-change 0x9033 must clear pendingSectorName");
+    require((boolean) readField(sectorTimeline, "loaded"),
+        "valid sector-change 0x9033 must trigger StageObjectTimeline.loaded()");
+
+    // 同代次再次重复发送 0x9033/0x8D5C，断言被去重丢弃。
+    require(session.gate().open("guard-dup-sector-9033"),
+        "precondition: open gate before duplicate sector 0x9033");
+    dispatch(handler, session, channel, new Packet(0x9033, new byte[0]));
+    dispatch(handler, session, channel, new Packet(0x8D5C, new byte[0]));
+    channel.advanceTimeBy(100, TimeUnit.MILLISECONDS);
+    List<Integer> dupSectorOps = drainScheduledOpcodes(channel);
+    require(countOpcode(dupSectorOps, 0x15F7) == 0,
+        "duplicate sector-change 0x9033/0x8D5C must be dropped, got " + dupSectorOps);
+    require(session.gate().isOpen(),
+        "duplicate sector-change 0x9033/0x8D5C must not close LoadingGate");
+    session.gate().discard("cleanup after sector-change dup test");
+  }
+
+  private static void verifyVillageStageLoadedIdempotency(
+      GameHandler handler, Session session, EmbeddedChannel channel) throws Exception {
+    // 场景 18：主城状态下首次 0x9033 正常发 0x305A VillageLoadEnd 并置 villageCSent=true；
+    // 后续重复 0x9033/0x8D5C 零帧下发、不关闭 LoadingGate、不触发任务扫描/恢复；
+    // 重新回城复位 villageCSent=false 后首次 0x9033 再次正常下发 0x305A。
+    session.villageEntry(true);
+    session.currentStage(VILLAGE);
+    session.combatSector(START_SECTOR);
+    session.villageASent(false);
+    session.villageCSent(false);
+
+    require(session.gate().open("guard-village-first-9033"),
+        "precondition: LoadingGate must open before first village 0x9033");
+    List<Integer> firstVillageOps =
+        dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x9033, new byte[0]));
+    require(countOpcode(firstVillageOps, 0x305A) == 1,
+        "first village 0x9033 must emit 0x305A VillageLoadEnd once, got " + firstVillageOps);
+    require(session.villageCSent(), "first village 0x9033 must set villageCSent=true");
+    require(!session.gate().isOpen(), "first village 0x9033 must close LoadingGate");
+
+    // 重复发送多次 0x9033 与 0x8D5C，校验零帧下发、LoadingGate 未关闭、任务扫描未触发。
+    require(session.gate().open("guard-village-dup-9033"),
+        "precondition: open gate before duplicate village 0x9033");
+    session.availableAllScanned(false);
+    List<Integer> dupVillageOps = new ArrayList<>();
+    dupVillageOps.addAll(
+        dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x9033, new byte[0])));
+    dupVillageOps.addAll(
+        dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x8D5C, new byte[0])));
+    dupVillageOps.addAll(
+        dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x9033, new byte[0])));
+    require(dupVillageOps.isEmpty(),
+        "duplicate village 0x9033/0x8D5C must emit zero frames, got " + dupVillageOps);
+    require(session.gate().isOpen(),
+        "duplicate village 0x9033/0x8D5C must not close LoadingGate");
+    require(!session.availableAllScanned(),
+        "duplicate village 0x9033/0x8D5C must not invoke registerAvailableQuests");
+    session.availableAllScanned(true);
+    session.gate().discard("cleanup after duplicate village 0x9033");
+
+    // 进本再回城（0x943F 复位 villageCSent=false），再次首包 0x9033 应正常下发 0x305A。
+    dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    completeStageLoad(handler, session, channel);
+    dispatch(handler, session, channel, new Packet(0x943F, new byte[0]));
+    require(session.villageEntry() && !session.villageCSent(),
+        "0x943F ReturnVillage must restore villageEntry=true and reset villageCSent=false");
+    List<Integer> returnVillageOps =
+        dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x9033, new byte[0]));
+    require(countOpcode(returnVillageOps, 0x305A) == 1,
+        "first 0x9033 after ReturnVillage must emit 0x305A VillageLoadEnd once, got " + returnVillageOps);
+    require(session.villageCSent(), "0x9033 after ReturnVillage must set villageCSent=true");
+  }
+
+  private static boolean hasLoadedMark(Session session) throws Exception {
+    return readLoadedMark(session) != null;
+  }
+
+  private static Object readLoadedMark(Session session) throws Exception {
+    Field marksField = StageLoadRouter.class.getDeclaredField("LOADED_MARKS");
+    marksField.setAccessible(true);
+    Map<?, ?> marks = (Map<?, ?>) marksField.get(null);
+    return marks.get(session);
+  }
+
+  private static boolean isEntryInProgress(Session session) throws Exception {
+    Field entryField = StageLifecycleRouter.class.getDeclaredField("ENTRY_IN_PROGRESS");
+    entryField.setAccessible(true);
+    java.util.Set<?> inProgress = (java.util.Set<?>) entryField.get(null);
+    return inProgress.contains(session);
+  }
+
   private static void completeStageLoad(
       GameHandler handler, Session session, EmbeddedChannel channel) {
     dispatch(handler, session, channel, new Packet(0xFE97, new byte[0]));
@@ -1162,6 +1367,7 @@ public final class StageSameStageReentryRegression {
     s.execute("CREATE TABLE IF NOT EXISTS character_fatigue(character_id INTEGER PRIMARY KEY, business_day TEXT NOT NULL, base_spent INTEGER NOT NULL DEFAULT 0, membership_spent INTEGER NOT NULL DEFAULT 0)");
     s.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT PRIMARY KEY, value REAL NOT NULL)");
     s.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement(level INTEGER PRIMARY KEY, required_rating REAL NOT NULL)");
+    s.execute("CREATE TABLE IF NOT EXISTS promotion_trial_mentor(stage_id TEXT, npc_id TEXT, trainer_id TEXT)");
   }
 
   private static void seedDataRows(Statement s) throws Exception {

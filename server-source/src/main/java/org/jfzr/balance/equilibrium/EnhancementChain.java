@@ -20,6 +20,8 @@ public final class EnhancementChain {
     public static final int BASIS_POINTS = 10_000;
     public static final int TARGET_LEVEL = 15;
     public static final int UNFORCED_PITY = 11;
+    private static final double PMF_SUM_TOLERANCE = 1e-6;
+    private static final double VARIANCE_CLAMP_TOLERANCE = 1e-12;
     private final List<State> states = new ArrayList<>();
     private final int[] firstState;
     private final int[] fees;
@@ -143,7 +145,19 @@ public final class EnhancementChain {
         for (int row = 0; row < reward.length; row++) {
             momentRhs[row] = reward[row] * (2.0 * mean[row] - reward[row]);
         }
-        return factor.solve(momentRhs)[0] - mean[0] * mean[0];
+        double secondMoment = factor.solve(momentRhs)[0];
+        double rawVariance = secondMoment - mean[0] * mean[0];
+        return guardVariance(rawVariance);
+    }
+
+    private static double guardVariance(double rawVariance) {
+        if (!Double.isFinite(rawVariance)) {
+            throw new IllegalStateException("Non-finite variance: " + rawVariance);
+        }
+        if (rawVariance < -VARIANCE_CLAMP_TOLERANCE) {
+            throw new IllegalStateException("Negative variance beyond tolerance: " + rawVariance);
+        }
+        return rawVariance <= 0.0 ? 0.0 : rawVariance;
     }
 
     private static double infinityNorm(double[][] matrix) {
@@ -202,7 +216,27 @@ public final class EnhancementChain {
         return new Distribution(attempts, gold);
     }
 
-    public static double[] cdf(double[] pmf) {
+    private static void validatePmf(double[] pmf) {
+        if (pmf == null || pmf.length == 0) {
+            throw new IllegalArgumentException("PMF must be non-null and non-empty");
+        }
+        double sum = 0.0;
+        double correction = 0.0;
+        for (double p : pmf) {
+            if (!Double.isFinite(p) || p < 0.0) {
+                throw new IllegalArgumentException("PMF entries must be finite and non-negative");
+            }
+            double correctedValue = p - correction;
+            double nextSum = sum + correctedValue;
+            correction = (nextSum - sum) - correctedValue;
+            sum = nextSum;
+        }
+        if (!Double.isFinite(sum) || Math.abs(sum - 1.0) > PMF_SUM_TOLERANCE) {
+            throw new IllegalArgumentException("PMF total probability must be within 1e-6 of 1.0: " + sum);
+        }
+    }
+
+    private static double[] computeCdf(double[] pmf) {
         double[] cumulative = new double[pmf.length];
         double sum = 0.0;
         double correction = 0.0;
@@ -216,11 +250,17 @@ public final class EnhancementChain {
         return cumulative;
     }
 
+    public static double[] cdf(double[] pmf) {
+        validatePmf(pmf);
+        return computeCdf(pmf);
+    }
+
     public static int quantile(double[] pmf, double probability) {
-        if (!Double.isFinite(probability) || probability <= 0 || probability >= 1) {
+        validatePmf(pmf);
+        if (!Double.isFinite(probability) || probability <= 0.0 || probability >= 1.0) {
             throw new IllegalArgumentException("Quantile probability must lie strictly between 0 and 1");
         }
-        double[] cumulative = cdf(pmf);
+        double[] cumulative = computeCdf(pmf);
         for (int cost = 0; cost < cumulative.length; cost++) {
             if (cumulative[cost] >= probability) {
                 return cost;

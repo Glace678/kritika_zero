@@ -5,6 +5,7 @@
 
 package org.jfzr.feature;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -23,6 +24,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
@@ -426,8 +428,27 @@ public final class MentorSecurityRegression {
     long bD = P12FriendMentorService.applyMentor(dao, reg70Id, 4L, 9L);
     check(P12FriendMentorService.replyMentor(dao, 4L, bD, true), "accept PupilD");
 
-    // Graduate 3 apprentices within 24h window -> all 3 succeed
-    for (long bid : new long[] {bB, bC, bD}) {
+    // Graduate 3 apprentices within 24h window -> first verify apprentice <60 cannot graduate via claim
+    exec(db, "UPDATE game_character SET level=59 WHERE id=7");
+    P12FriendMentorService.recordMilestone(dao, bB, P12FriendMentorService.GRADUATION_POINTS);
+    long mGoldLow = scalar(db, "SELECT gold FROM game_character WHERE id=4");
+    long pGoldLow = scalar(db, "SELECT gold FROM game_character WHERE id=7");
+    check(
+        !MentorGraduation.claim(dao, bB),
+        "apprentice level 59 with >=100 milestones rejected by MentorGraduation.claim");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE' AND graduation_claimed=0", bB)
+            == 1L,
+        "apprentice <60 binding remains ACTIVE after rejected claim");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=4") == mGoldLow
+            && scalar(db, "SELECT gold FROM game_character WHERE id=7") == pGoldLow,
+        "apprentice <60 rejected claim grants no gold");
+
+    // Level apprentices to 60 -> all 3 graduations within 24h cap succeed
+    exec(db, "UPDATE game_character SET level=60 WHERE id IN (7,8,9)");
+    check(MentorGraduation.claim(dao, bB), "apprentice level 60 succeeds via MentorGraduation.claim");
+    for (long bid : new long[] {bC, bD}) {
       P12FriendMentorService.recordMilestone(dao, bid, P12FriendMentorService.GRADUATION_POINTS);
       check(P12FriendMentorService.claimGraduation(dao, bid), "graduation within 24h cap succeeds: " + bid);
     }
@@ -435,6 +456,7 @@ public final class MentorSecurityRegression {
     // 4th apprentice within same 24h window -> rejected and binding/rewards rolled back
     long bE = P12FriendMentorService.applyMentor(dao, reg70Id, 4L, 10L);
     check(P12FriendMentorService.replyMentor(dao, 4L, bE, true), "accept PupilE");
+    exec(db, "UPDATE game_character SET level=60 WHERE id=10");
     P12FriendMentorService.recordMilestone(dao, bE, P12FriendMentorService.GRADUATION_POINTS);
     long mentorGoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=4");
     long pupilEGoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=10");
@@ -459,6 +481,267 @@ public final class MentorSecurityRegression {
     check(P12FriendMentorService.claimGraduation(dao, bE), "4th graduation succeeds after 24h window");
   }
 
+  private static String readWireWstring(PacketReader reader) {
+    int units = reader.u16();
+    check(units >= 1 && units * 2 <= reader.remaining(), "valid wstring units=" + units);
+    byte[] raw = reader.bytes(units * 2);
+    check(raw[raw.length - 1] == 0 && raw[raw.length - 2] == 0, "null-terminated wstring");
+    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+  }
+
+  private static byte[] dispatchRaw(Database db, Session session, int opcode, byte[] body) {
+    List<Packet> sink = new ArrayList<>();
+    P12WaveRouter.dispatch(db, session, new Packet(opcode, body), sink::add);
+    check(sink.size() == 1, "expected 1 raw reply for opcode 0x" + Integer.toHexString(opcode));
+    return sink.get(0).body();
+  }
+
+  private static void testApplyListPendingOnlyAndBoardReplies(
+      Database db, P12WaveStateDao dao, MutableClock clock) throws Exception {
+    exec(
+        db,
+        "INSERT INTO account(id,login,password_hash,banned) VALUES "
+            + "(20,'list_mentor_acc','',0),(21,'list_p1_acc','',0),(22,'list_p2_acc','',0),"
+            + "(23,'list_p3_acc','',0),(24,'list_p4_acc','',0)");
+    exec(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,delete_at) VALUES "
+            + "(20,20,0,'ListMentor',1,70,10000,NULL),"
+            + "(21,21,0,'PendingPupil',2,25,5000,NULL),"
+            + "(22,22,0,'ActivePupil',2,30,5000,NULL),"
+            + "(23,23,0,'BrokenPupil',2,35,5000,NULL),"
+            + "(24,24,0,'GradPupil',2,59,5000,NULL)");
+    Session mentor = makeSession(20, 20L, "list_mentor_acc");
+    Session pendingPupil = makeSession(21, 21L, "list_p1_acc");
+    Session activePupil = makeSession(22, 22L, "list_p2_acc");
+
+    byte[] registBody =
+        new PacketWriter()
+            .u16(1)
+            .bytes(RoleListBuilder.wstr("MentorRecruitTitle"))
+            .bytes(RoleListBuilder.wstr("MentorRecruitMsg"))
+            .toByteArray();
+    Map<String, Object> regResp =
+        dispatch(db, mentor, P12FriendMentorService.OP_REGIST_MENTOR, registBody);
+    check(accepted(regResp), "ListMentor regist accepted");
+    long regId = ((Number) regResp.get("OidRegist")).longValue();
+
+    // Seed ACTIVE, BROKEN, GRADUATED, and PENDING bindings under the same mentor
+    long activeId = P12FriendMentorService.applyMentor(dao, regId, 20L, 22L);
+    check(P12FriendMentorService.replyMentor(dao, 20L, activeId, true), "seed ACTIVE");
+
+    long brokenId = P12FriendMentorService.applyMentor(dao, regId, 20L, 23L);
+    check(P12FriendMentorService.replyMentor(dao, 20L, brokenId, false), "seed BROKEN");
+
+    long gradId = P12FriendMentorService.applyMentor(dao, regId, 20L, 24L);
+    check(P12FriendMentorService.replyMentor(dao, 20L, gradId, true), "seed GRADUATED active");
+    exec(db, "UPDATE game_character SET level=60 WHERE id=24");
+    P12FriendMentorService.recordMilestone(dao, gradId, P12FriendMentorService.GRADUATION_POINTS);
+    check(MentorGraduation.claim(dao, gradId), "seed GRADUATED claimed");
+
+    byte[] applyBody =
+        new PacketWriter()
+            .u64(regId)
+            .u64(20L)
+            .u16(4)
+            .bytes(RoleListBuilder.wstr("ApplicantOwnTitle"))
+            .bytes(RoleListBuilder.wstr("ApplicantOwnMessage"))
+            .toByteArray();
+    Map<String, Object> applyResp =
+        dispatch(db, pendingPupil, P12FriendMentorService.OP_APPLY_MENTOR, applyBody);
+    check(accepted(applyResp), "PendingPupil apply accepted");
+    long pendingApplyId = ((Number) applyResp.get("OidApply")).longValue();
+    long pendingUpdatedAt =
+        scalar(db, "SELECT updated_at FROM p12_mentor_binding WHERE id=?", pendingApplyId);
+    long expectedApplyExpire =
+        P12FriendMentorService.toAppleMicros(
+            pendingUpdatedAt + P12FriendMentorService.MENTOR_APPLY_EXPIRE_SECONDS);
+
+    // 0xB2C2: returns ONLY the PENDING row, preserves applicant fields, carries b.id as OidApply, Apple micros ExpiredTime
+    byte[] page1Req = new PacketWriter().u16(1).u16(10).toByteArray();
+    byte[] applyListRaw =
+        dispatchRaw(db, mentor, P12FriendMentorService.OP_MENTOR_APPLY_LIST, page1Req);
+    PacketReader ar = new PacketReader(applyListRaw);
+    check(ar.u32() == 0L, "0xB2C2 Result == 0");
+    check(ar.u16() == 16407 && ar.u16() == 14652, "0xB2C2 ApplyInfos array header");
+    check(ar.u32() == 1L, "0xB2C2 returns only 1 PENDING row out of 4 statuses");
+    check(
+        ar.u16() == P12BinaryWireCodec.itemTag16(0) && ar.u16() == MentorReadModel.ENROLLMENT_INFO_TYPE16,
+        "0xB2C2 item 0 header");
+    long decodedOidApply = ar.u64();
+    long decodedOidPlayer = ar.u64();
+    readWireWstring(ar); // classType
+    String decodedName = readWireWstring(ar);
+    String decodedTitle = readWireWstring(ar);
+    String decodedMsg = readWireWstring(ar);
+    long decodedLevel = ar.u32();
+    int decodedTimeType = ar.u16();
+    ar.u64(); // villageDps
+    ar.u8(); // isOverCome
+    check(
+        ar.u16() == MentorReadModel.EXPIRED_TIME_TAG16 && ar.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG,
+        "0xB2C2 ExpiredTime header");
+    long decodedExpiredTime = ar.u64();
+    check(ar.u16() == 1 && ar.u16() == 10 && ar.u32() == 1L && ar.remaining() == 0, "0xB2C2 paging tail");
+    check(decodedOidApply == pendingApplyId, "0xB2C2 decoded OidApply == b.id");
+    check(decodedOidPlayer == 21L && "PendingPupil".equals(decodedName), "0xB2C2 applicant identity");
+    check("ApplicantOwnTitle".equals(decodedTitle), "0xB2C2 preserves applicant title");
+    check("ApplicantOwnMessage".equals(decodedMsg), "0xB2C2 preserves applicant message");
+    check(decodedLevel == 25L && decodedTimeType == 4, "0xB2C2 preserves applicant level and timeType");
+    check(
+        decodedExpiredTime == expectedApplyExpire && decodedExpiredTime > 10_000_000_000_000_000L,
+        "0xB2C2 ExpiredTime is Apple microseconds with 7-day expiry");
+
+    // Decoded OidApply directly drives 0xBF03 approval
+    check(
+        accepted(
+            dispatch(
+                db,
+                mentor,
+                P12FriendMentorService.OP_REPLY_MENTOR,
+                new PacketWriter().u64(decodedOidApply).u8(1).toByteArray())),
+        "0xBF03 accepts using OidApply decoded from 0xB2C2");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", decodedOidApply)
+            == 1L,
+        "0xBF03 transitioned binding to ACTIVE");
+    // After approval, 0xB2C2 returns 0 rows
+    PacketReader emptyApplies =
+        new PacketReader(dispatchRaw(db, mentor, P12FriendMentorService.OP_MENTOR_APPLY_LIST, page1Req));
+    check(emptyApplies.u32() == 0L && emptyApplies.u16() == 16407 && emptyApplies.u16() == 14652,
+        "0xB2C2 empty header");
+    check(emptyApplies.u32() == 0L, "0xB2C2 returns 0 after PENDING approved");
+
+    // Apprentice can also decode OidApply from 0xB2C2 and directly cancel via 0x1190 DeleteMentorInfo
+    Session brokenPupil = makeSession(23, 23L, "list_p3_acc");
+    byte[] cancelApplyBody =
+        new PacketWriter()
+            .u64(regId)
+            .u64(20L)
+            .u16(2)
+            .bytes(RoleListBuilder.wstr("CancelableTitle"))
+            .bytes(RoleListBuilder.wstr("CancelableMsg"))
+            .toByteArray();
+    Map<String, Object> cancelApplyResp =
+        dispatch(db, brokenPupil, P12FriendMentorService.OP_APPLY_MENTOR, cancelApplyBody);
+    check(accepted(cancelApplyResp), "BrokenPupil re-apply accepted");
+    long cancelTargetId = ((Number) cancelApplyResp.get("OidApply")).longValue();
+    PacketReader cancelReader =
+        new PacketReader(dispatchRaw(db, brokenPupil, P12FriendMentorService.OP_MENTOR_APPLY_LIST, page1Req));
+    check(cancelReader.u32() == 0L && cancelReader.u16() == 16407 && cancelReader.u16() == 14652
+            && cancelReader.u32() == 1L,
+        "0xB2C2 apprentice view returns only 1 PENDING apply");
+    check(
+        cancelReader.u16() == P12BinaryWireCodec.itemTag16(0)
+            && cancelReader.u16() == MentorReadModel.ENROLLMENT_INFO_TYPE16,
+        "0xB2C2 apprentice item 0 header");
+    long decodedCancelOidApply = cancelReader.u64();
+    check(decodedCancelOidApply == cancelTargetId, "0xB2C2 apprentice OidApply == b.id");
+    check(
+        accepted(
+            dispatch(
+                db,
+                brokenPupil,
+                P12FriendMentorService.OP_DELETE_MENTOR,
+                new PacketWriter().u64(0L).u64(decodedCancelOidApply).toByteArray())),
+        "0x1190 cancels PENDING apply using OidApply decoded from 0xB2C2");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='BROKEN'", decodedCancelOidApply)
+            == 1L,
+        "0x1190 transitioned PENDING apply to BROKEN");
+
+    // 0xA2BE RegistList ExpiredTime is Apple microseconds
+    long regUpdatedAt = scalar(db, "SELECT updated_at FROM p12_mentor_registration WHERE id=?", regId);
+    long expectedRegExpire =
+        P12FriendMentorService.toAppleMicros(
+            regUpdatedAt + P12FriendMentorService.MENTOR_REGIST_EXPIRE_SECONDS);
+    PacketReader rr =
+        new PacketReader(dispatchRaw(db, mentor, P12FriendMentorService.OP_MENTOR_REGIST_LIST, page1Req));
+    check(rr.u32() == 0L && rr.u16() == 61792 && rr.u16() == 14652 && rr.u32() >= 1L, "0xA2BE header");
+    check(
+        rr.u16() == P12BinaryWireCodec.itemTag16(0) && rr.u16() == MentorReadModel.ENROLLMENT_INFO_TYPE16,
+        "0xA2BE item 0 header");
+    check(rr.u64() == regId && rr.u64() == 20L, "0xA2BE top registration is ListMentor");
+    readWireWstring(rr);
+    readWireWstring(rr);
+    readWireWstring(rr);
+    readWireWstring(rr);
+    rr.u32();
+    rr.u16();
+    rr.u64();
+    rr.u8();
+    check(
+        rr.u16() == MentorReadModel.EXPIRED_TIME_TAG16 && rr.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG,
+        "0xA2BE ExpiredTime header");
+    long regExpiredTime = rr.u64();
+    check(
+        regExpiredTime == expectedRegExpire && regExpiredTime > 10_000_000_000_000_000L,
+        "0xA2BE ExpiredTime is Apple microseconds with 7-day expiry");
+
+    // 0x2D4D post + 0x97BE reply -> 0xBF3E returns both main post and reply with Apple microseconds
+    byte[] postBody =
+        new PacketWriter()
+            .bytes(RoleListBuilder.wstr("MainBoardTitle"))
+            .bytes(RoleListBuilder.wstr("MainBoardContent"))
+            .toByteArray();
+    check(accepted(dispatch(db, mentor, P12FriendMentorService.OP_MENTOR_BOARD_POST, postBody)),
+        "0x2D4D board post accepted");
+    long mainPostId =
+        scalar(db, "SELECT id FROM p12_mentor_board WHERE author_id=20 AND parent_id=0 ORDER BY id DESC LIMIT 1");
+    clock.epochSec += 60;
+    byte[] replyBody =
+        new PacketWriter()
+            .u64(mainPostId)
+            .bytes(RoleListBuilder.wstr("ReplyBoardContent"))
+            .toByteArray();
+    check(accepted(dispatch(db, activePupil, P12FriendMentorService.OP_MENTOR_BOARD_REPLY, replyBody)),
+        "0x97BE board reply accepted");
+    long replyPostId =
+        scalar(db, "SELECT id FROM p12_mentor_board WHERE parent_id=? ORDER BY id DESC LIMIT 1", mainPostId);
+    long mainCreatedAt = scalar(db, "SELECT created_at FROM p12_mentor_board WHERE id=?", mainPostId);
+    long replyCreatedAt = scalar(db, "SELECT created_at FROM p12_mentor_board WHERE id=?", replyPostId);
+
+    PacketReader br =
+        new PacketReader(dispatchRaw(db, mentor, P12FriendMentorService.OP_MENTOR_BOARD_LIST, page1Req));
+    check(br.u32() == 0L && br.u16() == 34631 && br.u16() == 14652, "0xBF3E header");
+    check(br.u32() == 2L, "0xBF3E returns both main post and reply");
+
+    // Entry 0: main post
+    check(
+        br.u16() == P12BinaryWireCodec.itemTag16(0) && br.u16() == MentorReadModel.MENTOR_BOARD_ENTRY_TYPE16,
+        "0xBF3E entry 0 header");
+    check(br.u64() == mainPostId && br.u64() == 20L, "0xBF3E main post ids");
+    check("ListMentor".equals(readWireWstring(br)), "0xBF3E main post author");
+    check("MainBoardTitle".equals(readWireWstring(br)), "0xBF3E main post title");
+    check("MainBoardContent".equals(readWireWstring(br)), "0xBF3E main post content");
+    check(
+        br.u16() == MentorReadModel.BOARD_CREATED_TIME_TAG16 && br.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG,
+        "0xBF3E main post datetime header");
+    long mainWireTime = br.u64();
+    check(
+        mainWireTime == P12FriendMentorService.toAppleMicros(mainCreatedAt)
+            && mainWireTime > 10_000_000_000_000_000L,
+        "0xBF3E main post createdAt is Apple microseconds");
+
+    // Entry 1: reply post
+    check(
+        br.u16() == P12BinaryWireCodec.itemTag16(1) && br.u16() == MentorReadModel.MENTOR_BOARD_ENTRY_TYPE16,
+        "0xBF3E entry 1 header");
+    check(br.u64() == replyPostId && br.u64() == 22L, "0xBF3E reply post ids");
+    check("ActivePupil".equals(readWireWstring(br)), "0xBF3E reply author");
+    check(readWireWstring(br).isEmpty(), "0xBF3E reply title empty");
+    check("ReplyBoardContent".equals(readWireWstring(br)), "0xBF3E reply content visible");
+    check(
+        br.u16() == MentorReadModel.BOARD_CREATED_TIME_TAG16 && br.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG,
+        "0xBF3E reply datetime header");
+    long replyWireTime = br.u64();
+    check(
+        replyWireTime == P12FriendMentorService.toAppleMicros(replyCreatedAt)
+            && replyWireTime > mainWireTime,
+        "0xBF3E reply createdAt is Apple microseconds");
+    check(br.u16() == 1 && br.u16() == 10 && br.u32() == 1L && br.remaining() == 0, "0xBF3E paging tail");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("mentor-sec-reg-");
     Path dbPath = dir.resolve("mentor-sec.db");
@@ -472,6 +755,7 @@ public final class MentorSecurityRegression {
         testRegistrationAndApplyLevelGuards(db, dao);
         testTargetedBreakDeleteAndCooldown(db, dao, clock);
         testMentorGraduationRollingWindowCap(db, dao, clock);
+        testApplyListPendingOnlyAndBoardReplies(db, dao, clock);
         System.out.println("PASS: MentorSecurityRegression assertions=" + assertions);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);

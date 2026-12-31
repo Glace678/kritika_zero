@@ -5,15 +5,20 @@
 
 package org.jfzr.feature;
 
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -21,6 +26,7 @@ import org.jfzr.economy.zenith.AuctionEscrow;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.Phase9Wire;
 import org.jfzr.session.Session;
 
 public final class P12MarketAuditAntiWashRegression {
@@ -425,12 +431,175 @@ public final class P12MarketAuditAntiWashRegression {
     }
   }
 
+  private static Phase9Wire.Request onlineBuyRequest(long displayedOid, int qty) {
+    Phase9Wire.Shape shape =
+        Phase9Wire.shapes().stream()
+            .filter(s -> s.opcode() == 0x3356)
+            .findFirst()
+            .orElseThrow();
+    return new Phase9Wire.Request(shape, List.of(displayedOid, qty));
+  }
+
+  private static boolean isArbitrageCachePresent(Database db) throws Exception {
+    Field cacheField = P12MarketAudit.class.getDeclaredField("ARBITRAGE_CACHE");
+    cacheField.setAccessible(true);
+    Map<?, ?> cache = (Map<?, ?>) cacheField.get(null);
+    return cache.containsKey(db);
+  }
+
+  private static void testOnlineMarketBuyoutRollbackAuditAndCacheInvalidation(Path dir)
+      throws Exception {
+    Path dbPath = dir.resolve("online-market-rollback-audit.db");
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    long fixedEpoch = 5_000L;
+    Clock clock = Clock.fixed(Instant.ofEpochSecond(fixedEpoch), ZoneOffset.UTC);
+    try (Database db = new Database(dbPath.toString(), SoloBalance.from(props))) {
+      seedFullSchema(db);
+      Phase9Endgame.install(db);
+      exec(db, "UPDATE game_character SET gold=500000 WHERE id IN (101, 102, 201)");
+      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) VALUES"
+          + "(101,0,0,9101,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0),"
+          + "(101,1,1,9102,0,'Equip_Cold_01',11,'RARE',100.0,1,0,0),"
+          + "(101,2,2,9103,0,'Equip_Cold_01',11,'RARE',100.0,1,0,0),"
+          + "(101,0,0,9201,0,'Material_Ore_01',13,'LOW',100.0,20,0,3),"
+          + "(101,1,1,9202,0,'Material_Ore_01',13,'LOW',100.0,10,0,3)");
+
+      Phase9Endgame aliceAlt = new Phase9Endgame(db, 102L, dir.toString(), clock);
+      Phase9Endgame bobMain = new Phase9Endgame(db, 201L, dir.toString(), clock);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+
+      // 1. 装备拍卖在线 0x3356 同账号拦截：回滚且补写 blocked=1 审计
+      var equipListing = Phase9Auction.listItem(db, 101L, 0, 0, 1, 5000L, 1000L, 1, fixedEpoch);
+      long equipOid = -AuctionMarket.FULL_LISTING_OFFSET - equipListing.listingId();
+      long aliceMainGold0 = wallet(db, 101L)[0];
+      long aliceAltGold0 = wallet(db, 102L)[0];
+      expectThrows(
+          P12MarketAudit.SameAccountTradeException.class,
+          () -> new Phase9Expansion(aliceAlt).execute(onlineBuyRequest(equipOid, 1), null, 102, 1L),
+          "online 0x3356 same-account equipment buyout rejected");
+      check(wallet(db, 101L)[0] == aliceMainGold0 && wallet(db, 102L)[0] == aliceAltGold0,
+          "online same-account equipment buyout leaves gold unchanged");
+      check("ACTIVE".equals(Phase9Auction.getListing(db, equipListing.listingId()).status()),
+          "online same-account equipment listing remains ACTIVE");
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='SAME_ACCOUNT_BLOCK'"
+              + " AND channel='AUCTION_BUYOUT' AND ref_id=? AND seller_id=101 AND buyer_id=102"
+              + " AND blocked=1",
+          equipListing.listingId()) == 1L,
+          "online same-account equipment buyout persisted in audit log");
+
+      // 2. 材料托管在线 0x3356 同账号拦截：回滚且补写 blocked=1 审计
+      long matRow1 = queryLong(db, "SELECT id FROM character_inventory WHERE character_id=101 AND item_serial=9201");
+      long escrowOrder1;
+      try (Connection conn = db.open()) {
+        AuctionEscrow.register(conn, 101L, matRow1, 5, 200L, fixedEpoch + 3600L);
+        escrowOrder1 = queryLong(db, "SELECT oid FROM p9_trades WHERE owner=101 ORDER BY oid DESC LIMIT 1");
+      }
+      long aliceMainGold1 = wallet(db, 101L)[0];
+      long aliceAltGold1 = wallet(db, 102L)[0];
+      expectThrows(
+          P12MarketAudit.SameAccountTradeException.class,
+          () -> new Phase9Expansion(aliceAlt).execute(onlineBuyRequest(-escrowOrder1, 2), null, 102, 2L),
+          "online 0x3356 same-account escrow buyout rejected");
+      check(wallet(db, 101L)[0] == aliceMainGold1 && wallet(db, 102L)[0] == aliceAltGold1,
+          "online same-account escrow buyout leaves gold unchanged");
+      check(queryLong(db, "SELECT qty FROM economy_auction_escrow WHERE oid=?", escrowOrder1) == 5L,
+          "online same-account escrow quantity unchanged");
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='SAME_ACCOUNT_BLOCK'"
+              + " AND channel='AUCTION_ESCROW' AND ref_id=? AND seller_id=101 AND buyer_id=102"
+              + " AND blocked=1",
+          escrowOrder1) == 1L,
+          "online same-account escrow buyout persisted in audit log");
+
+      // 3. 装备拍卖在线买断成交后立即失效套利缓存，并建立 Equip_Cold_01 基准价 (1000)
+      var baseEquip = Phase9Auction.listItem(db, 101L, 0, 1, 1, 1000L, 100L, 1, fixedEpoch);
+      long baseEquipOid = -AuctionMarket.FULL_LISTING_OFFSET - baseEquip.listingId();
+      P12MarketAudit.clearArbitrageCache(db);
+      long t0 = 2_000_000L;
+      check(P12MarketAudit.enforceRuntimeArbitrageGuard(dao, t0),
+          "warm arbitrage cache before online equipment buyout");
+      check(isArbitrageCachePresent(db), "arbitrage cache populated before online equipment buyout");
+      exec(db, "UPDATE p12_content_shop_item SET price=100 WHERE shop_entry_id='shop_1'");
+      exec(db, "UPDATE p12_content_item_price SET sell_price=500 WHERE item_id='Material_Ore_01'");
+      int boughtEquip = new Phase9Expansion(bobMain)
+          .execute(onlineBuyRequest(baseEquipOid, 1), null, 201, 3L);
+      check(boughtEquip == 1, "online 0x3356 cross-account equipment buyout succeeds");
+      check(!isArbitrageCachePresent(db),
+          "online 0x3356 equipment buyout actively evicts arbitrage cache for game.db");
+      check(!P12MarketAudit.enforceRuntimeArbitrageGuard(dao, t0 + 1_000L),
+          "arbitrage guard recomputes and blocks immediately after online equipment buyout");
+
+      // 4. 装备拍卖 100 倍异常高价硬拦截（在线 0x3356）：回滚且补写 blocked=1 审计
+      var extremeEquip = Phase9Auction.listItem(db, 101L, 0, 2, 1, 100_000L, 100L, 1, fixedEpoch);
+      long extremeEquipOid = -AuctionMarket.FULL_LISTING_OFFSET - extremeEquip.listingId();
+      // 同步建立 Material_Ore_01 基准价 (200) 并准备 100 倍异常高价材料托管单 (20000)
+      int boughtEscrowBase = new Phase9Expansion(bobMain)
+          .execute(onlineBuyRequest(-escrowOrder1, 2), null, 201, 4L);
+      check(boughtEscrowBase == 2, "online 0x3356 baseline escrow buyout succeeds");
+      long matRow2 = queryLong(db, "SELECT id FROM character_inventory WHERE character_id=101 AND item_serial=9202");
+      long extremeEscrowOrder;
+      try (Connection conn = db.open()) {
+        AuctionEscrow.register(conn, 101L, matRow2, 5, 20_000L, fixedEpoch + 3600L);
+        extremeEscrowOrder = queryLong(db, "SELECT oid FROM p9_trades WHERE owner=101 ORDER BY oid DESC LIMIT 1");
+      }
+
+      long aliceGoldBeforeHard = wallet(db, 101L)[0];
+      long bobGoldBeforeHard = wallet(db, 201L)[0];
+      System.setProperty(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP, "10.0");
+      try {
+        expectThrows(
+            P12MarketAudit.AbnormalPriceBlockedException.class,
+            () -> new Phase9Expansion(bobMain)
+                .execute(onlineBuyRequest(extremeEquipOid, 1), null, 201, 5L),
+            "online 0x3356 100x abnormal equipment price hard-blocked");
+        check(wallet(db, 101L)[0] == aliceGoldBeforeHard && wallet(db, 201L)[0] == bobGoldBeforeHard,
+            "online hard-blocked equipment buyout leaves gold unchanged");
+        check("ACTIVE".equals(Phase9Auction.getListing(db, extremeEquip.listingId()).status()),
+            "online hard-blocked equipment listing stays ACTIVE");
+        check(queryLong(db,
+            "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='ABNORMAL_PRICE'"
+                + " AND channel='AUCTION_BUYOUT' AND ref_id=? AND seller_id=101 AND buyer_id=201"
+                + " AND item_id='Equip_Cold_01' AND unit_price=100000 AND reference_price=1000"
+                + " AND deviation_ratio>=99.9 AND blocked=1",
+            extremeEquip.listingId()) == 1L,
+            "online hard-blocked equipment buyout persisted with full price details");
+
+        // 5. 材料托管 100 倍异常高价硬拦截（在线 0x3356）：回滚且补写 blocked=1 审计
+        expectThrows(
+            P12MarketAudit.AbnormalPriceBlockedException.class,
+            () -> new Phase9Expansion(bobMain)
+                .execute(onlineBuyRequest(-extremeEscrowOrder, 2), null, 201, 6L),
+            "online 0x3356 100x abnormal escrow price hard-blocked");
+        check(wallet(db, 101L)[0] == aliceGoldBeforeHard && wallet(db, 201L)[0] == bobGoldBeforeHard,
+            "online hard-blocked escrow buyout leaves gold unchanged");
+        check(queryLong(db, "SELECT qty FROM economy_auction_escrow WHERE oid=?", extremeEscrowOrder) == 5L,
+            "online hard-blocked escrow quantity unchanged");
+        check(queryLong(db,
+            "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='ABNORMAL_PRICE'"
+                + " AND channel='AUCTION_ESCROW' AND ref_id=? AND seller_id=101 AND buyer_id=201"
+                + " AND item_id='Material_Ore_01' AND unit_price=20000 AND reference_price=200"
+                + " AND deviation_ratio>=99.9 AND blocked=1",
+            extremeEscrowOrder) == 1L,
+            "online hard-blocked escrow buyout persisted with full price details");
+      } finally {
+        System.clearProperty(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP);
+      }
+
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_market_audit_log WHERE blocked=1") == 4L,
+          "all 4 online 0x3356 market blocks persisted in p12_market_audit_log");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-p12-market-audit-");
     testFailClosedAndTtlCache(dir);
     testSameAccountAntiWashAllChannels(dir);
     testAbnormalDealPriceAudit(dir);
     testConservationPatrolDetectsViolations(dir);
+    testOnlineMarketBuyoutRollbackAuditAndCacheInvalidation(dir);
     System.out.println("PASS P12MarketAuditAntiWashRegression assertions=" + assertions);
   }
 }

@@ -80,7 +80,7 @@ public final class ClientUplinkTable {
         "World boss info queried via P4ReadOnlyQueries / WorldBossQueries");
     put(
         19958,
-        0,
+        1,
         "Both::DeadlySkillSystem::DeadlySkillModeChangePacket",
         "Not a standalone offline query");
     put(63650, 0, "Both::ActionSystem::VillageActionSyncPacket", "Not a standalone offline query");
@@ -110,7 +110,7 @@ public final class ClientUplinkTable {
         "u32 槽位号 + wstr 技能名；技能栏拖拽换位，落库到 character_skill.slot_order");
     put(
         26332,
-        0,
+        1,
         "(\u65e0\u540d/\u7ed3\u6784\u8fd8\u539f)",
         "53B: u32 serial + u32 idx + u32 hash + f32x4 + ...；移动/朝向同步，官方广播给他人");
     put(
@@ -120,17 +120,17 @@ public final class ClientUplinkTable {
         "16B: u32 serial + u32 2 + u32 hash + u32\uff1b\u52a8\u4f5c/\u72b6\u6001\u540c\u6b65");
     put(
         2522,
-        0,
+        1,
         "(\u65e0\u540d/\u7ed3\u6784\u8fd8\u539f)",
         "17B: u32 serial + u32 hash + wstr(\u5982 3\"-1\") + ...\uff1b\u72b6\u6001\u53d8\u66f4(ChangeStatus)");
     put(
         4985,
-        0,
+        1,
         "(\u65e0\u540d/\u7ed3\u6784\u8fd8\u539f)",
         "27B: u32 serial + f32 x + f32 y + f32 z + f32x2\uff1b\u4f4d\u7f6e\u4e0a\u62a5");
     put(
         16108,
-        0,
+        1,
         "(\u65e0\u540d/\u7ed3\u6784\u8fd8\u539f)",
         "60B: u32 serial + u32 0x79 + u32 hash + f32xN；技能动作同步(SkillActionSync)");
     put(
@@ -145,7 +145,7 @@ public final class ClientUplinkTable {
         "7B: u32 serial + u24\uff1bactor \u901a\u77e5");
     put(
         29041,
-        0,
+        1,
         "(\u65e0\u540d/\u7ed3\u6784\u8fd8\u539f)",
         "23B: u32 serial + u32 2 + u32 hash + f32 x2\uff1b\u72b6\u6001\u589e\u91cf(StartStatusDelta)");
     put(
@@ -160,10 +160,10 @@ public final class ClientUplinkTable {
         "85B: u32 magic 0x393C9441 + u32 count + u32 hash + serial x3 + ...\uff1b\u6279\u91cf(3 actor)");
     put(
         36188,
-        0,
+        1,
         "(\u65e0\u540d/\u7ed3\u6784\u8fd8\u539f)",
         "Stage-load telemetry; GameHandler also routes this opcode to the stage-loaded acknowledgement.");
-    put(28971, 1, "ToServer::SessionSystem::LogOn", "\u767b\u5f55");
+    put(28971, 0, "ToServer::SessionSystem::LogOn", "\u767b\u5f55");
     put(58300, 1, "ToServer::SessionSystem::ListPlayers", "\u89d2\u8272\u5217\u8868");
     put(36015, 1, "ToServer::SessionSystem::SelectPlayer", "\u9009\u89d2");
     put(63239, 1, "ToServer::SessionSystem::RequestChannelList", "\u9891\u9053\u5217\u8868");
@@ -187,7 +187,7 @@ public final class ClientUplinkTable {
     put(33002, 1, "ToServer::SessionSystem::GetAccountOption", "Owned persisted account options");
     put(
         63849,
-        0,
+        1,
         "ToServer::SessionSystem::UpdateAccountOption",
         "账号选项上报（body 含明文 Base64）；官方不回包");
     put(26606, 1, "ToServer::StageSystem::JoinVillage", "\u8fdb\u5165\u6751\u5e84/\u5173\u5361");
@@ -229,8 +229,8 @@ public final class ClientUplinkTable {
         1,
         "ToServer::ActionSystem::RequestProjectileHit",
         "\u547d\u4e2d\u4e0a\u62a5(\u2192 0xE776)");
-    put(43422, 0, "ToServer::ActionSystem::UseSkill", "\u6280\u80fd\u4f7f\u7528\u4e0a\u62a5");
-    put(49002, 0, "ToServer::ActorSystem::Activity", "\u6d3b\u52a8/\u884c\u4e3a\u4e0a\u62a5");
+    put(43422, 1, "ToServer::ActionSystem::UseSkill", "\u6280\u80fd\u4f7f\u7528\u4e0a\u62a5");
+    put(49002, 1, "ToServer::ActorSystem::Activity", "\u6d3b\u52a8/\u884c\u4e3a\u4e0a\u62a5");
     put(
         13090,
         1,
@@ -270,7 +270,7 @@ public final class ClientUplinkTable {
         "\u5b98\u65b9\u4e0d\u56de\u5305\uff08\u65e7\u7aef\u5df2\u6838\u5b9e\uff09");
     put(
         10952,
-        0,
+        1,
         "ToServer::GuildSystem::RequestFloatingUIGuildInfo",
         "\u5355\u673a\u65e0\u516c\u4f1a");
     put(
@@ -278,10 +278,10 @@ public final class ClientUplinkTable {
         1,
         "ToServer::CashShopSystem::RequestDiscountCouponList",
         "\u5355\u673a\u65e0\u5546\u57ce");
-    put(32119, 0, "ToServer::CashShopSystem::_RequestCashInfo", "\u5355\u673a\u65e0\u5546\u57ce");
+    put(32119, 1, "ToServer::CashShopSystem::_RequestCashInfo", "\u5355\u673a\u65e0\u5546\u57ce");
     put(
         30099,
-        0,
+        1,
         "ToServer::CashShopSystem::RequestDirectPurchaseProductInfoList",
         "\u5355\u673a\u65e0\u5546\u57ce");
     put(
@@ -299,9 +299,17 @@ public final class ClientUplinkTable {
         6147,
         1,
         "ToServer::FriendSystem::RequestFriendApplyInfos",
-        "\u5355\u673a\u65e0\u597d\u53cb");
-    put(9255, 1, "ToServer::FriendSystem::RequestBlockingList", "\u5355\u673a\u65e0\u597d\u53cb");
-    put(42678, 1, "ToServer::FriendSystem::RequestFriendInfos", "\u5355\u673a\u65e0\u597d\u53cb");
+        "Active P12 FriendSystem apply list query");
+    put(
+        9255,
+        1,
+        "ToServer::FriendSystem::RequestBlockingList",
+        "Active P12 FriendSystem blocking list query");
+    put(
+        42678,
+        1,
+        "ToServer::FriendSystem::RequestFriendInfos",
+        "Active P12 FriendSystem friend list query");
     put(25998, 0, "ToServer::PvpSystem::GetPvpTournamentWinner", "\u5355\u673a\u65e0 PvP");
     put(26100, 0, "ToServer::PvpSystem::UpdatePvpTournamentCancel", "\u5355\u673a\u65e0 PvP");
     put(28089, 0, "ToServer::PvpSystem::RequestSetPvpAwaiting", "\u5355\u673a\u65e0 PvP");
@@ -310,7 +318,7 @@ public final class ClientUplinkTable {
         1,
         "ToServer::GuildExpeditionSystem::RequestGuildExpeditionClearInfo",
         "\u5355\u673a\u65e0\u516c\u4f1a\u8fdc\u5f81");
-    put(42501, 0, "ToServer::GuildSystem::RequestMyGuildInfo", "\u5355\u673a\u65e0\u516c\u4f1a");
+    put(42501, 1, "ToServer::GuildSystem::RequestMyGuildInfo", "\u5355\u673a\u65e0\u516c\u4f1a");
     put(47732, 0, "ToServer::GuildSystem::GetSiegeOwners", "\u5355\u673a\u65e0\u653b\u57ce");
     put(55613, 0, "ToServer::GuildSystem::GetSiegeBidList", "\u5355\u673a\u65e0\u653b\u57ce");
     put(
@@ -323,43 +331,43 @@ public final class ClientUplinkTable {
         0,
         "ToServer::AutoBattleSystem::GetAutoBattleChannelList",
         "\u5355\u673a\u65e0\u81ea\u52a8\u6218\u6597\u9891\u9053");
-    put(2408, 0, "ToServer::ActionSystem::RebirthPositionSyncPacket", "Active P12CombatReports rebirth position sync");
-    put(26505, 0, "ToServer::ActionSystem::StartAirSyncPacket", "Active P12CombatReports air sync");
-    put(55910, 0, "ToServer::ActionSystem::ReserveAirSyncPacket", "Active P12CombatReports reserved air sync");
-    put(46357, 0, "ToServer::ActionSystem::CancelAirSyncPacket", "Active P12CombatReports cancel air sync");
-    put(43186, 0, "ToServer::ActionSystem::PositionSyncPacket", "Active P12CombatReports position report");
+    put(2408, 1, "ToServer::ActionSystem::RebirthPositionSyncPacket", "Active P12CombatReports rebirth position sync");
+    put(26505, 1, "ToServer::ActionSystem::StartAirSyncPacket", "Active P12CombatReports air sync");
+    put(55910, 1, "ToServer::ActionSystem::ReserveAirSyncPacket", "Active P12CombatReports reserved air sync");
+    put(46357, 1, "ToServer::ActionSystem::CancelAirSyncPacket", "Active P12CombatReports cancel air sync");
+    put(43186, 1, "ToServer::ActionSystem::PositionSyncPacket", "Active P12CombatReports position report");
     put(
       55286,
-      0,
+      1,
       "ToServer::ActionSystem::InternalVillageActionSyncPacket",
       "Active P12CombatReports village action sync");
-    put(13521, 0, "ToServer::ActionSystem::_HitEventOptionSyncPacket", "Active P12CombatReports hit event option sync");
-    put(23207, 0, "ToServer::ActionSystem::EventOptionSyncPacket", "Active P12CombatReports event option sync");
-    put(47072, 0, "ToServer::ActionSystem::FallingActors", "Active P12CombatReports falling actors report");
-    put(63800, 0, "ToServer::ActionSystem::ProjectileSerialBound", "Active P12CombatReports projectile serial bound");
-    put(56416, 0, "ToServer::ActionSystem::DestroyProjectile", "Active P12CombatReports destroy projectile");
+    put(13521, 1, "ToServer::ActionSystem::_HitEventOptionSyncPacket", "Active P12CombatReports hit event option sync");
+    put(23207, 1, "ToServer::ActionSystem::EventOptionSyncPacket", "Active P12CombatReports event option sync");
+    put(47072, 1, "ToServer::ActionSystem::FallingActors", "Active P12CombatReports falling actors report");
+    put(63800, 1, "ToServer::ActionSystem::ProjectileSerialBound", "Active P12CombatReports projectile serial bound");
+    put(56416, 1, "ToServer::ActionSystem::DestroyProjectile", "Active P12CombatReports destroy projectile");
     put(
       3165,
-      0,
+      1,
       "ToServer::StageSystem::LocalPlayerDead",
       "Active P12CombatReports death state update");
-    put(27871, 0, "ToServer::StageSystem::RenewSector", "Active P12CombatReports sector renewal");
-    put(60248, 0, "ToServer::StageSystem::StageFail", "Active P12CombatReports stage failure state");
-    put(42293, 0, "ToServer::StageSystem::RequestUpdateDps", "Active P12CombatReports dps update");
-    put(27432, 0, "ToServer::StageSystem::StopScoreCountingForPopupItem", "Active P12CombatReports popup score stop");
-    put(59922, 0, "ToServer::StageSystem::RequestSwitchOnForPopupItem", "Active P12CombatReports popup switch update");
-    put(1345, 0, "ToServer::BuffSystem::DetachAll", "Active BuffTickScheduler detach all buffs");
-    put(5544, 0, "ToServer::BuffSystem::DetachById", "Active BuffTickScheduler detach buff by id");
-    put(30711, 0, "ToServer::BuffSystem::Detach", "Active BuffTickScheduler detach buff");
-    put(61218, 0, "ToServer::BuffSystem::DetachByCategory", "Active BuffTickScheduler detach buffs by category");
-    put(64824, 0, "ToServer::BuffSystem::RemoveBuffFloor", "Active BuffTickScheduler remove buff floor");
-    put(48911, 0, "ToServer::BuffSystem::_AddBuffFloor", "Active BuffTickScheduler add buff floor");
-    put(4372, 0, "ToServer::BuffSystem::ChangeBuffFloorEffect", "Active BuffTickScheduler change buff floor effect");
-    put(32596, 0, "ToServer::DeadlySkillSystem::DeadlySkillFullGaugeChanged", "Active P12CombatReports deadly gauge check");
-    put(18750, 0, "ToServer::StatusSystem::Damage", "Active P12CombatReports authoritative damage state");
-    put(36796, 0, "ToServer::StatusSystem::Heal", "Active P12CombatReports heal state");
-    put(12148, 0, "ToServer::StatusSystem::ChangeHpResults", "Active P12CombatReports hp delta state");
-    put(1201, 0, "ToServer::StatusSystem::ChangeMpResults", "Active P12CombatReports mp delta state");
+    put(27871, 1, "ToServer::StageSystem::RenewSector", "Active P12CombatReports sector renewal");
+    put(60248, 1, "ToServer::StageSystem::StageFail", "Active P12CombatReports stage failure state");
+    put(42293, 1, "ToServer::StageSystem::RequestUpdateDps", "Active P12CombatReports dps update");
+    put(27432, 1, "ToServer::StageSystem::StopScoreCountingForPopupItem", "Active P12CombatReports popup score stop");
+    put(59922, 1, "ToServer::StageSystem::RequestSwitchOnForPopupItem", "Active P12CombatReports popup switch update");
+    put(1345, 1, "ToServer::BuffSystem::DetachAll", "Active BuffTickScheduler detach all buffs");
+    put(5544, 1, "ToServer::BuffSystem::DetachById", "Active BuffTickScheduler detach buff by id");
+    put(30711, 1, "ToServer::BuffSystem::Detach", "Active BuffTickScheduler detach buff");
+    put(61218, 1, "ToServer::BuffSystem::DetachByCategory", "Active BuffTickScheduler detach buffs by category");
+    put(64824, 1, "ToServer::BuffSystem::RemoveBuffFloor", "Active BuffTickScheduler remove buff floor");
+    put(48911, 1, "ToServer::BuffSystem::_AddBuffFloor", "Active BuffTickScheduler add buff floor");
+    put(4372, 1, "ToServer::BuffSystem::ChangeBuffFloorEffect", "Active BuffTickScheduler change buff floor effect");
+    put(32596, 1, "ToServer::DeadlySkillSystem::DeadlySkillFullGaugeChanged", "Active P12CombatReports deadly gauge check");
+    put(18750, 1, "ToServer::StatusSystem::Damage", "Active P12CombatReports authoritative damage state");
+    put(36796, 1, "ToServer::StatusSystem::Heal", "Active P12CombatReports heal state");
+    put(12148, 1, "ToServer::StatusSystem::ChangeHpResults", "Active P12CombatReports hp delta state");
+    put(1201, 1, "ToServer::StatusSystem::ChangeMpResults", "Active P12CombatReports mp delta state");
     put(843, 1, "ToServer::AutoBattleSystem::SelectCard", "AutoBattleRooms authoritative settlement");
     put(11970, 1, "ToServer::AutoBattleSystem::CardPositioningEnded", "AutoBattleRooms authoritative settlement");
     put(12808, 1, "ToServer::AutoBattleSystem::SelectCardFinished", "AutoBattleRooms authoritative settlement");
@@ -377,22 +385,22 @@ public final class ClientUplinkTable {
     put(60251, 1, "ToServer::AutoBattleSystem::StartingCountDownEnded", "AutoBattleRooms authoritative settlement");
     put(
         12450,
-        0,
+        1,
         "ToServer::BettingSystem::RequestBetting",
         "P12 exempt_absent_feature: no offline bookmaker events; u...");
     put(
         43863,
-        0,
+        1,
         "ToServer::BettingSystem::RequestBettingReward",
         "P12 exempt_absent_feature: no offline bookmaker events; u...");
     put(
         48361,
-        0,
+        1,
         "ToServer::BettingSystem::GetBettingInfo",
         "P12 exempt_absent_feature: no offline bookmaker events; u...");
     put(
         53555,
-        0,
+        1,
         "ToServer::BettingSystem::RequestGuildCompetitionBettingInfo",
         "P12 exempt_absent_feature: no offline bookmaker events; u...");
     put(

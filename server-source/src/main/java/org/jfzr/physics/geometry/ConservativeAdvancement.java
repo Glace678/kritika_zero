@@ -13,6 +13,7 @@ package org.jfzr.physics.geometry;
  */
 public final class ConservativeAdvancement {
     private static final int MAX_ITERATIONS = 160;
+    private static final double RELATIVE_ULP_GUARD = 16.0 * Math.ulp(1.0);
 
     public enum State {
         CONTACT, CLEAR, POTENTIAL_CONTACT
@@ -68,14 +69,22 @@ public final class ConservativeAdvancement {
                 || !(distanceTolerance > 0)) {
             throw new IllegalArgumentException("invalid time or clearance");
         }
-        Vec3 velocity = first.velocity().minus(second.velocity());
-        double rotationalSpeed = Math.abs(first.angularSpeed()) * first.shape().radius()
-                + Math.abs(second.angularSpeed()) * second.shape().radius();
+        double vx = first.velocity().x() - second.velocity().x();
+        double vy = first.velocity().y() - second.velocity().y();
+        double vz = first.velocity().z() - second.velocity().z();
+        if (!Double.isFinite(vx) || !Double.isFinite(vy) || !Double.isFinite(vz)) {
+            return initialContact(first, second, clearance, distanceTolerance);
+        }
+        Vec3 velocity = new Vec3(vx, vy, vz);
+        double rotationalSpeed = tipSpeed(first) + tipSpeed(second);
         double time = 0;
         double distance = 0;
         for (int iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
             Gjk.Result gap = Gjk.distance(Gjk.difference(first, second, time), distanceTolerance);
             distance = gap.distance();
+            if (!Double.isFinite(distance) || !Double.isFinite(gap.lowerBound())) {
+                return new Result(State.POTENTIAL_CONTACT, time, distance, iteration);
+            }
             if (distance <= clearance) {
                 return new Result(State.CONTACT, time, distance, iteration);
             }
@@ -84,19 +93,52 @@ public final class ConservativeAdvancement {
                 return new Result(State.POTENTIAL_CONTACT, time, distance, iteration);
             }
             double closingSpeed = Math.nextUp(rotationalSpeed - velocity.dot(gap.normal()));
+            if (!Double.isFinite(closingSpeed)) {
+                return new Result(State.POTENTIAL_CONTACT, time, distance, iteration);
+            }
             if (closingSpeed <= 0) {
                 return new Result(State.CLEAR, duration, distance, iteration);
             }
             double step = Math.nextDown((lower - clearance) / closingSpeed);
             double nextTime = Math.nextDown(time + step);
+            if (!Double.isFinite(step) || !Double.isFinite(nextTime)) {
+                return new Result(State.POTENTIAL_CONTACT, time, distance, iteration);
+            }
             if (nextTime > duration || time == duration) {
                 return new Result(State.CLEAR, duration, distance, iteration);
             }
-            if (nextTime <= time || distance - clearance <= distanceTolerance) {
+            if (!Double.isFinite(step) || !Double.isFinite(nextTime) || nextTime <= time || isStalled(time, nextTime, duration, distance, clearance, distanceTolerance)) {
                 return new Result(State.POTENTIAL_CONTACT, time, distance, iteration);
             }
             time = nextTime;
         }
         return new Result(State.POTENTIAL_CONTACT, time, distance, MAX_ITERATIONS);
+    }
+
+    private static double tipSpeed(Convex.Motion motion) {
+        double angularSpeed = Math.abs(motion.angularSpeed());
+        if (angularSpeed == 0) {
+            return 0;
+        }
+        return angularSpeed * motion.shape().radius();
+    }
+
+    private static boolean isStalled(double time, double nextTime, double duration,
+                                     double distance, double clearance, double distanceTolerance) {
+        double effectiveDistanceTolerance = Math.max(distanceTolerance,
+                Math.max(1.0, distance) * RELATIVE_ULP_GUARD);
+        double minTimeStep = Math.max(time, Math.min(1.0, duration)) * RELATIVE_ULP_GUARD;
+        return nextTime - time <= minTimeStep
+                || distance - clearance <= effectiveDistanceTolerance;
+    }
+
+    private static Result initialContact(Convex.Motion first, Convex.Motion second,
+                                         double clearance, double distanceTolerance) {
+        Vec3 centerGap = first.origin().minus(second.origin());
+        Gjk.Support support = direction -> centerGap.plus(
+                first.offsetSupport(direction, 0).minus(second.offsetSupport(direction.times(-1), 0)));
+        Gjk.Result gap = Gjk.distance(support, distanceTolerance);
+        State state = gap.distance() <= clearance ? State.CONTACT : State.POTENTIAL_CONTACT;
+        return new Result(state, 0, gap.distance(), 1);
     }
 }

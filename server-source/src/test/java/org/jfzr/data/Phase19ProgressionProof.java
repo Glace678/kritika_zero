@@ -553,7 +553,7 @@ public final class Phase19ProgressionProof {
       org.jfzr.feature.BattlePassRewardService.unlockGrade(dao, 7, "S1", 2, true);
       setSql(store, "INSERT INTO p12_cashshop_entitlement"
           + "(character_id,product_key,quantity,expires_at,updated_at) "
-          + "VALUES(7,'battle_pass:S1',1,0,unixepoch())");
+          + "VALUES(7,'battle_pass:S1:1',1," + (System.currentTimeMillis() + 3_600_000L) + ",unixepoch())");
       verifyBattlePassConcurrencyAndRollback(store, dao);
     }
     System.out.println("PASS battle-pass auth, step=0 block, season gate, concurrent dedup, rollback, and asset sync");

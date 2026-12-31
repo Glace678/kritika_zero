@@ -26,6 +26,8 @@ import org.jfzr.physics.navigation.NavigationMesh.Triangle;
  * Only a caller-verified dry cell is land. An omitted water zone is not evidence of land.
  */
 public final class TerrainNavigation {
+    private static final WaterNavigation.Surface DRY_SURFACE = new WaterNavigation.Surface(0, 0, 0);
+
     private final NavigationMesh mesh;
     private final Map<Triangle, WaterNavigation.Surface> surfaces;
 
@@ -69,13 +71,13 @@ public final class TerrainNavigation {
 
     public static TerrainNavigation fromWaterZones(String map, List<Zone> zones, List<Tile> verifiedDryTiles) {
         Map<Tile, WaterNavigation.Surface> byTile = new LinkedHashMap<>();
-        for (Tile tile : verifiedDryTiles) {
-            byTile.put(tile, new WaterNavigation.Surface(0, 0, 0));
-        }
         for (Zone zone : zones) {
             if (zone.map().equals(map)) {
                 mergeZone(byTile, zone);
             }
+        }
+        for (Tile tile : verifiedDryTiles) {
+            byTile.putIfAbsent(tile, DRY_SURFACE);
         }
         return build(byTile);
     }
@@ -100,13 +102,6 @@ public final class TerrainNavigation {
 
     private static WaterNavigation.Surface conservativeOverlap(WaterNavigation.Surface first,
                                                                WaterNavigation.Surface second) {
-        // Explicit water observations take precedence over a dry claim for the same tile.
-        if (first.depth() == 0) {
-            return second;
-        }
-        if (second.depth() == 0) {
-            return first;
-        }
         return new WaterNavigation.Surface(Math.max(first.depth(), second.depth()),
             Math.max(first.drag(), second.drag()), Math.min(first.depthLimit(), second.depthLimit()));
     }

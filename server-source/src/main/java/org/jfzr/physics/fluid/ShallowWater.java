@@ -99,6 +99,11 @@ public final class ShallowWater {
         if (depth < 0.0 || (depth <= DRY_TOLERANCE && (qx != 0.0 || qy != 0.0))) {
             throw new IllegalArgumentException("Negative depth or nonzero momentum in a numerically dry cell");
         }
+        if (depth > DRY_TOLERANCE
+                && (!Double.isFinite(qx / depth) || !Double.isFinite(qy / depth)
+                        || !Double.isFinite(kinetic(depth, qx, qy)))) {
+            throw new IllegalArgumentException("Extreme momentum in thin water cell");
+        }
         current.depth[index] = depth;
         current.qx[index] = qx;
         current.qy[index] = qy;
@@ -223,7 +228,8 @@ public final class ShallowWater {
         requireFinite(impulseX);
         requireFinite(impulseY);
         int index = index(x, y);
-        if (current.depth[index] <= DRY_TOLERANCE) {
+        double depth = current.depth[index];
+        if (depth <= DRY_TOLERANCE) {
             return 0.0;
         }
         double area = dx * dy;
@@ -231,8 +237,11 @@ public final class ShallowWater {
         double nextY = current.qy[index] + impulseY / area;
         requireFinite(nextX);
         requireFinite(nextY);
-        double before = kinetic(current.depth[index], current.qx[index], current.qy[index]);
-        double after = kinetic(current.depth[index], nextX, nextY);
+        requireFinite(nextX / depth);
+        requireFinite(nextY / depth);
+        double before = kinetic(depth, current.qx[index], current.qy[index]);
+        double after = kinetic(depth, nextX, nextY);
+        requireFinite(after);
         double work = (after - before) * area;
         requireFinite(work);
         current.qx[index] = nextX;
@@ -248,14 +257,23 @@ public final class ShallowWater {
             throw new IllegalArgumentException("Nonnegative drag and time required");
         }
         double factor = StrictMath.exp(-dragPerSecond * dt);
+        if (factor == 1.0) {
+            return 0.0;
+        }
+        double lossFraction = 1.0 - factor * factor;
         double lostEnergy = 0.0;
         for (int index = 0; index < bed.length; index++) {
-            double kinetic = kinetic(current.depth[index], current.qx[index], current.qy[index]);
-            lostEnergy += kinetic * (1.0 - factor * factor);
-            current.qx[index] *= factor;
-            current.qy[index] *= factor;
+            double cellKinetic = clampFinite(kinetic(current.depth[index], current.qx[index], current.qy[index]));
+            lostEnergy = clampFinite(lostEnergy + cellKinetic * lossFraction);
+            if (factor == 0.0) {
+                current.qx[index] = 0.0;
+                current.qy[index] = 0.0;
+            } else {
+                current.qx[index] *= factor;
+                current.qy[index] *= factor;
+            }
         }
-        return lostEnergy * dx * dy;
+        return clampFinite(lostEnergy * dx * dy);
     }
 
     public Gradient gradient(int x, int y) {
@@ -313,17 +331,27 @@ public final class ShallowWater {
         double energy = 0.0;
         for (int index = 0; index < bed.length; index++) {
             double depth = current.depth[index];
-            double potential = GRAVITY * depth * (0.5 * depth + (bed[index] - datum));
-            energy += kinetic(depth, current.qx[index], current.qy[index]) + potential;
+            double cellKinetic = clampFinite(kinetic(depth, current.qx[index], current.qy[index]));
+            double potential = clampFinite(GRAVITY * depth * (0.5 * depth + (bed[index] - datum)));
+            energy = clampFinite(energy + clampFinite(cellKinetic + potential));
         }
-        return energy * dx * dy;
+        return clampFinite(energy * dx * dy);
     }
 
     private static double kinetic(double depth, double qx, double qy) {
         if (depth <= DRY_TOLERANCE) {
             return 0.0;
         }
-        return 0.5 * (qx * qx + qy * qy) / depth;
+        double vx = qx / depth;
+        double vy = qy / depth;
+        return (0.5 * qx) * vx + (0.5 * qy) * vy;
+    }
+
+    private static double clampFinite(double value) {
+        if (Double.isFinite(value)) {
+            return value;
+        }
+        return value < 0.0 ? -Double.MAX_VALUE : Double.MAX_VALUE;
     }
 
     private int index(int x, int y) {

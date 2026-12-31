@@ -610,10 +610,33 @@ public final class LoopG11CashShopClosureRegression {
       long expectedCash = 10000L;
       Set<String> prevProducts = Set.of();
 
+      // Before 1st daily renewal, 0x0353(104100801) must return buyable=true (official free tier)
+      Map<String, Object> freePrecheckBefore =
+          dispatch(db, rich, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+              new PacketWriter().u32(104100801).toByteArray());
+      check(((Number) freePrecheckBefore.get("Result")).intValue() == 0,
+          "0x0353(104100801) returns buyable=true before 1st daily renewal");
+
+      // Other 0-price direct products must remain strictly rejected
+      exec(db, "INSERT INTO direct_purchase_product(oid_product,product_id,product_name,price,"
+          + "discount_price,is_cash_usable,enabled) VALUES(104100999,'#direct#','非法0元直购',0,0,1,1)");
+      Map<String, Object> illegalZeroPrecheck =
+          dispatch(db, rich, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+              new PacketWriter().u32(104100999).toByteArray());
+      check(((Number) illegalZeroPrecheck.get("Result")).intValue() == 1,
+          "0x0353 rejects non-104100801 0-price direct product");
+
       for (int round = 1; round <= 10; round++) {
         Map<String, Object> reply =
             dispatch(db, rich, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]);
         check(((Number) reply.get("Result")).intValue() == 0, "0x2184 round #" + round + " succeeds");
+        if (round == 1) {
+          Map<String, Object> freePrecheckAfter =
+              dispatch(db, rich, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+                  new PacketWriter().u32(104100801).toByteArray());
+          check(((Number) freePrecheckAfter.get("Result")).intValue() == 1,
+              "0x0353(104100801) rejects after 1st daily renewal is already consumed");
+        }
         check(((Number) reply.get("RenewalCount")).intValue() == round,
             "0x2184 round #" + round + " returns RenewalCount=" + round);
         expectedCash -= expectedPrices[round - 1];
@@ -969,7 +992,13 @@ public final class LoopG11CashShopClosureRegression {
     check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == cash0 - 596L,
         "0x2263 rejects unregistered oidProduct");
 
-    // 2. 0xA2CB 5-tier VIP step-up: reject skip-tier, accept sequential 1->2->3->4->5->6, reject downgrade
+    // 2. 0xA2CB 5-tier VIP step-up: precheck 0x0353 parity + reject skip-tier, accept sequential 1->2->3->4->5->6
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(104100501).toByteArray()).get("Result")).intValue() == 0,
+        "0x0353(104100501) allows next VIP step-up (1->2) for Carol");
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(104100502).toByteArray()).get("Result")).intValue() == 1,
+        "0x0353(104100502) rejects skip-tier VIP step-up (1->3) for Carol");
     long cashBeforeStep = queryLong(db, "SELECT cash_point FROM account WHERE id=3");
     dispatch(db, carol, P12EconomyService.OP_CASHSHOP_VIP_STEP_UP,
         new PacketWriter().u32(104100502).toByteArray());
@@ -1019,6 +1048,15 @@ public final class LoopG11CashShopClosureRegression {
     check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, heavenOidBody)
             .get("Result")).intValue() == 0,
         "0x2263 noble membership activates CashShopCatalogPolicy.hasActiveVip");
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(105000023).toByteArray()).get("Result")).intValue() == 0,
+        "active noble membership 0x0353(105000023) returns buyable=true for renewal stacking");
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(104100211).toByteArray()).get("Result")).intValue() == 0,
+        "active skill instrument 0x0353(104100211) returns buyable=true for contract stacking");
+    check(((Number) dispatch(db, carol, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+            new PacketWriter().u32(104100501).toByteArray()).get("Result")).intValue() == 1,
+        "0x0353(104100501) rejects already-owned VIP step-up at step 6");
   }
 
   private static void verifyOfficialPeriodPackageAndRewardClosure(Path dbPath, Database db)
@@ -1139,6 +1177,60 @@ public final class LoopG11CashShopClosureRegression {
       check(queryLong(db, "SELECT COUNT(*) FROM character_cash_storage"
               + " WHERE character_id=101 AND item_id='period_pkg_pet_finance'") == 0L,
           "expired 0x3287 grants zero rewards");
+
+      // 9. Expire quota & repurchase 121008689 -> old unclaimed schedule rows invalidated,
+      //    0x3287 only claims latest purchase_id
+      String oldPurchaseId = queryString(db,
+          "SELECT purchase_id FROM p12_period_package_schedule"
+              + " WHERE character_id=101 AND oid_product=121008689 LIMIT 1");
+      exec(db, "UPDATE p12_cashshop_quota SET expires_at=1"
+          + " WHERE character_id=101 AND quota_key='period_package:121008689'");
+      check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PERIOD_PKG, petBody)
+              .get("Result")).intValue() == 0,
+          "0x0040 repurchase succeeds after period package expiry");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_period_package_schedule"
+              + " WHERE purchase_id=? AND claimed_at IS NULL", oldPurchaseId) == 0L,
+          "0x0040 marks old purchase_id unclaimed rows expired (claimed_at=-1)");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_period_package_schedule"
+              + " WHERE purchase_id=? AND claimed_at=-1", oldPurchaseId) == 14L,
+          "0x0040 marks all 14 old unclaimed rows with claimed_at=-1");
+      String newPurchaseId = queryString(db,
+          "SELECT purchase_id FROM p12_period_package_schedule"
+              + " WHERE character_id=101 AND oid_product=121008689"
+              + " ORDER BY created_at DESC, id DESC LIMIT 1");
+      check(!newPurchaseId.equals(oldPurchaseId), "repurchase generated a new purchase_id");
+      dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PERIOD_PKG_REWARD, petBody);
+      Map<String, Object> repurchasedClaim = readSingleS2c(aliceCh, S2C_PERIOD_PKG_REWARD_RESULT);
+      check(((Number) repurchasedClaim.get("Result")).intValue() == 0,
+          "0x3287 after repurchase succeeds via S2C 0x7E09 Result=0");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_period_package_schedule"
+              + " WHERE purchase_id=? AND period_index=1 AND claimed_at > 0", newPurchaseId) == 1L,
+          "0x3287 claimed period 1 of latest purchase_id");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_period_package_schedule"
+              + " WHERE purchase_id=? AND claimed_at > 0", oldPurchaseId) == 0L,
+          "old purchase_id was never claimed after repurchase");
+
+      // 10. Direct isolation check: even if old_purchase_1 has claimed_at IS NULL alongside new_purchase_2,
+      //     0x3287 must only claim new_purchase_2
+      long nowMs = System.currentTimeMillis();
+      long futureExp = nowMs + 7L * 86_400_000L;
+      exec(db, "INSERT OR REPLACE INTO p12_cashshop_entitlement(character_id,product_key,quantity,expires_at,updated_at)"
+          + " VALUES(105,'period_package:121008436',2," + futureExp + "," + nowMs + ")");
+      exec(db, "INSERT INTO p12_period_package_schedule(purchase_id,account_id,character_id,oid_product,"
+          + "period_index,unlock_day,reward_spec,claimed_at,created_at) VALUES"
+          + "('old_purchase_1',5,105,121008436,1,'" + today + "','CASH_STORAGE:period_pkg_fuse_sub:1',NULL,1000),"
+          + "('new_purchase_2',5,105,121008436,1,'" + today + "','CASH_STORAGE:period_pkg_fuse_sub:1',NULL,2000)");
+      dispatch(db, charlie, P12EconomyService.OP_CASHSHOP_PERIOD_PKG_REWARD,
+          new PacketWriter().u32(121008436).toByteArray());
+      Map<String, Object> isoClaim = readSingleS2c(charlieCh, S2C_PERIOD_PKG_REWARD_RESULT);
+      check(((Number) isoClaim.get("Result")).intValue() == 0,
+          "0x3287 claims new_purchase_2 when old_purchase_1 has unclaimed row");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_period_package_schedule"
+              + " WHERE purchase_id='new_purchase_2' AND claimed_at > 0") == 1L,
+          "new_purchase_2 period 1 was claimed");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_period_package_schedule"
+              + " WHERE purchase_id='old_purchase_1' AND claimed_at IS NULL") == 1L,
+          "old_purchase_1 remained unclaimed and isolated");
     } finally {
       aliceCh.finishAndReleaseAll();
       charlieCh.finishAndReleaseAll();
@@ -1396,6 +1488,14 @@ public final class LoopG11CashShopClosureRegression {
       check(!dupApi.claimed() && dupApi.resultCode() == 1 && dupApi.claimedPoints() == 0L
               && dupApi.cashPointAfter() == 8575L,
           "direct API repeat claim returns rejected with 0 points credited");
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
+              + " WHERE source_account='system:p12_cashshop_rebate' AND sink_account='account:3'"
+              + " AND asset_type='CASH' AND reason_opcode=?",
+              P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST) == 2L,
+          "0x1BAD rebate claim wrote 2 double-entry journal rows from system:p12_cashshop_rebate");
+      check(queryLong(db, "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_cash_double_entry_journal"
+              + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
+          "rebate DB cash double-entry journal pairs strictly balanced");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
       P12EconomyService.clearArbitrageCache(db);
@@ -1431,15 +1531,28 @@ public final class LoopG11CashShopClosureRegression {
     Session alice = makeSession(101, 1L, "Alice");
     Session bob = makeSession(102, 2L, "Bob");
     exec(db, "UPDATE account SET cash_point=10000 WHERE id=1");
-    exec(db, "INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,"
+    exec(db, "INSERT INTO cash_purchase_log(id,account_id,character_id,product_id,price_point,"
         + "cash_point_after,result) VALUES"
-        + "(1,101,'CN_Avatar_01',900,10000,'OK'),"
-        + "(1,101,'CN_Consumable_01',600,10000,'OK')");
-    exec(db, "INSERT INTO character_cash_storage(id,character_id,item_row_id,product_id,status,tab,stack_count)"
+        + "(9501,1,101,'CN_Avatar_01',900,10000,'OK'),"
+        + "(9502,1,101,'CN_Avatar_01',900,10000,'OK'),"
+        + "(9503,1,101,'CN_Consumable_01',600,10000,'OK')");
+    exec(db, "INSERT INTO character_cash_storage(id,character_id,item_row_id,product_id,status,tab,stack_count,purchase_log_id)"
         + " VALUES"
-        + "(501,101,1,'CN_Avatar_01','STORED','PURCHASE',1),"
-        + "(502,101,1,'CN_Avatar_01','CLAIMED','PURCHASE',1),"
-        + "(503,101,1,'CN_Consumable_01','STORED','PURCHASE',5)");
+        + "(501,101,1,'CN_Avatar_01','STORED','PURCHASE',1,9501),"
+        + "(502,101,1,'CN_Avatar_01','CLAIMED','PURCHASE',1,9502),"
+        + "(503,101,1,'CN_Consumable_01','STORED','PURCHASE',5,9503)");
+    exec(db, "CREATE TABLE IF NOT EXISTS cash_purchase_order_meta("
+        + "storage_id INTEGER PRIMARY KEY, purchase_log_id INTEGER NOT NULL UNIQUE,"
+        + " account_id INTEGER NOT NULL, character_id INTEGER NOT NULL,"
+        + " product_id TEXT NOT NULL, price_point INTEGER NOT NULL,"
+        + " cash_cost INTEGER NOT NULL DEFAULT 0, bound_cost INTEGER NOT NULL DEFAULT 0,"
+        + " refunded_at TEXT)");
+    exec(db, "INSERT INTO cash_purchase_order_meta("
+        + "storage_id,purchase_log_id,account_id,character_id,product_id,price_point,cash_cost,bound_cost)"
+        + " VALUES"
+        + "(501,9501,1,101,'CN_Avatar_01',900,900,0),"
+        + "(502,9502,1,101,'CN_Avatar_01',900,900,0),"
+        + "(503,9503,1,101,'CN_Consumable_01',600,600,0)");
 
     // 1. Cross-owner cancel rejected
     Map<String, Object> crossOwner =
@@ -1552,17 +1665,18 @@ public final class LoopG11CashShopClosureRegression {
       throws Exception {
     Session alice = makeSession(101, 1L, "Alice");
 
-    // 0x4B54 RequestDiscountCouponProductList
-    byte[] couponListRaw =
+    // 0x4B54 RequestDiscountCouponProductList (no held coupons -> empty list)
+    byte[] emptyCouponListRaw =
         dispatchRawBody(db, alice, P12EconomyService.OP_CASHSHOP_DISCOUNT_COUPON_LIST, new byte[0]);
-    int clResult = (int) new PacketReader(couponListRaw).u32();
-    int[] afterCl = new int[1];
-    List<CashProductCodec.Element> clProducts = decodeProductArray(couponListRaw, 4, 7344, afterCl);
-    PacketReader tail = new PacketReader(couponListRaw);
-    tail.bytes(afterCl[0]);
-    long totalCount = tail.u32();
-    check(clResult == 0 && !clProducts.isEmpty() && totalCount >= clProducts.size(),
-        "0x4B54 returns Result=0, eligible products and accurate TotalCount");
+    int emptyClResult = (int) new PacketReader(emptyCouponListRaw).u32();
+    int[] afterEmptyCl = new int[1];
+    List<CashProductCodec.Element> emptyClProducts =
+        decodeProductArray(emptyCouponListRaw, 4, 7344, afterEmptyCl);
+    PacketReader emptyTail = new PacketReader(emptyCouponListRaw);
+    emptyTail.bytes(afterEmptyCl[0]);
+    long emptyTotalCount = emptyTail.u32();
+    check(emptyClResult == 0 && emptyClProducts.isEmpty() && emptyTotalCount == 0L,
+        "0x4B54 returns empty ProductList and TotalCount=0 when character holds no valid coupon");
 
     // 0xE700 RequestUseDiscountCoupon
     check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_USE_COUPON,
@@ -1573,21 +1687,89 @@ public final class LoopG11CashShopClosureRegression {
     exec(db, "INSERT INTO p12_cashshop_coupon(coupon_id,character_id,target_oid_product,"
         + "discount_rate,expires_at,status) VALUES"
         + "(701,101,20001,20," + futureMs + ",'AVAILABLE'),"
-        + "(702,101,20001,20," + pastMs + ",'AVAILABLE')");
+        + "(702,101,20002,20," + pastMs + ",'AVAILABLE'),"
+        + "(703,102,20002,20," + futureMs + ",'AVAILABLE')");
+
+    // 0x4B54 with valid coupon 701 (for 20001) + expired 702 + other char 703 -> only 20001 returned
+    byte[] couponListRaw =
+        dispatchRawBody(db, alice, P12EconomyService.OP_CASHSHOP_DISCOUNT_COUPON_LIST, new byte[0]);
+    int clResult = (int) new PacketReader(couponListRaw).u32();
+    int[] afterCl = new int[1];
+    List<CashProductCodec.Element> clProducts = decodeProductArray(couponListRaw, 4, 7344, afterCl);
+    PacketReader tail = new PacketReader(couponListRaw);
+    tail.bytes(afterCl[0]);
+    long totalCount = tail.u32();
+    check(clResult == 0 && clProducts.size() == 1 && clProducts.get(0).oidProduct == 20001L
+            && totalCount == 1L,
+        "0x4B54 returns only visible products matching character held valid coupons");
+
+    long aliceCashBeforeCoupon = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
+    long avatarStorageBefore = queryLong(db, "SELECT COUNT(*) FROM character_cash_storage"
+        + " WHERE character_id=101 AND product_id='CN_Avatar_01' AND status='STORED'");
     check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_USE_COUPON,
-            new PacketWriter().u32(702).u32(20001).toByteArray()).get("Result")).intValue() == 1,
+            new PacketWriter().u32(702).u32(20002).toByteArray()).get("Result")).intValue() == 1,
         "0xE700 rejects expired coupon");
     check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_USE_COUPON,
             new PacketWriter().u32(701).u32(20002).toByteArray()).get("Result")).intValue() == 1,
         "0xE700 rejects mismatched product coupon");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == aliceCashBeforeCoupon,
+        "rejected 0xE700 leaves cash_point unchanged");
+
+    // Valid coupon 701: 20001 effective price 900, discount_rate=20 -> pays 720 and delivers to storage
     check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_USE_COUPON,
             new PacketWriter().u32(701).u32(20001).toByteArray()).get("Result")).intValue() == 0,
         "0xE700 consumes valid held coupon");
     check("USED".equals(queryString(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=701")),
         "0xE700 marks coupon USED in DB");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == aliceCashBeforeCoupon - 720L,
+        "0xE700 deducts exact discounted cash price (900 * 80% = 720)");
+    check(queryLong(db, "SELECT COUNT(*) FROM character_cash_storage"
+            + " WHERE character_id=101 AND product_id='CN_Avatar_01' AND status='STORED'")
+            == avatarStorageBefore + 1L,
+        "0xE700 delivers target product into character_cash_storage");
     check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_USE_COUPON,
             new PacketWriter().u32(701).u32(20001).toByteArray()).get("Result")).intValue() == 1,
         "0xE700 rejects replay of consumed coupon");
+
+    // After consuming 701, 0x4B54 returns empty list again
+    byte[] postUseRaw =
+        dispatchRawBody(db, alice, P12EconomyService.OP_CASHSHOP_DISCOUNT_COUPON_LIST, new byte[0]);
+    List<CashProductCodec.Element> postUseProducts = decodeProductArray(postUseRaw, 4, 7344, null);
+    check(postUseProducts.isEmpty(), "0x4B54 returns empty list after last valid coupon is consumed");
+
+    // 100% discount coupon enforces minimum 1 cash point floor (no zero-cost purchase)
+    exec(db, "INSERT INTO p12_cashshop_coupon(coupon_id,character_id,target_oid_product,"
+        + "discount_rate,expires_at,status) VALUES"
+        + "(704,101,20002,100," + futureMs + ",'AVAILABLE'),"
+        + "(705,101,20001,20," + futureMs + ",'AVAILABLE')");
+    long cashBeforeFloor = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
+    long consumeStorageBefore = queryLong(db, "SELECT COUNT(*) FROM character_cash_storage"
+        + " WHERE character_id=101 AND product_id='CN_Consumable_01' AND status='STORED'");
+    check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+            new PacketWriter().u32(704).u32(20002).toByteArray()).get("Result")).intValue() == 0,
+        "0xE700 100% discount coupon succeeds with 1-cash floor");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeFloor - 1L,
+        "0xE700 enforces minimum 1 cash point floor (no 0-cost purchase)");
+    check(queryLong(db, "SELECT COUNT(*) FROM character_cash_storage"
+            + " WHERE character_id=101 AND product_id='CN_Consumable_01' AND status='STORED'")
+            == consumeStorageBefore + 1L,
+        "0xE700 delivers consumable product into character_cash_storage");
+
+    // Insufficient balance rolls back coupon use atomically
+    exec(db, "UPDATE account SET cash_point=100 WHERE id=1");
+    long avatarStorageBeforePoor = queryLong(db, "SELECT COUNT(*) FROM character_cash_storage"
+        + " WHERE character_id=101 AND product_id='CN_Avatar_01' AND status='STORED'");
+    check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+            new PacketWriter().u32(705).u32(20001).toByteArray()).get("Result")).intValue() == 1,
+        "0xE700 rejects when cash_point is below discounted price");
+    check("AVAILABLE".equals(queryString(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=705")),
+        "0xE700 insufficient balance preserves coupon AVAILABLE status");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 100L,
+        "0xE700 insufficient balance leaves cash_point untouched");
+    check(queryLong(db, "SELECT COUNT(*) FROM character_cash_storage"
+            + " WHERE character_id=101 AND product_id='CN_Avatar_01' AND status='STORED'")
+            == avatarStorageBeforePoor,
+        "0xE700 insufficient balance grants zero storage items");
 
     // 0x762E RequestDeleteExpiredEventProductList
     exec(db, "INSERT INTO character_cash_storage(id,character_id,item_row_id,product_id,status,tab,expire_at)"
@@ -1692,6 +1874,12 @@ public final class LoopG11CashShopClosureRegression {
       exec(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
           + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
           + " price_point INTEGER, cash_point_after INTEGER, result TEXT)");
+      exec(db, "CREATE TABLE character_cash_storage(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + " character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, item_id TEXT,"
+          + " product_id TEXT, status TEXT NOT NULL DEFAULT 'STORED',"
+          + " purchased_at TEXT DEFAULT CURRENT_TIMESTAMP, claimed_at TEXT,"
+          + " tab TEXT NOT NULL DEFAULT 'PURCHASE', slot_index INTEGER NOT NULL DEFAULT -1,"
+          + " stack_count INTEGER NOT NULL DEFAULT 1)");
       exec(db, "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER,"
           + " price_point INTEGER NOT NULL DEFAULT 0, discount_price INTEGER NOT NULL DEFAULT 0,"
           + " is_cash_usable INTEGER NOT NULL DEFAULT 1, is_gold_usable INTEGER NOT NULL DEFAULT 0,"
@@ -1789,9 +1977,31 @@ public final class LoopG11CashShopClosureRegression {
               new PacketWriter().u32((int) OID_HEAVEN_MEMORY).toByteArray()).get("Result")).intValue() == 0
               && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 75962L,
           "direct 0x0040 official period package 121008446 debits 5800");
-      check("OK".equals(dispatch(db, alice, P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, new byte[0]).get("Result"))
+      // 0xE0E9 must reject period package OID and fail-closed when direct_purchase_package has no items
+      check("PAYMENT_REQUIRED".equals(dispatch(db, alice, P12EconomyService.OP_CASHSHOP_BUY_CUSTOM,
+              new PacketWriter().u32((int) OID_HEAVEN_MEMORY).toByteArray()).get("Result"))
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 75962L,
+          "0xE0E9 rejects period package OID 121008446 without deducting cash");
+      check("PAYMENT_REQUIRED".equals(dispatch(db, alice, P12EconomyService.OP_CASHSHOP_BUY_CUSTOM,
+              new PacketWriter().u32(121003953).toByteArray()).get("Result"))
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 75962L
+              && queryLong(db, "SELECT COUNT(*) FROM character_cash_storage WHERE character_id=201") == 0L,
+          "0xE0E9 fails closed without deducting cash when direct_purchase_package has no items");
+      exec(db, "INSERT INTO direct_purchase_package(parent_oid_product,ordinal,oid_product,"
+          + "product_id,product_name,grade,expire_product,item_count) VALUES"
+          + "(121003953,0,501,'CN_Custom_Sub_01','冒险家礼包子项1','RARE',0,1),"
+          + "(121003953,1,502,'CN_Custom_Sub_02','冒险家礼包子项2','RARE',0,5),"
+          + "(121003953,2,503,'CN_Custom_Sub_03','冒险家礼包子项3','EPIC',0,2)");
+      check("OK".equals(dispatch(db, alice, P12EconomyService.OP_CASHSHOP_BUY_CUSTOM,
+              new PacketWriter().u32(121003953).toByteArray()).get("Result"))
               && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 62162L,
-          "direct 0xE0E9 custom package debits discount 13800");
+          "direct 0xE0E9 custom package 121003953 debits discount 13800");
+      check(queryLong(db, "SELECT COUNT(*) FROM character_cash_storage"
+              + " WHERE character_id=201 AND product_id='custom_package:121003953' AND status='STORED'") == 3L,
+          "direct 0xE0E9 delivers all 3 direct_purchase_package items into character_cash_storage");
+      check(queryLong(db, "SELECT SUM(stack_count) FROM character_cash_storage"
+              + " WHERE character_id=201 AND product_id='custom_package:121003953'") == 8L,
+          "direct 0xE0E9 preserves exact item_count (1+5+2=8) in character_cash_storage");
       check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
               new PacketWriter().u32(104100301).toByteArray()).get("Result")).intValue() == 0,
           "0x0353 recognizes official direct oid 104100301");
@@ -1931,6 +2141,306 @@ public final class LoopG11CashShopClosureRegression {
     }
   }
 
+  private static void verifyGachaResetCatalogGuardStockAndLedger(Path dir) throws Exception {
+    Path dbPath = dir.resolve("gacha_reset_guard_ledger.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+          + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+          + " name TEXT, class_id INTEGER NOT NULL DEFAULT 1, gold INTEGER NOT NULL DEFAULT 0,"
+          + " dia INTEGER NOT NULL DEFAULT 0, delete_at TEXT, updated_at TEXT)");
+      exec(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
+          + " price_point INTEGER, cash_point_after INTEGER, result TEXT,"
+          + " created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+      exec(db, "CREATE TABLE direct_purchase_product(oid_product INTEGER PRIMARY KEY,"
+          + " product_id TEXT, price INTEGER, discount_price INTEGER, is_cash_usable INTEGER,"
+          + " is_gold_usable INTEGER DEFAULT 0, usable_class INTEGER DEFAULT 0,"
+          + " is_buyable_vip INTEGER DEFAULT 0, sale_period_start TEXT DEFAULT '',"
+          + " sale_period_end TEXT DEFAULT '', sale_period_micros INTEGER DEFAULT 0,"
+          + " limit_week TEXT DEFAULT '', limit_time TEXT DEFAULT '',"
+          + " purchase_limit INTEGER DEFAULT 0, account_max_quantity INTEGER DEFAULT 0,"
+          + " purchase_interval INTEGER DEFAULT 0, limit_product_count INTEGER DEFAULT 0,"
+          + " sold_count INTEGER DEFAULT 0, enabled INTEGER DEFAULT 1)");
+      exec(db, "INSERT INTO account VALUES(1,'GachaGuardAlice',2000,0)");
+      exec(db, "INSERT INTO game_character VALUES(501,1,'GachaGuardAlice',1,10000,500,NULL,'now')");
+      exec(db, "INSERT INTO direct_purchase_product(oid_product,product_id,price,discount_price,"
+          + "is_cash_usable,is_gold_usable,limit_product_count,sold_count,enabled) VALUES"
+          + "(104100901,'#direct#',500,500,1,0,2,0,0),"
+          + "(104100902,'#direct#',1000,1000,0,1,0,0,1)");
+
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      Session alice = makeSession(501, 1L, "GachaGuardAlice");
+      byte[] tier1Req = new PacketWriter().u32(104100901).toByteArray();
+      byte[] tier2Req = new PacketWriter().u32(104100902).toByteArray();
+
+      // 1. 下架反例：enabled = 0
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 拒绝已下架(enabled=0)扭蛋重置档位");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 2000L,
+          "0x8A88 下架拦截不扣点券");
+      check(queryLong(db, "SELECT COALESCE(MAX(reset_count),0) FROM p12_gacha_board WHERE character_id=501") == 0L,
+          "0x8A88 下架拦截不刷新扭蛋盘");
+
+      // 2. 档期反例：sale_period_micros 为过去时间
+      long expiredMicros = RoleProtocolDefaults.micros(LocalDateTime.now(SERVER_ZONE).minusHours(1));
+      exec(db, "UPDATE direct_purchase_product SET enabled=1, sale_period_micros="
+          + expiredMicros + " WHERE oid_product=104100901");
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 拒绝过期档期(sale_period_micros)扭蛋重置档位");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 2000L,
+          "0x8A88 过期档期拦截不扣点券");
+
+      // 3. 限量反例：limit_product_count = 1, sold_count = 1
+      exec(db, "UPDATE direct_purchase_product SET sale_period_micros=0,"
+          + " limit_product_count=1, sold_count=1 WHERE oid_product=104100901");
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 拒绝售罄(limit_product_count=1,sold_count=1)扭蛋重置档位");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 2000L,
+          "0x8A88 售罄拦截不扣点券");
+
+      // 4. 非点券反例：is_cash_usable = 0, is_gold_usable = 1
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier2Req) == 1,
+          "0x8A88 拒绝非点券支付档位");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 2000L,
+          "0x8A88 非点券拦截不扣点券");
+
+      // 5. 正例与账本核验：启售且有库存
+      exec(db, "UPDATE direct_purchase_product SET limit_product_count=2, sold_count=0,"
+          + " account_max_quantity=1 WHERE oid_product=104100901");
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 0,
+          "0x8A88 启售有库存档位重置成功");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 1500L,
+          "0x8A88 正常重置扣除 500 点券");
+      check(queryLong(db, "SELECT reset_count FROM p12_gacha_board WHERE character_id=501") == 1L,
+          "0x8A88 正常重置刷新扭蛋盘 reset_count=1");
+      check(queryLong(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == 1L,
+          "0x8A88 正常重置递增 direct_purchase_product.sold_count=1");
+      check(queryLong(db, "SELECT COUNT(*) FROM cash_purchase_log WHERE account_id=1"
+              + " AND character_id=501 AND product_id='direct_104100901'"
+              + " AND price_point=500 AND result='OK'") == 1L,
+          "0x8A88 购买流水写入归一化 product_id=direct_104100901");
+      if (org.jfzr.economy.zenith.UnifiedGameLedgerRepository.enabled()) {
+        check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
+                + " WHERE reason_opcode=? AND source_account='account:1'"
+                + " AND sink_account='system:p12_cashshop' AND asset_type='CASH'"
+                + " AND delta_amount=-500 AND balance_after=1500 AND side=-1",
+                P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD) == 1L,
+            "0x8A88 写入 CashPointJournal 点券消耗借方分录(-500)");
+        check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
+                + " WHERE reason_opcode=? AND source_account='account:1'"
+                + " AND sink_account='system:p12_cashshop' AND asset_type='CASH'"
+                + " AND delta_amount=500 AND side=1",
+                P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD) == 1L,
+            "0x8A88 写入 CashPointJournal 点券消耗贷方分录(+500)");
+      }
+
+      // 6. 账号限购键一致性反例：account_max_quantity=1 已购 1 次，再次重置必须被拦截
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 复用 direct_104100901 统计拦截超账号限购重置");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 1500L,
+          "0x8A88 账号限购拦截不扣点券");
+      check(queryLong(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == 1L,
+          "0x8A88 账号限购拦截不递增 sold_count");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
+  private static void verifyDirectOfferUnifiedFailClosedGuards(Path dir) throws Exception {
+    Path dbPath = dir.resolve("direct_offer_unified_guards.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      seedUnifiedDirectGuardDb(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      Session alice = makeSession(501, 1L, "DirectGuardAlice");
+      verifyDirectGuardExpiredMicrosAndSoldOut(db, dao, alice);
+      verifyDirectGuardInvalidDiscountAndHappyPath(db, dao, alice);
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
+  private static int dispatchWave2Result(
+      P12WaveStateDao dao, Session actor, int opcode, byte[] body) {
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(
+        dao, actor.characterId(), actor, "CashShopSystem", new Packet(opcode, body), overrides);
+    return ((Number) overrides.get("Result")).intValue();
+  }
+
+  private static Map<String, Object> callDirectWave2(
+      P12WaveStateDao dao, Session actor, int opcode, long oidProduct) {
+    byte[] body = oidProduct > 0L ? new PacketWriter().u32((int) oidProduct).toByteArray() : new byte[0];
+    Map<String, Object> out = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(dao, actor.characterId(), actor, "CashShopSystem", new Packet(opcode, body), out);
+    return out;
+  }
+
+  private static void seedUnifiedDirectGuardDb(Database db) throws Exception {
+    exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+        + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
+    exec(db, "CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,"
+        + " vip_step INTEGER NOT NULL DEFAULT 1, membership_expire TEXT DEFAULT '')");
+    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+        + " name TEXT, class_id INTEGER NOT NULL DEFAULT 1, level INTEGER NOT NULL DEFAULT 60,"
+        + " gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
+        + " delete_at TEXT, updated_at TEXT)");
+    exec(db, "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER,"
+        + " category TEXT DEFAULT '', price_point INTEGER, discount_price INTEGER DEFAULT 0,"
+        + " on_shelf INTEGER, is_cash_usable INTEGER, is_gold_usable INTEGER DEFAULT 0)");
+    exec(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
+        + " price_point INTEGER, cash_point_after INTEGER, result TEXT)");
+    exec(db, "CREATE TABLE direct_purchase_product(oid_product INTEGER PRIMARY KEY,"
+        + " product_id TEXT NOT NULL, product_name TEXT NOT NULL, price INTEGER NOT NULL,"
+        + " discount_price INTEGER NOT NULL DEFAULT 0, is_cash_usable INTEGER NOT NULL DEFAULT 1,"
+        + " is_gold_usable INTEGER NOT NULL DEFAULT 0, usable_class INTEGER NOT NULL DEFAULT 0,"
+        + " min_level INTEGER NOT NULL DEFAULT 0, max_level INTEGER NOT NULL DEFAULT 0,"
+        + " is_buyable_vip INTEGER NOT NULL DEFAULT 0, sale_period_start TEXT NOT NULL DEFAULT '',"
+        + " sale_period_end TEXT NOT NULL DEFAULT '', sale_period_micros INTEGER NOT NULL DEFAULT 0,"
+        + " limit_week TEXT NOT NULL DEFAULT '', limit_time TEXT NOT NULL DEFAULT '',"
+        + " purchase_limit INTEGER NOT NULL DEFAULT 0, account_max_quantity INTEGER NOT NULL DEFAULT 0,"
+        + " purchase_interval INTEGER NOT NULL DEFAULT 0, limit_product_count INTEGER NOT NULL DEFAULT 0,"
+        + " sold_count INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1)");
+    exec(db, "CREATE TABLE direct_purchase_relation(parent_oid_product INTEGER NOT NULL,"
+        + " ordinal INTEGER NOT NULL, oid_product INTEGER NOT NULL, product_id TEXT NOT NULL,"
+        + " product_name TEXT NOT NULL, expire_product INTEGER NOT NULL DEFAULT 0,"
+        + " item_count INTEGER NOT NULL DEFAULT 1, price INTEGER NOT NULL,"
+        + " discount_price INTEGER NOT NULL DEFAULT 0, discount_rate INTEGER NOT NULL DEFAULT 0,"
+        + " PRIMARY KEY(parent_oid_product, ordinal))");
+    exec(db, "INSERT INTO account VALUES(1,'DirectGuardAlice',100000,0)");
+    exec(db, "INSERT INTO game_character VALUES(501,1,'DirectGuardAlice',1,60,10000,500,NULL,'now')");
+    for (int i = 1; i <= 8; i++) {
+      exec(db, "INSERT INTO cash_product VALUES('guard_cand_" + i + "'," + (91000 + i)
+          + ",'GENERAL'," + (100 * i) + ",0,1,1,0)");
+    }
+    exec(db, "INSERT INTO direct_purchase_product(oid_product,product_id,product_name,price,"
+        + "discount_price,is_cash_usable,enabled) VALUES"
+        + "(105000023,'CN_Membership30days_01_Bind','疾风贵族（30天）',1500,1200,1,1),"
+        + "(104100501,'#direct#','疾风贵族白银座升级券',5800,5000,1,1),"
+        + "(104100401,'#direct#','疾风贵族加速秘药（3天）',450,400,1,1),"
+        + "(104100801,'#direct#','刷新列表（第1次）',0,0,1,1),"
+        + "(104100802,'#direct#','刷新列表（第2次）',100,80,1,1)");
+    exec(db, "INSERT INTO direct_purchase_relation(parent_oid_product,ordinal,oid_product,"
+        + "product_id,product_name,price,discount_price) VALUES"
+        + "(104100401,1,104100402,'#direct#','疾风贵族加速秘药（7天）',1050,900)");
+  }
+
+  private static void assertAllDirectOffersRejected(
+      Database db, P12WaveStateDao dao, Session alice, long expectedCash, String phaseLabel)
+      throws Exception {
+    check(Integer.valueOf(1).equals(callDirectWave2(
+            dao, alice, P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND, 105000023L).get("Result")),
+        phaseLabel + " rejects 0x2263(105000023)");
+    check(Integer.valueOf(1).equals(callDirectWave2(
+            dao, alice, P12EconomyService.OP_CASHSHOP_VIP_STEP_UP, 104100501L).get("Result")),
+        phaseLabel + " rejects 0xA2CB(104100501)");
+    check(Integer.valueOf(1).equals(callDirectWave2(
+            dao, alice, P12EconomyService.OP_CASHSHOP_VIP_BOOST, 104100401L).get("Result")),
+        phaseLabel + " rejects 0x4977(104100401)");
+    check(Integer.valueOf(1).equals(callDirectWave2(
+            dao, alice, P12EconomyService.OP_CASHSHOP_VIP_BOOST, 104100402L).get("Result")),
+        phaseLabel + " rejects 0x4977(104100402)");
+    check(Integer.valueOf(1).equals(callDirectWave2(
+            dao, alice, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, 0L).get("Result")),
+        phaseLabel + " rejects 0x2184(104100802)");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == expectedCash,
+        phaseLabel + " deducts zero cash");
+  }
+
+  private static void verifyDirectGuardExpiredMicrosAndSoldOut(
+      Database db, P12WaveStateDao dao, Session alice) throws Exception {
+    // 正例：0x2184 第 1 次免费刷新（104100801，price=0, discount_price=0）放行且不扣费
+    Map<String, Object> freeFirst =
+        callDirectWave2(dao, alice, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, 0L);
+    check(Integer.valueOf(0).equals(freeFirst.get("Result"))
+            && Integer.valueOf(1).equals(freeFirst.get("RenewalCount")),
+        "unified guard keeps 0x2184 free 1st renewal working");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 100000L,
+        "0x2184 free 1st renewal deducts 0 cash");
+
+    // 反例 1：过期 sale_period_micros 全部按 fail-closed 拒绝
+    long expiredMicros = RoleProtocolDefaults.micros(LocalDateTime.now(SERVER_ZONE).minusHours(1));
+    exec(db, "UPDATE direct_purchase_product SET sale_period_micros=" + expiredMicros
+        + " WHERE oid_product IN(105000023,104100501,104100401,104100802)");
+    assertAllDirectOffersRejected(db, dao, alice, 100000L, "expired sale_period_micros");
+
+    // 反例 2：全服限量售罄（limit_product_count=1, sold_count=1；104100402 挂接父行 104100401）
+    exec(db, "UPDATE direct_purchase_product SET sale_period_micros=0,"
+        + " limit_product_count=1, sold_count=1"
+        + " WHERE oid_product IN(105000023,104100501,104100401,104100802)");
+    assertAllDirectOffersRejected(db, dao, alice, 100000L, "global sold-out limit_product_count");
+  }
+
+  private static void verifyDirectGuardInvalidDiscountAndHappyPath(
+      Database db, P12WaveStateDao dao, Session alice) throws Exception {
+    // 反例 3：异常折扣 discount_price = price + 100 按 fail-closed 拒绝（不得回退原价）
+    exec(db, "UPDATE direct_purchase_product SET limit_product_count=5, sold_count=0,"
+        + " discount_price=price+100 WHERE oid_product IN(105000023,104100501,104100401,104100802)");
+    exec(db, "UPDATE direct_purchase_relation SET discount_price=price+100 WHERE oid_product=104100402");
+    assertAllDirectOffersRejected(db, dao, alice, 100000L, "invalid discount_price > price");
+
+    // 反例 4：min_level 约束在 direct_purchase_product 存在该列时生效
+    long validMicros = RoleProtocolDefaults.micros(LocalDateTime.now(SERVER_ZONE).plusHours(2));
+    exec(db, "UPDATE direct_purchase_product SET sale_period_micros=" + validMicros
+        + ", discount_price=1200, min_level=70 WHERE oid_product=105000023");
+    check(Integer.valueOf(1).equals(callDirectWave2(
+            dao, alice, P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND, 105000023L).get("Result")),
+        "min_level=70 rejects level-60 character on 0x2263");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 100000L,
+        "min_level reject deducts zero cash");
+
+    // 正例：恢复合法折扣、有效档期与余量，全部协议正常扣折扣价并扣减库存
+    exec(db, "UPDATE direct_purchase_product SET min_level=0 WHERE oid_product=105000023");
+    exec(db, "UPDATE direct_purchase_product SET sale_period_micros=" + validMicros
+        + ", discount_price=5000 WHERE oid_product=104100501");
+    exec(db, "UPDATE direct_purchase_product SET sale_period_micros=" + validMicros
+        + ", discount_price=400 WHERE oid_product=104100401");
+    exec(db, "UPDATE direct_purchase_product SET sale_period_micros=" + validMicros
+        + ", discount_price=80 WHERE oid_product=104100802");
+    exec(db, "UPDATE direct_purchase_relation SET discount_price=900 WHERE oid_product=104100402");
+
+    check(Integer.valueOf(0).equals(callDirectWave2(
+            dao, alice, P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND, 105000023L).get("Result")),
+        "valid 0x2263(105000023) succeeds");
+    check(Integer.valueOf(0).equals(callDirectWave2(
+            dao, alice, P12EconomyService.OP_CASHSHOP_VIP_STEP_UP, 104100501L).get("Result")),
+        "valid 0xA2CB(104100501) succeeds");
+    check(Integer.valueOf(0).equals(callDirectWave2(
+            dao, alice, P12EconomyService.OP_CASHSHOP_VIP_BOOST, 104100401L).get("Result")),
+        "valid 0x4977(104100401) succeeds");
+    check(Integer.valueOf(0).equals(callDirectWave2(
+            dao, alice, P12EconomyService.OP_CASHSHOP_VIP_BOOST, 104100402L).get("Result")),
+        "valid 0x4977(104100402) succeeds");
+    Map<String, Object> renew2 =
+        callDirectWave2(dao, alice, P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, 0L);
+    check(Integer.valueOf(0).equals(renew2.get("Result"))
+            && Integer.valueOf(2).equals(renew2.get("RenewalCount")),
+        "valid 0x2184(104100802) succeeds");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=1")
+            == 100000L - 1200L - 5000L - 400L - 900L - 80L,
+        "all 5 valid direct offers deducted exact discount prices");
+    check(queryLong(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100401") == 2L,
+        "relation offer 104100402 incremented parent 104100401 sold_count to 2");
+    check(queryLong(db, "SELECT COUNT(*) FROM cash_purchase_log WHERE character_id=501"
+            + " AND product_id='direct_104100402' AND result='OK'") == 1L,
+        "relation offer 104100402 preserves child product_id in cash_purchase_log");
+    check(queryLong(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100802") == 1L,
+        "0x2184(104100802) incremented sold_count to 1");
+  }
+
   private static void seedOfficialDirectCatalog(Database db) throws Exception {
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
       st.execute(
@@ -1979,6 +2489,467 @@ public final class LoopG11CashShopClosureRegression {
     }
   }
 
+  private static void verifyBattlePassDirectOfferWhitelist(Path dir) throws Exception {
+    Path dbPath = dir.resolve("battle_pass_direct_whitelist.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      seedBattlePassDirectWhitelistDb(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      Session alice = makeSession(501, 1L, "BpAlice");
+      Session bob = makeSession(502, 2L, "BpBob");
+
+      // 反例：非战令直购商品（含关联表 104100402 及同 OID 碰撞的 cash_product 行）均必须 fail-closed 拒绝
+      for (long badOid : new long[] {104100701L, 104100101L, 104100802L, 104100402L}) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        P12EconomyService.handleWave2(dao, 501, alice, "CashShopSystem",
+            new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS,
+                new PacketWriter().u32(badOid).toByteArray()), out);
+        check(Integer.valueOf(1).equals(out.get("Result")),
+            "0xE58D 拒绝非战令直购商品 oid=" + badOid);
+        check(Integer.valueOf(0).equals(out.get("OidProduct")),
+            "0xE58D 拒绝时返回 OidProduct=0 (oid=" + badOid + ")");
+      }
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 1000L,
+          "0xE58D 拒绝非战令直购商品后点券余额保持 1000");
+      check(dao.countTableRows("p12_cashshop_entitlement", 501) == 0,
+          "0xE58D 拒绝非战令直购商品后不写入权益表");
+      check(queryLong(db, "SELECT COUNT(*) FROM battle_pass_progress WHERE character_id=501") == 0L,
+          "0xE58D 拒绝非战令直购商品后不解锁战令进度");
+
+      // 正例 1：direct_purchase_product 无该 OID 时回退至 cash_product 白名单战令商品
+      Map<String, Object> cashOk = new LinkedHashMap<>();
+      P12EconomyService.handleWave2(dao, 501, alice, "CashShopSystem",
+          new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS,
+              new PacketWriter().u32(9051L).toByteArray()), cashOk);
+      check(Integer.valueOf(9051).equals(cashOk.get("OidProduct")),
+          "0xE58D 回退 cash_product 合法战令商品成功返回 OidProduct=9051");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 320L,
+          "0xE58D 回退 cash_product 按原价 680 扣款");
+      check(dao.countTableRows("p12_cashshop_entitlement", 501) == 1,
+          "0xE58D 回退 cash_product 写入 1 条战令权益");
+      check(queryLong(db, "SELECT max_unlocked_grade FROM battle_pass_progress WHERE character_id=501 AND season_id='S1'") == 2L,
+          "0xE58D 回退 cash_product 解锁付费战令档位");
+      check(queryLong(db, "SELECT royal_unlocked FROM battle_pass_progress WHERE character_id=501 AND season_id='S1'") == 1L,
+          "0xE58D 回退 cash_product 解锁皇家战令");
+
+      // 正例 2：direct_purchase_product 显式标注 BATTLE_PASS / battle_pass_* 白名单的直购战令商品
+      Map<String, Object> directOk = new LinkedHashMap<>();
+      P12EconomyService.handleWave2(dao, 502, bob, "CashShopSystem",
+          new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS,
+              new PacketWriter().u32(9052L).toByteArray()), directOk);
+      check(Integer.valueOf(9052).equals(directOk.get("OidProduct")),
+          "0xE58D 直购白名单战令商品成功返回 OidProduct=9052");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=2") == 120L,
+          "0xE58D 直购白名单战令按原价 880 扣款");
+      check(dao.countTableRows("p12_cashshop_entitlement", 502) == 1,
+          "0xE58D 直购白名单战令写入 1 条战令权益");
+      check(queryLong(db, "SELECT max_unlocked_grade FROM battle_pass_progress WHERE character_id=502 AND season_id='S1'") == 2L,
+          "0xE58D 直购白名单战令解锁付费档位");
+      check(queryLong(db, "SELECT royal_unlocked FROM battle_pass_progress WHERE character_id=502 AND season_id='S1'") == 1L,
+          "0xE58D 直购白名单战令解锁皇家战令");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
+  private static Map<String, Object> dispatchCashShopOverrides(
+      P12WaveStateDao dao, Session actor, int opcode, byte[] body) {
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(
+        dao, actor.characterId(), actor, "CashShopSystem", new Packet(opcode, body), overrides);
+    return overrides;
+  }
+
+  private static void verifyDirectPurchaseGuardParityAndAccountBoostStacking(Path dir)
+      throws Exception {
+    Path dbPath = dir.resolve("direct_guard_and_boost_stack.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+          + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
+      exec(db, "CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,"
+          + " vip_step INTEGER NOT NULL DEFAULT 1, membership_expire TEXT DEFAULT '',"
+          + " noble_ticket_expire TEXT DEFAULT '')");
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+          + " name TEXT, class_id INTEGER NOT NULL DEFAULT 1, level INTEGER NOT NULL DEFAULT 1,"
+          + " gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
+          + " delete_at TEXT, updated_at TEXT)");
+      exec(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
+          + " price_point INTEGER, cash_point_after INTEGER, result TEXT,"
+          + " at TEXT DEFAULT CURRENT_TIMESTAMP)");
+      exec(db, "CREATE TABLE direct_purchase_product(oid_product INTEGER PRIMARY KEY,"
+          + " product_id TEXT NOT NULL, product_name TEXT NOT NULL, item_count INTEGER NOT NULL DEFAULT 1,"
+          + " price INTEGER NOT NULL, discount_price INTEGER NOT NULL DEFAULT 0,"
+          + " category INTEGER NOT NULL DEFAULT 0, expire_product INTEGER NOT NULL DEFAULT 0,"
+          + " usable_class INTEGER NOT NULL DEFAULT 0, min_level INTEGER NOT NULL DEFAULT 0,"
+          + " max_level INTEGER NOT NULL DEFAULT 0, is_cash_usable INTEGER NOT NULL DEFAULT 1,"
+          + " is_gold_usable INTEGER NOT NULL DEFAULT 0, is_buyable_vip INTEGER NOT NULL DEFAULT 0,"
+          + " purchase_limit INTEGER NOT NULL DEFAULT 0, account_max_quantity INTEGER NOT NULL DEFAULT 0,"
+          + " purchase_interval INTEGER NOT NULL DEFAULT 0, limit_week TEXT NOT NULL DEFAULT '',"
+          + " limit_time TEXT NOT NULL DEFAULT '', sale_period_start TEXT NOT NULL DEFAULT '',"
+          + " sale_period_end TEXT NOT NULL DEFAULT '', sale_period_micros INTEGER NOT NULL DEFAULT 0,"
+          + " limit_product_count INTEGER NOT NULL DEFAULT 0, sold_count INTEGER NOT NULL DEFAULT 0,"
+          + " enabled INTEGER NOT NULL DEFAULT 1)");
+      exec(db, "CREATE TABLE direct_purchase_relation(parent_oid_product INTEGER NOT NULL,"
+          + " ordinal INTEGER NOT NULL, oid_product INTEGER NOT NULL, product_id TEXT NOT NULL,"
+          + " product_name TEXT NOT NULL, expire_product INTEGER NOT NULL DEFAULT 0,"
+          + " item_count INTEGER NOT NULL DEFAULT 1, price INTEGER NOT NULL,"
+          + " discount_price INTEGER NOT NULL DEFAULT 0, discount_rate INTEGER NOT NULL DEFAULT 0,"
+          + " PRIMARY KEY(parent_oid_product, ordinal))");
+
+      exec(db, "INSERT INTO account VALUES(10,'GuardAcct',100000,0),(20,'StackAcct',100000,0)");
+      exec(db, "INSERT INTO game_character VALUES"
+          + "(501,10,'LowChar',1,10,10000,0,NULL,'now'),"
+          + "(502,10,'HighChar',1,60,10000,0,NULL,'now'),"
+          + "(101,20,'StackCharA',1,60,10000,0,NULL,'now'),"
+          + "(102,20,'StackCharB',1,60,10000,0,NULL,'now')");
+      exec(db, "INSERT INTO direct_purchase_product(oid_product,product_id,product_name,price,"
+          + "discount_price,min_level,max_level,sale_period_end,purchase_limit,limit_product_count,sold_count)"
+          + " VALUES"
+          + "(105000023,'CN_Membership30days_01_Bind','疾风贵族（30天）',1500,1500,50,0,'',0,0,0),"
+          + "(104100501,'#direct#','疾风贵族白银座升级券',5800,5800,50,0,'',0,0,0),"
+          + "(104100401,'#direct#','疾风贵族加速秘药（3天）',450,450,50,0,'',0,0,0)");
+      exec(db, "INSERT INTO direct_purchase_relation(parent_oid_product,ordinal,oid_product,"
+          + "product_id,product_name,price,discount_price) VALUES"
+          + "(104100401,0,104100403,'#direct#','疾风贵族加速秘药（14天）',2100,2100)");
+
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      Session low = makeSession(501, 10L, "LowChar");
+      Session high = makeSession(502, 10L, "HighChar");
+      byte[] nobleBody = new PacketWriter().u32(105000023).toByteArray();
+      byte[] step2Body = new PacketWriter().u32(104100501).toByteArray();
+      byte[] boost3dBody = new PacketWriter().u32(104100401).toByteArray();
+      byte[] boost14dBody = new PacketWriter().u32(104100403).toByteArray();
+
+      // 1. min_level=50 blocks Lv.10 across 0x0353, 0x2263, 0xA2CB, 0x4977 (direct & relation) with 0 debit
+      check(((Number) dispatch(db, low, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, nobleBody).get("Result")).intValue() == 1,
+          "0x0353 rejects 105000023 for Lv.10 when min_level=50");
+      check(((Number) dispatchCashShopOverrides(dao, low, P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND, nobleBody).get("Result")).intValue() == 1,
+          "0x2263 rejects 105000023 for Lv.10 when min_level=50");
+      check(((Number) dispatch(db, low, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, step2Body).get("Result")).intValue() == 1,
+          "0x0353 rejects 104100501 for Lv.10 when min_level=50");
+      check(((Number) dispatchCashShopOverrides(dao, low, P12EconomyService.OP_CASHSHOP_VIP_STEP_UP, step2Body).get("Result")).intValue() == 1,
+          "0xA2CB rejects 104100501 for Lv.10 when min_level=50");
+      check(((Number) dispatch(db, low, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, boost14dBody).get("Result")).intValue() == 1,
+          "0x0353 rejects relation 104100403 for Lv.10 when parent min_level=50");
+      check(((Number) dispatch(db, low, P12EconomyService.OP_CASHSHOP_VIP_BOOST, boost14dBody).get("Result")).intValue() == 1,
+          "0x4977 rejects relation 104100403 for Lv.10 when parent min_level=50");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=10") == 100000L,
+          "min_level rejections deduct zero cash");
+
+      // 2. Expired sale_period_end blocks Lv.60 across 0x0353 and 0x2263 with 0 debit
+      exec(db, "UPDATE direct_purchase_product SET sale_period_end='2020-01-01 00:00:00' WHERE oid_product=105000023");
+      check(((Number) dispatch(db, high, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, nobleBody).get("Result")).intValue() == 1,
+          "0x0353 rejects 105000023 when sale_period_end expired");
+      check(((Number) dispatchCashShopOverrides(dao, high, P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND, nobleBody).get("Result")).intValue() == 1,
+          "0x2263 rejects 105000023 when sale_period_end expired");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=10") == 100000L,
+          "expired sale_period_end rejection deducts zero cash");
+
+      // 3. Global stock & purchase_limit enforced on 0x2263 and 0x4977 relation
+      exec(db, "UPDATE direct_purchase_product SET sale_period_end='', purchase_limit=1 WHERE oid_product=105000023");
+      check(((Number) dispatchCashShopOverrides(dao, high, P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND, nobleBody).get("Result")).intValue() == 0,
+          "0x2263 succeeds for Lv.60 within purchase_limit=1");
+      check(((Number) dispatch(db, high, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, nobleBody).get("Result")).intValue() == 1,
+          "0x0353 rejects 105000023 after purchase_limit=1 reached");
+      check(((Number) dispatchCashShopOverrides(dao, high, P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND, nobleBody).get("Result")).intValue() == 1,
+          "0x2263 rejects 105000023 after purchase_limit=1 reached");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=10") == 98500L,
+          "purchase_limit rejection deducts zero cash");
+
+      exec(db, "UPDATE direct_purchase_product SET limit_product_count=1, sold_count=1 WHERE oid_product=104100401");
+      check(((Number) dispatch(db, high, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, boost14dBody).get("Result")).intValue() == 1,
+          "0x0353 rejects relation 104100403 when parent global stock is sold out");
+      check(((Number) dispatch(db, high, P12EconomyService.OP_CASHSHOP_VIP_BOOST, boost14dBody).get("Result")).intValue() == 1,
+          "0x4977 rejects relation 104100403 when parent global stock is sold out");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=10") == 98500L,
+          "relation sold-out rejection deducts zero cash");
+
+      // 4. Cross-character same-account 0x4977 stacking: Char 101 buys 14d, Char 102 buys 3d -> +17d total
+      exec(db, "UPDATE direct_purchase_product SET min_level=0, limit_product_count=0, sold_count=0 WHERE oid_product=104100401");
+      Session charA = makeSession(101, 20L, "StackCharA");
+      Session charB = makeSession(102, 20L, "StackCharB");
+      DateTimeFormatter vipFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+      long beforeStackMs = System.currentTimeMillis();
+
+      Map<String, Object> buy14d = dispatch(db, charA, P12EconomyService.OP_CASHSHOP_VIP_BOOST, boost14dBody);
+      check(((Number) buy14d.get("Result")).intValue() == 0, "Char 101 0x4977 14d boost succeeds");
+      String expAfter14dStr = queryString(db, "SELECT noble_ticket_expire FROM account_vip WHERE account_id=20");
+      long expAfter14dMs = LocalDateTime.parse(expAfter14dStr, vipFmt).atZone(SERVER_ZONE).toInstant().toEpochMilli();
+      long dayMs = 86_400_000L;
+      check(expAfter14dMs >= beforeStackMs + 14L * dayMs - 5_000L,
+          "account_vip.noble_ticket_expire is ~14d ahead after Char 101 purchase");
+
+      Map<String, Object> buy3d = dispatch(db, charB, P12EconomyService.OP_CASHSHOP_VIP_BOOST, boost3dBody);
+      check(((Number) buy3d.get("Result")).intValue() == 0, "Char 102 0x4977 3d boost succeeds");
+      String expAfter17dStr = queryString(db, "SELECT noble_ticket_expire FROM account_vip WHERE account_id=20");
+      long expAfter17dMs = LocalDateTime.parse(expAfter17dStr, vipFmt).atZone(SERVER_ZONE).toInstant().toEpochMilli();
+      long stackedDeltaMs = expAfter17dMs - expAfter14dMs;
+      check(stackedDeltaMs >= 3L * dayMs - 5_000L && stackedDeltaMs <= 3L * dayMs + 5_000L,
+          "Char 102 3d boost extends account_vip.noble_ticket_expire by +3d (deltaMs=" + stackedDeltaMs + ")");
+      check(expAfter17dMs >= beforeStackMs + 17L * dayMs - 5_000L,
+          "account_vip.noble_ticket_expire reaches ~17d total after cross-character stacking");
+      long charBEntExp = queryLong(db,
+          "SELECT expires_at FROM p12_cashshop_entitlement WHERE character_id=102 AND product_key='entitlement_4977'");
+      check(Math.abs(charBEntExp - expAfter17dMs) < 2_000L,
+          "Char 102 entitlement expires_at matches stacked account_vip.noble_ticket_expire");
+      check(((Number) buy3d.get("BoostExpiredTime")).longValue() == expectedAppleMicros(charBEntExp),
+          "Char 102 0x4977 reply BoostExpiredTime reflects stacked ~17d expiry");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
+  private static void verifyOrderBoundRefundAndRebateVoidClosure(Path dir) throws Exception {
+    Path dbPath = dir.resolve("order_bound_refund.db");
+    Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()));
+    try {
+      seedRebateLedgerSchema(db);
+      exec(db, "UPDATE cash_product SET is_refundable=1 WHERE product_id='solo_potion_1000'");
+      exec(db, "INSERT INTO inventory_tab_map(tab_value,scope,code) VALUES(1,'ROLE','BAG')");
+      exec(db, "INSERT INTO ItemInfo(row_id,Id,Name_cn,InventoryTab,IconPath,IconPathByGrade_value,EquipInfo_EquipPart)"
+          + " VALUES(9004,'item_solo_pkg','单机可退礼包','BAG','icon/pkg.dds','','')");
+      exec(db, "INSERT INTO cash_product(product_id,item_row_id,item_id,oid_product,category,"
+          + "item_count,price_point,on_shelf,is_cash_usable,product_type,is_buyable_vip,is_refundable)"
+          + " VALUES('solo_refundable_flex',9003,'item_flex',2003,'CONSUME',1,500,1,1,1,0,1)");
+      exec(db, "INSERT INTO cash_product(product_id,item_row_id,item_id,oid_product,product_name,category,"
+          + "item_count,price_point,on_shelf,is_cash_usable,product_type,is_buyable_vip,is_refundable)"
+          + " VALUES('solo_bound_pkg_108',9004,'item_solo_pkg',2004,'单机可退礼包','PACKAGE',1,108,0,1,1,0,1)");
+      exec(db, "INSERT INTO account(id,login,cash_point,bound_cash_point,banned) VALUES"
+          + "(11,'RefundRebate',5000,0,0),"
+          + "(12,'ClaimThenCancel',5000,0,0),"
+          + "(13,'BoundOnly',1000,108,0),"
+          + "(14,'MixedPay',2000,48,0),"
+          + "(15,'CrossOrder',5000,0,0),"
+          + "(16,'LegacyOrder',5000,0,0),"
+          + "(17,'Bound500',1000,0,0)");
+      exec(db, "INSERT INTO game_character(id,account_id,name,class_id,level,gold,dia,delete_at,updated_at) VALUES"
+          + "(1101,11,'RefundRebate',1,70,10000,0,NULL,'now'),"
+          + "(1201,12,'ClaimThenCancel',1,70,10000,0,NULL,'now'),"
+          + "(1301,13,'BoundOnly',1,70,10000,0,NULL,'now'),"
+          + "(1401,14,'MixedPay',1,70,10000,0,NULL,'now'),"
+          + "(1501,15,'CrossOrder',1,70,10000,0,NULL,'now'),"
+          + "(1601,16,'LegacyOrder',1,70,10000,0,NULL,'now'),"
+          + "(1701,17,'Bound500',1,70,10000,0,NULL,'now')");
+
+      FeatureDb featureDb = new FeatureDb(db);
+      Session sRefund = makeSession(1101, 11L, "RefundRebate");
+      Session sClaimFirst = makeSession(1201, 12L, "ClaimThenCancel");
+      Session sBound = makeSession(1301, 13L, "BoundOnly");
+      Session sMixed = makeSession(1401, 14L, "MixedPay");
+      Session sCross = makeSession(1501, 15L, "CrossOrder");
+      Session sLegacy = makeSession(1601, 16L, "LegacyOrder");
+      Session sBound500 = makeSession(1701, 17L, "Bound500");
+
+      // 1. 买 1000 可退商品(产生 50 PENDING 返点) -> 0x5706 撤单 -> 0x1BAD(action=1) 领返点
+      FeatureService.Result buy1 = featureDb.soloPurchase(11L, 1101L, "solo_potion_1000");
+      check(buy1.ok() && buy1.cashAfter() == 4000, "order-bound buy 1000 succeeds");
+      long storage1 = queryLong(db, "SELECT id FROM character_cash_storage WHERE character_id=1101");
+      long log1 = queryLong(db, "SELECT purchase_log_id FROM character_cash_storage WHERE id=?", storage1);
+      check(log1 > 0L, "character_cash_storage persists purchase_log_id");
+      check(queryLong(db, "SELECT paid_cash_point FROM cash_purchase_log WHERE id=?", log1) == 1000L
+              && queryLong(db, "SELECT paid_bound_cash_point FROM cash_purchase_log WHERE id=?", log1) == 0L,
+          "cash_purchase_log persists paid_cash_point=1000 and paid_bound_cash_point=0");
+      check("PENDING".equals(queryString(db,
+              "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id=?", log1)),
+          "buy 1000 creates PENDING rebate row bound to purchase_log_id");
+
+      Map<String, Object> cancel1 = dispatch(db, sRefund, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+          new PacketWriter().u64(storage1).toByteArray());
+      check(((Number) cancel1.get("Result")).intValue() == 0, "0x5706 cancel succeeds before rebate claim");
+      check("VOIDED".equals(queryString(db,
+              "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id=?", log1)),
+          "0x5706 atomically transitions PENDING rebate to VOIDED");
+      check(queryLong(db, "SELECT updated_at FROM p12_cashshop_point_ledger WHERE purchase_log_id=?", log1) > 0L,
+          "0x5706 records updated_at timestamp on VOIDED rebate");
+      DecodedPointRefundReply claimAfterVoid = decodePointRefundReply(
+          dispatchRaw(db, sRefund, P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST,
+              new PacketWriter().u32(1).toByteArray()));
+      check(claimAfterVoid.result() == 1, "0x1BAD(action=1) after cancel rejects with 0 claimable rebate");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=11") == 5000L,
+          "buy -> cancel -> claim leaves account cash_point strictly equal to initial 5000");
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
+              + " WHERE source_account='account:11' AND sink_account='system:cash_shop'"
+              + " AND asset_type='CASH' AND reason_opcode=0xC30D") == 2L,
+          "CashPointJournal recorded purchase debit pair for account:11");
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
+              + " WHERE source_account='system:cash_shop' AND sink_account='account:11'"
+              + " AND asset_type='CASH' AND reason_opcode=?",
+              P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE) == 2L,
+          "CashPointJournal recorded refund credit pair for account:11");
+
+      // 2. 买 1000 -> 先 0x1BAD(action=1) 领返点 -> 再 0x5706 撤单被拒(Result=1)
+      FeatureService.Result buy2 = featureDb.soloPurchase(12L, 1201L, "solo_potion_1000");
+      check(buy2.ok() && buy2.cashAfter() == 4000, "claim-first buy 1000 succeeds");
+      long storage2 = queryLong(db, "SELECT id FROM character_cash_storage WHERE character_id=1201");
+      DecodedPointRefundReply claim2 = decodePointRefundReply(
+          dispatchRaw(db, sClaimFirst, P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST,
+              new PacketWriter().u32(1).toByteArray()));
+      check(claim2.result() == 0 && queryLong(db, "SELECT cash_point FROM account WHERE id=12") == 4050L,
+          "0x1BAD(action=1) claims 50 rebate points before cancel");
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
+              + " WHERE source_account='system:p12_cashshop_rebate' AND sink_account='account:12'"
+              + " AND asset_type='CASH' AND reason_opcode=?",
+              P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST) == 2L,
+          "CashPointJournal recorded 0x1BAD rebate payout pair for account:12");
+      Map<String, Object> cancelBlocked = dispatch(db, sClaimFirst, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+          new PacketWriter().u64(storage2).toByteArray());
+      check(((Number) cancelBlocked.get("Result")).intValue() == 1,
+          "0x5706 rejects cancel with Result=1 once rebate is CLAIMED");
+      check("STORED".equals(queryString(db, "SELECT status FROM character_cash_storage WHERE id=?", storage2)),
+          "blocked cancel keeps storage status STORED");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=12") == 4050L,
+          "blocked cancel does not refund cash_point");
+
+      // 3. 绑点购买(108)与混合支付(绑点 48 + 真点 60)撤单严格原路退回，以及 bound_cash_point=500 精确退回
+      FeatureService.Result buyBound = featureDb.soloPurchase(13L, 1301L, "solo_bound_pkg_108");
+      check(buyBound.ok()
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=13") == 1000L
+              && queryLong(db, "SELECT bound_cash_point FROM account WHERE id=13") == 0L,
+          "pure bound purchase spends 108 bound_cash_point and 0 cash_point");
+      long storageBound = queryLong(db, "SELECT id FROM character_cash_storage WHERE character_id=1301");
+      Map<String, Object> cancelBound = dispatch(db, sBound, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+          new PacketWriter().u64(storageBound).toByteArray());
+      check(((Number) cancelBound.get("Result")).intValue() == 0, "pure bound 0x5706 cancel succeeds");
+      check(queryLong(db, "SELECT bound_cash_point FROM account WHERE id=13") == 108L
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=13") == 1000L,
+          "pure bound cancel restores bound_cash_point=108 with cash_point delta 0");
+
+      FeatureService.Result buyMixed = featureDb.soloPurchase(14L, 1401L, "solo_bound_pkg_108");
+      check(buyMixed.ok()
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=14") == 1940L
+              && queryLong(db, "SELECT bound_cash_point FROM account WHERE id=14") == 0L,
+          "mixed purchase spends 48 bound_cash_point + 60 cash_point");
+      long storageMixed = queryLong(db, "SELECT id FROM character_cash_storage WHERE character_id=1401");
+      Map<String, Object> cancelMixed = dispatch(db, sMixed, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+          new PacketWriter().u64(storageMixed).toByteArray());
+      check(((Number) cancelMixed.get("Result")).intValue() == 0, "mixed payment 0x5706 cancel succeeds");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=14") == 2000L
+              && queryLong(db, "SELECT bound_cash_point FROM account WHERE id=14") == 48L,
+          "mixed payment cancel restores exact 60 cash_point and 48 bound_cash_point");
+      check("VOIDED".equals(queryString(db,
+              "SELECT status FROM p12_cashshop_point_ledger WHERE account_id=14")),
+          "mixed payment cancel voids the 3-point rebate earned on the 60 cash leg");
+
+      exec(db, "INSERT INTO cash_purchase_log(id,account_id,character_id,product_id,price_point,"
+          + "cash_point_after,result,paid_cash_point,paid_bound_cash_point)"
+          + " VALUES(97001,17,1701,'solo_refundable_flex',500,1000,'OK',0,500)");
+      exec(db, "INSERT INTO character_cash_storage(id,character_id,item_row_id,product_id,status,tab,stack_count,purchase_log_id)"
+          + " VALUES(9701,1701,9003,'solo_refundable_flex','STORED','PURCHASE',1,97001)");
+      Map<String, Object> cancelBound500 = dispatch(db, sBound500, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+          new PacketWriter().u64(9701L).toByteArray());
+      check(((Number) cancelBound500.get("Result")).intValue() == 0, "bound_cash_point=500 cancel succeeds");
+      check(queryLong(db, "SELECT bound_cash_point FROM account WHERE id=17") == 500L
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=17") == 1000L,
+          "bound_cash_point=500 cancel restores bound_cash_point=500 with cash_point delta 0");
+
+      // 4. 同商品低价单(500)与高价单(1000)并存，撤低价单严格退 500
+      FeatureService.Result buyLow = featureDb.soloPurchase(15L, 1501L, "solo_refundable_flex");
+      check(buyLow.ok() && buyLow.cashAfter() == 4500, "cross-order low-price 500 buy succeeds");
+      long lowStorage = queryLong(db, "SELECT id FROM character_cash_storage WHERE character_id=1501");
+      long lowLogId = queryLong(db, "SELECT purchase_log_id FROM character_cash_storage WHERE id=?", lowStorage);
+      exec(db, "UPDATE cash_product SET price_point=1000 WHERE product_id='solo_refundable_flex'");
+      FeatureService.Result buyHigh = featureDb.soloPurchase(15L, 1501L, "solo_refundable_flex");
+      check(buyHigh.ok() && buyHigh.cashAfter() == 3500, "cross-order high-price 1000 buy succeeds");
+      long highStorage = queryLong(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=1501");
+      long highLogId = queryLong(db, "SELECT purchase_log_id FROM character_cash_storage WHERE id=?", highStorage);
+      check(lowLogId > 0L && highLogId > lowLogId, "two orders have distinct purchase_log_id");
+
+      Map<String, Object> cancelLow = dispatch(db, sCross, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+          new PacketWriter().u64(lowStorage).toByteArray());
+      check(((Number) cancelLow.get("Result")).intValue() == 0, "cancel low-price order succeeds");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=15") == 4000L,
+          "canceling 500 order refunds exact 500 (not 1000 from latest order)");
+      check("VOIDED".equals(queryString(db,
+              "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id=?", lowLogId)),
+          "low-price order rebate is VOIDED");
+      check("PENDING".equals(queryString(db,
+              "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id=?", highLogId)),
+          "high-price order rebate remains PENDING");
+
+      // 5. 历史无 purchase_log_id 旧数据：有待领返点时阻断；无待领返点时保守退 MIN(price_point)
+      exec(db, "INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,"
+          + "cash_point_after,result) VALUES"
+          + "(16,1601,'solo_refundable_flex',500,4500,'OK'),"
+          + "(16,1601,'solo_refundable_flex',1000,3500,'OK')");
+      exec(db, "INSERT INTO character_cash_storage(id,character_id,item_row_id,product_id,status,tab,stack_count,purchase_log_id)"
+          + " VALUES(9601,1601,9003,'solo_refundable_flex','STORED','PURCHASE',1,0)");
+      exec(db, "INSERT INTO p12_cashshop_point_ledger(purchase_log_id,account_id,character_id,"
+          + "oid_product,spent_points,rebate_points,status,created_at,claimed_at,updated_at)"
+          + " VALUES(999991,16,1601,2003,500,25,'PENDING',1000,0,0)");
+      Map<String, Object> legacyBlocked = dispatch(db, sLegacy, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+          new PacketWriter().u64(9601L).toByteArray());
+      check(((Number) legacyBlocked.get("Result")).intValue() == 1,
+          "legacy unlinked cancel rejected while account has PENDING rebate");
+      exec(db, "UPDATE p12_cashshop_point_ledger SET status='VOIDED' WHERE purchase_log_id=999991");
+      Map<String, Object> legacyOk = dispatch(db, sLegacy, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+          new PacketWriter().u64(9601L).toByteArray());
+      check(((Number) legacyOk.get("Result")).intValue() == 0,
+          "legacy unlinked cancel succeeds when no PENDING rebate exists");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=16") == 5500L,
+          "legacy unlinked cancel conservatively refunds MIN(price_point)=500");
+
+      // 全库复式账本配平审计
+      check(queryLong(db, "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_cash_double_entry_journal"
+              + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
+          "all order-bound refund & rebate cash journal pairs are strictly balanced");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
+  private static void seedBattlePassDirectWhitelistDb(Database db) throws Exception {
+    exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+        + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
+    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+        + " name TEXT, class_id INTEGER NOT NULL DEFAULT 1, gold INTEGER NOT NULL DEFAULT 0,"
+        + " dia INTEGER NOT NULL DEFAULT 0, delete_at TEXT, updated_at TEXT)");
+    exec(db, "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER,"
+        + " category TEXT DEFAULT '', price_point INTEGER, discount_price INTEGER DEFAULT 0,"
+        + " on_shelf INTEGER, is_cash_usable INTEGER, is_gold_usable INTEGER DEFAULT 0,"
+        + " usable_class INTEGER DEFAULT 0, is_buyable_vip INTEGER DEFAULT 0,"
+        + " sale_period_start TEXT DEFAULT '', sale_period_end TEXT DEFAULT '',"
+        + " limit_week TEXT DEFAULT '', limit_time TEXT DEFAULT '',"
+        + " purchase_limit INTEGER DEFAULT 0, account_max_quantity INTEGER DEFAULT 0,"
+        + " sold_count INTEGER DEFAULT 0, limit_product_count INTEGER DEFAULT 0)");
+    exec(db, "CREATE TABLE battle_pass_progress(character_id INTEGER NOT NULL, season_id TEXT NOT NULL,"
+        + " current_level INTEGER NOT NULL DEFAULT 1, current_exp INTEGER NOT NULL DEFAULT 0,"
+        + " unlocked_step INTEGER NOT NULL DEFAULT 1, max_unlocked_grade INTEGER NOT NULL DEFAULT 1,"
+        + " royal_unlocked INTEGER NOT NULL DEFAULT 0, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,"
+        + " PRIMARY KEY(character_id, season_id))");
+    seedOfficialDirectCatalog(db);
+    exec(db, "INSERT INTO account VALUES(1,'BpAlice',1000,0),(2,'BpBob',1000,0)");
+    exec(db, "INSERT INTO game_character VALUES"
+        + "(501,1,'BpAlice',1,10000,0,NULL,'now'),(502,2,'BpBob',1,10000,0,NULL,'now')");
+    // cash_product 同时放置碰撞 OID(104100701) 与合法战令 OID(9051)，验证直购命中非白名单时不回退
+    exec(db, "INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,is_cash_usable) VALUES"
+        + "('battle_pass_shadow_104100701',104100701,'BATTLE_PASS',100,1,1),"
+        + "('battle_pass_s1_official',9051,'BATTLE_PASS',680,1,1)");
+    exec(db, "INSERT INTO direct_purchase_product(oid_product,product_id,product_name,item_count,usable_class,"
+        + "price,discount_price,category,expire_product,kpoint_limit,account_max_quantity,purchase_interval,"
+        + "sale_period_micros,is_refundable,is_presentable,is_cash_usable,is_kpoint_usable,is_mileage_usable,"
+        + "is_gold_usable,is_relation_sort_desc,product_type,product_tag,limit_product_count,sold_count,"
+        + "order_category,limit_week,limit_time,is_buyable_vip,enabled,source_sha256,source) VALUES"
+        + "(9052,'battle_pass_direct_s1','赛季战令直购包',1,0,880,880,'BATTLE_PASS',0,0,0,0,"
+        + "271389657600000000,0,0,1,0,0,0,0,1,0,0,0,1,'','',0,1,'test-sha','test')");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-g11-cashshop-closure-");
     Path dbPath = dir.resolve("closure.db");
@@ -2001,7 +2972,12 @@ public final class LoopG11CashShopClosureRegression {
       verifyContractExtendAndVipStepUp(db);
       verifyDirectCatalogClosure(dir);
       verifyStockDiscountAndWindowGuards(dir);
+      verifyGachaResetCatalogGuardStockAndLedger(dir);
+      verifyDirectOfferUnifiedFailClosedGuards(dir);
       verifyPointRebateLedgerClosure(dir);
+      verifyBattlePassDirectOfferWhitelist(dir);
+      verifyOrderBoundRefundAndRebateVoidClosure(dir);
+      verifyDirectPurchaseGuardParityAndAccountBoostStacking(dir);
 
       seedUnifiedPrecheckSchema(unifiedDb);
       verifyUnifiedPrecheckAndBatchConstraints(unifiedDb);

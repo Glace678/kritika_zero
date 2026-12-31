@@ -293,4 +293,10 @@ public final class QuestSync {
       stageProgress.recordStageEvent(clientSession, false, false);
     }
   }
+
+  public void dispatchSectorCinematic(Session clientSession, boolean cleared) {
+    if (clientSession != null && clientSession.characterId() > 0 && !clientSession.villageEntry()) {
+      stageProgress.dispatchSectorCinematic(clientSession, cleared);
+    }
+  }
 }

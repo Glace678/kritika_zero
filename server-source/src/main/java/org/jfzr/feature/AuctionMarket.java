@@ -32,12 +32,15 @@ final class AuctionMarket {
 
   private Entry entry(Connection connection, int tab, int slot) throws SQLException {
     require(tab >= 0 && tab <= 16 && slot >= 0 && slot < 4096);
+    boolean hasIsBound = TradeModels.columnExists(connection, "character_inventory", "is_bound");
+    String boundFilter = hasIsBound ? "AND COALESCE(v.is_bound, 0) = 0 " : "";
     String sql =
         "SELECT v.item_id,v.stack_count,v.id,v.tab,COALESCE(v.enhance_level,0),"
             + "v.option_choice,i.BindType,i.InventoryTab,COALESCE(i.MarketCategory,'') "
             + "FROM character_inventory v JOIN ItemInfo i ON i.Id=v.item_id "
             + "WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0 "
             + "AND v.stack_count>0 AND v.expire_time IS NULL "
+            + boundFilter
             + "ORDER BY i.row_id LIMIT 2";
     try (var statement = connection.prepareStatement(sql)) {
       statement.setLong(1, owner);
@@ -85,7 +88,14 @@ final class AuctionMarket {
     }
     // Require an exact full-stack match so a single-unit click is never silently expanded.
     require(request.i(1) == listing.stackCount());
-    executeBuyout(connection, owner, id, now);
+    try {
+      executeBuyout(connection, owner, id, now);
+    } catch (P12MarketAudit.SameAccountTradeException
+        | P12MarketAudit.AbnormalPriceBlockedException
+        | BusinessRejectionException blocked) {
+      registerHardBlockAuditIfPresent(blocked);
+      throw blocked;
+    }
     return listing.stackCount();
   }
 
@@ -100,7 +110,12 @@ final class AuctionMarket {
       require(oid < 0 && oid != Long.MIN_VALUE && (opcode == 0x9E6C || opcode == 0x3356));
       boolean cancel = opcode == 0x9E6C;
       return AuctionEscrow.settle(connection, owner, -oid, cancel ? 0 : request.i(1), now, cancel);
+    } catch (P12MarketAudit.SameAccountTradeException
+        | P12MarketAudit.AbnormalPriceBlockedException blocked) {
+      registerHardBlockAuditIfPresent(blocked);
+      throw blocked;
     } catch (BusinessRejectionException rejected) {
+      registerHardBlockAuditIfPresent(rejected);
       throw new IllegalArgumentException("Auction settlement refused", rejected);
     }
   }
@@ -139,10 +154,28 @@ final class AuctionMarket {
 
   private int settleLegacyBuy(Connection connection, long oid, long seller, String item, int n)
       throws Exception {
-    require(seller != owner && n > 0 && n <= 12);
+    require(n > 0 && n <= 12);
+    if (AuctionListingStore.isSameAccount(connection, seller, owner)) {
+      P12MarketAudit.logSameAccountBlocked(connection, "AUCTION_LEGACY_BUY", seller, owner, oid);
+      throw new P12MarketAudit.SameAccountTradeException("AUCTION_LEGACY_BUY", oid, seller, owner);
+    }
+    require(seller != owner);
     long unitPrice = one(connection, "SELECT price FROM p9_trades WHERE oid=?", oid);
     require(unitPrice > 0 && unitPrice <= Integer.MAX_VALUE / n);
     long cost = Math.multiplyExact(unitPrice, (long) n);
+    try {
+      if (P12MarketAudit.isSameAccount(connection, seller, owner)) {
+        P12MarketAudit.logSameAccountBlocked(connection, "AUCTION_LEGACY", seller, owner, oid);
+        throw new P12MarketAudit.SameAccountTradeException("AUCTION_LEGACY", oid, seller, owner);
+      }
+      P12MarketAudit.auditAuctionDealPrice(
+          connection, "AUCTION_LEGACY", oid, seller, owner, item, cost, n, now, true);
+    } catch (P12MarketAudit.SameAccountTradeException
+        | P12MarketAudit.AbnormalPriceBlockedException
+        | BusinessRejectionException blocked) {
+      registerHardBlockAuditIfPresent(blocked);
+      throw blocked;
+    }
     int beforeQty = (int) one(connection, "SELECT qty FROM p9_trades WHERE oid=?", oid);
     require(
         exec(
@@ -153,15 +186,19 @@ final class AuctionMarket {
                 n,
                 now)
             == 1);
+    long fee = Phase9Auction.calculateFee(cost, Phase9Auction.feeBps());
+    long net = Math.subtractExact(cost, fee);
     game.gold(connection, -cost);
-    require(
-        exec(
-                connection,
-                "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
-                cost,
-                seller,
-                cost)
-            == 1);
+    if (net > 0L) {
+      require(
+          exec(
+                  connection,
+                  "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
+                  net,
+                  seller,
+                  net)
+              == 1);
+    }
     String sourceKey = "auction:legacy-buy:" + oid + ":" + beforeQty + ":" + n;
     Phase9MarketActivities.deliverPurchasedItem(
         connection,
@@ -172,6 +209,57 @@ final class AuctionMarket {
         "拍卖购买到货",
         "背包已满，您在拍卖行购买的物品已通过系统邮件寄出，请及时查收。");
     return n;
+  }
+
+  private void registerHardBlockAuditIfPresent(Throwable failure) {
+    Throwable root = unwrapAuditBlock(failure);
+    if (root instanceof P12MarketAudit.SameAccountTradeException blocked) {
+      WriteTxn.onRollback(
+          conn ->
+              P12MarketAudit.recordAuditEventInTx(
+                  conn,
+                  "SAME_ACCOUNT_BLOCK",
+                  blocked.channel(),
+                  blocked.refId(),
+                  blocked.sellerId(),
+                  blocked.buyerId(),
+                  "",
+                  0L,
+                  0L,
+                  0.0,
+                  true,
+                  "same-account online auction blocked",
+                  System.currentTimeMillis()));
+    } else if (root instanceof P12MarketAudit.AbnormalPriceBlockedException blocked) {
+      WriteTxn.onRollback(
+          conn ->
+              P12MarketAudit.recordAuditEventInTx(
+                  conn,
+                  "ABNORMAL_PRICE",
+                  blocked.channel(),
+                  blocked.refId(),
+                  blocked.sellerId(),
+                  blocked.buyerId(),
+                  blocked.itemId(),
+                  blocked.unitPrice(),
+                  blocked.referencePrice(),
+                  blocked.deviationRatio(),
+                  true,
+                  "hard-blocked by price deviation threshold",
+                  now));
+    }
+  }
+
+  private static Throwable unwrapAuditBlock(Throwable failure) {
+    Throwable cursor = failure;
+    for (int depth = 0; cursor != null && depth < 8; depth++) {
+      if (cursor instanceof P12MarketAudit.SameAccountTradeException
+          || cursor instanceof P12MarketAudit.AbnormalPriceBlockedException) {
+        return cursor;
+      }
+      cursor = cursor.getCause();
+    }
+    return null;
   }
 
   int register(Connection connection, Request request) throws Exception {
@@ -203,11 +291,12 @@ final class AuctionMarket {
       EnchantService.bindMarketProductEnchants(connection, owner, marketProductId, inventoryId, itemUid);
       return 1;
     }
+    long expires = Math.addExact(now, duration);
     deductLegacyRow(connection, currentEntry, n);
     return exec(
         connection,
         "INSERT INTO p9_trades(owner,item,qty,price,expires) VALUES(?,?,?,?,?)",
-        owner, currentEntry.item(), n, price, now + duration);
+        owner, currentEntry.item(), n, price, expires);
   }
 
   private void deductLegacyRow(Connection connection, Entry currentEntry, int n) throws SQLException {

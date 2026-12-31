@@ -11,22 +11,59 @@ import static org.jfzr.world.stage.StageXml.*;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
-final class ParallelMazeReader {
+public final class ParallelMazeReader {
+  private static final String BUNDLE_DROP_INFO = "Item/ItemBundleDropInfo.xml";
+  private static final String CONSUME_CN = "Item/Consume_CN.xml";
+
   private ParallelMazeReader() {}
 
   static ParallelMazeRules read(StageNode root, Path database, StageXml xml) throws Exception {
+    return read(root, database, xml, false);
+  }
+
+  static ParallelMazeRules read(StageNode root, Path database, StageXml xml, boolean strict)
+      throws Exception {
     var ability = child(root, "AbilityInfo");
     var buffs = rows(root, "SpecialBuffIds").stream().map(row -> row.value).toList();
-    var points = readPoints(database, xml);
+    var points = readPoints(database, xml, strict);
     return new ParallelMazeRules(steps(root), kinds(root), ranks(root, points),
         range(root, "NpcPopValueRange"), range(root, "NpcPopCountPerSector"),
         decimal(required(root, "NpcPopCombineRadius")), buffs, decimal(required(root, "TimeOverRewardRate")),
         integer(root, "DefaultClearStep"), integer(root, "BonusStepCount"),
         integer(ability, "WithinTimeLimitClearPoint"), integer(ability, "TimeoutClearPoint"),
         integer(ability, "MaxPointLimit"));
+  }
+
+  public static List<Path> missingPointSources(Path database) {
+    if (database == null) {
+      throw new IllegalArgumentException("ParallelMaze database path must not be null");
+    }
+    var missing = new ArrayList<Path>();
+    var bundles = database.resolve(BUNDLE_DROP_INFO);
+    var items = database.resolve(CONSUME_CN);
+    if (!Files.isRegularFile(bundles)) {
+      missing.add(bundles);
+    }
+    if (!Files.isRegularFile(items)) {
+      missing.add(items);
+    }
+    return List.copyOf(missing);
+  }
+
+  public static void requirePointSources(Path database) {
+    var missing = missingPointSources(database);
+    if (!missing.isEmpty()) {
+      throw new IllegalStateException("Missing ParallelMaze point sources: " + missing);
+    }
+  }
+
+  public static Map<String, Points> readPointsStrict(Path database) throws Exception {
+    return readPoints(database, StageXml.newReader(), true);
   }
 
   private static Map<Integer, Step> steps(StageNode root) {
@@ -90,12 +127,17 @@ final class ParallelMazeReader {
     }
   }
 
-  private static Map<String, Points> readPoints(Path database, StageXml parser) throws Exception {
-    var bundles = database.resolve("Item/ItemBundleDropInfo.xml");
-    var items = database.resolve("Item/Consume_CN.xml");
-    if (!Files.isRegularFile(bundles) || !Files.isRegularFile(items)) {
+  private static Map<String, Points> readPoints(Path database, StageXml parser, boolean strict)
+      throws Exception {
+    var missing = missingPointSources(database);
+    if (!missing.isEmpty()) {
+      if (strict) {
+        throw new IllegalStateException("Missing ParallelMaze point sources: " + missing);
+      }
       return Map.of();
     }
+    var bundles = database.resolve(BUNDLE_DROP_INFO);
+    var items = database.resolve(CONSUME_CN);
     var itemPoints = verifiedPoints(parser.parse(items).root());
     var result = new LinkedHashMap<String, Points>();
     for (var row : children(parser.parse(bundles).root(), "item")) {
