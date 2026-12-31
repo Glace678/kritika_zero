@@ -61,6 +61,62 @@ public final class TrainingLabLayout {
     return RIG.size();
   }
 
+  static void checkFrameCount(int count) {
+    if (count != SWEEPS.size()) {
+      throw new IllegalArgumentException("Expected exactly " + SWEEPS.size() + " frames");
+    }
+  }
+
+  static void checkShardCount(int count) {
+    if (count != EXPECTED_SHARDS) {
+      throw new IllegalArgumentException("Expected exactly " + EXPECTED_SHARDS + " shards");
+    }
+  }
+
+  static void checkRecordedFrame(int index, long tick, int kind, int joint, int pieces) {
+    boolean valid = switch (index) {
+      case 0 -> tick == FIRST_TICK && kind == Kind.PROP.ordinal() && pieces == 0;
+      case 1 -> tick == SECOND_TICK && kind == Kind.PROP.ordinal() && pieces == EXPECTED_SHARDS;
+      case 2 -> tick == CLEARANCE_TICK && kind == Kind.MISS.ordinal() && pieces == EXPECTED_SHARDS;
+      case 3 -> tick == FOLLOW_THROUGH_TICK && kind == Kind.RIG.ordinal()
+          && joint == 1 && pieces == EXPECTED_SHARDS;
+      default -> false;
+    };
+    if (!valid) {
+      throw new IllegalArgumentException("Unexpected authored scene contact sequence");
+    }
+  }
+
+  static double checkClosedManifoldVolume(List<Vector> points, List<Face> faces) {
+    HashSet<Long> halfEdges = new HashSet<>(faces.size() * 4);
+    double signedVolume = 0.0;
+    for (Face face : faces) {
+      addDirectedHalfEdge(halfEdges, face.a(), face.b());
+      addDirectedHalfEdge(halfEdges, face.b(), face.c());
+      addDirectedHalfEdge(halfEdges, face.c(), face.a());
+      signedVolume += determinant(points, face) / 6.0;
+    }
+    for (long edge : halfEdges) {
+      int from = (int) (edge >>> 32);
+      int to = (int) edge;
+      if (!halfEdges.contains(halfEdgeKey(to, from))) {
+        throw new IllegalArgumentException("Open or non-oriented manifold shard");
+      }
+    }
+    if (!Double.isFinite(signedVolume) || signedVolume <= 0.0) {
+      throw new IllegalArgumentException("Non-positive oriented shard volume");
+    }
+    return signedVolume;
+  }
+
+  static void checkTotalShardVolume(double totalVolume) {
+    double expectedVolume = 8.0 * LAB.half().x() * LAB.half().y() * LAB.half().z();
+    double relError = Math.abs(totalVolume - expectedVolume) / expectedVolume;
+    if (!Double.isFinite(totalVolume) || relError >= VOLUME_REL_TOLERANCE) {
+      throw new IllegalArgumentException("Authored scene total shard volume mismatch");
+    }
+  }
+
   static void checkContact(int kind, int joint, int pieces, int prevPieces, int shardCount) {
     if (kind < 0 || kind > 3) {
       throw new IllegalArgumentException("invalid contact kind");
@@ -170,16 +226,13 @@ public final class TrainingLabLayout {
   }
 
   private static void verifyContacts(List<Contact> contacts) {
-    Contact first = contacts.getFirst();
-    Contact second = contacts.get(1);
-    Contact clear = contacts.get(2);
-    Contact finalHit = contacts.getLast();
-    if (first.tick() != FIRST_TICK || second.tick() != SECOND_TICK || first.kind() != Kind.PROP
-        || second.kind() != Kind.PROP || first.fragments() != 0 || second.fragments() != EXPECTED_SHARDS
-        || clear.tick() != CLEARANCE_TICK || clear.kind() != Kind.MISS || clear.fragments() != EXPECTED_SHARDS
-        || finalHit.tick() != FOLLOW_THROUGH_TICK || finalHit.kind() != Kind.RIG
-        || finalHit.joint() != 1 || finalHit.fragments() != EXPECTED_SHARDS) {
-      throw new IllegalStateException("Unexpected authored scene contact sequence");
+    try {
+      for (int i = 0; i < contacts.size(); i++) {
+        Contact c = contacts.get(i);
+        checkRecordedFrame(i, c.tick(), c.kind().ordinal(), c.joint(), c.fragments());
+      }
+    } catch (IllegalArgumentException invalid) {
+      throw new IllegalStateException(invalid.getMessage(), invalid);
     }
   }
 
@@ -208,42 +261,20 @@ public final class TrainingLabLayout {
   }
 
   private static void verifyShards(List<Shard> shards) {
-    double totalVolume = 0.0;
-    for (Shard shard : shards) {
-      totalVolume += verifyClosedShardVolume(shard);
-    }
-    double expectedVolume = 8.0 * LAB.half().x() * LAB.half().y() * LAB.half().z();
-    double relError = Math.abs(totalVolume - expectedVolume) / expectedVolume;
-    if (!Double.isFinite(totalVolume) || relError >= VOLUME_REL_TOLERANCE) {
-      throw new IllegalStateException("Authored scene total shard volume mismatch");
-    }
-  }
-
-  private static double verifyClosedShardVolume(Shard shard) {
-    HashSet<Long> halfEdges = new HashSet<>(shard.faces().size() * 4);
-    double signedVolume = 0.0;
-    for (Face face : shard.faces()) {
-      addHalfEdge(halfEdges, face.a(), face.b());
-      addHalfEdge(halfEdges, face.b(), face.c());
-      addHalfEdge(halfEdges, face.c(), face.a());
-      signedVolume += determinant(shard, face) / 6.0;
-    }
-    for (long edge : halfEdges) {
-      int from = (int) (edge >>> 32);
-      int to = (int) edge;
-      if (!halfEdges.contains(halfEdgeKey(to, from))) {
-        throw new IllegalStateException("Open or non-oriented manifold shard");
+    try {
+      double totalVolume = 0.0;
+      for (Shard shard : shards) {
+        totalVolume += checkClosedManifoldVolume(shard.points(), shard.faces());
       }
+      checkTotalShardVolume(totalVolume);
+    } catch (IllegalArgumentException invalid) {
+      throw new IllegalStateException(invalid.getMessage(), invalid);
     }
-    if (!Double.isFinite(signedVolume) || signedVolume <= 0.0) {
-      throw new IllegalStateException("Non-positive oriented shard volume");
-    }
-    return signedVolume;
   }
 
-  private static void addHalfEdge(HashSet<Long> halfEdges, int from, int to) {
+  private static void addDirectedHalfEdge(HashSet<Long> halfEdges, int from, int to) {
     if (!halfEdges.add(halfEdgeKey(from, to))) {
-      throw new IllegalStateException("Duplicate directed half-edge in shard");
+      throw new IllegalArgumentException("Duplicate directed half-edge in shard");
     }
   }
 
@@ -251,10 +282,10 @@ public final class TrainingLabLayout {
     return (((long) from) << 32) | (to & 0xffffffffL);
   }
 
-  private static double determinant(Shard shard, Face face) {
-    Vector a = shard.points().get(face.a());
-    Vector b = shard.points().get(face.b());
-    Vector c = shard.points().get(face.c());
+  private static double determinant(List<Vector> points, Face face) {
+    Vector a = points.get(face.a());
+    Vector b = points.get(face.b());
+    Vector c = points.get(face.c());
     return a.x() * (b.y() * c.z() - b.z() * c.y())
         + a.y() * (b.z() * c.x() - b.x() * c.z())
         + a.z() * (b.x() * c.y() - b.y() * c.x());
