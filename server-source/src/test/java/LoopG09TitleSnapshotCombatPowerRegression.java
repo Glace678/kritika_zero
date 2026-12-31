@@ -24,6 +24,7 @@ import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
 import org.jfzr.feature.Phase3Gear;
+import org.jfzr.feature.TitleLifecycle;
 import org.jfzr.feature.TitleSelection;
 import org.jfzr.game.StageCombatPowerCalculator;
 import org.jfzr.protocol.OpcodeHash;
@@ -220,7 +221,10 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
       //    (e) Overflow clamp on huge duration.
       long clamped =
           TitleSelection.renewAt(db, 1L, "Title_Timed", Long.MAX_VALUE, timedExpiry + 600L);
-      check(clamped == Long.MAX_VALUE, "renewal addition must clamp instead of overflowing");
+      check(
+          clamped == TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC && clamped * 1000L > 0L,
+          "renewal addition must clamp to TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC without"
+              + " overflowing millis");
       //    (f) Upgrading timed title to permanent with duration=0.
       long upgraded = TitleSelection.renewAt(db, 1L, "Title_Timed", 0L, timedExpiry + 600L);
       check(upgraded == 0L, "duration=0 renewal must upgrade timed title to permanent");
@@ -803,7 +807,8 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
         normalMicros > 0L && normalMicros < permMicros,
         "normal future epochSec must yield finite positive micros below permanent upper bound");
 
-    // Saturated renewal (Long.MAX_VALUE) must project safely through 8002 and 0x23b5.
+    // Saturated renewal (TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC) must project safely through 8002
+    // and 0x23b5.
     Path saturatedDbPath = tempDir.resolve("saturated-expiry.db");
     long now = 1_760_000_000L;
     try (Database db = openSoloDb(saturatedDbPath)) {
@@ -815,7 +820,9 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
               + (now + 3600L)
               + ")");
       long saturated = TitleSelection.renewAt(db, 1L, "Title_Timed", Long.MAX_VALUE, now);
-      check(saturated == Long.MAX_VALUE, "renewAt must saturate to Long.MAX_VALUE");
+      check(
+          saturated == TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC,
+          "renewAt must saturate to TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC");
       TitleSelection.setAt(db, 1L, 0, "Title_Timed", now);
 
       var selectedWire = RoleSnapshotProjector.selectedTitleValuesAt(db, 1L, now);
