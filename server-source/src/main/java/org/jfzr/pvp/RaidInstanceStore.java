@@ -333,7 +333,8 @@ final class RaidInstanceStore {
     }
   }
 
-  private record MemberReadiness(int characterId, boolean ready, boolean inWaitingVillage) {}
+  private record MemberReadiness(
+      int characterId, boolean ready, boolean inWaitingVillage, boolean delayed) {}
 
   static boolean startRaid(
       Connection conn, int raidSerial, int actorId, String weekKey, long now) throws SQLException {
@@ -442,6 +443,17 @@ final class RaidInstanceStore {
     }
     boolean checkNonLeaderReady = members.size() > 1;
     for (MemberReadiness member : members) {
+      if (member.delayed()) {
+        return RaidInstanceService.RaidActionResult.fail(
+            raidSerial, RaidInstanceService.COND_INVALID_STATE,
+            "Member " + member.characterId() + " is delayed");
+      }
+      RaidInstanceService.RaidActionResult entryCheck = validateEntryRequirements(
+          conn, member.characterId(), region, RaidInstanceService.EntryPolicy.STRICT);
+      if (!entryCheck.success()) {
+        return RaidInstanceService.RaidActionResult.fail(
+            raidSerial, entryCheck.conditionResult(), entryCheck.message());
+      }
       if (isLockedOut(conn, member.characterId(), region, weekKey)) {
         return RaidInstanceService.RaidActionResult.fail(
             raidSerial, RaidInstanceService.COND_MEMBER_LOCKED_OUT,
@@ -473,13 +485,14 @@ final class RaidInstanceStore {
   private static List<MemberReadiness> loadMemberReadiness(Connection conn, int raidSerial)
       throws SQLException {
     List<MemberReadiness> members = new ArrayList<>();
-    String sql = "SELECT character_id, is_ready, in_waiting_village FROM raid_member "
+    String sql = "SELECT character_id, is_ready, in_waiting_village, is_delayed FROM raid_member "
         + "WHERE raid_serial=? ORDER BY joined_at ASC, character_id ASC";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          members.add(new MemberReadiness(rs.getInt(1), rs.getInt(2) != 0, rs.getInt(3) != 0));
+          members.add(new MemberReadiness(
+              rs.getInt(1), rs.getInt(2) != 0, rs.getInt(3) != 0, rs.getInt(4) != 0));
         }
       }
     }
@@ -538,10 +551,24 @@ final class RaidInstanceStore {
       }
     }
     String resetSql = "UPDATE raid_member SET damage_dealt=0, is_ready=0, in_waiting_village=0, "
-        + "member_state=1 WHERE raid_serial=?";
+        + "member_state=1, is_delayed=0, logout_time_ms=0 WHERE raid_serial=?";
     try (PreparedStatement ps = conn.prepareStatement(resetSql)) {
       ps.setInt(1, raidSerial);
       ps.executeUpdate();
+    }
+    if (PvpMatchService.hasTable(conn, "raid_stage_state")) {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "DELETE FROM raid_stage_state WHERE raid_serial=?")) {
+        ps.setInt(1, raidSerial);
+        ps.executeUpdate();
+      }
+    }
+    if (PvpMatchService.hasTable(conn, "raid_kick_vote")) {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "DELETE FROM raid_kick_vote WHERE raid_serial=?")) {
+        ps.setInt(1, raidSerial);
+        ps.executeUpdate();
+      }
     }
     return true;
   }
@@ -1100,8 +1127,9 @@ final class RaidInstanceStore {
   static boolean updateRaidMeta(
       Connection conn, int raidSerial, int leaderId, String title, boolean isRecruit, long now)
       throws SQLException {
+    String stateFilter = isRecruit ? "state='RECRUITING'" : "state IN ('RECRUITING','IN_PROGRESS')";
     String sql = "UPDATE raid_instance SET title=?, is_recruit=?, updated_at=? "
-        + "WHERE raid_serial=? AND leader_id=? AND state IN ('RECRUITING','IN_PROGRESS')";
+        + "WHERE raid_serial=? AND leader_id=? AND " + stateFilter;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, title);
       ps.setInt(2, isRecruit ? 1 : 0);
@@ -1135,11 +1163,13 @@ final class RaidInstanceStore {
   static long changeLeaderByTarget(
       Connection conn, int raidSerial, int actorLeaderId, long targetIdOrAccount, long now)
       throws SQLException {
-    if (!isLeader(conn, raidSerial, actorLeaderId)) {
+    RaidStateInfo stateInfo = loadRaidStateInfo(conn, raidSerial);
+    if (stateInfo == null || stateInfo.leaderId() != actorLeaderId
+        || (!"RECRUITING".equals(stateInfo.state()) && !"IN_PROGRESS".equals(stateInfo.state()))) {
       return 0L;
     }
     String sql = "SELECT character_id, account_id FROM raid_member WHERE raid_serial=? "
-        + "AND (account_id=? OR character_id=?) AND character_id<>? LIMIT 1";
+        + "AND (account_id=? OR character_id=?) AND character_id<>? AND is_delayed=0 LIMIT 1";
     int nextChar = 0;
     long nextAcc = 0L;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -1205,7 +1235,12 @@ final class RaidInstanceStore {
   static LeaveOutcome leaveRaidWithOutcome(
       Connection conn, int raidSerial, int characterId, long now) throws SQLException {
     RaidStateInfo stateInfo = loadRaidStateInfo(conn, raidSerial);
-    boolean wasLeader = stateInfo != null && stateInfo.leaderId() == characterId;
+    if (stateInfo == null
+        || "CLEARED".equals(stateInfo.state())
+        || "DISBANDED".equals(stateInfo.state())) {
+      return new LeaveOutcome(false, 0L);
+    }
+    boolean wasLeader = stateInfo.leaderId() == characterId;
     int removed;
     try (PreparedStatement ps = conn.prepareStatement(
         "DELETE FROM raid_member WHERE raid_serial=? AND character_id=?")) {
@@ -1489,16 +1524,7 @@ final class RaidInstanceStore {
   static boolean editRaid(
       Connection conn, int raidSerial, int leaderId, String title, boolean isRecruit, long now)
       throws SQLException {
-    String sql = "UPDATE raid_instance SET title=?, is_recruit=?, updated_at=? "
-        + "WHERE raid_serial=? AND leader_id=? AND state IN ('RECRUITING','IN_PROGRESS')";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, title);
-      ps.setInt(2, isRecruit ? 1 : 0);
-      ps.setLong(3, now);
-      ps.setInt(4, raidSerial);
-      ps.setInt(5, leaderId);
-      return ps.executeUpdate() == 1;
-    }
+    return updateRaidMeta(conn, raidSerial, leaderId, title, isRecruit, now);
   }
 
   static boolean setMemberParty(Connection conn, int raidSerial, int targetId, int partyIndex)
