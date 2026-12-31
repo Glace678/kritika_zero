@@ -187,9 +187,11 @@ public final class PvpScoreBoardQueries {
     if (!PvpMatchService.hasTable(conn, "pvp_player_rating")) {
       return new int[] {0, 0};
     }
+    int seasonId = PvpMatchService.activeSeasonId(conn);
     try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT streak, wins FROM pvp_player_rating WHERE character_id=?")) {
-      ps.setInt(1, characterId);
+        "SELECT streak, wins FROM pvp_player_rating WHERE season_id=? AND character_id=?")) {
+      ps.setInt(1, seasonId);
+      ps.setInt(2, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? new int[] {Math.max(0, rs.getInt(1)), Math.max(0, rs.getInt(2))}
             : new int[] {0, 0};
