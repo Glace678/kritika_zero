@@ -163,6 +163,8 @@ public final class FairPlayReportBridge {
     volatile Signal lastSignal = Signal.OK;
   }
 
+  private record ResourceSample(long atMs, long delta) {}
+
   private static final class SessionState {
     MovementConsistencyValidator movement;
     ServerPhysicsWorld physicsWorld;

@@ -16,6 +16,7 @@ public final class CombatConsistencyValidator {
   public static final long DEFAULT_JITTER_GRACE_MS = 120L;
   public static final long DEFAULT_DEBT_LIMIT_MS = 1_000L;
   public static final long DEFAULT_DEBT_WINDOW_MS = 10_000L;
+  private static final long DEFAULT_COOLDOWN_JITTER_MS = 80L;
   private static final double MAX_GRACE_COOLDOWN_RATIO = 0.4;
 
   private record DebtEntry(long at, long debt) {}
@@ -115,14 +116,14 @@ public final class CombatConsistencyValidator {
       long baseGrace =
           maxJitterGraceMs > 0L
               ? Math.min(maxJitterGraceMs, (long) (cooldown * MAX_GRACE_COOLDOWN_RATIO))
-              : 0L;
+              : Math.min(DEFAULT_COOLDOWN_JITTER_MS, cooldown / 10L);
       long effectiveGrace = Math.max(baseGrace, jitterToleranceMs);
       if (early > effectiveGrace || (maxEarlyDebtMs > 0L && exceedsDebtBudget(skill, at, early))) {
         return issue(COOLDOWN, 60, early, effectiveGrace);
       }
     }
 
-    long anchor = Math.max(expected, at);
+    long anchor = Math.max(at, expected);
     if (anchor > Long.MAX_VALUE - cooldown) {
       return issue(RESOURCE, 65, cost, energy);
     }
