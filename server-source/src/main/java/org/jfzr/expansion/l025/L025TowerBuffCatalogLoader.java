@@ -1,7 +1,7 @@
-// 【模块职责】解析混沌之塔 Buff 配置 XML，并对脚本型与延迟型 Buff 做显式白名单映射与结构化记录。
+// 【模块职责】解析混沌之塔 Buff 配置 XML，按 (BuffId, Level) 复合键索引并对脚本型与延迟型 Buff 做结构化分类。
 // 【上游入口与下游输出】供 L025TowerBuffPoolStore.loadCatalog 调用；读取 ChaosTowerInfo/StageBuff/StatusDeltaInfo XML。
-// 【线程模型与不变量】无共享可变状态，每次加载构建独立安全 XML 解析器，禁止外部 DTD/Schema。
-// 【安全修改指南（供人类与轻量 AI 阅读）】禁止静默丢弃脚本或延迟 Buff；变更后运行 L025HiddenFloorAndBuffPoolTest。
+// 【线程模型与不变量】无共享可变状态，每次加载构建独立安全 XML 解析器；复合键冲突显式记录且同 BuffId 按等级确定性排序。
+// 【安全修改指南（供人类与轻量 AI 阅读）】禁止静默覆盖同 BuffId 多等级条目或丢弃脚本/延迟 Buff；变更后运行 L025HiddenFloorAndBuffPoolTest。
 
 package org.jfzr.expansion.l025;
 
@@ -9,17 +9,24 @@ import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.SplittableRandom;
 import java.util.TreeMap;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.jfzr.expansion.l025.L025TowerBuffPoolStore.BuffCatalog;
 import org.jfzr.expansion.l025.L025TowerBuffPoolStore.BuffEntry;
+import org.jfzr.expansion.l025.L025TowerBuffPoolStore.BuffKey;
 import org.jfzr.expansion.l025.L025TowerBuffPoolStore.BuffKind;
+import org.jfzr.expansion.l025.L025TowerBuffPoolStore.DuplicateBuffConflict;
 import org.w3c.dom.Element;
 import org.xml.sax.InputSource;
 
@@ -55,16 +62,53 @@ final class L025TowerBuffCatalogLoader {
       Map<Integer, List<String>> floorPools,
       Map<String, Element> stageBuffs,
       Map<String, Element> statusDeltas) {
-    Map<String, BuffEntry> entries = new HashMap<>();
+    Map<BuffKey, BuffEntry> byKey = new TreeMap<>();
     List<BuffEntry> unsupported = new ArrayList<>();
+    List<DuplicateBuffConflict> conflicts = new ArrayList<>();
     for (Element row : children(child(cfg, "BuffTable"), "item")) {
       BuffEntry entry = classifyBuffRow(row, stageBuffs, statusDeltas);
-      entries.put(entry.buffId(), entry);
+      BuffKey key = entry.key();
+      BuffEntry existing = byKey.putIfAbsent(key, entry);
+      if (existing != null) {
+        conflicts.add(new DuplicateBuffConflict(key, existing, entry));
+        continue;
+      }
       if (entry.kind() == BuffKind.RECORDED_UNSUPPORTED) {
         unsupported.add(entry);
       }
     }
-    return new BuffCatalog(Map.copyOf(floorPools), Map.copyOf(entries), List.copyOf(unsupported));
+    Map<String, List<BuffEntry>> byBuffId = groupByBuffIdSorted(byKey);
+    Map<String, BuffEntry> primaryByBuffId = buildPrimaryByBuffId(byBuffId);
+    return new BuffCatalog(
+        Map.copyOf(floorPools),
+        Collections.unmodifiableMap(new LinkedHashMap<>(byKey)),
+        byBuffId,
+        primaryByBuffId,
+        List.copyOf(unsupported),
+        List.copyOf(conflicts));
+  }
+
+  private static Map<String, List<BuffEntry>> groupByBuffIdSorted(Map<BuffKey, BuffEntry> byKey) {
+    Map<String, List<BuffEntry>> grouped = new TreeMap<>();
+    for (BuffEntry entry : byKey.values()) {
+      grouped.computeIfAbsent(entry.buffId(), unused -> new ArrayList<>()).add(entry);
+    }
+    Map<String, List<BuffEntry>> immutable = new LinkedHashMap<>();
+    for (var item : grouped.entrySet()) {
+      immutable.put(item.getKey(), List.copyOf(item.getValue()));
+    }
+    return Collections.unmodifiableMap(immutable);
+  }
+
+  private static Map<String, BuffEntry> buildPrimaryByBuffId(
+      Map<String, List<BuffEntry>> byBuffId) {
+    Map<String, BuffEntry> primary = new LinkedHashMap<>();
+    for (var item : byBuffId.entrySet()) {
+      if (!item.getValue().isEmpty()) {
+        primary.put(item.getKey(), item.getValue().get(0));
+      }
+    }
+    return Collections.unmodifiableMap(primary);
   }
 
   private static BuffEntry classifyBuffRow(
@@ -75,11 +119,12 @@ final class L025TowerBuffCatalogLoader {
     double start = parseDouble(val(row, "StartTime"), 0.0);
     double duration = parseDouble(val(row, "Duration"), -1.0);
     Map<String, Double> deltas = extractDeltas(stageBuffs.get(id), lv, statusDeltas);
+    boolean validStart = Double.isFinite(start) && start >= 0.0;
     boolean validDuration =
         Double.isFinite(duration)
             && (duration == -1.0 || (duration > 0.0 && duration <= MAX_DURATION_SECONDS));
 
-    if (!validDuration || deltas.isEmpty()) {
+    if (!validStart || !validDuration || deltas.isEmpty()) {
       return new BuffEntry(
           id, lv, BuffKind.RECORDED_UNSUPPORTED, cond, "", start, duration, Map.of(),
           "MISSING_DEFINITION_OR_INVALID_DURATION");
@@ -230,5 +275,32 @@ final class L025TowerBuffCatalogLoader {
       return fallback;
     }
     return Double.parseDouble(raw);
+  }
+
+  static List<String> deterministicDraw(
+      List<String> eligible, int characterId, String runId, int floor, int count) {
+    List<String> bag = new ArrayList<>(eligible);
+    SplittableRandom rng = new SplittableRandom(deriveSeed(characterId, runId, floor));
+    int target = Math.min(count, bag.size());
+    List<String> chosen = new ArrayList<>(target);
+    for (int i = 0; i < target; i++) {
+      chosen.add(bag.remove(rng.nextInt(bag.size())));
+    }
+    return List.copyOf(chosen);
+  }
+
+  private static long deriveSeed(int characterId, String runId, int floor) {
+    try {
+      MessageDigest md = MessageDigest.getInstance("SHA-256");
+      byte[] digest =
+          md.digest((characterId + "|" + runId + "|" + floor).getBytes(StandardCharsets.UTF_8));
+      long seed = 0L;
+      for (int i = 0; i < 8; i++) {
+        seed = (seed << 8) | (digest[i] & 0xFFL);
+      }
+      return seed;
+    } catch (NoSuchAlgorithmException ex) {
+      throw new IllegalStateException("SHA-256 unavailable", ex);
+    }
   }
 }
