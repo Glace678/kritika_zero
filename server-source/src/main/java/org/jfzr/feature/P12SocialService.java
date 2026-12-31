@@ -6,15 +6,10 @@
 
 package org.jfzr.feature;
 
-import static org.jfzr.feature.TradeEscrowBook.QUANTITIES;
-
-import static org.jfzr.feature.TradeEscrowBook.TRADES_BY_ID;
-
 import java.util.Collection;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.economy.zenith.TradeWire;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.Packet;
@@ -226,14 +221,15 @@ public final class P12SocialService {
       TradeOfferEdits.handleTradeBegin(stateDao, partyId, actorName, packet.body(), overrides);
       return;
     }
-    String tradeId = TradeEscrowBook.resolveTradeIdForSession(stateDao, partyId, actorName);
     if (opcode == OP_TRADE_ANSWER) {
-      TradeOfferEdits.handleTradeAnswer(stateDao, partyId, tradeId, packet.body(), overrides);
+      String pendingId = TradeEscrowBook.resolvePendingTradeIdForTarget(stateDao, partyId, actorName);
+      TradeOfferEdits.handleTradeAnswer(stateDao, partyId, actorName, pendingId, packet.body(), overrides);
       return;
     }
+    String tradeId = TradeEscrowBook.resolveTradeIdForSession(stateDao, partyId, actorName);
     if (opcode == OP_TRADE_PUT_ITEM) {
       boolean strict = P12StockSaveBridge.hasStockOwner(stateDao, partyId);
-      handleTradePutItem(stateDao, partyId, tradeId, packet.body(), strict, overrides);
+      TradeOfferEdits.handleTradePutItem(stateDao, partyId, tradeId, packet.body(), strict, overrides);
       return;
     }
     if (opcode == OP_TRADE_PUT_GOLD) {
@@ -241,6 +237,9 @@ public final class P12SocialService {
       return;
     }
     boolean strict = P12StockSaveBridge.hasStockOwner(stateDao, partyId);
+    if (opcode == OP_TRADE_CANCEL && tradeId.isEmpty()) {
+      tradeId = TradeEscrowBook.resolvePendingTradeIdForTarget(stateDao, partyId, actorName);
+    }
     TradeSettlements.handleTradeConfirmOrCancel(
         stateDao, actorName, tradeId, opcode, partyId, strict, packet.body(), overrides);
   }
@@ -422,43 +421,6 @@ public final class P12SocialService {
     return reader.u32();
   }
 
-  private static void handleTradePutItem(P12WaveStateDao stateDao, int partyId, String tradeId,
-      byte[] body, boolean strict, Map<String, Object> overrides) {
-    long itemUid = readItemUid(stateDao, body, partyId, strict);
-    if (itemUid <= 0L || tradeId == null || tradeId.isEmpty()) {
-      overrides.put("Result", 1);
-      return;
-    }
-    TradeEscrowState[] snapshot = new TradeEscrowState[1];
-    TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
-      boolean isParticipant = partyId == existing.initiatorId()
-          || (existing.partnerId() > 0 && partyId == existing.partnerId());
-      boolean editable = "OPEN".equals(existing.status()) || "ESCROW".equals(existing.status());
-      if (!isParticipant || !editable) {
-        overrides.put("Result", 1);
-        return existing;
-      }
-      boolean isPartner = existing.partnerId() != 0 && partyId == existing.partnerId();
-      if ((isPartner && existing.itemsA().contains(itemUid))
-          || (!isPartner && existing.itemsB().contains(itemUid))) {
-        overrides.put("Result", 1);
-        return existing;
-      }
-      if (strict) {
-        int quantity = P12WireDecoders.readIntAt(body, 12);
-        QUANTITIES.computeIfAbsent(id, unused -> new ConcurrentHashMap<>()).put(itemUid, quantity);
-      }
-      TradeEscrowState updated = TradeOfferEdits.appendEscrowItem(existing, isPartner, itemUid);
-      snapshot[0] = updated;
-      return updated;
-    });
-    if (snapshot[0] == null) {
-      overrides.putIfAbsent("Result", 1);
-      return;
-    }
-    TradeEscrowBook.persistEscrow(stateDao, snapshot[0]);
-  }
-
   private static void handleGuild(P12WaveStateDao stateDao, int characterId, Session clientSession,
       String systemName, Packet packet, Map<String, Object> overrides) {
     int opcode = packet.opcode();
@@ -483,44 +445,5 @@ public final class P12SocialService {
       return;
     }
     org.jfzr.pvp.PvpMatchService.handlePacket(stateDao, characterId, clientSession, packet, overrides);
-  }
-
-  private static long readItemUid(
-      P12WaveStateDao stateDao, byte[] body, int characterId, boolean strict) {
-    if (strict) {
-      if (body == null || body.length != 16 || P12WireDecoders.readIntAt(body, 12) <= 0) {
-        return -1;
-      }
-      int tab = P12WireDecoders.readIntAt(body, 4);
-      int slot = P12WireDecoders.readIntAt(body, 8);
-      if (tab < 0 || tab > 65535 || slot < 0 || slot > 4095) {
-        return -1;
-      }
-      return P12StockSaveBridge.resolveStockItemUidBySlot(stateDao, characterId, tab, slot);
-    }
-    // Isolated compatibility mode without any stock owner has no inventory to mutate.
-    if (body == null) {
-      return (long) characterId * 100L + 1L;
-    }
-    if (body.length >= 16) {
-      int itemTab = P12WireDecoders.readIntAt(body, 4) & 0xFFFF;
-      int itemSlot = P12WireDecoders.readIntAt(body, 8) & 0xFFFF;
-      long stockUid =
-          P12StockSaveBridge.resolveStockItemUidBySlot(stateDao, characterId, itemTab, itemSlot);
-      if (stockUid > 0L) {
-        return stockUid;
-      }
-      return (((long) Math.max(1, characterId)) << 32) | (((long) itemTab) << 16)
-          | Integer.toUnsignedLong(itemSlot);
-    }
-    if (body.length >= 8) {
-      long uid = new PacketReader(body).u64();
-      return uid > 0L ? uid : (long) characterId * 100L + 1L;
-    }
-    if (body.length >= 4) {
-      long uid = new PacketReader(body).u32();
-      return uid > 0L ? uid : (long) characterId * 100L + 1L;
-    }
-    return (long) characterId * 100L + 1L;
   }
 }

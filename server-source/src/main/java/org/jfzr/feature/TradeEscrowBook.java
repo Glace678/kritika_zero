@@ -26,13 +26,7 @@ import java.util.stream.Collectors;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Set;
 import java.util.WeakHashMap;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.stream.Collectors;
-import org.jfzr.data.dao.P12WaveStateDao;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import static org.jfzr.feature.P12SocialService.TradeEscrowState;
@@ -65,11 +59,11 @@ public final class TradeEscrowBook {
   static final ConcurrentHashMap<String, Integer> FIRST_APPROVER = new ConcurrentHashMap<>();
   static final ConcurrentHashMap<String, Long> OFFER_UPDATED_MS = new ConcurrentHashMap<>();
   static final ConcurrentHashMap<String, Integer> OFFER_VERSION = new ConcurrentHashMap<>();
+  static final ConcurrentHashMap<String, Integer> LOCKED_VERSION = new ConcurrentHashMap<>();
   static final ConcurrentHashMap<String, String> LOCKED_SNAPSHOT_HASH = new ConcurrentHashMap<>();
   static final ConcurrentHashMap<String, ConcurrentHashMap<Long, Integer>> QUANTITIES =
       new ConcurrentHashMap<>();
   static final ConcurrentHashMap<String, P12WaveStateDao> TRADE_DAOS = new ConcurrentHashMap<>();
-  private static final ThreadLocal<ResolvedSessionActor> RESOLVED_ACTOR = new ThreadLocal<>();
 
   private static final String[][] EXT_META_QUERIES = {
       {"character_item_enchants",
@@ -87,8 +81,6 @@ public final class TradeEscrowBook {
       {"solo_enhance_blessing",
           "SELECT misses FROM solo_enhance_blessing WHERE instance_id=? AND character_id=?"},
   };
-
-  private record ResolvedSessionActor(String tradeId, int partyId) {}
 
   private record ItemDigestRow(
       long rowId, long canonicalUid, String itemId, long itemRowId, String grade, int stackCount,
@@ -167,6 +159,7 @@ public final class TradeEscrowBook {
       return;
     }
     FIRST_APPROVER.remove(tradeId);
+    LOCKED_VERSION.remove(tradeId);
     LOCKED_SNAPSHOT_HASH.remove(tradeId);
     OFFER_UPDATED_MS.put(tradeId, System.currentTimeMillis());
   }
@@ -175,6 +168,7 @@ public final class TradeEscrowBook {
     FIRST_APPROVER.remove(escrow.tradeId());
     OFFER_UPDATED_MS.remove(escrow.tradeId());
     OFFER_VERSION.remove(escrow.tradeId());
+    LOCKED_VERSION.remove(escrow.tradeId());
     LOCKED_SNAPSHOT_HASH.remove(escrow.tradeId());
     QUANTITIES.remove(escrow.tradeId());
     TRADE_DAOS.remove(escrow.tradeId());
@@ -377,6 +371,9 @@ public final class TradeEscrowBook {
     for (String tradeId : idSet) {
       FIRST_APPROVER.remove(tradeId);
       OFFER_UPDATED_MS.remove(tradeId);
+      OFFER_VERSION.remove(tradeId);
+      LOCKED_VERSION.remove(tradeId);
+      LOCKED_SNAPSHOT_HASH.remove(tradeId);
       QUANTITIES.remove(tradeId);
       TRADE_DAOS.remove(tradeId);
       TRADE_TOUCHED_MS.remove(tradeId);
@@ -435,46 +432,49 @@ public final class TradeEscrowBook {
     ensureRecoveredOnce(stateDao);
     String directId = CHAR_TO_TRADE.get(partyId);
     if (directId != null && TRADES_BY_ID.containsKey(directId)) {
-      RESOLVED_ACTOR.set(new ResolvedSessionActor(directId, partyId));
       return directId;
     }
-    String matchedKey = findPendingTargetKey(stateDao, partyId, actorName);
-    String pendingId = matchedKey == null ? null : PENDING_BY_TARGET.get(matchedKey);
-    if (pendingId != null) {
-      TradeEscrowState[] joinedHolder = new TradeEscrowState[1];
-      TRADES_BY_ID.computeIfPresent(pendingId, (id, invited) -> {
-        if (!"PENDING".equals(invited.status()) || invited.initiatorId() == partyId
-            || invited.partnerId() != 0) {
-          return invited;
-        }
-        TradeEscrowState joined = new TradeEscrowState(invited.tradeId(), invited.initiatorId(),
-            partyId, invited.targetName(), invited.gold(), invited.dia(), invited.partnerGold(),
-            invited.partnerDia(), invited.itemsA(), invited.itemsB(), "PENDING");
-        joinedHolder[0] = joined;
-        return joined;
-      });
-      if (joinedHolder[0] != null) {
-        PENDING_BY_TARGET.remove(matchedKey, pendingId);
-        CHAR_TO_TRADE.put(partyId, pendingId);
-        RESOLVED_ACTOR.set(new ResolvedSessionActor(pendingId, partyId));
-        return pendingId;
-      }
-    }
-    RESOLVED_ACTOR.remove();
     return "";
   }
 
-  static int consumeResolvedPartyId(String tradeId) {
-    ResolvedSessionActor actor = RESOLVED_ACTOR.get();
-    RESOLVED_ACTOR.remove();
-    if (actor == null || tradeId == null || !tradeId.equals(actor.tradeId())) {
-      return 0;
+  static String resolvePendingTradeIdForTarget(
+      P12WaveStateDao stateDao, int partyId, String actorName) {
+    ensureRecoveredOnce(stateDao);
+    String matchedKey = findPendingTargetKey(stateDao, partyId, actorName);
+    if (matchedKey == null) {
+      return "";
     }
-    return actor.partyId();
+    String pendingId = PENDING_BY_TARGET.get(matchedKey);
+    return pendingId != null && TRADES_BY_ID.containsKey(pendingId) ? pendingId : "";
   }
 
-  static void clearResolvedActor() {
-    RESOLVED_ACTOR.remove();
+  static boolean matchesTargetIdentity(
+      P12WaveStateDao stateDao, int partyId, String actorName, String targetName) {
+    if (targetName == null || targetName.isEmpty()) {
+      return false;
+    }
+    if (actorName != null && !actorName.isEmpty() && targetName.equals(actorName)) {
+      return true;
+    }
+    if (stateDao == null) {
+      return false;
+    }
+    String charName = P12StockSaveBridge.resolveCharacterName(stateDao, partyId);
+    return !charName.isEmpty() && targetName.equals(charName);
+  }
+
+  static boolean hasOtherActiveTrade(int partyId, String tradeId) {
+    String currentId = CHAR_TO_TRADE.get(partyId);
+    return currentId != null && !currentId.equals(tradeId) && TRADES_BY_ID.containsKey(currentId);
+  }
+
+  static void bindPartnerOnAccept(TradeEscrowState opened) {
+    if (opened.targetName() != null && !opened.targetName().isEmpty()) {
+      PENDING_BY_TARGET.remove(opened.targetName(), opened.tradeId());
+    }
+    if (opened.partnerId() > 0) {
+      CHAR_TO_TRADE.put(opened.partnerId(), opened.tradeId());
+    }
   }
 
   private static String findPendingTargetKey(
