@@ -1144,6 +1144,7 @@ public final class P12EconomyService {
     return opcode == OP_LUCKY_CHANGE_NUMBER
         || opcode == OP_LUCKY_DRAW
         || opcode == OP_LUCKY_DRAW_LANTERN
+        || opcode == OP_LUCKY_EVENT_EXPIRED
         || opcode == OP_LUCKY_FIX_AFFIX
         || opcode == OP_LUCKY_REROLL_AFFIX;
   }

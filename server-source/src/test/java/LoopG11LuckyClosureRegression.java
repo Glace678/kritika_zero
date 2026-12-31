@@ -18,6 +18,7 @@ import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12EconomyService;
+import org.jfzr.feature.P12WaveHandlers;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -194,6 +195,7 @@ public final class LoopG11LuckyClosureRegression {
     s.accountId(accountId);
     s.playerSerial(charId * 10);
     s.account(name);
+    s.villageEntry(true);
     return s;
   }
 
@@ -546,6 +548,45 @@ public final class LoopG11LuckyClosureRegression {
       check(queryLong(db, "SELECT gold FROM game_character WHERE id=102") == bobGold - 500L,
           "online 0x42CB deducted 100 gold");
       verifyJournalBalanced(db, 11L, 1400L);
+
+      // 0x57F3 online envelope verification: bare & tampered rejected without mutating event_active
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12BinaryWireCodec.RouteSchema expireRoute =
+          P12BinaryWireCodec.route(P12EconomyService.OP_LUCKY_EVENT_EXPIRED);
+      Map<String, Object> bareExpire = P12WaveHandlers.applyBusinessLogic(
+          dao, onlineBob, expireRoute, new Packet(P12EconomyService.OP_LUCKY_EVENT_EXPIRED, new byte[0]));
+      check(((Number) bareExpire.get("Result")).intValue() == 1,
+          "bare 0x57F3 rejected on online channel");
+      check(queryLong(db, "SELECT event_active FROM e2_lucky_state WHERE character_id=102") == 1L,
+          "bare 0x57F3 does not set event_active=0");
+
+      byte[] badExpire3 = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_EVENT_EXPIRED, new byte[0], 6);
+      badExpire3[badExpire3.length - 1] ^= 0x0F;
+      Map<String, Object> tamperedExpire = P12WaveHandlers.applyBusinessLogic(
+          dao, onlineBob, expireRoute, new Packet(P12EconomyService.OP_LUCKY_EVENT_EXPIRED, badExpire3));
+      check(((Number) tamperedExpire.get("Result")).intValue() == 1,
+          "tampered CRC16 0x57F3 rejected on online channel");
+      check(queryLong(db, "SELECT event_active FROM e2_lucky_state WHERE character_id=102") == 1L,
+          "tampered CRC16 0x57F3 does not set event_active=0");
+
+      byte[] okExpire3 = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_EVENT_EXPIRED, new byte[0], 6);
+      Map<String, Object> validExpire = P12WaveHandlers.applyBusinessLogic(
+          dao, onlineBob, expireRoute, new Packet(P12EconomyService.OP_LUCKY_EVENT_EXPIRED, okExpire3));
+      check(((Number) validExpire.get("Result")).intValue() == 0,
+          "valid 3-byte online 0x57F3 accepted");
+      check(queryLong(db, "SELECT event_active FROM e2_lucky_state WHERE character_id=102") == 0L,
+          "valid 3-byte online 0x57F3 sets event_active=0");
+      check(queryLong(db, "SELECT expired_round_id FROM e2_lucky_affix_state WHERE character_id=102") == 30L,
+          "valid 3-byte online 0x57F3 records expired_round_id=30");
+
+      Map<String, Object> replayExpire = P12WaveHandlers.applyBusinessLogic(
+          dao, onlineBob, expireRoute, new Packet(P12EconomyService.OP_LUCKY_EVENT_EXPIRED, okExpire3));
+      check(((Number) replayExpire.get("Result")).intValue() == 1,
+          "replayed seq=6 online 0x57F3 rejected");
+
+      byte[] postExpirePick7 = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_CHANGE_NUMBER, rawPick4, 7);
+      check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_CHANGE_NUMBER, postExpirePick7)
+          .get("Result")).intValue() == 1, "post-0x57F3 online 0x1D57 rejected");
     } finally {
       ch.finishAndReleaseAll();
     }
