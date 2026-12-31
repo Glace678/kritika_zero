@@ -976,27 +976,24 @@ final class P12EntitlementTransactions {
       return CONSTRAINT_OK;
     }
     var spec = P12EntitlementCatalogGuard.directSpecFor(entitlement.opcode(), row.oidProduct());
-    if (spec == null || spec.targetVipStep() <= 0) {
+    if (spec == null
+        || spec.targetVipStep() < 2
+        || spec.targetVipStep() > FeatureConfig.VIP_STEP_THRESHOLDS.length) {
       return CONSTRAINT_NOT_FOUND;
     }
     if (!TradeModels.tableExists(session.connection, "account_vip")) {
       return CONSTRAINT_VIP_REQUIRED;
     }
-    int currentStep = readAccountVipStep(session.connection, session.buyer.accountId());
+    P12CashShop.VipStepSnapshot snapshot =
+        P12CashShop.inspectAccountVipStep(session.connection, session.buyer.accountId());
+    if (!snapshot.hasActiveVip()) {
+      return CONSTRAINT_VIP_REQUIRED;
+    }
+    int currentStep = snapshot.effectiveCurrentStep();
     if (currentStep >= spec.targetVipStep()) {
       return CONSTRAINT_ALREADY_OWNED;
     }
     return currentStep == spec.targetVipStep() - 1 ? CONSTRAINT_OK : CONSTRAINT_VIP_REQUIRED;
-  }
-
-  private static int readAccountVipStep(Connection connection, long accountId) throws SQLException {
-    try (PreparedStatement stmt =
-        connection.prepareStatement("SELECT vip_step FROM account_vip WHERE account_id = ?")) {
-      stmt.setLong(1, accountId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next() ? rows.getInt(1) : 1;
-      }
-    }
   }
 
   private static int checkBasicAvailability(PrecheckSession session, CatalogProductRow row)
@@ -1140,7 +1137,7 @@ final class P12EntitlementTransactions {
             + " FROM " + table + " WHERE " + keyCol + " = ? LIMIT 1";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       if (offer.directPurchase()) {
-        stmt.setLong(1, offer.oidProduct());
+        stmt.setLong(1, offer.stockOid());
       } else {
         stmt.setString(1, offer.base().productId());
       }
@@ -1551,14 +1548,16 @@ final class P12EntitlementTransactions {
     if (durationMs <= 0L) {
       return expiresAt;
     }
+    if (opcode == P12EconomyService.OP_CASHSHOP_VIP_BOOST) {
+      long accountExpireMs = P12CashShop.readAccountVipBoostExpireMs(connection, accountId);
+      long nowMs = DailyGrants.now().atZone(DailyGrants.ZONE).toInstant().toEpochMilli();
+      long baseMs = Math.max(accountExpireMs, nowMs);
+      return Math.addExact(baseMs, durationMs);
+    }
     long existing = readEntitlementExpiresAt(connection, characterId, entitlementKey);
     if (quotaRule != null) {
       QuotaState quotaState = readQuotaRow(connection, characterId, quotaRule.quotaKey());
       existing = Math.max(existing, quotaState.expiresAt());
-    }
-    if (opcode == P12EconomyService.OP_CASHSHOP_VIP_BOOST) {
-      long accountVipBoostExpMs = P12CashShop.readAccountVipBoostExpireMs(connection, accountId);
-      existing = Math.max(existing, accountVipBoostExpMs);
     }
     return Math.max(existing, now) + durationMs;
   }

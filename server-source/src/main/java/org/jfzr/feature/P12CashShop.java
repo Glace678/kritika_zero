@@ -939,30 +939,99 @@ final class P12CashShop {
     }
   }
 
+  record VipStepSnapshot(
+      boolean hasActiveVip, int currentStep, long currentPoint, boolean hasVipPointColumn) {
+    int effectiveCurrentStep() {
+      return Math.max(currentStep, FeatureConfig.stepFor(currentPoint));
+    }
+  }
+
+  private static LocalDateTime parseExpireOrNull(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return null;
+    }
+    try {
+      return FeaturePackets.parseExpire(raw);
+    } catch (DateTimeParseException invalid) {
+      return null;
+    }
+  }
+
+  static VipStepSnapshot inspectAccountVipStep(Connection conn, long accountId)
+      throws SQLException {
+    if (accountId <= 0L || !TradeModels.tableExists(conn, "account_vip")) {
+      return new VipStepSnapshot(false, 0, 0L, false);
+    }
+    Set<String> cols = P12EntitlementCatalogGuard.loadColumns(conn, "account_vip");
+    boolean hasNoble = cols.contains("noble_ticket_expire");
+    boolean hasMember = cols.contains("membership_expire");
+    boolean hasPoint = cols.contains("vip_point");
+    if (!hasNoble && !hasMember) {
+      return new VipStepSnapshot(false, 0, 0L, hasPoint);
+    }
+    String sql =
+        "SELECT "
+            + (cols.contains("vip_step") ? "COALESCE(vip_step, 0)" : "0")
+            + ", "
+            + (hasPoint ? "COALESCE(vip_point, 0)" : "0")
+            + ", "
+            + (hasNoble ? "COALESCE(noble_ticket_expire, '')" : "''")
+            + ", "
+            + (hasMember ? "COALESCE(membership_expire, '')" : "''")
+            + " FROM account_vip WHERE account_id = ?";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, accountId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return new VipStepSnapshot(false, 0, 0L, hasPoint);
+        }
+        LocalDateTime now = DailyGrants.now();
+        LocalDateTime nobleExp = parseExpireOrNull(rows.getString(3));
+        LocalDateTime memberExp = parseExpireOrNull(rows.getString(4));
+        boolean active =
+            (nobleExp != null && nobleExp.isAfter(now))
+                || (memberExp != null && memberExp.isAfter(now));
+        return new VipStepSnapshot(active, rows.getInt(1), rows.getLong(2), hasPoint);
+      }
+    }
+  }
+
   private static void upgradeVipStepInTx(Connection conn, long accountId, int targetStep)
       throws SQLException {
+    if (targetStep < 2 || targetStep > FeatureConfig.VIP_STEP_THRESHOLDS.length) {
+      throw new BusinessRejectionException("Invalid VIP step-up target");
+    }
     if (!TradeModels.tableExists(conn, "account_vip")) {
       throw new BusinessRejectionException("account_vip unavailable");
     }
-    int currentStep = 1;
-    try (PreparedStatement stmt =
-        conn.prepareStatement("SELECT vip_step FROM account_vip WHERE account_id = ?")) {
-      stmt.setLong(1, accountId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (rows.next()) {
-          currentStep = rows.getInt(1);
-        }
-      }
+    VipStepSnapshot snapshot = inspectAccountVipStep(conn, accountId);
+    if (!snapshot.hasActiveVip()) {
+      throw new BusinessRejectionException("Active VIP required for step-up");
     }
-    if (currentStep != targetStep - 1) {
+    int effectiveCurrentStep = snapshot.effectiveCurrentStep();
+    if (effectiveCurrentStep < 1
+        || effectiveCurrentStep > FeatureConfig.VIP_STEP_THRESHOLDS.length
+        || effectiveCurrentStep != targetStep - 1) {
       throw new BusinessRejectionException("Invalid VIP step-up transition");
     }
-    String sql = "INSERT INTO account_vip(account_id, vip_step) VALUES(?, ?)"
-        + " ON CONFLICT(account_id) DO UPDATE SET vip_step = excluded.vip_step";
+    long minRequiredPoint = FeatureConfig.VIP_STEP_THRESHOLDS[targetStep - 1];
+    long nextPoint =
+        Math.min(FeatureConfig.VIP_POINT_CAP, Math.max(snapshot.currentPoint(), minRequiredPoint));
+    String sql =
+        snapshot.hasVipPointColumn()
+            ? "UPDATE account_vip SET vip_step = ?, vip_point = ? WHERE account_id = ?"
+            : "UPDATE account_vip SET vip_step = ? WHERE account_id = ?";
     try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-      stmt.setLong(1, accountId);
-      stmt.setInt(2, targetStep);
-      stmt.executeUpdate();
+      stmt.setInt(1, targetStep);
+      if (snapshot.hasVipPointColumn()) {
+        stmt.setLong(2, nextPoint);
+        stmt.setLong(3, accountId);
+      } else {
+        stmt.setLong(2, accountId);
+      }
+      if (stmt.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Active VIP required for step-up");
+      }
     }
   }
 
