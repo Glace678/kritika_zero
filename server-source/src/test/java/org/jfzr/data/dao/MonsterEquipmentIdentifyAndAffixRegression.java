@@ -13,6 +13,11 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import org.jfzr.data.Database;
+import org.jfzr.data.MonsterLootMigration;
+import org.jfzr.economy.RepairAndOptionService;
+import org.jfzr.game.PlayerStatusCalculator;
+import org.jfzr.game.WornOptionAudit;
+import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.NpcClassifier;
 
 public final class MonsterEquipmentIdentifyAndAffixRegression {
@@ -35,6 +40,9 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
       verifyMissingIdentifiedColumnDefaultsToSafeUnidentified(tempDir.resolve("case1b_no_col"));
       verifyIdentifiedHighGradeDropRollsSdbAffixes(tempDir.resolve("case2_sdb_affix"));
       verifyIdentifiedWithoutPoolKeepsBaseStatusesOnly(tempDir.resolve("case3_no_pool"));
+      verifyEndToEndReidentifyAndAudit(tempDir.resolve("case4_e2e_reidentify"));
+      verifyLockedOptionReidentifyOnIdentifiedDrop(tempDir.resolve("case4c_locked_reidentify"));
+      verifyLegacyGroundStatusMigrationAddsSourceColumn(tempDir.resolve("case5_legacy_migration"));
       System.out.println("PASS: MonsterEquipmentIdentifyAndAffixRegression all checks passed");
     } finally {
       NpcClassifier.bindDatabase(null);
@@ -300,7 +308,8 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
             + "UNIQUE(character_id,run_id,run_serial))",
         "CREATE TABLE monster_ground_status(loot_id INTEGER NOT NULL REFERENCES"
             + " monster_ground_loot(id) ON DELETE CASCADE,status_key TEXT NOT NULL,"
-            + "value REAL NOT NULL,PRIMARY KEY(loot_id,status_key))");
+            + "value REAL NOT NULL,source TEXT NOT NULL DEFAULT 'monster-loot',"
+            + "PRIMARY KEY(loot_id,status_key))");
     if (seedAttackInEquipLevel) {
       exec(db,
           "INSERT INTO equipment_level_status VALUES(" + (ITEM_LEVEL + 5) + ",'AttackPower',"
@@ -314,6 +323,371 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
       for (String sql : statements) {
         stmt.execute(sql);
       }
+    }
+  }
+
+  private static void verifyEndToEndReidentifyAndAudit(Path dir) throws Exception {
+    Path resDir = Files.createDirectories(dir.resolve("Resource"));
+    writeReidentifySupportResources(resDir);
+    writeIdentifyPoolXml(
+        resDir.resolve("Common/Database"),
+        "(1, 1)",
+        "<item><Id value=\"Critical\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(10, 10)\"/><Probability value=\"1.0\"/></item>",
+        "<item><Id value=\"AttackPower\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(15, 15)\"/><Probability value=\"1.0\"/></item>");
+
+    Path dbPath = dir.resolve("e2e_reidentify.db");
+    try (var db = new Database(dbPath.toString())) {
+      seedE2eReidentifySchema(db);
+      NpcClassifier.bindDatabase(db);
+      var lootDao = new MonsterLootDao(db, new Random(404));
+      var drops = lootDao.death(11L, "run-e2e", "St60", "NORMAL", "sec1", 801, "Boss60", 10f, 0f, 10f);
+      check(drops.size() == 1, "expected 1 identified drop");
+      var drop = drops.get(0);
+      var claim = lootDao.claim(11L, "run-e2e", "sec1", drop.serial());
+      check(claim.result() == 0 && claim.changes().size() == 1, "claim failed: " + claim.result());
+      long instanceId = claim.changes().get(0).item().id();
+      int equipSlot = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE id=" + instanceId);
+
+      // Case A: source split on claim + zero BASE rows + option_choice synced
+      double baseAtk = BASE_WEIGHT * BASE_ATTACK_FACTOR;
+      check(scalar(db, "SELECT count(*) FROM equipment_instance_status WHERE instance_id="
+              + instanceId + " AND kind='BASE'") == 0,
+          "Case A: must have 0 kind='BASE' rows");
+      check("monster-loot".equals(scalarText(db,
+              "SELECT source FROM equipment_instance_status WHERE instance_id=" + instanceId
+                  + " AND kind='STATUS' AND status_key='AttackPower'")),
+          "Case A: non-overlapping base AttackPower must have source='monster-loot'");
+      check("p3:SDB-identify".equals(scalarText(db,
+              "SELECT source FROM equipment_instance_status WHERE instance_id=" + instanceId
+                  + " AND kind='STATUS' AND status_key='Critical'")),
+          "Case A: random affix Critical must have source='p3:SDB-identify'");
+      check("p3:SDB-identify".equals(scalarText(db,
+              "SELECT option_choice FROM character_inventory WHERE id=" + instanceId)),
+          "Case A: character_inventory.option_choice must be 'p3:SDB-identify'");
+      System.out.println("  [OK] Case A: source split (monster-loot vs p3:SDB-identify) & option_choice synced");
+
+      // Case B: same-key reidentify (rolls AttackPower) -> zero PK conflict, old Critical removed, base preserved
+      var service = new RepairAndOptionService(db, resDir);
+      service.reidentifyBag(11L, 0, equipSlot, "Cat_Good_01", 1001L);
+      check(scalar(db, "SELECT count(*) FROM equipment_instance_status WHERE instance_id="
+              + instanceId + " AND status_key='Critical'") == 0,
+          "Case B: old Critical affix must be removed");
+      check("p3:SDB-identify".equals(scalarText(db,
+              "SELECT source FROM equipment_instance_status WHERE instance_id=" + instanceId
+                  + " AND kind='STATUS' AND status_key='AttackPower'")),
+          "Case B: merged AttackPower must have source='p3:SDB-identify'");
+      double mergedAtk = scalarDouble(db,
+          "SELECT value FROM equipment_instance_status WHERE instance_id=" + instanceId
+              + " AND status_key='AttackPower'");
+      double expectedMergedAtk = baseAtk + 15.0 * AFFIX_ATTACK_FACTOR;
+      check(Math.abs(mergedAtk - expectedMergedAtk) < 1e-6,
+          "Case B: expected merged AttackPower=" + expectedMergedAtk + ", got " + mergedAtk);
+      System.out.println("  [OK] Case B: same-key reidentify succeeded with zero PK conflict and exact merged AttackPower");
+
+      // Case D (part 1): reidentify from merged AttackPower (p3:SDB-identify) to MoveSpeed -> base AttackPower restored!
+      writeIdentifyPoolXml(
+          resDir.resolve("Common/Database"),
+          "(1, 1)",
+          "<item><Id value=\"Critical\"/><IncreaseType value=\"ADD\"/>"
+              + "<ValueRange value=\"(10, 10)\"/><Probability value=\"1.0\"/></item>",
+          "<item><Id value=\"MoveSpeed\"/><IncreaseType value=\"ADD\"/>"
+              + "<ValueRange value=\"(4, 4)\"/><Probability value=\"1.0\"/></item>");
+      var serviceMove = new RepairAndOptionService(db, resDir);
+      serviceMove.reidentifyBag(11L, 0, equipSlot, "Cat_Good_01", 1002L);
+      check(scalar(db, "SELECT count(*) FROM equipment_instance_status WHERE instance_id="
+              + instanceId + " AND status_key='Critical'") == 0,
+          "Case D: Critical must remain absent");
+      check("monster-loot".equals(scalarText(db,
+              "SELECT source FROM equipment_instance_status WHERE instance_id=" + instanceId
+                  + " AND status_key='AttackPower'")),
+          "Case D: AttackPower must be restored as source='monster-loot'");
+      check(Math.abs(scalarDouble(db,
+              "SELECT value FROM equipment_instance_status WHERE instance_id=" + instanceId
+                  + " AND status_key='AttackPower'") - baseAtk) < 1e-6,
+          "Case D: restored AttackPower must equal exact base template value");
+      check("p3:SDB-identify".equals(scalarText(db,
+              "SELECT source FROM equipment_instance_status WHERE instance_id=" + instanceId
+                  + " AND status_key='MoveSpeed'")),
+          "Case D: new MoveSpeed must be persisted as source='p3:SDB-identify'");
+      check(scalar(db, "SELECT count(*) FROM equipment_instance_status WHERE instance_id=" + instanceId) == 2,
+          "Case D: expected exactly 2 rows (AttackPower + MoveSpeed)");
+      System.out.println("  [OK] Case D: non-overlapping reidentify clears old affix and restores base AttackPower");
+
+      // Case E: InventoryStatusSource, EquipmentLoadoutSnapshot, and WornOptionAudit zero duplication
+      var equipDao = new EquipmentDao(db, resDir.toString());
+      var bagMeta = equipDao.inventoryMetadata(11L, instanceId, 0, ItemHash.of(ITEM_ID));
+      check(bagMeta != null && bagMeta.status() != null, "Case E: inventoryMetadata must exist");
+      double dbMoveSpeed = scalarDouble(db,
+          "SELECT value FROM equipment_instance_status WHERE instance_id=" + instanceId
+              + " AND status_key='MoveSpeed'");
+      check(bagMeta.status().size() == 2,
+          "Case E: bag metadata must have exactly 2 stats, got " + bagMeta.status());
+      check(Math.abs(bagMeta.status().get("AttackPower") - baseAtk) < 1e-4,
+          "Case E: bag AttackPower mismatch: " + bagMeta.status());
+      check(Math.abs(bagMeta.status().get("MoveSpeed") - dbMoveSpeed) < 1e-4,
+          "Case E: bag MoveSpeed mismatch: " + bagMeta.status());
+
+      exec(db,
+          "UPDATE character_inventory SET equipped=1,slot_index=-1 WHERE id=" + instanceId,
+          "INSERT INTO character_equipment(character_id,slot,equip_id,instance_id) VALUES(11,'MAIN_WEAPON',1," + instanceId + ")");
+      var snapshot = equipDao.snapshot(11L);
+      check(snapshot.items().size() == 1, "Case E: expected 1 worn item in snapshot");
+      var worn = snapshot.items().get(0);
+      check(worn.status().size() == 2,
+          "Case E: worn snapshot must have exactly 2 stats, got " + worn.status());
+      check(Math.abs(worn.status().get("AttackPower") - baseAtk) < 1e-4
+              && Math.abs(worn.status().get("MoveSpeed") - dbMoveSpeed) < 1e-4,
+          "Case E: worn snapshot stats mismatch: " + worn.status());
+      var published = new PlayerStatusCalculator.Result(
+          Map.of("AttackPower", baseAtk, "MoveSpeed", dbMoveSpeed), "panel-e2e");
+      var audit = WornOptionAudit.audit(db, snapshot, published);
+      check(!audit.hasAnomalies(),
+          "Case E: WornOptionAudit must have 0 anomalies (no SNAPSHOT_MISMATCH), got " + audit.anomalies());
+      System.out.println("  [OK] Case E: bag metadata, loadout snapshot, and WornOptionAudit verified zero duplication");
+    }
+  }
+
+  private static void verifyLockedOptionReidentifyOnIdentifiedDrop(Path dir) throws Exception {
+    Path resDir = Files.createDirectories(dir.resolve("Resource"));
+    writeReidentifySupportResources(resDir);
+    writeIdentifyPoolXml(
+        resDir.resolve("Common/Database"),
+        "(2, 2)",
+        "<item><Id value=\"AttackSpeed\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(2, 2)\"/><Probability value=\"1.0\"/></item>"
+            + "<item><Id value=\"Critical\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(10, 10)\"/><Probability value=\"1.0\"/></item>",
+        "<item><Id value=\"AttackSpeed\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(5, 5)\"/><Probability value=\"1.0\"/></item>"
+            + "<item><Id value=\"MoveSpeed\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(6, 6)\"/><Probability value=\"1.0\"/></item>");
+
+    Path dbPath = dir.resolve("locked_reidentify.db");
+    try (var db = new Database(dbPath.toString())) {
+      seedE2eReidentifySchema(db);
+      NpcClassifier.bindDatabase(db);
+      double baseAtk = BASE_WEIGHT * BASE_ATTACK_FACTOR;
+      var lootDao = new MonsterLootDao(db, new Random(505));
+      var drops = lootDao.death(11L, "run-e2e-lock", "St60", "NORMAL", "sec1", 802, "Boss60", 10f, 0f, 10f);
+      var claim = lootDao.claim(11L, "run-e2e-lock", "sec1", drops.get(0).serial());
+      check(claim.result() == 0 && claim.changes().size() == 1, "Case C claim failed");
+      long lockInstId = claim.changes().get(0).item().id();
+      int lockSlot = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE id=" + lockInstId);
+      double origSpeed = scalarDouble(db,
+          "SELECT value FROM equipment_instance_status WHERE instance_id=" + lockInstId
+              + " AND status_key='AttackSpeed' AND source='p3:SDB-identify'");
+      var serviceLock = new RepairAndOptionService(db, resDir);
+      var pending = serviceLock.reidentifyWithModifiers(
+          11L, 0, lockSlot, "Cat_Good_01",
+          new RepairAndOptionService.ReidentifyModifiers("", "", Map.of(0, "Lock_Stone_01")),
+          2001L);
+      check(pending.lockedIndices().equals(List.of(0)),
+          "Case C: expected lockedIndices=[0], got " + pending.lockedIndices());
+      check(Math.abs(pending.candidateOptions().get("AttackSpeed") - origSpeed) < 1e-6,
+          "Case C: locked AttackSpeed must keep original value " + origSpeed);
+      var confirmed = serviceLock.confirmPendingReidentify(11L, lockInstId, true);
+      check(confirmed != null && confirmed.confirmed(), "Case C: confirm must succeed");
+      check(Math.abs(scalarDouble(db,
+              "SELECT value FROM equipment_instance_status WHERE instance_id=" + lockInstId
+                  + " AND status_key='AttackSpeed'") - origSpeed) < 1e-6,
+          "Case C: confirmed locked AttackSpeed must remain unchanged");
+      check(scalar(db, "SELECT count(*) FROM equipment_instance_status WHERE instance_id="
+              + lockInstId + " AND status_key='Critical'") == 0,
+          "Case C: unlocked Critical must be replaced");
+      check(scalar(db, "SELECT count(*) FROM equipment_instance_status WHERE instance_id="
+              + lockInstId + " AND status_key='MoveSpeed' AND source='p3:SDB-identify'") == 1,
+          "Case C: unlocked slot must persist MoveSpeed");
+      check(Math.abs(scalarDouble(db,
+              "SELECT value FROM equipment_instance_status WHERE instance_id=" + lockInstId
+                  + " AND status_key='AttackPower' AND source='monster-loot'") - baseAtk) < 1e-6,
+          "Case C: base AttackPower must remain intact");
+      System.out.println("  [OK] Case C: locked option reidentify & confirm preserved locked affix and base stat");
+    }
+  }
+
+  private static void verifyLegacyGroundStatusMigrationAddsSourceColumn(Path dir) throws Exception {
+    Files.createDirectories(dir);
+    Path dbPath = dir.resolve("legacy_ground_status.db");
+    try (var db = new Database(dbPath.toString())) {
+      exec(db,
+          "CREATE TABLE monster_loot_import(source TEXT PRIMARY KEY)",
+          "INSERT INTO monster_loot_import VALUES('enabled-cn-v1')",
+          "CREATE TABLE monster_loot_rule(rule_id TEXT,difficulty TEXT,rank TEXT,definition_xml TEXT,source TEXT)",
+          "CREATE TABLE monster_loot_npc(npc_id TEXT PRIMARY KEY,definition_xml TEXT,source TEXT)",
+          "CREATE TABLE monster_loot_npc_definition(npc_id TEXT PRIMARY KEY,definition_xml TEXT,source TEXT)",
+          "CREATE TABLE monster_loot_gold(key TEXT PRIMARY KEY,value REAL)",
+          "CREATE TABLE monster_loot_rank(rank TEXT PRIMARY KEY,wire_rank INTEGER,drop_count INTEGER)",
+          "CREATE TABLE monster_loot_death(character_id INTEGER,run_id TEXT,sector_id TEXT,npc_serial INTEGER,npc_id TEXT)",
+          "CREATE TABLE monster_ground_loot(id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER,"
+              + "run_id TEXT,sector_id TEXT,npc_serial INTEGER,ordinal INTEGER,run_serial INTEGER,"
+              + "item_id TEXT,quantity INTEGER,gold INTEGER,grade TEXT,status_xml TEXT,x REAL,y REAL,z REAL,"
+              + "npc_rank INTEGER,enhance_level INTEGER DEFAULT 0,state TEXT DEFAULT 'GROUND',inventory_id INTEGER)",
+          "CREATE TABLE monster_ground_status(loot_id INTEGER,status_key TEXT,value REAL)",
+          "INSERT INTO monster_ground_status VALUES(1,'AttackPower',250.0)");
+      MonsterLootMigration.apply(db, dir.toString());
+      check("monster-loot".equals(scalarText(db,
+              "SELECT source FROM monster_ground_status WHERE loot_id=1 AND status_key='AttackPower'")),
+          "legacy monster_ground_status row must default source='monster-loot' after migration");
+      System.out.println("  [OK] Case 5: legacy monster_ground_status migration adds source column cleanly");
+    }
+  }
+
+  private static void writeReidentifySupportResources(Path resDir) throws Exception {
+    Path dbDir = Files.createDirectories(resDir.resolve("Common/Database"));
+    Path itemDir = Files.createDirectories(dbDir.resolve("Item"));
+    Path luaDir = Files.createDirectories(resDir.resolve("Common/Script/Formula"));
+    Files.writeString(
+        dbDir.resolve("GeneralInfo_CN.xml"),
+        "<root><item><RepairFeeRateOfEquipmentPrice value=\"0.1\"/>"
+            + "<WeaponDurabilityDecreasePerHit value=\"0.1\"/>"
+            + "<ArmorDurabilityDecreasePerHit value=\"0.1\"/>"
+            + "<AccessoryDurabilityDecreasePerHit value=\"0.1\"/></item></root>");
+    Files.writeString(
+        dbDir.resolve("IdentifyOptionList.xml"),
+        "<root><list><item value=\"/Database/IdentifyOptionLegend.xml\"/></list></root>");
+    Files.writeString(
+        itemDir.resolve("IdentifyUnsealCostInfo.xml"),
+        "<root><item><IdentifyCost/></item></root>");
+    Files.writeString(luaDir.resolve("PriceTable.lua"), "PriceTable = {}\n");
+    Files.writeString(luaDir.resolve("GetPrice.lua"), "function GetSellPrice(l,g) return 100 end\n");
+    Files.writeString(
+        luaDir.resolve("GetDisassembleFee.lua"), "function GetDisassembleFee(l,g) return 10 end\n");
+    Files.writeString(
+        luaDir.resolve("GetDisassembleOutputId.lua"),
+        "function GetDisassembleOutputId(l,g) return 'Mat' end\n");
+  }
+
+  private static void writeIdentifyPoolXml(
+      Path dbDir, String slotRange, String optionStatusesXml, String goodOptionStatusesXml)
+      throws Exception {
+    Files.writeString(
+        dbDir.resolve("IdentifyOptionLegend.xml"),
+        "<root><list><item><EquipPart value=\"MAIN_WEAPON\"/><Grade value=\"LEGEND\"/>"
+            + "<EquipCategory value=\"\"/><Id value=\"\"/>"
+            + "<OptionDetails type=\"array\"><item><LevelRange value=\"(50, 70)\"/>"
+            + "<StatusCountRange value=\"" + slotRange + "\"/><EventOptionCountRange value=\"(0, 0)\"/>"
+            + "<MasteryStatusCountRange value=\"(0, 0)\"/><Statuses type=\"array\">"
+            + optionStatusesXml
+            + "</Statuses></item></OptionDetails>"
+            + "<GoodOptionDetails type=\"array\"><item><LevelRange value=\"(50, 70)\"/>"
+            + "<StatusCountRange value=\"" + slotRange + "\"/><EventOptionCountRange value=\"(0, 0)\"/>"
+            + "<MasteryStatusCountRange value=\"(0, 0)\"/><Statuses type=\"array\">"
+            + goodOptionStatusesXml
+            + "</Statuses></item></GoodOptionDetails>"
+            + "</item></list></root>");
+  }
+
+  private static void seedE2eReidentifySchema(Database db) throws Exception {
+    String npcXml = "<item><Rank value=\"BOSS\"/><ClassType value=\"WARRIOR\"/><Level value=\"60\"/>"
+        + "<DropItemWhenDie value=\"true\"/><ItemDropInfo><DropByType value=\"BY_DROP_RULE\"/>"
+        + "</ItemDropInfo></item>";
+    String ruleXml = "<item><SurelyDropInfo><Gold><DropCount value=\"(0,0)\"/></Gold>"
+        + "<Equipable><DropCount value=\"(1,1)\"/>"
+        + "<EquipPartProbabilities><item><EquipPart value=\"" + PART + "\"/><Probability value=\"100\"/></item></EquipPartProbabilities>"
+        + "<GradeProbability><item><ItemGrade value=\"" + GRADE + "\"/><Probability value=\"100\"/></item></GradeProbability>"
+        + "<CreateTypeProbabilities><RandomType value=\"100\"/><UniqueType value=\"0\"/></CreateTypeProbabilities>"
+        + "<LevelRange value=\"(60,60)\"/></Equipable>"
+        + "<Specific><DropCount value=\"(0,0)\"/><DropInfos/></Specific></SurelyDropInfo>"
+        + "<RandomDropInfo><DropCount value=\"0\"/><DropNothingProbability value=\"100\"/></RandomDropInfo></item>";
+    exec(db,
+        "CREATE TABLE game_character(id INTEGER PRIMARY KEY,gold INTEGER,level INTEGER DEFAULT 60)",
+        "INSERT INTO game_character VALUES(11, 50000, 60)",
+        "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT,"
+            + "EquipInfo_EquipPart TEXT,ItemLevel INTEGER,EquipInfo_Identified TEXT,"
+            + "EquipInfo_Status_key TEXT,EquipInfo_Status_value TEXT,"
+            + "EquipInfo_SpecificIdentifyTableId TEXT,EquipInfo_EquipCategory TEXT,"
+            + "EquipInfo_BaseStatusId TEXT,UsableInfo_UseEffect TEXT,"
+            + "UsableInfo_Params_key TEXT,UsableInfo_Params_value TEXT,"
+            + "UsableInfo_TargetLimitGrade TEXT,UsableInfo_TargetLimitItemLevel TEXT,"
+            + "UsableInfo_LimitLevel TEXT,MaxStackCount INTEGER,MaxPossessionLimit INTEGER,"
+            + "Grade TEXT,InventoryTab TEXT,EquipInfo_MaxDurability INTEGER)",
+        "INSERT INTO ItemInfo VALUES"
+            + "(1,'" + ITEM_ID + "','Item/Equipment_Random.xml','" + PART + "'," + ITEM_LEVEL
+            + ",'true',NULL,NULL,'','','','','','','','','',1,0,'" + GRADE + "','EQUIPMENT_TAB',100),"
+            + "(2,'Cat_Good_01','','',1,'',NULL,NULL,'','','','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)',99,0,'RARE','CONSUME_TAB',0),"
+            + "(3,'Lock_Stone_01','','',1,'',NULL,NULL,'','','','REIDENTIFY_LOCK','','','(0,0)','(0,0)','(0,0)',99,0,'RARE','CONSUME_TAB',0)",
+        "CREATE TABLE item_detail(equip_id INTEGER PRIMARY KEY,item_def_id TEXT,item_level INTEGER,"
+            + "grade TEXT,attack_power REAL,src_file TEXT)",
+        "INSERT INTO item_detail VALUES(1,'" + ITEM_ID + "'," + ITEM_LEVEL + ",'" + GRADE
+            + "',NULL,'Item/Equipment_Random.xml')",
+        "CREATE TABLE weapon_display_config(equip_id INTEGER PRIMARY KEY,panel_attack_power REAL)",
+        "CREATE TABLE ItemGrade(Id TEXT,src_file TEXT,BonusItemLevel INTEGER)",
+        "INSERT INTO ItemGrade VALUES('" + GRADE + "','Item/ItemGrade.xml',5)",
+        "CREATE TABLE stage_settlement_template_status(item_id TEXT,status_key TEXT,weight REAL)",
+        "INSERT INTO stage_settlement_template_status VALUES('" + ITEM_ID + "','AttackPower'," + BASE_WEIGHT + ")",
+        "CREATE TABLE equipment_level_status(level INTEGER,status_key TEXT,factor REAL,source TEXT,"
+            + "PRIMARY KEY(level,status_key))",
+        "INSERT INTO equipment_level_status VALUES"
+            + "(" + (ITEM_LEVEL + 5) + ",'AttackPower'," + BASE_ATTACK_FACTOR + ",'test'),"
+            + "(" + ITEM_LEVEL + ",'AttackPower'," + AFFIX_ATTACK_FACTOR + ",'test'),"
+            + "(" + ITEM_LEVEL + ",'Critical'," + AFFIX_CRIT_FACTOR + ",'test'),"
+            + "(" + ITEM_LEVEL + ",'AttackSpeed'," + AFFIX_SPEED_FACTOR + ",'test'),"
+            + "(" + ITEM_LEVEL + ",'MoveSpeed',1.0,'test')",
+        "CREATE TABLE item_status_by_level(level INTEGER PRIMARY KEY,attack_power REAL)",
+        "INSERT INTO item_status_by_level VALUES(" + (ITEM_LEVEL + 5) + "," + BASE_ATTACK_FACTOR + "),"
+            + "(" + ITEM_LEVEL + "," + AFFIX_ATTACK_FACTOR + ")",
+        "CREATE TABLE inventory_tab_map(code TEXT,tab_value INTEGER,scope TEXT)",
+        "INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB',0,'ACCOUNT'),('CONSUME_TAB',1,'ACCOUNT')",
+        "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER,"
+            + "slot_key INTEGER,slot_index INTEGER,item_serial INTEGER,item_serial_hi INTEGER,"
+            + "item_id TEXT,item_row_id INTEGER,grade TEXT,durability INTEGER,stack_count INTEGER,"
+            + "equipped INTEGER,tab INTEGER,option_choice TEXT,enhance_level INTEGER DEFAULT 0)",
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+            + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,enhance_level) VALUES"
+            + "(100,11,1,0,9001,0,'Cat_Good_01',2,'RARE',0,10,0,1,'',0),"
+            + "(101,11,2,1,9002,0,'Lock_Stone_01',3,'RARE',0,10,0,1,'',0)",
+        "CREATE TABLE character_equipment(character_id INTEGER,slot TEXT,equip_id INTEGER,instance_id INTEGER)",
+        "CREATE TABLE equipment_instance_status(instance_id INTEGER,kind TEXT,status_key TEXT,"
+            + "value REAL,source TEXT,PRIMARY KEY(instance_id,kind,status_key))",
+        "CREATE TABLE character_quest(character_id INTEGER,quest_id TEXT,state TEXT)",
+        "CREATE TABLE quest_rule_definition(quest_id TEXT,category TEXT,level INTEGER,definition_xml TEXT)",
+        "CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY,Id TEXT,Level INTEGER,"
+            + "ItemDropRule_Id TEXT,ItemDropRule_EquipableItemLevelRange TEXT)",
+        "INSERT INTO StageInfo VALUES(1,'St60',60,'R60','(60,60)')",
+        "CREATE TABLE Npc(row_id INTEGER PRIMARY KEY,Id TEXT,RaceId TEXT,Ignorable TEXT,"
+            + "AiScript TEXT,HpGaugeLine TEXT)",
+        "INSERT INTO Npc VALUES(1,'Boss60','Demon','false','AI_Boss','5')",
+        "CREATE TABLE monster_loot_rank(rank TEXT PRIMARY KEY,wire_rank INTEGER)",
+        "INSERT INTO monster_loot_rank VALUES('BOSS',4)",
+        "CREATE TABLE monster_loot_gold(key TEXT PRIMARY KEY,value REAL)",
+        "INSERT INTO monster_loot_gold VALUES('Basis',10),('Increment',5),('WARRIOR',1),('BossRate',2)",
+        "CREATE TABLE monster_loot_rule(rule_id TEXT,difficulty TEXT,rank TEXT,definition_xml TEXT)",
+        "INSERT INTO monster_loot_rule VALUES('R60','NORMAL','BOSS','" + ruleXml + "')",
+        "CREATE TABLE monster_loot_npc_definition(npc_id TEXT PRIMARY KEY,definition_xml TEXT)",
+        "CREATE TABLE monster_loot_npc(npc_id TEXT PRIMARY KEY,definition_xml TEXT)",
+        "INSERT INTO monster_loot_npc_definition VALUES('Boss60','" + npcXml + "')",
+        "INSERT INTO monster_loot_npc VALUES('Boss60','" + npcXml + "')",
+        "CREATE TABLE monster_loot_death(character_id INTEGER NOT NULL,run_id TEXT NOT NULL,"
+            + "sector_id TEXT NOT NULL,npc_serial INTEGER NOT NULL,npc_id TEXT NOT NULL,"
+            + "PRIMARY KEY(character_id,run_id,sector_id,npc_serial))",
+        "CREATE TABLE monster_ground_loot(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            + "character_id INTEGER NOT NULL,run_id TEXT NOT NULL,sector_id TEXT NOT NULL,"
+            + "npc_serial INTEGER NOT NULL,ordinal INTEGER NOT NULL,run_serial INTEGER,"
+            + "item_id TEXT NOT NULL,quantity INTEGER NOT NULL,gold INTEGER NOT NULL,"
+            + "grade TEXT NOT NULL,status_xml TEXT NOT NULL,x REAL NOT NULL,y REAL NOT NULL,"
+            + "z REAL NOT NULL,npc_rank INTEGER NOT NULL,enhance_level INTEGER NOT NULL DEFAULT 0,"
+            + "state TEXT NOT NULL DEFAULT 'GROUND',inventory_id INTEGER,"
+            + "UNIQUE(character_id,run_id,sector_id,npc_serial,ordinal),"
+            + "UNIQUE(character_id,run_id,run_serial))",
+        "CREATE TABLE monster_ground_status(loot_id INTEGER NOT NULL REFERENCES"
+            + " monster_ground_loot(id) ON DELETE CASCADE,status_key TEXT NOT NULL,"
+            + "value REAL NOT NULL,source TEXT NOT NULL DEFAULT 'monster-loot',"
+            + "PRIMARY KEY(loot_id,status_key))");
+  }
+
+  private static String scalarText(Database db, String sql) throws Exception {
+    try (var conn = db.open(); var stmt = conn.createStatement(); var rows = stmt.executeQuery(sql)) {
+      check(rows.next(), "missing text row for: " + sql);
+      return rows.getString(1);
+    }
+  }
+
+  private static double scalarDouble(Database db, String sql) throws Exception {
+    try (var conn = db.open(); var stmt = conn.createStatement(); var rows = stmt.executeQuery(sql)) {
+      check(rows.next(), "missing double row for: " + sql);
+      return rows.getDouble(1);
     }
   }
 

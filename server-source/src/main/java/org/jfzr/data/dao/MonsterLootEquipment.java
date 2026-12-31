@@ -26,6 +26,7 @@ import org.slf4j.LoggerFactory;
 
 final class MonsterLootEquipment {
   private static final Logger log = LoggerFactory.getLogger(MonsterLootEquipment.class);
+  static final String IDENTIFY_STATUS_SOURCE = "p3:SDB-identify";
   private static final Pattern SDB_PAIR =
       Pattern.compile("\\(\\s*(-?[\\d.]+)\\s*,\\s*(-?[\\d.]+)\\s*\\)");
   private static final ConcurrentHashMap<Path, CachedPools> OPTION_CACHE =
@@ -137,6 +138,7 @@ final class MonsterLootEquipment {
     }
     String item = candidates.get(owner.random.nextInt(candidates.size()));
     var statuses = new TreeMap<String, Double>();
+    var statusSources = new TreeMap<String, String>();
     if (randomTemplate) {
       EquipmentMeta meta = readEquipmentMeta(connection, item, part, levels[0]);
       if (meta.identified()) {
@@ -145,10 +147,19 @@ final class MonsterLootEquipment {
               item, grade);
           return null;
         }
-        mergeRandomIdentifyAffixes(owner, connection, meta, grade, statuses);
+        for (String key : statuses.keySet()) {
+          statusSources.put(key, MonsterLootDao.Item.DEFAULT_STATUS_SOURCE);
+        }
+        var rolledAffixes = new TreeMap<String, Double>();
+        mergeRandomIdentifyAffixes(owner, connection, meta, grade, rolledAffixes);
+        for (var entry : rolledAffixes.entrySet()) {
+          statuses.merge(entry.getKey(), entry.getValue(), Double::sum);
+          statusSources.put(entry.getKey(), IDENTIFY_STATUS_SOURCE);
+        }
       }
     }
-    var drop = new MonsterLootDao.Item(item, 1, 0L, grade, Map.copyOf(statuses));
+    var drop = new MonsterLootDao.Item(
+        item, 1, 0L, grade, Map.copyOf(statuses), 0, Map.copyOf(statusSources));
     return enhance(owner, connection, drop, inputValue.value("RandomEnhanceInfoId"));
   }
 
@@ -616,7 +627,8 @@ final class MonsterLootEquipment {
         inputItem.gold(),
         inputItem.grade(),
         inputItem.status(),
-        currentNumber);
+        currentNumber,
+        inputItem.statusSources());
   }
 
   private static void loadEnhanceDistribution(
