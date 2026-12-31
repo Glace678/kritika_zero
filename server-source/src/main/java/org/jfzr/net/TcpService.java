@@ -43,9 +43,8 @@ public final class TcpService implements AutoCloseable {
   private final Supplier<ConnectionHandler> handlerFactory;
   private final LongSupplier nanoClock;
   private final long quotaRejectWarnWindowNanos;
-  private final AtomicBoolean quotaRejectWarned = new AtomicBoolean(false);
-  private final AtomicLong lastQuotaRejectWarnNanos = new AtomicLong(Long.MIN_VALUE);
-  private final AtomicLong suppressedQuotaRejectWarns = new AtomicLong(0L);
+  private final RejectWarnThrottle quotaRejectWarnThrottle = new RejectWarnThrottle();
+  private final RejectWarnThrottle rateLimitRejectWarnThrottle = new RejectWarnThrottle();
   private EventLoopGroup boss;
   private EventLoopGroup worker;
   private final boolean ownsBoss;
@@ -262,17 +261,7 @@ public final class TcpService implements AutoCloseable {
   private void initializeClientChannel(SocketChannel socket) {
     ConnectionRateLimiter.Decision rateDecision = rateLimiter.tryAcquire(stage, socket);
     if (!rateDecision.allowed()) {
-      log.warn(
-          "[{}] 拒绝超速建连 stage={} remoteIp={} remote={} reason={} cps={} burst={}",
-          new Object[] {
-            stage.label(),
-            stage.label(),
-            rateDecision.remoteIp(),
-            socket.remoteAddress(),
-            rateDecision.reason(),
-            rateDecision.maxCps(),
-            rateDecision.maxBurst()
-          });
+      logRateLimitRejectionIfAllowed(socket, rateDecision);
       socket.close();
       return;
     }
@@ -295,13 +284,50 @@ public final class TcpService implements AutoCloseable {
     socket.pipeline().addLast("connection", connectionHandler);
   }
 
-  private void logQuotaRejectionIfAllowed(
-      SocketChannel socket, ConnectionQuota.AcquireResult acquired) {
-    if (!tryClaimQuotaRejectWarnWindow(nanoClock.getAsLong())) {
-      suppressedQuotaRejectWarns.incrementAndGet();
+  private void logRateLimitRejectionIfAllowed(
+      SocketChannel socket, ConnectionRateLimiter.Decision rateDecision) {
+    if (!rateLimitRejectWarnThrottle.tryClaimWindow(
+        nanoClock.getAsLong(), quotaRejectWarnWindowNanos)) {
+      rateLimitRejectWarnThrottle.recordSuppressed();
       return;
     }
-    long suppressed = suppressedQuotaRejectWarns.getAndSet(0L);
+    long suppressed = rateLimitRejectWarnThrottle.drainSuppressed();
+    if (suppressed > 0L) {
+      log.warn(
+          "[{}] 拒绝超速建连 stage={} remoteIp={} remote={} reason={} cps={} burst={} suppressed={}",
+          new Object[] {
+            stage.label(),
+            stage.label(),
+            rateDecision.remoteIp(),
+            socket.remoteAddress(),
+            rateDecision.reason(),
+            rateDecision.maxCps(),
+            rateDecision.maxBurst(),
+            suppressed
+          });
+      return;
+    }
+    log.warn(
+        "[{}] 拒绝超速建连 stage={} remoteIp={} remote={} reason={} cps={} burst={}",
+        new Object[] {
+          stage.label(),
+          stage.label(),
+          rateDecision.remoteIp(),
+          socket.remoteAddress(),
+          rateDecision.reason(),
+          rateDecision.maxCps(),
+          rateDecision.maxBurst()
+        });
+  }
+
+  private void logQuotaRejectionIfAllowed(
+      SocketChannel socket, ConnectionQuota.AcquireResult acquired) {
+    if (!quotaRejectWarnThrottle.tryClaimWindow(
+        nanoClock.getAsLong(), quotaRejectWarnWindowNanos)) {
+      quotaRejectWarnThrottle.recordSuppressed();
+      return;
+    }
+    long suppressed = quotaRejectWarnThrottle.drainSuppressed();
     if (suppressed > 0L) {
       log.warn(
           "[{}] 拒绝超额连接 remote={} reason={} global={}/{} perIp={}/{} suppressed={}",
@@ -330,19 +356,33 @@ public final class TcpService implements AutoCloseable {
         });
   }
 
-  private boolean tryClaimQuotaRejectWarnWindow(long nowNanos) {
-    if (!quotaRejectWarned.get()) {
-      if (lastQuotaRejectWarnNanos.compareAndSet(Long.MIN_VALUE, nowNanos)) {
-        quotaRejectWarned.set(true);
-        return true;
+  private static final class RejectWarnThrottle {
+    private final AtomicBoolean warned = new AtomicBoolean(false);
+    private final AtomicLong lastWarnNanos = new AtomicLong(Long.MIN_VALUE);
+    private final AtomicLong suppressed = new AtomicLong(0L);
+
+    private boolean tryClaimWindow(long nowNanos, long windowNanos) {
+      if (!warned.get()) {
+        if (lastWarnNanos.compareAndSet(Long.MIN_VALUE, nowNanos)) {
+          warned.set(true);
+          return true;
+        }
+        return false;
       }
-      return false;
+      long last = lastWarnNanos.get();
+      if (nowNanos - last < windowNanos) {
+        return false;
+      }
+      return lastWarnNanos.compareAndSet(last, nowNanos);
     }
-    long last = lastQuotaRejectWarnNanos.get();
-    if (nowNanos - last < quotaRejectWarnWindowNanos) {
-      return false;
+
+    private void recordSuppressed() {
+      suppressed.incrementAndGet();
     }
-    return lastQuotaRejectWarnNanos.compareAndSet(last, nowNanos);
+
+    private long drainSuppressed() {
+      return suppressed.getAndSet(0L);
+    }
   }
 
   private static final class QuotaReleaseHandler extends ChannelInboundHandlerAdapter {

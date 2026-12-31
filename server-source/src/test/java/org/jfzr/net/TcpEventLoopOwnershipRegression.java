@@ -40,6 +40,7 @@ public final class TcpEventLoopOwnershipRegression {
       checkQuotaLimits();
       checkPerIpDisabledAndGlobalLimit();
       checkQuotaRejectWarnRateLimitLoopback();
+      checkRateLimitRejectWarnThrottleLoopback();
       checkReadIdleAndHeartbeatLoopback();
       checkSlowDripLoopback();
       checkUnauthenticatedControlFramesLoopback();
@@ -291,6 +292,93 @@ public final class TcpEventLoopOwnershipRegression {
   private static List<ILoggingEvent> quotaRejectWarns(List<ILoggingEvent> events) {
     return events.stream()
         .filter(e -> e.getLevel() == Level.WARN && e.getFormattedMessage().contains("拒绝超额连接"))
+        .toList();
+  }
+
+  private static void checkRateLimitRejectWarnThrottleLoopback() throws Exception {
+    Logger tcpLogger = (Logger) LoggerFactory.getLogger(TcpService.class);
+    var appender = new ListAppender<ILoggingEvent>();
+    appender.start();
+    tcpLogger.addAppender(appender);
+    try {
+      var clock = new AtomicLong(-1_000_000_000L);
+      var sessions = new SessionManager();
+      var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+      var handler = new CountingHandler(Stage.GATEWAY);
+      var quota = new ConnectionQuota(64, 64);
+      var rateLimiter = new ConnectionRateLimiter(1, 1, () -> 0L);
+      try (var service =
+          new TcpService(
+              "127.0.0.1",
+              0,
+              Stage.GATEWAY,
+              handler,
+              null,
+              null,
+              null,
+              quota,
+              rateLimiter,
+              TimeUnit.SECONDS.toMillis(10),
+              () -> new ConnectionHandler(sessions, codec, null, Stage.GATEWAY, handler),
+              clock::get,
+              TcpService.QUOTA_REJECT_WARN_WINDOW_NANOS)) {
+        service.start();
+        int port = service.port();
+        // 先消耗掉 burst=1 的 1 个令牌，确保后续 22 次建连全部命中建连限流拒绝分支。
+        try (var allowed = connect(port)) {
+          await(
+              () -> sessions.size() == 1 && quota.activeGlobal() == 1 && handler.connects.get() == 1,
+              "initial rate-limit burst connection accepted");
+        }
+        await(() -> sessions.size() == 0 && quota.activeGlobal() == 0, "initial burst connection released");
+
+        for (int i = 0; i < 20; i++) {
+          try (var rejected = connect(port)) {
+            rejected.setSoTimeout(2000);
+            require(rejected.getInputStream().read() == -1, "超速连接未被服务端关闭 index=" + i);
+          }
+        }
+        require(handler.connects.get() == 1, "超速建连不应进入 onConnect");
+        List<ILoggingEvent> initialWarns = rateLimitRejectWarns(appender.list);
+        require(
+            initialWarns.size() == 1,
+            "5 秒窗口内连续 20 次超速建连应仅输出 1 条 WARN，实际=" + initialWarns.size());
+
+        // 推进时钟跨 0 点达 4 秒，仍应被抑制。
+        clock.addAndGet(TimeUnit.SECONDS.toNanos(4));
+        try (var stillSuppressed = connect(port)) {
+          stillSuppressed.setSoTimeout(2000);
+          require(stillSuppressed.getInputStream().read() == -1, "跨0点4秒处超速连接未关闭");
+        }
+        require(rateLimitRejectWarns(appender.list).size() == 1, "跨0点不足5秒时仍应抑制超速建连 WARN");
+
+        // 满 5 秒窗口后应输出第 2 条 WARN 且携带 suppressed=20。
+        clock.addAndGet(TimeUnit.SECONDS.toNanos(1));
+        try (var nextWindow = connect(port)) {
+          nextWindow.setSoTimeout(2000);
+          require(nextWindow.getInputStream().read() == -1, "窗口过期后超速连接未关闭");
+        }
+        List<ILoggingEvent> warns = rateLimitRejectWarns(appender.list);
+        require(warns.size() == 2, "满 5 秒窗口后应输出第 2 条超速建连 WARN，实际=" + warns.size());
+        String secondMsg = warns.get(1).getFormattedMessage();
+        require(
+            secondMsg.contains("suppressed=20"),
+            "第 2 条超速建连 WARN 应包含 suppressed=20，实际=" + secondMsg);
+        await(
+            () -> sessions.size() == 0 && quota.activeGlobal() == 0,
+            "rate-limit warn throttle resources released");
+      }
+      System.out.println(
+          "LOOPBACK ratelimit_reject_warn_window=5s burst20_warns=1 negative_clock_suppressed=20");
+    } finally {
+      tcpLogger.detachAppender(appender);
+      appender.stop();
+    }
+  }
+
+  private static List<ILoggingEvent> rateLimitRejectWarns(List<ILoggingEvent> events) {
+    return events.stream()
+        .filter(e -> e.getLevel() == Level.WARN && e.getFormattedMessage().contains("拒绝超速建连"))
         .toList();
   }
 
