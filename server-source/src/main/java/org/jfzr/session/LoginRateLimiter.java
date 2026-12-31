@@ -7,6 +7,7 @@ package org.jfzr.session;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.PriorityQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 
@@ -16,6 +17,7 @@ public final class LoginRateLimiter {
   public static final long DEFAULT_WINDOW_MILLIS = 60_000L;
   public static final long DEFAULT_LOCKOUT_MILLIS = 60_000L;
   public static final int DEFAULT_MAX_ENTRIES = 16_384;
+  private static final int MAX_EVICTION_BATCH = 64;
 
   private final int accountMaxFailures;
   private final int ipMaxFailures;
@@ -146,10 +148,12 @@ public final class LoginRateLimiter {
     return false;
   }
 
+  private record EvictionCandidate(String key, FailureWindow value) {}
+
   private void incrementWindow(
       ConcurrentHashMap<String, FailureWindow> store, String key, int maxFailures, long now) {
-    if (store.size() >= maxEntries && !store.containsKey(key)) {
-      evictIfNeeded(store, now);
+    if (store.size() >= maxEntries && !store.containsKey(key) && !evictIfNeeded(store, now)) {
+      return;
     }
     store.compute(
         key,
@@ -167,26 +171,44 @@ public final class LoginRateLimiter {
         });
   }
 
-  private void evictIfNeeded(ConcurrentHashMap<String, FailureWindow> store, long now) {
+  private boolean evictIfNeeded(ConcurrentHashMap<String, FailureWindow> store, long now) {
     for (Map.Entry<String, FailureWindow> entry : store.entrySet()) {
-      if (entry.getValue().isExpired(now, windowMillis)) {
-        store.remove(entry.getKey(), entry.getValue());
+      FailureWindow value = entry.getValue();
+      if (value.isExpired(now, windowMillis)) {
+        store.remove(entry.getKey(), value);
       }
     }
     if (store.size() < maxEntries) {
-      return;
+      return true;
     }
-    String oldestKey = null;
-    long oldestAccess = Long.MAX_VALUE;
+    int overflow = Math.max(1, store.size() - maxEntries + 1);
+    int batchSize = Math.max(1, Math.min(MAX_EVICTION_BATCH, maxEntries / 32));
+    int targetEvictions = Math.min(MAX_EVICTION_BATCH, Math.max(overflow, batchSize));
+    PriorityQueue<EvictionCandidate> candidates = collectOldestUnlocked(store, now, targetEvictions);
+    for (EvictionCandidate candidate : candidates) {
+      store.remove(candidate.key(), candidate.value());
+    }
+    return store.size() < maxEntries;
+  }
+
+  private PriorityQueue<EvictionCandidate> collectOldestUnlocked(
+      ConcurrentHashMap<String, FailureWindow> store, long now, int limit) {
+    PriorityQueue<EvictionCandidate> oldest =
+        new PriorityQueue<>(
+            limit + 1,
+            (a, b) -> Long.compare(b.value().lastAccessMs(), a.value().lastAccessMs()));
     for (Map.Entry<String, FailureWindow> entry : store.entrySet()) {
-      long access = entry.getValue().lastAccessMs();
-      if (access < oldestAccess) {
-        oldestAccess = access;
-        oldestKey = entry.getKey();
+      FailureWindow value = entry.getValue();
+      if (value.isLocked(now)) {
+        continue;
+      }
+      if (oldest.size() < limit) {
+        oldest.offer(new EvictionCandidate(entry.getKey(), value));
+      } else if (value.lastAccessMs() < oldest.peek().value().lastAccessMs()) {
+        oldest.poll();
+        oldest.offer(new EvictionCandidate(entry.getKey(), value));
       }
     }
-    if (oldestKey != null) {
-      store.remove(oldestKey);
-    }
+    return oldest;
   }
 }
