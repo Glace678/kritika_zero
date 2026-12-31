@@ -122,7 +122,7 @@ def test_who_are_you_and_crc16_trailer_with_session_key_backfill() -> None:
     enc_table, dec_table = runner.load_sboxes()
     opcodes = runner.load_opcode_names()
     frames = runner.load_fixture(FIXTURE_PATH, opcodes, dec_table)
-    rotated_key = "rotated-dynamic-session-key-9999"
+    rotated_key = "99999999-8888-4777-8666-555555555555"
     with runner.MockLoopbackServer(frames, enc_table, dec_table, dynamic_session_key=rotated_key) as srv:
         actual = runner.replay_session(frames, srv.ports, enc_table, dec_table, opcodes)
         assert srv.errors == []
@@ -184,11 +184,12 @@ def _verify_single_bit_flip(
     opcodes: dict[int, str],
 ) -> None:
     def mutator(seq_idx: int, role: str, opcode: int, body: bytes) -> list[tuple[int, int, bytes]]:
+        shash = expected_s2c[seq_idx - 1].stream_hash
         if seq_idx != target_idx:
-            return [(runner.HASH_NETSTREAM, opcode, body)]
+            return [(shash, opcode, body)]
         tampered = bytearray(body)
         tampered[flip_offset] ^= 0x01
-        return [(runner.HASH_NETSTREAM, opcode, bytes(tampered))]
+        return [(shash, opcode, bytes(tampered))]
 
     with runner.MockLoopbackServer(frames, enc_table, dec_table, s2c_mutator=mutator) as srv:
         if target_frame.opcode == runner.OP_WHO_ARE_YOU and flip_offset >= 22:
@@ -200,10 +201,14 @@ def _verify_single_bit_flip(
     assert len(mismatches) == 1
     err = mismatches[0]
     assert err.s2c_index == target_idx
-    assert err.opcode == target_frame.opcode
-    assert err.opcode_name == target_frame.opcode_name
-    assert err.byte_offset == flip_offset
-    assert err.reason == "payload_bit_mismatch"
+    if target_frame.stream_hash == runner.HASH_COMPRESSED:
+        assert "-> inner#" in err.path
+        assert err.reason == "payload_bit_mismatch"
+    else:
+        assert err.opcode == target_frame.opcode
+        assert err.opcode_name == target_frame.opcode_name
+        assert err.byte_offset == flip_offset
+        assert err.reason == "payload_bit_mismatch"
 
 
 def test_one_bit_flip_injection_caught_100_percent() -> None:
@@ -222,7 +227,7 @@ def test_one_bit_flip_injection_caught_100_percent() -> None:
         unmasked = [pos for pos in range(len(target_frame.body)) if pos not in masked_positions]
         if not unmasked:
             continue
-        flip_offset = unmasked[0] if target_frame.opcode == runner.OP_ALLOW_SWITCH_CHANNEL else unmasked[-1]
+        flip_offset = unmasked[-4] if target_frame.opcode == runner.OP_ALLOW_SWITCH_CHANNEL else unmasked[-1]
         tested_targets += 1
         _verify_single_bit_flip(frames, expected_s2c, target_idx, target_frame, flip_offset, enc_table, dec_table, opcodes)
     assert tested_targets == len(expected_s2c)
@@ -345,3 +350,175 @@ def test_sandbox_tempdir_isolation_and_cleanup(tmp_path: Path) -> None:
             pass
     assert seed_db.read_bytes() == before_bytes
     assert srv.tmp_ctx is not None and not Path(srv.tmp_ctx.name).exists()
+
+
+def test_mask_body_forbids_negative_end_truncation() -> None:
+    payload = b"\x01\x02\x03\x04\xde\xad\xbe\xef"
+    with pytest.raises(ValueError, match="Negative mask range end is forbidden"):
+        runner.mask_body(payload, [[4, -1]])
+    assert runner.mask_body(payload, [[2, 4]]) == b"\x01\x02\x00\x00\xde\xad\xbe\xef"
+
+
+def test_cli_1bit_tamper_on_0x706c_tail_0x73de_subframe_and_0x0867_lzma_plain(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    enc_table, dec_table = runner.load_sboxes()
+    registry = runner.load_opcode_registry()
+    frames = runner.load_fixture(FIXTURE_PATH, registry, dec_table)
+    expected_s2c = [f for f in frames if f.direction == "S2C"]
+
+    idx_706c = next(i for i, f in enumerate(expected_s2c, start=1) if f.opcode == runner.OP_ALLOW_SWITCH_CHANNEL)
+    idx_0867 = next(i for i, f in enumerate(expected_s2c, start=1) if f.opcode == 0x0867)
+    idx_73de = next(i for i, f in enumerate(expected_s2c, start=1) if f.stream_hash == runner.HASH_COMPRESSED)
+
+    orig_mock_cls = runner.MockLoopbackServer
+
+    def _run_cli_with_mutator(mutator, diff_format: str = "json") -> tuple[int, str]:
+        def _factory(f_list, enc, dec, **kwargs):
+            return orig_mock_cls(f_list, enc, dec, s2c_mutator=mutator, **kwargs)
+
+        monkeypatch.setattr(runner, "MockLoopbackServer", _factory)
+        rc = runner.run_cli(["--fixture", str(FIXTURE_PATH), "--mock-server", "--diff-format", diff_format])
+        return rc, capsys.readouterr().out
+
+    # 1) 0x706C tail 1-bit flip (past old mask_ranges [[68, -1]] boundary, in prevChannelId)
+    tail_off = len(expected_s2c[idx_706c - 1].body) - 4
+    assert tail_off > 68
+
+    def mutate_706c_tail(seq_idx: int, role: str, opcode: int, body: bytes):
+        shash = expected_s2c[seq_idx - 1].stream_hash
+        if seq_idx == idx_706c:
+            buf = bytearray(body)
+            buf[tail_off] ^= 0x01
+            return [(shash, opcode, bytes(buf))]
+        return [(shash, opcode, body)]
+
+    rc_706c, out_706c = _run_cli_with_mutator(mutate_706c_tail, "json")
+    assert rc_706c == 1
+    rep_706c = json.loads(out_706c)
+    assert rep_706c["status"] == "FAIL"
+    m_706c = rep_706c["mismatches"][0]
+    assert m_706c["s2c_index"] == idx_706c
+    assert m_706c["opcode"] == 0x706C
+    assert "AllowSwitchChannel" in m_706c["opcode_name"]
+    assert m_706c["byte_offset"] == tail_off
+
+    # 2) 0x73DE container embedded subframe 1-bit flip + ANSI & text rendering
+    def mutate_73de_sub(seq_idx: int, role: str, opcode: int, body: bytes):
+        shash = expected_s2c[seq_idx - 1].stream_hash
+        if seq_idx == idx_73de:
+            buf = bytearray(body)
+            buf[-1] ^= 0x01
+            return [(shash, opcode, bytes(buf))]
+        return [(shash, opcode, body)]
+
+    rc_73de, out_73de = _run_cli_with_mutator(mutate_73de_sub, "json")
+    assert rc_73de == 1
+    rep_73de = json.loads(out_73de)
+    m_73de = rep_73de["mismatches"][0]
+    assert m_73de["s2c_index"] == idx_73de
+    assert "-> inner#1" in m_73de["path"]
+    assert "CreatePopInfoNpc" in m_73de["opcode_name"]
+
+    rc_ansi, out_ansi = _run_cli_with_mutator(mutate_73de_sub, "ansi")
+    assert rc_ansi == 1
+    assert "\x1b[31m" in out_ansi and "\x1b[34m" in out_ansi and "-> inner#1" in out_ansi
+
+    rc_text, out_text = _run_cli_with_mutator(mutate_73de_sub, "text")
+    assert rc_text == 1
+    assert "\x1b" not in out_text and "EXP(RED)" in out_text and "ACT(BLUE)" in out_text
+
+    # 3) 0x0867 RawLzma plaintext 1-bit flip
+    orig_0867_body = expected_s2c[idx_0867 - 1].body
+    dec_0867 = runner.l107_raw_lzma.decode_account_option_0867(orig_0867_body)
+    orig_json = dec_0867.plaintext.decode("utf-16-le")
+    tampered_json = orig_json.replace('"uiScale":100', '"uiScale":101')
+    tampered_0867_body = runner.l107_raw_lzma.encode_account_option_0867(
+        int(dec_0867.metadata["account_id"]),
+        tampered_json,
+        reset_flag=bool(dec_0867.metadata["reset"]),
+        option_index=int(dec_0867.metadata["option_index"]),
+    )
+    expected_plain_offset = orig_json.index("100") * 2 + 4
+
+    def mutate_0867_plain(seq_idx: int, role: str, opcode: int, body: bytes):
+        shash = expected_s2c[seq_idx - 1].stream_hash
+        if seq_idx == idx_0867:
+            return [(shash, opcode, tampered_0867_body)]
+        return [(shash, opcode, body)]
+
+    rc_0867, out_0867 = _run_cli_with_mutator(mutate_0867_plain, "json")
+    assert rc_0867 == 1
+    rep_0867 = json.loads(out_0867)
+    m_0867 = rep_0867["mismatches"][0]
+    assert m_0867["s2c_index"] == idx_0867
+    assert m_0867["view"] == "lzma_plain"
+    assert "AccountOption" in m_0867["opcode_name"]
+    assert m_0867["byte_offset"] == expected_plain_offset
+
+
+def test_sandbox_jvm_server_builds_deterministic_anti_jitter_properties(tmp_path: Path) -> None:
+    seed_db = tmp_path / "seed.db"
+    seed_db.write_bytes(b"sqlite")
+    fake_jar = tmp_path / "server.jar"
+    fake_jar.write_bytes(b"jar")
+    res_dir = tmp_path / "res"
+    res_dir.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    cfg = work / "sandbox.properties"
+    cfg.write_text("", encoding="utf-8")
+
+    srv = runner.SandboxJvmServer(fake_jar, seed_db, res_dir)
+    props = srv.build_jvm_properties(
+        work=work,
+        sandbox_db=work / "sandbox.db",
+        ports={"worldstatus": 39101, "gateway": 39102, "game": 39103},
+        cfg_path=cfg,
+        logs_dir=work / "logs",
+        ctrl_path=work / "run" / "control.json",
+    )
+    assert "-Djfzr.keepalive.enabled=false" in props
+    assert "-Djfzr.gateway.auto.advance=false" in props
+    assert any(p.startswith("-Djfzr.net.maxPps.game=") for p in props)
+    assert any(p.startswith("-Djfzr.net.maxPps.gateway=") for p in props)
+    assert any(p.startswith("-Djfzr.net.maxPps.worldstatus=") for p in props)
+
+
+def test_explicit_failure_and_update_golden_refusal_on_guard_and_lzma_errors(tmp_path: Path) -> None:
+    registry = runner.load_opcode_registry()
+    mask_engine = runner.load_mask_engine()
+    frames = runner.load_fixture(FIXTURE_PATH, registry, runner.load_sboxes()[1])
+    expected_s2c = [f for f in frames if f.direction == "S2C"]
+
+    # 1) Corrupt 0x0867 LZMA payload -> must fail explicitly and refuse --update-golden
+    bad_lzma_s2c = [runner.SessionFrame(**f.__dict__) for f in expected_s2c]
+    for f in bad_lzma_s2c:
+        if f.opcode == 0x0867:
+            f.body = b"\x00" * 10
+    fixture_copy = tmp_path / "bad_lzma.jsonl"
+    fixture_copy.write_text("", encoding="utf-8")
+    ok, report, diff_rep = runner.verify_or_update_golden(
+        fixture_copy, expected_s2c, bad_lzma_s2c, registry, update_golden=True, mask_engine=mask_engine
+    )
+    assert not ok
+    assert report["reason"] == "decode_or_guard_failed"
+    assert diff_rep.error_count >= 1
+    assert not runner.golden_manifest_path(fixture_copy).exists()
+
+    # 2) Corrupt 0x945D WhoAreYou timestamp to 0 -> MaskGuardViolation must refuse --update-golden
+    bad_guard_s2c = [runner.SessionFrame(**f.__dict__) for f in expected_s2c]
+    for f in bad_guard_s2c:
+        if f.opcode == runner.OP_WHO_ARE_YOU:
+            buf = bytearray(f.body)
+            buf[14:22] = b"\x00" * 8
+            f.body = bytes(buf)
+            break
+    ok_g, report_g, diff_g = runner.verify_or_update_golden(
+        fixture_copy, expected_s2c, bad_guard_s2c, registry, update_golden=True, mask_engine=mask_engine
+    )
+    assert not ok_g
+    assert report_g["reason"] == "decode_or_guard_failed"
+    assert diff_g.error_count >= 1
+    assert not runner.golden_manifest_path(fixture_copy).exists()

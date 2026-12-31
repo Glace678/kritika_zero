@@ -24,12 +24,29 @@ import threading
 import time
 from typing import Callable
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent.parent
+for _sys_path in (str(REPO_ROOT), str(HERE)):
+    if _sys_path not in sys.path:
+        sys.path.insert(0, _sys_path)
+
+from tools.wire_dissector import l107_container_codec  # noqa: E402
+from tools.wire_dissector import l107_diff_render  # noqa: E402
+from tools.wire_dissector import l107_diff_reporter  # noqa: E402
+from tools.wire_dissector import l107_mask_engine  # noqa: E402
+from tools.wire_dissector import l107_opcode_registry  # noqa: E402
+from tools.wire_dissector import l107_raw_lzma  # noqa: E402
+from tools.wire_dissector import l107_sandbox_launcher  # noqa: E402
+from tools.wire_dissector import l107_session_backfill  # noqa: E402
+
 RESOURCES_DIR = REPO_ROOT / "server-source" / "src" / "main" / "resources"
-DEFAULT_FIXTURE = Path(__file__).resolve().parent / "l107_golden_fixtures" / "l107_core_loop_25f.jsonl"
+DEFAULT_FIXTURE = HERE / "l107_golden_fixtures" / "l107_core_loop_25f.jsonl"
+DEFAULT_MASK_RULES = HERE / "l107_golden_fixtures" / "l107_mask_rules.json"
+DEFAULT_MOCK_SESSION_KEY = "11111111-2222-4333-8444-555555555555"
 CRYPT_OFFSET = 4
 HEADER_LEN = 6
 HASH_NETSTREAM = 0x55E0
+HASH_COMPRESSED = l107_container_codec.HASH_COMPRESSED
 KNOWN_STREAMS = (0x55E0, 0x73DE, 0xFCAA)
 OP_WORLD_INFO = 0xFF6D
 OP_WHO_ARE_YOU = 0x945D
@@ -39,6 +56,11 @@ WHO_ARE_YOU_TIME_TAG = 0xF8F2
 WHO_ARE_YOU_TAIL = 0x0046
 DEFAULT_CRYPT_KEY = (-118295816) & 0xFFFFFFFF
 DEFAULT_SERVER_TIME = 4915326323185448665
+ROLE_CANONICAL_PORTS = {
+    "worldstatus": 23333,
+    "gateway": 23332,
+    "game": 23331,
+}
 DEFAULT_ROLE_PORTS = {
     39038: "worldstatus",
     23333: "worldstatus",
@@ -96,19 +118,48 @@ def load_sboxes(res_dir: Path = RESOURCES_DIR) -> tuple[bytes, bytes]:
     return enc, dec
 
 
-def load_opcode_names(res_dir: Path = RESOURCES_DIR) -> dict[int, str]:
-    catalog: dict[int, str] = {}
+def load_opcode_registry(res_dir: Path = RESOURCES_DIR) -> l107_opcode_registry.OpcodeRegistry:
     csv_path = res_dir / "opcodes.csv"
     if not csv_path.is_file():
-        return catalog
-    for line in csv_path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        parts = stripped.split(",", 4)
-        if len(parts) >= 2 and parts[0].startswith("0x"):
-            catalog[int(parts[0], 16)] = parts[1].strip()
+        return l107_opcode_registry.OpcodeRegistry(())
+    return l107_opcode_registry.OpcodeRegistry.from_csv(csv_path)
+
+
+def load_opcode_names(res_dir: Path = RESOURCES_DIR) -> dict[int, str]:
+    registry = load_opcode_registry(res_dir)
+    catalog: dict[int, str] = {}
+    for entry in registry._entries:  # noqa: SLF001 - backward-compatible flat lookup
+        if entry.opcode_id not in catalog or entry.direction == "S2C":
+            catalog[entry.opcode_id] = entry.name
     return catalog
+
+
+def load_mask_engine(rules_path: Path = DEFAULT_MASK_RULES) -> l107_mask_engine.DynamicMaskEngine:
+    return l107_mask_engine.DynamicMaskEngine.from_file(rules_path)
+
+
+def _ensure_registry(
+    opcode_names: l107_opcode_registry.OpcodeRegistry | dict[int, str] | None,
+) -> l107_opcode_registry.OpcodeRegistry:
+    if isinstance(opcode_names, l107_opcode_registry.OpcodeRegistry):
+        return opcode_names
+    return load_opcode_registry()
+
+
+def _resolve_opcode_name(
+    direction: str,
+    opcode: int,
+    opcode_names: l107_opcode_registry.OpcodeRegistry | dict[int, str] | None,
+    role: str = "",
+) -> str:
+    port = ROLE_CANONICAL_PORTS.get(role)
+    if isinstance(opcode_names, l107_opcode_registry.OpcodeRegistry):
+        res = opcode_names.resolve(direction, opcode, port=port)
+        return res.primary_name if res.collision_kind != "unknown" else f"0x{opcode:04X}"
+    if isinstance(opcode_names, dict) and opcode in opcode_names:
+        return opcode_names[opcode]
+    res = load_opcode_registry().resolve(direction, opcode, port=port)
+    return res.primary_name if res.collision_kind != "unknown" else f"0x{opcode:04X}"
 
 
 class SboxCryptor:
@@ -200,7 +251,10 @@ def _parse_int(value: int | str) -> int:
     return int(value, 0) if isinstance(value, str) else int(value)
 
 
-def load_jsonl_fixture(path: Path, opcode_names: dict[int, str]) -> list[SessionFrame]:
+def load_jsonl_fixture(
+    path: Path,
+    opcode_names: l107_opcode_registry.OpcodeRegistry | dict[int, str] | None,
+) -> list[SessionFrame]:
     frames: list[SessionFrame] = []
     for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         text = raw_line.strip()
@@ -228,7 +282,7 @@ def load_jsonl_fixture(path: Path, opcode_names: dict[int, str]) -> list[Session
                 opcode=opcode,
                 body=body,
                 stream_hash=stream_hash,
-                opcode_name=row.get("opcode_name") or opcode_names.get(opcode, f"0x{opcode:04X}"),
+                opcode_name=row.get("opcode_name") or _resolve_opcode_name(direction, opcode, opcode_names, role),
                 has_trailer=bool(trailer_flag),
                 encrypted=bool(row.get("encrypted", opcode not in (OP_WORLD_INFO, OP_WHO_ARE_YOU))),
                 mask_ranges=list(row.get("mask_ranges") or row.get("dynamic_masks") or []),
@@ -385,8 +439,9 @@ def _append_pcap_frames(
     is_c2s: bool,
     conn_id: tuple[bytes, int, bytes, int],
     c2s_keys: dict[tuple[bytes, int, bytes, int], int],
-    opcode_names: dict[int, str],
+    opcode_names: l107_opcode_registry.OpcodeRegistry | dict[int, str] | None,
 ) -> None:
+    direction = "C2S" if is_c2s else "S2C"
     for shash, opcode, body, encrypted in extracted:
         if not is_c2s and opcode == OP_WHO_ARE_YOU and len(body) == 24:
             _, _, dec_key, _ = parse_who_are_you(body)
@@ -395,11 +450,11 @@ def _append_pcap_frames(
             SessionFrame(
                 index=len(frames) + 1,
                 role=role,
-                direction="C2S" if is_c2s else "S2C",
+                direction=direction,
                 opcode=opcode,
                 body=body,
                 stream_hash=shash,
-                opcode_name=opcode_names.get(opcode, f"0x{opcode:04X}"),
+                opcode_name=_resolve_opcode_name(direction, opcode, opcode_names, role),
                 has_trailer=is_c2s and has_valid_trailer(opcode, body, shash),
                 encrypted=encrypted,
                 mask_ranges=[[14, 22]] if opcode == OP_WHO_ARE_YOU else [],
@@ -409,7 +464,7 @@ def _append_pcap_frames(
 
 def load_pcap_fixture(
     path: Path,
-    opcode_names: dict[int, str],
+    opcode_names: l107_opcode_registry.OpcodeRegistry | dict[int, str] | None,
     dec_table: bytes,
     role_ports: dict[int, str] = DEFAULT_ROLE_PORTS,
 ) -> list[SessionFrame]:
@@ -450,7 +505,11 @@ def load_pcap_fixture(
     return frames
 
 
-def load_fixture(path: Path, opcode_names: dict[int, str], dec_table: bytes) -> list[SessionFrame]:
+def load_fixture(
+    path: Path,
+    opcode_names: l107_opcode_registry.OpcodeRegistry | dict[int, str] | None,
+    dec_table: bytes,
+) -> list[SessionFrame]:
     if path.suffix.lower() in (".pcap", ".pcapng", ".cap"):
         return load_pcap_fixture(path, opcode_names, dec_table)
     return load_jsonl_fixture(path, opcode_names)
@@ -461,35 +520,147 @@ def mask_body(body: bytes, mask_ranges: list[list[int]]) -> bytes:
         return body
     buf = bytearray(body)
     for start, end in mask_ranges:
-        lo = max(0, min(len(buf), int(start)))
         if int(end) < 0:
-            del buf[lo:]
-            continue
+            raise ValueError(
+                f"Negative mask range end is forbidden (tail truncation disabled): [{start}, {end}]"
+            )
+        lo = max(0, min(len(buf), int(start)))
         hi = max(lo, min(len(buf), int(end)))
         for idx in range(lo, hi):
             buf[idx] = 0
     return bytes(buf)
 
 
-def frame_sha256(frame: SessionFrame) -> str:
-    masked = mask_body(frame.body, frame.mask_ranges)
-    header = struct.pack("<HHH", HEADER_LEN + len(masked), frame.stream_hash, frame.opcode)
-    return hashlib.sha256(header + masked).hexdigest()
+def _frame_to_wire(frame: SessionFrame) -> bytes:
+    return struct.pack("<HHH", HEADER_LEN + len(frame.body), frame.stream_hash, frame.opcode) + frame.body
 
 
-def build_golden_manifest(fixture_name: str, s2c_frames: list[SessionFrame]) -> dict:
+def _split_structured_73de_subframes(body: bytes) -> list[bytes] | None:
+    if len(body) < HEADER_LEN:
+        return None
+    subframes: list[bytes] = []
+    cursor = 0
+    while cursor < len(body):
+        if len(body) - cursor < HEADER_LEN:
+            return None
+        sub_len, sub_hash, _ = struct.unpack_from("<HHH", body, cursor)
+        if sub_len < HEADER_LEN or sub_hash not in KNOWN_STREAMS or cursor + sub_len > len(body):
+            return None
+        subframes.append(body[cursor : cursor + sub_len])
+        cursor += sub_len
+    return subframes if subframes else None
+
+
+def _mask_structured_73de(
+    raw_wire: bytes,
+    direction: str,
+    mask_engine: l107_mask_engine.DynamicMaskEngine,
+    normalizer: l107_mask_engine.ItemSerialNormalizer,
+    depth: int = 0,
+) -> bytes | None:
+    if depth > l107_container_codec.DEFAULT_MAX_CONTAINER_DEPTH:
+        return None
+    _, outer_hash, outer_opcode = struct.unpack_from("<HHH", raw_wire, 0)
+    if outer_hash != HASH_COMPRESSED:
+        return None
+    subframes = _split_structured_73de_subframes(raw_wire[HEADER_LEN:])
+    if subframes is None:
+        return None
+    masked_subs: list[bytes] = []
+    for sub in subframes:
+        _, sub_hash, sub_opcode = struct.unpack_from("<HHH", sub, 0)
+        if sub_opcode == l107_container_codec.OP_HEARTBEAT:
+            masked_subs.append(sub)
+        elif sub_hash == HASH_COMPRESSED:
+            nested = _mask_structured_73de(sub, direction, mask_engine, normalizer, depth + 1)
+            masked_subs.append(nested if nested is not None else sub)
+        else:
+            masked_subs.append(mask_engine.mask_frame(sub, direction=direction, normalizer=normalizer).masked_frame)
+    return l107_container_codec.build_wire_frame(HASH_COMPRESSED, outer_opcode, b"".join(masked_subs))
+
+
+def _mask_session_frame(
+    frame: SessionFrame,
+    frame_index: int,
+    mask_engine: l107_mask_engine.DynamicMaskEngine,
+    normalizer: l107_mask_engine.ItemSerialNormalizer,
+    registry: l107_opcode_registry.OpcodeRegistry,
+) -> tuple[bytes, l107_mask_engine.MaskGuardViolation | None]:
+    raw_wire = _frame_to_wire(frame)
+    try:
+        l107_container_codec.unwrap_frame(raw_wire, frame_index, registry=registry)
+    except l107_container_codec.ContainerFrameError:
+        return raw_wire, None
+    try:
+        if frame.stream_hash == HASH_COMPRESSED:
+            masked_container = _mask_structured_73de(raw_wire, frame.direction, mask_engine, normalizer)
+            return (masked_container if masked_container is not None else raw_wire), None
+        masked_wire = mask_engine.mask_frame(
+            raw_wire, direction=frame.direction, normalizer=normalizer
+        ).masked_frame
+        if frame.mask_ranges:
+            masked_body = mask_body(masked_wire[HEADER_LEN:], frame.mask_ranges)
+            masked_wire = l107_container_codec.build_wire_frame(
+                frame.stream_hash, frame.opcode, masked_body
+            )
+        return masked_wire, None
+    except l107_mask_engine.MaskGuardViolation as exc:
+        return raw_wire, exc
+
+
+def frame_sha256(
+    frame: SessionFrame,
+    mask_engine: l107_mask_engine.DynamicMaskEngine | None = None,
+    normalizer: l107_mask_engine.ItemSerialNormalizer | None = None,
+    registry: l107_opcode_registry.OpcodeRegistry | None = None,
+) -> str:
+    engine = mask_engine if mask_engine is not None else load_mask_engine()
+    norm_inst = normalizer if normalizer is not None else l107_mask_engine.ItemSerialNormalizer()
+    reg = registry if registry is not None else load_opcode_registry()
+    masked_wire, guard_err = _mask_session_frame(frame, frame.index, engine, norm_inst, reg)
+    if guard_err is not None:
+        raise guard_err
+    unpacked = l107_container_codec.unwrap_frame(masked_wire, frame.index, registry=reg)
+    if len(unpacked.business_frames) == 1 and not unpacked.business_frames[0].from_container:
+        sub = unpacked.business_frames[0]
+        if l107_raw_lzma.is_lzma_opcode(sub.opcode_id):
+            decoded = l107_raw_lzma.extract_lzma_plaintext(sub.opcode_id, sub.body)
+            assert decoded is not None
+            return hashlib.sha256(masked_wire + decoded.plaintext).hexdigest()
+        return hashlib.sha256(masked_wire).hexdigest()
+    digest = hashlib.sha256()
+    for sub in unpacked.business_frames:
+        sub_wire = l107_container_codec.build_wire_frame(sub.stream_hash, sub.opcode_id, sub.body)
+        digest.update(sub.path.encode("ascii") + b":" + sub_wire)
+        if l107_raw_lzma.is_lzma_opcode(sub.opcode_id):
+            decoded = l107_raw_lzma.extract_lzma_plaintext(sub.opcode_id, sub.body)
+            assert decoded is not None
+            digest.update(b":lzma:" + decoded.plaintext)
+    return digest.hexdigest()
+
+
+def build_golden_manifest(
+    fixture_name: str,
+    s2c_frames: list[SessionFrame],
+    mask_engine: l107_mask_engine.DynamicMaskEngine | None = None,
+    registry: l107_opcode_registry.OpcodeRegistry | None = None,
+) -> dict:
+    engine = mask_engine if mask_engine is not None else load_mask_engine()
+    reg = registry if registry is not None else load_opcode_registry()
+    normalizer = l107_mask_engine.ItemSerialNormalizer()
     entries = []
     agg = hashlib.sha256()
     for pos, frame in enumerate(s2c_frames, start=1):
-        digest = frame_sha256(frame)
+        digest = frame_sha256(frame, mask_engine=engine, normalizer=normalizer, registry=reg)
         agg.update(f"{pos}:{frame.role}:0x{frame.opcode:04X}:{digest}\n".encode("ascii"))
         entries.append(
             {
                 "s2c_index": pos,
                 "frame_index": frame.index,
                 "role": frame.role,
+                "stream_hash": f"0x{frame.stream_hash:04X}",
                 "opcode": f"0x{frame.opcode:04X}",
-                "opcode_name": frame.opcode_name,
+                "opcode_name": frame.opcode_name or _resolve_opcode_name(frame.direction, frame.opcode, reg, frame.role),
                 "body_len": len(frame.body),
                 "mask_ranges": frame.mask_ranges,
                 "sha256": digest,
@@ -504,7 +675,7 @@ def build_golden_manifest(fixture_name: str, s2c_frames: list[SessionFrame]) -> 
     }
 
 
-def _hex_window(data: bytes, offset: int, radius: int = 8) -> str:
+def _hex_window(data: bytes, offset: int, radius: int = 16) -> str:
     lo = max(0, offset - radius)
     hi = min(len(data), offset + radius)
     return f"[{lo}:{hi}]={data[lo:hi].hex()}"
@@ -521,56 +692,201 @@ class FrameMismatch:
     reason: str
     expected_ctx: str
     actual_ctx: str
+    path: str = ""
+    view: str = "raw_body"
+    opcode_label: str = ""
+    error_type: str = ""
+    error_message: str = ""
 
 
-def _compare_single_frame(idx: int, exp: SessionFrame, act: SessionFrame, opcode_names: dict[int, str]) -> FrameMismatch | None:
-    if exp.role != act.role or exp.opcode != act.opcode or exp.stream_hash != act.stream_hash:
-        return FrameMismatch(
-            idx + 1,
-            exp.index,
-            act.role,
-            act.opcode,
-            opcode_names.get(act.opcode, f"0x{act.opcode:04X}"),
-            0,
-            f"frame_order_or_opcode_drift(expected={exp.role}:0x{exp.opcode:04X}, actual={act.role}:0x{act.opcode:04X})",
-            f"0x{exp.opcode:04X}",
-            f"0x{act.opcode:04X}",
-        )
-    exp_m = mask_body(exp.body, exp.mask_ranges)
-    act_m = mask_body(act.body, exp.mask_ranges)
-    if exp_m == act_m:
-        return None
-    diff_off = next((i for i in range(min(len(exp_m), len(act_m))) if exp_m[i] != act_m[i]), min(len(exp_m), len(act_m)))
-    reason = "length_mismatch" if len(exp_m) != len(act_m) else "payload_bit_mismatch"
-    return FrameMismatch(
-        idx + 1,
-        exp.index,
-        exp.role,
-        exp.opcode,
-        exp.opcode_name or opcode_names.get(exp.opcode, f"0x{exp.opcode:04X}"),
-        diff_off,
-        reason,
-        _hex_window(exp_m, diff_off),
-        _hex_window(act_m, diff_off),
+def _parse_frame_index_from_path(path: str, fallback: int) -> int:
+    head = path.split("->", 1)[0].strip()
+    if head.startswith("frame#"):
+        try:
+            return int(head[6:])
+        except ValueError:
+            return fallback
+    return fallback
+
+
+def _map_diff_to_mismatch(
+    diff: l107_diff_reporter.FrameDiff,
+    expected: list[SessionFrame],
+    actual: list[SessionFrame],
+    registry: l107_opcode_registry.OpcodeRegistry,
+    fallback_idx: int,
+) -> FrameMismatch:
+    src_idx = _parse_frame_index_from_path(diff.path, fallback_idx)
+    exp_frame = expected[src_idx] if 0 <= src_idx < len(expected) else None
+    act_frame = actual[src_idx] if 0 <= src_idx < len(actual) else None
+    ref = exp_frame or act_frame
+    s2c_index = src_idx + 1
+    frame_index = ref.index if ref is not None else s2c_index
+    role = (act_frame or exp_frame).role if (act_frame or exp_frame) is not None else ""
+    res = registry.resolve(diff.direction, diff.opcode_id, port=ROLE_CANONICAL_PORTS.get(role))
+    opcode_name = (
+        ref.opcode_name
+        if ref is not None and ref.opcode == diff.opcode_id and ref.opcode_name
+        else (res.primary_name if res.collision_kind != "unknown" else f"0x{diff.opcode_id:04X}")
     )
+    byte_offset = diff.byte_diff.offset if diff.byte_diff is not None else 0
+    if diff.status == "byte_mismatch" and diff.byte_diff is not None:
+        reason = (
+            "length_mismatch"
+            if diff.byte_diff.expected_length != diff.byte_diff.actual_length
+            else "payload_bit_mismatch"
+        )
+        exp_ctx = f"[{diff.byte_diff.context_start}:]={diff.byte_diff.expected_slice.hex()}"
+        act_ctx = f"[{diff.byte_diff.context_start}:]={diff.byte_diff.actual_slice.hex()}"
+    elif diff.status == "missing_actual":
+        reason = "missing_frame"
+        exp_ctx, act_ctx = f"0x{diff.opcode_id:04X}", "<eof>"
+    elif diff.status == "extra_actual":
+        reason = "extra_frame"
+        exp_ctx, act_ctx = "<eof>", f"0x{diff.opcode_id:04X}"
+    elif diff.status == "opcode_mismatch":
+        exp_op = exp_frame.opcode if exp_frame is not None else diff.opcode_id
+        exp_role = exp_frame.role if exp_frame is not None else role
+        reason = f"frame_order_or_opcode_drift(expected={exp_role}:0x{exp_op:04X}, actual={role}:0x{diff.opcode_id:04X})"
+        exp_ctx, act_ctx = f"0x{exp_op:04X}", f"0x{diff.opcode_id:04X}"
+    else:
+        reason = f"decode_or_guard_error({diff.error_type or 'Error'})"
+        exp_ctx, act_ctx = diff.error_type, diff.error_message
+    return FrameMismatch(
+        s2c_index=s2c_index,
+        frame_index=frame_index,
+        role=role,
+        opcode=diff.opcode_id,
+        opcode_name=opcode_name,
+        byte_offset=byte_offset,
+        reason=reason,
+        expected_ctx=exp_ctx,
+        actual_ctx=act_ctx,
+        path=diff.path,
+        view=diff.view,
+        opcode_label=diff.opcode_label,
+        error_type=diff.error_type,
+        error_message=diff.error_message,
+    )
+
+
+def _prepare_masked_inputs(
+    frames: list[SessionFrame],
+    mask_engine: l107_mask_engine.DynamicMaskEngine,
+    registry: l107_opcode_registry.OpcodeRegistry,
+) -> tuple[list[l107_diff_reporter.FrameInput], list[tuple[int, SessionFrame, l107_mask_engine.MaskGuardViolation]]]:
+    normalizer = l107_mask_engine.ItemSerialNormalizer()
+    inputs: list[l107_diff_reporter.FrameInput] = []
+    guard_errors: list[tuple[int, SessionFrame, l107_mask_engine.MaskGuardViolation]] = []
+    for idx, frame in enumerate(frames):
+        masked_wire, guard_err = _mask_session_frame(frame, idx, mask_engine, normalizer, registry)
+        if guard_err is not None:
+            guard_errors.append((idx, frame, guard_err))
+        inputs.append(
+            l107_diff_reporter.FrameInput(
+                direction=frame.direction,
+                frame_bytes=masked_wire,
+                port=ROLE_CANONICAL_PORTS.get(frame.role),
+                context_hint=frame.phase or None,
+            )
+        )
+    return inputs, guard_errors
+
+
+def compare_s2c_streams_detailed(
+    expected: list[SessionFrame],
+    actual: list[SessionFrame],
+    opcode_names: l107_opcode_registry.OpcodeRegistry | dict[int, str] | None = None,
+    mask_engine: l107_mask_engine.DynamicMaskEngine | None = None,
+) -> tuple[list[FrameMismatch], l107_diff_reporter.DiffReport]:
+    registry = _ensure_registry(opcode_names)
+    engine = mask_engine if mask_engine is not None else load_mask_engine()
+    exp_inputs, exp_guard_errs = _prepare_masked_inputs(expected, engine, registry)
+    act_inputs, act_guard_errs = _prepare_masked_inputs(actual, engine, registry)
+    report = l107_diff_reporter.compare_sessions(exp_inputs, act_inputs, registry=registry)
+    extra_diffs: list[l107_diff_reporter.FrameDiff] = []
+
+    for side, errs in (("expected", exp_guard_errs), ("actual", act_guard_errs)):
+        for idx, frame, exc in errs:
+            res = registry.resolve(frame.direction, frame.opcode, port=ROLE_CANONICAL_PORTS.get(frame.role))
+            extra_diffs.append(
+                l107_diff_reporter.FrameDiff(
+                    path=f"frame#{idx}",
+                    view="mask_guard",
+                    direction=frame.direction,
+                    opcode_id=frame.opcode,
+                    opcode_label=res.display_label(),
+                    status="error",
+                    expected_sha256="",
+                    actual_sha256="",
+                    error_type="MaskGuardViolation",
+                    error_message=f"{side}: {exc}",
+                )
+            )
+
+    # Ensure uncompressed wrapper metadata flips in LZMA frames (e.g. 0x0867 option_index) are never missed.
+    if not extra_diffs:
+        exp_locked, _ = l107_diff_reporter.normalize_session(exp_inputs, registry)
+        act_locked, _ = l107_diff_reporter.normalize_session(act_inputs, registry)
+        diff_paths = {d.path for d in report.diffs}
+        for exp_l, act_l in zip(exp_locked, act_locked):
+            if (
+                exp_l.view == "lzma_plain"
+                and act_l.view == "lzma_plain"
+                and exp_l.opcode_id == act_l.opcode_id
+                and exp_l.direction == act_l.direction
+                and not exp_l.failed
+                and not act_l.failed
+                and exp_l.path not in diff_paths
+                and act_l.path not in diff_paths
+                and exp_l.raw_body_sha256 != act_l.raw_body_sha256
+            ):
+                exp_raw = exp_inputs[exp_l.frame_index].frame_bytes[HEADER_LEN:]
+                act_raw = act_inputs[act_l.frame_index].frame_bytes[HEADER_LEN:]
+                extra_diffs.append(
+                    l107_diff_reporter.FrameDiff(
+                        path=act_l.path,
+                        view="raw_body",
+                        direction=act_l.direction,
+                        opcode_id=act_l.opcode_id,
+                        opcode_label=act_l.resolution.display_label(),
+                        status="byte_mismatch",
+                        expected_sha256=exp_l.raw_body_sha256,
+                        actual_sha256=act_l.raw_body_sha256,
+                        byte_diff=l107_diff_reporter.diff_bytes(exp_raw, act_raw),
+                    )
+                )
+
+    if extra_diffs:
+        all_diffs = tuple(list(report.diffs) + extra_diffs)
+        err_cnt = sum(1 for d in all_diffs if d.status == "error")
+        mis_cnt = sum(1 for d in all_diffs if d.status != "error")
+        report = l107_diff_reporter.DiffReport(
+            passed=(err_cnt == 0 and mis_cnt == 0),
+            total_expected_frames=report.total_expected_frames,
+            total_actual_frames=report.total_actual_frames,
+            stripped_expected_heartbeats=report.stripped_expected_heartbeats,
+            stripped_actual_heartbeats=report.stripped_actual_heartbeats,
+            matched_count=max(0, report.matched_count - len(extra_diffs)),
+            mismatch_count=mis_cnt,
+            error_count=err_cnt,
+            diffs=all_diffs,
+        )
+
+    mismatches = [
+        _map_diff_to_mismatch(diff, expected, actual, registry, idx)
+        for idx, diff in enumerate(report.diffs)
+    ]
+    return mismatches, report
 
 
 def compare_s2c_streams(
     expected: list[SessionFrame],
     actual: list[SessionFrame],
-    opcode_names: dict[int, str],
+    opcode_names: l107_opcode_registry.OpcodeRegistry | dict[int, str] | None = None,
+    mask_engine: l107_mask_engine.DynamicMaskEngine | None = None,
 ) -> list[FrameMismatch]:
-    mismatches: list[FrameMismatch] = []
-    for idx in range(min(len(expected), len(actual))):
-        diff = _compare_single_frame(idx, expected[idx], actual[idx], opcode_names)
-        if diff is not None:
-            mismatches.append(diff)
-    for idx in range(len(actual), len(expected)):
-        exp = expected[idx]
-        mismatches.append(FrameMismatch(idx + 1, exp.index, exp.role, exp.opcode, exp.opcode_name, 0, "missing_frame", f"0x{exp.opcode:04X}", "<eof>"))
-    for idx in range(len(expected), len(actual)):
-        act = actual[idx]
-        mismatches.append(FrameMismatch(idx + 1, idx + 1, act.role, act.opcode, opcode_names.get(act.opcode, f"0x{act.opcode:04X}"), 0, "extra_frame", "<eof>", f"0x{act.opcode:04X}"))
+    mismatches, _ = compare_s2c_streams_detailed(expected, actual, opcode_names, mask_engine)
     return mismatches
 
 
@@ -636,33 +952,18 @@ class WirePeer:
         self.sock.close()
 
 
-def _parse_allow_switch_channel(body: bytes) -> tuple[str, str, str]:
-    channel, off = read_wstr(body, 4)
-    account, off = read_wstr(body, off)
-    transfer_key, _ = read_wstr(body, off)
-    return channel, account, transfer_key
-
-
-def _patch_switch_channel_body(frame: SessionFrame, handoff: tuple[str, str, str]) -> bytes:
-    payload = frame.body[:-3] if frame.has_trailer and has_valid_trailer(frame.opcode, frame.body, frame.stream_hash) else frame.body
-    old_ch, off = read_wstr(payload, 0)
-    old_acct, off = read_wstr(payload, off)
-    _, tail_off = read_wstr(payload, off)
-    channel, account, transfer_key = handoff
-    return wstr(channel or old_ch) + wstr(account or old_acct) + wstr(transfer_key) + payload[tail_off:]
-
-
 def replay_session(
     fixture_frames: list[SessionFrame],
     ports: dict[str, int],
     enc_table: bytes,
     dec_table: bytes,
-    opcode_names: dict[int, str],
+    opcode_names: l107_opcode_registry.OpcodeRegistry | dict[int, str] | None,
     host: str = "127.0.0.1",
 ) -> list[SessionFrame]:
     captured: list[SessionFrame] = []
     peers: dict[str, WirePeer] = {}
-    handoff: tuple[str, str, str] | None = None
+    session_ctx = l107_session_backfill.SessionContext()
+    backfill = l107_session_backfill.SessionBackfillPipeline(session_ctx)
     try:
         for frame in fixture_frames:
             peer = peers.get(frame.role)
@@ -671,8 +972,23 @@ def replay_session(
                 peer = WirePeer(host, ports[frame.role], enc_table, dec_table, gst)
                 peers[frame.role] = peer
             if frame.direction == "C2S":
-                body = _patch_switch_channel_body(frame, handoff) if frame.opcode == OP_SWITCH_CHANNEL and handoff else frame.body
-                peer.send_frame(frame.opcode, body, frame.stream_hash, recompute_trailer=frame.has_trailer)
+                if frame.opcode == OP_SWITCH_CHANNEL and session_ctx.get("sessionKey"):
+                    raw_c2s = _frame_to_wire(frame)
+                    patched_c2s = backfill.prepare_c2s_frame(
+                        raw_c2s, override_channel=True, override_account=True
+                    )
+                    peer.send_frame(
+                        frame.opcode,
+                        patched_c2s[HEADER_LEN:],
+                        frame.stream_hash,
+                        recompute_trailer=False,
+                    )
+                    if frame.has_trailer:
+                        peer.seq = (peer.seq + 1) & 0xFF
+                else:
+                    peer.send_frame(
+                        frame.opcode, frame.body, frame.stream_hash, recompute_trailer=frame.has_trailer
+                    )
                 continue
             if frame.opcode == OP_WHO_ARE_YOU and peer.handshake_frame is not None:
                 shash, op, body = peer.handshake_frame
@@ -680,7 +996,8 @@ def replay_session(
             else:
                 shash, op, body = peer.recv_frame(timeout=5.0)
             if op == OP_ALLOW_SWITCH_CHANNEL and len(body) > 10:
-                handoff = _parse_allow_switch_channel(body)
+                s2c_wire = struct.pack("<HHH", HEADER_LEN + len(body), shash, op) + body
+                backfill.on_s2c_frame(s2c_wire)
             captured.append(
                 SessionFrame(
                     index=frame.index,
@@ -689,13 +1006,24 @@ def replay_session(
                     opcode=op,
                     body=body,
                     stream_hash=shash,
-                    opcode_name=opcode_names.get(op, f"0x{op:04X}"),
+                    opcode_name=_resolve_opcode_name("S2C", op, opcode_names, frame.role),
                     mask_ranges=frame.mask_ranges,
+                    phase=frame.phase,
                 )
             )
         for role, peer in peers.items():
             for shash, op, body in peer.drain_extra():
-                captured.append(SessionFrame(len(captured) + 1, role, "S2C", op, body, shash, opcode_names.get(op, f"0x{op:04X}")))
+                captured.append(
+                    SessionFrame(
+                        len(captured) + 1,
+                        role,
+                        "S2C",
+                        op,
+                        body,
+                        shash,
+                        _resolve_opcode_name("S2C", op, opcode_names, role),
+                    )
+                )
     finally:
         for peer in peers.values():
             peer.close()
@@ -711,7 +1039,7 @@ class MockLoopbackServer:
         enc_table: bytes,
         dec_table: bytes,
         s2c_mutator: Callable[[int, str, int, bytes], list[tuple[int, int, bytes]]] | None = None,
-        dynamic_session_key: str = "l107-mock-session-key-0001",
+        dynamic_session_key: str = DEFAULT_MOCK_SESSION_KEY,
     ) -> None:
         self.enc_table = enc_table
         self.dec_table = dec_table
@@ -786,8 +1114,10 @@ class MockLoopbackServer:
     def _prepare_s2c(self, role: str, step: SessionFrame) -> list[tuple[int, int, bytes]]:
         body = step.body
         if step.opcode == OP_ALLOW_SWITCH_CHANNEL and len(body) > 10:
-            ch, acct, _ = _parse_allow_switch_channel(body)
-            body = body[:4] + wstr(ch) + wstr(acct) + wstr(self.dynamic_session_key)
+            ch, off = read_wstr(body, 4)
+            acct, off = read_wstr(body, off)
+            _, tail_off = read_wstr(body, off)
+            body = body[:4] + wstr(ch) + wstr(acct) + wstr(self.dynamic_session_key) + body[tail_off:]
         with self.lock:
             self.s2c_counter += 1
             seq_idx = self.s2c_counter
@@ -836,30 +1166,77 @@ class SandboxJvmServer:
         self.proc: subprocess.Popen[bytes] | None = None
         self.ports: dict[str, int] = {}
         self.ctrl_path: Path | None = None
+        self.command: list[str] = []
         self._log_stream = None
+
+    def build_sandbox_config(self, work: Path, cfg_path: Path | None = None) -> l107_sandbox_launcher.SandboxConfig:
+        return l107_sandbox_launcher.SandboxConfig(
+            jar_path=self.jar,
+            seed_db_path=self.seed_db,
+            work_dir=work,
+            config_path=cfg_path,
+            resource_root=self.resource_root,
+            lib_dir=REPO_ROOT / "app" / "lib",
+            keepalive_enabled=False,
+            gateway_auto_advance=False,
+            heap_xms="64m",
+            heap_xmx="512m",
+        )
+
+    def build_jvm_properties(
+        self,
+        work: Path,
+        sandbox_db: Path,
+        ports: dict[str, int],
+        cfg_path: Path,
+        logs_dir: Path,
+        ctrl_path: Path,
+    ) -> list[str]:
+        cfg = self.build_sandbox_config(work, cfg_path)
+        return l107_sandbox_launcher.build_jvm_properties(
+            cfg,
+            db_path=sandbox_db,
+            ports=(ports["worldstatus"], ports["gateway"], ports["game"]),
+            log_dir=logs_dir,
+            control_file=ctrl_path,
+        )
+
+    def build_command(
+        self,
+        work: Path,
+        sandbox_db: Path,
+        ports: dict[str, int],
+        cfg_path: Path,
+        logs_dir: Path,
+        ctrl_path: Path,
+    ) -> list[str]:
+        cfg = self.build_sandbox_config(work, cfg_path)
+        return l107_sandbox_launcher.build_jvm_command(
+            cfg,
+            db_path=sandbox_db,
+            ports=(ports["worldstatus"], ports["gateway"], ports["game"]),
+            log_dir=logs_dir,
+            control_file=ctrl_path,
+        )
 
     def __enter__(self) -> SandboxJvmServer:
         try:
             self.tmp_ctx = tempfile.TemporaryDirectory(prefix="l107_sandbox_")
             work = Path(self.tmp_ctx.name)
-            sandbox_db = work / "sandbox.db"
-            with closing(sqlite3.connect(f"file:{self.seed_db.as_posix()}?mode=ro", uri=True)) as src:
-                with closing(sqlite3.connect(sandbox_db)) as dst:
-                    src.backup(dst)
-            self.ports = _allocate_loopback_ports()
+            sandbox_db = l107_sandbox_launcher.clone_sqlite_db(self.seed_db, work / "sandbox.db")
+            ws_port, gw_port, game_port = l107_sandbox_launcher.allocate_free_ports(3)
+            self.ports = {"worldstatus": ws_port, "gateway": gw_port, "game": game_port}
             cfg_path = self._write_config(work, sandbox_db)
             logs_dir = work / "logs"
             logs_dir.mkdir()
             self.ctrl_path = work / "run" / "control.json"
             self.ctrl_path.parent.mkdir()
-            cp = os.pathsep.join([str(self.jar), *[str(p.resolve()) for p in sorted((REPO_ROOT / "app/lib").glob("*.jar"))]])
+            self.command = self.build_command(
+                work, sandbox_db, self.ports, cfg_path, logs_dir, self.ctrl_path
+            )
             self._log_stream = (logs_dir / "console.log").open("wb")
             self.proc = subprocess.Popen(
-                [
-                    "java", "-Xms64m", "-Xmx512m", "-Dfile.encoding=UTF-8", "--enable-native-access=ALL-UNNAMED",
-                    f"-Djfzr.config={cfg_path}", f"-Djfzr.log.dir={logs_dir}", f"-Djfzr.control.file={self.ctrl_path}",
-                    "-cp", cp, "org.jfzr.Bootstrap",
-                ],
+                self.command,
                 cwd=work,
                 stdout=self._log_stream,
                 stderr=subprocess.STDOUT,
@@ -942,32 +1319,94 @@ def verify_or_update_golden(
     fixture_path: Path,
     expected_s2c: list[SessionFrame],
     actual_s2c: list[SessionFrame],
-    opcode_names: dict[int, str],
+    opcode_names: l107_opcode_registry.OpcodeRegistry | dict[int, str] | None,
     update_golden: bool,
-) -> tuple[bool, dict]:
-    mismatches = compare_s2c_streams(expected_s2c, actual_s2c, opcode_names)
+    mask_engine: l107_mask_engine.DynamicMaskEngine | None = None,
+) -> tuple[bool, dict, l107_diff_reporter.DiffReport]:
+    registry = _ensure_registry(opcode_names)
+    engine = mask_engine if mask_engine is not None else load_mask_engine()
+    mismatches, diff_report = compare_s2c_streams_detailed(expected_s2c, actual_s2c, registry, engine)
     manifest_path = golden_manifest_path(fixture_path)
-    actual_manifest = build_golden_manifest(fixture_path.name, actual_s2c)
+    diff_payload = json.loads(l107_diff_render.render_json(diff_report))
+    if diff_report.error_count > 0:
+        return (
+            False,
+            {
+                "status": "FAIL",
+                "reason": "decode_or_guard_failed",
+                "mismatches": [m.__dict__ for m in mismatches],
+                "diff_report": diff_payload,
+                "diff_text": l107_diff_render.render_text(diff_report),
+            },
+            diff_report,
+        )
+    actual_manifest = build_golden_manifest(
+        fixture_path.name, actual_s2c, mask_engine=engine, registry=registry
+    )
     if update_golden:
-        structural_errors = [m for m in mismatches if m.reason not in ("payload_bit_mismatch", "length_mismatch")]
+        structural_errors = [
+            m for m in mismatches if m.reason not in ("payload_bit_mismatch", "length_mismatch")
+        ]
         if structural_errors:
-            return False, {"status": "FAIL", "reason": "structural_integrity_failed", "mismatches": [m.__dict__ for m in structural_errors]}
+            return (
+                False,
+                {
+                    "status": "FAIL",
+                    "reason": "structural_integrity_failed",
+                    "mismatches": [m.__dict__ for m in structural_errors],
+                    "diff_report": diff_payload,
+                },
+                diff_report,
+            )
         tmp_file = manifest_path.with_suffix(".golden.json.tmp")
         tmp_file.write_text(json.dumps(actual_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         os.replace(tmp_file, manifest_path)
-        return True, {"status": "UPDATED", "manifest": str(manifest_path), "session_sha256": actual_manifest["session_sha256"]}
+        return (
+            True,
+            {
+                "status": "UPDATED",
+                "manifest": str(manifest_path),
+                "session_sha256": actual_manifest["session_sha256"],
+                "diff_report": diff_payload,
+            },
+            diff_report,
+        )
     if mismatches:
-        return False, {"status": "FAIL", "mismatches": [m.__dict__ for m in mismatches], "session_sha256": actual_manifest["session_sha256"]}
+        return (
+            False,
+            {
+                "status": "FAIL",
+                "mismatches": [m.__dict__ for m in mismatches],
+                "session_sha256": actual_manifest["session_sha256"],
+                "diff_report": diff_payload,
+                "diff_text": l107_diff_render.render_text(diff_report),
+            },
+            diff_report,
+        )
     if manifest_path.is_file():
         locked = json.loads(manifest_path.read_text(encoding="utf-8"))
         if locked.get("session_sha256") != actual_manifest["session_sha256"]:
-            return False, {
-                "status": "FAIL",
-                "reason": "golden_sha256_mismatch",
-                "expected_sha256": locked.get("session_sha256"),
-                "actual_sha256": actual_manifest["session_sha256"],
-            }
-    return True, {"status": "PASS", "s2c_frames": len(actual_s2c), "session_sha256": actual_manifest["session_sha256"]}
+            return (
+                False,
+                {
+                    "status": "FAIL",
+                    "reason": "golden_sha256_mismatch",
+                    "expected_sha256": locked.get("session_sha256"),
+                    "actual_sha256": actual_manifest["session_sha256"],
+                    "diff_report": diff_payload,
+                },
+                diff_report,
+            )
+    return (
+        True,
+        {
+            "status": "PASS",
+            "s2c_frames": len(actual_s2c),
+            "session_sha256": actual_manifest["session_sha256"],
+            "diff_report": diff_payload,
+        },
+        diff_report,
+    )
 
 
 def _resolve_server_mode(args: argparse.Namespace) -> str:
@@ -985,6 +1424,8 @@ def _resolve_server_mode(args: argparse.Namespace) -> str:
 def run_cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="L107 Dual-Mode Golden Protocol Replay Engine")
     parser.add_argument("--fixture", type=Path, default=DEFAULT_FIXTURE)
+    parser.add_argument("--mask-rules", type=Path, default=DEFAULT_MASK_RULES)
+    parser.add_argument("--diff-format", choices=("json", "text", "ansi"), default="json")
     parser.add_argument("--mock-server", action="store_true")
     parser.add_argument("--sandbox-server", action="store_true")
     parser.add_argument("--jar", type=Path, default=REPO_ROOT / "server-source" / "build" / "server.jar")
@@ -998,25 +1439,28 @@ def run_cli(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     started = time.perf_counter()
     enc_table, dec_table = load_sboxes()
-    opcode_names = load_opcode_names()
-    frames = load_fixture(args.fixture, opcode_names, dec_table)
+    registry = load_opcode_registry()
+    mask_engine = load_mask_engine(args.mask_rules)
+    frames = load_fixture(args.fixture, registry, dec_table)
     expected_s2c = [f for f in frames if f.direction == "S2C"]
     mode = _resolve_server_mode(args)
     if mode == "mock":
         with MockLoopbackServer(frames, enc_table, dec_table) as srv:
-            actual_s2c = replay_session(frames, srv.ports, enc_table, dec_table, opcode_names)
+            actual_s2c = replay_session(frames, srv.ports, enc_table, dec_table, registry)
             mock_errors = list(srv.errors)
     elif mode == "sandbox":
         if not args.db or not args.resource_root:
             raise SystemExit("--sandbox-server requires --db and --resource-root")
         with SandboxJvmServer(args.jar, args.db, args.resource_root) as srv:
-            actual_s2c = replay_session(frames, srv.ports, enc_table, dec_table, opcode_names)
+            actual_s2c = replay_session(frames, srv.ports, enc_table, dec_table, registry)
             mock_errors = []
     else:
         ports = {"worldstatus": args.world_port, "gateway": args.gateway_port, "game": args.game_port}
-        actual_s2c = replay_session(frames, ports, enc_table, dec_table, opcode_names, host=args.host)
+        actual_s2c = replay_session(frames, ports, enc_table, dec_table, registry, host=args.host)
         mock_errors = []
-    ok, report = verify_or_update_golden(args.fixture, expected_s2c, actual_s2c, opcode_names, args.update_golden)
+    ok, report, diff_report = verify_or_update_golden(
+        args.fixture, expected_s2c, actual_s2c, registry, args.update_golden, mask_engine=mask_engine
+    )
     if mock_errors:
         ok = False
         report["status"] = "FAIL"
@@ -1024,7 +1468,12 @@ def run_cli(argv: list[str] | None = None) -> int:
     report["mode"] = mode
     report["total_frames"] = len(frames)
     report["elapsed_s"] = round(time.perf_counter() - started, 4)
-    print(json.dumps(report, indent=2, ensure_ascii=False))
+    if args.diff_format == "ansi":
+        print(l107_diff_render.render_ansi(diff_report))
+    elif args.diff_format == "text":
+        print(l107_diff_render.render_text(diff_report))
+    else:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0 if ok else 1
 
 
