@@ -136,20 +136,55 @@ final class MonsterLootEquipment {
       return null;
     }
     String item = candidates.get(owner.random.nextInt(candidates.size()));
-    var statuses = new TreeMap<String, Double>();
+    Map<String, Double> statuses = Map.of();
     if (randomTemplate) {
-      EquipmentMeta meta = readEquipmentMeta(connection, item, part, levels[0]);
-      if (meta.identified()) {
-        if (!mergeSettlementTemplateStatuses(connection, grade, item, statuses)) {
-          log.warn("[monster-loot] skipping template equipment {} ({}) due to missing SDB status factors",
-              item, grade);
-          return null;
-        }
-        mergeRandomIdentifyAffixes(owner, connection, meta, grade, statuses);
+      statuses =
+          resolveIdentifiedTemplateStatuses(
+              owner, connection, item, part, grade, levels[0], null);
+      if (statuses == null) {
+        log.warn("[monster-loot] skipping template equipment {} ({}) due to missing SDB status factors",
+            item, grade);
+        return null;
       }
     }
-    var drop = new MonsterLootDao.Item(item, 1, 0L, grade, Map.copyOf(statuses));
+    var drop = new MonsterLootDao.Item(item, 1, 0L, grade, statuses);
     return enhance(owner, connection, drop, inputValue.value("RandomEnhanceInfoId"));
+  }
+
+  static Map<String, Double> resolveIdentifiedTemplateStatuses(
+      MonsterLootDao owner,
+      Connection connection,
+      String itemId,
+      String fallbackPart,
+      String grade,
+      int fallbackLevel,
+      Map<String, Double> baseStats)
+      throws Exception {
+    EquipmentMeta meta = readEquipmentMeta(connection, itemId, fallbackPart, fallbackLevel);
+    if (!meta.identified()) {
+      return Map.of();
+    }
+    var statuses = new TreeMap<String, Double>();
+    if (baseStats != null && !baseStats.isEmpty()) {
+      copyValidStatuses(baseStats, statuses);
+    }
+    if (statuses.isEmpty()
+        && !mergeSettlementTemplateStatuses(connection, grade, itemId, statuses)) {
+      return null;
+    }
+    mergeRandomIdentifyAffixes(owner, connection, meta, grade, statuses);
+    return Map.copyOf(statuses);
+  }
+
+  private static void copyValidStatuses(
+      Map<String, Double> source, TreeMap<String, Double> target) {
+    for (var entry : source.entrySet()) {
+      String key = entry.getKey();
+      Double value = entry.getValue();
+      if (key != null && !key.isBlank() && value != null && Double.isFinite(value)) {
+        target.put(key, value);
+      }
+    }
   }
 
   private static String chooseField(
