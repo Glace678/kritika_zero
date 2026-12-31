@@ -3,12 +3,17 @@ package org.jfzr.expansion;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.expansion.l001.SecurityEnforcementCoordinator;
 import org.jfzr.expansion.l001.SecurityTelemetryAuditStore;
 import org.jfzr.expansion.l001.SecurityTelemetryAuditStore.AuditEntry;
 import org.jfzr.expansion.l001.SecurityTelemetryCodec;
@@ -71,6 +76,9 @@ public final class L001SecurityTelemetryEnforcementTest {
     verifyBeingDebuggedAutoSuspendAndRestartBan(dbPath);
     verifyTamperedDllAndResourceHashEnforcement(dbPath);
     verifyProgressiveEscalationForStatsAndDiscards(dbPath);
+    verifyPreCharacterBanDoesNotKickInnocentCharacterOne(tempDir);
+    verifyRouterFailClosedOnClosedAndReadOnlyDb(tempDir);
+    verifySubThresholdRiskPersistedAcrossReopen(tempDir);
 
     System.out.println("L001SecurityTelemetryEnforcementTest PASS (" + assertions + " assertions)");
   }
@@ -338,6 +346,108 @@ public final class L001SecurityTelemetryEnforcementTest {
       check(
           FairPlayBanStore.activeBan(reopened, account, 501L, "") != null,
           "progressive escalation activeBan survives restart");
+    }
+  }
+
+  private static void verifyPreCharacterBanDoesNotKickInnocentCharacterOne(Path tempDir)
+      throws Exception {
+    Path dbPath = tempDir.resolve("router-no-kick-char1.db");
+    try (Database db = new Database(dbPath.toString())) {
+      SessionManager sessions = new SessionManager();
+      Session innocentChar1 = makeSession(sessions, "innocent_char1", 9001L, 1);
+      Session innocentAccIdMatch = makeSession(sessions, "innocent_accid", 9002L, 3001);
+      Session cheaterPreChar = makeSession(sessions, "cheater_prechar", 3001L, 0);
+
+      Packet pkt =
+          SecurityTelemetryCodec.encode(
+              new BeingDebuggedReport(0x01, 1, 888_000L, "cheatengine.exe"));
+      DispatchOutcome out =
+          SecurityTelemetryRouter.dispatchDetailed(
+              db, sessions, cheaterPreChar, pkt, 1_700_000_400_000L, true);
+
+      check(out.handled() && out.banId() > 0L, "pre-char cheater banned");
+      check(out.decision().owner() == 0L, "pre-char decision owner projected to 0L");
+      check(cheaterPreChar.isRevoked() && !cheaterPreChar.channel().isOpen(), "cheater kicked");
+      check(
+          !innocentChar1.isRevoked() && innocentChar1.channel().isOpen(),
+          "innocent characterId=1 must NOT be kicked");
+      check(
+          !innocentAccIdMatch.isRevoked() && innocentAccIdMatch.channel().isOpen(),
+          "innocent character matching cheater accountId must NOT be kicked");
+      try (Connection conn = db.open()) {
+        check(FairPlayEnforcementEngine.verifyJournal(conn), "router evidence journal verifies");
+      }
+    }
+  }
+
+  private static void verifyRouterFailClosedOnClosedAndReadOnlyDb(Path tempDir) throws Exception {
+    Packet pkt =
+        SecurityTelemetryCodec.encode(new BeingDebuggedReport(0x01, 2, 777_000L, "x64dbg.exe"));
+
+    // Closed DB
+    Path closedPath = tempDir.resolve("router-closed.db");
+    Database closedDb = new Database(closedPath.toString());
+    closedDb.close();
+    SessionManager closedSessions = new SessionManager();
+    Session closedSuspect = makeSession(closedSessions, "closed_router_cheater", 6001L, 0);
+    DispatchOutcome closedOut =
+        SecurityTelemetryRouter.dispatchDetailed(
+            closedDb, closedSessions, closedSuspect, pkt, 1_700_000_500_000L, true);
+    check(closedOut.handled(), "closed DB dispatch handled");
+    check(closedSuspect.isRevoked(), "closed DB fail-closed revokes session");
+    check(!closedSuspect.channel().isOpen(), "closed DB fail-closed closes channel");
+    check(
+        SecurityEnforcementCoordinator.isTemporarilyBlocked(
+            closedDb, "closed_router_cheater", 0L, ""),
+        "closed DB fail-closed records shared temp blocklist");
+
+    // Read-only DB
+    Path roPath = tempDir.resolve("router-ro.db");
+    try (Database initDb = new Database(roPath.toString());
+        Connection conn = initDb.open()) {
+      FairPlayBanStore.ensureSchema(conn);
+    }
+    try (Database roDb = Database.readOnlySnapshot(roPath, SoloBalance.VANILLA)) {
+      SessionManager roSessions = new SessionManager();
+      Session roSuspect = makeSession(roSessions, "ro_router_cheater", 6002L, 0);
+      DispatchOutcome roOut =
+          SecurityTelemetryRouter.dispatchDetailed(
+              roDb, roSessions, roSuspect, pkt, 1_700_000_501_000L, true);
+      check(roOut.handled(), "read-only DB dispatch handled");
+      check(roSuspect.isRevoked(), "read-only DB fail-closed revokes session");
+      check(!roSuspect.channel().isOpen(), "read-only DB fail-closed closes channel");
+      check(
+          SecurityEnforcementCoordinator.isTemporarilyBlocked(roDb, "ro_router_cheater", 0L, ""),
+          "read-only DB fail-closed records shared temp blocklist");
+    }
+  }
+
+  private static void verifySubThresholdRiskPersistedAcrossReopen(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("router-risk-persist.db");
+    String account = "sub_threshold_router";
+    try (Database db = new Database(dbPath.toString())) {
+      SessionManager sessions = new SessionManager();
+      Session session = makeSession(sessions, account, 7001L, 0);
+      Packet moderateDrift =
+          SecurityTelemetryCodec.encode(new PacketSendStatsReport(5_000L, 100L, 8_000L, 40L, 2_200));
+      DispatchOutcome out =
+          SecurityTelemetryRouter.dispatchDetailed(
+              db, sessions, session, moderateDrift, 1_700_000_600_000L, true);
+      check(out.decision().grade() == FairPlayEnforcementEngine.Grade.OBSERVE, "moderate drift OBSERVE");
+      check(out.banId() == 0L && !session.isRevoked(), "sub-threshold does not ban or kick");
+    }
+
+    try (Database reopened = new Database(dbPath.toString());
+        Connection conn = reopened.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT score FROM p9_fairplay_risk_state WHERE account_key=?")) {
+      ps.setString(1, account);
+      try (ResultSet rs = ps.executeQuery()) {
+        check(
+            rs.next() && rs.getDouble(1) >= 35.0,
+            "router sub-threshold risk persisted in p9_fairplay_risk_state");
+      }
     }
   }
 

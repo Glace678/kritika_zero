@@ -52,6 +52,10 @@ public final class L001ConcurrentEnforcementTest {
       testConcurrent16ThreadsSameAccount(tempDir);
       testPreLoginNoAccountIpBlockAndRiskMerge(tempDir);
       testFailClosedOnReadOnlyAndClosedDatabase(tempDir);
+      testPreCharacterBanDoesNotKickInnocentCharacterOne(tempDir);
+      testQuarantineUpgradesToPermanentAutoSuspend(tempDir);
+      testNatPreLoginIsolationAndConcurrentMergeRace(tempDir);
+      testPureIpBanAtomicityAndSubThresholdRiskPersistence(tempDir);
       System.out.println("L001_CONCURRENT_ENFORCEMENT_TEST ALL PASSED");
     } finally {
       deleteRecursively(tempDir);
@@ -293,6 +297,245 @@ public final class L001ConcurrentEnforcementTest {
       clCh.finishAndReleaseAll();
     }
     System.out.println("PASS testFailClosedOnReadOnlyAndClosedDatabase");
+  }
+
+  /**
+   * 验收 4：未选角账号触发封禁时，不误踢在线无辜角色 characterId == 1，且证据链 verifyJournal 通过。
+   */
+  private static void testPreCharacterBanDoesNotKickInnocentCharacterOne(Path tempDir)
+      throws Exception {
+    Path dbPath = tempDir.resolve("no-kick-char1.db");
+    SessionManager sessions = new SessionManager();
+    IpEmbeddedChannel chInnocent = new IpEmbeddedChannel("10.50.0.10", 51001);
+    IpEmbeddedChannel chCheater = new IpEmbeddedChannel("10.50.0.10", 51002);
+    try (Database db = new Database(dbPath.toString());
+        SecurityEnforcementCoordinator coordinator =
+            new SecurityEnforcementCoordinator(db, sessions)) {
+      Session innocent = new Session(sessions.nextId(), chInnocent, Stage.GAME);
+      innocent.account("innocent");
+      innocent.characterId(1);
+      Session cheater = new Session(sessions.nextId(), chCheater, Stage.GATEWAY);
+      cheater.account("cheater");
+      sessions.add(innocent);
+      sessions.add(cheater);
+
+      EnforcementResult result = coordinator.handleBeingDebugged(cheater, true);
+      check(result.enforced(), "cheater 0xDCE6 enforced");
+      check(result.banId() > 0L, "cheater ban persisted");
+      check(result.decision().owner() == 0L, "unselected-character decision owner projected to 0L");
+      check(cheater.isRevoked(), "cheater session revoked");
+      check(!chCheater.isOpen(), "cheater channel closed");
+      check(!innocent.isRevoked(), "innocent characterId=1 must NOT be revoked");
+      check(chInnocent.isOpen(), "innocent characterId=1 channel must stay open");
+
+      try (Connection conn = db.open()) {
+        check(FairPlayEnforcementEngine.verifyJournal(conn), "evidence journal verifies cleanly");
+      }
+    } finally {
+      chInnocent.finishAndReleaseAll();
+      chCheater.finishAndReleaseAll();
+    }
+    System.out.println("PASS testPreCharacterBanDoesNotKickInnocentCharacterOne");
+  }
+
+  /**
+   * 验收 5：账号先触发 QUARANTINE（expires_at > 0），再触发 0xDCE6 AUTO_SUSPEND，
+   * 必须升级为永久封禁（expires_at == 0）并追加证据链。
+   */
+  private static void testQuarantineUpgradesToPermanentAutoSuspend(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("upgrade-ban.db");
+    SessionManager sessions = new SessionManager();
+    IpEmbeddedChannel ch1 = new IpEmbeddedChannel("10.51.0.1", 52001);
+    IpEmbeddedChannel ch2 = new IpEmbeddedChannel("10.51.0.2", 52002);
+    String account = "upgrade_target";
+    try (Database db = new Database(dbPath.toString());
+        SecurityEnforcementCoordinator coordinator =
+            new SecurityEnforcementCoordinator(db, sessions)) {
+      Session s1 = new Session(sessions.nextId(), ch1, Stage.GAME);
+      s1.account(account);
+      s1.characterId(701);
+      sessions.add(s1);
+
+      Signal quarantineSignal = new Signal(Signal.Kind.RESOURCE, 90, 1.0, 0.0, false);
+      EnforcementResult qRes = coordinator.recordAndEnforce(s1, quarantineSignal, true);
+      check(qRes.enforced() && !qRes.deduplicated(), "initial QUARANTINE persisted");
+      check(
+          qRes.decision().grade() == FairPlayEnforcementEngine.Grade.QUARANTINE,
+          "first hit is QUARANTINE");
+      Map<String, Object> qBan = FairPlayBanStore.activeBan(db, account, 701L, "");
+      check(qBan != null, "QUARANTINE activeBan exists");
+      check(
+          qBan.get("expires_at") instanceof Number n && n.longValue() > 0L,
+          "QUARANTINE ban is temporary (expires_at > 0)");
+
+      Session s2 = new Session(sessions.nextId(), ch2, Stage.GAME);
+      s2.account(account);
+      s2.characterId(701);
+      sessions.add(s2);
+
+      EnforcementResult sRes = coordinator.handleBeingDebugged(s2, true);
+      check(sRes.enforced(), "AUTO_SUSPEND enforced");
+      check(!sRes.deduplicated(), "QUARANTINE -> AUTO_SUSPEND must NOT be deduplicated");
+      check(sRes.banId() == qRes.banId(), "upgrade updates existing ban row in place");
+
+      Map<String, Object> upgraded = FairPlayBanStore.activeBan(db, account, 701L, "");
+      check(upgraded != null, "upgraded activeBan exists");
+      check(
+          upgraded.get("expires_at") instanceof Number n && n.longValue() == 0L,
+          "upgraded AUTO_SUSPEND ban is permanent (expires_at == 0)");
+      check(countEvidenceRows(db) >= 2L, "p9_fairplay_evidence records both QUARANTINE and upgrade");
+      try (Connection conn = db.open()) {
+        check(FairPlayEnforcementEngine.verifyJournal(conn), "upgraded journal verifies cleanly");
+      }
+    } finally {
+      ch1.finishAndReleaseAll();
+      ch2.finishAndReleaseAll();
+    }
+    System.out.println("PASS testQuarantineUpgradesToPermanentAutoSuspend");
+  }
+
+  /**
+   * 验收 6：NAT 同 IP 不同连接预登录风险隔离 + 8 线程 * 200 次并发 assessSignal/mergePreLoginRisk 零竞态。
+   */
+  private static void testNatPreLoginIsolationAndConcurrentMergeRace(Path tempDir)
+      throws Exception {
+    Path dbPath = tempDir.resolve("nat-and-race.db");
+    SessionManager sessions = new SessionManager();
+    IpEmbeddedChannel chA = new IpEmbeddedChannel("203.0.113.55", 53001);
+    IpEmbeddedChannel chB = new IpEmbeddedChannel("203.0.113.55", 53002);
+    try (Database db = new Database(dbPath.toString());
+        SecurityEnforcementCoordinator coordinator =
+            new SecurityEnforcementCoordinator(db, sessions)) {
+      Session sessionA = new Session(sessions.nextId(), chA, Stage.GATEWAY);
+      Session sessionB = new Session(sessions.nextId(), chB, Stage.GATEWAY);
+      sessions.add(sessionA);
+      sessions.add(sessionB);
+
+      // Session A accumulates high pre-login risk (75)
+      EnforcementResult preA =
+          coordinator.recordAndEnforce(
+              sessionA, new Signal(Signal.Kind.RATE, 75, 100, 10, false), true);
+      check(!preA.enforced(), "session A pre-login 75 below quarantine");
+
+      // Session B on the exact same NAT IP logs in as innocent_nat
+      sessionB.account("innocent_nat");
+      EnforcementResult cleanB = coordinator.recordAndEnforce(sessionB, Signal.OK, true);
+      check(
+          cleanB.decision().score() == 0.0,
+          "innocent_nat must have 0 risk score, got=" + cleanB.decision().score());
+      check(!cleanB.enforced() && !sessionB.isRevoked(), "innocent_nat must not be banned or kicked");
+
+      // Session A itself logs in as cheater_nat and inherits its own pre-login risk
+      sessionA.account("cheater_nat");
+      EnforcementResult postA =
+          coordinator.recordAndEnforce(
+              sessionA, new Signal(Signal.Kind.RATE, 20, 50, 10, false), true);
+      check(
+          postA.enforced() && sessionA.isRevoked(),
+          "cheater_nat inherits own session pre-login risk and gets enforced");
+
+      // 8 threads * 200 iterations concurrent assessSignal + mergePreLoginRisk
+      int threads = 8;
+      int iterations = 200;
+      ExecutorService pool = Executors.newFixedThreadPool(threads);
+      CountDownLatch start = new CountDownLatch(1);
+      List<Future<?>> futures = new ArrayList<>(threads);
+      List<IpEmbeddedChannel> raceChannels = new ArrayList<>(threads);
+      try {
+        for (int t = 0; t < threads; t++) {
+          int tid = t;
+          IpEmbeddedChannel raceCh = new IpEmbeddedChannel("203.0.113.88", 54000 + tid);
+          raceChannels.add(raceCh);
+          Session raceSession = new Session(sessions.nextId(), raceCh, Stage.GATEWAY);
+          futures.add(
+              pool.submit(
+                  () -> {
+                    start.await(5, TimeUnit.SECONDS);
+                    for (int i = 0; i < iterations; i++) {
+                      if ((i & 1) == 0) {
+                        raceSession.account("");
+                        coordinator.recordAndEnforce(
+                            raceSession, new Signal(Signal.Kind.RATE, 5, 10, 5, false), false);
+                      } else {
+                        raceSession.account("race_user_" + tid);
+                        coordinator.mergePreLoginRisk(raceSession);
+                      }
+                    }
+                    return null;
+                  }));
+        }
+        start.countDown();
+        for (Future<?> f : futures) {
+          f.get(20, TimeUnit.SECONDS);
+        }
+      } finally {
+        pool.shutdownNow();
+        for (IpEmbeddedChannel rc : raceChannels) {
+          rc.finishAndReleaseAll();
+        }
+      }
+    } finally {
+      chA.finishAndReleaseAll();
+      chB.finishAndReleaseAll();
+    }
+    System.out.println("PASS testNatPreLoginIsolationAndConcurrentMergeRace");
+  }
+
+  /**
+   * 验收 7：纯无账号 IP 封禁原子写入 bans + evidence 且 verifyJournal 通过；子阈值风险持久落库。
+   */
+  private static void testPureIpBanAtomicityAndSubThresholdRiskPersistence(Path tempDir)
+      throws Exception {
+    Path dbPath = tempDir.resolve("ip-atomic-and-risk.db");
+    SessionManager sessions = new SessionManager();
+    IpEmbeddedChannel chIp = new IpEmbeddedChannel("198.51.100.7", 55001);
+    IpEmbeddedChannel chRisk = new IpEmbeddedChannel("198.51.100.8", 55002);
+    try (Database db = new Database(dbPath.toString());
+        SecurityEnforcementCoordinator coordinator =
+            new SecurityEnforcementCoordinator(db, sessions)) {
+      Session ipOnly = new Session(sessions.nextId(), chIp, Stage.GATEWAY);
+      sessions.add(ipOnly);
+      EnforcementResult ipRes = coordinator.handleBeingDebugged(ipOnly, true);
+      check(ipRes.enforced() && ipRes.banId() > 0L, "pure IP ban persisted");
+      check(countActiveBans(db) == 1L, "exactly 1 active IP ban row");
+      check(countEvidenceRows(db) == 1L, "exactly 1 paired evidence row for IP ban");
+      try (Connection conn = db.open()) {
+        check(FairPlayEnforcementEngine.verifyJournal(conn), "pure IP ban journal verifies cleanly");
+      }
+
+      // Sub-threshold risk persistence
+      Session moderate = new Session(sessions.nextId(), chRisk, Stage.GAME);
+      moderate.account("sub_threshold_coord");
+      moderate.characterId(808);
+      sessions.add(moderate);
+      EnforcementResult modRes =
+          coordinator.recordAndEnforce(
+              moderate, new Signal(Signal.Kind.CLOCK, 40, 2000, 1500, false), true);
+      check(!modRes.enforced() && !moderate.isRevoked(), "sub-threshold signal does not ban");
+    } finally {
+      chIp.finishAndReleaseAll();
+      chRisk.finishAndReleaseAll();
+    }
+
+    try (Database reopened = new Database(dbPath.toString());
+        Connection conn = reopened.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT score FROM p9_fairplay_risk_state WHERE account_key=?")) {
+      ps.setString(1, "sub_threshold_coord");
+      try (ResultSet rs = ps.executeQuery()) {
+        check(rs.next() && rs.getDouble(1) >= 40.0, "sub-threshold risk persisted across reopen");
+      }
+    }
+    System.out.println("PASS testPureIpBanAtomicityAndSubThresholdRiskPersistence");
+  }
+
+  private static long countEvidenceRows(Database db) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement("SELECT COUNT(*) FROM p9_fairplay_evidence");
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getLong(1) : 0L;
+    }
   }
 
   private static long countActiveBans(Database db) throws Exception {

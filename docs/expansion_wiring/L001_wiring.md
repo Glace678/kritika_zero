@@ -53,6 +53,24 @@ if (org.jfzr.expansion.l001.SecurityTelemetryOpcodes.supports(opcode)) {
 
 > **注意**：`DevEnvSystem`（`0x0019`、`0x764E`、`0xA528`）仍保留在 `P12WaveRouter.REDLINE_LIST` 且 `SecurityTelemetryOpcodes.supports(...)` 恒返回 `false`，不会被放行或注册。
 
+### 挂载点 C：登录 / 重连网关入口校验 `SecurityEnforcementCoordinator.isBlocked(...)`
+
+当 SQLite 写库短暂只读或超时时，`SecurityEnforcementCoordinator` 与 `SecurityTelemetryRouter` 均会立即执行 fail-closed 断链，并将作弊主体写入按 `Database` 共享的有界内存临时黑名单（`tempBlocklist`，默认 30 分钟 TTL）。为使该临时黑名单在进程内拦截即时重连，次日合入主干时需在登录 / 重连网关入口的封禁检查处（原调用 `FairPlayBanStore.isBanned(...)` 或 `FairPlayBanStore.activeBan(...)` 之前）接入：
+
+```java
+if (org.jfzr.expansion.l001.SecurityEnforcementCoordinator.isBlocked(
+    db, account, characterId, remoteIp)) {
+  // 拒绝登录 / 重连并关闭通道，同时覆盖 30 分钟临时黑名单与持久化 FairPlayBanStore 封禁
+  session.revoke();
+  if (session.channel() != null) {
+    session.channel().close();
+  }
+  return;
+}
+```
+
+若网关层持有 `SecurityEnforcementCoordinator` 实例，亦可直接调用实例方法 `coordinator.isBlocked(account, characterId, remoteIp)`，其底层共享同一按 `Database` 隔离的有界临时黑名单。
+
 ## 3. 伴随回归调整与验证命令
 
 次日执行挂载后，同步将 `server-source/src/test/java/P12AllWavesRegression.java` L57-59 的 `REDLINE_OPCODES` 更新为 `{0x0019, 0x764E, 0xA528}`，并运行：

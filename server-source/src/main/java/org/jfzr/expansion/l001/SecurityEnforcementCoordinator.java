@@ -5,6 +5,8 @@
 
 package org.jfzr.expansion.l001;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
 import java.sql.Connection;
 import java.util.*;
@@ -39,10 +41,16 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
   private static final long RETRY_BASE_DELAY_MS = 200L;
   private static final Map<Database, Object[]> DB_STRIPES =
       Collections.synchronizedMap(new WeakHashMap<>());
+  private static final Map<Database, Object> DB_IP_WRITE_LOCKS =
+      Collections.synchronizedMap(new WeakHashMap<>());
+  private static final Map<Database, LinkedHashMap<String, Long>> DB_TEMP_BLOCKLISTS =
+      Collections.synchronizedMap(new WeakHashMap<>());
 
   private record StampedSignal(long atMs, Signal signal) {}
 
   private record Identity(String canonical, String account, long characterId, String ip, String sessionId) {}
+
+  private record ActiveBanSummary(long banId, long expiresAt) {}
 
   private static final class PreLoginBucket {
     final FairPlayEnforcementEngine engine;
@@ -63,10 +71,11 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
   private final SessionManager sessions;
   private final Policy policy;
   private final Object[] stripes;
+  private final Object ipWriteLock;
   private final LinkedHashMap<String, PreLoginBucket> preLoginBuckets =
       new LinkedHashMap<>(64, 0.75f, true);
   private final ConcurrentHashMap<String, String> sessionPreLoginKeys = new ConcurrentHashMap<>();
-  private final LinkedHashMap<String, Long> tempBlocklist = new LinkedHashMap<>(64, 0.75f, false);
+  private final LinkedHashMap<String, Long> tempBlocklist;
   private final ScheduledExecutorService retryExecutor;
   private final AtomicInteger pendingRetries = new AtomicInteger();
   private final AtomicBoolean closed = new AtomicBoolean();
@@ -80,7 +89,13 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
     this.sessions = sessions;
     this.policy = Objects.requireNonNull(policy, "policy");
     this.stripes = DB_STRIPES.computeIfAbsent(db, unused -> createStripes());
+    this.ipWriteLock = DB_IP_WRITE_LOCKS.computeIfAbsent(db, unused -> new Object());
+    this.tempBlocklist = tempBlocklistFor(db);
     this.retryExecutor = Executors.newSingleThreadScheduledExecutor(SecurityEnforcementCoordinator::retryThread);
+  }
+
+  private static LinkedHashMap<String, Long> tempBlocklistFor(Database db) {
+    return DB_TEMP_BLOCKLISTS.computeIfAbsent(db, unused -> new LinkedHashMap<>(64, 0.75f, false));
   }
 
   private static Object[] createStripes() {
@@ -194,47 +209,65 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
   }
 
   private void mergePreLoginRisk(Identity id) {
-    Set<String> keys = new LinkedHashSet<>();
-    if (!id.ip().isEmpty()) {
-      keys.add("ip:" + id.ip());
+    if (id.sessionId().isEmpty()) {
+      return;
     }
-    if (!id.sessionId().isEmpty()) {
-      String mapped = sessionPreLoginKeys.remove(id.sessionId());
-      if (mapped != null) {
-        keys.add(mapped);
-      }
-      keys.add("session:" + id.sessionId());
+    Set<String> keys = new LinkedHashSet<>(2);
+    String mapped = sessionPreLoginKeys.remove(id.sessionId());
+    if (mapped != null) {
+      keys.add(mapped);
     }
-    List<StampedSignal> pending = new ArrayList<>();
+    keys.add("session:" + id.sessionId());
+    List<PreLoginBucket> matchedBuckets = new ArrayList<>(keys.size());
     synchronized (preLoginBuckets) {
       for (String key : keys) {
         PreLoginBucket bucket = preLoginBuckets.remove(key);
         if (bucket != null) {
-          pending.addAll(bucket.signals);
+          matchedBuckets.add(bucket);
         }
       }
     }
+    List<StampedSignal> pending = drainBuckets(matchedBuckets);
     if (pending.isEmpty()) {
       return;
     }
-    long owner = id.characterId() > 0L ? id.characterId() : 1L;
-    FairPlayEnforcementEngine engine = FairPlayRiskRegistry.engineFor(db, id.account(), owner, policy);
+    long scoringOwner = id.characterId() > 0L ? id.characterId() : 1L;
+    FairPlayEnforcementEngine engine = FairPlayRiskRegistry.engineFor(db, id.account(), scoringOwner, policy);
     for (StampedSignal stamped : pending) {
-      engine.assessMonotonic(owner, stamped.atMs(), stamped.signal());
+      engine.assessMonotonic(scoringOwner, stamped.atMs(), stamped.signal());
     }
+    persistRiskSafely(id.account(), scoringOwner, engine);
+  }
+
+  private static List<StampedSignal> drainBuckets(List<PreLoginBucket> buckets) {
+    List<StampedSignal> pending = new ArrayList<>();
+    for (PreLoginBucket bucket : buckets) {
+      synchronized (bucket) {
+        pending.addAll(bucket.signals);
+        bucket.signals.clear();
+      }
+    }
+    return pending;
   }
 
   private Decision assessSignal(Identity id, Signal signal) {
     long nowMs = System.currentTimeMillis();
-    long owner = id.characterId() > 0L ? id.characterId() : 1L;
+    long scoringOwner = id.characterId() > 0L ? id.characterId() : 1L;
     if (!id.account().isEmpty() || id.characterId() > 0L) {
-      return FairPlayRiskRegistry.engineFor(db, id.account(), id.characterId(), policy)
-          .assessMonotonic(owner, nowMs, signal);
+      FairPlayEnforcementEngine engine =
+          FairPlayRiskRegistry.engineFor(db, id.account(), scoringOwner, policy);
+      Decision raw = engine.assessMonotonic(scoringOwner, nowMs, signal);
+      if (!signal.allowedEvent()) {
+        persistRiskSafely(id.account(), scoringOwner, engine);
+      }
+      return projectDecision(raw, id);
     }
+    String preLoginKey = !id.sessionId().isEmpty() ? "session:" + id.sessionId() : id.canonical();
     if (!id.sessionId().isEmpty()) {
-      sessionPreLoginKeys.put(id.sessionId(), id.canonical());
+      sessionPreLoginKeys.put(id.sessionId(), preLoginKey);
     }
-    PreLoginBucket bucket = preLoginBucketFor(id.canonical(), nowMs);
+    PreLoginBucket bucket = preLoginBucketFor(preLoginKey, nowMs);
+    Decision raw;
     synchronized (bucket) {
       if (!signal.allowedEvent()) {
         if (bucket.signals.size() >= MAX_PRE_LOGIN_SIGNALS) {
@@ -242,7 +275,23 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
         }
         bucket.signals.addLast(new StampedSignal(nowMs, signal));
       }
-      return bucket.engine.assessMonotonic(owner, nowMs, signal);
+      raw = bucket.engine.assessMonotonic(scoringOwner, nowMs, signal);
+    }
+    return projectDecision(raw, id);
+  }
+
+  private static Decision projectDecision(Decision raw, Identity id) {
+    if (raw == null || id.characterId() > 0L || raw.owner() == 0L) {
+      return raw;
+    }
+    return new Decision(raw.at(), 0L, raw.signal(), raw.score(), raw.grade(), raw.accept());
+  }
+
+  private void persistRiskSafely(String account, long scoringOwner, FairPlayEnforcementEngine engine) {
+    try {
+      FairPlayRiskRegistry.persist(db, account, scoringOwner, engine);
+    } catch (RuntimeException failure) {
+      log.warn("[l001] risk state persist failed account={}: {}", account, failure.getMessage());
     }
   }
 
@@ -278,7 +327,8 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
   }
 
   private EnforcementResult enforceWithIdentity(
-      Session session, Decision decision, Identity id, boolean enforceActive) {
+      Session session, Decision rawDecision, Identity id, boolean enforceActive) {
+    Decision decision = projectDecision(rawDecision, id);
     if (decision == null || decision.signal().allowedEvent()) {
       return new EnforcementResult(id.canonical(), decision, 0L, false, false, false, 0);
     }
@@ -303,10 +353,12 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
     boolean fallbackBlocked = false;
     synchronized (stripes[id.canonical().hashCode() & (STRIPE_COUNT - 1)]) {
       try {
-        long existingId = findRealActiveBanId(id);
-        if (existingId > 0L) {
-          banId = existingId;
+        ActiveBanSummary existing = findRealActiveBan(id);
+        boolean needsUpgrade = needsBanUpgrade(decision, existing);
+        if (existing != null && !needsUpgrade) {
+          banId = existing.banId();
           deduplicated = true;
+          SessionObservations.add(db, decision);
           log.info("[l001] deduplicated active ban id={} identity={}", banId, id.canonical());
         } else {
           banId = persistNewBan(decision, id);
@@ -324,42 +376,72 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
         id.canonical(), decision, banId, deduplicated, true, fallbackBlocked, kicked);
   }
 
-  private long findRealActiveBanId(Identity id) {
+  private static boolean needsBanUpgrade(Decision decision, ActiveBanSummary existing) {
+    return existing != null
+        && decision.grade() == Grade.AUTO_SUSPEND
+        && existing.expiresAt() > 0L;
+  }
+
+  private ActiveBanSummary findRealActiveBan(Identity id) {
     Map<String, Object> existing =
         FairPlayBanStore.activeBan(db, id.account(), id.characterId(), id.ip());
     if (existing == null) {
-      return 0L;
+      return null;
     }
     Object rawId = existing.get("id");
     long banId = rawId instanceof Number num ? num.longValue() : -1L;
     if (banId < 0L || "SYSTEM".equals(existing.get("target_type"))) {
       throw new IllegalStateException("fairplay_store_unavailable");
     }
-    return banId;
+    Object rawExpires = existing.get("expires_at");
+    long expiresAt = rawExpires instanceof Number num ? num.longValue() : 0L;
+    return new ActiveBanSummary(banId, expiresAt);
   }
 
   private long persistNewBan(Decision decision, Identity id) throws Exception {
+    Decision enforceDecision = projectDecision(decision, id);
     if (!id.account().isEmpty() || id.characterId() > 0L) {
-      return FairPlayBanStore.enforceDecision(db, sessions, decision, id.account(), id.ip(), true);
+      return FairPlayBanStore.enforceDecision(
+          db, sessions, enforceDecision, id.account(), id.ip(), true);
     }
     if (id.ip().isEmpty()) {
-      SessionObservations.add(db, decision);
+      SessionObservations.add(db, enforceDecision);
       return 0L;
     }
-    long duration = decision.grade() == Grade.AUTO_SUSPEND ? 0L : 1800L;
-    String reason = "fairplay:" + decision.signal().kind().name()
-        + " score=" + String.format(Locale.ROOT, "%.1f", decision.score());
+    long duration = enforceDecision.grade() == Grade.AUTO_SUSPEND ? 0L : 1800L;
+    String reason = "fairplay:" + enforceDecision.signal().kind().name()
+        + " score=" + String.format(Locale.ROOT, "%.1f", enforceDecision.score());
     long banId;
-    try (Connection conn = db.open()) {
-      FairPlayBanStore.ensureSchema(conn);
-      FairPlayEnforcementEngine.journal(conn, decision);
-      try (WriteTxn txn = WriteTxn.withFiveSecondWait(conn)) {
-        banId = FairPlayBanStore.ban(conn, "IP", id.ip(), duration, reason, "l001-coordinator");
-        txn.commit();
+    synchronized (ipWriteLock) {
+      try (Connection conn = db.open()) {
+        FairPlayBanStore.ensureSchema(conn);
+        try (WriteTxn txn = WriteTxn.withFiveSecondWait(conn)) {
+          banId = FairPlayBanStore.ban(conn, "IP", id.ip(), duration, reason, "l001-coordinator");
+          FairPlayEnforcementEngine.journal(
+              nonAutoCommitView(conn), enforceDecision, "", id.ip(), banId);
+          txn.commit();
+        }
       }
     }
-    SessionObservations.add(db, decision);
+    SessionObservations.add(db, enforceDecision);
     return banId;
+  }
+
+  private static Connection nonAutoCommitView(Connection delegate) {
+    return (Connection)
+        Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> {
+              if ("getAutoCommit".equals(method.getName()) && (args == null || args.length == 0)) {
+                return Boolean.FALSE;
+              }
+              try {
+                return method.invoke(delegate, args);
+              } catch (InvocationTargetException wrapped) {
+                throw wrapped.getCause();
+              }
+            });
   }
 
   private int kickAllDimensions(Session session, Identity id) {
@@ -374,13 +456,14 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
     if (sessions == null) {
       return kicked;
     }
+    boolean hasAccountOrChar = !id.account().isEmpty() || id.characterId() > 0L;
     if (!id.account().isEmpty()) {
       kicked += FairPlayBanStore.kickMatching(sessions, "ACCOUNT", id.account());
     }
     if (id.characterId() > 0L) {
       kicked += FairPlayBanStore.kickMatching(sessions, "CHARACTER", Long.toString(id.characterId()));
     }
-    if (!id.ip().isEmpty()) {
+    if (!hasAccountOrChar && !id.ip().isEmpty()) {
       kicked += FairPlayBanStore.kickMatching(sessions, "IP", id.ip());
     }
     return kicked;
@@ -403,36 +486,62 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
   }
 
   private void recordTempBlock(Identity id) {
+    recordTempBlockEntries(tempBlocklist, id.account(), id.characterId(), id.ip());
+  }
+
+  static void recordSharedTempBlock(Database db, String account, long characterId, String remoteIp) {
+    if (db == null) {
+      return;
+    }
+    recordTempBlockEntries(tempBlocklistFor(db), account, characterId, remoteIp);
+  }
+
+  private static void recordTempBlockEntries(
+      LinkedHashMap<String, Long> blocklist, String account, long characterId, String ip) {
     long nowMs = System.currentTimeMillis();
     long expiresAt = nowMs + TEMP_BLOCK_TTL_MS;
-    List<String> keys = tempKeys(id.account(), id.characterId(), id.ip());
-    synchronized (tempBlocklist) {
-      var it = tempBlocklist.entrySet().iterator();
+    List<String> keys = tempKeys(account, characterId, ip);
+    synchronized (blocklist) {
+      var it = blocklist.entrySet().iterator();
       while (it.hasNext()) {
-        if (it.next().getValue() <= nowMs || tempBlocklist.size() >= TEMP_BLOCK_MAX_ENTRIES) {
+        if (it.next().getValue() <= nowMs || blocklist.size() >= TEMP_BLOCK_MAX_ENTRIES) {
           it.remove();
         } else {
           break;
         }
       }
       for (String key : keys) {
-        tempBlocklist.remove(key);
-        tempBlocklist.put(key, expiresAt);
+        blocklist.remove(key);
+        blocklist.put(key, expiresAt);
       }
     }
   }
 
   public boolean isTemporarilyBlocked(String account, long characterId, String remoteIp) {
+    return isTemporarilyBlockedIn(tempBlocklist, account, characterId, remoteIp);
+  }
+
+  public static boolean isTemporarilyBlocked(
+      Database db, String account, long characterId, String remoteIp) {
+    if (db == null) {
+      return false;
+    }
+    LinkedHashMap<String, Long> blocklist = DB_TEMP_BLOCKLISTS.get(db);
+    return blocklist != null && isTemporarilyBlockedIn(blocklist, account, characterId, remoteIp);
+  }
+
+  private static boolean isTemporarilyBlockedIn(
+      LinkedHashMap<String, Long> blocklist, String account, long characterId, String remoteIp) {
     long nowMs = System.currentTimeMillis();
     List<String> keys = tempKeys(account, characterId, remoteIp);
-    synchronized (tempBlocklist) {
+    synchronized (blocklist) {
       for (String key : keys) {
-        Long expiresAt = tempBlocklist.get(key);
+        Long expiresAt = blocklist.get(key);
         if (expiresAt != null && expiresAt > nowMs) {
           return true;
         }
         if (expiresAt != null) {
-          tempBlocklist.remove(key);
+          blocklist.remove(key);
         }
       }
       return false;
@@ -441,6 +550,12 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
 
   public boolean isBlocked(String account, long characterId, String remoteIp) {
     return isTemporarilyBlocked(account, characterId, remoteIp)
+        || FairPlayBanStore.isBanned(db, account, characterId, remoteIp);
+  }
+
+  public static boolean isBlocked(
+      Database db, String account, long characterId, String remoteIp) {
+    return isTemporarilyBlocked(db, account, characterId, remoteIp)
         || FairPlayBanStore.isBanned(db, account, characterId, remoteIp);
   }
 
@@ -468,7 +583,8 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
     }
     synchronized (stripes[id.canonical().hashCode() & (STRIPE_COUNT - 1)]) {
       try {
-        if (findRealActiveBanId(id) == 0L) {
+        ActiveBanSummary existing = findRealActiveBan(id);
+        if (existing == null || needsBanUpgrade(decision, existing)) {
           persistNewBan(decision, id);
         }
         return;

@@ -17,6 +17,7 @@ import org.jfzr.expansion.l001.SecurityTelemetryCodec.TelemetryReport;
 import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.fairplay.FairPlayRiskRegistry;
+import org.jfzr.fairplay.SessionObservations;
 import org.jfzr.fairplay.Signal;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -112,17 +113,24 @@ public final class SecurityTelemetryRouter {
       String summary,
       Signal signal) {
     String account = safeString(session.account());
-    long ownerId = resolveOwnerId(session, account);
+    long characterId = Math.max(0L, session.characterId());
+    long scoringOwner = resolveScoringOwner(session, account, characterId);
     String remoteIp = resolveRemoteIp(session);
     long effectiveNow = Math.max(0L, nowMs);
 
     FairPlayEnforcementEngine engine =
         FairPlayRiskRegistry.engineFor(
-            db, account, ownerId, FairPlayEnforcementEngine.Policy.standard());
+            db, account, scoringOwner, FairPlayEnforcementEngine.Policy.standard());
+    FairPlayEnforcementEngine.Decision rawDecision =
+        engine.assessMonotonic(scoringOwner, effectiveNow, signal);
+    if (!signal.allowedEvent() && (!account.isBlank() || characterId > 0L)) {
+      persistRiskSafely(db, account, scoringOwner, engine);
+    }
     FairPlayEnforcementEngine.Decision decision =
-        engine.assessMonotonic(ownerId, effectiveNow, signal);
+        projectDecision(rawDecision, account, characterId);
 
-    long banId = enforceIfNeeded(db, sessions, decision, account, remoteIp, enforceActive);
+    long banId =
+        enforceIfNeeded(db, sessions, session, decision, account, characterId, remoteIp, enforceActive);
     long auditRowId =
         writeAuditRow(
             db,
@@ -139,11 +147,31 @@ public final class SecurityTelemetryRouter {
     return new DispatchOutcome(true, decodeOk, report, signal, decision, banId, auditRowId);
   }
 
+  private static FairPlayEnforcementEngine.Decision projectDecision(
+      FairPlayEnforcementEngine.Decision raw, String account, long characterId) {
+    if (characterId <= 0L && !account.isBlank() && raw.owner() != 0L) {
+      return new FairPlayEnforcementEngine.Decision(
+          raw.at(), 0L, raw.signal(), raw.score(), raw.grade(), raw.accept());
+    }
+    return raw;
+  }
+
+  private static void persistRiskSafely(
+      Database db, String account, long scoringOwner, FairPlayEnforcementEngine engine) {
+    try {
+      FairPlayRiskRegistry.persist(db, account, scoringOwner, engine);
+    } catch (RuntimeException failure) {
+      log.warn("[L001Security] risk state persist failed account={}: {}", account, failure.getMessage());
+    }
+  }
+
   private static long enforceIfNeeded(
       Database db,
       SessionManager sessions,
+      Session session,
       FairPlayEnforcementEngine.Decision decision,
       String account,
+      long characterId,
       String remoteIp,
       boolean enforceActive) {
     if (decision.signal().allowedEvent()) {
@@ -159,7 +187,42 @@ public final class SecurityTelemetryRouter {
           decision.owner(),
           decision.grade(),
           failure);
+      if (shouldFailClosed(decision, enforceActive)) {
+        applyFailClosedFallback(db, sessions, session, decision, account, characterId, remoteIp);
+      }
       return 0L;
+    }
+  }
+
+  private static boolean shouldFailClosed(
+      FairPlayEnforcementEngine.Decision decision, boolean enforceActive) {
+    return enforceActive
+        && (decision.grade() == FairPlayEnforcementEngine.Grade.QUARANTINE
+            || decision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND);
+  }
+
+  private static void applyFailClosedFallback(
+      Database db,
+      SessionManager sessions,
+      Session session,
+      FairPlayEnforcementEngine.Decision decision,
+      String account,
+      long characterId,
+      String remoteIp) {
+    SessionObservations.add(db, decision);
+    SecurityEnforcementCoordinator.recordSharedTempBlock(db, account, characterId, remoteIp);
+    session.revoke();
+    if (session.channel() != null) {
+      session.channel().close();
+    }
+    if (sessions == null) {
+      return;
+    }
+    if (!account.isBlank()) {
+      FairPlayBanStore.kickMatching(sessions, "ACCOUNT", account);
+    }
+    if (characterId > 0L) {
+      FairPlayBanStore.kickMatching(sessions, "CHARACTER", Long.toString(characterId));
     }
   }
 
@@ -330,14 +393,14 @@ public final class SecurityTelemetryRouter {
     return true;
   }
 
-  private static long resolveOwnerId(Session session, String account) {
-    if (session.characterId() > 0) {
-      return session.characterId();
+  private static long resolveScoringOwner(Session session, String account, long characterId) {
+    if (characterId > 0L) {
+      return characterId;
     }
-    if (session.accountId() > 0L) {
-      return session.accountId();
+    if (!account.isBlank()) {
+      return 1L;
     }
-    String seed = account.isBlank() ? safeString(session.id()) : account;
+    String seed = safeString(session.id());
     long hash = Integer.toUnsignedLong(seed.hashCode());
     return hash == 0L ? 1L : hash;
   }
