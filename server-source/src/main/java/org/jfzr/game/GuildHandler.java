@@ -7,6 +7,7 @@ package org.jfzr.game;
 
 import static org.jfzr.game.GuildSync.number;
 import static org.jfzr.game.GuildSync.text;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.CharacterDao;
@@ -19,6 +20,10 @@ import org.jfzr.pvp.GuildExpeditionService;
 import org.jfzr.session.Session;
 
 public final class GuildHandler {
+  private static final int SEARCH_FRAME_HEADER_BYTES = 12;
+  private static final int SEARCH_ENTRY_FIXED_BYTES = 36;
+  private static final int MAX_SEARCH_FRAME_BODY_BYTES = 58_000;
+
   private final GameContext ctx;
   private final GuildDao dao;
   private final GuildApplications applications;
@@ -362,19 +367,33 @@ public final class GuildHandler {
             (int) number(lookup, "MinimumLevel"),
             (int) number(lookup, "MaximumLevel"),
             (int) number(lookup, "AlignType"));
-    GuildSync.send(ctx,
+    var guildList = new ArrayList<Map<String, Object>>(matches.size());
+    int usedBytes = SEARCH_FRAME_HEADER_BYTES;
+    for (GuildDao.Guild value : matches) {
+      Map<String, Object> publicData = GuildSync.publicData(ctx, value);
+      int entryBytes = estimatePublicGuildWireBytes(publicData);
+      if (usedBytes + entryBytes > MAX_SEARCH_FRAME_BODY_BYTES) {
+        break;
+      }
+      guildList.add(GuildSync.m("Value", publicData));
+      usedBytes += entryBytes;
+    }
+    GuildSync.send(
+        ctx,
         clientSession,
         24556,
-        GuildSync.m(
-            "Result",
-            0L,
-            "GuildList",
-            matches.stream()
-                .map(
-                    value ->
-                        GuildSync.m(
-                            "Value", GuildSync.publicData(ctx, value)))
-                .toList()));
+        GuildSync.m("Result", 0L, "GuildList", guildList));
+  }
+
+  private static int estimatePublicGuildWireBytes(Map<String, Object> publicData) {
+    return SEARCH_ENTRY_FIXED_BYTES
+        + wireStringPayloadBytes(publicData.get("GuildId"))
+        + wireStringPayloadBytes(publicData.get("Promotion"))
+        + wireStringPayloadBytes(publicData.get("GuildMasterId"));
+  }
+
+  private static int wireStringPayloadBytes(Object value) {
+    return value instanceof String text ? text.length() * 2 : 0;
   }
 
   public GuildExpeditionService.ExpeditionActionResult enterExpeditionStage(

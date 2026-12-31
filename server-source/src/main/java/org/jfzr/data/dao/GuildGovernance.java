@@ -30,7 +30,12 @@ final class GuildGovernance {
         || hasInvalidCodePoint(text, allowNewline)) {
       return null;
     }
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    String escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    if (escaped.length() > (long) maxCodePoints * 2L
+        || escaped.codePointCount(0, escaped.length()) > maxCodePoints) {
+      return null;
+    }
+    return escaped;
   }
 
   private static boolean hasInvalidCodePoint(String value, boolean allowNewline) {

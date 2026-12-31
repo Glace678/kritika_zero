@@ -35,6 +35,8 @@ public final class GuildDao {
   public static final String RULE_SKILL_RESET_GOLD_COST = "GuildSkillResetGoldCost";
   public static final String RULE_RENAME_GOLD_COST = "GuildRenameGoldCost";
   private static final int DEFAULT_MAX_GUILD_ID_LENGTH = 12;
+  private static final int MAX_SEARCH_KEY_LENGTH = 64;
+  private static final int MAX_SEARCH_RESULTS = 50;
   static final String ALIVE_CHARACTER_PREDICATE = "delete_at IS NULL";
   private static final WeakHashMap<Database, Boolean> DELETE_AT_COLUMN_CACHE =
       new WeakHashMap<>();
@@ -202,8 +204,16 @@ public final class GuildDao {
     return GuildMembership.reconcile(this, reconcileId);
   }
 
+  private static String escapeLikePattern(String raw) {
+    return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+  }
+
   public List<GuildDao.Guild> search(String searchKey, int searchIndex, int inputSearchIndex,
       int localSearchIndex, int searchIndex2) {
+    String rawKey = Objects.toString(searchKey, "");
+    if (rawKey.length() > MAX_SEARCH_KEY_LENGTH) {
+      return List.of();
+    }
     String searchColumn = switch (searchIndex) {
       case 1 -> "g.promotion";
       case 2 -> "COALESCE(ch.name,'')";
@@ -229,12 +239,13 @@ public final class GuildDao {
           "SELECT g.* FROM game_guild g LEFT JOIN game_character ch"
               + " ON ch.id=g.master_character_id AND " + aliveCh
               + " WHERE g.hidden=0 AND g.novice=0 AND g.level>=? AND (?<=0 OR g.level<=?) AND "
-              + searchColumn + " LIKE ? ORDER BY " + orderBy;
+              + searchColumn + " LIKE ? ESCAPE '\\' ORDER BY " + orderBy + " LIMIT ?";
       try (PreparedStatement findGameGuild = connection.prepareStatement(sql)) {
         findGameGuild.setInt(1, Math.max(0, inputSearchIndex));
         findGameGuild.setInt(2, localSearchIndex);
         findGameGuild.setInt(3, localSearchIndex);
-        findGameGuild.setString(4, "%" + Objects.toString(searchKey, "") + "%");
+        findGameGuild.setString(4, "%" + escapeLikePattern(rawKey) + "%");
+        findGameGuild.setInt(5, MAX_SEARCH_RESULTS);
         var matches = new ArrayList<GuildDao.Guild>();
         try (ResultSet rows = findGameGuild.executeQuery()) {
           while (rows.next()) {
