@@ -54,6 +54,7 @@ public final class L028StatAndAiBoundsTest {
     try {
       var svc = new AltSquadCompanionService();
       verifyDbAuthoritativeBonusRefresh(tempDir, svc);
+      verifyFairPlayBanZeroBonusAndLoadSquadRejection(tempDir, svc);
       verifyDbAuthoritativeCharacterBanAndReadOnly(tempDir, svc);
       verifyMemoryBonusOverCapAndNullRoleFiltering(svc);
       verifyEvaluateTickBoundsAndInvariants(svc);
@@ -117,13 +118,16 @@ public final class L028StatAndAiBoundsTest {
           && afterDowngrade.critRateBonus() < afterHardDel.critRateBonus(),
           "Level downgrade must immediately reduce DB bonus, got " + afterDowngrade);
 
-      // Ban account -> DB bonus immediately drops to zero
+      // Ban account -> DB bonus immediately drops to zero while loadSquad strictly rejects
       st.execute("UPDATE account SET banned = 1 WHERE id = 10");
       SquadStatBonus afterBan = svc.computeSquadBonus(conn, 10L, 101L);
       check(afterBan.activeCompanions() == 0 && afterBan.distinctRoles() == 0
           && afterBan.attackBonusRate() == 0.0 && afterBan.defenseBonusRate() == 0.0
           && afterBan.critRateBonus() == 0.0 && afterBan.maxHpBonusRate() == 0.0,
           "Banned account must immediately yield zero bonus, got " + afterBan);
+      checkThrows(IllegalArgumentException.class,
+          () -> svc.loadSquad(conn, 10L, 101L),
+          "Banned account must be rejected by loadSquad");
 
       // Unban account -> bonus restores
       st.execute("UPDATE account SET banned = 0 WHERE id = 10");
@@ -150,6 +154,70 @@ public final class L028StatAndAiBoundsTest {
           "Non-positive accountId must be rejected");
     }
     System.out.println("[PASS] DB-authoritative computeSquadBonus refresh on delete/downgrade/ban");
+  }
+
+  private static void verifyFairPlayBanZeroBonusAndLoadSquadRejection(
+      Path dir, AltSquadCompanionService svc) throws Exception {
+    Path dbFile = dir.resolve("l028_fairplay_bonus.db");
+    String url = "jdbc:sqlite:" + dbFile.toAbsolutePath();
+    long nowSec = System.currentTimeMillis() / 1000L;
+    try (Connection conn = DriverManager.getConnection(url);
+        var st = conn.createStatement()) {
+      st.execute("CREATE TABLE account ("
+          + "id INTEGER PRIMARY KEY, login TEXT NOT NULL, banned INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE game_character ("
+          + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, "
+          + "level INTEGER NOT NULL, class_id INTEGER NOT NULL, delete_at TEXT)");
+      st.execute("CREATE TABLE p9_fairplay_bans ("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, "
+          + "expires_at INTEGER NOT NULL, target_type TEXT NOT NULL, target_value TEXT NOT NULL, "
+          + "reason TEXT NOT NULL, actor TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)");
+      st.execute("INSERT INTO account VALUES (10, 'fp_hero', 0)");
+      st.execute("INSERT INTO game_character VALUES "
+          + "(101, 10, 'Leader', 70, 1, NULL),"
+          + "(102, 10, 'AltNear', 70, 2, NULL)");
+
+      svc.saveSquad(conn, 10L, 101L, List.of(102L), List.of(TacticalRole.ROLE_ATTACKER_NEAR));
+      SquadStatBonus baseline = svc.computeSquadBonus(conn, 10L, 101L);
+      check(baseline.activeCompanions() == 1 && baseline.attackBonusRate() > 0.0,
+          "Baseline FairPlay test bonus must be positive, got " + baseline);
+
+      // Active FairPlay ACCOUNT ban -> computeSquadBonus returns zero, loadSquad throws
+      st.execute("INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active) "
+          + "VALUES (" + nowSec + ", 0, 'ACCOUNT', '10', 'cheat', 'gm', 1)");
+      SquadStatBonus acctBannedBonus = svc.computeSquadBonus(conn, 10L, 101L);
+      check(acctBannedBonus.activeCompanions() == 0 && acctBannedBonus.distinctRoles() == 0
+          && acctBannedBonus.attackBonusRate() == 0.0 && acctBannedBonus.defenseBonusRate() == 0.0
+          && acctBannedBonus.critRateBonus() == 0.0 && acctBannedBonus.maxHpBonusRate() == 0.0,
+          "FairPlay ACCOUNT ban must yield zero bonus, got " + acctBannedBonus);
+      checkThrows(IllegalArgumentException.class,
+          () -> svc.loadSquad(conn, 10L, 101L),
+          "FairPlay ACCOUNT ban must be rejected by loadSquad");
+
+      // Deactivate ACCOUNT ban -> bonus & loadSquad immediately restore
+      st.execute("UPDATE p9_fairplay_bans SET active = 0 WHERE target_type = 'ACCOUNT' AND target_value = '10'");
+      SquadStatBonus afterAcctRevoke = svc.computeSquadBonus(conn, 10L, 101L);
+      check(afterAcctRevoke.equals(baseline) && svc.loadSquad(conn, 10L, 101L).size() == 1,
+          "Revoked FairPlay ACCOUNT ban must restore bonus and loadSquad, got " + afterAcctRevoke);
+
+      // Active FairPlay CHARACTER ban on leader -> computeSquadBonus returns zero, loadSquad throws
+      st.execute("INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active) "
+          + "VALUES (" + nowSec + ", " + (nowSec + 3600) + ", 'CHARACTER', '101', 'leader_ban', 'gm', 1)");
+      SquadStatBonus leaderBannedBonus = svc.computeSquadBonus(conn, 10L, 101L);
+      check(leaderBannedBonus.activeCompanions() == 0 && leaderBannedBonus.attackBonusRate() == 0.0,
+          "FairPlay leader CHARACTER ban must yield zero bonus, got " + leaderBannedBonus);
+      checkThrows(IllegalArgumentException.class,
+          () -> svc.loadSquad(conn, 10L, 101L),
+          "FairPlay leader CHARACTER ban must be rejected by loadSquad");
+
+      // Expire leader ban -> bonus & loadSquad restore
+      st.execute("UPDATE p9_fairplay_bans SET expires_at = " + (nowSec - 60)
+          + " WHERE target_type = 'CHARACTER' AND target_value = '101'");
+      SquadStatBonus afterLeaderExpire = svc.computeSquadBonus(conn, 10L, 101L);
+      check(afterLeaderExpire.equals(baseline) && svc.loadSquad(conn, 10L, 101L).size() == 1,
+          "Expired FairPlay leader ban must restore bonus and loadSquad, got " + afterLeaderExpire);
+    }
+    System.out.println("[PASS] FairPlay ACCOUNT/CHARACTER ban zero-bonus vs loadSquad rejection contract");
   }
 
   private static void verifyDbAuthoritativeCharacterBanAndReadOnly(

@@ -301,6 +301,45 @@ public final class L028CooldownReplayTest {
       // 同账号正常角色查询应放行
       check(svc.remainingCooldownMs(conn, 10L, 101L, 103L, 1_000L) == 0L, "同账号 5 参查询无冷却应返回 0");
       check(svc.remainingCooldownMs(conn, 101L, 103L, 1_000L) == 0L, "同账号 4 参查询无冷却应返回 0");
+
+      // FairPlay 账号级与角色级封禁必须阻断 4 参与 5 参 remainingCooldownMs，过期与 active=0 不误伤
+      long nowSec = System.currentTimeMillis() / 1000L;
+      st.execute("CREATE TABLE p9_fairplay_bans ("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, "
+          + "expires_at INTEGER NOT NULL, target_type TEXT NOT NULL, target_value TEXT NOT NULL, "
+          + "reason TEXT NOT NULL, actor TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)");
+      st.execute("INSERT INTO account VALUES (40, 0), (50, 0)");
+      st.execute("INSERT INTO game_character VALUES "
+          + "(401, 40, 'FpAcctMain', 70, 1, NULL, 0),"
+          + "(402, 40, 'FpAcctAlt', 70, 2, NULL, 0),"
+          + "(501, 50, 'FpCharLeader', 70, 1, NULL, 0),"
+          + "(502, 50, 'FpCharAlt', 70, 2, NULL, 0),"
+          + "(503, 50, 'FpCharOk', 70, 3, NULL, 0)");
+      st.execute("INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active) VALUES "
+          + "(" + nowSec + ", 0, 'ACCOUNT', '40', 'fp_acct', 'gm', 1),"
+          + "(" + nowSec + ", " + (nowSec + 3600) + ", 'CHARACTER', '501', 'fp_leader', 'gm', 1),"
+          + "(" + nowSec + ", 0, 'CHARACTER', '502', 'fp_comp', 'gm', 1),"
+          + "(" + (nowSec - 7200) + ", " + (nowSec - 60) + ", 'ACCOUNT', '10', 'expired_acct', 'gm', 1),"
+          + "(" + nowSec + ", 0, 'CHARACTER', '103', 'revoked_char', 'gm', 0)");
+
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.remainingCooldownMs(conn, 401L, 402L, 1_000L),
+          "4 参 remainingCooldownMs 必须拒绝有效 FairPlay ACCOUNT 封禁");
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.remainingCooldownMs(conn, 40L, 401L, 402L, 1_000L),
+          "5 参 remainingCooldownMs 必须拒绝有效 FairPlay ACCOUNT 封禁");
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.remainingCooldownMs(conn, 501L, 503L, 1_000L),
+          "4 参 remainingCooldownMs 必须拒绝有效 FairPlay leader 角色封禁");
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.remainingCooldownMs(conn, 503L, 502L, 1_000L),
+          "4 参 remainingCooldownMs 必须拒绝有效 FairPlay companion 角色封禁");
+      check(svc.remainingCooldownMs(conn, 101L, 103L, 1_000L) == 0L,
+          "过期 FairPlay ACCOUNT 封禁与 active=0 CHARACTER 封禁不应误伤 4 参查询");
     }
     System.out.println("[PASS] 双向归属鉴权与软删除/封禁拦截");
   }
