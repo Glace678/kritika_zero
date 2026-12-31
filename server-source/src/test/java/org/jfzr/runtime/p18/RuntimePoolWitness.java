@@ -116,33 +116,63 @@ public final class RuntimePoolWitness {
   }
 
   private static void verifyLeaseStaleGenerationAndOwnership(ArenaPacketPool p) {
+    long instBefore = p.rejectedDoubleReleases();
+    long globalBefore = ArenaPacketPool.doubleReleaseRejected();
+
     var l4 = p.tryBorrowLease();
-    p.release(l4.buffer());
-    var l5 = p.tryBorrowLease();
-    if (l5 == null) {
-      throw new AssertionError("slot should be re-borrowed after raw release");
+    if (l4 == null) {
+      throw new AssertionError("expected active lease l4");
     }
-    expectThrows(IllegalStateException.class, () -> p.release(l4));
-    if (p.tryBorrowLease() != null) {
-      throw new AssertionError("stale release(l4) must not free active l5 slot");
+    l4.buffer()[0][0] = 0x1337;
+    expectThrows(IllegalStateException.class, () -> p.release(l4.buffer()));
+    if (p.rejectedDoubleReleases() != instBefore + 1L
+        || ArenaPacketPool.doubleReleaseRejected() != globalBefore + 1L) {
+      throw new AssertionError("cross-mode release on Lease slot must increment rejected counters");
     }
-    l5.close();
+    if (l4.buffer()[0][0] != 0x1337 || p.activeLeases() != 1 || p.tryBorrowLease() != null) {
+      throw new AssertionError("rejected raw release must keep active Lease data and ownership");
+    }
+    p.release(l4);
 
-    var l6 = p.tryBorrowLease();
-    p.release(l6.buffer());
-    var l7 = p.tryBorrowLease();
-    l6.close();
-    if (p.tryBorrowLease() != null) {
-      throw new AssertionError("stale l6.close() must not free active l7 slot");
+    long token = p.tryBorrowToken();
+    if (token < 0L) {
+      throw new AssertionError("expected active token after l4 release");
     }
-    l7.close();
+    int[][] tokenBuf = p.bufferOf(token);
+    tokenBuf[0][0] = 0x4242;
+    expectThrows(IllegalStateException.class, () -> p.release(tokenBuf));
+    if (p.rejectedDoubleReleases() != instBefore + 2L
+        || ArenaPacketPool.doubleReleaseRejected() != globalBefore + 2L) {
+      throw new AssertionError("cross-mode release on token slot must increment rejected counters");
+    }
+    if (p.bufferOf(token)[0][0] != 0x4242 || p.activeLeases() != 1 || p.tryBorrowToken() != -1L) {
+      throw new AssertionError("rejected raw release must keep active token data and ownership");
+    }
+    if (!p.releaseToken(token)) {
+      throw new AssertionError("active token must still release cleanly");
+    }
 
+    verifyLeaseOwnershipAndDoubleReleaseTelemetry(p);
+  }
+
+  private static void verifyLeaseOwnershipAndDoubleReleaseTelemetry(ArenaPacketPool p) {
     expectThrows(IllegalArgumentException.class, () -> p.release((ArenaPacketPool.Lease) null));
     var other = new ArenaPacketPool(1, 2, 11);
     var otherLease = other.tryBorrowLease();
     expectThrows(IllegalArgumentException.class, () -> p.release(otherLease));
     other.release(otherLease);
+    long otherInstBefore = other.rejectedDoubleReleases();
+    long globalBefore = ArenaPacketPool.doubleReleaseRejected();
     expectThrows(IllegalStateException.class, () -> other.release(otherLease));
+    if (other.rejectedDoubleReleases() != otherInstBefore + 1L
+        || ArenaPacketPool.doubleReleaseRejected() != globalBefore + 1L) {
+      throw new AssertionError("repeated release(Lease) must increment instance and global counters");
+    }
+    otherLease.close();
+    if (other.rejectedDoubleReleases() != otherInstBefore + 1L
+        || ArenaPacketPool.doubleReleaseRejected() != globalBefore + 1L) {
+      throw new AssertionError("idempotent Lease.close() must not increment rejected counters");
+    }
   }
 
   private static void verifyConcurrentLeaseClose() throws Exception {
