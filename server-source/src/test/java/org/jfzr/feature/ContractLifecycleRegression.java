@@ -6,6 +6,8 @@ package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.time.Instant;
+import java.time.format.DateTimeFormatter;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.Packet;
@@ -48,6 +50,7 @@ public final class ContractLifecycleRegression {
     assertActiveRenewalNeverShortens(db, now + 3000);
     assertEmptyPacketRejected(db, now + 4000);
     verifyRenewalAndExpiryGuard(db, now);
+    verifyNobleMembershipRevokeSyncsAccountVip(db);
     System.out.println("Contract lifecycle: remove, late expiry, replay, renewal and owner isolation PASS");
   }
 
@@ -189,6 +192,85 @@ public final class ContractLifecycleRegression {
           require(rs.next() && rs.getLong(1) == expectedMs, "quota revoked on expiry");
         }
       }
+    }
+  }
+
+  private static void verifyNobleMembershipRevokeSyncsAccountVip(Database db) throws Exception {
+    DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    long nowSec = System.currentTimeMillis() / 1000L;
+    long charA = 701L;
+    long charB = 702L;
+    long accountId = 77L;
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS game_character("
+          + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, delete_at TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS account_vip("
+          + "account_id INTEGER PRIMARY KEY, vip_step INTEGER NOT NULL DEFAULT 1,"
+          + " membership_expire TEXT DEFAULT '', noble_ticket_expire TEXT DEFAULT '')");
+      st.execute("INSERT OR REPLACE INTO game_character(id, account_id, delete_at) VALUES"
+          + "(" + charA + "," + accountId + ",NULL),(" + charB + "," + accountId + ",NULL)");
+    }
+
+    // 1. Single active noble membership -> 0xDC79 removes contract and invalidates account_vip.membership_expire
+    long expA = ContractStore.extend(
+        db, charA, "contract_noble_membership", "NOBLE_MEMBERSHIP", 30L * 86_400L, nowSec);
+    String expAStr = Instant.ofEpochSecond(expA).atZone(DailyGrants.ZONE).toLocalDateTime().format(fmt);
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      st.execute("INSERT OR REPLACE INTO account_vip(account_id, vip_step, membership_expire, noble_ticket_expire)"
+          + " VALUES(" + accountId + ",1,'" + expAStr + "','')");
+      require(CashShopCatalogPolicy.hasActiveVip(conn, accountId, DailyGrants.now()),
+          "VIP active after noble membership contract granted");
+    }
+
+    var removedA = ContractStore.transition(
+        db, charA, OP_CONTRACT_REMOVE, "contract_noble_membership", nowSec + 5L);
+    require(removedA.accepted() && "REMOVED".equals(removedA.fields().get("Status")),
+        "0xDC79 removes charA noble membership");
+    try (var conn = db.open()) {
+      require(!CashShopCatalogPolicy.hasActiveVip(conn, accountId, DailyGrants.now()),
+          "CashShopCatalogPolicy.hasActiveVip returns false immediately after removing last noble contract");
+      try (var q = conn.prepareStatement("SELECT membership_expire FROM account_vip WHERE account_id=?")) {
+        q.setLong(1, accountId);
+        try (var rs = q.executeQuery()) {
+          require(rs.next() && rs.getString(1).isEmpty(),
+              "account_vip.membership_expire cleared when no active noble contract remains");
+        }
+      }
+    }
+
+    // 2. Two characters hold active noble membership -> removing charA retains charB's expiry
+    long expA2 = ContractStore.extend(
+        db, charA, "contract_noble_membership", "NOBLE_MEMBERSHIP", 30L * 86_400L, nowSec + 10L);
+    long expB = ContractStore.extend(
+        db, charB, "contract_noble_membership", "NOBLE_MEMBERSHIP", 10L * 86_400L, nowSec + 10L);
+    String expA2Str = Instant.ofEpochSecond(expA2).atZone(DailyGrants.ZONE).toLocalDateTime().format(fmt);
+    String expBStr = Instant.ofEpochSecond(expB).atZone(DailyGrants.ZONE).toLocalDateTime().format(fmt);
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      st.execute("UPDATE account_vip SET membership_expire='" + expA2Str + "' WHERE account_id=" + accountId);
+    }
+
+    var removedA2 = ContractStore.transition(
+        db, charA, OP_CONTRACT_REMOVE, "contract_noble_membership", nowSec + 20L);
+    require(removedA2.accepted(), "0xDC79 removes charA noble membership while charB remains active");
+    try (var conn = db.open()) {
+      require(CashShopCatalogPolicy.hasActiveVip(conn, accountId, DailyGrants.now()),
+          "VIP remains active when another character on same account still holds noble membership");
+      try (var q = conn.prepareStatement("SELECT membership_expire FROM account_vip WHERE account_id=?")) {
+        q.setLong(1, accountId);
+        try (var rs = q.executeQuery()) {
+          require(rs.next() && expBStr.equals(rs.getString(1)),
+              "account_vip.membership_expire updated to remaining charB expiry");
+        }
+      }
+    }
+
+    // 3. Removing remaining charB noble membership -> VIP immediately becomes false
+    var removedB = ContractStore.transition(
+        db, charB, OP_CONTRACT_REMOVE, "contract_noble_membership", nowSec + 30L);
+    require(removedB.accepted(), "0xDC79 removes charB noble membership");
+    try (var conn = db.open()) {
+      require(!CashShopCatalogPolicy.hasActiveVip(conn, accountId, DailyGrants.now()),
+          "VIP becomes false once last character's noble membership is removed");
     }
   }
 

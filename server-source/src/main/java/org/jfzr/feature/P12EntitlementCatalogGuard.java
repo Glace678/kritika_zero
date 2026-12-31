@@ -82,7 +82,9 @@ final class P12EntitlementCatalogGuard {
     if (!TradeModels.tableExists(connection, "direct_purchase_product")) {
       return null;
     }
-    CatalogOffer offer = lookupDirectOffer(connection, oidProduct).offer();
+    CatalogOffer offer =
+        lookupDirectOffer(connection, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, oidProduct)
+            .offer();
     if (offer == null || !offer.base().cashCurrency()) {
       return null;
     }
@@ -445,7 +447,7 @@ final class P12EntitlementCatalogGuard {
         || !TradeModels.tableExists(connection, "direct_purchase_product")) {
       return null;
     }
-    return lookupDirectOffer(connection, oidProduct).offer();
+    return lookupDirectOffer(connection, opcode, oidProduct).offer();
   }
 
   private static String buildDirectPurchaseOfferQuery(Set<String> cols) {

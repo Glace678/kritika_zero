@@ -793,6 +793,27 @@ final class P12CashShop {
     }
   }
 
+  static long readAccountVipBoostExpireMs(Connection conn, long accountId) throws SQLException {
+    if (accountId <= 0L || !TradeModels.tableExists(conn, "account_vip")) {
+      return 0L;
+    }
+    Set<String> cols = P12EntitlementCatalogGuard.loadColumns(conn, "account_vip");
+    String targetCol = null;
+    if (cols.contains("noble_ticket_expire")) {
+      targetCol = "noble_ticket_expire";
+    } else if (cols.contains("membership_expire")) {
+      targetCol = "membership_expire";
+    }
+    if (targetCol == null) {
+      return 0L;
+    }
+    LocalDateTime existing = readAccountVipExpire(conn, accountId, targetCol);
+    if (existing == null) {
+      return 0L;
+    }
+    return existing.atZone(DailyGrants.ZONE).toInstant().toEpochMilli();
+  }
+
   private static LocalDateTime readAccountVipExpire(
       Connection conn, long accountId, String column) throws SQLException {
     String sql = "SELECT " + column + " FROM account_vip WHERE account_id = ?";

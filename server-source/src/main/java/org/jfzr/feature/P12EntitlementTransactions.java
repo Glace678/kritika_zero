@@ -1418,7 +1418,9 @@ final class P12EntitlementTransactions {
 
   private static long resolveEffectiveExpiresAt(
       Connection connection,
+      long accountId,
       int characterId,
+      int opcode,
       String entitlementKey,
       QuotaRule quotaRule,
       long expiresAt,
@@ -1432,6 +1434,10 @@ final class P12EntitlementTransactions {
     if (quotaRule != null) {
       QuotaState quotaState = readQuotaRow(connection, characterId, quotaRule.quotaKey());
       existing = Math.max(existing, quotaState.expiresAt());
+    }
+    if (opcode == P12EconomyService.OP_CASHSHOP_VIP_BOOST) {
+      long accountVipBoostExpMs = P12CashShop.readAccountVipBoostExpireMs(connection, accountId);
+      existing = Math.max(existing, accountVipBoostExpMs);
     }
     return Math.max(existing, now) + durationMs;
   }
@@ -1518,7 +1524,15 @@ final class P12EntitlementTransactions {
     recordGoldLedgerInTx(connection, buyer.accountId(), characterId, opcode, offer.base(), balanceAfter);
     long effectiveExpiresAt =
         resolveEffectiveExpiresAt(
-            connection, characterId, entitlementKey, quotaRule, expiresAt, durationMs, now);
+            connection,
+            buyer.accountId(),
+            characterId,
+            opcode,
+            entitlementKey,
+            quotaRule,
+            expiresAt,
+            durationMs,
+            now);
     int quantity = upsertEntitlementInTx(connection, characterId, entitlementKey, effectiveExpiresAt);
     if (quotaRule != null) {
       int effectiveMax = effectiveMaxCount(quotaRule.defaultMaxCount(), offer.purchaseLimit());
