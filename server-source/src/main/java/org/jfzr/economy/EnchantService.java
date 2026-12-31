@@ -621,6 +621,11 @@ public final class EnchantService {
         conn, characterId, marketProductId, inventoryId, escrowedItemUid);
   }
 
+  public static int unbindEscrowedMarketProductEnchants(Connection conn, long escrowedItemUid)
+      throws SQLException {
+    return EnchantWireQueries.unbindEscrowedMarketProductEnchants(conn, escrowedItemUid);
+  }
+
   public static Map<Integer, String> loadMarketEnchantIds(Connection conn, long marketProductId)
       throws SQLException {
     return EnchantWireQueries.queryMarketEnchantIds(conn, marketProductId);
