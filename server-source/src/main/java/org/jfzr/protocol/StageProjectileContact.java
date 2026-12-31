@@ -6,19 +6,21 @@ package org.jfzr.protocol;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.BiConsumer;
 import org.jfzr.combat.DamageFormulaEngine;
-import org.jfzr.combat.NativeShotProfile;
 import org.jfzr.combat.NpcCombatStatsResolver;
 import org.jfzr.combat.RegisteredProjectileCatalog;
 import org.jfzr.combat.SkillCast;
 import org.jfzr.fairplay.CombatConsistencyValidator;
 import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.fairplay.Signal;
+import org.jfzr.feature.P12CombatReports;
 import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.physics.Vec;
+import org.jfzr.redteam.guards.L060_ProjectileFlightGuard;
 import org.jfzr.session.Session;
 import static org.jfzr.protocol.CombatHandler.log;
 
@@ -35,11 +37,13 @@ final class StageProjectileContact {
   private static final java.util.concurrent.atomic.AtomicBoolean ENFORCE_FLAG_WARNED =
       new java.util.concurrent.atomic.AtomicBoolean();
   static final double MAX_UNREGISTERED_MELEE_RANGE = 350.0;
-  static final int MAX_UNREGISTERED_MELEE_HITS_PER_WINDOW = 3;
-  static final long UNREGISTERED_MELEE_WINDOW_NANOS = 100_000_000L;
-  static final long FLIGHT_LATENCY_TOLERANCE_NANOS = 150_000_000L;
+  static final int MAX_UNREGISTERED_MELEE_HITS_PER_WINDOW =
+      L060_ProjectileFlightGuard.MAX_MELEE_FALLBACK_HITS_PER_WINDOW;
+  static final long UNREGISTERED_MELEE_WINDOW_NANOS =
+      L060_ProjectileFlightGuard.MELEE_WINDOW_NANOS;
+  static final long FLIGHT_LATENCY_TOLERANCE_NANOS =
+      L060_ProjectileFlightGuard.FLIGHT_LATENCY_TOLERANCE_NANOS;
   private static final int MAX_TRACKED_CASTS = 64;
-  private static final long CAST_LEDGER_TTL_NANOS = 30_000_000_000L;
   private static final Map<StageCombatState, ContactLedger> LEDGERS = new WeakHashMap<>();
 
   private record CastKey(int playerSerial, long castId) {}
@@ -48,16 +52,21 @@ final class StageProjectileContact {
     final int maxPierce;
     final double speed;
     final long firstObservedNanos;
+    final long expiryNanos;
     final Vec launchOrigin;
-    final double firstHitDistance;
     int consumedHits;
 
-    CastRecord(int maxPierce, double speed, long firstObservedNanos, Vec launchOrigin, double firstHitDistance) {
+    CastRecord(
+        int maxPierce,
+        double speed,
+        long firstObservedNanos,
+        long expiryNanos,
+        Vec launchOrigin) {
       this.maxPierce = maxPierce;
       this.speed = speed;
       this.firstObservedNanos = firstObservedNanos;
+      this.expiryNanos = expiryNanos;
       this.launchOrigin = launchOrigin;
-      this.firstHitDistance = firstHitDistance;
     }
   }
 
@@ -223,13 +232,22 @@ final class StageProjectileContact {
       ThreadLocalRandom rng, long now) {
     boolean airborne = isTargetAirborne(room, fromPlayer, npcSerial, target, now);
     return applyValidatedProjectileContact(room, clientSession, sendPacket, targetSerial,
-        attackerSerial, fromPlayer, npcSerial, npc, player, airborne, rng, now);
+        attackerSerial, fromPlayer, npcSerial, npc, player, airborne, rng, now, 0);
   }
 
   static boolean applyValidatedProjectileContact(StageCombatState room, Session clientSession,
       BiConsumer<Integer, byte[]> sendPacket, int targetSerial, int attackerSerial,
       boolean fromPlayer, int npcSerial, NpcCombatStatsResolver.Stats npc,
       DamageFormulaEngine.Actor player, boolean airborne, ThreadLocalRandom rng, long now) {
+    return applyValidatedProjectileContact(room, clientSession, sendPacket, targetSerial,
+        attackerSerial, fromPlayer, npcSerial, npc, player, airborne, rng, now, 0);
+  }
+
+  static boolean applyValidatedProjectileContact(StageCombatState room, Session clientSession,
+      BiConsumer<Integer, byte[]> sendPacket, int targetSerial, int attackerSerial,
+      boolean fromPlayer, int npcSerial, NpcCombatStatsResolver.Stats npc,
+      DamageFormulaEngine.Actor player, boolean airborne, ThreadLocalRandom rng, long now,
+      int projectileSerial) {
     long exBefore = room.casts.exContactsTaken();
     var skill = fromPlayer ? room.casts.take(now) : null;
     boolean exHit = fromPlayer && room.casts.exContactsTaken() > exBefore;
@@ -267,7 +285,7 @@ final class StageProjectileContact {
     if (!projectileContactAllowed(
             room, clientSession, fromPlayer, npcSerial, authoritativeDamage, skillId, now)
         || !verifyProjectileAuthority(
-            room, clientSession, fromPlayer, targetSerial, npcSerial, skill, now)) {
+            room, clientSession, fromPlayer, targetSerial, npcSerial, skill, projectileSerial, now)) {
       emitCorrectiveHp(room, clientSession, targetSerial, attackerSerial, sendPacket);
       return false;
     }
@@ -392,8 +410,12 @@ final class StageProjectileContact {
       int targetSerial,
       int npcSerial,
       SkillCast.Contact skill,
+      int projectileSerial,
       long now) {
-    if (!StageCombatState.CHECK_DAMAGE || !fromPlayer || clientSession == null || !projectileAuthorityEnabled()) {
+    if (!StageCombatState.CHECK_DAMAGE
+        || !fromPlayer
+        || clientSession == null
+        || !projectileAuthorityEnabled()) {
       return true;
     }
     Vec origin =
@@ -408,32 +430,23 @@ final class StageProjectileContact {
     synchronized (ledger) {
       syncLedgerGeneration(room, ledger);
       if (skill == null) {
-        return verifyUnregisteredMelee(room, clientSession, targetSerial, origin, targetPos, ledger, now);
+        resetMeleeWindowIfNeeded(ledger, clientSession.playerSerial(), now);
       }
-      return verifyRegisteredCast(room, clientSession, targetSerial, skill, origin, targetPos, ledger, now);
+      if (!verifyBinding(
+          room, clientSession, targetSerial, skill, projectileSerial, origin, targetPos, ledger)) {
+        return false;
+      }
+      if (skill == null) {
+        ledger.meleeWindowHits++;
+        return true;
+      }
+      return verifyRegisteredCast(
+          room, clientSession, targetSerial, skill, origin, targetPos, ledger, now);
     }
   }
 
-  private static boolean verifyUnregisteredMelee(
-      StageCombatState room,
-      Session clientSession,
-      int targetSerial,
-      Vec origin,
-      Vec targetPos,
-      ContactLedger ledger,
-      long now) {
-    if (origin != null && targetPos != null) {
-      double dist = distance(origin, targetPos);
-      if (dist > MAX_UNREGISTERED_MELEE_RANGE) {
-        rejectTamper(
-            room,
-            clientSession,
-            targetSerial,
-            new Signal(Signal.Kind.RANGE, 60, dist, MAX_UNREGISTERED_MELEE_RANGE, false));
-        return false;
-      }
-    }
-    int playerSerial = clientSession.playerSerial();
+  private static void resetMeleeWindowIfNeeded(
+      ContactLedger ledger, int playerSerial, long now) {
     if (ledger.meleePlayerSerial != playerSerial
         || now - ledger.meleeWindowStartNanos >= UNREGISTERED_MELEE_WINDOW_NANOS
         || now < ledger.meleeWindowStartNanos) {
@@ -441,17 +454,57 @@ final class StageProjectileContact {
       ledger.meleeWindowStartNanos = now;
       ledger.meleeWindowHits = 0;
     }
-    if (ledger.meleeWindowHits >= MAX_UNREGISTERED_MELEE_HITS_PER_WINDOW) {
+  }
+
+  private static boolean verifyBinding(
+      StageCombatState room,
+      Session clientSession,
+      int targetSerial,
+      SkillCast.Contact skill,
+      int projectileSerial,
+      Vec origin,
+      Vec targetPos,
+      ContactLedger ledger) {
+    double dist = (origin != null && targetPos != null) ? distance(origin, targetPos) : 0.0;
+    Set<Integer> activeSerials =
+        skill == null ? Set.of() : P12CombatReports.stateOf(clientSession).activeProjectiles;
+    L060_ProjectileFlightGuard.FlightVerdict verdict =
+        L060_ProjectileFlightGuard.verifyCastAndProjectileBinding(
+            skill != null,
+            projectileSerial,
+            activeSerials,
+            dist,
+            MAX_UNREGISTERED_MELEE_RANGE,
+            ledger.meleeWindowHits);
+    if (verdict.allowed()) {
+      return true;
+    }
+    rejectBindingFailure(
+        room, clientSession, targetSerial, skill, projectileSerial, dist, ledger, verdict);
+    return false;
+  }
+
+  private static void rejectBindingFailure(
+      StageCombatState room,
+      Session clientSession,
+      int targetSerial,
+      SkillCast.Contact skill,
+      int projectileSerial,
+      double dist,
+      ContactLedger ledger,
+      L060_ProjectileFlightGuard.FlightVerdict verdict) {
+    if ("UNREGISTERED_MELEE_OUT_OF_RANGE".equals(verdict.reason())) {
       rejectTamper(
           room,
           clientSession,
           targetSerial,
-          new Signal(
-              Signal.Kind.RATE, 60, ledger.meleeWindowHits + 1, MAX_UNREGISTERED_MELEE_HITS_PER_WINDOW, false));
-      return false;
+          new Signal(Signal.Kind.RANGE, 60, dist, MAX_UNREGISTERED_MELEE_RANGE, false));
+      return;
     }
-    ledger.meleeWindowHits++;
-    return true;
+    double observed = skill == null ? ledger.meleeWindowHits + 1 : projectileSerial;
+    double allowed = skill == null ? MAX_UNREGISTERED_MELEE_HITS_PER_WINDOW : 0.0;
+    rejectTamper(
+        room, clientSession, targetSerial, new Signal(Signal.Kind.RATE, 60, observed, allowed, false));
   }
 
   private static boolean verifyRegisteredCast(
@@ -463,14 +516,24 @@ final class StageProjectileContact {
       Vec targetPos,
       ContactLedger ledger,
       long now) {
-    evictExpiredCasts(ledger, now);
     CastKey key = new CastKey(clientSession.playerSerial(), skill.castId());
     CastRecord record = ledger.casts.get(key);
+    if (record != null && L060_ProjectileFlightGuard.isCastExpired(now, record.expiryNanos)) {
+      double elapsedMs = Math.max(0L, now - record.firstObservedNanos) / 1_000_000.0;
+      double lifeMs = Math.max(0L, record.expiryNanos - record.firstObservedNanos) / 1_000_000.0;
+      rejectTamper(
+          room,
+          clientSession,
+          targetSerial,
+          new Signal(Signal.Kind.FLIGHT, 60, elapsedMs, lifeMs, false));
+      return false;
+    }
+    evictExpiredCasts(ledger, key, now);
     if (record == null) {
       RegisteredProjectileCatalog.ProjectileSpec spec =
           RegisteredProjectileCatalog.spec(room.combatResources, skill.skillId());
-      double firstDist = (origin != null && targetPos != null) ? distance(origin, targetPos) : 0.0;
-      record = new CastRecord(spec.maxPierce(), spec.speed(), now, origin, firstDist);
+      long expiryNanos = L060_ProjectileFlightGuard.resolveCastExpiryNanos(now, spec.lifeTime());
+      record = new CastRecord(spec.maxPierce(), spec.speed(), now, expiryNanos, origin);
       ledger.casts.put(key, record);
     }
     if (record.consumedHits >= record.maxPierce) {
@@ -495,26 +558,33 @@ final class StageProjectileContact {
       CastRecord record,
       Vec targetPos,
       long now) {
-    if (record.consumedHits <= 0 || record.speed <= 0.0 || record.launchOrigin == null || targetPos == null) {
+    if (record.speed <= 0.0 || record.launchOrigin == null || targetPos == null) {
       return true;
     }
-    double deltaDistance = distance(record.launchOrigin, targetPos) - record.firstHitDistance;
-    long minDeltaFlightNanos =
-        NativeShotProfile.minFlightTimeNanos(deltaDistance, record.speed, FLIGHT_LATENCY_TOLERANCE_NANOS);
-    long elapsedNanos = Math.max(0L, now - record.firstObservedNanos);
-    if (elapsedNanos < minDeltaFlightNanos) {
+    double targetDistance = distance(record.launchOrigin, targetPos);
+    L060_ProjectileFlightGuard.FlightVerdict verdict =
+        L060_ProjectileFlightGuard.verifyAbsoluteFlightTime(
+            record.firstObservedNanos, now, targetDistance, record.speed, FLIGHT_LATENCY_TOLERANCE_NANOS);
+    if (!verdict.allowed()) {
       rejectTamper(
           room,
           clientSession,
           targetSerial,
-          new Signal(Signal.Kind.FLIGHT, 60, elapsedNanos / 1_000_000.0, minDeltaFlightNanos / 1_000_000.0, false));
+          new Signal(
+              Signal.Kind.FLIGHT,
+              60,
+              verdict.elapsedNanos() / 1_000_000.0,
+              verdict.requiredNanos() / 1_000_000.0,
+              false));
       return false;
     }
     return true;
   }
 
-  private static void evictExpiredCasts(ContactLedger ledger, long now) {
-    ledger.casts.entrySet().removeIf(entry -> now - entry.getValue().firstObservedNanos > CAST_LEDGER_TTL_NANOS);
+  private static void evictExpiredCasts(ContactLedger ledger, CastKey activeKey, long now) {
+    ledger.casts.entrySet().removeIf(
+        entry -> !entry.getKey().equals(activeKey)
+            && L060_ProjectileFlightGuard.isCastExpired(now, entry.getValue().expiryNanos));
   }
 
   private static void rejectTamper(
