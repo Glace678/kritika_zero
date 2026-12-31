@@ -16,6 +16,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l015.L015StrictVisibilityValidator;
@@ -24,8 +26,12 @@ import org.jfzr.expansion.l015.L015VisibilityRateLimiter;
 import org.jfzr.feature.WearPreferences;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.NativeWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleBusinessFrames;
+import org.jfzr.protocol.RoleDynamicNativeCodec;
+import org.jfzr.protocol.RolePartialNativeCodec;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -38,9 +44,26 @@ public final class L015VisibilityGuardTest {
 
   public static void main(String[] args) throws Exception {
     testStrictValidatorRejectsDuplicatesAndBounds();
+    testDefaultStateDiffNormalization();
     testRateLimiterControlledClockIsolationAndEviction();
     testEndToEndPipelineGuardAndSingleSnapshot();
+    testVillageWeaponProjectionInNonSoloMode();
     System.out.println("PASS L015VisibilityGuardTest checks=" + checks);
+  }
+
+  private static void testDefaultStateDiffNormalization() {
+    require(
+        L015VisibilityCommitPipeline.diffHidden(Map.of(0, false), Map.of()).isEmpty(),
+        "diffHidden normalizes missing selector to false");
+    require(
+        L015VisibilityCommitPipeline.diffHidden(Map.of(0, true), Map.of()).equals(Map.of(0, true)),
+        "diffHidden detects true change from missing selector");
+    require(
+        L015VisibilityCommitPipeline.diffSlots(Map.of(0, true), Map.of()).isEmpty(),
+        "diffSlots normalizes missing slot to true");
+    require(
+        L015VisibilityCommitPipeline.diffSlots(Map.of(0, false), Map.of()).equals(Map.of(0, false)),
+        "diffSlots detects false change from missing slot");
   }
 
   private static void testStrictValidatorRejectsDuplicatesAndBounds() {
@@ -155,6 +178,8 @@ public final class L015VisibilityGuardTest {
           verifyRepeatedAndAlternating0x78A0(ctx, db);
           verifyRepeatedAndAlternating0x3F91(ctx, db);
           verifyCharacterSwitchQuotaIsolation(ctx);
+          verifyDefaultStateNoOpIdempotency(ctx, db);
+          verifyMalformedPacketsPreserveTokens(ctx, db);
         }
       }
     } finally {
@@ -345,6 +370,222 @@ public final class L015VisibilityGuardTest {
     } finally {
       channel.finishAndReleaseAll();
     }
+  }
+
+  private static void verifyDefaultStateNoOpIdempotency(GameContext ctx, Database db)
+      throws Exception {
+    try (Connection conn = db.open();
+        var st = conn.createStatement()) {
+      st.execute("DELETE FROM p4_hidden_equipment WHERE character_id=102");
+      st.execute("DELETE FROM p4_avatar_visibility WHERE character_id=102");
+      st.execute("DELETE FROM p3_worn WHERE character_id=102");
+    }
+
+    AtomicLong clock = new AtomicLong(300_000_000_000L);
+    AtomicInteger broadcasts = new AtomicInteger();
+    L015VisibilityRateLimiter limiter = new L015VisibilityRateLimiter(clock::get);
+    L015VisibilityCommitPipeline pipeline =
+        new L015VisibilityCommitPipeline(
+            limiter, (c, s, snap, op) -> broadcasts.incrementAndGet());
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = createSelectedSession(ctx, channel, "sess-default", "l015_acc", 10L, 102);
+
+      // Unpersisted character sending default hidden=false (0x78A0) -> 0 writes, 0 broadcasts
+      Packet defaultHidden = equipmentVisibilityPacket(List.of(Map.entry(0, 0)));
+      require(
+          pipeline.handleEquipmentVisibility(ctx, session, defaultHidden),
+          "default 0x78A0(0, false) handled");
+      require(pipeline.writeCommitCount() == 0, "default 0x78A0 causes 0 DB writes");
+      require(pipeline.snapshotBuildCount() == 0, "default 0x78A0 causes 0 snapshots");
+      require(broadcasts.get() == 0, "default 0x78A0 causes 0 broadcasts");
+      require(pipeline.idempotentSkipCount() == 1, "default 0x78A0 counted as idempotent skip");
+      require(WearPreferences.hidden(db, 102L).isEmpty(), "default 0x78A0 leaves DB empty");
+      require(drainOutbound(channel).isEmpty(), "default 0x78A0 emits 0 packets");
+
+      // Unpersisted character sending default visible=true (0x3F91) -> 0 writes, 0 broadcasts
+      Packet defaultAvatar = avatarVisibilityPacket(Map.of(1, Map.of(0, true)));
+      require(
+          pipeline.handleAvatarVisibility(ctx, session, defaultAvatar),
+          "default 0x3F91(1, 0, true) handled");
+      require(pipeline.writeCommitCount() == 0, "default 0x3F91 causes 0 DB writes");
+      require(pipeline.snapshotBuildCount() == 0, "default 0x3F91 causes 0 snapshots");
+      require(broadcasts.get() == 0, "default 0x3F91 causes 0 broadcasts");
+      require(pipeline.idempotentSkipCount() == 2, "default 0x3F91 counted as idempotent skip");
+      require(WearPreferences.avatar(db, 102L).isEmpty(), "default 0x3F91 leaves DB empty");
+      require(drainOutbound(channel).isEmpty(), "default 0x3F91 emits 0 packets");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyMalformedPacketsPreserveTokens(GameContext ctx, Database db)
+      throws Exception {
+    try (Connection conn = db.open();
+        var st = conn.createStatement()) {
+      st.execute("DELETE FROM p4_hidden_equipment WHERE character_id=102");
+    }
+
+    AtomicLong clock = new AtomicLong(400_000_000_000L);
+    L015VisibilityRateLimiter limiter = new L015VisibilityRateLimiter(clock::get);
+    L015VisibilityCommitPipeline pipeline = new L015VisibilityCommitPipeline(limiter, null);
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = createSelectedSession(ctx, channel, "sess-malformed", "l015_acc", 10L, 102);
+
+      // Send 6 malformed 0x78A0 packets (truncated, bad CRC, duplicate) and 6 malformed 0x3F91
+      Packet truncated78a0 = new Packet(0x78A0, new byte[] {1, 2});
+      Packet dup78a0 = equipmentVisibilityPacket(List.of(Map.entry(0, 1), Map.entry(0, 0)));
+      Packet truncated3f91 = new Packet(0x3F91, new byte[] {1, 2});
+      Packet invalidTab3f91 = avatarVisibilityPacket(Map.of(3, Map.of(0, false)));
+      for (int i = 0; i < 3; i++) {
+        pipeline.handleEquipmentVisibility(ctx, session, truncated78a0);
+        pipeline.handleEquipmentVisibility(ctx, session, dup78a0);
+        pipeline.handleAvatarVisibility(ctx, session, truncated3f91);
+        pipeline.handleAvatarVisibility(ctx, session, invalidTab3f91);
+      }
+      require(pipeline.invalidRejectCount() == 12, "all 12 malformed packets rejected");
+      require(pipeline.rateLimitedCount() == 0, "malformed packets do not trigger rate limit");
+      require(pipeline.writeCommitCount() == 0, "malformed packets cause 0 writes");
+      require(drainOutbound(channel).isEmpty(), "malformed packets emit 0 frames");
+
+      // Immediately send 5 valid toggling packets without advancing clock -> all 5 must succeed
+      for (int i = 0; i < 5; i++) {
+        int val = (i + 1) % 2;
+        pipeline.handleEquipmentVisibility(
+            ctx, session, equipmentVisibilityPacket(List.of(Map.entry(0, val))));
+      }
+      drainOutbound(channel);
+      require(
+          pipeline.writeCommitCount() == 5,
+          "full burst capacity 5 preserved after malformed packets");
+      require(pipeline.rateLimitedCount() == 0, "0 rate limits within preserved burst of 5");
+
+      // 6th valid packet without advancing clock is now rate-limited
+      pipeline.handleEquipmentVisibility(
+          ctx, session, equipmentVisibilityPacket(List.of(Map.entry(0, 0))));
+      require(pipeline.rateLimitedCount() == 1, "6th valid packet rate-limited as expected");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void testVillageWeaponProjectionInNonSoloMode() throws Exception {
+    Path tmpDir = Files.createTempDirectory("l015-vis-proj-");
+    String prevRoot = System.getProperty("jfzr.resourceRoot");
+    try {
+      Path dbPath = tmpDir.resolve("l015-nonsolo.db");
+      Path resDir = Path.of("resource-minimal").toAbsolutePath();
+      System.setProperty("jfzr.resourceRoot", resDir.toString());
+
+      try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+        require(!db.solo().enabled(), "non-solo projection test requires solo().enabled() == false");
+        ServerConfig config = ServerConfig.load();
+        db.applySchema();
+        seedBaseTablesBeforeFeatureSchema(db);
+        seedCharacterDb(db);
+        org.jfzr.data.RoleProtocolMigration.apply(db, resDir.toString());
+        var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+        ctor.setAccessible(true);
+        try (GameContext ctx = ctor.newInstance(config, db)) {
+          AtomicLong clock = new AtomicLong(500_000_000_000L);
+          AtomicReference<RoleBusinessFrames.Snapshot> lastSnap = new AtomicReference<>();
+          L015VisibilityRateLimiter limiter = new L015VisibilityRateLimiter(clock::get);
+          L015VisibilityCommitPipeline pipeline =
+              new L015VisibilityCommitPipeline(limiter, (c, s, snap, op) -> lastSnap.set(snap));
+
+          EmbeddedChannel channel = new EmbeddedChannel();
+          try {
+            Session session =
+                createSelectedSession(ctx, channel, "sess-nonsolo", "l015_acc", 10L, 101);
+            Packet hideWeapon = equipmentVisibilityPacket(List.of(Map.entry(0, 1)));
+            require(
+                pipeline.handleEquipmentVisibility(ctx, session, hideWeapon),
+                "non-solo 0x78A0(0, true) handled");
+            List<Packet> sent = drainOutbound(channel);
+            Packet dynamicPkt =
+                sent.stream().filter(p -> p.opcode() == 15724).findFirst().orElse(null);
+            require(dynamicPkt != null, "non-solo 0x78A0 emitted 15724 frame");
+            NativeWireCodec.Decoded decodedDyn = RoleDynamicNativeCodec.decode(dynamicPkt.body());
+            Map<String, Object> dynInfo =
+                (Map<String, Object>) decodedDyn.values().get("DynamicInfo");
+            require(
+                Long.valueOf(1L).equals(dynInfo.get("DisableWeaponInVillage")),
+                "15724 DisableWeaponInVillage == 1L after 0x78A0(0, true)");
+            List<Map<String, Object>> hiddenList =
+                (List<Map<String, Object>>) dynInfo.get("HiddenEquipments");
+            require(
+                hasKeyValue(hiddenList, 0, 1),
+                "non-solo 15724 HiddenEquipments replays {Key=0, Value=1}");
+            require(
+                lastSnap.get() != null
+                    && Long.valueOf(1L)
+                        .equals(lastSnap.get().dynamicInfo().get("DisableWeaponInVillage")),
+                "broadcast snapshot contains DisableWeaponInVillage == 1L");
+
+            // Non-solo 0x3F91 replays VisibleAvatar in 16326
+            Packet hideAvatarSlot = avatarVisibilityPacket(Map.of(1, Map.of(0, false)));
+            require(
+                pipeline.handleAvatarVisibility(ctx, session, hideAvatarSlot),
+                "non-solo 0x3F91(1, 0, false) handled");
+            List<Packet> avatarSent = drainOutbound(channel);
+            Packet etcPkt =
+                avatarSent.stream().filter(p -> p.opcode() == 16326).findFirst().orElse(null);
+            require(etcPkt != null, "non-solo 0x3F91 emitted 16326 frame");
+            NativeWireCodec.Decoded decodedEtc = RolePartialNativeCodec.decode(16326, etcPkt.body());
+            List<Map<String, Object>> visibleAvatar =
+                (List<Map<String, Object>>) decodedEtc.values().get("VisibleAvatar");
+            require(
+                hasAvatarSlotValue(visibleAvatar, 1, 0, 0),
+                "non-solo 16326 replays VisibleAvatar tab=1 slot=0 value=0");
+          } finally {
+            channel.finishAndReleaseAll();
+          }
+        }
+      }
+    } finally {
+      if (prevRoot == null) {
+        System.clearProperty("jfzr.resourceRoot");
+      } else {
+        System.setProperty("jfzr.resourceRoot", prevRoot);
+      }
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static boolean hasKeyValue(List<Map<String, Object>> rows, int key, int value) {
+    if (rows == null) {
+      return false;
+    }
+    for (Map<String, Object> row : rows) {
+      Object k = row.get("Key");
+      Object v = row.get("Value");
+      if (k instanceof Number kn
+          && v instanceof Number vn
+          && kn.intValue() == key
+          && vn.intValue() == value) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static boolean hasAvatarSlotValue(
+      List<Map<String, Object>> tabs, int tab, int slot, int value) {
+    if (tabs == null) {
+      return false;
+    }
+    for (Map<String, Object> tabRow : tabs) {
+      Object k = tabRow.get("Key");
+      if (k instanceof Number kn && kn.intValue() == tab) {
+        return hasKeyValue((List<Map<String, Object>>) tabRow.get("Value"), slot, value);
+      }
+    }
+    return false;
   }
 
   private static Session createSelectedSession(
