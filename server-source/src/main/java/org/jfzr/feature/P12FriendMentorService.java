@@ -35,6 +35,7 @@ import org.jfzr.social.community.FriendLedger;
 import org.jfzr.social.community.FriendPushBridge;
 import org.jfzr.social.community.FriendRequests;
 import org.jfzr.social.community.SocialBody;
+import org.jfzr.util.TextSanitizer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -127,6 +128,9 @@ public final class P12FriendMentorService {
   public static final int MAX_MENTOR_TITLE_LENGTH = 100;
   public static final int MAX_MENTOR_MESSAGE_LENGTH = 500;
   public static final int MAX_BOARD_CONTENT_LENGTH = 1000;
+  public static final long MENTOR_BOARD_POST_COOLDOWN_SECONDS = 30L;
+  public static final int MAX_BOARD_POSTS_PER_AUTHOR = 20;
+  public static final int MAX_BOARD_TOPICS_GLOBAL = 500;
   // Named default durations (pending stock XML override; centralized here without altering graduation/cap constants)
   public static final long MENTOR_REGIST_EXPIRE_SECONDS = 7L * 24L * 3600L;
   public static final long MENTOR_APPLY_EXPIRE_SECONDS = 7L * 24L * 3600L;
@@ -621,10 +625,8 @@ public final class P12FriendMentorService {
   private static void handleMentorBoardPost(
       P12WaveStateDao stateDao, long oid, Packet packet, Map<String, Object> overrides) {
     SocialBody body = new SocialBody(packet);
-    String title =
-        validateText(body.text(), MAX_MENTOR_TITLE_LENGTH, true, "invalid_mentor_board_title");
-    String content =
-        validateText(body.text(), MAX_BOARD_CONTENT_LENGTH, true, "invalid_mentor_board_content");
+    String title = body.text();
+    String content = body.text();
     body.done();
     postBoard(stateDao, oid, 0L, title, content);
     overrides.put("BlockReason", "");
@@ -635,8 +637,7 @@ public final class P12FriendMentorService {
       P12WaveStateDao stateDao, long oid, Packet packet, Map<String, Object> overrides) {
     SocialBody body = new SocialBody(packet);
     long parentId = body.oid();
-    String content =
-        validateText(body.text(), MAX_BOARD_CONTENT_LENGTH, true, "invalid_mentor_board_content");
+    String content = body.text();
     body.done();
     postBoard(stateDao, oid, parentId, "", content);
   }
@@ -682,11 +683,13 @@ public final class P12FriendMentorService {
   private static String validateText(
       String raw, int maxLen, boolean requireNonBlank, String reason) {
     SocialBody.require(raw != null && raw.length() <= maxLen, reason);
-    SocialBody.require(raw.chars().noneMatch(Character::isISOControl), reason);
+    SocialBody.require(!TextSanitizer.hasDisallowedCodePoint(raw), reason);
     if (requireNonBlank) {
       SocialBody.require(!raw.isBlank(), reason);
     }
-    return raw;
+    String escaped = SocialBody.escapeMarkup(raw);
+    SocialBody.require(escaped.length() <= maxLen, reason);
+    return escaped;
   }
 
   static long toAppleMicros(long epochSeconds) {
@@ -1300,10 +1303,16 @@ public final class P12FriendMentorService {
     if (parentId < 0) {
       throw new BusinessRejectionException("invalid_mentor_board_parent");
     }
+    String rawTitle = parentId > 0 && title == null ? "" : title;
+    String sanitizedTitle =
+        validateText(rawTitle, MAX_MENTOR_TITLE_LENGTH, parentId == 0, "invalid_mentor_board_title");
+    String sanitizedContent =
+        validateText(content, MAX_BOARD_CONTENT_LENGTH, true, "invalid_mentor_board_content");
     return stateDao.runAtomic(
         true,
         conn -> {
           ensureMentorSchema(conn);
+          long now = nowEpochSecond();
           if (parentId > 0) {
             long parentExists =
                 scalar(
@@ -1312,16 +1321,41 @@ public final class P12FriendMentorService {
                     parentId);
             SocialBody.require(parentExists == 1, "mentor_board_parent_not_found");
           }
+          enforceBoardRateAndQuota(conn, authorId, parentId, now);
           exec(
               conn,
               "INSERT INTO p12_mentor_board(author_id,parent_id,title,content,created_at) VALUES(?,?,?,?,?)",
               authorId,
               parentId,
-              title == null ? "" : title,
-              content == null ? "" : content,
-              nowEpochSecond());
+              sanitizedTitle,
+              sanitizedContent,
+              now);
           return scalar(conn, "SELECT last_insert_rowid()");
         });
+  }
+
+  private static void enforceBoardRateAndQuota(
+      Connection conn, long authorId, long parentId, long now) throws SQLException {
+    long lastCreatedAt =
+        scalar(
+            conn,
+            "SELECT COALESCE(MAX(created_at), 0) FROM p12_mentor_board WHERE author_id=?",
+            authorId);
+    if (lastCreatedAt > 0 && now - lastCreatedAt < MENTOR_BOARD_POST_COOLDOWN_SECONDS) {
+      throw new BusinessRejectionException("mentor_board_rate_limited");
+    }
+    long authorPosts =
+        scalar(conn, "SELECT COUNT(*) FROM p12_mentor_board WHERE author_id=?", authorId);
+    if (authorPosts >= MAX_BOARD_POSTS_PER_AUTHOR) {
+      throw new BusinessRejectionException("mentor_board_quota_exceeded");
+    }
+    if (parentId == 0) {
+      long globalTopics =
+          scalar(conn, "SELECT COUNT(*) FROM p12_mentor_board WHERE parent_id=0");
+      if (globalTopics >= MAX_BOARD_TOPICS_GLOBAL) {
+        throw new BusinessRejectionException("mentor_board_quota_exceeded");
+      }
+    }
   }
 
   public static PageResult<Long> listIds(
