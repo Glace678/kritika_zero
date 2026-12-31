@@ -114,7 +114,8 @@ public final class AuthoredPracticeScene {
   }
 
   private boolean sameRoom(Ticket ticket) {
-    return owner.stageRoom() == room && ticket.epoch() == room.combat().settlementEpoch()
+    return !owner.isRevoked() && owner.stageRoom() == room
+        && ticket.epoch() == room.combat().settlementEpoch()
         && Objects.equals(ticket.run(), owner.dungeonRunId())
         && ticket.origin().equals(VerifiedPracticeEntry.currentPose(owner));
   }
