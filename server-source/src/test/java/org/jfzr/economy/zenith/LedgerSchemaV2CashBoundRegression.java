@@ -17,14 +17,17 @@ import java.util.Properties;
 import java.util.Random;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.data.dao.StageSettlementDao;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeatureService;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 
 public final class LedgerSchemaV2CashBoundRegression {
@@ -67,6 +70,7 @@ public final class LedgerSchemaV2CashBoundRegression {
     verifyIllegalAssetsRejected(checks);
     verifyP12AndFeatureShopCashPointLedger(checks);
     verifySoloStageSettlementCashAndBoundLedger(checks);
+    verifyCrossFlowSingleTableConservationAndOverflow(checks);
     return checks[0];
   }
 
@@ -406,6 +410,200 @@ public final class LedgerSchemaV2CashBoundRegression {
         assertCheck(checks, scalar(conn, "SELECT count(*) FROM economy_double_entry_journal") == rowsBeforeReplay,
             "duplicate solo request_key replays wrote 0 rows");
       }
+    }
+  }
+
+  private static void verifyCrossFlowSingleTableConservationAndOverflow(int[] checks)
+      throws Exception {
+    Path dir = Files.createTempDirectory("zenith-v2-cross-flow-");
+    String dbPath = dir.resolve("cross.db").toString();
+    try (var db = new Database(dbPath, SoloBalance.VANILLA);
+        var dbSolo = new Database(dbPath, SoloBalance.from(new Properties()))) {
+      seedCrossFlowSchema(db);
+      var featureDb = new FeatureDb(db);
+      var featureDbSolo = new FeatureDb(dbSolo);
+      var service = new FeatureService(featureDb);
+      var dao = new P12WaveStateDao(db);
+      Session alice = new Session("cross-flow", null, null);
+      alice.account("CrossAcc");
+      alice.accountId(1L);
+      alice.characterId(101);
+
+      // 1. 关卡单人奖励 (CASH_POINT +200, BOUND_CASH +20) -> 1200 / 40
+      try (var conn = db.open(); var tx = new WriteTxn(conn); var st = conn.createStatement()) {
+        st.execute("UPDATE account SET cash_point=1200, bound_cash_point=40 WHERE id=1");
+        StageGoldJournal.recordSoloCash(conn, 1L, 101L, "cross-run-1", 1000L, 1200L, 200L);
+        StageGoldJournal.recordSoloBoundCash(conn, 1L, 101L, "cross-run-1", 20L, 40L, 20L);
+        tx.commit();
+      }
+      assertRowCount(checks, db, 4L, "stage solo cash + bound wrote 4 rows");
+
+      // 2. 主商城购买 (0xC30D): 混合消费 + 纯点券消费 (产返利)
+      var mainMix = featureDbSolo.soloPurchase(1L, 101L, "prod_main_mix");
+      assertCheck(checks, mainMix.ok(), "main shop mixed purchase ok");
+      assertRowCount(checks, db, 8L, "main shop mixed purchase wrote 4 rows (2 per asset)");
+      long mixStorageId;
+      try (var conn = db.open()) {
+        mixStorageId = scalar(conn, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=101");
+      }
+      var mainCash = featureDbSolo.soloPurchase(1L, 101L, "prod_main_rebate");
+      assertCheck(checks, mainCash.ok(), "main shop cash purchase ok");
+      assertRowCount(checks, db, 10L, "main shop cash purchase wrote 2 rows");
+
+      // 3. 特色商店购买 (FeatureLedger): 150 CASH_POINT
+      var featureBuy = service.purchase(1L, 101L, "prod_feature_150");
+      assertCheck(checks, featureBuy.ok(), "feature shop purchase ok");
+      assertRowCount(checks, db, 12L, "feature shop purchase wrote 2 rows (no double-write)");
+
+      // 4. 权益商城点券发货 (P12EntitlementTransactions): 300 CASH_POINT
+      Map<String, Object> vipOut = new LinkedHashMap<>();
+      P12EconomyService.handleWave2(
+          dao, 101, alice, "CashShopSystem",
+          new Packet(P12EconomyService.OP_CASHSHOP_VIP_BOOST, new byte[0]), vipOut);
+      assertCheck(checks, Integer.valueOf(0).equals(vipOut.get("Result")), "P12 VIP purchase ok");
+      assertRowCount(checks, db, 14L, "P12 entitlement purchase wrote 2 rows (no double-write)");
+
+      // 5. 主商城退款 (0x5706): 退回 prod_main_mix (40 cash + 160 bound), 同时作废其返利
+      Map<String, Object> refundOut = new LinkedHashMap<>();
+      P12EconomyService.handleWave2(
+          dao, 101, alice, "CashShopSystem",
+          new Packet(
+              P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+              new PacketWriter().u64(mixStorageId).toByteArray()),
+          refundOut);
+      assertCheck(checks, Integer.valueOf(0).equals(refundOut.get("Result")), "0x5706 refund ok");
+      assertRowCount(checks, db, 18L, "0x5706 mixed refund wrote 4 rows (2 per asset)");
+
+      // 6. 权益商城返利领取 (0x1BAD): 领取 prod_main_rebate 产生的返利
+      var rebate = P12EconomyService.claimCashShopPointRebates(dao, 101);
+      assertCheck(checks, rebate.claimed() && rebate.claimedPoints() > 0L, "0x1BAD rebate claim ok");
+      assertRowCount(checks, db, 20L, "0x1BAD rebate claim wrote 2 rows");
+
+      // 7. 染色购买 (SessionValuesDao.buyDye 0xE036): 80 CASH_POINT
+      var dyeOk = new SessionValuesDao(db).buyDye(1L, 101L, 5001L);
+      assertCheck(checks, dyeOk.success(), "dye purchase ok");
+      assertRowCount(checks, db, 22L, "dye purchase wrote 2 rows");
+
+      // 8. 背包扩容 (InventoryCapacityDao.purchase 0x0591): 150 CASH_POINT
+      var expandOk = new InventoryCapacityDao(db).purchase(101L, 1L, "cross-expand-1");
+      assertCheck(checks, expandOk.ok() && expandOk.changed(), "inventory expand ok");
+      assertRowCount(checks, db, 24L, "inventory expand wrote 2 rows");
+
+      // 单表全链路守恒核对 + 独立点券表不创建
+      try (var conn = db.open()) {
+        assertBalancedAndCleanFk(checks, conn, "cross-6-flow unified ledger");
+        assertCheck(checks,
+            scalar(conn, "SELECT coalesce(sum(delta_amount),0) FROM economy_double_entry_journal") == 0L,
+            "global journal delta sum == 0");
+        assertCheck(checks,
+            scalar(conn,
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='economy_cash_double_entry_journal'")
+                == 0L,
+            "legacy economy_cash_double_entry_journal not created on fresh DB");
+        long cashNow = scalar(conn, "SELECT cash_point FROM account WHERE id=1");
+        long boundNow = scalar(conn, "SELECT bound_cash_point FROM account WHERE id=1");
+        String netSql = """
+            SELECT coalesce(sum(
+              CASE WHEN side=-1 AND source_account='account:1' THEN delta_amount
+                   WHEN side=1 AND sink_account='account:1' THEN delta_amount
+                   ELSE 0 END), 0)
+            FROM economy_double_entry_journal WHERE asset_type=? AND item_uid=0
+            """;
+        assertCheck(checks, scalar(conn, netSql, "CASH_POINT") == cashNow - 1000L,
+            "account:1 CASH_POINT net journal delta equals account.cash_point delta");
+        assertCheck(checks, scalar(conn, netSql, "BOUND_CASH") == boundNow - 20L,
+            "account:1 BOUND_CASH net journal delta equals account.bound_cash_point delta");
+
+        // 9. 超 Integer.MAX_VALUE 余额入账被 CashPointJournal.credit 拒绝并抛 BusinessRejectionException
+        long rowsBeforeOverflow = scalar(conn, "SELECT count(*) FROM economy_double_entry_journal");
+        boolean rejectedDirect = false;
+        try (var tx = new WriteTxn(conn)) {
+          CashPointJournal.credit(
+              conn, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE, "overflow-test", 1L,
+              "cash_shop", 10L, 0L, (long) Integer.MAX_VALUE + 1L, 0L);
+          tx.commit();
+        } catch (BusinessRejectionException expected) {
+          rejectedDirect = expected.getMessage().contains("out of range");
+        }
+        assertCheck(checks, rejectedDirect, "CashPointJournal.credit rejects balance > Integer.MAX_VALUE");
+
+        // 通过返利领取路径触发超 Integer.MAX_VALUE 余额也必须拒绝且零写入
+        try (var tx = new WriteTxn(conn); var st = conn.createStatement()) {
+          st.execute("UPDATE account SET cash_point=" + (Integer.MAX_VALUE - 5) + " WHERE id=1");
+          st.execute("""
+              INSERT INTO p12_cashshop_point_ledger(
+                purchase_log_id,account_id,character_id,oid_product,spent_points,rebate_points,
+                status,created_at,claimed_at,updated_at)
+              VALUES (999001,1,101,2002,200,10,'PENDING',1000,0,0)
+              """);
+          tx.commit();
+        }
+        boolean rejectedRebate = false;
+        try {
+          var overflowRebate = P12EconomyService.claimCashShopPointRebates(dao, 101);
+          rejectedRebate = !overflowRebate.claimed();
+        } catch (BusinessRejectionException expected) {
+          rejectedRebate = true;
+        }
+        assertCheck(checks, rejectedRebate, "rebate claim exceeding Integer.MAX_VALUE rejected");
+        assertCheck(checks,
+            scalar(conn, "SELECT cash_point FROM account WHERE id=1") == (long) Integer.MAX_VALUE - 5L,
+            "rejected overflow rebate rolled back account.cash_point");
+        assertCheck(checks,
+            scalar(conn, "SELECT count(*) FROM economy_double_entry_journal") == rowsBeforeOverflow,
+            "rejected overflow credits wrote 0 journal rows");
+      }
+    }
+  }
+
+  private static void assertRowCount(int[] checks, Database db, long expected, String label)
+      throws SQLException {
+    try (var conn = db.open()) {
+      long actual = scalar(conn, "SELECT count(*) FROM economy_double_entry_journal");
+      assertCheck(checks, actual == expected, label + " (expected=" + expected + ", actual=" + actual + ")");
+    }
+  }
+
+  private static void seedCrossFlowSchema(Database db) throws Exception {
+    db.applySchema();
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      applyFeatureSchema(conn);
+      st.execute("""
+          CREATE TABLE IF NOT EXISTS ItemInfo(
+            row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, Name_cn TEXT DEFAULT '',
+            IconPath TEXT DEFAULT '', IconPathByGrade_value TEXT DEFAULT '',
+            EquipInfo_EquipPart TEXT DEFAULT '', InventoryTab TEXT NOT NULL,
+            MaxStackCount INTEGER NOT NULL DEFAULT 1, Grade TEXT DEFAULT 'NORMAL',
+            EquipInfo_MaxDurability REAL DEFAULT 100
+          )""");
+      st.execute("INSERT OR REPLACE INTO ItemInfo VALUES (10,'Cash_Potion','CashPotion','i','','','CONSUME_TAB',5,'RARE',100)");
+      st.execute("""
+          CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo (
+            ExpandLevel INTEGER NOT NULL, SlotSize INTEGER NOT NULL,
+            CashInventoryNumber INTEGER NOT NULL, src_file TEXT NOT NULL
+          )""");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES (1,40,0,'GeneralInfo_CN.xml'),(1001,48,1,'GeneralInfo_CN.xml'),(1002,56,2,'GeneralInfo_CN.xml'),(1003,64,3,'GeneralInfo_CN.xml')");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion(character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+      st.execute("CREATE TABLE IF NOT EXISTS direct_purchase_product(oid_product INTEGER PRIMARY KEY, price INTEGER NOT NULL, discount_price INTEGER NOT NULL DEFAULT 0, product_type INTEGER NOT NULL DEFAULT 5, enabled INTEGER NOT NULL DEFAULT 1, is_cash_usable INTEGER NOT NULL DEFAULT 1, sold_count INTEGER NOT NULL DEFAULT 0, limit_product_count INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_expansion_product(expand_level INTEGER PRIMARY KEY, oid_product INTEGER NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_expansion_purchase(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, expand_level INTEGER NOT NULL, oid_product INTEGER NOT NULL, cash_price INTEGER NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_expansion_request(character_id INTEGER NOT NULL, request_key TEXT NOT NULL, expand_level INTEGER NOT NULL, PRIMARY KEY(character_id, request_key))");
+      st.execute("CREATE TABLE IF NOT EXISTS dye_point_product(oid_product INTEGER PRIMARY KEY, points INTEGER NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS account_dye_point(account_id INTEGER PRIMARY KEY, points INTEGER NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS dye_point_purchase(id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, oid_product INTEGER NOT NULL, cash_cost INTEGER NOT NULL, points_added INTEGER NOT NULL, old_points INTEGER NOT NULL, new_points INTEGER NOT NULL)");
+      st.execute("INSERT INTO account(id,login,password_hash,cash_point,bound_cash_point) VALUES (1,'CrossAcc','h',1000,20)");
+      st.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,dia) VALUES (101,1,0,'CrossAcc',1,60,5000,0)");
+      st.execute("""
+          INSERT INTO cash_product(product_id,oid_product,product_name,category,price_point,on_shelf,
+            product_type,is_cash_usable,is_kpoint_usable,is_refundable,item_row_id,item_id,item_count)
+          VALUES ('prod_main_mix',2001,'MainMix','PACKAGE',1000,0,1,1,1,1,10,'Cash_Potion',1),
+                 ('prod_main_rebate',2002,'MainRebate','PACKAGE',500,1,1,1,0,1,10,'Cash_Potion',1),
+                 ('prod_feature_150',2003,'FeaturePack','PACKAGE',150,1,1,1,0,0,10,'Cash_Potion',1),
+                 ('entitlement_4977',701,'VipBoost','PACKAGE',300,1,1,1,0,0,10,'Cash_Potion',1)
+          """);
+      st.execute("INSERT INTO direct_purchase_product(oid_product,price,discount_price,product_type,enabled,is_cash_usable) VALUES (3001,150,0,5,1,1),(5001,80,0,7,1,1)");
+      st.execute("INSERT INTO inventory_expansion_product(expand_level,oid_product) VALUES (1003,3001)");
+      st.execute("INSERT INTO dye_point_product(oid_product,points) VALUES (5001,10)");
     }
   }
 

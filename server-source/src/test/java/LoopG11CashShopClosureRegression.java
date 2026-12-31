@@ -280,17 +280,17 @@ public final class LoopG11CashShopClosureRegression {
         "soul_capacity_expand quota max_count persisted as 8");
     long cashAtCap = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
     check(cashAtCap == cashStart - 800L, "8 soul expansions deducted 800 cash");
-    check(queryLong(db, "SELECT count(*) FROM economy_cash_double_entry_journal"
+    check(queryLong(db, "SELECT count(*) FROM economy_double_entry_journal"
             + " WHERE source_account='account:1' AND sink_account='system:p12_cashshop'"
-            + " AND asset_type='CASH' AND reason_opcode=?",
+            + " AND asset_type='CASH_POINT' AND reason_opcode=?",
             P12EconomyService.OP_CASHSHOP_EXPAND_SOUL) == 16L,
-        "8 soul expansions wrote 16 CASH double-entry rows");
-    check(queryLong(db, "SELECT coalesce(sum(delta_amount),0) FROM economy_cash_double_entry_journal"
-            + " WHERE source_account='account:1' AND asset_type='CASH' AND side=-1 AND reason_opcode=?",
+        "8 soul expansions wrote 16 CASH_POINT double-entry rows");
+    check(queryLong(db, "SELECT coalesce(sum(delta_amount),0) FROM economy_double_entry_journal"
+            + " WHERE source_account='account:1' AND asset_type='CASH_POINT' AND side=-1 AND reason_opcode=?",
             P12EconomyService.OP_CASHSHOP_EXPAND_SOUL) == -800L,
-        "8 soul expansions net -800 CASH on account:1");
+        "8 soul expansions net -800 CASH_POINT on account:1");
 
-    long cashJournalBeforeReject = queryLong(db, "SELECT count(*) FROM economy_cash_double_entry_journal");
+    long cashJournalBeforeReject = queryLong(db, "SELECT count(*) FROM economy_double_entry_journal");
     for (int i = 9; i <= 12; i++) {
       Map<String, Object> blocked =
           dispatch(db, alice, P12EconomyService.OP_CASHSHOP_EXPAND_SOUL, new byte[0]);
@@ -299,8 +299,8 @@ public final class LoopG11CashShopClosureRegression {
     }
     check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashAtCap,
         "rejected soul expansions did not deduct cash");
-    check(queryLong(db, "SELECT count(*) FROM economy_cash_double_entry_journal") == cashJournalBeforeReject,
-        "rejected soul expansions wrote 0 cash journal rows");
+    check(queryLong(db, "SELECT count(*) FROM economy_double_entry_journal") == cashJournalBeforeReject,
+        "rejected soul expansions wrote 0 journal rows");
     check(P12EconomyService.loadCashShopQuotaUsed(dao, 101, "soul_capacity_expand") == 8,
         "soul quota used_count stays 8 after rejections");
 
@@ -504,7 +504,7 @@ public final class LoopG11CashShopClosureRegression {
     long beforePoorEntExp = queryLong(db,
         "SELECT expires_at FROM p12_cashshop_entitlement"
             + " WHERE character_id=102 AND product_key='entitlement_4977'");
-    long cashJournalBeforePoor = queryLong(db, "SELECT count(*) FROM economy_cash_double_entry_journal");
+    long cashJournalBeforePoor = queryLong(db, "SELECT count(*) FROM economy_double_entry_journal");
     exec(db, "UPDATE account SET cash_point=100 WHERE id=2");
     Map<String, Object> poor =
         dispatch(db, bob, P12EconomyService.OP_CASHSHOP_VIP_BOOST, new byte[0]);
@@ -514,18 +514,18 @@ public final class LoopG11CashShopClosureRegression {
     check(queryLong(db, "SELECT expires_at FROM p12_cashshop_entitlement"
             + " WHERE character_id=102 AND product_key='entitlement_4977'") == beforePoorEntExp,
         "rejected VIP boost leaves entitlement expires_at untouched");
-    check(queryLong(db, "SELECT count(*) FROM economy_cash_double_entry_journal") == cashJournalBeforePoor,
-        "rejected poor VIP boost wrote 0 cash journal rows");
+    check(queryLong(db, "SELECT count(*) FROM economy_double_entry_journal") == cashJournalBeforePoor,
+        "rejected poor VIP boost wrote 0 journal rows");
   }
 
   private static void verifyCashJournalAudit(Database db) throws Exception {
-    check(queryLong(db, "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_cash_double_entry_journal"
+    check(queryLong(db, "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
             + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
         "cash double-entry journal pairs strictly balanced");
-    long systemCredit = queryLong(db, "SELECT coalesce(sum(delta_amount),0) FROM economy_cash_double_entry_journal"
-        + " WHERE sink_account='system:p12_cashshop' AND asset_type='CASH' AND side=1");
-    long systemAccount = queryLong(db, "SELECT balance FROM economy_cash_system_account"
-        + " WHERE account='system:p12_cashshop' AND asset='CASH'");
+    long systemCredit = queryLong(db, "SELECT coalesce(sum(delta_amount),0) FROM economy_double_entry_journal"
+        + " WHERE sink_account='system:p12_cashshop' AND asset_type='CASH_POINT' AND side=1");
+    long systemAccount = queryLong(db, "SELECT balance FROM economy_system_account"
+        + " WHERE account='system:p12_cashshop' AND asset='CASH_POINT'");
     check(systemCredit == 9100L && systemAccount == systemCredit,
         "p12_cashshop system account matches total cash debits (8*100 + 5800 + 2*500 + 450 + 1050 = 9100)");
   }
@@ -1488,14 +1488,14 @@ public final class LoopG11CashShopClosureRegression {
       check(!dupApi.claimed() && dupApi.resultCode() == 1 && dupApi.claimedPoints() == 0L
               && dupApi.cashPointAfter() == 8575L,
           "direct API repeat claim returns rejected with 0 points credited");
-      check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal"
               + " WHERE source_account='system:p12_cashshop_rebate' AND sink_account='account:3'"
-              + " AND asset_type='CASH' AND reason_opcode=?",
+              + " AND asset_type='CASH_POINT' AND reason_opcode=?",
               P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST) == 2L,
           "0x1BAD rebate claim wrote 2 double-entry journal rows from system:p12_cashshop_rebate");
-      check(queryLong(db, "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_cash_double_entry_journal"
+      check(queryLong(db, "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
               + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
-          "rebate DB cash double-entry journal pairs strictly balanced");
+          "rebate DB double-entry journal pairs strictly balanced");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
       P12EconomyService.clearArbitrageCache(db);
@@ -2222,15 +2222,15 @@ public final class LoopG11CashShopClosureRegression {
               + " AND price_point=500 AND result='OK'") == 1L,
           "0x8A88 购买流水写入归一化 product_id=direct_104100901");
       if (org.jfzr.economy.zenith.UnifiedGameLedgerRepository.enabled()) {
-        check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
+        check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal"
                 + " WHERE reason_opcode=? AND source_account='account:1'"
-                + " AND sink_account='system:p12_cashshop' AND asset_type='CASH'"
+                + " AND sink_account='system:p12_cashshop' AND asset_type='CASH_POINT'"
                 + " AND delta_amount=-500 AND balance_after=1500 AND side=-1",
                 P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD) == 1L,
             "0x8A88 写入 CashPointJournal 点券消耗借方分录(-500)");
-        check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
+        check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal"
                 + " WHERE reason_opcode=? AND source_account='account:1'"
-                + " AND sink_account='system:p12_cashshop' AND asset_type='CASH'"
+                + " AND sink_account='system:p12_cashshop' AND asset_type='CASH_POINT'"
                 + " AND delta_amount=500 AND side=1",
                 P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD) == 1L,
             "0x8A88 写入 CashPointJournal 点券消耗贷方分录(+500)");
@@ -2779,13 +2779,13 @@ public final class LoopG11CashShopClosureRegression {
       check(claimAfterVoid.result() == 1, "0x1BAD(action=1) after cancel rejects with 0 claimable rebate");
       check(queryLong(db, "SELECT cash_point FROM account WHERE id=11") == 5000L,
           "buy -> cancel -> claim leaves account cash_point strictly equal to initial 5000");
-      check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal"
               + " WHERE source_account='account:11' AND sink_account='system:cash_shop'"
-              + " AND asset_type='CASH' AND reason_opcode=0xC30D") == 2L,
+              + " AND asset_type='CASH_POINT' AND reason_opcode=0xC30D") == 2L,
           "CashPointJournal recorded purchase debit pair for account:11");
-      check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal"
               + " WHERE source_account='system:cash_shop' AND sink_account='account:11'"
-              + " AND asset_type='CASH' AND reason_opcode=?",
+              + " AND asset_type='CASH_POINT' AND reason_opcode=?",
               P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE) == 2L,
           "CashPointJournal recorded refund credit pair for account:11");
 
@@ -2798,9 +2798,9 @@ public final class LoopG11CashShopClosureRegression {
               new PacketWriter().u32(1).toByteArray()));
       check(claim2.result() == 0 && queryLong(db, "SELECT cash_point FROM account WHERE id=12") == 4050L,
           "0x1BAD(action=1) claims 50 rebate points before cancel");
-      check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal"
               + " WHERE source_account='system:p12_cashshop_rebate' AND sink_account='account:12'"
-              + " AND asset_type='CASH' AND reason_opcode=?",
+              + " AND asset_type='CASH_POINT' AND reason_opcode=?",
               P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST) == 2L,
           "CashPointJournal recorded 0x1BAD rebate payout pair for account:12");
       Map<String, Object> cancelBlocked = dispatch(db, sClaimFirst, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
@@ -2901,7 +2901,7 @@ public final class LoopG11CashShopClosureRegression {
           "legacy unlinked cancel conservatively refunds MIN(price_point)=500");
 
       // 全库复式账本配平审计
-      check(queryLong(db, "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_cash_double_entry_journal"
+      check(queryLong(db, "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
               + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
           "all order-bound refund & rebate cash journal pairs are strictly balanced");
     } finally {

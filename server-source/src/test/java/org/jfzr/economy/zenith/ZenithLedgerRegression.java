@@ -1886,17 +1886,17 @@ public final class ZenithLedgerRegression {
             "SELECT count(*) FROM cash_purchase_log WHERE account_id=1 AND result='OK'") == 1L,
             "cash_purchase_log preserved");
         assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
-            "SELECT count(*) FROM economy_cash_double_entry_journal") == 4L,
-            "mixed purchase wrote 4 rows (CASH + BOUND_CASH pairs)");
+            "SELECT count(*) FROM economy_double_entry_journal") == 4L,
+            "mixed purchase wrote 4 rows (CASH_POINT + BOUND_CASH pairs)");
         assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, """
-            SELECT count(*) FROM economy_cash_double_entry_journal
+            SELECT count(*) FROM economy_double_entry_journal
             WHERE source_account='account:1' AND sink_account='system:cash_shop'
-              AND asset_type='CASH' AND side=-1 AND delta_amount=-68 AND balance_after=932
-            """) == 1L, "CASH debit leg exact");
+              AND asset_type='CASH_POINT' AND item_uid=0 AND side=-1 AND delta_amount=-68 AND balance_after=932
+            """) == 1L, "CASH_POINT debit leg exact");
         assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, """
-            SELECT count(*) FROM economy_cash_double_entry_journal
+            SELECT count(*) FROM economy_double_entry_journal
             WHERE source_account='account:1' AND sink_account='system:cash_shop'
-              AND asset_type='BOUND_CASH' AND side=-1 AND delta_amount=-40 AND balance_after=0
+              AND asset_type='BOUND_CASH' AND item_uid=0 AND side=-1 AND delta_amount=-40 AND balance_after=0
             """) == 1L, "BOUND_CASH debit leg exact");
 
         // Claim 1: new slot (3 units of Cash_Potion)
@@ -1974,15 +1974,15 @@ public final class ZenithLedgerRegression {
 
         // Insufficient cash rejection writes 0 rows
         long rowsBeforeFail = UnifiedGameLedgerRepository.scalar(conn,
-            "SELECT count(*) FROM economy_cash_double_entry_journal");
+            "SELECT count(*) FROM economy_double_entry_journal");
         try (var st = conn.createStatement()) {
           st.execute("UPDATE account SET cash_point=50 WHERE id=1");
         }
         var poor = service.purchase(1L, 101L, "prod_solo_mix");
         assertCashCheck(checks, !poor.ok() && "NO_CASH".equals(poor.code()), "insufficient cash rejected");
         assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
-            "SELECT count(*) FROM economy_cash_double_entry_journal") == rowsBeforeFail,
-            "insufficient cash wrote 0 cash journal rows");
+            "SELECT count(*) FROM economy_double_entry_journal") == rowsBeforeFail,
+            "insufficient cash wrote 0 journal rows");
       }
     }
   }
@@ -2009,26 +2009,26 @@ public final class ZenithLedgerRegression {
 
       try (var conn = db.open()) {
         assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, """
-            SELECT count(*) FROM economy_cash_double_entry_journal
+            SELECT count(*) FROM economy_double_entry_journal
             WHERE source_account='account:1' AND sink_account='system:cash_shop'
-              AND asset_type='CASH' AND side=-1 AND delta_amount=-300 AND balance_after=700
-            """) == 1L, "vanilla FeatureLedger CASH debit recorded");
+              AND asset_type='CASH_POINT' AND item_uid=0 AND side=-1 AND delta_amount=-300 AND balance_after=700
+            """) == 1L, "vanilla FeatureLedger CASH_POINT debit recorded");
         assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, """
-            SELECT count(*) FROM economy_cash_double_entry_journal j
-            JOIN economy_cash_ledger_tx t ON t.tx_id=j.tx_id
+            SELECT count(*) FROM economy_double_entry_journal j
+            JOIN economy_ledger_tx t ON t.tx_id=j.tx_id
             WHERE t.request_key='inventory-expand:101:expand-key-1'
               AND j.source_account='account:1' AND j.sink_account='system:inventory_expand'
-              AND j.asset_type='CASH' AND j.side=-1 AND j.delta_amount=-150 AND j.balance_after=550
-            """) == 1L, "InventoryCapacityDao CASH debit recorded with request_key");
+              AND j.asset_type='CASH_POINT' AND j.item_uid=0 AND j.side=-1 AND j.delta_amount=-150 AND j.balance_after=550
+            """) == 1L, "InventoryCapacityDao CASH_POINT debit recorded with request_key");
         assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, """
-            SELECT count(*) FROM economy_cash_double_entry_journal
+            SELECT count(*) FROM economy_double_entry_journal
             WHERE source_account='account:1' AND sink_account='system:dye_point'
-              AND asset_type='CASH' AND side=-1 AND delta_amount=-80 AND balance_after=470
-            """) == 1L, "SessionValuesDao dye CASH debit recorded");
+              AND asset_type='CASH_POINT' AND item_uid=0 AND side=-1 AND delta_amount=-80 AND balance_after=470
+            """) == 1L, "SessionValuesDao dye CASH_POINT debit recorded");
 
         // Insufficient cash rejects direct purchases with 0 new rows
         long beforePoor = UnifiedGameLedgerRepository.scalar(conn,
-            "SELECT count(*) FROM economy_cash_double_entry_journal");
+            "SELECT count(*) FROM economy_double_entry_journal");
         try (var st = conn.createStatement()) {
           st.execute("UPDATE account SET cash_point=10 WHERE id=1");
           st.execute("INSERT INTO direct_purchase_product VALUES (3002, 200, 0, 6, 1, 1, 0, 0)");
@@ -2039,21 +2039,21 @@ public final class ZenithLedgerRegression {
         assertCashCheck(checks, !expPoor.ok() && "NO_CASH".equals(expPoor.code()), "poor expand rejected");
         assertCashCheck(checks, !dyePoor.success(), "poor dye purchase rejected");
         assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
-            "SELECT count(*) FROM economy_cash_double_entry_journal") == beforePoor,
-            "poor direct purchases wrote 0 cash journal rows");
+            "SELECT count(*) FROM economy_double_entry_journal") == beforePoor,
+            "poor direct purchases wrote 0 journal rows");
 
-        // Scenario C: Immutability triggers and deferred FK on economy_cash_double_entry_journal
+        // Scenario C: Immutability triggers and deferred FK on economy_double_entry_journal
         String[] tamperSql = {
-            "DELETE FROM economy_cash_double_entry_journal",
-            "UPDATE economy_cash_double_entry_journal SET balance_after=0",
+            "DELETE FROM economy_double_entry_journal",
+            "UPDATE economy_double_entry_journal SET balance_after=0",
             """
-            INSERT OR REPLACE INTO economy_cash_double_entry_journal
-            SELECT tx_id,timestamp_ms,source_account,sink_account,asset_type,delta_amount,
+            INSERT OR REPLACE INTO economy_double_entry_journal
+            SELECT tx_id,timestamp_ms,source_account,sink_account,asset_type,item_uid,delta_amount,
                    reason_opcode,balance_after+1,pair_no,side
-            FROM economy_cash_double_entry_journal LIMIT 1
+            FROM economy_double_entry_journal LIMIT 1
             """,
-            "UPDATE economy_cash_ledger_tx SET timestamp_ms=0",
-            "DELETE FROM economy_cash_ledger_tx"
+            "UPDATE economy_ledger_tx SET timestamp_ms=0",
+            "DELETE FROM economy_ledger_tx"
         };
         for (String sql : tamperSql) {
           try (var st = conn.createStatement()) {
@@ -2066,10 +2066,10 @@ public final class ZenithLedgerRegression {
         }
         try (var tx = new WriteTxn(conn); var st = conn.createStatement()) {
           st.execute("""
-              INSERT INTO economy_cash_double_entry_journal
-              SELECT tx_id,timestamp_ms,source_account,sink_account,asset_type,delta_amount,
+              INSERT INTO economy_double_entry_journal
+              SELECT tx_id,timestamp_ms,source_account,sink_account,asset_type,item_uid,delta_amount,
                      reason_opcode,balance_after,9999,side
-              FROM economy_cash_double_entry_journal WHERE side=-1 LIMIT 1
+              FROM economy_double_entry_journal WHERE side=-1 LIMIT 1
               """);
           tx.commit();
           throw new AssertionError("Single-sided cash journal insert unexpectedly committed");
@@ -2078,7 +2078,7 @@ public final class ZenithLedgerRegression {
               "cash deferred FK blocked single-sided insert");
         }
         assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
-            "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_cash_double_entry_journal"
+            "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
                 + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
             "all cash double-entry pairs strictly balanced");
         assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
