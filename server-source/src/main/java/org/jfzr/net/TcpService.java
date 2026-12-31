@@ -19,6 +19,9 @@ import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import java.net.InetSocketAddress;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.StageHandler;
@@ -28,6 +31,7 @@ import org.slf4j.LoggerFactory;
 
 public final class TcpService implements AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(TcpService.class);
+  static final long QUOTA_REJECT_WARN_WINDOW_NANOS = TimeUnit.SECONDS.toNanos(5);
   private final String bindAddress;
   private final int port;
   private final Stage stage;
@@ -36,6 +40,11 @@ public final class TcpService implements AutoCloseable {
   private final ConnectionQuota quota;
   private final long readerIdleMillis;
   private final Supplier<ConnectionHandler> handlerFactory;
+  private final LongSupplier nanoClock;
+  private final long quotaRejectWarnWindowNanos;
+  private final AtomicBoolean quotaRejectWarned = new AtomicBoolean(false);
+  private final AtomicLong lastQuotaRejectWarnNanos = new AtomicLong(Long.MIN_VALUE);
+  private final AtomicLong suppressedQuotaRejectWarns = new AtomicLong(0L);
   private EventLoopGroup boss;
   private EventLoopGroup worker;
   private final boolean ownsBoss;
@@ -84,6 +93,34 @@ public final class TcpService implements AutoCloseable {
       ConnectionQuota inputQuota,
       long inputReaderIdleMillis,
       Supplier<ConnectionHandler> inputHandlerFactory) {
+    this(
+        inputBindAddress,
+        inputPort,
+        inputStage,
+        inputHandler,
+        inputCtx,
+        sharedBoss,
+        sharedWorker,
+        inputQuota,
+        inputReaderIdleMillis,
+        inputHandlerFactory,
+        System::nanoTime,
+        QUOTA_REJECT_WARN_WINDOW_NANOS);
+  }
+
+  TcpService(
+      String inputBindAddress,
+      int inputPort,
+      Stage inputStage,
+      StageHandler inputHandler,
+      GameContext inputCtx,
+      EventLoopGroup sharedBoss,
+      EventLoopGroup sharedWorker,
+      ConnectionQuota inputQuota,
+      long inputReaderIdleMillis,
+      Supplier<ConnectionHandler> inputHandlerFactory,
+      LongSupplier inputNanoClock,
+      long inputQuotaRejectWarnWindowNanos) {
     this.bindAddress = inputBindAddress;
     this.port = inputPort;
     this.boundPort = inputPort;
@@ -93,6 +130,11 @@ public final class TcpService implements AutoCloseable {
     this.quota = inputQuota == null ? ConnectionQuota.shared() : inputQuota;
     this.readerIdleMillis = inputReaderIdleMillis;
     this.handlerFactory = inputHandlerFactory;
+    this.nanoClock = inputNanoClock == null ? System::nanoTime : inputNanoClock;
+    this.quotaRejectWarnWindowNanos =
+        inputQuotaRejectWarnWindowNanos > 0L
+            ? inputQuotaRejectWarnWindowNanos
+            : QUOTA_REJECT_WARN_WINDOW_NANOS;
     this.boss = sharedBoss;
     this.worker = sharedWorker;
     this.ownsBoss = sharedBoss == null;
@@ -135,17 +177,7 @@ public final class TcpService implements AutoCloseable {
   private void initializeClientChannel(SocketChannel socket) {
     ConnectionQuota.AcquireResult acquired = quota.tryAcquire(socket);
     if (!acquired.allowed()) {
-      log.warn(
-          "[{}] 拒绝超额连接 remote={} reason={} global={}/{} perIp={}/{}",
-          new Object[] {
-            stage.label(),
-            socket.remoteAddress(),
-            acquired.reason(),
-            acquired.activeGlobal(),
-            acquired.maxGlobal(),
-            acquired.activeForIp(),
-            acquired.maxPerIp()
-          });
+      logQuotaRejectionIfAllowed(socket, acquired);
       socket.close();
       return;
     }
@@ -161,6 +193,56 @@ public final class TcpService implements AutoCloseable {
     ConnectionHandler connectionHandler =
         handlerFactory != null ? handlerFactory.get() : new ConnectionHandler(ctx, stage, handler);
     socket.pipeline().addLast("connection", connectionHandler);
+  }
+
+  private void logQuotaRejectionIfAllowed(
+      SocketChannel socket, ConnectionQuota.AcquireResult acquired) {
+    if (!tryClaimQuotaRejectWarnWindow(nanoClock.getAsLong())) {
+      suppressedQuotaRejectWarns.incrementAndGet();
+      return;
+    }
+    long suppressed = suppressedQuotaRejectWarns.getAndSet(0L);
+    if (suppressed > 0L) {
+      log.warn(
+          "[{}] 拒绝超额连接 remote={} reason={} global={}/{} perIp={}/{} suppressed={}",
+          new Object[] {
+            stage.label(),
+            socket.remoteAddress(),
+            acquired.reason(),
+            acquired.activeGlobal(),
+            acquired.maxGlobal(),
+            acquired.activeForIp(),
+            acquired.maxPerIp(),
+            suppressed
+          });
+      return;
+    }
+    log.warn(
+        "[{}] 拒绝超额连接 remote={} reason={} global={}/{} perIp={}/{}",
+        new Object[] {
+          stage.label(),
+          socket.remoteAddress(),
+          acquired.reason(),
+          acquired.activeGlobal(),
+          acquired.maxGlobal(),
+          acquired.activeForIp(),
+          acquired.maxPerIp()
+        });
+  }
+
+  private boolean tryClaimQuotaRejectWarnWindow(long nowNanos) {
+    if (!quotaRejectWarned.get()) {
+      if (lastQuotaRejectWarnNanos.compareAndSet(Long.MIN_VALUE, nowNanos)) {
+        quotaRejectWarned.set(true);
+        return true;
+      }
+      return false;
+    }
+    long last = lastQuotaRejectWarnNanos.get();
+    if (nowNanos - last < quotaRejectWarnWindowNanos) {
+      return false;
+    }
+    return lastQuotaRejectWarnNanos.compareAndSet(last, nowNanos);
   }
 
   private static final class QuotaReleaseHandler extends ChannelInboundHandlerAdapter {

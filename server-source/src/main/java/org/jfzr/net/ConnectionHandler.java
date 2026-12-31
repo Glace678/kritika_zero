@@ -42,6 +42,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private long lastRxAtNanos;
   private boolean idleWarned;
   private boolean additionalHeaderWarned;
+  private boolean unknownContainerOpcodeWarned;
   private boolean unwritableLogged;
   private boolean closed;
   private boolean disconnectDelivered;
@@ -102,6 +103,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     this.unwritableLogged = false;
     this.idleWarned = false;
     this.additionalHeaderWarned = false;
+    this.unknownContainerOpcodeWarned = false;
     this.rateLimiter.reset();
     this.session = new Session(this.sessions.nextId(), channelContext.channel(), this.stage);
     this.sessions.add(this.session);
@@ -375,10 +377,18 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       return;
     }
     if (innerPacket != null) {
-      log.warn(
-          "[{}] 容器解包得到未知 op=0x{} —— 判为误匹配，按外层派发",
-          this.session,
-          Integer.toHexString(innerPacket.opcode()).toUpperCase());
+      if (!this.unknownContainerOpcodeWarned) {
+        this.unknownContainerOpcodeWarned = true;
+        log.warn(
+            "[{}] 容器解包得到未知 op=0x{} —— 判为误匹配，按外层派发（后续同类帧将抑制日志）",
+            this.session,
+            Integer.toHexString(innerPacket.opcode()).toUpperCase());
+      } else if (WireDiagnostics.frames()) {
+        log.debug(
+            "[{}] 容器解包得到未知 op=0x{} —— 判为误匹配，按外层派发",
+            this.session,
+            Integer.toHexString(innerPacket.opcode()).toUpperCase());
+      }
     }
     if (WireDiagnostics.frames()) {
       log.info(

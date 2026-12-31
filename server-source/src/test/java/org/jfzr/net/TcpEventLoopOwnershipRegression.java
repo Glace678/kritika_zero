@@ -4,19 +4,26 @@
 // 【修改指南】配合正常 start-server.cmd 三监听验收，组件测试不替代业务联调。
 package org.jfzr.net;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.handler.StageHandler;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
+import org.slf4j.LoggerFactory;
 
 public final class TcpEventLoopOwnershipRegression {
   private TcpEventLoopOwnershipRegression() {}
@@ -32,6 +39,7 @@ public final class TcpEventLoopOwnershipRegression {
     if (args[0].equals("quota-and-idle")) {
       checkQuotaLimits();
       checkPerIpDisabledAndGlobalLimit();
+      checkQuotaRejectWarnRateLimitLoopback();
       checkReadIdleAndHeartbeatLoopback();
       checkSlowDripLoopback();
       checkUnauthenticatedControlFramesLoopback();
@@ -157,6 +165,131 @@ public final class TcpEventLoopOwnershipRegression {
       await(() -> sessions.size() == 0 && quota.activeGlobal() == 0, "global quota released");
       System.out.println("LOOPBACK per_ip_disabled_global_quota=2 released=0");
     }
+  }
+
+  private static void checkQuotaRejectWarnRateLimitLoopback() throws Exception {
+    Logger tcpLogger = (Logger) LoggerFactory.getLogger(TcpService.class);
+    var appender = new ListAppender<ILoggingEvent>();
+    appender.start();
+    tcpLogger.addAppender(appender);
+    try {
+      // 1) 默认 5 秒窗口：配额满载后连续 10 次超额建连在窗口内仅输出 1 条 WARN，且连接全部关闭、配额无泄漏。
+      var sessions = new SessionManager();
+      var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+      var handler = new CountingHandler(Stage.GAME);
+      var quota = new ConnectionQuota(2, 2);
+      try (var service =
+          new TcpService(
+              "127.0.0.1",
+              0,
+              Stage.GAME,
+              handler,
+              null,
+              null,
+              null,
+              quota,
+              TimeUnit.SECONDS.toMillis(10),
+              () -> new ConnectionHandler(sessions, codec, null, Stage.GAME, handler))) {
+        service.start();
+        int port = service.port();
+        try (var s1 = connect(port);
+            var s2 = connect(port)) {
+          await(
+              () -> sessions.size() == 2 && quota.activeGlobal() == 2 && handler.connects.get() == 2,
+              "two accepted connections for warn rate-limit test");
+          for (int i = 0; i < 10; i++) {
+            try (var rejected = connect(port)) {
+              rejected.setSoTimeout(2000);
+              require(
+                  rejected.getInputStream().read() == -1,
+                  "超额连接未被服务端关闭 index=" + i);
+            }
+          }
+          require(handler.connects.get() == 2, "超额连接不应进入 onConnect");
+          require(
+              quota.activeGlobal() == 2 && quota.activeForIp("127.0.0.1") == 2,
+              "超额拒连导致配额计数漂移");
+          long warnCount = quotaRejectWarns(appender.list).size();
+          require(warnCount == 1, "5 秒窗口内连续 10 次超额拒连应仅输出 1 条 WARN，实际=" + warnCount);
+        }
+        await(
+            () ->
+                sessions.size() == 0
+                    && quota.activeGlobal() == 0
+                    && quota.activeForIp("127.0.0.1") == 0,
+            "quota permits released after rate-limit test");
+      }
+
+      // 2) 负时钟起点 + 跨 0 点窗口滚动：验证 suppressed=<count> 聚合输出并清零。
+      appender.list.clear();
+      var clock = new AtomicLong(-1_000_000_000L);
+      var clockSessions = new SessionManager();
+      var clockHandler = new CountingHandler(Stage.GATEWAY);
+      var clockQuota = new ConnectionQuota(2, 2);
+      try (var service =
+          new TcpService(
+              "127.0.0.1",
+              0,
+              Stage.GATEWAY,
+              clockHandler,
+              null,
+              null,
+              null,
+              clockQuota,
+              TimeUnit.SECONDS.toMillis(10),
+              () -> new ConnectionHandler(clockSessions, codec, null, Stage.GATEWAY, clockHandler),
+              clock::get,
+              TcpService.QUOTA_REJECT_WARN_WINDOW_NANOS)) {
+        service.start();
+        int port = service.port();
+        try (var s1 = connect(port);
+            var s2 = connect(port)) {
+          await(
+              () -> clockSessions.size() == 2 && clockQuota.activeGlobal() == 2,
+              "negative-clock accepted connections");
+          for (int i = 0; i < 10; i++) {
+            try (var rejected = connect(port)) {
+              rejected.setSoTimeout(2000);
+              require(rejected.getInputStream().read() == -1, "负时钟超额连接未关闭 index=" + i);
+            }
+          }
+          require(quotaRejectWarns(appender.list).size() == 1, "负时钟首个窗口应仅输出 1 条 WARN");
+
+          clock.addAndGet(TimeUnit.SECONDS.toNanos(4));
+          try (var stillSuppressed = connect(port)) {
+            stillSuppressed.setSoTimeout(2000);
+            require(stillSuppressed.getInputStream().read() == -1, "跨0点4秒处超额连接未关闭");
+          }
+          require(quotaRejectWarns(appender.list).size() == 1, "跨0点不足5秒时仍应抑制 WARN");
+
+          clock.addAndGet(TimeUnit.SECONDS.toNanos(1));
+          try (var nextWindow = connect(port)) {
+            nextWindow.setSoTimeout(2000);
+            require(nextWindow.getInputStream().read() == -1, "窗口过期后超额连接未关闭");
+          }
+          List<ILoggingEvent> warns = quotaRejectWarns(appender.list);
+          require(warns.size() == 2, "满 5 秒窗口后应输出第 2 条 WARN，实际=" + warns.size());
+          String secondMsg = warns.get(1).getFormattedMessage();
+          require(
+              secondMsg.contains("suppressed=10"),
+              "第 2 条 WARN 应包含 suppressed=10，实际=" + secondMsg);
+        }
+        await(
+            () -> clockSessions.size() == 0 && clockQuota.activeGlobal() == 0,
+            "negative-clock quota permits released");
+      }
+      System.out.println(
+          "LOOPBACK quota_reject_warn_window=5s burst10_warns=1 negative_clock_suppressed=10");
+    } finally {
+      tcpLogger.detachAppender(appender);
+      appender.stop();
+    }
+  }
+
+  private static List<ILoggingEvent> quotaRejectWarns(List<ILoggingEvent> events) {
+    return events.stream()
+        .filter(e -> e.getLevel() == Level.WARN && e.getFormattedMessage().contains("拒绝超额连接"))
+        .toList();
   }
 
   private static void checkReadIdleAndHeartbeatLoopback() throws Exception {
