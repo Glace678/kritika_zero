@@ -110,6 +110,7 @@ public final class LoopG07CollectionSoulRegression {
         testPassiveCacheAndInvalidation(db, resRoot.toString());
         testSoulSlotBackfillEnhanceAndSynthesis(db, resRoot.toString());
         testSoulInventoryCapacitySlotsAndRollback(db, resRoot.toString());
+        testOrphanSoulSlotSelfHealingAndReadFilter(db, resRoot.toString());
       }
       testFallbackCrestSyncValidationAndAppearanceBounds(tmpDir);
       System.out.println("PASS LoopG07CollectionSoulRegression assertions=" + assertions);
@@ -948,5 +949,112 @@ public final class LoopG07CollectionSoulRegression {
         "257th soul rejected after backfilling 256 historical souls");
     check(scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=104") == 256,
         "historical soul count remains 256 after capacity rejection");
+  }
+
+  private static void testOrphanSoulSlotSelfHealingAndReadFilter(Database db, String root)
+      throws Exception {
+    execSql(
+        db,
+        "INSERT OR REPLACE INTO game_character VALUES (105,1,'HeroE',60,50000),(106,2,'HeroF',60,50000)");
+    execSql(db, "DELETE FROM character_inventory WHERE character_id IN (105,106)");
+    execSql(db, "DELETE FROM p9_souls WHERE owner IN (105,106)");
+    execSql(db, "DELETE FROM p9_soul_slot WHERE owner IN (105,106)");
+
+    // 1. 注入孤儿槽位：只读 listSlots 过滤幽灵 oid 且不写库，正常灵魂槽位索引不变
+    long realOid = Phase9WireSoulInventory.storeSoulAtSlot(db, 105L, "Soul_Fire", 1, true, 0);
+    execSql(db, "INSERT INTO p9_soul_slot(owner,slot_index,oid) VALUES (105, 3, 999999)");
+    Map<Integer, Long> readView = Phase9WireSoulInventory.listSlots(db, 105L);
+    check(
+        readView.size() == 1
+            && Long.valueOf(realOid).equals(readView.get(0))
+            && !readView.containsKey(3),
+        "只读 listSlots 过滤孤儿槽位且保留正常灵魂原槽位");
+    check(
+        scalar(db, "SELECT count(*) FROM p9_soul_slot WHERE owner=105 AND oid=999999") == 1,
+        "只读 listSlots 不修改数据库中的孤儿行");
+
+    // 2. moveOrSwapSlot 写事务自愈：可正常移入孤儿槽位并清除孤儿行
+    Phase9WireSoulInventory.moveOrSwapSlot(db, 105L, 0, 3);
+    Map<Integer, Long> afterMove = Phase9WireSoulInventory.listSlots(db, 105L);
+    check(
+        afterMove.size() == 1
+            && Long.valueOf(realOid).equals(afterMove.get(3))
+            && scalar(db, "SELECT count(*) FROM p9_soul_slot WHERE owner=105 AND oid=999999") == 0
+            && scalar(db, "SELECT count(*) FROM p9_soul_slot WHERE owner=105") == 1,
+        "moveOrSwapSlot 清理孤儿行并成功移入目标槽位");
+
+    // 3. storeSoulAtSlot 写事务自愈：再次注入孤儿行后可直接写入该槽位并保持 1:1
+    execSql(db, "INSERT INTO p9_soul_slot(owner,slot_index,oid) VALUES (105, 4, 888888)");
+    long storedAtOrphan = Phase9WireSoulInventory.storeSoulAtSlot(db, 105L, "Soul_Ice", 2, true, 4);
+    Map<Integer, Long> afterStore = Phase9WireSoulInventory.listSlots(db, 105L);
+    check(
+        afterStore.size() == 2
+            && Long.valueOf(realOid).equals(afterStore.get(3))
+            && Long.valueOf(storedAtOrphan).equals(afterStore.get(4))
+            && scalar(db, "SELECT count(*) FROM p9_soul_slot WHERE owner=105 AND oid=888888") == 0
+            && scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=105") == 2
+            && scalar(db, "SELECT count(*) FROM p9_soul_slot WHERE owner=105") == 2,
+        "storeSoulAtSlot 清理孤儿行并成功写入原孤儿槽位");
+
+    // 4. 孤儿行与未入槽历史灵魂共存：先删孤儿再补缺失，复用低编号空槽且保留正常灵魂原位
+    execSql(db, "INSERT INTO p9_soul_slot(owner,slot_index,oid) VALUES (105, 0, 777777)");
+    execSql(
+        db,
+        "INSERT INTO p9_souls(owner,kind,identified,equipped,lvl) VALUES (105,'Soul_Fire',0,0,0)");
+    long legacyOid = scalar(db, "SELECT max(oid) FROM p9_souls WHERE owner=105");
+    long extraOid = Phase9WireSoulInventory.storeSoulAtSlot(db, 105L, "Soul_Fire", 0, false, 6);
+    Map<Integer, Long> afterCoexist = Phase9WireSoulInventory.listSlots(db, 105L);
+    check(
+        afterCoexist.size() == 4
+            && Long.valueOf(legacyOid).equals(afterCoexist.get(0))
+            && Long.valueOf(realOid).equals(afterCoexist.get(3))
+            && Long.valueOf(storedAtOrphan).equals(afterCoexist.get(4))
+            && Long.valueOf(extraOid).equals(afterCoexist.get(6))
+            && scalar(db, "SELECT count(*) FROM p9_soul_slot WHERE owner=105 AND oid=777777") == 0,
+        "孤儿行与未入槽历史灵魂共存时先回收低编号孤儿槽并保持正常灵魂原位");
+
+    // 5. 255 个真实灵魂 + 1 条孤儿槽位：0x4496 开魂石成功写入第 256 个灵魂且保持 256:256
+    for (int slot = 0; slot < Phase9WireSoulInventory.MAX_SOUL_CAPACITY - 1; slot++) {
+      Phase9WireSoulInventory.storeSoulAtSlot(db, 106L, "Soul_Fire", 0, false, slot);
+    }
+    execSql(db, "INSERT INTO p9_soul_slot(owner,slot_index,oid) VALUES (106, 255, 666666)");
+    execSql(
+        db,
+        "INSERT INTO character_inventory(character_id,item_id,stack_count,slot_index,tab)"
+            + " VALUES (106,'Item_Soul_Fire',1,30,1)");
+    check(
+        Phase9WireSoulInventory.listSlots(db, 106L).size() == 255
+            && scalar(db, "SELECT count(*) FROM p9_soul_slot WHERE owner=106") == 256,
+        "255 真实灵魂加 1 孤儿槽位时 listSlots 仅暴露 255 个真实灵魂");
+    var clock = Clock.fixed(Instant.ofEpochSecond(1_720_000_000L), ZoneOffset.UTC);
+    var game = new Phase9Endgame(db, 106L, root, clock);
+    Packet openLast = Phase9GameplayRouter.dispatch(game, wirePacket(0x4496, 30, 1), null, 1, 20L);
+    check(openLast.body()[0] == 0, "255 真实灵魂加 1 孤儿槽位时 0x4496 开魂石成功写入第 256 个灵魂");
+    check(
+        scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=106") == 256
+            && scalar(db, "SELECT count(*) FROM p9_soul_slot WHERE owner=106") == 256
+            && scalar(db, "SELECT count(*) FROM p9_soul_slot WHERE owner=106 AND oid=666666") == 0
+            && Phase9WireSoulInventory.listSlots(db, 106L).size() == 256,
+        "0x4496 自愈后 p9_souls 与 p9_soul_slot 保持 256:256");
+
+    // 6. 无 p9_souls 表的极简库上调用只读 listSlots 不抛缺表异常
+    Path minDir = Files.createTempDirectory("loop-g07-min-soul-");
+    try (Database minDb =
+        new Database(
+            minDir.resolve("min.db").toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      execSql(
+          minDb,
+          "CREATE TABLE p9_soul_slot(owner INTEGER NOT NULL, slot_index INTEGER NOT NULL,"
+              + " oid INTEGER NOT NULL, PRIMARY KEY(owner,slot_index), UNIQUE(owner,oid))");
+      execSql(minDb, "INSERT INTO p9_soul_slot(owner,slot_index,oid) VALUES (201, 2, 42)");
+      Map<Integer, Long> minimalView = Phase9WireSoulInventory.listSlots(minDb, 201L);
+      check(
+          minimalView.size() == 1 && Long.valueOf(42L).equals(minimalView.get(2)),
+          "无 p9_souls 表的极简测试库调用 listSlots 不抛缺表异常");
+    } finally {
+      try (var stream = Files.walk(minDir)) {
+        stream.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
+      }
+    }
   }
 }
