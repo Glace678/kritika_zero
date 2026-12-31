@@ -114,11 +114,17 @@ final class ClassSkillCatalog {
     if (value == null || value.isBlank()) {
       return 0;
     }
-    value = value.trim();
+    String trimmed = value.trim();
     try {
-      return value.startsWith("0x") || value.startsWith("0X")
-          ? Integer.parseInt(value.substring(2), 16) : Integer.parseInt(value);
+      if (trimmed.startsWith("0x") || trimmed.startsWith("0X")) {
+        return Integer.parseUnsignedInt(trimmed.substring(2), 16);
+      }
+      if (trimmed.startsWith("-")) {
+        return Integer.parseInt(trimmed);
+      }
+      return Integer.parseUnsignedInt(trimmed);
     } catch (NumberFormatException malformed) {
+      LOG.warn("Invalid skill_hash '{}' in class_skill: {}; defaulting to 0", value, malformed.getMessage());
       return 0;
     }
   }
