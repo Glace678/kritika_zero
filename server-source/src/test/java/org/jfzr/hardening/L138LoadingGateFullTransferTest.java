@@ -38,6 +38,7 @@ public final class L138LoadingGateFullTransferTest {
   private static final int OP_SHOP = 0x2878;
   private static final int OP_CHANGE_SECTOR = 0xD753;
   private static final int OP_GATED_STALE = 0xF704;
+  private static final int OP_GATED_NEW = 0x4BE3;
   private static final int OP_JOIN_VILLAGE = 0xA425;
   private static final int OP_START_STAGE = 0x8D99;
   private static final int OP_RETURN_VILLAGE_OK = 0x2B67;
@@ -62,6 +63,7 @@ public final class L138LoadingGateFullTransferTest {
 
       testInitialStageEnterOpensGateAndAllowsMidEntry(handler, ctx, channel);
       testStageEnterMidDiscardsStaleReopensGateAndClosesOnLoad(handler, ctx, channel);
+      testStageEnterMidRestartPreservesLoadingGateAndResetsOldRun(handler, ctx, channel);
       testReturnVillageDiscardsStaleReopensGateAndClosesOnLoad(handler, ctx, channel);
       testCrossStageDungeonDiscardsStaleReopensGateAndClosesOnLoad(handler, ctx, channel);
       testCrossStageVillageDiscardsStaleReopensGateAndClosesOnLoad(handler, ctx, channel);
@@ -125,6 +127,44 @@ public final class L138LoadingGateFullTransferTest {
     check(!session.gate().isOpen(), "0xFE97/0x9033 closes LoadingGate after 0xD20F");
     check(!loadReqOps.contains(OP_GATED_STALE) && !loadedOps.contains(OP_GATED_STALE),
         "0xD20F discards stale 0xF704 without replay");
+  }
+
+  private static void testStageEnterMidRestartPreservesLoadingGateAndResetsOldRun(
+      GameHandler handler, GameContext ctx, EmbeddedChannel channel) throws Exception {
+    Session session = newSelectedSession(ctx, channel, 1L);
+    session.currentStage("StageA");
+    session.combatSector("Sector01");
+    session.villageEntry(false);
+    session.dungeonRunId("run-before-restart");
+    session.clearedSectors().add("Sector01");
+    session.pendingSectorName("Sector02");
+    suspendStalePacket(session, "stale-before-0xD20F-restart");
+
+    List<Integer> ops = dispatch(
+        handler, session, channel, startStagePacket("StageA", 1, false, true));
+    check(ops.contains(OP_START_STAGE), "0xD20F restart emits 0x8D99 StartStage: " + ops);
+    check(session.clearedSectors().isEmpty() && session.pendingSectorName() == null,
+        "0xD20F restart clears previous run sector state");
+    check(session.gate().isOpen(), "0xD20F restart keeps LoadingGate open after StartStage");
+    check(session.gate().bufferedFrames() == 0,
+        "0xD20F restart discards stale buffered packets before reopening gate");
+
+    assertNonWhitelistedBlocked(handler, session, channel, "0xD20F-restart");
+
+    ctx.sendPacket(session, new Packet(OP_GATED_NEW, new byte[] {5, 6, 7, 8}));
+    List<Integer> immediateOps = drainOpcodes(channel);
+    check(immediateOps.isEmpty() && session.gate().bufferedFrames() == 1,
+        "0xD20F restart buffers gated outbound packet during loading window");
+
+    List<Integer> loadReqOps = dispatch(
+        handler, session, channel, new Packet(OP_STAGE_LOAD_REQUEST, new byte[0]));
+    List<Integer> loadedOps = dispatch(
+        handler, session, channel, new Packet(OP_ACTORS_LOADED, new byte[0]));
+    check(!session.gate().isOpen(), "0xFE97/0x9033 closes LoadingGate after 0xD20F restart");
+    check(!loadReqOps.contains(OP_GATED_STALE) && !loadedOps.contains(OP_GATED_STALE),
+        "0xD20F restart discards stale 0xF704 without replay");
+    check(loadReqOps.contains(OP_GATED_NEW) || loadedOps.contains(OP_GATED_NEW),
+        "0xD20F restart flushes gated outbound packet on load completion");
   }
 
   private static void testReturnVillageDiscardsStaleReopensGateAndClosesOnLoad(
