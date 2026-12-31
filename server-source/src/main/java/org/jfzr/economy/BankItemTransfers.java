@@ -6,335 +6,39 @@ package org.jfzr.economy;
 
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.data.dao.RewardInventory;
-import org.jfzr.economy.BankLedgerRows.ExtAttrRow;
+import org.jfzr.economy.BankItemAttributes.ExtAttrRow;
+import org.jfzr.economy.BankItemSources.DepositSource;
+import org.jfzr.economy.BankItemSources.MergeItem;
+import org.jfzr.economy.BankLedgerRows.StatusRow;
 import org.jfzr.economy.BankService.BankItem;
 import org.jfzr.economy.BankService.MoveResult;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.util.SlotKey;
-import static org.jfzr.economy.BankLedgerRows.deleteEquipmentExtAttrs;
+import static org.jfzr.economy.BankItemAttributes.deleteEquipmentExtAttrs;
+import static org.jfzr.economy.BankItemAttributes.hasBankExtAttrs;
+import static org.jfzr.economy.BankItemAttributes.readBankExtAttrs;
+import static org.jfzr.economy.BankItemAttributes.readEquipmentExtAttrs;
+import static org.jfzr.economy.BankItemAttributes.restoreBankExtAttrsToEquipment;
+import static org.jfzr.economy.BankItemAttributes.writeBankExtAttrs;
+import static org.jfzr.economy.BankItemSources.hasTableColumn;
+import static org.jfzr.economy.BankItemSources.normalizeGrade;
+import static org.jfzr.economy.BankItemSources.validateMergeStack;
+import static org.jfzr.economy.BankLedgerRows.copyEquipmentStatusToBank;
 import static org.jfzr.economy.BankLedgerRows.findSlot;
-import static org.jfzr.economy.BankLedgerRows.hasBankExtAttrs;
-import static org.jfzr.economy.BankLedgerRows.readBankExtAttrs;
-import static org.jfzr.economy.BankLedgerRows.readEquipmentExtAttrs;
-import static org.jfzr.economy.BankLedgerRows.restoreBankExtAttrsToEquipment;
-import static org.jfzr.economy.BankLedgerRows.writeBankExtAttrs;
+import static org.jfzr.economy.BankLedgerRows.hasBankStatus;
+import static org.jfzr.economy.BankLedgerRows.hasEquipmentStatus;
+import static org.jfzr.economy.BankLedgerRows.readBankStatus;
+import static org.jfzr.economy.BankLedgerRows.restoreBankStatusToEquipment;
+import static org.jfzr.economy.BankLedgerRows.writeBankStatus;
 
 final class BankItemTransfers {
   private BankItemTransfers() {}
-
-  static void requireBankablePity(Connection connection, long instance) throws SQLException {
-    for (String table : List.of("solo_enhance_blessing", "economy_enhance_pity")) {
-      if (StockIdentity.table(connection, table) && hasAccruedPity(connection, table, instance)) {
-        throw new IllegalArgumentException("Bank does not yet preserve accrued enhancement protection");
-      }
-    }
-  }
-
-  static boolean hasAccruedPity(Connection connection, String table, long instance) throws SQLException {
-    try (var query = connection.prepareStatement(
-        "SELECT 1 FROM " + table + " WHERE instance_id=? AND misses>0")) {
-      query.setLong(1, instance);
-      try (var rows = query.executeQuery()) {
-        return rows.next();
-      }
-    }
-  }
-
-  record DepositSource(
-      FeatureDb.InvRow bag,
-      long resolvedItemRowId,
-      long itemSerial,
-      int enhancement,
-      String grade,
-      double durability,
-      String expireTime,
-      String bindType,
-      String inventoryTab,
-      boolean metadataMissing,
-      int isBound) {}
-
-  record ItemMetadata(long rowId, String bindType, String inventoryTab) {}
-
-  private record StatusRow(String kind, String key, double value, String source) {}
-
-  static DepositSource readDepositSource(
-      Connection connection, long characterId, int fromTab, int fromSlot) throws SQLException {
-    DepositSource source = readBagSlot(connection, characterId, fromTab, fromSlot);
-    if (source == null) {
-      throw new IllegalArgumentException("Bag item not found");
-    }
-    return source;
-  }
-
-  static boolean hasItemInfoIdColumn(Connection connection) throws SQLException {
-    return StockIdentity.table(connection, "ItemInfo")
-        && hasTableColumn(connection, "ItemInfo", "Id");
-  }
-
-  private static boolean hasItemInfoMetadataColumns(Connection connection) throws SQLException {
-    return StockIdentity.table(connection, "ItemInfo")
-        && hasTableColumn(connection, "ItemInfo", "BindType")
-        && hasTableColumn(connection, "ItemInfo", "InventoryTab");
-  }
-
-  static ItemMetadata resolveItemMetadata(Connection connection, long itemRowId, String itemId)
-      throws SQLException {
-    if (!hasItemInfoMetadataColumns(connection)) {
-      return null;
-    }
-    boolean hasId = hasTableColumn(connection, "ItemInfo", "Id");
-    if (itemRowId > 0) {
-      String sql = hasId
-          ? "SELECT row_id,BindType,InventoryTab FROM ItemInfo WHERE row_id=? AND Id=? LIMIT 1"
-          : "SELECT row_id,BindType,InventoryTab FROM ItemInfo WHERE row_id=? LIMIT 1";
-      try (var query = connection.prepareStatement(sql)) {
-        query.setLong(1, itemRowId);
-        if (hasId) {
-          query.setString(2, itemId);
-        }
-        try (var rows = query.executeQuery()) {
-          if (!rows.next()) {
-            return null;
-          }
-          return new ItemMetadata(rows.getLong(1), rows.getString(2), rows.getString(3));
-        }
-      }
-    }
-    if (!hasId || itemId == null || itemId.isBlank()) {
-      return null;
-    }
-    String fallbackSql =
-        "SELECT row_id,BindType,InventoryTab FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1";
-    try (var query = connection.prepareStatement(fallbackSql)) {
-      query.setString(1, itemId);
-      try (var rows = query.executeQuery()) {
-        if (!rows.next()) {
-          return null;
-        }
-        return new ItemMetadata(rows.getLong(1), rows.getString(2), rows.getString(3));
-      }
-    }
-  }
-
-  private static DepositSource readBagSlot(
-      Connection connection, long characterId, int tab, int slot) throws SQLException {
-    boolean hasExpire = hasTableColumn(connection, "character_inventory", "expire_time");
-    boolean hasIsBound = hasTableColumn(connection, "character_inventory", "is_bound");
-    boolean hasSerial = hasTableColumn(connection, "character_inventory", "item_serial");
-    String expireCol = hasExpire ? "expire_time" : "NULL";
-    String isBoundCol = hasIsBound ? "COALESCE(is_bound,0)" : "0";
-    String serialCol = hasSerial ? "COALESCE(item_serial,0)" : "0";
-    String sql =
-        "SELECT id,slot_index,tab,item_row_id,item_id,stack_count,equipped,"
-            + "COALESCE(option_choice,''),COALESCE(enhance_level,0),COALESCE(grade,''),"
-            + "COALESCE(durability,0)," + expireCol + "," + isBoundCol + "," + serialCol + " "
-            + "FROM character_inventory WHERE character_id=? AND equipped=0 AND tab=? AND slot_index=?";
-    try (var findCharacterInventory = connection.prepareStatement(sql)) {
-      findCharacterInventory.setLong(1, characterId);
-      findCharacterInventory.setInt(2, tab);
-      findCharacterInventory.setInt(3, slot);
-      try (var rows = findCharacterInventory.executeQuery()) {
-        if (!rows.next()) {
-          return null;
-        }
-        long rawRowId = rows.getLong(4);
-        String itemId = rows.getString(5);
-        FeatureDb.InvRow bag =
-            new FeatureDb.InvRow(
-                rows.getLong(1),
-                rows.getInt(2),
-                rows.getInt(3),
-                rawRowId,
-                itemId,
-                rows.getInt(6),
-                false,
-                rows.getString(8));
-        return buildDepositSource(
-            connection,
-            bag,
-            rows.getLong(13),
-            rows.getInt(9),
-            rows.getString(10),
-            rows.getDouble(11),
-            rows.getString(12),
-            rows.getInt(13));
-      }
-    }
-  }
-
-  private static DepositSource buildDepositSource(
-      Connection connection,
-      FeatureDb.InvRow bag,
-      long itemSerial,
-      int enhancement,
-      String grade,
-      double durability,
-      String expireTime,
-      int isBound)
-      throws SQLException {
-    long resolvedRowId = bag.itemRowId();
-    if (!hasItemInfoMetadataColumns(connection)) {
-      return new DepositSource(
-          bag, resolvedRowId, itemSerial, enhancement, grade, durability, expireTime, null, null, false, isBound);
-    }
-    ItemMetadata metadata = resolveItemMetadata(connection, bag.itemRowId(), bag.itemId());
-    if (metadata == null) {
-      return new DepositSource(
-          bag, resolvedRowId, itemSerial, enhancement, grade, durability, expireTime, null, null, true, isBound);
-    }
-    if (bag.itemRowId() <= 0 && metadata.rowId() > 0) {
-      resolvedRowId = metadata.rowId();
-    }
-    return new DepositSource(
-        bag,
-        resolvedRowId,
-        itemSerial,
-        enhancement,
-        grade,
-        durability,
-        expireTime,
-        metadata.bindType(),
-        metadata.inventoryTab(),
-        false,
-        isBound);
-  }
-
-  static void requireBankableItem(int toCategory, DepositSource deposit) {
-    String expireTime = deposit.expireTime();
-    if (expireTime != null && !expireTime.isBlank()) {
-      throw new IllegalArgumentException("Timed items cannot be stored in bank");
-    }
-    if (deposit.metadataMissing()) {
-      throw new IllegalArgumentException("Unknown item cannot be stored in bank");
-    }
-    String rawTab = deposit.inventoryTab();
-    String tab = rawTab == null ? "" : rawTab.trim().toUpperCase(Locale.ROOT);
-    if ("QUEST_TAB".equals(tab) || "PENDING".equals(tab)) {
-      throw new IllegalArgumentException("Quest or pending items cannot be stored in bank");
-    }
-    if (toCategory >= 1) {
-      boolean instanceBound =
-          TradeModels.isInstanceBoundForTrade(
-              deposit.bindType(), deposit.isBound(), deposit.enhancement());
-      if (!TradeModels.isTradable(deposit.bindType(), rawTab, instanceBound)) {
-        throw new IllegalArgumentException("Bound or non-tradable item cannot enter shared bank");
-      }
-    }
-  }
-
-  static void requireSharedBankable(Connection connection, BankItem item) throws SQLException {
-    ItemMetadata metadata = resolveItemMetadata(connection, item.itemRowId(), item.itemId());
-    if (metadata == null) {
-      throw new IllegalArgumentException("Bound or non-tradable item cannot enter shared bank");
-    }
-    boolean instanceBound =
-        TradeModels.isInstanceBoundForTrade(
-            metadata.bindType(), item.isBound(), item.enhanceLevel());
-    if (!TradeModels.isTradable(metadata.bindType(), metadata.inventoryTab(), instanceBound)) {
-      throw new IllegalArgumentException("Bound or non-tradable item cannot enter shared bank");
-    }
-  }
-
-  private static int maxStackCount(Connection connection, long itemRowId, String itemId)
-      throws SQLException {
-    if (!StockIdentity.table(connection, "ItemInfo")
-        || !hasTableColumn(connection, "ItemInfo", "MaxStackCount")) {
-      return 1;
-    }
-    if (itemRowId > 0) {
-      try (var query = connection.prepareStatement("SELECT MaxStackCount FROM ItemInfo WHERE row_id=?")) {
-        query.setLong(1, itemRowId);
-        try (var rows = query.executeQuery()) {
-          return rows.next() ? Math.max(1, rows.getInt(1)) : 1;
-        }
-      }
-    }
-    if (!hasTableColumn(connection, "ItemInfo", "Id") || itemId == null || itemId.isBlank()) {
-      return 1;
-    }
-    try (var query = connection.prepareStatement(
-        "SELECT MaxStackCount FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1")) {
-      query.setString(1, itemId);
-      try (var rows = query.executeQuery()) {
-        return rows.next() ? Math.max(1, rows.getInt(1)) : 1;
-      }
-    }
-  }
-
-  private record MergeItem(
-      long itemRowId,
-      String itemId,
-      int stackCount,
-      int enhanceLevel,
-      String grade,
-      double durability,
-      String optionChoice,
-      int isBound) {
-    static MergeItem from(BankItem item) {
-      return from(item, item.itemRowId());
-    }
-
-    static MergeItem from(BankItem item, long resolvedItemRowId) {
-      return new MergeItem(
-          resolvedItemRowId,
-          item.itemId(),
-          item.stackCount(),
-          item.enhanceLevel(),
-          item.grade(),
-          item.durability(),
-          item.optionChoice(),
-          item.isBound());
-    }
-
-    static MergeItem from(DepositSource source) {
-      FeatureDb.InvRow bag = source.bag();
-      return new MergeItem(
-          source.resolvedItemRowId(),
-          bag.itemId(),
-          bag.count(),
-          source.enhancement(),
-          source.grade(),
-          source.durability(),
-          bag.optionChoice(),
-          source.isBound());
-    }
-  }
-
-  private static int validateMergeStack(
-      Connection connection,
-      MergeItem existing,
-      MergeItem incoming,
-      int count,
-      String occupiedMessage)
-      throws SQLException {
-    boolean sameAttributes =
-        existing.itemRowId() == incoming.itemRowId()
-            && Objects.equals(existing.itemId(), incoming.itemId())
-            && existing.enhanceLevel() == 0
-            && incoming.enhanceLevel() == 0
-            && Objects.equals(existing.grade(), incoming.grade())
-            && Double.compare(existing.durability(), incoming.durability()) == 0
-            && Objects.equals(existing.optionChoice(), incoming.optionChoice())
-            && existing.isBound() == incoming.isBound();
-    if (!sameAttributes) {
-      throw new IllegalArgumentException(occupiedMessage);
-    }
-    int maxStack = maxStackCount(connection, existing.itemRowId(), existing.itemId());
-    if (maxStack <= 1) {
-      throw new IllegalArgumentException(occupiedMessage);
-    }
-    if (existing.stackCount() > maxStack - count) {
-      throw new IllegalArgumentException("Destination stack exceeds max stack count");
-    }
-    return Math.addExact(existing.stackCount(), count);
-  }
 
   static BankItem depositIntoSlot(
       Connection connection,
@@ -345,13 +49,14 @@ final class BankItemTransfers {
       int toSlot,
       int count,
       BankItem existing,
-      DepositSource deposit)
+      DepositSource deposit,
+      Set<String> attributeTables)
       throws SQLException {
     FeatureDb.InvRow bagBefore = deposit.bag();
     int enh = deposit.enhancement();
     boolean hasStatus = hasEquipmentStatus(connection, bagBefore.id());
     List<ExtAttrRow> extAttrs =
-        readEquipmentExtAttrs(connection, characterId, bagBefore.id(), deposit.itemSerial());
+        readEquipmentExtAttrs(connection, attributeTables, characterId, bagBefore.id(), deposit.itemSerial());
     boolean hasExtAttrs = !extAttrs.isEmpty();
     if (existing == null) {
       if (count < bagBefore.count() && (hasStatus || hasExtAttrs)) {
@@ -405,11 +110,11 @@ final class BankItemTransfers {
   }
 
   static FeatureDb.InvRow debitBag(
-      Connection connection, long characterId, int count, FeatureDb.InvRow bagBefore)
+      Connection connection, long characterId, int count, DepositSource deposit, Set<String> attributeTables)
       throws SQLException {
+    FeatureDb.InvRow bagBefore = deposit.bag();
     FeatureDb.InvRow bagAfter = null;
     if (count == bagBefore.count()) {
-      long itemSerial = readInventoryItemSerial(connection, characterId, bagBefore.id());
       requireAffected(
           EconomyTransaction.change(
               connection,
@@ -423,7 +128,7 @@ final class BankItemTransfers {
             "DELETE FROM equipment_instance_status WHERE instance_id=?",
             bagBefore.id());
       }
-      deleteEquipmentExtAttrs(connection, characterId, bagBefore.id(), itemSerial);
+      deleteEquipmentExtAttrs(connection, attributeTables, characterId, bagBefore.id(), deposit.itemSerial());
     } else {
       int left = bagBefore.count() - count;
       requireAffected(
@@ -527,11 +232,6 @@ final class BankItemTransfers {
     }
   }
 
-  static DepositSource readDestinationBag(
-      Connection connection, long characterId, int toTab, int toSlot) throws SQLException {
-    return readBagSlot(connection, characterId, toTab, toSlot);
-  }
-
   static FeatureDb.InvRow creditBag(
       Connection connection,
       long characterId,
@@ -558,7 +258,8 @@ final class BankItemTransfers {
     FeatureDb.InvRow destBag = destExisting.bag();
     if (srcCustomized
         || hasEquipmentStatus(connection, destBag.id())
-        || !readEquipmentExtAttrs(connection, characterId, destBag.id(), destExisting.itemSerial())
+        || !readEquipmentExtAttrs(connection, BankItemAttributes.availableTables(connection),
+            characterId, destBag.id(), destExisting.itemSerial())
             .isEmpty()) {
       throw new IllegalArgumentException("Destination bag slot occupied");
     }
@@ -586,47 +287,6 @@ final class BankItemTransfers {
         merged,
         false,
         destBag.optionChoice());
-  }
-
-  static String normalizeGrade(
-      Connection connection, long itemRowId, String itemId, String rawGrade) throws SQLException {
-    if (rawGrade != null && !rawGrade.isBlank()) {
-      return rawGrade.trim();
-    }
-    if (StockIdentity.table(connection, "ItemInfo")
-        && hasTableColumn(connection, "ItemInfo", "Grade")) {
-      if (itemRowId > 0) {
-        String byRowId =
-            queryItemGrade(
-                connection, "SELECT Grade FROM ItemInfo WHERE row_id=? LIMIT 1", itemRowId);
-        if (byRowId != null) {
-          return byRowId;
-        }
-      }
-      if (hasTableColumn(connection, "ItemInfo", "Id") && itemId != null && !itemId.isBlank()) {
-        String byId =
-            queryItemGrade(
-                connection, "SELECT Grade FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1", itemId);
-        if (byId != null) {
-          return byId;
-        }
-      }
-    }
-    return "LOW";
-  }
-
-  private static String queryItemGrade(Connection connection, String sql, Object key)
-      throws SQLException {
-    try (var query = connection.prepareStatement(sql)) {
-      query.setObject(1, key);
-      try (var rows = query.executeQuery()) {
-        if (!rows.next()) {
-          return null;
-        }
-        String grade = rows.getString(1);
-        return grade != null && !grade.isBlank() ? grade.trim() : null;
-      }
-    }
   }
 
   static FeatureDb.InvRow insertWithdrawnItem(
@@ -780,120 +440,9 @@ final class BankItemTransfers {
     return new MoveResult(source, fromAfter, target, toAfter);
   }
 
-  private static boolean hasEquipmentStatus(Connection connection, long instanceId)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, "equipment_instance_status")) {
-      return false;
-    }
-    try (var query = connection.prepareStatement(
-        "SELECT 1 FROM equipment_instance_status WHERE instance_id=? LIMIT 1")) {
-      query.setLong(1, instanceId);
-      try (var rows = query.executeQuery()) {
-        return rows.next();
-      }
-    }
-  }
-
-  private static boolean hasBankStatus(Connection connection, long bankItemId) throws SQLException {
-    try (var query = connection.prepareStatement(
-        "SELECT 1 FROM p8_bank_item_status WHERE bank_item_id=? LIMIT 1")) {
-      query.setLong(1, bankItemId);
-      try (var rows = query.executeQuery()) {
-        return rows.next();
-      }
-    }
-  }
-
-  private static void copyEquipmentStatusToBank(
-      Connection connection, long instanceId, long bankItemId) throws SQLException {
-    EconomyTransaction.change(
-        connection,
-        "INSERT INTO p8_bank_item_status(bank_item_id,kind,status_key,value,source) "
-            + "SELECT ?,kind,status_key,value,source FROM equipment_instance_status WHERE instance_id=?",
-        bankItemId,
-        instanceId);
-  }
-
-  private static void restoreBankStatusToEquipment(
-      Connection connection, long bankItemId, long instanceId) throws SQLException {
-    if (!TradeModels.tableExists(connection, "equipment_instance_status")) {
-      return;
-    }
-    EconomyTransaction.change(
-        connection,
-        "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) "
-            + "SELECT ?,kind,status_key,value,source FROM p8_bank_item_status WHERE bank_item_id=?",
-        instanceId,
-        bankItemId);
-  }
-
-  private static List<StatusRow> readBankStatus(Connection connection, long bankItemId)
-      throws SQLException {
-    var out = new ArrayList<StatusRow>();
-    try (var query = connection.prepareStatement(
-        "SELECT kind,status_key,value,source FROM p8_bank_item_status WHERE bank_item_id=?")) {
-      query.setLong(1, bankItemId);
-      try (var rows = query.executeQuery()) {
-        while (rows.next()) {
-          out.add(new StatusRow(
-              rows.getString(1), rows.getString(2), rows.getDouble(3), rows.getString(4)));
-        }
-      }
-    }
-    return out;
-  }
-
-  private static void writeBankStatus(
-      Connection connection, long bankItemId, List<StatusRow> rows) throws SQLException {
-    if (rows.isEmpty()) {
-      return;
-    }
-    String sql =
-        "INSERT INTO p8_bank_item_status(bank_item_id,kind,status_key,value,source) VALUES(?,?,?,?,?)";
-    try (var insert = connection.prepareStatement(sql)) {
-      for (StatusRow row : rows) {
-        insert.setLong(1, bankItemId);
-        insert.setString(2, row.kind());
-        insert.setString(3, row.key());
-        insert.setDouble(4, row.value());
-        insert.setString(5, row.source());
-        insert.addBatch();
-      }
-      insert.executeBatch();
-    }
-  }
-
   static void requireAffected(int actual, int expected) throws SQLException {
     if (actual != expected) {
       throw new SQLException("Bank item move did not store every row");
-    }
-  }
-
-  private static long readInventoryItemSerial(
-      Connection connection, long characterId, long instanceId) throws SQLException {
-    if (!hasTableColumn(connection, "character_inventory", "item_serial")) {
-      return 0L;
-    }
-    try (var query = connection.prepareStatement(
-        "SELECT COALESCE(item_serial,0) FROM character_inventory WHERE id=? AND character_id=?")) {
-      query.setLong(1, instanceId);
-      query.setLong(2, characterId);
-      try (var rows = query.executeQuery()) {
-        return rows.next() ? rows.getLong(1) : 0L;
-      }
-    }
-  }
-
-  private static boolean hasTableColumn(Connection connection, String table, String column)
-      throws SQLException {
-    try (var st = connection.createStatement();
-        var rs = st.executeQuery("PRAGMA table_info(" + table + ")")) {
-      while (rs.next()) {
-        if (column.equalsIgnoreCase(rs.getString(2))) {
-          return true;
-        }
-      }
-      return false;
     }
   }
 }

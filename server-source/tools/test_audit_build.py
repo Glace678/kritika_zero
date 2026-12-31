@@ -60,6 +60,25 @@ class Packaging(unittest.TestCase):
                 build.publish_jar(cls, res, jar, None)
             self.assert_unchanged(root, jar, before)
 
+    def test_compiled_class_wins_with_non_ascii_package_and_spaces(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            classes, resources = root / "classes", root / "resources"
+            name = Path("package with space/边界/Owned.class")
+            for base, contents in [(classes, b"fresh"), (resources, b"stale")]:
+                (base / name.parent).mkdir(parents=True)
+                (base / name).write_bytes(contents)
+            (resources / "empty").mkdir()
+            for backend in [None] + ([shutil.which("jar")] if shutil.which("jar") else []):
+                with self.subTest(backend=backend):
+                    output = root / "test.jar"
+                    build.publish_jar(classes, resources, output, backend)
+                    with zipfile.ZipFile(output) as jar:
+                        self.assertEqual(jar.namelist().count(name.as_posix()), 1)
+                        self.assertEqual(jar.read(name.as_posix()), b"fresh")
+                        self.assertEqual("empty/" in jar.namelist(), backend is not None)
+                    self.assertEqual((resources / name).read_bytes(), b"stale")
+
     def test_purchase_seed_key_index_is_generated_deterministically(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

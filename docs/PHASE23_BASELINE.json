@@ -1997,5 +1997,267 @@
       "cp020-hud-ordered-writes/3-baseline/telemetry-hud.png": "6385aa01a120ec5bab8955ce78bff736190bfff3ff9b5a57e4ee75e1003ee117",
       "cp020-hud-ordered-writes/3-feature/telemetry-hud.png": "3ada6d31a5a39f85098515b2105e66390fd24d8a6773d61b1bab01fc80fb3b00"
     }
+  },
+  "cp021_owned_components": {
+    "captured_utc": "2026-12-31T16:37:34.483310+00:00",
+    "boundaries": "Owned normal Windows build and synthetic SQLite wallet/item fixtures. No original executable, user database, usage of hidden credentials, or edits to system resources. No pristine startup number inferred. One-scope results are not whole-repository gates.",
+    "refs_before": {
+      "server": "c89d5813af4637aa70756b5822b69f91b4f76f28",
+      "client": "3eade09ce1a3150eb74000b9fb7df6df01f7fe77"
+    },
+    "M03_M04_M05_M08": {
+      "numeric_filename_forks_remaining_lower_bound": {
+        "server": 341,
+        "client": 8
+      },
+      "bounded_ordinary_java_pair_screen": {
+        "pairs_with_existing_sibling": 82,
+        "exact_token_pairs_with_only_explicit_sibling_identifiers_folded": 0,
+        "interpretation": "Not a proof of semantic difference or permission to delete. Data policies are not combined merely because names match."
+      },
+      "server_java_counts": {
+        "main": {
+          "files": 1877,
+          "sloc": 478770,
+          "physical_lines": 540174,
+          "over_450_sloc": 145,
+          "ordered_count_list_sha256": "84031b3994accbaa61faaba11300c23564fcd6911d2e4b184048de32ef6a7fbe"
+        },
+        "test": {
+          "files": 1427,
+          "sloc": 513934,
+          "physical_lines": 577054,
+          "over_450_sloc": 255,
+          "ordered_count_list_sha256": "2e9ba06528e2e4b1d37c1708535df8f62f519d878bc71ed64aa5693431caa46f"
+        }
+      },
+      "immutable_main_reference_sloc": {
+        "production": 476354,
+        "tests": 503301
+      },
+      "bank_physical_lines_before": {
+        "BankService": 703,
+        "BankItemTransfers": 899,
+        "BankLedgerRows": 714
+      },
+      "bank_physical_lines_after": {
+        "BankService": 422,
+        "BankItemTransfers": 448,
+        "BankLedgerRows": 422,
+        "BankItemAttributes": 433,
+        "BankItemSources": 383,
+        "BankInventoryMoves": 301
+      },
+      "note": "Three core files over 450 split by real responsibilities; this batch is not a net production/test SLOC reduction."
+    },
+    "M13": {
+      "full_jdk_interleaved_normal_build_3_pairs": {
+        "comparison_ref": "c89d5813af4637aa70756b5822b69f91b4f76f28",
+        "same_sources": 1873,
+        "classes": 5655,
+        "jar_members": 5778,
+        "all_ordinary_member_contents_and_directories_identical": "3d7e08985d791f4e0fa3c11562ce4e9d5fb582e48773c7d0cc1bb7e3875ee762",
+        "seconds": [
+          {
+            "round": 1,
+            "version": "stock",
+            "seconds": 36.22135680000065
+          },
+          {
+            "round": 1,
+            "version": "feature",
+            "seconds": 29.416190399999323
+          },
+          {
+            "round": 2,
+            "version": "feature",
+            "seconds": 29.564600900004734
+          },
+          {
+            "round": 2,
+            "version": "stock",
+            "seconds": 34.93726330000209
+          },
+          {
+            "round": 3,
+            "version": "stock",
+            "seconds": 36.76915749999898
+          },
+          {
+            "round": 3,
+            "version": "feature",
+            "seconds": 29.175387299997965
+          }
+        ],
+        "medians_s": {
+          "stock": 36.22135680000065,
+          "feature": 29.416190399999323
+        },
+        "unmet_24_seconds": true,
+        "note": "Fresh build directory for each run; no OS cache flush. This within-CP020 comparison is not substituted for immutable main. No runtime flag/input change."
+      },
+      "packaging_isolated_medians_s": {
+        "stock": 8.410056400003668,
+        "feature": 2.893874599998526
+      },
+      "synthetic_distinct_members": 9,
+      "integrated_normal_jdk": {
+        "classes": 5659,
+        "source_files": 1877,
+        "jar_sha256": "fd42e2f8be8170ee9ce7f36f38eb468b2f8db0a16ba5b78ebd83071aabdd2040",
+        "archived_test_classes": false
+      },
+      "pack_regression": {
+        "passed": 7,
+        "windows_posix_only_skipped": 1,
+        "notes": "4/5 packaging regression + 3/3 fixed epoch; completely separate from six timed full builds."
+      }
+    },
+    "bank_integrity_and_M14": {
+      "owned_repaired": [
+        "Named gear serial was taken from bound column; preserve real serial and all 12 extended attribute values through both personal/shared stores.",
+        "Restoring saved attributes now must really write each row; unavailable dye table and SQLite-suppressed store each roll back bag, bank and attributes, then retry exactly.",
+        "Legacy no-serial schema still restores its supported data without creating a fabricated serial."
+      ],
+      "same_fixture_cross_build": [
+        {
+          "version": "before",
+          "case": "rank-receipt",
+          "rc": 1
+        },
+        {
+          "version": "feature",
+          "case": "rank-receipt",
+          "rc": 0
+        },
+        {
+          "version": "before",
+          "case": "missing-dye",
+          "rc": 1,
+          "decisive": "Exception in thread \"main\" java.lang.AssertionError: Withdrawing a stored item without its dye was reported as successful"
+        },
+        {
+          "version": "feature",
+          "case": "missing-dye",
+          "rc": 0,
+          "decisive": "BANK-SPECIFIC-PASS missing-dye"
+        },
+        {
+          "version": "before",
+          "case": "not-stored",
+          "rc": 1,
+          "decisive": "Exception in thread \"main\" java.lang.AssertionError: Withdrawing a stored item without its dye was reported as successful"
+        },
+        {
+          "version": "feature",
+          "case": "not-stored",
+          "rc": 0,
+          "decisive": "BANK-SPECIFIC-PASS not-stored"
+        },
+        {
+          "version": "before",
+          "case": "legacy",
+          "rc": 0,
+          "decisive": "BANK-SPECIFIC-PASS legacy"
+        },
+        {
+          "version": "feature",
+          "case": "legacy",
+          "rc": 0,
+          "decisive": "BANK-SPECIFIC-PASS legacy"
+        },
+        {
+          "version": "before",
+          "case": "roundtrip",
+          "rc": 1,
+          "decisive": "Exception in thread \"main\" java.lang.AssertionError: expected 12 ext attr rows for A"
+        },
+        {
+          "version": "feature",
+          "case": "roundtrip",
+          "rc": 0,
+          "decisive": "BANK-SPECIFIC-PASS roundtrip"
+        }
+      ],
+      "metadata_prepares_per_24_snapshot_delete_iterations": [
+        {
+          "pair": 1,
+          "variant": "before",
+          "schema_prepares": 384
+        },
+        {
+          "pair": 1,
+          "variant": "feature",
+          "schema_prepares": 24
+        },
+        {
+          "pair": 2,
+          "variant": "feature",
+          "schema_prepares": 24
+        },
+        {
+          "pair": 2,
+          "variant": "before",
+          "schema_prepares": 384
+        },
+        {
+          "pair": 3,
+          "variant": "before",
+          "schema_prepares": 384
+        },
+        {
+          "pair": 3,
+          "variant": "feature",
+          "schema_prepares": 24
+        }
+      ],
+      "equal_attribute_stream_sha256": "7a8e500048c7d009393be342b5b47bf67cac73caad8146f53b2637d078e81dc8",
+      "limit": "16 -> 1 schema prepares per item for the tested two-leg path. Remaining hot-path metadata exists, so M14 is not zero."
+    },
+    "rank_reward_json": {
+      "rank_and_zero_DPS_pairs": 408,
+      "payable_receipts": 200,
+      "canonical_rank2_gold": 350000,
+      "alternate_rank2_gold": 300000,
+      "ordinary_table_bytes_sha256": "5f8422945e21db5ed3ef779331b41131967c2b6186ffd35cc38b124d2ae99c19",
+      "before": {
+        "valid": 10,
+        "invalid": 64,
+        "text_roundtripped_exact": 10
+      },
+      "feature": {
+        "valid": 74,
+        "invalid": 0,
+        "text_roundtripped_exact": 74
+      }
+    },
+    "client_contact_convex": {
+      "mingw_windows_executions": 15,
+      "positive_control": {
+        "old": {
+          "rc": 0,
+          "output": "l160_convex_determinism PASS cases=26 hash=f80a4ddef7af4cd5\r\n"
+        },
+        "union": {
+          "rc": 3221226505,
+          "output": "terminate called after throwing an instance of 'std::runtime_error'\r\n  what():  Physics contract failed: convex geometry at line 253\r\n"
+        }
+      },
+      "old_and_new_geometry_summary": "26 cases, f80a4ddef7af4cd5 at O0, O2, O3, O3+FMA and O2/NDEBUG",
+      "not_a_caption_or_heap_gate": true
+    },
+    "receipt_sha256": {
+      "cp021-jar-direct-members/pairs.json": "496bf37509ff2f64f706b232d49e6ce6f734db4dfcbb63683ea78975e8b120d6",
+      "cp021-jar-full-pairs/full.json": "62a31138b30e8596d933467f5ab03b8ec38133f364713c5d3667b0d2451d7a32",
+      "cp021-bank-kirenos/with-wire/bank.json": "2213162e1dc35d8625e409d3bec0c2179a81e4af92305363f71d4e4ec7c80837",
+      "cp021-bank-kirenos/schema-query-counts/result.json": "0c07cb380bb2455cf4bdaedae1c5fee44762389de9b1283a394770b34fa2ce7f",
+      "cp021-bank-kirenos/integrated/result.json": "a35c29f21f8a00254b004c873d9e87864f962daa5ce32d45cc3f27f381634163",
+      "cp021-bank-kirenos/integrated/pack-contract-final.log": "0a11d0231362f50dd5200da65a479ebd0cc84812b583f2b74d374364c7c5473e",
+      "cp021-bank-kirenos/integrated/final-wrap-javac.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "cp021-bank-kirenos/receipt-matrix/matrix.json": "dcf13cbfb07d4408f81044fa2fe2121f1710836a8f2b47feafd6514b39d0f974",
+      "cp021-convex-contact/checks.json": "1cb004aad3e1fece45a7cda35d5a45bfd1007df91dec356c020f6f33847104ad",
+      "cp021-clone-catalog/inventory.json": "a5cc6af7a835371ccf9e912b30e3092c2e1eafa5c3750699af7ec3fca6dbf3a4",
+      "cp021-owned-sloc/current.json": "b543e72f4b5d2075d5be2a86abcbc1bd72a9288e42b7c92505c25846d75658b5"
+    }
   }
 }

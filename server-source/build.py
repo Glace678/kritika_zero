@@ -198,9 +198,21 @@ SELECT EXISTS(SELECT 1 FROM direct_purchase_seed_source),
 """
 
 
+def jar_class_members(classes: Path, stage: Path, ledger: Path):
+    """Only new compiler outputs enter the JAR, never stale loose resources in classes/."""
+    members = sorted(path.relative_to(classes) for path in classes.rglob("*.class"))
+    directories = {member.parent for member in members}
+    for directory in directories:
+        (stage / directory).mkdir(parents=True, exist_ok=True)
+    resources = {path.relative_to(stage) for path in stage.rglob("*.class")}
+    for relative in resources.intersection(members):
+        (stage / relative).unlink()  # The freshly compiled class wins this collision.
+    names = [member.as_posix().replace("\\", "\\\\").replace('"', '\\"') for member in members]
+    ledger.write_text("".join(f'"{name}"\n' for name in names), encoding="utf-8")
+
+
 def publish_jar(classes: Path, resources: Path, target: Path, jar_bin, stamp=None):
     """Package this compile and the current resource tree; leave the previous JAR intact on failure."""
-    # Class paths can be long. Keep the staging tree short, but publish on the target disk.
     with (
         tempfile.TemporaryDirectory(prefix="jf-") as work,
         tempfile.TemporaryDirectory(prefix=".jar-stage-", dir=target.parent) as publication,
@@ -208,30 +220,25 @@ def publish_jar(classes: Path, resources: Path, target: Path, jar_bin, stamp=Non
         stage = Path(work) / "e"
         shutil.copytree(resources, stage)
         write_purchase_seed_key_index(stage)
-        for cls in classes.rglob("*.class"):
-            dest = stage / cls.relative_to(classes)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(cls, dest)
-        candidate = Path(publication) / "candidate.jar"
-        if stamp is not None:
-            stable_jar(stage, candidate, stamp)
-        elif jar_bin:
+        candidate = Path(publication).resolve() / "candidate.jar"
+        if stamp is None and jar_bin:
+            # jar reads the class files in place; the stage supplies resources and package directories.
+            members = candidate.with_name("members.args")
+            jar_class_members(classes, stage, members)
             subprocess.run(
-                [
-                    jar_bin,
-                    "--create",
-                    "--file",
-                    str(candidate),
-                    "--main-class",
-                    "org.jfzr.ServerEntry",
-                    "-C",
-                    str(stage),
-                    ".",
-                ],
-                check=True,
+                [jar_bin, "--create", "--file", str(candidate), "--main-class", "org.jfzr.ServerEntry",
+                 "-C", str(stage), ".", "@" + str(members)],
+                cwd=classes, check=True,
             )
         else:
-            pack_jar_python(stage, candidate, "org.jfzr.ServerEntry")
+            for cls in classes.rglob("*.class"):
+                dest = stage / cls.relative_to(classes)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(cls, dest)
+            if stamp is None:
+                pack_jar_python(stage, candidate, "org.jfzr.ServerEntry")
+            else:
+                stable_jar(stage, candidate, stamp)
         os.replace(candidate, target)
 
 

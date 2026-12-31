@@ -29,6 +29,8 @@ public final class BankExtendedAttributesRegression {
 
   public static void main(String[] args) throws Exception {
     verifyFullRoundTripAndSharedTransfer();
+    verifySavedAttributeRecovery(false);
+    verifySavedAttributeRecovery(true);
     verifyGivenNameOnlyGuards();
     verifyUnconditionalPityGuard();
     verifyConcurrencyRollbackAndReplay();
@@ -119,6 +121,45 @@ public final class BankExtendedAttributesRegression {
       require(countRows(db, "p8_bank_item_ext_attr") == 0, "removeItem left orphan ext attr rows");
     } finally {
       deleteTempDb(tmpDir, dbPath);
+    }
+  }
+
+  private static void verifySavedAttributeRecovery(boolean suppressedWrite) throws Exception {
+    Path directory = Files.createTempDirectory("bank-attribute-recovery-");
+    Path file = directory.resolve("bank.db");
+    try (Database db = openDb(file, true)) {
+      setupFullSchema(db);
+      seedFullFixtures(db);
+      var bank = new BankService(db);
+      String expected = captureAllExtState(db, CHAR_A, 2010L);
+      bank.putItem(CHAR_A, 0, 10, 1, 0, 0, 0);
+      try (var connection = db.open(); var statement = connection.createStatement()) {
+        if (suppressedWrite) {
+          statement.execute("CREATE TRIGGER pause_dye BEFORE INSERT ON p3_dye BEGIN SELECT RAISE(IGNORE); END");
+        } else {
+          statement.execute("ALTER TABLE p3_dye RENAME TO saved_dye");
+        }
+      }
+      try {
+        bank.takeItem(CHAR_A, 0, 0, 0, 1, 0, 10);
+        throw new AssertionError("Withdrawing a stored item without its dye was reported as successful");
+      } catch (SQLException storageFailure) {
+        require(countRows(db, "p8_bank_item") == 1, "withdrawal did not keep the bank item");
+        require(countRows(db, "p8_bank_item_ext_attr") == 12, "withdrawal discarded saved attributes");
+        require(countBagSlot(db, CHAR_A, 0, 10) == 0, "withdrawal left a partially restored item");
+      }
+      try (var connection = db.open(); var statement = connection.createStatement()) {
+        if (suppressedWrite) {
+          statement.execute("DROP TRIGGER pause_dye");
+        } else {
+          statement.execute("ALTER TABLE saved_dye RENAME TO p3_dye");
+        }
+      }
+      var restored = bank.takeItem(CHAR_A, 0, 0, 0, 1, 0, 10);
+      require(captureAllExtState(db, CHAR_A, restored.bagAfter().id()).equals(expected),
+          "retry must restore the exact original attributes");
+    } finally {
+      deleteTempDb(directory, file);
     }
   }
 
@@ -297,7 +338,34 @@ public final class BankExtendedAttributesRegression {
   private static Database openDb(Path dbPath, boolean soloEnabled) {
     var props = new Properties();
     props.setProperty("singleplayer.rebalance.enabled", Boolean.toString(soloEnabled));
-    return new Database(dbPath.toString(), SoloBalance.from(props));
+    Database db = new Database(dbPath.toString(), SoloBalance.from(props));
+    org.jfzr.protocol.InventoryItemBusiness.bind(db, new org.jfzr.data.dao.EquipmentDao(db));
+    return db;
+  }
+
+  private static void createItemProjectionSchema(Connection connection) throws SQLException {
+    try (var st = connection.createStatement()) {
+      st.execute("""
+          CREATE TABLE ItemInfo (
+            row_id INTEGER NOT NULL, Id TEXT NOT NULL, BindType TEXT NOT NULL, InventoryTab TEXT NOT NULL,
+            MaxStackCount INTEGER NOT NULL DEFAULT 1, ItemLevel INTEGER NOT NULL DEFAULT 1,
+            EquipInfo_MaxDurability REAL DEFAULT 100, EquipInfo_EquipPart TEXT DEFAULT 'NONE',
+            src_file TEXT DEFAULT '', EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT,
+            PRIMARY KEY(row_id, Id))
+          """);
+      st.execute("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL)");
+      st.execute(
+          """
+          CREATE TABLE IF NOT EXISTS equipment_instance_status (
+              instance_id INTEGER NOT NULL,
+              kind TEXT NOT NULL CHECK(kind IN ('STATUS','BASE','ENHANCE')),
+              status_key TEXT NOT NULL,
+              value REAL NOT NULL,
+              source TEXT NOT NULL,
+              PRIMARY KEY (instance_id, kind, status_key)
+          )
+          """);
+    }
   }
 
   private static void setupFullSchema(Database db) throws Exception {
@@ -324,17 +392,7 @@ public final class BankExtendedAttributesRegression {
               tab INTEGER NOT NULL DEFAULT 0
           )
           """);
-      st.execute(
-          """
-          CREATE TABLE IF NOT EXISTS ItemInfo (
-              row_id INTEGER NOT NULL,
-              Id TEXT NOT NULL,
-              BindType TEXT NOT NULL,
-              InventoryTab TEXT NOT NULL,
-              MaxStackCount INTEGER NOT NULL DEFAULT 1,
-              PRIMARY KEY (row_id, Id)
-          )
-          """);
+      createItemProjectionSchema(conn);
       st.execute(
           """
           CREATE TABLE IF NOT EXISTS economy_enhance_pity (
@@ -352,17 +410,7 @@ public final class BankExtendedAttributesRegression {
               misses INTEGER NOT NULL
           )
           """);
-      st.execute(
-          """
-          CREATE TABLE IF NOT EXISTS equipment_instance_status (
-              instance_id INTEGER NOT NULL,
-              kind TEXT NOT NULL CHECK(kind IN ('STATUS','BASE','ENHANCE')),
-              status_key TEXT NOT NULL,
-              value REAL NOT NULL,
-              source TEXT NOT NULL,
-              PRIMARY KEY (instance_id, kind, status_key)
-          )
-          """);
+
       st.execute(
           """
           CREATE TABLE IF NOT EXISTS p3_dye (
@@ -816,20 +864,11 @@ public final class BankExtendedAttributesRegression {
                 equipped INTEGER NOT NULL DEFAULT 0,
                 enhance_level INTEGER NOT NULL DEFAULT 0,
                 option_choice TEXT DEFAULT '',
+                expire_time TEXT,
                 tab INTEGER NOT NULL DEFAULT 0
             )
             """);
-        st.execute(
-            """
-            CREATE TABLE IF NOT EXISTS ItemInfo (
-                row_id INTEGER NOT NULL,
-                Id TEXT NOT NULL,
-                BindType TEXT NOT NULL,
-                InventoryTab TEXT NOT NULL,
-                MaxStackCount INTEGER NOT NULL DEFAULT 1,
-                PRIMARY KEY (row_id, Id)
-            )
-            """);
+        createItemProjectionSchema(conn);
         st.execute(
             """
             CREATE TABLE IF NOT EXISTS p12_equipment_given_name (

@@ -17,6 +17,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.expansion.l004.L004KirenosTierTable;
+import org.jfzr.expansion.l004.L004KirenosTierTable_PR1001;
 import org.jfzr.feature.DailyTimer;
 import org.jfzr.feature.P12CombatReports;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -40,6 +42,10 @@ public final class DpsKnightsRankingArchiveRegression {
       P12WaveStateDao dao = new P12WaveStateDao(db);
       if (args.length == 1 && "--weekly-archive".equals(args[0])) {
         verifyWeeklyArchiveRollbackAndRetry(db, dao);
+        return;
+      }
+      verifyRewardPayloadText(db);
+      if (args.length == 1 && "--reward-payload".equals(args[0])) {
         return;
       }
       try (Database weekly = new Database(tempDir.resolve("weekly.db").toString())) {
@@ -71,6 +77,27 @@ public final class DpsKnightsRankingArchiveRegression {
   }
 
   // 日切只有真实写入数为零才可报告“没有新增”；SQL 故障不得伪装成重复归档。
+  private static void verifyRewardPayloadText(Database db) throws Exception {
+    String name = "结算\t\"水\\\n\r\b\f" + (char) 3;
+    var tier = L004KirenosTierTable.resolve(2, 900L).orElseThrow();
+    var item = new L004KirenosTierTable.GrantedItemReceipt(name, 2, true);
+    String canonical = L004KirenosTierTable.toRewardPayloadJson(tier, 2, 900L, 7, tier.goldReward(), List.of(item));
+    var otherTier = L004KirenosTierTable_PR1001.resolve(2, 900L).orElseThrow();
+    var delivery = new L004KirenosTierTable_PR1001.DeliveryRecord(name, 2, name);
+    String alternate = L004KirenosTierTable_PR1001.toPayloadJson(otherTier, 2, 900L, 7, List.of(delivery));
+    try (var connection = db.open(); var read = connection.prepareStatement(
+        "SELECT json_valid(?),json_extract(?,'$.items[0].itemId')")) {
+      for (String payload : List.of(canonical, alternate)) {
+        read.setString(1, payload);
+        read.setString(2, payload);
+        try (var row = read.executeQuery()) {
+          check(row.next() && row.getInt(1) == 1 && name.equals(row.getString(2)),
+              "stored reward item text did not survive JSON roundtrip");
+        }
+      }
+    }
+  }
+
   private static void verifyWeeklyArchiveRollbackAndRetry(Database db, P12WaveStateDao dao)
       throws Exception {
     String global = RankingPersistenceService.STAGE_GROUP_GLOBAL;

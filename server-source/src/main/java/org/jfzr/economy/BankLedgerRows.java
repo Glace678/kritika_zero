@@ -5,7 +5,6 @@
 package org.jfzr.economy;
 
 import java.sql.Connection;
-import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
@@ -18,20 +17,11 @@ import java.util.Map;
 import java.util.TreeMap;
 import org.jfzr.economy.BankService.BankItem;
 import org.jfzr.economy.BankService.BankState;
+import org.jfzr.economy.BankService.GoldTransfer;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import static org.jfzr.economy.BankService.DEFAULT_CAPACITY;
 
 final class BankLedgerRows {
-  private static final String T_DYE = "p3_dye";
-  private static final String T_ENCHANTS = "character_item_enchants";
-  private static final String T_JEWEL = "p12_item_jewel_sockets";
-  private static final String T_STAR = "p12_item_star_engrave";
-  private static final String T_STAR_PIECES = "p12_item_star_engrave_pieces";
-  private static final String T_BASE_STATUS = "p12_base_status_state";
-  private static final String T_DICE_REFORGE = "p12_dice_reforge_state";
-  private static final String T_GIVEN_NAME = "p12_equipment_given_name";
-
-  record ExtAttrRow(String attrTable, int rowSeq, String payloadJson) {}
-
   record BankItemStatusPreview(Map<String, Float> status, Map<String, Float> enhanceFactors) {
     static final BankItemStatusPreview EMPTY = new BankItemStatusPreview(Map.of(), Map.of());
   }
@@ -311,9 +301,25 @@ final class BankLedgerRows {
     return Collections.unmodifiableMap(previews);
   }
 
-  static boolean hasBankExtAttrs(Connection connection, long bankItemId) throws SQLException {
+  record StatusRow(String kind, String key, double value, String source) {}
+
+  static boolean hasEquipmentStatus(Connection connection, long instanceId)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "equipment_instance_status")) {
+      return false;
+    }
     try (var query = connection.prepareStatement(
-        "SELECT 1 FROM p8_bank_item_ext_attr WHERE bank_item_id=? LIMIT 1")) {
+        "SELECT 1 FROM equipment_instance_status WHERE instance_id=? LIMIT 1")) {
+      query.setLong(1, instanceId);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  static boolean hasBankStatus(Connection connection, long bankItemId) throws SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT 1 FROM p8_bank_item_status WHERE bank_item_id=? LIMIT 1")) {
       query.setLong(1, bankItemId);
       try (var rows = query.executeQuery()) {
         return rows.next();
@@ -321,394 +327,96 @@ final class BankLedgerRows {
     }
   }
 
-  static List<ExtAttrRow> readBankExtAttrs(Connection connection, long bankItemId)
+  static void copyEquipmentStatusToBank(
+      Connection connection, long instanceId, long bankItemId) throws SQLException {
+    EconomyTransaction.change(
+        connection,
+        "INSERT INTO p8_bank_item_status(bank_item_id,kind,status_key,value,source) "
+            + "SELECT ?,kind,status_key,value,source FROM equipment_instance_status WHERE instance_id=?",
+        bankItemId,
+        instanceId);
+  }
+
+  static void restoreBankStatusToEquipment(
+      Connection connection, long bankItemId, long instanceId) throws SQLException {
+    if (!TradeModels.tableExists(connection, "equipment_instance_status")) {
+      return;
+    }
+    EconomyTransaction.change(
+        connection,
+        "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) "
+            + "SELECT ?,kind,status_key,value,source FROM p8_bank_item_status WHERE bank_item_id=?",
+        instanceId,
+        bankItemId);
+  }
+
+  static List<StatusRow> readBankStatus(Connection connection, long bankItemId)
       throws SQLException {
-    var out = new ArrayList<ExtAttrRow>();
-    String sql =
-        "SELECT attr_table,row_seq,payload_json FROM p8_bank_item_ext_attr "
-            + "WHERE bank_item_id=? ORDER BY attr_table,row_seq";
-    try (var query = connection.prepareStatement(sql)) {
+    var out = new ArrayList<StatusRow>();
+    try (var query = connection.prepareStatement(
+        "SELECT kind,status_key,value,source FROM p8_bank_item_status WHERE bank_item_id=?")) {
       query.setLong(1, bankItemId);
       try (var rows = query.executeQuery()) {
         while (rows.next()) {
-          out.add(new ExtAttrRow(rows.getString(1), rows.getInt(2), rows.getString(3)));
+          out.add(new StatusRow(
+              rows.getString(1), rows.getString(2), rows.getDouble(3), rows.getString(4)));
         }
       }
     }
     return out;
   }
 
-  static void writeBankExtAttrs(
-      Connection connection, long bankItemId, List<ExtAttrRow> rows) throws SQLException {
+  static void writeBankStatus(
+      Connection connection, long bankItemId, List<StatusRow> rows) throws SQLException {
     if (rows.isEmpty()) {
       return;
     }
     String sql =
-        "INSERT INTO p8_bank_item_ext_attr(bank_item_id,attr_table,row_seq,payload_json) "
-            + "VALUES(?,?,?,?)";
+        "INSERT INTO p8_bank_item_status(bank_item_id,kind,status_key,value,source) VALUES(?,?,?,?,?)";
     try (var insert = connection.prepareStatement(sql)) {
-      for (ExtAttrRow row : rows) {
+      for (StatusRow row : rows) {
         insert.setLong(1, bankItemId);
-        insert.setString(2, row.attrTable());
-        insert.setInt(3, row.rowSeq());
-        insert.setString(4, row.payloadJson());
+        insert.setString(2, row.kind());
+        insert.setString(3, row.key());
+        insert.setDouble(4, row.value());
+        insert.setString(5, row.source());
         insert.addBatch();
       }
       insert.executeBatch();
     }
   }
 
-  static List<ExtAttrRow> readEquipmentExtAttrs(
-      Connection connection, long characterId, long instanceId, long itemSerial)
+  static List<Long> itemIds(List<BankItem> items) {
+    return items.stream().map(BankItem::id).toList();
+  }
+
+  static BankItemStatusPreview readItemStatus(Connection connection, BankItem item)
       throws SQLException {
-    var out = new ArrayList<ExtAttrRow>();
-    collectExtRows(connection, T_DYE,
-        "SELECT channel,color FROM p3_dye WHERE instance=? ORDER BY channel",
-        out, instanceId, null, rs -> encodeJsonArray(rs.getInt(1), rs.getInt(2)));
-    collectExtRows(connection, T_ENCHANTS,
-        "SELECT slot_index,enchant_id,scroll_item_id,grade,stat_key,increase_type,"
-            + "stat_value,relative_rate,market_product_id,applied_at "
-            + "FROM character_item_enchants WHERE inventory_id=? ORDER BY slot_index",
-        out, instanceId, null, rs -> encodeJsonArray(
-            rs.getInt(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5),
-            rs.getString(6), rs.getDouble(7), rs.getDouble(8), rs.getLong(9), rs.getLong(10)));
-    collectExtRows(connection, T_JEWEL,
-        "SELECT socket_count,primary_socket_shape_id,secondary_socket_shape_id,"
-            + "primary_jewel_id,secondary_jewel_id,updated_at "
-            + "FROM p12_item_jewel_sockets WHERE character_id=? AND item_row_id=?",
-        out, characterId, instanceId, rs -> encodeJsonArray(
-            rs.getInt(1), rs.getString(2), rs.getString(3),
-            rs.getString(4), rs.getString(5), rs.getLong(6)));
-    collectExtRows(connection, T_STAR,
-        "SELECT star_level,updated_at FROM p12_item_star_engrave "
-            + "WHERE character_id=? AND item_row_id=?",
-        out, characterId, instanceId, rs -> encodeJsonArray(rs.getInt(1), rs.getLong(2)));
-    collectExtRows(connection, T_STAR_PIECES,
-        "SELECT piece_slot,active,attempt_count,updated_at FROM p12_item_star_engrave_pieces "
-            + "WHERE character_id=? AND item_row_id=? ORDER BY piece_slot",
-        out, characterId, instanceId, rs -> encodeJsonArray(
-            rs.getInt(1), rs.getInt(2), rs.getInt(3), rs.getLong(4)));
-    collectExtRows(connection, T_BASE_STATUS,
-        "SELECT base_status_id,current_value,increase_steps,override_count,"
-            + "block_expiration_ms,updated_at FROM p12_base_status_state "
-            + "WHERE character_id=? AND instance_id=?",
-        out, characterId, instanceId, rs -> encodeJsonArray(
-            rs.getString(1), rs.getDouble(2), rs.getInt(3),
-            rs.getInt(4), rs.getLong(5), rs.getLong(6)));
-    collectExtRows(connection, T_DICE_REFORGE,
-        "SELECT option_slot,event_option_id,reforge_count,updated_at "
-            + "FROM p12_dice_reforge_state WHERE character_id=? AND instance_id=? ORDER BY option_slot",
-        out, characterId, instanceId, rs -> encodeJsonArray(
-            rs.getInt(1), rs.getString(2), rs.getInt(3), rs.getLong(4)));
-    if (itemSerial > 0L) {
-      collectExtRows(connection, T_GIVEN_NAME,
-          "SELECT given_name,updated_at FROM p12_equipment_given_name "
-              + "WHERE character_id=? AND item_serial=?",
-          out, characterId, itemSerial, rs -> encodeJsonArray(rs.getString(1), rs.getLong(2)));
+    if (item == null) {
+      return BankItemStatusPreview.EMPTY;
     }
-    return out;
+    return readBankStatusMap(connection, List.of(item.id()))
+        .getOrDefault(item.id(), BankItemStatusPreview.EMPTY);
   }
 
-  @FunctionalInterface
-  private interface RowEncoder {
-    String encode(ResultSet rows) throws SQLException;
-  }
-
-  private static void collectExtRows(
-      Connection connection,
-      String table,
-      String sql,
-      List<ExtAttrRow> out,
-      long firstKey,
-      Long secondKey,
-      RowEncoder encoder)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, table)) {
+  static void postBankGold(
+      Connection connection, long character, long owner, int category, long amount,
+      GoldTransfer balances, boolean deposit) throws SQLException {
+    if (!UnifiedGameLedgerRepository.enabled() || amount <= 0) {
       return;
     }
-    try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setLong(1, firstKey);
-      if (secondKey != null) {
-        query.setLong(2, secondKey);
-      }
-      int seq = 0;
-      try (ResultSet rows = query.executeQuery()) {
-        while (rows.next()) {
-          out.add(new ExtAttrRow(table, seq++, encoder.encode(rows)));
-        }
-      }
+    String wallet = UnifiedGameLedgerRepository.player(character);
+    String bank = "bank:" + (category == 0 ? "character:" : "account:") + owner + ":" + category;
+    var ledger = new UnifiedGameLedgerRepository(connection, deposit ? 0xA1F5 : 0xBD4D, null);
+    String source = deposit ? wallet : bank;
+    String sink = deposit ? bank : wallet;
+    long sourceFinal = deposit ? balances.walletGold() : balances.bankGold();
+    long sinkFinal = deposit ? balances.bankGold() : balances.walletGold();
+    long remaining = amount;
+    while (remaining > 0) {
+      long units = Math.min(remaining, Integer.MAX_VALUE);
+      remaining -= units;
+      ledger.transfer(source, sink, "GOLD", 0, units, sourceFinal + remaining, sinkFinal - remaining);
     }
-  }
-
-  static void deleteEquipmentExtAttrs(
-      Connection connection, long characterId, long instanceId, long itemSerial)
-      throws SQLException {
-    deleteIfExists(connection, T_DYE, "DELETE FROM p3_dye WHERE instance=?", instanceId);
-    deleteIfExists(
-        connection, T_ENCHANTS, "DELETE FROM character_item_enchants WHERE inventory_id=?", instanceId);
-    deleteIfExists(
-        connection, T_JEWEL,
-        "DELETE FROM p12_item_jewel_sockets WHERE character_id=? AND item_row_id=?",
-        characterId, instanceId);
-    deleteIfExists(
-        connection, T_STAR,
-        "DELETE FROM p12_item_star_engrave WHERE character_id=? AND item_row_id=?",
-        characterId, instanceId);
-    deleteIfExists(
-        connection, T_STAR_PIECES,
-        "DELETE FROM p12_item_star_engrave_pieces WHERE character_id=? AND item_row_id=?",
-        characterId, instanceId);
-    deleteIfExists(
-        connection, T_BASE_STATUS,
-        "DELETE FROM p12_base_status_state WHERE character_id=? AND instance_id=?",
-        characterId, instanceId);
-    deleteIfExists(
-        connection, T_DICE_REFORGE,
-        "DELETE FROM p12_dice_reforge_state WHERE character_id=? AND instance_id=?",
-        characterId, instanceId);
-    if (itemSerial > 0L) {
-      deleteIfExists(
-          connection, T_GIVEN_NAME,
-          "DELETE FROM p12_equipment_given_name WHERE character_id=? AND item_serial=?",
-          characterId, itemSerial);
-    }
-  }
-
-  private static void deleteIfExists(
-      Connection connection, String table, String sql, Object... args) throws SQLException {
-    if (TradeModels.tableExists(connection, table)) {
-      EconomyTransaction.change(connection, sql, args);
-    }
-  }
-
-  static void restoreBankExtAttrsToEquipment(
-      Connection connection, long bankItemId, long characterId, long instanceId, long itemSerial)
-      throws SQLException {
-    List<ExtAttrRow> rows = readBankExtAttrs(connection, bankItemId);
-    for (ExtAttrRow row : rows) {
-      if (!TradeModels.tableExists(connection, row.attrTable())) {
-        continue;
-      }
-      List<String> v = decodeJsonArray(row.payloadJson());
-      restoreExtAttrRow(connection, row.attrTable(), characterId, instanceId, itemSerial, v);
-    }
-  }
-
-  private static void restoreExtAttrRow(
-      Connection connection,
-      String table,
-      long characterId,
-      long instanceId,
-      long itemSerial,
-      List<String> v)
-      throws SQLException {
-    try {
-      switch (table) {
-        case T_DYE -> {
-          requireFields(table, v, 2);
-          EconomyTransaction.change(connection,
-              "INSERT INTO p3_dye(instance,channel,color) VALUES(?,?,?)",
-              instanceId, Integer.parseInt(v.get(0)), Integer.parseInt(v.get(1)));
-        }
-        case T_ENCHANTS -> {
-          requireFields(table, v, 10);
-          EconomyTransaction.change(connection,
-              "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,"
-                  + "enchant_id,scroll_item_id,grade,stat_key,increase_type,stat_value,"
-                  + "relative_rate,market_product_id,applied_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-              characterId, instanceId, Integer.parseInt(v.get(0)), v.get(1), v.get(2),
-              v.get(3), v.get(4), v.get(5), Double.parseDouble(v.get(6)),
-              Double.parseDouble(v.get(7)), Long.parseLong(v.get(8)), Long.parseLong(v.get(9)));
-        }
-        case T_JEWEL -> {
-          requireFields(table, v, 6);
-          EconomyTransaction.change(connection,
-              "INSERT INTO p12_item_jewel_sockets(character_id,item_row_id,socket_count,"
-                  + "primary_socket_shape_id,secondary_socket_shape_id,primary_jewel_id,"
-                  + "secondary_jewel_id,updated_at) VALUES(?,?,?,?,?,?,?,?)",
-              characterId, instanceId, Integer.parseInt(v.get(0)), v.get(1), v.get(2),
-              v.get(3), v.get(4), Long.parseLong(v.get(5)));
-        }
-        case T_STAR -> {
-          requireFields(table, v, 2);
-          EconomyTransaction.change(connection,
-              "INSERT INTO p12_item_star_engrave(character_id,item_row_id,star_level,updated_at) "
-                  + "VALUES(?,?,?,?)",
-              characterId, instanceId, Integer.parseInt(v.get(0)), Long.parseLong(v.get(1)));
-        }
-        case T_STAR_PIECES -> {
-          requireFields(table, v, 4);
-          EconomyTransaction.change(connection,
-              "INSERT INTO p12_item_star_engrave_pieces(character_id,item_row_id,piece_slot,"
-                  + "active,attempt_count,updated_at) VALUES(?,?,?,?,?,?)",
-              characterId, instanceId, Integer.parseInt(v.get(0)), Integer.parseInt(v.get(1)),
-              Integer.parseInt(v.get(2)), Long.parseLong(v.get(3)));
-        }
-        case T_BASE_STATUS -> {
-          requireFields(table, v, 6);
-          EconomyTransaction.change(connection,
-              "INSERT INTO p12_base_status_state(character_id,instance_id,base_status_id,"
-                  + "current_value,increase_steps,override_count,block_expiration_ms,updated_at) "
-                  + "VALUES(?,?,?,?,?,?,?,?)",
-              characterId, instanceId, v.get(0), Double.parseDouble(v.get(1)),
-              Integer.parseInt(v.get(2)), Integer.parseInt(v.get(3)),
-              Long.parseLong(v.get(4)), Long.parseLong(v.get(5)));
-        }
-        case T_DICE_REFORGE -> {
-          requireFields(table, v, 4);
-          EconomyTransaction.change(connection,
-              "INSERT INTO p12_dice_reforge_state(character_id,instance_id,option_slot,"
-                  + "event_option_id,reforge_count,updated_at) VALUES(?,?,?,?,?,?)",
-              characterId, instanceId, Integer.parseInt(v.get(0)), v.get(1),
-              Integer.parseInt(v.get(2)), Long.parseLong(v.get(3)));
-        }
-        case T_GIVEN_NAME -> {
-          requireFields(table, v, 2);
-          long updatedAt = Long.parseLong(v.get(1));
-          if (itemSerial > 0L) {
-            EconomyTransaction.change(connection,
-                "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) "
-                    + "VALUES(?,?,?,?) ON CONFLICT(character_id,item_serial) DO UPDATE SET "
-                    + "given_name=excluded.given_name, updated_at=excluded.updated_at",
-                characterId, itemSerial, v.get(0), updatedAt);
-          }
-        }
-        default -> throw new SQLException("Unknown bank extended attribute table: " + table);
-      }
-    } catch (NumberFormatException ex) {
-      throw new SQLException("Malformed numeric field in bank extended attribute: " + table, ex);
-    }
-  }
-
-  private static void requireFields(String table, List<String> values, int expected)
-      throws SQLException {
-    if (values.size() != expected) {
-      throw new SQLException(
-          "Unexpected field count for " + table + ": " + values.size() + " != " + expected);
-    }
-  }
-
-  private static String encodeJsonArray(Object... values) {
-    var sb = new StringBuilder("[");
-    for (int i = 0; i < values.length; i++) {
-      if (i > 0) {
-        sb.append(',');
-      }
-      Object val = values[i];
-      if (val instanceof String text) {
-        appendJsonString(sb, text);
-      } else {
-        sb.append(val);
-      }
-    }
-    return sb.append(']').toString();
-  }
-
-  private static void appendJsonString(StringBuilder sb, String text) {
-    sb.append('"');
-    for (int i = 0; i < text.length(); i++) {
-      char ch = text.charAt(i);
-      switch (ch) {
-        case '"' -> sb.append("\\\"");
-        case '\\' -> sb.append("\\\\");
-        case '\b' -> sb.append("\\b");
-        case '\f' -> sb.append("\\f");
-        case '\n' -> sb.append("\\n");
-        case '\r' -> sb.append("\\r");
-        case '\t' -> sb.append("\\t");
-        default -> {
-          if (ch < 0x20) {
-            sb.append(String.format("\\u%04x", (int) ch));
-          } else {
-            sb.append(ch);
-          }
-        }
-      }
-    }
-    sb.append('"');
-  }
-
-  private static List<String> decodeJsonArray(String json) throws SQLException {
-    if (json == null || json.length() < 2 || json.charAt(0) != '[') {
-      throw new SQLException("Malformed bank extended attribute payload");
-    }
-    var out = new ArrayList<String>();
-    int idx = 1;
-    int len = json.length();
-    while (idx < len && json.charAt(idx) != ']') {
-      while (idx < len && Character.isWhitespace(json.charAt(idx))) {
-        idx++;
-      }
-      if (idx >= len) {
-        throw new SQLException("Unterminated bank extended attribute payload");
-      }
-      if (json.charAt(idx) == '"') {
-        idx = readJsonString(json, idx + 1, out);
-      } else {
-        idx = readJsonNumber(json, idx, out);
-      }
-      while (idx < len && Character.isWhitespace(json.charAt(idx))) {
-        idx++;
-      }
-      if (idx < len && json.charAt(idx) == ',') {
-        idx++;
-      } else if (idx >= len || json.charAt(idx) != ']') {
-        throw new SQLException("Expected delimiter in bank extended attribute payload");
-      }
-    }
-    return out;
-  }
-
-  private static int readJsonString(String json, int start, List<String> out) throws SQLException {
-    var sb = new StringBuilder();
-    int i = start;
-    while (i < json.length()) {
-      char ch = json.charAt(i++);
-      if (ch == '"') {
-        out.add(sb.toString());
-        return i;
-      }
-      if (ch != '\\') {
-        sb.append(ch);
-        continue;
-      }
-      if (i >= json.length()) {
-        throw new SQLException("Unterminated escape in bank extended attribute payload");
-      }
-      char esc = json.charAt(i++);
-      switch (esc) {
-        case '"', '\\', '/' -> sb.append(esc);
-        case 'b' -> sb.append('\b');
-        case 'f' -> sb.append('\f');
-        case 'n' -> sb.append('\n');
-        case 'r' -> sb.append('\r');
-        case 't' -> sb.append('\t');
-        case 'u' -> {
-          if (i + 4 > json.length()) {
-            throw new SQLException("Truncated unicode escape in bank extended attribute payload");
-          }
-          sb.append((char) Integer.parseInt(json.substring(i, i + 4), 16));
-          i += 4;
-        }
-        default -> throw new SQLException("Invalid escape in bank extended attribute payload: " + esc);
-      }
-    }
-    throw new SQLException("Unterminated string in bank extended attribute payload");
-  }
-
-  private static int readJsonNumber(String json, int start, List<String> out) throws SQLException {
-    int i = start;
-    while (i < json.length()) {
-      char ch = json.charAt(i);
-      if (ch == ',' || ch == ']' || Character.isWhitespace(ch)) {
-        break;
-      }
-      i++;
-    }
-    if (i == start) {
-      throw new SQLException("Empty token in bank extended attribute payload");
-    }
-    out.add(json.substring(start, i));
-    return i;
   }
 }

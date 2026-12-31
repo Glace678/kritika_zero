@@ -8,6 +8,7 @@ package org.jfzr.expansion.l004;
 
 import java.util.List;
 import java.util.Optional;
+import org.jfzr.util.JsonStrings;
 
 /** Original Kritika Kirenos Knights season settlement rank tiers (Top 100 only, no fallback). */
 public final class L004KirenosTierTable_PR1001 {
@@ -122,8 +123,10 @@ public final class L004KirenosTierTable_PR1001 {
       int classType,
       List<DeliveryRecord> deliveries) {
     StringBuilder sb = new StringBuilder(256);
-    sb.append("{\"tierId\":\"").append(escapeJson(tier.tierId())).append('"');
-    sb.append(",\"tierName\":\"").append(escapeJson(tier.tierName())).append('"');
+    sb.append("{\"tierId\":");
+    JsonStrings.appendQuoted(sb, tier.tierId());
+    sb.append(",\"tierName\":");
+    JsonStrings.appendQuoted(sb, tier.tierName());
     sb.append(",\"rank\":").append(rank);
     sb.append(",\"dps\":").append(dps);
     sb.append(",\"classType\":").append(classType);
@@ -141,24 +144,11 @@ public final class L004KirenosTierTable_PR1001 {
   }
 
   private static void appendDelivery(StringBuilder sb, DeliveryRecord record) {
-    sb.append("{\"itemId\":\"").append(escapeJson(record.itemId())).append('"');
+    sb.append("{\"itemId\":");
+    JsonStrings.appendQuoted(sb, record.itemId());
     sb.append(",\"count\":").append(record.count());
-    sb.append(",\"mode\":\"").append(escapeJson(record.deliveryMode())).append("\"}");
-  }
-
-  private static String escapeJson(String raw) {
-    if (raw == null) {
-      return "";
-    }
-    StringBuilder out = new StringBuilder(raw.length());
-    for (int i = 0; i < raw.length(); i++) {
-      char ch = raw.charAt(i);
-      if (ch == '"' || ch == '\\') {
-        out.append('\\').append(ch);
-      } else {
-        out.append(ch);
-      }
-    }
-    return out.toString();
+    sb.append(",\"mode\":");
+    JsonStrings.appendQuoted(sb, record.deliveryMode());
+    sb.append('}');
   }
 }

@@ -7,6 +7,7 @@ package org.jfzr.expansion.l004;
 
 import java.util.List;
 import java.util.Optional;
+import org.jfzr.util.JsonStrings;
 
 /** 原版奇雷诺斯骑士团赛季结算档位表（NO.1~NO.100，严禁零分或超百名保底）。 */
 public final class L004KirenosTierTable {
@@ -118,7 +119,8 @@ public final class L004KirenosTierTable {
       List<GrantedItemReceipt> receipts) {
     StringBuilder sb = new StringBuilder(256);
     sb.append('{');
-    sb.append("\"tierId\":\"").append(escapeJson(tier.tierId())).append('"');
+    sb.append("\"tierId\":");
+    JsonStrings.appendQuoted(sb, tier.tierId());
     sb.append(",\"rank\":").append(rank);
     sb.append(",\"dps\":").append(dps);
     sb.append(",\"classType\":").append(classType);
@@ -136,17 +138,11 @@ public final class L004KirenosTierTable {
       if (i > 0) {
         sb.append(',');
       }
-      sb.append("{\"itemId\":\"").append(escapeJson(item.itemId())).append('"');
+      sb.append("{\"itemId\":");
+      JsonStrings.appendQuoted(sb, item.itemId());
       sb.append(",\"quantity\":").append(item.quantity());
       sb.append(",\"delivered\":").append(item.deliveredToInventory());
       sb.append('}');
     }
-  }
-
-  private static String escapeJson(String raw) {
-    if (raw == null) {
-      return "";
-    }
-    return raw.replace("\\", "\\\\").replace("\"", "\\\"");
   }
 }
