@@ -265,7 +265,10 @@ final class GmCharacterOperations {
                 charId)
             == 1,
         "character_update_failed");
-    update(connection, "UPDATE account SET cash_point=? WHERE id=?", values.cash(), accId);
+    check(
+        update(connection, "UPDATE account SET cash_point=? WHERE id=?", values.cash(), accId)
+            == 1,
+        "account_not_found");
     if (hasVipTable && args.containsKey("vip_step") && !args.get("vip_step").isBlank()) {
       int updatedVip =
           update(
@@ -348,7 +351,9 @@ final class GmCharacterOperations {
               "goldDelta", goldDelta,
               "cashDelta", cashDelta));
     }
-    long accId = ((Number) before.get("account_id")).longValue();
+    Object rawAccId = before.get("account_id");
+    check(rawAccId instanceof Number, "account_not_found");
+    long accId = ((Number) rawAccId).longValue();
     var after =
         applyCharacterUpdates(connection, args, charId, accId, snapshot.hasVipTable(), values);
     long auditId =

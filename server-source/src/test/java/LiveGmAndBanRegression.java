@@ -3138,6 +3138,55 @@ public final class LiveGmAndBanRegression {
           "failed edit_character rollback writes no audit");
     }
 
+    // Orphan character (missing account row) edit_character returns 400 and rolls back atomically
+    try (var conn = db.open();
+        var st = conn.createStatement()) {
+      st.execute("PRAGMA foreign_keys=OFF");
+      try {
+        AdminSupport.update(
+            conn,
+            "INSERT INTO game_character(id,account_id,slot_index,name,level,class_id,exp,gold) "
+                + "VALUES(32,99999,0,'OrphanHero',25,1,500,800)");
+      } finally {
+        st.execute("PRAGMA foreign_keys=ON");
+      }
+      auditBefore = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log");
+    }
+    var orphanEdit =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form(
+                "action",
+                "edit_character",
+                "id",
+                "32",
+                "level",
+                "50",
+                "exp",
+                "9999",
+                "gold",
+                "88888",
+                "cash_point",
+                "555"));
+    ok(orphanEdit.statusCode() == 400, "orphan character edit_character rejected 400");
+    try (var conn = db.open()) {
+      var orphanRow =
+          AdminSupport.rows(conn, "SELECT level,exp,gold FROM game_character WHERE id=32")
+              .getFirst();
+      ok(
+          ((Number) orphanRow.get("level")).longValue() == 25
+              && ((Number) orphanRow.get("exp")).longValue() == 500
+              && ((Number) orphanRow.get("gold")).longValue() == 800,
+          "failed orphan edit_character rolls back game_character atomically");
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log") == auditBefore,
+          "failed orphan edit_character writes no audit");
+      AdminSupport.update(conn, "DELETE FROM game_character WHERE id=32");
+    }
+
     // Leave character 10 muted to verify persistence across control-plane restart
     var persistMute =
         post(
