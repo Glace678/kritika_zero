@@ -7,6 +7,7 @@ import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -18,6 +19,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.admin.ServerTuning;
 import org.jfzr.data.Database;
+import org.jfzr.handler.GameHandler;
+import org.jfzr.net.aoi.VillagePositionStream;
+import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 
 /**
@@ -39,6 +43,7 @@ public final class FairPlayHardeningRegression {
     verifyFailClosedKickAndNonSwallowedSignalsOnDbWriteFailure();
     verifyStatesIdleTtlClosedChannelAndCapacityCap();
     verifyRiskRegistryAntiWashoutAndTieredEviction();
+    verifyFirstPacketTeleportRejectedBySpawnBaseline();
     System.out.println("FairPlayHardeningRegression PASS assertions=" + assertions);
   }
 
@@ -461,6 +466,68 @@ public final class FairPlayHardeningRegression {
           "all idle entries including high-risk are evicted after idleTtlMs");
     } finally {
       deleteTree(dir);
+    }
+  }
+
+  private static void verifyFirstPacketTeleportRejectedBySpawnBaseline() throws Exception {
+    Path dir = Files.createTempDirectory("fp-first-pkt-tp-");
+    String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    EmbeddedChannel chDirect = new EmbeddedChannel();
+    EmbeddedChannel chHandler = new EmbeddedChannel();
+    EmbeddedChannel chLegit = new EmbeddedChannel();
+    EmbeddedChannel chNoSpawn = new EmbeddedChannel();
+    Session sDirect = newSession("fp-init-tp-direct", 401, "init_tp_u1", 2001, chDirect);
+    Session sHandler = newSession("fp-init-tp-handler", 402, "init_tp_u2", 2002, chHandler);
+    Session sLegit = newSession("fp-init-legit", 403, "init_tp_u3", 2003, chLegit);
+    Session sNoSpawn = newSession("fp-init-nospawn", 404, "init_tp_u4", 2004, chNoSpawn);
+    float[] spawn = new float[] {100f, 5f, 100f};
+    try (Database db = new Database(dir.resolve("first-pkt-tp.sqlite").toString())) {
+      db.applySchema();
+      sDirect.scenePosition(spawn);
+      Signal sig = FairPlayReportBridge.checkPosition(db, sDirect, new float[] {5000f, 5f, 5000f}, 1000L);
+      check(sig != Signal.OK && !sig.allowedEvent(), "新会话首包瞬移必须返回非 Signal.OK: " + sig);
+      check(sig.kind() == Signal.Kind.DISCONTINUITY, "新会话首包瞬移应命中 DISCONTINUITY: " + sig);
+      check(Arrays.equals(sDirect.scenePosition(), spawn), "首包瞬移不得污染权威出生点");
+
+      System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
+      sHandler.scenePosition(spawn);
+      List<Packet> pullbacks = new ArrayList<>();
+      Packet firstTpPkt =
+          VillagePositionStream.encodePositionSync(2002, new float[] {5000f, 5f, 5000f}, 1000);
+      boolean accepted =
+          GameHandler.checkAndDispatchAoiMovement(
+              db, sHandler, firstTpPkt, null, (s, pkt) -> pullbacks.add(pkt));
+      check(!accepted, "开启强制拦截时 GameHandler 必须拒绝首条瞬移 0xA8B2");
+      check(pullbacks.size() == 1, "首包瞬移拦截应下发 1 次回拉包");
+      check(Arrays.equals(sHandler.scenePosition(), spawn), "GameHandler 拒绝后 scenePosition 保持出生点");
+
+      sLegit.scenePosition(spawn);
+      check(
+          FairPlayReportBridge.checkPosition(db, sLegit, new float[] {110f, 5f, 100f}, 1000L)
+              == Signal.OK,
+          "出生点附近合法首包应返回 Signal.OK");
+      check(
+          FairPlayReportBridge.checkPosition(db, sNoSpawn, new float[] {5000f, 5f, 5000f}, 1000L)
+              == Signal.OK,
+          "未设置出生点的新会话应安全回退首帧采样并返回 Signal.OK");
+    } finally {
+      restoreProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
+      for (Session s : new Session[] {sDirect, sHandler, sLegit, sNoSpawn}) {
+        FairPlayReportBridge.clear(s);
+      }
+      chDirect.close();
+      chHandler.close();
+      chLegit.close();
+      chNoSpawn.close();
+      deleteTree(dir);
+    }
+  }
+
+  private static void restoreProperty(String key, String previous) {
+    if (previous == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, previous);
     }
   }
 

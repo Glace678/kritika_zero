@@ -1923,21 +1923,21 @@ public final class FairPlayReportBridge {
         state.continuousSlopeGainY = 0.0;
         state.healWindow.clear();
         state.mpWindow.clear();
-        float[] authPos = session == null ? null : session.scenePosition();
-        if (validPosition(authPos)) {
-          Vec baseline = new Vec(authPos[0], authPos[1], authPos[2]);
-          state.lastGroundedY = baseline.y();
-          long nowMs = nextServerMs(state);
-          state.movement.observe(
-              nowMs,
-              state.lastClientMs,
-              baseline,
-              baseline.y(),
-              DEFAULT_AUTHORITY,
-              MovementConsistencyValidator.Transition.STAGE_ENTRY);
-        } else {
-          state.lastGroundedY = Double.NaN;
-        }
+      }
+      float[] authPos = session == null ? null : session.scenePosition();
+      if (validPosition(authPos)) {
+        Vec baseline = new Vec(authPos[0], authPos[1], authPos[2]);
+        state.lastGroundedY = baseline.y();
+        long nowMs = nextServerMs(state);
+        state.movement.observe(
+            nowMs,
+            state.lastClientMs,
+            baseline,
+            baseline.y(),
+            DEFAULT_AUTHORITY,
+            MovementConsistencyValidator.Transition.STAGE_ENTRY);
+      } else {
+        state.lastGroundedY = Double.NaN;
       }
     }
     return state.movement;
