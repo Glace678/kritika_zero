@@ -201,11 +201,12 @@ def write_fixture(root: Path, overrides: dict[str, str] | None = None) -> Path:
 
 
 class L106FsmGraphAuditTest(unittest.TestCase):
-    def test_real_repository_detects_v3_v8_and_preserves_0x1b1d_control(self) -> None:
+    def test_real_repository_detects_v3_v8_timeout_and_clears_fixed_v8_unbind(self) -> None:
         report = auditor.audit_repository(REPO_JAVA_ROOT)
         finding_ids = {item["id"] for item in report["findings"]}
         self.assertIn("V3", finding_ids)
-        self.assertIn("V8", finding_ids)
+        # V8 (unbindActiveCharacter) is fixed via detachCharacterRuntime -> clearSessionEntryState -> clearEntryInProgress
+        self.assertNotIn("V8", finding_ids)
         self.assertIn("V8_TIMEOUT", finding_ids)
         self.assertNotIn("CTRL_0x1B1D_REGRESSION", finding_ids)
 
@@ -216,17 +217,49 @@ class L106FsmGraphAuditTest(unittest.TestCase):
         rollback_sites = [s for s in report["lock_sites"] if s["kind"] == "rollback_only"]
         self.assertTrue(any(s["method"] == "onStageEnterMid" for s in rollback_sites))
         self.assertIn("clearEntryInProgress", report["helper_methods"])
+        self.assertIn("clearSessionEntryState", report["transitive_helper_methods"])
+        self.assertIn("detachCharacterRuntime", report["transitive_helper_methods"])
+        self.assertIn("unbindActiveCharacter", report["transitive_helper_methods"])
 
         out_edges = {e["opcode"]: e["clears_lock"] for e in report["stage_loading_out_edges"]}
         self.assertTrue(out_edges["0xFE97/0x9033"])
         self.assertTrue(out_edges["0x943F"])
-        self.assertFalse(out_edges["0x8CAF/unbindActiveCharacter"])
+        self.assertTrue(out_edges["0x8CAF/unbindActiveCharacter"])
         self.assertFalse(out_edges["LoadingGate.timeout"])
 
         self.assertIn('color="#D32F2F"', report["dot"])
         self.assertIn("ILLEGAL: 0x3BBF echoes 0x2245 ACK", report["dot"])
-        self.assertIn("BLACKHOLE: 0x8CAF unbindActiveCharacter leaks ENTRY_IN_PROGRESS", report["dot"])
+        self.assertNotIn("BLACKHOLE: 0x8CAF unbindActiveCharacter leaks ENTRY_IN_PROGRESS", report["dot"])
         self.assertIn("stroke:#D32F2F", report["mermaid"])
+
+    def test_synthetic_transitive_detach_clears_v8(self) -> None:
+        transitive_lifecycle = SAFE_STAGE_LIFECYCLE.replace(
+            "static void onReturnVillage",
+            "static void clearSessionEntryState(Session s) { clearEntryInProgress(s); }\n  static void onReturnVillage",
+        )
+        transitive_gateway = """
+package org.jfzr.handler;
+final class SessionGatewayRouter {
+  static void detachCharacterRuntime(GameHandler game, Session session, boolean persist) {
+    StageLifecycleRouter.clearSessionEntryState(session);
+  }
+  static void unbindActiveCharacter(GameHandler game, Session session) {
+    detachCharacterRuntime(game, session, true);
+  }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = write_fixture(
+                Path(tmp),
+                {
+                    "handler/StageLifecycleRouter.java": transitive_lifecycle,
+                    "handler/SessionGatewayRouter.java": transitive_gateway,
+                },
+            )
+            report = auditor.audit_repository(root)
+        self.assertEqual(report["findings"], [])
+        out_edges = {e["opcode"]: e["clears_lock"] for e in report["stage_loading_out_edges"]}
+        self.assertTrue(out_edges["0x8CAF/unbindActiveCharacter"])
 
     def test_synthetic_v3_town_clear_ack_red_marked_with_shortest_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -172,7 +172,7 @@ class L106RealRepoAuditTests(unittest.TestCase):
 
         deadly = by_key[("Phase8GameplayRouter", 0x4DF6)]
         self.assertTrue(deadly["vulnerable"])
-        self.assertFalse(deadly["has_not_village_guard"])
+        self.assertTrue(deadly["has_not_village_guard"])
         self.assertFalse(deadly["has_alive_guard"])
         self.assertIn("V7", deadly["violation_classes"])
         self.assertIn("IN_STAGE -> DEAD -> DEAD_ACTION", deadly["attack_paths"])
