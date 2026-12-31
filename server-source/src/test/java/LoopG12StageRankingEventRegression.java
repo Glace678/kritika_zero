@@ -17,6 +17,7 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -43,6 +44,7 @@ import org.jfzr.feature.StageRankingStore;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -263,12 +265,19 @@ public final class LoopG12StageRankingEventRegression {
 
   private static void verifyStageAndWaveRanking(Database db, P12WaveStateDao dao) {
     Session unranked = makeSession(999, 999L, 9990, "UnrankedHero");
+    long min2020Micros = LoginProtocolCodec.appleMicroseconds(LocalDateTime.of(2020, 1, 1, 0, 0));
     Map<String, Object> emptyArena =
         dispatchAndDecode(db, unranked, P12CombatStageService.OP_REQUEST_ARENA_RANK, new byte[0]);
     check(asLong(emptyArena, "RankNumber") == 0L, "empty arena RankNumber=0");
     check(asLong(emptyArena, "TotalRankCount") == 0L, "empty arena TotalRankCount=0");
     check(asLong(emptyArena, "PageIndex") == 0L && asLong(emptyArena, "PageCount") == 0L, "empty arena pages=0");
     check(Boolean.FALSE.equals(emptyArena.get("IsMyRank")), "empty arena IsMyRank=false");
+    check(asLong(emptyArena, "UpdateDateTime") == 0L, "empty arena UpdateDateTime=0");
+
+    Map<String, Object> emptyWave =
+        dispatchAndDecode(db, unranked, P12CombatStageService.OP_MONSTER_WAVE_RANK, new byte[0]);
+    check(asLong(emptyWave, "RankNumber") == 0L && asLong(emptyWave, "UpdateDateTime") == 0L,
+        "empty monster wave UpdateDateTime=0");
 
     Map<String, Object> emptyInfo =
         dispatchAndDecode(db, unranked, P12CombatStageService.OP_REQUEST_ARENA_INFO, new byte[0]);
@@ -302,6 +311,8 @@ public final class LoopG12StageRankingEventRegression {
     check(asLong(list103, "RankNumber") == 3L && asLong(list103, "ClearSectorCount") == 12L, "103 wire rank=3");
     check(asLong(list103, "PageIndex") == 2L && asLong(list103, "PageCount") == 2L, "103 wire page 2/2");
     check(Boolean.TRUE.equals(list103.get("IsMyRank")), "103 IsMyRank=true");
+    long arenaBoardMicros = asLong(list103, "UpdateDateTime");
+    check(arenaBoardMicros > min2020Micros, "0xF27F UpdateDateTime 落在 1400 基准 Apple 微秒区间");
     List<Map<String, Object>> arenaPage2Entries = asRankList(list103, "Top100RankList");
     check(arenaPage2Entries.size() == 2, "0xF27F Top100RankList page 2 has 2 entries");
     check(asLong(arenaPage2Entries.get(0), "RankNumber") == 3L
@@ -319,28 +330,37 @@ public final class LoopG12StageRankingEventRegression {
         && asLong(arenaPage2Entries.get(1), "ClearSectorCount") == 10L,
         "0xF27F entry[1] matches Delta");
 
+    check(P12BinaryWireCodec.route(P12CombatStageService.OP_SEARCH_ARENA_RANK).s2cOpcode() == 2884,
+        "0x17F1 maps to native S2C 2884");
     Map<String, Object> searchBeta = dispatchAndDecode(
         db, s103, P12CombatStageService.OP_SEARCH_ARENA_RANK, RoleListBuilder.wstr("Beta"));
-    check(asLong(searchBeta, "RankNumber") == 1L && "Beta".equals(searchBeta.get("PlayerId")), "search Beta tie rank=1");
-    check(Boolean.FALSE.equals(searchBeta.get("IsMyRank")), "searching other player IsMyRank=false");
-    List<Map<String, Object>> searchArenaEntries = asRankList(searchBeta, "Top100RankList");
-    check(searchArenaEntries.size() == 4
-        && "Alpha".equals(searchArenaEntries.get(0).get("PlayerId"))
-        && "Beta".equals(searchArenaEntries.get(1).get("PlayerId"))
-        && Boolean.TRUE.equals(searchArenaEntries.get(1).get("IsOvercome")),
-        "0x17F1 Top100RankList contains full matched page");
+    check(asInt(searchBeta, "Result") == 0
+        && "10381:26330".equals(searchBeta.get("Rank"))
+        && asLong(searchBeta, "RankNumber") == 1L
+        && asLong(searchBeta, "OidPlayer") == 102L
+        && "Beta".equals(searchBeta.get("PlayerId"))
+        && asLong(searchBeta, "ClearSectorCount") == 12L
+        && asLong(searchBeta, "TotalCount") == 4L
+        && Boolean.TRUE.equals(searchBeta.get("IsOvercome"))
+        && asInt(searchBeta, "ClassType") == 2,
+        "0x17F1 S2C 2884 single Rank decodes Beta tie rank=1");
+    check(!searchBeta.containsKey("Top100RankList") && !searchBeta.containsKey("IsMyRank"),
+        "0x17F1 S2C 2884 omits Top100RankList and IsMyRank");
 
     Map<String, Object> unrankedArena =
         dispatchAndDecode(db, unranked, P12CombatStageService.OP_REQUEST_ARENA_RANK, new byte[0]);
     check(asLong(unrankedArena, "RankNumber") == 0L && asLong(unrankedArena, "TotalRankCount") == 4L,
         "unranked player returns RankNumber=0 on populated board");
+    check(asLong(unrankedArena, "UpdateDateTime") == arenaBoardMicros,
+        "未上榜玩家查竞技场榜仍返回榜单最新 Apple 微秒 UpdateDateTime");
     check(asRankList(unrankedArena, "Top100RankList").size() == 4,
         "unranked player still receives populated Top100RankList");
     Map<String, Object> missingSearch = dispatchAndDecode(
         db, unranked, P12CombatStageService.OP_SEARCH_ARENA_RANK, RoleListBuilder.wstr("GhostPlayer"));
-    check(asLong(missingSearch, "RankNumber") == 0L && asInt(missingSearch, "Result") == 1,
-        "missing player search returns RankNumber=0 Result=1");
-    check(asRankList(missingSearch, "Top100RankList").isEmpty(), "missing search Top100RankList empty");
+    check(asLong(missingSearch, "RankNumber") == 0L && asInt(missingSearch, "Result") == 1
+        && "10381:26330".equals(missingSearch.get("Rank"))
+        && !missingSearch.containsKey("Top100RankList"),
+        "missing player search returns S2C 2884 RankNumber=0 Result=1 without Top100RankList");
 
     // Monster Wave board (isolated from Arena)
     check(StageRankingStore.recordMonsterWaveClear(dao, 201, "WaveA", 5, 70, 20, 15000, 90000L, 40000L, true), "mw 201");
@@ -349,6 +369,8 @@ public final class LoopG12StageRankingEventRegression {
     Map<String, Object> mwList =
         dispatchAndDecode(db, s201, P12CombatStageService.OP_MONSTER_WAVE_RANK, new byte[0]);
     check(asLong(mwList, "RankNumber") == 2L && asLong(mwList, "Point") == 15000L, "WaveA ranked 2 behind faster WaveB");
+    long waveBoardMicros = asLong(mwList, "UpdateDateTime");
+    check(waveBoardMicros > min2020Micros, "0xC215 UpdateDateTime 落在 1400 基准 Apple 微秒区间");
     List<Map<String, Object>> mwEntries = asRankList(mwList, "Top100RankList");
     check(mwEntries.size() == 2
         && asLong(mwEntries.get(0), "RankNumber") == 1L
@@ -358,15 +380,21 @@ public final class LoopG12StageRankingEventRegression {
         && asLong(mwEntries.get(1), "RankNumber") == 2L
         && "WaveA".equals(mwEntries.get(1).get("PlayerId")),
         "0xC215 MonsterWave Top100RankList decodes WaveB then WaveA");
+    check(P12BinaryWireCodec.route(P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK).s2cOpcode() == 12051,
+        "0xE252 maps to native S2C 12051");
     Map<String, Object> mwSearch = dispatchAndDecode(
         db, s201, P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK, RoleListBuilder.wstr("WaveB"));
-    check(asLong(mwSearch, "RankNumber") == 1L && "WaveB".equals(mwSearch.get("PlayerId")), "mw search WaveB rank=1");
-    List<Map<String, Object>> mwSearchEntries = asRankList(mwSearch, "Top100RankList");
-    check(mwSearchEntries.size() == 2 && "WaveB".equals(mwSearchEntries.get(0).get("PlayerId")),
-        "0xE252 MonsterWave search Top100RankList populated");
+    check(asInt(mwSearch, "Result") == 0
+        && "10381:12713".equals(mwSearch.get("Rank"))
+        && asLong(mwSearch, "RankNumber") == 1L
+        && "WaveB".equals(mwSearch.get("PlayerId"))
+        && !mwSearch.containsKey("Top100RankList"),
+        "0xE252 S2C 12051 single Rank decodes WaveB rank=1");
     Map<String, Object> mwUnranked =
         dispatchAndDecode(db, unranked, P12CombatStageService.OP_MONSTER_WAVE_RANK, new byte[0]);
     check(asLong(mwUnranked, "RankNumber") == 0L, "unranked monster wave returns 0");
+    check(asLong(mwUnranked, "UpdateDateTime") == waveBoardMicros,
+        "未上榜玩家查怪物波次榜仍返回榜单最新 Apple 微秒 UpdateDateTime");
   }
 
   private static void verifyGradedRewardPrerequisiteAndIdempotency(Database db, P12WaveStateDao dao)
