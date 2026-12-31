@@ -1642,6 +1642,7 @@ public final class P12CombatReportRegression {
     verifyCombatFeedbackCritPoseAirborneCombo();
     verifyNpcFacingStabilityAndFeedbackContracts();
     verifyReadOnlyAuditContractAndFloorLifecycleHardening();
+    verifyDpsRankingUplinkPersistence();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }
@@ -2389,6 +2390,8 @@ public final class P12CombatReportRegression {
             "BUFF_GLOBAL", "Aura", 1, 1, 60_000L, 0L, 0.0, 0.0, Map.of("Def", 5.0), true, true);
 
     Session playerA = new Session("p12-lifecycle-a", null, Stage.GAME);
+    playerA.villageEntry(false);
+    playerA.dungeonRunId("p12-lifecycle-run");
     playerA.playerSerial(801);
     Session playerB = new Session("p12-lifecycle-b", null, Stage.GAME);
     playerB.playerSerial(802);
@@ -2763,7 +2766,7 @@ public final class P12CombatReportRegression {
       check(
           FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.HP,
           "SEC-01 3C second 50% heal within 2s triggers HP");
-      check(session.combatPlayerHp() == 6_000.0, "SEC-01 3C second 50% heal blocked");
+      check(session.combatPlayerHp() == 1_000.0, "SEC-01 3C heal reports preserve authoritative HP");
 
       int[] serials = new int[20];
       int[] deltas = new int[20];
@@ -5503,6 +5506,8 @@ public final class P12CombatReportRegression {
     Path dbPath = dir.resolve("c15.sqlite");
     String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
     Session playerA = new Session("p12-c15-playerA", null, Stage.GAME);
+    playerA.villageEntry(false);
+    playerA.dungeonRunId("p12-c15-run");
     playerA.characterId(8101);
     playerA.account("c15_tester_a");
     playerA.playerSerial(8101);
@@ -5685,6 +5690,88 @@ public final class P12CombatReportRegression {
         System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
       }
       Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifyDpsRankingUplinkPersistence() throws Exception {
+    Path dir = Files.createTempDirectory("p12-dps-uplink-");
+    Path dbPath = dir.resolve("dps-uplink.sqlite");
+    Session session = new Session("p12-dps-uplink-session", null, Stage.GAME);
+    session.characterId(8201);
+    session.account("dps_tester");
+    session.playerSerial(8201);
+    session.villageEntry(false);
+    session.dungeonRunId("p12-dps-run-1");
+    session.currentStage("Ep03Stage02");
+    session.dungeonDifficulty(4);
+
+    byte[] validPayload = new byte[12];
+    put64(validPayload, 0, 120_000L);
+    putF32(validPayload, 8, 10.0F);
+    byte[] zeroDpsPayload = new byte[12];
+    put64(zeroDpsPayload, 0, 0L);
+    putF32(zeroDpsPayload, 8, 10.0F);
+
+    Database db = new Database(dbPath.toString());
+    try {
+      org.jfzr.pvp.RankingPersistenceService.resetCombatReportThrottleForTest();
+      P12CombatReports.clearState(session);
+
+      // Edge cases: db == null, short payload (< 4B), dps <= 0 safely return without exception
+      check(
+          P12CombatReports.handle(
+              null, session, new Packet(P12CombatReports.OP_UPDATE_DPS, validPayload), null, null),
+          "OP_UPDATE_DPS with null db consumed safely");
+      check(
+          P12CombatReports.handle(
+              db, session, new Packet(P12CombatReports.OP_UPDATE_DPS, new byte[3]), null, null),
+          "OP_UPDATE_DPS with <4B payload consumed safely");
+      check(
+          P12CombatReports.handle(
+              db, session, new Packet(P12CombatReports.OP_UPDATE_DPS, zeroDpsPayload), null, null),
+          "OP_UPDATE_DPS with dps<=0 consumed safely");
+      check(P12CombatReports.stateOf(session).dpsUpdates == 3, "OP_UPDATE_DPS increments dpsUpdates for edge payloads");
+
+      // Valid DB + payload triggers recordDpsRankingFromUplink -> writes GLOBAL and single-stage rows
+      check(
+          P12CombatReports.handle(
+              db, session, new Packet(P12CombatReports.OP_UPDATE_DPS, validPayload), null, null),
+          "OP_UPDATE_DPS with valid db and payload consumed");
+      check(P12CombatReports.stateOf(session).dpsUpdates == 4, "OP_UPDATE_DPS increments dpsUpdates on valid payload");
+
+      long globalDps = 0L;
+      long stageDps = 0L;
+      try (Connection conn = db.open();
+          var ps = conn.prepareStatement(
+              "SELECT stage_group_id, dps, clear_time_ms, is_overcome FROM rank_dps_record WHERE character_id = ?")) {
+        ps.setInt(1, 8201);
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            String group = rs.getString(1);
+            long dps = rs.getLong(2);
+            long clearTimeMs = rs.getLong(3);
+            int overcome = rs.getInt(4);
+            check(clearTimeMs == 10_000L, "OP_UPDATE_DPS persists parsed clear_time_ms");
+            check(overcome == 1, "OP_UPDATE_DPS persists overcome flag for difficulty >= 4");
+            if (org.jfzr.pvp.RankingPersistenceService.STAGE_GROUP_GLOBAL.equals(group)) {
+              globalDps = dps;
+            } else if ("Ep03Stage02".equals(group)) {
+              stageDps = dps;
+            }
+          }
+        }
+      }
+      check(globalDps == 12_000L, "OP_UPDATE_DPS writes GLOBAL ranking record via recordDpsRankingFromUplink");
+      check(stageDps == 12_000L, "OP_UPDATE_DPS writes single-stage ranking record via recordDpsRankingFromUplink");
+    } finally {
+      org.jfzr.pvp.RankingPersistenceService.resetCombatReportThrottleForTest();
+      P12CombatReports.clearState(session);
+      org.jfzr.feature.P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
       Files.deleteIfExists(dir);
     }
   }
