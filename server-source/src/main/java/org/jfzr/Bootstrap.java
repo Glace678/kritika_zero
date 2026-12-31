@@ -151,6 +151,7 @@ public final class Bootstrap {
 
   private static void runServeOnce(ServerConfig serverConfig, List<String> options)
       throws Exception {
+    int guardianKeep = resolveGuardianKeep();
     boolean protect = Boolean.getBoolean("jfzr.p9.guardian");
     int guardianKeep = resolveGuardianKeep();
     var rawGuard =

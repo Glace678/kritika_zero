@@ -25,6 +25,7 @@ import org.slf4j.LoggerFactory;
 
 final class MonsterLootEquipment {
   private static final Logger log = LoggerFactory.getLogger(MonsterLootEquipment.class);
+  static final String IDENTIFY_STATUS_SOURCE = "p3:SDB-identify";
   private static final ConcurrentHashMap<Path, CachedOptions> OPTION_CACHE =
       new ConcurrentHashMap<>();
 
@@ -134,17 +135,25 @@ final class MonsterLootEquipment {
     }
     String item = candidates.get(owner.random.nextInt(candidates.size()));
     Map<String, Double> statuses = Map.of();
+    Map<String, String> statusSources = Map.of();
     if (randomTemplate) {
-      statuses =
-          resolveIdentifiedTemplateStatuses(
-              owner, connection, item, part, grade, levels[0], null);
+      var baseStatuses = new TreeMap<String, Double>();
+      var rolledAffixes = new TreeMap<String, Double>();
+      statuses = resolveIdentifiedTemplateStatuses(
+          owner, connection, item, part, grade, levels[0], null);
       if (statuses == null) {
         log.warn("[monster-loot] skipping template equipment {} ({}) due to missing SDB status factors",
             item, grade);
         return null;
       }
+      var src = new TreeMap<String, String>();
+      for (String key : statuses.keySet()) {
+        src.put(key, MonsterLootDao.Item.DEFAULT_STATUS_SOURCE);
+      }
+      statusSources = Map.copyOf(src);
     }
-    var drop = new MonsterLootDao.Item(item, 1, 0L, grade, statuses);
+    var drop = new MonsterLootDao.Item(
+        item, 1, 0L, grade, statuses, 0, statusSources);
     return enhance(owner, connection, drop, inputValue.value("RandomEnhanceInfoId"));
   }
 
@@ -604,7 +613,8 @@ final class MonsterLootEquipment {
         inputItem.gold(),
         inputItem.grade(),
         inputItem.status(),
-        currentNumber);
+        currentNumber,
+        inputItem.statusSources());
   }
 
   private static void loadEnhanceDistribution(

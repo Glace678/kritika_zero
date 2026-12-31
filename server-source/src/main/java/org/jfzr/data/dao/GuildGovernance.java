@@ -564,8 +564,9 @@ final class GuildGovernance {
     if (!canEditMemo(editId, identifier, targetGrade, isMaster, isOfficer)) {
       return new GuildDao.Change(3, currentGuild, identifier, false);
     }
-    String sanitizedMemo = sanitizeText(rawMemo, MAX_MEMBER_MEMO_CODE_POINTS, false);
-    if (sanitizedMemo == null) {
+    int maxMemo = GuildTextPolicy.maxMemberMemo(connection);
+    String sanitizedMemo = sanitizeText(rawMemo, maxMemo, false);
+    if (sanitizedMemo == null || !GuildTextPolicy.isValid(sanitizedMemo, maxMemo)) {
       return new GuildDao.Change(3, currentGuild, identifier, false);
     }
     if (sanitizedMemo.equals(currentMemo)) {
@@ -596,8 +597,9 @@ final class GuildGovernance {
         || !List.of("NORMAL", "MANAGER").contains(nextGrade)) {
       return new GuildDao.Change(3, currentGuild, identifier, false);
     }
-    String sanitizedTitle = sanitizeText(rawTitle, MAX_MEMBER_TITLE_CODE_POINTS, false);
-    if (sanitizedTitle == null) {
+    int maxTitle = GuildTextPolicy.maxMemberTitle(connection);
+    String sanitizedTitle = sanitizeText(rawTitle, maxTitle, false);
+    if (sanitizedTitle == null || !GuildTextPolicy.isValid(sanitizedTitle, maxTitle)) {
       return new GuildDao.Change(3, currentGuild, identifier, false);
     }
     try (PreparedStatement currentUpdateGuildMember =

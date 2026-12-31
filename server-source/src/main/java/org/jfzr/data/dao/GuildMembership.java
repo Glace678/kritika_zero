@@ -305,9 +305,9 @@ final class GuildMembership {
           if (GuildDirectory.current(connection, applyId) != null) {
             return new GuildDao.Change(3, currentGuild, applyId, false);
           }
-          String sanitizedMemo = GuildGovernance.sanitizeText(
-              inputApplyKey, GuildGovernance.MAX_APPLICATION_MEMO_CODE_POINTS, false);
-          if (sanitizedMemo == null) {
+          int maxMemo = GuildTextPolicy.maxApplicationMemo(connection);
+          String sanitizedMemo = GuildGovernance.sanitizeText(inputApplyKey, maxMemo, false);
+          if (sanitizedMemo == null || !GuildTextPolicy.isValid(sanitizedMemo, maxMemo)) {
             return new GuildDao.Change(1, currentGuild, applyId, false);
           }
           if (count(connection, "guild_member", currentGuild.oid()) >= currentGuild.capacity()) {

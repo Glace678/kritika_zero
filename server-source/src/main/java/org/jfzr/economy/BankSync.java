@@ -95,6 +95,13 @@ public final class BankSync {
           owner,
           failure);
       sendError(ctx, clientSession, op);
+    } catch (IllegalStateException failure) {
+      log.error(
+          "Local bank state operation failed: opcode=0x{}, characterId={}",
+          Integer.toHexString(op),
+          owner,
+          failure);
+      sendError(ctx, clientSession, op);
     } catch (Exception failure) {
       throw new IllegalStateException("Local bank operation failed", failure);
     }
@@ -170,7 +177,7 @@ public final class BankSync {
               60812,
               res.bagAfter() == null
                   ? BackpackSender.buildEmpty(fromTab, fromSlot)
-                  : BackpackSender.buildDefinition(res.bagAfter(), res.bagAfter().count())));
+                  : res.bagDefinition()));
       ctx.sendPacket(
           clientSession,
           setBankItem(
@@ -198,10 +205,7 @@ public final class BankSync {
     var snap = bank.takeItemWithSnapshot(owner, fromCat, fromPage, fromSlot, count, toTab, toSlot);
     var res = snap.result();
     if (EconomySession.same(clientSession, owner)) {
-      ctx.sendPacket(
-          clientSession,
-          new Packet(
-              60812, BackpackSender.buildDefinition(res.bagAfter(), res.bagAfter().count())));
+      ctx.sendPacket(clientSession, new Packet(60812, res.bagDefinition()));
       ctx.sendPacket(
           clientSession,
           setBankItem(

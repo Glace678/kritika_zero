@@ -132,6 +132,10 @@ public final class P12TownConvenienceService {
     return P12TownAvatarQuickSlotService.loadAvatarQuickSlots(database, characterId);
   }
 
+  public static long loadAvatarQuickSlotPremiumCount(Database database, long characterId) {
+    return P12TownAvatarQuickSlotService.loadAvatarQuickSlotPremiumCount(database, characterId);
+  }
+
   static void handleAvatarQuickSlotList(
       P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
       Map<String, Object> overrides) {

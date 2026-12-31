@@ -132,10 +132,16 @@ final class PvpMatchStore {
     "CREATE TABLE IF NOT EXISTS pvp_room_countdown ("
         + "room_serial INTEGER NOT NULL, round_number INTEGER NOT NULL, "
         + "character_id INTEGER NOT NULL, completed_at INTEGER NOT NULL, "
-        + "PRIMARY KEY (room_serial, round_number, character_id))"
+        + "PRIMARY KEY (room_serial, round_number, character_id))",
+    "CREATE TABLE IF NOT EXISTS pvp_player_channel ("
+        + "character_id INTEGER PRIMARY KEY, player_name TEXT NOT NULL DEFAULT '', "
+        + "channel_id TEXT NOT NULL DEFAULT 'PVP_CH_1', channel_number INTEGER NOT NULL DEFAULT 1, "
+        + "prev_channel_id TEXT NOT NULL DEFAULT 'PVP_CH_1', updated_at INTEGER NOT NULL)"
   };
 
-  record RoomMeta(int hostId, String state, boolean ranked, String mapId, String mode) {}
+  record RoomMeta(int hostId, String state, boolean ranked, String mapId, String mode, boolean trial) {}
+
+  record ChannelSwitchState(String prevChannelId, String channelId, int channelNumber) {}
 
   record RoundState(int roundNumber, int stageHash, int startedAtSec, boolean countdownCompleted) {}
 
@@ -748,15 +754,18 @@ final class PvpMatchStore {
   }
 
   static RoomMeta loadRoomMeta(Connection conn, int roomSerial) throws SQLException {
-    String sql = "SELECT host_id, state, is_ranked, map_id, mode FROM pvp_room WHERE room_serial=?";
+    String sql = "SELECT host_id, state, is_ranked, map_id, mode, is_trial "
+        + "FROM pvp_room WHERE room_serial=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           return null;
         }
+        String mode = rs.getString(5);
+        boolean isTrial = rs.getInt(6) != 0 || "TRIAL".equalsIgnoreCase(mode);
         return new RoomMeta(
-            rs.getInt(1), rs.getString(2), rs.getInt(3) != 0, rs.getString(4), rs.getString(5));
+            rs.getInt(1), rs.getString(2), rs.getInt(3) != 0, rs.getString(4), mode, isTrial);
       }
     }
   }
@@ -959,15 +968,88 @@ final class PvpMatchStore {
     }
   }
 
+  static java.util.Map<Integer, String> loadParticipantNames(Connection conn, int roomSerial)
+      throws SQLException {
+    java.util.Map<Integer, String> names = new java.util.LinkedHashMap<>();
+    String sql = "SELECT character_id, player_name FROM pvp_room_member "
+        + "WHERE room_serial=? AND list_type=0";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          String playerName = rs.getString(2);
+          names.put(rs.getInt(1), playerName == null ? "" : playerName);
+        }
+      }
+    }
+    return names;
+  }
+
+  static ChannelSwitchState switchPlayerChannel(
+      Connection conn, int characterId, String playerName,
+      String targetChannelId, int targetChannelNumber, long nowMs) throws SQLException {
+    String prevChannel = readPlayerChannelId(conn, characterId);
+    String safeChannel = targetChannelId == null || targetChannelId.isBlank()
+        ? "PVP_CH_1" : targetChannelId.trim();
+    int safeNumber = Math.max(1, targetChannelNumber);
+    String sql = "INSERT INTO pvp_player_channel("
+        + "character_id,player_name,channel_id,channel_number,prev_channel_id,updated_at) "
+        + "VALUES(?,?,?,?,?,?) ON CONFLICT(character_id) DO UPDATE SET "
+        + "player_name=excluded.player_name, channel_id=excluded.channel_id, "
+        + "channel_number=excluded.channel_number, prev_channel_id=excluded.prev_channel_id, "
+        + "updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, playerName == null ? "" : playerName);
+      ps.setString(3, safeChannel);
+      ps.setInt(4, safeNumber);
+      ps.setString(5, prevChannel);
+      ps.setLong(6, nowMs);
+      ps.executeUpdate();
+    }
+    return new ChannelSwitchState(prevChannel, safeChannel, safeNumber);
+  }
+
+  static String readPlayerChannelId(Connection conn, int characterId) throws SQLException {
+    if (characterId <= 0 || !PvpMatchService.hasTable(conn, "pvp_player_channel")) {
+      return "PVP_CH_1";
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT channel_id FROM pvp_player_channel WHERE character_id=?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return "PVP_CH_1";
+        }
+        String ch = rs.getString(1);
+        return ch == null || ch.isBlank() ? "PVP_CH_1" : ch;
+      }
+    }
+  }
+
   static boolean canStartRoom(Connection conn, int roomSerial, int hostId) throws SQLException {
-    String sql = "SELECT COUNT(DISTINCT team), "
+    return canStartRoom(conn, roomSerial, hostId, false);
+  }
+
+  static boolean canStartRoom(
+      Connection conn, int roomSerial, int hostId, boolean isTrial) throws SQLException {
+    String sql = "SELECT COUNT(*), COUNT(DISTINCT team), "
         + "SUM(CASE WHEN character_id<>? AND is_ready=0 THEN 1 ELSE 0 END) "
         + "FROM pvp_room_member WHERE room_serial=? AND list_type=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, hostId);
       ps.setInt(2, roomSerial);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() && rs.getInt(1) >= 2 && rs.getInt(2) == 0;
+        if (!rs.next()) {
+          return false;
+        }
+        int activePlayers = rs.getInt(1);
+        int distinctTeams = rs.getInt(2);
+        int unreadyOthers = rs.getInt(3);
+        if (unreadyOthers != 0) {
+          return false;
+        }
+        return isTrial ? activePlayers >= 1 : distinctTeams >= 2;
       }
     }
   }
@@ -1080,55 +1162,17 @@ final class PvpMatchStore {
   static void recordDailyMatchProgress(
       Connection conn, String dayKey, int characterId, boolean won, long nowMs)
       throws SQLException {
-    try (PreparedStatement ins = conn.prepareStatement(
-        "INSERT OR IGNORE INTO pvp_daily_reward_progress("
-            + "day_key,character_id,matches_played,wins,participation_claimed,first_win_claimed,"
-            + "reward_gold,reward_points,updated_at) VALUES(?,?,0,0,0,0,0,0,?)")) {
-      ins.setString(1, dayKey);
-      ins.setInt(2, characterId);
-      ins.setLong(3, nowMs);
-      ins.executeUpdate();
-    }
-    int matches = 0;
-    int wins = 0;
-    int partClaimed = 0;
-    int winClaimed = 0;
-    try (PreparedStatement sel = conn.prepareStatement(
-        "SELECT matches_played, wins, participation_claimed, first_win_claimed "
-            + "FROM pvp_daily_reward_progress WHERE day_key=? AND character_id=?")) {
-      sel.setString(1, dayKey);
-      sel.setInt(2, characterId);
-      try (ResultSet rs = sel.executeQuery()) {
-        if (rs.next()) {
-          matches = rs.getInt(1);
-          wins = rs.getInt(2);
-          partClaimed = rs.getInt(3);
-          winClaimed = rs.getInt(4);
-        }
-      }
-    }
-    boolean grantPart = partClaimed == 0;
-    boolean grantFirstWin = won && winClaimed == 0;
-    long addGold = (grantPart ? PvpMatchService.DAILY_PARTICIPATION_GOLD : 0L)
-        + (grantFirstWin ? PvpMatchService.DAILY_FIRST_WIN_GOLD : 0L);
-    int addPoints = (grantPart ? PvpMatchService.DAILY_PARTICIPATION_POINTS : 0)
-        + (grantFirstWin ? PvpMatchService.DAILY_FIRST_WIN_POINTS : 0);
-    int nextPart = grantPart ? 1 : partClaimed;
-    int nextWin = grantFirstWin ? 1 : winClaimed;
-    try (PreparedStatement up = conn.prepareStatement(
-        "UPDATE pvp_daily_reward_progress SET matches_played=?, wins=?, "
-            + "participation_claimed=?, first_win_claimed=?, reward_gold=reward_gold+?, "
-            + "reward_points=reward_points+?, updated_at=? WHERE day_key=? AND character_id=?")) {
-      up.setInt(1, matches + 1);
-      up.setInt(2, wins + (won ? 1 : 0));
-      up.setInt(3, nextPart);
-      up.setInt(4, nextWin);
-      up.setLong(5, addGold);
-      up.setInt(6, addPoints);
-      up.setLong(7, nowMs);
-      up.setString(8, dayKey);
-      up.setInt(9, characterId);
-      up.executeUpdate();
+    String sql = "INSERT INTO pvp_daily_reward_progress("
+        + "day_key,character_id,matches_played,wins,participation_claimed,first_win_claimed,"
+        + "reward_gold,reward_points,updated_at) VALUES(?,?,1,?,0,0,0,0,?) "
+        + "ON CONFLICT(day_key,character_id) DO UPDATE SET "
+        + "matches_played=matches_played+1, wins=wins+excluded.wins, updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, dayKey);
+      ps.setInt(2, characterId);
+      ps.setInt(3, won ? 1 : 0);
+      ps.setLong(4, nowMs);
+      ps.executeUpdate();
     }
   }
 
@@ -2349,7 +2393,7 @@ final class PvpMatchStore {
         + "password=CASE WHEN ? IS NOT NULL THEN ? ELSE password END, "
         + "is_secret=CASE WHEN ? IS NOT NULL THEN ? ELSE is_secret END, "
         + "updated_at=? WHERE room_serial=? AND host_id=? AND state='WAITING'";
-    String bt = battleType == null ? "" : battleType;
+    String bt = resolveUpdatedBattleType(meta.trial(), battleType);
     String mp = mapId == null ? "" : mapId;
     String rn = roomName == null ? "" : roomName;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -2373,6 +2417,17 @@ final class PvpMatchStore {
       ps.setInt(17, actorId);
       return ps.executeUpdate() > 0;
     }
+  }
+
+  private static String resolveUpdatedBattleType(boolean trial, String battleType) {
+    if (trial) {
+      return PvpMatchService.MODE_TRIAL;
+    }
+    if (battleType == null || battleType.isBlank()) {
+      return "";
+    }
+    String upper = battleType.trim().toUpperCase(Locale.ROOT);
+    return PvpMatchService.isAllowedCustomRoomMode(upper) ? upper : "";
   }
 
   static boolean changeLeader(

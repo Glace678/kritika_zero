@@ -18,14 +18,18 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.SocialBody;
+import org.jfzr.session.StageRoom;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -37,8 +41,10 @@ public final class StageEventLimitStore {
   public static final long MIN_NPC_HUNTING_CLEAR_MS = 5_000L;
   public static final long HUNTING_SESSION_TTL_MS = 30L * 60L * 1000L;
   public static final long MIN_ONLINE_CLEAR_DURATION_MS = MIN_NPC_HUNTING_CLEAR_MS;
+  public static final int MAX_ONLINE_SOFT_REJECTS = 2;
   public static final long BASE_HUNTING_CLEAR_EXP = 2_000L;
   public static final long BASE_HUNTING_CLEAR_GOLD = 5_000L;
+  private static final String HUNTING_EXP_SOURCE = "NPC_HUNTING";
   private static final long UNRESOLVED_ACCOUNT_ID = 0L;
   private static final int END_TYPE_CLEAR = 0;
   private static final int END_TYPE_FAIL = 1;
@@ -46,9 +52,12 @@ public final class StageEventLimitStore {
   private static final String STATE_ACTIVE = "ACTIVE";
   private static final String STATE_ENDED = "ENDED";
   private static final String STATE_EXPIRED = "EXPIRED";
+  private static final String STATE_FAILED = "FAILED";
   private static final String PERIOD_DAILY = "DAILY";
   private static final String PERIOD_WEEKLY = "WEEKLY";
   private static volatile Clock clock = Clock.systemUTC();
+  private static final ConcurrentHashMap<Integer, SoftRejectCounter> HUNTING_SOFT_REJECTS =
+      new ConcurrentHashMap<>();
 
   private static final String[] SCHEMA_DDL = {
     "CREATE TABLE IF NOT EXISTS g12_account_stage_limit_rule ("
@@ -95,7 +104,43 @@ public final class StageEventLimitStore {
 
   private record ActiveHuntingSession(String stageKey, long startedAt) {}
 
-  private record HuntingEndOutcome(boolean closed, int endType, boolean rewardGranted) {}
+  private record SoftRejectCounter(String stageKey, long startedAt, int attempts) {}
+
+  private record OnlineClearSnapshot(
+      boolean online,
+      String currentStage,
+      boolean inCombatDungeon,
+      boolean hasCombatInstance,
+      boolean settlementDone,
+      boolean hasClearedSector,
+      boolean monstersCleared,
+      int combatHits) {}
+
+  private enum ClearAuthorization {
+    AUTHORIZED,
+    SOFT_REJECT,
+    HARD_REJECT_FAIL_SESSION
+  }
+
+  private record HuntingRewardResult(
+      boolean rewardGranted,
+      CharacterProgressionDao.Change progressionChange,
+      boolean goldGranted) {
+    private static HuntingRewardResult none() {
+      return new HuntingRewardResult(false, null, false);
+    }
+  }
+
+  private record HuntingEndOutcome(
+      boolean closed,
+      int endType,
+      boolean rewardGranted,
+      CharacterProgressionDao.Change progressionChange,
+      boolean goldGranted) {
+    private static HuntingEndOutcome rejected() {
+      return new HuntingEndOutcome(false, END_TYPE_FAIL, false, null, false);
+    }
+  }
 
   public static void useClock(Clock customClock) {
     clock = customClock == null ? Clock.systemUTC() : customClock;
@@ -282,14 +327,24 @@ public final class StageEventLimitStore {
       return;
     }
     long nowMs = clock.millis();
+    OnlineClearSnapshot clearSnapshot = captureOnlineClearSnapshot(clientSession);
     HuntingEndOutcome outcome = dao.runAtomic(true, conn -> {
       ensureSchema(conn);
       if (resolveAccountIdSafe(conn, clientSession, characterId) == UNRESOLVED_ACCOUNT_ID) {
-        return new HuntingEndOutcome(false, END_TYPE_FAIL, false);
+        return HuntingEndOutcome.rejected();
       }
-      return settleNpcHuntingEndAtomic(conn, characterId, clientSession, requestedEndType, nowMs);
+      return settleNpcHuntingEndAtomic(conn, characterId, clearSnapshot, requestedEndType, nowMs);
     });
     overrides.put("EndType", outcome.endType());
+    if (outcome.closed() && outcome.endType() == END_TYPE_CLEAR) {
+      dao.incrementProgressionLevel(characterId, "npc_hunting_clears", "DONE", 1);
+      if (outcome.progressionChange() != null && outcome.progressionChange().applied()) {
+        overrides.put(P12StockSaveBridge.PROGRESSION_SYNC_KEY, outcome.progressionChange());
+      }
+      if (outcome.goldGranted()) {
+        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      }
+    }
   }
 
   private static Packet unwrapRequestPacket(Session clientSession, int characterId, Packet packet) {
@@ -308,48 +363,122 @@ public final class StageEventLimitStore {
     }
   }
 
+  private static OnlineClearSnapshot captureOnlineClearSnapshot(Session clientSession) {
+    if (clientSession == null || clientSession.channel() == null) {
+      return new OnlineClearSnapshot(false, "", false, false, false, false, false, 0);
+    }
+    String rawStage = clientSession.currentStage();
+    String currentStage = rawStage == null ? "" : rawStage.trim();
+    boolean inCombatDungeon = isInCombatDungeon(clientSession);
+    StageRoom room = clientSession.stageRoom();
+    StageCombatState combat = room == null ? null : room.combat();
+    boolean settlementDone = combat != null && combat.settlementDone();
+    boolean onOwnerLane =
+        clientSession.channel().isRegistered() && clientSession.channel().eventLoop().inEventLoop();
+    int aliveCount = 0;
+    int pendingAliveCount = 0;
+    boolean trackedMonsters = false;
+    if (combat != null && onOwnerLane) {
+      aliveCount = combat.aliveSerials().length;
+      pendingAliveCount = combat.pendingAliveCount();
+      trackedMonsters = aliveCount > 0
+          || pendingAliveCount > 0
+          || !combat.monsterSerials().isEmpty()
+          || combat.sectorClassified() > 0;
+    }
+    String runId = clientSession.dungeonRunId();
+    boolean hasRunId = runId != null && !runId.isBlank();
+    boolean hasCombatInstance = combat != null && (trackedMonsters || hasRunId || settlementDone);
+    boolean hasClearedSector = !clientSession.clearedSectors().isEmpty();
+    boolean monstersCleared = onOwnerLane && aliveCount == 0 && pendingAliveCount == 0;
+    return new OnlineClearSnapshot(
+        true,
+        currentStage,
+        inCombatDungeon,
+        hasCombatInstance,
+        settlementDone,
+        hasClearedSector,
+        monstersCleared,
+        clientSession.combatHits());
+  }
+
   private static HuntingEndOutcome settleNpcHuntingEndAtomic(
       Connection conn,
       int characterId,
-      Session clientSession,
+      OnlineClearSnapshot clearSnapshot,
       int requestedEndType,
       long nowMs) throws SQLException {
     ActiveHuntingSession active = loadActiveHuntingSession(conn, characterId);
     if (active == null) {
-      return new HuntingEndOutcome(false, END_TYPE_FAIL, false);
+      return HuntingEndOutcome.rejected();
     }
     if (isHuntingSessionExpiredByTtl(active.startedAt(), nowMs)) {
       archiveHuntingSessionState(conn, characterId, STATE_EXPIRED, nowMs);
-      return new HuntingEndOutcome(false, END_TYPE_FAIL, false);
+      return HuntingEndOutcome.rejected();
     }
-    if (requestedEndType == END_TYPE_CLEAR
-        && !canAuthorizeHuntingClear(clientSession, active, nowMs)) {
-      return new HuntingEndOutcome(false, END_TYPE_FAIL, false);
+    if (requestedEndType == END_TYPE_CLEAR) {
+      ClearAuthorization auth = evaluateOnlineHuntingClear(clearSnapshot, active, nowMs);
+      if (auth == ClearAuthorization.HARD_REJECT_FAIL_SESSION) {
+        archiveHuntingSessionState(conn, characterId, STATE_FAILED, nowMs);
+        return HuntingEndOutcome.rejected();
+      }
+      if (auth == ClearAuthorization.SOFT_REJECT) {
+        if (recordSoftReject(characterId, active) > MAX_ONLINE_SOFT_REJECTS) {
+          archiveHuntingSessionState(conn, characterId, STATE_FAILED, nowMs);
+        }
+        return HuntingEndOutcome.rejected();
+      }
     }
     if (!archiveHuntingSessionState(conn, characterId, STATE_ENDED, nowMs)) {
-      return new HuntingEndOutcome(false, END_TYPE_FAIL, false);
+      return HuntingEndOutcome.rejected();
     }
     if (requestedEndType != END_TYPE_CLEAR) {
-      return new HuntingEndOutcome(true, requestedEndType, false);
+      return new HuntingEndOutcome(true, requestedEndType, false, null, false);
     }
-    boolean rewardGranted = grantHuntingClearRewardAtomic(conn, characterId, active, nowMs);
-    incrementProgressionLevelAtomic(conn, characterId, "npc_hunting_clears", "DONE", 1, nowMs);
-    return new HuntingEndOutcome(true, END_TYPE_CLEAR, rewardGranted);
+    HuntingRewardResult reward = grantHuntingClearRewardAtomic(conn, characterId, active, nowMs);
+    return new HuntingEndOutcome(
+        true, END_TYPE_CLEAR, reward.rewardGranted(), reward.progressionChange(), reward.goldGranted());
   }
 
-  private static boolean canAuthorizeHuntingClear(
-      Session clientSession, ActiveHuntingSession active, long nowMs) {
-    long elapsedMs = nowMs - active.startedAt();
-    if (elapsedMs < MIN_NPC_HUNTING_CLEAR_MS) {
-      return false;
+  private static ClearAuthorization evaluateOnlineHuntingClear(
+      OnlineClearSnapshot snapshot, ActiveHuntingSession active, long nowMs) {
+    if (!snapshot.online()) {
+      return ClearAuthorization.AUTHORIZED;
     }
-    if (clientSession == null || clientSession.channel() == null) {
-      return true;
+    if (snapshot.inCombatDungeon() && !active.stageKey().equals(snapshot.currentStage())) {
+      return ClearAuthorization.HARD_REJECT_FAIL_SESSION;
     }
-    return isInCombatDungeon(clientSession);
+    if (!snapshot.inCombatDungeon()) {
+      return ClearAuthorization.SOFT_REJECT;
+    }
+    if (nowMs - active.startedAt() < MIN_ONLINE_CLEAR_DURATION_MS) {
+      return ClearAuthorization.SOFT_REJECT;
+    }
+    if (!snapshot.hasCombatInstance()) {
+      return ClearAuthorization.AUTHORIZED;
+    }
+    boolean hasClearProof = snapshot.settlementDone()
+        || (snapshot.hasClearedSector() && snapshot.monstersCleared() && snapshot.combatHits() > 0);
+    return hasClearProof ? ClearAuthorization.AUTHORIZED : ClearAuthorization.SOFT_REJECT;
   }
 
-  private static boolean grantHuntingClearRewardAtomic(
+  private static int recordSoftReject(int characterId, ActiveHuntingSession active) {
+    SoftRejectCounter updated =
+        HUNTING_SOFT_REJECTS.compute(
+            characterId,
+            (key, existing) -> {
+              if (existing != null
+                  && existing.startedAt() == active.startedAt()
+                  && existing.stageKey().equals(active.stageKey())) {
+                return new SoftRejectCounter(
+                    active.stageKey(), active.startedAt(), existing.attempts() + 1);
+              }
+              return new SoftRejectCounter(active.stageKey(), active.startedAt(), 1);
+            });
+    return updated.attempts();
+  }
+
+  private static HuntingRewardResult grantHuntingClearRewardAtomic(
       Connection conn, int characterId, ActiveHuntingSession active, long nowMs)
       throws SQLException {
     LimitRule rule = loadRule(conn, active.stageKey());
@@ -359,10 +488,13 @@ public final class StageEventLimitStore {
     long goldGranted = BASE_HUNTING_CLEAR_GOLD * tier;
     if (!insertHuntingRewardLedger(
         conn, characterId, active.stageKey(), active.startedAt(), expGranted, goldGranted, nowMs)) {
-      return false;
+      return HuntingRewardResult.none();
     }
-    applyCharacterRewardDeltas(conn, characterId, expGranted, goldGranted);
-    return true;
+    String expEventKey = "npc_hunting:" + active.stageKey() + ":" + active.startedAt();
+    CharacterProgressionDao.Change progressionChange =
+        StageGradedRewardExp.applyInTx(conn, characterId, expEventKey, HUNTING_EXP_SOURCE, expGranted);
+    boolean goldUpdated = applyCharacterGoldDelta(conn, characterId, goldGranted);
+    return new HuntingRewardResult(true, progressionChange, goldUpdated);
   }
 
   private static boolean insertHuntingRewardLedger(
@@ -390,34 +522,38 @@ public final class StageEventLimitStore {
 
   private static void applyCharacterRewardDeltas(
       Connection conn, int characterId, long expDelta, long goldDelta) throws SQLException {
-    if (!tableExists(conn, "game_character")) {
-      return;
-    }
+    if (!tableExists(conn, "game_character")) return;
     boolean hasExp = hasTableColumn(conn, "game_character", "exp");
     boolean hasGold = hasTableColumn(conn, "game_character", "gold");
     if (hasExp && expDelta > 0L) {
-      updateCharacterColumn(
-          conn,
+      updateCharacterColumn(conn,
           "UPDATE game_character SET exp = exp + ? WHERE id = ? AND exp + ? <= 2147483647",
-          expDelta,
-          characterId);
+          expDelta, characterId);
     }
     if (hasGold && goldDelta > 0L) {
-      updateCharacterColumn(
-          conn,
+      updateCharacterColumn(conn,
           "UPDATE game_character SET gold = gold + ? WHERE id = ? AND gold + ? <= 2147483647",
-          goldDelta,
-          characterId);
+          goldDelta, characterId);
     }
   }
 
-  private static void updateCharacterColumn(
+  private static boolean applyCharacterGoldDelta(
+      Connection conn, int characterId, long goldDelta) throws SQLException {
+    if (goldDelta <= 0L || !tableExists(conn, "game_character") || !hasTableColumn(conn, "game_character", "gold")) {
+      return false;
+    }
+    return updateCharacterColumn(
+            conn, "UPDATE game_character SET gold = gold + ? WHERE id = ? AND gold + ? <= 2147483647", goldDelta, characterId)
+        > 0;
+  }
+
+  private static int updateCharacterColumn(
       Connection conn, String sql, long delta, int characterId) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, delta);
       ps.setInt(2, characterId);
       ps.setLong(3, delta);
-      ps.executeUpdate();
+      return ps.executeUpdate();
     }
   }
 
@@ -627,7 +763,11 @@ public final class StageEventLimitStore {
       ps.setString(1, targetState);
       ps.setLong(2, nowMs);
       ps.setInt(3, characterId);
-      return ps.executeUpdate() == 1;
+      boolean archived = ps.executeUpdate() == 1;
+      if (archived) {
+        HUNTING_SOFT_REJECTS.remove(characterId);
+      }
+      return archived;
     }
   }
 
@@ -693,6 +833,7 @@ public final class StageEventLimitStore {
       ps.setLong(3, nowMs);
       ps.executeUpdate();
     }
+    HUNTING_SOFT_REJECTS.remove(characterId);
   }
 
   private static Map<String, Integer> loadPeriodUsage(

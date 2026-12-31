@@ -39,6 +39,7 @@ public final class P12StockSaveBridge {
   public static final String STOCK_ITEMS_SYNC_KEY = "_p12StockItemsSync";
   public static final String STOCK_REBUY_VENDOR_SYNC_KEY = "_p12StockRebuyVendorSync";
   public static final String PROGRESSION_SYNC_KEY = "_p12ProgressionSync";
+  public static final String WEAR_SYNC_KEY = "__wear_sync";
   static final long PET_ADOPT_GOLD_COST = 500L;
   static final long JEWEL_UPGRADE_GOLD_COST = 250L;
 

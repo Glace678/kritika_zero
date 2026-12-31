@@ -170,7 +170,8 @@ public final class RoleBusinessFrames {
               "QuickSlots",
               this.panels.quickSlots(inputSnapshot),
               "AvatarQuickSlots",
-              List.of(),
+              RoleCreatedProjection.avatarQuickSlots(
+                  this.ctx.database(), inputSnapshot.character().id()),
               "DamageFontInfo",
               List.of());
       case 62307 ->

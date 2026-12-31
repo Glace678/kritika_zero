@@ -12,6 +12,8 @@ import org.jfzr.feature.FeatureDb;
 
 final class EquipmentIdentificationValues {
   static final String SOURCE = "p3:SDB-identify";
+  private static final String MONSTER_LOOT_SOURCE = "monster-loot";
+  private static final String RANDOM_EQUIPMENT_SRC = "Item/Equipment_Random.xml";
   private static final Set<String> WEAPON_PARTS = Set.of("MAIN_WEAPON", "SUB_WEAPON");
   private static final Set<String> ARMOR_PARTS =
       Set.of("HEAD", "UPPER", "LOWER", "HAND", "FOOT", "BACK", "WAIST", "SHOULDER");
@@ -46,12 +48,20 @@ final class EquipmentIdentificationValues {
   private EquipmentIdentificationValues() {}
 
   static Base read(Connection connection, long owner, long instance) throws SQLException {
-    boolean hasCategory = TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_EquipCategory");
-    String categoryCol = hasCategory ? ",i.EquipInfo_EquipCategory" : ",''";
+    String categoryCol = TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_EquipCategory")
+        ? ",i.EquipInfo_EquipCategory" : ",''";
+    String srcFileCol = TradeModels.columnExists(connection, "ItemInfo", "src_file")
+        ? ",i.src_file" : ",''";
+    String itemLevelCol = TradeModels.columnExists(connection, "ItemInfo", "ItemLevel")
+        ? ",CAST(i.ItemLevel AS INTEGER)" : ",0";
+    String invGradeCol = TradeModels.columnExists(connection, "character_inventory", "grade")
+        ? ",v.grade" : ",''";
+    String itemGradeCol = TradeModels.columnExists(connection, "ItemInfo", "Grade")
+        ? ",i.Grade" : ",''";
     String sql =
         "SELECT i.EquipInfo_Identified,v.option_choice,i.EquipInfo_Status_key,"
             + "i.EquipInfo_Status_value,d.attack_power,i.EquipInfo_SpecificIdentifyTableId"
-            + categoryCol
+            + categoryCol + srcFileCol + ",v.item_id" + itemLevelCol + invGradeCol + itemGradeCol
             + " FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id"
             + " LEFT JOIN item_detail d ON d.equip_id=i.row_id"
             + " WHERE v.character_id=? AND v.id=?";
@@ -62,19 +72,33 @@ final class EquipmentIdentificationValues {
         if (!rows.next()) {
           throw new SQLException("Missing equipment identification source");
         }
-        var stats = baseStats(rows.getString(3), rows.getString(4));
+        String statusKey = rows.getString(3);
+        var stats = baseStats(statusKey, rows.getString(4));
         if (rows.getObject(5) instanceof Number attack) {
           stats.put("AttackPower", attack.doubleValue());
         }
+        String flag = rows.getString(1);
+        String known = rows.getString(2);
         String specificId = trimOrEmpty(rows.getString(6));
         String equipCategory = trimOrEmpty(rows.getString(7));
-        var first = new Base(rows.getString(1), rows.getString(2), stats, specificId, equipCategory);
+        String srcFile = trimOrEmpty(rows.getString(8));
+        String itemId = trimOrEmpty(rows.getString(9));
+        int itemLevel = rows.getInt(10);
+        String grade = firstNonBlank(rows.getString(11), rows.getString(12));
         if (rows.next()) {
           throw new SQLException("Ambiguous equipment identification source");
         }
-        return first;
+        if (RANDOM_EQUIPMENT_SRC.equals(srcFile) && trimOrEmpty(statusKey).isEmpty()) {
+          mergeRandomTemplateBaseStats(connection, itemId, grade, itemLevel, stats);
+        }
+        return new Base(flag, known, stats, specificId, equipCategory);
       }
     }
+  }
+
+  private static String firstNonBlank(String primary, String fallback) {
+    String first = trimOrEmpty(primary);
+    return first.isEmpty() ? trimOrEmpty(fallback) : first;
   }
 
   private static String trimOrEmpty(String text) {
@@ -307,10 +331,12 @@ final class EquipmentIdentificationValues {
 
   private static Map<String, Double> baseStats(String keyList, String valueList) {
     var stats = new HashMap<String, Double>();
-    if (keyList == null && valueList == null) {
+    boolean blankKey = keyList == null || keyList.isBlank();
+    boolean blankVal = valueList == null || valueList.isBlank();
+    if (blankKey && blankVal) {
       return stats;
     }
-    if (keyList == null || valueList == null) {
+    if (blankKey || blankVal) {
       throw new IllegalArgumentException("Invalid base stats");
     }
     String[] names = keyList.split("\\|"), amounts = valueList.split("\\|");
@@ -371,18 +397,186 @@ final class EquipmentIdentificationValues {
       Connection connection, long instanceId, Map<String, Double> resolvedValues)
       throws SQLException {
     clearOldValues(connection, instanceId);
+    Map<String, Double> templateBase = loadRandomTemplateBaseForInstance(connection, instanceId);
     for (var currentEntry : resolvedValues.entrySet()) {
       double finalValue = currentEntry.getValue();
       if (!Double.isFinite(finalValue)) {
         throw new IllegalArgumentException("Invalid resolved status");
       }
-      // Do not replace a status owned by an independent subsystem; the transaction rolls back
-      // on conflict.
+      // Replace colliding monster-loot template base rows atomically, while keeping conflicts
+      // with other independent subsystems fatal so the transaction rolls back.
+      EconomyTransaction.change(
+          connection,
+          "DELETE FROM equipment_instance_status WHERE instance_id=? AND kind='STATUS' AND status_key=? AND source=?",
+          instanceId, currentEntry.getKey(), MONSTER_LOOT_SOURCE);
       if (EconomyTransaction.change(
               connection,
               "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) VALUES(?,'STATUS',?,?,?)",
               instanceId, currentEntry.getKey(), finalValue, SOURCE) != 1) {
         throw new SQLException("Identification status not persisted");
+      }
+    }
+    restoreMissingTemplateBaseStatuses(connection, instanceId, templateBase, resolvedValues);
+  }
+
+  private static void restoreMissingTemplateBaseStatuses(
+      Connection connection,
+      long instanceId,
+      Map<String, Double> templateBase,
+      Map<String, Double> resolvedValues)
+      throws SQLException {
+    for (var entry : templateBase.entrySet()) {
+      if (resolvedValues.containsKey(entry.getKey()) || !Double.isFinite(entry.getValue())) {
+        continue;
+      }
+      EconomyTransaction.change(
+          connection,
+          "INSERT OR IGNORE INTO equipment_instance_status(instance_id,kind,status_key,value,source)"
+              + " VALUES(?,'STATUS',?,?,?)",
+          instanceId, entry.getKey(), entry.getValue(), MONSTER_LOOT_SOURCE);
+    }
+  }
+
+  private static void mergeRandomTemplateBaseStats(
+      Connection connection, String itemId, String grade, int itemLevel, Map<String, Double> stats)
+      throws SQLException {
+    var resolvedBase = loadRandomTemplateStatuses(connection, itemId, grade);
+    for (var entry : resolvedBase.entrySet()) {
+      if (stats.containsKey(entry.getKey())) {
+        continue;
+      }
+      double factor = statusFactor(connection, itemLevel, entry.getKey());
+      double unscaled = factor > 0.0 && Double.isFinite(factor)
+          ? entry.getValue() / factor : entry.getValue();
+      if (Double.isFinite(unscaled)) {
+        stats.put(entry.getKey(), unscaled);
+      }
+    }
+  }
+
+  private static Map<String, Double> loadRandomTemplateBaseForInstance(
+      Connection connection, long instanceId) throws SQLException {
+    if (!TradeModels.columnExists(connection, "ItemInfo", "src_file")
+        || !tableExists(connection, "stage_settlement_template_status")) {
+      return Map.of();
+    }
+    String invGradeCol = TradeModels.columnExists(connection, "character_inventory", "grade")
+        ? "v.grade" : "''";
+    String itemGradeCol = TradeModels.columnExists(connection, "ItemInfo", "Grade")
+        ? "i.Grade" : "''";
+    String statusKeyCol = TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_Status_key")
+        ? "i.EquipInfo_Status_key" : "''";
+    String sql =
+        "SELECT v.item_id," + invGradeCol + "," + itemGradeCol + ",i.src_file," + statusKeyCol
+            + " FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id"
+            + " WHERE v.id=?";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, instanceId);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return Map.of();
+        }
+        String srcFile = trimOrEmpty(rows.getString(4));
+        String statusKey = trimOrEmpty(rows.getString(5));
+        if (!RANDOM_EQUIPMENT_SRC.equals(srcFile) || !statusKey.isEmpty()) {
+          return Map.of();
+        }
+        String grade = firstNonBlank(rows.getString(2), rows.getString(3));
+        return loadRandomTemplateStatuses(connection, trimOrEmpty(rows.getString(1)), grade);
+      }
+    }
+  }
+
+  private static Map<String, Double> loadRandomTemplateStatuses(
+      Connection connection, String itemId, String grade) throws SQLException {
+    if (itemId.isEmpty() || grade.isEmpty()
+        || !tableExists(connection, "stage_settlement_template_status")
+        || !tableExists(connection, "ItemGrade")
+        || !tableExists(connection, "equipment_level_status")) {
+      return Map.of();
+    }
+    String sql =
+        "SELECT t.status_key,t.weight,l.factor,"
+            + "CAST(i.ItemLevel AS INTEGER)+CAST(g.BonusItemLevel AS INTEGER)"
+            + " FROM stage_settlement_template_status t"
+            + " JOIN ItemInfo i ON i.Id=t.item_id AND i.src_file='Item/Equipment_Random.xml'"
+            + " JOIN ItemGrade g ON g.Id=? AND g.src_file='Item/ItemGrade.xml'"
+            + " LEFT JOIN equipment_level_status l ON l.status_key=t.status_key"
+            + " AND l.level=CAST(i.ItemLevel AS INTEGER)+CAST(g.BonusItemLevel AS INTEGER)"
+            + " WHERE t.item_id=?";
+    var resolved = new LinkedHashMap<String, Double>();
+    try (var query = connection.prepareStatement(sql)) {
+      query.setString(1, grade);
+      query.setString(2, itemId);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          addResolvedTemplateRow(connection, rows, resolved);
+        }
+      }
+    }
+    return resolved;
+  }
+
+  private static void addResolvedTemplateRow(
+      Connection connection, ResultSet row, Map<String, Double> target) throws SQLException {
+    String statusKey = row.getString(1);
+    double weight = row.getDouble(2);
+    double factor = row.getDouble(3);
+    if (row.wasNull()) {
+      Double fallback = resolveTemplateFactorFallback(connection, statusKey, row.getInt(4));
+      if (fallback == null) {
+        return;
+      }
+      factor = fallback;
+    }
+    double value = weight * factor;
+    if (Double.isFinite(value)) {
+      target.put(statusKey, value);
+    }
+  }
+
+  private static Double resolveTemplateFactorFallback(
+      Connection connection, String statusKey, int effectiveLevel) throws SQLException {
+    if ("AttackPower".equals(statusKey) && tableExists(connection, "item_status_by_level")) {
+      Double attack = querySingleFiniteDouble(
+          connection,
+          "SELECT attack_power FROM item_status_by_level WHERE level<=? ORDER BY level DESC LIMIT 1",
+          effectiveLevel, null);
+      if (attack != null) {
+        return attack;
+      }
+    }
+    return querySingleFiniteDouble(
+        connection,
+        "SELECT factor FROM equipment_level_status WHERE status_key=? AND level<=? ORDER BY level DESC LIMIT 1",
+        effectiveLevel, statusKey);
+  }
+
+  private static Double querySingleFiniteDouble(
+      Connection connection, String sql, int level, String statusKey) throws SQLException {
+    try (var query = connection.prepareStatement(sql)) {
+      if (statusKey != null) {
+        query.setString(1, statusKey);
+        query.setInt(2, level);
+      } else {
+        query.setInt(1, level);
+      }
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        double value = rows.getDouble(1);
+        return !rows.wasNull() && Double.isFinite(value) ? value : null;
+      }
+    }
+  }
+
+  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?")) {
+      query.setString(1, tableName);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
       }
     }
   }

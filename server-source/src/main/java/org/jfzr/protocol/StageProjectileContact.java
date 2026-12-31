@@ -62,6 +62,7 @@ final class StageProjectileContact {
   }
 
   private static final class ContactLedger {
+    long entryGeneration;
     final Map<CastKey, CastRecord> casts =
         new LinkedHashMap<>(16, 0.75f, true) {
           @Override
@@ -72,6 +73,18 @@ final class StageProjectileContact {
     int meleePlayerSerial;
     long meleeWindowStartNanos;
     int meleeWindowHits;
+
+    ContactLedger(long entryGeneration) {
+      this.entryGeneration = entryGeneration;
+    }
+
+    void resetSector(long nextGeneration) {
+      entryGeneration = nextGeneration;
+      casts.clear();
+      meleePlayerSerial = 0;
+      meleeWindowStartNanos = 0L;
+      meleeWindowHits = 0;
+    }
   }
 
   static int onHitReport(StageCombatState room,
@@ -355,8 +368,20 @@ final class StageProjectileContact {
   }
 
   private static ContactLedger ledgerFor(StageCombatState room) {
+    ContactLedger ledger;
     synchronized (LEDGERS) {
-      return LEDGERS.computeIfAbsent(room, unused -> new ContactLedger());
+      ledger = LEDGERS.computeIfAbsent(room, r -> new ContactLedger(r.sectors.entryGeneration));
+    }
+    synchronized (ledger) {
+      syncLedgerGeneration(room, ledger);
+    }
+    return ledger;
+  }
+
+  private static void syncLedgerGeneration(StageCombatState room, ContactLedger ledger) {
+    long generation = room.sectors.entryGeneration;
+    if (ledger.entryGeneration != generation) {
+      ledger.resetSector(generation);
     }
   }
 
@@ -381,6 +406,7 @@ final class StageProjectileContact {
     Vec targetPos = rawPosition(clientSession.lootPosition(npcSerial));
     ContactLedger ledger = ledgerFor(room);
     synchronized (ledger) {
+      syncLedgerGeneration(room, ledger);
       if (skill == null) {
         return verifyUnregisteredMelee(room, clientSession, targetSerial, origin, targetPos, ledger, now);
       }
@@ -673,10 +699,8 @@ final class StageProjectileContact {
         fromPlayer
             && willApplyMonsterDamage(
                 room, clientSession, targetSerial, attackerSerial, authoritativeDamage);
-    org.jfzr.combat.ToughnessEngine.Snapshot toughnessBefore = null;
     org.jfzr.combat.ToughnessEngine.Snapshot toughnessAfter = null;
     if (applyToughness) {
-      toughnessBefore = room.toughness.snapshot(npcSerial, now);
       room.toughness.accepted(npcSerial, skill, authoritativeDamage, back, now);
       toughnessAfter = room.toughness.snapshot(npcSerial, now);
     }
@@ -689,8 +713,7 @@ final class StageProjectileContact {
     if (fromPlayer) {
       toughnessBroken =
           (toughnessAfter != null && toughnessAfter.broken()) || isBroken(room, npcSerial, now);
-      emitToughnessEdgeAndCleanup(
-          room, npcSerial, toughnessBefore, toughnessAfter, remainingHealth, sendPacket);
+      emitToughnessEdgeAndCleanup(room, npcSerial, toughnessAfter, remainingHealth, sendPacket);
       StageCombatCoordinator.recordPlayerHit(room, now);
       if (remainingHealth == 0.0) {
         StageCombatCoordinator.updateNpcCounterWindow(room, npcSerial, false, 0L);
@@ -773,19 +796,18 @@ final class StageProjectileContact {
   private static void emitToughnessEdgeAndCleanup(
       StageCombatState room,
       int npcSerial,
-      org.jfzr.combat.ToughnessEngine.Snapshot before,
       org.jfzr.combat.ToughnessEngine.Snapshot after,
       double remainingHealth,
       BiConsumer<Integer, byte[]> sendPacket) {
-    boolean breakEdge = (before == null || !before.broken()) && after != null && after.broken();
-    if (sendPacket != null && after != null && (breakEdge || remainingHealth == 0.0)) {
+    if (remainingHealth != 0.0) {
+      return;
+    }
+    if (sendPacket != null && after != null) {
       for (Packet frame : org.jfzr.combat.CombatFeedbackSync.frames(after)) {
         sendPacket.accept(frame.opcode(), frame.body());
       }
     }
-    if (remainingHealth == 0.0) {
-      room.toughness.remove(npcSerial);
-    }
+    room.toughness.remove(npcSerial);
   }
 
   static int onPlayerStatusDelta(StageCombatState room,

@@ -29,13 +29,51 @@ final class Phase9WirePetGarden {
               + "pet_id TEXT NOT NULL,"
               + "pet_serial INTEGER NOT NULL,"
               + "repeat_count INTEGER NOT NULL DEFAULT 0 CHECK(repeat_count>=0),"
+              + "account_id INTEGER NOT NULL DEFAULT 0,"
               + "PRIMARY KEY(owner,slot),"
               + "UNIQUE(owner,pet_id))");
+      if (!columnExists(connection, "p9_explore_pet_binding", "account_id")) {
+        statement.execute(
+            "ALTER TABLE p9_explore_pet_binding ADD COLUMN account_id INTEGER NOT NULL DEFAULT 0");
+      }
+      if (columnExists(connection, "p9_explore_pet_binding", "owner")
+          && tableExists(connection, "game_character")
+          && columnExists(connection, "game_character", "account_id")) {
+        statement.execute(
+            "UPDATE p9_explore_pet_binding"
+                + " SET account_id=COALESCE("
+                + "(SELECT account_id FROM game_character WHERE id=p9_explore_pet_binding.owner),0)"
+                + " WHERE account_id=0");
+      }
+      if (columnExists(connection, "p9_explore_pet_binding", "pet_id")) {
+        statement.execute(
+            "DELETE FROM p9_explore_pet_binding"
+                + " WHERE account_id>0 AND rowid NOT IN ("
+                + "SELECT min(rowid) FROM p9_explore_pet_binding"
+                + " WHERE account_id>0 GROUP BY account_id,pet_id)");
+        statement.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_p9_explore_account_pet"
+                + " ON p9_explore_pet_binding(account_id,pet_id) WHERE account_id>0");
+      }
     }
   }
 
-  private static List<String> listAvailablePets(Connection connection, long owner)
-      throws SQLException {
+  private static long resolveAccountId(Connection connection, long owner) throws SQLException {
+    if (!tableExists(connection, "game_character")
+        || !columnExists(connection, "game_character", "account_id")) {
+      return 0L;
+    }
+    long accountId =
+        one(connection, "SELECT coalesce(account_id,0) FROM game_character WHERE id=?", owner);
+    return Math.max(0L, accountId);
+  }
+
+  private static List<String> listAvailablePets(Connection connection, long owner) throws SQLException {
+    String one = pickAvailablePet(connection, owner);
+    return one == null || one.isBlank() ? List.of() : List.of(one);
+  }
+
+  private static String pickAvailablePet(Connection connection, long owner) throws SQLException {
     StringBuilder sql =
         new StringBuilder(
             "SELECT c.collection_id FROM p4_account_collection c"
@@ -43,7 +81,8 @@ final class Phase9WirePetGarden {
                 + " AND c.account_id=(SELECT account_id FROM game_character WHERE id=?)"
                 + " AND NOT EXISTS("
                 + "SELECT 1 FROM p9_explore_pet_binding b"
-                + " WHERE b.owner=? AND b.pet_id=c.collection_id)");
+                + " WHERE b.pet_id=c.collection_id"
+                + " AND (b.owner=? OR (b.account_id>0 AND b.account_id=c.account_id)))");
     List<Object> params = new ArrayList<>();
     params.add(owner);
     params.add(owner);
@@ -76,7 +115,7 @@ final class Phase9WirePetGarden {
         }
       }
     }
-    return pets;
+    return pets.isEmpty() ? null : pets.getFirst();
   }
 
   private static PetCandidate selectPetForArea(
@@ -149,18 +188,21 @@ final class Phase9WirePetGarden {
     long serial = selected.serial();
     int petLevel = selected.level();
     long ready = Math.addExact(now, game.expeditionSeconds(tier));
+    long accountId = resolveAccountId(connection, owner);
     require(
         exec(connection, "INSERT OR IGNORE INTO p9_explore VALUES(?,?,?,?)", owner, slot, tier, ready)
             == 1);
     require(
         exec(
                 connection,
-                "INSERT OR IGNORE INTO p9_explore_pet_binding(owner,slot,pet_id,pet_serial,repeat_count)"
-                    + " VALUES(?,?,?,?,0)",
+                "INSERT OR IGNORE INTO p9_explore_pet_binding"
+                    + "(owner,slot,pet_id,pet_serial,repeat_count,account_id)"
+                    + " VALUES(?,?,?,?,0,?)",
                 owner,
                 slot,
                 petId,
-                serial)
+                serial,
+                accountId)
             == 1);
     if (tableExists(connection, "p9_pet_repeat")) {
       exec(connection, "DELETE FROM p9_pet_repeat WHERE owner=? AND slot=?", owner, slot);
@@ -237,19 +279,22 @@ final class Phase9WirePetGarden {
       throws Exception {
     long next = Math.addExact(ctx.now, ctx.game.expeditionSeconds(tier));
     int nextRepeatCount = Math.addExact(binding.repeatCount(), 1);
+    long accountId = resolveAccountId(connection, ctx.owner);
     require(
         exec(connection, "INSERT INTO p9_explore VALUES(?,?,?,?)", ctx.owner, slot, tier, next)
             == 1);
     require(
         exec(
                 connection,
-                "INSERT INTO p9_explore_pet_binding(owner,slot,pet_id,pet_serial,repeat_count)"
-                    + " VALUES(?,?,?,?,?)",
+                "INSERT OR IGNORE INTO p9_explore_pet_binding"
+                    + "(owner,slot,pet_id,pet_serial,repeat_count,account_id)"
+                    + " VALUES(?,?,?,?,?,?)",
                 ctx.owner,
                 slot,
                 binding.petId(),
                 binding.petSerial(),
-                nextRepeatCount)
+                nextRepeatCount,
+                accountId)
             == 1);
     ctx.data.recordPet(
         new Phase9ResponseData.Pet(
@@ -392,28 +437,39 @@ final class Phase9WirePetGarden {
 
   static int claimPetStorage(Phase9Expansion ctx, Connection connection, Phase9Wire.Request request)
       throws Exception {
+    long oid = request.oid(0);
     String item =
         Phase9Expansion.text(
             connection,
             "SELECT kind FROM p9_pet_storage WHERE oid=? AND owner=?",
-            request.oid(0),
+            oid,
             ctx.owner);
     int n =
         (int)
             one(
                 connection,
                 "SELECT n FROM p9_pet_storage WHERE oid=? AND owner=?",
-                request.oid(0),
+                oid,
                 ctx.owner);
     require(
         exec(
                 connection,
                 "DELETE FROM p9_pet_storage WHERE oid=? AND owner=?",
-                request.oid(0),
+                oid,
                 ctx.owner)
             == 1);
     if (request.i(1) == 1) {
-      ctx.game.credit(connection, item, n);
+      HomesteadInventoryBridge.grantSingleSourceItem(
+          connection,
+          ctx.game,
+          ctx.owner,
+          item,
+          n,
+          "MATERIAL_TAB",
+          "HIGH",
+          "pet_storage:" + ctx.owner + ":" + oid,
+          "宠物仓库领取",
+          "背包空间不足，宠物仓库物品已通过系统邮件发送。");
     }
 
     return n;

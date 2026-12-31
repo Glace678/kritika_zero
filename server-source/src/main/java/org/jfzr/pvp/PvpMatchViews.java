@@ -1120,37 +1120,113 @@ final class PvpMatchViews {
     }
   }
 
+  static String playerChannel(P12WaveStateDao dao, int characterId) {
+    if (dao == null || characterId <= 0) {
+      return "PVP_CH_1";
+    }
+    try (Connection conn = dao.database().open()) {
+      return PvpMatchStore.readPlayerChannelId(conn, characterId);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to read PvP player channel", failure);
+    }
+  }
+
   static List<ChannelView> listChannels(P12WaveStateDao dao) {
     if (dao == null) {
       return List.of(new ChannelView("PVP_CH_1", 1, 0, 0, DEFAULT_CHANNEL_MAX_PLAYERS));
     }
     try (Connection conn = dao.database().open()) {
-      if (!PvpMatchService.hasTable(conn, "pvp_room")
-          || !PvpMatchService.hasTable(conn, "pvp_room_member")) {
+      boolean hasRooms = PvpMatchService.hasTable(conn, "pvp_room")
+          && PvpMatchService.hasTable(conn, "pvp_room_member");
+      boolean hasChannels = PvpMatchService.hasTable(conn, "pvp_player_channel");
+      if (!hasRooms && !hasChannels) {
         return List.of(new ChannelView("PVP_CH_1", 1, 0, 0, DEFAULT_CHANNEL_MAX_PLAYERS));
       }
-      Set<String> cols = PvpMatchStore.existingColumns(conn, "pvp_room");
-      String channelExpr = cols.contains("channel_id") ? "r.channel_id" : "'PVP_CH_1'";
-      String sql = "SELECT " + channelExpr + " AS ch_id, COUNT(DISTINCT r.room_serial), "
-          + "COUNT(m.character_id) FROM pvp_room r "
-          + "LEFT JOIN pvp_room_member m ON m.room_serial=r.room_serial "
-          + "WHERE r.state IN ('WAITING','PLAYING') GROUP BY ch_id ORDER BY ch_id ASC";
-      List<ChannelView> result = new ArrayList<>();
-      try (PreparedStatement ps = conn.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
-        int ordinal = 1;
-        while (rs.next()) {
-          String chId = rs.getString(1);
-          String safeId = chId == null || chId.isBlank() ? "PVP_CH_" + ordinal : chId;
-          result.add(new ChannelView(safeId, ordinal++, rs.getInt(3), rs.getInt(2),
-              DEFAULT_CHANNEL_MAX_PLAYERS));
-        }
+      var channelNumbers = new java.util.LinkedHashMap<String, Integer>();
+      var channelPlayers = new java.util.LinkedHashMap<String, Set<Integer>>();
+      var channelRooms = new java.util.LinkedHashMap<String, Integer>();
+      if (hasChannels) {
+        collectChannelPlayers(conn, channelNumbers, channelPlayers);
       }
-      if (result.isEmpty()) {
-        result.add(new ChannelView("PVP_CH_1", 1, 0, 0, DEFAULT_CHANNEL_MAX_PLAYERS));
+      if (hasRooms) {
+        collectRoomChannels(conn, channelNumbers, channelPlayers, channelRooms);
       }
+      if (channelNumbers.isEmpty()) {
+        return List.of(new ChannelView("PVP_CH_1", 1, 0, 0, DEFAULT_CHANNEL_MAX_PLAYERS));
+      }
+      List<ChannelView> result = new ArrayList<>(channelNumbers.size());
+      for (Map.Entry<String, Integer> entry : channelNumbers.entrySet()) {
+        String chId = entry.getKey();
+        int players = channelPlayers.getOrDefault(chId, Set.of()).size();
+        int rooms = channelRooms.getOrDefault(chId, 0);
+        result.add(new ChannelView(chId, entry.getValue(), players, rooms, DEFAULT_CHANNEL_MAX_PLAYERS));
+      }
+      result.sort((a, b) -> {
+        int cmp = Integer.compare(a.channelNumber(), b.channelNumber());
+        return cmp != 0 ? cmp : a.channelId().compareTo(b.channelId());
+      });
       return List.copyOf(result);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to list PvP channels", failure);
+    }
+  }
+
+  private static void collectChannelPlayers(
+      Connection conn, Map<String, Integer> channelNumbers, Map<String, Set<Integer>> channelPlayers)
+      throws SQLException {
+    String sql = "SELECT channel_id, channel_number, character_id FROM pvp_player_channel";
+    try (PreparedStatement ps = conn.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        String chId = rs.getString(1);
+        String safeId = chId == null || chId.isBlank() ? "PVP_CH_1" : chId;
+        int chNum = Math.max(1, rs.getInt(2));
+        channelNumbers.putIfAbsent(safeId, chNum);
+        channelPlayers.computeIfAbsent(safeId, k -> new HashSet<>()).add(rs.getInt(3));
+      }
+    }
+  }
+
+  private static void collectRoomChannels(
+      Connection conn, Map<String, Integer> channelNumbers,
+      Map<String, Set<Integer>> channelPlayers, Map<String, Integer> channelRooms)
+      throws SQLException {
+    Set<String> cols = PvpMatchStore.existingColumns(conn, "pvp_room");
+    String channelExpr = cols.contains("channel_id") ? "r.channel_id" : "'PVP_CH_1'";
+    String sql = "SELECT " + channelExpr + " AS ch_id, r.room_serial, m.character_id "
+        + "FROM pvp_room r LEFT JOIN pvp_room_member m ON m.room_serial=r.room_serial "
+        + "WHERE r.state IN ('WAITING','PLAYING')";
+    var seenRooms = new java.util.LinkedHashMap<String, Set<Integer>>();
+    try (PreparedStatement ps = conn.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        String chId = rs.getString(1);
+        String safeId = chId == null || chId.isBlank() ? "PVP_CH_1" : chId;
+        channelNumbers.putIfAbsent(safeId, parseChannelNumberFromId(safeId));
+        seenRooms.computeIfAbsent(safeId, k -> new HashSet<>()).add(rs.getInt(2));
+        int charId = rs.getInt(3);
+        if (!rs.wasNull() && charId > 0) {
+          channelPlayers.computeIfAbsent(safeId, k -> new HashSet<>()).add(charId);
+        }
+      }
+    }
+    for (Map.Entry<String, Set<Integer>> e : seenRooms.entrySet()) {
+      channelRooms.put(e.getKey(), e.getValue().size());
+    }
+  }
+
+  private static int parseChannelNumberFromId(String channelId) {
+    int end = channelId.length();
+    int start = end;
+    while (start > 0 && Character.isDigit(channelId.charAt(start - 1))) {
+      start--;
+    }
+    if (start == end) {
+      return 1;
+    }
+    try {
+      int parsed = Integer.parseInt(channelId.substring(start, end));
+      return parsed > 0 ? parsed : 1;
+    } catch (NumberFormatException ignored) {
+      return 1;
     }
   }
 

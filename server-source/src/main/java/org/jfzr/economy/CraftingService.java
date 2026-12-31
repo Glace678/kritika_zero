@@ -269,10 +269,10 @@ public final class CraftingService {
           int level;
           try (var findGameCharacter =
               connection.prepareStatement(
-                  """
-                    SELECT ch.level,s.Id FROM game_character ch JOIN FixedNpcInfo f ON f.Id=? AND f.Shop_table='ShopInfo'
-                    JOIN ShopInfo s ON s.row_id=f.Shop_row_id AND s.IsCanonical=1 WHERE ch.id=?
-                    GROUP BY ch.level,s.Id""")) {
+                  "SELECT ch.level,s.Id FROM game_character ch JOIN FixedNpcInfo f ON f.Id=? AND f.Shop_table='ShopInfo' "
+                      + "JOIN ShopInfo s ON s.row_id=f.Shop_row_id AND s.IsCanonical=1 WHERE ch.id=?"
+                      + EconomyTransaction.activeCharacterClause(connection, "ch")
+                      + " GROUP BY ch.level,s.Id")) {
             findGameCharacter.setString(1, fixedNpc);
             findGameCharacter.setLong(2, owner);
             try (var rows = findGameCharacter.executeQuery()) {

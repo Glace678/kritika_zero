@@ -13,9 +13,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.AccountDao;
+import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.game.GameContext;
 import org.jfzr.protocol.RoleOtherPlayerNativeCodec;
 import org.jfzr.protocol.RolePartialNativeCodec;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class CharacterAppearanceRegression {
   private static int checks;
@@ -31,6 +37,8 @@ public final class CharacterAppearanceRegression {
       testWardrobeStatusBonuses(work.resolve("wardrobe.db"));
       testDyePointServiceAndRollback(work.resolve("dye.db"), catalog);
       testDyeExpireTimeFiltering(work.resolve("dye-expire.db"), catalog);
+
+      testWearSyncSelectedActiveGuard(work.resolve("wear-sync.db"));
       testCharacterAppearanceServiceAndWire(work.resolve("service.db"), catalog);
       testPresetPersistenceAndAtomicRestore(work, catalog);
       System.out.println("PASS CharacterAppearanceRegression checks=" + checks);
@@ -263,6 +271,9 @@ public final class CharacterAppearanceRegression {
           () -> DyePointService.applyChanges(db, 1L, List.of(new AvatarDyes.Change(1, 4, Map.of(0, 1)))),
           "non-dyeable item rejected");
       require(DyePointService.balanceForCharacter(db, 1L) == 7, "balance untouched after rejected dyes");
+
+      verifyNullMetadataDyeSafety(db);
+      verifySoftDeletedCharacterDyeBlocked(db);
     }
   }
 
@@ -334,6 +345,141 @@ public final class CharacterAppearanceRegression {
         require(AvatarDyes.palette(db, id).equals(Map.of(0, 1)), "valid item " + id + " persisted in p3_dye");
       }
     }
+  }
+
+  private static void verifyNullMetadataDyeSafety(Database db) throws Exception {
+    sql(db,
+        "UPDATE account_dye_point SET points=50 WHERE account_id=1",
+        "INSERT INTO ItemInfo VALUES"
+            + "(11,'NullMetaHat',NULL,'true',NULL,'','','',''),"
+            + "(12,'BannedHat',NULL,'true',NULL,'','','',''),"
+            + "(13,'   ',NULL,'true',NULL,'','','','')",
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_row_id,item_id,tab,equipped)"
+            + " VALUES(511,1,0,-1,511,11,'NullMetaHat',4,1),"
+            + "(512,1,0,-1,512,12,'BannedHat',4,1),"
+            + "(513,1,0,-1,513,13,'   ',4,1)",
+        "INSERT INTO p3_worn(character_id,tab,slot,instance,visible)"
+            + " VALUES(1,1,2,511,1),(1,1,3,512,1),(1,1,5,513,1)");
+
+    // 空 Grade 与空 EquipInfo_EquipPart 的可染色时装应安全完成染色，不抛 NPE
+    var receipt = DyePointService.applyChanges(db, 1L, List.of(new AvatarDyes.Change(1, 2, Map.of(0, 1))));
+    require(receipt.beforePoints() == 50 && receipt.afterPoints() == 43 && receipt.cost() == 7,
+        "null metadata item dyed via DyePointService without NPE");
+    require(receipt.palettes().get(511L).equals(Map.of(0, 1)), "null metadata channel 0 persisted");
+
+    var wallet = AvatarDyes.dye(db, 1L, List.of(new AvatarDyes.Change(1, 2, Map.of(1, 2))));
+    require(wallet.oldPoints() == 43 && wallet.newPoints() == 32,
+        "null metadata item dyed via AvatarDyes without NPE");
+    require(AvatarDyes.palette(db, 511L).equals(Map.of(0, 1, 1, 2)), "null metadata channel 1 persisted");
+
+    // 命中限染名单或空白 Id 且元数据为 NULL 时，应抛 IllegalArgumentException 而非 NPE
+    expectThrows(IllegalArgumentException.class,
+        () -> DyePointService.applyChanges(db, 1L, List.of(new AvatarDyes.Change(1, 3, Map.of(0, 1)))),
+        "limited item with null grade/part rejected by DyePointService");
+    expectThrows(IllegalArgumentException.class,
+        () -> AvatarDyes.dye(db, 1L, List.of(new AvatarDyes.Change(1, 3, Map.of(0, 1)))),
+        "limited item with null grade/part rejected by AvatarDyes");
+    expectThrows(IllegalArgumentException.class,
+        () -> AvatarDyes.dye(db, 1L, List.of(new AvatarDyes.Change(1, 5, Map.of(0, 1)))),
+        "blank item id with null grade/part rejected by AvatarDyes");
+    require(DyePointService.balanceForCharacter(db, 1L) == 32, "balance untouched after null-meta rejections");
+    require(AvatarDyes.palette(db, 512L).isEmpty() && AvatarDyes.palette(db, 513L).isEmpty(),
+        "rejected null-meta items have no persisted dye rows");
+  }
+
+  private static void verifySoftDeletedCharacterDyeBlocked(Database db) throws Exception {
+    sql(db,
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_row_id,item_id,tab,equipped)"
+            + " VALUES(521,2,0,-1,521,1,'AvHead',4,1)",
+        "INSERT INTO p3_worn(character_id,tab,slot,instance,visible) VALUES(2,1,1,521,1)");
+    int pointsBefore = DyePointService.balance(db, 1L);
+    var deletedChange = List.of(new AvatarDyes.Change(1, 1, Map.of(0, 1)));
+
+    expectThrows(IllegalArgumentException.class,
+        () -> AvatarDyes.dye(db, 2L, deletedChange),
+        "soft-deleted character blocked by AvatarDyes.dye");
+    expectThrows(IllegalArgumentException.class,
+        () -> DyePointService.applyChanges(db, 2L, deletedChange),
+        "soft-deleted character blocked by DyePointService.applyChanges");
+    require(DyePointService.balance(db, 1L) == pointsBefore,
+        "soft-deleted character dye leaves account dye points untouched");
+    require(AvatarDyes.palette(db, 521L).isEmpty(),
+        "soft-deleted character dye writes zero p3_dye rows");
+  }
+
+  private static void testWearSyncSelectedActiveGuard(Path dbPath) throws Exception {
+    Path resRoot = Files.isDirectory(Path.of("resource-minimal"))
+        ? Path.of("resource-minimal").toAbsolutePath()
+        : Path.of("../resource-minimal").toAbsolutePath();
+    System.setProperty("jfzr.db.path", dbPath.toString());
+    System.setProperty("jfzr.resource.root", resRoot.toString());
+    System.setProperty("jfzr.keepalive.enabled", "false");
+    ServerConfig config = ServerConfig.load();
+    try (var db = new Database(dbPath.toString(), config.soloBalance())) {
+      db.applySchema();
+      bootstrapMinimalContextTables(db);
+      try (GameContext ctx = openTestContext(config, db)) {
+        try {
+          var accounts = new AccountDao(db);
+          var accActive = accounts.findOrCreate("wear_sync_active_acc", "");
+          var accOther = accounts.findOrCreate("wear_sync_other_acc", "");
+          var dao = ctx.characters();
+          var activeRole = dao.create(accActive.id(), 0, "WearActiveHero", 11);
+          var deletedRole = dao.create(accActive.id(), 1, "WearDeletedHero", 11);
+          var oldSameName = dao.create(accActive.id(), 2, "WearSameNameHero", 11);
+          var otherRole = dao.create(accOther.id(), 0, "WearOtherHero", 11);
+          require(dao.markDeleted("wear_sync_active_acc", "WearDeletedHero"), "mark WearDeletedHero deleted");
+          require(dao.markDeleted("wear_sync_active_acc", "WearSameNameHero"), "mark old WearSameNameHero deleted");
+          var newSameName = dao.create(accActive.id(), 3, "WearSameNameHero", 11);
+          require(newSameName != null && newSameName.id() != oldSameName.id(), "recreated active same-name hero");
+
+          Session session = new Session("wear-sync-test", null, Stage.GAME);
+          session.account("wear_sync_active_acc");
+          session.characterId((int) activeRole.id());
+          require(WearSync.selected(ctx, session), "active owned character selected returns true");
+
+          session.characterId((int) deletedRole.id());
+          require(!WearSync.selected(ctx, session), "soft-deleted character selected returns false");
+
+          session.characterId((int) otherRole.id());
+          require(!WearSync.selected(ctx, session), "other account character selected returns false");
+
+          session.characterId((int) oldSameName.id());
+          require(!WearSync.selected(ctx, session), "soft-deleted same-name old character returns false");
+          session.characterId((int) newSameName.id());
+          require(WearSync.selected(ctx, session), "active same-name new character returns true");
+
+          require(dao.findById(deletedRole.id()) != null
+                  && dao.findByName("wear_sync_active_acc", "WearDeletedHero") != null,
+              "CharacterDao.findById and findByName preserve soft-deleted lookup contract");
+        } finally {
+          P12WaveRouter.shutdownBatchEngine(db);
+        }
+      }
+    }
+  }
+
+
+  private static void bootstrapMinimalContextTables(Database db) throws Exception {
+    sql(db,
+        "CREATE TABLE IF NOT EXISTS ClassInfo("
+            + "row_id INTEGER PRIMARY KEY, ClassType TEXT, Id TEXT, DefaultStage TEXT)",
+        "INSERT INTO ClassInfo(ClassType, Id, DefaultStage) VALUES ('11', 'WARRIOR', 'FixtureStage')",
+        "CREATE TABLE IF NOT EXISTS StageInfo("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT, StageType TEXT,"
+            + " DefaultSector TEXT, ClearExp INTEGER, ClearGold INTEGER)",
+        "CREATE TABLE IF NOT EXISTS Quest("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT, Category TEXT, src_file TEXT)",
+        "CREATE TABLE IF NOT EXISTS gameplay_setting(key TEXT PRIMARY KEY, value TEXT)",
+        "INSERT OR IGNORE INTO gameplay_setting(key, value) VALUES ('default_village', 'FixtureVillage')",
+        "CREATE TABLE IF NOT EXISTS class_skill("
+            + "class_code TEXT, skill_id TEXT, source TEXT, sort_idx INTEGER)");
+  }
+
+  private static GameContext openTestContext(ServerConfig config, Database db) throws Exception {
+    var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, db);
   }
 
   private static void testCharacterAppearanceServiceAndWire(Path dbPath, AppearanceCatalog catalog)

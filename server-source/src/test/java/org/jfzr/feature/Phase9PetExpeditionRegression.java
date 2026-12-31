@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.Properties;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.economy.MailService;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.P12ItemWireHelper;
@@ -600,6 +601,13 @@ public final class Phase9PetExpeditionRegression {
       // Area 1 (NeedCharm=0) normal reward Reward_A1 x2 + 结算后魅力成长持久化。
       long a1Before = stockGame.count("Reward_A1");
       ExploreReply d1 = decodeExploreReply(send(stockGame, 0xCCEF, 1, 0, 0));
+
+      // Area 1 (NeedCharm=0) normal reward Reward_A1 x2.
+      long a1InvBefore =
+          scalar(
+              db,
+              "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                  + " WHERE character_id=1 AND item_id='Reward_A1'");
       check(d1.status == 0, "area 1 dispatch succeeds at charm 0");
       clock.sec += 7201L;
       ExploreReply c1 = decodeExploreReply(send(stockGame, 0x54C1, 1, Map.of(0, 1)));
@@ -613,6 +621,15 @@ public final class Phase9PetExpeditionRegression {
       check(
           scalar(db, "SELECT v FROM p9_traits WHERE owner=1 AND k='pet_charm:Pet_M1'") == 7L,
           "area 1 claim grows Pet_M1 charm from derived 6 to 7 in p9_traits");
+
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Reward_A1'")
+              == a1InvBefore + 2,
+          "Reward_A1 x2 persisted in character_inventory");
+      check(stockGame.count("Reward_A1") == 0L, "Reward_A1 not double-written to p9_goods");
 
       // Area 2 (NeedCharm=50) rejects below charm 50 and accepts at charm 50.
       rejectsDispatch(db, stockGame, 0xCCEF, "area 2 rejected with charm below 50", 2, 0, 0);
@@ -675,6 +692,16 @@ public final class Phase9PetExpeditionRegression {
           "area 2 0x9FD5 SpecialRewards carries Reward_A2 x1");
       check(stockGame.count("Item_Pet_Special_Ticket") == 0L, "3 special claim tickets consumed");
       check(stockGame.count("Reward_A2") == 1L, "Reward_A2 x1 persisted in p9_goods");
+
+      check(stockGame.count("Item_Pet_Special_Ticket") == 0L, "3 special claim tickets consumed");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Reward_A2'")
+              == 1L,
+          "Reward_A2 x1 persisted in character_inventory");
+      check(stockGame.count("Reward_A2") == 0L, "Reward_A2 not double-written to p9_goods");
     } finally {
       System.clearProperty(StockPetExpeditions.CLOCK);
     }
@@ -736,6 +763,377 @@ public final class Phase9PetExpeditionRegression {
     send(stockGame, 0x54C1, 1, Map.of(0, 1));
   }
 
+  private static void seedFullSchema(Database db, int roleSlotCap) throws Exception {
+    db.applySchema();
+    Phase9Endgame.install(db);
+    try (var connection = db.open();
+        var statement = connection.createStatement()) {
+      statement.execute("INSERT INTO account(id,login,password_hash) VALUES(10,'hero','')");
+      statement.execute(
+          "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold)"
+              + " VALUES(1,10,0,'Hero1',1,60,1000)");
+      statement.execute(
+          "CREATE TABLE IF NOT EXISTS p4_account_collection("
+              + "account_id INTEGER,category TEXT,collection_id TEXT,"
+              + "PRIMARY KEY(account_id,category,collection_id))");
+      statement.execute("INSERT INTO p4_account_collection VALUES(10,'PET','Pet_Full')");
+      statement.execute(
+          "CREATE TABLE IF NOT EXISTS inventory_tab_map("
+              + "tab_value INTEGER PRIMARY KEY,scope TEXT NOT NULL,code TEXT NOT NULL,"
+              + "name_cn TEXT NOT NULL,evidence TEXT)");
+      statement.execute(
+          "INSERT OR REPLACE INTO inventory_tab_map VALUES"
+              + "(1,'ROLE','CONSUME_TAB','消耗','test'),"
+              + "(3,'ROLE','MATERIAL_TAB','材料','test'),"
+              + "(6,'PET','PET_TAB','宠物背包','test')");
+      statement.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
+              + "slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,"
+              + "item_serial INTEGER NOT NULL,item_serial_hi INTEGER DEFAULT 0,"
+              + "item_id TEXT NOT NULL,item_row_id INTEGER DEFAULT 0,"
+              + "grade TEXT DEFAULT 'LOW',durability REAL DEFAULT 100,"
+              + "stack_count INTEGER DEFAULT 1,equipped INTEGER DEFAULT 0,"
+              + "enhance_level INTEGER NOT NULL DEFAULT 0,"
+              + "created_at TEXT DEFAULT CURRENT_TIMESTAMP,option_choice TEXT,"
+              + "expire_time TEXT,tab INTEGER NOT NULL DEFAULT 0)");
+      statement.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+              + "character_id INTEGER PRIMARY KEY,paid_expand_level INTEGER NOT NULL DEFAULT 0,"
+              + "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+      statement.execute(
+          "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+              + "src_file TEXT,ExpandLevel INTEGER,SlotSize INTEGER,CashInventoryNumber INTEGER)");
+      statement.execute(
+          "INSERT INTO InventoryExtendLevelInfo VALUES('GeneralInfo_CN.xml',1,"
+              + roleSlotCap
+              + ",0)");
+      statement.execute(
+          "CREATE TABLE IF NOT EXISTS ItemInfo("
+              + "row_id INTEGER PRIMARY KEY,Id TEXT,InventoryTab TEXT,MaxStackCount INTEGER,"
+              + "MaxPossessionLimit INTEGER,Grade TEXT,EquipInfo_MaxDurability REAL,"
+              + "UsableInfo_Params_key TEXT,UsableInfo_Params_value TEXT)");
+      statement.execute(
+          "INSERT INTO ItemInfo VALUES"
+              + "(101,'Reward_A1','MATERIAL_TAB',10,0,'HIGH',100.0,NULL,NULL),"
+              + "(102,'Reward_A2','MATERIAL_TAB',10,0,'HIGH',100.0,NULL,NULL),"
+              + "(103,'CrestMaker_Test_Bind','CONSUME_TAB',10,0,'HIGH',100.0,'CrestId','Crest_Test'),"
+              + "(104,'Material_Crest_NormalGrowth','MATERIAL_TAB',99,0,'HIGH',100.0,NULL,NULL),"
+              + "(105,'Material_Crest_AdvancedGrowth','MATERIAL_TAB',99,0,'HIGH',100.0,NULL,NULL),"
+              + "(106,'Filler_Mat','MATERIAL_TAB',1,0,'LOW',100.0,NULL,NULL)");
+    }
+  }
+
+  private static void testFullSchemaSingleSourceAndOnlineGrants(MutableClock clock)
+      throws Exception {
+    Path dir = Files.createTempDirectory("p9-full-single-source-");
+    String digestPair = writeStockFixture(dir);
+    var solo = SoloBalance.from(new Properties());
+    try (var db = new Database(dir.resolve("full.sqlite").toString(), solo)) {
+      seedFullSchema(db, 16);
+      var game = new Phase9Endgame(db, 1, dir.toString(), clock);
+
+      // 1) 0x54C1 stock catalog reward -> single-source character_inventory, zero p9_goods, no 2x on reconnect
+      System.setProperty(StockPetExpeditions.CLOCK, digestPair);
+      try {
+        ExploreReply d = decodeExploreReply(send(game, 0xCCEF, 1, 0, 0));
+        check(d.status == 0, "full-schema dispatch succeeds");
+        clock.sec += 7201L;
+        ExploreReply c = decodeExploreReply(send(game, 0x54C1, 1, Map.of(0, 1)));
+        check(c.status == 0, "full-schema 0x54C1 claim succeeds");
+      } finally {
+        System.clearProperty(StockPetExpeditions.CLOCK);
+      }
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Reward_A1'")
+              == 2L,
+          "full-schema 0x54C1 grants Reward_A1 x2 directly to character_inventory");
+      check(game.count("Reward_A1") == 0L, "full-schema 0x54C1 writes 0 to p9_goods");
+
+      var reconnect1 = Phase9Offline.touchAndSettleOnSessionActive(game);
+      check(reconnect1.redeemedGoodsCount() == 0, "reconnect after 0x54C1 redeems 0 legacy goods");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Reward_A1'")
+              == 2L,
+          "reconnect after 0x54C1 does not double Reward_A1");
+
+      // 2) 0xDF8A (claim=1) and 0xB7E4 grant immediately into character_inventory with 0 p9_goods
+      try (var connection = db.open();
+          var statement = connection.createStatement()) {
+        statement.execute("INSERT INTO p9_pet_storage(owner,oid,kind,n) VALUES(1,55,'Reward_A2',3)");
+        statement.execute(
+            "INSERT INTO character_inventory"
+                + "(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,"
+                + "grade,durability,stack_count,equipped,tab) VALUES"
+                + "(1,100,4,9001,0,'Material_Crest_NormalGrowth',104,'HIGH',100.0,1,0,3),"
+                + "(1,101,5,9002,0,'Material_Crest_AdvancedGrowth',105,'HIGH',100.0,1,0,3)");
+      }
+      send(game, 0xDF8A, 55L, 1);
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Reward_A2'")
+              == 3L,
+          "0xDF8A claim=1 immediately visible in character_inventory");
+      check(game.count("Reward_A2") == 0L, "0xDF8A claim=1 does not write p9_goods");
+
+      send(game, 0xB7E4, "MATERIAL_TAB", 4, "MATERIAL_TAB", 5);
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='CrestMaker_Test_Bind'")
+              == 1L,
+          "0xB7E4 crest make immediately visible in character_inventory");
+      check(
+          game.count("CrestMaker_Test_Bind") == 0L,
+          "0xB7E4 crest make does not write p9_goods");
+
+      var reconnect2 = Phase9Offline.touchAndSettleOnSessionActive(game);
+      check(reconnect2.redeemedGoodsCount() == 0, "reconnect after 0xDF8A/0xB7E4 redeems 0");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Reward_A2'")
+              == 3L,
+          "Reward_A2 unchanged after reconnect");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='CrestMaker_Test_Bind'")
+              == 1L,
+          "CrestMaker_Test_Bind unchanged after reconnect");
+    }
+  }
+
+  private static void testFullBagMailFallbackAndIdempotency(MutableClock clock) throws Exception {
+    Path dir = Files.createTempDirectory("p9-full-bag-mail-");
+    String digestPair = writeStockFixture(dir);
+    var solo = SoloBalance.from(new Properties());
+    try (var db = new Database(dir.resolve("mail.sqlite").toString(), solo)) {
+      seedFullSchema(db, 2);
+      try (var connection = db.open();
+          var statement = connection.createStatement()) {
+        // Fill both slots of MATERIAL_TAB (tab=3) so Reward_A1 cannot enter bag.
+        statement.execute(
+            "INSERT INTO character_inventory"
+                + "(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,"
+                + "grade,durability,stack_count,equipped,tab) VALUES"
+                + "(1,1,0,8001,0,'Filler_Mat',106,'LOW',100.0,1,0,3),"
+                + "(1,2,1,8002,0,'Filler_Mat',106,'LOW',100.0,1,0,3)");
+        statement.execute("INSERT INTO p9_pet_storage(owner,oid,kind,n) VALUES(1,77,'Reward_A1',3)");
+      }
+      var game = new Phase9Endgame(db, 1, dir.toString(), clock);
+
+      // 1) 0x54C1 under full bag -> falls back to system mail
+      System.setProperty(StockPetExpeditions.CLOCK, digestPair);
+      try {
+        ExploreReply d = decodeExploreReply(send(game, 0xCCEF, 1, 0, 0));
+        check(d.status == 0, "full-bag dispatch succeeds");
+        clock.sec += 7201L;
+        ExploreReply c = decodeExploreReply(send(game, 0x54C1, 1, Map.of(0, 1)));
+        check(c.status == 0, "full-bag 0x54C1 succeeds via mail fallback");
+      } finally {
+        System.clearProperty(StockPetExpeditions.CLOCK);
+      }
+      check(
+          scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND tab=3") == 2L,
+          "full-bag 0x54C1 does not overflow inventory");
+      check(game.count("Reward_A1") == 0L, "full-bag 0x54C1 does not write p9_goods");
+      check(
+          scalar(
+                  db,
+                  "SELECT count(*) FROM p4_mail_delivery"
+                      + " WHERE owner=1 AND source_key LIKE 'pet_explore:1:0:1:%:Reward_A1'")
+              == 1L,
+          "full-bag 0x54C1 records p4_mail_delivery");
+
+      // 2) 0xDF8A under full bag -> falls back to system mail with pet_storage:1:77
+      send(game, 0xDF8A, 77L, 1);
+      check(
+          scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND tab=3") == 2L,
+          "full-bag 0xDF8A does not overflow inventory");
+      check(game.count("Reward_A1") == 0L, "full-bag 0xDF8A does not write p9_goods");
+      check(
+          scalar(
+                  db,
+                  "SELECT count(*) FROM p4_mail_delivery"
+                      + " WHERE owner=1 AND source_key='pet_storage:1:77'")
+              == 1L,
+          "full-bag 0xDF8A records idempotent p4_mail_delivery");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM mail_attachments"
+                      + " WHERE item_id='Reward_A1' AND state='HELD'")
+              == 5L,
+          "both full-bag rewards held as mail attachments (2 + 3 = 5)");
+
+      // 3) Duplicate sourceKey is idempotent (no second mail created)
+      game.write(
+          conn -> {
+            HomesteadInventoryBridge.grantSingleSourceItem(
+                conn,
+                game,
+                1L,
+                "Reward_A1",
+                3,
+                "MATERIAL_TAB",
+                "HIGH",
+                "pet_storage:1:77",
+                "宠物仓库领取",
+                "重复投递测试");
+            return null;
+          });
+      check(
+          scalar(db, "SELECT count(*) FROM p4_mail_delivery WHERE owner=1") == 2L,
+          "duplicate sourceKey does not create extra mail delivery");
+
+      // 4) Free 1 slot and claim the 0xDF8A mail -> item enters character_inventory cleanly
+      long storageMailId =
+          scalar(
+              db,
+              "SELECT mail_id FROM p4_mail_delivery WHERE owner=1 AND source_key='pet_storage:1:77'");
+      try (var connection = db.open();
+          var statement = connection.createStatement()) {
+        statement.execute(
+            "DELETE FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=1");
+      }
+      new MailService(db).claim(1L, storageMailId);
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Reward_A1'")
+              == 3L,
+          "claiming fallback mail restores Reward_A1 x3 into character_inventory");
+    }
+  }
+
+  private static void testCrossCharacterAccountMutexAndMigration(MutableClock clock)
+      throws Exception {
+    Path dir = Files.createTempDirectory("p9-account-mutex-");
+    var solo = SoloBalance.from(new Properties());
+    try (var db = new Database(dir.resolve("mutex.sqlite").toString(), solo)) {
+      db.applySchema();
+      Phase9Endgame.install(db);
+      try (var connection = db.open();
+          var statement = connection.createStatement()) {
+        statement.execute("INSERT INTO account(id,login,password_hash) VALUES(10,'shared','')");
+        statement.execute(
+            "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES"
+                + "(1,10,0,'CharA',1,60,1000),(2,10,1,'CharB',1,60,1000)");
+        statement.execute(
+            "CREATE TABLE IF NOT EXISTS p4_account_collection("
+                + "account_id INTEGER,category TEXT,collection_id TEXT,"
+                + "PRIMARY KEY(account_id,category,collection_id))");
+        statement.execute("INSERT INTO p4_account_collection VALUES(10,'PET','Pet_Shared')");
+        // Test legacy table without account_id column migrates idempotently
+        statement.execute(
+            "CREATE TABLE p9_explore_pet_binding("
+                + "owner INTEGER NOT NULL,slot INTEGER NOT NULL,pet_id TEXT NOT NULL,"
+                + "pet_serial INTEGER NOT NULL,repeat_count INTEGER NOT NULL DEFAULT 0,"
+                + "PRIMARY KEY(owner,slot),UNIQUE(owner,pet_id))");
+        statement.execute(
+            "INSERT INTO p9_explore_pet_binding(owner,slot,pet_id,pet_serial,repeat_count)"
+                + " VALUES(1,0,'Pet_Shared',0,0)");
+        Phase9WirePetGarden.ensureBindingTable(connection);
+      }
+      check(
+          scalar(db, "SELECT account_id FROM p9_explore_pet_binding WHERE owner=1 AND slot=0")
+              == 10L,
+          "legacy p9_explore_pet_binding backfilled account_id=10");
+      try (var connection = db.open();
+          var statement = connection.createStatement()) {
+        statement.execute("DELETE FROM p9_explore_pet_binding");
+      }
+
+      var game1 = new Phase9Endgame(db, 1, dir.toString(), clock);
+      var game2 = new Phase9Endgame(db, 2, dir.toString(), clock);
+
+      ExploreReply d1 = decodeExploreReply(send(game1, 0xCCEF, 1, 0, 0));
+      check(d1.status == 0 && d1.petHash == ItemHash.of("Pet_Shared"), "char 1 dispatches Pet_Shared");
+
+      // Char 2 cannot dispatch the same shared pet online or offline
+      ExploreReply d2 = decodeExploreReply(send(game2, 0xCCEF, 1, 0, 0));
+      check(d2.status != 0, "char 2 0xCCEF rejected while char 1 holds Pet_Shared");
+      rejects(() -> game2.explore(1, 0), "char 2 offline explore rejected while char 1 holds Pet_Shared");
+
+      // Direct SQL insert hits uq_p9_explore_account_pet
+      try (var connection = db.open();
+          var statement = connection.createStatement()) {
+        boolean accountUniqueTriggered = false;
+        try {
+          statement.execute(
+              "INSERT INTO p9_explore_pet_binding(owner,slot,pet_id,pet_serial,repeat_count,account_id)"
+                  + " VALUES(2,0,'Pet_Shared',0,0,10)");
+        } catch (SQLException expected) {
+          accountUniqueTriggered = true;
+        }
+        check(accountUniqueTriggered, "uq_p9_explore_account_pet enforces account-level mutex");
+      }
+
+      // After char 1 claims, char 2 can dispatch Pet_Shared
+      clock.sec += 601L;
+      ExploreReply c1 = decodeExploreReply(send(game1, 0x54C1, 1, Map.of(0, 1)));
+      check(c1.status == 0, "char 1 claims and releases Pet_Shared");
+
+      ExploreReply d2After = decodeExploreReply(send(game2, 0xCCEF, 1, 0, 0));
+      check(
+          d2After.status == 0 && d2After.petHash == ItemHash.of("Pet_Shared"),
+          "char 2 dispatches Pet_Shared after char 1 release");
+    }
+  }
+
+  private static void testMinimalSchemaWithoutCharacterInventory(MutableClock clock)
+      throws Exception {
+    Path dir = Files.createTempDirectory("p9-minimal-no-inv-");
+    String digestPair = writeStockFixture(dir);
+    var solo = SoloBalance.from(new Properties());
+    try (var db = new Database(dir.resolve("minimal.sqlite").toString(), solo)) {
+      try (var connection = db.open();
+          var statement = connection.createStatement()) {
+        statement.execute(
+            "CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER,level INTEGER,gold INTEGER)");
+        statement.execute("INSERT INTO game_character VALUES(1,10,60,100)");
+        statement.execute(
+            "CREATE TABLE p4_account_collection(account_id INTEGER,category TEXT,collection_id TEXT)");
+        statement.execute("INSERT INTO p4_account_collection VALUES(10,'PET','Pet_Min')");
+        statement.execute(
+            "CREATE TABLE p9_explore(owner INTEGER,slot INTEGER,tier INTEGER,ready INTEGER,PRIMARY KEY(owner,slot))");
+        statement.execute(
+            "CREATE TABLE p9_goods(owner INTEGER,item TEXT,n INTEGER,PRIMARY KEY(owner,item))");
+      }
+      var game = new Phase9Endgame(db, 1, dir.toString(), clock);
+
+      // 1) Fallback (no catalog) -> P9_Essence in p9_goods
+      game.explore(1, 0);
+      clock.sec += 601L;
+      check(game.returnPet(0) == 1, "minimal schema fallback return succeeds");
+      check(game.count("P9_Essence") == 1L, "minimal schema grants P9_Essence once");
+
+      // 2) Stock catalog without character_inventory -> falls back to p9_goods only (no SQL error, no double write)
+      System.setProperty(StockPetExpeditions.CLOCK, digestPair);
+      try {
+        game.explore(1, 0);
+        clock.sec += 7201L;
+        check(game.returnPet(0) == 1, "minimal schema stock catalog return succeeds");
+      } finally {
+        System.clearProperty(StockPetExpeditions.CLOCK);
+      }
+      check(game.count("Reward_A1") == 2L, "minimal schema writes Reward_A1 x2 once to p9_goods");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("p9-pet-expedition-regression-");
     Path stockDir = Files.createDirectories(dir.resolve("stock-fixture"));
@@ -755,6 +1153,10 @@ public final class Phase9PetExpeditionRegression {
       testStockCharmAndCatalogRewards(stockDir, db, stockGame, clock);
       testDerivedCharmAndBestFitSelection(db, stockGame, clock);
     }
+    testFullSchemaSingleSourceAndOnlineGrants(clock);
+    testFullBagMailFallbackAndIdempotency(clock);
+    testCrossCharacterAccountMutexAndMigration(clock);
+    testMinimalSchemaWithoutCharacterInventory(clock);
     System.out.println("Phase9PetExpeditionRegression PASS assertions=" + assertions);
   }
 }

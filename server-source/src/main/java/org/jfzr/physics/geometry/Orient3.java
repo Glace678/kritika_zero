@@ -5,20 +5,45 @@
 
 package org.jfzr.physics.geometry;
 
+import java.math.BigDecimal;
 import java.util.Arrays;
 
 /**
- * Sign of det(B-A, C-A, D-A) for IEEE-754 binary64 vertices. A fast error
- * filter handles ordinary faces; expansion arithmetic resolves coplanarity exactly
- * when no intermediate underflows/overflows. This is a topology predicate, not a distance.
+ * Sign of det(B-A, C-A, D-A) for IEEE-754 binary64 vertices. Vertices are uniformly
+ * power-of-two scaled into [-1, 1] without rounding error; a fast error filter handles
+ * ordinary faces, expansion arithmetic resolves coplanarity exactly, and BigDecimal
+ * handles extreme mixed-scale underflow on the cold path. This is a topology predicate,
+ * not a distance.
  */
 final class Orient3 {
     private static final double RELATIVE_GUARD = 0x1p-48;
+    private static final double EXPANSION_SAFE_FLOOR = 0x1p-250;
 
     private Orient3() {
     }
 
     static int sign(Vec3 anchor, Vec3 second, Vec3 third, Vec3 probe) {
+        double maxAbs = Math.max(
+                Math.max(maxComponentAbs(anchor), maxComponentAbs(second)),
+                Math.max(maxComponentAbs(third), maxComponentAbs(probe)));
+        if (maxAbs == 0.0) {
+            return 0;
+        }
+        int shift = -Math.getExponent(maxAbs) - 1;
+        Vec3 scaledAnchor = scaleVector(anchor, shift);
+        Vec3 scaledSecond = scaleVector(second, shift);
+        Vec3 scaledThird = scaleVector(third, shift);
+        Vec3 scaledProbe = scaleVector(probe, shift);
+        if (hasScaleUnderflow(anchor, scaledAnchor)
+                || hasScaleUnderflow(second, scaledSecond)
+                || hasScaleUnderflow(third, scaledThird)
+                || hasScaleUnderflow(probe, scaledProbe)) {
+            return exactSignBigDecimal(anchor, second, third, probe);
+        }
+        return scaledSign(scaledAnchor, scaledSecond, scaledThird, scaledProbe);
+    }
+
+    private static int scaledSign(Vec3 anchor, Vec3 second, Vec3 third, Vec3 probe) {
         Vec3 firstEdge = second.minus(anchor);
         Vec3 secondEdge = third.minus(anchor);
         Vec3 thirdEdge = probe.minus(anchor);
@@ -36,6 +61,47 @@ final class Orient3 {
             return signOf(determinant);
         }
         return exactSign(anchor, second, third, probe);
+    }
+
+    private static double maxComponentAbs(Vec3 vector) {
+        return Math.max(Math.abs(vector.x()), Math.max(Math.abs(vector.y()), Math.abs(vector.z())));
+    }
+
+    private static Vec3 scaleVector(Vec3 vector, int shift) {
+        return new Vec3(
+                Math.scalb(vector.x(), shift),
+                Math.scalb(vector.y(), shift),
+                Math.scalb(vector.z(), shift));
+    }
+
+    private static boolean hasScaleUnderflow(Vec3 original, Vec3 scaled) {
+        return isUnderflowed(original.x(), scaled.x())
+                || isUnderflowed(original.y(), scaled.y())
+                || isUnderflowed(original.z(), scaled.z());
+    }
+
+    private static boolean isUnderflowed(double original, double scaled) {
+        return original != 0.0 && Math.abs(scaled) < EXPANSION_SAFE_FLOOR;
+    }
+
+    private static int exactSignBigDecimal(Vec3 anchor, Vec3 second, Vec3 third, Vec3 probe) {
+        BigDecimal ax = new BigDecimal(anchor.x());
+        BigDecimal ay = new BigDecimal(anchor.y());
+        BigDecimal az = new BigDecimal(anchor.z());
+        BigDecimal b1x = new BigDecimal(second.x()).subtract(ax);
+        BigDecimal b1y = new BigDecimal(second.y()).subtract(ay);
+        BigDecimal b1z = new BigDecimal(second.z()).subtract(az);
+        BigDecimal b2x = new BigDecimal(third.x()).subtract(ax);
+        BigDecimal b2y = new BigDecimal(third.y()).subtract(ay);
+        BigDecimal b2z = new BigDecimal(third.z()).subtract(az);
+        BigDecimal b3x = new BigDecimal(probe.x()).subtract(ax);
+        BigDecimal b3y = new BigDecimal(probe.y()).subtract(ay);
+        BigDecimal b3z = new BigDecimal(probe.z()).subtract(az);
+        BigDecimal c0 = b2y.multiply(b3z).subtract(b2z.multiply(b3y));
+        BigDecimal c1 = b2z.multiply(b3x).subtract(b2x.multiply(b3z));
+        BigDecimal c2 = b2x.multiply(b3y).subtract(b2y.multiply(b3x));
+        BigDecimal det = b1x.multiply(c0).add(b1y.multiply(c1)).add(b1z.multiply(c2));
+        return det.signum();
     }
 
     private static int exactSign(Vec3 anchor, Vec3 second, Vec3 third, Vec3 probe) {

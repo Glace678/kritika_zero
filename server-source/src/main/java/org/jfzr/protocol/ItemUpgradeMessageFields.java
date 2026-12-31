@@ -197,4 +197,44 @@ final class ItemUpgradeMessageFields {
         flags, version, unbind, reid, optChg, exp, bonus, mastery, rebal, sock1, sock2, cats,
         shift, shiftExp, tempShift, chgBind, petShape, enhPt, enhRate, ess);
   }
+
+  static Map<String, Object> buildSocketExtendInfoMap(
+      String primarySocketShapeId, String secondarySocketShapeId) {
+    LinkedHashMap<String, Object> extendInfo = new LinkedHashMap<>();
+    long flags = 0L;
+    if (!primarySocketShapeId.isEmpty()) {
+      flags |= 256L;
+    }
+    if (!secondarySocketShapeId.isEmpty()) {
+      flags |= 512L;
+    }
+    extendInfo.put("Flags", flags);
+    extendInfo.put("Version", 0L);
+    if (!primarySocketShapeId.isEmpty()) {
+      extendInfo.put("PrimaryJewelSocketShapeId", primarySocketShapeId);
+    }
+    if (!secondarySocketShapeId.isEmpty()) {
+      extendInfo.put("SecondaryJewelSocketShapeId", secondarySocketShapeId);
+    }
+    return extendInfo;
+  }
+
+  static Map<String, Object> buildStarEngraveInfoMap(StarEngraveData data) {
+    LinkedHashMap<String, Object> info = new LinkedHashMap<>();
+    info.put("Level", Integer.toUnsignedLong(data.level()));
+    List<Map<String, Object>> pieces =
+        data.pieces().entrySet().stream()
+            .map(
+                entry -> {
+                  LinkedHashMap<String, Object> val = new LinkedHashMap<>();
+                  val.put("Active", entry.getValue().active() ? 1L : 0L);
+                  val.put("AttemptCount", Integer.toUnsignedLong(entry.getValue().attemptCount()));
+                  return Map.<String, Object>of(
+                      "Key", Integer.toUnsignedLong(entry.getKey()),
+                      "Value", val);
+                })
+            .toList();
+    info.put("Pieces", pieces);
+    return info;
+  }
 }

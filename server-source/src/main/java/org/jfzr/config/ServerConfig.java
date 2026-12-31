@@ -81,7 +81,38 @@ public record ServerConfig(
     return resourceRoot();
   }
 
+  public static final String PROP_HTTP_MAX_REQ_TIME = "sun.net.httpserver.maxReqTime";
+  public static final String PROP_HTTP_MAX_RSP_TIME = "sun.net.httpserver.maxRspTime";
+  public static final String PROP_HTTP_MAX_CONNECTIONS = "jdk.httpserver.maxConnections";
+  public static final String DEFAULT_HTTP_MAX_REQ_TIME = "5";
+  public static final String DEFAULT_HTTP_MAX_RSP_TIME = "600";
+  public static final String DEFAULT_HTTP_MAX_CONNECTIONS = "128";
+  private static volatile boolean httpServerDefaultsApplied;
+
+  static {
+    ensureHttpServerDefaults();
+  }
+
+  public static void ensureHttpServerDefaults() {
+    setPropertyIfBlank(PROP_HTTP_MAX_REQ_TIME, DEFAULT_HTTP_MAX_REQ_TIME);
+    setPropertyIfBlank(PROP_HTTP_MAX_RSP_TIME, DEFAULT_HTTP_MAX_RSP_TIME);
+    setPropertyIfBlank(PROP_HTTP_MAX_CONNECTIONS, DEFAULT_HTTP_MAX_CONNECTIONS);
+    httpServerDefaultsApplied = true;
+  }
+
+  public static boolean isHttpServerDefaultsApplied() {
+    return httpServerDefaultsApplied;
+  }
+
+  private static void setPropertyIfBlank(String key, String defaultValue) {
+    String current = System.getProperty(key);
+    if (current == null || current.isBlank()) {
+      System.setProperty(key, defaultValue);
+    }
+  }
+
   public static ServerConfig load() {
+    ensureHttpServerDefaults();
     Properties properties = new Properties();
     String property = System.getProperty("jfzr.config");
 

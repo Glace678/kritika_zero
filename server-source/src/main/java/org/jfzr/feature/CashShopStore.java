@@ -282,7 +282,8 @@ final class CashShopStore {
       int cashCost,
       int boundCost,
       int cashAfter,
-      int boundAfter)
+      int boundAfter,
+      String requestKey)
       throws java.sql.SQLException {
     ensurePurchaseRefundSchema(connection);
     ensureOrderBindingColumns(connection);
@@ -324,7 +325,7 @@ final class CashShopStore {
           System.currentTimeMillis());
     }
     org.jfzr.economy.zenith.CashPointJournal.consume(
-        connection, 0xC30D, null, account, "cash_shop", cashCost, boundCost, cashAfter, boundAfter);
+        connection, 0xC30D, requestKey, account, "cash_shop", cashCost, boundCost, cashAfter, boundAfter);
   }
 
   private static long insertPurchaseLogInTx(
@@ -405,6 +406,17 @@ final class CashShopStore {
   static FeatureService.Result performSoloPurchase(
       FeatureDb owner, Connection connection, long account, long character, String id)
       throws Exception {
+    return performSoloPurchase(owner, connection, account, character, id, null);
+  }
+
+  static FeatureService.Result performSoloPurchase(
+      FeatureDb owner,
+      Connection connection,
+      long account,
+      long character,
+      String id,
+      String requestKey)
+      throws Exception {
     var buyer = loadPurchaseOwner(connection, account, character);
     int cash = buyer.cash();
     var offer = CashShopCatalogPolicy.loadOffer(owner, connection, id);
@@ -434,12 +446,27 @@ final class CashShopStore {
     int cashAfter = cash - cashCost;
     int boundAfter = buyer.bound() - boundCost;
     deliverAndDebit(
-        connection, account, character, id, offer, price, cashCost, boundCost, cashAfter, boundAfter);
+        connection,
+        account,
+        character,
+        id,
+        offer,
+        price,
+        cashCost,
+        boundCost,
+        cashAfter,
+        boundAfter,
+        requestKey);
     return new FeatureService.Result(true, "OK", "购买成功", cashAfter);
   }
 
   static FeatureService.Result soloPurchase(
       FeatureDb owner, long account, long character, String id) {
+    return soloPurchase(owner, account, character, id, null);
+  }
+
+  static FeatureService.Result soloPurchase(
+      FeatureDb owner, long account, long character, String id, String requestKey) {
     if (!owner.db.solo().enabled()) {
       throw new IllegalStateException("Solo purchase requires the solo profile");
     }
@@ -448,8 +475,10 @@ final class CashShopStore {
     try (var connection = owner.db.open()) {
       return SqliteTx.withTransaction(
           connection,
-          c -> performSoloPurchase(owner, c, account, character, id),
+          c -> performSoloPurchase(owner, c, account, character, id, requestKey),
           FeatureService.Result::ok);
+    } catch (BusinessRejectionException rejected) {
+      throw rejected;
     } catch (Exception failure) {
       throw new IllegalStateException("Local-currency checkout failed", failure);
     }

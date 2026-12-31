@@ -8,6 +8,7 @@ package org.jfzr.feature;
 import java.sql.*;
 import java.util.*;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 
 /**
  * Dye charges and all selected channels commit together. Replaying a chosen color costs nothing.
@@ -119,10 +120,11 @@ public final class AvatarDyes {
     long id;
     try (var localRows = findP.executeQuery()) {
       if (!localRows.next()
-          || !"true".equals(localRows.getString(4))
-          || rules.items.contains(localRows.getString(2))
-          || rules.grades.contains(localRows.getString(3))
-          || rules.parts.contains(localRows.getString(5))) {
+          || !rules.isDyeable(
+              localRows.getString(2),
+              localRows.getString(3),
+              localRows.getString(5),
+              "true".equals(localRows.getString(4)))) {
         throw new IllegalArgumentException("Item cannot be dyed");
       }
       id = localRows.getLong(1);
@@ -164,6 +166,22 @@ public final class AvatarDyes {
       }
     }
     return cost;
+  }
+
+  private static final String EXPIRE_FILTER_CLAUSE =
+      " AND (trim(coalesce(v.expire_time,''), ' ' || char(9) || char(10) || char(13))=''"
+          + " OR julianday(v.expire_time) > julianday('now'))";
+
+  private static boolean hasInventoryExpireTimeColumn(Connection connection) throws SQLException {
+    try (var statement = connection.prepareStatement("PRAGMA table_info(character_inventory)");
+        var rows = statement.executeQuery()) {
+      while (rows.next()) {
+        if ("expire_time".equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private static int applyDyeRows(
@@ -233,7 +251,7 @@ public final class AvatarDyes {
 
   private static DyeAccount walletOwner(Connection connection, long character) throws SQLException {
     String query = "SELECT ch.account_id,coalesce(a.points,0) FROM game_character ch LEFT JOIN"
-        + " account_dye_point a ON a.account_id=ch.account_id WHERE ch.id=?";
+        + " account_dye_point a ON a.account_id=ch.account_id WHERE ch.id=? AND ch.delete_at IS NULL";
     try (var owner = connection.prepareStatement(query)) {
       owner.setLong(1, character);
       try (var row = owner.executeQuery()) {

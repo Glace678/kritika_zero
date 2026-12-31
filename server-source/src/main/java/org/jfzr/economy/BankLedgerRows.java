@@ -28,6 +28,7 @@ final class BankLedgerRows {
   private static final String T_STAR_PIECES = "p12_item_star_engrave_pieces";
   private static final String T_BASE_STATUS = "p12_base_status_state";
   private static final String T_DICE_REFORGE = "p12_dice_reforge_state";
+  private static final String T_GIVEN_NAME = "p12_equipment_given_name";
 
   record ExtAttrRow(String attrTable, int rowSeq, String payloadJson) {}
 
@@ -358,7 +359,8 @@ final class BankLedgerRows {
   }
 
   static List<ExtAttrRow> readEquipmentExtAttrs(
-      Connection connection, long characterId, long instanceId) throws SQLException {
+      Connection connection, long characterId, long instanceId, long itemSerial)
+      throws SQLException {
     var out = new ArrayList<ExtAttrRow>();
     collectExtRows(connection, T_DYE,
         "SELECT channel,color FROM p3_dye WHERE instance=? ORDER BY channel",
@@ -398,6 +400,12 @@ final class BankLedgerRows {
             + "FROM p12_dice_reforge_state WHERE character_id=? AND instance_id=? ORDER BY option_slot",
         out, characterId, instanceId, rs -> encodeJsonArray(
             rs.getInt(1), rs.getString(2), rs.getInt(3), rs.getLong(4)));
+    if (itemSerial > 0L) {
+      collectExtRows(connection, T_GIVEN_NAME,
+          "SELECT given_name,updated_at FROM p12_equipment_given_name "
+              + "WHERE character_id=? AND item_serial=?",
+          out, characterId, itemSerial, rs -> encodeJsonArray(rs.getString(1), rs.getLong(2)));
+    }
     return out;
   }
 
@@ -433,7 +441,8 @@ final class BankLedgerRows {
   }
 
   static void deleteEquipmentExtAttrs(
-      Connection connection, long characterId, long instanceId) throws SQLException {
+      Connection connection, long characterId, long instanceId, long itemSerial)
+      throws SQLException {
     deleteIfExists(connection, T_DYE, "DELETE FROM p3_dye WHERE instance=?", instanceId);
     deleteIfExists(
         connection, T_ENCHANTS, "DELETE FROM character_item_enchants WHERE inventory_id=?", instanceId);
@@ -457,6 +466,12 @@ final class BankLedgerRows {
         connection, T_DICE_REFORGE,
         "DELETE FROM p12_dice_reforge_state WHERE character_id=? AND instance_id=?",
         characterId, instanceId);
+    if (itemSerial > 0L) {
+      deleteIfExists(
+          connection, T_GIVEN_NAME,
+          "DELETE FROM p12_equipment_given_name WHERE character_id=? AND item_serial=?",
+          characterId, itemSerial);
+    }
   }
 
   private static void deleteIfExists(
@@ -467,19 +482,25 @@ final class BankLedgerRows {
   }
 
   static void restoreBankExtAttrsToEquipment(
-      Connection connection, long bankItemId, long characterId, long instanceId) throws SQLException {
+      Connection connection, long bankItemId, long characterId, long instanceId, long itemSerial)
+      throws SQLException {
     List<ExtAttrRow> rows = readBankExtAttrs(connection, bankItemId);
     for (ExtAttrRow row : rows) {
       if (!TradeModels.tableExists(connection, row.attrTable())) {
         continue;
       }
       List<String> v = decodeJsonArray(row.payloadJson());
-      restoreExtAttrRow(connection, row.attrTable(), characterId, instanceId, v);
+      restoreExtAttrRow(connection, row.attrTable(), characterId, instanceId, itemSerial, v);
     }
   }
 
   private static void restoreExtAttrRow(
-      Connection connection, String table, long characterId, long instanceId, List<String> v)
+      Connection connection,
+      String table,
+      long characterId,
+      long instanceId,
+      long itemSerial,
+      List<String> v)
       throws SQLException {
     try {
       switch (table) {
@@ -540,6 +561,17 @@ final class BankLedgerRows {
                   + "event_option_id,reforge_count,updated_at) VALUES(?,?,?,?,?,?)",
               characterId, instanceId, Integer.parseInt(v.get(0)), v.get(1),
               Integer.parseInt(v.get(2)), Long.parseLong(v.get(3)));
+        }
+        case T_GIVEN_NAME -> {
+          requireFields(table, v, 2);
+          long updatedAt = Long.parseLong(v.get(1));
+          if (itemSerial > 0L) {
+            EconomyTransaction.change(connection,
+                "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) "
+                    + "VALUES(?,?,?,?) ON CONFLICT(character_id,item_serial) DO UPDATE SET "
+                    + "given_name=excluded.given_name, updated_at=excluded.updated_at",
+                characterId, itemSerial, v.get(0), updatedAt);
+          }
         }
         default -> throw new SQLException("Unknown bank extended attribute table: " + table);
       }

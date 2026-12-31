@@ -137,6 +137,17 @@ public final class PartyMiniGameBroadcaster {
     deliverToMap(members, 0, packet);
   }
 
+  public static void broadcastToOthers(long matchId, int excludeCharacterId, Packet packet) {
+    if (matchId <= 0L || packet == null) {
+      return;
+    }
+    ConcurrentHashMap<Integer, Session> members = ROOM_SESSIONS.get(matchId);
+    if (members == null || members.isEmpty()) {
+      return;
+    }
+    deliverToMap(members, excludeCharacterId, packet);
+  }
+
   public static void deliverToMap(
       Map<Integer, Session> members, int excludeCharacterId, Packet packet) {
     if (members == null || members.isEmpty() || packet == null) {
@@ -181,6 +192,20 @@ public final class PartyMiniGameBroadcaster {
 
   public static Packet encodeKick() {
     return P12BinaryWireCodec.encodeS2c(S2C_KICK, Map.of());
+  }
+
+  public static Packet encodeAction(
+      int actorSerial, int totalTurnCount, int diceNumber, int newPosition,
+      int timeOverCount, int nextActorSerial) {
+    Map<String, Object> fields = new LinkedHashMap<>();
+    fields.put("Result", 0);
+    fields.put("ActorSerial", actorSerial);
+    fields.put("TotalTurnCount", Math.max(0L, (long) totalTurnCount));
+    fields.put("DiceNumber", Math.max(0L, (long) diceNumber));
+    fields.put("NewPosition", Math.max(0L, (long) newPosition));
+    fields.put("TimeOverCount", Math.max(0L, (long) timeOverCount));
+    fields.put("NextActorSerial", nextActorSerial);
+    return P12BinaryWireCodec.encodeS2c(S2C_ACTION, fields);
   }
 
   public static Packet encodeTileReward(

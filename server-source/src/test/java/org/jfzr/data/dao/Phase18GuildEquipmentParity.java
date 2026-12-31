@@ -16,6 +16,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.GuildMigration;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 
 public final class Phase18GuildEquipmentParity {
   private static void check(boolean condition, String reason) {
@@ -107,8 +108,38 @@ public final class Phase18GuildEquipmentParity {
     }
   }
 
+  private static void verifyOrdinaryCreationLedger(Database db, GuildDao store, long guildOid) throws Exception {
+    String key = "guild:creation:gold:" + guildOid;
+    check(count(db, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=4224 AND request_key='" + key + "'") == 1,
+        "missing non-solo guild creation ledger tx");
+    check(count(db, "SELECT count(*) FROM economy_double_entry_journal j JOIN economy_ledger_tx t ON t.tx_id=j.tx_id "
+        + "WHERE t.request_key='" + key + "' AND j.reason_opcode=4224 AND j.source_account='character:21' "
+        + "AND j.sink_account='system:guild_creation' AND j.asset_type='GOLD' AND j.item_uid=0 "
+        + "AND j.side=-1 AND j.delta_amount=-100 AND j.balance_after=900") == 1,
+        "missing non-solo guild creation debit leg");
+    check(count(db, "SELECT count(*) FROM economy_double_entry_journal j JOIN economy_ledger_tx t ON t.tx_id=j.tx_id "
+        + "WHERE t.request_key='" + key + "' AND j.reason_opcode=4224 AND j.source_account='character:21' "
+        + "AND j.sink_account='system:guild_creation' AND j.asset_type='GOLD' AND j.item_uid=0 "
+        + "AND j.side=1 AND j.delta_amount=100 AND j.balance_after=100") == 1,
+        "missing non-solo guild creation credit leg");
+    sql(db, "INSERT INTO game_character VALUES(24,25,500)");
+    check(store.create(24, "Practice", "memo").result() == 4, "duplicate guild name rejected");
+    check(store.create(23, "PoorGuild", "memo").result() == 5, "insufficient gold rejected");
+    check(count(db, "SELECT gold FROM game_character WHERE id=24") == 500, "duplicate failure changed gold");
+    check(count(db, "SELECT gold FROM game_character WHERE id=23") == 10, "insufficient gold failure changed gold");
+    sql(db, "UPDATE guild_rule SET value='0' WHERE key='CostToCreateGuild'");
+    var free = store.create(24, "FreeGuild", "memo");
+    check(free.changed() && free.result() == 0, "free guild creation");
+    check(count(db, "SELECT gold FROM game_character WHERE id=24") == 500, "free creation debited gold");
+    check(count(db, "SELECT count(*) FROM economy_ledger_tx") == 1, "failed or free creation wrote ledger tx");
+    check(count(db, "SELECT count(*) FROM economy_double_entry_journal") == 2,
+        "failed or free creation wrote journal rows");
+  }
+
   private static void ordinaryCreate(Path root, String mode) throws Exception {
     try (var db = new Database(root.resolve("owned-guild-creation.db").toString())) {
+      check(!db.solo().enabled() && UnifiedGameLedgerRepository.enabled(),
+          "ordinary creation test requires non-solo mode with unified ledger enabled");
       creationSetup(db);
       var store = new GuildDao(db);
       if (mode.equals("normal")) {
@@ -118,6 +149,8 @@ public final class Phase18GuildEquipmentParity {
         check(store.create(99, "Practice", "memo").result() == 1, "unknown role");
         check(store.create(22, "Practice", "memo").result() == 6, "original level rule");
         check(store.create(23, "Practice", "memo").result() == 5, "original cost rule");
+        check(count(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='economy_ledger_tx'") == 0,
+            "rejected creations initialized ledger");
       } else {
         String fault = switch (mode) {
           case "fee-rewrite" -> "CREATE TRIGGER fault AFTER UPDATE OF gold ON game_character"
@@ -133,6 +166,8 @@ public final class Phase18GuildEquipmentParity {
         check(count(db, "SELECT gold FROM game_character WHERE id=21") == 1000, "failed debit changed balance");
         check(count(db, "SELECT count(*) FROM game_guild") == 0, "failed creation left guild");
         check(count(db, "SELECT count(*) FROM guild_member") == 0, "failed creation left member");
+        check(count(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='economy_ledger_tx'") == 0,
+            "rolled-back creation left ledger");
         sql(db, "DROP TRIGGER fault");
       }
       var created = store.create(21, "Practice", "memo");
@@ -141,6 +176,7 @@ public final class Phase18GuildEquipmentParity {
       check(count(db, "SELECT gold FROM game_character WHERE id=21") == 900, "exactly one debit");
       check(count(db, "SELECT count(*) FROM guild_member") == 1, "exactly one membership");
       check(count(db, "SELECT gold FROM game_character WHERE id=22") == 1000, "another role changed");
+      verifyOrdinaryCreationLedger(db, store, created.guild().oid());
       System.out.println("PASS ordinary guild creation " + mode);
     }
   }
@@ -668,6 +704,7 @@ public final class Phase18GuildEquipmentParity {
     var root = Files.createDirectory(Path.of(args[0]));
     departure(root, "all");
     presets(root, "all");
+    ordinaryCreate(root, "normal");
     try (var db = new Database(root.resolve("isolated.db").toString())) {
       seed(db);
       guild(db);

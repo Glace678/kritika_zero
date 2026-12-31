@@ -162,6 +162,10 @@ final class RoleSaveProjection {
                 this.ctx.database(),
                 org.jfzr.feature.P12WaveRouter.batchEngineFor(this.ctx.database())),
             (int) inputCharacter.id()));
+    lookup2.put(
+        "AvatarQuickSlotPremiumCount",
+        RoleProtocolDefaults.avatarQuickSlotPremiumCount(
+            this.ctx.database(), inputCharacter.id()));
     lookup2.put("GameLv", (long) inputCharacter.level());
     lookup2.put("GameXp", inputCharacter.exp());
     lookup2.put("Gold", inputCharacter.gold());

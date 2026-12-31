@@ -1013,10 +1013,26 @@ public final class SessionValuesDao {
   }
 
   public DyePurchase buyDye(long account, long product) {
-    return buyDye(account, -1L, product);
+    return buyDye(account, -1L, product, null);
   }
 
   public DyePurchase buyDye(long account, long characterId, long product) {
+    return buyDye(account, characterId, product, null);
+  }
+
+  public static String resolveDyeRequestKey(
+      org.jfzr.economy.zenith.CashPointJournal.ReplayKeyWindow window,
+      long account,
+      long characterId,
+      long product) {
+    if (window == null) {
+      return null;
+    }
+    String actorKey = account + ":" + characterId;
+    return window.resolve("dye-e036", actorKey, Long.toString(account), Long.toString(product));
+  }
+
+  public DyePurchase buyDye(long account, long characterId, long product, String requestKey) {
     try (var connection = db.open(); var write = WriteTxn.withFiveSecondWait(connection)) {
       int before = dyePoints(connection, account);
       int cash = readDyeAccountCash(connection, account);
@@ -1036,7 +1052,7 @@ public final class SessionValuesDao {
       int price = offer.policy.effectivePrice();
       int after = Math.addExact(before, offer.points);
       int cashAfter = cash - price;
-      debitDyeCurrency(connection, account, price, cashAfter, after);
+      debitDyeCurrency(connection, account, price, cashAfter, after, requestKey);
       recordDyePurchase(connection, account, product, offer.points, price, before, after);
       write.commit();
       return new DyePurchase(true, before, after, price, cashAfter);
@@ -1079,7 +1095,7 @@ public final class SessionValuesDao {
   }
 
   private static void debitDyeCurrency(
-      Connection connection, long account, int price, int cashAfter, int after)
+      Connection connection, long account, int price, int cashAfter, int after, String requestKey)
       throws SQLException {
     String debit = "UPDATE account SET cash_point=cash_point-? WHERE id=? AND cash_point>=?";
     try (var update = connection.prepareStatement(debit)) {
@@ -1091,7 +1107,7 @@ public final class SessionValuesDao {
       }
     }
     org.jfzr.economy.zenith.CashPointJournal.consume(
-        connection, 0xE036, null, account, "dye_point", price, 0L, cashAfter, 0L);
+        connection, 0xE036, requestKey, account, "dye_point", price, 0L, cashAfter, 0L);
     String credit = "INSERT INTO account_dye_point VALUES(?,?) "
         + "ON CONFLICT(account_id) DO UPDATE SET points=excluded.points";
     try (var update = connection.prepareStatement(credit)) {

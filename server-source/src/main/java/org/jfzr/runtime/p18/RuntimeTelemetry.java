@@ -169,6 +169,9 @@ public final class RuntimeTelemetry {
     }
     d.put("anonymous_pool_borrows", ArenaPacketPool.borrows());
     d.put("anonymous_pool_misses", ArenaPacketPool.misses());
+    d.put("pool_active_borrowed", ArenaPacketPool.activeBorrowed());
+    d.put("pool_double_release_rejected", ArenaPacketPool.doubleReleaseRejected());
+    d.put("pool_lease_timeouts", ArenaPacketPool.leaseTimeouts());
     d.put("client_largest_virtual_gap", "unavailable: separate client address space");
     return d;
   }

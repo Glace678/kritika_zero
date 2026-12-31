@@ -9,9 +9,35 @@ import java.sql.*;
 import org.jfzr.data.Database;
 
 /** Command is evaluated after SQLite has granted the write reservation. No network IO here. */
-final class EconomyTransaction {
+public final class EconomyTransaction {
   interface Work<T> {
     T run(Connection connection) throws Exception;
+  }
+
+  public static String activeCharacterClause(Connection connection, String alias)
+      throws SQLException {
+    if (!TradeModels.columnExists(connection, "game_character", "delete_at")) {
+      return "";
+    }
+    String prefix = alias == null || alias.isBlank() ? "" : alias + ".";
+    return " AND " + prefix + "delete_at IS NULL";
+  }
+
+  public static void requireActiveCharacter(Connection connection, long owner)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "game_character")) {
+      return;
+    }
+    String sql =
+        "SELECT 1 FROM game_character WHERE id=?" + activeCharacterClause(connection, "");
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, owner);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Unknown role");
+        }
+      }
+    }
   }
 
   static <T> T write(Database db, Work<T> work) throws Exception {
@@ -39,8 +65,9 @@ final class EconomyTransaction {
   }
 
   static long wallet(Connection connection, long owner) throws SQLException {
-    try (PreparedStatement findGameCharacter =
-        connection.prepareStatement("SELECT gold FROM game_character WHERE id=?")) {
+    String sql =
+        "SELECT gold FROM game_character WHERE id=?" + activeCharacterClause(connection, "");
+    try (PreparedStatement findGameCharacter = connection.prepareStatement(sql)) {
       findGameCharacter.setLong(1, owner);
       try (ResultSet rows = findGameCharacter.executeQuery()) {
         if (!rows.next()) {
@@ -57,8 +84,10 @@ final class EconomyTransaction {
       throw new IllegalArgumentException("Insufficient gold or wallet limit");
     }
 
-    try (var updateGameCharacter =
-        connection.prepareStatement("UPDATE game_character SET gold=? WHERE id=? AND gold=?")) {
+    String sql =
+        "UPDATE game_character SET gold=? WHERE id=? AND gold=?"
+            + activeCharacterClause(connection, "");
+    try (var updateGameCharacter = connection.prepareStatement(sql)) {
       updateGameCharacter.setLong(1, next);
       updateGameCharacter.setLong(2, owner);
       updateGameCharacter.setLong(3, old);

@@ -330,11 +330,43 @@ final class Phase9PetExpeditionLedger {
   }
 
   private static Phase9ResponseData.RewardItem grantCatalogReward(
-      Connection connection, Phase9Endgame game, long owner, StockPetExpeditions.Reward reward)
+      Connection connection,
+      Phase9Endgame game,
+      long owner,
+      int slot,
+      int tier,
+      long now,
+      int repeatCount,
+      boolean special,
+      StockPetExpeditions.Reward reward)
       throws Exception {
-    game.credit(connection, reward.item(), reward.quantity());
-    HomesteadInventoryBridge.grantItem(
-        connection, owner, reward.item(), "MATERIAL_TAB", "HIGH", reward.quantity());
+    String kind = special ? "special" : "normal";
+    String mailSourceKey =
+        "pet_explore:"
+            + owner
+            + ":"
+            + slot
+            + ":"
+            + tier
+            + ":"
+            + now
+            + ":"
+            + repeatCount
+            + ":"
+            + kind
+            + ":"
+            + reward.item();
+    HomesteadInventoryBridge.grantSingleSourceItem(
+        connection,
+        game,
+        owner,
+        reward.item(),
+        reward.quantity(),
+        "MATERIAL_TAB",
+        "HIGH",
+        mailSourceKey,
+        "宠物远征奖励",
+        "背包空间不足，宠物远征奖励已通过系统邮件发送。");
     return new Phase9ResponseData.RewardItem(reward.item(), reward.quantity(), 0L, "");
   }
 
@@ -370,17 +402,38 @@ final class Phase9PetExpeditionLedger {
     List<Phase9ResponseData.RewardItem> normal = new ArrayList<>();
     List<Phase9ResponseData.RewardItem> special = new ArrayList<>();
     if (!normalPool.isEmpty()) {
-      normal.add(grantCatalogReward(connection, game, owner, pickWeighted(normalPool, seed)));
+      normal.add(
+          grantCatalogReward(
+              connection,
+              game,
+              owner,
+              slot,
+              tier,
+              now,
+              repeatCount,
+              false,
+              pickWeighted(normalPool, seed)));
     }
     if (!specialPool.isEmpty() && claimMode == CLAIM_MODE_SPECIAL) {
       String grade = resolvePetGrade(connection, owner, petId, petSerial, catalog);
       int cost = catalog.specialClaimCost(grade);
       boolean paid =
           cost <= 0 || consumeSpecialTicket(connection, owner, catalog.specialClaimItem(), cost);
-      require(paid);
-      special.add(
-          grantCatalogReward(
-              connection, game, owner, pickWeighted(specialPool, seed ^ 0x9E3779B9L)));
+      if (paid) {
+        special.add(
+            grantCatalogReward(
+                connection,
+                game,
+                owner,
+                slot,
+                tier,
+                now,
+                repeatCount,
+                true,
+                pickWeighted(specialPool, seed ^ 0x9E3779B9L)));
+      } else if (claimMode == CLAIM_MODE_SPECIAL) {
+        require(false);
+      }
     }
     growPetCharm(connection, owner, petId, petSerial, tier);
     return new SlotRewards(normal, special);

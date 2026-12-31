@@ -68,6 +68,9 @@ public final class VillageDpsAndMonsterWaveRegression {
     check(handled, "派发成功 op=0x" + Integer.toHexString(opcode));
     P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(opcode);
     check(sink.size() == 1, "单条回包 op=0x" + Integer.toHexString(opcode));
+    check(
+        sink.get(0).opcode() == schema.s2cOpcode(),
+        "回包 S2C 协议号对齐 schema op=0x" + Integer.toHexString(opcode));
     byte[] replyBody = sink.get(0).body();
     if (StageRankingStore.supportsStageRank(opcode)) {
       return decodeRankReply(schema, replyBody);
@@ -348,23 +351,29 @@ public final class VillageDpsAndMonsterWaveRegression {
         && list3.size() == 1 && asLong(list3.get(0), "RankNumber") == 5L,
         "0xC215 第 3 页与未上榜玩家 RankNumber=0 正确");
 
+    check(P12BinaryWireCodec.route(P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK).s2cOpcode() == 12051,
+        "0xE252 映射至原生 S2C 12051");
     Map<String, Object> searchTie = dispatchAndDecode(
         db, third, P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK, RoleListBuilder.wstr("WaveTieB"));
-    check(asInt(searchTie, "Result") == 0 && asLong(searchTie, "RankNumber") == 1L
-        && "WaveTieB".equals(searchTie.get("PlayerId")) && Boolean.FALSE.equals(searchTie.get("IsMyRank")),
-        "0xE252 精确搜索并列第 1 名 WaveTieB 正确");
+    check(asInt(searchTie, "Result") == 0 && "10381:12713".equals(searchTie.get("Rank"))
+        && asLong(searchTie, "RankNumber") == 1L && asLong(searchTie, "OidPlayer") == 902L
+        && "WaveTieB".equals(searchTie.get("PlayerId")) && asInt(searchTie, "ClassType") == 2
+        && !searchTie.containsKey("Top100RankList") && !searchTie.containsKey("IsMyRank"),
+        "0xE252 S2C 12051 精确搜索并列第 1 名 WaveTieB 正确");
 
     Map<String, Object> searchSelf = dispatchAndDecode(
         db, third, P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK, RoleListBuilder.wstr("WaveThird"));
-    check(asInt(searchSelf, "Result") == 0 && asLong(searchSelf, "RankNumber") == 3L
-        && "WaveThird".equals(searchSelf.get("PlayerId")) && Boolean.TRUE.equals(searchSelf.get("IsMyRank")),
-        "0xE252 精确搜索自身 WaveThird 返回 RankNumber=3 IsMyRank=true");
+    check(asInt(searchSelf, "Result") == 0 && "10381:12713".equals(searchSelf.get("Rank"))
+        && asLong(searchSelf, "RankNumber") == 3L && asLong(searchSelf, "OidPlayer") == 903L
+        && "WaveThird".equals(searchSelf.get("PlayerId")) && asInt(searchSelf, "ClassType") == 3
+        && !searchSelf.containsKey("Top100RankList"),
+        "0xE252 S2C 12051 精确搜索自身 WaveThird 返回单条 RankNumber=3");
 
     Map<String, Object> searchMiss = dispatchAndDecode(
         db, unranked, P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK, RoleListBuilder.wstr("NoSuchWavePlayer"));
-    check(asInt(searchMiss, "Result") == 1 && asLong(searchMiss, "RankNumber") == 0L
-        && asRankList(searchMiss, "Top100RankList").isEmpty(),
-        "0xE252 搜索未上榜玩家返回 Result=1 RankNumber=0 且列表为空");
+    check(asInt(searchMiss, "Result") == 1 && "10381:12713".equals(searchMiss.get("Rank"))
+        && asLong(searchMiss, "RankNumber") == 0L && !searchMiss.containsKey("Top100RankList"),
+        "0xE252 S2C 12051 搜索未上榜玩家返回 Result=1 RankNumber=0 且无 Top100RankList");
   }
 
   private static Map<String, Object> readChannelVillageDpsReply(EmbeddedChannel channel) {

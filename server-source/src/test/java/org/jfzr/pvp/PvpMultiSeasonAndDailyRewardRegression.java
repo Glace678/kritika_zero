@@ -196,7 +196,7 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
       long day1 = Instant.parse("2026-12-29T10:00:00Z").toEpochMilli();
       long day2 = Instant.parse("2026-12-30T00:05:00Z").toEpochMilli();
 
-      // Match 1 on Day 1: 201 beats 202
+      // Match 1 on Day 1: 201 beats 202 -> progress recorded only, NOT pre-claimed!
       int room1 = matchPair(dao, 201, "Alpha", 202, "Beta");
       PvpMatchService.settleMatch(dao, room1, 201, 202, false, day1);
       var p201M1 = PvpMatchService.dailyPvpProgress(dao, 201, day1);
@@ -204,41 +204,61 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
       long expectedBothGold = PvpMatchService.DAILY_PARTICIPATION_GOLD + PvpMatchService.DAILY_FIRST_WIN_GOLD;
       int expectedBothPts = PvpMatchService.DAILY_PARTICIPATION_POINTS + PvpMatchService.DAILY_FIRST_WIN_POINTS;
       check(p201M1.matchesPlayed() == 1 && p201M1.wins() == 1
-          && p201M1.participationClaimed() && p201M1.firstWinClaimed()
-          && p201M1.totalRewardGold() == expectedBothGold && p201M1.totalRewardPoints() == expectedBothPts,
-          "winner got participation + first win once: " + p201M1);
+          && !p201M1.participationClaimed() && !p201M1.firstWinClaimed()
+          && p201M1.totalRewardGold() == 0L && p201M1.totalRewardPoints() == 0,
+          "winner progress recorded without pre-claim: " + p201M1);
       check(p202M1.matchesPlayed() == 1 && p202M1.wins() == 0
-          && p202M1.participationClaimed() && !p202M1.firstWinClaimed()
-          && p202M1.totalRewardGold() == PvpMatchService.DAILY_PARTICIPATION_GOLD
-          && p202M1.totalRewardPoints() == PvpMatchService.DAILY_PARTICIPATION_POINTS,
-          "loser got participation only: " + p202M1);
+          && !p202M1.participationClaimed() && !p202M1.firstWinClaimed()
+          && p202M1.totalRewardGold() == 0L && p202M1.totalRewardPoints() == 0,
+          "loser progress recorded without pre-claim: " + p202M1);
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=201") == 0L,
+          "201 wallet unchanged before explicit claim");
+
+      // First claim for 201 credits participation + first win to game_character.gold; replay returns 0
+      var claim201First = PvpMatchService.claimDailyPvpReward(dao, 201, day1);
+      var claim201Dup = PvpMatchService.claimDailyPvpReward(dao, 201, day1);
+      check(claim201First.claimed() && claim201First.participationClaimed() && claim201First.firstWinClaimed()
+          && claim201First.grantedGold() == expectedBothGold && claim201First.grantedPoints() == expectedBothPts,
+          "201 first claim granted both rewards: " + claim201First);
+      check(!claim201Dup.claimed() && claim201Dup.grantedGold() == 0L
+          && claim201Dup.totalRewardGold() == expectedBothGold,
+          "201 second claim idempotent: " + claim201Dup);
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=201") == expectedBothGold,
+          "201 wallet credited exactly once");
+
+      // 202 claims participation only after Match 1 loss
+      var claim202Part = PvpMatchService.claimDailyPvpReward(dao, 202, day1);
+      check(claim202Part.claimed() && claim202Part.participationClaimed() && !claim202Part.firstWinClaimed()
+          && claim202Part.grantedGold() == PvpMatchService.DAILY_PARTICIPATION_GOLD
+          && claim202Part.grantedPoints() == PvpMatchService.DAILY_PARTICIPATION_POINTS,
+          "202 claimed participation only: " + claim202Part);
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=202")
+          == PvpMatchService.DAILY_PARTICIPATION_GOLD, "202 wallet credited participation gold");
 
       // Match 2 on Day 1: 202 beats 201 -> 202 unlocks first-win only; 201 gets no duplicate reward
       int room2 = matchPair(dao, 201, "Alpha", 202, "Beta");
       PvpMatchService.settleMatch(dao, room2, 202, 201, false, day1 + 60_000L);
-      var p201M2 = PvpMatchService.dailyPvpProgress(dao, 201, day1);
-      var p202M2 = PvpMatchService.dailyPvpProgress(dao, 202, day1);
-      check(p201M2.matchesPlayed() == 2 && p201M2.wins() == 1
-          && p201M2.totalRewardGold() == expectedBothGold && p201M2.totalRewardPoints() == expectedBothPts,
-          "201 no duplicate reward on match 2: " + p201M2);
-      check(p202M2.matchesPlayed() == 2 && p202M2.wins() == 1
-          && p202M2.participationClaimed() && p202M2.firstWinClaimed()
-          && p202M2.totalRewardGold() == expectedBothGold && p202M2.totalRewardPoints() == expectedBothPts,
-          "202 unlocked first-win without duplicate participation: " + p202M2);
+      var claim201AfterM2 = PvpMatchService.claimDailyPvpReward(dao, 201, day1);
+      var claim202Win = PvpMatchService.claimDailyPvpReward(dao, 202, day1);
+      check(!claim201AfterM2.claimed() && claim201AfterM2.matchesPlayed() == 2
+          && claim201AfterM2.grantedGold() == 0L,
+          "201 no duplicate reward on match 2: " + claim201AfterM2);
+      check(claim202Win.claimed() && claim202Win.participationClaimed() && claim202Win.firstWinClaimed()
+          && claim202Win.grantedGold() == PvpMatchService.DAILY_FIRST_WIN_GOLD
+          && claim202Win.grantedPoints() == PvpMatchService.DAILY_FIRST_WIN_POINTS
+          && claim202Win.totalRewardGold() == expectedBothGold
+          && claim202Win.totalRewardPoints() == expectedBothPts,
+          "202 claimed first-win without duplicate participation: " + claim202Win);
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=202") == expectedBothGold,
+          "202 wallet total equals participation + first win");
 
       // Match 3 on Day 1: 202 wins again -> neither receives extra daily rewards
       int room3 = matchPair(dao, 201, "Alpha", 202, "Beta");
       PvpMatchService.settleMatch(dao, room3, 202, 201, false, day1 + 120_000L);
-      var p202M3 = PvpMatchService.dailyPvpProgress(dao, 202, day1);
-      check(p202M3.matchesPlayed() == 3 && p202M3.wins() == 2
-          && p202M3.totalRewardGold() == expectedBothGold && p202M3.totalRewardPoints() == expectedBothPts,
-          "no extra reward on repeat win same day: " + p202M3);
-
-      // claimDailyPvpReward after settlement is idempotent and does not double grant
-      var replayClaim = PvpMatchService.claimDailyPvpReward(dao, 201, day1);
-      check(!replayClaim.claimed() && replayClaim.grantedGold() == 0L
-          && replayClaim.totalRewardGold() == expectedBothGold,
-          "claimDailyPvpReward is idempotent after settlement: " + replayClaim);
+      var claim202M3 = PvpMatchService.claimDailyPvpReward(dao, 202, day1);
+      check(!claim202M3.claimed() && claim202M3.matchesPlayed() == 3 && claim202M3.wins() == 2
+          && claim202M3.grantedGold() == 0L && claim202M3.totalRewardGold() == expectedBothGold,
+          "no extra reward on repeat win same day: " + claim202M3);
 
       // Same-account custom room (201 & 203 share account 2001) must NOT grant daily progress
       try (Connection conn = db.open()) {
@@ -255,11 +275,17 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
       // Next UTC calendar day refreshes daily rewards cleanly while preserving Day 1
       int roomDay2 = matchPair(dao, 201, "Alpha", 202, "Beta");
       PvpMatchService.settleMatch(dao, roomDay2, 201, 202, false, day2);
-      var p201Day2 = PvpMatchService.dailyPvpProgress(dao, 201, day2);
+      var p201Day2Before = PvpMatchService.dailyPvpProgress(dao, 201, day2);
+      check("2026-12-30".equals(p201Day2Before.dayKey()) && p201Day2Before.matchesPlayed() == 1
+          && p201Day2Before.wins() == 1 && !p201Day2Before.participationClaimed()
+          && !p201Day2Before.firstWinClaimed(),
+          "next day progress starts unclaimed: " + p201Day2Before);
+      var p201Day2Claim = PvpMatchService.claimDailyPvpReward(dao, 201, day2);
       var p201Day1Check = PvpMatchService.dailyPvpProgress(dao, 201, day1);
-      check("2026-12-30".equals(p201Day2.dayKey()) && p201Day2.matchesPlayed() == 1 && p201Day2.wins() == 1
-          && p201Day2.totalRewardGold() == expectedBothGold,
-          "next day refreshes daily rewards: " + p201Day2);
+      check(p201Day2Claim.claimed() && p201Day2Claim.grantedGold() == expectedBothGold,
+          "next day refreshes daily rewards: " + p201Day2Claim);
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=201") == expectedBothGold * 2L,
+          "201 wallet credited again on day 2");
       check("2026-12-29".equals(p201Day1Check.dayKey()) && p201Day1Check.matchesPlayed() == 3,
           "previous day ledger preserved: " + p201Day1Check);
 

@@ -195,25 +195,22 @@ public final class LiveWaterPatches {
         if (zone == null || point == null || velocity == null || action == null || !zone.wade(point)) {
             return Optional.empty();
         }
+        double speed = Math.hypot(velocity.x(), velocity.z());
+        if (speed == 0.0) {
+            return Optional.empty();
+        }
         Optional<NavTerrain.LocatedCell> located = terrain.locateZone(zone, WINDOW_SIZE, WINDOW_SIZE);
         if (located.isEmpty()) {
             return Optional.empty();
         }
         NavTerrain.Window window = located.get().window();
-        long contactTime = effectiveNow(nowNanos);
-        Resident resident = residents.get(window);
-        if (resident == null) {
-            if (isEvictionProtected(nowNanos)) {
-                return Optional.empty();
-            }
-            resident = new Resident(terrain.open(window), zone.drag(), contactTime);
-            admit(window, resident);
-        } else {
-            resident.lastContact = monotonicMax(resident.lastContact, contactTime);
+        double[] clampedVelocity = clampHorizontalVelocity(velocity.x(), velocity.z());
+        if (clampedVelocity == null) {
+            return Optional.empty();
         }
         CellAddress address = new CellAddress(located.get().localX(), located.get().localY());
-        double[] clampedVelocity = clampHorizontalVelocity(velocity.x(), velocity.z());
-        if (clampedVelocity == null || !wet(resident.patch.water(), address)) {
+        Resident resident = resolveWetResident(window, address, zone.drag(), nowNanos);
+        if (resident == null) {
             return Optional.empty();
         }
         WaterInteraction.Exchange exchange = WaterInteraction.contact(resident.patch.water(), address.x(),
@@ -266,6 +263,28 @@ public final class LiveWaterPatches {
             }
         }
         return oldest;
+    }
+
+    private Resident resolveWetResident(NavTerrain.Window window, CellAddress address, double drag, long nowNanos) {
+        long contactTime = effectiveNow(nowNanos);
+        Resident resident = residents.get(window);
+        if (resident != null) {
+            if (!wet(resident.patch.water(), address)) {
+                return null;
+            }
+            resident.lastContact = monotonicMax(resident.lastContact, contactTime);
+            return resident;
+        }
+        if (isEvictionProtected(nowNanos)) {
+            return null;
+        }
+        NavTerrain.Patch candidate = terrain.open(window);
+        if (!wet(candidate.water(), address)) {
+            return null;
+        }
+        Resident admitted = new Resident(candidate, drag, contactTime);
+        admit(window, admitted);
+        return admitted;
     }
 
     private boolean isEvictionProtected(long nowNanos) {
