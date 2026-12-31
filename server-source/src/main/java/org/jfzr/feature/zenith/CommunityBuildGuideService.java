@@ -54,6 +54,7 @@ public final class CommunityBuildGuideService implements AutoCloseable {
         "jdbc:sqlite:" + privateShelf.toAbsolutePath().toUri().toASCIIString() + "?mode=rw";
     var c = DriverManager.getConnection(url);
     try (var s = c.createStatement()) {
+      s.execute("PRAGMA busy_timeout=5000");
       s.execute("PRAGMA trusted_schema=OFF");
       s.execute("PRAGMA foreign_keys=ON");
       if (!existed) {
@@ -102,9 +103,41 @@ public final class CommunityBuildGuideService implements AutoCloseable {
   }
 
   private static void ensureReactionTables(Connection connection) throws SQLException {
-    try (var s = connection.createStatement()) {
-      createReactionTables(s);
+    if (reactionTablesReady(connection) && !hasUnbackfilledLegacyLikes(connection)) {
+      return;
     }
+    if (connection.isReadOnly() || AdminSupport.scalar(connection, "PRAGMA query_only") != 0) {
+      return;
+    }
+    try (var tx = WriteTxn.withFiveSecondWait(connection);
+        var s = connection.createStatement()) {
+      createReactionTables(s);
+      s.execute(
+          "INSERT OR IGNORE INTO p18_build_likes(role,id,actor_id,created_at_ms) "
+              + "SELECT b.role,b.id,0,"
+              + "CASE WHEN b.created>0 THEN b.created*1000 ELSE unixepoch()*1000 END "
+              + "FROM p18_community_builds b WHERE b.liked<>0 AND NOT EXISTS ("
+              + "SELECT 1 FROM p18_build_likes l WHERE l.role=b.role AND l.id=b.id)");
+      tx.commit();
+    }
+  }
+
+  private static boolean reactionTablesReady(Connection connection) throws SQLException {
+    var rows =
+        AdminSupport.rows(
+            connection,
+            "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type='table' "
+                + "AND name IN ('p18_build_likes','p18_build_favorites')");
+    return !rows.isEmpty() && ((Number) rows.get(0).get("cnt")).intValue() == 2;
+  }
+
+  private static boolean hasUnbackfilledLegacyLikes(Connection connection) throws SQLException {
+    var rows =
+        AdminSupport.rows(
+            connection,
+            "SELECT 1 AS hit FROM p18_community_builds b WHERE b.liked<>0 AND NOT EXISTS ("
+                + "SELECT 1 FROM p18_build_likes l WHERE l.role=b.role AND l.id=b.id) LIMIT 1");
+    return !rows.isEmpty();
   }
 
   private static void createReactionTables(Statement s) throws SQLException {
@@ -273,10 +306,6 @@ public final class CommunityBuildGuideService implements AutoCloseable {
     boolean isLikes = "p18_build_likes".equals(table);
     try (var tx = WriteTxn.withFiveSecondWait(shelf)) {
       stored(role, id);
-      if (isLikes) {
-        AdminSupport.update(
-            shelf, "DELETE FROM p18_build_likes WHERE role=? AND id=? AND actor_id=0", role, id);
-      }
       if (active) {
         AdminSupport.update(
             shelf,
@@ -301,8 +330,11 @@ public final class CommunityBuildGuideService implements AutoCloseable {
   public ReactionSummary reactionSummary(String role, String id, long actorId) throws SQLException {
     requireRole(role);
     require(actorId > 0, "positive actorId required");
-    stored(role, id);
-    return readReactionSummary(role, id, actorId);
+    return readSnapshot(
+        () -> {
+          stored(role, id);
+          return readReactionSummary(role, id, actorId);
+        });
   }
 
   private ReactionSummary readReactionSummary(String role, String id, long actorId)
