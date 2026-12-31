@@ -25,6 +25,10 @@ public final class PartyModels {
   public static final int MAX_LIST_PER_PAGE = 20;
   public static final int MAX_INVITE_CANDIDATES = 100;
   public static final int MAX_LIST_FRAME_BYTES = 60_000;
+  public static final long PLAYER_LIST_COOLDOWN_NS = 1_000_000_000L;
+  public static final long PROFILE_CACHE_TTL_NS = 5_000_000_000L;
+  public static final int PROFILE_CACHE_MAX_ENTRIES = 2048;
+  public static final int PLAYER_LIST_CACHE_MAX_ENTRIES = 1024;
   public static final long INVITE_TTL_NS = 60_000_000_000L;
   public static final long JOIN_REQUEST_TTL_NS = 60_000_000_000L;
   public static final long ENTER_WAITING_TTL_NS = 60_000_000_000L;
@@ -499,8 +503,11 @@ public final class PartyModels {
     List<MemberSnapshot> safeCandidates = candidates == null ? List.of() : candidates;
     List<byte[]> encodedItems = new ArrayList<>(safeCandidates.size());
     int usedBytes = 8;
-    for (int i = 0; i < safeCandidates.size(); i++) {
-      byte[] itemBytes = encodeInviteCandidateEntry(i, safeCandidates.get(i));
+    for (MemberSnapshot candidate : safeCandidates) {
+      if (candidate == null) {
+        continue;
+      }
+      byte[] itemBytes = encodeInviteCandidateEntry(encodedItems.size(), candidate);
       if (usedBytes + itemBytes.length > MAX_LIST_FRAME_BYTES) {
         break;
       }

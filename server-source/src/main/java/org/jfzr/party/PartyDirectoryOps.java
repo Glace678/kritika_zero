@@ -363,26 +363,52 @@ final class PartyDirectoryOps {
   }
 
   static List<MemberSnapshot> listPlayersForInvite(PartyState state, int requesterCharId) {
-    List<Session> candidates = new ArrayList<>();
+    long nowNs = state.nowNs();
+    List<MemberSnapshot> cached = state.cachedInvitePlayerList(requesterCharId, nowNs);
+    if (cached != null) {
+      return cached;
+    }
+    List<Session> candidates;
     synchronized (state) {
-      for (Session candidate : state.sessions.byStage(Stage.GAME)) {
-        if (!PartyState.isActiveGameSession(candidate)
-            || candidate.characterId() == requesterCharId
-            || state.byMember.containsKey(candidate.characterId())) {
-          continue;
-        }
-        candidates.add(candidate);
-        if (candidates.size() >= PartyModels.MAX_INVITE_CANDIDATES) {
-          break;
-        }
-      }
+      candidates = collectInviteCandidatesLocked(state, requesterCharId);
     }
     List<MemberSnapshot> out = new ArrayList<>(candidates.size());
     for (Session candidate : candidates) {
       MemberProfile profile = state.resolveProfile(candidate);
       out.add(state.memberFromProfile(candidate, profile).snapshot());
     }
-    return List.copyOf(out);
+    List<MemberSnapshot> result = List.copyOf(out);
+    state.cacheInvitePlayerList(requesterCharId, result, nowNs);
+    return result;
+  }
+
+  private static List<Session> collectInviteCandidatesLocked(PartyState state, int requesterCharId) {
+    int limit = PartyModels.MAX_INVITE_CANDIDATES;
+    Session requester = state.findSessionByCharId(requesterCharId);
+    String requesterStage = requester == null ? null : requester.currentStage();
+    boolean hasStage = requesterStage != null && !requesterStage.isBlank();
+    List<Session> sameStage = new ArrayList<>();
+    List<Session> otherStage = new ArrayList<>();
+    for (Session candidate : state.sessions.byStage(Stage.GAME)) {
+      if (!PartyState.isActiveGameSession(candidate)
+          || candidate.characterId() == requesterCharId
+          || state.byMember.containsKey(candidate.characterId())) {
+        continue;
+      }
+      if (!hasStage || requesterStage.equals(candidate.currentStage())) {
+        sameStage.add(candidate);
+        if (sameStage.size() >= limit) {
+          return sameStage;
+        }
+      } else if (otherStage.size() < limit) {
+        otherStage.add(candidate);
+      }
+    }
+    int remaining = Math.min(limit - sameStage.size(), otherStage.size());
+    for (int i = 0; i < remaining; i++) {
+      sameStage.add(otherStage.get(i));
+    }
+    return sameStage;
   }
 
   static ActionResult setLootRule(PartyState state, Session leader, PartyModels.LootRule rule) {
@@ -436,6 +462,7 @@ final class PartyDirectoryOps {
     if (member == null) {
       return null;
     }
+    state.invalidateProfileCache(member.characterId());
     MemberProfile profile = state.hasProfileResolver() ? state.resolveProfile(member) : null;
     PartySnapshot snap;
     PartyDungeonSync.RunTermination terminatedRun;

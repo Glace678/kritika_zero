@@ -4,9 +4,12 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.feature.room.RoomInviteLobbyService;
 import org.jfzr.party.PartyModels;
 import org.jfzr.party.PartyModels.LootRule;
+import org.jfzr.party.PartyModels.MemberProfile;
 import org.jfzr.party.PartyModels.MemberSnapshot;
 import org.jfzr.party.PartyModels.PartySnapshot;
 import org.jfzr.party.PartyModels.Status;
@@ -29,6 +32,9 @@ public final class PartyLimitsAndFrameBudgetRegression {
     testEncodePartyInfoListResultFrameBudget();
     testEncodePlayerListForInviteResultFrameBudget();
     testListPlayersForInviteTruncatesToMaxCandidates();
+    testAdversarial1500CandidatesLimitsCacheAndCooldown();
+    testUltraLongCandidateNamesFrameBudgetAndNullSkipping();
+    testSameStagePrioritizationAndProfileCacheInvalidation();
     testWireCreatePartyRejectsOversizedWString();
     System.out.println("PASS: PartyLimitsAndFrameBudgetRegression");
   }
@@ -299,6 +305,170 @@ public final class PartyLimitsAndFrameBudgetRegression {
     check(listed.size() == PartyModels.MAX_INVITE_CANDIDATES,
         "listPlayersForInvite must truncate to MAX_INVITE_CANDIDATES="
             + PartyModels.MAX_INVITE_CANDIDATES + ", got " + listed.size());
+  }
+
+  private static void testAdversarial1500CandidatesLimitsCacheAndCooldown() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    AtomicLong clockNs = new AtomicLong(10_000_000_000L);
+    AtomicInteger resolveCalls = new AtomicInteger();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions,
+        new RoomInviteLobbyService(),
+        st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        null,
+        Map.of(),
+        null,
+        null,
+        null,
+        null,
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+        clockNs::get,
+        () -> clockNs.get() / 1_000_000L,
+        s -> {
+          resolveCalls.incrementAndGet();
+          return new MemberProfile(
+              "Hero_" + s.characterId(), 2, 70, 5000L, 5000L, 1000, 1000,
+              10000L, 500, 200, 100, 0, false);
+        },
+        null,
+        false);
+
+    Session requester = makeSession(sessions, 1, "Requester");
+    for (int i = 0; i < 1500; i++) {
+      makeSession(sessions, 1000 + i, "Player" + i);
+    }
+
+    // First wire request under 1500 online candidates.
+    check(parties.handle(requester,
+            new Packet(PartyModels.OP_C2S_REQUEST_PLAYER_LIST_FOR_INVITE, new byte[0])),
+        "wire player list request handled");
+    List<Packet> pkts = rx.getOrDefault(1, List.of());
+    check(pkts.size() == 1 && pkts.get(0).opcode() == PartyModels.OP_S2C_PLAYER_LIST_FOR_INVITE_RESULT,
+        "expected single 0xFE29 response");
+    Packet firstPkt = pkts.get(0);
+    check(firstPkt.body().length <= PartyModels.MAX_LIST_FRAME_BYTES
+            && firstPkt.body().length <= 65529,
+        "1500-candidate wire body must stay <= 60000 bytes, got " + firstPkt.body().length);
+    byte[] framed = FrameCodec.packetBuffer(
+        FrameCodec.HASH_NETSTREAM, firstPkt.opcode(), firstPkt.body());
+    check(framed.length == firstPkt.body().length + 6, "FrameCodec.packetBuffer must succeed");
+    int decodedCount = decodeInviteCandidateList(firstPkt.body());
+    check(decodedCount == PartyModels.MAX_INVITE_CANDIDATES && decodedCount <= 200,
+        "decoded candidate count must be bounded by MAX_INVITE_CANDIDATES, got " + decodedCount);
+    int callsAfterFirst = resolveCalls.get();
+    check(callsAfterFirst <= PartyModels.MAX_INVITE_CANDIDATES && callsAfterFirst > 0,
+        "profileResolver calls must be capped <= " + PartyModels.MAX_INVITE_CANDIDATES
+            + ", got " + callsAfterFirst);
+
+    // Burst 10 more requests inside PLAYER_LIST_COOLDOWN_NS -> 0 additional resolver calls.
+    for (int i = 0; i < 10; i++) {
+      clockNs.addAndGet(50_000_000L); // +50ms (total +500ms < 1s cooldown)
+      check(parties.handle(requester,
+              new Packet(PartyModels.OP_C2S_REQUEST_PLAYER_LIST_FOR_INVITE, new byte[0])),
+          "throttled wire player list request handled");
+    }
+    check(resolveCalls.get() == callsAfterFirst,
+        "cooldown window must prevent additional profileResolver calls, got "
+            + resolveCalls.get() + " vs " + callsAfterFirst);
+
+    // Advance past PLAYER_LIST_COOLDOWN_NS (1s) but still within PROFILE_CACHE_TTL_NS (5s).
+    clockNs.addAndGet(PartyModels.PLAYER_LIST_COOLDOWN_NS);
+    check(parties.handle(requester,
+            new Packet(PartyModels.OP_C2S_REQUEST_PLAYER_LIST_FOR_INVITE, new byte[0])),
+        "post-cooldown wire player list request handled");
+    check(resolveCalls.get() == callsAfterFirst,
+        "profile TTL cache must absorb lookups within PROFILE_CACHE_TTL_NS, got "
+            + resolveCalls.get() + " vs " + callsAfterFirst);
+
+    // Advance past PROFILE_CACHE_TTL_NS (5s) -> resolver refreshes, still capped <= MAX_INVITE_CANDIDATES.
+    clockNs.addAndGet(PartyModels.PROFILE_CACHE_TTL_NS + 1_000_000L);
+    List<MemberSnapshot> refreshed = parties.listPlayersForInvite(requester.characterId());
+    check(refreshed.size() == PartyModels.MAX_INVITE_CANDIDATES,
+        "refreshed list must remain capped at MAX_INVITE_CANDIDATES");
+    int callsAfterRefresh = resolveCalls.get();
+    check(callsAfterRefresh == callsAfterFirst + PartyModels.MAX_INVITE_CANDIDATES,
+        "expired profile cache should refresh bounded candidates, got delta="
+            + (callsAfterRefresh - callsAfterFirst));
+  }
+
+  private static void testUltraLongCandidateNamesFrameBudgetAndNullSkipping() {
+    String nearMaxName = "N".repeat(PartyModels.MAX_WSTRING_CHARS);
+    String nearMaxVillage = "V".repeat(PartyModels.MAX_WSTRING_CHARS);
+    List<MemberSnapshot> extreme = new ArrayList<>();
+    for (int i = 0; i < 60; i++) {
+      if (i % 7 == 0) {
+        extreme.add(null);
+      }
+      extreme.add(new MemberSnapshot(
+          i + 1, 3000 + i, nearMaxName, 3, 70, 5000L, 5000L, 1000, 1000,
+          nearMaxVillage, false, false, "", 1000L, 100, 100));
+    }
+    Packet pkt = PartyModels.encodePlayerListForInviteResult(extreme);
+    check(pkt.body().length <= PartyModels.MAX_LIST_FRAME_BYTES && pkt.body().length <= 65529,
+        "extreme candidate list must stay <= MAX_LIST_FRAME_BYTES, got " + pkt.body().length);
+    byte[] framed = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, pkt.opcode(), pkt.body());
+    check(framed.length == pkt.body().length + 6,
+        "FrameCodec.packetBuffer must succeed for extreme candidates");
+    int decodedCount = decodeInviteCandidateList(pkt.body());
+    check(decodedCount > 0 && decodedCount < 60,
+        "extreme candidate list must truncate cleanly with matching array count, got " + decodedCount);
+  }
+
+  private static void testSameStagePrioritizationAndProfileCacheInvalidation() {
+    SessionManager sessions = new SessionManager();
+    AtomicLong clockNs = new AtomicLong(1_000_000_000L);
+    AtomicInteger resolveCalls = new AtomicInteger();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions,
+        new RoomInviteLobbyService(),
+        st -> true,
+        (peer, pkt) -> {},
+        null,
+        Map.of(),
+        null,
+        null,
+        null,
+        null,
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+        clockNs::get,
+        () -> clockNs.get() / 1_000_000L,
+        s -> {
+          resolveCalls.incrementAndGet();
+          return new MemberProfile(
+              s.account(), 1, 50, 2000L, 2000L, 500, 500, 0L, 0, 0, 0, 0, false);
+        },
+        null,
+        false);
+
+    Session requester = makeSession(sessions, 1, "Requester");
+    requester.currentStage("TownB");
+    for (int i = 0; i < 120; i++) {
+      Session other = makeSession(sessions, 100 + i, "Other" + i);
+      other.currentStage("TownA");
+    }
+    for (int i = 0; i < 10; i++) {
+      Session local = makeSession(sessions, 500 + i, "Local" + i);
+      local.currentStage("TownB");
+    }
+
+    List<MemberSnapshot> listed = parties.listPlayersForInvite(requester.characterId());
+    check(listed.size() == PartyModels.MAX_INVITE_CANDIDATES, "capped at MAX_INVITE_CANDIDATES");
+    for (int i = 0; i < 10; i++) {
+      check("TownB".equals(listed.get(i).villageId()),
+          "same-stage candidates must be prioritized first at index " + i);
+    }
+
+    // Repeated invite lookup by name hits cached profiles instead of re-resolving sessions.
+    parties.createParty(requester, "T", "TownB", 101, "TownB", 1, 4, "", false);
+    parties.invite(requester, "Local0");
+    int afterFirstLookup = resolveCalls.get();
+    parties.invite(requester, "Local0");
+    int afterSecondLookup = resolveCalls.get();
+    check(afterSecondLookup == afterFirstLookup,
+        "repeated findSessionByName within TTL must hit profile cache, delta="
+            + (afterSecondLookup - afterFirstLookup));
   }
 
   private static void testWireCreatePartyRejectsOversizedWString() {
