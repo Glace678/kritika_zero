@@ -6,6 +6,7 @@ package org.jfzr.net.aoi;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -57,8 +58,10 @@ public final class VillagePositionStream {
   private final Seat[] members = new Seat[CAPACITY];
   private final int[] selected = new int[CAPACITY];
   private final ArrayList<Session> pendingGameSessions = new ArrayList<>();
+  private final ArrayList<Session> trackedNonGameSessions = new ArrayList<>();
   private long lastPendingCheckNanos = Long.MIN_VALUE;
   private int lastSyncedSessionCount = -1;
+  private int lastSyncedGameCount = -1;
   private boolean allGameSessionsIndexed;
   private int coldSyncCount;
 
@@ -179,6 +182,7 @@ public final class VillagePositionStream {
   public synchronized void forget(Session session) {
     movementGrid.remove(session);
     pendingGameSessions.remove(session);
+    trackedNonGameSessions.remove(session);
     fanoutTimestamps.remove(session);
     motionStates.remove(session);
     spatial.forget(session);
@@ -619,7 +623,11 @@ public final class VillagePositionStream {
     return new MovementRoomKey(village, sector, stageRoom);
   }
 
-  private void indexMovementPeer(Session session) {
+  private synchronized void indexMovementPeer(Session session) {
+    indexMovementPeer(session, true);
+  }
+
+  private void indexMovementPeer(Session session, boolean invalidateOnSpaceChange) {
     if (session == null) {
       return;
     }
@@ -627,20 +635,54 @@ public final class VillagePositionStream {
     if (!canBroadcast(session)
         || !validPoint(pos)
         || (!session.villageEntry() && session.stageRoom() == null)) {
-      movementGrid.remove(session);
+      if (movementGrid.contains(session)) {
+        movementGrid.remove(session);
+        if (invalidateOnSpaceChange) {
+          allGameSessionsIndexed = false;
+        }
+      }
       return;
     }
+    String stage = session.currentStage();
+    MovementRoomKey roomKey = movementRoomKey(session);
+    boolean spaceChanged =
+        invalidateOnSpaceChange
+            && movementGrid.contains(session)
+            && !movementGrid.matchesSpace(session, stage, roomKey);
     movementGrid.put(
         session,
-        session.currentStage(),
-        movementRoomKey(session),
+        stage,
+        roomKey,
         pos[0] / unitsPerMetre,
         pos[2] / unitsPerMetre);
+    if (spaceChanged) {
+      allGameSessionsIndexed = false;
+    }
+  }
+
+  private boolean canReuseMovementGridSync(int currentTotalCount) {
+    if (!allGameSessionsIndexed
+        || movementGrid.size() <= 0
+        || currentTotalCount != lastSyncedSessionCount
+        || movementGrid.size() + pendingGameSessions.size() != lastSyncedGameCount) {
+      return false;
+    }
+    return !nonGameSessionsChanged();
+  }
+
+  private boolean nonGameSessionsChanged() {
+    for (int i = 0; i < trackedNonGameSessions.size(); i++) {
+      Session peer = trackedNonGameSessions.get(i);
+      if (peer.stage() == Stage.GAME || sessions.get(peer.id()) != peer) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private synchronized void ensureMovementGridSynced() {
     int currentCount = sessions.size();
-    if (allGameSessionsIndexed && movementGrid.size() > 0 && currentCount == lastSyncedSessionCount) {
+    if (canReuseMovementGridSync(currentCount)) {
       if (!pendingGameSessions.isEmpty()) {
         promoteReadyPendingSessions();
       }
@@ -648,13 +690,25 @@ public final class VillagePositionStream {
     }
     coldSyncCount++;
     pendingGameSessions.clear();
+    trackedNonGameSessions.clear();
+    Collection<Session> snapshot = sessions.all();
     boolean allIndexed = true;
-    for (Session peer : sessions.byStage(Stage.GAME)) {
-      if (movementGrid.contains(peer)) {
+    int gameCount = 0;
+    int indexedGameCount = 0;
+    for (Session peer : snapshot) {
+      if (peer.stage() != Stage.GAME) {
+        trackedNonGameSessions.add(peer);
         continue;
       }
-      indexMovementPeer(peer);
-      if (movementGrid.contains(peer)) {
+      gameCount++;
+      MovementRoomKey roomKey = movementRoomKey(peer);
+      if (movementGrid.matchesSpace(peer, peer.currentStage(), roomKey)) {
+        indexedGameCount++;
+        continue;
+      }
+      indexMovementPeer(peer, false);
+      if (movementGrid.matchesSpace(peer, peer.currentStage(), roomKey)) {
+        indexedGameCount++;
         continue;
       }
       if (!canBroadcast(peer) || !validPoint(peer.scenePosition())) {
@@ -663,9 +717,14 @@ public final class VillagePositionStream {
         allIndexed = false;
       }
     }
+    if (movementGrid.size() > indexedGameCount) {
+      movementGrid.removeIf(
+          peer -> peer == null || peer.stage() != Stage.GAME || sessions.get(peer.id()) != peer);
+    }
     lastPendingCheckNanos = clock.getAsLong();
     allGameSessionsIndexed = allIndexed;
-    lastSyncedSessionCount = currentCount;
+    lastSyncedSessionCount = snapshot.size();
+    lastSyncedGameCount = gameCount;
   }
 
   private void promoteReadyPendingSessions() {
@@ -679,15 +738,16 @@ public final class VillagePositionStream {
     }
     for (int i = pendingGameSessions.size() - 1; i >= 0; i--) {
       Session peer = pendingGameSessions.get(i);
-      if (movementGrid.contains(peer)) {
+      MovementRoomKey roomKey = movementRoomKey(peer);
+      if (movementGrid.matchesSpace(peer, peer.currentStage(), roomKey)) {
         removePendingAt(i);
         continue;
       }
       if (!canBroadcast(peer) || !validPoint(peer.scenePosition())) {
         continue;
       }
-      indexMovementPeer(peer);
-      if (movementGrid.contains(peer)) {
+      indexMovementPeer(peer, false);
+      if (movementGrid.matchesSpace(peer, peer.currentStage(), roomKey)) {
         removePendingAt(i);
       }
     }
@@ -753,7 +813,13 @@ public final class VillagePositionStream {
     double[] nearestDistSq = new double[maxFanoutPeers];
     int delivered = 0;
     for (Session peer : movementGrid.nearby(sender, FANOUT_CELL_SPAN)) {
-      if (peer == sender || !canBroadcast(peer) || !sameTownAndSector(sender, peer)) {
+      if (peer == sender) {
+        continue;
+      }
+      if (!canBroadcast(peer)
+          || sessions.get(peer.id()) != peer
+          || !sameTownAndSector(sender, peer)) {
+        reconcileStalePeer(peer);
         continue;
       }
       double distSq = distanceSq(pos, peer.scenePosition());
@@ -769,6 +835,18 @@ public final class VillagePositionStream {
       send.accept(nearest[i], pkt);
     }
     return delivered;
+  }
+
+  private synchronized void reconcileStalePeer(Session peer) {
+    if (peer == null) {
+      return;
+    }
+    if (sessions.get(peer.id()) != peer) {
+      movementGrid.remove(peer);
+      allGameSessionsIndexed = false;
+      return;
+    }
+    indexMovementPeer(peer, true);
   }
 
   private static int insertNearest(
