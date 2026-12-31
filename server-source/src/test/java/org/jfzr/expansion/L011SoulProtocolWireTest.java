@@ -19,7 +19,9 @@ import java.util.Random;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l011.L011Opcode0x4498Disambiguator;
+import org.jfzr.expansion.l011.L011SoulEquipSetStore;
 import org.jfzr.expansion.l011.L011SoulOptionStore;
+import org.jfzr.expansion.l011.L011SoulPassiveBonusEngine;
 import org.jfzr.expansion.l011.L011SoulWireCodec;
 import org.jfzr.feature.Phase9Endgame;
 import org.jfzr.feature.Phase9GameplayRouter;
@@ -69,6 +71,9 @@ public final class L011SoulProtocolWireTest {
       testOpcode0x4498Disambiguation();
       testWireCodecRoundTripAndCompatibility();
       testOptionStoreAndEndToEndProjection(tmpDir);
+      testMultiPageSlotOrderAndEmptyPageProjection(tmpDir);
+      testResonanceAlignmentDefaultAndCatalog(tmpDir);
+      testDualDdlOptionColumnCompatibility(tmpDir);
       System.out.println("PASS L011SoulProtocolWireTest assertions=" + assertions);
     } finally {
       try (var stream = Files.walk(tmpDir)) {
@@ -351,9 +356,11 @@ public final class L011SoulProtocolWireTest {
               && !decodedPartial.equipSouls().getFirst().identifiedOptions().isEmpty(),
           "0xE61A projected soul carries real persisted IdentifiedOptions");
       check(
-          !decodedPartial.soulEquipSets().isEmpty()
-              && "SoulSet_Soul_Fire".equals(decodedPartial.soulEquipSets().getFirst().setId()),
-          "0xE61A projected non-empty SoulEquipSets");
+          decodedPartial.soulEquipSets().size() == 1
+              && "Soul".equals(decodedPartial.soulEquipSets().getFirst().setId())
+              && decodedPartial.soulEquipSets().getFirst().equipCount() == 1
+              && decodedPartial.soulEquipSets().getFirst().bonusOptions().isEmpty(),
+          "0xE61A legacy fallback projects unified setId=Soul, count=1, no resonance yet");
 
       Packet changePacket = L011SoulWireCodec.projectChangeSoulEquipSets(db, "HeroA", 77, 101L);
       check(changePacket.opcode() == 0x08E5, "Projected 0x08E5 packet opcode");
@@ -361,8 +368,9 @@ public final class L011SoulProtocolWireTest {
       check(
           "HeroA".equals(decodedChange.playerId())
               && decodedChange.serial() == 77
-              && !decodedChange.soulEquipSets().isEmpty(),
-          "0x08E5 projected non-empty SoulEquipSets from SQLite");
+              && decodedChange.soulEquipSets().size() == 1
+              && "Soul".equals(decodedChange.soulEquipSets().getFirst().setId()),
+          "0x08E5 legacy fallback projected SoulEquipSets from SQLite");
 
       // 4. Cleanup check
       try (Connection conn = db.open()) {
@@ -375,6 +383,211 @@ public final class L011SoulProtocolWireTest {
             L011SoulOptionStore.loadOptions(conn, 101L, oid2).isEmpty(),
             "unidentified soul has no options");
       }
+    }
+  }
+
+  private static void testMultiPageSlotOrderAndEmptyPageProjection(Path tmpDir) throws Exception {
+    String dbPath = tmpDir.resolve("l011-multipage.db").toString();
+    try (Database db = new Database(dbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      execSql(db, "CREATE TABLE SoulInfo (Id TEXT, Grade TEXT, SetId TEXT, SeriesKey TEXT)");
+      Phase9Endgame.install(db);
+      L011SoulEquipSetStore.ensureSchema(db);
+
+      execSql(
+          db,
+          "INSERT INTO SoulInfo VALUES"
+              + " ('Soul_Fire_A','RARE','SetFire','Series_A'),"
+              + " ('Soul_Fire_B','RARE','SetFire','Series_B')");
+      execSql(
+          db,
+          "INSERT INTO p9_souls(oid,owner,kind,lvl,identified,equipped) VALUES"
+              + " (2001,101,'Soul_Fire_A',3,1,0),"
+              + " (2002,101,'Soul_Fire_B',5,1,0)");
+
+      // Activate page 1: slot 0 -> oid 2002, slot 2 -> oid 2001
+      L011SoulEquipSetStore.switchActivePage(db, 101L, 1, 2);
+      L011SoulEquipSetStore.equipSoul(db, 101L, 1, 0, 2002L, 2, 6);
+      L011SoulEquipSetStore.equipSoul(db, 101L, 1, 2, 2001L, 2, 6);
+
+      Packet partialP1 =
+          L011SoulWireCodec.projectPartialListPlayersEquipSouls(db, "alice", "HeroA", 101L);
+      var decodedP1 = L011SoulWireCodec.decodePartialListPlayersEquipSouls(partialP1.body());
+      check(decodedP1.equipSouls().size() == 2, "Page 1 projects 2 equipped souls");
+      check(
+          decodedP1.equipSouls().get(0).oid() == 2002L
+              && decodedP1.equipSouls().get(1).oid() == 2001L,
+          "0xE61A EquipSouls ordered by equip_slot ASC [2002, 2001], not oid ASC");
+      check(
+          decodedP1.soulEquipSets().size() == 1
+              && "SetFire".equals(decodedP1.soulEquipSets().getFirst().setId())
+              && decodedP1.soulEquipSets().getFirst().equipCount() == 2,
+          "Page 1 merges 2 SetFire souls into single SoulEquipSetRecord");
+
+      // Switch to empty page 0; even if p9_souls has a stale equipped=1 row, active empty page stays empty
+      L011SoulEquipSetStore.switchActivePage(db, 101L, 0, 2);
+      execSql(db, "UPDATE p9_souls SET equipped=1 WHERE owner=101 AND oid=2001");
+      Packet partialP0 =
+          L011SoulWireCodec.projectPartialListPlayersEquipSouls(db, "alice", "HeroA", 101L);
+      var decodedP0 = L011SoulWireCodec.decodePartialListPlayersEquipSouls(partialP0.body());
+      check(decodedP0.equipSouls().isEmpty(), "Empty active page 0 projects empty EquipSouls");
+      check(decodedP0.soulEquipSets().isEmpty(), "Empty active page 0 projects empty SoulEquipSets");
+
+      Packet changeP0 = L011SoulWireCodec.projectChangeSoulEquipSets(db, "HeroA", 88, 101L);
+      var decodedChangeP0 = L011SoulWireCodec.decodeChangeSoulEquipSets(changeP0.body());
+      check(
+          decodedChangeP0.soulEquipSets().isEmpty(),
+          "0x08E5 projects empty SoulEquipSets on empty active page");
+    }
+  }
+
+  private static void testResonanceAlignmentDefaultAndCatalog(Path tmpDir) throws Exception {
+    String dbPath = tmpDir.resolve("l011-resonance.db").toString();
+    try (Database db = new Database(dbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      execSql(db, "CREATE TABLE SoulInfo (Id TEXT, Grade TEXT, SetId TEXT, SeriesKey TEXT)");
+      Phase9Endgame.install(db);
+      L011SoulEquipSetStore.ensureSchema(db);
+
+      String[] kinds = {
+        "Soul_Fire_A", "Soul_Fire_B", "Soul_Fire_C", "Soul_Fire_D", "Soul_Fire_E", "Soul_Fire_F"
+      };
+      for (int i = 0; i < kinds.length; i++) {
+        long oid = 3001L + i;
+        execSql(
+            db,
+            "INSERT INTO SoulInfo VALUES ('"
+                + kinds[i]
+                + "','LEGEND','SetFire','Series_"
+                + i
+                + "')");
+        execSql(
+            db,
+            "INSERT INTO p9_souls(oid,owner,kind,lvl,identified,equipped) VALUES ("
+                + oid
+                + ",101,'"
+                + kinds[i]
+                + "',2,1,0)");
+      }
+
+      // 1) Default resonance table path: equip 1 -> 2 -> 4 -> 6
+      int[] checkpoints = {1, 2, 4, 6};
+      int equippedSoFar = 0;
+      for (int target : checkpoints) {
+        while (equippedSoFar < target) {
+          L011SoulEquipSetStore.equipSoul(
+              db, 101L, 0, equippedSoFar, 3001L + equippedSoFar, 2, 6);
+          equippedSoFar++;
+        }
+        assertResonanceMatchesEngine(db, "SetFire", target, "default");
+      }
+
+      // 2) Custom SoulCategorySetList catalog table path
+      execSql(
+          db,
+          "CREATE TABLE SoulCategorySetList("
+              + "SetId TEXT, PieceCount INTEGER, StatKey TEXT, StatValue REAL)");
+      execSql(
+          db,
+          "INSERT INTO SoulCategorySetList VALUES"
+              + " ('SetFire',2,'AttackPower',150.0),"
+              + " ('SetFire',2,'DamagePlusRate',0.03),"
+              + " ('SetFire',4,'CriticalDamageRate',0.07),"
+              + " ('SetFire',6,'AttackPower',500.0)");
+      assertResonanceMatchesEngine(db, "SetFire", 6, "catalog");
+
+      // 3) In-memory single-arg deriveEquipSets fallback overload
+      List<L011SoulOptionStore.PersistedSoul> inMemorySouls =
+          List.of(
+              new L011SoulOptionStore.PersistedSoul(
+                  3001L, 101L, "Soul_Fire_A", 1, true, true, List.of()),
+              new L011SoulOptionStore.PersistedSoul(
+                  3002L, 101L, "Soul_Fire_B", 1, true, true, List.of()));
+      List<L011SoulWireCodec.SoulEquipSetRecord> fallbackSets =
+          L011SoulWireCodec.deriveEquipSets(inMemorySouls);
+      check(
+          fallbackSets.size() == 1
+              && "Soul_Fire".equals(fallbackSets.getFirst().setId())
+              && fallbackSets.getFirst().equipCount() == 2,
+          "Single-arg deriveEquipSets groups by prefix Soul_Fire with count=2");
+      assertBonusMapMatches(
+          fallbackSets.getFirst().bonusOptions(),
+          L011SoulPassiveBonusEngine.defaultResonanceTierBonus(2),
+          "Single-arg deriveEquipSets default 2-piece resonance");
+    }
+  }
+
+  private static void assertResonanceMatchesEngine(
+      Database db, String expectedSetId, int expectedCount, String mode) throws Exception {
+    var breakdown = L011SoulPassiveBonusEngine.computeBreakdown(db, 101L);
+    Packet partial =
+        L011SoulWireCodec.projectPartialListPlayersEquipSouls(db, "alice", "HeroA", 101L);
+    var decodedPartial = L011SoulWireCodec.decodePartialListPlayersEquipSouls(partial.body());
+    Packet change = L011SoulWireCodec.projectChangeSoulEquipSets(db, "HeroA", 99, 101L);
+    var decodedChange = L011SoulWireCodec.decodeChangeSoulEquipSets(change.body());
+
+    check(
+        decodedPartial.equipSouls().size() == expectedCount,
+        mode + " count=" + expectedCount + " 0xE61A equipSouls size");
+    check(
+        decodedPartial.soulEquipSets().size() == 1 && decodedChange.soulEquipSets().size() == 1,
+        mode + " count=" + expectedCount + " single merged SetFire record");
+    var partialSet = decodedPartial.soulEquipSets().getFirst();
+    var changeSet = decodedChange.soulEquipSets().getFirst();
+    check(
+        expectedSetId.equals(partialSet.setId())
+            && partialSet.equipCount() == expectedCount
+            && partialSet.equals(changeSet),
+        mode + " count=" + expectedCount + " 0xE61A and 0x08E5 SoulEquipSetRecord identical");
+    assertBonusMapMatches(
+        partialSet.bonusOptions(),
+        breakdown.resonanceBonuses(),
+        mode + " count=" + expectedCount + " resonance alignment");
+  }
+
+  private static void assertBonusMapMatches(
+      List<L011SoulWireCodec.SoulOptionRecord> actualOptions,
+      Map<String, Double> expectedStats,
+      String label) {
+    Map<String, Float> actual = new LinkedHashMap<>();
+    for (L011SoulWireCodec.SoulOptionRecord opt : actualOptions) {
+      actual.merge(opt.statKey(), opt.value(), Float::sum);
+    }
+    check(actual.size() == expectedStats.size(), label + " stat count matches");
+    for (Map.Entry<String, Double> entry : expectedStats.entrySet()) {
+      Float got = actual.get(entry.getKey());
+      float expected = entry.getValue().floatValue();
+      check(
+          got != null && Math.abs(got - expected) <= 1e-5f,
+          label + " stat " + entry.getKey() + " expected=" + expected + " got=" + got);
+    }
+  }
+
+  private static void testDualDdlOptionColumnCompatibility(Path tmpDir) throws Exception {
+    String dbPath = tmpDir.resolve("l011-dual-ddl.db").toString();
+    try (Database db = new Database(dbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      execSql(db, "CREATE TABLE SoulInfo (Id TEXT, Grade TEXT, SetId TEXT, SeriesKey TEXT)");
+      Phase9Endgame.install(db);
+      // Run L011SoulEquipSetStore.ensureSchema FIRST -> creates option_index + active columns
+      L011SoulEquipSetStore.ensureSchema(db);
+      execSql(db, "INSERT INTO SoulInfo VALUES ('Soul_Fire_A','RARE','SetFire','Series_A')");
+      execSql(
+          db,
+          "INSERT INTO p9_souls(oid,owner,kind,lvl,identified,equipped) VALUES"
+              + " (4001,101,'Soul_Fire_A',4,1,0)");
+      L011SoulEquipSetStore.upsertSoulOption(db, 101L, 4001L, 0, "AttackPower", 55.5, true);
+      L011SoulEquipSetStore.upsertSoulOption(db, 101L, 4001L, 1, "Defense", 99.0, false);
+      L011SoulEquipSetStore.equipSoul(db, 101L, 0, 0, 4001L, 2, 6);
+
+      Packet partial =
+          L011SoulWireCodec.projectPartialListPlayersEquipSouls(db, "alice", "HeroA", 101L);
+      var decoded = L011SoulWireCodec.decodePartialListPlayersEquipSouls(partial.body());
+      check(decoded.equipSouls().size() == 1, "Dual-DDL projection returns 1 equipped soul");
+      List<L011SoulWireCodec.SoulOptionRecord> opts =
+          decoded.equipSouls().getFirst().identifiedOptions();
+      check(
+          opts.size() == 1
+              && "AttackPower".equals(opts.getFirst().statKey())
+              && Math.abs(opts.getFirst().value() - 55.5f) <= 1e-5f,
+          "Dual-DDL projection reads option_index and filters active=1 only");
     }
   }
 }

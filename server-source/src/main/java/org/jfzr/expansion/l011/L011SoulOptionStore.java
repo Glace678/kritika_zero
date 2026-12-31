@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.Database;
 
@@ -258,17 +259,38 @@ public final class L011SoulOptionStore {
     }
   }
 
+  private record OptionTableColumns(String indexCol, boolean hasActiveCol) {}
+
+  private static OptionTableColumns resolveOptionTableColumns(Connection conn) throws SQLException {
+    Set<String> cols = L011SoulEquipSetStore.readColumns(conn, "l011_soul_options");
+    String indexCol = L011SoulEquipSetStore.pickColumn(cols, "opt_index", "option_index");
+    if (indexCol == null) {
+      return null;
+    }
+    boolean hasActive = L011SoulEquipSetStore.pickColumn(cols, "active") != null;
+    return new OptionTableColumns(indexCol, hasActive);
+  }
+
   public static List<SoulOption> loadOptions(Connection conn, long owner, long oid)
       throws SQLException {
     validateOwnerAndOid(owner, oid);
     if (!tableExists(conn, "l011_soul_options")) {
       return List.of();
     }
+    OptionTableColumns cols = resolveOptionTableColumns(conn);
+    if (cols == null) {
+      return List.of();
+    }
+    String sql =
+        "SELECT "
+            + cols.indexCol()
+            + ", stat_key, stat_value FROM l011_soul_options WHERE owner=? AND oid=?"
+            + (cols.hasActiveCol() ? " AND active = 1" : "")
+            + " ORDER BY "
+            + cols.indexCol()
+            + " ASC";
     List<SoulOption> out = new ArrayList<>();
-    try (PreparedStatement ps =
-        conn.prepareStatement(
-            "SELECT opt_index, stat_key, stat_value FROM l011_soul_options"
-                + " WHERE owner=? AND oid=? ORDER BY opt_index ASC")) {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, owner);
       ps.setLong(2, oid);
       try (ResultSet rs = ps.executeQuery()) {
@@ -288,11 +310,20 @@ public final class L011SoulOptionStore {
     if (!tableExists(conn, "l011_soul_options")) {
       return Map.of();
     }
+    OptionTableColumns cols = resolveOptionTableColumns(conn);
+    if (cols == null) {
+      return Map.of();
+    }
+    String sql =
+        "SELECT oid, "
+            + cols.indexCol()
+            + ", stat_key, stat_value FROM l011_soul_options WHERE owner=?"
+            + (cols.hasActiveCol() ? " AND active = 1" : "")
+            + " ORDER BY oid ASC, "
+            + cols.indexCol()
+            + " ASC";
     Map<Long, List<SoulOption>> grouped = new LinkedHashMap<>();
-    try (PreparedStatement ps =
-        conn.prepareStatement(
-            "SELECT oid, opt_index, stat_key, stat_value FROM l011_soul_options"
-                + " WHERE owner=? ORDER BY oid ASC, opt_index ASC")) {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, owner);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {

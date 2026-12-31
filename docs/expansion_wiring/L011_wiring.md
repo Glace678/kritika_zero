@@ -58,11 +58,16 @@ L011SoulOptionStore.identifyAndPersistOptions(connection, owner, oid, null, null
   Packet p = L011SoulWireCodec.projectPartialListPlayersEquipSouls(db, accountId, playerId, characterId);
   ctx.sendPacket(session, p);
   ```
-- 穿戴 / 卸下灵魂（`0x4C4B` / `0x9D6A` 成功后）广播套装变化 `0x08E5`：
+- 穿戴 / 卸下 / 切页（`0x4C4B` / `0x9D6A` / 切换装备页成功后）广播套装变化 `0x08E5`：
   ```java
   Packet p = L011SoulWireCodec.projectChangeSoulEquipSets(db, playerId, session.playerSerial(), characterId);
   ctx.sendPacket(session, p);
   ```
+- **多页数据源与被动共鸣同源契约**：
+  - 当 `l011_soul_equip_slot` 存在时，投影层在同一 `Connection` 内读取 `l011_soul_active_page` 当前激活页及 `L011SoulEquipSetStore.listEquippedSlots(conn, owner, activePage)`，严格按 `equip_slot ASC`（`0–5`）输出 `EquipSouls`（并按 `oid` / `series_key` 去重、仅含 `identified=1`）；若角色已启用多页表且当前激活页为空，精确投影为空列表。
+  - 当 `l011_soul_equip_slot` 尚未建表，或角色在 `l011_soul_active_page` 与 `l011_soul_equip_slot` 均无记录（未迁移历史角色）时，投影平滑降级读取 `L011SoulOptionStore.loadEquippedSouls(conn, owner)`（`p9_souls WHERE owner=? AND equipped=1 ORDER BY oid ASC`）。
+  - `SoulEquipSets` 通过 `L011SoulWireCodec.deriveEquipSets(conn, persisted)` 直接复用 `L011SoulPassiveBonusEngine.resolveSetKey` 与 `computeSetResonanceBonuses`（`RESONANCE_THRESHOLDS = {2, 4, 6}`、`SoulCategorySetList` 目录查表及 `defaultResonanceTierBonus` 回退），保证下发套装计数与共鸣属性和战力引擎零误差对齐。
+  - 装配 `IdentifiedOptions` 时，`L011SoulOptionStore.loadOptions` / `loadOptionsByOwner` 通过 `PRAGMA table_info(l011_soul_options)` 只读兼容 `opt_index` 与 `option_index`（存在 `active` 列时自动过滤 `active = 1`）。
 
 ## 4. 本地验证命令
 
