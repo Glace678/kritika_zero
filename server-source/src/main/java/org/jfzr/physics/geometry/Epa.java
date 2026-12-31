@@ -241,7 +241,7 @@ public final class Epa {
         private boolean completeExpansion(Set<Edge> horizon, List<Face> kept, int tip) {
             for (Edge edge : horizon) {
                 Face added = face(vertices, edge.from, edge.to, tip);
-                if (added == null || added.distance <= 0) {
+                if (added == null || !(added.distance > 0) || !Double.isFinite(added.distance)) {
                     return false;
                 }
                 kept.add(added);
@@ -261,24 +261,57 @@ public final class Epa {
                 return null;
             }
             if (face.distance < 0) {
-                return face(vertices, first, third, second);
+                face = face(vertices, first, third, second);
+            }
+            if (face == null || !(face.distance > 0) || !Double.isFinite(face.distance)) {
+                return null;
             }
             return face;
         }
 
         private static Face face(List<Vec3> vertices, int first, int second, int third) {
             Vec3 anchor = vertices.get(first);
-            Vec3 normal = vertices.get(second).minus(anchor).cross(vertices.get(third).minus(anchor));
-            double normSq = normal.normSquared();
-            if (!(normSq > 0) || !Double.isFinite(normSq)) {
+            Vec3 firstEdge = vertices.get(second).minus(anchor);
+            Vec3 secondEdge = vertices.get(third).minus(anchor);
+            double maxAbs = Math.max(maxComponentAbs(firstEdge), maxComponentAbs(secondEdge));
+            if (!(maxAbs > 0)) {
                 return null;
             }
-            Vec3 unit = normal.normalized();
+            int shift = -Math.getExponent(maxAbs);
+            Vec3 normal = scaleVector(firstEdge, shift).cross(scaleVector(secondEdge, shift));
+            Vec3 unit = normalizeScaled(normal);
+            if (unit == null) {
+                return null;
+            }
             double distance = unit.dot(anchor);
             if (!Double.isFinite(distance)) {
                 return null;
             }
             return new Face(first, second, third, unit, distance);
+        }
+
+        private static double maxComponentAbs(Vec3 vector) {
+            return Math.max(Math.abs(vector.x()), Math.max(Math.abs(vector.y()), Math.abs(vector.z())));
+        }
+
+        private static Vec3 scaleVector(Vec3 vector, int shift) {
+            return new Vec3(
+                    Math.scalb(vector.x(), shift),
+                    Math.scalb(vector.y(), shift),
+                    Math.scalb(vector.z(), shift));
+        }
+
+        private static Vec3 normalizeScaled(Vec3 vector) {
+            double maxAbs = maxComponentAbs(vector);
+            if (!(maxAbs > 0)) {
+                return null;
+            }
+            Vec3 scaled = scaleVector(vector, -Math.getExponent(maxAbs));
+            double length = scaled.norm();
+            if (!(length > 0) || !Double.isFinite(length)) {
+                return null;
+            }
+            return scaled.times(1.0 / length);
         }
 
         private Result result(State state, Face face, double upper) {
