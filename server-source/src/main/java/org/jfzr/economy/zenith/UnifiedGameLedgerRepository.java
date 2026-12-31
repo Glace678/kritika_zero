@@ -107,16 +107,24 @@ public final class UnifiedGameLedgerRepository {
 
   public void consumeAccount(long accountId, String sink, String asset, long units, long remaining)
       throws SQLException {
-    String systemAccount = "system:" + sink;
-    long total = scalar(connection, SYSTEM_BALANCE, systemAccount, asset, units);
-    transfer(account(accountId), systemAccount, asset, 0L, units, remaining, total);
+    validateUnits(units);
+    String sourceAccount = account(accountId);
+    String sinkAccount = systemAccount(sink);
+    validateAccounts(sourceAccount, sinkAccount);
+    validateAsset(asset);
+    long total = systemDelta(sinkAccount, asset, units);
+    transfer(sourceAccount, sinkAccount, asset, 0L, units, remaining, total);
   }
 
   public void grantAccount(long accountId, String source, String asset, long units, long remaining)
       throws SQLException {
-    String systemAccount = "system:" + source;
-    long total = scalar(connection, SYSTEM_BALANCE, systemAccount, asset, -units);
-    transfer(systemAccount, account(accountId), asset, 0L, units, total, remaining);
+    validateUnits(units);
+    String sourceAccount = systemAccount(source);
+    String sinkAccount = account(accountId);
+    validateAccounts(sourceAccount, sinkAccount);
+    validateAsset(asset);
+    long total = systemDelta(sourceAccount, asset, Math.negateExact(units));
+    transfer(sourceAccount, sinkAccount, asset, 0L, units, total, remaining);
   }
 
   public void fee(String escrow, long units) throws SQLException {

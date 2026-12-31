@@ -68,10 +68,54 @@ public final class L135LedgerCoreInvariantTest {
       conn.commit();
 
       verifySystemRejections(conn);
+      verifyAccountSystemRejections(conn);
       verifyTransferRejections(conn);
       verifyDuplicateRequestKey(conn);
       verifyDirectSqlBlankAccountCheck(conn);
     }
+  }
+
+  private static void verifyAccountSystemRejections(Connection conn) throws SQLException {
+    long journalBefore = scalar(conn, "SELECT COUNT(*) FROM economy_double_entry_journal");
+    Map<String, Long> sysBefore = readSystemAccounts(conn);
+
+    var ledger = new UnifiedGameLedgerRepository(conn, 0x1004, "reject-account-batch");
+    expectRejection(() -> ledger.consumeAccount(1L, "cash_shop", "CASH_POINT", -500L, 1000L), "consumeAccount(-500)");
+    expectRejection(() -> ledger.consumeAccount(1L, "cash_shop", "CASH_POINT", 0L, 1000L), "consumeAccount(0)");
+    expectRejection(() -> ledger.consumeAccount(1L, "cash_shop", "CASH_POINT", Long.MIN_VALUE, 1000L), "consumeAccount(MIN_VALUE)");
+    expectRejection(() -> ledger.consumeAccount(1L, "cash_shop", "CASH_POINT", Integer.MAX_VALUE + 1L, 1000L), "consumeAccount(overflow)");
+    expectRejection(() -> ledger.consumeAccount(0L, "cash_shop", "CASH_POINT", 100L, 1000L), "consumeAccount(accountId=0)");
+    expectRejection(() -> ledger.consumeAccount(-1L, "cash_shop", "CASH_POINT", 100L, 1000L), "consumeAccount(accountId=-1)");
+    expectRejection(() -> ledger.consumeAccount(1L, null, "CASH_POINT", 100L, 1000L), "consumeAccount(null sink)");
+    expectRejection(() -> ledger.consumeAccount(1L, "", "CASH_POINT", 100L, 1000L), "consumeAccount(empty sink)");
+    expectRejection(() -> ledger.consumeAccount(1L, "   ", "CASH_POINT", 100L, 1000L), "consumeAccount(blank sink)");
+    expectRejection(() -> ledger.consumeAccount(1L, "cash_shop", null, 100L, 1000L), "consumeAccount(null asset)");
+    expectRejection(() -> ledger.consumeAccount(1L, "cash_shop", "", 100L, 1000L), "consumeAccount(empty asset)");
+    expectRejection(() -> ledger.consumeAccount(1L, "cash_shop", "   ", 100L, 1000L), "consumeAccount(blank asset)");
+
+    expectRejection(() -> ledger.grantAccount(1L, "stage_clear", "CASH_POINT", Long.MIN_VALUE, 1000L), "grantAccount(MIN_VALUE)");
+    expectRejection(() -> ledger.grantAccount(1L, "stage_clear", "CASH_POINT", -1L, 1000L), "grantAccount(-1)");
+    expectRejection(() -> ledger.grantAccount(1L, "stage_clear", "CASH_POINT", 0L, 1000L), "grantAccount(0)");
+    expectRejection(() -> ledger.grantAccount(1L, "stage_clear", "CASH_POINT", Integer.MAX_VALUE + 1L, 1000L), "grantAccount(overflow)");
+    expectRejection(() -> ledger.grantAccount(0L, "stage_clear", "CASH_POINT", 50L, 1000L), "grantAccount(accountId=0)");
+    expectRejection(() -> ledger.grantAccount(-5L, "stage_clear", "CASH_POINT", 50L, 1000L), "grantAccount(accountId=-5)");
+    expectRejection(() -> ledger.grantAccount(1L, null, "CASH_POINT", 50L, 1000L), "grantAccount(null source)");
+    expectRejection(() -> ledger.grantAccount(1L, "", "CASH_POINT", 50L, 1000L), "grantAccount(empty source)");
+    expectRejection(() -> ledger.grantAccount(1L, "   ", "CASH_POINT", 50L, 1000L), "grantAccount(blank source)");
+    expectRejection(() -> ledger.grantAccount(1L, "stage_clear", null, 50L, 1000L), "grantAccount(null asset)");
+    expectRejection(() -> ledger.grantAccount(1L, "stage_clear", "", 50L, 1000L), "grantAccount(empty asset)");
+    expectRejection(() -> ledger.grantAccount(1L, "stage_clear", "   ", 50L, 1000L), "grantAccount(blank asset)");
+
+    Map<String, Long> sysInTx = readSystemAccounts(conn);
+    check(sysBefore.equals(sysInTx), "economy_system_account mutated in-tx on rejected account call: " + sysInTx);
+    long journalInTx = scalar(conn, "SELECT COUNT(*) FROM economy_double_entry_journal");
+    check(journalBefore == journalInTx, "journal mutated in-tx on rejected account call");
+    conn.rollback();
+
+    Map<String, Long> sysAfter = readSystemAccounts(conn);
+    check(sysBefore.equals(sysAfter), "economy_system_account mutated after rollback on rejected account call: " + sysAfter);
+    long journalAfter = scalar(conn, "SELECT COUNT(*) FROM economy_double_entry_journal");
+    check(journalBefore == journalAfter, "journal mutated after rollback on rejected account call");
   }
 
   private static void verifySystemRejections(Connection conn) throws SQLException {
