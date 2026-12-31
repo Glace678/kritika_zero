@@ -129,7 +129,7 @@ final class BattlePassRoyalAndReturnService {
         BattlePassRewardService.syncProgressFromDailyTodo(conn, characterId, activeSeason);
     Packet syncPush =
         BattlePassRewardService.buildSyncBattlePassPush(
-            conn, characterId, activeSeason, synced.bpPoints());
+            conn, characterId, activeSeason, synced.bpPoints(), nowMillis);
     return new RoyalSelectOutcome(true, synced.bpPoints(), synced.unlockedStep(), syncPush);
   }
 
