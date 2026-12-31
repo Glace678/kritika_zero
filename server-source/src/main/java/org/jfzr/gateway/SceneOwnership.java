@@ -203,7 +203,6 @@ public final class SceneOwnership {
       String routeName, boolean requiresCharacter, boolean allowDuringLoading) {
     return switch (routeName) {
       case "character.bank",
-          "character.mail",
           "economy.order",
           "economy.enhance",
           "economy.shop",
@@ -228,7 +227,8 @@ public final class SceneOwnership {
 
   private static ScenePolicy inGameSharedPolicy(String routeName) {
     return switch (routeName) {
-      case "character.visibility",
+      case "character.mail",
+          "character.visibility",
           "character.skill",
           "character.equipment",
           "character.consumable",

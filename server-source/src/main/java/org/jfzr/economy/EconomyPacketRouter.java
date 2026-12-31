@@ -80,7 +80,10 @@ public final class EconomyPacketRouter {
     if ((op == 0xd20f || op == 0x67ee) && ctx.database().solo().enabled()) {
       beforeStage(clientSession);
     }
-    return Local.INDEX.run(ctx, clientSession, packet);
+    RequestGroup.Compatibility.DispatchOutcome outcome =
+        Local.INDEX.dispatch(ctx, clientSession, packet);
+    return outcome != RequestGroup.Compatibility.DispatchOutcome.UNREGISTERED
+        && outcome != RequestGroup.Compatibility.DispatchOutcome.SOLO_DISABLED;
   }
 
   private static boolean transaction(GameContext ctx, Session clientSession, Packet packet) {

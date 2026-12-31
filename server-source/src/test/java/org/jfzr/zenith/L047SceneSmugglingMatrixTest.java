@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Set;
 import org.jfzr.economy.EconomyPacketRouter;
 import org.jfzr.feature.P4FeatureRouter;
+import org.jfzr.gateway.RequestGroup;
 import org.jfzr.gateway.SceneOwnership;
 import org.jfzr.gateway.SceneOwnership.Decision;
 import org.jfzr.gateway.SceneOwnership.ScenePhase;
@@ -200,6 +201,13 @@ public final class L047SceneSmugglingMatrixTest {
       }
     }
     check(verifiedCells == 56 * 5, "expected 280 RequestGroup matrix cells, got " + verifiedCells);
+    check(
+        SceneOwnership.defaultPolicyForDomain("character.mail", true, false)
+            == ScenePolicy.IN_GAME_ANY,
+        "SceneOwnership must map character.mail to IN_GAME_ANY");
+    check(
+        RequestGroup.policyFor("character.mail") == RequestGroup.ScenePolicy.ANY,
+        "RequestGroup must map character.mail to ANY");
   }
 
   private static void recordGroup(
@@ -212,8 +220,7 @@ public final class L047SceneSmugglingMatrixTest {
   }
 
   private static Set<ScenePhase> expectedAllowedPhases(String domain, int op) {
-    if ("character.mail".equals(domain)
-        || "character.bank".equals(domain)
+    if ("character.bank".equals(domain)
         || "economy.order".equals(domain)) {
       return Set.of(ScenePhase.TOWN);
     }
