@@ -206,7 +206,44 @@ final class StageLoadRouter {
     return buffer;
   }
 
+  private static boolean canProcessStageLoaded(Session clientSession, int opcode) {
+    if (clientSession.villageEntry()) {
+      if (clientSession.villageCSent()) {
+        log.info(
+            "[Game]   忽略重复主城 StageLoaded(0x{})：本次进城尾段已下发 stage={}",
+            Integer.toHexString(opcode).toUpperCase(),
+            clientSession.currentStage());
+        return false;
+      }
+      return true;
+    }
+    if (clientSession.pendingSectorTail() != null) {
+      log.warn(
+          "[Game]   忽略乱序 StageLoaded(0x{})：换区 0xFE97 尚未完成刷怪段 stage={} sector={}",
+          Integer.toHexString(opcode).toUpperCase(),
+          clientSession.currentStage(),
+          clientSession.combatSector());
+      return false;
+    }
+    if (clientSession.loadRound() <= 0) {
+      log.warn(
+          "[Game]   忽略乱序 StageLoaded(0x{})：首轮 0xFE97 尚未完成刷怪与脚本注册 stage={} sector={} loadRound={}",
+          Integer.toHexString(opcode).toUpperCase(),
+          clientSession.currentStage(),
+          clientSession.combatSector(),
+          clientSession.loadRound());
+      return false;
+    }
+    return true;
+  }
+
   static void onStageLoaded(GameHandler game, Session clientSession, Packet packet) {
+    log.info(
+        "[Game] \u2605StageLoaded(0x{}) \u6536\u5230 \u2192 \u56de\u540e\u7eed\u6bb5",
+        Integer.toHexString(packet.opcode()).toUpperCase());
+    if (!canProcessStageLoaded(clientSession, packet.opcode())) {
+      return;
+    }
     if (clientSession.combatSector() == null) {
       clientSession
           .stageRoom()
@@ -214,10 +251,6 @@ final class StageLoadRouter {
           .setCurrentSector(
               clientSession, game.ctx.stageInfos().startingSector(clientSession.currentStage()));
     }
-
-    log.info(
-        "[Game] \u2605StageLoaded(0x{}) \u6536\u5230 \u2192 \u56de\u540e\u7eed\u6bb5",
-        Integer.toHexString(packet.opcode()).toUpperCase());
     if (!clientSession.villageEntry() && !recordDungeonLoadIfNew(clientSession, packet.opcode())) {
       return;
     }
