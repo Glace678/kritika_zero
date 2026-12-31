@@ -184,10 +184,6 @@ public final class QuestRulesDao {
     }
   }
 
-  static int repeatCount(QuestRulesDao.Value accept) {
-    return repeatCount(accept, null);
-  }
-
   static int repeatCount(QuestRulesDao.Value accept, QuestRulesDao.Value root) {
     String raw = accept.value("RepeatCount");
     if (raw.isBlank() && root != null) {
